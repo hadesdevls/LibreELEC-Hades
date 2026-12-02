@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] [Hades][GBM] Colour range: Kodi's setting without its
+ requests of Broadcast RGB
+
+Kodi's b4fd1cec4288 (smp79) has a "Colour range" setting on GBM (Auto,
+Full, Limited; videoscreen.colorrange), migrates the boolean to it, and
+asks the driver for the range with the connector's "Broadcast RGB".
+
+The setting, its texts, the migration, what the DRM PRIME renderer does
+with it and the GUI composite made again in a new range stay. The way the
+range is asked for goes: Hades has its own, CRgbRange, which a later
+patch adds. The two cannot both drive the property:
+
+- ApplyBroadcastRange() queues it with every change of mode and of the
+  setting, and RetryBroadcastRange() once more after a refused commit,
+  also while native Dolby Vision has the output, whose transport sets the
+  property ("Full") and puts back what it found. CRgbRange stages it in
+  FlipPage(), only with a commit that allows a mode set, never then and
+  never while a video plays; it counts the refusals and has "Full" in
+  place of a refused "Limited 16:235".
+- UpdateDriverLimitedRange() takes who compresses from the property alone;
+  CRgbRange takes it from the setting that the kernel last took as well.
+- The GLES video renderer looks at each frame who compresses, and makes
+  its shaders again. It would follow the "Full" of native Dolby Vision in
+  the middle of a video. In Hades that changes only with a mode set that
+  the kernel took. The desktop OpenGL renderer, which native Dolby Vision
+  does not use and the image does not build, keeps Kodi's check.
+
+CDRMUtils::RequestModeset() has no other user. Until CRgbRange comes, the
+setting makes Kodi compress the range itself, as the boolean did.
+---
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  14 --
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 132 ++----------------
+ xbmc/windowing/gbm/WinSystemGbm.h             |  23 +--
+ xbmc/windowing/gbm/drm/DRMAtomic.h            |   1 -
+ xbmc/windowing/gbm/drm/DRMUtils.h             |   1 -
+ 5 files changed, 10 insertions(+), 161 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 7d557b6e1b0d6b1d52add8a93df53289f79f876b..2762bc361daf2a5d8fdf4609068797541e2a5db5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -577,13 +577,6 @@ void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigne
+     return;
+   }
+ 
+-  if (const bool fullRange = !CServiceBroker::GetWinSystem()->UseLimitedColor();
+-      fullRange != m_fullRange)
+-  {
+-    m_fullRange = fullRange;
+-    m_reloadShaders = true;
+-  }
+-
+   // if its first pass, just init textures and return
+   if (ValidateRenderTarget())
+   {
+@@ -658,13 +651,6 @@ void CLinuxRendererGLES::RenderUpdateVideo(bool clear, unsigned int flags, unsig
+   if (!m_bConfigured)
+     return;
+ 
+-  if (const bool fullRange = !CServiceBroker::GetWinSystem()->UseLimitedColor();
+-      fullRange != m_fullRange)
+-  {
+-    m_fullRange = fullRange;
+-    m_reloadShaders = true;
+-  }
+-
+   if (IsGuiLayer())
+     return;
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index a7e5a11f9d5f3b3692e7efa4a34801747abf3f3c..e53c2b4b93da7835c5d112eea6132cb84b74aed1 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -69,11 +69,6 @@ using namespace std::chrono_literals;
+ namespace
+ {
+ 
+-constexpr const char* BROADCAST_RGB = "Broadcast RGB";
+-constexpr const char* BROADCAST_RGB_AUTOMATIC = "Automatic";
+-constexpr const char* BROADCAST_RGB_FULL = "Full";
+-constexpr const char* BROADCAST_RGB_LIMITED = "Limited 16:235";
+-
+ // These map to the definitions in the linux kernel
+ // drivers/gpu/drm/drm_connector.c
+ 
+@@ -110,7 +105,7 @@ CWinSystemGbm::CWinSystemGbm()
+   // registered for the lifetime of the object: applying the setting cycles the window system,
+   // which would otherwise unregister the callback that is doing the applying
+   CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterCallback(
+-      this, {SETTING_VIDEOSCREEN_LIMITGUISIZE, SETTING_VIDEOSCREEN_COLORRANGE});
++      this, {SETTING_VIDEOSCREEN_LIMITGUISIZE});
+ }
+ 
+ CWinSystemGbm::~CWinSystemGbm()
+@@ -210,7 +205,6 @@ bool CWinSystemGbm::InitWindowSystem()
+   MigrateLimitedRangeSetting();
+   if (auto rangeSetting = settings->GetSetting(SETTING_VIDEOSCREEN_COLORRANGE))
+   {
+-    m_colorRange = settings->GetInt(SETTING_VIDEOSCREEN_COLORRANGE);
+     rangeSetting->SetVisible(true);
+     if (auto legacySetting = settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE))
+       legacySetting->SetVisible(false);
+@@ -282,35 +276,19 @@ void CWinSystemGbm::UpdateResolutions()
+ 
+ void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
+ {
+-  if (!setting)
++  if (!setting || setting->GetId() != SETTING_VIDEOSCREEN_LIMITGUISIZE)
+     return;
+ 
+-  if (setting->GetId() == SETTING_VIDEOSCREEN_LIMITGUISIZE)
+-  {
+-    // post rather than call: this can run off the main thread (e.g. JSON-RPC), and it runs with
+-    // the settings lock held, which applying the mode needs on the main thread to write back
+-    // videoscreen.screenmode
+-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_limitGuiSizeCallback);
+-  }
+-  else if (setting->GetId() == SETTING_VIDEOSCREEN_COLORRANGE)
+-  {
+-    m_colorRange = std::static_pointer_cast<const CSettingInt>(setting)->GetValue();
+-
+-    if (m_migratingColorRange)
+-      return;
+-
+-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_colorRangeCallback);
+-  }
+-}
+-
+-void CWinSystemGbm::ApplyColorRangeSetting(void* userptr)
+-{
+-  static_cast<CWinSystemGbm*>(userptr)->ApplyBroadcastRange();
++  // post rather than call: this can run off the main thread (e.g. JSON-RPC), and it runs with the
++  // settings lock held, which applying the mode needs on the main thread to write back
++  // videoscreen.screenmode
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_limitGuiSizeCallback);
+ }
+ 
+ ColorRange CWinSystemGbm::GetColorRange() const
+ {
+-  const int value = m_colorRange;
++  const int value =
++      CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(SETTING_VIDEOSCREEN_COLORRANGE);
+   if (value < static_cast<int>(ColorRange::AUTO) || value > static_cast<int>(ColorRange::LIMITED))
+     return ColorRange::AUTO;
+ 
+@@ -332,96 +310,12 @@ void CWinSystemGbm::MigrateLimitedRangeSetting()
+   if (rangeSetting->IsDefault())
+   {
+     CLog::LogF(LOGINFO, "migrating \"use limited colour range\" to the colour range setting");
+-    m_migratingColorRange = true;
+     settings->SetInt(SETTING_VIDEOSCREEN_COLORRANGE, static_cast<int>(ColorRange::LIMITED));
+-    m_migratingColorRange = false;
+   }
+ 
+   settings->SetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, false);
+ }
+ 
+-void CWinSystemGbm::ApplyBroadcastRange(bool retry)
+-{
+-  if (!retry)
+-    m_broadcastRangeRetries = 0;
+-
+-  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+-  if (!drm)
+-    return;
+-
+-  auto connector = drm->GetConnector();
+-  if (!connector || !connector->SupportsProperty(BROADCAST_RGB))
+-    return;
+-
+-  if (connector->IsPropertyImmutable(BROADCAST_RGB).value_or(false))
+-    return;
+-
+-  const char* targetName = BROADCAST_RGB_AUTOMATIC;
+-  switch (GetColorRange())
+-  {
+-    case ColorRange::FULL:
+-      targetName = BROADCAST_RGB_FULL;
+-      break;
+-    case ColorRange::LIMITED:
+-      targetName = BROADCAST_RGB_LIMITED;
+-      break;
+-    case ColorRange::AUTO:
+-      break;
+-  }
+-
+-  const auto target = connector->GetPropertyEnumValue(BROADCAST_RGB, targetName);
+-  if (!target)
+-    return;
+-
+-  // always queue it, to replace a pending value that is not committed yet
+-  if (!drm->AddProperty(connector, BROADCAST_RGB, *target))
+-    return;
+-
+-  m_broadcastRangeQueued = true;
+-  m_broadcastRangeTarget = *target;
+-
+-  CLog::LogF(LOGDEBUG, "queued connector \"{}\" = \"{}\"", BROADCAST_RGB, targetName);
+-
+-  const auto current = connector->GetPropertyValue(BROADCAST_RGB);
+-  if (!current || *current != *target)
+-    drm->RequestModeset();
+-}
+-
+-void CWinSystemGbm::RetryBroadcastRange()
+-{
+-  if (!m_broadcastRangeQueued)
+-    return;
+-
+-  m_broadcastRangeQueued = false;
+-
+-  const CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
+-  if (!connector || connector->GetPropertyValue(BROADCAST_RGB) == m_broadcastRangeTarget)
+-    return;
+-
+-  // a rejected commit drops the queued property and the modeset request, so queue them again
+-  if (m_broadcastRangeRetries++ >= 1)
+-  {
+-    CLog::LogF(LOGWARNING, "connector \"{}\" could not be committed", BROADCAST_RGB);
+-    return;
+-  }
+-
+-  ApplyBroadcastRange(true);
+-}
+-
+-void CWinSystemGbm::UpdateDriverLimitedRange()
+-{
+-  bool limited = false;
+-
+-  if (const CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr)
+-  {
+-    const auto current = connector->GetPropertyValue(BROADCAST_RGB);
+-    const auto limitedValue = connector->GetPropertyEnumValue(BROADCAST_RGB, BROADCAST_RGB_LIMITED);
+-    limited = current && limitedValue && *current == *limitedValue;
+-  }
+-
+-  m_driverLimitedRange = limited;
+-}
+-
+ void CWinSystemGbm::ApplyLimitGuiSize(void* userptr)
+ {
+   auto* winSystem = static_cast<CWinSystemGbm*>(userptr);
+@@ -465,9 +359,6 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
+     return false;
+   }
+ 
+-  // keeps the property in the commit of the modeset, and retries it after a rejected commit
+-  ApplyBroadcastRange();
+-
+   struct gbm_bo* bo = nullptr;
+ 
+   if (!std::dynamic_pointer_cast<CDRMAtomic>(m_DRM))
+@@ -517,9 +408,6 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+ 
+   m_DRM->FlipPage(bo, rendered, videoLayer, async);
+ 
+-  UpdateDriverLimitedRange();
+-  RetryBroadcastRange();
+-
+   // !videoLayer alone cannot gate teardown: FlipPage also runs with videoLayer
+   // false during a mode switch or renderer swap. use_count reaches 1 only when
+   // CRendererDRMPRIME drops its bridge reference, which happens at video stop.
+@@ -537,10 +425,6 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+ 
+ bool CWinSystemGbm::UseLimitedColor()
+ {
+-  // the driver converts while limited is committed, so don't compress a second time
+-  if (m_driverLimitedRange)
+-    return false;
+-
+   return GetColorRange() == ColorRange::LIMITED;
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 4d71dbda855c1b2cdf1aea60909824bbf08f1763..9a08b6d8ca9e73f044c75236f72071b305379455 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -20,7 +20,6 @@
+ 
+ #include "platform/linux/input/LibInputHandler.h"
+ 
+-#include <atomic>
+ #include <utility>
+ 
+ #include <gbm.h>
+@@ -41,8 +40,8 @@ namespace GBM
+ enum class ColorRange
+ {
+   AUTO = 0, //!< leave it to the graphics driver
+-  FULL = 1, //!< output full range (0-255) and signal it
+-  LIMITED = 2, //!< output limited range (16-235) and signal it
++  FULL = 1, //!< output full range (0-255)
++  LIMITED = 2, //!< output limited range (16-235)
+ };
+ 
+ class CWinSystemGbm : public CWinSystemBase, public ISettingCallback
+@@ -113,31 +112,13 @@ protected:
+ 
+ private:
+   static void ApplyLimitGuiSize(void* userptr);
+-  static void ApplyColorRangeSetting(void* userptr);
+ 
+   KODI::MESSAGING::ThreadMessageCallback m_limitGuiSizeCallback{ApplyLimitGuiSize, this};
+-  KODI::MESSAGING::ThreadMessageCallback m_colorRangeCallback{ApplyColorRangeSetting, this};
+-
+-  void ApplyBroadcastRange(bool retry = false);
+-  void RetryBroadcastRange();
+ 
+   ColorRange GetColorRange() const;
+ 
+   void MigrateLimitedRangeSetting();
+ 
+-  void UpdateDriverLimitedRange();
+-
+-  std::atomic<int> m_colorRange{static_cast<int>(ColorRange::AUTO)};
+-
+-  //! True while "Broadcast RGB" is committed as "Limited 16:235"
+-  std::atomic<bool> m_driverLimitedRange{false};
+-
+-  bool m_migratingColorRange{false};
+-
+-  bool m_broadcastRangeQueued{false};
+-  uint64_t m_broadcastRangeTarget{0};
+-  int m_broadcastRangeRetries{0};
+-
+   CDRMPropertyBlob m_hdrBlob;
+   KODI::UTILS::Eotf m_eotf = KODI::UTILS::Eotf::TRADITIONAL_SDR;
+   KODI::UTILS::Colorimetry m_colorimetry = KODI::UTILS::Colorimetry::DEFAULT;
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index 9a00b4f8cd06facb2aa2442f2dcd404e0b97525d..c20531b682e1e154374c0eac5747bad692117816 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -31,7 +31,6 @@ public:
+   void FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, bool async) override;
+   bool SetVideoMode(const RESOLUTION_INFO& res, struct gbm_bo* bo) override;
+   bool SetActive(bool active) override;
+-  void RequestModeset() override { m_need_modeset = true; }
+   bool InitDrm() override;
+   void DestroyDrm() override;
+   bool SupportsFencing() override { return true; }
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
+index 7f454b11fe1f4c2d91cff3dfcaf6d286f6db2fbb..9920e648509ccfe2c854bc93715010f9956e0391 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -61,7 +61,6 @@ public:
+   virtual void FlipPage(struct gbm_bo* bo, bool rendered, bool videoLayer, bool async) {}
+   virtual bool SetVideoMode(const RESOLUTION_INFO& res, struct gbm_bo* bo) { return false; }
+   virtual bool SetActive(bool active) { return false; }
+-  virtual void RequestModeset() {}
+   virtual bool InitDrm();
+   virtual void DestroyDrm();
+   virtual bool SupportsFencing() { return false; }

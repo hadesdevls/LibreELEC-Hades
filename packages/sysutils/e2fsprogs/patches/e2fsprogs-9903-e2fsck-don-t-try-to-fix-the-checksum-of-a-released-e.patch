@@ -1,0 +1,77 @@
+From 81d1aaee3f1fa7a6c7f486ab83bcbd2bbcbdba01 Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Fri, 27 Nov 2026 22:59:55 -0500
+Subject: [PATCH] e2fsck: don't try to fix the checksum of a released extent
+ tree node
+
+When scan_extent_node() clears the last entry in a non-root extent
+tree node, ext2fs_extent_delete() releases that node, removes the
+parent index entry pointing at it, and moves the handle up to an
+ancestor level.  Previously, scan_extent_node() did not check the
+handle's level right after ext2fs_extent_delete() and
+ext2fs_extent_fix_parents(); it relied on the loop count to exit the
+frame.
+
+If the released node had failed its checksum check and releasing it
+emptied the root node as well, ext2fs_extent_get(EXT2_EXTENT_CURRENT)
+broke out of the loop before failed_csum was cleared.  The epilogue of
+scan_extent_node() then saw failed_csum still set, offered to fix the
+checksum of the already-released node via ext2fs_extent_replace(),
+failed with EXT2_ET_NO_CURRENT_NODE ("No current node"), and caused
+check_blocks_extents() to clear the entire inode.
+
+Fix this by checking ext2fs_extent_get_info() right after
+ext2fs_extent_fix_parents() when an extent is deleted: if curr_level
+dropped below this frame's level, the node has been released, so
+return immediately without touching failed_csum or running the
+checksum-fixup epilogue.
+
+(cherry picked from commit 81d1aaee3f1fa7a6c7f486ab83bcbd2bbcbdba01
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/pass1.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/e2fsck/pass1.c b/e2fsck/pass1.c
+index 779c17a..fa7f57b 100644
+--- a/e2fsck/pass1.c
++++ b/e2fsck/pass1.c
+@@ -2953,7 +2953,7 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 	unsigned int		i, n;
+ 	int			is_dir, is_leaf;
+ 	problem_t		problem;
+-	struct ext2_extent_info	info;
++	struct ext2_extent_info	info, e_info;
+ 	int			failed_csum = 0;
+ 
+ 	if (pctx->errcode == EXT2_ET_EXTENT_CSUM_INVALID)
+@@ -3096,6 +3096,21 @@ report_problem:
+ 					pctx->str = "ext2fs_extent_fix_parents";
+ 					return;
+ 				}
++				/*
++				 * If that was the last entry in a non-root
++				 * node, the node has been released and the
++				 * handle is now in one of its ancestors.
++				 * There is nothing left here to scan, and
++				 * no node whose checksum could be fixed.
++				 */
++				pctx->errcode = ext2fs_extent_get_info(ehandle,
++								       &e_info);
++				if (pctx->errcode) {
++					pctx->str = "ext2fs_extent_get_info";
++					return;
++				}
++				if (e_info.curr_level < info.curr_level)
++					return;
+ 				pctx->errcode = ext2fs_extent_get(ehandle,
+ 								  EXT2_EXTENT_CURRENT,
+ 								  &extent);
+@@ -3110,7 +3125,6 @@ report_problem:
+ 		}
+ 
+ 		if (!is_leaf) {
+-			struct ext2_extent_info e_info;
+ 			blk64_t lblk = extent.e_lblk;
+ 			blk64_t next_end_block = end_block;
+ 			int next_try_repairs = 1;

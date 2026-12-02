@@ -1,0 +1,55 @@
+From cc583787bbecd4914fee7c2bf7f09463113822fe Mon Sep 17 00:00:00 2001
+From: hyena <25s103191@stu.hit.edu.cn>
+Date: Sun, 1 Nov 2026 02:29:46 -0800
+Subject: [PATCH] avcodec/vvc: correct RPR reference coordinate derivation
+
+H.266 (01/2026), 8.5.6.3.1 subtracts the current picture's scaling-window
+offset before scaling and adds the reference picture's offset afterwards.
+The stored offsets are in luma samples, while x_off and y_off are in
+component samples. Convert these units correctly and use each axis's
+subsampling factor for normalization, including 4:2:2 and 4:4:4 chroma.
+
+Promote the non-negative block position to int64_t before shifting and
+multiplying. For example, x_off=6144, scale=24576, zero motion and zero
+window offsets produce 6144 * 16 * 24576 = 2415919104, exceeding INT32_MAX.
+Use multiplication instead of left shifts for potentially negative window
+offsets.
+
+Signed-off-by: hyena <25s103191@stu.hit.edu.cn>
+(cherry picked from commit cc583787bbecd4914fee7c2bf7f09463113822fe)
+---
+ libavcodec/vvc/inter.c | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/libavcodec/vvc/inter.c b/libavcodec/vvc/inter.c
+index fe7ce722e5f1..fd2508dbb12c 100644
+--- a/libavcodec/vvc/inter.c
++++ b/libavcodec/vvc/inter.c
+@@ -377,8 +377,9 @@ static const int8_t* inter_filter_scaled(const int scale, const int is_chroma, c
+ #define INTER_FILTER_SCALED(scale) inter_filter_scaled(scale, is_chroma, is_affine)
+ 
+ #define SCALED_CHROMA_ADDIN(scale, collocated_flag) (is_chroma ? (collocated_flag ? 0 : 8 * (scale - (1 << 14))) : 0)
+-#define SCALED_REF_SB(off, scaling_off, ref_mv, scale, add, shift) ((((off - (scaling_off << shift)) << (4 + shift)) + ref_mv) * scale + add)
+-#define SCALED_REF(ref_sb, offset, shift) (FFSIGN(ref_sb) * ((FFABS(ref_sb) + (128 << is_chroma)) >> (8 + is_chroma)) + (offset << (10 - shift)) + (32 >> is_chroma))
++// Window offsets are in luma samples; block positions are in component samples.
++#define SCALED_REF_SB(off, scaling_off, ref_mv, scale, add, shift) (((((int64_t)(off) << (4 + shift)) - (scaling_off) * (1 << 4)) + ref_mv) * scale + add)
++#define SCALED_REF(ref_sb, offset, shift) (FFSIGN(ref_sb) * ((FFABS(ref_sb) + (128 << shift)) >> (8 + shift)) + (offset * (1 << (10 - shift))) + (32 >> is_chroma))
+ #define SCALED_STEP(scale) ((scale + 8) >> 4)
+ 
+ static void scaled_ref_pos_and_step(const VVCLocalContext *lc, const VVCRefPic *refp, const Mv *mv, const int x_off, const int y_off, const int c_idx,
+@@ -393,11 +394,11 @@ static void scaled_ref_pos_and_step(const VVCLocalContext *lc, const VVCRefPic *
+     const int top_offset      = fc->ref->scaling_win.top_offset;
+     const int addx            = SCALED_CHROMA_ADDIN(refp->scale[0], sps->r->sps_chroma_horizontal_collocated_flag);
+     const int addy            = SCALED_CHROMA_ADDIN(refp->scale[1], sps->r->sps_chroma_vertical_collocated_flag);
+-    const int refx_sb         = SCALED_REF_SB(x_off, left_offset, mv->x, refp->scale[0], addx, hs);
+-    const int refy_sb         = SCALED_REF_SB(y_off, top_offset,  mv->y, refp->scale[1], addy, vs);
++    const int64_t refx_sb     = SCALED_REF_SB(x_off, left_offset, mv->x, refp->scale[0], addx, hs);
++    const int64_t refy_sb     = SCALED_REF_SB(y_off, top_offset,  mv->y, refp->scale[1], addy, vs);
+ 
+-    *x  = SCALED_REF(refx_sb, left_offset, hs);
+-    *y  = SCALED_REF(refy_sb, top_offset, vs);
++    *x  = SCALED_REF(refx_sb, refp->ref->scaling_win.left_offset, hs);
++    *y  = SCALED_REF(refy_sb, refp->ref->scaling_win.top_offset, vs);
+     *dx = SCALED_STEP(refp->scale[0]);
+     *dy = SCALED_STEP(refp->scale[1]);
+ }

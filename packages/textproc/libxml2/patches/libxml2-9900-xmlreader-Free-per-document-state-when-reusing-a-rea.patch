@@ -1,0 +1,270 @@
+From e41c9f921140d883934241434d177d5967c3746a Mon Sep 17 00:00:00 2001
+From: Pu Cheng <geekpupu@gmail.com>
+Date: Sun, 22 Nov 2026 05:41:16 +0800
+Subject: [PATCH] xmlreader: Free per-document state when reusing a
+ reader
+
+xmlTextReaderSetup and xmlReaderNewWalker reset the parser context for
+the next document, but skipped most of what xmlTextReaderClose does for
+the current one:
+
+- A document handed out with xmlTextReaderCurrentDoc was freed by
+  xmlCtxtReset, so the caller's later xmlFreeDoc was a use-after-free.
+- The DTD validation stack and the fake text node created by
+  xmlTextReaderReadAttributeValue still pointed into the freed document
+  and were accessed when the reader was closed or freed.
+- preserve and preserves were kept, so the next document was treated
+  as handed out and leaked, or its nodes were not freed while reading.
+- xmlTextReaderSetup didn't reset the reader state, so after a read
+  error every read of the next document returned -1.
+
+Move the per-document cleanup of xmlTextReaderClose into a helper, call
+it from both functions before the context is reset, and reset these
+fields.
+
+Fix https://gitlab.gnome.org/GNOME/libxml2/-/issues/1163
+
+(cherry picked from commit e41c9f921140d883934241434d177d5967c3746a)
+---
+ testparser.c | 125 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ xmlreader.c  |  46 +++++++++++++------
+ 2 files changed, 157 insertions(+), 14 deletions(-)
+
+diff --git a/testparser.c b/testparser.c
+index 1070d3b..45a0864 100644
+--- a/testparser.c
++++ b/testparser.c
+@@ -1050,6 +1050,130 @@ testReader(void) {
+     return err;
+ }
+ 
++static int
++testReaderReuseRead(xmlTextReaderPtr reader, const char *xml, int options,
++                    const char *stopAt) {
++    int ret;
++
++    ret = xmlReaderNewMemory(reader, xml, strlen(xml), NULL, NULL,
++                             options | XML_PARSE_NOERROR);
++    if (ret < 0)
++        return ret;
++
++    while ((ret = xmlTextReaderRead(reader)) == 1) {
++        if ((stopAt != NULL) &&
++            (xmlStrEqual(xmlTextReaderConstName(reader), BAD_CAST stopAt)))
++            break;
++    }
++
++    return ret;
++}
++
++/*
++ * xmlReaderNewMemory and xmlReaderNewWalker must drop the state of the
++ * previous document like xmlTextReaderClose does.
++ */
++static int
++testReaderReuse(void) {
++    xmlTextReaderPtr reader;
++    xmlDocPtr doc, walkerDoc;
++    int err = 0;
++    int i, ret;
++
++    /* Normal reuse */
++    reader = xmlReaderForMemory("<ph/>", 5, NULL, NULL, 0);
++    if ((testReaderReuseRead(reader, "<a><b/></a>", 0, NULL) != 0) ||
++        (testReaderReuseRead(reader, "<c/>", 0, "c") != 1) ||
++        (xmlTextReaderRead(reader) != 0)) {
++        fprintf(stderr, "Reader reuse failed\n");
++        err = 1;
++    }
++    xmlFreeTextReader(reader);
++
++    /* Reuse after an error */
++    reader = xmlReaderForMemory("<ph/>", 5, NULL, NULL, 0);
++    testReaderReuseRead(reader, "<doc a=>", 0, NULL);
++    if (testReaderReuseRead(reader, "<doc/>", 0, NULL) != 0) {
++        fprintf(stderr, "Reader reuse after error failed\n");
++        err = 1;
++    }
++    xmlFreeTextReader(reader);
++
++    /* Reuse after the document was taken with xmlTextReaderCurrentDoc */
++    for (i = 0; i < 2; i++) {
++        walkerDoc = NULL;
++        reader = xmlReaderForMemory("<ph/>", 5, NULL, NULL, 0);
++        testReaderReuseRead(reader, "<a><b/></a>", 0, "b");
++        doc = xmlTextReaderCurrentDoc(reader);
++        while (xmlTextReaderRead(reader) == 1)
++            ;
++        if (i == 0) {
++            ret = testReaderReuseRead(reader, "<c/>", 0, NULL);
++        } else {
++            walkerDoc = xmlReadDoc(BAD_CAST "<w/>", NULL, NULL, 0);
++            ret = xmlReaderNewWalker(reader, walkerDoc);
++            if (ret == 0) {
++                while ((ret = xmlTextReaderRead(reader)) == 1)
++                    ;
++            }
++        }
++        if ((ret != 0) || (doc == NULL) || (doc->type != XML_DOCUMENT_NODE)) {
++            fprintf(stderr, "Document from xmlTextReaderCurrentDoc lost "
++                    "after %s\n", i == 0 ? "xmlReaderNewMemory" :
++                    "xmlReaderNewWalker");
++            err = 1;
++        }
++        xmlFreeTextReader(reader);
++        xmlFreeDoc(doc);
++        xmlFreeDoc(walkerDoc);
++    }
++
++    /* Reuse after xmlTextReaderPreserve and an error */
++    reader = xmlReaderForMemory("<ph/>", 5, NULL, NULL, 0);
++    testReaderReuseRead(reader, "<a><c><k/>", 0, "c");
++    xmlTextReaderPreserve(reader);
++    while (xmlTextReaderRead(reader) == 1)
++        ;
++    ret = testReaderReuseRead(reader, "<r><x/><x/><x/><last/></r>", 0,
++                              "last");
++    doc = xmlTextReaderCurrentDoc(reader);
++    if ((ret != 1) || (doc == NULL) ||
++        (xmlChildElementCount(xmlDocGetRootElement(doc)) != 1)) {
++        fprintf(stderr, "Nodes not freed after reuse\n");
++        err = 1;
++    }
++    while (xmlTextReaderRead(reader) == 1)
++        ;
++    xmlFreeTextReader(reader);
++    xmlFreeDoc(doc);
++
++#ifdef LIBXML_VALID_ENABLED
++    /* Reuse in the middle of a document validated against its DTD */
++    reader = xmlReaderForMemory("<ph/>", 5, NULL, NULL, 0);
++    testReaderReuseRead(reader,
++        "<!DOCTYPE doc [<!ELEMENT doc (a)><!ELEMENT a EMPTY>]><doc><a/>",
++        XML_PARSE_DTDVALID, NULL);
++    if (testReaderReuseRead(reader, "<x/>", 0, NULL) != 0) {
++        fprintf(stderr, "Reader reuse after DTD validation failed\n");
++        err = 1;
++    }
++    xmlFreeTextReader(reader);
++#endif
++
++    /* Reuse after reading the value of a namespace declaration */
++    reader = xmlReaderForMemory("<ph/>", 5, NULL, NULL, 0);
++    testReaderReuseRead(reader, "<a xmlns:p='urn:p'/>", 0, "a");
++    xmlTextReaderMoveToFirstAttribute(reader);
++    xmlTextReaderReadAttributeValue(reader);
++    if (testReaderReuseRead(reader, "<b/>", 0, NULL) != 0) {
++        fprintf(stderr, "Reader reuse after attribute value failed\n");
++        err = 1;
++    }
++    xmlFreeTextReader(reader);
++
++    return err;
++}
++
+ #if defined(LIBXML_SCHEMAS_ENABLED) || defined(LIBXML_RELAXNG_ENABLED)
+ typedef struct {
+     int sawRemote;
+@@ -1838,6 +1962,7 @@ main(void) {
+     err |= testReaderContent();
+ #endif
+     err |= testReader();
++    err |= testReaderReuse();
+ #ifdef LIBXML_SCHEMAS_ENABLED
+     err |= testReaderSchemaResourceLoader();
+     err |= testReaderSchemaEntityExpansion();
+diff --git a/xmlreader.c b/xmlreader.c
+index 2878615..36bc200 100644
+--- a/xmlreader.c
++++ b/xmlreader.c
+@@ -2190,20 +2190,13 @@ xmlFreeTextReader(xmlTextReader *reader) {
+  *									*
+  ************************************************************************/
+ 
+-/**
+- * This method releases any resources allocated by the current instance
+- * changes the state to Closed and close any underlying input.
+- *
+- * @param reader  the xmlTextReader used
+- * @returns 0 or -1 in case of error
++/*
++ * Free the state that belongs to the current document: the fake text
++ * node, the DTD validation stack and the document itself, unless it
++ * was handed to the caller with xmlTextReaderCurrentDoc.
+  */
+-int
+-xmlTextReaderClose(xmlTextReader *reader) {
+-    if (reader == NULL)
+-	return(-1);
+-    reader->node = NULL;
+-    reader->curnode = NULL;
+-    reader->mode = XML_TEXTREADER_MODE_CLOSED;
++static void
++xmlTextReaderFreeDocState(xmlTextReaderPtr reader) {
+     if (reader->faketext != NULL) {
+         xmlFreeNode(reader->faketext);
+         reader->faketext = NULL;
+@@ -2221,13 +2214,31 @@ xmlTextReaderClose(xmlTextReader *reader) {
+ 	    reader->ctxt->vctxt.vstateMax = 0;
+ 	}
+ #endif /* LIBXML_VALID_ENABLED */
+-	xmlStopParser(reader->ctxt);
+ 	if (reader->ctxt->myDoc != NULL) {
+ 	    if (reader->preserve == 0)
+ 		xmlTextReaderFreeDoc(reader, reader->ctxt->myDoc);
+ 	    reader->ctxt->myDoc = NULL;
+ 	}
+     }
++}
++
++/**
++ * This method releases any resources allocated by the current instance
++ * changes the state to Closed and close any underlying input.
++ *
++ * @param reader  the xmlTextReader used
++ * @returns 0 or -1 in case of error
++ */
++int
++xmlTextReaderClose(xmlTextReader *reader) {
++    if (reader == NULL)
++	return(-1);
++    reader->node = NULL;
++    reader->curnode = NULL;
++    reader->mode = XML_TEXTREADER_MODE_CLOSED;
++    xmlTextReaderFreeDocState(reader);
++    if (reader->ctxt != NULL)
++	xmlStopParser(reader->ctxt);
+     if ((reader->input != NULL)  && (reader->allocs & XML_TEXTREADER_INPUT)) {
+ 	xmlFreeParserInputBuffer(reader->input);
+ 	reader->allocs -= XML_TEXTREADER_INPUT;
+@@ -4776,6 +4787,7 @@ xmlTextReaderSetup(xmlTextReader *reader,
+     reader->sax->cdataBlock = xmlTextReaderCDataBlock;
+ 
+     reader->mode = XML_TEXTREADER_MODE_INITIAL;
++    reader->state = XML_TEXTREADER_START;
+     reader->node = NULL;
+     reader->curnode = NULL;
+     if (input != NULL) {
+@@ -4802,6 +4814,9 @@ xmlTextReaderSetup(xmlTextReader *reader,
+ 	    xmlParserInputPtr inputStream;
+ 	    xmlParserInputBufferPtr buf;
+ 
++	    xmlTextReaderFreeDocState(reader);
++	    reader->preserve = 0;
++	    reader->preserves = 0;
+ 	    xmlCtxtReset(reader->ctxt);
+ 	    buf = xmlAllocParserInputBuffer(XML_CHAR_ENCODING_NONE);
+ 	    if (buf == NULL) return(-1);
+@@ -5178,6 +5193,9 @@ xmlReaderNewWalker(xmlTextReader *reader, xmlDoc *doc)
+     if (reader->input != NULL) {
+         xmlFreeParserInputBuffer(reader->input);
+     }
++    xmlTextReaderFreeDocState(reader);
++    reader->preserve = 0;
++    reader->preserves = 0;
+     if (reader->ctxt != NULL) {
+ 	xmlCtxtReset(reader->ctxt);
+     }
+-- 
+2.53.0
+

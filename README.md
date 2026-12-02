@@ -61,6 +61,7 @@ A Dolby Vision player decodes the film, puts its layers together and sends the p
 - **Native Dolby Vision over HDMI.** Each picture is rebuilt as the Dolby Vision specification defines it, including the full enhancement layer (FEL) of profile 7, and sent with its metadata for every frame. The TV does its own Dolby Vision processing, as with a certified player (its "Standard" or "TV-led" mode). Profiles 5, 7 (FEL and MEL) and 8.1.
 - **NVIDIA, AMD and Intel graphics,** graphics cards and integrated graphics alike: NVIDIA with its open kernel modules, and the GeForce GTX 900 and GTX 10 cards and the TITAN V with NVIDIA's driver 580.
 - **A player information page that a person can read.** Press O on a keyboard, or the red key of a TV remote that sends keys over HDMI-CEC. It says whether the video plays as intended, what the file carries, what Hades does with it and what reaches your TV, and names any of your settings that make the picture differ from what the film carries, with a button that puts them back. O, then OK, changes how the video goes out while it plays.
+- **The light of a whole film at a glance.** For a Dolby Vision film on a disk of this device, the Dolby Vision page of the player information draws a graph of the brightest frame and the average light of each moment, from the metadata of every frame, and shows where you are in it.
 - **Dolby Vision where native output is not possible:** shown as HDR10 (always for profile 5, whose base picture cannot be watched on its own, and for profile 7 if you turn it on), mapped by Hades for a TV input in game mode (Low-Latency), or with the older HDMI 1.4b signalling for the TVs of 2016 that ask for it. Zoom, vertical shift and stretching keep native Dolby Vision.
 - **Dolby Vision through more connections:** a passive DisplayPort adaptor (DP++) that identifies itself as HDMI, the DisplayPort-to-HDMI converter of a mini PC's board, and the converter of a USB-C hub (an expert choice), as a Chromebook reaches a TV.
 - **Compare with a licensed player on your own TV.** *Check this setup* has an A/B comparison of native Dolby Vision as Hades sends it and as licensed players send it, with a test clip that it can also copy to a USB drive for the TV's own player. Expert choices send the metadata in the form that licensed set-top boxes use; nothing changes by default.
@@ -89,6 +90,9 @@ A Dolby Vision player decodes the film, puts its layers together and sends the p
 - **Upscalers,** an expert choice: RAVU, FSRCNNX 8, FSRCNNX 16 or AiUpscale rebuild the fine detail of a video smaller than the screen, such as 1080p on a 4K TV, with a choice of its own for animation. While a video plays, the Video page of the player information (O) has a button for them.
 - **The frame of the video, saved alone:** Shift+Print Screen, or *Save the frame of the video* in the video settings of the player, saves the frame of the film without menus or subtitles, at the video's own size, with an SDR copy beside it when it is HDR.
 - **Subtitles in the black bars,** an option: for a film wider than the screen, such as a 2.39:1 film on a 16:9 TV, subtitles go into the bar under the picture so that they never cover it.
+- **Subtitles that follow the speech,** an option: subtitles that you add from a file or download are moved while the video plays so that they appear with the dialogue, whether they were made with a delay, for another frame rate or for another cut of the film.
+- **Test patterns for calibration** in SDR, HDR10 and Dolby Vision (PLUGE, clipping, grey ramp and windows, colours), played through the same path as your videos, with every sample coded without loss.
+- **HDR photos in HDR:** an AVIF or HEIF photo in PQ or HLG goes out as HDR10 or HLG on an HDR display, in the slideshow too.
 
 ### For a home cinema
 
@@ -112,6 +116,7 @@ A Dolby Vision player decodes the film, puts its layers together and sends the p
 - **Subtitles and menus in front of the picture.** Where a 3D video carries no depth for its subtitles (MV-HEVC, side by side, top and bottom, and Blu-ray remuxes without it), Hades measures how near the picture comes where a subtitle goes and places the subtitle just in front, within a comfortable limit. The menus and the player information open in front of the picture too.
 - **HDR in 3D** shows in both eyes, and a Dolby Vision 3D film (profile 20) plays in 3D, each view rebuilt from its Dolby Vision metadata as HDR10 or SDR, since no display takes Dolby Vision in 3D. Whether a display shows HDR in 3D is decided display by display: SDR until *Check this setup > 3D: HDR* has asked you, then what you saw.
 - **Side by side and top and bottom of a 2160p mode** go out at 2160p where the display declares 3D there, and at 1080p with the 3D signal where it declares 3D only up to 1080p, so that the TV switches to 3D by itself; on NVIDIA at 24 to 30 Hz too.
+- **Passive 3D TVs and AR glasses:** 3D can also go out interlaced, each eye on every other line of a TV whose glasses have no batteries, or side by side with each eye whole in a picture twice as wide (3840x1080, 3840x1200 or 7680x2160).
 
 ### Sound
 
@@ -130,7 +135,7 @@ A Dolby Vision player decodes the film, puts its layers together and sends the p
 - **Your display, set up from what it declares.** At the first start, *Your display* asks only what no display says of itself (whether it is a projector, and how bright, and whether you want HDR or SDR), says what Hades found (the display, a sound bar or receiver in between, the HDMI-CEC remote), and sets the picture to match.
 - **A check of your setup.** *Check this setup* plays test pictures in SDR, HDR10, HLG and Dolby Vision, each speaker in turn and a chime in each sound format, and, on a 3D display, asks the graphics driver whether it takes frame packing and plays a frame packing clip; it says what went out, asks what you saw or heard, and switches on the sound formats that you heard.
 - **Share my results** gives one line about your setup and the results of the check, for the forum or an issue, without serial numbers or addresses.
-- **Settings in the order of what goes out,** each with help in plain words: *System > Display* goes from Kodi's own settings to HDR, Dolby Vision, projectors and the colour depth, with each setting under the one it depends on.
+- **Settings where you look for them,** each with help in plain words: Dolby Vision, HDR, the projector and picture calibration have categories of their own in *Settings > System*, next to Display, and *Reset the settings of LibreELEC Hades* puts the options that Hades adds back to their defaults.
 
 ### Made for a PC
 
@@ -173,6 +178,8 @@ What the boot menu offers:
 | Run (internal disks read-only) | Shows the internal disks, mounted read-only, and starts devices as LibreELEC does. |
 | Live | Settings and add-ons stay in memory only and are gone at power off. |
 | Installer | Installs Hades on a disk that you choose, erasing it. It asks twice first, and it is never the entry that starts by itself. |
+
+**A PC for Hades alone,** without Windows: write the image to a USB drive as above, start the PC from it and choose *Installer* in the boot menu. It installs Hades on the internal disk that you choose, erasing it, and from then on the PC starts Hades from that disk, without the USB drive.
 
 ### Windows and Hades on one PC
 
@@ -305,7 +312,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 - [Changelog](CHANGELOG.md): what changed in each version.
 - [Credits](CREDITS.md): whose code, findings and ideas are in Hades, with the source of each.
 
-Versions in 1.2.1: Linux 7.4-rc4 (a release candidate of Linux 7.4), Kodi 22 (the `Piers` branch after 22.0rc2, up to e1f5bbb647), FFmpeg 9.1 (with fixes from `master`), Mesa 26.3.1, libplacebo (bfdb8dec6ef6), NVIDIA 620.73.04 and, for the GeForce GTX 900 and GTX 10 cards and the TITAN V, NVIDIA 580.196.11, and OpenJDK 27.0.1.1 for Blu-ray Java menus, on LibreELEC `master` (13.0 development, up to c301806e95fc). LibreELEC has not released version 13.
+Versions in 1.3: Linux 7.4-rc5 (a release candidate of Linux 7.4), Kodi 22 (the `Piers` branch after 22.0rc2, up to cbe6334ad598), FFmpeg 9.1 (with fixes from `master`), Mesa 26.3.1, libplacebo (01097db3b288), NVIDIA 620.73.04 and, for the GeForce GTX 900 and GTX 10 cards and the TITAN V, NVIDIA 580.196.11, and OpenJDK 27.0.1.1 for Blu-ray Java menus, on LibreELEC `master` (13.0 in development, after 13.0 Beta 1, up to c24e955fc544). LibreELEC 13.0 is not a final release yet.
 
 ## Building from source
 
@@ -323,7 +330,7 @@ Good to know:
 - Everything in the image is compiled from source, except the files that [NOTICE.md](NOTICE.md) names (NVIDIA's closed parts and the BIOS boot files of syslinux, as LibreELEC takes them) and the firmware. The test clips of *Check this setup* are made during the build, with x265 and FFmpeg built for the build machine; no encoder goes into the image.
 - The dates written into a build come from the time of its commit (`SOURCE_DATE_EPOCH`), so that builds of the same commit can be compared byte for byte.
 - A clean build takes 20 to 45 minutes on a 32-thread machine, much longer on a small one. My builds run without network access, from sources fetched and verified beforehand.
-- **If you change the tree and share your build, give it your own name** (`BUILDER_NAME=<your name> make image`) and say that it is yours. Without one, the build calls itself "Hades 1.2.1".
+- **If you change the tree and share your build, give it your own name** (`BUILDER_NAME=<your name> make image`) and say that it is yours. Without one, the build calls itself "Hades 1.3".
 - The Windows installer is a small C# program in `tools/hades-installer/`. `build.ps1` builds it with the compiler that Windows already has, as `LibreELEC-Hades-Installer.exe`, the one that is published, and `LibreELEC-Hades-Installer-tests.exe`, the same installer with the self-tests for developers.
 - The pictures of this README are in `docs/images`, with the script that draws the header, the version and the diagrams from the mark of the build.
 
@@ -334,8 +341,9 @@ LibreELEC Hades is built on LibreELEC and Kodi, and on the work of many people. 
 - **CroqueMr's Dolby Vision fork of LibreELEC, and its contributors** ([CroqueMr/libreelec-CB1](https://github.com/CroqueMr/libreelec-CB1)), where Dolby Vision on a PC began and where this work started: its Dolby Vision module for Kodi, from which the Dolby Vision output of Hades grew, its Dolby Vision output for Intel graphics, its changes to FFmpeg and libplacebo, and the ideas of several features.
 - **Dom Cobley (popcornmix)** and **cinemaONE**, for the decoding of 3D Blu-ray video and 3D over HDMI on AMD graphics.
 - **quietvoid** ([dovi_tool](https://github.com/quietvoid/dovi_tool) and [hdr10plus_tool](https://github.com/quietvoid/hdr10plus_tool)), the references for the Dolby Vision and HDR10+ metadata, and **CoreELEC**, read for the layouts of the HDMI packets.
-- **YBLOD and big-fella**, **Felix Oghină**, **harment**, **Rudi Heitbaum**, **Daniil Gentili**, and **pannal, avdvplus, SamuriHL, matthane and Portisch** of the CoreELEC builds, for code, findings and ideas; **CorentinB, ashlar, fandangos, ht2tweak, mephis** and others for ideas and findings.
+- **YBLOD and big-fella**, **Felix Oghină**, **harment**, **Rudi Heitbaum**, **Daniil Gentili**, and **pannal, avdvplus, SamuriHL, matthane, primez, v-lix and Portisch** of the CoreELEC builds, for code, findings and ideas; **CorentinB, ashlar, fandangos, ht2tweak, mephis, Bald PI, LIANG 945** and others for ideas and findings.
 - **Bin Jin, igv and Alexkral**, whose upscalers are shipped unchanged.
+- **Daniel Pirch**, whose libfvad, WebRTC's voice activity detector as a library, finds the speech that subtitles are matched to.
 - **Everyone who tried Hades and said what they saw**: their results are in [What has been tested](docs/tested.md).
 
 [NOTICE.md](NOTICE.md) gives the licence of each part.

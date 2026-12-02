@@ -1,4 +1,4 @@
-From 2a38c331198edc99e9b97ae863d30fa9c522cf93 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 28 Oct 2026 21:18:05 +0000
 Subject: [PATCH] gles: the GUI over HDR converted exactly, without crushing
@@ -34,17 +34,21 @@ not cover keeps its bits. Six mutations of the new shader (a 2.4 power for the E
 white not taken in PQ or in HLG, the LUTs, the alpha not squared) are caught. Packed in the Dolby
 Vision tunnel as the menus are, the codes of known GUI colours are those of the exact conversion
 within one code of 4096.
+
+[On Kodi cbe6334: 26090b9263d6 samples the LUTs at the centres of their
+texels, which is what stays without highp. The measurements above are of
+the LUTs before it.]
 ---
- .../shaders/GLES/2.0/gles_gui_composite.frag  | 60 ++++++++++++++++++-
+ .../shaders/GLES/2.0/gles_gui_composite.frag  | 61 ++++++++++++++++++-
  .../rendering/gles/GuiCompositeShaderGLES.cpp | 12 ++++
  xbmc/rendering/gles/GuiCompositeShaderGLES.h  |  7 +++
- 3 files changed, 78 insertions(+), 1 deletion(-)
+ 3 files changed, 79 insertions(+), 1 deletion(-)
 
 diff --git a/system/shaders/GLES/2.0/gles_gui_composite.frag b/system/shaders/GLES/2.0/gles_gui_composite.frag
-index 7479730..c5a7f90 100644
+index 1c66be1f263c1ca227578163bff5bcb7abacdc5f..3b2a85a5932c27d9af659addb0e46f54f30c31c8 100644
 --- a/system/shaders/GLES/2.0/gles_gui_composite.frag
 +++ b/system/shaders/GLES/2.0/gles_gui_composite.frag
-@@ -8,20 +8,68 @@
+@@ -8,20 +8,69 @@
  
  #version 100
  
@@ -53,7 +57,8 @@ index 7479730..c5a7f90 100644
 +// BT.2020 in linear light, and the PQ or HLG signal of that light, all in highp. The LUTs of 256
 +// entries, linear in light and sampled off the centres of their texels, darkened the dark tones of the
 +// GUI by up to a third of the PQ range (a grey of sRGB code 13 at 12-bit luma 494 where it is 746,
-+// code 1 black), and the more the brighter the GUI white. Without highp the LUTs stay, as before.
++// code 1 black), and the more the brighter the GUI white. Without highp the LUTs stay, as before, now
++// sampled at the centres of their texels.
 +#if defined(GL_FRAGMENT_PRECISION_HIGH)
 +#define KODI_GUI_EXACT 1
 +precision highp float;
@@ -65,7 +70,7 @@ index 7479730..c5a7f90 100644
 +#endif
 +varying vec2 v_tex;
  uniform sampler2D u_lutDegamma; // sRGB -> linear LUT (IEC 61966-2-1)
- uniform sampler2D u_lutTF;      // linear -> PQ LUT (1024 entries, sdrPeak baked in)
+ uniform sampler2D u_lutTF;      // linear -> PQ LUT (256 entries, sdrPeak baked in)
  uniform float u_ootfGamma;      // HLG: OOTF gamma (1.2 for BT.2100 1000-nit ref)
                                  // PQ: 0.0 (use LUT path instead)
 +#if defined(KODI_GUI_EXACT)
@@ -114,7 +119,7 @@ index 7479730..c5a7f90 100644
  
  void main()
  {
-@@ -33,12 +81,18 @@ void main()
+@@ -33,6 +82,11 @@ void main()
    if (gui.a == 0.0)
      discard;
  
@@ -124,16 +129,17 @@ index 7479730..c5a7f90 100644
 +    linear *= u_hlgWhite;
 +#else
    // sRGB -> linear via LUT (IEC 61966-2-1 EOTF, replaces inline pow)
+   vec3 lutCoord = (clamp(gui.rgb, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
    vec3 linear = vec3(
-     texture2D(u_lutDegamma, vec2(gui.r, 0.5)).r,
-     texture2D(u_lutDegamma, vec2(gui.g, 0.5)).r,
-     texture2D(u_lutDegamma, vec2(gui.b, 0.5)).r
+@@ -40,6 +94,7 @@ void main()
+     texture2D(u_lutDegamma, vec2(lutCoord.g, 0.5)).r,
+     texture2D(u_lutDegamma, vec2(lutCoord.b, 0.5)).r
    );
 +#endif
  
    // BT.709 -> BT.2020 gamut mapping
    linear = bt709_to_bt2020 * linear;
-@@ -70,12 +124,16 @@ void main()
+@@ -71,6 +126,9 @@ void main()
    }
    else
    {
@@ -141,17 +147,18 @@ index 7479730..c5a7f90 100644
 +    result = forwardPQ(linear * u_pqPeak);
 +#else
      // PQ path: LUT lookup (sdrPeak baked into LUT range)
+     lutCoord = (clamp(linear, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
      result = vec3(
-       texture2D(u_lutTF, vec2(linear.r, 0.5)).r,
-       texture2D(u_lutTF, vec2(linear.g, 0.5)).r,
-       texture2D(u_lutTF, vec2(linear.b, 0.5)).r
+@@ -78,6 +136,7 @@ void main()
+       texture2D(u_lutTF, vec2(lutCoord.g, 0.5)).r,
+       texture2D(u_lutTF, vec2(lutCoord.b, 0.5)).r
      );
 +#endif
    }
  
    // Limited-range encoding at the BO write boundary. Canonical normalized
 diff --git a/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp b/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
-index 105c1ce..ccd5c8f 100644
+index 105c1ce7861aed9e2f9a4033a2363071f1ed4361..ccd5c8fb55a5c1e5bca9887a8104eba7efd946cf 100644
 --- a/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
 +++ b/xbmc/rendering/gles/GuiCompositeShaderGLES.cpp
 @@ -63,6 +63,9 @@ void CGuiCompositeShaderGLES::OnCompiledAndLinked()
@@ -202,7 +209,7 @@ index 105c1ce..ccd5c8f 100644
    return true;
  }
 diff --git a/xbmc/rendering/gles/GuiCompositeShaderGLES.h b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
-index 4f4f4c3..71b6d96 100644
+index 4f4f4c35285fd34086df8f1aa16ea5a00763bdbe..71b6d96362c89c6c559d4ce43053858dbddb8f65 100644
 --- a/xbmc/rendering/gles/GuiCompositeShaderGLES.h
 +++ b/xbmc/rendering/gles/GuiCompositeShaderGLES.h
 @@ -48,6 +48,11 @@ private:
@@ -224,6 +231,3 @@ index 4f4f4c3..71b6d96 100644
 +  GLint m_hPqPeak{-1};
 +  GLint m_hHlgWhite{-1};
  };
--- 
-2.53.0
-

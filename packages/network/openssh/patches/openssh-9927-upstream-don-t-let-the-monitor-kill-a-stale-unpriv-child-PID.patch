@@ -1,0 +1,104 @@
+From dca5a910317eb8d9c287755e131d68cad9637c8b Mon Sep 17 00:00:00 2001
+From: "djm@openbsd.org" <djm@openbsd.org>
+Date: Thu, 26 Nov 2026 22:16:57 +0000
+Subject: [PATCH] upstream: don't let the monitor kill a stale unpriv child PID
+
+Anthropic ANT-2026-6V17471X
+
+OpenBSD-Commit-ID: 147b5c13afc322cb5ec6568d74dc767e26a34379
+
+Upstream: https://github.com/openssh/openssh-portable/commit/dca5a910317eb8d9c287755e131d68cad9637c8b
+(cherry picked from commit dca5a910317eb8d9c287755e131d68cad9637c8b)
+[Hades: without the changes of the $OpenBSD$ version line of each file.]
+---
+ monitor.c      |  5 +++++
+ monitor.h      |  1 +
+ monitor_wrap.c | 10 ++++++++++
+ sshd-session.c |  5 +++--
+ 4 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/monitor.c b/monitor.c
+index 62e131ed3571..c370299a4508 100644
+--- a/monitor.c
++++ b/monitor.c
+@@ -376,6 +376,7 @@ monitor_child_preauth(struct ssh *ssh, struct monitor *pmonitor)
+ 			continue;
+ 		fatal_f("waitpid: %s", strerror(errno));
+ 	}
++	pmonitor->m_child_reaped = 1;
+ 	if (WIFEXITED(status)) {
+ 		if (WEXITSTATUS(status) != 0)
+ 			fatal_f("preauth child %ld exited with status %d",
+@@ -1813,6 +1814,10 @@ mm_answer_term(struct ssh *ssh, int sock, struct sshbuf *req)
+ 		sshpam_cleanup();
+ #endif
+ 
++	/* Don't forward signals to the child's PID once it has been reaped */
++	ssh_signal(SIGHUP, SIG_IGN);
++	ssh_signal(SIGTERM, SIG_IGN);
++	ssh_signal(SIGINT, SIG_IGN);
+ 	while (waitpid(pmonitor->m_pid, &status, 0) == -1)
+ 		if (errno != EINTR)
+ 			exit(1);
+diff --git a/monitor.h b/monitor.h
+index fe0b00b2ef8d..f0b35fb04dc8 100644
+--- a/monitor.h
++++ b/monitor.h
+@@ -77,6 +77,7 @@ struct monitor {
+ 	int			 m_log_sendfd;
+ 	struct kex		**m_pkex;
+ 	pid_t			 m_pid;
++	int			 m_child_reaped;
+ };
+ 
+ struct monitor *monitor_init(void);
+diff --git a/monitor_wrap.c b/monitor_wrap.c
+index 9870d848dbcb..72af2d39027c 100644
+--- a/monitor_wrap.c
++++ b/monitor_wrap.c
+@@ -123,12 +123,22 @@ mm_reap(void)
+ 
+ 	if (!mm_is_monitor())
+ 		return;
++	/*
++	 * Once the child has been reaped its PID may be reused by an
++	 * unrelated process, so stop forwarding signals to it and record
++	 * that it is gone for cleanup_exit(). m_pid must remain set as
++	 * mm_is_monitor() depends on it.
++	 */
++	ssh_signal(SIGHUP, SIG_IGN);
++	ssh_signal(SIGTERM, SIG_IGN);
++	ssh_signal(SIGINT, SIG_IGN);
+ 	while (waitpid(pmonitor->m_pid, &status, 0) == -1) {
+ 		if (errno == EINTR)
+ 			continue;
+ 		pmonitor->m_pid = -1;
+ 		fatal_f("waitpid: %s", strerror(errno));
+ 	}
++	pmonitor->m_child_reaped = 1;
+ 	if (WIFEXITED(status)) {
+ 		if (WEXITSTATUS(status) != 0) {
+ 			debug_f("child exited with status %d",
+diff --git a/sshd-session.c b/sshd-session.c
+index f9114cfcd6e9..0a951e5ff8d2 100644
+--- a/sshd-session.c
++++ b/sshd-session.c
+@@ -374,6 +374,7 @@ privsep_postauth(struct ssh *ssh, Authctxt *authctxt)
+ 	/* New socket pair */
+ 	monitor_reinit(pmonitor);
+ 
++	pmonitor->m_child_reaped = 0;
+ 	pmonitor->m_pid = fork();
+ 	if (pmonitor->m_pid == -1)
+ 		fatal("fork of unprivileged child failed");
+@@ -1341,8 +1342,8 @@ cleanup_exit(int i)
+ {
+ 	if (the_active_state != NULL && the_authctxt != NULL) {
+ 		do_cleanup(the_active_state, the_authctxt);
+-		if (privsep_is_preauth &&
+-		    pmonitor != NULL && pmonitor->m_pid > 1) {
++		if (privsep_is_preauth && pmonitor != NULL &&
++		    pmonitor->m_pid > 1 && !pmonitor->m_child_reaped) {
+ 			debug("Killing privsep child %d", pmonitor->m_pid);
+ 			if (kill(pmonitor->m_pid, SIGKILL) != 0 &&
+ 			    errno != ESRCH) {

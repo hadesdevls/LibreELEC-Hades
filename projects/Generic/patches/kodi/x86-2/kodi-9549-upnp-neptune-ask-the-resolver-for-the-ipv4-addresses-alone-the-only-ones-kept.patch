@@ -1,0 +1,53 @@
+From efb82a8750fc214de62ce46e15d98cfec8b4cb2d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:10:36 +0000
+Subject: [PATCH] [upnp] Neptune: ask the resolver for the IPv4 addresses
+ alone, the only ones kept
+
+NPT_NetworkNameResolver::Resolve() calls getaddrinfo() without hints, that
+is for both families, and keeps only the IPv4 addresses: Kodi builds
+Neptune without NPT_CONFIG_ENABLE_IPV6. The lookup of both families waits
+for the IPv6 answer too, and a resolver that never answers IPv6 queries
+(AAAA) holds it for its timeout once per attempt, 15 s with one nameserver
+on a system that has an IPv6 address, for an answer that is thrown away.
+
+Without NPT_CONFIG_ENABLE_IPV6 the lookup now asks for IPv4 alone, with the
+flags that a lookup without hints has in glibc (AI_V4MAPPED and
+AI_ADDRCONFIG): the same addresses, without the wait. A name with IPv6
+addresses only failed before as well, with NPT_ERROR_NO_SUCH_NAME from
+NPT_IpAddress::ResolveName(); it now fails with NPT_ERROR_HOST_UNKNOWN,
+which no caller tells apart.
+---
+ .../Neptune/Source/System/Bsd/NptBsdResolver.cpp   | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/lib/libUPnP/Neptune/Source/System/Bsd/NptBsdResolver.cpp b/lib/libUPnP/Neptune/Source/System/Bsd/NptBsdResolver.cpp
+index 62e540f..d92dff6 100644
+--- a/lib/libUPnP/Neptune/Source/System/Bsd/NptBsdResolver.cpp
++++ b/lib/libUPnP/Neptune/Source/System/Bsd/NptBsdResolver.cpp
+@@ -93,9 +93,21 @@ NPT_NetworkNameResolver::Resolve(const char*              name,
+     //hints.ai_socktype = SOCK_STREAM;
+     //hints.ai_flags    = AI_DEFAULT;
+     struct addrinfo *infos = NULL;
++#if defined(NPT_CONFIG_ENABLE_IPV6)
++    const struct addrinfo* hints = NULL;
++#else
++    // Only IPv4 addresses are kept below: the lookup asks for them alone, with the flags of a
++    // lookup without hints. A lookup of both families waits for the IPv6 answer too, and a
++    // resolver that never gives it leaves it waiting for its timeout once per attempt (15 s).
++    struct addrinfo ipv4_hints;
++    NPT_SetMemory(&ipv4_hints, 0, sizeof(ipv4_hints));
++    ipv4_hints.ai_family = AF_INET;
++    ipv4_hints.ai_flags  = AI_V4MAPPED | AI_ADDRCONFIG;
++    const struct addrinfo* hints = &ipv4_hints;
++#endif
+     int result = getaddrinfo(name,  /* hostname */
+                              NULL,  /* servname */
+-                             NULL,  /* hints    */
++                             hints, /* hints    */
+                              &infos /* res      */);
+     if (result != 0) {
+         return MapGetAddrInfoErrorCode(result);
+-- 
+2.53.0
+

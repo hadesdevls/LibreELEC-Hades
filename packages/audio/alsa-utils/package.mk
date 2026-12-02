@@ -5,7 +5,7 @@
 PKG_NAME="alsa-utils"
 PKG_VERSION="1.2.16"
 PKG_SHA256="092399d5e8749a1d5e188e393157521cec4b75693b60ebb79bbce728cff2232c"
-PKG_LICENSE="GPL-2.0-or-later"
+PKG_LICENSE="GPL-2.0-or-later AND GPL-2.0-only AND BSD-3-Clause"
 PKG_SITE="https://www.alsa-project.org/"
 PKG_URL="https://www.alsa-project.org/files/pub/utils/alsa-utils-${PKG_VERSION}.tar.bz2"
 PKG_DEPENDS_TARGET="toolchain alsa-lib ncurses systemd"

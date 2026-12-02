@@ -3,11 +3,15 @@
 # Copyright (C) 2018-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="e2fsprogs"
-PKG_VERSION="1.47.4"
-PKG_SHA256="fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b"
+# Hades: the maint branch after 1.47.4 (2026-11-27, 134 commits: fixes that no release has yet), and in patches/ the
+# 12 later fixes of e2fsck and libext2fs that are only in the repository of its author (and 9907 and 9911, which
+# they need to apply). With 1.47.5, go back to the
+# release (https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.5/) and drop the patches it has
+PKG_VERSION="f3c16ef21a2e8ef762e995033e53f60225f503c4"
+PKG_SHA256="1c4e773f16b10d39baa37d71c67a03aec9e0baeaaa73a744297b9ce01884f2b8"
 PKG_LICENSE="GPL-2.0-only AND LGPL-2.0-only AND BSD-3-Clause AND MIT"
 PKG_SITE="http://e2fsprogs.sourceforge.net/"
-PKG_URL="https://www.kernel.org/pub/linux/kernel/people/tytso/${PKG_NAME}/v${PKG_VERSION}/${PKG_NAME}-${PKG_VERSION}.tar.xz"
+PKG_URL="https://git.kernel.org/pub/scm/fs/ext2/e2fsprogs.git/snapshot/${PKG_NAME}-${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_HOST="autotools:host"
 PKG_DEPENDS_TARGET="autotools:host gcc:host"
 PKG_DEPENDS_INIT="autotools:host gcc:host"

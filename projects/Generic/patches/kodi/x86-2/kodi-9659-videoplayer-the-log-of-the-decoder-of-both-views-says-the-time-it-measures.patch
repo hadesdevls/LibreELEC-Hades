@@ -1,0 +1,102 @@
+From f7cdabe26cdb25d2c6f4449db83d9c733acf5908 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:21:55 +0000
+Subject: [PATCH] [VideoPlayer] The log of the decoder of both views says the
+ time it measures
+
+Every two seconds at first, and every minute after, the log said how fast
+the decoder of both views of a 3D stream (MV-HEVC, MVC) was: "gives 74.0
+pictures of two views a second of its work", and 17000 in the next window.
+What KODI::MULTIVIEW::Worked() measures is the time that the player waited in
+the decoder (sending it packets, asking it for pictures), not the time that a
+picture takes to decode: the decoder's threads, and the graphics card where
+it decodes the base view, work ahead while the player waits for other things,
+so that a decoder that keeps up keeps the player waiting a fraction of a
+millisecond, and the figure jumped by the hundreds. It was read as the speed
+of the processor's decoder alone, without the graphics card's share.
+
+The line now says the time that the player waited a picture next to the time
+of a picture of the video, and whether the decoder held the playback back
+(a slow window, the verdict of Worked() itself) or kept ahead
+(KODI::MULTIVIEW::SayWork()). What Worked() measures and decides does not
+change.
+---
+ .../DVDCodecs/Video/MultiviewPacker.cpp       | 17 ++++++++---
+ xbmc/cores/VideoPlayer/MultiviewChoice.h      | 30 +++++++++++++++++++
+ 2 files changed, 43 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+index 147355d..60b2342 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.cpp
+@@ -527,13 +527,22 @@ void CMultiviewPacker::Paced(bool late, bool judged, double busyMs, double fps)
+   const bool slow = KODI::MULTIVIEW::Worked(m_work, busyMs, fps, judged);
+   // Hades: how fast the decoder of both views is, said now and then (where its base view comes
+   // from the graphics card too: KODI::MULTIVIEW::HybridBase)
++  // (Hades: as the time that the player waited a picture, which is what is measured: SayWork())
+   if (inWindow + 1 == KODI::MULTIVIEW::WORK_WINDOW && m_work.inWindow == 0 &&
+       (++m_workWindows <= 3 || m_workWindows % 30 == 0))
++  {
++    const KODI::MULTIVIEW::WorkSaid said = KODI::MULTIVIEW::SayWork(m_work, fps);
+     CLog::Log(LOGINFO,
+-              "CMultiviewPacker: the decoder of both views gives {:.1f} pictures of two views a "
+-              "second of its work (window {} of {} pictures since the start or a seek); the "
+-              "video has {:.3f}",
+-              m_work.rate, m_workWindows, KODI::MULTIVIEW::WORK_WINDOW, fps);
++              "CMultiviewPacker: the player waited {:.2f} ms a picture for the decoder of both "
++              "views (window {} of {} pictures since the start or a seek), against {:.2f} ms a "
++              "picture of the video ({:.3f} a second): {}",
++              said.waitedMs, m_workWindows, KODI::MULTIVIEW::WORK_WINDOW, said.pictureMs, fps,
++              said.holdsBack
++                  ? "the decoder holds the playback back"
++                  : "the decoder keeps ahead (its threads, and the graphics card where it decodes "
++                    "the base view, work while the player waits for other things: this is the "
++                    "time it waited, not the time a picture takes to decode)");
++  }
+   if (slow)
+   {
+     m_slow = true;
+diff --git a/xbmc/cores/VideoPlayer/MultiviewChoice.h b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+index 5316e47..88c8653 100644
+--- a/xbmc/cores/VideoPlayer/MultiviewChoice.h
++++ b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+@@ -1922,6 +1922,36 @@ inline bool Worked(Work& work, double busyMs, double fps, bool judged)
+   return work.slowWindows >= WORK_SLOW_WINDOWS;
+ }
+ 
++//! Hades: what the last window of Worked() measured, as the log says it (CMultiviewPacker::Paced())
++struct WorkSaid
++{
++  double waitedMs{0.0}; //!< the time the player waited for the decoder, a picture on average
++  double pictureMs{0.0}; //!< the time of a picture of the video
++  bool holdsBack{false}; //!< a slow window: the decoder holds the playback back (Worked())
++};
++
++/*!
++ * \brief Hades: the last window of Worked(), for the log
++ *
++ * What is measured is the time that the player waited in the decoder, not the time that a picture
++ * takes to decode: the decoder's threads, and the graphics card where it decodes the base view
++ * (HybridBase), work ahead while the player waits for other things (the display, its source), so
++ * that a decoder that keeps up keeps the player waiting a fraction of a millisecond. Said as a rate
++ * ("pictures of two views a second of its work"), that went from 74 to 17000 a second from one
++ * window to the next, and was read as the speed of the decoder of the processor alone, without the
++ * graphics card's share. As a time a picture next to the time of a picture of the video, it says
++ * what it is: only where the player waits longer than that (a slow window) is the decoder what holds
++ * the playback back, and only then is the time that of its work.
++ */
++inline WorkSaid SayWork(const Work& work, double fps)
++{
++  WorkSaid said;
++  said.waitedMs = work.rate > 0.0 && work.rate < 1.0e9 ? 1000.0 / work.rate : 0.0;
++  said.pictureMs = fps > 0.0 ? 1000.0 / fps : 0.0;
++  said.holdsBack = fps > 0.0 && work.rate < WORK_MARGIN * fps;
++  return said;
++}
++
+ //! @}
+ 
+ /*!
+-- 
+2.53.0
+

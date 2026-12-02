@@ -1,0 +1,46 @@
+From 94bb6f715a672d21ca3b39b859722bf5774afed6 Mon Sep 17 00:00:00 2001
+From: Razvan Cojocaru <razvanc@mailbox.org>
+Date: Fri, 13 Nov 2026 17:13:01 +0100
+Subject: [PATCH] ssl_openssl: free what PKCS12_parse() returns
+
+tls_ctx_load_pkcs12() never released its references to the
+certificate, key and CA stack, leaking them on every SSL context
+setup. The context takes its own references, except for extra chain
+certificates, which it takes over.
+
+Change-Id: I387f652ecba92283a272610ff0780273c4902996
+Signed-off-by: Razvan Cojocaru <razvanc@mailbox.org>
+Acked-by: Frank Lichtenheld <frank@lichtenheld.com>
+Gerrit URL: https://gerrit.openvpn.net/c/openvpn/+/2183
+Message-Id: <20261113161309.24472-1-gert@greenie.muc.de>
+URL: https://www.mail-archive.com/openvpn-devel@lists.sourceforge.net/msg41268.html
+Signed-off-by: Gert Doering <gert@greenie.muc.de>
+(cherry picked from commit 09eb959c29b4cd3efc8b565529c965895fcb14cd)
+---
+ src/openvpn/ssl_openssl.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/openvpn/ssl_openssl.c b/src/openvpn/ssl_openssl.c
+index 6bc5d42..1c99c7a 100644
+--- a/src/openvpn/ssl_openssl.c
++++ b/src/openvpn/ssl_openssl.c
+@@ -1080,6 +1080,7 @@ tls_ctx_load_pkcs12(struct tls_root_ctx *ctx, const char *pkcs12_file, bool pkcs
+                 }
+             }
+         }
++        sk_X509_pop_free(ca, X509_free);
+     }
+     else
+     {
+@@ -1100,7 +1101,11 @@ tls_ctx_load_pkcs12(struct tls_root_ctx *ctx, const char *pkcs12_file, bool pkcs
+                 }
+             }
+         }
++        /* the certs now belong to ctx */
++        sk_X509_free(ca);
+     }
++    X509_free(cert);
++    EVP_PKEY_free(pkey);
+     return 0;
+ }
+ 

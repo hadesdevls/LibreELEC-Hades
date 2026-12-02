@@ -1,0 +1,173 @@
+From a59517ff5e3d9278ebd54842dba257ce72bc3e17 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:03:07 +0000
+Subject: [PATCH] [GLES] The video shaders compute at full precision where the
+ GPU has it
+
+The YUV shader of GLES 2.0 (gles_yuv2rgb_basic.frag), the plain filter of a second pass
+(gles_videofilter.frag) and the full-range DRM PRIME shader (gles_shader_rgba_oes.frag) declared
+"precision mediump float", and every video shader read its pictures through samplers of the default
+precision, lowp: the field shader, both scalers, the filter shader of GLES 3.1 and the field shader of
+DRM PRIME too, although they compute in highp.
+
+A GPU may compute mediump, and return what a lowp or mediump sampler reads, as a 16-bit float, whose
+11 bits are not enough for a 10-bit picture. Mesa does so wherever its driver has 16-bit floats:
+radeonsi from GCN 3 on (with a CPU that has F16C), llvmpipe, and zink over a Vulkan driver with
+shaderFloat16 (lower_precision() of the GLSL compiler, for GLSL ES only; texture results by the
+precision of the sampler). Measured on the host's llvmpipe with the HDR10 patterns: 38475168 of
+340829184 flat pixels of 10-bit 4:2:0 came out one code off; with the SDR patterns of 8 bits,
+1464832 of 84018832 pixels. In highp, every one of them is its exact code.
+
+Each of them now takes highp for float and for its samplers where GL_FRAGMENT_PRECISION_HIGH is
+defined (always in GLSL ES 3.x); the shaders that were mediump keep mediump where the GPU has no
+highp in a fragment shader, so they still build there. Those that were highp already stay highp.
+---
+ system/shaders/GLES/2.0/gles_convolution-4x4.frag     |  2 ++
+ system/shaders/GLES/2.0/gles_convolution-6x6.frag     |  2 ++
+ system/shaders/GLES/2.0/gles_shader_rgba_bob_oes.frag |  5 +++--
+ system/shaders/GLES/2.0/gles_shader_rgba_oes.frag     |  8 ++++++++
+ system/shaders/GLES/2.0/gles_videofilter.frag         |  8 ++++++++
+ system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag       | 11 +++++++----
+ system/shaders/GLES/2.0/gles_yuv2rgb_bob.frag         |  2 ++
+ system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag   |  6 ++----
+ 8 files changed, 34 insertions(+), 10 deletions(-)
+
+diff --git a/system/shaders/GLES/2.0/gles_convolution-4x4.frag b/system/shaders/GLES/2.0/gles_convolution-4x4.frag
+index 8186655..a9c2e9c 100644
+--- a/system/shaders/GLES/2.0/gles_convolution-4x4.frag
++++ b/system/shaders/GLES/2.0/gles_convolution-4x4.frag
+@@ -21,6 +21,8 @@
+ #version 100
+ 
+ precision highp float;
++// Hades: the picture's samples and the weights at full precision too (a lowp sample may be a 16-bit float)
++precision highp sampler2D;
+ 
+ uniform sampler2D img;
+ uniform vec2 stepxy;
+diff --git a/system/shaders/GLES/2.0/gles_convolution-6x6.frag b/system/shaders/GLES/2.0/gles_convolution-6x6.frag
+index 35dc516..fe83beb 100644
+--- a/system/shaders/GLES/2.0/gles_convolution-6x6.frag
++++ b/system/shaders/GLES/2.0/gles_convolution-6x6.frag
+@@ -21,6 +21,8 @@
+ #version 100
+ 
+ precision highp float;
++// Hades: the picture's samples and the weights at full precision too (a lowp sample may be a 16-bit float)
++precision highp sampler2D;
+ 
+ uniform sampler2D img;
+ uniform vec2 stepxy;
+diff --git a/system/shaders/GLES/2.0/gles_shader_rgba_bob_oes.frag b/system/shaders/GLES/2.0/gles_shader_rgba_bob_oes.frag
+index 3e95018..3c8feb2 100644
+--- a/system/shaders/GLES/2.0/gles_shader_rgba_bob_oes.frag
++++ b/system/shaders/GLES/2.0/gles_shader_rgba_bob_oes.frag
+@@ -23,8 +23,9 @@
+ #extension GL_OES_EGL_image_external : require
+ 
+ precision highp float;
+-uniform samplerExternalOES m_samp0;
+-uniform samplerExternalOES m_samp1;
++// Hades: the samples at full precision too (a lowp sample may be a 16-bit float)
++uniform highp samplerExternalOES m_samp0;
++uniform highp samplerExternalOES m_samp1;
+ varying vec4 m_cord0;
+ varying vec4 m_cord1;
+ varying lowp vec4 m_colour;
+diff --git a/system/shaders/GLES/2.0/gles_shader_rgba_oes.frag b/system/shaders/GLES/2.0/gles_shader_rgba_oes.frag
+index 2e1013f..9c04d8c 100644
+--- a/system/shaders/GLES/2.0/gles_shader_rgba_oes.frag
++++ b/system/shaders/GLES/2.0/gles_shader_rgba_oes.frag
+@@ -22,8 +22,16 @@
+ 
+ #extension GL_OES_EGL_image_external : require
+ 
++#if defined(GL_FRAGMENT_PRECISION_HIGH)
++// Hades: the video at full precision where the GPU has it. A mediump float, and what a lowp or mediump
++// sampler returns, may be a 16-bit float (Mesa makes them so on radeonsi from GCN 3 on, on llvmpipe and on
++// zink over a Vulkan driver with 16-bit floats), whose 11 bits leave codes of a 10-bit picture one off
++precision highp float;
++uniform highp samplerExternalOES m_samp0;
++#else
+ precision mediump float;
+ uniform samplerExternalOES m_samp0;
++#endif
+ varying vec4 m_cord0;
+ 
+ uniform float m_brightness;
+diff --git a/system/shaders/GLES/2.0/gles_videofilter.frag b/system/shaders/GLES/2.0/gles_videofilter.frag
+index 269cb6d..514d943 100644
+--- a/system/shaders/GLES/2.0/gles_videofilter.frag
++++ b/system/shaders/GLES/2.0/gles_videofilter.frag
+@@ -1,6 +1,14 @@
+ #version 100
+ 
++#if defined(GL_FRAGMENT_PRECISION_HIGH)
++// Hades: the video at full precision where the GPU has it. A mediump float, and what a lowp or mediump
++// sampler returns, may be a 16-bit float (Mesa makes them so on radeonsi from GCN 3 on, on llvmpipe and on
++// zink over a Vulkan driver with 16-bit floats), whose 11 bits leave codes of a 10-bit picture one off
++precision highp float;
++precision highp sampler2D;
++#else
+ precision mediump float;
++#endif
+ 
+ uniform sampler2D img;
+ varying vec2 cord;
+diff --git a/system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag b/system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag
+index 040a729..3f63b96 100644
+--- a/system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag
++++ b/system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag
+@@ -20,11 +20,14 @@
+ 
+ #version 100
+ 
+-precision mediump float;
+-#if defined(KODI_CHROMA) && defined(GL_FRAGMENT_PRECISION_HIGH)
+-// Hades: the samples that the chroma filter weighs, at full precision (a lowp or mediump sample may be
+-// a 16-bit float, and the filter adds up to 36 of them, some with negative weights)
++#if defined(GL_FRAGMENT_PRECISION_HIGH)
++// Hades: the video at full precision where the GPU has it. A mediump float, and what a lowp or mediump
++// sampler returns, may be a 16-bit float (Mesa makes them so on radeonsi from GCN 3 on, on llvmpipe and on
++// zink over a Vulkan driver with 16-bit floats), whose 11 bits leave codes of a 10-bit picture one off
++precision highp float;
+ precision highp sampler2D;
++#else
++precision mediump float;
+ #endif
+ 
+ uniform sampler2D m_sampY;
+diff --git a/system/shaders/GLES/2.0/gles_yuv2rgb_bob.frag b/system/shaders/GLES/2.0/gles_yuv2rgb_bob.frag
+index ab05e40..d49e2b0 100644
+--- a/system/shaders/GLES/2.0/gles_yuv2rgb_bob.frag
++++ b/system/shaders/GLES/2.0/gles_yuv2rgb_bob.frag
+@@ -21,6 +21,8 @@
+ #version 100
+ 
+ precision highp float;
++// Hades: the samples at full precision too (a lowp sample may be a 16-bit float)
++precision highp sampler2D;
+ uniform sampler2D m_sampY;
+ uniform sampler2D m_sampU;
+ uniform sampler2D m_sampV;
+diff --git a/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag b/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag
+index f4dc372..05bb66b 100644
+--- a/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag
++++ b/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag
+@@ -9,11 +9,9 @@
+ #version 310 es
+ 
+ precision highp float;
+-#if defined(KODI_CHROMA)
+-// Hades: the samples that the chroma filter weighs, at full precision (a lowp sample may be a 16-bit
+-// float, and the filter adds up to 36 of them, some with negative weights)
++// Hades: the samples at full precision too (a lowp sample may be a 16-bit float; the filters add up to 36
++// of them, some with negative weights)
+ precision highp sampler2D;
+-#endif
+ 
+ uniform sampler2D m_sampY;
+ uniform sampler2D m_sampU;
+-- 
+2.53.0
+

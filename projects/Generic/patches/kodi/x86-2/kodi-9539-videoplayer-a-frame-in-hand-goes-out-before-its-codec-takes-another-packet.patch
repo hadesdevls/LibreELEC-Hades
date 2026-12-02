@@ -1,0 +1,47 @@
+From b41fcc227b06e61c2bdc51ade5fd94e76811b529 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:26:55 +0000
+Subject: [PATCH] VideoPlayer: a frame in hand goes out before its codec takes
+ another packet
+
+The audio player gives a decoded frame to its output in parts when the
+output does not take it whole at once (as when the output stalls). While
+part of it was still in hand, a message of priority (the player's speed,
+a sync) let the next loop take a packet and give it to the codec. The
+frame is the codec's until it is all out: the passthrough codec parses a
+packet into the buffer that the frame points to, so the rest of the frame
+that went out after that was not the frame.
+
+The packet now goes back to the queue while a frame is in hand, as when
+the codec does not take it, and the player sends the rest of the frame
+first. Nothing else changes: with no frame in hand the packet is taken as
+before.
+---
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 5f838f7..67b43a8 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -673,6 +673,17 @@ void CVideoPlayerAudio::Process()
+         continue;
+       }
+ 
++      // Hades: a frame that is not all out yet goes out before its codec takes another packet: the
++      // frame is the codec's until then (the passthrough codec parses a packet into the buffer that
++      // the frame points to, and makes that buffer again for a larger frame). It is still in hand
++      // here when a message of priority came between its parts (as after its output stalled).
++      if (audioframe.nb_frames > audioframe.framesOut)
++      {
++        m_messageQueue.PutBack(pMsg);
++        onlyPrioMsgs = true;
++        continue;
++      }
++
+       if (!m_pAudioCodec->AddData(*pPacket))
+       {
+         m_messageQueue.PutBack(pMsg);
+-- 
+2.53.0
+

@@ -1,0 +1,85 @@
+From 3a2b212ca8ae3593af4d1ce46567db7fdaee3af9 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:34:54 +0000
+Subject: [PATCH] VideoPlayer: CDVDClock keeps its state under one lock
+
+GetClock(double& absolute) changed the state of the clock (m_systemAdjust,
+m_lastSystemTime, and all that SystemToPlaying() sets after a reset) under
+m_systemsection, while GetClock() and every other function change and read
+it under m_critSection. The video thread reads the clock with the first,
+the audio engine and the audio player with the second, and VideoPlayer
+changes the speed, the pause and the start of the clock meanwhile: two
+threads could change the same values at once, and the video thread could
+read a clock half changed by a resume.
+
+GetClock(double&) now takes m_critSection, as GetClock() does (a recursive
+lock: ErrorAdjust() calls it under that lock). Reset() and the frame time
+that UpdateFramerate() sets for ErrorAdjust() go under it too.
+m_systemsection is left to GetAbsoluteClock(), which reads only what the
+constructor sets.
+---
+ xbmc/cores/VideoPlayer/DVDClock.cpp | 19 ++++++++++++++++---
+ xbmc/cores/VideoPlayer/DVDClock.h   |  2 +-
+ 2 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDClock.cpp b/xbmc/cores/VideoPlayer/DVDClock.cpp
+index 6495fef..a442779 100644
+--- a/xbmc/cores/VideoPlayer/DVDClock.cpp
++++ b/xbmc/cores/VideoPlayer/DVDClock.cpp
+@@ -68,9 +68,11 @@ double CDVDClock::GetClock(bool interpolated /*= true*/)
+ 
+ double CDVDClock::GetClock(double& absolute, bool interpolated /*= true*/)
+ {
+-  int64_t current = m_videoRefClock->GetTime(interpolated);
++  // Hades: the state of the clock under its lock, as GetClock() changes it (m_systemsection keeps
++  // nothing that changes after the constructor)
++  std::unique_lock lock(m_critSection);
+ 
+-  std::unique_lock lock(m_systemsection);
++  int64_t current = m_videoRefClock->GetTime(interpolated);
+   absolute = SystemToAbsolute(current);
+ 
+   m_systemAdjust += m_speedAdjust * (current - m_lastSystemTime);
+@@ -79,6 +81,13 @@ double CDVDClock::GetClock(double& absolute, bool interpolated /*= true*/)
+   return SystemToPlaying(current);
+ }
+ 
++void CDVDClock::Reset()
++{
++  // (Hades: read and cleared under this lock, SystemToPlaying())
++  std::unique_lock lock(m_critSection);
++  m_bReset = true;
++}
++
+ void CDVDClock::SetVsyncAdjust(double adjustment)
+ {
+   std::unique_lock lock(m_critSection);
+@@ -240,7 +249,11 @@ int CDVDClock::UpdateFramerate(double fps, double* interval /*= NULL*/)
+   if(fps == 0.0)
+     return -1;
+ 
+-  m_frameTime = 1/fps * DVD_TIME_BASE;
++  {
++    // (Hades: read by ErrorAdjust() under this lock)
++    std::unique_lock lock(m_critSection);
++    m_frameTime = 1 / fps * DVD_TIME_BASE;
++  }
+ 
+   //check if the videoreferenceclock is running, will return -1 if not
+   double rate = m_videoRefClock->GetRefreshRate(interval);
+diff --git a/xbmc/cores/VideoPlayer/DVDClock.h b/xbmc/cores/VideoPlayer/DVDClock.h
+index aeda32a..48938e8 100644
+--- a/xbmc/cores/VideoPlayer/DVDClock.h
++++ b/xbmc/cores/VideoPlayer/DVDClock.h
+@@ -33,7 +33,7 @@ public:
+     Discontinuity(clock, GetAbsoluteClock());
+   }
+ 
+-  void Reset() { m_bReset = true; }
++  void Reset();
+   void SetSpeed(int iSpeed);
+   void SetSpeedAdjust(double adjust);
+   double GetSpeedAdjust() const;
+-- 
+2.53.0
+

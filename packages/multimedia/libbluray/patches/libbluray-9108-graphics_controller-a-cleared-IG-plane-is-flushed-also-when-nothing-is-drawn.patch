@@ -1,0 +1,36 @@
+From 7b946189b4b6be63689552776058ee733cf7878e Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:10:45 +0000
+Subject: [PATCH] graphics_controller: a cleared IG plane is flushed also when
+ nothing is drawn on it
+
+_clear_osd() cleared the interactive graphics plane but did not mark it
+dirty, so _render_page() flushed it only if a button was drawn after
+the clear. A page change to a page whose buttons have no objects, and
+the end of a page's in or out effects before such a page, cleared the
+plane without a flush, and players kept showing the old page: a disc
+that closes its menu by going to an empty page left the menu on screen.
+
+The clear now marks the plane dirty, and the next _render_page()
+flushes it.
+
+The page change case was found by matthane (CoreELEC Canary,
+9c0002ae9755); the same omission at the end of the effects is fixed
+with it.
+---
+ src/libbluray/decoders/graphics_controller.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/libbluray/decoders/graphics_controller.c b/src/libbluray/decoders/graphics_controller.c
+index 2de9977..885b6be 100644
+--- a/src/libbluray/decoders/graphics_controller.c
++++ b/src/libbluray/decoders/graphics_controller.c
+@@ -556,6 +556,8 @@ static void _clear_osd(GRAPHICS_CONTROLLER *gc, int plane)
+ 
+     if (plane == BD_OVERLAY_IG) {
+         gc->ig_drawn      = 0;
++        /* the cleared plane reaches the display also when nothing is drawn on it after */
++        gc->ig_dirty      = 1;
+     } else {
+         gc->pg_drawn      = 0;
+     }

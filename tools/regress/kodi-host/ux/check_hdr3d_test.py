@@ -104,6 +104,9 @@ class Dialog:
     def select(self, h, items, **kw):
         return self._next('select', h, items)
 
+    def yesno(self, h, t, **kw):
+        return self._next('yesno', h, t)
+
 
 def rpc(method, **params):
     if method == 'Settings.GetSettingValue':
@@ -291,7 +294,8 @@ try:
     c.entries = lambda: [(33870, lambda: ran.append('hdr3d')), (33652, lambda: ran.append('speakers'))]
     c.run()
     check(ran == ['speakers'], '"Everything" leaves the card out')
-    Dialog.script = [('select', 1)]
+    # (LibreELEC-settings-9115: a card that shows a picture asks first how long it stays on the screen)
+    Dialog.script = [('select', 1), ('yesno', False)]
     ran.clear()
     c.run()
     check(ran == ['hdr3d'], 'chosen by itself, it runs')

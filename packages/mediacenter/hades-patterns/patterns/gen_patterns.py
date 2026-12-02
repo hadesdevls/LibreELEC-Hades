@@ -1,0 +1,467 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Hades
+"""Makes the test patterns of Kodi of LibreELEC Hades (System > Picture calibration > Test patterns): one
+Matroska file for each signal, SDR (BT.709), HDR10 (PQ, BT.2020) and Dolby Vision (profile 8.1: the HDR10
+pictures with an RPU each), every pattern a chapter of its own, and patterns.json (what each pattern is: its
+regions and their codes). Runs at build time on the build host: x265 encodes, the rest is Python of this
+directory and of the clips of "Check this setup" (hades-check: card.py, hevc.py, mkv.py, dovi.py), standard
+library only. Deterministic: the same bytes on every run.
+
+How a pattern stays on the screen: each pattern is one picture, coded alone (an IDR, lossless: every sample
+decodes to the very code asked for), shown for an hour; the next picture is the next pattern. While it is
+shown the video plays (no pause: no seek bar over it, no screensaver dims it). The chapters start at those
+pictures, so the next and previous chapter keys of the player and its chapter list move between patterns. A
+copy of the last picture closes the file an hour after the last chapter starts, so that it is shown as long
+as the others.
+
+usage: gen_patterns.py --clips <hades-check clips dir> --x265 <x265> --out <dir> [--only <id,...>]
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+
+HOLD_MS = 3600 * 1000  # how long each pattern is shown
+FPS = (24000, 1001)
+# x265: every picture an IDR, lossless (the bypass of transform and quantisation: every sample decodes to
+# its code by construction, as the SDR card of "Check this setup"), and the determinism of gen_video.py
+# (one frame thread, a fixed pool, no lookahead slices, no version SEI, C code only)
+X265_COMMON = ["--preset", "medium", "--lossless", "--keyint", "1", "--min-keyint", "1", "--bframes", "0",
+               "--no-scenecut", "--no-open-gop", "--frame-threads", "1", "--pools", "4",
+               "--lookahead-slices", "0", "--no-info", "--sar", "1:1", "--no-asm", "--log-level", "error"]
+
+FORMATS = [
+    {"id": "sdr", "label": "SDR (BT.709)", "file": "hades-patterns-sdr.mkv", "width": 1920, "height": 1080,
+     "bits": 8, "signal": "sdr", "matrix": 1, "transfer": 1, "primaries": 1},
+    {"id": "hdr10", "label": "HDR10 (PQ, BT.2020)", "file": "hades-patterns-hdr10.mkv", "width": 3840,
+     "height": 2160, "bits": 10, "signal": "pq", "matrix": 9, "transfer": 16, "primaries": 9},
+    {"id": "dv81", "label": "Dolby Vision (profile 8.1)", "file": "hades-patterns-dv81.mkv", "width": 3840,
+     "height": 2160, "bits": 10, "signal": "pq", "matrix": 9, "transfer": 16, "primaries": 9,
+     "dovi_profile": 8},
+]
+
+# grid of 1920x1080 (as card.py): rectangles in grid pixels, multiples of 8, doubled at 3840x2160
+GW, GH = 1920, 1080
+P3 = ((0.680, 0.320), (0.265, 0.690), (0.150, 0.060))
+
+card = hevc = mkv = dovi = None  # the modules of hades-check (main())
+
+
+def r8(x):
+    return int(math.floor(x / 8.0 + 0.5)) * 8
+
+
+def centred(area):
+    """a window of that fraction of the picture, centred, in the picture's aspect"""
+    if area >= 1.0:
+        return (0, 0, GW, GH)
+    w, h = r8(GW * math.sqrt(area)), r8(GH * math.sqrt(area))
+    x, y = r8((GW - w) / 2.0), r8((GH - h) / 2.0)
+    return (x, y, x + w, y + h)
+
+
+def bars(values, bar_w, y0, y1):
+    """[(rect, value)] of bars side by side, centred"""
+    x = r8((GW - bar_w * len(values)) / 2.0)
+    return [((x + k * bar_w, y0, x + (k + 1) * bar_w, y1), v) for k, v in enumerate(values)]
+
+
+# ----------------------------------------------------------------------------------------------- codes
+
+def grey_sdr(pct):
+    """a grey at pct % of the video range, 8 bits (Y = 16 + 2.19 pct)"""
+    return card.limited_codes((pct / 100.0, 0.0, 0.0), 8, "grey %r" % pct)
+
+
+def grey_code(y, bits):
+    return (y, 128 << (bits - 8), 128 << (bits - 8))
+
+
+def colour_sdr(rgbp, what):
+    return card.limited_codes(card.ycbcr(rgbp, "bt709"), 8, what)
+
+
+def grey_pq(nits):
+    return card.limited_codes((card.pq_oetf(nits), 0.0, 0.0), 10, "%r cd/m2" % nits)
+
+
+def colour_pq(rgb_nits, what):
+    rgbp = tuple(card.pq_oetf(c) for c in rgb_nits)
+    return card.limited_codes(card.ycbcr(rgbp, "bt2020"), 10, what)
+
+
+P3_TO_2020 = None
+
+
+def p3_in_2020(rgb):
+    return tuple(max(c, 0.0) for c in card.apply3(P3_TO_2020, rgb))
+
+
+def fmt_nits(n):
+    return ("%g" % n).replace("e+", "e")
+
+
+# ------------------------------------------------------------------------------------------- patterns
+
+def patterns_sdr():
+    """[(name, background codes, [(grid rect, codes)])] of SDR: 8 bits, limited range, BT.709"""
+    black = grey_sdr(0)
+    out = []
+    pl = [((560, 240, 720, 840), grey_code(12, 8)), ((880, 240, 1040, 840), grey_code(20, 8)),
+          ((1200, 240, 1360, 840), grey_code(25, 8))]
+    out.append(("PLUGE: black Y 16, bars Y 12 (-2 %), 20 (+2 %), 25 (+4 %)", black, pl))
+    out.append(("Black clipping: bars Y 8 to 25 on Y 16", black,
+                bars([grey_code(y, 8) for y in range(8, 26)], 96, 240, 840)))
+    out.append(("White clipping: bars Y 230 to 253", black,
+                bars([grey_code(y, 8) for y in range(230, 254)], 80, 240, 840)))
+    ramp = bars([grey_code(y, 8) for y in range(16, 236)], 8, 120, 520)
+    steps = bars([grey_sdr(p) for p in range(0, 101, 10)], 160, 560, 960)
+    out.append(("Grey ramp: Y 16 to 235, and steps of 10 %", black, ramp + steps))
+    for p in range(0, 101, 5):
+        c = grey_sdr(p)
+        out.append(("Window 10 %%: grey %d %% (Y %d)" % (p, c[0]), black, [(centred(0.1), c)]))
+    for a in (1, 2, 5, 25, 50, 100):
+        c = grey_sdr(100)
+        out.append(("Window %d %%: white 100 %% (Y %d)" % (a, c[0]), black, [(centred(a / 100.0), c)]))
+    names = (("red", (1, 0, 0)), ("green", (0, 1, 0)), ("blue", (0, 0, 1)), ("cyan", (0, 1, 1)),
+             ("magenta", (1, 0, 1)), ("yellow", (1, 1, 0)))
+    for level in (100, 75):
+        for n, rgb in names:
+            c = colour_sdr(tuple(level / 100.0 * v for v in rgb), "%s %d" % (n, level))
+            out.append(("Colour %d %%: %s (Y %d, Cb %d, Cr %d)" % (level, n, c[0], c[1], c[2]), black,
+                        [(centred(0.1), c)]))
+    return out
+
+
+HDR_STEPS = (0, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 150, 203, 300, 400, 500, 600, 700, 800, 900, 1000)
+
+
+def patterns_hdr():
+    """the same for HDR10 and Dolby Vision: 10 bits, limited range, BT.2020, PQ; nothing above 1000 cd/m2,
+    the mastering display of the files (card.MASTERING)"""
+    black = grey_pq(0)
+    out = []
+    pl = [((560, 240, 720, 840), grey_code(46, 10)), ((880, 240, 1040, 840), grey_code(82, 10)),
+          ((1200, 240, 1360, 840), grey_code(99, 10))]
+    out.append(("PLUGE: black Y 64, bars Y 46 (-2 %), 82 (+2 %), 99 (+4 %)", black, pl))
+    out.append(("Black clipping: bars Y 32 to 100 on Y 64", black,
+                bars([grey_code(y, 10) for y in range(32, 101, 4)], 96, 240, 840)))
+    hi = (600, 650, 700, 750, 800, 850, 900, 950, 1000)
+    hv = [grey_pq(n) for n in hi]
+    out.append(("Highlight steps: 600 to 1000 cd/m2 (Y %d to %d)" % (hv[0][0], hv[-1][0]), black,
+                bars(hv, 200, 240, 840)))
+    top = grey_pq(1000)[0]
+    # (the ramp: two pixels of the grid, four of 3840, for each code)
+    ramp_codes = list(range(64, top + 1))
+    x0 = r8((GW - len(ramp_codes) * 2) / 2.0)
+    ramp = [((x0 + 2 * k, 120, x0 + 2 * (k + 1), 520), grey_code(y, 10)) for k, y in enumerate(ramp_codes)]
+    steps = bars([grey_pq(n) for n in (0, 0.1, 1, 10, 50, 100, 203, 400, 600, 800, 1000)], 160, 560, 960)
+    out.append(("Grey ramp: Y 64 to %d (0 to 1000 cd/m2), and steps" % top, black, ramp + steps))
+    for n in HDR_STEPS:
+        c = grey_pq(n)
+        out.append(("Window 10 %%: %s cd/m2 (Y %d)" % (fmt_nits(n), c[0]), black, [(centred(0.1), c)]))
+    for a in (1, 2, 5, 25, 50, 100):
+        c = grey_pq(1000)
+        out.append(("Window %d %%: 1000 cd/m2 (Y %d)" % (a, c[0]), black, [(centred(a / 100.0), c)]))
+    names = (("red", (1, 0, 0)), ("green", (0, 1, 0)), ("blue", (0, 0, 1)), ("cyan", (0, 1, 1)),
+             ("magenta", (1, 0, 1)), ("yellow", (1, 1, 0)))
+    for gamut in ("P3-D65", "BT.2020"):
+        for n, rgb in names:
+            lin = tuple(100.0 * v for v in rgb)
+            if gamut == "P3-D65":
+                lin = p3_in_2020(lin)
+            c = colour_pq(lin, "%s %s" % (gamut, n))
+            out.append(("Colour %s: %s, white 100 cd/m2 (Y %d, Cb %d, Cr %d)" % (gamut, n, c[0], c[1], c[2]),
+                        black, [(centred(0.1), c)]))
+    return out
+
+
+# --------------------------------------------------------------------------------------------- raster
+
+def scaled(f, rect):
+    s = f["width"] // GW
+    return tuple(v * s for v in rect)
+
+
+def spans(f, bg, rects):
+    """[(y0, y1, [(x0, x1, codes)])]: bands of rows, each as its runs left to right over the whole width"""
+    w, h = f["width"], f["height"]
+    rs = [(scaled(f, r), c) for r, c in rects]
+    ys = sorted({0, h} | {r[1] for r, _ in rs} | {r[3] for r, _ in rs})
+    out = []
+    for y0, y1 in zip(ys, ys[1:]):
+        row = [(0, w, bg)]
+        for (x0, ry0, x1, ry1), c in rs:
+            if ry0 <= y0 and y1 <= ry1:
+                new = []
+                for a, b, v in row:
+                    if b <= x0 or a >= x1:
+                        new.append((a, b, v))
+                        continue
+                    if a < x0:
+                        new.append((a, x0, v))
+                    new.append((max(a, x0), min(b, x1), c))
+                    if b > x1:
+                        new.append((x1, b, v))
+                row = new
+        out.append((y0, y1, row))
+    return out
+
+
+def planes(f, bg, rects):
+    """the picture as three planes of codes (8 bits, or 16-bit little endian), 4:2:0; every edge is even, so
+    each chroma sample belongs to one region"""
+    big = f["bits"] > 8
+
+    def run(code, n):
+        return (code.to_bytes(2, "little") if big else bytes((code,))) * n
+
+    y_plane, cb_plane, cr_plane = [], [], []
+    for y0, y1, row in spans(f, bg, rects):
+        if y0 % 2 or y1 % 2 or any(a % 2 or b % 2 for a, b, _ in row):
+            raise SystemExit("an edge of a pattern is not even")
+        y_plane.append(b"".join(run(v[0], b - a) for a, b, v in row) * (y1 - y0))
+        cb_plane.append(b"".join(run(v[1], (b - a) // 2) for a, b, v in row) * ((y1 - y0) // 2))
+        cr_plane.append(b"".join(run(v[2], (b - a) // 2) for a, b, v in row) * ((y1 - y0) // 2))
+    return b"".join(y_plane), b"".join(cb_plane), b"".join(cr_plane)
+
+
+def areas(f, bg, rects):
+    """{codes: pixels}"""
+    out = {}
+    for y0, y1, row in spans(f, bg, rects):
+        for a, b, v in row:
+            out[v] = out.get(v, 0) + (b - a) * (y1 - y0)
+    return out
+
+
+def rgbp_of(codes, f):
+    return card.rgb_from_ycbcr(card.limited_values(codes, f["bits"]), "bt2020")
+
+
+def light(f, bg, rects):
+    """(max component in cd/m2, mean over the picture of each pixel's max component, L1 min, max, mean as
+    12-bit PQ codes) of a picture of PQ"""
+    ar = areas(f, bg, rects)
+    total = float(sum(ar.values()))
+    mx_e = {v: min(max(max(rgbp_of(v, f)), 0.0), 1.0) for v in ar}
+    mn_e = {v: min(max(min(rgbp_of(v, f)), 0.0), 1.0) for v in ar}
+    peak = max(card.pq_eotf(e) for e in mx_e.values())
+    mean = sum(card.pq_eotf(mx_e[v]) * n for v, n in ar.items()) / total
+    q = lambda e: int(math.floor(e * 4095.0 + 0.5))
+    l1 = (q(min(mn_e.values())), q(max(mx_e.values())), q(sum(mx_e[v] * n for v, n in ar.items()) / total))
+    return peak, mean, l1
+
+
+# ------------------------------------------------------------------------------------------ the files
+
+def encode(x265, f, pats, path, log, master_display=None, cll=None):
+    args = [x265, "--input", "-", "--input-res", "%dx%d" % (f["width"], f["height"]), "--fps", "%d/%d" % FPS,
+            "--input-depth", str(f["bits"]), "--output-depth", str(f["bits"]), "--input-csp", "i420",
+            "--frames", str(len(pats))] + X265_COMMON
+    if f["signal"] == "sdr":
+        args += ["--range", "limited", "--colorprim", "bt709", "--transfer", "bt709", "--colormatrix", "bt709"]
+    else:
+        args += ["--range", "limited", "--colorprim", "bt2020", "--transfer", "smpte2084",
+                 "--colormatrix", "bt2020nc", "--master-display", master_display, "--max-cll", "%d,%d" % cll]
+    args += ["-o", path]
+    env = {"LC_ALL": "C", "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    with open(log, "wb") as err:
+        p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, env=env)
+        try:
+            for _, bg, rects in pats:
+                p.stdin.write(b"".join(planes(f, bg, rects)))
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        rc = p.wait()
+    if rc:
+        with open(log, "rb") as e:
+            sys.stderr.write(e.read().decode("utf-8", "replace"))
+        raise SystemExit("x265 failed for %s (%d)" % (f["id"], rc))
+    return args[1:-2]
+
+
+CHAPTERS, EDITION, EDITION_UID, EDITION_DEFAULT = 0x1043A770, 0x45B9, 0x45BC, 0x45DB
+ATOM, CHAPTER_UID, TIME_START, TIME_END, DISPLAY, CHAP_STRING, CHAP_LANGUAGE = \
+    0xB6, 0x73C4, 0x91, 0x92, 0x80, 0x85, 0x437C
+
+
+def write_mkv(path, f, hv, aus, names, colour, mastering, cll, dv):
+    """A Matroska file of one HEVC track whose pictures are all key frames, picture k at k x HOLD_MS (one
+    cluster each), a copy of the last picture at the end, a chapter for each picture and a cue for each"""
+    m = mkv
+    num, den = FPS
+    frames = len(aus) + 1
+    aus = aus + [aus[-1]]
+    times = [k * HOLD_MS for k in range(frames)]
+    end = times[-1] + (2 * 1000 * den + num) // (2 * num)
+    info = m.master(m.INFO, m.uint(m.TIMESTAMP_SCALE, 1000000), m.text(m.MUXING_APP, "LibreELEC Hades patterns"),
+                    m.text(m.WRITING_APP, "LibreELEC Hades patterns"), m.flt(m.DURATION, float(end)))
+    matrix, rng, transfer, primaries = colour
+    col = m.uint(m.MATRIX, matrix) + m.uint(m.RANGE, rng) + m.uint(m.TRANSFER, transfer) + \
+        m.uint(m.PRIMARIES, primaries)
+    if cll is not None:
+        col += m.uint(m.MAX_CLL, cll[0]) + m.uint(m.MAX_FALL, cll[1])
+    if mastering is not None:
+        prim, white, lmax, lmin = mastering
+        xy = [c for p in prim for c in p] + list(white)
+        col += m.master(m.MASTERING, *[m.flt(i, v) for i, v in zip(m.MASTERING_IDS, xy)],
+                        m.flt(m.LUMINANCE_MAX, lmax), m.flt(m.LUMINANCE_MIN, lmin))
+    video = m.master(m.VIDEO, m.uint(m.PIXEL_WIDTH, f["width"]), m.uint(m.PIXEL_HEIGHT, f["height"]),
+                     m.uint(m.FLAG_INTERLACED, 2), m.master(m.COLOUR, col))
+    entry = [m.uint(m.TRACK_NUMBER, 1), m.uint(m.TRACK_UID, 1), m.uint(m.TRACK_TYPE, 1), m.uint(m.FLAG_LACING, 0),
+             m.text(m.LANGUAGE, "und"), m.text(m.CODEC_ID, "V_MPEGH/ISO/HEVC"), m.el(m.CODEC_PRIVATE, hv),
+             m.uint(m.DEFAULT_DURATION, (2 * 1000000000 * den + num) // (2 * num))]
+    if dv is not None:
+        box, record = dv
+        entry.append(m.master(m.BLOCK_ADDITION_MAPPING, m.text(m.BLOCK_ADD_ID_NAME, "Dolby Vision configuration"),
+                              m.uint(m.BLOCK_ADD_ID_TYPE, int.from_bytes(box, "big")), m.el(m.BLOCK_ADD_ID_EXTRA, record)))
+    entry.append(video)
+    tracks = m.master(m.TRACKS, m.master(m.TRACK_ENTRY, *entry))
+    atoms = []
+    for k, name in enumerate(names):
+        atoms.append(m.master(ATOM, m.uint(CHAPTER_UID, k + 1), m.uint(TIME_START, times[k] * 1000000),
+                              m.uint(TIME_END, times[k + 1] * 1000000),
+                              m.master(DISPLAY, m.text(CHAP_STRING, name), m.text(CHAP_LANGUAGE, "eng"))))
+    chapters = m.master(CHAPTERS, m.master(EDITION, m.uint(EDITION_UID, 1), m.uint(EDITION_DEFAULT, 1), *atoms))
+    clusters = [m.master(m.CLUSTER, m.uint(m.CLUSTER_TIMESTAMP, t),
+                         m.el(m.SIMPLE_BLOCK, b"\x81" + b"\x00\x00" + b"\x80" + au)) for t, au in zip(times, aus)]
+
+    def seek(i, pos):
+        return m.master(m.SEEK, m.el(m.SEEK_ID, m._id(i)), m.uint(m.SEEK_POSITION, pos, 8))
+
+    def seekhead(pi, pt, pc, pq):
+        return m.master(m.SEEKHEAD, seek(m.INFO, pi), seek(m.TRACKS, pt), seek(CHAPTERS, pc), seek(m.CUES, pq))
+
+    pos_info = len(seekhead(0, 0, 0, 0))
+    pos_tracks = pos_info + len(info)
+    pos_chapters = pos_tracks + len(tracks)
+    pos = pos_chapters + len(chapters)
+    points = []
+    for t, c in zip(times, clusters):
+        points.append(m.master(m.CUE_POINT, m.uint(m.CUE_TIME, t),
+                               m.master(m.CUE_TRACK_POSITIONS, m.uint(m.CUE_TRACK, 1), m.uint(m.CUE_CLUSTER_POSITION, pos, 8))))
+        pos += len(c)
+    cues = m.master(m.CUES, *points)
+    body = seekhead(pos_info, pos_tracks, pos_chapters, pos) + info + tracks + chapters + b"".join(clusters) + cues
+    header = m.master(m.EBML, m.uint(m.EBML_VERSION, 1), m.uint(m.EBML_READ_VERSION, 1), m.uint(m.EBML_MAX_ID, 4),
+                      m.uint(m.EBML_MAX_SIZE, 8), m.text(m.DOCTYPE, "matroska"), m.uint(m.DOCTYPE_VERSION, 4),
+                      m.uint(m.DOCTYPE_READ_VERSION, 2))
+    with open(path, "wb") as out:
+        out.write(header + m.el(m.SEGMENT, body, 8))
+
+
+def master_display():
+    """x265's --master-display of card.MASTERING (P3-D65, 1000 and 0.005 cd/m2), as gen_video.py writes it"""
+    mm = card.MASTERING
+    xy = lambda p: "(%d,%d)" % (card.rnd(p[0] / 0.00002, "x"), card.rnd(p[1] / 0.00002, "y"))
+    return "G%sB%sR%sWP%sL(%d,%d)" % (xy(P3[1]), xy(P3[2]), xy(P3[0]), xy(card.D65),
+                                      card.rnd(mm["max_nits"] * 10000, "Lmax"), card.rnd(mm["min_nits"] * 10000, "Lmin"))
+
+
+def make(f, pats, x265, out_dir, tmp):
+    names = [n for n, _, _ in pats]
+    entry = {"file": f["file"], "format": f["id"], "label": f["label"], "width": f["width"],
+             "height": f["height"], "bit_depth": f["bits"], "range": "limited", "fps": list(FPS), "hold_ms": HOLD_MS,
+             "colour": {"matrix": f["matrix"], "transfer": f["transfer"], "primaries": f["primaries"]}}
+    md = cll = mastering = None
+    lights = []
+    if f["signal"] == "pq":
+        lights = [light(f, bg, rects) for _, bg, rects in pats]
+        cll = (int(math.floor(max(l[0] for l in lights) + 0.5)), int(math.floor(max(l[1] for l in lights) + 0.5)))
+        md = master_display()
+        mm = card.MASTERING
+        mastering = (P3, card.D65, mm["max_nits"], mm["min_nits"])
+        entry["mastering"] = {"primaries": [list(p) for p in P3], "white": list(card.D65),
+                              "max_nits": mm["max_nits"], "min_nits": mm["min_nits"]}
+        entry["max_cll"], entry["max_fall"] = cll
+    stream = os.path.join(tmp, f["id"] + ".hevc")
+    entry["x265"] = encode(x265, f, pats, stream, os.path.join(tmp, f["id"] + ".log"), md, cll)
+    with open(stream, "rb") as fh:
+        nals = hevc.split_annexb(fh.read())
+    aus = hevc.access_units(nals)
+    if len(aus) != len(pats):
+        raise SystemExit("%s: %d access units, %d pictures expected" % (f["id"], len(aus), len(pats)))
+    if any(hevc.nal_type(n) == hevc.UNSPEC62 for n in nals):
+        raise SystemExit("%s: the encoder wrote a NAL unit of type 62" % f["id"])
+    hv, sps = hevc.hvcc(nals)
+    if (sps["width"], sps["height"], sps["bit_depth_luma"], sps["chroma_format_idc"]) != \
+            (f["width"], f["height"], f["bits"], 1):
+        raise SystemExit("%s: the stream is not what was asked for: %r" % (f["id"], sps))
+    dv = None
+    rpus = []
+    if f.get("dovi_profile"):
+        mm = card.MASTERING
+        level = dovi.dv_level(f["width"], f["height"], FPS)
+        for k, (peak, mean, l1) in enumerate(lights):
+            # clamped as dovi_tool clamps a level 1 block for CM v2.9 (as card.level1())
+            cmx = max(l1[1], 2081)
+            cl1 = (min(l1[0], 12), cmx, min(max(l1[2], 819), cmx - 1))
+            nal = dovi.rpu_nal(dovi.metadata(8, cl1, mm, cll[0], cll[1], True))
+            aus[k] = aus[k] + [nal]
+            rpus.append({"l1_measured": list(l1), "l1": list(cl1), "bytes": len(nal)})
+        dv = (dovi.config_box_type(8), dovi.config_record(8, level, 1))
+        entry["dovi"] = {"profile": 8, "level": level, "compatibility": 1, "config_box": dv[0].decode(),
+                         "l6": {"max_luminance": card.rnd(mm["max_nits"], "L6"),
+                                "min_luminance": card.rnd(mm["min_nits"] * 10000, "L6"),
+                                "max_cll": cll[0], "max_fall": cll[1]}}
+    path = os.path.join(out_dir, f["file"])
+    write_mkv(path, f, hv, [hevc.length_prefixed(au) for au in aus], names,
+              (f["matrix"], 1, f["transfer"], f["primaries"]), mastering, cll, dv)
+    chapters = []
+    for k, (name, bg, rects) in enumerate(pats):
+        c = {"name": name, "start_ms": k * HOLD_MS, "background": list(bg),
+             "regions": [{"rect": list(scaled(f, r)), "codes": list(v)} for r, v in rects]}
+        if lights:
+            c["max_nits"] = round(lights[k][0], 3)
+            c["mean_nits"] = round(lights[k][1], 3)
+        if rpus:
+            c["rpu"] = rpus[k]
+        chapters.append(c)
+    entry["chapters"] = chapters
+    entry["bytes"] = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        entry["sha256"] = hashlib.sha256(fh.read()).hexdigest()
+    return entry
+
+
+def load_clips(d):
+    global card, hevc, mkv, dovi, P3_TO_2020
+    sys.path.insert(0, d)
+    import card as c, hevc as h, mkv as m, dovi as dv  # noqa: E401
+    card, hevc, mkv, dovi = c, h, m, dv
+    P3_TO_2020 = card.mul3(card.inverse3(card.npm(card.BT2020, card.D65)), card.npm(P3, card.D65))
+
+
+def all_patterns(fid):
+    return patterns_sdr() if fid == "sdr" else patterns_hdr()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--clips", required=True)
+    ap.add_argument("--x265", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--only", default="")
+    a = ap.parse_args()
+    load_clips(os.path.abspath(a.clips))
+    only = [s for s in a.only.split(",") if s]
+    os.makedirs(a.out, exist_ok=True)
+    result = {"hold_ms": HOLD_MS, "formats": []}
+    with tempfile.TemporaryDirectory(prefix="hades-patterns-") as tmp:
+        for f in FORMATS:
+            if only and f["id"] not in only:
+                continue
+            result["formats"].append(make(f, all_patterns(f["id"]), a.x265, a.out, tmp))
+    with open(os.path.join(a.out, "patterns.json"), "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=1, sort_keys=True, ensure_ascii=False)
+        fh.write("\n")
+
+
+if __name__ == "__main__":
+    main()

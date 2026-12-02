@@ -1,4 +1,4 @@
-From af669b41f82b7f04e8ba3a8887c41f7d42af0391 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Mon, 12 Oct 2026 23:22:54 +0000
 Subject: [PATCH] windowing/gbm: on NVIDIA the display is told when a half 3D
@@ -53,10 +53,10 @@ HDMI_VIC). None of this has run on a GPU.
  7 files changed, 186 insertions(+), 31 deletions(-)
 
 diff --git a/xbmc/windowing/GraphicContext.h b/xbmc/windowing/GraphicContext.h
-index 15ac16d..4176f91 100644
+index 1b54b2dc7aa18be8eaf4e880939d4463bdb68b30..1362ab7c188d76b2169ca63090ba1b02cba039b7 100644
 --- a/xbmc/windowing/GraphicContext.h
 +++ b/xbmc/windowing/GraphicContext.h
-@@ -165,6 +165,9 @@ public:
+@@ -172,6 +172,9 @@ public:
    RenderStereoView GetStereoView() { return m_stereoView; }
    void SetStereoMode(RenderStereoMode mode) { m_nextStereoMode = mode; }
    RenderStereoMode GetStereoMode() { return m_stereoMode; }
@@ -67,10 +67,10 @@ index 15ac16d..4176f91 100644
    void SetStereoFactor(float factor);
    void RestoreStereoFactor();
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index abf19c9..a96da21 100644
+index 8d153a4394abe5139b21f010ab27cb61ba6cac4a..4d0c20acaf225b2dbcbde1bb1cd5216a40e95376 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -697,11 +697,16 @@ bool CWinSystemGbm::StereoWindowFailed(const RESOLUTION_INFO& res,
+@@ -784,11 +784,16 @@ bool CWinSystemGbm::StereoWindowFailed(const RESOLUTION_INFO& res,
  void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
  {
    m_stereoInfoFrameQueued = false;
@@ -89,7 +89,7 @@ index abf19c9..a96da21 100644
      return;
  
    auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
-@@ -709,12 +714,25 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+@@ -796,12 +801,25 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
    if (!drm || !connector)
      return;
  
@@ -118,7 +118,7 @@ index abf19c9..a96da21 100644
    {
      std::vector<STEREO::Offer> offers;
      STEREO::Allowed allowed;
-@@ -728,12 +746,12 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+@@ -815,12 +833,12 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
      }
    }
  
@@ -135,7 +135,7 @@ index abf19c9..a96da21 100644
      const STEREO::InfoFramePayload payload = STEREO::HalfLayoutInfoFrame(wanted);
      CDRMPropertyBlob blob(drm->GetFileDescriptor(), payload.bytes.data(), payload.size);
      if (payload.size != 0 && blob.IsValid() &&
-@@ -741,20 +759,54 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+@@ -828,20 +846,54 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
      {
        m_stereoInfoFramePending = std::move(blob);
        m_stereoInfoFrameAsked = wanted;
@@ -192,7 +192,7 @@ index abf19c9..a96da21 100644
      m_stereoInfoFrameQueued = true;
    }
  }
-@@ -766,37 +818,60 @@ void CWinSystemGbm::CheckStereoInfoFrame()
+@@ -853,37 +905,60 @@ void CWinSystemGbm::CheckStereoInfoFrame()
    m_stereoInfoFrameQueued = false;
  
    // What the driver took: the properties of a commit are kept when it is accepted
@@ -263,7 +263,7 @@ index abf19c9..a96da21 100644
      m_stereoInfoFrameTries = 0;
      const drmModeModeInfo* mode = m_DRM->GetSelectedMode();
      if (!mode || STEREO::LayoutOf(mode->flags) == STEREO::Layout::NONE)
-@@ -804,8 +879,13 @@ void CWinSystemGbm::CheckStereoInfoFrame()
+@@ -891,8 +966,13 @@ void CWinSystemGbm::CheckStereoInfoFrame()
      return;
    }
  
@@ -280,10 +280,10 @@ index abf19c9..a96da21 100644
    if (m_stereoInfoFrameTries < TRIES)
    {
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index e9cb00b..674bec9 100644
+index 30c30e763b4a3fb932f2874fedbad55745e2216e..10fec6116ced5866c0cee4027761fc367a37148f 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
-@@ -173,6 +173,14 @@ protected:
+@@ -184,6 +184,14 @@ protected:
    //! \brief Hades: native Dolby Vision output has the output. Its transport is no picture
    //! that the display could take as two eyes: no 3D output is chosen meanwhile.
    virtual bool NativeDVOutputInUse() const { return false; }
@@ -298,7 +298,7 @@ index e9cb00b..674bec9 100644
    //! \brief Hades: the window of what was to be set could not be made
    //! \param res what was to be set
    //! \param why for the log
-@@ -261,6 +269,11 @@ private:
+@@ -272,6 +280,11 @@ private:
     * layout (of a frame-packed mode the driver tells the display itself, and what it is given
     * here would go out instead), only while the eyes are drawn split, and never while native
     * Dolby Vision output, which uses the same property, has the output.
@@ -310,7 +310,7 @@ index e9cb00b..674bec9 100644
     */
    void PrepareStereoInfoFrame(const RESOLUTION_INFO& res);
    //! After that commit: whether the driver took it
-@@ -271,12 +284,19 @@ private:
+@@ -282,12 +295,19 @@ private:
    std::atomic<bool> m_stereoRefusedFramePacking{false};
    std::atomic<bool> m_stereoRefusedHalfModes{false};
    std::atomic<bool> m_stereoRefusedInfoFrame{false};
@@ -333,10 +333,10 @@ index e9cb00b..674bec9 100644
    int m_stereoInfoFrameTries{0}; //!< times in a row that ours stayed when it was taken away
    STEREO::Layout m_stereoLayout{STEREO::Layout::NONE}; //!< of the mode the output was last seen in
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index caf7f4d..dc8eec1 100644
+index 1e29c3b097772031f36243770a7fcc2aa230c8be..35826b3dbdedc960562f3fe36d16ec74593dabf4 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-@@ -976,7 +976,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+@@ -1006,7 +1006,7 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
      m_dvBridge = std::make_unique<CDVBridgeGLES>();
    if (!m_dvBridge->Initialize())
      return DVBridgeBeginRejected("bridge-initialize");
@@ -346,7 +346,7 @@ index caf7f4d..dc8eec1 100644
    m_compositeShader.reset();
    if (!SetGuiCompositing(AVCOL_TRC_SMPTE2084))
 diff --git a/xbmc/windowing/gbm/drm/DRMStereo.h b/xbmc/windowing/gbm/drm/DRMStereo.h
-index 7697ea0..8352e49 100644
+index 7697ea06a2ce4b034267ebd10b848498c0470d8f..8352e494ac4ef1e74407e992bfdc22dc01e8cae0 100644
 --- a/xbmc/windowing/gbm/drm/DRMStereo.h
 +++ b/xbmc/windowing/gbm/drm/DRMStereo.h
 @@ -498,6 +498,27 @@ inline uint8_t VicOf(const Mode& mode)
@@ -399,7 +399,7 @@ index 7697ea0..8352e49 100644
  } // namespace GBM
  } // namespace WINDOWING
 diff --git a/xbmc/windowing/gbm/drm/DVBridgeState.cpp b/xbmc/windowing/gbm/drm/DVBridgeState.cpp
-index a875dea..6a151d0 100644
+index a875dea3c2ea3e92fb28598bb6f72bd1ba48be3d..6a151d0a838c32c9b6912d03c7058a76308cef7e 100644
 --- a/xbmc/windowing/gbm/drm/DVBridgeState.cpp
 +++ b/xbmc/windowing/gbm/drm/DVBridgeState.cpp
 @@ -39,9 +39,13 @@ void CDVBridgeState::ClearLeftover(CDRMAtomic& drm)
@@ -454,7 +454,7 @@ index a875dea..6a151d0 100644
      // No "Broadcast RGB" on nvidia-drm: RGB output is full range by default, and the AVI
      // InfoFrame says so when the sink can select the RGB range (checked from the EDID).
 diff --git a/xbmc/windowing/gbm/drm/DVBridgeState.h b/xbmc/windowing/gbm/drm/DVBridgeState.h
-index 93052a27..6683acc 100644
+index 93052a27f8a9e71633d2a39c76345793f8fc74ad..6683acce6a713c26a9240e199393836ea69df71a 100644
 --- a/xbmc/windowing/gbm/drm/DVBridgeState.h
 +++ b/xbmc/windowing/gbm/drm/DVBridgeState.h
 @@ -32,7 +32,10 @@ public:
@@ -469,6 +469,3 @@ index 93052a27..6683acc 100644
    bool Stage(CDRMAtomic& drm, bool restore);
    void Restored()
    {
--- 
-2.53.0
-

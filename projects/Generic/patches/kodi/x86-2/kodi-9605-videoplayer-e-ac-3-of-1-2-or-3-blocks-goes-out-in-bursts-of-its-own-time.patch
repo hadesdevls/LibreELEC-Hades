@@ -1,0 +1,506 @@
+From c72ec0f4940c02d62bd54d790109154af56aa7d6 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:10:54 +0000
+Subject: [PATCH] VideoPlayer: E-AC-3 of 1, 2 or 3 blocks goes out in bursts of
+ its own time
+
+A burst of IEC 61937-3 carries six blocks of E-AC-3, and the frames of a
+stream of a higher rate have fewer: FFmpeg's encoder makes 3, 2 and 1 above
+1024, 2048 and 3072 kb/s at 48 kHz. Each frame went on to the engine as a
+packet of a whole burst (32 ms), and the packer of the sink joined them: the
+engine took such a stream for 2, 3 or 6 times as long as it is, each burst
+had the time of its last frame (up to 26.7 ms late), and after a seek in the
+middle of a burst the next one began with frames from before the seek.
+
+The passthrough codec joins the frames of a burst (CEAC3Burst), with their
+dependent frames, and each burst goes to the engine as one packet that lasts
+as long as it plays, with the time of its first frame. The bursts that go
+out have the same bytes. One that a seek or a change of the stream leaves
+unfinished is not sent, nor one larger than a burst can carry.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   1 +
+ .../AudioEngine/Utils/AEBitstreamPacker.cpp   |  47 +------
+ .../AudioEngine/Utils/AEBitstreamPacker.h     |   6 -
+ xbmc/cores/AudioEngine/Utils/EAC3Burst.h      | 109 ++++++++++++++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
+ .../AudioEngine/Utils/test/TestEAC3Burst.cpp  | 117 ++++++++++++++++++
+ .../Audio/DVDAudioCodecPassthrough.cpp        |  47 +++++++
+ .../Audio/DVDAudioCodecPassthrough.h          |   5 +
+ 8 files changed, 282 insertions(+), 51 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/EAC3Burst.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 54d9893..da48b48 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -65,6 +65,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/GpuClockHold.h
+             Utils/PackerMAT.h
+             Utils/PassthroughPause.h
++            Utils/EAC3Burst.h
+             Utils/TrueHDTimes.h
+             Utils/TrueHDSyncScale.h)
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+index eb9bd40..7889c9f 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+@@ -19,8 +19,6 @@
+ 
+ namespace
+ {
+-constexpr auto BURST_HEADER_SIZE = 8;
+-constexpr auto EAC3_MAX_BURST_PAYLOAD_SIZE = 24576 - BURST_HEADER_SIZE;
+ } // namespace
+ 
+ CAEBitstreamPacker::CAEBitstreamPacker()
+@@ -52,7 +50,8 @@ void CAEBitstreamPacker::Pack(CAEStreamInfo &info, uint8_t* data, int size)
+       break;
+ 
+     case CAEStreamInfo::STREAM_TYPE_EAC3:
+-      PackEAC3 (info, data, size);
++      // (Hades: the frames of fewer than six blocks come in a burst, CDVDAudioCodecPassthrough)
++      m_dataSize = CAEPackIEC61937::PackEAC3(data, size, m_packedBuffer);
+       break;
+ 
+     case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
+@@ -147,48 +146,6 @@ void CAEBitstreamPacker::PackDTSHD(CAEStreamInfo &info, uint8_t* data, int size)
+       CAEPackIEC61937::PackDTSHD(m_dtsHD.data(), dataSize, m_packedBuffer, info.m_dtsPeriod);
+ }
+ 
+-void CAEBitstreamPacker::PackEAC3(CAEStreamInfo &info, uint8_t* data, int size)
+-{
+-  unsigned int framesPerBurst = info.m_repeat;
+-
+-  if (m_eac3FramesPerBurst != framesPerBurst)
+-  {
+-    /* switched streams, discard partial burst */
+-    m_eac3Size = 0;
+-    m_eac3FramesPerBurst = framesPerBurst;
+-  }
+-
+-  if (m_eac3FramesPerBurst == 1)
+-  {
+-    /* simple case, just pass through */
+-    m_dataSize = CAEPackIEC61937::PackEAC3(data, size, m_packedBuffer);
+-  }
+-  else
+-  {
+-    /* multiple frames needed to achieve 6 blocks as required by IEC 61937-3:2007 */
+-
+-    if (m_eac3.empty())
+-      m_eac3.resize(EAC3_MAX_BURST_PAYLOAD_SIZE);
+-
+-    unsigned int newsize = m_eac3Size + size;
+-    bool overrun = newsize > EAC3_MAX_BURST_PAYLOAD_SIZE;
+-
+-    if (!overrun)
+-    {
+-      memcpy(m_eac3.data() + m_eac3Size, data, size);
+-      m_eac3Size = newsize;
+-      m_eac3FramesCount++;
+-    }
+-
+-    if (m_eac3FramesCount >= m_eac3FramesPerBurst || overrun)
+-    {
+-      m_dataSize = CAEPackIEC61937::PackEAC3(m_eac3.data(), m_eac3Size, m_packedBuffer);
+-      m_eac3Size = 0;
+-      m_eac3FramesCount = 0;
+-    }
+-  }
+-}
+-
+ unsigned int CAEBitstreamPacker::GetOutputRate(const CAEStreamInfo& info)
+ {
+   unsigned int rate;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
+index e3f6233..b394721 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
++++ b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
+@@ -33,16 +33,10 @@ public:
+ 
+ private:
+   void PackDTSHD(CAEStreamInfo &info, uint8_t* data, int size);
+-  void PackEAC3(CAEStreamInfo &info, uint8_t* data, int size);
+ 
+   std::vector<uint8_t> m_dtsHD;
+   unsigned int m_dtsHDSize = 0;
+ 
+-  std::vector<uint8_t> m_eac3;
+-  unsigned int m_eac3Size = 0;
+-  unsigned int m_eac3FramesCount = 0;
+-  unsigned int m_eac3FramesPerBurst = 0;
+-
+   unsigned int  m_dataSize = 0;
+   uint8_t       m_packedBuffer[MAX_IEC61937_PACKET];
+   unsigned int m_pauseDuration = 0;
+diff --git a/xbmc/cores/AudioEngine/Utils/EAC3Burst.h b/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
+new file mode 100644
+index 0000000..7c7ae9e
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/EAC3Burst.h
+@@ -0,0 +1,109 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++namespace AE
++{
++
++/*!
++ * \brief Hades: the frames of an E-AC-3 stream of 1, 2 or 3 blocks, joined into the six blocks that
++ * a burst of IEC 61937-3 carries
++ *
++ * A frame of E-AC-3 has 1, 2, 3 or 6 blocks of 256 samples, and a burst carries 6 (1536 samples,
++ * 32 ms at 48 kHz): CAEStreamInfo::m_repeat frames. The frames of a stream of fewer blocks are
++ * joined here, before they go to the audio engine, so that each burst is one packet that lasts as
++ * long as it plays, with the time of its first frame. A frame is the independent frame with its
++ * dependent ones, as the parser gives it. Frames of six blocks go on as they are.
++ *
++ * What is joined is never sent incomplete: a burst that a Reset() or a change in the number of
++ * blocks of the stream leaves unfinished is not sent, and neither is one that would not fit in a
++ * burst.
++ */
++class CEAC3Burst
++{
++public:
++  //! The most that a burst carries: 24576 bytes, less its header
++  static constexpr unsigned int MAX_SIZE = 24576 - 8;
++
++  enum class Result
++  {
++    FRAME, //!< the frame is a burst by itself: it goes on as it is
++    PART, //!< kept, for a burst that is not complete
++    BURST, //!< a burst is complete: Data(), Size() and Time() until the next Add() or Reset()
++    TOO_LARGE, //!< the burst would not fit, and nothing of it is sent
++  };
++
++  /*!
++   * \param frame the frame, with its dependent ones
++   * \param size its size
++   * \param perBurst how many of them a burst carries (CAEStreamInfo::m_repeat)
++   * \param time its time, if it has one
++   * \param frameTime what it lasts, in the unit of \p time
++   */
++  Result Add(const uint8_t* frame,
++             unsigned int size,
++             unsigned int perBurst,
++             std::optional<double> time,
++             double frameTime)
++  {
++    if (perBurst != m_perBurst)
++    {
++      Reset();
++      m_perBurst = perBurst;
++    }
++    if (perBurst <= 1)
++      return Result::FRAME;
++
++    if (m_frames == 0)
++    {
++      m_data.clear();
++      m_time.reset();
++      m_tooLarge = false;
++    }
++    if (!m_time && time)
++      m_time = *time - m_frames * frameTime;
++    if (m_data.size() + size > MAX_SIZE)
++      m_tooLarge = true;
++    else if (!m_tooLarge)
++      m_data.insert(m_data.end(), frame, frame + size);
++
++    if (++m_frames < perBurst)
++      return Result::PART;
++    m_frames = 0;
++    return m_tooLarge ? Result::TOO_LARGE : Result::BURST;
++  }
++
++  //! \brief Nothing that was kept is sent: what comes next does not follow it
++  void Reset()
++  {
++    m_frames = 0;
++    m_perBurst = 0;
++    m_data.clear();
++    m_time.reset();
++    m_tooLarge = false;
++  }
++
++  const uint8_t* Data() const { return m_data.data(); }
++  unsigned int Size() const { return static_cast<unsigned int>(m_data.size()); }
++  //! \brief The time of the first frame of the burst, if any of its frames had one
++  std::optional<double> Time() const { return m_time; }
++
++private:
++  std::vector<uint8_t> m_data;
++  unsigned int m_frames{0};
++  unsigned int m_perBurst{0};
++  std::optional<double> m_time;
++  bool m_tooLarge{false};
++};
++
++} // namespace AE
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index b83550c..4b38091 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEPackIEC61937.cpp
+             TestAEPcmChannels.cpp
+             TestAEStreamParser.cpp
++            TestEAC3Burst.cpp
+             TestAudioPresentationAC3.cpp
+             TestGpuClockHold.cpp
+             TestPassthroughPause.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp b/xbmc/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp
+new file mode 100644
+index 0000000..31885b1
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestEAC3Burst.cpp
+@@ -0,0 +1,117 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/EAC3Burst.h"
++
++#include <numeric>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using AE::CEAC3Burst;
++using Result = CEAC3Burst::Result;
++
++namespace
++{
++std::vector<uint8_t> Frame(uint8_t value, unsigned int size)
++{
++  return std::vector<uint8_t>(size, value);
++}
++} // namespace
++
++//! Frames of six blocks are bursts by themselves
++TEST(TestEAC3Burst, SixBlocksGoOnAsTheyAre)
++{
++  CEAC3Burst burst;
++  const auto frame = Frame(1, 1000);
++  for (int i = 0; i < 4; ++i)
++    EXPECT_EQ(Result::FRAME, burst.Add(frame.data(), frame.size(), 1, 10.0 + i * 32, 32));
++}
++
++//! 6, 3 and 2 frames make a burst, of their bytes one after the other, with the time of the first
++TEST(TestEAC3Burst, FramesAreJoined)
++{
++  for (const unsigned int perBurst : {2u, 3u, 6u})
++  {
++    CEAC3Burst burst;
++    const double frameTime = 32.0 / perBurst;
++    for (int round = 0; round < 3; ++round)
++    {
++      std::vector<uint8_t> expected;
++      for (unsigned int i = 0; i < perBurst; ++i)
++      {
++        const auto frame = Frame(static_cast<uint8_t>(round * 10 + i), 100 + i);
++        expected.insert(expected.end(), frame.begin(), frame.end());
++        const double time = 1000.0 + (round * perBurst + i) * frameTime;
++        const Result result = burst.Add(frame.data(), frame.size(), perBurst, time, frameTime);
++        ASSERT_EQ(i + 1 < perBurst ? Result::PART : Result::BURST, result);
++      }
++      ASSERT_EQ(expected.size(), burst.Size());
++      EXPECT_EQ(expected, std::vector<uint8_t>(burst.Data(), burst.Data() + burst.Size()));
++      ASSERT_TRUE(burst.Time());
++      EXPECT_DOUBLE_EQ(1000.0 + round * 32.0, *burst.Time());
++    }
++  }
++}
++
++//! A burst whose first frame has no time has the one that the next frame with a time gives it
++TEST(TestEAC3Burst, TimeOfTheFirstFrame)
++{
++  CEAC3Burst burst;
++  const auto frame = Frame(1, 100);
++  EXPECT_EQ(Result::PART, burst.Add(frame.data(), frame.size(), 3, std::nullopt, 32.0 / 3));
++  EXPECT_EQ(Result::PART, burst.Add(frame.data(), frame.size(), 3, std::nullopt, 32.0 / 3));
++  EXPECT_EQ(Result::BURST, burst.Add(frame.data(), frame.size(), 3, 500.0, 32.0 / 3));
++  ASSERT_TRUE(burst.Time());
++  EXPECT_DOUBLE_EQ(500.0 - 64.0 / 3, *burst.Time());
++
++  for (int i = 0; i < 2; ++i)
++    burst.Add(frame.data(), frame.size(), 3, std::nullopt, 32.0 / 3);
++  EXPECT_EQ(Result::BURST, burst.Add(frame.data(), frame.size(), 3, std::nullopt, 32.0 / 3));
++  EXPECT_FALSE(burst.Time());
++}
++
++//! What a reset or a change of the stream leaves unfinished is never sent
++TEST(TestEAC3Burst, NothingIsSentIncomplete)
++{
++  CEAC3Burst burst;
++  const auto a = Frame(0xaa, 100);
++  const auto b = Frame(0xbb, 100);
++  EXPECT_EQ(Result::PART, burst.Add(a.data(), a.size(), 3, 0.0, 32.0 / 3));
++  burst.Reset();
++  for (int i = 0; i < 2; ++i)
++    EXPECT_EQ(Result::PART, burst.Add(b.data(), b.size(), 3, 100.0 + i, 32.0 / 3));
++  EXPECT_EQ(Result::BURST, burst.Add(b.data(), b.size(), 3, 102.0, 32.0 / 3));
++  EXPECT_EQ(std::vector<uint8_t>(300, 0xbb),
++            std::vector<uint8_t>(burst.Data(), burst.Data() + burst.Size()));
++  EXPECT_DOUBLE_EQ(100.0, *burst.Time());
++
++  // the stream goes from 3 blocks to 2 in the middle of a burst, and then to 6
++  EXPECT_EQ(Result::PART, burst.Add(a.data(), a.size(), 2, 0.0, 16));
++  EXPECT_EQ(Result::PART, burst.Add(b.data(), b.size(), 3, 200.0, 32.0 / 3));
++  EXPECT_EQ(Result::FRAME, burst.Add(a.data(), a.size(), 1, 300.0, 32));
++  EXPECT_EQ(Result::PART, burst.Add(b.data(), b.size(), 2, 400.0, 16));
++  EXPECT_EQ(Result::BURST, burst.Add(b.data(), b.size(), 2, 416.0, 16));
++  EXPECT_EQ(std::vector<uint8_t>(200, 0xbb),
++            std::vector<uint8_t>(burst.Data(), burst.Data() + burst.Size()));
++  EXPECT_DOUBLE_EQ(400.0, *burst.Time());
++}
++
++//! A burst that would not fit is not sent, and the next one is whole
++TEST(TestEAC3Burst, ABurstThatDoesNotFitIsNotSent)
++{
++  CEAC3Burst burst;
++  const auto large = Frame(1, CEAC3Burst::MAX_SIZE / 2 + 1);
++  EXPECT_EQ(Result::PART, burst.Add(large.data(), large.size(), 2, 0.0, 16));
++  EXPECT_EQ(Result::TOO_LARGE, burst.Add(large.data(), large.size(), 2, 16.0, 16));
++  const auto exact = Frame(2, CEAC3Burst::MAX_SIZE / 2);
++  EXPECT_EQ(Result::PART, burst.Add(exact.data(), exact.size(), 2, 32.0, 16));
++  EXPECT_EQ(Result::BURST, burst.Add(exact.data(), exact.size(), 2, 48.0, 16));
++  EXPECT_EQ(CEAC3Burst::MAX_SIZE, burst.Size());
++  EXPECT_DOUBLE_EQ(32.0, *burst.Time());
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+index 2fbbfef..ad5902b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+@@ -18,6 +18,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ 
+ extern "C"
+ {
+@@ -102,6 +103,7 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
+   m_trueHDTimes.Reset();
+   m_trueHDParsed = 0;
+   m_trueHDPts = DVD_NOPTS_VALUE;
++  m_eac3Burst.Reset();
+   return true;
+ }
+ 
+@@ -213,6 +215,9 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+   }
+   m_format.m_channelLayout = layout;
+ 
++  if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_EAC3)
++    JoinEAC3();
++
+   if (m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
+   {
+     if (m_trueHDBuffer.empty())
+@@ -255,6 +260,47 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+   return true;
+ }
+ 
++void CDVDAudioCodecPassthrough::JoinEAC3()
++{
++  // Hades: each part of a burst went on as a packet of the whole burst (32 ms at 48 kHz), to be
++  // joined by the packer of the sink: the engine took a stream of one block for six times as long
++  // as it is. A burst is now one packet, of the time that it lasts and with that of its first frame.
++  const unsigned int perBurst = m_format.m_streamInfo.m_repeat;
++  m_format.m_streamInfo.m_repeat = 1;
++  const double frameTime =
++      DVD_MSEC_TO_TIME(m_format.m_streamInfo.GetDuration()) / std::max(perBurst, 1u);
++  const std::optional<double> time =
++      m_currentPts != DVD_NOPTS_VALUE ? std::optional<double>(m_currentPts) : std::nullopt;
++
++  switch (m_eac3Burst.Add(m_buffer, m_dataSize, perBurst, time, frameTime))
++  {
++    case AE::CEAC3Burst::Result::FRAME:
++      return;
++    case AE::CEAC3Burst::Result::PART:
++      break;
++    case AE::CEAC3Burst::Result::TOO_LARGE:
++      CLog::Log(LOGWARNING,
++                "CDVDAudioCodecPassthrough: {} E-AC-3 frames of {} blocks are larger than a burst "
++                "can carry ({} bytes): they are not sent",
++                perBurst, 6 / perBurst, AE::CEAC3Burst::MAX_SIZE);
++      break;
++    case AE::CEAC3Burst::Result::BURST:
++      if (m_bufferSize < m_eac3Burst.Size())
++      {
++        delete[] m_buffer;
++        m_bufferSize = m_eac3Burst.Size();
++        m_buffer = new uint8_t[m_bufferSize];
++      }
++      std::memcpy(m_buffer, m_eac3Burst.Data(), m_eac3Burst.Size());
++      m_dataSize = m_eac3Burst.Size();
++      m_currentPts = m_eac3Burst.Time().value_or(DVD_NOPTS_VALUE);
++      return;
++  }
++  // (the time that comes is that of the next frame)
++  m_dataSize = 0;
++  m_currentPts = DVD_NOPTS_VALUE;
++}
++
+ void CDVDAudioCodecPassthrough::Dialnorm()
+ {
+   // the frame as the parser handed it over, before it is packed for the receiver
+@@ -394,6 +440,7 @@ void CDVDAudioCodecPassthrough::Reset()
+   m_trueHDPts = DVD_NOPTS_VALUE;
+   if (m_packerMAT)
+     m_packerMAT->Reset();
++  m_eac3Burst.Reset();
+ }
+ 
+ int CDVDAudioCodecPassthrough::GetBufferSize()
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+index f1c26de..6688228 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+@@ -13,6 +13,7 @@
+ #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+ #include "cores/AudioEngine/Utils/DialnormOverride.h"
++#include "cores/AudioEngine/Utils/EAC3Burst.h"
+ #include "cores/AudioEngine/Utils/TrueHDTimes.h"
+ 
+ #include <list>
+@@ -44,6 +45,8 @@ private:
+   unsigned int PackTrueHD();
+   //! Hades: the time of what comes out: that of this unit, less this much
+   void SetTrueHDPts(int64_t unit, double secondsBefore, double frameSeconds);
++  //! Hades: an E-AC-3 frame of fewer than six blocks goes on in a burst of six (EAC3Burst.h)
++  void JoinEAC3();
+   void Dialnorm();
+   void DialnormSummary();
+   void PublishDialnormSent(std::optional<int> sent);
+@@ -73,6 +76,8 @@ private:
+   double m_trueHDPts = DVD_NOPTS_VALUE;
+   bool m_deviceIsRAW{false};
+ 
++  AE::CEAC3Burst m_eac3Burst; //!< Hades: the frames of E-AC-3 of the burst that is not complete
++
+   // Hades: the dialogue normalisation sent as 0 dB (setting audiooutput.hadesdialnorm), read for
+   // every frame so that a change applies at once; what was done is in the log
+   KODI::AE::DIALNORM::CStream m_dialnorm;
+-- 
+2.53.0
+

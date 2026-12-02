@@ -1,0 +1,184 @@
+From 3f4597293302dc54bc3d7058fb1de22ae10770f7 Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Tue, 1 Dec 2026 14:05:44 -0500
+Subject: [PATCH] e2fsck: fix quota accounting when deleting a file in pass 1D
+
+delete_file() and delete_file_block() in e2fsck/pass1b.c had several
+bigalloc, metadata-block, and xattr accounting bugs:
+
+1. delete_file() subtracted pb.dup_blocks * fs->blocksize (using an int
+   counter) and fs->blocksize for an external xattr block, although
+   Pass 1 charges in EXT2_CLUSTER_SIZE(fs->super) units.
+
+2. delete_file_block() counted duplicate blocks once per logical cluster
+   but non-duplicate blocks once per block, and only freed a non-dup
+   cluster when (*block_nr % cluster_ratio) == 0.  On bigalloc this
+   under-credited shared clusters whose refcount remained > 1,
+   under-credited partial clusters, and leaked non-dup partial clusters
+   whose first mapped block was not cluster-aligned.
+
+3. For metadata blocks (blockcnt < 0), EXT2FS_B2C(fs, -1) equaled
+   pb->cur_cluster's initial ~0 value, so the first extent tree or
+   indirect block in block_dup_map was neither counted nor passed to
+   decrement_badcount().  Updating cur_cluster/phys_cluster on metadata
+   blocks could also clobber cluster deduplication across adjacent
+   extent leaves.
+
+4. Quota adjustments were not gated by e2fsck_inode_counts_for_quota(),
+   and an external xattr block was only credited when its refcount hit
+   zero or it was in block_dup_map, missing shared xattr blocks that
+   Pass 1 charged to every referencing inode.
+
+Deduplicate data blocks in delete_file_block() on (lc, pc) for
+blockcnt >= 0 only (and avoid clobbering cur_cluster/phys_cluster for
+blockcnt < 0 in both process_pass1b_block() and delete_file_block()),
+track freed/released clusters in a 64-bit pb.clusters counter, gate
+quota updates with e2fsck_inode_counts_for_quota() before clearing
+i_flags, and credit one cluster for any valid external xattr block
+whose refcount is decremented.
+
+Add a regression test (f_dup_quota_bigalloc) covering 3-way shared
+clusters, partial dup and unaligned partial non-dup clusters, duplicate
+xattr blocks, shared xattr blocks, and duplicate extent tree blocks on
+bigalloc with quota.
+
+(cherry picked from commit 3f4597293302dc54bc3d7058fb1de22ae10770f7
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/pass1b.c | 58 ++++++++++++++++++++++++++++++-------------------
+ 1 file changed, 36 insertions(+), 22 deletions(-)
+
+diff --git a/e2fsck/pass1b.c b/e2fsck/pass1b.c
+index 950af5b..515d134 100644
+--- a/e2fsck/pass1b.c
++++ b/e2fsck/pass1b.c
+@@ -280,6 +280,7 @@ struct process_block_struct {
+ 	e2fsck_t	ctx;
+ 	ext2_ino_t	ino;
+ 	int		dup_blocks;
++	blk64_t		clusters;
+ 	blk64_t		cur_cluster, phys_cluster;
+ 	blk64_t		last_blk;
+ 	struct ext2_inode_large *inode;
+@@ -336,8 +337,8 @@ static void pass1b(e2fsck_t ctx, char *block_buf)
+ 		pb.ino = ino;
+ 		pb.dup_blocks = 0;
+ 		pb.inode = &inode;
+-		pb.cur_cluster = ~0;
+-		pb.phys_cluster = ~0;
++		pb.cur_cluster = ~(blk64_t)0;
++		pb.phys_cluster = ~(blk64_t)0;
+ 		pb.last_blk = 0;
+ 		pb.pctx->blk = pb.pctx->blk2 = 0;
+ 
+@@ -422,8 +423,10 @@ static int process_pass1b_block(ext2_filsys fs EXT2FS_ATTR((unused)),
+ 		add_dupe(ctx, p->ino, EXT2FS_B2C(fs, *block_nr), p->inode);
+ 
+ finish:
+-	p->cur_cluster = lc;
+-	p->phys_cluster = pc;
++	if (blockcnt >= 0) {
++		p->cur_cluster = lc;
++		p->phys_cluster = pc;
++	}
+ 	return 0;
+ }
+ 
+@@ -660,24 +663,27 @@ static int delete_file_block(ext2_filsys fs,
+ 
+ 	c = EXT2FS_B2C(fs, *block_nr);
+ 	lc = EXT2FS_B2C(fs, blockcnt);
++	if (blockcnt >= 0 && lc == pb->cur_cluster && c == pb->phys_cluster)
++		return 0;
++
+ 	if (ext2fs_test_block_bitmap2(ctx->block_dup_map, *block_nr)) {
+ 		n = dict_lookup(&clstr_dict, INT_TO_VOIDPTR(c));
+ 		if (n) {
+-			if (lc != pb->cur_cluster) {
+-				p = (struct dup_cluster *) dnode_get(n);
+-				decrement_badcount(ctx, *block_nr, p);
+-				pb->dup_blocks++;
+-			}
++			p = (struct dup_cluster *) dnode_get(n);
++			decrement_badcount(ctx, *block_nr, p);
++			pb->clusters++;
+ 		} else
+ 			com_err("delete_file_block", 0,
+ 			    _("internal error: can't find dup_blk for %llu\n"),
+ 				(unsigned long long) *block_nr);
+ 	} else {
+-		if ((*block_nr % EXT2FS_CLUSTER_RATIO(ctx->fs)) == 0)
+-			ext2fs_block_alloc_stats2(fs, *block_nr, -1);
+-		pb->dup_blocks++;
++		ext2fs_block_alloc_stats2(fs, *block_nr, -1);
++		pb->clusters++;
++	}
++	if (blockcnt >= 0) {
++		pb->cur_cluster = lc;
++		pb->phys_cluster = c;
+ 	}
+-	pb->cur_cluster = lc;
+ 
+ 	return 0;
+ }
+@@ -689,13 +695,17 @@ static void delete_file(e2fsck_t ctx, ext2_ino_t ino,
+ 	struct process_block_struct pb;
+ 	struct problem_context	pctx;
+ 	unsigned int		count;
++	int			charged;
+ 
+ 	clear_problem_context(&pctx);
+ 	pctx.ino = pb.ino = ino;
+-	pb.dup_blocks = 0;
++	pb.clusters = 0;
+ 	pb.ctx = ctx;
+ 	pctx.str = "delete_file";
+-	pb.cur_cluster = ~0;
++	pb.cur_cluster = ~(blk64_t)0;
++	pb.phys_cluster = ~(blk64_t)0;
++	charged = ctx->qctx &&
++		e2fsck_inode_counts_for_quota(fs, ino, EXT2_INODE(&dp->inode));
+ 
+ 	if (ext2fs_inode_has_valid_blocks2(fs, EXT2_INODE(&dp->inode)))
+ 		pctx.errcode = ext2fs_block_iterate3(fs, ino,
+@@ -711,9 +721,13 @@ static void delete_file(e2fsck_t ctx, ext2_ino_t ino,
+ 	ext2fs_unmark_inode_bitmap2(ctx->inode_dir_map, ino);
+ 	ext2fs_unmark_inode_bitmap2(ctx->inode_used_map, ino);
+ 	ext2fs_inode_alloc_stats2(fs, ino, -1, LINUX_S_ISDIR(dp->inode.i_mode));
+-	quota_data_sub(ctx->qctx, &dp->inode, ino,
+-		       pb.dup_blocks * fs->blocksize);
+-	quota_data_inodes(ctx->qctx, &dp->inode, ino, -1);
++	if (charged) {
++		if (pb.clusters)
++			quota_data_sub(ctx->qctx, &dp->inode, ino,
++				       pb.clusters *
++				       EXT2_CLUSTER_SIZE(fs->super));
++		quota_data_inodes(ctx->qctx, &dp->inode, ino, -1);
++	}
+ 
+ 	/* Inode may have changed by block_iterate, so reread it */
+ 	e2fsck_read_inode_full(ctx, ino, EXT2_INODE(&dp->inode),
+@@ -730,10 +744,12 @@ static void delete_file(e2fsck_t ctx, ext2_ino_t ino,
+ 		if (pctx.errcode == EXT2_ET_BAD_EA_BLOCK_NUM) {
+ 			pctx.errcode = 0;
+ 			count = 1;
+-		}
+-		if (pctx.errcode) {
++		} else if (pctx.errcode) {
+ 			pctx.blk = file_acl_block;
+ 			fix_problem(ctx, PR_1B_ADJ_EA_REFCOUNT, &pctx);
++		} else if (charged) {
++			quota_data_sub(ctx->qctx, &dp->inode, ino,
++				       EXT2_CLUSTER_SIZE(fs->super));
+ 		}
+ 		/*
+ 		 * If the count is zero, then arrange to have the
+@@ -748,8 +764,6 @@ static void delete_file(e2fsck_t ctx, ext2_ino_t ino,
+ 					  BLOCK_COUNT_EXTATTR, 0, 0, &pb);
+ 			ext2fs_file_acl_block_set(fs, EXT2_INODE(&dp->inode),
+ 						  file_acl_block);
+-			quota_data_sub(ctx->qctx, &dp->inode, ino,
+-				       fs->blocksize);
+ 		}
+ 	}
+ }

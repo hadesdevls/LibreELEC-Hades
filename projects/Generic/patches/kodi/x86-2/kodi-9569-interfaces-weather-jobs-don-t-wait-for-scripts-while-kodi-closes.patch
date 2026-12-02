@@ -1,0 +1,113 @@
+From 9e846222086df4a45b3ed45316dd99db883a3ffe Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:18:29 +0000
+Subject: [PATCH] [interfaces][weather] Jobs don't wait for scripts while Kodi
+ closes
+
+Kodi tells the scripts that it's closing, waits for the jobs, and only then
+stops the scripts. A job that waited for a script, such as the listing of
+a plugin for a widget or the weather, waited for one that nothing was
+going to stop. One that didn't end by itself kept Kodi from closing.
+
+Once the scripts were told, those jobs stop waiting for them. The scripts
+are stopped right after, as before.
+---
+ xbmc/interfaces/generic/ScriptInvocationManager.cpp | 2 ++
+ xbmc/interfaces/generic/ScriptInvocationManager.h   | 9 +++++++++
+ xbmc/interfaces/generic/ScriptRunner.cpp            | 8 +++++---
+ xbmc/weather/WeatherJob.cpp                         | 8 +++++---
+ 4 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.cpp b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+index 706603f..32592e7 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.cpp
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+@@ -450,6 +450,8 @@ void CScriptInvocationManager::StopRunningScripts(bool wait /* = false */)
+ 
+ void CScriptInvocationManager::NotifyAllScriptsAborting()
+ {
++  m_aborting = true;
++
+   std::unique_lock lock(m_critSection);
+   for (const auto& handler : m_invocationHandlers)
+     handler.second->NotifyScriptAborting(nullptr);
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.h b/xbmc/interfaces/generic/ScriptInvocationManager.h
+index 3a5d5a9..29d1336 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.h
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.h
+@@ -12,6 +12,7 @@
+ #include "interfaces/generic/ILanguageInvoker.h"
+ #include "threads/CriticalSection.h"
+ 
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <set>
+@@ -128,6 +129,13 @@ public:
+    */
+   void NotifyAllScriptsAborting();
+ 
++  /*!
++   *\brief Whether the scripts were told that they are about to be stopped, as Kodi is closing
++   *\note Kodi waits for its jobs before it stops the scripts: a job must not wait for a script
++   *      once this is true.
++   */
++  bool AreScriptsAborting() const { return m_aborting; }
++
+   bool IsRunning(int scriptId) const;
+   bool IsRunning(const std::string& scriptPath) const;
+ 
+@@ -182,5 +190,6 @@ private:
+   int m_lastPluginHandle = -1;
+ 
+   int m_nextId = 0;
++  std::atomic<bool> m_aborting{false};
+   mutable CCriticalSection m_critSection;
+ };
+diff --git a/xbmc/interfaces/generic/ScriptRunner.cpp b/xbmc/interfaces/generic/ScriptRunner.cpp
+index 82cccf5..4e261ad 100644
+--- a/xbmc/interfaces/generic/ScriptRunner.cpp
++++ b/xbmc/interfaces/generic/ScriptRunner.cpp
+@@ -138,14 +138,16 @@ bool CScriptRunner::WaitOnScriptResult(int scriptId,
+   }
+   else
+   {
+-    // wait for the script to finish or be cancelled
+-    while (!IsCancelled() && CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
++    // wait for the script to finish or be cancelled, or for Kodi to close: Kodi waits for this
++    // thread before it stops the scripts, which it has told to end
++    auto& scripts = CScriptInvocationManager::GetInstance();
++    while (!IsCancelled() && !scripts.AreScriptsAborting() && scripts.IsRunning(scriptId) &&
+            !m_scriptDone.Wait(20ms))
+       ;
+ 
+     // give the script 30 seconds to exit before we attempt to stop it
+     XbmcThreads::EndTime<> timer(30s);
+-    while (!timer.IsTimePast() && CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
++    while (!timer.IsTimePast() && !scripts.AreScriptsAborting() && scripts.IsRunning(scriptId) &&
+            !m_scriptDone.Wait(20ms))
+       ;
+   }
+diff --git a/xbmc/weather/WeatherJob.cpp b/xbmc/weather/WeatherJob.cpp
+index ac2f881..79fd501 100644
+--- a/xbmc/weather/WeatherJob.cpp
++++ b/xbmc/weather/WeatherJob.cpp
+@@ -68,10 +68,12 @@ bool CWeatherJob::DoWork()
+   int scriptId = -1;
+   if ((scriptId = CScriptInvocationManager::GetInstance().ExecuteAsync(argv[0], addon, argv)) >= 0)
+   {
+-    while (true)
++    // Kodi waits for this job before it stops the scripts, which it has told to end
++    auto& scripts = CScriptInvocationManager::GetInstance();
++    while (scripts.IsRunning(scriptId))
+     {
+-      if (!CScriptInvocationManager::GetInstance().IsRunning(scriptId))
+-        break;
++      if (scripts.AreScriptsAborting())
++        return false;
+ 
+       KODI::TIME::Sleep(100ms);
+     }
+-- 
+2.53.0
+

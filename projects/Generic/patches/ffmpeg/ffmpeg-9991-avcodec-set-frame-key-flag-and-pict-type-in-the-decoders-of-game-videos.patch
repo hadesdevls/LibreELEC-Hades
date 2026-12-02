@@ -1,0 +1,1546 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:45:30 +0000
+Subject: [PATCH] avcodec: set frame key flag and pict_type in the decoders of
+ game videos
+
+The decoders of these game and multimedia formats marked no frame as a
+key frame and gave no picture type. A player that starts at a key frame,
+as Kodi does after it opens a stream (it drops the frames of a decoder
+until one is marked key), showed nothing of them.
+
+Where the bitstream has frame types, they give it: Bethesda VID I frames,
+BMV intra frames (not scrolled), CD+G memory presets that fill the screen
+(the key packets of the demuxer), DFA frames with a COPY or BLCK chunk,
+Delphine CIN bitmaps of types 9, 35, 37 and 38, GDV compression 1, JV
+types 0 and 2 (the key frames of the format's index) and American Laser
+Games MM raw and intra frames (those the demuxer marks); the others are P
+frames. The other formats (Deluxe Paint ANM, Escape 124 and 130,
+Interplay MVE, Motion Pixels, id RoQ, Tiertex SEQ, Beam Software VB,
+Sierra VMD, Westwood VQA, Wing Commander III Xan) have no key frame but
+their first one, which decodes from the blank picture they start from;
+their demuxers give no other point to start at. The first frame of CD+G,
+DFA, Delphine CIN and GDV is a key frame for the same reason.
+---
+ libavcodec/anm.c                              | 11 ++++
+ libavcodec/bethsoftvideo.c                    |  9 +++
+ libavcodec/bmvvideo.c                         | 10 ++++
+ libavcodec/cdgraphics.c                       | 10 ++++
+ libavcodec/dfa.c                              | 14 +++++
+ libavcodec/dsicinvideo.c                      | 12 ++++
+ libavcodec/escape124.c                        | 14 +++++
+ libavcodec/escape130.c                        | 11 ++++
+ libavcodec/gdv.c                              | 11 ++++
+ libavcodec/interplayvideo.c                   | 12 ++++
+ libavcodec/jvdec.c                            |  9 +++
+ libavcodec/mmvideo.c                          | 11 ++++
+ libavcodec/motionpixels.c                     | 10 ++++
+ libavcodec/roqvideodec.c                      | 10 ++++
+ libavcodec/tiertexseqv.c                      | 10 ++++
+ libavcodec/vb.c                               | 11 ++++
+ libavcodec/vmdvideo.c                         | 11 ++++
+ libavcodec/vqavideo.c                         | 11 ++++
+ libavcodec/xan.c                              | 11 ++++
+ tests/fate/video.mak                          | 58 ++++++++++++++++++
+ tests/ref/fate/alg-mm-frame-flags             | 31 ++++++++++
+ tests/ref/fate/armovie-escape124-frame-flags  | 60 +++++++++++++++++++
+ tests/ref/fate/armovie-escape130-frame-flags  | 60 +++++++++++++++++++
+ tests/ref/fate/bethsoft-vid-frame-flags       | 60 +++++++++++++++++++
+ tests/ref/fate/bmv-video-frame-flags          | 21 +++++++
+ tests/ref/fate/cdgraphics-frame-flags         | 52 ++++++++++++++++
+ tests/ref/fate/delphine-cin-video-frame-flags | 60 +++++++++++++++++++
+ tests/ref/fate/deluxepaint-anm-frame-flags    | 60 +++++++++++++++++++
+ tests/ref/fate/dfa-frame-flags                | 25 ++++++++
+ tests/ref/fate/gdv-frame-flags                | 21 +++++++
+ .../ref/fate/interplay-mve-16bit-frame-flags  | 50 ++++++++++++++++
+ tests/ref/fate/jv-frame-flags                 |  7 +++
+ tests/ref/fate/motionpixels-frame-flags       | 60 +++++++++++++++++++
+ tests/ref/fate/roqvideo-frame-flags           | 60 +++++++++++++++++++
+ tests/ref/fate/sierra-vmd-video-frame-flags   | 60 +++++++++++++++++++
+ tests/ref/fate/tiertex-seq-frame-flags        | 21 +++++++
+ tests/ref/fate/vb-frame-flags                 | 60 +++++++++++++++++++
+ tests/ref/fate/vqa-cc-frame-flags             | 38 ++++++++++++
+ tests/ref/fate/wc3movie-xan-frame-flags       | 35 +++++++++++
+ 39 files changed, 1107 insertions(+)
+ create mode 100644 tests/ref/fate/alg-mm-frame-flags
+ create mode 100644 tests/ref/fate/armovie-escape124-frame-flags
+ create mode 100644 tests/ref/fate/armovie-escape130-frame-flags
+ create mode 100644 tests/ref/fate/bethsoft-vid-frame-flags
+ create mode 100644 tests/ref/fate/bmv-video-frame-flags
+ create mode 100644 tests/ref/fate/cdgraphics-frame-flags
+ create mode 100644 tests/ref/fate/delphine-cin-video-frame-flags
+ create mode 100644 tests/ref/fate/deluxepaint-anm-frame-flags
+ create mode 100644 tests/ref/fate/dfa-frame-flags
+ create mode 100644 tests/ref/fate/gdv-frame-flags
+ create mode 100644 tests/ref/fate/interplay-mve-16bit-frame-flags
+ create mode 100644 tests/ref/fate/jv-frame-flags
+ create mode 100644 tests/ref/fate/motionpixels-frame-flags
+ create mode 100644 tests/ref/fate/roqvideo-frame-flags
+ create mode 100644 tests/ref/fate/sierra-vmd-video-frame-flags
+ create mode 100644 tests/ref/fate/tiertex-seq-frame-flags
+ create mode 100644 tests/ref/fate/vb-frame-flags
+ create mode 100644 tests/ref/fate/vqa-cc-frame-flags
+ create mode 100644 tests/ref/fate/wc3movie-xan-frame-flags
+
+diff --git a/libavcodec/anm.c b/libavcodec/anm.c
+index 4aabe85..a407173 100644
+--- a/libavcodec/anm.c
++++ b/libavcodec/anm.c
+@@ -178,6 +178,17 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     return buf_size;
+ }
+ 
+diff --git a/libavcodec/bethsoftvideo.c b/libavcodec/bethsoftvideo.c
+index 3e59a33..6c279b7 100644
+--- a/libavcodec/bethsoftvideo.c
++++ b/libavcodec/bethsoftvideo.c
+@@ -152,6 +152,15 @@ static int bethsoftvid_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, vid->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) an I frame sets every pixel, the P frames change the previous one */
++    if (block_type == VIDEO_I_FRAME) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return avpkt->size;
+diff --git a/libavcodec/bmvvideo.c b/libavcodec/bmvvideo.c
+index e83b7e6..427aa3e 100644
+--- a/libavcodec/bmvvideo.c
++++ b/libavcodec/bmvvideo.c
+@@ -261,6 +261,16 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
+         outptr += frame->linesize[0];
+     }
+ 
++    /* (Hades) an intra frame is coded from itself; a delta or a scrolled frame
++     * changes the previous one */
++    if (!(type & BMV_SCROLL) && (type & BMV_INTRA) == BMV_INTRA) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     /* always report that the buffer was completely consumed */
+diff --git a/libavcodec/cdgraphics.c b/libavcodec/cdgraphics.c
+index 1b5a378..7b03146 100644
+--- a/libavcodec/cdgraphics.c
++++ b/libavcodec/cdgraphics.c
+@@ -361,6 +361,16 @@ static int cdg_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+             if (ret < 0)
+                 return ret;
+         }
++        /* (Hades) A memory preset fills the whole screen (the key packets of
++         * the demuxer); the first frame decodes from the cleared screen. */
++        if ((inst == CDG_INST_MEMORY_PRESET && !(cdg_data[1] & 0x0F)) ||
++            !avctx->frame_num) {
++            frame->flags    |= AV_FRAME_FLAG_KEY;
++            frame->pict_type = AV_PICTURE_TYPE_I;
++        } else {
++            frame->flags    &= ~AV_FRAME_FLAG_KEY;
++            frame->pict_type = AV_PICTURE_TYPE_P;
++        }
+         *got_frame = 1;
+     } else {
+         *got_frame = 0;
+diff --git a/libavcodec/dfa.c b/libavcodec/dfa.c
+index 1efaefc..724eac4 100644
+--- a/libavcodec/dfa.c
++++ b/libavcodec/dfa.c
+@@ -344,6 +344,7 @@ static int dfa_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     GetByteContext gb;
+     const uint8_t *buf = avpkt->data;
+     uint32_t chunk_type, chunk_size;
++    int intra = 0;
+     uint8_t *dst;
+     int ret;
+     int i, pal_elems;
+@@ -373,6 +374,8 @@ static int dfa_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                        chunk_name[chunk_type - 2]);
+                 return AVERROR_INVALIDDATA;
+             }
++            if (chunk_type == 2 || chunk_type == 8) /* COPY, BLCK: every pixel */
++                intra = 1;
+         } else {
+             av_log(avctx, AV_LOG_WARNING,
+                    "Ignoring unknown chunk type %"PRIu32"\n",
+@@ -406,6 +409,17 @@ static int dfa_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+ 
+     memcpy(frame->data[1], s->pal, sizeof(s->pal));
+ 
++    /* (Hades) a frame with a COPY or BLCK chunk sets every pixel, the other
++     * chunks change the previous frame; the first frame decodes from the
++     * blank one the format starts from */
++    if (intra || !avctx->frame_num) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return avpkt->size;
+diff --git a/libavcodec/dsicinvideo.c b/libavcodec/dsicinvideo.c
+index 7001a19..c3b82d0 100644
+--- a/libavcodec/dsicinvideo.c
++++ b/libavcodec/dsicinvideo.c
+@@ -305,6 +305,18 @@ static int cinvideo_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((res = av_frame_ref(rframe, cin->frame)) < 0)
+         return res;
+ 
++    /* (Hades) the bitmaps of types 9, 35, 37 and 38 are coded on their own,
++     * those of types 34, 36 and 39 are deltas from the previous one; the
++     * first frame decodes from the blank bitmap the format starts from */
++    if (bitmap_frame_type == 9  || bitmap_frame_type == 35 ||
++        bitmap_frame_type == 37 || bitmap_frame_type == 38 || !avctx->frame_num) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return buf_size;
+diff --git a/libavcodec/escape124.c b/libavcodec/escape124.c
+index b7e26e1..eea2a28 100644
+--- a/libavcodec/escape124.c
++++ b/libavcodec/escape124.c
+@@ -234,6 +234,9 @@ static int escape124_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+         *got_frame = 1;
+         if ((ret = av_frame_ref(frame, s->frame)) < 0)
+             return ret;
++        /* (Hades) the previous frame again */
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
+ 
+         return 0;
+     }
+@@ -366,6 +369,17 @@ static int escape124_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     if ((ret = av_frame_replace(s->frame, frame)) < 0)
+         return ret;
+ 
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return 0;
+diff --git a/libavcodec/escape130.c b/libavcodec/escape130.c
+index a192831..6aba432 100644
+--- a/libavcodec/escape130.c
++++ b/libavcodec/escape130.c
+@@ -340,6 +340,17 @@ static int escape130_decode_frame(AVCodecContext *avctx, AVFrame *pic,
+     FFSWAP(uint8_t*, s->old_u, s->new_u);
+     FFSWAP(uint8_t*, s->old_v, s->new_v);
+ 
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        pic->flags    |= AV_FRAME_FLAG_KEY;
++        pic->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        pic->flags    &= ~AV_FRAME_FLAG_KEY;
++        pic->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return buf_size;
+diff --git a/libavcodec/gdv.c b/libavcodec/gdv.c
+index 0abf547..6349c93 100644
+--- a/libavcodec/gdv.c
++++ b/libavcodec/gdv.c
+@@ -550,6 +550,17 @@ static int gdv_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+         }
+     }
+ 
++    /* (Hades) compression 1 clears the picture, the others change the
++     * previous one; the first frame decodes from the blank picture the
++     * format starts from */
++    if (compression == 1 || !avctx->frame_num) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return avpkt->size;
+diff --git a/libavcodec/interplayvideo.c b/libavcodec/interplayvideo.c
+index a3bd931..28be07e 100644
+--- a/libavcodec/interplayvideo.c
++++ b/libavcodec/interplayvideo.c
+@@ -1330,6 +1330,18 @@ static int ipvideo_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+         break;
+     }
+ 
++    if (send_buffer) {
++        /* (Hades) The format has no key frame but its first one, which
++         * decodes from the blank picture it starts from; its demuxer gives
++         * no other point to start at. */
++        if (!avctx->frame_num) {
++            frame->flags    |= AV_FRAME_FLAG_KEY;
++            frame->pict_type = AV_PICTURE_TYPE_I;
++        } else {
++            frame->flags    &= ~AV_FRAME_FLAG_KEY;
++            frame->pict_type = AV_PICTURE_TYPE_P;
++        }
++    }
+     *got_frame = send_buffer;
+ 
+     /* shuffle frames */
+diff --git a/libavcodec/jvdec.c b/libavcodec/jvdec.c
+index f2d7a15..9003bcd 100644
+--- a/libavcodec/jvdec.c
++++ b/libavcodec/jvdec.c
+@@ -214,6 +214,15 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+ 
+         if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+             return ret;
++        /* (Hades) types 0 and 2 are the key frames of the format's index,
++         * type 1 changes the previous frame */
++        if (video_type != 1) {
++            rframe->flags    |= AV_FRAME_FLAG_KEY;
++            rframe->pict_type = AV_PICTURE_TYPE_I;
++        } else {
++            rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++            rframe->pict_type = AV_PICTURE_TYPE_P;
++        }
+         *got_frame = 1;
+     }
+ 
+diff --git a/libavcodec/mmvideo.c b/libavcodec/mmvideo.c
+index 2a0c855..da3565f 100644
+--- a/libavcodec/mmvideo.c
++++ b/libavcodec/mmvideo.c
+@@ -232,6 +232,17 @@ static int mm_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((res = av_frame_ref(rframe, s->frame)) < 0)
+         return res;
+ 
++    /* (Hades) the raw and intra types are the key frames (those the demuxer
++     * marks), the inter types change the previous frame */
++    if (type == MM_TYPE_RAW || type == MM_TYPE_INTRA ||
++        type == MM_TYPE_INTRA_HH || type == MM_TYPE_INTRA_HHV) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame      = 1;
+ 
+     return avpkt->size;
+diff --git a/libavcodec/motionpixels.c b/libavcodec/motionpixels.c
+index 04a3528..deab789 100644
+--- a/libavcodec/motionpixels.c
++++ b/libavcodec/motionpixels.c
+@@ -343,6 +343,16 @@ static int mp_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+ end:
+     if ((ret = av_frame_ref(rframe, mp->frame)) < 0)
+         return ret;
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
+     *got_frame       = 1;
+     return buf_size;
+ }
+diff --git a/libavcodec/roqvideodec.c b/libavcodec/roqvideodec.c
+index bfc69a6..ece4ac4 100644
+--- a/libavcodec/roqvideodec.c
++++ b/libavcodec/roqvideodec.c
+@@ -214,6 +214,16 @@ static int roq_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+ 
+     if ((ret = av_frame_ref(rframe, s->current_frame)) < 0)
+         return ret;
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
+     *got_frame      = 1;
+ 
+     /* shuffle frames */
+diff --git a/libavcodec/tiertexseqv.c b/libavcodec/tiertexseqv.c
+index 7050414..377a6e3 100644
+--- a/libavcodec/tiertexseqv.c
++++ b/libavcodec/tiertexseqv.c
+@@ -253,6 +253,16 @@ static int seqvideo_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+ 
+     if ((ret = av_frame_ref(rframe, seq->frame)) < 0)
+         return ret;
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
+     *got_frame       = 1;
+ 
+     return buf_size;
+diff --git a/libavcodec/vb.c b/libavcodec/vb.c
+index bd5f786..299b875 100644
+--- a/libavcodec/vb.c
++++ b/libavcodec/vb.c
+@@ -245,6 +245,17 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
+ 
+     FFSWAP(uint8_t*, c->frame, c->prev_frame);
+ 
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     /* always report that the buffer was completely consumed */
+diff --git a/libavcodec/vmdvideo.c b/libavcodec/vmdvideo.c
+index a9f7338..5cc59b9 100644
+--- a/libavcodec/vmdvideo.c
++++ b/libavcodec/vmdvideo.c
+@@ -463,6 +463,17 @@ static int vmdvideo_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     if ((ret = av_frame_replace(s->prev_frame, frame)) < 0)
+         return ret;
+ 
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame      = 1;
+ 
+     /* report that the buffer was completely consumed */
+diff --git a/libavcodec/vqavideo.c b/libavcodec/vqavideo.c
+index 14caba1..cada6e9 100644
+--- a/libavcodec/vqavideo.c
++++ b/libavcodec/vqavideo.c
+@@ -823,6 +823,17 @@ static int vqa_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((res = av_frame_ref(rframe, s->frame)) < 0)
+         return res;
+ 
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame      = 1;
+ 
+     /* report that the buffer was completely consumed */
+diff --git a/libavcodec/xan.c b/libavcodec/xan.c
+index 416e33c..f538201 100644
+--- a/libavcodec/xan.c
++++ b/libavcodec/xan.c
+@@ -629,6 +629,17 @@ static int xan_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     if ((ret = av_frame_replace(s->last_frame, frame)) < 0)
+         return ret;
+ 
++    /* (Hades) The format has no key frame but its first one, which decodes
++     * from the blank picture it starts from; its demuxer gives no other
++     * point to start at. */
++    if (!avctx->frame_num) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     /* always report that the buffer was completely consumed */
+diff --git a/tests/fate/video.mak b/tests/fate/video.mak
+index 14ec0f8..fe44659 100644
+--- a/tests/fate/video.mak
++++ b/tests/fate/video.mak
+@@ -488,6 +488,64 @@ fate-yop-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=
+     -of csv $(TARGET_SAMPLES)/yop/test1.yop
+ FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, TTY, ANSI) += fate-ansi-frame-flags
+ fate-ansi-frame-flags: CMD = probeframes -chars_per_frame 44100 -select_streams v:0     -show_entries frame=key_frame,pict_type -of csv $(TARGET_SAMPLES)/ansi/TRE-IOM5.ANS
++# (Hades) the frame type of the game formats: their key frame types, or their first frame
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, ANM, ANM) += fate-deluxepaint-anm-frame-flags
++fate-deluxepaint-anm-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/deluxepaint-anm/INTRO1.ANM
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, BETHSOFTVID, BETHSOFTVID) += fate-bethsoft-vid-frame-flags
++fate-bethsoft-vid-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/bethsoft-vid/ANIM0001.VID
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, BMV, BMV_VIDEO) += fate-bmv-video-frame-flags
++fate-bmv-video-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/bmv/SURFING-partial.BMV
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, CDG, CDGRAPHICS) += fate-cdgraphics-frame-flags
++fate-cdgraphics-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/cdgraphics/BrotherJohn.cdg
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, DFA, DFA) += fate-dfa-frame-flags
++fate-dfa-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/chronomaster-dfa/0000.dfa
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, DSICIN, DSICINVIDEO) += fate-delphine-cin-video-frame-flags
++fate-delphine-cin-video-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/delphine-cin/LOGO-partial.CIN
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, RPL, ESCAPE124) += fate-armovie-escape124-frame-flags
++fate-armovie-escape124-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/rpl/ESCAPE.RPL
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, RPL, ESCAPE130) += fate-armovie-escape130-frame-flags
++fate-armovie-escape130-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/rpl/landing.rpl
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, GDV, GDV) += fate-gdv-frame-flags
++fate-gdv-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/gdv/ace.gdv
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, IPMOVIE, INTERPLAY_VIDEO) += fate-interplay-mve-16bit-frame-flags
++fate-interplay-mve-16bit-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/interplay-mve/descent3-level5-16bit-partial.mve
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, JV, JV) += fate-jv-frame-flags
++fate-jv-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/jv/intro.jv
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, MM, MMVIDEO) += fate-alg-mm-frame-flags
++fate-alg-mm-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/alg-mm/ibmlogo.mm
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, MVI, MOTIONPIXELS) += fate-motionpixels-frame-flags
++fate-motionpixels-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/motion-pixels/INTRO-partial.MVI
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, ROQ, ROQ) += fate-roqvideo-frame-flags
++fate-roqvideo-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/idroq/idlogo.roq
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, TIERTEXSEQ, TIERTEXSEQVIDEO) += fate-tiertex-seq-frame-flags
++fate-tiertex-seq-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/tiertex-seq/Gameover.seq
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, SIFF, VB) += fate-vb-frame-flags
++fate-vb-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/SIFF/INTRO_B.VB
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, VMD, VMDVIDEO) += fate-sierra-vmd-video-frame-flags
++fate-sierra-vmd-video-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/vmd/12.vmd
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, WSVQA, VQA) += fate-vqa-cc-frame-flags
++fate-vqa-cc-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/vqa/cc-demo1-partial.vqa
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, WC3, XAN_WC3) += fate-wc3movie-xan-frame-flags
++fate-wc3movie-xan-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/wc3movie/SC_32-part.MVE
+ FATE_SAMPLES_FFPROBE += $(FATE_VIDEO_KEY_FFPROBE-yes)
+ 
+ # (Hades) the frame type of Autodesk RLE, QuickTime Graphics and UltiMotion: uncompressed frames and the
+diff --git a/tests/ref/fate/alg-mm-frame-flags b/tests/ref/fate/alg-mm-frame-flags
+new file mode 100644
+index 0000000..68be532
+--- /dev/null
++++ b/tests/ref/fate/alg-mm-frame-flags
+@@ -0,0 +1,31 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
+diff --git a/tests/ref/fate/armovie-escape124-frame-flags b/tests/ref/fate/armovie-escape124-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/armovie-escape124-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/armovie-escape130-frame-flags b/tests/ref/fate/armovie-escape130-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/armovie-escape130-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/bethsoft-vid-frame-flags b/tests/ref/fate/bethsoft-vid-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/bethsoft-vid-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/bmv-video-frame-flags b/tests/ref/fate/bmv-video-frame-flags
+new file mode 100644
+index 0000000..867f094
+--- /dev/null
++++ b/tests/ref/fate/bmv-video-frame-flags
+@@ -0,0 +1,21 @@
++frame,1,I
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
+diff --git a/tests/ref/fate/cdgraphics-frame-flags b/tests/ref/fate/cdgraphics-frame-flags
+new file mode 100644
+index 0000000..9a36d04
+--- /dev/null
++++ b/tests/ref/fate/cdgraphics-frame-flags
+@@ -0,0 +1,52 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/delphine-cin-video-frame-flags b/tests/ref/fate/delphine-cin-video-frame-flags
+new file mode 100644
+index 0000000..195fb69
+--- /dev/null
++++ b/tests/ref/fate/delphine-cin-video-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
+diff --git a/tests/ref/fate/deluxepaint-anm-frame-flags b/tests/ref/fate/deluxepaint-anm-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/deluxepaint-anm-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/dfa-frame-flags b/tests/ref/fate/dfa-frame-flags
+new file mode 100644
+index 0000000..995ee39
+--- /dev/null
++++ b/tests/ref/fate/dfa-frame-flags
+@@ -0,0 +1,25 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/gdv-frame-flags b/tests/ref/fate/gdv-frame-flags
+new file mode 100644
+index 0000000..069e9d1
+--- /dev/null
++++ b/tests/ref/fate/gdv-frame-flags
+@@ -0,0 +1,21 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/interplay-mve-16bit-frame-flags b/tests/ref/fate/interplay-mve-16bit-frame-flags
+new file mode 100644
+index 0000000..fc231e0
+--- /dev/null
++++ b/tests/ref/fate/interplay-mve-16bit-frame-flags
+@@ -0,0 +1,50 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/jv-frame-flags b/tests/ref/fate/jv-frame-flags
+new file mode 100644
+index 0000000..4d05b11
+--- /dev/null
++++ b/tests/ref/fate/jv-frame-flags
+@@ -0,0 +1,7 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/motionpixels-frame-flags b/tests/ref/fate/motionpixels-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/motionpixels-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/roqvideo-frame-flags b/tests/ref/fate/roqvideo-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/roqvideo-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/sierra-vmd-video-frame-flags b/tests/ref/fate/sierra-vmd-video-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/sierra-vmd-video-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/tiertex-seq-frame-flags b/tests/ref/fate/tiertex-seq-frame-flags
+new file mode 100644
+index 0000000..069e9d1
+--- /dev/null
++++ b/tests/ref/fate/tiertex-seq-frame-flags
+@@ -0,0 +1,21 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/vb-frame-flags b/tests/ref/fate/vb-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/vb-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/vqa-cc-frame-flags b/tests/ref/fate/vqa-cc-frame-flags
+new file mode 100644
+index 0000000..64855f1
+--- /dev/null
++++ b/tests/ref/fate/vqa-cc-frame-flags
+@@ -0,0 +1,38 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/wc3movie-xan-frame-flags b/tests/ref/fate/wc3movie-xan-frame-flags
+new file mode 100644
+index 0000000..9b07342
+--- /dev/null
++++ b/tests/ref/fate/wc3movie-xan-frame-flags
+@@ -0,0 +1,35 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P

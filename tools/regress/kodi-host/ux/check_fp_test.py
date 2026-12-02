@@ -442,7 +442,8 @@ try:
     c.run()
     check(ran == ['speakers'], '"Everything" without a display that takes 3D leaves the card out')
     DISPLAYS[:] = [('HDMI-A-1', 'x')]
-    Dialog.script = [('select', 0)]
+    # (LibreELEC-settings-9115: a card that shows a picture asks first how long it stays on the screen)
+    Dialog.script = [('select', 0), ('yesno', False)]
     ran.clear()
     c.run()
     check(ran == ['fp', 'speakers'], '"Everything" with one runs it')

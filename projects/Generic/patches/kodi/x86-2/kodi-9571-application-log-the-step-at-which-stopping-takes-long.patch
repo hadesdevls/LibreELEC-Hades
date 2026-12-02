@@ -1,0 +1,183 @@
+From 63565a5ce4488c99efe869236729aeff8939e40c Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:20:16 +0000
+Subject: [PATCH] [application] Log the step at which stopping takes long
+
+A stop that never ended left a log that ended in the middle of the steps,
+with nothing to say which one it was waiting for. A thread now names the
+step once it has taken 5 s, and again every 10 s. A stop that goes as it
+should logs nothing more. The job manager already names the jobs that it
+waits for.
+---
+ xbmc/application/Application.cpp | 83 ++++++++++++++++++++++++++++++++
+ 1 file changed, 83 insertions(+)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 0a7e3af..60977a6 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -189,9 +189,11 @@
+ #include <array>
+ #include <chrono>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstdint>
+ #include <memory>
+ #include <mutex>
++#include <thread>
+ 
+ #include <tinyxml.h>
+ 
+@@ -2134,6 +2136,76 @@ bool CApplication::Cleanup()
+   }
+ }
+ 
++namespace
++{
++/*!
++ \brief Says in the log which step of stopping takes long
++
++ Nothing is logged by a stop that goes as it should. A step that takes longer than
++ STEP_LOGGED_AFTER is named then, and again every STEP_LOGGED_EVERY, so that the log of a stop that
++ never ends says where it was.
++ */
++class CStopSteps
++{
++public:
++  CStopSteps() : m_thread([this] { Run(); }) {}
++
++  ~CStopSteps()
++  {
++    {
++      std::unique_lock lock(m_mutex);
++      m_done = true;
++    }
++    m_changed.notify_one();
++    m_thread.join();
++  }
++
++  CStopSteps(const CStopSteps&) = delete;
++  CStopSteps& operator=(const CStopSteps&) = delete;
++
++  void Step(const char* step)
++  {
++    std::unique_lock lock(m_mutex);
++    m_step = step;
++    m_since = std::chrono::steady_clock::now();
++  }
++
++private:
++  static constexpr auto STEP_LOGGED_AFTER = 5s;
++  static constexpr auto STEP_LOGGED_EVERY = 10s;
++
++  void Run()
++  {
++    std::unique_lock lock(m_mutex);
++    const char* logged{nullptr};
++    auto next = STEP_LOGGED_AFTER;
++    while (!m_done)
++    {
++      const char* const step{m_step};
++      const auto since{m_since};
++      if (step != logged)
++        next = STEP_LOGGED_AFTER;
++      if (m_changed.wait_until(lock, since + next, [&] { return m_done || m_step != step; }))
++        continue;
++
++      CLog::Log(
++          LOGWARNING, "Stopping the application: still at '{}', for {} s", step,
++          std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since)
++              .count());
++      logged = step;
++      next += STEP_LOGGED_EVERY;
++    }
++  }
++
++  std::mutex m_mutex;
++  std::condition_variable m_changed;
++  const char* m_step{"start"};
++  std::chrono::steady_clock::time_point m_since{std::chrono::steady_clock::now()};
++  bool m_done{false};
++  std::thread m_thread;
++};
++} // namespace
++
+ bool CApplication::Stop(int exitCode)
+ {
+   // stopping takes seconds by design (the add-ons are waited for) and makes no pass
+@@ -2150,8 +2222,10 @@ bool CApplication::Stop(int exitCode)
+   CLog::Log(LOGINFO, "Stopping the application...");
+ 
+   bool success = true;
++  CStopSteps steps;
+ 
+   CLog::Log(LOGINFO, "Stopping player");
++  steps.Step("player");
+   const auto appPlayer = GetComponent<CApplicationPlayer>();
+   appPlayer->ClosePlayer();
+ 
+@@ -2214,6 +2288,7 @@ bool CApplication::Stop(int exitCode)
+     m_AppFocused = false;
+     CLog::Log(LOGINFO, "Stopping all");
+ 
++    steps.Step("scripts told");
+     CScriptInvocationManager::GetInstance().NotifyAllScriptsAborting();
+ 
+     // Hades: the reads of files for stream details and thumbnails, which the scans and the jobs
+@@ -2223,14 +2298,17 @@ bool CApplication::Stop(int exitCode)
+ 
+     // Stop scanning before the job manager is cancelled below
+     // otherwise scans underway are not stopped
++    steps.Step("library scans");
+     CMusicLibraryQueue::GetInstance().CancelAllJobs();
+     CVideoLibraryQueue::GetInstance().CancelAllJobs();
+ 
+     // cancel any jobs from the jobmanager
++    steps.Step("jobs");
+     CServiceBroker::GetJobManager()->CancelJobs();
+ 
+     // Hades: the readings of a Matroska file's editions that were left running (cancelled, or past
+     // their deadline) stop before the network services and the SMB client below go away
++    steps.Step("readings");
+     MKV_EDITIONS::StopReadings();
+     // and the searches for the subtitle lines on screen after a seek
+     SUBTITLE_SEEK::StopSearches();
+@@ -2239,6 +2317,7 @@ bool CApplication::Stop(int exitCode)
+ 
+     CServiceBroker::GetAppMessenger()->Cleanup();
+ 
++    steps.Step("network services");
+     m_ServiceManager->GetNetwork().NetworkMessage(CNetworkBase::SERVICES_DOWN, 0);
+ 
+ #ifdef HAS_ZEROCONF
+@@ -2250,6 +2329,7 @@ bool CApplication::Stop(int exitCode)
+     }
+ #endif
+ 
++    steps.Step("file systems");
+     for (const auto& vfsAddon : CServiceBroker::GetVFSAddonCache().GetAddonInstances())
+       vfsAddon->DisconnectAll();
+ 
+@@ -2258,9 +2338,11 @@ bool CApplication::Stop(int exitCode)
+ #endif
+ 
+     // Stop services before unloading Python
++    steps.Step("service add-ons");
+     CServiceBroker::GetServiceAddons().Stop();
+ 
+     // Stop any other python scripts that may be looping waiting for monitor.abortRequested()
++    steps.Step("scripts");
+     CScriptInvocationManager::GetInstance().StopRunningScripts();
+ 
+     // unregister action listeners
+@@ -2272,6 +2354,7 @@ bool CApplication::Stop(int exitCode)
+       gui->GetAudioManager().DeInitialize();
+ 
+     // shutdown the AudioEngine
++    steps.Step("audio");
+     CServiceBroker::UnregisterAE();
+     m_pActiveAE->Shutdown();
+     m_pActiveAE.reset();
+-- 
+2.53.0
+

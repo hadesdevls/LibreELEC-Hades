@@ -1,0 +1,164 @@
+From a7c5f2f0a85566ee627cd34c7909c91ba3a7b202 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:12:20 +0000
+Subject: [PATCH] Bound what is read of the MKB and of the unit keys of a disc
+
+The media key block and the unit key file come from the disc, and
+libaacs reads them in Kodi's process:
+
+- _calc_mk_dks() and _calc_mk_pks() read one cvalue (16 bytes) for each
+  subset-difference (5 bytes) and never compare the sizes of the two
+  records. Both read past the block if it has fewer cvalues.
+- _calc_mk_dks() gets the number of subset-differences from the size of
+  the cvalues: the second call reuses "len".
+- _calc_mk_pks() reads through NULL, or through whatever the stack held,
+  if there is no subset-difference record. _simple_record() leaves *len
+  unset when there is no such record.
+- _calc_pk() never ends if the mask of the subset-difference has fewer
+  ones than the mask of the device key: the arithmetic shift ends in all
+  ones and stays there.
+- The check of the size of AACS2 unit keys uses uk->num_uk, still 0
+  there, in place of num_uk: each key takes 64 bytes and only 48 of them
+  were checked.
+
+Use only the subset-differences that have a cvalue, refuse a block
+without those records, stop when the mask can not be reached, skip
+shifts of 32 bits or more, and compare the size of the AACS2 keys. A
+well formed disc gives the same keys as before.
+
+Tested with made-up files and the address sanitizer. Without the change
+there is a read past the heap in the cases of both loops and of the
+AACS2 keys, a NULL read (with uninitialized variables filled with a
+pattern) and an endless loop. With it, none of them, and an AACS2 file
+that ends exactly at its last key is still read.
+---
+ src/libaacs/aacs.c     | 35 ++++++++++++++++++++++++++++-------
+ src/libaacs/mkb.c      |  6 +++++-
+ src/libaacs/unit_key.c |  2 +-
+ 3 files changed, 34 insertions(+), 9 deletions(-)
+
+diff --git a/src/libaacs/aacs.c b/src/libaacs/aacs.c
+index c76565f..5340400 100644
+--- a/src/libaacs/aacs.c
++++ b/src/libaacs/aacs.c
+@@ -240,6 +240,12 @@ static int _calc_pk(const uint8_t *dk, uint8_t *pk, uint32_t uv, uint32_t v_mask
+ 
+     while (dev_key_v_mask != v_mask) {
+ 
++        /* the shift below only adds ones: the mask of this subset-difference can not be reached */
++        if (dev_key_v_mask == 0xffffffff) {
++            BD_DEBUG(DBG_AACS | DBG_CRIT, "subset-difference does not match the device key\n");
++            return AACS_ERROR_CORRUPTED_DISC;
++        }
++
+         int i;
+         for (i = 31; i >= 0; i--) {
+             if (!(dev_key_v_mask & (1ul << i))) {
+@@ -311,13 +317,13 @@ static int _calc_mk_dks(MKB *mkb, dk_list *dkl, uint8_t *mk)
+ 
+     const uint8_t *uvs, *cvalues, *mk_dv;
+     unsigned num_uvs;
+-    size_t len;
++    size_t len, cvalues_len;
+     char str[128];
+ 
+     /* get mkb data */
+ 
+     uvs     = mkb_subdiff_records(mkb, &len);
+-    cvalues = mkb_cvalues(mkb, &len);
++    cvalues = mkb_cvalues(mkb, &cvalues_len);
+     mk_dv   = mkb_mk_dv(mkb);
+ 
+     if (!uvs || !cvalues || !mk_dv) {
+@@ -326,7 +332,11 @@ static int _calc_mk_dks(MKB *mkb, dk_list *dkl, uint8_t *mk)
+         return AACS_ERROR_CORRUPTED_DISC;
+     }
+ 
++    /* each subset-difference has its cvalue, so what has none can not be used */
+     num_uvs = len / 5;
++    if (num_uvs > cvalues_len / 16) {
++        num_uvs = cvalues_len / 16;
++    }
+ 
+     if (num_uvs < 1) {
+         BD_DEBUG(DBG_AACS | DBG_CRIT, "No UVS detected - corrupted disc\n");
+@@ -365,6 +375,10 @@ static int _calc_mk_dks(MKB *mkb, dk_list *dkl, uint8_t *mk)
+                 BD_DEBUG(DBG_AACS | DBG_CRIT, "device 0x%x is revoked\n", device_number);
+                 uvs_idx = num_uvs;
+ 
++            } else if (u_mask_shift > 31) {
++                /* not a shift of a 32-bit mask */
++                continue;
++
+             } else {
+ 
+                 u_mask = 0xffffffff << u_mask_shift;
+@@ -581,7 +595,7 @@ static MKB *_mkb_open(AACS *aacs)
+ 
+ static int _calc_mk_pks(MKB *mkb, pk_list *pkl, uint8_t *mk)
+ {
+-    int a, num_uvs = 0;
++    size_t a, num_uvs = 0;
+     size_t len;
+     const uint8_t *rec, *uvs, *mk_dv;
+ 
+@@ -593,11 +607,13 @@ static int _calc_mk_pks(MKB *mkb, pk_list *pkl, uint8_t *mk)
+ 
+     BD_DEBUG(DBG_AACS, "Get UVS...\n");
+     uvs = mkb_subdiff_records(mkb, &len);
+-    rec = uvs;
+-    while (rec < uvs + len) {
+-        if (rec[0] & 0xc0)
++    if (!uvs) {
++        BD_DEBUG(DBG_AACS | DBG_CRIT, "Missing MKB subset-difference record\n");
++        return AACS_ERROR_CORRUPTED_DISC;
++    }
++    while (num_uvs < len / 5) {
++        if (uvs[num_uvs * 5] & 0xc0)
+             break;
+-        rec += 5;
+         num_uvs++;
+     }
+ 
+@@ -608,6 +624,11 @@ static int _calc_mk_pks(MKB *mkb, pk_list *pkl, uint8_t *mk)
+         return AACS_ERROR_CORRUPTED_DISC;
+     }
+ 
++    /* each subset-difference has its cvalue, so what has none can not be used */
++    if (num_uvs > len / 16) {
++        num_uvs = len / 16;
++    }
++
+     for (; pkl; pkl = pkl->next) {
+         BD_DEBUG(DBG_AACS, "Trying processing key...\n");
+ 
+diff --git a/src/libaacs/mkb.c b/src/libaacs/mkb.c
+index 2ddf051..f4f8a7e 100644
+--- a/src/libaacs/mkb.c
++++ b/src/libaacs/mkb.c
+@@ -124,7 +124,11 @@ size_t mkb_data_size(MKB *mkb)
+ 
+ static const uint8_t *_simple_record(MKB *mkb, uint8_t type, size_t *len)
+ {
+-    const uint8_t *rec = _record(mkb, type, len);
++    const uint8_t *rec;
++
++    /* not set by _record() when there is no such record */
++    *len = 0;
++    rec = _record(mkb, type, len);
+ 
+     if (*len < 4) {
+         return NULL;
+diff --git a/src/libaacs/unit_key.c b/src/libaacs/unit_key.c
+index 7ebaa4f..4feff4c 100644
+--- a/src/libaacs/unit_key.c
++++ b/src/libaacs/unit_key.c
+@@ -191,7 +191,7 @@ static int _parse_uks(AACS_UK *uk, const uint8_t *p, size_t size, int aacs2)
+         if (!memcmp(empty_key, p + 48 + 48 + 16, 16)) {
+             BD_DEBUG(DBG_UK | DBG_CRIT, "AACS2 unit key not found from expected location ?\n");
+             aacs2 = 0;
+-        } else if (size < uk_pos + 64 * uk->num_uk + 16) {
++        } else if ((size - uk_pos) / 64 < num_uk) {
+             BD_DEBUG(DBG_UK | DBG_CRIT, "Unexpected EOF (AACS2 unit key data truncated)\n");
+             return -1;
+         }

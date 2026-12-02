@@ -294,7 +294,8 @@ try:
           not os.path.exists(os.path.join(usb, 'hades-check-ab-dv81.mkv.part')), 'the clip copied to the drive, whole')
     hc.usb_drives = lambda root='/var/media': []
     c, state = run([('select', 1), ('select', -1)])
-    check(any(s[0] == 'ok' and s[2] == 's33804' for s in Dialog.shown), 'no drive: said so')
+    # (LibreELEC-settings-9116: and where the clip is on this system, in a text to read)
+    check(any(s[0] == 'textviewer' and s[2].startswith('s33804') for s in Dialog.shown), 'no drive: said so')
     # "Everything" does not run the comparison
     c = ui.CheckSetup(clips, os.path.join(work, 'all'))
     names = [t for t, _ in c.entries()]

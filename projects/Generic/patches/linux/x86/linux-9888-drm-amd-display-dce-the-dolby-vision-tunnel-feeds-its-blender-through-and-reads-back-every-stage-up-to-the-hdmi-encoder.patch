@@ -77,13 +77,19 @@ checks, and mutations of each part of this patch make the test fail.
 Not verified: that a DCE does what the names of these fields say, nor which
 of them changed the bytes of the RX 550. The next check of its output says
 whether the tunnel is exact now, and the kernel log says each stage.
+
+Linux 7.4-rc5: program_grph_pixel_format() writes the four fields of
+GRPH_SWAP_CNTL, with a rotation of them for RGBA8888 (7e3c6322940e,
+3024a6cb596a), no longer the red and the blue one alone: the read back reads
+the four and the verdict and the kernel log name the four, so that "no
+crossbar" is still all of them.
 ---
- .../display/amdgpu_dm/amdgpu_dm_connector.c   | 123 ++++++++++++++++--
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   | 126 ++++++++++++++++--
  .../display/amdgpu_dm/amdgpu_dm_dvbridge.h    |   2 +
  drivers/gpu/drm/amd/display/dc/core/dc.c      |  12 ++
- drivers/gpu/drm/amd/display/dc/dc_hw_types.h  |  58 +++++++++
+ drivers/gpu/drm/amd/display/dc/dc_hw_types.h  |  60 +++++++++
  drivers/gpu/drm/amd/display/dc/dce/dce_ipp.c  |   5 +
- .../drm/amd/display/dc/dce/dce_mem_input.c    |  27 ++++
+ .../drm/amd/display/dc/dce/dce_mem_input.c    |  30 +++++
  drivers/gpu/drm/amd/display/dc/dce/dce_opp.c  |  15 +++
  .../amd/display/dc/dce/dce_stream_encoder.c   |  34 +++++
  .../drm/amd/display/dc/dce/dce_transform.c    |  68 +++++++++-
@@ -97,13 +103,13 @@ whether the tunnel is exact now, and the kernel log says each stage.
  .../gpu/drm/amd/display/dc/inc/hw/transform.h |   8 ++
  .../dc/resource/dce112/dce112_resource.c      |   9 +-
  .../dc/resource/dce120/dce120_resource.c      |   9 +-
- 19 files changed, 541 insertions(+), 18 deletions(-)
+ 19 files changed, 549 insertions(+), 18 deletions(-)
 
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
-index 4f68708..522c362 100644
+index 3333851..8a20f5b 100644
 --- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
 +++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
-@@ -2579,6 +2579,82 @@ bool amdgpu_dm_dvbridge_dce_readback_why(const struct dc_byte_tunnel_readback *r
+@@ -2571,6 +2571,85 @@ bool amdgpu_dm_dvbridge_dce_readback_why(const struct dc_byte_tunnel_readback *r
  	return len != 0;
  }
  
@@ -136,11 +142,13 @@ index 4f68708..522c362 100644
 +				 rb->lb_keyer_read, rb->scl_extra_read, rb->blnd_read,
 +				 rb->fmt_extra_read, rb->enc_read);
 +	if (rb->mi_read && (rb->grph_depth != 2 || rb->grph_format || rb->grph_expansion != 1 ||
-+			    rb->grph_crossbar_red || rb->grph_crossbar_blue))
++			    rb->grph_crossbar_red || rb->grph_crossbar_green ||
++			    rb->grph_crossbar_blue || rb->grph_crossbar_alpha))
 +		len += scnprintf(buf + len, size - len,
-+				 "%sthe surface enters at depth %u, format %u, expansion %u, crossbars %u/%u, not as XRGB8888 with zero expansion",
++				 "%sthe surface enters at depth %u, format %u, expansion %u, crossbars %u/%u/%u/%u, not as XRGB8888 with zero expansion",
 +				 len ? "; " : "", rb->grph_depth, rb->grph_format, rb->grph_expansion,
-+				 rb->grph_crossbar_red, rb->grph_crossbar_blue);
++				 rb->grph_crossbar_red, rb->grph_crossbar_green,
++				 rb->grph_crossbar_blue, rb->grph_crossbar_alpha);
 +	if (rb->cursor_read && rb->cursor_en)
 +		len += scnprintf(buf + len, size - len, "%sthe cursor is on", len ? "; " : "");
 +	if (rb->lb_keyer_read && rb->lb_keyer != rb->lb_keyer_set)
@@ -171,10 +179,11 @@ index 4f68708..522c362 100644
 +}
 +
 +#define DVBRIDGE_DCE_STAGES_FORMAT \
-+	"surface depth %u, format %u, expansion %u, crossbars %u/%u; cursor %u; DCP keyer %u, alpha control %#x; line buffer keyer found %#x, set %#x, reads %#x; scaler bypass mode %u, sharpness %#x, rounding offset %#x; blender %u: control as DC left it %#x, set %#x, reads %#x, control2 found %#x, set %#x, reads %#x; formatter subsampling %u, chroma bit reduction bypass %u, source %u; HDMI deep colour %u (depth %u), pixel encoding %u, colour format %u, AV mute %u"
++	"surface depth %u, format %u, expansion %u, crossbars %u/%u/%u/%u; cursor %u; DCP keyer %u, alpha control %#x; line buffer keyer found %#x, set %#x, reads %#x; scaler bypass mode %u, sharpness %#x, rounding offset %#x; blender %u: control as DC left it %#x, set %#x, reads %#x, control2 found %#x, set %#x, reads %#x; formatter subsampling %u, chroma bit reduction bypass %u, source %u; HDMI deep colour %u (depth %u), pixel encoding %u, colour format %u, AV mute %u"
 +#define DVBRIDGE_DCE_STAGES_VALUES(rb) \
 +	(rb)->grph_depth, (rb)->grph_format, (rb)->grph_expansion, (rb)->grph_crossbar_red, \
-+	(rb)->grph_crossbar_blue, (rb)->cursor_en, (rb)->key_mode, (rb)->alpha_control, \
++	(rb)->grph_crossbar_green, (rb)->grph_crossbar_blue, (rb)->grph_crossbar_alpha, \
++	(rb)->cursor_en, (rb)->key_mode, (rb)->alpha_control, \
 +	(rb)->lb_keyer_before, (rb)->lb_keyer_set, (rb)->lb_keyer, (rb)->scl_bypass_mode, \
 +	(rb)->scl_f_sharp, (rb)->scl_round_offset, (rb)->blnd_inst, (rb)->blnd_control_dc, \
 +	(rb)->blnd_control_set, (rb)->blnd_control, (rb)->blnd_control2_before, \
@@ -186,7 +195,7 @@ index 4f68708..522c362 100644
  #define DVBRIDGE_DCE_READBACK_FORMAT \
  	"prescale bypass %u, input gamma %u, input CSC %u (found %u), degamma %u, gamut remap %u, regamma %u, output CSC %u, denormalisation %u, clamp %#x-%#x %#x-%#x %#x-%#x, round/truncate %u, DCP dither %u, line buffer %u (expansion %u, reduction %u, dynamic depth %u), scaler %u; formatter truncation %u/%u/%u, dither %u/%u, clamp %u/%u, expansion %u/%u, encoding %u; HDMI encoder up to %u kHz, 6 Gbps %s; formatter expansion during the tunnel: %s (amdgpu.dvbridge_dce_expansion=%d)"
  #define DVBRIDGE_DCE_READBACK_VALUES(rb, enc) \
-@@ -2604,31 +2680,62 @@ bool amdgpu_dm_dvbridge_dce_readback_why(const struct dc_byte_tunnel_readback *r
+@@ -2596,31 +2675,62 @@ bool amdgpu_dm_dvbridge_dce_readback_why(const struct dc_byte_tunnel_readback *r
   * cannot be made, refuses every commit of the tunnel from then on, the frames of the video playing
   * among them (amdgpu_dm_dvbridge_readback_verdict()). With the DC lock held.
   */
@@ -294,10 +303,10 @@ index 91b5ebe..c143667 100644
  }
  
 diff --git a/drivers/gpu/drm/amd/display/dc/dc_hw_types.h b/drivers/gpu/drm/amd/display/dc/dc_hw_types.h
-index a0747e5..9585962 100644
+index 6f0a4d6..2144fd9 100644
 --- a/drivers/gpu/drm/amd/display/dc/dc_hw_types.h
 +++ b/drivers/gpu/drm/amd/display/dc/dc_hw_types.h
-@@ -1361,6 +1361,64 @@ struct dc_byte_tunnel_readback {
+@@ -1363,6 +1363,66 @@ struct dc_byte_tunnel_readback {
  	uint32_t fmt_pixel_encoding;	/* FMT_CONTROL */
  	/* the stream turns the dynamic expansion off (dc_stream_state.byte_tunnel_no_expansion) */
  	bool no_expansion;
@@ -316,11 +325,13 @@ index a0747e5..9585962 100644
 +	uint32_t grph_format;		/* GRPH_CONTROL.GRPH_FORMAT, 0: ARGB8888 */
 +	uint32_t grph_expansion;	/* GRPH_CONTROL.GRPH_COLOR_EXPANSION_MODE, 1: zero expansion */
 +	/*
-+	 * GRPH_SWAP_CNTL.GRPH_RED_CROSSBAR and GRPH_BLUE_CROSSBAR, 0: own component (the two that
-+	 * program_grph_pixel_format() writes, swapping red and blue for the ABGR formats)
++	 * GRPH_SWAP_CNTL.GRPH_*_CROSSBAR, 0: own component (program_grph_pixel_format() writes the
++	 * four, swapping red and blue for the ABGR formats and rotating all four for RGBA8888)
 +	 */
 +	uint32_t grph_crossbar_red;
++	uint32_t grph_crossbar_green;
 +	uint32_t grph_crossbar_blue;
++	uint32_t grph_crossbar_alpha;
 +	/* DCP: the cursor, drawn over the plane */
 +	bool cursor_read;
 +	uint32_t cursor_en;		/* CUR_CONTROL.CURSOR_EN */
@@ -379,10 +390,10 @@ index fea833a..176daf9 100644
  }
  
 diff --git a/drivers/gpu/drm/amd/display/dc/dce/dce_mem_input.c b/drivers/gpu/drm/amd/display/dc/dce/dce_mem_input.c
-index 168c2d0..e279a17 100644
+index 4f1b8b2..f5d81dd 100644
 --- a/drivers/gpu/drm/amd/display/dc/dce/dce_mem_input.c
 +++ b/drivers/gpu/drm/amd/display/dc/dce/dce_mem_input.c
-@@ -899,6 +899,31 @@ static bool dce_mi_program_surface_flip_and_addr(
+@@ -915,6 +915,34 @@ static bool dce_mi_program_surface_flip_and_addr(
  	return true;
  }
  
@@ -398,23 +409,26 @@ index 168c2d0..e279a17 100644
 +
 +	if (!REG(GRPH_CONTROL) || !REG(GRPH_SWAP_CNTL) || !dce_mi->masks->GRPH_DEPTH ||
 +	    !dce_mi->masks->GRPH_FORMAT || !dce_mi->masks->GRPH_COLOR_EXPANSION_MODE ||
-+	    !dce_mi->masks->GRPH_RED_CROSSBAR || !dce_mi->masks->GRPH_BLUE_CROSSBAR)
++	    !dce_mi->masks->GRPH_RED_CROSSBAR || !dce_mi->masks->GRPH_GREEN_CROSSBAR ||
++	    !dce_mi->masks->GRPH_BLUE_CROSSBAR || !dce_mi->masks->GRPH_ALPHA_CROSSBAR)
 +		return;
 +
 +	REG_GET_3(GRPH_CONTROL,
 +		  GRPH_DEPTH, &readback->grph_depth,
 +		  GRPH_FORMAT, &readback->grph_format,
 +		  GRPH_COLOR_EXPANSION_MODE, &readback->grph_expansion);
-+	REG_GET_2(GRPH_SWAP_CNTL,
++	REG_GET_4(GRPH_SWAP_CNTL,
 +		  GRPH_RED_CROSSBAR, &readback->grph_crossbar_red,
-+		  GRPH_BLUE_CROSSBAR, &readback->grph_crossbar_blue);
++		  GRPH_GREEN_CROSSBAR, &readback->grph_crossbar_green,
++		  GRPH_BLUE_CROSSBAR, &readback->grph_crossbar_blue,
++		  GRPH_ALPHA_CROSSBAR, &readback->grph_crossbar_alpha);
 +	readback->mi_read = true;
 +}
 +
  static const struct mem_input_funcs dce_mi_funcs = {
  	.mem_input_program_display_marks = dce_mi_program_display_marks,
  	.allocate_mem_input = dce_mi_allocate_dmif,
-@@ -938,6 +963,7 @@ static const struct mem_input_funcs dce112_mi_funcs = {
+@@ -954,6 +982,7 @@ static const struct mem_input_funcs dce112_mi_funcs = {
  			dce_mi_program_surface_config,
  	.mem_input_is_flip_pending = dce_mi_is_flip_pending,
  	.mem_input_clear_tiling = dce_mi_clear_tiling,
@@ -422,7 +436,7 @@ index 168c2d0..e279a17 100644
  };
  
  static const struct mem_input_funcs dce120_mi_funcs = {
-@@ -951,6 +977,7 @@ static const struct mem_input_funcs dce120_mi_funcs = {
+@@ -967,6 +996,7 @@ static const struct mem_input_funcs dce120_mi_funcs = {
  			dce_mi_program_surface_config,
  	.mem_input_is_flip_pending = dce_mi_is_flip_pending,
  	.mem_input_clear_tiling = dce_mi_clear_tiling,
@@ -670,7 +684,7 @@ index c9e80cc..a3c7032 100644
  
  void dce_transform_construct(struct dce_transform *xfm_dce,
 diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dce/dce_hwseq.c b/drivers/gpu/drm/amd/display/dc/hwss/dce/dce_hwseq.c
-index 0f44577..969b066 100644
+index 9b8d4d1..0f454a6 100644
 --- a/drivers/gpu/drm/amd/display/dc/hwss/dce/dce_hwseq.c
 +++ b/drivers/gpu/drm/amd/display/dc/hwss/dce/dce_hwseq.c
 @@ -102,6 +102,89 @@ void dce_tg_lock(struct tg_lock_params *params)
@@ -867,10 +881,10 @@ index 0b9b418..1d8f83d 100644
  void dce60_tg_lock(struct tg_lock_params *params);
  #endif
 diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c b/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
-index d8a454a..ebb99b0 100644
+index c88b788..80409e5 100644
 --- a/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
 +++ b/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
-@@ -2851,6 +2851,14 @@ static void program_surface_visibility(const struct dc *dc,
+@@ -2852,6 +2852,14 @@ static void program_surface_visibility(const struct dc *dc,
  		blank_target = true;
  
  	dce_set_blender_mode(dc->hwseq, pipe_ctx->stream_res.tg->inst, blender_mode);
@@ -885,7 +899,7 @@ index d8a454a..ebb99b0 100644
  	pipe_ctx->stream_res.tg->funcs->set_blank(pipe_ctx->stream_res.tg, blank_target);
  
  }
-@@ -3208,6 +3216,15 @@ static void dce110_program_front_end_for_pipe(
+@@ -3209,6 +3217,15 @@ static void dce110_program_front_end_for_pipe(
  
  	program_scaler(dc, pipe_ctx);
  
@@ -1030,6 +1044,3 @@ index d136f5c..07556b6 100644
  };
  
  #define aux_regs(id)\
--- 
-2.53.0
-

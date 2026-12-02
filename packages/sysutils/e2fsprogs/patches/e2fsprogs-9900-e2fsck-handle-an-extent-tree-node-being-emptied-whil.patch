@@ -1,0 +1,104 @@
+From 82dccd23e09923893be6c2e5dd3c76d88faf7a22 Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Fri, 27 Nov 2026 18:19:01 -0500
+Subject: [PATCH] e2fsck: handle an extent tree node being emptied while
+ scanning it
+
+If e2fsck clears every entry in a non-root extent tree node,
+ext2fs_extent_delete() releases the node, deletes the index entry
+which pointed at it, and leaves the extent handle positioned in the
+parent node.  If that leaves the parent empty too, the parent is
+released in the same way, and so on up the tree.
+
+scan_extent_node() did not allow for this.  After the recursive call
+for a lower node returned, it unconditionally used EXT2_EXTENT_UP to
+get back to the index entry it had descended from.  Since the handle
+was already at that level, this either failed with
+EXT2_ET_EXTENT_NO_UP when scanning the root node:
+
+    Failed to iterate extents in inode 12
+            (op EXT2_EXTENT_UP, blk 99999, lblk 0): No 'up' extent
+    Clear inode? yes
+
+so the whole inode was cleared, including any valid extents in other
+leaf blocks (and with -p, e2fsck gave up with "UNEXPECTED
+INCONSISTENCY"); or, in a deeper tree, it moved the handle up one
+level too many, so the caller carried on scanning the wrong node.  It
+would also have marked the block of the released node as in use.
+
+Fix this by checking the handle's level after the recursive call
+returns.  If the lower node is gone, pick up the scan from the
+handle's current entry, the same way as is done after clearing an
+entry in the node being scanned; and if the node being scanned is gone
+as well, return and let the caller do the same.
+
+The expected output of j_fc_extent_overflow changes because e2fsck
+now gets further through that test's badly corrupted extent tree, in
+which the same blocks are referenced many times over, before giving
+up and clearing the inode as before.
+
+https://github.com/tytso/e2fsprogs/issues/108
+
+(cherry picked from commit 82dccd23e09923893be6c2e5dd3c76d88faf7a22
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/pass1.c | 32 ++++++++++++++++++++++++++++++--
+ 1 file changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/e2fsck/pass1.c b/e2fsck/pass1.c
+index 430fbfa..11e0b04 100644
+--- a/e2fsck/pass1.c
++++ b/e2fsck/pass1.c
+@@ -3114,6 +3114,7 @@ report_problem:
+ 		}
+ 
+ 		if (!is_leaf) {
++			struct ext2_extent_info e_info;
+ 			blk64_t lblk = extent.e_lblk;
+ 			int next_try_repairs = 1;
+ 
+@@ -3150,8 +3151,6 @@ report_problem:
+ 			}
+ 			/* The next extent should match this index's logical start */
+ 			if (extent.e_lblk != lblk) {
+-				struct ext2_extent_info e_info;
+-
+ 				pctx->errcode = ext2fs_extent_get_info(ehandle,
+ 								       &e_info);
+ 				if (pctx->errcode) {
+@@ -3177,6 +3176,35 @@ report_problem:
+ 					 next_try_repairs);
+ 			if (pctx->errcode)
+ 				return;
++			/*
++			 * If every entry in the lower node was cleared,
++			 * ext2fs_extent_delete() will have released that
++			 * node, removed the index entry which pointed at
++			 * it, and left the handle at this level -- or at
++			 * a higher level, if this node became empty and
++			 * was released in turn.  In that case there is no
++			 * lower node to come back up from and its block
++			 * must not be marked as in use.
++			 */
++			pctx->errcode = ext2fs_extent_get_info(ehandle,
++							       &e_info);
++			if (pctx->errcode) {
++				pctx->str = "ext2fs_extent_get_info";
++				return;
++			}
++			if (e_info.curr_level < info.curr_level)
++				return;
++			if (e_info.curr_level == info.curr_level) {
++				failed_csum = 0;
++				pctx->errcode = ext2fs_extent_get(ehandle,
++							EXT2_EXTENT_CURRENT,
++							&extent);
++				if (pctx->errcode == EXT2_ET_NO_CURRENT_NODE) {
++					pctx->errcode = 0;
++					break;
++				}
++				continue;
++			}
+ 			pctx->errcode = ext2fs_extent_get(ehandle,
+ 						  EXT2_EXTENT_UP, &extent);
+ 			if (pctx->errcode) {

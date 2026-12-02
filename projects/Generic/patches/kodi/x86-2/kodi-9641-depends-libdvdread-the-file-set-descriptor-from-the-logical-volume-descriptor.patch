@@ -1,0 +1,149 @@
+From f594d793360ef2ef23b3c4fd1925e031a7cef4bc Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:47:51 +0000
+Subject: [PATCH] [depends] libdvdread: the File Set Descriptor from the
+ Logical Volume Descriptor
+
+libdvdread looked for the File Set Descriptor of a disc's UDF file system
+from the start of the disc, block after block, and took the first block
+that starts with its tag. On discs and images that store it at the end
+(CDBurnerXP's, "NMS DVDProLib"), that took long and could stop at a block
+of data that happens to start with the tag: such an image did not open.
+
+Upstream libdvdread 50009a0e36bb (Mario Holbe, Saifelden Mohamed Ismail),
+taken as it is as the 25th patch of Kodi's libdvdread 7.1.1: the location
+is read from the Logical Volume Descriptor.
+---
+ cmake/modules/FindLibDvdRead.cmake            |  3 +-
+ ...t-descriptor-from-the-logical-volume.patch | 82 +++++++++++++++++++
+ tools/depends/target/libdvdread/Makefile      |  4 +-
+ 3 files changed, 87 insertions(+), 2 deletions(-)
+ create mode 100644 tools/depends/target/libdvdread/25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch
+
+diff --git a/cmake/modules/FindLibDvdRead.cmake b/cmake/modules/FindLibDvdRead.cmake
+index 78a4c1f..1f06523 100644
+--- a/cmake/modules/FindLibDvdRead.cmake
++++ b/cmake/modules/FindLibDvdRead.cmake
+@@ -38,7 +38,8 @@ if(NOT TARGET LIBRARY::${CMAKE_FIND_PACKAGE_NAME})
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/21-all-dvd_reader-bound-directory-path.patch"
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/22-all-dvd_udf-backup-VDS-from-rvds.patch"
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/23-all-ifo_read-avoid-large-negative-info_length.patch"
+-                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/24-all-ifo_read-error-if-vobu_admap-last_byte-too-small.patch")
++                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/24-all-ifo_read-error-if-vobu_admap-last_byte-too-small.patch"
++                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch")
+ 
+     if(WIN32 OR WINDOWS_STORE)
+       list(APPEND patches "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/03-win-add_defines.patch"
+diff --git a/tools/depends/target/libdvdread/25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch b/tools/depends/target/libdvdread/25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch
+new file mode 100644
+index 0000000..0e661c7
+--- /dev/null
++++ b/tools/depends/target/libdvdread/25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch
+@@ -0,0 +1,82 @@
++From 50009a0e36bb3c0d55fcbeb4837999ab8f4e657b Mon Sep 17 00:00:00 2001
++From: Mario Holbe <mario.holbe@tu-ilmenau.de>
++Date: Fri, 7 Aug 2026 18:41:55 +0300
++Subject: [PATCH] dvd_udf: fix failure for discs storing file system descriptor
++ at the end
++
++libdvdread is very likely to fail on discs/images that store their File
++System Descriptor at the end of the disc/image rather than at the
++beginning. This is due to the "strategy" libdvdread uses to find it:
++libdvdread scans sequentially from the beginning of the disc/image for
++the File System Descriptor and identifies it by a single byte tag.
++
++Aside from wasting lots of time on discs/images that store their File
++System Descriptor at the end there is quite a good chance to stumble
++across a random data block that accidentally starts with this tag (and
++failing on it) before finding the real File System Descriptor.
++
++As far as I can see, at least CDBurnerXP seems to (be able to) create
++such images - at least if my interpretation of the Implementation
++Identifier "NMS DVDProLib" is correct.
++
++This fixes it by obtaining the File System Descriptor location from the
++Logical Volume Descriptor.
++
++[saifelden: read it with UDFLongAD() instead of a new parser, and clear the location when unset]
++
++Co-authored-by: Saifelden Mohamed Ismail <saifeldenmi@gmail.com>
++(cherry picked from commit 50009a0e36bb3c0d55fcbeb4837999ab8f4e657b)
++---
++ src/dvd_udf.c | 18 +++++++++++++++---
++ 1 file changed, 15 insertions(+), 3 deletions(-)
++
++diff --git a/src/dvd_udf.c b/src/dvd_udf.c
++index 62de353..be22420 100644
++--- a/src/dvd_udf.c
+++++ b/src/dvd_udf.c
++@@ -83,6 +83,8 @@ struct Partition {
++   uint32_t AccessType;
++   uint32_t Start;
++   uint32_t Length;
+++  uint32_t FSD_Location;
+++  uint32_t FSD_Length;
++ };
++ 
++ struct AD {
++@@ -777,6 +779,8 @@ static int UDFFindPartition( dvd_reader_t *ctx, int partnum,
++   MVDS_length = avdp.mvds.length;
++ 
++   part->valid = 0;
+++  part->FSD_Location = 0;
+++  part->FSD_Length = 0;
++   volvalid = 0;
++   i = 1;
++   do {
++@@ -804,8 +808,16 @@ static int UDFFindPartition( dvd_reader_t *ctx, int partnum,
++         /* Logical Volume Descriptor */
++         if( UDFLogVolume( LogBlock ) ) {
++           /* TODO: sector size wrong! */
++-        } else
++-          volvalid = 1;
+++        } else {
+++          struct AD fsd;
+++
+++          UDFLongAD( &LogBlock[ 248 ], &fsd );
+++          if( part->Number == fsd.Partition ) {
+++            part->FSD_Location = fsd.Location;
+++            part->FSD_Length = fsd.Length;
+++            volvalid = 1;
+++          }
+++        }
++       }
++ 
++     } while( ( lbnum <= MVDS_location + ( MVDS_length - 1 )
++@@ -848,7 +860,7 @@ uint32_t UDFFindFile( dvd_reader_t *ctx, const char *filename,
++     SetUDFCache(ctx, PartitionCache, 0, &partition);
++ 
++     /* Find root dir ICB */
++-    lbnum = partition.Start;
+++    lbnum = partition.Start + partition.FSD_Location;
++     do {
++       ret = DVDReadLBUDF( ctx, lbnum++, 1, LogBlock, 0 );
++       if( ret < 0 ) {
+diff --git a/tools/depends/target/libdvdread/Makefile b/tools/depends/target/libdvdread/Makefile
+index e3218f0..9476c94 100644
+--- a/tools/depends/target/libdvdread/Makefile
++++ b/tools/depends/target/libdvdread/Makefile
+@@ -23,7 +23,8 @@ DEPS = ../../Makefile.include LIBDVDREAD-VERSION Makefile ../../download-files.i
+                                   21-all-dvd_reader-bound-directory-path.patch \
+                                   22-all-dvd_udf-backup-VDS-from-rvds.patch \
+                                   23-all-ifo_read-avoid-large-negative-info_length.patch \
+-                                  24-all-ifo_read-error-if-vobu_admap-last_byte-too-small.patch
++                                  24-all-ifo_read-error-if-vobu_admap-last_byte-too-small.patch \
++                                  25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch
+ 
+ MESON_BUILD_TYPE=release
+ 
+@@ -76,6 +77,7 @@ all: .installed-$(PLATFORM)
+ 	cd $(PLATFORM); patch -p1 -i ../22-all-dvd_udf-backup-VDS-from-rvds.patch
+ 	cd $(PLATFORM); patch -p1 -i ../23-all-ifo_read-avoid-large-negative-info_length.patch
+ 	cd $(PLATFORM); patch -p1 -i ../24-all-ifo_read-error-if-vobu_admap-last_byte-too-small.patch
++	cd $(PLATFORM); patch -p1 -i ../25-all-dvd_udf-file-set-descriptor-from-the-logical-volume.patch
+ ifeq ($(TARGET_PLATFORM),windows)
+ 	cd $(PLATFORM); patch -p1 -i ../03-win-add_defines.patch
+ 	cd $(PLATFORM); patch -p1 -i ../04-win-uwp_compat.patch
+-- 
+2.53.0
+

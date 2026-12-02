@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:40:47 +0000
+Subject: [PATCH] e2fsck: do not grow a file to where a damaged extent says
+
+Since the commit "e2fsck: don't use i_size to bound the extents below an
+index node", written extents past i_size are kept in all the leaves of
+the tree, and check_blocks() offers to grow the file up to them. Before,
+those in a leaf below an index node were cleared.
+
+If the node is damaged, it is the extent that is wrong, and not i_size,
+which is in the inode, with a checksum of its own. With one wrong
+logical block, a file of 1.4 MB can end up as a sparse file of up to
+4 TB, with blocks of 1 KiB, and whatever reads it whole, as a backup
+does, reads all of that.
+
+If the checksum of the node is wrong, clear the written extents of a
+regular file that end after i_size, as before that commit. It does not
+apply to unwritten extents, to files with fs-verity, or to nodes with a
+good checksum, which is what that commit is for.
+
+Without metadata_csum nothing shows that a node is right. At the
+right-hand edge of the tree (the nodes below the root that no next index
+entry bounds), keep the bound of i_size as 1.47.4 did there: otherwise
+one wrong length or start makes the file grow up to it, or the extents
+after a start moved past i_size are lost. The root, in the inode, is left
+as it was.
+---
+ e2fsck/pass1.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/e2fsck/pass1.c b/e2fsck/pass1.c
+index 17cea2e..9b042d3 100644
+--- a/e2fsck/pass1.c
++++ b/e2fsck/pass1.c
+@@ -3010,13 +3010,25 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 	problem_t		problem;
+ 	struct ext2_extent_info	info, e_info;
+ 	int			failed_csum = 0;
++	int			node_damaged;
+ 
+ 	if (pctx->errcode == EXT2_ET_EXTENT_CSUM_INVALID)
+ 		failed_csum = 1;
++	/* failed_csum is cleared by the first repair of the node */
++	node_damaged = failed_csum;
+ 
+ 	pctx->errcode = ext2fs_extent_get_info(ehandle, &info);
+ 	if (pctx->errcode)
+ 		return;
++	/*
++	 * Without metadata_csum, nothing shows that a node below the root is
++	 * right.  At the right-hand edge of the tree (no bound from a next
++	 * index entry), keep the bound of i_size there, as e2fsck 1.47.4
++	 * did; the root, in the inode, is left as it was.
++	 */
++	if (!ext2fs_has_feature_metadata_csum(ctx->fs->super) &&
++	    info.curr_level > 0 && !end_block)
++		node_damaged = 1;
+ 	if (!(ctx->options & E2F_OPT_FIXES_ONLY) &&
+ 	    !pb->eti.force_rebuild &&
+ 	    info.curr_level < MAX_EXTENT_DEPTH_COUNT) {
+@@ -3062,6 +3074,19 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 			 (is_leaf && extent.e_len &&
+ 			  last_lblk >= EXT_MAX_EXTENT_LBLK))
+ 			problem = PR_1_EXTENT_END_OUT_OF_BOUNDS;
++		/*
++		 * Written blocks past i_size mean that one of the two is
++		 * wrong.  If the checksum of this node is wrong, it is
++		 * the extent: do not grow the file to wherever it says.
++		 */
++		else if (is_leaf && node_damaged &&
++			 LINUX_S_ISREG(pctx->inode->i_mode) &&
++			 !(extent.e_flags & EXT2_EXTENT_FLAGS_UNINIT) &&
++			 !(pctx->inode->i_flags & EXT4_VERITY_FL) &&
++			 EXT2_I_SIZE(pctx->inode) && extent.e_len &&
++			 last_lblk > ((EXT2_I_SIZE(pctx->inode) - 1) >>
++				      EXT2_BLOCK_SIZE_BITS(ctx->fs->super)))
++			problem = PR_1_EXTENT_END_OUT_OF_BOUNDS;
+ 		else if (is_leaf && extent.e_len == 0)
+ 			problem = PR_1_EXTENT_LENGTH_ZERO;
+ 		else if (is_leaf &&
+-- 
+2.53.0
+

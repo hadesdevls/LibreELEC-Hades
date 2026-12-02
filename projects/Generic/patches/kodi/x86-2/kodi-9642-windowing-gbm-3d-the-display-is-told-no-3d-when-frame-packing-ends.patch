@@ -1,0 +1,129 @@
+From f10f62958c52f7ebb7a64adad1dd45ee8e69fce4 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:08:31 +0000
+Subject: [PATCH] [windowing][gbm] 3D: the display is told "no 3D" when frame
+ packing ends
+
+nvidia-drm sends the HDMI vendor InfoFrame of a mode with a 3D layout
+(frame packing above all) itself, and turns it off with the next 2D mode
+without saying anything more. Kodi told the display "no 3D" (HDMI 2.0,
+appendix F) only where a half layout that it sent itself ended, so after
+frame packing the display was left to find out by itself (issue #33).
+
+STEREO::NextInfoFrameStep() gives the InfoFrame that says "no 3D" with the
+2D mode that follows a mode of a 3D layout that the driver told the display
+of, and PrepareStereoInfoFrame() no longer returns before it there (only on
+a connector with NV_HDMI_VSIF_METADATA). It stays in the 2D modes that
+follow and goes with the next mode that the driver tells the display of
+itself, as after a half layout. kodi.log says so.
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 24 ++++++++++++++++++------
+ xbmc/windowing/gbm/drm/DRMStereo.h  | 19 +++++++++++++++----
+ 2 files changed, 33 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 198b67d..144b681 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -1223,13 +1223,18 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+   const bool split = IsSplitStereoMode(drawn) && gfx.GetNextStereoMode() == drawn;
+ 
+   // Nothing here is for a mode that is set while the eyes are not drawn split and the driver
+-  // has no InfoFrame from here: every mode that is set without a 3D display.
+-  if (!split && !m_stereoInfoFrame.IsValid())
++  // has no InfoFrame from here: every mode that is set without a 3D display. (Hades: but for the
++  // mode that leaves a 3D layout's mode, frame packing: the display is told "no 3D" with it,
++  // STEREO::NextInfoFrameStep())
++  const bool leaving = m_stereoLayout != STEREO::Layout::NONE;
++  if (!split && !m_stereoInfoFrame.IsValid() && !leaving)
+     return;
+ 
+   auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+   CDRMConnector* connector = m_DRM->GetConnector();
+-  if (!drm || !connector)
++  if (!drm || !connector ||
++      (!split && !m_stereoInfoFrame.IsValid() &&
++       !connector->SupportsProperty("NV_HDMI_VSIF_METADATA")))
+     return;
+ 
+   // What the driver had from here may be gone: native Dolby Vision output takes the place of
+@@ -1288,9 +1293,11 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+   const bool driverTells =
+       !plain ||
+       !STEREO::FormatNamed(mode, connector->SupportsProperty(STEREO::NVIDIA_3D_AVI_CTA_VIC));
++  // (Hades: a 2D mode after one of a 3D layout, which the driver told the display of itself)
++  const bool leavesLayoutMode = leaving && plain;
+   STEREO::InfoFrameStep step =
+-      STEREO::NextInfoFrameStep(m_stereoInfoFrameLayout, m_stereoInfoFrameEnds, wanted,
+-                                driverTells, m_stereoInfoFrameNoEnd);
++      STEREO::NextInfoFrameStep(m_stereoInfoFrameLayout, m_stereoInfoFrameEnds, wanted, driverTells,
++                                m_stereoInfoFrameNoEnd, leavesLayoutMode);
+ 
+   if (step == STEREO::InfoFrameStep::GIVE_LAYOUT)
+   {
+@@ -1310,11 +1317,16 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+                        "it could not be made for the driver");
+     // (what the driver has from here, if anything, as where no layout is wanted)
+     step = STEREO::NextInfoFrameStep(m_stereoInfoFrameLayout, m_stereoInfoFrameEnds,
+-                                     STEREO::Layout::NONE, driverTells, m_stereoInfoFrameNoEnd);
++                                     STEREO::Layout::NONE, driverTells, m_stereoInfoFrameNoEnd,
++                                     leavesLayoutMode);
+   }
+ 
+   if (step == STEREO::InfoFrameStep::GIVE_NO_LAYOUT)
+   {
++    if (leavesLayoutMode && STEREO::HalfLayoutInfoFrame(m_stereoInfoFrameLayout).size == 0)
++      CLog::Log(LOGINFO, "3D output: the display is told \"no 3D\" (HDMI vendor InfoFrame) with "
++                         "the 2D mode that follows a mode of a 3D layout, which the driver stops "
++                         "telling it of");
+     const STEREO::InfoFramePayload payload = STEREO::NoLayoutInfoFrame();
+     CDRMPropertyBlob blob(drm->GetFileDescriptor(), payload.bytes.data(), payload.size);
+     if (blob.IsValid() && drm->AddProperty(connector, "NV_HDMI_VSIF_METADATA", blob.Get()))
+diff --git a/xbmc/windowing/gbm/drm/DRMStereo.h b/xbmc/windowing/gbm/drm/DRMStereo.h
+index b3a9b76..0b93fcd 100644
+--- a/xbmc/windowing/gbm/drm/DRMStereo.h
++++ b/xbmc/windowing/gbm/drm/DRMStereo.h
+@@ -1091,6 +1091,9 @@ enum class InfoFrameStep
+  *        format number of its own for (HasHdmiVic()) where the driver does not name its format
+  *        next to a layout from here (FormatNamed())
+  * \param noLayoutRefused the driver did not take the InfoFrame that says "no 3D" before
++ * \param leavesLayoutMode (Hades) the output leaves a mode with a 3D layout, which the driver told
++ *        the display of itself (frame packing above all: nvidia-drm turns its InfoFrame off with
++ *        the next 2D mode, and says nothing more)
+  *
+  * - A layout is told from here only in a mode for which the driver tells nothing itself.
+  * - The InfoFrame of a layout that is no longer wanted never stays. Its place is taken by the
+@@ -1098,10 +1101,17 @@ enum class InfoFrameStep
+  *   tells the display itself, or did not take that InfoFrame before, the property is emptied.
+  * - The one that says "no 3D" stays in the modes that follow, until a layout is wanted again
+  *   or a mode comes for which the driver tells the display itself.
+- * - Where the driver has nothing from here and no layout is wanted, nothing is touched.
++ * - Where the driver has nothing from here and no layout is wanted, nothing is touched, but where
++ *   the output leaves a mode with a 3D layout for one that the driver tells nothing of: the display
++ *   is told that the layout ended, as when a half layout ends (issue #33: after frame packing on
++ *   NVIDIA the InfoFrame stopped coming and nothing said "no 3D").
+  */
+-constexpr InfoFrameStep NextInfoFrameStep(
+-    Layout held, bool holdsNoLayout, Layout wanted, bool driverTells, bool noLayoutRefused)
++constexpr InfoFrameStep NextInfoFrameStep(Layout held,
++                                          bool holdsNoLayout,
++                                          Layout wanted,
++                                          bool driverTells,
++                                          bool noLayoutRefused,
++                                          bool leavesLayoutMode = false)
+ {
+   if (driverTells || HalfLayoutInfoFrame(wanted).size == 0)
+     wanted = Layout::NONE;
+@@ -1111,7 +1121,8 @@ constexpr InfoFrameStep NextInfoFrameStep(
+   if (holdsNoLayout)
+     return driverTells ? InfoFrameStep::TAKE_AWAY : InfoFrameStep::LEAVE;
+   if (HalfLayoutInfoFrame(held).size == 0)
+-    return InfoFrameStep::LEAVE;
++    return leavesLayoutMode && !driverTells && !noLayoutRefused ? InfoFrameStep::GIVE_NO_LAYOUT
++                                                                : InfoFrameStep::LEAVE;
+   return driverTells || noLayoutRefused ? InfoFrameStep::TAKE_AWAY
+                                         : InfoFrameStep::GIVE_NO_LAYOUT;
+ }
+-- 
+2.53.0
+

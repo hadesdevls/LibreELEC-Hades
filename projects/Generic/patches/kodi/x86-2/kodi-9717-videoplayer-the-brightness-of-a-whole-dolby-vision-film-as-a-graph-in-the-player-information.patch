@@ -1,0 +1,1576 @@
+From 9fb693b99f4d7a3356860d1b1972fb1fa4d666ee Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 07:31:29 +0000
+Subject: [PATCH] [VideoPlayer] The brightness of a whole Dolby Vision film, as
+ a graph in the player information
+
+The Dolby Vision page of the player information (key O) draws the light of
+the whole film: the brightest frame (a line) and the average light (filled)
+of each moment, on the PQ scale with dotted lines at 100, 1000 and 4000
+nits, the brightest frame and the average light of the film in nits, and
+the place in the film under it. It comes from the level 1 metadata of every
+frame's RPU (ETSI GS CCM 001), read without decoding anything.
+
+DoviRpuL1 is a reader of its own for the RPU up to the level 1 block: the
+header, the mapping of the base layer and the enhancement layer skipped by
+their own sizes, the display management data and its extension blocks of CM
+v2.9 and v4.0; an RPU counts only if its CRC32 matches, and nothing is read
+past its end. It gives the same level 1 values as FFmpeg's own parser on
+every frame of the dual-track and single-track profile 7 files, MP4,
+MPEG-TS and profile 8 of the test battery. FFmpeg does not export that
+parser, and libdovi would bring the Rust toolchain into the build.
+
+Only for a file on a disk of this device: when one with Dolby Vision starts,
+the graph kept for it (by path, size and time of change) is shown at once,
+or a reader starts in the background at the lowest processor and disk
+priority (nice 19, the idle I/O class), at most twelve times the film's own
+rate or 40 MB/s, dropping what it read from the page cache, and shows the
+part measured every 3 s. It stops when the file stops. A file without an
+RPU in its first 2000 video packets is left at once. Films from the network
+and from streaming add-ons are not read.
+
+Settings > Display > Dolby Vision has "Brightness graph of the film" (on).
+---
+ .../resources/strings.po                      |  11 +
+ .../resource.language.en_gb/strings.po        |  31 ++
+ .../resource.language.es_ar/strings.po        |  31 ++
+ .../resource.language.es_es/strings.po        |  31 ++
+ .../resource.language.es_mx/strings.po        |  31 ++
+ .../xml/DialogPlayerProcessInfo.xml           |  89 ++++
+ system/settings/settings.xml                  |  14 +
+ .../application/ApplicationPlayerCallback.cpp |  18 +
+ .../VideoPlayer/DVDDemuxers/CMakeLists.txt    |   7 +-
+ .../VideoPlayer/DVDDemuxers/DoviL1Graph.cpp   | 406 ++++++++++++++++++
+ .../VideoPlayer/DVDDemuxers/DoviL1Graph.h     |  73 ++++
+ .../DVDDemuxers/DoviL1GraphDraw.cpp           | 177 ++++++++
+ .../VideoPlayer/DVDDemuxers/DoviRpuL1.cpp     | 390 +++++++++++++++++
+ .../cores/VideoPlayer/DVDDemuxers/DoviRpuL1.h |  57 +++
+ .../dialogs/GUIDialogSettingsBase.cpp         |   4 +
+ 15 files changed, 1369 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/DoviRpuL1.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/DoviRpuL1.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index bf84c0e..d778dbf 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29273,3 +29273,14 @@ msgstr ""
+ msgctxt "#63612"
+ msgid "In step with the speech"
+ msgstr ""
++
++#. Hades: label of setting "videoplayer.hadesbrightnessgraph" (Display > Dolby Vision)
++msgctxt "#63720"
++msgid "Brightness graph of the film"
++msgstr ""
++
++#. Hades: help of setting "videoplayer.hadesbrightnessgraph"
++msgctxt "#63721"
++msgid "Draws the light of a whole Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. Only for a film on a disk of this device: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. Films from the network or from streaming add-ons are not read."
++msgstr ""
++
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index fe809ce..554c805 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7129,3 +7129,34 @@ msgstr ""
+ msgctxt "#55612"
+ msgid "In step with the speech"
+ msgstr ""
++
++#. Hades: label of setting "videoplayer.hadesbrightnessgraph" (core #63720)
++msgctxt "#55720"
++msgid "Brightness graph of the film"
++msgstr ""
++
++#. Hades: help of setting "videoplayer.hadesbrightnessgraph" (core #63721)
++msgctxt "#55721"
++msgid "Draws the light of a whole Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. Only for a film on a disk of this device: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. Films from the network or from streaming add-ons are not read."
++msgstr ""
++
++#. Hades: the heading of the brightness graph on the Dolby Vision page of the player information
++msgctxt "#55722"
++msgid "Brightness of the film"
++msgstr ""
++
++#. Hades: the graph is still being measured (followed by the share done, in %)
++msgctxt "#55723"
++msgid "Measuring"
++msgstr ""
++
++#. Hades: the brightest frame of the whole film (followed by its light in nits)
++msgctxt "#55724"
++msgid "Brightest frame"
++msgstr ""
++
++#. Hades: the average light of the whole film (followed by it in nits)
++msgctxt "#55725"
++msgid "Average light"
++msgstr ""
++
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 62c0700..07b0ecd 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -6937,3 +6937,34 @@ msgstr "Para subtítulos de un archivo"
+ msgctxt "#55612"
+ msgid "In step with the speech"
+ msgstr "Ya coinciden con el habla"
++
++#. Hades: label of setting "videoplayer.hadesbrightnessgraph" (core #63720)
++msgctxt "#55720"
++msgid "Brightness graph of the film"
++msgstr "Gráfico del brillo de la película"
++
++#. Hades: help of setting "videoplayer.hadesbrightnessgraph" (core #63721)
++msgctxt "#55721"
++msgid "Draws the light of a whole Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. Only for a film on a disk of this device: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. Films from the network or from streaming add-ons are not read."
++msgstr "Dibuja la luz de una película Dolby Vision entera en la página Dolby Vision de la información del reproductor (tecla O): el fotograma más brillante y la luz media de cada momento, con los metadatos de cada fotograma. Solo para una película en un disco de este equipo: se lee una vez en segundo plano, con la prioridad más baja y sin pasar de una velocidad límite, y el resultado se guarda para la próxima vez. Las películas de la red o de complementos de streaming no se leen."
++
++#. Hades: the heading of the brightness graph on the Dolby Vision page of the player information
++msgctxt "#55722"
++msgid "Brightness of the film"
++msgstr "Brillo de la película"
++
++#. Hades: the graph is still being measured (followed by the share done, in %)
++msgctxt "#55723"
++msgid "Measuring"
++msgstr "Midiendo"
++
++#. Hades: the brightest frame of the whole film (followed by its light in nits)
++msgctxt "#55724"
++msgid "Brightest frame"
++msgstr "Fotograma más brillante"
++
++#. Hades: the average light of the whole film (followed by it in nits)
++msgctxt "#55725"
++msgid "Average light"
++msgstr "Luz media"
++
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index e55f1db..3cc2c73 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -6945,3 +6945,34 @@ msgstr "Para subtítulos de un archivo"
+ msgctxt "#55612"
+ msgid "In step with the speech"
+ msgstr "Ya coinciden con el habla"
++
++#. Hades: label of setting "videoplayer.hadesbrightnessgraph" (core #63720)
++msgctxt "#55720"
++msgid "Brightness graph of the film"
++msgstr "Gráfico del brillo de la película"
++
++#. Hades: help of setting "videoplayer.hadesbrightnessgraph" (core #63721)
++msgctxt "#55721"
++msgid "Draws the light of a whole Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. Only for a film on a disk of this device: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. Films from the network or from streaming add-ons are not read."
++msgstr "Dibuja la luz de una película Dolby Vision entera en la página Dolby Vision de la información del reproductor (tecla O): el fotograma más brillante y la luz media de cada momento, con los metadatos de cada fotograma. Solo para una película en un disco de este equipo: se lee una vez en segundo plano, con la prioridad más baja y sin pasar de una velocidad límite, y el resultado se guarda para la próxima vez. Las películas de la red o de complementos de streaming no se leen."
++
++#. Hades: the heading of the brightness graph on the Dolby Vision page of the player information
++msgctxt "#55722"
++msgid "Brightness of the film"
++msgstr "Brillo de la película"
++
++#. Hades: the graph is still being measured (followed by the share done, in %)
++msgctxt "#55723"
++msgid "Measuring"
++msgstr "Midiendo"
++
++#. Hades: the brightest frame of the whole film (followed by its light in nits)
++msgctxt "#55724"
++msgid "Brightest frame"
++msgstr "Fotograma más brillante"
++
++#. Hades: the average light of the whole film (followed by it in nits)
++msgctxt "#55725"
++msgid "Average light"
++msgstr "Luz media"
++
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index e260404..4a5c9c2 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -6945,3 +6945,34 @@ msgstr "Para subtítulos de un archivo"
+ msgctxt "#55612"
+ msgid "In step with the speech"
+ msgstr "Ya coinciden con el habla"
++
++#. Hades: label of setting "videoplayer.hadesbrightnessgraph" (core #63720)
++msgctxt "#55720"
++msgid "Brightness graph of the film"
++msgstr "Gráfico del brillo de la película"
++
++#. Hades: help of setting "videoplayer.hadesbrightnessgraph" (core #63721)
++msgctxt "#55721"
++msgid "Draws the light of a whole Dolby Vision film on the Dolby Vision page of the player information (key O): the brightest frame and the average light of each moment, from the metadata of every frame. Only for a film on a disk of this device: it is read once in the background, at the lowest priority and at a bounded rate, and the result is kept for the next time. Films from the network or from streaming add-ons are not read."
++msgstr "Dibuja la luz de una película Dolby Vision entera en la página Dolby Vision de la información del reproductor (tecla O): el fotograma más brillante y la luz media de cada momento, con los metadatos de cada fotograma. Solo para una película en un disco de este equipo: se lee una vez en segundo plano, con la prioridad más baja y sin pasar de una velocidad límite, y el resultado se guarda para la próxima vez. Las películas de la red o de complementos de streaming no se leen."
++
++#. Hades: the heading of the brightness graph on the Dolby Vision page of the player information
++msgctxt "#55722"
++msgid "Brightness of the film"
++msgstr "Brillo de la película"
++
++#. Hades: the graph is still being measured (followed by the share done, in %)
++msgctxt "#55723"
++msgid "Measuring"
++msgstr "Midiendo"
++
++#. Hades: the brightest frame of the whole film (followed by its light in nits)
++msgctxt "#55724"
++msgid "Brightest frame"
++msgstr "Fotograma más brillante"
++
++#. Hades: the average light of the whole film (followed by it in nits)
++msgctxt "#55725"
++msgid "Average light"
++msgstr "Luz media"
++
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index 6888938..d95687b 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -2468,6 +2468,95 @@
+ 						<param name="width" value="530"/>
+ 					</include>
+ 				</control>
++				<!-- Hades: the brightness of the whole film: the brightest frame (line) and the average light (filled) of
++				     each moment, on the PQ scale with dotted lines at 100, 1000 and 4000 nits; measured from the level 1
++				     metadata of every frame, for a film on a disk of this device (DVDDemuxers/DoviL1Graph.h). Under it, the
++				     place in the film. -->
++				<control type="group">
++					<left>44</left>
++					<top>552</top>
++					<visible>!String.IsEmpty(Window(Home).Property(hades.l1graph))</visible>
++					<control type="label">
++						<left>0</left>
++						<top>0</top>
++						<width>600</width>
++						<height>28</height>
++						<aligny>center</aligny>
++						<font>font10</font>
++						<textcolor>FF8C93A1</textcolor>
++						<label>$ADDON[skin.estuary 55722]$INFO[Window(Home).Property(hades.l1graph.progress), ($ADDON[skin.estuary 55723] , %)]</label>
++						<visible>!String.IsEqual(Window(Home).Property(hades.l1graph.progress),100)</visible>
++					</control>
++					<control type="label">
++						<left>0</left>
++						<top>0</top>
++						<width>600</width>
++						<height>28</height>
++						<aligny>center</aligny>
++						<font>font10</font>
++						<textcolor>FF8C93A1</textcolor>
++						<label>$ADDON[skin.estuary 55722]</label>
++						<visible>String.IsEqual(Window(Home).Property(hades.l1graph.progress),100)</visible>
++					</control>
++					<control type="label">
++						<left>600</left>
++						<top>0</top>
++						<width>1072</width>
++						<height>28</height>
++						<align>right</align>
++						<aligny>center</aligny>
++						<font>font10</font>
++						<textcolor>FFB6BDC9</textcolor>
++						<label>$ADDON[skin.estuary 55724]$INFO[Window(Home).Property(hades.l1graph.peak), , nits]     $ADDON[skin.estuary 55725]$INFO[Window(Home).Property(hades.l1graph.mean), , nits]</label>
++					</control>
++					<control type="image">
++						<left>0</left>
++						<top>32</top>
++						<width>1600</width>
++						<height>120</height>
++						<aspectratio>stretch</aspectratio>
++						<texture background="true">$INFO[Window(Home).Property(hades.l1graph)]</texture>
++					</control>
++					<control type="label">
++						<left>1606</left>
++						<top>34</top>
++						<width>66</width>
++						<height>20</height>
++						<aligny>center</aligny>
++						<font>font10</font>
++						<textcolor>FF8C93A1</textcolor>
++						<label>$NUMBER[4000]</label>
++					</control>
++					<control type="label">
++						<left>1606</left>
++						<top>52</top>
++						<width>66</width>
++						<height>20</height>
++						<aligny>center</aligny>
++						<font>font10</font>
++						<textcolor>FF8C93A1</textcolor>
++						<label>$NUMBER[1000]</label>
++					</control>
++					<control type="label">
++						<left>1606</left>
++						<top>81</top>
++						<width>66</width>
++						<height>20</height>
++						<aligny>center</aligny>
++						<font>font10</font>
++						<textcolor>FF8C93A1</textcolor>
++						<label>$NUMBER[100]</label>
++					</control>
++					<control type="progress">
++						<left>0</left>
++						<top>156</top>
++						<width>1600</width>
++						<height>4</height>
++						<texturebg colordiffuse="FF3A3F4A">colors/white.png</texturebg>
++						<midtexture colordiffuse="FFFFDEB3">colors/white.png</midtexture>
++						<info>Player.Progress</info>
++					</control>
++				</control>
+ 			</control>
+ 
+ 			<!-- ================= audio ================= -->
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 6b03a9b..24eaa6f 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3816,6 +3816,20 @@
+         </dependencies>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: the brightness of a whole Dolby Vision film on a disk of this device, measured in the
++           background from the level 1 metadata of its frames and drawn on the Dolby Vision page of the
++           player information (xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h) -->
++      <setting id="videoplayer.hadesbrightnessgraph" type="boolean" label="63720" help="63721">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>1</level>
++        <default>true</default>
++        <control type="toggle" />
++      </setting>
+       <setting id="videoscreen.hadesdvlowlatency" type="boolean" label="59870" help="59871">
+         <requirement>
+           <and>
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index 5641c7a..deadbdd 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -41,6 +41,9 @@
+ #include "video/VideoDatabase.h"
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoInfoTag.h"
++#ifdef HAVE_DVBRIDGE
++#include "cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h"
++#endif
+ 
+ #include <chrono>
+ #include <memory>
+@@ -87,6 +90,11 @@ void CApplicationPlayerCallback::OnPlayBackEndedOf(unsigned int openId)
+   if (!OfLatestOpen(*appPlayer, openId, "end"))
+     return;
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades: the brightness graph of the film stops measuring it
++  KODI::DOVI::CL1Graph::Stopped();
++#endif
++
+   CGUIMessage msg(GUI_MSG_PLAYBACK_ENDED, 0, 0);
+   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+ }
+@@ -491,6 +499,11 @@ void CApplicationPlayerCallback::OnPlayBackStoppedOf(unsigned int openId)
+   if (!OfLatestOpen(*appPlayer, openId, "stop"))
+     return;
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades: the brightness graph of the film stops measuring it
++  KODI::DOVI::CL1Graph::Stopped();
++#endif
++
+   CGUIMessage msg(GUI_MSG_PLAYBACK_STOPPED, 0, 0);
+   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+ }
+@@ -581,6 +594,11 @@ void CApplicationPlayerCallback::OnAVStartedOf(unsigned int openId, const CFileI
+   if (!OfLatestOpen(*appPlayer, openId, "start of audio and video"))
+     return;
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades: the brightness of the whole film, for a Dolby Vision file on a disk of this device
++  KODI::DOVI::CL1Graph::Started(file);
++#endif
++
+   CGUIMessage msg(GUI_MSG_PLAYBACK_AVSTARTED, 0, 0);
+   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+ }
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+index 5e8cebc..f58cbaf 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+@@ -53,9 +53,14 @@ endif()
+ 
+ if(ENABLE_DVBRIDGE)
+   list(APPEND SOURCES DVLayerMerge.cpp
+-                      DVHdr10Plus.cpp)
++                      DVHdr10Plus.cpp
++                      DoviL1Graph.cpp
++                      DoviL1GraphDraw.cpp
++                      DoviRpuL1.cpp)
+   list(APPEND HEADERS DVLayerMerge.h
+                       DVHdr10Plus.h
++                      DoviL1Graph.h
++                      DoviRpuL1.h
+                       StreamGroupStreams.h)
+ endif()
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
+new file mode 100644
+index 0000000..0d960f8
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp
+@@ -0,0 +1,406 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DoviL1Graph.h"
++
++#include "DoviRpuL1.h"
++#include "FileItem.h"
++#include "ServiceBroker.h"
++#include "URL.h"
++#include "Util.h"
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
++#include "messaging/ApplicationMessenger.h"
++#include "pictures/Picture.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/Crc32.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <mutex>
++#include <thread>
++
++#include <fcntl.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++extern "C"
++{
++#include <libavformat/avformat.h>
++#include <libavutil/mem.h>
++}
++
++namespace KODI::DOVI
++{
++namespace
++{
++constexpr const char* SETTING = "videoplayer.hadesbrightnessgraph";
++constexpr int WIDTH = 1200;
++constexpr int HEIGHT = 240;
++constexpr size_t IO_BUFFER = 1 << 20;
++//! packets of the file's HEVC streams read without finding an RPU, after which it is not Dolby Vision
++constexpr int PACKETS_WITHOUT_RPU = 2000;
++//! the version of the image of a film measured to its end (the same name each time it is shown)
++constexpr int FINAL = -1;
++
++std::mutex g_lock; // the reader below, from the application's thread
++std::thread g_reader;
++std::atomic<bool> g_abort{false};
++std::atomic<unsigned int> g_generation{
++    0}; // each file started: what a reader still publishing is checked against
++
++std::string CacheFolder()
++{
++  return "special://profile/hades/brightness/";
++}
++
++//! What a property of the home window is set to, on the application's thread
++void SetHomeProperty(const std::string& key, const std::string& value)
++{
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
++                                             "SetProperty(" + key + "," + value + ",home)");
++}
++
++void ClearProperties()
++{
++  for (const char* key : {"hades.l1graph", "hades.l1graph.progress", "hades.l1graph.peak",
++                          "hades.l1graph.mean", "hades.l1graph.duration"})
++    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
++                                               std::string("ClearProperty(") + key + ",home)");
++}
++
++//! The image of the series written (a new name each time, so that the interface does not keep an older one
++//! from its texture cache) and the properties set; false if another file started meanwhile
++bool Publish(const std::string& key,
++             unsigned int generation,
++             int version,
++             int lastPartial,
++             const L1Series& series,
++             double duration,
++             int progress)
++{
++  if (g_generation != generation)
++    return false;
++  L1Series s = series;
++  CL1Graph::Finish(s);
++  const std::vector<uint8_t> px = CL1Graph::Draw(s, duration, WIDTH, HEIGHT);
++  const std::string image =
++      version == FINAL
++          ? StringUtils::Format("special://temp/hades-brightness-{}-final.png", key)
++          : StringUtils::Format("special://temp/hades-brightness-{}-{}.png", key, version);
++  if (!CPicture::CreateThumbnailFromSurface(px.data(), WIDTH, HEIGHT, WIDTH * 4, image))
++    return false;
++  // (the image before this one: no longer shown)
++  if (lastPartial >= 0)
++    XFILE::CFile::Delete(
++        StringUtils::Format("special://temp/hades-brightness-{}-{}.png", key, lastPartial));
++  if (g_generation != generation)
++    return false;
++  SetHomeProperty("hades.l1graph.progress", std::to_string(progress));
++  SetHomeProperty("hades.l1graph.peak", std::to_string(std::lround(PqToNits(s.peakPq))));
++  SetHomeProperty("hades.l1graph.mean",
++                  std::to_string(std::lround(PqToNits(static_cast<unsigned int>(s.meanAvgPq)))));
++  SetHomeProperty("hades.l1graph.duration", std::to_string(std::lround(duration)));
++  SetHomeProperty("hades.l1graph", image);
++  return true;
++}
++
++struct Source
++{
++  int fd = -1;
++  int64_t size = 0;
++  int64_t pos = 0;
++  int64_t released = 0; // read and dropped from the page cache up to here
++  double rateCap = 0.0; // bytes a second
++  std::chrono::steady_clock::time_point start;
++  int64_t readTotal = 0;
++};
++
++int ReadPacket(void* opaque, uint8_t* buf, int size)
++{
++  auto* s = static_cast<Source*>(opaque);
++  if (g_abort)
++    return AVERROR_EXIT;
++  // no faster than the cap: a sleep in steps short enough to stop at once
++  while (s->rateCap > 0.0)
++  {
++    const double elapsed =
++        std::chrono::duration<double>(std::chrono::steady_clock::now() - s->start).count();
++    const double ahead = static_cast<double>(s->readTotal) / s->rateCap - elapsed;
++    if (ahead <= 0.0)
++      break;
++    std::this_thread::sleep_for(
++        std::chrono::milliseconds(std::min(50, static_cast<int>(ahead * 1000) + 1)));
++    if (g_abort)
++      return AVERROR_EXIT;
++  }
++  const ssize_t n = pread(s->fd, buf, static_cast<size_t>(size), s->pos);
++  if (n < 0)
++    return AVERROR(errno);
++  if (n == 0)
++    return AVERROR_EOF;
++  s->pos += n;
++  s->readTotal += n;
++  // what was read leaves the page cache: the film the player reads keeps its own
++  if (s->pos - s->released >= static_cast<int64_t>(16 * IO_BUFFER))
++  {
++    posix_fadvise(s->fd, s->released, s->pos - s->released, POSIX_FADV_DONTNEED);
++    s->released = s->pos;
++  }
++  return static_cast<int>(n);
++}
++
++int64_t Seek(void* opaque, int64_t offset, int whence)
++{
++  auto* s = static_cast<Source*>(opaque);
++  switch (whence & ~AVSEEK_FORCE)
++  {
++    case AVSEEK_SIZE:
++      return s->size;
++    case SEEK_SET:
++      s->pos = offset;
++      break;
++    case SEEK_CUR:
++      s->pos += offset;
++      break;
++    case SEEK_END:
++      s->pos = s->size + offset;
++      break;
++    default:
++      return -1;
++  }
++  return s->pos;
++}
++
++int LengthSize(const AVCodecParameters* p)
++{
++  if (p->extradata_size > 22 && p->extradata[0] == 1)
++    return (p->extradata[21] & 3) + 1;
++  return 0;
++}
++
++void Read(std::string path, std::string key, std::string cacheFile, unsigned int generation)
++{
++  // the lowest priority there is, for the processor and for the disk
++  const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
++  setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 19);
++  constexpr int IOPRIO_WHO_PROCESS = 1;
++  constexpr int IOPRIO_CLASS_IDLE = 3;
++  syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, tid, IOPRIO_CLASS_IDLE << 13);
++
++  Source src;
++  src.fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++  if (src.fd < 0)
++    return;
++  struct stat st;
++  if (fstat(src.fd, &st) != 0)
++  {
++    close(src.fd);
++    return;
++  }
++  src.size = st.st_size;
++  posix_fadvise(src.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
++
++  auto* buffer = static_cast<uint8_t*>(av_malloc(IO_BUFFER));
++  AVIOContext* io =
++      buffer ? avio_alloc_context(buffer, IO_BUFFER, 0, &src, ReadPacket, nullptr, Seek) : nullptr;
++  AVFormatContext* fc = io ? avformat_alloc_context() : nullptr;
++  if (!fc)
++  {
++    if (io)
++      av_freep(&io->buffer);
++    avio_context_free(&io);
++    if (!io && buffer)
++      av_free(buffer);
++    close(src.fd);
++    return;
++  }
++  fc->pb = io;
++  fc->flags |= AVFMT_FLAG_CUSTOM_IO;
++  const auto started = std::chrono::steady_clock::now();
++  src.start = started;
++  bool ok = avformat_open_input(&fc, nullptr, nullptr, nullptr) == 0;
++  double duration = 0.0;
++  if (ok)
++  {
++    for (unsigned int i = 0; i < fc->nb_streams; ++i)
++    {
++      const AVCodecParameters* p = fc->streams[i]->codecpar;
++      if (p->codec_type != AVMEDIA_TYPE_VIDEO || p->codec_id != AV_CODEC_ID_HEVC)
++        fc->streams[i]->discard = AVDISCARD_ALL;
++    }
++    duration = fc->duration > 0 ? static_cast<double>(fc->duration) / AV_TIME_BASE : 0.0;
++    // at most twelve times the film's own rate (the player's reading has the rest), and not under 40 MB/s
++    const double ownRate = duration > 0.0 ? static_cast<double>(src.size) / duration : 0.0;
++    src.rateCap = std::max(40e6, 12.0 * ownRate);
++  }
++  L1Series series;
++  int stream = -1;
++  int withoutRpu = 0;
++  int version = 0;
++  auto lastShown = std::chrono::steady_clock::now();
++  AVPacket* pkt = ok ? av_packet_alloc() : nullptr;
++  std::vector<std::pair<size_t, size_t>> nals;
++  bool finished = false;
++  bool notDolbyVision = false;
++  int64_t startPts = AV_NOPTS_VALUE;
++  while (pkt && !g_abort)
++  {
++    const int ret = av_read_frame(fc, pkt);
++    if (ret == AVERROR_EOF)
++    {
++      finished = true;
++      break;
++    }
++    if (ret < 0)
++      break;
++    const AVStream* st = fc->streams[pkt->stream_index];
++    if ((stream < 0 || pkt->stream_index == stream) && st->codecpar->codec_id == AV_CODEC_ID_HEVC)
++    {
++      nals.clear();
++      FindRpuNals(pkt->data, static_cast<size_t>(pkt->size), LengthSize(st->codecpar), nals);
++      bool any = false;
++      for (const auto& n : nals)
++      {
++        L1 l1;
++        if (ReadL1FromHevcNal(pkt->data + n.first, n.second, l1) != RpuResult::L1_FOUND)
++          continue;
++        any = true;
++        if (stream < 0)
++          stream = pkt->stream_index;
++        const int64_t pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
++        if (pts == AV_NOPTS_VALUE)
++          break;
++        const int64_t first = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
++        if (startPts == AV_NOPTS_VALUE)
++          startPts = first;
++        CL1Graph::Add(series, static_cast<double>(pts - startPts) * av_q2d(st->time_base), l1.maxPq,
++                      l1.avgPq);
++        break;
++      }
++      if (stream < 0 && !any && ++withoutRpu >= PACKETS_WITHOUT_RPU)
++      {
++        notDolbyVision = true;
++        av_packet_unref(pkt);
++        break;
++      }
++    }
++    av_packet_unref(pkt);
++    if (stream >= 0 && std::chrono::steady_clock::now() - lastShown > std::chrono::seconds(3))
++    {
++      lastShown = std::chrono::steady_clock::now();
++      const int progress = src.size ? static_cast<int>(100.0 * src.pos / src.size) : 0;
++      if (!Publish(key, generation, version, version - 1, series, duration, std::min(progress, 99)))
++        break;
++      ++version;
++    }
++  }
++  const double secs =
++      std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
++  av_packet_free(&pkt);
++  avformat_close_input(&fc);
++  if (io)
++    av_freep(&io->buffer);
++  avio_context_free(&io);
++  close(src.fd);
++
++  if (notDolbyVision)
++  {
++    CLog::Log(LOGDEBUG, "Brightness graph: {} has no Dolby Vision RPU in its first {} packets",
++              CURL::GetRedacted(path), PACKETS_WITHOUT_RPU);
++    return;
++  }
++  if (!finished || stream < 0)
++  {
++    if (stream >= 0)
++      CLog::Log(LOGINFO, "Brightness graph: stopped after {:.1f} s, {:.0f} % of the file read",
++                secs, src.size ? 100.0 * src.pos / src.size : 0.0);
++    return;
++  }
++  CL1Graph::Finish(series);
++  CLog::Log(LOGINFO,
++            "Brightness graph: {} frames of level 1 metadata measured in {:.1f} s ({:.0f} MB at "
++            "{:.0f} MB/s, the cap {:.0f} MB/s): the brightest frame {:.0f} nits, the mean light "
++            "{:.1f} nits",
++            series.frames, secs, src.size / 1e6, secs > 0 ? src.size / 1e6 / secs : 0.0,
++            src.rateCap / 1e6, PqToNits(series.peakPq),
++            PqToNits(static_cast<unsigned int>(series.meanAvgPq)));
++  CUtil::CreateDirectoryEx(CacheFolder());
++  XFILE::CFile out;
++  const std::string data = CL1Graph::Serialize(series);
++  if (out.OpenForWrite(cacheFile, true))
++  {
++    if (out.Write(data.data(), data.size()) != static_cast<ssize_t>(data.size()))
++    {
++      out.Close();
++      XFILE::CFile::Delete(cacheFile);
++    }
++  }
++  Publish(key, generation, FINAL, version - 1, series, duration, 100);
++}
++
++} // namespace
++
++void CL1Graph::Started(const CFileItem& item)
++{
++  Stopped();
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (!settings || !settings->GetBool(SETTING))
++    return;
++  const std::string path = item.GetDynPath();
++  // only a file on a disk of this computer: reading a whole stream from the network competes with it
++  if (!URIUtils::IsHD(path))
++    return;
++  const std::string local = CSpecialProtocol::TranslatePath(path);
++  struct stat st;
++  if (stat(local.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
++    return;
++  const uint32_t crc = Crc32::Compute(local);
++  const std::string key =
++      StringUtils::Format("{:08x}-{:x}-{:x}", crc, static_cast<uint64_t>(st.st_size),
++                          static_cast<uint64_t>(st.st_mtime));
++  const std::string cacheFile = CacheFolder() + key + ".l1";
++  const unsigned int generation = ++g_generation;
++
++  // measured before: shown at once
++  if (XFILE::CFile::Exists(cacheFile))
++  {
++    std::vector<uint8_t> data;
++    L1Series series;
++    if (XFILE::CFile().LoadFile(cacheFile, data) > 0 &&
++        Deserialize(std::string(data.begin(), data.end()), series))
++    {
++      Publish(key, generation, FINAL, -1, series, static_cast<double>(series.buckets.size()), 100);
++      return;
++    }
++  }
++  std::unique_lock lock(g_lock);
++  g_abort = false;
++  g_reader = std::thread(Read, local, key, cacheFile, generation);
++}
++
++void CL1Graph::Stopped()
++{
++  std::unique_lock lock(g_lock);
++  ++g_generation;
++  g_abort = true;
++  if (g_reader.joinable())
++    g_reader.join();
++  g_abort = false;
++  ClearProperties();
++}
++
++} // namespace KODI::DOVI
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h
+new file mode 100644
+index 0000000..95ad1f3
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h
+@@ -0,0 +1,73 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++class CFileItem;
++
++namespace KODI::DOVI
++{
++
++//! The brightness of a whole Dolby Vision film, from the level 1 metadata of every frame's RPU, one bucket a
++//! second: the brightest frame of that second and the mean of the frames' average light (12-bit PQ codes)
++struct L1Series
++{
++  struct Bucket
++  {
++    uint16_t maxPq = 0;
++    uint32_t avgSum = 0; //!< the frames' average light added up
++    uint32_t count = 0; //!< frames in this second
++    uint16_t AvgPq() const { return count ? static_cast<uint16_t>(avgSum / count) : 0; }
++  };
++  std::vector<Bucket>
++      buckets; //!< one a second from the first frame; a second without an RPU is all zero
++  uint64_t frames = 0; //!< frames with a level 1 block
++  uint16_t peakPq = 0; //!< the brightest frame of the film
++  double meanAvgPq = 0.0; //!< the mean of every frame's average light
++};
++
++/*!
++ * \brief The graph of the film's brightness: written as an image (the brightest frame and the mean light of
++ * each moment, on the PQ scale with lines at 100, 1000 and 4000 nits) for the interface to show, and as the
++ * series itself, kept per file.
++ *
++ * Only for a file on a local disk (reading the whole of a stream from the network would compete with it):
++ * when such a file with Dolby Vision starts, the series kept for it is shown at once, or a reader starts in
++ * the background, at the lowest CPU and disk priority and at a bounded rate, that measures it and shows the
++ * part measured as it goes. It stops when the file stops.
++ *
++ * The interface reads it from properties of the home window: hades.l1graph (the image), hades.l1graph.progress
++ * (0-100), hades.l1graph.peak and hades.l1graph.mean (nits, whole numbers), hades.l1graph.duration (seconds of
++ * film the graph spans).
++ */
++class CL1Graph
++{
++public:
++  //! The player started a file (its audio and video): IPlayerCallback::OnAVStarted(), on the player's thread
++  static void Started(const CFileItem& item);
++  //! The player stopped or ended; also done before another file starts. Waits for the reader to stop (it stops
++  //! within one read of 1 MiB or 50 ms of its pacing)
++  static void Stopped();
++
++  //! A frame's level 1 PQ codes, \p seconds into the film, added to the series (for the reader and the tests)
++  static void Add(L1Series& series, double seconds, uint16_t maxPq, uint16_t avgPq);
++  //! The film's figures once every frame is in: peakPq and meanAvgPq
++  static void Finish(L1Series& series);
++  //! The image of a series over a film of \p duration seconds: \p width x \p height pixels, 4 bytes each in
++  //! the order blue, green, red, alpha
++  static std::vector<uint8_t> Draw(const L1Series& series, double duration, int width, int height);
++  //! The series as kept in a file, and back; false for a file that is not one
++  static std::string Serialize(const L1Series& series);
++  static bool Deserialize(const std::string& data, L1Series& series);
++};
++
++} // namespace KODI::DOVI
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp
+new file mode 100644
+index 0000000..e018ce0
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1GraphDraw.cpp
+@@ -0,0 +1,177 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++// The parts of CL1Graph without Kodi's services (series, image, keeping): built into the tests as they are
++
++#include "DoviL1Graph.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++namespace KODI::DOVI
++{
++namespace
++{
++constexpr char MAGIC[4] = {'H', 'L', '1', 'G'};
++constexpr uint32_t VERSION = 1;
++constexpr size_t MAX_BUCKETS = 48 * 3600; // two days of film: anything longer is not a film
++
++void PutU32(std::string& s, uint32_t v)
++{
++  for (int i = 0; i < 4; ++i)
++    s.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
++}
++uint32_t GetU32(const std::string& s, size_t at)
++{
++  uint32_t v = 0;
++  for (int i = 0; i < 4; ++i)
++    v |= static_cast<uint32_t>(static_cast<uint8_t>(s[at + i])) << (8 * i);
++  return v;
++}
++
++// PQ codes (12 bit) of the lines drawn across the graph: 100, 1000 and 4000 nits (SMPTE ST 2084)
++constexpr uint16_t LINES_PQ[] = {2081, 3079, 3696};
++} // namespace
++
++void CL1Graph::Add(L1Series& series, double seconds, uint16_t maxPq, uint16_t avgPq)
++{
++  if (!(seconds >= 0.0) || seconds >= static_cast<double>(MAX_BUCKETS))
++    return;
++  const size_t i = static_cast<size_t>(seconds);
++  if (series.buckets.size() <= i)
++    series.buckets.resize(i + 1);
++  L1Series::Bucket& b = series.buckets[i];
++  b.maxPq = std::max(b.maxPq, std::min<uint16_t>(maxPq, 4095));
++  b.avgSum += std::min<uint16_t>(avgPq, 4095);
++  b.count++;
++  series.frames++;
++}
++
++void CL1Graph::Finish(L1Series& series)
++{
++  uint64_t sum = 0;
++  uint64_t count = 0;
++  series.peakPq = 0;
++  for (const auto& b : series.buckets)
++  {
++    series.peakPq = std::max(series.peakPq, b.maxPq);
++    sum += b.avgSum;
++    count += b.count;
++  }
++  series.meanAvgPq = count ? static_cast<double>(sum) / static_cast<double>(count) : 0.0;
++}
++
++std::vector<uint8_t> CL1Graph::Draw(const L1Series& series, double duration, int width, int height)
++{
++  std::vector<uint8_t> px(static_cast<size_t>(width) * height * 4, 0);
++  if (width < 2 || height < 2)
++    return px;
++  const auto put = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
++  {
++    if (x < 0 || y < 0 || x >= width || y >= height)
++      return;
++    uint8_t* p = &px[(static_cast<size_t>(y) * width + x) * 4];
++    p[0] = b;
++    p[1] = g;
++    p[2] = r;
++    p[3] = a;
++  };
++  // row of a PQ code: 0 at the bottom, 4095 (10000 nits) at the top
++  const auto row = [&](unsigned int pq)
++  { return height - 1 - static_cast<int>(std::lround(pq / 4095.0 * (height - 1))); };
++
++  // the background, and the lines of 100, 1000 and 4000 nits
++  for (int y = 0; y < height; ++y)
++    for (int x = 0; x < width; ++x)
++      put(x, y, 0, 0, 0, 150);
++  for (const uint16_t pq : LINES_PQ)
++    for (int x = 0; x < width; x += 2)
++      put(x, row(pq), 140, 140, 140, 200);
++
++  const double span = std::max(duration, static_cast<double>(series.buckets.size()));
++  if (span <= 0.0 || series.buckets.empty())
++    return px;
++  // each column: the brightest frame of the seconds it spans, and the mean light of their frames
++  int lastTop = -1;
++  for (int x = 0; x < width; ++x)
++  {
++    const size_t from = static_cast<size_t>(x * span / width);
++    const size_t to = std::max(from + 1, static_cast<size_t>((x + 1) * span / width));
++    uint16_t maxPq = 0;
++    uint64_t sum = 0;
++    uint64_t count = 0;
++    for (size_t i = from; i < to && i < series.buckets.size(); ++i)
++    {
++      maxPq = std::max(maxPq, series.buckets[i].maxPq);
++      sum += series.buckets[i].avgSum;
++      count += series.buckets[i].count;
++    }
++    if (!count)
++    {
++      lastTop = -1;
++      continue;
++    }
++    const int avgRow = row(static_cast<unsigned int>(sum / count));
++    for (int y = avgRow; y < height; ++y)
++      put(x, y, 230, 150, 40, 210); // the mean light, filled (amber)
++    const int top = row(maxPq);
++    // the brightest frame, a line joined to the column before (light blue)
++    const int a = lastTop < 0 ? top : std::min(top, lastTop);
++    const int b = lastTop < 0 ? top : std::max(top, lastTop);
++    for (int y = a; y <= b; ++y)
++    {
++      put(x, y, 120, 200, 255, 255);
++      put(x, y + 1, 120, 200, 255, 255);
++    }
++    lastTop = top;
++  }
++  return px;
++}
++
++std::string CL1Graph::Serialize(const L1Series& series)
++{
++  std::string s(MAGIC, sizeof(MAGIC));
++  PutU32(s, VERSION);
++  PutU32(s, static_cast<uint32_t>(series.buckets.size()));
++  for (const auto& b : series.buckets)
++  {
++    PutU32(s, b.maxPq);
++    PutU32(s, b.avgSum);
++    PutU32(s, b.count);
++  }
++  return s;
++}
++
++bool CL1Graph::Deserialize(const std::string& data, L1Series& series)
++{
++  if (data.size() < 12 || std::memcmp(data.data(), MAGIC, sizeof(MAGIC)) != 0 ||
++      GetU32(data, 4) != VERSION)
++    return false;
++  const uint32_t n = GetU32(data, 8);
++  if (n > MAX_BUCKETS || data.size() != 12 + static_cast<size_t>(n) * 12)
++    return false;
++  L1Series out;
++  out.buckets.resize(n);
++  for (uint32_t i = 0; i < n; ++i)
++  {
++    const size_t at = 12 + static_cast<size_t>(i) * 12;
++    const uint32_t maxPq = GetU32(data, at);
++    if (maxPq > 4095)
++      return false;
++    out.buckets[i].maxPq = static_cast<uint16_t>(maxPq);
++    out.buckets[i].avgSum = GetU32(data, at + 4);
++    out.buckets[i].count = GetU32(data, at + 8);
++    out.frames += out.buckets[i].count;
++  }
++  Finish(out);
++  series = std::move(out);
++  return true;
++}
++
++} // namespace KODI::DOVI
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviRpuL1.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviRpuL1.cpp
+new file mode 100644
+index 0000000..8ab73b5
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviRpuL1.cpp
+@@ -0,0 +1,390 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DoviRpuL1.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace KODI::DOVI
++{
++namespace
++{
++
++class CBits
++{
++public:
++  CBits(const uint8_t* data, size_t size) : m_data(data), m_bits(size * 8) {}
++
++  uint64_t Get(int n)
++  {
++    uint64_t v = 0;
++    for (int i = 0; i < n; ++i)
++    {
++      if (m_pos >= m_bits)
++      {
++        m_over = true;
++        return 0;
++      }
++      v = (v << 1) | ((m_data[m_pos >> 3] >> (7 - (m_pos & 7))) & 1);
++      ++m_pos;
++    }
++    return v;
++  }
++  bool Flag() { return Get(1) != 0; }
++  //! ue(v), up to 63 leading zeros; a longer one is damage
++  uint64_t Ue()
++  {
++    int zeros = 0;
++    while (!Flag())
++    {
++      if (m_over || ++zeros > 63)
++      {
++        m_over = true;
++        return 0;
++      }
++    }
++    if (zeros == 0)
++      return 0;
++    return ((uint64_t{1} << zeros) - 1) + Get(zeros);
++  }
++  int64_t Se()
++  {
++    const uint64_t k = Ue();
++    return (k & 1) ? static_cast<int64_t>((k + 1) / 2) : -static_cast<int64_t>(k / 2);
++  }
++  void Skip(uint64_t n)
++  {
++    if (n > m_bits - std::min(m_pos, m_bits))
++    {
++      m_pos = m_bits;
++      m_over = true;
++      return;
++    }
++    m_pos += n;
++  }
++  void Align() { Skip((8 - (m_pos & 7)) & 7); }
++  size_t Pos() const { return m_pos; }
++  size_t Left() const { return m_pos < m_bits ? m_bits - m_pos : 0; }
++  bool Over() const { return m_over; }
++
++private:
++  const uint8_t* m_data;
++  size_t m_bits;
++  size_t m_pos = 0;
++  bool m_over = false;
++};
++
++//! CRC-32/MPEG-2 (polynomial 0x04C11DB7, not reflected, initial value 0xFFFFFFFF), the RPU's CRC: over the
++//! payload and its stored CRC it comes to 0
++uint32_t Crc32Mpeg2(const uint8_t* data, size_t size)
++{
++  uint32_t crc = 0xFFFFFFFF;
++  for (size_t i = 0; i < size; ++i)
++  {
++    crc ^= static_cast<uint32_t>(data[i]) << 24;
++    for (int b = 0; b < 8; ++b)
++      crc = (crc & 0x80000000) ? (crc << 1) ^ 0x04C11DB7 : crc << 1;
++  }
++  return crc;
++}
++
++struct Coef
++{
++  bool isFloat = false;
++  int log2Denom = 0;
++};
++
++void SkipUeCoef(CBits& b, const Coef& c)
++{
++  if (c.isFloat)
++    b.Skip(32);
++  else
++  {
++    b.Ue();
++    b.Skip(c.log2Denom);
++  }
++}
++
++void SkipSeCoef(CBits& b, const Coef& c)
++{
++  if (c.isFloat)
++    b.Skip(32);
++  else
++  {
++    b.Se();
++    b.Skip(c.log2Denom);
++  }
++}
++
++constexpr int MAX_DM_ID = 15;
++constexpr int MAX_PIVOTS = 9;
++
++} // namespace
++
++RpuResult ReadL1FromHevcNal(const uint8_t* nal, size_t size, L1& out)
++{
++  // the NAL header (type 62), then the RPU's prefix byte 0x19
++  if (size < 2 + 1 + 5 || ((nal[0] >> 1) & 0x3f) != 62)
++    return RpuResult::INVALID;
++  std::vector<uint8_t> rbsp;
++  rbsp.reserve(size);
++  int zeros = 0;
++  for (size_t i = 2; i < size; ++i)
++  {
++    if (zeros >= 2 && nal[i] == 3)
++    {
++      zeros = 0;
++      continue;
++    }
++    zeros = nal[i] == 0 ? zeros + 1 : 0;
++    rbsp.push_back(nal[i]);
++  }
++  if (rbsp.empty() || rbsp[0] != 25)
++    return RpuResult::INVALID;
++  const uint8_t* rpu = rbsp.data() + 1;
++  size_t rpuSize = rbsp.size() - 1;
++  while (rpuSize && !rpu[rpuSize - 1])
++    --rpuSize;
++  if (rpuSize < 5)
++    return RpuResult::INVALID;
++
++  CBits b(rpu, rpuSize);
++  if (b.Get(6) != 2) // rpu_type
++    return RpuResult::INVALID;
++  const unsigned int rpuFormat = static_cast<unsigned int>(b.Get(11));
++  b.Skip(4 + 4); // vdr_rpu_profile, vdr_rpu_level
++  if (!b.Flag()) // vdr_seq_info_present_flag
++    return RpuResult::INVALID;
++  b.Skip(1); // chroma_resampling_explicit_filter_flag
++  Coef coef;
++  const uint64_t coefType = b.Get(2);
++  if (coefType == 0)
++  {
++    const uint64_t denom = b.Ue();
++    if (denom < 13 || denom > 32)
++      return RpuResult::INVALID;
++    coef.log2Denom = static_cast<int>(denom);
++  }
++  else if (coefType == 1)
++    coef.isFloat = true;
++  else
++    return RpuResult::INVALID;
++  b.Skip(2 + 1); // vdr_rpu_normalized_idc, bl_video_full_range_flag
++  if ((rpuFormat & 0x700) != 0)
++    return RpuResult::INVALID;
++  const uint64_t blDepth = b.Ue() + 8;
++  const uint64_t elDepth = (b.Ue() & 0xFF) + 8; // (ext_mapping_idc in its upper bits)
++  const uint64_t vdrDepth = b.Ue() + 8;
++  if (blDepth > 16 || elDepth > 16 || vdrDepth > 16)
++    return RpuResult::INVALID;
++  b.Skip(1); // spatial_resampling_filter_flag
++  const uint64_t dmCompression = b.Get(3);
++  b.Skip(1); // el_spatial_resampling_filter_flag
++  const bool disableResidual = b.Flag();
++  if (dmCompression > 1)
++    return RpuResult::INVALID;
++  const bool dmPresent = b.Flag();
++  if (dmCompression && !dmPresent)
++    return RpuResult::INVALID;
++  const bool usePrev = b.Flag();
++  const bool useNlq = !disableResidual;
++
++  if (usePrev)
++  {
++    if (b.Ue() > MAX_DM_ID) // prev_vdr_rpu_id
++      return RpuResult::INVALID;
++  }
++  else
++  {
++    if (b.Ue() > MAX_DM_ID) // vdr_rpu_id
++      return RpuResult::INVALID;
++    b.Ue(); // mapping_color_space
++    b.Ue(); // mapping_chroma_format_idc
++    int pivots[3];
++    for (int& p : pivots)
++    {
++      const uint64_t n = b.Ue() + 2;
++      if (n > MAX_PIVOTS)
++        return RpuResult::INVALID;
++      p = static_cast<int>(n);
++      b.Skip(n * blDepth);
++    }
++    if (useNlq)
++    {
++      if (b.Get(3) != 0) // nlq_method_idc: only the linear dead zone is defined
++        return RpuResult::INVALID;
++      b.Skip(2 * blDepth);
++    }
++    // the payload below is for one partition; more than one is not known to exist
++    if (b.Ue() != 0 || b.Ue() != 0)
++      return RpuResult::INVALID;
++    for (const int p : pivots)
++    {
++      for (int i = 0; i < p - 1; ++i)
++      {
++        const uint64_t mappingIdc = b.Ue();
++        if (mappingIdc == 0) // polynomial
++        {
++          const uint64_t orderMinus1 = b.Ue();
++          if (orderMinus1 > 1)
++            return RpuResult::INVALID;
++          if (orderMinus1 == 0 && b.Flag()) // linear_interp_flag: not documented
++            return RpuResult::INVALID;
++          for (uint64_t k = 0; k <= orderMinus1 + 1; ++k)
++            SkipSeCoef(b, coef);
++        }
++        else if (mappingIdc == 1) // MMR
++        {
++          const uint64_t orderMinus1 = b.Get(2);
++          if (orderMinus1 > 2)
++            return RpuResult::INVALID;
++          SkipSeCoef(b, coef);
++          for (uint64_t j = 0; j < (orderMinus1 + 1) * 7; ++j)
++            SkipSeCoef(b, coef);
++        }
++        else
++          return RpuResult::INVALID;
++        if (b.Over())
++          return RpuResult::INVALID;
++      }
++    }
++    if (useNlq)
++    {
++      for (int c = 0; c < 3; ++c)
++      {
++        b.Skip(elDepth); // nlq_offset
++        SkipUeCoef(b, coef); // vdr_in_max
++        SkipUeCoef(b, coef); // linear_deadzone_slope
++        SkipUeCoef(b, coef); // linear_deadzone_threshold
++      }
++    }
++  }
++
++  bool found = false;
++  L1 l1;
++  if (dmPresent)
++  {
++    const uint64_t affected = b.Ue();
++    const uint64_t current = b.Ue();
++    if (affected > MAX_DM_ID || affected != current)
++      return RpuResult::INVALID;
++    b.Ue(); // scene_refresh_flag
++    if (!dmCompression)
++    {
++      b.Skip(9 * 16 + 3 * 32 + 9 * 16); // YCC to RGB matrix and offsets, RGB to LMS matrix
++      b.Skip(16 + 16 + 16 + 32); // signal_eotf and its parameters
++      const uint64_t depth = b.Get(5);
++      if (depth < 8 || depth > 16)
++        return RpuResult::INVALID;
++      b.Skip(2 + 2 + 2 + 12 + 12 + 10); // colour space .. source_diagonal
++    }
++    // the extension blocks of CM v2.9, then (when there is room for at least one) those of CM v4.0
++    for (int set = 1; set <= 2; ++set)
++    {
++      if (set == 2 && b.Left() < 3 + 1 + 8 + 32 + 8)
++        break;
++      uint64_t count = b.Ue();
++      if (count > 255)
++        return RpuResult::INVALID;
++      b.Align();
++      while (count--)
++      {
++        const uint64_t length = b.Ue();
++        const uint64_t level = b.Get(8);
++        if (b.Over() || length * 8 > b.Left())
++          return RpuResult::INVALID;
++        const size_t start = b.Pos();
++        if (set == 1 && level == 1 && !found)
++        {
++          if (length * 8 < 36)
++            return RpuResult::INVALID;
++          l1.minPq = static_cast<uint16_t>(b.Get(12));
++          l1.maxPq = static_cast<uint16_t>(b.Get(12));
++          l1.avgPq = static_cast<uint16_t>(b.Get(12));
++          found = true;
++        }
++        b.Skip(length * 8 - (b.Pos() - start));
++      }
++      if (b.Over())
++        return RpuResult::INVALID;
++    }
++  }
++  if (b.Over())
++    return RpuResult::INVALID;
++
++  // CRC32 and the 0x80 terminator after the payload, with an optional zero byte of padding before them
++  const bool aligned = (b.Pos() & 7) == 0;
++  b.Align();
++  const size_t end = b.Pos() / 8;
++  const auto checks = [&](size_t crcAt)
++  { return crcAt + 5 <= rpuSize && rpu[crcAt + 4] == 0x80 && Crc32Mpeg2(rpu, crcAt + 4) == 0; };
++  if (!checks(end) && !(aligned && end < rpuSize && rpu[end] == 0 && checks(end + 1)))
++    return RpuResult::INVALID;
++  if (!found)
++    return RpuResult::NO_L1;
++  out = l1;
++  return RpuResult::L1_FOUND;
++}
++
++void FindRpuNals(const uint8_t* data,
++                 size_t size,
++                 int lengthSize,
++                 std::vector<std::pair<size_t, size_t>>& nals)
++{
++  if (!data)
++    return;
++  if (lengthSize > 0)
++  {
++    size_t pos = 0;
++    while (pos + static_cast<size_t>(lengthSize) <= size)
++    {
++      size_t len = 0;
++      for (int i = 0; i < lengthSize; ++i)
++        len = (len << 8) | data[pos + i];
++      pos += lengthSize;
++      if (len == 0 || len > size - pos)
++        return;
++      if (len >= 2 && ((data[pos] >> 1) & 0x3f) == 62)
++        nals.emplace_back(pos, len);
++      pos += len;
++    }
++    return;
++  }
++  // Annex B: each NAL from after its start code to the next start code (trailing zeros are the RPU reader's)
++  size_t i = 0;
++  size_t start = SIZE_MAX;
++  while (i + 3 <= size)
++  {
++    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1)
++    {
++      if (start != SIZE_MAX && i > start && ((data[start] >> 1) & 0x3f) == 62)
++        nals.emplace_back(start, i - start);
++      start = i + 3;
++      i += 3;
++      continue;
++    }
++    ++i;
++  }
++  if (start != SIZE_MAX && start < size && ((data[start] >> 1) & 0x3f) == 62)
++    nals.emplace_back(start, size - start);
++}
++
++double PqToNits(unsigned int pq12)
++{
++  constexpr double m1 = 2610.0 / 16384.0;
++  constexpr double m2 = 2523.0 / 4096.0 * 128.0;
++  constexpr double c1 = 3424.0 / 4096.0;
++  constexpr double c2 = 2413.0 / 4096.0 * 32.0;
++  constexpr double c3 = 2392.0 / 4096.0 * 32.0;
++  const double e = std::pow(std::min(pq12, 4095u) / 4095.0, 1.0 / m2);
++  return 10000.0 * std::pow(std::max(e - c1, 0.0) / (c2 - c3 * e), 1.0 / m1);
++}
++
++} // namespace KODI::DOVI
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DoviRpuL1.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviRpuL1.h
+new file mode 100644
+index 0000000..ad50737
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DoviRpuL1.h
+@@ -0,0 +1,57 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace KODI::DOVI
++{
++
++//! The level 1 metadata of a Dolby Vision RPU (ETSI GS CCM 001, the dynamic block of the CM v2.9 set): the
++//! darkest, brightest and mean light of the frame, as 12-bit PQ codes
++struct L1
++{
++  uint16_t minPq = 0;
++  uint16_t maxPq = 0;
++  uint16_t avgPq = 0;
++};
++
++enum class RpuResult
++{
++  L1_FOUND, //!< a valid RPU with a level 1 block
++  NO_L1, //!< a valid RPU without one (no display management data, or none of level 1)
++  INVALID, //!< not an RPU this reader takes (damaged, a CRC that does not match, a form it does not know)
++};
++
++/*!
++ * \brief The level 1 block of one RPU.
++ * \param rpu the RPU as an HEVC NAL unit of type 62 carries it: the two bytes of the NAL header first, emulation
++ *        prevention bytes still in (they are taken out here)
++ * \param size its length in bytes
++ * Reads every field before the extension blocks (the mapping of the base layer is skipped by its own sizes), and
++ * takes the RPU only if its CRC32 matches. Never reads past \p size.
++ */
++RpuResult ReadL1FromHevcNal(const uint8_t* rpu, size_t size, L1& out);
++
++/*!
++ * \brief The RPU NAL units of one HEVC access unit as a demuxer gives it, in length-prefixed form (\p lengthSize
++ *        bytes, from the hvcC of MP4 and Matroska) or, with \p lengthSize 0, in Annex B form (start codes, as
++ *        in MPEG-TS). Each is appended to \p nals as {offset, size} into \p data.
++ */
++void FindRpuNals(const uint8_t* data,
++                 size_t size,
++                 int lengthSize,
++                 std::vector<std::pair<size_t, size_t>>& nals);
++
++//! PQ code (12 bit) to nits, SMPTE ST 2084
++double PqToNits(unsigned int pq12);
++
++} // namespace KODI::DOVI
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 3c2c11f..62d451d 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -907,6 +907,10 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // player): labels, help and its words (Estuary: the core id less 8000)
+   if (labelId >= 63600 && labelId <= 63612)
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
++  // Hades: the brightness graph of the film (Display > Dolby Vision): label and help (Estuary: the core
++  // id less 8000)
++  if (labelId >= 63720 && labelId <= 63721)
++    return CGUIUtils::GetHadesString(labelId, labelId - 8000);
+   return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(labelId);
+ }
+ 
+-- 
+2.53.0
+

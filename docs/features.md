@@ -25,7 +25,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **You would want it** whenever you have a Dolby Vision TV: it is on by default.
 
-**Where.** *Settings > System > Display > Native Dolby Vision output*. In the player, *Dolby Vision output (this video)* chooses for one video.
+**Where.** *Settings > System > Dolby Vision > Native Dolby Vision output*. In the player, *Dolby Vision output (this video)* chooses for one video.
 
 **Seen working** on NVIDIA, AMD and Intel graphics ([what has been tested](tested.md)).
 
@@ -43,13 +43,23 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **Status.** Seen working on an RTX 4080 SUPER with an LG C5 (author), and, with changing the output from the on-screen controls, on a Ryzen 7 5800H (user); see [what has been tested](tested.md).
 
+### The light of a whole film
+
+**What it does.** The Dolby Vision page of the player information draws a graph of a whole Dolby Vision film: the brightest frame and the average light of each moment, from the metadata of every frame, with the brightest frame and the average light of the film in nits and the place you are at. It is read once in the background, at the lowest priority, and kept for the next time.
+
+**You would want it** to see at a glance how bright a film is mastered, and where its brightest scenes are.
+
+**Where.** *Settings > System > Dolby Vision > Brightness graph of the film*, on by default. Only for a film on a disk of this device; films from the network or from streaming add-ons are not read. The Dolby Vision page opens with Shift+O on a keyboard, or by holding Y on a game controller. Not tried on hardware yet.
+
 ### Check this setup
 
 **What it does.** Plays short test clips that the build of Hades makes itself: a test picture in SDR, HDR10, HLG and Dolby Vision (profiles 8.1 and 5), a soft noise from each speaker in turn, and a chime in each sound format that a receiver or TV may take as it is (Dolby Digital, Dolby Digital Plus, Dolby TrueHD). After each one it says in plain words what went out (the display mode, the HDR signal, whether Dolby Vision went out natively and why not, the sound format), asks what you saw or heard, and says what to do if it was wrong: for example, that pink and green colours mean the TV did not switch to Dolby Vision, and that a receiver in between may be the cause. On the SDR picture it also asks how many of the dark and light squares you can see, which tells whether the black level and the contrast of the TV are right.
 
 **You would want it** after installing, after changing the TV or the receiver, or when a sound format plays silence. It switches on only the sound formats that you heard, and switches one off only if you say so; nothing of the picture settings changes. DTS cannot be checked this way.
 
-**Frame packing.** Where the display says it takes 3D, the card first asks the graphics driver, without changing the picture, whether it takes frame packing with the buffers that a 3D video would use, and says what it answered and why. Then a 15-second 3D clip goes out in frame packing, and the card says whether the driver took it, or what it went out as and why. It is skipped on a display without 3D.
+**Projectors and video processors.** Before the first picture, the check asks how long each one stays on the screen: about 15 seconds, the length of its clip, or 45 seconds from when it comes up, for a projector or a video processor that takes several seconds to show a new picture mode. The longer time plays the same clip again from its start, so the picture mode and the HDR signal do not change and the check reads and says the same. The answer of the last check has the focus the next time.
+
+**Frame packing.** Where the display says it takes 3D, the card first asks the graphics driver, without changing the picture, whether it takes frame packing with the buffers that a 3D video would use, and says what it answered and why. Then a 3D clip goes out in frame packing for 15 seconds (45 with the longer pictures), and the card says whether the driver took it, or what it went out as and why. It is skipped on a display without 3D.
 
 **3D: HDR.** Nothing that a display sends says whether it shows HDR in 3D, and many 3D projectors and TVs do not. On a display that takes 3D and HDR, *3D: HDR* plays a short HDR10 clip in 3D, in the 3D layout of the display, and asks what you saw. The answer is kept for that display (by the make and model in its EDID): *How 3D video goes out* on *Automatic* then sends HDR in 3D where you saw it, and SDR where you did not. Until a display has been checked, an HDR 3D video goes out in SDR (in BT.2020 where the display takes it), the first one says once where to check it, and the player information says "HDR in 3D not checked yet".
 
@@ -69,7 +79,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **You would want it** to avoid the pause and flash when the TV changes mode.
 
-**Where.** *Settings > System > Display > Dolby Vision for the menus*. Off by default. When you turn it on, a question asks you to confirm, and the setting goes back to Off by itself after 15 seconds unless you answer Yes, so a black picture cannot lock you out.
+**Where.** *Settings > System > Dolby Vision > Dolby Vision for the menus*. Off by default. When you turn it on, a question asks you to confirm, and the setting goes back to Off by itself after 15 seconds unless you answer Yes, so a black picture cannot lock you out.
 
 ### Dolby Vision Low-Latency (game-mode inputs)
 
@@ -77,7 +87,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **You would want it** if your TV offers only this form and you prefer Dolby Vision to HDR10. On some TVs, leaving game mode brings back Dolby Vision Standard, which is better.
 
-**Where.** *Settings > System > Display > Dolby Vision for TVs in game mode (Low-Latency)*. Off by default: such an input gets HDR10 and a notice.
+**Where.** *Settings > System > Dolby Vision > Dolby Vision for TVs in game mode (Low-Latency)*. Off by default: such an input gets HDR10 and a notice.
 
 **Displays whose values cannot be used.** Where the peak or the colours that the display gives for Low-Latency cannot be used, a display that also takes Standard gets Standard, and one that offers only Low-Latency gets the video rebuilt as HDR10, enhancement layer included. Colours that a display gives past BT.2020 (a laser projector) are taken to the edge of BT.2020 instead of refusing Low-Latency. *Low-Latency: use the black level the display gives* (Expert, on) lifts the darkest parts of the film to the black that the display gives, so that they do not sink into it; most OLED TVs give 0, and nothing changes. Not tried on hardware yet: it needs a projector or an LCD TV.
 
@@ -97,7 +107,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **What it does.** The Dolby Vision picture of profiles 7 and 8 goes to the TV exactly as the composer of the specification makes it, in its own colours, bit for bit. Measured over the whole colour of every pixel, that is as close to the film as the other way, IPT, or closer, however the TV fills in the colour between the pixels. IPT, which licensed players are reported to send, stays as an expert choice.
 
-**Where.** *Settings > System > Display > Dolby Vision engine > Transport*, Expert.
+**Where.** *Settings > System > Dolby Vision > Dolby Vision engine > Transport*, Expert.
 
 ### Dolby Vision shown as HDR10
 
@@ -115,7 +125,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 ### Share my results
 
-**What it does.** Makes one line of LibreELEC Hades and its version, the processor, the graphics and their driver, each display (its name, its connector, what it takes, a sound bar or receiver in between) and the results of the last *Check this setup*, to paste in the forum or in an issue. It shows the line and copies it to a USB drive as `hades-results.txt`. It names no serial number, no address and no network, and no name of the PC. A diagnostic report has the same line.
+**What it does.** Makes one line of LibreELEC Hades and its version, the processor, the graphics and their driver, each display (its name, its connector, what it takes, a sound bar or receiver in between) and the results of the last *Check this setup*, to paste in the forum or in an issue. It shows the line, keeps it as `hades-results.txt` in the folder `logfiles` (the share *Logfiles* of file sharing), and copies it to a USB drive. Without a USB drive, it says how to take it over the network ([diagnostics](diagnostics.md#without-a-usb-drive)). It names no serial number, no address and no network, and no name of the PC. A diagnostic report has the same line.
 
 **Where.** *Settings > LibreELEC > System > Check this setup > Share my results*.
 
@@ -139,7 +149,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW models that have it), Sony SDCP (VPL-VW) and Epson ESC/VP.net. Hades connects only to the IP address that you write, never listens, and sends nothing while the setting is Off; an address outside a home network needs your confirmation. The password is kept like the password of Kodi's web server and is never written to the log. A projector that is off or warming up gets nothing until it is on, and a problem gives one notice, not one per try.
 
-**Where.** *Settings > System > Display > Projector control over the network* (Advanced, off by default): the projector, its address and password, *Test the connection* (its model and whether it is on), the lens memories and anamorphic modes, the picture modes, and *Player controls inside a scope picture*. While it is on, the System page of the player information shows what was selected ("JVC: memory 2 + A for 2.39:1 (measured), mode Natural", with the anamorphic mode after the number of the memory) or what stands in the way, and `kodi.log` has every command and every answer, without the password.
+**Where.** *Settings > System > Projector* (Advanced, off by default): the projector, its address and password, *Test the connection* (its model and whether it is on), the lens memories and anamorphic modes, the picture modes, and *Player controls inside a scope picture*. While it is on, the System page of the player information shows what was selected ("JVC: memory 2 + A for 2.39:1 (measured), mode Natural", with the anamorphic mode after the number of the memory) or what stands in the way, and `kodi.log` has every command and every answer, without the password.
 
 **Status.** The picture modes of a JVC NZ800 have been seen working by a user, and SDR in BT.2020 is shown by it as BT.2020. The rest is tested against a simulator of each protocol, and end to end in a virtual machine against a JVC simulator; the anamorphic modes, the picture modes of the menus and of SDR in BT.2020, and the controls inside a scope picture are new in 1.2.3 and not tried on a projector yet.
 
@@ -155,7 +165,7 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 **Where.** *HDR to SDR: the display it is made for*. Reference by default. It applies to HDR10, HDR10+ and HLG as well, with the knee of the ITU-R report or a Custom display. Measured with the software bridge. A profile that still has Kodi's tone mapping method "Off", which left HDR washed out on a display without HDR, is switched to "Reference (BT.2390)" once.
 
-**HDR10 mapped scene by scene** (*System > Display*, Expert, off). Where Hades maps an HDR10 video itself (to SDR, or adapted to a projector), it can measure each scene as it plays and map it by its own brightest and average light, as it does for Dolby Vision, instead of by the one brightness of the whole film. A dark scene keeps more of its highlights, and the mapping changes slowly within a scene, so the picture does not pump.
+**HDR10 mapped scene by scene** (*System > Dolby Vision*, Expert, off). Where Hades maps an HDR10 video itself (to SDR, or adapted to a projector), it can measure each scene as it plays and map it by its own brightest and average light, as it does for Dolby Vision, instead of by the one brightness of the whole film. A dark scene keeps more of its highlights, and the mapping changes slowly within a scene, so the picture does not pump.
 
 ### Videos with both Dolby Vision and HDR10+
 
@@ -193,7 +203,7 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 **You would notice** sharper colour at the edges of subtitles and menus over an HDR video at 50 or 60 Hz, and one more change of picture mode of the TV as such a video starts.
 
-**Where.** *Settings > System > Display > HDR in 4:2:2 at 12 bits over HDMI 2.0*, Advanced, on by default, shown only where the driver offers it. If the graphics cannot keep up, Hades goes back to the ordinary output by itself.
+**Where.** *Settings > System > HDR > HDR in 4:2:2 at 12 bits over HDMI 2.0*, Advanced, on by default, shown only where the driver offers it. If the graphics cannot keep up, Hades goes back to the ordinary output by itself.
 
 ### The output after Dolby Vision
 
@@ -213,7 +223,7 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 **What it does.** A few SDR videos (some Ultra HD Blu-rays and streams) are made in the wider colours of BT.2020. Kodi converts them to the ordinary colours of BT.709 and clips what lies outside. With *Keep the wide colours of SDR videos (BT.2020)* on, on a display whose EDID says that it takes BT.2020, they go out as they are, and the menus and subtitles are converted to match so that they keep their usual colours. The ordinary conversion to BT.709 keeps the greys and the black of the video.
 
-**Where.** *Settings > System > Display*, Advanced, off.
+**Where.** *Settings > System > HDR > Keep the wide colours of SDR videos (BT.2020)*, Advanced, off.
 
 ### Upscalers
 
@@ -231,9 +241,17 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 **What it does.** A calibration program (Calman, ColourSpace, DisplayCAL, madVR) measures a display in one picture mode and writes a 3D LUT that corrects its colours, or a 1D LUT, the curves that a calibration loads into the video card (the `.cal` of DisplayCAL and ArgyllCMS, or a `.cube` of `LUT_1D_SIZE`, alone or before a 3D LUT). Hades applies it as the last step of the colour of the video, after the tone mapping and before the picture is turned into the codes that go out: a LUT for SDR on SDR videos, whether Kodi draws them or Hades does with an upscaler, and on HDR and Dolby Vision mapped to SDR (a projector, a display without HDR, *Play HDR videos as SDR*); a LUT for HDR on HDR10 and HDR10+ adapted to the display, Dolby Vision adapted to it, and Dolby Vision Low-Latency. Never on native Dolby Vision that the TV maps, nor on HDR that the display maps itself, whose own mapping comes after the LUT and changes with each film. Each display keeps its own LUTs, by the make and model in its EDID, so the LUT of a projector is never applied to the TV. A file made for another kind of picture (a LUT for PQ in the SDR place, for example) is refused with a notice. If the graphics cannot apply it, the picture goes out without it and Hades says so; it is never left out in silence.
 
-**Where.** *Settings > System > Display > 3D LUT (display calibration)*, Expert, off by default: the LUT for SDR and the LUT for HDR on this display (`.cube`, `.3dl`, madVR's `.3dlut` or a `.cal`), the range of a `.cube` or `.3dl`, and the gamut that the SDR LUT was made for. The Video page of the player information names the LUT in use, or why it is not applied, and `kodi.log` says each file read and each decision. The menus and subtitles are not corrected, as in Kodi's own colour management. The videos of the DRM PRIME decoder (hidden and off in LibreELEC Hades) go out without a pass that could apply it: the player information says so, and Hades asks once whether to turn that decoder off. See [how-it-works.md](how-it-works.md#a-3d-lut-of-the-display).
+**Where.** *Settings > System > Picture calibration > 3D LUT (display calibration)*, Expert, off by default: the LUT for SDR and the LUT for HDR on this display (`.cube`, `.3dl`, madVR's `.3dlut` or a `.cal`), the range of a `.cube` or `.3dl`, and the gamut that the SDR LUT was made for. The Video page of the player information names the LUT in use, or why it is not applied, and `kodi.log` says each file read and each decision. The menus and subtitles are not corrected, as in Kodi's own colour management. The videos of the DRM PRIME decoder (hidden and off in LibreELEC Hades) go out without a pass that could apply it: the player information says so, and Hades asks once whether to turn that decoder off. See [how-it-works.md](how-it-works.md#a-3d-lut-of-the-display).
 
 **Status.** Checked on the software renderer, in the bridge and in Kodi's own video shaders (an identity LUT leaves the picture as it was, but for a few pixels in Kodi's shaders rounded one code the other way; a known LUT gives what it says to a millionth); not tried on a calibrated display yet.
+
+### Test patterns
+
+**What it does.** Plays calibration patterns made by LibreELEC Hades in SDR (BT.709, 1920x1080, 8 bits), HDR10 (PQ, BT.2020, 3840x2160, 10 bits) or Dolby Vision (profile 8.1): PLUGE, black and white clipping, a grey ramp, grey windows from black to white, window sizes, and the primary and secondary colours. They play as a video, through the same path as your videos, and every sample is coded without loss, so the player decodes exactly the codes in each pattern's name.
+
+**You would want it** to set the black level, the white level and the colours of a display, by eye or with a meter, with the picture going the way your films go.
+
+**Where.** *Settings > System > Picture calibration > Show test patterns*, Advanced. Each pattern stays on the screen until you change it: Up and Down, or the next and previous chapter buttons, move between them, the chapter list shows them all with their codes, and Stop leaves. Not tried on hardware yet.
 
 ### Video at its own rate with VRR
 
@@ -313,6 +331,12 @@ It changes only together with a change of the display mode that happens anyway (
 
 **Where.** *Decode both views of 3D video (Blu-ray MVC, MV-HEVC)*, *Switch the display to 3D (HDMI)* and *How 3D video goes out*, all Expert.
 
+### 3D for passive TVs and AR glasses
+
+**What it does.** Two more ways for a 3D video to go out. *Interlaced (passive 3D TV)* puts each eye on every other line of the screen, at the TV's own resolution, for TVs whose glasses have no batteries; the TV stays in 2D. *Side by side, full width* puts each eye whole in a picture twice as wide, for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160; Hades switches to such a mode where the display has one at the same refresh rate, else it sends side by side.
+
+**Where.** *Settings > System > Display > Stereoscopic 3D > Preferred mode*, Advanced. *Same as movie*, the default, does not change: frame packing where the display takes it, else the layout of the video. Side by side and Over / Under chosen there go out as such, with their HDMI signal, also where frame packing would be possible. Not tried on hardware yet.
+
 ### 3D in MV-HEVC
 
 **What it does.** Plays the 3D videos of an iPhone or a Vision Pro (spatial video) and 3D films made for the Vision Pro, in MP4, MOV or Matroska, in 3D, as a 3D Blu-ray plays. NVIDIA graphics with driver 620 (Turing and later) decode both views on the card; other graphics on the processor. Where the processor cannot keep up, AMD and Intel graphics decode the first view and the processor only the second, with exactly the same pictures (Hades compares the first ones, and a few now and then, bit for bit); only where that cannot keep up either does the video go on in 2D, and the player information says why. *MV-HEVC 3D: the graphics card decodes the first view* (Expert) can use the graphics card for every MV-HEVC video, or never. A spatial video keeps its intended depth, so far things sit behind the screen as on the Vision Pro. A Dolby Vision 3D film (profile 20) plays in 3D, with its colours right: each view rebuilt as HDR10 or mapped to SDR. *How 3D video goes out* (Expert) lets you choose HDR, SDR in BT.2020 or SDR in BT.709 for 3D video, to try what your 3D TV or projector takes.
@@ -342,6 +366,12 @@ It changes only together with a change of the display mode that happens anyway (
 **What it does.** Many films are wider than the TV, and most UHD remuxes keep their black bars inside the 16:9 picture. With this on, the subtitles of such a film go into the bar under the picture, so that they never cover it. Hades finds the bar from the Dolby Vision data where the video has them, and otherwise by measuring the picture: only a bright scene can widen it, so dark scenes do not move the subtitles, and a scene that opens up to the full screen brings them back at once. Two lines must fit at your subtitle size.
 
 **Where.** *Settings > Player > Subtitles*, off by default.
+
+### Subtitles that follow the speech
+
+**What it does.** Subtitles that you add from a file or download are often timed for another release of the film. With this on, they are moved while the video plays so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it. Subtitles inside the video are not changed.
+
+**Where.** *Settings > Player > Subtitles > Match subtitles to the speech*, Advanced, off by default. It can also be turned on or off for one video while it plays, in the subtitle settings of the player. Not tried on hardware yet.
 
 ### DVD and telecined films
 
@@ -414,6 +444,14 @@ Since 1.1, on a UEFI PC, the picture of the start (the eclipse over the name, on
 **What it does.** Saves the frame of the film alone, without menus, the player information or subtitles, as `videoNNNNN.png` in the screenshot folder, with an SDR copy beside it when the video is HDR. It is saved at the video's own size wherever it can be drawn so (a 4K Dolby Vision film on a 4K output, and the videos that Kodi draws itself); a picture that Hades maps or upscales to the screen is saved at the size it is shown, and the notice says so. Asked for in issue #30.
 
 **Where.** Shift+Print Screen on a keyboard, or *Save the frame of the video* in the video settings of the player, which a remote reaches; any key can be mapped to `TakeScreenshot(video)`. Print Screen still saves the whole screen, as in Kodi. The screenshot folder is in *Settings > System > Logging*.
+
+### HDR photos
+
+**What it does.** An AVIF or HEIF photo in PQ or HLG is shown through the same output as HDR videos: as HDR10 or HLG on an HDR display, mapped to SDR otherwise, in the slideshow too. The output goes back to that of the menus when you leave it. Other photos are shown as before. Not tried on hardware yet.
+
+### Resetting the settings of Hades
+
+**What it does.** Sets the options that LibreELEC Hades adds (picture, Dolby Vision, HDR, 3D, upscalers, subtitles, sound, and the lens memories and picture modes of a projector) back to their defaults, after saying how many change. The connection to a projector, the files of the 3D LUTs, the variety of a language, the values that Hades measures and keeps, Kodi's own settings and the settings of LibreELEC are kept. **Where.** *Settings > System > Display > Reset the settings of LibreELEC Hades*, at the end of the page.
 
 ### The diagnostic report and switch
 

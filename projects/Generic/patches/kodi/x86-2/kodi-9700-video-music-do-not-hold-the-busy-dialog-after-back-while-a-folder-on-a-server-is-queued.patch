@@ -1,0 +1,216 @@
+From 4de8df35e6dd5aecc6717a34c3df1172442b0cd1 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:29:16 +0000
+Subject: [PATCH] [video][music] Do not hold the busy dialog after Back while a
+ folder on a server is queued
+
+Playing or queueing a folder gathers its items on a thread while the
+thread of the interface waits with the busy dialog (GetItemsForPlayList()
+of VIDEO::UTILS and MUSIC_UTILS, CGUIDialogBusy::Wait()). After Back,
+Wait() waits for that thread as well, with the busy dialog up and Back
+doing nothing, until the server answers: 45 s in QEMU with an SMB server
+stopped, for Play on a folder in Videos and in Music.
+
+For an item on a server (CApplicationPlay::AsksAServer()), on the thread
+of the interface, the items are gathered by the same
+CAsyncGetItemsForPlaylist with a copy of the item into a list of their
+own, as CGUIDialogBusy::WaitDetached() does: a cancel returns at once
+(nothing is queued, as before) and the work is left to end on its
+thread. When it ends, its list is taken over. Any other item, or any
+other thread, is gathered with Wait() as before.
+---
+ xbmc/music/MusicUtils.cpp           | 61 ++++++++++++++++++++++++++--
+ xbmc/video/guilib/VideoGUIUtils.cpp | 63 +++++++++++++++++++++++++++--
+ 2 files changed, 116 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/music/MusicUtils.cpp b/xbmc/music/MusicUtils.cpp
+index 23b7e71..2a734ea 100644
+--- a/xbmc/music/MusicUtils.cpp
++++ b/xbmc/music/MusicUtils.cpp
+@@ -16,6 +16,7 @@
+ #include "ServiceBroker.h"
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
++#include "application/ApplicationPlay.h"
+ #include "application/ApplicationPlayer.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+@@ -28,6 +29,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "jobs/JobManager.h"
+ #include "media/MediaType.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "music/MusicDatabase.h"
+ #include "music/MusicDbUrl.h"
+ #include "music/MusicFileItemClassify.h"
+@@ -50,6 +52,8 @@
+ #include "video/VideoFileItemClassify.h"
+ #include "view/GUIViewState.h"
+ 
++#include <atomic>
++#include <chrono>
+ #include <memory>
+ 
+ using namespace KODI;
+@@ -865,10 +869,59 @@ void QueueItem(const std::shared_ptr<CFileItem>& itemIn, QueuePosition pos)
+ 
+ bool GetItemsForPlayList(const std::shared_ptr<CFileItem>& item, CFileItemList& queuedItems)
+ {
+-  CAsyncGetItemsForPlaylist getItems(item, queuedItems);
+-  return CGUIDialogBusy::Wait(&getItems,
+-                              500, // 500ms before busy dialog appears
+-                              true); // can be cancelled
++  // Hades: for an item on a server, on the thread of the interface, the items are gathered with a
++  // copy of the item into a list of their own, as CGUIDialogBusy::WaitDetached() does: a cancel
++  // (Back) returns at once instead of waiting, with the busy dialog up and Back doing nothing,
++  // until the server answers or its client gives up. Otherwise, as Kodi does.
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread() ||
++      !CApplicationPlay::AsksAServer(item->GetPath()))
++  {
++    CAsyncGetItemsForPlaylist getItems(item, queuedItems);
++    return CGUIDialogBusy::Wait(&getItems,
++                                500, // 500ms before busy dialog appears
++                                true); // can be cancelled
++  }
++
++  struct Gathered
++  {
++    explicit Gathered(const CFileItem& from) : item(std::make_shared<CFileItem>(from)) {}
++    const std::shared_ptr<CFileItem> item;
++    CFileItemList items;
++  };
++  const auto gathered = std::make_shared<Gathered>(*item);
++  gathered->items.Copy(queuedItems);
++  gathered->items.SetFastLookup(queuedItems.GetFastLookup());
++  const auto start = std::chrono::steady_clock::now();
++  const bool ended = CGUIDialogBusy::WaitDetached(
++      [gathered](const std::atomic<bool>&)
++      {
++        CAsyncGetItemsForPlaylist getItems(gathered->item, gathered->items);
++        getItems.Run();
++      },
++      500, // 500ms before busy dialog appears
++      true); // can be cancelled
++  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now() - start)
++                      .count();
++  if (!ended)
++  {
++    CLog::Log(LOGINFO,
++              "MUSIC_UTILS: the items of {} are not queued: the wait for its server was cancelled "
++              "after {} ms",
++              CURL::GetRedacted(item->GetPath()), ms);
++    return false;
++  }
++  // the work has ended and let go of them
++  queuedItems.Clear();
++  queuedItems.Copy(gathered->items, false);
++  queuedItems.SetFastLookup(gathered->items.GetFastLookup());
++  queuedItems.Append(gathered->items);
++  if (ms >= 500)
++    CLog::Log(LOGINFO,
++              "MUSIC_UTILS: the items of {} were gathered in {} ms, the interface going on "
++              "meanwhile",
++              CURL::GetRedacted(item->GetPath()), ms);
++  return true;
+ }
+ 
+ namespace
+diff --git a/xbmc/video/guilib/VideoGUIUtils.cpp b/xbmc/video/guilib/VideoGUIUtils.cpp
+index 68daef8..e0299d5 100644
+--- a/xbmc/video/guilib/VideoGUIUtils.cpp
++++ b/xbmc/video/guilib/VideoGUIUtils.cpp
+@@ -17,6 +17,7 @@
+ #include "ServiceBroker.h"
+ #include "Util.h"
+ #include "application/ApplicationComponents.h"
++#include "application/ApplicationPlay.h"
+ #include "application/ApplicationPlayer.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "filesystem/Directory.h"
+@@ -25,6 +26,7 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIMessage.h"
+ #include "guilib/GUIWindowManager.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "network/NetworkFileItemClassify.h"
+ #include "playlists/PlayList.h"
+@@ -46,6 +48,10 @@
+ #include "video/VideoUtils.h"
+ #include "view/GUIViewState.h"
+ 
++#include <atomic>
++#include <chrono>
++#include <memory>
++
+ namespace KODI
+ {
+ 
+@@ -508,10 +514,59 @@ bool GetItemsForPlayList(const std::shared_ptr<CFileItem>& item,
+                          CFileItemList& queuedItems,
+                          ContentUtils::PlayMode mode)
+ {
+-  CAsyncGetItemsForPlaylist getItems(item, queuedItems, mode);
+-  return CGUIDialogBusy::Wait(&getItems,
+-                              500, // 500ms before busy dialog appears
+-                              true); // can be cancelled
++  // Hades: for an item on a server, on the thread of the interface, the items are gathered with a
++  // copy of the item into a list of their own, as CGUIDialogBusy::WaitDetached() does: a cancel
++  // (Back) returns at once instead of waiting, with the busy dialog up and Back doing nothing,
++  // until the server answers or its client gives up. Otherwise, as Kodi does.
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread() ||
++      !CApplicationPlay::AsksAServer(item->GetPath()))
++  {
++    CAsyncGetItemsForPlaylist getItems(item, queuedItems, mode);
++    return CGUIDialogBusy::Wait(&getItems,
++                                500, // 500ms before busy dialog appears
++                                true); // can be cancelled
++  }
++
++  struct Gathered
++  {
++    explicit Gathered(const CFileItem& from) : item(std::make_shared<CFileItem>(from)) {}
++    const std::shared_ptr<CFileItem> item;
++    CFileItemList items;
++  };
++  const auto gathered = std::make_shared<Gathered>(*item);
++  gathered->items.Copy(queuedItems);
++  gathered->items.SetFastLookup(queuedItems.GetFastLookup());
++  const auto start = std::chrono::steady_clock::now();
++  const bool ended = CGUIDialogBusy::WaitDetached(
++      [gathered, mode](const std::atomic<bool>&)
++      {
++        CAsyncGetItemsForPlaylist getItems(gathered->item, gathered->items, mode);
++        getItems.Run();
++      },
++      500, // 500ms before busy dialog appears
++      true); // can be cancelled
++  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now() - start)
++                      .count();
++  if (!ended)
++  {
++    CLog::Log(LOGINFO,
++              "VIDEO::UTILS: the items of {} are not queued: the wait for its server was cancelled "
++              "after {} ms",
++              CURL::GetRedacted(item->GetPath()), ms);
++    return false;
++  }
++  // the work has ended and let go of them
++  queuedItems.Clear();
++  queuedItems.Copy(gathered->items, false);
++  queuedItems.SetFastLookup(gathered->items.GetFastLookup());
++  queuedItems.Append(gathered->items);
++  if (ms >= 500)
++    CLog::Log(LOGINFO,
++              "VIDEO::UTILS: the items of {} were gathered in {} ms, the interface going on "
++              "meanwhile",
++              CURL::GetRedacted(item->GetPath()), ms);
++  return true;
+ }
+ 
+ namespace
+-- 
+2.53.0
+

@@ -1,4 +1,4 @@
-From 2f13a488416d9ed84c26cae5bf4642476a5b0816 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 17:36:54 +0000
 Subject: [PATCH] [Hades][GBM] Colour range: Kodi's Auto, Full and Limited over
@@ -13,8 +13,10 @@ of the boolean. Hades already drives "Broadcast RGB" for the limited range
 never comes while a video plays, refusals counted and given up, "Full" in
 place of a refused "Limited 16:235", native Dolby Vision left alone).
 
-This takes Kodi's setting, its ids, labels and migration, and keeps the
-mechanics of Hades underneath instead of Kodi's own:
+Kodi's setting, its ids, labels and migration are in the base (cbe6334).
+Here CRgbRange, which asks for the range in place of Kodi's own requests
+(an earlier patch takes them out and says why), goes from the limited
+range alone to the three values:
 - CRgbRange works on a Choice (Auto, Full, Limited, the values of the
   setting) instead of a bool. Limited is the old setting on and Auto the
   old setting off, unchanged: only Kodi's own values are taken back to
@@ -27,20 +29,13 @@ mechanics of Hades underneath instead of Kodi's own:
   moment asks (AtHandBack()).
 - CRgbRange::Migrated(): the boolean on, with the colour range still at
   its default, becomes Limited; the boolean is turned off either way, so
-  that Auto chosen later is not undone at the next start. The GBM window
-  system shows the colour range and hides the boolean.
-- The DRM PRIME renderer that cannot convert a format to limited range
-  sets the colour range back to Auto as well, as in Kodi's commit.
+  that Auto chosen later is not undone at the next start. It is Kodi's
+  migration as a rule that the tests can ask, and takes the place of
+  MigrateLimitedRangeSetting() and GetColorRange().
 
-Kodi's own ApplyBroadcastRange(), RetryBroadcastRange() and the setting
-callback are not taken: Hades stages the property in FlipPage() with its
-own retry and mode-set rules, which they would duplicate. Nor are the
-per-frame range checks of Kodi's video renderers: in Hades who compresses
-changes only with a mode set that the kernel took, and a per-frame check
-would also follow native Dolby Vision's "Full" in the middle of a video.
-
-Strings: Kodi's ids 36922 to 36925 in English, with a help text that says
-what Hades does (Dolby Vision always full range, when a change applies);
+Strings: the help in English (36925) says what Hades does (Dolby Vision
+always full range, when a change applies), and the comments of Kodi's ids
+36922 to 36925 name the translations;
 Spanish (es_es, es_ar, es_mx) in Estuary 54922 to 54925, through
 GetHadesString() as the other settings of Hades. "Auto" is Kodi's 16316.
 
@@ -49,60 +44,59 @@ back, a Full that Kodi did not ask for left alone, Full chosen during a
 video, the end of Dolby Vision with Full chosen, Dolby Vision full range
 whatever the choice, and the migration.
 ---
- .../resources/strings.po                      |  26 +-
+ .../resources/strings.po                      |  11 +-
  .../resource.language.en_gb/strings.po        |  24 ++
  .../resource.language.es_ar/strings.po        |  24 ++
  .../resource.language.es_es/strings.po        |  24 ++
  .../resource.language.es_mx/strings.po        |  24 ++
- system/settings/linux.xml                     |  13 +
- .../HwDecRender/RendererDRMPRIMEGLES.cpp      |   8 +-
  .../dialogs/GUIDialogSettingsBase.cpp         |   3 +
  xbmc/windowing/gbm/RgbRange.h                 | 101 +++++--
- xbmc/windowing/gbm/WinSystemGbm.cpp           | 128 ++++++--
- xbmc/windowing/gbm/WinSystemGbm.h             |  14 +-
- xbmc/windowing/gbm/drm/DRMUtils.h             |   1 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 167 ++++++-----
+ xbmc/windowing/gbm/WinSystemGbm.h             |  25 +-
  xbmc/windowing/test/TestRgbRange.cpp          | 276 +++++++++++++-----
- 13 files changed, 537 insertions(+), 129 deletions(-)
+ 10 files changed, 498 insertions(+), 181 deletions(-)
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index ef8eb1d..3db4175 100644
+index 078e2c9566be7a6d9b2630aa4a6c53e47e1f46c4..3db417516c3ab60f22024448e844cf87b368d24a 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -23306,7 +23306,31 @@ msgctxt "#36921"
+@@ -23306,29 +23306,28 @@ msgctxt "#36921"
  msgid "songs"
  msgstr ""
  
--#empty strings from id 36922 to 36999
 +#. Hades: label of setting "videoscreen.colorrange" (Kodi's b4fd1ce); translated in Estuary (#54922)
-+#: system/settings/linux.xml
-+msgctxt "#36922"
-+msgid "Colour range"
-+msgstr ""
-+
-+#. Hades: value of setting "videoscreen.colorrange": full range (Kodi's b4fd1ce); translated in Estuary (#54923)
-+#: system/settings/linux.xml
-+msgctxt "#36923"
-+msgid "Full (0-255)"
-+msgstr ""
-+
-+#. Hades: value of setting "videoscreen.colorrange": limited range (Kodi's b4fd1ce); translated in Estuary (#54924)
-+#: system/settings/linux.xml
-+msgctxt "#36924"
-+msgid "Limited (16-235)"
-+msgstr ""
-+
-+#. Hades: help of setting "videoscreen.colorrange", for what Hades does with it (Kodi's b4fd1ce); translated in Estuary (#54925)
-+#: system/settings/linux.xml
-+msgctxt "#36925"
-+msgid "The range of the picture sent to the display. Auto (the default): as the graphics driver chooses; a range that Kodi asked for before is given back to it. Full (0-255): the whole range, and the display is told so where it can be told; for a PC monitor, or a TV set to its full range or PC mode. Limited (16-235): for a regular HDMI TV; the graphics driver makes it where it can, so that the picture is compressed only once, and Kodi makes it itself where the driver cannot. Native Dolby Vision always goes out in full range, whatever this says. Applies at once in the menus; while a video plays, when it ends."
-+msgstr ""
-+
-+#empty strings from id 36926 to 36999
+ #: system/settings/linux.xml
+-#: system/settings/freebsd.xml
+ msgctxt "#36922"
+ msgid "Colour range"
+ msgstr ""
  
- #: xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamNavigator.cpp
- msgctxt "#37000"
++#. Hades: value of setting "videoscreen.colorrange": full range (Kodi's b4fd1ce); translated in Estuary (#54923)
+ #: system/settings/linux.xml
+-#: system/settings/freebsd.xml
+ msgctxt "#36923"
+ msgid "Full (0-255)"
+ msgstr ""
+ 
++#. Hades: value of setting "videoscreen.colorrange": limited range (Kodi's b4fd1ce); translated in Estuary (#54924)
+ #: system/settings/linux.xml
+-#: system/settings/freebsd.xml
+ msgctxt "#36924"
+ msgid "Limited (16-235)"
+ msgstr ""
+ 
+-#. Help text for setting "Colour range" of label #36922
++#. Hades: help of setting "videoscreen.colorrange", for what Hades does with it (Kodi's b4fd1ce); translated in Estuary (#54925)
+ #: system/settings/linux.xml
+-#: system/settings/freebsd.xml
+ msgctxt "#36925"
+-msgid "Colour range of the video output. \"Auto\" hands the choice back to the graphics driver. \"Full\" and \"Limited\" tell the driver to output that range and signal it to the display, where the driver supports it. Without driver support, Kodi converts to limited range itself when Limited is selected. Choose the range your display expects: limited for a regular HDMI TV, full for a PC monitor or a display with a full range mode."
++msgid "The range of the picture sent to the display. Auto (the default): as the graphics driver chooses; a range that Kodi asked for before is given back to it. Full (0-255): the whole range, and the display is told so where it can be told; for a PC monitor, or a TV set to its full range or PC mode. Limited (16-235): for a regular HDMI TV; the graphics driver makes it where it can, so that the picture is compressed only once, and Kodi makes it itself where the driver cannot. Native Dolby Vision always goes out in full range, whatever this says. Applies at once in the menus; while a video plays, when it ends."
+ msgstr ""
+ 
+ #empty strings from id 36926 to 36999
 diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
-index 4e818b5..cd95062 100644
+index 4e818b5e0f58d85c01867b1a1fdb0b97991a639b..cd95062a052ca1e23c95e8ae029ac1fa08a243ec 100644
 --- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
 +++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
 @@ -5239,3 +5239,27 @@ msgstr ""
@@ -134,7 +128,7 @@ index 4e818b5..cd95062 100644
 +msgid "The range of the picture sent to the display. Auto (the default): as the graphics driver chooses; a range that Kodi asked for before is given back to it. Full (0-255): the whole range, and the display is told so where it can be told; for a PC monitor, or a TV set to its full range or PC mode. Limited (16-235): for a regular HDMI TV; the graphics driver makes it where it can, so that the picture is compressed only once, and Kodi makes it itself where the driver cannot. Native Dolby Vision always goes out in full range, whatever this says. Applies at once in the menus; while a video plays, when it ends."
 +msgstr ""
 diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
-index 77fc1b4..aa460f2 100644
+index 77fc1b42b81e962dec843ddc0316fc1dcfb601c0..aa460f28ba85101f073a535cb5617234a7353dfd 100644
 --- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
 +++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
 @@ -5045,3 +5045,27 @@ msgstr "Apagado: DV cambia de modo"
@@ -166,7 +160,7 @@ index 77fc1b4..aa460f2 100644
 +msgid "The range of the picture sent to the display. Auto (the default): as the graphics driver chooses; a range that Kodi asked for before is given back to it. Full (0-255): the whole range, and the display is told so where it can be told; for a PC monitor, or a TV set to its full range or PC mode. Limited (16-235): for a regular HDMI TV; the graphics driver makes it where it can, so that the picture is compressed only once, and Kodi makes it itself where the driver cannot. Native Dolby Vision always goes out in full range, whatever this says. Applies at once in the menus; while a video plays, when it ends."
 +msgstr "El rango de la imagen que se envía a la pantalla. Auto (por defecto): el que elige el controlador gráfico; un rango que Kodi pidió antes se le devuelve. Completo (0-255): el rango entero, y se le dice a la pantalla donde se le puede decir; para un monitor de PC, o una tele en su modo de rango completo o de PC. Limitado (16-235): para una tele HDMI normal; lo hace el controlador gráfico donde puede, para que la imagen se comprima una sola vez, y Kodi lo hace él mismo donde el controlador no puede. Dolby Vision nativo sale siempre en rango completo, diga lo que diga esto. Se aplica al momento en los menús; mientras se reproduce un video, cuando termina."
 diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
-index 7cf1e78..d209b1d 100644
+index 7cf1e78d6d1d7708787d01f1bc9617c0e089293e..d209b1d5d1bc60c387d18812bea40e9d8c62bc0d 100644
 --- a/addons/skin.estuary/language/resource.language.es_es/strings.po
 +++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
 @@ -5053,3 +5053,27 @@ msgstr "Apagado: DV cambia de modo"
@@ -198,7 +192,7 @@ index 7cf1e78..d209b1d 100644
 +msgid "The range of the picture sent to the display. Auto (the default): as the graphics driver chooses; a range that Kodi asked for before is given back to it. Full (0-255): the whole range, and the display is told so where it can be told; for a PC monitor, or a TV set to its full range or PC mode. Limited (16-235): for a regular HDMI TV; the graphics driver makes it where it can, so that the picture is compressed only once, and Kodi makes it itself where the driver cannot. Native Dolby Vision always goes out in full range, whatever this says. Applies at once in the menus; while a video plays, when it ends."
 +msgstr "El rango de la imagen que se envía a la pantalla. Auto (por defecto): el que elige el controlador gráfico; un rango que Kodi pidió antes se le devuelve. Completo (0-255): el rango entero, y se le dice a la pantalla donde se le puede decir; para un monitor de PC, o una tele en su modo de rango completo o de PC. Limitado (16-235): para una tele HDMI normal; lo hace el controlador gráfico donde puede, para que la imagen se comprima una sola vez, y Kodi lo hace él mismo donde el controlador no puede. Dolby Vision nativo sale siempre en rango completo, diga lo que diga esto. Se aplica al momento en los menús; mientras se reproduce un vídeo, cuando termina."
 diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
-index 3e748e2..aec1403 100644
+index 3e748e2d56798a0d30afda6b602675fb562599a1..aec140357136ed51d836262b20e6501ed95553de 100644
 --- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
 +++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
 @@ -5053,3 +5053,27 @@ msgstr "Apagado: DV cambia de modo"
@@ -229,52 +223,8 @@ index 3e748e2..aec1403 100644
 +msgctxt "#54925"
 +msgid "The range of the picture sent to the display. Auto (the default): as the graphics driver chooses; a range that Kodi asked for before is given back to it. Full (0-255): the whole range, and the display is told so where it can be told; for a PC monitor, or a TV set to its full range or PC mode. Limited (16-235): for a regular HDMI TV; the graphics driver makes it where it can, so that the picture is compressed only once, and Kodi makes it itself where the driver cannot. Native Dolby Vision always goes out in full range, whatever this says. Applies at once in the menus; while a video plays, when it ends."
 +msgstr "El rango de la imagen que se envía a la pantalla. Automático (por defecto): el que elige el controlador gráfico; un rango que Kodi pidió antes se le devuelve. Completo (0-255): el rango entero, y se le dice a la pantalla donde se le puede decir; para un monitor de PC, o una tele en su modo de rango completo o de PC. Limitado (16-235): para una tele HDMI normal; lo hace el controlador gráfico donde puede, para que la imagen se comprima una sola vez, y Kodi lo hace él mismo donde el controlador no puede. Dolby Vision nativo sale siempre en rango completo, diga lo que diga esto. Se aplica al momento en los menús; mientras se reproduce un video, cuando termina."
-diff --git a/system/settings/linux.xml b/system/settings/linux.xml
-index 9c7b440..8fed403 100644
---- a/system/settings/linux.xml
-+++ b/system/settings/linux.xml
-@@ -242,6 +242,19 @@
-           <default>false</default>
-           <control type="toggle" />
-         </setting>
-+        <setting id="videoscreen.colorrange" type="integer" label="36922" help="36925">
-+          <visible>false</visible>
-+          <level>3</level>
-+          <default>0</default>
-+          <constraints>
-+            <options>
-+              <option label="16316">0</option> <!-- Auto -->
-+              <option label="36923">1</option> <!-- Full -->
-+              <option label="36924">2</option> <!-- Limited -->
-+            </options>
-+          </constraints>
-+          <control type="list" format="string" />
-+        </setting>
-       </group>
-     </category>
-     <category id="input">
-diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
-index 2ae0be1..c73214c 100644
---- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
-+++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.cpp
-@@ -232,10 +232,12 @@ bool CRendererDRMPRIMEGLES::Configure(const VideoPicture& picture,
-   {
-     CLog::Log(LOGERROR,
-               "RendererDRMPRIMEGLES::Configure: fourcc {:#x} cannot be converted to limited "
--              "range; switching videoscreen.limitedrange off so the GUI matches the video",
-+              "range; switching the limited colour range off so the GUI matches the video",
-               sourceFourcc);
--    CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
--        CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, false);
-+    const auto rangeSettings = CServiceBroker::GetSettingsComponent()->GetSettings();
-+    rangeSettings->SetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, false);
-+    if (rangeSettings->GetSetting("videoscreen.colorrange"))
-+      rangeSettings->SetInt("videoscreen.colorrange", 0);
-   }
- 
-   winSystem->SetColorimetry(&picture);
 diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
-index 6d6f09c..7442c15 100644
+index 6d6f09c07d15bd23aaf3cdf4b8ff30348501d027..7442c15d17d184abb039499af8931a40c5bd82d2 100644
 --- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
 +++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
 @@ -568,6 +568,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
@@ -288,7 +238,7 @@ index 6d6f09c..7442c15 100644
    if (labelId == 59760 || labelId == 59761)
      return CGUIUtils::GetHadesString(labelId, 52360 + (labelId - 59760));
 diff --git a/xbmc/windowing/gbm/RgbRange.h b/xbmc/windowing/gbm/RgbRange.h
-index c3449be..4e1c71f 100644
+index c3449bebf44c59ec167df7570afeb0ada6e72b0b..4e1c71ffd92d56d5ede895584113f9fe817286fc 100644
 --- a/xbmc/windowing/gbm/RgbRange.h
 +++ b/xbmc/windowing/gbm/RgbRange.h
 @@ -19,8 +19,9 @@ namespace GBM
@@ -497,10 +447,22 @@ index c3449be..4e1c71f 100644
    static void Count(Outcome outcome,
                      std::optional<uint64_t> staged,
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index da035f1..c94aaf6 100644
+index d1a7219186ac28d917a98000494e5c446b7a971d..c94aaf651756b3ff02e40014f50915323dbfabef 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -380,6 +380,9 @@ bool CWinSystemGbm::InitWindowSystem()
+@@ -376,18 +376,13 @@ bool CWinSystemGbm::InitWindowSystem()
+   if (!settings)
+     return false;
+ 
+-  MigrateLimitedRangeSetting();
+-  if (auto rangeSetting = settings->GetSetting(SETTING_VIDEOSCREEN_COLORRANGE))
+-  {
+-    rangeSetting->SetVisible(true);
+-    if (auto legacySetting = settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE))
+-      legacySetting->SetVisible(false);
+-  }
+-
+   auto setting = settings->GetSetting(SETTING_VIDEOSCREEN_LIMITGUISIZE);
    if (setting)
      setting->SetVisible(true);
  
@@ -510,7 +472,45 @@ index da035f1..c94aaf6 100644
    SetHDR(nullptr);
  
    // From here on, a display that is connected later is followed. (Whether the display in use
-@@ -3538,15 +3541,64 @@ bool CWinSystemGbm::UseLimitedColor()
+@@ -538,37 +533,6 @@ void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& sett
+   CServiceBroker::GetAppMessenger()->PostMsg(TMSG_CALLBACK, -1, -1, &m_limitGuiSizeCallback);
+ }
+ 
+-ColorRange CWinSystemGbm::GetColorRange() const
+-{
+-  const int value =
+-      CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(SETTING_VIDEOSCREEN_COLORRANGE);
+-  if (value < static_cast<int>(ColorRange::AUTO) || value > static_cast<int>(ColorRange::LIMITED))
+-    return ColorRange::AUTO;
+-
+-  return static_cast<ColorRange>(value);
+-}
+-
+-void CWinSystemGbm::MigrateLimitedRangeSetting()
+-{
+-  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-
+-  if (!settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE))
+-    return;
+-
+-  const auto rangeSetting = settings->GetSetting(SETTING_VIDEOSCREEN_COLORRANGE);
+-  if (!rangeSetting)
+-    return;
+-
+-  // cleared either way, or choosing Auto later would be undone by the next start
+-  if (rangeSetting->IsDefault())
+-  {
+-    CLog::LogF(LOGINFO, "migrating \"use limited colour range\" to the colour range setting");
+-    settings->SetInt(SETTING_VIDEOSCREEN_COLORRANGE, static_cast<int>(ColorRange::LIMITED));
+-  }
+-
+-  settings->SetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, false);
+-}
+-
+ void CWinSystemGbm::ApplyLimitGuiSize(void* userptr)
+ {
+   auto* winSystem = static_cast<CWinSystemGbm*>(userptr);
+@@ -3577,15 +3541,64 @@ bool CWinSystemGbm::UseLimitedColor()
    // has (CRgbRange::Settled()): while a change of the setting waits for a mode set (a video
    // plays), who compresses stays as it was
    const int applied = m_rgbRangeApplied;
@@ -524,7 +524,7 @@ index da035f1..c94aaf6 100644
  {
    const auto component = CServiceBroker::GetSettingsComponent();
    const auto settings = component ? component->GetSettings() : nullptr;
--  return settings && settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE);
+-  return settings && GetColorRange() == ColorRange::LIMITED;
 +  if (!settings)
 +    return CRgbRange::Choice::AUTO;
 +  if (settings->GetSetting(SETTING_VIDEOSCREEN_COLORRANGE))
@@ -578,7 +578,7 @@ index da035f1..c94aaf6 100644
  }
  
  bool CWinSystemGbm::Hide()
-@@ -5506,8 +5558,8 @@ void CWinSystemGbm::StageRgbRange()
+@@ -5545,8 +5558,8 @@ void CWinSystemGbm::StageRgbRange()
    CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
    if (!connector)
      return;
@@ -589,7 +589,7 @@ index da035f1..c94aaf6 100644
    if (m_rgbRangeSetting != setting)
    {
      m_rgbRangeSetting = setting;
-@@ -5516,7 +5568,7 @@ void CWinSystemGbm::StageRgbRange()
+@@ -5555,7 +5568,7 @@ void CWinSystemGbm::StageRgbRange()
    const CRgbRange::Connector range = RgbRangeOf(connector);
    // (who compresses follows the setting once the kernel has what it asks for: UseLimitedColor())
    if (CRgbRange::Settled(setting, range, m_rgbRange))
@@ -598,7 +598,7 @@ index da035f1..c94aaf6 100644
    const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
    const CRgbRange::Step step =
        CRgbRange::Stage(setting, range, m_rgbRange, NativeDVOutputInUse(),
-@@ -5530,10 +5582,10 @@ void CWinSystemGbm::StageRgbRange()
+@@ -5569,10 +5582,10 @@ void CWinSystemGbm::StageRgbRange()
    drm->AllowModeset();
    const auto name = connector->GetPropertyEnumName(CRgbRange::PROPERTY, *step.value);
    CLog::Log(LOGINFO,
@@ -613,7 +613,7 @@ index da035f1..c94aaf6 100644
                  ? " and the driver refused \"Limited 16:235\": Kodi compresses its picture itself"
                  : "");
  }
-@@ -5552,10 +5604,10 @@ void CWinSystemGbm::HandBackIntents(COutputHandover& state)
+@@ -5591,10 +5604,10 @@ void CWinSystemGbm::HandBackIntents(COutputHandover& state)
      {
        CRgbRange::Connector range = RgbRangeOf(connector);
        range.kernel = found;
@@ -626,7 +626,7 @@ index da035f1..c94aaf6 100644
          if (range.full && *value == *range.full)
            m_rgbRange.ownFull = true;
        }
-@@ -5608,19 +5660,26 @@ void CWinSystemGbm::RgbRangeCommitted()
+@@ -5647,19 +5660,26 @@ void CWinSystemGbm::RgbRangeCommitted()
          value ? connector->GetPropertyEnumName(CRgbRange::PROPERTY, *value) : std::nullopt;
      return text ? "\"" + *text + "\"" : std::string("nothing readable");
    };
@@ -656,7 +656,7 @@ index da035f1..c94aaf6 100644
        CLog::Log(LOGWARNING,
                  "RGB range: the driver refused Broadcast RGB {} on {} ({} commits): Kodi "
                  "compresses its picture to 16-235 itself, and asks for \"{}\" in its place with "
-@@ -5637,21 +5696,23 @@ void CWinSystemGbm::RgbRangeCommitted()
+@@ -5676,21 +5696,23 @@ void CWinSystemGbm::RgbRangeCommitted()
                  "asked again with the next mode set",
                  name(staged), connector->GetName());
    }
@@ -684,7 +684,7 @@ index da035f1..c94aaf6 100644
        m_rgbRange.GivenUp(), m_rgbRange.FullGivenUp(), kodiCompresses);
    if (told == m_rgbRangeTold)
      return;
-@@ -5660,11 +5721,11 @@ void CWinSystemGbm::RgbRangeCommitted()
+@@ -5699,11 +5721,11 @@ void CWinSystemGbm::RgbRangeCommitted()
                               ? mode->clock * 1000.0 / (mode->htotal * mode->vtotal)
                               : 0;
    const std::string where =
@@ -698,7 +698,7 @@ index da035f1..c94aaf6 100644
    const bool automatic = range.automatic && range.kernel && *range.kernel == *range.automatic;
    const char* const automaticRule =
        automatic ? " (at \"Automatic\": Intel's limited range on every TV mode, AMD's on the TV modes "
-@@ -5682,7 +5743,7 @@ void CWinSystemGbm::RgbRangeCommitted()
+@@ -5721,7 +5743,7 @@ void CWinSystemGbm::RgbRangeCommitted()
                                        : "as the driver refused to take it back to \"Automatic\"";
    if (!range.kernel || !range.limited || !range.automatic)
    {
@@ -707,7 +707,7 @@ index da035f1..c94aaf6 100644
        CLog::Log(LOGINFO,
                  "{}; the driver has no Broadcast RGB on this connector: Kodi compresses its "
                  "picture to 16-235 itself{}",
-@@ -5698,27 +5759,40 @@ void CWinSystemGbm::RgbRangeCommitted()
+@@ -5737,27 +5759,40 @@ void CWinSystemGbm::RgbRangeCommitted()
                  where,
                  nvidia && !qs ? " (nvidia-drm: full range, which a display that cannot select "
                                  "the range takes as limited at its TV modes: with crushed "
@@ -754,10 +754,24 @@ index da035f1..c94aaf6 100644
          LOGINFO, "{}; Broadcast RGB is {}: Kodi compresses its picture to 16-235 itself{}{}", where,
          name(range.kernel),
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index 12f6d6a..aafdc46b 100644
+index 160381e6d47eb00de1671f5e84838f9189266fae..aafdc46bdbfc2151e7c68aa4cd8d2008af9d7705 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
-@@ -683,17 +683,21 @@ protected:
+@@ -69,13 +69,6 @@ class COutputHandover;
+ class CDRMAtomic;
+ class CDRMDisplayWatch;
+ 
+-enum class ColorRange
+-{
+-  AUTO = 0, //!< leave it to the graphics driver
+-  FULL = 1, //!< output full range (0-255)
+-  LIMITED = 2, //!< output limited range (16-235)
+-};
+-
+ class CWinSystemGbm : public CWinSystemBase, public ISettingCallback
+ {
+ public:
+@@ -690,17 +683,21 @@ protected:
    std::optional<uint64_t> m_rgbRangeStaged;
    //! what came of Kodi's requests of the range on this output (refusals, Kodi's own "Full")
    CRgbRange::Requests m_rgbRange;
@@ -784,20 +798,19 @@ index 12f6d6a..aafdc46b 100644
    //! \brief Hades: native Dolby Vision output has the output. Its transport is no picture
    //! that the display could take as two eyes: no 3D output is chosen meanwhile.
    virtual bool NativeDVOutputInUse() const { return false; }
-diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
-index 5c1e114..ad6f949 100644
---- a/xbmc/windowing/gbm/drm/DRMUtils.h
-+++ b/xbmc/windowing/gbm/drm/DRMUtils.h
-@@ -38,6 +38,7 @@ namespace GBM
- {
+@@ -1193,10 +1190,6 @@ private:
  
- constexpr const char* SETTING_VIDEOSCREEN_LIMITGUISIZE = "videoscreen.limitguisize";
-+constexpr const char* SETTING_VIDEOSCREEN_COLORRANGE = "videoscreen.colorrange";
+   KODI::MESSAGING::ThreadMessageCallback m_limitGuiSizeCallback{ApplyLimitGuiSize, this};
  
- // https://github.com/torvalds/linux/blob/7d0a66e4bb9081d75c82ec4957c50034cb0ea449/drivers/
- // gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_crtc.c#L683-L692
+-  ColorRange GetColorRange() const;
+-
+-  void MigrateLimitedRangeSetting();
+-
+   CDRMPropertyBlob m_hdrBlob;
+   //! The values queued last for the Colorspace and HDR_OUTPUT_METADATA of the connector, if any
+   std::optional<uint64_t> m_queuedColorspace;
 diff --git a/xbmc/windowing/test/TestRgbRange.cpp b/xbmc/windowing/test/TestRgbRange.cpp
-index ea9444a..de3d1a6 100644
+index ea9444a58a8558b96124629bd5b3706b1e77b170..de3d1a687a8e1d8d3d7ba9605562329e88b8afd9 100644
 --- a/xbmc/windowing/test/TestRgbRange.cpp
 +++ b/xbmc/windowing/test/TestRgbRange.cpp
 @@ -16,6 +16,7 @@
@@ -1264,6 +1277,3 @@ index ea9444a..de3d1a6 100644
 +  EXPECT_EQ(CRgbRange::ChoiceOf(2), LIM);
 +  EXPECT_EQ(CRgbRange::ChoiceOf(3), AUT);
  }
--- 
-2.53.0
-

@@ -936,7 +936,7 @@ static void Way(const struct way* w, int all)
       snprintf(name, sizeof name, "%s-%s", w->name, files[i]->key);
       Write(g_out, name, got, W, H);
       printf("pair %s %s %s-off %s %d %d %d %s\n", w->name, files[i]->key, w->name, name, W, H, w->limited,
-             w->kind == BASIC && !w->fbo ? "mediump" : "highp");
+             "highp");
       // the place of the LUT in the shader: after the clamp of the output (where there is one) and before the dither
       const char* call = src ? strstr(src, "rgb.rgb = KodiLut3d(rgb.rgb);") : NULL;
       const char* dither = src ? strstr(src, "#if defined(XBMC_DITHER)\n  if (m_ditherEnabled") : NULL;

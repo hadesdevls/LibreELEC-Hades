@@ -1,0 +1,232 @@
+From fa7de3a5aec6790c17ecbdf59291ac3a355de773 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:10:36 +0000
+Subject: [PATCH] [network] A name lookup does not wait for an IPv6 answer that
+ never comes
+
+CDNSNameCache::Lookup() asks getaddrinfo() for both families (AF_UNSPEC),
+which sends the IPv4 (A) and IPv6 (AAAA) queries together and returns when
+both are answered. A resolver that never answers AAAA queries (some routers
+and providers do) leaves it waiting for its timeout once per attempt: glibc
+sends the two queries three times, 15 s with one nameserver, and only then
+returns the IPv4 address that came at once.
+
+Kodi looks a name up so before a stream from the internet plays: the scan
+for subtitles beside it asks whether its host is on the LAN
+(CUtil::ScanForExternalSubtitles(), URIUtils::IsOnLAN()), on the player's
+thread between opening the input and the demuxer. With such a resolver
+every new host held the start of the video for those 15 s, after libcurl
+itself had already connected over IPv4. The CDDB lookup of an audio CD
+waited in the same way.
+
+KODI::NETWORK::GetAddrInfo() runs the lookup of both families on a thread
+of its own and the IPv4 lookup beside it, as libcurl does and RFC 8305
+(Happy Eyeballs version 2, section 3) describes: once the IPv4 one is
+answered, the lookup of both families has 50 ms more (the resolution
+delay), and whenever it answers by then its answer is used as before, both
+families in the order of RFC 6724. Otherwise the IPv4 answer is used, and
+the log says that the resolver may not answer IPv6 queries. A name without
+an IPv4 address waits for both, as before. IPv4 is not forced: the IPv6
+answer is used whenever it comes in time.
+
+The lookup of both families may outlive its caller: it only holds its own
+shared state.
+---
+ xbmc/network/DNSNameCache.cpp | 116 +++++++++++++++++++++++++++++++++-
+ xbmc/network/DNSNameCache.h   |  19 +++++-
+ xbmc/network/cddb.cpp         |   2 +-
+ 3 files changed, 134 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/network/DNSNameCache.cpp b/xbmc/network/DNSNameCache.cpp
+index d4b9787..dd4afbd 100644
+--- a/xbmc/network/DNSNameCache.cpp
++++ b/xbmc/network/DNSNameCache.cpp
+@@ -11,10 +11,16 @@
+ #include "network/Network.h"
+ #include "utils/log.h"
+ 
++#include <chrono>
++#include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
++#include <memory>
+ #include <mutex>
++#include <optional>
+ #include <string>
++#include <system_error>
++#include <thread>
+ #include <tuple>
+ #include <utility>
+ 
+@@ -73,8 +79,116 @@ bool IsUnusableForRemoteHost(const addrinfo* info)
+       return true;
+   }
+ }
++
++/*!
++ * \brief How long the lookup of both families is waited for once the IPv4 one is answered: the
++ * resolution delay of RFC 8305 (Happy Eyeballs version 2), section 3
++ */
++constexpr std::chrono::milliseconds RESOLUTION_DELAY{50};
++
++struct AddrInfoDeleter
++{
++  void operator()(addrinfo* info) const { freeaddrinfo(info); }
++};
++using AddrInfoPtr = std::unique_ptr<addrinfo, AddrInfoDeleter>;
++
++struct Query
++{
++  std::string node;
++  std::optional<std::string> service;
++  int flags;
++  int socktype;
++  int protocol;
++};
++
++int Resolve(const Query& query, int family, AddrInfoPtr& result)
++{
++  addrinfo hints{};
++  hints.ai_flags = query.flags;
++  hints.ai_family = family;
++  hints.ai_socktype = query.socktype;
++  hints.ai_protocol = query.protocol;
++
++  addrinfo* res = nullptr;
++  const int error = getaddrinfo(query.node.c_str(),
++                                query.service ? query.service->c_str() : nullptr, &hints, &res);
++  result.reset(error == 0 ? res : nullptr);
++  return error;
++}
++
++/*!
++ * \brief The lookup of both families, on a thread of its own that may outlive its caller
++ */
++struct BothFamiliesLookup
++{
++  std::mutex mutex;
++  std::condition_variable answered;
++  bool finished{false};
++  int error{EAI_FAIL};
++  AddrInfoPtr addresses;
++};
+ } // unnamed namespace
+ 
++int KODI::NETWORK::GetAddrInfo(const char* node,
++                               const char* service,
++                               const addrinfo* hints,
++                               addrinfo** res)
++{
++  if (!node || !hints || hints->ai_family != AF_UNSPEC)
++    return getaddrinfo(node, service, hints, res);
++
++  const Query query{node, service ? std::optional<std::string>(service) : std::nullopt,
++                    hints->ai_flags, hints->ai_socktype, hints->ai_protocol};
++  const auto both = std::make_shared<BothFamiliesLookup>();
++  try
++  {
++    std::thread(
++        [both, query]
++        {
++          AddrInfoPtr addresses;
++          const int error = Resolve(query, AF_UNSPEC, addresses);
++          std::unique_lock lock(both->mutex);
++          both->error = error;
++          both->addresses = std::move(addresses);
++          both->finished = true;
++          both->answered.notify_all();
++        })
++        .detach();
++  }
++  catch (const std::system_error& error)
++  {
++    CLog::Log(LOGWARNING, "DNS: no thread for the lookup of '{}' ({}): looked up as before", node,
++              error.what());
++    return getaddrinfo(node, service, hints, res);
++  }
++
++  AddrInfoPtr ipv4;
++  Resolve(query, AF_INET, ipv4);
++
++  std::unique_lock lock(both->mutex);
++  if (ipv4)
++    both->answered.wait_for(lock, RESOLUTION_DELAY, [&both] { return both->finished; });
++  else
++    both->answered.wait(lock, [&both] { return both->finished; });
++
++  if (both->finished && both->error == 0)
++  {
++    *res = both->addresses.release();
++    return 0;
++  }
++  if (ipv4)
++  {
++    if (!both->finished)
++      CLog::Log(LOGINFO,
++                "DNS: '{}' has its IPv4 address, and no answer for IPv6 {} ms after it: the "
++                "resolver may not answer IPv6 queries (AAAA). The IPv4 address is used",
++                node, RESOLUTION_DELAY.count());
++    *res = ipv4.release();
++    return 0;
++  }
++  return both->error;
++}
++
+ std::string KODI::NETWORK::SelectDNSAddress(const addrinfo* results)
+ {
+   // take the first address that can reach a remote host, but keep an unreachable one as a
+@@ -128,7 +242,7 @@ bool CDNSNameCache::Lookup(const std::string& strHostName, std::string& strIpAdd
+   hints.ai_socktype = SOCK_STREAM;
+   hints.ai_flags |= AI_CANONNAME;
+ 
+-  if (getaddrinfo(strHostName.c_str(), nullptr, &hints, &res) == 0)
++  if (KODI::NETWORK::GetAddrInfo(strHostName.c_str(), nullptr, &hints, &res) == 0)
+   {
+     strIpAddress = KODI::NETWORK::SelectDNSAddress(res);
+     freeaddrinfo(res);
+diff --git a/xbmc/network/DNSNameCache.h b/xbmc/network/DNSNameCache.h
+index 1762e3b..6da4aad 100644
+--- a/xbmc/network/DNSNameCache.h
++++ b/xbmc/network/DNSNameCache.h
+@@ -20,7 +20,24 @@ struct addrinfo;
+ namespace KODI::NETWORK
+ {
+ std::string SelectDNSAddress(const addrinfo* results);
+-}
++
++/*!
++ * \brief getaddrinfo(), without waiting for a resolver that never answers one of the two families
++ *
++ * A lookup of both families (AF_UNSPEC) sends the queries for IPv4 (A) and IPv6 (AAAA) together
++ * and returns when both are answered. A resolver that never answers AAAA queries (some routers
++ * do) leaves it waiting for its timeout once per attempt: glibc sends the two queries three times,
++ * 15 s with one nameserver, and then returns the IPv4 address that came at once. For such a
++ * lookup the IPv4 one runs beside it, as libcurl and RFC 8305 do: once it is answered, the lookup
++ * of both families has 50 ms more (the resolution delay of RFC 8305), and whenever it answers by
++ * then its answer is returned, as getaddrinfo() returns it (both families in the order of RFC
++ * 6724). Otherwise the IPv4 answer is returned. A name without an IPv4 address waits for both,
++ * as before. Any other lookup is getaddrinfo() itself.
++ *
++ * \return 0 and the addresses in \p res (freed with freeaddrinfo()), or the error of getaddrinfo()
++ */
++int GetAddrInfo(const char* node, const char* service, const addrinfo* hints, addrinfo** res);
++} // namespace KODI::NETWORK
+ 
+ class CDNSNameCache final
+ {
+diff --git a/xbmc/network/cddb.cpp b/xbmc/network/cddb.cpp
+index 6914c4d..3d6ae3a 100644
+--- a/xbmc/network/cddb.cpp
++++ b/xbmc/network/cddb.cpp
+@@ -64,7 +64,7 @@ bool Xcddb::openSocket()
+   hints.ai_protocol = IPPROTO_TCP;
+   snprintf(service, sizeof(service), "%d", CDDB_PORT);
+ 
+-  res = getaddrinfo(m_cddb_ip_address.c_str(), service, &hints, &result);
++  res = KODI::NETWORK::GetAddrInfo(m_cddb_ip_address.c_str(), service, &hints, &result);
+   if(res)
+   {
+     std::string err;
+-- 
+2.53.0
+

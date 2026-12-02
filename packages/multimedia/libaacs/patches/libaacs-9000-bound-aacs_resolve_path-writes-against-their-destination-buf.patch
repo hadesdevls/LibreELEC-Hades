@@ -1,0 +1,51 @@
+From 6bbd2143603b785a9382aa8b20d7f328f7c1400e Mon Sep 17 00:00:00 2001
+From: Deus Rex research team <research@deusrex.ai>
+Date: Mon, 16 Nov 2026 01:29:55 +0200
+Subject: [PATCH] bound aacs_resolve_path() writes against their destination
+ buffers.
+
+Two length checks in aacs_resolve_path() (src/file/path.c) test the wrong
+buffer, allowing a stack overflow of link[] (strcat splice, path.c:132) and
+resolved_path[] (component copy, path.c:97) when the resolved path walks an
+attacker-controlled symlink. Bound both writes against their destinations.
+
+Origin: Deus Rex (LLM-based screen lead, verified by hand).
+Reported-by: Deus Rex research team <research@deusrex.ai>
+
+Upstream: https://code.videolan.org/videolan/libaacs/-/commit/6bbd2143603b785a9382aa8b20d7f328f7c1400e
+(cherry picked from commit 6bbd2143603b785a9382aa8b20d7f328f7c1400e)
+---
+ src/file/path.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/file/path.c b/src/file/path.c
+index 1d7b1181415e..ffd67e2f93de 100644
+--- a/src/file/path.c
++++ b/src/file/path.c
+@@ -42,6 +42,7 @@ char *aacs_resolve_path(const char *path)
+     char link[AACS_PATH_MAX];
+     char *new_path = resolved_path;
+     char *path_end = tmp_path + AACS_PATH_MAX - 1;
++    char *new_path_end = resolved_path + AACS_PATH_MAX - 2;
+     int readlinks = 0;
+     int n;
+ 
+@@ -91,7 +92,7 @@ char *aacs_resolve_path(const char *path)
+ 
+         /* copy next component */
+         while (*path && *path != '/') {
+-            if (path >= path_end) {
++            if (path >= path_end || new_path >= new_path_end) {
+                 return NULL;
+             }
+             *new_path++ = *path++;
+@@ -124,7 +125,8 @@ char *aacs_resolve_path(const char *path)
+                 while (*(--new_path) != '/');
+             }
+ 
+-            if (path + n >= path_end) {
++            /* link[] receives the link target plus what is left of the path */
++            if ((size_t)n + strlen(path) >= AACS_PATH_MAX - 1) {
+                 return NULL;
+             }
+ 

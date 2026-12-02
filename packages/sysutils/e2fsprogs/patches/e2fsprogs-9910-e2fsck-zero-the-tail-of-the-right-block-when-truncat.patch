@@ -1,0 +1,137 @@
+From c449f91f3b7a261a47db83792118725f613875a2 Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Tue, 1 Dec 2026 11:07:44 -0500
+Subject: [PATCH] e2fsck: zero the tail of the right block when truncating an
+ orphan inode
+
+release_inode_blocks() computes pb.truncate_block by rounding
+EXT2_I_SIZE(inode) up to the next block boundary. The partial-block
+zeroing in release_inode_block() checked blockcnt == pb->truncate_block,
+which zeroed the first block past EOF right before unmapping and
+freeing it, while returning early at blockcnt < pb->truncate_block
+without zeroing the tail past i_size in the actual last kept block
+(pb.truncate_block - 1).
+
+Remove the off-by-one zeroing branch from release_inode_block() (along
+with pb.truncate_offset) and instead zero the tail of logical block
+pb.truncate_block - 1 in release_inode_blocks() after truncation
+completes, mapping it via ext2fs_bmap2(). This handles both
+extent-mapped and indirect-mapped orphans uniformly and runs only after
+block validation has succeeded. Skip unmapped blocks, unwritten extents
+(BMAP_RET_UNINIT), and encrypted inodes (EXT4_ENCRYPT_FL), since e2fsck
+cannot decrypt and zeroing ciphertext would corrupt plaintext below
+i_size.
+
+Add regression test f_orphan_truncate_tail covering extent-mapped,
+indirect-mapped, hole, unwritten-extent, and encrypted orphan inodes.
+
+Signed-off-by: Theodore Ts'o <tytso@mit.edu>
+
+(cherry picked from commit c449f91f3b7a261a47db83792118725f613875a2
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/super.c | 60 ++++++++++++++++++++++++++++++++++----------------
+ 1 file changed, 41 insertions(+), 19 deletions(-)
+
+diff --git a/e2fsck/super.c b/e2fsck/super.c
+index 9831869..275b14f 100644
+--- a/e2fsck/super.c
++++ b/e2fsck/super.c
+@@ -70,7 +70,6 @@ struct process_block_struct {
+ 	char 		*buf;
+ 	struct problem_context *pctx;
+ 	int		truncating;
+-	int		truncate_offset;
+ 	e2_blkcnt_t	truncate_block;
+ 	int		truncated_blocks;
+ 	int		abort;
+@@ -150,22 +149,6 @@ static int release_inode_block(ext2_filsys fs,
+ 			pb->last_cluster = cluster;
+ 			return 0;
+ 		}
+-		/*
+-		 * If part of the last block needs truncating, we do
+-		 * it here.
+-		 */
+-		if ((blockcnt == pb->truncate_block) && pb->truncate_offset) {
+-			pb->errcode = io_channel_read_blk64(fs->io, blk, 1,
+-							pb->buf);
+-			if (pb->errcode)
+-				goto return_abort;
+-			memset(pb->buf + pb->truncate_offset, 0,
+-			       fs->blocksize - pb->truncate_offset);
+-			pb->errcode = io_channel_write_blk64(fs->io, blk, 1,
+-							 pb->buf);
+-			if (pb->errcode)
+-				goto return_abort;
+-		}
+ 		*block_nr = 0;
+ 		retval |= BLOCK_CHANGED;
+ 	}
+@@ -232,6 +215,7 @@ static int release_inode_blocks(e2fsck_t ctx, ext2_ino_t ino,
+ 	ext2_filsys			fs = ctx->fs;
+ 	blk64_t				blk;
+ 	errcode_t			retval;
++	unsigned int			truncate_offset = 0;
+ 	__u32				count;
+ 
+ 	if (!ext2fs_inode_has_valid_blocks2(fs, EXT2_INODE(inode)))
+@@ -249,11 +233,10 @@ static int release_inode_blocks(e2fsck_t ctx, ext2_ino_t ino,
+ 		pb.truncate_block = (e2_blkcnt_t)
+ 			((EXT2_I_SIZE(inode) + fs->blocksize - 1) /
+ 			 fs->blocksize);
+-		pb.truncate_offset = inode->i_size % fs->blocksize;
++		truncate_offset = inode->i_size % fs->blocksize;
+ 	} else {
+ 		pb.truncating = 0;
+ 		pb.truncate_block = 0;
+-		pb.truncate_offset = 0;
+ 	}
+ 	pb.truncated_blocks = 0;
+ 	if (pb.truncating && (inode->i_flags & EXT4_EXTENTS_FL)) {
+@@ -309,6 +292,45 @@ static int release_inode_blocks(e2fsck_t ctx, ext2_ino_t ino,
+ 	if (pb.truncated_blocks)
+ 		ext2fs_iblk_sub_blocks(fs, EXT2_INODE(inode),
+ 				       pb.truncated_blocks);
++
++	/*
++	 * Zero the tail past i_size in the last kept block.  Skip
++	 * unmapped, unwritten, and encrypted blocks (e2fsck cannot
++	 * decrypt, and zeroing ciphertext would corrupt plaintext
++	 * below i_size).
++	 */
++	if (pb.truncating && truncate_offset &&
++	    !(inode->i_flags & EXT4_ENCRYPT_FL)) {
++		int ret_flags = 0;
++
++		retval = ext2fs_bmap2(fs, ino, EXT2_INODE(inode), block_buf,
++				      0, (blk64_t) (pb.truncate_block - 1),
++				      &ret_flags, &blk);
++		if (retval) {
++			com_err("release_inode_blocks", retval,
++				_("while calling ext2fs_bmap2 for inode %u"),
++				ino);
++			return 1;
++		}
++		if (blk && !(ret_flags & BMAP_RET_UNINIT)) {
++			retval = io_channel_read_blk64(fs->io, blk, 1, pb.buf);
++			if (retval) {
++				com_err("release_inode_blocks", retval,
++					_("while reading block %llu of inode %u"),
++					(unsigned long long) blk, ino);
++				return 1;
++			}
++			memset(pb.buf + truncate_offset, 0,
++			       fs->blocksize - truncate_offset);
++			retval = io_channel_write_blk64(fs->io, blk, 1, pb.buf);
++			if (retval) {
++				com_err("release_inode_blocks", retval,
++					_("while writing block %llu of inode %u"),
++					(unsigned long long) blk, ino);
++				return 1;
++			}
++		}
++	}
+ release_acl:
+ 	if (inode->i_links_count)
+ 		return 0;

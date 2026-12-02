@@ -1,0 +1,42 @@
+From 872fdf8630330d125a052359cde45d242d209b36 Mon Sep 17 00:00:00 2001
+From: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+Date: Sat, 21 Nov 2026 17:26:10 -0800
+Subject: [PATCH] avcodec/dvdec: honor progressive 1080-line DV field order
+
+Use the coded profile height for field flags at reduced resolution
+and honor progressive field order supplied by the container.
+
+Co-authored-by: Michael Niedermayer <michael@niedermayer.cc>
+Signed-off-by: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 872fdf8630330d125a052359cde45d242d209b36)
+
+---
+ libavcodec/dvdec.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/libavcodec/dvdec.c b/libavcodec/dvdec.c
+index 4799ec96dc3139acc8cb55159c653ddd3533dd95..7de56236aebf4e0f2097676176536e8926b36a3b 100644
+--- a/libavcodec/dvdec.c
++++ b/libavcodec/dvdec.c
+@@ -666,12 +666,16 @@ static int dvvideo_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+ 
+     /* Determine the codec's field order from the packet */
+     if ( *vsc_pack == DV_VIDEO_CONTROL ) {
+-        if (avctx->height == 720) {
++        if (sys->height == 720) {
+             frame->flags &= ~AV_FRAME_FLAG_INTERLACED;
+             frame->flags &= ~AV_FRAME_FLAG_TOP_FIELD_FIRST;
+-        } else if (avctx->height == 1080) {
+-            frame->flags |= AV_FRAME_FLAG_INTERLACED;
+-            frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST * ((vsc_pack[3] & 0x40) == 0x40);
++        } else if (sys->height == 1080) {
++            /* SMPTE 370M has no interlace flag, progressive frames are
++             * coded as two fields and only signaled by the container */
++            if (avctx->field_order != AV_FIELD_PROGRESSIVE) {
++                frame->flags |= AV_FRAME_FLAG_INTERLACED;
++                frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST * ((vsc_pack[3] & 0x40) == 0x40);
++            }
+         } else {
+             frame->flags |= AV_FRAME_FLAG_INTERLACED * ((vsc_pack[3] & 0x10) == 0x10);
+             frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST * !(vsc_pack[3] & 0x40);

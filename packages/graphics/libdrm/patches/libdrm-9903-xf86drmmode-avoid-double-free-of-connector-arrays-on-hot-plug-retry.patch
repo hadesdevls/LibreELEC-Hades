@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mario Limonciello <mario.limonciello@amd.com>
+Date: Thu, 9 Jul 2026 19:12:46 -0500
+Subject: [PATCH] xf86drmMode: avoid double-free of connector arrays on
+ hot-plug retry
+
+_drmModeGetConnector() allocates arrays for the connector's props,
+prop values, modes and encoders, then re-runs the GETCONNECTOR ioctl.
+If a hotplug event between the two ioctls raises any of the counts, the
+allocated buffers are too small, so they are freed and the function
+loops back to retry with the larger counts.
+
+On that retry path the freed pointers were left dangling in the local
+conn struct. During the retry each pointer is only re-assigned when its
+corresponding count is non-zero. If the subsequent ioctl reports a count
+of zero for one of those fields, the stale (already freed) pointer
+survives all the way down to err_allocs, where it is freed a second
+time, resulting in a double free.
+
+NULL out each pointer immediately after freeing it on the retry path so
+that a zero count on the next iteration leaves the pointer as NULL and
+the cleanup in err_allocs becomes a harmless drmFree(NULL).
+
+Signed-off-by: Mario Limonciello <mario.limonciello@amd.com>
+(cherry picked from commit 005c0f54d8d59bbd0e9ecf9ba185d32ba5e7857e)
+---
+ xf86drmMode.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/xf86drmMode.c b/xf86drmMode.c
+index a4873a0..950b984 100644
+--- a/xf86drmMode.c
++++ b/xf86drmMode.c
+@@ -559,10 +559,14 @@ retry:
+ 	    counts.count_modes < conn.count_modes ||
+ 	    counts.count_encoders < conn.count_encoders) {
+ 		drmFree(U642VOID(conn.props_ptr));
++		conn.props_ptr = 0;
+ 		drmFree(U642VOID(conn.prop_values_ptr));
++		conn.prop_values_ptr = 0;
+ 		if (U642VOID(conn.modes_ptr) != &stack_mode)
+ 			drmFree(U642VOID(conn.modes_ptr));
++		conn.modes_ptr = 0;
+ 		drmFree(U642VOID(conn.encoders_ptr));
++		conn.encoders_ptr = 0;
+ 
+ 		goto retry;
+ 	}

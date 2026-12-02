@@ -1,0 +1,51 @@
+From dd86debdbcec9ec057304c845859771bd6a10c8c Mon Sep 17 00:00:00 2001
+From: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+Date: Sat, 21 Nov 2026 11:34:07 -0800
+Subject: [PATCH] avformat/cafdec: skip chunks before data on non-seekable
+ input
+
+Otherwise the rest of a free or partly read chunk is parsed as the
+next chunk header on pipes.
+
+Signed-off-by: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+(cherry picked from commit dd86debdbcec9ec057304c845859771bd6a10c8c)
+
+---
+ libavformat/cafdec.c | 4 +++-
+ tests/fate/caf.mak   | 8 ++++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/cafdec.c b/libavformat/cafdec.c
+index e3481c2ca96501bb36f052786b757370b4154033..c7f36343dff449cffe1b70621e9d3fd5dd4616b4 100644
+--- a/libavformat/cafdec.c
++++ b/libavformat/cafdec.c
+@@ -438,7 +438,9 @@ static int read_header(AVFormatContext *s)
+             break;
+         }
+ 
+-        if (size > 0 && (pb->seekable & AVIO_SEEKABLE_NORMAL)) {
++        /* skip the rest of the chunk, without skipping data on pipes */
++        if (size > 0 && (tag != MKBETAG('d','a','t','a') ||
++                         (pb->seekable & AVIO_SEEKABLE_NORMAL))) {
+             if (pos > INT64_MAX - size)
+                 return AVERROR_INVALIDDATA;
+             avio_seek(pb, pos + size, SEEK_SET);
+diff --git a/tests/fate/caf.mak b/tests/fate/caf.mak
+index b42ed7ae3c53bb2c82e4996fb08219cb3f1426f2..b6e700726f9f72cfcbd1b434548683c34b6b8881 100644
+--- a/tests/fate/caf.mak
++++ b/tests/fate/caf.mak
+@@ -7,6 +7,14 @@ fate-caf-ima4-demux: CMD = framecrc -i $(TARGET_SAMPLES)/caf/ima4.caf -c copy
+ FATE_CAF_FFMPEG-$(call DEMMUX, CAF, FRAMECRC, PIPE_PROTOCOL) += fate-caf-ilbc-demux
+ fate-caf-ilbc-demux: CMD = framecrc -i $(TARGET_SAMPLES)/caf/ilbc.caf -c copy
+ 
++FATE_CAF_FFMPEG-$(call DEMMUX, CAF, FRAMECRC, PIPE_PROTOCOL) += fate-caf-ima4-pipe
++fate-caf-ima4-pipe: CMD = cat $(SAMPLES)/caf/ima4.caf | framecrc -i pipe: -c copy
++fate-caf-ima4-pipe: REF = $(SRC_PATH)/tests/ref/fate/caf-ima4-demux
++
++FATE_CAF_FFMPEG-$(call DEMMUX, CAF, FRAMECRC, PIPE_PROTOCOL) += fate-caf-ilbc-pipe
++fate-caf-ilbc-pipe: CMD = cat $(SAMPLES)/caf/ilbc.caf | framecrc -i pipe: -c copy
++fate-caf-ilbc-pipe: REF = $(SRC_PATH)/tests/ref/fate/caf-ilbc-demux
++
+ FATE_CAF_FFMPEG_FFPROBE-$(call REMUX, CAF, MOV_DEMUXER) += fate-caf-alac-remux
+ fate-caf-alac-remux: CMD = transcode m4a $(TARGET_SAMPLES)/lossless-audio/inside.m4a caf "-map 0:a -c copy -metadata major_brand= " "-c copy -t 0.2" "-show_entries format_tags"
+ 

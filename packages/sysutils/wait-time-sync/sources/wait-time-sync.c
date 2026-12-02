@@ -10,6 +10,10 @@
 #include <limits.h>
 
 #define POLL_FREQ 10
+/* Hades: without a timeout (the service, which waits for as long as it takes), once a second after this many
+ * seconds: a PC that has no network, or whose time never comes, was woken ten times a second for as long as it
+ * ran. A wait with a timeout (network-wait, before Kodi starts) looks ten times a second to its end. */
+#define SLOW_AFTER 60
 
 /* Hades: flag files created by the NTP clients once they have synchronized the
  * clock. When the RTC runs in local time (/etc/adjtime says LOCAL), or is read as
@@ -41,6 +45,8 @@ void usage(char *name)
 int main(int argc, char** argv)
 {
   unsigned timeout = UINT_MAX;
+  unsigned looks = 0;
+  int forever = 1;
   int rc = 0;
 
   if (argc == 3)
@@ -54,6 +60,7 @@ int main(int argc, char** argv)
     if (*p || val == 0 || val >= UINT_MAX / POLL_FREQ)
       usage(argv[0]);
     timeout = (unsigned)val * POLL_FREQ;
+    forever = 0;
   }
   else if (argc != 1)
     usage(argv[0]);
@@ -70,7 +77,9 @@ int main(int argc, char** argv)
       rc = TIME_OK;
       break;
     }
-    usleep(1000000U / POLL_FREQ);
+    if (looks < SLOW_AFTER * POLL_FREQ)
+      looks++;
+    usleep(forever && looks >= SLOW_AFTER * POLL_FREQ ? 1000000U : 1000000U / POLL_FREQ);
   }
 
   return rc == -1 ? errno : !timeout;

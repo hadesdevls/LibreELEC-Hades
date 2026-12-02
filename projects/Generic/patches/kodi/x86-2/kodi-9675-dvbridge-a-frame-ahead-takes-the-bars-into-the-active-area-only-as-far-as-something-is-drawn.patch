@@ -1,0 +1,756 @@
+From 4210def5ef7f7ac542f3367b72131048025a02e8 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:53:21 +0000
+Subject: [PATCH] [DVBridge] A frame ahead takes the bars into the active area
+ only as far as something is drawn
+
+Native Dolby Vision: with something drawn over the picture, the level 5
+block that the display is sent takes the bars of an edge into the
+active area where the drawing reaches beyond it. A frame presented a
+frame ahead (the CPU does not wait for the GPU) could not measure that,
+and took every edge with bars, held 2 s: any subtitle, volume bar or
+notice inside the picture opened the bars, and a display that lifts the
+shadows inside the active area lifted the black of the bars while it
+was there and 2 s after (issue #40, "frames a frame ahead always").
+
+Now a frame ahead takes the edges that the box of what is drawn
+reaches into (dvbridge_cover_edges(): a bar spans the raster across,
+so the bounding box decides it exactly):
+- the GUI texture's box from its tile mask (dvbridge_guimask, an
+  instance of its own), asked for once for each content of the GUI and
+  read back without waiting (dvbridge_guimask_raster_box(): the
+  texture's last row is the raster's top, as the composite draws it;
+  the tile of the mask's own marking taken off, a texel more for the
+  bilinear sample);
+- the PQ subtitles drawn into the picture, by the rectangles of their
+  quads (CRenderer::RenderHDROverlays() returns them);
+- until the mask of a new GUI is back (1 to 3 frames), the box last
+  measured in that output, or the whole raster before any: supposed
+  (DVBRIDGE_DV_COVER_GUESS), held only until a measured box lets those
+  edges go (DVBRIDGE_DV_COVER_MEASURED), not 2 s. A measured edge is
+  held 2 s as before, and the frames that wait for the GPU measure as
+  before.
+
+The default form of the level 5 block is unchanged. Nothing drawn: the
+same metadata as before. Low-Latency sends no metadata: unchanged.
+kodi.log says, in the 10 s summary, how many frames ahead took the box
+measured and how many supposed.
+---
+ tools/dvbridge/dvbridge_core.c                |  18 +-
+ tools/dvbridge/dvbridge_core.h                |  16 +-
+ tools/dvbridge/dvbridge_guimask.h             |  45 +++++
+ tools/dvbridge/dvbridge_metadata.h            |  32 +++-
+ tools/dvbridge/dvbridge_render.c              |  30 ++-
+ tools/dvbridge/dvbridge_render.h              |   7 +
+ .../VideoRenderers/DVBridgeGLES.cpp           |   6 +
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   6 +
+ .../VideoRenderers/OverlayRenderer.cpp        |  21 ++-
+ .../VideoRenderers/OverlayRenderer.h          |   3 +-
+ .../VideoRenderers/RenderManager.cpp          |   7 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 173 +++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  36 +++-
+ 13 files changed, 380 insertions(+), 20 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index 32fc864..4353347 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -239,7 +239,7 @@ struct dvbridge_candidate *dvbridge_prepare_why(
+ 
+ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cover)
+ {
+-    if (!candidate || !candidate->metadata || cover > 15)
++    if (!candidate || !candidate->metadata || cover > 63)
+         return false;
+     if (cover == candidate->cover)
+         return true;
+@@ -281,6 +281,22 @@ bool dvbridge_active_area(const struct dvbridge_candidate *candidate, unsigned m
+     return true;
+ }
+ 
++unsigned dvbridge_cover_edges(const unsigned margins[4], const int box[4])
++{
++    if (!margins || !box || box[2] <= box[0] || box[3] <= box[1])
++        return 0;
++    unsigned edges = 0;
++    if (margins[0] && box[0] < (int)margins[0])
++        edges |= 1;
++    if (margins[1] && box[2] > 3840 - (int)margins[1])
++        edges |= 2;
++    if (margins[2] && box[1] < (int)margins[2])
++        edges |= 4;
++    if (margins[3] && box[3] > 2160 - (int)margins[3])
++        edges |= 8;
++    return edges;
++}
++
+ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+                                 struct dvbridge_reading *reading)
+ {
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 3a67a93..04bb1f1 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -184,8 +184,22 @@ void dvbridge_candidate_destroy(struct dvbridge_candidate *candidate);
+  * 2 right, 4 top, 8 bottom), whose offsets are sent as 0, and those held from the frames before it
+  * (DVBRIDGE_DV_COVER_HOLD); a change of the area sent takes a new metadata id and is not a scene cut
+  * (dvbridge_dv_metadata()). 0: as dvbridge_prepare() made it (the edges held, then, only). The
+- * blanking margins (dvbridge_active_area()) stay the film's. */
++ * blanking margins (dvbridge_active_area()) stay the film's.
++ * Hades: with DVBRIDGE_DV_COVER_GUESS the edges of cover are supposed (a frame presented a frame ahead,
++ * whose drawing is not measured yet) and held only until a cover with DVBRIDGE_DV_COVER_MEASURED, the
++ * edges of what is drawn now, lets them go (dvbridge_dv_metadata()). Up to 63. */
++#ifndef DVBRIDGE_DV_COVER_GUESS
++#define DVBRIDGE_DV_COVER_GUESS 16u
++#define DVBRIDGE_DV_COVER_MEASURED 32u
++#endif
+ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cover);
++/* Hades: the edges of the active picture (1 left, 2 right, 4 top, 8 bottom) whose bars a rectangle of
++ * the 3840x2160 raster reaches into: box, x0, y0, x1, y1 with rows from the raster's top and x1, y1
++ * past its last pixel (empty where x1 <= x0 or y1 <= y0); margins, the blanking margins
++ * (dvbridge_active_area()). A bar spans the whole raster across, so the rectangle that bounds what is
++ * drawn reaches into it exactly where something drawn may. An edge without bars is never one. */
++#define DVBRIDGE_COVER_EDGES 1
++unsigned dvbridge_cover_edges(const unsigned margins[4], const int box[4]);
+ bool dvbridge_commit(struct dvbridge_context *context, const struct dvbridge_candidate *candidate);
+ /* The transport packets of the candidate: count packets of 128 bytes, as 32 words each, four bytes
+  * to a word with the first in the high bits (Hades; it was a byte to a word, which left room for 4
+diff --git a/tools/dvbridge/dvbridge_guimask.h b/tools/dvbridge/dvbridge_guimask.h
+index 8efe950..fb2c308 100644
+--- a/tools/dvbridge/dvbridge_guimask.h
++++ b/tools/dvbridge/dvbridge_guimask.h
+@@ -31,6 +31,7 @@
+ #ifndef DVBRIDGE_GUIMASK_H
+ #define DVBRIDGE_GUIMASK_H
+ #include <stdbool.h>
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ struct dvbridge_guimask;
+@@ -52,4 +53,48 @@ bool dvbridge_guimask_request(struct dvbridge_guimask *mask, unsigned gui, int w
+  * -1: nothing waits, or the request was lost. tiles: DVBRIDGE_GUIMASK_TILES_MAX bytes. */
+ int dvbridge_guimask_poll(struct dvbridge_guimask *mask, uint8_t *tiles, unsigned *columns,
+                           unsigned *rows, unsigned *serial);
++/* Hades: the rectangle of the 3840x2160 raster that the composite of native Dolby Vision (CompositeGui():
++ * the texture over the whole raster, its last row at the raster's top, sampled bilinearly) can draw
++ * into, from the mask of that texture (dvbridge_guimask_poll(): columns x rows, row 0 the texture's
++ * first, each tile with something drawn marked with the eight around it): box, x0, y0, x1, y1 with rows
++ * from the raster's top, x1 and y1 past the last. The marked tiles' bounds less the tile of that
++ * marking (none at the texture's edge, where it cannot be told), a texel more on each side for the
++ * bilinear sample, in texels of width x height, taken to the raster outwards. false: nothing is drawn
++ * (or the mask does not fit the size). */
++static inline bool dvbridge_guimask_raster_box(const uint8_t *tiles, unsigned columns, unsigned rows,
++                                               int width, int height, int box[4])
++{
++    if (!tiles || !box || width < 16 || height < 16 || columns != (unsigned)((width + 15) / 16) ||
++        rows != (unsigned)((height + 15) / 16))
++        return false;
++    int c0 = (int)columns, c1 = -1, r0 = (int)rows, r1 = -1;
++    for (unsigned y = 0; y < rows; ++y)
++        for (unsigned x = 0; x < columns; ++x)
++            if (tiles[(size_t)y * columns + x]) {
++                if ((int)x < c0) c0 = (int)x;
++                if ((int)x > c1) c1 = (int)x;
++                if ((int)y < r0) r0 = (int)y;
++                if ((int)y > r1) r1 = (int)y;
++            }
++    if (c1 < 0)
++        return false;
++    /* (the tiles around a drawn one: one less on each side, where that side is not the texture's edge) */
++    const int a0 = c0 > 0 ? c0 + 1 : c0, a1 = c1 < (int)columns - 1 ? c1 - 1 : c1;
++    const int b0 = r0 > 0 ? r0 + 1 : r0, b1 = r1 < (int)rows - 1 ? r1 - 1 : r1;
++    if (a0 <= a1) { c0 = a0; c1 = a1; }
++    if (b0 <= b1) { r0 = b0; r1 = b1; }
++    /* texels, a texel more each side: x0 .. x1, and rows of the texture t0 .. t1 (row 0 its first) */
++    int x0 = c0 * 16 - 1, x1 = (c1 + 1) * 16 + 1, t0 = r0 * 16 - 1, t1 = (r1 + 1) * 16 + 1;
++    x0 = x0 < 0 ? 0 : x0;
++    t0 = t0 < 0 ? 0 : t0;
++    x1 = x1 > width ? width : x1;
++    t1 = t1 > height ? height : t1;
++    /* the texture's last row is the raster's top */
++    const int y0 = height - t1, y1 = height - t0;
++    box[0] = (int)((long long)x0 * 3840 / width);
++    box[1] = (int)((long long)y0 * 2160 / height);
++    box[2] = (int)(((long long)x1 * 3840 + width - 1) / width);
++    box[3] = (int)(((long long)y1 * 2160 + height - 1) / height);
++    return true;
++}
+ #endif
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index ba3f561..57303f1 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -106,6 +106,10 @@ struct dvbridge_dv {
+      * bottom) stays taken out in the level 5 block sent, since something was last drawn over the bars
+      * beyond it (cover, DVBRIDGE_DV_COVER_HOLD); 0: not taken out */
+     double held_until[4];
++    /* Hades: ... and until when, since an edge was last supposed to be drawn over and not measured
++     * (cover with DVBRIDGE_DV_COVER_GUESS: a frame presented a frame ahead, whose drawing is not known
++     * yet); a measurement of what is drawn (DVBRIDGE_DV_COVER_MEASURED) takes these out at once */
++    double guessed_until[4];
+     /* Hades: the display reads Dolby Vision display management 2 or 3 (its Dolby VSVDB says so):
+      * the frames carry the content mapping v2.9 part of their metadata, levels 1, 2, 4 and 5, and
+      * the v4.0 part, levels 3, 8 to 11 and 254, is left out. An RPU carries the two parts as two
+@@ -237,6 +241,15 @@ struct dvbridge_dv {
+  * when they are gone, not with each of them. (In a pause the video time stands still, and so does
+  * the area.) */
+ #define DVBRIDGE_DV_COVER_HOLD (2.0 * DVBRIDGE_PTS_PER_SECOND)
++/* Hades: how the edges of cover are known (dvbridge_dv_metadata()). GUESS: they are supposed, for a frame
++ * whose drawing over the picture is not measured yet (presented a frame ahead, the CPU does not wait for
++ * the GPU): held as long as measured ones are, but only until a measurement comes. MEASURED: they are
++ * those of what is drawn now, measured: held as always, and every supposed edge is let go. Neither: as
++ * measured, and nothing supposed is let go (the callers before these bits). */
++#ifndef DVBRIDGE_DV_COVER_GUESS
++#define DVBRIDGE_DV_COVER_GUESS 16u
++#define DVBRIDGE_DV_COVER_MEASURED 32u
++#endif
+ /* A check that the enclosing function makes: it returns false when x does not hold. */
+ #define DV_REQUIRE(x) do { if (!(x)) return false; } while (0)
+ /* Hades: the same where a frame is refused, saying why in d->refused: a fixed text, which the
+@@ -836,13 +849,24 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+                    (!repeat && dvbridge_dv_gap_refresh(d, pts - d->last_pts));
+     /* Hades: the edges taken out: drawn over in this frame, or held from one before it (a video that
+      * goes back, a seek backwards, holds none from before) */
+-    if (d->frames && pts < d->last_pts)
++    if (d->frames && pts < d->last_pts) {
+         memset(d->held_until, 0, sizeof(d->held_until));
++        memset(d->guessed_until, 0, sizeof(d->guessed_until));
++    }
++    /* Hades: a measurement of what is drawn over the picture now replaces what was supposed of it
++     * (DVBRIDGE_DV_COVER_GUESS): the edges supposed while it was not known are let go at once, and
++     * not held for DVBRIDGE_DV_COVER_HOLD as if something had been seen there */
++    if (cover & DVBRIDGE_DV_COVER_MEASURED)
++        memset(d->guessed_until, 0, sizeof(d->guessed_until));
+     unsigned taken = 0;
+     for (int j = 0; j < 4; j++) {
+-        if (cover >> j & 1)
+-            d->held_until[j] = pts + DVBRIDGE_DV_COVER_HOLD;
+-        if (d->held_until[j] > pts)
++        if (cover >> j & 1) {
++            if (cover & DVBRIDGE_DV_COVER_GUESS)
++                d->guessed_until[j] = pts + DVBRIDGE_DV_COVER_HOLD;
++            else
++                d->held_until[j] = pts + DVBRIDGE_DV_COVER_HOLD;
++        }
++        if (d->held_until[j] > pts || d->guessed_until[j] > pts)
+             taken |= 1u << j;
+     }
+     d->reading.skipped = d->reading.skipped_level = 0;
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 360ebf9..6d3afc1 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -141,6 +141,10 @@ struct hdr10_held {
+ enum { REUSE_NONE, REUSE_SOURCE, REUSE_CONVERTED, REUSE_TUNNEL };
+ 
+ struct dvbridge_renderer {
++    /* Hades: the rectangle of the raster that something is drawn in, for a pack with DVBRIDGE_COVER_BOX,
++     * and whether it is supposed (dvbridge_render_set_cover_box()) */
++    int cover_box[4];
++    bool cover_supposed;
+     pl_gpu gpu;
+     pl_renderer renderer;
+     pl_tex rgb;
+@@ -4621,6 +4625,15 @@ bool dvbridge_render_source_scales(const struct dvbridge_renderer *r, struct dvb
+                                         g.height, NULL);
+ }
+ 
++void dvbridge_render_set_cover_box(struct dvbridge_renderer *r, const int box[4], bool supposed)
++{
++    if (!r)
++        return;
++    for (int i = 0; i < 4; i++)
++        r->cover_box[i] = box ? box[i] : 0;
++    r->cover_supposed = supposed;
++}
++
+ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer *packer,
+                           unsigned framebuffer, int width, int height, bool flip, int cover)
+ {
+@@ -4658,17 +4671,24 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+         return packed;
+     }
+     /* Hades: the active area that the display is sent, taken out to what is drawn over the bars:
+-     * measured, or every edge that has bars (dvbridge_candidate_cover()) */
++     * measured, within a box given (DVBRIDGE_COVER_BOX: measured or supposed), or every edge that has
++     * bars (dvbridge_candidate_cover()) */
+     if (cover != DVBRIDGE_COVER_NONE) {
+-        unsigned margins[4], edges = 0;
++        unsigned margins[4], edges = 0, known = 0;
+         if (!dvbridge_active_area(r->pending, margins))
+             return false;
+         const unsigned bars = (margins[0] ? 1u : 0u) | (margins[1] ? 2u : 0u) |
+                               (margins[2] ? 4u : 0u) | (margins[3] ? 8u : 0u);
+-        if (cover != DVBRIDGE_COVER_MEASURE || !r->source_packer ||
+-            !dvbridge_source_cover(r->source_packer, rgb, margins, &edges))
++        if (cover == DVBRIDGE_COVER_BOX) {
++            edges = dvbridge_cover_edges(margins, r->cover_box);
++            known = r->cover_supposed ? DVBRIDGE_DV_COVER_GUESS : DVBRIDGE_DV_COVER_MEASURED;
++        } else if (cover == DVBRIDGE_COVER_MEASURE && r->source_packer &&
++                   dvbridge_source_cover(r->source_packer, rgb, margins, &edges))
++            known = DVBRIDGE_DV_COVER_MEASURED;
++        else
+             edges = bars;
+-        if (!dvbridge_candidate_cover(r->pending, edges & bars))
++        /* (a picture without bars: nothing to take out, and nothing supposed to let go: as before) */
++        if (!dvbridge_candidate_cover(r->pending, (edges & bars) | (bars ? known : 0u)))
+             return false;
+     }
+     if (!r->source) {
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 6c8ab58..4c6d952 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -854,6 +854,13 @@ bool dvbridge_render_source_scales(const struct dvbridge_renderer *renderer,
+ #define DVBRIDGE_COVER_NONE 0
+ #define DVBRIDGE_COVER_MEASURE 1
+ #define DVBRIDGE_COVER_BARS 2
++/* Hades: something was, within the rectangle of the raster that dvbridge_render_set_cover_box() gave for
++ * this pack: the edges whose bars it reaches into are taken out (dvbridge_cover_edges()), as measured,
++ * or, where the box is supposed (the drawing of a frame presented a frame ahead not known yet), held only
++ * until a measured box lets them go (DVBRIDGE_DV_COVER_GUESS). Nothing waits for the GPU. (A frame ahead
++ * took every edge with bars, held 2 s: a subtitle inside the picture opened the bars.) */
++#define DVBRIDGE_COVER_BOX 3
++void dvbridge_render_set_cover_box(struct dvbridge_renderer *renderer, const int box[4], bool supposed);
+ struct dvbridge_gl_packer;
+ bool dvbridge_render_pack(struct dvbridge_renderer *renderer, struct dvbridge_gl_packer *packer,
+                           unsigned framebuffer, int width, int height, bool flip_y, int cover);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index ed6f46e..afc6512 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1879,6 +1879,7 @@ bool CDVBridgeGLES::Pack(unsigned int framebuffer, int width, int height, bool f
+   m_packed = dvbridge_render_pack(m_renderer, m_packer, framebuffer, width, height, flipY,
+                                   cover == Cover::MEASURE ? DVBRIDGE_COVER_MEASURE
+                                   : cover == Cover::BARS  ? DVBRIDGE_COVER_BARS
++                                  : cover == Cover::BOX   ? DVBRIDGE_COVER_BOX
+                                                           : DVBRIDGE_COVER_NONE);
+   // Hades: a pack that composites the GUI that failed (Low-Latency): this frame is not shown, and
+   // the packer never packs so again (SetDrawnOver())
+@@ -1939,6 +1940,11 @@ bool CDVBridgeGLES::Pack(unsigned int framebuffer, int width, int height, bool f
+   return m_packed;
+ }
+ 
++void CDVBridgeGLES::SetCoverBox(const int box[4], bool supposed)
++{
++  dvbridge_render_set_cover_box(m_renderer, box, supposed);
++}
++
+ void CDVBridgeGLES::UseSourceTransport(bool use)
+ {
+   m_sourceWanted = use;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index c7f104b..6c4cac9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -338,7 +338,13 @@ public:
+     NONE, //!< nothing was drawn over it
+     MEASURE, //!< something was: the edges it goes beyond measured (the GPU waited for)
+     BARS, //!< something was: every edge that has bars (the GPU not waited for)
++    //! something was, within the box of SetCoverBox(): the edges whose bars it reaches into, as
++    //! measured or as supposed (the GPU not waited for)
++    BOX,
+   };
++  //! Hades: the box of the raster that something is drawn in (x0, y0, x1, y1, rows from the top), for
++  //! the next Pack() with Cover::BOX; supposed: not measured for this frame (dvbridge_render_set_cover_box())
++  void SetCoverBox(const int box[4], bool supposed);
+   bool Pack(unsigned int framebuffer, int width, int height, bool flipY, Cover cover = Cover::NONE);
+   //! Hades: a transport frame that marks the end of the signal (video/dveos): black, with the
+   //! packets of the last frame with EOS set (dvbridge_eos.h), into framebuffer as Pack() packs.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 53ea20b..1c31687 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -261,17 +261,34 @@ void CRenderer::Render(int idx, float depth)
+ 
+ // drawn onto the back buffer right after the video, bypassing the GUI
+ // FBO's sRGB->HDR conversion
+-void CRenderer::RenderHDROverlays(int idx)
++std::optional<CRect> CRenderer::RenderHDROverlays(int idx)
+ {
+   if (!CServiceBroker::GetWinSystem()->IsHdrComposite())
+-    return;
++    return std::nullopt;
+ 
+   std::unique_lock lock(m_section);
+ 
++  // Hades: the rectangle of the quads drawn, whole (not their content insets), for the level 5 block of
++  // a native Dolby Vision frame presented a frame ahead (CWinSystemGbmGLESContext::DVCoverBox())
++  std::optional<CRect> drawn;
+   for (auto& item : ResolveRenderItems(idx, true))
++  {
+     item.overlay->Render(item.state);
++    const SRenderState& s = item.state;
++    const bool centred = item.overlay->m_pos == COverlay::POSITION_RELATIVE;
++    const CRect quad(centred ? s.x - s.width * 0.5f : s.x, centred ? s.y - s.height * 0.5f : s.y,
++                     (centred ? s.x - s.width * 0.5f : s.x) + s.width,
++                     (centred ? s.y - s.height * 0.5f : s.y) + s.height);
++    if (quad.IsEmpty())
++      continue;
++    if (drawn)
++      drawn->Union(quad);
++    else
++      drawn = quad;
++  }
+ 
+   ReleaseUnused();
++  return drawn;
+ }
+ 
+ std::vector<CRenderer::SRenderItem> CRenderer::ResolveRenderItems(int idx, bool hdrOverlays)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index f8c2e09..74ec58e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -174,7 +174,8 @@ namespace OVERLAY {
+     virtual void Render(int idx, float depth = 0.0f);
+ 
+     // render overlays already in HDR (not sRGB)
+-    void RenderHDROverlays(int idx);
++    // Hades: returns the rectangle that bounds the quads drawn (screen coordinates; none: nothing drawn)
++    std::optional<CRect> RenderHDROverlays(int idx);
+ 
+     /*!
+      * \brief Pre-walk hook: render libass output for the present slot.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index dc52a35..b36b2bc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1118,10 +1118,13 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+     const bool dvOverlays = dvWindow && m_overlays.HasVisibleOverlay(m_presentsource) &&
+                             dvWindow->BeginDVBridgeHDROverlays();
+ #endif
+-    m_overlays.RenderHDROverlays(m_presentsource);
++    const std::optional<CRect> hdrDrawn = m_overlays.RenderHDROverlays(m_presentsource);
+ #ifdef HAVE_DVBRIDGE
+     if (dvOverlays)
+-      dvWindow->EndDVBridgeHDROverlays();
++      dvWindow->EndDVBridgeHDROverlays(
++          hdrDrawn ? std::optional<std::array<float, 4>>(
++                         {hdrDrawn->x1, hdrDrawn->y1, hdrDrawn->x2, hdrDrawn->y2})
++                   : std::nullopt);
+ #endif
+   }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 802b047..2b3951f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -666,8 +666,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     int64_t drainFlipNs = 0;
+     // Hades: with something drawn over the picture, the level 5 block that the display is sent
+     // is taken out to it (CDVBridgeGLES::Pack()): beyond which edges is measured where the CPU
+-    // waits for the GPU anyway (the way that waits, below); a frame ahead it does not, and every
+-    // edge that has bars is taken.
++    // waits for the GPU anyway (the way that waits, below); a frame ahead it does not, and the
++    // edges are those of the box of what is drawn (DVCoverBox()), measured without waiting.
+     bool ahead = false;
+     bool aheadAsked = false;
+     auto cover = CDVBridgeGLES::Cover::NONE;
+@@ -678,8 +678,23 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+               m_modeAnnounce.Pending() != CHeldModeAnnouncement::Step::BEFORE_NEXT;
+       aheadAsked = true;
+       cover = ahead ? CDVBridgeGLES::Cover::BARS : CDVBridgeGLES::Cover::MEASURE;
++      // Hades: a frame ahead takes the edges whose bars the box of what is drawn reaches into: the
++      // GUI's from the mask of its texture, read back without waiting, and the PQ subtitles' from
++      // where they were drawn; until the mask of this GUI is back, the box measured last, held only
++      // until then (DVBRIDGE_DV_COVER_GUESS). It was every edge with bars, held 2 s: a subtitle or the
++      // volume inside the picture took the bars into the area (issue #40), and a display that lifts
++      // the shadows inside the area lifted the bars. (Low-Latency sends no metadata.)
++      if (ahead && !m_dvBridge->LowLatency())
++      {
++        std::array<int, 4> box{};
++        m_dvBridge->SetCoverBox(box.data(), DVCoverBox(box));
++        cover = CDVBridgeGLES::Cover::BOX;
++      }
+     }
+     m_dvDrawnOver = false;
++    m_dvGuiOver = false;
++    m_dvOverlaysOver = false;
++    m_dvOverlaysEmpty = false;
+     // Hades: (the level of the conversion under the GUI of this frame, once it is packed)
+     if (m_dvFrame)
+       m_dvGuiDrawn = 0;
+@@ -2831,6 +2846,13 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+       m_guiMask = nullptr;
+       m_hdrMaskPending = false;
+     }
++    if (m_coverMask)
++    {
++      dvbridge_guimask_destroy(m_coverMask);
++      m_coverMask = nullptr;
++      m_coverPending = false;
++      m_coverKnown = false;
++    }
+     m_dvGuiReuse.Restart();
+     m_guiSeen = false;
+     m_guiReusing = false;
+@@ -3277,6 +3299,7 @@ void CWinSystemGbmGLESContext::CompositeGui()
+     if (m_dvBridge->GuiInPlace())
+     {
+       m_dvDrawnOver = true;
++      m_dvGuiOver = true;
+       m_dvStats.guiInPlace++;
+       // Hades: (Low-Latency: the packer of the converted transport, RenderDVBridge())
+       if (m_dvBridge->LowLatency())
+@@ -3337,7 +3360,10 @@ void CWinSystemGbmGLESContext::CompositeGui()
+   // block that the display is sent in both: so it is a + dst (1 - a); the colour is blended as always
+   coverage = dvComposite;
+   if (dvComposite)
++  {
+     m_dvDrawnOver = true;
++    m_dvGuiOver = true;
++  }
+ #endif
+   if (coverage)
+     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+@@ -9054,8 +9080,31 @@ bool CWinSystemGbmGLESContext::BeginDVBridgeHDROverlays()
+   return true;
+ }
+ 
+-void CWinSystemGbmGLESContext::EndDVBridgeHDROverlays()
++void CWinSystemGbmGLESContext::EndDVBridgeHDROverlays(
++    const std::optional<std::array<float, 4>>& drawn)
+ {
++  // Hades: where in the raster they went, for the level 5 block of a frame ahead (DVCoverBox()): the
++  // screen coordinates of the overlays are taken over the whole raster (BeginDVBridgeHDROverlays()),
++  // and two pixels more on each side hold what their bilinear sample reaches
++  const float sw = static_cast<float>(GetGfxContext().GetWidth());
++  const float sh = static_cast<float>(GetGfxContext().GetHeight());
++  if (drawn && sw > 0.0f && sh > 0.0f)
++  {
++    const float sx = DVBRIDGE::TRANSPORT_WIDTH / sw, sy = DVBRIDGE::TRANSPORT_HEIGHT / sh;
++    const auto at = [](float v, int lo, int hi) { return std::clamp(static_cast<int>(v), lo, hi); };
++    m_dvOverlayBox = {at(std::floor((*drawn)[0] * sx) - 2, 0, DVBRIDGE::TRANSPORT_WIDTH),
++                      at(std::floor((*drawn)[1] * sy) - 2, 0, DVBRIDGE::TRANSPORT_HEIGHT),
++                      at(std::ceil((*drawn)[2] * sx) + 2, 0, DVBRIDGE::TRANSPORT_WIDTH),
++                      at(std::ceil((*drawn)[3] * sy) + 2, 0, DVBRIDGE::TRANSPORT_HEIGHT)};
++    m_dvOverlaysOver = true;
++  }
++  else if (!drawn)
++    m_dvOverlaysEmpty = true;
++  else
++  {
++    m_dvOverlayBox = {0, 0, DVBRIDGE::TRANSPORT_WIDTH, DVBRIDGE::TRANSPORT_HEIGHT};
++    m_dvOverlaysOver = true;
++  }
+   glMatrixProject.PopLoad();
+   glBindFramebuffer(GL_FRAMEBUFFER, m_dvOverlayFramebuffer);
+   glViewport(m_dvOverlayViewport[0], m_dvOverlayViewport[1], m_dvOverlayViewport[2],
+@@ -9575,6 +9624,103 @@ void CWinSystemGbmGLESContext::HdrTilesUpdate(bool dolbyVision)
+   }
+ }
+ 
++void CWinSystemGbmGLESContext::DVCoverMaskUpdate(bool wanted)
++{
++  // (GLES 3: the mask maker reads the GUI texture with texelFetch and the result back with a fence)
++  if (m_renderableType != EGL_OPENGL_ES3_BIT)
++    return;
++  if (m_coverPending && m_coverMask)
++  {
++    unsigned int columns = 0, rows = 0, serial = 0;
++    m_coverTiles.resize(DVBRIDGE_GUIMASK_TILES_MAX);
++    const int polled =
++        dvbridge_guimask_poll(m_coverMask, m_coverTiles.data(), &columns, &rows, &serial);
++    // (a mask of the size asked for: its box, empty where nothing is drawn)
++    if (polled == 1 && !m_coverStale &&
++        columns == static_cast<unsigned int>((m_coverWidth + 15) / 16) &&
++        rows == static_cast<unsigned int>((m_coverHeight + 15) / 16))
++    {
++      if (!dvbridge_guimask_raster_box(m_coverTiles.data(), columns, rows, m_coverWidth,
++                                       m_coverHeight, m_coverBox.data()))
++        m_coverBox = {0, 0, 0, 0};
++      m_coverGen = serial;
++      m_coverKnown = true;
++    }
++    if (polled != 0)
++    {
++      m_coverPending = false;
++      m_coverStale = false;
++    }
++  }
++  if (!wanted || m_coverPending || m_coverFailed || (m_coverKnown && m_coverGen == m_guiGen) ||
++      !m_guiFbo.IsValid())
++    return;
++  if (!m_coverMask)
++  {
++    m_coverMask = dvbridge_guimask_create();
++    if (!m_coverMask)
++    {
++      m_coverFailed = true;
++      CLog::Log(LOGINFO,
++                "DVBridge: the tile mask of the GUI cannot be made on this GPU: a frame "
++                "presented a frame ahead with something drawn over the picture takes every "
++                "edge with bars into the active area that the display is sent");
++      return;
++    }
++  }
++  if (dvbridge_guimask_request(m_coverMask, m_guiFbo.Texture(), m_guiFboWidth, m_guiFboHeight,
++                               m_guiGen))
++  {
++    m_coverPending = true;
++    m_coverWidth = m_guiFboWidth;
++    m_coverHeight = m_guiFboHeight;
++  }
++}
++
++bool CWinSystemGbmGLESContext::DVCoverBox(std::array<int, 4>& box)
++{
++  static constexpr std::array<int, 4> RASTER{0, 0, DVBRIDGE::TRANSPORT_WIDTH,
++                                             DVBRIDGE::TRANSPORT_HEIGHT};
++  box = {0, 0, 0, 0};
++  const auto add = [&box](const std::array<int, 4>& b)
++  {
++    if (b[2] <= b[0] || b[3] <= b[1])
++      return;
++    if (box[2] <= box[0] || box[3] <= box[1])
++    {
++      box = b;
++      return;
++    }
++    box = {std::min(box[0], b[0]), std::min(box[1], b[1]), std::max(box[2], b[2]),
++           std::max(box[3], b[3])};
++  };
++  bool supposed = false;
++  DVCoverMaskUpdate(m_dvGuiOver);
++  if (m_dvGuiOver)
++  {
++    if (m_coverKnown && m_coverGen == m_guiGen)
++      add(m_coverBox);
++    else
++    {
++      supposed = true;
++      add(m_coverKnown ? m_coverBox : RASTER);
++    }
++  }
++  if (m_dvOverlaysOver)
++    add(m_dvOverlayBox);
++  // (something said it drew over the picture, and nothing of it is known: the whole raster)
++  if (!m_dvGuiOver && !m_dvOverlaysOver && !m_dvOverlaysEmpty)
++  {
++    supposed = true;
++    add(RASTER);
++  }
++  if (supposed)
++    m_dvStats.coverSupposed++;
++  else
++    m_dvStats.coverMeasured++;
++  return supposed;
++}
++
+ void CWinSystemGbmGLESContext::DVTilesUpdate(bool wanted)
+ {
+   if (!m_dvBridge)
+@@ -10224,6 +10370,10 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+     m_dvStart.Ended();
+   m_dvStartFirstFrame = false;
+   m_dvFrame = false;
++  // Hades: the box of what was drawn over the picture is of this output, not of the next one
++  // (DVCoverBox()); a mask still on its way is dropped when it comes
++  m_coverKnown = false;
++  m_coverStale = m_coverPending;
+   // Hades: the next native output measures from the start (on the render thread, DVMeasureReady());
+   // so does HDR10+ sent as Dolby Vision where its statistics are missing (DVHdr10PlusMetadata())
+   m_dvMeasureRestart = true;
+@@ -13037,6 +13187,16 @@ void CWinSystemGbmGLESContext::LogDVStats(const char* period)
+     ioctls += StringUtils::Format("; {} frames with GUI elements composited by the packer, from "
+                                   "the GUI texture (video/dvguiinplace)",
+                                   m_dvStats.guiInPlace);
++  // Hades: of the frames presented a frame ahead with something drawn over the picture, those whose
++  // active area sent took the box of what is drawn as measured, and as supposed while the mask of a
++  // new GUI was not back (DVCoverBox())
++  if (m_dvStats.coverMeasured || m_dvStats.coverSupposed)
++    ioctls +=
++        StringUtils::Format("; {} frames ahead with something drawn over the picture took the "
++                            "bars into the active area sent as far as it was drawn: measured "
++                            "in {}, supposed in {} (its tile mask not back yet)",
++                            m_dvStats.coverMeasured + m_dvStats.coverSupposed,
++                            m_dvStats.coverMeasured, m_dvStats.coverSupposed);
+   // Hades: which frames had something over the picture, and why (CDVGuiReuse)
+   auto* const gui = CServiceBroker::GetGUI();
+   ioctls += m_dvGuiReuse.Line(gui ? gui->GetWindowManager().GetActiveWindowOrDialog() : -1);
+@@ -13255,6 +13415,13 @@ void CWinSystemGbmGLESContext::ReleaseGuiComposite()
+     m_guiMask = nullptr;
+     m_hdrMaskPending = false;
+   }
++  if (m_coverMask)
++  {
++    dvbridge_guimask_destroy(m_coverMask);
++    m_coverMask = nullptr;
++    m_coverPending = false;
++    m_coverKnown = false;
++  }
+   m_guiCompositing = false;
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index d30a70a..30a67a8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -28,6 +28,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <utility>
+@@ -220,7 +221,9 @@ public:
+   //! Route the HDR overlays that Kodi draws right after the video into the Dolby Vision PQ
+   //! picture. Returns false (nothing changed) when there is no such picture this frame.
+   bool BeginDVBridgeHDROverlays();
+-  void EndDVBridgeHDROverlays();
++  //! \param drawn Hades: the rectangle that bounds what was drawn (x1, y1, x2, y2 in screen
++  //!        coordinates), none: nothing (CRenderer::RenderHDROverlays())
++  void EndDVBridgeHDROverlays(const std::optional<std::array<float, 4>>& drawn);
+   //! \param serial tells the picture from every other one (CPictureBuffer::doviSerial, never 0;
+   //!        0: not known): a picture that is on the screen and would be drawn again the same way
+   //!        is kept there (KeepDVBridgeFrame())
+@@ -1436,6 +1439,10 @@ private:
+     unsigned int notShown = 0;
+     unsigned int withGui = 0;
+     unsigned int guiInPlace = 0; //!< Hades: ... of them with the GUI composited by the packer
++    //! Hades: ... of the frames presented a frame ahead, those whose level 5 block took the box of
++    //! what was drawn as measured, and as supposed (DVCoverBox())
++    unsigned int coverMeasured = 0;
++    unsigned int coverSupposed = 0;
+     unsigned int prepared = 0;
+     unsigned int flushes = 0;
+     unsigned int late = 0; //!< presentations that took more than 1.5 refresh periods
+@@ -1853,6 +1860,33 @@ private:
+   //! Hades: something was drawn over the picture of this frame (the GUI, subtitles): see
+   //! PresentRender()
+   bool m_dvDrawnOver = false;
++  //! Hades: ... what, for the level 5 block of a frame presented a frame ahead (DVCoverBox()): the GUI
++  //! texture was composited over it (by Kodi or by the packer); PQ subtitles were drawn into it, within
++  //! m_dvOverlayBox of the raster; none were (the call drew nothing)
++  bool m_dvGuiOver = false;
++  bool m_dvOverlaysOver = false;
++  bool m_dvOverlaysEmpty = false;
++  std::array<int, 4> m_dvOverlayBox{};
++  //! Hades: the box of the raster that the GUI texture of content m_coverGen draws into, from its tile
++  //! mask read back without waiting (an instance of its own: dvbridge_guimask_raster_box()), the last
++  //! one back in this native output (m_coverKnown); a mask asked for and not back (m_coverPending), and
++  //! one asked for in an output that has ended since (m_coverStale)
++  struct dvbridge_guimask* m_coverMask{nullptr};
++  bool m_coverPending{false};
++  bool m_coverStale{false};
++  bool m_coverKnown{false};
++  bool m_coverFailed{false};
++  unsigned m_coverGen{0};
++  int m_coverWidth{0};
++  int m_coverHeight{0};
++  std::array<int, 4> m_coverBox{};
++  std::vector<uint8_t> m_coverTiles;
++  //! ... the mask polled, and asked for the GUI of this frame where wanted and not had
++  void DVCoverMaskUpdate(bool wanted);
++  //! ... the box of what is drawn over the picture of this frame (x0, y0, x1, y1 of the raster, rows
++  //! from the top); true where it is supposed: the mask of this GUI is not back yet (the box measured
++  //! last in this output, or the whole raster before any)
++  bool DVCoverBox(std::array<int, 4>& box);
+   void DVGpuTimerTag(bool measured,
+                      bool path,
+                      bool asked,
+-- 
+2.53.0
+

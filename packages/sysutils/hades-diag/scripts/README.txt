@@ -77,11 +77,18 @@ WHAT IS WRITTEN HERE
           and switched, and the kinds of sleep it offers). It is much the same for every PC of that model;
         - boot-time.txt: how long the start took, and what it waited for (systemd-analyze). Where the
           start had not finished by then, the second has it too.
+      Both begin with perf.txt: what the PC did for 10 seconds, in the menus or while a video played (it
+      says which): how much each program and each part of the media centre used the processor and how
+      often each was woken, how hot the processor, the graphics card and the drives were, the clocks of
+      the processor and how long it slept, the power of the graphics card and of the processor, where
+      the PC can measure it, and the fans that the system can read.
       With an AMD graphics card, both also say how much memory it uses: its video memory (on an integrated
       graphics chip, the part of the PC's memory that the firmware sets aside for it) and the PC's memory
       that it has taken for itself (GTT).
       With some PCs there is also gpio.txt: the state of the lines that the firmware uses for its sockets
-      and buttons. What the graphics cards answer (drm-state.txt, nvidia-smi.txt, vainfo.txt,
+      and buttons. Where the kernel drives CEC (the remote of the TV through HDMI or a DisplayPort adapter),
+      also cec-status.txt: the state of each CEC adapter; its counts of failed sends are those since the
+      snapshot before. What the graphics cards answer (drm-state.txt, nvidia-smi.txt, vainfo.txt,
       modetest-connectors.txt, redetect.txt) is copied as soon as each answer has come, so it is there
       even if the PC is turned off in the half minute after it.
 
@@ -90,7 +97,8 @@ WHAT IS WRITTEN HERE
       NVIDIA graphics card, also nvidia-smi.txt: its clocks, what holds them down, its power, its
       temperature and its video memory (and what each program takes of it) at that moment (state.txt
       says when; the rest is taken 12 seconds later). With an AMD graphics card, also gpu-amd.txt: five
-      readings a second apart of its load, clocks, temperature, power and memory.
+      readings a second apart of its load, clocks, temperature, power and memory. Also perf.txt, as in
+      1-minute and 4-minutes, for 10 seconds of the playback.
 
       With amdgpu.dvbridge_dce=1 on the kernel line (Radeon RX 400, RX 500 and Vega cards), also crc.txt:
       the graphics card's own check (CRC) of what leaves it, for 12 frames. Turning that check on for half a
@@ -103,13 +111,16 @@ WHAT IS WRITTEN HERE
   shutdown
       When the PC is turned off or restarted from the menu on the screen: the logs of that session, what
       was connected to each socket at that moment, and how the drive and the graphics card were doing
-      second by second. Always turn the PC off from that menu, not with its button.
+      second by second (every 10 seconds, also the processor: its use, the media centre's, its clocks,
+      its temperature, and whether a video played). Always turn the PC off from that menu, not with its button.
 
   output-check
       The report of each check of the output that was asked for in the settings (System > Submit Log, "Check the
       Dolby Vision output"): whether the graphics card sends the bytes of Dolby Vision unchanged, as its own
-      CRC of what leaves it measured them, and the details of the measure. The last report is also in the
-      file results.txt of 1-minute and 4-minutes.
+      CRC of what leaves it measured them, and the details of the measure. Where it found the output not
+      exact, also the table of the function of each component (function-*.txt): the card's CRC of each
+      of 332 more test pictures, from which the report says what the card does to each value of each
+      colour. The last report is also in the file results.txt of 1-minute and 4-minutes.
 
   installer
       In a start of the boot entry "Installer" of this drive: what the system said, from its first line

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:26:34 +0000
+Subject: [PATCH 1/3] rrm: bound the beacon report to its frame
+
+CVE-2026-115696. rrm_report_beacon_results() adds one measurement report
+(31 bytes) to a 512 byte frame on the stack for each network of the scan
+results that matches the request, with no limit: with 17 of them it
+writes past the end. The request comes from the connected AP, and a
+request for every network and channel is a normal one.
+
+Stop at the first report that does not fit, and send the ones that do.
+Up to 16 reports the frame sent is the same as before.
+
+There is no fix in iwd's master (2026-12-01).
+---
+ src/rrm.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/rrm.c b/src/rrm.c
+index e5118a9..90f499c 100644
+--- a/src/rrm.c
++++ b/src/rrm.c
+@@ -364,6 +364,12 @@ static bool rrm_report_beacon_results(struct rrm_state *rrm,
+ 
+ 		report_len = build_report_for_bss(beacon, bss, report);
+ 
++		/* Report as many as fit in the frame */
++		if (report_len + 5 > (size_t) (frame + sizeof(frame) - ptr)) {
++			l_debug("Beacon report truncated, frame is full");
++			break;
++		}
++
+ 		rrm_build_measurement_report(&beacon->info, report,
+ 						report_len, ptr);
+ 

@@ -1,0 +1,324 @@
+From 2a4b7ec30a82700cfa79e4ca18f9cdf75eec644a Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:19:15 +0000
+Subject: [PATCH] AudioEngine: pause bursts, not zeros, before the sound after
+ a seek
+
+With the device kept alive (audiooutput.streamsilence, a minute by
+default) the sink sends its silence as zeros while nothing streams, as
+during the refill of a seek. Once the stream streamed again, the packets
+that the sync turns into pauses while it measures went out as zeros too,
+up to the first frame: about half a second of zeros right before the
+sound of the new place, which a receiver takes for the end of the stream
+(AC-3, E-AC-3, DTS and TrueHD alike). With the device not kept alive the
+same packets went out as pause bursts.
+
+Two causes in the packer. The sink read "a frame of the stream was
+packed" off the first byte of the last thing the packer made, which a
+pause of zeros sets to 0. And PackPause() re-used its last pause of the
+same length whatever it was asked for, zeros or pause bursts.
+
+The packer now keeps whether a frame of the stream was packed
+(HasPackedAudio()), and re-uses a pause only when it is the one asked
+for. The reset of the packer when a kept pause is let go (HOLDDROPPED),
+which worked around the second cause the other way round, is not needed
+any more.
+
+Nothing else changes: before the first frame on an output just opened
+the silence is zeros, as Kodi has it, and a pause that keeps nothing
+still sends zeros while nothing streams.
+---
+ .../Engines/ActiveAE/ActiveAESink.cpp         |  9 +--
+ .../AudioEngine/Utils/AEBitstreamPacker.cpp   |  8 ++-
+ .../AudioEngine/Utils/AEBitstreamPacker.h     |  6 ++
+ .../AudioEngine/Utils/PassthroughPause.h      | 12 ++--
+ .../Utils/test/TestAEBitstreamPacker.cpp      | 48 +++++++++++++
+ .../Utils/test/TestPassthroughPause.cpp       | 68 ++++++++++++++-----
+ 6 files changed, 123 insertions(+), 28 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 68bac34..22028d8 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -436,12 +436,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         }
+ 
+         // Hades: what the engine kept at the pause was let go (a seek, a stop, the output opened
+-        // again): the silence goes out as after a pause that keeps nothing. The packer re-uses its
+-        // last pause of the same length whatever it is asked for (CAEBitstreamPacker::PackPause()):
+-        // the pause bursts of the pause are not sent on for that silence
++        // again): the silence goes out as after a pause that keeps nothing (AsBursts(); the packer
++        // packs it again when it is asked for zeros, CAEBitstreamPacker::PackPause())
+         case CSinkControlProtocol::HOLDDROPPED:
+-          if (m_extHeldPause && m_packer)
+-            m_packer->Reset();
+           m_extHeldPause = false;
+           m_resumeGap.reset();
+           return;
+@@ -1769,7 +1766,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+         // construct a pause burst if we have already output valid audio
+         // (Hades: also while a pause keeps the sound of the stream, PassthroughPause.h)
+         bool burst =
+-            AE::PTPAUSE::AsBursts(m_extStreaming, m_extHeldPause, m_packer->GetBuffer()[0]);
++            AE::PTPAUSE::AsBursts(m_extStreaming, m_extHeldPause, m_packer->HasPackedAudio());
+         if (!m_packer->PackPause(m_sinkFormat.m_streamInfo, samples->pkt->pause_burst_ms, burst))
+           skipSwap = true;
+       }
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+index 5bdabf3..04a6ebe 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+@@ -70,13 +70,19 @@ void CAEBitstreamPacker::Pack(CAEStreamInfo &info, uint8_t* data, int size)
+     default:
+       CLog::Log(LOGERROR, "CAEBitstreamPacker::Pack - no pack function");
+   }
++  if (m_dataSize > 0)
++    m_packedAudio = true;
+ }
+ 
+ bool CAEBitstreamPacker::PackPause(CAEStreamInfo& info, double millis, bool iecBursts)
+ {
+   // re-use last buffer
+-  if (m_pauseDuration == millis)
++  // (Hades: only when it is what is asked for: a pause of zeros, as the sink sends while nothing
++  // streams, was sent on as the pause bursts asked for once the stream streamed again, and the
++  // other way round)
++  if (m_pauseDuration == millis && m_pauseBursts == iecBursts)
+     return false;
++  m_pauseBursts = iecBursts;
+ 
+   switch (info.m_type)
+   {
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
+index 3237849..944bd80 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
++++ b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
+@@ -25,7 +25,11 @@ public:
+ 
+   void Pack(CAEStreamInfo &info, uint8_t* data, int size);
+   bool PackPause(CAEStreamInfo& info, double millis, bool iecBursts);
++  //! Clears what was packed; that a frame of the stream was packed is kept (HasPackedAudio())
+   void Reset();
++  //! Hades: whether a frame of the stream was packed since the packer was made (a pause of zeros
++  //! does not change it)
++  bool HasPackedAudio() const { return m_packedAudio; }
+   uint8_t* GetBuffer();
+   unsigned int GetSize() const;
+   static unsigned int GetOutputRate(const CAEStreamInfo& info);
+@@ -40,5 +44,7 @@ private:
+   unsigned int  m_dataSize = 0;
+   uint8_t       m_packedBuffer[MAX_IEC61937_PACKET];
+   double m_pauseDuration = 0;
++  bool m_pauseBursts = false; // (Hades) the last pause is pause bursts, not zeros
++  bool m_packedAudio = false; // (Hades)
+ };
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+index d1bd82c..4453720 100644
+--- a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
++++ b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+@@ -166,11 +166,15 @@ inline std::optional<double> HeldSilenceWaitMs(double deviceMs, double cacheMs,
+ 
+ //! Whether the sink packs a pause as IEC 61937 pause bursts (else as zeros, which the receiver
+ //! takes for the end of the stream): while a stream plays, and while a stream is paused with its
+-//! sound kept (held), once the sink has packed something of the stream (firstByte, the first byte
+-//! of the last packet the packer made, is not 0)
+-inline bool AsBursts(bool streaming, bool held, uint8_t firstByte)
++//! sound kept (held), once the sink has packed a frame of the stream (packedAudio,
++//! CAEBitstreamPacker::HasPackedAudio()). Kodi read that from the first byte of the last thing the
++//! packer made, which a pause of zeros sets to 0: after a seek, or a pause that kept nothing, with
++//! the device kept alive (the sink sends zeros while nothing streams), every pause went out as
++//! zeros until the first frame, half a second and more of them (the packets that the sync turns
++//! into pauses while it measures): the receiver lost the stream before its first sound.
++inline bool AsBursts(bool streaming, bool held, bool packedAudio)
+ {
+-  return (streaming || held) && firstByte != 0;
++  return (streaming || held) && packedAudio;
+ }
+ } // namespace PTPAUSE
+ } // namespace AE
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp
+index 619d498..0216e2f 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp
+@@ -9,6 +9,9 @@
+ #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+ 
++#include <algorithm>
++#include <vector>
++
+ #include <gtest/gtest.h>
+ 
+ TEST(TestAEBitstreamPacker, TrueHDOutputRate192kAt48k)
+@@ -82,3 +85,48 @@ TEST(TestAEBitstreamPacker, DTS512OutputChannels2)
+   CAEChannelInfo channels = CAEBitstreamPacker::GetOutputChannelMap(info);
+   EXPECT_EQ(2u, channels.Count());
+ }
++
++// Hades: a pause of the same length is packed again when it is asked as zeros after pause bursts,
++// or as pause bursts after zeros, and only re-used when it is the same
++TEST(TestAEBitstreamPacker, APauseIsReusedOnlyAsItWasAsked)
++{
++  CAEStreamInfo info;
++  info.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
++  info.m_sampleRate = 48000;
++  CAEBitstreamPacker packer;
++  const auto zeros = [&packer]
++  {
++    const uint8_t* b = packer.GetBuffer();
++    return packer.GetSize() > 0 &&
++           std::all_of(b, b + packer.GetSize(), [](uint8_t v) { return v == 0; });
++  };
++  EXPECT_TRUE(packer.PackPause(info, 32, false));
++  EXPECT_TRUE(zeros());
++  EXPECT_FALSE(packer.PackPause(info, 32, false));
++  EXPECT_TRUE(zeros());
++  EXPECT_TRUE(packer.PackPause(info, 32, true));
++  EXPECT_FALSE(zeros());
++  EXPECT_FALSE(packer.PackPause(info, 32, true));
++  EXPECT_TRUE(packer.PackPause(info, 32, false));
++  EXPECT_TRUE(zeros());
++}
++
++// Hades: that a frame of the stream was packed is kept through a pause of zeros and a Reset()
++TEST(TestAEBitstreamPacker, PackedAudioIsKept)
++{
++  CAEStreamInfo info;
++  info.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
++  info.m_sampleRate = 48000;
++  CAEBitstreamPacker packer;
++  EXPECT_FALSE(packer.HasPackedAudio());
++  packer.PackPause(info, 32, false);
++  EXPECT_FALSE(packer.HasPackedAudio());
++  std::vector<uint8_t> frame(2560, 0x5A);
++  frame[5] = 0;
++  packer.Pack(info, frame.data(), static_cast<int>(frame.size()));
++  EXPECT_TRUE(packer.HasPackedAudio());
++  packer.PackPause(info, 32, false);
++  EXPECT_TRUE(packer.HasPackedAudio());
++  packer.Reset();
++  EXPECT_TRUE(packer.HasPackedAudio());
++}
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+index 0bccd12..7e7a60a 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+@@ -219,12 +219,13 @@ TEST(TestPassthroughPause, TheSilenceOfAPauseStaysUnderTheSoundThatWasThere)
+ TEST(TestPassthroughPause, PauseBurstsWhileTheSoundIsKept)
+ {
+   for (const bool streaming : {false, true})
+-    for (const uint8_t first : {uint8_t{0}, uint8_t{0x72}, uint8_t{0xF8}})
++    for (const bool packed : {false, true})
+     {
+-      // not held: as Kodi has it (bool burst = m_extStreaming && (m_packer->GetBuffer()[0] != 0))
+-      EXPECT_EQ(streaming && first != 0, AsBursts(streaming, false, first));
++      // not held: as Kodi has it (bool burst = m_extStreaming && (m_packer->GetBuffer()[0] != 0)),
++      // with whether a frame was packed kept apart from what the packer made last
++      EXPECT_EQ(streaming && packed, AsBursts(streaming, false, packed));
+       // held: pause bursts once the stream was packed
+-      EXPECT_EQ(first != 0, AsBursts(streaming, true, first));
++      EXPECT_EQ(packed, AsBursts(streaming, true, packed));
+     }
+ }
+ 
+@@ -252,7 +253,7 @@ TEST(TestPassthroughPause, WhatGoesOutAroundAPauseIsIEC61937)
+     // paused, the sound kept: not streaming, held
+     for (int i = 0; i < 3; ++i)
+     {
+-      const bool burst = AsBursts(false, true, packer.GetBuffer()[0]);
++      const bool burst = AsBursts(false, true, packer.HasPackedAudio());
+       EXPECT_TRUE(burst);
+       EXPECT_EQ(i == 0, packer.PackPause(info, f.frameMs, burst)); // then the same one again
+       ExpectPause(packer.GetBuffer(), packer.GetSize(), periodBytes, f.frameMs, rate, f.repetition,
+@@ -262,7 +263,7 @@ TEST(TestPassthroughPause, WhatGoesOutAroundAPauseIsIEC61937)
+     // resumed: streaming; a gap of 7 ms and of a frame, then the stream
+     for (const int piece : {7, f.frameMs})
+     {
+-      const bool burst = AsBursts(true, false, packer.GetBuffer()[0]);
++      const bool burst = AsBursts(true, false, packer.HasPackedAudio());
+       EXPECT_TRUE(burst);
+       packer.PackPause(info, piece, burst);
+       ExpectPause(packer.GetBuffer(), packer.GetSize(), periodBytes, piece, rate, f.repetition,
+@@ -286,7 +287,7 @@ TEST(TestPassthroughPause, APauseThatDoesNotKeepTheSoundSendsZerosAsBefore)
+     frame[5] = 0;
+     CAEBitstreamPacker packer;
+     packer.Pack(info, frame.data(), static_cast<int>(frame.size()));
+-    const bool burst = AsBursts(false, false, packer.GetBuffer()[0]);
++    const bool burst = AsBursts(false, false, packer.HasPackedAudio());
+     EXPECT_FALSE(burst);
+     packer.PackPause(info, f.frameMs, burst);
+     ASSERT_GT(packer.GetSize(), 0u);
+@@ -295,9 +296,8 @@ TEST(TestPassthroughPause, APauseThatDoesNotKeepTheSoundSendsZerosAsBefore)
+   }
+ }
+ 
+-// A pause that kept the sound and is let go (a seek, a stop): the packer re-uses its last pause of
+-// the same length whatever it is asked for, so the sink resets it (HOLDDROPPED) for the silence
+-// that follows to be zeros, as after a pause that keeps nothing.
++// A pause that kept the sound and is let go (a seek, a stop): the silence that follows is zeros, as
++// after a pause that keeps nothing (the packer packs it again: it was pause bursts of the same length)
+ TEST(TestPassthroughPause, ThePauseBurstsOfAPauseLetGoAreNotSentOn)
+ {
+   for (const Format& f : FORMATS)
+@@ -308,16 +308,50 @@ TEST(TestPassthroughPause, ThePauseBurstsOfAPauseLetGoAreNotSentOn)
+     frame[5] = 0;
+     CAEBitstreamPacker packer;
+     packer.Pack(info, frame.data(), static_cast<int>(frame.size()));
+-    ASSERT_TRUE(packer.PackPause(info, f.frameMs, AsBursts(false, true, packer.GetBuffer()[0])));
++    ASSERT_TRUE(packer.PackPause(info, f.frameMs, AsBursts(false, true, packer.HasPackedAudio())));
+     ASSERT_EQ(0xF872, Word(packer.GetBuffer(), 0));
+-    // let go, not reset: the pause bursts again
+-    EXPECT_FALSE(packer.PackPause(info, f.frameMs, AsBursts(false, false, packer.GetBuffer()[0])));
+-    EXPECT_EQ(0xF872, Word(packer.GetBuffer(), 0));
+-    // reset: zeros
+-    packer.Reset();
+-    EXPECT_TRUE(packer.PackPause(info, f.frameMs, AsBursts(false, false, packer.GetBuffer()[0])));
++    // let go: zeros, packed again although the pause is as long
++    EXPECT_TRUE(packer.PackPause(info, f.frameMs, AsBursts(false, false, packer.HasPackedAudio())));
+     ASSERT_GT(packer.GetSize(), 0u);
+     const uint8_t* b = packer.GetBuffer();
+     EXPECT_TRUE(std::all_of(b, b + packer.GetSize(), [](uint8_t v) { return v == 0; }));
+   }
+ }
++
++// A seek, or a pause that kept nothing, with the device kept alive: the sink sends its silence as
++// zeros while nothing streams, and then, the stream streaming again, the packets that the sync
++// turns into pauses while it measures, as long as a frame (as its silence is). Those go out as
++// pause bursts, as before the seek: Kodi sent them as zeros until the first frame, the zeros of
++// the silence kept as the last thing packed (its first byte, 0, read as "nothing packed yet") and
++// sent on as the pause asked for (the same length).
++TEST(TestPassthroughPause, PausesAfterTheSilenceOfASeekArePauseBursts)
++{
++  for (const Format& f : FORMATS)
++  {
++    SCOPED_TRACE(f.dataType);
++    CAEStreamInfo info = Info(f);
++    const unsigned int rate = CAEBitstreamPacker::GetOutputRate(info);
++    const unsigned int frameSize = CAEBitstreamPacker::GetOutputChannelMap(info).Count() * 2;
++    const unsigned int periodBytes = f.repetition * frameSize;
++    std::vector<uint8_t> frame(f.frameBytes, 0x5A);
++    frame[5] = 0;
++    CAEBitstreamPacker packer;
++    packer.Reset();
++    packer.Pack(info, frame.data(), static_cast<int>(frame.size()));
++    // the seek: nothing streams, the silence of the sink (a frame long) is zeros
++    const bool silence = AsBursts(false, false, packer.HasPackedAudio());
++    EXPECT_FALSE(silence);
++    ASSERT_TRUE(packer.PackPause(info, f.frameMs, silence));
++    const uint8_t* b = packer.GetBuffer();
++    EXPECT_TRUE(std::all_of(b, b + packer.GetSize(), [](uint8_t v) { return v == 0; }));
++    // streaming again: the pauses of the sync, a frame long, are pause bursts
++    for (int i = 0; i < 2; ++i)
++    {
++      const bool burst = AsBursts(true, false, packer.HasPackedAudio());
++      EXPECT_TRUE(burst);
++      EXPECT_EQ(i == 0, packer.PackPause(info, f.frameMs, burst)); // then the same one again
++      ExpectPause(packer.GetBuffer(), packer.GetSize(), periodBytes, f.frameMs, rate, f.repetition,
++                  info.m_sampleRate);
++    }
++  }
++}
+-- 
+2.53.0
+

@@ -1,0 +1,559 @@
+From 7a3038973c772137da1156f9a957343083b4d4c8 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:50:47 +0000
+Subject: [PATCH] VideoPlayer: a DTS stream whose profile its demuxer did not
+ find is decided by its first frame
+
+FFmpeg decodes a frame of a DTS stream to know its profile, and gives up
+past its probe size or its analysis time: a Matroska file whose first
+DTS frame comes after 5 MB, an MPEG-TS stream beyond its probe, a live
+stream. The stream then opens with no profile, and the player took it
+for DTS (CAudioSinkAE::GetPassthroughStreamType()): the core of a DTS-HD
+Master Audio or High Resolution track passed through for the whole of
+it where the whole could, and passed through where the core fallback of
+DTS-HD (audiooutput.dtshdcorefallback) was off and the track had to be
+decoded.
+
+The player now reads the packets of such a stream, without giving them
+to its codec, until the first whole frame (CDTSFirstFrame, which reads
+it as the passthrough codec does: XLL is DTS-HD Master Audio, another
+extension DTS-HD High Resolution, a core alone DTS). The codec that this
+profile asks for, with the settings and checks of today, is then made
+(SwitchCodecIfNeeded(), CodecCheck::PROFILE), and the packets go back to
+the queue in their order, so that it gets all of them. The probe of the
+demuxer is not made longer: the frame is the first one that the player
+gets. A stream with no whole frame in its first 240 KiB goes on as
+before. A stream whose profile is known does not change.
+
+Tested with the real CVideoPlayerAudio, its codecs, CAudioSinkAE and the
+audio engine on a simulated HDMI output: each stream played with its
+profile known and with none. Before, DTS-HD MA and HRA went out as their
+core, also with the core fallback off; now the codec is the same as with
+the profile known, and so is every burst that goes out (95 of 95, from
+the first one). DTS, and DTS-HD MA with passthrough off or with its core
+allowed, do not change.
+
+Test: TestDTSFirstFrame.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   1 +
+ .../AudioEngine/Utils/AudioSettingsLive.h     |   4 +-
+ xbmc/cores/AudioEngine/Utils/DTSFirstFrame.h  | 144 +++++++++++++++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   1 +
+ .../Utils/test/TestDTSFirstFrame.cpp          | 145 ++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  64 ++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h     |  15 ++
+ 7 files changed, 373 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/DTSFirstFrame.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestDTSFirstFrame.cpp
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index da48b48..d25958f 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -61,6 +61,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AudioSettingsLive.h
+             Utils/AudioSettingsWatch.h
+             Utils/DialnormOverride.h
++            Utils/DTSFirstFrame.h
+             Utils/DownmixLevels.h
+             Utils/GpuClockHold.h
+             Utils/PackerMAT.h
+diff --git a/xbmc/cores/AudioEngine/Utils/AudioSettingsLive.h b/xbmc/cores/AudioEngine/Utils/AudioSettingsLive.h
+index 1ca47f8..aed56b8 100644
+--- a/xbmc/cores/AudioEngine/Utils/AudioSettingsLive.h
++++ b/xbmc/cores/AudioEngine/Utils/AudioSettingsLive.h
+@@ -49,6 +49,8 @@ enum class CodecCheck
+   PROPERTIES, //!< the stream or the display changed: passthrough on or off (as Kodi)
+   SETTINGS, //!< a setting of passthrough changed: also which passthrough (DTS-HD or its core)
+   DECODER, //!< a setting of the decoder changed: a decoder is opened again with it
++  PROFILE, //!< the stream's profile was found after it opened (DTSFirstFrame.h): also which
++  //!< passthrough, as for SETTINGS
+ };
+ 
+ //! The look a change of settings needs at the next frame; false: none
+@@ -83,7 +85,7 @@ inline bool Replace(CodecCheck check,
+     return true;
+   if (check == CodecCheck::DECODER)
+     return true;
+-  return check == CodecCheck::SETTINGS && newName != oldName;
++  return (check == CodecCheck::SETTINGS || check == CodecCheck::PROFILE) && newName != oldName;
+ }
+ 
+ //! Whether the engine's resampler of a stream is made again for settings that changed. Without
+diff --git a/xbmc/cores/AudioEngine/Utils/DTSFirstFrame.h b/xbmc/cores/AudioEngine/Utils/DTSFirstFrame.h
+new file mode 100644
+index 0000000..68c53f6
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/DTSFirstFrame.h
+@@ -0,0 +1,144 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: the profile of a DTS stream from its first frame, for a stream whose demuxer did not find
++// it. FFmpeg decodes a frame of the stream to know its profile, and gives up past its probe size
++// or its analysis time (a Matroska file whose first DTS frame comes after 5 MB, a live stream):
++// the stream then opens with no profile, and the player took it for DTS and passed its core
++// through, for the whole of it, also where the whole of DTS-HD could pass through.
++//
++// The frame is read as the passthrough codec reads it (CAEStreamParser, whole frames): a core with
++// an extension substream whose first asset is XLL is DTS-HD Master Audio; with another extension
++// (XBR, X96, XXCH, XCH or LBR), DTS-HD High Resolution, as FFmpeg's decoder says of them; a core
++// alone, DTS.
++
++#include "cores/AudioEngine/Utils/AEStreamInfo.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++
++extern "C"
++{
++#include <libavcodec/defs.h>
++}
++
++namespace KODI::AE
++{
++
++class CDTSFirstFrame
++{
++public:
++  //! What a stream may give before its profile is left as it is (taken for DTS, as before): two of
++  //! the largest frames that the parser takes (MAX_IEC61937_PACKET) and the bytes between them
++  static constexpr size_t MAX_BYTES = 4 * MAX_IEC61937_PACKET;
++
++  CDTSFirstFrame() { m_parser.SetExpectedType(CAEStreamInfo::STREAM_TYPE_DTS_512); }
++  ~CDTSFirstFrame() { delete[] m_frame; }
++  CDTSFirstFrame(const CDTSFirstFrame&) = delete;
++  CDTSFirstFrame& operator=(const CDTSFirstFrame&) = delete;
++
++  //! Reads the bytes of a packet: the profile (AV_PROFILE_DTS, AV_PROFILE_DTS_HD_HRA or
++  //! AV_PROFILE_DTS_HD_MA) once a whole frame has come, and from then on
++  std::optional<int> Feed(const uint8_t* data, size_t size)
++  {
++    while (!m_profile && size > 0 && m_bytes < MAX_BYTES)
++    {
++      unsigned int frameSize = m_frameAllocated;
++      const unsigned int take = static_cast<unsigned int>(std::min(size, MAX_BYTES - m_bytes));
++      const int used = m_parser.AddData(const_cast<uint8_t*>(data), take, &m_frame, &frameSize);
++      if (frameSize > 0)
++      {
++        m_frameAllocated = std::max(m_frameAllocated, frameSize);
++        m_profile = Profile(m_parser.GetDataType());
++      }
++      if (used <= 0)
++        break;
++      data += used;
++      size -= used;
++      m_bytes += used;
++    }
++    return m_profile;
++  }
++
++  //! No whole frame in MAX_BYTES: the profile stays unknown
++  bool GaveUp() const { return !m_profile && m_bytes >= MAX_BYTES; }
++  //! How many bytes it read
++  size_t Bytes() const { return m_bytes; }
++
++  //! For the stream after a seek (what it read belongs to another place of it)
++  void Reset()
++  {
++    m_parser.Reset();
++    m_bytes = 0;
++    m_profile.reset();
++  }
++
++  //! Whether a stream's profile is one of DTS (what FFmpeg's decoder says of a frame of it); any
++  //! other value is no profile found
++  static bool Known(int profile)
++  {
++    switch (profile)
++    {
++      case AV_PROFILE_DTS:
++      case AV_PROFILE_DTS_ES:
++      case AV_PROFILE_DTS_96_24:
++      case AV_PROFILE_DTS_HD_HRA:
++      case AV_PROFILE_DTS_HD_MA:
++      case AV_PROFILE_DTS_HD_MA_X:
++      case AV_PROFILE_DTS_HD_MA_X_IMAX:
++      case AV_PROFILE_DTS_EXPRESS:
++        return true;
++      default:
++        return false;
++    }
++  }
++
++  static const char* Name(int profile)
++  {
++    switch (profile)
++    {
++      case AV_PROFILE_DTS_HD_MA:
++        return "DTS-HD Master Audio";
++      case AV_PROFILE_DTS_HD_HRA:
++        return "DTS-HD High Resolution";
++      default:
++        return "DTS";
++    }
++  }
++
++private:
++  static std::optional<int> Profile(CAEStreamInfo::DataType type)
++  {
++    switch (type)
++    {
++      case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
++        return AV_PROFILE_DTS_HD_MA;
++      case CAEStreamInfo::STREAM_TYPE_DTSHD:
++        return AV_PROFILE_DTS_HD_HRA;
++      case CAEStreamInfo::STREAM_TYPE_DTS_512:
++      case CAEStreamInfo::STREAM_TYPE_DTS_1024:
++      case CAEStreamInfo::STREAM_TYPE_DTS_2048:
++        return AV_PROFILE_DTS;
++      default:
++        return std::nullopt;
++    }
++  }
++
++  CAEStreamParser m_parser;
++  //! the parser's copy of the frame (it allocates it, it is freed here)
++  uint8_t* m_frame = nullptr;
++  unsigned int m_frameAllocated = 0;
++  size_t m_bytes = 0;
++  std::optional<int> m_profile;
++};
++
++} // namespace KODI::AE
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index 4b38091..945d9a8 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEPackIEC61937.cpp
+             TestAEPcmChannels.cpp
+             TestAEStreamParser.cpp
++            TestDTSFirstFrame.cpp
+             TestEAC3Burst.cpp
+             TestAudioPresentationAC3.cpp
+             TestGpuClockHold.cpp
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestDTSFirstFrame.cpp b/xbmc/cores/AudioEngine/Utils/test/TestDTSFirstFrame.cpp
+new file mode 100644
+index 0000000..66b087a
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestDTSFirstFrame.cpp
+@@ -0,0 +1,145 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/DTSFirstFrame.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using KODI::AE::CDTSFirstFrame;
++
++namespace
++{
++// the frames of TestAEStreamParser.cpp: a 16-bit big-endian DTS core of 512 samples at 48 kHz, 5.1
++std::vector<uint8_t> CoreFrame()
++{
++  std::vector<uint8_t> frame(2012, 0);
++  const uint8_t header[] = {0x7F, 0xFE, 0x80, 0x01, 0x00, 0x3C, 0x7D, 0xB2, 0x77, 0x00, 0x02};
++  std::copy(std::begin(header), std::end(header), frame.begin());
++  return frame;
++}
++
++// ... and an extension substream whose first asset starts with the sync word given
++std::vector<uint8_t> WithExtension(const std::vector<uint8_t>& sync)
++{
++  std::vector<uint8_t> frame = CoreFrame();
++  std::vector<uint8_t> ext(1000, 0);
++  const uint8_t header[] = {0x64, 0x58, 0x20, 0x25, 0x00, 0x01, 0xE0, 0x7C, 0xE0};
++  std::copy(std::begin(header), std::end(header), ext.begin());
++  std::copy(sync.begin(), sync.end(), ext.begin() + 16);
++  frame.insert(frame.end(), ext.begin(), ext.end());
++  return frame;
++}
++
++const std::vector<uint8_t> XLL{0x41, 0xA2, 0x95, 0x47};
++const std::vector<uint8_t> XBR{0x65, 0x5E, 0x31, 0x5E};
++const std::vector<uint8_t> X96{0x1D, 0x95, 0xF2, 0x62};
++
++std::vector<uint8_t> Twice(const std::vector<uint8_t>& frame)
++{
++  std::vector<uint8_t> stream(frame);
++  stream.insert(stream.end(), frame.begin(), frame.end());
++  return stream;
++}
++
++//! What it says after the stream is given in packets of \p packet bytes
++std::optional<int> Read(CDTSFirstFrame& first, const std::vector<uint8_t>& stream, size_t packet)
++{
++  std::optional<int> profile;
++  for (size_t at = 0; at < stream.size() && !profile; at += packet)
++    profile = first.Feed(stream.data() + at, std::min(packet, stream.size() - at));
++  return profile;
++}
++} // namespace
++
++TEST(TestDTSFirstFrame, MasterAudioFromItsFirstFrame)
++{
++  CDTSFirstFrame first;
++  const std::vector<uint8_t> frame = WithExtension(XLL);
++  EXPECT_EQ(AV_PROFILE_DTS_HD_MA, first.Feed(frame.data(), frame.size()));
++  EXPECT_EQ(frame.size(), first.Bytes());
++}
++
++TEST(TestDTSFirstFrame, HighResolutionFromItsFirstFrame)
++{
++  for (const auto& sync : {XBR, X96})
++  {
++    CDTSFirstFrame first;
++    const std::vector<uint8_t> frame = WithExtension(sync);
++    EXPECT_EQ(AV_PROFILE_DTS_HD_HRA, first.Feed(frame.data(), frame.size()));
++  }
++}
++
++// a core alone counts once the next frame starts where it ends (CAEStreamParser::SyncDTS())
++TEST(TestDTSFirstFrame, DtsOnceTheNextFrameStarts)
++{
++  CDTSFirstFrame first;
++  const std::vector<uint8_t> frame = CoreFrame();
++  EXPECT_FALSE(first.Feed(frame.data(), frame.size()));
++  EXPECT_FALSE(first.GaveUp());
++  EXPECT_EQ(AV_PROFILE_DTS, first.Feed(frame.data(), frame.size()));
++}
++
++TEST(TestDTSFirstFrame, AFrameInManyPackets)
++{
++  for (size_t packet : {1u, 100u, 2011u, 2012u, 3011u})
++  {
++    CDTSFirstFrame first;
++    EXPECT_EQ(AV_PROFILE_DTS_HD_MA, Read(first, Twice(WithExtension(XLL)), packet)) << packet;
++  }
++}
++
++// a stream that starts in the middle of a frame: the first whole one
++TEST(TestDTSFirstFrame, FromTheMiddleOfAFrame)
++{
++  CDTSFirstFrame first;
++  std::vector<uint8_t> stream = WithExtension(XLL);
++  stream.erase(stream.begin(), stream.begin() + 700);
++  const std::vector<uint8_t> frame = WithExtension(XLL);
++  stream.insert(stream.end(), frame.begin(), frame.end());
++  stream.insert(stream.end(), frame.begin(), frame.end());
++  EXPECT_EQ(AV_PROFILE_DTS_HD_MA, Read(first, stream, 1500));
++}
++
++// no whole frame: it gives up after MAX_BYTES, and says nothing
++TEST(TestDTSFirstFrame, GivesUp)
++{
++  CDTSFirstFrame first;
++  const std::vector<uint8_t> noise(70000, 0x5A);
++  for (int i = 0; i < 4; ++i)
++    EXPECT_FALSE(first.Feed(noise.data(), noise.size()));
++  EXPECT_TRUE(first.GaveUp());
++  EXPECT_EQ(CDTSFirstFrame::MAX_BYTES, first.Bytes());
++  EXPECT_FALSE(first.Feed(noise.data(), noise.size()));
++}
++
++// after a seek, what it read before does not count
++TEST(TestDTSFirstFrame, Reset)
++{
++  CDTSFirstFrame first;
++  const std::vector<uint8_t> ma = WithExtension(XLL);
++  EXPECT_FALSE(first.Feed(ma.data(), 1500));
++  first.Reset();
++  EXPECT_EQ(0u, first.Bytes());
++  const std::vector<uint8_t> hra = WithExtension(XBR);
++  EXPECT_EQ(AV_PROFILE_DTS_HD_HRA, first.Feed(hra.data(), hra.size()));
++}
++
++TEST(TestDTSFirstFrame, Known)
++{
++  EXPECT_FALSE(CDTSFirstFrame::Known(AV_PROFILE_UNKNOWN));
++  EXPECT_FALSE(CDTSFirstFrame::Known(0));
++  for (int profile : {AV_PROFILE_DTS, AV_PROFILE_DTS_ES, AV_PROFILE_DTS_96_24,
++                      AV_PROFILE_DTS_HD_HRA, AV_PROFILE_DTS_HD_MA, AV_PROFILE_DTS_HD_MA_X,
++                      AV_PROFILE_DTS_HD_MA_X_IMAX, AV_PROFILE_DTS_EXPRESS})
++    EXPECT_TRUE(CDTSFirstFrame::Known(profile)) << profile;
++}
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 0db5bb5..a63f343 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -15,6 +15,7 @@
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+ #include "cores/AudioEngine/Utils/AudioSettingsWatch.h"
++#include "cores/AudioEngine/Utils/DTSFirstFrame.h"
+ #include "cores/AudioEngine/Utils/DownmixLevels.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+@@ -337,6 +338,11 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints,
+   /* store our stream hints */
+   m_streaminfo = hints;
+   m_hintChannels = hints.channels; // (Hades: SwitchCodecIfNeeded())
++  // Hades: see m_dtsFirstFrame
++  m_dtsHeld.clear();
++  m_dtsFirstFrame.reset();
++  if (hints.codec == AV_CODEC_ID_DTS && !KODI::AE::CDTSFirstFrame::Known(hints.profile))
++    m_dtsFirstFrame = std::make_unique<KODI::AE::CDTSFirstFrame>();
+   m_presentation.Reset(PresentationCodec(hints.codec));
+   PublishPresentation(m_presentation.Get());
+ 
+@@ -404,6 +410,8 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
+ 
+   // shut down the adio_decode thread and wait for it
+   StopThread(); // will set this->m_bStop to true
++  m_dtsHeld.clear(); // (Hades: see m_dtsFirstFrame)
++  m_dtsFirstFrame.reset();
+ 
+   // destroy audio device
+   CLog::Log(LOGINFO, "Closing audio device");
+@@ -588,6 +596,10 @@ void CVideoPlayerAudio::Process()
+     }
+     else if (pMsg->IsType(CDVDMsg::GENERAL_RESET))
+     {
++      // (Hades: see m_dtsFirstFrame)
++      m_dtsHeld.clear();
++      if (m_dtsFirstFrame)
++        m_dtsFirstFrame->Reset();
+       if (m_pAudioCodec)
+         m_pAudioCodec->Reset();
+       m_audioSink.Flush();
+@@ -599,6 +611,10 @@ void CVideoPlayerAudio::Process()
+     else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))
+     {
+       bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
++      // (Hades: see m_dtsFirstFrame)
++      m_dtsHeld.clear();
++      if (m_dtsFirstFrame)
++        m_dtsFirstFrame->Reset();
+       m_audioSink.Flush();
+       m_stalled = true;
+       m_audioClock = 0;
+@@ -659,6 +675,13 @@ void CVideoPlayerAudio::Process()
+     }
+     else if (pMsg->IsType(CDVDMsg::DEMUXER_PACKET))
+     {
++      // Hades: see m_dtsFirstFrame
++      if (m_dtsFirstFrame)
++      {
++        HoldForDtsProfile(pMsg);
++        continue;
++      }
++
+       DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
+       bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
+ 
+@@ -1040,6 +1063,47 @@ void CVideoPlayerAudio::KeepStreamInfo()
+   }
+ }
+ 
++void CVideoPlayerAudio::HoldForDtsProfile(const std::shared_ptr<CDVDMsg>& msg)
++{
++  // Hades: the packets of the stream wait until its first whole frame (see m_dtsFirstFrame), so
++  // that the codec that its profile asks for has all of them. A stream that gives no whole frame
++  // in CDTSFirstFrame::MAX_BYTES goes on as before: taken for DTS.
++  const auto packetMsg = std::static_pointer_cast<CDVDMsgDemuxerPacket>(msg);
++  const DemuxPacket* packet = packetMsg->GetPacket();
++  m_dtsHeld.push_back(msg);
++  std::optional<int> profile;
++  if (!packetMsg->GetPacketDrop() && packet && packet->pData && packet->iSize > 0)
++    profile = m_dtsFirstFrame->Feed(packet->pData, static_cast<size_t>(packet->iSize));
++  if (!profile && !m_dtsFirstFrame->GaveUp())
++    return;
++
++  const size_t read = m_dtsFirstFrame->Bytes();
++  m_dtsFirstFrame.reset();
++  const std::string before = m_pAudioCodec->GetName();
++  if (profile)
++  {
++    m_streaminfo.profile = *profile;
++    const bool switched = SwitchCodecIfNeeded(LIVEAUDIO::SETTINGS::CodecCheck::PROFILE);
++    CLog::Log(LOGINFO,
++              "CVideoPlayerAudio: the demuxer did not find the profile of this DTS stream: its "
++              "first frame says {} ({} bytes read before any went to the codec): {}",
++              KODI::AE::CDTSFirstFrame::Name(*profile), read,
++              switched ? "it goes to " + m_pAudioCodec->GetName() + " in place of " + before
++                       : "it stays with " + before);
++  }
++  else
++    CLog::Log(LOGINFO,
++              "CVideoPlayerAudio: the demuxer did not find the profile of this DTS stream, and "
++              "its first {} bytes hold no whole frame: it is taken for DTS, as before ({})",
++              read, before);
++
++  // the packets go back to the queue as they were, the oldest one to be taken first
++  // (PutBack() puts a packet where the next one is taken)
++  for (auto it = m_dtsHeld.rbegin(); it != m_dtsHeld.rend(); ++it)
++    m_messageQueue.PutBack(*it);
++  m_dtsHeld.clear();
++}
++
+ void CVideoPlayerAudio::SetupOutput(const DVDAudioFrame& audioframe)
+ {
+   if (m_speed)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index 2725b0e..ae564b6 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -23,10 +23,16 @@
+ #include <atomic>
+ #include <chrono>
+ #include <list>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <utility>
++#include <vector>
+ 
++namespace KODI::AE
++{
++class CDTSFirstFrame;
++}
+ 
+ class CVideoPlayer;
+ class CDVDAudioCodec;
+@@ -101,6 +107,8 @@ protected:
+   void PublishStreamInfo(const DVDAudioFrame& audioframe);
+   //! Hades: tells it again where the audio engine cleared it (see m_streamInfoSaid)
+   void KeepStreamInfo();
++  //! Hades: takes a packet of a DTS stream whose profile is not known (see m_dtsFirstFrame)
++  void HoldForDtsProfile(const std::shared_ptr<CDVDMsg>& msg);
+ 
+   CDVDMessageQueue m_messageQueue;
+   CDVDMessageQueue& m_messageParent;
+@@ -110,6 +118,13 @@ protected:
+   //! Hades: the channels of the stream as its demuxer gave them (m_streaminfo.channels is what
+   //! the codec gave out, SwitchCodecIfNeeded())
+   int m_hintChannels{0};
++  //! Hades: a DTS stream whose demuxer did not find its profile (DTSFirstFrame.h). Its packets
++  //! wait here, read and not given to the codec, until its first whole frame says the profile;
++  //! the codec that the profile asks for is then made, and the packets go back to the queue, in
++  //! their order, for it. Read and written on the thread of this player (and in CloseStream(),
++  //! once it has ended).
++  std::unique_ptr<KODI::AE::CDTSFirstFrame> m_dtsFirstFrame;
++  std::vector<std::shared_ptr<CDVDMsg>> m_dtsHeld;
+ 
+   double m_audioClock;
+ 
+-- 
+2.53.0
+

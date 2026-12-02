@@ -52,7 +52,8 @@ make_target() {
   # and only --target=x86_64-pc-linux; it replaces the prebuilt syslinux EFI loader as
   # bootx64.efi
   # Hades: with the line of Hades for its .sbat section (sbat.hades.csv.in), which configure appends to the sbat.csv
-  # that it makes with GRUB's own line at the generation of this release (GLOBAL_SBAT_LEVEL of configure.ac)
+  # that it makes with GRUB's own line at the generation of configure.ac (GLOBAL_SBAT_LEVEL: 7 since grub-9004, the one
+  # that shim's SbatLevel asks for; 2.16, which holds the fix that it stands for, says 6)
   mkdir -p ${PKG_BUILD}/.x86_64-efi
   sed -e "s/@GRUB_VERSION@/${PKG_VERSION}/" ${PKG_DIR}/sbat.hades.csv.in >${PKG_BUILD}/sbat.hades.csv
   (
@@ -103,9 +104,9 @@ makeinstall_target() {
   ) || die "grub: the memdisk of the fonts could not be made"
 
   # Hades: with a .sbat section (SBAT: the generation numbers by which shim refuses a boot loader with known holes,
-  # in a start with Secure Boot): GRUB's own line at the generation of this release and the line of Hades. GRUB reads
-  # nothing of it; without Secure Boot it starts as before. grub-mkimage checks GRUB's line against the generation of
-  # this release. memdisk and tar read the memdisk of the fonts (above). -p comes after -m: -m sets the prefix to
+  # in a start with Secure Boot): GRUB's own line (at the generation of configure.ac) and the line of Hades. GRUB reads
+  # nothing of it; without Secure Boot it starts as before. grub-mkimage only warns when GRUB's line is not of that
+  # generation; the check below stops the build. memdisk and tar read the memdisk of the fonts (above). -p comes after -m: -m sets the prefix to
   # (memdisk)/boot/grub (util/grub-mkimage.c), and GRUB would then look for its grub.cfg there and stop at its prompt.
   ${PKG_BUILD}/.${HOST_NAME}/grub-mkimage -d ${PKG_BUILD}/.x86_64-efi/grub-core -o bootx64.efi -O x86_64-efi \
     --sbat ${PKG_BUILD}/.x86_64-efi/grub-core/sbat.csv -m ${PKG_BUILD}/memdisk.tar -p /EFI/BOOT \

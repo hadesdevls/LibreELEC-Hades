@@ -1,0 +1,2967 @@
+From e37692f9ff30e7f569ebfe0a0eacc5c36a3267ee Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:34:36 +0000
+Subject: [PATCH] [VideoPlayer] Subtitles of a file follow the speech of the
+ sound
+
+Subtitles added from a file or downloaded are often timed for another
+release of the film: a fixed delay, another frame rate (25 fps against
+23.976 fps) or cuts. While the video plays, a thread of its own decodes
+the sound track a second time (whatever goes to the speakers or to the
+receiver: the 5.1 presentation of TrueHD, the core of DTS-HD), finds the
+speech in the centre channel, or in the centre of left and right, with
+libfvad (WebRTC's voice activity detector), and matches the lines of the
+file to it: one shift at each of the usual ratios of frame rates, then
+the parts with a shift of their own (dynamic programming over the
+lines), and the start of each line on the start of speech.
+
+Nothing moves until the best shift stands out of all the others searched
+and two matches in a row agree; then the lines are moved in libass, a
+notification says by how much and kodi.log has the detail. The subtitle
+delay of the player still adds to it.
+
+Settings > Player > Subtitles has "Match subtitles to the speech" (on).
+The subtitle settings of the player turn it off for one video, which puts
+the lines back at the times of the file, and say what it does.
+Subtitles inside the video and image subtitles are not changed. Without
+libfvad (ENABLE_FVAD) it is not built.
+---
+ CMakeLists.txt                                |   1 +
+ .../resources/strings.po                      |  77 ++
+ .../resource.language.en_gb/strings.po        |  77 ++
+ .../resource.language.es_ar/strings.po        |  78 ++
+ .../resource.language.es_es/strings.po        |  78 ++
+ .../resource.language.es_mx/strings.po        |  78 ++
+ cmake/modules/FindFvad.cmake                  |  30 +
+ cmake/treedata/common/videoplayer.txt         |   1 +
+ system/settings/settings.xml                  |   7 +
+ xbmc/application/ApplicationPlayer.cpp        |  22 +
+ xbmc/application/ApplicationPlayer.h          |   4 +
+ .../DVDSubtitles/DVDSubtitlesLibass.cpp       |  25 +
+ .../DVDSubtitles/DVDSubtitlesLibass.h         |   8 +
+ .../VideoPlayer/SubtitleSpeech/CMakeLists.txt |  13 +
+ .../SubtitleSpeech/SpeechAlign.cpp            | 659 +++++++++++++++++
+ .../VideoPlayer/SubtitleSpeech/SpeechAlign.h  | 147 ++++
+ .../SubtitleSpeech/SpeechDetector.cpp         | 207 ++++++
+ .../SubtitleSpeech/SpeechDetector.h           |  93 +++
+ .../SubtitleSpeech/SubtitleSpeechSync.cpp     | 698 ++++++++++++++++++
+ .../SubtitleSpeech/SubtitleSpeechSync.h       | 130 ++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  22 +
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  12 +
+ .../cores/VideoPlayer/VideoPlayerSubtitle.cpp |  13 +
+ xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h  |   8 +
+ xbmc/settings/Settings.h                      |   2 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   4 +
+ .../dialogs/GUIDialogSubtitleSettings.cpp     |  22 +
+ .../video/dialogs/GUIDialogSubtitleSettings.h |   1 +
+ 28 files changed, 2517 insertions(+)
+ create mode 100644 cmake/modules/FindFvad.cmake
+ create mode 100644 xbmc/cores/VideoPlayer/SubtitleSpeech/CMakeLists.txt
+ create mode 100644 xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.h
+ create mode 100644 xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechDetector.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechDetector.h
+ create mode 100644 xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1324ea9..c6ed75a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -284,6 +284,7 @@ set(optional_deps Alsa>=1.0.27
+                   CAP
+                   CEC>=7.0.0
+                   DBus
++                  Fvad
+                   Iso9660pp>=2.1.0
+                   LCMS2>=2.10
+                   LircClient
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 46de314..08e0207 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29195,4 +29195,81 @@ msgid "Off (the default): sound that Hades decodes goes out in no more channels
+ #: xbmc/windowing/gbm/WinSystemGbm.cpp
+ msgctxt "#63401"
+ msgid "This TV input takes Dolby Vision only as Low-Latency (its game mode), so Hades adapts the picture to the TV. To have the TV adapt it itself, as its own player does, turn off the game settings of that input."
++
++#. Hades: label of setting "subtitles.hadesspeechsync" (Player > Subtitles) and of its toggle for one video in the subtitle settings of the player; translated in Estuary (#55600)
++#: system/settings/settings.xml
++msgctxt "#63600"
++msgid "Match subtitles to the speech"
++msgstr ""
++
++#. Hades: help of setting "subtitles.hadesspeechsync"; translated in Estuary (#55601)
++#: system/settings/settings.xml
++msgctxt "#63601"
++msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgstr ""
++
++#. Hades: heading of the notification when subtitles of a file were moved to the speech; translated in Estuary (#55602)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63602"
++msgid "Subtitles matched to the speech"
++msgstr ""
++
++#. Hades: the subtitles were moved earlier by {0} seconds; translated in Estuary (#55603)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63603"
++msgid "{0:.1f} s earlier"
++msgstr ""
++
++#. Hades: the subtitles were moved later by {0} seconds; translated in Estuary (#55604)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63604"
++msgid "{0:.1f} s later"
++msgstr ""
++
++#. Hades: the subtitles were timed for another frame rate; {0} is like "25 fps to 23.976 fps" (not translated); translated in Estuary (#55605)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63605"
++msgid "timing from {0}"
++msgstr ""
++
++#. Hades: the subtitles were matched in {0} parts of the film (cuts of another version); translated in Estuary (#55606)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63606"
++msgid "{0} parts"
++msgstr ""
++
++#. Hades: label of what the speech sync does, in the subtitle settings of the player; translated in Estuary (#55607)
++#: xbmc/video/dialogs/GUIDialogSubtitleSettings.cpp
++msgctxt "#63607"
++msgid "Speech match"
++msgstr ""
++
++#. Hades: the speech sync is listening, {0} seconds of sound heard so far; translated in Estuary (#55608)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63608"
++msgid "Listening to the speech ({0} s heard)"
++msgstr ""
++
++#. Hades: the sound track cannot be decoded for the speech sync; translated in Estuary (#55609)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63609"
++msgid "Not available for this sound track"
++msgstr ""
++
++#. Hades: the speech sync is off; translated in Estuary (#55610)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63610"
++msgid "Off"
++msgstr ""
++
++#. Hades: the subtitles shown are not from a text file: the speech sync does not apply; translated in Estuary (#55611)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63611"
++msgid "For subtitles from a file"
++msgstr ""
++
++#. Hades: the subtitles were already in step with the speech: nothing moved; translated in Estuary (#55612)
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++msgctxt "#63612"
++msgid "In step with the speech"
+ msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index d6c5694..d50b99a 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7051,4 +7051,81 @@ msgstr ""
+ #. Hades, in the row "Bitrate now" of the player information, after the bitrate now: the average bitrate of the whole file (its size over its length: the video, the sound and the rest), followed by its value in Mb/s ("24.0 Mb/s, file average 30.1 Mb/s")
+ msgctxt "#55533"
+ msgid "file average"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "subtitles.hadesspeechsync" (Player > Subtitles) and of its toggle for one video in the subtitle settings of the player (core #63600)
++msgctxt "#55600"
++msgid "Match subtitles to the speech"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: help of setting "subtitles.hadesspeechsync" (core #63601)
++msgctxt "#55601"
++msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: heading of the notification when subtitles of a file were moved to the speech (core #63602)
++msgctxt "#55602"
++msgid "Subtitles matched to the speech"
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were moved earlier by {0} seconds (core #63603)
++msgctxt "#55603"
++msgid "{0:.1f} s earlier"
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were moved later by {0} seconds (core #63604)
++msgctxt "#55604"
++msgid "{0:.1f} s later"
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were timed for another frame rate; {0} is like "25 fps to 23.976 fps" (not translated) (core #63605)
++msgctxt "#55605"
++msgid "timing from {0}"
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were matched in {0} parts of the film (cuts of another version) (core #63606)
++msgctxt "#55606"
++msgid "{0} parts"
++msgstr ""
++
++#: xbmc/video/dialogs/GUIDialogSubtitleSettings.cpp
++#. Hades: label of what the speech sync does, in the subtitle settings of the player (core #63607)
++msgctxt "#55607"
++msgid "Speech match"
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the speech sync is listening, {0} seconds of sound heard so far (core #63608)
++msgctxt "#55608"
++msgid "Listening to the speech ({0} s heard)"
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the sound track cannot be decoded for the speech sync (core #63609)
++msgctxt "#55609"
++msgid "Not available for this sound track"
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the speech sync is off (core #63610)
++msgctxt "#55610"
++msgid "Off"
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles shown are not from a text file: the speech sync does not apply (core #63611)
++msgctxt "#55611"
++msgid "For subtitles from a file"
++msgstr ""
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were already in step with the speech: nothing moved (core #63612)
++msgctxt "#55612"
++msgid "In step with the speech"
+ msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 76bcee2..78555a0 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -6859,3 +6859,81 @@ msgstr "Cómo llega un video 3D a tu pantalla. Igual que la película, el valor
+ msgctxt "#55533"
+ msgid "file average"
+ msgstr "media del archivo"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "subtitles.hadesspeechsync" (Player > Subtitles) and of its toggle for one video in the subtitle settings of the player (core #63600)
++msgctxt "#55600"
++msgid "Match subtitles to the speech"
++msgstr "Sincronizar los subtítulos con el habla"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "subtitles.hadesspeechsync" (core #63601)
++msgctxt "#55601"
++msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgstr "Los subtítulos que agregás desde un archivo o que descargás se mueven, mientras se reproduce el video, para que aparezcan con los diálogos: Hades escucha el habla del sonido y corrige un retraso fijo, los subtítulos hechos para otra velocidad de imagen (como 25 fps frente a 23,976 fps) y los cortes de otra versión de la película. No se mueve nada hasta que la coincidencia es segura, normalmente en los primeros minutos de diálogo, y un aviso dice lo que se hizo. El retraso de subtítulos que pongas se sigue sumando, y se puede desactivar para un video en los ajustes de subtítulos del reproductor. Los subtítulos que vienen dentro del video no se tocan."
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: heading of the notification when subtitles of a file were moved to the speech (core #63602)
++msgctxt "#55602"
++msgid "Subtitles matched to the speech"
++msgstr "Subtítulos sincronizados con el habla"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were moved earlier by {0} seconds (core #63603)
++msgctxt "#55603"
++msgid "{0:.1f} s earlier"
++msgstr "{0:.1f} s antes"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were moved later by {0} seconds (core #63604)
++msgctxt "#55604"
++msgid "{0:.1f} s later"
++msgstr "{0:.1f} s después"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were timed for another frame rate; {0} is like "25 fps to 23.976 fps" (not translated) (core #63605)
++msgctxt "#55605"
++msgid "timing from {0}"
++msgstr "tiempos de {0}"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were matched in {0} parts of the film (cuts of another version) (core #63606)
++msgctxt "#55606"
++msgid "{0} parts"
++msgstr "{0} partes"
++
++#: xbmc/video/dialogs/GUIDialogSubtitleSettings.cpp
++#. Hades: label of what the speech sync does, in the subtitle settings of the player (core #63607)
++msgctxt "#55607"
++msgid "Speech match"
++msgstr "Sincronía con el habla"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the speech sync is listening, {0} seconds of sound heard so far (core #63608)
++msgctxt "#55608"
++msgid "Listening to the speech ({0} s heard)"
++msgstr "Escuchando el habla ({0} s oídos)"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the sound track cannot be decoded for the speech sync (core #63609)
++msgctxt "#55609"
++msgid "Not available for this sound track"
++msgstr "No disponible para esta pista de sonido"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the speech sync is off (core #63610)
++msgctxt "#55610"
++msgid "Off"
++msgstr "Desactivada"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles shown are not from a text file: the speech sync does not apply (core #63611)
++msgctxt "#55611"
++msgid "For subtitles from a file"
++msgstr "Para subtítulos de un archivo"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were already in step with the speech: nothing moved (core #63612)
++msgctxt "#55612"
++msgid "In step with the speech"
++msgstr "Ya coinciden con el habla"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index e2fc1c3..23759fc 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -6867,3 +6867,81 @@ msgstr "Cómo llega un vídeo 3D a tu pantalla. Igual que la película, el valor
+ msgctxt "#55533"
+ msgid "file average"
+ msgstr "media del archivo"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "subtitles.hadesspeechsync" (Player > Subtitles) and of its toggle for one video in the subtitle settings of the player (core #63600)
++msgctxt "#55600"
++msgid "Match subtitles to the speech"
++msgstr "Sincronizar los subtítulos con el habla"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "subtitles.hadesspeechsync" (core #63601)
++msgctxt "#55601"
++msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgstr "Los subtítulos que añades desde un archivo o que descargas se mueven, mientras se reproduce el vídeo, para que aparezcan con los diálogos: Hades escucha el habla del sonido y corrige un retraso fijo, los subtítulos hechos para otra velocidad de imagen (como 25 fps frente a 23,976 fps) y los cortes de otra versión de la película. No se mueve nada hasta que la coincidencia es segura, normalmente en los primeros minutos de diálogo, y un aviso dice lo que se hizo. El retraso de subtítulos que pongas se sigue sumando, y se puede desactivar para un vídeo en los ajustes de subtítulos del reproductor. Los subtítulos que vienen dentro del vídeo no se tocan."
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: heading of the notification when subtitles of a file were moved to the speech (core #63602)
++msgctxt "#55602"
++msgid "Subtitles matched to the speech"
++msgstr "Subtítulos sincronizados con el habla"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were moved earlier by {0} seconds (core #63603)
++msgctxt "#55603"
++msgid "{0:.1f} s earlier"
++msgstr "{0:.1f} s antes"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were moved later by {0} seconds (core #63604)
++msgctxt "#55604"
++msgid "{0:.1f} s later"
++msgstr "{0:.1f} s después"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were timed for another frame rate; {0} is like "25 fps to 23.976 fps" (not translated) (core #63605)
++msgctxt "#55605"
++msgid "timing from {0}"
++msgstr "tiempos de {0}"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were matched in {0} parts of the film (cuts of another version) (core #63606)
++msgctxt "#55606"
++msgid "{0} parts"
++msgstr "{0} partes"
++
++#: xbmc/video/dialogs/GUIDialogSubtitleSettings.cpp
++#. Hades: label of what the speech sync does, in the subtitle settings of the player (core #63607)
++msgctxt "#55607"
++msgid "Speech match"
++msgstr "Sincronía con el habla"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the speech sync is listening, {0} seconds of sound heard so far (core #63608)
++msgctxt "#55608"
++msgid "Listening to the speech ({0} s heard)"
++msgstr "Escuchando el habla ({0} s oídos)"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the sound track cannot be decoded for the speech sync (core #63609)
++msgctxt "#55609"
++msgid "Not available for this sound track"
++msgstr "No disponible para esta pista de sonido"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the speech sync is off (core #63610)
++msgctxt "#55610"
++msgid "Off"
++msgstr "Desactivada"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles shown are not from a text file: the speech sync does not apply (core #63611)
++msgctxt "#55611"
++msgid "For subtitles from a file"
++msgstr "Para subtítulos de un archivo"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were already in step with the speech: nothing moved (core #63612)
++msgctxt "#55612"
++msgid "In step with the speech"
++msgstr "Ya coinciden con el habla"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index f7f5998..8e77fe8 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -6867,3 +6867,81 @@ msgstr "Cómo llega un video 3D a tu pantalla. Igual que en película, el valor
+ msgctxt "#55533"
+ msgid "file average"
+ msgstr "media del archivo"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "subtitles.hadesspeechsync" (Player > Subtitles) and of its toggle for one video in the subtitle settings of the player (core #63600)
++msgctxt "#55600"
++msgid "Match subtitles to the speech"
++msgstr "Sincronizar los subtítulos con el habla"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "subtitles.hadesspeechsync" (core #63601)
++msgctxt "#55601"
++msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgstr "Los subtítulos que agregas desde un archivo o que descargas se mueven, mientras se reproduce el video, para que aparezcan con los diálogos: Hades escucha el habla del sonido y corrige un retraso fijo, los subtítulos hechos para otra velocidad de imagen (como 25 fps frente a 23,976 fps) y los cortes de otra versión de la película. No se mueve nada hasta que la coincidencia es segura, normalmente en los primeros minutos de diálogo, y un aviso dice lo que se hizo. El retraso de subtítulos que pongas se sigue sumando, y se puede desactivar para un video en los ajustes de subtítulos del reproductor. Los subtítulos que vienen dentro del video no se tocan."
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: heading of the notification when subtitles of a file were moved to the speech (core #63602)
++msgctxt "#55602"
++msgid "Subtitles matched to the speech"
++msgstr "Subtítulos sincronizados con el habla"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were moved earlier by {0} seconds (core #63603)
++msgctxt "#55603"
++msgid "{0:.1f} s earlier"
++msgstr "{0:.1f} s antes"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were moved later by {0} seconds (core #63604)
++msgctxt "#55604"
++msgid "{0:.1f} s later"
++msgstr "{0:.1f} s después"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were timed for another frame rate; {0} is like "25 fps to 23.976 fps" (not translated) (core #63605)
++msgctxt "#55605"
++msgid "timing from {0}"
++msgstr "tiempos de {0}"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were matched in {0} parts of the film (cuts of another version) (core #63606)
++msgctxt "#55606"
++msgid "{0} parts"
++msgstr "{0} partes"
++
++#: xbmc/video/dialogs/GUIDialogSubtitleSettings.cpp
++#. Hades: label of what the speech sync does, in the subtitle settings of the player (core #63607)
++msgctxt "#55607"
++msgid "Speech match"
++msgstr "Sincronía con el habla"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the speech sync is listening, {0} seconds of sound heard so far (core #63608)
++msgctxt "#55608"
++msgid "Listening to the speech ({0} s heard)"
++msgstr "Escuchando el habla ({0} s oídos)"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the sound track cannot be decoded for the speech sync (core #63609)
++msgctxt "#55609"
++msgid "Not available for this sound track"
++msgstr "No disponible para esta pista de sonido"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the speech sync is off (core #63610)
++msgctxt "#55610"
++msgid "Off"
++msgstr "Desactivada"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles shown are not from a text file: the speech sync does not apply (core #63611)
++msgctxt "#55611"
++msgid "For subtitles from a file"
++msgstr "Para subtítulos de un archivo"
++
++#: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++#. Hades: the subtitles were already in step with the speech: nothing moved (core #63612)
++msgctxt "#55612"
++msgid "In step with the speech"
++msgstr "Ya coinciden con el habla"
+diff --git a/cmake/modules/FindFvad.cmake b/cmake/modules/FindFvad.cmake
+new file mode 100644
+index 0000000..e2443c2
+--- /dev/null
++++ b/cmake/modules/FindFvad.cmake
+@@ -0,0 +1,30 @@
++#.rst:
++# FindFvad
++# --------
++# Finds libfvad, a voice activity detector (WebRTC's), for the speech sync of subtitles (Hades)
++#
++# This will define the following target:
++#
++#   ${APP_NAME_LC}::Fvad - The libfvad library
++
++if(NOT TARGET ${APP_NAME_LC}::${CMAKE_FIND_PACKAGE_NAME})
++  find_path(FVAD_INCLUDE_DIR NAMES fvad.h)
++  find_library(FVAD_LIBRARY NAMES fvad)
++
++  include(FindPackageHandleStandardArgs)
++  find_package_handle_standard_args(Fvad REQUIRED_VARS FVAD_LIBRARY FVAD_INCLUDE_DIR)
++
++  if(FVAD_FOUND)
++    add_library(${APP_NAME_LC}::${CMAKE_FIND_PACKAGE_NAME} UNKNOWN IMPORTED)
++    set_target_properties(${APP_NAME_LC}::${CMAKE_FIND_PACKAGE_NAME} PROPERTIES
++                                                                     IMPORTED_LOCATION "${FVAD_LIBRARY}"
++                                                                     INTERFACE_INCLUDE_DIRECTORIES "${FVAD_INCLUDE_DIR}"
++                                                                     INTERFACE_COMPILE_DEFINITIONS HAVE_LIBFVAD)
++  else()
++    if(Fvad_FIND_REQUIRED)
++      message(FATAL_ERROR "libfvad was not found.")
++    endif()
++  endif()
++
++  mark_as_advanced(FVAD_INCLUDE_DIR FVAD_LIBRARY)
++endif()
+diff --git a/cmake/treedata/common/videoplayer.txt b/cmake/treedata/common/videoplayer.txt
+index ed804c8..602bcc9 100644
+--- a/cmake/treedata/common/videoplayer.txt
++++ b/cmake/treedata/common/videoplayer.txt
+@@ -8,6 +8,7 @@ xbmc/cores/VideoPlayer/DVDDemuxers                 cores/VideoPlayer/demuxers
+ xbmc/cores/VideoPlayer/DVDInputStreams             cores/VideoPlayer/inputstreams
+ xbmc/cores/VideoPlayer/DVDSubtitles                cores/VideoPlayer/subtitles
+ xbmc/cores/VideoPlayer/DVDSubtitles/webvtt         cores/VideoPlayer/subtitles/webvtt
++xbmc/cores/VideoPlayer/SubtitleSpeech             cores/VideoPlayer/subtitlespeech
+ xbmc/cores/VideoPlayer/Process                     cores/VideoPlayer/process
+ xbmc/cores/VideoPlayer/VideoRenderers              cores/VideoPlayer/videorenderers
+ xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender  cores/VideoPlayer/videorenderers/hwdec
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 36e9542..6b03a9b 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -1191,6 +1191,13 @@
+         </setting>
+       </group>
+       <group id="4" label="14235">
++        <!-- Hades: subtitles from a file matched to the speech of the video
++             (xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h) -->
++        <setting id="subtitles.hadesspeechsync" type="boolean" label="63600" help="63601">
++          <level>0</level>
++          <default>true</default>
++          <control type="toggle" />
++        </setting>
+         <setting id="subtitles.languages" type="list[string]" label="24111" help="24112">
+           <level>1</level>
+           <default>English</default>
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index aef9204..24b791f 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -12,6 +12,7 @@
+ #include "ServiceBroker.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/IPlayer.h"
++#include "cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h"
+ #include "cores/VideoPlayer/VideoPlayer.h"
+ #include "cores/playercorefactory/PlayerCoreFactory.h"
+ #include "guilib/GUIComponent.h"
+@@ -1173,6 +1174,27 @@ void CApplicationPlayer::SetUpdateStreamDetails()
+     vp->SetUpdateStreamDetails();
+ }
+ 
++bool CApplicationPlayer::GetSubtitleSpeechSync(bool& on, std::string& status) const
++{
++  const std::shared_ptr<const IPlayer> player = GetInternal();
++  const CVideoPlayer* vp = dynamic_cast<const CVideoPlayer*>(player.get());
++  if (!vp || !vp->GetSubtitleSpeechSync())
++    return false;
++  using namespace KODI::SUBTITLES::SPEECH;
++  CSubtitleSpeechSync* sync = vp->GetSubtitleSpeechSync();
++  on = sync->IsOnForVideo();
++  status = CSubtitleSpeechSync::Describe(sync->GetStatus(static_cast<double>(GetTime())));
++  return true;
++}
++
++void CApplicationPlayer::SetSubtitleSpeechSync(bool on)
++{
++  std::shared_ptr<IPlayer> player = GetInternal();
++  CVideoPlayer* vp = dynamic_cast<CVideoPlayer*>(player.get());
++  if (vp && vp->GetSubtitleSpeechSync())
++    vp->GetSubtitleSpeechSync()->SetOnForVideo(on);
++}
++
+ bool CApplicationPlayer::HasGameAgent() const
+ {
+   const std::shared_ptr<const IPlayer> player = GetInternal();
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index 18213ff..6756516 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -114,6 +114,10 @@ public:
+   std::string GetPlayerState();
+   KODI::PLAYLIST::Id GetPreferredPlaylist() const;
+   int GetSubtitleDelay() const;
++  //! Hades: the speech sync of subtitles from a file: on or off for this video, and what it does,
++  //! in words; false if the player has none
++  bool GetSubtitleSpeechSync(bool& on, std::string& status) const;
++  void SetSubtitleSpeechSync(bool on);
+   int GetSubtitle();
+   void GetSubtitleCapabilities(std::vector<IPlayerSubtitleCaps>& caps) const;
+   int GetSubtitleCount() const;
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp
+index 70e7d62..8ff0be1 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp
+@@ -693,6 +693,31 @@ int CDVDSubtitlesLibass::GetNrOfEvents() const
+   return m_track->n_events;
+ }
+ 
++std::vector<std::pair<long long, long long>> CDVDSubtitlesLibass::GetEventTimes() const
++{
++  std::unique_lock lock(m_section);
++  std::vector<std::pair<long long, long long>> times;
++  if (!m_track)
++    return times;
++  times.reserve(static_cast<size_t>(m_track->n_events));
++  for (int i = 0; i < m_track->n_events; ++i)
++    times.emplace_back(m_track->events[i].Start, m_track->events[i].Duration);
++  return times;
++}
++
++bool CDVDSubtitlesLibass::SetEventTimes(const std::vector<std::pair<long long, long long>>& times)
++{
++  std::unique_lock lock(m_section);
++  if (!m_track || static_cast<size_t>(m_track->n_events) != times.size())
++    return false;
++  for (int i = 0; i < m_track->n_events; ++i)
++  {
++    m_track->events[i].Start = times[static_cast<size_t>(i)].first;
++    m_track->events[i].Duration = std::max(0LL, times[static_cast<size_t>(i)].second);
++  }
++  return true;
++}
++
+ int CDVDSubtitlesLibass::AddEvent(const char* text, double startTime, double stopTime)
+ {
+   return AddEvent(text, startTime, stopTime, nullptr);
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h
+index 4da3367..6058df0 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h
+@@ -13,6 +13,8 @@
+ #include "utils/ColorUtils.h"
+ 
+ #include <memory>
++#include <utility>
++#include <vector>
+ 
+ #include <ass/ass.h>
+ #include <ass/ass_types.h>
+@@ -57,6 +59,12 @@ public:
+   * \return The number of events in the ASS track
+   */
+   int GetNrOfEvents() const;
++  //! Hades: the start and the duration of each line (ms), in the order of the track (the speech
++  //! sync of subtitles, SubtitleSpeech/SubtitleSpeechSync.h)
++  std::vector<std::pair<long long, long long>> GetEventTimes() const;
++  //! Hades: new times for the lines, one for each of GetEventTimes(); false, and nothing changed,
++  //! if the track has another number of lines now
++  bool SetEventTimes(const std::vector<std::pair<long long, long long>>& times);
+ 
+   /*!
+   * \brief Decode Header of ASS/SSA, needed to properly decode
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/CMakeLists.txt b/xbmc/cores/VideoPlayer/SubtitleSpeech/CMakeLists.txt
+new file mode 100644
+index 0000000..f080f75
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/CMakeLists.txt
+@@ -0,0 +1,13 @@
++set(SOURCES SpeechAlign.cpp
++            SubtitleSpeechSync.cpp)
++
++set(HEADERS SpeechAlign.h
++            SpeechDetector.h
++            SubtitleSpeechSync.h)
++
++# Hades: the voice activity detector is libfvad; without it the speech sync is not available
++if(TARGET ${APP_NAME_LC}::Fvad)
++  list(APPEND SOURCES SpeechDetector.cpp)
++endif()
++
++core_add_library(videoplayer_subtitlespeech)
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.cpp b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.cpp
+new file mode 100644
+index 0000000..1853aee
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.cpp
+@@ -0,0 +1,659 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "SpeechAlign.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <limits>
++#include <numeric>
++
++namespace KODI::SUBTITLES::SPEECH
++{
++namespace
++{
++// the coarse search moves 4 frames (40 ms) a step; the fine one 1 frame around the best
++constexpr int64_t COARSE = 4;
++// the start of a line against the start of its speech: speech wanted in the 400 ms after it, and
++// none in the 300 ms before it
++constexpr int64_t ONSET_AFTER = 40;
++constexpr int64_t ONSET_BEFORE = 30;
++
++// the sums of the timeline: speech +1, no speech -1, not heard 0; and the frames heard
++class CSums
++{
++public:
++  explicit CSums(const std::vector<int8_t>& speech)
++  {
++    const size_t n = speech.size();
++    m_agree.assign(n + 1, 0);
++    m_heard.assign(n + 1, 0);
++    for (size_t k = 0; k < n; ++k)
++    {
++      m_agree[k + 1] = m_agree[k] + speech[k];
++      m_heard[k + 1] = m_heard[k] + (speech[k] != NOT_HEARD ? 1 : 0);
++      if (speech[k] == SPEECH)
++        ++m_speech;
++      if (speech[k] != NOT_HEARD)
++      {
++        if (m_first < 0)
++          m_first = static_cast<int64_t>(k);
++        m_last = static_cast<int64_t>(k);
++      }
++    }
++  }
++
++  //! speech minus no speech over the frames [a, b)
++  int64_t Agree(int64_t a, int64_t b) const { return Range(m_agree, a, b); }
++  //! frames heard over [a, b)
++  int64_t Heard(int64_t a, int64_t b) const { return Range(m_heard, a, b); }
++  int64_t HeardTotal() const { return m_heard.back(); }
++  int64_t Speech() const { return m_speech; }
++  int64_t First() const { return m_first; }
++  int64_t Last() const { return m_last; }
++
++private:
++  static int64_t Range(const std::vector<int64_t>& p, int64_t a, int64_t b)
++  {
++    const int64_t n = static_cast<int64_t>(p.size()) - 1;
++    a = std::clamp<int64_t>(a, 0, n);
++    b = std::clamp<int64_t>(b, 0, n);
++    return b > a ? p[b] - p[a] : 0;
++  }
++
++  std::vector<int64_t> m_agree;
++  std::vector<int64_t> m_heard;
++  int64_t m_speech{0};
++  int64_t m_first{-1};
++  int64_t m_last{-1};
++};
++
++// the lines in frames, at one scale, in the order of their start
++struct CueFrames
++{
++  std::vector<int64_t> start;
++  std::vector<int64_t> end;
++  std::vector<size_t> index; // into the cues given
++  std::vector<bool> onset; // the line starts after silence: its start is the start of speech
++  int64_t longest{0};
++};
++
++CueFrames ToFrames(const std::vector<Cue>& cues, double scale, int64_t onsetGap)
++{
++  std::vector<size_t> order(cues.size());
++  std::iota(order.begin(), order.end(), 0);
++  std::stable_sort(order.begin(), order.end(),
++                   [&cues](size_t a, size_t b) { return cues[a].startMs < cues[b].startMs; });
++  CueFrames f;
++  int64_t lastEnd = std::numeric_limits<int64_t>::min() / 2;
++  for (size_t i : order)
++  {
++    const int64_t s = std::llround(scale * cues[i].startMs / FRAME_MS);
++    const int64_t e = std::llround(scale * cues[i].endMs / FRAME_MS);
++    if (e <= s)
++      continue; // a line without a duration says nothing about where speech is
++    f.start.push_back(s);
++    f.end.push_back(e);
++    f.index.push_back(i);
++    f.onset.push_back(s - lastEnd >= onsetGap);
++    lastEnd = std::max(lastEnd, e);
++    f.longest = std::max(f.longest, e - s);
++  }
++  return f;
++}
++
++// the agreement of the lines [from, to) of f shifted by `offset` frames
++int64_t Score(const CSums& sums, const CueFrames& f, size_t from, size_t to, int64_t offset)
++{
++  int64_t score = 0;
++  for (size_t i = from; i < to; ++i)
++    score += sums.Agree(f.start[i] + offset, f.end[i] + offset);
++  return score;
++}
++
++// the lines of f that can reach the frames heard when shifted by `offset`
++std::pair<size_t, size_t> Reach(const CSums& sums, const CueFrames& f, int64_t offset)
++{
++  const int64_t lo = sums.First() - offset - f.longest;
++  const int64_t hi = sums.Last() + 1 - offset;
++  const size_t from =
++      static_cast<size_t>(std::lower_bound(f.start.begin(), f.start.end(), lo) - f.start.begin());
++  const size_t to =
++      static_cast<size_t>(std::lower_bound(f.start.begin(), f.start.end(), hi) - f.start.begin());
++  return {from, std::max(from, to)};
++}
++
++struct Peak
++{
++  int64_t offset{0}; // frames
++  double confidence{0.0}; // robust z of the best against all shifts searched
++  double margin{0.0}; // robust z of the best over the best outside its own peak
++};
++
++// the coarse scores of a set of lines: the agreement at each shift, and the frames of the lines heard
++struct Scores
++{
++  std::vector<double> agree;
++  std::vector<double> heard;
++};
++
++// the best shift of `scores` (one a coarse step from firstOffset): the one whose agreement exceeds
++// most what lines laid at random would get, given the share of speech in what was heard (`speechShare`),
++// in standard units of the frames of the lines heard; how far it stands out of all shifts (robust z:
++// (best - median) / (1.4826 * median absolute deviation)), and how far above the best shift outside its
++// own peak (where the values fall below half way to the median, and one second more)
++Peak PeakOf(const Scores& scores, int64_t firstOffset, double speechShare)
++{
++  Peak p;
++  const size_t n = scores.agree.size();
++  if (n < 3)
++    return p;
++  const double expected = 2.0 * speechShare - 1.0; // the agreement of a frame laid at random
++  std::vector<double> mean(n, 0.0);
++  size_t bi = 0;
++  for (size_t i = 0; i < n; ++i)
++  {
++    if (scores.heard[i] > 0.0)
++      mean[i] = (scores.agree[i] - expected * scores.heard[i]) / std::sqrt(scores.heard[i]);
++    if (mean[i] > mean[bi])
++      bi = i;
++  }
++  std::vector<double> v(mean);
++  p.offset = firstOffset + static_cast<int64_t>(bi) * COARSE;
++  const double best = mean[bi];
++
++  std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
++  const double median = v[v.size() / 2];
++  for (double& x : v)
++    x = std::fabs(x - median);
++  std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
++  const double spread = 1.4826 * v[v.size() / 2];
++  if (spread <= 0.0)
++    return p;
++  p.confidence = (best - median) / spread;
++
++  const double half = median + 0.5 * (best - median);
++  const size_t guard = static_cast<size_t>(1000 / FRAME_MS / COARSE);
++  size_t lo = bi;
++  while (lo > 0 && mean[lo - 1] >= half)
++    --lo;
++  size_t hi = bi;
++  while (hi + 1 < n && mean[hi + 1] >= half)
++    ++hi;
++  lo = lo > guard ? lo - guard : 0;
++  hi = std::min(n - 1, hi + guard);
++  double second = -std::numeric_limits<double>::infinity();
++  for (size_t i = 0; i < n; ++i)
++  {
++    if (i < lo || i > hi)
++      second = std::max(second, mean[i]);
++  }
++  p.margin = std::isfinite(second) ? (best - second) / spread : p.confidence;
++  return p;
++}
++
++// the coarse shifts of the lines [from, to), all of them reaching what was heard if `reach`
++Scores CoarseScores(
++    const CSums& sums, const CueFrames& f, size_t from, size_t to, int64_t range, bool reach)
++{
++  Scores scores;
++  const size_t m = static_cast<size_t>(2 * range / COARSE + 1);
++  scores.agree.reserve(m);
++  scores.heard.reserve(m);
++  for (int64_t off = -range; off <= range; off += COARSE)
++  {
++    size_t a = from;
++    size_t b = to;
++    if (reach)
++    {
++      const auto r = Reach(sums, f, off);
++      a = std::max(a, r.first);
++      b = std::min(b, r.second);
++    }
++    int64_t agree = 0;
++    int64_t heard = 0;
++    for (size_t i = a; i < b; ++i)
++    {
++      agree += sums.Agree(f.start[i] + off, f.end[i] + off);
++      heard += sums.Heard(f.start[i] + off, f.end[i] + off);
++    }
++    scores.agree.push_back(static_cast<double>(agree));
++    scores.heard.push_back(static_cast<double>(heard));
++  }
++  return scores;
++}
++
++// how well the starts of the lines [from, to) after silence fall on starts of speech at `offset`
++int64_t OnsetScore(const CSums& sums, const CueFrames& f, size_t from, size_t to, int64_t offset)
++{
++  int64_t s = 0;
++  for (size_t i = from; i < to; ++i)
++  {
++    if (!f.onset[i])
++      continue;
++    const int64_t t = f.start[i] + offset;
++    s += sums.Agree(t, t + ONSET_AFTER) - sums.Agree(t - ONSET_BEFORE, t);
++  }
++  return s;
++}
++
++// the shift that puts the starts of the lines [from, to) after silence on the start of speech, within
++// `search` frames of `around`; the whole lines frame by frame if too few such starts were heard
++int64_t Refine(const CSums& sums,
++               const CueFrames& f,
++               size_t from,
++               size_t to,
++               int64_t around,
++               const AlignOptions& options)
++{
++  const int64_t search = options.onsetSearchFrames;
++  int onsets = 0;
++  for (size_t i = from; i < to; ++i)
++  {
++    if (f.onset[i] && sums.Heard(f.start[i] + around - search - ONSET_BEFORE,
++                                 f.start[i] + around + search + ONSET_AFTER) > 0)
++      ++onsets;
++  }
++  int64_t best = around;
++  if (onsets >= options.minOnsets)
++  {
++    int64_t bestScore = std::numeric_limits<int64_t>::min();
++    for (int64_t d = 0; d <= search; ++d)
++    {
++      for (int64_t off : {around - d, around + d})
++      {
++        const int64_t s = OnsetScore(sums, f, from, to, off);
++        if (s > bestScore)
++        {
++          bestScore = s;
++          best = off;
++        }
++        if (d == 0)
++          break;
++      }
++    }
++    return best;
++  }
++  int64_t bestScore = Score(sums, f, from, to, around);
++  for (int64_t d = 1; d <= 2 * COARSE; ++d)
++  {
++    for (int64_t off : {around - d, around + d})
++    {
++      const int64_t s = Score(sums, f, from, to, off);
++      if (s > bestScore)
++      {
++        bestScore = s;
++        best = off;
++      }
++    }
++  }
++  return best;
++}
++
++int CuesHeard(const CSums& sums, const CueFrames& f, size_t from, size_t to, int64_t offset)
++{
++  int n = 0;
++  for (size_t i = from; i < to; ++i)
++  {
++    // at least half of the line heard
++    const int64_t len = f.end[i] - f.start[i];
++    if (2 * sums.Heard(f.start[i] + offset, f.end[i] + offset) >= len)
++      ++n;
++  }
++  return n;
++}
++
++struct Run
++{
++  size_t from{0};
++  size_t to{0};
++  int64_t offset{0};
++  double confidence{0.0};
++  double margin{0.0};
++};
++
++// the lines cut in runs of one shift each, by dynamic programming over the lines: the shift of a line
++// is the one of the line before, or another one at the cost of `penalty` frames of agreement
++std::vector<Run> Runs(const CSums& sums, const CueFrames& f, int64_t range, double penalty)
++{
++  const size_t n = f.start.size();
++  const size_t m = static_cast<size_t>(2 * range / COARSE + 1);
++  std::vector<double> cost(m, 0.0);
++  std::vector<double> next(m, 0.0);
++  std::vector<bool> switched(n * m, false);
++  std::vector<size_t> argminBefore(n, 0);
++  for (size_t i = 0; i < n; ++i)
++  {
++    double minBefore = 0.0;
++    if (i > 0)
++    {
++      const auto it = std::min_element(cost.begin(), cost.end());
++      minBefore = *it;
++      argminBefore[i] = static_cast<size_t>(it - cost.begin());
++    }
++    for (size_t j = 0; j < m; ++j)
++    {
++      const int64_t off = -range + static_cast<int64_t>(j) * COARSE;
++      const double own = -static_cast<double>(sums.Agree(f.start[i] + off, f.end[i] + off));
++      double before = 0.0;
++      if (i > 0)
++      {
++        if (cost[j] <= minBefore + penalty)
++          before = cost[j];
++        else
++        {
++          before = minBefore + penalty;
++          switched[i * m + j] = true;
++        }
++      }
++      next[j] = own + before;
++    }
++    cost.swap(next);
++  }
++  std::vector<size_t> path(n, 0);
++  path[n - 1] = static_cast<size_t>(std::min_element(cost.begin(), cost.end()) - cost.begin());
++  for (size_t i = n - 1; i > 0; --i)
++    path[i - 1] = switched[i * m + path[i]] ? argminBefore[i] : path[i];
++
++  std::vector<Run> runs;
++  for (size_t i = 0; i < n; ++i)
++  {
++    const int64_t off = -range + static_cast<int64_t>(path[i]) * COARSE;
++    if (runs.empty() || runs.back().offset != off)
++      runs.push_back({i, i + 1, off, 0.0, 0.0});
++    else
++      runs.back().to = i + 1;
++  }
++  return runs;
++}
++
++std::string Format(const char* fmt, double a, double b = 0.0, double c = 0.0)
++{
++  char buf[256];
++  std::snprintf(buf, sizeof(buf), fmt, a, b, c);
++  return buf;
++}
++} // namespace
++
++double Alignment::OffsetAt(double fileMs) const
++{
++  double offset = parts.empty() ? 0.0 : parts.front().offsetMs;
++  for (const Part& p : parts)
++  {
++    if (p.fileStartMs <= fileMs)
++      offset = p.offsetMs;
++  }
++  return offset;
++}
++
++std::string DescribeScale(double scale)
++{
++  struct Rate
++  {
++    double from;
++    double to;
++    const char* text;
++  };
++  static const Rate rates[] = {
++      {25.0, 24000.0 / 1001.0, "25 fps to 23.976 fps"},
++      {24000.0 / 1001.0, 25.0, "23.976 fps to 25 fps"},
++      {25.0, 24.0, "25 fps to 24 fps"},
++      {24.0, 25.0, "24 fps to 25 fps"},
++      {24.0, 24000.0 / 1001.0, "24 fps to 23.976 fps"},
++      {24000.0 / 1001.0, 24.0, "23.976 fps to 24 fps"},
++      {30000.0 / 1001.0, 25.0, "29.97 fps to 25 fps"},
++      {25.0, 30000.0 / 1001.0, "25 fps to 29.97 fps"},
++  };
++  for (const Rate& r : rates)
++  {
++    if (std::fabs(scale - r.from / r.to) < 1e-6)
++      return r.text;
++  }
++  if (std::fabs(scale - 1.0) < 1e-9)
++    return "";
++  return Format("x%.6f", scale);
++}
++
++Alignment Align(const std::vector<int8_t>& speech,
++                const std::vector<Cue>& cues,
++                const AlignOptions& options)
++{
++  Alignment result;
++  const CSums sums(speech);
++  result.heardFrames = sums.HeardTotal();
++  result.speechFrames = sums.Speech();
++
++  // until something is sure, every line keeps its time
++  result.startMs.resize(cues.size());
++  result.endMs.resize(cues.size());
++  for (size_t i = 0; i < cues.size(); ++i)
++  {
++    result.startMs[i] = cues[i].startMs;
++    result.endMs[i] = cues[i].endMs;
++  }
++
++  if (result.heardFrames < options.minHeardFrames || result.speechFrames < options.minSpeechFrames)
++  {
++    result.reason = Format("%.0f s heard, %.0f s of it speech: not enough yet",
++                           static_cast<double>(result.heardFrames) * FRAME_MS / 1000.0,
++                           static_cast<double>(result.speechFrames) * FRAME_MS / 1000.0);
++    return result;
++  }
++
++  const int64_t range =
++      static_cast<int64_t>(options.maxOffsetMs / FRAME_MS) / COARSE * COARSE; // frames
++  const int64_t onsetGap = options.onsetGapFrames;
++  const double share =
++      static_cast<double>(result.speechFrames) / static_cast<double>(result.heardFrames);
++  // how much of the film lies between the first and the last frame heard (ms)
++  const double span = static_cast<double>(sums.Last() - sums.First()) * FRAME_MS;
++
++  // 1. the ratio of frame rates: the one whose best single shift stands out most, 1:1 unless another
++  //    is clearly better
++  struct Candidate
++  {
++    double scale{1.0};
++    CueFrames frames;
++    Peak peak;
++  };
++  std::vector<Candidate> candidates;
++  for (double scale : options.scales)
++  {
++    Candidate c;
++    c.scale = scale;
++    c.frames = ToFrames(cues, scale, onsetGap);
++    if (c.frames.start.empty())
++      continue;
++    c.peak =
++        PeakOf(CoarseScores(sums, c.frames, 0, c.frames.start.size(), range, true), -range, share);
++    candidates.push_back(std::move(c));
++  }
++  if (candidates.empty())
++  {
++    result.reason = "no line has a duration";
++    return result;
++  }
++  size_t chosen = 0;
++  for (size_t i = 0; i < candidates.size(); ++i)
++  {
++    if (std::fabs(candidates[i].scale - 1.0) < 1e-9)
++    {
++      chosen = i;
++      break;
++    }
++  }
++  const size_t one = chosen;
++  for (size_t i = 0; i < candidates.size(); ++i)
++  {
++    // another rate only when its drift over what was heard is more than a second, and it is better
++    if (i != one && std::fabs(candidates[i].scale - 1.0) * span >= 1000.0 &&
++        candidates[i].peak.confidence - candidates[one].peak.confidence >= options.minScaleGain &&
++        (chosen == one || candidates[i].peak.confidence > candidates[chosen].peak.confidence))
++      chosen = i;
++  }
++  // ratios a fraction of a percent apart (25 to 24 fps and 25 to 23.976 fps) drift apart by little
++  // over a few minutes: of those that score about as well, the one whose lines start on the starts of
++  // speech, to the frame
++  if (std::fabs(candidates[chosen].scale - 1.0) > 1e-9)
++  {
++    size_t finest = chosen;
++    int64_t finestScore = std::numeric_limits<int64_t>::min();
++    for (size_t i = 0; i < candidates.size(); ++i)
++    {
++      const Candidate& c = candidates[i];
++      if (std::fabs(c.scale / candidates[chosen].scale - 1.0) > 0.003 ||
++          c.peak.confidence < candidates[chosen].peak.confidence - options.minScaleGain)
++        continue;
++      const size_t all = c.frames.start.size();
++      const int64_t off = Refine(sums, c.frames, 0, all, c.peak.offset, options);
++      const int64_t score = OnsetScore(sums, c.frames, 0, all, off);
++      if (score > finestScore)
++      {
++        finestScore = score;
++        finest = i;
++      }
++    }
++    chosen = finest;
++  }
++  const Candidate& best = candidates[chosen];
++  const CueFrames& f = best.frames;
++  const size_t n = f.start.size();
++
++  // 2. the parts: runs of lines with a shift each, found by dynamic programming (one run when the
++  //    file has no cut). A run with too few lines heard of its own joins the one before it (the first,
++  //    the one after it). Every run left has to stand out on its own, or nothing is sure.
++  std::vector<Run> found;
++  if (n >= 2)
++    found = Runs(sums, f, range, options.cutPenalty);
++  else
++    found.push_back({0, n, best.peak.offset, 0.0, 0.0});
++  std::vector<Run> runs;
++  for (const Run& r : found)
++  {
++    if (!runs.empty() && CuesHeard(sums, f, r.from, r.to, r.offset) < options.minCuesPerPart)
++      runs.back().to = r.to;
++    else if (!runs.empty() && CuesHeard(sums, f, runs.back().from, runs.back().to,
++                                        runs.back().offset) < options.minCuesPerPart)
++    {
++      runs.back().to = r.to;
++      runs.back().offset = r.offset;
++    }
++    else
++      runs.push_back(r);
++  }
++  for (Run& r : runs)
++  {
++    const int heard = CuesHeard(sums, f, r.from, r.to, r.offset);
++    if (heard < (runs.size() > 1 ? options.minCuesPerPart : options.minCuesHeard))
++    {
++      result.reason = Format("%.0f lines fall where the sound was heard: not enough yet", heard);
++      return result;
++    }
++    const Peak p = PeakOf(CoarseScores(sums, f, r.from, r.to, range, false), -range, share);
++    r.offset = p.offset;
++    r.confidence = p.confidence;
++    r.margin = p.margin;
++    const double needed = runs.size() > 1 ? options.minPartConfidence : options.minConfidence;
++    if (p.confidence < needed || p.margin < options.minMargin)
++    {
++      result.reason = Format("%.0f part(s): no shift stands out (confidence %.1f, margin %.1f)",
++                             static_cast<double>(runs.size()), p.confidence, p.margin);
++      return result;
++    }
++  }
++
++  // 3. each part to the frame, on the starts of speech
++  for (Run& r : runs)
++    r.offset = Refine(sums, f, r.from, r.to, r.offset, options);
++
++  result.scale = best.scale;
++  result.confidence = std::numeric_limits<double>::infinity();
++  result.margin = std::numeric_limits<double>::infinity();
++  for (const Run& r : runs)
++  {
++    result.confidence = std::min(result.confidence, r.confidence);
++    result.margin = std::min(result.margin, r.margin);
++    for (size_t i = r.from; i < r.to; ++i)
++    {
++      const size_t c = f.index[i];
++      const double off = static_cast<double>(r.offset * FRAME_MS);
++      result.startMs[c] = best.scale * cues[c].startMs + off;
++      result.endMs[c] = best.scale * cues[c].endMs + off;
++    }
++    Part p;
++    p.fileStartMs = cues[f.index[r.from]].startMs;
++    p.cues = static_cast<int>(r.to - r.from);
++    p.cuesHeard = CuesHeard(sums, f, r.from, r.to, r.offset);
++    p.offsetMs = static_cast<double>(r.offset * FRAME_MS);
++    p.confidence = r.confidence;
++    result.parts.push_back(p);
++    result.cuesHeard += p.cuesHeard;
++  }
++  // lines without a duration move with the line before them
++  for (size_t c = 0; c < cues.size(); ++c)
++  {
++    if (std::llround(best.scale * cues[c].endMs / FRAME_MS) <=
++        std::llround(best.scale * cues[c].startMs / FRAME_MS))
++    {
++      const double off = result.OffsetAt(cues[c].startMs);
++      result.startMs[c] = best.scale * cues[c].startMs + off;
++      result.endMs[c] = best.scale * cues[c].endMs + off;
++    }
++  }
++
++  result.sure = true;
++  const auto byOffset = [](const Part& a, const Part& b) { return a.offsetMs < b.offsetMs; };
++  if (result.parts.size() == 1)
++    result.reason = Format("one shift of %+.2f s", result.parts.front().offsetMs / 1000.0);
++  else
++    result.reason = Format(
++        "%.0f parts, shifts from %+.2f s to %+.2f s", static_cast<double>(result.parts.size()),
++        std::min_element(result.parts.begin(), result.parts.end(), byOffset)->offsetMs / 1000.0,
++        std::max_element(result.parts.begin(), result.parts.end(), byOffset)->offsetMs / 1000.0);
++  const std::string rate = DescribeScale(result.scale);
++  if (!rate.empty())
++    result.reason += ", timing from " + rate;
++  return result;
++}
++
++double CSyncPolicy::LargestMove(const Alignment& a, const Alignment& b)
++{
++  if (a.startMs.size() != b.startMs.size())
++    return std::numeric_limits<double>::infinity();
++  double move = 0.0;
++  for (size_t i = 0; i < a.startMs.size(); ++i)
++    move = std::max(move, std::fabs(a.startMs[i] - b.startMs[i]));
++  return move;
++}
++
++bool CSyncPolicy::Offer(const Alignment& alignment)
++{
++  if (!alignment.sure)
++    return false;
++  const bool agree = m_haveCandidate && LargestMove(alignment, m_candidate) <= AGREE_MS;
++  m_candidate = alignment;
++  m_haveCandidate = true;
++  if (!agree)
++    return false;
++  if (m_haveApplied && LargestMove(alignment, m_applied) <= CHANGE_MS)
++    return false;
++  m_applied = alignment;
++  m_haveApplied = true;
++  return true;
++}
++
++void CSyncPolicy::Reset()
++{
++  m_candidate = Alignment();
++  m_haveCandidate = false;
++  m_applied = Alignment();
++  m_haveApplied = false;
++}
++
++} // namespace KODI::SUBTITLES::SPEECH
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.h b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.h
+new file mode 100644
+index 0000000..09321de
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.h
+@@ -0,0 +1,147 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: the timing of a subtitle file matched to the speech of the video's sound. Pure code, without
++// Kodi: the speech heard is one value a 10 ms frame of the video's time, the cues are the times of the
++// lines of the file, and the result says where each line goes. Tested on the build host.
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace KODI::SUBTITLES::SPEECH
++{
++
++//! one frame of the speech timeline is 10 ms of the video's time
++constexpr int FRAME_MS = 10;
++
++//! a frame of the timeline: speech heard, no speech heard, or not heard (not played yet, or skipped)
++constexpr int8_t SPEECH = 1;
++constexpr int8_t NO_SPEECH = -1;
++constexpr int8_t NOT_HEARD = 0;
++
++//! a line of the subtitle file: its times in the file, in milliseconds
++struct Cue
++{
++  double startMs{0.0};
++  double endMs{0.0};
++};
++
++struct AlignOptions
++{
++  //! the largest shift searched, either way
++  double maxOffsetMs{300000.0};
++  //! the ratios of frame rates searched (the subtitles timed for another rate of the same film)
++  std::vector<double> scales{1.0,
++                             25.0 / (24000.0 / 1001.0),
++                             (24000.0 / 1001.0) / 25.0,
++                             25.0 / 24.0,
++                             24.0 / 25.0,
++                             24.0 / (24000.0 / 1001.0),
++                             (24000.0 / 1001.0) / 24.0,
++                             (30000.0 / 1001.0) / 25.0,
++                             25.0 / (30000.0 / 1001.0)};
++  //! what has to be heard before any answer: frames heard, frames of speech, lines under them
++  int minHeardFrames{9000};
++  int minSpeechFrames{2000};
++  int minCuesHeard{15};
++  //! how far the best shift of a part stands out of all shifts searched (robust z)
++  double minConfidence{7.0};
++  //! and over the best shift outside its own peak (robust z), so that it is not one of two
++  double minMargin{4.0};
++  //! a frame rate other than the film's only when it scores this much more (in robust z) than 1:1
++  double minScaleGain{3.0};
++  //! the cost of one more cut (a part of the film shifted apart), in frames of agreement (10 ms each)
++  double cutPenalty{1500.0};
++  //! each part between cuts: lines heard it needs of its own, and how far its best shift has to stand
++  //! out when there are several parts (robust z; the margin is the same as for one part)
++  int minCuesPerPart{10};
++  double minPartConfidence{5.0};
++  //! the start of a line is placed on the start of its speech: the lines after this much silence
++  //! (frames) are the ones used, searched this far either way of the first match (frames)
++  int onsetGapFrames{50};
++  int onsetSearchFrames{150};
++  int minOnsets{6};
++};
++
++//! a part of the film with one shift: from the line that starts at fileStartMs in the file
++struct Part
++{
++  double fileStartMs{0.0};
++  int cues{0}; //!< lines in it
++  int cuesHeard{0}; //!< of them, lines that fall where the sound was heard
++  double offsetMs{0.0};
++  double confidence{0.0};
++};
++
++struct Alignment
++{
++  //! enough was heard and the best match stands out: the result can be used
++  bool sure{false};
++  //! why not, or what was found, in plain words for kodi.log
++  std::string reason;
++  //! the video's time of a line = scale * its time in the file + the offset of its part
++  double scale{1.0};
++  std::vector<Part> parts;
++  //! for each cue given (same order): its new start and end, in the video's time (ms)
++  std::vector<double> startMs;
++  std::vector<double> endMs;
++  //! the lowest confidence and margin of the parts, and what was heard
++  double confidence{0.0};
++  double margin{0.0};
++  int64_t heardFrames{0};
++  int64_t speechFrames{0};
++  int cuesHeard{0};
++
++  //! the shift of the line at a time of the file (ms), for messages
++  double OffsetAt(double fileMs) const;
++};
++
++/*!
++ * \brief Match the lines of a subtitle file to the speech heard.
++ * \param speech one value a frame (SPEECH, NO_SPEECH, NOT_HEARD); frame k is the video's time
++ *        k * FRAME_MS
++ * \param cues the lines of the file, in any order
++ */
++Alignment Align(const std::vector<int8_t>& speech,
++                const std::vector<Cue>& cues,
++                const AlignOptions& options = AlignOptions());
++
++/*!
++ * \brief When a match is used: the first one only once the next one agrees with it, and a change of
++ * a match in use only once two in a row agree on it. A match that is not sure changes nothing.
++ */
++class CSyncPolicy
++{
++public:
++  //! a new match; true when it is to be used from now on (then Applied() is it)
++  bool Offer(const Alignment& alignment);
++  bool HasApplied() const { return m_haveApplied; }
++  const Alignment& Applied() const { return m_applied; }
++  void Reset();
++
++  //! two matches place every line within this of each other (ms)
++  static constexpr double AGREE_MS = 100.0;
++  //! a match in use is replaced only when a line moves by more than this (ms)
++  static constexpr double CHANGE_MS = 30.0;
++
++private:
++  static double LargestMove(const Alignment& a, const Alignment& b);
++
++  Alignment m_candidate;
++  bool m_haveCandidate{false};
++  Alignment m_applied;
++  bool m_haveApplied{false};
++};
++
++//! a ratio of frame rates in words ("25 fps to 23.976 fps"), or empty for 1:1
++std::string DescribeScale(double scale);
++
++} // namespace KODI::SUBTITLES::SPEECH
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechDetector.cpp b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechDetector.cpp
+new file mode 100644
+index 0000000..c5f0c2d
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechDetector.cpp
+@@ -0,0 +1,207 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "SpeechDetector.h"
++
++#include "SpeechAlign.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include <fvad.h>
++
++namespace KODI::SUBTITLES::SPEECH
++{
++namespace
++{
++constexpr double PI = 3.14159265358979323846;
++// libfvad's strictest mode: the fewest frames of music and noise taken for speech (measured on the
++// test films of the speech sync: 4 to 14 % against 46 to 60 % at mode 2)
++constexpr int VAD_MODE = 3;
++// a jump in the time of the sound larger than this starts anew (ms)
++constexpr double JUMP_MS = 40.0;
++
++void SetUp(Fvad* vad)
++{
++  fvad_set_mode(vad, VAD_MODE);
++  fvad_set_sample_rate(vad, CSpeechDetector::RATE);
++}
++} // namespace
++
++CSpeechDetector::CSpeechDetector()
++{
++  m_vad = fvad_new();
++  if (m_vad)
++    SetUp(m_vad);
++  m_frame.reserve(FRAME);
++  // a square root of a periodic Hann window, for analysis and again for synthesis: their product,
++  // overlapped by half, sums to one
++  for (int i = 0; i < FFT; ++i)
++    m_window[i] = std::sqrt(0.5 - 0.5 * std::cos(2.0 * PI * i / FFT));
++}
++
++CSpeechDetector::~CSpeechDetector()
++{
++  if (m_vad)
++    fvad_free(m_vad);
++}
++
++void CSpeechDetector::Reset()
++{
++  if (m_vad)
++  {
++    fvad_reset(m_vad);
++    SetUp(m_vad);
++  }
++  m_channels = 0;
++  m_nextInMs = -1.0;
++  m_frame.clear();
++  m_left.fill(0.0f);
++  m_right.fill(0.0f);
++  m_out.fill(0.0);
++  m_filled = 0;
++  m_sinceHop = 0;
++  m_pos = 0;
++}
++
++void CSpeechDetector::Start(double timeMs, int channels)
++{
++  Reset();
++  m_channels = channels;
++  m_nextInMs = timeMs;
++  m_frameMs = timeMs;
++}
++
++void CSpeechDetector::Add(
++    const float* samples, size_t count, int channels, double timeMs, std::vector<int8_t>& timeline)
++{
++  if (!m_vad || count == 0 || (channels != 1 && channels != 2))
++    return;
++  if (m_nextInMs < 0.0 || channels != m_channels || std::fabs(timeMs - m_nextInMs) > JUMP_MS)
++    Start(timeMs, channels);
++  for (size_t i = 0; i < count; ++i)
++  {
++    if (channels == 1)
++      PushMono(samples[i], timeline);
++    else
++      PushStereo(samples[2 * i], samples[2 * i + 1], timeline);
++  }
++  m_nextInMs = timeMs + static_cast<double>(count) * 1000.0 / RATE;
++}
++
++void CSpeechDetector::PushMono(float sample, std::vector<int8_t>& timeline)
++{
++  const float s = std::clamp(sample, -1.0f, 1.0f);
++  m_frame.push_back(static_cast<int16_t>(std::lrint(s * 32767.0f)));
++  if (m_frame.size() < static_cast<size_t>(FRAME))
++    return;
++  const int voice = fvad_process(m_vad, m_frame.data(), m_frame.size());
++  m_frame.clear();
++  const double frameMs = m_frameMs;
++  m_frameMs += 1000.0 * FRAME / RATE;
++  if (voice < 0)
++    return;
++  ++m_frames;
++  if (voice > 0)
++    ++m_speechFrames;
++  const long long k = std::llround(frameMs / FRAME_MS);
++  if (k < 0 || static_cast<size_t>(k) >= MAX_FRAMES)
++    return;
++  if (timeline.size() <= static_cast<size_t>(k))
++    timeline.resize(static_cast<size_t>(k) + 1, NOT_HEARD);
++  timeline[static_cast<size_t>(k)] = voice > 0 ? SPEECH : NO_SPEECH;
++}
++
++void CSpeechDetector::PushStereo(float left, float right, std::vector<int8_t>& timeline)
++{
++  // the last FFT samples in a ring; the oldest at m_pos once it is full
++  m_left[m_pos] = left;
++  m_right[m_pos] = right;
++  m_pos = (m_pos + 1) % FFT;
++  if (m_filled < FFT)
++  {
++    if (++m_filled < FFT)
++      return;
++    CentreFrame(timeline);
++    m_sinceHop = 0;
++    return;
++  }
++  if (++m_sinceHop == HOP)
++  {
++    CentreFrame(timeline);
++    m_sinceHop = 0;
++  }
++}
++
++void CSpeechDetector::CentreFrame(std::vector<int8_t>& timeline)
++{
++  // left and right in one transform (left real, right imaginary), split by symmetry
++  std::array<std::complex<double>, FFT> x;
++  for (int i = 0; i < FFT; ++i)
++  {
++    const int at = (m_pos + i) % FFT;
++    x[i] = std::complex<double>(static_cast<double>(m_left[at]) * m_window[i],
++                                static_cast<double>(m_right[at]) * m_window[i]);
++  }
++  Transform(x, false);
++  std::array<std::complex<double>, FFT> c;
++  for (int k = 0; k < FFT; ++k)
++  {
++    const std::complex<double> a = x[k];
++    const std::complex<double> b = std::conj(x[(FFT - k) % FFT]);
++    const std::complex<double> l = 0.5 * (a + b);
++    const std::complex<double> r = std::complex<double>(0.0, -0.5) * (a - b);
++    // how much of the bin is the same in both channels: 1 for a sound panned to the centre, about 0
++    // for sounds that differ (music and effects spread over the sides) or are in opposite phase
++    const double energy = std::norm(l) + std::norm(r);
++    double same = energy > 1e-20 ? 2.0 * (l * std::conj(r)).real() / energy : 0.0;
++    same = std::max(0.0, same);
++    c[k] = 0.5 * (l + r) * (same * same);
++  }
++  Transform(c, true);
++  for (int i = 0; i < FFT; ++i)
++    m_out[i] += c[i].real() / FFT * m_window[i];
++  // the first half is complete: it goes to the detector
++  for (int i = 0; i < HOP; ++i)
++    PushMono(static_cast<float>(m_out[i]), timeline);
++  std::move(m_out.begin() + HOP, m_out.end(), m_out.begin());
++  std::fill(m_out.begin() + HOP, m_out.end(), 0.0);
++}
++
++void CSpeechDetector::Transform(std::array<std::complex<double>, FFT>& data, bool inverse)
++{
++  // iterative radix-2 Cooley-Tukey, in place
++  for (int i = 1, j = 0; i < FFT; ++i)
++  {
++    int bit = FFT >> 1;
++    for (; j & bit; bit >>= 1)
++      j ^= bit;
++    j ^= bit;
++    if (i < j)
++      std::swap(data[i], data[j]);
++  }
++  for (int len = 2; len <= FFT; len <<= 1)
++  {
++    const double angle = 2.0 * PI / len * (inverse ? 1.0 : -1.0);
++    const std::complex<double> step(std::cos(angle), std::sin(angle));
++    for (int i = 0; i < FFT; i += len)
++    {
++      std::complex<double> w(1.0, 0.0);
++      for (int j = 0; j < len / 2; ++j)
++      {
++        const std::complex<double> u = data[i + j];
++        const std::complex<double> v = data[i + j + len / 2] * w;
++        data[i + j] = u + v;
++        data[i + j + len / 2] = u - v;
++        w *= step;
++      }
++    }
++  }
++}
++
++} // namespace KODI::SUBTITLES::SPEECH
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechDetector.h b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechDetector.h
+new file mode 100644
+index 0000000..c4f1934
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechDetector.h
+@@ -0,0 +1,93 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: where there is speech in the sound, 10 ms at a time, for the speech sync of subtitles
++// (SpeechAlign.h). Takes the sound at 16 kHz: the centre channel alone (mono), or left and right, of
++// which the part that is the same in both (the centre of a stereo mix, where dialogue is) is kept.
++// The detector is libfvad (WebRTC's voice activity detector) at its strictest mode. Without Kodi:
++// tested on the build host.
++
++#include <array>
++#include <complex>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++struct Fvad;
++
++namespace KODI::SUBTITLES::SPEECH
++{
++
++class CSpeechDetector
++{
++public:
++  static constexpr int RATE = 16000;
++  //! the sound is cut in 10 ms frames for the detector
++  static constexpr int FRAME = RATE / 100;
++  //! frames of the timeline kept at most (12 hours)
++  static constexpr size_t MAX_FRAMES = 12 * 3600 * 100;
++
++  CSpeechDetector();
++  ~CSpeechDetector();
++  CSpeechDetector(const CSpeechDetector&) = delete;
++  CSpeechDetector& operator=(const CSpeechDetector&) = delete;
++
++  //! false if libfvad could not be set up
++  bool IsReady() const { return m_vad != nullptr; }
++
++  /*!
++   * \brief More sound, at RATE: `channels` 1 (the centre channel) or 2 (left, right interleaved).
++   * \param timeMs the video's time of the first sample; a jump from where the sound before ended
++   *        starts anew there
++   * \param timeline the speech heard, one value a 10 ms frame (SpeechAlign.h), grown as needed
++   */
++  void Add(const float* samples,
++           size_t count,
++           int channels,
++           double timeMs,
++           std::vector<int8_t>& timeline);
++
++  //! the sound stops here (a seek, another track): what is pending is dropped
++  void Reset();
++
++  //! frames given to the detector so far, and of them, speech
++  uint64_t Frames() const { return m_frames; }
++  uint64_t SpeechFrames() const { return m_speechFrames; }
++
++private:
++  static constexpr int FFT = 512;
++  static constexpr int HOP = FFT / 2;
++
++  void Start(double timeMs, int channels);
++  void PushMono(float sample, std::vector<int8_t>& timeline);
++  void PushStereo(float left, float right, std::vector<int8_t>& timeline);
++  void CentreFrame(std::vector<int8_t>& timeline);
++  static void Transform(std::array<std::complex<double>, FFT>& data, bool inverse);
++
++  Fvad* m_vad{nullptr};
++  int m_channels{0};
++  //! the video's time of the next sample given, and of the next frame for the detector (ms)
++  double m_nextInMs{-1.0};
++  double m_frameMs{0.0};
++  std::vector<int16_t> m_frame;
++  // the centre of a stereo mix: the last FFT samples of left and right (a ring), the overlap-add of
++  // the centre, and how many new samples since the last transform
++  std::array<float, FFT> m_left{};
++  std::array<float, FFT> m_right{};
++  std::array<double, FFT> m_out{};
++  std::array<double, FFT> m_window{};
++  int m_filled{0};
++  int m_sinceHop{0};
++  int m_pos{0};
++  uint64_t m_frames{0};
++  uint64_t m_speechFrames{0};
++};
++
++} // namespace KODI::SUBTITLES::SPEECH
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+new file mode 100644
+index 0000000..f07a2e7
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+@@ -0,0 +1,698 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "SubtitleSpeechSync.h"
++
++#include "ServiceBroker.h"
++#include "cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h"
++#include "cores/VideoPlayer/Interface/DemuxPacket.h"
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++#include "dialogs/GUIDialogKaiToast.h"
++#include "guilib/GUIUtils.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/StringUtils.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <mutex>
++#include <time.h>
++
++#ifdef HAVE_LIBFVAD
++#include "SpeechDetector.h"
++#endif
++
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++#include <libavutil/channel_layout.h>
++#include <libavutil/opt.h>
++#include <libswresample/swresample.h>
++}
++
++using namespace std::chrono_literals;
++
++namespace KODI::SUBTITLES::SPEECH
++{
++namespace
++{
++// packets kept for the thread at most (bytes): about 20 s of TrueHD; more is dropped (a gap)
++constexpr size_t MAX_QUEUE_BYTES = 32 * 1024 * 1024;
++// a match is tried every 10 s of sound heard until one is used, then every 60 s
++constexpr int64_t STEP_LISTENING = 1000;
++constexpr int64_t STEP_MATCHED = 6000;
++// a match in use that moves a line by more than this is told on screen again (ms)
++constexpr double TELL_MOVE_MS = 1000.0;
++
++// the core string and its translation in Estuary (the core id less 8000)
++std::string Text(uint32_t id)
++{
++  return CGUIUtils::GetHadesString(id, id - 8000);
++}
++
++uint64_t ThreadCpuNs()
++{
++  timespec ts{};
++  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
++    return 0;
++  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
++}
++
++std::string Shift(double ms)
++{
++  // 63603 "{0:.1f} s earlier", 63604 "{0:.1f} s later"
++  return StringUtils::Format(Text(ms < 0.0 ? 63603 : 63604), std::fabs(ms) / 1000.0);
++}
++} // namespace
++
++#ifdef HAVE_LIBFVAD
++// the sound decoded a second time, to 16 kHz: the centre channel, or left and right
++struct CSubtitleSpeechSync::Decoder
++{
++  ~Decoder()
++  {
++    swr_free(&swr);
++    av_frame_free(&frame);
++    av_packet_free(&packet);
++    avcodec_free_context(&ctx);
++  }
++
++  AVCodecContext* ctx{nullptr};
++  AVPacket* packet{nullptr};
++  AVFrame* frame{nullptr};
++  SwrContext* swr{nullptr};
++  int swrRate{0};
++  int swrChannels{0};
++  std::vector<float> planes[2];
++  std::vector<float> out;
++  CSpeechDetector detector;
++  double nextMs{-1.0};
++  std::string what; //!< which channels are listened to, for kodi.log
++};
++
++namespace
++{
++float SampleAt(const AVFrame* f, int channel, int i)
++{
++  const auto fmt = static_cast<AVSampleFormat>(f->format);
++  const bool planar = av_sample_fmt_is_planar(fmt) != 0;
++  const int n = f->ch_layout.nb_channels;
++  const uint8_t* base = planar ? f->extended_data[channel] : f->extended_data[0];
++  const int at = planar ? i : i * n + channel;
++  switch (av_get_packed_sample_fmt(fmt))
++  {
++    case AV_SAMPLE_FMT_U8:
++      return (base[at] - 128) / 128.0f;
++    case AV_SAMPLE_FMT_S16:
++      return reinterpret_cast<const int16_t*>(base)[at] / 32768.0f;
++    case AV_SAMPLE_FMT_S32:
++      return static_cast<float>(reinterpret_cast<const int32_t*>(base)[at] / 2147483648.0);
++    case AV_SAMPLE_FMT_FLT:
++      return reinterpret_cast<const float*>(base)[at];
++    case AV_SAMPLE_FMT_DBL:
++      return static_cast<float>(reinterpret_cast<const double*>(base)[at]);
++    case AV_SAMPLE_FMT_S64:
++      return static_cast<float>(reinterpret_cast<const int64_t*>(base)[at] / 9223372036854775808.0);
++    default:
++      return 0.0f;
++  }
++}
++} // namespace
++#else
++struct CSubtitleSpeechSync::Decoder
++{
++};
++#endif
++
++CSubtitleSpeechSync::CSubtitleSpeechSync() : CThread("SubtitleSpeechSync")
++{
++}
++
++CSubtitleSpeechSync::~CSubtitleSpeechSync()
++{
++  Stop();
++}
++
++void CSubtitleSpeechSync::Stop()
++{
++  m_listening = false;
++  StopThread(false);
++  m_wake.Set();
++  StopThread(true);
++  {
++    std::unique_lock lock(m_lock);
++    m_queue.clear();
++    m_queueBytes = 0;
++    m_libass.reset();
++  }
++  if (m_applied && m_track)
++    Restore();
++  m_track.reset();
++  m_decoder.reset();
++  // the next video starts from nothing, and on (as the setting says)
++  m_timeline.clear();
++  m_cues.clear();
++  m_policy.Reset();
++  m_applied = false;
++  m_told = false;
++  m_heard = 0;
++  m_heardAtLastMatch = 0;
++  m_onForVideo = true;
++  std::unique_lock lock(m_lock);
++  m_status = SyncStatus();
++  m_shown = Alignment();
++  m_newAudio = false;
++  m_newSubtitles = false;
++  m_flush = false;
++}
++
++void CSubtitleSpeechSync::SetAudio(const CDVDStreamInfo& hints)
++{
++  std::unique_lock lock(m_lock);
++  m_audio = hints;
++  m_newAudio = true;
++  m_queue.clear();
++  m_queueBytes = 0;
++  m_wake.Set();
++}
++
++void CSubtitleSpeechSync::AddAudio(const DemuxPacket& packet)
++{
++  if (!m_listening || !packet.pData || packet.iSize <= 0)
++    return;
++  double pts = packet.pts != DVD_NOPTS_VALUE ? packet.pts : packet.dts;
++  std::unique_lock lock(m_lock);
++  if (m_queueBytes + static_cast<size_t>(packet.iSize) > MAX_QUEUE_BYTES)
++  {
++    // the thread is behind: what does not fit is not heard (a gap in the timeline)
++    m_flush = true;
++    return;
++  }
++  Packet p;
++  p.data.resize(static_cast<size_t>(packet.iSize) + AV_INPUT_BUFFER_PADDING_SIZE, 0);
++  std::memcpy(p.data.data(), packet.pData, static_cast<size_t>(packet.iSize));
++  p.data.resize(static_cast<size_t>(packet.iSize));
++  p.ptsMs = pts != DVD_NOPTS_VALUE ? pts / 1000.0 : -1.0;
++  m_queueBytes += p.data.size();
++  m_queue.push_back(std::move(p));
++  if (m_queue.size() >= 8)
++    m_wake.Set();
++}
++
++void CSubtitleSpeechSync::Flush()
++{
++  std::unique_lock lock(m_lock);
++  m_queue.clear();
++  m_queueBytes = 0;
++  m_flush = true;
++  m_wake.Set();
++}
++
++void CSubtitleSpeechSync::SetSubtitles(const std::shared_ptr<CDVDSubtitlesLibass>& libass,
++                                       const std::string& name)
++{
++  const bool settingOn = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++      CSettings::SETTING_SUBTITLES_HADESSPEECHSYNC);
++  {
++    std::unique_lock lock(m_lock);
++    m_libass = libass;
++    m_name = name;
++    m_newSubtitles = true;
++    m_settingOn = settingOn;
++    m_status = SyncStatus();
++    m_status.state = !settingOn || !m_onForVideo ? SyncState::OFF
++                     : libass                    ? SyncState::LISTENING
++                                                 : SyncState::NOT_FROM_FILE;
++  }
++  m_listening = libass && settingOn && m_onForVideo;
++  m_wake.Set();
++  if (m_listening)
++    StartIfNeeded();
++}
++
++void CSubtitleSpeechSync::SetOnForVideo(bool on)
++{
++  m_onForVideo = on;
++  {
++    std::unique_lock lock(m_lock);
++    m_listening = on && m_libass && m_settingOn;
++    m_newSubtitles = true; // the thread puts the lines back, or matches them again
++    m_status.state = !on ? SyncState::OFF : m_libass ? SyncState::LISTENING : m_status.state;
++  }
++  CLog::Log(LOGINFO, "CSubtitleSpeechSync: {} for this video", on ? "on" : "off");
++  m_wake.Set();
++  if (m_listening)
++    StartIfNeeded();
++}
++
++void CSubtitleSpeechSync::StartIfNeeded()
++{
++  if (!IsRunning())
++  {
++    Create();
++    SetPriority(ThreadPriority::LOWEST);
++  }
++}
++
++SyncStatus CSubtitleSpeechSync::GetStatus(double videoMs) const
++{
++  std::unique_lock lock(m_lock);
++  SyncStatus s = m_status;
++  if (s.state == SyncState::MATCHED && !m_shown.parts.empty())
++  {
++    // the part that is playing: the last one whose first line is shown before videoMs
++    s.offsetMs = m_shown.parts.front().offsetMs;
++    for (const Part& p : m_shown.parts)
++    {
++      if (m_shown.scale * p.fileStartMs + p.offsetMs <= videoMs)
++        s.offsetMs = p.offsetMs;
++    }
++  }
++  return s;
++}
++
++std::string CSubtitleSpeechSync::Describe(const SyncStatus& status)
++{
++  switch (status.state)
++  {
++    case SyncState::OFF:
++      return Text(63610); // "Off"
++    case SyncState::NOT_FROM_FILE:
++      return Text(63611); // "For subtitles from a file"
++    case SyncState::NO_SOUND:
++      return Text(63609); // "Not available for this sound track"
++    case SyncState::LISTENING:
++      // "Listening to the speech ({} s heard)"
++      return StringUtils::Format(Text(63608), status.heardSeconds);
++    case SyncState::MATCHED:
++      break;
++  }
++  const std::string rate = DescribeScale(status.scale);
++  if (status.parts <= 1 && rate.empty() && std::fabs(status.offsetMs) < 50.0)
++    return Text(63612); // "In step with the speech"
++  std::string text = Shift(status.offsetMs);
++  if (!rate.empty())
++    text += ", " + StringUtils::Format(Text(63605), rate); // "timing from {}"
++  if (status.parts > 1)
++    text += ", " + StringUtils::Format(Text(63606), status.parts); // "{} parts"
++  return text;
++}
++
++#ifdef HAVE_LIBFVAD
++bool CSubtitleSpeechSync::OpenDecoder()
++{
++  CDVDStreamInfo hints;
++  {
++    std::unique_lock lock(m_lock);
++    hints = m_audio;
++  }
++  m_decoder.reset();
++  if (hints.codec == AV_CODEC_ID_NONE || hints.cryptoSession)
++    return false;
++  const AVCodec* codec = avcodec_find_decoder(hints.codec);
++  if (!codec)
++    return false;
++  auto d = std::make_unique<Decoder>();
++  if (!d->detector.IsReady())
++    return false;
++  d->ctx = avcodec_alloc_context3(codec);
++  d->packet = av_packet_alloc();
++  d->frame = av_frame_alloc();
++  if (!d->ctx || !d->packet || !d->frame)
++    return false;
++  av_channel_layout_uninit(&d->ctx->ch_layout);
++  if (hints.channels > 0 && hints.channellayout > 0)
++  {
++    d->ctx->ch_layout.order = AV_CHANNEL_ORDER_NATIVE;
++    d->ctx->ch_layout.nb_channels = hints.channels;
++    d->ctx->ch_layout.u.mask = hints.channellayout;
++  }
++  else if (hints.channels > 0)
++    av_channel_layout_default(&d->ctx->ch_layout, hints.channels);
++  d->ctx->sample_rate = hints.samplerate;
++  d->ctx->block_align = hints.blockalign;
++  d->ctx->bit_rate = hints.bitrate;
++  d->ctx->bits_per_coded_sample = hints.bitspersample > 0 ? hints.bitspersample : 16;
++  d->ctx->pkt_timebase = AVRational{1, 1000000};
++  d->ctx->thread_count = 1;
++  if (hints.extradata)
++  {
++    d->ctx->extradata =
++        static_cast<uint8_t*>(av_mallocz(hints.extradata.GetSize() + AV_INPUT_BUFFER_PADDING_SIZE));
++    if (d->ctx->extradata)
++    {
++      d->ctx->extradata_size = static_cast<int>(hints.extradata.GetSize());
++      std::memcpy(d->ctx->extradata, hints.extradata.GetData(), hints.extradata.GetSize());
++    }
++  }
++  AVDictionary* options = nullptr;
++  // the least that keeps the centre channel: TrueHD's 5.1 presentation (not 7.1 and its objects),
++  // the core of DTS-HD
++  if (hints.codec == AV_CODEC_ID_TRUEHD || hints.codec == AV_CODEC_ID_MLP)
++    av_dict_set(&options, "downmix", "5.1", 0);
++  if (hints.codec == AV_CODEC_ID_DTS)
++    av_dict_set(&options, "core_only", "1", 0);
++  const int opened = avcodec_open2(d->ctx, codec, &options);
++  av_dict_free(&options);
++  if (opened < 0)
++    return false;
++  d->what = codec->name;
++  m_decoder = std::move(d);
++  return true;
++}
++
++void CSubtitleSpeechSync::Decode(const std::vector<uint8_t>& data, double ptsMs)
++{
++  Decoder& d = *m_decoder;
++  std::vector<uint8_t> padded(data.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
++  std::memcpy(padded.data(), data.data(), data.size());
++  d.packet->data = padded.data();
++  d.packet->size = static_cast<int>(data.size());
++  d.packet->pts = ptsMs >= 0.0 ? std::llround(ptsMs * 1000.0) : AV_NOPTS_VALUE;
++  d.packet->dts = AV_NOPTS_VALUE;
++  if (avcodec_send_packet(d.ctx, d.packet) < 0)
++  {
++    d.packet->data = nullptr;
++    d.packet->size = 0;
++    return;
++  }
++  d.packet->data = nullptr;
++  d.packet->size = 0;
++  while (avcodec_receive_frame(d.ctx, d.frame) == 0)
++  {
++    const AVFrame* f = d.frame;
++    const int count = f->nb_samples;
++    if (count <= 0 || f->sample_rate <= 0)
++      continue;
++    double frameMs = d.nextMs;
++    if (f->best_effort_timestamp != AV_NOPTS_VALUE)
++      frameMs = static_cast<double>(f->best_effort_timestamp) / 1000.0;
++    d.nextMs = frameMs + count * 1000.0 / f->sample_rate;
++    if (frameMs < 0.0)
++      continue;
++
++    // the centre channel; without one, left and right; else the one channel there is. A layout
++    // without the names of its channels is taken as the usual one of that many channels.
++    AVChannelLayout named{};
++    if (f->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC)
++      av_channel_layout_default(&named, f->ch_layout.nb_channels);
++    else
++      av_channel_layout_copy(&named, &f->ch_layout);
++    int picks[2] = {0, -1};
++    const int centre = av_channel_layout_index_from_channel(&named, AV_CHAN_FRONT_CENTER);
++    std::string what;
++    if (centre >= 0)
++    {
++      picks[0] = centre;
++      what = "the centre channel";
++    }
++    else if (f->ch_layout.nb_channels >= 2)
++    {
++      const int l = av_channel_layout_index_from_channel(&named, AV_CHAN_FRONT_LEFT);
++      const int r = av_channel_layout_index_from_channel(&named, AV_CHAN_FRONT_RIGHT);
++      picks[0] = l >= 0 ? l : 0;
++      picks[1] = r >= 0 ? r : 1;
++      what = "the centre of left and right";
++    }
++    else
++      what = "its one channel";
++    av_channel_layout_uninit(&named);
++    const int channels = picks[1] >= 0 ? 2 : 1;
++    if (d.what.find(" (") == std::string::npos)
++    {
++      d.what += " (" + what + ")";
++      CLog::Log(LOGINFO, "CSubtitleSpeechSync: listening to {}", d.what);
++    }
++
++    if (!d.swr || d.swrRate != f->sample_rate || d.swrChannels != channels)
++    {
++      swr_free(&d.swr);
++      AVChannelLayout layout;
++      av_channel_layout_default(&layout, channels);
++      if (swr_alloc_set_opts2(&d.swr, &layout, AV_SAMPLE_FMT_FLT, CSpeechDetector::RATE, &layout,
++                              AV_SAMPLE_FMT_FLTP, f->sample_rate, 0, nullptr) < 0 ||
++          swr_init(d.swr) < 0)
++      {
++        swr_free(&d.swr);
++        av_channel_layout_uninit(&layout);
++        continue;
++      }
++      av_channel_layout_uninit(&layout);
++      d.swrRate = f->sample_rate;
++      d.swrChannels = channels;
++    }
++    const uint8_t* in[2] = {nullptr, nullptr};
++    for (int c = 0; c < channels; ++c)
++    {
++      d.planes[c].resize(static_cast<size_t>(count));
++      for (int i = 0; i < count; ++i)
++        d.planes[c][static_cast<size_t>(i)] = SampleAt(f, picks[c], i);
++      in[c] = reinterpret_cast<const uint8_t*>(d.planes[c].data());
++    }
++    const double delayMs = static_cast<double>(swr_get_delay(d.swr, 1000));
++    const int room = swr_get_out_samples(d.swr, count);
++    if (room <= 0)
++      continue;
++    d.out.resize(static_cast<size_t>(room) * static_cast<size_t>(channels));
++    uint8_t* out[1] = {reinterpret_cast<uint8_t*>(d.out.data())};
++    const int got = swr_convert(d.swr, out, room, in, count);
++    if (got > 0)
++      d.detector.Add(d.out.data(), static_cast<size_t>(got), channels, frameMs - delayMs,
++                     m_timeline);
++  }
++}
++#else
++bool CSubtitleSpeechSync::OpenDecoder()
++{
++  return false;
++}
++
++void CSubtitleSpeechSync::Decode(const std::vector<uint8_t>&, double)
++{
++}
++#endif
++
++void CSubtitleSpeechSync::CloseDecoder()
++{
++  m_decoder.reset();
++}
++
++void CSubtitleSpeechSync::Restore()
++{
++  std::vector<std::pair<long long, long long>> times;
++  times.reserve(m_cues.size());
++  for (const Cue& c : m_cues)
++    times.emplace_back(std::llround(c.startMs), std::llround(c.endMs - c.startMs));
++  m_track->SetEventTimes(times);
++  m_applied = false;
++  CLog::Log(LOGINFO, "CSubtitleSpeechSync: the lines are back at the times of the file");
++}
++
++void CSubtitleSpeechSync::Apply(const Alignment& a, bool tell)
++{
++  std::vector<std::pair<long long, long long>> times;
++  times.reserve(a.startMs.size());
++  for (size_t i = 0; i < a.startMs.size(); ++i)
++    times.emplace_back(std::llround(a.startMs[i]), std::llround(a.endMs[i] - a.startMs[i]));
++  if (!m_track->SetEventTimes(times))
++  {
++    CLog::Log(LOGWARNING, "CSubtitleSpeechSync: the lines of the subtitles changed: not moved");
++    return;
++  }
++  m_applied = true;
++
++  SyncStatus status;
++  status.state = SyncState::MATCHED;
++  status.scale = a.scale;
++  status.parts = static_cast<int>(a.parts.size());
++  status.heardSeconds = static_cast<int>(a.heardFrames * FRAME_MS / 1000);
++  // the part of what was heard last, for the message
++  int64_t last = static_cast<int64_t>(m_timeline.size()) - 1;
++  while (last > 0 && m_timeline[static_cast<size_t>(last)] == NOT_HEARD)
++    --last;
++  status.offsetMs = a.parts.empty() ? 0.0 : a.parts.front().offsetMs;
++  for (const Part& p : a.parts)
++  {
++    if (a.scale * p.fileStartMs + p.offsetMs <= static_cast<double>(last * FRAME_MS))
++      status.offsetMs = p.offsetMs;
++  }
++  {
++    std::unique_lock lock(m_lock);
++    m_status = status;
++    m_shown = a;
++  }
++  std::string parts;
++  for (const Part& p : a.parts)
++    parts += StringUtils::Format(
++        " [from {:.1f} s of the file: {:+.3f} s, {}/{} lines heard, z {:.1f}]",
++        p.fileStartMs / 1000.0, p.offsetMs / 1000.0, p.cuesHeard, p.cues, p.confidence);
++  CLog::Log(LOGINFO,
++            "CSubtitleSpeechSync: lines moved to the speech: {} ({} s heard, {} s of it speech, "
++            "confidence {:.1f}, margin {:.1f}):{}",
++            a.reason, a.heardFrames * FRAME_MS / 1000, a.speechFrames * FRAME_MS / 1000,
++            a.confidence, a.margin, parts);
++  if (tell)
++    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, Text(63602), Describe(status),
++                                          TOAST_DISPLAY_TIME, false);
++}
++
++void CSubtitleSpeechSync::MatchIfDue()
++{
++  if (!m_track || m_cues.empty())
++    return;
++  const int64_t step = m_policy.HasApplied() ? STEP_MATCHED : STEP_LISTENING;
++  if (m_heard - m_heardAtLastMatch < step)
++    return;
++  m_heardAtLastMatch = m_heard;
++  const Alignment a = Align(m_timeline, m_cues);
++  CLog::Log(LOGDEBUG, "CSubtitleSpeechSync: {}", a.sure ? "a match: " + a.reason : a.reason);
++  const Alignment before = m_policy.HasApplied() ? m_policy.Applied() : Alignment();
++  const bool had = m_policy.HasApplied();
++  if (!m_policy.Offer(a))
++  {
++    if (!had)
++    {
++      std::unique_lock lock(m_lock);
++      m_status.state = SyncState::LISTENING;
++      m_status.heardSeconds = static_cast<int>(m_heard * FRAME_MS / 1000);
++    }
++    return;
++  }
++  // told on screen the first time, and when a line moves by more than a second (a cut found)
++  bool tell = !m_told;
++  if (had)
++  {
++    for (size_t i = 0; i < a.startMs.size() && i < before.startMs.size(); ++i)
++    {
++      if (std::fabs(m_policy.Applied().startMs[i] - before.startMs[i]) > TELL_MOVE_MS)
++      {
++        tell = true;
++        break;
++      }
++    }
++  }
++  Apply(m_policy.Applied(), tell);
++  m_told = true;
++}
++
++void CSubtitleSpeechSync::Process()
++{
++  m_cpuStartNs = ThreadCpuNs();
++  uint64_t heardTotal = 0;
++  while (!m_bStop)
++  {
++    m_wake.Wait(250ms);
++    if (m_bStop)
++      break;
++
++    std::vector<Packet> packets;
++    bool flush = false;
++    bool newAudio = false;
++    bool newSubtitles = false;
++    std::shared_ptr<CDVDSubtitlesLibass> libass;
++    std::string name;
++    {
++      std::unique_lock lock(m_lock);
++      packets.swap(m_queue);
++      m_queueBytes = 0;
++      flush = m_flush;
++      m_flush = false;
++      newAudio = m_newAudio;
++      m_newAudio = false;
++      newSubtitles = m_newSubtitles;
++      m_newSubtitles = false;
++      libass = m_libass;
++      name = m_name;
++    }
++
++    if (newSubtitles)
++    {
++      const bool on = m_onForVideo && m_settingOn;
++      if (libass != m_track)
++      {
++        // other subtitles: those before are no longer shown
++        m_track = libass;
++        m_cues.clear();
++        m_policy.Reset();
++        m_applied = false;
++        m_told = false;
++        m_heardAtLastMatch = 0;
++        if (m_track)
++        {
++          for (const auto& [start, duration] : m_track->GetEventTimes())
++            m_cues.push_back({static_cast<double>(start), static_cast<double>(start + duration)});
++          CLog::Log(LOGINFO, "CSubtitleSpeechSync: {} lines of \"{}\" to match to the speech",
++                    m_cues.size(), name);
++        }
++      }
++      else if (m_track && !on && m_applied)
++        Restore();
++      else if (m_track && on && !m_applied && m_policy.HasApplied())
++        Apply(m_policy.Applied(), false);
++    }
++
++    if (newAudio)
++    {
++      // another sound track: what was heard of the other one says nothing of this one
++      m_timeline.clear();
++      m_heard = 0;
++      m_heardAtLastMatch = 0;
++      CloseDecoder();
++      const bool ok = OpenDecoder();
++      if (!ok)
++      {
++        std::unique_lock lock(m_lock);
++        if (m_status.state == SyncState::LISTENING)
++          m_status.state = SyncState::NO_SOUND;
++      }
++      CLog::Log(LOGINFO, "CSubtitleSpeechSync: the sound track {}",
++                ok ? "is decoded a second time for the speech" : "cannot be decoded here");
++    }
++    if (flush && m_decoder)
++    {
++#ifdef HAVE_LIBFVAD
++      avcodec_flush_buffers(m_decoder->ctx);
++      swr_free(&m_decoder->swr);
++      m_decoder->detector.Reset();
++      m_decoder->nextMs = -1.0;
++#endif
++    }
++
++    if (!m_listening || !m_decoder)
++      continue;
++    for (const Packet& p : packets)
++    {
++      if (m_bStop)
++        break;
++      Decode(p.data, p.ptsMs);
++    }
++#ifdef HAVE_LIBFVAD
++    const uint64_t frames = m_decoder->detector.Frames();
++    m_heard = static_cast<int64_t>(frames);
++    heardTotal = frames;
++#endif
++    {
++      std::unique_lock lock(m_lock);
++      if (m_status.state == SyncState::LISTENING)
++        m_status.heardSeconds = static_cast<int>(m_heard * FRAME_MS / 1000);
++    }
++    if (m_onForVideo && m_settingOn)
++      MatchIfDue();
++  }
++  const double cpuS = static_cast<double>(ThreadCpuNs() - m_cpuStartNs) / 1e9;
++  const double heardS = static_cast<double>(heardTotal) * FRAME_MS / 1000.0;
++  if (heardS > 0.0)
++    CLog::Log(LOGINFO,
++              "CSubtitleSpeechSync: {:.0f} s of sound heard for the speech, {:.1f} s of processor "
++              "time ({:.2f} % of one core)",
++              heardS, cpuS, 100.0 * cpuS / heardS);
++}
++
++} // namespace KODI::SUBTITLES::SPEECH
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h
+new file mode 100644
+index 0000000..9e1ed03
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h
+@@ -0,0 +1,130 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: subtitles from a file matched to the speech of the video, as it plays. A thread of its own
++// decodes the sound track a second time (whatever goes to the speakers or the receiver), finds where
++// there is speech (SpeechDetector.h), and moves the lines of the subtitle file to it (SpeechAlign.h)
++// once the match is sure. The lines are moved in libass, so the subtitle delay set by the user still
++// adds to it; off for a video puts them back at the times of the file.
++
++#include "SpeechAlign.h"
++#include "cores/VideoPlayer/DVDStreamInfo.h"
++#include "threads/CriticalSection.h"
++#include "threads/Event.h"
++#include "threads/Thread.h"
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++class CDVDSubtitlesLibass;
++struct DemuxPacket;
++
++namespace KODI::SUBTITLES::SPEECH
++{
++
++enum class SyncState
++{
++  OFF, //!< the setting is off, or off for this video
++  NOT_FROM_FILE, //!< the subtitles shown are not from a text file (or none are shown)
++  NO_SOUND, //!< the sound track cannot be decoded here
++  LISTENING, //!< not sure yet
++  MATCHED, //!< the lines are where the speech is
++};
++
++struct SyncStatus
++{
++  SyncState state{SyncState::OFF};
++  //! of a match: the shift of the lines now (ms, + later), the ratio of frame rates, the parts
++  double offsetMs{0.0};
++  double scale{1.0};
++  int parts{0};
++  //! sound heard so far (s)
++  int heardSeconds{0};
++};
++
++class CSubtitleSpeechSync : private CThread
++{
++public:
++  CSubtitleSpeechSync();
++  ~CSubtitleSpeechSync() override;
++
++  //! the audio stream that plays now (from the player's thread); a codec of none: no audio
++  void SetAudio(const CDVDStreamInfo& hints);
++  //! a packet of that stream as demuxed, on the player's time; copied, never waits
++  void AddAudio(const DemuxPacket& packet);
++  //! the player seeks: the sound starts again elsewhere
++  void Flush();
++  //! the subtitles shown: of a text file (its libass track), or none/not from a file (nullptr)
++  void SetSubtitles(const std::shared_ptr<CDVDSubtitlesLibass>& libass, const std::string& name);
++  //! on or off for this video (the subtitle settings of the player); off puts the lines back
++  void SetOnForVideo(bool on);
++  bool IsOnForVideo() const { return m_onForVideo; }
++  //! what is done now; `videoMs` the time of the video, for the shift of the lines there
++  SyncStatus GetStatus(double videoMs) const;
++  //! the player stops: everything is dropped and the thread ends
++  void Stop();
++
++  //! the status in words, from Kodi's strings (Hades' own, translated in Estuary)
++  static std::string Describe(const SyncStatus& status);
++
++private:
++  void Process() override;
++  void StartIfNeeded();
++  void Decode(const std::vector<uint8_t>& data, double ptsMs);
++  void MatchIfDue();
++  void Apply(const Alignment& alignment, bool tell);
++  void Restore();
++  void CloseDecoder();
++  bool OpenDecoder();
++
++  struct Packet
++  {
++    std::vector<uint8_t> data;
++    double ptsMs{0.0};
++  };
++
++  mutable CCriticalSection m_lock;
++  CEvent m_wake;
++
++  // set from the player's thread, taken by the sync's thread (under m_lock)
++  std::vector<Packet> m_queue;
++  size_t m_queueBytes{0};
++  bool m_flush{false};
++  bool m_newAudio{false};
++  CDVDStreamInfo m_audio;
++  std::shared_ptr<CDVDSubtitlesLibass> m_libass;
++  std::string m_name;
++  bool m_newSubtitles{false};
++  std::atomic<bool> m_listening{false};
++  std::atomic<bool> m_onForVideo{true};
++  bool m_settingOn{true};
++
++  // the sync's thread
++  struct Decoder;
++  std::unique_ptr<Decoder> m_decoder;
++  std::vector<int8_t> m_timeline;
++  std::vector<Cue> m_cues; //!< the times of the file
++  std::shared_ptr<CDVDSubtitlesLibass> m_track; //!< the libass track the cues are of
++  int64_t m_heardAtLastMatch{0};
++  int64_t m_heard{0};
++  CSyncPolicy m_policy;
++  bool m_applied{false}; //!< the lines of m_track are at the times of m_policy.Applied()
++  bool m_told{false};
++
++  // for GetStatus() and kodi.log (under m_lock)
++  SyncStatus m_status;
++  Alignment m_shown;
++  uint64_t m_cpuStartNs{0};
++};
++
++} // namespace KODI::SUBTITLES::SPEECH
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index b418e53..5a0495e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -36,6 +36,7 @@
+ #include "FileItem.h"
+ #include "LangInfo.h"
+ #include "ServiceBroker.h"
++#include "SubtitleSpeech/SubtitleSpeechSync.h"
+ #include "URL.h"
+ #include "Util.h"
+ #include "VideoPlayerAudio.h"
+@@ -868,6 +869,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
+     m_pCCDemuxer(nullptr),
+     m_renderManager(m_clock, this)
+ {
++  m_speechSync = std::make_unique<KODI::SUBTITLES::SPEECH::CSubtitleSpeechSync>();
+   m_players_created = false;
+ 
+   m_dvd.Clear();
+@@ -2902,6 +2904,10 @@ void CVideoPlayer::ProcessAudioData(CDemuxStream* pStream, DemuxPacket* pPacket)
+       drop = true;
+   }
+ 
++  // Hades: the speech sync of subtitles hears the same packets (a copy, while it listens)
++  if (!drop)
++    m_speechSync->AddAudio(*pPacket);
++
+   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
+ 
+   if (!drop)
+@@ -4385,6 +4391,7 @@ void CVideoPlayer::SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int
+ void CVideoPlayer::OnExit()
+ {
+   CLog::Log(LOGINFO, "CVideoPlayer::OnExit()");
++  m_speechSync->Stop(); // (Hades: the speech sync of subtitles ends with the playback)
+   m_seekPending->Clear(); // (Hades)
+   DropSeekLeftOut("playback stopped"); // (Hades)
+   // Hades: the most the subtitle packets kept for a switch of stream took (CSubtitleTrackMemory)
+@@ -6396,6 +6403,13 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
+       current.avsync = CCurrentStream::AV_SYNC_CHECK;
+     if(stream)
+       current.changes = stream->changes;
++
++    // Hades: the speech sync of subtitles follows the audio stream and the subtitles of a text file
++    if (current.type == StreamType::AUDIO)
++      m_speechSync->SetAudio(hint);
++    else if (current.type == StreamType::SUBTITLE)
++      m_speechSync->SetSubtitles(m_VideoPlayerSubtitle->GetFileLibass(),
++                                 URIUtils::GetFileName(hint.filename));
+   }
+   else
+   {
+@@ -7136,6 +7150,12 @@ bool CVideoPlayer::CloseStream(CCurrentStream& current, bool bWaitForBuffers)
+       m_messenger.Flush(CDVDMsg::PLAYER_AUDIO_OUTPUT_FAILED);
+   }
+ 
++  // Hades: the speech sync of subtitles has no audio, or no subtitles, from here
++  if (current.type == StreamType::AUDIO)
++    m_speechSync->SetAudio(CDVDStreamInfo());
++  else if (current.type == StreamType::SUBTITLE)
++    m_speechSync->SetSubtitles(nullptr, "");
++
+   current.Clear();
+   return true;
+ }
+@@ -7224,6 +7244,8 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+   m_subtitleTracks.Reset();
+   // Hades: ... and nothing read before is shown: what is, is read with the offset of now
+   OffsetReadAnew();
++  // Hades: the sound heard by the speech sync of subtitles starts again elsewhere
++  m_speechSync->Flush();
+ 
+   // Hades: what was read and will not be shown: the BD-J application gets what was held for
+   // it now (a seek, a jump), as without presentation timing
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 7fa4571..767e11f 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -46,6 +46,11 @@
+ #include <utility>
+ #include <vector>
+ 
++namespace KODI::SUBTITLES::SPEECH
++{
++class CSubtitleSpeechSync;
++}
++
+ struct SPlayerState
+ {
+   SPlayerState() { Clear(); }
+@@ -421,6 +426,11 @@ public:
+   void SetVideoSettings(CVideoSettings& settings) override;
+ 
+   void SetUpdateStreamDetails();
++  //! Hades: the speech sync of subtitles from a file (SubtitleSpeech/SubtitleSpeechSync.h)
++  KODI::SUBTITLES::SPEECH::CSubtitleSpeechSync* GetSubtitleSpeechSync() const
++  {
++    return m_speechSync.get();
++  }
+ 
+   //! \brief Note which offset sequence the subtitle stream just opened follows, if any.
+   void UpdateSubtitleOffsetSequence(const CDemuxStream* stream);
+@@ -828,6 +838,8 @@ protected:
+   std::unique_ptr<CVideoPlayerSubtitle> m_VideoPlayerSubtitle;
+   // Hades: the subtitle lines on screen after a seek, stored before where the demuxer reads again
+   std::unique_ptr<CSubtitleSeekSearch> m_subtitleSearch = std::make_unique<CSubtitleSeekSearch>();
++  // Hades: subtitles from a file matched to the speech of the sound (made in the constructor)
++  std::unique_ptr<KODI::SUBTITLES::SPEECH::CSubtitleSpeechSync> m_speechSync;
+   // Hades: the subtitle packets of every stream as read, for a switch of stream (on the player's
+   // thread only)
+   CSubtitleTrackMemory m_subtitleTracks;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+index 942493f..db829e0 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+@@ -11,6 +11,7 @@
+ #include "DVDCodecs/DVDFactoryCodec.h"
+ #include "DVDCodecs/Overlay/DVDOverlay.h"
+ #include "DVDCodecs/Overlay/DVDOverlayCodec.h"
++#include "DVDCodecs/Overlay/DVDOverlayLibass.h"
+ #include "DVDCodecs/Overlay/DVDOverlaySpu.h"
+ #include "DVDDemuxers/DVDDemuxUtils.h"
+ #include "DVDSubtitles/DVDSubtitleParser.h"
+@@ -217,6 +218,11 @@ bool CVideoPlayerSubtitle::OpenStream(CDVDStreamInfo &hints, std::string &filena
+       CloseStream(true);
+       return false;
+     }
++    // Hades: the lines of a text file are in one libass track, which its one overlay holds
++    if (const std::shared_ptr<CDVDOverlay> overlay = m_pSubtitleFileParser->Parse(0.0);
++        overlay && (overlay->IsOverlayType(DVDOVERLAY_TYPE_TEXT) ||
++                    overlay->IsOverlayType(DVDOVERLAY_TYPE_SSA)))
++      m_fileLibass = std::static_pointer_cast<CDVDOverlayLibass>(overlay)->GetLibassHandler();
+     m_pSubtitleFileParser->Reset();
+     return true;
+   }
+@@ -245,6 +251,7 @@ void CVideoPlayerSubtitle::CloseStream(bool bWaitForBuffers)
+   std::unique_lock lock(m_section);
+ 
+   m_pSubtitleFileParser.reset();
++  m_fileLibass.reset();
+   m_pOverlayCodec.reset();
+   m_seekMemory.Clear();
+   m_seekMemoryOn = false;
+@@ -373,6 +380,12 @@ bool CVideoPlayerSubtitle::GiveFound(DemuxPacket* pPacket)
+   return true;
+ }
+ 
++std::shared_ptr<CDVDSubtitlesLibass> CVideoPlayerSubtitle::GetFileLibass()
++{
++  std::unique_lock lock(m_section);
++  return m_fileLibass;
++}
++
+ bool CVideoPlayerSubtitle::AcceptsData() const
+ {
+   // FIXME : This may still be causing problems + magic number :(
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+index bd60247..ccb36e5 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+@@ -21,6 +21,7 @@ class CDVDSubtitleStream;
+ class CDVDSubtitleParser;
+ class CDVDInputStreamNavigator;
+ class CDVDOverlayCodec;
++class CDVDSubtitlesLibass;
+ 
+ class CVideoPlayerSubtitle : public IDVDStreamPlayer
+ {
+@@ -69,6 +70,12 @@ public:
+    */
+   bool GiveFound(DemuxPacket* pPacket);
+ 
++  /*!
++   * \brief Hades: the libass track of the text file of the stream open (SRT, ASS, WebVTT and the
++   *        other text formats), for the speech sync of subtitles; none for other subtitles
++   */
++  std::shared_ptr<CDVDSubtitlesLibass> GetFileLibass();
++
+   bool IsInited() const override { return true; }
+   bool IsStalled() const override { return m_pOverlayContainer->GetSize() == 0; }
+ private:
+@@ -77,6 +84,7 @@ private:
+   CDVDOverlayContainer* m_pOverlayContainer;
+ 
+   std::unique_ptr<CDVDSubtitleParser> m_pSubtitleFileParser;
++  std::shared_ptr<CDVDSubtitlesLibass> m_fileLibass; // Hades: the track of that file's lines
+   std::unique_ptr<CDVDOverlayCodec> m_pOverlayCodec;
+   CDVDDemuxSPU        m_dvdspus;
+ 
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index fe670c1..7271d6c 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -222,6 +222,8 @@ public:
+   static constexpr auto SETTING_SUBTITLES_DOWNLOADFIRST = "subtitles.downloadfirst";
+   static constexpr auto SETTING_SUBTITLES_TV = "subtitles.tv";
+   static constexpr auto SETTING_SUBTITLES_MOVIE = "subtitles.movie";
++  //! Hades: subtitles from a file matched to the speech of the video
++  static constexpr auto SETTING_SUBTITLES_HADESSPEECHSYNC = "subtitles.hadesspeechsync";
+   static constexpr auto SETTING_DVDS_AUTOACTION = "dvds.autoaction";
+   static constexpr auto SETTING_DVDS_PLAYERREGION = "dvds.playerregion";
+   static constexpr auto SETTING_DVDS_AUTOMENU = "dvds.automenu";
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index d26f497..3c2c11f 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -903,6 +903,10 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // labels, help, values and messages (network/ProjectorControl.h; Estuary: the core id less 8000)
+   if (labelId >= 62700 && labelId <= 62779)
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
++  // Hades: the speech sync of subtitles (Player > Subtitles, and the subtitle settings of the
++  // player): labels, help and its words (Estuary: the core id less 8000)
++  if (labelId >= 63600 && labelId <= 63612)
++    return CGUIUtils::GetHadesString(labelId, labelId - 8000);
+   return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(labelId);
+ }
+ 
+diff --git a/xbmc/video/dialogs/GUIDialogSubtitleSettings.cpp b/xbmc/video/dialogs/GUIDialogSubtitleSettings.cpp
+index aa978d9..399cbdf 100644
+--- a/xbmc/video/dialogs/GUIDialogSubtitleSettings.cpp
++++ b/xbmc/video/dialogs/GUIDialogSubtitleSettings.cpp
+@@ -54,6 +54,9 @@
+ #define SETTING_SUBTITLE_BROWSER               "subtitles.browser"
+ #define SETTING_SUBTITLE_SEARCH                "subtitles.search"
+ #define SETTING_MAKE_DEFAULT                   "audio.makedefault"
++// Hades: the speech sync of subtitles from a file, for this video, and what it does
++#define SETTING_SUBTITLE_SPEECHSYNC "subtitles.hadesspeechsync"
++#define SETTING_SUBTITLE_SPEECHSTATUS "subtitles.hadesspeechstatus"
+ 
+ CGUIDialogSubtitleSettings::CGUIDialogSubtitleSettings()
+   : CGUIDialogSettingsManualBase(WINDOW_DIALOG_SUBTITLE_OSD_SETTINGS, "DialogSettings.xml")
+@@ -74,6 +77,11 @@ void CGUIDialogSubtitleSettings::FrameMove()
+     //   \-> Unless subtitle visibility can change on the fly, while Dialog is up, this code should be removed.
+     GetSettingsManager()->SetNumber(SETTING_SUBTITLE_DELAY,
+                                     static_cast<double>(videoSettings.m_SubtitleDelay));
++    // Hades: what the speech sync does changes as the video plays
++    bool on = false;
++    std::string status;
++    if (m_speechSyncShown && appPlayer->GetSubtitleSpeechSync(on, status))
++      GetSettingsManager()->SetString(SETTING_SUBTITLE_SPEECHSTATUS, status);
+     //! @todo (needs special handling): m_settingsManager->SetInt(SETTING_SUBTITLE_STREAM, g_application.GetAppPlayer().GetSubtitle());
+   }
+ 
+@@ -120,6 +128,9 @@ void CGUIDialogSubtitleSettings::OnSettingChanged(const std::shared_ptr<const CS
+     m_subtitleStream = std::static_pointer_cast<const CSettingInt>(setting)->GetValue();
+     appPlayer->SetSubtitle(m_subtitleStream);
+   }
++  else if (settingId == SETTING_SUBTITLE_SPEECHSYNC)
++    appPlayer->SetSubtitleSpeechSync(
++        std::static_pointer_cast<const CSettingBool>(setting)->GetValue());
+ }
+ 
+ std::string CGUIDialogSubtitleSettings::BrowseForSubtitle()
+@@ -349,6 +360,17 @@ void CGUIDialogSubtitleSettings::InitializeSettings()
+     std::static_pointer_cast<CSettingControlSlider>(settingSubtitleDelay->GetControl())->SetFormatter(SettingFormatterDelay);
+   }
+ 
++  // Hades: subtitles from a file matched to the speech (on or off for this video), and what it does
++  bool speechOn = false;
++  std::string speechStatus;
++  m_speechSyncShown = appPlayer->GetSubtitleSpeechSync(speechOn, speechStatus);
++  if (m_speechSyncShown)
++  {
++    AddToggle(groupSubtitles, SETTING_SUBTITLE_SPEECHSYNC, 63600, SettingLevel::Basic, speechOn);
++    AddInfoLabelButton(groupSubtitles, SETTING_SUBTITLE_SPEECHSTATUS, 63607, SettingLevel::Basic,
++                       speechStatus);
++  }
++
+   // subtitle stream setting
+   if (SupportsSubtitleFeature(IPlayerSubtitleCaps::SELECT_STREAM))
+     AddSubtitleStreams(groupSubtitles, SETTING_SUBTITLE_STREAM);
+diff --git a/xbmc/video/dialogs/GUIDialogSubtitleSettings.h b/xbmc/video/dialogs/GUIDialogSubtitleSettings.h
+index 30bab8b..42fcd88 100644
+--- a/xbmc/video/dialogs/GUIDialogSubtitleSettings.h
++++ b/xbmc/video/dialogs/GUIDialogSubtitleSettings.h
+@@ -52,6 +52,7 @@ private:
+ 
+   int m_subtitleStream;
+   bool m_subtitleVisible;
++  bool m_speechSyncShown{false}; //!< Hades: the speech sync of subtitles is in the dialog
+   std::shared_ptr<CSettingInt> m_subtitleStreamSetting;
+ 
+   std::vector<IPlayerSubtitleCaps> m_subtitleCapabilities;
+-- 
+2.53.0
+

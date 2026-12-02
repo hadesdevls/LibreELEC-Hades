@@ -1,0 +1,212 @@
+From 00a656e3c3d8733a38270653a57d3d3ff7eac48a Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:18:30 +0000
+Subject: [PATCH] [addons] Repository updater: every check ends, and no wait
+ with its lock
+
+- A check that is aborted, or refused, as Kodi closes, ends like one that
+  completes, so whoever awaits the checks goes on. Waiting with no check
+  asked for returns at once.
+- The timer was stopped and waited for with the lock that its callback
+  takes. A timer is now never started again: another one takes its place,
+  and the one before is waited for without the lock.
+- The updates are installed without the lock, which kept every other check
+  waiting until the installs had ended.
+- Nothing is scheduled or checked once the updater is being destroyed, and
+  it returns once its callback isn't being called.
+---
+ xbmc/addons/RepositoryUpdater.cpp | 72 ++++++++++++++++++++++++++-----
+ xbmc/addons/RepositoryUpdater.h   | 26 ++++++++---
+ 2 files changed, 81 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/addons/RepositoryUpdater.cpp b/xbmc/addons/RepositoryUpdater.cpp
+index fa95804..dca36df 100644
+--- a/xbmc/addons/RepositoryUpdater.cpp
++++ b/xbmc/addons/RepositoryUpdater.cpp
+@@ -125,7 +125,7 @@ bool CRepositoryUpdateJob::DoWork()
+   return true;
+ }
+ 
+-CRepositoryUpdater::CRepositoryUpdater(CAddonMgr& addonMgr) : m_timer(this), m_addonMgr(addonMgr)
++CRepositoryUpdater::CRepositoryUpdater(CAddonMgr& addonMgr) : m_addonMgr(addonMgr)
+ {
+   CServiceBroker::GetSettingsComponent()->GetSettings()->RegisterCallback(
+       this, {CSettings::SETTING_ADDONS_AUTOUPDATES});
+@@ -151,16 +151,52 @@ CRepositoryUpdater::~CRepositoryUpdater()
+   CServiceBroker::GetSettingsComponent()->GetSettings()->UnregisterCallback(this);
+ 
+   m_addonMgr.Events().Unsubscribe(this);
++
++  // nothing is scheduled or asked for after this, and what was is waited for without the lock
++  std::unique_ptr<CTimer> timer;
++  {
++    std::unique_lock lock(m_criticalSection);
++    m_closed = true;
++    timer.swap(m_timer);
++  }
++  timer.reset();
++
++  if (const auto jobManager{CServiceBroker::GetJobManager()})
++    jobManager->RemoveCallback(this);
+ }
+ 
+-void CRepositoryUpdater::OnJobComplete(unsigned int jobID, bool success, CJob* job)
++bool CRepositoryUpdater::ForgetJob(const CJob* job)
++{
++  const auto it = std::ranges::find(m_jobs, job);
++  if (it == m_jobs.end())
++    return false;
++
++  m_jobs.erase(it);
++  if (!m_jobs.empty())
++    return false;
++
++  m_doneEvent.Set();
++  return true;
++}
++
++void CRepositoryUpdater::OnJobAbort(unsigned int jobID, CJob* job)
+ {
++  // Kodi is closing: whoever awaits the updates goes on
+   std::unique_lock lock(m_criticalSection);
+-  m_jobs.erase(std::ranges::find(m_jobs, job));
+-  if (m_jobs.empty())
++  ForgetJob(job);
++}
++
++void CRepositoryUpdater::OnJobComplete(unsigned int jobID, bool success, CJob* job)
++{
++  {
++    std::unique_lock lock(m_criticalSection);
++    if (!ForgetJob(job))
++      return;
++  }
++
++  // What follows installs the updates, and may take long: other updates may be asked for meanwhile
+   {
+     CLog::Log(LOGDEBUG, "CRepositoryUpdater: done.");
+-    m_doneEvent.Set();
+ 
+     VECADDONS updates = m_addonMgr.GetAvailableUpdates();
+ 
+@@ -224,6 +260,9 @@ static void SetProgressIndicator(CRepositoryUpdateJob* job)
+ void CRepositoryUpdater::CheckForUpdates(const ADDON::RepositoryPtr& repo, bool showProgress)
+ {
+   std::unique_lock lock(m_criticalSection);
++  if (m_closed)
++    return;
++
+   if (IsSleeping())
+   {
+     CLog::LogF(LOGDEBUG, "Repository update check postponed. System is sleeping.");
+@@ -240,7 +279,13 @@ void CRepositoryUpdater::CheckForUpdates(const ADDON::RepositoryPtr& repo, bool
+     m_doneEvent.Reset();
+     if (showProgress)
+       SetProgressIndicator(updatJob);
+-    CServiceBroker::GetJobManager()->AddJob(updatJob, this, CJob::PRIORITY_LOW);
++    if (CServiceBroker::GetJobManager()->AddJob(updatJob, this, CJob::PRIORITY_LOW) == 0)
++    {
++      // refused, and destroyed: Kodi is closing
++      m_jobs.pop_back();
++      if (m_jobs.empty())
++        m_doneEvent.Set();
++    }
+   }
+   else
+   {
+@@ -254,7 +299,7 @@ void CRepositoryUpdater::Await()
+   m_doneEvent.Wait();
+ }
+ 
+-void CRepositoryUpdater::OnTimeout()
++void CRepositoryUpdater::OnTimeout(unsigned int timer)
+ {
+   //workaround
+   if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO ||
+@@ -262,7 +307,9 @@ void CRepositoryUpdater::OnTimeout()
+       CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_SLIDESHOW)
+   {
+     CLog::Log(LOGDEBUG,"CRepositoryUpdater: busy playing. postponing scheduled update");
+-    m_timer.RestartAsync(2min);
++    std::unique_lock lock(m_criticalSection);
++    if (timer == m_timerId && m_timer)
++      m_timer->RestartAsync(2min);
+     return;
+   }
+ 
+@@ -324,8 +371,12 @@ void CRepositoryUpdater::ScheduleUpdate(UpdateScheduleType scheduleType)
+ {
+   using namespace std::chrono;
+ 
++  // the one before is waited for without the lock, which its callback may be waiting for
++  std::unique_ptr<CTimer> timer;
+   std::unique_lock lock(m_criticalSection);
+-  m_timer.Stop(true);
++  timer.swap(m_timer);
++  if (m_closed)
++    return;
+ 
+   if (CAddonSystemSettings::GetInstance().GetAddonAutoUpdateMode() == AUTO_UPDATES_NEVER)
+     return;
+@@ -355,7 +406,8 @@ void CRepositoryUpdater::ScheduleUpdate(UpdateScheduleType scheduleType)
+ 
+   CLog::Log(LOGDEBUG, "CRepositoryUpdater: checking in {}", delta);
+ 
+-  if (!m_timer.Start(delta))
++  m_timer = std::make_unique<CTimer>([this, id = ++m_timerId] { OnTimeout(id); });
++  if (!m_timer->Start(delta))
+     CLog::Log(LOGERROR,"CRepositoryUpdater: failed to start timer");
+ }
+ }
+diff --git a/xbmc/addons/RepositoryUpdater.h b/xbmc/addons/RepositoryUpdater.h
+index 8c9e252..973116c 100644
+--- a/xbmc/addons/RepositoryUpdater.h
++++ b/xbmc/addons/RepositoryUpdater.h
+@@ -30,10 +30,7 @@ using RepositoryPtr = std::shared_ptr<CRepository>;
+ 
+ class CRepositoryUpdateJob;
+ 
+-class CRepositoryUpdater : private ITimerCallback,
+-                           private IJobCallback,
+-                           public ISettingCallback,
+-                           public CPowerState
++class CRepositoryUpdater : private IJobCallback, public ISettingCallback, public CPowerState
+ {
+ public:
+   explicit CRepositoryUpdater(CAddonMgr& addonMgr);
+@@ -90,14 +87,29 @@ private:
+   CRepositoryUpdater& operator=(CRepositoryUpdater&&) = delete;
+ 
+   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
++  void OnJobAbort(unsigned int jobID, CJob* job) override;
+ 
+-  void OnTimeout() override;
++  /*!
++   \brief Remove a job that ended from the jobs that are waited for.
++   Call with m_criticalSection held.
++   \return true if it was the last one
++   */
++  bool ForgetJob(const CJob* job);
++
++  /*!
++   \brief Called by the timer that was started as timer
++   */
++  void OnTimeout(unsigned int timer);
+ 
+   CDateTime ClosestNextCheck() const;
+ 
+   CCriticalSection m_criticalSection;
+-  CTimer m_timer;
+-  CEvent m_doneEvent{true};
++  //! Never started again, as it may be about to end: another one takes its place. The one that is
++  //! replaced is waited for without m_criticalSection, which its callback takes.
++  std::unique_ptr<CTimer> m_timer;
++  unsigned int m_timerId{0}; //!< of m_timer
++  bool m_closed{false};
++  CEvent m_doneEvent{true, true}; //!< set while there is no job
+   std::vector<CRepositoryUpdateJob*> m_jobs;
+   CAddonMgr& m_addonMgr;
+ 
+-- 
+2.53.0
+

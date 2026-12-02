@@ -2,8 +2,8 @@
 # Copyright (C) 2020-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="dbussy"
-PKG_VERSION="bd4a5c3ddd2a59df2c10d84cfa7902102b68f050"
-PKG_SHA256="4541064e19277784d0098d9010967488efb1e007bfa309ea140cefb724713317"
+PKG_VERSION="6bd52a849e631e0432a7d7bc7b07651bdbff9f0e"
+PKG_SHA256="c636a2d420fa9c41af1f5ff20e0734252e2039d26079b5fd6fb90ba684c93694"
 PKG_LICENSE="LGPL-2.1-or-later"
 PKG_SITE="https://gitlab.com/ldo/dbussy"
 PKG_URL="https://gitlab.com/ldo/dbussy/-/archive/${PKG_VERSION}/dbussy-${PKG_VERSION}.tar.gz"

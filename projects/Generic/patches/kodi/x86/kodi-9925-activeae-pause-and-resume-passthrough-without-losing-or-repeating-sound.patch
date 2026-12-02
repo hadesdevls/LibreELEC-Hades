@@ -1,4 +1,4 @@
-From e6d5d5209ccacb3e18462850c0f2659671d50a1a Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Thu, 12 Nov 2026 03:18:59 +0000
 Subject: [PATCH] ActiveAE: pause and resume passthrough without losing or
@@ -45,14 +45,19 @@ or no longer passthrough resumes with the sound kept and the sync as at a
 start. Each pause, resume and letting go is said in kodi.log. PCM,
 transcoding, a sink that takes the stream unpacked and a stream not yet
 measured are as before.
+
+[On Kodi cbe6334: a pause discards what some passthrough sinks have
+queued (5a03ee22b7fc, thexai). That applies where the pause made here is
+refused, as the flush did. Only the RAW AudioTrack sink of Android
+implements it, not the sinks of Hades.]
 ---
- .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 401 +++++++++++++++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 421 +++++++++++++++++-
  .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  13 +
  .../Engines/ActiveAE/ActiveAEStream.h         |  30 ++
- 3 files changed, 440 insertions(+), 4 deletions(-)
+ 3 files changed, 451 insertions(+), 13 deletions(-)
 
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index a6e6264..8709287 100644
+index 591aca13da97421c00deb0645cc4ba36831e64b4..b205d380ffa509b81a71fe150dfc72920911d86e 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 @@ -35,6 +35,7 @@
@@ -73,18 +78,38 @@ index a6e6264..8709287 100644
            CSampleBuffer **buffer;
            buffer = (CSampleBuffer**)msg->data;
            if (buffer)
-@@ -884,7 +888,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -884,16 +888,20 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
            stream = *(CActiveAEStream**)msg->data;
            if (!stream->m_paused && m_streams.size() == 1)
            {
--            FlushEngine();
+-            // A RAW AudioTrack would otherwise play its queued audio on resume, ahead of the sync
+-            // correction. Discarding it makes resume start on an empty sink, as after a seek. As
+-            // that lengthens the gap on resume, only where the queued audio disturbs it.
+-            const CAEStreamInfo::DataType type{m_sinkFormat.m_streamInfo.m_type};
+-            const bool discard =
+-                m_mode == MODE_TRANSCODE ||
+-                (m_mode == MODE_RAW && (type == CAEStreamInfo::STREAM_TYPE_TRUEHD ||
+-                                        type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA ||
+-                                        type == CAEStreamInfo::STREAM_TYPE_DTSHD));
+-            FlushEngine(discard);
 +            // (Hades: a passthrough stream keeps what the sink had not played, PassthroughPause.h)
 +            if (!HoldRawStream(stream))
-+              FlushEngine();
++            {
++              // A RAW AudioTrack would otherwise play its queued audio on resume, ahead of the sync
++              // correction. Discarding it makes resume start on an empty sink, as after a seek. As
++              // that lengthens the gap on resume, only where the queued audio disturbs it.
++              const CAEStreamInfo::DataType type{m_sinkFormat.m_streamInfo.m_type};
++              const bool discard =
++                  m_mode == MODE_TRANSCODE ||
++                  (m_mode == MODE_RAW && (type == CAEStreamInfo::STREAM_TYPE_TRUEHD ||
++                                          type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA ||
++                                          type == CAEStreamInfo::STREAM_TYPE_DTSHD));
++              FlushEngine(discard);
++            }
              streaming = false;
              m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMING, &streaming, sizeof(bool));
            }
-@@ -892,7 +898,8 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -901,7 +909,8 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
            return;
          case CActiveAEControlProtocol::RESUMESTREAM:
            stream = *(CActiveAEStream**)msg->data;
@@ -94,7 +119,7 @@ index a6e6264..8709287 100644
              stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
            stream->m_paused = false;
            streaming = true;
-@@ -1050,6 +1057,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -1059,6 +1068,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
          switch (signal)
          {
          case CSinkDataProtocol::RETURNSAMPLE:
@@ -102,7 +127,7 @@ index a6e6264..8709287 100644
            CSampleBuffer **buffer;
            buffer = (CSampleBuffer**)msg->data;
            if (buffer)
-@@ -1130,6 +1138,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -1139,6 +1149,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
          switch (signal)
          {
          case CSinkDataProtocol::RETURNSAMPLE:
@@ -110,7 +135,7 @@ index a6e6264..8709287 100644
            CSampleBuffer **buffer;
            buffer = (CSampleBuffer**)msg->data;
            if (buffer)
-@@ -1162,8 +1171,19 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -1171,8 +1182,19 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
          case CActiveAEControlProtocol::RESUMESTREAM:
            CActiveAEStream *stream;
            stream = *(CActiveAEStream**)msg->data;
@@ -131,7 +156,7 @@ index a6e6264..8709287 100644
            m_state = AE_TOP_CONFIGURED_PLAY;
            m_extTimeout = 0ms;
            return;
-@@ -1415,6 +1435,9 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -1424,6 +1446,9 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
         !CompareFormat(m_sinkRequestFormat, oldSinkRequestFormat)) ||
        m_currDevice.compare(dev.name) != 0 || m_settings.driver.compare(dev.driver) != 0)
    {
@@ -141,7 +166,7 @@ index a6e6264..8709287 100644
      FlushEngine();
      m_sinkInitFailed = !InitSink();
      if (m_sinkInitFailed)
-@@ -1797,6 +1820,7 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
+@@ -1806,6 +1831,7 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
    {
      if (stream == (*it))
      {
@@ -149,7 +174,7 @@ index a6e6264..8709287 100644
        while (!(*it)->m_processingSamples.empty())
        {
          (*it)->m_processingSamples.front()->Return();
-@@ -1824,6 +1848,7 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
+@@ -1833,6 +1859,7 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
  
  void CActiveAE::SFlushStream(CActiveAEStream *stream)
  {
@@ -157,7 +182,7 @@ index a6e6264..8709287 100644
    while (!stream->m_processingSamples.empty())
    {
      stream->m_processingSamples.front()->Return();
-@@ -1908,8 +1933,372 @@ void CActiveAE::FlushEngine(bool discardOutput)
+@@ -1917,8 +1944,372 @@ void CActiveAE::FlushEngine(bool discardOutput)
    m_stats.Reset(m_sinkFormat.m_sampleRate, m_mode == MODE_PCM);
  }
  
@@ -530,7 +555,7 @@ index a6e6264..8709287 100644
    auto it = m_discardBufferPools.begin();
    while (it != m_discardBufferPools.end())
    {
-@@ -2374,7 +2763,11 @@ bool CActiveAE::RunStages()
+@@ -2383,7 +2774,11 @@ bool CActiveAE::RunStages()
          double delay = status.GetDelay() * 1000;
          double playingPts = pts - delay;
          double maxError = ((*it)->m_syncState == CAESyncInfo::SYNC_INSYNC) ? 1000 : 5000;
@@ -544,7 +569,7 @@ index a6e6264..8709287 100644
          // underestimate error for TrueHD passthrough
          // oscillations should be less than frametime 40ms to avoid unnecessary a/v sync corrections
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
-index 3ce109e..a0c9c57 100644
+index 4cf2522caf2b88762654d651efada52de68649e6..c2c58a6d503d40e061bce4dd1b2675710eeecc87 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
 @@ -209,6 +209,8 @@ public:
@@ -575,7 +600,7 @@ index 3ce109e..a0c9c57 100644
    void SStopSound(CActiveAESound *sound);
    void DiscardSound(CActiveAESound *sound);
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
-index 64516e9..034f1ef 100644
+index 64516e91d439a2994b5a77f05e994865d45ae2f0..034f1ef0b955b2dd68a53931f41ccce40b084cf6 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
 @@ -13,12 +13,15 @@
@@ -635,6 +660,3 @@ index 64516e9..034f1ef 100644
  };
  }
  
--- 
-2.53.0
-

@@ -1,0 +1,34 @@
+From 3ccac4405fac4f6554933004340868b7e76cef52 Mon Sep 17 00:00:00 2001
+From: Petri Hintukainen <phintuka@gmail.com>
+Date: Sun, 23 Aug 2026 18:56:15 +0300
+Subject: [PATCH] udf_read_dir: report an empty directory instead of an error
+
+ECMA-167 4/8.6 allows a directory with zero entries; a file entry with
+no allocation descriptors is now a valid empty directory (rc 0,
+num_entries 0) instead of -1.
+
+[Hades: adapted to _read_dir(), which allocates the directory, in src/udfread.c of 1.2.0.]
+(cherry picked from commit 3ccac4405fac4f6554933004340868b7e76cef52)
+
+---
+ src/udfread.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/udfread.c b/src/udfread.c
+index 4a7034ff6cb35489aada8df7f7f3cd927449cf76..f97eedd9aa2c3d92bdc88cf62ea8533a59bd83df 100644
+--- a/src/udfread.c
++++ b/src/udfread.c
+@@ -1086,7 +1086,12 @@ static struct udf_dir *_read_dir(udfread *udf, const struct long_ad *icb)
+         }
+ 
+     } else if (fe->u.ads.num_ad == 0) {
+-        udf_error("empty directory file");
++        /* ECMA-167 4/8.6 allows a directory with zero entries. Treat a
++         * missing extent as an empty directory, not as an error. */
++        dir = (struct udf_dir *)calloc(1, sizeof(struct udf_dir));
++        if (!dir) {
++            udf_error("out of memory\n");
++        }
+     } else {
+         if (fe->u.ads.num_ad > 1) {
+             udf_error("unsupported fragmented directory file\n");

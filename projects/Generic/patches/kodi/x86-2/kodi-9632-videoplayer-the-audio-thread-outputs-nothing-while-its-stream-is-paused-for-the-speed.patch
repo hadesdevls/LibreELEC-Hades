@@ -1,0 +1,45 @@
+From a08761db986fc384d48201eb161753c3f77eaff1 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:51:00 +0000
+Subject: [PATCH] VideoPlayer: the audio thread outputs nothing while its
+ stream is paused for the speed
+
+At a pause, and at a speed without sound (fast forward, rewind),
+PLAYER_SETSPEED pauses the audio stream, and a timeout of the message
+queue still output the frames that the decoder had left
+(ProcessDecoderOutput()). The paused stream takes nothing: AddPackets()
+waited for it up to the delay of the stream and 2 s more, and the thread
+heard no order meanwhile, the resume among them, so that the sound came
+back that late after a pause.
+
+While the stream is paused for the speed (the tempo is not allowed and
+the stream is in sync, the state in which DEMUXER_PACKET already leaves
+its packets out), a timeout outputs nothing; the frames go out once the
+stream plays again. Reported by CoreELEC (M4).
+---
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index a63f343..a5cbd9f 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -540,6 +540,15 @@ void CVideoPlayerAudio::Process()
+     }
+     else if (ret == MSGQ_TIMEOUT)
+     {
++      // Hades: while the stream is paused for a speed without sound (a pause, fast forward or
++      // rewind; SETSPEED pauses it), the frames of the decoder are not output: the paused stream
++      // takes nothing, and AddPackets() waited for it up to its delay and 2 s more, this thread
++      // hearing no order meanwhile (the resume among them: the sound came back that late). They
++      // go out once it plays again; the packets are left out in that state below, as before.
++      if (!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&
++          m_syncState == IDVDStreamPlayer::SYNC_INSYNC)
++        continue;
++
+       if (ProcessDecoderOutput(audioframe))
+       {
+         onlyPrioMsgs = true;
+-- 
+2.53.0
+

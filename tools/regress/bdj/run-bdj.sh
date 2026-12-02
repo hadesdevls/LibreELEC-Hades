@@ -4,59 +4,74 @@
 #
 # run-bdj.sh: host tests of Hades' patches to the Java side of libbluray (BD-J), against the jar of the recipe at
 # REGRESS_LE_REF: libbluray's archive (checked against PKG_SHA256 of packages/multimedia/libbluray) with every patch
-# of the recipe applied with -F0, built as packages/multimedia/libbluray-bdj builds it (meson, -Dbdj_jar=enabled,
-# the JDK 8 of the build host, ant), and the test compiled and run with that JDK:
+# of the recipe applied with -F0, compiled as packages/multimedia/libbluray-bdj does it (with the javac that openjdk
+# leaves in the build folder, against the classes of the image's Java), and the test run with that same Java, linked
+# with one module more (jdk.unsupported, which the test uses):
 #   havi    HaviBestTest.java: HGraphicsDevice, HVideoDevice (of a 3D player: the 3D mode of the template chosen) and
 #           HBackgroundDevice give the configuration that matches a template
 #           best, the first on a tie, and PREFERRED and PREFERRED_NOT count (libbluray-9107). And the other way: the
 #           jar without the patch that does it (found by its content, not by its number) must fail the test.
 # usage: run-bdj.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (libbluray/libbluray-<version>.tar.xz) and /usr/lib/jvm/java-8-openjdk-amd64 with ant.
+# Needs REGRESS_SOURCES (the archive of libbluray that its recipe names) and REGRESS_LE_BUILD, with openjdk built.
 # Writes only under $REGRESS_WORK/bdj.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
 rg_init bdj
 P=packages/multimedia/libbluray
-J8=/usr/lib/jvm/java-8-openjdk-amd64
+K=$(ls -d "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"/build/openjdk-*/.x86_64-*/buildjdk/jdk 2> /dev/null | sort | tail -n 1)
+O=${K%/buildjdk/jdk}
+JRE=$RG_W/jre
+# the classes of the image's Java, as the recipe takes them
+CP=$(for m in java.base java.datatransfer java.desktop java.logging java.prefs java.rmi java.xml; do printf '%s:' "$O/jdk/modules/$m"; done)
+CP=${CP%:}
 B=$RG_W/b
 
 # jartree <dest> <ERE of patch names left out, or ^$>: <dest>, libbluray's source with the patches of the recipe but
 # those whose names match, its jar built in <dest>.build; a "JARTREE" line says what was applied and left out
 jartree() {
-  local D=$1 skip=$2 ver sha tb T p n=0 out=""
+  local D=$1 skip=$2 ver sha url tb T p n=0 out=""
   ver=$(rg_pkgvar $P PKG_VERSION); sha=$(rg_pkgvar $P PKG_SHA256)
   [ -n "$ver" ] && [ -n "$sha" ] || { echo "BDJ: no version or hash of $P at $REGRESS_LE_REF"; return 1; }
-  tb=$(rg_source libbluray "libbluray-$ver.tar.xz") || { echo "BDJ: no libbluray-$ver.tar.xz in REGRESS_SOURCES"; return 1; }
+  url=$(rg_pkgvar $P PKG_URL)
+  tb=$(rg_source libbluray "libbluray-$ver.tar.${url##*.tar.}") || { echo "BDJ: no libbluray-$ver.tar.${url##*.tar.} in REGRESS_SOURCES"; return 1; }
   [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "BDJ: sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
-  [ -x $J8/bin/javac ] && command -v ant > /dev/null || { echo "BDJ: no JDK 8 at $J8 or no ant"; return 1; }
+  [ -n "$K" ] && [ -x "$K/bin/javac" ] || { echo "BDJ: no javac of openjdk in $REGRESS_LE_BUILD"; return 1; }
   T=$D.le
-  rg_le_tree "$T" $P/patches || { echo "BDJ: the patches of $REGRESS_LE_REF"; return 1; }
+  rg_le_tree "$T" $P/patches packages/multimedia/libbluray-bdj || { echo "BDJ: the patches of $REGRESS_LE_REF"; return 1; }
   rg_fresh "$D"
-  tar -xJf "$tb" --strip-components=1 -C "$D" || { echo "BDJ: unpack $tb"; return 1; }
+  tar -xf "$tb" --strip-components=1 -C "$D" || { echo "BDJ: unpack $tb"; return 1; }
   for p in $(ls "$T/$P/patches"/*.patch | sort); do
     if basename "$p" | grep -E -q -- "$skip"; then out="$out $(basename "$p")"; continue; fi
     patch -d "$D" -p1 -F0 -s --no-backup-if-mismatch < "$p" || { echo "BDJ: PATCH FAILED $(basename "$p")"; return 1; }
     n=$((n + 1))
   done
-  rg_rm "$T"
   echo "JARTREE libbluray $ver, $n patches of $REGRESS_LE_REF applied with -F0; left out:${out:- none}"
   rg_fresh "$D.build"
-  JAVA_HOME=$J8 PATH=$J8/bin:$PATH meson setup "$D.build" "$D" -Dbdj_jar=enabled -Djdk_home=$J8 \
-    -Dfreetype=disabled -Dlibxml2=disabled -Dfontconfig=disabled -Dhades_bdj_host=disabled -Denable_tools=false \
-    -Denable_docs=false > "$D.setup.log" 2>&1 || { tail -n 20 "$D.setup.log"; return 1; }
-  JAVA_HOME=$J8 PATH=$J8/bin:$PATH ninja -C "$D.build" -j "${REGRESS_JOBS:-8}" > "$D.ninja.log" 2>&1 ||
-    { tail -n 30 "$D.ninja.log"; return 1; }
-  ls "$D.build"/src/libbluray/bdj/libbluray-j2se-*.jar
+  ( cd "$D" && LC_ALL=C find contrib/asm/src src/libbluray/bdj/java src/libbluray/bdj/java-j2se \
+      src/libbluray/bdj/java-build-support -name '*.java' | sort > "$D.sources" &&
+    LC_ALL=C.UTF-8 "$K/bin/javac" -g -encoding UTF-8 -proc:none -nowarn -source 8 -target 8 -Xlint:-options,-removal \
+      -XDignore.symbol.file -bootclasspath "$CP" -d "$D.build/classes" "@$D.sources" ) > "$D.javac.log" 2>&1 ||
+    { tail -n 30 "$D.javac.log"; return 1; }
+  $RG_PY "$T/packages/multimedia/libbluray-bdj/scripts/jar-of-classes.py" "$D.build/classes" \
+    "$D.build/libbluray-j2se-$ver.jar" 2026-01-01 52 bdj || return 1
+  rg_rm "$T"
+  if [ ! -x "$JRE/bin/java" ]; then
+    rg_rm "$JRE"
+    "$K/bin/jlink" --module-path "$O/images/jmods" --add-modules java.desktop,java.rmi,java.xml,jdk.unsupported \
+      --output "$JRE" || return 1
+  fi
+  ls "$D.build"/libbluray-j2se-*.jar
 }
 # havi_run <tree> <log>: HaviBestTest against the jar of <tree>
 havi_run() {
   local jar C
-  jar=$(ls "$1.build"/src/libbluray/bdj/libbluray-j2se-*.jar | head -n 1)
+  jar=$(ls "$1.build"/libbluray-j2se-*.jar | head -n 1)
   C=$1.classes
   rg_fresh "$C"
-  $J8/bin/javac -nowarn -cp "$jar" -d "$C" "$HERE/HaviBestTest.java" || return 1
-  rg_log "$2" timeout 120 $J8/bin/java -Djava.awt.headless=true -cp "$C:$jar" org.havi.ui.HaviBestTest
+  "$K/bin/javac" -nowarn -source 8 -target 8 -Xlint:-options -bootclasspath "$CP" -cp "$jar" -d "$C" \
+    "$HERE/HaviBestTest.java" || return 1
+  rg_log "$2" timeout 120 "$JRE/bin/java" -Djava.awt.headless=true -cp "$C:$jar" org.havi.ui.HaviBestTest
 }
 
 stage_havi() {
@@ -91,6 +106,7 @@ stage_havi() {
   [ "$n" = 9 ] && rg_item havi.without PASSED "without $the the test fails, as it must: $n checks" ||
     rg_item havi.without FAILED "without $the: $n failed checks, not 9"
   rg_rm "$B"
+  rg_rm "$JRE"
 }
 
 rg_main "havi" "$@"

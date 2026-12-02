@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:06:09 +0000
+Subject: [PATCH] tar, cpio, unzip: do not follow a link of an archive out of
+ the directory
+
+Symlinks whose target is absolute or has ".." are created after all the
+other files, so nothing of the same archive is extracted through them.
+But they stay on disk. A second archive extracted into the same
+directory could create, replace or remove files outside of it, or change
+the mode of a directory outside, by naming them through such a link.
+This is the second part of CVE-2026-108119. unzip and cpio do the same,
+and the link can come from any of the three. Only the creation of links
+was checked (the Symlink+Hardlink fix and 9905), after the old file had
+been removed.
+
+A link which the user made, for example for a folder that lives on
+another disk, has to be followed: that is how people restore into such
+folders. It looks just like one from an archive. So mark the links which
+are created last, with an attribute of the trusted namespace, which only
+root can see and set, and remember them in the process too. Before
+anything is created or removed, resolve the directories of its name. If
+one of these links was followed and the place is outside of the current
+directory, stop and say which link it was. A link which is made again
+with ln has no mark, and is followed.
+
+Every file is checked, so openat2(RESOLVE_NO_SYMLINKS) is asked first
+whether its directories have any symlink, in one call. Only if it does
+not say that there are none, they are looked at one by one.
+
+The last component is looked at too where it would be followed: for
+directories (chown and chmod), and for tar --overwrite.
+
+Without root, or on a file system without trusted attributes, only the
+links of the same run are known, as before. Neither are those which
+were extracted by an older version or by another program.
+
+The check of the links themselves, all_dir_components_are_dirs(), did
+not accept any symlink in their names, so the symlinks with ".." and the
+hardlinks of an archive were not created in a folder linked by the user,
+nor through a link that stays inside of the directory, and tar stopped
+there. BusyBox 1.38.0 creates them. Use the new check, which is about
+where the links lead.
+---
+ archival/libarchive/data_extract_all.c    |  10 +
+ .../archival/libarchive/unsafe_symlink_target.c    | 239 ++++++++++++++++++--
+ archival/unzip.c                          |   2 +
+ include/bb_archive.h                      |   1 +
+ 4 files changed, 233 insertions(+), 19 deletions(-)
+
+diff --git a/archival/libarchive/data_extract_all.c b/archival/libarchive/data_extract_all.c
+index 3e8792b..c82aff0 100644
+--- a/archival/libarchive/data_extract_all.c
++++ b/archival/libarchive/data_extract_all.c
+@@ -78,6 +78,16 @@ void FAST_FUNC data_extract_all(archive_handle_t *archive_handle)
+ // You might think that rpm needs it, but in my tests rpm's internal cpio
+ // archive has names like "./usr/bin/FOO", not "/usr/bin/FOO".
+ 
++	/* Links: they do not follow the last component.
++	 * Old file was removed: ditto. But directories are not removed,
++	 * and tar --overwrite, tar -k and cpio do not remove the old file */
++	die_if_archive_link_to_outside(dst_name,
++		!hard_link && !S_ISLNK(file_header->mode)
++		&& (S_ISDIR(file_header->mode)
++		    || !(archive_handle->ah_flags & (ARCHIVE_UNLINK_OLD | ARCHIVE_EXTRACT_NEWER))
++		)
++	);
++
+ 	if (archive_handle->ah_flags & ARCHIVE_CREATE_LEADING_DIRS) {
+ 		char *slash = strrchr(dst_name, '/');
+ 		if (slash) {
+diff --git a/archival/libarchive/unsafe_symlink_target.c b/archival/libarchive/unsafe_symlink_target.c
+index 4f76401..8f56483 100644
+--- a/archival/libarchive/unsafe_symlink_target.c
++++ b/archival/libarchive/unsafe_symlink_target.c
+@@ -2,9 +2,225 @@
+ /*
+  * Licensed under GPLv2 or later, see file LICENSE in this source tree.
+  */
++#include <sys/xattr.h>
++#include <sys/syscall.h>
++#ifdef SYS_openat2
++# include <linux/openat2.h>
++#endif
+ #include "libbb.h"
+ #include "bb_archive.h"
+ 
++/* Symlinks whose target is absolute or has ".." are created last, so that
++ * nothing of the same archive is extracted through them. But they stay on
++ * disk, and the next archive which is extracted into the same directory
++ * can have names that go through them.
++ * A symlink made by the user (a folder which lives on another disk)
++ * must be followed. A symlink which came out of an archive must not take us
++ * out of the directory. They look the same, so we mark those we create,
++ * with an attribute which only root can see and set. Without root, or on
++ * a file system without such attributes, only the symlinks created by this
++ * process are known.
++ */
++#define ARCHIVE_LINK_XATTR "trusted.busybox.archive"
++
++static struct archive_link {
++	struct archive_link *next;
++	dev_t dev;
++	ino_t ino;
++} *archive_links;
++
++static void mark_archive_link(const char *linkname)
++{
++	struct archive_link *l;
++	struct stat sb;
++
++	if (lstat(linkname, &sb) == 0) {
++		l = xmalloc(sizeof(*l));
++		l->dev = sb.st_dev;
++		l->ino = sb.st_ino;
++		l->next = archive_links;
++		archive_links = l;
++	}
++	lsetxattr(linkname, ARCHIVE_LINK_XATTR, "", 0, 0);
++}
++
++static int is_archive_link(const char *linkname, const struct stat *sb)
++{
++	struct archive_link *l;
++
++	for (l = archive_links; l; l = l->next)
++		if (l->ino == sb->st_ino && l->dev == sb->st_dev)
++			return 1;
++	return lgetxattr(linkname, ARCHIVE_LINK_XATTR, NULL, 0) >= 0;
++}
++
++#ifdef SYS_openat2
++# define IF_OPENAT2(...) __VA_ARGS__
++#else
++# define IF_OPENAT2(...)
++#endif
++
++/* Is any component of NAME, except (if !LAST_TOO) the last one, a symlink? */
++static int has_symlink(const char *name, int last_too)
++{
++	struct stat sb;
++	char *path = xstrdup(name);
++	char *p = path;
++	int found = 0;
++
++#ifdef SYS_openat2
++	/* Every file comes here. The kernel can say "there are none" in one
++	 * call. If it says anything else (there is one, something does not
++	 * exist, an old kernel...), look at the components one by one */
++	{
++		struct open_how how;
++		int fd;
++
++		if (!last_too) {
++			char *last = last_char_is(path, '/') ? NULL : strrchr(path, '/');
++			if (last)
++				last[last == path] = '\0'; /* "/file": "/" */
++			else if (!strchr(path, '/'))
++				goto ret; /* has no directories */
++			else
++				goto slow;
++		}
++		memset(&how, 0, sizeof(how));
++		how.flags = O_PATH | O_CLOEXEC;
++		how.resolve = RESOLVE_NO_SYMLINKS;
++		fd = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
++		if (fd >= 0) {
++			close(fd);
++			goto ret;
++		}
++		strcpy(path, name);
++	}
++ slow:
++#endif
++	while (*p) {
++		char *end;
++		char c;
++
++		p += strspn(p, "/");
++		end = strchrnul(p, '/');
++		if (!last_too && !end[strspn(end, "/")])
++			break;
++		c = *end;
++		*end = '\0';
++		if (lstat(path, &sb) != 0)
++			break; /* nothing else exists */
++		found = S_ISLNK(sb.st_mode);
++		if (found)
++			break;
++		*end = c;
++		p = end;
++	}
++ IF_OPENAT2(ret:)
++	free(path);
++	return found;
++}
++
++/* If NAME goes through a symlink which came out of an archive, and ends up
++ * outside of the current directory, returns the (malloced) path of that
++ * symlink. Otherwise, returns NULL.
++ * The last component of NAME is followed only if LAST_TOO: unlink(),
++ * link(), symlink(), mknod() and open(O_EXCL) do not follow it.
++ */
++static char *archive_link_to_outside(const char *name, int last_too)
++{
++	char *cwd, *done, *todo, *found;
++	unsigned links;
++	size_t len;
++
++	if (!has_symlink(name, last_too))
++		return NULL; /* almost always */
++
++	cwd = xrealloc_getcwd_or_warn(NULL);
++	if (!cwd)
++		xfunc_die();
++	if (cwd[0] == '/' && cwd[1] == '\0')
++		cwd[0] = '\0';
++	len = strlen(cwd);
++
++	/* Resolve NAME one component at a time, as the kernel does.
++	 * DONE: absolute, has no symlinks and no trailing slash ("/" is "").
++	 */
++	done = xstrdup(name[0] == '/' ? "" : cwd);
++	todo = xstrdup(name);
++	found = NULL;
++	links = 0;
++	while (1) {
++		struct stat sb;
++		char *comp, *rest, *path;
++
++		comp = todo + strspn(todo, "/");
++		rest = strchrnul(comp, '/');
++		if (!*comp || (!last_too && !rest[strspn(rest, "/")]))
++			break;
++		if (*rest)
++			*rest++ = '\0';
++
++		if (DOT_OR_DOTDOT(comp)) {
++			path = strrchr(done, '/');
++			if (comp[1] && path)
++				*path = '\0';
++			overlapping_strcpy(todo, rest);
++			continue;
++		}
++
++		path = xasprintf("%s/%s", done, comp);
++		if (lstat(path, &sb) != 0 || (S_ISLNK(sb.st_mode) && ++links > 40)) {
++			/* Does not exist yet, or no one can follow it */
++			free(path);
++			break;
++		}
++		if (S_ISLNK(sb.st_mode)) {
++			char *target = xmalloc_readlink_or_warn(path);
++			char *todo2;
++
++			if (!target)
++				xfunc_die();
++			if (!found && is_archive_link(path, &sb))
++				found = xstrdup(path);
++			if (target[0] == '/')
++				done[0] = '\0';
++			todo2 = xasprintf("%s/%s", target, rest);
++			free(target);
++			free(path);
++			free(todo);
++			todo = todo2;
++		} else {
++			free(done);
++			done = path;
++			overlapping_strcpy(todo, rest);
++		}
++	}
++
++	if (found
++	 && strncmp(done, cwd, len) == 0
++	 && (done[len] == '/' || done[len] == '\0')
++	) {
++		free(found);
++		found = NULL;
++	}
++	free(todo);
++	free(done);
++	free(cwd);
++	return found;
++}
++
++void FAST_FUNC die_if_archive_link_to_outside(const char *name, int last_too)
++{
++	char *link = archive_link_to_outside(name, last_too);
++
++	if (link)
++		bb_error_msg_and_die("can't extract '%s': '%s' came out of "
++			"an archive and leads outside, "
++			"make it again with ln to follow it",
++			name, link
++		);
++}
++
+ void FAST_FUNC create_or_remember_link(llist_t **link_placeholders,
+ 		const char *target,
+ 		const char *linkname,
+@@ -24,23 +240,6 @@ void FAST_FUNC create_or_remember_link(llist_t **link_placeholders,
+ 	}
+ }
+ 
+-static int all_dir_components_are_dirs(char *path)
+-{
+-	struct stat sb;
+-	char *slash;
+-
+-	slash = path;
+-	while ((slash = strchr(slash, '/')) != NULL) {
+-		int ok;
+-		*slash = '\0';
+-		ok = (lstat(path, &sb) == 0 && S_ISDIR(sb.st_mode));
+-		*slash++ = '/';
+-		if (!ok)
+-			return 0;
+-	}
+-	return 1;
+-}
+-
+ void FAST_FUNC create_links_from_list(llist_t *list)
+ {
+ 	// This idea sounds better (fewer file ops):
+@@ -65,8 +264,8 @@ void FAST_FUNC create_links_from_list(llist_t *list)
+ 		// we could create SYMLINK_OUTSIDE_EXTRACT_DIR ourself!)
+ 		// The target of a hardlink is resolved the same way by link():
+ 		// SYMLINK_OUTSIDE_EXTRACT_DIR/secret would pull an outside file in.
+-		if (!all_dir_components_are_dirs(linkname)
+-		 || (list->data[0] && !all_dir_components_are_dirs(target))
++		if (archive_link_to_outside(linkname, 0)
++		 || (list->data[0] && archive_link_to_outside(target, 0))
+ 		) {
+ 			errno = ENOTDIR;
+ 			goto err;
+@@ -80,6 +279,8 @@ void FAST_FUNC create_links_from_list(llist_t *list)
+ 			);
+ 			// Note: GNU tar 1.34 errors out only _after_ all links are (attempted to be) created
+ 		}
++		if (!list->data[0])
++			mark_archive_link(linkname);
+ 		list = list->link;
+ 	}
+ }
+diff --git a/archival/unzip.c b/archival/unzip.c
+index be05a7b..d0801d1 100644
+--- a/archival/unzip.c
++++ b/archival/unzip.c
+@@ -944,6 +944,7 @@ int unzip_main(int argc, char **argv)
+ 			int mode;
+ 
+ 			/* Extract directory */
++			die_if_archive_link_to_outside(dst_fn, 1);
+ 			mode = get_lstat_mode(dst_fn);
+ 			if (mode == -1) { /* ENOENT */
+ 				if (!quiet) {
+@@ -1000,6 +1001,7 @@ int unzip_main(int argc, char **argv)
+ 			overwrite = O_ALWAYS;
+ 		case 'y': /* Open file and fall into unzip */
+  do_open_and_extract:
++			die_if_archive_link_to_outside(dst_fn, 0); /* O_NOFOLLOW */
+ 			unzip_create_leading_dirs(dst_fn);
+ #if ENABLE_FEATURE_UNZIP_CDF
+ 			dst_fd = -1;
+diff --git a/include/bb_archive.h b/include/bb_archive.h
+index 1dc77f3..4423d17 100644
+--- a/include/bb_archive.h
++++ b/include/bb_archive.h
+@@ -209,6 +209,7 @@ void create_or_remember_link(llist_t **link_placeholders,
+ 		const char *linkname,
+ 		int hard_link) FAST_FUNC;
+ void create_links_from_list(llist_t *list) FAST_FUNC;
++void die_if_archive_link_to_outside(const char *name, int last_too) FAST_FUNC;
+ 
+ void data_align(archive_handle_t *archive_handle, unsigned boundary) FAST_FUNC;
+ const llist_t *find_list_entry(const llist_t *list, const char *filename) FAST_FUNC;
+-- 
+2.53.0
+

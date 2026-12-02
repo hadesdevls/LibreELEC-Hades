@@ -1,0 +1,38 @@
+From 6d24d64d7019e1723017f0955310208d3219c00e Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:40:56 +0000
+Subject: [PATCH] VideoPlayer: a flush of the video player takes the drain
+ asked for before it
+
+At the end of its input VideoPlayer sends VIDEO_DRAIN after the last
+packet, so that the video thread drains the decoder for its last
+pictures. A seek before the thread came to it (a seek back from the end
+of a file) flushes the queue with FlushMessages(), which took the packets
+only: the drain stayed, and the thread drained the decoder at the start
+of what came after the seek. The decoder then started again at the next
+packet, and CDrainRestart wrote to the log that pictures were lost.
+
+FlushMessages() now takes the drain with the packets. Every other message
+stays where it was, and a drain without a flush is left as it is.
+---
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index eee1e82..3b0c101 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -333,6 +333,10 @@ inline void CVideoPlayerVideo::SendMessageBack(const std::shared_ptr<CDVDMsg>& p
+ inline void CVideoPlayerVideo::FlushMessages()
+ {
+   m_messageQueue.Flush();
++  // Hades: and a drain asked for at the end of the input (VIDEO_DRAIN): it is for the end of what the
++  // flush throws away. Left in the queue, it drained the decoder at the start of what came after it
++  // (a seek back from the end of a file), and the decoder started again at the next packet.
++  m_messageQueue.Flush(CDVDMsg::VIDEO_DRAIN);
+   m_processInfo.SetLevelVQ(m_messageQueue.GetLevel());
+ }
+ 
+-- 
+2.53.0
+

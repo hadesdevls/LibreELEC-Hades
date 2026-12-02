@@ -1,0 +1,114 @@
+From a4f71b2ddfa961944f7a60736174a5cb64295754 Mon Sep 17 00:00:00 2001
+From: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+Date: Thu, 12 Nov 2026 13:37:48 -0800
+Subject: [PATCH] avcodec/qtrle: set frame key flag and pict_type from the
+ packet
+
+The bitstream has no frame type; use the container's sync samples.
+
+Fixes #25939.
+
+Signed-off-by: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+(cherry picked from commit a4f71b2ddfa961944f7a60736174a5cb64295754)
+
+---
+ libavcodec/qtrle.c                         |  9 +++++
+ tests/fate/qtrle.mak                       |  9 ++++-
+ tests/ref/fate/qtrle-duplicate-frame-flags |  4 +++
+ tests/ref/fate/qtrle-frame-flags           | 38 ++++++++++++++++++++++
+ 4 files changed, 59 insertions(+), 1 deletion(-)
+ create mode 100644 tests/ref/fate/qtrle-duplicate-frame-flags
+ create mode 100644 tests/ref/fate/qtrle-frame-flags
+
+diff --git a/libavcodec/qtrle.c b/libavcodec/qtrle.c
+index 1c2fbc357e2e685f283e1c4f122d1f00881df499..e89fef031f84a63665d66444663a16a59c18bf84 100644
+--- a/libavcodec/qtrle.c
++++ b/libavcodec/qtrle.c
+@@ -557,6 +557,15 @@ done:
+ 
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
++
++    /* The bitstream has no frame type, so trust the container's sync samples. */
++    if (avpkt->flags & AV_PKT_FLAG_KEY) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
+     *got_frame      = 1;
+ 
+     /* always report that the buffer was completely consumed */
+diff --git a/tests/fate/qtrle.mak b/tests/fate/qtrle.mak
+index 3adefd2009f2ad6ccaa4e92f5109962969b1ebb9..0be345d8de4dfc4060d2dc98e95af4f480f745e2 100644
+--- a/tests/fate/qtrle.mak
++++ b/tests/fate/qtrle.mak
+@@ -22,5 +22,12 @@ fate-qtrle-32bit: CMD = framecrc -i $(TARGET_SAMPLES)/qtrle/ultra_demo_720_480_3
+ FATE_QTRLE-$(call FRAMECRC, MOV, QTRLE) += $(FATE_QTRLE)
+ FATE_QTRLE-$(call FRAMECRC, MOV, QTRLE, SCALE_FILTER) += $(FATE_QTRLE_SCALE)
+ 
++FATE_QTRLE_FFPROBE-$(call DEMDEC, MOV, QTRLE) += fate-qtrle-frame-flags fate-qtrle-duplicate-frame-flags
++fate-qtrle-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/qtrle/Animation-16Greys.mov
++fate-qtrle-duplicate-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#4 \
++    -show_entries frame=key_frame,pict_type -of csv $(TARGET_SAMPLES)/qtrle/criticalpath-credits.mov
++
+ FATE_SAMPLES_FFMPEG += $(FATE_QTRLE-yes)
+-fate-qtrle: $(FATE_QTRLE-yes)
++FATE_SAMPLES_FFPROBE += $(FATE_QTRLE_FFPROBE-yes)
++fate-qtrle: $(FATE_QTRLE-yes) $(FATE_QTRLE_FFPROBE-yes)
+diff --git a/tests/ref/fate/qtrle-duplicate-frame-flags b/tests/ref/fate/qtrle-duplicate-frame-flags
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6b5dd08645e92b8cba23d47cbeeffe1598848cb
+--- /dev/null
++++ b/tests/ref/fate/qtrle-duplicate-frame-flags
+@@ -0,0 +1,4 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/qtrle-frame-flags b/tests/ref/fate/qtrle-frame-flags
+new file mode 100644
+index 0000000000000000000000000000000000000000..55f2b59170aa4173101680f3ba6d6ee9fbf94f85
+--- /dev/null
++++ b/tests/ref/fate/qtrle-frame-flags
+@@ -0,0 +1,38 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I

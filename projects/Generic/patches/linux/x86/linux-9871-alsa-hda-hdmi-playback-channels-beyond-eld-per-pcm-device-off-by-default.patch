@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:11:58 +0000
+Subject: [PATCH] ALSA: hda/hdmi: "Playback Channels Beyond ELD", per PCM
+ device, off by default
+
+A PCM device of an HDMI pin takes no more channels than the ELD
+declares (snd_hdmi_eld_update_pcm_info()). Some displays, and some
+adaptors between the source and the display, declare fewer channels
+than the chain takes: issue #41 of LibreELEC Hades, an EDID that a
+converter cut to LPCM 2.0 in front of an AV receiver that takes 5.1;
+Kodi could not open 6 channels ("Unable to open the required number of
+channels"). The only way around it was
+snd_hda_codec_hdmi.static_hdmi_pcm=1, for every output and every limit
+of the ELD at once.
+
+So each HDMI PCM device has a control, "Playback Channels Beyond ELD"
+(PCM interface, the device's number): 0, the default, leaves the ELD's
+limit as it is; 3 to 8 lets PCM take that many channels on that output,
+up to the converter's, at the next open of the device. Only the channel
+count is lifted: the rates and sample sizes stay as the ELD says, and
+the channel allocation of the Audio InfoFrame is the regular one for the
+channel count, or the player's channel map, as for any ELD whose
+speaker allocation does not cover the channels. The kernel log says
+when it is used. It is an expert choice of the player, made for one
+output, with a warning that the display may not play what it did not
+declare; nothing sets it by default.
+---
+ sound/hda/codecs/hdmi/hdmi.c               | 88 ++++++++++++++++++++++
+ sound/hda/codecs/hdmi/hdmi_eld_transport.h | 15 ++++
+ sound/hda/codecs/hdmi/hdmi_local.h         |  2 +
+ 3 files changed, 105 insertions(+)
+
+diff --git a/sound/hda/codecs/hdmi/hdmi.c b/sound/hda/codecs/hdmi/hdmi.c
+index 355fd3e..0e33245 100644
+--- a/sound/hda/codecs/hdmi/hdmi.c
++++ b/sound/hda/codecs/hdmi/hdmi.c
+@@ -34,6 +34,7 @@
+ #include "hda_jack.h"
+ #include "hda_controller.h"
+ #include "hdmi_local.h"
++#include "hdmi_eld_transport.h"
+ 
+ static bool static_hdmi_pcm;
+ module_param(static_hdmi_pcm, bool, 0644);
+@@ -200,6 +201,76 @@ static const struct snd_kcontrol_new eld_bytes_ctl = {
+ 	.get = hdmi_eld_ctl_get,
+ };
+ 
++/*
++ * Hades: "Playback Channels Beyond ELD", per PCM device, 0 (the default: as the ELD says) or 3 to 8:
++ * the channels that PCM may take on this output beyond what its display declares
++ * (hdmi_eld_channels_beyond()). An expert choice of the player, for a display or an adaptor
++ * that declares fewer channels than it takes (issue #41). Read at the next open of the device.
++ */
++static int hdmi_channels_beyond_eld_info(struct snd_kcontrol *kcontrol,
++					 struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = 1;
++	uinfo->value.integer.min = 0;
++	uinfo->value.integer.max = 8;
++	return 0;
++}
++
++static int hdmi_channels_beyond_eld_get(struct snd_kcontrol *kcontrol,
++					struct snd_ctl_elem_value *ucontrol)
++{
++	struct hda_codec *codec = snd_kcontrol_chip(kcontrol);
++	struct hdmi_spec *spec = codec->spec;
++
++	mutex_lock(&spec->pcm_lock);
++	ucontrol->value.integer.value[0] =
++		get_hdmi_pcm(spec, kcontrol->private_value)->channels_beyond_eld;
++	mutex_unlock(&spec->pcm_lock);
++	return 0;
++}
++
++static int hdmi_channels_beyond_eld_put(struct snd_kcontrol *kcontrol,
++					struct snd_ctl_elem_value *ucontrol)
++{
++	struct hda_codec *codec = snd_kcontrol_chip(kcontrol);
++	struct hdmi_spec *spec = codec->spec;
++	struct hdmi_pcm *pcm;
++	long val = ucontrol->value.integer.value[0];
++	int changed;
++
++	if (val < 0 || val > 8 || val == 1 || val == 2)
++		return -EINVAL;
++	mutex_lock(&spec->pcm_lock);
++	pcm = get_hdmi_pcm(spec, kcontrol->private_value);
++	changed = pcm->channels_beyond_eld != val;
++	pcm->channels_beyond_eld = val;
++	mutex_unlock(&spec->pcm_lock);
++	return changed;
++}
++
++static const struct snd_kcontrol_new channels_beyond_eld_ctl = {
++	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE,
++	.iface = SNDRV_CTL_ELEM_IFACE_PCM,
++	.name = "Playback Channels Beyond ELD",
++	.info = hdmi_channels_beyond_eld_info,
++	.get = hdmi_channels_beyond_eld_get,
++	.put = hdmi_channels_beyond_eld_put,
++};
++
++static int hdmi_create_channels_beyond_eld_ctl(struct hda_codec *codec, int pcm_idx,
++					       int device)
++{
++	struct snd_kcontrol *kctl;
++
++	kctl = snd_ctl_new1(&channels_beyond_eld_ctl, codec);
++	if (!kctl)
++		return -ENOMEM;
++	kctl->private_value = pcm_idx;
++	kctl->id.device = device;
++	return snd_hda_ctl_add(codec, 0, kctl);
++}
++
+ static int hdmi_create_eld_ctl(struct hda_codec *codec, int pcm_idx,
+ 			int device)
+ {
+@@ -941,6 +1012,8 @@ static int hdmi_pcm_open(struct hda_pcm_stream *hinfo,
+ 	eld = &per_pin->sink_eld;
+ 	/* Restrict capabilities by ELD if this isn't disabled */
+ 	if (!static_hdmi_pcm && eld->eld_valid) {
++		unsigned int eld_max;
++
+ 		snd_hdmi_eld_update_pcm_info(&eld->info, hinfo);
+ 		if (hinfo->channels_min > hinfo->channels_max ||
+ 		    !hinfo->rates || !hinfo->formats) {
+@@ -949,6 +1022,17 @@ static int hdmi_pcm_open(struct hda_pcm_stream *hinfo,
+ 			snd_hda_spdif_ctls_unassign(codec, pcm_idx);
+ 			return -ENODEV;
+ 		}
++		/* Hades: the channels beyond the ELD that the player asked for (issue #41) */
++		eld_max = hinfo->channels_max;
++		hinfo->channels_max =
++			hdmi_eld_channels_beyond(eld_max,
++						 get_hdmi_pcm(spec, pcm_idx)->channels_beyond_eld,
++						 per_cvt->channels_max);
++		if (hinfo->channels_max != eld_max)
++			codec_info(codec,
++				   "HDMI: PCM device %d: up to %u channels, beyond the %u of the ELD (Playback Channels Beyond ELD)\n",
++				   get_pcm_rec(spec, pcm_idx)->device, hinfo->channels_max,
++				   eld_max);
+ 	}
+ 
+ 	/* Store the updated parameters */
+@@ -1945,6 +2029,10 @@ int snd_hda_hdmi_generic_build_controls(struct hda_codec *codec)
+ 			err = hdmi_create_eld_ctl(codec, pcm_idx, dev);
+ 			if (err < 0)
+ 				return err;
++			/* Hades: and the channels beyond it (issue #41) */
++			err = hdmi_create_channels_beyond_eld_ctl(codec, pcm_idx, dev);
++			if (err < 0)
++				return err;
+ 		}
+ 	}
+ 
+diff --git a/sound/hda/codecs/hdmi/hdmi_eld_transport.h b/sound/hda/codecs/hdmi/hdmi_eld_transport.h
+index 9a7bbe0..381fd4d 100644
+--- a/sound/hda/codecs/hdmi/hdmi_eld_transport.h
++++ b/sound/hda/codecs/hdmi/hdmi_eld_transport.h
+@@ -51,4 +51,19 @@ static inline void hdmi_eld_sad_transport(int format, u32 sad_rates, u32 *rates,
+ 	}
+ }
+ 
++/*
++ * Hades: the most channels of a PCM device of an HDMI pin whose ELD allows @eld_max, where the
++ * player lifts the channel limit of the ELD to @beyond ("Playback Channels Beyond ELD", 0: not
++ * lifted), up to the converter's @cvt_max. For a display, or an adaptor, that declares fewer
++ * channels than it takes (issue #41: an EDID that a converter cut to LPCM 2.0). Only the channels:
++ * the rates and sample sizes stay as the ELD says.
++ */
++static inline unsigned int hdmi_eld_channels_beyond(unsigned int eld_max, unsigned int beyond,
++						    unsigned int cvt_max)
++{
++	if (beyond > eld_max)
++		return beyond < cvt_max ? beyond : cvt_max;
++	return eld_max;
++}
++
+ #endif /* __HDMI_ELD_TRANSPORT_H */
+diff --git a/sound/hda/codecs/hdmi/hdmi_local.h b/sound/hda/codecs/hdmi/hdmi_local.h
+index dce9a33..be14b08 100644
+--- a/sound/hda/codecs/hdmi/hdmi_local.h
++++ b/sound/hda/codecs/hdmi/hdmi_local.h
+@@ -96,6 +96,8 @@ struct hdmi_pcm {
+ 	struct hda_pcm *pcm;
+ 	struct snd_jack *jack;
+ 	struct snd_kcontrol *eld_ctl;
++	/* Hades: "Playback Channels Beyond ELD" of the device (0: as the ELD says) */
++	unsigned int channels_beyond_eld;
+ };
+ 
+ enum {
+-- 
+2.53.0
+

@@ -1,0 +1,304 @@
+From e09c0f8b3f4aef65478f88061562b78541e413f2 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:32:04 +0000
+Subject: [PATCH] [music][video] Library queues: follow every job to its end
+
+- A job that is aborted leaves the list of jobs of its library queue, as
+  one that ends does.
+- The list is read with its lock.
+- A music scan that was stopped keeps its queue slot until it ends, as a
+  video scan already does, so that nothing else writes to the library
+  alongside it. The same scan asked for again queues behind it.
+- Jobs are compared by what doesn't change while they run: the path that a
+  refresh was asked for, and the job's own copy of the item to be marked
+  as watched or whose resume point is reset.
+---
+ xbmc/music/MusicLibraryQueue.cpp              | 33 +++++++++++++++----
+ xbmc/music/MusicLibraryQueue.h                |  8 ++++-
+ xbmc/music/jobs/MusicLibraryScanningJob.cpp   |  5 ++-
+ xbmc/music/jobs/MusicLibraryScanningJob.h     |  3 ++
+ xbmc/video/VideoLibraryQueue.cpp              | 26 +++++++++++----
+ xbmc/video/VideoLibraryQueue.h                |  8 ++++-
+ .../video/jobs/VideoLibraryMarkWatchedJob.cpp |  4 ++-
+ xbmc/video/jobs/VideoLibraryRefreshingJob.cpp |  3 +-
+ xbmc/video/jobs/VideoLibraryRefreshingJob.h   |  1 +
+ .../jobs/VideoLibraryResetResumePointJob.cpp  |  3 +-
+ 10 files changed, 74 insertions(+), 20 deletions(-)
+
+diff --git a/xbmc/music/MusicLibraryQueue.cpp b/xbmc/music/MusicLibraryQueue.cpp
+index b5a5d7b..5c6b290 100644
+--- a/xbmc/music/MusicLibraryQueue.cpp
++++ b/xbmc/music/MusicLibraryQueue.cpp
+@@ -163,6 +163,8 @@ bool CMusicLibraryQueue::IsScanningLibrary() const
+   if (m_cleaning)
+     return true;
+ 
++  std::unique_lock lock(m_critical);
++
+   // check if the library is being scanned asynchronously
+   MusicLibraryJobMap::const_iterator scanningJobs = m_jobs.find("MusicLibraryScanningJob");
+   if (scanningJobs != m_jobs.end() && !scanningJobs->second.empty())
+@@ -254,6 +256,13 @@ void CMusicLibraryQueue::CancelJob(CMusicLibraryJob *job)
+   if (job->CanBeCancelled())
+     job->Cancel();
+ 
++  // A running scan finishes what it's doing before releasing the queue slot, so that nothing else
++  // writes to the library alongside it. One that hasn't started is removed now, as it returns at
++  // once if it starts after Cancel().
++  if (jobType == "MusicLibraryScanningJob" &&
++      static_cast<CMusicLibraryScanningJob*>(job)->HasStarted())
++    return;
++
+   // remove the job from the job queue
+   CJobQueue::CancelJob(job);
+ 
+@@ -303,13 +312,23 @@ void CMusicLibraryQueue::OnJobComplete(unsigned int jobID, bool success, CJob *j
+       Refresh();
+   }
+ 
+-  {
+-    std::unique_lock lock(m_critical);
+-    // remove the job from our list of queued/running jobs
+-    MusicLibraryJobMap::iterator jobsIt = m_jobs.find(job->GetType());
+-    if (jobsIt != m_jobs.end())
+-      jobsIt->second.erase(static_cast<CMusicLibraryJob*>(job));
+-  }
++  ForgetJob(job);
+ 
+   return CJobQueue::OnJobComplete(jobID, success, job);
+ }
++
++void CMusicLibraryQueue::OnJobAbort(unsigned int jobID, CJob* job)
++{
++  ForgetJob(job);
++
++  CJobQueue::OnJobAbort(jobID, job);
++}
++
++void CMusicLibraryQueue::ForgetJob(CJob* job)
++{
++  std::unique_lock lock(m_critical);
++  // remove the job from our list of queued/running jobs
++  MusicLibraryJobMap::iterator jobsIt = m_jobs.find(job->GetType());
++  if (jobsIt != m_jobs.end())
++    jobsIt->second.erase(static_cast<CMusicLibraryJob*>(job));
++}
+diff --git a/xbmc/music/MusicLibraryQueue.h b/xbmc/music/MusicLibraryQueue.h
+index f4e6248..f8dcdf8 100644
+--- a/xbmc/music/MusicLibraryQueue.h
++++ b/xbmc/music/MusicLibraryQueue.h
+@@ -107,6 +107,7 @@ public:
+ protected:
+   // implementation of IJobCallback
+   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
++  void OnJobAbort(unsigned int jobID, CJob* job) override;
+ 
+   /*!
+    \brief Notifies all to refresh the current listings.
+@@ -114,6 +115,11 @@ protected:
+   void Refresh();
+ 
+ private:
++  /*!
++   \brief Remove a job that has ended from the list of jobs.
++   */
++  void ForgetJob(CJob* job);
++
+   CMusicLibraryQueue();
+   CMusicLibraryQueue(const CMusicLibraryQueue&);
+   CMusicLibraryQueue const& operator=(CMusicLibraryQueue const&);
+@@ -121,7 +127,7 @@ private:
+   typedef std::set<CMusicLibraryJob*> MusicLibraryJobs;
+   typedef std::map<std::string, MusicLibraryJobs> MusicLibraryJobMap;
+   MusicLibraryJobMap m_jobs;
+-  CCriticalSection m_critical;
++  mutable CCriticalSection m_critical;
+ 
+   bool m_modal = false;
+   bool m_cleaning = false;
+diff --git a/xbmc/music/jobs/MusicLibraryScanningJob.cpp b/xbmc/music/jobs/MusicLibraryScanningJob.cpp
+index 6bcc3a2..a481a5e 100644
+--- a/xbmc/music/jobs/MusicLibraryScanningJob.cpp
++++ b/xbmc/music/jobs/MusicLibraryScanningJob.cpp
+@@ -28,7 +28,9 @@ bool CMusicLibraryScanningJob::Cancel()
+ 
+ bool CMusicLibraryScanningJob::Equals(const CJob* job) const
+ {
+-  if (strcmp(job->GetType(), GetType()) != 0)
++  // A cancelled scan keeps its queue slot until it ends, so the same scan asked for again queues
++  // behind it rather than being dropped as a duplicate
++  if (m_cancelled || strcmp(job->GetType(), GetType()) != 0)
+     return false;
+ 
+   const CMusicLibraryScanningJob* scanningJob = dynamic_cast<const CMusicLibraryScanningJob*>(job);
+@@ -41,6 +43,7 @@ bool CMusicLibraryScanningJob::Equals(const CJob* job) const
+ 
+ bool CMusicLibraryScanningJob::Work(CMusicDatabase &db)
+ {
++  m_started = true;
+   if (m_cancelled)
+     return true;
+ 
+diff --git a/xbmc/music/jobs/MusicLibraryScanningJob.h b/xbmc/music/jobs/MusicLibraryScanningJob.h
+index 6c968e4..87e7cd1 100644
+--- a/xbmc/music/jobs/MusicLibraryScanningJob.h
++++ b/xbmc/music/jobs/MusicLibraryScanningJob.h
+@@ -31,6 +31,8 @@ public:
+   CMusicLibraryScanningJob(const std::string& directory, int flags, bool showProgress = true);
+   ~CMusicLibraryScanningJob() override;
+ 
++  bool HasStarted() const { return m_started; }
++
+   // specialization of CMusicLibraryJob
+   bool CanBeCancelled() const override { return true; }
+   bool Cancel() override;
+@@ -46,6 +48,7 @@ protected:
+ private:
+   MUSIC_INFO::CMusicInfoScanner m_scanner;
+   std::atomic<bool> m_cancelled{false};
++  std::atomic<bool> m_started{false};
+   std::string m_directory;
+   bool m_showProgress;
+   int m_flags;
+diff --git a/xbmc/video/VideoLibraryQueue.cpp b/xbmc/video/VideoLibraryQueue.cpp
+index ecc47b3..4cae792 100644
+--- a/xbmc/video/VideoLibraryQueue.cpp
++++ b/xbmc/video/VideoLibraryQueue.cpp
+@@ -54,6 +54,8 @@ bool CVideoLibraryQueue::IsScanningLibrary() const
+   if (m_cleaning)
+     return true;
+ 
++  std::unique_lock lock(m_critical);
++
+   // check if the library is being scanned asynchronously
+   VideoLibraryJobMap::const_iterator scanningJobs = m_jobs.find("VideoLibraryScanningJob");
+   if (scanningJobs != m_jobs.end() && !scanningJobs->second.empty())
+@@ -301,13 +303,23 @@ void CVideoLibraryQueue::OnJobComplete(unsigned int jobID, bool success, CJob *j
+       Refresh();
+   }
+ 
+-  {
+-    std::unique_lock lock(m_critical);
+-    // remove the job from our list of queued/running jobs
+-    VideoLibraryJobMap::iterator jobsIt = m_jobs.find(job->GetType());
+-    if (jobsIt != m_jobs.end())
+-      jobsIt->second.erase(static_cast<CVideoLibraryJob*>(job));
+-  }
++  ForgetJob(job);
+ 
+   return CJobQueue::OnJobComplete(jobID, success, job);
+ }
++
++void CVideoLibraryQueue::OnJobAbort(unsigned int jobID, CJob* job)
++{
++  ForgetJob(job);
++
++  CJobQueue::OnJobAbort(jobID, job);
++}
++
++void CVideoLibraryQueue::ForgetJob(CJob* job)
++{
++  std::unique_lock lock(m_critical);
++  // remove the job from our list of queued/running jobs
++  VideoLibraryJobMap::iterator jobsIt = m_jobs.find(job->GetType());
++  if (jobsIt != m_jobs.end())
++    jobsIt->second.erase(static_cast<CVideoLibraryJob*>(job));
++}
+diff --git a/xbmc/video/VideoLibraryQueue.h b/xbmc/video/VideoLibraryQueue.h
+index 28d5636..b36a4bd 100644
+--- a/xbmc/video/VideoLibraryQueue.h
++++ b/xbmc/video/VideoLibraryQueue.h
+@@ -160,6 +160,7 @@ public:
+ protected:
+   // implementation of IJobCallback
+   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
++  void OnJobAbort(unsigned int jobID, CJob* job) override;
+ 
+   /*!
+    \brief Notifies all to refresh the current listings.
+@@ -167,6 +168,11 @@ protected:
+   void Refresh();
+ 
+ private:
++  /*!
++   \brief Remove a job that has ended from the list of jobs.
++   */
++  void ForgetJob(CJob* job);
++
+   CVideoLibraryQueue();
+   CVideoLibraryQueue(const CVideoLibraryQueue&) = delete;
+   CVideoLibraryQueue const& operator=(CVideoLibraryQueue const&) = delete;
+@@ -174,7 +180,7 @@ private:
+   typedef std::set<CVideoLibraryJob*> VideoLibraryJobs;
+   typedef std::map<std::string, VideoLibraryJobs> VideoLibraryJobMap;
+   VideoLibraryJobMap m_jobs;
+-  CCriticalSection m_critical;
++  mutable CCriticalSection m_critical;
+ 
+   bool m_modal = false;
+   bool m_cleaning = false;
+diff --git a/xbmc/video/jobs/VideoLibraryMarkWatchedJob.cpp b/xbmc/video/jobs/VideoLibraryMarkWatchedJob.cpp
+index 77f4718..4b0364b 100644
+--- a/xbmc/video/jobs/VideoLibraryMarkWatchedJob.cpp
++++ b/xbmc/video/jobs/VideoLibraryMarkWatchedJob.cpp
+@@ -29,7 +29,9 @@
+ 
+ CVideoLibraryMarkWatchedJob::CVideoLibraryMarkWatchedJob(const std::shared_ptr<CFileItem>& item,
+                                                          bool mark)
+-  : m_item(item), m_mark(mark)
++  // a copy, as the item of a list goes on changing while the job is compared and run
++  : m_item(std::make_shared<CFileItem>(*item)),
++    m_mark(mark)
+ { }
+ 
+ CVideoLibraryMarkWatchedJob::~CVideoLibraryMarkWatchedJob() = default;
+diff --git a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+index ed7b85e..222cccd 100644
+--- a/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
++++ b/xbmc/video/jobs/VideoLibraryRefreshingJob.cpp
+@@ -103,6 +103,7 @@ CVideoLibraryRefreshingJob::CVideoLibraryRefreshingJob(std::shared_ptr<CFileItem
+                                                        const std::string& searchTitle /* = "" */)
+   : CVideoLibraryProgressJob(nullptr),
+     m_item(std::move(item)),
++    m_path(m_item ? m_item->GetPath() : ""),
+     m_forceRefresh(forceRefresh),
+     m_refreshAll(refreshAll),
+     m_ignoreNfo(ignoreNfo),
+@@ -120,7 +121,7 @@ bool CVideoLibraryRefreshingJob::Equals(const CJob* job) const
+   if (refreshingJob == nullptr)
+     return false;
+ 
+-  return m_item->GetPath() == refreshingJob->m_item->GetPath();
++  return m_path == refreshingJob->m_path;
+ }
+ 
+ bool CVideoLibraryRefreshingJob::Work(CVideoDatabase &db)
+diff --git a/xbmc/video/jobs/VideoLibraryRefreshingJob.h b/xbmc/video/jobs/VideoLibraryRefreshingJob.h
+index f9d0e38..30183f0 100644
+--- a/xbmc/video/jobs/VideoLibraryRefreshingJob.h
++++ b/xbmc/video/jobs/VideoLibraryRefreshingJob.h
+@@ -48,6 +48,7 @@ protected:
+ 
+ private:
+   std::shared_ptr<CFileItem> m_item;
++  const std::string m_path; //!< what the job is for: its work may change the path of m_item
+   bool m_forceRefresh;
+   bool m_refreshAll;
+   bool m_ignoreNfo;
+diff --git a/xbmc/video/jobs/VideoLibraryResetResumePointJob.cpp b/xbmc/video/jobs/VideoLibraryResetResumePointJob.cpp
+index ac3b8f3..1117a7e 100644
+--- a/xbmc/video/jobs/VideoLibraryResetResumePointJob.cpp
++++ b/xbmc/video/jobs/VideoLibraryResetResumePointJob.cpp
+@@ -27,7 +27,8 @@
+ 
+ CVideoLibraryResetResumePointJob::CVideoLibraryResetResumePointJob(
+     const std::shared_ptr<CFileItem>& item)
+-  : m_item(item)
++  // a copy, as the item of a list goes on changing while the job is compared and run
++  : m_item(std::make_shared<CFileItem>(*item))
+ {
+ }
+ 
+-- 
+2.53.0
+

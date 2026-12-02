@@ -1,0 +1,241 @@
+From d227a0e6dd3cfabd2ef041275c7aba5b648efb5c Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:29:16 +0000
+Subject: [PATCH] [filesystem] Do not hold the busy dialog after Back while a
+ server is listed
+
+The media windows, the file manager and the file browser list a folder
+on a thread of their own while the thread of the interface waits with
+the busy dialog (CGetDirectoryItems, CGUIDialogBusy::Wait()). Back
+cancels that wait, but Wait() then waits for the thread as well, with
+the busy dialog up and Back doing nothing, until the listing returns:
+for a server that stopped answering, as long as it does not answer. In
+QEMU, with an SMB server stopped, the busy dialog stayed 45 s after Back
+(until the server was let go) when a folder was opened in Videos, in the
+file manager and in an add-on's file browser.
+
+CVirtualDirectory::GetDirectoryKeepingGuiAlive() lists a path on a
+server (CApplicationPlay::AsksAServer()), on the thread of the
+interface, with a copy of the directory (its sources, mask, flags and
+kept implementation) into a list of its own while the interface waits
+as CGUIDialogBusy::WaitDetached() does: a cancel returns at once and the
+listing is left to end on its thread, its result unused. When it ends,
+its list and its kept implementation are taken over as GetDirectory()
+would have left them, so what is listed and what is done with it are
+the same. Any other path (local, plugin, library), or any other thread,
+is listed with Wait() as before. CGUIMediaWindow::GetDirectoryItems(),
+CGUIWindowFileManager::GetDirectory() and CGUIDialogFileBrowser::Update()
+use it.
+---
+ xbmc/dialogs/GUIDialogFileBrowser.cpp |  8 ++--
+ xbmc/filesystem/VirtualDirectory.cpp  | 68 +++++++++++++++++++++++++++
+ xbmc/filesystem/VirtualDirectory.h    | 26 ++++++++++
+ xbmc/windows/GUIMediaWindow.cpp       | 11 +++--
+ xbmc/windows/GUIWindowFileManager.cpp |  9 ++--
+ 5 files changed, 109 insertions(+), 13 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogFileBrowser.cpp b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+index 8757aeb..9c7b304 100644
+--- a/xbmc/dialogs/GUIDialogFileBrowser.cpp
++++ b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+@@ -364,13 +364,15 @@ void CGUIDialogFileBrowser::Update(const std::string &strDirectory)
+     CFileItemList items;
+     std::string strParentPath;
+ 
+-    CGetDirectoryItems runnable(m_rootDir, pathToUrl, items, m_useFileDirectories, false);
+-    if (!CGUIDialogBusy::Wait(&runnable, 100, true))
++    // Hades: for a server, a cancel (Back) does not wait for the listing to end
++    const CVirtualDirectory::ListingResult listed =
++        m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, m_useFileDirectories, false);
++    if (listed == CVirtualDirectory::ListingResult::CANCELLED)
+     {
+       // cancelled
+       return;
+     }
+-    else if (!runnable.GetResult())
++    else if (listed == CVirtualDirectory::ListingResult::FAILED)
+     {
+       CLog::Log(LOGERROR, "CGUIDialogFileBrowser::GetDirectory({}) failed",
+                 pathToUrl.GetRedacted());
+diff --git a/xbmc/filesystem/VirtualDirectory.cpp b/xbmc/filesystem/VirtualDirectory.cpp
+index 10ea1b7..49bf8fa 100644
+--- a/xbmc/filesystem/VirtualDirectory.cpp
++++ b/xbmc/filesystem/VirtualDirectory.cpp
+@@ -16,9 +16,17 @@
+ #include "SourcesDirectory.h"
+ #include "URL.h"
+ #include "Util.h"
++#include "application/ApplicationPlay.h"
++#include "dialogs/GUIDialogBusy.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "storage/MediaManager.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
++#include "utils/log.h"
++
++#include <atomic>
++#include <chrono>
++#include <memory>
+ 
+ using namespace XFILE;
+ 
+@@ -94,6 +102,66 @@ void CVirtualDirectory::CancelDirectory()
+     m_pDir->CancelDirectory();
+ }
+ 
++CVirtualDirectory::ListingResult CVirtualDirectory::GetDirectoryKeepingGuiAlive(
++    const CURL& url, CFileItemList& items, bool bUseFileDirectories, bool keepImpl)
++{
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread() ||
++      !CApplicationPlay::AsksAServer(url.Get()))
++  {
++    CGetDirectoryItems getItems(*this, url, items, bUseFileDirectories, keepImpl);
++    if (!CGUIDialogBusy::Wait(&getItems, 100, true))
++      return ListingResult::CANCELLED;
++    return getItems.GetResult() ? ListingResult::LISTED : ListingResult::FAILED;
++  }
++
++  // the listing owns all it uses: the wait may be cancelled before it ends
++  struct Listing
++  {
++    Listing(const CVirtualDirectory& from, const CURL& toList) : dir(from), url(toList) {}
++    CVirtualDirectory dir;
++    const CURL url;
++    CFileItemList items;
++    bool listed{false};
++  };
++  const auto listing = std::make_shared<Listing>(*this, url);
++  listing->items.Copy(items);
++  listing->items.SetFastLookup(items.GetFastLookup());
++  const auto start = std::chrono::steady_clock::now();
++  const bool ended = CGUIDialogBusy::WaitDetached(
++      [listing, bUseFileDirectories, keepImpl](const std::atomic<bool>&)
++      {
++        listing->listed =
++            listing->dir.GetDirectory(listing->url, listing->items, bUseFileDirectories, keepImpl);
++      },
++      100, true);
++  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now() - start)
++                      .count();
++  if (!ended)
++  {
++    // (CGetDirectoryItems::Cancel() calls CancelDirectory(), which only a plugin's directory
++    // answers: a plugin is not a path of a server)
++    CLog::Log(LOGINFO,
++              "CVirtualDirectory: the listing of {} is cancelled: the wait for its server was "
++              "cancelled after {} ms",
++              url.GetRedacted(), ms);
++    return ListingResult::CANCELLED;
++  }
++
++  // the listing has ended and let go of all it made: taken over as GetDirectory() would have left
++  // it here
++  if (keepImpl)
++    m_pDir = listing->dir.m_pDir;
++  items.Clear();
++  items.Copy(listing->items, false);
++  items.Append(listing->items);
++  if (ms >= 100)
++    CLog::Log(LOGINFO,
++              "CVirtualDirectory: {} was listed in {} ms, the interface going on meanwhile",
++              url.GetRedacted(), ms);
++  return listing->listed ? ListingResult::LISTED : ListingResult::FAILED;
++}
++
+ /*!
+  \brief Is the share \e strPath in the virtual directory.
+  \param strPath Share to test
+diff --git a/xbmc/filesystem/VirtualDirectory.h b/xbmc/filesystem/VirtualDirectory.h
+index f06f22e..0172ab3 100644
+--- a/xbmc/filesystem/VirtualDirectory.h
++++ b/xbmc/filesystem/VirtualDirectory.h
+@@ -30,6 +30,32 @@ namespace XFILE
+     bool GetDirectory(const CURL& url, CFileItemList &items) override;
+     void CancelDirectory() override;
+     bool GetDirectory(const CURL& url, CFileItemList &items, bool bUseFileDirectories, bool keepImpl);
++
++    //! Hades: what GetDirectoryKeepingGuiAlive() made of a listing
++    enum class ListingResult
++    {
++      LISTED, //!< GetDirectory() returned true
++      FAILED, //!< GetDirectory() returned false
++      CANCELLED, //!< the user cancelled the wait
++    };
++
++    /*! \brief Hades: GetDirectory(url, items, bUseFileDirectories, keepImpl) on a thread of its own
++     while the calling thread waits with the busy dialog
++     Kodi lists on a thread while the thread of the interface waits with the busy dialog
++     (CGetDirectoryItems, CGUIDialogBusy::Wait()). After a cancel (Back), Wait() waits for that
++     thread as well, with the busy dialog up and Back doing nothing, until GetDirectory() returns:
++     for a server that does not answer, up to the timeout of its client. For a path on a server
++     (CApplicationPlay::AsksAServer()), on the thread of the interface, the listing is made with a
++     copy of this directory (its sources, mask, flags and kept implementation) into a list of its
++     own, as CGUIDialogBusy::WaitDetached() does: a cancel returns at once, and the listing is left
++     to end on its thread, its result unused. Any other path, or any other thread, is listed as
++     Kodi does.
++     \param items filled as GetDirectory() fills it; as it was if the wait is cancelled
++     */
++    ListingResult GetDirectoryKeepingGuiAlive(const CURL& url,
++                                              CFileItemList& items,
++                                              bool bUseFileDirectories,
++                                              bool keepImpl);
+     void SetSources(const std::vector<CMediaSource>& sources);
+     inline unsigned int GetNumberOfSources() { return static_cast<uint32_t>(m_sources.size()); }
+ 
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index 3150b06..665bbf9 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -2284,21 +2284,24 @@ bool CGUIMediaWindow::GetDirectoryItems(CURL &url, CFileItemList &items, bool us
+   if (m_backgroundLoad)
+   {
+     bool ret = true;
+-    XFILE::CGetDirectoryItems getItems(m_rootDir, url, items, useDir, true);
++    // Hades: for a server, a cancel (Back) does not wait for the listing to end
++    using ListingResult = XFILE::CVirtualDirectory::ListingResult;
++    const ListingResult listed = m_rootDir.GetDirectoryKeepingGuiAlive(url, items, useDir, true);
+ 
+-    if (!CGUIDialogBusy::Wait(&getItems, 100, true))
++    if (listed == ListingResult::CANCELLED)
+     {
+       // cancelled
+       ret = false;
+     }
+-    else if (!getItems.GetResult())
++    else if (listed == ListingResult::FAILED)
+     {
+       if (CServiceBroker::GetAppMessenger()->IsProcessThread() && m_rootDir.GetDirImpl() &&
+           !m_rootDir.GetDirImpl()->ProcessRequirements())
+       {
+         ret = false;
+       }
+-      else if (!CGUIDialogBusy::Wait(&getItems, 100, true) || !getItems.GetResult())
++      else if (m_rootDir.GetDirectoryKeepingGuiAlive(url, items, useDir, true) !=
++               ListingResult::LISTED)
+       {
+         ret = false;
+       }
+diff --git a/xbmc/windows/GUIWindowFileManager.cpp b/xbmc/windows/GUIWindowFileManager.cpp
+index 81cf2de..7358764 100644
+--- a/xbmc/windows/GUIWindowFileManager.cpp
++++ b/xbmc/windows/GUIWindowFileManager.cpp
+@@ -931,12 +931,9 @@ bool CGUIWindowFileManager::GetDirectory(int iList, const std::string &strDirect
+ {
+   CURL pathToUrl(strDirectory);
+ 
+-  XFILE::CGetDirectoryItems getItems(m_rootDir, pathToUrl, items, false, false);
+-  if (!CGUIDialogBusy::Wait(&getItems, 100, true))
+-  {
+-    return false;
+-  }
+-  return getItems.GetResult();
++  // Hades: for a server, a cancel (Back) does not wait for the listing to end
++  return m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, false, false) ==
++         XFILE::CVirtualDirectory::ListingResult::LISTED;
+ }
+ 
+ bool CGUIWindowFileManager::CanRename(int iList)
+-- 
+2.53.0
+

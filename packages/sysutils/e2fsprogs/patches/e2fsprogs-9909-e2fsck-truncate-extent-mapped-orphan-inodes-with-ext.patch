@@ -1,0 +1,174 @@
+From 31018c24341ac249adc97fd51645d8abc736c447 Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Tue, 1 Dec 2026 11:02:59 -0500
+Subject: [PATCH] e2fsck: truncate extent-mapped orphan inodes with
+ ext2fs_punch()
+
+release_inode_blocks() previously truncated extent-mapped orphan inodes
+one block at a time via ext2fs_block_iterate3() with
+BLOCK_FLAG_DEPTH_TRAVERSE. That breaks whenever truncation empties an
+extent leaf block:
+
+1. ext2fs_block_iterate3() prefetches the next extent entry before
+   invoking the callback. When unmapping the last block of a leaf block
+   that is not the tree's final leaf, ext2fs_extent_set_bmap() ->
+   ext2fs_extent_delete() frees the leaf block, and the next iteration
+   passes the stale SECOND_VISIT of that already-freed leaf block to
+   release_inode_block(). release_inode_block() aborts with
+   PR_0_ORPHAN_ALREADY_CLEARED_BLOCK, leaving the truncation incomplete
+   and forcing a full fsck (which can resurrect truncated tail blocks
+   via PR_1_BAD_I_SIZE at depth 1 or fail preen with exit 4 on
+   desynchronized interior ei_block values).
+2. Any extent leaf block freed inside ext2fs_extent_delete() updated
+   s_free_blocks_count directly without updating ctx->free_blocks or
+   ctx->qctx, so check_if_skip() overwrote s_free_blocks_count back to
+   the stale ctx->free_blocks and quota usage remained too high.
+
+For truncating extent-mapped orphan inodes (pb.truncating &&
+(inode->i_flags & EXT4_EXTENTS_FL)), run a read-only
+ext2fs_block_iterate3() pass using check_inode_block() to validate that
+every mapped block is in range and marked in use before modifying
+anything, then call ext2fs_punch() from pb.truncate_block to ~0ULL.
+Account the delta in ext2fs_free_blocks_count(fs->super) across
+ext2fs_punch() to ctx->free_blocks and quota_data_sub(), which covers
+both freed data clusters and freed extent tree blocks.
+
+Unlinked orphans and indirect-mapped files continue to use
+ext2fs_block_iterate3(). Moving indirect-mapped orphan truncation to
+ext2fs_punch() as well is a potential later change that would allow
+removing the truncation branch from release_inode_block(); it is left
+unchanged here because the indirect path works today and is covered by
+f_orphan_indirect_inode.
+
+Add regression tests f_orphan_extents_depth and
+f_bigalloc_orphan_extents_depth covering depth-2 truncate-to-zero and
+multi-leaf middle-leaf truncation with quota, and update
+f_bigalloc_orphan_split_cluster/expect now that its emptied leaf block
+is accounted in s_free_blocks_count.
+
+Addresses-Google-Bug: 575786836
+Signed-off-by: Theodore Ts'o <tytso@mit.edu>
+
+(cherry picked from commit 31018c24341ac249adc97fd51645d8abc736c447
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/super.c | 93 +++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 81 insertions(+), 12 deletions(-)
+
+diff --git a/e2fsck/super.c b/e2fsck/super.c
+index af51a74..9831869 100644
+--- a/e2fsck/super.c
++++ b/e2fsck/super.c
+@@ -185,6 +185,40 @@ static int release_inode_block(ext2_filsys fs,
+ 	return retval;
+ }
+ 
++static int check_inode_block(ext2_filsys fs,
++			     blk64_t	*block_nr,
++			     e2_blkcnt_t blockcnt,
++			     blk64_t	ref_blk EXT2FS_ATTR((unused)),
++			     int	ref_offset EXT2FS_ATTR((unused)),
++			     void *priv_data)
++{
++	struct process_block_struct *pb =
++		(struct process_block_struct *) priv_data;
++	struct problem_context	*pctx = pb->pctx;
++	blk64_t			blk = *block_nr;
++
++	pctx->blk = blk;
++	pctx->blkcount = blockcnt;
++
++	if (blk == 0)
++		return 0;
++
++	if ((blk < fs->super->s_first_data_block) ||
++	    (blk >= ext2fs_blocks_count(fs->super))) {
++		fix_problem(pb->ctx, PR_0_ORPHAN_ILLEGAL_BLOCK_NUM, pctx);
++		pb->abort = 1;
++		return BLOCK_ABORT;
++	}
++
++	if (!ext2fs_test_block_bitmap2(fs->block_map, blk)) {
++		fix_problem(pb->ctx, PR_0_ORPHAN_ALREADY_CLEARED_BLOCK, pctx);
++		pb->abort = 1;
++		return BLOCK_ABORT;
++	}
++
++	return 0;
++}
++
+ /*
+  * This function releases an inode.  Returns 1 if an inconsistency was
+  * found.  If the inode has a link count, then it is being truncated and
+@@ -222,24 +256,59 @@ static int release_inode_blocks(e2fsck_t ctx, ext2_ino_t ino,
+ 		pb.truncate_offset = 0;
+ 	}
+ 	pb.truncated_blocks = 0;
+-	retval = ext2fs_block_iterate3(fs, ino, BLOCK_FLAG_DEPTH_TRAVERSE,
+-				      block_buf, release_inode_block, &pb);
+-	if (retval) {
+-		com_err("release_inode_blocks", retval,
+-			_("while calling ext2fs_block_iterate for inode %u"),
+-			ino);
+-		return 1;
++	if (pb.truncating && (inode->i_flags & EXT4_EXTENTS_FL)) {
++		blk64_t	before = ext2fs_free_blocks_count(fs->super);
++		blk64_t	freed;
++
++		retval = ext2fs_block_iterate3(fs, ino,
++					       BLOCK_FLAG_READ_ONLY |
++					       BLOCK_FLAG_DEPTH_TRAVERSE,
++					       block_buf, check_inode_block,
++					       &pb);
++		if (retval) {
++			com_err("release_inode_blocks", retval,
++				_("while calling ext2fs_block_iterate for inode %u"),
++				ino);
++			return 1;
++		}
++		if (pb.abort)
++			return 1;
++
++		retval = ext2fs_punch(fs, ino, EXT2_INODE(inode), block_buf,
++				      (blk64_t) pb.truncate_block, ~0ULL);
++		freed = ext2fs_free_blocks_count(fs->super) - before;
++		ctx->free_blocks += freed;
++		if (freed && ctx->qctx)
++			quota_data_sub(ctx->qctx, inode, 0,
++				       freed * fs->blocksize);
++		if (retval) {
++			com_err("release_inode_blocks", retval,
++				_("while calling ext2fs_punch for inode %u"),
++				ino);
++			return 1;
++		}
++	} else {
++		retval = ext2fs_block_iterate3(fs, ino,
++					       BLOCK_FLAG_DEPTH_TRAVERSE,
++					       block_buf, release_inode_block,
++					       &pb);
++		if (retval) {
++			com_err("release_inode_blocks", retval,
++				_("while calling ext2fs_block_iterate for inode %u"),
++				ino);
++			return 1;
++		}
++		if (pb.abort)
++			return 1;
+ 	}
+-	if (pb.abort)
+-		return 1;
+ 
+-	/* Refresh the inode since ext2fs_block_iterate may have changed it */
++	/* Refresh the inode since the block map may have changed */
+ 	e2fsck_read_inode_full(ctx, ino, EXT2_INODE(inode), sizeof(*inode),
+-			"release_inode_blocks");
++			       "release_inode_blocks");
+ 
+ 	if (pb.truncated_blocks)
+ 		ext2fs_iblk_sub_blocks(fs, EXT2_INODE(inode),
+-				pb.truncated_blocks);
++				       pb.truncated_blocks);
+ release_acl:
+ 	if (inode->i_links_count)
+ 		return 0;

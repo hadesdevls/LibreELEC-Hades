@@ -1,0 +1,66 @@
+From e862cfbfcdac8618c75a6bc038799331396b10ee Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:54:38 +0000
+Subject: [PATCH] ActiveAE: a pause of decoded sound leaves the device 5 ms to
+ play out
+
+A pause of PCM that keeps its sound took back from the device all that
+it held but the millisecond that ALSA leaves, and the sink then wrote
+its silence after it (or, at the resume, the first frame kept, after
+the silence that it took back). Where the sink thread waited for the
+processor longer than that, the device ran dry: on the simulated device
+with the host loaded, in about 1 pause in 10 the resume came up to a
+millisecond later than the sink reckoned. In ALSA a device that runs
+dry stops the stream (an underrun), and a receiver has to lock on to it
+again.
+
+The device now keeps 5 ms of what it holds (PCMPAUSE::HOLD_KEEP_MS):
+they play with the picture stopped, and the silence before the first
+frame kept is that much longer at the resume, so that nothing is lost or
+played twice, and the sound still comes back where the picture is.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp | 8 +++++---
+ xbmc/cores/AudioEngine/Utils/PcmPause.h                  | 8 ++++++++
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 110630c..d151c0c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -1833,9 +1833,11 @@ void CActiveAESink::HoldPcm(Message* msg)
+   std::vector<uint8_t> frames;
+   if (m_canTakeBack)
+   {
+-    const auto inDevice =
+-        static_cast<unsigned int>(std::lround(status.GetDelay() * m_sinkFormat.m_sampleRate));
+-    const unsigned int wanted = std::min(inDevice, m_written.Frames());
++    // (all but what it keeps for the sink to write after it, PCMPAUSE::HOLD_KEEP_MS)
++    const long inDevice = std::lround((status.GetDelay() - AE::PCMPAUSE::HOLD_KEEP_MS / 1000) *
++                                      m_sinkFormat.m_sampleRate);
++    const unsigned int wanted =
++        inDevice > 0 ? std::min(static_cast<unsigned int>(inDevice), m_written.Frames()) : 0;
+     held.tookBack = wanted > 0 ? m_sink->TakeBack(wanted) : 0;
+     frames = m_written.TakeBack(held.tookBack);
+     m_sink->GetDelay(status);
+diff --git a/xbmc/cores/AudioEngine/Utils/PcmPause.h b/xbmc/cores/AudioEngine/Utils/PcmPause.h
+index 9e722b6..a372993 100644
+--- a/xbmc/cores/AudioEngine/Utils/PcmPause.h
++++ b/xbmc/cores/AudioEngine/Utils/PcmPause.h
+@@ -172,6 +172,14 @@ private:
+   std::deque<Run> m_runs;
+ };
+ 
++//! What the device keeps of what it holds when a pause takes the rest back, ms: time for the sink to
++//! write its silence after it (or, at the resume, the first frame kept) before the device runs dry,
++//! which in ALSA stops the stream (an underrun) and makes a receiver lock on to it again. Taken
++//! back to a millisecond, the device ran dry where the sink thread waited for the processor that
++//! long (on the simulated device under load: 1 pause in 10). It plays with the picture stopped, and
++//! at the resume the silence before the first frame kept is that much longer: nothing is lost.
++constexpr double HOLD_KEEP_MS = 5.0;
++
+ //! How long, ms, the sink waits before it writes framesMs more to a device that holds deviceMs of
+ //! cacheMs: 0 when there is room
+ inline double RoomWaitMs(double deviceMs, double framesMs, double cacheMs)
+-- 
+2.53.0
+

@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:58:12 +0000
+Subject: [PATCH] drm/dp/cec, drm/i915/dp: keep the CEC addresses at a
+ detection only while the adapter is in use
+
+intel_dp_set_edid() starts with intel_dp_unset_edid(), which calls
+drm_dp_cec_unset_edid(): the physical address of the CEC adapter of the
+port is invalidated, the CEC core gives up its logical addresses and
+switches the tunnel off (CEC_CAP_NEEDS_HPD), and drm_dp_cec_attach() at
+the end switches it on again and has the addresses claimed and announced
+again on the line. Every detection of a connected display does that: a
+probe of the connectors by userspace (Kodi detects the display at each
+video), a hot-plug, the polling of the port after an HPD storm.
+
+That costs something: for the time of the claim the core drops what
+comes in (a key of the TV's remote is acknowledged by the converter and
+lost), and a claim that gets no answer (the port's IRQ_HPD masked after a
+storm) leaves the adapter without a logical address. But it also puts
+right what may have gone wrong since the last claim: a converter that
+lost the tunnel or the address mask, a TV or AV receiver that has to be
+told the address again.
+
+The previous version of this patch kept the adapter at every detection
+of the same display. With it, the TV of issue #24 of LibreELEC Hades
+(an Intel board's DisplayPort output, a DisplayPort to HDMI converter,
+an AV receiver and an LG TV) never answered the source and its remote
+never worked, where Hades 1.1, which claimed again at each detection,
+had them working once the first video started. What the converter or
+the TV lost is not known.
+
+So the decision is taken where it can be checked:
+drm_dp_cec_keep_on_detect() keeps the logical addresses only where the
+adapter has them, the branch device still has the tunnel enabled and the
+mask of those addresses (DP_CEC_TUNNELING_CONTROL and
+DP_CEC_LOGICAL_ADDRESS_MASK, two AUX reads), and either the adapter
+received a message for one of them in the last 10 s (the remote is in
+use, the tunnel receives) or the detection is the output poll worker's
+(the port is polled after a storm, and a claim would get no answer).
+Everywhere else intel_dp_set_edid() calls drm_dp_cec_unset_edid() as
+Linux does, so a line that is silent is set up and announced again. The
+time of the last message is taken in drm_dp_cec_received(), on
+CLOCK_BOOTTIME. A display that goes away, another physical address and
+another set of capabilities are handled as before. The kernel log says
+each change of the decision, why, the tunnel and mask read and how long
+ago the last message came.
+
+Tested with the CEC core and drm_dp_cec.c of this kernel in KUnit (UML)
+and a simulated converter, TV and line, against the detection of Linux
+and that of the previous patch:
+- a TV that answers only after a second announcement, and a converter
+  that lost its tunnel and mask: the previous patch leaves the remote
+  dead; Linux and this one have it working after the video;
+- a key that comes while the display is detected with the remote in
+  use: Linux drops it; the previous patch and this one take it;
+- a detection while the port is polled and no message is done: Linux
+  leaves the adapter without an address (linux-9992 now reads the tunnel
+  meanwhile, and with it Linux's claim completes); the previous patch and
+  this one keep it;
+- in use but with the mask lost, no message for 11 s, another physical
+  address, the display gone and back: as Linux.
+---
+ drivers/gpu/drm/display/drm_dp_cec.c    | 119 ++++++++++++++++++++++++
+ drivers/gpu/drm/i915/display/intel_dp.c |  24 ++++-
+ include/drm/display/drm_dp_helper.h     |  16 ++++
+ 3 files changed, 157 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/display/drm_dp_cec.c b/drivers/gpu/drm/display/drm_dp_cec.c
+index 436bfe9..cce2acb 100644
+--- a/drivers/gpu/drm/display/drm_dp_cec.c
++++ b/drivers/gpu/drm/display/drm_dp_cec.c
+@@ -9,6 +9,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
++#include <linux/timekeeping.h>
+ 
+ #include <media/cec.h>
+ 
+@@ -16,6 +17,7 @@
+ #include <drm/drm_connector.h>
+ #include <drm/drm_device.h>
+ #include <drm/drm_edid.h>
++#include <drm/drm_print.h>
+ 
+ /*
+  * Unfortunately it turns out that we have a chicken-and-egg situation
+@@ -206,6 +208,16 @@ static int drm_dp_cec_received(struct drm_dp_aux *aux)
+ 	if (err < 0)
+ 		return err;
+ 
++	/*
++	 * Hades: a message for one of the adapter's logical addresses (not a
++	 * poll, not a broadcast) shows that the tunnel receives: see
++	 * drm_dp_cec_keep_on_detect()
++	 */
++	if (msg.len > 1 && !cec_msg_is_broadcast(&msg) &&
++	    (READ_ONCE(adap->log_addrs.log_addr_mask) &
++	     BIT(cec_msg_destination(&msg))))
++		aux->cec.last_rx_ns = ktime_get_boottime_ns() ?: 1;
++
+ 	cec_received_msg(adap, &msg);
+ 	return 0;
+ }
+@@ -423,6 +435,113 @@ unlock:
+ }
+ EXPORT_SYMBOL(drm_dp_cec_unset_edid);
+ 
++/*
++ * Hades: how long a message received for one of the adapter's logical
++ * addresses counts as the adapter being in use (a remote's key, an answer)
++ */
++#define DRM_DP_CEC_IN_USE_SECS 10
++
++/**
++ * drm_dp_cec_keep_on_detect() - whether a detection of the same display
++ * keeps the logical addresses of the CEC adapter (Hades)
++ * @aux: DisplayPort AUX channel
++ * @polled: the detection is one of the output poll worker: the port's HPD
++ *	pin is polled (after an HPD storm), and the poll repeats every few s
++ *
++ * A driver that detects the display of a port again calls
++ * drm_dp_cec_unset_edid() and then drm_dp_cec_attach(): the CEC adapter's
++ * logical addresses are given up, its tunnel is switched off and on, and its
++ * addresses are claimed and announced again on the line. That puts right a
++ * branch device that lost the tunnel or the address mask, and a sink or AV
++ * receiver that needs to be told the addresses again, but it takes the
++ * adapter off the line for the time of a claim (a remote's key that comes
++ * meanwhile is not acknowledged) and a claim without answers (an HPD pin that
++ * is polled) leaves it without an address.
++ *
++ * So the addresses are kept only where nothing needs to be put right and
++ * where the claim would cost something: the adapter has its logical
++ * addresses, the branch device still has the tunnel enabled and the mask of
++ * those addresses, and the adapter received a message for one of them in
++ * the last DRM_DP_CEC_IN_USE_SECS seconds or the detection is @polled. The
++ * driver then skips drm_dp_cec_unset_edid(); drm_dp_cec_attach() with the
++ * same physical address leaves the addresses as they are, with another one
++ * it has them claimed again.
++ *
++ * Returns: true where the driver keeps the addresses, false where it calls
++ * drm_dp_cec_unset_edid() as before.
++ */
++bool drm_dp_cec_keep_on_detect(struct drm_dp_aux *aux, bool polled)
++{
++	struct cec_adapter *adap;
++	struct drm_connector *connector;
++	const char *why;
++	u64 since_ms = 0;
++	u16 want = 0, mask = 0;
++	bool keep = false;
++	u8 ctrl = 0, m[2];
++
++	/* No transfer function was set, so not a DP connector */
++	if (!aux->transfer)
++		return false;
++
++	mutex_lock(&aux->cec.lock);
++	adap = aux->cec.adap;
++	if (!adap) {
++		mutex_unlock(&aux->cec.lock);
++		return false;
++	}
++	connector = aux->cec.connector;
++	if (aux->cec.last_rx_ns)
++		since_ms = div_u64(ktime_get_boottime_ns() - aux->cec.last_rx_ns,
++				   NSEC_PER_MSEC);
++
++	mutex_lock(&adap->lock);
++	if (!adap->is_configured) {
++		why = "it has no logical address";
++		goto decided;
++	}
++	want = BIT(CEC_LOG_ADDR_BROADCAST) | adap->log_addrs.log_addr_mask;
++	if (drm_dp_dpcd_read_byte(aux, DP_CEC_TUNNELING_CONTROL, &ctrl) < 0 ||
++	    drm_dp_dpcd_read_data(aux, DP_CEC_LOGICAL_ADDRESS_MASK, m, 2) < 0) {
++		why = "its tunnel could not be read";
++		goto decided;
++	}
++	mask = m[0] | (m[1] << 8);
++	if (!(ctrl & DP_CEC_TUNNELING_ENABLE) || mask != want) {
++		why = "the branch device does not have the tunnel as it was set";
++		goto decided;
++	}
++	if (polled) {
++		keep = true;
++		why = "the port is polled and its tunnel is as it was set";
++	} else if (aux->cec.last_rx_ns &&
++		   since_ms < DRM_DP_CEC_IN_USE_SECS * MSEC_PER_SEC) {
++		keep = true;
++		why = "the adapter is in use";
++	} else {
++		why = "no message came for the adapter in the last seconds";
++	}
++decided:
++	mutex_unlock(&adap->lock);
++
++	/* the kernel log says each change of the decision, and how often the last one was taken */
++	if (aux->cec.why != why || aux->cec.kept != keep) {
++		drm_info(connector->dev,
++			 "[CONNECTOR:%d:%s] CEC: a detection of the display %s the logical addresses: %s (tunnel 0x%02x, mask 0x%04x of 0x%04x, last message for it %s%llu ms ago; the decision before was taken %u time(s))\n",
++			 connector->base.id, connector->name,
++			 keep ? "keeps" : "claims again", why, ctrl, mask, want,
++			 aux->cec.last_rx_ns ? "" : "never, ", since_ms,
++			 aux->cec.times);
++		aux->cec.why = why;
++		aux->cec.kept = keep;
++		aux->cec.times = 0;
++	}
++	aux->cec.times++;
++	mutex_unlock(&aux->cec.lock);
++	return keep;
++}
++EXPORT_SYMBOL(drm_dp_cec_keep_on_detect);
++
+ /**
+  * drm_dp_cec_register_connector() - register a new connector
+  * @aux: DisplayPort AUX channel
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 663af9c..12f3fa0 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -131,6 +131,7 @@ bool intel_dp_is_edp(struct intel_dp *intel_dp)
+ }
+ 
+ static void intel_dp_unset_edid(struct intel_dp *intel_dp);
++static void intel_dp_unset_edid_keep_cec(struct intel_dp *intel_dp);
+ 
+ /* Is link rate UHBR and thus 128b/132b? */
+ bool intel_dp_is_uhbr(const struct intel_crtc_state *crtc_state)
+@@ -6711,7 +6712,19 @@ intel_dp_set_edid(struct intel_dp *intel_dp)
+ 	const struct drm_edid *drm_edid;
+ 	bool vrr_capable;
+ 
+-	intel_dp_unset_edid(intel_dp);
++	/*
++	 * Hades: the CEC adapter of the port keeps its logical addresses at a detection of the
++	 * same display only where it is in use and the converter has the tunnel as it was set
++	 * (or the port is polled after an HPD storm, when a claim gets no answers): see
++	 * drm_dp_cec_keep_on_detect(). Elsewhere its physical address is invalidated as before,
++	 * and drm_dp_cec_attach() below has the addresses claimed and announced again: that puts
++	 * right a converter that lost its tunnel or address mask and a TV that needs to be told
++	 * the address again (issue #24 of LibreELEC Hades: with the addresses always kept, the
++	 * TV's remote no longer came back once the first video started).
++	 */
++	if (!drm_dp_cec_keep_on_detect(&intel_dp->aux, drm_kms_helper_is_poll_worker()))
++		drm_dp_cec_unset_edid(&intel_dp->aux);
++	intel_dp_unset_edid_keep_cec(intel_dp);
+ 	drm_edid = intel_dp_get_edid(intel_dp);
+ 	connector->detect_edid = drm_edid;
+ 
+@@ -6747,10 +6760,17 @@ intel_dp_set_edid(struct intel_dp *intel_dp)
+ 
+ static void
+ intel_dp_unset_edid(struct intel_dp *intel_dp)
++{
++	drm_dp_cec_unset_edid(&intel_dp->aux);
++	intel_dp_unset_edid_keep_cec(intel_dp);
++}
++
++/* Hades: all of intel_dp_unset_edid() but the CEC adapter, for intel_dp_set_edid() */
++static void
++intel_dp_unset_edid_keep_cec(struct intel_dp *intel_dp)
+ {
+ 	struct intel_connector *connector = intel_dp->attached_connector;
+ 
+-	drm_dp_cec_unset_edid(&intel_dp->aux);
+ 	drm_edid_free(connector->detect_edid);
+ 	connector->detect_edid = NULL;
+ 
+diff --git a/include/drm/display/drm_dp_helper.h b/include/drm/display/drm_dp_helper.h
+index 5b05a7f..e67d459 100644
+--- a/include/drm/display/drm_dp_helper.h
++++ b/include/drm/display/drm_dp_helper.h
+@@ -358,12 +358,21 @@ struct drm_edid;
+  * @adap: the CEC adapter for CEC-Tunneling-over-AUX support.
+  * @connector: the connector this CEC adapter is associated with
+  * @unregister_work: unregister the CEC adapter
++ * @last_rx_ns: Hades: CLOCK_BOOTTIME of the last message that the adapter
++ *	received for one of its logical addresses, 0 if none
++ * @kept: Hades: what the last drm_dp_cec_keep_on_detect() decided
++ * @why: Hades: and why
++ * @times: Hades: how many detections in a row decided so
+  */
+ struct drm_dp_aux_cec {
+ 	struct mutex lock;
+ 	struct cec_adapter *adap;
+ 	struct drm_connector *connector;
+ 	struct delayed_work unregister_work;
++	u64 last_rx_ns;
++	bool kept;
++	const char *why;
++	unsigned int times;
+ };
+ 
+ /**
+@@ -943,6 +952,7 @@ void drm_dp_cec_unregister_connector(struct drm_dp_aux *aux);
+ void drm_dp_cec_attach(struct drm_dp_aux *aux, u16 source_physical_address);
+ void drm_dp_cec_set_edid(struct drm_dp_aux *aux, const struct edid *edid);
+ void drm_dp_cec_unset_edid(struct drm_dp_aux *aux);
++bool drm_dp_cec_keep_on_detect(struct drm_dp_aux *aux, bool polled);
+ #else
+ static inline void drm_dp_cec_irq(struct drm_dp_aux *aux)
+ {
+@@ -972,6 +982,12 @@ static inline void drm_dp_cec_unset_edid(struct drm_dp_aux *aux)
+ {
+ }
+ 
++static inline bool drm_dp_cec_keep_on_detect(struct drm_dp_aux *aux,
++					     bool polled)
++{
++	return false;
++}
++
+ #endif
+ 
+ /**
+-- 
+2.53.0
+

@@ -1,0 +1,130 @@
+From 2dbe31c20ba32d800be7aa653ad73b3a27ed4118 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:33:53 +0000
+Subject: [PATCH] ActiveAE: both stages of a stream are made where its
+ resampler does not open
+
+Since a resampler that does not open is not used any more (the engine
+then opens its output again, CActiveAE::ResamplerFailed()),
+CActiveAEStreamBuffers::Create() stopped at the resampler that failed
+and never made the tempo stage of the stream. The engine reads what each
+stage of every stream holds as soon as it has configured them
+(CEngineStats::AddSamples()), before it looks for a resampler that
+failed, and the tempo stage has its filter only once it is made.
+
+Both stages are now made in any case, and Create() still says that the
+resampler did not open. A stage that holds nothing passes nothing on,
+and the engine opens its output again, as that change meant it to.
+
+Test: TestActiveAEStreamBuffers (a stream whose resampler does not open,
+and one whose resampler opens).
+---
+ .../Engines/ActiveAE/ActiveAEStream.cpp       | 14 ++---
+ .../Engines/ActiveAE/test/CMakeLists.txt      |  3 +-
+ .../test/TestActiveAEStreamBuffers.cpp        | 56 +++++++++++++++++++
+ 3 files changed, 65 insertions(+), 8 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index 3d64c87..c6199b2 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -671,13 +671,13 @@ bool CActiveAEStreamBuffers::HasInputLevel(int level)
+ bool CActiveAEStreamBuffers::Create(
+     unsigned int totaltime, bool remap, bool upmix, bool normalize, float sublevel)
+ {
+-  if (!m_resampleBuffers->Create(totaltime, remap, upmix, normalize, sublevel))
+-    return false;
+-
+-  if (!m_atempoBuffers->Create(totaltime))
+-    return false;
+-
+-  return true;
++  // Hades: both stages are made, also where the resampler does not open: the engine reads what
++  // each stage of every stream holds as soon as it has configured them (CEngineStats::AddSamples()),
++  // before it sees the failure (CActiveAE::ResamplerFailed()), and the tempo stage has its filter
++  // only once it is made
++  const bool resampler = m_resampleBuffers->Create(totaltime, remap, upmix, normalize, sublevel);
++  const bool tempo = m_atempoBuffers->Create(totaltime);
++  return resampler && tempo;
+ }
+ 
+ void CActiveAEStreamBuffers::SetExtraData(int profile, enum AVMatrixEncoding matrix_encoding, enum AVAudioServiceType audio_service_type)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+index 79ed71b..64c0dec 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(SOURCES TestActiveAEBufferTimes.cpp
+             TestActiveAEEngineStats.cpp
+             TestActiveAEFlushRequest.cpp
+-            TestActiveAEResampleFFMPEG.cpp)
++            TestActiveAEResampleFFMPEG.cpp
++            TestActiveAEStreamBuffers.cpp)
+ 
+ core_add_test_library(audioengine_activeae_test)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp
+new file mode 100644
+index 0000000..44c145d
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp
+@@ -0,0 +1,56 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h"
++#include "cores/AudioEngine/Utils/AEChannelInfo.h"
++
++#include <gtest/gtest.h>
++
++using namespace ActiveAE;
++
++namespace
++{
++AEAudioFormat Format(AEDataFormat data, const CAEChannelInfo& layout)
++{
++  AEAudioFormat format;
++  format.m_dataFormat = data;
++  format.m_sampleRate = 48000;
++  format.m_channelLayout = layout;
++  format.m_frames = 480;
++  format.m_frameSize = layout.Count() * 4;
++  return format;
++}
++} // namespace
++
++// The stages of a stream whose resampler does not open (an output of no channel, as the engine
++// makes it of channels that FFmpeg does not know): Create() says so, and the stages are there all
++// the same, holding nothing and passing nothing on, until the engine makes them anew
++TEST(TestActiveAEStreamBuffers, MadeWhereTheResamplerDoesNotOpen)
++{
++  const CAEChannelInfo none;
++  CActiveAEStreamBuffers buffers(Format(AE_FMT_FLOATP, CAEChannelInfo(AE_CH_LAYOUT_2_0)),
++                                 Format(AE_FMT_FLOAT, none), AE_QUALITY_MID);
++  EXPECT_FALSE(buffers.Create(200, false, false, false, 0.0f));
++  EXPECT_TRUE(buffers.ResamplerFailed());
++  EXPECT_EQ(0.0f, buffers.GetDelay());
++  EXPECT_FALSE(buffers.ProcessBuffers());
++  EXPECT_FALSE(buffers.HasWork());
++  buffers.Flush();
++  EXPECT_EQ(0.0f, buffers.GetDelay());
++}
++
++// ... and of one whose resampler opens, as before
++TEST(TestActiveAEStreamBuffers, MadeWhereTheResamplerOpens)
++{
++  CActiveAEStreamBuffers buffers(Format(AE_FMT_FLOATP, CAEChannelInfo(AE_CH_LAYOUT_5_1)),
++                                 Format(AE_FMT_FLOAT, CAEChannelInfo(AE_CH_LAYOUT_2_0)),
++                                 AE_QUALITY_MID);
++  EXPECT_TRUE(buffers.Create(200, false, false, false, 0.0f));
++  EXPECT_FALSE(buffers.ResamplerFailed());
++  EXPECT_EQ(0.0f, buffers.GetDelay());
++}
+-- 
+2.53.0
+

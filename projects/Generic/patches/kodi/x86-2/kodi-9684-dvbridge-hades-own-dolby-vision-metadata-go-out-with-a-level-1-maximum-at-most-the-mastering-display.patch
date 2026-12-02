@@ -1,0 +1,324 @@
+From dda3a260b4a14f149d6e37a689c9c1b95d4c9c3b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:01:38 +0000
+Subject: [PATCH] [DVBridge] Hades' own Dolby Vision metadata go out with a
+ level 1 maximum at most the mastering display
+
+The Dolby Vision metadata that Hades makes itself (HDR10+ sent as Dolby
+Vision, HDR10 or HLG measured as Dolby Vision) take the maximum of level 1
+from the pixels: the highest MaxSCL of HDR10+, or the brightest of a measured
+picture, and for a measured stream before its first measurement the MaxCLL.
+None of them is bounded by the mastering display, so a scene could be sent
+with a level 1 maximum above source_max_PQ: end credits measured at 1002 to
+1010 cd/m2 on a 1000 cd/m2 master make 3083 on 3079, a 4000 cd/m2 highlight
+3696. ETSI GS CCM 001 6.2.2 takes the source display as the range of the
+content (a missing level 1 block is inferred to be it), and the mapping of
+some displays fails on such a block: a red screen in TV-led output, reported
+for metadata made from HDR10+ in this way.
+
+The serializer now sends the maximum of such metadata at most at the source
+display's, never below 2081 (the lowest that dovi_tool makes), with the
+average below it as dovi_tool clamps it (dvbridge_set_own_metadata(), set
+for every picture from VideoPicture::doviFromHdr10Plus and doviMeasured).
+An RPU of the video goes as it is, as a licensed player sends it. The
+metadata themselves are not changed: with Low-Latency, where Hades maps the
+picture, level 1 keeps the brightest of the scene, so nothing brighter than
+the master is flattened there. kodi.log says it once a stream.
+---
+ tools/dvbridge/dvbridge_core.c                | 10 +++++++
+ tools/dvbridge/dvbridge_core.h                |  9 ++++++
+ tools/dvbridge/dvbridge_metadata.h            | 30 +++++++++++++++++++
+ tools/dvbridge/dvbridge_render.c              | 10 +++++++
+ tools/dvbridge/dvbridge_render.h              |  6 ++++
+ .../VideoRenderers/DVBridgeGLES.cpp           | 13 ++++++++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  4 +++
+ .../HwDecRender/RendererVAAPIGLES.cpp         |  2 ++
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  2 ++
+ 9 files changed, 86 insertions(+)
+
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index 4353347..1a915c6 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -21,6 +21,8 @@ struct dvbridge_context {
+     bool cm29_only;
+     /* Hades: DVBRIDGE_CM40_V29_ONLY (dvbridge_set_cm40()): the v2.9 part only, whatever the display */
+     bool cm29_forced;
++    /* Hades: dvbridge_set_own_metadata(); given to each frame's state when it is prepared, as cm29_only */
++    bool own_metadata;
+ };
+ 
+ struct dvbridge_candidate {
+@@ -71,6 +73,12 @@ void dvbridge_set_trims(struct dvbridge_context *context, bool send)
+         context->state.no_trims = !send;
+ }
+ 
++void dvbridge_set_own_metadata(struct dvbridge_context *context, bool own)
++{
++    if (context)
++        context->own_metadata = own;
++}
++
+ void dvbridge_set_cm40_default(struct dvbridge_context *context, bool add)
+ {
+     if (context)
+@@ -212,6 +220,7 @@ struct dvbridge_candidate *dvbridge_prepare_why(
+     candidate->revision = context->revision;
+     candidate->state.fel_verified = fel_reconstructed;
+     candidate->state.cm29_only = context->cm29_only || context->cm29_forced;
++    candidate->state.own_metadata = context->own_metadata;
+     /* (the serializer refuses more than one level 5 block, and sets the margins from the one
+      * there is, or from none: dvbridge_dv_margins()) */
+     /* (Hades: and the part of the picture drawn, where the geometry says it) */
+@@ -313,6 +322,7 @@ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+     reading->l5_none = r->l5_none;
+     reading->l1_none = r->l1_none;
+     reading->l1_made = r->l1_made;
++    memcpy(reading->l1_capped, r->l1_capped, sizeof(reading->l1_capped));
+     reading->skipped = r->skipped;
+     reading->skipped_level = r->skipped_level;
+     reading->cm40_left_out = r->cm40_left_out;
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 04bb1f1..c3e90e0 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -77,6 +77,12 @@ void dvbridge_set_display_management(struct dvbridge_context *context, unsigned
+  * of level 8); true until said otherwise. Set before the frames of a stream (a frame prepared before
+  * it was made with what held then), and kept by dvbridge_reset(). */
+ void dvbridge_set_trims(struct dvbridge_context *context, bool send);
++/* Hades: whether the frames prepared from now on carry metadata that Hades made itself (HDR10+ sent as Dolby Vision,
++ * HDR10 or HLG measured as Dolby Vision), not an RPU of the video: the maximum of their level 1 block is sent at most
++ * at the source display's (dvbridge_dv::own_metadata in dvbridge_metadata.h); false until said otherwise. Set for each
++ * frame before it is prepared; kept by dvbridge_reset(). */
++#define DVBRIDGE_OWN_METADATA 1
++void dvbridge_set_own_metadata(struct dvbridge_context *context, bool own);
+ /* Hades: whether a frame whose RPU has no content mapping v4.0 part is sent with dovi_tool's default one
+  * (dvbridge_dv::cm40_default in dvbridge_metadata.h); false until said otherwise. Set and kept as
+  * dvbridge_set_trims(). */
+@@ -242,6 +248,9 @@ struct dvbridge_reading {
+      * (ETSI GS CCM 001 V1.1.1 6.2.2); l1_made: a block of those values was sent before the level 5 block
+      * (dvbridge_dv_inferred_l1() in dvbridge_metadata.h) */
+     bool l1_none, l1_made;
++    /* Hades: the maximum of the level 1 block of Hades' own metadata ([0]) was sent at the source display's ([1]),
++     * 12-bit PQ (dvbridge_set_own_metadata()); 0 0 when nothing was lowered */
++    unsigned l1_capped[2];
+     /* Extension blocks of reserved levels, left out (a display ignores them): how many, and the
+      * level of the first one */
+     unsigned skipped, skipped_level;
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index 57303f1..4dd2a25 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -49,6 +49,10 @@ struct dvbridge_dv_reading {
+      * source display's; and a level 1 block of those values was written before the level 5 block, which 6.2.2 does
+      * not let follow no level 1 or 2 block (l1_made; dvbridge_dv_inferred_l1()) */
+     bool l1_none, l1_made;
++    /* Hades: the maximum of the level 1 block of Hades' own metadata (dvbridge_dv::own_metadata), above the source
++     * display, sent at the source display's: [0] the maximum of the metadata, [1] the one sent (12-bit PQ); 0 0 when
++     * nothing was lowered */
++    unsigned l1_capped[2];
+     /* Extension blocks of a level that CCM 001 reserves, which a display ignores: left out. */
+     unsigned skipped, skipped_level;
+     /* Hades: blocks of the content mapping v4.0 part of the metadata (levels 3, 8 to 11 and 254),
+@@ -118,6 +122,20 @@ struct dvbridge_dv {
+      * displays, defines levels 1, 2 and 5 and has the others reserved. Set for each frame from its
+      * context (dvbridge_set_display_management()). */
+     bool cm29_only;
++    /* Hades: the metadata of the frame are Hades' own, made from what the video has (HDR10+ sent as Dolby Vision,
++     * HDR10 or HLG measured as Dolby Vision: dvbridge_hdr10plus.h, dvbridge_measured.h), not an RPU of the video. The
++     * maximum of their level 1 block is the brightest of the scene, which may be above the mastering display: HDR10+
++     * MaxSCL and a measured picture are of the pixels, which the mastering display does not bound (a 1000 cd/m2 master
++     * with end credits measured at 1002 to 1010 cd/m2). Such a block says that the scene goes past the source display
++     * (source_max_PQ), which ETSI GS CCM 001 V1.1.1 6.2.2 has as the range the content is in (a missing level 1
++     * block is inferred to be that range), and the mapping of some displays fails on it: a red screen in TV-led
++     * output. Their maximum is sent at most at the source display's, and not below 2081 (the lowest maximum of a level
++     * 1 block that dovi_tool makes, ExtMetadataBlockLevel1::clamp_values_int()), with the average below it as
++     * dovi_tool has it (at most the maximum - 1). An RPU of the video goes as it is, as a licensed player sends it.
++     * The display maps only what it is sent: with Low-Latency, where Hades maps the picture, the level 1 block of the
++     * metadata keeps the brightest of the scene (the payload is not sent). Set for each frame from its context
++     * (dvbridge_set_own_metadata()). */
++    bool own_metadata;
+     /* Hades: the v4.0 part of the metadata is left out for the rest of the stream, as for a display
+      * of display management 2 or 3: a frame of it had a block of that part that cannot be carried
+      * (its bytes not kept by the decoder, or a length or a value that dvbridge_cm4_wire() does not
+@@ -873,6 +891,7 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     d->reading.l5_ignored = NULL;
+     d->reading.l5_none = false;
+     d->reading.l1_none = d->reading.l1_made = false;
++    d->reading.l1_capped[0] = d->reading.l1_capped[1] = 0;
+     d->reading.cm40_left_out = d->reading.cm40_dropped = d->reading.cm40_added = 0;
+     d->reading.l5_left_out = d->reading.l5_as_given = d->reading.level_order = d->reading.l3_added = false;
+     d->reading.l254_zeroed = 0;
+@@ -997,6 +1016,17 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             DV_REFUSE(!area, "a level 1 block after the level 5 one"); l1++; l12++; n = 3;
+             v[0] = e->l1.min_pq; v[1] = e->l1.max_pq; v[2] = e->l1.avg_pq;
+             DV_REFUSE(v[0] <= v[1], "a level 1 block whose minimum is above its maximum");
++            /* Hades: Hades' own metadata, at most the source display (dvbridge_dv::own_metadata) */
++            if (d->own_metadata) {
++                const unsigned top = c->source_max_pq < 2081 ? 2081 : c->source_max_pq;
++                if (v[1] > top && v[0] <= top) {
++                    d->reading.l1_capped[0] = v[1];
++                    d->reading.l1_capped[1] = top;
++                    v[1] = top;
++                    if (v[2] > top - 1)
++                        v[2] = top - 1;
++                }
++            }
+             /* An average outside [min, max] is an encoder inconsistency: send it clamped
+              * instead of refusing every frame of the shot. */
+             if (v[2] < v[0]) v[2] = v[0];
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 452d8da..289de1f 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -48,6 +48,7 @@ enum {
+     NOTE_TRIM_OFF = 131072,
+     NOTE_L5_NONE = 262144,
+     NOTE_L1_NONE = 524288,
++    NOTE_L1_CAPPED = 1048576,
+ };
+ 
+ /* Hades: the bridge's own passes that are timed (dvbridge_render_time_passes()), each with a few
+@@ -937,6 +938,7 @@ bool dvbridge_render_take_notes(struct dvbridge_renderer *r, struct dvbridge_ren
+     notes->l5_ignored = r->fresh & NOTE_L5_IGNORED;
+     notes->l5_none = r->fresh & NOTE_L5_NONE;
+     notes->l1_none = r->fresh & NOTE_L1_NONE;
++    notes->l1_capped = r->fresh & NOTE_L1_CAPPED;
+     notes->level_skipped = r->fresh & NOTE_LEVEL_SKIPPED;
+     notes->bl_depth = r->fresh & NOTE_BL_DEPTH;
+     notes->el_depth = r->fresh & NOTE_EL_DEPTH;
+@@ -1207,6 +1209,8 @@ static void note_reading(struct dvbridge_renderer *r)
+             fresh = note(r, NOTE_L5_NONE) || fresh;
+         if (reading.l1_none)
+             fresh = note(r, NOTE_L1_NONE) || fresh;
++        if (reading.l1_capped[0])
++            fresh = note(r, NOTE_L1_CAPPED) || fresh;
+         if (reading.skipped)
+             fresh = note(r, NOTE_LEVEL_SKIPPED) || fresh;
+         if (reading.cm40_dropped)
+@@ -4400,6 +4404,12 @@ void dvbridge_render_send_trims(struct dvbridge_renderer *r, bool send)
+         dvbridge_set_trims(r->context, send);
+ }
+ 
++void dvbridge_render_set_own_metadata(struct dvbridge_renderer *r, bool own)
++{
++    if (r)
++        dvbridge_set_own_metadata(r->context, own);
++}
++
+ void dvbridge_render_set_form(struct dvbridge_renderer *r, int l5, unsigned form)
+ {
+     if (r)
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 24797f6..2dd3a1a 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -63,6 +63,9 @@ struct dvbridge_render_notes {
+     /* Hades: frames of this stream have no level 1 block (reading: l1_none, l1_made; dvbridge_dv_inferred_l1() in
+      * dvbridge_metadata.h) */
+     bool l1_none;
++    /* Hades: the maximum of the level 1 block of Hades' own metadata of this stream went past the source display and
++     * was sent at the source display's (reading: l1_capped; dvbridge_set_own_metadata()) */
++    bool l1_capped;
+     bool level_skipped; /* extension blocks of reserved levels left out (reading) */
+     /* Hades: the content mapping v4.0 part of the metadata cannot be carried in this stream and is
+      * left out from here on (reading: cm40_why, cm40_level, cm40_length) */
+@@ -723,6 +726,9 @@ bool dvbridge_render_rows_computed(const struct dvbridge_renderer *renderer);
+ /* Hades: whether the display is sent the trims of the metadata (dvbridge_set_trims()); true by
+  * default */
+ void dvbridge_render_send_trims(struct dvbridge_renderer *renderer, bool send);
++/* Hades: the metadata of the pictures drawn from now on are Hades' own (HDR10+ sent as Dolby Vision, HDR10 or HLG
++ * measured as Dolby Vision), not an RPU of the video (dvbridge_set_own_metadata()); set with every picture */
++void dvbridge_render_set_own_metadata(struct dvbridge_renderer *renderer, bool own);
+ /* Hades: the form of the metadata sent (dvbridge_set_form(): the level 5 block, DVBRIDGE_L5_*, and DVBRIDGE_FORM_*);
+  * DVBRIDGE_L5_PLACED and 0 by default */
+ void dvbridge_render_set_form(struct dvbridge_renderer *renderer, int l5, unsigned form);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 8c5e71d..e1caac4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -802,6 +802,8 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+   // Hades: HDR10+ sent as Dolby Vision: this picture's own HDR10+ metadata, which map it in Low-Latency by their
+   // tone curve (none for any other picture: as before)
+   dvbridge_render_set_hdr10plus(m_renderer, &base.hdr10plus);
++  // Hades: and whether its Dolby Vision metadata are Hades' own (their level 1 maximum at most the source display's)
++  dvbridge_render_set_own_metadata(m_renderer, base.ownMetadata);
+   // Hades: a gap of more than 1.5 frames between presented frames refreshes the scene (a frame that
+   // was not shown may have started one)
+   dvbridge_render_set_frame_period(m_renderer, base.duration);
+@@ -1233,6 +1235,15 @@ void CDVBridgeGLES::LogNotes()
+         r.l1_made ? ", and a level 1 block of those values goes before the level 5 block, which "
+                     "may not come first"
+                   : "");
++  // Hades: dvbridge_set_own_metadata() (Low-Latency sends no metadata: there the bridge maps by the scene's own)
++  if (notes.l1_capped && !m_lowLatencyOn)
++    CLog::Log(
++        LOGINFO,
++        "DVBridge: the brightest of a scene of this video (level 1 maximum {}, 12-bit PQ, in the "
++        "Dolby Vision metadata that Hades makes from its HDR10+ or measures) is above its "
++        "mastering display ({}): the display is sent the mastering display's, as the mapping of "
++        "some displays fails on a level 1 maximum above the source display",
++        r.l1_capped[0], r.l1_capped[1]);
+   if (notes.level_skipped)
+     CLog::Log(LOGINFO,
+               "DVBridge: extension blocks of a level that CCM 001 reserves are left out of the "
+@@ -1480,6 +1491,7 @@ bool CDVBridgeGLES::VerifyDraw(const Layer& base,
+   // (Hades: the HDR10+ metadata of the picture checked, which its reference takes from the renderer: the picture
+   // that is drawn next, or the one kept on the screen)
+   dvbridge_render_set_hdr10plus(m_renderer, &base.hdr10plus);
++  dvbridge_render_set_own_metadata(m_renderer, base.ownMetadata);
+   dvbridge_gl_frame bl{}, el{};
+   if (!dvbridge_gl_frame_import(&bl, m_gl->gpu, base.layout, base.width, base.height, base.planes,
+                                 base.chroma))
+@@ -1550,6 +1562,7 @@ void CDVBridgeGLES::Warm(const Layer& base,
+   // frames are; and, in Low-Latency, a picture of HDR10+ sent as Dolby Vision by its tone curve)
+   dvbridge_render_set_base_transfer(m_renderer, base.baseTransfer);
+   dvbridge_render_set_hdr10plus(m_renderer, &base.hdr10plus);
++  dvbridge_render_set_own_metadata(m_renderer, base.ownMetadata);
+   dvbridge_gl_frame bl{}, el{};
+   if (!dvbridge_gl_frame_import(&bl, m_gl->gpu, base.layout, base.width, base.height, base.planes,
+                                 base.chroma))
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 6c4cac9..0d3a0e6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -62,6 +62,10 @@ public:
+     //! picture is mapped by their tone curve, where they carry one that can be used
+     //! (dvbridge_render_set_hdr10plus(), set with every picture drawn); none (present false) for any other picture
+     dvbridge_plain_hdr10plus hdr10plus{};
++    //! Hades: the Dolby Vision metadata of the picture are Hades' own, made from its HDR10+ or measured
++    //! (VideoPicture::doviFromHdr10Plus, doviMeasured), not an RPU of the video: the maximum of their level 1
++    //! block is sent at most at the source display's (dvbridge_render_set_own_metadata(), set with every picture)
++    bool ownMetadata = false;
+     //! Hades: a picture of a 3D video whose two views lie in it side by side (1) or one above the other (2)
+     //! (KODI::UTILS::STEREO3D::Packing), which the window system draws a view at a time; 0 any other
+     int stereo = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 778a62b..55b9f8c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -552,6 +552,8 @@ bool CRendererVAAPIGLES::RenderDVBridge(int idx)
+     return DVFrameRejected("hlg-8-bit-widening");
+   // Hades: the picture's own HDR10+ metadata, where its Dolby Vision is made from them (Low-Latency)
+   DVHdr10Plus(idx, layer.hdr10plus);
++  // Hades: Dolby Vision metadata that Hades made (from HDR10+, or measured), not an RPU of the video
++  layer.ownMetadata = buffer.doviFromHdr10Plus || buffer.doviMeasured;
+   dvbridge_geometry geometry{};
+   if (!DVGeometry(geometry))
+     return DVFrameRejected("geometry");
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 5008b01..5612648 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1191,6 +1191,8 @@ bool CLinuxRendererGLES::RenderDVBridge(int idx)
+   layer.duration = buffer.doviDuration;
+   // Hades: the picture's own HDR10+ metadata, where its Dolby Vision is made from them (Low-Latency)
+   DVHdr10Plus(idx, layer.hdr10plus);
++  // Hades: Dolby Vision metadata that Hades made (from HDR10+, or measured), not an RPU of the video
++  layer.ownMetadata = buffer.doviFromHdr10Plus || buffer.doviMeasured;
+   dvbridge_geometry geometry{};
+   if (!DVGeometry(geometry))
+     return DVCpuRejected("geometry");
+-- 
+2.53.0
+

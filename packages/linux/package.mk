@@ -37,11 +37,11 @@ case "${LINUX}" in
     PKG_PATCH_DIRS="default rockchip"
     ;;
   *)
-    # Hades: Linux 7.4-rc4, the commit of Linus Torvalds' signed tag v7.4-rc4. kernel.org has no tarball of a
+    # Hades: Linux 7.4-rc5, the commit of Linus Torvalds' signed tag v7.4-rc5. kernel.org has no tarball of a
     # release candidate and the snapshots of git.kernel.org came back empty; this archive of the GitHub mirror is,
     # entry by entry, the tree of that signed tag (checked when it was taken).
-    PKG_VERSION="b6a9fa34ce4187cb69d3c588a4bbffc31ce5db8f" # 7.4-rc4
-    PKG_SHA256="3c9a5ee789133c1581fbc3db6b02a9b4db0ea210e34fe5efe76e309955071f30"
+    PKG_VERSION="fe6ff8d5d675c01793b9f051d16055dd4aa75244" # 7.4-rc5
+    PKG_SHA256="b852bcc50bea766a956d4eedf081da05a76596b61f8ba473d189e9daf859d6df"
     PKG_URL="https://github.com/torvalds/linux/archive/${PKG_VERSION}.tar.gz"
     PKG_SOURCE_NAME="linux-${LINUX}-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="default"

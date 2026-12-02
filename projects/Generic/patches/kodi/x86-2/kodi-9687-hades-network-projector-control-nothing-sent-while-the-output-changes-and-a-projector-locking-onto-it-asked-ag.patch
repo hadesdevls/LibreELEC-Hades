@@ -1,0 +1,433 @@
+From e2f2e87f55ff1086c48a3a9be192e692efa3df4d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:00:33 +0000
+Subject: [PATCH] [Hades][Network] Projector control: nothing sent while the
+ output changes, and a projector locking onto it asked again quietly
+
+A JVC user saw "did not answer in time" now and then, and asked whether the command went out during
+the switch of the refresh rate. It could:
+- the picture mode of a kind of signal went out once the kind had lasted 3 s, counted from the change
+  of the kind alone. The kind of the menus and of SDR video follows the player (IsPlayingVideo(),
+  true once the video stream is opened), and the refresh rate of a video is set only once its first
+  picture is decoded (CRenderManager::UpdateResolution()), or switched back as it ends: the mode
+  could go out while the output changed under the projector. HDR kinds come with the first picture,
+  after the switch, but a projector takes many seconds to lock onto a new signal (a JVC behind an AV
+  receiver was seen to take 10 to 13 s);
+- a talk that failed while the projector locked onto the signal (no answer, busy, no connection) was
+  counted as a failure and said at once while a video played, and a command it did not answer in time
+  was never sent again;
+- two talks could follow each other within 250 ms: the least time between two commands (1 s) held
+  only within one talk.
+
+Now the window system gives the mode of the output (size, refresh rate) with the signal, and a kind is
+taken once the output has lasted 3 s, its kind and its mode. For 20 s after the output changed, a
+talk that fails so is asked again 2 s later with no notice and no failure counted, and a command not
+answered then is sent again (ProjectorPolicy.h: QuietRetry(), CommandRefused()); a password, an
+address or another protocol is said at once, and any failure after those 20 s as before. A talk
+begins at least 1 s after the last one ended (TalkGapSeconds()). kodi.log says each quiet try and why.
+---
+ xbmc/network/ProjectorControl.cpp             | 52 ++++++++-----
+ xbmc/network/ProjectorControl.h               | 26 ++++++-
+ xbmc/network/ProjectorFeed.cpp                | 10 ++-
+ xbmc/network/ProjectorFeed.h                  | 11 ++-
+ xbmc/network/ProjectorPolicy.h                | 75 ++++++++++++++++++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  5 +-
+ 6 files changed, 151 insertions(+), 28 deletions(-)
+
+diff --git a/xbmc/network/ProjectorControl.cpp b/xbmc/network/ProjectorControl.cpp
+index 7ac02b0..4758973 100644
+--- a/xbmc/network/ProjectorControl.cpp
++++ b/xbmc/network/ProjectorControl.cpp
+@@ -379,7 +379,8 @@ void CProjectorControl::Tick()
+                              config.modes[static_cast<int>(Signal::MENUS)] != AS_SDR_VIDEO,
+                              config.modes[static_cast<int>(Signal::SDR_BT2020)] != AS_SDR_VIDEO,
+                              config.modes[static_cast<int>(Signal::SDR_P3)] != AS_SDR_VIDEO);
+-  const Signal taken = m_signal.Update(now, kind);
++  // (Hades: and the mode of the output: a change of it starts the wait again)
++  const Signal taken = m_signal.Update(now, kind, fed.mode);
+   if (taken != Signal::NONE)
+   {
+     m_modeSignal = taken;
+@@ -396,7 +397,8 @@ void CProjectorControl::Tick()
+                              lens.anamorphic != m_sentAnamorphic && (!lensWaits || lensDue);
+   const bool modeDue = m_modeSignal != Signal::NONE && m_modeCode >= 0 &&
+                        !(m_modeSignal == m_sentSignal && m_modeCode == m_sentCode);
+-  if ((lensDue || anamorphicDue || modeDue) && !m_blocked && now >= m_retryAt)
++  // (Hades: and not before the least time after the last talk, TalkGapSeconds())
++  if ((lensDue || anamorphicDue || modeDue) && !m_blocked && now >= m_retryAt && now >= m_talkAfter)
+     Send(config, playing, lensDue ? lens.memory : 0,
+          anamorphicDue ? lens.anamorphic : NO_ANAMORPHIC, modeDue ? m_modeSignal : Signal::NONE,
+          modeDue ? m_modeCode : -1);
+@@ -447,6 +449,8 @@ void CProjectorControl::FollowOsd(const Config& config, bool playing, bool scope
+ std::string CProjectorControl::RunTest(const Config& config)
+ {
+   CLog::Log(LOGINFO, "Projector: test of the connection");
++  // (Hades: a talk too: the next one not before TalkGapSeconds() after it)
++  const TalkEnd end(*this);
+   // (stopped where the user cancels it, or the settings no longer wait for it)
+   auto session = MakeSession(config, &m_testStop);
+   Result result = session->Open();
+@@ -504,11 +508,16 @@ std::string CProjectorControl::RunTest(const Config& config)
+ void CProjectorControl::Send(
+     const Config& config, bool playing, int memory, int anamorphic, Signal signal, int mode)
+ {
++  // Hades: the next talk not before TalkGapSeconds() after this one has ended (its session closed)
++  const TalkEnd end(*this);
++  // Hades: begun while the output settles (CSignalFollow::Settling()): what fails is asked again soon
++  // and quietly (QuietRetry(), CommandRefused())
++  const bool settling = m_signal.Settling(Now());
+   auto session = MakeSession(config);
+   Result result = session->Open();
+   if (!result.Ok())
+   {
+-    Failed(config, result, playing, "connecting");
++    Failed(config, result, playing, "connecting", settling);
+     return;
+   }
+   m_hashed = session->UsedHashedPassword();
+@@ -517,7 +526,7 @@ void CProjectorControl::Send(
+   if (!result.Ok())
+   {
+     session->Close();
+-    Failed(config, result, playing, "reading its power");
++    Failed(config, result, playing, "reading its power", settling);
+     return;
+   }
+   if (power != Power::ON)
+@@ -537,12 +546,9 @@ void CProjectorControl::Send(
+   }
+   m_off = false;
+   // a command that the projector refuses, or that it took without saying so in time, is not sent
+-  // again (it may have been done: a lens that moved); one whose connection was lost is
+-  const auto refused = [](const Result& r)
+-  {
+-    return r.failure == Failure::REJECTED || r.failure == Failure::NOT_AVAILABLE ||
+-           r.failure == Failure::PROTOCOL || r.failure == Failure::NO_ANSWER;
+-  };
++  // again (it may have been done: a lens that moved); one whose connection was lost is (Hades: and
++  // one that it did not answer while the output settled, CommandRefused())
++  const auto refused = [settling](const Result& r) { return CommandRefused(r.failure, settling); };
+   bool clean = true;
+   if (signal != Signal::NONE)
+   {
+@@ -561,7 +567,7 @@ void CProjectorControl::Send(
+       if (!refused(result))
+       {
+         session->Close();
+-        Failed(config, result, playing, "selecting the picture mode");
++        Failed(config, result, playing, "selecting the picture mode", settling);
+         return;
+       }
+       clean = false;
+@@ -587,7 +593,7 @@ void CProjectorControl::Send(
+       if (!refused(result))
+       {
+         session->Close();
+-        Failed(config, result, playing, "selecting the lens memory");
++        Failed(config, result, playing, "selecting the lens memory", settling);
+         return;
+       }
+       clean = false;
+@@ -609,7 +615,7 @@ void CProjectorControl::Send(
+       if (!refused(result))
+       {
+         session->Close();
+-        Failed(config, result, playing, "selecting the anamorphic mode");
++        Failed(config, result, playing, "selecting the anamorphic mode", settling);
+         return;
+       }
+       clean = false;
+@@ -628,14 +634,26 @@ void CProjectorControl::Send(
+   }
+ }
+ 
+-void CProjectorControl::Failed(const Config& config,
+-                               const Result& result,
+-                               bool playing,
+-                               const char* doing)
++void CProjectorControl::Failed(
++    const Config& config, const Result& result, bool playing, const char* doing, bool settling)
+ {
+   if (result.failure == Failure::STOPPED)
+     return;
+   m_problem = result.failure;
++  // Hades: the output changed a moment ago, and the projector may still be locking onto it: asked
++  // again soon, with no notice and no failure counted (QuietRetry()); said as before once the output
++  // has settled
++  if (QuietRetry(result.failure, settling))
++  {
++    m_retryAt = Now() + SETTLE_RETRY_SECONDS;
++    CLog::Log(
++        LOGINFO,
++        "Projector: {}: {}{}{}; the output changed {:.0f} s ago and the projector may still be "
++        "locking onto it: asked again in {:.0f} s",
++        doing, FailureName(result.failure), result.detail.empty() ? "" : ": ", result.detail,
++        m_signal.SinceChange(Now()), SETTLE_RETRY_SECONDS);
++    return;
++  }
+   const std::string name = BrandName(config.brand);
+   std::string notice;
+   switch (result.failure)
+diff --git a/xbmc/network/ProjectorControl.h b/xbmc/network/ProjectorControl.h
+index 62eebbf..940a85b 100644
+--- a/xbmc/network/ProjectorControl.h
++++ b/xbmc/network/ProjectorControl.h
+@@ -41,7 +41,11 @@
+  * the projector has timeouts on every step; one command at a time; after a lens memory, no other one
+  * for LENS_QUIET_SECONDS (a lens takes many seconds to move, and a JVC answers only once it has). A
+  * projector that does not answer, or is off, is asked again after 5 s, then twice as long each time
+- * up to 5 minutes, and the user is told once (only while a video plays), not at every try. A command
++ * up to 5 minutes, and the user is told once (only while a video plays), not at every try. Hades:
++ * nothing is sent until the output has lasted SIGNAL_SECONDS (its kind and its mode, as a refresh
++ * rate set for a video), no talk begins sooner than a second after the last one ended, and for
++ * SETTLE_SECONDS after the output changed a projector that is busy or slow (locking onto the new
++ * signal) is asked again every 2 s without a notice (ProjectorPolicy.h, QuietRetry()). A command
+  * that the projector refuses is not repeated: it is said once, and in kodi.log with its answer.
+  * kodi.log has every byte sent and received (the password aside), and the player information a row
+  * while it is on.
+@@ -134,8 +138,23 @@ private:
+       const Config& config, bool playing, int memory, int anamorphic, Signal signal, int mode);
+   //! a talk with the projector, stopped by stop (the thread's stop where none is given)
+   std::unique_ptr<CSession> MakeSession(const Config& config, const std::atomic<bool>* stop = nullptr);
+-  //! a failure of a talk: its retry, its notice (once), its line in the player information
+-  void Failed(const Config& config, const Result& result, bool playing, const char* doing);
++  //! a failure of a talk: its retry, its notice (once), its line in the player information; Hades:
++  //! settling, the talk began while the output settled (QuietRetry())
++  void Failed(const Config& config,
++              const Result& result,
++              bool playing,
++              const char* doing,
++              bool settling = false);
++  //! Hades: at the end of a talk (its session closed before): the next one not before
++  //! TalkGapSeconds()
++  struct TalkEnd
++  {
++    explicit TalkEnd(CProjectorControl& control) : m_control(control) {}
++    ~TalkEnd() { m_control.m_talkAfter = m_control.Now() + TalkGapSeconds(); }
++    TalkEnd(const TalkEnd&) = delete;
++    TalkEnd& operator=(const TalkEnd&) = delete;
++    CProjectorControl& m_control;
++  };
+   void Notify(const std::string& text);
+   void Publish();
+   //! Hades: the band that the player controls and the subtitles are kept in (SafeBand()): to the
+@@ -161,6 +180,7 @@ private:
+   int m_sentCode = -1;
+   int m_failures = 0;
+   double m_retryAt = 0.0;
++  double m_talkAfter = 0.0; //!< (Hades) TalkEnd
+   bool m_blocked = false; //!< the password: nothing more until the settings change
+   bool m_addressSaid = false;
+   bool m_noticeGiven = false;
+diff --git a/xbmc/network/ProjectorFeed.cpp b/xbmc/network/ProjectorFeed.cpp
+index c353a1f..e9330b8 100644
+--- a/xbmc/network/ProjectorFeed.cpp
++++ b/xbmc/network/ProjectorFeed.cpp
+@@ -37,6 +37,7 @@ struct
+   Clock::time_point pictureAt{};
+   bool pictureSeen = false;
+   Signal signal = Signal::NONE;
++  std::string mode; // (Hades) of the output
+   Clock::time_point signalAt{};
+   bool signalSeen = false;
+   int gamut = 0;
+@@ -113,11 +114,17 @@ void FeedPicture(double frameRatio, int height, int barRows, const char* barHow,
+   g_fed.pictureSeen = true;
+ }
+ 
+-void FeedSignal(const std::string& source, const std::string& output, bool stereo)
++void FeedSignal(const std::string& source,
++                const std::string& output,
++                bool stereo,
++                const std::string& mode)
+ {
+   const Signal signal = SignalOf(source, output, stereo);
+   std::lock_guard lock(g_lock);
+   g_fed.signal = signal;
++  // (copied only when it changes, as the texts of FeedPicture())
++  if (g_fed.mode != mode)
++    g_fed.mode = mode;
+   g_fed.signalAt = Clock::now();
+   g_fed.signalSeen = true;
+ }
+@@ -140,6 +147,7 @@ Fed Read()
+   fed.how = g_fed.how;
+   fed.howKind = g_fed.howKind;
+   fed.signal = g_fed.signal;
++  fed.mode = g_fed.mode;
+   fed.gamut = g_fed.gamut;
+   if (g_fed.gamutSeen)
+     fed.gamutAge = std::chrono::duration<double>(now - g_fed.gamutAt).count();
+diff --git a/xbmc/network/ProjectorFeed.h b/xbmc/network/ProjectorFeed.h
+index bc44c50..24cb713 100644
+--- a/xbmc/network/ProjectorFeed.h
++++ b/xbmc/network/ProjectorFeed.h
+@@ -37,8 +37,13 @@ void FeedNewVideo();
+  */
+ void FeedPicture(double frameRatio, int height, int barRows, const char* barHow, bool measured);
+ 
+-//! The signal (the window system, twice a second): hades.src.hdrtype, hades.out.hdrtype, 3D output
+-void FeedSignal(const std::string& source, const std::string& output, bool stereo);
++//! The signal (the window system, twice a second): hades.src.hdrtype, hades.out.hdrtype, 3D output;
++//! Hades: and the mode of the output (its size, refresh rate and layout, as the window system says
++//! them: any text that changes when the mode does)
++void FeedSignal(const std::string& source,
++                const std::string& output,
++                bool stereo,
++                const std::string& mode = std::string());
+ 
+ //! Hades: the control wants the gamut of the SDR picture (while it is on): set by the control, read
+ //! by the render thread
+@@ -68,6 +73,8 @@ struct Fed
+   std::string how;
+   HowKind howKind = HowKind::FRAME;
+   Signal signal = Signal::NONE;
++  //! Hades: the mode of the output (FeedSignal())
++  std::string mode;
+   //! Hades: the gamut of the SDR picture (FeedGamut())
+   int gamut = 0;
+   //! seconds since the picture, the signal and the gamut were last told (a large value: never)
+diff --git a/xbmc/network/ProjectorPolicy.h b/xbmc/network/ProjectorPolicy.h
+index d609e05..4983c0a 100644
+--- a/xbmc/network/ProjectorPolicy.h
++++ b/xbmc/network/ProjectorPolicy.h
+@@ -44,7 +44,10 @@
+  * mapped to SDR in it); SDR otherwise, as before. A kind is taken once it has lasted SIGNAL_SECONDS
+  * (the projector locks onto the new signal first, and its own choice of mode for it comes before
+  * Hades' one), and each kind once: a mode the user then chooses on the projector stays until the
+- * signal changes (a video paused with its controls shown is still the video).
++ * signal changes (a video paused with its controls shown is still the video). Hades: the wait counts
++ * from the last change of the output itself too (its mode: the refresh rate of a video is set after
++ * the video has begun), and for SETTLE_SECONDS after a change a projector that does not answer is
++ * asked again quietly (QuietRetry()).
+  *
+  * The player controls inside the picture of a film wider than the screen (SafeBand()): where the
+  * projector shows a scope picture (the lens memory or the anamorphic mode of a wide class taken),
+@@ -53,6 +56,8 @@
+  * a band of the shape of the picture (2.40:1 at least, the narrowest band of a scope screen).
+  */
+ 
++#include "ProjectorLink.h"
++
+ #include <string>
+ 
+ namespace PROJECTOR
+@@ -322,17 +327,35 @@ inline Signal KindOf(
+   return Signal::SDR;
+ }
+ 
++/*!
++ * \brief Hades: how long the output is taken to be settling after it changed (its kind of signal, or
++ *        its mode: size, refresh rate, 3D). A projector locks onto a new signal for many seconds (a
++ *        JVC D-ILA behind an AV receiver was seen to take 10 to 13 s), and may answer late, or not at
++ *        all, while it does: a talk that fails then is tried again every SETTLE_RETRY_SECONDS without
++ *        a notice (QuietRetry()), and a command it did not answer is sent again (CommandRefused()).
++ *        A failure that lasts beyond it is said as before.
++ */
++constexpr double SETTLE_SECONDS = 20.0;
++constexpr double SETTLE_RETRY_SECONDS = 2.0;
++
+ class CSignalFollow
+ {
+ public:
+-  //! the kind whose mode is to be sent now (once for each change), NONE otherwise
+-  Signal Update(double now, Signal signal)
++  /*!
++   * \brief the kind whose mode is to be sent now (once for each change), NONE otherwise. Hades: taken
++   *        once the output has lasted SIGNAL_SECONDS, its kind and its mode (output: its size,
++   *        refresh rate and layout as the window system says them): a mode change of the output,
++   *        such as the refresh rate set for a video, starts the wait again, so that nothing is sent
++   *        to a projector while the output changes under it
++   */
++  Signal Update(double now, Signal signal, const std::string& output = std::string())
+   {
+     if (signal == Signal::NONE)
+       return Signal::NONE;
+-    if (signal != m_seen)
++    if (signal != m_seen || output != m_output)
+     {
+       m_seen = signal;
++      m_output = output;
+       m_since = now;
+     }
+     if (m_seen != m_taken && now - m_since >= SIGNAL_SECONDS)
+@@ -343,10 +366,18 @@ public:
+     return Signal::NONE;
+   }
+   Signal Taken() const { return m_taken; }
++  //! Hades: the output changed less than SETTLE_SECONDS ago (its kind or its mode)
++  bool Settling(double now) const
++  {
++    return m_seen != Signal::NONE && now - m_since < SETTLE_SECONDS;
++  }
++  //! Hades: seconds since the output last changed (a large value: never seen)
++  double SinceChange(double now) const { return m_seen != Signal::NONE ? now - m_since : 1e9; }
+   void Reset() { *this = CSignalFollow(); }
+ 
+ private:
+   Signal m_seen = Signal::NONE;
++  std::string m_output; //!< (Hades) its mode
+   Signal m_taken = Signal::NONE;
+   double m_since = 0.0;
+ };
+@@ -442,4 +473,40 @@ inline double RetryAfter(int failures)
+   return wait > 300.0 ? 300.0 : wait;
+ }
+ 
++/*!
++ * \brief Hades: a talk that failed so, begun while the output was settling (CSignalFollow::Settling()),
++ *        is tried again SETTLE_RETRY_SECONDS later, without a notice and without counting as a
++ *        failure (RetryAfter()): a projector locking onto the new signal is busy (JVC: "PJ_NG", which
++ *        its specification says is also "busy with other processing", to be met by connecting again),
++ *        slow to answer, or refuses the connection for a while. A password or an address that is
++ *        wrong is not met so, nor an answer that is not of its protocol.
++ */
++inline bool QuietRetry(Failure failure, bool settling)
++{
++  return settling && (failure == Failure::NO_ANSWER || failure == Failure::BUSY ||
++                      failure == Failure::UNREACHABLE);
++}
++
++/*!
++ * \brief A command that the projector refused, or did not answer, is not sent again (it may have been
++ *        done: a lens that moved; a model ignores a value that it has not). Hades: one that it did
++ *        not answer while the output was settling is (QuietRetry()): a projector locking onto the
++ *        new signal may not have taken it.
++ */
++inline bool CommandRefused(Failure failure, bool settling)
++{
++  return failure == Failure::REJECTED || failure == Failure::NOT_AVAILABLE ||
++         failure == Failure::PROTOCOL || (failure == Failure::NO_ANSWER && !settling);
++}
++
++/*!
++ * \brief Hades: the least time between the end of a talk with the projector and the next one, in
++ *        seconds: the least time between two commands of one talk (Timeouts::gapMs), as a projector
++ *        takes the next command only after the last one, also on another connection
++ */
++inline double TalkGapSeconds()
++{
++  return Timeouts{}.gapMs / 1000.0;
++}
++
+ } // namespace PROJECTOR
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 08b329a..97c7adf 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -11227,8 +11227,11 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+     std::string output = info["hades.out.hdrtype"];
+     if (output.empty() && ReadOutputEotf() == CHDROutputRead::Eotf::NO_PROPERTY)
+       output = "sdr";
++    // (Hades: and the mode of the output, whose change also starts the projector's wait: the refresh
++    // rate of a video is set once its first picture is decoded, after the video has begun)
+     PROJECTOR::FeedSignal(info["hades.src.hdrtype"], output,
+-                          stereo != RenderStereoMode::OFF && stereo != RenderStereoMode::MONO);
++                          stereo != RenderStereoMode::OFF && stereo != RenderStereoMode::MONO,
++                          StringUtils::Format("{}x{}@{:.3f}", m_nWidth, m_nHeight, m_fRefreshRate));
+   }
+   AnnouncePlaybackMode(info);
+ }
+-- 
+2.53.0
+

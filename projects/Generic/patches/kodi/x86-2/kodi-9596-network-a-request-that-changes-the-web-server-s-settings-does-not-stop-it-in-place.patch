@@ -1,0 +1,390 @@
+From 14a960a1173851eb904ebf635bcd17b5ec18a1eb Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:25:31 +0000
+Subject: [PATCH] [network] A request that changes the web server's settings
+ does not stop it in place
+
+JSON-RPC Settings.SetSettingValue over HTTP changes the setting on the thread
+of the request, a connection thread of libmicrohttpd. For a setting of the web
+server itself (on or off, port, SSL, authentication, user name, password),
+CNetworkServices::OnSettingChanging() then stops the server on that thread:
+MHD_stop_daemon() joins the daemon's thread, which shuts every connection down
+and joins every connection thread, this one too. Both wait for good: the
+client gets no answer, the server no longer listens, and the request holds the
+setting's writer lock.
+
+On such a thread the change is now checked as before, and the server is
+stopped, and started again with the new settings if it stays on, on the
+application thread once the request has been answered
+(MHD_OPTION_NOTIFY_COMPLETED, which libmicrohttpd calls on the connection's
+thread). A change that is refused and put back finds the server running with
+the settings it has, and leaves it. A server that cannot start with the new
+settings is reported as at Kodi's start. CWebServer::Stop() refuses to run on
+a thread that answers one of its requests.
+---
+ xbmc/network/NetworkServices.cpp | 98 +++++++++++++++++++++++++++-----
+ xbmc/network/NetworkServices.h   | 21 +++++++
+ xbmc/network/WebServer.cpp       | 97 ++++++++++++++++++++++++++++++-
+ xbmc/network/WebServer.h         | 20 +++++++
+ 4 files changed, 219 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/network/NetworkServices.cpp b/xbmc/network/NetworkServices.cpp
+index bb4f87c..f054b9a 100644
+--- a/xbmc/network/NetworkServices.cpp
++++ b/xbmc/network/NetworkServices.cpp
+@@ -199,28 +199,31 @@ bool CNetworkServices::OnSettingChanging(const std::shared_ptr<const CSetting>&
+       settingId == CSettings::SETTING_SERVICES_WEBSERVERUSERNAME ||
+       settingId == CSettings::SETTING_SERVICES_WEBSERVERPASSWORD)
+   {
++    // Hades: a request of the web server that changes its settings (JSON-RPC
++    // Settings.SetSettingValue over HTTP) runs on a thread of the server, where it cannot be
++    // stopped: MHD_stop_daemon() would wait for that thread, through the daemon's own thread, and
++    // the server, the request and the setting would stay stuck for good. The change is checked
++    // here as below; the server is stopped and started again on the application thread once the
++    // request has been answered.
++    if (m_webserver.IsAnsweringRequest())
++    {
++      if (m_settings->GetBool(CSettings::SETTING_SERVICES_WEBSERVER) &&
++          !WebserverSettingsValid(settingId))
++        return false;
++
++      m_webserver.AfterThisRequest(
++          [] { CServiceBroker::GetNetwork().GetServices().ApplyWebserverSettings(); });
++      return true;
++    }
++
+     if (IsWebserverRunning() && !StopWebserver())
+       return false;
+ 
+     if (m_settings->GetBool(CSettings::SETTING_SERVICES_WEBSERVER))
+     {
+       // Prevent changing to an invalid configuration
+-      if ((settingId == CSettings::SETTING_SERVICES_WEBSERVER ||
+-           settingId == CSettings::SETTING_SERVICES_WEBSERVERAUTHENTICATION ||
+-           settingId == CSettings::SETTING_SERVICES_WEBSERVERPASSWORD) &&
+-          m_settings->GetBool(CSettings::SETTING_SERVICES_WEBSERVERAUTHENTICATION) &&
+-          m_settings->GetString(CSettings::SETTING_SERVICES_WEBSERVERPASSWORD).empty())
+-      {
+-        if (settingId == CSettings::SETTING_SERVICES_WEBSERVERAUTHENTICATION)
+-        {
+-          HELPERS::ShowOKDialogText(CVariant{257}, CVariant{36636});
+-        }
+-        else
+-        {
+-          HELPERS::ShowOKDialogText(CVariant{257}, CVariant{36635});
+-        }
++      if (!WebserverSettingsValid(settingId))
+         return false;
+-      }
+ 
+       // Ask for confirmation when enabling the web server
+       if (settingId == CSettings::SETTING_SERVICES_WEBSERVER &&
+@@ -700,6 +703,7 @@ bool CNetworkServices::StartWebserver()
+ 
+   if (!m_webserver.Start(webPort, username, password))
+     return false;
++  m_webserverConfig = WebserverConfigOfSettings();
+ 
+ #ifdef HAS_ZEROCONF
+   std::vector<std::pair<std::string, std::string> > txt;
+@@ -754,6 +758,70 @@ bool CNetworkServices::StopWebserver()
+   return false;
+ }
+ 
++bool CNetworkServices::WebserverSettingsValid(const std::string& settingId)
++{
++  // Prevent changing to an invalid configuration
++  if ((settingId == CSettings::SETTING_SERVICES_WEBSERVER ||
++       settingId == CSettings::SETTING_SERVICES_WEBSERVERAUTHENTICATION ||
++       settingId == CSettings::SETTING_SERVICES_WEBSERVERPASSWORD) &&
++      m_settings->GetBool(CSettings::SETTING_SERVICES_WEBSERVERAUTHENTICATION) &&
++      m_settings->GetString(CSettings::SETTING_SERVICES_WEBSERVERPASSWORD).empty())
++  {
++    if (settingId == CSettings::SETTING_SERVICES_WEBSERVERAUTHENTICATION)
++    {
++      HELPERS::ShowOKDialogText(CVariant{257}, CVariant{36636});
++    }
++    else
++    {
++      HELPERS::ShowOKDialogText(CVariant{257}, CVariant{36635});
++    }
++    return false;
++  }
++  return true;
++}
++
++CNetworkServices::WebserverConfig CNetworkServices::WebserverConfigOfSettings() const
++{
++  WebserverConfig config;
++  config.port = m_settings->GetInt(CSettings::SETTING_SERVICES_WEBSERVERPORT);
++  config.ssl = m_settings->GetBool(CSettings::SETTING_SERVICES_WEBSERVERSSL);
++  if (m_settings->GetBool(CSettings::SETTING_SERVICES_WEBSERVERAUTHENTICATION))
++  {
++    config.username = m_settings->GetString(CSettings::SETTING_SERVICES_WEBSERVERUSERNAME);
++    config.password = m_settings->GetString(CSettings::SETTING_SERVICES_WEBSERVERPASSWORD);
++  }
++  return config;
++}
++
++void CNetworkServices::ApplyWebserverSettings()
++{
++#ifdef HAS_WEB_SERVER
++  // on the application thread, once the request that changed the settings has been answered
++  const bool enabled = m_settings->GetBool(CSettings::SETTING_SERVICES_WEBSERVER);
++  if (IsWebserverRunning())
++  {
++    // nothing to do for a change that was refused and put back, or already applied
++    if (enabled && WebserverConfigOfSettings() == m_webserverConfig)
++      return;
++    if (!StopWebserver())
++      return;
++  }
++
++  if (!enabled)
++    return;
++
++  if (!StartWebserver())
++  {
++    // as when the web server cannot start with Kodi (Start()): said, the setting left as it is
++    CLog::Log(LOGERROR, "Webserver: cannot start with its new settings");
++    CGUIDialogKaiToast::QueueNotification(
++        CGUIDialogKaiToast::Warning,
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(33101),
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(33100));
++  }
++#endif // HAS_WEB_SERVER
++}
++
+ bool CNetworkServices::StartAirPlayServer()
+ {
+   if (!m_settings->GetBool(CSettings::SETTING_SERVICES_AIRPLAYVIDEOSUPPORT))
+diff --git a/xbmc/network/NetworkServices.h b/xbmc/network/NetworkServices.h
+index ac51af8..eaded9f 100644
+--- a/xbmc/network/NetworkServices.h
++++ b/xbmc/network/NetworkServices.h
+@@ -59,6 +59,12 @@ public:
+   bool StartWebserver();
+   bool IsWebserverRunning();
+   bool StopWebserver();
++  /*!
++   \brief Hades: stops the web server if it runs and starts it again with its settings, unless it
++          already runs with them. For a change of its settings made by a request of the server
++          itself, run on the application thread once that request has been answered.
++   */
++  void ApplyWebserverSettings();
+ 
+   bool StartAirPlayServer();
+   bool IsAirPlayServerRunning();
+@@ -109,6 +115,21 @@ private:
+ 
+   bool ValidatePort(int port);
+ 
++  //! Hades: the check of a change of the web server's settings (OnSettingChanging())
++  bool WebserverSettingsValid(const std::string& settingId);
++
++  //! Hades: what the web server is started with (StartWebserver())
++  struct WebserverConfig
++  {
++    int port = 0;
++    bool ssl = false;
++    std::string username;
++    std::string password;
++    bool operator==(const WebserverConfig&) const = default;
++  };
++  WebserverConfig WebserverConfigOfSettings() const;
++  WebserverConfig m_webserverConfig;
++
+   // Construction parameters
+   std::shared_ptr<CSettings> m_settings;
+ 
+diff --git a/xbmc/network/WebServer.cpp b/xbmc/network/WebServer.cpp
+index 2505f66..ccab51c 100644
+--- a/xbmc/network/WebServer.cpp
++++ b/xbmc/network/WebServer.cpp
+@@ -61,6 +61,58 @@ typedef struct
+   uint64_t writePosition;
+ } HttpFileDownloadContext;
+ 
++namespace
++{
++//! Hades: the server whose request this thread answers (AnswerToConnection()), and what is to run
++//! once that request has been answered (CWebServer::AfterThisRequest(), RequestCompleted()). With
++//! MHD_USE_THREAD_PER_CONNECTION, a connection's handler and its completion run on its own thread.
++struct AnsweringThread
++{
++  const CWebServer* server = nullptr;
++  std::vector<std::function<void()>> afterRequest;
++};
++thread_local AnsweringThread answeringThread;
++
++class CAnsweringScope
++{
++public:
++  explicit CAnsweringScope(const CWebServer* server) : m_previous(answeringThread.server)
++  {
++    answeringThread.server = server;
++  }
++  ~CAnsweringScope() { answeringThread.server = m_previous; }
++  CAnsweringScope(const CAnsweringScope&) = delete;
++  CAnsweringScope& operator=(const CAnsweringScope&) = delete;
++
++private:
++  const CWebServer* m_previous;
++};
++
++void RunOnAppThread(std::function<void()> action)
++{
++  const auto messenger = CServiceBroker::GetAppMessenger();
++  if (!messenger)
++    return;
++
++  struct Call
++  {
++    KODI::MESSAGING::ThreadMessageCallback message;
++    std::function<void()> action;
++  };
++  auto* call = new Call{};
++  call->action = std::move(action);
++  call->message.userptr = call;
++  // freed if Kodi stops before it is run
++  call->message.discard = [](void* data) { delete static_cast<Call*>(data); };
++  call->message.callback = [](void* data)
++  {
++    const std::unique_ptr<Call> owned(static_cast<Call*>(data));
++    owned->action();
++  };
++  messenger->PostMsg(TMSG_CALLBACK, -1, -1, &call->message);
++}
++} // namespace
++
+ CWebServer::CWebServer()
+   : m_authenticationUsername("kodi"),
+     m_authenticationPassword(""),
+@@ -165,6 +217,8 @@ MHD_RESULT CWebServer::AnswerToConnection(void* cls,
+   CWebServer* webServer = reinterpret_cast<CWebServer*>(cls);
+   // Stop() may be waiting on the app thread for this request
+   const KODI::MESSAGING::CApplicationMessenger::CStopScope stopScope(webServer->m_stopRequests);
++  // Hades: what the handler does may want to stop this server (IsAnsweringRequest())
++  const CAnsweringScope answeringScope(webServer);
+ 
+   ConnectionHandler* connectionHandler = reinterpret_cast<ConnectionHandler*>(*con_cls);
+   HTTPMethod methodType = GetHTTPMethod(method);
+@@ -178,6 +232,35 @@ MHD_RESULT CWebServer::AnswerToConnection(void* cls,
+                                          upload_data_size, con_cls);
+ }
+ 
++bool CWebServer::IsAnsweringRequest() const
++{
++  return answeringThread.server == this;
++}
++
++void CWebServer::AfterThisRequest(std::function<void()> action)
++{
++  if (!IsAnsweringRequest())
++  {
++    m_logger->error("AfterThisRequest() outside a request of this server: not delayed");
++    RunOnAppThread(std::move(action));
++    return;
++  }
++  answeringThread.afterRequest.push_back(std::move(action));
++}
++
++void CWebServer::RequestCompleted(void* /* cls */,
++                                  struct MHD_Connection* /* connection */,
++                                  void** /* con_cls */,
++                                  enum MHD_RequestTerminationCode /* toe */)
++{
++  // the response has been sent (MHD_REQUEST_TERMINATED_COMPLETED_OK) or the connection has ended:
++  // what the request left is run on the application thread, where it may stop this server
++  std::vector<std::function<void()>> actions;
++  actions.swap(answeringThread.afterRequest);
++  for (auto& action : actions)
++    RunOnAppThread(std::move(action));
++}
++
+ MHD_RESULT CWebServer::HandlePartialRequest(struct MHD_Connection* connection,
+                                             ConnectionHandler* connectionHandler,
+                                             const HTTPRequest& request,
+@@ -1222,7 +1305,8 @@ struct MHD_Daemon* CWebServer::StartMHD(unsigned int flags, int port)
+ 
+         MHD_OPTION_EXTERNAL_LOGGER, &logFromMHD, 0, MHD_OPTION_CONNECTION_LIMIT, 512,
+         MHD_OPTION_CONNECTION_TIMEOUT, timeout, MHD_OPTION_URI_LOG_CALLBACK,
+-        &CWebServer::UriRequestLogger, this, MHD_OPTION_THREAD_STACK_SIZE, m_thread_stacksize,
++        &CWebServer::UriRequestLogger, this, MHD_OPTION_NOTIFY_COMPLETED,
++        &CWebServer::RequestCompleted, this, MHD_OPTION_THREAD_STACK_SIZE, m_thread_stacksize,
+         MHD_OPTION_HTTPS_MEM_KEY, m_key.c_str(), MHD_OPTION_HTTPS_MEM_CERT, m_cert.c_str(),
+         MHD_OPTION_HTTPS_PRIORITIES, ciphers, MHD_OPTION_END);
+ 
+@@ -1243,7 +1327,8 @@ struct MHD_Daemon* CWebServer::StartMHD(unsigned int flags, int port)
+ 
+       MHD_OPTION_EXTERNAL_LOGGER, &logFromMHD, 0, MHD_OPTION_CONNECTION_LIMIT, 512,
+       MHD_OPTION_CONNECTION_TIMEOUT, timeout, MHD_OPTION_URI_LOG_CALLBACK,
+-      &CWebServer::UriRequestLogger, this, MHD_OPTION_THREAD_STACK_SIZE, m_thread_stacksize,
++      &CWebServer::UriRequestLogger, this, MHD_OPTION_NOTIFY_COMPLETED,
++      &CWebServer::RequestCompleted, this, MHD_OPTION_THREAD_STACK_SIZE, m_thread_stacksize,
+       MHD_OPTION_END);
+ }
+ 
+@@ -1312,6 +1397,14 @@ bool CWebServer::Stop()
+   if (!m_running)
+     return true;
+ 
++  // Hades: on a thread that answers a request of this server, MHD_stop_daemon() would wait for
++  // that thread for ever (the caller defers the stop: AfterThisRequest())
++  if (IsAnsweringRequest())
++  {
++    m_logger->error("cannot stop on a thread that answers one of its requests");
++    return false;
++  }
++
+   // MHD_stop_daemon() waits for the requests under way
+   m_stopRequests.Set();
+ 
+diff --git a/xbmc/network/WebServer.h b/xbmc/network/WebServer.h
+index 21461dc..8e248ae 100644
+--- a/xbmc/network/WebServer.h
++++ b/xbmc/network/WebServer.h
+@@ -13,6 +13,7 @@
+ #include "threads/Event.h"
+ #include "utils/logtypes.h"
+ 
++#include <functional>
+ #include <memory>
+ #include <vector>
+ 
+@@ -49,6 +50,20 @@ public:
+   void RegisterRequestHandler(IHTTPRequestHandler *handler);
+   void UnregisterRequestHandler(IHTTPRequestHandler *handler);
+ 
++  /*!
++   \brief Hades: whether this thread answers a request of this server (a request handler runs on
++          it). Stop() cannot run on such a thread: MHD_stop_daemon() would wait for it, through the
++          daemon's own thread, for ever (a change of the web server's settings made by JSON-RPC over
++          HTTP).
++   */
++  bool IsAnsweringRequest() const;
++
++  /*!
++   \brief Hades: runs \p action on the application thread once the request that this thread answers
++          has been answered (its response sent) or has ended. Only where IsAnsweringRequest().
++   */
++  void AfterThisRequest(std::function<void()> action);
++
+ protected:
+   typedef struct ConnectionHandler
+   {
+@@ -111,6 +126,11 @@ private:
+                         const char *url, const char *method,
+                         const char *version, const char *upload_data,
+                         size_t *upload_data_size, void **con_cls);
++  //! Hades: MHD_OPTION_NOTIFY_COMPLETED, on the connection's thread: what AfterThisRequest() left
++  static void RequestCompleted(void* cls,
++                               struct MHD_Connection* connection,
++                               void** con_cls,
++                               enum MHD_RequestTerminationCode toe);
+   static MHD_RESULT HandlePostField(void *cls, enum MHD_ValueKind kind, const char *key,
+                              const char *filename, const char *content_type,
+                              const char *transfer_encoding, const char *data, uint64_t off,
+-- 
+2.53.0
+

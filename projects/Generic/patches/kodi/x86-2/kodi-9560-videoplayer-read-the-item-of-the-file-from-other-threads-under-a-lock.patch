@@ -1,0 +1,131 @@
+From 2b39b83b3a4f796d1e32f72e63dfa6ee818947c4 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:45:53 +0000
+Subject: [PATCH] [VideoPlayer] Read the item of the file from other threads
+ under a lock
+
+A change of the audio, video or subtitle stream, or of whether subtitles
+show, asked for by the interface, a script or JSON-RPC, runs on that
+thread and reads the player's item (the playlist it plays from, for the
+announcement). The player's thread gives that item another file when one
+is asked for while it plays, and sets its MIME type as it starts, and
+OpenFile() sets it before the thread starts: the item was read while it
+was being replaced.
+
+The player's thread and OpenFile() change the item under a lock that the
+other threads take to read it. The MIME type is found on a copy first,
+as it may wait for a server, and the copy is then given to the item.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 30 +++++++++++++++++++++-----
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  5 +++++
+ 2 files changed, 30 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index b33f04c..e06a172 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -956,8 +956,11 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+   }
+   m_takingOpens = true;
+ 
++  // Hades: other threads read the item (PlaylistTypeHint())
++  std::unique_lock itemLock(m_itemSection);
+   m_item = file;
+   m_playerOptions = options;
++  itemLock.unlock();
+   m_supersede = false;
+   m_preparing = false;
+   m_packetReadSince = 0;
+@@ -2203,7 +2206,13 @@ void CVideoPlayer::Process()
+   // Try to resolve the correct mime type. This can take some time, for example if a requested
+   // item is located at a slow/not reachable remote source. So, do mime type detection in vp worker
+   // thread, not directly when initializing the player to keep GUI responsible.
+-  m_item.SetMimeTypeForInternetFile();
++  // (Hades: on a copy, given to m_item at once: other threads read it, PlaylistTypeHint())
++  {
++    CFileItem item{m_item};
++    item.SetMimeTypeForInternetFile();
++    std::unique_lock itemLock(m_itemSection);
++    m_item = std::move(item);
++  }
+ 
+   CServiceBroker::GetWinSystem()->RegisterRenderLoop(this);
+ 
+@@ -4358,8 +4367,11 @@ void CVideoPlayer::HandleMessages()
+         cb->OnPlayerCloseFile(fileItem, bookmark);
+       });
+ 
++      // Hades: other threads read the item (PlaylistTypeHint())
++      std::unique_lock itemLock(m_itemSection);
+       m_item = msg.GetItem();
+       m_playerOptions = msg.GetOptions();
++      itemLock.unlock();
+       m_seekPending->Clear(); // (Hades)
+       DropSeekLeftOut("another file is played"); // (Hades)
+ 
+@@ -5639,7 +5651,7 @@ void CVideoPlayer::SetSubtitleVisible(bool bVisible)
+       std::make_shared<CDVDMsgBool>(CDVDMsg::PLAYER_SET_SUBTITLESTREAM_VISIBLE, bVisible));
+   m_processInfo->GetVideoSettingsLocked().SetSubtitleVisible(bVisible);
+   CVariant data;
+-  data["player"]["playerid"] = m_item.GetProperty("playlist_type_hint").asInteger32(-1);
++  data["player"]["playerid"] = PlaylistTypeHint();
+   data["property"]["subtitleenabled"] = bVisible;
+   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnPropertyChanged",
+                                                      data);
+@@ -8925,10 +8937,18 @@ void CVideoPlayer::SetUpdateStreamDetails()
+   m_messenger.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_SET_UPDATE_STREAM_DETAILS));
+ }
+ 
++int CVideoPlayer::PlaylistTypeHint() const
++{
++  // Hades: from any thread (a change of stream or of the subtitles asked for by the interface, a
++  // script or JSON-RPC), while this thread may give m_item another file (m_itemSection)
++  std::unique_lock itemLock(m_itemSection);
++  return m_item.GetProperty("playlist_type_hint").asInteger32(-1);
++}
++
+ void CVideoPlayer::NotifySubtitleUpdate(int flags)
+ {
+   CVariant data;
+-  data["player"]["playerid"] = m_item.GetProperty("playlist_type_hint").asInteger32(-1);
++  data["player"]["playerid"] = PlaylistTypeHint();
+   if ((flags & SubtitleChange::FLAG_STATUS_CHANGE) != 0)
+   {
+     data["property"]["subtitleenabled"] = m_processInfo->GetVideoSettings().m_SubtitleOn;
+@@ -8970,7 +8990,7 @@ void CVideoPlayer::NotifyAudioUpdate()
+   if (!info.valid)
+     return;
+   CVariant data;
+-  data["player"]["playerid"] = m_item.GetProperty("playlist_type_hint").asInteger32(-1);
++  data["player"]["playerid"] = PlaylistTypeHint();
+   CVariant contentEntry(CVariant::VariantTypeObject);
+   contentEntry["index"] = stream;
+   contentEntry["bitrate"] = info.bitrate;
+@@ -8994,7 +9014,7 @@ void CVideoPlayer::NotifyVideoUpdate()
+   if (!info.valid)
+     return;
+   CVariant data;
+-  data["player"]["playerid"] = m_item.GetProperty("playlist_type_hint").asInteger32(-1);
++  data["player"]["playerid"] = PlaylistTypeHint();
+   CVariant contentEntry(CVariant::VariantTypeObject);
+   contentEntry["index"] = stream;
+   contentEntry["codec"] = info.codecName;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 435f041..8797d84 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -891,6 +891,11 @@ protected:
+   //! thread, cleared by TakeOpensNoMore() as the thread ends); both under m_openSection
+   CCriticalSection m_openSection;
+   bool m_takingOpens{false};
++  //! Hades: m_item is written by this thread (and OpenFile() before it starts) under this lock,
++  //! which other threads take to read it (PlaylistTypeHint())
++  mutable CCriticalSection m_itemSection;
++  //! Hades: the property "playlist_type_hint" of m_item, from any thread
++  int PlaylistTypeHint() const;
+ 
+   CEdl m_Edl;
+   bool m_SkipCommercials;
+-- 
+2.53.0
+

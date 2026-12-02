@@ -1,0 +1,114 @@
+From 5e8cd05f0de1fe83bc607874b7fa83fb9b7cd518 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:29:16 +0000
+Subject: [PATCH] [discs] Do not hold the busy dialog after Back while the
+ playlists of a disc on a server are listed
+
+Before a Blu-ray is played, its playlists are listed (bluray://) on a
+thread while the thread of the interface waits with the busy dialog
+(CDiscDirectoryHelper::GetDirectoryItems(), CGUIDialogBusy::Wait()).
+After Back, Wait() waits for that thread as well, with the busy dialog
+up and Back doing nothing, until the server answers.
+
+For a disc on a server (CApplicationPlay::AsksAServer()), on the thread
+of the interface, the playlists are listed into a list of their own, as
+CGUIDialogBusy::WaitDetached() does: a cancel returns at once (the disc
+is not played, as before) and the listing is left to end on its thread.
+When it ends, its list is taken over. Any other disc, or any other
+thread, is listed with Wait() as before; the silent listings are not
+changed.
+---
+ xbmc/filesystem/DiscDirectoryHelper.cpp | 59 +++++++++++++++++++++++--
+ 1 file changed, 56 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.cpp b/xbmc/filesystem/DiscDirectoryHelper.cpp
+index f6c6700..65e2845 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/DiscDirectoryHelper.cpp
+@@ -11,9 +11,11 @@
+ #include "FileItemList.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "application/ApplicationPlay.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogOK.h"
+ #include "dialogs/GUIDialogSimpleMenu.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
+@@ -31,6 +33,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <chrono>
+ #include <cstdint>
+ #include <functional>
+@@ -4238,10 +4241,60 @@ bool CDiscDirectoryHelper::GetDirectoryItems(const std::string& path,
+     return CDirectory::GetDirectory(path, items, hints);
+   }
+ 
+-  CGetDirectoryItems getItems(path, items, hints);
+-  if (!CGUIDialogBusy::Wait(&getItems, 100, true))
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread() || !CApplicationPlay::AsksAServer(path))
+   {
++    CGetDirectoryItems getItems(path, items, hints);
++    if (!CGUIDialogBusy::Wait(&getItems, 100, true))
++    {
++      return false;
++    }
++    return getItems.m_result;
++  }
++
++  // Hades: a disc on a server, on the thread of the interface. After a cancel (Back), Wait() waits
++  // for its thread as well, with the busy dialog up and Back doing nothing, until the server answers
++  // or its client gives up. The playlists are listed into a list of their own, as
++  // CGUIDialogBusy::WaitDetached() does: a cancel returns at once, the listing is left to end on its
++  // thread and its result is not used.
++  struct Listing
++  {
++    Listing(std::string toList, const CDirectory::CHints& toUse)
++      : path(std::move(toList)),
++        hints(toUse)
++    {
++    }
++    const std::string path;
++    const CDirectory::CHints hints;
++    CFileItemList items;
++    bool listed{false};
++  };
++  const auto listing = std::make_shared<Listing>(path, hints);
++  listing->items.Copy(items);
++  listing->items.SetFastLookup(items.GetFastLookup());
++  const auto start = std::chrono::steady_clock::now();
++  const bool ended = CGUIDialogBusy::WaitDetached(
++      [listing](const std::atomic<bool>&)
++      {
++        listing->listed = CDirectory::GetDirectory(listing->path, listing->items, listing->hints);
++      },
++      100, true);
++  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now() - start)
++                      .count();
++  if (!ended)
++  {
++    CLog::LogF(LOGINFO,
++               "the playlists of {} are not listed: the wait for its server was cancelled after {} "
++               "ms",
++               CURL::GetRedacted(path), ms);
+     return false;
+   }
+-  return getItems.m_result;
++  // the listing has ended and let go of them
++  items.Clear();
++  items.Copy(listing->items, false);
++  items.Append(listing->items);
++  if (ms >= 100)
++    CLog::LogF(LOGINFO, "{} was listed in {} ms, the interface going on meanwhile",
++               CURL::GetRedacted(path), ms);
++  return listing->listed;
+ }
+-- 
+2.53.0
+

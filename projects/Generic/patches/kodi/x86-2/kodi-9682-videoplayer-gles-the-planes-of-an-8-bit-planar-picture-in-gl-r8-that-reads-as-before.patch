@@ -1,0 +1,111 @@
+From 87fb0ca92f494510870766d175efece19e4369a9 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:32:47 +0000
+Subject: [PATCH] [VideoPlayer][GLES] The planes of an 8-bit planar picture in
+ GL_R8 that reads as before
+
+CLinuxRendererGLES uploaded the three planes of an 8-bit planar picture of the processor (YUV420P and the
+other planar formats it takes) into GL_LUMINANCE textures (Y, U) and a GL_ALPHA one (V): unsized formats
+that libplacebo cannot wrap (pl_opengl_wrap() takes sized formats), and V in the alpha channel. So the
+bridge's upscalers could never take such a picture, which on NVIDIA (no VAAPI in Kodi GBM) is every 8-bit
+video: H.264 broadcasts, most SDR streams of the add-ons, DVDs.
+
+On OpenGL ES 3 the planes go into GL_R8 textures instead: the same bytes, with texture swizzles that make
+each one read as its old texture did: (L, L, L, 1) for Y and U, the byte in alpha for V, where every shader
+of Kodi reads it (XBMC_YV12, the bob shader, the chroma shader, the single-pass filter shader that gathers
+the luma). The one read that differs is V's red, which none of Kodi's 8-bit shaders reads (GL_ALPHA gave
+0 there; now the byte, which is what libplacebo reads). Without OpenGL ES 3 nothing changes.
+
+Tested on the host (Mesa llvmpipe and zink on lavapipe): the old and the new textures of planes of four
+sizes, sampled bilinear (magnified and minified), with texelFetch and with textureGather, give the same
+floats in every channel Kodi reads, 262 656 000 values; GL_R8 without the swizzles is caught (104 856 472
+differences).
+---
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 38 ++++++++++++++++---
+ .../VideoRenderers/LinuxRendererGLES.h        |  4 ++
+ 2 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 4737f45..2fa2dbe 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -131,6 +131,15 @@ CLinuxRendererGLES::CLinuxRendererGLES()
+   m_fullRange = !CServiceBroker::GetWinSystem()->UseLimitedColor();
+ 
+   m_renderSystem = dynamic_cast<CRenderSystemGLES*>(CServiceBroker::GetRenderSystem());
++#if defined(GL_ES_VERSION_3_0)
++  if (m_renderSystem)
++  {
++    unsigned int major = 0;
++    unsigned int minor = 0;
++    m_renderSystem->GetRenderVersion(major, minor);
++    m_planarR8 = major >= 3;
++  }
++#endif
+ 
+   std::tie(m_useDithering, m_ditherDepth) = CServiceBroker::GetWinSystem()->GetDitherSettings();
+   if (m_useDithering)
+@@ -3569,14 +3578,17 @@ bool CLinuxRendererGLES::UploadPlanarYUVTexture(int source)
+   }
+   else
+   {
+-    // 8-bit: GL_LUMINANCE for Y/U, GL_ALPHA for V
+-    LoadPlane(buf.fields[FIELD_FULL][0], GL_LUMINANCE, im->width, im->height, im->stride[0],
+-              im->bpp, im->plane[0]);
++    // 8-bit: GL_LUMINANCE for Y/U, GL_ALPHA for V; Hades: or three GL_R8 planes that read as those
++    // (CreatePlanarYUVTexture())
++    const GLenum lumaFormat = m_planarR8 ? GL_RED : GL_LUMINANCE;
++    const GLenum alphaFormat = m_planarR8 ? GL_RED : GL_ALPHA;
++    LoadPlane(buf.fields[FIELD_FULL][0], lumaFormat, im->width, im->height, im->stride[0], im->bpp,
++              im->plane[0]);
+ 
+-    LoadPlane(buf.fields[FIELD_FULL][1], GL_LUMINANCE, im->width >> im->cshift_x,
++    LoadPlane(buf.fields[FIELD_FULL][1], lumaFormat, im->width >> im->cshift_x,
+               im->height >> im->cshift_y, im->stride[1], im->bpp, im->plane[1]);
+ 
+-    LoadPlane(buf.fields[FIELD_FULL][2], GL_ALPHA, im->width >> im->cshift_x,
++    LoadPlane(buf.fields[FIELD_FULL][2], alphaFormat, im->width >> im->cshift_x,
+               im->height >> im->cshift_y, im->stride[2], im->bpp, im->plane[2]);
+   }
+ 
+@@ -3703,6 +3715,22 @@ bool CLinuxRendererGLES::CreatePlanarYUVTexture(int index)
+ #else
+         CLog::Log(LOGERROR, "GLES: GL_R16_EXT undefined; cannot render >8-bit YUV");
+         return false;
++#endif
++      }
++      else if (m_planarR8)
++      {
++#if defined(GL_ES_VERSION_3_0)
++        // Hades: GL_R8 (the same bytes), read as the GL_LUMINANCE texture of Y and U was (L, L, L, 1) and
++        // as the GL_ALPHA one of V (its byte in alpha, where Kodi's shaders read it; the bridge's
++        // libplacebo reads red), so that every shader of Kodi samples and filters the same values as
++        // before; and a format that libplacebo can take, which GL_LUMINANCE and GL_ALPHA are not (the
++        // upscalers of the bridge: CanUpscale())
++        glTexImage2D(m_textureTarget, 0, GL_R8, plane.texwidth, plane.texheight, 0, GL_RED,
++                     GL_UNSIGNED_BYTE, nullptr);
++        glTexParameteri(m_textureTarget, GL_TEXTURE_SWIZZLE_R, GL_RED);
++        glTexParameteri(m_textureTarget, GL_TEXTURE_SWIZZLE_G, p == 2 ? GL_ZERO : GL_RED);
++        glTexParameteri(m_textureTarget, GL_TEXTURE_SWIZZLE_B, p == 2 ? GL_ZERO : GL_RED);
++        glTexParameteri(m_textureTarget, GL_TEXTURE_SWIZZLE_A, p == 2 ? GL_RED : GL_ONE);
+ #endif
+       }
+       else
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 95b4ace..8a8351f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -466,6 +466,10 @@ protected:
+   bool m_reloadShaders{false};
+   CRenderSystemGLES *m_renderSystem{nullptr};
+   GLenum m_pixelStoreKey{0};
++  //! Hades: the planes of an 8-bit planar picture in GL_R8 textures that read as the GL_LUMINANCE and
++  //! GL_ALPHA ones did (texture swizzles, OpenGL ES 3), which libplacebo can also take (CanUpscale()); false:
++  //! GL_LUMINANCE and GL_ALPHA, as before
++  bool m_planarR8{false};
+ 
+   struct CYuvPlane
+   {
+-- 
+2.53.0
+

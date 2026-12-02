@@ -1,0 +1,42 @@
+From 5b1fe15c8d5137ccd8ac843a6de569b6abf2d6b3 Mon Sep 17 00:00:00 2001
+From: marcos ashton <marcosashiglesias@gmail.com>
+Date: Fri, 20 Nov 2026 19:21:49 +0000
+Subject: [PATCH] avcodec/apedec: keep the predictor history position between
+ calls
+
+Since 86c092a0edc predictor_decode_stereo_3950() restarted at the beginning of the history buffer on every call, so stereo files of version 3.95 and later decoded wrong when max_samples was not a multiple of 512.
+
+(cherry picked from commit 5b1fe15c8d5137ccd8ac843a6de569b6abf2d6b3)
+---
+ libavcodec/apedec.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/apedec.c b/libavcodec/apedec.c
+index 466c3c2001c1..fd6fa780d6c2 100644
+--- a/libavcodec/apedec.c
++++ b/libavcodec/apedec.c
+@@ -1252,6 +1252,7 @@ static void predictor_decode_stereo_3950(APEContext *ctx, int count)
+     ape_apply_filters(ctx, ctx->decoded[0], ctx->decoded[1], count);
+     if (ctx->interim_mode == -1) {
+         p_interim = *p_default;
++        p_interim.buf = p_interim.historybuffer + (p_default->buf - p_default->historybuffer);
+         num_passes ++;
+         memcpy(ctx->interim[0], ctx->decoded[0], sizeof(*ctx->interim[0])*count);
+         memcpy(ctx->interim[1], ctx->decoded[1], sizeof(*ctx->interim[1])*count);
+@@ -1271,7 +1272,6 @@ static void predictor_decode_stereo_3950(APEContext *ctx, int count)
+             decoded0 = ctx->decoded[0];
+             decoded1 = ctx->decoded[1];
+         }
+-        p->buf = p->historybuffer;
+ 
+         count = lcount;
+         while (count--) {
+@@ -1310,7 +1310,7 @@ static void predictor_decode_stereo_3950(APEContext *ctx, int count)
+         memcpy(ctx->decoded[0], ctx->interim[0], sizeof(*ctx->interim[0])*lcount);
+         memcpy(ctx->decoded[1], ctx->interim[1], sizeof(*ctx->interim[1])*lcount);
+         *p_default = p_interim;
+-        p_default->buf = p_default->historybuffer;
++        p_default->buf = p_default->historybuffer + (p_interim.buf - p_interim.historybuffer);
+     }
+ }
+ 

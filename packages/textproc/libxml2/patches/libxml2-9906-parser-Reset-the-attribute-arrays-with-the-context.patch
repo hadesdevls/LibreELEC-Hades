@@ -1,0 +1,47 @@
+From 8109cbe4d652a10ec45eba743ef95891d8f88d4d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:52:13 +0000
+Subject: [PATCH] parser: Reset the attribute arrays with the context
+
+atts, attallocs and maxatts are shared by the SAX1, SAX2 and HTML
+parsers, which size attallocs in three different ways: SAX2 from a
+fifth of maxatts, HTML from a half of it, and SAX1 doesn't grow it. When
+a context was reused for another parser, maxatts could say that there
+was room in an attallocs that was NULL (SAX1 and then SAX2) or too
+small (XML and then HTML).
+
+Free them in xmlCtxtReset, so that each document starts with arrays of
+its own parser. This covers both cases, and a check of attallocs
+against NULL only the first one.
+
+Reported at
+https://gitlab.gnome.org/GNOME/libxml2/-/issues/1177
+---
+ parser.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/parser.c b/parser.c
+index ad6c26b..6d036a4 100644
+--- a/parser.c
++++ b/parser.c
+@@ -13063,6 +13063,17 @@ xmlCtxtReset(xmlParserCtxt *ctxt)
+     ctxt->nsNr = 0;
+     xmlParserNsReset(ctxt->nsdb);
+ 
++    /*
++     * The SAX1, SAX2 and HTML parsers share these arrays, but each one
++     * sizes attallocs in its own way from maxatts (SAX1 doesn't grow it
++     * at all), and the next document may be for another parser.
++     */
++    xmlFree((xmlChar **) ctxt->atts);
++    ctxt->atts = NULL;
++    xmlFree(ctxt->attallocs);
++    ctxt->attallocs = NULL;
++    ctxt->maxatts = 0;
++
+     if (ctxt->version != NULL) {
+         xmlFree(ctxt->version);
+         ctxt->version = NULL;
+-- 
+2.53.0
+

@@ -1,0 +1,46 @@
+From e9c951de91b4fe7cd0966215bee49d305e3d3b31 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:16:42 +0000
+Subject: [PATCH] Scan only the input subsystem for udev joysticks
+
+Kodi asks the add-on for its devices every 5 seconds
+(CPeripheralBus::Process()), and the udev driver, the default on Linux,
+answers with an enumeration that matches only the property
+ID_INPUT_JOYSTICK. Without a subsystem, libudev walks every device of
+/sys/bus/*/devices and /sys/class/* and reads the udev database of each
+one to test the property: 88 % of the time of Kodi's thread PeripBusAddon
+went to udev_enumerate_scan_devices() in QEMU, with a few hundred devices;
+a PC has more.
+
+udev sets ID_INPUT_JOYSTICK on devices of the input subsystem only (the
+builtin input_id and the hwdb in 60-input-id.rules, both under
+SUBSYSTEM=="input"; a device that inherits it through KERNELS=="input*"
+without being one, such as a LED of a pad, has no device node and was
+skipped already), and the add-on's monitor of hot-plugs watches that
+subsystem alone. Matching the subsystem first makes libudev read only
+/sys/class/input: the same devices are found.
+
+Measured in QEMU through libudev itself (the enumeration of the add-on,
+with and without the subsystem): 25.5 ms -> 0.68 ms without a pad and
+25.5 ms -> 1.0 ms with one, the same three devices found (the input
+device, its event node and its js node). Kodi's thread PeripBusAddon:
+6.3 -> 0.0 ms of CPU a second in the menus, 5.0 -> 0.5 ms playing. A pad
+plugged in while Kodi runs is registered as before (0.2 s).
+---
+ src/api/udev/JoystickInterfaceUdev.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/api/udev/JoystickInterfaceUdev.cpp b/src/api/udev/JoystickInterfaceUdev.cpp
+index c62ca87..93aa306 100644
+--- a/src/api/udev/JoystickInterfaceUdev.cpp
++++ b/src/api/udev/JoystickInterfaceUdev.cpp
+@@ -189,6 +189,9 @@ bool CJoystickInterfaceUdev::ScanForJoysticks(JoystickVector& joysticks)
+     return false;
+   }
+ 
++  // Only the input subsystem: udev sets ID_INPUT_JOYSTICK on input devices alone, and without a
++  // subsystem the scan reads the udev database of every device in /sys, every 5 seconds
++  udev_enumerate_add_match_subsystem(enumerate, "input");
+   udev_enumerate_add_match_property(enumerate, "ID_INPUT_JOYSTICK", "1");
+   udev_enumerate_scan_devices(enumerate);
+ 

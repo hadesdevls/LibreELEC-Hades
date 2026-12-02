@@ -14,6 +14,9 @@
 # passthrough), and
 # each usleep is a second of /proc/uptime.
 #
+# The report names each USB device, the first three errors of USB and USB4 (its driver, the role switch of USB, the
+# host interfaces), at most eight devices (case 16).
+#
 # Once the partition is mounted, a start with DMA translation sets kernel.iommu_group_type_locked (hades_iommu_lock), and
 # says so in the kernel log when the kernel has no such switch; that is done before /flash/post-flash.sh runs (read in the
 # text of mount_flash: the hook is at a fixed path of the boot partition).
@@ -307,6 +310,77 @@ cases() {
   r2=$(awk '/^mount_flash\(\) \{$/ {on = 1} on && /^ *\. \/flash\/post-flash\.sh$/ {print NR; exit}' "$T/fn.sh")
   [ -n "$r1" ] && [ -n "$r2" ] && [ "$r1" -lt "$r2" ]
   check "14 the switch before the hook (lines ${r1:-none} and ${r2:-none})" $?
+
+  echo "15. Issue 35 (zablo): the xHCI of the chipset has no driver (xhci_hcd failed with DMA translation): after its group"
+  echo "    goes to passthrough it is offered to the drivers again, as the other devices of the group without one; a device"
+  echo "    whose driver was let go of is taken by it again, and a bridge is left to its port driver"
+  laptop DMA-FQ
+  rm "$R/sys/devices/pci0000:00/0000:00:14.0/driver"
+  pcidev 0000:00:1c.0 0x060400 0x8086 0x7e38 "" 7
+  run 'hades_mount_flash UUID=2611-1611'
+  has "returned 1" && [ "$(cat "$R/sys/kernel/iommu_groups/7/type")" = identity ] &&
+    [ -z "$(unbound xhci_pch)" ] && [ "$(bound xhci_tcss)" = 0000:00:0d.0 ] &&
+    kmsg "Offered to the drivers again in passthrough: 00:14.0 [8086:7e7d]: no driver took it; 00:14.2 [8086:7e7f]: no driver took it; 00:14.3 [8086:7e40]: no driver took it" &&
+    ! kmsg "00:1c.0 [8086:7e38]: no driver"
+  check "15 a controller without a driver offered to the drivers again" $?
+  # (a file of sysfs keeps no list of what was written to it: here the last name written. With a driver for the shared
+  # memory and the Wi-Fi of the group, the xHCI is the only one to offer: it is the last name, and so no bridge or
+  # device with a driver was written after it)
+  laptop DMA-FQ
+  rm "$R/sys/devices/pci0000:00/0000:00:14.0/driver"
+  for x in 0000:00:14.2=intel_pmc_ssram 0000:00:14.3=iwlwifi; do
+    mkdir -p "$R/sys/bus/pci/drivers/${x#*=}"; : > "$R/sys/bus/pci/drivers/${x#*=}/bind"; : > "$R/sys/bus/pci/drivers/${x#*=}/unbind"
+    ln -s "../../../bus/pci/drivers/${x#*=}" "$R/sys/devices/pci0000:00/${x%%=*}/driver"
+  done
+  pcidev 0000:00:1c.0 0x060400 0x8086 0x7e38 "" 7
+  run 'hades_mount_flash UUID=2611-1611'
+  [ "$(cat "$R/sys/bus/pci/drivers_probe" 2>/dev/null)" = 0000:00:14.0 ] && [ "$(bound iwlwifi)" = 0000:00:14.3 ] &&
+    kmsg "Offered to the drivers again in passthrough: 00:14.0 [8086:7e7d]: no driver took it" &&
+    ! kmsg "00:14.3 [8086:7e40]: no driver"
+  check "15a the controller is what is offered, and only it" $?
+  laptop DMA-FQ; echo passthrough > "$R/when"
+  run 'hades_mount_flash UUID=2611-1611'
+  has "returned 0" && ! grep -q -x 0000:00:14.0 "$R/sys/bus/pci/drivers_probe" 2>/dev/null &&
+    [ "$(bound xhci_pch)" = 0000:00:14.0 ]
+  check "15b a controller with its driver is taken by it again, not offered to all" $?
+
+  echo "16. The report: a line for each USB device, the first three errors of USB, USB4 (issue 35, an i5-11300H)"
+  laptop DMA-FQ; stick
+  u=$R/sys/devices/pci0000:00/0000:00:14.0/usb1/1-4
+  mkdir -p "$u/1-4:1.0" "$u/1-4:1.1"
+  echo 8087 > "$u/idVendor"; echo 0026 > "$u/idProduct"; echo 12 > "$u/speed"; echo e0 > "$u/bDeviceClass"
+  echo e0 > "$u/1-4:1.0/bInterfaceClass"; echo e0 > "$u/1-4:1.1/bInterfaceClass"
+  ln -s "../../../devices/pci0000:00/0000:00:14.0/usb1/1-4" "$R/sys/bus/usb/devices/1-4"
+  ln -s "../../../devices/pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0" "$R/sys/bus/usb/devices/1-4:1.0"
+  pcidev 0000:00:0d.2 0x0c0340 0x8086 0x9a1b
+  mkdir -p "$R/sys/module/thunderbolt"
+  printf '%s\n' "<3>[    2.100000] usb 1-2: Timeout while waiting for setup device command" \
+    "<3>[    2.700000] usb 1-2: device not accepting address 3, error -62" \
+    "<3>[    3.300000] usb usb1-port2: unable to enumerate USB device" \
+    "<3>[    4.000000] usb 1-2: device descriptor read/64, error -71" > "$R/dmesg"
+  run 'hades_mount_flash UUID=2611-1611'
+  has "USB 3-1: 5000 Mb/s, class 00 (interfaces 08), 0951:1666" && has "USB 1-4: 12 Mb/s, class e0, 8087:0026" &&
+    has "Kernel log: 0 fault(s) of the IOMMU, 4 error(s) of USB" &&
+    has "First error: usb 1-2: Timeout while waiting for setup device command" &&
+    has "Error 2: usb 1-2: device not accepting address 3, error -62" &&
+    has "Error 3: usb usb1-port2: unable to enumerate USB device" && ! has "error -71" &&
+    has "USB4/Thunderbolt: thunderbolt loaded, roles not loaded; NHI: 00:0d.2 [8086:9a1b] no driver" &&
+    kmsg "USB 1-4: 12 Mb/s, class e0, 8087:0026"
+  check "16a each USB device, three errors, USB4" $?
+  o=$(grep -n -E '^(USB controllers|USB 1-4|USB 3-1|Kernel log|First error|Error 2|Error 3|USB4/Thunderbolt|Try:)' "$T/out" | cut -d: -f2 | cut -c1-6 | tr '\n' ' ')
+  [ "$o" = "USB co USB 1- USB 3- Kernel First  Error  Error  USB4/T Try " ]
+  check "16b in that order, between the USB controllers and what to try ($o)" $?
+  for x in 1 2 3 4 5 6 7 8 9; do
+    mkdir -p "$R/sys/bus/usb/devices/2-$x"; echo 1d6b > "$R/sys/bus/usb/devices/2-$x/idVendor"
+    echo 09 > "$R/sys/bus/usb/devices/2-$x/bDeviceClass"
+  done
+  run 'hades_mount_flash UUID=2611-1611'
+  [ "$(grep -c -E '^USB [0-9]+-[0-9]+: ' "$T/out")" = 8 ] && has "USB: 3 more device(s)"
+  check "16c eight devices at most, and how many more" $?
+  laptop DMA-FQ
+  run 'hades_mount_flash UUID=2611-1611'
+  has "USB4/Thunderbolt: thunderbolt not loaded, roles not loaded; NHI: none on PCI" && ! grep -q -E '^(USB [0-9]|Error [23])' "$T/out"
+  check "16d nothing of it without devices, errors or an NHI" $?
 }
 
 echo "init: $INIT"
@@ -342,6 +416,11 @@ mutation 13 "the groups of the IOMMU not kept as they are" 's/^  hades_iommu_loc
 mutation 15 "the step at once on a fault of the IOMMU, the drive not waited for" 's/^      if hades_usb_faulted && \[ \$n -ge \$HADES_FLASH_FAULT_WAIT \]; then$/      if hades_usb_faulted; then/'
 mutation 14 "what mount said not shown when the partition is there" 's/^    \*" \${1#\*=}"\*) \[ -n /    *NONE*) [ -n /'
 mutation 16 "the groups of the IOMMU kept as they are only after the hook" '/^  hades_iommu_lock$/d; s#^  if \[ -f /flash/post-flash\.sh \]; then$#  if [ -f /flash/post-flash.sh ]; then\n    . /flash/post-flash.sh\n  fi\n  hades_iommu_lock\n  if false; then#'
+mutation 18 "no line for each USB device" 's/^    hades_boot_say "USB \$f: /    : "USB $f: /'
+mutation 19 "only the first error of USB" 's/^  for x in 2 3; do$/  for x in ; do/'
+mutation 20 "no line of USB4" 's/^  hades_boot_say "USB4\/Thunderbolt: /  : "USB4\/Thunderbolt: /'
+mutation 21 "no limit to the lines of the devices" 's/^    \[ \$n -le 8 \] || continue$/    :/'
+mutation 17 "a device without a driver not offered to the drivers again in passthrough" 's/^        echo "\${x##\*\/}" 2>\/dev\/null >"\$HADES_BOOT_SYS\/bus\/pci\/drivers_probe"$/        :/'
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }
 echo "FLASH FAILED: $TREE_FAILS check(s) of the init failed, $MUT_MISSED mutation(s) not caught"

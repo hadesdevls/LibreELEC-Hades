@@ -1,0 +1,84 @@
+From fd35b7c376b7fd7e5ed0ab4aa0ede498e2935b46 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:07:24 +0000
+Subject: [PATCH] graphics_controller: an always-on page takes keys also when
+ its buttons draw nothing
+
+_user_input() dropped every key while ig_drawn was 0, and the menu
+status followed ig_drawn, which only a drawn button object sets. An
+always-on page whose buttons have no objects - invisible buttons over
+the video, as on test discs that step through patterns with the remote
+- took no key and was never reported as a menu, so players did not send
+it keys either: the disc could not be driven.
+
+Such a page, while it is shown, outside its effects and with an enabled
+button, takes keys and is reported as an open menu (BD_EVENT_MENU 1),
+as a drawn page. A pop-up page still needs to be visible.
+
+Found by matthane (CoreELEC Canary, 0049bfe467f7).
+---
+ src/libbluray/decoders/graphics_controller.c | 34 ++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/src/libbluray/decoders/graphics_controller.c b/src/libbluray/decoders/graphics_controller.c
+index 885b6be..efde8f5 100644
+--- a/src/libbluray/decoders/graphics_controller.c
++++ b/src/libbluray/decoders/graphics_controller.c
+@@ -1535,6 +1535,36 @@ static int _render_page(GRAPHICS_CONTROLLER *gc,
+ #define VK_IS_CURSOR(vk)  (vk >= BD_VK_UP && vk <= BD_VK_RIGHT)
+ #define VK_TO_NUMBER(vk)  ((vk) - BD_VK_0)
+ 
++/* An always-on page that is shown takes keys while it has a button to take them, also when
++ * its buttons have no objects and nothing is drawn (ig_drawn stays 0): the disc made it to
++ * be used that way (invisible buttons over the video). A pop-up page takes keys only when
++ * it is visible, and nothing does during effects. */
++static int _page_takes_keys(GRAPHICS_CONTROLLER *gc)
++{
++    PG_DISPLAY_SET *s = gc->igs;
++    BD_IG_PAGE     *page;
++    unsigned        ii;
++
++    if (gc->ig_drawn) {
++        return 1;
++    }
++    if (!gc->ig_open || gc->in_effects || gc->out_effects ||
++        !s || !s->ics || s->ics->interactive_composition.ui_model != IG_UI_MODEL_ALWAYS_ON) {
++        return 0;
++    }
++
++    page = _find_page(&s->ics->interactive_composition, bd_psr_read(gc->regs, PSR_MENU_PAGE_ID));
++    if (!page) {
++        return 0;
++    }
++    for (ii = 0; ii < page->num_bogs; ii++) {
++        if (_find_button_bog(&page->bog[ii], gc->bog_data[ii].enabled_button)) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
+ static int _user_input(GRAPHICS_CONTROLLER *gc, uint32_t key, GC_NAV_CMDS *cmds)
+ {
+     PG_DISPLAY_SET *s          = gc->igs;
+@@ -1554,7 +1584,7 @@ static int _user_input(GRAPHICS_CONTROLLER *gc, uint32_t key, GC_NAV_CMDS *cmds)
+         return -1;
+     }
+ 
+-    if (!gc->ig_drawn) {
++    if (!_page_takes_keys(gc)) {
+         GC_ERROR("_user_input(): menu not visible\n");
+         return 0;
+     }
+@@ -2090,7 +2120,7 @@ int gc_run(GRAPHICS_CONTROLLER *gc, gc_ctrl_e ctrl, uint32_t param, GC_NAV_CMDS
+         if (gc->igs->ics->interactive_composition.ui_model == IG_UI_MODEL_POPUP) {
+             cmds->status |= GC_STATUS_POPUP;
+         }
+-        if (gc->ig_drawn) {
++        if (_page_takes_keys(gc)) {
+             cmds->status |= GC_STATUS_MENU_OPEN;
+         }
+         if (gc->in_effects || gc->out_effects || gc->button_animation_running || gc->user_timeout) {
+-- 
+2.53.0
+

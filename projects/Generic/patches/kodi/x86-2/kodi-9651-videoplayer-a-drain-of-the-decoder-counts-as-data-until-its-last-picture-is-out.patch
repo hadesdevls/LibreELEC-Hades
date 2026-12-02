@@ -1,0 +1,383 @@
+From 2eea80b8a4bf8d2429b154cadaa87bd1cbaf8fca Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:39:28 +0000
+Subject: [PATCH] [VideoPlayer] A drain of the decoder counts as data until its
+ last picture is out
+
+At the end of a stream the player sends VIDEO_DRAIN and the video thread
+drains the decoder for its last pictures (DecoderDrain.h). Two things looked
+only at the queue of packets:
+
+- CVideoPlayerVideo::HasData(), with which the player keeps going at the end
+  of the input "to allow seekbacks", said "no data" as soon as the last packet
+  left the queue, while the decoder still held its last pictures (its reorder
+  delay and frame threads): the player left its loop, and a seek asked for
+  during those pictures ended playback.
+- CloseStream() waited for the queue with WaitUntilEmpty(). While that waits,
+  CDVDMessageQueue hands out every message whatever its priority (m_drain),
+  so the thread answered the wait while a drain that had kept a picture for
+  the renderer (DECODER_DRAIN::Result::WAITING) still went on in its loop,
+  and the stream was closed under it: that picture and those the decoder
+  still held (with a Dolby Vision enhancement layer, their pairs, which the
+  decoder hands out before its end) were never shown. It needs a renderer
+  that takes nothing for the waits of two drains, about 3.5 s.
+
+Now a drain asked for (SendMessage of VIDEO_DRAIN) is outstanding until the
+video thread finds the decoder without a picture and none kept
+(DrainDecoder() empty, or the loop that goes on with a kept picture), or lets
+them go (a flush, a reset, another stream, a new packet)
+(KODI::VIDEOPLAYER::DRAIN_PROGRESS, DrainProgress.h). HasData() counts it,
+and CloseStream() waits for it after the queue, until the renderer is let go
+(a stop) or no picture has gone out for four seconds (the waits of
+DecoderDrain.h and as long again); kodi.log says which. A drain that ends
+inside the wait for the queue, every normal end, is unchanged.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt       |   1 +
+ xbmc/cores/VideoPlayer/DrainProgress.h      | 103 ++++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp |  80 ++++++++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h   |   8 ++
+ 4 files changed, 188 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DrainProgress.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index c3c6126..b5d78ce 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -42,6 +42,7 @@ set(HEADERS AudioSinkAE.h
+             DVDStreamInfo.h
+             DeclaredFrameRate.h
+             DecoderDrain.h
++            DrainProgress.h
+             Edl.h
+             EofPresentation.h
+             Edl/EdlParser.h
+diff --git a/xbmc/cores/VideoPlayer/DrainProgress.h b/xbmc/cores/VideoPlayer/DrainProgress.h
+new file mode 100644
+index 0000000..04b27a7
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DrainProgress.h
+@@ -0,0 +1,103 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++
++namespace KODI
++{
++namespace VIDEOPLAYER
++{
++namespace DRAIN_PROGRESS
++{
++
++/*!
++ * \brief Hades: a drain of the video decoder counts as data until its last picture has gone out
++ *
++ * At the end of a stream the player sends VIDEO_DRAIN to the video thread, which drains the
++ * decoder for its last pictures and hands them to the renderer (DecoderDrain.h). Two things only
++ * looked at the queue of packets:
++ * - CVideoPlayerVideo::HasData(), with which the player keeps going at the end of the input "to
++ *   allow seekbacks": it said "no data" as soon as the last packet was taken from the queue, while
++ *   the decoder still held its last pictures; the player left its loop then, and a seek asked for
++ *   during those last pictures ended playback instead;
++ * - CVideoPlayerVideo::CloseStream(), which waits for the queue with WaitUntilEmpty(). While that
++ *   waits, the queue hands out every message whatever its priority (CDVDMessageQueue::m_drain), so
++ *   the video thread answers the wait while a drain is still under way: a drain that stopped with a
++ *   picture kept for the renderer (Result::WAITING, the renderer not taking it for the waits of
++ *   DecoderDrain.h) went on in the loop of the thread, and the stream was closed under it. That
++ *   picture and those the decoder still held (with a Dolby Vision enhancement layer, their pairs)
++ *   were never shown.
++ *
++ * Here a drain asked for (Asked(), when VIDEO_DRAIN is sent) is outstanding until the video thread
++ * finds the decoder without a picture and none kept for the renderer (Over()), or lets them go (a
++ * flush, a reset, another stream or a new packet). HasData() counts an outstanding drain, and
++ * CloseStream() waits for it after the queue, until the renderer is let go (a stop). The wait is
++ * bounded: a drain that hands no picture to the renderer for MAX_STALL no longer counts. MAX_STALL
++ * is the time DecoderDrain.h offers a picture before it keeps it (four waits of up to 500 ms) and
++ * as long again for the renderer to take it. Moved() is called for every picture that goes out and
++ * when output may move again (playback resumed).
++ */
++inline constexpr std::chrono::milliseconds MAX_STALL{4000};
++inline constexpr std::chrono::milliseconds STEP{10};
++
++class CDrainProgress
++{
++public:
++  using Clock = std::chrono::steady_clock;
++
++  //! the player asks for a drain (before the message is put in the queue)
++  void Asked(Clock::time_point now)
++  {
++    Moved(now);
++    m_asked.fetch_add(1);
++  }
++  //! a picture went out, or output may move again
++  void Moved(Clock::time_point now) { m_moved.store(now.time_since_epoch().count()); }
++  //! every drain asked for so far is over: the decoder has no picture left and none is kept, or
++  //! they were let go
++  void Over() { m_over.store(m_asked.load()); }
++  //! a drain asked for is not over (whether it moves or not)
++  bool Outstanding() const { return m_asked.load() != m_over.load(); }
++  //! a drain asked for is not over and has moved within MAX_STALL
++  bool Pending(Clock::time_point now) const
++  {
++    return Outstanding() && now - Clock::time_point(Clock::duration(m_moved.load())) < MAX_STALL;
++  }
++
++private:
++  std::atomic<uint64_t> m_asked{0};
++  std::atomic<uint64_t> m_over{0};
++  std::atomic<Clock::rep> m_moved{0};
++};
++
++/*!
++ * \brief Waits while a drain is pending, in steps of STEP
++ * \param now gives the time
++ * \param sleep sleeps for a step
++ * \param stop whether the wait is called off
++ * \return whether the drain was over (false: it stalled for MAX_STALL, or the wait was called off)
++ */
++template<typename Now, typename Sleep, typename Stop>
++bool WaitWhilePending(const CDrainProgress& progress, Now now, Sleep sleep, Stop stop)
++{
++  while (progress.Pending(now()))
++  {
++    if (stop())
++      return false;
++    sleep(STEP);
++  }
++  return !progress.Outstanding();
++}
++
++} // namespace DRAIN_PROGRESS
++} // namespace VIDEOPLAYER
++} // namespace KODI
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 3b0c101..5c8df5e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -34,6 +34,7 @@
+ #include <mutex>
+ #include <numeric>
+ #include <sstream>
++#include <thread>
+ 
+ using namespace std::chrono_literals;
+ 
+@@ -280,6 +281,32 @@ void CVideoPlayerVideo::CloseStream(bool bWaitForBuffers)
+   {
+     SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::VIDEO_DRAIN), 0);
+     m_messageQueue.WaitUntilEmpty();
++
++    // Hades: and for the drain, which the wait for the queue does not cover: the thread answers
++    // that wait while a drain that kept a picture for the renderer still goes on in its loop
++    // (KODI::VIDEOPLAYER::DRAIN_PROGRESS)
++    if (m_drainProgress.Outstanding())
++    {
++      namespace DP = KODI::VIDEOPLAYER::DRAIN_PROGRESS;
++      const auto start = std::chrono::steady_clock::now();
++      const bool over = DP::WaitWhilePending(
++          m_drainProgress, [] { return std::chrono::steady_clock::now(); },
++          [](std::chrono::milliseconds step) { std::this_thread::sleep_for(step); },
++          [this] { return m_bStop || !m_renderManager.IsConfigured(); });
++      const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
++          std::chrono::steady_clock::now() - start);
++      if (over)
++        CLog::Log(LOGINFO,
++                  "CVideoPlayerVideo - the last pictures of the decoder went out {} ms after "
++                  "its queue was empty",
++                  waited.count());
++      else
++        CLog::Log(LOGWARNING,
++                  "CVideoPlayerVideo - the drain of the decoder handed no picture to the "
++                  "renderer for {} ms: its last pictures are let go ({} ms after its queue was "
++                  "empty)",
++                  DP::MAX_STALL.count(), waited.count());
++    }
+   }
+ 
+   m_messageQueue.Abort();
+@@ -310,7 +337,10 @@ bool CVideoPlayerVideo::AcceptsData() const
+ 
+ bool CVideoPlayerVideo::HasData() const
+ {
+-  return m_messageQueue.GetDataSize() > 0;
++  // Hades: and a drain that is not over: the decoder still has pictures for the renderer
++  // (KODI::VIDEOPLAYER::DRAIN_PROGRESS)
++  return m_messageQueue.GetDataSize() > 0 ||
++         m_drainProgress.Pending(std::chrono::steady_clock::now());
+ }
+ 
+ bool CVideoPlayerVideo::IsInited() const
+@@ -320,6 +350,9 @@ bool CVideoPlayerVideo::IsInited() const
+ 
+ inline void CVideoPlayerVideo::SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priority)
+ {
++  // Hades: a drain is outstanding from when it is asked for (KODI::VIDEOPLAYER::DRAIN_PROGRESS)
++  if (pMsg->IsType(CDVDMsg::VIDEO_DRAIN))
++    m_drainProgress.Asked(std::chrono::steady_clock::now());
+   m_messageQueue.Put(pMsg, priority);
+   m_processInfo.SetLevelVQ(m_messageQueue.GetLevel());
+ }
+@@ -417,6 +450,7 @@ void CVideoPlayerVideo::Process()
+           onlyPrioMsgs = true;
+           continue;
+         }
++        m_drainProgress.Moved(std::chrono::steady_clock::now()); // (Hades: DRAIN_PROGRESS)
+       }
+       // don't ask for a new frame if we can't deliver it to renderer
+       else if ((m_speed != DVD_PLAYSPEED_PAUSE ||
+@@ -428,6 +462,10 @@ void CVideoPlayerVideo::Process()
+           onlyPrioMsgs = true;
+           continue;
+         }
++        // Hades: a drain that kept a picture for the renderer went on here: it is over once the
++        // decoder has no picture left (KODI::VIDEOPLAYER::DRAIN_PROGRESS)
++        if (m_drainRunning)
++          DrainOver();
+       }
+ 
+       // if we only wanted priority messages, this isn't a stall
+@@ -509,6 +547,7 @@ void CVideoPlayerVideo::Process()
+         m_picture.videoBuffer = nullptr;
+       }
+       m_packets.clear();
++      DrainOver(); // (Hades: what the decoder held is let go)
+       m_droppingStats.Reset();
+       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
+       m_renderManager.ShowVideo(false);
+@@ -546,10 +585,12 @@ void CVideoPlayerVideo::Process()
+ 
+       m_renderManager.DiscardBuffer();
+       FlushMessages();
++      DrainOver(); // (Hades: a drain asked for is let go with the messages)
+     }
+     else if (pMsg->IsType(CDVDMsg::PLAYER_SETSPEED))
+     {
+       m_speed = std::static_pointer_cast<CDVDMsgInt>(pMsg)->m_value;
++      m_drainProgress.Moved(std::chrono::steady_clock::now()); // (Hades)
+       if (m_pVideoCodec)
+         m_pVideoCodec->SetSpeed(m_speed);
+ 
+@@ -565,6 +606,7 @@ void CVideoPlayerVideo::Process()
+         CLog::Log(LOGDEBUG, "CVideoPlayerVideo - the stream changes while a picture waits for the "
+                             "renderer: it and the pictures the decoder still holds are let go");
+ 
++      DrainOver(); // (Hades)
+       OpenStream(msg->m_hints, std::move(msg->m_codec));
+       msg->m_codec = NULL;
+       if (m_picture.videoBuffer)
+@@ -577,13 +619,17 @@ void CVideoPlayerVideo::Process()
+     {
+       // Hades: a picture that waits for the renderer is kept: this loop offers it again, answering
+       // messages meanwhile, and drains the rest after it, the decoder keeping its drain control
+-      // until the next packet (KODI::VIDEOPLAYER::DECODER_DRAIN)
++      // until the next packet (KODI::VIDEOPLAYER::DECODER_DRAIN). (Hades: and the drain is
++      // outstanding until then, KODI::VIDEOPLAYER::DRAIN_PROGRESS)
++      m_drainRunning = true;
++      m_drainProgress.Moved(std::chrono::steady_clock::now());
+       if (DrainDecoder(frametime, pts) == KODI::VIDEOPLAYER::DECODER_DRAIN::Result::WAITING)
+         onlyPrioMsgs = true;
+     }
+     else if (pMsg->IsType(CDVDMsg::GENERAL_PAUSE))
+     {
+       m_paused = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
++      m_drainProgress.Moved(std::chrono::steady_clock::now()); // (Hades)
+       CLog::Log(LOGDEBUG, "CVideoPlayerVideo - CDVDMsg::GENERAL_PAUSE: {}", m_paused);
+     }
+     else if (pMsg->IsType(CDVDMsg::PLAYER_REQUEST_STATE))
+@@ -599,6 +645,11 @@ void CVideoPlayerVideo::Process()
+       DemuxPacket* pPacket = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacket();
+       bool bPacketDrop = std::static_pointer_cast<CDVDMsgDemuxerPacket>(pMsg)->GetPacketDrop();
+ 
++      // Hades: the decoder takes packets again: a drain under way is over, its pictures come with
++      // the next ones (KODI::VIDEOPLAYER::DRAIN_PROGRESS)
++      if (m_drainRunning)
++        DrainOver();
++
+       // After a flush, VideoPlayer drops the packets before the target of an accurate seek.
+       // Decoders apply the drop flag to the pictures they output rather than to the packets
+       // they were decoded from, so a decoder with latency still outputs some of them.
+@@ -744,10 +795,29 @@ KODI::VIDEOPLAYER::DECODER_DRAIN::Result CVideoPlayerVideo::DrainDecoder(double&
+   };
+   const auto waiting = [this]
+   { return m_outputSate == OUTPUT_AGAIN && m_picture.videoBuffer != nullptr; };
+-  const auto offerAgain = [this] { m_outputSate = OutputPicture(&m_picture); };
++  const auto offerAgain = [this]
++  {
++    m_outputSate = OutputPicture(&m_picture);
++    if (m_outputSate != OUTPUT_AGAIN)
++      m_drainProgress.Moved(std::chrono::steady_clock::now());
++  };
+   const auto mayWait = [this]
+   { return !m_bStop && !m_bAbortOutput && !m_paused && m_speed != DVD_PLAYSPEED_PAUSE; };
+-  return KODI::VIDEOPLAYER::DECODER_DRAIN::Drain(takeNext, waiting, offerAgain, mayWait);
++  const auto result =
++      KODI::VIDEOPLAYER::DECODER_DRAIN::Drain(takeNext, waiting, offerAgain, mayWait);
++  // (Hades: the decoder has no picture left and none is kept: a drain asked for is over,
++  // KODI::VIDEOPLAYER::DRAIN_PROGRESS)
++  if (result == KODI::VIDEOPLAYER::DECODER_DRAIN::Result::EMPTY && m_drainRunning)
++    DrainOver();
++  return result;
++}
++
++// Hades: a drain is over: the decoder has no picture left and none is kept, or they were let go
++// (KODI::VIDEOPLAYER::DRAIN_PROGRESS)
++void CVideoPlayerVideo::DrainOver()
++{
++  m_drainRunning = false;
++  m_drainProgress.Over();
+ }
+ 
+ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+@@ -953,6 +1023,8 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
+       pts += m_picture.iDuration * m_speed / abs(m_speed);
+ 
+     m_outputSate = OutputPicture(&m_picture);
++    if (m_outputSate != OUTPUT_AGAIN)
++      m_drainProgress.Moved(std::chrono::steady_clock::now()); // (Hades: DRAIN_PROGRESS)
+ 
+     if (m_outputSate == OUTPUT_AGAIN)
+     {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index a2d96e3..95c72fb 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -15,6 +15,7 @@
+ #include "DVDStreamInfo.h"
+ #include "DeclaredFrameRate.h"
+ #include "DecoderDrain.h"
++#include "DrainProgress.h"
+ #include "FilmTimer.h"
+ #include "IVideoPlayer.h"
+ #include "PTSTracker.h"
+@@ -97,6 +98,7 @@ protected:
+ 
+   bool ProcessDecoderOutput(double &frametime, double &pts);
+   KODI::VIDEOPLAYER::DECODER_DRAIN::Result DrainDecoder(double& frametime, double& pts);
++  void DrainOver();
+   void HandBack();
+   void UpdatePlayerInfo();
+   void SendMessageBack(const std::shared_ptr<CDVDMsg>& pMsg, int priority = 0);
+@@ -171,4 +173,10 @@ protected:
+   VideoPicture m_picture;
+ 
+   EOutputState m_outputSate{OUTPUT_NORMAL};
++  //! Hades: a drain asked for (VIDEO_DRAIN), until its last picture has gone out
++  //! (KODI::VIDEOPLAYER::DRAIN_PROGRESS)
++  KODI::VIDEOPLAYER::DRAIN_PROGRESS::CDrainProgress m_drainProgress;
++  //! Hades: the thread drains the decoder for a VIDEO_DRAIN (in the message or, once the
++  //! drain kept a picture for the renderer, in its loop)
++  bool m_drainRunning{false};
+ };
+-- 
+2.53.0
+

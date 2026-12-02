@@ -1,0 +1,73 @@
+From fea3a52edcdf4db5b6f826e4cc52a2d32f93837d Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Fri, 27 Nov 2026 23:01:13 -0500
+Subject: [PATCH] e2fsck: check an index entry against its bound by where it
+ starts
+
+When scan_extent_node() checks an interior index entry against the
+upper bound inherited from its parent node, it compared the entry's
+synthesized last_lblk against end_block.  Because libext2fs derives
+an index entry's length from the next sibling's starting block, a
+corrupt next sibling that starts past end_block made the preceding
+valid index entry appear out of bounds, causing e2fsck to clear the
+valid subtree before it and leaving further cleanup for a second run.
+
+Also, when passing a bound down to a child node, scan_extent_node()
+used the next sibling's starting block even when that was larger than
+the current node's own end_block, widening the bound instead of
+tightening it.
+
+Fix both: check interior index entries against end_block using only
+their own starting block (extent.e_lblk), since index entries do not
+store a length on disk, and only tighten next_end_block to last_lblk
+when it is smaller than any existing end_block.
+
+Add regression tests f_extent_prealloc_deep (whose bad_idx_oob file
+exercises this case alongside deep preallocated files) and
+f_extent_index_bounds (which pins the case where a corrupt next index
+entry starts at logical block 1).
+
+(cherry picked from commit fea3a52edcdf4db5b6f826e4cc52a2d32f93837d
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/pass1.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/e2fsck/pass1.c b/e2fsck/pass1.c
+index fa7f57b..84f4205 100644
+--- a/e2fsck/pass1.c
++++ b/e2fsck/pass1.c
+@@ -3002,7 +3002,8 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 			problem = PR_1_EXTENT_BAD_START_BLK;
+ 		else if (extent.e_lblk < start_block)
+ 			problem = PR_1_OUT_OF_ORDER_EXTENTS;
+-		else if (end_block && last_lblk > end_block)
++		else if (end_block &&
++			 (is_leaf ? last_lblk : extent.e_lblk) > end_block)
+ 			problem = PR_1_EXTENT_END_OUT_OF_BOUNDS;
+ 		else if (is_leaf && extent.e_len == 0)
+ 			problem = PR_1_EXTENT_LENGTH_ZERO;
+@@ -3131,9 +3132,10 @@ report_problem:
+ 
+ 			/*
+ 			 * The entries in the lower node must end before
+-			 * the next index entry in this node starts.  The
+-			 * last index entry in a node has no such bound of
+-			 * its own, so the lower node inherits the bound
++			 * the next index entry in this node starts, and
++			 * must not extend past the bound for this node.
++			 * The last index entry in a node has no next
++			 * entry, so the lower node inherits the bound
+ 			 * for this node, which is none at all for the
+ 			 * nodes along the right-hand edge of the tree.
+ 			 * Do not use last_lblk in that case: libext2fs
+@@ -3147,7 +3149,8 @@ report_problem:
+ 			 * to it.
+ 			 */
+ 			if (info.num_entries && extent.e_len &&
+-			    last_lblk && last_lblk < EXT_MAX_EXTENT_LBLK)
++			    last_lblk && last_lblk < EXT_MAX_EXTENT_LBLK &&
++			    (!end_block || last_lblk < end_block))
+ 				next_end_block = last_lblk;
+ 
+ 			blk = extent.e_pblk;

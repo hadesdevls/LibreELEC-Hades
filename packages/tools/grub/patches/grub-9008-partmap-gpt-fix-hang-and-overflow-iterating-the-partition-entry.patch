@@ -1,0 +1,108 @@
+From 51af69fb86ec54a11ad66d8d3e0b3ee194b017bc Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Sat, 13 Jun 2026 08:37:44 -0500
+Subject: [PATCH] partmap/gpt: Fix hang and overflow iterating the partition
+ entry array
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+grub_gpt_partition_map_iterate() walks the GUID Partition Entry Array by
+adding the on-disk SizeOfPartitionEntry (gpt.partentry_size) to a running
+byte offset and reading one entry per step.  Both the entry size and the
+entry count (gpt.maxpart) are attacker-controlled and were used without
+validation, leading to two problems on a crafted table:
+
+- If partentry_size is zero (or smaller than a partition entry),
+  last_offset never advances and 'entries' never moves to the next
+  sector, so the loop re-reads the same sector up to gpt.maxpart (2^32)
+  times -- a denial-of-service hang (found by the fuzzer's timeout).
+
+- last_offset was an int and only wrapped on an exact
+  "== GRUB_DISK_SECTOR_SIZE" test.  A SizeOfPartitionEntry that does not
+  evenly divide a 512-byte sector (or exceeds one, e.g. the spec-legal
+  1024/2048) never hit that test, so 'entries' stopped advancing and the
+  offset grew without bound until it overflowed the signed int (undefined
+  behavior).
+
+Validate that partentry_size is at least sizeof (struct grub_gpt_partentry)
+and a whole multiple of it, which guarantees forward progress so the loop
+always terminates when grub_disk_read() walks off the end of the disk. (The
+UEFI spec is stricter — 128 * 2^n — but a 128-byte multiple is all that is
+needed here.) Make last_offset a grub_uint64_t and carry it into 'entries'
+with a loop so any valid entry size is handled without signed overflow.
+
+Found by fuzzing.
+
+Fixes: 8c4117688 ("automake commit without merge history")
+
+Assisted-by: Claude:Opus-4.8
+
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Leo Sandoval <lsandova@redhat.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/211>
+(cherry picked from commit 51af69fb86ec54a11ad66d8d3e0b3ee194b017bc)
+---
+ grub-core/partmap/gpt.c | 26 ++++++++++++++++++++++----
+ 1 file changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/grub-core/partmap/gpt.c b/grub-core/partmap/gpt.c
+--- a/grub-core/partmap/gpt.c
++++ b/grub-core/partmap/gpt.c
+@@ -60,7 +60,7 @@ grub_gpt_partition_map_iterate (grub_disk_t disk,
+   struct grub_msdos_partition_mbr mbr;
+   grub_uint64_t entries;
+   unsigned int i;
+-  int last_offset = 0;
++  grub_uint64_t last_offset = 0;
+   int sector_log = 0;
+ 
+   /* Read the protective MBR.  */
+@@ -92,6 +92,18 @@ grub_gpt_partition_map_iterate (grub_disk_t disk,
+ 
+   grub_dprintf ("gpt", "Read a valid GPT header\n");
+ 
++  /*
++   * partentry_size drives last_offset below.  A zero or too-small value
++   * leaves last_offset stuck at 0 so 'entries' never advances, making
++   * the maxpart loop re-read the same sector up to 2^32 times (a
++   * denial-of-service hang).  Per the UEFI spec the entry size is a
++   * multiple of 128 == sizeof (struct grub_gpt_partentry); require that so
++   * the loop always makes forward progress and terminates at the disk end.
++   */
++  if (grub_le_to_cpu32 (gpt.partentry_size) < sizeof (entry)
++      || grub_le_to_cpu32 (gpt.partentry_size) % sizeof (entry) != 0)
++    return grub_error (GRUB_ERR_BAD_PART_TABLE, "invalid GPT entry size");
++
+   entries = grub_le_to_cpu64 (gpt.partitions) << sector_log;
+   for (i = 0; i < grub_le_to_cpu32 (gpt.maxpart); i++)
+     {
+@@ -108,7 +120,7 @@ grub_gpt_partition_map_iterate (grub_disk_t disk,
+ 		      - grub_le_to_cpu64 (entry.start) + 1)  << sector_log;
+ 	  part.offset = entries;
+ 	  part.number = i;
+-	  part.index = last_offset;
++	  part.index = (int) last_offset;
+ 	  part.partmap = &grub_gpt_partition_map;
+ 	  part.parent = disk->partition;
+ 
+@@ -120,10 +132,16 @@ grub_gpt_partition_map_iterate (grub_disk_t disk,
+ 	    return grub_errno;
+ 	}
+ 
++      /*
++       * Advance into the entry array using 64-bit arithmetic.  Carrying with
++       * a loop (rather than testing for an exact == GRUB_DISK_SECTOR_SIZE)
++       * keeps last_offset in [0, 512) for any spec-legal entry size, including
++       * sizes that do not divide a sector (or exceed one, e.g. 1024/2048),
++       * and avoids the signed overflow the previous "int last_offset" had. */
+       last_offset += grub_le_to_cpu32 (gpt.partentry_size);
+-      if (last_offset == GRUB_DISK_SECTOR_SIZE)
++      while (last_offset >= GRUB_DISK_SECTOR_SIZE)
+ 	{
+-	  last_offset = 0;
++	  last_offset -= GRUB_DISK_SECTOR_SIZE;
+ 	  entries++;
+ 	}
+     }

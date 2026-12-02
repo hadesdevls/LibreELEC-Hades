@@ -1,0 +1,159 @@
+From 9e9d8c7ee3df1b7506f2a9a181d685bbe8b8ae1e Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:08:25 +0000
+Subject: [PATCH] [settings] A settings dialog told of a change on another
+ thread updates its controls on the GUI thread
+
+The base of the settings dialogs went through its setting controls in the
+callback of a change. A change made on another thread (JSON-RPC, which
+any application or add-on can use) did that while the GUI thread made or
+freed the same controls, when the dialog opened, closed or changed its
+category: a vector used from two threads, and controls used after they
+were freed. Waiting for the callback when the dialog unregisters is not
+possible: the GUI thread holds the lock of the GUI there, and the
+callbacks of some dialogs take it.
+
+A change that comes on another thread now only sends the id of the
+setting to the dialog, and the GUI thread updates the controls of that
+setting and of those that depend on it, as it did before. A change on
+the GUI thread is handled as before. Settings are matched by their id.
+---
+ .../dialogs/GUIDialogSettingsBase.cpp         | 53 ++++++++++++++++++-
+ xbmc/settings/dialogs/GUIDialogSettingsBase.h |  9 ++++
+ 2 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 721bf7c..bcd8bfd 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -25,6 +25,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/SettingControl.h"
+@@ -60,6 +61,11 @@ constexpr int CONTROL_DEFAULT_EDIT = 12;
+ constexpr int CONTROL_DEFAULT_SLIDER = 13;
+ constexpr int CONTROL_DEFAULT_SETTING_LABEL = 14;
+ constexpr int CONTROL_DEFAULT_COLORBUTTON = 15;
++
++// Hades: GUI_MSG_UPDATE_ITEM with no control and the id of a setting as its string: that setting
++// changed on another thread (param1: its value, or one of its properties)
++constexpr int SETTING_VALUE_CHANGED_ELSEWHERE = 0;
++constexpr int SETTING_PROPERTY_CHANGED_ELSEWHERE = 1;
+ } //unnamed namespace
+ 
+ CGUIDialogSettingsBase::CGUIDialogSettingsBase(int windowId, const std::string& xmlFile)
+@@ -216,6 +222,15 @@ bool CGUIDialogSettingsBase::OnMessage(CGUIMessage& message)
+ 
+     case GUI_MSG_UPDATE_ITEM:
+     {
++      if (message.GetControlId() == 0 && !message.GetStringParam().empty())
++      {
++        if (message.GetParam1() == SETTING_PROPERTY_CHANGED_ELSEWHERE)
++          UpdateSettingControl(message.GetStringParam());
++        else
++          UpdateControlsOfSetting(message.GetStringParam());
++        return true;
++      }
++
+       if (m_delayedSetting && m_delayedSetting->GetID() == message.GetControlId())
+       {
+         // first get the delayed setting and reset its member variable
+@@ -510,6 +525,20 @@ void CGUIDialogSettingsBase::OnSettingChanged(const std::shared_ptr<const CSetti
+       setting->GetType() == SettingType::Action)
+     return;
+ 
++  // Hades: the setting controls belong to the GUI thread, which makes and frees them when the dialog
++  // opens, closes or changes its category. A setting can change on another thread (JSON-RPC, from
++  // any application or add-on): the controls are then looked at on the GUI thread.
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    PostSettingChange(setting->GetId(), false);
++    return;
++  }
++
++  UpdateControlsOfSetting(setting->GetId());
++}
++
++void CGUIDialogSettingsBase::UpdateControlsOfSetting(const std::string& settingId)
++{
+   // Update the changed control and any controls whose visibility or value
+   // depends on the setting that just changed (e.g. addon settings using
+   // <dependency type="visible" setting="...">). Skip m_delayedSetting to
+@@ -523,7 +552,7 @@ void CGUIDialogSettingsBase::OnSettingChanged(const std::shared_ptr<const CSetti
+     if (!controlSetting)
+       continue;
+ 
+-    if (controlSetting == setting)
++    if (controlSetting->GetId() == settingId)
+     {
+       UpdateSettingControl(control, false);
+       continue;
+@@ -532,7 +561,7 @@ void CGUIDialogSettingsBase::OnSettingChanged(const std::shared_ptr<const CSetti
+     const auto& deps = controlSetting->GetDependencies();
+     for (const auto& dep : deps)
+     {
+-      if (dep.GetSettings().contains(setting->GetId()))
++      if (dep.GetSettings().contains(settingId))
+       {
+         UpdateSettingControl(control, true);
+         break;
+@@ -541,12 +570,32 @@ void CGUIDialogSettingsBase::OnSettingChanged(const std::shared_ptr<const CSetti
+   }
+ }
+ 
++void CGUIDialogSettingsBase::PostSettingChange(const std::string& settingId, bool property) const
++{
++  CGUIComponent* gui = CServiceBroker::GetGUI();
++  if (!gui)
++    return;
++
++  CGUIMessage message(GUI_MSG_UPDATE_ITEM, GetID(), 0,
++                      property ? SETTING_PROPERTY_CHANGED_ELSEWHERE
++                               : SETTING_VALUE_CHANGED_ELSEWHERE);
++  message.SetStringParam(settingId);
++  gui->GetWindowManager().SendThreadMessage(message, GetID());
++}
++
+ void CGUIDialogSettingsBase::OnSettingPropertyChanged(
+     const std::shared_ptr<const CSetting>& setting, const char* propertyName)
+ {
+   if (!setting || !propertyName)
+     return;
+ 
++  // (see OnSettingChanged())
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    PostSettingChange(setting->GetId(), true);
++    return;
++  }
++
+   UpdateSettingControl(setting->GetId());
+ }
+ 
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.h b/xbmc/settings/dialogs/GUIDialogSettingsBase.h
+index 80b4a3a..9673d29 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.h
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.h
+@@ -157,6 +157,15 @@ protected:
+   BaseSettingControlPtr GetSettingControl(std::string_view setting) const;
+   BaseSettingControlPtr GetSettingControl(int controlId);
+ 
++  /*!
++   \brief Updates the controls of a setting that changed, and those that depend on it (GUI thread)
++   */
++  void UpdateControlsOfSetting(const std::string& settingId);
++  /*!
++   \brief Has the GUI thread look at the controls of a setting that changed on another thread
++   */
++  void PostSettingChange(const std::string& settingId, bool property) const;
++
+   CGUIControl* AddSeparator(float width, int& iControlID);
+   CGUIControl* AddGroupLabel(const std::shared_ptr<CSettingGroup>& group,
+                              float width,
+-- 
+2.53.0
+

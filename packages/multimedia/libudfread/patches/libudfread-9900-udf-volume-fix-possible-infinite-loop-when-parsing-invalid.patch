@@ -1,0 +1,62 @@
+From 78a0896f52e6bc1c22cdc094f7c8cadfc7b5485a Mon Sep 17 00:00:00 2001
+From: Petri Hintukainen <phintuka@gmail.com>
+Date: Sat, 22 Aug 2026 05:08:45 +0300
+Subject: [PATCH] udf_volume: fix possible infinite loop when parsing invalid
+ VDS
+
+- VDS block range can be damaged and very large. Limit block count.
+- Pointer descriptor can create infinite loops.
+
+[Hades: adapted to src/udfread.c of 1.2.0, whose function returns 0 or -1.]
+(cherry picked from commit 78a0896f52e6bc1c22cdc094f7c8cadfc7b5485a)
+---
+ src/udfread.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/udfread.c b/src/udfread.c
+index 5328f98..dbcdd1b 100644
+--- a/src/udfread.c
++++ b/src/udfread.c
+@@ -109,6 +109,10 @@ static int atomic_pointer_compare_and_exchange(void *atomic, void *oldval, void
+ #endif
+ 
+ 
++/* Safety limits for VDS parsing (prevent infinite loops on corrupted media) */
++#define UDF_MAX_VDP_COUNT    100    /* max Volume Descriptor Pointers in chain */
++#define UDF_MAX_VDS_BLOCKS   10000  /* max blocks in a Volume Descriptor Sequence */
++
+ /*
+  * utils
+  */
+@@ -394,6 +398,8 @@ static int _search_vds(udfread_block_input *input, int part_number,
+     uint32_t lba;
+     uint32_t end_lba;
+     int      have_part = 0, have_lvd = 0, have_pvd = 0;
++    unsigned vdp_count = 0;
++    unsigned block_count = 0;
+ 
+     memset(vds, 0, sizeof(*vds));
+ 
+@@ -405,6 +411,11 @@ next_extent:
+     /* parse Volume Descriptor Sequence */
+     for (lba = loc->lba; lba < end_lba; lba++) {
+ 
++        if (++block_count > UDF_MAX_VDS_BLOCKS) {
++            udf_error("too many blocks in Volume Descriptor Sequence (possible corruption)\n");
++            break;
++        }
++
+         tag_id = _read_descriptor_block(input, lba, buf);
+ 
+         switch (tag_id) {
+@@ -412,6 +423,10 @@ next_extent:
+         case ECMA_VolumeDescriptorPointer:
+             decode_vdp(buf, &vdp);
+             loc = &vdp.next_extent;
++            if (++vdp_count > UDF_MAX_VDP_COUNT) {
++                udf_error("too many Volume Descriptor Pointers (possible loop)\n");
++                return (have_part && have_lvd) ? 0 : -1;
++            }
+             goto next_extent;
+ 
+         case ECMA_PrimaryVolumeDescriptor:

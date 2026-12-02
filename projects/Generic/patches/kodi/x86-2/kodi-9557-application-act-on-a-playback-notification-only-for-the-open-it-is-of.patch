@@ -1,0 +1,564 @@
+From 30dd497991bef7b1d97daabd16c54e05e2483db3 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:45:35 +0000
+Subject: [PATCH] [application] Act on a playback notification only for the
+ open it is of
+
+A player tells the application that a file started, ended, stopped or
+failed through thread messages that it sends when it can: VideoPlayer
+sends them from its own queue, after it saved the settings and the
+bookmark of the file, and PAPlayer and ExternalPlayer from their threads
+as these end. The application told the notifications of a file before
+from those of the file it opens only by removing the queued ones when
+PlayFile() opens a file. One sent after that moment acted on the file
+just opened: an end closed the player or moved on in the playlist, so
+the file asked for stopped at once or another one played instead, a
+stop ended its playlist and cleared what the interface shows of it, and
+a script was told that it ended.
+
+Each open that CApplicationPlayer hands to a player gets a number
+(CPlayerOptions::openId), and the player names it in the notifications
+of that open (IPlayerCallback::OnPlayBack...Of()). CApplicationPlayer
+hands an open over and removes the queued notifications of the earlier
+ones under one lock, and the callback sends a notification under the
+same lock only if it is of the latest open: none of an earlier open
+reaches the application after a later one is handed over, whatever its
+timing. A player that does not name the open (0) is acted on as before.
+
+When a file waits for the player to close because it plays in another
+player, the end of the file before it is taken as the stop that opens
+it: as an end it moved on in the playlist or closed the player, and the
+file asked for was dropped.
+
+VideoPlayer gives the start notification a copy of the item: the copy
+was made on another thread from the item that its own thread changes.
+---
+ .../ApplicationMessageHandling.cpp            | 13 +++
+ xbmc/application/ApplicationPlayer.cpp        | 25 +++++-
+ xbmc/application/ApplicationPlayer.h          | 16 ++++
+ .../application/ApplicationPlayerCallback.cpp | 81 ++++++++++++++++++-
+ xbmc/application/ApplicationPlayerCallback.h  |  6 ++
+ xbmc/cores/ExternalPlayer/ExternalPlayer.cpp  |  9 ++-
+ xbmc/cores/ExternalPlayer/ExternalPlayer.h    |  2 +
+ xbmc/cores/IPlayer.h                          |  3 +
+ xbmc/cores/IPlayerCallback.h                  | 14 ++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 26 +++---
+ xbmc/cores/paplayer/PAPlayer.cpp              | 21 ++---
+ xbmc/cores/paplayer/PAPlayer.h                |  2 +
+ 12 files changed, 191 insertions(+), 27 deletions(-)
+
+diff --git a/xbmc/application/ApplicationMessageHandling.cpp b/xbmc/application/ApplicationMessageHandling.cpp
+index 70e506b..f823977 100644
+--- a/xbmc/application/ApplicationMessageHandling.cpp
++++ b/xbmc/application/ApplicationMessageHandling.cpp
+@@ -777,6 +777,19 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
+ 
+     case GUI_MSG_PLAYBACK_ENDED:
+     {
++      // Hades: another file waits for this player to close (CApplicationPlayer::OpenFile(): it
++      // plays in another player): the file before it ended as it was closed for that one. Its end
++      // is taken as the stop it was asked for, which opens that file (PlaybackCleanup()); as an
++      // end it would move on in the playlist or close the player, and the file would not open.
++      if (m_app.GetComponent<CApplicationPlayer>()->HasNextItem())
++      {
++        CLog::LogF(LOGINFO, "a file waits for the player to close: the end of the file before "
++                            "it is taken as its stop");
++        CGUIMessage stopped(GUI_MSG_PLAYBACK_STOPPED, message.GetSenderId(),
++                            message.GetControlId());
++        return OnMessage(stopped);
++      }
++
+       ScheduleSkinReloadAfterPlayback();
+ 
+       CServiceBroker::GetPVRManager().OnPlaybackEnded(m_app.CurrentFileItem());
+diff --git a/xbmc/application/ApplicationPlayer.cpp b/xbmc/application/ApplicationPlayer.cpp
+index ddd9ded..2ea8422 100644
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "ApplicationPlayer.h"
+ 
++#include "GUIUserMessages.h"
+ #include "ServiceBroker.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/IPlayer.h"
+@@ -17,6 +18,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/log.h"
+ #include "video/VideoFileItemClassify.h"
+ 
+ #include <mutex>
+@@ -147,7 +149,28 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
+       return false;
+   }
+ 
+-  bool ret = player->OpenFile(item, options);
++  // Hades: this open is named, and what is queued of the earlier ones is removed, under the lock
++  // that a player's notifications are sent under (LockOpens()): no notification of an earlier open
++  // reaches the application after this, however late its player sends it (an end that its thread
++  // sends while this one opens, or that waits in its queue of notifications)
++  CPlayerOptions openOptions{options};
++  {
++    const auto lock = LockOpens();
++    m_openId = m_openId + 1 == 0 ? 1 : m_openId + 1;
++    openOptions.openId = m_openId;
++    if (CGUIComponent* gui = CServiceBroker::GetGUI(); gui)
++    {
++      static constexpr int EARLIER_OPENS[] = {GUI_MSG_PLAYBACK_STARTED, GUI_MSG_PLAYBACK_AVSTARTED,
++                                              GUI_MSG_PLAYBACK_ENDED,   GUI_MSG_PLAYBACK_STOPPED,
++                                              GUI_MSG_PLAYBACK_ERROR,   0};
++      if (const int removed{gui->GetWindowManager().RemoveThreadMessageByMessageIds(EARLIER_OPENS)};
++          removed > 0)
++        CLog::LogF(LOGINFO, "{} notification(s) of the playback before open {} left out", removed,
++                   m_openId);
++    }
++  }
++
++  bool ret = player->OpenFile(item, openOptions);
+ 
+   m_nextItem.pItem.reset();
+ 
+diff --git a/xbmc/application/ApplicationPlayer.h b/xbmc/application/ApplicationPlayer.h
+index 26c5c5b..5f8b202 100644
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -18,6 +18,7 @@
+ 
+ #include <chrono>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -51,6 +52,18 @@ public:
+    \brief Whether a file waits to be opened once the playing one is closed.
+    */
+   bool HasNextItem() const { return m_nextItem.pItem != nullptr; }
++  /*!
++   * \brief Hades: the notifications of a player about one open of a file (its openId,
++   *        IPlayerCallback::OnPlayBack...Of()) are sent to the application while this lock is held,
++   *        and only where IsLatestOpen(): OpenFile() names each open it hands to a player, and
++   *        removes what is queued of the earlier ones, under the same lock.
++   */
++  std::unique_lock<CCriticalSection> LockOpens() const
++  {
++    return std::unique_lock<CCriticalSection>(m_openSection);
++  }
++  //! Hades: with LockOpens() held: openId is the latest open handed to a player (0: not known)
++  bool IsLatestOpen(unsigned int openId) const { return openId == 0 || openId == m_openId; }
+   void SetPlaySpeed(float speed);
+   void SetTempo(float tempo);
+   void FrameAdvance(int frames);
+@@ -220,6 +233,9 @@ private:
+ 
+   std::shared_ptr<IPlayer> m_pPlayer;
+   mutable CCriticalSection m_playerLock;
++  //! Hades: LockOpens(), and the latest open handed to a player (OpenFile(), under that lock)
++  mutable CCriticalSection m_openSection;
++  unsigned int m_openId{0};
+   CSeekHandler m_seekHandler;
+ 
+   // cache player state
+diff --git a/xbmc/application/ApplicationPlayerCallback.cpp b/xbmc/application/ApplicationPlayerCallback.cpp
+index d0bc863..5641c7a 100644
+--- a/xbmc/application/ApplicationPlayerCallback.cpp
++++ b/xbmc/application/ApplicationPlayerCallback.cpp
+@@ -48,10 +48,45 @@
+ using namespace KODI;
+ using namespace std::chrono_literals;
+ 
++namespace
++{
++/*!
++ * \brief Hades: a notification of a player is about the latest open of a file that the application
++ *        handed to it; with CApplicationPlayer::LockOpens() held. One of an earlier open is left
++ *        out: it is about a file that no longer plays, and would act on the later one (an end that
++ *        moves on in a playlist or closes the player, a stop that ends the playlist).
++ */
++bool OfLatestOpen(const CApplicationPlayer& appPlayer, unsigned int openId, const char* what)
++{
++  if (appPlayer.IsLatestOpen(openId))
++    return true;
++  CLog::Log(LOGINFO,
++            "CApplicationPlayerCallback: the {} of an earlier open ({}) is left out: another file "
++            "has been opened since",
++            what, openId);
++  return false;
++}
++
++std::shared_ptr<CApplicationPlayer> GetAppPlayer()
++{
++  return CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++}
++} // namespace
++
+ void CApplicationPlayerCallback::OnPlayBackEnded()
++{
++  OnPlayBackEndedOf(0);
++}
++
++void CApplicationPlayerCallback::OnPlayBackEndedOf(unsigned int openId)
+ {
+   CLog::LogF(LOGDEBUG, "call");
+ 
++  const auto appPlayer{GetAppPlayer()};
++  const auto lock{appPlayer->LockOpens()};
++  if (!OfLatestOpen(*appPlayer, openId, "end"))
++    return;
++
+   CGUIMessage msg(GUI_MSG_PLAYBACK_ENDED, 0, 0);
+   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+ }
+@@ -76,15 +111,24 @@ bool ShouldUpdateStreamDetails(const CFileItem& file)
+ } // namespace
+ 
+ void CApplicationPlayerCallback::OnPlayBackStarted(const CFileItem& file)
++{
++  OnPlayBackStartedOf(0, file);
++}
++
++void CApplicationPlayerCallback::OnPlayBackStartedOf(unsigned int openId, const CFileItem& file)
+ {
+   CLog::LogF(LOGDEBUG, "call");
+   std::shared_ptr<CFileItem> itemCurrentFile;
+ 
++  // Hades: what follows is done for the latest open only (OfLatestOpen())
++  const auto appPlayer{GetAppPlayer()};
++  const auto lock{appPlayer->LockOpens()};
++  if (!OfLatestOpen(*appPlayer, openId, "start"))
++    return;
++
+   // check if VideoPlayer should set file item stream details from its current streams
+   if (ShouldUpdateStreamDetails(file))
+   {
+-    auto& components = CServiceBroker::GetAppComponents();
+-    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+     appPlayer->SetUpdateStreamDetails();
+   }
+ 
+@@ -434,20 +478,41 @@ void CApplicationPlayerCallback::OnPlayBackResumed()
+ }
+ 
+ void CApplicationPlayerCallback::OnPlayBackStopped()
++{
++  OnPlayBackStoppedOf(0);
++}
++
++void CApplicationPlayerCallback::OnPlayBackStoppedOf(unsigned int openId)
+ {
+   CLog::LogF(LOGDEBUG, "call");
+ 
++  const auto appPlayer{GetAppPlayer()};
++  const auto lock{appPlayer->LockOpens()};
++  if (!OfLatestOpen(*appPlayer, openId, "stop"))
++    return;
++
+   CGUIMessage msg(GUI_MSG_PLAYBACK_STOPPED, 0, 0);
+   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+ }
+ 
+ void CApplicationPlayerCallback::OnPlayBackError()
+ {
++  OnPlayBackErrorOf(0);
++}
++
++void CApplicationPlayerCallback::OnPlayBackErrorOf(unsigned int openId)
++{
++  // (Hades: the error and the stop that follows it in one step, for the latest open only)
++  const auto appPlayer{GetAppPlayer()};
++  const auto lock{appPlayer->LockOpens()};
++  if (!OfLatestOpen(*appPlayer, openId, "error"))
++    return;
++
+   //@todo Playlists can be continued by calling OnPlaybackEnded instead
+   // open error dialog
+   CGUIMessage msg(GUI_MSG_PLAYBACK_ERROR, 0, 0);
+   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+-  OnPlayBackStopped();
++  OnPlayBackStoppedOf(openId);
+ }
+ 
+ void CApplicationPlayerCallback::OnQueueNextItem()
+@@ -503,9 +568,19 @@ void CApplicationPlayerCallback::OnAVChange()
+ }
+ 
+ void CApplicationPlayerCallback::OnAVStarted(const CFileItem& file)
++{
++  OnAVStartedOf(0, file);
++}
++
++void CApplicationPlayerCallback::OnAVStartedOf(unsigned int openId, const CFileItem& file)
+ {
+   CLog::LogF(LOGDEBUG, "call");
+ 
++  const auto appPlayer{GetAppPlayer()};
++  const auto lock{appPlayer->LockOpens()};
++  if (!OfLatestOpen(*appPlayer, openId, "start of audio and video"))
++    return;
++
+   CGUIMessage msg(GUI_MSG_PLAYBACK_AVSTARTED, 0, 0);
+   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+ }
+diff --git a/xbmc/application/ApplicationPlayerCallback.h b/xbmc/application/ApplicationPlayerCallback.h
+index c788a5b..21fa282 100644
+--- a/xbmc/application/ApplicationPlayerCallback.h
++++ b/xbmc/application/ApplicationPlayerCallback.h
+@@ -34,6 +34,12 @@ public:
+   void OnPlayBackSpeedChanged(int iSpeed) override;
+   void OnAVChange() override;
+   void OnAVStarted(const CFileItem& file) override;
++  //! Hades: those of an open that a later one has replaced are left out (IPlayerCallback)
++  void OnPlayBackStartedOf(unsigned int openId, const CFileItem& file) override;
++  void OnAVStartedOf(unsigned int openId, const CFileItem& file) override;
++  void OnPlayBackEndedOf(unsigned int openId) override;
++  void OnPlayBackStoppedOf(unsigned int openId) override;
++  void OnPlayBackErrorOf(unsigned int openId) override;
+   void RequestVideoSettings(const CFileItem& fileItem) override;
+   void StoreVideoSettings(const CFileItem& fileItem, const CVideoSettings& vs) override;
+   //! Hades: the settings kept for films and episodes, in the video database (FilmMemory.h)
+diff --git a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+index e032c12..9dc2bb5 100644
+--- a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
++++ b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+@@ -86,6 +86,7 @@ bool CExternalPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &opti
+ {
+   try
+   {
++    m_openId = options.openId;
+     m_file = file;
+     m_bIsPlaying = true;
+     m_time = 0;
+@@ -306,8 +307,8 @@ void CExternalPlayer::Process()
+               __FUNCTION__);
+   }
+ 
+-  m_callback.OnPlayBackStarted(m_file);
+-  m_callback.OnAVStarted(m_file);
++  m_callback.OnPlayBackStartedOf(m_openId, m_file);
++  m_callback.OnAVStartedOf(m_openId, m_file);
+ 
+   bool ret = true;
+ #if defined(TARGET_WINDOWS_DESKTOP)
+@@ -395,9 +396,9 @@ void CExternalPlayer::Process()
+   appPower->WakeUpScreenSaverAndDPMS();
+ 
+   if (!ret || (m_playOneStackItem && g_application.CurrentFileItem().IsStack()))
+-    m_callback.OnPlayBackStopped();
++    m_callback.OnPlayBackStoppedOf(m_openId);
+   else
+-    m_callback.OnPlayBackEnded();
++    m_callback.OnPlayBackEndedOf(m_openId);
+ }
+ 
+ #if defined(TARGET_WINDOWS_DESKTOP)
+diff --git a/xbmc/cores/ExternalPlayer/ExternalPlayer.h b/xbmc/cores/ExternalPlayer/ExternalPlayer.h
+index 59cab0f..768abb8 100644
+--- a/xbmc/cores/ExternalPlayer/ExternalPlayer.h
++++ b/xbmc/cores/ExternalPlayer/ExternalPlayer.h
+@@ -86,4 +86,6 @@ private:
+   int m_playCountMinTime;
+   std::vector<std::string> m_filenameReplacers;
+   CFileItem m_file;
++  //! Hades: the open the thread plays (CPlayerOptions::openId), set before it starts
++  unsigned int m_openId{0};
+ };
+diff --git a/xbmc/cores/IPlayer.h b/xbmc/cores/IPlayer.h
+index 19b5551..054e1d7 100644
+--- a/xbmc/cores/IPlayer.h
++++ b/xbmc/cores/IPlayer.h
+@@ -49,6 +49,9 @@ public:
+   bool fullscreen; /* player is allowed to switch to fullscreen */
+   bool videoOnly; /* player is not allowed to play audio streams, video streams only */
+   bool preferStereo; /* prefer stereo streams when selecting initial audio stream*/
++  //! Hades: which open of a file this is (CApplicationPlayer::OpenFile(), 0: not known); the
++  //! player names it in the notifications of that open (IPlayerCallback::OnPlayBack...Of())
++  unsigned int openId{0};
+ };
+ 
+ class CFileItem;
+diff --git a/xbmc/cores/IPlayerCallback.h b/xbmc/cores/IPlayerCallback.h
+index b326ac3..004b4ea 100644
+--- a/xbmc/cores/IPlayerCallback.h
++++ b/xbmc/cores/IPlayerCallback.h
+@@ -35,6 +35,20 @@ public:
+   virtual void OnPlayBackSpeedChanged(int iSpeed) {}
+   virtual void OnAVChange() {}
+   virtual void OnAVStarted(const CFileItem& file) {}
++  /*!
++   * \brief Hades: OnPlayBackStarted(), OnAVStarted(), OnPlayBackEnded(), OnPlayBackStopped() and
++   *        OnPlayBackError() of one open of a file, named by its CPlayerOptions::openId (0: not
++   *        known). A notification of an open that a later one has replaced is left out
++   *        (CApplicationPlayerCallback): it is about a file that no longer plays.
++   */
++  virtual void OnPlayBackStartedOf(unsigned int openId, const CFileItem& file)
++  {
++    OnPlayBackStarted(file);
++  }
++  virtual void OnAVStartedOf(unsigned int openId, const CFileItem& file) { OnAVStarted(file); }
++  virtual void OnPlayBackEndedOf(unsigned int openId) { OnPlayBackEnded(); }
++  virtual void OnPlayBackStoppedOf(unsigned int openId) { OnPlayBackStopped(); }
++  virtual void OnPlayBackErrorOf(unsigned int openId) { OnPlayBackError(); }
+   virtual void RequestVideoSettings(const CFileItem& fileItem) {}
+   virtual void StoreVideoSettings(const CFileItem& fileItem, const CVideoSettings& vs) {}
+   /*!
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 404d9ed..1a14678 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -946,10 +946,14 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+   m_bCloseRequest = false;
+   m_renderManager.PreInit();
+ 
++  // Hades: what the start says, taken before the thread starts: the thread writes m_item
++  // (SetMimeTypeForInternetFile(), Process())
++  const CFileItem started{m_item};
++
+   Create();
+   m_messenger.Init();
+ 
+-  m_callback.OnPlayBackStarted(m_item);
++  m_callback.OnPlayBackStartedOf(options.openId, started);
+ 
+   return true;
+ }
+@@ -4237,13 +4241,15 @@ void CVideoPlayer::OnExit()
+ 
+   bool error = m_error;
+   bool close = m_bCloseRequest;
++  // Hades: of this open (IPlayerCallback::OnPlayBack...Of())
++  const unsigned int openId = m_playerOptions.openId;
+   m_outboundEvents->Submit([=]() {
+     if (close)
+-      cb->OnPlayBackStopped();
++      cb->OnPlayBackStoppedOf(openId);
+     else if (error)
+-      cb->OnPlayBackError();
++      cb->OnPlayBackErrorOf(openId);
+     else
+-      cb->OnPlayBackEnded();
++      cb->OnPlayBackEndedOf(openId);
+   });
+ }
+ 
+@@ -4311,9 +4317,10 @@ void CVideoPlayer::HandleMessages()
+ 
+       m_processInfo->SetPlayTimes(0,0,0,0);
+ 
+-      m_outboundEvents->Submit([this]() {
+-        m_callback.OnPlayBackStarted(m_item);
+-      });
++      // Hades: the item as it is now, and its open: this thread changes m_item while the
++      // notification waits (the next file asked for)
++      m_outboundEvents->Submit([cb, started = m_item, openId = m_playerOptions.openId]()
++                               { cb->OnPlayBackStartedOf(openId, started); });
+ 
+       FlushBuffers(DVD_NOPTS_VALUE, true, true);
+       m_renderManager.Flush(false, false);
+@@ -5123,9 +5130,8 @@ void CVideoPlayer::SignalStreamsReady()
+ 
+   IPlayerCallback *cb = &m_callback;
+   CFileItem fileItem = m_item;
+-  m_outboundEvents->Submit([=]() {
+-    cb->OnAVStarted(fileItem);
+-  });
++  const unsigned int openId = m_playerOptions.openId; // (Hades)
++  m_outboundEvents->Submit([=]() { cb->OnAVStartedOf(openId, fileItem); });
+   m_State.streamsReady = true;
+ }
+ 
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index dfd143b..aca3803 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -238,6 +238,8 @@ bool PAPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
+   }
+   lock.unlock();
+ 
++  // Hades: the open that this thread plays from now on (CPlayerOptions::openId)
++  m_openId = options.openId;
+   if (!IsRunning())
+     Create();
+ 
+@@ -248,7 +250,7 @@ bool PAPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
+   // OnPlayBackStarted to be made only once. Callback processing may be slower than player process
+   // so clear signal flag first otherwise async stream processing could also make callback
+   m_signalStarted = false;
+-  m_callback.OnPlayBackStarted(file);
++  m_callback.OnPlayBackStartedOf(options.openId, file);
+ 
+   return true;
+ }
+@@ -768,14 +770,14 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+       si->m_stream->Resume();
+     si->m_stream->FadeVolume(0.0f, 1.0f, m_upcomingCrossfadeMS);
+     if (m_signalStarted)
+-      m_callback.OnPlayBackStarted(*si->m_fileItem);
++      m_callback.OnPlayBackStartedOf(m_openId, *si->m_fileItem);
+     m_signalStarted = true;
+     if (m_fullScreen)
+     {
+       CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SWITCHTOFULLSCREEN);
+       m_fullScreen = false;
+     }
+-    m_callback.OnAVStarted(*si->m_fileItem);
++    m_callback.OnAVStartedOf(m_openId, *si->m_fileItem);
+   }
+ 
+   /* if we have not started yet and the stream has been primed */
+@@ -860,9 +862,9 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+ 
+       UpdateGUIData(si);
+       if (m_signalStarted)
+-        m_callback.OnPlayBackStarted(*si->m_fileItem);
++        m_callback.OnPlayBackStartedOf(m_openId, *si->m_fileItem);
+       m_signalStarted = true;
+-      m_callback.OnAVStarted(*si->m_fileItem);
++      m_callback.OnAVStartedOf(m_openId, *si->m_fileItem);
+     }
+     else
+     {
+@@ -951,10 +953,11 @@ bool PAPlayer::QueueData(StreamInfo *si)
+ void PAPlayer::OnExit()
+ {
+   //@todo signal OnPlayBackError if there was an error on last stream
++  // (Hades: of the open this thread played)
+   if (m_isFinished && !m_bStop)
+-    m_callback.OnPlayBackEnded();
++    m_callback.OnPlayBackEndedOf(m_openId);
+   else
+-    m_callback.OnPlayBackStopped();
++    m_callback.OnPlayBackStoppedOf(m_openId);
+ }
+ 
+ void PAPlayer::OnNothingToQueueNotify()
+@@ -1231,9 +1234,9 @@ void PAPlayer::CloseFileCB(StreamInfo &si)
+ void PAPlayer::AdvancePlaylistOnError(CFileItem &fileItem)
+ {
+   if (m_signalStarted)
+-    m_callback.OnPlayBackStarted(fileItem);
++    m_callback.OnPlayBackStartedOf(m_openId, fileItem);
+   m_signalStarted = true;
+-  m_callback.OnAVStarted(fileItem);
++  m_callback.OnAVStartedOf(m_openId, fileItem);
+ }
+ 
+ PAPlayer::StreamInfo* PAPlayer::PlayingStream() const
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 7babc1d..8459dce 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -114,6 +114,8 @@ private:
+ 
+   typedef std::list<StreamInfo*> StreamList;
+ 
++  std::atomic<unsigned int> m_openId{0}; /* Hades: the open played (CPlayerOptions::openId) */
++
+   bool m_signalSpeedChange = false; /* true if OnPlaybackSpeedChange needs to be called */
+   bool m_signalStarted = true;
+   std::atomic_int m_playbackSpeed;           /* the playback speed (1 = normal) */
+-- 
+2.53.0
+

@@ -1,0 +1,327 @@
+From 3471853a05bddcaa5c911d20521d8f9fc1f26b0c Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:39:20 +0000
+Subject: [PATCH] ActiveAE: what the sink writes of its own sound is in the
+ delay while it is written
+
+The sink writes its own sound as it writes the engine's: its silence while a stream is
+paused or none sends, the silence before the first packet when it wakes or opens, and the
+gap before a passthrough stream that resumes from a pause. The write waits for room in the
+device for as long as that sound lasts, and meanwhile neither the delay that the sink said
+last nor what the engine counts has it: every measure of the sync taken then missed it.
+
+At the start of a stream that is when the sync is measured: the sink is writing a frame of
+its silence when the first packets come, and the measures taken before it takes the first
+one put the sound ahead by that frame. With the real engine on a simulated device, six of
+the eight measures at the start of an AC-3 passthrough stream were 32 ms off; the
+correction put a pause of 17 ms where the sound was already 4 ms behind, and the stream
+played 21 ms behind the picture to the end, under every threshold of the sync. The gap of
+a resume had the same fault after its first piece: the engine counted the whole gap as it
+reckoned it until then, and only what the device held afterwards.
+
+CEngineStats keeps what the sink is writing of its own sound and adds it to every delay.
+The sink sets it before such a write and with every delay that it reports after it, so
+that it is counted until the device holds it; the gap of a resume is counted whole from
+when the sink starts it, with the device as it is then.
+
+With it every measure matches the device, and the same start lands 0.2 ms from the
+picture.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 20 ++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  7 +-
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 38 ++++++--
+ .../Engines/ActiveAE/ActiveAESink.h           |  3 +
+ .../Engines/ActiveAE/test/CMakeLists.txt      |  3 +-
+ .../ActiveAE/test/TestActiveAEEngineStats.cpp | 90 +++++++++++++++++++
+ 6 files changed, 153 insertions(+), 8 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index b1ea04f..01d4c0a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -141,14 +141,16 @@ void CEngineStats::Reset(unsigned int sampleRate, bool pcm)
+   m_sinkDelay.SetDelay(0.0);
+   m_sinkSampleRate = sampleRate;
+   m_bufferedSamples = 0;
++  m_sinkOwnPending = 0.0;
+   m_suspended = false;
+   m_pcmOutput = pcm;
+ }
+ 
+-void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples)
++void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples, double ownPending)
+ {
+   std::unique_lock lock(m_lock);
+   m_sinkDelay = status;
++  m_sinkOwnPending = ownPending;
+   if (samples > m_bufferedSamples)
+   {
+     CLog::Log(LOGERROR, "CEngineStats::UpdateSinkDelay - inconsistency in buffer time");
+@@ -157,6 +159,19 @@ void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples)
+     m_bufferedSamples -= samples;
+ }
+ 
++// Hades: the sink writes its own sound (its silence while a stream is paused or none sends, the
++// gap before a resumed stream) as the engine's: the write waits for room in the device, for as
++// long as the sound lasts. Meanwhile the delay that the sink said last has not got it, nor has
++// what the engine counts, and every measure of the sync taken then missed it: at a start, the
++// measures taken before the sink took the first packet put the sound ahead by that much (a frame
++// of passthrough, AC-3 32 ms), and the correction left the stream behind the picture by as much
++// as those measures weighed in the average (21 ms, under every threshold, for the whole film).
++void CEngineStats::SinkWrites(double ownPending)
++{
++  std::unique_lock lock(m_lock);
++  m_sinkOwnPending = ownPending;
++}
++
+ void CEngineStats::AddSamples(int samples, const std::list<CActiveAEStream*>& streams)
+ {
+   std::unique_lock lock(m_lock);
+@@ -172,6 +187,7 @@ void CEngineStats::GetDelay(AEDelayStatus& status)
+ {
+   std::unique_lock lock(m_lock);
+   status = m_sinkDelay;
++  status.delay += m_sinkOwnPending; // (Hades: SinkWrites())
+   if (m_pcmOutput)
+     status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
+   else
+@@ -248,6 +264,7 @@ void CEngineStats::GetDelay(AEDelayStatus& status, CActiveAEStream *stream)
+ {
+   std::unique_lock lock(m_lock);
+   status = m_sinkDelay;
++  status.delay += m_sinkOwnPending; // (Hades: SinkWrites())
+   status.delay += static_cast<double>(m_sinkLatency);
+   if (m_pcmOutput)
+     status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
+@@ -273,6 +290,7 @@ void CEngineStats::GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream)
+   std::unique_lock lock(m_lock);
+   AEDelayStatus status;
+   status = m_sinkDelay;
++  status.delay += m_sinkOwnPending; // (Hades: SinkWrites())
+   if (m_pcmOutput)
+     status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
+   else
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index fe4c208..a37450f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -206,7 +206,9 @@ class CEngineStats
+ {
+ public:
+   void Reset(unsigned int sampleRate, bool pcm);
+-  void UpdateSinkDelay(const AEDelayStatus& status, int samples);
++  void UpdateSinkDelay(const AEDelayStatus& status, int samples, double ownPending = 0.0);
++  //! Hades: the sink is writing this much (s) of its own sound (m_sinkOwnPending)
++  void SinkWrites(double ownPending);
+   void AddSamples(int samples, const std::list<CActiveAEStream*>& streams);
+   void GetDelay(AEDelayStatus& status);
+   void AddStream(unsigned int streamid);
+@@ -233,6 +235,9 @@ protected:
+   int m_bufferedSamples;
+   unsigned int m_sinkSampleRate;
+   AEDelayStatus m_sinkDelay;
++  //! Hades: what the sink writes, or has still to write, of its own sound (its silence, the gap
++  //! before a resumed stream), s: no other count has it until the device holds it
++  double m_sinkOwnPending{0.0};
+   bool m_suspended;
+   AEAudioFormat m_sinkFormat;
+   bool m_pcmOutput;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 369d03c..006e87e 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -1632,13 +1632,27 @@ void CActiveAESink::OutputResumeGap()
+   // in pauses of a frame of the stream at most, as a correction of the sync has them
+   const int silence = m_sampleOfSilence.pkt->pause_burst_ms;
+   const int frameMs = static_cast<int>(m_sinkFormat.m_streamInfo.GetDuration());
+-  for (int piece = AE::PTPAUSE::GapPiece(leftMs, frameMs); piece > 0 && !m_extError;
++  std::vector<int> pieces;
++  int gapMs = 0;
++  for (int piece = AE::PTPAUSE::GapPiece(leftMs, frameMs); piece > 0;
+        piece = AE::PTPAUSE::GapPiece(leftMs, frameMs))
+   {
+-    m_sampleOfSilence.pkt->pause_burst_ms = piece;
+-    OutputSamples(&m_sampleOfSilence);
++    pieces.push_back(piece);
++    gapMs += piece;
+     leftMs -= piece;
+   }
++  // The engine counted the gap as it reckoned it (CActiveAE::ResumeRawStream()) until now: from
++  // here, the device as it is and the whole gap that is still to be written. Each piece is taken
++  // off as the device holds it (OutputSamples()), and the gap is all counted while it is written.
++  m_ownAfter = gapMs / 1000.0;
++  m_stats->UpdateSinkDelay(status, 0, m_ownAfter);
++  for (size_t i = 0; i < pieces.size() && !m_extError; ++i)
++  {
++    m_ownAfter -= pieces[i] / 1000.0;
++    m_sampleOfSilence.pkt->pause_burst_ms = pieces[i];
++    OutputSamples(&m_sampleOfSilence);
++  }
++  m_ownAfter = 0.0;
+   m_sampleOfSilence.pkt->pause_burst_ms = silence;
+ }
+ 
+@@ -1714,6 +1728,20 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+     }
+   }
+ 
++  // Hades: the sink's own sound is in no count of the engine while it is written, and the write
++  // waits for room in the device (CEngineStats::SinkWrites()): it is counted until the device
++  // holds it, with what is left of a gap after it
++  const bool own{samples == &m_sampleOfSilence};
++  const auto ownLeft = [&](unsigned int framesLeft)
++  {
++    return (own && m_sinkFormat.m_sampleRate > 0
++                ? static_cast<double>(framesLeft) / m_sinkFormat.m_sampleRate
++                : 0.0) +
++           m_ownAfter;
++  };
++  if (own)
++    m_stats->SinkWrites(ownLeft(totalFrames));
++
+   int framesOrPackets;
+ 
+   while (frames > 0)
+@@ -1755,7 +1783,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+     m_sink->GetDelay(status);
+ 
+     if (m_requestedFormat.m_dataFormat != AE_FMT_RAW)
+-      m_stats->UpdateSinkDelay(status, samples->pool ? written : 0);
++      m_stats->UpdateSinkDelay(status, samples->pool ? written : 0, ownLeft(frames));
+   }
+ 
+   if (m_requestedFormat.m_dataFormat == AE_FMT_RAW)
+@@ -1768,7 +1796,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+     // (Hades: a packet left out for the sync was not counted by the engine, CActiveAE::RunStages())
+     const bool counted{samples->pool &&
+                        (samples->pkt->nb_samples > 0 || samples->pkt->pause_burst_ms > 0)};
+-    m_stats->UpdateSinkDelay(status, counted ? 1 : 0);
++    m_stats->UpdateSinkDelay(status, counted ? 1 : 0, ownLeft(0));
+   }
+ 
+   // Hades: a sound (anything but the sink's own silence) went to the device: the output is played
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index d5fc10a..e88ab64 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -238,6 +238,9 @@ protected:
+   bool m_extHeldPause{false};
+   //! Hades: it resumed: the pause to put before the next packet written (RESUMEGAP)
+   std::optional<SinkResumeGap> m_resumeGap;
++  //! Hades: of the gap before a resumed stream, what is left to write after the piece being
++  //! written (s, OutputResumeGap(); CEngineStats::SinkWrites())
++  double m_ownAfter{0.0};
+   bool m_extReserved{false};
+   std::chrono::duration<double> m_reservedCacheTotal{};
+   std::chrono::duration<double> m_reservedLatency{};
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+index e7df074..61d2add 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestActiveAEFlushRequest.cpp
++set(SOURCES TestActiveAEEngineStats.cpp
++            TestActiveAEFlushRequest.cpp
+             TestActiveAEResampleFFMPEG.cpp)
+ 
+ core_add_test_library(audioengine_activeae_test)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
+new file mode 100644
+index 0000000..3924d1a
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
+@@ -0,0 +1,90 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
++
++#include <list>
++
++#include <gtest/gtest.h>
++
++using namespace ActiveAE;
++
++namespace
++{
++// the delay as the engine has it now, in ms
++double DelayMs(CEngineStats& stats)
++{
++  AEDelayStatus status;
++  stats.GetDelay(status);
++  return status.GetDelay() * 1000;
++}
++
++AEDelayStatus Device(double ms)
++{
++  AEDelayStatus status;
++  status.SetDelay(ms / 1000);
++  return status;
++}
++
++void Ac3(CEngineStats& stats)
++{
++  stats.Reset(48000, false);
++  AEAudioFormat format;
++  format.m_dataFormat = AE_FMT_S16NE;
++  format.m_sampleRate = 48000;
++  format.m_streamInfo.m_type = CAEStreamInfo::STREAM_TYPE_AC3;
++  format.m_streamInfo.m_sampleRate = 48000;
++  format.m_streamInfo.m_repeat = 1;
++  stats.SetCurrentSinkFormat(format);
++}
++
++// (a test takes well under this, and the delay goes down as time passes)
++constexpr double SLACK_MS = 5;
++} // namespace
++
++// The sink's own sound is in the delay while it is written, and no more once the device has it
++TEST(TestActiveAEEngineStats, OwnSoundBeingWritten)
++{
++  CEngineStats stats;
++  Ac3(stats);
++  const std::list<CActiveAEStream*> none;
++  stats.UpdateSinkDelay(Device(200), 0);
++  stats.AddSamples(2, none); // two packets of the stream on their way to the sink
++  EXPECT_NEAR(DelayMs(stats), 264, SLACK_MS);
++  stats.SinkWrites(0.032); // the sink writes a frame of its silence before them
++  EXPECT_NEAR(DelayMs(stats), 296, SLACK_MS);
++  stats.UpdateSinkDelay(Device(200), 0); // the device holds it
++  EXPECT_NEAR(DelayMs(stats), 264, SLACK_MS);
++}
++
++// A gap of several pieces counts what is left of it after each piece the device holds
++TEST(TestActiveAEEngineStats, GapInPieces)
++{
++  CEngineStats stats;
++  Ac3(stats);
++  stats.UpdateSinkDelay(Device(50), 0, 0.080);
++  EXPECT_NEAR(DelayMs(stats), 130, SLACK_MS);
++  stats.UpdateSinkDelay(Device(82), 0, 0.048);
++  EXPECT_NEAR(DelayMs(stats), 130, SLACK_MS);
++  stats.UpdateSinkDelay(Device(130), 0, 0.0);
++  EXPECT_NEAR(DelayMs(stats), 130, SLACK_MS);
++}
++
++// PCM: the same, in samples
++TEST(TestActiveAEEngineStats, OwnSoundPcm)
++{
++  CEngineStats stats;
++  stats.Reset(48000, true);
++  const std::list<CActiveAEStream*> none;
++  stats.UpdateSinkDelay(Device(100), 0);
++  stats.AddSamples(480, none);
++  stats.SinkWrites(0.050);
++  EXPECT_NEAR(DelayMs(stats), 160, SLACK_MS);
++  stats.Reset(48000, true); // a new output has nothing of the old one
++  EXPECT_NEAR(DelayMs(stats), 0, SLACK_MS);
++}
+-- 
+2.53.0
+

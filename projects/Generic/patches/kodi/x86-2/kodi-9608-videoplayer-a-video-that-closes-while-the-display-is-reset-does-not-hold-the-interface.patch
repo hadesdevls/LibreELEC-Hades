@@ -1,0 +1,142 @@
+From 98766b40d0f62a53fedb848817a81c443f55f6a7 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:15:43 +0000
+Subject: [PATCH] VideoPlayer: a video that closes while the display is reset
+ does not hold the interface
+
+Closing a video gives the output back before the threads stop (CVideoPlayer::CloseFile():
+m_renderManager.UnInit(), then StopThread(), the interface waiting). With Dolby Vision the
+display is then reset and the audio engine of an HDMI output is suspended. The audio thread
+could be in CAudioSinkAE::AddPackets(), waiting for room that a suspended engine does not
+make: for the delay, its packet and 2 s more. AbortAddPackets() was not called at a close,
+and the next packet undoes it. Then CActiveAE::FreeStream() waited a second for an answer
+that a suspended engine cannot give, as it reads no message of its streams until it is
+back, and failed. The interface stood about 4 s (seen in logs of 1.2.3 and older builds,
+each time with the display lost during the close).
+
+CAudioSinkAE::AbortForClose() holds until the stream is made again: AddPackets() takes
+nothing more and a wait for room ends. CVideoPlayerAudio::CloseStream() calls it when the
+end is not played out, so a file that plays to its end closes as before. A suspended
+engine is given the stream to free without a wait: it frees it when it is back, in its
+order after the packets of the stream, as it did after the failed second.
+
+With the real engine and the player's audio sink on a simulated HDMI output, the audio
+thread ends 103 ms after the close where it took 1915 ms (what is left is the wait of the
+stream for a free buffer, at most 200 ms), and freeing the stream takes 0 ms where it took
+1000 ms and failed.
+---
+ .../cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 13 +++++++++++++
+ xbmc/cores/VideoPlayer/AudioSinkAE.cpp              | 12 +++++++++++-
+ xbmc/cores/VideoPlayer/AudioSinkAE.h                |  4 ++++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp         |  6 ++++++
+ 4 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 01d4c0a..877d76e 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -5875,6 +5875,19 @@ bool CActiveAE::FreeStream(IAEStream *stream, bool finish)
+   msg.stream = static_cast<CActiveAEStream*>(stream);
+   msg.finish = finish;
+ 
++  // Hades: a suspended engine (the display being reset, or the output yielded) reads no message of
++  // its streams until it is back (m_extDeferData), and the caller waited the whole second for an
++  // answer that could not come: the interface, when it closes a video while the display is reset.
++  // The stream is freed when the engine is back, in its order after its packets, as it was after
++  // that second.
++  if (m_stats.IsSuspended())
++  {
++    m_dataPort.SendOutMessage(CActiveAEDataProtocol::FREESTREAM, &msg, sizeof(MsgStreamFree));
++    CLog::Log(LOGINFO, "CActiveAE::FreeStream - the engine is suspended: the stream is freed "
++                       "when it is back");
++    return true;
++  }
++
+   Message *reply;
+   if (m_dataPort.SendOutMessageSync(CActiveAEDataProtocol::FREESTREAM, &reply, 1s, &msg,
+                                     sizeof(MsgStreamFree)))
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+index 3d07f6b..160f482 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+@@ -52,6 +52,7 @@ bool CAudioSinkAE::Create(const DVDAudioFrame &audioframe, AVCodecID codec, bool
+ 
+   // if passthrough isset do something else
+   std::unique_lock lock(m_critSection);
++  m_bClosing = false; // (Hades)
+   unsigned int options = needresampler && !audioframe.passthrough ? AESTREAM_FORCE_RESAMPLE : 0;
+   options |= AESTREAM_PAUSED;
+ 
+@@ -97,6 +98,9 @@ void CAudioSinkAE::Destroy(bool finish)
+ 
+ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
+ {
++  // (Hades: a stream being closed takes nothing more, AbortForClose())
++  if (m_bClosing)
++    return 0;
+   m_bAbort = false;
+ 
+   std::unique_lock lock(m_critSection);
+@@ -175,7 +179,7 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
+     lock.unlock();
+     KODI::TIME::Sleep(1ms);
+     lock.lock();
+-  } while (!m_bAbort);
++  } while (!m_bAbort && !m_bClosing);
+ 
+   m_playingPts = audioframe.pts + audioframe.duration - GetDelay();
+   m_timeOfPts = m_pClock->GetAbsoluteClock();
+@@ -256,6 +260,12 @@ void CAudioSinkAE::AbortAddPackets()
+   m_bAbort = true;
+ }
+ 
++void CAudioSinkAE::AbortForClose()
++{
++  m_bClosing = true;
++  m_bAbort = true;
++}
++
+ bool CAudioSinkAE::IsValidFormat(const DVDAudioFrame &audioframe)
+ {
+   if (!m_pAudioStream)
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.h b/xbmc/cores/VideoPlayer/AudioSinkAE.h
+index 965de3d..4bb4e88 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.h
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.h
+@@ -57,6 +57,9 @@ public:
+   void Flush();
+   void Drain();
+   void AbortAddPackets();
++  //! Hades: the stream is being closed: AddPackets() takes nothing more until Create(), and one
++  //! that waits for room ends now (AbortAddPackets() is undone by the next packet)
++  void AbortForClose();
+ 
+   double GetClock() override;
+   double GetClockSpeed() override;
+@@ -87,5 +90,6 @@ protected:
+   bool m_bPaused;
+ 
+   std::atomic_bool m_bAbort;
++  std::atomic_bool m_bClosing{false}; // (Hades: AbortForClose())
+   CDVDClock *m_pClock;
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index fc6043d..6100ec3 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -392,6 +392,12 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
+ 
+   // send abort message to the audio queue
+   m_messageQueue.Abort();
++  // Hades: and stop what the thread is giving the audio engine, when the end is not to be played
++  // out: it waited for room for as long as the delay, its packet and 2 s more, and with the engine
++  // suspended (the display reset as a video closes, the output of Dolby Vision given back) no room
++  // came, while the interface waited for this thread to end (about 4 s with FreeStream())
++  if (!bWait)
++    m_audioSink.AbortForClose();
+ 
+   CLog::Log(LOGINFO, "Waiting for audio thread to exit");
+ 
+-- 
+2.53.0
+

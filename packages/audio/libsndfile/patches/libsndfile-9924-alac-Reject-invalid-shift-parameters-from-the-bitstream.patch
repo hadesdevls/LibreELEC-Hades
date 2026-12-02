@@ -1,0 +1,200 @@
+From 75f3ae2f3dc1bad9f2a17548b0511ebeb9ebbdaa Mon Sep 17 00:00:00 2001
+From: David Seifert <soap@gentoo.org>
+Date: Tue, 27 Oct 2026 16:41:04 +0100
+Subject: [PATCH] alac: Reject invalid shift parameters from the bitstream
+
+Malformed CAF/ALAC files made the decoder shift by negative or
+out-of-range counts, or shift negative values left (#1202):
+
+- A magic cookie kb of 0 made the entropy decoder shift by 32. Accept
+  1 to 23, the range dyn_get_32bit () can handle.
+- chanBits, the bit depth minus the shifted bytes, could be 0, above
+  32, or wrapped around. Reject such frames.
+- mixBits is an 8-bit field used as a shift count. Reject 32 and up.
+- A denShift of 0 made 1 << (denshift - 1) a negative shift. Use no
+  rounding term then, as unpc_block () is already called with 0.
+- Left shifts of signed samples now use arith_shift_left ().
+
+alac_decode_block () ignored the decoder's status and returned a full
+block of stale samples after an error. Stop reading instead.
+
+Add cut-down reproducers from the issue to error_test.
+
+Fixes #1202.
+
+Upstream: https://github.com/libsndfile/libsndfile/commit/75f3ae2f3dc1bad9f2a17548b0511ebeb9ebbdaa
+(cherry picked from commit 75f3ae2f3dc1bad9f2a17548b0511ebeb9ebbdaa)
+[Hades: without tests/error_test.c, which the archive does not have or is not built.]
+---
+ src/ALAC/alac_decoder.c | 13 ++++++++++---
+ src/ALAC/dp_dec.c       |  2 +-
+ src/ALAC/matrix_dec.c   | 26 +++++++++++++-------------
+ src/alac.c              |  7 ++++++-
+ 4 files changed, 30 insertions(+), 18 deletions(-)
+
+diff --git a/src/ALAC/alac_decoder.c b/src/ALAC/alac_decoder.c
+index 41764531651c..738ed1d3a136 100644
+--- a/src/ALAC/alac_decoder.c
++++ b/src/ALAC/alac_decoder.c
+@@ -108,6 +108,8 @@ alac_decoder_init (ALAC_DECODER *p, void * inMagicCookie, uint32_t inMagicCookie
+ 
+ 		RequireAction (p->mConfig.compatibleVersion <= kALACVersion, return kALAC_IncompatibleVersion ;) ;
+ 		RequireAction ((p->mConfig.bitDepth >= 8 && p->mConfig.bitDepth <= 32), return kALAC_BadBitWidth ;) ;
++		// dyn_get_32bit () needs prefix + 1 + kb <= 32 with a prefix below MAX_PREFIX_32 (9).
++		RequireAction ((p->mConfig.kb >= 1 && p->mConfig.kb <= 23), return kALAC_ParamError ;) ;
+ 		RequireAction ((p->mMixBufferU != NULL) && (p->mMixBufferV != NULL) && (p->u.mPredictor != NULL),
+ 						status = kALAC_MemFullError ; goto Exit ;) ;
+ 	}
+@@ -208,6 +210,7 @@ alac_decode (ALAC_DECODER *p, struct BitBuffer * bits, int32_t * sampleBuffer, u
+ 				escapeFlag = headerByte & 0x1 ;
+ 
+ 				chanBits = p->mConfig.bitDepth - (bytesShifted * 8) ;
++				RequireAction (chanBits >= 1 && chanBits <= 32, status = kALAC_ParamError ; goto Exit ;) ;
+ 
+ 				// check for partial frame to override requested numSamples
+ 				if (partialFrame != 0)
+@@ -270,7 +273,7 @@ alac_decode (ALAC_DECODER *p, struct BitBuffer * bits, int32_t * sampleBuffer, u
+ 						for (i = 0 ; i < numSamples ; i++)
+ 						{
+ 							val = (int32_t) BitBufferRead (bits, (uint8_t) chanBits) ;
+-							val = (val << shift) >> shift ;
++							val = arith_shift_left (val, shift) >> shift ;
+ 							p->mMixBufferU [i] = val ;
+ 						}
+ 					}
+@@ -376,6 +379,10 @@ alac_decode (ALAC_DECODER *p, struct BitBuffer * bits, int32_t * sampleBuffer, u
+ 					// compressed frame, read rest of parameters
+ 					mixBits		= (uint8_t) BitBufferRead (bits, 8) ;
+ 					mixRes		= (int8_t) BitBufferRead (bits, 8) ;
++					RequireAction (mixBits < 32, status = kALAC_ParamError ; goto Exit ;) ;
++
++					// Not checked with the header: an uncompressed frame replaces chanBits with the bit depth.
++					RequireAction (chanBits >= 1 && chanBits <= 32, status = kALAC_ParamError ; goto Exit ;) ;
+ 
+ 					headerByte	= (uint8_t) BitBufferRead (bits, 8) ;
+ 					modeU		= headerByte >> 4 ;
+@@ -448,11 +455,11 @@ alac_decode (ALAC_DECODER *p, struct BitBuffer * bits, int32_t * sampleBuffer, u
+ 						for (i = 0 ; i < numSamples ; i++)
+ 						{
+ 							val = (int32_t) BitBufferRead (bits, (uint8_t) chanBits) ;
+-							val = (val << shift) >> shift ;
++							val = arith_shift_left (val, shift) >> shift ;
+ 							p->mMixBufferU [i] = val ;
+ 
+ 							val = (int32_t) BitBufferRead (bits, (uint8_t) chanBits) ;
+-							val = (val << shift) >> shift ;
++							val = arith_shift_left (val, shift) >> shift ;
+ 							p->mMixBufferV [i] = val ;
+ 						}
+ 					}
+diff --git a/src/ALAC/dp_dec.c b/src/ALAC/dp_dec.c
+index 0d1c10d53e8f..ecc592e82cc6 100644
+--- a/src/ALAC/dp_dec.c
++++ b/src/ALAC/dp_dec.c
+@@ -61,7 +61,7 @@ unpc_block (const int32_t * pc1, int32_t * out, int32_t num, int16_t * coefs, in
+ 	int32_t *			pout ;
+ 	int32_t				del, del0 ;
+ 	uint32_t			chanshift = 32 - chanbits ;
+-	int32_t				denhalf = 1 << (denshift - 1) ;
++	int32_t				denhalf = denshift ? 1 << (denshift - 1) : 0 ;
+ 
+ 	out [0] = pc1 [0] ;
+ 	if (numactive == 0)
+diff --git a/src/ALAC/matrix_dec.c b/src/ALAC/matrix_dec.c
+index bc1f028a99c0..f4a9ba7eaec7 100644
+--- a/src/ALAC/matrix_dec.c
++++ b/src/ALAC/matrix_dec.c
+@@ -86,8 +86,8 @@ unmix16 (const int32_t * u, int32_t * v, int32_t * out, uint32_t stride, int32_t
+ 		/* Conventional separated stereo. */
+ 		for (j = 0 ; j < numSamples ; j++)
+ 		{
+-			out [0] = u [j] << 16 ;
+-			out [1] = v [j] << 16 ;
++			out [0] = arith_shift_left (u [j], 16) ;
++			out [1] = arith_shift_left (v [j], 16) ;
+ 			out += stride ;
+ 		}
+ 	}
+@@ -164,8 +164,8 @@ unmix24 (const int32_t * u, int32_t * v, int32_t * out, uint32_t stride, int32_t
+ 				l = u [j] + v [j] - ((mixres * v [j]) >> mixbits) ;
+ 				r = l - v [j] ;
+ 
+-				out [0] = l << 8 ;
+-				out [1] = r << 8 ;
++				out [0] = arith_shift_left (l, 8) ;
++				out [1] = arith_shift_left (r, 8) ;
+ 				out += stride ;
+ 			}
+ 		}
+@@ -180,11 +180,11 @@ unmix24 (const int32_t * u, int32_t * v, int32_t * out, uint32_t stride, int32_t
+ 				l = u [j] ;
+ 				r = v [j] ;
+ 
+-				l = (l << shift) | (uint32_t) shiftUV [k + 0] ;
+-				r = (r << shift) | (uint32_t) shiftUV [k + 1] ;
++				l = arith_shift_left (l, shift) | (uint32_t) shiftUV [k + 0] ;
++				r = arith_shift_left (r, shift) | (uint32_t) shiftUV [k + 1] ;
+ 
+-				out [0] = l << 8 ;
+-				out [1] = r << 8 ;
++				out [0] = arith_shift_left (l, 8) ;
++				out [1] = arith_shift_left (r, 8) ;
+ 				out += stride ;
+ 			}
+ 		}
+@@ -192,8 +192,8 @@ unmix24 (const int32_t * u, int32_t * v, int32_t * out, uint32_t stride, int32_t
+ 		{
+ 			for (j = 0 ; j < numSamples ; j++)
+ 			{
+-				out [0] = u [j] << 8 ;
+-				out [1] = v [j] << 8 ;
++				out [0] = arith_shift_left (u [j], 8) ;
++				out [1] = arith_shift_left (v [j], 8) ;
+ 				out += stride ;
+ 			}
+ 		}
+@@ -250,8 +250,8 @@ unmix32 (const int32_t * u, int32_t * v, int32_t * out, uint32_t stride, int32_t
+ 			/* interleaving with shift */
+ 			for (j = 0, k = 0 ; j < numSamples ; j++, k += 2)
+ 			{
+-				out [0] = (u [j] << shift) | (uint32_t) shiftUV [k + 0] ;
+-				out [1] = (v [j] << shift) | (uint32_t) shiftUV [k + 1] ;
++				out [0] = arith_shift_left (u [j], shift) | (uint32_t) shiftUV [k + 0] ;
++				out [1] = arith_shift_left (v [j], shift) | (uint32_t) shiftUV [k + 1] ;
+ 				out += stride ;
+ 			}
+ 		}
+@@ -267,7 +267,7 @@ copyPredictorTo24 (const int32_t * in, int32_t * out, uint32_t stride, int32_t n
+ 
+ 	for (j = 0 ; j < numSamples ; j++)
+ 	{
+-		out [0] = in [j] << 8 ;
++		out [0] = arith_shift_left (in [j], 8) ;
+ 		out += stride ;
+ 	}
+ }
+diff --git a/src/alac.c b/src/alac.c
+index 042cf19517c5..690693f3c143 100644
+--- a/src/alac.c
++++ b/src/alac.c
+@@ -405,6 +405,7 @@ alac_decode_block (SF_PRIVATE *psf, ALAC_PRIVATE *plac)
+ {	ALAC_DECODER *pdec = &plac->u.decoder ;
+ 	uint32_t	packet_size ;
+ 	BitBuffer	bit_buffer ;
++	int32_t		error ;
+ 
+ 	packet_size = alac_reader_next_packet_size (plac->pakt_info) ;
+ 	if (packet_size == 0)
+@@ -427,7 +428,11 @@ alac_decode_block (SF_PRIVATE *psf, ALAC_PRIVATE *plac)
+ 
+ 	plac->input_data_pos += packet_size ;
+ 	plac->frames_this_block = 0 ;
+-	alac_decode (pdec, &bit_buffer, plac->buffer, plac->frames_per_block, &plac->frames_this_block) ;
++	if ((error = alac_decode (pdec, &bit_buffer, plac->buffer, plac->frames_per_block, &plac->frames_this_block)) != ALAC_noErr)
++	{	psf_log_printf (psf, "*** alac_decode() returned %s. ***\n", alac_error_string (error)) ;
++		plac->frames_this_block = 0 ;
++		return 0 ;
++		} ;
+ 
+ 	plac->partial_block_frames = 0 ;
+ 

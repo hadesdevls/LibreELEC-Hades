@@ -1,0 +1,61 @@
+From 532eed9990c45f67e3572201b88672a355e53d3d Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Tue, 14 Jul 2026 07:23:51 -0500
+Subject: [PATCH] net: Return an error from grub_net_resolve_address() on an
+ empty DNS reply
+
+grub_net_resolve_address() falls back to grub_net_dns_lookup() when
+the name is not a literal IPv4/IPv6 address. When the lookup succeeds
+(err == GRUB_ERR_NONE) but resolves to zero addresses, the function
+calls grub_error() -- which only records the error and returns the
+error code, it does not stop execution -- and then falls straight
+through to "*addr = addresses[0]; ... return GRUB_ERR_NONE;",
+discarding the very error it just raised.
+
+A DNS response is only processed by recv_dns_packet() (and
+*data->addresses populated) if it passes ID/flags/error-code
+validation, but *that* validation never inspects ancount: a
+well-formed reply from a malicious or compromised DNS server with
+ancount == 0 makes it all the way to
+"*data->addresses = grub_calloc (ancount, ...)" with ancount == 0,
+so *addresses becomes a zero-element allocation. addresses[0] then
+reads one element (up to sizeof(grub_net_network_level_address_t))
+past its end -- an out-of-bounds heap read -- and that garbage is
+copied into *addr and returned as a successful resolution. From
+there it flows into whatever the caller does with the resolved
+address (e.g. registering a network interface or route).
+
+This is a heap buffer over-read, reachable by any code path that
+resolves a hostname (as opposed to a literal address) against a
+DNS server able to return an empty, otherwise well-formed reply.
+
+Return the grub_error() result directly instead of discarding it.
+
+Found by fuzzing.
+
+Fixes: f0f4253cd
+Assisted-by: Claude:Sonnet-5
+
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Avnish Chouhan <avnish@linux.ibm.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/316>
+(cherry picked from commit 532eed9990c45f67e3572201b88672a355e53d3d)
+---
+ grub-core/net/net.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/grub-core/net/net.c b/grub-core/net/net.c
+--- a/grub-core/net/net.c
++++ b/grub-core/net/net.c
+@@ -580,8 +580,8 @@ grub_net_resolve_address (const char *name,
+   if (err)
+     return err;
+   if (!naddresses)
+-    grub_error (GRUB_ERR_NET_BAD_ADDRESS, N_("unresolvable address %s"),
+-		name);
++    return grub_error (GRUB_ERR_NET_BAD_ADDRESS, N_("unresolvable address %s"),
++                       name);
+   /* FIXME: use other results as well.  */
+   *addr = addresses[0];
+   grub_free (addresses);

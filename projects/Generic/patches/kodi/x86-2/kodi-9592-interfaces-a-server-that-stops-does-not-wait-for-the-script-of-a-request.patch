@@ -1,0 +1,148 @@
+From e99be156e77ba6ba37f763520aec4fcb96549109 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:34:00 +0000
+Subject: [PATCH] [interfaces] A server that stops does not wait for the script
+ of a request
+
+The web server answers a request for a WSGI web interface add-on by
+running its script and waiting for it with ExecuteSync(), for up to 30
+seconds. The request runs in the server's CStopScope, but this wait
+only polled the script. A script that waits for the application thread
+(a call of the xbmc module, a dialog, a built-in) kept the request, and
+so the stop of the web server, waiting until the 30 seconds were over,
+while the application thread that loads a profile, logs off or switches
+the web server off waited for that stop: Kodi stood still for up to 30
+seconds.
+
+ExecuteSync() now also ends when the stop of the calling thread's scope
+is set (CStopScope::Current()): the script is stopped without waiting,
+as at the timeout, and ECANCELED is returned. One asked for once the
+server is stopping is not started. Outside a scope nothing changes.
+---
+ .../generic/ScriptInvocationManager.cpp       | 22 +++++++++++++++++--
+ .../generic/ScriptInvocationManager.h         |  6 +++++
+ xbmc/messaging/ApplicationMessenger.cpp       |  5 +++++
+ xbmc/messaging/ApplicationMessenger.h         |  9 ++++++++
+ 4 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.cpp b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+index 32592e7..e9bda19 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.cpp
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+@@ -11,6 +11,8 @@
+ #include "interfaces/generic/ILanguageInvocationHandler.h"
+ #include "interfaces/generic/ILanguageInvoker.h"
+ #include "interfaces/generic/LanguageInvokerThread.h"
++#include "messaging/ApplicationMessenger.h"
++#include "threads/Event.h"
+ #include "threads/SystemClock.h"
+ #include "utils/FileUtils.h"
+ #include "utils/StringUtils.h"
+@@ -390,18 +392,34 @@ int CScriptInvocationManager::ExecuteSync(
+     uint32_t timeoutMs /* = 0 */,
+     bool waitShutdown /* = false */)
+ {
++  // Hades: a thread of a server that stops (CStopScope) does not wait for the script either: the
++  // script may wait for the app thread, which may be the one that waits for the server
++  CEvent* const stop = KODI::MESSAGING::CApplicationMessenger::CStopScope::Current();
++  if (stop && stop->Signaled())
++    return -1;
++
+   int scriptId = ExecuteAsync(script, languageInvoker, addon, arguments);
+   if (scriptId < 0)
+     return -1;
+ 
+   bool timeout = timeoutMs > 0;
++  bool stopped = false;
+   while ((!timeout || timeoutMs > 0) && IsRunning(scriptId))
+   {
+     unsigned int sleepMs = 100U;
+     if (timeout && timeoutMs < sleepMs)
+       sleepMs = timeoutMs;
+ 
+-    KODI::TIME::Sleep(std::chrono::milliseconds(sleepMs));
++    if (stop)
++    {
++      if (stop->Wait(std::chrono::milliseconds(sleepMs)))
++      {
++        stopped = true;
++        break;
++      }
++    }
++    else
++      KODI::TIME::Sleep(std::chrono::milliseconds(sleepMs));
+ 
+     if (timeout)
+       timeoutMs -= sleepMs;
+@@ -410,7 +428,7 @@ int CScriptInvocationManager::ExecuteSync(
+   if (IsRunning(scriptId))
+   {
+     Stop(scriptId, waitShutdown);
+-    return ETIMEDOUT;
++    return stopped ? ECANCELED : ETIMEDOUT;
+   }
+ 
+   return 0;
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.h b/xbmc/interfaces/generic/ScriptInvocationManager.h
+index 29d1336..b0e7257 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.h
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.h
+@@ -84,6 +84,9 @@ public:
+   * \param timeout (Optional) Timeout (in milliseconds) for the script's execution
+   * \param waitShutdown (Optional) Whether to wait when having to forcefully stop the script's execution or not.
+   * \return -1 if an error occurred, 0 if the script terminated or ETIMEDOUT if the given timeout expired
++  * (Hades) In a thread of a server (KODI::MESSAGING::CApplicationMessenger::CStopScope), the wait
++  * also ends once the server stops: -1 if it had stopped before, ECANCELED if the script is stopped
++  * for it (as at the timeout).
+   */
+   int ExecuteSync(const std::string& script,
+                   const ADDON::AddonPtr& addon = ADDON::AddonPtr(),
+@@ -106,6 +109,9 @@ public:
+   * \param timeout (Optional) Timeout (in milliseconds) for the script's execution
+   * \param waitShutdown (Optional) Whether to wait when having to forcefully stop the script's execution or not.
+   * \return -1 if an error occurred, 0 if the script terminated or ETIMEDOUT if the given timeout expired
++  * (Hades) In a thread of a server (KODI::MESSAGING::CApplicationMessenger::CStopScope), the wait
++  * also ends once the server stops: -1 if it had stopped before, ECANCELED if the script is stopped
++  * for it (as at the timeout).
+   */
+   int ExecuteSync(const std::string& script,
+                   const std::shared_ptr<ILanguageInvoker>& languageInvoker,
+diff --git a/xbmc/messaging/ApplicationMessenger.cpp b/xbmc/messaging/ApplicationMessenger.cpp
+index 2c0a62e..88933df 100644
+--- a/xbmc/messaging/ApplicationMessenger.cpp
++++ b/xbmc/messaging/ApplicationMessenger.cpp
+@@ -229,6 +229,11 @@ CApplicationMessenger::CStopScope::~CStopScope()
+   t_stop = m_previous;
+ }
+ 
++CEvent* CApplicationMessenger::CStopScope::Current()
++{
++  return t_stop;
++}
++
+ bool CApplicationMessenger::Enqueue(ThreadMessage* msg)
+ {
+   {
+diff --git a/xbmc/messaging/ApplicationMessenger.h b/xbmc/messaging/ApplicationMessenger.h
+index 8936183..976fc43 100644
+--- a/xbmc/messaging/ApplicationMessenger.h
++++ b/xbmc/messaging/ApplicationMessenger.h
+@@ -360,6 +360,15 @@ public:
+     CStopScope(const CStopScope&) = delete;
+     CStopScope& operator=(const CStopScope&) = delete;
+ 
++    /*!
++     * \brief The stop of the scope of this thread, or nullptr outside one
++     *
++     * For a wait of a thread in a scope that is not a message, but may end only once the app
++     * thread goes on (a script that it runs, CScriptInvocationManager::ExecuteSync()): that wait
++     * ends too once stop is set.
++     */
++    static CEvent* Current();
++
+   private:
+     CEvent* m_previous;
+   };
+-- 
+2.53.0
+

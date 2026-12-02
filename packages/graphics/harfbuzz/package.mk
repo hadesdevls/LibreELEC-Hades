@@ -5,7 +5,7 @@
 PKG_NAME="harfbuzz"
 PKG_VERSION="15.2.0"
 PKG_SHA256="e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb"
-PKG_LICENSE="MIT"
+PKG_LICENSE="MIT-Modern-Variant"
 PKG_SITE="http://www.freedesktop.org/wiki/Software/HarfBuzz"
 PKG_URL="https://github.com/harfbuzz/harfbuzz/releases/download/${PKG_VERSION}/harfbuzz-${PKG_VERSION}.tar.xz"
 PKG_DEPENDS_TARGET="toolchain cairo freetype glib"

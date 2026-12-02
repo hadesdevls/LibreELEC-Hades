@@ -1,0 +1,74 @@
+From 97a73f7461062d0ab289b1c70a697c1b9e307b9d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:26:27 +0000
+Subject: [PATCH] [VideoPlayer] FFmpeg's decoders are given the key flag of the
+ demuxer's packet
+
+CDVDVideoCodecFFmpeg::AddData() made its AVPacket from the DemuxPacket with the data, the times and the side
+data, and without the flags of the packet that FFmpeg's demuxer had read: no packet reached a decoder as a key
+packet. Decoders of formats whose frames carry no type take their key frames from it, as FFmpeg's own tools give it
+to them: Microsoft RLE, Autodesk RLE, QuickTime Animation and Graphics, RPZA, Microsoft Video 1, CineForm, TechSmith
+Screen Codec 2, UltiMotion, Bink, AGM, IFF and animated WebP marked no picture key in Kodi, which drops the pictures
+of a decoder until one is marked key, so none of their pictures was shown (an AVI of MS RLE opened and ended at once).
+Others decode a key packet differently: Flash Screen Video 2 keeps its key frames as the base of the frames that
+follow, ZeroCodec and PDV do not add a key frame to the one before, and APNG does not blend it over the one before.
+
+FFmpeg's demuxer now says whether a packet is a key packet (DemuxPacket::keyFrame, a member of Kodi's own packet,
+not of the add-on interface), and AddData() sets AV_PKT_FLAG_KEY on the AVPacket it gives. A packet copied to be
+given again after a drain (CDrainRestart) keeps it (av_packet_clone()). Packets of other demuxers (input stream
+add-ons) are given without it, as before. H.264, HEVC, MPEG-2, VC-1, VP8, VP9 and AV1 do not read the flag.
+---
+ .../VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp     | 5 +++++
+ xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp       | 2 ++
+ xbmc/cores/VideoPlayer/Interface/DemuxPacket.h              | 6 ++++++
+ 3 files changed, 13 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 86f7e3a..5b63722 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1609,6 +1609,11 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket &packet)
+                    : static_cast<int64_t>(packet.pts / DVD_TIME_BASE * AV_TIME_BASE);
+   avpkt->side_data = static_cast<AVPacketSideData*>(packet.pSideData);
+   avpkt->side_data_elems = packet.iSideDataElems;
++  // Hades: the demuxer's key flag, from which the decoders of formats without a frame type of
++  // their own take their key frames (without it no picture of theirs was ever shown here) and by
++  // which some decode a key packet (DemuxPacket::keyFrame)
++  if (packet.keyFrame)
++    avpkt->flags |= AV_PKT_FLAG_KEY;
+ 
+   const bool sendAgain =
+       SendPacket(avpkt, {packet.dts, packet.m_ptsOffset, packet.recoveryPoint, packet.decodeOnly});
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 0388c17..ca31804 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -2996,6 +2996,8 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+ #endif
+           pPacket->duration = DVD_SEC_TO_TIME((double)m_pkt.pkt.duration * stream->time_base.num /
+                                               stream->time_base.den);
++          // Hades: whether decoding can start at this packet (DemuxPacket::keyFrame)
++          pPacket->keyFrame = (m_pkt.pkt.flags & AV_PKT_FLAG_KEY) != 0;
+ 
+ #ifdef HAVE_DVBRIDGE
+           // A packet of two joined tracks says when its enhancement access unit is presented by
+diff --git a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+index 424f745..439eb56 100644
+--- a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
++++ b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+@@ -50,6 +50,12 @@ extern "C"
+     //! DVDInputStreams/BlurayPreroll.h)
+     bool decodeOnly{false};
+ 
++    //! @brief Hades: FFmpeg's demuxer gives this packet as one that decoding can start at
++    //! (AV_PKT_FLAG_KEY), for FFmpeg's decoders: those of formats without a frame type of their
++    //! own take their key frames from it (Microsoft RLE, QuickTime Graphics, Bink and others), and
++    //! some decode a key packet differently (Flash Screen Video 2, ZeroCodec, PDV, APNG).
++    bool keyFrame{false};
++
+     //! @brief Empty packet replacing input the demuxer read and dropped.
+     bool m_inputDropped{false};
+   };
+-- 
+2.53.0
+

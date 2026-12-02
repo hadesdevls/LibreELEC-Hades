@@ -1,0 +1,52 @@
+From c69954c34522c53234dfd43fa7a0cb3b02f39e47 Mon Sep 17 00:00:00 2001
+From: yefei5 <yefei5@xiaomi.com>
+Date: Thu, 8 Oct 2026 11:27:29 +0800
+Subject: [PATCH] avformat/rmdec: reset audio deinterleave state on seek
+
+rm_read_seek() clears rm->audio_pkt_cnt but leaves the per-stream
+ast->sub_packet_cnt and ast->audiotimestamp untouched. For the
+interleaved deinterleavers (GENR / INT4 / SIPR) a stale sub_packet_cnt
+makes the next block complete after only (h - sub_packet_cnt) new rm
+packets, so it keeps pre-seek payload in the remaining descramble slots
+and loses its container timestamp.
+
+519ebb5ee5 added rm_read_seek() for the same problem (ticket #1605) but
+only reset the output counter, not the assembly progress.
+
+Signed-off-by: yefei5 <yefei5@xiaomi.com>
+(cherry picked from commit c69954c34522c53234dfd43fa7a0cb3b02f39e47)
+
+---
+ libavformat/rmdec.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/libavformat/rmdec.c b/libavformat/rmdec.c
+index 4a8e2f08dfa3ba78c3f4cbcebb5006716d158bfa..40090489811845fc1704b966bc486c82c6b78a72 100644
+--- a/libavformat/rmdec.c
++++ b/libavformat/rmdec.c
+@@ -1160,10 +1160,25 @@ static int rm_read_seek(AVFormatContext *s, int stream_index,
+                         int64_t pts, int flags)
+ {
+     RMDemuxContext *rm = s->priv_data;
++    unsigned int i;
+ 
+     if (ff_seek_frame_binary(s, stream_index, pts, flags) < 0)
+         return -1;
+     rm->audio_pkt_cnt = 0;
++
++    /* A stale sub_packet_cnt makes the first interleave block after the
++     * seek reuse pre-seek payload in the remaining descramble slots and
++     * lose its container timestamp, which also shifts all following
++     * block boundaries. */
++    for (i = 0; i < s->nb_streams; i++) {
++        AVStream *st  = s->streams[i];
++        RMStream *ast = st->priv_data;
++
++        if (ast && st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
++            ast->sub_packet_cnt = 0;
++            ast->audiotimestamp = AV_NOPTS_VALUE;
++        }
++    }
+     return 0;
+ }
+ 

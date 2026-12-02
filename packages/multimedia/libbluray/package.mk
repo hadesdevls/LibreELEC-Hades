@@ -4,11 +4,14 @@
 
 PKG_NAME="libbluray"
 # also bump packages/addons/tools/jre.zulu/package.mk
-PKG_VERSION="1.5.0"
-PKG_SHA256="f676408e91a5d321abf8b8d4dfdae36205c297dab5c54c3ec519639025f474a2"
+PKG_VERSION="1.5.2"
+PKG_SHA256="c7e2d9946132335fd19390831df289a5a6bcc32c432d6661a01da24c0817c072"
 PKG_LICENSE="LGPL-2.1-or-later"
 PKG_SITE="https://www.videolan.org/developers/libbluray.html"
-PKG_URL="http://download.videolan.org/pub/videolan/libbluray/${PKG_VERSION}/${PKG_NAME}-${PKG_VERSION}.tar.xz"
+# Hades: VideoLAN tagged 1.5.1 and 1.5.2 but has put no archive after 1.5.0 on its download server, so this
+# is the archive of the tag, from its repository. It has no contrib/libudfread (a submodule), which is only
+# built where the system has no libudfread; here the libudfread package is found first.
+PKG_URL="https://code.videolan.org/videolan/${PKG_NAME}/-/archive/${PKG_VERSION}/${PKG_NAME}-${PKG_VERSION}.tar.bz2"
 PKG_DEPENDS_TARGET="toolchain fontconfig freetype libxml2 libudfread libseccomp"
 # libseccomp is not installed to the sysroot (its recipe): hades-bdj-host finds it here
 PKG_DEPENDS_CONFIG="libseccomp"

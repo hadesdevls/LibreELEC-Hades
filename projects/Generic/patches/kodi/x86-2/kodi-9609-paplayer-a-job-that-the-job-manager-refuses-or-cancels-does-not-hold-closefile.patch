@@ -1,0 +1,381 @@
+From b99577a9bbdc3f1583a01197c2d67cb882579aad Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:17:46 +0000
+Subject: [PATCH] paplayer: a job that the job manager refuses or cancels does
+ not hold CloseFile()
+
+PAPlayer counted its jobs (OpenFile() and QueueNextFile()) from their submission to
+OnJobComplete(), and CloseFile() waited for the count to be 0. The job manager tells nothing of a job that it
+refuses (it no longer runs: Kodi stops) and calls OnJobAbort(), which PAPlayer did not
+have, for one that it cancels (CancelJobs(), as Kodi stops): the count stayed at 1 and
+CloseFile() waited for good, so that Kodi did not end if it was stopped near a change of
+track. Counting OnJobAbort() would not do: a job cancelled while it runs goes on, and
+CloseFile() would let the player go while QueueNextFileEx() still used it.
+
+CPendingJobs counts each job for as long as it exists: a token lives in its function, and
+the job manager frees a job when it refuses it, when it cancels it in the queue, and when
+it has run. CloseFile() waits on it; PAPlayer is no longer a job callback.
+
+TestPendingJobs runs with the real job manager: a job that runs, one refused, one
+cancelled in the queue and one cancelled while it runs (the wait ends after it has run).
+Counted to OnJobComplete(), as before, the refused and the cancelled one stay pending.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp             |  35 ++---
+ xbmc/cores/paplayer/PAPlayer.h               |  10 +-
+ xbmc/cores/paplayer/PendingJobs.h            |  71 ++++++++++
+ xbmc/cores/paplayer/test/CMakeLists.txt      |   3 +-
+ xbmc/cores/paplayer/test/TestPendingJobs.cpp | 142 +++++++++++++++++++
+ 5 files changed, 227 insertions(+), 34 deletions(-)
+ create mode 100644 xbmc/cores/paplayer/PendingJobs.h
+ create mode 100644 xbmc/cores/paplayer/test/TestPendingJobs.cpp
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 38e4a16..84878b4 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -220,10 +220,10 @@ bool PAPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
+     // A new playback request; the queue is no longer exhausted. Nothing else clears this, so
+     // a reused player would otherwise carry it into the next song.
+     m_isFinished = false;
+-    m_jobCounter++;
+   }
+-  CServiceBroker::GetJobManager()->Submit([=, this]() { QueueNextFileEx(file, false); }, this,
+-                                          CJob::PRIORITY_NORMAL);
++  // Hades: pending while the job exists (CPendingJobs, as QueueNextFile())
++  CServiceBroker::GetJobManager()->Submit([=, this, pending = m_jobs.Begin()]()
++                                          { QueueNextFileEx(file, false); }, CJob::PRIORITY_NORMAL);
+ 
+   std::unique_lock lock(m_streamsLock);
+   if (m_streams.size() == 2)
+@@ -301,12 +301,10 @@ void PAPlayer::UpdateCrossfadeTime(const CFileItem& file)
+ 
+ bool PAPlayer::QueueNextFile(const CFileItem &file)
+ {
+-  {
+-    std::unique_lock lock(m_streamsLock);
+-    m_jobCounter++;
+-  }
+-  CServiceBroker::GetJobManager()->Submit([this, file]() { QueueNextFileEx(file, true); }, this,
+-                                          CJob::PRIORITY_NORMAL);
++  // Hades: pending while the job exists, also when the job manager refuses or cancels it
++  // (CPendingJobs)
++  CServiceBroker::GetJobManager()->Submit([this, file, pending = m_jobs.Begin()]()
++                                          { QueueNextFileEx(file, true); }, CJob::PRIORITY_NORMAL);
+ 
+   return true;
+ }
+@@ -584,16 +582,8 @@ bool PAPlayer::CloseFile(bool reopen)
+   /* wait for the thread to terminate */
+   StopThread(true);//true - wait for end of thread
+ 
+-  // wait for any pending jobs to complete
+-  {
+-    std::unique_lock lock(m_streamsLock);
+-    while (m_jobCounter > 0)
+-    {
+-      lock.unlock();
+-      m_jobEvent.Wait(100ms);
+-      lock.lock();
+-    }
+-  }
++  // wait for any pending jobs to complete (Hades: or to be let go, CPendingJobs)
++  m_jobs.WaitForNone();
+   // no decoder reads now: the next file of this player reads as usual
+   m_abortReads = false;
+   CServiceBroker::GetDataCacheCore().Reset();
+@@ -1262,13 +1252,6 @@ void PAPlayer::UpdateGUIData(StreamInfo *si)
+   CServiceBroker::GetDataCacheCore().SignalAudioInfoChange();
+ }
+ 
+-void PAPlayer::OnJobComplete(unsigned int jobID, bool success, CJob *job)
+-{
+-  std::unique_lock lock(m_streamsLock);
+-  m_jobCounter--;
+-  m_jobEvent.Set();
+-}
+-
+ void PAPlayer::CloseFileCB(StreamInfo &si)
+ {
+   IPlayerCallback *cb = &m_callback;
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 1be96c6..dd85161 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -9,9 +9,9 @@
+ #pragma once
+ 
+ #include "AudioDecoder.h"
++#include "PendingJobs.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/IPlayer.h"
+-#include "jobs/IJobCallback.h"
+ #include "threads/CriticalSection.h"
+ #include "threads/Thread.h"
+ 
+@@ -24,7 +24,7 @@ class IAEStream;
+ class CFileItem;
+ class CProcessInfo;
+ 
+-class PAPlayer : public IPlayer, public CThread, public IJobCallback
++class PAPlayer : public IPlayer, public CThread
+ {
+ friend class CQueueNextFileJob;
+ public:
+@@ -56,9 +56,6 @@ public:
+   int GetAudioStream() override;
+   void SetAudioStream(int iStream) override;
+ 
+-  // implementation of IJobCallback
+-  void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
+-
+   struct
+   {
+     char         m_codec[21];
+@@ -143,8 +140,7 @@ private:
+   mutable CCriticalSection m_streamsLock; /* lock for the stream list */
+   StreamList          m_streams;             /* playing streams */
+   StreamList          m_finishing;           /* finishing streams */
+-  int m_jobCounter = 0;
+-  CEvent              m_jobEvent;
++  PAPLAYER::CPendingJobs m_jobs; /* (Hades) the jobs given to the job manager */
+   /* Hades: true while CloseFile() runs: a read of a decoder that waits for its source (a pipe of
+      AirTunes, a network cache) ends, and an open or a stream that fails because of it does not
+      advance the playlist */
+diff --git a/xbmc/cores/paplayer/PendingJobs.h b/xbmc/cores/paplayer/PendingJobs.h
+new file mode 100644
+index 0000000..0dabb79
+--- /dev/null
++++ b/xbmc/cores/paplayer/PendingJobs.h
+@@ -0,0 +1,71 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <condition_variable>
++#include <memory>
++#include <mutex>
++
++namespace PAPLAYER
++{
++
++/*!
++ * \brief Hades: the jobs that PAPlayer gives the job manager, each counted for as long as it exists
++ *
++ * PAPlayer counted a job from its submission to OnJobComplete(), and CloseFile() waited for the count
++ * to come back to 0. The job manager tells nothing of a job that it refuses (it no longer runs: Kodi
++ * stops) and does not complete one that it cancels (CancelJobs(), as Kodi stops: OnJobAbort(), which
++ * PAPlayer did not have), so the count stayed at 1 and CloseFile() waited for good. And a cancelled
++ * job that is running goes on: a wait that ended at its OnJobAbort() would let the player go while
++ * the job still used it.
++ *
++ * A token lives in the function of the job. The job manager frees a job when it refuses it, when it
++ * cancels it before it ran, and when it has run: what is counted is what exists, and nothing that is
++ * waited for runs after the wait.
++ */
++class CPendingJobs
++{
++public:
++  //! A job begins: it is pending while the token, or a copy of it, exists
++  std::shared_ptr<void> Begin()
++  {
++    std::unique_lock lock(m_lock);
++    ++m_count;
++    // (the deleter runs for the null that the token owns)
++    return std::shared_ptr<void>(nullptr, [this](void*) { End(); });
++  }
++
++  //! Waits until no job is pending
++  void WaitForNone()
++  {
++    std::unique_lock lock(m_lock);
++    m_none.wait(lock, [this] { return m_count == 0; });
++  }
++
++  int Pending()
++  {
++    std::unique_lock lock(m_lock);
++    return m_count;
++  }
++
++private:
++  void End()
++  {
++    std::unique_lock lock(m_lock);
++    --m_count;
++    // under the lock: the one that waits may let this go as soon as it has it
++    m_none.notify_all();
++  }
++
++  std::mutex m_lock;
++  std::condition_variable m_none;
++  int m_count{0};
++};
++
++} // namespace PAPLAYER
+diff --git a/xbmc/cores/paplayer/test/CMakeLists.txt b/xbmc/cores/paplayer/test/CMakeLists.txt
+index c71a1dc..85c0ddd 100644
+--- a/xbmc/cores/paplayer/test/CMakeLists.txt
++++ b/xbmc/cores/paplayer/test/CMakeLists.txt
+@@ -1,3 +1,4 @@
+-set(SOURCES TestPcmFrameConverter.cpp)
++set(SOURCES TestPcmFrameConverter.cpp
++            TestPendingJobs.cpp)
+ 
+ core_add_test_library(paplayer_test)
+diff --git a/xbmc/cores/paplayer/test/TestPendingJobs.cpp b/xbmc/cores/paplayer/test/TestPendingJobs.cpp
+new file mode 100644
+index 0000000..f66e00c
+--- /dev/null
++++ b/xbmc/cores/paplayer/test/TestPendingJobs.cpp
+@@ -0,0 +1,142 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/paplayer/PendingJobs.h"
++#include "jobs/IJobCallback.h"
++#include "jobs/JobManager.h"
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <future>
++#include <mutex>
++#include <thread>
++
++#include <gtest/gtest.h>
++
++using namespace PAPLAYER;
++using namespace std::chrono_literals;
++
++namespace
++{
++// How PAPlayer counted up to 1.2.3: from the submission to OnJobComplete()
++class CountedToComplete : public IJobCallback
++{
++public:
++  void Submit(CJobManager& jobs, CJob::PRIORITY priority)
++  {
++    {
++      std::unique_lock lock(m_lock);
++      ++m_count;
++    }
++    jobs.Submit([]() {}, this, priority);
++  }
++  void OnJobComplete(unsigned int, bool, CJob*) override
++  {
++    std::unique_lock lock(m_lock);
++    --m_count;
++  }
++  int Pending()
++  {
++    std::unique_lock lock(m_lock);
++    return m_count;
++  }
++
++private:
++  std::mutex m_lock;
++  int m_count{0};
++};
++
++// (no job pending within that time; it does not wait past it)
++bool WaitFor(CPendingJobs& pending, std::chrono::milliseconds most)
++{
++  const auto end = std::chrono::steady_clock::now() + most;
++  while (pending.Pending() > 0 && std::chrono::steady_clock::now() < end)
++    std::this_thread::sleep_for(5ms);
++  return pending.Pending() == 0;
++}
++} // namespace
++
++// A job that runs is pending until it has run
++TEST(TestPendingJobs, AJobThatRuns)
++{
++  CJobManager jobs;
++  CPendingJobs pending;
++  std::atomic<bool> ran{false};
++  jobs.Submit([&ran, token = pending.Begin()]() { ran = true; }, CJob::PRIORITY_NORMAL);
++  EXPECT_TRUE(WaitFor(pending, 5s));
++  EXPECT_TRUE(ran);
++  jobs.CancelJobs();
++}
++
++// Refused (Kodi stops): not pending. Counted to OnJobComplete(), it stayed pending for good
++TEST(TestPendingJobs, ARefusedJob)
++{
++  CJobManager jobs;
++  jobs.CancelJobs();
++  CPendingJobs pending;
++  jobs.Submit([token = pending.Begin()]() {}, CJob::PRIORITY_NORMAL);
++  EXPECT_EQ(0, pending.Pending());
++  EXPECT_TRUE(WaitFor(pending, 1s));
++
++  CountedToComplete before;
++  before.Submit(jobs, CJob::PRIORITY_NORMAL);
++  EXPECT_EQ(1, before.Pending()); // what CloseFile() waited for
++}
++
++// Cancelled before it ran (Kodi stops): not pending, and it never runs
++TEST(TestPendingJobs, AJobCancelledInTheQueue)
++{
++  CJobManager jobs;
++  jobs.PauseJobs(); // the jobs that can be paused wait in the queue
++  CPendingJobs pending;
++  std::atomic<bool> ran{false};
++  jobs.Submit([&ran, token = pending.Begin()]() { ran = true; }, CJob::PRIORITY_LOW_PAUSABLE);
++  CountedToComplete before;
++  before.Submit(jobs, CJob::PRIORITY_LOW_PAUSABLE);
++  EXPECT_EQ(1, pending.Pending());
++  jobs.CancelJobs();
++  EXPECT_TRUE(WaitFor(pending, 1s));
++  EXPECT_FALSE(ran);
++  EXPECT_EQ(1, before.Pending()); // what CloseFile() waited for
++}
++
++// Cancelled while it runs: pending until it has run, not only until it was cancelled
++TEST(TestPendingJobs, AJobCancelledWhileItRuns)
++{
++  CJobManager jobs;
++  CPendingJobs pending;
++  std::mutex lock;
++  std::condition_variable wake;
++  bool started = false, go = false;
++  std::atomic<bool> finished{false};
++  jobs.Submit(
++      [&, token = pending.Begin()]()
++      {
++        std::unique_lock l(lock);
++        started = true;
++        wake.notify_all();
++        wake.wait(l, [&] { return go; });
++        finished = true;
++      },
++      CJob::PRIORITY_NORMAL);
++  {
++    std::unique_lock l(lock);
++    ASSERT_TRUE(wake.wait_for(l, 5s, [&] { return started; }));
++  }
++  auto cancel = std::async(std::launch::async, [&jobs] { jobs.CancelJobs(); });
++  EXPECT_FALSE(WaitFor(pending, 300ms)); // still running
++  {
++    std::unique_lock l(lock);
++    go = true;
++    wake.notify_all();
++  }
++  pending.WaitForNone();
++  EXPECT_TRUE(finished);
++  cancel.wait();
++}
+-- 
+2.53.0
+

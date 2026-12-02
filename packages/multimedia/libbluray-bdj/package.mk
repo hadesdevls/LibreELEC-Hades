@@ -4,51 +4,61 @@
 
 # The Java part of libbluray for BD-J menus: libbluray-j2se-<version>.jar and
 # libbluray-awt-j2se-<version>.jar in /usr/share/java, where the library looks for them
-# (../share/java next to it). No Java runtime: the user installs "JRE for BD-J menus"
-# (tools.jre.zulu, a Zulu 8) from LibreELEC's repository.
+# (../share/java next to it). Only the isolated service of hades-bdj runs them, with the runtime of
+# openjdk: libbluray loads no JVM in any other process (bdj_sandbox_check), and that service has its
+# JAVA_HOME set and no access to /storage, where an add-on with a Java runtime would be.
 #
 # libbluray takes only the jar of its own version, because the two halves call each other by
 # signature (1.5.0 changed the constructor of org.videolan.TIMark that the native side calls). So
 # the jar is built here from the archive and the patches of packages/multimedia/libbluray: the
-# version in its name and its Java code are those of the library of the image. The add-on brings
-# the jar of the libbluray it was built with (1.4.0 in tools.jre.zulu-12.80.7.0), which cannot
-# work with this one; libbluray-9036 makes the library look here when the add-on's LIBBLURAY_CP
-# holds no jar of its version.
+# version in its name and its Java code are those of the library of the image.
 #
-# A package of its own, not -Dbdj_jar=enabled in libbluray's recipe: the library of the image stays
-# as it is. The JDK that compiles the jar is given to meson as jdk_home, and libbluray writes that
-# path into the library as a place to load a JVM from (JDK_HOME, src/libbluray/bdj/bdj.c): a path
-# of the build host would end up in the image, and the library would look for a JVM there. The
-# library that is built here beside the jar is not installed.
+# It is compiled by the javac of openjdk, and no Java of the build host takes part. openjdk is
+# built before this package; the JDK that it makes for the build host on the way (buildjdk) has the
+# compiler, and the one of the image leaves its classes in jdk/modules. The compiler takes those
+# instead of its own, which are not all the modules: libbluray's java.awt, java.io and sun classes
+# go inside those of the runtime (--patch-module) and extend or call internal classes of it. If one
+# is not there any more, the build stops, not a disc.
 #
-# After LibreELEC's jre-libbluray (packages/addons/addon-depends/jre-depends), which compiles the
-# jar of its add-on with Azul's JDK 8; here, the JDK 8 of the build host (Ubuntu:
-# openjdk-8-jdk-headless, and ant), named, never what is first on PATH (OpenJDK 25 there, for
-# Kodi's build). With a javac older than 9, libbluray's build compiles its classes for Java 1.4 and
-# ASM for 1.5 (class files of version 48 and 49), as build.xml intends; a newer javac would take
-# 1.8 without --release and could link to methods that Java 8 does not have.
+# The class files are of version 52 (Java 8), the oldest that this javac makes, and the one that
+# libbluray's meson.build chooses for a javac as new as this. build.xml, which needs ant (and ant
+# needs a Java with more modules than that JDK has), is not used: what it does is done here, and the
+# build stops if it changes.
 
 . $(get_pkg_directory libbluray)/package.mk
+# libbluray's recipe sets the meson options of the library. This package is built by hand
+# (PKG_TOOLCHAIN="manual"), and LibreELEC stops a manual build if an option of another toolchain is
+# defined at all (check_toolchain_config in config/functions), so they are taken out, not emptied
+unset PKG_MESON_OPTS_TARGET
+
+# the archive of libbluray, as its recipe names it (before its name changes to this package's)
+PKG_SOURCE_NAME_LIBBLURAY="${PKG_URL##*/}"
 
 PKG_NAME="libbluray-bdj"
 PKG_LICENSE="LGPL-2.1-or-later AND BSD-3-Clause"
 PKG_LONGDESC="The Java part of libbluray for BD-J menus, built from the archive and patches of libbluray."
 PKG_URL=""
+PKG_DEPENDS_TARGET="toolchain openjdk"
+# (libbluray's, for its host program)
+PKG_DEPENDS_CONFIG=""
 PKG_DEPENDS_UNPACK+=" libbluray"
+# compiled again when openjdk changes
+PKG_NEED_UNPACK+=" $(get_pkg_directory openjdk)"
 PKG_PATCH_DIRS+=" $(get_pkg_directory libbluray)/patches"
+PKG_TOOLCHAIN="manual"
 PKG_BUILD_FLAGS="-sysroot"
 
-HADES_BDJ_JDK="/usr/lib/jvm/java-8-openjdk-amd64"
-# the packages of the build host that make the jar, at the versions that were reviewed for it (the
-# supply-chain manifest): an update of the host stops the build until the new one is reviewed
-HADES_BDJ_HOST_DEBS="openjdk-8-jdk-headless=8u514-b01~us1-0ubuntu1~26.04.1 openjdk-8-jre-headless=8u514-b01~us1-0ubuntu1~26.04.1 ant=1.10.15-1build1"
-# the classes of libbluray (1.4: 48) and of ASM (1.5: 49), and nothing newer
-HADES_BDJ_MAX_CLASS=49
-PKG_MESON_OPTS_TARGET="${PKG_MESON_OPTS_TARGET/-Dbdj_jar=disabled/-Dbdj_jar=enabled} \
-                       -Djdk_home=${HADES_BDJ_JDK}"
+# build.xml of libbluray 1.5.2 (with the patches): the options of javac, the sources and what goes
+# into each jar. When it changes, what make_target and jar-of-classes.py do has to be reviewed.
+HADES_BDJ_BUILD_XML="58d6bd0cf1c796b7dc937a8350b87b117c6ef6633849c179b4c38ecd56c186aa"
+# Java 8, and nothing newer
+HADES_BDJ_CLASS=52
+# the modules whose classes libbluray's Java code uses, with what they require: those of the runtime
+# (HADES_OPENJDK_MODULES in openjdk's recipe) without the two that only have data
+HADES_BDJ_MODULES="java.base java.datatransfer java.desktop java.logging java.prefs java.rmi java.xml"
 
 unpack() {
-  local archive="${SOURCES}/libbluray/libbluray-${PKG_VERSION}.tar.xz"
+  local archive="${SOURCES}/libbluray/${PKG_SOURCE_NAME_LIBBLURAY}"
   # the archive that libbluray's recipe verified when it was downloaded, checked again here
   echo "${PKG_SHA256}  ${archive}" | sha256sum -c --quiet - ||
     die "libbluray-bdj: ${archive} is not the archive of libbluray ${PKG_VERSION}"
@@ -56,72 +66,47 @@ unpack() {
   tar --strip-components=1 -xf "${archive}" -C ${PKG_BUILD}
 }
 
-pre_configure_target() {
-  # Fail closed: the jar is compiled and packed by the JDK 8 named above, or the build stops.
-  local jdk="${HADES_BDJ_JDK}" deb have
-  for deb in ${HADES_BDJ_HOST_DEBS}; do
-    have="$(dpkg-query -W -f='${Version}' "${deb%%=*}" 2>/dev/null)"
-    [ "${have}" = "${deb#*=}" ] ||
-      die "libbluray-bdj: the build host has ${deb%%=*} ${have:-(not installed)}, the version reviewed is ${deb#*=}"
+make_target() {
+  local jdk="$(get_build_dir openjdk)/.${TARGET_NAME}" src="${PKG_BUILD}/src/libbluray/bdj"
+  local out="${PKG_BUILD}/.hades-classes" m classes=""
+
+  echo "${HADES_BDJ_BUILD_XML}  ${src}/build.xml" | sha256sum -c --quiet - ||
+    die "libbluray-bdj: ${src}/build.xml changed: review what this recipe does in its place"
+  [ -x "${jdk}/buildjdk/jdk/bin/javac" ] || die "libbluray-bdj: openjdk left no javac in ${jdk}/buildjdk"
+  for m in ${HADES_BDJ_MODULES}; do
+    [ -f "${jdk}/jdk/modules/${m}/module-info.class" ] || die "libbluray-bdj: openjdk left no classes of ${m}"
+    classes+="${classes:+:}${jdk}/jdk/modules/${m}"
   done
-  [ -x "${jdk}/bin/javac" -a -x "${jdk}/bin/java" ] ||
-    die "libbluray-bdj: no JDK in ${jdk} (the build host needs openjdk-8-jdk-headless)"
-  case "$("${jdk}/bin/javac" -version 2>&1)" in
-    "javac 1.8.0_"*) ;;
-    *) die "libbluray-bdj: ${jdk}/bin/javac is not Java 8: $("${jdk}/bin/javac" -version 2>&1)" ;;
-  esac
-  case "$("${jdk}/bin/java" -version 2>&1 | head -n 1)" in
-    *'version "1.8.0_'*) ;;
-    *) die "libbluray-bdj: ${jdk}/bin/java is not Java 8" ;;
-  esac
-  command -v ant >/dev/null || die "libbluray-bdj: no ant on the build host"
 
-  # ant runs on JAVA_HOME; meson finds javac on PATH (libbluray's meson.build passes that javac to
-  # ant as the compiler, and picks the class versions by its version)
-  export JAVA_HOME="${jdk}"
-  export PATH="${jdk}/bin:${PATH}"
-  case "$(ant -diagnostics 2>/dev/null | sed -n 's/^java.version : //p')" in
-    "1.8.0_"*) ;;
-    *) die "libbluray-bdj: ant does not run on the Java 8 of ${jdk}" ;;
-  esac
-}
-
-post_configure_target() {
-  # what meson took: the javac of that JDK, for the compiler (a name that it runs from PATH, set above)
-  # and for ant (a full path)
-  python3 -I - "${PKG_BUILD}/.${TARGET_NAME}" "${HADES_BDJ_JDK}/bin/javac" <<'EOF' ||
-import json, os, shutil, sys
-build, javac = sys.argv[1], os.path.realpath(sys.argv[2])
-java = json.load(open(os.path.join(build, "meson-info", "intro-compilers.json"))).get("host", {}).get("java")
-exe = shutil.which(java["exelist"][0]) if java else None
-if not exe or os.path.realpath(exe) != javac or not java["version"].startswith("1.8.0"):
-    sys.exit(f"meson took another Java compiler: {java} ({exe})")
-ninja = open(os.path.join(build, "build.ninja")).read()
-if f"-Djavac_path={sys.argv[2]}" not in ninja and f"-Djavac_path={javac}" not in ninja:
-    sys.exit("ant is not given that javac (-Djavac_path)")
-EOF
-    die "libbluray-bdj: the jar would not be compiled by ${HADES_BDJ_JDK}"
-}
-
-pre_make_target() {
-  # the version that the library looks for in the name of the jar (its meson.build, patched)
-  HADES_BDJ_VERSION="$(sed -n "s/^ *version: '\([0-9.]*\)',$/\1/p" ${PKG_BUILD}/meson.build | head -n 1)"
-  [ -n "${HADES_BDJ_VERSION}" ] || die "libbluray-bdj: no version in ${PKG_BUILD}/meson.build"
-  # only the jars: the library of this build is not installed
-  PKG_MAKE_OPTS_TARGET="src/libbluray/bdj/libbluray-j2se-${HADES_BDJ_VERSION}.jar"
+  # all the sources of build.xml (the J2SE ones, and ASM), compiled together, in the same order
+  # always. The two jars are made of the same classes.
+  rm -rf "${out}"
+  mkdir -p "${out}"
+  ( cd "${PKG_BUILD}"
+    LC_ALL=C find contrib/asm/src src/libbluray/bdj/java src/libbluray/bdj/java-j2se \
+      src/libbluray/bdj/java-build-support -name '*.java' | LC_ALL=C sort >"${out}.sources" )
+  [ -s "${out}.sources" ] || die "libbluray-bdj: no Java sources in ${PKG_BUILD}"
+  ( cd "${PKG_BUILD}"
+    LC_ALL=C.UTF-8 "${jdk}/buildjdk/jdk/bin/javac" -g -encoding UTF-8 -proc:none -nowarn \
+      -source 8 -target 8 -Xlint:-options,-removal -XDignore.symbol.file \
+      -bootclasspath "${classes}" -d "${out}" "@${out}.sources" ) ||
+    die "libbluray-bdj: the Java part of libbluray did not compile"
 }
 
 makeinstall_target() {
-  local jar date
+  local version date which jar
+  # the version that the library looks for in the name of the jar (its meson.build, patched)
+  version="$(sed -n "s/^ *version: '\([0-9.]*\)',$/\1/p" ${PKG_BUILD}/meson.build | head -n 1)"
+  [ -n "${version}" ] || die "libbluray-bdj: no version in ${PKG_BUILD}/meson.build"
   # every entry of the jars gets the date of the files of libbluray's archive (the newest one), so
   # that two builds give the same bytes
-  date="$(tar -tvJf "${SOURCES}/libbluray/libbluray-${PKG_VERSION}.tar.xz" | awk '{print $4}' | sort | tail -n 1)"
+  date="$(tar -tvjf "${SOURCES}/libbluray/${PKG_SOURCE_NAME_LIBBLURAY}" | awk '{print $4}' | sort | tail -n 1)"
   mkdir -p ${INSTALL}/usr/share/java
-  for jar in libbluray-j2se-${HADES_BDJ_VERSION}.jar libbluray-awt-j2se-${HADES_BDJ_VERSION}.jar; do
-    [ -f "${PKG_BUILD}/.${TARGET_NAME}/src/libbluray/bdj/${jar}" ] || die "libbluray-bdj: ${jar} was not built"
-    python3 -I ${PKG_DIR}/scripts/jar-same-bytes.py \
-      "${PKG_BUILD}/.${TARGET_NAME}/src/libbluray/bdj/${jar}" \
-      "${INSTALL}/usr/share/java/${jar}" "${date}" "${HADES_BDJ_MAX_CLASS}" ||
+  for which in bdj awt; do
+    jar="libbluray-j2se-${version}.jar"
+    [ "${which}" = "awt" ] && jar="libbluray-awt-j2se-${version}.jar"
+    python3 -I ${PKG_DIR}/scripts/jar-of-classes.py \
+      "${PKG_BUILD}/.hades-classes" "${INSTALL}/usr/share/java/${jar}" "${date}" "${HADES_BDJ_CLASS}" "${which}" ||
       die "libbluray-bdj: ${jar} could not be written"
   done
 

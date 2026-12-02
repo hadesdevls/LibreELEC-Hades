@@ -6,6 +6,7 @@
  */
 #include "output-check.h"
 
+#include <math.h>
 #include <string.h>
 
 /* splitmix64: one well mixed 64-bit word from any other */
@@ -51,12 +52,53 @@ static uint32_t step_pixel(uint64_t w, unsigned int s)
 	return px;
 }
 
+bool oc_in_half(uint64_t seed, uint32_t index)
+{
+	return word(seed, S_HALF, index) & 1u;
+}
+
+/* Whether pixel index of a picture of width w and height h is in class cls (enum oc_fn_class) */
+static bool in_class(unsigned int cls, uint32_t w, uint32_t h, uint32_t index)
+{
+	const uint32_t x = w ? index % w : 0, y = w ? index / w : 0;
+
+	switch (cls) {
+	case OC_FN_EVEN_EVEN:
+		return !(x & 1u) && !(y & 1u);
+	case OC_FN_ODD_EVEN:
+		return (x & 1u) && !(y & 1u);
+	case OC_FN_EVEN_ODD:
+		return !(x & 1u) && (y & 1u);
+	case OC_FN_LEFT:
+		return x < w / 2;
+	case OC_FN_TOP:
+		return y < h / 2;
+	}
+	return false;
+}
+
+void oc_fn_row(const struct oc_picture *p, const uint8_t *half, uint32_t y, uint32_t *row)
+{
+	const uint32_t w = p->width, off = 0xff000000u;
+	const uint32_t on = p->value > 255 ? off : off | p->value * 0x010101u;
+	uint32_t x;
+
+	for (x = 0; x < w; x++)
+		row[x] = half[x] && (p->kind != OC_FN_CLASS || in_class(p->cls, w, p->height, y * w + x)) ? on : off;
+}
+
 uint32_t oc_pixel(const struct oc_picture *p, uint64_t seed, uint32_t index)
 {
 	const uint32_t z = (uint32_t)word(seed, S_Z, index) & 0xffffffu;
 	uint32_t da, db, half, mask, zs;
 
 	switch (p->kind) {
+	case OC_FN_LEVEL:
+	case OC_FN_CLASS:
+		if (p->value > 255 || !oc_in_half(seed, index) ||
+		    (p->kind == OC_FN_CLASS && !in_class(p->cls, p->width, p->height, index)))
+			return 0;
+		return p->value * 0x010101u;
 	case OC_Z:
 		return z;
 	case OC_A:
@@ -303,4 +345,346 @@ void oc_analyse(const struct oc_measure *m, struct oc_result *r)
 		r->fit = OC_FIT_WIDENING_10;
 	else
 		r->fit = OC_FIT_WIDENING_12;
+}
+
+/* ---- the function of each component (output-check.h) ---- */
+
+static uint32_t clamp8(long x)
+{
+	return x < 0 ? 0 : x > 255 ? 255 : (uint32_t)x;
+}
+
+static uint32_t curve(unsigned int v, double g)
+{
+	return clamp8(lround(255.0 * pow(v / 255.0, g)));
+}
+
+static uint32_t srgb_to_linear(unsigned int v)
+{
+	const double x = v / 255.0;
+
+	return clamp8(lround(255.0 * (x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4))));
+}
+
+static uint32_t srgb_from_linear(unsigned int v)
+{
+	const double x = v / 255.0;
+
+	return clamp8(lround(255.0 * (x <= 0.0031308 ? x * 12.92 : 1.055 * pow(x, 1.0 / 2.4) - 0.055)));
+}
+
+/*
+ * Each a way that a stage of a display pipe can change an 8-bit value: dropping or rounding low bits, an offset, a
+ * gain (a denormalisation of 255/256, a prescale of 257/256, a scale of 256/255), a widening to 10 or 12 bits by
+ * scaling and back to 8 by rounding (as a formatter that rounds instead of truncating), a range conversion, a curve;
+ * and the widenings themselves, for a CRC taken at 10 or 12 bits. A widening by zeros or by repetition is linear,
+ * and fits wherever the identity fits.
+ */
+static const char *const candidate_names[] = {
+	"the identity",
+	"the lowest bit dropped",
+	"the two lowest bits dropped",
+	"rounded to 7 bits",
+	"plus 1 (at most 255)",
+	"minus 1 (at least 0)",
+	"times 255/256, truncated",
+	"times 255/256, rounded",
+	"times 256/255, rounded (at most 255)",
+	"times 257/256, rounded (plus 1 from 128 up)",
+	"widened to 12 bits by scaling, rounded back to 8",
+	"widened to 10 bits by scaling, rounded back to 8",
+	"full range to limited (16 to 235), rounded",
+	"full range to limited (16 to 235), truncated",
+	"limited range (16 to 235) to full, rounded",
+	"a curve of 2.2",
+	"a curve of 1/2.2",
+	"a curve of 2.4",
+	"a curve of 1/2.4",
+	"the sRGB curve, to linear",
+	"the sRGB curve, from linear",
+	"widened to 12 bits by scaling",
+	"widened to 10 bits by scaling",
+};
+
+unsigned int oc_fn_candidates(void)
+{
+	return sizeof(candidate_names) / sizeof(candidate_names[0]);
+}
+
+const char *oc_fn_candidate_name(unsigned int i)
+{
+	return i < oc_fn_candidates() ? candidate_names[i] : "?";
+}
+
+uint32_t oc_fn_candidate(unsigned int i, unsigned int v)
+{
+	v &= 255;
+	switch (i) {
+	case 0:
+		return v;
+	case 1:
+		return v & 0xfe;
+	case 2:
+		return v & 0xfc;
+	case 3:
+		/* the nearest even value, 255 to 254 */
+		return v == 255 ? 254 : ((v + 1) >> 1) << 1;
+	case 4:
+		return clamp8((long)v + 1);
+	case 5:
+		return clamp8((long)v - 1);
+	case 6:
+		return v * 255 / 256;
+	case 7:
+		return (v * 255 + 128) / 256;
+	case 8:
+		return clamp8((long)((v * 256 + 127) / 255));
+	case 9:
+		return clamp8((long)((v * 257 + 128) / 256));
+	case 10:
+		return clamp8((long)((((v * 4095 + 127) / 255) + 8) >> 4));
+	case 11:
+		return clamp8((long)((((v * 1023 + 127) / 255) + 2) >> 2));
+	case 12:
+		return (16 * 255 + v * 219 + 127) / 255;
+	case 13:
+		return 16 + v * 219 / 255;
+	case 14:
+		return clamp8(lround(((double)v - 16.0) * 255.0 / 219.0));
+	case 15:
+		return curve(v, 2.2);
+	case 16:
+		return curve(v, 1.0 / 2.2);
+	case 17:
+		return curve(v, 2.4);
+	case 18:
+		return curve(v, 1.0 / 2.4);
+	case 19:
+		return srgb_to_linear(v);
+	case 20:
+		return srgb_from_linear(v);
+	case 21:
+		return (v * 4095 + 127) / 255;
+	case 22:
+		return (v * 1023 + 127) / 255;
+	}
+	return v;
+}
+
+unsigned int oc_rank(const uint64_t *w, unsigned int n)
+{
+	uint64_t basis[64] = {0};
+	unsigned int rank = 0, i;
+	int b;
+
+	for (i = 0; i < n; i++) {
+		uint64_t x = w[i];
+
+		for (b = 63; b >= 0 && x; b--) {
+			if (!((x >> b) & 1u))
+				continue;
+			if (!basis[b]) {
+				basis[b] = x;
+				rank++;
+				break;
+			}
+			x ^= basis[b];
+		}
+	}
+	return rank;
+}
+
+/* The ranks of the differences from the first word of a[], of b[], and of both side by side */
+static void ranks(const uint32_t *a, const uint32_t *b, unsigned int n, unsigned int *ra, unsigned int *rb,
+		  unsigned int *rab)
+{
+	uint64_t wa[OC_FN_VALUES], wb[OC_FN_VALUES], wab[OC_FN_VALUES];
+	unsigned int i;
+
+	if (n > OC_FN_VALUES)
+		n = OC_FN_VALUES;
+	for (i = 0; i < n; i++) {
+		wa[i] = a[i] ^ a[0];
+		wb[i] = b[i] ^ b[0];
+		wab[i] = wa[i] | (wb[i] << 32);
+	}
+	*ra = oc_rank(wa, n);
+	*rb = oc_rank(wb, n);
+	*rab = oc_rank(wab, n);
+}
+
+/*
+ * a[v] = K ^ S g[v] for every v, with S injective on the outputs of g, exactly when every affine relation among the
+ * g[v] holds among the a[v] and the other way round: when the ranks of g, of a and of both together are equal.
+ */
+bool oc_fn_fits(const uint32_t *g, const uint32_t *a, unsigned int n)
+{
+	unsigned int rg, ra, rga;
+
+	ranks(g, a, n, &rg, &ra, &rga);
+	return rg == ra && ra == rga;
+}
+
+enum oc_fn_compare oc_fn_same(const uint32_t *a, const uint32_t *b, unsigned int n)
+{
+	unsigned int ra, rb, rab;
+
+	ranks(a, b, n, &ra, &rb, &rab);
+	/* n words whose differences are all independent hold no relation to compare: any two such look the same */
+	if (ra == rb && rb == rab)
+		return ra + 1 < n ? OC_FN_SAME : OC_FN_UNDECIDED;
+	if (rab > ra && rab > rb)
+		return OC_FN_DIFFERENT;
+	return OC_FN_UNDECIDED;
+}
+
+unsigned int oc_fn_class_value(unsigned int k)
+{
+	/* one in each sixteenth of the range, with low bits that differ: 0 first, 255 last, the bits of all 16 span 8 */
+	static const uint8_t values[OC_FN_CLASS_VALUES] = {0x00, 0x13, 0x2e, 0x35, 0x49, 0x5c, 0x67, 0x7a,
+							    0x81, 0x98, 0xa6, 0xbf, 0xc4, 0xd2, 0xeb, 0xff};
+
+	return values[k & 15u];
+}
+
+bool oc_fn_class_crc(const struct oc_fn_measure *m, unsigned int cls, unsigned int k, unsigned int i, uint32_t *out)
+{
+	const struct oc_crc *lv = &m->level[oc_fn_class_value(k)], *z = &m->level[0];
+	uint32_t x;
+	unsigned int c;
+
+	if (k >= OC_FN_CLASS_VALUES || i >= OC_MAX_VALUES || !z->measured)
+		return false;
+	if (k == 0) {
+		/* the value 0 in a class is the picture of 0 everywhere */
+		*out = z->v[i];
+		return true;
+	}
+	if (cls < OC_FN_CLASSES) {
+		if (!m->cls[cls][k].measured)
+			return false;
+		*out = m->cls[cls][k].v[i];
+		return true;
+	}
+	if (!lv->measured)
+		return false;
+	/* the CRC is affine: the classes of one split, each with the value, the rest 0, add up to v on all of H */
+	x = lv->v[i] ^ z->v[i];
+	switch (cls) {
+	case OC_FN_ODD_ODD:
+		for (c = OC_FN_EVEN_EVEN; c <= OC_FN_EVEN_ODD; c++) {
+			if (!m->cls[c][k].measured)
+				return false;
+			x ^= m->cls[c][k].v[i] ^ z->v[i];
+		}
+		break;
+	case OC_FN_RIGHT:
+	case OC_FN_BOTTOM:
+		c = cls == OC_FN_RIGHT ? OC_FN_LEFT : OC_FN_TOP;
+		if (!m->cls[c][k].measured)
+			return false;
+		x ^= m->cls[c][k].v[i] ^ z->v[i];
+		break;
+	default:
+		return false;
+	}
+	*out = x ^ z->v[i];
+	return true;
+}
+
+void oc_fn_analyse(const struct oc_fn_measure *m, unsigned int bits, struct oc_fn_result *r)
+{
+	static const unsigned int pairs[OC_FN_CMPS][2] = {
+		[OC_FN_CMP_ODD_EVEN] = {OC_FN_EVEN_EVEN, OC_FN_ODD_EVEN},
+		[OC_FN_CMP_EVEN_ODD] = {OC_FN_EVEN_EVEN, OC_FN_EVEN_ODD},
+		[OC_FN_CMP_ODD_ODD] = {OC_FN_EVEN_EVEN, OC_FN_ODD_ODD},
+		[OC_FN_CMP_LEFT_RIGHT] = {OC_FN_LEFT, OC_FN_RIGHT},
+		[OC_FN_CMP_TOP_BOTTOM] = {OC_FN_TOP, OC_FN_BOTTOM},
+	};
+	const unsigned int n = m->values;
+	unsigned int i, v, w, c, k, q;
+	bool all = m->zero_end.measured;
+
+	memset(r, 0, sizeof(*r));
+	if (n == 0 || n > OC_MAX_VALUES)
+		return;
+	r->values = n;
+	r->bits = bits;
+	for (v = 0; v < OC_FN_VALUES; v++)
+		all = all && m->level[v].measured;
+	for (i = 0; i < n; i++) {
+		struct oc_fn_value *f = &r->v[i];
+		uint32_t y[OC_FN_VALUES], g[OC_FN_VALUES], a[OC_FN_CLASS_VALUES], b[OC_FN_CLASS_VALUES];
+		uint64_t d[OC_FN_VALUES];
+
+		if (!all)
+			continue;
+		f->drift = m->zero_end.v[i] != m->level[0].v[i];
+		if (f->drift)
+			continue;
+		f->measured = true;
+		for (v = 0; v < OC_FN_VALUES; v++) {
+			y[v] = m->level[v].v[i];
+			d[v] = y[v] ^ y[0];
+		}
+		f->rank = oc_rank(d, OC_FN_VALUES);
+		f->beyond = f->rank > bits;
+
+		/* the values that give the same CRC, and whether those are runs of neighbours */
+		f->neighbours_only = true;
+		for (v = 0; v < OC_FN_VALUES; v++) {
+			for (w = 0; w < v && y[w] != y[v]; w++)
+				;
+			f->first[v] = (uint8_t)w;
+			if (w == v)
+				f->distinct++;
+			else if (f->first[v - 1] != w)
+				f->neighbours_only = false;
+		}
+
+		/* the functions that fit */
+		for (c = 0; c < oc_fn_candidates() && c < OC_FN_MAX_CANDIDATES; c++) {
+			for (v = 0; v < OC_FN_VALUES; v++)
+				g[v] = oc_fn_candidate(c, v);
+			if (oc_fn_fits(g, y, OC_FN_VALUES))
+				f->fits |= 1ull << c;
+		}
+
+		/* by position */
+		f->classes_measured = true;
+		for (c = 0; c < OC_FN_ALL_CLASSES; c++) {
+			uint64_t dc[OC_FN_CLASS_VALUES];
+			bool ok = true;
+
+			for (k = 0; k < OC_FN_CLASS_VALUES && ok; k++)
+				ok = oc_fn_class_crc(m, c, k, i, &a[k]);
+			if (!ok) {
+				f->classes_measured = false;
+				continue;
+			}
+			for (k = 0; k < OC_FN_CLASS_VALUES; k++)
+				dc[k] = a[k] ^ a[0];
+			f->class_rank[c] = oc_rank(dc, OC_FN_CLASS_VALUES);
+		}
+		for (q = 0; q < OC_FN_CMPS; q++) {
+			bool ok = true;
+
+			for (k = 0; k < OC_FN_CLASS_VALUES && ok; k++)
+				ok = oc_fn_class_crc(m, pairs[q][0], k, i, &a[k]) &&
+				     oc_fn_class_crc(m, pairs[q][1], k, i, &b[k]);
+			if (!ok)
+				f->compare[q] = OC_FN_NOT_MEASURED;
+			else if (f->class_rank[pairs[q][0]] > bits || f->class_rank[pairs[q][1]] > bits)
+				/* a class that holds more than one function (a mix of phases in a half, or of halves
+				 * in a phase, or a dither by pixel) is not one function to compare */
+				f->compare[q] = OC_FN_UNDECIDED;
+			else
+				f->compare[q] = oc_fn_same(a, b, OC_FN_CLASS_VALUES);
+		}
+		f->mixed = (f->compare[OC_FN_CMP_ODD_EVEN] == OC_FN_DIFFERENT ||
+			    f->compare[OC_FN_CMP_EVEN_ODD] == OC_FN_DIFFERENT ||
+			    f->compare[OC_FN_CMP_ODD_ODD] == OC_FN_DIFFERENT) &&
+			   (f->compare[OC_FN_CMP_LEFT_RIGHT] == OC_FN_DIFFERENT ||
+			    f->compare[OC_FN_CMP_TOP_BOTTOM] == OC_FN_DIFFERENT);
+	}
 }

@@ -14,6 +14,8 @@ SEEK, PEND, MCT = 'xbmc/cores/VideoPlayer/SeekTrace.h', 'xbmc/cores/VideoPlayer/
 SRATE, VP = 'xbmc/cores/VideoPlayer/SourceRate.h', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 SPKP = 'xbmc/utils/SpeakerPlan.h'
 FOLLOW = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h'
+AAE, AAS = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp'
+AAST = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp'
 PD = 'xbmc/settings/PictureDefaults.h'
 IR = 'xbmc/dialogs/PlayerInfoRefresh.h'
 SB = 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h'
@@ -1731,6 +1733,16 @@ MUTANTS = [
     m('chroma-filter310-kodi-way', C31, [('  yuv = vec4(filter_0(m_sampY, m_cordY), KodiChroma(m_cordU), 1.0);',
                                           '  yuv = vec4(filter_0(m_sampY, m_cordY), texture2D(m_sampU, m_cordU).r, texture2D(m_sampV, m_cordV).g, 1.0);')],
       {'chroma_shader': 8}),
+    # ---- Hades: highp in the fragment shaders that draw video where the GPU has it (precision_src_check.py)
+    m('precision-basic-mediump', CB, [('precision highp float;\nprecision highp sampler2D;\n#else',
+                                       'precision mediump float;\nprecision highp sampler2D;\n#else')],
+      {'precision_src': 1}),
+    m('precision-scaler-lowp-samples', 'system/shaders/GLES/2.0/gles_convolution-6x6.frag',
+      [('precision highp sampler2D;\n', '')], {'precision_src': 2}),
+    m('precision-oes-lowp-sample', 'system/shaders/GLES/2.0/gles_shader_rgba_oes.frag',
+      [('uniform highp samplerExternalOES m_samp0;', 'uniform samplerExternalOES m_samp0;')], {'precision_src': 1}),
+    m('precision-filter-highp-always', 'system/shaders/GLES/2.0/gles_videofilter.frag',
+      [('#if defined(GL_FRAGMENT_PRECISION_HIGH)\n', '#if 1\n')], {'precision_src': 1}),
     m('dither-at-10-bits', CD, [('    const bool dither = held == 255 && c->noise;', '    const bool dither = held > 0 && c->noise;')],
       {'copy_dither': 1}),
     m('dither-never', CD, [('    const bool dither = held == 255 && c->noise;', '    const bool dither = false;')], {'copy_dither': 3}),
@@ -2056,6 +2068,37 @@ MUTANTS = [
     m('projector-test-string-untranslated', 'addons/skin.estuary/language/resource.language.es_ar/strings.po',
       [('msgstr "{0} no respondió en {1} segundos. Puede que siga moviendo su lente: volvé a intentarlo en un minuto."',
         'msgstr ""')], {'projector_src': 1}),
+    # (1.3, list point 58: the output settling)
+    m('projector-settle-mode-ignored', PRP, [('    if (signal != m_seen || output != m_output)', '    if (signal != m_seen)')],
+      {'projector_settle': 2}),
+    m('projector-settle-mode-not-fed', 'xbmc/network/ProjectorControl.cpp',
+      [('m_signal.Update(now, kind, fed.mode)', 'm_signal.Update(now, kind)')], {'settle_src': 1}),
+    m('projector-settle-quiet-never', PRP, [('  return settling && (failure == Failure::NO_ANSWER',
+                                             '  return false && (failure == Failure::NO_ANSWER')], {'projector_settle': 1}),
+    m('projector-settle-quiet-always', PRP, [('  return settling && (failure == Failure::NO_ANSWER',
+                                              '  return (failure == Failure::NO_ANSWER')], {'projector_settle': 1}),
+    m('projector-settle-command-dropped', PRP, [('(failure == Failure::NO_ANSWER && !settling)',
+                                                 'failure == Failure::NO_ANSWER')], {'projector_settle': 1}),
+    m('projector-settle-no-gap', PRP, [('  return Timeouts{}.gapMs / 1000.0;', '  return 0.0;')],
+      {'projector_settle': 1}),
+    m('projector-settle-gap-not-waited', 'xbmc/network/ProjectorControl.cpp',
+      [('now >= m_retryAt && now >= m_talkAfter)', 'now >= m_retryAt)')], {'settle_src': 1}),
+    m('projector-settle-said-at-once', 'xbmc/network/ProjectorControl.cpp',
+      [('  if (QuietRetry(result.failure, settling))', '  if (false)')], {'settle_src': 2}),
+    m('projector-settle-mode-not-given', EGLES,
+      [('StringUtils::Format("{}x{}@{:.3f}", m_nWidth, m_nHeight, m_fRefreshRate)', '""')], {'settle_src': 1}),
+
+    # ---- 1.3, list point 89: the window's surface made again while Kodi runs (stage surface)
+    m('surface-buffers-given-back', G + 'GBMUtils.h', [('          if (!m_ownBuffer)\n            m_surface = nullptr;',
+                                                       '          if (false)\n            m_surface = nullptr;')],
+      {'gbm_surface': 2}),
+    m('surface-removed-on-screen', G + 'drm/DRMFramebuffer.h', [('  if (keepOnScreen && drmModeCloseFB(fd, id) == 0)',
+                                                                 '  if (false)')], {'gbm_surface': 2}),
+    m('surface-not-marked', EGLC, [('    m_GBM->GetDevice().GetSurface().ForEachWindowBuffer(KeepOnScreenWhenGone);\n',
+                                    '    ;\n')], {'gbm_surface': 2}),
+    m('surface-no-fallback', G + 'drm/DRMFramebuffer.h', [('    return;\n  drmModeRmFB(fd, id);',
+                                                           '    return;\n  if (!keepOnScreen)\n    drmModeRmFB(fd, id);')],
+      {'gbm_surface': 1}),
 
     # ---- the settings of films from add-ons kept by their ids (FilmMemory.h, stage permemory). TestFilmMemory is googletest
     # (a failed test is said twice); src_check.py says one FAIL line for each check it fails
@@ -2147,6 +2190,72 @@ MUTANTS = [
       {'linkbad_src': 1}),
     m('linkbad-src-budget-never-back', WSG, [('    m_linkRetrain.KodiModeset();\n', '')], {'linkbad_src': 1}),
     m('linkbad-src-no-gate', WSG, [('  if (!m_linkValues || !m_linkProperty)\n    return;\n', '')], {'linkbad_src': 1}),
+    # ---- the audio engine (stage audio): each mutant puts back a rule that a fix of 1.3 replaced, run with the real
+    # engine on the simulated device of audio/engine.h; the tests are googletest (a failed test is said twice: its line
+    # and the summary), and with ThreadSanitizer a report stops the run ('exit')
+    # (G: a stream that starts on a stopped output; the sink tells the engine, and the readings taken
+    # while it is stopped are moved by the time it took to start; how many of the 14 cases of engine_rate_sync.cpp
+    # fail on these three depends on when the readings fall, so any number above 0: 22, 4 and 18 failed checks when
+    # they were written)
+    m('audio-priming-not-told', AAS, [('      CountPriming(); // (Hades)\n', '', 3)], {'audio-sync': '-'}),
+    m('audio-stopped-readings-kept', AAE, [('        (*it)->m_syncError.Settle(startedAt);\n', '')],
+      {'audio-sync': '-'}),
+    # (H: decoded sound placed at its start too)
+    m('audio-pcm-not-placed', AAE, [('  if (m_mode == MODE_PCM)\n    return true;\n', '')], {'audio-sync': '-'}),
+    # (K: a placed start reads the delay of the output and the clock of the player at one time; put back,
+    # the delay is taken before the clock is read, once: PlaceStart.Pcm48kAhead120WithSlowClockReads)
+    m('audio-start-clock-read-apart', AAE, [('    if (closest <= halfSample)\n      break;\n', '    break;\n'),
+                                            ('DelayAt(status, before + closest / 2)', 'DelayAt(status, before)')],
+      {'audio-sync': '-'}),
+    # (the space of a stream, and a buffer the engine counts, changed only under the locks they are read
+    # with)
+    m('audio-space-unlocked', AAE, [('          std::unique_lock lock((*it)->m_streamLock);\n'
+                                    '          (*it)->m_streamSpace', '          (*it)->m_streamSpace')],
+      {'audio-races': 'exit'}),
+    m('audio-counted-buffer-unlocked', AAST, [('          std::unique_lock lock(m_statsLock);\n'
+                                              '          m_currentBuffer->pkt->nb_samples = 0;',
+                                              '          m_currentBuffer->pkt->nb_samples = 0;')],
+      {'audio-tsan': 'exit'}),
+    # (a remapped buffer holds the number of frames remapped into it)
+    # (P: after a seek with the device kept alive, the packets that the sync turns into pauses go out as
+    # pause bursts; put back, the packer re-uses the zeros of the silence for them, or reads "nothing packed yet" off
+    # the first byte of those zeros, and the receiver gets zeros up to the first frame)
+    m('audio-pause-reused-whatever-asked', AEU + 'AEBitstreamPacker.cpp',
+      [('  if (m_pauseDuration == millis && m_pauseBursts == iecBursts)', '  if (m_pauseDuration == millis)')],
+      {'audio-seek_raw': '-'}),
+    m('audio-bursts-off-the-first-byte', AAS,
+      [('m_extHeldPause, m_packer->HasPackedAudio());', 'm_extHeldPause, m_packer->GetBuffer()[0] != 0);')],
+      {'audio-seek_raw': '-'}),
+    # (Q: a pause of PCM keeps its sound, and none of it plays with the picture stopped, PcmPause.h; each
+    # mutant puts back one part: Kodi's flush at the pause (-before: sound lost, the clock moved), the device not asked
+    # to give back what it holds (it plays with the picture stopped), the silence before the first frame kept not put
+    # right (the sound starts behind the picture), the sink waiting for room in the write of the device (up to a
+    # period plays with the picture stopped))
+    m('audio-pcm-pause-flushes-before', AAE,
+      [('    if (!HoldRawStream(stream) && !HoldPcmStream(stream))', '    if (!HoldRawStream(stream))')],
+      {'audio-pause_pcm': '-'}),
+    m('audio-pcm-device-not-taken-back', AAS,
+      [('    held.tookBack = wanted > 0 ? m_sink->TakeBack(wanted) : 0;', '    held.tookBack = 0;')],
+      {'audio-pause_pcm': '-'}),
+    m('audio-pcm-resume-not-placed', AAS,
+      [('            else\n              OutputResumeGapPcm();', '            else\n              m_resumeGap.reset();')],
+      {'audio-pause_pcm': '-'}),
+    m('audio-pcm-waits-in-the-write', AAS,
+      [('    if (keeps && !WaitForRoom(maxFrames, own))', '    if (false)')],
+      {'audio-pause_pcm': '-'}),
+    # (CoreELEC M4: while the stream is paused for the speed, a timeout of the audio thread outputs nothing;
+    # put back, the thread waits in AddPackets() up to its delay and 2 s more, deaf to the resume)
+    m('vpaudio-output-while-paused-before', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp',
+      [('      if (!m_processInfo.IsTempoAllowed(static_cast<float>(m_speed) / DVD_PLAYSPEED_NORMAL) &&\n'
+        '          m_syncState == IDVDStreamPlayer::SYNC_INSYNC)\n'
+        '        continue;\n\n', '')],
+      {'vpaudio-src': 1}),
+    m('audio-remapped-count-kept', AAST, [('    m_remapBuffer->nb_samples = samples;\n', '')], {'audio-remap': 2}),
+    # (S1: with no output the sink waits what a packet lasts; a passthrough packet's samples are its bytes)
+    m('audio-packet-bytes-as-samples', AAS, [('          CThread::Sleep(PacketDuration(*samples->pkt));',
+                                             '          CThread::Sleep(std::chrono::milliseconds(\n'
+                                             '              1000 * samples->pkt->nb_samples / samples->pkt->config.sample_rate));')],
+      {'audio-sink': 2}),
     # ---- the messages of the audio engine and its device change events (stage devchange); ae-actor and ae-devchange are
     # googletest (a failed test is said twice: its line and the summary). Kodi pull request 29331: the messages that a purge
     # takes out are given back, counted and shown to the caller (ActorProtocol.cpp), and the device change events of both
@@ -2288,4 +2397,18 @@ MUTANTS = [
       [('    note.push_back({Severity::NOTE, "hdr10plus_as_dv", in.hdr10PlusOver, "hdr10plusmode"});',
         '    warn.push_back({Severity::WARN, "hdr10plus_as_dv", in.hdr10PlusOver, "hdr10plusmode"});')],
       {'verdict': 3}),
+    # (1.3, the stage video) the buffers of 10 bits not asked first; a change of mode during a video at
+    # the depth of the window's buffer again; the choice's data written without the lock; the display's clock set to
+    # the system clock again, and its thread ended at the first failed setup
+    m('video-fpdeep-not-first', EGLC, [('  if (FramePackedDeepStart(window))\n    return;\n', '')], {'fpdeep_src': 1}),
+    m('video-fpdeep-mode-change-current', G + 'WinSystemGbm.h',
+      [('    return ModeChangeContent(m_pictureLinkContent, CurrentLinkContent());', '    return CurrentLinkContent();')],
+      {'fpdeep_src': 1}),
+    m('video-modechoice-trigger-unlocked', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
+      [('    std::unique_lock lock(m_statelock);\n    m_fps = fps;\n    m_picture.iWidth = width;',
+        '    m_fps = fps;\n    m_picture.iWidth = width;')], {'modechoice_src': 1}),
+    m('video-refclock-jumps', 'xbmc/cores/VideoPlayer/VideoReferenceClock.cpp',
+      [('    m_CurrTime = Now + m_hostOffset;', '    m_CurrTime = Now;')], {'refclock': 'exit'}),
+    m('video-refclock-no-retry', 'xbmc/cores/VideoPlayer/VideoReferenceClock.cpp',
+      [('      m_vsyncStopEvent.Wait(500ms);\n      continue;', '      break;')], {'refclock': 'exit'}),
 ]

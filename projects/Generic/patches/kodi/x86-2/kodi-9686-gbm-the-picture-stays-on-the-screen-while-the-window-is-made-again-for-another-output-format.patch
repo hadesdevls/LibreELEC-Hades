@@ -1,0 +1,196 @@
+From ed8808879b9028d104bde6066948eb0bc6f321ee Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:55:05 +0000
+Subject: [PATCH] [GBM] The picture stays on the screen while the window is
+ made again for another output format
+
+When the output takes another format (a video of more than 8 bits, the half-float output, or back
+to 8 bits), CreateOutputSurface() destroys the window's EGL surface and makes a new one. EGL destroys
+every buffer of the surface with it, also the one that the screen shows, and Kodi's destroy callback
+removed its framebuffer (drmModeRmFB()). The kernel turns off every plane that shows a framebuffer
+that is removed (drm_framebuffer_remove(), atomic_remove_fb(); where the driver cannot have its
+primary plane off, as amdgpu, the CRTC goes off with it), so the screen was black until the first
+frame of the new surface was committed, in the same mode.
+
+The window's buffers are now marked before the EGL surface goes (CGBMSurface::ForEachWindowBuffer(),
+KeepOnScreenWhenGone()), and the framebuffer of a marked buffer is closed instead
+(DRM_IOCTL_MODE_CLOSEFB, Linux 6.8, libdrm 2.4.120): its number goes, and the plane keeps showing it
+until the next commit puts the new surface's frame in its place, which frees it. Where the kernel
+refuses the call, it is removed as before. Any other buffer that goes (Kodi ends) is removed as
+before. CreateNewWindow() is left as it was: a modeset follows there.
+---
+ xbmc/windowing/gbm/GBMUtils.cpp               | 14 ++++++++
+ xbmc/windowing/gbm/GBMUtils.h                 |  6 ++++
+ xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp |  9 +++++
+ xbmc/windowing/gbm/drm/DRMFramebuffer.h       | 36 +++++++++++++++++++
+ xbmc/windowing/gbm/drm/DRMUtils.cpp           | 11 +++---
+ 5 files changed, 71 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/GBMUtils.cpp b/xbmc/windowing/gbm/GBMUtils.cpp
+index 7b8f8c4..8a0044c 100644
+--- a/xbmc/windowing/gbm/GBMUtils.cpp
++++ b/xbmc/windowing/gbm/GBMUtils.cpp
+@@ -99,6 +99,20 @@ CGBMUtils::CGBMDevice::CGBMSurface::~CGBMSurface()
+     gbm_surface_destroy(m_surface);
+ }
+ 
++void CGBMUtils::CGBMDevice::CGBMSurface::ForEachWindowBuffer(
++    const std::function<void(gbm_bo*)>& visit) const
++{
++  const auto window = [&visit](const std::unique_ptr<CGBMSurfaceBuffer>& buffer)
++  {
++    if (buffer && !buffer->Own() && buffer->Get())
++      visit(buffer->Get());
++  };
++  std::ranges::for_each(m_buffers, window);
++  window(m_scanoutBuffer);
++  window(m_pendingBuffer);
++  window(m_retiredBuffer);
++}
++
+ std::unique_ptr<CGBMUtils::CGBMDevice::CGBMSurface::CGBMSurfaceBuffer> CGBMUtils::CGBMDevice::
+     CGBMSurface::MakeBuffer() const
+ {
+diff --git a/xbmc/windowing/gbm/GBMUtils.h b/xbmc/windowing/gbm/GBMUtils.h
+index 30ff198..5b3e2ca 100644
+--- a/xbmc/windowing/gbm/GBMUtils.h
++++ b/xbmc/windowing/gbm/GBMUtils.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include <deque>
++#include <functional>
+ #include <memory>
+ 
+ #include <gbm.h>
+@@ -199,6 +200,9 @@ public:
+       //! stand for the window's; nullptr: the window's again. Buffers of the other kind that the
+       //! queue holds are given back as the queue goes on (LockFrontBuffer()).
+       void SetOwnBuffers(std::shared_ptr<IOwnBuffers> own) { m_own = std::move(own); }
++      //! Hades: each buffer of the window that Kodi holds locked (the queue, and those of the
++      //! transactional commits): the one that the screen shows is one of them
++      void ForEachWindowBuffer(const std::function<void(gbm_bo*)>& visit) const;
+ 
+     private:
+       gbm_surface* m_surface{nullptr};
+@@ -220,6 +224,8 @@ public:
+      * @return CGBMSurface* A pointer to the CGBMSurface object
+      */
+     CGBMDevice::CGBMSurface& GetSurface() const { return *m_surface; }
++    //! Hades: a surface was made (GetSurface() may be asked)
++    bool HasSurface() const { return m_surface != nullptr; }
+ 
+   private:
+     gbm_device* m_device{nullptr};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+index e1dab01..aa616f5 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+@@ -623,6 +623,13 @@ FloatRefusal CWinSystemGbmEGLContext::RefusalAboutBuffer()
+ bool CWinSystemGbmEGLContext::CreateOutputSurface(uint32_t format, struct gbm_bo*& bo)
+ {
+   bo = nullptr;
++  // Hades: EGL destroys every buffer of the window with its surface, also the one that the screen
++  // shows: its framebuffer is closed, not removed, so that the plane keeps showing it until the
++  // first frame of the new surface is committed, in the same mode (before, the kernel turned the
++  // plane off at once, and the screen was black until then; on amdgpu the CRTC went off).
++  // (CreateNewWindow() does not need it: a modeset follows there.)
++  if (m_GBM->GetDevice().HasSurface())
++    m_GBM->GetDevice().GetSurface().ForEachWindowBuffer(KeepOnScreenWhenGone);
+   m_eglContext.DestroySurface();
+ 
+   std::vector<uint64_t> fallbackModifiers = {DRM_FORMAT_MOD_LINEAR};
+@@ -833,6 +840,8 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+     // surface destroy (primary-plane invariant). Force a full modeset on
+     // the next commit to re-enable the CRTC. No-op on drivers without the
+     // quirk (Intel, RPi, etc.) so they keep the fast-flip path.
++    // (Hades: CreateOutputSurface() closes that FB instead of removing it, so the CRTC is not turned
++    // off where the kernel has DRM_IOCTL_MODE_CLOSEFB; this is left as it was.)
+     // To and from a half-float buffer the next commit allows a modeset too: whether nvidia-drm
+     // needs one for it is not known, and a commit that allows a modeset and changes no mode is an
+     // ordinary flip. That one leaves the output on or off as it is.
+diff --git a/xbmc/windowing/gbm/drm/DRMFramebuffer.h b/xbmc/windowing/gbm/drm/DRMFramebuffer.h
+index fd0fad4..d0377de 100644
+--- a/xbmc/windowing/gbm/drm/DRMFramebuffer.h
++++ b/xbmc/windowing/gbm/drm/DRMFramebuffer.h
+@@ -12,6 +12,7 @@
+ #include <optional>
+ 
+ #include <gbm.h>
++#include <xf86drmMode.h>
+ 
+ namespace KODI
+ {
+@@ -49,8 +50,43 @@ struct drm_fb
+     uint64_t modifier{0};
+   };
+   std::optional<Own> own;
++
++  //! Hades: its buffer goes while a plane may still show it, as its surface is made again while
++  //! Kodi runs (KeepOnScreenWhenGone(), ReleaseFramebuffer())
++  bool keepOnScreen = false;
+ };
+ 
++/*!
++ * \brief Hades: the framebuffer of a buffer of GBM stays on the screen when the buffer goes: it is
++ *        closed then, not removed (ReleaseFramebuffer()). For the buffers of a surface that is made
++ *        again while Kodi runs: EGL destroys every buffer of its surface with it, also the one that
++ *        the screen shows (Mesa's dri2_drm_destroy_surface(), NVIDIA's egl-gbm FreeSurface()).
++ *        Nothing for a buffer that has no framebuffer.
++ */
++inline void KeepOnScreenWhenGone(struct gbm_bo* bo)
++{
++  if (auto* fb = bo ? static_cast<drm_fb*>(gbm_bo_get_user_data(bo)) : nullptr)
++    fb->keepOnScreen = true;
++}
++
++/*!
++ * \brief Hades: a framebuffer whose buffer goes. Removed (drmModeRmFB()), the kernel turns off every
++ *        plane that shows it, until a commit gives it another one (drm_framebuffer_remove(); where
++ *        the driver cannot have its primary plane off, amdgpu, the CRTC goes off with it): the
++ *        screen is black for that time. One that may be on the screen (keepOnScreen) is closed
++ *        instead (DRM_IOCTL_MODE_CLOSEFB, Linux 6.8): its number goes, and the plane shows it until
++ *        the next commit puts another one in its place, which frees it. Where the kernel has no
++ *        such call, or refuses it, it is removed, as before.
++ */
++inline void ReleaseFramebuffer(int fd, uint32_t id, bool keepOnScreen)
++{
++  if (id == 0)
++    return;
++  if (keepOnScreen && drmModeCloseFB(fd, id) == 0)
++    return;
++  drmModeRmFB(fd, id);
++}
++
+ //! \brief Hades: what the framebuffer of a buffer of GBM is made of, where that is not the buffer
+ //!        itself (drm_fb::own); nothing for any other buffer, or one that has no framebuffer yet
+ inline const drm_fb::Own* OwnFramebufferOf(struct gbm_bo* bo)
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+index 4c83a3e..84e7981 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -109,15 +109,16 @@ STEREO::Mode StereoModeOf(const drmModeModeInfo& mode)
+ void DrmFbDestroyCallback(gbm_bo* bo, void* data)
+ {
+   drm_fb* fb = static_cast<drm_fb*>(data);
++  const int drm_fd = gbm_device_get_fd(gbm_bo_get_device(bo));
+ 
+-  if (fb->opaque_fb_id > 0)
+-    drmModeRmFB(gbm_device_get_fd(gbm_bo_get_device(bo)), fb->opaque_fb_id);
++  // Hades: closed, not removed, where the screen may still show it (ReleaseFramebuffer())
++  ReleaseFramebuffer(drm_fd, fb->opaque_fb_id, fb->keepOnScreen);
+ 
+   if (fb->fb_id > 0)
+   {
+-    CLog::LogF(LOGDEBUG, "Removing framebuffer: {}", fb->fb_id);
+-    int drm_fd = gbm_device_get_fd(gbm_bo_get_device(bo));
+-    drmModeRmFB(drm_fd, fb->fb_id);
++    CLog::LogF(LOGDEBUG, "{} framebuffer: {}", fb->keepOnScreen ? "Closing" : "Removing",
++               fb->fb_id);
++    ReleaseFramebuffer(drm_fd, fb->fb_id, fb->keepOnScreen);
+   }
+ 
+   delete fb;
+-- 
+2.53.0
+

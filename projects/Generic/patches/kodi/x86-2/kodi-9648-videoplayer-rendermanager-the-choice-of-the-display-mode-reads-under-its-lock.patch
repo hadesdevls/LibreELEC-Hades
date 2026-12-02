@@ -1,0 +1,238 @@
+From 344123d208c03a452de99fcde701e05524cfbbfb Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:12:00 +0000
+Subject: [PATCH] [VideoPlayer] RenderManager: the choice of the display mode
+ reads under its lock
+
+TriggerUpdateResolution(), on the player's thread, wrote the frame rate,
+the size and the 3D mode of the video (a std::string) without a lock, and
+the interface's thread read them without one to choose the display mode,
+for the depth of the 3D interface and for a capture of the frame; the HDR
+metadata of the picture for a capture too. A boolean asked for the choice
+from three threads, and was cleared after the choice: a request that came
+meanwhile was lost.
+
+They are written and read under m_statelock (the choice made with a copy,
+outside the lock), the frame rate is atomic, and the requests are counted:
+the choice records the count it was made for.
+---
+ .../VideoRenderers/RenderManager.cpp          | 79 +++++++++++++------
+ .../VideoRenderers/RenderManager.h            | 11 ++-
+ 2 files changed, 65 insertions(+), 25 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index eb1fd39..dc52a35 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -154,7 +154,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
+       if (fpsChanged)
+       {
+         CLog::Log(LOGDEBUG, "CRenderManager::Configure - framerate changed from {:4.2f} to {:4.2f}",
+-                  m_fps, fps);
++                  m_fps.load(), fps);
+         m_fps = fps;
+         m_pRenderer->SetFps(fps);
+         // Clear stale vsync/late-frame state from the old framerate; CheckEnableClockSync() will recalibrate on the next FrameMove on the main thread.
+@@ -170,7 +170,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
+       const bool wholeChanged = UpdateWholeMultipleVideo(picture);
+       if (VIDEOPLAYER::ModeChosenAgain(fpsChanged, progressiveChanged || wholeChanged,
+                                        m_fileModeChosen, m_nativeDVIntent))
+-        m_bTriggerUpdateResolution = true;
++        ++m_resolutionAsked;
+       return true;
+     }
+   }
+@@ -312,7 +312,7 @@ bool CRenderManager::Configure()
+       m_startSkips.Start(true);
+ 
+     m_bRenderGUI = true;
+-    m_bTriggerUpdateResolution = true;
++    ++m_resolutionAsked;
+     m_presentstep = PRESENT_IDLE;
+     m_presentpts = DVD_NOPTS_VALUE;
+     m_lateframes = -1;
+@@ -477,6 +477,12 @@ void CRenderManager::FrameMove()
+   StereoDepthFrame();
+ }
+ 
++bool CRenderManager::StereoVideo() const
++{
++  std::unique_lock lock(m_statelock);
++  return !m_picture.stereoMode.empty() && m_picture.stereoMode != "mono";
++}
++
+ void CRenderManager::StereoDepthFrame()
+ {
+   using namespace KODI::STEREODEPTH;
+@@ -494,7 +500,7 @@ void CRenderManager::StereoDepthFrame()
+                     CSettings::HADES_STEREO_DEPTH_AUTOMATIC;
+   facts.fixedPixels = settings->GetInt(CSettings::SETTING_SUBTITLES_STEREOSCOPICDEPTH);
+   facts.mode = gfx.GetStereoMode();
+-  facts.stereoVideo = !m_picture.stereoMode.empty() && m_picture.stereoMode != "mono";
++  facts.stereoVideo = StereoVideo(); // (Hades: under m_statelock)
+   // the video of a renderer that composites the interface over it (HDR) is drawn after the
+   // interface's passes (RenderEx(), for each eye: CApplication::Render()), under the interface
+   facts.drawnInGuiPass = m_pRenderer->IsGuiLayer();
+@@ -792,10 +798,14 @@ void CRenderManager::ServiceVideoCaptures()
+       // mastering metadata verbatim: the source peak an SDR tonemap needs.
+       // NOTE: m_picture, not m_pConfigPicture, which Configure() has already
+       // reset by the time this frame reaches CONFIGURED.
+-      result.hasDisplayMetadata = m_picture.hasDisplayMetadata;
+-      result.displayMetadata = m_picture.displayMetadata;
+-      result.hasLightMetadata = m_picture.hasLightMetadata;
+-      result.lightMetadata = m_picture.lightMetadata;
++      {
++        // (Hades: under m_statelock, as Configure() writes them on the player's thread)
++        std::unique_lock lock(m_statelock);
++        result.hasDisplayMetadata = m_picture.hasDisplayMetadata;
++        result.displayMetadata = m_picture.displayMetadata;
++        result.hasLightMetadata = m_picture.hasLightMetadata;
++        result.lightMetadata = m_picture.lightMetadata;
++      }
+       // Hades: ... unless the window system knows those of the picture on the output, which the
+       // capture is of: the video's in passthrough, or those of the picture made for the output
+       // from it (adapted to the display, Dolby Vision rebuilt as HDR10 or composed natively)
+@@ -891,10 +901,14 @@ void CRenderManager::ServiceVideoFrame(KODI::RENDERING::CAPTURE::CaptureResult&
+       // tagged as the picture drawn for the display is coded, with the HDR metadata of the picture
+       // on the output, as a screenshot is (ServiceVideoCaptures())
+       result.color = GetOutputColorMetadata(winSystem);
+-      result.hasDisplayMetadata = m_picture.hasDisplayMetadata;
+-      result.displayMetadata = m_picture.displayMetadata;
+-      result.hasLightMetadata = m_picture.hasLightMetadata;
+-      result.lightMetadata = m_picture.lightMetadata;
++      {
++        // (Hades: under m_statelock, as Configure() writes them on the player's thread)
++        std::unique_lock lock(m_statelock);
++        result.hasDisplayMetadata = m_picture.hasDisplayMetadata;
++        result.displayMetadata = m_picture.displayMetadata;
++        result.hasLightMetadata = m_picture.hasLightMetadata;
++        result.lightMetadata = m_picture.lightMetadata;
++      }
+       FillOutputHdrMetadata(winSystem, result);
+     }
+   }
+@@ -905,7 +919,7 @@ void CRenderManager::ServiceVideoFrame(KODI::RENDERING::CAPTURE::CaptureResult&
+     return;
+   }
+   // (of a 3D video, what is presented first: one eye, as the source rectangle of that pass takes it)
+-  if (!m_picture.stereoMode.empty() && m_picture.stereoMode != "mono")
++  if (StereoVideo()) // (Hades: under m_statelock)
+     how += "; of a 3D video, the eye drawn first";
+   const auto ms = std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - start)
+@@ -1271,15 +1285,31 @@ void CRenderManager::UpdateLatencyTweak()
+ 
+ void CRenderManager::UpdateResolution()
+ {
+-  if (m_bTriggerUpdateResolution)
+-  {
++  // Hades: the requests that came (TriggerUpdateResolution(), Configure()), and those of them that a
++  // choice was made for: one that comes while a choice is made is made next time, not dropped
++  const unsigned int asked = m_resolutionAsked;
++  if (asked != m_resolutionChosen)
++  {
++    // (Hades: what the choice reads, copied under m_statelock: the player's threads write it)
++    float fps = 0.0f;
++    int width = 0;
++    int height = 0;
++    bool stereo = false;
++    {
++      std::unique_lock lock(m_statelock);
++      fps = m_fps;
++      width = m_picture.iWidth;
++      height = m_picture.iHeight;
++      stereo = !m_picture.stereoMode.empty();
++    }
+     if (CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo() && CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenRoot())
+     {
+-      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF && m_fps > 0.0f)
++      if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++              CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF &&
++          fps > 0.0f)
+       {
+         RESOLUTION res = CResolutionUtils::ChooseBestResolution(
+-            m_fps, m_picture.iWidth, m_picture.iHeight, !m_picture.stereoMode.empty(), m_nativeDVRate,
+-            m_progressive, m_wholeVideo);
++            fps, width, height, stereo, m_nativeDVRate, m_progressive, m_wholeVideo);
+         // Once a file has its mode, a mode at twice the frame rate stays: Kodi's default choice puts
+         // 25 and 50 fps, 29.97 and 59.94 fps, 30 and 60 fps in the same mode, so a frame rate
+         // corrected during playback (a container rate of 50 for 25p video) switches nothing.
+@@ -1291,10 +1321,10 @@ void CRenderManager::UpdateResolution()
+           const RESOLUTION_INFO& next = gfx.GetResInfo(res);
+           if (now.iScreenWidth == next.iScreenWidth && now.iScreenHeight == next.iScreenHeight &&
+               (now.dwFlags & D3DPRESENTFLAG_MODEMASK) == (next.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
+-              MathUtils::FloatEquals(now.fRefreshRate, m_fps * 2, 0.01f))
++              MathUtils::FloatEquals(now.fRefreshRate, fps * 2, 0.01f))
+           {
+-            CLog::Log(LOGDEBUG, "CRenderManager::UpdateResolution - {} kept for {:.3f} fps", now.strMode,
+-                      m_fps);
++            CLog::Log(LOGDEBUG, "CRenderManager::UpdateResolution - {} kept for {:.3f} fps",
++                      now.strMode, fps);
+             res = current;
+           }
+         }
+@@ -1343,7 +1373,7 @@ void CRenderManager::UpdateResolution()
+         }
+       }
+ #endif
+-      m_bTriggerUpdateResolution = false;
++      m_resolutionChosen = asked;
+       m_playerPort->VideoParamsChange();
+     }
+   }
+@@ -1358,12 +1388,15 @@ void CRenderManager::TriggerUpdateResolution(float fps, int width, int height, s
+     m_nativeDVRate = nativeDV;
+     m_nativeDVIntent = nativeDV ? 1 : 0;
+     UpdateProgressive(progressive);
++    // (Hades: under m_statelock, as Configure() writes them: the interface's thread reads them for
++    // its choice, UpdateResolution(), and a std::string read while it is written is undefined)
++    std::unique_lock lock(m_statelock);
+     m_fps = fps;
+     m_picture.iWidth = width;
+     m_picture.iHeight = height;
+     m_picture.stereoMode = stereomode;
+   }
+-  m_bTriggerUpdateResolution = true;
++  ++m_resolutionAsked;
+ }
+ 
+ void CRenderManager::SeekHandled(const CSeekTrace::Seek& seek)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index 512c39c..f7fafea 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -104,6 +104,8 @@ public:
+ 
+   RESOLUTION GetResolution();
+   void UpdateResolution();
++  //! Hades: the video is 3D (its stereo mode, read under m_statelock)
++  bool StereoVideo() const;
+   void TriggerUpdateResolution(float fps, int width, int height, std::string &stereomode,
+                                bool nativeDV = false, bool progressive = false);
+   //! A new stream is for native Dolby Vision output: its display mode is a transport mode for
+@@ -257,7 +259,11 @@ protected:
+   mutable CCriticalSection m_statelock;
+   CCriticalSection m_presentlock;
+   CCriticalSection m_datalock;
+-  bool m_bTriggerUpdateResolution = false;
++  //! Hades: the requests for a choice of the display mode (TriggerUpdateResolution(), Configure()),
++  //! counted on any thread, and the count that the last choice was made for (UpdateResolution(), on
++  //! the interface's thread): a request that comes while a choice is made is not lost
++  std::atomic<unsigned int> m_resolutionAsked{0};
++  unsigned int m_resolutionChosen{0};
+   std::atomic_bool m_nativeDVRate{false};
+   //! Hades: m_nativeDVRate as the stream of the current file said it (0 or 1), or -1 while it
+   //! has not: one value, read once, for the choice that must not be made with the intent of
+@@ -373,7 +379,8 @@ protected:
+ 
+   VideoPicture m_picture{};
+ 
+-  float m_fps = 0.0;
++  //! (Hades: atomic: the player's threads write it, the interface's and the renderer's read it)
++  std::atomic<float> m_fps{0.0f};
+   unsigned int m_orientation = 0;
+   int m_NumberBuffers = 0;
+   int m_lateframes = -1;
+-- 
+2.53.0
+

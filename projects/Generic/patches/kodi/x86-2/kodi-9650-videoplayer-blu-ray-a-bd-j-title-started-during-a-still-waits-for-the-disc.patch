@@ -1,0 +1,363 @@
+From 05c58fe902d6eefe43a6a27655e3da64b1d8a9c0 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:14:03 +0000
+Subject: [PATCH] [VideoPlayer] Blu-ray: a BD-J title started during a still
+ waits for the disc
+
+The Java program of a disc can start another title while the playlist
+before it is held at a still (The X-Files, German retail: an infinite still
+at the end of the intro). The player closed its demuxer for the new title
+and probed a new one; every read gave the still again, its ten probes
+failed within a millisecond and playback ended. And only a read ended a
+still: a new title or playlist taken by NextStream() left the input held at
+the still, and a demuxer left open could be given the data of the new
+playlist without being opened again.
+
+- ProcessEvent() ends a still with a seek, a title, an angle, a playlist or
+  a play item, wherever the event is taken (BlurayStillWait.h).
+- With a BD-J title held at a still and nothing to demux, OpenDemuxStream()
+  does not spend its probes: the main loop waits with NextStream(), the
+  still's deadline applied (not while paused), and opens the demuxer when
+  it says OPEN; with nothing more to play, playback ends as before. HDMV
+  titles and every other failure are as before.
+
+Found by CroqueMr's build (CB1 #26, ketchup67).
+---
+ .../DVDInputStreams/BlurayStillWait.h         |  57 +++++++++
+ .../DVDInputStreams/CMakeLists.txt            |   1 +
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  13 +++
+ .../DVDInputStreams/DVDInputStreamBluray.h    |   2 +
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 109 +++++++++++++-----
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |   8 ++
+ 6 files changed, 162 insertions(+), 28 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDInputStreams/BlurayStillWait.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayStillWait.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayStillWait.h
+new file mode 100644
+index 0000000..3146920
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayStillWait.h
+@@ -0,0 +1,57 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DVDInputStream.h"
++
++#include <cstdint>
++
++#if defined(HAVE_LIBBLURAY)
++#include <libbluray/bluray.h>
++#endif
++
++/*!
++ * \brief Hades (1.3, point 32): a BD-J title that changes while a still holds the playlist before it
++ *
++ * The Java program of a disc (The X-Files, German retail; CB1 #26, ketchup67) starts another title
++ * while the playlist of its intro is held at its last picture, an infinite still. The player closes
++ * its demuxer for the new title (NEXTSTREAM_OPEN) and probes a new one; every read gives nothing but
++ * the still again, and its ten probes failed within a millisecond: playback ended, back to the
++ * menu. And nothing ended the still but a read: the events taken by NextStream() (the new playlist
++ * among them) left the input held at the still for good.
++ * - A change of what plays ends a still wherever its event is taken (EndsStill()).
++ * - With a BD-J title held at a still and nothing to demux, the player does not probe: it waits for
++ *   NextStream() to say OPEN, with the still's deadline applied (StillWaitStep()).
++ */
++namespace KODI::VIDEOPLAYER::BLURAY_STILL
++{
++#if defined(HAVE_LIBBLURAY)
++//! The events that change what plays: a seek, a title, an angle, a playlist or a play item
++constexpr bool EndsStill(uint32_t event)
++{
++  return event == BD_EVENT_SEEK || event == BD_EVENT_TITLE || event == BD_EVENT_ANGLE ||
++         event == BD_EVENT_PLAYLIST || event == BD_EVENT_PLAYITEM;
++}
++#endif
++
++enum class WaitStep
++{
++  OPEN, //!< the disc plays again: the demuxer is opened
++  WAIT, //!< still held: wait (the still's deadline applies), and ask again
++  END //!< nothing more to play: playback ends, as it would without the wait
++};
++
++//! What the player does while it waits, by what NextStream() says
++constexpr WaitStep StillWaitStep(CDVDInputStream::ENextStream next)
++{
++  return next == CDVDInputStream::NEXTSTREAM_OPEN    ? WaitStep::OPEN
++         : next == CDVDInputStream::NEXTSTREAM_RETRY ? WaitStep::WAIT
++                                                     : WaitStep::END;
++}
++} // namespace KODI::VIDEOPLAYER::BLURAY_STILL
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+index 0657b80..2325fc0 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+@@ -39,6 +39,7 @@ if(TARGET ${APP_NAME_LC}::Bluray)
+                       BlurayGraphicsRange.h
+                       BlurayJoin.h
+                       BlurayMenuState.h
++                      BlurayStillWait.h
+                       BlurayPreroll.h
+                       BlurayTitleTime.h
+                       DVDInputStreamBluray.h
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index cf6113d..e2cfdf8 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -12,6 +12,7 @@
+ #include "BlurayGraphicsRange.h"
+ #include "BlurayJoin.h"
+ #include "BlurayMenuState.h"
++#include "BlurayStillWait.h"
+ #include "DVDCodecs/Overlay/DVDOverlay.h"
+ #include "DVDCodecs/Overlay/DVDOverlayImage.h"
+ #include "DVDInputStreamBlurayFile.h"
+@@ -723,6 +724,12 @@ void CDVDInputStreamBluray::TellUserChoice()
+ 
+ void CDVDInputStreamBluray::ProcessEvent() {
+ 
++  // Hades (point 32): a change of what plays ends a still also where its event is taken here, by
++  // NextStream(), GetBdjWaitState() or SkipStill(), and not by a read (Read() ends it so): the input
++  // stayed held at the still for good, and NextStream() never said OPEN (BlurayStillWait.h)
++  if (m_hold == HOLD_STILL && KODI::VIDEOPLAYER::BLURAY_STILL::EndsStill(m_event.event))
++    m_hold = HOLD_HELD;
++
+   int pid = -1;
+   switch (m_event.event) {
+ 
+@@ -2489,6 +2496,12 @@ int CDVDInputStreamBluray::GetBdjWaitState(bool drain)
+ #endif
+ }
+ 
++bool CDVDInputStreamBluray::IsBdjStill()
++{
++  std::unique_lock lock(m_eventLock);
++  return m_bd != nullptr && m_navmode && !m_aborted && m_hold == HOLD_STILL && IsBdjTitle();
++}
++
+ void CDVDInputStreamBluray::StampBdjPending()
+ {
+ #if defined(BD_BDJ_PRESENTATION_TIMING)
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 61b2823..86fe272 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -344,6 +344,8 @@ public:
+    *         but not started; 0 with a libbluray without the query. Player thread only.
+    */
+   int GetBdjWaitState(bool drain);
++  //! Hades (point 32): a BD-J title held at a still (BlurayStillWait.h)
++  bool IsBdjStill();
+ 
+   //! Hades: the playlist being played (above MAX_PLAYLIST_ID while there is none). Read on the
+   //! thread of the player, which handles the events of the disc.
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index bdaf884..bedcd17 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -16,13 +16,14 @@
+ #include "DVDDemuxers/DVDDemux.h"
+ #include "DVDDemuxers/DVDDemuxCC.h"
+ #include "DVDDemuxers/DVDDemuxFFmpeg.h"
+-#include "MatroskaEditionChoice.h"
+ #include "DVDDemuxers/DVDDemuxUtils.h"
+ #include "DVDDemuxers/DVDDemuxVobsub.h"
+ #include "DVDDemuxers/DVDFactoryDemuxer.h"
+ #include "DVDInputStreams/BluraySecondaryStreams.h"
++#include "DVDInputStreams/BlurayStillWait.h"
+ #include "DVDInputStreams/DVDFactoryInputStream.h"
+ #include "DVDInputStreams/DVDInputStream.h"
++#include "MatroskaEditionChoice.h"
+ #include "network/NetworkFileItemClassify.h"
+ #if defined(HAVE_LIBBLURAY)
+ #include "DVDInputStreams/DVDInputStreamBluray.h"
+@@ -1255,6 +1256,7 @@ bool CVideoPlayer::OpenDemuxStream()
+   m_subtitleTracks.Reset();
+ 
+   CLog::Log(LOGINFO, "Creating Demuxer");
++  m_bdjStillWait = false;
+ 
+   int attempts = 10;
+   while (!m_bStop && attempts-- > 0)
+@@ -1267,8 +1269,20 @@ bool CVideoPlayer::OpenDemuxStream()
+     {
+       continue;
+     }
+-    else if(!m_pDemuxer && m_pInputStream->NextStream() != CDVDInputStream::NEXTSTREAM_NONE)
++    else if (!m_pDemuxer)
+     {
++      const CDVDInputStream::ENextStream next = m_pInputStream->NextStream();
++      if (next == CDVDInputStream::NEXTSTREAM_NONE)
++        break;
++      // Hades (point 32): a BD-J title held at a still has nothing to demux until the disc plays
++      // again: the main loop waits for it (BlurayStillWait.h), the probes are not spent
++      if (next == CDVDInputStream::NEXTSTREAM_RETRY && DiscStillWait())
++      {
++        CLog::Log(LOGINFO, "VideoPlayer: the BD-J title of the disc holds a still with nothing to "
++                           "play: the demuxer is opened when the disc plays again");
++        m_bdjStillWait = true;
++        return false;
++      }
+       CLog::Log(LOGDEBUG, "{} - New stream available from input, retry open", __FUNCTION__);
+       continue;
+     }
+@@ -2050,14 +2064,19 @@ void CVideoPlayer::Prepare()
+   // menu over its background plane). Probing a demuxer then would keep this thread in the input
+   // stream's idle loop, where no key reaches the disc and nothing is shown, until the disc
+   // starts a playlist. The main loop opens the demuxer then (SamuriHL's design).
+-  const bool deferDemux = DiscWaitState(false) != 0;
++  bool deferDemux = DiscWaitState(false) != 0;
+   if (deferDemux)
+     CLog::Log(LOGINFO, "VideoPlayer: the disc shows a screen with no playlist, the demuxer is "
+                        "opened when it starts one");
+   else if (!OpenDemuxStream())
+   {
+-    PrepareFailed();
+-    return;
++    if (!m_bdjStillWait)
++    {
++      PrepareFailed();
++      return;
++    }
++    // (Hades, point 32: a BD-J title held at a still: the main loop opens it, as above)
++    deferDemux = true;
+   }
+ 
+ #ifdef HAVE_DVBRIDGE
+@@ -2294,7 +2313,30 @@ void CVideoPlayer::PlayLoop()
+       }
+       m_menuOnlyCandidateSince = {};
+ 
+-      if (m_pInputStream->NextStream() == CDVDInputStream::NEXTSTREAM_NONE)
++      // Hades (point 32): a BD-J title held at a still with nothing to play: wait until the disc
++      // plays again (NextStream() says OPEN), the still's deadline applied, no demuxer probed
++      bool playsAgain = false;
++      if (m_bdjStillWait)
++      {
++        using namespace KODI::VIDEOPLAYER::BLURAY_STILL;
++        const WaitStep step = StillWaitStep(m_pInputStream->NextStream());
++        if (step == WaitStep::WAIT)
++        {
++          if (m_playSpeed != DVD_PLAYSPEED_PAUSE)
++            SkipStillAtDeadline();
++          UpdatePlayState(200);
++          CThread::Sleep(100ms);
++          continue;
++        }
++        m_bdjStillWait = false;
++        if (step == WaitStep::END)
++          break;
++        playsAgain = true;
++        CLog::Log(LOGINFO, "VideoPlayer: the disc plays again after the still: the demuxer is "
++                           "opened");
++      }
++
++      if (!playsAgain && m_pInputStream->NextStream() == CDVDInputStream::NEXTSTREAM_NONE)
+         break;
+ 
+       if (m_pInputStream->IsEOF())
+@@ -2302,6 +2344,9 @@ void CVideoPlayer::PlayLoop()
+ 
+       if (OpenDemuxStream() == false)
+       {
++        // (Hades, point 32: a still again with nothing to play: waited for, as above)
++        if (m_bdjStillWait)
++          continue;
+         m_bAbortRequest = true;
+         break;
+       }
+@@ -2440,28 +2485,10 @@ void CVideoPlayer::PlayLoop()
+         continue;
+       }
+ 
+-      // check for a still frame state
+-      if (std::shared_ptr<CDVDInputStream::IMenus> pStream = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
+-      {
+-        // stills will be skipped
+-        if(m_dvd.state == DVDSTATE_STILL)
+-        {
+-          if (m_dvd.iDVDStillTime > 0ms)
+-          {
+-            const auto now = std::chrono::steady_clock::now();
+-            const auto duration = now - m_dvd.iDVDStillStartTime;
+-
+-            if (duration >= m_dvd.iDVDStillTime)
+-            {
+-              m_dvd.iDVDStillTime = 0ms;
+-              m_dvd.iDVDStillStartTime = {};
+-              m_dvd.state = DVDSTATE_NORMAL;
+-              pStream->SkipStill();
+-              continue;
+-            }
+-          }
+-        }
+-      }
++      // check for a still frame state (Hades: SkipStillAtDeadline(), which the wait of a BD-J
++      // title held at a still applies too)
++      if (SkipStillAtDeadline())
++        continue;
+ 
+       // if there is another stream available, reopen demuxer
+       CDVDInputStream::ENextStream next = m_pInputStream->NextStream();
+@@ -5201,6 +5228,32 @@ void CVideoPlayer::SignalStreamsReady()
+   m_State.streamsReady = true;
+ }
+ 
++bool CVideoPlayer::DiscStillWait()
++{
++#if defined(HAVE_LIBBLURAY)
++  if (const auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream))
++    return bluray->IsBdjStill();
++#endif
++  return false;
++}
++
++bool CVideoPlayer::SkipStillAtDeadline()
++{
++  // stills will be skipped
++  const auto pStream = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
++  if (!pStream || m_dvd.state != DVDSTATE_STILL || m_dvd.iDVDStillTime <= 0ms)
++    return false;
++  const auto now = std::chrono::steady_clock::now();
++  const auto duration = now - m_dvd.iDVDStillStartTime;
++  if (duration < m_dvd.iDVDStillTime)
++    return false;
++  m_dvd.iDVDStillTime = 0ms;
++  m_dvd.iDVDStillStartTime = {};
++  m_dvd.state = DVDSTATE_NORMAL;
++  pStream->SkipStill();
++  return true;
++}
++
+ int CVideoPlayer::DiscWaitState(bool drain)
+ {
+ #if defined(HAVE_LIBBLURAY)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 971c311..001f174 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -629,6 +629,14 @@ protected:
+    * \return 0 no, 1 a screen with no playlist, 2 a playlist selected, not started
+    */
+   int DiscWaitState(bool drain);
++  //! Hades (point 32): a Blu-ray's BD-J title held at a still (BlurayStillWait.h)
++  bool DiscStillWait();
++  //! Hades: the timed still of a disc ends at its deadline (a still of 0 never does): true where it
++  //! ended now
++  bool SkipStillAtDeadline();
++  //! Hades (point 32): the demuxer waits for the disc to play again after a still
++  //! (OpenDemuxStream())
++  bool m_bdjStillWait{false};
+   /*!
+    * \brief Hades: present a BD-J screen with no playlist (busy dialog gone, fullscreen video
+    *        window, keys to the disc) once it has stayed so with menu graphics up for a while,
+-- 
+2.53.0
+

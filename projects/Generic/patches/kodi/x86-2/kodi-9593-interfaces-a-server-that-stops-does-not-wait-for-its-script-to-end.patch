@@ -1,0 +1,83 @@
+From dc15ac94737e5db81d7fd295204a68a78dd5e67f Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:35:34 +0000
+Subject: [PATCH] [interfaces] A server that stops does not wait for its script
+ to end
+
+When the stop of the calling thread's server ends ExecuteSync(), the
+script was stopped right there, and stopping a Python script waits for
+it to end, up to 5 seconds. A script that waits for the application
+thread cannot end while that thread waits for the server: the web
+server's stop, and so a profile change, a log off or switching the web
+server off, still stood still for up to 5 seconds (seen in QEMU with a
+WSGI web interface add-on).
+
+The script is now stopped by a job, and the request returns at once.
+The timeout case is unchanged.
+---
+ xbmc/interfaces/generic/ScriptInvocationManager.cpp | 13 ++++++++++++-
+ xbmc/interfaces/generic/ScriptInvocationManager.h   |  4 ++--
+ 2 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.cpp b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+index e9bda19..b3f44fa 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.cpp
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+@@ -8,9 +8,11 @@
+ 
+ #include "ScriptInvocationManager.h"
+ 
++#include "ServiceBroker.h"
+ #include "interfaces/generic/ILanguageInvocationHandler.h"
+ #include "interfaces/generic/ILanguageInvoker.h"
+ #include "interfaces/generic/LanguageInvokerThread.h"
++#include "jobs/JobManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "threads/Event.h"
+ #include "threads/SystemClock.h"
+@@ -425,10 +427,19 @@ int CScriptInvocationManager::ExecuteSync(
+       timeoutMs -= sleepMs;
+   }
+ 
++  if (stopped && IsRunning(scriptId))
++  {
++    // Hades: and not stopped here either, as stopping a script waits for it to end (a Python
++    // script, up to 5 s), and it may wait for the app thread, which waits for this one
++    CServiceBroker::GetJobManager()->Submit([this, scriptId] { Stop(scriptId, false); },
++                                            CJob::PRIORITY_NORMAL);
++    return ECANCELED;
++  }
++
+   if (IsRunning(scriptId))
+   {
+     Stop(scriptId, waitShutdown);
+-    return stopped ? ECANCELED : ETIMEDOUT;
++    return ETIMEDOUT;
+   }
+ 
+   return 0;
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.h b/xbmc/interfaces/generic/ScriptInvocationManager.h
+index b0e7257..31c413c 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.h
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.h
+@@ -86,7 +86,7 @@ public:
+   * \return -1 if an error occurred, 0 if the script terminated or ETIMEDOUT if the given timeout expired
+   * (Hades) In a thread of a server (KODI::MESSAGING::CApplicationMessenger::CStopScope), the wait
+   * also ends once the server stops: -1 if it had stopped before, ECANCELED if the script is stopped
+-  * for it (as at the timeout).
++  * for it (as at the timeout, but by a job: this thread does not wait for the script to end).
+   */
+   int ExecuteSync(const std::string& script,
+                   const ADDON::AddonPtr& addon = ADDON::AddonPtr(),
+@@ -111,7 +111,7 @@ public:
+   * \return -1 if an error occurred, 0 if the script terminated or ETIMEDOUT if the given timeout expired
+   * (Hades) In a thread of a server (KODI::MESSAGING::CApplicationMessenger::CStopScope), the wait
+   * also ends once the server stops: -1 if it had stopped before, ECANCELED if the script is stopped
+-  * for it (as at the timeout).
++  * for it (as at the timeout, but by a job: this thread does not wait for the script to end).
+   */
+   int ExecuteSync(const std::string& script,
+                   const std::shared_ptr<ILanguageInvoker>& languageInvoker,
+-- 
+2.53.0
+

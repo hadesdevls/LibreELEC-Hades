@@ -1,4 +1,4 @@
-From a3c6a6db92b0fa3b6d92e1ef632fef4c1da0090e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 11 Nov 2026 17:25:38 +0000
 Subject: [PATCH] windowing/gbm, VideoRenderers: leave the GUI pass out while a
@@ -23,7 +23,8 @@ another coming: one of two bitmaps that ends, text subtitles that are turned
 off. PrepareOverlays() now keeps the set of the subtitles on screen
 (OverlayVisibleSet.h: the bitmap overlays, and whether libass gave images)
 and marks the GUI dirty where it is not the set of the frame before, which
-also covers the last bitmap that goes (the flag that did that is gone).
+also covers the last bitmap that goes and the text that is turned off (the
+flags that did that, the second one of Kodi's b2cfe88d4a9b, are gone).
 
 The fact that keeps the pass in every frame is then the debug information
 alone, which changes without marking anything (SetGuiPassDebug()). A
@@ -48,18 +49,18 @@ the frames on llvmpipe and zink, full and limited range, the same bytes as
 a pass in every frame in each case; the other host tests of the GUI reuse and of the frame pass.
 ---
  .../VideoPlayer/VideoRenderers/CMakeLists.txt |  1 +
- .../VideoRenderers/OverlayRenderer.cpp        | 14 +++--
- .../VideoRenderers/OverlayRenderer.h          |  9 +--
+ .../VideoRenderers/OverlayRenderer.cpp        | 18 +++---
+ .../VideoRenderers/OverlayRenderer.h          | 12 ++--
  .../VideoRenderers/OverlayVisibleSet.h        | 63 +++++++++++++++++++
  .../VideoRenderers/RenderManager.cpp          |  4 ++
  xbmc/windowing/gbm/DVGuiReuse.h               | 14 +++--
  .../windowing/gbm/WinSystemGbmGLESContext.cpp |  3 +-
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  5 ++
- 8 files changed, 98 insertions(+), 15 deletions(-)
+ 8 files changed, 97 insertions(+), 23 deletions(-)
  create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/OverlayVisibleSet.h
 
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
-index ea8999b..434627a 100644
+index ea8999b3f6f041a35b30b0d25b063ae413444b7b..434627ab7c9fc6a2ba0134e2e0622598770c49bf 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
 @@ -12,6 +12,7 @@ set(HEADERS BaseRenderer.h
@@ -71,19 +72,20 @@ index ea8999b..434627a 100644
              RenderFactory.h
              RenderFlags.h
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
-index 593bef9..f732077 100644
+index 5cb57c0fdcce63fc595cbf0fe0b57e540254d9c7..5ee778c85a59347049dcf3839466ec9ce6cb7f87 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
-@@ -765,7 +765,7 @@ void CRenderer::PrepareOverlays(int idx)
+@@ -765,8 +765,7 @@ void CRenderer::PrepareOverlays(int idx)
    UpdateSubtitlePosition(resolution);
  
    bool doMarkDirty = false;
 -  bool hasImageSpu = false;
+-  bool hasLibassImages = false;
 +  m_visible.Begin();
    for (auto& e : m_buffers[idx])
    {
      // Clear last frame's cached output; libass may have invalidated the
-@@ -782,10 +782,10 @@ void CRenderer::PrepareOverlays(int idx)
+@@ -783,10 +782,10 @@ void CRenderer::PrepareOverlays(int idx)
      // so finding one means it is on screen now. m_textureid == 0 is the
      // "new arrival" signal (also true every frame for animated PGS where
      // each frame is a fresh CDVDOverlay). Disappearance is caught after
@@ -96,31 +98,35 @@ index 593bef9..f732077 100644
        if (o.m_textureid == 0)
          doMarkDirty = true;
        continue;
-@@ -807,6 +807,8 @@ void CRenderer::PrepareOverlays(int idx)
-     int currentChange = 0;
+@@ -809,7 +808,7 @@ void CRenderer::PrepareOverlays(int idx)
      e.renderedImages =
          ovAss.GetLibassHandler()->RenderImage(e.pts, rOpts, m_overlayStyle, &currentChange);
-+    if (e.renderedImages)
+     if (e.renderedImages)
+-      hasLibassImages = true;
 +      m_visible.Text();
      if (currentChange > 0)
      {
        // Persist on the overlay so a skipped GUI render does not drop the change.
-@@ -818,9 +820,11 @@ void CRenderer::PrepareOverlays(int idx)
+@@ -821,13 +820,12 @@ void CRenderer::PrepareOverlays(int idx)
    // PGS/DVB/SPU disappearance: arrival is caught by m_textureid==0 in
    // the loop above. Without this, a PGS subtitle ending leaves its
    // cached bitmap on the GUI plane until something else dirties.
--  if (hasImageSpu != m_prevHadImageSpu)
+-  // Likewise libass output once its overlay is no longer added.
+-  if (hasImageSpu != m_prevHadImageSpu || hasLibassImages != m_prevHadLibassImages)
 +  // Hades: ... as does one of several that ends, or text subtitles that are turned off: the set of
 +  // the subtitles on screen is not that of the frame before (the GUI pass that is left out where
 +  // nothing is dirty relies on it, CDVGuiReuse)
 +  if (m_visible.Changed())
      doMarkDirty = true;
--  m_prevHadImageSpu = hasImageSpu;
  
+-  m_prevHadImageSpu = hasImageSpu;
+-  m_prevHadLibassImages = hasLibassImages;
+-
    if (doMarkDirty)
      MarkDirty();
+ }
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
-index fe68d55..a9fab37 100644
+index 1c5bbbd5d149b3b09d216928ca98dbdcc8daba5b..a9fab37ebd2938467cbe9c7bf23ab9481e444554 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
 @@ -10,6 +10,7 @@
@@ -131,7 +137,7 @@ index fe68d55..a9fab37 100644
  #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
  #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
  #include "settings/SubtitlesSettings.h"
-@@ -352,9 +353,9 @@ namespace OVERLAY {
+@@ -352,12 +353,9 @@ namespace OVERLAY {
      std::atomic<bool> m_isSettingsChanged{false};
      // Set by OnViewChange; the subtitle baseline must then be recomputed
      std::atomic<bool> m_isViewChanged{false};
@@ -139,6 +145,9 @@ index fe68d55..a9fab37 100644
 -    // to detect arrival/disappearance transitions (image/SPU have no
 -    // per-frame change signal of their own, unlike libass detect_change).
 -    bool m_prevHadImageSpu{false};
+-    // Whether last frame had libass output. detect_change cannot report an
+-    // overlay that is no longer added at all, e.g. once subtitles are hidden.
+-    bool m_prevHadLibassImages{false};
 +    // Hades: the subtitles on screen in the frame before, for PrepareOverlays() to tell their
 +    // arrival and disappearance (image/SPU have no per-frame change signal of their own, unlike
 +    // libass detect_change; and text subtitles that are turned off say nothing): OverlayVisibleSet.h
@@ -147,7 +156,7 @@ index fe68d55..a9fab37 100644
  }
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayVisibleSet.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayVisibleSet.h
 new file mode 100644
-index 0000000..2a4f1ff
+index 0000000000000000000000000000000000000000..2a4f1ff84a2ce552dc7710531b8a9a73ea7da1b0
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayVisibleSet.h
 @@ -0,0 +1,63 @@
@@ -215,10 +224,10 @@ index 0000000..2a4f1ff
 +
 +} // namespace OVERLAY
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index 04349bb..49e51a0 100644
+index a294ae25a8e6353313fb02c3d2c75d810fd6cf3a..26ca1f44ad2884508f8fb7c8e5e6e0a999377c7e 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-@@ -728,6 +728,10 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+@@ -730,6 +730,10 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
      if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
      {
        window->SetDVBridgeOverlays(m_renderDebug || m_overlays.HasVisibleOverlay(m_presentsource));
@@ -230,7 +239,7 @@ index 04349bb..49e51a0 100644
        // one that updates the renderer's areas (a change of view mode, of the window), so it is
        // done here
 diff --git a/xbmc/windowing/gbm/DVGuiReuse.h b/xbmc/windowing/gbm/DVGuiReuse.h
-index b080060..d46c80e 100644
+index b0800601401860ad008f53eec95e577b09d92855..d46c80efc32ebf5c55184e893d12f8cbd4db0a7d 100644
 --- a/xbmc/windowing/gbm/DVGuiReuse.h
 +++ b/xbmc/windowing/gbm/DVGuiReuse.h
 @@ -40,12 +40,15 @@ namespace GBM
@@ -272,10 +281,10 @@ index b080060..d46c80e 100644
          return "no frame of the GUI has been seen by the picture's pass yet";
        case Why::NO_VIDEO:
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index 9f6e9d3..9de5696 100644
+index 1ac4e1ebb37d2dde0e0d7929d3f2e8bc6dd53498..492333c89920394ce2c67fa260d06bc497fc4115 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-@@ -6819,7 +6819,8 @@ CDVGuiReuse::Facts CWinSystemGbmGLESContext::GuiReuseFacts() const
+@@ -6849,7 +6849,8 @@ CDVGuiReuse::Facts CWinSystemGbmGLESContext::GuiReuseFacts() const
    f.partial = DVMenusPartialRedraws();
    f.stereo = const_cast<CWinSystemGbmGLESContext*>(this)->GetGfxContext().GetStereoMode() !=
               RenderStereoMode::OFF;
@@ -286,10 +295,10 @@ index 9f6e9d3..9de5696 100644
    f.video = m_guiVideoLast;
    return f;
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index 335d658..bfd70d0 100644
+index d96742645b059648f9e275e31e610e11462774a1..2d15aef345b6b2cb63e22e3c3d6d80176bd64dd3 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-@@ -167,6 +167,8 @@ public:
+@@ -168,6 +168,8 @@ public:
    //! COutputHandover::TakeOverFailure() says why in the log); "" otherwise
    const char* DVBeginRejectedCode() const { return m_dvBeginCode; }
    void SetDVBridgeOverlays(bool visible) { m_dvOverlays = visible; }
@@ -298,7 +307,7 @@ index 335d658..bfd70d0 100644
    bool DVBridgeCaptured() const { return m_outputHandover.HoldsOutput(); }
    //! (not while the restoration waits for the change of mode after a video: no frame is there)
    bool HasCaptureFramebuffer() const override
-@@ -909,6 +911,9 @@ private:
+@@ -913,6 +915,9 @@ private:
    bool m_dvFrame = false;
    double m_dvFramePts = DVD_NOPTS_VALUE; //!< picture prepared by RenderDVBridge()
    bool m_dvOverlays = true;
@@ -308,6 +317,3 @@ index 335d658..bfd70d0 100644
    GLint m_dvOverlayFramebuffer = 0;
    GLint m_dvOverlayViewport[4]{};
    bool m_dvOverlayScissor = false;
--- 
-2.53.0
-

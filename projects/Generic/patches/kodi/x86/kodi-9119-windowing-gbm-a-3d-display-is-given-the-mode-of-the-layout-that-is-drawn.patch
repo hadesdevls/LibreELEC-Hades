@@ -1,4 +1,4 @@
-From b8068f666ea738fef21b524121065ec08e8f0ea3 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Mon, 12 Oct 2026 21:52:29 +0000
 Subject: [PATCH] windowing/gbm: a 3D display is given the mode of the layout
@@ -84,10 +84,10 @@ display.
  7 files changed, 424 insertions(+), 9 deletions(-)
 
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index d25860f..443e318 100644
+index 20b78058df9c894a735dd17bdbc4d7f58316ed45..cd0f43f64dc5f90554e8f47db2a0c43afe83e311 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -42,6 +42,7 @@
+@@ -43,6 +43,7 @@
  #include <algorithm>
  #include <mutex>
  #include <cmath>
@@ -95,7 +95,7 @@ index d25860f..443e318 100644
  #include <string.h>
  #include <tuple>
  
-@@ -387,6 +388,9 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
+@@ -474,6 +475,9 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
    if (result && std::dynamic_pointer_cast<CDRMAtomic>(m_DRM))
      FlipPage(true, false, false);
  
@@ -105,7 +105,7 @@ index d25860f..443e318 100644
    auto delay =
        std::chrono::milliseconds(CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
                                      "videoscreen.delayrefreshchange") *
-@@ -397,6 +401,275 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
+@@ -484,6 +488,275 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
    return result;
  }
  
@@ -381,7 +381,7 @@ index d25860f..443e318 100644
  #ifdef HAVE_DVBRIDGE
  namespace
  {
-@@ -407,9 +680,11 @@ double ModeRate(const drmModeModeInfo& mode)
+@@ -494,9 +767,11 @@ double ModeRate(const drmModeModeInfo& mode)
  
  bool IsDVTransportMode(const drmModeModeInfo& mode)
  {
@@ -395,10 +395,10 @@ index d25860f..443e318 100644
  
  // The refresh rate is not adjusted to the video: the output keeps the current one.
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index e535743..86e920c 100644
+index 2ba8f1b446b1cf4c4c143f756a169d2351aaedc3..932076ca8012b8bf4124ea36778599ce1078d8be 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
-@@ -155,6 +155,10 @@ public:
+@@ -166,6 +166,10 @@ public:
    std::vector<std::string> GetConnectedOutputs() override;
    void MoveToScreen(unsigned int screenIdx) override;
  
@@ -409,7 +409,7 @@ index e535743..86e920c 100644
  protected:
    void OnLostDevice();
    void OnResetDisplay();
-@@ -165,6 +169,17 @@ protected:
+@@ -176,6 +180,17 @@ protected:
    //! being set: the outputs are not looked at for a while after it (CDRMDisplayWatch). From
    //! the thread that draws.
    void VideoSeen();
@@ -427,7 +427,7 @@ index e535743..86e920c 100644
  
    std::unique_ptr<CVideoSync> GetVideoSync(CVideoReferenceClock* clock) override;
  
-@@ -219,6 +234,31 @@ protected:
+@@ -230,6 +245,31 @@ protected:
    std::unique_ptr<CDRMDisplayWatch> m_displayWatch;
  
  private:
@@ -456,11 +456,11 @@ index e535743..86e920c 100644
 +  std::string m_stereoStatus; //!< see TellStereoOutput()
 +  std::atomic<bool> m_stereoArrangementTold{false};
 +
-   CDRMPropertyBlob m_hdrBlob;
-   //! The values queued last for the Colorspace and HDR_OUTPUT_METADATA of the connector, if any
-   std::optional<uint64_t> m_queuedColorspace;
+   static void ApplyLimitGuiSize(void* userptr);
+ 
+   KODI::MESSAGING::ThreadMessageCallback m_limitGuiSizeCallback{ApplyLimitGuiSize, this};
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index e64aa62..caf7f4d 100644
+index 4ad6e9a08c9d59ab27b81880a1312fe02718e25b..1e29c3b097772031f36243770a7fcc2aa230c8be 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -198,11 +198,21 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
@@ -498,10 +498,10 @@ index e64aa62..caf7f4d 100644
    return true;
  }
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index 559e756..aa06eee 100644
+index 0ccc5be12a51ac48185b94c5ad724b1d2efcf5c8..2b4748decd38642e77518975c7c3bcc515335f11 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-@@ -142,6 +142,7 @@ protected:
+@@ -143,6 +143,7 @@ protected:
    bool CreateContext() override;
  #ifdef HAVE_DVBRIDGE
    int VideoOutputBitDepth(const VideoPicture* picture) const override;
@@ -510,7 +510,7 @@ index 559e756..aa06eee 100644
  
  private:
 diff --git a/xbmc/windowing/gbm/drm/DRMStereo.h b/xbmc/windowing/gbm/drm/DRMStereo.h
-index c79b5f6..f1b5289 100644
+index c79b5f6c72df21e06e011059bcf25607f329ef4b..f1b5289842a58a79b27fd297ed4a1bc087b39f0c 100644
 --- a/xbmc/windowing/gbm/drm/DRMStereo.h
 +++ b/xbmc/windowing/gbm/drm/DRMStereo.h
 @@ -259,8 +259,9 @@ struct Allowed
@@ -621,10 +621,10 @@ index c79b5f6..f1b5289 100644
   * \brief The video format number of CTA-861 (VIC) of a 2D mode, of those HDMI has 3D for
   * \return the number of its 16:9 form, or 0 for any other mode
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
-index b4dfc28..bb45c3e 100644
+index a6625c722167bff1fe93f651cd162f87b9f1efd9..513cdb194958994bd8d933351c1d48f626f11d3e 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
-@@ -1395,6 +1395,33 @@ bool CDRMUtils::GetModeInfo(int index, RESOLUTION_INFO& info)
+@@ -1401,6 +1401,33 @@ bool CDRMUtils::GetModeInfo(int index, RESOLUTION_INFO& info)
    return true;
  }
  
@@ -659,10 +659,10 @@ index b4dfc28..bb45c3e 100644
  {
    return static_cast<uint32_t>(STEREO::ScanoutHeight(StereoModeOf(*m_mode)));
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
-index b231208..7239c0b 100644
+index a5d6f30752cd74002b8791fa5637dec972869421..e87ed2b08c83323e87d9cbcedf954dea28c6b9c7 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.h
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.h
-@@ -148,6 +148,13 @@ public:
+@@ -152,6 +152,13 @@ public:
    //! GetModes() leaves out
    //! \return whether there is such a mode
    bool GetModeInfo(int index, RESOLUTION_INFO& info);
@@ -676,6 +676,3 @@ index b231208..7239c0b 100644
  
    void SetInFenceFd(int fd) { m_inFenceFd = fd; }
    int TakeOutFenceFd()
--- 
-2.53.0
-

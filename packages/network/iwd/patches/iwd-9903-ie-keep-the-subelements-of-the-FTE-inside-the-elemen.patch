@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:51:07 +0000
+Subject: [PATCH] ie: keep the subelements of the FTE inside the element
+
+ie_parse_fast_bss_transition() took the length of each subelement as it
+came. If it was longer than what is left of the Fast BSS Transition
+element, its data was read past the end of the element. "len", of 8 bits,
+then wrapped around instead of reaching zero, and the loop went on with
+whatever comes after it in memory. The element comes from the AP, and in
+the first response of a Fast Transition nothing has authenticated it.
+
+Refuse the element if a subelement does not fit. One that fits gives the
+same result as before.
+
+This is the fourth fault of the report that led to CVE-2026-115696,
+CVE-2026-115697 and CVE-2026-115698:
+https://www.openwall.com/lists/oss-security/2026/08/02/2
+
+There is no fix in iwd's master (2026-12-01).
+---
+ src/ie.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/ie.c b/src/ie.c
+index 968d6b7..249a22a 100644
+--- a/src/ie.c
++++ b/src/ie.c
+@@ -1861,6 +1861,9 @@ int ie_parse_fast_bss_transition(struct ie_tlv_iter *iter, uint32_t mic_len,
+ 		subelem_id = *data++;
+ 		subelem_len = *data++;
+ 
++		if (subelem_len > len - 2)
++			return -EINVAL;
++
+ 		switch (subelem_id) {
+ 		case 1:
+ 			if (subelem_len != 6)

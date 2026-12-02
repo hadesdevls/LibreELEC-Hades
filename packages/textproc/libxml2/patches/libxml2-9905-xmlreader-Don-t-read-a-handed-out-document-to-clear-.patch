@@ -1,0 +1,111 @@
+From 72149d2edd1cdb27b2a192367190c7fae2248267 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:52:13 +0000
+Subject: [PATCH] xmlreader: Don't read a handed out document to
+ clear its states
+
+A document that the caller took with xmlTextReaderCurrentDoc is the
+caller's to free once parsing has finished. With XML_PARSE_DTDVALID, if
+parsing ended inside an element, the validation stack still pointed
+into its DTD, and closing, freeing or reusing the reader popped the
+stack and read the freed document.
+
+Free those states without reading the document. Nothing is checked or
+reported for them. Popping them when a read ends would miss the other
+ways to stop in the middle of a document (xmlTextReaderExpand,
+xmlTextReaderReadString, or not reading on). For a document that still
+belongs to the reader nothing changes.
+
+vstateVPush didn't set exec for an element without element content, so
+set it for all of them.
+
+Reported by Pu Cheng.
+
+Fix https://gitlab.gnome.org/GNOME/libxml2/-/issues/1208
+---
+ include/private/parser.h |  5 +++++
+ valid.c                  | 20 +++++++++++++++++++-
+ xmlreader.c              |  6 ++++++
+ 3 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/include/private/parser.h b/include/private/parser.h
+index 5750659..9b3b34c 100644
+--- a/include/private/parser.h
++++ b/include/private/parser.h
+@@ -56,6 +56,11 @@
+      (((ctxt)->input->entity != NULL) && \
+       ((ctxt)->input->entity->etype == XML_EXTERNAL_PARAMETER_ENTITY)))
+ 
++#if defined(LIBXML_VALID_ENABLED) && defined(LIBXML_REGEXP_ENABLED)
++XML_HIDDEN void
++xmlValidDiscardStates(xmlValidCtxt *ctxt);
++#endif
++
+ /**
+  * The parser tries to always have that amount of input ready.
+  * One of the point is providing context when reporting errors.
+diff --git a/valid.c b/valid.c
+index 774f51a..029bca0 100644
+--- a/valid.c
++++ b/valid.c
+@@ -235,6 +235,7 @@ vstateVPush(xmlValidCtxtPtr ctxt, xmlElementPtr elemDecl, xmlNodePtr node) {
+     ctxt->vstate = &ctxt->vstateTab[ctxt->vstateNr];
+     ctxt->vstateTab[ctxt->vstateNr].elemDecl = elemDecl;
+     ctxt->vstateTab[ctxt->vstateNr].node = node;
++    ctxt->vstateTab[ctxt->vstateNr].exec = NULL;
+     if ((elemDecl != NULL) && (elemDecl->etype == XML_ELEMENT_TYPE_ELEMENT)) {
+ 	if (elemDecl->contModel == NULL)
+ 	    xmlValidBuildContentModel(ctxt, elemDecl);
+@@ -246,7 +247,6 @@ vstateVPush(xmlValidCtxtPtr ctxt, xmlElementPtr elemDecl, xmlNodePtr node) {
+                 return(-1);
+             }
+ 	} else {
+-	    ctxt->vstateTab[ctxt->vstateNr].exec = NULL;
+ 	    xmlErrValidNode(ctxt, (xmlNodePtr) elemDecl,
+ 	                    XML_ERR_INTERNAL_ERROR,
+ 			    "Failed to build content model regexp for %s\n",
+@@ -276,6 +276,24 @@ vstateVPop(xmlValidCtxtPtr ctxt) {
+     return(ctxt->vstateNr);
+ }
+ 
++/**
++ * Free the states that are left on the stack without reading the
++ * document they point into. Nothing is checked or reported.
++ *
++ * @param ctxt  the validation context
++ */
++void
++xmlValidDiscardStates(xmlValidCtxt *ctxt) {
++    while (ctxt->vstateNr > 0) {
++        ctxt->vstateNr--;
++        xmlRegFreeExecCtxt(ctxt->vstateTab[ctxt->vstateNr].exec);
++        ctxt->vstateTab[ctxt->vstateNr].elemDecl = NULL;
++        ctxt->vstateTab[ctxt->vstateNr].node = NULL;
++        ctxt->vstateTab[ctxt->vstateNr].exec = NULL;
++    }
++    ctxt->vstate = NULL;
++}
++
+ #else /* not LIBXML_REGEXP_ENABLED */
+ /*
+  * If regexp are not enabled, it uses a home made algorithm less
+diff --git a/xmlreader.c b/xmlreader.c
+index bcabb5d..f7b9c8e 100644
+--- a/xmlreader.c
++++ b/xmlreader.c
+@@ -2206,6 +2206,12 @@ xmlTextReaderFreeDocState(xmlTextReaderPtr reader) {
+ 	if ((reader->ctxt->vctxt.vstateTab != NULL) &&
+ 	    (reader->ctxt->vctxt.vstateMax > 0)){
+ #ifdef LIBXML_REGEXP_ENABLED
++            /*
++             * A document that was handed to the caller may already
++             * be freed, so its states can't be checked any more.
++             */
++            if (reader->preserve)
++                xmlValidDiscardStates(&reader->ctxt->vctxt);
+             while (reader->ctxt->vctxt.vstateNr > 0)
+                 xmlValidatePopElement(&reader->ctxt->vctxt, NULL, NULL, NULL);
+ #endif /* LIBXML_REGEXP_ENABLED */
+-- 
+2.53.0
+

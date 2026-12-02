@@ -1,0 +1,504 @@
+From d57cc46a2977c6a2d53236ffb43e542791608939 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:19:46 +0000
+Subject: [PATCH] ActiveAE: decoded sound is placed at its start too, to the
+ sample
+
+"Place sound at its start" (audiooutput.hadesplacestart, an expert
+setting, off by default) placed passthrough only. Decoded sound (PCM)
+still had its sync averaged over 100 ms while its first buffers went out,
+the first one always muted, and was then put right with a pause or with
+frames left out in the middle of its sound.
+
+Placed, none of a PCM stream goes out until it is in place: the buffer
+that is about to go out is measured as it goes, against a running output,
+and has a pause before it as long as the error, or loses the frames that
+would be late, until a measure puts it within a sample of the video. Each
+step is measured again, so the time that passes while the stream waits for
+its next buffer counts. Late by more than the player's clock lets pass
+(maxpassthroughoffsyncduration, 50 ms) and up to 500 ms, it is left to that
+clock at once, as after the average. A stopped output is started first
+with 1 ms of silence, and the stream waits for the sink to write it (at
+most 2 s, then it is averaged as Kodi has it). The log says where the first
+sample went, and the first average after it where the sound is.
+
+The setting is shown without passthrough, and its label and help say that
+it covers decoded sound (en_gb; Estuary es_es, es_ar, es_mx). Encoded sound
+(AC-3 or DTS from PCM) is not placed: its frames are only put right whole.
+---
+ .../resources/strings.po                      |   4 +-
+ .../resource.language.en_gb/strings.po        |   4 +-
+ .../resource.language.es_ar/strings.po        |   8 +-
+ .../resource.language.es_es/strings.po        |   8 +-
+ .../resource.language.es_mx/strings.po        |   8 +-
+ system/settings/settings.xml                  |   8 -
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 209 +++++++++++++++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  18 +-
+ .../Engines/ActiveAE/ActiveAEStream.h         |   5 +
+ 9 files changed, 231 insertions(+), 41 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index af159b2..193fa7f 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29145,13 +29145,13 @@ msgid "{} settings of LibreELEC Hades are back to their defaults."
+ #. Hades: label of setting "audiooutput.hadesplacestart"; translated in Estuary (#55460)
+ #: system/settings/settings.xml
+ msgctxt "#63460"
+-msgid "Place passthrough sound at its start (test)"
++msgid "Place sound at its start (test)"
+ msgstr ""
+ 
+ #. Hades: help of setting "audiooutput.hadesplacestart"; translated in Estuary (#55461)
+ #: system/settings/settings.xml
+ msgctxt "#63461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
+ msgstr ""
+ 
+ #. Hades: label of setting "audiooutput.hadesbeyondeld"; translated in Estuary (#55462)
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 302fc62..851c4a1 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -6997,13 +6997,13 @@ msgid "{} settings of LibreELEC Hades are back to their defaults."
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesplacestart" (core #63460)
+ msgctxt "#55460"
+-msgid "Place passthrough sound at its start (test)"
++msgid "Place sound at its start (test)"
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadesplacestart" (core #63461)
+ msgctxt "#55461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 8c5a043..31b98f7 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -6803,14 +6803,14 @@ msgstr "{} ajustes de LibreELEC Hades volvieron a su valor por defecto."
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesplacestart" (core #63460)
+ msgctxt "#55460"
+-msgid "Place passthrough sound at its start (test)"
+-msgstr "Colocar el sonido en paso directo al empezar (prueba)"
++msgid "Place sound at its start (test)"
++msgstr "Colocar el sonido al empezar (prueba)"
+ 
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadesplacestart" (core #63461)
+ msgctxt "#55461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
+-msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía de AC-3, E-AC-3, DTS y TrueHD en paso directo se mide durante una fracción de segundo, y mientras tanto su sonido sale como silencio. Activado: el primer paquete se coloca frente a la imagen al salir, con una pausa tan larga como el error, y ese sonido no se pierde. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado. El PCM no cambia."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
++msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía del sonido se mide durante una fracción de segundo y después se corrige. AC-3, E-AC-3, DTS y TrueHD en paso directo salen como silencio mientras tanto; el sonido decodificado (PCM) puede quedar en silencio mientras tanto, o tener una pausa corta o perder unos milisegundos cuando ya se ha medido. Activado: el primer paquete o la primera muestra se coloca frente a la imagen al salir, con una pausa tan larga como el error o sin la parte que llegaría tarde, y no se pierde nada más. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 42836bf..42613d1 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -6811,14 +6811,14 @@ msgstr "{} ajustes de LibreELEC Hades han vuelto a su valor por defecto."
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesplacestart" (core #63460)
+ msgctxt "#55460"
+-msgid "Place passthrough sound at its start (test)"
+-msgstr "Colocar el sonido en paso directo al empezar (prueba)"
++msgid "Place sound at its start (test)"
++msgstr "Colocar el sonido al empezar (prueba)"
+ 
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadesplacestart" (core #63461)
+ msgctxt "#55461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
+-msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía de AC-3, E-AC-3, DTS y TrueHD en paso directo se mide durante una fracción de segundo, y mientras tanto su sonido sale como silencio. Activado: el primer paquete se coloca frente a la imagen al salir, con una pausa tan larga como el error, y ese sonido no se pierde. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado. El PCM no cambia."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
++msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía del sonido se mide durante una fracción de segundo y después se corrige. AC-3, E-AC-3, DTS y TrueHD en paso directo salen como silencio mientras tanto; el sonido decodificado (PCM) puede quedar en silencio mientras tanto, o tener una pausa corta o perder unos milisegundos cuando ya se ha medido. Activado: el primer paquete o la primera muestra se coloca frente a la imagen al salir, con una pausa tan larga como el error o sin la parte que llegaría tarde, y no se pierde nada más. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 7f35720..ba8c977 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -6811,14 +6811,14 @@ msgstr "{} ajustes de LibreELEC Hades volvieron a su valor predeterminado."
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesplacestart" (core #63460)
+ msgctxt "#55460"
+-msgid "Place passthrough sound at its start (test)"
+-msgstr "Colocar el sonido en paso directo al empezar (prueba)"
++msgid "Place sound at its start (test)"
++msgstr "Colocar el sonido al empezar (prueba)"
+ 
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadesplacestart" (core #63461)
+ msgctxt "#55461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
+-msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía de AC-3, E-AC-3, DTS y TrueHD en paso directo se mide durante una fracción de segundo, y mientras tanto su sonido sale como silencio. Activado: el primer paquete se coloca frente a la imagen al salir, con una pausa tan larga como el error, y ese sonido no se pierde. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado. El PCM no cambia."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
++msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía del sonido se mide durante una fracción de segundo y después se corrige. AC-3, E-AC-3, DTS y TrueHD en paso directo salen como silencio mientras tanto; el sonido decodificado (PCM) puede quedar en silencio mientras tanto, o tener una pausa corta o perder unos milisegundos cuando ya se ha medido. Activado: el primer paquete o la primera muestra se coloca frente a la imagen al salir, con una pausa tan larga como el error o sin la parte que llegaría tarde, y no se pierde nada más. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index d993547..fbdf816 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -6235,14 +6235,6 @@
+         <setting id="audiooutput.hadesplacestart" type="boolean" label="63460" help="63461">
+           <level>3</level>
+           <default>false</default>
+-          <dependencies>
+-            <dependency type="visible">
+-              <and>
+-                <condition setting="audiooutput.passthrough" operator="is">true</condition>
+-                <condition on="property" name="aesettingvisible" setting="audiooutput.config">audiooutput.passthrough</condition>
+-              </and>
+-            </dependency>
+-          </dependencies>
+           <control type="toggle" />
+         </setting>
+       </group>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index d868b35..9b36eb3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -62,6 +62,10 @@ constexpr double MAX_LATE_START_MS = 500.0; // late start of audio left to the p
+ // pool in the middle of a correction (SyncStream()): about the length of the pool
+ constexpr std::chrono::milliseconds RAW_SILENCE_WAIT_MAX{500};
+ 
++// Hades: the longest a PCM stream placed at its start waits for the output to start, or for the sink
++// to give back a pause (PlacePcmStart()), before its sync is averaged as Kodi has it
++constexpr std::chrono::milliseconds PCM_PLACE_WAIT_MAX{2000};
++
+ // Hades: in the error state, the longest wait for a lost display to be back (DISPLAYRESET) before
+ // the sink is tried again all the same. The longest change of mode measured on Hades' hardware took
+ // 6.2 s (NVIDIA, leaving native Dolby Vision for a mode on FRL).
+@@ -3181,6 +3185,10 @@ bool CActiveAE::RunStages()
+               out = tmp;
+             continue;
+           }
++          // Hades: a PCM stream placed at its start waits for the output to start or for a pause
++          // to come back from the sink (PlacePcmStart()): none of it goes out meanwhile
++          if ((*it)->m_rawSilenceWait)
++            continue;
+ 
+           (*it)->m_started = true;
+ 
+@@ -3530,9 +3538,15 @@ bool CActiveAE::IsSyncMeasuring() const
+                      });
+ }
+ 
+-bool CActiveAE::PlacesRawStart(const CActiveAEStream* stream) const
++bool CActiveAE::PlacesStart(const CActiveAEStream* stream) const
+ {
+-  if (m_mode != MODE_RAW || !m_settings.placeRawStart || !stream->m_pClock)
++  if (!m_settings.placeStart || !stream->m_pClock)
++    return false;
++  // decoded sound, to the sample (PlacePcmStart()); not when it is encoded (MODE_TRANSCODE): its
++  // frames of 1536 samples are only put right whole
++  if (m_mode == MODE_PCM)
++    return true;
++  if (m_mode != MODE_RAW)
+     return false;
+   // (TrueHD too: its MAT frames carry the time of their first unit, and its error is scaled
+   // as every error of TrueHD is in SyncStream())
+@@ -3553,7 +3567,7 @@ bool CActiveAE::PlacesRawStart(const CActiveAEStream* stream) const
+   }
+ }
+ 
+-std::optional<double> CActiveAE::RawStartError(CActiveAEStream* stream)
++std::optional<double> CActiveAE::StartError(CActiveAEStream* stream)
+ {
+   // (as RunStages() measures each packet that it puts out)
+   if (!stream->m_pClock || stream->m_processingBuffers->m_outputSamples.empty())
+@@ -3568,6 +3582,161 @@ std::optional<double> CActiveAE::RawStartError(CActiveAEStream* stream)
+   return pts - status.GetDelay() * 1000 - stream->m_pClock->GetClock();
+ }
+ 
++// Hades: decoded sound (PCM) placed at its start (audiooutput.hadesplacestart, off by default). As
++// Kodi has it, the error is averaged over 100 ms while the first buffers go out, muted where the
++// average so far is beyond the threshold or there is none yet (the first buffer always), and is
++// then put right with a pause or with frames left out in the middle of the sound, or left to the
++// player's clock when the sound is late. Placed, none of the stream goes out until it is in place:
++// the buffer that is about to go out is measured as it goes, and has a pause before it as long as
++// the error, or loses the frames that would be late, until a measure puts it within a sample of the
++// video; every step is measured again, so the time that passes while the stream waits for its next
++// buffer counts. Late by more than the player's clock lets pass (maxpassthroughoffsyncduration,
++// 50 ms) and up to MAX_LATE_START_MS, it is left to that clock at once, as after the average; late
++// by less, that clock would not move, and the frames are left out. A stopped output is started
++// first with 1 ms of silence, and the stream waits until the sink writes: until then the time that
++// it takes to open the device is not known (CEngineStats::SinkRunning()).
++CSampleBuffer* CActiveAE::PlacePcmStart(CActiveAEStream* stream)
++{
++  const auto now = std::chrono::steady_clock::now();
++  const auto took = [&]
++  {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(now - stream->m_rawAdjustSince)
++        .count();
++  };
++  const auto giveUp = [&](const char* why)
++  {
++    stream->m_placingPcm = false;
++    stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
++    stream->m_syncError.Flush(100ms);
++    CLog::Log(LOGWARNING,
++              "ActiveAE::SyncStream - the PCM stream is not placed at its start ({} in {} ms): "
++              "its sync is averaged as Kodi has it",
++              why, took());
++  };
++  const auto inPlace = [&](double error, bool leftToTheClock)
++  {
++    stream->m_placingPcm = false;
++    stream->m_syncState = CAESyncInfo::AESyncState::SYNC_INSYNC;
++    stream->m_syncError.Flush(1000ms);
++    stream->m_resampleIntegral = 0;
++    stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
++    if (leftToTheClock)
++    {
++      // (reported to the player at once, as after the average)
++      stream->m_syncError.Correction(error);
++      stream->m_lateStartHandedOver = true;
++    }
++    else
++      stream->m_rawLandedAt = error;
++    CLog::Log(LOGINFO,
++              "ActiveAE::SyncStream - the PCM stream is placed at its start after {} ms: {:.3f} ms "
++              "of pauses, {} frames left out; its first sample goes out {:+.3f} ms against the "
++              "video (positive: the sound ahead){}",
++              took(), stream->m_rawPauseMs, stream->m_rawDropped, error,
++              leftToTheClock ? ", left to the clock of the video, which moves to it" : "");
++  };
++
++  std::chrono::steady_clock::time_point startedAt;
++  if (!m_stats.SinkRunning(startedAt))
++  {
++    if (now - stream->m_rawAdjustSince > PCM_PLACE_WAIT_MAX)
++    {
++      giveUp("the output did not start");
++      return nullptr;
++    }
++    if (!stream->m_placingStartedOutput && m_silenceBuffers)
++    {
++      if (CSampleBuffer* silence = m_silenceBuffers->GetFreeBuffer())
++      {
++        stream->m_placingStartedOutput = true;
++        silence->pkt->nb_samples =
++            std::min(silence->pkt->max_nb_samples,
++                     std::max(1, static_cast<int>(silence->pkt->config.sample_rate / 1000)));
++        silence->pkt->pause_burst_ms = 0;
++        for (int i = 0; i < silence->pkt->planes; i++)
++          memset(silence->pkt->data[i], 0, silence->pkt->linesize);
++        stream->m_rawPauseMs +=
++            static_cast<double>(silence->pkt->nb_samples) * 1000 / silence->pkt->config.sample_rate;
++        return silence;
++      }
++    }
++    stream->m_rawSilenceWait = true;
++    return nullptr;
++  }
++
++  const std::optional<double> measured = StartError(stream);
++  if (!measured)
++  {
++    giveUp("its sound has no time");
++    return nullptr;
++  }
++  const double error = *measured;
++  CSampleBuffer* buf = stream->m_processingBuffers->m_outputSamples.front();
++  const double sampleMs = 1000.0 / buf->pkt->config.sample_rate;
++  if (fabs(error) < sampleMs)
++  {
++    inPlace(error, false);
++    return nullptr;
++  }
++
++  if (error > 0)
++  {
++    CSampleBuffer* silence = m_silenceBuffers ? m_silenceBuffers->GetFreeBuffer() : nullptr;
++    if (!silence)
++    {
++      if (now - stream->m_rawAdjustSince > PCM_PLACE_WAIT_MAX)
++        giveUp("no pause came back from the sink");
++      else
++        stream->m_rawSilenceWait = true;
++      return nullptr;
++    }
++    // (the error is a sample or more: one frame at least)
++    silence->pkt->nb_samples =
++        std::min(silence->pkt->max_nb_samples, std::max(1, static_cast<int>(error / sampleMs)));
++    silence->pkt->pause_burst_ms = 0;
++    for (int i = 0; i < silence->pkt->planes; i++)
++      memset(silence->pkt->data[i], 0, silence->pkt->linesize);
++    stream->m_rawPauseMs += silence->pkt->nb_samples * sampleMs;
++    return silence;
++  }
++
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto advanced = component ? component->GetAdvancedSettings() : nullptr;
++  const double playerMoves = advanced ? advanced->m_maxPassthroughOffSyncDuration : 50.0;
++  if (!stream->m_resampleMode && -error > playerMoves && -error <= MAX_LATE_START_MS)
++  {
++    inPlace(error, true);
++    return nullptr;
++  }
++
++  // the frames that would be late are left out, before any of the stream sounds
++  const int frames = static_cast<int>(std::lround(-error / sampleMs));
++  if (frames < buf->pkt->nb_samples)
++  {
++    const int bytes =
++        frames * buf->pkt->bytes_per_sample * buf->pkt->config.channels / buf->pkt->planes;
++    for (int i = 0; i < buf->pkt->planes; i++)
++      memmove(buf->pkt->data[i], buf->pkt->data[i] + bytes, buf->pkt->linesize - bytes);
++    buf->pkt->nb_samples -= frames;
++    stream->m_rawDropped += frames;
++    // (what is left of it goes out now, measured)
++    inPlace(error + frames * sampleMs, false);
++    return nullptr;
++  }
++  // A whole buffer is left out without going to the sink: an empty one makes it write a period of
++  // its own silence (CActiveAESink, S_TOP_CONFIGURED_PLAY), which would put the sound later still.
++  // The next one is measured as it comes.
++  stream->m_rawDropped += buf->pkt->nb_samples;
++  stream->m_processingBuffers->m_outputSamples.pop_front();
++  buf->Return();
++  if (stream->m_processingBuffers->m_outputSamples.empty())
++  {
++    stream->m_rawSilenceWait = true;
++    return nullptr;
++  }
++  return PlacePcmStart(stream);
++}
++
+ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+ {
+   CSampleBuffer *ret = NULL;
+@@ -3586,10 +3755,25 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+     stream->m_lateStartHandedOver = false;
+     stream->m_rawMuted = 0; // (Hades)
+     stream->m_rawLandedAt.reset(); // (Hades)
++    stream->m_placingPcm = false; // (Hades)
+     CLog::Log(LOGDEBUG,"ActiveAE - start sync of audio stream");
+-    placeNow = PlacesRawStart(stream); // (Hades: below)
++    placeNow = PlacesStart(stream); // (Hades: below)
++    // Hades: decoded sound (PCM) placed at its start (PlacePcmStart())
++    if (placeNow && m_mode == MODE_PCM)
++    {
++      placeNow = false;
++      stream->m_placingPcm = true;
++      stream->m_placingStartedOutput = false;
++      stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;
++      stream->m_rawAdjustSince = std::chrono::steady_clock::now();
++      stream->m_rawPauseMs = 0;
++      stream->m_rawDropped = 0;
++    }
+   }
+ 
++  if (stream->m_placingPcm) // (Hades)
++    return PlacePcmStart(stream);
++
+   double error;
+   double threshold = 100;
+   // The error measured at the start of a stream is adjusted whatever the clock speed is.
+@@ -3660,11 +3844,16 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+   if (newerror && stream->m_rawLandedAt &&
+       stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC)
+   {
++    // (and a PCM stream placed at its start, PlacePcmStart())
+     CLog::Log(LOGINFO,
+-              "ActiveAE::SyncStream - the passthrough stream ({}) measured after its correction: "
+-              "{:+.1f} ms against the video (reckoned at {:+.0f} ms; positive: the sound ahead)",
+-              CAEUtil::StreamTypeToStr(stream->m_format.m_streamInfo.m_type), error / scale,
+-              *stream->m_rawLandedAt);
++              "ActiveAE::SyncStream - the {} measured after its correction: {:+.{}f} ms against "
++              "the video (reckoned at {:+.{}f} ms; positive: the sound ahead)",
++              m_mode == MODE_RAW ? StringUtils::Format("passthrough stream ({})",
++                                                       CAEUtil::StreamTypeToStr(
++                                                           stream->m_format.m_streamInfo.m_type))
++                                 : std::string("PCM stream"),
++              error / scale, m_mode == MODE_RAW ? 1 : 3, *stream->m_rawLandedAt,
++              m_mode == MODE_RAW ? 0 : 3);
+     stream->m_rawLandedAt.reset();
+   }
+ 
+@@ -3680,7 +3869,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+   // has it (below, when it lands).
+   if (placeNow)
+   {
+-    if (const std::optional<double> start = RawStartError(stream))
++    if (const std::optional<double> start = StartError(stream))
+     {
+       // (scaled, as every error of TrueHD is compared here; a pause is as long as it unscaled)
+       error = *start * scale;
+@@ -4463,7 +4652,7 @@ void CActiveAE::LoadSettings()
+   // Hades: what the windowing system keeps on for the sound
+   PublishSoundOutputs();
+   // Hades: AC-3, E-AC-3, DTS and TrueHD passed through placed at their start (SyncStream())
+-  m_settings.placeRawStart = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESPLACESTART);
++  m_settings.placeStart = settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESPLACESTART);
+ }
+ 
+ // Hades: the outputs whose sound the engine uses, for the windowing system, which keeps on the
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 1b3c421..0f8bd57 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -71,9 +71,10 @@ struct AudioSettings
+   int silenceTimeoutMinutes;
+   float mixSubLevel;
+   bool lowLatencyMode;
+-  //! Hades: passthrough (AC-3, E-AC-3, DTS, TrueHD) is placed at its start with one measure,
+-  //! without muting packets to average it (audiooutput.hadesplacestart, off by default)
+-  bool placeRawStart{false};
++  //! Hades: passthrough (AC-3, E-AC-3, DTS, TrueHD) and decoded sound (PCM) are placed at their
++  //! start, measured as they go out, without averaging it first (audiooutput.hadesplacestart, off
++  //! by default)
++  bool placeStart{false};
+   //! Hades: what decoded multichannel sound is encoded to for a display of stereo PCM
+   //! (CActiveAE::DolbyForDisplay()); STREAM_TYPE_NULL, none
+   CAEStreamInfo::DataType dolbyForDisplay{CAEStreamInfo::STREAM_TYPE_NULL};
+@@ -505,11 +506,14 @@ protected:
+   bool IsTrueHDPassthrough() const;
+   //! Hades: whether the sync of a stream that plays is being measured (SYNC_START, SYNC_MUTE)
+   bool IsSyncMeasuring() const;
+-  //! Hades: whether a passthrough stream that starts is placed at once (SyncStream())
+-  bool PlacesRawStart(const CActiveAEStream* stream) const;
+-  //! Hades: the error of the packet that a passthrough stream is about to send, measured now (ms;
++  //! Hades: whether a stream that starts is placed at once (SyncStream())
++  bool PlacesStart(const CActiveAEStream* stream) const;
++  //! Hades: decoded sound (PCM) placed at its start (SyncStream()): what goes out in place of the
++  //! stream's next buffer (a pause), or nullptr
++  CSampleBuffer* PlacePcmStart(CActiveAEStream* stream);
++  //! Hades: the error of the packet or buffer that a stream is about to send, measured now (ms;
+   //! positive, the sound ahead); none without a time
+-  std::optional<double> RawStartError(CActiveAEStream* stream);
++  std::optional<double> StartError(CActiveAEStream* stream);
+ 
+   void ResampleSounds();
+   bool ResampleSound(CActiveAESound *sound);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 08ae4ef..c8b9b42 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -362,6 +362,11 @@ protected:
+   CAESyncInfo::AESyncState m_syncState;
+   // Whether late audio was left to the player's clock and no error was averaged since
+   bool m_lateStartHandedOver{false};
++  //! Hades: a PCM stream is being placed at its start (CActiveAE::PlacePcmStart(); its pauses and
++  //! the frames that it leaves out are counted in m_rawPauseMs and m_rawDropped), and whether it
++  //! has started the output, which was stopped
++  bool m_placingPcm{false};
++  bool m_placingStartedOutput{false};
+   //! Hades: a correction of the sync of a passthrough stream that is under way: since when, the
+   //! pauses it put in and the packets it left out (CActiveAE::SyncStream(); each a cut in the sound)
+   bool m_rawAdjusting{false};
+-- 
+2.53.0
+

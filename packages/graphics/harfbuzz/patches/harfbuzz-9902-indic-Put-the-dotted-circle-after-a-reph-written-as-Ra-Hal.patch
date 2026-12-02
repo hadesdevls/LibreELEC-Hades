@@ -1,0 +1,101 @@
+From ea9fe6f0ef7bef182ff055c853decc69567ab2ad Mon Sep 17 00:00:00 2001
+From: Behdad Esfahbod <behdad@behdad.org>
+Date: Fri, 20 Nov 2026 13:12:39 -0600
+Subject: [PATCH] [indic] Put the dotted circle after a reph written as Ra +
+ Halant (#6830)
+
+A broken cluster may start with a reph: the syllable machine takes
+`reph? n? complex_syllable_tail`, where reph is Ra + Halant or a
+Repha character.  hb_syllabic_insert_dotted_circles() inserts the
+circle after a leading Repha, but the Indic shaper could only name
+the Repha category, which in the Indic table is just U+0D4E.  So
+for Ra + Halant + a vowel sign the circle went in before the Ra:
+no reph formed, and a visible halant followed the circle.
+
+  U+0930,U+094D,U+093F       [iMatra|dottedcircle|ra|virama]
+  U+0930,U+094D,U+25CC,U+093F  [iMatra|dottedcircle|reph]
+
+Let the caller also name the Ra and Halant categories, and skip a
+leading Ra + Halant the same way.  A broken syllable has no base,
+so a Ra at its start can only be a reph.  The other shapers do not
+pass the new arguments and are unchanged.
+
+Testing: new in-house test, a subset of Noto Sans Devanagari, which
+now shapes the first sequence above like the second.  Full test
+suite passes.
+
+Reported as How HarfBuzz Works issue 33.
+
+Co-authored-by: Claude Fable 5.2 <noreply@anthropic.com>
+(cherry picked from commit ea9fe6f0ef7bef182ff055c853decc69567ab2ad)
+[Hades: only its changes to src; the archive does not have its tests.]
+
+---
+ src/hb-ot-shaper-indic.cc    |  4 +++-
+ src/hb-ot-shaper-syllabic.cc | 15 ++++++++++++++-
+ src/hb-ot-shaper-syllabic.hh |  4 +++-
+ 3 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/src/hb-ot-shaper-indic.cc b/src/hb-ot-shaper-indic.cc
+index c8a23dd0720b06d38dced2c4c92f694560ba066e..c06a9fdf008f98c37bbe31eb8c939c7f2e2326f9 100644
+--- a/src/hb-ot-shaper-indic.cc
++++ b/src/hb-ot-shaper-indic.cc
+@@ -987,7 +987,9 @@ initial_reordering_indic (const hb_ot_shape_plan_t *plan,
+ 					 indic_broken_cluster,
+ 					 I_Cat(DOTTEDCIRCLE),
+ 					 I_Cat(Repha),
+-					 POS_END))
++					 POS_END,
++					 I_Cat(Ra),
++					 I_Cat(H)))
+     ret = true;
+ 
+   foreach_syllable (buffer, start, end)
+diff --git a/src/hb-ot-shaper-syllabic.cc b/src/hb-ot-shaper-syllabic.cc
+index e7631df95df8b5376a481c29650d2e53c488f563..b00e3237ddc9a5da1206977b41d518eca452194b 100644
+--- a/src/hb-ot-shaper-syllabic.cc
++++ b/src/hb-ot-shaper-syllabic.cc
+@@ -35,7 +35,9 @@ hb_syllabic_insert_dotted_circles (hb_font_t *font,
+ 				   unsigned int broken_syllable_type,
+ 				   unsigned int dottedcircle_category,
+ 				   int repha_category,
+-				   int dottedcircle_position)
++				   int dottedcircle_position,
++				   int ra_category,
++				   int halant_category)
+ {
+   if (unlikely (buffer->flags & HB_BUFFER_FLAG_DO_NOT_INSERT_DOTTED_CIRCLE))
+     return false;
+@@ -85,6 +87,17 @@ hb_syllabic_insert_dotted_circles (hb_font_t *font,
+ 	       buffer->cur().ot_shaper_var_u8_category() == (unsigned) repha_category)
+ 	  (void) buffer->next_glyph ();
+       }
++      /* Likewise after a reph written as Ra + Halant.  A broken
++       * syllable has no base, so a Ra at its start can only be that. */
++      if (ra_category != -1 &&
++	  buffer->idx + 1 < buffer->len && buffer->successful &&
++	  buffer->cur().ot_shaper_var_u8_category() == (unsigned) ra_category &&
++	  last_syllable == buffer->cur(1).syllable() &&
++	  buffer->cur(1).ot_shaper_var_u8_category() == (unsigned) halant_category)
++      {
++	(void) buffer->next_glyph ();
++	(void) buffer->next_glyph ();
++      }
+ 
+       (void) buffer->output_info (ginfo);
+     }
+diff --git a/src/hb-ot-shaper-syllabic.hh b/src/hb-ot-shaper-syllabic.hh
+index bc2dd321570c0d6d4ae124be3cd7052fba280a73..4defc1e9b3a4e28fd7ae1321f5f8e362e13de682 100644
+--- a/src/hb-ot-shaper-syllabic.hh
++++ b/src/hb-ot-shaper-syllabic.hh
+@@ -36,7 +36,9 @@ hb_syllabic_insert_dotted_circles (hb_font_t *font,
+ 				   unsigned int broken_syllable_type,
+ 				   unsigned int dottedcircle_category,
+ 				   int repha_category = -1,
+-				   int dottedcircle_position = -1);
++				   int dottedcircle_position = -1,
++				   int ra_category = -1,
++				   int halant_category = -1);
+ 
+ HB_INTERNAL void
+ hb_syllabic_record_cut_slow (hb_buffer_t *buffer,

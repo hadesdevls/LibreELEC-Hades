@@ -1,0 +1,354 @@
+From ecbf21544ee9b6257bcdb85f1dbed60dc655c3ae Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:56:43 +0000
+Subject: [PATCH] [VideoPlayer] A wait in vain for a buffer of the renderer
+ says its cause
+
+CVideoPlayerVideo::OutputPicture() waits up to 500 ms for a buffer of
+the renderer; when none comes free it keeps the picture and gives it
+again (OUTPUT_AGAIN), so the wait loses no picture, and it warned
+"timeout waiting for buffer" every time. In the reports of 1.2.2 and
+1.2.3 read (107 such warnings, four people) every one came within a
+wait that Hades makes on purpose: a change of the display's mode at
+the start of a video (48), a pause, whose clock stops before the
+thread of the video hears of it (46), a wait for the audio or for data
+(9), a reset of the display (4). It is in the logs of eight people.
+
+KODI::VIDEOPLAYER::WhyNoBuffer() (BufferWait.h) takes what held the
+renderer's buffers: the player's clock paused; the renderer being set
+up again (a configure in progress is not waited for); a change of the
+display's mode under way or ended within the wait (each of the
+player's changes of mode, at the opening of its video and during
+playback, is made under a CVideoModeChange::CScope, which now keeps
+when it began and ended); a pass of the thread that presents of 200 ms
+or more (FrameMove(), timed from pass to pass). Those are said as
+information, with the cause and that no picture is lost; a wait that
+none of them explains stays a warning, with the words it had and the
+queue it saw (CRenderManager::PresenterFacts()).
+---
+ xbmc/cores/VideoPlayer/BufferWait.h           | 101 ++++++++++++++++++
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |   3 +-
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  15 ++-
+ .../VideoRenderers/RenderManager.cpp          |  42 ++++++++
+ .../VideoRenderers/RenderManager.h            |  11 ++
+ xbmc/windowing/VideoModeChange.h              |  42 +++++++-
+ 6 files changed, 210 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/BufferWait.h
+
+diff --git a/xbmc/cores/VideoPlayer/BufferWait.h b/xbmc/cores/VideoPlayer/BufferWait.h
+new file mode 100644
+index 0000000..21d1f3a
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/BufferWait.h
+@@ -0,0 +1,101 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: why the thread of the video waited in vain for a buffer of the renderer
++// (CVideoPlayerVideo::OutputPicture(), up to 500 ms). The picture is kept and given again
++// (OUTPUT_AGAIN), so the wait itself loses no picture; what it says is what held the renderer's
++// buffers. Every such warning of the reports of 1.2.2 and 1.2.3 read (107 of four people) came
++// within a pause of the clock (a pause, or the player waiting for the audio or for data), a change
++// of the display's mode (the start of a video), or a reset of the display: waits that Hades makes
++// on purpose. Those are said as information, with their cause; only a wait that none of them
++// explains stays a warning.
++
++#include <cstdint>
++#include <string>
++
++namespace KODI::VIDEOPLAYER
++{
++
++struct BufferWaitFacts
++{
++  int64_t waitedMs = 0; //!< how long the thread of the video waited
++  bool clockPaused = false; //!< the player's clock is paused (CDVDClock::IsPaused())
++  bool configured = true; //!< the renderer is configured (false: being set up again)
++  int64_t modeChangeForMs =
++      -1; //!< a change of the display's mode under way for this long (-1: none)
++  int64_t sinceModeChangeMs = -1; //!< ... the last one ended this long ago (-1: none)
++  int64_t sincePassMs =
++      -1; //!< the thread that presents began its last pass this long ago (-1: never)
++  int64_t longPassMs =
++      -1; //!< ... a pass of it that took this long ended within the wait (-1: none)
++  int queued = 0; //!< pictures queued to be presented
++  int discard = 0; //!< ... and to be given back
++};
++
++enum class BufferWaitCause
++{
++  CLOCK_PAUSED,
++  NOT_CONFIGURED,
++  MODE_CHANGE,
++  PRESENTER_HELD,
++  UNEXPLAINED,
++};
++
++//! a pass of the thread that presents the pictures this long holds the buffers by itself (pictures
++//! of 24 to 60 Hz are taken every 17 to 42 ms)
++constexpr int64_t PRESENTER_HELD_MS = 200;
++
++inline BufferWaitCause WhyNoBuffer(const BufferWaitFacts& f)
++{
++  if (f.clockPaused)
++    return BufferWaitCause::CLOCK_PAUSED;
++  if (!f.configured)
++    return BufferWaitCause::NOT_CONFIGURED;
++  if (f.modeChangeForMs >= 0 || (f.sinceModeChangeMs >= 0 && f.sinceModeChangeMs <= f.waitedMs))
++    return BufferWaitCause::MODE_CHANGE;
++  if (f.sincePassMs >= PRESENTER_HELD_MS || f.longPassMs >= PRESENTER_HELD_MS)
++    return BufferWaitCause::PRESENTER_HELD;
++  return BufferWaitCause::UNEXPLAINED;
++}
++
++//! the line for kodi.log (after the function's name)
++inline std::string DescribeBufferWait(const BufferWaitFacts& f, BufferWaitCause cause)
++{
++  const std::string waited =
++      "no buffer of the renderer came free in " + std::to_string(f.waitedMs) + " ms: ";
++  const std::string kept = "; the picture waits and goes next (none is lost)";
++  switch (cause)
++  {
++    case BufferWaitCause::CLOCK_PAUSED:
++      return waited +
++             "the clock is paused (a pause, or the player waits for the audio or for data)" + kept;
++    case BufferWaitCause::NOT_CONFIGURED:
++      return waited + "the renderer is being set up again (a reset of the display)" + kept;
++    case BufferWaitCause::MODE_CHANGE:
++      return waited +
++             (f.modeChangeForMs >= 0 ? "the display's mode is being changed (for " +
++                                           std::to_string(f.modeChangeForMs) + " ms)"
++                                     : "the display's mode was changed " +
++                                           std::to_string(f.sinceModeChangeMs) + " ms ago") +
++             ", which holds the pictures meanwhile" + kept;
++    case BufferWaitCause::PRESENTER_HELD:
++      return waited + "the thread that presents the pictures was in one pass for " +
++             std::to_string(f.longPassMs >= PRESENTER_HELD_MS ? f.longPassMs : f.sincePassMs) +
++             " ms" + kept;
++    case BufferWaitCause::UNEXPLAINED:
++      break;
++  }
++  return "timeout waiting for buffer: " + waited +
++         "the clock runs and the thread that presents the pictures began a pass " +
++         std::to_string(f.sincePassMs) + " ms ago (" + std::to_string(f.queued) + " queued, " +
++         std::to_string(f.discard) + " to give back)" + kept;
++}
++
++} // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 8cb455c..b3e1e71 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -87,7 +87,8 @@ set(HEADERS AudioSinkAE.h
+             Interface/DemuxPacket.h
+             Interface/DemuxCrypto.h
+             Interface/InputStreamConstants.h
+-            Interface/TimingConstants.h)
++            Interface/TimingConstants.h
++            BufferWait.h)
+ 
+ if("webos" IN_LIST CORE_PLATFORM_NAME_LC)
+     list(APPEND SOURCES MediaPipelineWebOS.cpp
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 5c8df5e..ec767e5 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -1238,10 +1238,23 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
+     // Hades: a wait that was called off (a flush or the stream closing set m_bAbortOutput) is no
+     // timeout: only a real one is a warning (idea of CroqueMr's build; seen after every stop in
+     // the logs of 1.0 RC3 and 1.0 RC4). What follows is as before.
++    // Hades: and the picture is kept and given again (OUTPUT_AGAIN): no picture is lost by the wait.
++    // What held the renderer's buffers is said (BufferWait.h): a pause of the clock, a change of the
++    // display's mode, a reset of the display, a long pass of the thread that presents; only a wait
++    // that none of them explains is a warning (they were all warnings, also those that Hades makes
++    // on purpose: 107 of 107 in the reports read)
+     if (m_bAbortOutput)
+       CLog::Log(LOGDEBUG, "{} - the wait for a buffer was called off", __FUNCTION__);
+     else if (m_speed != DVD_PLAYSPEED_PAUSE)
+-      CLog::Log(LOGWARNING, "{} - timeout waiting for buffer", __FUNCTION__);
++    {
++      KODI::VIDEOPLAYER::BufferWaitFacts facts;
++      facts.waitedMs = maxWaitTime.count();
++      facts.clockPaused = m_pClock->IsPaused();
++      m_renderManager.PresenterFacts(facts);
++      const auto cause = KODI::VIDEOPLAYER::WhyNoBuffer(facts);
++      CLog::Log(cause == KODI::VIDEOPLAYER::BufferWaitCause::UNEXPLAINED ? LOGWARNING : LOGINFO,
++                "{} - {}", __FUNCTION__, KODI::VIDEOPLAYER::DescribeBufferWait(facts, cause));
++    }
+ 
+     return OUTPUT_AGAIN;
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index b36b2bc..c22880e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -351,6 +351,37 @@ bool CRenderManager::Configure()
+   return result;
+ }
+ 
++namespace
++{
++int64_t SteadyMs()
++{
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++} // namespace
++
++void CRenderManager::PresenterFacts(KODI::VIDEOPLAYER::BufferWaitFacts& f)
++{
++  const int64_t now = SteadyMs();
++  // (the player's changes of mode, at the opening of its video and during playback, each under a
++  // KODI::WINDOWING::CVideoModeChange::CScope)
++  f.modeChangeForMs = KODI::WINDOWING::CVideoModeChange::UnderWayMs();
++  f.sinceModeChangeMs = KODI::WINDOWING::CVideoModeChange::SinceEndedMs();
++  const int64_t pass = m_passBeganMs;
++  f.sincePassMs = pass >= 0 ? now - pass : -1;
++  const int64_t longEnded = m_longPassEndedMs;
++  f.longPassMs = longEnded >= 0 && now - longEnded <= f.waitedMs ? m_longPassMs.load() : -1;
++  {
++    // (a configure in progress holds m_statelock for as long as it takes: not waited for)
++    std::unique_lock lock(m_statelock, std::try_to_lock);
++    f.configured = lock.owns_lock() && m_renderState == STATE_CONFIGURED;
++  }
++  std::unique_lock lock(m_presentlock);
++  f.queued = static_cast<int>(m_queued.size());
++  f.discard = static_cast<int>(m_discard.size());
++}
++
+ bool CRenderManager::IsConfigured() const
+ {
+   std::unique_lock lock(m_statelock);
+@@ -396,6 +427,17 @@ void CRenderManager::FrameMove()
+   if (m_menuWithoutPictureChanged.exchange(false))
+     OVERLAY::MarkDirty();
+ 
++  // Hades: when this pass of the thread that presents began, and the one before it if it took long
++  // (PresenterFacts())
++  {
++    const int64_t now = SteadyMs();
++    const int64_t before = m_passBeganMs.exchange(now);
++    if (before >= 0 && now - before >= KODI::VIDEOPLAYER::PRESENTER_HELD_MS)
++    {
++      m_longPassMs = now - before;
++      m_longPassEndedMs = now;
++    }
++  }
+   bool firstFrame = false;
+   UpdateResolution();
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index f7fafea..ab66c56 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -10,6 +10,7 @@
+ 
+ #include "DVDClock.h"
+ #include "DebugRenderer.h"
++#include "cores/VideoPlayer/BufferWait.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+ #include "cores/VideoPlayer/SeekTrace.h"
+ #include "cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.h"
+@@ -136,6 +137,10 @@ public:
+   void UnInit();
+   bool Flush(bool wait, bool saveBuffers);
+   bool IsConfigured() const;
++  //! Hades: what the thread that presents the pictures was doing, for a wait in vain of the thread
++  //! of the video for a buffer (BufferWait.h; facts.waitedMs set by the caller). Never waits for a
++  //! configure in progress (that is told as not configured).
++  void PresenterFacts(KODI::VIDEOPLAYER::BufferWaitFacts& facts);
+   void ToggleDebug();
+   void ToggleDebugVideo();
+ 
+@@ -222,6 +227,12 @@ protected:
+   //! Hades: ... and it changed since the GUI was last marked dirty for it: marked by FrameMove(),
+   //! on the thread of the interface (the window manager's dirty regions are that thread's alone)
+   std::atomic<bool> m_menuWithoutPictureChanged{false};
++  //! Hades: when (steady milliseconds) the thread that presents began its last pass (FrameMove()),
++  //! and the last pass of it that took PRESENTER_HELD_MS or more and when it ended:
++  //! PresenterFacts()
++  std::atomic<int64_t> m_passBeganMs{-1};
++  std::atomic<int64_t> m_longPassMs{-1};
++  std::atomic<int64_t> m_longPassEndedMs{-1};
+ 
+   void PresentSingle(bool clear, DWORD flags, DWORD alpha);
+   void PresentFields(bool clear, DWORD flags, DWORD alpha);
+diff --git a/xbmc/windowing/VideoModeChange.h b/xbmc/windowing/VideoModeChange.h
+index b573fcf..9853ae7 100644
+--- a/xbmc/windowing/VideoModeChange.h
++++ b/xbmc/windowing/VideoModeChange.h
+@@ -9,6 +9,8 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
++#include <cstdint>
+ 
+ namespace KODI::WINDOWING
+ {
+@@ -32,16 +34,52 @@ public:
+   class CScope
+   {
+   public:
+-    CScope() { Count().fetch_add(1, std::memory_order_acq_rel); }
+-    ~CScope() { Count().fetch_sub(1, std::memory_order_acq_rel); }
++    CScope()
++    {
++      if (Count().fetch_add(1, std::memory_order_acq_rel) == 0)
++        Began().store(SteadyMs(), std::memory_order_release);
++    }
++    ~CScope()
++    {
++      if (Count().fetch_sub(1, std::memory_order_acq_rel) == 1)
++        Ended().store(SteadyMs(), std::memory_order_release);
++    }
+     CScope(const CScope&) = delete;
+     CScope& operator=(const CScope&) = delete;
+   };
+ 
+   //! Whether the player sets the mode of its video now (any thread)
+   static bool Now() { return Count().load(std::memory_order_acquire) > 0; }
++  //! Hades: how long the change of mode under way has taken (-1: none under way), and how long ago
++  //! the last one ended (-1: none yet), in milliseconds (a wait of the thread of the video for a
++  //! buffer that the change of mode held: cores/VideoPlayer/BufferWait.h)
++  static int64_t UnderWayMs()
++  {
++    return Now() ? SteadyMs() - Began().load(std::memory_order_acquire) : -1;
++  }
++  static int64_t SinceEndedMs()
++  {
++    const int64_t ended = Ended().load(std::memory_order_acquire);
++    return ended > 0 ? SteadyMs() - ended : -1;
++  }
+ 
+ private:
++  static int64_t SteadyMs()
++  {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++  }
++  static std::atomic<int64_t>& Began()
++  {
++    static std::atomic<int64_t> at{0};
++    return at;
++  }
++  static std::atomic<int64_t>& Ended()
++  {
++    static std::atomic<int64_t> at{0};
++    return at;
++  }
+   static std::atomic<int>& Count()
+   {
+     static std::atomic<int> count{0};
+-- 
+2.53.0
+

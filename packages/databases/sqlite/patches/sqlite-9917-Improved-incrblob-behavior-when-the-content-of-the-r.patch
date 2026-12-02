@@ -1,0 +1,182 @@
+From 21933e7cf2ef8c49bbb7e6234272451db0e6b79f Mon Sep 17 00:00:00 2001
+From: drh <>
+Date: Thu, 12 Nov 2026 16:33:31 +0000
+Subject: [PATCH] Improved incrblob behavior when the content of the row it is
+ reading is changed out from under it by ROLLBACK or similar.
+
+[Hades: backport to 3.54.1 from branch-3.54. The release is the amalgamation, so the change is made where src/btree.c, src/sqlite.h.in and src/vdbeblob.c are in sqlite3.c, and in sqlite3.h. Not carried: the tests of the source tree.]
+
+FossilOrigin-Name: a8ac2f9fceeac2c855f5bcf2c7713a4a3b9e4ec96e8fab2b6d54dbbc98580687
+Upstream: https://sqlite.org/src/info/a8ac2f9fceeac2c855f5bcf2c7713a4a3b9e4ec96e8fab2b6d54dbbc98580687
+---
+ sqlite3.c | 101 +++++++++++++++++++++++++++++++++++++++++++++++-------
+ sqlite3.h |   1 +
+ 2 files changed, 90 insertions(+), 12 deletions(-)
+
+diff --git a/sqlite3.c b/sqlite3.c
+index c5b656d..b43f207 100644
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -797,6 +797,7 @@ SQLITE_API int sqlite3_exec(
+ #define SQLITE_NOTADB      26   /* File opened that is not a database file */
+ #define SQLITE_NOTICE      27   /* Notifications from sqlite3_log() */
+ #define SQLITE_WARNING     28   /* Warnings from sqlite3_log() */
++#define SQLITE_MOVED       29   /* Internal use only:  Cursor moved */
+ #define SQLITE_ROW         100  /* sqlite3_step() has another row ready */
+ #define SQLITE_DONE        101  /* sqlite3_step() has finished executing */
+ /* end-of-error-codes */
+@@ -78140,28 +78141,34 @@ SQLITE_PRIVATE int sqlite3BtreePayload(BtCursor *pCur, u32 offset, u32 amt, void
+ ** This variant of sqlite3BtreePayload() works even if the cursor has not
+ ** in the CURSOR_VALID state.  It is only used by the sqlite3_blob_read()
+ ** interface.
++**
++** If the cursor has to be restored to its saved position, then SQLITE_MOVED
++** is returned and no data is read.  The content of the row might have changed
++** while the cursor position was saved, so the caller needs to recompute the
++** size and offset of the data it is reading before it tries again.  If the
++** row no longer exists, SQLITE_ABORT is returned.
+ */
+ #ifndef SQLITE_OMIT_INCRBLOB
+-static SQLITE_NOINLINE int accessPayloadChecked(
+-  BtCursor *pCur,
+-  u32 offset,
+-  u32 amt,
+-  void *pBuf
+-){
++static SQLITE_NOINLINE int accessPayloadChecked(BtCursor *pCur){
+   int rc;
+   if ( pCur->eState==CURSOR_INVALID ){
+     return SQLITE_ABORT;
+   }
+   assert( cursorOwnsBtShared(pCur) );
+   rc = btreeRestoreCursorPosition(pCur);
+-  return rc ? rc : accessPayload(pCur, offset, amt, pBuf, 0);
++  if( rc ) return rc;
++  if( pCur->eState!=CURSOR_VALID ){
++    /* The row is gone, and the cursor was restored onto a neighbor. */
++    return SQLITE_ABORT;
++  }
++  return SQLITE_MOVED;
+ }
+ SQLITE_PRIVATE int sqlite3BtreePayloadChecked(BtCursor *pCur, u32 offset, u32 amt, void *pBuf){
+   if( pCur->eState==CURSOR_VALID ){
+     assert( cursorOwnsBtShared(pCur) );
+     return accessPayload(pCur, offset, amt, pBuf, 0);
+   }else{
+-    return accessPayloadChecked(pCur, offset, amt, pBuf);
++    return accessPayloadChecked(pCur);
+   }
+ }
+ #endif /* SQLITE_OMIT_INCRBLOB */
+@@ -105911,6 +105918,7 @@ struct Incrblob {
+   int nByte;              /* Size of open blob, in bytes */
+   int iOffset;            /* Byte offset of blob in cursor data */
+   u16 iCol;               /* Table column this handle is open on */
++  u8 bRetry;              /* Doing a blobReadWrite() retry */
+   BtCursor *pCsr;         /* Cursor pointing at blob row */
+   sqlite3_stmt *pStmt;    /* Statement holding cursor open */
+   sqlite3 *db;            /* The associated database */
+@@ -106260,6 +106268,65 @@ SQLITE_API int sqlite3_blob_close(sqlite3_blob *pBlob){
+   return rc;
+ }
+ 
++/* Forward reference */
++static int blobReadWrite(
++  sqlite3_blob *pBlob, 
++  void *z, 
++  int n, 
++  int iOffset, 
++  int (*xCall)(BtCursor*, u32, u32, void*)
++);
++
++/*
++** The b-tree cursor for blob handle p was restored to its saved position by
++** sqlite3BtreePayloadChecked(), which then returned SQLITE_MOVED.  The
++** position is saved, for example, by a ROLLBACK, and that might have changed
++** the content of the row.  So the iOffset and nByte values computed when the
++** handle was opened or last moved cannot be trusted.  A ROLLBACK can change
++** the size of a column that precedes the blob, which moves the blob within
++** the row.
++**
++** Recompute iOffset and nByte in the same way that sqlite3_blob_reopen()
++** does.  Then retry the blobReadWrite().
++*/
++static SQLITE_NOINLINE int blobReadWriteRetry(
++  Incrblob *p,
++  void *z, 
++  int n, 
++  int iOffset, 
++  int (*xCall)(BtCursor*, u32, u32, void*)
++){
++  int rc;
++  sqlite3_int64 iRow;
++  char *zErr = 0;
++  sqlite3 *db = p->db;
++
++  sqlite3BtreeEnterCursor(p->pCsr);
++  iRow = sqlite3BtreeIntegerKey(p->pCsr);
++  sqlite3BtreeLeaveCursor(p->pCsr);
++  ((Vdbe*)p->pStmt)->rc = SQLITE_OK;
++  if( NEVER(p->bRetry) || sqlite3FaultSim(210) ){
++    /* It should not be possible for blobReadWrite() and blobReadWriteRetry()
++    ** to get into a loop, but we check anyway, for safety. */
++    rc = SQLITE_ABORT;
++    sqlite3VdbeFinalize((Vdbe*)p->pStmt);
++    p->pStmt = 0;
++  }else{
++    rc = blobSeekToRow(p, iRow, &zErr);
++  }
++  sqlite3DbFree(db, zErr);
++  assert( rc==SQLITE_OK || p->pStmt==0 );
++  if( rc==SQLITE_OK ){
++    p->bRetry = 1;
++    rc = blobReadWrite((sqlite3_blob*)p,z,n,iOffset,xCall);
++    p->bRetry = 0;
++  }else{
++    rc = sqlite3ApiExit(db, rc);
++  }
++  sqlite3_mutex_leave(db->mutex);
++  return rc;
++}
++
+ /*
+ ** Perform a read or write operation on a blob
+ */
+@@ -106337,11 +106404,21 @@ static int blobReadWrite(
+ #endif
+ 
+     sqlite3BtreeLeaveCursor(p->pCsr);
+-    if( rc==SQLITE_ABORT ){
+-      sqlite3VdbeFinalize(v);
+-      p->pStmt = 0;
++    if( rc==SQLITE_OK ){
++      v->rc = SQLITE_OK;
+     }else{
+-      v->rc = rc;
++      if( rc==SQLITE_MOVED ){
++        /* The cursor was restored and no data was read.  Refresh the
++        ** handle and try the read again. */
++        return blobReadWriteRetry(p,z,n,iOffset,xCall);
++      }
++      if( rc==SQLITE_ABORT ){
++        assert( p->pStmt );
++        sqlite3VdbeFinalize(v);
++        p->pStmt = 0;
++      }else{
++        v->rc = rc;
++      }
+     }
+   }
+   sqlite3Error(db, rc);
+diff --git a/sqlite3.h b/sqlite3.h
+index 30d431b..a6098bd 100644
+--- a/sqlite3.h
++++ b/sqlite3.h
+@@ -476,6 +476,7 @@ SQLITE_API int sqlite3_exec(
+ #define SQLITE_NOTADB      26   /* File opened that is not a database file */
+ #define SQLITE_NOTICE      27   /* Notifications from sqlite3_log() */
+ #define SQLITE_WARNING     28   /* Warnings from sqlite3_log() */
++#define SQLITE_MOVED       29   /* Internal use only:  Cursor moved */
+ #define SQLITE_ROW         100  /* sqlite3_step() has another row ready */
+ #define SQLITE_DONE        101  /* sqlite3_step() has finished executing */
+ /* end-of-error-codes */

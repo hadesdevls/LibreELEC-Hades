@@ -1,0 +1,68 @@
+From 33d9f04c47367bd9b4873f9a80a81528d6dd1952 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:21:32 +0000
+Subject: [PATCH] [application] An item whose content is not looked up is not
+ asked for its type
+
+ListItem.setContentLookup(False) tells Kodi not to send requests such as a
+HEAD to find the type of an item; add-ons of streams set it to spare their
+servers, or because a link does not answer HEAD. Before playing it, Kodi
+still asked the server for the type of such an item when it had none:
+FillInMimeTypeKeepingGuiAlive() (CApplicationPlay::GatherPlaybackDetails())
+and CPlayListFactory::Create() called FillInMimeType() with the lookup on,
+while SetMimeTypeForInternetFile(), which the player uses, already honoured
+the item. Both now pass the item's own choice. An item that allows the
+lookup is asked as before.
+
+Reported upstream as xbmc/xbmc#28887. The same change is in matthane's
+series in CoreELEC's Kodi tree (fd43c39bc233).
+---
+ xbmc/application/ApplicationPlay.cpp | 9 +++++++--
+ xbmc/playlists/PlayListFactory.cpp   | 3 ++-
+ 2 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlay.cpp b/xbmc/application/ApplicationPlay.cpp
+index a8f4a33..90221ca 100644
+--- a/xbmc/application/ApplicationPlay.cpp
++++ b/xbmc/application/ApplicationPlay.cpp
+@@ -371,15 +371,20 @@ private:
+  *
+  * Where no server is asked (any other path, an item that has a MIME type, a folder, a PVR channel)
+  * or on any other thread, FillInMimeType() runs where it did.
++ *
++ * An item whose content is not to be looked up (ListItem.setContentLookup(False) of an add-on,
++ * which says so to spare its server the request) is not asked for its type, as
++ * SetMimeTypeForInternetFile() does not ask for it either.
+  */
+ void FillInMimeTypeKeepingGuiAlive(CFileItem& item)
+ {
++  const bool askServer{item.ContentLookup()};
+   CFileItem withoutAsking{item};
+   withoutAsking.FillInMimeType(false);
+-  if (!withoutAsking.GetMimeType().empty() ||
++  if (!askServer || !withoutAsking.GetMimeType().empty() ||
+       !CServiceBroker::GetAppMessenger()->IsProcessThread())
+   {
+-    item.FillInMimeType();
++    item.FillInMimeType(askServer);
+     return;
+   }
+ 
+diff --git a/xbmc/playlists/PlayListFactory.cpp b/xbmc/playlists/PlayListFactory.cpp
+index c14dd00..342e71c 100644
+--- a/xbmc/playlists/PlayListFactory.cpp
++++ b/xbmc/playlists/PlayListFactory.cpp
+@@ -50,8 +50,9 @@ CPlayList* CPlayListFactory::Create(const CFileItem& item)
+   if (NETWORK::IsInternetStream(item))
+   {
+     // Ensure the MIME type has been retrieved for http:// and shout:// streams
++    // (Hades: not for an item whose content is not to be looked up)
+     if (item.GetMimeType().empty())
+-      const_cast<CFileItem&>(item).FillInMimeType();
++      const_cast<CFileItem&>(item).FillInMimeType(item.ContentLookup());
+ 
+     std::string strMimeType = item.GetMimeType();
+     StringUtils::ToLower(strMimeType);
+-- 
+2.53.0
+

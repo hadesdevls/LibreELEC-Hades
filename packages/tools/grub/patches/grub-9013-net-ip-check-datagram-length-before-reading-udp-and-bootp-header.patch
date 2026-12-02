@@ -1,0 +1,85 @@
+From 6a3d7913b589eabe74c634f2ae0d4ae76fa180fa Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Thu, 11 Jun 2026 19:12:32 -0500
+Subject: [PATCH] net/ip: Check datagram length before reading UDP and BOOTP
+ headers
+
+handle_dgram() has two DHCP paths.  Both read packet headers without
+first checking the datagram is long enough to contain them.
+
+A UDP datagram with no payload (an IPv4 packet whose total length covers
+only the IP header) leaves nb empty after the IP header is pulled, yet
+handle_dgram() casts nb->data to struct udphdr and reads udph->dst for
+every UDP packet.  Likewise the BOOTP/port-68 path pulls the 8-byte UDP
+header and then reads bootp->mac_addr (and grub_net_process_dhcp() reads
+the rest of the fixed BOOTP header) without verifying a BOOTP packet is
+present.  Both are reads of uninitialized/out-of-bounds buffer memory,
+reported by MemorySanitizer when fuzzing the IP receive path.
+
+Gate the UDP header access on the datagram holding at least a struct
+udphdr, and the BOOTP path on it holding the full struct
+grub_net_bootp_packet.  Short datagrams now fall through to the normal
+path, where udp.c and tcp.c perform their own length checks.
+Valid DHCPv4/DHCPv6 traffic is unaffected.
+
+Fixes: 8b51fd98b ("bootp support")
+
+Assisted-by: Claude:Opus-4.8
+
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Avnish Chouhan <avnish@linux.ibm.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/316>
+(cherry picked from commit 6a3d7913b589eabe74c634f2ae0d4ae76fa180fa)
+---
+ grub-core/net/ip.c | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/grub-core/net/ip.c b/grub-core/net/ip.c
+--- a/grub-core/net/ip.c
++++ b/grub-core/net/ip.c
+@@ -239,9 +239,19 @@ handle_dgram (struct grub_net_buff *nb,
+   /* DHCP needs special treatment since we don't know IP yet.  */
+   {
+     struct udphdr *udph;
++    int have_udp;
++
+     udph = (struct udphdr *) nb->data;
+ 
+-    if (proto == GRUB_NET_IP_UDP && udph->dst == grub_cpu_to_be16_compile_time (DHCP6_CLIENT_PORT))
++    /*
++     * The DHCP fast paths below read the UDP header directly, so only use it
++     * once the datagram is known to be long enough to hold one.
++     */
++    have_udp = (proto == GRUB_NET_IP_UDP
++		&& (grub_ssize_t) (nb->tail - nb->data)
++		   >= (grub_ssize_t) sizeof (*udph));
++
++    if (have_udp && udph->dst == grub_cpu_to_be16_compile_time (DHCP6_CLIENT_PORT))
+       {
+ 	if (udph->chksum)
+ 	  {
+@@ -279,7 +289,7 @@ handle_dgram (struct grub_net_buff *nb,
+ 	return GRUB_ERR_NONE;
+       }
+ 
+-    if (proto == GRUB_NET_IP_UDP && grub_be_to_cpu16 (udph->dst) == 68)
++    if (have_udp && grub_be_to_cpu16 (udph->dst) == 68)
+       {
+ 	const struct grub_net_bootp_packet *bootp;
+ 	if (udph->chksum)
+@@ -310,6 +320,14 @@ handle_dgram (struct grub_net_buff *nb,
+ 	    return err;
+ 	  }
+ 
++	/* Make sure the fixed BOOTP header is all here before reading it.  */
++	if ((grub_ssize_t) (nb->tail - nb->data)
++	    < (grub_ssize_t) sizeof (struct grub_net_bootp_packet))
++	  {
++	    grub_netbuff_free (nb);
++	    return GRUB_ERR_NONE;
++	  }
++
+ 	bootp = (const struct grub_net_bootp_packet *) nb->data;
+ 
+ 	FOR_NET_NETWORK_LEVEL_INTERFACES (inf)

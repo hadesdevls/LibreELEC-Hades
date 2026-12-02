@@ -1,0 +1,97 @@
+From a4bae3f6a189ba60bc0f362ab68be7fcdcad3b0b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:49:57 +0000
+Subject: [PATCH] [VideoPlayer] Test patterns: a picture that waits for its
+ time is no stalled stream
+
+Near the end of a file of the test patterns (after a seek to the pattern at 40 h, in QEMU), every
+remaining packet had been read and decoded, so the video thread's queue timed out: its "still frame"
+handling drained the decoder, showed the last picture again at the stream's rate (the renderer then
+left the later patterns out as pictures of a damaged timestamp) and reported a stall, for which the
+player cached with its clock stopped: the pattern stayed, the time stood still and the next ones
+never came. The stream's hints now say that its pictures are stills that wait for their time
+(CDVDStreamInfo::hadesStills, set by the player for the files of the test patterns), and the video
+thread keeps waiting for them instead.
+---
+ xbmc/cores/VideoPlayer/DVDStreamInfo.cpp    | 3 +++
+ xbmc/cores/VideoPlayer/DVDStreamInfo.h      | 3 +++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp      | 2 ++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp | 7 +++++++
+ 4 files changed, 15 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
+index 69733ab..21cc799 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
+@@ -63,6 +63,7 @@ void CDVDStreamInfo::Clear()
+   aspect   = 0.0;
+   vfr      = false;
+   stills   = false;
++  hadesStills = false;
+   level    = 0;
+   profile  = 0;
+   ptsinvalid = false;
+@@ -126,6 +127,7 @@ bool CDVDStreamInfo::Equal(const CDVDStreamInfo& right, int compare)
+   || height != right.height
+   || width != right.width
+   || stills != right.stills
++  || hadesStills != right.hadesStills
+   || level != right.level
+   || profile != right.profile
+   || ptsinvalid != right.ptsinvalid
+@@ -259,6 +261,7 @@ void CDVDStreamInfo::Assign(const CDVDStreamInfo& right, bool withextradata)
+   width    = right.width;
+   aspect   = right.aspect;
+   stills   = right.stills;
++  hadesStills = right.hadesStills;
+   level    = right.level;
+   profile  = right.profile;
+   ptsinvalid = right.ptsinvalid;
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.h b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+index c39221a..63192a8 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+@@ -82,6 +82,9 @@ public:
+   double aspect; // display aspect as reported by demuxer
+   bool vfr; // variable framerate
+   bool stills; // there may be odd still frames in video
++  //! Hades: the pictures are stills that wait for their time, an hour apart (the test patterns of
++  //! /usr/share/hades/patterns): VideoPlayerVideo takes no wait for one as a stall
++  bool hadesStills{false};
+   int level; // encoder level of the stream reported by the decoder. used to qualify hw decoders.
+   int profile; // encoder profile of the stream reported by the decoder. used to qualify hw decoders.
+   bool ptsinvalid;  // pts cannot be trusted (avi's).
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index b3ed099..02bec86 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -6555,6 +6555,8 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+   std::shared_ptr<CDVDInputStream::IMenus> pMenus = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
+   if(pMenus && pMenus->IsInMenu())
+     hint.stills = true;
++  // Hades: the pictures of the test patterns wait for their time (VideoPlayerVideo)
++  hint.hadesStills = m_hadesPatterns;
+ 
+   if (hint.stereo_mode.empty())
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 0c862b78..e872f1c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -473,6 +473,13 @@ void CVideoPlayerVideo::Process()
+       if (iPriority)
+         continue;
+ 
++      // Hades: a stream of stills (CDVDStreamInfo::hadesStills): its next picture is in the decoder or the
++      // renderer, waiting for its time an hour away, or there is none until the end, which the player
++      // handles. No picture is late and none is to be squeezed out or shown again at the stream's rate: the
++      // stream is not stalled, and the player must not cache (with its clock stopped) for it.
++      if (m_hints.hadesStills)
++        continue;
++
+       //Okey, start rendering at stream fps now instead, we are likely in a stillframe
+       if (!m_stalled)
+       {
+-- 
+2.53.0
+

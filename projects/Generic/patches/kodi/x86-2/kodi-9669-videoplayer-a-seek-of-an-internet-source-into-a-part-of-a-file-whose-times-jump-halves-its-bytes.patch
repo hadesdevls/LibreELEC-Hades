@@ -1,0 +1,102 @@
+From ac44fd1d513c3261d46daa5678d45d925524401f Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:33:23 +0000
+Subject: [PATCH] [VideoPlayer] A seek of an internet source into a part of a
+ file whose times jump halves its bytes
+
+Over the internet each position a seek reads is a request to the server, a round trip or two.
+libavformat finds a time from the timestamps of the whole file as if they grew with the bytes: after a
+jump of the times forward, the time asked for lies before where that puts it, and its search stepped back
+from near the end of the file a few tens of kilobytes at a time. Measured with a server that waits a round
+trip for each answer, a seek 10 s into the second part of a transport stream whose times jump forward by
+970 s took 7 s with 50 ms between this machine and the server, 12 s with 100 ms, and had not ended after
+15 s with 200 ms. Now that the parts of an internet source are known (the scan in the background), such
+seeks go there.
+
+CVideoPlayer::SeekPartBytes(): a seek in time of an internet source, into a part whose bytes the map of
+the parts knows (CTimelineMap::Locate()), halves those bytes with CDVDDemuxFFmpeg::SeekTimeWithin() (the
+search that a seek which landed in another part already used), a few reads; where it cannot, libavformat's
+seek, as before. The same for a start at a position. A file of this machine or of the local network keeps
+libavformat's seek, whose reads cost nothing, and a file without jumps has no parts to seek into.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 37 ++++++++++++++++++++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  1 +
+ 2 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 2017255..b418e53 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -2228,7 +2228,8 @@ void CVideoPlayer::Prepare()
+           mapped = true;
+         }
+       }
+-      if (m_pDemuxer->SeekTime(demuxMs, true, &startpts))
++      if ((mapped && SeekPartBytes(DVD_MSEC_TO_TIME(starttime.count()), demuxMs, &startpts)) ||
++          m_pDemuxer->SeekTime(demuxMs, true, &startpts))
+       {
+         if (mapped)
+           SeekIntoPart(DVD_MSEC_TO_TIME(starttime.count()), demuxMs, startpts, partOffset);
+@@ -3803,6 +3804,37 @@ double CVideoPlayer::SeekIntoPart(double targetPlayer,
+   return start - partOffset;
+ }
+ 
++// Hades: a seek in time of an internet source whose times jump, into a part whose bytes the map knows. Each
++// position read is a request to the server (a round trip or two), and libavformat finds a time from the
++// timestamps of the whole file as if they grew with the bytes: after a jump forward the time asked for lies
++// before where they put it, and its search stepped back from near the end of the file a few tens of kilobytes at
++// a time (measured: a seek 10 s into the second part of a file whose times jump by 970 s took 7 and 12 s with
++// 50 and 100 ms between this machine and the server, and did not end in 15 s with 200 ms). The bytes of the part
++// are halved instead (CDVDDemuxFFmpeg::SeekTimeWithin(), a few reads), and \p start is where it starts, on the
++// demuxer's time. False where it cannot: the seek of libavformat, as before. A file of this machine or of the
++// local network keeps that seek, whose reads cost nothing.
++bool CVideoPlayer::SeekPartBytes(double targetPlayer, double demuxMs, double* start)
++{
++  auto* ffmpeg = dynamic_cast<CDVDDemuxFFmpeg*>(m_pDemuxer.get());
++  if (!ffmpeg || !m_pInputStream || m_pInputStream->IsRealtime() ||
++      !URIUtils::IsInternetStream(m_pInputStream->GetFileName()))
++    return false;
++  const auto bytes = m_timeline.Locate(targetPlayer);
++  if (!bytes)
++    return false;
++  double within = DVD_NOPTS_VALUE;
++  if (!ffmpeg->SeekTimeWithin(demuxMs, bytes->first, bytes->second, &within))
++    return false;
++  if (start && within != DVD_NOPTS_VALUE)
++    *start = within;
++  CLog::Log(
++      LOGDEBUG,
++      "VideoPlayer: the seek to {:.3f} s of an internet source was made within the bytes of its "
++      "part ({} to {})",
++      targetPlayer / DVD_TIME_BASE, bytes->first, bytes->second);
++  return true;
++}
++
+ // Hades: the parts of the file found when the demuxer opened it (CDVDDemuxFFmpeg::ScanTimeline()), as
+ // soon as the demuxer's time has its origin (a transport stream: after its first packets) and the scan has
+ // ended (an internet source is scanned in the background), so that a seek can go to a part that playback has
+@@ -4731,7 +4763,8 @@ void CVideoPlayer::HandleMessages()
+       }
+ 
+       CLog::Log(LOGDEBUG, "demuxer seek to: {:f}", time);
+-      if (m_pDemuxer && m_pDemuxer->SeekTime(time, backward, &start))
++      if (m_pDemuxer && ((mapped && SeekPartBytes(targetPlayer, time, &start)) ||
++                         m_pDemuxer->SeekTime(time, backward, &start)))
+       {
+         CLog::Log(LOGDEBUG, "demuxer seek to: {:f}, success", time);
+         if(m_pSubtitleDemuxer)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 94b322c..7fa4571 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -599,6 +599,7 @@ protected:
+   //! Hades: the position in the file of the packet read last, or -1 (TIMELINE_MAP)
+   int64_t LastPacketPosition() const;
+   double SeekIntoPart(double targetPlayer, double demuxMs, double start, double partOffset);
++  bool SeekPartBytes(double targetPlayer, double demuxMs, double* start);
+   bool CheckSceneSkip(const CCurrentStream& current);
+   std::chrono::milliseconds GetEdlTime(const CCurrentStream& current) const;
+   std::chrono::milliseconds GetSourceStreamLength() const;
+-- 
+2.53.0
+

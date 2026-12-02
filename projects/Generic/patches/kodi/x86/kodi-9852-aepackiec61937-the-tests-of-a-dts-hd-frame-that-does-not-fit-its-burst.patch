@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tanio99 <tanio99@wolke7.net>
+Date: Wed, 28 Oct 2026 18:11:12 +0100
+Subject: [PATCH] AEPackIEC61937: the tests of a DTS-HD frame that does not fit
+ its burst
+
+The tests of commit 2ecd4a0763f46181f25db94e61ddbc3186fcc1c8 of Kodi's
+master (xbmc/xbmc pull request 30440). Its code is in Kodi's Piers branch
+(f0d0bd16b1), whose backport leaves the tests out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+[Hades: the test list in Utils/test/CMakeLists.txt is the one of this
+tree.]
+---
+ .../AudioEngine/Utils/test/CMakeLists.txt     |  1 +
+ .../Utils/test/TestAEPackIEC61937.cpp         | 52 +++++++++++++++++++
+ 2 files changed, 53 insertions(+)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp
+
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index e42b5be99663f9d0e078246382a845a8914afdb2..f2e93395208cfc6787f8d2a757853fe51952d419 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ set(SOURCES TestAEBitstreamPacker.cpp
++            TestAEPackIEC61937.cpp
+             TestAEPcmChannels.cpp
+             TestAEStreamParser.cpp
+             TestGpuClockHold.cpp)
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1522f2ecff827053f1b46260dfa663f9218f11fc
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp
+@@ -0,0 +1,52 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEPackIEC61937.h"
++
++#include <cstdint>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++// The packer pads to the burst size, so give it room past MAX_IEC61937_PACKET to see an overrun.
++constexpr unsigned int GUARD = 8192;
++constexpr uint8_t CANARY = 0xA5;
++} // namespace
++
++TEST(TestAEPackIEC61937, ADtsHdFrameThatFitsItsBurstIsPacked)
++{
++  std::vector<uint8_t> frame(8000, 0x11);
++  std::vector<uint8_t> dest(MAX_IEC61937_PACKET + GUARD, CANARY);
++
++  EXPECT_EQ(8192, CAEPackIEC61937::PackDTSHD(frame.data(), frame.size(), dest.data(), 2048));
++}
++
++//! A DTS-HD MA frame at peak bit rate taken for HRA: 8320 bytes into an 8192-byte burst. The
++//! padding length went negative and memset ran for about 4 GB.
++TEST(TestAEPackIEC61937, ADtsHdFrameLargerThanItsBurstIsDropped)
++{
++  std::vector<uint8_t> frame(8320, 0x11);
++  std::vector<uint8_t> dest(MAX_IEC61937_PACKET + GUARD, CANARY);
++
++  EXPECT_EQ(0, CAEPackIEC61937::PackDTSHD(frame.data(), frame.size(), dest.data(), 2048));
++  for (unsigned int i = 0; i < dest.size(); ++i)
++    ASSERT_EQ(CANARY, dest[i]) << "byte " << i << " written";
++}
++
++//! A period of 16384 is a 65536-byte burst, larger than the MAX_IEC61937_PACKET destination.
++TEST(TestAEPackIEC61937, ABurstLargerThanTheDestinationBufferIsDropped)
++{
++  std::vector<uint8_t> frame(1000, 0x11);
++  std::vector<uint8_t> dest(MAX_IEC61937_PACKET + GUARD, CANARY);
++
++  EXPECT_EQ(0, CAEPackIEC61937::PackDTSHD(frame.data(), frame.size(), dest.data(), 16384));
++  for (unsigned int i = MAX_IEC61937_PACKET; i < dest.size(); ++i)
++    ASSERT_EQ(CANARY, dest[i]) << "byte " << i << " written past the destination buffer";
++}

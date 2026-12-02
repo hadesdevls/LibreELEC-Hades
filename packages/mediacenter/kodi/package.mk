@@ -3,14 +3,15 @@
 # Copyright (C) 2017-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="kodi"
-PKG_VERSION="22.0rc2-Piers"
-PKG_SHA256="e704ca70bcccd41baf409f6d54119add52a03f34e6eea3f11c6304f1553b4397"
+PKG_VERSION="cbe6334ad59832ad2eecdb07906763cd16691509"
+PKG_SHA256="19cf9f8bdf90df375b8fb17f601517cd0637fcc6341b019dcb55aa951c964deb"
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="http://www.kodi.tv"
 PKG_URL="https://github.com/xbmc/xbmc/archive/${PKG_VERSION}.tar.gz"
-PKG_DEPENDS_TARGET="toolchain plymouth-lite hades-picture libplacebo JsonSchemaBuilder:host TexturePacker:host Python3 zlib systemd lzo pcre2 swig:host libass curl exiv2 fontconfig fribidi tinyxml tinyxml2 libjpeg-turbo freetype libcdio taglib libxml2 libxslt nlohmann-json sqlite ffmpeg crossguid libdvdnav libfmt libfstrcmp flatbuffers:host flatbuffers libudfread spdlog libxkbcommon"
-PKG_DEPENDS_UNPACK="commons-lang3 commons-text groovy"
+PKG_DEPENDS_TARGET="toolchain plymouth-lite hades-picture libplacebo JsonSchemaBuilder:host TexturePacker:host Python3 zlib systemd lzo pcre2 swig:host libass curl exiv2 fontconfig fribidi tinyxml tinyxml2 libjpeg-turbo freetype libcdio taglib libxml2 libxslt nlohmann-json sqlite ffmpeg crossguid libdvdnav libfmt libfstrcmp flatbuffers:host flatbuffers libudfread spdlog libxkbcommon libfvad"
 PKG_DEPENDS_HOST="toolchain"
+# Hades: the test patterns of System > Picture calibration (settings: videoscreen.hadespatterns)
+PKG_DEPENDS_TARGET+=" hades-patterns"
 PKG_LONGDESC="A free and open source cross-platform media player."
 PKG_BUILD_FLAGS="+speed"
 
@@ -136,9 +137,10 @@ configure_package() {
 
   # Hades: the second folder of Hades' patches of Kodi, projects/Generic/patches/kodi/x86-2.
   # scripts/unpack applies the project's folders named in PKG_PATCH_DIRS after the one of the
-  # architecture (x86), whose four-figure numbers are taken: kodi-9001 to kodi-9022 in the folder
-  # above it and kodi-9023 to kodi-9984 in x86. The series goes on there from kodi-9001 again,
-  # as x86 did after the patches of the Intel fork in the first versions.
+  # architecture (x86), whose four-figure numbers are taken: kodi-8901 to kodi-9022 in the folder
+  # above it (8901 and 8902 change what commits of Kodi do, and go first; 9001 to 9011 were
+  # commits that Kodi's branch has now) and kodi-9023 to kodi-9984 in x86. The series goes on there
+  # from kodi-9001 again, as x86 did after the patches of the Intel fork in the first versions.
   if [ "${TARGET_ARCH}" = "x86_64" ]; then
     PKG_PATCH_DIRS+=" x86-2"
   fi
@@ -289,10 +291,8 @@ configure_package() {
                          -DENABLE_TESTING=OFF \
                          -DENABLE_BLUETOOTH=OFF \
                          -DENABLE_LCMS2=OFF \
+                         -DENABLE_FVAD=ON \
                          -DADDONS_CONFIGURE_AT_STARTUP=OFF \
-                         -Dgroovy_SOURCE_DIR=$(get_build_dir groovy) \
-                         -Dapache-commons-lang_SOURCE_DIR=$(get_build_dir commons-lang3) \
-                         -Dapache-commons-text_SOURCE_DIR=$(get_build_dir commons-text) \
                          -DPCRE2_USE_STATIC_LIBS=ON \
                          ${PKG_KODI_USE_LTO} \
                          ${PKG_KODI_LINKER} \

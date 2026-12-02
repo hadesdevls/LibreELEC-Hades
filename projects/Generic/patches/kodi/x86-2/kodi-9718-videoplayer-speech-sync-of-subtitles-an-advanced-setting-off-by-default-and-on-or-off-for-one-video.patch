@@ -1,0 +1,381 @@
+From 60f3cc9f85f5b09f8062d04074e8b8834f047857 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:52:27 +0000
+Subject: [PATCH] [VideoPlayer] Speech sync of subtitles: an advanced setting,
+ off by default, and on or off for one video
+
+The speech sync of subtitles from a file has only been tried with synthetic speech, and no other player
+moves subtitles by itself. It becomes a choice:
+
+- Settings > Player > Subtitles > "Match subtitles to the speech" is at the Advanced level and off by
+  default. A value saved as the old default (default="true") is read as the new default, as Kodi does
+  for every setting; the reset of the settings of Hades already puts it back to its default.
+- The toggle in the subtitle settings of the player now works both ways for the video that plays:
+  with the setting off, turning it on listens to the speech from that moment; with the setting on,
+  turning it off puts the lines back at the times of the file. The choice holds for that video only:
+  the next file, also one opened while another plays (which keeps the player's thread, so the sync was
+  not reset before), starts again as the setting says.
+- The status line follows: "Off" whenever it is off (also after a match found while it was being
+  turned off), "Listening to the speech" from the moment it is turned on, "Not available for this
+  sound track" also when the track was tried before it was turned on (it stayed "Listening" before).
+- The thread of the sync is now started from the player's thread and from the subtitle settings of
+  the player: both start it under one lock, and never after Stop(), so it cannot be created twice.
+- The help says when it helps and that it can be turned on or off for one video while it plays
+  (en_gb; Estuary es_es, es_ar, es_mx).
+---
+ .../resources/strings.po                      |  2 +-
+ .../resource.language.en_gb/strings.po        |  2 +-
+ .../resource.language.es_ar/strings.po        |  4 +-
+ .../resource.language.es_es/strings.po        |  4 +-
+ .../resource.language.es_mx/strings.po        |  4 +-
+ system/settings/settings.xml                  |  4 +-
+ .../SubtitleSpeech/SubtitleSpeechSync.cpp     | 83 ++++++++++++++-----
+ .../SubtitleSpeech/SubtitleSpeechSync.h       | 16 ++--
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  2 +
+ 9 files changed, 87 insertions(+), 34 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index d778dbf..9ccecc4 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29205,7 +29205,7 @@ msgstr ""
+ #. Hades: help of setting "subtitles.hadesspeechsync"; translated in Estuary (#55601)
+ #: system/settings/settings.xml
+ msgctxt "#63601"
+-msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgid "For subtitles that are out of step with the dialogue. When it is on, subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it. It can also be turned on or off for one video while it plays, in the subtitle settings of the player. Subtitles inside the video are not changed."
+ msgstr ""
+ 
+ #. Hades: heading of the notification when subtitles of a file were matched to the speech (short: a notification heading is not scrolled); translated in Estuary (#55602)
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 554c805..383092f 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7061,7 +7061,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades: help of setting "subtitles.hadesspeechsync" (core #63601)
+ msgctxt "#55601"
+-msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgid "For subtitles that are out of step with the dialogue. When it is on, subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it. It can also be turned on or off for one video while it plays, in the subtitle settings of the player. Subtitles inside the video are not changed."
+ msgstr ""
+ 
+ #: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 07b0ecd..d291727 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -6869,8 +6869,8 @@ msgstr "Sincronizar los subtítulos con el habla"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "subtitles.hadesspeechsync" (core #63601)
+ msgctxt "#55601"
+-msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
+-msgstr "Los subtítulos que agregás desde un archivo o que descargás se mueven, mientras se reproduce el video, para que aparezcan con los diálogos: Hades escucha el habla del sonido y corrige un retraso fijo, los subtítulos hechos para otra velocidad de imagen (como 25 fps frente a 23,976 fps) y los cortes de otra versión de la película. No se mueve nada hasta que la coincidencia es segura, normalmente en los primeros minutos de diálogo, y un aviso dice lo que se hizo. El retraso de subtítulos que pongas se sigue sumando, y se puede desactivar para un video en los ajustes de subtítulos del reproductor. Los subtítulos que vienen dentro del video no se tocan."
++msgid "For subtitles that are out of step with the dialogue. When it is on, subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it. It can also be turned on or off for one video while it plays, in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgstr "Para los subtítulos que no van sincronizados con los diálogos. Cuando está activado, los subtítulos que agregás desde un archivo o que descargás se mueven, mientras se reproduce el video, para que aparezcan con los diálogos: Hades escucha el habla del sonido y corrige un retraso fijo, los subtítulos hechos para otra velocidad de imagen (como 25 fps frente a 23,976 fps) y los cortes de otra versión de la película. No se mueve nada hasta que la coincidencia es segura, normalmente en los primeros minutos de diálogo, y un aviso dice lo que se hizo. El retraso de subtítulos que pongas se sigue sumando. También se puede activar o desactivar para un solo video mientras se reproduce, en los ajustes de subtítulos del reproductor. Los subtítulos que vienen dentro del video no se tocan."
+ 
+ #: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+ #. Hades: heading of the notification when subtitles of a file were matched to the speech, short: a notification heading is not scrolled (core #63602)
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 3cc2c73..feb2714 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -6877,8 +6877,8 @@ msgstr "Sincronizar los subtítulos con el habla"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "subtitles.hadesspeechsync" (core #63601)
+ msgctxt "#55601"
+-msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
+-msgstr "Los subtítulos que añades desde un archivo o que descargas se mueven, mientras se reproduce el vídeo, para que aparezcan con los diálogos: Hades escucha el habla del sonido y corrige un retraso fijo, los subtítulos hechos para otra velocidad de imagen (como 25 fps frente a 23,976 fps) y los cortes de otra versión de la película. No se mueve nada hasta que la coincidencia es segura, normalmente en los primeros minutos de diálogo, y un aviso dice lo que se hizo. El retraso de subtítulos que pongas se sigue sumando, y se puede desactivar para un vídeo en los ajustes de subtítulos del reproductor. Los subtítulos que vienen dentro del vídeo no se tocan."
++msgid "For subtitles that are out of step with the dialogue. When it is on, subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it. It can also be turned on or off for one video while it plays, in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgstr "Para los subtítulos que no van sincronizados con los diálogos. Cuando está activado, los subtítulos que añades desde un archivo o que descargas se mueven, mientras se reproduce el vídeo, para que aparezcan con los diálogos: Hades escucha el habla del sonido y corrige un retraso fijo, los subtítulos hechos para otra velocidad de imagen (como 25 fps frente a 23,976 fps) y los cortes de otra versión de la película. No se mueve nada hasta que la coincidencia es segura, normalmente en los primeros minutos de diálogo, y un aviso dice lo que se hizo. El retraso de subtítulos que pongas se sigue sumando. También se puede activar o desactivar para un solo vídeo mientras se reproduce, en los ajustes de subtítulos del reproductor. Los subtítulos que vienen dentro del vídeo no se tocan."
+ 
+ #: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+ #. Hades: heading of the notification when subtitles of a file were matched to the speech, short: a notification heading is not scrolled (core #63602)
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 4a5c9c2..0146f84 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -6877,8 +6877,8 @@ msgstr "Sincronizar los subtítulos con el habla"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "subtitles.hadesspeechsync" (core #63601)
+ msgctxt "#55601"
+-msgid "Subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it, and it can be turned off for one video in the subtitle settings of the player. Subtitles inside the video are not changed."
+-msgstr "Los subtítulos que agregas desde un archivo o que descargas se mueven, mientras se reproduce el video, para que aparezcan con los diálogos: Hades escucha el habla del sonido y corrige un retraso fijo, los subtítulos hechos para otra velocidad de imagen (como 25 fps frente a 23,976 fps) y los cortes de otra versión de la película. No se mueve nada hasta que la coincidencia es segura, normalmente en los primeros minutos de diálogo, y un aviso dice lo que se hizo. El retraso de subtítulos que pongas se sigue sumando, y se puede desactivar para un video en los ajustes de subtítulos del reproductor. Los subtítulos que vienen dentro del video no se tocan."
++msgid "For subtitles that are out of step with the dialogue. When it is on, subtitles you add from a file or download are moved, while the video plays, so that they appear with the dialogue: Hades listens to the speech in the sound and corrects a fixed delay, subtitles made for another frame rate (such as 25 fps against 23.976 fps) and the cuts of another version of the film. Nothing moves until the match is certain, usually within the first minutes of dialogue, and a message says what was done. The subtitle delay you set still adds to it. It can also be turned on or off for one video while it plays, in the subtitle settings of the player. Subtitles inside the video are not changed."
++msgstr "Para los subtítulos que no van sincronizados con los diálogos. Cuando está activado, los subtítulos que agregas desde un archivo o que descargas se mueven, mientras se reproduce el video, para que aparezcan con los diálogos: Hades escucha el habla del sonido y corrige un retraso fijo, los subtítulos hechos para otra velocidad de imagen (como 25 fps frente a 23,976 fps) y los cortes de otra versión de la película. No se mueve nada hasta que la coincidencia es segura, normalmente en los primeros minutos de diálogo, y un aviso dice lo que se hizo. El retraso de subtítulos que pongas se sigue sumando. También se puede activar o desactivar para un solo video mientras se reproduce, en los ajustes de subtítulos del reproductor. Los subtítulos que vienen dentro del video no se tocan."
+ 
+ #: xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+ #. Hades: heading of the notification when subtitles of a file were matched to the speech, short: a notification heading is not scrolled (core #63602)
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 24eaa6f..af02e7b 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -1194,8 +1194,8 @@
+         <!-- Hades: subtitles from a file matched to the speech of the video
+              (xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h) -->
+         <setting id="subtitles.hadesspeechsync" type="boolean" label="63600" help="63601">
+-          <level>0</level>
+-          <default>true</default>
++          <level>2</level>
++          <default>false</default>
+           <control type="toggle" />
+         </setting>
+         <setting id="subtitles.languages" type="list[string]" label="24111" help="24112">
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+index 9402b6e..3e2744a 100644
+--- a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+@@ -142,6 +142,8 @@ CSubtitleSpeechSync::~CSubtitleSpeechSync()
+ 
+ void CSubtitleSpeechSync::Stop()
+ {
++  // (the subtitle settings of the player do not start the thread again meanwhile)
++  std::unique_lock threadLock(m_threadLock);
+   m_listening = false;
+   StopThread(false);
+   m_wake.Set();
+@@ -151,12 +153,13 @@ void CSubtitleSpeechSync::Stop()
+     m_queue.clear();
+     m_queueBytes = 0;
+     m_libass.reset();
++    m_listening = false; // also if turned on for this video while the thread stopped
+   }
+   if (m_applied && m_track)
+     Restore();
+   m_track.reset();
+   m_decoder.reset();
+-  // the next video starts from nothing, and on (as the setting says)
++  // the next video starts from nothing, and as the setting says
+   m_timeline.clear();
+   m_cues.clear();
+   m_policy.Reset();
+@@ -164,8 +167,8 @@ void CSubtitleSpeechSync::Stop()
+   m_told = false;
+   m_heard = 0;
+   m_heardAtLastMatch = 0;
+-  m_onForVideo = true;
+   std::unique_lock lock(m_lock);
++  m_videoChoice.reset();
+   m_status = SyncStatus();
+   m_shown = Alignment();
+   m_newAudio = false;
+@@ -220,20 +223,28 @@ void CSubtitleSpeechSync::SetSubtitles(const std::shared_ptr<CDVDSubtitlesLibass
+ {
+   const bool settingOn = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+       CSettings::SETTING_SUBTITLES_HADESSPEECHSYNC);
++  bool on = false;
++  bool chosen = false;
+   {
+     std::unique_lock lock(m_lock);
+     m_libass = libass;
+     m_name = name;
+     m_newSubtitles = true;
+     m_settingOn = settingOn;
++    chosen = m_videoChoice.has_value();
++    on = m_videoChoice.value_or(settingOn);
+     m_status = SyncStatus();
+-    m_status.state = !settingOn || !m_onForVideo ? SyncState::OFF
+-                     : libass                    ? SyncState::LISTENING
+-                                                 : SyncState::NOT_FROM_FILE;
++    m_status.state = !on      ? SyncState::OFF
++                     : libass ? SyncState::LISTENING
++                              : SyncState::NOT_FROM_FILE;
++    m_listening = libass && on;
+   }
+-  m_listening = libass && settingOn && m_onForVideo;
+-  if (libass && !settingOn)
+-    CLog::Log(LOGINFO, "CSubtitleSpeechSync: off (setting \"{}\")",
++  if (libass && !on && chosen)
++    CLog::Log(LOGINFO, "CSubtitleSpeechSync: off for this video");
++  else if (libass && !on)
++    CLog::Log(LOGINFO,
++              "CSubtitleSpeechSync: off (setting \"{}\"; it can be turned on for this video in "
++              "the subtitle settings of the player)",
+               CSettings::SETTING_SUBTITLES_HADESSPEECHSYNC);
+   else if (!libass && !name.empty())
+     CLog::Log(LOGINFO, "CSubtitleSpeechSync: \"{}\" is not a text file: not matched", name);
+@@ -244,22 +255,39 @@ void CSubtitleSpeechSync::SetSubtitles(const std::shared_ptr<CDVDSubtitlesLibass
+ 
+ void CSubtitleSpeechSync::SetOnForVideo(bool on)
+ {
+-  m_onForVideo = on;
++  bool listening = false;
++  bool settingOn = false;
+   {
+     std::unique_lock lock(m_lock);
+-    m_listening = on && m_libass && m_settingOn;
+-    m_newSubtitles = true; // the thread puts the lines back, or matches them again
+-    m_status.state = !on ? SyncState::OFF : m_libass ? SyncState::LISTENING : m_status.state;
++    m_videoChoice = on;
++    settingOn = m_settingOn;
++    listening = on && m_libass;
++    m_listening = listening;
++    m_newSubtitles = true; // the thread puts the lines back, or matches them (again)
++    if (!on)
++      m_status.state = SyncState::OFF;
++    else if (m_status.state == SyncState::OFF)
++      m_status.state = m_libass ? SyncState::LISTENING : SyncState::NOT_FROM_FILE;
+   }
+-  CLog::Log(LOGINFO, "CSubtitleSpeechSync: {} for this video", on ? "on" : "off");
++  CLog::Log(LOGINFO, "CSubtitleSpeechSync: {} for this video (the setting is {}){}",
++            on ? "on" : "off", settingOn ? "on" : "off",
++            listening ? ": the speech is listened to from now" : "");
+   m_wake.Set();
+-  if (m_listening)
++  if (listening)
+     StartIfNeeded();
+ }
+ 
++bool CSubtitleSpeechSync::IsOnForVideo() const
++{
++  std::unique_lock lock(m_lock);
++  return m_videoChoice.value_or(m_settingOn);
++}
++
+ void CSubtitleSpeechSync::StartIfNeeded()
+ {
+-  if (!IsRunning())
++  // started once, and never after Stop() (which turns m_listening off)
++  std::unique_lock threadLock(m_threadLock);
++  if (m_listening && !IsRunning())
+   {
+     Create();
+     SetPriority(ThreadPriority::LOWEST);
+@@ -497,6 +525,11 @@ void CSubtitleSpeechSync::Restore()
+     times.emplace_back(std::llround(c.startMs), std::llround(c.endMs - c.startMs));
+   m_track->SetEventTimes(times);
+   m_applied = false;
++  {
++    // (a match taken while it was turned off does not stay on the status line)
++    std::unique_lock lock(m_lock);
++    m_status.state = SyncState::OFF;
++  }
+   CLog::Log(LOGINFO, "CSubtitleSpeechSync: the lines are back at the times of the file");
+ }
+ 
+@@ -530,7 +563,8 @@ void CSubtitleSpeechSync::Apply(const Alignment& a, bool tell)
+   }
+   {
+     std::unique_lock lock(m_lock);
+-    m_status = status;
++    if (m_status.state != SyncState::OFF)
++      m_status = status;
+     m_shown = a;
+   }
+   std::string parts;
+@@ -565,7 +599,8 @@ void CSubtitleSpeechSync::MatchIfDue()
+     if (!had)
+     {
+       std::unique_lock lock(m_lock);
+-      m_status.state = SyncState::LISTENING;
++      if (m_status.state != SyncState::OFF)
++        m_status.state = SyncState::LISTENING;
+       m_status.heardSeconds = static_cast<int>(m_heard * FRAME_MS / 1000);
+     }
+     return;
+@@ -619,7 +654,7 @@ void CSubtitleSpeechSync::Process()
+ 
+     if (newSubtitles)
+     {
+-      const bool on = m_onForVideo && m_settingOn;
++      const bool on = IsOnForVideo();
+       if (libass != m_track)
+       {
+         // other subtitles: those before are no longer shown
+@@ -670,6 +705,16 @@ void CSubtitleSpeechSync::Process()
+ #endif
+     }
+ 
++    {
++      // a sound track that cannot be decoded here says so, also when the subtitles are chosen or
++      // it is turned on for this video after that track was tried
++      std::unique_lock lock(m_lock);
++      if (m_status.state == SyncState::LISTENING && !m_decoder)
++        m_status.state = SyncState::NO_SOUND;
++      else if (m_status.state == SyncState::NO_SOUND && m_decoder)
++        m_status.state = SyncState::LISTENING;
++    }
++
+     if (!m_listening || !m_decoder)
+       continue;
+     for (const Packet& p : packets)
+@@ -688,7 +733,7 @@ void CSubtitleSpeechSync::Process()
+       if (m_status.state == SyncState::LISTENING)
+         m_status.heardSeconds = static_cast<int>(m_heard * FRAME_MS / 1000);
+     }
+-    if (m_onForVideo && m_settingOn)
++    if (IsOnForVideo())
+       MatchIfDue();
+   }
+   const double cpuS = static_cast<double>(ThreadCpuNs() - m_cpuStartNs) / 1e9;
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h
+index 9e1ed03..1f8ef0a 100644
+--- a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h
+@@ -23,6 +23,7 @@
+ #include <atomic>
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -34,7 +35,7 @@ namespace KODI::SUBTITLES::SPEECH
+ 
+ enum class SyncState
+ {
+-  OFF, //!< the setting is off, or off for this video
++  OFF, //!< off: by the setting, or for this video
+   NOT_FROM_FILE, //!< the subtitles shown are not from a text file (or none are shown)
+   NO_SOUND, //!< the sound track cannot be decoded here
+   LISTENING, //!< not sure yet
+@@ -66,9 +67,11 @@ public:
+   void Flush();
+   //! the subtitles shown: of a text file (its libass track), or none/not from a file (nullptr)
+   void SetSubtitles(const std::shared_ptr<CDVDSubtitlesLibass>& libass, const std::string& name);
+-  //! on or off for this video (the subtitle settings of the player); off puts the lines back
++  //! on or off for this video (the subtitle settings of the player), whatever the setting says:
++  //! on listens from now, off puts the lines back; the next video is as the setting says
+   void SetOnForVideo(bool on);
+-  bool IsOnForVideo() const { return m_onForVideo; }
++  //! on for this video: as chosen for it, else as the setting says
++  bool IsOnForVideo() const;
+   //! what is done now; `videoMs` the time of the video, for the shift of the lines there
+   SyncStatus GetStatus(double videoMs) const;
+   //! the player stops: everything is dropped and the thread ends
+@@ -95,6 +98,9 @@ private:
+ 
+   mutable CCriticalSection m_lock;
+   CEvent m_wake;
++  //! the thread is started from the player's thread and from the subtitle settings of the player,
++  //! and stopped from the player's thread: one at a time
++  CCriticalSection m_threadLock;
+ 
+   // set from the player's thread, taken by the sync's thread (under m_lock)
+   std::vector<Packet> m_queue;
+@@ -106,8 +112,8 @@ private:
+   std::string m_name;
+   bool m_newSubtitles{false};
+   std::atomic<bool> m_listening{false};
+-  std::atomic<bool> m_onForVideo{true};
+-  bool m_settingOn{true};
++  std::optional<bool> m_videoChoice; //!< on or off chosen for this video, over the setting
++  bool m_settingOn{false};
+ 
+   // the sync's thread
+   struct Decoder;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 5a0495e..5900d11 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -4609,6 +4609,8 @@ void CVideoPlayer::HandleMessages()
+       itemLock.unlock();
+       m_seekPending->Clear(); // (Hades)
+       DropSeekLeftOut("another file is played"); // (Hades)
++      // Hades: the speech sync of subtitles: on or off for that video ends with it
++      m_speechSync->Stop();
+ 
+       m_processInfo->SetPlayTimes(0,0,0,0);
+ 
+-- 
+2.53.0
+

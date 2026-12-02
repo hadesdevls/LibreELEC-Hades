@@ -1,0 +1,1026 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:39:52 +0000
+Subject: [PATCH] avcodec/truemotion1,kgv1dec,fic,mimic,eamad,xxan,webp: set
+ frame key flag
+
+These decoders know the type of each frame but marked no frame as a key
+frame (Mimic and animated WebP gave the picture type only, FIC set the
+flag on a frame that it does not return when it draws the cursor). A
+player that starts at a key frame, as Kodi does after it opens or seeks a
+stream (it drops the frames of a decoder until one is marked key), showed
+nothing of them.
+
+- Duck TrueMotion 1: the frame header's key frame flag.
+- Kega Game Video: a frame that copies nothing from the previous one and
+  codes every pixel.
+- Mirillis FIC: the type found from the slices, on the frame returned; a
+  skipped frame repeats the previous one and is a P frame.
+- Mimic: an I frame. Animated WebP: a key frame of the demuxer.
+- EA Madcow: MADk is an I frame, MADm and MADe are P frames.
+- Wing Commander IV Xan: a frame of type 0 with its chroma.
+---
+ libavcodec/eamad.c                        |   9 +
+ libavcodec/fic.c                          |  11 +
+ libavcodec/kgv1dec.c                      |  13 +-
+ libavcodec/mimic.c                        |   5 +
+ libavcodec/truemotion1.c                  |   9 +
+ libavcodec/webp.c                         |   5 +
+ libavcodec/xxan.c                         |  14 +-
+ tests/fate/video.mak                      |  25 ++
+ tests/ref/fate/ea-mad-frame-flags         |  60 +++++
+ tests/ref/fate/fic-frame-flags            | 121 +++++++++
+ tests/ref/fate/kgv1-frame-flags           | 313 ++++++++++++++++++++++
+ tests/ref/fate/mimic-frame-flags          |  76 ++++++
+ tests/ref/fate/truemotion1-24-frame-flags |  16 ++
+ tests/ref/fate/truemotion1-frame-flags    |  60 +++++
+ tests/ref/fate/webp-anim-frame-flags      |  17 ++
+ tests/ref/fate/xxan-wc4-frame-flags       |  60 +++++
+ 16 files changed, 812 insertions(+), 2 deletions(-)
+ create mode 100644 tests/ref/fate/ea-mad-frame-flags
+ create mode 100644 tests/ref/fate/fic-frame-flags
+ create mode 100644 tests/ref/fate/kgv1-frame-flags
+ create mode 100644 tests/ref/fate/mimic-frame-flags
+ create mode 100644 tests/ref/fate/truemotion1-24-frame-flags
+ create mode 100644 tests/ref/fate/truemotion1-frame-flags
+ create mode 100644 tests/ref/fate/webp-anim-frame-flags
+ create mode 100644 tests/ref/fate/xxan-wc4-frame-flags
+
+diff --git a/libavcodec/eamad.c b/libavcodec/eamad.c
+index 44dac46..1860c41 100644
+--- a/libavcodec/eamad.c
++++ b/libavcodec/eamad.c
+@@ -308,6 +308,15 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
+             if (decode_mb(s, frame, inter, mb_x, mb_y) < 0)
+                 return AVERROR_INVALIDDATA;
+ 
++    /* (Hades) MADk is an I frame, MADm and MADe are P frames */
++    if (!inter) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     if (chunk_type != MADe_TAG) {
+diff --git a/libavcodec/fic.c b/libavcodec/fic.c
+index b3468d7..eeca640 100644
+--- a/libavcodec/fic.c
++++ b/libavcodec/fic.c
+@@ -437,6 +437,17 @@ static int fic_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+ skip:
+     if ((ret = av_frame_ref(rframe, ctx->final_frame)) < 0)
+         return ret;
++
++    /* (Hades) The frame type is set on ctx->frame above, but the frame given
++     * is a new buffer when the cursor is drawn, and a skipped frame repeats
++     * the previous one: set it on the frame given. */
++    if (!src[17] && (ctx->frame->flags & AV_FRAME_FLAG_KEY)) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
+     *got_frame = 1;
+ 
+     return avpkt->size;
+diff --git a/libavcodec/kgv1dec.c b/libavcodec/kgv1dec.c
+index bdc5a16..3cbf8bc 100644
+--- a/libavcodec/kgv1dec.c
++++ b/libavcodec/kgv1dec.c
+@@ -54,7 +54,7 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     int offsets[8];
+     uint8_t *out, *prev;
+     int outcnt = 0, maxcnt;
+-    int w, h, i, res;
++    int w, h, i, res, inter = 0;
+ 
+     if (avpkt->size < 2)
+         return AVERROR_INVALIDDATA;
+@@ -128,6 +128,7 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                 }
+ 
+                 memcpy(out + 2 * outcnt, prev + 2 * start, 2 * count);
++                inter = 1;
+             } else {
+                 // copy from earlier in this frame
+                 int offset = (code & 0x1FFF) + 1;
+@@ -159,6 +160,16 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                         avctx->width * 2, avctx->height);
+     FFSWAP(uint16_t *, c->frame_buffer, c->last_frame_buffer);
+ 
++    /* (Hades) a frame that copies nothing from the previous one and codes
++     * every pixel is a key frame */
++    if (!inter && outcnt >= maxcnt) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return avpkt->size;
+diff --git a/libavcodec/mimic.c b/libavcodec/mimic.c
+index e9f77d9..8670b50 100644
+--- a/libavcodec/mimic.c
++++ b/libavcodec/mimic.c
+@@ -403,6 +403,11 @@ static int mimic_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+         return res;
+     ctx->frames[ctx->cur_index].f->pict_type = is_pframe ? AV_PICTURE_TYPE_P :
+                                                            AV_PICTURE_TYPE_I;
++    /* (Hades) an I frame is a key frame */
++    if (is_pframe)
++        ctx->frames[ctx->cur_index].f->flags &= ~AV_FRAME_FLAG_KEY;
++    else
++        ctx->frames[ctx->cur_index].f->flags |= AV_FRAME_FLAG_KEY;
+ 
+     ctx->next_prev_index = ctx->cur_index;
+     ctx->next_cur_index  = (ctx->cur_index - 1) & 15;
+diff --git a/libavcodec/truemotion1.c b/libavcodec/truemotion1.c
+index 784576d..b3dfe96 100644
+--- a/libavcodec/truemotion1.c
++++ b/libavcodec/truemotion1.c
+@@ -899,6 +899,15 @@ static int truemotion1_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) the frame header says whether the frame is a key frame */
++    if (s->flags & FLAG_KEYFRAME) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame      = 1;
+ 
+     /* report that the buffer was completely consumed */
+diff --git a/libavcodec/webp.c b/libavcodec/webp.c
+index 59b78d0..165bcc4 100644
+--- a/libavcodec/webp.c
++++ b/libavcodec/webp.c
+@@ -2138,6 +2138,11 @@ static int webp_anim_decode_frame(AVCodecContext *avctx, AVFrame *p,
+         goto end;
+ 
+     p->pict_type = key_frame ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_P;
++    /* (Hades) and the key flag with it */
++    if (key_frame)
++        p->flags |= AV_FRAME_FLAG_KEY;
++    else
++        p->flags &= ~AV_FRAME_FLAG_KEY;
+     p->pts       = avpkt->pts;
+     p->duration  = s->duration;
+ 
+diff --git a/libavcodec/xxan.c b/libavcodec/xxan.c
+index 60d2c40..439303e 100644
+--- a/libavcodec/xxan.c
++++ b/libavcodec/xxan.c
+@@ -403,7 +403,7 @@ static int xan_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+                             int *got_frame, AVPacket *avpkt)
+ {
+     XanContext *s = avctx->priv_data;
+-    int ftype;
++    int ftype, key;
+     int ret;
+ 
+     if ((ret = ff_reget_buffer(avctx, s->pic, 0)) < 0)
+@@ -411,6 +411,10 @@ static int xan_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+ 
+     bytestream2_init(&s->gb, avpkt->data, avpkt->size);
+     ftype = bytestream2_get_le32(&s->gb);
++    /* (Hades) A frame of type 0 codes the luma on its own and, when it has
++     * an offset for it, the chroma; type 1 adds to the previous luma. */
++    key = ftype == 0 && bytestream2_get_bytes_left(&s->gb) >= 4 &&
++          bytestream2_peek_le32(&s->gb);
+     switch (ftype) {
+     case 0:
+         ret = xan_decode_frame_type0(avctx);
+@@ -428,6 +432,14 @@ static int xan_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->pic)) < 0)
+         return ret;
+ 
++    if (key) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return avpkt->size;
+diff --git a/tests/fate/video.mak b/tests/fate/video.mak
+index 4637a9a..d5f7963 100644
+--- a/tests/fate/video.mak
++++ b/tests/fate/video.mak
+@@ -448,6 +448,31 @@ fate-flic-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\
+ FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, FLIC, FLIC) += fate-flic-af12-frame-flags
+ fate-flic-af12-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
+     -of csv $(TARGET_SAMPLES)/fli/jj00c2.fli
++# (Hades) the frame type of Duck TrueMotion 1, Kega, FIC, Mimic, EA Madcow, Wing Commander IV Xan and animated WebP
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, AVI, TRUEMOTION1) += fate-truemotion1-frame-flags
++fate-truemotion1-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/duck/phant2-940.duk
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, AVI, TRUEMOTION1) += fate-truemotion1-24-frame-flags
++fate-truemotion1-24-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/duck/sonic3dblast_intro-partial.avi
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, AVI, KGV1) += fate-kgv1-frame-flags
++fate-kgv1-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/kega/kgv1.avi
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, AVI, FIC) += fate-fic-frame-flags
++fate-fic-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/fic/fic-partial-2MB.avi
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, MSNWC_TCP, MIMIC) += fate-mimic-frame-flags
++fate-mimic-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/mimic/mimic2-womanloveffmpeg.cam
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, EA, EAMAD) += fate-ea-mad-frame-flags
++fate-ea-mad-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/ea-mad/NFS4T0_00.mad
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, AVI, XAN_WC4) += fate-xxan-wc4-frame-flags
++fate-xxan-wc4-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/wc4-xan/wc4_2.avi
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, WEBP_ANIM, WEBP_ANIM) += fate-webp-anim-frame-flags
++fate-webp-anim-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/webp/anim.webp
+ FATE_SAMPLES_FFPROBE += $(FATE_VIDEO_KEY_FFPROBE-yes)
+ 
+ # (Hades) the frame type of Autodesk RLE, QuickTime Graphics and UltiMotion: uncompressed frames and the
+diff --git a/tests/ref/fate/ea-mad-frame-flags b/tests/ref/fate/ea-mad-frame-flags
+new file mode 100644
+index 0000000..f065951
+--- /dev/null
++++ b/tests/ref/fate/ea-mad-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/fic-frame-flags b/tests/ref/fate/fic-frame-flags
+new file mode 100644
+index 0000000..60d0c81
+--- /dev/null
++++ b/tests/ref/fate/fic-frame-flags
+@@ -0,0 +1,121 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
+diff --git a/tests/ref/fate/kgv1-frame-flags b/tests/ref/fate/kgv1-frame-flags
+new file mode 100644
+index 0000000..23d104e
+--- /dev/null
++++ b/tests/ref/fate/kgv1-frame-flags
+@@ -0,0 +1,313 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/mimic-frame-flags b/tests/ref/fate/mimic-frame-flags
+new file mode 100644
+index 0000000..7b92ddb
+--- /dev/null
++++ b/tests/ref/fate/mimic-frame-flags
+@@ -0,0 +1,76 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/truemotion1-24-frame-flags b/tests/ref/fate/truemotion1-24-frame-flags
+new file mode 100644
+index 0000000..c0f31dc
+--- /dev/null
++++ b/tests/ref/fate/truemotion1-24-frame-flags
+@@ -0,0 +1,16 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/truemotion1-frame-flags b/tests/ref/fate/truemotion1-frame-flags
+new file mode 100644
+index 0000000..61e93d5
+--- /dev/null
++++ b/tests/ref/fate/truemotion1-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/webp-anim-frame-flags b/tests/ref/fate/webp-anim-frame-flags
+new file mode 100644
+index 0000000..dc81904
+--- /dev/null
++++ b/tests/ref/fate/webp-anim-frame-flags
+@@ -0,0 +1,17 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/xxan-wc4-frame-flags b/tests/ref/fate/xxan-wc4-frame-flags
+new file mode 100644
+index 0000000..195fb69
+--- /dev/null
++++ b/tests/ref/fate/xxan-wc4-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I

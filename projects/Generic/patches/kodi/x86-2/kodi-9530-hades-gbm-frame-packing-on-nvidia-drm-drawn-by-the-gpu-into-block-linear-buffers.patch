@@ -1,4 +1,4 @@
-From d8ce4e59b095fcdcbce567b16682f298267f0484 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 10:17:41 +0000
 Subject: [PATCH] [Hades][GBM] Frame packing on nvidia-drm drawn by the GPU
@@ -65,7 +65,7 @@ everything here is of a frame-packed mode of nvidia-drm.
  7 files changed, 899 insertions(+), 75 deletions(-)
 
 diff --git a/xbmc/windowing/gbm/FramePackedOwn.h b/xbmc/windowing/gbm/FramePackedOwn.h
-index c807d2a..5d48fa3 100644
+index c807d2a192676950283dea03d922fbda36e1ad8c..5d48fa3186f6da4bcfb984a4d46d1fa181cff236 100644
 --- a/xbmc/windowing/gbm/FramePackedOwn.h
 +++ b/xbmc/windowing/gbm/FramePackedOwn.h
 @@ -82,6 +82,20 @@ inline bool TryDumb(bool ownMade, Asked ownTaken)
@@ -90,7 +90,7 @@ index c807d2a..5d48fa3 100644
  enum class Use
  {
 diff --git a/xbmc/windowing/gbm/OwnScanout.cpp b/xbmc/windowing/gbm/OwnScanout.cpp
-index 45eefd1..ff16ced 100644
+index 45eefd1a479bcadb7f9d6ab25da7fe4e25fc209c..ff16ced4f245a64ac4e3db2b7ad28935b880d087 100644
 --- a/xbmc/windowing/gbm/OwnScanout.cpp
 +++ b/xbmc/windowing/gbm/OwnScanout.cpp
 @@ -9,6 +9,7 @@
@@ -844,7 +844,7 @@ index 45eefd1..ff16ced 100644
      FlipBlit(m_frameFramebuffer, m_buffers[m_ring.BackIndex()].framebuffer, m_width, m_height);
    if (finish)
 diff --git a/xbmc/windowing/gbm/OwnScanout.h b/xbmc/windowing/gbm/OwnScanout.h
-index e709853..eea66ad 100644
+index e7098531812b9a93d81ab90deaf0efec29f05ef1..eea66ad532794869b4e4ddd0ef2746a98cffe449 100644
 --- a/xbmc/windowing/gbm/OwnScanout.h
 +++ b/xbmc/windowing/gbm/OwnScanout.h
 @@ -14,6 +14,7 @@
@@ -1008,7 +1008,7 @@ index e709853..eea66ad 100644
    int m_width{0};
    int m_height{0};
 diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
-index b2c81bb..a720591 100644
+index b2c81bb5f04ac9c885651642702f9e697dd956b4..a72059197177334482aeb75aa619680d07bb86b0 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
 @@ -26,6 +26,7 @@
@@ -1266,7 +1266,7 @@ index b2c81bb..a720591 100644
    }
  #endif
 diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.h b/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
-index 5f2dd66..c36de2b 100644
+index 5f2dd667f6a27d86bb370bee027c8a192f8c6a55..c36de2bff0a4b12bd04a2e259cfcd7b2a87ed5be 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
 @@ -155,6 +155,9 @@ protected:
@@ -1280,7 +1280,7 @@ index 5f2dd66..c36de2b 100644
    //! Kodi's own buffers in use
    std::shared_ptr<COwnScanout> m_ownScanout;
 diff --git a/xbmc/windowing/gbm/drm/DRMStereo.h b/xbmc/windowing/gbm/drm/DRMStereo.h
-index aa5f06c..b3a9b76 100644
+index aa5f06c202226d428e5e6bfbe0b5df9e6a0ea8b3..b3a9b766f67e3bec7e9ab676516df77776d1a007 100644
 --- a/xbmc/windowing/gbm/drm/DRMStereo.h
 +++ b/xbmc/windowing/gbm/drm/DRMStereo.h
 @@ -541,6 +541,70 @@ constexpr int FramePackedBufferWidth(const Mode& mode, uint32_t bytesPerPixel, u
@@ -1355,7 +1355,7 @@ index aa5f06c..b3a9b76 100644
   * \brief The video format number of CTA-861 (VIC) of a 2D mode, of those that an EDID names in 3D
   * \return the number of its 16:9 form (of 3840x2160; 256:135 of 4096x2160), or 0 for any other
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
-index 231403b..bd02aeb 100644
+index 231403b388ff6a8b4e4ea0d11afa8fbdeab652b1..bd02aebdda543e9743624a5705a57149ea7020e7 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
 @@ -2306,8 +2306,25 @@ bool CDRMUtils::FramePackedBufferUsable(struct gbm_bo* bo, std::string& wrong) c
@@ -1405,6 +1405,3 @@ index 231403b..bd02aeb 100644
    return StringUtils::Format(
        "a buffer of {}x{} ({}), pitch {} bytes, modifier {}, the second eye from line {} (byte "
        "{}), for a mode of {}x{} with {} lines in all",
--- 
-2.53.0
-

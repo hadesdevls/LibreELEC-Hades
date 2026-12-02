@@ -1,0 +1,199 @@
+From bbfe9371970fd49498a1e86c2d512908e329f078 Mon Sep 17 00:00:00 2001
+From: 78andyp <drandypowell@live.co.uk>
+Date: Fri, 27 Nov 2026 12:16:17 +0000
+Subject: [PATCH] nfs3, nfs4: follow an absolute symlink from the export's root
+
+The target of an absolute symlink is a path on the server. Path lookups
+got it wrong in two ways:
+
+- NFSv4 appended the target to the link's directory. An absolute link
+  then failed with ENOENT, or resolved to a different file if one
+  existed at <directory>/<target>.
+- NFSv3 replaced the whole path being looked up with the target. A path
+  that went on through an absolute link to a directory resolved to that
+  directory.
+
+Both now turn the target into a path from the export's root, keep the
+rest of the path after the link, and fail with ENOENT if the target
+lies outside the export. An export of "/" contains every absolute
+target. NFSv3 used to reject them all.
+
+Fixes #642.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(upstream commit bbfe9371970fd49498a1e86c2d512908e329f078, without its changes to tests/test_0206_stat_symlink_absolute.sh)
+---
+ include/libnfs-private.h |  3 +++
+ lib/libnfs.c             | 37 +++++++++++++++++++++++++++++++++
+ lib/nfs_v3.c             | 26 +++++++----------------
+ lib/nfs_v4.c             | 45 ++++++++++++++++++++++++++++------------
+ 4 files changed, 79 insertions(+), 32 deletions(-)
+
+diff --git a/include/libnfs-private.h b/include/libnfs-private.h
+index 7b39b17..97bf834 100644
+--- a/include/libnfs-private.h
++++ b/include/libnfs-private.h
+@@ -1295,6 +1295,9 @@ void rpc_reset_cursor(struct rpc_context *rpc, struct rpc_iovec_cursor *v);
+ const struct nfs_fh *nfs_get_rootfh(struct nfs_context *nfs);
+ 
+ int nfs_normalize_path(struct nfs_context *nfs, char *path);
++int nfs_absolute_link_path(struct nfs_context *nfs, const char *target,
++                           size_t target_len, const char *rest,
++                           char **path);
+ void nfs_free_nfsdir(struct nfsdir *nfsdir);
+ void nfs_free_nfsfh(struct nfsfh *nfsfh);
+ 
+diff --git a/lib/libnfs.c b/lib/libnfs.c
+index 5644004..36e9cb1 100755
+--- a/lib/libnfs.c
++++ b/lib/libnfs.c
+@@ -1515,6 +1515,43 @@ nfs_umount_async(struct nfs_context *nfs, nfs_cb cb, void *private_data)
+         }
+ }
+ 
++/*
++ * The absolute target of a symbolic link is a path on the server. Turn it
++ * into a path from the root of the mounted export, followed by rest, the
++ * part of the path being looked up that comes after the link, so that the
++ * lookup can start again from the root. target need not be NUL-terminated.
++ * Returns -ENOENT if the target lies outside the export.
++ */
++int
++nfs_absolute_link_path(struct nfs_context *nfs, const char *target,
++                       size_t target_len, const char *rest, char **path)
++{
++	const char *export = nfs_get_export(nfs);
++	size_t export_len = export ? strlen(export) : 0;
++
++	/* An export of "/" contains every absolute target. */
++	while (export_len > 0 && export[export_len - 1] == '/') {
++		export_len--;
++	}
++	if (target_len < export_len ||
++	    strncmp(target, export, export_len) != 0 ||
++	    (target_len > export_len && target[export_len] != '/')) {
++		nfs_set_error(nfs, "Symbolic link points outside export");
++		return -ENOENT;
++	}
++	target += export_len;
++	target_len -= export_len;
++
++	*path = malloc(target_len + strlen(rest) + 3);
++	if (*path == NULL) {
++		nfs_set_error(nfs, "Out of memory: failed to allocate path "
++			      "for symbolic link");
++		return -ENOMEM;
++	}
++	sprintf(*path, "/%.*s/%s", (int)target_len, target, rest);
++	return 0;
++}
++
+ int
+ nfs_normalize_path(struct nfs_context *nfs, char *path)
+ {
+diff --git a/lib/nfs_v3.c b/lib/nfs_v3.c
+index 2616e32..fbf6dc1 100644
+--- a/lib/nfs_v3.c
++++ b/lib/nfs_v3.c
+@@ -200,29 +200,17 @@ nfs3_lookup_path_2_cb(struct rpc_context *rpc, int status, void *command_data,
+ 	path = res->READLINK3res_u.resok.data;
+ 
+ 	/* Handle absolute paths, ensuring that the path lies within the
+-	 * export. */
++	 * export, both the case where the current component is an
++	 * intermediate component and when it is the final component. */
+ 	if (path[0] == '/') {
+-		if (strstr(path, nfs_get_export(nfs)) == path) {
+-			char *ptr = path + strlen(nfs_get_export(nfs));
+-			if (*ptr == '/') {
+-				newpath = strdup(ptr);
+-			} else if (*ptr == '\0') {
+-				newpath = strdup("/");
+-			} else {
+-				data->cb(-ENOENT, nfs, "Symbolic link points "
+-                                         "outside export", data->private_data);
+-				free_nfs_cb_data(data);
+-				return;
+-			}
+-		} else {
+-			data->cb(-ENOENT, nfs, "Symbolic link points outside "
+-                                 "export", data->private_data);
++		int ret = nfs_absolute_link_path(nfs, path, strlen(path),
++						 data->path, &newpath);
++		if (ret < 0) {
++			data->cb(ret, nfs, nfs_get_error(nfs),
++				 data->private_data);
+ 			free_nfs_cb_data(data);
+ 			return;
+ 		}
+-
+-		if (!newpath)
+-			goto nomem;
+ 	} else {
+ 		/* Handle relative paths, both the case where the current
+ 		 * component is an intermediate component and when it is the
+diff --git a/lib/nfs_v4.c b/lib/nfs_v4.c
+index 6e5b2b7..9deae6b 100644
+--- a/lib/nfs_v4.c
++++ b/lib/nfs_v4.c
+@@ -1647,6 +1647,8 @@ nfs4_lookup_path_2_cb(struct rpc_context *rpc, int status, void *command_data,
+         COMPOUND4res *res = command_data;
+         READLINK4res *rlres = NULL;
+         char *path, *tmp, *end;
++        const char *link_val;
++        uint32_t link_len;
+         int i;
+ 
+         assert(rpc->magic == RPC_CONTEXT_MAGIC);
+@@ -1697,20 +1699,37 @@ nfs4_lookup_path_2_cb(struct rpc_context *rpc, int status, void *command_data,
+                 return;
+         }
+         rlres = &res->resarray.resarray_val[i].nfs_resop4_u.opreadlink;
+-        
+-        tmp = malloc(strlen(data->path) + 3 + rlres->READLINK4res_u.resok4.link.utf8string_len);
+-        if (tmp == NULL) {
+-                nfs_set_error(nfs, "Out of memory duplicating path.");
+-                data->cb(-ENOMEM, nfs, nfs_get_error(nfs),
+-                         data->private_data);
+-                free_nfs4_cb_data(data);
+-                free(path);
+-                return;
+-        }
++        link_val = rlres->READLINK4res_u.resok4.link.utf8string_val;
++        link_len = rlres->READLINK4res_u.resok4.link.utf8string_len;
+ 
+-        sprintf(tmp, "%s/%.*s/%s",
+-                path, (int)rlres->READLINK4res_u.resok4.link.utf8string_len,
+-                rlres->READLINK4res_u.resok4.link.utf8string_val, end);
++        if (link_len > 0 && link_val[0] == '/') {
++                /*
++                 * An absolute target is a path on the server, not one
++                 * relative to the link's directory.
++                 */
++                int ret = nfs_absolute_link_path(nfs, link_val, link_len,
++                                                 end, &tmp);
++                if (ret < 0) {
++                        data->cb(ret, nfs, nfs_get_error(nfs),
++                                 data->private_data);
++                        free_nfs4_cb_data(data);
++                        free(path);
++                        return;
++                }
++        } else {
++                tmp = malloc(strlen(data->path) + 3 + link_len);
++                if (tmp == NULL) {
++                        nfs_set_error(nfs, "Out of memory duplicating path.");
++                        data->cb(-ENOMEM, nfs, nfs_get_error(nfs),
++                                 data->private_data);
++                        free_nfs4_cb_data(data);
++                        free(path);
++                        return;
++                }
++
++                sprintf(tmp, "%s/%.*s/%s", path, (int)link_len, link_val,
++                        end);
++        }
+         free(path);
+         free(data->path);
+         data->path = tmp;

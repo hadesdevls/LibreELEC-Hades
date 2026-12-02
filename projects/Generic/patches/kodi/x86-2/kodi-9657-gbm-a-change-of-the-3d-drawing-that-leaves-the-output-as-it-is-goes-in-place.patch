@@ -1,0 +1,396 @@
+From e68da7145500892026fb03d3a97a481e706c44ad Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:09:11 +0000
+Subject: [PATCH] [GBM] A change of the 3D drawing that leaves the output as it
+ is goes in place
+
+Kodi sets the resolution again, forced, whenever the way the eyes are drawn
+changes (CGraphicContext::Flip()), so that the window system can give the
+display the 3D output of the new way: a mode of a 3D layout, the HDMI vendor
+InfoFrame of a half layout, a 2D mode of the display's own size or one twice
+as wide, and the way back from them. Where the output has none of that to do
+(the eyes go out split in the mode on the screen, as on a display with no 3D
+mode, which shows the two halves as they come), the same mode was set again
+all the same: CWinSystemGbm::SetFullScreen() told every subsystem that the
+display was lost (the audio engine closed its HDMI output and listed its
+outputs again, the player paused its clock) and committed the mode again, at
+the start and at the end of every 3D video that goes out as two halves. At the
+start of one (issue #33, RTX 5090 with an AVR), that second change came while
+the audio engine still listed its outputs after the first one, and a picture
+was skipped, 287 ms late.
+
+The window system now says whether such a change leaves the output as it is
+(CWinSystemBase::SetStereoModeInPlace(), false by default): in GBM, where the
+resolution names the mode that is committed on the output with no modeset
+pending, the window keeps its size, neither mode has a 3D layout nor was the
+output last seen in one, the driver has no vendor InfoFrame from Kodi and the
+new way of drawing takes none (the same rule as PrepareStereoInfoFrame(), now
+InfoFrameLayoutFor()), no change of mode is held or told already, and native
+Dolby Vision output has nothing of its own waiting for the next change of
+mode (STEREO::InPlace()). Then SetVideoResolutionInternal() sets Kodi's own
+state for the new way of drawing as for any change, with no loss of the
+display and no commit; what is refused is tried again as after a change of
+mode (CheckStereoOutput()), and the conversion of the pictures and the
+renderer begin again as they did. Anything else, and anything not known,
+sets the resolution as before: frame packing, the half modes of i915/xe and
+amdgpu, the InfoFrame of nvidia-drm, the way back from them, interlaced in
+another mode, each eye whole in a mode twice as wide. No mode or refresh rate
+is chosen differently.
+---
+ xbmc/windowing/GraphicContext.cpp             | 21 +++-
+ xbmc/windowing/GraphicContext.h               |  5 +-
+ xbmc/windowing/WinSystem.h                    | 10 ++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 95 +++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbm.h             | 10 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 27 ++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  3 +
+ xbmc/windowing/gbm/drm/DRMStereo.h            | 43 +++++++++
+ 8 files changed, 192 insertions(+), 22 deletions(-)
+
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index 2fcea06..ea6692b 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -461,7 +461,9 @@ void CGraphicContext::SetVideoResolution(RESOLUTION res, bool forceUpdate, CEven
+   }
+ }
+ 
+-void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res, bool forceUpdate)
++void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res,
++                                                 bool forceUpdate,
++                                                 bool stereoChange)
+ {
+   RESOLUTION lastRes = m_Resolution;
+ 
+@@ -510,7 +512,14 @@ void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res, bool forceUpdat
+   GetStereoOutputInfo(res, info_org);
+ 
+   bool switched = false;
+-  if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_fullScreen)
++  // Hades: a change of the way the eyes are drawn that leaves the output as it is (the eyes go out
++  // split in the mode on the screen, and nothing is told to the display): the window system keeps
++  // its mode, and no one is told of a change of the display that does not happen. Kodi's own state
++  // for the new way of drawing (the size of an eye, the GUI) is set below as for any change.
++  if (stereoChange && res == lastRes && m_bFullScreenRoot &&
++      CServiceBroker::GetWinSystem()->SetStereoModeInPlace(info_org))
++    switched = true;
++  else if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_fullScreen)
+   {
+ #if defined (TARGET_DARWIN) || defined (TARGET_WINDOWS)
+     bool blankOtherDisplays = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOSCREEN_BLANKDISPLAYS);
+@@ -1161,7 +1170,13 @@ void CGraphicContext::Flip(bool rendered, bool videoLayer)
+   if(m_stereoMode != m_nextStereoMode)
+   {
+     m_stereoMode = m_nextStereoMode;
+-    SetVideoResolution(GetVideoResolution(), true);
++    // Hades: set again for what the new way of drawing needs of the output; in place where that is
++    // nothing (SetVideoResolutionInternal(), stereoChange). Flip() runs on the thread that sets the
++    // resolution.
++    if (CServiceBroker::GetAppMessenger()->IsProcessThread())
++      SetVideoResolutionInternal(GetVideoResolution(), true, true);
++    else
++      SetVideoResolution(GetVideoResolution(), true);
+     CServiceBroker::GetGUI()->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_RENDERER_RESET);
+   }
+ }
+diff --git a/xbmc/windowing/GraphicContext.h b/xbmc/windowing/GraphicContext.h
+index 30db565..48b4a34 100644
+--- a/xbmc/windowing/GraphicContext.h
++++ b/xbmc/windowing/GraphicContext.h
+@@ -258,7 +258,10 @@ public:
+ protected:
+ 
+   void UpdateCameraPosition(const CPoint &camera, const float &factor);
+-  void SetVideoResolutionInternal(RESOLUTION res, bool forceUpdate);
++  //! \param stereoChange (Hades) set again for a change of the way the eyes are drawn (Flip()):
++  //!        where that leaves the output as it is, the window system keeps its mode
++  //!        (CWinSystemBase::SetStereoModeInPlace())
++  void SetVideoResolutionInternal(RESOLUTION res, bool forceUpdate, bool stereoChange = false);
+   void ApplyVideoResolution(RESOLUTION res);
+   void UpdateInternalStateWithResolution(RESOLUTION res);
+   //! \param output what is on the screen (GetResInfo()) rather than what the list says
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 7a69f11..bb258ff 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -409,6 +409,16 @@ public:
+    */
+   virtual bool SetStereoWholeEyes(bool asked) { return false; }
+ 
++  /*!
++   * \brief Hades: a change of the way the eyes are drawn, for which the resolution is set again
++   *        (CGraphicContext::Flip()), applied where the output stays as it is
++   * \param res what the resolution is set to (its 3D output, where it has one)
++   * \return whether it was applied in place: the output is in what res asks for already, and nothing
++   *         about it needs a change of mode, so the display is not set again and no one is told of
++   *         a change. False: res is set as any other (SetFullScreen())
++   */
++  virtual bool SetStereoModeInPlace(RESOLUTION_INFO& res) { return false; }
++
+   /*!
+    * \brief Hades: whether the display says that it takes stereoscopic 3D
+    *
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index cfabb8e..3a6a683 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -1346,6 +1346,28 @@ bool CWinSystemGbm::StereoWindowFailed(const RESOLUTION_INFO& res,
+   return true;
+ }
+ 
++STEREO::Layout CWinSystemGbm::InfoFrameLayoutFor(const RESOLUTION_INFO& res,
++                                                 RenderStereoMode drawn,
++                                                 bool split,
++                                                 bool plain) const
++{
++  // (Hades: never side by side in a frame twice as wide, each eye whole: a 2D mode, which no half
++  // layout tells, STEREO_OUTPUT::WholeEyesFrame())
++  if (!split || !plain || res.strId.empty() ||
++      (drawn == RenderStereoMode::SPLIT_VERTICAL &&
++       KODI::GUILIB::STEREO_OUTPUT::WholeEyesFrame(res.iScreenWidth, res.iScreenHeight)))
++    return STEREO::Layout::NONE;
++
++  std::vector<STEREO::Offer> offers;
++  STEREO::Allowed allowed;
++  const char* reason = nullptr;
++  if (!GetStereoOffers(offers, allowed, reason, true))
++    return STEREO::Layout::NONE;
++  const int base = std::atoi(res.strId.c_str());
++  const STEREO::Choice choice = STEREO::Choose(offers, base, ArrangementToChoose(drawn), allowed);
++  return choice.infoFrame && choice.mode == base ? choice.layout : STEREO::Layout::NONE;
++}
++
+ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+ {
+   m_stereoInfoFrameQueued = false;
+@@ -1404,24 +1426,7 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+                          "Kodi's own 3D one, is taken away with the mode of a 3D layout: the "
+                          "driver tells the display of that layout itself");
+   }
+-  STEREO::Layout wanted = STEREO::Layout::NONE;
+-  // (Hades: never side by side in a frame twice as wide, each eye whole: a 2D mode, which no half
+-  // layout tells, STEREO_OUTPUT::WholeEyesFrame())
+-  if (split && plain && !res.strId.empty() &&
+-      !(drawn == RenderStereoMode::SPLIT_VERTICAL &&
+-        KODI::GUILIB::STEREO_OUTPUT::WholeEyesFrame(res.iScreenWidth, res.iScreenHeight)))
+-  {
+-    std::vector<STEREO::Offer> offers;
+-    STEREO::Allowed allowed;
+-    const char* reason = nullptr;
+-    if (GetStereoOffers(offers, allowed, reason, true))
+-    {
+-      const int base = std::atoi(res.strId.c_str());
+-      const STEREO::Choice choice = STEREO::Choose(offers, base, ArrangementToChoose(drawn), allowed);
+-      if (choice.infoFrame && choice.mode == base)
+-        wanted = choice.layout;
+-    }
+-  }
++  const STEREO::Layout wanted = InfoFrameLayoutFor(res, drawn, split, plain);
+ 
+   // What is done about it with this commit (STEREO::NextInfoFrameStep(), which has the rules).
+   // The driver sends a vendor InfoFrame of its own, which one from here would be sent in place
+@@ -1694,6 +1699,60 @@ void CWinSystemGbm::CheckStereoOutput()
+   TellStereoOutput(status);
+ }
+ 
++bool CWinSystemGbm::SetStereoModeInPlace(RESOLUTION_INFO& res)
++{
++  // Hades: what SetFullScreen() would do about the output for res, asked of what Kodi knows of it:
++  // where any of it has something to do (another mode or window, a 3D layout, the HDMI vendor
++  // InfoFrame, a change of mode that waits), the resolution is set as any other (STEREO::InPlace())
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  const drmModeModeInfo* selected = m_DRM ? m_DRM->GetSelectedMode() : nullptr;
++  const int index = res.strId.empty() ? -1 : std::atoi(res.strId.c_str());
++  const drmModeModeInfo* mode = connector && index >= 0 && index < connector->GetModesCount()
++                                    ? connector->GetModeForIndex(index)
++                                    : nullptr;
++  auto& gfx = GetGfxContext();
++  const RenderStereoMode drawn = gfx.GetStereoMode();
++  const bool split = IsSplitStereoMode(drawn) && gfx.GetNextStereoMode() == drawn;
++
++  STEREO::InPlaceFacts facts;
++  facts.atomic = drm && drm->IsActive();
++  facts.sameWindow = res.iWidth == m_nWidth && res.iHeight == m_nHeight;
++  facts.modeOfRes = mode != nullptr;
++  facts.sameMode =
++      mode && selected && CCommittedMode<drmModeModeInfo>::SameTiming(*mode, *selected);
++  facts.selectedCommitted = drm && drm->IsSelectedModeCommitted();
++  facts.layoutMode = (selected && STEREO::LayoutOf(selected->flags) != STEREO::Layout::NONE) ||
++                     (mode && STEREO::LayoutOf(mode->flags) != STEREO::Layout::NONE);
++  facts.layoutShown = m_stereoLayout != STEREO::Layout::NONE;
++  facts.infoFrameHeld =
++      m_stereoInfoFrame.IsValid() || m_stereoInfoFramePending.IsValid() || m_stereoInfoFrameQueued;
++  facts.infoFrameWanted =
++      InfoFrameLayoutFor(res, drawn, split, !facts.layoutMode) != STEREO::Layout::NONE;
++  facts.lostSent = m_displayLostSent;
++#ifdef HAVE_DVBRIDGE
++  facts.held = m_modeHold.Holding() != CModeChangeHold::Kind::NONE || m_modeHeldFrom ||
++               m_modeAnnounce.Pending() != CHeldModeAnnouncement::Step::NONE;
++#endif
++  facts.outputBusy = NativeDVOutputInUse();
++  if (!STEREO::InPlace(facts))
++    return false;
++
++  // What the output is in, as after a change of mode (what was refused may be tried again once the
++  // eyes are drawn another way)
++  CheckStereoOutput();
++  CLog::Log(LOGINFO,
++            "3D output: the eyes are drawn {} now, in {} as before: nothing of the output changes, "
++            "so the mode is not set again and the display is not lost for it",
++            drawn == RenderStereoMode::SPLIT_HORIZONTAL ? "one above the other"
++            : drawn == RenderStereoMode::SPLIT_VERTICAL ? "side by side"
++            : drawn == RenderStereoMode::INTERLACED     ? "one above the other, to be interlaced"
++            : drawn == RenderStereoMode::OFF            ? "as one picture (2D)"
++                                                        : "another way",
++            res.strMode);
++  return true;
++}
++
+ #ifdef HAVE_DVBRIDGE
+ namespace
+ {
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index c88ecea..afa7495 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -422,6 +422,8 @@ public:
+   RenderStereoMode GetStereoOutputArrangement(RenderStereoMode wanted, bool automatic) override;
+   bool OffersStereoWholeEyes() const override { return true; }
+   bool SetStereoWholeEyes(bool asked) override;
++  //! Hades: where the facts of STEREO::InPlace() say so
++  bool SetStereoModeInPlace(RESOLUTION_INFO& res) override;
+   /*!
+    * \brief Hades: whether the display is told SDR while an SDR picture goes out in BT.2020
+    *        (KODI::UTILS::SDRWIDE)
+@@ -1290,6 +1292,14 @@ private:
+    * is set for which the driver sends a vendor InfoFrame of its own, or Kodi ends.
+    */
+   void PrepareStereoInfoFrame(const RESOLUTION_INFO& res);
++  //! Hades: the half layout whose HDMI vendor InfoFrame res takes (the display told of it in that
++  //! 2D mode), with the eyes drawn as drawn; NONE where it takes none
++  //! \param split the eyes are drawn split, and no other way of drawing waits for the next frame
++  //! \param plain the mode that is set has no 3D layout
++  STEREO::Layout InfoFrameLayoutFor(const RESOLUTION_INFO& res,
++                                    RenderStereoMode drawn,
++                                    bool split,
++                                    bool plain) const;
+   //! After that commit: whether the driver took it
+   void CheckStereoInfoFrame();
+   //! When Kodi ends: what the driver has from here is taken away, by a commit of its own
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index c36bfad..e8f3a7c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -9122,6 +9122,24 @@ int OutputToldFor(const RESOLUTION_INFO& res)
+ }
+ } // namespace
+ 
++bool CWinSystemGbmGLESContext::SetStereoModeInPlace(RESOLUTION_INFO& res)
++{
++  // Hades: not while native Dolby Vision has the output, nor while something waits for the next
++  // change of mode (SetFullScreen(): the restoration after a video, a move into another mode, the
++  // output set up with the Dolby Vision signal, the menus in Dolby Vision, a change of mode that
++  // VideoPlayer told of), nor while the output is off after flips that stalled
++  if (m_outputHandover.HoldsOutput() || m_dvEndDeferred || m_dvMovePending || m_dvHandOver ||
++      m_dvStartWaits || m_dvMenus || g_modeChangeOutput != 0 || m_flipOutputOff ||
++      !CWinSystemGbm::SetStereoModeInPlace(res))
++    return false;
++  // As after a change of mode: the conversion of the pictures begins again (the eyes drawn another
++  // way cost the GPU another time: its step-down measures again), and the renderer is set up for
++  // the window
++  EndDVConversion();
++  CRenderSystemGLES::ResetRenderSystem(res.iWidth, res.iHeight);
++  return true;
++}
++
+ LinkContent CWinSystemGbmGLESContext::LinkContentOfMode(const RESOLUTION_INFO& res)
+ {
+   // The video that opens, by what its stream says before its decoder is open: its HDR goes out
+@@ -13194,6 +13212,15 @@ bool CWinSystemGbmGLESContext::OutputMoveBlocked() const
+   return CWinSystemGbm::OutputMoveBlocked() || m_guiCompositing || m_flipOutputOff;
+ }
+ 
++bool CWinSystemGbmGLESContext::SetStereoModeInPlace(RESOLUTION_INFO& res)
++{
++  // (Hades: as with native Dolby Vision, above)
++  if (m_flipOutputOff || !CWinSystemGbm::SetStereoModeInPlace(res))
++    return false;
++  CRenderSystemGLES::ResetRenderSystem(res.iWidth, res.iHeight);
++  return true;
++}
++
+ bool CWinSystemGbmGLESContext::DestroyWindowSystem()
+ {
+   ReleaseGuiComposite();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 0e0e482..268b9bf 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -122,6 +122,9 @@ public:
+   CRenderSystemBase* GetRenderSystem() override { return this; }
+   bool InitWindowSystem() override;
+   bool SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool blankOtherDisplays) override;
++  //! Hades: ... and not where native Dolby Vision output has a change of its own that goes with the
++  //! next change of mode (SetFullScreen())
++  bool SetStereoModeInPlace(RESOLUTION_INFO& res) override;
+   void PresentRender(bool rendered, bool videoLayer) override;
+   //! Hades: the frame is drawn into the buffer that is free for it, where the frames go into
+   //! buffers of Kodi's own (BindOwnBack())
+diff --git a/xbmc/windowing/gbm/drm/DRMStereo.h b/xbmc/windowing/gbm/drm/DRMStereo.h
+index ded8de6..fb0a2b3 100644
+--- a/xbmc/windowing/gbm/drm/DRMStereo.h
++++ b/xbmc/windowing/gbm/drm/DRMStereo.h
+@@ -1277,6 +1277,49 @@ constexpr Arrangement ArrangementToChoose(bool topAndBottom, bool forFramePackin
+   return Arrangement::SIDE_BY_SIDE;
+ }
+ 
++/*!
++ * \brief Hades: what decides whether a change of the way the eyes are drawn leaves the output as it
++ *        is (CWinSystemGbm::SetStereoModeInPlace())
++ *
++ * Kodi sets the resolution again, forced, whenever the way the eyes are drawn changes
++ * (CGraphicContext::Flip()), so that the window system can give the display the 3D output of the
++ * new way: a mode of a 3D layout (frame packing, the half layouts of i915/xe and amdgpu), the HDMI
++ * vendor InfoFrame of a half layout in a 2D mode (nvidia-drm), a 2D mode of the display's own size
++ * (interlaced) or one twice as wide (side by side, each eye whole), and the way back from them.
++ * Where the output has none of that to do (the eyes go out split in the mode on the screen, as on
++ * a display with no 3D mode for them, which shows the two halves as they come), the same mode was
++ * set again all the same: every subsystem was told that the display was lost (the audio engine
++ * closed its HDMI output and listed its outputs again, the player paused its clock) and the mode
++ * was committed again, at the start and at the end of every 3D video that goes out as two halves.
++ * At the start of one (issue #33), that second change of mode came while the audio engine still
++ * listed its outputs after the first one, and a picture was skipped, 287 ms late.
++ *
++ * In place only where every fact says that the change of mode would leave the output as it is;
++ * anything else, and anything not known, sets the resolution as before.
++ */
++struct InPlaceFacts
++{
++  bool atomic{false}; //!< atomic modesetting, which knows the mode on the output, and it is on
++  bool sameWindow{false}; //!< res has the size of the window
++  bool modeOfRes{false}; //!< res names a mode of the connector
++  bool sameMode{false}; //!< ... with the timing of the selected mode
++  bool selectedCommitted{false}; //!< the selected mode is on the output, no modeset pending
++  bool layoutMode{false}; //!< the selected mode, or that of res, has a 3D layout
++  bool layoutShown{false}; //!< the output was last seen in a mode of a 3D layout
++  bool infoFrameHeld{false}; //!< the driver has a vendor InfoFrame from Kodi, or one is pending
++  bool infoFrameWanted{false}; //!< res, drawn the new way, takes the InfoFrame of a half layout
++  bool lostSent{false}; //!< a change of mode has told of itself already
++  bool held{false}; //!< a change of mode is held, or its announcement waits
++  bool outputBusy{false}; //!< native Dolby Vision output has the output
++};
++
++constexpr bool InPlace(const InPlaceFacts& f)
++{
++  return f.atomic && f.sameWindow && f.modeOfRes && f.sameMode && f.selectedCommitted &&
++         !f.layoutMode && !f.layoutShown && !f.infoFrameHeld && !f.infoFrameWanted && !f.lostSent &&
++         !f.held && !f.outputBusy;
++}
++
+ } // namespace STEREO
+ } // namespace GBM
+ } // namespace WINDOWING
+-- 
+2.53.0
+

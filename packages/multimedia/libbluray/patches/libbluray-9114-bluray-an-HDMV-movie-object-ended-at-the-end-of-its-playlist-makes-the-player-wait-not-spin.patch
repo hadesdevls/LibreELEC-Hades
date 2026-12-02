@@ -1,0 +1,68 @@
+From 5f14449e550adfa3628142912ce051ab8bebebc9 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:39:07 +0000
+Subject: [PATCH] bluray: an HDMV movie object ended at the end of its playlist
+ makes the player wait, not spin
+
+A movie object may end without a jump after its last PlayPL (PlayPL(11),
+PlayPL(12) and nothing more). At the end of that playlist the reading
+resumed the movie object, which had nothing left to run, and every later
+bd_read_ext() read nothing, queued another BD_EVENT_END_OF_TITLE and
+resumed the object again ("object not playing playlist !"), at once. A
+player that waits only on BD_EVENT_IDLE read in a loop: one core busy
+until the user stopped, and with debug logging millions of lines in
+seconds.
+
+Once the end was told and the resumed movie object did not go on, a read
+of the HDMV title returns BD_EVENT_IDLE, as BD-J does when its playlist
+is kept at its end. A seek, a key that runs a command, or a new title or
+playlist reads again. A movie object that goes on at the end of a
+playlist (the next PlayPL, a jump) is unchanged: it is resumed and runs
+as before.
+---
+ src/libbluray/bluray.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index fe8ee19..971cebf 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -155,7 +155,7 @@ struct bluray {
+      * BD-J: delayed sending of BDJ_EVENT_END_OF_PLAYLIST
+      *       1 - message pending. 3 - message sent.
+      */
+-    uint8_t         end_of_playlist; /* 1 - reached. 3 - processed . */
++    uint8_t         end_of_playlist; /* 1 - reached. 3 - processed . 4 - HDMV: the movie object did not go on */
+     uint8_t         app_scr;         /* 1 if application provides presentation timetamps */
+ 
+     /* BD-J presentation timing (bd_bdj_set_presentation_timing()).
+@@ -4793,6 +4793,16 @@ static int _read_ext(BLURAY *bd, unsigned char *buf, int len, BD_EVENT *event)
+         return 0;
+     }
+ 
++    if (bd->title_type == title_hdmv && !bd->st0.clip && (bd->end_of_playlist & 4)) {
++        /* the playlist was read to its end, which was told (BD_EVENT_END_OF_TITLE), and the movie
++         * object, resumed then, ended without playing or jumping anywhere: there is nothing to read
++         * until the user acts (a menu key, a title, a seek). The player waits, as when no playlist
++         * plays, instead of getting an END_OF_TITLE at once for every read, each resuming a movie
++         * object that has nothing left to run */
++        _queue_event(bd, BD_EVENT_IDLE, 0);
++        return 0;
++    }
++
+     if (bd->title_type == title_bdj) {
+         if (bd->end_of_playlist == 1) {
+             _bdj_event(bd, BDJ_EVENT_END_OF_PLAYLIST, bd_psr_read(bd->regs, PSR_PLAYLIST));
+@@ -4832,6 +4842,9 @@ static int _read_ext(BLURAY *bd, unsigned char *buf, int len, BD_EVENT *event)
+             hdmv_vm_resume(bd->hdmv_vm);
+             bd->hdmv_suspended = !hdmv_vm_running(bd->hdmv_vm);
+             BD_DEBUG(DBG_BLURAY, "bd_read_ext(): reached end of playlist. hdmv_suspended=%d\n", bd->hdmv_suspended);
++            if (bd->hdmv_suspended && (bd->end_of_playlist & 1)) {
++                bd->end_of_playlist |= 4;
++            }
+         }
+     }
+ 
+-- 
+2.53.0
+

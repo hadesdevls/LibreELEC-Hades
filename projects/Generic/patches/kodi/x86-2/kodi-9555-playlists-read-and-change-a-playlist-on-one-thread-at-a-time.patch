@@ -1,0 +1,757 @@
+From bbf718e8984c75331752f42455f1e5661485cede Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:02:14 +0000
+Subject: [PATCH] [playlists] Read and change a playlist on one thread at a
+ time
+
+The two playlists of the playlist player are used by more than one thread:
+the main thread plays them and shows them, the thread of a Python add-on
+changes and reads them (xbmc.PlayList) and asks for their GUI info
+(xbmc.getInfoLabel), and jobs list them (playlistvideo://,
+playlistmusic://) or update the art of their songs. Nothing kept those
+threads apart.
+
+- CPlayList takes its own lock in every method, also to copy it, and one
+  of several items is added or inserted in one step. A copy or an insert
+  from another playlist takes the items of that one first, so that two
+  locks are never held together.
+- Get() reads one item by its position and GetItems() all of them, each
+  in one step: the GUI info, xbmc.PlayList, the playlist directory and
+  the art job use them instead of reading the size and then an item.
+- A change by an add-on waits for the main thread to let add-ons in, as
+  the main thread reads a playlist in more than one step while it plays
+  it. The playlist file of xbmc.PlayList.load() is read before that.
+- Expand() reads the playlist an item points to without the lock, and
+  replaces the item only if it is still at that position.
+  CPlayListPlayer::Play() checks that there is an item after it.
+- The current playlist and item of the playlist player are atomic, as
+  other threads read them.
+
+The order of the items, their numbers and the playable count are the same
+as before for the same changes. The fields of an item are not guarded by
+the lock of the playlist.
+---
+ xbmc/PlayListPlayer.cpp               |  30 ++---
+ xbmc/PlayListPlayer.h                 |   6 +-
+ xbmc/filesystem/PlaylistDirectory.cpp |   8 +-
+ xbmc/guilib/guiinfo/MusicGUIInfo.cpp  |   6 +-
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp  |   6 +-
+ xbmc/interfaces/legacy/PlayList.cpp   |  36 ++++--
+ xbmc/music/MusicUtils.cpp             |   4 +-
+ xbmc/playlists/PlayList.cpp           | 156 +++++++++++++++++++++-----
+ xbmc/playlists/PlayList.h             |  43 ++++++-
+ 9 files changed, 230 insertions(+), 65 deletions(-)
+
+diff --git a/xbmc/PlayListPlayer.cpp b/xbmc/PlayListPlayer.cpp
+index a60122d..796f72c 100644
+--- a/xbmc/PlayListPlayer.cpp
++++ b/xbmc/PlayListPlayer.cpp
+@@ -106,8 +106,8 @@ bool CPlayListPlayer::OnMessage(CGUIMessage &message)
+     {
+       if (m_iCurrentPlayList != Id::TYPE_NONE && m_bPlaybackStarted)
+       {
+-        CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0, static_cast<int>(m_iCurrentPlayList),
+-                        m_iCurrentSong);
++        CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0,
++                        static_cast<int>(m_iCurrentPlayList.load()), m_iCurrentSong);
+         CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+         Reset();
+         m_iCurrentPlayList = Id::TYPE_NONE;
+@@ -176,8 +176,8 @@ int CPlayListPlayer::GetNextItemIdx()
+     {
+       CLog::Log(LOGERROR, "Playlist Player: RepeatOne stuck on unplayable item: {}, path [{}]",
+                 m_iCurrentSong, playlist[m_iCurrentSong]->GetPath());
+-      CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0, static_cast<int>(m_iCurrentPlayList),
+-                      m_iCurrentSong);
++      CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0,
++                      static_cast<int>(m_iCurrentPlayList.load()), m_iCurrentSong);
+       CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+       Reset();
+       m_iCurrentPlayList = Id::TYPE_NONE;
+@@ -208,8 +208,8 @@ bool CPlayListPlayer::PlayNext(int offset, bool bAutoPlay)
+           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(559),
+           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(34201));
+ 
+-    CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0, static_cast<int>(m_iCurrentPlayList),
+-                    m_iCurrentSong);
++    CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0,
++                    static_cast<int>(m_iCurrentPlayList.load()), m_iCurrentSong);
+     CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+     Reset();
+     m_iCurrentPlayList = Id::TYPE_NONE;
+@@ -353,7 +353,11 @@ bool CPlayListPlayer::Play(int iSong,
+   }
+ 
+   m_iCurrentSong = iSong;
+-  CFileItemPtr item = playlist[m_iCurrentSong];
++  // Expand() reads a file, which can open a dialog (a password), and an add-on can change the
++  // playlist meanwhile
++  CFileItemPtr item = playlist.Get(m_iCurrentSong);
++  if (!item)
++    return false;
+   if (IsVideoDb(*item) && !item->HasVideoInfoTag())
+     *(item->GetVideoInfoTag()) = XFILE::CVideoDatabaseFile::GetVideoTag(CURL(item->GetDynPath()));
+ 
+@@ -365,8 +369,8 @@ bool CPlayListPlayer::Play(int iSong,
+   bool ret = g_application.PlayFile(*item, player, bAutoPlay);
+   if (!ret)
+   {
+-    CLog::Log(LOGERROR, "Playlist Player: skipping unplayable item: {}, path [{}]", m_iCurrentSong,
+-              CURL::GetRedacted(item->GetDynPath()));
++    CLog::Log(LOGERROR, "Playlist Player: skipping unplayable item: {}, path [{}]",
++              m_iCurrentSong.load(), CURL::GetRedacted(item->GetDynPath()));
+     playlist.SetUnPlayable(m_iCurrentSong);
+ 
+     // abort on 100 failed CONSECUTIVE songs
+@@ -389,8 +393,8 @@ bool CPlayListPlayer::Play(int iSong,
+       // open error dialog
+       HELPERS::ShowOKDialogText(CVariant{16026}, CVariant{16027});
+ 
+-      CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0, static_cast<int>(m_iCurrentPlayList),
+-                      m_iCurrentSong);
++      CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0,
++                      static_cast<int>(m_iCurrentPlayList.load()), m_iCurrentSong);
+       CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+       Reset();
+       GetPlaylist(m_iCurrentPlayList).Clear();
+@@ -409,8 +413,8 @@ bool CPlayListPlayer::Play(int iSong,
+     else
+     {
+       CLog::Log(LOGDEBUG,"Playlist Player: no more playable items... aborting playback");
+-      CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0, static_cast<int>(m_iCurrentPlayList),
+-                      m_iCurrentSong);
++      CGUIMessage msg(GUI_MSG_PLAYLISTPLAYER_STOPPED, 0, 0,
++                      static_cast<int>(m_iCurrentPlayList.load()), m_iCurrentSong);
+       CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
+       Reset();
+       m_iCurrentPlayList = Id::TYPE_NONE;
+diff --git a/xbmc/PlayListPlayer.h b/xbmc/PlayListPlayer.h
+index 3088f3c..7e8ada6 100644
+--- a/xbmc/PlayListPlayer.h
++++ b/xbmc/PlayListPlayer.h
+@@ -12,6 +12,7 @@
+ #include "messaging/IMessageTarget.h"
+ #include "playlists/PlayListTypes.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <map>
+ #include <memory>
+@@ -192,8 +193,9 @@ protected:
+   bool m_bPlaybackStarted;
+   int m_iFailedSongs;
+   std::chrono::time_point<std::chrono::steady_clock> m_failedSongsStart;
+-  int m_iCurrentSong;
+-  Id m_iCurrentPlayList{Id::TYPE_NONE};
++  // changed on the main thread, read on others too (xbmc.PlayList, GUI info of an add-on)
++  std::atomic<int> m_iCurrentSong{-1};
++  std::atomic<Id> m_iCurrentPlayList{Id::TYPE_NONE};
+   CPlayList* m_PlaylistMusic;
+   CPlayList* m_PlaylistVideo;
+   CPlayList* m_PlaylistEmpty;
+diff --git a/xbmc/filesystem/PlaylistDirectory.cpp b/xbmc/filesystem/PlaylistDirectory.cpp
+index 9887ad3..f0e359f 100644
+--- a/xbmc/filesystem/PlaylistDirectory.cpp
++++ b/xbmc/filesystem/PlaylistDirectory.cpp
+@@ -34,11 +34,13 @@ bool CPlaylistDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+     return false;
+ 
+   const PLAYLIST::CPlayList& playlist = CServiceBroker::GetPlaylistPlayer().GetPlaylist(playlistId);
+-  items.Reserve(playlist.size());
++  // the items as they are at one moment: the playlist can change on another thread meanwhile
++  const std::vector<CFileItemPtr> entries = playlist.GetItems();
++  items.Reserve(entries.size());
+ 
+-  for (int i = 0; i < playlist.size(); ++i)
++  for (int i = 0; i < static_cast<int>(entries.size()); ++i)
+   {
+-    CFileItemPtr item = playlist[i];
++    const CFileItemPtr& item = entries[i];
+     item->SetProperty("playlistposition", i);
+     item->SetProperty("playlisttype", static_cast<int>(playlistId));
+     //item->SetProgramCount(i); // the programCount is set as items are added!
+diff --git a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
+index d9de40e..07e8ec6 100644
+--- a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
+@@ -591,11 +591,11 @@ bool CMusicGUIInfo::GetPlaylistInfo(std::string& value, const CGUIInfo& info) co
+     index = CServiceBroker::GetPlaylistPlayer().GetNextItemIdx(index);
+   }
+ 
+-  if (index < 0 || index >= playlist.size())
++  // in one step: another thread can change the playlist after its size is read
++  const CFileItemPtr playlistItem = playlist.Get(index);
++  if (!playlistItem)
+     return false;
+ 
+-  const CFileItemPtr playlistItem = playlist[index];
+-
+   // The playlist position is known without inspecting the item at all.
+   if (info.GetInfo() == MUSICPLAYER_PLAYLISTPOS)
+   {
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index 0e69276..da57405 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -813,10 +813,10 @@ bool CVideoGUIInfo::GetPlaylistInfo(std::string& value, const CGUIInfo& info) co
+     index = CServiceBroker::GetPlaylistPlayer().GetNextItemIdx(index);
+   }
+ 
+-  if (index < 0 || index >= playlist.size())
++  // in one step: another thread can change the playlist after its size is read
++  const CFileItemPtr playlistItem = playlist.Get(index);
++  if (!playlistItem)
+     return false;
+-
+-  const CFileItemPtr playlistItem = playlist[index];
+   // try to set a thumbnail
+   if (!playlistItem->HasArt("thumb"))
+   {
+diff --git a/xbmc/interfaces/legacy/PlayList.cpp b/xbmc/interfaces/legacy/PlayList.cpp
+index 3d28645..0d5c958 100644
+--- a/xbmc/interfaces/legacy/PlayList.cpp
++++ b/xbmc/interfaces/legacy/PlayList.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "PlayList.h"
+ 
++#include "AddonUtils.h"
+ #include "FileItemList.h"
+ #include "PlayListPlayer.h"
+ #include "ServiceBroker.h"
+@@ -15,6 +16,9 @@
+ #include "playlists/PlayListFileItemClassify.h"
+ #include "utils/URIUtils.h"
+ 
++#include <limits>
++#include <vector>
++
+ using namespace KODI;
+ 
+ namespace XBMCAddon
+@@ -39,6 +43,9 @@ namespace XBMCAddon
+ 
+     void PlayList::add(const String& url, XBMCAddon::xbmcgui::ListItem* listitem, int index)
+     {
++      // a change waits for the main thread to let add-ons in, as it reads the playlist in more
++      // than one step (an index, then the item) while it plays it
++      XBMCAddonUtils::GuiLock lock(languageHook, false);
+       CFileItemList items;
+ 
+       if (listitem != NULL)
+@@ -79,6 +86,9 @@ namespace XBMCAddon
+             //hmmm unable to load playlist?
+             return false;
+ 
++          // the file is read before, as it can wait for the network
++          XBMCAddonUtils::GuiLock lock(languageHook, false);
++
+           // clear current playlist
+           CServiceBroker::GetPlaylistPlayer().ClearPlaylist(PLAYLIST::Id{this->iPlayList});
+ 
+@@ -102,11 +112,13 @@ namespace XBMCAddon
+ 
+     void PlayList::remove(const char* filename)
+     {
++      XBMCAddonUtils::GuiLock lock(languageHook, false);
+       pPlayList->Remove(filename);
+     }
+ 
+     void PlayList::clear()
+     {
++      XBMCAddonUtils::GuiLock lock(languageHook, false);
+       pPlayList->Clear();
+     }
+ 
+@@ -117,11 +129,13 @@ namespace XBMCAddon
+ 
+     void PlayList::shuffle()
+     {
++      XBMCAddonUtils::GuiLock lock(languageHook, false);
+       pPlayList->Shuffle();
+     }
+ 
+     void PlayList::unshuffle()
+     {
++      XBMCAddonUtils::GuiLock lock(languageHook, false);
+       pPlayList->UnShuffle();
+     }
+ 
+@@ -132,16 +146,24 @@ namespace XBMCAddon
+ 
+     XBMCAddon::xbmcgui::ListItem* PlayList::operator [](long i)
+     {
+-      int iPlayListSize = size();
+-
+-      long pos = i;
+-      if (pos < 0) pos += iPlayListSize;
++      // in one step: the main thread can change the playlist after its size is read
++      CFileItemPtr ptr;
++      if (i >= 0)
++      {
++        if (i <= std::numeric_limits<int>::max())
++          ptr = pPlayList->Get(static_cast<int>(i));
++      }
++      else
++      {
++        const std::vector<CFileItemPtr> items = pPlayList->GetItems();
++        const long pos = i + static_cast<long>(items.size());
++        if (pos >= 0)
++          ptr = items[pos];
++      }
+ 
+-      if (pos < 0 || pos >= iPlayListSize)
++      if (!ptr)
+         throw PlayListException("array out of bound");
+ 
+-      CFileItemPtr ptr((*pPlayList)[pos]);
+-
+       return new XBMCAddon::xbmcgui::ListItem(ptr);
+     }
+   }
+diff --git a/xbmc/music/MusicUtils.cpp b/xbmc/music/MusicUtils.cpp
+index 2a833fb..23b7e71 100644
+--- a/xbmc/music/MusicUtils.cpp
++++ b/xbmc/music/MusicUtils.cpp
+@@ -146,9 +146,9 @@ public:
+     const PLAYLIST::CPlayList& playlist =
+         CServiceBroker::GetPlaylistPlayer().GetPlaylist(PLAYLIST::Id::TYPE_MUSIC);
+ 
+-    for (int i = 0; i < playlist.size(); ++i)
++    // this job runs on its own thread: the items as they are at one moment
++    for (const CFileItemPtr& songitem : playlist.GetItems())
+     {
+-      CFileItemPtr songitem = playlist[i];
+       if (HasSongExtraArtChanged(songitem, type, itemID, db))
+       {
+         songitem->ClearArt(); // Art gets reloaded when the current playlist is shown
+diff --git a/xbmc/playlists/PlayList.cpp b/xbmc/playlists/PlayList.cpp
+index 21b08de..de43356 100644
+--- a/xbmc/playlists/PlayList.cpp
++++ b/xbmc/playlists/PlayList.cpp
+@@ -16,6 +16,7 @@
+ #include "interfaces/AnnouncementManager.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "music/tags/MusicInfoTag.h"
++#include "threads/CriticalSection.h"
+ #include "utils/Random.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+@@ -25,6 +26,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <iostream>
++#include <mutex>
+ #include <sstream>
+ #include <string>
+ #include <utility>
+@@ -43,6 +45,37 @@ CPlayList::CPlayList(Id id /* = PLAYLIST::TYPE_NONE */) : m_id(id)
+   m_bWasPlayed = false;
+ }
+ 
++CPlayList::CPlayList(const CPlayList& playlist)
++{
++  std::unique_lock lock(playlist.m_lock);
++  m_id = playlist.m_id;
++  m_strPlayListName = playlist.m_strPlayListName;
++  m_strBasePath = playlist.m_strBasePath;
++  m_iPlayableItems = playlist.m_iPlayableItems;
++  m_bShuffled = playlist.m_bShuffled;
++  m_bWasPlayed = playlist.m_bWasPlayed;
++  m_vecItems = playlist.m_vecItems;
++}
++
++CPlayList& CPlayList::operator=(const CPlayList& playlist)
++{
++  if (this == &playlist)
++    return *this;
++
++  // one lock at a time: two playlists copied into each other on two threads can't wait for each
++  // other
++  const CPlayList copy(playlist);
++  std::unique_lock lock(m_lock);
++  m_id = copy.m_id;
++  m_strPlayListName = copy.m_strPlayListName;
++  m_strBasePath = copy.m_strBasePath;
++  m_iPlayableItems = copy.m_iPlayableItems;
++  m_bShuffled = copy.m_bShuffled;
++  m_bWasPlayed = copy.m_bWasPlayed;
++  m_vecItems = copy.m_vecItems;
++  return *this;
++}
++
+ void CPlayList::AnnounceRemove(int pos)
+ {
+   if (m_id == Id::TYPE_NONE)
+@@ -77,6 +110,7 @@ void CPlayList::AnnounceAdd(const std::shared_ptr<CFileItem>& item, int pos)
+ 
+ void CPlayList::Add(const std::shared_ptr<CFileItem>& item, int iPosition, int iOrder)
+ {
++  std::unique_lock lock(m_lock);
+   int iOldSize = size();
+   if (iPosition < 0 || iPosition >= iOldSize)
+     iPosition = iOldSize;
+@@ -120,49 +154,53 @@ void CPlayList::Add(const std::shared_ptr<CFileItem>& item)
+ 
+ void CPlayList::Add(const CPlayList& playlist)
+ {
+-  for (int i = 0; i < playlist.size(); i++)
+-    Add(playlist[i], -1, -1);
++  // the items of the other playlist are taken before this one is locked
++  InsertItems(playlist.GetItems(), -1);
+ }
+ 
+ void CPlayList::Add(const CFileItemList& items)
+ {
+-  for (int i = 0; i < items.Size(); i++)
+-    Add(items[i]);
++  Insert(items, -1);
+ }
+ 
+ void CPlayList::Insert(const CPlayList& playlist, int iPosition /* = -1 */)
+ {
+-  // out of bounds so just add to the end
+-  int iSize = size();
+-  if (iPosition < 0 || iPosition >= iSize)
+-  {
+-    Add(playlist);
+-    return;
+-  }
+-  for (int i = 0; i < playlist.size(); i++)
+-  {
+-    int iPos = iPosition + i;
+-    Add(playlist[i], iPos, iPos);
+-  }
++  InsertItems(playlist.GetItems(), iPosition);
+ }
+ 
+ void CPlayList::Insert(const CFileItemList& items, int iPosition /* = -1 */)
+ {
+-  // out of bounds so just add to the end
+-  int iSize = size();
+-  if (iPosition < 0 || iPosition >= iSize)
+-  {
+-    Add(items);
+-    return;
+-  }
++  std::vector<std::shared_ptr<CFileItem>> list;
++  list.reserve(items.Size());
+   for (int i = 0; i < items.Size(); i++)
++    list.emplace_back(items[i]);
++  InsertItems(list, iPosition);
++}
++
++void CPlayList::InsertItems(const std::vector<std::shared_ptr<CFileItem>>& items, int iPosition)
++{
++  // all of them in one step, so that no other thread sees a part of them
++  std::unique_lock lock(m_lock);
++
++  // out of bounds so just add to the end
++  const int iSize = size();
++  const bool atEnd = iPosition < 0 || iPosition >= iSize;
++  for (size_t i = 0; i < items.size(); i++)
+   {
+-    Add(items[i], iPosition + i, iPosition + i);
++    if (atEnd)
++      Add(items[i], -1, -1);
++    else
++    {
++      const int iPos = iPosition + static_cast<int>(i);
++      Add(items[i], iPos, iPos);
++    }
+   }
+ }
+ 
+ void CPlayList::Insert(const std::shared_ptr<CFileItem>& item, int iPosition /* = -1 */)
+ {
++  std::unique_lock lock(m_lock);
++
+   // out of bounds so just add to the end
+   int iSize = size();
+   if (iPosition < 0 || iPosition >= iSize)
+@@ -218,6 +256,7 @@ void CPlayList::IncrementOrder(int iPosition, int iOrder)
+ 
+ void CPlayList::Clear()
+ {
++  std::unique_lock lock(m_lock);
+   bool announce = false;
+   if (!m_vecItems.empty())
+   {
+@@ -234,11 +273,13 @@ void CPlayList::Clear()
+ 
+ int CPlayList::size() const
+ {
++  std::unique_lock lock(m_lock);
+   return (int)m_vecItems.size();
+ }
+ 
+ const std::shared_ptr<CFileItem> CPlayList::operator[](int iItem) const
+ {
++  std::unique_lock lock(m_lock);
+   if (iItem < 0 || iItem >= size())
+   {
+     assert(false);
+@@ -250,6 +291,7 @@ const std::shared_ptr<CFileItem> CPlayList::operator[](int iItem) const
+ 
+ std::shared_ptr<CFileItem> CPlayList::operator[](int iItem)
+ {
++  std::unique_lock lock(m_lock);
+   if (iItem < 0 || iItem >= size())
+   {
+     assert(false);
+@@ -259,8 +301,23 @@ std::shared_ptr<CFileItem> CPlayList::operator[](int iItem)
+   return m_vecItems[iItem];
+ }
+ 
++std::shared_ptr<CFileItem> CPlayList::Get(int position) const
++{
++  std::unique_lock lock(m_lock);
++  if (position < 0 || position >= static_cast<int>(m_vecItems.size()))
++    return {};
++  return m_vecItems[position];
++}
++
++std::vector<std::shared_ptr<CFileItem>> CPlayList::GetItems() const
++{
++  std::unique_lock lock(m_lock);
++  return m_vecItems;
++}
++
+ void CPlayList::Shuffle(int iPosition)
+ {
++  std::unique_lock lock(m_lock);
+   if (size() == 0)
+     // nothing to shuffle, just set the flag for later
+     m_bShuffled = true;
+@@ -290,18 +347,45 @@ struct SSortPlayListItem
+ 
+ void CPlayList::UnShuffle()
+ {
++  std::unique_lock lock(m_lock);
+   std::sort(m_vecItems.begin(), m_vecItems.end(), SSortPlayListItem::PlaylistSort);
+   // the list is now unshuffled!
+   m_bShuffled = false;
+ }
+ 
+-const std::string& CPlayList::GetName() const
++bool CPlayList::IsShuffled() const
+ {
++  std::unique_lock lock(m_lock);
++  return m_bShuffled;
++}
++
++void CPlayList::SetPlayed(bool bPlayed)
++{
++  std::unique_lock lock(m_lock);
++  m_bWasPlayed = true;
++}
++
++bool CPlayList::WasPlayed() const
++{
++  std::unique_lock lock(m_lock);
++  return m_bWasPlayed;
++}
++
++int CPlayList::GetPlayable() const
++{
++  std::unique_lock lock(m_lock);
++  return m_iPlayableItems;
++}
++
++std::string CPlayList::GetName() const
++{
++  std::unique_lock lock(m_lock);
+   return m_strPlayListName;
+ }
+ 
+ void CPlayList::Remove(const std::string& strFileName)
+ {
++  std::unique_lock lock(m_lock);
+   int iOrder = -1;
+   int position = 0;
+   ivecItems it;
+@@ -327,6 +411,7 @@ void CPlayList::Remove(const std::string& strFileName)
+ 
+ int CPlayList::FindOrder(int iOrder) const
+ {
++  std::unique_lock lock(m_lock);
+   for (int i = 0; i < size(); i++)
+   {
+     if (m_vecItems[i]->GetProgramCount() == iOrder)
+@@ -338,6 +423,7 @@ int CPlayList::FindOrder(int iOrder) const
+ // remove item from playlist by position
+ void CPlayList::Remove(int position)
+ {
++  std::unique_lock lock(m_lock);
+   int iOrder = -1;
+   if (position >= 0 && position < (int)m_vecItems.size())
+   {
+@@ -351,6 +437,7 @@ void CPlayList::Remove(int position)
+ 
+ int CPlayList::RemoveDVDItems()
+ {
++  std::unique_lock lock(m_lock);
+   std::vector <std::string> vecFilenames;
+ 
+   // Collect playlist items from DVD share
+@@ -385,6 +472,7 @@ int CPlayList::RemoveDVDItems()
+ 
+ bool CPlayList::Swap(int position1, int position2)
+ {
++  std::unique_lock lock(m_lock);
+   if (
+     (position1 < 0) ||
+     (position2 < 0) ||
+@@ -411,6 +499,7 @@ bool CPlayList::Swap(int position1, int position2)
+ 
+ void CPlayList::SetUnPlayable(int iItem)
+ {
++  std::unique_lock lock(m_lock);
+   if (iItem < 0 || iItem >= size())
+   {
+     CLog::Log(LOGWARNING, "Attempt to set unplayable index {}", iItem);
+@@ -429,7 +518,10 @@ void CPlayList::SetUnPlayable(int iItem)
+ bool CPlayList::Load(const std::string& strFileName)
+ {
+   Clear();
+-  m_strBasePath = URIUtils::GetDirectory(strFileName);
++  {
++    std::unique_lock lock(m_lock);
++    m_strBasePath = URIUtils::GetDirectory(strFileName);
++  }
+ 
+   CFileStream file;
+   if (!file.Open(strFileName))
+@@ -461,7 +553,11 @@ bool CPlayList::LoadData(const std::string& strData)
+ 
+ bool CPlayList::Expand(int position)
+ {
+-  CFileItemPtr item = m_vecItems[position];
++  // the playlist the item points to is read without the lock: it can wait for the network, and
++  // other threads read this one meanwhile
++  const CFileItemPtr item = Get(position);
++  if (!item)
++    return false;
+   std::unique_ptr<CPlayList> playlist (CPlayListFactory::Create(*item.get()));
+   if (playlist == nullptr)
+     return false;
+@@ -498,6 +594,11 @@ bool CPlayList::Expand(int position)
+   if (playlist->size() <= 0)
+     return false;
+ 
++  std::unique_lock lock(m_lock);
++  // another thread changed this playlist meanwhile: the item is not at that position any more
++  if (Get(position) != item)
++    return false;
++
+   Remove(position);
+   Insert(*playlist, position);
+   return true;
+@@ -507,6 +608,7 @@ void CPlayList::UpdateItem(const CFileItem *item)
+ {
+   if (!item) return;
+ 
++  std::unique_lock lock(m_lock);
+   for (ivecItems it = m_vecItems.begin(); it != m_vecItems.end(); ++it)
+   {
+     const CFileItemPtr& playlistItem = *it;
+diff --git a/xbmc/playlists/PlayList.h b/xbmc/playlists/PlayList.h
+index 6986f6b..6a2107d 100644
+--- a/xbmc/playlists/PlayList.h
++++ b/xbmc/playlists/PlayList.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "PlayListTypes.h"
++#include "threads/CriticalSection.h"
+ 
+ #include <memory>
+ #include <string>
+@@ -20,10 +21,27 @@ class CFileItemList;
+ namespace KODI::PLAYLIST
+ {
+ 
++/*!
++ * \brief A list of items to play.
++ *
++ * The two playlists of CPlayListPlayer are read and changed on more than one thread: the main
++ * thread, the threads of Python add-ons (xbmc.PlayList), the GUI info of a Python add-on and the
++ * jobs that list them (playlistvideo://, playlistmusic://). Every method takes the lock of the
++ * playlist, so the list and its values are never read while another thread changes them.
++ *
++ * A caller that reads more than one item, or an index it got before, does it with one call:
++ * GetItems() for all of them, Get() for one. Both keep the items alive after the playlist changes.
++ * The fields of an item are not guarded by this lock.
++ *
++ * A format that loads or saves a playlist (CPlayListM3U...) does it on its own object, which no
++ * other thread sees, so it uses the members directly.
++ */
+ class CPlayList
+ {
+ public:
+   explicit CPlayList(Id id = Id::TYPE_NONE);
++  CPlayList(const CPlayList& playlist);
++  CPlayList& operator=(const CPlayList& playlist);
+   virtual ~CPlayList(void) = default;
+   virtual bool Load(const std::string& strFileName);
+   virtual bool LoadData(std::istream &stream);
+@@ -40,7 +58,7 @@ public:
+   void Insert(const std::shared_ptr<CFileItem>& item, int iPosition = -1);
+ 
+   int FindOrder(int iOrder) const;
+-  const std::string& GetName() const;
++  std::string GetName() const;
+   void Remove(const std::string& strFileName);
+   void Remove(int position);
+   bool Swap(int position1, int position2);
+@@ -52,15 +70,26 @@ public:
+   const std::shared_ptr<CFileItem> operator[](int iItem) const;
+   std::shared_ptr<CFileItem> operator[](int iItem);
+ 
++  /*!
++   * \brief The item at a position, or nullptr if there is none: another thread may have changed
++   * the playlist since the caller got the position.
++   */
++  std::shared_ptr<CFileItem> Get(int position) const;
++
++  /*!
++   * \brief All the items, in their order, as they are at one moment.
++   */
++  std::vector<std::shared_ptr<CFileItem>> GetItems() const;
++
+   void Shuffle(int iPosition = 0);
+   void UnShuffle();
+-  bool IsShuffled() const { return m_bShuffled; }
++  bool IsShuffled() const;
+ 
+-  void SetPlayed(bool bPlayed) { m_bWasPlayed = true; }
+-  bool WasPlayed() const { return m_bWasPlayed; }
++  void SetPlayed(bool bPlayed);
++  bool WasPlayed() const;
+ 
+   void SetUnPlayable(int iItem);
+-  int GetPlayable() const { return m_iPlayableItems; }
++  int GetPlayable() const;
+ 
+   void UpdateItem(const CFileItem *item);
+ 
+@@ -80,12 +109,16 @@ protected:
+ 
+ private:
+   void Add(const std::shared_ptr<CFileItem>& item, int iPosition, int iOrderOffset);
++  void InsertItems(const std::vector<std::shared_ptr<CFileItem>>& items, int iPosition);
+   void DecrementOrder(int iOrder);
+   void IncrementOrder(int iPosition, int iOrder);
+ 
+   void AnnounceRemove(int pos);
+   void AnnounceClear();
+   void AnnounceAdd(const std::shared_ptr<CFileItem>& item, int pos);
++
++  // guards the members above; recursive, as a method calls the others
++  mutable CCriticalSection m_lock;
+ };
+ 
+ typedef std::shared_ptr<CPlayList> CPlayListPtr;
+-- 
+2.53.0
+

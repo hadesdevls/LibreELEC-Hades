@@ -1,0 +1,142 @@
+From c50f30523225432673c5730d8d8fdd983a0f763e Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Fri, 27 Nov 2026 18:21:18 -0500
+Subject: [PATCH] e2fsck: don't use i_size to bound the extents below an index
+ node
+
+When scan_extent_node() descends from an index entry, it checks that
+the entries in the lower node do not extend past the end of the range
+covered by that index entry, and offers to clear those which do
+(PR_1_EXTENT_END_OUT_OF_BOUNDS, "end of extent exceeds allowed
+value").  The end of that range was taken from the length which
+ext2fs_extent_get() reports for the index entry.
+
+For most index entries the length is derived from the starting block
+of the next index entry in the node, which is a real constraint.  The
+last index entry in a node has no next entry, and so along the
+right-hand edge of the tree libext2fs makes up a length using i_size.
+But i_size says nothing about which logical blocks may be mapped:
+fallocate(2) with FALLOC_FL_KEEP_SIZE creates unwritten extents past
+i_size, and fs-verity stores its metadata there.
+
+Commit 085757fcc22a ("e2fsck: don't report uninit extents past EOF
+invalid") and the later EXT4_VERITY_FL check worked around this by
+exempting such extents, but that only helps for leaf entries.  An
+index entry has no uninit flag, and once the extent tree has a second
+level of index nodes, the index entries which cover preallocated
+blocks past i_size are reported as corrupt.  With -p, e2fsck fails
+and demands a manual fsck; with -y, the index entries are cleared and
+a valid file loses its blocks, or loses everything if clearing them
+empties the node.
+
+Fix this by passing down only real bounds: the lower node is bounded
+by the start of the next index entry if there is one, and otherwise
+inherits the bound of the node being scanned, which is none at all
+along the right-hand edge of the tree.  Since i_size is no longer
+involved, the special cases for uninitialized extents and verity
+inodes past EOF, and the eof_block parameter, are no longer needed;
+an extent which runs past the start of the next index entry is
+invalid whatever its flags are.
+
+If the next index entry does not start after this one, it is that
+entry's starting block which is wrong, and it is dealt with when the
+scan gets to it.  The lower node inherits the bound of the node being
+scanned in that case as well.
+
+One consequence is that written extents past i_size in a leaf block
+on the right-hand edge of the tree are no longer cleared.  They are
+now handled the same way as when the extents are stored in the inode
+or the file is block-mapped: check_blocks() offers to fix i_size, so
+the blocks are kept.
+
+https://github.com/tytso/e2fsprogs/issues/145
+
+(cherry picked from commit c50f30523225432673c5730d8d8fdd983a0f763e
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/pass1.c | 35 +++++++++++++++++++++++++----------
+ 1 file changed, 25 insertions(+), 10 deletions(-)
+
+diff --git a/e2fsck/pass1.c b/e2fsck/pass1.c
+index 11e0b04..779c17a 100644
+--- a/e2fsck/pass1.c
++++ b/e2fsck/pass1.c
+@@ -2945,7 +2945,6 @@ static int has_unaligned_cluster_map(e2fsck_t ctx,
+ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 			     struct process_block_struct *pb,
+ 			     blk64_t start_block, blk64_t end_block,
+-			     blk64_t eof_block,
+ 			     ext2_extent_handle_t ehandle,
+ 			     int try_repairs)
+ {
+@@ -3003,10 +3002,7 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 			problem = PR_1_EXTENT_BAD_START_BLK;
+ 		else if (extent.e_lblk < start_block)
+ 			problem = PR_1_OUT_OF_ORDER_EXTENTS;
+-		else if ((end_block && last_lblk > end_block) &&
+-			 !(last_lblk > eof_block &&
+-			   ((extent.e_flags & EXT2_EXTENT_FLAGS_UNINIT) ||
+-			    (pctx->inode->i_flags & EXT4_VERITY_FL))))
++		else if (end_block && last_lblk > end_block)
+ 			problem = PR_1_EXTENT_END_OUT_OF_BOUNDS;
+ 		else if (is_leaf && extent.e_len == 0)
+ 			problem = PR_1_EXTENT_LENGTH_ZERO;
+@@ -3116,8 +3112,30 @@ report_problem:
+ 		if (!is_leaf) {
+ 			struct ext2_extent_info e_info;
+ 			blk64_t lblk = extent.e_lblk;
++			blk64_t next_end_block = end_block;
+ 			int next_try_repairs = 1;
+ 
++			/*
++			 * The entries in the lower node must end before
++			 * the next index entry in this node starts.  The
++			 * last index entry in a node has no such bound of
++			 * its own, so the lower node inherits the bound
++			 * for this node, which is none at all for the
++			 * nodes along the right-hand edge of the tree.
++			 * Do not use last_lblk in that case: libext2fs
++			 * derives the length of the last index entry from
++			 * i_size, but blocks can legitimately be mapped
++			 * beyond i_size (for example, by fallocate with
++			 * FALLOC_FL_KEEP_SIZE, or for fs-verity metadata).
++			 * Also ignore a next index entry which does not
++			 * start after this one: its start block is what
++			 * is wrong, and it will be dealt with when we get
++			 * to it.
++			 */
++			if (info.num_entries && extent.e_len &&
++			    last_lblk && last_lblk < EXT_MAX_EXTENT_LBLK)
++				next_end_block = last_lblk;
++
+ 			blk = extent.e_pblk;
+ 
+ 			/*
+@@ -3172,7 +3190,7 @@ report_problem:
+ 				}
+ 			}
+ 			scan_extent_node(ctx, pctx, pb, extent.e_lblk,
+-					 last_lblk, eof_block, ehandle,
++					 next_end_block, ehandle,
+ 					 next_try_repairs);
+ 			if (pctx->errcode)
+ 				return;
+@@ -3380,7 +3398,6 @@ static void check_blocks_extents(e2fsck_t ctx, struct problem_context *pctx,
+ 	ext2_filsys		fs = ctx->fs;
+ 	ext2_ino_t		ino = pctx->ino;
+ 	errcode_t		retval;
+-	blk64_t                 eof_lblk;
+ 	struct ext3_extent_header	*eh;
+ 
+ 	/* Check for a proper extent header... */
+@@ -3429,9 +3446,7 @@ static void check_blocks_extents(e2fsck_t ctx, struct problem_context *pctx,
+ 
+ 	pb->next_lblock = 0;
+ 
+-	eof_lblk = ((EXT2_I_SIZE(inode) + fs->blocksize - 1) >>
+-		EXT2_BLOCK_SIZE_BITS(fs->super)) - 1;
+-	scan_extent_node(ctx, pctx, pb, 0, 0, eof_lblk, ehandle, 1);
++	scan_extent_node(ctx, pctx, pb, 0, 0, ehandle, 1);
+ 	if (pctx->errcode &&
+ 	    fix_problem(ctx, PR_1_EXTENT_ITERATE_FAILURE, pctx)) {
+ 		pb->num_blocks = 0;

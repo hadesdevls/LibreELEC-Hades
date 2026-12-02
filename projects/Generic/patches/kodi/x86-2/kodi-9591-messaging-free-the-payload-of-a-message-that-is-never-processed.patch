@@ -1,0 +1,665 @@
+From 34588c83f4fd4f723fef14c74502e9e808dded9a Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:31:57 +0000
+Subject: [PATCH] [messaging] Free the payload of a message that is never
+ processed
+
+A message whose handler frees its payload (an action, a GUI message, a
+file item, a list of items...) lost it when it was discarded without
+being processed: a request given up as its server stops (CStopScope), a
+message given up by SendMsgAbortable(), the messages left in the queue
+when the messenger stops or is destroyed, and those sent after it
+stopped.
+
+A target now registers, with RegisterReceiver(), a function of its own
+that frees exactly what its handler frees, and the messenger calls it
+once for each message it discards, without its lock and without the
+target, which may be gone at shutdown. The window manager, the info
+manager, the application and the playlist player give theirs. A posted
+TMSG_CALLBACK that owns its data gives a discard in its
+ThreadMessageCallback, read as the message is sent: a callback that is
+a member of something else is never read again. The calls that Kodi
+posts to the application thread (window system, display watch, games)
+give one.
+
+The handler of TMSG_MEDIA_PLAY also lost its list when a plugin item
+did not resolve or a source was locked: it now holds it until it
+returns.
+---
+ xbmc/GUIInfoManager.cpp                       |  11 +-
+ xbmc/PlayListPlayer.cpp                       |  31 ++++-
+ xbmc/PlayListPlayer.h                         |   2 +
+ xbmc/application/Application.cpp              |   6 +-
+ .../ApplicationMessageHandling.cpp            |  19 +++
+ xbmc/application/ApplicationMessageHandling.h |   2 +
+ .../buffers/RenderBufferPoolFBO.cpp           |   2 +
+ xbmc/games/addons/GameClientFastForward.cpp   |   2 +
+ xbmc/guilib/GUIWindowManager.cpp              |  20 ++-
+ xbmc/messaging/ApplicationMessenger.cpp       | 115 +++++++++++++-----
+ xbmc/messaging/ApplicationMessenger.h         |  33 ++++-
+ xbmc/messaging/ThreadMessage.h                |  11 +-
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |   2 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |   4 +
+ xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp    |  10 +-
+ 15 files changed, 227 insertions(+), 43 deletions(-)
+
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index 2740b9f..c088861 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -11299,7 +11299,15 @@ CGUIInfoManager::~CGUIInfoManager() = default;
+ 
+ void CGUIInfoManager::Initialize()
+ {
+-  CServiceBroker::GetAppMessenger()->RegisterReceiver(this);
++  // Hades: what OnApplicationMessage() frees of a message that is never processed (a request
++  // given up as its server stops, or a message left in the queue as Kodi stops)
++  CServiceBroker::GetAppMessenger()->RegisterReceiver(
++      this,
++      [](KODI::MESSAGING::ThreadMessage& msg)
++      {
++        if (msg.dwMessage == TMSG_UPDATE_CURRENT_ITEM)
++          delete static_cast<CFileItem*>(msg.lpVoid);
++      });
+ }
+ 
+ /// \brief Translates a string as given by the skin into an int that we use for more
+@@ -13107,6 +13115,7 @@ int CGUIInfoManager::GetMessageMask()
+ 
+ void CGUIInfoManager::OnApplicationMessage(KODI::MESSAGING::ThreadMessage* pMsg)
+ {
++  // (Hades: a payload freed here is freed by the discard of Initialize() too)
+   switch (pMsg->dwMessage)
+   {
+     case TMSG_GUI_INFOLABEL:
+diff --git a/xbmc/PlayListPlayer.cpp b/xbmc/PlayListPlayer.cpp
+index 796f72c..d21291d 100644
+--- a/xbmc/PlayListPlayer.cpp
++++ b/xbmc/PlayListPlayer.cpp
+@@ -868,8 +868,33 @@ int PLAYLIST::CPlayListPlayer::GetMessageMask()
+   return TMSG_MASK_PLAYLISTPLAYER;
+ }
+ 
++void PLAYLIST::CPlayListPlayer::DiscardPayload(KODI::MESSAGING::ThreadMessage& msg)
++{
++  // (a request given up as its server stops, or a message left in the queue as Kodi stops)
++  switch (msg.dwMessage)
++  {
++    case TMSG_PLAYLISTPLAYER_ADD:
++    case TMSG_PLAYLISTPLAYER_INSERT:
++      delete static_cast<CFileItemList*>(msg.lpVoid);
++      break;
++    case TMSG_PLAYLISTPLAYER_SWAP:
++      delete static_cast<std::vector<int>*>(msg.lpVoid);
++      break;
++    case TMSG_MEDIA_PLAY:
++      // as OnApplicationMessage() tells them apart
++      if (msg.param2 == 0)
++        delete static_cast<CFileItem*>(msg.lpVoid);
++      else
++        delete static_cast<CFileItemList*>(msg.lpVoid);
++      break;
++    default:
++      break;
++  }
++}
++
+ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMessage* pMsg)
+ {
++  // (Hades: a payload freed here is freed by DiscardPayload() too)
+   auto& components = CServiceBroker::GetAppComponents();
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+ 
+@@ -993,7 +1018,9 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
+     // play file
+     if (pMsg->lpVoid)
+     {
+-      CFileItemList *list = static_cast<CFileItemList*>(pMsg->lpVoid);
++      // Hades: freed on every way out (a plugin that does not resolve and a locked source return
++      // early)
++      const std::unique_ptr<CFileItemList> list{static_cast<CFileItemList*>(pMsg->lpVoid)};
+ 
+       if (list->Size() > 0)
+       {
+@@ -1049,8 +1076,6 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
+           Play(pMsg->param1, pMsg->strParam);
+         }
+       }
+-
+-      delete list;
+     }
+     else if (Id{pMsg->param1} == Id::TYPE_MUSIC || Id{pMsg->param1} == Id::TYPE_VIDEO)
+     {
+diff --git a/xbmc/PlayListPlayer.h b/xbmc/PlayListPlayer.h
+index 7e8ada6..1f18eec 100644
+--- a/xbmc/PlayListPlayer.h
++++ b/xbmc/PlayListPlayer.h
+@@ -38,6 +38,8 @@ public:
+ 
+   int GetMessageMask() override;
+   void OnApplicationMessage(KODI::MESSAGING::ThreadMessage* pMsg) override;
++  //! Hades: frees what OnApplicationMessage() frees of a message that is never processed
++  static void DiscardPayload(KODI::MESSAGING::ThreadMessage& msg);
+ 
+   /*! \brief Play the next (or another) entry in the current playlist
+    \param offset The offset from the current entry (defaults to 1, i.e. the next entry).
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 1854bf2..f6610fa 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -332,8 +332,10 @@ bool CApplication::Create()
+ 
+   // here we register all global classes for the CApplicationMessenger,
+   // after that we can send messages to the corresponding modules
+-  appMessenger->RegisterReceiver(this);
+-  appMessenger->RegisterReceiver(&CServiceBroker::GetPlaylistPlayer());
++  // (Hades: with what frees the payload of a message that is never processed)
++  appMessenger->RegisterReceiver(this, CApplicationMessageHandling::DiscardPayload);
++  appMessenger->RegisterReceiver(&CServiceBroker::GetPlaylistPlayer(),
++                                 PLAYLIST::CPlayListPlayer::DiscardPayload);
+   appMessenger->SetGUIThread(CThread::GetCurrentThreadId());
+   appMessenger->SetProcessThread(CThread::GetCurrentThreadId());
+ 
+diff --git a/xbmc/application/ApplicationMessageHandling.cpp b/xbmc/application/ApplicationMessageHandling.cpp
+index f823977..91f637e 100644
+--- a/xbmc/application/ApplicationMessageHandling.cpp
++++ b/xbmc/application/ApplicationMessageHandling.cpp
+@@ -185,8 +185,27 @@ void CApplicationMessageHandling::ScheduleSkinReloadAfterPlayback()
+     ScheduleSkinReload();
+ }
+ 
++void CApplicationMessageHandling::DiscardPayload(MESSAGING::ThreadMessage& msg)
++{
++  // (a request given up as its server stops, or a message left in the queue as Kodi stops)
++  switch (msg.dwMessage)
++  {
++    case TMSG_EVENT:
++      delete static_cast<XBMC_Event*>(msg.lpVoid);
++      break;
++    case TMSG_UPDATE_PLAYER_ITEM:
++    case TMSG_PROCESS_DELETE_AFTER_WATCH:
++    case TMSG_APPLICATION_PLAY_MEDIA:
++      delete static_cast<CFileItem*>(msg.lpVoid);
++      break;
++    default:
++      break;
++  }
++}
++
+ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage* pMsg)
+ {
++  // (Hades: a payload freed here is freed by DiscardPayload() too)
+   uint32_t msg = pMsg->dwMessage;
+   if (msg == TMSG_SYSTEM_POWERDOWN)
+   {
+diff --git a/xbmc/application/ApplicationMessageHandling.h b/xbmc/application/ApplicationMessageHandling.h
+index 80cbcff..6939d66 100644
+--- a/xbmc/application/ApplicationMessageHandling.h
++++ b/xbmc/application/ApplicationMessageHandling.h
+@@ -28,6 +28,8 @@ public:
+   ~CApplicationMessageHandling();
+ 
+   void OnApplicationMessage(KODI::MESSAGING::ThreadMessage* pMsg);
++  //! Hades: frees what OnApplicationMessage() frees of a message that is never processed
++  static void DiscardPayload(KODI::MESSAGING::ThreadMessage& msg);
+   bool OnMessage(const CGUIMessage& message);
+ 
+ private:
+diff --git a/xbmc/cores/RetroPlayer/buffers/RenderBufferPoolFBO.cpp b/xbmc/cores/RetroPlayer/buffers/RenderBufferPoolFBO.cpp
+index 87a61ed..fc798bc 100644
+--- a/xbmc/cores/RetroPlayer/buffers/RenderBufferPoolFBO.cpp
++++ b/xbmc/cores/RetroPlayer/buffers/RenderBufferPoolFBO.cpp
+@@ -214,6 +214,8 @@ void CRenderBufferPoolFBO::FlushRendered()
+       const uint64_t generation = m_rendered->generation;
+       auto* callback = new Callback{{}, m_rendered, generation};
+       callback->message.userptr = callback;
++      // (Hades: freed if Kodi stops before it is run)
++      callback->message.discard = [](void* data) { delete static_cast<Callback*>(data); };
+       callback->message.callback = [](void* data)
+       {
+         std::unique_ptr<Callback> callback(static_cast<Callback*>(data));
+diff --git a/xbmc/games/addons/GameClientFastForward.cpp b/xbmc/games/addons/GameClientFastForward.cpp
+index 204ebce..b87e14d 100644
+--- a/xbmc/games/addons/GameClientFastForward.cpp
++++ b/xbmc/games/addons/GameClientFastForward.cpp
+@@ -63,6 +63,8 @@ bool PostToApplication(std::function<void()> task)
+   };
+   auto* callback = new Callback{{}, std::move(task)};
+   callback->message.userptr = callback;
++  // (Hades: freed if Kodi stops before it is run)
++  callback->message.discard = [](void* data) { delete static_cast<Callback*>(data); };
+   callback->message.callback = [](void* data)
+   {
+     std::unique_ptr<Callback> callback(static_cast<Callback*>(data));
+diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
+index 40254ff..7611e25 100644
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -83,6 +83,23 @@ constexpr int MAX_BUFFER_AGE = 10;
+ // Hades: the modal dialog that makes Kodi discard actions while it closes (there is one window
+ // manager; only the application thread uses it)
+ CClosingWatch s_closingWatch;
++
++// Hades: frees what OnApplicationMessage() frees of a message that is never processed (a request
++// given up as its server stops, or a message left in the queue as Kodi stops)
++void DiscardPayload(KODI::MESSAGING::ThreadMessage& msg)
++{
++  switch (msg.dwMessage)
++  {
++    case TMSG_GUI_ACTION:
++      delete static_cast<CAction*>(msg.lpVoid);
++      break;
++    case TMSG_GUI_MESSAGE:
++      delete static_cast<CGUIMessage*>(msg.lpVoid);
++      break;
++    default:
++      break;
++  }
++}
+ } // namespace
+ 
+ // Dialog includes
+@@ -244,7 +261,7 @@ void CGUIWindowManager::Initialize()
+     preload.push_back(WINDOW_DIALOG_HADES_PLAYER_INFO);
+   m_preload.Reset(std::move(preload));
+ 
+-  CServiceBroker::GetAppMessenger()->RegisterReceiver(this);
++  CServiceBroker::GetAppMessenger()->RegisterReceiver(this, DiscardPayload);
+ }
+ 
+ void CGUIWindowManager::CreateWindows()
+@@ -1101,6 +1118,7 @@ bool CGUIWindowManager::SwitchToFullScreen(bool force /* = false */)
+ 
+ void CGUIWindowManager::OnApplicationMessage(ThreadMessage* pMsg)
+ {
++  // (Hades: a payload freed here is freed by DiscardPayload() too)
+   switch (pMsg->dwMessage)
+   {
+   case TMSG_GUI_DIALOG_OPEN:
+diff --git a/xbmc/messaging/ApplicationMessenger.cpp b/xbmc/messaging/ApplicationMessenger.cpp
+index fdd75d6..2c0a62e 100644
+--- a/xbmc/messaging/ApplicationMessenger.cpp
++++ b/xbmc/messaging/ApplicationMessenger.cpp
+@@ -70,42 +70,65 @@ CApplicationMessenger::~CApplicationMessenger()
+ 
+ void CApplicationMessenger::Stop()
+ {
+-  std::unique_lock lock(m_critSection);
++  {
++    std::unique_lock lock(m_critSection);
+ 
+-  // with the lock, so that no message is queued after Cleanup()
+-  m_bStop = true;
++    // with the lock, so that no message is queued after Cleanup()
++    m_bStop = true;
+ 
+-  for (const auto& waitEvent : m_openDialogs)
+-    waitEvent->Set();
++    for (const auto& waitEvent : m_openDialogs)
++      waitEvent->Set();
++  }
+ 
+   Cleanup();
+ }
+ 
+ void CApplicationMessenger::Cleanup()
+ {
+-  std::unique_lock lock(m_critSection);
++  // taken out with the lock, discarded without it: freeing a payload may need a lock that a
++  // thread holds while it waits to queue a message
++  std::queue<ThreadMessage*> messages;
++  std::queue<ThreadMessage*> windowMessages;
++  {
++    std::unique_lock lock(m_critSection);
++    std::swap(messages, m_vecMessages);
++    std::swap(windowMessages, m_vecWindowMessages);
++  }
+ 
+-  while (!m_vecMessages.empty())
++  for (auto* queue : {&messages, &windowMessages})
+   {
+-    ThreadMessage* pMsg = m_vecMessages.front();
++    while (!queue->empty())
++    {
++      ThreadMessage* pMsg = queue->front();
++      queue->pop();
+ 
+-    if (pMsg->waitEvent)
+-      pMsg->waitEvent->Set();
++      Discard(*pMsg);
++      if (pMsg->waitEvent)
++        pMsg->waitEvent->Set();
+ 
+-    delete pMsg;
+-    m_vecMessages.pop();
++      delete pMsg;
++    }
+   }
++}
+ 
+-  while (!m_vecWindowMessages.empty())
++void CApplicationMessenger::Discard(ThreadMessage& msg)
++{
++  if (msg.dwMessage == TMSG_CALLBACK)
+   {
+-    ThreadMessage* pMsg = m_vecWindowMessages.front();
+-
+-    if (pMsg->waitEvent)
+-      pMsg->waitEvent->Set();
++    if (msg.callbackDiscard)
++      msg.callbackDiscard(msg.callbackData);
++    return;
++  }
+ 
+-    delete pMsg;
+-    m_vecWindowMessages.pop();
++  PayloadDiscard discard = nullptr;
++  {
++    std::unique_lock lock(m_critSection);
++    const auto it = m_discards.find(msg.dwMessage & TMSG_MASK_MESSAGE);
++    if (it != m_discards.end())
++      discard = it->second;
+   }
++  if (discard)
++    discard(msg);
+ }
+ 
+ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
+@@ -141,9 +164,13 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
+     }
+   }
+ 
++  TakeCallbackDiscard(message);
+ 
+   if (m_bStop)
++  {
++    Discard(message);
+     return -1;
++  }
+ 
+   ThreadMessage* msg = new ThreadMessage(std::move(message));
+ 
+@@ -204,19 +231,33 @@ CApplicationMessenger::CStopScope::~CStopScope()
+ 
+ bool CApplicationMessenger::Enqueue(ThreadMessage* msg)
+ {
+-  std::unique_lock lock(m_critSection);
+-  if (m_bStop)
+   {
+-    delete msg;
+-    return false;
++    std::unique_lock lock(m_critSection);
++    if (!m_bStop)
++    {
++      if (msg->dwMessage == TMSG_GUI_MESSAGE)
++        m_vecWindowMessages.push(msg);
++      else
++        m_vecMessages.push(msg);
++
++      return true;
++    }
+   }
+ 
+-  if (msg->dwMessage == TMSG_GUI_MESSAGE)
+-    m_vecWindowMessages.push(msg);
+-  else
+-    m_vecMessages.push(msg);
++  Discard(*msg);
++  delete msg;
++  return false;
++}
+ 
+-  return true;
++void CApplicationMessenger::TakeCallbackDiscard(ThreadMessage& msg)
++{
++  // read now: a callback that does not own what it points to may be gone when it is discarded
++  if (msg.dwMessage == TMSG_CALLBACK && msg.lpVoid)
++  {
++    const auto* callback = static_cast<const ThreadMessageCallback*>(msg.lpVoid);
++    msg.callbackDiscard = callback->discard;
++    msg.callbackData = callback->userptr;
++  }
+ }
+ 
+ int CApplicationMessenger::SendMsg(uint32_t messageId)
+@@ -238,12 +279,18 @@ bool CApplicationMessenger::SendMsgAbortable(
+     return true;
+   }
+ 
++  ThreadMessage message{messageId, param1, param2, payload};
++  TakeCallbackDiscard(message);
++
+   if (m_bStop || abortEvent.Signaled())
++  {
++    Discard(message);
+     return false;
++  }
+ 
+   auto waitEvent = std::make_shared<CEvent>(true);
+   auto claimed = std::make_shared<std::atomic<bool>>(false);
+-  ThreadMessage* msg = new ThreadMessage{messageId, param1, param2, payload};
++  ThreadMessage* msg = new ThreadMessage(std::move(message));
+   msg->waitEvent = waitEvent;
+   msg->claimed = claimed;
+   if (!Enqueue(msg)) // msg may be deleted from here on
+@@ -340,7 +387,10 @@ void CApplicationMessenger::ProcessMessage(ThreadMessage *pMsg)
+ {
+   // the sender gave up waiting and dropped it
+   if (pMsg->claimed && pMsg->claimed->exchange(true))
++  {
++    Discard(*pMsg);
+     return;
++  }
+ 
+   //special case for this that we handle ourselves
+   if (pMsg->dwMessage == TMSG_CALLBACK)
+@@ -408,10 +458,13 @@ void CApplicationMessenger::SendGUIMessage(const CGUIMessage &message, int windo
+   SendMsg(std::move(tMsg), waitResult);
+ }
+ 
+-void CApplicationMessenger::RegisterReceiver(IMessageTarget* target)
++void CApplicationMessenger::RegisterReceiver(IMessageTarget* target, PayloadDiscard discard)
+ {
+   std::unique_lock lock(m_critSection);
+-  m_mapTargets.insert(std::make_pair(target->GetMessageMask(), target));
++  const int mask = target->GetMessageMask();
++  m_mapTargets.insert(std::make_pair(mask, target));
++  if (discard)
++    m_discards.insert(std::make_pair(mask, discard));
+ }
+ 
+ bool CApplicationMessenger::IsProcessThread() const
+diff --git a/xbmc/messaging/ApplicationMessenger.h b/xbmc/messaging/ApplicationMessenger.h
+index 1a126bb..8936183 100644
+--- a/xbmc/messaging/ApplicationMessenger.h
++++ b/xbmc/messaging/ApplicationMessenger.h
+@@ -159,8 +159,17 @@ struct ThreadMessageCallback
+ {
+   void (*callback)(void *userptr);
+   void *userptr;
++  //! For a callback that owns userptr and frees it when it runs: frees it instead if the message
++  //! is never processed (see CApplicationMessenger::RegisterReceiver()). Read as it is sent.
++  void (*discard)(void* userptr) = nullptr;
+ };
+ 
++/*!
++ * \brief Frees the payload of a message that is never processed, as its handler would have
++ * \sa CApplicationMessenger::RegisterReceiver
++ */
++using PayloadDiscard = void (*)(ThreadMessage& msg);
++
+ /*!
+  * \class CApplicationMessenger ApplicationMessenger.h "messaging/ApplicationMessenger.h"
+  * \brief This implements a simple message dispatcher/router for Kodi
+@@ -319,7 +328,8 @@ public:
+    * For a thread that the app thread may itself be waiting on. If abortEvent is set before the
+    * app thread takes the message, the message is dropped and never processed. If it is already
+    * being processed, this still waits for it to finish. On the app thread it is processed straight
+-   * away. Either way the payload is not touched once this returns.
++   * away. Either way what the payload points to that belongs to the caller is not touched once
++   * this returns; one that the handler would have freed is freed (RegisterReceiver()).
+    *
+    * \param [in] messageId defined further up in this file
+    * \param [in] param1 value depends on the message being sent
+@@ -443,8 +453,15 @@ public:
+   /*!
+    * \brief This should be called any class implementing \sa IMessageTarget before it
+    * can receive any messages
++   *
++   * A message may be discarded without being processed: when its sender stops waiting for it
++   * (SendMsgAbortable(), CStopScope) or when the messenger stops. A target whose handler frees a
++   * payload of its messages gives discard, which frees exactly what the handler frees and nothing
++   * that belongs to the sender. It is called without the target, which may be gone by then, so
++   * it is a function of its own. The payload of TMSG_CALLBACK is freed by the discard of its
++   * ThreadMessageCallback.
+    */
+-  void RegisterReceiver(IMessageTarget* target);
++  void RegisterReceiver(IMessageTarget* target, PayloadDiscard discard = nullptr);
+ 
+   /*!
+    * \brief Set the UI thread id to avoid messenger being dependent on
+@@ -481,10 +498,18 @@ private:
+   int SendMsg(ThreadMessage&& msg, bool wait);
+   /*!
+    * \brief Queue a message, unless message processing was stopped
+-   * \return true if the message now belongs to the queue, false if it was deleted
++   * \return true if the message now belongs to the queue, false if it was discarded and deleted
+    */
+   bool Enqueue(ThreadMessage* msg);
+   void ProcessMessage(ThreadMessage *pMsg);
++  /*!
++   * \brief Frees what the handler of a message that is never processed would have freed
++   *
++   * Called once for each such message, without m_critSection held.
++   */
++  void Discard(ThreadMessage& msg);
++  //! TMSG_CALLBACK: takes the discard of its ThreadMessageCallback into the message
++  static void TakeCallbackDiscard(ThreadMessage& msg);
+   /*!
+    * \brief Waits for a message sent with CStopScope until it is processed or stop is set
+    * \return false if it is given up (see CStopScope), true if it is to be waited for to the end
+@@ -497,6 +522,8 @@ private:
+   std::queue<ThreadMessage*> m_vecWindowMessages; /*!< queue for UI messages */
+   std::vector<std::shared_ptr<CEvent>> m_openDialogs; /*!< who waits for the dialogs being shown */
+   std::map<int, IMessageTarget*> m_mapTargets; /*!< a map of registered receivers indexed on the message mask*/
++  //! what frees a payload of each mask (RegisterReceiver())
++  std::map<int, PayloadDiscard> m_discards;
+   CCriticalSection m_critSection;
+   std::thread::id m_guiThreadId;
+   std::thread::id m_processThreadId;
+diff --git a/xbmc/messaging/ThreadMessage.h b/xbmc/messaging/ThreadMessage.h
+index 901384b..166f363 100644
+--- a/xbmc/messaging/ThreadMessage.h
++++ b/xbmc/messaging/ThreadMessage.h
+@@ -80,7 +80,9 @@ public:
+       params(std::move(other.params)),
+       waitEvent(std::move(other.waitEvent)),
+       result(std::move(other.result)),
+-      claimed(std::move(other.claimed))
++      claimed(std::move(other.claimed)),
++      callbackDiscard(other.callbackDiscard),
++      callbackData(other.callbackData)
+   {
+   }
+ 
+@@ -98,6 +100,8 @@ public:
+     waitEvent = other.waitEvent;
+     result = other.result;
+     claimed = other.claimed;
++    callbackDiscard = other.callbackDiscard;
++    callbackData = other.callbackData;
+     return *this;
+   }
+ 
+@@ -115,6 +119,8 @@ public:
+     waitEvent = std::move(other.waitEvent);
+     result = std::move(other.result);
+     claimed = std::move(other.claimed);
++    callbackDiscard = other.callbackDiscard;
++    callbackData = other.callbackData;
+     return *this;
+   }
+ 
+@@ -144,6 +150,9 @@ protected:
+   std::shared_ptr<std::atomic<int>> result;
+   //! set by whichever of processing or an aborting sender gets there first
+   std::shared_ptr<std::atomic<bool>> claimed;
++  //! TMSG_CALLBACK: the discard of its ThreadMessageCallback and its data, taken as it is sent
++  void (*callbackDiscard)(void* userptr) = nullptr;
++  void* callbackData = nullptr;
+ };
+ }
+ }
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 8eeedf4..5c44589 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -3277,6 +3277,8 @@ void PostModesLook()
+   };
+   auto* call = new Call{};
+   call->message.userptr = call;
++  // (freed if Kodi stops before it is run)
++  call->message.discard = [](void* data) { delete static_cast<Call*>(data); };
+   call->message.callback = [](void* data)
+   {
+     std::unique_ptr<Call> owned(static_cast<Call*>(data));
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 46f6dac..4883a14 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6574,6 +6574,8 @@ void CWinSystemGbmGLESContext::LutSay(const LutDecision& d)
+       };
+       auto* call = new Call{};
+       call->message.userptr = call;
++      // (Hades: freed if Kodi stops before it is run)
++      call->message.discard = [](void* data) { delete static_cast<Call*>(data); };
+       call->message.callback = [](void* data)
+       {
+         std::unique_ptr<Call> owned(static_cast<Call*>(data));
+@@ -9737,6 +9739,8 @@ void CWinSystemGbmGLESContext::DVMenusKeepStep()
+   };
+   auto* call = new Call{};
+   call->message.userptr = call;
++  // (Hades: freed if Kodi stops before it is run)
++  call->message.discard = [](void* data) { delete static_cast<Call*>(data); };
+   call->message.callback = [](void* data)
+   {
+     std::unique_ptr<Call> owned(static_cast<Call*>(data));
+diff --git a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+index 2082fb5..7ad26da 100644
+--- a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
++++ b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+@@ -138,7 +138,7 @@ enum : int
+ // Something for the application thread to do. It is posted and never waited for: the result is
+ // looked for (CDRMDisplayWatch::CallApp()). It keeps itself until it has been done, so that it
+ // is there whatever has become of the watch by then; one that is still in the queue when Kodi
+-// stops is never done, and stays behind.
++// stops is never done, and lets itself go (Discard()).
+ struct AppCall
+ {
+   enum : int
+@@ -175,6 +175,13 @@ struct AppCall
+     }
+     call->result.store(result);
+   }
++
++  // not to be run any more (Kodi stops): it is kept by the watch, if that still looks for the
++  // result, and by nothing else
++  static void Discard(void* data)
++  {
++    const std::shared_ptr<AppCall> call = std::move(static_cast<AppCall*>(data)->self);
++  }
+ };
+ 
+ // The functions from here to the end of this namespace run on the application thread.
+@@ -930,6 +937,7 @@ int CDRMDisplayWatch::CallApp(std::function<int()> work, std::chrono::seconds to
+   call->message.callback = &AppCall::Run;
+   call->message.userptr = call.get();
+   call->self = call;
++  call->message.discard = &AppCall::Discard;
+   messenger->PostMsg(TMSG_CALLBACK, -1, -1, &call->message);
+ 
+   // It is given up only while it has not been got to: once it runs it is left to end (the
+-- 
+2.53.0
+

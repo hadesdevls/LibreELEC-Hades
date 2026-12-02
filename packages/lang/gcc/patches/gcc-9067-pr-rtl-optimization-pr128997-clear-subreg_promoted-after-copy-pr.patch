@@ -1,0 +1,87 @@
+From 6fdfac26fd023b1aee8481609762739d4a0812e1 Mon Sep 17 00:00:00 2001
+From: Jeff Law <jeffreyalaw@gmail.com>
+Date: Wed, 25 Nov 2026 13:39:42 -0700
+Subject: [PATCH] [PR rtl-optimization/pr128997] Clear SUBREG_PROMOTED after
+ copy propagation into a SUBREG
+
+Another fun bug...
+
+This was bisected to a change which flipped logical op short circuiting on the
+RISC-V port, but that's just the event that exposed the latent cse (again!)
+bug.
+
+CSE is propagating a copy into a SUBREG expression where the SUBREG is marked
+with promotion state.  Promotion state is effectively a global state for each
+pseudo -- if we have (subreg (reg ...)) with promoted state on the SUBREG, then
+we assume that the reg is always properly extended.   That assumption is baked
+into nonzero_bits, num_sign_bit_copies and perhaps other places.
+
+When we do copy propagation we have to make sure that the replacement honors
+those assumptions or we need to clear the promotion state.  In this case we can
+adjust the SUBREG to drop the promoted state when the transformation is made.
+
+Assisted-by: Claude for analysis of dump files to figure out where things went
+wrong.
+
+Bootstrapped and regression tested on x86_64 and aarch64.  Light testing on
+rv64 as well.  I'll wait for Sashiko's review before pushing.
+
+	PR rtl-optimization/128997
+gcc/
+	* cse.cc (canon_reg): Clear SUBREG_PROMOTED_VAR_P after substituting
+	into a SUBREG expression.
+
+gcc/testsuite
+	* gcc.dg/torture/pr128997.c: New test.
+
+(cherry picked from commit 5ea58c9d725146c20854720dba46175add86bac6)
+(cherry picked from commit 6fdfac26fd023b1aee8481609762739d4a0812e1)
+---
+ gcc/cse.cc                              |  9 ++++++++-
+ gcc/testsuite/gcc.dg/torture/pr128997.c | 19 +++++++++++++++++++
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+ create mode 100644 gcc/testsuite/gcc.dg/torture/pr128997.c
+
+diff --git a/gcc/cse.cc b/gcc/cse.cc
+--- a/gcc/cse.cc
++++ b/gcc/cse.cc
+@@ -2869,7 +2869,14 @@ canon_reg (rtx x, rtx_insn *insn)
+ 
+ 	    if (validate_subreg (GET_MODE (x), GET_MODE (inner),
+ 				 inner, SUBREG_BYTE (x)))
+-	      validate_change (insn, &SUBREG_REG (x), inner, 1);
++	      {
++		/* This is going to re-use the existing SUBREG
++		   expression, but the substitution may make the
++		   previously known promotion state invalid.  */
++		validate_change (insn, &SUBREG_REG (x), inner, 1);
++		if (GET_CODE (x) == SUBREG)
++		  SUBREG_PROMOTED_VAR_P (x) = 0;
++	      }
+ 	  }
+ 	return x;
+       }
+diff --git a/gcc/testsuite/gcc.dg/torture/pr128997.c b/gcc/testsuite/gcc.dg/torture/pr128997.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/torture/pr128997.c
+@@ -0,0 +1,19 @@
++/* { dg-do run { target int128 } } */
++
++int j, m;
++__int128 g;
++signed char v;
++int main(void) {
++  short x = 0;
++  if (!j)
++    g = 1 << 16;
++  for (; j; j++) {
++    v = m || x;
++    if (g == v)
++      x = v;
++  }
++  if ((int)(g >> 16) == 0)
++    __builtin_abort ();
++  __builtin_exit (0);
++}
++

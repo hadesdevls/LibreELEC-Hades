@@ -1,0 +1,374 @@
+From 49ba165647cf6eb42535527089326962d084f303 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:59:07 +0000
+Subject: [PATCH] [VideoPlayer] The length of a file whose times jump leaves
+ out each jump that playback meets
+
+The scan of a transport or program stream when it is opened (TimelineScan.h) finds the jumps of its times
+that show between two of the positions it reads. A smaller one (a part shorter than their distance, a jump
+forward smaller than it, two jumps that cancel out) cannot be told from a change of the bitrate without
+reading the whole file. Playback put it in the map of the parts when it crossed it (CheckContinuity()), but
+the length shown stayed the demuxer's: libavformat's time between the first and the last timestamps less the
+jumps of the scan, with the others counted as if they were played (312 s for 300 s of content whose times
+jump forward by 3, 4 and 5 s).
+
+And a jump met for the first time before a part that was already in the map (found by the scan, or by
+playback after a seek past this jump) was put in it without moving the parts after it: their player times
+went on as if it were not there. A seek into them landed early by the jump, and when playback crossed the
+next of them it did not know it and added a second part for it.
+
+CTimelineMap::Found() takes the gap of the jump, moves the parts after it in the file (by their bytes, else
+by their player time) back by it and adds it to their offsets, and keeps the gap of each part; FoundGap() is
+the sum of those that playback found and the scan did not. CDVDDemuxFFmpeg keeps the time between the first
+and the last timestamps of a file whose length is that, also where the scan found no jump, and
+TimelineLength() is it less the jumps of the scan and those of playback. CVideoPlayer::DemuxStreamLength()
+gives it to the length shown and kept in a bookmark (UpdatePlayState()), to the length of the source
+(GetSourceStreamLength(): the edit decision lists) and to the cache estimate, so the length is right as soon
+as playback crosses each jump. A file whose length does not come from its timestamps (Matroska, MP4, HLS, a
+stream without byte ranges) is as before.
+---
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 56 ++++++++++++-------
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |  7 +++
+ xbmc/cores/VideoPlayer/TimelineMap.h          | 53 +++++++++++++++---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 36 ++++++++++--
+ xbmc/cores/VideoPlayer/VideoPlayer.h          |  3 +
+ 5 files changed, 122 insertions(+), 33 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index ca31804..c48e143 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -3471,6 +3471,7 @@ void CDVDDemuxFFmpeg::ScanTimeline()
+   using namespace KODI::VIDEOPLAYER::TIMELINE_MAP;
+   m_timelineJumps.clear();
+   m_timelineLength = -1;
++  m_timelineSpan.reset();
+ 
+   AVFormatContext* ctx = m_pFormatContext;
+   if (!ctx || !ctx->pb || ctx->pb != m_ioContext || !m_pInput ||
+@@ -3605,27 +3606,27 @@ void CDVDDemuxFFmpeg::ScanTimeline()
+   ScanResult result;
+   if (opened)
+     result = CTimelineScan(reader, limits).Scan(begin, size);
+-  if (!result.jumps.empty())
+-  {
+-    m_timelineJumps = result.jumps;
+-    // from the first to the last timestamp
+-    double span = DVD_NOPTS_VALUE;
+-    if (ctx->duration > 0 && ctx->duration != AV_NOPTS_VALUE)
+-      span = static_cast<double>(ctx->duration) * DVD_TIME_BASE / AV_TIME_BASE;
+-    else if (ctx->start_time != AV_NOPTS_VALUE)
+-    {
+-      // libavformat found no duration (the last part has times before the first one): the end of the file
+-      double end = DVD_NOPTS_VALUE;
+-      reader.walk(std::max(begin, size - 1024 * 1024), size,
+-                  [&end](const Packet& p)
+-                  {
+-                    if (end == DVD_NOPTS_VALUE || p.dts + p.duration > end)
+-                      end = p.dts + p.duration;
+-                  });
+-      if (end != DVD_NOPTS_VALUE)
+-        span = end - static_cast<double>(ctx->start_time) * DVD_TIME_BASE / AV_TIME_BASE;
+-    }
+-    const double length = span != DVD_NOPTS_VALUE ? span - Gap(result.jumps) : 0.0;
++  m_timelineJumps = result.jumps;
++  // from the first to the last timestamp; also where no jump was found, for those that playback finds
++  // (TimelineLength())
++  if (ctx->duration > 0 && ctx->duration != AV_NOPTS_VALUE)
++    m_timelineSpan = static_cast<double>(ctx->duration) * DVD_TIME_BASE / AV_TIME_BASE;
++  else if (opened && ctx->start_time != AV_NOPTS_VALUE)
++  {
++    // libavformat found no duration (the last part has times before the first one): the end of the file
++    double end = DVD_NOPTS_VALUE;
++    reader.walk(std::max(begin, size - 1024 * 1024), size,
++                [&end](const Packet& p)
++                {
++                  if (end == DVD_NOPTS_VALUE || p.dts + p.duration > end)
++                    end = p.dts + p.duration;
++                });
++    if (end != DVD_NOPTS_VALUE)
++      m_timelineSpan = end - static_cast<double>(ctx->start_time) * DVD_TIME_BASE / AV_TIME_BASE;
++  }
++  if (!m_timelineJumps.empty() && m_timelineSpan)
++  {
++    const double length = *m_timelineSpan - Gap(m_timelineJumps);
+     if (length > 0.0)
+       m_timelineLength = static_cast<int>(DVD_TIME_TO_MSEC(length));
+   }
+@@ -3734,6 +3735,19 @@ int CDVDDemuxFFmpeg::GetStreamLength()
+   return (int)(m_pFormatContext->duration / (AV_TIME_BASE / 1000));
+ }
+ 
++// Hades: a jump of the times that ScanTimeline() did not see (shorter than the distance between two of the
++// positions it reads, or two jumps that cancel out) is met by playback, which puts it in its map
++// (KODI::VIDEOPLAYER::TIMELINE_MAP::CTimelineMap::FoundGap()): the length of the parts is the time between the
++// first and the last timestamps less every jump, those of the scan and those of playback
++int CDVDDemuxFFmpeg::TimelineLength(double found)
++{
++  if (found == 0.0 || !m_timelineSpan || !m_pFormatContext)
++    return GetStreamLength();
++  const double length =
++      *m_timelineSpan - KODI::VIDEOPLAYER::TIMELINE_MAP::Gap(m_timelineJumps) - found;
++  return length > 0.0 ? static_cast<int>(DVD_TIME_TO_MSEC(length)) : GetStreamLength();
++}
++
+ /**
+  * @brief Finds stream based on unique id
+  */
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 0373400..c593a3f 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -133,6 +133,10 @@ public:
+   //! SeekTime() does, so that TimelineJumps() is known before a seek at the start of playback
+   void PrepareTimeline();
+   int GetStreamLength() override;
++  //! Hades: the length of the parts of the file less also \p found, the sum of the jumps of its times that
++  //! playback met and ScanTimeline() did not find (DVD time); GetStreamLength() where the length of the file is
++  //! not the time between its first and last timestamps
++  int TimelineLength(double found);
+   CDemuxStream* GetStream(int iStreamId) const override;
+   std::vector<CDemuxStream*> GetStreams() const override;
+   int GetNrOfStreams() const override;
+@@ -476,6 +480,9 @@ protected:
+   void ScanTimeline();
+   std::vector<KODI::VIDEOPLAYER::TIMELINE_MAP::Jump> m_timelineJumps;
+   int m_timelineLength = -1;
++  //! Hades: the time between the first and the last timestamps of the file (DVD time), where its length is that
++  //! (MPEG-TS and MPEG-PS read by ScanTimeline())
++  std::optional<double> m_timelineSpan;
+   double m_startTime = 0;
+ #ifdef HAVE_LIBBLURAY
+   // Hades: the timeline of a Blu-ray playlist played directly (ConvertBlurayTimestamps())
+diff --git a/xbmc/cores/VideoPlayer/TimelineMap.h b/xbmc/cores/VideoPlayer/TimelineMap.h
+index aa1cbfa..3c01f63 100644
+--- a/xbmc/cores/VideoPlayer/TimelineMap.h
++++ b/xbmc/cores/VideoPlayer/TimelineMap.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
+@@ -45,12 +46,21 @@ namespace TIMELINE_MAP
+  * A part whose demuxer times are also those of another part (a file whose timestamps start again from the same value)
+  * is told by its place in the file (Bytes, the position of the input when the jump was found): Locate() says where
+  * a part lies, for a check after the seek.
++ *
++ * A jump that playback meets for the first time before a part already in the map (one found when the file was
++ * opened, TimelineScan.h, or by playback after a seek past this jump) moves the player times of every part after it
++ * in the file: they go on from the end of the part before, as playback now plays them (Found()). And the length of
++ * the parts is the time between the first and the last timestamps less every jump: the jumps that the scan of the
++ * file did not find, and playback did, are summed by FoundGap().
+  */
+ struct Segment
+ {
+   double from; //!< player time of its first packet (DVD time); the first part: -infinity
+   double offset; //!< demuxer time = player time + offset (DVD time)
+   int64_t bytes; //!< position of the input when it was found (-1: not known)
++  double gap =
++      0.0; //!< the jump that starts it: its offset less that of the part before it in the file
++  bool seeded = false; //!< found when the file was opened (Seed()), not by playback
+ };
+ 
+ //! within this, a jump found again is the one found before (DVD time: 1 s)
+@@ -74,10 +84,16 @@ public:
+   }
+ 
+   /*!
+-   * \brief A jump found: from the player time \p from on, the demuxer time is the player time plus \p offset
++   * \brief A jump found: from the player time \p from on, the demuxer time is the player time plus \p offset;
++   * \p gap is the jump (the new offset less the one of the part that playback was in)
+    * \return the offset to use: the one this jump had when it was found before, or \p offset
++   *
++   * The parts after a new jump in the file (by the bytes where every part has them, else by the player time) had
++   * player times that went on as if it were not there: they move back by its gap, and their offsets grow by as
++   * much, so that the player time of each part goes on from the end of the one before, as CheckContinuity() puts
++   * it when playback crosses them.
+    */
+-  double Found(double from, double offset, int64_t bytes)
++  double Found(double from, double offset, double gap, int64_t bytes)
+   {
+     for (auto& s : m_segments)
+     {
+@@ -90,10 +106,20 @@ public:
+         return s.offset;
+       }
+     }
+-    auto at = m_segments.begin();
+-    while (at != m_segments.end() && at->from <= from)
+-      ++at;
+-    m_segments.insert(at, {from, offset, bytes});
++
++    const bool byBytes = bytes >= 0 && std::all_of(m_segments.begin(), m_segments.end(),
++                                                   [](const Segment& s) { return s.bytes >= 0; });
++    for (Segment& s : m_segments)
++    {
++      if (std::isfinite(s.from) && (byBytes ? s.bytes > bytes : s.from > from))
++      {
++        s.from -= gap;
++        s.offset += gap;
++      }
++    }
++    m_segments.push_back({from, offset, bytes, gap, false});
++    std::stable_sort(m_segments.begin(), m_segments.end(),
++                     [](const Segment& x, const Segment& y) { return x.from < y.from; });
+     return offset;
+   }
+ 
+@@ -113,8 +139,21 @@ public:
+       const double from = j.end - offset;
+       offset += j.first - j.end;
+       if (from > m_segments.back().from)
+-        m_segments.push_back({from, offset, j.bytes});
++        m_segments.push_back({from, offset, j.bytes, j.first - j.end, true});
++    }
++  }
++
++  //! the sum of the jumps that playback found and Seed() did not have (DVD time): the length of the parts is the
++  //! length from the first and the last timestamps less this, and less the jumps of the scan
++  double FoundGap() const
++  {
++    double gap = 0.0;
++    for (const Segment& s : m_segments)
++    {
++      if (std::isfinite(s.from) && !s.seeded)
++        gap += s.gap;
+     }
++    return gap;
+   }
+ 
+   //! the part that holds the player time \p t
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 7cfccdc..3f542ea 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -877,6 +877,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
+   m_offset_pts = 0.0;
+   m_timeline.Reset(); // (Hades)
+   m_timelineSeeded = false; // (Hades)
++  m_timelineFoundApart = true; // (Hades)
+   OffsetReadAnew(); // (Hades)
+   m_playSpeed = DVD_PLAYSPEED_NORMAL;
+   m_streamPlayerSpeed = DVD_PLAYSPEED_NORMAL;
+@@ -1374,6 +1375,7 @@ bool CVideoPlayer::OpenDemuxStream()
+   m_timeline.Reset(); // (Hades)
+   OffsetReadAnew(); // (Hades)
+   m_timelineSeeded = false; // (Hades)
++  m_timelineFoundApart = true; // (Hades)
+   SeedTimeline();
+ 
+   if (m_updateStreamDetails)
+@@ -2026,6 +2028,7 @@ void CVideoPlayer::Prepare()
+   m_offset_pts = 0;
+   m_timeline.Reset(); // (Hades)
+   m_timelineSeeded = false; // (Hades)
++  m_timelineFoundApart = true; // (Hades)
+   OffsetReadAnew(); // (Hades)
+   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
+   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
+@@ -3041,7 +3044,7 @@ CacheInfo CVideoPlayer::GetCachingTimes()
+     return info;
+ 
+   double queueTime = GetQueueTime();
+-  double play_sbp = DVD_MSEC_TO_TIME(m_pDemuxer->GetStreamLength()) / length;
++  double play_sbp = DVD_MSEC_TO_TIME(DemuxStreamLength()) / length; // (Hades: DemuxStreamLength())
+   double queued = 1000.0 * queueTime / play_sbp;
+ 
+   info.level = 0.0;
+@@ -3812,11 +3815,17 @@ void CVideoPlayer::SeedTimeline()
+   if (ffmpeg && !ffmpeg->TimelineReady())
+     return;
+   m_timelineSeeded = true;
+-  if (!ffmpeg || m_pInputStream->GetIPosTime() || m_timeline.HasJumps())
++  if (!ffmpeg || m_pInputStream->GetIPosTime())
+     return;
+   const auto jumps = ffmpeg->TimelineJumps();
+   if (jumps.empty())
+     return;
++  if (m_timeline.HasJumps())
++  {
++    // (the jumps that playback found can be those of the demuxer, which its length has already)
++    m_timelineFoundApart = false;
++    return;
++  }
+   m_timeline.Seed(jumps);
+   CLog::Log(LOGDEBUG, "VideoPlayer: the file has {} parts, known before playback meets them",
+             m_timeline.Parts());
+@@ -3883,7 +3892,7 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
+       // (KODI::VIDEOPLAYER::TIMELINE_MAP)
+       if (!m_pInputStream->GetIPosTime())
+         correction = m_timeline.Found(pPacket->dts - correction, m_offset_pts + correction,
+-                                      LastPacketPosition()) -
++                                      correction, LastPacketPosition()) -
+                      m_offset_pts;
+       m_offset_pts += correction;
+       UpdateCorrection(pPacket, correction);
+@@ -3928,6 +3937,23 @@ std::chrono::milliseconds CVideoPlayer::GetEdlTime(const CCurrentStream& current
+   return std::chrono::milliseconds(DVD_TIME_TO_MSEC(current.dts + m_offset_pts));
+ }
+ 
++// Hades: the demuxer's length of the file, less also the jumps of its times that playback has met and the scan
++// of the file did not find (KODI::VIDEOPLAYER::TIMELINE_MAP::CTimelineMap::FoundGap(),
++// CDVDDemuxFFmpeg::TimelineLength()): the length shown is right as soon as playback crosses each one
++int CVideoPlayer::DemuxStreamLength() const
++{
++  if (!m_pDemuxer)
++    return 0;
++  if (m_timelineFoundApart && m_pInputStream && !m_pInputStream->GetIPosTime())
++  {
++    const double found = m_timeline.FoundGap();
++    auto* ffmpeg = dynamic_cast<CDVDDemuxFFmpeg*>(m_pDemuxer.get());
++    if (found != 0.0 && ffmpeg)
++      return ffmpeg->TimelineLength(found);
++  }
++  return m_pDemuxer->GetStreamLength();
++}
++
+ std::chrono::milliseconds CVideoPlayer::GetSourceStreamLength() const
+ {
+   // Sources played through an input stream that provides its own timings (eg. bluray:// and
+@@ -3935,7 +3961,7 @@ std::chrono::milliseconds CVideoPlayer::GetSourceStreamLength() const
+   // GetStreamLength() reports 0. Fall back to the input stream, which knows the real length.
+   if (m_pDemuxer)
+   {
+-    if (const auto length{std::chrono::milliseconds(m_pDemuxer->GetStreamLength())}; length > 0ms)
++    if (const auto length{std::chrono::milliseconds(DemuxStreamLength())}; length > 0ms)
+       return length;
+   }
+ 
+@@ -8295,7 +8321,7 @@ void CVideoPlayer::UpdatePlayState(double timeout)
+ 
+   if (m_pDemuxer)
+   {
+-    const std::chrono::milliseconds rawStreamLength{m_pDemuxer->GetStreamLength()};
++    const std::chrono::milliseconds rawStreamLength{DemuxStreamLength()}; // (Hades)
+ 
+     state.chapters.clear();
+     state.rawChapters.clear();
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index d98b9aa..626e0db 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -602,6 +602,7 @@ protected:
+   bool CheckSceneSkip(const CCurrentStream& current);
+   std::chrono::milliseconds GetEdlTime(const CCurrentStream& current) const;
+   std::chrono::milliseconds GetSourceStreamLength() const;
++  int DemuxStreamLength() const;
+   bool CheckPlayerInit(CCurrentStream& current);
+   void UpdateCorrection(DemuxPacket* pkt, double correction);
+   void UpdateTimestamps(CCurrentStream& current, DemuxPacket* pPacket);
+@@ -814,6 +815,8 @@ protected:
+   KODI::VIDEOPLAYER::TIMELINE_MAP::CTimelineMap m_timeline;
+   //! Hades: the parts found by the demuxer are in m_timeline, or none will be (SeedTimeline())
+   bool m_timelineSeeded{false};
++  //! Hades: the jumps that playback put in m_timeline are not in the demuxer's length (DemuxStreamLength())
++  bool m_timelineFoundApart{true};
+   void SeedTimeline();
+ 
+   CDVDMessageQueue m_messenger;
+-- 
+2.53.0
+

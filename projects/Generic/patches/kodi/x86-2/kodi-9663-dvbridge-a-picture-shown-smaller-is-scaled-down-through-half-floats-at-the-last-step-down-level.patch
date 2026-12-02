@@ -1,0 +1,93 @@
+From f4d837ccdb3607e8b2c307ca223b83470840ef14 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:01:21 +0000
+Subject: [PATCH] [dvbridge] A picture shown smaller is scaled down through
+ half floats at the last step-down level
+
+A 3D video in Dolby Vision (MV-HEVC, profile 20) rebuilt as SDR at 47.952
+pictures a second on a Radeon 780M did not keep up at any fidelity
+step-down level: each 3840x2160 view drawn into 960x1080 of a 1080p side
+by side frame took 9.3 ms of GPU time (a user's kodi.log), 18.6 ms for the
+two views of a frame against the 13.3 ms a frame of a 60 Hz output may
+take, and level 3 saved only 1.8 ms of 23.8. Most of that time is not the
+reconstruction but the colour of every sample decoded into a 3840x2160
+texture of 32-bit floats (3.4 ms) that the scaler then reads twice (3.5 and
+1.3 ms): it is bound by the bytes written and read.
+
+At the last level (3), which is taken only where the graphics are measured
+not to keep up, a picture shown smaller than it is is now decoded and
+scaled down through textures of half floats (min_fbo_precision 16 instead
+of 32), half the bytes of those passes. It is still scaled in linear light.
+Level 0 and every picture drawn at its size or larger are drawn as before.
+
+Measured on the fidelity bench (zink on lavapipe), pictures 51 and 1440 of
+the FEL stream, with and without the enhancement layer, mapped to SDR, into
+960x1080, 1920x1080 and 3840x2160: level 0 the same bytes at every size,
+level 3 at 3840x2160 the same bytes; level 3 into 960x1080 and 1920x1080
+against level 3 before: 1.8-2.7 % of the pixels differ, by 1 code of 1023
+(2 at most) on picture 51, and on picture 1440 25 % by 1 code and 0.01-0.02 %
+by 8 to 19 codes (PSNR 69.9-82.5 dB); against level 0 the largest difference
+stays that of level 3 before (29 to 170 codes, its bilinear chroma). What it
+saves on a graphics chip is not measured here.
+---
+ tools/dvbridge/dvbridge_render.c               | 13 +++++++++++++
+ tools/dvbridge/dvbridge_render.h               |  4 +++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp |  3 ++-
+ 3 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index e14256a..2ffe1b9 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -3427,6 +3427,19 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     bool ccm_composed = false;
+     struct pl_render_params params = base_params(r, &ccm_composed, plain ? 0 : r->step);
+     params.min_fbo_precision = 32;
++    /* Hades: at the last step-down level, a picture shown smaller than it is (an eye of a 3D video, a 3840x2160
++     * picture on a smaller output) is decoded and scaled down through textures of half floats instead of floats:
++     * its colour is decoded at the size of the picture into a texture that the scaler then reads twice, the most
++     * of the GPU time of such a picture (on a Radeon 780M, 3.4 + 3.5 + 1.3 ms of the 9.3 ms of a 3840x2160 eye
++     * into 960x1080), and half the bytes are written and read. Scaled in linear light as before: measured on the
++     * fidelity bench against level 3 with floats, pictures 51 and 1440 of the FEL stream with and without the
++     * layer, mapped to SDR, into 960x1080 and 1920x1080, the largest difference does not change (30 to 170 codes
++     * of 1023, the bilinear chroma of level 3), 1 to 12 % more of the pixels differ from level 0, nearly all by
++     * one code, and the PSNR against level 0 goes from 68.0-69.6 to 66.7-68.9 dB. Never at another level, nor
++     * into the tunnel, nor for a picture drawn at its size or larger. */
++    if (!plain && !tunnel && r->step >= DVBRIDGE_STEP_LEVELS - 1 &&
++        (view.dst_width < view.src_x1 - view.src_x0 || view.dst_height < view.src_y1 - view.src_y0))
++        params.min_fbo_precision = 16;
+     /* (a plain picture is no Dolby Vision one: libplacebo looks at this only for one) */
+     if (plain)
+         params.dovi_ccm_bl_transfer = PL_COLOR_TRC_UNKNOWN;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 434b80a..bf57ea4 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -472,7 +472,9 @@ bool dvbridge_render_reused(const struct dvbridge_renderer *renderer);
+  *   1: the luma of the enhancement layer between columns from the two nearest samples (8 taps:
+  *      25 million fetches fewer);
+  *   2: also between rows, and its chroma between columns (39 million);
+- *   3: also the composed chroma scaled up bilinearly (106 million, a pass fewer).
++ *   3: also the composed chroma scaled up bilinearly (106 million, a pass fewer); and, with either composer, a
++ *      picture shown smaller than it is decoded and scaled down through textures of half floats (half the bytes
++ *      of its largest passes; dvbridge_render_hdr10()).
+  * Measured the same way, on the composer's planes: levels 1 and 2 change nothing where the
+  * enhancement layer is flat (pictures 3 and 27), and on picture 51 11.7 % and 34.3 % of the
+  * pixels of the active picture, by 12 codes at most; level 3 changes 2.1 % to 47.8 %, up to 331
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 49aa521..b5c26e2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -10319,7 +10319,8 @@ const char* DVStepWhat(int level, bool ccm)
+         return "the enhancement layer is resampled from the two nearest samples";
+       default:
+         return "the enhancement layer is resampled from the two nearest samples, and the composed "
+-               "chroma is scaled up bilinearly";
++               "chroma is scaled up bilinearly; a picture shown smaller than it is is scaled down "
++               "through textures of half floats";
+     }
+   }
+   switch (level)
+-- 
+2.53.0
+

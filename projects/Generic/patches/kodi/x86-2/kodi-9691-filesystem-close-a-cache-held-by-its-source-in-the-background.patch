@@ -1,0 +1,294 @@
+From 8e79b4a4690623a7fc68569428b059bc4266c0b2 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:56:18 +0000
+Subject: [PATCH] [filesystem] Close a cache held by its source in the
+ background
+
+A cached file (CFileCache: video and music from a network share, HTTP,
+or a disk with the "all" buffer mode) is closed by its reader, and its
+close waited for the cache thread to stop. That thread stops at its next
+look at the stop flag, within a few ms, unless it is inside a call to
+its source that does not return: libsmbclient and libnfs block in a read
+until the server answers or the client gives up (30 s and more while
+the file is reopened). A player that stops closes its file on its own
+thread, and CVideoPlayer::CloseFile() waits for that thread on the
+thread of the interface: with the server of the playing video stopped,
+Stop froze the interface for 47 s in QEMU, under
+CVideoPlayer::CloseFile().
+
+CFile::Close() now asks the cache to stop and waits for it for 250 ms
+(CFileCache::CloseUnlessHeld()). If the thread is still held, the cache
+(its thread, its source and its memory) is given to a thread of its own
+that closes and frees it once the source returns
+(CFileCache::CloseInBackground()), and the reader goes on. The pointers
+the reader gave the cache for its own reads (READ_ABORT, READ_WAIT) are
+dropped before, as only the reader's reads use them. A cache that stops
+within the 250 ms is closed as before, on the reader's thread.
+
+Lifetimes: CFile gives up its only pointer to the cache, and the closing
+thread owns it until it is freed. A file of the same server opened in
+the meantime waits for the client's lock in its own thread, as any other
+use of that client does. Kodi, closing, waits for the closes left
+(CFileCache::FinishClosing(), at most the longer of the SMB and NFS
+timeouts and 2 s) before the SMB and NFS clients go away, as the
+readings of Matroska editions and subtitle searches already do; once it
+is closing, a close is not sent to the background any more. Memory: the
+cache of the stopped file stays allocated until its source returns.
+---
+ xbmc/application/Application.cpp |   4 +
+ xbmc/filesystem/File.cpp         |  12 ++-
+ xbmc/filesystem/FileCache.cpp    | 144 +++++++++++++++++++++++++++++++
+ xbmc/filesystem/FileCache.h      |  22 +++++
+ 4 files changed, 181 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index f6610fa..08d8b77 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -67,6 +67,7 @@
+ #include "filesystem/DirectoryCache.h"
+ #include "filesystem/DllLibCurl.h"
+ #include "filesystem/File.h"
++#include "filesystem/FileCache.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "network/DNSNameCache.h"
+ #include "network/NetworkFileItemClassify.h"
+@@ -2364,6 +2365,9 @@ bool CApplication::Stop(int exitCode)
+     SUBTITLE_SEEK::StopSearches();
+     // and the scans of the titles of a disc for soft telecine (3 s at most, at once with none)
+     CDiscSoftTelecineScan::StopAll();
++    // and the files whose close was left to the background, their source not answering, before the
++    // SMB and NFS clients go away (CFileCache::CloseInBackground())
++    XFILE::CFileCache::FinishClosing();
+ 
+     steps.Step("messages");
+     CServiceBroker::GetAppMessenger()->Cleanup();
+diff --git a/xbmc/filesystem/File.cpp b/xbmc/filesystem/File.cpp
+index 8cd4426..bdf586a 100644
+--- a/xbmc/filesystem/File.cpp
++++ b/xbmc/filesystem/File.cpp
+@@ -672,7 +672,17 @@ void CFile::Close()
+   try
+   {
+     if (m_pFile)
+-      m_pFile->Close();
++    {
++      // Hades: a cache whose thread is held in a call to its source (a server that stopped
++      // answering) is closed in the background: whoever closes (a player that stops, which the
++      // interface waits for) does not wait for the network
++      auto* cache = dynamic_cast<CFileCache*>(m_pFile.get());
++      if (!cache)
++        m_pFile->Close();
++      else if (!cache->CloseUnlessHeld())
++        CFileCache::CloseInBackground(
++            std::unique_ptr<CFileCache>(static_cast<CFileCache*>(m_pFile.release())));
++    }
+ 
+     m_pBuffer.reset();
+     m_pFile.reset();
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index 82da74e..427a772 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -12,6 +12,7 @@
+ #include "File.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/SystemClock.h"
+@@ -26,10 +27,13 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <condition_variable>
+ #include <cstdlib>
+ #include <inttypes.h>
+ #include <memory>
+ #include <stdexcept>
++#include <system_error>
++#include <thread>
+ 
+ #ifdef TARGET_POSIX
+ #include "platform/posix/ConvUtils.h"
+@@ -1085,3 +1089,143 @@ int CFileCache::IoControl(IOControl request, void* param)
+ 
+   return -1;
+ }
++
++namespace
++{
++//! Hades: how long whoever closes a cached file waits for the cache thread to stop. The thread stops
++//! at its next look at m_bStop, within a few ms; only a call to its source that does not return (a
++//! server that stopped answering: SMB, NFS) holds it longer, until the source answers or its client
++//! gives up (CFileCache::CloseUnlessHeld()).
++constexpr auto CLOSE_WAIT = std::chrono::milliseconds(250);
++
++//! Hades: the caches being closed on threads of their own (CFileCache::CloseInBackground()). Never
++//! freed, so that a close that outlives CFileCache::FinishClosing() does not touch a freed object.
++struct BackgroundCloses
++{
++  std::mutex lock;
++  std::condition_variable ended;
++  int count = 0;
++  bool finishing = false; //!< Kodi is closing: no close goes to the background any more
++};
++
++BackgroundCloses& Closes()
++{
++  static BackgroundCloses* closes = new BackgroundCloses;
++  return *closes;
++}
++} // namespace
++
++bool CFileCache::CloseUnlessHeld()
++{
++  // told to stop, without waiting, and then waited for a moment
++  StopThread(false);
++  if (IsRunning() && !Join(CLOSE_WAIT))
++  {
++    // the reader goes away with its file: what it gave for its reads is not kept (only its reads,
++    // on its own thread, use it)
++    m_readAbort = nullptr;
++    m_readWait = nullptr;
++    return false;
++  }
++  Close();
++  return true;
++}
++
++void CFileCache::CloseInBackground(std::unique_ptr<CFileCache> cache)
++{
++  if (!cache)
++    return;
++
++  BackgroundCloses& closes = Closes();
++  {
++    std::unique_lock lock(closes.lock);
++    if (closes.finishing)
++    {
++      lock.unlock();
++      CLog::Log(LOGINFO, "CFileCache::{} - <{}> Kodi is closing: the file is closed now",
++                __FUNCTION__, cache->m_sourcePath);
++      cache->Close();
++      return;
++    }
++    ++closes.count;
++  }
++
++  const std::string path = cache->m_sourcePath;
++  CLog::Log(LOGINFO,
++            "CFileCache::{} - <{}> the cache did not stop within {} ms, held in a call to its "
++            "source: the file is closed in the background, once the source answers or its client "
++            "gives up",
++            __FUNCTION__, path, CLOSE_WAIT.count());
++  try
++  {
++    std::thread(
++        [cache = std::move(cache), path]() mutable
++        {
++          const auto start = std::chrono::steady_clock::now();
++          try
++          {
++            cache->Close();
++            cache.reset();
++          }
++          catch (...)
++          {
++            CLog::Log(LOGERROR, "CFileCache::CloseInBackground - <{}> unhandled exception", path);
++          }
++          CLog::Log(LOGINFO, "CFileCache::CloseInBackground - <{}> closed, {} ms later", path,
++                    std::chrono::duration_cast<std::chrono::milliseconds>(
++                        std::chrono::steady_clock::now() - start)
++                        .count());
++          BackgroundCloses& closes = Closes();
++          {
++            std::unique_lock lock(closes.lock);
++            --closes.count;
++          }
++          closes.ended.notify_all();
++        })
++        .detach();
++  }
++  catch (const std::system_error& e)
++  {
++    // no thread: the cache went with the function that was to close it, which closed it here
++    CLog::Log(LOGERROR,
++              "CFileCache::{} - <{}> no thread to close the file ({}): it was closed here",
++              __FUNCTION__, path, e.what());
++    {
++      std::unique_lock lock(closes.lock);
++      --closes.count;
++    }
++    closes.ended.notify_all();
++  }
++}
++
++void CFileCache::FinishClosing()
++{
++  BackgroundCloses& closes = Closes();
++  std::unique_lock lock(closes.lock);
++  closes.finishing = true;
++  if (closes.count == 0)
++    return;
++
++  // a call to a server that does not answer returns at the timeout of its client (SMB, NFS)
++  int64_t timeout = 30;
++  if (const auto component = CServiceBroker::GetSettingsComponent(); component)
++  {
++    const auto advanced = component->GetAdvancedSettings();
++    if (advanced)
++      timeout = std::max<int64_t>(advanced->m_sambaclienttimeout,
++                                  static_cast<int64_t>(advanced->m_nfsTimeout));
++  }
++  const std::chrono::seconds limit(timeout + 2);
++  CLog::Log(LOGINFO,
++            "CFileCache::{} - {} file(s) closing in the background: waited for (at most {} s)",
++            __FUNCTION__, closes.count, limit.count());
++  const auto start = std::chrono::steady_clock::now();
++  if (closes.ended.wait_for(lock, limit, [&closes] { return closes.count == 0; }))
++    CLog::Log(LOGINFO, "CFileCache::{} - closed in {} ms", __FUNCTION__,
++              std::chrono::duration_cast<std::chrono::milliseconds>(
++                  std::chrono::steady_clock::now() - start)
++                  .count());
++  else
++    CLog::Log(LOGWARNING, "CFileCache::{} - {} file(s) did not close within {} s: left",
++              __FUNCTION__, closes.count, limit.count());
++}
+diff --git a/xbmc/filesystem/FileCache.h b/xbmc/filesystem/FileCache.h
+index 6dd0868..975145b 100644
+--- a/xbmc/filesystem/FileCache.h
++++ b/xbmc/filesystem/FileCache.h
+@@ -61,6 +61,28 @@ public:
+     void OnExit() override;
+     void StopThread(bool bWait = true) override;
+ 
++    /*!
++     * \brief Hades: close the file, unless the cache thread is held in a call to its source (a
++     *        server that stopped answering) for longer than a moment
++     * \return true when the file is closed; false when the thread was told to stop but is still
++     *         held: then whoever closes does not wait for the network, and gives the cache to
++     *         CloseInBackground()
++     */
++    bool CloseUnlessHeld();
++
++    /*!
++     * \brief Hades: close and free, on a thread of its own, a cache that CloseUnlessHeld() could not
++     *        close, once its source answers or the client of the source gives up. Once Kodi is
++     *        closing (FinishClosing()), the cache is closed at once, on the caller's thread.
++     */
++    static void CloseInBackground(std::unique_ptr<CFileCache> cache);
++
++    /*!
++     * \brief Hades: Kodi is closing: wait for the caches that CloseInBackground() is closing, before
++     *        the SMB and NFS clients go away (at most the longer of their timeouts, and 2 s)
++     */
++    static void FinishClosing();
++
+     // IFIle methods
+     bool Open(const CURL& url) override;
+     void Close() override;
+-- 
+2.53.0
+

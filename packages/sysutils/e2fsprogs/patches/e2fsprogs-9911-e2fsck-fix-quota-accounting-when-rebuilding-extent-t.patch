@@ -1,0 +1,166 @@
+From 00f2c79b4d3284f4ae01a28ff498d67b0d9452a2 Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Tue, 1 Dec 2026 13:55:27 -0500
+Subject: [PATCH] e2fsck: fix quota accounting when rebuilding extent trees
+
+rewrite_extent_replay() had two quota accounting bugs when Pass 1E
+rebuilds or converts an inode's extent tree:
+
+1. For freed extent tree and indirect blocks it called quota_data_sub()
+   with list->blocks_freed * ctx->fs->blocksize instead of
+   EXT2_CLUSTER_SIZE(ctx->fs->super).  On bigalloc filesystems every
+   extent tree or indirect block occupies a full cluster, as reflected
+   by ext2fs_block_alloc_stats2(), ext2fs_iblk_sub_blocks(), and the
+   matching quota_data_add(..., delta << 9) for newly allocated extent
+   tree blocks.  Pass 1E therefore under-credited freed clusters and
+   corrupted on-disk quota usage.
+
+2. It adjusted quota unconditionally without matching Pass 1's inode
+   exclusion filter.  Although e2fsck_rebuild_extents_later() skips
+   reserved inodes below s_first_ino, s_orphan_file_inum,
+   s_prj_quota_inum, and EXT4_EA_INODE_FL inodes are >= s_first_ino and
+   were never charged in Pass 1, so rebuilding them in Pass 1E corrupted
+   ID 0's quota usage even on non-bigalloc filesystems.
+
+Extract the Pass 1 quota-eligibility predicate into
+e2fsck_inode_counts_for_quota() in e2fsck/quota.c, use it across the
+existing open-coded checks in pass1.c, pass2.c, and rehash.c, and use
+it with cluster-sized units in rewrite_extent_replay().
+
+Add a regression test (f_extents_rebuild_quota) covering bigalloc Pass
+1E tree collapse, bigalloc block-mapped-to-extent conversion, and Pass
+1E on excluded orphan_file and project quota inodes, and remove the
+redundant setup e2fsck pass from f_bigalloc_orphan_extents_depth that
+worked around this bug.
+
+(cherry picked from commit 00f2c79b4d3284f4ae01a28ff498d67b0d9452a2
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/e2fsck.h  |  2 ++
+ e2fsck/extents.c | 13 ++++++++++---
+ e2fsck/pass1.c   |  5 +----
+ e2fsck/pass2.c   |  5 +----
+ e2fsck/quota.c   | 14 ++++++++++++++
+ e2fsck/rehash.c  |  5 +----
+ 6 files changed, 29 insertions(+), 15 deletions(-)
+
+diff --git a/e2fsck/e2fsck.h b/e2fsck/e2fsck.h
+index c17dff4..60ca69d 100644
+--- a/e2fsck/e2fsck.h
++++ b/e2fsck/e2fsck.h
+@@ -601,6 +601,8 @@ extern void set_up_logging(e2fsck_t ctx);
+ /* quota.c */
+ extern void e2fsck_hide_quota(e2fsck_t ctx);
+ extern void e2fsck_validate_quota_inodes(e2fsck_t ctx);
++extern int e2fsck_inode_counts_for_quota(ext2_filsys fs, ext2_ino_t ino,
++					 const struct ext2_inode *inode);
+ 
+ /* pass1.c */
+ extern errcode_t e2fsck_setup_icount(e2fsck_t ctx, const char *icount_name,
+diff --git a/e2fsck/extents.c b/e2fsck/extents.c
+index 24ba936..b36a0cb 100644
+--- a/e2fsck/extents.c
++++ b/e2fsck/extents.c
+@@ -270,14 +270,21 @@ static errcode_t rewrite_extent_replay(e2fsck_t ctx, struct extent_list *list,
+ #endif
+ 	struct ext2fs_extent	*ex, extent;
+ 	blk64_t			start_val, delta;
++	int			update_quota;
+ 
+ 	/* Reset extent tree */
+ 	inode->i_flags &= ~EXT4_EXTENTS_FL;
+ 	memset(inode->i_block, 0, sizeof(inode->i_block));
+ 
++	update_quota = ctx->qctx &&
++		e2fsck_inode_counts_for_quota(ctx->fs, list->ino,
++					      EXT2_INODE(inode));
++
+ 	/* Make a note of freed blocks */
+-	quota_data_sub(ctx->qctx, inode, list->ino,
+-		       list->blocks_freed * ctx->fs->blocksize);
++	if (update_quota && list->blocks_freed)
++		quota_data_sub(ctx->qctx, inode, list->ino,
++			       list->blocks_freed *
++			       EXT2_CLUSTER_SIZE(ctx->fs->super));
+ 	retval = ext2fs_iblk_sub_blocks(ctx->fs, EXT2_INODE(inode),
+ 					list->blocks_freed);
+ 	if (retval)
+@@ -334,7 +341,7 @@ static errcode_t rewrite_extent_replay(e2fsck_t ctx, struct extent_list *list,
+ 
+ 	delta = ext2fs_get_stat_i_blocks(ctx->fs, EXT2_INODE(inode)) -
+ 		start_val;
+-	if (delta)
++	if (update_quota && delta)
+ 		quota_data_add(ctx->qctx, inode, list->ino, delta << 9);
+ 
+ #if defined(DEBUG) || defined(DEBUG_SUMMARY)
+diff --git a/e2fsck/pass1.c b/e2fsck/pass1.c
+index 2fc3bdd..78e824e 100644
+--- a/e2fsck/pass1.c
++++ b/e2fsck/pass1.c
+@@ -3670,10 +3670,7 @@ static void check_blocks(e2fsck_t ctx, struct problem_context *pctx,
+ 		}
+ 	}
+ 
+-	if (ino != quota_type2inum(PRJQUOTA, fs->super) &&
+-	    ino != fs->super->s_orphan_file_inum &&
+-	    (ino == EXT2_ROOT_INO || ino >= EXT2_FIRST_INODE(ctx->fs->super)) &&
+-	    !(inode->i_flags & EXT4_EA_INODE_FL)) {
++	if (e2fsck_inode_counts_for_quota(fs, ino, inode)) {
+ 		quota_data_add(ctx->qctx, (struct ext2_inode_large *) inode,
+ 			       ino,
+ 			       pb.num_blocks * EXT2_CLUSTER_SIZE(fs->super));
+diff --git a/e2fsck/pass2.c b/e2fsck/pass2.c
+index 036c002..760ba08 100644
+--- a/e2fsck/pass2.c
++++ b/e2fsck/pass2.c
+@@ -1946,10 +1946,7 @@ static void deallocate_inode(e2fsck_t ctx, ext2_ino_t ino, char* block_buf)
+ 		return;
+ 	}
+ 
+-	if ((ino != quota_type2inum(PRJQUOTA, fs->super)) &&
+-	    (ino != fs->super->s_orphan_file_inum) &&
+-	    (ino == EXT2_ROOT_INO || ino >= EXT2_FIRST_INODE(ctx->fs->super)) &&
+-	    !(inode.i_flags & EXT4_EA_INODE_FL)) {
++	if (e2fsck_inode_counts_for_quota(fs, ino, EXT2_INODE(&inode))) {
+ 		if (del_block.num > 0)
+ 			quota_data_sub(ctx->qctx, &inode, ino,
+ 				       del_block.num * EXT2_CLUSTER_SIZE(fs->super));
+diff --git a/e2fsck/quota.c b/e2fsck/quota.c
+index f9b68c9..2317793 100644
+--- a/e2fsck/quota.c
++++ b/e2fsck/quota.c
+@@ -125,3 +125,17 @@ void e2fsck_validate_quota_inodes(e2fsck_t ctx)
+ 		}
+ 	}
+ }
++
++/*
++ * Return non-zero if @ino is accounted for in quota usage.  Keep this in sync
++ * with pass 1's check_blocks() and every later pass that updates quota.
++ */
++int e2fsck_inode_counts_for_quota(ext2_filsys fs, ext2_ino_t ino,
++				  const struct ext2_inode *inode)
++{
++	return ino != quota_type2inum(PRJQUOTA, fs->super) &&
++	       ino != fs->super->s_orphan_file_inum &&
++	       (ino == EXT2_ROOT_INO ||
++		ino >= EXT2_FIRST_INODE(fs->super)) &&
++	       !(inode->i_flags & EXT4_EA_INODE_FL);
++}
+diff --git a/e2fsck/rehash.c b/e2fsck/rehash.c
+index 3116e9c..2ee1a86 100644
+--- a/e2fsck/rehash.c
++++ b/e2fsck/rehash.c
+@@ -1046,10 +1046,7 @@ resort:
+ 		goto errout;
+ 
+ 	if ((osize > EXT2_I_SIZE(&inode)) &&
+-	    (ino != quota_type2inum(PRJQUOTA, fs->super)) &&
+-	    (ino != fs->super->s_orphan_file_inum) &&
+-	    (ino == EXT2_ROOT_INO || ino >= EXT2_FIRST_INODE(ctx->fs->super)) &&
+-	    !(inode.i_flags & EXT4_EA_INODE_FL)) {
++	    e2fsck_inode_counts_for_quota(fs, ino, EXT2_INODE(&inode))) {
+ 		quota_data_sub(ctx->qctx, &inode,
+ 			       ino, osize - EXT2_I_SIZE(&inode));
+ 	}

@@ -1,0 +1,41 @@
+From 6b50f8462de6f0d89fef8114ef8ebb0e34ff92ab Mon Sep 17 00:00:00 2001
+From: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+Date: Sat, 21 Nov 2026 05:47:06 +1000
+Subject: [PATCH] nfs4: resolve a path that normalizes to "" to "/"
+
+nfs_normalize_path() checks for an empty result before it applies the
+trailing "/." and "/string/.." rules, so "/." and "/x/.." come back as
+"". NFSv3 treats that as the root, but in NFSv4 data_split_path() did
+strrchr(path, '/') on it, got NULL, and wrote through it.
+
+Opening a symlink to "." in the export root, or one to "x/.." anywhere,
+got there via nfs4_open_readlink_cb() against any server, as did
+passing "/." to open, mkdir or the other split-path calls.
+
+Both of those paths name the root, so make nfs4_resolve_path() return
+"/" for them.
+
+Reported-by: Kun-Wei Wu <kunweiwu2004@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+(cherry picked from commit 6b50f8462de6f0d89fef8114ef8ebb0e34ff92ab)
+---
+ lib/nfs_v4.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/lib/nfs_v4.c b/lib/nfs_v4.c
+index 00aab920809eb5c5b25ae82830e054395f75a780..0adba68f09ba7c962617b5b80b1c81529d9b8ca5 100644
+--- a/lib/nfs_v4.c
++++ b/lib/nfs_v4.c
+@@ -288,6 +288,11 @@ nfs4_resolve_path(struct nfs_context *nfs, const char *path)
+                 free(new_path);
+                 return NULL;
+         }
++        /* "/." and "/x/.." normalize to "" */
++        if (new_path[0] == '\0') {
++                new_path[0] = '/';
++                new_path[1] = '\0';
++        }
+ 
+         return new_path;
+ }

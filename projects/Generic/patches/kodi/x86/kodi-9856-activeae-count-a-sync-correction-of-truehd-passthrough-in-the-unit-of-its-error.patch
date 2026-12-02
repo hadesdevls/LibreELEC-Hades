@@ -1,4 +1,4 @@
-From ceeb4c123e79c82f512428918b4a7773c15bb98c Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 11 Nov 2026 22:56:42 +0000
 Subject: [PATCH] ActiveAE: count a sync correction of TrueHD passthrough in
@@ -27,15 +27,20 @@ Measured in a host harness that runs SyncStream() and CSyncError as they are, wi
 measurement, its accounting of the sink and an ALSA sink around them: from 100, 300 and 600 ms
 ahead or behind, at start, after a seek or a jump of the clock, TrueHD ended 41 to 219 ms off (41 to
 104 ms with the player moving its clock), and ends within 21 ms now.
+
+[On Kodi cbe6334: IsTrueHDPassthrough(), which 9d8fc923f211 put back
+inline as RunStages() was its only user, is a function again, for
+SyncStream().]
 ---
  xbmc/cores/AudioEngine/CMakeLists.txt         |  3 +-
- .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 49 ++++++++++++++-----
- .../cores/AudioEngine/Utils/TrueHDSyncScale.h | 19 +++++++
- 3 files changed, 57 insertions(+), 14 deletions(-)
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 58 ++++++++++++++-----
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  1 +
+ .../cores/AudioEngine/Utils/TrueHDSyncScale.h | 19 ++++++
+ 4 files changed, 65 insertions(+), 16 deletions(-)
  create mode 100644 xbmc/cores/AudioEngine/Utils/TrueHDSyncScale.h
 
 diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
-index 73bf306..2ffcce5 100644
+index 73bf3067ce511c7cb3e3b51a1e5dd1523518f81b..2ffcce5b4ff9092fa07a3385d32e587bc56e8a72 100644
 --- a/xbmc/cores/AudioEngine/CMakeLists.txt
 +++ b/xbmc/cores/AudioEngine/CMakeLists.txt
 @@ -58,7 +58,8 @@ set(HEADERS AEResampleFactory.h
@@ -49,7 +54,7 @@ index 73bf306..2ffcce5 100644
  if(TARGET ${APP_NAME_LC}::Alsa)
    list(APPEND SOURCES Sinks/AESinkALSA.cpp
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index 2518885..01f0598 100644
+index 615bfd651336fbaa9f918fed426919598162cf0b..1f9641615cc34ca7540079089754e1ca48fd279f 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 @@ -24,6 +24,7 @@
@@ -60,7 +65,17 @@ index 2518885..01f0598 100644
  #include "cores/DataCacheCore.h"
  #include "settings/AdvancedSettings.h"
  #include "settings/Settings.h"
-@@ -2338,7 +2339,7 @@ bool CActiveAE::RunStages()
+@@ -2303,8 +2304,7 @@ bool CActiveAE::RunStages()
+ 
+   // TrueHD is very jumpy, meaning the frames don't come in equidistantly. They are only smoothed
+   // at the end when the IEC packing happens. Therefore adjust earlier.
+-  const bool isTrueHDPassthrough =
+-      (m_mode == MODE_RAW && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD);
++  const bool isTrueHDPassthrough{IsTrueHDPassthrough()};
+ 
+   if (m_settings.lowLatencyMode)
+   {
+@@ -2348,7 +2348,7 @@ bool CActiveAE::RunStages()
          // underestimate error for TrueHD passthrough
          // oscillations should be less than frametime 40ms to avoid unnecessary a/v sync corrections
          if (isTrueHDPassthrough)
@@ -69,7 +84,20 @@ index 2518885..01f0598 100644
  
          if (error > maxError)
          {
-@@ -2761,6 +2762,11 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2735,6 +2735,12 @@ bool CActiveAE::HasWork()
+   return false;
+ }
+ 
++bool CActiveAE::IsTrueHDPassthrough() const
++{
++  return m_mode == MODE_RAW &&
++         m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD;
++}
++
+ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+ {
+   CSampleBuffer *ret = NULL;
+@@ -2768,6 +2774,11 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
      }
    }
  
@@ -81,7 +109,7 @@ index 2518885..01f0598 100644
    std::chrono::milliseconds timeout = (stream->m_syncState != CAESyncInfo::AESyncState::SYNC_INSYNC)
                                            ? 100ms
                                            : stream->GetErrorInterval();
-@@ -2806,8 +2812,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2813,8 +2824,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
        CLog::Log(LOGINFO,
                  "ActiveAE::SyncStream - the passthrough stream ({}) is {:.0f} ms {} the video, "
                  "more than the {:.0f} ms allowed: it is put back with {}, each a cut in the sound",
@@ -92,7 +120,7 @@ index 2518885..01f0598 100644
                  error > 0 ? "pauses" : "packets left out");
      }
    }
-@@ -2829,6 +2835,22 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2836,6 +2847,22 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
        stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;
        stream->m_lastSyncError = error;
        CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - average error of {:f}, start adjusting", error);
@@ -115,7 +143,7 @@ index 2518885..01f0598 100644
      }
    }
  
-@@ -2876,12 +2898,12 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2883,12 +2910,12 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
          if (m_mode == MODE_RAW)
          {
            ret->pkt->nb_samples = 0;
@@ -132,7 +160,7 @@ index 2518885..01f0598 100644
            stream->m_rawPauseMs += ret->pkt->pause_burst_ms; // (Hades)
          }
          else
-@@ -2916,10 +2938,10 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2923,10 +2950,10 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
        }
        if (m_mode == MODE_RAW)
        {
@@ -146,7 +174,7 @@ index 2518885..01f0598 100644
            buf->pkt->nb_samples = 0;
            stream->m_rawDropped++; // (Hades)
          }
-@@ -2938,7 +2960,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2945,7 +2972,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
        }
      }
  
@@ -156,7 +184,7 @@ index 2518885..01f0598 100644
      {
        // Hades: what the correction of a passthrough stream took
        if (stream->m_rawAdjusting)
-@@ -2946,11 +2969,11 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2953,11 +2981,11 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
          stream->m_rawAdjusting = false;
          CLog::Log(LOGINFO,
                    "ActiveAE::SyncStream - the passthrough stream is in sync with the video again "
@@ -170,9 +198,21 @@ index 2518885..01f0598 100644
        }
        if (stream->m_lastSyncError > threshold * 2)
        {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index a3fe430205b2c8c2274a139948706fcf083ca1c6..313e6cd9b2d5a96f5377043e79025d971a9f489a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -389,6 +389,7 @@ protected:
+   bool RunStages();
+   bool HasWork();
+   CSampleBuffer* SyncStream(CActiveAEStream* stream);
++  bool IsTrueHDPassthrough() const;
+ 
+   void ResampleSounds();
+   bool ResampleSound(CActiveAESound *sound);
 diff --git a/xbmc/cores/AudioEngine/Utils/TrueHDSyncScale.h b/xbmc/cores/AudioEngine/Utils/TrueHDSyncScale.h
 new file mode 100644
-index 0000000..e11d971
+index 0000000000000000000000000000000000000000..e11d971dfea044b09d13c0b04716e54bc1e6d4ac
 --- /dev/null
 +++ b/xbmc/cores/AudioEngine/Utils/TrueHDSyncScale.h
 @@ -0,0 +1,19 @@
@@ -195,6 +235,3 @@ index 0000000..e11d971
 +//! milliseconds of real time, which a correction of the sync is counted in (CActiveAE::SyncStream()).
 +constexpr double TRUEHD_SYNC_ERROR_SCALE = 0.45;
 +} // namespace AE
--- 
-2.53.0
-

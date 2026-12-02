@@ -4,17 +4,21 @@
  * hades-output-check: whether the graphics card passes the bytes of the Dolby Vision transport through its
  * display pipe unchanged, measured with the card's own CRC of its output (output-check.h says how). Run only on
  * request (System > Check this setup, "Check the Dolby Vision output"), by hades-output-check.service before Kodi starts:
- * it needs the display for itself for about ten seconds. It sets the Dolby Vision tunnel
+ * it needs the display for itself for about twenty seconds. It sets the Dolby Vision tunnel
  * (DVBRIDGE_DV_STANDARD_LAB) on the HDMI output that has it, in a mode that the driver accepts for it, shows
  * test pictures of random bytes, reads the CRC that the driver computes of each frame (debugfs
  * crtc-N/crc/data, which a kernel locked down still lets read: its default source "auto" is used then), judges
- * them, writes a report and gives the display back (the console takes it, without the tunnel).
+ * them, writes a report and gives the display back (the console takes it, without the tunnel). Where it finds the
+ * output not exact, it goes on for about a minute to measure the function of each component (output-check.h), whose
+ * every CRC goes to a table of its own.
  *
- *   hades-output-check [--probe] [--out FILE]
+ *   hades-output-check [--probe] [--out FILE] [--fn-out FILE]
  *     --probe  only say whether the check can be made here (no change of mode, no need of the display)
+ *     --fn-out the table of the function of each component (without it, it follows the report)
  * For the tests, on a virtual display without the tunnel (vkms):
  *   --plain [--mode WxH] [--card /dev/dri/cardN] [--seed N] [--test-gamma identity|invert|curve|trunc1|limited]
- *   [--test-corrupt]; --test-hold SECONDS: hold the display (DRM master) of --card and do nothing else.
+ *   [--test-corrupt] [--function: the function measured also where the output is exact];
+ *   --test-hold SECONDS: hold the display (DRM master) of --card and do nothing else.
  *
  * The report: "result: exact|not-exact|not-judged|unavailable|ready", "reason: ...", "summary: ...", "meaning:
  * ..." and the details of the measure. One line of it also goes to the kernel log.
@@ -51,9 +55,13 @@
 #define WAIT_MS 3000
 /* the whole measure */
 #define LIMIT_S 90
+/* the function of each component, which follows it where the output is not exact (output-check.h): 332 pictures, about
+ * a minute at 24 Hz (88 to 121 s on vkms in a virtual machine, whose CRC is made in software); hades-output-check.service
+ * gives the two together 300 s */
+#define FN_LIMIT_S 180
 
 /* ---- the report ---- */
-static char report[16384];
+static char report[65536];
 static size_t report_len;
 
 static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -73,26 +81,32 @@ static void say(const char *fmt, ...)
 
 static const char *out_path;
 
-/* Write the report: to its file (made whole in a file beside it, then renamed), or to stdout */
-static int flush_report(void)
+/* A file made whole in a file beside it, then renamed */
+static int write_whole(const char *path, const char *buf, size_t len)
 {
 	char tmp[4096];
 	FILE *f;
 
-	if (!out_path) {
-		fwrite(report, 1, report_len, stdout);
-		return 0;
-	}
-	snprintf(tmp, sizeof(tmp), "%s.part", out_path);
+	snprintf(tmp, sizeof(tmp), "%s.part", path);
 	f = fopen(tmp, "w");
 	if (!f)
 		return -1;
-	fwrite(report, 1, report_len, f);
-	if (fclose(f) || rename(tmp, out_path)) {
+	fwrite(buf, 1, len, f);
+	if (fclose(f) || rename(tmp, path)) {
 		unlink(tmp);
 		return -1;
 	}
 	return 0;
+}
+
+/* Write the report: to its file, or to stdout */
+static int flush_report(void)
+{
+	if (!out_path) {
+		fwrite(report, 1, report_len, stdout);
+		return 0;
+	}
+	return write_whole(out_path, report, report_len);
 }
 
 /* One line into the kernel log, so that a later diagnostic has the result too */
@@ -568,10 +582,31 @@ static void buffer_free(int fd, struct buffer *b)
 static uint64_t seed = DEFAULT_SEED;
 static bool test_corrupt;
 
+/* The half H of the calibration, one byte a pixel, made once for the pictures of the function (OC_FN_*): filling one
+ * of them then takes no hash a pixel, and the next picture is ready in a few milliseconds */
+static uint8_t *half_map;
+
+static bool half_map_make(uint32_t w, uint32_t h)
+{
+	uint32_t i;
+
+	half_map = malloc((size_t)w * h);
+	if (!half_map)
+		return false;
+	for (i = 0; i < w * h; i++)
+		half_map[i] = oc_in_half(seed, i);
+	return true;
+}
+
 static void buffer_fill(struct buffer *b, uint32_t w, uint32_t h, const struct oc_picture *pic)
 {
 	uint32_t x, y;
 
+	if ((pic->kind == OC_FN_LEVEL || pic->kind == OC_FN_CLASS) && half_map && pic->width == w && pic->height == h) {
+		for (y = 0; y < h; y++)
+			oc_fn_row(pic, half_map + (size_t)y * w, y, b->map + (size_t)y * (b->pitch / 4));
+		return;
+	}
 	for (y = 0; y < h; y++) {
 		uint32_t *row = b->map + (size_t)y * (b->pitch / 4);
 
@@ -702,11 +737,11 @@ static void to_crc(const struct entry *e, struct oc_crc *c)
 	c->measured = true;
 }
 
-static time_t started;
+static time_t started, deadline;
 
 static bool over_time(void)
 {
-	return time(NULL) - started > LIMIT_S;
+	return time(NULL) > deadline;
 }
 
 /* ---- the GAMMA_LUT of the tests (on vkms): a pipe that is not the identity ---- */
@@ -829,6 +864,7 @@ struct run {
 	unsigned int values;
 	unsigned int pictures;
 	unsigned int skipped;	/* entries whose frame came after the one expected */
+	unsigned int fn_pictures, fn_skipped;	/* the same, for the pictures of the function */
 	struct oc_measure m;
 	struct entry last;
 	char fail[256];
@@ -890,6 +926,76 @@ static int picture(struct run *r, const struct oc_picture *pic, struct oc_crc *o
 		return (int)s;
 	r->pictures++;
 	return measure_after(r, (uint32_t)s, out);
+}
+
+/* The CRC of a picture of the function (output-check.h): the first entry from frame s + offset on. Nothing is flipped
+ * before it is read, so a later entry is of the same picture; whether the CRC of a held picture repeats was measured
+ * on the pictures of the check. Older entries are passed over, up to the 128 that DRM keeps. */
+static int measure_one(struct run *r, uint32_t s, struct oc_crc *out)
+{
+	struct entry e;
+	uint32_t target = s + (uint32_t)r->offset;
+	int k;
+
+	for (k = 0; k < 256; k++) {
+		int n = crc_read(r->crc_fd, &e);
+
+		if (n <= 0)
+			return n ? n : -ETIMEDOUT;
+		if (!e.has_frame || e.n != r->values)
+			return -EPROTO;
+		if ((int32_t)(e.frame - target) >= 0)
+			break;
+	}
+	if (k == 256)
+		return -ETIMEDOUT;
+	if (e.frame != target)
+		r->fn_skipped++;
+	to_crc(&e, out);
+	return 0;
+}
+
+static int fn_picture(struct run *r, const struct oc_picture *pic, struct oc_crc *out)
+{
+	struct buffer *b = &r->buf[r->next];
+	int64_t s;
+
+	if (over_time())
+		return -ETIMEDOUT;
+	r->next = (r->next + 1) % BUFFERS;
+	buffer_fill(b, r->o->mode.hdisplay, r->o->mode.vdisplay, pic);
+	s = show(r->o, b->fb);
+	if (s < 0)
+		return (int)s;
+	r->fn_pictures++;
+	return measure_one(r, (uint32_t)s, out);
+}
+
+/* The pictures of the function: each value on H, 0 again (so that the 256 values are judged also where time runs out
+ * among the classes), then 15 values on each class */
+static int fn_all(struct run *r, struct oc_fn_measure *fm)
+{
+	struct oc_picture p = {.kind = OC_FN_LEVEL, .width = r->o->mode.hdisplay, .height = r->o->mode.vdisplay};
+	unsigned int v, c, k;
+	int n;
+
+	for (v = 0; v < OC_FN_VALUES; v++) {
+		p.value = v;
+		if ((n = fn_picture(r, &p, &fm->level[v])))
+			return n;
+	}
+	p.value = 0;
+	if ((n = fn_picture(r, &p, &fm->zero_end)))
+		return n;
+	p.kind = OC_FN_CLASS;
+	for (c = 0; c < OC_FN_CLASSES; c++)
+		for (k = 1; k < OC_FN_CLASS_VALUES; k++) {
+			p.cls = c;
+			p.value = oc_fn_class_value(k);
+			if ((n = fn_picture(r, &p, &fm->cls[c][k])))
+				return n;
+		}
+	return 0;
 }
 
 static const char *errname(int e)
@@ -1269,9 +1375,205 @@ static void verdict_text(const struct oc_result *res, const struct run *r)
 	}
 }
 
+/* ---- the function of each component (output-check.h): the lines of the report, and its table ---- */
+static const char *fn_out;
+static char *fn_table;
+static size_t fn_table_len, fn_table_size;
+
+static void fn_put(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void fn_put(const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (!fn_table || fn_table_len >= fn_table_size - 1)
+		return;
+	va_start(ap, fmt);
+	n = vsnprintf(fn_table + fn_table_len, fn_table_size - fn_table_len, fmt, ap);
+	va_end(ap);
+	if (n > 0)
+		fn_table_len += (size_t)n < fn_table_size - fn_table_len ? (size_t)n : fn_table_size - fn_table_len - 1;
+}
+
+static void fn_put_crc(const char *name, unsigned int value, const struct oc_crc *c, unsigned int values)
+{
+	unsigned int i;
+
+	fn_put("%s 0x%02x:", name, value);
+	if (!c->measured) {
+		fn_put(" not measured\n");
+		return;
+	}
+	for (i = 0; i < values; i++)
+		fn_put(" %08" PRIx32, c->v[i]);
+	fn_put("\n");
+}
+
+static const char *const fn_class_names[OC_FN_ALL_CLASSES] = {
+	[OC_FN_EVEN_EVEN] = "even-even", [OC_FN_ODD_EVEN] = "odd-even", [OC_FN_EVEN_ODD] = "even-odd",
+	[OC_FN_LEFT] = "left",		 [OC_FN_TOP] = "top",		 [OC_FN_ODD_ODD] = "odd-odd",
+	[OC_FN_RIGHT] = "right",	 [OC_FN_BOTTOM] = "bottom",
+};
+
+/* The table: every CRC of the function, with what it holds for, for a later look (any other function can be tried) */
+static void fn_table_text(const struct oc_fn_measure *fm, const struct run *r)
+{
+	unsigned int v, c, k;
+
+	fn_put("hades-output-check: the function of each component, the CRC of each picture (output-check.h says how)\n");
+	fn_put("check: seed %#" PRIx64 ", mode %dx%d, %.3f Hz, %u values an entry, CRC entries a frame %d after the flip\n",
+	       seed, r->o->mode.hdisplay, r->o->mode.vdisplay,
+	       r->o->mode.clock * 1000.0 / (r->o->mode.htotal * r->o->mode.vtotal), r->values, r->offset);
+	fn_put("where the CRC is taken: %s\n",
+	       crc_point == OC_POINT_DCE_FORMATTER ? "after the formatter (AMD DCE, the formatter's own CRC)"
+	       : crc_point == OC_POINT_DCE_CRTC    ? "in the CRTC, before the formatter (AMD DCE)"
+						   : "where the driver takes it");
+	fn_put("level V: V in red, green and blue on the pixels of the half H of the calibration, 0 on the others\n");
+	for (v = 0; v < OC_FN_VALUES; v++)
+		fn_put_crc("level", v, &fm->level[v], r->values);
+	fn_put_crc("level, again after 0xff,", 0, &fm->zero_end, r->values);
+	fn_put("class C V: V on the pixels of H in class C (even-even, odd-even, even-odd: column and line; left, top: "
+	       "half of the picture), 0 on the others; V 0 is level 0\n");
+	for (c = 0; c < OC_FN_CLASSES; c++)
+		for (k = 1; k < OC_FN_CLASS_VALUES; k++) {
+			char name[32];
+
+			snprintf(name, sizeof(name), "class %s", fn_class_names[c]);
+			fn_put_crc(name, oc_fn_class_value(k), &fm->cls[c][k], r->values);
+		}
+}
+
+static const char *fn_compare_name(enum oc_fn_compare q)
+{
+	switch (q) {
+	case OC_FN_SAME:
+		return "the same";
+	case OC_FN_DIFFERENT:
+		return "different";
+	case OC_FN_UNDECIDED:
+		return "not decided";
+	case OC_FN_NOT_MEASURED:
+		break;
+	}
+	return "not measured";
+}
+
+/* The lines of the report, and one line a value into the kernel log */
+static void fn_text(const struct oc_fn_result *fr, const struct oc_result *res, const struct run *r, int stopped,
+		    long seconds)
+{
+	static const char *const cmp_names[OC_FN_CMPS] = {
+		[OC_FN_CMP_ODD_EVEN] = "odd and even columns",
+		[OC_FN_CMP_EVEN_ODD] = "odd and even lines",
+		[OC_FN_CMP_ODD_ODD] = "odd column and line, and even",
+		[OC_FN_CMP_LEFT_RIGHT] = "left and right halves",
+		[OC_FN_CMP_TOP_BOTTOM] = "top and bottom halves",
+	};
+	unsigned int i, v, c, q;
+
+	say("function of each component: %u pictures in %ld s, %u entries later than expected (each value 0 to 255 in "
+	    "red, green and blue on a random half of the pixels, 0 on the others; 16 values on five classes of those "
+	    "pixels)%s%s%s\n",
+	    r->fn_pictures, seconds, r->fn_skipped, stopped ? "; stopped: " : "", stopped ? (over_time() ? "time limit" : errname(stopped)) : "",
+	    fn_out ? "; every CRC is in function.txt" : "; every CRC follows the report");
+	for (i = 0; i < fr->values; i++) {
+		const struct oc_fn_value *f = &fr->v[i];
+		char name[256], fits[2048] = "", merged[1024] = "", where[512] = "", klog[512];
+		size_t fl = 0, ml = 0, wl = 0;
+		unsigned int groups = 0, nfits = 0;
+		bool same_everywhere = true, differs = false;
+
+		/* (a value that no component changes, as some drivers give, says nothing of the function) */
+		if (!((res->changed_values[0] | res->changed_values[1] | res->changed_values[2]) & (1u << i)))
+			continue;
+		value_names(1u << i, res, r->values, name, sizeof(name));
+		if (!f->measured) {
+			say("function, %s: %s\n", name,
+			    f->drift ? "not judged: the picture of 0 at the end gave another CRC than at the start"
+				     : "not judged: not every picture was measured");
+			kernel_log("function: %s: not judged (%s)\n", name, f->drift ? "drift" : "incomplete");
+			continue;
+		}
+		for (c = 0; c < oc_fn_candidates() && c < OC_FN_MAX_CANDIDATES; c++)
+			if (f->fits & (1ull << c)) {
+				fl += (size_t)snprintf(fits + fl, fl < sizeof(fits) ? sizeof(fits) - fl : 0, "%s%s",
+						       nfits ? "; " : "", oc_fn_candidate_name(c));
+				nfits++;
+			}
+		/* the runs of values that give one CRC, as "0x00-0x01", or "0x10+0x30" for values apart */
+		for (v = 0; v < OC_FN_VALUES; v++) {
+			unsigned int w, count = 0, last = v;
+
+			if (f->first[v] != v)
+				continue;
+			for (w = v; w < OC_FN_VALUES; w++)
+				if (f->first[w] == v) {
+					count++;
+					last = w;
+				}
+			if (count < 2)
+				continue;
+			groups++;
+			if (groups > 24)
+				continue;
+			if (f->neighbours_only)
+				ml += (size_t)snprintf(merged + ml, ml < sizeof(merged) ? sizeof(merged) - ml : 0,
+						       "%s0x%02x-0x%02x", ml ? ", " : "", v, last);
+			else
+				for (w = v; w < OC_FN_VALUES; w++)
+					if (f->first[w] == v)
+						ml += (size_t)snprintf(merged + ml,
+								       ml < sizeof(merged) ? sizeof(merged) - ml : 0,
+								       "%s0x%02x", w == v ? (ml ? ", " : "") : "+", w);
+		}
+		if (groups > 24)
+			ml += (size_t)snprintf(merged + ml, ml < sizeof(merged) ? sizeof(merged) - ml : 0,
+					       " and %u more", groups - 24);
+		say("function, %s: %u different CRCs of 256 values%s%s%s; affine rank %u%s\n", name, f->distinct,
+		    groups ? "; these give one CRC: " : " (no two values give the same output)", groups ? merged : "",
+		    groups && f->neighbours_only ? " (each a run of neighbouring values, as a monotone function gives)" : "",
+		    f->rank,
+		    f->beyond ? ", more than one function of the bits that the CRC sees gives: more bits change where it "
+				"is taken, or the function is not the same at every pixel (a dither)"
+			      : " (a function of the bits that the CRC sees)");
+		say("function, %s: fits %s\n", name,
+		    nfits ? fits : "none of the functions tried (output-check-analysis.c lists them)");
+		if (f->classes_measured) {
+			bool undecided = false;
+
+			for (q = 0; q < OC_FN_CMPS; q++) {
+				wl += (size_t)snprintf(where + wl, wl < sizeof(where) ? sizeof(where) - wl : 0, "%s%s: %s",
+						       wl ? "; " : "", cmp_names[q], fn_compare_name(f->compare[q]));
+				same_everywhere = same_everywhere && f->compare[q] == OC_FN_SAME;
+				undecided = undecided || f->compare[q] == OC_FN_UNDECIDED;
+			}
+			say("function, %s, by position (16 values, 0 to 255): %s%s%s\n", name, where,
+			    undecided ? "; not decided: a class that holds more than one function (each half holds every "
+					"phase, each phase both halves), or whose CRCs cannot be compared"
+				      : "",
+			    f->mixed ? "; the phases and the halves both differ: a function that changes with one shows as "
+				       "a mix in the other, and which one changes is not decided"
+				     : "");
+		} else {
+			same_everywhere = false;
+			say("function, %s, by position: not measured\n", name);
+		}
+		for (q = 0; q < OC_FN_CMPS; q++)
+			differs = differs || f->compare[q] == OC_FN_DIFFERENT;
+		snprintf(klog, sizeof(klog), "function: %s: %u different of 256, rank %u, fits %s; by position %s\n", name,
+			 f->distinct, f->rank, nfits ? (nfits > 1 ? "several (the report lists them)" : fits) : "none",
+			 !f->classes_measured ? "not measured"
+			 : differs	      ? "not the same everywhere"
+			 : same_everywhere    ? "the same"
+					      : "not decided");
+		kernel_log("%s", klog);
+	}
+}
+
 int main(int argc, char **argv)
 {
-	bool probe = false, plain = false, any_connected = false, any_nvidia = false, any_amdgpu = false;
+	bool probe = false, plain = false, any_connected = false, any_nvidia = false, any_amdgpu = false,
+	     fn_always = false;
 	const char *card = NULL, *want_mode = NULL, *gamma = NULL;
 	int hold = 0;
 	struct output o;
@@ -1299,9 +1601,13 @@ int main(int argc, char **argv)
 			gamma = argv[++i];
 		else if (!strcmp(argv[i], "--test-hold") && i + 1 < argc)
 			hold = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--fn-out") && i + 1 < argc)
+			fn_out = argv[++i];
+		else if (!strcmp(argv[i], "--function"))
+			fn_always = true;
 		else {
-			fprintf(stderr, "usage: %s [--probe] [--out FILE] (tests: --plain [--mode WxH] [--card NODE] "
-					"[--seed N] [--test-gamma KIND] [--test-corrupt])\n",
+			fprintf(stderr, "usage: %s [--probe] [--out FILE] [--fn-out FILE] (tests: --plain [--mode WxH] "
+					"[--card NODE] [--seed N] [--test-gamma KIND] [--test-corrupt] [--function])\n",
 				argv[0]);
 			return 2;
 		}
@@ -1317,6 +1623,7 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	started = time(NULL);
+	deadline = started + LIMIT_S;
 	memset(&o, 0, sizeof(o));
 	o.fd = -1;
 	lockdown_state(lock, sizeof(lock));
@@ -1410,7 +1717,9 @@ next:
 		return flush_report() ? 1 : 0;
 	}
 	if (probe) {
-		finish("ready", "none", "the output can be checked", "the check takes about twenty seconds.");
+		finish("ready", "none", "the output can be checked",
+		       "the check takes about twenty seconds, and about a minute more where it finds the output not exact "
+		       "(it then measures what the card does to each value of each colour).");
 		return flush_report() ? 1 : 0;
 	}
 
@@ -1421,14 +1730,26 @@ next:
 		return flush_report() ? 1 : 0;
 	}
 
-	/* the source of the CRC: "auto", the default, which a locked down kernel cannot change */
+	/*
+	 * The source of the CRC: "auto", the default, which a locked down kernel cannot change. Under lockdown (integrity
+	 * or confidentiality; LibreELEC Hades starts its kernel with lockdown=integrity) debugfs refuses to open a file
+	 * that can be written, crc/control among them, whether for reading or writing, and the kernel logs "Lockdown:
+	 * hades-output-ch: debugfs access is restricted" each time (debugfs_locked_down(), fs/debugfs/file.c): it is not
+	 * tried there. In a kernel locked down from its start, as Hades starts it, nothing can have changed the source
+	 * either, so it is the default; crc/data, which is read-only, opens. amdgpu takes "auto" as "crtc"
+	 * (amdgpu_dm_crc.c), and the kernel of 1.2.3 and later takes the CRC of a tunnel on DCE from the formatter for
+	 * both.
+	 */
 	{
 		char csrc[64] = "auto";
-		int cf;
+		int cf = -1;
 
 		snprintf(path, sizeof(path), "%s/control", dir);
-		cf = open(path, O_RDWR | O_CLOEXEC);
-		if (cf < 0) {
+		if (!strcmp(lock, "integrity") || !strcmp(lock, "confidentiality")) {
+			say("crc source: auto, the default (control not opened: the kernel is locked down, %s, and refuses "
+			    "it)\n",
+			    lock);
+		} else if ((cf = open(path, O_RDWR | O_CLOEXEC)) < 0) {
 			say("crc source: control %s (%s): the default source auto is used\n", path,
 			    errno == EPERM ? "not opened, the kernel is locked down" : strerror(errno));
 		} else {
@@ -1593,7 +1914,6 @@ next:
 		return flush_report() ? 1 : 0;
 	}
 	n = all_pictures(&r);
-	close(r.crc_fd);
 	{
 		struct oc_result res;
 
@@ -1612,7 +1932,50 @@ next:
 		say_crc("Zs of k * 0x55", &r.m.step_z[OC_SET_0X55], r.values);
 		crc_point = crc_point_from_kernel_log();
 		verdict_text(&res, &r);
+
+		/*
+		 * The function of each component (output-check.h), where the output is not exact and the CRC behaved as
+		 * one: held pictures repeated their CRC, Z came back, the calibration held, every picture was measured. The
+		 * result above is written first, so that it stands also if this part does not end.
+		 */
+		if (!n && !(res.reasons & (OC_R_UNSTABLE | OC_R_DRIFT | OC_R_CRC_NOT_LINEAR | OC_R_CONSTANT |
+					   OC_R_INCOMPLETE)) &&
+		    (res.verdict == OC_NOT_EXACT || fn_always)) {
+			static struct oc_fn_measure fm;
+			struct oc_fn_result fr;
+			time_t t0;
+			int fn;
+
+			if (out_path)
+				flush_report();
+			deadline = time(NULL) + FN_LIMIT_S;
+			t0 = time(NULL);
+			memset(&fm, 0, sizeof(fm));
+			fm.values = r.values;
+			fn_table_size = 65536;
+			fn_table = malloc(fn_table_size);
+			if (!fn_table || !half_map_make(o.mode.hdisplay, o.mode.vdisplay)) {
+				say("function of each component: not measured (no memory)\n");
+			} else {
+				fn = fn_all(&r, &fm);
+				/* (12 bits a component where DCE's CRTC takes the CRC, 8 after a formatter) */
+				oc_fn_analyse(&fm, crc_point == OC_POINT_DCE_CRTC ? 12 : 8, &fr);
+				fn_text(&fr, &res, &r, fn, (long)(time(NULL) - t0));
+				fn_table_text(&fm, &r);
+				if (fn_out) {
+					if (write_whole(fn_out, fn_table, fn_table_len))
+						say("function of each component: %s could not be written\n", fn_out);
+				} else {
+					say("%.*s", (int)fn_table_len, fn_table);
+				}
+			}
+			free(fn_table);
+			fn_table = NULL;
+			free(half_map);
+			half_map = NULL;
+		}
 	}
+	close(r.crc_fd);
 	for (i = 0; i < BUFFERS; i++)
 		buffer_free(o.fd, &r.buf[i]);
 	/* closing the device gives the display back: the console takes it, without the tunnel */

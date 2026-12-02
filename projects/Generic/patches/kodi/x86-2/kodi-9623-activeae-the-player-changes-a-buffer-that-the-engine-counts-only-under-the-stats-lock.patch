@@ -1,0 +1,52 @@
+From 73c5f9dfe6685b696f499fc7dc616ab4dfb37fa0 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:27:08 +0000
+Subject: [PATCH] ActiveAE: the player changes a buffer that the engine counts
+ only under the stats lock
+
+The engine hands a stream its free buffers and keeps them in m_processingSamples, where
+CEngineStats::UpdateStream() adds up what they hold, under m_statsLock, for the delay of the
+stream. The player fills them in AddData() and counts the frames that it adds under the same
+lock, but it set the count to zero when it took a buffer, and swapped the packet of a buffer that
+it remapped (RemapBuffer()), without it. ThreadSanitizer reports the first as a data race with
+UpdateStream().
+
+Nothing showed of it so far: the zero is the one that ReturnBuffer() already left, and the swap
+puts one live packet in place of another. Both are data races all the same, and the second let
+the engine read the count of a packet while it changed hands. Both are done under m_statsLock
+now, once for each buffer; the engine holds that lock only while it adds up the counts.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp    | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index c6199b2..0b0c3d4 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -200,7 +200,8 @@ void CActiveAEStream::RemapBuffer()
+       CLog::Log(LOGERROR, "CActiveAEStream::{} - error remapping", __FUNCTION__);
+     }
+ 
+-    // swap sound packets
++    // swap sound packets (Hades: under the lock that CEngineStats::UpdateStream() reads them with)
++    std::unique_lock lock(m_statsLock);
+     std::swap(m_currentBuffer->pkt, m_remapBuffer);
+   }
+ }
+@@ -370,7 +371,12 @@ unsigned int CActiveAEStream::AddData(const uint8_t* const *data, unsigned int o
+         m_currentBuffer = *((CSampleBuffer**)msg->data);
+         m_currentBuffer->timestamp.reset();
+         m_currentBuffer->pkt_start_offset = 0;
+-        m_currentBuffer->pkt->nb_samples = 0;
++        {
++          // Hades: the engine counts what each buffer that it gave holds, this one too
++          // (CEngineStats::UpdateStream()), under this lock
++          std::unique_lock lock(m_statsLock);
++          m_currentBuffer->pkt->nb_samples = 0;
++        }
+         m_currentBuffer->pkt->pause_burst_ms = 0;
+         msg->Release();
+         DecFreeBuffers();
+-- 
+2.53.0
+

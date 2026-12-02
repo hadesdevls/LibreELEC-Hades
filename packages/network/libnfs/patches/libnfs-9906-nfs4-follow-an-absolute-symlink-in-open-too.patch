@@ -1,0 +1,69 @@
+From 37aed33172c631a184e5be2b8a15706401b6fee0 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:15:56 +0000
+Subject: [PATCH] nfs4: follow an absolute symlink from the export's root in
+ open too
+
+When the last part of the path of an open is a symbolic link, NFSv4
+answers NFS4ERR_SYMLINK and nfs4_open_readlink_cb() works out the new
+path. It always put the target after the directory of the link, so with
+an absolute target the open looked for /dir/target instead of target:
+it failed, or it opened another file if the server had one there.
+
+The lookup of the other parts of a path, and NFSv3, already take an
+absolute target from the root of the export (nfs_absolute_link_path()).
+Do the same here: the target is followed inside the export, and one
+that points outside gives -ENOENT. Relative targets do not change.
+---
+ lib/nfs_v4.c | 37 ++++++++++++++++++++++++++-----------
+ 1 file changed, 26 insertions(+), 11 deletions(-)
+
+diff --git a/lib/nfs_v4.c b/lib/nfs_v4.c
+index 7c8d771..592e2f4 100644
+--- a/lib/nfs_v4.c
++++ b/lib/nfs_v4.c
+@@ -3236,18 +3236,33 @@ nfs4_open_readlink_cb(struct rpc_context *rpc, int status, void *command_data,
+ 
+         rlresok = &res->resarray.resarray_val[i].nfs_resop4_u.opreadlink.READLINK4res_u.resok4;
+ 
+-        path = malloc(2 + strlen(data->path) +
+-                      rlresok->link.utf8string_len);
+-        if (path == NULL) {
+-                nfs_set_error(nfs, "Out of memory. Failed to allocate "
+-                              "path");
+-                data->cb(-ENOMEM, nfs, nfs_get_error(nfs),
+-                         data->private_data);
+-                free_nfs4_cb_data(data);
+-                return;
++        if (rlresok->link.utf8string_len > 0 &&
++            rlresok->link.utf8string_val[0] == '/') {
++                int ret = nfs_absolute_link_path(nfs,
++                                                 rlresok->link.utf8string_val,
++                                                 rlresok->link.utf8string_len,
++                                                 "", &path);
++                if (ret < 0) {
++                        data->cb(ret, nfs, nfs_get_error(nfs),
++                                 data->private_data);
++                        free_nfs4_cb_data(data);
++                        return;
++                }
++        } else {
++                path = malloc(2 + strlen(data->path) +
++                              rlresok->link.utf8string_len);
++                if (path == NULL) {
++                        nfs_set_error(nfs, "Out of memory. Failed to allocate "
++                                      "path");
++                        data->cb(-ENOMEM, nfs, nfs_get_error(nfs),
++                                 data->private_data);
++                        free_nfs4_cb_data(data);
++                        return;
++                }
++                sprintf(path, "%s/%.*s", data->path,
++                        (int)rlresok->link.utf8string_len,
++                        rlresok->link.utf8string_val);
+         }
+-        sprintf(path, "%s/%.*s", data->path,
+-                (int)rlresok->link.utf8string_len, rlresok->link.utf8string_val);
+ 
+ 
+         free(data->path);

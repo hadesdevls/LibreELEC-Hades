@@ -1,0 +1,404 @@
+From 03441e76512ecbacf088162eef23848f09261f68 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:01:56 +0000
+Subject: [PATCH] [depends] libdvdnav: a jump into another VTS that cannot be
+ made leaves the VM as it was
+
+08-all-vm-a-jump-into-another-VTS-that-cannot-be-made-leaves-the-VM-as-it-was.patch:
+the VM closed the VTS it was in before it had read the new one and
+checked the jump against it, so a VTS that could not be read whole, or
+a jump that could not be made in it, left the VM with a state that
+belonged to the VTS it had closed.
+
+The IFO of the new VTS is now read whole into a handle of its own
+first, and a jump into another VTS (a title, a program, a resume, a
+JumpSS to a VTS menu) keeps the VTS it leaves until the jump is made.
+If it is not made, the VM goes back to that VTS and to the state it
+had, and the failure is reported as before. Jumps that are made, and
+jumps within one VTS, end as they did. libdvdnav's master branch
+(8147ccd) has the same code.
+---
+ cmake/modules/FindLibDvdNav.cmake             |   3 +-
+ ...nnot-be-made-leaves-the-VM-as-it-was.patch | 333 ++++++++++++++++++
+ tools/depends/target/libdvdnav/Makefile       |   4 +-
+ 3 files changed, 338 insertions(+), 2 deletions(-)
+ create mode 100644 tools/depends/target/libdvdnav/08-all-vm-a-jump-into-another-VTS-that-cannot-be-made-leaves-the-VM-as-it-was.patch
+
+diff --git a/cmake/modules/FindLibDvdNav.cmake b/cmake/modules/FindLibDvdNav.cmake
+index dcd26bd..1ff84e9 100644
+--- a/cmake/modules/FindLibDvdNav.cmake
++++ b/cmake/modules/FindLibDvdNav.cmake
+@@ -22,7 +22,8 @@ if(NOT TARGET LIBRARY::${CMAKE_FIND_PACKAGE_NAME})
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/04-all-fix-null-cell_playback.patch"
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/05-all-unsigned-subp-control-shift.patch"
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/06-all-set_PTT-check-the-title-number.patch"
+-                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/07-all-vm-a-failed-copy-frees-only-what-it-owns.patch")
++                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/07-all-vm-a-failed-copy-frees-only-what-it-owns.patch"
++                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/08-all-vm-a-jump-into-another-VTS-that-cannot-be-made-leaves-the-VM-as-it-was.patch")
+ 
+     if(WIN32 OR WINDOWS_STORE)
+       set(${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_libType shared)
+diff --git a/tools/depends/target/libdvdnav/08-all-vm-a-jump-into-another-VTS-that-cannot-be-made-leaves-the-VM-as-it-was.patch b/tools/depends/target/libdvdnav/08-all-vm-a-jump-into-another-VTS-that-cannot-be-made-leaves-the-VM-as-it-was.patch
+new file mode 100644
+index 0000000..f31dc6d
+--- /dev/null
++++ b/tools/depends/target/libdvdnav/08-all-vm-a-jump-into-another-VTS-that-cannot-be-made-leaves-the-VM-as-it-was.patch
+@@ -0,0 +1,333 @@
++From 917d122e8f1ed2e42e4d7308f01ea3299480b13b Mon Sep 17 00:00:00 2001
++From: Hades <15710513+hadesdevls@users.noreply.github.com>
++Date: Wed, 2 Dec 2026 08:59:42 +0000
++Subject: [PATCH 2/2] vm: a jump into another VTS that cannot be made leaves
++ the VM as it was
++
++The VM closed the VTS it was in before it had read the new one and
++checked the jump against it. When the new VTS could not be read whole,
++or the jump could not be made in it, the VM was left with a state that
++belonged to the VTS it had closed.
++
++The IFO of the new VTS is now read whole into a handle of its own
++first. A jump into another VTS (set_VTS_PTT(), set_VTS_PROG(), a resume
++and a JumpSS to a VTS menu) keeps the VTS it leaves until the jump is
++made; if it is not made, the VM goes back to that VTS and to the state
++it had, and the caller reports the failure as before (Exit, or an error
++from the dvdnav call). A JumpSS to a VTS that cannot be read still
++stops the VM, now without leaving the partly read VTS open. Jumps that
++are made, and jumps within the same VTS, end as they did.
++---
++ src/vm/getset.c |  30 +++++++----
++ src/vm/vm.c     | 139 +++++++++++++++++++++++++++++++++++++++---------
++ src/vm/vm.h     |   9 ++++
++ 3 files changed, 143 insertions(+), 35 deletions(-)
++
++diff --git a/src/vm/getset.c b/src/vm/getset.c
++index 413c6be..9ff153e 100644
++--- a/src/vm/getset.c
+++++ b/src/vm/getset.c
++@@ -60,15 +60,17 @@ int set_VTS_TT(vm_t *vm, int vtsN, int vts_ttn) {
++ 
++ int set_VTS_PTT(vm_t *vm, int vtsN, int vts_ttn, int part) {
++   int pgcN, pgN, res;
+++  vm_vts_undo_t undo;
++ 
++-  (vm->state).domain = DVD_DOMAIN_VTSTitle;
+++  /* Also sets (vm->state).vtsN; a jump that cannot be made leaves the VM as it was */
+++  if (!vm_vts_try(vm, vtsN, &undo))
+++    return 0;
++ 
++-  if (vtsN != (vm->state).vtsN)
++-    if (!ifoOpenNewVTSI(vm, vm->dvd, vtsN))  /* Also sets (vm->state).vtsN */
++-      return 0;
+++  (vm->state).domain = DVD_DOMAIN_VTSTitle;
++ 
++   if ((vts_ttn < 1) || (vts_ttn > vm->vtsi->vts_ptt_srpt->nr_of_srpts) ||
++       (part < 1) || (part > vm->vtsi->vts_ptt_srpt->title[vts_ttn - 1].nr_of_ptts) ) {
+++    vm_vts_done(vm, &undo, 0);
++     return 0;
++   }
++ 
++@@ -78,8 +80,10 @@ int set_VTS_PTT(vm_t *vm, int vtsN, int vts_ttn, int part) {
++   (vm->state).TT_PGCN_REG = pgcN;
++   (vm->state).PTTN_REG    = part;
++   (vm->state).TTN_REG     = get_TT(vm, vtsN, vts_ttn);
++-  if( (vm->state.TTN_REG) == 0 )
+++  if( (vm->state.TTN_REG) == 0 ) {
+++    vm_vts_done(vm, &undo, 0);
++     return 0;
+++  }
++ 
++   (vm->state).VTS_TTN_REG = vts_ttn;
++   (vm->state).vtsN        = vtsN;  /* Not sure about this one. We can get to it easily from TTN_REG */
++@@ -87,6 +91,7 @@ int set_VTS_PTT(vm_t *vm, int vtsN, int vts_ttn, int part) {
++ 
++   res = set_PGCN(vm, pgcN);   /* This clobber's state.pgN (sets it to 1), but we don't want clobbering here. */
++   (vm->state).pgN = pgN;
+++  vm_vts_done(vm, &undo, res);
++   return res;
++ }
++ 
++@@ -98,14 +103,16 @@ int set_PROG(vm_t *vm, int tt, int pgcn, int pgn) {
++ 
++ int set_VTS_PROG(vm_t *vm, int vtsN, int vts_ttn, int pgcn, int pgn) {
++   int pgcN, pgN, res, title, part = 0;
+++  vm_vts_undo_t undo;
++ 
++-  (vm->state).domain = DVD_DOMAIN_VTSTitle;
+++  /* Also sets (vm->state).vtsN; a jump that cannot be made leaves the VM as it was */
+++  if (!vm_vts_try(vm, vtsN, &undo))
+++    return 0;
++ 
++-  if (vtsN != (vm->state).vtsN)
++-    if (!ifoOpenNewVTSI(vm, vm->dvd, vtsN))  /* Also sets (vm->state).vtsN */
++-      return 0;
+++  (vm->state).domain = DVD_DOMAIN_VTSTitle;
++ 
++   if ((vts_ttn < 1) || (vts_ttn > vm->vtsi->vts_ptt_srpt->nr_of_srpts)) {
+++    vm_vts_done(vm, &undo, 0);
++     return 0;
++   }
++ 
++@@ -121,6 +128,11 @@ int set_VTS_PROG(vm_t *vm, int vtsN, int vts_ttn, int pgcn, int pgn) {
++ 
++   res = set_PGCN(vm, pgcN);   /* This clobber's state.pgN (sets it to 1), but we don't want clobbering here. */
++   (vm->state).pgN = pgN;
+++  if (!res && undo.switched) {
+++    vm_vts_done(vm, &undo, 0);
+++    return 0;
+++  }
+++  vm_vts_done(vm, &undo, 1);
++   vm_get_current_title_part(vm, &title, &part);
++   (vm->state).PTTN_REG    = part;
++   return res;
++diff --git a/src/vm/vm.c b/src/vm/vm.c
++index 49e3969..b05bd5f 100644
++--- a/src/vm/vm.c
+++++ b/src/vm/vm.c
++@@ -254,44 +254,109 @@ fail:
++   return 0;
++ }
++ 
++-int ifoOpenNewVTSI(vm_t *vm, dvd_reader_t *dvd, int vtsN) {
++-  if(vm->state.vtsN == vtsN) {
++-    return 1; /*  We already have it */
++-  }
+++/* Reads the IFO of VTS vtsN with every table the VM uses, into a handle of its own.
+++ * Returns NULL, with nothing left open, if any of them cannot be read. */
+++static ifo_handle_t *vm_open_vtsi(vm_t *vm, dvd_reader_t *dvd, int vtsN) {
+++  ifo_handle_t *vtsi = ifoOpenVTSI(dvd, vtsN);
++ 
++-  if(vm->vtsi != NULL)
++-    ifoClose(vm->vtsi);
++-
++-  vm->vtsi = ifoOpenVTSI(dvd, vtsN);
++-  if(vm->vtsi == NULL) {
+++  if(vtsi == NULL) {
++     Log0(vm, "ifoOpenVTSI failed");
++-    return 0;
+++    return NULL;
++   }
++-  if(!ifoRead_VTS_PTT_SRPT(vm->vtsi)) {
+++  if(!ifoRead_VTS_PTT_SRPT(vtsi)) {
++     Log0(vm, "ifoRead_VTS_PTT_SRPT failed");
++-    return 0;
+++    goto fail;
++   }
++-  if(!ifoRead_PGCIT(vm->vtsi)) {
+++  if(!ifoRead_PGCIT(vtsi)) {
++     Log0(vm, "ifoRead_PGCIT failed");
++-    return 0;
+++    goto fail;
++   }
++-  if(!ifoRead_PGCI_UT(vm->vtsi)) {
+++  if(!ifoRead_PGCI_UT(vtsi)) {
++     Log0(vm, "ifoRead_PGCI_UT failed");
++-    return 0;
+++    goto fail;
++   }
++-  if(!ifoRead_VOBU_ADMAP(vm->vtsi)) {
+++  if(!ifoRead_VOBU_ADMAP(vtsi)) {
++     Log0(vm, "ifoRead_VOBU_ADMAP vtsi failed");
++-    return 0;
+++    goto fail;
++   }
++-  if(!ifoRead_TITLE_VOBU_ADMAP(vm->vtsi)) {
+++  if(!ifoRead_TITLE_VOBU_ADMAP(vtsi)) {
++     Log0(vm, "ifoRead_TITLE_VOBU_ADMAP vtsi failed");
++-    return 0;
+++    goto fail;
++   }
+++  return vtsi;
+++
+++fail:
+++  ifoClose(vtsi);
+++  return NULL;
+++}
+++
+++/* The VTS the VM is in stays open until the new one has been read whole:
+++ * the current PGC may be one of its PGCs. */
+++int ifoOpenNewVTSI(vm_t *vm, dvd_reader_t *dvd, int vtsN) {
+++  ifo_handle_t *vtsi;
+++
+++  if(vm->state.vtsN == vtsN) {
+++    return 1; /*  We already have it */
+++  }
+++
+++  vtsi = vm_open_vtsi(vm, dvd, vtsN);
+++  if(vtsi == NULL)
+++    return 0;
+++
+++  if(vm->vtsi != NULL)
+++    ifoClose(vm->vtsi);
+++  vm->vtsi = vtsi;
++   vm->state.vtsN = vtsN;
++ 
++   return 1;
++ }
++ 
+++/* A jump into another VTS: the VM goes to the new VTS, but keeps the one it
+++ * leaves, which holds the current PGC, until vm_vts_done() says whether the
+++ * jump was made. Returns 0, with nothing changed, if the new VTS cannot be read. */
+++int vm_vts_try(vm_t *vm, int vtsN, vm_vts_undo_t *undo) {
+++  ifo_handle_t *vtsi;
+++
+++  undo->switched = 0;
+++  if(vm->state.vtsN == vtsN)
+++    return 1; /* the jump stays in this VTS */
+++
+++  vtsi = vm_open_vtsi(vm, vm->dvd, vtsN);
+++  if(vtsi == NULL)
+++    return 0;
+++
+++  undo->switched = 1;
+++  undo->vtsi = vm->vtsi;
+++  undo->state = vm->state;
+++  vm->vtsi = vtsi;
+++  vm->state.vtsN = vtsN;
+++  return 1;
+++}
+++
+++/* Ends a jump begun with vm_vts_try(). If it was made, the VTS left behind is
+++ * closed; if not, the VM goes back to that VTS and to the state it had before. */
+++void vm_vts_done(vm_t *vm, vm_vts_undo_t *undo, int made) {
+++  if(!undo->switched)
+++    return;
+++  undo->switched = 0;
+++
+++  if(made) {
+++    if(undo->vtsi != NULL)
+++      ifoClose(undo->vtsi);
+++    return;
+++  }
+++
+++  ifoClose(vm->vtsi);
+++  vm->vtsi = undo->vtsi;
+++  vm->state = undo->state;
+++}
+++
+++/* 1 if a jump begun with vm_vts_try() left a VTS whose PGC was the current one */
+++static int vm_vts_left_pgc(const vm_vts_undo_t *undo) {
+++  return undo->switched && (undo->state.domain == DVD_DOMAIN_VTSTitle ||
+++                            undo->state.domain == DVD_DOMAIN_VTSMenu);
+++}
+++
++ 
++ /* Initialisation & Destruction */
++ 
++@@ -753,6 +818,7 @@ int vm_exec_cmd(vm_t *vm, const vm_cmd_t *cmd) {
++ /* link processing */
++ 
++ static int process_command(vm_t *vm, link_t link_values) {
+++  vm_vts_undo_t vts_undo;
++ 
++   while(link_values.command != PlayThis) {
++ 
++@@ -887,10 +953,19 @@ static int process_command(vm_t *vm, link_t link_values) {
++           break;
++         }
++ 
+++        if (!vm_vts_try(vm, vm->state.rsm_vtsN, &vts_undo)) {
+++          Log2(vm, "cannot resume: VTS %d cannot be read", vm->state.rsm_vtsN);
+++          link_values.command = Exit;
+++          break;
+++        }
++         vm->state.domain = DVD_DOMAIN_VTSTitle;
++-        if (!ifoOpenNewVTSI(vm, vm->dvd, vm->state.rsm_vtsN))
++-          assert(0);
++-        set_PGCN(vm, vm->state.rsm_pgcN);
+++        if (!set_PGCN(vm, vm->state.rsm_pgcN) && vm_vts_left_pgc(&vts_undo)) {
+++          /* the current PGC is in the VTS the jump leaves: back to it */
+++          vm_vts_done(vm, &vts_undo, 0);
+++          link_values.command = Exit;
+++          break;
+++        }
+++        vm_vts_done(vm, &vts_undo, 1);
++ 
++         /* These should never be set in SystemSpace and/or MenuSpace */
++         /* vm->state.TTN_REG = rsm_tt; ?? */
++@@ -1038,20 +1113,24 @@ static int process_command(vm_t *vm, link_t link_values) {
++       /* ifoOpenNewVTSI:data1 */
++       /* VTS_TTN_REG:data2 */
++       /* get_MENU:data3 */
+++      vts_undo.switched = 0;
++       if(link_values.data1 != 0) {
++           assert(vm->state.domain == DVD_DOMAIN_VTSMenu ||
++                   vm->state.domain == DVD_DOMAIN_VMGM || vm->state.domain == DVD_DOMAIN_FirstPlay); /* ?? */
++         if (link_values.data1 != vm->state.vtsN) {
++           /* the normal case */
++           assert(vm->state.domain != DVD_DOMAIN_VTSMenu);
++-          if (!ifoOpenNewVTSI(vm, vm->dvd, link_values.data1))  /* Also sets vm->state.vtsN */
++-            vm->vtsi = NULL;
+++          if (!vm_vts_try(vm, link_values.data1, &vts_undo)) {  /* Also sets vm->state.vtsN */
+++            link_values.command = Exit;
+++            break;
+++          }
++         } else {
++           /* This happens on some discs like "Captain Scarlet & the Mysterons" or
++            * the German RC2 of "Anatomie" in VTSM. */
++         }
++ 
++         if(vm->vtsi == NULL || vm->vtsi->pgci_ut == NULL) {
+++          vm_vts_done(vm, &vts_undo, 0);
++           link_values.command = Exit;
++           break;
++         }
++@@ -1067,8 +1146,16 @@ static int process_command(vm_t *vm, link_t link_values) {
++       /* TTN_REG (SPRM4), VTS_TTN_REG (SPRM5), TT_PGCN_REG (SPRM6) are linked, */
++       /* so if one changes, the others must change to match it. */
++       vm->state.TTN_REG     = get_TT(vm, vm->state.vtsN, vm->state.VTS_TTN_REG);
++-      if(!set_MENU(vm, link_values.data3))
+++      if(!set_MENU(vm, link_values.data3)) {
++         assert(0);
+++        if (vm_vts_left_pgc(&vts_undo)) {
+++          /* the current PGC is in the VTS the jump leaves: back to it */
+++          vm_vts_done(vm, &vts_undo, 0);
+++          link_values.command = Exit;
+++          break;
+++        }
+++      }
+++      vm_vts_done(vm, &vts_undo, 1);
++       link_values = play_PGC(vm);
++       break;
++ 
++diff --git a/src/vm/vm.h b/src/vm/vm.h
++index bada9f0..ecf8755 100644
++--- a/src/vm/vm.h
+++++ b/src/vm/vm.h
++@@ -174,5 +174,14 @@ void vm_position_print(vm_t *vm, vm_position_t *position);
++ 
++ int ifoOpenNewVTSI(vm_t *vm, dvd_reader_t *dvd, int vtsN);
++ 
+++/* A jump into another VTS that leaves the VM as it was if it cannot be made */
+++typedef struct {
+++  int           switched; /* the jump went into another VTS */
+++  ifo_handle_t *vtsi;     /* the VTS it left, still open */
+++  dvd_state_t   state;    /* the state of the VM before the jump */
+++} vm_vts_undo_t;
+++int  vm_vts_try(vm_t *vm, int vtsN, vm_vts_undo_t *undo);
+++void vm_vts_done(vm_t *vm, vm_vts_undo_t *undo, int made);
+++
++ 
++ #endif /* LIBDVDNAV_VM_H */
+diff --git a/tools/depends/target/libdvdnav/Makefile b/tools/depends/target/libdvdnav/Makefile
+index 58c4b12..848e732 100644
+--- a/tools/depends/target/libdvdnav/Makefile
++++ b/tools/depends/target/libdvdnav/Makefile
+@@ -6,7 +6,8 @@ DEPS = ../../Makefile.include LIBDVDNAV-VERSION Makefile ../../download-files.in
+                                   04-all-fix-null-cell_playback.patch \
+                                   05-all-unsigned-subp-control-shift.patch \
+                                   06-all-set_PTT-check-the-title-number.patch \
+-                                  07-all-vm-a-failed-copy-frees-only-what-it-owns.patch
++                                  07-all-vm-a-failed-copy-frees-only-what-it-owns.patch \
++                                  08-all-vm-a-jump-into-another-VTS-that-cannot-be-made-leaves-the-VM-as-it-was.patch
+ 
+ MESON_BUILD_TYPE=release
+ 
+@@ -46,6 +47,7 @@ all: .installed-$(PLATFORM)
+ 	cd $(PLATFORM); patch -p1 -i ../05-all-unsigned-subp-control-shift.patch
+ 	cd $(PLATFORM); patch -p1 -i ../06-all-set_PTT-check-the-title-number.patch
+ 	cd $(PLATFORM); patch -p1 -i ../07-all-vm-a-failed-copy-frees-only-what-it-owns.patch
++	cd $(PLATFORM); patch -p1 -i ../08-all-vm-a-jump-into-another-VTS-that-cannot-be-made-leaves-the-VM-as-it-was.patch
+ ifeq ($(TARGET_PLATFORM),windows)
+ 	cd $(PLATFORM); patch -p1 -i ../01-win-uwpcompat.patch
+ 	cd $(PLATFORM); patch -p1 -i ../02-win-remove-lib-version.patch
+-- 
+2.53.0
+

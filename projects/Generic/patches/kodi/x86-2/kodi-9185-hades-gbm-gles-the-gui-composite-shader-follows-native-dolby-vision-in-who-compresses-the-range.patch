@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 17:36:54 +0000
+Subject: [PATCH] [Hades][GBM][GLES] The GUI composite shader follows native
+ Dolby Vision in who compresses the range
+
+The GUI composited over HDR is drawn with KODI_LIMITED_RANGE where Kodi
+compresses the range, a define set when the composite shader is made.
+Kodi's b4fd1cec4288 makes the shader again in BeginGuiComposite() when
+UseLimitedColor() is not what it was made with.
+
+In Hades that is not all of it: while native Dolby Vision holds the
+output, the shader is made without the define whatever UseLimitedColor()
+says. CompositeLimited() is the whole condition, for SetGuiCompositing()
+and for BeginGuiComposite(), which compares it with what the shader was
+really made with (m_compositeLimited). The transfer is the one that Hades
+already kept (m_compositeTransfer), so Kodi's two members go. The desktop
+OpenGL context, which the image does not build, stays as Kodi has it.
+---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 30 +++++++++++--------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  5 ++--
+ 2 files changed, 21 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 4e385e101c8bf9804c63fd1a0fcd49b3cf1ee326..311c19d79a23098d4fb76357d177dde87ed4e9e5 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -2324,7 +2324,6 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+   if (m_dvMenus && colorTransfer == 0)
+     return m_guiCompositing;
+ #endif
+-  m_guiColorTransfer = colorTransfer;
+   m_guiCompositing = (colorTransfer != 0);
+   // (Hades: told again below where the composite is set up into SDR of BT.2020)
+   m_compositeSdrWide = false;
+@@ -2335,12 +2334,7 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+     {
+       std::string defines;
+       m_compositeLimited = false;
+-      m_compositeShaderLimited = UseLimitedColor();
+-      if (m_compositeShaderLimited
+-#ifdef HAVE_DVBRIDGE
+-          && !m_outputHandover.HoldsOutput()
+-#endif
+-      )
++      if (CompositeLimited())
+       {
+         defines += "#define KODI_LIMITED_RANGE 1\n";
+         m_compositeLimited = true;
+@@ -2396,6 +2390,15 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+   return m_guiCompositing;
+ }
+ 
++bool CWinSystemGbmGLESContext::CompositeLimited()
++{
++  return UseLimitedColor()
++#ifdef HAVE_DVBRIDGE
++         && !m_outputHandover.HoldsOutput()
++#endif
++      ;
++}
++
+ std::string CWinSystemGbmGLESContext::SetSdrWide(const VideoPicture* picture)
+ {
+   namespace SDRWIDE = KODI::UTILS::SDRWIDE;
+@@ -2477,15 +2480,18 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+   if (!m_guiCompositing)
+     return false;
+ 
+-  // the range is a compile time define, rebuild the shader when it changes
+-  if (m_compositeShader && m_compositeShaderLimited != UseLimitedColor())
++  // Hades: the range is a define of the composite shader (KODI_LIMITED_RANGE), set when the shader
++  // is made: made again where who compresses the range changed since (the colour range, once the
++  // kernel has it: CRgbRange; native Dolby Vision that holds the output or gives it back), as
++  // Kodi's b4fd1ce does. A skipped GUI walk would leave the GUI plane in the old range.
++  if (m_compositeShader && m_compositeLimited != CompositeLimited())
+   {
+     m_compositeShader.reset();
+-    if (!SetGuiCompositing(m_guiColorTransfer))
++    if (!SetGuiCompositing(m_compositeTransfer))
+       return false;
+-    // a skipped GUI walk would leave the GUI plane with the old range
+     if (!guiWillRender)
+-      CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
++      if (CGUIComponent* gui = CServiceBroker::GetGUI())
++        gui->GetWindowManager().MarkDirty();
+   }
+ 
+   // A change of the GUI white setting applies from this frame. LUTs that cannot be created leave
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 6e8237537a9971f099280543330192dc14d2c547..5b8f7d974a8bc3fad0574968e262e91b30559049 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -693,8 +693,6 @@ private:
+   void DVGuiReuseTell();
+ 
+   std::unique_ptr<CGuiCompositeShaderGLES> m_compositeShader;
+-  int m_guiColorTransfer{0};
+-  bool m_compositeShaderLimited{false};
+   //! Hades: a new value whenever the program or the tables of the GUI composite are made: the key
+   //! of the composite for the Dolby Vision bridge's GUI cache (CDVBridgeGLES::SetDrawnOver())
+   uint64_t m_compositeRevision{1};
+@@ -722,6 +720,9 @@ private:
+   //! Hades: what the GUI goes out as in HDR (PQ or HLG, its white, its tone curve), told in the log when
+   //! it is not what was told last (TellGuiComposite(), from SetGuiCompositing() and BeginGuiComposite())
+   void TellGuiComposite();
++  //! Hades: the composite shader is made with KODI_LIMITED_RANGE: Kodi compresses the range
++  //! (UseLimitedColor()), and native Dolby Vision does not hold the output
++  bool CompositeLimited();
+   int m_compositeToldPQ{-1};
+   int m_compositeToldWhite{-1};
+   float m_compositeToldGamma{-1.0f};

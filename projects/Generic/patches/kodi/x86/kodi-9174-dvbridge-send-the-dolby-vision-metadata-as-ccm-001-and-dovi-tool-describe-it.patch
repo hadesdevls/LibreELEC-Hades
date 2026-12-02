@@ -1,4 +1,4 @@
-From 55c4d60d3387346642d4bd49c6c16c963d1635b9 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Thu, 15 Oct 2026 18:17:20 +0000
 Subject: [PATCH] dvbridge: send the Dolby Vision metadata as CCM 001 and
@@ -101,7 +101,7 @@ row next to L6 and L255, and the comment of that row says so.
  18 files changed, 420 insertions(+), 74 deletions(-)
 
 diff --git a/tools/dvbridge/PROVENANCE.json b/tools/dvbridge/PROVENANCE.json
-index 591333d..e2ff8ab 100644
+index 591333d990916b54b295edf8b009f152805209f3..e2ff8ab24d497decd6dea88c59627bacfa5b9c62 100644
 --- a/tools/dvbridge/PROVENANCE.json
 +++ b/tools/dvbridge/PROVENANCE.json
 @@ -4,8 +4,9 @@
@@ -117,7 +117,7 @@ index 591333d..e2ff8ab 100644
 +  "note": "upstream_files_sha256 are the SHA-256 of the two headers as they were integrated (the derivation described above), not of the files in this tree: LibreELEC Hades changed both since (the git history of this directory says what and why), so these hashes are not expected to match them. The changes after integration (scene refresh in microseconds and by the frame period, L255 and reserved levels left out, the L1 average clamped, level 5 offsets of a cropped or scaled master, a payload of up to 512 bytes in packets of four bytes to a word, the metadata id that goes on across streams, the level 11 checks of dovi_tool, metadata without extension blocks readable) are Hades' own and do not come from that source."
  }
 diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
-index 0cc8039e2..819b7d9 100644
+index 0cc8039e240299250bd54dcbea080253dfc246b2..819b7d940a207d259299ae1b6805b6c3337978b0 100644
 --- a/tools/dvbridge/dvbridge_core.c
 +++ b/tools/dvbridge/dvbridge_core.c
 @@ -10,7 +10,6 @@ struct dvbridge_context {
@@ -218,7 +218,7 @@ index 0cc8039e2..819b7d9 100644
  }
  
 diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
-index 17d4622..68e8fad 100644
+index 17d4622bc5259a5038615493ccaa220484114f1c..68e8fadd6ff20efeff02aaec1b9d9067de6fda75 100644
 --- a/tools/dvbridge/dvbridge_core.h
 +++ b/tools/dvbridge/dvbridge_core.h
 @@ -19,7 +19,16 @@ struct dvbridge_geometry {
@@ -276,7 +276,7 @@ index 17d4622..68e8fad 100644
  }
  #endif
 diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
-index 23fee63..3d87cb4 100644
+index 23fee632e6e84664c68e997e64b1b7a77eb84e50..3d87cb4e428c38d32488683a919eeab4b265d1ef 100644
 --- a/tools/dvbridge/dvbridge_gl_pack.c
 +++ b/tools/dvbridge/dvbridge_gl_pack.c
 @@ -278,11 +278,9 @@ restore:
@@ -294,7 +294,7 @@ index 23fee63..3d87cb4 100644
       * checks below see only what the pack raised. */
      for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i)
 diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
-index a3f57c3..0726066 100644
+index a3f57c3c6d30af58e90999a159ee251d7939029f..072606689fb5b55c755fb5b572829c01b3a17953 100644
 --- a/tools/dvbridge/dvbridge_gl_pack.h
 +++ b/tools/dvbridge/dvbridge_gl_pack.h
 @@ -7,7 +7,8 @@ struct dvbridge_gl_packer;
@@ -308,7 +308,7 @@ index a3f57c3..0726066 100644
                       unsigned framebuffer, int width, int height,
                       const uint32_t packets[512], unsigned count, bool flip_y);
 diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
-index 150c652..cd8cfc3 100644
+index 150c652343d759b43cbd7997bfb258f09c9ebd6c..cd8cfc3efcf107fe0f42746be44155c963d53b10 100644
 --- a/tools/dvbridge/dvbridge_metadata.h
 +++ b/tools/dvbridge/dvbridge_metadata.h
 @@ -12,10 +12,30 @@
@@ -619,7 +619,7 @@ index 150c652..cd8cfc3 100644
      d->last_pts = pts; d->frames++;
      return true;
 diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
-index ceeebcf..586b4bc 100644
+index ceeebcf6c8dcf822a1d96b3be1a373f264982963..586b4bc4b4ae10296a14d8c09ef2949f8f70e401 100644
 --- a/tools/dvbridge/dvbridge_placebo.c
 +++ b/tools/dvbridge/dvbridge_placebo.c
 @@ -7,7 +7,7 @@
@@ -641,7 +641,7 @@ index ceeebcf..586b4bc 100644
      const AVDOVIRpuDataHeader *h = av_dovi_get_header(m);
      const AVDOVIDataMapping *map = av_dovi_get_mapping(m);
 diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
-index 74e41a1..dafe562 100644
+index 74e41a1c8eb5ddcab75a2d0da609776b73a04ed5..dafe562c9259e86e161840ed9099ad18591caff7 100644
 --- a/tools/dvbridge/dvbridge_placebo.h
 +++ b/tools/dvbridge/dvbridge_placebo.h
 @@ -25,6 +25,8 @@ struct dvbridge_hdr10_static {
@@ -654,7 +654,7 @@ index 74e41a1..dafe562 100644
   * residual_omitted is given (Hades): it is then mapped with the base-layer reshaping alone and
   * *residual_omitted is set, for a caller that counts such pictures while the decoder
 diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
-index 3cdf47e..b99bd29 100644
+index 3cdf47e45ba5a970f4cd2375ae2bd82fcd6c62f8..b99bd29142f5f1f585420286f35c3c295e190cb6 100644
 --- a/tools/dvbridge/dvbridge_render.c
 +++ b/tools/dvbridge/dvbridge_render.c
 @@ -8,6 +8,12 @@
@@ -842,7 +842,7 @@ index 3cdf47e..b99bd29 100644
      mapped.repr.bits = source->repr.bits;
      mapped.repr.alpha = source->repr.alpha;
 diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
-index 571193e..34ab66b 100644
+index 571193e994b581ee4b09fb73d345a2b0ecc5fb15..34ab66b79a435d68190ea5f704ce76f4d8d8dd13 100644
 --- a/tools/dvbridge/dvbridge_render.h
 +++ b/tools/dvbridge/dvbridge_render.h
 @@ -8,7 +8,28 @@ struct dvbridge_renderer;
@@ -875,7 +875,7 @@ index 571193e..34ab66b 100644
  /* Produces an intermediate PQ RGB image, not a scanout-ready DV frame. */
  bool dvbridge_render_rgb(struct dvbridge_renderer *renderer, const struct pl_frame *source,
 diff --git a/tools/dvbridge/mpv_dvbridge_cm4.h b/tools/dvbridge/mpv_dvbridge_cm4.h
-index 7ed44bd..0e1565a 100644
+index 7ed44bdf269c3538abaa8e6f6f50df452e71446b..0e1565ad6744e350b058aa3668e81c9718105529 100644
 --- a/tools/dvbridge/mpv_dvbridge_cm4.h
 +++ b/tools/dvbridge/mpv_dvbridge_cm4.h
 @@ -60,8 +60,13 @@ static int dvbridge_cm4_wire(unsigned level,const uint8_t *raw,size_t length,uin
@@ -895,7 +895,7 @@ index 7ed44bd..0e1565a 100644
          break;
      case 254:
 diff --git a/tools/dvbridge/pack_gles300.frag b/tools/dvbridge/pack_gles300.frag
-index 9b0f1e6..c07bfbd 100644
+index 9b0f1e6827bd1f0c5e3dfa6180e75a9a6b18fecb..c07bfbd53be01c38c37e16614114b92ecc405f50 100644
 --- a/tools/dvbridge/pack_gles300.frag
 +++ b/tools/dvbridge/pack_gles300.frag
 @@ -4,6 +4,8 @@
@@ -919,7 +919,7 @@ index 9b0f1e6..c07bfbd 100644
      }
      color = vec4(float(c >> 4u), float(y >> 4u), float((y & 15u) | ((c & 15u) << 4u)), 255.0) / 255.0;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
-index 5ab5f8e..f9d0307 100644
+index 5ab5f8e6a49363eb01c8e1154aed4393ff7bee81..f9d03070c3b5602314a02d663da0ed6f7d41e3b6 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
 @@ -276,6 +276,9 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
@@ -1014,7 +1014,7 @@ index 5ab5f8e..f9d0307 100644
    m_prepared = m_packed = false;
    m_direct = false;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
-index c4c247a..d68db43 100644
+index c4c247a568df00a457e1a7ef98cd3f35772481ce..d68db43a067737977ddfe9e3ee4630f9b01a6ac6 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
 @@ -27,6 +27,9 @@ public:
@@ -1038,7 +1038,7 @@ index c4c247a..d68db43 100644
    //! \param before what runs next, for the log
    void TakeStaleGLErrors(const char* before);
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
-index 4804f99..09c8ada 100644
+index 4804f99165aa4ea403d11e754a992a769af9f2ed..09c8ada94ad31f2ac2ecfe518aae17ac7fcba237 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
 @@ -357,6 +357,7 @@ bool CRendererVAAPIGLES::RenderDVBridge(int idx)
@@ -1050,7 +1050,7 @@ index 4804f99..09c8ada 100644
    {
      const auto& plane = buffer.fields[FIELD_FULL][p];
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index bcab22b..0730d37 100644
+index bcab22bc1ce1c8ecf4f036d3961fe16300290dfc..0730d3742ccd64adb5a7661ebd193045f0c8f4d0 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 @@ -411,6 +411,8 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
@@ -1071,7 +1071,7 @@ index bcab22b..0730d37 100644
    buf.doviPts = DVD_NOPTS_VALUE;
    if (buf.videoBuffer)
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
-index fc980b5..5ebb4e4 100644
+index fc980b5cacef5f619701640d845d2939e8a5eb78..5ebb4e44dde570cf329e03b96bb7c8d35cc576fe 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
 @@ -248,6 +248,12 @@ protected:
@@ -1088,10 +1088,10 @@ index fc980b5..5ebb4e4 100644
  
    // YUV decoder textures
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index 41831db..fe1bd7a 100644
+index 4e483c9c4f9ffa3f852a25474c8eac53a58e9e7f..e5455d9cc3872f86a30f3604d95438b1ae9e699c 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-@@ -1617,8 +1617,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+@@ -1647,8 +1647,8 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
        const auto sent = CountLevels(d.sent, static_cast<unsigned int>(d.sentCount));
        info["hades.dv.sent"] = DescribeLevels(sent);
        // what of the RPU the display is not sent, the one against the other (the serializer
@@ -1102,6 +1102,3 @@ index 41831db..fe1bd7a 100644
        std::map<unsigned int, unsigned int> held;
        for (const auto& [level, count] : rpu)
        {
--- 
-2.53.0
-

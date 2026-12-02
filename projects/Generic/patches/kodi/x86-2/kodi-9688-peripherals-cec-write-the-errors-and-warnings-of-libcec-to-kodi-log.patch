@@ -1,0 +1,162 @@
+From a9b299dc04c6cf5376a56fd60c84ee1dfea0ab04 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:46:08 +0000
+Subject: [PATCH] [peripherals] CEC: write the errors and warnings of libCEC to
+ kodi.log
+
+CecLogMessage() compared the Kodi level of a message (LOGERROR is 3) with
+CEC_LOG_NOTICE of libCEC (4), so the errors and warnings of libCEC were
+only written with debug logging and the CEC component on, and a report
+of a remote that stops working had none of them.
+
+They are now always written. A message repeated within a minute is
+written once, and how many times it came again once that minute has
+gone (or before the next different one, or when the adapter closes). At
+most 20 different ones are written in a minute; the others are counted
+and the count is written. Notices, traffic and debug messages are as
+before.
+---
+ .../devices/PeripheralCecAdapter.cpp          | 73 ++++++++++++++++++-
+ .../devices/PeripheralCecAdapter.h            | 17 +++++
+ 2 files changed, 88 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+index 0a7de21..22c0fe7 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -122,6 +122,7 @@ CPeripheralCecAdapter::~CPeripheralCecAdapter(void)
+     CECDestroy(m_cecAdapter);
+     m_cecAdapter = nullptr;
+   }
++  FlushCecProblem(true);
+ }
+ 
+ void CPeripheralCecAdapter::ResetMembers(void)
+@@ -522,6 +523,8 @@ void CPeripheralCecAdapter::Process(void)
+     if (!m_bStop)
+       ProcessAdapterState();
+ 
++    FlushCecProblem(false);
++
+     if (!m_bStop)
+       CThread::Sleep(5ms);
+   }
+@@ -1522,12 +1525,78 @@ void CPeripheralCecAdapter::CecLogMessage(void* cbParam, const cec_log_message*
+     default:
+       break;
+   }
++  if (iLevel < 0)
++    return;
+ 
+-  if (iLevel >= CEC_LOG_NOTICE ||
+-      (iLevel >= 0 && CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG)))
++  // Hades: the errors and warnings of libCEC are always in kodi.log. This compared the level of
++  // Kodi (LOGERROR is 3) with that of libCEC (CEC_LOG_NOTICE is 4), so they were only logged with
++  // debug logging on. A message repeated within a minute is counted, and the count is logged once
++  // that minute has gone (FlushCecProblem()), or before the next message that differs.
++  if (iLevel == LOGERROR || iLevel == LOGWARNING)
++  {
++    adapter->LogCecProblem(iLevel, message->message);
++    return;
++  }
++
++  if (CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
+     CLog::Log(iLevel, LOGCEC, "{} - {}", __FUNCTION__, message->message);
+ }
+ 
++void CPeripheralCecAdapter::LogCecProblem(int level, const std::string& message)
++{
++  std::unique_lock lock(m_logProblemMutex);
++  const auto now = std::chrono::steady_clock::now();
++  if (message == m_lastProblem && level == m_lastProblemLevel &&
++      now - m_lastProblemTime < std::chrono::minutes(1))
++  {
++    m_lastProblemRepeats++;
++    return;
++  }
++  FlushCecProblemLocked(true, false, now);
++  if (now - m_problemWindowStart >= std::chrono::minutes(1))
++  {
++    m_problemWindowStart = now;
++    m_problemsInWindow = 0;
++  }
++  // Different messages that come one after the other are not repeats: at most
++  // MAX_CEC_PROBLEMS_PER_MINUTE of them are written in a minute, and the others are counted
++  if (m_problemsInWindow >= MAX_CEC_PROBLEMS_PER_MINUTE)
++  {
++    m_problemsDropped++;
++    return;
++  }
++  m_problemsInWindow++;
++  CLog::Log(level, "CEC: libCEC: {}", message);
++  m_lastProblem = message;
++  m_lastProblemLevel = level;
++  m_lastProblemTime = now;
++}
++
++void CPeripheralCecAdapter::FlushCecProblem(bool always)
++{
++  std::unique_lock lock(m_logProblemMutex);
++  FlushCecProblemLocked(always, always, std::chrono::steady_clock::now());
++}
++
++void CPeripheralCecAdapter::FlushCecProblemLocked(bool repeats,
++                                                  bool dropped,
++                                                  std::chrono::steady_clock::time_point now)
++{
++  if (m_lastProblemRepeats > 0 && (repeats || now - m_lastProblemTime >= std::chrono::minutes(1)))
++  {
++    CLog::Log(m_lastProblemLevel, "CEC: libCEC: {} (repeated {} more time(s) within a minute)",
++              m_lastProblem, m_lastProblemRepeats);
++    m_lastProblemRepeats = 0;
++  }
++  if (m_problemsDropped > 0 && (dropped || now - m_problemWindowStart >= std::chrono::minutes(1)))
++  {
++    CLog::Log(LOGWARNING,
++              "CEC: libCEC: {} more error(s) or warning(s) within a minute, not written one by one",
++              m_problemsDropped);
++    m_problemsDropped = 0;
++  }
++}
++
+ void CPeripheralCecAdapter::SetConfigurationFromLibCEC(const CEC::libcec_configuration& config)
+ {
+   // these values are reported by libCEC, so they must not be marked as changed. sending them back
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.h b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+index 6f37c46..124478e 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+@@ -208,6 +208,12 @@ private:
+   void SetAmpMuted(bool bSetTo);
+   void SetMenuLanguage(const char* strLanguage);
+   void OnTvStandby(void);
++  //! Hades: an error or a warning of libCEC in kodi.log, without its repetitions (CecLogMessage())
++  void LogCecProblem(int level, const std::string& message);
++  //! Hades: the count of the repetitions of the last one, and of those not written, once their
++  //! minute has gone (or always)
++  void FlushCecProblem(bool always);
++  void FlushCecProblemLocked(bool repeats, bool dropped, std::chrono::steady_clock::time_point now);
+ 
+   // callbacks from libCEC
+   static void CecLogMessage(void* cbParam, const CEC::cec_log_message* message);
+@@ -271,6 +277,17 @@ private:
+   mutable std::mutex m_noteLock;
+   std::string m_noteAdapter;
+   std::string m_notePicture;
++  //! Hades: LogCecProblem(): the last error or warning of libCEC, when it was logged, and how many
++  //! times it came again since
++  std::mutex m_logProblemMutex;
++  std::string m_lastProblem;
++  int m_lastProblemLevel{0};
++  std::chrono::steady_clock::time_point m_lastProblemTime;
++  unsigned int m_lastProblemRepeats{0};
++  static constexpr unsigned int MAX_CEC_PROBLEMS_PER_MINUTE{20};
++  std::chrono::steady_clock::time_point m_problemWindowStart{};
++  unsigned int m_problemsInWindow{0};
++  unsigned int m_problemsDropped{0};
+   //! Hades: ProcessAdapterState(): what the adapter was found to be, and when it is looked at next
+   CEC_STATE::CWatch m_stateWatch;
+   std::chrono::steady_clock::time_point m_stateNext{};
+-- 
+2.53.0
+

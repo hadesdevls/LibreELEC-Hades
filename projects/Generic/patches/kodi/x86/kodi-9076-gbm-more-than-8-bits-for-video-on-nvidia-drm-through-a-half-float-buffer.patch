@@ -1,4 +1,4 @@
-From 809d71c3c3ea10fbd07c8d070cb0d546af69caf9 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 7 Oct 2026 15:19:37 +0000
 Subject: [PATCH] gbm: more than 8 bits for video on nvidia-drm, through a
@@ -93,9 +93,8 @@ fixed-point output. The 0/0 in the Reinhard tone mapping of a black
 pixel, which a fixed-point buffer stores as 0, is not computed.
 
 Reading the output back (screenshots, captures) takes a floating-point
-buffer as GL_FLOAT, whatever depth was asked for: it cannot be read as
-bytes. It is known by the kind of its components, not by the type the
-driver prefers for reading.
+buffer as GL_FLOAT, whatever depth was asked for: Kodi does that itself
+since fda87f10e99d.
 
 Making the surface again does not leave framebuffers behind: read in
 the source of the driver's EGL platform library (NVIDIA/egl-gbm at tag
@@ -131,7 +130,6 @@ bits or fewer; under one level either way).
  .../GLES/3.1/gles310_yuv2rgb_filter.frag      |  10 +
  .../VideoShaders/VideoFilterShaderGLES.cpp    |  18 +-
  .../VideoShaders/YUV2RGBShaderGLES.cpp        |   9 +
- xbmc/rendering/capture/CaptureReadback.cpp    |  64 +++-
  xbmc/settings/SettingConditions.cpp           |   9 +
  xbmc/settings/Settings.h                      |   2 +
  .../dialogs/GUIDialogSettingsBase.cpp         |   7 +-
@@ -146,13 +144,13 @@ bits or fewer; under one level either way).
  xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  58 +++-
  xbmc/windowing/gbm/drm/DRMAtomic.h            |  12 +-
  xbmc/windowing/gbm/drm/DRMUtils.h             |  21 +-
- 31 files changed, 694 insertions(+), 74 deletions(-)
+ 30 files changed, 632 insertions(+), 72 deletions(-)
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index d087f98..42c61e9 100644
+index 27841311aa1708025f2eaa5e0267f054ed60b8e1..c3f0b95aec7b41cb799da42d0ae14058ef79c809 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -25314,7 +25314,19 @@ msgstr ""
+@@ -25339,7 +25339,19 @@ msgstr ""
  
  # 39912 to 39949 are reserved for language formatting
  
@@ -174,7 +172,7 @@ index d087f98..42c61e9 100644
  #. Hades: notification when an HDR TV input is in its HDMI 1.4 compatibility mode; translated in Estuary (#31693)
  #: xbmc/windowing/gbm/WinSystemGbm.cpp
 diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
-index 12da550..df4fc42 100644
+index 12da55098564436963fb7b29aa42e1c048557493..df4fc424d40f40bae0485c097f310df4f05c9da8 100644
 --- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
 +++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
 @@ -1268,3 +1268,15 @@ msgstr ""
@@ -194,7 +192,7 @@ index 12da550..df4fc42 100644
 +msgid "NVIDIA graphics cards give Kodi no 10-bit output, only an 8-bit one and a 16-bit floating-point one. With this on, HDR10, HLG and any other 10-bit video goes out through the 16-bit one, without the banding of 8 bits. Turn it off if such video shows wrong colours or a black screen: it then goes out through the 8-bit one, as before. Dolby Vision is not affected. Applies from the next video."
 +msgstr ""
 diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
-index 43d68a7..3b3c3f2 100644
+index 43d68a749f74d03271d5a9aa249ac6bee2e48a30..3b3c3f2671de0f96126432ae604d14e7650616a1 100644
 --- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
 +++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
 @@ -1102,3 +1102,15 @@ msgstr "No se pudo abrir ninguna salida de audio, así que el video se reproduce
@@ -214,7 +212,7 @@ index 43d68a7..3b3c3f2 100644
 +msgid "NVIDIA graphics cards give Kodi no 10-bit output, only an 8-bit one and a 16-bit floating-point one. With this on, HDR10, HLG and any other 10-bit video goes out through the 16-bit one, without the banding of 8 bits. Turn it off if such video shows wrong colours or a black screen: it then goes out through the 8-bit one, as before. Dolby Vision is not affected. Applies from the next video."
 +msgstr "Las tarjetas NVIDIA no dan a Kodi una salida de 10 bits, solo una de 8 bits y otra de 16 bits en coma flotante. Con esta opción, el video HDR10, HLG y cualquier otro de 10 bits sale por la de 16 bits, sin las bandas de los 8 bits. Desactívela si ese video se ve con colores incorrectos o en negro: volverá a salir por la de 8 bits, como antes. Dolby Vision no cambia. Se aplica desde el siguiente video."
 diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
-index 4f164ed..d783e52 100644
+index 4f164ed250554e5db54c52180deafa0d4c333205..d783e52cd8eef6a29a306c1a6e72d4cc6057b9b5 100644
 --- a/addons/skin.estuary/language/resource.language.es_es/strings.po
 +++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
 @@ -1122,3 +1122,15 @@ msgstr "No se pudo abrir ninguna salida de audio, así que el vídeo se reproduc
@@ -234,7 +232,7 @@ index 4f164ed..d783e52 100644
 +msgid "NVIDIA graphics cards give Kodi no 10-bit output, only an 8-bit one and a 16-bit floating-point one. With this on, HDR10, HLG and any other 10-bit video goes out through the 16-bit one, without the banding of 8 bits. Turn it off if such video shows wrong colours or a black screen: it then goes out through the 8-bit one, as before. Dolby Vision is not affected. Applies from the next video."
 +msgstr "Las tarjetas NVIDIA no dan a Kodi una salida de 10 bits, solo una de 8 bits y otra de 16 bits en coma flotante. Con esta opción, el vídeo HDR10, HLG y cualquier otro de 10 bits sale por la de 16 bits, sin las bandas de los 8 bits. Desactívela si ese vídeo se ve con colores incorrectos o en negro: volverá a salir por la de 8 bits, como antes. Dolby Vision no cambia. Se aplica desde el siguiente vídeo."
 diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
-index 2d5a60d..f7b618c 100644
+index 2d5a60d24cc7cabac84c99fe4980153ba56d317a..f7b618c09306e357f56077848db4fadec62ec8e2 100644
 --- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
 +++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
 @@ -1122,3 +1122,15 @@ msgstr "No se pudo abrir ninguna salida de audio, así que el video se reproduce
@@ -254,7 +252,7 @@ index 2d5a60d..f7b618c 100644
 +msgid "NVIDIA graphics cards give Kodi no 10-bit output, only an 8-bit one and a 16-bit floating-point one. With this on, HDR10, HLG and any other 10-bit video goes out through the 16-bit one, without the banding of 8 bits. Turn it off if such video shows wrong colours or a black screen: it then goes out through the 8-bit one, as before. Dolby Vision is not affected. Applies from the next video."
 +msgstr "Las tarjetas NVIDIA no dan a Kodi una salida de 10 bits, solo una de 8 bits y otra de 16 bits en coma flotante. Con esta opción, el video HDR10, HLG y cualquier otro de 10 bits sale por la de 16 bits, sin las bandas de los 8 bits. Desactívala si ese video se ve con colores incorrectos o en negro: volverá a salir por la de 8 bits, como antes. Dolby Vision no cambia. Se aplica desde el siguiente video."
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index 0d3aa85..0ac881e 100755
+index 0d3aa852bfd1a85fa23803e946397e8a75206053..0ac881e4241633a6550757c8ed99931a64eea734 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
 @@ -3333,6 +3333,20 @@
@@ -279,7 +277,7 @@ index 0d3aa85..0ac881e 100755
        <group id="3" label="14126">
          <setting id="videoscreen.whitelist" type="list[string]" parent="videoscreen.screen" label="14126" help="36443">
 diff --git a/system/shaders/GLES/2.0/gles_convolution-4x4.frag b/system/shaders/GLES/2.0/gles_convolution-4x4.frag
-index 3043b10..8186655 100644
+index 3043b10ed116189d2922d6edcbadb8cde3799f64..81866559bbc3203764661e3da1470fe2970ee326 100644
 --- a/system/shaders/GLES/2.0/gles_convolution-4x4.frag
 +++ b/system/shaders/GLES/2.0/gles_convolution-4x4.frag
 @@ -73,6 +73,9 @@ void main()
@@ -293,7 +291,7 @@ index 3043b10..8186655 100644
  }
  
 diff --git a/system/shaders/GLES/2.0/gles_convolution-6x6.frag b/system/shaders/GLES/2.0/gles_convolution-6x6.frag
-index d043c75..35dc516 100644
+index d043c75f0d5abd3824fa3e687fe3411ef7c505d2..35dc5164156421ec7f40bf9325c5dda15b80a842 100644
 --- a/system/shaders/GLES/2.0/gles_convolution-6x6.frag
 +++ b/system/shaders/GLES/2.0/gles_convolution-6x6.frag
 @@ -84,6 +84,9 @@ void main()
@@ -307,7 +305,7 @@ index d043c75..35dc516 100644
  }
  
 diff --git a/system/shaders/GLES/2.0/gles_shader_rgba_bob_oes.frag b/system/shaders/GLES/2.0/gles_shader_rgba_bob_oes.frag
-index 16894af..3e95018 100644
+index 16894affb659cb08ed1847b047b0af25e1cfc523..3e9501886be3e6242c8d1584141eae471a231e59 100644
 --- a/system/shaders/GLES/2.0/gles_shader_rgba_bob_oes.frag
 +++ b/system/shaders/GLES/2.0/gles_shader_rgba_bob_oes.frag
 @@ -54,5 +54,8 @@ void main ()
@@ -321,7 +319,7 @@ index 16894af..3e95018 100644
 +  gl_FragColor = clamp(color, 0.0, 1.0);
  }
 diff --git a/system/shaders/GLES/2.0/gles_shader_rgba_oes.frag b/system/shaders/GLES/2.0/gles_shader_rgba_oes.frag
-index 2936954..2e1013f 100644
+index 29369542356e3ea947d59753ce7b90adfb114a1a..2e1013f7289d0f24b2f783c660c0ff38f3250277 100644
 --- a/system/shaders/GLES/2.0/gles_shader_rgba_oes.frag
 +++ b/system/shaders/GLES/2.0/gles_shader_rgba_oes.frag
 @@ -37,5 +37,8 @@ void main ()
@@ -335,7 +333,7 @@ index 2936954..2e1013f 100644
 +  gl_FragColor = clamp(rgb, 0.0, 1.0);
  }
 diff --git a/system/shaders/GLES/2.0/gles_videofilter.frag b/system/shaders/GLES/2.0/gles_videofilter.frag
-index d4c15ee..269cb6d 100644
+index d4c15eeee5ab207c709d1c1e4ab18f72d20da8ef..269cb6d5c8b2aeba5624058d8ef4821f28932e99 100644
 --- a/system/shaders/GLES/2.0/gles_videofilter.frag
 +++ b/system/shaders/GLES/2.0/gles_videofilter.frag
 @@ -8,4 +8,7 @@ varying vec2 cord;
@@ -348,7 +346,7 @@ index d4c15ee..269cb6d 100644
  }
 \ No newline at end of file
 diff --git a/system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag b/system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag
-index 7893e30..b923f2b 100644
+index 7893e305efdb31abc7b0d1a736464597da749d68..b923f2b0a89d50b84907297cf4db4390fd464e30 100644
 --- a/system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag
 +++ b/system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag
 @@ -149,7 +149,14 @@ void main()
@@ -377,7 +375,7 @@ index 7893e30..b923f2b 100644
  }
  
 diff --git a/system/shaders/GLES/2.0/gles_yuv2rgb_bob.frag b/system/shaders/GLES/2.0/gles_yuv2rgb_bob.frag
-index 0c7811a..93dc365 100644
+index 0c7811a175e773f6f43af9f19e86909110004281..93dc365f41dbbc99b568c21201386eeca9b34f1e 100644
 --- a/system/shaders/GLES/2.0/gles_yuv2rgb_bob.frag
 +++ b/system/shaders/GLES/2.0/gles_yuv2rgb_bob.frag
 @@ -90,7 +90,14 @@ void main()
@@ -405,7 +403,7 @@ index 0c7811a..93dc365 100644
    gl_FragColor = rgb;
  }
 diff --git a/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag b/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag
-index cabd56e..a9ae25d 100644
+index cabd56e3a2c45cb44f7cc49ea3b713d06e3e3111..a9ae25d1f6d728d32996f029a1eb47203da06d35 100644
 --- a/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag
 +++ b/system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag
 @@ -106,7 +106,14 @@ void main()
@@ -433,7 +431,7 @@ index cabd56e..a9ae25d 100644
    fragColor = rgb;
  }
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.cpp
-index 66d7f3b..e5d20b1 100644
+index 66d7f3be0776a9b82a0bd5693ebe11819b8da672..e5d20b13cea3ac5224d318e9b1954bb413cd3de3 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.cpp
 @@ -15,12 +15,24 @@
@@ -489,7 +487,7 @@ index 66d7f3b..e5d20b1 100644
    else
    {
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
-index 52e1ac8..2fce8fd 100644
+index 52e1ac8dba7e9e7c7e3e7efe9c2ee72bf9feacd6..2fce8fd39fcfddac2a8ff2bd8ca291cbc0c002cd 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
 @@ -11,10 +11,12 @@
@@ -519,107 +517,8 @@ index 52e1ac8..2fce8fd 100644
    VertexShader()->LoadSource("gles_yuv2rgb.vert", m_defines);
  
    CLog::Log(LOGDEBUG, "GLES: using shader format: {}",
-diff --git a/xbmc/rendering/capture/CaptureReadback.cpp b/xbmc/rendering/capture/CaptureReadback.cpp
-index 8ffe947..1f6b4fb 100644
---- a/xbmc/rendering/capture/CaptureReadback.cpp
-+++ b/xbmc/rendering/capture/CaptureReadback.cpp
-@@ -8,9 +8,13 @@
- 
- #include "CaptureReadback.h"
- 
-+#include "ServiceBroker.h"
- #include "utils/log.h"
-+#include "windowing/WinSystem.h"
- 
-+#include <algorithm>
- #include <cstddef>
-+#include <vector>
- 
- #if defined(HAS_GL) || defined(HAS_GLES)
- #include "system_gl.h"
-@@ -43,6 +47,27 @@ bool ReadFramebufferRegion(int x,
-   GLenum glType = GL_UNSIGNED_BYTE;
-   AVPixelFormat avFormat = AV_PIX_FMT_RGBA;
-   unsigned int rowBytes = width * 4;
-+  bool floating = false;
-+#ifndef HAS_GL
-+  // A floating-point framebuffer (the half-float output of nvidia-drm) cannot be read as bytes,
-+  // whatever depth is asked for; as GL_FLOAT it always can. Only looked at where the output is
-+  // one, so that nothing changes anywhere else. The kind of its components says it; the type the
-+  // driver prefers for reading is its free choice.
-+  if (const auto* winSystem = CServiceBroker::GetWinSystem();
-+      winSystem && winSystem->HasFloatOutput())
-+  {
-+    GLint bound = 0;
-+    GLint components = GL_UNSIGNED_NORMALIZED;
-+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &bound);
-+    glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER,
-+                                          bound ? GL_COLOR_ATTACHMENT0 : GL_BACK,
-+                                          GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &components);
-+    // a framebuffer without that attachment: for the read below to refuse
-+    floating = glGetError() == GL_NO_ERROR && components == GL_FLOAT;
-+    while (glGetError() != GL_NO_ERROR)
-+      ;
-+  }
-+#endif
- 
-   if (bitDepth <= 8)
-   {
-@@ -51,6 +76,12 @@ bool ReadFramebufferRegion(int x,
-     avFormat = AV_PIX_FMT_BGRA;
- #endif
-   }
-+  else if (floating)
-+  {
-+    // its values become 16 bits per channel
-+    avFormat = AV_PIX_FMT_RGBA64LE;
-+    rowBytes = width * 8;
-+  }
-   else
-   {
- #ifdef HAS_GL
-@@ -80,8 +111,37 @@ bool ReadFramebufferRegion(int x,
-   }
- 
-   out.pixels.reset(new uint8_t[static_cast<size_t>(rowBytes) * height]);
--  glReadPixels(x, y, static_cast<GLsizei>(width), static_cast<GLsizei>(height), glFormat, glType,
--               out.pixels.get());
-+  if (floating)
-+  {
-+    // in bands of rows, so that the copy in floating point stays small
-+    constexpr unsigned int BAND = 64;
-+    const bool deep = rowBytes == width * 8;
-+    std::vector<float> band(static_cast<size_t>(width) * 4 * std::min(BAND, height));
-+    uint8_t* target = out.pixels.get();
-+    for (unsigned int row = 0; row < height; row += BAND)
-+    {
-+      const unsigned int rows = std::min(BAND, height - row);
-+      glReadPixels(x, y + static_cast<int>(row), static_cast<GLsizei>(width),
-+                   static_cast<GLsizei>(rows), GL_RGBA, GL_FLOAT, band.data());
-+      const size_t count = static_cast<size_t>(width) * 4 * rows;
-+      for (size_t i = 0; i < count; ++i)
-+      {
-+        // clamped as a fixed-point buffer would have; what is no number becomes 0
-+        const float value = band[i] > 0.0f ? std::min(band[i], 1.0f) : 0.0f;
-+        if (deep)
-+        {
-+          const unsigned int level = static_cast<unsigned int>(value * 65535.0f + 0.5f);
-+          *target++ = static_cast<uint8_t>(level & 0xff);
-+          *target++ = static_cast<uint8_t>(level >> 8);
-+        }
-+        else
-+          *target++ = static_cast<uint8_t>(value * 255.0f + 0.5f);
-+      }
-+    }
-+  }
-+  else
-+    glReadPixels(x, y, static_cast<GLsizei>(width), static_cast<GLsizei>(height), glFormat,
-+                 glType, out.pixels.get());
-   if (glGetError() != GL_NO_ERROR)
-   {
-     CLog::LogF(LOGWARNING, "capture readback: glReadPixels failed");
 diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
-index e6ace10..a95ef6b 100644
+index e6ace10fb6b8d37256799954febfd7bd0f36ba35..a95ef6bdf2cf338a19138cada0ab2e03ed941e9d 100644
 --- a/xbmc/settings/SettingConditions.cpp
 +++ b/xbmc/settings/SettingConditions.cpp
 @@ -137,6 +137,14 @@ bool IsHDRDisplay(const std::string& /*condition*/,
@@ -646,7 +545,7 @@ index e6ace10..a95ef6b 100644
    m_complexConditions.try_emplace("hassubtitlesfontextensions", HasSubtitlesFontExtensions);
    m_complexConditions.try_emplace("profilecanwritedatabase", ProfileCanWriteDatabase);
 diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
-index aca9cc6..9b9a5f2 100644
+index aca9cc6dc9debe702443366ab6fcc3fc1d4ff9aa..9b9a5f27a797ed196d0e8851a1e724a43d567937 100644
 --- a/xbmc/settings/Settings.h
 +++ b/xbmc/settings/Settings.h
 @@ -399,6 +399,8 @@ public:
@@ -659,7 +558,7 @@ index aca9cc6..9b9a5f2 100644
    static constexpr auto SETTING_VIDEOSCREEN_DITHERDEPTH = "videoscreen.ditherdepth";
    static constexpr auto SETTING_AUDIOOUTPUT_AUDIODEVICE = "audiooutput.audiodevice";
 diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
-index 9c6260c..4074154 100644
+index 9c6260c536bf19d9fb6ef083c53c4dba8c22b0b7..4074154d4c5a5d0e16d4bbb372a300956c747c5a 100644
 --- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
 +++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
 @@ -549,11 +549,16 @@ void CGUIDialogSettingsBase::OnSettingPropertyChanged(
@@ -681,7 +580,7 @@ index 9c6260c..4074154 100644
  }
  
 diff --git a/xbmc/utils/EGLUtils.cpp b/xbmc/utils/EGLUtils.cpp
-index 282ea79..ebbee18 100644
+index d6edf268bdba043bf23a87e488b9d6d5fde877b0..815070916e5a4e5062bb5673caa55f4ad2d3d150 100644
 --- a/xbmc/utils/EGLUtils.cpp
 +++ b/xbmc/utils/EGLUtils.cpp
 @@ -271,7 +271,8 @@ bool CEGLContextUtils::InitializeDisplay(EGLint renderingApi)
@@ -728,7 +627,7 @@ index 282ea79..ebbee18 100644
    }
  
 diff --git a/xbmc/utils/EGLUtils.h b/xbmc/utils/EGLUtils.h
-index 4b3b429..94e2cf8 100644
+index d757a1ca996adbcfa9fb11f1ac6de3b0cf38493a..c175f3a4338c1963b449350383e73d957a6d668e 100644
 --- a/xbmc/utils/EGLUtils.h
 +++ b/xbmc/utils/EGLUtils.h
 @@ -196,7 +196,15 @@ public:
@@ -749,10 +648,10 @@ index 4b3b429..94e2cf8 100644
    bool BindContext();
    void Destroy();
 diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
-index ebd9ef1..4ed9dc2 100644
+index 824cb05a31caf29b7d92a256f17399c29221d20a..3cbfddcf4f386077353348ca1696f50e40b5ac64 100644
 --- a/xbmc/windowing/WinSystem.h
 +++ b/xbmc/windowing/WinSystem.h
-@@ -82,6 +82,12 @@ public:
+@@ -83,6 +83,12 @@ public:
    virtual int GetBufferAge() { return 2; }
    //! \brief Bits per color channel of the presented output.
    virtual int GetOutputBitDepth() const { return 8; }
@@ -766,10 +665,10 @@ index ebd9ef1..4ed9dc2 100644
    virtual void FinishModeChange(RESOLUTION res){}
    virtual void FinishWindowResize(int newWidth, int newHeight) {ResizeWindow(newWidth, newHeight, -1, -1);}
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index 6b73e29..5c52a55 100644
+index 4a87544a913440331e49e3ecf6b257f06472520d..0edf3ae023630776da3bcdf08cd895f0a5cca454 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -521,21 +521,24 @@ void CWinSystemGbm::DisableNativeDVOutput(const char* reason)
+@@ -608,21 +608,24 @@ void CWinSystemGbm::DisableNativeDVOutput(const char* reason)
                              " videos after this one, or the next one if the display changes");
  }
  
@@ -798,7 +697,7 @@ index 6b73e29..5c52a55 100644
  }
  
  void CWinSystemGbm::DVVideoOpened()
-@@ -577,8 +580,9 @@ void CWinSystemGbm::DVStreamWithoutNativeOutput()
+@@ -664,8 +667,9 @@ void CWinSystemGbm::DVStreamWithoutNativeOutput()
                                          CGUIUtils::GetHadesString(39999, 31689), 15000);
  }
  
@@ -809,7 +708,7 @@ index 6b73e29..5c52a55 100644
    auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
    if (!connector)
      return false;
-@@ -606,6 +610,7 @@ bool CWinSystemGbm::CheckDisplayChange()
+@@ -693,6 +697,7 @@ bool CWinSystemGbm::CheckDisplayChange()
      return false;
    }
    const bool back = m_displayGone.exchange(false);
@@ -817,7 +716,7 @@ index 6b73e29..5c52a55 100644
    if (back)
      CLog::Log(LOGINFO, "DVBridge: the display is connected again");
    // The contents are compared: the kernel can give a new EDID the id of an earlier one.
-@@ -635,6 +640,7 @@ bool CWinSystemGbm::CheckDisplayChange()
+@@ -722,6 +727,7 @@ bool CWinSystemGbm::CheckDisplayChange()
    if (edid == m_displayEdid)
      return back;
    m_displayEdid = edid;
@@ -825,7 +724,7 @@ index 6b73e29..5c52a55 100644
    {
      std::unique_lock lock(m_infoLock);
      m_dvInfo = changed;
-@@ -934,6 +940,7 @@ void CWinSystemGbm::SetColorimetry(const VideoPicture* videoPicture)
+@@ -1020,6 +1026,7 @@ void CWinSystemGbm::SetColorimetry(const VideoPicture* videoPicture)
                 KODI::UTILS::ColorimetryToString(colorimetry));
      drm->AddProperty(connector, "Colorspace", colorspace.value());
      drm->SetActive(true);
@@ -833,7 +732,7 @@ index 6b73e29..5c52a55 100644
    }
  }
  
-@@ -965,6 +972,7 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+@@ -1051,6 +1058,7 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
        CLog::LogF(LOGDEBUG, "clearing HDR_OUTPUT_METADATA");
        drm->AddProperty(connector, "HDR_OUTPUT_METADATA", 0);
        drm->SetActive(true);
@@ -841,7 +740,7 @@ index 6b73e29..5c52a55 100644
  
        m_hdrBlob.Reset();
      }
-@@ -1061,11 +1069,26 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+@@ -1147,11 +1155,26 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
  
      drm->AddProperty(connector, "HDR_OUTPUT_METADATA", m_hdrBlob.Get());
      drm->SetActive(true);
@@ -869,10 +768,10 @@ index 6b73e29..5c52a55 100644
  {
    std::unique_lock lock(m_infoLock);
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index 45d8990..fe6646e 100644
+index 7d6b4ea4100c2a69f9f3d2d65a7934d091a981ea..63cf5175f99284b30d5089796d53b38a78920976 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
-@@ -20,6 +20,7 @@
+@@ -22,6 +22,7 @@
  
  #include <atomic>
  #include <memory>
@@ -880,7 +779,7 @@ index 45d8990..fe6646e 100644
  #include <mutex>
  #include <string>
  #include <utility>
-@@ -75,7 +76,9 @@ public:
+@@ -84,7 +85,9 @@ public:
    //! again and, when it changed, native output disabled by a failure is tried with this video. Only
    //! here and in DVVideoOpened(), so that whether native output is possible never changes in the
    //! middle of a video, whose decoder is set up for it or not when the video opens.
@@ -891,7 +790,7 @@ index 45d8990..fe6646e 100644
    //! The video opened (its input and demuxer, before its streams): after a failure, it counts
    //! towards trying native output again. A video that does not open does not count.
    void DVVideoOpened();
-@@ -135,6 +138,9 @@ public:
+@@ -146,6 +149,9 @@ public:
  protected:
    void OnLostDevice();
    void OnResetDisplay();
@@ -901,7 +800,7 @@ index 45d8990..fe6646e 100644
  
    std::unique_ptr<CVideoSync> GetVideoSync(CVideoReferenceClock* clock) override;
  
-@@ -154,7 +160,9 @@ protected:
+@@ -165,7 +171,9 @@ protected:
    //! hotplug handling found). A changed EDID replaces the display information of the Dolby Vision
    //! decisions (DVDisplayInfo); one that cannot be read blocks native output for this video only.
    //! True when the display is connected again or what native output depends on changed.
@@ -912,9 +811,9 @@ index 45d8990..fe6646e 100644
    //! The last look at the display found it disconnected.
    bool DisplayDisconnected() const { return m_displayGone.load(); }
    mutable std::mutex m_dvOutputStatusLock;
-@@ -186,6 +194,9 @@ protected:
+@@ -205,6 +213,9 @@ private:
+   void MigrateLimitedRangeSetting();
  
- private:
    CDRMPropertyBlob m_hdrBlob;
 +  //! The values queued last for the Colorspace and HDR_OUTPUT_METADATA of the connector, if any
 +  std::optional<uint64_t> m_queuedColorspace;
@@ -923,7 +822,7 @@ index 45d8990..fe6646e 100644
    KODI::UTILS::Colorimetry m_colorimetry = KODI::UTILS::Colorimetry::DEFAULT;
  
 diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
-index b7517cf..35ce09c 100644
+index b7517cf9126b8b5d20bd9677a57fe24bf7f07610..35ce09c95c5f101799155fd36a6f7df97c1daa48 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
 @@ -9,9 +9,12 @@
@@ -1312,7 +1211,7 @@ index b7517cf..35ce09c 100644
  
    // Chain to base for the fine-plane part: routes through FindVideoPlane
 diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.h b/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
-index d0dd39f..bdd5da4 100644
+index d0dd39ffd498e709340d684336300a7ff5e1736e..bdd5da456b96a5ddf83220378e5b02a8cb2eceaf 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
 @@ -13,6 +13,7 @@
@@ -1384,10 +1283,10 @@ index d0dd39f..bdd5da4 100644
    std::unique_ptr<KODI::UTILS::EGL::CEGLFence> m_eglFence;
  
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index a621a5d..50631da 100644
+index 43c50ced512b391caefd09bf60ae42b2af27dca1..5b2774f1fc380e76e0364ef3078cbb66e7843a15 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-@@ -320,6 +320,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -321,6 +321,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
      KODI::TIME::Sleep(10ms);
    }
  
@@ -1395,7 +1294,7 @@ index a621a5d..50631da 100644
    SendDisplayReset();
  }
  
-@@ -685,7 +686,7 @@ bool DVBRIDGE::DisplayTakesRate(double refresh)
+@@ -715,7 +716,7 @@ bool DVBRIDGE::DisplayTakesRate(double refresh)
  void DVBRIDGE::NewVideo()
  {
    if (auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
@@ -1405,7 +1304,7 @@ index a621a5d..50631da 100644
  
  void DVBRIDGE::VideoOpened()
 diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
-index 6ecaa7c..0ef5668 100644
+index 6ecaa7c38ae8bd14522b2040186599d94586331a..0ef56683f741b6c6b0d6b0d316b6d50efe195a3a 100644
 --- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
 +++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
 @@ -14,6 +14,7 @@
@@ -1527,7 +1426,7 @@ index 6ecaa7c..0ef5668 100644
      }
  
 diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
-index 723be1f..564ba19 100644
+index 723be1f8aa473774d4fd413466147ffe45e9fc63..564ba19d8a3f9c6cf9031532bce4c0a5c6ebb8ba 100644
 --- a/xbmc/windowing/gbm/drm/DRMAtomic.h
 +++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
 @@ -18,6 +18,7 @@
@@ -1571,10 +1470,10 @@ index 723be1f..564ba19 100644
    std::optional<std::chrono::steady_clock::time_point> m_otherOutputsOff;
  
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
-index 3909673..8446bd5 100644
+index c831ce4e7d007f0e12ac6d58536e59ddf0f0a7da..a1cd214b4ccd14f61afda649df745d60d9635b13 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.h
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.h
-@@ -61,6 +61,21 @@ public:
+@@ -65,6 +65,21 @@ public:
    virtual bool InitDrm();
    virtual void DestroyDrm();
    virtual bool SupportsFencing() { return false; }
@@ -1596,7 +1495,7 @@ index 3909673..8446bd5 100644
  
    int GetFileDescriptor() const { return m_fd; }
    int GetRenderNodeFileDescriptor() const { return m_renderFd; }
-@@ -144,7 +159,11 @@ private:
+@@ -148,7 +163,11 @@ private:
                                                  {DRM_FORMAT_XRGB2101010, 10, 0, false, {}},
                                                  // nvidia-drm offers 10 bits only in BGR order.
                                                  {DRM_FORMAT_ABGR2101010, 10, 2, false, {}},
@@ -1609,6 +1508,3 @@ index 3909673..8446bd5 100644
  };
  
  } // namespace GBM
--- 
-2.53.0
-

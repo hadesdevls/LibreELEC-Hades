@@ -1,0 +1,192 @@
+From 48eb613d6eb478abd2ef144ee886186273fd6442 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:08:01 +0000
+Subject: [PATCH] [VideoPlayer] PQ and HLG that do not say their matrix or
+ primaries are taken as BT.2100
+
+Kodi took an unspecified matrix by the size of the picture (BT.709
+above 1024x600: SetColParams() of the YUV to RGB shaders, and
+GetColorimetry() for what the display is told) and unspecified
+primaries as BT.709, so a PQ or HLG picture that gave its transfer
+alone was drawn with the BT.709 matrix and primaries, the display was
+told BT.709, and the checks for Dolby Vision from HDR10, HDR10+ and HLG
+found no BT.2020.
+
+ITU-R BT.2100 defines PQ and HLG with the BT.2020 primaries only and
+the BT.2020 non-constant luminance matrix unless the stream says
+another. KODI::UTILS::InferHdrColour() (utils/HdrColour.h): for a PQ
+or HLG transfer, unspecified primaries are BT.2020, and an unspecified
+matrix with BT.2020 primaries is BT.2020 NCL. A value that the stream
+gives is never changed, nor anything of another transfer.
+
+Taken where the stream is read (CDVDDemuxFFmpeg, after
+TakeDecoderColour(), with a line in kodi.log), from which the hints,
+CDVHdr10Plus and the decoders' fallbacks take it, and in the pictures
+of the FFmpeg (VAAPI too) and DRM PRIME decoders for those that reach
+them without it.
+---
+ .../DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp |  6 ++-
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  7 ++-
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 12 +++++
+ xbmc/utils/CMakeLists.txt                     |  1 +
+ xbmc/utils/HdrColour.h                        | 54 +++++++++++++++++++
+ 5 files changed, 78 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/utils/HdrColour.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+index e1b4912..7a1b58d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -19,8 +19,9 @@
+ #include "settings/lib/Setting.h"
+ #include "threads/SingleLock.h"
+ #include "utils/CPUInfo.h"
+-#include "utils/StringUtils.h"
+ #include "utils/HDR10PlusVsif.h"
++#include "utils/HdrColour.h"
++#include "utils/StringUtils.h"
+ #include "utils/log.h"
+ 
+ #if defined(HAVE_GBM)
+@@ -643,6 +644,9 @@ void CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture)
+                                       : m_pFrame->color_trc;
+   pVideoPicture->color_space =
+       m_pFrame->colorspace == AVCOL_SPC_UNSPECIFIED ? m_hints.colorSpace : m_pFrame->colorspace;
++  // Hades: a PQ or HLG picture that does not say its primaries or its matrix (InferHdrColour())
++  KODI::UTILS::InferHdrColour(pVideoPicture->color_transfer, pVideoPicture->color_primaries,
++                              pVideoPicture->color_space);
+   pVideoPicture->chroma_position = m_pFrame->chroma_location;
+ 
+   pVideoPicture->colorBits = 8;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 5b63722..d9e6622 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -27,9 +27,10 @@
+ #include "utils/CPUInfo.h"
+ #include "utils/DolbyVisionLibrary.h"
+ #include "utils/DolbyVisionRpu.h"
++#include "utils/HDR10PlusVsif.h"
++#include "utils/HdrColour.h"
+ #include "utils/StringUtils.h"
+ #include "utils/XTimeUtils.h"
+-#include "utils/HDR10PlusVsif.h"
+ #include "utils/log.h"
+ #if defined(HAVE_GBM)
+ #include "windowing/gbm/WinSystemGbm.h"
+@@ -3015,6 +3016,10 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+   pVideoPicture->m_originalColorPrimaries = pVideoPicture->color_primaries;
+   pVideoPicture->color_transfer = m_pCodecContext->color_trc == AVCOL_TRC_UNSPECIFIED ? m_hints.colorTransferCharacteristic : m_pCodecContext->color_trc;
+   pVideoPicture->color_space = m_pCodecContext->colorspace == AVCOL_SPC_UNSPECIFIED ? m_hints.colorSpace : m_pCodecContext->colorspace;
++  // Hades: a PQ or HLG picture that does not say its primaries or its matrix (InferHdrColour())
++  if (KODI::UTILS::InferHdrColour(pVideoPicture->color_transfer, pVideoPicture->color_primaries,
++                                  pVideoPicture->color_space))
++    pVideoPicture->m_originalColorPrimaries = pVideoPicture->color_primaries;
+   const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(pVideoPicture->pixelFormat);
+   pVideoPicture->colorBits = desc ? desc->comp[0].depth : 8;
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index e6fb4f1..9a7a230 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -39,6 +39,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "threads/SystemClock.h"
+ #include "utils/FontUtils.h"
++#include "utils/HdrColour.h"
+ #include "utils/LanguageTag.h"
+ #include "utils/ProgressiveVideo.h"
+ #include "utils/StreamUtils.h"
+@@ -4442,6 +4443,17 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+         // Hades: the colour that its decoder will give its pictures, where the container said
+         // another (TakeDecoderColour())
+         TakeDecoderColour(pStream);
++        // Hades: a PQ or HLG stream that does not say its primaries or its matrix (InferHdrColour())
++        if (KODI::UTILS::InferHdrColour(pStream->codecpar->color_trc,
++                                        pStream->codecpar->color_primaries,
++                                        pStream->codecpar->color_space))
++          CLog::Log(LOGINFO,
++                    "CDVDDemuxFFmpeg: stream {}: {} without its primaries or its matrix: taken as "
++                    "ITU-R BT.2100 has it (primaries {}, matrix {})",
++                    pStream->index,
++                    pStream->codecpar->color_trc == AVCOL_TRC_SMPTE2084 ? "PQ" : "HLG",
++                    av_color_primaries_name(pStream->codecpar->color_primaries),
++                    av_color_space_name(pStream->codecpar->color_space));
+         st->colorPrimaries = pStream->codecpar->color_primaries;
+         st->colorSpace = pStream->codecpar->color_space;
+         st->colorTransferCharacteristic = pStream->codecpar->color_trc;
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index 7299437..b389bca 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -128,6 +128,7 @@ set(HEADERS ActorProtocol.h
+             GroupUtils.h
+             HDRCapabilities.h
+             HDRUtils.h
++            HdrColour.h
+             HevcSei.h
+             HTMLUtil.h
+             HttpHeader.h
+diff --git a/xbmc/utils/HdrColour.h b/xbmc/utils/HdrColour.h
+new file mode 100644
+index 0000000..bc38450
+--- /dev/null
++++ b/xbmc/utils/HdrColour.h
+@@ -0,0 +1,54 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++extern "C"
++{
++#include <libavutil/pixfmt.h>
++}
++
++namespace KODI
++{
++namespace UTILS
++{
++
++/*!
++ * \brief Hades: the primaries and the matrix of a PQ or HLG picture whose stream leaves them unspecified
++ *
++ * ITU-R BT.2100 defines PQ and HLG with the BT.2020 primaries only, and with the BT.2020 non-constant luminance
++ * matrix (or ICtCp or constant luminance, which a stream has to say). Kodi took an unspecified matrix by the size of
++ * the picture (BT.709 above 1024x600: SetColParams() of the YUV to RGB shaders, GetColorimetry() for the display)
++ * and unspecified primaries as BT.709 (CConvertMatrix), so a PQ or HLG picture that gave its transfer alone was drawn
++ * with the BT.709 matrix and primaries, and the display told BT.709. For a PQ or HLG transfer, unspecified primaries
++ * are taken as BT.2020, and an unspecified matrix as BT.2020 non-constant luminance where the primaries are BT.2020
++ * (given, or taken so). A value that the stream gives is never changed, nor anything of another transfer.
++ * Returns whether something was taken.
++ */
++inline bool InferHdrColour(AVColorTransferCharacteristic transfer,
++                           AVColorPrimaries& primaries,
++                           AVColorSpace& space)
++{
++  if (transfer != AVCOL_TRC_SMPTE2084 && transfer != AVCOL_TRC_ARIB_STD_B67)
++    return false;
++  bool taken = false;
++  if (primaries == AVCOL_PRI_UNSPECIFIED)
++  {
++    primaries = AVCOL_PRI_BT2020;
++    taken = true;
++  }
++  if (space == AVCOL_SPC_UNSPECIFIED && primaries == AVCOL_PRI_BT2020)
++  {
++    space = AVCOL_SPC_BT2020_NCL;
++    taken = true;
++  }
++  return taken;
++}
++
++} // namespace UTILS
++} // namespace KODI
+-- 
+2.53.0
+

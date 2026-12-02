@@ -1,0 +1,428 @@
+From f17576728304a53dc94f17258d8cd2b49fa26b19 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:52:16 +0000
+Subject: [PATCH] [GBM] A player made while the display is lost is told of it,
+ and of its end
+
+The window system tells the resources of the display (IDispResource) of a
+loss of the display once, until it is back, and of its end. A resource
+that registered while the display was lost was told of neither.
+
+Kodi makes a new CVideoPlayer for each video played from the interface:
+the one before is destroyed once playback ends. A video opened while the
+change of mode after the video before was still on (the time set in
+"Delay after change of refresh rate") got a player that did not know
+that the display was away. Its own change of mode came while the display
+was still lost and was not told either. The player ran on: the audio
+engine, which was told, held the output, the player started the clock
+without sound when the audio queue stayed low, and the packets of the
+first seconds were dropped as late once the output came back (3.1 and
+3.4 s of sound lost in the logs of one report).
+
+- CDispResourceList (new) keeps the resources and the lost flag of the
+  window system, and changes and reads the flag under its section: a
+  resource that registers while the display is lost is told of the loss
+  at once, and of its end with the others. Each one is still told in
+  pairs, never of two losses in a row.
+- m_dispReset is atomic: the reference clock registers from its own
+  thread.
+- The new player then waits for the display, as a player that was there
+  already does, and its own change of mode is told as any other.
+
+VideoPlayer: OnResetDisplay() sends its messages only to the stream
+players that are open, as OnLostDisplay() does. An audio player that is
+not open has no queue, and each change of mode after a video that had
+closed (or had no sound) logged "CDVDMessageQueue(audio)::Put
+MSGQ_NOT_INITIALIZED". One opened during the loss took the state of the
+display as it opened.
+
+TestDispResourceList: a resource that registers during a loss is told of
+it and of its end; one that registers after is told of nothing; and one
+that registers on another thread at any time is told in pairs. With
+Register() as it was, the first and the third fail.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp       |  15 +-
+ xbmc/windowing/gbm/DispResourceList.h        |  91 ++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp          |  36 +----
+ xbmc/windowing/gbm/WinSystemGbm.h            |  11 +-
+ xbmc/windowing/test/CMakeLists.txt           |   3 +-
+ xbmc/windowing/test/TestDispResourceList.cpp | 137 +++++++++++++++++++
+ 6 files changed, 254 insertions(+), 39 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/DispResourceList.h
+ create mode 100644 xbmc/windowing/test/TestDispResourceList.cpp
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index e06a172..7f851d4 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -8625,11 +8625,20 @@ void CVideoPlayer::OnResetDisplay()
+     return;
+ 
+   CLog::Log(LOGINFO, "VideoPlayer: OnResetDisplay received");
+-  m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
+-  m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
++  // Hades: as OnLostDisplay(), only to the stream players that are open: one that is not has no
++  // queue for a message ("CDVDMessageQueue(audio)::Put MSGQ_NOT_INITIALIZED" after a change of
++  // mode that a closed video or one without sound had), and one opened meanwhile took the state of
++  // the display as it opened (OpenAudioStream(), OpenVideoStream())
++  if (m_VideoPlayerAudio->IsInited())
++    m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false),
++                                    1);
++  if (m_VideoPlayerVideo->IsInited())
++    m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false),
++                                    1);
+   m_clock.Pause(false);
+   m_displayLost = false;
+-  m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
++  if (m_VideoPlayerAudio->IsInited())
++    m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
+ }
+ 
+ void CVideoPlayer::AttachPlayedVideo(CFileItem& item) const
+diff --git a/xbmc/windowing/gbm/DispResourceList.h b/xbmc/windowing/gbm/DispResourceList.h
+new file mode 100644
+index 0000000..32b8cd1
+--- /dev/null
++++ b/xbmc/windowing/gbm/DispResourceList.h
+@@ -0,0 +1,91 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "guilib/DispResource.h"
++#include "threads/CriticalSection.h"
++
++#include <algorithm>
++#include <atomic>
++#include <mutex>
++#include <vector>
++
++namespace KODI::WINDOWING::GBM
++{
++
++/*!
++ * \brief The resources of the display (IDispResource), and whether the display is lost now.
++ *
++ * Each resource is told of a loss of the display and of its end in pairs, never of a loss twice in
++ * a row. One that registers while the display is lost is told of the loss as it registers, and of
++ * its end with the others. Kodi makes a new CVideoPlayer for each video played from the interface:
++ * one made while the change of mode after the video before was still on was told of neither, and
++ * played with the display and the audio engine away (the start of its sound was lost).
++ *
++ * The flag is the window system's, which also reads it to know that a change of mode is on. Here it
++ * is set and read under the section of the resources, so that a resource that registers is told of
++ * the state that it finds and of every change after it.
++ */
++class CDispResourceList
++{
++public:
++  explicit CDispResourceList(std::atomic<bool>& lost) : m_lost(lost) {}
++
++  void Register(IDispResource* resource)
++  {
++    std::unique_lock lock(m_section);
++    m_resources.push_back(resource);
++    if (m_lost)
++      resource->OnLostDisplay();
++  }
++
++  void Unregister(IDispResource* resource)
++  {
++    std::unique_lock lock(m_section);
++    const auto it = std::find(m_resources.begin(), m_resources.end(), resource);
++    if (it != m_resources.end())
++      m_resources.erase(it);
++  }
++
++  //! The display is lost: false, and nobody is told, if it was lost already
++  bool TellLost()
++  {
++    std::unique_lock lock(m_section);
++    if (m_lost.exchange(true))
++      return false;
++    Tell(&IDispResource::OnLostDisplay);
++    return true;
++  }
++
++  //! The display is back
++  void TellReset()
++  {
++    std::unique_lock lock(m_section);
++    m_lost = false;
++    Tell(&IDispResource::OnResetDisplay);
++  }
++
++private:
++  void Tell(void (IDispResource::*what)())
++  {
++    // (one that a call before it unregistered is not told)
++    const std::vector<IDispResource*> resources = m_resources;
++    for (IDispResource* resource : resources)
++    {
++      if (std::find(m_resources.begin(), m_resources.end(), resource) != m_resources.end())
++        (resource->*what)();
++    }
++  }
++
++  std::atomic<bool>& m_lost;
++  CCriticalSection m_section;
++  std::vector<IDispResource*> m_resources;
++};
++
++} // namespace KODI::WINDOWING::GBM
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 5c44589..fd02c00 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -3898,18 +3898,13 @@ bool CWinSystemGbm::Show(bool raise)
+ 
+ void CWinSystemGbm::Register(IDispResource* resource)
+ {
+-  std::unique_lock lock(m_resourceSection);
+-  m_resources.push_back(resource);
++  // (Hades: told of a loss that is on as it registers)
++  m_dispResources.Register(resource);
+ }
+ 
+ void CWinSystemGbm::Unregister(IDispResource* resource)
+ {
+-  std::unique_lock lock(m_resourceSection);
+-  std::vector<IDispResource*>::iterator i = find(m_resources.begin(), m_resources.end(), resource);
+-  if (i != m_resources.end())
+-  {
+-    m_resources.erase(i);
+-  }
++  m_dispResources.Unregister(resource);
+ }
+ 
+ void CWinSystemGbm::OnLostDevice()
+@@ -3924,35 +3919,14 @@ void CWinSystemGbm::OnLostDevice()
+     return;
+   }
+   CLog::Log(LOGDEBUG, "{} - notify display change event", __FUNCTION__);
+-  m_dispReset = true;
+   m_ctaVicKept.Lost(); // (Hades: CCtaVicKept)
+-
+-  std::unique_lock lock(m_resourceSection);
+-  std::vector<IDispResource*> resources = m_resources;
+-
+-  for (auto resource : resources)
+-  {
+-    if (find(m_resources.begin(), m_resources.end(), resource) == m_resources.end())
+-      continue;
+-
+-    resource->OnLostDisplay();
+-  }
++  m_dispResources.TellLost();
+ }
+ 
+ void CWinSystemGbm::OnResetDisplay()
+ {
+   CLog::Log(LOGDEBUG, "{} - notify display reset event", __FUNCTION__);
+-
+-  std::unique_lock lock(m_resourceSection);
+-  std::vector<IDispResource*> resources = m_resources;
+-
+-  for (auto resource : resources)
+-  {
+-    if (find(m_resources.begin(), m_resources.end(), resource) == m_resources.end())
+-      continue;
+-
+-    resource->OnResetDisplay();
+-  }
++  m_dispResources.TellReset();
+ }
+ 
+ std::unique_ptr<CVideoSync> CWinSystemGbm::GetVideoSync(CVideoReferenceClock* clock)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 96ae0d7..3bcb9c2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -11,6 +11,7 @@
+ #include "ContentType.h"
+ #include "DVPlusModeStart.h"
+ #include "DeepColourLock.h"
++#include "DispResourceList.h"
+ #include "ForeignOutputState.h"
+ #include "HDR10PlusOutput.h"
+ #include "HDROutputRead.h"
+@@ -839,10 +840,12 @@ protected:
+   std::unique_ptr<CGBMUtils> m_GBM;
+   std::shared_ptr<CVideoLayerBridge> m_videoLayerBridge;
+ 
+-  CCriticalSection m_resourceSection;
+-  std::vector<IDispResource*> m_resources;
+-
+-  bool m_dispReset = false;
++  //! the display is lost: a change of mode is on, and the resources were told of it (Hades: read
++  //! from the thread of the reference clock too, as it registers)
++  std::atomic<bool> m_dispReset{false};
++  //! Hades: the resources of the display, told of a loss and of its end in pairs, also one that
++  //! registers during a loss (CDispResourceList)
++  CDispResourceList m_dispResources{m_dispReset};
+   //! Hades: SetFullScreen() has told the other subsystems of this change of mode already
+   bool m_displayLostSent = false;
+   //! Hades: the restoration ends a wait after a video (see the GLES context): FlipDVBridgePage()
+diff --git a/xbmc/windowing/test/CMakeLists.txt b/xbmc/windowing/test/CMakeLists.txt
+index daff0cd..96c1e48 100644
+--- a/xbmc/windowing/test/CMakeLists.txt
++++ b/xbmc/windowing/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestResolution.cpp
++set(SOURCES TestDispResourceList.cpp
++            TestResolution.cpp
+             TestRgbRange.cpp)
+ 
+ core_add_test_library(windowing_test)
+diff --git a/xbmc/windowing/test/TestDispResourceList.cpp b/xbmc/windowing/test/TestDispResourceList.cpp
+new file mode 100644
+index 0000000..b9643ec
+--- /dev/null
++++ b/xbmc/windowing/test/TestDispResourceList.cpp
+@@ -0,0 +1,137 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "windowing/gbm/DispResourceList.h"
++
++#include <atomic>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using KODI::WINDOWING::GBM::CDispResourceList;
++
++namespace
++{
++// what a resource was told, in order: L (lost) and R (reset)
++class CTold : public IDispResource
++{
++public:
++  void OnLostDisplay() override
++  {
++    std::unique_lock lock(m_lock);
++    m_told += 'L';
++  }
++  void OnResetDisplay() override
++  {
++    std::unique_lock lock(m_lock);
++    m_told += 'R';
++  }
++  std::string Told()
++  {
++    std::unique_lock lock(m_lock);
++    return m_told;
++  }
++
++private:
++  std::mutex m_lock;
++  std::string m_told;
++};
++
++// told in pairs: never two losses or two ends in a row, and an end only after a loss
++bool InPairs(const std::string& told)
++{
++  char last = 'R';
++  for (char c : told)
++  {
++    if (c == last)
++      return false;
++    last = c;
++  }
++  return true;
++}
++} // namespace
++
++// A player made while the change of mode after the video before is on
++TEST(TestDispResourceList, RegisteredWhileTheDisplayIsLost)
++{
++  std::atomic<bool> lost{false};
++  CDispResourceList list(lost);
++  CTold before;
++  list.Register(&before);
++  EXPECT_TRUE(list.TellLost());
++  EXPECT_TRUE(lost);
++  CTold player;
++  list.Register(&player);
++  EXPECT_EQ(player.Told(), "L");
++  // the next change of mode, before the display is back, is not told again
++  EXPECT_FALSE(list.TellLost());
++  list.TellReset();
++  EXPECT_FALSE(lost);
++  EXPECT_EQ(before.Told(), "LR");
++  EXPECT_EQ(player.Told(), "LR");
++  list.Unregister(&player);
++  list.Unregister(&before);
++}
++
++TEST(TestDispResourceList, RegisteredWithTheDisplayThere)
++{
++  std::atomic<bool> lost{false};
++  CDispResourceList list(lost);
++  CTold player;
++  list.Register(&player);
++  EXPECT_EQ(player.Told(), "");
++  EXPECT_TRUE(list.TellLost());
++  list.TellReset();
++  EXPECT_EQ(player.Told(), "LR");
++  list.Unregister(&player);
++  EXPECT_TRUE(list.TellLost());
++  EXPECT_EQ(player.Told(), "LR");
++  list.TellReset();
++}
++
++// A resource that registers on another thread (the reference clock does) at any time of losses and
++// ends: whatever it is told is in pairs, and it is lost at the end exactly when the display is
++TEST(TestDispResourceList, RegisteredAtAnyTime)
++{
++  for (int round = 0; round < 200; ++round)
++  {
++    std::atomic<bool> lost{false};
++    CDispResourceList list(lost);
++    std::atomic<bool> stop{false};
++    std::thread display(
++        [&]
++        {
++          for (int i = 0; !stop || i % 2; ++i)
++          {
++            if (i % 2 == 0)
++              list.TellLost();
++            else
++              list.TellReset();
++          }
++        });
++    std::vector<CTold> players(8);
++    for (CTold& player : players)
++    {
++      list.Register(&player);
++      std::this_thread::yield();
++    }
++    stop = true;
++    display.join();
++    for (CTold& player : players)
++    {
++      const std::string told = player.Told();
++      EXPECT_TRUE(InPairs(told)) << told;
++      // the display is back at the end: the last that a player was told is an end, or nothing
++      EXPECT_TRUE(told.empty() || told.back() == 'R') << told;
++      list.Unregister(&player);
++    }
++  }
++}
+-- 
+2.53.0
+

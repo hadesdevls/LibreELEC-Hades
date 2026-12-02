@@ -1,0 +1,76 @@
+From 12c13f32515045ee01353c821d8c38b9cf25fe5c Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:52:51 +0000
+Subject: [PATCH] [dbwrappers] Keep nothing of a database connection that
+ failed
+
+CDatabase::Connect() creates m_pDB and its two datasets before it
+connects, and when the connection fails it returned an error but kept
+them. The methods of the databases only check those pointers before they
+build a query, so after an Open() that failed they went on. With MySQL
+and a server name that cannot be resolved yet (right after a resume),
+MysqlDatabase::connect() returns before mysql_init(), and PrepareSQL()
+then reached mysql_real_escape_string() with no connection: a crash
+(Hades issue #28). With a server that refuses or drops the connection,
+every query of that object tried to reconnect five times.
+
+A connection that fails now leaves the object as Close() leaves it (no
+database, no datasets, not open), which every method already handles.
+MysqlDatabase::vprepare() also builds nothing, and says so, when there
+is no connection, the only place that used it without looking.
+
+Tested on the host with Connect(), PrepareSQL() and
+CVideoDatabase::GetPathId() as they are, Kodi's MysqlDatabase and
+MariaDB Connector/C 3.4.11 built as in the image: with a name that does
+not resolve, the code before crashes (SIGSEGV) and this returns -1; with
+a port that refuses, a server that closes at once and one that closes
+after its greeting, nothing is kept and nothing retries; with a server
+that answers, the connection is kept as before.
+---
+ xbmc/dbwrappers/Database.cpp     | 11 +++++++++++
+ xbmc/dbwrappers/mysqldataset.cpp |  7 +++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/xbmc/dbwrappers/Database.cpp b/xbmc/dbwrappers/Database.cpp
+index 51b1d0c..b6a8902 100644
+--- a/xbmc/dbwrappers/Database.cpp
++++ b/xbmc/dbwrappers/Database.cpp
+@@ -635,6 +635,17 @@ CDatabase::ConnectionState CDatabase::Connect(const std::string& dbName,
+   m_pDS2.reset(m_pDB->CreateDataset());
+ 
+   const int state{m_pDB->connect(create)};
++  if (state != DB_CONNECTION_OK)
++  {
++    // Not connected: nothing of this connection is kept. The methods of the databases check
++    // m_pDB and m_pDS before they build a query, and a MySQL database that did not connect has
++    // no handle to build it with (for example when the name of its server cannot be resolved yet,
++    // right after a resume).
++    m_pDS2.reset();
++    m_pDS.reset();
++    m_pDB->disconnect();
++    m_pDB.reset();
++  }
+   switch (state)
+   {
+     using enum ConnectionState;
+diff --git a/xbmc/dbwrappers/mysqldataset.cpp b/xbmc/dbwrappers/mysqldataset.cpp
+index f4eb36a..bb6e9cc 100644
+--- a/xbmc/dbwrappers/mysqldataset.cpp
++++ b/xbmc/dbwrappers/mysqldataset.cpp
+@@ -768,6 +768,13 @@ bool MysqlDatabase::exists()
+ // ---------------------------------------------
+ std::string MysqlDatabase::vprepare(std::string_view format, va_list args)
+ {
++  // Escaping a string needs the character set of a connection
++  if (!conn)
++  {
++    CLog::LogF(LOGERROR, "No connection to the database {}: the query is not built", db);
++    return {};
++  }
++
+   std::string strFormat{format};
+   //  Transform the %s printf format specifier to the Sqlite specific %q for sql-safe escape of
+   //  quotes in format parameters. mysql_vmprintf() is derived from sqlite3.c and understands it
+-- 
+2.53.0
+

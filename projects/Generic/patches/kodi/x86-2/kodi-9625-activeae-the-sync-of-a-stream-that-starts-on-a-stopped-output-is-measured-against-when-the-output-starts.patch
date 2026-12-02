@@ -1,0 +1,355 @@
+From 61a67a178defc3480c4fc9ae243192bfe94ef7d5 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:19:35 +0000
+Subject: [PATCH] ActiveAE: the sync of a stream that starts on a stopped
+ output is measured against when the output starts
+
+A stopped output (the sink idle) or a closed one (suspended) takes one
+period of the sink's own silence before the next packet, as Kodi has it
+(CActiveAESink, S_TOP_CONFIGURED_IDLE and S_TOP_CONFIGURED_SUSPEND), and
+starts when the sink writes it, after opening the device if it was closed.
+The engine measures the sync of the packets that it sends meanwhile before
+that, and neither the period nor the time to open the device was in any of
+its counts: the first readings of a stream that started on a stopped output
+were short by both. The average of the start then put PCM behind the
+picture by their share of it, for the whole film: on the simulated device,
+5 to 11 ms with periods of 50 ms and the device opened at once, 40 ms with
+a device that takes 40 ms to open. Kodi master has the same.
+
+The sink tells the engine as its output stops what it will put before the
+next packet (CEngineStats::SinkStops(), counted in the delay), and a write
+of the sink starts the output again. Readings taken while the output is
+stopped are moved by the time it took to start once it has
+(CSyncError::AddStopped(), Settle()), and no average is taken before then
+(left out after a second, if the output never starts).
+
+Passthrough with the IEC packer is counted the same way (its silence is a
+pause burst); a stream that starts on a running output does not change.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 51 ++++++++++++++--
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   | 11 ++++
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 32 ++++++++++
+ .../Engines/ActiveAE/ActiveAESink.h           |  5 ++
+ .../Engines/ActiveAE/ActiveAEStream.h         | 59 ++++++++++++++++++-
+ 5 files changed, 153 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index a84cda8..d868b35 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -153,6 +153,7 @@ void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples, dou
+   std::unique_lock lock(m_lock);
+   m_sinkDelay = status;
+   m_sinkOwnPending = ownPending;
++  SinkStarts();
+   if (samples > m_bufferedSamples)
+   {
+     CLog::Log(LOGERROR, "CEngineStats::UpdateSinkDelay - inconsistency in buffer time");
+@@ -172,6 +173,39 @@ void CEngineStats::SinkWrites(double ownPending)
+ {
+   std::unique_lock lock(m_lock);
+   m_sinkOwnPending = ownPending;
++  SinkStarts();
++}
++
++// Hades: a stopped output takes one period of the sink's own silence before the next packet
++// (CActiveAESink::CountPriming()), and starts when the sink writes it, after the sink has opened
++// the device if it was closed. The engine measures the sync of the packets that it sends meanwhile
++// before that: the period is counted in the delay from the time the output stops, and those
++// readings are moved by the time the output took to start (CSyncError::AddStopped(), Settle()).
++// Before, the first readings of a stream that started on a stopped output were short by both, and
++// the average of the start put PCM behind the picture by their share of it, for the whole film (on
++// the simulated device, 5 to 11 ms with periods of 50 ms, the device opened at once).
++void CEngineStats::SinkStops(double primes)
++{
++  std::unique_lock lock(m_lock);
++  m_sinkPrimes = primes;
++  m_sinkStopped = true;
++}
++
++void CEngineStats::SinkStarts()
++{
++  // (m_lock held)
++  if (!m_sinkStopped)
++    return;
++  m_sinkStopped = false;
++  m_sinkPrimes = 0.0;
++  m_sinkStartedAt = std::chrono::steady_clock::now();
++}
++
++bool CEngineStats::SinkRunning(std::chrono::steady_clock::time_point& startedAt)
++{
++  std::unique_lock lock(m_lock);
++  startedAt = m_sinkStartedAt;
++  return !m_sinkStopped;
+ }
+ 
+ void CEngineStats::AddSamples(int samples, const std::list<CActiveAEStream*>& streams)
+@@ -189,7 +223,7 @@ void CEngineStats::GetDelay(AEDelayStatus& status)
+ {
+   std::unique_lock lock(m_lock);
+   status = m_sinkDelay;
+-  status.delay += m_sinkOwnPending; // (Hades: SinkWrites())
++  status.delay += m_sinkOwnPending + m_sinkPrimes; // (Hades: SinkWrites(), SinkStops())
+   if (m_pcmOutput)
+     status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
+   else
+@@ -266,7 +300,7 @@ void CEngineStats::GetDelay(AEDelayStatus& status, CActiveAEStream *stream)
+ {
+   std::unique_lock lock(m_lock);
+   status = m_sinkDelay;
+-  status.delay += m_sinkOwnPending; // (Hades: SinkWrites())
++  status.delay += m_sinkOwnPending + m_sinkPrimes; // (Hades: SinkWrites(), SinkStops())
+   status.delay += static_cast<double>(m_sinkLatency);
+   if (m_pcmOutput)
+     status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
+@@ -292,7 +326,7 @@ void CEngineStats::GetSyncInfo(CAESyncInfo& info, CActiveAEStream *stream)
+   std::unique_lock lock(m_lock);
+   AEDelayStatus status;
+   status = m_sinkDelay;
+-  status.delay += m_sinkOwnPending; // (Hades: SinkWrites())
++  status.delay += m_sinkOwnPending + m_sinkPrimes; // (Hades: SinkWrites(), SinkStops())
+   if (m_pcmOutput)
+     status.delay += static_cast<double>(m_bufferedSamples) / m_sinkSampleRate;
+   else
+@@ -3042,8 +3076,14 @@ bool CActiveAE::RunStages()
+       (m_mode != MODE_TRANSCODE || (m_encoderBuffers && !m_encoderBuffers->m_freeSamples.empty())))
+   {
+     // calculate sync error
++    // (Hades: against when the output starts, if it is stopped: CEngineStats::SinkStops())
++    std::chrono::steady_clock::time_point startedAt;
++    const bool outputRuns{m_stats.SinkRunning(startedAt)};
+     for (it = m_streams.begin(); it != m_streams.end(); ++it)
+     {
++      if (outputRuns)
++        (*it)->m_syncError.Settle(startedAt);
++
+       // reset target buffer level at pause (but not initial start pause)
+       if ((*it)->m_paused && (*it)->m_started && m_settings.lowLatencyMode)
+         m_targetBufferLevel = m_initialTargetBufferLevel;
+@@ -3086,7 +3126,10 @@ bool CActiveAE::RunStages()
+           CLog::Log(LOGWARNING, "ActiveAE - large audio sync error: {:f}", error);
+           error = -maxError;
+         }
+-        (*it)->m_syncError.Add(error);
++        if (outputRuns)
++          (*it)->m_syncError.Add(error);
++        else
++          (*it)->m_syncError.AddStopped(error, std::chrono::steady_clock::now());
+       }
+     }
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 13d0c07..1b3c421 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -215,6 +215,12 @@ public:
+   void UpdateSinkDelay(const AEDelayStatus& status, int samples, double ownPending = 0.0);
+   //! Hades: the sink is writing this much (s) of its own sound (m_sinkOwnPending)
+   void SinkWrites(double ownPending);
++  //! Hades: the output stopped (idle) or closed (suspended, not configured): the sink puts this
++  //! much (s) of its own silence before the next packet that it takes (m_sinkPrimes), and the
++  //! output starts again when the sink writes (CActiveAESink::CountPriming())
++  void SinkStops(double primes);
++  //! Hades: whether the output runs, and when it last started after it stopped (SinkStops())
++  bool SinkRunning(std::chrono::steady_clock::time_point& startedAt);
+   void AddSamples(int samples, const std::list<CActiveAEStream*>& streams);
+   void GetDelay(AEDelayStatus& status);
+   void AddStream(unsigned int streamid);
+@@ -244,6 +250,11 @@ protected:
+   //! Hades: what the sink writes, or has still to write, of its own sound (its silence, the gap
+   //! before a resumed stream), s: no other count has it until the device holds it
+   double m_sinkOwnPending{0.0};
++  //! Hades: SinkStops(), SinkRunning(); a write of the sink starts the output (SinkStarts())
++  void SinkStarts();
++  double m_sinkPrimes{0.0};
++  bool m_sinkStopped{false};
++  std::chrono::steady_clock::time_point m_sinkStartedAt{};
+   bool m_suspended;
+   AEAudioFormat m_sinkFormat;
+   bool m_pcmOutput;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 2843627..b84f480 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -797,6 +797,7 @@ void CActiveAESink::Process()
+       m_bStateMachineSelfTrigger = false;
+       // self trigger state machine
+       StateMachine(msg->signal, port, msg);
++      CountPriming(); // (Hades)
+       if (!m_bStateMachineSelfTrigger)
+       {
+         msg->Release();
+@@ -820,6 +821,7 @@ void CActiveAESink::Process()
+     if (gotMsg)
+     {
+       StateMachine(msg->signal, port, msg);
++      CountPriming(); // (Hades)
+       if (!m_bStateMachineSelfTrigger)
+       {
+         msg->Release();
+@@ -842,6 +844,7 @@ void CActiveAESink::Process()
+       port = 0;
+       // signal timeout to state machine
+       StateMachine(msg->signal, port, msg);
++      CountPriming(); // (Hades)
+       if (!m_bStateMachineSelfTrigger)
+       {
+         msg->Release();
+@@ -851,6 +854,35 @@ void CActiveAESink::Process()
+   }
+ }
+ 
++// Hades: a stopped output (S_TOP_CONFIGURED_IDLE) or a closed one (S_TOP_CONFIGURED_SUSPEND) takes
++// one period of the sink's own silence before the next packet: OutputSamples(&m_sampleOfSilence) as
++// the packet comes, as Kodi has it. The engine is told as the output stops, and counts it until the
++// sink writes (CEngineStats::SinkStops()). (Without the IEC packer, passthrough pauses are the
++// device's own, AddPause(), and are not counted while they are written either.)
++void CActiveAESink::CountPriming()
++{
++  if (m_state == m_primingState)
++    return;
++  m_primingState = m_state;
++  if (!m_stats)
++    return;
++  if (m_state == S_TOP_UNCONFIGURED)
++    m_stats->SinkStops(0.0);
++  else if (m_state == S_TOP_CONFIGURED_IDLE || m_state == S_TOP_CONFIGURED_SUSPEND)
++  {
++    double seconds{0.0};
++    if (m_sampleOfSilence.pkt && m_sinkFormat.m_sampleRate > 0)
++    {
++      if (m_requestedFormat.m_dataFormat != AE_FMT_RAW)
++        seconds =
++            static_cast<double>(m_sampleOfSilence.pkt->nb_samples) / m_sinkFormat.m_sampleRate;
++      else if (m_needIecPack)
++        seconds = m_sampleOfSilence.pkt->pause_burst_ms / 1000;
++    }
++    m_stats->SinkStops(seconds);
++  }
++}
++
+ void CActiveAESink::OnExit()
+ {
+   RevertTask();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index e88ab64..44c2f89 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -211,6 +211,9 @@ protected:
+   void SetStreaming(bool streaming);
+   //! Hades: the pause that goes before the first packet after a resume (m_resumeGap)
+   void OutputResumeGap();
++  //! Hades: tells the engine, as the state changes, when the output stops and what the sink puts
++  //! before the next packet that it takes (CEngineStats::SinkStops())
++  void CountPriming();
+   //! Hades: while a pause keeps the sound, how long the silence that keeps the device alive waits
+   //! before its next frame (PassthroughPause.h, HeldSilenceWaitMs()); nullopt: now
+   std::optional<std::chrono::milliseconds> HeldSilenceWait();
+@@ -225,6 +228,8 @@ protected:
+   CEvent m_outMsgEvent;
+   CEvent *m_inMsgEvent;
+   int m_state;
++  //! Hades: the state that CountPriming() last saw
++  int m_primingState{-1};
+   bool m_bStateMachineSelfTrigger;
+   std::chrono::milliseconds m_extTimeout;
+   std::chrono::minutes m_silenceTimeOut{std::chrono::minutes::zero()};
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 1d151a4..08ae4ef 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -48,6 +48,7 @@ public:
+     m_lastError = 0.0;
+     m_count  = 0;
+     m_timer.Set(interval);
++    ForgetStopped();
+   }
+ 
+   void SetErrorInterval(std::chrono::milliseconds interval = std::chrono::milliseconds(100))
+@@ -55,10 +56,50 @@ public:
+     m_buffer = 0.0;
+     m_count = 0;
+     m_timer.Set(interval);
++    ForgetStopped();
++  }
++
++  //! Hades: a reading taken while the output is stopped (CEngineStats::SinkRunning()), at that
++  //! time. It is taken as if the output started then; it starts when the sink writes, later by as
++  //! long as the sink takes to open the device and to write (the period of silence that it puts
++  //! first is in the delay already). Settle() moves it by that time once the output has started;
++  //! until then the average is not taken (Get()).
++  void AddStopped(double error, std::chrono::steady_clock::time_point at)
++  {
++    Add(error);
++    m_stoppedCount++;
++    m_stoppedErrors += error;
++    m_stoppedAtSum += std::chrono::duration<double, std::milli>(at.time_since_epoch()).count();
++    if (m_stoppedCount == 1)
++      m_stoppedSince = at;
++  }
++  //! Hades: the output started at that time: the readings taken before (AddStopped()) are moved
++  //! by the time from each to it (later: the sound behind by that much more)
++  void Settle(std::chrono::steady_clock::time_point startedAt)
++  {
++    if (!m_stoppedCount)
++      return;
++    const double start{
++        std::chrono::duration<double, std::milli>(startedAt.time_since_epoch()).count()};
++    m_buffer -= m_stoppedCount * start - m_stoppedAtSum;
++    ForgetStopped();
+   }
+ 
+   bool Get(double& error, std::chrono::milliseconds interval = std::chrono::milliseconds(100))
+   {
++    // Hades: not with readings that wait for the output to start (AddStopped()), unless it has
++    // not started in a second: they are then left out (it could not be opened)
++    if (m_stoppedCount && m_timer.IsTimePast())
++    {
++      if (std::chrono::steady_clock::now() - m_stoppedSince < std::chrono::seconds(1))
++      {
++        error = m_lastError;
++        return false;
++      }
++      m_buffer -= m_stoppedErrors;
++      m_count -= m_stoppedCount;
++      ForgetStopped();
++    }
+     if(m_timer.IsTimePast())
+     {
+       error = Get();
+@@ -97,7 +138,11 @@ public:
+   //! Hades: a passthrough packet left out for the sync moves the error by exactly its frame: the
+   //! readings summed so far for the next average, each taken before it, are moved as much
+   //! (CActiveAE::SyncStream())
+-  void MoveReadings(double correction) { m_buffer += correction * m_count; }
++  void MoveReadings(double correction)
++  {
++    m_buffer += correction * m_count;
++    m_stoppedErrors += correction * m_stoppedCount;
++  }
+ 
+   //! Hades: the time that the average under way still has (a pause of passthrough keeps it)
+   std::chrono::milliseconds GetTimeLeft() const { return m_timer.GetTimeLeft(); }
+@@ -114,6 +159,18 @@ protected:
+   double m_lastError;
+   int m_count;
+   XbmcThreads::EndTime<> m_timer;
++  //! Hades: the readings that wait for the output to start (AddStopped()): how many, their sum,
++  //! the sum of their times (ms of steady_clock) and the time of the first
++  void ForgetStopped()
++  {
++    m_stoppedCount = 0;
++    m_stoppedErrors = 0.0;
++    m_stoppedAtSum = 0.0;
++  }
++  int m_stoppedCount{0};
++  double m_stoppedErrors{0.0};
++  double m_stoppedAtSum{0.0};
++  std::chrono::steady_clock::time_point m_stoppedSince{};
+ };
+ 
+ class CActiveAEStreamBuffers
+-- 
+2.53.0
+

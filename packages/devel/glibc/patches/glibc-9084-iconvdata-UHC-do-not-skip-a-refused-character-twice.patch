@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:11:16 +0000
+Subject: [PATCH] iconvdata: UHC (CP949): do not skip a refused character
+ twice (CVE-2026-121757)
+
+UHC refuses U+327E, which its table of KS C 5601 has. ksc5601_to_ucs4
+knows the character, so it has moved the input pointer past it when the
+decoder refuses it, and the handler of illegal input moves the pointer
+past it again (it does not move for a character that the table does not
+have). At the end of the input, with //IGNORE, the pointer then went past
+the end, the loop, which only stops when it is at the end, went on
+reading (GLIBC-SA-2026-0029, bug 35016), and without //IGNORE iconv said
+that the input that is left starts after the refused character, so a
+caller that skips a byte and goes on lost one that was right.
+
+Move the pointer back when that character is refused. Nothing else
+changes: for every other input the decoder gives the same result.
+
+Upstream had no fix on 2026-12-01 (master e3f4e166c3b4); to be taken out
+when it has one.
+---
+ iconvdata/uhc.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/iconvdata/uhc.c b/iconvdata/uhc.c
+--- a/iconvdata/uhc.c
++++ b/iconvdata/uhc.c
+@@ -3134,8 +3134,15 @@
+ 	else								      \
+ 	  {								      \
+ 	    ch = ksc5601_to_ucs4 (&inptr, 2, 0x80);			      \
+-	    if (__builtin_expect (ch == __UNKNOWN_10646_CHAR, 0)	      \
+-		|| __builtin_expect (ch == 0x327e, 0))			      \
++	    if (__glibc_unlikely (ch == 0x327e))			      \
++	      {								      \
++		/* Illegal here, but ksc5601_to_ucs4 knows it and has	      \
++		   moved INPTR past it already.  Move it back: the	      \
++		   handler skips the character.  */			      \
++		inptr -= 2;						      \
++		ch = __UNKNOWN_10646_CHAR;				      \
++	      }								      \
++	    if (__glibc_unlikely (ch == __UNKNOWN_10646_CHAR))		      \
+ 	      {								      \
+ 		/* Illegal.  */						      \
+ 		STANDARD_FROM_LOOP_ERR_HANDLER (2);			      \

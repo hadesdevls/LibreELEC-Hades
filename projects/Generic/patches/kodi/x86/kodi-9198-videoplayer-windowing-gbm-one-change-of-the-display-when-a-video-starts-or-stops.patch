@@ -1,4 +1,4 @@
-From f4c970e8618370a88846201d99e648d03737476b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Thu, 15 Oct 2026 22:29:27 +0000
 Subject: [PATCH] VideoPlayer, windowing/gbm: one change of the display when a
@@ -55,7 +55,7 @@ stop, gives what it gave before. Twelve mutations of the decisions make the test
  create mode 100644 xbmc/windowing/gbm/ModeChangeHold.h
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
-index cae3e1f..ec656e2 100644
+index cae3e1fe8c90766aaef661219871d464bb2d0036..ec656e2a72d6f8c66b0f40883206d33e5b473fdc 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
 @@ -79,6 +79,26 @@ bool WantsNativeOutput(const VideoPicture* picture);
@@ -86,10 +86,10 @@ index cae3e1f..ec656e2 100644
  //! is looked at again and, when it changed, native output disabled by a failure is tried with it.
  void NewVideo();
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index da8d0c0..a3219f4 100644
+index d872ccff001512143066a14489c2d85de50d2016..64c4dc0389dcb12cf2a3711749d9d59e99d8104a 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -4731,7 +4731,21 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4836,9 +4836,23 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
        RESOLUTION res = CResolutionUtils::ChooseBestResolution(
            static_cast<float>(framerate), hint.width, hint.height, !hint.stereo_mode.empty(),
            nativeDV, hint.progressive);
@@ -104,18 +104,20 @@ index da8d0c0..a3219f4 100644
 +                  hint.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67),
 +          static_cast<int>(res));
 +#endif
-       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
+       // CloseFile() blocks the app thread in StopThread(), don't wait for it past that
+       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false,
+                                                                          &GetStopEvent());
 +#ifdef HAVE_DVBRIDGE
 +      DVBRIDGE::ModeChangeForVideoDone();
 +#endif
+       if (m_bStop)
+         return false;
        m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode,
-                                               nativeDV, hint.progressive);
-     }
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index e2f28d5..5ee8ac0 100644
+index 648c3cb41ada93ebdb3c85e0bb5334a2ffc6d27b..6690295b4dbcef0aaf6fcb52c123d560437c330e 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-@@ -221,6 +221,13 @@ bool CRenderManager::Configure()
+@@ -222,6 +222,13 @@ bool CRenderManager::Configure()
  
    m_pRenderer->SetVideoSettings(m_playerPort->GetVideoSettings());
    bool result = m_pRenderer->Configure(*m_pConfigPicture, m_fps, m_orientation);
@@ -131,7 +133,7 @@ index e2f28d5..5ee8ac0 100644
      CRenderInfo info = m_pRenderer->GetRenderInfo();
 diff --git a/xbmc/windowing/gbm/ModeChangeHold.h b/xbmc/windowing/gbm/ModeChangeHold.h
 new file mode 100644
-index 0000000..a6d64ed
+index 0000000000000000000000000000000000000000..a6d64ed45331780b3e13b0f6eff081bcaca2700f
 --- /dev/null
 +++ b/xbmc/windowing/gbm/ModeChangeHold.h
 @@ -0,0 +1,211 @@
@@ -347,10 +349,10 @@ index 0000000..a6d64ed
 +} // namespace WINDOWING
 +} // namespace KODI
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index 989d2dc..999863b 100644
+index f31350fdd99c011050a1d95631b25789d42f3bef..e14fe550d7ba77bf3a3c14e475ffdf066dccfaef 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -1570,23 +1570,14 @@ bool CWinSystemGbm::FlipDVBridgePage(CDVBridgeState& state, bool restore, DVFlip
+@@ -1657,23 +1657,14 @@ bool CWinSystemGbm::FlipDVBridgePage(CDVBridgeState& state, bool restore, DVFlip
    return accepted;
  }
  
@@ -379,7 +381,7 @@ index 989d2dc..999863b 100644
    const drmModeModeInfo& next = *connector->GetModeForIndex(index);
    return next.clock != now->clock || next.hdisplay != now->hdisplay ||
           next.hsync_start != now->hsync_start || next.hsync_end != now->hsync_end ||
-@@ -1596,7 +1587,48 @@ bool CWinSystemGbm::DVModeChangeJoins(const CDVBridgeState& state, const RESOLUT
+@@ -1683,7 +1674,48 @@ bool CWinSystemGbm::DVModeChangeJoins(const CDVBridgeState& state, const RESOLUT
           next.vscan != now->vscan || next.flags != now->flags;
  }
  
@@ -429,7 +431,7 @@ index 989d2dc..999863b 100644
  {
    // As CGraphicContext::SetFullScreenVideo(): when a video stops, Kodi goes back to the resolution
    // of the GUI, unless the refresh rate is adjusted when a video starts only.
-@@ -1608,7 +1640,94 @@ bool CWinSystemGbm::DVEndWaitsForMode(const CDVBridgeState& state) const
+@@ -1695,7 +1727,94 @@ bool CWinSystemGbm::DVEndWaitsForMode(const CDVBridgeState& state) const
    RESOLUTION target = RES_DESKTOP;
    if (CDisplaySettings::GetInstance().GetCurrentResolution() > RES_DESKTOP)
      target = CDisplaySettings::GetInstance().GetCurrentResolution();
@@ -525,7 +527,7 @@ index 989d2dc..999863b 100644
  }
  #endif
  
-@@ -1669,6 +1788,9 @@ bool CWinSystemGbm::Hide()
+@@ -1755,6 +1874,9 @@ bool CWinSystemGbm::Hide()
  {
  #ifdef HAVE_DVBRIDGE
    WaitDVBridgeFlip();
@@ -535,7 +537,7 @@ index 989d2dc..999863b 100644
  #endif
    bool ret = m_DRM->SetActive(false);
    FlipPage(false, false, false);
-@@ -1679,6 +1801,8 @@ bool CWinSystemGbm::Show(bool raise)
+@@ -1765,6 +1887,8 @@ bool CWinSystemGbm::Show(bool raise)
  {
  #ifdef HAVE_DVBRIDGE
    WaitDVBridgeFlip();
@@ -545,7 +547,7 @@ index 989d2dc..999863b 100644
    bool ret = m_DRM->SetActive(true);
    FlipPage(false, false, false);
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index a92fd0d..2d70122 100644
+index b0ff6e61b3ff776c1f26019a66af2674a8a584e5..b4769ec1fb0a76c7011472e98ed1a69b9434bbc3 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
 @@ -9,6 +9,9 @@
@@ -557,8 +559,8 @@ index a92fd0d..2d70122 100644
 +#endif
  #include "drm/DRMObject.h"
  #include "drm/DRMUtils.h"
- #include "threads/CriticalSection.h"
-@@ -76,9 +79,10 @@ public:
+ #include "messaging/ApplicationMessenger.h"
+@@ -85,9 +88,10 @@ public:
      bool refused = false;
    };
    bool FlipDVBridgePage(CDVBridgeState& state, bool restore, DVFlip* flip = nullptr);
@@ -572,7 +574,7 @@ index a92fd0d..2d70122 100644
    bool DVModeChangeJoins(const CDVBridgeState& state, const RESOLUTION_INFO& res) const;
    //! Hades: ... and the resolution that Kodi goes back to when a video stops
    //! (CGraphicContext::SetFullScreenVideo()) is such a mode
-@@ -249,6 +253,32 @@ protected:
+@@ -260,6 +264,32 @@ protected:
      std::unique_lock lock(m_dvOutputStatusLock);
      return m_dvFailedCode.empty() ? "failed" : m_dvFailedCode;
    }
@@ -606,7 +608,7 @@ index a92fd0d..2d70122 100644
    //! is looked at again with each video even while its EDID offers no Dolby Vision (an input
    //! setting, a failed read), so that what it offers again is seen.
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index afcb9cb..d0050b2 100644
+index 1175062ee02e54b60aaf4350866f5f7af7c00104..b37b9310f7ec39e80b0388a1f7074c30cb276a31 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -75,6 +75,7 @@ extern "C"
@@ -681,7 +683,7 @@ index afcb9cb..d0050b2 100644
  #endif
  
    if (rendered || videoLayer)
-@@ -1559,6 +1584,16 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
+@@ -1589,6 +1614,16 @@ bool CWinSystemGbmGLESContext::BeginDVBridge()
    m_dvBridge->UpdateScanout();
    if (!m_dvState.Captured() && !m_dvState.Capture(*drm, EndedStereoInfoFrame()))
      return DVBridgeBeginRejected("output-state-capture");
@@ -698,7 +700,7 @@ index afcb9cb..d0050b2 100644
    m_compositeShader.reset();
    if (!SetGuiCompositing(AVCOL_TRC_SMPTE2084))
      return DVBridgeBeginRejected("gui-compositing-setup");
-@@ -1641,6 +1676,10 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+@@ -1671,6 +1706,10 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
  {
    CLog::Log(LOGDEBUG, "DVBridge: output transition picture={} dv_requested={} state_captured={}",
              picture != nullptr, DVBridgeRequested(picture), m_dvState.Captured());
@@ -709,7 +711,7 @@ index afcb9cb..d0050b2 100644
    // Restore with the current surface before EGL replaces its buffers. (Hades: not when a video has
    // stopped and its restoration waits for the change of mode that follows, while the window keeps
    // its surface: see EndDVBridgeAfterVideo().)
-@@ -1854,6 +1893,95 @@ bool CWinSystemGbmGLESContext::EndDVBridgeAfterVideo()
+@@ -1884,6 +1923,95 @@ bool CWinSystemGbmGLESContext::EndDVBridgeAfterVideo()
    return EndDVBridge();
  }
  
@@ -805,7 +807,7 @@ index afcb9cb..d0050b2 100644
  bool CWinSystemGbmGLESContext::DestroyWindow()
  {
  #ifdef HAVE_DVBRIDGE
-@@ -1862,6 +1990,9 @@ bool CWinSystemGbmGLESContext::DestroyWindow()
+@@ -1892,6 +2020,9 @@ bool CWinSystemGbmGLESContext::DestroyWindow()
    // change of mode, and its window goes before its window system, whose end restores too late.
    if (m_dvState.Captured())
      EndDVBridge();
@@ -816,10 +818,10 @@ index afcb9cb..d0050b2 100644
    return CWinSystemGbmEGLContext::DestroyWindow();
  }
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index 44a172e..2a286aa 100644
+index a117177ab376114bd8040b7c2e4da022eb274d59..ad6a3b15397dbe50eedb81d6121ed99c329d8212 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-@@ -94,12 +94,15 @@ public:
+@@ -95,12 +95,15 @@ public:
                         dvbridge_geometry geometry,
                         unsigned int serial = 0);
    bool EndDVBridge();
@@ -840,7 +842,7 @@ index 44a172e..2a286aa 100644
    //! Hades: a restoration still to be made needs the window: made before it goes
    bool DestroyWindow() override;
    //! Hades: a Dolby Vision picture that is not sent natively can be reconstructed and sent as
-@@ -272,6 +275,14 @@ private:
+@@ -276,6 +279,14 @@ private:
    //! EndDVBridgeAfterVideo(): the restoration waits for the change of mode, until then
    std::atomic<bool> m_dvEndDeferred{false};
    std::chrono::steady_clock::time_point m_dvEndDeferredUntil{};
@@ -855,6 +857,3 @@ index 44a172e..2a286aa 100644
    bool m_dvFrame = false;
    double m_dvFramePts = DVD_NOPTS_VALUE; //!< picture prepared by RenderDVBridge()
    bool m_dvOverlays = true;
--- 
-2.53.0
-

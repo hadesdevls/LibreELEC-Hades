@@ -1,0 +1,167 @@
+From 8770f2c6a346bfb6b6bd1d031907e38bfd8278bb Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:21:32 +0000
+Subject: [PATCH] [filesystem] A request of curl that is not a read runs on its
+ session's multi handle
+
+CCurlFile sends its requests that are not reads (Stat(), Exists(), the type
+of an item, listings, uploads) with curl_easy_perform(), which gives the
+easy handle of the session a multi handle of its own. When that handle is
+next added to the session's multi handle for a read (the HEAD that asks
+for the type of a stream, then the stream), libcurl cleans the private one
+up and waits for the name lookups the request left running. libcurl 8.23
+starts the IPv6 lookup beside the IPv4 one and connects with the first
+answer, so with a resolver that never answers AAAA queries the request is
+answered at once and the read then waited 10 s per nameserver (the
+resolver's timeout and attempts) before it started: measured with the
+image's libcurl and such a resolver.
+
+Those requests now run on the session's multi handle, as the reads do
+(curl_easy_perform() is the same loop on a private handle): the read that
+follows adds the handle to the multi handle it already belongs to, waits
+for nothing, and reuses the connection of the request. When Kodi exits,
+the session's multi handles are cleaned up with CURLMOPT_QUICK_EXIT, which
+libcurl gives programs that exit, so that a lookup still running is not
+waited for.
+
+Reported in CoreELEC by v-lix; the mechanism and CURLMOPT_QUICK_EXIT were
+pointed out there by pannal. Nothing forces IPv4.
+---
+ xbmc/filesystem/CurlFile.cpp   | 34 +++++++++++++++++++++++++++++++++-
+ xbmc/filesystem/DllLibCurl.cpp | 27 +++++++++++++++++++++++++++
+ xbmc/filesystem/DllLibCurl.h   |  7 +++++++
+ 3 files changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 76273b9..aa65660 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -198,6 +198,38 @@ static bool IsTransientCurlError(CURLcode result)
+          result == CURLE_RECV_ERROR || result == CURLE_SEND_ERROR;
+ }
+ 
++// Hades: a request that is not a read (a HEAD, a listing, an upload) runs on the multi handle of its
++// session, as the reads do, not with curl_easy_perform(). That one gives the easy handle a multi
++// handle of its own, which libcurl cleans up when the handle is next added to its session's multi
++// handle for a read (CReadState::Connect()), and that cleanup waits for the name lookups the request
++// left running: with a resolver that never answers IPv6 queries, 10 s per nameserver after the
++// request itself was answered over IPv4, before the read could start. The connection of the request
++// also stays in the session's pool for the read that follows.
++static CURLcode PerformInSession(CURL_HANDLE* easyHandle)
++{
++  CURLM* multiHandle = g_curlInterface.session_multi(easyHandle);
++  if (!multiHandle || g_curlInterface.multi_add_handle(multiHandle, easyHandle) != CURLM_OK)
++    return g_curlInterface.easy_perform(easyHandle);
++
++  CURLcode result = CURLE_FAILED_INIT;
++  int running = 1;
++  while (running)
++  {
++    if (g_curlInterface.multi_perform(multiHandle, &running) != CURLM_OK)
++      break;
++    if (running)
++      g_curlInterface.multi_poll(multiHandle, 1000);
++  }
++  int left = 0;
++  while (const CURLMsg* msg = g_curlInterface.multi_info_read(multiHandle, &left))
++  {
++    if (msg->msg == CURLMSG_DONE && msg->easy_handle == easyHandle)
++      result = msg->data.result;
++  }
++  g_curlInterface.multi_remove_handle(multiHandle, easyHandle);
++  return result;
++}
++
+ static CURLcode PerformWithTransientRetries(CURL_HANDLE* easyHandle,
+                                             const CURL& url,
+                                             const char* functionName)
+@@ -208,7 +240,7 @@ static CURLcode PerformWithTransientRetries(CURL_HANDLE* easyHandle,
+   CURLcode result = CURLE_OK;
+   for (int attempt = 0; attempt <= maxRetries; ++attempt)
+   {
+-    result = g_curlInterface.easy_perform(easyHandle);
++    result = PerformInSession(easyHandle);
+     if (!IsTransientCurlError(result) || attempt == maxRetries)
+       break;
+ 
+diff --git a/xbmc/filesystem/DllLibCurl.cpp b/xbmc/filesystem/DllLibCurl.cpp
+index b9a7a65..42e79d4 100644
+--- a/xbmc/filesystem/DllLibCurl.cpp
++++ b/xbmc/filesystem/DllLibCurl.cpp
+@@ -92,6 +92,11 @@ CURLMsg* DllLibCurl::multi_info_read(CURLM* multi_handle, int* msgs_in_queue)
+   return curl_multi_info_read(multi_handle, msgs_in_queue);
+ }
+ 
++CURLMcode DllLibCurl::multi_poll(CURLM* multi_handle, int timeout_ms)
++{
++  return curl_multi_poll(multi_handle, nullptr, 0, timeout_ms, nullptr);
++}
++
+ CURLMcode DllLibCurl::multi_cleanup(CURLM* handle)
+ {
+   return curl_multi_cleanup(handle);
+@@ -130,7 +135,13 @@ DllLibCurlGlobal::~DllLibCurlGlobal()
+     if (session.m_easy)
+       easy_cleanup(session.m_easy);
+     if (session.m_multi)
++    {
++      // Kodi exits: the name lookups still running (a resolver that does not answer IPv6 queries
++      // keeps one for 10 s per nameserver) are not waited for, as libcurl allows a program that
++      // exits (CURLMOPT_QUICK_EXIT)
++      curl_multi_setopt(session.m_multi, CURLMOPT_QUICK_EXIT, 1L);
+       multi_cleanup(session.m_multi);
++    }
+   }
+   // close libcurl
+   curl_global_cleanup();
+@@ -262,6 +273,22 @@ void DllLibCurlGlobal::easy_release(CURL_HANDLE** easy_handle, CURLM** multi_han
+   }
+ }
+ 
++CURLM* DllLibCurlGlobal::session_multi(CURL_HANDLE* easy_handle)
++{
++  std::unique_lock lock(m_critSection);
++
++  for (auto& it : m_sessions)
++  {
++    if (it.m_easy == easy_handle)
++    {
++      if (!it.m_multi)
++        it.m_multi = multi_init();
++      return it.m_multi;
++    }
++  }
++  return nullptr;
++}
++
+ CURL_HANDLE* DllLibCurlGlobal::easy_duphandle(CURL_HANDLE* easy_handle)
+ {
+   std::unique_lock lock(m_critSection);
+diff --git a/xbmc/filesystem/DllLibCurl.h b/xbmc/filesystem/DllLibCurl.h
+index 760f28d..4321b80 100644
+--- a/xbmc/filesystem/DllLibCurl.h
++++ b/xbmc/filesystem/DllLibCurl.h
+@@ -58,6 +58,7 @@ public:
+                         int* max_fd);
+   CURLMcode multi_timeout(CURLM* multi_handle, long* timeout);
+   CURLMsg* multi_info_read(CURLM* multi_handle, int* msgs_in_queue);
++  CURLMcode multi_poll(CURLM* multi_handle, int timeout_ms);
+   CURLMcode multi_cleanup(CURLM* handle);
+   curl_slist* slist_append(curl_slist* list, const char* to_append);
+   void slist_free_all(curl_slist* list);
+@@ -75,6 +76,12 @@ public:
+                     CURL_HANDLE** easy_handle,
+                     CURLM** multi_handle);
+   void easy_release(CURL_HANDLE** easy_handle, CURLM** multi_handle);
++  /*!
++   * \brief The multi handle of the session that owns \p easy_handle, acquired with
++   *        easy_acquire(); made if the session has none yet (Hades)
++   * \return nullptr for an easy handle of no session
++   */
++  CURLM* session_multi(CURL_HANDLE* easy_handle);
+   void easy_duplicate(CURL_HANDLE* easy,
+                       const CURLM* multi,
+                       CURL_HANDLE** easy_out,
+-- 
+2.53.0
+

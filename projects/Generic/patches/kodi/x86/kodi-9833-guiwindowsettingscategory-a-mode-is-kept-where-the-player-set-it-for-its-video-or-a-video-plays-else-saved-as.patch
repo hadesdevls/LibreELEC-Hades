@@ -1,4 +1,4 @@
-From 0bd33430275a4031080b130ffa808f35d4a4b797 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 11 Nov 2026 21:37:38 +0000
 Subject: [PATCH] GUIWindowSettingsCategory: a mode is kept where the player
@@ -34,17 +34,17 @@ window without the signal hang the start (11 fail), the rule of 980eef1
 keeps the mode with music (3 fail), the window that does not look at a video
 that plays saves its mode (1 fails). ThreadSanitizer: no race.
 ---
- xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 11 +++-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 15 ++++--
  .../VideoRenderers/RenderManager.cpp          | 13 ++++-
  .../windows/GUIWindowSettingsCategory.cpp     | 54 ++++++++++---------
  xbmc/settings/windows/SettingsWindowResize.h  | 40 ++++++++------
  xbmc/windowing/CMakeLists.txt                 |  1 +
  xbmc/windowing/VideoModeChange.h              | 52 ++++++++++++++++++
- 6 files changed, 127 insertions(+), 44 deletions(-)
+ 6 files changed, 129 insertions(+), 46 deletions(-)
  create mode 100644 xbmc/windowing/VideoModeChange.h
 
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 37edec3..8614e79 100644
+index a8e553321c6106dbff49903fbd2e07480fb97a13..5fa7fe430cdc60eaddbcab2683671ede21df500e 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -70,6 +70,7 @@
@@ -55,21 +55,25 @@ index 37edec3..8614e79 100644
  #include "windowing/WinSystem.h"
  
  #include <algorithm>
-@@ -5260,7 +5261,12 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -5365,9 +5366,14 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
                    hint.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67),
            static_cast<int>(res), hint.bitdepth > 8);
  #endif
--      CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
+-      // CloseFile() blocks the app thread in StopThread(), don't wait for it past that
+-      CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false,
+-                                                                         &GetStopEvent());
 +      {
 +        // Hades: the player sets the mode of its video (a window does not take it for its own:
 +        // CSettingsWindowResize)
 +        const KODI::WINDOWING::CVideoModeChange::CScope playerSetsMode;
-+        CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
++        // CloseFile() blocks the app thread in StopThread(), don't wait for it past that
++        CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false,
++                                                                           &GetStopEvent());
 +      }
  #ifdef HAVE_DVBRIDGE
        DVBRIDGE::ModeChangeForVideoDone();
  #endif
-@@ -5277,7 +5283,10 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -5386,7 +5392,10 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
        auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
        const RESOLUTION res = CResolutionUtils::ChooseDVResolutionWithoutAdjustment(nativeDV);
        if (res != gfx.GetVideoResolution())
@@ -81,7 +85,7 @@ index 37edec3..8614e79 100644
  #endif
    }
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index ff8f8fc..0480710 100644
+index 6a184df561893964419a24848f52d29691889298..cd1642c3d68c72e655fc352219cf442346c52961 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 @@ -30,6 +30,7 @@
@@ -92,7 +96,7 @@ index ff8f8fc..0480710 100644
  #include "windowing/WinSystem.h"
  
  #include <memory>
-@@ -992,7 +993,12 @@ void CRenderManager::UpdateResolution()
+@@ -994,7 +995,12 @@ void CRenderManager::UpdateResolution()
              res = current;
            }
          }
@@ -106,7 +110,7 @@ index ff8f8fc..0480710 100644
          m_fileModeChosen = true;
          UpdateLatencyTweak();
          if (m_pRenderer)
-@@ -1022,7 +1028,10 @@ void CRenderManager::UpdateResolution()
+@@ -1024,7 +1030,10 @@ void CRenderManager::UpdateResolution()
          const RESOLUTION res = CResolutionUtils::ChooseDVResolutionWithoutAdjustment(intent > 0);
          if (res != gfx.GetVideoResolution())
          {
@@ -119,7 +123,7 @@ index ff8f8fc..0480710 100644
            if (m_pRenderer)
              m_pRenderer->Update();
 diff --git a/xbmc/settings/windows/GUIWindowSettingsCategory.cpp b/xbmc/settings/windows/GUIWindowSettingsCategory.cpp
-index 5fca167..b042da6 100644
+index 5fca16719dda1277b359b80c83c0033616125f06..b042da62a03a0953df6806a65e1d56fac2a392fe 100644
 --- a/xbmc/settings/windows/GUIWindowSettingsCategory.cpp
 +++ b/xbmc/settings/windows/GUIWindowSettingsCategory.cpp
 @@ -23,6 +23,7 @@
@@ -201,7 +205,7 @@ index 5fca167..b042da6 100644
              break;
            case CSettingsWindowResize::Step::SAVE:
 diff --git a/xbmc/settings/windows/SettingsWindowResize.h b/xbmc/settings/windows/SettingsWindowResize.h
-index 41426f2..bdd1775 100644
+index 41426f2a33ee4e02c3523766419d382c42d5afd1..bdd1775a71cd5364979f08bcf5438d3068110a17 100644
 --- a/xbmc/settings/windows/SettingsWindowResize.h
 +++ b/xbmc/settings/windows/SettingsWindowResize.h
 @@ -18,20 +18,22 @@
@@ -265,7 +269,7 @@ index 41426f2..bdd1775 100644
    }
  };
 diff --git a/xbmc/windowing/CMakeLists.txt b/xbmc/windowing/CMakeLists.txt
-index 57d4091..44aeda7 100644
+index 57d40911fc08e3fded0eb5745ad53e3b40ceab55..44aeda7e6812383667360a59c026cbcfdce35bb2 100644
 --- a/xbmc/windowing/CMakeLists.txt
 +++ b/xbmc/windowing/CMakeLists.txt
 @@ -12,6 +12,7 @@ set(HEADERS GraphicContext.h
@@ -278,7 +282,7 @@ index 57d4091..44aeda7 100644
  core_add_library(windowing)
 diff --git a/xbmc/windowing/VideoModeChange.h b/xbmc/windowing/VideoModeChange.h
 new file mode 100644
-index 0000000..b573fcf
+index 0000000000000000000000000000000000000000..b573fcfc530e123eecc598bc07b94d58a2e4be18
 --- /dev/null
 +++ b/xbmc/windowing/VideoModeChange.h
 @@ -0,0 +1,52 @@
@@ -334,6 +338,3 @@ index 0000000..b573fcf
 +};
 +
 +} // namespace KODI::WINDOWING
--- 
-2.53.0
-

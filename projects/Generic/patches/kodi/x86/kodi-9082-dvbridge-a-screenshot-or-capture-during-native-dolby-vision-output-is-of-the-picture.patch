@@ -1,4 +1,4 @@
-From e515f1e14fd9d7b7934347a20db68a3ba8186858 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 7 Oct 2026 15:19:38 +0000
 Subject: [PATCH] dvbridge: a screenshot or capture during native Dolby Vision
@@ -35,9 +35,10 @@ before it is packed. It is now what a capture reads:
   no capture, rather than the transport: the request fails as any
   capture that cannot be read does, with the line Kodi logs for it.
 
-The picture is a floating-point texture. The read of a floating-point
-framebuffer as GL_FLOAT, made for the half-float output of nvidia-drm,
-is now also used where the picture is in one.
+The picture is a floating-point texture. Kodi reads every floating-point
+framebuffer as GL_FLOAT since fda87f10e99d, and so this one. (The host
+test below ran on the read that Hades had before, at 16 and at 8 bits;
+Kodi's gives 16 bits whatever depth is asked for.)
 
 Taken from the idea of the Intel Dolby Vision LibreELEC fork (its
 kodi-9999-native-screenshots.patch, which reads the same picture for
@@ -62,15 +63,14 @@ for a 3840x2160 float picture is not measured there.
 ---
  xbmc/rendering/capture/CaptureBlit.cpp        | 34 +++++++++++---
  xbmc/rendering/capture/CaptureMetadata.cpp    |  9 ++++
- xbmc/rendering/capture/CaptureReadback.cpp    | 11 +++--
  xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp | 46 +++++++++++++++----
  xbmc/windowing/WinSystem.h                    | 17 +++++++
  .../windowing/gbm/WinSystemGbmGLESContext.cpp | 22 ++++++++-
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  2 +
- 7 files changed, 119 insertions(+), 22 deletions(-)
+ 6 files changed, 113 insertions(+), 17 deletions(-)
 
 diff --git a/xbmc/rendering/capture/CaptureBlit.cpp b/xbmc/rendering/capture/CaptureBlit.cpp
-index 133be61..0c92a32 100644
+index 133be616fa60a5589891da228c664e662a3339c1..0c92a3235e596e37950d30b8681fb2625c437ba9 100644
 --- a/xbmc/rendering/capture/CaptureBlit.cpp
 +++ b/xbmc/rendering/capture/CaptureBlit.cpp
 @@ -162,6 +162,22 @@ bool CCaptureBlit::Blit(const CRect& srcRect,
@@ -145,7 +145,7 @@ index 133be61..0c92a32 100644
      if (!ok)
        CLog::LogF(LOGWARNING, "glBlitFramebuffer failed");
 diff --git a/xbmc/rendering/capture/CaptureMetadata.cpp b/xbmc/rendering/capture/CaptureMetadata.cpp
-index 8168edb..fa73053 100644
+index 8168edb3efb4a146c0076fb3fac67345e3653a95..fa730534772660b4a8e3cc776deb86f5e06627c1 100644
 --- a/xbmc/rendering/capture/CaptureMetadata.cpp
 +++ b/xbmc/rendering/capture/CaptureMetadata.cpp
 @@ -31,6 +31,15 @@ ImageColorMetadata GetOutputColorMetadata(CWinSystemBase& winSystem)
@@ -164,31 +164,8 @@ index 8168edb..fa73053 100644
    color.primaries = AVCOL_PRI_BT709;
    const Colorimetry colorimetry = winSystem.GetColorimetry();
    if (colorimetry == Colorimetry::BT2020_RGB || colorimetry == Colorimetry::BT2020_YCC ||
-diff --git a/xbmc/rendering/capture/CaptureReadback.cpp b/xbmc/rendering/capture/CaptureReadback.cpp
-index 1f6b4fb..49bf820 100644
---- a/xbmc/rendering/capture/CaptureReadback.cpp
-+++ b/xbmc/rendering/capture/CaptureReadback.cpp
-@@ -49,12 +49,13 @@ bool ReadFramebufferRegion(int x,
-   unsigned int rowBytes = width * 4;
-   bool floating = false;
- #ifndef HAS_GL
--  // A floating-point framebuffer (the half-float output of nvidia-drm) cannot be read as bytes,
--  // whatever depth is asked for; as GL_FLOAT it always can. Only looked at where the output is
--  // one, so that nothing changes anywhere else. The kind of its components says it; the type the
--  // driver prefers for reading is its free choice.
-+  // A floating-point framebuffer (the half-float output of nvidia-drm, the picture of native
-+  // Dolby Vision output) cannot be read as bytes, whatever depth is asked for; as GL_FLOAT it
-+  // always can. Only looked at where the output is one or the picture is in one, so that nothing
-+  // changes anywhere else. The kind of its components says it; the type the driver prefers for
-+  // reading is its free choice.
-   if (const auto* winSystem = CServiceBroker::GetWinSystem();
--      winSystem && winSystem->HasFloatOutput())
-+      winSystem && (winSystem->HasFloatOutput() || winSystem->HasCaptureFramebuffer()))
-   {
-     GLint bound = 0;
-     GLint components = GL_UNSIGNED_NORMALIZED;
 diff --git a/xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp b/xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp
-index 3c5800b..dd0d626 100644
+index 3c5800b4553f507b2af136be4d8503d3ca681904..dd0d62677c8189c2ceac54de07016ee875522a62 100644
 --- a/xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp
 +++ b/xbmc/rendering/gles/ScreenshotSurfaceGLES.cpp
 @@ -30,17 +30,43 @@ bool CScreenshotSurfaceGLES::Read(const ScreenshotContext& ctx)
@@ -246,10 +223,10 @@ index 3c5800b..dd0d626 100644
    m_width = static_cast<int>(buffer.width);
    m_height = static_cast<int>(buffer.height);
 diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
-index 4ed9dc2..71deaae 100644
+index 3cbfddcf4f386077353348ca1696f50e40b5ac64..ff0c10d5fd4dd39b06fadd33fe6667418db284aa 100644
 --- a/xbmc/windowing/WinSystem.h
 +++ b/xbmc/windowing/WinSystem.h
-@@ -88,6 +88,23 @@ public:
+@@ -89,6 +89,23 @@ public:
    //! \brief Video of more than 8 bits can go out through an output of floating-point components
    //! here: the setting for it is shown.
    virtual bool SupportsFloatOutput() const { return false; }
@@ -274,7 +251,7 @@ index 4ed9dc2..71deaae 100644
    virtual void FinishModeChange(RESOLUTION res){}
    virtual void FinishWindowResize(int newWidth, int newHeight) {ResizeWindow(newWidth, newHeight, -1, -1);}
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index 50631da..c588028 100644
+index 5b2774f1fc380e76e0364ef3078cbb66e7843a15..8cd93f3c88ad4ce4e984e9bb28a979dcbecfb4b5 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -55,6 +55,7 @@ extern "C"
@@ -285,7 +262,7 @@ index 50631da..c588028 100644
  #endif
  
  #include <gbm.h>
-@@ -768,6 +769,17 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+@@ -798,6 +799,17 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
    return CWinSystemGbmEGLContext::SetVideoOutput(picture);
  }
  
@@ -303,7 +280,7 @@ index 50631da..c588028 100644
  bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
                                              const AVFrame* enhancement,
                                              const CDVMetadataBuffer& metadata,
-@@ -777,7 +789,15 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+@@ -807,7 +819,15 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
    m_dvFramePts = layer.pts;
    if (!BeginDVBridge())
      return false;
@@ -321,10 +298,10 @@ index 50631da..c588028 100644
    DVGpuTimerMark(true);
    const auto prepareStart = std::chrono::steady_clock::now();
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index 5cd2491..00f223a 100644
+index a2de8869c8706a7cec32edc36327fadf9f35cbd5..36cf1b91552cf40ebd33418632e17827fea7a1d9 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-@@ -70,6 +70,8 @@ public:
+@@ -71,6 +71,8 @@ public:
    bool BeginDVBridge();
    void SetDVBridgeOverlays(bool visible) { m_dvOverlays = visible; }
    bool DVBridgeCaptured() const { return m_dvState.Captured(); }
@@ -333,6 +310,3 @@ index 5cd2491..00f223a 100644
    //! Route the HDR overlays that Kodi draws right after the video into the Dolby Vision PQ
    //! picture. Returns false (nothing changed) when there is no such picture this frame.
    bool BeginDVBridgeHDROverlays();
--- 
-2.53.0
-

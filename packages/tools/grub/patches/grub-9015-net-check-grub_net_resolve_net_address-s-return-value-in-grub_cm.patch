@@ -1,0 +1,65 @@
+From 06772b3d1a4667dd568c07497a6c88ac585bdbcc Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Tue, 14 Jul 2026 07:24:31 -0500
+Subject: [PATCH] net: Check grub_net_resolve_net_address()'s return value in
+ grub_cmd_addroute()
+
+grub_cmd_addroute() (the "net_add_route" command) declares
+"grub_net_network_level_netaddress_t target;" uninitialized on the
+stack and calls grub_net_resolve_net_address(args[1], &target)
+without checking the result. When the address argument does not
+parse as a literal IPv4 or IPv6 address, that function reaches its
+final "return grub_error (GRUB_ERR_NET_BAD_ADDRESS, ...)" without
+ever touching *addr -- but grub_cmd_addroute() proceeds regardless,
+passing the still-uninitialized target into grub_net_add_route() /
+grub_net_add_route_gw(), which copies it verbatim into a
+heap-allocated struct grub_net_route via "route->target = target;".
+
+That uninitialized target.type/target.ipv4.masksize (or ipv6
+equivalent) is then read back by print_net_address(), reachable via
+the "net_ls_routes" command.
+
+This is a use of uninitialized stack memory, reachable by running
+"net_add_route <name> <bad-address> <interface-or-gw>" followed by
+"net_ls_routes".
+
+Check the return value and propagate the error, matching the
+"gw"-address handling three lines below in the same function.
+
+Found by fuzzing.
+
+Fixes: 03b170647
+Assisted-by: Claude:Sonnet-5
+
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Avnish Chouhan <avnish@linux.ibm.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/316>
+(cherry picked from commit 06772b3d1a4667dd568c07497a6c88ac585bdbcc)
+---
+ grub-core/net/net.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/grub-core/net/net.c b/grub-core/net/net.c
+--- a/grub-core/net/net.c
++++ b/grub-core/net/net.c
+@@ -1275,15 +1275,17 @@ grub_cmd_addroute (struct grub_command *cmd __attribute__ ((unused)),
+ 		  int argc, char **args)
+ {
+   grub_net_network_level_netaddress_t target;
++  grub_err_t err;
+   if (argc < 3)
+     return grub_error (GRUB_ERR_BAD_ARGUMENT,
+ 		       N_("three arguments expected"));
+ 
+-  grub_net_resolve_net_address  (args[1], &target);
++  err = grub_net_resolve_net_address (args[1], &target);
++  if (err)
++    return err;
+ 
+   if (grub_strcmp (args[2], "gw") == 0 && argc >= 4)
+     {
+-      grub_err_t err;
+       grub_net_network_level_address_t gw;
+ 
+       err = grub_net_resolve_address (args[3], &gw);

@@ -1,0 +1,605 @@
+From 33267215046c8bd00fb70b7697f3737cda4a6f80 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:14:54 +0000
+Subject: [PATCH] [pvr] Settings callbacks are held while they are called
+
+CPVRSettings copied its callbacks and called them without a lock, and
+CPVRChannelGroupSettings kept its channel groups in a set without one: the
+groups that client updates make and drop on the PVR threads changed that
+set while a change of a setting went through it on another thread, and a
+group, the group settings or a CPVRSettings could be destroyed under a
+call. Waiting in the destructors would block: CPVRManager::Clear()
+destroys the groups with its lock held, and a group's callback takes it
+(Persist() asks for the database).
+
+Callbacks are now kept as weak references and held by the call that
+reaches them, so they can go at any time, on any thread, with any lock
+held. They are registered once they are owned by a shared_ptr:
+CPVRChannelGroup::Create(), CPVRChannelGroups::Create() and
+CPVRChannelGroupSettings::Create(); every group of the tree is made with
+the first. A CPVRSettings waits, when it is destroyed, for a change that
+another thread is passing on to it; that call holds no callback then and
+takes only its own lock. The count of CPVRSettings instances, which makes
+and removes the settings fillers and conditions of PVR, has a lock, and
+the three values of the group settings are atomic.
+---
+ xbmc/pvr/channels/PVRChannelGroup.cpp         |  5 +-
+ xbmc/pvr/channels/PVRChannelGroup.h           | 18 ++++-
+ ...PVRChannelGroupAllChannelsSingleClient.cpp |  4 +-
+ xbmc/pvr/channels/PVRChannelGroupFactory.cpp  | 17 +++--
+ .../channels/PVRChannelGroupMergedByName.cpp  |  2 +-
+ xbmc/pvr/channels/PVRChannelGroupSettings.cpp | 73 +++++++++++++------
+ xbmc/pvr/channels/PVRChannelGroupSettings.h   | 35 +++++++--
+ xbmc/pvr/channels/PVRChannelGroups.cpp        |  8 +-
+ xbmc/pvr/channels/PVRChannelGroups.h          | 10 ++-
+ .../channels/PVRChannelGroupsContainer.cpp    |  4 +-
+ xbmc/pvr/settings/PVRSettings.cpp             | 61 ++++++++++++----
+ xbmc/pvr/settings/PVRSettings.h               | 14 +++-
+ 12 files changed, 190 insertions(+), 61 deletions(-)
+
+diff --git a/xbmc/pvr/channels/PVRChannelGroup.cpp b/xbmc/pvr/channels/PVRChannelGroup.cpp
+index d523163..beb7cb4 100644
+--- a/xbmc/pvr/channels/PVRChannelGroup.cpp
++++ b/xbmc/pvr/channels/PVRChannelGroup.cpp
+@@ -39,7 +39,8 @@ CPVRChannelGroup::CPVRChannelGroup(const CPVRChannelsPath& path,
+   : m_allChannelsGroup(allChannelsGroup),
+     m_path(path)
+ {
+-  GetSettings()->RegisterCallback(this);
++  // registered for the changes of the settings by Create(), once it is owned by a shared_ptr
++  GetSettings();
+ }
+ 
+ CPVRChannelGroup::~CPVRChannelGroup()
+@@ -72,7 +73,7 @@ std::shared_ptr<CPVRChannelGroupSettings> CPVRChannelGroup::GetSettings() const
+     }
+     else
+     {
+-      m_settings = std::make_shared<CPVRChannelGroupSettings>();
++      m_settings = CPVRChannelGroupSettings::Create();
+       m_settingsSingleton = m_settings;
+     }
+   }
+diff --git a/xbmc/pvr/channels/PVRChannelGroup.h b/xbmc/pvr/channels/PVRChannelGroup.h
+index 4492eac..efad1a5 100644
+--- a/xbmc/pvr/channels/PVRChannelGroup.h
++++ b/xbmc/pvr/channels/PVRChannelGroup.h
+@@ -58,7 +58,23 @@ public:
+   static const int INVALID_GROUP_ID = -1;
+ 
+   /*!
+-   * @brief Create a new channel group instance.
++   * @brief Create a channel group of the given type. Groups are made with this, never with
++   * make_shared alone: a group gets the changes of the channel group settings once it is owned by
++   * a shared_ptr, which those changes hold while they call it.
++   * @param args The arguments of the constructor of the group type.
++   * @return The group.
++   */
++  template<typename T, typename... Args>
++  static std::shared_ptr<T> Create(Args&&... args)
++  {
++    auto group = std::make_shared<T>(std::forward<Args>(args)...);
++    const std::shared_ptr<CPVRChannelGroup> baseGroup = group;
++    baseGroup->GetSettings()->RegisterCallback(baseGroup);
++    return group;
++  }
++
++  /*!
++   * @brief Create a new channel group instance. Use Create().
+    * @param path The channel group path.
+    * @param allChannelsGroup The channel group containing all TV or radio channels.
+    */
+diff --git a/xbmc/pvr/channels/PVRChannelGroupAllChannelsSingleClient.cpp b/xbmc/pvr/channels/PVRChannelGroupAllChannelsSingleClient.cpp
+index 5ba4752..9365bc0 100644
+--- a/xbmc/pvr/channels/PVRChannelGroupAllChannelsSingleClient.cpp
++++ b/xbmc/pvr/channels/PVRChannelGroupAllChannelsSingleClient.cpp
+@@ -68,8 +68,8 @@ std::vector<std::shared_ptr<CPVRChannelGroup>> CPVRChannelGroupAllChannelsSingle
+           StringUtils::Format(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(859),
+                               client->GetFullClientName())};
+       const CPVRChannelsPath path{allChannelsGroup->IsRadio(), name, client->GetID()};
+-      addedGroups.emplace_back(
+-          std::make_shared<CPVRChannelGroupAllChannelsSingleClient>(path, allChannelsGroup));
++      addedGroups.emplace_back(CPVRChannelGroup::Create<CPVRChannelGroupAllChannelsSingleClient>(
++          path, allChannelsGroup));
+     }
+   }
+ 
+diff --git a/xbmc/pvr/channels/PVRChannelGroupFactory.cpp b/xbmc/pvr/channels/PVRChannelGroupFactory.cpp
+index cb7e924..4a5e3f9 100644
+--- a/xbmc/pvr/channels/PVRChannelGroupFactory.cpp
++++ b/xbmc/pvr/channels/PVRChannelGroupFactory.cpp
+@@ -21,7 +21,7 @@ using namespace PVR;
+ std::shared_ptr<CPVRChannelGroup> CPVRChannelGroupFactory::CreateAllChannelsGroup(
+     bool isRadio) const
+ {
+-  return std::make_shared<CPVRChannelGroupAllChannels>(isRadio);
++  return CPVRChannelGroup::Create<CPVRChannelGroupAllChannels>(isRadio);
+ }
+ 
+ std::shared_ptr<CPVRChannelGroup> CPVRChannelGroupFactory::CreateClientGroup(
+@@ -29,7 +29,7 @@ std::shared_ptr<CPVRChannelGroup> CPVRChannelGroupFactory::CreateClientGroup(
+     int clientID,
+     const std::shared_ptr<const CPVRChannelGroup>& allChannels) const
+ {
+-  return std::make_shared<CPVRChannelGroupFromClient>(groupData, clientID, allChannels);
++  return CPVRChannelGroup::Create<CPVRChannelGroupFromClient>(groupData, clientID, allChannels);
+ }
+ 
+ std::shared_ptr<CPVRChannelGroup> CPVRChannelGroupFactory::CreateUserGroup(
+@@ -37,7 +37,7 @@ std::shared_ptr<CPVRChannelGroup> CPVRChannelGroupFactory::CreateUserGroup(
+     const std::string& name,
+     const std::shared_ptr<const CPVRChannelGroup>& allChannels) const
+ {
+-  return std::make_shared<CPVRChannelGroupFromUser>(
++  return CPVRChannelGroup::Create<CPVRChannelGroupFromUser>(
+       CPVRChannelsPath{isRadio, name, PVR_GROUP_CLIENT_ID_LOCAL}, allChannels);
+ }
+ 
+@@ -49,15 +49,16 @@ std::shared_ptr<CPVRChannelGroup> CPVRChannelGroupFactory::CreateGroup(
+   switch (groupType)
+   {
+     case PVR_GROUP_TYPE_SYSTEM_ALL_CHANNELS_ALL_CLIENTS:
+-      return std::make_shared<CPVRChannelGroupAllChannels>(groupPath);
++      return CPVRChannelGroup::Create<CPVRChannelGroupAllChannels>(groupPath);
+     case PVR_GROUP_TYPE_USER:
+-      return std::make_shared<CPVRChannelGroupFromUser>(groupPath, allChannels);
++      return CPVRChannelGroup::Create<CPVRChannelGroupFromUser>(groupPath, allChannels);
+     case PVR_GROUP_TYPE_SYSTEM_ALL_CHANNELS_SINGLE_CLIENT:
+-      return std::make_shared<CPVRChannelGroupAllChannelsSingleClient>(groupPath, allChannels);
++      return CPVRChannelGroup::Create<CPVRChannelGroupAllChannelsSingleClient>(groupPath,
++                                                                               allChannels);
+     case PVR_GROUP_TYPE_SYSTEM_MERGED_BY_NAME:
+-      return std::make_shared<CPVRChannelGroupMergedByName>(groupPath, allChannels);
++      return CPVRChannelGroup::Create<CPVRChannelGroupMergedByName>(groupPath, allChannels);
+     case PVR_GROUP_TYPE_CLIENT:
+-      return std::make_shared<CPVRChannelGroupFromClient>(groupPath, allChannels);
++      return CPVRChannelGroup::Create<CPVRChannelGroupFromClient>(groupPath, allChannels);
+     default:
+       CLog::LogFC(LOGERROR, LOGPVR, "Cannot create channel group '{}'. Unknown type {}.",
+                   groupPath.GetGroupName(), groupType);
+diff --git a/xbmc/pvr/channels/PVRChannelGroupMergedByName.cpp b/xbmc/pvr/channels/PVRChannelGroupMergedByName.cpp
+index b382066..d744277 100644
+--- a/xbmc/pvr/channels/PVRChannelGroupMergedByName.cpp
++++ b/xbmc/pvr/channels/PVRChannelGroupMergedByName.cpp
+@@ -123,7 +123,7 @@ std::vector<std::shared_ptr<CPVRChannelGroup>> CPVRChannelGroupMergedByName::Cre
+         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(859), name)};
+     const CPVRChannelsPath path{allChannelsGroup->IsRadio(), groupName, PVR_GROUP_CLIENT_ID_LOCAL};
+     const std::shared_ptr<CPVRChannelGroup> mergedByNameGroup{
+-        std::make_shared<CPVRChannelGroupMergedByName>(path, allChannelsGroup)};
++        CPVRChannelGroup::Create<CPVRChannelGroupMergedByName>(path, allChannelsGroup)};
+     mergedByNameGroup->SetClientGroupName(name);
+     addedGroups.emplace_back(mergedByNameGroup);
+   }
+diff --git a/xbmc/pvr/channels/PVRChannelGroupSettings.cpp b/xbmc/pvr/channels/PVRChannelGroupSettings.cpp
+index d043022..34da683 100644
+--- a/xbmc/pvr/channels/PVRChannelGroupSettings.cpp
++++ b/xbmc/pvr/channels/PVRChannelGroupSettings.cpp
+@@ -15,8 +15,18 @@
+ #include "settings/Settings.h"
+ #include "settings/lib/Setting.h"
+ 
++#include <algorithm>
++#include <mutex>
++
+ using namespace PVR;
+ 
++std::shared_ptr<CPVRChannelGroupSettings> CPVRChannelGroupSettings::Create()
++{
++  auto groupSettings = std::make_shared<CPVRChannelGroupSettings>();
++  groupSettings->m_settings->RegisterCallback(groupSettings);
++  return groupSettings;
++}
++
+ CPVRChannelGroupSettings::CPVRChannelGroupSettings()
+   : m_settings(std::make_unique<CPVRSettings>(
+         SettingsContainer({CSettings::SETTING_PVRMANAGER_BACKENDCHANNELORDER,
+@@ -27,8 +37,6 @@ CPVRChannelGroupSettings::CPVRChannelGroupSettings()
+   UpdateUseBackendChannelOrder();
+   UpdateUseBackendChannelNumbers();
+   UpdateStartGroupChannelNumbersFromOne();
+-
+-  m_settings->RegisterCallback(this);
+ }
+ 
+ CPVRChannelGroupSettings::~CPVRChannelGroupSettings()
+@@ -41,67 +49,90 @@ void CPVRChannelGroupSettings::OnSettingChanged(const std::shared_ptr<const CSet
+   if (!setting)
+     return;
+ 
++  void (IChannelGroupSettingsCallback::*changed)() = nullptr;
++
+   const std::string& settingId = setting->GetId();
+   if (settingId == CSettings::CSettings::SETTING_PVRMANAGER_BACKENDCHANNELORDER)
+   {
+     if (UseBackendChannelOrder() != UpdateUseBackendChannelOrder())
+-    {
+-      for (const auto& callback : m_callbacks)
+-        callback->UseBackendChannelOrderChanged();
+-    }
++      changed = &IChannelGroupSettingsCallback::UseBackendChannelOrderChanged;
+   }
+   else if (settingId == CSettings::SETTING_PVRMANAGER_USEBACKENDCHANNELNUMBERS ||
+            settingId == CSettings::SETTING_PVRMANAGER_USEBACKENDCHANNELNUMBERSALWAYS)
+   {
+     if (UseBackendChannelNumbers() != UpdateUseBackendChannelNumbers())
+-    {
+-      for (const auto& callback : m_callbacks)
+-        callback->UseBackendChannelNumbersChanged();
+-    }
++      changed = &IChannelGroupSettingsCallback::UseBackendChannelNumbersChanged;
+   }
+   else if (settingId == CSettings::SETTING_PVRMANAGER_STARTGROUPCHANNELNUMBERSFROMONE)
+   {
+     if (StartGroupChannelNumbersFromOne() != UpdateStartGroupChannelNumbersFromOne())
++      changed = &IChannelGroupSettingsCallback::StartGroupChannelNumbersFromOneChanged;
++  }
++
++  if (!changed)
++    return;
++
++  // The channel groups are held until their calls end: a group that goes meanwhile, on another
++  // thread, is not destroyed under a call. Releasing them may destroy groups here; this instance
++  // is held by the call of m_settings that brought the change. Nothing of it is used after.
++  std::vector<std::shared_ptr<IChannelGroupSettingsCallback>> callbacks;
++  {
++    std::unique_lock lock(m_critSection);
++    for (const auto& [_, weakCallback] : m_callbacks)
+     {
+-      for (const auto& callback : m_callbacks)
+-        callback->StartGroupChannelNumbersFromOneChanged();
++      if (auto callback = weakCallback.lock())
++        callbacks.emplace_back(std::move(callback));
+     }
+   }
++
++  for (const auto& callback : callbacks)
++    ((*callback).*changed)();
+ }
+ 
+-void CPVRChannelGroupSettings::RegisterCallback(IChannelGroupSettingsCallback* callback)
++void CPVRChannelGroupSettings::RegisterCallback(
++    const std::shared_ptr<IChannelGroupSettingsCallback>& callback)
+ {
+-  m_callbacks.insert(callback);
++  if (!callback)
++    return;
++
++  std::unique_lock lock(m_critSection);
++  if (std::ranges::none_of(m_callbacks, [&callback](const auto& entry)
++                           { return entry.first == callback.get(); }))
++    m_callbacks.emplace_back(callback.get(), callback);
+ }
+ 
+ void CPVRChannelGroupSettings::UnregisterCallback(IChannelGroupSettingsCallback* callback)
+ {
+-  m_callbacks.erase(callback);
++  std::unique_lock lock(m_critSection);
++  std::erase_if(m_callbacks, [callback](const auto& entry) { return entry.first == callback; });
+ }
+ 
+ bool CPVRChannelGroupSettings::UpdateUseBackendChannelOrder()
+ {
+-  m_bUseBackendChannelOrder =
++  const bool useBackendChannelOrder =
+       m_settings->GetBoolValue(CSettings::SETTING_PVRMANAGER_BACKENDCHANNELORDER);
+-  return m_bUseBackendChannelOrder;
++  m_bUseBackendChannelOrder = useBackendChannelOrder;
++  return useBackendChannelOrder;
+ }
+ 
+ bool CPVRChannelGroupSettings::UpdateUseBackendChannelNumbers()
+ {
+   const size_t enabledClientAmount =
+       CServiceBroker::GetPVRManager().Clients()->EnabledClientAmount();
+-  m_bUseBackendChannelNumbers =
++  const bool useBackendChannelNumbers =
+       m_settings->GetBoolValue(CSettings::SETTING_PVRMANAGER_USEBACKENDCHANNELNUMBERS) &&
+       (enabledClientAmount == 1 ||
+        (m_settings->GetBoolValue(CSettings::SETTING_PVRMANAGER_USEBACKENDCHANNELNUMBERSALWAYS) &&
+         enabledClientAmount > 1));
+-  return m_bUseBackendChannelNumbers;
++  m_bUseBackendChannelNumbers = useBackendChannelNumbers;
++  return useBackendChannelNumbers;
+ }
+ 
+ bool CPVRChannelGroupSettings::UpdateStartGroupChannelNumbersFromOne()
+ {
+-  m_bStartGroupChannelNumbersFromOne =
++  const bool startGroupChannelNumbersFromOne =
+       m_settings->GetBoolValue(CSettings::SETTING_PVRMANAGER_STARTGROUPCHANNELNUMBERSFROMONE) &&
+       !UseBackendChannelNumbers();
+-  return m_bStartGroupChannelNumbersFromOne;
++  m_bStartGroupChannelNumbersFromOne = startGroupChannelNumbersFromOne;
++  return startGroupChannelNumbersFromOne;
+ }
+diff --git a/xbmc/pvr/channels/PVRChannelGroupSettings.h b/xbmc/pvr/channels/PVRChannelGroupSettings.h
+index 1f54665..48896cb 100644
+--- a/xbmc/pvr/channels/PVRChannelGroupSettings.h
++++ b/xbmc/pvr/channels/PVRChannelGroupSettings.h
+@@ -9,9 +9,12 @@
+ #pragma once
+ 
+ #include "settings/lib/ISettingCallback.h"
++#include "threads/CriticalSection.h"
+ 
++#include <atomic>
+ #include <memory>
+-#include <set>
++#include <utility>
++#include <vector>
+ 
+ namespace PVR
+ {
+@@ -31,12 +34,26 @@ public:
+ class CPVRChannelGroupSettings : public ISettingCallback
+ {
+ public:
++  /*!
++   * @brief Create an instance. Instances are made with this, never with make_shared alone: an
++   * instance gets the changes of the settings once it is owned by a shared_ptr.
++   * @return The instance.
++   */
++  static std::shared_ptr<CPVRChannelGroupSettings> Create();
++
+   CPVRChannelGroupSettings();
+   ~CPVRChannelGroupSettings() override;
+ 
+   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+ 
+-  void RegisterCallback(IChannelGroupSettingsCallback* callback);
++  /*!
++   * @brief Register a callback for the changes of the settings.
++   * @details The callback is kept as a weak reference. A change reaches it only while it exists,
++   * and holds it until the call returns: the callback can be destroyed at any time, on any thread
++   * and with any lock held, without waiting for a call in progress.
++   * @param callback The callback, owned by a shared_ptr.
++   */
++  void RegisterCallback(const std::shared_ptr<IChannelGroupSettingsCallback>& callback);
+   void UnregisterCallback(IChannelGroupSettingsCallback* callback);
+ 
+   bool UseBackendChannelOrder() const { return m_bUseBackendChannelOrder; }
+@@ -48,12 +65,18 @@ private:
+   bool UpdateUseBackendChannelNumbers();
+   bool UpdateStartGroupChannelNumbersFromOne();
+ 
+-  bool m_bUseBackendChannelOrder = false;
+-  bool m_bUseBackendChannelNumbers = false;
+-  bool m_bStartGroupChannelNumbersFromOne = false;
++  // set by the thread that changes a setting, read by the channel groups on any thread
++  std::atomic<bool> m_bUseBackendChannelOrder = false;
++  std::atomic<bool> m_bUseBackendChannelNumbers = false;
++  std::atomic<bool> m_bStartGroupChannelNumbersFromOne = false;
+ 
+   std::unique_ptr<CPVRSettings> m_settings;
+-  std::set<IChannelGroupSettingsCallback*> m_callbacks;
++
++  // channel groups register and unregister on the PVR threads while a setting changes on another
++  mutable CCriticalSection m_critSection;
++  std::vector<
++      std::pair<IChannelGroupSettingsCallback*, std::weak_ptr<IChannelGroupSettingsCallback>>>
++      m_callbacks;
+ };
+ 
+ } // namespace PVR
+diff --git a/xbmc/pvr/channels/PVRChannelGroups.cpp b/xbmc/pvr/channels/PVRChannelGroups.cpp
+index 8da48f9..cca44f4 100644
+--- a/xbmc/pvr/channels/PVRChannelGroups.cpp
++++ b/xbmc/pvr/channels/PVRChannelGroups.cpp
+@@ -38,13 +38,19 @@
+ 
+ using namespace PVR;
+ 
++std::shared_ptr<CPVRChannelGroups> CPVRChannelGroups::Create(bool bRadio)
++{
++  auto groups = std::make_shared<CPVRChannelGroups>(bRadio);
++  groups->m_settings->RegisterCallback(groups);
++  return groups;
++}
++
+ CPVRChannelGroups::CPVRChannelGroups(bool bRadio)
+   : m_bRadio(bRadio),
+     m_settings(std::make_unique<CPVRSettings>(
+         SettingsContainer({CSettings::SETTING_PVRMANAGER_BACKENDCHANNELGROUPSORDER}))),
+     m_channelGroupFactory(std::make_shared<CPVRChannelGroupFactory>())
+ {
+-  m_settings->RegisterCallback(this);
+ }
+ 
+ CPVRChannelGroups::~CPVRChannelGroups()
+diff --git a/xbmc/pvr/channels/PVRChannelGroups.h b/xbmc/pvr/channels/PVRChannelGroups.h
+index 0cc05c1..9ad2282 100644
+--- a/xbmc/pvr/channels/PVRChannelGroups.h
++++ b/xbmc/pvr/channels/PVRChannelGroups.h
+@@ -29,7 +29,15 @@ class CPVRChannelGroups : public ISettingCallback
+ {
+ public:
+   /*!
+-   * @brief Create a new group container.
++   * @brief Create a new group container. Containers are made with this, never with make_shared
++   * alone: a container gets the changes of its settings once it is owned by a shared_ptr.
++   * @param bRadio True if this is a container for radio channels, false if it is for tv channels.
++   * @return The container.
++   */
++  static std::shared_ptr<CPVRChannelGroups> Create(bool bRadio);
++
++  /*!
++   * @brief Create a new group container. Use Create().
+    * @param bRadio True if this is a container for radio channels, false if it is for tv channels.
+    */
+   explicit CPVRChannelGroups(bool bRadio);
+diff --git a/xbmc/pvr/channels/PVRChannelGroupsContainer.cpp b/xbmc/pvr/channels/PVRChannelGroupsContainer.cpp
+index 0b50c05..f1a2090 100644
+--- a/xbmc/pvr/channels/PVRChannelGroupsContainer.cpp
++++ b/xbmc/pvr/channels/PVRChannelGroupsContainer.cpp
+@@ -20,8 +20,8 @@
+ using namespace PVR;
+ 
+ CPVRChannelGroupsContainer::CPVRChannelGroupsContainer()
+-  : m_groupsRadio(std::make_shared<CPVRChannelGroups>(true)),
+-    m_groupsTV(std::make_shared<CPVRChannelGroups>(false))
++  : m_groupsRadio(CPVRChannelGroups::Create(true)),
++    m_groupsTV(CPVRChannelGroups::Create(false))
+ {
+ }
+ 
+diff --git a/xbmc/pvr/settings/PVRSettings.cpp b/xbmc/pvr/settings/PVRSettings.cpp
+index 892fd4f..10cc482 100644
+--- a/xbmc/pvr/settings/PVRSettings.cpp
++++ b/xbmc/pvr/settings/PVRSettings.cpp
+@@ -20,17 +20,28 @@
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <memory>
+ #include <mutex>
+ #include <set>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+ using namespace PVR;
+ 
+ unsigned int CPVRSettings::m_iInstances = 0;
+ 
++namespace
++{
++CCriticalSection& InstancesCritSection()
++{
++  static CCriticalSection instancesCritSection;
++  return instancesCritSection;
++}
++} // unnamed namespace
++
+ CPVRSettings::CPVRSettings(const SettingsContainer& settingNames)
+ {
+   Init(settingNames);
+@@ -39,6 +50,8 @@ CPVRSettings::CPVRSettings(const SettingsContainer& settingNames)
+   settings->GetSettingsManager()->RegisterSettingsHandler(this);
+   settings->RegisterCallback(this, settingNames);
+ 
++  // Instances are made and destroyed on several threads (the PVR manager's, jobs, the GUI).
++  std::unique_lock lock(InstancesCritSection());
+   if (m_iInstances == 0)
+   {
+     // statics must only be registered once, not per instance
+@@ -54,28 +67,41 @@ CPVRSettings::~CPVRSettings()
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+ 
+-  m_iInstances--;
+-  if (m_iInstances == 0)
+   {
+-    settings->GetSettingsManager()->RemoveDynamicCondition("checkpvrparentalpin");
+-    settings->GetSettingsManager()->RemoveDynamicCondition("pvrsettingvisible");
+-    settings->GetSettingsManager()->UnregisterSettingOptionsFiller("pvrrecordmargins");
++    std::unique_lock lock(InstancesCritSection());
++    m_iInstances--;
++    if (m_iInstances == 0)
++    {
++      settings->GetSettingsManager()->RemoveDynamicCondition("checkpvrparentalpin");
++      settings->GetSettingsManager()->RemoveDynamicCondition("pvrsettingvisible");
++      settings->GetSettingsManager()->UnregisterSettingOptionsFiller("pvrrecordmargins");
++    }
+   }
+ 
+-  settings->UnregisterCallback(this);
++  // A change that another thread is passing on to this instance ends before it goes. That call
++  // only waits for m_critSection, and the callbacks it holds keep their owners, and so this
++  // instance, alive: while this runs, it holds none, and ends without needing anything the caller
++  // of this may hold. A call on this very thread (this instance destroyed when the call releases
++  // the callbacks, see OnSettingChanged()) is not waited for.
++  settings->UnregisterCallback(this, true);
+   settings->GetSettingsManager()->UnregisterSettingsHandler(this);
+ }
+ 
+-void CPVRSettings::RegisterCallback(ISettingCallback* callback)
++void CPVRSettings::RegisterCallback(const std::shared_ptr<ISettingCallback>& callback)
+ {
++  if (!callback)
++    return;
++
+   std::unique_lock lock(m_critSection);
+-  m_callbacks.insert(callback);
++  if (std::ranges::none_of(m_callbacks, [&callback](const auto& entry)
++                           { return entry.first == callback.get(); }))
++    m_callbacks.emplace_back(callback.get(), callback);
+ }
+ 
+ void CPVRSettings::UnregisterCallback(ISettingCallback* callback)
+ {
+   std::unique_lock lock(m_critSection);
+-  m_callbacks.erase(callback);
++  std::erase_if(m_callbacks, [callback](const auto& entry) { return entry.first == callback; });
+ }
+ 
+ void CPVRSettings::Init(const SettingsContainer& settingNames)
+@@ -115,10 +141,19 @@ void CPVRSettings::OnSettingChanged(const std::shared_ptr<const CSetting>& setti
+   if (setting == nullptr)
+     return;
+ 
+-  std::unique_lock lock(m_critSection);
+-  m_settings[setting->GetId()] = setting->Clone(setting->GetId());
+-  const auto callbacks(m_callbacks);
+-  lock.unlock();
++  // The callbacks are held until their calls end. Releasing the last of them may destroy its owner
++  // and this instance with it (each callback owns the instance it registered with): nothing of
++  // this instance is used after.
++  std::vector<std::shared_ptr<ISettingCallback>> callbacks;
++  {
++    std::unique_lock lock(m_critSection);
++    m_settings[setting->GetId()] = setting->Clone(setting->GetId());
++    for (const auto& [_, weakCallback] : m_callbacks)
++    {
++      if (auto callback = weakCallback.lock())
++        callbacks.emplace_back(std::move(callback));
++    }
++  }
+ 
+   for (const auto& callback : callbacks)
+     callback->OnSettingChanged(setting);
+diff --git a/xbmc/pvr/settings/PVRSettings.h b/xbmc/pvr/settings/PVRSettings.h
+index 1cd9e07..f9fcefb 100644
+--- a/xbmc/pvr/settings/PVRSettings.h
++++ b/xbmc/pvr/settings/PVRSettings.h
+@@ -15,8 +15,8 @@
+ 
+ #include <map>
+ #include <memory>
+-#include <set>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ class CSetting;
+@@ -31,7 +31,14 @@ public:
+   explicit CPVRSettings(const SettingsContainer& settingNames);
+   ~CPVRSettings() override;
+ 
+-  void RegisterCallback(ISettingCallback* callback);
++  /*!
++   * @brief Register a callback for the changes of the settings of this instance.
++   * @details The callback is kept as a weak reference. A change reaches it only while it exists,
++   * and holds it until the call returns: the callback can be destroyed at any time, on any thread
++   * and with any lock held, without waiting for a call in progress.
++   * @param callback The callback, owned by a shared_ptr.
++   */
++  void RegisterCallback(const std::shared_ptr<ISettingCallback>& callback);
+   void UnregisterCallback(ISettingCallback* callback);
+ 
+   // ISettingsHandler implementation
+@@ -67,8 +74,9 @@ private:
+ 
+   mutable CCriticalSection m_critSection;
+   std::map<std::string, std::shared_ptr<CSetting>, std::less<>> m_settings;
+-  std::set<ISettingCallback*> m_callbacks;
++  std::vector<std::pair<ISettingCallback*, std::weak_ptr<ISettingCallback>>> m_callbacks;
+ 
++  // guarded by InstancesCritSection() of the .cpp: instances come and go on any thread
+   static unsigned int m_iInstances;
+ };
+ } // namespace PVR
+-- 
+2.53.0
+

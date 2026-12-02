@@ -1,0 +1,54 @@
+From 729de963f9063efb6d6cb04e8a29dccc809155b3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Kacper=20Michaj=C5=82ow?= <kasper93@gmail.com>
+Date: Sat, 17 Oct 2026 01:37:54 +0200
+Subject: [PATCH] avformat/hls: keep the subtitle cues still shown at the seek
+ target
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Discard the cues of a subtitle playlist by their end time when seeking
+or when the playlist is enabled during playback, so a cue that is on
+screen at the target is delivered instead of the next one starting after
+it.
+
+Signed-off-by: Kacper Michajłow <kasper93@gmail.com>
+(cherry picked from commit 729de963f9063efb6d6cb04e8a29dccc809155b3)
+---
+ libavformat/hls.c                    | 7 +++++++
+ tests/ref/fate/hls-webvtt-seek-demux | 6 ++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 637f03e1cba4..5588082ed301 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -3207,6 +3207,13 @@ retry:
+                         pls->seek_timestamp = AV_NOPTS_VALUE;
+                         break;
+                     }
++                    /* a cue still shown at the target is delivered, the cues
++                     * after it may still have ended before the target */
++                    if (pls->is_subtitle && pls->pkt->duration > 0 &&
++                        av_rescale_q_rnd(pls->pkt->dts + pls->pkt->duration, tb,
++                                         AV_TIME_BASE_Q, AV_ROUND_DOWN) >
++                        pls->seek_timestamp)
++                        break;
+                 }
+                 av_packet_unref(pls->pkt);
+             }
+diff --git a/tests/ref/fate/hls-webvtt-seek-demux b/tests/ref/fate/hls-webvtt-seek-demux
+index b2742c8c66c8..5de0423fa585 100644
+--- a/tests/ref/fate/hls-webvtt-seek-demux
++++ b/tests/ref/fate/hls-webvtt-seek-demux
+@@ -1,4 +1,10 @@
+ WEBVTT
+ 
++00:11.000 --> 00:14.500 line:1
++long
++
++00:11.000 --> 00:14.500 line:1
++long
++
+ 00:14.500 --> 00:15.500
+ third

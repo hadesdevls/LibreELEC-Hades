@@ -1,0 +1,72 @@
+From 2b76628087c11012dde35a58c1006e1b1d13d006 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:53:45 +0000
+Subject: [PATCH] [Hades][application] The stall watch sleeps until a pass
+ would be late
+
+CGUIStallWatch looked at the time of the last pass of the interface loop
+every 250 ms: four wakeups a second for as long as Kodi ran, in the menus
+and during playback, for a report that comes after 5 s without a pass.
+
+It now sleeps until the last pass that it saw would be 5 s old (15 s for
+the second report of a stall). A pass that came meanwhile is seen at that
+wakeup, which sleeps again until that pass would be late. While the
+interface runs, that is one wakeup in 5 s instead of 20, and a report
+comes when the stall is 5 s old, where it came up to 250 ms later. After
+the second report of a stall it looks every 250 ms, as before, until the
+loop runs again.
+
+Measured in QEMU (image 5350270; 30 s in the menus three times, and 20 s
+while H.264, HEVC and MPEG-2 played): the thread's wakeups went from 4.0
+a second to 0.2 a second in each of the six measurements. A loop held
+17 s (strace delaying one sleep of the interface thread), twice, is
+reported at 5000 and 15000 ms both times, where the code before reported
+at 5025-5173 and 15036-15180 ms.
+---
+ xbmc/application/GUIStallWatch.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/application/GUIStallWatch.cpp b/xbmc/application/GUIStallWatch.cpp
+index 931e4f9..bc1881d 100644
+--- a/xbmc/application/GUIStallWatch.cpp
++++ b/xbmc/application/GUIStallWatch.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <string>
+ 
+ // What Report() reads is there on Linux with the GNU C library on x86-64: the place where a thread
+@@ -540,8 +541,6 @@ void CGUIStallWatch::Process()
+   int64_t hourStart = Now();
+   while (!m_bStop)
+   {
+-    CThread::Sleep(250ms);
+-
+     const int64_t mark = m_mark.load(std::memory_order_relaxed);
+     if (mark != watched)
+     {
+@@ -549,10 +548,19 @@ void CGUIStallWatch::Process()
+       stage = 0;
+     }
+ 
++    // Asleep until the pass of the interface that is waited for is late enough for the next report,
++    // where it was looked at every 250 ms: 4 wakeups a second while the interface ran, now one for
++    // each FIRST_MS (and a report just on time). A pass that comes meanwhile is seen at that wakeup,
++    // which then sleeps until its own time. After the second report of a stall nothing more is
++    // reported until the next pass: looked for every 250 ms, as before.
+     const int64_t now = Now();
+     const int64_t stalled = now - mark;
+     if (!((stage == 0 && stalled >= FIRST_MS) || (stage == 1 && stalled >= SECOND_MS)))
++    {
++      const int64_t due = stage == 0 ? FIRST_MS - stalled : stage == 1 ? SECOND_MS - stalled : 250;
++      CThread::Sleep(std::chrono::milliseconds(std::clamp<int64_t>(due, 1, SECOND_MS)));
+       continue;
++    }
+ 
+     stage++;
+     if (now - hourStart >= HOUR_MS)
+-- 
+2.53.0
+

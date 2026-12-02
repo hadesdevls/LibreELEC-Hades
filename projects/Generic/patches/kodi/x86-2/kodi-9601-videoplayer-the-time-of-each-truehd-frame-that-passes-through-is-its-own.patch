@@ -1,0 +1,616 @@
+From 0582fa232667bda0efd9571420fa980e36c9241b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:45:59 +0000
+Subject: [PATCH] VideoPlayer: the time of each TrueHD frame that passes
+ through is its own
+
+A MAT frame had the time of the first packet that came after the frame before
+it. Opened or sought between two major syncs, which are up to 128 access units
+(107 ms) apart, a stream starts at the next one, and the parser skips the
+units before it: the first frame had the time of a unit that was not in it.
+
+CTrueHDTimes keeps the time of each unit by the packet that it starts in.
+CPackerMAT says which unit is the first one that starts in each frame and
+where it is, and the frame has the time of that unit, less what comes before
+it. A frame whose units have no time, its own or by units that were found one
+right after the other, has none: nothing is guessed. The bytes of the frames
+do not change.
+
+A seek resets the packer too. The frame that it was filling came out after
+the seek, with up to 20 ms of the sound from before it. What comes out now
+starts with the first major sync.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   1 +
+ xbmc/cores/AudioEngine/Utils/PackerMAT.cpp    |  25 ++-
+ xbmc/cores/AudioEngine/Utils/PackerMAT.h      |  27 +++-
+ xbmc/cores/AudioEngine/Utils/TrueHDTimes.h    | 146 ++++++++++++++++++
+ .../AudioEngine/Utils/test/CMakeLists.txt     |   3 +-
+ .../Utils/test/TestTrueHDTimes.cpp            | 116 ++++++++++++++
+ .../Audio/DVDAudioCodecPassthrough.cpp        |  53 ++++++-
+ .../Audio/DVDAudioCodecPassthrough.h          |  10 ++
+ 8 files changed, 370 insertions(+), 11 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/TrueHDTimes.h
+ create mode 100644 xbmc/cores/AudioEngine/Utils/test/TestTrueHDTimes.cpp
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 69ca59b..54d9893 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -65,6 +65,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/GpuClockHold.h
+             Utils/PackerMAT.h
+             Utils/PassthroughPause.h
++            Utils/TrueHDTimes.h
+             Utils/TrueHDSyncScale.h)
+ 
+ if(TARGET ${APP_NAME_LC}::Alsa)
+diff --git a/xbmc/cores/AudioEngine/Utils/PackerMAT.cpp b/xbmc/cores/AudioEngine/Utils/PackerMAT.cpp
+index 1b53c04..fcb9ee7 100644
+--- a/xbmc/cores/AudioEngine/Utils/PackerMAT.cpp
++++ b/xbmc/cores/AudioEngine/Utils/PackerMAT.cpp
+@@ -155,7 +155,7 @@ CPackerMAT::CPackerMAT()
+ // case they'll be preceded by smaller frames to keep the average bitrate constant.
+ // A constant padding to 2560 bytes can work (this is how the ffmpeg spdifenc module works), however
+ // high-bitrate streams can overshoot this size and therefor require proper handling of dynamic padding.
+-bool CPackerMAT::PackTrueHD(const uint8_t* data, int size)
++bool CPackerMAT::PackTrueHD(const uint8_t* data, int size, int64_t unit)
+ {
+   // discard too small packets (cannot be valid)
+   if (size < 10)
+@@ -256,6 +256,7 @@ bool CPackerMAT::PackTrueHD(const uint8_t* data, int size)
+     m_state.init = true;
+     m_buffer.clear();
+     m_bufferCount = 0;
++    m_bufferStart = {};
+     return false;
+   }
+ 
+@@ -305,6 +306,10 @@ bool CPackerMAT::PackTrueHD(const uint8_t* data, int size)
+     }
+   }
+ 
++  // (Hades: the first unit that starts in this frame)
++  if (m_bufferStart.unit < 0 && GetCount() < MAT_BUFFER_LIMIT)
++    m_bufferStart = {unit, GetCount()};
++
+   // write actual audio data to the buffer
+   int remaining = FillDataBuffer(data, size, Type::DATA);
+ 
+@@ -334,17 +339,28 @@ bool CPackerMAT::PackTrueHD(const uint8_t* data, int size)
+   return !m_outputQueue.empty();
+ }
+ 
+-std::vector<uint8_t> CPackerMAT::GetOutputFrame()
++std::vector<uint8_t> CPackerMAT::GetOutputFrame(SFrameStart* start)
+ {
+   if (m_outputQueue.empty())
+     return {};
+ 
+-  std::vector<uint8_t> buffer = std::move(m_outputQueue.front());
++  std::vector<uint8_t> buffer = std::move(m_outputQueue.front().first);
++  if (start)
++    *start = m_outputQueue.front().second;
+   m_outputQueue.pop_front();
+ 
+   return buffer;
+ }
+ 
++void CPackerMAT::Reset()
++{
++  m_state = {};
++  m_buffer.clear();
++  m_bufferCount = 0;
++  m_bufferStart = {};
++  m_outputQueue.clear();
++}
++
+ void CPackerMAT::WriteHeader()
+ {
+   m_buffer.resize(MAT_BUFFER_SIZE);
+@@ -483,8 +499,9 @@ void CPackerMAT::FlushPacket()
+   assert(GetCount() == MAT_BUFFER_SIZE);
+ 
+   // push MAT packet to output queue
+-  m_outputQueue.emplace_back(std::move(m_buffer));
++  m_outputQueue.emplace_back(std::move(m_buffer), m_bufferStart);
+ 
+   m_buffer.clear();
+   m_bufferCount = 0;
++  m_bufferStart = {};
+ }
+diff --git a/xbmc/cores/AudioEngine/Utils/PackerMAT.h b/xbmc/cores/AudioEngine/Utils/PackerMAT.h
+index a2161d8..40f762b 100644
+--- a/xbmc/cores/AudioEngine/Utils/PackerMAT.h
++++ b/xbmc/cores/AudioEngine/Utils/PackerMAT.h
+@@ -15,6 +15,7 @@
+ 
+ #include <deque>
+ #include <stdint.h>
++#include <utility>
+ #include <vector>
+ 
+ enum class Type
+@@ -29,8 +30,27 @@ public:
+   CPackerMAT();
+   ~CPackerMAT() = default;
+ 
+-  bool PackTrueHD(const uint8_t* data, int size);
+-  std::vector<uint8_t> GetOutputFrame();
++  /*!
++   * \brief Hades: where a MAT frame is in the stream: the first unit that starts in it
++   */
++  struct SFrameStart
++  {
++    int64_t unit{-1}; //!< the number it came with, or -1: no unit starts in the frame
++    uint32_t offset{0}; //!< where it starts
++  };
++
++  //! Where the first unit of a stream starts: after the burst header and the MAT start code
++  static constexpr uint32_t FIRST_OFFSET = 28;
++  //! What a unit takes on average, with its padding and the MAT codes
++  static constexpr uint32_t UNIT_BYTES = 2560;
++
++  /*!
++   * \param unit Hades: a number for the unit (SFrameStart)
++   */
++  bool PackTrueHD(const uint8_t* data, int size, int64_t unit = -1);
++  std::vector<uint8_t> GetOutputFrame(SFrameStart* start = nullptr);
++  //! \brief Hades: the next unit starts a stream, and nothing is kept of the one before
++  void Reset();
+ 
+ private:
+   struct MATState
+@@ -77,5 +97,6 @@ private:
+ 
+   uint32_t m_bufferCount{0};
+   std::vector<uint8_t> m_buffer;
+-  std::deque<std::vector<uint8_t>> m_outputQueue;
++  SFrameStart m_bufferStart;
++  std::deque<std::pair<std::vector<uint8_t>, SFrameStart>> m_outputQueue;
+ };
+diff --git a/xbmc/cores/AudioEngine/Utils/TrueHDTimes.h b/xbmc/cores/AudioEngine/Utils/TrueHDTimes.h
+new file mode 100644
+index 0000000..9c21ab4
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/TrueHDTimes.h
+@@ -0,0 +1,146 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <optional>
++
++namespace AE
++{
++
++/*!
++ * \brief Hades: the time of each access unit of a TrueHD stream that passes through
++ *
++ * A decoder of TrueHD starts at a major sync, and there are up to 128 units (107 ms) from one to
++ * the next. The packets of a stream that is opened or sought may start between two: the parser
++ * skips the units before the next one. The time of what comes out is that of the unit it starts
++ * with, not that of the first packet that came in.
++ *
++ * Bytes are counted from the last Reset(). A packet gives its time to the first unit that starts in
++ * it. A unit without one has the time that the nearest unit gives it, if every unit between them
++ * was found, one right after the other. Nothing else is guessed.
++ */
++class CTrueHDTimes
++{
++public:
++  static constexpr unsigned int UNIT_SAMPLES = 40; //!< at 48 and 44.1 kHz, and for as long above
++
++  //! \brief What a unit lasts, in seconds, with this sample rate
++  static double UnitSeconds(unsigned int sampleRate)
++  {
++    return UNIT_SAMPLES / (sampleRate % 48000 == 0 ? 48000.0 : 44100.0);
++  }
++
++  //! \brief What follows is not after what came before. The numbers of the units go on: those
++  //! from before it have no time.
++  void Reset()
++  {
++    m_received = 0;
++    m_packets.clear();
++    m_firstUnit += static_cast<int64_t>(m_units.size());
++    m_units.clear();
++  }
++
++  //! \brief A packet, in the order of the stream
++  //! \param time in seconds, if it has one
++  void AddPacket(size_t size, std::optional<double> time)
++  {
++    if (size == 0)
++      return;
++    m_packets.push_back({m_received, time});
++    m_received += size;
++    if (m_packets.size() > MAX_PACKETS)
++      m_packets.pop_front();
++  }
++
++  /*!
++   * \brief A unit that the parser found
++   * \param start its first byte
++   * \param seconds what it lasts
++   * \return its number, for TimeOf()
++   */
++  int64_t AddUnit(uint64_t start, size_t size, double seconds)
++  {
++    const bool follows = !m_units.empty() && m_units.back().end == start;
++    SUnit unit{start, start + size, seconds, follows, std::nullopt};
++
++    // the packet that it starts in, if it is the first one that does
++    while (m_packets.size() > 1 && m_packets[1].start <= start)
++      m_packets.pop_front();
++    if (!m_packets.empty() && m_packets.front().start <= start)
++    {
++      const SPacket& packet = m_packets.front();
++      if (packet.start == start || (follows && m_units.back().start < packet.start))
++        unit.time = packet.time;
++    }
++
++    m_units.push_back(unit);
++    if (m_units.size() > MAX_UNITS)
++    {
++      m_units.pop_front();
++      ++m_firstUnit;
++    }
++    return m_firstUnit + static_cast<int64_t>(m_units.size()) - 1;
++  }
++
++  //! \brief The time of a unit, in seconds
++  std::optional<double> TimeOf(int64_t number) const
++  {
++    if (number < m_firstUnit || number >= m_firstUnit + static_cast<int64_t>(m_units.size()))
++      return std::nullopt;
++
++    const size_t unit = number - m_firstUnit;
++    double between = 0;
++    for (size_t i = unit;; --i)
++    {
++      if (m_units[i].time)
++        return *m_units[i].time + between;
++      if (i == 0 || !m_units[i].follows)
++        break;
++      between += m_units[i - 1].seconds;
++    }
++    between = 0;
++    for (size_t i = unit + 1; i < m_units.size() && m_units[i].follows; ++i)
++    {
++      between += m_units[i - 1].seconds;
++      if (m_units[i].time)
++        return *m_units[i].time - between;
++    }
++    return std::nullopt;
++  }
++
++private:
++  // more than from one major sync to the next but one, and than the parser holds
++  static constexpr size_t MAX_UNITS = 300;
++  static constexpr size_t MAX_PACKETS = 1000;
++
++  struct SPacket
++  {
++    uint64_t start;
++    std::optional<double> time;
++  };
++
++  struct SUnit
++  {
++    uint64_t start;
++    uint64_t end;
++    double seconds;
++    bool follows; //!< the one before it, with no byte between them
++    std::optional<double> time; //!< by its packet
++  };
++
++  uint64_t m_received{0};
++  std::deque<SPacket> m_packets;
++  std::deque<SUnit> m_units;
++  int64_t m_firstUnit{0};
++};
++
++} // namespace AE
+diff --git a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+index 9a454f0..b83550c 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Utils/test/CMakeLists.txt
+@@ -6,6 +6,7 @@ set(SOURCES TestAEBackCentre.cpp
+             TestAEStreamParser.cpp
+             TestAudioPresentationAC3.cpp
+             TestGpuClockHold.cpp
+-            TestPassthroughPause.cpp)
++            TestPassthroughPause.cpp
++            TestTrueHDTimes.cpp)
+ 
+ core_add_test_library(audioengine_utils_test)
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestTrueHDTimes.cpp b/xbmc/cores/AudioEngine/Utils/test/TestTrueHDTimes.cpp
+new file mode 100644
+index 0000000..b847f19
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/test/TestTrueHDTimes.cpp
+@@ -0,0 +1,116 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/TrueHDTimes.h"
++
++#include <cstdint>
++#include <optional>
++
++#include <gtest/gtest.h>
++
++using AE::CTrueHDTimes;
++
++namespace
++{
++constexpr double UNIT = 40.0 / 48000;
++
++void Expect(double expected, const std::optional<double>& time)
++{
++  ASSERT_TRUE(time.has_value());
++  EXPECT_NEAR(expected, *time, 1e-9);
++}
++} // unnamed namespace
++
++TEST(TestTrueHDTimes, UnitLasts)
++{
++  for (const unsigned int rate : {48000, 96000, 192000})
++    EXPECT_DOUBLE_EQ(40.0 / 48000, CTrueHDTimes::UnitSeconds(rate));
++  for (const unsigned int rate : {44100, 88200, 176400})
++    EXPECT_DOUBLE_EQ(40.0 / 44100, CTrueHDTimes::UnitSeconds(rate));
++}
++
++//! A packet for each unit, the first ones skipped until a major sync
++TEST(TestTrueHDTimes, FirstUnitIsNotThatOfTheFirstPacket)
++{
++  CTrueHDTimes times;
++  uint64_t at = 0;
++  for (int i = 0; i < 2000; ++i)
++  {
++    const size_t size = 200 + 2 * (i % 5);
++    times.AddPacket(size, 10.0 + i * UNIT);
++    if (i >= 127)
++      Expect(10.0 + i * UNIT, times.TimeOf(times.AddUnit(at, size, UNIT)));
++    at += size;
++  }
++}
++
++//! A packet has the time of the first unit that starts in it
++TEST(TestTrueHDTimes, UnitsAcrossPackets)
++{
++  for (const size_t cut : {100, 299, 301, 450, 1000})
++  {
++    CTrueHDTimes times;
++    const size_t first = (cut + 299) / 300;
++    times.AddPacket(cut, 1.0);
++    times.AddPacket(6000 - cut, 1.0 + first * UNIT + 0.1);
++    for (size_t i = 0; i < 20; ++i)
++      Expect(1.0 + i * UNIT + (i >= first ? 0.1 : 0.0),
++             times.TimeOf(times.AddUnit(i * 300, 300, UNIT)));
++  }
++}
++
++//! Units without a time of their own have that of the nearest one
++TEST(TestTrueHDTimes, PacketsWithoutATime)
++{
++  CTrueHDTimes times;
++  for (int i = 0; i < 10; ++i)
++  {
++    times.AddPacket(300, i % 4 == 2 ? std::optional<double>(7.0 + i * UNIT) : std::nullopt);
++    const int64_t unit = times.AddUnit(i * 300, 300, UNIT);
++    EXPECT_EQ(i, unit);
++    EXPECT_EQ(i >= 2, times.TimeOf(unit).has_value());
++  }
++  for (int i = 0; i < 10; ++i)
++    Expect(7.0 + i * UNIT, times.TimeOf(i));
++}
++
++//! Nothing is guessed across skipped bytes, nor for what starts in the middle of a packet
++TEST(TestTrueHDTimes, NoTimeIsGuessed)
++{
++  CTrueHDTimes times;
++  times.AddPacket(2000, 5.0);
++  const int64_t first = times.AddUnit(500, 300, UNIT); // (the bytes before it were skipped)
++  const int64_t second = times.AddUnit(800, 300, UNIT);
++  EXPECT_FALSE(times.TimeOf(first));
++  EXPECT_FALSE(times.TimeOf(second));
++  const int64_t third = times.AddUnit(1400, 600, UNIT); // (300 more skipped)
++  times.AddPacket(1000, 6.0);
++  Expect(6.0, times.TimeOf(times.AddUnit(2000, 300, UNIT)));
++  Expect(6.0 - UNIT, times.TimeOf(third));
++  EXPECT_FALSE(times.TimeOf(first));
++  EXPECT_FALSE(times.TimeOf(second));
++}
++
++//! After a reset nothing has the time of what was before it
++TEST(TestTrueHDTimes, Reset)
++{
++  CTrueHDTimes times;
++  times.AddPacket(600, 5.0);
++  const int64_t before = times.AddUnit(0, 300, UNIT);
++  Expect(5.0, times.TimeOf(before));
++  times.Reset();
++  EXPECT_FALSE(times.TimeOf(before));
++  times.AddPacket(0, 40.0);
++  times.AddPacket(600, 50.0);
++  const int64_t after = times.AddUnit(0, 300, UNIT);
++  EXPECT_NE(before, after);
++  EXPECT_FALSE(times.TimeOf(before));
++  Expect(50.0, times.TimeOf(after));
++  EXPECT_FALSE(times.TimeOf(-1));
++  EXPECT_FALSE(times.TimeOf(after + 1));
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+index f4bb795..2fbbfef 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
+@@ -99,6 +99,9 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
+   m_backlogSize = 0;
+   m_currentPts = DVD_NOPTS_VALUE;
+   m_nextPts = DVD_NOPTS_VALUE;
++  m_trueHDTimes.Reset();
++  m_trueHDParsed = 0;
++  m_trueHDPts = DVD_NOPTS_VALUE;
+   return true;
+ }
+ 
+@@ -126,6 +129,7 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+     m_dataSize = m_bufferSize;
+     unsigned int consumed = m_parser.AddData(m_backlogBuffer, m_backlogSize, &m_buffer, &m_dataSize);
+     m_bufferSize = std::max(m_bufferSize, m_dataSize);
++    m_trueHDParsed += consumed;
+     if (consumed != m_backlogSize)
+     {
+       memmove(m_backlogBuffer, m_backlogBuffer+consumed, m_backlogSize-consumed);
+@@ -136,6 +140,11 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+   unsigned char *pData(const_cast<uint8_t*>(packet.pData));
+   int iSize(packet.iSize);
+ 
++  if (pData && iSize > 0 && !m_trueHDBuffer.empty())
++    m_trueHDTimes.AddPacket(iSize, packet.pts != DVD_NOPTS_VALUE
++                                       ? std::optional<double>(packet.pts / DVD_TIME_BASE)
++                                       : std::nullopt);
++
+   if (pData)
+   {
+     if (m_currentPts == DVD_NOPTS_VALUE)
+@@ -164,6 +173,7 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+     m_dataSize = m_bufferSize;
+     int used = m_parser.AddData(pData, iSize, &m_buffer, &m_dataSize);
+     m_bufferSize = std::max(m_bufferSize, m_dataSize);
++    m_trueHDParsed += used;
+ 
+     if (used != iSize)
+     {
+@@ -213,16 +223,29 @@ bool CDVDAudioCodecPassthrough::AddData(const DemuxPacket &packet)
+         m_packerMAT = std::make_unique<CPackerMAT>();
+     }
+ 
++    // Hades: the unit starts here in the bytes that came since the last reset
++    const double unitSeconds = AE::CTrueHDTimes::UnitSeconds(m_parser.GetSampleRate());
++    const double frameSeconds = 24 * unitSeconds;
++    const int64_t unit = m_trueHDTimes.AddUnit(
++        m_trueHDParsed - m_parser.GetBufferSize() - m_dataSize, m_dataSize, unitSeconds);
++
+     if (m_deviceIsRAW) // RAW
+     {
++      if (m_trueHDoffset == 0)
++        m_trueHDFirstUnit = unit;
+       m_dataSize = PackTrueHD();
++      if (m_dataSize)
++        SetTrueHDPts(m_trueHDFirstUnit, 0.0, frameSeconds);
+     }
+     else // IEC
+     {
+-      if (m_packerMAT->PackTrueHD(m_buffer, m_dataSize))
++      if (m_packerMAT->PackTrueHD(m_buffer, m_dataSize, unit))
+       {
+-        m_trueHDBuffer = m_packerMAT->GetOutputFrame();
++        CPackerMAT::SFrameStart start;
++        m_trueHDBuffer = m_packerMAT->GetOutputFrame(&start);
+         m_dataSize = TRUEHD_BUF_SIZE;
++        const double before = static_cast<double>(start.offset) - CPackerMAT::FIRST_OFFSET;
++        SetTrueHDPts(start.unit, before / CPackerMAT::UNIT_BYTES * unitSeconds, frameSeconds);
+       }
+       else
+         m_dataSize = 0;
+@@ -283,6 +306,21 @@ void CDVDAudioCodecPassthrough::DialnormSummary()
+   PublishDialnormSent(std::nullopt);
+ }
+ 
++void CDVDAudioCodecPassthrough::SetTrueHDPts(int64_t unit,
++                                             double secondsBefore,
++                                             double frameSeconds)
++{
++  // Hades: It had the time of the first packet that came after the one before it: at the start and
++  // after a seek, that of units that were skipped, up to two major syncs earlier, and otherwise
++  // that of the unit before its first one. See CTrueHDTimes.
++  if (const auto time = m_trueHDTimes.TimeOf(unit))
++    m_trueHDPts = (*time - secondsBefore) * DVD_TIME_BASE;
++  else if (unit < 0 && m_trueHDPts != DVD_NOPTS_VALUE)
++    m_trueHDPts += frameSeconds * DVD_TIME_BASE; // (only padding)
++  else
++    m_trueHDPts = DVD_NOPTS_VALUE;
++}
++
+ unsigned int CDVDAudioCodecPassthrough::PackTrueHD()
+ {
+   unsigned int dataSize{0};
+@@ -319,7 +357,8 @@ void CDVDAudioCodecPassthrough::GetData(DVDAudioFrame &frame)
+   frame.planes = 1;
+   frame.bits_per_sample = 8;
+   frame.duration = DVD_MSEC_TO_TIME(frame.format.m_streamInfo.GetDuration());
+-  frame.pts = m_currentPts;
++  frame.pts = frame.format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD ? m_trueHDPts
++                                                                                    : m_currentPts;
+   m_currentPts = DVD_NOPTS_VALUE;
+ }
+ 
+@@ -347,6 +386,14 @@ void CDVDAudioCodecPassthrough::Reset()
+   m_currentPts = DVD_NOPTS_VALUE;
+   m_nextPts = DVD_NOPTS_VALUE;
+   m_parser.Reset();
++
++  // Hades: nor the MAT frame that was being filled, which came out after a seek with the sound
++  // from before it and with the time of what comes after it
++  m_trueHDTimes.Reset();
++  m_trueHDParsed = 0;
++  m_trueHDPts = DVD_NOPTS_VALUE;
++  if (m_packerMAT)
++    m_packerMAT->Reset();
+ }
+ 
+ int CDVDAudioCodecPassthrough::GetBufferSize()
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+index 1a54917..f1c26de 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.h
+@@ -13,6 +13,7 @@
+ #include "cores/AudioEngine/Utils/AEBitstreamPacker.h"
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+ #include "cores/AudioEngine/Utils/DialnormOverride.h"
++#include "cores/AudioEngine/Utils/TrueHDTimes.h"
+ 
+ #include <list>
+ #include <memory>
+@@ -41,6 +42,8 @@ public:
+ private:
+   int GetData(uint8_t** dst);
+   unsigned int PackTrueHD();
++  //! Hades: the time of what comes out: that of this unit, less this much
++  void SetTrueHDPts(int64_t unit, double secondsBefore, double frameSeconds);
+   void Dialnorm();
+   void DialnormSummary();
+   void PublishDialnormSent(std::optional<int> sent);
+@@ -61,6 +64,13 @@ private:
+   std::vector<uint8_t> m_trueHDBuffer;
+   unsigned int m_trueHDoffset = 0;
+   unsigned int m_trueHDframes = 0;
++  //! Hades: the times of the units, the bytes that the parser took since the last reset, the first
++  //! unit of those packed for a RAW device, and the time of what comes out next (DVD_NOPTS_VALUE
++  //! while none is known)
++  AE::CTrueHDTimes m_trueHDTimes;
++  uint64_t m_trueHDParsed = 0;
++  int64_t m_trueHDFirstUnit = 0;
++  double m_trueHDPts = DVD_NOPTS_VALUE;
+   bool m_deviceIsRAW{false};
+ 
+   // Hades: the dialogue normalisation sent as 0 dB (setting audiooutput.hadesdialnorm), read for
+-- 
+2.53.0
+

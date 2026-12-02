@@ -1,0 +1,82 @@
+From 57982a6c89cfc8477dd98d88112ad367121e74ef Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:21:32 +0000
+Subject: [PATCH] [videodb] The date of a file is asked for only when a row of
+ it is written
+
+CVideoDatabase::AddOrUpdateFile() asked for the date of the file before it
+knew whether it would write anything. For a file on a share or a web server
+that is a request to the server (a stat), made at every save of the state
+of a file played before, whose row and path are already there and whose
+date was then thrown away. A server that is slow or does not answer held
+that save, and the stop of the player that waits for it.
+
+The date is now asked for at most once, and only when the path or the
+file is added, or the row is updated with it. What is written is the same.
+
+The idea comes from matthane's series in CoreELEC's Kodi tree
+(1815c319d5da).
+---
+ xbmc/video/VideoDatabase.cpp | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 186dd34..65fa303 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -74,6 +74,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <ranges>
+ #include <set>
+ #include <string>
+@@ -690,13 +691,24 @@ int CVideoDatabase::AddOrUpdateFile(const std::string& fileAndPath,
+   std::string sql;
+   try
+   {
+-    const CDateTime finalDateAdded{GetDateAdded(fileAndPath, fileInfo.m_dateAdded)};
++    // Hades: the date of the file, which can ask its server (a stat: a request to a share or a web
++    // server), only for a row that is written: not for a file and a path already in the database,
++    // as at every save of the state of a file played before
++    std::optional<CDateTime> dateAdded;
++    const auto finalDateAdded = [&]() -> const CDateTime&
++    {
++      if (!dateAdded)
++        dateAdded = GetDateAdded(fileAndPath, fileInfo.m_dateAdded);
++      return *dateAdded;
++    };
+ 
+     std::string strFileName;
+     std::string strPath;
+     SplitPath(fileAndPath, strPath, strFileName);
+ 
+-    const int idPath{AddPath(strPath, parentPath, finalDateAdded)};
++    int idPath{GetArchiveOrAliasPathId(strPath)};
++    if (idPath < 0)
++      idPath = AddPath(strPath, parentPath, finalDateAdded());
+     if (idPath < 0)
+       return -1;
+ 
+@@ -726,7 +738,7 @@ int CVideoDatabase::AddOrUpdateFile(const std::string& fileAndPath,
+                              ", "
+                              "dateAdded = '%s' "
+                              "WHERE idFile = %i",
+-                         finalDateAdded.GetAsDBDateTime().c_str(), idFile);
++                         finalDateAdded().GetAsDBDateTime().c_str(), idFile);
+ 
+         m_pDS->exec(sql);
+       }
+@@ -740,7 +752,7 @@ int CVideoDatabase::AddOrUpdateFile(const std::string& fileAndPath,
+         "INSERT INTO files (idFile, idPath, strFileName, playCount, lastPlayed, dateAdded) "
+         "VALUES(NULL, %i, '%s', " +
+             playCount + ", " + lastPlayed + ", '%s')",
+-        idPath, strFileName.c_str(), finalDateAdded.GetAsDBDateTime().c_str());
++        idPath, strFileName.c_str(), finalDateAdded().GetAsDBDateTime().c_str());
+ 
+     m_pDS->exec(sql);
+ 
+-- 
+2.53.0
+

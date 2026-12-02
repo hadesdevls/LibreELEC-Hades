@@ -1,0 +1,71 @@
+From b83d45d1a49382a4a26ffbaed77cfe98572e004a Mon Sep 17 00:00:00 2001
+From: Petri Hintukainen <phintuka@gmail.com>
+Date: Sun, 23 Aug 2026 18:56:14 +0300
+Subject: [PATCH] udf_read_file_entry: stop on allocation extent chain loops
+
+Track visited allocation extent LBAs. Self-referencing AED chain
+previously looped forever.
+
+[Hades: adapted to _read_file_entry() in src/udfread.c of 1.2.0.]
+(cherry picked from commit b83d45d1a49382a4a26ffbaed77cfe98572e004a)
+---
+ src/udfread.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/src/udfread.c b/src/udfread.c
+index 96d9720..8b82c47 100644
+--- a/src/udfread.c
++++ b/src/udfread.c
+@@ -894,6 +894,10 @@ static struct file_entry *_read_file_entry(udfread *udf,
+ 
+     /* read possible additional allocation extents */
+     if (fe && !fe->content_inline) {
++        uint32_t *visited   = NULL;
++        unsigned  n_visited = 0;
++        int       cycle     = 0;
++
+         while (fe->u.ads.num_ad > 0 &&
+                fe->u.ads.ad[fe->u.ads.num_ad - 1].extent_type == ECMA_AD_EXTENT_AD) {
+ 
+@@ -903,6 +907,27 @@ static struct file_entry *_read_file_entry(udfread *udf,
+             icb = &fe->u.ads.ad[fe->u.ads.num_ad];
+             udf_log("_read_file_entry: reading allocation extent @%u\n", icb->lba);
+ 
++            /* cycle protection: never follow the same allocation extent twice */
++            {
++                unsigned i;
++                for (i = 0; i < n_visited; i++) {
++                    if (visited[i] == icb->lba) {
++                        udf_error("_read_file_entry: detected allocation extent chain loop @%u\n", icb->lba);
++                        cycle = 1;
++                        break;
++                    }
++                }
++                if (cycle) {
++                    break;
++                }
++                visited = (uint32_t *)_safe_realloc(visited, (n_visited + 1) * sizeof(*visited));
++                if (!visited) {
++                    udf_error("out of memory\n");
++                    break;
++                }
++                visited[n_visited++] = icb->lba;
++            }
++
+             buf = _read_metadata(udf, icb, &tag_id);
+             if (!buf) {
+                 udf_error("_read_file_entry: reading allocation extent @%u failed\n", icb->lba);
+@@ -926,6 +951,13 @@ static struct file_entry *_read_file_entry(udfread *udf,
+ 
+             free(buf);
+         }
++
++        free(visited);
++
++        if (cycle) {
++            free_file_entry(&fe);
++            return NULL;
++        }
+     }
+ 
+     return fe;

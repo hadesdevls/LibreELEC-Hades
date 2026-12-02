@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:05:05 +0000
+Subject: [PATCH] avcodec/mlp_parser: give a major sync that was searched for
+ its own time
+
+When a stream is taken up between two major syncs (a seek, or the start of
+a transport stream), the parser drops the data before the next one, and up
+to 128 access units, 107 ms of sound, are between two. The timestamps had
+been fetched where the search began, so the first access unit that came out
+had those of the first packet that was dropped: after a seek in a Matroska
+or MPEG-TS file of TrueHD its time was up to 107 ms too early, and so were
+the times of the units after it in its packet.
+
+Give it the timestamps of the packet that it is in, which are for the first
+access unit that starts there. A unit that comes after others of its packet
+gets them plus the duration of those, which are counted by their lengths
+from the start of the packet: only when the packet starts with an access
+unit, the parity of each one's header holds and their lengths lead exactly
+to this unit, and the duration is converted with pkt_timebase. Otherwise it
+gets none, and nor do the units after it in the packet.
+
+Hades: Kodi's packer of MAT frames takes the time of each unit from its
+packet ("VideoPlayer: the time of each TrueHD frame that passes through is
+its own"), so it needs the right one from here.
+---
+ libavcodec/mlp_parser.c | 105 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 105 insertions(+)
+
+diff --git a/libavcodec/mlp_parser.c b/libavcodec/mlp_parser.c
+index 4f348c5..af7a6cc 100644
+--- a/libavcodec/mlp_parser.c
++++ b/libavcodec/mlp_parser.c
+@@ -27,6 +27,8 @@
+ #include <stdint.h>
+ 
+ #include "libavutil/internal.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/mathematics.h"
+ #include "get_bits.h"
+ #include "parser.h"
+ #include "mlp_parse.h"
+@@ -50,6 +52,103 @@ static av_cold int mlp_init(AVCodecParserContext *s)
+     return 0;
+ }
+ 
++/**
++ * Check the parity nibble of an access unit without a major sync: it covers
++ * the 4-byte access unit header and the 2- or 4-byte substream headers.
++ * @return 0 if it holds, a negative value if not or if the headers do not
++ *         fit in size bytes
++ */
++static int au_header_parity(const uint8_t *buf, int size, int num_substreams)
++{
++    uint8_t parity_bits = 0;
++    int p = 0;
++
++    for (int i = -1; i < num_substreams; i++) {
++        if (p + 2 > size)
++            return -1;
++        parity_bits ^= buf[p++];
++        parity_bits ^= buf[p++];
++
++        if (i < 0 || buf[p-2] & 0x80) {
++            if (p + 2 > size)
++                return -1;
++            parity_bits ^= buf[p++];
++            parity_bits ^= buf[p++];
++        }
++    }
++
++    return (((parity_bits >> 4) ^ parity_bits) & 0xF) == 0xF ? 0 : -1;
++}
++
++/**
++ * Give an access unit with a major sync, found by a search, timestamps of its
++ * own. The data before it is dropped, and the timestamps had been fetched
++ * where that data starts.
++ *
++ * The timestamps of a packet are for the first access unit that starts in it.
++ * A unit at the start of the packet has them. A unit after others of its
++ * packet has them plus the duration of those, which are counted by their
++ * lengths from the start of the packet: only when the packet starts with an
++ * access unit, the parity of each one's header holds and their lengths lead
++ * exactly to this one. Otherwise it has none, and nor have the units after it
++ * in the packet.
++ *
++ * @param buf the data of the packet from its start, as this call got it
++ * @param off where the access unit starts in buf; negative if it started in
++ *            the data before
++ */
++static void sync_timestamps(AVCodecParserContext *s, AVCodecContext *avctx,
++                            const uint8_t *buf, int buf_size, int off)
++{
++    const int idx = s->cur_frame_start_index;
++    int64_t delta = 0;
++
++    s->pts = s->dts = AV_NOPTS_VALUE;
++
++    // buf has to start where the last packet with timestamps starts
++    if (off < 0 || s->cur_frame_offset[idx] != s->cur_offset)
++        return;
++
++    if (off > 0) {
++        const uint8_t *sync = buf + off + 4;
++        int avail = buf_size - off - 4, size = 28, pos = 0, units = 0;
++        MLPHeaderInfo mh;
++        GetBitContext gb;
++
++        if (avctx->pkt_timebase.num <= 0 || avctx->pkt_timebase.den <= 0)
++            return;
++        // the whole major sync info has to be here, as a later call reads it
++        // then; it is not read now if it is not
++        if (avail >= 28 && sync[25] & 1)
++            size += 2 + (sync[26] >> 4) * 2;
++        if (avail < size || init_get_bits8(&gb, sync, avail) < 0 ||
++            ff_mlp_read_major_sync(avctx, &mh, &gb) < 0 ||
++            mh.group1_samplerate <= 0 || mh.access_unit_size <= 0)
++            return;
++
++        while (pos < off) {
++            const int len = (AV_RB16(buf + pos) & 0xfff) * 2;
++
++            if (len < 4 || len > off - pos ||
++                au_header_parity(buf + pos, len, mh.num_substreams) < 0)
++                return;
++            pos += len;
++            units++;
++        }
++
++        delta = av_rescale_q((int64_t)units * mh.access_unit_size,
++                             (AVRational){ 1, mh.group1_samplerate },
++                             avctx->pkt_timebase);
++    }
++
++    if (s->cur_frame_pts[idx] != AV_NOPTS_VALUE)
++        s->pts = s->cur_frame_pts[idx] + delta;
++    if (s->cur_frame_dts[idx] != AV_NOPTS_VALUE)
++        s->dts = s->cur_frame_dts[idx] + delta;
++    s->pos    = s->cur_frame_pos[idx];
++    s->offset = off;
++}
++
+ static int mlp_parse(AVCodecParserContext *s,
+                      AVCodecContext *avctx,
+                      const uint8_t **poutbuf, int *poutbuf_size,
+@@ -73,6 +172,9 @@ static int mlp_parse(AVCodecParserContext *s,
+         next = buf_size;
+     } else {
+         if (!mp->in_sync) {
++            const uint8_t *const in = buf;
++            const int in_size = buf_size;
++
+             // Not in sync - find a major sync header
+ 
+             for (i = 0; i < buf_size; i++) {
+@@ -97,6 +199,9 @@ static int mlp_parse(AVCodecParserContext *s,
+                 return ret;
+             }
+ 
++            s->next_frame_offset = s->cur_offset + i - 7;
++            sync_timestamps(s, avctx, in, in_size, i - 7);
++
+             return i - 7;
+         }
+ 
+-- 
+2.53.0
+

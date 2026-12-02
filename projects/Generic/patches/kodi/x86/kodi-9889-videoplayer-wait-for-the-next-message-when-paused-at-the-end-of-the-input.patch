@@ -1,4 +1,4 @@
-From d95cf5feb1217b39cbdce3766d9c51415abc22ad Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 11 Nov 2026 23:35:32 +0000
 Subject: [PATCH] VideoPlayer: wait for the next message when paused at the end
@@ -22,8 +22,9 @@ clears the event where no message is queued, since Get() clears it only
 when it waits, so a message taken at once before does not make the wait
 return at once. Playback that is not paused does not reach the wait.
 
-Found by SamuriHL in his CoreELEC builds (a sleep of 10 ms there); Kodi
-master has the same loop.
+Found by SamuriHL in his CoreELEC builds (a sleep of 10 ms there). Kodi
+has that sleep too since 6bd455443c23 (Kel Modderman): the wait, which a
+message or a stop ends, takes its place.
 
 Tests (outside the tree): a gtest of the real DVDMessageQueue.cpp and
 threads/Event.cpp waited on as Process() waits (nothing queued, a message
@@ -37,11 +38,11 @@ playlist work as before.
 ---
  xbmc/cores/VideoPlayer/DVDMessageQueue.cpp | 12 ++++++++++++
  xbmc/cores/VideoPlayer/DVDMessageQueue.h   | 10 ++++++++++
- xbmc/cores/VideoPlayer/VideoPlayer.cpp     |  7 +++++++
- 3 files changed, 29 insertions(+)
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp     |  6 +++++-
+ 3 files changed, 27 insertions(+), 1 deletion(-)
 
 diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
-index f891833..7fe0fa4 100644
+index f891833a6975e1aa05fc1a3684d7ee261bd68f0f..7fe0fa450abe1974da3ebfae7f4bb1af07af6591 100644
 --- a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
 @@ -221,6 +221,18 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
@@ -64,7 +65,7 @@ index f891833..7fe0fa4 100644
  {
    if (!m_messages.empty())
 diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.h b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
-index 6a8a038..da83562 100644
+index 6a8a03812943b87f81e53a26eb535d4aeee5dbf6..da8356264a965e982408d1ae307edeb1db6db05f 100644
 --- a/xbmc/cores/VideoPlayer/DVDMessageQueue.h
 +++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
 @@ -79,6 +79,16 @@ public:
@@ -85,10 +86,10 @@ index 6a8a038..da83562 100644
    bool IsFull() const { return GetLevel() == 100; }
  
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index dc94deb..d65de58 100644
+index 900a502102ec9e58abaabcd78b131b689c0f6e8f..b5349003de315fa2d6c4307b46f6207aa874b591 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -2002,8 +2002,15 @@ void CVideoPlayer::Process()
+@@ -2032,9 +2032,13 @@ void CVideoPlayer::Process()
      if (!pPacket)
      {
        // when paused, demuxer could be be returning empty
@@ -97,13 +98,9 @@ index dc94deb..d65de58 100644
 +      // seek, another file to play) or a stop, at most as long as a pause with full queues waits
 +      // (above), and then go round as before
        if (m_playSpeed == DVD_PLAYSPEED_PAUSE)
-+      {
+       {
+-        CThread::Sleep(10ms);
 +        AbortableWait(m_messenger.PrepareMessageWait(), 10ms);
          continue;
-+      }
+       }
  
-       // check for a still frame state
-       if (std::shared_ptr<CDVDInputStream::IMenus> pStream = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
--- 
-2.53.0
-

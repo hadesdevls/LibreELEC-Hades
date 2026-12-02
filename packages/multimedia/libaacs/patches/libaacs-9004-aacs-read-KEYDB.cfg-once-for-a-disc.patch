@@ -1,0 +1,135 @@
+From f56607cd26a6286048799bc28811ab486b331fde Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:07:49 +0000
+Subject: [PATCH] aacs: read KEYDB.cfg once for a disc
+
+aacs_get_mk(), aacs_get_vid() and aacs_get_pmsn() read the whole
+configuration again (keydbcfg_config_load(NULL, NULL): KEYDB.cfg of the
+user and of the system, the processing keys, the host certificates)
+each time they are called with their key not known. libbluray calls the
+first two when it opens a BD+ disc (_libbdplus_init()), and their keys
+are not known when KEYDB.cfg gives the volume unique key of the disc,
+which is how most key databases give it: a KEYDB.cfg of 200 000 discs
+(24 MB) takes 0.16 s to parse on a Ryzen 9 7950X3D, so the disc took
+0.32 s longer to open, more on a modest machine.
+
+aacs_open_device() keeps the configuration it read, where it read the
+default locations (no path given), for them, and aacs_close() releases
+it. What they use of it, the processing keys, the device keys and the
+host certificates, does not depend on the disc id it was read for (only
+the title entries do), so they get what they read before. A
+configuration read from a path given by the caller is not the one they
+read, and they still read the default one then, as before.
+
+Upstream has the same effect in cd1eedf7, which is not in a release
+and needs a chain of refactoring before it; done here as a change of
+its own to 0.12.0.
+---
+ src/libaacs/aacs.c | 44 +++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/src/libaacs/aacs.c b/src/libaacs/aacs.c
+index 5340400..0abf2f0 100644
+--- a/src/libaacs/aacs.c
++++ b/src/libaacs/aacs.c
+@@ -85,6 +85,9 @@ struct aacs {
+     /* AACS Online (BD-J) */
+     uint8_t   device_nonce[16];
+     uint8_t   device_binding_id[16];
++
++    /* configuration read for the disc (default locations only), kept for the keys asked later */
++    config_file *cf;
+ };
+ 
+ static const uint8_t empty_key[20] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+@@ -1407,7 +1410,17 @@ int aacs_open_device(AACS *aacs, const char *path, const char *configfile_path)
+         }
+     }
+ 
+-    keydbcfg_config_file_close(cf);
++    /* The configuration of the default locations is what aacs_get_mk(), aacs_get_vid() and
++     * aacs_get_pmsn() read when their key is not known: it is kept for them, instead of being
++     * read again, from all of its files, for each of them (a KEYDB.cfg of many discs takes a
++     * noticeable time to parse, and opening a BD+ disc asks for two of them). What they use of it
++     * (the processing keys, the device keys and the host certificates) does not depend on the
++     * disc id it was read for. One read from a path given by the caller is not what they read. */
++    if (!configfile_path && !aacs->cf) {
++        aacs->cf = cf;
++    } else {
++        keydbcfg_config_file_close(cf);
++    }
+ 
+     BD_DEBUG(DBG_AACS, "AACS initialized!\n");
+ 
+@@ -1421,6 +1434,9 @@ void aacs_close(AACS *aacs)
+ 
+     uk_free(&aacs->uk);
+ 
++    keydbcfg_config_file_close(aacs->cf);
++    aacs->cf = NULL;
++
+     X_FREE(aacs->path);
+ 
+     cc_free(&aacs->cc);
+@@ -1550,17 +1566,31 @@ const uint8_t *aacs2_get_bdj_root_cert_hash(AACS *aacs)
+     return NULL;
+ }
+ 
++/* the configuration of the default locations: the one kept, or one read now (release it with
++ * _config_release()) */
++static config_file *_config_default(AACS *aacs)
++{
++    return aacs->cf ? aacs->cf : keydbcfg_config_load(NULL, NULL);
++}
++
++static void _config_release(AACS *aacs, config_file *cf)
++{
++    if (cf != aacs->cf) {
++        keydbcfg_config_file_close(cf);
++    }
++}
++
+ const uint8_t *aacs_get_mk(AACS *aacs)
+ {
+     if (!memcmp(aacs->mk, empty_key, sizeof(aacs->mk))) {
+-        config_file *cf = keydbcfg_config_load(NULL, NULL);
++        config_file *cf = _config_default(aacs);
+         if (cf) {
+             uint8_t mk[16] = {0};
+             if (_calc_mk(aacs, mk, cf->pkl, cf->dkl) == AACS_SUCCESS) {
+                 memcpy(aacs->mk, mk, 16);
+             }
+ 
+-            keydbcfg_config_file_close(cf);
++            _config_release(aacs, cf);
+         }
+ 
+         if (!memcmp(aacs->mk, empty_key, sizeof(aacs->mk))) {
+@@ -1581,11 +1611,11 @@ const uint8_t *aacs_get_vid(AACS *aacs)
+             return aacs->vid;
+         }
+ 
+-        config_file *cf = keydbcfg_config_load(NULL, NULL);
++        config_file *cf = _config_default(aacs);
+         if (cf) {
+             _read_vid(aacs, cf->host_cert_list);
+ 
+-            keydbcfg_config_file_close(cf);
++            _config_release(aacs, cf);
+         }
+ 
+         if (!memcmp(aacs->vid, empty_key, sizeof(aacs->vid))) {
+@@ -1600,11 +1630,11 @@ const uint8_t *aacs_get_vid(AACS *aacs)
+ const uint8_t *aacs_get_pmsn(AACS *aacs)
+ {
+     if (!memcmp(aacs->pmsn, empty_key, sizeof(aacs->pmsn))) {
+-        config_file *cf = keydbcfg_config_load(NULL, NULL);
++        config_file *cf = _config_default(aacs);
+         if (cf) {
+             _read_pmsn(aacs, cf->host_cert_list);
+ 
+-            keydbcfg_config_file_close(cf);
++            _config_release(aacs, cf);
+         }
+ 
+         if (!memcmp(aacs->pmsn, empty_key, sizeof(aacs->pmsn))) {

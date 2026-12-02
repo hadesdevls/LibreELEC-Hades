@@ -65,6 +65,44 @@
  * general (a gamma of 2.2, an sRGB curve, a gain of 255/256: both; a range of 16 to 235 is linear on k * 0x55
  * and breaks k * 0x11). What the report says from them is a fit, not a proof: a curve that happened to be
  * linear on both sets would look like a widening.
+ *
+ * The function of each component (issue #20). Where the check finds the output not exact, and the CRC behaved
+ * as one (stable, the calibration held), it goes on to measure what the pipe does to each value of a component.
+ * 256 more pictures: picture v has the value v in all three components on the pixels of one random half H (the
+ * half of the calibration) and 0 on the others. For a pipe that works pixel by pixel, the same at every pixel,
+ * and an affine CRC,
+ *
+ *     crc(v) = K ^ S f(v)    (S: the sum of what each pixel of H adds to the CRC; K: the rest of the picture)
+ *
+ * for each value of the CRC, f being what the pipe makes of v in the components that change that value. A CRC
+ * cannot be inverted without knowing it, and it is not documented: S is unknown, so f is known only up to an
+ * invertible affine map of its bits (any such map, put in S, gives the same CRCs). What the 256 CRCs do tell,
+ * whatever S is:
+ * - which values of the input give the same output (the same CRC: a pipe that merges values, as a truncation
+ *   or a range does; a CRC that could not tell two outputs apart would look the same, and is not expected:
+ *   each bit of a pixel changes it);
+ * - the affine rank of the outputs (at most 8 for 8 bits; more says that more bits change at the point of the
+ *   CRC, as at the 12 bits of DCE's CRTC, or that the function is not the same at every pixel of H);
+ * - for each function of a list (the identity, truncations, roundings, gains, ranges, curves, widenings, each
+ *   a way that a stage of a display pipe can change a value), whether the 256 CRCs fit it: whether some S
+ *   and K, the same for all 256 values, give exactly them (oc_fn_fits(); a fit, not a proof: two functions
+ *   that differ by an affine map of their bits fit the same CRCs).
+ * Every CRC is in the table of the report (function.txt), so that any other function can be tried later.
+ *
+ * And by position: 16 values (oc_fn_class_value(): one in each sixteenth of the range, 0 and 255 among them, whose
+ * bits span all 8, so that no function of 8 bits carries more of them than the identity) on five classes of the
+ * pixels of H, the
+ * others 0: the pixels whose column and line are even and even, odd and even, even and odd, and the left and
+ * the top half of the picture. With the picture of 0 everywhere (z) and picture v, the CRC of the remaining
+ * class of each split is known without showing it (the CRC is affine: odd and odd = v ^ the other three ^ z,
+ * the right half = v ^ the left ^ z). Two classes do the same to the values if their CRCs are the same function
+ * of v up to an affine map (oc_fn_same()): a dither by position, or a stage that differs between parts of the
+ * picture, makes them differ. Where one class gives fewer independent CRCs than the other and is a map of it,
+ * it is not decided: a class that merges values, or a sum over its pixels that cannot tell two outputs apart
+ * (for a CRC of 16 bits, about 1 in 250), look alike. Each half of the picture holds every phase, and each phase
+ * both halves: where both splits show a difference, a function that changes with one of them shows as a mix in
+ * the other, and the report says that which one changes is not decided (oc_fn_value.mixed). 332 pictures in all,
+ * about a minute at 24 Hz.
  */
 #ifndef HADES_OUTPUT_CHECK_H
 #define HADES_OUTPUT_CHECK_H
@@ -94,12 +132,36 @@ enum oc_kind {
 	OC_STEP_A,	/* Zs ^ dAs(set, trial), dAs a random value of the set in each component */
 	OC_STEP_B,	/* Zs ^ dBs(set, trial) */
 	OC_STEP_C,	/* Zs ^ dAs(set, trial) ^ dBs(set, trial) */
+	/* the function of each component (the comment at the top): */
+	OC_FN_LEVEL,	/* (value, value, value) on the pixels of the half H, 0 elsewhere */
+	OC_FN_CLASS,	/* (value, value, value) on the pixels of H in class cls, 0 elsewhere */
 };
 
 /* The sets of OC_STEP_*: the values k * 0x11 (k 0 .. 15) and k * 0x55 (k 0 .. 3) of each component */
 #define OC_SETS 2
 #define OC_SET_0X11 0u
 #define OC_SET_0X55 1u
+
+/* The function of each component: the values of OC_FN_LEVEL, and the classes of pixels of OC_FN_CLASS, each shown
+ * with the values oc_fn_class_value(k) for k 1 .. 15 (k 0 is value 0: the picture of 0 everywhere, OC_FN_LEVEL 0) */
+#define OC_FN_VALUES 256u
+#define OC_FN_CLASS_VALUES 16u
+unsigned int oc_fn_class_value(unsigned int k);
+enum oc_fn_class {
+	OC_FN_EVEN_EVEN,	/* column even, line even */
+	OC_FN_ODD_EVEN,		/* column odd, line even */
+	OC_FN_EVEN_ODD,		/* column even, line odd */
+	OC_FN_LEFT,		/* the left half of the picture */
+	OC_FN_TOP,		/* the top half */
+	OC_FN_CLASSES		/* those shown */
+};
+/* the classes whose CRCs are known from the others (the comment at the top) */
+enum oc_fn_derived {
+	OC_FN_ODD_ODD = OC_FN_CLASSES,	/* column odd, line odd */
+	OC_FN_RIGHT,
+	OC_FN_BOTTOM,
+	OC_FN_ALL_CLASSES
+};
 
 struct oc_picture {
 	enum oc_kind kind;
@@ -108,7 +170,16 @@ struct oc_picture {
 	unsigned int bit;	/* OC_BIT: 0 (least significant) .. 7 */
 	unsigned int variant;	/* OC_BIT: 0, or 1 for a second set of pixels */
 	unsigned int set;	/* OC_STEP_*: OC_SET_0X11 or OC_SET_0X55 */
+	unsigned int value;	/* OC_FN_*: 0 .. 255 */
+	unsigned int cls;	/* OC_FN_CLASS: enum oc_fn_class */
+	uint32_t width, height;	/* OC_FN_CLASS: the size of the picture */
 };
+
+/* Whether pixel index (y * width + x) is in the half H of the calibration (OC_D, OC_FN_*) */
+bool oc_in_half(uint64_t seed, uint32_t index);
+/* Line y of an OC_FN_* picture as oc_pixel() makes it, with 0xff in the top byte (XRGB8888), from the line of H
+ * (half: one byte a pixel, 1 in H) without a hash a pixel */
+void oc_fn_row(const struct oc_picture *p, const uint8_t *half, uint32_t y, uint32_t *row);
 
 /* The colour of pixel index (y * width + x) of a picture: 0x00RRGGBB. */
 uint32_t oc_pixel(const struct oc_picture *picture, uint64_t seed, uint32_t index);
@@ -194,5 +265,78 @@ enum oc_point oc_crc_point_line(const char *line, enum oc_point before);
 
 /* The names of the components, for the report */
 const char *oc_channel_name(unsigned int channel);
+
+/* ---- the function of each component (the comment at the top) ---- */
+struct oc_fn_measure {
+	unsigned int values;					/* values in each CRC entry */
+	struct oc_crc level[OC_FN_VALUES];			/* OC_FN_LEVEL of each value */
+	struct oc_crc cls[OC_FN_CLASSES][OC_FN_CLASS_VALUES];	/* OC_FN_CLASS of oc_fn_class_value(k) (k 0: unused) */
+	struct oc_crc zero_end;					/* OC_FN_LEVEL 0 again, after the 256 values */
+};
+
+/* The functions that the CRCs are tried against: how many, the name of each, and what it makes of a value (at most
+ * 16 bits) */
+#define OC_FN_MAX_CANDIDATES 64u
+unsigned int oc_fn_candidates(void);
+const char *oc_fn_candidate_name(unsigned int i);
+uint32_t oc_fn_candidate(unsigned int i, unsigned int v);
+
+/* Two classes of pixels compared (oc_fn_same()) */
+enum oc_fn_compare {
+	OC_FN_NOT_MEASURED,
+	OC_FN_SAME,		/* the same function of the value, up to an affine map of its bits */
+	OC_FN_DIFFERENT,	/* not the same */
+	OC_FN_UNDECIDED,	/* one gives fewer independent CRCs than the other, and is a map of it (the CRC may not
+				   tell every output apart on one of them), or every CRC of both is independent of the
+				   others, so that no relation can be compared (a class that mixes many functions) */
+};
+/* The comparisons: each phase with even-even, the right half with the left, the bottom with the top */
+enum oc_fn_comparison {
+	OC_FN_CMP_ODD_EVEN,
+	OC_FN_CMP_EVEN_ODD,
+	OC_FN_CMP_ODD_ODD,
+	OC_FN_CMP_LEFT_RIGHT,
+	OC_FN_CMP_TOP_BOTTOM,
+	OC_FN_CMPS
+};
+
+struct oc_fn_value {
+	bool measured;				/* the 256 values, and 0 at the end like 0 at the start */
+	bool drift;				/* 0 at the end gave another CRC than 0 at the start: nothing is judged */
+	unsigned int distinct;			/* different CRCs among the 256 */
+	unsigned int rank;			/* affine rank of the 256 CRCs */
+	bool beyond;				/* above the bits given: not one function of the value at every pixel */
+	bool neighbours_only;			/* values that share a CRC are runs of neighbouring values */
+	uint8_t first[OC_FN_VALUES];		/* for each value, the smallest value with the same CRC */
+	uint64_t fits;				/* bit i: candidate i fits */
+	bool classes_measured;
+	enum oc_fn_compare compare[OC_FN_CMPS];
+	bool mixed;				/* the phases and the halves both show a difference */
+	unsigned int class_rank[OC_FN_ALL_CLASSES];	/* affine rank of the 16 CRCs of each class */
+};
+
+struct oc_fn_result {
+	unsigned int values;
+	unsigned int bits;		/* the bits of a component at the point of the CRC, as given */
+	struct oc_fn_value v[OC_MAX_VALUES];
+};
+
+/*
+ * bits: how many bits of a component the CRC sees (8 after a formatter, 12 in DCE's CRTC). A rank above it says that
+ * the outputs are not one function of the value (oc_fn_value.beyond), and a class whose 16 CRCs have a rank above it
+ * holds more than one function: it is compared with no other (OC_FN_UNDECIDED).
+ */
+void oc_fn_analyse(const struct oc_fn_measure *m, unsigned int bits, struct oc_fn_result *r);
+
+/* The CRC of class cls (enum oc_fn_class or oc_fn_derived) for oc_fn_class_value(k), value i of the entry, measured or known
+ * from the others; false where a picture it needs was not measured */
+bool oc_fn_class_crc(const struct oc_fn_measure *m, unsigned int cls, unsigned int k, unsigned int i, uint32_t *out);
+
+/* The rank over GF(2) of n words (also for the tests) */
+unsigned int oc_rank(const uint64_t *w, unsigned int n);
+/* Whether the n words a[] are an affine image of the n words g[] and the other way round (the fit of oc_fn_value) */
+bool oc_fn_fits(const uint32_t *g, const uint32_t *a, unsigned int n);
+/* Two families of n words compared as two classes are (enum oc_fn_compare) */
+enum oc_fn_compare oc_fn_same(const uint32_t *a, const uint32_t *b, unsigned int n);
 
 #endif

@@ -1,0 +1,50 @@
+From 923a9df5482ccf5b7416bda410caf10f779b368e Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Fri, 27 Nov 2026 23:02:36 -0500
+Subject: [PATCH] e2fsck: clear extents which reach the last possible logical
+ block
+
+In ext4, logical block numbers are 32-bit, and the kernel's
+ext4_valid_extent() rejects any extent where ee_block + ee_len wraps
+to 0 or beyond (i.e., where the last block is 0xffffffff or greater),
+just as ext4_max_size() limits the maximum file size to
+((1ULL << 32) - 1) << blkbits.
+
+Previously, at the root level (where end_block is 0) or along the
+right-hand edge of an extent tree, scan_extent_node() did not check
+leaf extents against this limit.  As a result, a leaf extent that
+ended at 0xffffffff or wrapped past 2^32 was left in place, causing
+check_blocks() to compute an out-of-range i_size and repeatedly offer
+to "fix" i_size on every subsequent e2fsck run without ever
+converging.
+
+Report PR_1_EXTENT_END_OUT_OF_BOUNDS for any non-zero-length leaf
+extent with last_lblk >= EXT_MAX_EXTENT_LBLK.  Checking this
+separately from end_block preserves end_block == 0 as the "no bound"
+sentinel, and requiring extent.e_len != 0 leaves zero-length extents
+at logical block 0 to be reported as PR_1_EXTENT_LENGTH_ZERO as
+before.
+
+(cherry picked from commit 923a9df5482ccf5b7416bda410caf10f779b368e
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/pass1.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/e2fsck/pass1.c b/e2fsck/pass1.c
+index 84f4205..2fc3bdd 100644
+--- a/e2fsck/pass1.c
++++ b/e2fsck/pass1.c
+@@ -3002,8 +3002,10 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 			problem = PR_1_EXTENT_BAD_START_BLK;
+ 		else if (extent.e_lblk < start_block)
+ 			problem = PR_1_OUT_OF_ORDER_EXTENTS;
+-		else if (end_block &&
+-			 (is_leaf ? last_lblk : extent.e_lblk) > end_block)
++		else if ((end_block &&
++			  (is_leaf ? last_lblk : extent.e_lblk) > end_block) ||
++			 (is_leaf && extent.e_len &&
++			  last_lblk >= EXT_MAX_EXTENT_LBLK))
+ 			problem = PR_1_EXTENT_END_OUT_OF_BOUNDS;
+ 		else if (is_leaf && extent.e_len == 0)
+ 			problem = PR_1_EXTENT_LENGTH_ZERO;

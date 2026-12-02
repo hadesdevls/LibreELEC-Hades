@@ -1,0 +1,97 @@
+From f9be490bab883734672f3b498852cda7ac99e281 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:01:55 +0000
+Subject: [PATCH] [depends] libdvdnav: a failed copy of the VM frees only what
+ the copy owns
+
+07-all-vm-a-failed-copy-frees-only-what-it-owns.patch: when
+vm_new_copy() failed after it had made the copy, it released the copy
+with vm_free_vm(), which also closes what the copy only shares with the
+VM it was made from. It now releases the copy with vm_free_copy(), as
+the searches and dvdnav_free_dup() release theirs.
+
+Found by matthane (CoreELEC Canary, fb0cb57d632f). libdvdnav's master
+branch (8147ccd) has the same code.
+---
+ cmake/modules/FindLibDvdNav.cmake             |  3 +-
+ ...-failed-copy-frees-only-what-it-owns.patch | 31 +++++++++++++++++++
+ tools/depends/target/libdvdnav/Makefile       |  4 ++-
+ 3 files changed, 36 insertions(+), 2 deletions(-)
+ create mode 100644 tools/depends/target/libdvdnav/07-all-vm-a-failed-copy-frees-only-what-it-owns.patch
+
+diff --git a/cmake/modules/FindLibDvdNav.cmake b/cmake/modules/FindLibDvdNav.cmake
+index c966605..dcd26bd 100644
+--- a/cmake/modules/FindLibDvdNav.cmake
++++ b/cmake/modules/FindLibDvdNav.cmake
+@@ -21,7 +21,8 @@ if(NOT TARGET LIBRARY::${CMAKE_FIND_PACKAGE_NAME})
+     set(patches "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/03-all-fix-cell_find-for-cell-boundary.patch"
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/04-all-fix-null-cell_playback.patch"
+                 "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/05-all-unsigned-subp-control-shift.patch"
+-                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/06-all-set_PTT-check-the-title-number.patch")
++                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/06-all-set_PTT-check-the-title-number.patch"
++                "${CORE_SOURCE_DIR}/tools/depends/target/${${CMAKE_FIND_PACKAGE_NAME}_MODULE_LC}/07-all-vm-a-failed-copy-frees-only-what-it-owns.patch")
+ 
+     if(WIN32 OR WINDOWS_STORE)
+       set(${${CMAKE_FIND_PACKAGE_NAME}_MODULE}_libType shared)
+diff --git a/tools/depends/target/libdvdnav/07-all-vm-a-failed-copy-frees-only-what-it-owns.patch b/tools/depends/target/libdvdnav/07-all-vm-a-failed-copy-frees-only-what-it-owns.patch
+new file mode 100644
+index 0000000..3284b93
+--- /dev/null
++++ b/tools/depends/target/libdvdnav/07-all-vm-a-failed-copy-frees-only-what-it-owns.patch
+@@ -0,0 +1,31 @@
++From a8c799c5b57d566a6bfcd440a7ff194d58f0942e Mon Sep 17 00:00:00 2001
++From: Hades <15710513+hadesdevls@users.noreply.github.com>
++Date: Wed, 2 Dec 2026 08:55:22 +0000
++Subject: [PATCH 1/2] vm: a failed VM copy frees only what the copy owns
++
++vm_new_copy() makes a copy of the VM that shares the dvd reader and the
++VMG IFO with the VM it copies, and reads its own VTS IFO. When it failed
++after making the copy, it released the copy with vm_free_vm(), which
++also closes what the copy only shares. It now releases it with
++vm_free_copy(), as the searches and dvdnav_free_dup() release theirs.
++
++Found by matthane (CoreELEC Canary, fb0cb57d632f).
++---
++ src/vm/vm.c | 3 ++-
++ 1 file changed, 2 insertions(+), 1 deletion(-)
++
++diff --git a/src/vm/vm.c b/src/vm/vm.c
++index 9276c91..49e3969 100644
++--- a/src/vm/vm.c
+++++ b/src/vm/vm.c
++@@ -525,8 +525,9 @@ vm_t *vm_new_copy(vm_t *source) {
++   return target;
++ 
++ fail:
+++  /* the copy shares the dvd reader and the VMG with the source: free only what it owns */
++   if (target != NULL)
++-    vm_free_vm(target);
+++    vm_free_copy(target);
++ 
++   return NULL;
++ }
+diff --git a/tools/depends/target/libdvdnav/Makefile b/tools/depends/target/libdvdnav/Makefile
+index 3b1a5f4..58c4b12 100644
+--- a/tools/depends/target/libdvdnav/Makefile
++++ b/tools/depends/target/libdvdnav/Makefile
+@@ -5,7 +5,8 @@ DEPS = ../../Makefile.include LIBDVDNAV-VERSION Makefile ../../download-files.in
+                                   03-all-fix-cell_find-for-cell-boundary.patch \
+                                   04-all-fix-null-cell_playback.patch \
+                                   05-all-unsigned-subp-control-shift.patch \
+-                                  06-all-set_PTT-check-the-title-number.patch
++                                  06-all-set_PTT-check-the-title-number.patch \
++                                  07-all-vm-a-failed-copy-frees-only-what-it-owns.patch
+ 
+ MESON_BUILD_TYPE=release
+ 
+@@ -44,6 +45,7 @@ all: .installed-$(PLATFORM)
+ 	cd $(PLATFORM); patch -p1 -i ../04-all-fix-null-cell_playback.patch
+ 	cd $(PLATFORM); patch -p1 -i ../05-all-unsigned-subp-control-shift.patch
+ 	cd $(PLATFORM); patch -p1 -i ../06-all-set_PTT-check-the-title-number.patch
++	cd $(PLATFORM); patch -p1 -i ../07-all-vm-a-failed-copy-frees-only-what-it-owns.patch
+ ifeq ($(TARGET_PLATFORM),windows)
+ 	cd $(PLATFORM); patch -p1 -i ../01-win-uwpcompat.patch
+ 	cd $(PLATFORM); patch -p1 -i ../02-win-remove-lib-version.patch
+-- 
+2.53.0
+

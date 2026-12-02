@@ -1,0 +1,69 @@
+From a3afdc588d0e1881bf4cdfc95750696eefa60737 Mon Sep 17 00:00:00 2001
+From: dan <Dan Kennedy>
+Date: Tue, 3 Nov 2026 11:56:43 +0000
+Subject: [PATCH] Fix ORDER BY handling for the case where the FROM clause of
+ the SELECT contains a single subquery that is sorted by the same expressions
+ as the outer SELECT, but using different collation sequences. Report
+ [bugs:/info/2026-11-03T02:22:46Z | 2026-11-03T02:22:46Z].
+
+[Hades: backport to 3.54.1 from branch-3.54. The release is the amalgamation, so the change is made where src/where.c is in sqlite3.c. Not carried: the tests of the source tree.]
+
+FossilOrigin-Name: 2d7171370a3bb46600f670890a144ba4a7220cce31055b48b94c2fefcbfc7db5
+Upstream: https://sqlite.org/src/info/2d7171370a3bb46600f670890a144ba4a7220cce31055b48b94c2fefcbfc7db5
+---
+ sqlite3.c | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/sqlite3.c b/sqlite3.c
+index ff55ba4..c5b656d 100644
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -174807,10 +174807,7 @@ static int whereLoopAddAll(WhereLoopBuilder *pBuilder){
+ **      optimization is bypassed.
+ **
+ ** (2)  The subquery ORDER BY terms must exactly match subquery result
+-**      columns, including any COLLATE annotations.  This routine relies
+-**      on iOrderByCol to do matching between order by terms and result
+-**      columns, and iOrderByCol will not be set if the result column
+-**      and ORDER BY collations differ.
++**      columns, and the collations used must match as well.
+ **
+ ** (3)  The subquery and outer ORDER BY can be in opposite directions as
+ **      long as  the subquery is materialized.  If the subquery is
+@@ -174818,6 +174815,7 @@ static int whereLoopAddAll(WhereLoopBuilder *pBuilder){
+ **      direction because there is no way to run a co-routine backwards.
+ */
+ static SQLITE_NOINLINE int wherePathMatchSubqueryOB(
++  Parse *pParse,          /* The parsing context */
+   WhereLoop *pLoop,       /* The nested loop term that is a subquery */
+   int iLoop,              /* Which level of the nested loop.  0==outermost */
+   int iCur,               /* Cursor used by the this loop */
+@@ -174837,14 +174835,16 @@ static SQLITE_NOINLINE int wherePathMatchSubqueryOB(
+   assert( pSubOB!=0 );
+   for(iOB=0; (MASKBIT(iOB) & *pOBSat)!=0; iOB++){}
+   for(jSub=0; jSub<pSubOB->nExpr && iOB<pOrderBy->nExpr; jSub++, iOB++){
+-    if( pSubOB->a[jSub].u.x.iOrderByCol==0 ) break;
++    struct ExprList_item *pItem = &pSubOB->a[jSub];
++    if( pItem->u.x.iOrderByCol==0 ) break;
+     pOBExpr = pOrderBy->a[iOB].pExpr;
+     if( pOBExpr->op!=TK_COLUMN && pOBExpr->op!=TK_AGG_COLUMN ) break;
+     if( pOBExpr->iTable!=iCur ) break;
+-    if( pOBExpr->iColumn!=pSubOB->a[jSub].u.x.iOrderByCol-1 ) break;
++    if( pOBExpr->iColumn!=pItem->u.x.iOrderByCol-1 ) break;
++    if( 0==sqlite3ExprCollSeqMatch(pParse, pOBExpr, pItem->pExpr) ) break;
+     if( (wctrlFlags & WHERE_GROUPBY)==0 ){
+       u8 sfOB = pOrderBy->a[iOB].fg.sortFlags;   /* sortFlags for iOB */
+-      u8 sfSub = pSubOB->a[jSub].fg.sortFlags;   /* sortFlags for jSub */
++      u8 sfSub = pItem->fg.sortFlags;            /* sortFlags for jSub */
+       if( (sfSub & KEYINFO_ORDER_BIGNULL) != (sfOB & KEYINFO_ORDER_BIGNULL) ){
+         break;
+       }
+@@ -175024,7 +175024,7 @@ static i8 wherePathSatisfiesOrderBy(
+       if( pLoop->wsFlags & WHERE_IPK ){
+         if( pLoop->u.btree.pOrderBy
+          && OptimizationEnabled(db, SQLITE_OrderBySubq)
+-         &&  wherePathMatchSubqueryOB(pLoop,iLoop,iCur,
++         &&  wherePathMatchSubqueryOB(pWInfo->pParse, pLoop,iLoop,iCur,
+                                      pOrderBy,pRevMask, &obSat, wctrlFlags)
+         ){
+           nColumn = 0;

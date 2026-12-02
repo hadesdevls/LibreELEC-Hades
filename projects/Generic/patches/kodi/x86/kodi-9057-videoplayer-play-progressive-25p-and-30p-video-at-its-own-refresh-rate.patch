@@ -1,4 +1,4 @@
-From 2731506e9b679d320a35210326cca6f8c3fc7246 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Tue, 29 Sep 2026 02:42:29 +0000
 Subject: [PATCH] VideoPlayer: play progressive 25p and 30p video at its own
@@ -53,7 +53,7 @@ keeps the refresh rate chosen here.
  create mode 100644 xbmc/utils/ProgressiveVideo.h
 
 diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
-index 149666e..1216cf6 100644
+index 149666eec5b3e12bd52b8ef390de245729d022a4..1216cf614785bdec0fb4f1b3168e7dc8be2fa8ea 100644
 --- a/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.cpp
 @@ -10,6 +10,7 @@
@@ -103,7 +103,7 @@ index 149666e..1216cf6 100644
      width     = stream->iWidth;
      aspect    = stream->fAspect;
 diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.h b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
-index 56d7c32..cfd92eb 100644
+index 56d7c32ed030b0018f75114f2c669483b8a41128..cfd92ebf2912e120185cfe0602f5fa3c1f1a5090 100644
 --- a/xbmc/cores/VideoPlayer/DVDStreamInfo.h
 +++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
 @@ -10,6 +10,8 @@
@@ -128,10 +128,10 @@ index 56d7c32..cfd92eb 100644
    int width; // width of the stream reported by the demuxer
    double aspect; // display aspect as reported by demuxer
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 77594c6..761fe69 100644
+index 98ee110df3c42b28a16daa905c3b7399f3af0997..d3ac9b965b0021c5a49a50f51bd9ad080834071e 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -1428,6 +1428,8 @@ void CVideoPlayer::CheckBetterStream(CCurrentStream& current, CDemuxStream* stre
+@@ -1438,6 +1438,8 @@ void CVideoPlayer::CheckBetterStream(CCurrentStream& current, CDemuxStream* stre
  
  void CVideoPlayer::Prepare()
  {
@@ -140,7 +140,7 @@ index 77594c6..761fe69 100644
  #ifdef HAVE_DVBRIDGE
    // a new video, before its input and streams open: the display is looked at again and, when it
    // changed, native Dolby Vision output disabled by a failure is tried with it (never during a
-@@ -4593,6 +4595,10 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4698,6 +4700,10 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
    if (hint.flags & AV_DISPOSITION_ATTACHED_PIC)
      return false;
  
@@ -151,7 +151,7 @@ index 77594c6..761fe69 100644
    bool nativeDV = false;
  #ifdef HAVE_DVBRIDGE
    if (m_CurrentVideo.id < 0 || m_dvNewFile)
-@@ -4618,10 +4624,12 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4723,14 +4729,16 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
                                                     (double)DVD_TIME_BASE * hint.fpsscale /
                                                     (hint.fpsrate * (hint.interlaced ? 2 : 1)));
  
@@ -159,7 +159,11 @@ index 77594c6..761fe69 100644
 +      RESOLUTION res = CResolutionUtils::ChooseBestResolution(
 +          static_cast<float>(framerate), hint.width, hint.height, !hint.stereo_mode.empty(),
 +          nativeDV, hint.progressive);
-       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
+       // CloseFile() blocks the app thread in StopThread(), don't wait for it past that
+       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false,
+                                                                          &GetStopEvent());
+       if (m_bStop)
+         return false;
        m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode,
 -                                              nativeDV);
 +                                              nativeDV, hint.progressive);
@@ -167,7 +171,7 @@ index 77594c6..761fe69 100644
  #ifdef HAVE_DVBRIDGE
      else if (adjustRefreshRate == ADJUST_REFRESHRATE_OFF)
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
-index c8f609f..e8aa535 100644
+index c8f609f4abe06111d51e7deefc11853b1eda1c5b..e8aa5356bc4d82647bf5288efeac8e0cda957dd3 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
 @@ -934,10 +934,14 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
@@ -187,7 +191,7 @@ index c8f609f..e8aa535 100644
      CLog::Log(LOGERROR, "{} - failed to configure renderer", __FUNCTION__);
      return OUTPUT_ABORT;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index 77bf091..a5f197c 100644
+index 8940698bb5230067802d0c3aa3dac6bad28b5371..aac1e94207271e4cb636557305a4bed700c6e1c1 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 @@ -23,6 +23,7 @@
@@ -243,7 +247,7 @@ index 77bf091..a5f197c 100644
      m_orientation = orientation;
      m_NumberBuffers  = buffers;
      m_renderState = STATE_CONFIGURING;
-@@ -428,6 +437,9 @@ void CRenderManager::UnInit()
+@@ -430,6 +439,9 @@ void CRenderManager::UnInit()
    m_renderState = STATE_UNCONFIGURED;
    m_picture.Reset();
    m_nativeDVRate = false;
@@ -253,7 +257,7 @@ index 77bf091..a5f197c 100644
    m_bRenderGUI = false;
  
    m_initEvent.Set();
-@@ -628,7 +640,8 @@ RESOLUTION CRenderManager::GetResolution()
+@@ -630,7 +642,8 @@ RESOLUTION CRenderManager::GetResolution()
    if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF)
    {
      res = CResolutionUtils::ChooseBestResolution(m_fps, m_picture.iWidth, m_picture.iHeight,
@@ -263,7 +267,7 @@ index 77bf091..a5f197c 100644
    }
  
    return res;
-@@ -851,8 +864,28 @@ void CRenderManager::UpdateResolution()
+@@ -853,8 +866,28 @@ void CRenderManager::UpdateResolution()
        if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOPLAYER_ADJUSTREFRESHRATE) != ADJUST_REFRESHRATE_OFF && m_fps > 0.0f)
        {
          RESOLUTION res = CResolutionUtils::ChooseBestResolution(
@@ -294,7 +298,7 @@ index 77bf091..a5f197c 100644
          UpdateLatencyTweak();
          if (m_pRenderer)
            m_pRenderer->Update();
-@@ -864,12 +897,13 @@ void CRenderManager::UpdateResolution()
+@@ -866,12 +899,13 @@ void CRenderManager::UpdateResolution()
  }
  
  void CRenderManager::TriggerUpdateResolution(float fps, int width, int height, std::string &stereomode,
@@ -309,7 +313,7 @@ index 77bf091..a5f197c 100644
      m_fps = fps;
      m_picture.iWidth = width;
      m_picture.iHeight = height;
-@@ -878,6 +912,23 @@ void CRenderManager::TriggerUpdateResolution(float fps, int width, int height, s
+@@ -880,6 +914,23 @@ void CRenderManager::TriggerUpdateResolution(float fps, int width, int height, s
    m_bTriggerUpdateResolution = true;
  }
  
@@ -334,7 +338,7 @@ index 77bf091..a5f197c 100644
  {
    bool isEnabled = !m_renderDebug;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
-index e3d2526..117a194 100644
+index e3d25261818dfadc0992468a640c8af612d95d8b..117a1945a38385d1205416a4d54d5bf240f888a6 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
 @@ -80,10 +80,14 @@ public:
@@ -386,7 +390,7 @@ index e3d2526..117a194 100644
    bool m_renderedDebugOverlay = false;
    bool m_renderDebug = false;
 diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
-index cf60d5f..5130ee4 100644
+index cf60d5f2438436fcee87463f280bd1b86ccef041..5130ee4d3f2fd43f52e61b5d2d3a4b54193aef24 100644
 --- a/xbmc/utils/CMakeLists.txt
 +++ b/xbmc/utils/CMakeLists.txt
 @@ -53,6 +53,7 @@ set(SOURCES ActorProtocol.cpp
@@ -407,7 +411,7 @@ index cf60d5f..5130ee4 100644
              RegExp.h
 diff --git a/xbmc/utils/ProgressiveVideo.cpp b/xbmc/utils/ProgressiveVideo.cpp
 new file mode 100644
-index 0000000..7007691
+index 0000000000000000000000000000000000000000..700769104e688d5a42b124e242127bbba8bf00f7
 --- /dev/null
 +++ b/xbmc/utils/ProgressiveVideo.cpp
 @@ -0,0 +1,627 @@
@@ -1040,7 +1044,7 @@ index 0000000..7007691
 +} // namespace PROGRESSIVE_VIDEO
 diff --git a/xbmc/utils/ProgressiveVideo.h b/xbmc/utils/ProgressiveVideo.h
 new file mode 100644
-index 0000000..2c4af6c
+index 0000000000000000000000000000000000000000..2c4af6cbc859c3ac3f39b1836386eab0583e7a30
 --- /dev/null
 +++ b/xbmc/utils/ProgressiveVideo.h
 @@ -0,0 +1,41 @@
@@ -1086,7 +1090,7 @@ index 0000000..2c4af6c
 +Result Check(AVCodecID codec, const uint8_t* extradata, size_t size);
 +} // namespace PROGRESSIVE_VIDEO
 diff --git a/xbmc/windowing/Resolution.cpp b/xbmc/windowing/Resolution.cpp
-index 8dfe35b..b155d2d 100644
+index 8dfe35ba847dee256d43c8f57f5d027e5ad340f8..b155d2d00f64fd009d9eac838c8eba222d8a1c27 100644
 --- a/xbmc/windowing/Resolution.cpp
 +++ b/xbmc/windowing/Resolution.cpp
 @@ -70,7 +70,7 @@ float RESOLUTION_INFO::DisplayRatio() const
@@ -1141,7 +1145,7 @@ index 8dfe35b..b155d2d 100644
        }
      }
 diff --git a/xbmc/windowing/Resolution.h b/xbmc/windowing/Resolution.h
-index 5c81aaa..06a4bd5 100644
+index 5c81aaabcc1bf2648fe001e35a91afcdcdd3039f..06a4bd54800b5b5de9f14aae3d57f5d5c8412888 100644
 --- a/xbmc/windowing/Resolution.h
 +++ b/xbmc/windowing/Resolution.h
 @@ -121,8 +121,11 @@ public:
@@ -1167,6 +1171,3 @@ index 5c81aaa..06a4bd5 100644
    static bool FindResolutionFromOverride(float fps, int width, bool is3D, RESOLUTION &resolution, float& weight, bool fallback);
    static float RefreshWeight(float refresh, float fps);
  };
--- 
-2.53.0
-

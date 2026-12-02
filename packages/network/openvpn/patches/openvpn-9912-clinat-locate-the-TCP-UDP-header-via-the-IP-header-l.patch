@@ -1,0 +1,81 @@
+From c4e41eac49906fef85b17ad832a77babfebb4f2d Mon Sep 17 00:00:00 2001
+From: Razvan Cojocaru <razvanc@mailbox.org>
+Date: Sun, 29 Nov 2026 18:16:19 +0100
+Subject: [PATCH] clinat: locate the TCP/UDP header via the IP header length
+
+client_nat_transform() adjusted the TCP/UDP checksum at a fixed offset
+of 20 bytes. With IP options this rewrote the UDP destination port or
+the TCP data offset and flags instead, and for non-first fragments it
+modified payload bytes. Use the header length from the IP header and
+skip the transport checksum for non-first fragments, as mss_fixup_ipv4()
+does.
+
+Change-Id: Ibd316e5c3e6a0fb600ec4817aa079554464fd942
+Signed-off-by: Razvan Cojocaru <razvanc@mailbox.org>
+Acked-by: Antonio Quartulli <antonio@mandelbit.com>
+Gerrit URL: https://gerrit.openvpn.net/c/openvpn/+/2208
+Message-Id: <20261129171625.15648-1-gert@greenie.muc.de>
+URL: https://www.mail-archive.com/openvpn-devel@lists.sourceforge.net/msg42161.html
+Signed-off-by: Gert Doering <gert@greenie.muc.de>
+(cherry picked from commit d3eadb7af670e3f200bae3ba9c3befc35b643b2e)
+---
+ src/openvpn/clinat.c | 27 ++++++++++++++++++++-------
+ 1 file changed, 20 insertions(+), 7 deletions(-)
+
+diff --git a/src/openvpn/clinat.c b/src/openvpn/clinat.c
+index fe8dc86..bd9dad9 100644
+--- a/src/openvpn/clinat.c
++++ b/src/openvpn/clinat.c
+@@ -247,32 +247,45 @@ client_nat_transform(const struct client_nat_option_list *list, struct buffer *i
+ 
+         ADJUST_CHECKSUM(accumulate, h->ip.check);
+ 
++        /* The TCP/UDP header follows any IP options, and only the first
++         * fragment carries it. */
++        const int hlen = OPENVPN_IPH_GET_LEN(h->ip.version_len);
++        struct buffer l4 = *ipbuf;
++        if ((ntohs(h->ip.frag_off) & OPENVPN_IP_OFFMASK) || hlen < (int)sizeof(struct openvpn_iphdr)
++            || !buf_advance(&l4, hlen))
++        {
++            return;
++        }
++
+         if (h->ip.protocol == OPENVPN_IPPROTO_TCP)
+         {
+-            if (BLEN(ipbuf) >= sizeof(struct openvpn_iphdr) + sizeof(struct openvpn_tcphdr))
++            if (BLEN(&l4) >= sizeof(struct openvpn_tcphdr))
+             {
+-                ADJUST_CHECKSUM(accumulate, h->u.tcp.check);
++                struct openvpn_tcphdr *tcp = (struct openvpn_tcphdr *)BPTR(&l4);
++                ADJUST_CHECKSUM(accumulate, tcp->check);
+             }
+         }
+         else if (h->ip.protocol == OPENVPN_IPPROTO_UDP)
+         {
+-            if (BLEN(ipbuf) >= sizeof(struct openvpn_iphdr) + sizeof(struct openvpn_udphdr))
++            if (BLEN(&l4) >= sizeof(struct openvpn_udphdr))
+             {
++                struct openvpn_udphdr *udp = (struct openvpn_udphdr *)BPTR(&l4);
++
+                 /* RFC 768: a UDP checksum of 0 means "no checksum computed".
+                  * Do not run the incremental adjustment over a non-checksum,
+                  * or we will write a bogus non-zero value into the field.
+                  */
+-                if (h->u.udp.check)
++                if (udp->check)
+                 {
+-                    ADJUST_CHECKSUM(accumulate, h->u.udp.check);
++                    ADJUST_CHECKSUM(accumulate, udp->check);
+ 
+-                    if (!h->u.udp.check)
++                    if (!udp->check)
+                     {
+                         /* RFC 768: a computed checksum of 0 must be transmitted
+                          * as 0xFFFF (one-complement), because 0 is reserved for
+                          * "no checksum computed"
+                          */
+-                        h->u.udp.check = 0xFFFF;
++                        udp->check = 0xFFFF;
+                     }
+                 }
+             }

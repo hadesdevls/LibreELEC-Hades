@@ -1,0 +1,247 @@
+From 724427b8888bfd9928bc9b0e22ea20a72c20b275 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:43:04 +0000
+Subject: [PATCH] [VideoPlayer] 3D Blu-ray subtitles keep their depth across a
+ clip change
+
+The depth a 3D Blu-ray gives its subtitles comes from the plane offsets
+of each GOP of the dependent view, kept under the demuxer's times. A
+picture shown asked for its offset at its time plus m_offset_pts, the
+offset the player takes off the demuxer's times. The player reads
+seconds ahead of what is shown, and where the times jump (the next clip
+of a playlist, whose clock starts again; a cut transport stream) it
+changes m_offset_pts when it reads the jump. Every picture of the clip
+before that was still to be shown then asked for a time the demuxer
+never gave, found no offsets, and its subtitles went flat, at the
+screen, until the pictures of the new clip came up: as long as the
+player reads ahead, at every change of clip, and after a seek back
+across one.
+
+The player now keeps which offset each part of its time was read with
+(PtsOffsetHistory.h): a change when CheckContinuity() makes one, and
+anew wherever m_offset_pts is set anew and at every flush. A picture
+asks with the offset it was read with.
+
+Measured in a model of the player around the real offset store, with
+two clips of their own clocks: before, 24, 72 and 192 pictures flat
+reading 1, 3 and 8 s ahead, 144 after a seek back; now none. A single
+clip, the common case, asks exactly as before.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt     |  1 +
+ xbmc/cores/VideoPlayer/PtsOffsetHistory.h | 83 +++++++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp    | 25 ++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h      |  6 ++
+ 4 files changed, 114 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/VideoPlayer/PtsOffsetHistory.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index df5f4e9..92d0327 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -42,6 +42,7 @@ set(HEADERS AudioSinkAE.h
+             DVDStreamInfo.h
+             DeclaredFrameRate.h
+             DecoderDrain.h
++            PtsOffsetHistory.h
+             TimelineMap.h
+             DrainProgress.h
+             Edl.h
+diff --git a/xbmc/cores/VideoPlayer/PtsOffsetHistory.h b/xbmc/cores/VideoPlayer/PtsOffsetHistory.h
+new file mode 100644
+index 0000000..72b9ef8
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/PtsOffsetHistory.h
+@@ -0,0 +1,83 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <deque>
++#include <limits>
++
++namespace KODI::VIDEOPLAYER::PTS_OFFSET
++{
++
++/*!
++ * \brief Hades: the offset that the player took off the times of the demuxer (m_offset_pts) for each
++ *        part of the player's time, so that something drawn now asks for the times of a picture with
++ *        the offset that its packets were read with
++ *
++ * The player reads a few seconds ahead of what is shown. Where the times of the source jump (the
++ * clips of a Blu-ray playlist, which each have their own clock; a transport stream that was cut), it
++ * changes the offset when it reads the jump (CVideoPlayer::CheckContinuity()): what is shown until
++ * the pictures read after the jump come up was read with the offset before. A question about such a
++ * picture with the offset of now asks for a time the demuxer never gave: the plane offsets of a 3D
++ * Blu-ray (COffsetMetadataStore) then had none for it, and its subtitles went flat, at the screen,
++ * for the seconds between the reading of the jump and its showing.
++ */
++class CHistory
++{
++public:
++  //! Every picture from now on was read with this offset (a new file, a seek: what was read before
++  //! is not shown)
++  void Reset(double offset)
++  {
++    m_changes.clear();
++    m_changes.push_back({-std::numeric_limits<double>::infinity(), offset});
++  }
++
++  //! The pictures from the player's time from on were read with this offset (the first packet read
++  //! after a jump, in the player's time)
++  void Changed(double from, double offset)
++  {
++    // (a jump read again after a seek back replaces what came after it)
++    while (m_changes.size() > 1 && m_changes.back().from >= from)
++      m_changes.pop_back();
++    if (m_changes.empty())
++      m_changes.push_back({-std::numeric_limits<double>::infinity(), offset});
++    else
++      m_changes.push_back({from, offset});
++    // (what is shown lags what is read by seconds: a few parts are enough)
++    while (m_changes.size() > MAX_CHANGES)
++    {
++      m_changes.pop_front();
++      m_changes.front().from = -std::numeric_limits<double>::infinity();
++    }
++  }
++
++  //! The offset that a picture of this time, in the player's time, was read with
++  double At(double pts) const
++  {
++    for (auto it = m_changes.rbegin(); it != m_changes.rend(); ++it)
++    {
++      if (pts >= it->from)
++        return it->offset;
++    }
++    return m_changes.empty() ? 0.0 : m_changes.front().offset;
++  }
++
++  static constexpr std::size_t MAX_CHANGES{16};
++
++private:
++  struct Change
++  {
++    double from;
++    double offset;
++  };
++  std::deque<Change> m_changes{{-std::numeric_limits<double>::infinity(), 0.0}};
++};
++
++} // namespace KODI::VIDEOPLAYER::PTS_OFFSET
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index bb9865f..d599d6d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -875,6 +875,7 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
+   m_bAbortRequest = false;
+   m_offset_pts = 0.0;
+   m_timeline.Reset(); // (Hades)
++  OffsetReadAnew(); // (Hades)
+   m_playSpeed = DVD_PLAYSPEED_NORMAL;
+   m_streamPlayerSpeed = DVD_PLAYSPEED_NORMAL;
+   m_caching = CACHESTATE_DONE;
+@@ -1365,6 +1366,7 @@ bool CVideoPlayer::OpenDemuxStream()
+ 
+   m_offset_pts = 0;
+   m_timeline.Reset(); // (Hades)
++  OffsetReadAnew(); // (Hades)
+ 
+   if (m_updateStreamDetails)
+   {
+@@ -2015,6 +2017,7 @@ void CVideoPlayer::Prepare()
+   m_SpeedState.Reset(DVD_NOPTS_VALUE);
+   m_offset_pts = 0;
+   m_timeline.Reset(); // (Hades)
++  OffsetReadAnew(); // (Hades)
+   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
+   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
+ 
+@@ -3761,6 +3764,7 @@ double CVideoPlayer::SeekIntoPart(double targetPlayer,
+           targetPlayer / DVD_TIME_BASE, landed);
+   }
+   m_offset_pts = partOffset;
++  OffsetReadAnew(); // (Hades)
+   CLog::Log(
+       LOGDEBUG,
+       "VideoPlayer: seek in a file of {} parts: {:.3f} s of the player is {:.3f} s of the demuxer",
+@@ -3833,6 +3837,12 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
+       m_offset_pts += correction;
+       UpdateCorrection(pPacket, correction);
+       lastdts = pPacket->dts;
++      // Hades: the pictures from this one on were read with the new offset; those before it, shown
++      // later, with the one before (GetSubtitlePlaneOffset())
++      {
++        std::unique_lock lock(m_offsetMetadataSection);
++        m_offsetRead.Changed(pPacket->dts, m_offset_pts);
++      }
+       CLog::Log(LOGDEBUG, "CVideoPlayer::CheckContinuity - update correction: {:f}", correction);
+       if (current.avsync == CCurrentStream::AV_SYNC_CHECK)
+         current.avsync = CCurrentStream::AV_SYNC_CONT;
+@@ -4648,6 +4658,7 @@ void CVideoPlayer::HandleMessages()
+         {
+           start -= partOffset;
+           m_offset_pts = partOffset;
++          OffsetReadAnew(); // (Hades)
+         }
+ 
+         m_State.dts = start;
+@@ -6810,7 +6821,17 @@ std::optional<int> CVideoPlayer::GetSubtitlePlaneOffset(double pts)
+ 
+   // The store is keyed by the demuxer's timestamps and this is a presentation time, which
+   // ReadPacket() has already had m_offset_pts taken off (see UpdateCorrection).
+-  return m_offsetMetadata->GetOffset(pts + m_offset_pts, static_cast<unsigned int>(sequence));
++  // Hades: ... the offset that this picture was read with: the player reads seconds ahead, and
++  // across a jump of the times (the next clip of the playlist) m_offset_pts is already the one of
++  // the pictures read after it (KODI::VIDEOPLAYER::PTS_OFFSET)
++  return m_offsetMetadata->GetOffset(pts + m_offsetRead.At(pts),
++                                     static_cast<unsigned int>(sequence));
++}
++
++void CVideoPlayer::OffsetReadAnew()
++{
++  std::unique_lock lock(m_offsetMetadataSection);
++  m_offsetRead.Reset(m_offset_pts);
+ }
+ 
+ bool CVideoPlayer::SubtitleDepthFromDisc()
+@@ -7057,6 +7078,8 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+   // Hades: the reading goes on from elsewhere: the subtitle packets kept for a switch of stream
+   // begin again at what is read next
+   m_subtitleTracks.Reset();
++  // Hades: ... and nothing read before is shown: what is, is read with the offset of now
++  OffsetReadAnew();
+ 
+   // Hades: what was read and will not be shown: the BD-J application gets what was held for
+   // it now (a seek, a jump), as without presentation timing
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index c340a68..5c78d88 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -15,6 +15,7 @@
+ #include "FileItem.h"
+ #include "FilmMemoryItem.h"
+ #include "IVideoPlayer.h"
++#include "PtsOffsetHistory.h"
+ #include "SeekLeftOut.h"
+ #include "SeekPending.h"
+ #include "SourceRate.h"
+@@ -991,4 +992,9 @@ protected:
+   std::optional<std::chrono::milliseconds> EditionSavedPosition(const std::string& state,
+                                                                 std::chrono::milliseconds saved);
+   mutable CCriticalSection m_offsetMetadataSection;
++  //! Hades: the offset each picture shown was read with (under m_offsetMetadataSection):
++  //! GetSubtitlePlaneOffset(), KODI::VIDEOPLAYER::PTS_OFFSET
++  KODI::VIDEOPLAYER::PTS_OFFSET::CHistory m_offsetRead;
++  //! Hades: m_offset_pts set anew: every picture from now on is read with it
++  void OffsetReadAnew();
+ };
+-- 
+2.53.0
+

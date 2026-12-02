@@ -5,7 +5,7 @@
 PKG_NAME="openvpn"
 PKG_VERSION="2.7.9"
 PKG_SHA256="c42a6ed892ddfe2d6e3317a5040f19bec5827564affb2fe3f2b3904a94daacb1"
-PKG_LICENSE="GPL-2.0-only"
+PKG_LICENSE="GPL-2.0-only WITH openvpn-openssl-exception"
 PKG_SITE="https://openvpn.net"
 PKG_URL="https://swupdate.openvpn.org/community/releases/${PKG_NAME}-${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="toolchain libcap-ng lz4 lzo openssl"

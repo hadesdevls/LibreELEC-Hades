@@ -1,0 +1,100 @@
+From bf3f685dea6bd524346bb4bd63672d9ac7026d86 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:52:40 +0000
+Subject: [PATCH] [addons] The running binary add-ons are read and changed
+ under their locks
+
+CBinaryAddonManager::GetAddonBase() finds or adds a running add-on under
+its lock, but ReleaseAddonBase() found and removed it without one. Image
+and audio decoders, inputstreams and PVR clients make and destroy instances
+on several threads: the list could change under a reader, and an instance
+made while the last other one went could keep an add-on that was no longer
+listed, so that the next instance loaded the add-on a second time.
+ReleaseAddonBase() now takes the same lock for the whole release.
+
+CBinaryAddonBase also copied the set of its instances without its lock to
+tell them of an install, update or uninstall of the add-on. The copy is
+made under the lock; the instances are still told without it, as a PVR
+client stops its instance then.
+
+The idea for the manager comes from matthane's series in CoreELEC's Kodi
+tree (494975e5da8b).
+---
+ xbmc/addons/binary-addons/BinaryAddonBase.cpp | 25 ++++++++++++++++---
+ .../binary-addons/BinaryAddonManager.cpp      |  4 +++
+ 2 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/addons/binary-addons/BinaryAddonBase.cpp b/xbmc/addons/binary-addons/BinaryAddonBase.cpp
+index b6d5d56..afbd6cf 100644
+--- a/xbmc/addons/binary-addons/BinaryAddonBase.cpp
++++ b/xbmc/addons/binary-addons/BinaryAddonBase.cpp
+@@ -77,30 +77,47 @@ std::shared_ptr<CAddonDll> CBinaryAddonBase::GetActiveAddon()
+   return m_activeAddon;
+ }
+ 
++namespace
++{
++// The instances to tell of an install or uninstall, copied under the lock: instances of the add-on are
++// made and destroyed on other threads meanwhile. They are told without the lock, as a PVR client
++// stops its instance then.
++std::unordered_set<IAddonInstanceHandler*> CopyHandlers(
++    CCriticalSection& section, const std::unordered_set<IAddonInstanceHandler*>& handlers)
++{
++  std::unique_lock lock(section);
++  return handlers;
++}
++} // namespace
++
+ void CBinaryAddonBase::OnPreInstall() const
+ {
+-  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers = m_activeAddonHandlers;
++  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers =
++      CopyHandlers(m_critSection, m_activeAddonHandlers);
+   for (const auto& instance : activeAddonHandlers)
+     instance->OnPreInstall();
+ }
+ 
+ void CBinaryAddonBase::OnPostInstall(bool update, bool modal) const
+ {
+-  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers = m_activeAddonHandlers;
++  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers =
++      CopyHandlers(m_critSection, m_activeAddonHandlers);
+   for (const auto& instance : activeAddonHandlers)
+     instance->OnPostInstall(update, modal);
+ }
+ 
+ void CBinaryAddonBase::OnPreUnInstall() const
+ {
+-  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers = m_activeAddonHandlers;
++  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers =
++      CopyHandlers(m_critSection, m_activeAddonHandlers);
+   for (const auto& instance : activeAddonHandlers)
+     instance->OnPreUnInstall();
+ }
+ 
+ void CBinaryAddonBase::OnPostUnInstall() const
+ {
+-  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers = m_activeAddonHandlers;
++  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers =
++      CopyHandlers(m_critSection, m_activeAddonHandlers);
+   for (const auto& instance : activeAddonHandlers)
+     instance->OnPostUnInstall();
+ }
+diff --git a/xbmc/addons/binary-addons/BinaryAddonManager.cpp b/xbmc/addons/binary-addons/BinaryAddonManager.cpp
+index be2124b..f381c9c 100644
+--- a/xbmc/addons/binary-addons/BinaryAddonManager.cpp
++++ b/xbmc/addons/binary-addons/BinaryAddonManager.cpp
+@@ -53,6 +53,10 @@ std::shared_ptr<CBinaryAddonBase> CBinaryAddonManager::GetAddonBase(
+ void CBinaryAddonManager::ReleaseAddonBase(const std::shared_ptr<CBinaryAddonBase>& addonBase,
+                                            IAddonInstanceHandler* handler)
+ {
++  // under the lock of GetAddonBase(): an instance made meanwhile either keeps this add-on listed or,
++  // once it is gone, makes a new one; never one that is no longer listed, which would load it twice
++  std::unique_lock lock(m_critSection);
++
+   const auto& addon = m_runningAddons.find(addonBase->ID());
+   if (addon == m_runningAddons.end())
+     return;
+-- 
+2.53.0
+

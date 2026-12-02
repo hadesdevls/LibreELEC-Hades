@@ -1,0 +1,48 @@
+From 83dd89eae5ba5f56783ceabb3d67c5132f4ed136 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:27:19 +0000
+Subject: [PATCH] [VideoPlayer] Blu-ray: the disc's subtitle switch leaves an
+ external subtitle alone
+
+libbluray tells at every playlist start, and whenever the disc's menu or
+application sets it, whether the disc's own subtitles show
+(BD_EVENT_PG_TEXTST, the display flag of PSR 2, off by default). Kodi
+applied it to whatever subtitle was current: an external subtitle file
+the user had turned on, or one an add-on gave, was hidden at the next
+playlist of the disc.
+
+The flag is the disc's, for its streams: with an external subtitle
+current it is logged and not applied. A subtitle of the disc follows it
+as before.
+
+Found by matthane (CoreELEC Canary, 4dd52e69fb69).
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index bfbd036..404d9ed 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -7043,6 +7043,18 @@ int CVideoPlayer::OnDiscNavResult(void* pData, int iMessage)
+     case BD_EVENT_PG_TEXTST:
+     {
+       bool enable = (*static_cast<int*>(pData) != 0);
++      // Hades: the disc says whether its own subtitles show (at every playlist start, and when its
++      // menu or application sets it). An external subtitle (a file, or one an add-on gave) is not
++      // the disc's: it stays as the user set it
++      const int source = STREAM_SOURCE_MASK(m_CurrentSubtitle.source);
++      if (source == STREAM_SOURCE_DEMUX_SUB || source == STREAM_SOURCE_TEXT)
++      {
++        CLog::Log(LOGINFO,
++                  "CVideoPlayer::OnDiscNavResult - the disc turns its subtitles {}: not applied to "
++                  "the external subtitle shown",
++                  enable ? "on" : "off");
++        break;
++      }
+       m_VideoPlayerVideo->EnableSubtitle(enable);
+     }
+     break;
+-- 
+2.53.0
+

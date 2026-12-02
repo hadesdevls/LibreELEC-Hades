@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:17:22 +0000
+Subject: [PATCH] avcodec/cavsdec: mark I pictures as key frames
+
+The decoder set the picture type of each picture but marked none as a key
+frame. A player that starts at a key frame, as Kodi does after it opens or
+seeks a stream, dropped every picture until its fallback took an I picture,
+once about six seconds of frames had gone by.
+---
+ libavcodec/cavsdec.c            |  6 ++++
+ tests/fate/video.mak            |  6 ++++
+ tests/ref/fate/cavs-frame-flags | 60 +++++++++++++++++++++++++++++++++
+ 3 files changed, 72 insertions(+)
+ create mode 100644 tests/ref/fate/cavs-frame-flags
+
+diff --git a/libavcodec/cavsdec.c b/libavcodec/cavsdec.c
+index dec09f6..bb2f365 100644
+--- a/libavcodec/cavsdec.c
++++ b/libavcodec/cavsdec.c
+@@ -1077,6 +1077,12 @@ static int decode_pic(AVSContext *h)
+     if (ret < 0)
+         return ret;
+ 
++    /* (Hades) An I picture is a key frame: decoding can start there. */
++    if (h->cur.f->pict_type == AV_PICTURE_TYPE_I)
++        h->cur.f->flags |= AV_FRAME_FLAG_KEY;
++    else
++        h->cur.f->flags &= ~AV_FRAME_FLAG_KEY;
++
+     if (!h->edge_emu_buffer) {
+         int alloc_size = FFALIGN(FFABS(h->cur.f->linesize[0]) + 32, 32);
+         h->edge_emu_buffer = av_mallocz(alloc_size * 2 * 24);
+diff --git a/tests/fate/video.mak b/tests/fate/video.mak
+index 6942da0..b41ccfe 100644
+--- a/tests/fate/video.mak
++++ b/tests/fate/video.mak
+@@ -73,6 +73,12 @@ fate-bmv-video: CMD = framecrc -i $(TARGET_SAMPLES)/bmv/SURFING-partial.BMV -pix
+ FATE_VIDEO-$(call FRAMECRC, MPEGPS, CAVS) += fate-cavs
+ fate-cavs: CMD = framecrc -i $(TARGET_SAMPLES)/cavs/cavs.mpg -an
+ 
++# (Hades) the I pictures of Chinese AVS are key frames
++FATE_CAVS_FFPROBE-$(call DEMDEC, MPEGPS, CAVS) += fate-cavs-frame-flags
++fate-cavs-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 \
++    -show_entries frame=key_frame,pict_type -of csv $(TARGET_SAMPLES)/cavs/cavs.mpg
++FATE_SAMPLES_FFPROBE += $(FATE_CAVS_FFPROBE-yes)
++
+ FATE_VIDEO-$(call FRAMECRC, CDG, CDGRAPHICS, SCALE_FILTER) += fate-cdgraphics
+ fate-cdgraphics: CMD = framecrc -i $(TARGET_SAMPLES)/cdgraphics/BrotherJohn.cdg -pix_fmt rgba -t 1 -vf scale
+ 
+diff --git a/tests/ref/fate/cavs-frame-flags b/tests/ref/fate/cavs-frame-flags
+new file mode 100644
+index 0000000..53f6edd
+--- /dev/null
++++ b/tests/ref/fate/cavs-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,1,I
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,0,B
++frame,0,P
++frame,0,B
++frame,1,I
+-- 
+2.53.0
+

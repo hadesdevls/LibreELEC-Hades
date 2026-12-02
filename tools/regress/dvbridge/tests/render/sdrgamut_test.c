@@ -433,6 +433,54 @@ int main(int argc, char** argv)
     Check(outP3in2020 > 1000, "a source of BT.2020 colours: its BT.2020 picture has colours outside DCI-P3, which "
                               "the DCI-P3 picture maps into it");
 
+#ifdef DVBRIDGE_RENDER_PLAIN_SDR_CONTAINER
+  // --- (1.3, point 37) the chart taken as an SDR picture of BT.2020 (BT.2020 NCL, BT.1886), drawn as it is (as for an
+  // upscaler, nothing mapped) in BT.709, as before, and in BT.2020, the container the display is told with SDR of
+  // BT.2020: the colours inside BT.709 the same in both, colours outside BT.709 only in BT.2020; another container
+  // refused
+  {
+    struct dvbridge_plain sdr = {.full_range = false, .sdr = DVBRIDGE_PLAIN_SDR_BT2020,
+                                 .sdr_primaries = DVBRIDGE_PLAIN_PRIM_BT2020};
+    struct dvbridge_hdr10_mapping off;
+    memset(&off, 0, sizeof off);
+    float* s709 = malloc((size_t)N * 16);
+    float* s2020 = malloc((size_t)N * 16);
+    sdr.sdr_container = DVBRIDGE_PLAIN_PRIM_BT709;
+    const int d709 = s709 && Draw(&g, &b.frame, &sdr, &off, s709);
+    sdr.sdr_container = DVBRIDGE_PLAIN_PRIM_BT2020;
+    const int d2020 = s2020 && Draw(&g, &b.frame, &sdr, &off, s2020);
+    Check(d709 && d2020 && Holds(s709, "SDR in BT.709") && Holds(s2020, "SDR in BT.2020"),
+          "an SDR picture of BT.2020 drawn as it is in BT.709 and in BT.2020");
+    if (d709 && d2020)
+    {
+      // (the picture in BT.709, the container of before, as a hash of its floats: the same as the bridge before 1.3
+      // draws, compared outside with the mutant that is that rule)
+      uint64_t h = UINT64_C(14695981039346656037);
+      for (size_t i = 0; i < (size_t)N * 16; ++i)
+      {
+        h ^= ((const uint8_t*)s709)[i];
+        h *= UINT64_C(1099511628211);
+      }
+      printf("SDR of BT.2020 drawn as it is in BT.709: hash %016llx\n", (unsigned long long)h);
+      double a999, aWorst;
+      const long na = InsideApart(s709, s2020, b2020To709, 0.2, 0.7, &a999, &aWorst);
+      printf("SDR of BT.2020 drawn as it is: inside BT.709 (saturation below 0.20, signal 0.05 to 0.7) %ld pixels; "
+             "the BT.2020 one from the BT.709 one %.6f at 99.9 %% (at most %.6f); outside BT.709: of the BT.709 one "
+             "%ld, of the BT.2020 one %ld\n",
+             na, a999, aWorst, Outside(s709, b709To709), Outside(s2020, b2020To709));
+      Check(na > 100000 && a999 <= 1.0 / 1023.0,
+            "SDR of BT.2020 drawn as it is: the colours inside BT.709 the same in both containers (99.9 % within one "
+            "code of 1023)");
+      Check(Outside(s709, b709To709) == 0 && Outside(s2020, b2020To709) > 1000,
+            "SDR of BT.2020 drawn as it is: in BT.2020 it keeps colours that BT.709 cannot hold (in BT.709 it has "
+            "none)");
+    }
+    sdr.sdr_container = 99;
+    Check(!Draw(&g, &b.frame, &sdr, &off, s709), "an SDR picture asked for in a container that is none is refused");
+    free(s709);
+    free(s2020);
+  }
+#endif
   dvbridge_gl_frame_release(&b);
   printf("%s: %d failed\n", g_failures ? "FAILED" : "PASSED", g_failures);
   return g_failures ? 1 : 0;

@@ -24,19 +24,22 @@ to iocb->ki_pos (or to what they were, if that is more), the way the
 error path takes them back to where they were. The same order and
 locks: the shrink clamps the initialized size to the data size, so it
 runs only once the initialized size is right, and a failure marks the
-volume as having errors.
+volume as having errors. The lock is that of the base inode
+(ntfs_base_inode()), as in the error path since 7.4-rc1: the MFT record
+of a named stream belongs to its base inode, so its own mrec_lock does
+not protect it.
 
 Mainline has the same code (v7.4-rc2 and master of 2026-11-11); not
 sent upstream yet.
 ---
- fs/ntfs/file.c | 34 ++++++++++++++++++++++++++++++++++
- 1 file changed, 34 insertions(+)
+ fs/ntfs/file.c | 36 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
 
 diff --git a/fs/ntfs/file.c b/fs/ntfs/file.c
-index 16ed53c28a1f..8ab48efa85a8 100644
+index 5ab0e3437d67..945b170150a1 100644
 --- a/fs/ntfs/file.c
 +++ b/fs/ntfs/file.c
-@@ -737,6 +737,40 @@ out:
+@@ -975,6 +975,42 @@ out:
  				   init_err ?: data_err);
  		}
  
@@ -51,20 +54,22 @@ index 16ed53c28a1f..8ab48efa85a8 100644
 +		 */
 +		loff_t init_to = max(old_init_size, iocb->ki_pos);
 +		loff_t data_to = max(old_data_size, iocb->ki_pos);
++		/* the MFT record of a named stream is that of its base inode */
++		struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
 +		int init_err = 0;
 +		int data_err = 0;
 +
 +		filemap_invalidate_lock(vi->i_mapping);
 +		if (NInoNonResident(ni) && ni->initialized_size > init_to) {
-+			mutex_lock(&ni->mrec_lock);
++			mutex_lock(&mrec_ni->mrec_lock);
 +			init_err = ntfs_attr_set_initialized_size(ni, init_to);
-+			mutex_unlock(&ni->mrec_lock);
++			mutex_unlock(&mrec_ni->mrec_lock);
 +		}
 +		if (ni->data_size > data_to && !init_err) {
 +			truncate_setsize(vi, data_to);
-+			mutex_lock(&ni->mrec_lock);
++			mutex_lock(&mrec_ni->mrec_lock);
 +			data_err = __ntfs_attr_truncate_vfs(ni, data_to, data_to);
-+			mutex_unlock(&ni->mrec_lock);
++			mutex_unlock(&mrec_ni->mrec_lock);
 +			if (data_err)
 +				i_size_write(vi, ni->data_size);
 +		}

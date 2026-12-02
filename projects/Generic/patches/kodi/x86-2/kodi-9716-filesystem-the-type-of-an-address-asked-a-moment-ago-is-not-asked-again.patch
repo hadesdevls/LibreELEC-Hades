@@ -1,0 +1,64 @@
+From f8a77425449060705238a45964d7504ad6f4434d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:27:23 +0000
+Subject: [PATCH] [filesystem] The type of an address asked a moment ago is not
+ asked again
+
+Opening an internet stream from a playlist or a .strm (an IPTV list, a
+channel), Kodi asks the server for the type of the address once to choose a
+player and once more when the player opens it (CFileItem::FillInMimeType()
+and CVideoPlayer::OpenFile(), which clears the type it was given and asks
+again): two HEAD requests in a row on the application thread, each a round
+trip before the channel starts.
+
+CCurlFile::GetMimeType() now gives, for an http or https address, the type
+that a request gave it in the last 10 seconds (CHttpSourceMemory, filled by
+CCurlFile::Stat() and by the redirects already remembered), and asks the
+server otherwise; a type the server did not give is never taken from there.
+The log says when the type is the one asked a moment ago.
+---
+ xbmc/filesystem/CurlFile.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index b85c374..07ca6bd 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -42,6 +42,12 @@
+ #include "utils/StringUtils.h"
+ 
+ using namespace XFILE;
++
++namespace
++{
++// Hades: how long the type of an address that a request gave is taken for it (GetMimeType())
++constexpr std::chrono::seconds MIME_TYPE_KEPT{10};
++} // namespace
+ using namespace XCURL;
+ 
+ using namespace std::chrono_literals;
+@@ -2427,6 +2433,21 @@ bool CCurlFile::GetHttpHeader(const CURL &url, CHttpHeader &headers)
+ 
+ bool CCurlFile::GetMimeType(const CURL &url, std::string &content, const std::string &useragent)
+ {
++  // Hades: an address whose type a request gave a moment ago is not asked again: opening an
++  // internet stream asks it once to choose a player and once more when the player opens it, each
++  // a request the open waits for (CHttpSourceMemory)
++  if (url.IsProtocol("http") || url.IsProtocol("https"))
++  {
++    if (const auto known = CHttpSourceMemory::FindByOrigin(url.Get(), MIME_TYPE_KEPT);
++        known.has_value() && !known->mimeType.empty())
++    {
++      content = known->mimeType;
++      CLog::Log(LOGDEBUG, "CCurlFile::{} - <{}> -> {} (asked a moment ago)", __FUNCTION__,
++                url.GetRedacted(), content);
++      return true;
++    }
++  }
++
+   CCurlFile file;
+   if (!useragent.empty())
+     file.SetUserAgent(useragent);
+-- 
+2.53.0
+

@@ -1,0 +1,68 @@
+From f45a79f62997ee2ee23611a121ec67325e8a7395 Mon Sep 17 00:00:00 2001
+From: Romain Beauxis <romain.beauxis@gmail.com>
+Date: Fri, 27 Nov 2026 08:01:52 -0600
+Subject: [PATCH] avformat/ogg/demuxer/vorbis: do not count the priming packet
+ in the end trim
+
+The end trim of the last page is the duration of its packets beyond its
+granule. When that page also holds the first packet of the link, the
+duration of that priming packet was counted, although it returns no
+samples, and the end trim cut that many samples of the last packet.
+
+(cherry picked from commit f45a79f62997ee2ee23611a121ec67325e8a7395)
+[Hades: In 9.1 this file is libavformat/oggparsevorbis.c. Without the FATE
+reference of ogg-vorbis-chained-large-comment, a test that 9.1 does not have.]
+
+---
+ libavformat/oggparsevorbis.c                      | 7 +++++--
+ tests/ref/fate/ogg-vorbis-initial-padding-chained | 4 ++--
+ 2 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/libavformat/oggparsevorbis.c b/libavformat/oggparsevorbis.c
+index ddc18c57b9b73a7024210d6a52dfa30fec59f99c..d6e1eb18fa6d42e71f56b250146cb4f5136f57c2 100644
+--- a/libavformat/oggparsevorbis.c
++++ b/libavformat/oggparsevorbis.c
+@@ -642,6 +642,9 @@ static int vorbis_packet(AVFormatContext *s, int idx)
+         os->lastpts = os->lastdts = AV_NOPTS_VALUE;
+ 
+     if (os->flags & OGG_FLAG_EOS) {
++        /* The priming packet returns no samples. */
++        int samples = bos ? 0 : os->pduration;
++
+         /* Reset at the start of the EOS page to avoid carrying over stale
+          * duration from a previously processed EOS page, as can happen on
+          * short or chained ogg streams and when probing rescans the page.
+@@ -651,9 +654,9 @@ static int vorbis_packet(AVFormatContext *s, int idx)
+             priv->eos_page_duration = 0;
+ 
+         if (os->segp != os->nsegs) {
+-            priv->eos_page_duration += os->pduration;
++            priv->eos_page_duration += samples;
+         } else {
+-            int64_t skip = priv->eos_page_duration + os->pduration -
++            int64_t skip = priv->eos_page_duration + samples -
+                            (os->granule - priv->last_page_granule);
+             if (skip > 0)
+                 os->end_trimming = skip;
+diff --git a/tests/ref/fate/ogg-vorbis-initial-padding-chained b/tests/ref/fate/ogg-vorbis-initial-padding-chained
+index afc04834775ead3c39320e25c8f8e92aa3e292f2..15d251a49302598d6b759315c28d758320e37ca6 100644
+--- a/tests/ref/fate/ogg-vorbis-initial-padding-chained
++++ b/tests/ref/fate/ogg-vorbis-initial-padding-chained
+@@ -47,7 +47,7 @@ data_hash=CRC32:dab3c9f5
+ [SIDE_DATA]
+ side_data_type=Skip Samples
+ skip_samples=0
+-discard_padding=405
++discard_padding=277
+ skip_reason=0
+ discard_reason=0
+ [/SIDE_DATA]
+@@ -104,7 +104,7 @@ data_hash=CRC32:dab3c9f5
+ [SIDE_DATA]
+ side_data_type=Skip Samples
+ skip_samples=0
+-discard_padding=405
++discard_padding=277
+ skip_reason=0
+ discard_reason=0
+ [/SIDE_DATA]

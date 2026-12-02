@@ -1,0 +1,295 @@
+From 90f947b3f09c0634a8ab222945740129f481502d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:14:30 +0000
+Subject: [PATCH] [VideoPlayer] The player information shows the average
+ bitrate of the file
+
+The bitrate of the player information is that of the video in the last
+seconds ("Bitrate now"): at the start of a film a fade to black makes it low,
+and it was read as the bitrate of the film (issue #33). The row now shows
+after it the average of the whole file ("24.0 Mb/s, file average 30.1
+Mb/s"): its size over its length, everything in it (the video, the sound, the
+subtitles and the container). In that row, not one of its own: the page of
+the video shows every one of its rows for an HDR10+ film with its metadata,
+and a row more would push the last ones off it.
+
+CVideoPlayer::OpenDemuxStream() reads both already (for the read rate of the
+input stream), and sets the average with each demuxer that it opens
+(KODI::VIDEOPLAYER::FileBitRate(), exact for any size, with no overflow),
+also to "not known": a stream with no size (HTTP without a length), a demuxer
+that does not know the length, or a source read as it comes (a live stream),
+whose size is no file's. Done where the source is opened, not in the demuxer:
+a VobSub subtitle opens another FFmpeg demuxer for its own file. It is kept in
+CDataCacheCore with the video's information, which Reset() clears when the
+player closes, and published as hades.video.avgbitrate in Mb/s, as the
+bitrate now (not lit when it changes). Estuary shows it only where it is
+known; its words are string 55533, in en_gb, es_es, es_ar and es_mx.
+---
+ .../resource.language.en_gb/strings.po        |  6 +++
+ .../resource.language.es_ar/strings.po        |  6 +++
+ .../resource.language.es_es/strings.po        |  6 +++
+ .../resource.language.es_mx/strings.po        |  6 +++
+ .../xml/DialogPlayerProcessInfo.xml           |  8 ++-
+ xbmc/cores/DataCacheCore.cpp                  | 14 +++++
+ xbmc/cores/DataCacheCore.h                    |  5 ++
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |  1 +
+ xbmc/cores/VideoPlayer/FileBitRate.h          | 51 +++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |  5 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  7 ++-
+ 11 files changed, 113 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/FileBitRate.h
+
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 1d0014b..74f936b 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7040,3 +7040,9 @@ msgstr ""
+ msgctxt "#55532"
+ msgid "How a 3D video goes to your display. Same as movie, the default, lets Hades choose: frame packing where your display takes it (each eye whole, as from a 3D Blu-ray player), else the layout of the video; the display is told, and switches to 3D by itself where it can. Side by side and Over / Under send that layout with its HDMI signal, also where frame packing would be possible: choose one if your display shows it better. Side by side, full width puts each eye whole in a picture twice as wide, with no 3D signal: for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160. Hades switches to such a mode where your display has one at the same refresh rate, else it sends side by side. Interlaced is for passive 3D TVs, whose glasses have no batteries: each eye on every other line of the screen, at the TV's own resolution, with no signal, so leave the TV in 2D. The anaglyph modes are for glasses with coloured lenses, on any display. Your choice stays through seeks, a change of track and the next video."
+ msgstr ""
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Hades, in the row "Bitrate now" of the player information, after the bitrate now: the average bitrate of the whole file (its size over its length: the video, the sound and the rest), followed by its value in Mb/s ("24.0 Mb/s, file average 30.1 Mb/s")
++msgctxt "#55533"
++msgid "file average"
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 2f71ea0..70dd1d3 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -6847,3 +6847,9 @@ msgstr "Entrelazado (TV 3D pasiva)"
+ msgctxt "#55532"
+ msgid "How a 3D video goes to your display. Same as movie, the default, lets Hades choose: frame packing where your display takes it (each eye whole, as from a 3D Blu-ray player), else the layout of the video; the display is told, and switches to 3D by itself where it can. Side by side and Over / Under send that layout with its HDMI signal, also where frame packing would be possible: choose one if your display shows it better. Side by side, full width puts each eye whole in a picture twice as wide, with no 3D signal: for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160. Hades switches to such a mode where your display has one at the same refresh rate, else it sends side by side. Interlaced is for passive 3D TVs, whose glasses have no batteries: each eye on every other line of the screen, at the TV's own resolution, with no signal, so leave the TV in 2D. The anaglyph modes are for glasses with coloured lenses, on any display. Your choice stays through seeks, a change of track and the next video."
+ msgstr "Cómo llega un video 3D a tu pantalla. Igual que la película, el valor predeterminado, deja elegir a Hades: frame packing donde tu pantalla lo admite (cada ojo entero, como desde un reproductor de Blu-ray 3D) y, si no, la disposición del video; se le avisa a la pantalla, que pasa a 3D sola donde puede. Lado a lado y Por encima / por abajo envían esa disposición con su señal HDMI, también donde se podría usar frame packing: elegí una si tu pantalla la muestra mejor. Lado a lado, ancho completo pone cada ojo entero en una imagen el doble de ancha, sin señal 3D: para anteojos de realidad aumentada (3840x1080 o 3840x1200) y pantallas que admiten 7680x2160. Hades cambia a ese modo donde tu pantalla lo tiene con la misma frecuencia de actualización y, si no, envía lado a lado. Entrelazado es para televisores 3D pasivos, cuyos anteojos no llevan pilas: cada ojo en una de cada dos líneas de la pantalla, a la resolución propia del televisor y sin señal, así que dejá el televisor en 2D. Los modos anaglifo son para anteojos con lentes de colores, en cualquier pantalla. Tu elección se mantiene al saltar, al cambiar de pista y en el video siguiente."
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Hades, in the row "Bitrate now" of the player information, after the bitrate now: the average bitrate of the whole file (its size over its length: the video, the sound and the rest), followed by its value in Mb/s ("24.0 Mb/s, file average 30.1 Mb/s")
++msgctxt "#55533"
++msgid "file average"
++msgstr "media del archivo"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 5f746a4..22b4bf2 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -6855,3 +6855,9 @@ msgstr "Entrelazado (TV 3D pasiva)"
+ msgctxt "#55532"
+ msgid "How a 3D video goes to your display. Same as movie, the default, lets Hades choose: frame packing where your display takes it (each eye whole, as from a 3D Blu-ray player), else the layout of the video; the display is told, and switches to 3D by itself where it can. Side by side and Over / Under send that layout with its HDMI signal, also where frame packing would be possible: choose one if your display shows it better. Side by side, full width puts each eye whole in a picture twice as wide, with no 3D signal: for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160. Hades switches to such a mode where your display has one at the same refresh rate, else it sends side by side. Interlaced is for passive 3D TVs, whose glasses have no batteries: each eye on every other line of the screen, at the TV's own resolution, with no signal, so leave the TV in 2D. The anaglyph modes are for glasses with coloured lenses, on any display. Your choice stays through seeks, a change of track and the next video."
+ msgstr "Cómo llega un vídeo 3D a tu pantalla. Igual que la película, el valor por defecto, deja elegir a Hades: frame packing donde tu pantalla lo admite (cada ojo entero, como desde un reproductor de Blu-ray 3D) y, si no, la disposición del vídeo; se le avisa a la pantalla, que pasa a 3D sola donde puede. Lado a lado y Por encima / por abajo envían esa disposición con su señal HDMI, también donde se podría usar frame packing: elige una si tu pantalla la muestra mejor. Lado a lado, ancho completo pone cada ojo entero en una imagen el doble de ancha, sin señal 3D: para gafas de realidad aumentada (3840x1080 o 3840x1200) y pantallas que admiten 7680x2160. Hades cambia a ese modo donde tu pantalla lo tiene con la misma frecuencia de refresco y, si no, envía lado a lado. Entrelazado es para televisores 3D pasivos, cuyas gafas no llevan pilas: cada ojo en una de cada dos líneas de la pantalla, a la resolución propia del televisor y sin señal, así que deja el televisor en 2D. Los modos anaglifo son para gafas con cristales de colores, en cualquier pantalla. Tu elección se mantiene al saltar, al cambiar de pista y en el vídeo siguiente."
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Hades, in the row "Bitrate now" of the player information, after the bitrate now: the average bitrate of the whole file (its size over its length: the video, the sound and the rest), followed by its value in Mb/s ("24.0 Mb/s, file average 30.1 Mb/s")
++msgctxt "#55533"
++msgid "file average"
++msgstr "media del archivo"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index aeb778e..34a75bf 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -6855,3 +6855,9 @@ msgstr "Entrelazado (TV 3D pasiva)"
+ msgctxt "#55532"
+ msgid "How a 3D video goes to your display. Same as movie, the default, lets Hades choose: frame packing where your display takes it (each eye whole, as from a 3D Blu-ray player), else the layout of the video; the display is told, and switches to 3D by itself where it can. Side by side and Over / Under send that layout with its HDMI signal, also where frame packing would be possible: choose one if your display shows it better. Side by side, full width puts each eye whole in a picture twice as wide, with no 3D signal: for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160. Hades switches to such a mode where your display has one at the same refresh rate, else it sends side by side. Interlaced is for passive 3D TVs, whose glasses have no batteries: each eye on every other line of the screen, at the TV's own resolution, with no signal, so leave the TV in 2D. The anaglyph modes are for glasses with coloured lenses, on any display. Your choice stays through seeks, a change of track and the next video."
+ msgstr "Cómo llega un video 3D a tu pantalla. Igual que en película, el valor predeterminado, deja elegir a Hades: frame packing donde tu pantalla lo admite (cada ojo completo, como desde un reproductor de Blu-ray 3D) y, si no, la disposición del video; se le avisa a la pantalla, que pasa a 3D sola donde puede. Lado a lado y Sobre / Bajo envían esa disposición con su señal HDMI, también donde se podría usar frame packing: elige una si tu pantalla la muestra mejor. Lado a lado, ancho completo pone cada ojo completo en una imagen el doble de ancha, sin señal 3D: para lentes de realidad aumentada (3840x1080 o 3840x1200) y pantallas que admiten 7680x2160. Hades cambia a ese modo donde tu pantalla lo tiene con la misma frecuencia de actualización y, si no, envía lado a lado. Entrelazado es para televisiones 3D pasivas, cuyos lentes no llevan pilas: cada ojo en una de cada dos líneas de la pantalla, a la resolución propia de la televisión y sin señal, así que deja la televisión en 2D. Los modos anaglifo son para lentes con micas de colores, en cualquier pantalla. Tu elección se mantiene al saltar, al cambiar de pista y en el video siguiente."
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Hades, in the row "Bitrate now" of the player information, after the bitrate now: the average bitrate of the whole file (its size over its length: the video, the sound and the rest), followed by its value in Mb/s ("24.0 Mb/s, file average 30.1 Mb/s")
++msgctxt "#55533"
++msgid "file average"
++msgstr "media del archivo"
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index 13cd01b..fac3a3e 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -1108,11 +1108,17 @@
+ 						<param name="width" value="530"/>
+ 						<param name="height" value="32"/>
+ 					</include>
++					<!-- Hades: ... and the average bitrate of the whole file after it (its size over its length: the video, the
++					     sound and the rest), where both are known (hades.video.avgbitrate): in this row, not one of its own,
++					     so that no row below it leaves the page where every row is shown (HDR10+ with its metadata) -->
+ 					<include content="HadesPanelRow">
+ 						<param name="name" value="$ADDON[skin.estuary 51812]"/>
+-						<param name="value" value="$INFO[Window(Home).Property(hades.video.bitrate),, Mb/s]"/>
++						<param name="value" value="$INFO[Window(Home).Property(hades.video.bitrate),, Mb/s]$INFO[Window(Home).Property(hades.video.avgbitrate),$COMMA $ADDON[skin.estuary 55533] , Mb/s]"/>
+ 						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.video.bitrate))"/>
++						<param name="font" value="font10"/>
+ 						<param name="width" value="530"/>
++						<param name="namewidth" value="120"/>
++						<param name="valuewidth" value="410"/>
+ 						<param name="height" value="32"/>
+ 					</include>
+ 					<include content="HadesPanelRow">
+diff --git a/xbmc/cores/DataCacheCore.cpp b/xbmc/cores/DataCacheCore.cpp
+index db7905c..424919f 100644
+--- a/xbmc/cores/DataCacheCore.cpp
++++ b/xbmc/cores/DataCacheCore.cpp
+@@ -195,6 +195,20 @@ int CDataCacheCore::GetVideoLiveBitRate()
+   return m_playerVideoInfo.liveBitRate;
+ }
+ 
++void CDataCacheCore::SetFileBitRate(int64_t bitRate)
++{
++  std::unique_lock lock(m_videoPlayerSection);
++
++  m_playerVideoInfo.fileBitRate = bitRate;
++}
++
++int64_t CDataCacheCore::GetFileBitRate()
++{
++  std::unique_lock lock(m_videoPlayerSection);
++
++  return m_playerVideoInfo.fileBitRate;
++}
++
+ void CDataCacheCore::SetVideoQueueLevel(int level)
+ {
+   std::unique_lock lock(m_videoPlayerSection);
+diff --git a/xbmc/cores/DataCacheCore.h b/xbmc/cores/DataCacheCore.h
+index af76711..2c8f215 100644
+--- a/xbmc/cores/DataCacheCore.h
++++ b/xbmc/cores/DataCacheCore.h
+@@ -65,6 +65,10 @@ public:
+   float GetVideoDAR();
+   void SetVideoLiveBitRate(int bitRate);
+   int GetVideoLiveBitRate();
++  //! Hades: the average bitrate of the whole file that plays, in bits a second (KODI::VIDEOPLAYER::
++  //! FileBitRate()); 0 where it is not known. Cleared with the rest by Reset().
++  void SetFileBitRate(int64_t bitRate);
++  int64_t GetFileBitRate();
+   void SetVideoQueueLevel(int level);
+   int GetVideoQueueLevel();
+   void SetVideoQueueDataLevel(int level);
+@@ -280,6 +284,7 @@ protected:
+     float dar;
+     bool m_isInterlaced;
+     int liveBitRate;
++    int64_t fileBitRate; //!< Hades: SetFileBitRate()
+     int queueLevel;
+     int queueDataLevel;
+   } m_playerVideoInfo;
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 92d0327..6b7f13e 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -45,6 +45,7 @@ set(HEADERS AudioSinkAE.h
+             PtsOffsetHistory.h
+             TimelineMap.h
+             DrainProgress.h
++            FileBitRate.h
+             Edl.h
+             EofPresentation.h
+             Edl/EdlParser.h
+diff --git a/xbmc/cores/VideoPlayer/FileBitRate.h b/xbmc/cores/VideoPlayer/FileBitRate.h
+new file mode 100644
+index 0000000..2bab7a4
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/FileBitRate.h
+@@ -0,0 +1,51 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <limits>
++
++namespace KODI
++{
++namespace VIDEOPLAYER
++{
++
++/*!
++ * \brief Hades: the average bitrate of a whole file, which the player information shows next to the
++ *        bitrate now (CVideoPlayer::OpenDemuxStream())
++ *
++ * The bitrate now is that of the video in the last seconds (BitstreamStats): at the start of a film,
++ * a fade to black makes it low, and it was read as the film's own (issue #33). The average of the
++ * file is its size over its length: everything in it (the video, the sound, the subtitles and the
++ * container), over the time it plays. It is not known (0) where either of them is not (a stream that
++ * has no size, such as one over HTTP without a length, or a demuxer that does not know the length),
++ * nor where the source is read as it comes (a live stream: CDVDInputStream::IsRealtime()), whose size
++ * is no file's.
++ * \param bytes the size (CDVDInputStream::GetLength(); 0 or less: not known)
++ * \param ms the length in milliseconds (CDVDDemux::GetStreamLength(); 0 or less: not known)
++ * \param realtime the source is read as it comes
++ * \return bits a second, 0 where it is not known
++ */
++constexpr int64_t FileBitRate(int64_t bytes, int64_t ms, bool realtime)
++{
++  if (bytes <= 0 || ms <= 0 || realtime)
++    return 0;
++  // (exact for any size: the whole bytes a millisecond first, then what is left of them; bytes * 8000
++  // alone leaves 64 bits beyond 1 PB. A rate beyond 64 bits is the largest.)
++  constexpr int64_t MAX = std::numeric_limits<int64_t>::max();
++  constexpr int64_t BITS_MS = 8 * 1000;
++  const int64_t whole = bytes / ms;
++  const int64_t left = bytes % ms;
++  if (whole >= MAX / BITS_MS)
++    return MAX;
++  return whole * BITS_MS + (left <= MAX / BITS_MS ? left * BITS_MS / ms : 0);
++}
++
++} // namespace VIDEOPLAYER
++} // namespace KODI
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 339672a..9199443 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -23,6 +23,7 @@
+ #include "DVDInputStreams/BlurayStillWait.h"
+ #include "DVDInputStreams/DVDFactoryInputStream.h"
+ #include "DVDInputStreams/DVDInputStream.h"
++#include "FileBitRate.h"
+ #include "MatroskaEditionChoice.h"
+ #include "network/NetworkFileItemClassify.h"
+ #if defined(HAVE_LIBBLURAY)
+@@ -1363,6 +1364,10 @@ bool CVideoPlayer::OpenDemuxStream()
+   int64_t tim = m_pDemuxer->GetStreamLength();
+   if (len > 0 && tim > 0)
+     m_pInputStream->SetReadRate(static_cast<uint32_t>(len * 1000 / tim));
++  // Hades: ... and the average bitrate of the whole file, for the player information, where both are
++  // known (FileBitRate()); set with each demuxer, also to "not known"
++  CServiceBroker::GetDataCacheCore().SetFileBitRate(
++      KODI::VIDEOPLAYER::FileBitRate(len, tim, m_pInputStream->IsRealtime()));
+ 
+   m_offset_pts = 0;
+   m_timeline.Reset(); // (Hades)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index e8f3a7c..49aa521 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -10597,7 +10597,8 @@ bool InfoFlashKey(const std::string& key)
+       "hades.dv.reason", "hades.dv.transport", "hades.dv.signal", "hades.dv.display",
+       "hades.out.",      "hades.audio.",    "hades.video.",    "hades.src."};
+   if (key == "hades.dv.l1changes" || key == "hades.audio.bitrate" || key == "hades.video.bitrate" ||
+-      key == "hades.audio.srcrate" || key == "hades.audio.srcbits")
++      key == "hades.video.avgbitrate" || key == "hades.audio.srcrate" ||
++      key == "hades.audio.srcbits")
+     return false;
+   for (const char* prefix : prefixes)
+     if (key.compare(0, std::strlen(prefix), prefix) == 0)
+@@ -13588,6 +13589,7 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo()
+       {"hades.audio.bitrate", ""},
+       {"hades.video.size", ""},
+       {"hades.video.bitrate", ""},
++      {"hades.video.avgbitrate", ""},
+       {"hades.sys.cpu", ""},
+       {"hades.sys.memory", ""},
+       {"hades.sys.memorypct", ""},
+@@ -14036,6 +14038,9 @@ void CWinSystemGbmGLESContext::PublishPlayerInfo()
+       info["hades.audio.bitrate"] = std::to_string(bitrate / 1000); // kb/s, as Kodi's own
+     if (const int bitrate = cache.GetVideoLiveBitRate(); bitrate > 0)
+       info["hades.video.bitrate"] = StringUtils::Format("{:.1f}", bitrate / 1000000.0); // Mb/s
++    // Hades: ... and the average of the whole file, where it is known (FileBitRate())
++    if (const int64_t bitrate = cache.GetFileBitRate(); bitrate > 0)
++      info["hades.video.avgbitrate"] = StringUtils::Format("{:.1f}", bitrate / 1000000.0); // Mb/s
+ 
+     // Hades: the versions, for the system page, read once: Hades' own (BUILDER_NAME and
+     // BUILDER_VERSION of /etc/os-release, which the image writes; the name only where it is not
+-- 
+2.53.0
+

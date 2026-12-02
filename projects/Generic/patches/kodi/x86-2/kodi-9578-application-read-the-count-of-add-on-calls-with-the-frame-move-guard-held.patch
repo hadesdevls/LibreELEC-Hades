@@ -1,0 +1,42 @@
+From 2c79e3b592e6656e8d39ee0bd3dfb558992d9978 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:26:30 +0000
+Subject: [PATCH] [application] Read the count of add-on calls with the
+ frame-move guard held
+
+The calls of add-ons count themselves in m_ProcessedExternalCalls with
+m_frameMoveGuard held (LockFrameMoveGuard()), and FrameMove() read the
+count after letting the guard go, to size its wait: a data race. It is
+now read before the guard is let go. Nothing else changes.
+---
+ xbmc/application/Application.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 60977a6..b4b33fe 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -1652,6 +1652,10 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
+     // Stop() has already released the guard; don't take it back on the way out
+     if (m_WaitingExternalCalls && !m_bStop)
+     {
++      // Hades: read before the guard is let go: the calls that come in count themselves with it held
++      // (LockFrameMoveGuard())
++      const unsigned int processedExternalCalls = m_ProcessedExternalCalls;
++
+       CSingleExit ex(CServiceBroker::GetWinSystem()->GetGfxContext());
+       m_frameMoveGuard.unlock();
+ 
+@@ -1660,7 +1664,8 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
+       unsigned int max_sleep = 10;
+       if (!appPlayer->IsPlayingVideo() || appPlayer->IsPausedPlayback())
+         max_sleep = 80;
+-      unsigned int sleepTime = std::max(static_cast<unsigned int>(2), std::min(m_ProcessedExternalCalls >> 2, max_sleep));
++      unsigned int sleepTime =
++          std::max(static_cast<unsigned int>(2), std::min(processedExternalCalls >> 2, max_sleep));
+       const auto opened = std::chrono::steady_clock::now();
+       KODI::TIME::Sleep(std::chrono::milliseconds(sleepTime));
+       m_frameMoveGuard.lock();
+-- 
+2.53.0
+

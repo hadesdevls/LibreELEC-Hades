@@ -156,7 +156,7 @@ check('AnamorphicModesOf(config.brand) ? value : NO_ANAMORPHIC' in src,
       'an anamorphic mode is read only for a protocol that has it (JVC)')
 # the menus and SDR in a wide gamut: the kind of signal refined with whether a video plays and the gamut fed
 check(re.search(r'KindOf\(fed\.signalAge < 2\.0 \? fed\.signal : Signal::NONE, playing,\s*'
-                r'fed\.gamutAge < 2\.0 \? fed\.gamut : 0,', tick) and 'm_signal.Update(now, kind)' in tick,
+                r'fed\.gamutAge < 2\.0 \? fed\.gamut : 0,', tick) and 'm_signal.Update(now, kind' in tick,
       'the kind followed is the signal refined by whether a video plays (IsPlayingVideo: paused is playing) and its gamut')
 check(re.search(r'const bool playing = player && player->IsPlayingVideo\(\);', tick),
       'whether a video plays is IsPlayingVideo() (a video paused with its controls shown plays)')

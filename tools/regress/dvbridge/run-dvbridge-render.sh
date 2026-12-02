@@ -9,8 +9,9 @@
 # geometry of a view, the composed planes in 16 bits, the composer with a base layer in BT.1886, HDR mapped to SDR in
 # BT.2020 and DCI-P3, the step-down levels of Dolby Vision rebuilt as HDR10 and SDR, the 3D LUT of a display (in the
 # bridge, and in the video shaders of Kodi's own renderer: stage lutsdr), a 3D picture drawn a view at a time (stage
-# stereo3d), an 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a
-# picture drawn again with the GUI over it, which takes what its frame before made of it (stage reuse).
+# stereo3d) and the refreshes that show it again, which draw each view once a picture (stage stereo3drepeat), an
+# 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
+# again with the GUI over it, which takes what its frame before made of it (stage reuse).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -32,7 +33,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d hlg8 reuse"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits p5cover"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -423,16 +424,18 @@ stage_sdrgamut() {
     rg_item "sdr-gamut-$t" "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -m1 '^inside BT.709, saturation below 0.20' "$O/tree-$t.log" | cut -c1-230); $(grep -a -m1 '^pixels outside' "$O/tree-$t.log" | cut -c1-170)"
   done
   # the mutants, each with the checks it must fail on the PQ chart and on the HLG one (measured when written)
-  for t in "into-bt709 mut-sdr-into-bt709.py 2 3" "bt709-signal mut-sdr-bt709-signal.py 2 1"; do
+  # (the file each one edits: dvbridge_display_mapping() is in dvbridge_placebo.c)
+  for t in "into-bt709 mut-sdr-into-bt709.py 2 3 dvbridge_placebo.c" "bt709-signal mut-sdr-bt709-signal.py 2 1 dvbridge_placebo.c" \
+    "sdr-container mut-sdr-container-ignored.py 1 1 dvbridge_render.c"; do
     set -- $t
     n=$((n + 1))
-    if mutant "sdrgamut-$1" "$TS/$2" dvbridge_render.c && sg "$RG_W/mut/sdrgamut-$1" "m-$1" > "$O/m-$1.build" 2>&1; then
+    if mutant "sdrgamut-$1" "$TS/$2" "$5" && sg "$RG_W/mut/sdrgamut-$1" "m-$1" > "$O/m-$1.build" 2>&1; then
       got="$(grep -a -c '^FAIL:' "$O/m-$1-pq.log") $(grep -a -c '^FAIL:' "$O/m-$1-hlg.log")"
       if [ "$got" = "$3 $4" ]; then ok=$((ok + 1)); else echo "mutant $1: failed $got checks, $3 $4 expected"; fi
     else echo "mutant $1: no longer applies or does not build"; fi
     rg_rm "$RG_W/mut/sdrgamut-$1"
   done
-  rg_item sdr-gamut-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed the checks expected (mapped into BT.709 and put in the container: 2 on the PQ chart, 3 on the HLG one; the signal in BT.709 whatever the container: 2 and 1)"
+  rg_item sdr-gamut-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed the checks expected (mapped into BT.709 and put in the container: 2 on the PQ chart, 3 on the HLG one; the signal in BT.709 whatever the container: 2 and 1; an SDR picture of BT.2020 drawn in BT.709 whatever container the display is told: 1 and 1)"
 }
 
 # A 3D picture drawn by the bridge a view at a time (KODI::UTILS::STEREO3D in Kodi): two pictures side by side (as Kodi
@@ -465,6 +468,41 @@ stage_stereo3d() {
     rg_rm "$RG_W/mut/stereo3d-$1"
   done
   rg_item stereo3d-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed the checks expected (every part copied from the corner of the picture: 5, the right eyes)"
+}
+
+# The refreshes of a 3D video drawn by the bridge a view at a time (stereo3d_repeat_test.c): every refresh drawn as
+# before (each eye drawn at every refresh) and as Kodi draws it now (each picture named by its serial: a view drawn
+# before from the same inputs taken from the texture of the renderer that holds it, dvbridge_render_set_picture(), and
+# copied out once a picture, dvbridge_gl_part_copy_of()), the two windows compared byte for byte at every refresh:
+# MV-HEVC, MVC, side by side (half) and top and bottom (half) at 24, 25, 30, 48 and 60 fps on 60 Hz (and each view
+# drawn and copied out once a picture), and two sequences in which the mapping, the step-down level, the 3D mode and
+# the size of the window change while a picture is shown again, with a pause and seeks. Four mutants: the mapping left
+# out of the key, the eyes not told apart, the picture not named in the key (a stale picture), a part copied out for
+# another picture taken as held (a stale view).
+stage_stereo3drepeat() {
+  local K L F O v t got n=0 ok=0
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/stereo3drepeat; rg_fresh "$O"
+  s3r() { # <tree> <tag>
+    rg_bridge "$1" "$L" "$F" "$TS/stereo3d_repeat_test.c" "$O/t-$2" || { echo "$2: BUILD FAILED"; tail -n 5 "$O/t-$2.build.log"; return 1; }
+    rg_log "$O/$2.log" gpu nice -n 19 timeout 2400 "$O/t-$2" "$IN/p5-51.meta" "$IN/p5-51-bl.yuv" "$IN/p5-96-bl.yuv" "$IN/chart-pq.yuv" "$IN/hdr10bl-96.yuv"
+    rg_rm "$O/t-$2"
+  }
+  s3r "$K" tree
+  v=$(rg_pass "$O/tree.log" '^PASSED: 0 failed$')
+  rg_item stereo3d-repeat "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/tree.log") checks, $(grep -a -c '^sum:' "$O/tree.log") refreshes the same bytes both ways"
+  for t in "no-mapping mut-held-no-mapping.py dvbridge_render.c 2" "eyes mut-held-eyes.py dvbridge_render.c 42" \
+    "unnamed mut-held-unnamed.py dvbridge_render.c 20" "part-unnamed mut-part-unnamed.py dvbridge_gl_part.c 8"; do
+    set -- $t
+    n=$((n + 1))
+    if mutant "stereo3drepeat-$1" "$TS/$2" "$3" && s3r "$RG_W/mut/stereo3drepeat-$1" "m-$1" > "$O/m-$1.build" 2>&1; then
+      got=$(grep -a -c '^FAIL:' "$O/m-$1.log")
+      if [ "$got" = "$4" ]; then ok=$((ok + 1)); else echo "mutant $1: failed $got checks, $4 expected"; fi
+    else echo "mutant $1: no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/stereo3drepeat-$1"
+  done
+  rg_item stereo3d-repeat-mutants "$([ $ok = $n ] && echo PASSED || echo FAILED)" "$ok of $n mutants failed the checks expected (the mapping left out of the key: 2, the sequences; the eyes not told apart: 42, every case; the picture not named in the key: 20, the HDR10 ones, which have no time; a part taken as held for another picture: 8, where the textures of a buffer come round with another one)"
 }
 
 # The fidelity step-down levels of Dolby Vision rebuilt for output as HDR10 and as SDR (CDVConvertStep in Kodi): the
@@ -1478,6 +1516,47 @@ stage_lutsdr() {
 # refused (hlg8_test.c). Three mutants of the pass (the 10 bits at the bottom of 16, the chroma not widened, the GL
 # state not put back), and in the source the rule, the probe and the three ways of the renderer (hlg8_src_check.py),
 # with a copy of the renderer without the widening on the native output, which it must find.
+# The luminance of a grey ramp through the bridge, native and Low-Latency (llnits_test.c, 1.3, point 99): a profile 8.1
+# picture made of grey bands and of every 10-bit code, its RPU that of profile8.meta with an identity composer and the
+# level 1 of each case (a scene of 381 cd/m2 in a source of 1001 to a display of 2485, 1000 and 600 cd/m2; scenes of
+# 1000 and 4000 cd/m2), against the composition of ETSI GS CCM 001 and the EETF of ITU-R BT.2390 computed apart: every
+# sample within one 12-bit code; the samples that differ, where, and their mean error, said for each case.
+stage_llnits() {
+  local K L F O v
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/llnits; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/llnits_test.c" "$O/t" ||
+    { rg_item llnits FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/llnits.log" gpu nice -n 19 timeout 1800 "$O/t" "$IN/profile8.meta"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/llnits.log" '^PASSED: 0 failed$')
+  rg_item llnits "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/llnits.log") checks; $(grep -a -m1 '^summary ll2485-levi' "$O/llnits.log" | cut -c9-170)"
+}
+
+# What is drawn over the picture of a frame presented a frame ahead (1.3, point 31, issue #40): a GUI composited as Kodi
+# composites it over a scope picture of profile 8.1 and of profile 7 FEL, the box of the raster from the tile mask of
+# the GUI texture against what the composite drew and the edges measured on the picture (which row of the raster each
+# row of the mask is), and the frames packed with that box the bytes of the frames measured (p5gui_test.c, cover). The
+# mask's rows taken the way the texture has them (mutant) must fail.
+stage_p5cover() {
+  local K L F O v
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/p5cover; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/p5gui_test.c" "$O/p" ||
+    { rg_item p5cover FAILED "not built: $(tail -n 3 "$O/p.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/cover.log" gpu X=1 nice -n 19 timeout 3600 "$O/p" "$IN/bl_el.mkv" cover "$K/system/shaders/GLES/2.0" "$IN" "$IN"
+  v=$(rg_pass "$O/cover.log" '^ALL PASSED$')
+  rg_item p5cover "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:   cover' "$O/cover.log") checks of the box of what is drawn, $(grep -a -c '^FAIL' "$O/cover.log") failed"
+  if mutant p5cover "$TS/mut-guimask-rows.py" dvbridge_guimask.h && rg_bridge "$RG_W/mut/p5cover" "$L" "$F" "$TS/p5gui_test.c" "$O/p-mut"; then
+    rg_log "$O/cover-mut.log" gpu X=1 nice -n 19 timeout 3600 "$O/p-mut" "$IN/bl_el.mkv" cover "$K/system/shaders/GLES/2.0" "$IN" "$IN"
+    if grep -a -q '^FAILED' "$O/cover-mut.log"; then rg_item p5cover-rows-mutant PASSED "fails as it must: $(grep -a -c '^FAIL:' "$O/cover-mut.log") checks"
+    else rg_item p5cover-rows-mutant FAILED "not caught"; fi
+  else rg_item p5cover-rows-mutant FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/p5cover" "$O/p" "$O/p-mut"
+}
+
 stage_hlg8() {
   local K L F O v t got n=0 ok=0 C
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"

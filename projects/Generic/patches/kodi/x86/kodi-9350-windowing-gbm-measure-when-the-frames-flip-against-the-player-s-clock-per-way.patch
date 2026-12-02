@@ -1,4 +1,4 @@
-From 9e1a5855120fcd6e85f31d5a5272f0a3a7e16b30 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Tue, 27 Oct 2026 20:42:29 +0000
 Subject: [PATCH] [windowing/gbm] Measure when the frames flip against the
@@ -41,10 +41,10 @@ Host test: presentlag_test, 7 checks; with nothing measured (before), 4 fail.
  create mode 100644 xbmc/windowing/gbm/PresentLag.h
 
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index b67b367..873a86a 100644
+index 7ad87683ab7edff17ef034264d68d37e048a59b7..31ef0900582f761a0afb0f58593aa7f1f463c1cf 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-@@ -1274,6 +1274,25 @@ void CRenderManager::PrepareNextRender()
+@@ -1276,6 +1276,25 @@ void CRenderManager::PrepareNextRender()
      combined = true;
    }
  
@@ -70,7 +70,7 @@ index b67b367..873a86a 100644
    if (renderPts >= nextFramePts || m_forceNext)
    {
      // see if any future queued frames are already due
-@@ -1317,6 +1336,9 @@ void CRenderManager::PrepareNextRender()
+@@ -1319,6 +1338,9 @@ void CRenderManager::PrepareNextRender()
      m_presentsource = idx;
      m_queued.pop_front();
      m_presentpts = m_Queue[idx].pts - m_displayLatency;
@@ -80,7 +80,7 @@ index b67b367..873a86a 100644
      m_presentevent.notifyAll();
  
      m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
-@@ -1329,6 +1351,9 @@ void CRenderManager::PrepareNextRender()
+@@ -1331,6 +1353,9 @@ void CRenderManager::PrepareNextRender()
      m_presentsource = m_queued.front();
      m_queued.pop_front();
      m_presentpts = m_Queue[m_presentsource].pts - m_displayLatency - frametime / 2;
@@ -92,7 +92,7 @@ index b67b367..873a86a 100644
  }
 diff --git a/xbmc/windowing/gbm/PresentLag.h b/xbmc/windowing/gbm/PresentLag.h
 new file mode 100644
-index 0000000..ea4e69e
+index 0000000000000000000000000000000000000000..ea4e69ee8918a2abb4fd62fead1054da0a5c80d6
 --- /dev/null
 +++ b/xbmc/windowing/gbm/PresentLag.h
 @@ -0,0 +1,125 @@
@@ -222,7 +222,7 @@ index 0000000..ea4e69e
 +} // namespace WINDOWING
 +} // namespace KODI
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index 060ee89..81ee444 100644
+index cbe432e5db594d403aec8d0802a0d044b74150a4..29bd4206819c302d878fc8243b7c0ea1647e40e6 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -161,6 +161,14 @@ bool WaitFence(int fd, int timeoutMs, int64_t* signalledNs = nullptr)
@@ -279,15 +279,15 @@ index 060ee89..81ee444 100644
          if (presented)
          {
            // (Hades: a mode that native output moved into went out with it: CDVModeMove)
-@@ -728,6 +754,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
-     AnnounceHeldModeChange(false);
+@@ -729,6 +755,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
  #endif
-     bool async = !videoLayer && m_eglFence;
+     // A frame committed without waiting reaches the screen a vblank later
+     bool async = !videoLayer && m_eglFence && !m_lowLatencyPresentation;
 +    int lagFd = -1; // (Hades: the out-fence of the frame before, to read when it flipped)
      if (rendered)
      {
  #if defined(EGL_ANDROID_native_fence_sync) && defined(EGL_KHR_fence_sync)
-@@ -736,6 +763,11 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -737,6 +764,11 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
          int fd = m_DRM->TakeOutFenceFd();
          if (fd != -1)
          {
@@ -299,7 +299,7 @@ index 060ee89..81ee444 100644
            m_eglFence->CreateKMSFence(fd);
            m_eglFence->WaitSyncGPU();
          }
-@@ -760,19 +792,41 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+@@ -761,19 +793,41 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
          // frame goes to its own commit, after that: a commit that FlipStalled() makes would
          // take it (and close it).
          if (m_eglFence->WaitSyncCPU(FLIP_STALL_WAIT))
@@ -341,7 +341,7 @@ index 060ee89..81ee444 100644
      // (Hades: a commit that the driver refused went out as the one before it, without the change
      // of mode that it may carry)
      {
-@@ -3035,6 +3089,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset)
+@@ -3065,6 +3119,7 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset)
    DVAheadForgetFlip();
    m_dvAheadShown = false;
    m_dvAheadLatencyMs = 0.0f;
@@ -349,7 +349,7 @@ index 060ee89..81ee444 100644
    m_dvAheadModeRead = false;
    m_dvAheadGui = -1;
    m_dvStepRead = false;
-@@ -4013,6 +4068,10 @@ void CWinSystemGbmGLESContext::DVAheadFlipped(int64_t ns)
+@@ -4043,6 +4098,10 @@ void CWinSystemGbmGLESContext::DVAheadFlipped(int64_t ns)
  {
    // Hades: that frame reached the display in time (CDVPresentStall)
    m_dvPresentStall.Flipped();
@@ -360,7 +360,7 @@ index 060ee89..81ee444 100644
    // The time between the flips of two frames in a row, as the kernel tells them: what says
    // whether a refresh was missed while frames are presented a frame ahead, where the time that
    // a presentation takes says little.
-@@ -4092,6 +4151,29 @@ void CWinSystemGbmGLESContext::DVAheadFailed(const char* what, bool forGood)
+@@ -4122,6 +4181,29 @@ void CWinSystemGbmGLESContext::DVAheadFailed(const char* what, bool forGood)
                        : ", and so are the frames after it in this video");
  }
  
@@ -390,7 +390,7 @@ index 060ee89..81ee444 100644
  void CWinSystemGbmGLESContext::DVAheadWaited(bool late, double periodMs)
  {
  #if defined(EGL_ANDROID_native_fence_sync) && defined(EGL_KHR_fence_sync)
-@@ -4488,6 +4570,10 @@ void CWinSystemGbmGLESContext::LogDVStats(const char* period)
+@@ -4518,6 +4600,10 @@ void CWinSystemGbmGLESContext::LogDVStats(const char* period)
                                      "the longest {:.2f} ms)",
                                      io.quick, io.quickSumMs / io.quick, io.quickMaxMs);
    }
@@ -402,7 +402,7 @@ index 060ee89..81ee444 100644
              "DVBridge: {}: {} frames shown ({} of them keeping the picture on the screen, which "
              "was not drawn again), {} not shown, {} composed with GUI elements; "
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index f9f221f..9de5069 100644
+index d943861ea6ff6bfd8e691039551f0c69cd731c8a..5eaf54eb29ec634e0c3c9ed06711543b4c0f1658 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 @@ -25,6 +25,7 @@
@@ -413,7 +413,7 @@ index f9f221f..9de5069 100644
  #include "DVGuiLevel.h"
  #include "DVModeMove.h"
  #include "DVPathChoice.h"
-@@ -240,6 +241,13 @@ public:
+@@ -241,6 +242,13 @@ public:
      m_dvDiscards.fetch_add(1, std::memory_order_relaxed);
      m_dvStepSeeks.fetch_add(1, std::memory_order_relaxed);
    }
@@ -427,7 +427,7 @@ index f9f221f..9de5069 100644
    bool SetVideoOutput(const VideoPicture* picture) override;
    bool DestroyWindowSystem() override;
    //! A frame that is presented a frame ahead (see CDVAhead) is on the screen one refresh period
-@@ -632,6 +640,31 @@ private:
+@@ -636,6 +644,31 @@ private:
    //! Hades: a frame presented the way that waits that tells whether such frames miss their refresh
    //! (CDVAhead::PresentedWaiting()), and whether it missed its own
    void DVAheadWaited(bool late, double periodMs);
@@ -459,6 +459,3 @@ index f9f221f..9de5069 100644
    //! Hades: the fidelity step-down level of the next native Dolby Vision frame (see
    //! dvbridge_render_set_step()), of that kind of stream and that format (see CDVFrameLoad; 0: not
    //! known), with those levels that change anything for it: the one that the setting or
--- 
-2.53.0
-

@@ -1,0 +1,46 @@
+From e6ed2b1da96a5a761d1eaba2fae110b5af588fce Mon Sep 17 00:00:00 2001
+From: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+Date: Sat, 21 Nov 2026 05:47:14 +1000
+Subject: [PATCH] nfs4: fail a path walk whose first LOOKUP returns
+ NFS4ERR_SYMLINK
+
+When a LOOKUP in a path failed with NFS4ERR_SYMLINK, the client counted
+the successful LOOKUPs before it and truncated the path after that many
+components to READLINK the link. If the first LOOKUP was the one that
+failed, the count was 0 and the truncation overwrote the leading '/'.
+nfs4_allocate_op() then sized the op array for no components, but its
+fill loop starts at &path[1] and still emitted a LOOKUP for every
+component of the old path, writing past the array.
+
+That would mean the root of the mount is a symlink, which a server can
+not return. Fail it with -EFAULT like the other index mismatches.
+
+Reported-by: Kun-Wei Wu <kunweiwu2004@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+(cherry picked from commit e6ed2b1da96a5a761d1eaba2fae110b5af588fce)
+---
+ lib/nfs_v4.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/lib/nfs_v4.c b/lib/nfs_v4.c
+index 0adba68f09ba7c962617b5b80b1c81529d9b8ca5..1c561dcea85e82fc177665d2ad24cf01a55f3cd6 100644
+--- a/lib/nfs_v4.c
++++ b/lib/nfs_v4.c
+@@ -1777,6 +1777,16 @@ nfs4_lookup_path_1_cb(struct rpc_context *rpc, int status, void *command_data,
+          * the symlink and zero it out.
+          */
+         if (!resolve_link) {
++                /* The root can not be a symlink */
++                if (data->link.idx == 0) {
++                        nfs_set_error(nfs, "Symlink index does not "
++                                      "match path.");
++                        data->cb(-EFAULT, nfs, nfs_get_error(nfs),
++                                 data->private_data);
++                        free_nfs4_cb_data(data);
++                        free(path);
++                        return;
++                }
+                 tmp = path;
+                 for (i = 0; i < (int)data->link.idx; i++) {
+                         tmp = strchr(tmp + 1, '/');

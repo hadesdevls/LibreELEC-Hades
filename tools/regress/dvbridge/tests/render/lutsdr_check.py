@@ -19,10 +19,9 @@ import numpy as np
 
 STRIDE = 2
 # the largest difference allowed: a shader in highp interpolates in 32-bit floats from a table of 32-bit floats (as the
-# bridge: lut3d_check.py's 1e-6, 1/1000 of a code of 10 bits); Kodi's YUV shader of GLES 2.0 is mediump, and its
-# variable of the output takes the LUT's result in that precision, which a GPU may keep in 16-bit floats (Mesa's
-# software renderer does): half a step of a 16-bit float below 1.0 (2^-12, 1/16 of a code of 8 bits) more
-TOLERANCE = {"highp": 1e-6, "mediump": 2.0 ** -12 + 1e-6}
+# bridge: lut3d_check.py's 1e-6, 1/1000 of a code of 10 bits); every video shader of Kodi for GLES is highp where the
+# GPU has it (GL_FRAGMENT_PRECISION_HIGH, which Mesa has), the YUV shader of GLES 2.0 too
+TOLERANCE = {"highp": 1e-6}
 LIMITED = ((940.0 - 64.0) / 1023.0, 64.0 / 1023.0)
 
 

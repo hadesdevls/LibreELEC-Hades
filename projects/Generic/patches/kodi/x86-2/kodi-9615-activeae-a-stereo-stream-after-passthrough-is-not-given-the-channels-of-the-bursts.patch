@@ -1,0 +1,55 @@
+From 5dc4b4c544fa01ee4facaa68d4d9b5bc685bb8d3 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:34:04 +0000
+Subject: [PATCH] ActiveAE: a stereo stream after passthrough is not given the
+ channels of the bursts
+
+With the output in its default mode ("Optimized", AE_CONFIG_AUTO), a
+stereo stream that starts while the output still plays the end of a
+multichannel one keeps the multichannel format, so that the output is
+not opened again between the two (ApplySettingsToFormat(), "don't change
+from multi to stereo"). After passthrough, that format is the one of the
+bursts, whose channels have no speaker (AE_CH_RAW). The stereo stream was
+given them, which no resampler can mix to, and it was not heard until
+the engine had opened its output again.
+
+It happens wherever the player lets a stream that passed through play
+out and decodes the next one: a stereo file after a multichannel one
+that passed through, a broadcast whose sound changes from Dolby Digital
+to stereo, and passthrough turned off during a video with a stereo
+DTS-HD Master Audio track (its stream parser counts 4 channels).
+
+The format is now kept from multichannel PCM only, as the same function
+already does for a configuration kept on purpose (m_extKeepConfig, not
+after passthrough). Kodi has the same code.
+
+Tested on the real audio engine with a simulated HDMI output: a stereo
+stream after passthrough in 6 and in 4 channels opens the output in
+stereo and is heard; a stereo stream after PCM 5.1 keeps the output in
+5.1 and does not open it again, as before.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 5e28072..4959fe0 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2724,8 +2724,12 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+       }
+     }
+     // don't change from multi to stereo in AUTO mode
+-    else if ((settings.config == AE_CONFIG_AUTO) &&
+-              m_stats.GetWaterLevel() > 0 && m_internalFormat.m_channelLayout.Count() > 2)
++    // (Hades: from multichannel PCM. After passthrough the engine's format is that of the bursts,
++    // channels without a speaker (AE_CH_RAW): a stereo stream that started while the output
++    // still played them was mixed to those, which no resampler can do, and was not heard)
++    else if ((settings.config == AE_CONFIG_AUTO) && m_stats.GetWaterLevel() > 0 &&
++             m_internalFormat.m_channelLayout.Count() > 2 &&
++             m_internalFormat.m_dataFormat != AE_FMT_RAW)
+     {
+       format.m_channelLayout = m_internalFormat.m_channelLayout;
+     }
+-- 
+2.53.0
+

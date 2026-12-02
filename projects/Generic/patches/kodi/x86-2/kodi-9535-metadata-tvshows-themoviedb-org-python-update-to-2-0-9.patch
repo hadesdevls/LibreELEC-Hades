@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:30:00 +0000
+Subject: [PATCH] metadata.tvshows.themoviedb.org.python: update to 2.0.9
+
+After a change of the API of TMDb, the thumbs of the episodes and their
+ids for the ratings of IMDb were missing (2.0.8). A request for them
+that fails is made again, a search with a wrong year in the name of the
+folder no longer takes a spin-off, and an NFO with ids and a link is
+read for its link (2.0.9).
+
+The add-on as Kodi's official repository has it for Piers (the zip has
+the SHA-256 that the repository publishes,
+3841abba1df9c16101be3ad436a6a502c1ce7c4d4f488e212308a50a46de61db), the same
+folder as in xbmc/repo-scrapers, branch piers, commit
+f16a31737242414050e253ee14e1238805d1f440. By Team Kodi. Kodi's own tree,
+master included, has the version before.
+---
+ .../addon.xml                                 | 10 +--
+ .../changelog.txt                             |  8 ++
+ .../lib/api/tmdb.py                           | 86 +++++++++----------
+ .../lib/artwork.py                            |  3 +-
+ .../lib/scraper.py                            | 31 ++++---
+ 5 files changed, 75 insertions(+), 63 deletions(-)
+
+diff --git a/addons/metadata.tvshows.themoviedb.org.python/addon.xml b/addons/metadata.tvshows.themoviedb.org.python/addon.xml
+index b632b8b72d5aca64c56c454e7fa823630e493022..eab3a058265305c7142e839647e54c4a4cf13a75 100644
+--- a/addons/metadata.tvshows.themoviedb.org.python/addon.xml
++++ b/addons/metadata.tvshows.themoviedb.org.python/addon.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+ <addon id="metadata.tvshows.themoviedb.org.python"
+   name="TMDb TV Shows"
+-  version="2.0.7"
++  version="2.0.9"
+   provider-name="Team Kodi">
+   <requires>
+     <import addon="xbmc.python" version="3.0.1"/>
+@@ -10,10 +10,10 @@
+   <extension point="xbmc.metadata.scraper.tvshows" library="main.py"/>
+   <extension point="xbmc.addon.metadata">
+     <reuselanguageinvoker>true</reuselanguageinvoker>
+-    <news>2.0.6
+-- Show the season regular cast instead of everyone who ever appeared
+-- Fix episodes listing the whole series cast
+-- Fewer API calls when scraping a show
++    <news>2.0.9
++- Fix search matching a spin-off when the folder year is wrong
++- Retry episode thumbs and IDs when a request fails
++- Fix combination NFOs with unique IDs being treated as complete
+     </news>
+     <platform>all</platform>
+     <license>GPL-3.0-or-later</license>
+diff --git a/addons/metadata.tvshows.themoviedb.org.python/changelog.txt b/addons/metadata.tvshows.themoviedb.org.python/changelog.txt
+index 9025fb48b4902bc0f03d9be4a9af9be3a6b91f09..433b9eb00f3364dd1de5bc6df8c335f8f304e480 100644
+--- a/addons/metadata.tvshows.themoviedb.org.python/changelog.txt
++++ b/addons/metadata.tvshows.themoviedb.org.python/changelog.txt
+@@ -1,3 +1,11 @@
++2.0.9
++Fix search matching a spin-off when the folder year is wrong
++Retry episode thumbs and IDs when a request fails
++Fix combination NFOs with unique IDs being treated as complete
++
++2.0.8
++Fix missing episode thumbs and IMDb episode ratings after a TMDb API change
++
+ 2.0.7
+ Translation updates from Weblate
+ 
+diff --git a/addons/metadata.tvshows.themoviedb.org.python/lib/api/tmdb.py b/addons/metadata.tvshows.themoviedb.org.python/lib/api/tmdb.py
+index d74aafb5865d7c1246f0dba89543ad365983ff0b..65ccebc78687038d79834140ff8e3399fd1edf2f 100644
+--- a/addons/metadata.tvshows.themoviedb.org.python/lib/api/tmdb.py
++++ b/addons/metadata.tvshows.themoviedb.org.python/lib/api/tmdb.py
+@@ -244,57 +244,45 @@ class TmdbApi:
+     def _fetch_episode_extras(self, show_id, season_nums, all_seasons):
+         """Phase 2: Episode images and external_ids, two appends per episode."""
+         episodes = {}
+-        per_call = _MAX_APPENDS // 2
+-
++        pending = []
+         for snum in season_nums:
+             sd = all_seasons.get(snum)
+             if not sd:
+                 continue
+-            eps = sd.get('episodes', [])
+-            if not eps:
+-                continue
++            for e in sd.get('episodes', []):
++                if 'episode_number' in e:
++                    pending.append((snum, e['episode_number'], e))
+ 
+-            eps = [e for e in eps if 'episode_number' in e]
+-            ep_nums = [e['episode_number'] for e in eps]
+-            ep_by_num = {e['episode_number']: e for e in eps}
+-            i = 0
+-
+-            while i < len(ep_nums):
+-                batch = ep_nums[i:i + per_call]
+-
+-                appends = []
+-                for en in batch:
+-                    appends.extend([
+-                        'episode/{}/images'.format(en),
+-                        'episode/{}/external_ids'.format(en),
+-                    ])
+-
+-                data = self._get(
+-                    '/tv/{}/season/{}'.format(show_id, snum), {
+-                        'language': self._lang,
+-                        'append_to_response': ','.join(appends),
+-                        'include_image_language': self._img_lang,
+-                    }
+-                )
+-
+-                if not data:
+-                    i += len(batch)
+-                    continue
++        per_call = _MAX_APPENDS // 2
++        for i in range(0, len(pending), per_call):
++            batch = pending[i:i + per_call]
++            appends = []
++            for snum, en, _ in batch:
++                prefix = 'season/{}/episode/{}'.format(snum, en)
++                appends.extend([prefix + '/images', prefix + '/external_ids'])
+ 
+-                for en in batch:
+-                    base = ep_by_num.get(en)
+-                    if not base:
+-                        continue
+-                    ep = dict(base)
+-                    img = data.get('episode/{}/images'.format(en))
+-                    ext = data.get('episode/{}/external_ids'.format(en))
++            params = {
++                'language': self._lang,
++                'append_to_response': ','.join(appends),
++                'include_image_language': self._img_lang,
++            }
++            data = self._get('/tv/{}'.format(show_id), params)
++            if data is None:
++                data = self._get('/tv/{}'.format(show_id), params)
++
++            for snum, en, base in batch:
++                ep = dict(base)
++                if data is None:
++                    ep['_retry'] = True
++                else:
++                    prefix = 'season/{}/episode/{}'.format(snum, en)
++                    img = data.get(prefix + '/images')
++                    ext = data.get(prefix + '/external_ids')
+                     if img:
+                         ep['images'] = img
+                     if ext:
+                         ep['external_ids'] = ext
+-                    episodes[(snum, en)] = ep
+-
+-                i += len(batch)
++                episodes[(snum, en)] = ep
+ 
+         return episodes
+ 
+@@ -327,12 +315,12 @@ class TmdbApi:
+                     ep['overview'] = en_ep['overview']
+ 
+     def get_episode(self, show_id, season_num, episode_num):
+-        """Cache-first episode read. Single API call on cache miss."""
++        """Cache-first episode read, one API call on a miss or a failed prefetch batch."""
+         show_id = str(show_id)
+         cached = _cache.get(show_id, {}).get('episodes', {}).get(
+             (season_num, episode_num)
+         )
+-        if cached:
++        if cached and not cached.get('_retry'):
+             return cached
+ 
+         data = self._get(
+@@ -344,9 +332,15 @@ class TmdbApi:
+                 'include_image_language': self._img_lang,
+             }
+         )
+-        if data:
+-            entry = _cache.setdefault(show_id, {})
+-            entry.setdefault('episodes', {})[(season_num, episode_num)] = data
++        if not data:
++            return cached
++        if cached:
++            del cached['_retry']
++            cached['images'] = data.get('images', {})
++            cached['external_ids'] = data.get('external_ids', {})
++            return cached
++        entry = _cache.setdefault(show_id, {})
++        entry.setdefault('episodes', {})[(season_num, episode_num)] = data
+         return data
+ 
+     def get_cached_episodes(self, show_id):
+diff --git a/addons/metadata.tvshows.themoviedb.org.python/lib/artwork.py b/addons/metadata.tvshows.themoviedb.org.python/lib/artwork.py
+index 5f89367b65416d59bf820fcfeb4a057b31a54afb..d7808c86dd665cd9c8d17728265ed5aa5e020b3e 100644
+--- a/addons/metadata.tvshows.themoviedb.org.python/lib/artwork.py
++++ b/addons/metadata.tvshows.themoviedb.org.python/lib/artwork.py
+@@ -183,9 +183,10 @@ def _byte_cost(entry):
+         # <thumb colors="" preview="">URL</thumb>\n
+         # setAvailableFanart only receives {'image': url}, Kodi stores preview=""
+         return 36 + len(entry['url'])
+-    # <thumb spoof="" cache="" [season="N" type="season" ]aspect="TYPE" preview="PREVIEW">URL</thumb>
++    # <thumb spoof="" cache="" aspect="TYPE" preview="PREVIEW">URL</thumb>
+     cost = 54 + len(entry['art_type']) + len(entry['preview']) + len(entry['url'])
+     if entry['season'] is not None:
++        # plus season="N" type="season"
+         cost += 24 + len(str(entry['season']))
+     return cost
+ 
+diff --git a/addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py b/addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py
+index 5f85db6ddd91a7f57067c13ac4517fe08184f309..ac81d130eed2f8e194e9bf16e89e280cf5a35d8e 100644
+--- a/addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py
++++ b/addons/metadata.tvshows.themoviedb.org.python/lib/scraper.py
+@@ -37,6 +37,7 @@ _NFO_IMDB = re.compile(r'imdb\.com/title/(tt\d+)')
+ _NFO_NAMED_SEASON = re.compile(
+     r'<namedseason\s+number="(\d+)">([^<]+)</namedseason>'
+ )
++_NFO_ROOT_END = re.compile(r'</(?:tvshow|episodedetails)\s*>')
+ 
+ _RE_PARAGRAPH = re.compile(r'</p>\s*<p>')
+ _RE_HTML_TAG = re.compile(r'<[^>]+>')
+@@ -128,17 +129,18 @@ def _find(handle, api, params, _settings):
+         elif len(inner) == 4 and inner.isdigit() and not year:
+             year = inner
+ 
++    query_lower = clean_title.lower()
++
+     # Search by external ID if title looks like one
+     results = _search_by_external_id(api, clean_title)
+     if results is None:
+         results = api.search_shows(clean_title, year)
+-        # Year might be off-by-one in folder name, retry unfiltered
+-        if not results and year:
++        # a wrong year returns nothing, or only alternative-title matches
++        if year and not any(_named_like(query_lower, s) for s in results):
+             results = api.search_shows(clean_title)
+ 
+     # Sort by title similarity + year proximity so Kodi auto-selects best match
+     query_year = int(year) if year and year.isdigit() else 0
+-    query_lower = clean_title.lower()
+     for show in results:
+         show['_relevance'] = _search_relevance(
+             show.get('name', ''), show.get('original_name', ''),
+@@ -332,12 +334,6 @@ def _getartwork(handle, api, params, settings):
+ 
+ def _nfo_url(handle, params):
+     nfo = params.get('nfo', '')
+-
+-    # Kodi handles complete NFOs (with <uniqueid>) itself, skip
+-    if '<uniqueid' in nfo:
+-        xbmcplugin.endOfDirectory(handle)
+-        return
+-
+     show_id, provider, ep_grouping, named_seasons = _parse_nfo(nfo)
+     log.debug('NfoUrl: id={}, provider={}, ep_group={}'.format(
+         show_id, provider, ep_grouping or 'none'))
+@@ -405,9 +401,15 @@ def _title_match(q, t):
+     return 0.0
+ 
+ 
++def _named_like(query_lower, show):
++    """Whether a search hit is called what the query asked for, in either name."""
++    return bool(_title_relevance(query_lower, show.get('name', ''))
++                or _title_relevance(query_lower, show.get('original_name', '')))
++
++
+ def _search_relevance(name, original_name, first_air_date, query_lower,
+                       query_year, origin_country=None, country_hint=''):
+-    """Score title + year + country match. Range roughly -0.6 to 3.0."""
++    """Score title + year + country match. Range roughly -0.6 to 2.5."""
+     title_score = _title_relevance(query_lower, name)
+     if original_name:
+         alt = _title_relevance(query_lower, original_name)
+@@ -418,7 +420,8 @@ def _search_relevance(name, original_name, first_air_date, query_lower,
+     if query_year and has_date:
+         try:
+             result_year = int(first_air_date[:4])
+-            year_score = max(0.0, 1.0 - 0.5 * abs(query_year - result_year))
++            # never reaches the weakest title tier
++            year_score = max(0.0, 0.5 - 0.25 * abs(query_year - result_year))
+         except ValueError:
+             pass
+     # Stub entries with no air date rank below complete entries
+@@ -532,6 +535,7 @@ def _resolve_episode_guide(api, params):
+                  'refresh the show to update'.format(base))
+         ep_group = parts[1] if len(parts) > 1 else ''
+         return base, ep_group
++    log.info('episodeguide is not a TMDb guide, update tvshow.nfo: {}'.format(base[:80]))
+     return '', ''
+ 
+ 
+@@ -541,6 +545,11 @@ def _parse_nfo(nfo):
+     for match in _NFO_NAMED_SEASON.finditer(nfo):
+         named_seasons[int(match.group(1))] = match.group(2)
+ 
++    # URLs inside the XML are data (episodeguide, thumbs); a scrape URL follows the root
++    ends = list(_NFO_ROOT_END.finditer(nfo))
++    if ends:
++        nfo = nfo[ends[-1].end():]
++
+     match = _NFO_TMDB.search(nfo)
+     if match:
+         return match.group(1), 'tmdb', match.group(2) or '', named_seasons

@@ -1,0 +1,888 @@
+From 28ba87a977128e784689ca305dad9e2fcc46e6dd Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:35:42 +0000
+Subject: [PATCH] ActiveAE: multichannel PCM to one output whatever its display
+ declares (expert setting, off)
+
+A display, or an adaptor in front of a receiver, may declare fewer
+channels of PCM than the chain takes: issue #41, an EDID that a
+converter cut to LPCM 2.0 in front of a 5.1 receiver. There are two
+limits. "Limit PCM to what the display declares" turns Kodi's off for
+every output; the kernel still opens the HDMI device for no more
+channels than the ELD declares, and Kodi logged "Unable to open the
+required number of channels".
+
+"Multichannel PCM whatever the display declares (this output)"
+(audiooutput.hadesbeyondeld, System > Audio, expert level, off by
+default) is kept for the audio output in use when it is turned on and
+the display that output has then (audiooutput.hadesbeyondeldoutput,
+hidden). There, and only there, PCM goes out in the channels of
+"Number of channels" whatever the display declares, and the ALSA sink
+asks the kernel for them: it writes the "Playback Channels Beyond ELD"
+control of the PCM device (3 to 8; linux-9871 of LibreELEC Hades) just
+before it opens the output, opening it again where the control held
+another value, and writes 0 back once it is open, so that the control
+changes nothing whenever Kodi is not opening that output. A control
+left at another value is set back to 0 at the next open of the device.
+Another output, or another display on the same output, keeps the
+limits of its display; turned off, the output kept is forgotten. Its
+help warns, in its four languages, that a chain that does not take
+those channels is silent or mixed wrong, and the log says so whenever
+it applies, why it does not where it is on for another output or
+display, and when the kernel has no such control. Passthrough, sample
+rates and bits do not change.
+
+On the simulated HDMI output with the real engine, a display of LPCM 2
+and "Number of channels" at 5.1: turned on, a 5.1 track opened the
+output in 2 channels before and in 6 now, with 6 asked of the kernel;
+off, kept for another output, or kept for this output with another
+display, 2 channels and nothing asked, as before. The steps around an
+open and the output kept are covered by TestActiveAEBeyondEld.
+---
+ .../resources/strings.po                      |  12 ++
+ .../resource.language.en_gb/strings.po        |  12 ++
+ .../resource.language.es_ar/strings.po        |  12 ++
+ .../resource.language.es_es/strings.po        |  12 ++
+ .../resource.language.es_mx/strings.po        |  12 ++
+ system/settings/settings.xml                  |  20 +++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 115 ++++++++++++++++-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |   5 +
+ .../Engines/ActiveAE/ActiveAEBeyondEld.h      |  89 +++++++++++++
+ .../Engines/ActiveAE/ActiveAESettings.cpp     |   1 +
+ xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp   | 119 ++++++++++++++++++
+ .../AudioEngine/Sinks/test/CMakeLists.txt     |   3 +-
+ .../Sinks/test/TestActiveAEBeyondEld.cpp      | 110 ++++++++++++++++
+ .../AudioEngine/Utils/AEChannelsBeyondEld.h   | 109 ++++++++++++++++
+ xbmc/settings/Settings.h                      |   5 +
+ 15 files changed, 633 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h
+ create mode 100644 xbmc/cores/AudioEngine/Sinks/test/TestActiveAEBeyondEld.cpp
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AEChannelsBeyondEld.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 785c85a..af159b2 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29153,3 +29153,15 @@ msgstr ""
+ msgctxt "#63461"
+ msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
+ msgstr ""
++
++#. Hades: label of setting "audiooutput.hadesbeyondeld"; translated in Estuary (#55462)
++#: system/settings/settings.xml
++msgctxt "#63462"
++msgid "Multichannel PCM whatever the display declares (this output)"
++msgstr ""
++
++#. Hades: help of setting "audiooutput.hadesbeyondeld"; translated in Estuary (#55463)
++#: system/settings/settings.xml
++msgctxt "#63463"
++msgid "Off (the default): sound that Hades decodes goes out in no more channels of PCM than the display declares, with 'Limit PCM to what the display declares'. On: for the audio output in use now and the display it has, PCM goes out in the channels of 'Number of channels' whatever the display declares, and the system is asked to open the output for them. It is for an adaptor, or a display, that declares stereo in front of a receiver that takes 5.1 or 7.1. It does not apply to another output, nor to another display on this one: turn it off and on again there. Warning: if the display, adaptor or receiver does not take those channels, the sound is silent or mixed wrong. Passthrough, sample rates and bits do not change."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 0855529..302fc62 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7005,3 +7005,15 @@ msgstr ""
+ msgctxt "#55461"
+ msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
+ msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
++msgctxt "#55462"
++msgid "Multichannel PCM whatever the display declares (this output)"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: help of setting "audiooutput.hadesbeyondeld" (core #63463)
++msgctxt "#55463"
++msgid "Off (the default): sound that Hades decodes goes out in no more channels of PCM than the display declares, with 'Limit PCM to what the display declares'. On: for the audio output in use now and the display it has, PCM goes out in the channels of 'Number of channels' whatever the display declares, and the system is asked to open the output for them. It is for an adaptor, or a display, that declares stereo in front of a receiver that takes 5.1 or 7.1. It does not apply to another output, nor to another display on this one: turn it off and on again there. Warning: if the display, adaptor or receiver does not take those channels, the sound is silent or mixed wrong. Passthrough, sample rates and bits do not change."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index e722f5e..8c5a043 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -6811,3 +6811,15 @@ msgstr "Colocar el sonido en paso directo al empezar (prueba)"
+ msgctxt "#55461"
+ msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
+ msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía de AC-3, E-AC-3, DTS y TrueHD en paso directo se mide durante una fracción de segundo, y mientras tanto su sonido sale como silencio. Activado: el primer paquete se coloca frente a la imagen al salir, con una pausa tan larga como el error, y ese sonido no se pierde. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado. El PCM no cambia."
++
++#: system/settings/settings.xml
++#. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
++msgctxt "#55462"
++msgid "Multichannel PCM whatever the display declares (this output)"
++msgstr "PCM multicanal diga lo que diga la pantalla (esta salida)"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "audiooutput.hadesbeyondeld" (core #63463)
++msgctxt "#55463"
++msgid "Off (the default): sound that Hades decodes goes out in no more channels of PCM than the display declares, with 'Limit PCM to what the display declares'. On: for the audio output in use now and the display it has, PCM goes out in the channels of 'Number of channels' whatever the display declares, and the system is asked to open the output for them. It is for an adaptor, or a display, that declares stereo in front of a receiver that takes 5.1 or 7.1. It does not apply to another output, nor to another display on this one: turn it off and on again there. Warning: if the display, adaptor or receiver does not take those channels, the sound is silent or mixed wrong. Passthrough, sample rates and bits do not change."
++msgstr "Desactivado (el valor por defecto): el sonido que decodifica Hades sale en no más canales de PCM de los que declara la pantalla, con 'Limitar el PCM a lo que declara la pantalla'. Activado: para la salida de audio en uso ahora y la pantalla que tiene, el PCM sale en los canales de 'Número de canales' diga lo que diga la pantalla, y se pide al sistema que abra la salida para ellos. Es para un adaptador, o una pantalla, que declara estéreo delante de un receptor que admite 5.1 o 7.1. No se aplica a otra salida ni a otra pantalla en esta: desactivalo y volvé a activarlo allí. Atención: si la pantalla, el adaptador o el receptor no admiten esos canales, el sonido sale mudo o mal mezclado. El paso directo, las frecuencias de muestreo y los bits no cambian."
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index a95e683..42836bf 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -6819,3 +6819,15 @@ msgstr "Colocar el sonido en paso directo al empezar (prueba)"
+ msgctxt "#55461"
+ msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
+ msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía de AC-3, E-AC-3, DTS y TrueHD en paso directo se mide durante una fracción de segundo, y mientras tanto su sonido sale como silencio. Activado: el primer paquete se coloca frente a la imagen al salir, con una pausa tan larga como el error, y ese sonido no se pierde. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado. El PCM no cambia."
++
++#: system/settings/settings.xml
++#. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
++msgctxt "#55462"
++msgid "Multichannel PCM whatever the display declares (this output)"
++msgstr "PCM multicanal diga lo que diga la pantalla (esta salida)"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "audiooutput.hadesbeyondeld" (core #63463)
++msgctxt "#55463"
++msgid "Off (the default): sound that Hades decodes goes out in no more channels of PCM than the display declares, with 'Limit PCM to what the display declares'. On: for the audio output in use now and the display it has, PCM goes out in the channels of 'Number of channels' whatever the display declares, and the system is asked to open the output for them. It is for an adaptor, or a display, that declares stereo in front of a receiver that takes 5.1 or 7.1. It does not apply to another output, nor to another display on this one: turn it off and on again there. Warning: if the display, adaptor or receiver does not take those channels, the sound is silent or mixed wrong. Passthrough, sample rates and bits do not change."
++msgstr "Desactivado (el valor por defecto): el sonido que decodifica Hades sale en no más canales de PCM de los que declara la pantalla, con 'Limitar el PCM a lo que declara la pantalla'. Activado: para la salida de audio en uso ahora y la pantalla que tiene, el PCM sale en los canales de 'Número de canales' diga lo que diga la pantalla, y se pide al sistema que abra la salida para ellos. Es para un adaptador, o una pantalla, que declara estéreo delante de un receptor que admite 5.1 o 7.1. No se aplica a otra salida ni a otra pantalla en esta: desactívalo y vuelve a activarlo allí. Atención: si la pantalla, el adaptador o el receptor no admiten esos canales, el sonido sale mudo o mal mezclado. El paso directo, las frecuencias de muestreo y los bits no cambian."
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 7f4e72e..7f35720 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -6819,3 +6819,15 @@ msgstr "Colocar el sonido en paso directo al empezar (prueba)"
+ msgctxt "#55461"
+ msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of AC-3, E-AC-3, DTS and TrueHD that are passed through is measured over a fraction of a second, and their sound goes out as silence meanwhile. On: the first packet is placed against the picture as it goes out, with a pause as long as the error, and that sound is not lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. PCM does not change."
+ msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía de AC-3, E-AC-3, DTS y TrueHD en paso directo se mide durante una fracción de segundo, y mientras tanto su sonido sale como silencio. Activado: el primer paquete se coloca frente a la imagen al salir, con una pausa tan larga como el error, y ese sonido no se pierde. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado. El PCM no cambia."
++
++#: system/settings/settings.xml
++#. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
++msgctxt "#55462"
++msgid "Multichannel PCM whatever the display declares (this output)"
++msgstr "PCM multicanal diga lo que diga la pantalla (esta salida)"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "audiooutput.hadesbeyondeld" (core #63463)
++msgctxt "#55463"
++msgid "Off (the default): sound that Hades decodes goes out in no more channels of PCM than the display declares, with 'Limit PCM to what the display declares'. On: for the audio output in use now and the display it has, PCM goes out in the channels of 'Number of channels' whatever the display declares, and the system is asked to open the output for them. It is for an adaptor, or a display, that declares stereo in front of a receiver that takes 5.1 or 7.1. It does not apply to another output, nor to another display on this one: turn it off and on again there. Warning: if the display, adaptor or receiver does not take those channels, the sound is silent or mixed wrong. Passthrough, sample rates and bits do not change."
++msgstr "Desactivado (el valor por defecto): el sonido que decodifica Hades sale en no más canales de PCM de los que declara la pantalla, con 'Limitar el PCM a lo que declara la pantalla'. Activado: para la salida de audio en uso ahora y la pantalla que tiene, el PCM sale en los canales de 'Número de canales' diga lo que diga la pantalla, y se pide al sistema que abra la salida para ellos. Es para un adaptador, o una pantalla, que declara estéreo delante de un receptor que admite 5.1 o 7.1. No se aplica a otra salida ni a otra pantalla en esta: desactívalo y vuelve a activarlo allí. Atención: si la pantalla, el adaptador o el receptor no admiten esos canales, el sonido sale mudo o mal mezclado. El paso directo, las frecuencias de muestreo y los bits no cambian."
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 9c65d10..d993547 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -5811,6 +5811,26 @@
+           </dependencies>
+           <control type="toggle" />
+         </setting>
++        <!-- Hades: multichannel PCM to the output in use when it is turned on, whatever its display
++             declares (CActiveAE::ChannelsBeyondDisplay(); issue #41) -->
++        <setting id="audiooutput.hadesbeyondeld" type="boolean" label="63462" help="63463">
++          <level>3</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="visible" on="property" name="aesettingvisible" setting="audiooutput.audiodevice">audiooutput.channels</dependency>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
++        <!-- Hades: the output that it is kept for (ActiveAE::INTERNAL::BeyondEldOutput) -->
++        <setting id="audiooutput.hadesbeyondeldoutput" type="string">
++          <visible>false</visible>
++          <level>4</level>
++          <default></default>
++          <constraints>
++            <allowempty>true</allowempty>
++          </constraints>
++          <control type="edit" format="string" />
++        </setting>
+         <setting id="audiooutput.config" type="integer" label="337" help="36361">
+           <level>2</level>
+           <default>2</default>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index e1dd544..a75bf47 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -8,17 +8,19 @@
+ 
+ #include "ActiveAE.h"
+ 
++#include "ActiveAEBeyondEld.h"
+ #include "ActiveAEDeviceChange.h"
+ #include "ActiveAEFollowDisplay.h"
+ #include "ActiveAEKeptOutputs.h"
+ #include "ActiveAESettings.h"
+ #include "ActiveAESound.h"
+-#include "ActiveAESyncLanding.h"
+ #include "ActiveAEStream.h"
++#include "ActiveAESyncLanding.h"
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/AEResampleFactory.h"
+ #include "cores/AudioEngine/Encoders/AEEncoderFFmpeg.h"
+ #include "cores/AudioEngine/Interfaces/IAudioCallback.h"
++#include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
+ #include "cores/AudioEngine/Utils/AEPcmChannels.h"
+ #include "cores/AudioEngine/Utils/AEStreamData.h"
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+@@ -4733,8 +4735,12 @@ void CActiveAE::LimitChannelsToDisplay()
+   const bool fromDisplay = (!advanced || advanced->m_audioPcmChannelsFromEld) &&
+                            (!settings || settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESPCMLIMIT));
+   m_channelsSetting = m_settings.channels;
++  // Hades: not for the output that "Multichannel PCM whatever the display declares" is on for
++  // (ChannelsBeyondDisplay())
++  const bool beyond = ChannelsBeyondDisplay();
+   bool kept = false;
+-  const unsigned int most = fromDisplay ? DisplayAudioOf(m_settings.device, &kept).pcm : 0;
++  const unsigned int most =
++      fromDisplay && !beyond ? DisplayAudioOf(m_settings.device, &kept).pcm : 0;
+   const int limited = AE::PCM::LimitLayout(m_settings.channels, most);
+   // in the log when it changes
+   const std::string told = limited != m_settings.channels
+@@ -4757,6 +4763,111 @@ void CActiveAE::LimitChannelsToDisplay()
+                 AE::PCM::ChannelsOfLayout(m_settings.channels));
+   }
+   m_settings.channels = limited;
++
++  // Hades: and the kernel is asked to open the output for them (AE::PCM::CChannelsBeyondEld; 0, as
++  // its display says)
++  const AESinkDevice dev = CAESinkFactory::ParseDevice(m_settings.device);
++  AE::PCM::CChannelsBeyondEld::Clear();
++  if (beyond)
++    AE::PCM::CChannelsBeyondEld::Set(
++        dev.name, AE::PCM::BeyondEldValue(AE::PCM::ChannelsOfLayout(m_settings.channels)));
++}
++
++// Hades: "Multichannel PCM whatever the display declares" (audiooutput.hadesbeyondeld, System >
++// Audio, expert level, off by default; issue #41: an adaptor whose EDID declares LPCM 2.0 in front
++// of a 5.1 receiver). Turned on, it is kept for the audio output in use then and the display that
++// output has (INTERNAL::BeyondEldOutput, in audiooutput.hadesbeyondeldoutput), and applies only
++// there: PCM goes out in the channels of "Number of channels" whatever the display declares
++// (LimitChannelsToDisplay()), and the ALSA sink asks the kernel for them ("Playback Channels Beyond
++// ELD", linux-9871; CAESinkALSA::Initialize()). Turned off, the output kept is forgotten. Its help
++// warns that a chain that does not take those channels is silent or mixed wrong; the log says so
++// whenever it applies, and why it does not where it is on for another output or display.
++bool CActiveAE::ChannelsBeyondDisplay()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings)
++    return false;
++
++  const AESinkDevice dev = CAESinkFactory::ParseDevice(m_settings.device);
++  const std::string key = dev.driver + ':' + dev.name;
++  KODI::UTILS::DisplayIdentity now;
++  for (const auto& [listed, info] : m_sink.ListedOutputs())
++  {
++    if (listed == key && info.m_display == CAEDeviceInfo::Display::PRESENT)
++      now = info.m_displayIdentity;
++  }
++  now.output.clear();
++
++  const std::string text = settings->GetString(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDELDOUTPUT);
++  INTERNAL::BeyondEldWhy why = INTERNAL::BeyondEldWhy::OFF;
++  std::optional<INTERNAL::BeyondEldOutput> kept;
++  if (!settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDELD))
++  {
++    if (!text.empty())
++    {
++      settings->SetString(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDELDOUTPUT, "");
++      settings->Save();
++    }
++  }
++  else
++  {
++    kept = INTERNAL::ParseBeyondEld(text);
++    if (!kept &&
++        INTERNAL::BeyondEldApplies({key, now}, key, now) == INTERNAL::BeyondEldWhy::APPLIES)
++    {
++      // (turned on now: for the output in use, and its display)
++      kept = INTERNAL::BeyondEldOutput{key, now};
++      settings->SetString(CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDELDOUTPUT,
++                          INTERNAL::BeyondEldText(*kept));
++      settings->Save();
++    }
++    why = kept ? INTERNAL::BeyondEldApplies(*kept, key, now) : INTERNAL::BeyondEldWhy::NO_OUTPUT;
++  }
++
++  // in the log when it changes
++  const std::string told =
++      why == INTERNAL::BeyondEldWhy::OFF
++          ? std::string()
++          : key + '|' + std::to_string(static_cast<int>(why)) + '|' + text + '|' + now.Describe();
++  if (told != m_beyondEldTold)
++  {
++    m_beyondEldTold = told;
++    const std::string keptFor =
++        kept ? "'" + kept->device + "' (" +
++                   (kept->identity.Known() ? kept->identity.Describe()
++                                           : std::string("no display named")) +
++                   ")"
++             : std::string("no output");
++    switch (why)
++    {
++      case INTERNAL::BeyondEldWhy::APPLIES:
++        CLog::Log(LOGWARNING,
++                  "ActiveAE - \"Multichannel PCM whatever the display declares\" is on for '{}' "
++                  "({}): PCM goes out in the channels of \"Number of channels\", whatever its "
++                  "display declares, and the kernel is asked to open the output for them; if the "
++                  "display, adaptor or receiver does not take them, the sound is silent or mixed "
++                  "wrong",
++                  key, now.Known() ? now.Describe() : std::string("no display named now"));
++        break;
++      case INTERNAL::BeyondEldWhy::OTHER_OUTPUT:
++      case INTERNAL::BeyondEldWhy::OTHER_DISPLAY:
++        CLog::Log(LOGINFO,
++                  "ActiveAE - \"Multichannel PCM whatever the display declares\" is on for {}, "
++                  "not for the audio output in use, '{}' ({}): its PCM keeps the channels its "
++                  "display declares (turn the setting off and on again to keep it for this output)",
++                  keptFor, key, now.Known() ? now.Describe() : std::string("no display named now"));
++        break;
++      case INTERNAL::BeyondEldWhy::NO_OUTPUT:
++        CLog::Log(LOGINFO,
++                  "ActiveAE - \"Multichannel PCM whatever the display declares\" is on, and no "
++                  "audio output is in use to keep it for");
++        break;
++      case INTERNAL::BeyondEldWhy::OFF:
++        break;
++    }
++  }
++  return why == INTERNAL::BeyondEldWhy::APPLIES;
+ }
+ 
+ // Hades: PCM goes out in 16 bits to a display that declares PCM of fewer than 24 bits
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 26a1974..5390a40 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -408,6 +408,9 @@ protected:
+   //! Hades: m_settings.channels limited to the channels of PCM that the display of the device takes
+   //! (see the definition)
+   void LimitChannelsToDisplay();
++  //! Hades: whether "Multichannel PCM whatever the display declares" applies to the audio output in
++  //! use (see the definition)
++  bool ChannelsBeyondDisplay();
+   //! Hades: m_settings.pcmIn16Bits, by the bits of PCM that the display of the device takes (see the
+   //! definition)
+   void LimitBitsToDisplay();
+@@ -522,6 +525,8 @@ protected:
+   //! What LimitChannelsToDisplay() last logged (device, setting and channels), empty when it did
+   //! not limit anything
+   std::string m_channelsLimitTold;
++  //! What ChannelsBeyondDisplay() last logged, empty while the setting is off
++  std::string m_beyondEldTold;
+   //! What LimitBitsToDisplay() last logged (device and bits), empty when it did not limit anything
+   std::string m_bitsLimitTold;
+   //! What ApplySettingsToFormat() last logged of a rate of PCM that the display does not take
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h
+new file mode 100644
+index 0000000..979160f
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h
+@@ -0,0 +1,89 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "ActiveAEFollowDisplay.h"
++#include "utils/DisplayIdentity.h"
++
++#include <optional>
++#include <string>
++
++/*!
++ * Hades: the output that "Multichannel PCM whatever the display declares"
++ * (audiooutput.hadesbeyondeld, issue #41; cores/AudioEngine/Utils/AEChannelsBeyondEld.h) is kept
++ * for: the audio output in use when it was turned on, and the display that output had then
++ * (audiooutput.hadesbeyondeldoutput, hidden). It is for that output alone: another output, or the
++ * same output with another display, keeps the limits of its display, so that a TV plugged in later
++ * is not sent channels it may not take.
++ */
++namespace ActiveAE::INTERNAL
++{
++struct BeyondEldOutput
++{
++  //! "driver:name"
++  std::string device;
++  //! its display then; maker 0, not known (the output named no display)
++  KODI::UTILS::DisplayIdentity identity;
++};
++
++//! The text kept in the setting: as RememberedText() where the display is known, else "@" and the
++//! device
++inline std::string BeyondEldText(const BeyondEldOutput& output)
++{
++  if (output.identity.Known())
++  {
++    RememberedDisplay remembered{output.device, output.identity};
++    remembered.identity.output.clear();
++    return RememberedText(remembered);
++  }
++  return '@' + output.device;
++}
++
++//! The output from its text (BeyondEldText()); none for an empty text or one that is not of that
++//! form
++inline std::optional<BeyondEldOutput> ParseBeyondEld(const std::string& text)
++{
++  if (text.size() > 1 && text.front() == '@')
++    return BeyondEldOutput{text.substr(1), {}};
++  const std::optional<RememberedDisplay> remembered = ParseRemembered(text);
++  if (!remembered)
++    return std::nullopt;
++  return BeyondEldOutput{remembered->device, remembered->identity};
++}
++
++//! Why the setting does or does not apply to the output in use (for the log)
++enum class BeyondEldWhy
++{
++  OFF, //!< the setting is off
++  APPLIES,
++  NO_OUTPUT, //!< no output in use names a device ("Default" of no driver)
++  OTHER_OUTPUT, //!< it was turned on for another output
++  OTHER_DISPLAY, //!< the output in use has another display than the one it had then
++};
++
++/*!
++ * \brief Whether the setting applies to the output in use
++ * \param kept the output it was turned on for
++ * \param device the output in use, "driver:name"
++ * \param now the display of that output now; maker 0 when it names none at this moment (as during
++ *        a change of display mode): the same output is taken as the same then
++ */
++inline BeyondEldWhy BeyondEldApplies(const BeyondEldOutput& kept,
++                                     const std::string& device,
++                                     const KODI::UTILS::DisplayIdentity& now)
++{
++  if (device.empty() || device.front() == ':' || device.back() == ':')
++    return BeyondEldWhy::NO_OUTPUT;
++  if (kept.device != device)
++    return BeyondEldWhy::OTHER_OUTPUT;
++  if (kept.identity.Known() && now.Known() && !KODI::UTILS::SameDisplay(kept.identity, now))
++    return BeyondEldWhy::OTHER_DISPLAY;
++  return BeyondEldWhy::APPLIES;
++}
++} // namespace ActiveAE::INTERNAL
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+index cf4d1ac..1de04b2 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESettings.cpp
+@@ -61,6 +61,7 @@ CActiveAESettings::CActiveAESettings(CActiveAE &ae) : m_audioEngine(ae)
+              CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME,
+              CSettings::SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK,
+              CSettings::SETTING_AUDIOOUTPUT_HADESPCMLIMIT,
++             CSettings::SETTING_AUDIOOUTPUT_HADESBEYONDELD,
+              CSettings::SETTING_AUDIOOUTPUT_HADESSURROUNDTODOLBY,
+              CSettings::SETTING_AUDIOOUTPUT_HADESLIGHTFORSOUND,
+              CSettings::SETTING_AUDIOOUTPUT_HADESPLACESTART});
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index a32312c..4a83c0b 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -14,6 +14,7 @@
+ #ifndef HAVE_X11
+ #include "cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.h"
+ #endif
++#include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
+ #include "cores/AudioEngine/Utils/AEELDParser.h"
+ #include "cores/AudioEngine/Utils/AEPcmChannels.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+@@ -143,6 +144,41 @@ void AskDisplayPcm(int cardNr, int device, CAEDeviceInfo& info, snd_config_t* co
+   // (snd_hctl_close() also closes ctlhandle)
+   snd_hctl_close(hctl);
+ }
++
++/*!
++ * rief Hades: reads or writes the "Playback Channels Beyond ELD" control of a PCM device of the
++ *        HDA HDMI codec (AE::PCM::BEYOND_ELD_CONTROL, linux-9871)
++ * \param write the value to write; nullptr to read it into value
++ * eturn false when the card has no such control for that device, or it could not be read or
++ *         written
++ */
++bool BeyondEldControl(int cardNr, int device, unsigned int& value, const unsigned int* write)
++{
++  snd_ctl_t* ctl = nullptr;
++  const std::string hw = "hw:" + std::to_string(cardNr);
++  if (snd_ctl_open(&ctl, hw.c_str(), 0) != 0)
++    return false;
++  snd_ctl_elem_value_t* control;
++  snd_ctl_elem_value_alloca(&control);
++  memset(control, 0, snd_ctl_elem_value_sizeof());
++  snd_ctl_elem_value_set_interface(control, SND_CTL_ELEM_IFACE_PCM);
++  snd_ctl_elem_value_set_name(control, AE::PCM::BEYOND_ELD_CONTROL);
++  snd_ctl_elem_value_set_device(control, device);
++  bool done;
++  if (write)
++  {
++    snd_ctl_elem_value_set_integer(control, 0, *write);
++    done = snd_ctl_elem_write(ctl, control) >= 0;
++  }
++  else
++  {
++    done = snd_ctl_elem_read(ctl, control) >= 0;
++    if (done)
++      value = static_cast<unsigned int>(std::max(0L, snd_ctl_elem_value_get_integer(control, 0)));
++  }
++  snd_ctl_close(ctl);
++  return done;
++}
+ } // unnamed namespace
+ 
+ #define ALSA_OPTIONS (SND_PCM_NO_AUTO_FORMAT | SND_PCM_NO_AUTO_CHANNELS | SND_PCM_NO_AUTO_RESAMPLE)
+@@ -673,6 +709,82 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
+     return false;
+   }
+ 
++  // Hades: "Multichannel PCM whatever the display declares" (AEChannelsBeyondEld.h): the kernel of
++  // LibreELEC Hades reads the channels it may open an HDMI output for beyond its display when the
++  // output is opened. Kodi writes them just before (opening the output again where the control held
++  // another value at this first open), and 0 back once it is open; 0, the value that changes
++  // nothing, is written back too where it held something else (Kodi stopped in between).
++  int beyondCard = -1;
++  int beyondDevice = -1;
++  AE::PCM::BeyondEldSteps beyond;
++  {
++    snd_pcm_info_t* pcminfo;
++    snd_pcm_info_alloca(&pcminfo);
++    memset(pcminfo, 0, snd_pcm_info_sizeof());
++    unsigned int held = 0;
++    const unsigned int asked = m_passthrough ? 0 : AE::PCM::CChannelsBeyondEld::Get(m_initDevice);
++    if (snd_pcm_info(m_pcm, pcminfo) == 0)
++    {
++      beyondCard = snd_pcm_info_get_card(pcminfo);
++      beyondDevice = snd_pcm_info_get_device(pcminfo);
++    }
++    const bool there = beyondCard >= 0 && beyondDevice >= 0 &&
++                       BeyondEldControl(beyondCard, beyondDevice, held, nullptr);
++    beyond = AE::PCM::StepsForOpen(there, held, asked);
++    if (asked > 0 && !there)
++      CLog::Log(LOGINFO,
++                "CAESinkALSA::Initialize - \"{}\" has no \"{}\" control (card {}, device {}): "
++                "the kernel opens it for no more channels than its display declares",
++                device, AE::PCM::BEYOND_ELD_CONTROL, beyondCard, beyondDevice);
++    if (beyond.writeBefore)
++    {
++      if (BeyondEldControl(beyondCard, beyondDevice, held, &beyond.before))
++      {
++        CLog::Log(LOGINFO,
++                  "CAESinkALSA::Initialize - \"{}\" of card {}, device {}, set to {} (it held "
++                  "{}){}: opening \"{}\" again",
++                  AE::PCM::BEYOND_ELD_CONTROL, beyondCard, beyondDevice, beyond.before, held,
++                  beyond.before > 0 ? ", for PCM in more channels than the display declares"
++                                    : ", which changes nothing",
++                  device);
++        snd_pcm_close(m_pcm);
++        m_pcm = nullptr;
++        if (!OpenPCMDevice(device, AESParams, inconfig.channels, &m_pcm, config.get()))
++        {
++          CLog::Log(LOGERROR, "CAESinkALSA::Initialize - failed to initialize device \"{}\"",
++                    device);
++          if (beyond.writeAfter)
++          {
++            const unsigned int zero = 0;
++            BeyondEldControl(beyondCard, beyondDevice, held, &zero);
++          }
++          return false;
++        }
++      }
++      else
++      {
++        CLog::Log(LOGWARNING,
++                  "CAESinkALSA::Initialize - \"{}\" of card {}, device {}, could not be set to {}",
++                  AE::PCM::BEYOND_ELD_CONTROL, beyondCard, beyondDevice, beyond.before);
++        beyond = {};
++      }
++    }
++  }
++  // (the control back to 0 once the output is open, or did not open)
++  const auto beyondBack = [&]
++  {
++    if (!beyond.writeAfter)
++      return;
++    unsigned int unused = 0;
++    const unsigned int zero = 0;
++    if (!BeyondEldControl(beyondCard, beyondDevice, unused, &zero))
++      CLog::Log(LOGWARNING,
++                "CAESinkALSA::Initialize - \"{}\" of card {}, device {}, could not be set back "
++                "to 0",
++                AE::PCM::BEYOND_ELD_CONTROL, beyondCard, beyondDevice);
++    beyond.writeAfter = false;
++  };
++
+   /* get the actual device name that was used */
+   device = snd_pcm_name(m_pcm);
+   m_device = device;
+@@ -692,9 +804,16 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
+ 
+   if (!InitializeHW(inconfig, outconfig) || !InitializeSW(outconfig))
+   {
++    beyondBack();
+     free(selectedChmap);
+     return false;
+   }
++  beyondBack();
++  if (beyond.before > 0 && !m_passthrough)
++    CLog::Log(LOGINFO,
++              "CAESinkALSA::Initialize - \"{}\" opened for {} channels of PCM ({} asked beyond "
++              "what its display declares)",
++              device, outconfig.channels, beyond.before);
+ 
+   if (selectedChmap)
+   {
+diff --git a/xbmc/cores/AudioEngine/Sinks/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Sinks/test/CMakeLists.txt
+index cfad9c4..337001b 100644
+--- a/xbmc/cores/AudioEngine/Sinks/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Sinks/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestActiveAEDeviceChange.cpp
++set(SOURCES TestActiveAEBeyondEld.cpp
++            TestActiveAEDeviceChange.cpp
+             TestActiveAEDeviceChangePace.cpp
+             TestActiveAEErrorRetry.cpp
+             TestActiveAEFollowDisplay.cpp
+diff --git a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEBeyondEld.cpp b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEBeyondEld.cpp
+new file mode 100644
+index 0000000..9c6cff3
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEBeyondEld.cpp
+@@ -0,0 +1,110 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBeyondEld.h"
++#include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
++
++#include <string>
++
++#include <gtest/gtest.h>
++
++using namespace AE::PCM;
++using namespace ActiveAE::INTERNAL;
++
++namespace
++{
++KODI::UTILS::DisplayIdentity Display(uint16_t maker, uint16_t product, const char* model)
++{
++  KODI::UTILS::DisplayIdentity identity;
++  identity.maker = maker;
++  identity.product = product;
++  identity.model = model;
++  return identity;
++}
++// the adaptor of issue #41 is not known by name: two displays of the reports stand for it
++const KODI::UTILS::DisplayIdentity LG = Display(0x1E6D, 0xC0A0, "LG TV SSCR2");
++const KODI::UTILS::DisplayIdentity OTHER = Display(0x3E8D, 0x0001, "HISENSE");
++} // namespace
++
++TEST(TestActiveAEBeyondEld, TheValueOfTheControl)
++{
++  // the kernel takes 0 and 3 to 8
++  EXPECT_EQ(0u, BeyondEldValue(0));
++  EXPECT_EQ(0u, BeyondEldValue(1));
++  EXPECT_EQ(0u, BeyondEldValue(2));
++  for (unsigned int c = 3; c <= 8; ++c)
++    EXPECT_EQ(c, BeyondEldValue(c));
++  EXPECT_EQ(0u, BeyondEldValue(9));
++}
++
++TEST(TestActiveAEBeyondEld, TheStepsOfAnOpen)
++{
++  // asked: written before (open again), and 0 back once open
++  EXPECT_EQ((BeyondEldSteps{true, 6, true}), StepsForOpen(true, 0, 6));
++  // already held (an open right after another): not written again, 0 back once open
++  EXPECT_EQ((BeyondEldSteps{false, 6, true}), StepsForOpen(true, 6, 6));
++  // nothing asked, and 0 held: nothing done (every output, every day)
++  EXPECT_EQ((BeyondEldSteps{false, 0, false}), StepsForOpen(true, 0, 0));
++  // nothing asked, and something held (Kodi stopped in between): 0, and open again
++  EXPECT_EQ((BeyondEldSteps{true, 0, false}), StepsForOpen(true, 8, 0));
++  // stereo asked: nothing beyond any display
++  EXPECT_EQ((BeyondEldSteps{false, 0, false}), StepsForOpen(true, 0, 2));
++  // no control (another kernel, a card that is not HDMI): nothing
++  EXPECT_EQ((BeyondEldSteps{}), StepsForOpen(false, 0, 6));
++}
++
++TEST(TestActiveAEBeyondEld, WhatTheEngineAsks)
++{
++  CChannelsBeyondEld::Clear();
++  EXPECT_EQ(0u, CChannelsBeyondEld::Get("hdmi:CARD=NVidia,DEV=1"));
++  CChannelsBeyondEld::Set("hdmi:CARD=NVidia,DEV=1", 6);
++  EXPECT_EQ(6u, CChannelsBeyondEld::Get("hdmi:CARD=NVidia,DEV=1"));
++  EXPECT_EQ(0u, CChannelsBeyondEld::Get("hdmi:CARD=NVidia,DEV=0"));
++  CChannelsBeyondEld::Set("hdmi:CARD=NVidia,DEV=1", 0);
++  EXPECT_EQ(0u, CChannelsBeyondEld::Get("hdmi:CARD=NVidia,DEV=1"));
++  CChannelsBeyondEld::Set("hdmi:CARD=NVidia,DEV=1", 8);
++  CChannelsBeyondEld::Clear();
++  EXPECT_EQ(0u, CChannelsBeyondEld::Get("hdmi:CARD=NVidia,DEV=1"));
++}
++
++TEST(TestActiveAEBeyondEld, TheOutputItIsKeptFor)
++{
++  // with its display, and without one
++  const BeyondEldOutput withDisplay{"ALSA:hdmi:CARD=NVidia,DEV=1", LG};
++  const std::optional<BeyondEldOutput> read = ParseBeyondEld(BeyondEldText(withDisplay));
++  ASSERT_TRUE(read);
++  EXPECT_EQ(withDisplay.device, read->device);
++  EXPECT_TRUE(KODI::UTILS::SameDisplay(LG, read->identity));
++  const BeyondEldOutput bare{"ALSA:hdmi:CARD=NVidia,DEV=1", {}};
++  EXPECT_EQ("@ALSA:hdmi:CARD=NVidia,DEV=1", BeyondEldText(bare));
++  const std::optional<BeyondEldOutput> readBare = ParseBeyondEld(BeyondEldText(bare));
++  ASSERT_TRUE(readBare);
++  EXPECT_EQ(bare.device, readBare->device);
++  EXPECT_FALSE(readBare->identity.Known());
++  // nothing kept
++  EXPECT_FALSE(ParseBeyondEld(""));
++  EXPECT_FALSE(ParseBeyondEld("@"));
++  EXPECT_FALSE(ParseBeyondEld("not a kept output"));
++}
++
++TEST(TestActiveAEBeyondEld, OnlyForThatOutputAndItsDisplay)
++{
++  const std::string nvidia = "ALSA:hdmi:CARD=NVidia,DEV=1";
++  const BeyondEldOutput kept{nvidia, LG};
++  EXPECT_EQ(BeyondEldWhy::APPLIES, BeyondEldApplies(kept, nvidia, LG));
++  // its display away for a moment (a change of display mode): the same output
++  EXPECT_EQ(BeyondEldWhy::APPLIES, BeyondEldApplies(kept, nvidia, {}));
++  // another output, or another display on it
++  EXPECT_EQ(BeyondEldWhy::OTHER_OUTPUT, BeyondEldApplies(kept, "ALSA:hdmi:CARD=NVidia,DEV=0", LG));
++  EXPECT_EQ(BeyondEldWhy::OTHER_DISPLAY, BeyondEldApplies(kept, nvidia, OTHER));
++  // kept without a display: that output, whatever display
++  EXPECT_EQ(BeyondEldWhy::APPLIES, BeyondEldApplies({nvidia, {}}, nvidia, OTHER));
++  // no output in use
++  EXPECT_EQ(BeyondEldWhy::NO_OUTPUT, BeyondEldApplies(kept, ":", LG));
++  EXPECT_EQ(BeyondEldWhy::NO_OUTPUT, BeyondEldApplies(kept, "", LG));
++}
+diff --git a/xbmc/cores/AudioEngine/Utils/AEChannelsBeyondEld.h b/xbmc/cores/AudioEngine/Utils/AEChannelsBeyondEld.h
+new file mode 100644
+index 0000000..eb5f407
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AEChannelsBeyondEld.h
+@@ -0,0 +1,109 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <map>
++#include <mutex>
++#include <string>
++
++/*!
++ * Hades: "Multichannel PCM whatever the display declares" (audiooutput.hadesbeyondeld, issue #41).
++ *
++ * A display, or an adaptor in front of a receiver, may declare fewer channels of PCM than the
++ * chain takes (#41: an EDID that a converter cut to LPCM 2.0 in front of a 5.1 receiver). There are
++ * two limits: Kodi's own (CActiveAE::LimitChannelsToDisplay()) and the kernel's, which opens an
++ * HDMI PCM device for no more channels than the ELD declares. The HDA HDMI codec of LibreELEC Hades
++ * has a control for that, per PCM device (linux-9871): "Playback Channels Beyond ELD", 0 (as the ELD
++ * says) or 3 to 8, read when the device is opened. The engine asks for it for the output that the
++ * user chose (CActiveAE::ChannelsBeyondDisplay()), and the ALSA sink writes it just before it opens
++ * that output and sets it back to 0 once it is open: the control is 0 whenever Kodi is not opening
++ * the output, and nothing else that opens it is given more channels.
++ */
++namespace AE::PCM
++{
++//! The name of the control of the HDA HDMI codec (interface PCM, the number of the PCM device)
++constexpr const char* BEYOND_ELD_CONTROL = "Playback Channels Beyond ELD";
++
++//! The value of the control for the channels that the engine asks for: 3 to 8, else 0 (the kernel
++//! takes nothing else; 1 and 2 are what every display takes)
++constexpr unsigned int BeyondEldValue(unsigned int asked)
++{
++  return asked >= 3 && asked <= 8 ? asked : 0;
++}
++
++//! What the sink does around an open of an output with the control
++struct BeyondEldSteps
++{
++  //! write this value and open the output again (the kernel read the one it held at the first
++  //! open)
++  bool writeBefore{false};
++  unsigned int before{0};
++  //! once open, write 0 back
++  bool writeAfter{false};
++
++  constexpr bool operator==(const BeyondEldSteps&) const = default;
++};
++
++/*!
++ * \brief The steps for an open of an output
++ * \param controlThere the device has the control (an HDMI PCM device of LibreELEC Hades' kernel)
++ * \param held what the control held at the first open
++ * \param asked the channels that the engine asks for this output (CChannelsBeyondEld)
++ */
++constexpr BeyondEldSteps StepsForOpen(bool controlThere, unsigned int held, unsigned int asked)
++{
++  if (!controlThere)
++    return {};
++  const unsigned int want = BeyondEldValue(asked);
++  BeyondEldSteps steps;
++  steps.writeBefore = held != want;
++  steps.before = want;
++  steps.writeAfter = want != 0;
++  return steps;
++}
++
++//! The channels beyond its display that the engine asks for the PCM of each output, by the name the
++//! sink opens it with; read by the sink when it opens an output (another thread)
++class CChannelsBeyondEld
++{
++public:
++  static void Set(const std::string& device, unsigned int channels)
++  {
++    std::unique_lock lock(Lock());
++    if (channels == 0)
++      Asked().erase(device);
++    else
++      Asked()[device] = channels;
++  }
++  //! 0 when none is asked
++  static unsigned int Get(const std::string& device)
++  {
++    std::unique_lock lock(Lock());
++    const auto it = Asked().find(device);
++    return it != Asked().end() ? it->second : 0;
++  }
++  static void Clear()
++  {
++    std::unique_lock lock(Lock());
++    Asked().clear();
++  }
++
++private:
++  static std::mutex& Lock()
++  {
++    static std::mutex lock;
++    return lock;
++  }
++  static std::map<std::string, unsigned int>& Asked()
++  {
++    static std::map<std::string, unsigned int> asked;
++    return asked;
++  }
++};
++} // namespace AE::PCM
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 820ee87..fe670c1 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -728,6 +728,11 @@ public:
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESCENTRELEVEL = "audiooutput.hadescentrelevel";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESDOWNMIXLEVELS = "audiooutput.hadesdownmixlevels";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESPCMLIMIT = "audiooutput.hadespcmlimit";
++  //! Hades: multichannel PCM to one output whatever its display declares, and the output it is kept
++  //! for (ActiveAE::INTERNAL::BeyondEldOutput; cores/AudioEngine/Utils/AEChannelsBeyondEld.h)
++  static constexpr auto SETTING_AUDIOOUTPUT_HADESBEYONDELD = "audiooutput.hadesbeyondeld";
++  static constexpr auto SETTING_AUDIOOUTPUT_HADESBEYONDELDOUTPUT =
++      "audiooutput.hadesbeyondeldoutput";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESGPUHOLD = "audiooutput.hadesgpuhold";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESSURROUNDTODOLBY =
+       "audiooutput.hadessurroundtodolby";
+-- 
+2.53.0
+

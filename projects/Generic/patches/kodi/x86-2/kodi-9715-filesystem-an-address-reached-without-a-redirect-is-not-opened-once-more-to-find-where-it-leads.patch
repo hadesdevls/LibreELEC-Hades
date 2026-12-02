@@ -1,0 +1,185 @@
+From 970783a4a86135a9c26e9f214045e64db10543a4 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:27:23 +0000
+Subject: [PATCH] [filesystem] An address reached without a redirect is not
+ opened once more to find where it leads
+
+Opening an internet stream, the player's stream factory opens the address
+with a GET only to learn where it redirects (CDVDFactoryInputStream), closes
+it, and the reader then opens it again. Hades already spared that request
+when a request a moment before had seen the address redirect
+(CHttpSourceMemory); an address that does not redirect, which is what a
+live channel of an IPTV list or of a PVR backend usually is, was still
+opened twice. For a live source each GET is a stream that the server starts
+and the player drops, and each costs a round trip before the channel shows.
+
+The HEAD that asks the address its type before the player opens it
+(CCurlFile::Stat()) now also remembers that the address was reached as it
+is, in a list of its own (16 entries, so that addresses stat'ed in bulk
+never push a remembered redirect out), and FindByOrigin() gives the latest
+of the two; the factory takes it as it takes a redirect (within 30 s) and
+logs that the address was reached as it is. FindByTarget() looks only at
+redirects, as before.
+
+Measured in QEMU with a live server on the guest's loopback (see the
+report of point 92): the GETs of each channel opened go from 2 to 1.
+---
+ .../DVDInputStreams/DVDFactoryInputStream.cpp | 16 +++++++---
+ xbmc/filesystem/CurlFile.cpp                  | 13 +++++---
+ xbmc/filesystem/HttpSourceMemory.cpp          | 31 +++++++++++++++----
+ xbmc/filesystem/HttpSourceMemory.h            | 11 ++++++-
+ 4 files changed, 55 insertions(+), 16 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
+index dbe17a9..4448f94 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.cpp
+@@ -162,11 +162,17 @@ std::shared_ptr<CDVDInputStream> CDVDFactoryInputStream::CreateInputStream(IVide
+         finalFileitem.SetDynPath(finalUrl.Get());
+         if (finalFileitem.GetMimeType().empty() && !resolved->mimeType.empty())
+           finalFileitem.SetMimeType(resolved->mimeType);
+-        CLog::Log(LOGINFO,
+-                  "CDVDFactoryInputStream - {} leads to {}, as it was asked a moment ago: not "
+-                  "asked again",
+-                  XFILE::CHttpSourceMemory::ShortForLog(origUrl.Get()),
+-                  XFILE::CHttpSourceMemory::ShortForLog(resolved->target));
++        if (resolved->target == resolved->origin)
++          CLog::Log(LOGINFO,
++                    "CDVDFactoryInputStream - {} was reached as it is a moment ago (no redirect): "
++                    "not asked again",
++                    XFILE::CHttpSourceMemory::ShortForLog(origUrl.Get()));
++        else
++          CLog::Log(LOGINFO,
++                    "CDVDFactoryInputStream - {} leads to {}, as it was asked a moment ago: not "
++                    "asked again",
++                    XFILE::CHttpSourceMemory::ShortForLog(origUrl.Get()),
++                    XFILE::CHttpSourceMemory::ShortForLog(resolved->target));
+       }
+       else
+       {
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index aa65660..b85c374 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -1951,12 +1951,17 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
+   SetCorrectHeaders(m_state);
+ 
+   // Hades: where the address led, for the stream factory of the player, which would otherwise
+-  // open the address once more to find it (CHttpSourceMemory)
++  // open the address once more to find it (CHttpSourceMemory); and that it led nowhere else, which
++  // spares that request too
+   if (url2.IsProtocol("http") || url2.IsProtocol("https"))
+   {
+-    if (const std::string efurl = GetInfoString(CURLINFO_EFFECTIVE_URL);
+-        !efurl.empty() && CHttpSourceMemory::Key(efurl) != CHttpSourceMemory::Key(m_url))
+-      CHttpSourceMemory::RememberRedirect(m_url, efurl, m_state->m_httpheader.GetMimeType());
++    if (const std::string efurl = GetInfoString(CURLINFO_EFFECTIVE_URL); !efurl.empty())
++    {
++      if (CHttpSourceMemory::Key(efurl) != CHttpSourceMemory::Key(m_url))
++        CHttpSourceMemory::RememberRedirect(m_url, efurl, m_state->m_httpheader.GetMimeType());
++      else
++        CHttpSourceMemory::RememberDirect(m_url, m_state->m_httpheader.GetMimeType());
++    }
+   }
+ 
+   if (buffer)
+diff --git a/xbmc/filesystem/HttpSourceMemory.cpp b/xbmc/filesystem/HttpSourceMemory.cpp
+index ae0f39e..ccf76f7 100644
+--- a/xbmc/filesystem/HttpSourceMemory.cpp
++++ b/xbmc/filesystem/HttpSourceMemory.cpp
+@@ -19,6 +19,7 @@ namespace
+ {
+ std::mutex g_lock;
+ std::deque<CHttpSourceMemory::Redirect> g_redirects; // newest last
++std::deque<CHttpSourceMemory::Redirect> g_direct; // reached as they are, newest last
+ std::deque<std::string> g_discImages;
+ std::deque<std::string> g_oneConnection;
+ 
+@@ -88,6 +89,17 @@ void CHttpSourceMemory::RememberRedirect(const std::string& origin,
+   Bound(g_redirects, MAX_REDIRECTS);
+ }
+ 
++void CHttpSourceMemory::RememberDirect(const std::string& url, const std::string& mimeType)
++{
++  if (url.empty())
++    return;
++  const std::string key = Key(url);
++  std::lock_guard lock(g_lock);
++  std::erase_if(g_direct, [&](const Redirect& r) { return r.origin == key; });
++  g_direct.push_back({key, key, mimeType, std::chrono::steady_clock::now()});
++  Bound(g_direct, MAX_DIRECT);
++}
++
+ std::optional<CHttpSourceMemory::Redirect> CHttpSourceMemory::FindByTarget(
+     const std::string& target)
+ {
+@@ -107,16 +119,23 @@ std::optional<CHttpSourceMemory::Redirect> CHttpSourceMemory::FindByOrigin(
+   const std::string key = Key(origin);
+   const auto now = std::chrono::steady_clock::now();
+   std::lock_guard lock(g_lock);
+-  for (auto it = g_redirects.rbegin(); it != g_redirects.rend(); ++it)
++  // the latest of what was learned of the address: where it redirected to, or that it did not
++  const Redirect* latest = nullptr;
++  for (const auto* list : {&g_redirects, &g_direct})
+   {
+-    if (it->origin == key)
++    for (auto it = list->rbegin(); it != list->rend(); ++it)
+     {
+-      if (now - it->at > maxAge)
+-        return std::nullopt;
+-      return *it;
++      if (it->origin == key)
++      {
++        if (!latest || it->at > latest->at)
++          latest = &*it;
++        break;
++      }
+     }
+   }
+-  return std::nullopt;
++  if (!latest || now - latest->at > maxAge)
++    return std::nullopt;
++  return *latest;
+ }
+ 
+ void CHttpSourceMemory::RememberDiscImage(const std::string& url)
+diff --git a/xbmc/filesystem/HttpSourceMemory.h b/xbmc/filesystem/HttpSourceMemory.h
+index 070291d..6fc8344 100644
+--- a/xbmc/filesystem/HttpSourceMemory.h
++++ b/xbmc/filesystem/HttpSourceMemory.h
+@@ -26,6 +26,10 @@ namespace XFILE
+  *    ran out) is asked again at the address it came from, which sends to a new one.
+  *  - That a file is a disc image, when only the type the server gave it says so (an address
+  *    without the extension of an image): Kodi takes an image by its extension everywhere.
++ *  - That an address was reached as it is, without a redirect (a HEAD that asked its type): the
++ *    player's stream factory, which opens an internet address once to find where it leads before
++ *    the reader opens it again, takes that instead of a third request to the server (a live
++ *    channel is a stream the server starts and drops for each request).
+  *  - The servers that refused a second connection to a file while one was open: their files are
+  *    read over one connection from then on.
+  *
+@@ -44,15 +48,20 @@ public:
+   };
+ 
+   static constexpr std::size_t MAX_REDIRECTS = 64;
++  static constexpr std::size_t MAX_DIRECT = 16;
+   static constexpr std::size_t MAX_DISC_IMAGES = 16;
+   static constexpr std::size_t MAX_ONE_CONNECTION_HOSTS = 32;
+ 
+   static void RememberRedirect(const std::string& origin,
+                                const std::string& target,
+                                const std::string& mimeType);
++  //! That this address was reached as it is (no redirect), with the type the server gave it; kept
++  //! apart from the redirects, which FindByTarget() looks through
++  static void RememberDirect(const std::string& url, const std::string& mimeType);
+   //! The latest redirect that ended at this address
+   static std::optional<Redirect> FindByTarget(const std::string& target);
+-  //! The latest redirect of this address, if it is not older than maxAge
++  //! The latest redirect of this address, or that it was reached as it is (its target is then the
++  //! address itself), if that is not older than maxAge
+   static std::optional<Redirect> FindByOrigin(const std::string& origin,
+                                               std::chrono::steady_clock::duration maxAge);
+ 
+-- 
+2.53.0
+

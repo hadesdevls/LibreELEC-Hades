@@ -1,0 +1,288 @@
+From eb12b27769054ee2df2be4f3b3371db5294c0208 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:45:42 +0000
+Subject: [PATCH] [cores] Play a file asked for as the player's thread ends
+
+VideoPlayer gave a file asked for to its thread whenever the thread ran.
+A request put after the thread had left its loop, at the end of the file
+before it (closing its streams, showing its last pictures), was dropped
+with the thread: nothing opened it, and the end of the file before acted
+instead (the playlist moved on or the player closed).
+
+The thread now stops taking requests in one step with OpenFile()'s
+decision to give it one: a request given before is played (the loop
+runs again and opens it), and one asked for after waits for the thread
+to end, without waiting for its last pictures, and another thread plays
+it.
+
+PAPlayer did the same with crossfading on, where it keeps its thread:
+the thread was not started again for the file. It now takes the same
+step.
+
+ExternalPlayer says the program stopped before its thread ends (it still
+reads the item, gives the audio engine back and sends the end). A file
+opened meanwhile made Create() end Kodi, as the thread still ran, and
+changed the item under it. OpenFile() waits for that thread first.
+---
+ xbmc/cores/ExternalPlayer/ExternalPlayer.cpp | 17 ++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp       | 50 ++++++++++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h         | 12 ++++
+ xbmc/cores/paplayer/PAPlayer.cpp             | 58 ++++++++++++++++----
+ xbmc/cores/paplayer/PAPlayer.h               |  7 +++
+ 5 files changed, 133 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+index 9dc2bb5..319dd48 100644
+--- a/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
++++ b/xbmc/cores/ExternalPlayer/ExternalPlayer.cpp
+@@ -21,6 +21,7 @@
+ #include "filesystem/MusicDatabaseFile.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "threads/SingleLock.h"
+ #include "threads/SystemClock.h"
+ #include "utils/RegExp.h"
+ #include "utils/StringUtils.h"
+@@ -86,6 +87,22 @@ bool CExternalPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &opti
+ {
+   try
+   {
++    // Hades: the thread of the file before ends after it says the program stopped (IsPlaying()):
++    // it still reads m_file, gives the audio engine back and sends the end. A file opened meanwhile
++    // made Create() end Kodi (a thread that runs), and m_file changed under that thread. It is
++    // waited for (let in the GUI meanwhile); its end is of the open before (m_openId).
++    if (IsRunning())
++    {
++      CLog::Log(LOGINFO, "{}: the playback before this one ends: this one starts after it",
++                __FUNCTION__);
++      if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
++      {
++        CSingleExit exitlock(system->GetGfxContext());
++        StopThread();
++      }
++      else
++        StopThread();
++    }
+     m_openId = options.openId;
+     m_file = file;
+     m_bIsPlaying = true;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 1a14678..b33f04c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -920,7 +920,11 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+ {
+   CLog::Log(LOGINFO, "VideoPlayer::OpenFile: {}", CURL::GetRedacted(file.GetPath()));
+ 
+-  if (IsRunning())
++  // Hades: whether the thread takes the request, decided in one step with its own decision to take
++  // no more as it ends (TakeOpensNoMore()). A request put while the thread ended was lost before:
++  // the thread ended with the file before it, and that file's end played on.
++  std::unique_lock openLock(m_openSection);
++  if (IsRunning() && m_takingOpens)
+   {
+     CDVDMsgOpenFile::FileParams params;
+     params.m_item = file;
+@@ -933,6 +937,24 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+ 
+     return true;
+   }
++  if (IsRunning())
++  {
++    // Hades: the thread ends, and takes no more requests: once it has ended, another one plays
++    // this file. What it still waits for (the last pictures, the buffers of the streams) is not
++    // waited for: another file is to be played. It is let in the GUI while it ends.
++    openLock.unlock();
++    CLog::Log(LOGINFO, "VideoPlayer: the playback before this one ends: this one opens after it");
++    m_bAbortRequest = true;
++    if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
++    {
++      CSingleExit exitlock(system->GetGfxContext());
++      StopThread();
++    }
++    else
++      StopThread();
++    openLock.lock();
++  }
++  m_takingOpens = true;
+ 
+   m_item = file;
+   m_playerOptions = options;
+@@ -2187,6 +2209,32 @@ void CVideoPlayer::Process()
+ 
+   Prepare();
+ 
++  // Hades: the loop plays the file, and the files asked for meanwhile (HandleMessages()); as it
++  // ends, one asked for at that moment is played too (TakeOpensNoMore())
++  do
++    PlayLoop();
++  while (!TakeOpensNoMore());
++}
++
++bool CVideoPlayer::TakeOpensNoMore()
++{
++  // Hades: decided in one step with OpenFile()'s decision to give the thread a request: a request
++  // given to it before is played (the loop again: HandleMessages() opens it), and one asked for
++  // after waits for this thread to end and is played by another one. Not after a close.
++  std::unique_lock lock(m_openSection);
++  if (!m_bCloseRequest && !m_bStop && OpenFilePending())
++  {
++    CLog::Log(LOGINFO, "VideoPlayer: another file was asked for as this one ended: it is opened");
++    m_bAbortRequest = false;
++    m_error = false;
++    return false;
++  }
++  m_takingOpens = false;
++  return true;
++}
++
++void CVideoPlayer::PlayLoop()
++{
+   std::optional<std::chrono::steady_clock::time_point> emptySince;
+ 
+   while (!m_bAbortRequest)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 6635225..435f041 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -553,6 +553,14 @@ protected:
+   void SetInputForAbort(CDVDInputStream* input);
+   //! Hades: Prepare() could not open the file: an error, unless another file is asked for
+   void PrepareFailed();
++  //! Hades: the loop of Process(): plays the file, and those asked for meanwhile
++  void PlayLoop();
++  /*!
++   * \brief Hades: as the loop ends: false where another file was asked for meanwhile (the loop
++   *        runs again and opens it); otherwise the thread takes no more requests from now on, and
++   *        OpenFile() waits for it to end and starts another one (m_openSection)
++   */
++  bool TakeOpensNoMore();
+   bool IsInMenuInternal() const;
+   void SynchronizeDemuxer();
+   bool IsNearStreamEnd(std::chrono::milliseconds time) const;
+@@ -879,6 +887,10 @@ protected:
+   std::atomic<bool> m_supersede{false}; // another file is asked for while this one held the thread
+   CCriticalSection m_inputAbortSection;
+   CDVDInputStream* m_inputForAbort{nullptr};
++  //! Hades: OpenFile() gives a request to the thread while m_takingOpens (set as it starts the
++  //! thread, cleared by TakeOpensNoMore() as the thread ends); both under m_openSection
++  CCriticalSection m_openSection;
++  bool m_takingOpens{false};
+ 
+   CEdl m_Edl;
+   bool m_SkipCommercials;
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index aca3803..fef0a9f 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -238,14 +238,29 @@ bool PAPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
+   }
+   lock.unlock();
+ 
+-  // Hades: the open that this thread plays from now on (CPlayerOptions::openId)
+-  m_openId = options.openId;
+-  if (!IsRunning())
+-    Create();
++  {
++    // Hades: whether the thread plays this file, decided in one step with its own decision to end
++    // (TakeOpensNoMore()). One that ends is waited for, and another one plays the file: the file
++    // was lost before when the thread was ending as it was asked for (with crossfading on).
++    std::unique_lock openLock(m_openSection);
++    if (IsRunning() && !m_takingOpens)
++    {
++      openLock.unlock();
++      StopThread();
++      openLock.lock();
++    }
++    // (after the thread before it ended: its notifications are of the open before)
++    m_openId = options.openId;
++    if (!IsRunning())
++    {
++      m_takingOpens = true;
++      Create();
++    }
+ 
+-  /* trigger playback start */
+-  m_isPlaying = true;
+-  m_startEvent.Set();
++    /* trigger playback start */
++    m_isPlaying = true;
++    m_startEvent.Set();
++  }
+ 
+   // OnPlayBackStarted to be made only once. Callback processing may be slower than player process
+   // so clear signal flag first otherwise async stream processing could also make callback
+@@ -572,10 +587,33 @@ void PAPlayer::Process()
+   if (!m_startEvent.Wait(100ms))
+   {
+     CLog::Log(LOGDEBUG, "PAPlayer::Process - Failed to receive start event");
+-    return;
++    // (Hades: unless a file was asked for meanwhile)
++    if (TakeOpensNoMore())
++      return;
+   }
+ 
+   CLog::Log(LOGDEBUG, "PAPlayer::Process - Playback started");
++  // Hades: the loop plays until nothing more is to be played; a file asked for as it ends is
++  // played too (TakeOpensNoMore())
++  do
++    PlayLoop();
++  while (!TakeOpensNoMore());
++}
++
++bool PAPlayer::TakeOpensNoMore()
++{
++  // Hades: decided in one step with OpenFile(): a file that it gave to this thread meanwhile is
++  // played (the loop again); one asked for after waits for this thread to end
++  std::unique_lock lock(m_openSection);
++  if (m_isPlaying && !m_bStop)
++    return false;
++  m_takingOpens = false;
++  m_isPlaying = false;
++  return true;
++}
++
++void PAPlayer::PlayLoop()
++{
+   while(m_isPlaying && !m_bStop)
+   {
+     /* this needs to happen outside of any locks to prevent deadlocks */
+@@ -612,7 +650,7 @@ void PAPlayer::Process()
+ 
+     GetTimeInternal(); //update for GUI
+   }
+-  m_isPlaying = false;
++  // (Hades: m_isPlaying is cleared by TakeOpensNoMore())
+ }
+ 
+ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+@@ -953,7 +991,7 @@ bool PAPlayer::QueueData(StreamInfo *si)
+ void PAPlayer::OnExit()
+ {
+   //@todo signal OnPlayBackError if there was an error on last stream
+-  // (Hades: of the open this thread played)
++  // (Hades: of the open this thread played: OpenFile() names the next one after it ended)
+   if (m_isFinished && !m_bStop)
+     m_callback.OnPlayBackEndedOf(m_openId);
+   else
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index 8459dce..a1e0e85 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -114,6 +114,13 @@ private:
+ 
+   typedef std::list<StreamInfo*> StreamList;
+ 
++  //! Hades: the loop of Process()
++  void PlayLoop();
++  //! Hades: as the loop ends: false where OpenFile() gave this thread a file meanwhile (the loop
++  //! runs again); otherwise it takes no more, and OpenFile() waits for it to end (m_openSection)
++  bool TakeOpensNoMore();
++  CCriticalSection m_openSection; /* Hades: m_takingOpens, and m_isPlaying as the thread ends */
++  bool m_takingOpens = false; /* Hades: the thread plays a file that OpenFile() gives it */
+   std::atomic<unsigned int> m_openId{0}; /* Hades: the open played (CPlayerOptions::openId) */
+ 
+   bool m_signalSpeedChange = false; /* true if OnPlaybackSpeedChange needs to be called */
+-- 
+2.53.0
+

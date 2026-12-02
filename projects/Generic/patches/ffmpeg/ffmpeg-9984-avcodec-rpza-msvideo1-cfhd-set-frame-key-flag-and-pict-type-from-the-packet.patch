@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:17:22 +0000
+Subject: [PATCH] avcodec/rpza,msvideo1,cfhd: set frame key flag and pict_type
+ from the packet
+
+The bitstreams of QuickTime video (RPZA), Microsoft Video 1 and GoPro
+CineForm have no frame type, and their decoders marked no frame as a key
+frame. A player that starts at a key frame, as Kodi does after it opens or
+seeks a stream (it drops the frames of a decoder until one is marked key),
+showed nothing of them. Use the container's sync samples, as qtrle does
+since a4f71b2ddfa9.
+---
+ libavcodec/cfhd.c                   |   9 ++
+ libavcodec/msvideo1.c               |   9 ++
+ libavcodec/rpza.c                   |   9 ++
+ tests/fate/microsoft.mak            |   5 +
+ tests/fate/qt.mak                   |   6 ++
+ tests/fate/video.mak                |   6 ++
+ tests/ref/fate/cfhd-frame-flags     |  10 ++
+ tests/ref/fate/msvideo1-frame-flags |  60 ++++++++++++
+ tests/ref/fate/rpza-frame-flags     | 146 ++++++++++++++++++++++++++++
+ 9 files changed, 260 insertions(+)
+ create mode 100644 tests/ref/fate/cfhd-frame-flags
+ create mode 100644 tests/ref/fate/msvideo1-frame-flags
+ create mode 100644 tests/ref/fate/rpza-frame-flags
+
+diff --git a/libavcodec/cfhd.c b/libavcodec/cfhd.c
+index f3a4ce8..218c2a3 100644
+--- a/libavcodec/cfhd.c
++++ b/libavcodec/cfhd.c
+@@ -1412,6 +1412,15 @@ end:
+     if (ret < 0)
+         return ret;
+ 
++    /* (Hades) The bitstream has no frame type: the container's sync samples, as qtrle does. */
++    if (avpkt->flags & AV_PKT_FLAG_KEY) {
++        pic->flags    |= AV_FRAME_FLAG_KEY;
++        pic->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        pic->flags    &= ~AV_FRAME_FLAG_KEY;
++        pic->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+     return avpkt->size;
+ }
+diff --git a/libavcodec/msvideo1.c b/libavcodec/msvideo1.c
+index 27ec26f..8fe420e 100644
+--- a/libavcodec/msvideo1.c
++++ b/libavcodec/msvideo1.c
+@@ -323,6 +323,15 @@ static int msvideo1_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) The bitstream has no frame type: the container's sync samples, as qtrle does. */
++    if (avpkt->flags & AV_PKT_FLAG_KEY) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame      = 1;
+ 
+     /* report that the buffer was completely consumed */
+diff --git a/libavcodec/rpza.c b/libavcodec/rpza.c
+index 1ae0536..f977209 100644
+--- a/libavcodec/rpza.c
++++ b/libavcodec/rpza.c
+@@ -270,6 +270,15 @@ static int rpza_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) The bitstream has no frame type: the container's sync samples, as qtrle does. */
++    if (avpkt->flags & AV_PKT_FLAG_KEY) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame      = 1;
+ 
+     /* always report that the buffer was completely consumed */
+diff --git a/tests/fate/microsoft.mak b/tests/fate/microsoft.mak
+index 006ad34..07b4b3c 100644
+--- a/tests/fate/microsoft.mak
++++ b/tests/fate/microsoft.mak
+@@ -36,6 +36,11 @@ fate-msvideo1-16bit: CMD = framecrc -i $(TARGET_SAMPLES)/cram/clock-cram16.avi -
+ FATE_MICROSOFT += $(FATE_MSVIDEO1-yes)
+ fate-msvideo1: $(FATE_MSVIDEO1-yes)
+ 
++# (Hades) the frame type of MS Video 1 from the container's sync samples
++FATE_MICROSOFT_FFPROBE-$(call DEMDEC, AVI, MSVIDEO1) += fate-msvideo1-frame-flags
++fate-msvideo1-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 \
++    -show_entries frame=key_frame,pict_type -of csv $(TARGET_SAMPLES)/cram/skating.avi
++
+ FATE_MICROSOFT-$(call FRAMECRC, ASF, MTS2) += fate-mts2
+ fate-mts2: CMD = framecrc -i $(TARGET_SAMPLES)/mts2/ScreenCapture.xesc
+ 
+diff --git a/tests/fate/qt.mak b/tests/fate/qt.mak
+index 436da17..0e85f41 100644
+--- a/tests/fate/qt.mak
++++ b/tests/fate/qt.mak
+@@ -66,3 +66,9 @@ FATE_QT += $(FATE_QT-yes)
+ 
+ FATE_SAMPLES_FFMPEG += $(FATE_QT)
+ fate-qt: $(FATE_QT)
++
++# (Hades) the frame type of RPZA from the container's sync samples
++FATE_QT_FFPROBE-$(call DEMDEC, MOV, RPZA) += fate-rpza-frame-flags
++fate-rpza-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/rpza/rpza2.mov
++FATE_SAMPLES_FFPROBE += $(FATE_QT_FFPROBE-yes)
+diff --git a/tests/fate/video.mak b/tests/fate/video.mak
+index cd5459d..6942da0 100644
+--- a/tests/fate/video.mak
++++ b/tests/fate/video.mak
+@@ -88,6 +88,12 @@ fate-cfhd-3: CMD = framecrc -i $(TARGET_SAMPLES)/cfhd/cfhd_odd.mov -pix_fmt yuv4
+ FATE_VIDEO += $(FATE_CFHD-yes)
+ fate-cfhd: $(FATE_CFHD-yes)
+ 
++# (Hades) the frame type of CineForm from the container's sync samples
++FATE_CFHD_FFPROBE-$(call DEMDEC, AVI, CFHD) += fate-cfhd-frame-flags
++fate-cfhd-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/cfhd/cfhd_422.avi
++FATE_SAMPLES_FFPROBE += $(FATE_CFHD_FFPROBE-yes)
++
+ FATE_VIDEO-$(call FRAMECRC, AVI, CLJR) += fate-cljr
+ fate-cljr: CMD = framecrc -i $(TARGET_SAMPLES)/cljr/testcljr-partial.avi
+ 
+diff --git a/tests/ref/fate/cfhd-frame-flags b/tests/ref/fate/cfhd-frame-flags
+new file mode 100644
+index 0000000..755db55
+--- /dev/null
++++ b/tests/ref/fate/cfhd-frame-flags
+@@ -0,0 +1,10 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
+diff --git a/tests/ref/fate/msvideo1-frame-flags b/tests/ref/fate/msvideo1-frame-flags
+new file mode 100644
+index 0000000..c8f096e
+--- /dev/null
++++ b/tests/ref/fate/msvideo1-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/rpza-frame-flags b/tests/ref/fate/rpza-frame-flags
+new file mode 100644
+index 0000000..96e142b
+--- /dev/null
++++ b/tests/ref/fate/rpza-frame-flags
+@@ -0,0 +1,146 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
+-- 
+2.53.0
+

@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:49:54 +0000
+Subject: [PATCH] sbc: do not read one byte past a frame that is cut short
+
+CVE-2026-16473. While it reads the audio samples, the decoder checks the
+bits that are left with "consumed > len * 8". When it has read every bit
+of the data, consumed is equal to len * 8: the check lets it go on, and
+it reads the byte after the end of the data.
+
+Compare with >= instead. A whole frame never gets there, because its
+last bit is read with consumed below len * 8.
+
+Tested with AddressSanitizer on 1024 frames made by the encoder of the
+library, in every sampling frequency, channel mode, number of subbands
+and of blocks, and allocation method, with several bitpools. Cut at
+every length from 4 bytes, each in a buffer of just that size: the old
+code reads past the end of one, and the new one refuses the 54496 of
+them. Whole frames decode to the same samples with both.
+
+sbc has no commit after 2.2 (b3deb8a).
+---
+ sbc/sbc.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sbc/sbc.c b/sbc/sbc.c
+index 2fab366..ffe281a 100644
+--- a/sbc/sbc.c
++++ b/sbc/sbc.c
+@@ -483,7 +483,7 @@ static int sbc_unpack_frame_internal(const uint8_t *data,
+ 
+ 				audio_sample = 0;
+ 				for (bit = 0; bit < bits[ch][sb]; bit++) {
+-					if (consumed > len * 8)
++					if (consumed >= len * 8)
+ 						return -1;
+ 
+ 					if ((data[consumed >> 3] >> (7 - (consumed & 0x7))) & 0x01)
+-- 
+2.53.0
+

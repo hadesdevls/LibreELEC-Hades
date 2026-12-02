@@ -1,4 +1,4 @@
-From d90ed648f4245977d718854b189ddfcfd91f1056 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 4 Nov 2026 20:41:10 +0000
 Subject: [PATCH] filesystem/posix: a read of a played file that fails with EIO
@@ -44,15 +44,19 @@ EIO for good (given up within the window, the next read at once), the block devi
 before and during the tries, an offline SCSI device, a stop during a wait (the read ends 4 ms
 after it), ENXIO, a file on tmpfs and a reader that did not ask. Against PosixFile.cpp of RC6,
 30 checks fail. Not run with a drive that the kernel resets.
+
+[On Kodi cbe6334: the flag that CDVDInputStreamFile::Abort() sets is the
+one of CDVDInputStream (1d622fd259ba), which is never cleared: a stream is
+opened once.]
 ---
- .../DVDInputStreams/DVDInputStreamFile.cpp    |  25 +++
- .../DVDInputStreams/DVDInputStreamFile.h      |   6 +
+ .../DVDInputStreams/DVDInputStreamFile.cpp    |  24 +++
+ .../DVDInputStreams/DVDInputStreamFile.h      |   4 +
  xbmc/platform/posix/filesystem/PosixFile.cpp  | 203 +++++++++++++++++-
  xbmc/platform/posix/filesystem/PosixFile.h    |  50 +++++
- 4 files changed, 283 insertions(+), 1 deletion(-)
+ 4 files changed, 280 insertions(+), 1 deletion(-)
 
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
-index a129064..53cc9d5 100644
+index a129064892b5eb255675f2e22b86e16bcd7d3afd..b67728351b9b83af200d3d77b738dc7ed7e3eca4 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
 @@ -8,12 +8,17 @@
@@ -73,15 +77,7 @@ index a129064..53cc9d5 100644
  using namespace KODI;
  using namespace XFILE;
  
-@@ -39,6 +44,7 @@ bool CDVDInputStreamFile::Open()
-   if (!CDVDInputStream::Open())
-     return false;
- 
-+  m_aborted = false;
-   m_pFile = new CFile();
-   if (!m_pFile)
-     return false;
-@@ -68,6 +74,19 @@ bool CDVDInputStreamFile::Open()
+@@ -68,6 +73,19 @@ bool CDVDInputStreamFile::Open()
      return false;
    }
  
@@ -101,7 +97,7 @@ index a129064..53cc9d5 100644
    if (m_pFile->GetImplementation() && (content.empty() || content == "application/octet-stream"))
      m_content = m_pFile->GetImplementation()->GetProperty(XFILE::FileProperty::CONTENT_TYPE);
  
-@@ -89,6 +108,12 @@ void CDVDInputStreamFile::Close()
+@@ -89,6 +107,12 @@ void CDVDInputStreamFile::Close()
    m_eof = true;
  }
  
@@ -115,7 +111,7 @@ index a129064..53cc9d5 100644
  {
    if(!m_pFile) return -1;
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
-index fc6d3ab..4924700 100644
+index fc6d3abf3bab00911017cb725926516958e43730..c00dc2de9b3b6d9a3c1188d55545522a3915fdd0 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
 @@ -10,6 +10,8 @@
@@ -127,7 +123,7 @@ index fc6d3ab..4924700 100644
  class CDVDInputStreamFile : public CDVDInputStream
  {
  public:
-@@ -25,9 +27,13 @@ public:
+@@ -25,6 +27,8 @@ public:
    int GetBlockSize() override;
    void SetReadRate(uint32_t rate) override;
    bool GetCacheStatus(XFILE::SCacheStatus *status) override;
@@ -136,13 +132,8 @@ index fc6d3ab..4924700 100644
  
  protected:
    XFILE::CFile* m_pFile = nullptr;
-   bool m_eof = false;
-   unsigned int m_flags = 0;
-+  //! Hades: set by Abort(), from the thread that closes the player
-+  std::atomic<bool> m_aborted{false};
- };
 diff --git a/xbmc/platform/posix/filesystem/PosixFile.cpp b/xbmc/platform/posix/filesystem/PosixFile.cpp
-index a093f7e..6accfdc 100644
+index a093f7e8218a748ff67a5eda28e2ce88f1826c59..6accfdc5dc72e0efae49832d3a4afbbe1aa2c956 100644
 --- a/xbmc/platform/posix/filesystem/PosixFile.cpp
 +++ b/xbmc/platform/posix/filesystem/PosixFile.cpp
 @@ -15,13 +15,20 @@
@@ -384,7 +375,7 @@ index a093f7e..6accfdc 100644
  {
    if (m_fd < 0)
 diff --git a/xbmc/platform/posix/filesystem/PosixFile.h b/xbmc/platform/posix/filesystem/PosixFile.h
-index c202d23..5890e50 100644
+index c202d238dc879f48e015583662a4de277ce61487..5890e50cc376943803e745f951c87754b035dbb3 100644
 --- a/xbmc/platform/posix/filesystem/PosixFile.h
 +++ b/xbmc/platform/posix/filesystem/PosixFile.h
 @@ -10,6 +10,10 @@
@@ -456,6 +447,3 @@ index c202d23..5890e50 100644
    };
  
  }
--- 
-2.53.0
-

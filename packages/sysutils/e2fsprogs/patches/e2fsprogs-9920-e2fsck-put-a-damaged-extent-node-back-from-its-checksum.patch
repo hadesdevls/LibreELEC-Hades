@@ -1,0 +1,766 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:40:33 +0000
+Subject: [PATCH] e2fsck: put a damaged extent node back from its checksum, or
+ clear an extent that others start inside
+
+When an extent overlaps the next one, scan_extent_node() keeps the first
+one and clears the second. If the length of the first one is what is
+wrong, its tail stays: the holes it covers read whatever its physical
+blocks hold, and the extents that start inside of it are lost. 1.47.4
+cleared both only by accident: after it cleared the second one,
+ext2fs_extent_fix_parents() went back to the first one, which covers the
+logical block of the third (fixed by "e2fsck: stay on the same extent when
+the parents are fixed").
+
+The checksum stored in a node is that of the node as it was written. When
+a node whose checksum is wrong does not fit together,
+restore_extent_node() looks at the start and the length of each suspect
+entry: CRC32C is affine in the bits of a field, so at most one value of
+each gives the stored checksum, found by solving the linear system. If
+exactly one of those values makes the whole node fit, that is what the
+node was, and it is written back. Otherwise more than one field was
+changed and the value fits by chance: for each field the chance is the
+number of values that would fit over 2^32. They are added up first, and
+the node is only changed when the sum is at most 4096 (a chance of at
+most 1 in 2^20). A written entry is not made unwritten: an unwritten
+extent is not bound by i_size, and the count for a written entry does not
+hold for it.
+
+A node that fits together but has the wrong checksum is left as before,
+and only its checksum is fixed. One of its fields may have been changed
+to a value that fits, but the checksum may also be that of the version
+before, if a write of the block was cut short (no journal, or a device
+that does not keep the order of its writes): the entries are then the
+newer version, and putting a field back would lose what was written (a
+length made longer by an append, an extent marked as written). Nothing in
+the node tells one from the other.
+
+What the checksum does not settle (no metadata_csum, or more than one
+field changed): if two or more later entries of the same leaf start
+inside of an extent, one wrong field explains that only if the extent is
+wrong; clear it and those entries, as 1.47.4 did, and keep what comes
+after. With one entry inside, either may be wrong, and it stays as it was.
+
+On 1080 images with damage in the extent tree (1 KiB and 4 KiB blocks),
+where 1.47.4 keeps the damaged file: no image has fewer right blocks, more
+holes with data or more wrong blocks than with 1.47.4 (before this, 64
+had more holes with data). On 420 minimal cases with the original known,
+each of the 68 nodes that are put back gives the original file, and on
+cut writes (the entries of a newer version with the checksum of the one
+before) what was written is kept. The test suite gives the same results
+as before.
+---
+ e2fsck/pass1.c   | 614 ++++++++++++++++++++++++++++++++++++++++++++---
+ e2fsck/problem.c |  10 +
+ e2fsck/problem.h |   6 +
+ 3 files changed, 597 insertions(+), 33 deletions(-)
+
+diff --git a/e2fsck/pass1.c b/e2fsck/pass1.c
+index 9b042d3..4729ae2 100644
+--- a/e2fsck/pass1.c
++++ b/e2fsck/pass1.c
+@@ -2997,11 +2997,558 @@ static errcode_t fix_parents_in_place(ext2_extent_handle_t ehandle)
+ 	return retval2;
+ }
+ 
++static void scan_extent_node_list(e2fsck_t ctx, struct problem_context *pctx,
++				  struct process_block_struct *pb,
++				  blk64_t start_block, blk64_t end_block,
++				  ext2_extent_handle_t ehandle,
++				  int try_repairs, char **overlapped_list);
++
+ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 			     struct process_block_struct *pb,
+ 			     blk64_t start_block, blk64_t end_block,
+ 			     ext2_extent_handle_t ehandle,
+ 			     int try_repairs)
++{
++	char *overlapped = NULL;
++
++	scan_extent_node_list(ctx, pctx, pb, start_block, end_block, ehandle,
++			      try_repairs, &overlapped);
++	if (overlapped)
++		ext2fs_free_mem(&overlapped);
++}
++
++/*
++ * What is wrong with one entry of an extent tree node, on its own: everything
++ * that scan_extent_node() checks except the order of the entries after the
++ * first one, which depends on the entries kept before it.
++ */
++static problem_t extent_entry_problem(e2fsck_t ctx, struct ext2_inode *inode,
++				      struct ext2fs_extent *extent,
++				      blk64_t start_block, blk64_t end_block,
++				      int node_damaged)
++{
++	ext2_filsys	fs = ctx->fs;
++	int		is_leaf = extent->e_flags & EXT2_EXTENT_FLAGS_LEAF;
++	int		is_dir = LINUX_S_ISDIR(inode->i_mode);
++	blk64_t		last_lblk = extent->e_lblk + extent->e_len - 1;
++
++	if (extent->e_pblk == 0 ||
++	    extent->e_pblk < fs->super->s_first_data_block ||
++	    extent->e_pblk >= ext2fs_blocks_count(fs->super))
++		return PR_1_EXTENT_BAD_START_BLK;
++	if (extent->e_lblk < start_block)
++		return PR_1_OUT_OF_ORDER_EXTENTS;
++	if ((end_block &&
++	     (is_leaf ? last_lblk : extent->e_lblk) > end_block) ||
++	    (is_leaf && extent->e_len &&
++	     last_lblk >= EXT_MAX_EXTENT_LBLK))
++		return PR_1_EXTENT_END_OUT_OF_BOUNDS;
++	/*
++	 * Written blocks past i_size mean that one of the two is
++	 * wrong.  If the checksum of this node is wrong, it is
++	 * the extent: do not grow the file to wherever it says.
++	 */
++	if (is_leaf && node_damaged &&
++	    LINUX_S_ISREG(inode->i_mode) &&
++	    !(extent->e_flags & EXT2_EXTENT_FLAGS_UNINIT) &&
++	    !(inode->i_flags & EXT4_VERITY_FL) &&
++	    EXT2_I_SIZE(inode) && extent->e_len &&
++	    last_lblk > ((EXT2_I_SIZE(inode) - 1) >>
++			 EXT2_BLOCK_SIZE_BITS(fs->super)))
++		return PR_1_EXTENT_END_OUT_OF_BOUNDS;
++	if (is_leaf && extent->e_len == 0)
++		return PR_1_EXTENT_LENGTH_ZERO;
++	if (is_leaf &&
++	    (extent->e_pblk + extent->e_len) > ext2fs_blocks_count(fs->super))
++		return PR_1_EXTENT_ENDS_BEYOND;
++	if (is_leaf && is_dir && !inode->i_size_high &&
++	    !ext2fs_has_feature_largedir(fs->super) &&
++	    ((extent->e_lblk + extent->e_len) >
++	     (1U << (21 - fs->super->s_log_block_size))))
++		return PR_1_TOOBIG_DIR;
++	return 0;
++}
++
++/*
++ * The entries of a leaf that two or more later entries of the same leaf start
++ * inside of, and those later entries.
++ *
++ * If two extents overlap, one of them is wrong, and when the node cannot be
++ * put back as it was (restore_extent_node()), nothing in it shows which.  If
++ * one later extent starts inside of an extent, the length of the first one
++ * may be too long, or the start of the second one too low: the first one is
++ * kept and the second one cleared, as before.  If two or more start inside of
++ * it, one wrong field explains that only if the first one is wrong (its
++ * length too long or its start too high), and more than one field is wrong
++ * otherwise.  Keeping the first one, as scan_extent_node() did, puts whatever
++ * its physical blocks hold where the file has holes or other data.  e2fsck
++ * 1.47.4 cleared it and the ones inside of it, but only by accident: after it
++ * cleared the second one, ext2fs_extent_fix_parents() went back to the first
++ * one, which covers the logical block of the third.  Clear them all, as it
++ * did, and keep what comes after them: with more than one wrong field, any of
++ * them can be wrong.
++ *
++ * Overlaps with extents of earlier nodes are left as they are: the later
++ * extent is cleared, as before.
++ */
++static char *find_overlapped(e2fsck_t ctx, struct problem_context *pctx,
++			     struct process_block_struct *pb,
++			     ext2_extent_handle_t ehandle, unsigned int n,
++			     blk64_t start_block, blk64_t end_block,
++			     int node_damaged)
++{
++	struct ext2fs_extent	extent;
++	errcode_t		retval;
++	char			*list = NULL, *valid = NULL;
++	blk64_t			cur_lblk = 0, cur_end = 0;
++	blk64_t			limit = pb->next_lblock;
++	unsigned int		i, j, cur = 0, inside = 0;
++	int			have_cur = 0, any = 0;
++
++	if (ext2fs_get_memzero(n, &list) || ext2fs_get_memzero(n, &valid)) {
++		if (list)
++			ext2fs_free_mem(&list);
++		return NULL;
++	}
++	retval = ext2fs_extent_get(ehandle, EXT2_EXTENT_FIRST_SIB, &extent);
++	for (i = 0; i <= n; i++) {
++		int is_valid = 0;
++
++		if (i < n) {
++			if (retval && retval != EXT2_ET_EXTENT_CSUM_INVALID)
++				break;
++			if (!(extent.e_flags & EXT2_EXTENT_FLAGS_LEAF))
++				break;
++			is_valid = extent_entry_problem(ctx, pctx->inode,
++							&extent, start_block,
++							end_block,
++							node_damaged) == 0 &&
++				extent.e_lblk >= limit;
++			valid[i] = is_valid;
++			if (is_valid && have_cur && extent.e_lblk < cur_end) {
++				if (extent.e_lblk >= cur_lblk)
++					inside++;
++				goto next;
++			}
++			if (!is_valid)
++				goto next;
++		}
++		/* A new extent to keep, or the end: settle the last one */
++		if (have_cur && inside >= 2) {
++			list[cur] = 1;
++			for (j = cur + 1; j < i; j++)
++				if (valid[j])
++					list[j] = 1;
++			any = 1;
++		}
++		if (i == n)
++			break;
++		cur = i;
++		cur_lblk = extent.e_lblk;
++		cur_end = extent.e_lblk + extent.e_len;
++		inside = 0;
++		have_cur = 1;
++	next:
++		if (i + 1 < n)
++			retval = ext2fs_extent_get(ehandle,
++						   EXT2_EXTENT_NEXT_SIB,
++						   &extent);
++	}
++	ext2fs_free_mem(&valid);
++	/* The caller goes back to the first entry */
++	if (!any)
++		ext2fs_free_mem(&list);
++	return list;
++}
++
++/*
++ * Put back a node of an extent tree whose checksum is wrong and whose
++ * entries do not fit together, if one field of one entry was changed and
++ * the checksum shows which one and what it was.
++ *
++ * The checksum stored in the node is that of the node as it was written.
++ * For each field that could make the node not fit together (the start or
++ * the length of an entry that is out of order, overlaps another one or
++ * passes the bounds of the node), CRC32C is affine in the bits of that
++ * field, so at most one value of it gives the stored checksum: it is
++ * found by solving the linear system, not by trying values.  If exactly
++ * one of those values makes the whole node fit together, that is what the
++ * node was.  It is not if more than one field was changed and that value
++ * happens to give the same checksum and to fit: for each field, the chance
++ * of that is the number of values that would fit, over 2^32.  Those
++ * numbers are added up, and the node is only changed if the sum is at
++ * most 4096, a chance of at most 1 in 2^20.
++ *
++ * The handle is at the first entry of the node, and is left there.
++ */
++#define RESTORE_FIT_LIMIT	4096
++
++struct node_entry {
++	blk64_t		lblk;
++	blk64_t		len;
++	blk64_t		pblk;
++	int		uninit;
++};
++
++static __u32 get_le(const unsigned char *p, int bytes)
++{
++	__u32 v = 0;
++	int i;
++
++	for (i = bytes - 1; i >= 0; i--)
++		v = (v << 8) | p[i];
++	return v;
++}
++
++static void put_le(unsigned char *p, int bytes, __u32 v)
++{
++	int i;
++
++	for (i = 0; i < bytes; i++, v >>= 8)
++		p[i] = v & 0xff;
++}
++
++/*
++ * The value of a field of "bits" bits at "off" that gives the checksum
++ * "want".  Returns 0 if there is none, or more than one.
++ */
++static int solve_field(unsigned char *buf, int size, int off, int bits,
++		       __u32 seed, __u32 want, __u32 *value)
++{
++	__u32	basis[32], comb[32], c0, v, c, t;
++	__u32	saved = get_le(buf + off, bits / 8);
++	int	b, j;
++
++	memset(basis, 0, sizeof(basis));
++	memset(comb, 0, sizeof(comb));
++	put_le(buf + off, bits / 8, 0);
++	c0 = ext2fs_crc32c_le(seed, buf, size);
++	for (j = 0; j < bits; j++) {
++		put_le(buf + off, bits / 8, 1U << j);
++		v = ext2fs_crc32c_le(seed, buf, size) ^ c0;
++		c = 1U << j;
++		for (b = 31; b >= 0; b--) {
++			if (!(v & (1U << b)))
++				continue;
++			if (!basis[b]) {
++				basis[b] = v;
++				comb[b] = c;
++				break;
++			}
++			v ^= basis[b];
++			c ^= comb[b];
++		}
++		if (b < 0) {
++			/* Two values give the same checksum */
++			put_le(buf + off, bits / 8, saved);
++			return 0;
++		}
++	}
++	put_le(buf + off, bits / 8, saved);
++	t = want ^ c0;
++	c = 0;
++	for (b = 31; b >= 0; b--) {
++		if (!(t & (1U << b)))
++			continue;
++		if (!basis[b])
++			return 0;
++		t ^= basis[b];
++		c ^= comb[b];
++	}
++	*value = c;
++	return 1;
++}
++
++static void read_entries(const unsigned char *buf, int n, int leaf,
++			 struct node_entry *e)
++{
++	const unsigned char *p = buf + sizeof(struct ext3_extent_header);
++	__u32 raw;
++	int i;
++
++	for (i = 0; i < n; i++, p += 12) {
++		e[i].lblk = get_le(p, 4);
++		if (leaf) {
++			raw = get_le(p + 4, 2);
++			e[i].uninit = raw > EXT_INIT_MAX_LEN;
++			e[i].len = e[i].uninit ? raw - EXT_INIT_MAX_LEN : raw;
++			e[i].pblk = get_le(p + 8, 4) |
++				((blk64_t) get_le(p + 6, 2) << 32);
++		} else {
++			e[i].uninit = 0;
++			e[i].len = 0;
++			e[i].pblk = get_le(p + 4, 4) |
++				((blk64_t) get_le(p + 8, 2) << 32);
++		}
++	}
++}
++
++/* The last block that a written extent of this file may reach, or ~0 */
++static blk64_t size_limit(ext2_filsys fs, struct ext2_inode *inode)
++{
++	if (!LINUX_S_ISREG(inode->i_mode) ||
++	    (inode->i_flags & EXT4_VERITY_FL) || !EXT2_I_SIZE(inode))
++		return ~0ULL;
++	return (EXT2_I_SIZE(inode) - 1) >> EXT2_BLOCK_SIZE_BITS(fs->super);
++}
++
++/* Whether each entry fits with the ones around it */
++static int entry_fits(e2fsck_t ctx, struct ext2_inode *inode,
++		      struct node_entry *e, int i, int n, int leaf,
++		      blk64_t first_lblk, blk64_t end_block)
++{
++	struct ext2fs_extent extent;
++
++	memset(&extent, 0, sizeof(extent));
++	extent.e_lblk = e[i].lblk;
++	extent.e_len = e[i].len;
++	extent.e_pblk = e[i].pblk;
++	if (leaf)
++		extent.e_flags |= EXT2_EXTENT_FLAGS_LEAF;
++	if (e[i].uninit)
++		extent.e_flags |= EXT2_EXTENT_FLAGS_UNINIT;
++	if (extent_entry_problem(ctx, inode, &extent, first_lblk, end_block,
++				 1))
++		return 0;
++	if (i == 0)
++		return e[0].lblk == first_lblk;
++	if (leaf)
++		return e[i].lblk >= e[i - 1].lblk + e[i - 1].len;
++	return e[i].lblk > e[i - 1].lblk;
++}
++
++/*
++ * How many values of the field would make entry i fit with its neighbours,
++ * the others staying as they are.
++ */
++static blk64_t fit_window(ext2_filsys fs, struct ext2_inode *inode,
++			  struct node_entry *e, int i, int n, int leaf,
++			  int is_len, blk64_t end_block)
++{
++	blk64_t lo, hi, lim;
++
++	/* The first block after the room of entry i */
++	if (i + 1 < n)
++		hi = e[i + 1].lblk;
++	else if (end_block)
++		hi = end_block + 1;
++	else
++		hi = 1ULL << 32;
++	if (leaf && !e[i].uninit) {
++		lim = size_limit(fs, inode);
++		if (lim != ~0ULL && lim + 1 < hi)
++			hi = lim + 1;
++	}
++	if (is_len) {
++		if (hi <= e[i].lblk)
++			return 0;
++		hi -= e[i].lblk;
++		/*
++		 * Written and unwritten: two values for each length.  When
++		 * the entry is written, hi is bound by i_size, which an
++		 * unwritten extent is not: restore_extent_node() does not
++		 * make a written entry unwritten.
++		 */
++		return 2 * (hi > EXT_INIT_MAX_LEN ? EXT_INIT_MAX_LEN : hi);
++	}
++	if (i == 0)
++		return 1;
++	lo = leaf ? e[i - 1].lblk + e[i - 1].len : e[i - 1].lblk + 1;
++	if (leaf) {
++		if (hi < e[i].len)
++			return 0;
++		hi -= e[i].len;
++	} else
++		hi -= 1;
++	if (hi + 1 <= lo)
++		return 0;
++	return hi + 1 - lo;
++}
++
++static int restore_extent_node(e2fsck_t ctx, struct problem_context *pctx,
++			       ext2_extent_handle_t ehandle, blk64_t blk,
++			       blk64_t first_lblk, blk64_t end_block,
++			       struct ext2fs_extent *first)
++{
++	ext2_filsys		fs = ctx->fs;
++	struct ext2_extent_info	info;
++	struct ext3_extent_header *eh;
++	struct node_entry	*e = NULL;
++	struct ext2fs_extent	extent;
++	unsigned char		*buf = NULL;
++	char			*suspect = NULL;
++	__u32			seed, want, v, le, value = 0;
++	blk64_t			window = 0, saved_blk, saved_blk2;
++	__u64			saved_num;
++	const char		*saved_str;
++	int			n, i, j, leaf, size, found = 0, at = -1;
++	int			is_len = 0, ok = 0;
++
++	if (!ext2fs_has_feature_metadata_csum(fs->super) ||
++	    blk < fs->super->s_first_data_block ||
++	    blk >= ext2fs_blocks_count(fs->super) ||
++	    ext2fs_extent_get_info(ehandle, &info) || info.curr_level == 0)
++		return 0;
++	if (ext2fs_get_mem(fs->blocksize, &buf))
++		return 0;
++	if (io_channel_read_blk64(fs->io, blk, 1, buf))
++		goto out;
++	eh = (struct ext3_extent_header *) buf;
++	if (ext2fs_extent_header_verify(eh, fs->blocksize))
++		goto out;
++	n = ext2fs_le16_to_cpu(eh->eh_entries);
++	leaf = eh->eh_depth == 0;
++	if (n == 0 || (unsigned int) n != info.num_entries)
++		goto out;
++	size = sizeof(struct ext3_extent_header) +
++		sizeof(struct ext3_extent) * ext2fs_le16_to_cpu(eh->eh_max);
++	if (size + 4 > (int) fs->blocksize)
++		goto out;
++	want = get_le(buf + size, 4);
++	le = ext2fs_cpu_to_le32(pctx->ino);
++	seed = ext2fs_crc32c_le(fs->csum_seed, (unsigned char *) &le, 4);
++	le = ext2fs_cpu_to_le32(pctx->inode->i_generation);
++	seed = ext2fs_crc32c_le(seed, (unsigned char *) &le, 4);
++	if (ext2fs_crc32c_le(seed, buf, size) == want)
++		goto out;	/* the checksum is right after all */
++
++	if (ext2fs_get_array(n, sizeof(*e), &e) ||
++	    ext2fs_get_memzero(n, &suspect))
++		goto out;
++	read_entries(buf, n, leaf, e);
++	for (i = 0; i < n; i++) {
++		if (entry_fits(ctx, pctx->inode, e, i, n, leaf, first_lblk,
++			       end_block))
++			continue;
++		suspect[i] = 1;
++		if (i > 0)
++			suspect[i - 1] = 1;
++	}
++	for (i = 0; i < n; i++)
++		if (suspect[i])
++			break;
++	if (i == n) {
++		/*
++		 * It fits together.  One field may have been changed to a
++		 * value that fits (a start moved into a hole), but the
++		 * checksum may also be that of an older version of the node,
++		 * if a write of the block was cut short (no journal, or a
++		 * device that does not keep the order of its writes): the
++		 * entries are then a newer version, which is right, and
++		 * putting a field back would lose what was written (a length
++		 * made longer by an append, an extent marked as written).
++		 * Nothing in the node tells one from the other: leave it, and
++		 * only its checksum is fixed, as before.
++		 */
++		goto out;
++	}
++
++	/* The chance of a false match, before anything is solved */
++	for (i = 0; i < n; i++) {
++		int f;
++
++		for (f = 0; suspect[i] && f < (leaf ? 2 : 1); f++)
++			window += fit_window(fs, pctx->inode, e, i, n, leaf, f,
++					     end_block);
++	}
++	if (window > RESTORE_FIT_LIMIT)
++		goto out;
++
++	for (i = 0; i < n; i++) {
++		int f;
++
++		if (!suspect[i])
++			continue;
++		for (f = 0; f < (leaf ? 2 : 1); f++) {
++			int off = sizeof(struct ext3_extent_header) + 12 * i +
++				(f ? 4 : 0);
++			int bits = f ? 16 : 32;
++			struct node_entry keep = e[i];
++
++			if (!solve_field(buf, size, off, bits, seed, want, &v))
++				continue;
++			/*
++			 * An unwritten extent is not bound by i_size, and the
++			 * count of fit_window() for a written entry is: it
++			 * does not hold for a length that makes it unwritten.
++			 */
++			if (f && v > EXT_INIT_MAX_LEN && !e[i].uninit)
++				continue;
++			if (f) {
++				e[i].uninit = v > EXT_INIT_MAX_LEN;
++				e[i].len = e[i].uninit ? v - EXT_INIT_MAX_LEN :
++					v;
++			} else
++				e[i].lblk = v;
++			for (j = 0; j < n; j++)
++				if (!entry_fits(ctx, pctx->inode, e, j, n,
++						leaf, first_lblk, end_block))
++					break;
++			if (j == n) {
++				found++;
++				at = i;
++				is_len = f;
++				value = v;
++			}
++			e[i] = keep;
++		}
++	}
++	if (found != 1)
++		goto out;
++
++	saved_blk = pctx->blk;
++	saved_blk2 = pctx->blk2;
++	saved_num = pctx->num;
++	saved_str = pctx->str;
++	pctx->blk = blk;
++	pctx->blk2 = at;
++	pctx->num = is_len ? (value > EXT_INIT_MAX_LEN ?
++			      value - EXT_INIT_MAX_LEN : value) : value;
++	pctx->str = is_len ? _("length") : _("logical start");
++	ok = fix_problem(ctx, PR_1_EXTENT_NODE_RESTORED, pctx);
++	pctx->blk = saved_blk;
++	pctx->blk2 = saved_blk2;
++	pctx->num = saved_num;
++	pctx->str = saved_str;
++	if (!ok)
++		goto out;
++
++	ok = 0;
++	if (ext2fs_extent_get(ehandle, EXT2_EXTENT_FIRST_SIB, &extent))
++		goto back;
++	for (i = 0; i < at; i++)
++		if (ext2fs_extent_get(ehandle, EXT2_EXTENT_NEXT_SIB, &extent))
++			goto back;
++	if (is_len) {
++		if (value > EXT_INIT_MAX_LEN) {
++			extent.e_len = value - EXT_INIT_MAX_LEN;
++			extent.e_flags |= EXT2_EXTENT_FLAGS_UNINIT;
++		} else {
++			extent.e_len = value;
++			extent.e_flags &= ~EXT2_EXTENT_FLAGS_UNINIT;
++		}
++	} else
++		extent.e_lblk = value;
++	if (ext2fs_extent_replace(ehandle, 0, &extent))
++		goto back;
++	ok = 1;
++back:
++	ext2fs_extent_get(ehandle, EXT2_EXTENT_FIRST_SIB, first);
++out:
++	if (suspect)
++		ext2fs_free_mem(&suspect);
++	if (e)
++		ext2fs_free_mem(&e);
++	if (buf)
++		ext2fs_free_mem(&buf);
++	return ok;
++}
++
++static void scan_extent_node_list(e2fsck_t ctx, struct problem_context *pctx,
++				  struct process_block_struct *pb,
++				  blk64_t start_block, blk64_t end_block,
++				  ext2_extent_handle_t ehandle,
++				  int try_repairs, char **overlapped_list)
+ {
+ 	struct ext2fs_extent	extent;
+ 	blk64_t			blk, last_lblk;
+@@ -3011,6 +3558,8 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 	struct ext2_extent_info	info, e_info;
+ 	int			failed_csum = 0;
+ 	int			node_damaged;
++	char			*overlapped = NULL;
++	unsigned int		num_overlapped = 0, cur_entry = 0;
+ 
+ 	if (pctx->errcode == EXT2_ET_EXTENT_CSUM_INVALID)
+ 		failed_csum = 1;
+@@ -3048,6 +3597,15 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 			etl->max_extents--;
+ 	}
+ 
++	if (try_repairs && info.curr_level == info.max_depth &&
++	    info.num_entries > 1) {
++		num_overlapped = info.num_entries;
++		overlapped = find_overlapped(ctx, pctx, pb, ehandle,
++					     num_overlapped, start_block,
++					     end_block, node_damaged);
++		*overlapped_list = overlapped;
++	}
++
+ 	pctx->errcode = ext2fs_extent_get(ehandle, EXT2_EXTENT_FIRST_SIB,
+ 					  &extent);
+ 	while ((pctx->errcode == 0 ||
+@@ -3056,6 +3614,13 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 		is_leaf = extent.e_flags & EXT2_EXTENT_FLAGS_LEAF;
+ 		is_dir = LINUX_S_ISDIR(pctx->inode->i_mode);
+ 		last_lblk = extent.e_lblk + extent.e_len - 1;
++		/*
++		 * Each turn of this loop takes one entry of the node as it
++		 * was: a deleted entry is replaced by the next one, and
++		 * nothing else moves the handle back.
++		 */
++		cur_entry = (unsigned int) info.num_entries < num_overlapped ?
++			num_overlapped - 1 - info.num_entries : num_overlapped;
+ 
+ 		problem = 0;
+ 		pctx->blk = extent.e_pblk;
+@@ -3063,41 +3628,17 @@ static void scan_extent_node(e2fsck_t ctx, struct problem_context *pctx,
+ 		pctx->num = extent.e_len;
+ 		pctx->blkcount = extent.e_lblk + extent.e_len;
+ 
+-		if (extent.e_pblk == 0 ||
+-		    extent.e_pblk < ctx->fs->super->s_first_data_block ||
+-		    extent.e_pblk >= ext2fs_blocks_count(ctx->fs->super))
+-			problem = PR_1_EXTENT_BAD_START_BLK;
+-		else if (extent.e_lblk < start_block)
+-			problem = PR_1_OUT_OF_ORDER_EXTENTS;
+-		else if ((end_block &&
+-			  (is_leaf ? last_lblk : extent.e_lblk) > end_block) ||
+-			 (is_leaf && extent.e_len &&
+-			  last_lblk >= EXT_MAX_EXTENT_LBLK))
+-			problem = PR_1_EXTENT_END_OUT_OF_BOUNDS;
++		problem = extent_entry_problem(ctx, pctx->inode, &extent,
++					       start_block, end_block,
++					       node_damaged);
+ 		/*
+-		 * Written blocks past i_size mean that one of the two is
+-		 * wrong.  If the checksum of this node is wrong, it is
+-		 * the extent: do not grow the file to wherever it says.
++		 * An extent that a later extent of this node starts inside
++		 * of, when the node could not be put back as it was: see
++		 * find_overlapped().
+ 		 */
+-		else if (is_leaf && node_damaged &&
+-			 LINUX_S_ISREG(pctx->inode->i_mode) &&
+-			 !(extent.e_flags & EXT2_EXTENT_FLAGS_UNINIT) &&
+-			 !(pctx->inode->i_flags & EXT4_VERITY_FL) &&
+-			 EXT2_I_SIZE(pctx->inode) && extent.e_len &&
+-			 last_lblk > ((EXT2_I_SIZE(pctx->inode) - 1) >>
+-				      EXT2_BLOCK_SIZE_BITS(ctx->fs->super)))
+-			problem = PR_1_EXTENT_END_OUT_OF_BOUNDS;
+-		else if (is_leaf && extent.e_len == 0)
+-			problem = PR_1_EXTENT_LENGTH_ZERO;
+-		else if (is_leaf &&
+-			 (extent.e_pblk + extent.e_len) >
+-			 ext2fs_blocks_count(ctx->fs->super))
+-			problem = PR_1_EXTENT_ENDS_BEYOND;
+-		else if (is_leaf && is_dir && !pctx->inode->i_size_high &&
+-			 !ext2fs_has_feature_largedir(ctx->fs->super) &&
+-			 ((extent.e_lblk + extent.e_len) >
+-			  (1U << (21 - ctx->fs->super->s_log_block_size))))
+-			problem = PR_1_TOOBIG_DIR;
++		if (problem == 0 && overlapped && cur_entry < num_overlapped &&
++		    overlapped[cur_entry])
++			problem = PR_1_EXTENT_OVERLAPPED;
+ 
+ 		if (is_leaf && problem == 0 && extent.e_len > 0) {
+ #if 0
+@@ -3268,6 +3809,13 @@ report_problem:
+ 					goto report_problem;
+ 				return;
+ 			}
++			if (pctx->errcode == EXT2_ET_EXTENT_CSUM_INVALID &&
++			    next_try_repairs &&
++			    restore_extent_node(ctx, pctx, ehandle, blk, lblk,
++						next_end_block, &extent)) {
++				pb->inode_modified = 1;
++				pctx->errcode = 0;
++			}
+ 			/* The next extent should match this index's logical start */
+ 			if (extent.e_lblk != lblk) {
+ 				pctx->errcode = ext2fs_extent_get_info(ehandle,
+diff --git a/e2fsck/problem.c b/e2fsck/problem.c
+index e433281..eff046d 100644
+--- a/e2fsck/problem.c
++++ b/e2fsck/problem.c
+@@ -1319,6 +1319,16 @@ static struct e2fsck_problem problem_table[] = {
+ 	  N_("@i %i references EA inode but @S is missing EA_INODE feature\n"),
+ 	  PROMPT_FIX, PR_PREEN_OK, 0, 0, 0 },
+ 
++	/* Extent tree node put back as it was, from its checksum */
++	{ PR_1_EXTENT_NODE_RESTORED,
++	  N_("@i %i @x block %b matches its checksum only with the %s of @e %c set back to %N\n"),
++	  PROMPT_FIX, 0, 0, 0, 0 },
++
++	/* Extent that a later extent of the same node starts inside of */
++	{ PR_1_EXTENT_OVERLAPPED,
++	  N_("@i %i has an @x that the next one starts inside of, and nothing shows which of them is wrong\n\t(logical @b %c, physical @b %b, len %N)\n"),
++	  PROMPT_CLEAR, 0, 0, 0, 0 },
++
+ 	/* Pass 1b errors */
+ 
+ 	/* Pass 1B: Rescan for duplicate/bad blocks */
+diff --git a/e2fsck/problem.h b/e2fsck/problem.h
+index ef15b8c..eab8396 100644
+--- a/e2fsck/problem.h
++++ b/e2fsck/problem.h
+@@ -740,6 +740,12 @@ struct problem_context {
+ /* Inode references EA inode but ea_inode feature is not enabled */
+ #define PR_1_EA_INODE_FEATURE			0x010092
+ 
++/* Extent tree node put back as it was, from its checksum */
++#define PR_1_EXTENT_NODE_RESTORED		0x010093
++
++/* Extent that a later extent of the same node starts inside of */
++#define PR_1_EXTENT_OVERLAPPED			0x010094
++
+ /*
+  * Pass 1b errors
+  */
+-- 
+2.53.0
+

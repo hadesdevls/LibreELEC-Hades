@@ -1,0 +1,81 @@
+From c8fbe82ac502a99e441d8c74def699b3962f5e5a Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Sat, 15 Aug 2026 18:07:26 -0500
+Subject: [PATCH] net/icmp6: Require a full option header before reading it
+
+The neighbour discovery and router advertisement option walks advance
+by ohdr->len * 8 and guard the loop with "ptr < nb->tail", which only
+proves one byte remains. struct option_header is two bytes, so an
+option starting on the final byte of the packet makes the ohdr->len
+read reach one byte past the received data.
+
+What is read is adjacent heap rather than packet content. It cannot
+push the walk further out of bounds -- len == 0 is rejected and any
+len >= 1 makes "ptr + 8 * ohdr->len > nb->tail" true, so the packet is
+discarded either way -- but the read is still outside the packet, and
+it is only contained by a check made after the dereference.
+
+Check for a complete option header inside the loop, before
+dereferencing ohdr, and discard the packet if it is short, as is done
+for any other malformed option. Testing this in the loop condition
+instead would end the walk normally and let a malformed neighbour
+solicitation or router advertisement still be processed. The same
+pattern appears at all three sites: neighbour solicit, neighbour
+advertise, and router advertise.
+
+Found by fuzzing.
+
+Fixes: 7c006811f
+Assisted-by: Claude:Opus-5
+
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Avnish Chouhan <avnish@linux.ibm.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/316>
+(cherry picked from commit c8fbe82ac502a99e441d8c74def699b3962f5e5a)
+---
+ grub-core/net/icmp6.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/grub-core/net/icmp6.c b/grub-core/net/icmp6.c
+--- a/grub-core/net/icmp6.c
++++ b/grub-core/net/icmp6.c
+@@ -221,6 +221,12 @@ grub_net_recv_icmp6_packet (struct grub_net_buff *nb,
+ 	for (ptr = (grub_uint8_t *) nb->data; ptr < nb->tail;
+ 	     ptr += ohdr->len * 8)
+ 	  {
++	    /* Discard the packet if a whole option header does not fit.  */
++	    if ((grub_size_t) (nb->tail - ptr) < sizeof (struct option_header))
++	      {
++		grub_netbuff_free (nb);
++		return GRUB_ERR_NONE;
++	      }
+ 	    ohdr = (struct option_header *) ptr;
+ 	    if (ohdr->len == 0 || ptr + 8 * ohdr->len > nb->tail)
+ 	      {
+@@ -325,6 +331,12 @@ grub_net_recv_icmp6_packet (struct grub_net_buff *nb,
+ 	for (ptr = (grub_uint8_t *) nb->data; ptr < nb->tail;
+ 	     ptr += ohdr->len * 8)
+ 	  {
++	    /* Discard the packet if a whole option header does not fit.  */
++	    if ((grub_size_t) (nb->tail - ptr) < sizeof (struct option_header))
++	      {
++		grub_netbuff_free (nb);
++		return GRUB_ERR_NONE;
++	      }
+ 	    ohdr = (struct option_header *) ptr;
+ 	    if (ohdr->len == 0 || ptr + 8 * ohdr->len > nb->tail)
+ 	      {
+@@ -374,6 +386,12 @@ grub_net_recv_icmp6_packet (struct grub_net_buff *nb,
+ 	for (ptr = (grub_uint8_t *) nb->data; ptr < nb->tail;
+ 	     ptr += ohdr->len * 8)
+ 	  {
++	    /* Discard the packet if a whole option header does not fit.  */
++	    if ((grub_size_t) (nb->tail - ptr) < sizeof (struct option_header))
++	      {
++		grub_netbuff_free (nb);
++		return GRUB_ERR_NONE;
++	      }
+ 	    ohdr = (struct option_header *) ptr;
+ 	    if (ohdr->len == 0 || ptr + 8 * ohdr->len > nb->tail)
+ 	      {

@@ -80,6 +80,8 @@ EGL = read('xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp')
 ATOMIC = read('xbmc/windowing/gbm/drm/DRMAtomic.cpp')
 
 start = body(EGL, 'void CWinSystemGbmEGLContext::FramePackedOwnStart(')
+# (1.3: Kodi's own buffers of a frame-packed mode are put in place by FramePackedOwnUse())
+use = body(EGL, 'bool CWinSystemGbmEGLContext::FramePackedOwnUse(')
 need(start != '', 'FramePackedOwnStart() is there')
 need(before(start, 'if (!m_DRM || !m_DRM->FramePackedByOffsets())\n    return;', 'TestFramePacked('),
      'FramePackedOwnStart(): nothing, not even a test, unless the mode is frame packed on nvidia-drm')
@@ -90,7 +92,7 @@ need(before(start, '  if (!FP_OWN::MakeOwn(m_DRM->FramePackedByOffsets(), m_rend
      'FramePackedOwnStart(): MakeOwn() decides before anything is made')
 need('{DRM_FORMAT_MOD_LINEAR}, true, true, failed)' in start,
      'FramePackedOwnStart(): buffers of DRM_FORMAT_MOD_LINEAR, flipped by the GPU, linear without modifiers too')
-need('SetReflectY(true)' not in start and 'SetReflectY(false)' in start,
+need('SetReflectY(true)' not in start + use and 'SetReflectY(false)' in use,
      'FramePackedOwnStart(): the plane is never asked to reflect them (a frame-packed plane takes no rotation)')
 need('for (unsigned int i = 0; i < COwnScanout::BUFFERS && taken == FP_OWN::Asked::TAKEN; ++i)' in start and
      'm_DRM->FramePackedBufferUsable(buffers->BufferAt(i), wrong)' in start and
@@ -166,7 +168,7 @@ need(eyes_call in start and 'const FP_OWN::Asked eyesAsked = ask(eyes, eyesFaile
      'others; the linear and dumb ones only where they are not taken')
 need("const std::vector<uint64_t>& asked = memory == Memory::GBM_EYES ? blockLinear : modifiers;" in create_own and
      'if (!buffer.bo && memory != Memory::GBM_EYES)' in create_own and
-     'if (!EyesProbe(fb, buffer.framebuffer, width, height, own->m_eyes, failed))' in create_own and
+     'if (!EyesProbe(fb, buffer.framebuffer, width, height, own->m_eyes, failed, bits))' in create_own and
      'STEREO::BlockLinearRightEyeRow(*framePacked, modifier, pitch,' in create_own,
      'Create(GBM_EYES): the block-linear modifiers alone, the right eye from what GBM made, each buffer probed')
 need("else if (m_frameFramebuffer && m_ring.BackIndex() >= 0 && m_memory == Memory::GBM_EYES)\n    EyesBlit(" in swap,
@@ -193,11 +195,14 @@ describe = body(UTILS, 'std::string CDRMUtils::DescribeFramePackedBuffer(')
 need('else if (STEREO::IsNvidiaBlockLinear(modifier))' in usable and 'blockRight + m_mode->vdisplay' in usable and
      'STEREO::BlockLinearRightEyeRow(' in describe,
      'CDRMUtils: a block-linear buffer judged and said with its right eye on the block row')
-need(before(start, 'if (verdict.use != FP_OWN::Use::OWN)', 'SetOwnBuffers(own)') and
+need(before(start, 'if (verdict.use != FP_OWN::Use::OWN)', 'if (!FramePackedOwnUse(own))') and
+     'SetOwnBuffers(own);' in use and
      'FP_OWN::Decide(asked, own != nullptr, ownAsked)' in start,
      'FramePackedOwnStart(): the buffers are put in place only where Decide() says so')
-need('m_ownFramePacked = true;' in start and 'm_ownBits' not in start and 'm_ownDepth' not in start,
-     'FramePackedOwnStart(): they are of a frame-packed mode, not buffers of more than 8 bits')
+need('m_ownFramePacked = true;' in use and 'm_ownBits = own->OutputBits() > 8 ? own->OutputBits() : 0;' in use and
+     'm_ownBits' not in start and 'm_ownDepth' not in start + use,
+     'FramePackedOwnUse(): they are of a frame-packed mode, not the buffers of a video of more than 8 bits in a 2D '
+     'mode (1.3: their bits said where they have more than 8)')
 
 create = body(EGL, 'bool CWinSystemGbmEGLContext::CreateNewWindow(')
 need('else if (OwnScanoutOn() && m_ownFramePacked)\n    OwnScanoutStop("the window is made again, for another mode", false);' in create,

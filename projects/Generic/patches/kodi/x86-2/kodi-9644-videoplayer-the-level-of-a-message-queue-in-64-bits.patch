@@ -1,0 +1,91 @@
+From 7847db555047f20cc82a8fb33f62639e5902f9a6 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:08:49 +0000
+Subject: [PATCH] [VideoPlayer] The level of a message queue in 64 bits
+
+CDVDMessageQueue::GetLevel() computed 100 times the size of its data in an
+int, which overflowed above 21.47 MB (a remux of 60 Mbit/s queues that in
+under 3 seconds): with the largest size of 256 MB, a full queue could come
+out as a level between about -8 and 8, where the level is taken by its data
+(a stream without times, and the player information). DataLevelOf() makes
+the same level in 64 bits.
+---
+ xbmc/cores/VideoPlayer/CMakeLists.txt      |  1 +
+ xbmc/cores/VideoPlayer/DVDMessageQueue.cpp |  3 ++-
+ xbmc/cores/VideoPlayer/DVDQueueLevel.h     | 31 ++++++++++++++++++++++
+ 3 files changed, 34 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDQueueLevel.h
+
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index 6f2f8a9..c3c6126 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -36,6 +36,7 @@ set(HEADERS AudioSinkAE.h
+             DVDFileInfo.h
+             DVDMessage.h
+             DVDMessageQueue.h
++            DVDQueueLevel.h
+             DVDOverlayContainer.h
+             DVDResource.h
+             DVDStreamInfo.h
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+index e2df765..49e79b8 100644
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "DVDMessageQueue.h"
+ 
++#include "DVDQueueLevel.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "utils/log.h"
+@@ -337,7 +338,7 @@ int CDVDMessageQueue::GetLevel(bool dataLevel) const
+ 
+   if (IsDataBased() || dataLevel)
+   {
+-    return std::min(100, 100 * m_iDataSize / m_iMaxDataSize);
++    return KODI::VIDEOPLAYER::DataLevelOf(m_iDataSize, m_iMaxDataSize); // (Hades)
+   }
+ 
+   int level = std::min(100.0, ceil(100.0 * m_TimeSize * (m_TimeFront - m_TimeBack) / DVD_TIME_BASE ));
+diff --git a/xbmc/cores/VideoPlayer/DVDQueueLevel.h b/xbmc/cores/VideoPlayer/DVDQueueLevel.h
+new file mode 100644
+index 0000000..303ff59
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDQueueLevel.h
+@@ -0,0 +1,31 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++
++namespace KODI::VIDEOPLAYER
++{
++/*!
++ * \brief (Hades) The level of the data in a message queue of the player, 0 to 100: its size
++ * against the largest one (CDVDMessageQueue::GetLevel())
++ *
++ * In 64 bits: 100 times the size, in an int, overflowed above 21.47 MB, which a remux of 60
++ * Mbit/s queues in under 3 seconds, and the level came out as a number between about -8 and 8
++ * with the largest size of 256 MB: a full queue could be taken as nearly empty where the level is
++ * taken by its data (a stream without times, and the player information).
++ */
++constexpr int DataLevelOf(int dataSize, int maxDataSize)
++{
++  return maxDataSize > 0
++             ? static_cast<int>(std::min<int64_t>(100, int64_t{100} * dataSize / maxDataSize))
++             : 100;
++}
++} // namespace KODI::VIDEOPLAYER
+-- 
+2.53.0
+

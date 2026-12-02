@@ -1,0 +1,248 @@
+From 5ab8ebe72afeb0d5f53ea609264997710c49c2d8 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:36:39 +0000
+Subject: [PATCH] [settings] The main thread runs its messages while it waits
+ to write a setting
+
+A change of a setting holds the setting's writer lock until its callbacks
+have run, and the callbacks of the display wait for the main thread when
+the change is made on another thread (JSON-RPC from an add-on or a
+remote): they send it a message and wait. If the main thread wrote the
+same setting meanwhile (full screen toggled, the settings window), it
+waited for that lock while the change waited for it, and Kodi hung.
+
+The settings manager is given how a thread waits for a writer lock that
+another thread holds (CSettingsManager::SetWriterWait()). Kodi's settings
+give it the main thread's: it runs the messages sent to it until the lock
+is free, as it does while a dialog is shown, and sleeps without the
+graphics lock. Other threads wait as before, and the writes of a setting
+still apply one at a time. UpdateDynamicOptions() and
+CSettingList::Deserialize() take the writer lock the same way.
+---
+ xbmc/settings/SettingsBase.cpp        | 38 ++++++++++++++++++++++++++-
+ xbmc/settings/lib/Setting.cpp         | 21 ++++++++++++---
+ xbmc/settings/lib/Setting.h           |  8 +++++-
+ xbmc/settings/lib/SettingsManager.cpp |  8 ++++++
+ xbmc/settings/lib/SettingsManager.h   | 29 +++++++++++++++++++-
+ 5 files changed, 97 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/settings/SettingsBase.cpp b/xbmc/settings/SettingsBase.cpp
+index 0dd17be..9682762 100644
+--- a/xbmc/settings/SettingsBase.cpp
++++ b/xbmc/settings/SettingsBase.cpp
+@@ -8,23 +8,59 @@
+ 
+ #include "SettingsBase.h"
+ 
++#include "ServiceBroker.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "settings/SettingUtils.h"
+ #include "settings/SettingsValueXmlSerializer.h"
+ #include "settings/lib/Setting.h"
+ #include "settings/lib/SettingsManager.h"
++#include "threads/SingleLock.h"
+ #include "utils/Variant.h"
+ #include "utils/XBMCTinyXML.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
+ 
++#include <chrono>
+ #include <mutex>
++#include <thread>
++
++using namespace std::chrono_literals;
+ 
+ namespace
+ {
+ constexpr const char* SETTINGS_XML_ROOT = "settings";
++
++// A change of a setting made on another thread holds the setting's writer lock until its callbacks
++// have run, and the callbacks of the display wait for the main thread: they send it a message and
++// wait for it. The main thread, if it writes the same setting meanwhile, runs the messages sent to
++// it while it waits for the lock, as it does while a dialog is shown; other threads wait plainly.
++void WaitForWriter(const std::function<bool()>& tryLock)
++{
++  const auto messenger = CServiceBroker::GetAppMessenger();
++  if (!messenger || !messenger->IsProcessThread())
++    return;
++
++  while (!tryLock())
++  {
++    messenger->ProcessMessages();
++
++    // without the graphics lock, as any other wait for another thread (SendMsg())
++    if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem(); winSystem)
++    {
++      CSingleExit exit(winSystem->GetGfxContext());
++      std::this_thread::sleep_for(1ms);
++    }
++    else
++      std::this_thread::sleep_for(1ms);
++  }
++}
+ } // unnamed namespace
+ 
+ CSettingsBase::CSettingsBase()
+   : m_settingsManager(new CSettingsManager())
+-{ }
++{
++  m_settingsManager->SetWriterWait(WaitForWriter);
++}
+ 
+ CSettingsBase::~CSettingsBase()
+ {
+diff --git a/xbmc/settings/lib/Setting.cpp b/xbmc/settings/lib/Setting.cpp
+index 8ce799c..91494f6 100644
+--- a/xbmc/settings/lib/Setting.cpp
++++ b/xbmc/settings/lib/Setting.cpp
+@@ -337,7 +337,20 @@ std::unique_lock<CCriticalSection> CSetting::LockForWrite()
+ {
+   if (m_settingsManager && m_settingsManager->IsLoadingOnCurrentThread())
+     return std::unique_lock<CCriticalSection>(m_writeSection, std::defer_lock);
+-  return std::unique_lock<CCriticalSection>(m_writeSection);
++  return LockWriter();
++}
++
++std::unique_lock<CCriticalSection> CSetting::LockWriter()
++{
++  std::unique_lock<CCriticalSection> lock(m_writeSection, std::try_to_lock);
++  if (!lock.owns_lock())
++  {
++    if (m_settingsManager)
++      m_settingsManager->WaitForWriter(lock);
++    else
++      lock.lock();
++  }
++  return lock;
+ }
+ 
+ template<class TSetting, typename TValue, typename TValidate>
+@@ -440,7 +453,7 @@ void CSettingList::MergeDetails(const CSetting& other)
+ 
+ bool CSettingList::Deserialize(const TiXmlNode *node, bool update /* = false */)
+ {
+-  std::unique_lock writer(m_writeSection);
++  const std::unique_lock writer{LockWriter()};
+   std::unique_lock lock(m_critical);
+ 
+   if (!m_definition)
+@@ -1121,7 +1134,7 @@ SettingOptionsType CSettingInt::GetOptionsType() const
+ 
+ IntegerSettingOptions CSettingInt::UpdateDynamicOptions()
+ {
+-  std::unique_lock writer(m_writeSection);
++  const std::unique_lock writer{LockWriter()};
+   std::unique_lock lock(m_critical);
+   IntegerSettingOptions options;
+   if (!m_optionsFiller && (m_optionsFillerName.empty() || !m_settingsManager))
+@@ -1587,7 +1600,7 @@ SettingOptionsType CSettingString::GetOptionsType() const
+ 
+ StringSettingOptions CSettingString::UpdateDynamicOptions()
+ {
+-  std::unique_lock writer(m_writeSection);
++  const std::unique_lock writer{LockWriter()};
+   std::unique_lock lock(m_critical);
+   StringSettingOptions options;
+   if (!m_optionsFiller && (m_optionsFillerName.empty() || !m_settingsManager))
+diff --git a/xbmc/settings/lib/Setting.h b/xbmc/settings/lib/Setting.h
+index b5d5e78..8c15452 100644
+--- a/xbmc/settings/lib/Setting.h
++++ b/xbmc/settings/lib/Setting.h
+@@ -156,6 +156,11 @@ protected:
+    does not put its old value back over it (m_replacements).
+    */
+   std::unique_lock<CCriticalSection> LockForWrite();
++  /*! \brief Takes m_writeSection. While another thread holds it, the wait is the one that the
++   manager is given (CSettingsManager::SetWriterWait()): that thread's callbacks may be waiting
++   for this one.
++   */
++  std::unique_lock<CCriticalSection> LockWriter();
+ 
+   ISettingCallback *m_callback = nullptr;
+   bool m_enabled = true;
+@@ -167,7 +172,8 @@ protected:
+   bool m_changed = false;
+   mutable CSharedSection m_critical;
+   //! Held by a writer from before its value is stored until its callbacks finish, so writers apply
+-  //! one at a time while readers take only m_critical. Taken before m_critical.
++  //! one at a time while readers take only m_critical. Taken before m_critical, and only through
++  //! LockForWrite() or LockWriter().
+   mutable CCriticalSection m_writeSection;
+   //! Values stored by a load or an unload of the manager without m_writeSection (LockForWrite()).
+   //! Guarded by m_critical.
+diff --git a/xbmc/settings/lib/SettingsManager.cpp b/xbmc/settings/lib/SettingsManager.cpp
+index 58f76ff..52ebc4a 100644
+--- a/xbmc/settings/lib/SettingsManager.cpp
++++ b/xbmc/settings/lib/SettingsManager.cpp
+@@ -362,6 +362,14 @@ void CSettingsManager::SetInitialized()
+     ResolveSettingDependencies(setting);
+ }
+ 
++void CSettingsManager::WaitForWriter(std::unique_lock<CCriticalSection>& lock) const
++{
++  if (m_writerWait)
++    m_writerWait([&lock] { return lock.try_lock(); });
++  if (!lock.owns_lock())
++    lock.lock();
++}
++
+ void CSettingsManager::SetLoaded()
+ {
+   std::unique_lock loading(m_loadCritical);
+diff --git a/xbmc/settings/lib/SettingsManager.h b/xbmc/settings/lib/SettingsManager.h
+index 56990b4..c70b961 100644
+--- a/xbmc/settings/lib/SettingsManager.h
++++ b/xbmc/settings/lib/SettingsManager.h
+@@ -23,6 +23,7 @@
+ #include "utils/logtypes.h"
+ 
+ #include <atomic>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <set>
+@@ -201,6 +202,29 @@ public:
+    */
+   bool IsLoadingOnCurrentThread() const { return m_loadingThread == std::this_thread::get_id(); }
+ 
++  /*!
++   \brief How a thread waits for the writer lock of a setting (CSetting::LockWriter()) that
++   another thread holds.
++
++   A change holds the setting's writer lock until its callbacks have run, and a callback may wait
++   for another thread: a change of the display made on another thread waits for Kodi's main
++   thread. If that thread writes the same setting meanwhile, a plain wait for the lock never ends.
++
++   The function is called on the thread that has to wait, with tryLock, which takes the lock if
++   it is free. It returns at once to wait plainly, or once tryLock has returned true, after doing
++   meanwhile what the thread that holds the lock may be waiting for.
++   */
++  using WriterWait = std::function<void(const std::function<bool()>& tryLock)>;
++  /*!
++   \brief Sets the wait of WriterWait. Called before the manager is used by other threads.
++   */
++  void SetWriterWait(WriterWait wait) { m_writerWait = std::move(wait); }
++  /*!
++   \brief Takes the deferred writer lock of a setting of this manager, which another thread
++   holds, with the wait of SetWriterWait() if there is one.
++   */
++  void WaitForWriter(std::unique_lock<CCriticalSection>& lock) const;
++
+   /*!
+    \brief Adds the given section, its categories, groups and settings.
+ 
+@@ -664,7 +688,10 @@ private:
+    m_settingsCritical held: the settings are looked up or listed with it, and written after it is
+    released. Settings definitions read by Initialize() are the exception: they are written before
+    the manager is used by other threads. Load() and Unload() do not take the writer locks at all
+-   (m_loadingThread): a callback under way may be waiting for their thread. */
++   (m_loadingThread): a callback under way may be waiting for their thread. Any other wait for a
++   writer lock is m_writerWait's. */
++
++  WriterWait m_writerWait;
+ 
+   // Taken by Load(), Unload(), Clear(), SetDefaults() and SetLoaded(), so that they run one at a
+   // time while the values are written without the other locks of the manager
+-- 
+2.53.0
+

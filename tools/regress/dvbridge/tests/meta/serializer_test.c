@@ -27,6 +27,10 @@
 // With a bridge that can send every frame as the first picture of a scene (it defines DVBRIDGE_REFRESH_ALL:
 // advancedsettings.xml, video/dvscenerefreshall), section 12 checks that switch; its frames are the last BYTES lines.
 //
+// With a bridge that sends Hades' own metadata at most at the source display (DVBRIDGE_OWN_METADATA:
+// dvbridge_set_own_metadata()), section 15 checks that, and that an RPU of the video goes as it is; it prints no BYTES
+// line.
+//
 // With a bridge that has the form of the metadata (DVBRIDGE_FORM: dvbridge_set_form()), its last section checks that form
 // against what a licensed core sent, byte for byte, and each part of it alone; it prints no BYTES line.
 //
@@ -40,6 +44,9 @@
 
 #include "dvbridge_core.h"
 #include "dvbridge_metadata.h"
+#if __has_include("dvbridge_guimask.h")
+#include "dvbridge_guimask.h"
+#endif
 #include "dvbridge_placebo.h"
 
 static int g_failures, g_checks, g_frames;
@@ -740,6 +747,115 @@ static void FormTests(void)
 }
 #endif
 
+#ifdef DVBRIDGE_OWN_METADATA
+// 15. Hades' own metadata (dvbridge_set_own_metadata(): HDR10+ sent as Dolby Vision, HDR10 or HLG measured): the
+// maximum of the level 1 block sent at most at the source display's (source_max_PQ), not below 2081, the average
+// below it; an RPU of the video as it is. No BYTES line.
+static int SentL1(struct dvbridge_context* ctx, const struct md* d, unsigned l1[3], struct dvbridge_reading* r,
+                  uint32_t* crc)
+{
+  struct dvbridge_candidate* c = dvbridge_prepare(ctx, d->m, d->size, 0.0, RASTER, false);
+  const struct frame f = Read(c);
+  const uint8_t* at = NULL;
+  int ok = Full(&f) && BlockOf(&f, 1, 0, &at) == 6 && dvbridge_candidate_reading(c, r);
+  if (ok)
+    for (int k = 0; k < 3; ++k)
+      l1[k] = (unsigned)at[2 * k] << 8 | at[2 * k + 1];
+  *crc = ok ? dvbridge_dv_crc(f.payload, f.size) : 0;
+  ok = ok && dvbridge_commit(ctx, c);
+  dvbridge_candidate_destroy(c);
+  return ok;
+}
+
+static void OwnMetadataTests(void)
+{
+  static const struct
+  {
+    int own, source_max, min, avg, max;
+    unsigned want[3], capped[2]; // want: the level 1 block sent, min, max, avg (its order)
+    const char* what;
+  } cases[] = {
+      {1, 3696, 0, 3000, 3900, {0, 3696, 3000}, {3900, 3696},
+       "Hades' own metadata, a scene above the source display: its maximum sent at the source display's"},
+      {1, 3696, 0, 3800, 3900, {0, 3696, 3695}, {3900, 3696}, "... and an average above it: sent just below it"},
+      {1, 3079, 0, 2247, 3083, {0, 3079, 2247}, {3083, 3079},
+       "... end credits at 1010 cd/m2 on a master of 1000 (3083 on 3079)"},
+      {1, 3696, 0, 1000, 3000, {0, 3000, 1000}, {0, 0}, "... a scene within the source display: as it is"},
+      {1, 3696, 0, 1000, 3696, {0, 3696, 1000}, {0, 0}, "... a scene at the source display: as it is"},
+      {1, 2000, 0, 1000, 2500, {0, 2081, 1000}, {2500, 2081},
+       "... a source display under 2081: the maximum sent at 2081, the lowest that dovi_tool makes"},
+      {0, 3696, 0, 3000, 3900, {0, 3900, 3000}, {0, 0}, "an RPU of the video, above the source display: as it is"},
+  };
+  char line[512];
+  for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
+  {
+    struct dvbridge_context* ctx = dvbridge_create();
+    dvbridge_set_own_metadata(ctx, cases[i].own);
+    struct md d = NewMetadata();
+    av_dovi_get_color(d.m)->source_max_pq = cases[i].source_max;
+    AddL1(&d, cases[i].min, cases[i].avg, cases[i].max);
+    unsigned l1[3] = {0};
+    struct dvbridge_reading r;
+    uint32_t crc;
+    const int ok = SentL1(ctx, &d, l1, &r, &crc);
+    snprintf(line, sizeof line, "%s: level 1 sent %u %u %u (want %u %u %u), reading %u %u (want %u %u)",
+             cases[i].what, l1[0], l1[1], l1[2], cases[i].want[0], cases[i].want[1], cases[i].want[2],
+             r.l1_capped[0], r.l1_capped[1], cases[i].capped[0], cases[i].capped[1]);
+    Check(ok && !memcmp(l1, cases[i].want, sizeof l1) && r.l1_capped[0] == cases[i].capped[0] &&
+              r.l1_capped[1] == cases[i].capped[1],
+          line);
+    // the metadata of the frame are not changed: Low-Latency, where Hades maps the picture, reads them
+    const AVDOVIDmData* e = av_dovi_get_ext(d.m, 0);
+    snprintf(line, sizeof line, "%s: the level 1 block of the metadata stays %d %d %d", cases[i].what, cases[i].min,
+             cases[i].avg, cases[i].max);
+    Check(e->l1.min_pq == cases[i].min && e->l1.avg_pq == cases[i].avg && e->l1.max_pq == cases[i].max, line);
+    if (!cases[i].capped[0] && cases[i].own)
+    {
+      // the payload of a frame that is not lowered is that of the same frame as an RPU of the video, byte for byte
+      struct dvbridge_context* rpu = dvbridge_create();
+      unsigned l1b[3];
+      struct dvbridge_reading rb;
+      uint32_t crcb;
+      const int okb = SentL1(rpu, &d, l1b, &rb, &crcb);
+      snprintf(line, sizeof line, "%s: the payload is that of the same frame as an RPU of the video (%08x, %08x)",
+               cases[i].what, (unsigned)crc, (unsigned)crcb);
+      Check(ok && okb && crc == crcb, line);
+      dvbridge_destroy(rpu);
+    }
+    if (i == 0)
+    {
+      // kept through a reset (a new stream) and from frame to frame: it is the context's, set for each frame
+      dvbridge_reset(ctx);
+      const int again = SentL1(ctx, &d, l1, &r, &crc);
+      Check(again && l1[1] == 3696, "Hades' own metadata: still so after a reset and a committed frame");
+      dvbridge_set_own_metadata(ctx, false);
+      const int off = SentL1(ctx, &d, l1, &r, &crc);
+      Check(off && l1[1] == 3900 && !r.l1_capped[0],
+            "Hades' own metadata: a frame set as an RPU of the video after them goes as it is");
+    }
+    Free(&d);
+    dvbridge_destroy(ctx);
+  }
+}
+#endif
+
+#ifdef DVBRIDGE_DV_COVER_GUESS
+// 14. (issue #40) a frame of the scope picture (bars of 280 at the top and the bottom) prepared at pts, its level 5
+// block taken out to cover (0: nothing drawn), committed; its level 5 offsets read back (top, bottom); no BYTES line
+static int Covered14(struct dvbridge_context* ctx, const struct md* d, double pts, unsigned cover, unsigned tb[2])
+{
+  const struct dvbridge_geometry scope = {3840, 1600, 0, 280, 3840, 1600};
+  struct dvbridge_candidate* c = dvbridge_prepare(ctx, d->m, d->size, pts, scope, false);
+  int ok = c && (!cover || dvbridge_candidate_cover(c, cover));
+  const struct frame f = Read(c);
+  ok = ok && Full(&f) && f.hasL5 && dvbridge_commit(ctx, c);
+  dvbridge_candidate_destroy(c);
+  tb[0] = f.l5[2];
+  tb[1] = f.l5[3];
+  return ok;
+}
+#endif
+
 int main(void)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -859,9 +975,10 @@ int main(void)
     Check(same.ok && same.id == f3.id, "the same payload again keeps the id");
     // a frame that is prepared and not presented (not committed), and one that cannot be prepared
     struct frame lost = Frame(ctx, &a, 4 * P, RASTER, 0);
-    struct md bad = NewMetadata(); // no L1: not tunnel eligible
-    const uint8_t l254[2] = {0, 2};
-    AddRaw(&bad, 254, l254, 2);
+    // (a level 1 block whose minimum is above its maximum: not tunnel eligible. Before 1.3 this was an RPU without a
+    // level 1 block, which ETSI GS CCM 001 6.2.2 allows and the serializer now sends: section 13)
+    struct md bad = NewMetadata();
+    AddL1(&bad, 3000, 1000, 62);
     struct frame refused = Frame(ctx, &bad, 4 * P, RASTER, 0);
     // the same picture drawn again and presented: it carries on from the last presented frame
     struct frame f4 = Frame(ctx, &b, 4 * P, RASTER, 1);
@@ -1302,8 +1419,10 @@ int main(void)
          "same target");
     CASE((AddL1(&d, 62, 1000, 3000), AddL5(&d, 0, 0, 0, 0), AddL5(&d, 0, 0, 10, 10)), "two level 5 blocks",
          "two level 5 blocks");
+#ifndef DVBRIDGE_DV_L1_INFERRED
     CASE(AddL5(&d, 0, 0, 0, 0), "a level 5 block without a level 1 block", "without a level 1 block");
     CASE(AddL2(&d, 2081), "no level 1 block", "no level 1 block");
+#endif
 #ifdef DVBRIDGE_DV_L5_NO_PICTURE
     {
       d = NewMetadata();
@@ -1665,6 +1784,262 @@ int main(void)
     dvbridge_destroy(plain);
     dvbridge_destroy(all);
   }
+#endif
+
+#ifdef DVBRIDGE_DV_L1_INFERRED
+  // ============================================================ 13. metadata without a level 1 block (issue #36)
+  // ETSI GS CCM 001 V1.1.1 6.2.2: an absent level 1 block is inferred from the source display (min_PQ source_min_PQ,
+  // max_PQ source_max_PQ, avg_PQ (source_min_PQ + source_max_PQ)/2), and a level 5 block follows at least one level 1
+  // or 2 block. Such frames are sent (they were refused, and the video went out as HDR10): as the RPU has them where
+  // they keep that order, else with a level 1 block of the inferred values just before the level 5 block. That block
+  // makes the payload of an RPU whose level 1 block says what the absence says, byte for byte.
+  {
+    const struct dvbridge_geometry SCOPE13 = {3840, 1600, 0, 280, 3840, 1600};
+    struct dvbridge_context* ctx = dvbridge_create();
+    char line[320];
+    // the levels of a frame as "1 5", and whether its level 1 block holds the inferred values (62, 3696, 1879)
+#define LEVELS13(f, out)                                                                                         \
+  do                                                                                                             \
+  {                                                                                                              \
+    out[0] = 0;                                                                                                  \
+    for (unsigned i_ = 0; i_ < (f).numBlocks; ++i_)                                                              \
+      snprintf(out + strlen(out), sizeof(out) - strlen(out), "%s%u", i_ ? " " : "", (f).blocks[i_]);           \
+  } while (0)
+    struct
+    {
+      const char* what;
+      int l2, l5, l6, trimsOff, scope;
+      const char* want; // the levels sent
+      int inferred;     // a level 1 block of the inferred values is the first block
+    } cases[] = {
+        {"level 2 and level 5, no level 1", 1, 1, 0, 0, 0, "2 5", 0},
+        {"level 5 alone", 0, 1, 0, 0, 0, "1 5", 1},
+        {"level 5 and level 6 (the HDR10 one, not sent), no level 1 or 2", 0, 1, 1, 0, 0, "1 5", 1},
+        {"level 2 and level 5 with the trims left out", 1, 1, 0, 1, 0, "1 5", 1},
+        {"level 2 alone, the picture fills the raster (no level 5 made)", 1, 0, 0, 0, 0, "2", 0},
+        {"level 2 alone, the picture with bars (a level 5 made)", 1, 0, 0, 0, 1, "2 5", 0},
+        {"level 6 alone, the picture with bars (a level 5 made)", 0, 0, 1, 0, 1, "1 5", 1},
+        {"level 6 alone, the picture fills the raster", 0, 0, 1, 0, 0, "", 0},
+    };
+    for (size_t k = 0; k < sizeof(cases) / sizeof(*cases); ++k)
+    {
+      struct md d = NewMetadata();
+      if (cases[k].l6)
+        Add(&d, 6);
+      if (cases[k].l2)
+        AddL2(&d, 2081);
+      if (cases[k].l5)
+        AddL5(&d, 0, 0, 0, 0);
+      dvbridge_reset(ctx);
+      dvbridge_set_trims(ctx, !cases[k].trimsOff);
+      const struct dvbridge_geometry g = cases[k].scope ? SCOPE13 : RASTER;
+      struct dvbridge_candidate* c = dvbridge_prepare(ctx, d.m, d.size, 0, g, false);
+      struct frame f = Read(c);
+      struct dvbridge_reading r = {0};
+      const int read = c && dvbridge_candidate_reading(c, &r);
+      char got[64];
+      LEVELS13(f, got);
+      int inferredBytes = 0;
+      if (f.numBlocks && f.blocks[0] == 1)
+      {
+        static const uint8_t want[11] = {0, 0, 0, 6, 1, 0, 62, 0x0e, 0x70, 0x07, 0x57};
+        inferredBytes = !memcmp(f.payload + 71, want, sizeof(want));
+      }
+      snprintf(line, sizeof line, "%s: sent (%s), the levels \"%s\" (want \"%s\")%s; no level 1 block read: %d",
+               cases[k].what, c ? "made" : "refused", got, cases[k].want,
+               cases[k].inferred ? (inferredBytes ? ", a level 1 block 62 3696 1879 first" : ", NO inferred block")
+                                 : "",
+               read && r.l1_none);
+      Check(c && Full(&f) && !strcmp(got, cases[k].want) && inferredBytes == cases[k].inferred && read && r.l1_none &&
+                r.l1_made == cases[k].inferred,
+            line);
+      dvbridge_candidate_destroy(c);
+      Free(&d);
+    }
+    dvbridge_set_trims(ctx, true);
+    // the payload made with the inferred block is the one of an RPU whose level 1 block has those values
+    {
+      struct md a = NewMetadata(), b = NewMetadata();
+      AddL5(&a, 0, 0, 276, 276);
+      AddL1(&b, 62, 1879, 3696);
+      AddL5(&b, 0, 0, 276, 276);
+      dvbridge_reset(ctx);
+      struct frame fa = Frame(ctx, &a, 0, RASTER, 0);
+      dvbridge_reset(ctx);
+      struct frame fb = Frame(ctx, &b, 0, RASTER, 0);
+      Check(Full(&fa) && Full(&fb) && fa.size == fb.size && !memcmp(fa.payload + 2, fb.payload + 2, fa.size - 2),
+            "a level 5 block without a level 1 block: the payload of the same RPU with a level 1 block of the inferred "
+            "values, byte for byte");
+      Free(&a);
+      Free(&b);
+    }
+    // with a level 1 block: nothing of this (no level 1 block made, the reading says it has one)
+    {
+      struct md a = NewMetadata();
+      AddL1(&a, 62, 1000, 3000);
+      AddL5(&a, 0, 0, 0, 0);
+      dvbridge_reset(ctx);
+      struct dvbridge_candidate* c = dvbridge_prepare(ctx, a.m, a.size, 0, RASTER, false);
+      struct dvbridge_reading r = {0};
+      const int read = c && dvbridge_candidate_reading(c, &r);
+      struct frame f = Read(c);
+      Check(read && !r.l1_none && !r.l1_made && f.numBlocks == 2 && f.blocks[0] == 1 && f.blocks[1] == 5,
+            "with a level 1 block: sent as it is, the reading says it has one and none was made");
+      dvbridge_candidate_destroy(c);
+      Free(&a);
+    }
+    // what is still refused: two level 1 blocks (the blocks are taken in the order of their level, so a level 2
+    // block that the RPU has after its level 5 one goes before it, as before)
+    {
+      struct md d = NewMetadata();
+      AddL1(&d, 62, 1000, 3000);
+      AddL1(&d, 62, 1000, 3000);
+      AddL5(&d, 0, 0, 0, 0);
+      Refused("two level 1 blocks, still", ctx, &d, RASTER, "two level 1 blocks");
+      Free(&d);
+    }
+#undef LEVELS13
+    dvbridge_destroy(ctx);
+  }
+#endif
+
+#ifdef DVBRIDGE_DV_COVER_GUESS
+  // 14. (issue #40) what is drawn over the picture of a frame presented a frame ahead, whose drawing is not measured
+  // yet: its edges are supposed (DVBRIDGE_DV_COVER_GUESS) and let go as soon as a measurement comes
+  // (DVBRIDGE_DV_COVER_MEASURED); a measured edge is held 2 s as before; a cover of neither (the callers before) as
+  // before
+  {
+    struct dvbridge_context* ctx = dvbridge_create();
+    struct md d = NewMetadata();
+    AddL1(&d, 62, 1000, 3000);
+    AddL5(&d, 0, 0, 0, 0);
+    const unsigned G = DVBRIDGE_DV_COVER_GUESS, M = DVBRIDGE_DV_COVER_MEASURED;
+    const double s = 1000000.0; // a second in the units of the presentation times
+    // (time in seconds, cover, the top and bottom offsets that the display is to be sent)
+    static const struct
+    {
+      double t;
+      unsigned cover, top, bottom;
+      const char* what;
+    } steps[] = {
+        {0.00, 0, 280, 280, "nothing drawn: the film's area"},
+        {0.04, 16 + 12, 0, 0, "the drawing of a new GUI supposed over both bars: both taken out"},
+        {0.08, 16 + 12, 0, 0, "... still supposed"},
+        {0.13, 32 + 0, 280, 280, "its mask back, nothing over the bars (a subtitle inside the picture): both let go at once"},
+        {0.17, 32 + 0, 280, 280, "... and the same while it stays"},
+        {0.21, 16 + 12, 0, 0, "another GUI supposed over both bars"},
+        {1.21, 0, 0, 0, "nothing drawn a second later: what was supposed is held as a measurement is"},
+        {2.30, 0, 280, 280, "over 2 s later: let go"},
+        {2.34, 32 + 8, 280, 0, "measured over the bottom bar: the bottom edge taken out"},
+        {2.38, 16 + 4, 0, 0, "the top supposed as well"},
+        {2.42, 32 + 0, 280, 0, "measured, nothing over the bars: the top let go; the bottom, measured, held"},
+        {4.50, 0, 280, 280, "over 2 s after the bottom was measured: let go"},
+        {4.54, 12, 0, 0, "a cover of neither bit (the callers before): taken out"},
+        {4.58, 32 + 0, 0, 0, "... and held as before: a measurement lets go only what was supposed"},
+        {6.70, 0, 280, 280, "over 2 s later: let go"},
+        {6.74, 16 + 12, 0, 0, "supposed again"},
+        {5.00, 0, 280, 280, "a video that goes back: nothing supposed is held from after it"},
+    };
+    int ok = 1;
+    char line[512];
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i)
+    {
+      unsigned tb[2] = {9999, 9999};
+      const unsigned cover = (steps[i].cover & 16 ? G : 0) | (steps[i].cover & 32 ? M : 0) | (steps[i].cover & 15);
+      const int done = Covered14(ctx, &d, steps[i].t * s, cover, tb);
+      const int right = done && tb[0] == steps[i].top && tb[1] == steps[i].bottom;
+      snprintf(line, sizeof line, "level 5 over what is drawn, %.2f s: %s (top %u, bottom %u; want %u, %u)", steps[i].t,
+               steps[i].what, tb[0], tb[1], steps[i].top, steps[i].bottom);
+      Check(right, line);
+      ok &= right;
+    }
+    Check(ok, "level 5 over what is drawn: a measurement lets go at once of the edges supposed before it, and only those");
+    Free(&d);
+    dvbridge_destroy(ctx);
+  }
+#endif
+#ifdef DVBRIDGE_COVER_EDGES
+  // 14b. the edges whose bars a box of the raster reaches into (dvbridge_cover_edges())
+  {
+    static const unsigned scope[4] = {0, 0, 276, 276}, pillar[4] = {200, 200, 0, 0}, none[4] = {0, 0, 0, 0};
+    static const struct
+    {
+      const unsigned* margins;
+      int box[4];
+      unsigned want;
+      const char* what;
+    } cases[] = {
+        {scope, {0, 800, 3840, 1000}, 0, "a subtitle inside the picture"},
+        {scope, {100, 1800, 3740, 1885}, 8, "a subtitle that reaches a row into the bottom bar"},
+        {scope, {100, 1800, 3740, 1884}, 0, "a subtitle that ends on the last row of the picture"},
+        {scope, {3000, 275, 3800, 400}, 4, "a notice that reaches a row into the top bar"},
+        {scope, {3000, 276, 3800, 400}, 0, "a notice from the first row of the picture"},
+        {scope, {0, 0, 3840, 2160}, 12, "the whole raster"},
+        {scope, {5, 5, 5, 9}, 0, "an empty box"},
+        {pillar, {0, 0, 3840, 2160}, 3, "the whole raster over pillar bars"},
+        {pillar, {199, 900, 300, 1000}, 1, "a box a column into the left bar"},
+        {pillar, {3640, 900, 3641, 1000}, 2, "a box a column into the right bar"},
+        {none, {0, 0, 3840, 2160}, 0, "the whole raster, no bars"},
+    };
+    int ok = 1;
+    char line[512];
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
+    {
+      const unsigned got = dvbridge_cover_edges(cases[i].margins, cases[i].box);
+      snprintf(line, sizeof line, "edges of a box: %s: %u (want %u)", cases[i].what, got, cases[i].want);
+      Check(got == cases[i].want, line);
+      ok &= got == cases[i].want;
+    }
+    (void)ok;
+  }
+#endif
+#ifdef DVBRIDGE_GUIMASK_H
+  // 14c. the box of the raster from the tile mask of a GUI texture (dvbridge_guimask_raster_box()): a texture of 1920
+  // x 1080 (120 x 68 tiles), its row 0 the bottom of the screen; marked as dvbridge_guimask_poll() marks it (each
+  // drawn tile with the eight around it)
+  {
+    static uint8_t tiles[120 * 68];
+    const unsigned C = 120, R = 68;
+    struct
+    {
+      int col, row; // the drawn tile (row of the texture), -1: none
+      int want[4];
+      int has;
+      const char* what;
+    } cases[] = {
+        {60, 0, {1918, 2126, 1954, 2160}, 1, "a tile on the texture's first row: the raster's bottom"},
+        {60, 67, {1918, 0, 1954, 18}, 1, "a tile on its last row: the raster's top"},
+        {0, 30, {0, 1166, 34, 1202}, 1, "a tile on its first column"},
+        {-1, -1, {0, 0, 0, 0}, 0, "nothing drawn"},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
+    {
+      memset(tiles, 0, sizeof tiles);
+      if (cases[i].col >= 0)
+        for (int dy = -1; dy <= 1; ++dy)
+          for (int dx = -1; dx <= 1; ++dx)
+          {
+            const int x = cases[i].col + dx, y = cases[i].row + dy;
+            if (x >= 0 && x < (int)C && y >= 0 && y < (int)R)
+              tiles[y * C + x] = 1;
+          }
+      int box[4] = {-1, -1, -1, -1};
+      const int has = dvbridge_guimask_raster_box(tiles, C, R, 1920, 1080, box);
+      const int right = has == cases[i].has && (!has || !memcmp(box, cases[i].want, sizeof box));
+      char line[512];
+      snprintf(line, sizeof line, "the raster box of a GUI mask: %s: %d %d %d %d (want %d %d %d %d)", cases[i].what,
+               box[0], box[1], box[2], box[3], cases[i].want[0], cases[i].want[1], cases[i].want[2], cases[i].want[3]);
+      Check(right, line);
+    }
+    int box[4];
+    tiles[0] = 1;
+    Check(!dvbridge_guimask_raster_box(tiles, 119, R, 1920, 1080, box),
+          "the raster box of a GUI mask: a mask of another size than the texture's is not taken");
+  }
+#endif
+
+#ifdef DVBRIDGE_OWN_METADATA
+  OwnMetadataTests();
 #endif
 
 #ifdef DVBRIDGE_FORM

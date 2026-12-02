@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:02:48 +0000
+Subject: [PATCH] drm/i915/hdmi: scrambling and the 1/40 ratio above 340 MHz
+ without the sink's EDID
+
+Above 340 MHz (TMDS character rate) HDMI 2.0 needs scrambling and the
+1/40 TMDS bit clock ratio on any sink. intel_hdmi_compute_config() set
+them only where the sink's EDID says it has SCDC and scrambles, and
+intel_hdmi_handle_sink_scrambling() told the sink only then. A detection
+that finds the display gone clears the EDID (display_info), so a mode of
+594 MHz computed before the display is read again goes out without
+scrambling, and the sink shows nothing. intel_hdmi_reset_link(), the
+check of the sink's SCDC after a hot-plug, returns at once for a link
+without scrambling or the 1/40 ratio, so it did not repair it either.
+
+Seen in issue #28 of LibreELEC Hades: an Intel machine and an LG TV
+through an AV receiver; after a sleep of hours the screen stayed black;
+the kernel log of the resume shows the 3840x2160 mode at 60 Hz set at a
+TMDS clock of 594 MHz with "scrambling no".
+In one of the two failures the display had been reported disconnected
+("HPD still low after 3054 ms, disconnected") before the sleep; in the
+other the log does not show why the EDID was not known.
+
+amdgpu decides by the clock alone (link_dpms.c, link_ddc.c). So does
+i915 now: above 340 MHz, wherever the port scrambles, the link has
+scrambling and the 1/40 ratio, the sink's SCDC is written also where
+its EDID is not known, and what was written that way is written back
+once the link no longer needs it (hdmi_scdc_blind). Below 340 MHz
+nothing changes: scrambling stays where the EDID says the sink
+scrambles at low rates. A link above 340 MHz now always has the 1/40
+ratio, so the check after a hot-plug looks at it. The kernel log says
+when the 1/40 ratio was taken without the EDID saying it.
+
+The decision is in intel_hdmi_scrambling.h, with KUnit tests in
+drm_hdmi_scrambling_test.c (594 MHz with and without the EDID, the
+limit, 4K at 24/30 Hz, a port that does not scramble, the SCDC writes
+with and without the EDID).
+---
+ .../drm/i915/display/intel_display_types.h    |  5 ++
+ drivers/gpu/drm/i915/display/intel_hdmi.c     | 36 ++++++--
+ .../drm/i915/display/intel_hdmi_scrambling.h  | 79 +++++++++++++++++
+ drivers/gpu/drm/tests/Makefile                |  1 +
+ .../gpu/drm/tests/drm_hdmi_scrambling_test.c  | 85 +++++++++++++++++++
+ 5 files changed, 197 insertions(+), 9 deletions(-)
+ create mode 100644 drivers/gpu/drm/i915/display/intel_hdmi_scrambling.h
+ create mode 100644 drivers/gpu/drm/tests/drm_hdmi_scrambling_test.c
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index d0fb5dc..8167a17 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -617,6 +617,11 @@ struct intel_connector {
+ 	unsigned long hdmi_scdc_fix_since;
+ 	/* Hades: the last look at the sink's SCDC was put off by a pending commit (intel_ddi_hotplug) */
+ 	bool hdmi_scdc_deferred;
++	/*
++	 * Hades: the sink's SCDC was written for a link above 340 MHz while its EDID did not say
++	 * it has one (intel_hdmi_scrambling.h)
++	 */
++	bool hdmi_scdc_blind;
+ 	/* big-fella: HPD low on a connected HDMI sink with a CRTC, reported as
+ 	 * connected since hpd_low_since (intel_hdmi_detect, i915.hpd_hold_ms) */
+ 	bool hpd_held;
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
+index f81895a..1564b61 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.c
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
+@@ -71,6 +71,7 @@
+ #include "intel_hdmi_scdc_settle.h"
+ #include "intel_hdr10plus.h"
+ #include "intel_hdmi_gmp_hdr.h"
++#include "intel_hdmi_scrambling.h"
+ #include "intel_hdmi_vsif.h"
+ #include "intel_link_bw.h"
+ #include "intel_lspcon.h"
+@@ -3498,14 +3499,26 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 
+ 	pipe_config->lane_count = 4;
+ 
+-	if (scdc->scrambling.supported && source_supports_scrambling(encoder)) {
+-		if (scdc->scrambling.low_rates)
+-			pipe_config->hdmi_scrambling = true;
+-
+-		if (pipe_config->port_clock > 340000) {
+-			pipe_config->hdmi_scrambling = true;
+-			pipe_config->hdmi_high_tmds_clock_ratio = true;
+-		}
++	/*
++	 * Hades: above 340 MHz scrambling and the 1/40 ratio whatever the EDID says, where the
++	 * port scrambles: a link of that rate does not work without them, and the EDID is not
++	 * known after a detection that found the display gone (intel_hdmi_scrambling.h, #28)
++	 */
++	{
++		struct intel_hdmi_link_scrambling link =
++			intel_hdmi_link_scrambling(pipe_config->port_clock,
++						   source_supports_scrambling(encoder),
++						   scdc->scrambling.supported,
++						   scdc->scrambling.low_rates);
++
++		pipe_config->hdmi_scrambling |= link.scrambling;
++		pipe_config->hdmi_high_tmds_clock_ratio |= link.high_tmds_clock_ratio;
++		if (link.high_tmds_clock_ratio && !scdc->scrambling.supported)
++			drm_info(display->drm,
++				 "[CONNECTOR:%d:%s] TMDS clock %d kHz: scrambling and TMDS bit clock ratio 1/40, which the sink's EDID does not say (%s)\n",
++				 connector->base.base.id, connector->base.name,
++				 pipe_config->port_clock,
++				 connector->detect_edid ? "no SCDC in it" : "not read");
+ 	}
+ 
+ 	intel_vrr_compute_config(pipe_config, conn_state);
+@@ -4205,7 +4218,12 @@ bool intel_hdmi_handle_sink_scrambling(struct intel_encoder *encoder,
+ 	struct drm_scrambling *sink_scrambling =
+ 		&connector->base.display_info.hdmi.scdc.scrambling;
+ 
+-	if (!sink_scrambling->supported)
++	/*
++	 * Hades: also where the link needs it and the EDID does not say the sink has SCDC, and
++	 * back once the link no longer needs it (intel_hdmi_scrambling.h, #28)
++	 */
++	if (!intel_hdmi_sink_scdc_write(sink_scrambling->supported, high_tmds_clock_ratio,
++					scrambling, &connector->hdmi_scdc_blind))
+ 		return true;
+ 
+ 	drm_dbg_kms(display->drm,
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi_scrambling.h b/drivers/gpu/drm/i915/display/intel_hdmi_scrambling.h
+new file mode 100644
+index 0000000..80a4df8
+--- /dev/null
++++ b/drivers/gpu/drm/i915/display/intel_hdmi_scrambling.h
+@@ -0,0 +1,79 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Hades: the scrambling and the TMDS bit clock ratio of an HDMI link, and when the sink's SCDC is
++ * written (issue #28).
++ *
++ * Above 340 MHz (TMDS character rate) HDMI 2.0 needs scrambling and the 1/40 TMDS bit clock ratio
++ * on any sink: there is no link of that rate without them. Linux took both from the sink's SCDC
++ * data in its EDID, so a mode of 594 MHz computed while the EDID was not known (a detection that
++ * found the display gone clears it: a TV whose HPD stayed low for more than 3 s before the machine
++ * went to sleep) went out without scrambling, and the TV showed nothing after the resume. The
++ * check after a hot-plug (intel_hdmi_reset_link()) did not look at such a link either: it only
++ * looks at links that have scrambling or the 1/40 ratio. amdgpu decides by the clock alone
++ * (link_dpms.c, link_ddc.c).
++ *
++ * So the clock decides above 340 MHz, wherever the source scrambles; below, scrambling stays
++ * where the sink's EDID says it scrambles at low rates. The sink is told through its SCDC where
++ * its EDID says it has one, and also where the link needs it and the EDID is not known; what was
++ * written that way is written back once the link no longer needs it.
++ */
++#ifndef __INTEL_HDMI_SCRAMBLING_H__
++#define __INTEL_HDMI_SCRAMBLING_H__
++
++#include <linux/types.h>
++
++/* the highest TMDS character rate of a link without scrambling, kHz */
++#define INTEL_HDMI_TMDS_MAX_UNSCRAMBLED_KHZ 340000
++
++struct intel_hdmi_link_scrambling {
++	bool scrambling;
++	bool high_tmds_clock_ratio;
++};
++
++/*
++ * @port_clock: the TMDS character rate of the link, kHz
++ * @source_scrambles: the port scrambles (intel_hdmi.c, source_supports_scrambling())
++ * @sink_scrambling: the sink's EDID says it scrambles (SCDC present, HF-VSDB)
++ * @sink_low_rates: and also at 340 MHz and below
++ */
++static inline struct intel_hdmi_link_scrambling
++intel_hdmi_link_scrambling(int port_clock, bool source_scrambles, bool sink_scrambling,
++			   bool sink_low_rates)
++{
++	struct intel_hdmi_link_scrambling s = { false, false };
++
++	if (!source_scrambles)
++		return s;
++	if (sink_scrambling && sink_low_rates)
++		s.scrambling = true;
++	if (port_clock > INTEL_HDMI_TMDS_MAX_UNSCRAMBLED_KHZ) {
++		s.scrambling = true;
++		s.high_tmds_clock_ratio = true;
++	}
++	return s;
++}
++
++/*
++ * Whether intel_hdmi_handle_sink_scrambling() writes the sink's SCDC for a link with
++ * @high_tmds_clock_ratio and @scrambling (both false: the link is going away or does not need
++ * them). @blind: the SCDC was written while the sink's EDID did not say it has one; updated.
++ */
++static inline bool intel_hdmi_sink_scdc_write(bool sink_scrambling, bool high_tmds_clock_ratio,
++					      bool scrambling, bool *blind)
++{
++	if (sink_scrambling) {
++		*blind = false;
++		return true;
++	}
++	if (high_tmds_clock_ratio || scrambling) {
++		*blind = true;
++		return true;
++	}
++	if (*blind) {
++		*blind = false;
++		return true;
++	}
++	return false;
++}
++
++#endif /* __INTEL_HDMI_SCRAMBLING_H__ */
+diff --git a/drivers/gpu/drm/tests/Makefile b/drivers/gpu/drm/tests/Makefile
+index bf4d7d0..a2e8c38 100644
+--- a/drivers/gpu/drm/tests/Makefile
++++ b/drivers/gpu/drm/tests/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_DRM_KUNIT_TEST) += \
+ 	drm_hdmi_gmp_hdr_test.o \
+ 	drm_hdmi_vsif_test.o \
+ 	drm_hdmi_scdc_settle_test.o \
++	drm_hdmi_scrambling_test.o \
+ 	drm_dp_mst_helper_test.o \
+ 	drm_exec_test.o \
+ 	drm_format_helper_test.o \
+diff --git a/drivers/gpu/drm/tests/drm_hdmi_scrambling_test.c b/drivers/gpu/drm/tests/drm_hdmi_scrambling_test.c
+new file mode 100644
+index 0000000..43dfdae
+--- /dev/null
++++ b/drivers/gpu/drm/tests/drm_hdmi_scrambling_test.c
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Hades: KUnit tests of intel_hdmi_scrambling.h (issue #28): the scrambling and TMDS bit clock
++ * ratio of an HDMI link with and without the sink's EDID, and when the sink's SCDC is written.
++ */
++#include <kunit/test.h>
++
++#include "../i915/display/intel_hdmi_scrambling.h"
++
++static void drm_test_hdmi_scrambling_link(struct kunit *test)
++{
++	struct intel_hdmi_link_scrambling s;
++
++	/* 3840x2160 at 60 Hz, 8 bit RGB: 594 MHz; the sink's EDID read, then not known (#28) */
++	s = intel_hdmi_link_scrambling(594000, true, true, false);
++	KUNIT_EXPECT_TRUE(test, s.scrambling);
++	KUNIT_EXPECT_TRUE(test, s.high_tmds_clock_ratio);
++	s = intel_hdmi_link_scrambling(594000, true, false, false);
++	KUNIT_EXPECT_TRUE(test, s.scrambling);
++	KUNIT_EXPECT_TRUE(test, s.high_tmds_clock_ratio);
++
++	/* just above and at the limit */
++	s = intel_hdmi_link_scrambling(340001, true, false, false);
++	KUNIT_EXPECT_TRUE(test, s.scrambling && s.high_tmds_clock_ratio);
++	s = intel_hdmi_link_scrambling(340000, true, false, false);
++	KUNIT_EXPECT_FALSE(test, s.scrambling || s.high_tmds_clock_ratio);
++
++	/* 1080p60, 4K at 24/30 Hz: as before, scrambled only where the sink asks it at low rates */
++	s = intel_hdmi_link_scrambling(148500, true, true, false);
++	KUNIT_EXPECT_FALSE(test, s.scrambling || s.high_tmds_clock_ratio);
++	s = intel_hdmi_link_scrambling(297000, true, true, true);
++	KUNIT_EXPECT_TRUE(test, s.scrambling);
++	KUNIT_EXPECT_FALSE(test, s.high_tmds_clock_ratio);
++	s = intel_hdmi_link_scrambling(297000, true, false, true);
++	KUNIT_EXPECT_FALSE(test, s.scrambling || s.high_tmds_clock_ratio);
++
++	/* a port that does not scramble (it does not go above 300 MHz either) */
++	s = intel_hdmi_link_scrambling(297000, false, true, true);
++	KUNIT_EXPECT_FALSE(test, s.scrambling || s.high_tmds_clock_ratio);
++	s = intel_hdmi_link_scrambling(594000, false, true, false);
++	KUNIT_EXPECT_FALSE(test, s.scrambling || s.high_tmds_clock_ratio);
++}
++
++static void drm_test_hdmi_scrambling_sink_scdc(struct kunit *test)
++{
++	bool blind = false;
++
++	/* a sink whose EDID says it has SCDC: written on the way up and down, as before */
++	KUNIT_EXPECT_TRUE(test, intel_hdmi_sink_scdc_write(true, true, true, &blind));
++	KUNIT_EXPECT_FALSE(test, blind);
++	KUNIT_EXPECT_TRUE(test, intel_hdmi_sink_scdc_write(true, false, false, &blind));
++	KUNIT_EXPECT_FALSE(test, blind);
++
++	/* no EDID, a link of 594 MHz: written, and written back when the link goes, once */
++	KUNIT_EXPECT_TRUE(test, intel_hdmi_sink_scdc_write(false, true, true, &blind));
++	KUNIT_EXPECT_TRUE(test, blind);
++	KUNIT_EXPECT_TRUE(test, intel_hdmi_sink_scdc_write(false, false, false, &blind));
++	KUNIT_EXPECT_FALSE(test, blind);
++	KUNIT_EXPECT_FALSE(test, intel_hdmi_sink_scdc_write(false, false, false, &blind));
++
++	/* no EDID, a link that does not need it (an HDMI 1.4 sink): not touched, as before */
++	KUNIT_EXPECT_FALSE(test, intel_hdmi_sink_scdc_write(false, false, false, &blind));
++	KUNIT_EXPECT_FALSE(test, blind);
++
++	/* written without the EDID, then the EDID is read: as for any sink with SCDC */
++	KUNIT_EXPECT_TRUE(test, intel_hdmi_sink_scdc_write(false, true, true, &blind));
++	KUNIT_EXPECT_TRUE(test, intel_hdmi_sink_scdc_write(true, false, false, &blind));
++	KUNIT_EXPECT_FALSE(test, blind);
++}
++
++static struct kunit_case drm_hdmi_scrambling_tests[] = {
++	KUNIT_CASE(drm_test_hdmi_scrambling_link),
++	KUNIT_CASE(drm_test_hdmi_scrambling_sink_scdc),
++	{ }
++};
++
++static struct kunit_suite drm_hdmi_scrambling_test_suite = {
++	.name = "drm_hdmi_scrambling",
++	.test_cases = drm_hdmi_scrambling_tests,
++};
++
++kunit_test_suite(drm_hdmi_scrambling_test_suite);
++
++MODULE_DESCRIPTION("Hades: KUnit tests of the scrambling of an i915 HDMI link");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

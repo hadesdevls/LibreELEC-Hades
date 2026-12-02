@@ -1,0 +1,68 @@
+From 7c021ae67ecdbc5f329713a47fc8c1c10ac0f6e7 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:37:16 +0000
+Subject: [PATCH] [application] Open the interface to add-ons for one refresh
+ at most
+
+While no video plays, FrameMove() let the calls of add-ons into the
+interface for up to 80 ms each frame, growing with the calls that keep
+coming. An add-on that calls without a pause (a service that polls the
+skin) kept it at 80 ms on every frame: measured in QEMU, the interface
+made 15 passes a second instead of about 96, for as long as the add-on
+polled.
+
+The window now grows to one refresh of the display at most, between 10
+and 80 ms (16 ms at 60 Hz, 41 ms at 24 Hz), as it already stops at 10 ms
+during a video. Measured with a test build that chose the window at run
+time (QEMU, a display at 75 Hz, so 13 ms; the same image and binary for
+every choice):
+
+- an add-on polling without a pause: 51 passes a second instead of 15;
+  the add-on makes 15 to 21 million calls in 25 to 30 s instead of 29 to
+  31 million;
+- an add-on filling a list of 1000 items with on-screen list items:
+  4 ms as before with the interface idle or showing the busy spinner, and
+  35 to 62 ms instead of 23 to 35 ms while another add-on polls;
+- 33 ms gave 33 passes a second for the same loss of calls, and a window
+  of the refresh minus the interface's own time 55 passes a second but
+  cost the polling add-on 80 % of its calls and slowed the list five
+  times.
+
+The refresh rate is read before the graphics context is let go.
+---
+ xbmc/application/Application.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 4595d83..1854bf2 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -1657,15 +1657,23 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
+       // Hades: read before the guard is let go: the calls that come in count themselves with it held
+       // (LockFrameMoveGuard())
+       const unsigned int processedExternalCalls = m_ProcessedExternalCalls;
++      // Hades: the refresh rate of the display, read with the graphics context still held
++      const float fps = CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
+ 
+       CSingleExit ex(CServiceBroker::GetWinSystem()->GetGfxContext());
+       m_frameMoveGuard.unlock();
+ 
+       // Calculate a window size between 2 and 10ms, 4 continuous requests let the window grow by 1ms
+-      // When not playing video we allow it to increase to 80ms
++      // When not playing video we allow it to increase to one refresh of the display.
++      // Hades: Kodi allowed 80 ms there. An add-on that calls into the interface without a pause kept
++      // the window at 80 ms on every frame, and the interface drew 12 to 15 frames a second for as
++      // long as it did. One refresh (10 to 80 ms: 16 ms at 60 Hz) gave the interface about 50 frames
++      // a second in the same case, and the add-on half to two thirds of its calls; filling a list
++      // does not depend on it (measured in QEMU at 75 Hz, so 13 ms; point 49 of 1.3).
+       unsigned int max_sleep = 10;
+       if (!appPlayer->IsPlayingVideo() || appPlayer->IsPausedPlayback())
+-        max_sleep = 80;
++        max_sleep =
++            fps > 0.0f ? std::clamp(static_cast<unsigned int>(1000.0f / fps), 10u, 80u) : 80u;
+       unsigned int sleepTime =
+           std::max(static_cast<unsigned int>(2), std::min(processedExternalCalls >> 2, max_sleep));
+       const auto opened = std::chrono::steady_clock::now();
+-- 
+2.53.0
+

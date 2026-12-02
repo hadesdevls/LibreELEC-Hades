@@ -1,0 +1,545 @@
+From a227db52c6ea28790b61c8eeaa7b4f083c03c524 Mon Sep 17 00:00:00 2001
+From: Heiko Hund <heiko@ist.eigentlich.net>
+Date: Sun, 29 Nov 2026 22:51:18 +0100
+Subject: [PATCH] dns: pass dns vars to the updown runner via pipe
+
+The privileged runner had the script source a temp file written by
+the unprivileged process and unlinked its path unchecked, so another
+process running as the --user could run code as root.
+
+Send the vars over the pipe instead. The dns scripts no longer source
+a vars file.
+
+Reported-by: Paul Jenkins <Paul@northit.co.uk>
+Reported-by: Deri Haerudi <abcderyscreenprinting@gmail.com>
+Reported-by: Bhabani Sankar Das <007bsd@proton.me>
+Change-Id: Ie0d772af38b66799499b1b5729915ed77c438441
+Signed-off-by: Heiko Hund <heiko@ist.eigentlich.net>
+Acked-by: Razvan Cojocaru <razvanc@mailbox.org>
+Gerrit URL: https://gerrit.openvpn.net/c/openvpn/+/2348
+
+Message-Id: <20261129215123.11267-1-gert@greenie.muc.de>
+URL: https://www.mail-archive.com/openvpn-devel@lists.sourceforge.net/msg42181.html
+Signed-off-by: Gert Doering <gert@greenie.muc.de>
+(cherry picked from commit a3e4eca3f9f3913a6335bcfb7c8b23fb909476c4)
+---
+ distro/dns-scripts/haikuos_file-dns-updown.sh |   5 -
+ distro/dns-scripts/macos-dns-updown.sh        |   6 -
+ distro/dns-scripts/openresolv-dns-updown.sh   |   5 -
+ .../dns-scripts/resolvconf_file-dns-updown.sh |   5 -
+ distro/dns-scripts/systemd-dns-updown.sh      |   6 -
+ src/openvpn/dns.c                             | 246 +++++++++++-------
+ src/openvpn/env_set.c                         |  24 +-
+ src/openvpn/env_set.h                         |  13 +-
+ 8 files changed, 175 insertions(+), 135 deletions(-)
+
+diff --git a/distro/dns-scripts/haikuos_file-dns-updown.sh b/distro/dns-scripts/haikuos_file-dns-updown.sh
+index 04e9e26..d8bf577 100644
+--- a/distro/dns-scripts/haikuos_file-dns-updown.sh
++++ b/distro/dns-scripts/haikuos_file-dns-updown.sh
+@@ -7,10 +7,6 @@
+ #
+ # Example env from openvpn (most are not applied):
+ #
+-#   dns_vars_file /tmp/openvpn_dvf_58b95c0c97b2db43afb5d745f986c53c.tmp
+-#
+-#      or
+-#
+ #   dev tun0
+ #   script_type dns-up
+ #   dns_search_domain_1 mycorp.in
+@@ -43,7 +39,6 @@ only_standard_server_ports() {
+ 
+ conf=/boot/system/settings/network/resolv.conf
+ test -e "$conf" || exit 1
+-test -z "${dns_vars_file}" || . "${dns_vars_file}"
+ case "${script_type}" in
+ dns-up)
+     n=1
+diff --git a/distro/dns-scripts/macos-dns-updown.sh b/distro/dns-scripts/macos-dns-updown.sh
+index fccc6b5..b6b93f8 100644
+--- a/distro/dns-scripts/macos-dns-updown.sh
++++ b/distro/dns-scripts/macos-dns-updown.sh
+@@ -8,10 +8,6 @@
+ #
+ # Example env from openvpn (most are not applied):
+ #
+-#   dns_vars_file /tmp/openvpn_dvf_58b95c0c97b2db43afb5d745f986c53c.tmp
+-#
+-#      or
+-#
+ #   dev utun0
+ #   script_type dns-up
+ #   dns_search_domain_1 mycorp.in
+@@ -43,8 +39,6 @@ while ! /usr/bin/shlock -f $lockfile -p $$; do
+ done
+ trap "/bin/rm -f ${lockfile}" EXIT
+ 
+-[ -z "${dns_vars_file}" ] || . "${dns_vars_file}"
+-
+ itf_dns_key="State:/Network/Service/openvpn-${dev}/DNS"
+ 
+ function primary_dns_key {
+diff --git a/distro/dns-scripts/openresolv-dns-updown.sh b/distro/dns-scripts/openresolv-dns-updown.sh
+index 4aca99f..4865031 100644
+--- a/distro/dns-scripts/openresolv-dns-updown.sh
++++ b/distro/dns-scripts/openresolv-dns-updown.sh
+@@ -8,10 +8,6 @@
+ #
+ # Example env from openvpn (most are not applied):
+ #
+-#   dns_vars_file /tmp/openvpn_dvf_58b95c0c97b2db43afb5d745f986c53c.tmp
+-#
+-#      or
+-#
+ #   dev tun0
+ #   script_type dns-up
+ #   dns_search_domain_1 mycorp.in
+@@ -42,7 +38,6 @@ only_standard_server_ports() {
+     done
+ }
+ 
+-[ -z "${dns_vars_file}" ] || . "${dns_vars_file}"
+ : ${script_type:=dns-down}
+ case "${script_type}" in
+ dns-up)
+diff --git a/distro/dns-scripts/resolvconf_file-dns-updown.sh b/distro/dns-scripts/resolvconf_file-dns-updown.sh
+index 78bf9d3..d68c00d 100644
+--- a/distro/dns-scripts/resolvconf_file-dns-updown.sh
++++ b/distro/dns-scripts/resolvconf_file-dns-updown.sh
+@@ -7,10 +7,6 @@
+ #
+ # Example env from openvpn (most are not applied):
+ #
+-#   dns_vars_file /tmp/openvpn_dvf_58b95c0c97b2db43afb5d745f986c53c.tmp
+-#
+-#      or
+-#
+ #   dev tun0
+ #   script_type dns-up
+ #   dns_search_domain_1 mycorp.in
+@@ -43,7 +39,6 @@ only_standard_server_ports() {
+ 
+ conf=/etc/resolv.conf
+ test -e "$conf" || exit 1
+-test -z "${dns_vars_file}" || . "${dns_vars_file}"
+ case "${script_type}" in
+ dns-up)
+     n=1
+diff --git a/distro/dns-scripts/systemd-dns-updown.sh b/distro/dns-scripts/systemd-dns-updown.sh
+index 3bdaa4b..ff6f982 100644
+--- a/distro/dns-scripts/systemd-dns-updown.sh
++++ b/distro/dns-scripts/systemd-dns-updown.sh
+@@ -15,10 +15,6 @@
+ #
+ # Example env from openvpn (not all are always applied):
+ #
+-#   dns_vars_file /tmp/openvpn_dvf_58b95c0c97b2db43afb5d745f986c53c.tmp
+-#
+-#      or
+-#
+ #   dev tun0
+ #   script_type dns-up
+ #   dns_search_domain_1 mycorp.in
+@@ -34,8 +30,6 @@
+ #   dns_server_1_sni dns.mycorp.in
+ #
+ 
+-[ -z "${dns_vars_file}" ] || . "${dns_vars_file}"
+-
+ function do_resolved_servers {
+     local sni=""
+     local transport_var=dns_server_${n}_transport
+diff --git a/src/openvpn/dns.c b/src/openvpn/dns.c
+index af5a20c..cde52a9 100644
+--- a/src/openvpn/dns.c
++++ b/src/openvpn/dns.c
+@@ -475,7 +475,7 @@ run_up_down_service(bool add, const struct options *o, const struct tuntap *tt)
+     send_msg_iservice(o->msg_channel, &nrpt, sizeof(nrpt), &ack, "DNS");
+ }
+ 
+-#else  /* ifdef _WIN32 */
++#else /* ifdef _WIN32 */
+ 
+ static void
+ setenv_dns_option(struct env_set *es, const char *format, int i, int j, const char *value)
+@@ -568,23 +568,113 @@ updown_env_set(bool up, const struct dns_options *o, const struct tuntap *tt, st
+     setenv_dns_options(o, es);
+ }
+ 
+-static int
+-do_run_up_down_command(bool up, const char *vars_file, const struct dns_options *o,
+-                       const struct tuntap *tt)
++/** Maximum size in bytes of the dns vars sent to the updown runner */
++#define DNS_VARS_MAX_SIZE (64 * 1024)
++
++/**
++ * Add dns vars received by the updown runner to an env set
++ *
++ * Every var must be a name=value pair. If anything is invalid, the vars
++ * are rejected as a whole.
++ *
++ * @param  vars     NUL terminated name=value strings, modified in place
++ * @param  size     size of @p vars in bytes
++ * @param  es       env set to add the vars to
++ *
++ * @return bool to indicate success or failure
++ */
++static bool
++dns_vars_setenv(char *vars, size_t size, struct env_set *es)
+ {
+-    struct gc_arena gc = gc_new();
+-    struct argv argv = argv_new();
+-    struct env_set *es = env_set_create(&gc);
++    if (size > 0 && vars[size - 1] != '\0')
++    {
++        return false;
++    }
+ 
+-    if (vars_file)
++    const char *const end = vars + size;
++    char *var = vars;
++    while (var < end)
+     {
+-        setenv_str(es, "dns_vars_file", vars_file);
++        const size_t var_size = strlen(var);
++        char *next = var + var_size + 1;
++        char *eq = memchr(var, '=', var_size);
++        if (!eq)
++        {
++            return false;
++        }
++
++        *eq = '\0';
++        setenv_str(es, var, eq + 1);
++        var = next;
+     }
+-    else
++
++    return true;
++}
++
++/**
++ * Read from a pipe until the requested amount of data has arrived
++ *
++ * @param  fd       file descriptor to read from
++ * @param  data     buffer to read into
++ * @param  size     number of bytes to read
++ *
++ * @return bool to indicate success or failure
++ */
++static bool
++read_pipe(int fd, void *data, size_t size)
++{
++    uint8_t *p = data;
++    while (size > 0)
+     {
+-        updown_env_set(up, o, tt, es);
++        const ssize_t len = read(fd, p, size);
++        if (len == -1 && errno == EINTR)
++        {
++            continue;
++        }
++        if (len < 1)
++        {
++            return false;
++        }
++        p += len;
++        size -= (size_t)len;
++    }
++    return true;
++}
++
++/**
++ * Write to a pipe until all data has been written
++ *
++ * @param  fd       file descriptor to write to
++ * @param  data     data to write
++ * @param  size     number of bytes to write
++ *
++ * @return bool to indicate success or failure
++ */
++static bool
++write_pipe(int fd, const void *data, size_t size)
++{
++    const uint8_t *p = data;
++    while (size > 0)
++    {
++        const ssize_t len = write(fd, p, size);
++        if (len == -1 && errno == EINTR)
++        {
++            continue;
++        }
++        if (len < 1)
++        {
++            return false;
++        }
++        p += len;
++        size -= (size_t)len;
+     }
++    return true;
++}
+ 
++static int
++do_run_up_down_command(const struct dns_options *o, const struct env_set *es)
++{
++    struct argv argv = argv_new();
+     argv_printf(&argv, "%s", o->updown);
+     argv_msg(M_INFO, &argv);
+     int res;
+@@ -597,13 +687,11 @@ do_run_up_down_command(bool up, const char *vars_file, const struct dns_options
+         res = openvpn_execve_check(&argv, es, S_EXITCODE, "WARNING: Failed running dns updown");
+     }
+     argv_free(&argv);
+-    gc_free(&gc);
+     return res;
+ }
+ 
+ static bool
+-run_updown_runner(bool up, struct options *o, const struct tuntap *tt,
+-                  struct dns_updown_runner_info *updown_runner)
++run_updown_runner(struct options *o, struct dns_updown_runner_info *updown_runner)
+ {
+     int dns_pipe_fd[2];
+     int ack_pipe_fd[2];
+@@ -656,46 +744,53 @@ run_updown_runner(bool up, struct options *o, const struct tuntap *tt,
+         signal(SIGUSR2, SIG_IGN);
+         signal(SIGPIPE, SIG_IGN);
+ 
++        char *vars = malloc(DNS_VARS_MAX_SIZE);
++        check_malloc_return(vars);
++
+         while (1)
+         {
+-            char path[PATH_MAX];
++            uint32_t vars_size;
+ 
+-            /* Block here until parent sends a path */
+-            ssize_t rlen = read(dns_pipe_fd[0], &path, sizeof(path));
+-            if (rlen < 1)
++            /* Block here until parent sends the dns vars */
++            if (!read_pipe(dns_pipe_fd[0], &vars_size, sizeof(vars_size)))
+             {
+-                if (rlen == -1 && errno == EINTR)
+-                {
+-                    continue;
+-                }
+-                close(dns_pipe_fd[0]);
+-                close(ack_pipe_fd[1]);
+-                exit(0);
++                break;
++            }
++            if (vars_size > DNS_VARS_MAX_SIZE)
++            {
++                msg(M_WARN, "dns updown: received dns vars are too large");
++                break;
++            }
++            if (!read_pipe(dns_pipe_fd[0], vars, vars_size))
++            {
++                break;
+             }
+ 
+-            path[sizeof(path) - 1] = '\0';
+-            int res = do_run_up_down_command(up, path, &o->dns_options, tt);
+-            platform_unlink(path);
++            int res = -1;
++            struct gc_arena gc = gc_new();
++            struct env_set *es = env_set_create(&gc);
++            if (dns_vars_setenv(vars, vars_size, es))
++            {
++                res = do_run_up_down_command(&o->dns_options, es);
++            }
++            else
++            {
++                msg(M_WARN, "dns updown: received invalid dns vars");
++            }
++            gc_free(&gc);
+ 
+             /* Unblock parent process */
+-            while (1)
++            if (!write_pipe(ack_pipe_fd[1], &res, sizeof(res)))
+             {
+-                ssize_t wlen = write(ack_pipe_fd[1], &res, sizeof(res));
+-                if ((wlen == -1 && errno != EINTR) || wlen < (ssize_t)sizeof(res))
+-                {
+-                    /* Not much we can do about errors but exit */
+-                    close(dns_pipe_fd[0]);
+-                    close(ack_pipe_fd[1]);
+-                    exit(0);
+-                }
+-                else if (wlen == sizeof(res))
+-                {
+-                    break;
+-                }
++                break;
+             }
+-
+-            up = !up; /* do the opposite next time */
+         }
++
++        /* Not much we can do about errors but exit */
++        free(vars);
++        close(dns_pipe_fd[0]);
++        close(ack_pipe_fd[1]);
++        exit(0);
+     }
+ 
+     return true;
+@@ -712,70 +807,43 @@ run_up_down_command(bool up, struct options *o, const struct tuntap *tt,
+     }
+ 
+     int status = -1;
++    struct gc_arena gc = gc_new();
++    struct env_set *es = env_set_create(&gc);
++    updown_env_set(up, dns, tt, es);
+ 
+     if (!updown_runner->required)
+     {
+         /* Run dns updown directly */
+-        status = do_run_up_down_command(up, NULL, dns, tt);
++        status = do_run_up_down_command(dns, es);
+     }
+     else
+     {
+-        if (updown_runner->pid < 1)
++        /* Need to set up privilege preserving child first */
++        if (updown_runner->pid < 1 && !run_updown_runner(o, updown_runner))
+         {
+-            /* Need to set up privilege preserving child first */
+-            if (!run_updown_runner(up, o, tt, updown_runner))
+-            {
+-                return;
+-            }
++            gc_free(&gc);
++            return;
+         }
+ 
+-        struct gc_arena gc = gc_new();
+-        const char *dvf = platform_create_temp_file(o->tmp_dir, "dvf", &gc);
+-        if (!dvf)
++        struct buffer vars = env_set_write_buffer(es, &gc);
++        const uint32_t vars_size = (uint32_t)BLEN(&vars);
++        if (BLEN(&vars) > DNS_VARS_MAX_SIZE)
+         {
+-            msg(M_ERR, "could not create dns vars file");
+-            goto out_free;
++            msg(M_WARN, "dns vars exceed the maximum size");
+         }
+-
+-        struct env_set *es = env_set_create(&gc);
+-        updown_env_set(up, &o->dns_options, tt, es);
+-        env_set_write_file(dvf, es);
+-
+-        int wfd = updown_runner->fds[1];
+-        ssize_t dvf_size = strlen(dvf) + 1;
+-        while (1)
++        else if (!write_pipe(updown_runner->fds[1], &vars_size, sizeof(vars_size))
++                 || !write_pipe(updown_runner->fds[1], BPTR(&vars), vars_size))
+         {
+-            ssize_t len = write(wfd, dvf, dvf_size);
+-            if (len < dvf_size)
+-            {
+-                if (len == -1 && errno == EINTR)
+-                {
+-                    continue;
+-                }
+-                msg(M_WARN | M_ERRNO, "could not send dns vars filename");
+-            }
+-            break;
++            msg(M_WARN | M_ERRNO, "could not send dns vars");
+         }
+-
+-        int rfd = updown_runner->fds[0];
+-        while (1)
++        else if (!read_pipe(updown_runner->fds[0], &status, sizeof(status)))
+         {
+-            ssize_t len = read(rfd, &status, sizeof(status));
+-            if (len < (ssize_t)sizeof(status))
+-            {
+-                if (len == -1 && errno == EINTR)
+-                {
+-                    continue;
+-                }
+-                msg(M_WARN | M_ERRNO, "could not receive dns updown status");
+-            }
+-            break;
++            msg(M_WARN | M_ERRNO, "could not receive dns updown status");
++            status = -1;
+         }
+-
+-out_free:
+-        gc_free(&gc);
+     }
+ 
++    gc_free(&gc);
+     msg(M_INFO, "dns %s command exited with status %d", up ? "up" : "down", status);
+ }
+ 
+diff --git a/src/openvpn/env_set.c b/src/openvpn/env_set.c
+index d992097..51da83d 100644
+--- a/src/openvpn/env_set.c
++++ b/src/openvpn/env_set.c
+@@ -234,28 +234,22 @@ env_set_print(msglvl_t msglevel, const struct env_set *es)
+     }
+ }
+ 
+-void
+-env_set_write_file(const char *path, const struct env_set *es)
++struct buffer
++env_set_write_buffer(const struct env_set *es, struct gc_arena *gc)
+ {
+-    FILE *fp = platform_fopen(path, "w");
+-    if (!fp)
++    size_t size = 0;
++    for (const struct env_item *e = es ? es->list : NULL; e; e = e->next)
+     {
+-        msg(M_ERR, "could not write env set to '%s'", path);
+-        return;
++        size += strlen(e->string) + 1;
+     }
+ 
+-    if (es)
++    struct buffer buf = alloc_buf_gc(size, gc);
++    for (const struct env_item *e = es ? es->list : NULL; e; e = e->next)
+     {
+-        const struct env_item *item = es->list;
+-        while (item)
+-        {
+-            fputs(item->string, fp);
+-            fputc('\n', fp);
+-            item = item->next;
+-        }
++        ASSERT(buf_write(&buf, e->string, strlen(e->string) + 1));
+     }
+ 
+-    fclose(fp);
++    return buf;
+ }
+ 
+ void
+diff --git a/src/openvpn/env_set.h b/src/openvpn/env_set.h
+index fcfc3ca..24d3bde 100644
+--- a/src/openvpn/env_set.h
++++ b/src/openvpn/env_set.h
+@@ -88,12 +88,17 @@ const char *env_set_get(const struct env_set *es, const char *name);
+ void env_set_print(msglvl_t msglevel, const struct env_set *es);
+ 
+ /**
+- * Write a struct env_set to a file. Each item on one line.
++ * Write the items of an env set into a buffer
+  *
+- * @param path  The filepath to write to.
+- * @param es    Pointer to the env_set to write.
++ * The items are written as NUL terminated name=value strings, one after
++ * the other.
++ *
++ * @param  es       env set to write
++ * @param  gc       gc arena to allocate the buffer from
++ *
++ * @return struct buffer containing the items
+  */
+-void env_set_write_file(const char *path, const struct env_set *es);
++struct buffer env_set_write_buffer(const struct env_set *es, struct gc_arena *gc);
+ 
+ void env_set_inherit(struct env_set *es, const struct env_set *src);
+ 

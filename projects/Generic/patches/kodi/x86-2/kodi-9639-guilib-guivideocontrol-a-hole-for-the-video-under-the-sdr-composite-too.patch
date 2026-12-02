@@ -1,0 +1,43 @@
+From 2d6ff589dae48dd29e562214399702cc34aa1cc7 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:42:57 +0000
+Subject: [PATCH] [guilib] GUIVideoControl: a hole for the video under the SDR
+ composite too
+
+Where the GUI is drawn into a buffer of its own and put over the video,
+the video control opens a hole in the GUI for the video drawn behind it.
+It did so for the composite into HDR only (IsHdrComposite()), not for
+the composite into SDR of BT.2020 primaries (IsGuiComposite()): a video
+of BT.2020 primaries sent as it is, HDR mapped to SDR in BT.2020, and an
+HDR 3D video sent as SDR in BT.2020 by the choice for 3D video, which
+Automatic, the default, does on a display that takes BT.2020. The video
+in a window was then drawn behind the GUI's opaque background and did
+not show. GUITextureGLES.cpp and GUIWindowSlideShow.cpp already ask
+IsGuiComposite() for the same reason. The overlays keep asking
+IsHdrComposite(): their PQ graphics are converted in SDR.
+---
+ xbmc/guilib/GUIVideoControl.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/guilib/GUIVideoControl.cpp b/xbmc/guilib/GUIVideoControl.cpp
+index 4a05bf7..2115556 100644
+--- a/xbmc/guilib/GUIVideoControl.cpp
++++ b/xbmc/guilib/GUIVideoControl.cpp
+@@ -91,8 +91,12 @@ void CGUIVideoControl::Render()
+ 
+     KODI::UTILS::COLOR::Color alpha =
+         CServiceBroker::GetWinSystem()->GetGfxContext().MergeAlpha(0xFF000000) >> 24;
+-    // The HDR composite also draws the video behind the GUI, so it needs the same hole.
+-    if (appPlayer->IsRenderingVideoLayer() || CServiceBroker::GetWinSystem()->IsHdrComposite())
++    // The HDR composite also draws the video behind the GUI, so it needs the same hole. (Hades: so
++    // does the composite into SDR of BT.2020, IsGuiComposite(): a video of BT.2020 primaries sent
++    // as it is, HDR mapped to SDR in BT.2020, and a 3D HDR video sent as SDR in BT.2020 by the
++    // choice for 3D video, Automatic by default. Without the hole the video in a window was drawn
++    // behind the GUI's opaque background, and did not show.)
++    if (appPlayer->IsRenderingVideoLayer() || CServiceBroker::GetWinSystem()->IsGuiComposite())
+     {
+       CRect old = CServiceBroker::GetWinSystem()->GetGfxContext().GetScissors();
+       CRect region = GetRenderRegion();
+-- 
+2.53.0
+

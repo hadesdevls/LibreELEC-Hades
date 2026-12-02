@@ -1,4 +1,4 @@
-From 995c888253384fce288eacccf450f1ee0081215d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 7 Oct 2026 15:19:38 +0000
 Subject: [PATCH] dvbridge: pair the pictures of a two-track stream by the
@@ -240,7 +240,7 @@ decoder around the module are written again in the test, not built.
  12 files changed, 701 insertions(+), 42 deletions(-)
 
 diff --git a/tools/dvbridge/dvbridge_fel.c b/tools/dvbridge/dvbridge_fel.c
-index 2fb8840..b88caec 100644
+index 2fb88404c463aa83ffc22b57da73ba06f39275d5..b88caec7e197b59eb150fbd72bce8ecc81c3f4b9 100644
 --- a/tools/dvbridge/dvbridge_fel.c
 +++ b/tools/dvbridge/dvbridge_fel.c
 @@ -2,7 +2,9 @@
@@ -738,7 +738,7 @@ index 2fb8840..b88caec 100644
  {
      if (!f)
 diff --git a/tools/dvbridge/dvbridge_fel.h b/tools/dvbridge/dvbridge_fel.h
-index b2d17d7..16040d3 100644
+index b2d17d738677a93fe289082b08eed1428c3edfdc..16040d386da8566e98d40aa1fbdea22f0d9562d9 100644
 --- a/tools/dvbridge/dvbridge_fel.h
 +++ b/tools/dvbridge/dvbridge_fel.h
 @@ -15,6 +15,13 @@ bool dvbridge_fel_device(struct dvbridge_fel *fel, AVBufferRef *device, bool pic
@@ -796,7 +796,7 @@ index b2d17d7..16040d3 100644
 +unsigned dvbridge_fel_passed(const struct dvbridge_fel *fel, unsigned *ambiguous);
  #endif
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
-index e78267e..663993c 100644
+index e78267ec36d69e5b0d17e90f8b974edf8f344c83..663993c6e2e77f1d1c10a835c306f6eb04cc478c 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
 @@ -53,6 +53,8 @@ void VideoPicture::Reset()
@@ -809,7 +809,7 @@ index e78267e..663993c 100644
    doviRpuRepeated = false;
    doviRpu.Reset();
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
-index 0f7785a..fc74a21 100644
+index 0f7785a5151c9994ae01b87ee8a10f0a8c841a36..fc74a21d75f0babaa3a0efef145b8b123a17cb0e 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
 @@ -84,6 +84,14 @@ public:
@@ -828,7 +828,7 @@ index 0f7785a..fc74a21 100644
    //! doviMetadata is the previous RPU, repeated by FFmpeg for an access unit that carried none
    bool doviRpuRepeated = false;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
-index cdf712a..bf1b712 100644
+index cdf712ab0e84e35e6219c37eb6f860cc8b93ffe2..bf1b712fafe60a0bc43e643446c2034d8333191e 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
 @@ -83,6 +83,12 @@ constexpr size_t DV_EL_LATE_PENDING = 6;
@@ -1003,7 +1003,7 @@ index cdf712a..bf1b712 100644
    pVideoPicture->doviRpu.Reset();
  #else
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
-index 18bd888..a16f148 100644
+index 18bd888dc7212e1c1927723d05db5f7d5a94c1e1..a16f1481b6b062a0fcc20427a3824eab75ba7e73 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
 @@ -76,6 +76,11 @@ protected:
@@ -1019,10 +1019,10 @@ index 18bd888..a16f148 100644
    unsigned int m_dvPaired{0}; //!< base pictures paired with their enhancement picture
    unsigned int m_dvLayerRpu{0}; //!< of them, those that took the RPU of that picture, another one
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
-index 594f5b0..711af42 100644
+index cf50efc6e6f05b87a721b401c9c67faa1269da1b..eba0095e1d1b41f5473ff6f8d76e03c32b47831a 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
-@@ -1168,9 +1168,10 @@ void CDVDDemuxFFmpeg::ReportDVLayers()
+@@ -1164,9 +1164,10 @@ void CDVDDemuxFFmpeg::ReportDVLayers()
              "CDVDDemuxFFmpeg: Dolby Vision in two tracks so far: {} access units joined and {} "
              "without their enhancement layer; {} enhancement packets had no base packet and {} "
              "were not unit streams; at most {} base and {} enhancement packets waited for the "
@@ -1035,7 +1035,7 @@ index 594f5b0..711af42 100644
  }
  #endif
  
-@@ -1218,6 +1219,9 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+@@ -1216,6 +1217,9 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
          m_timeout.Set(20s);
          m_pkt.result = ReadFrame(&m_pkt.pkt);
          m_timeout.SetInfinite();
@@ -1045,7 +1045,7 @@ index 594f5b0..711af42 100644
        }
  
        if (m_pkt.result == AVERROR(EINTR) || m_pkt.result == AVERROR(EAGAIN))
-@@ -1319,6 +1323,23 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+@@ -1318,6 +1322,23 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
            pPacket->duration = DVD_SEC_TO_TIME((double)m_pkt.pkt.duration * stream->time_base.num /
                                                stream->time_base.den);
  
@@ -1070,7 +1070,7 @@ index 594f5b0..711af42 100644
  
            CDVDInputStream::IDisplayTime* inputStream = m_pInput->GetIDisplayTime();
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
-index 255708a..a954d91 100644
+index 255708a9d3b58cc1725db4f157a598ed4ba42ab4..a954d91e37fc28e2336c8c06fdb5f61044ad1a1d 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
 @@ -189,6 +189,8 @@ protected:
@@ -1083,7 +1083,7 @@ index 255708a..a954d91 100644
    void KeepDVLayers();
    void ReportDVLayers();
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
-index bc3debb..8d1864c 100644
+index bc3debbaea2c3b1e9ddd77bdea0606253a790321..8d1864ce25dc1b7261670d1ed73f55f6481a7cb2 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
 @@ -9,6 +9,10 @@
@@ -1284,7 +1284,7 @@ index bc3debb..8d1864c 100644
    {
      if (Pop(packet, m_end))
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
-index f9158ae..5099a5c 100644
+index f9158ae252d22867d996f6cf46213ade08d3dbfa..5099a5c99fd3bfb13bdf38d2ac6bbea3c5fa96f2 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
 @@ -11,6 +11,7 @@
@@ -1380,7 +1380,7 @@ index f9158ae..5099a5c 100644
    unsigned int m_silent = 0; //!< base packets since the last enhancement packet
    bool m_absent = false; //!< the layer went silent without ever having had a packet
 diff --git a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
-index a8ffb98..3b5fb04 100644
+index 466c3e7355f41b939dc17a76b8b97a14925363f0..5febc6d96e576515ddc72cf6a5bc6105c4a0b59e 100644
 --- a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
 +++ b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
 @@ -43,6 +43,8 @@ extern "C"
@@ -1389,14 +1389,14 @@ index a8ffb98..3b5fb04 100644
      double m_ptsOffsetCorrection{0};
 +    //! @brief The sum of all the corrections applied to the PTS and DTS of this packet.
 +    double m_ptsOffset{0};
-   };
  
- #ifdef __cplusplus
+     //! @brief Empty packet replacing input the demuxer read and dropped.
+     bool m_inputDropped{false};
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 285e747..38d05d8 100644
+index e773aff6c8f7c74715e4965d56b91e4013cfc985..453013d924cba43e1d209ead6539f331185522f1 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -2629,6 +2629,7 @@ bool CVideoPlayer::CheckPlayerInit(CCurrentStream& current)
+@@ -2693,6 +2693,7 @@ bool CVideoPlayer::CheckPlayerInit(CCurrentStream& current)
  void CVideoPlayer::UpdateCorrection(DemuxPacket* pkt, double correction)
  {
    pkt->m_ptsOffsetCorrection = correction;
@@ -1404,6 +1404,3 @@ index 285e747..38d05d8 100644
  
    if(pkt->dts != DVD_NOPTS_VALUE)
      pkt->dts -= correction;
--- 
-2.53.0
-

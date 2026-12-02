@@ -1,0 +1,314 @@
+From 44954b029876d0fc3fe671c07566eed5574c83a9 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 07:59:46 +0000
+Subject: [PATCH] [settings] Don't wait for a change under way when loading or
+ unloading values
+
+A change of a setting holds the setting's writer lock while its callbacks
+run. CSettingsManager::Unload() and Load() wrote every value through that
+lock (Reset(), FromString()). A callback that waits for the thread that
+unloads (a change of the display made on another thread waits for the
+main thread) and a profile change on the main thread waited for each
+other, and Kodi hung.
+
+Load() and Unload() never call the callbacks: the manager is not loaded
+while they run. They now store the values without the writer lock:
+CSetting::LockForWrite() does not take it on the thread that loads or
+unloads (CSettingsManager::IsLoadingOnCurrentThread()). A change under
+way that its callbacks refuse no longer puts its old value back over a
+value that a load or an unload stored meanwhile (m_replacements). Every
+other write takes the lock as before.
+---
+ xbmc/settings/lib/Setting.cpp         | 58 +++++++++++++++++++--------
+ xbmc/settings/lib/Setting.h           | 18 ++++++++-
+ xbmc/settings/lib/SettingsManager.cpp | 30 ++++++++++++--
+ xbmc/settings/lib/SettingsManager.h   | 12 +++++-
+ 4 files changed, 95 insertions(+), 23 deletions(-)
+
+diff --git a/xbmc/settings/lib/Setting.cpp b/xbmc/settings/lib/Setting.cpp
+index 171435e..8ce799c 100644
+--- a/xbmc/settings/lib/Setting.cpp
++++ b/xbmc/settings/lib/Setting.cpp
+@@ -333,13 +333,28 @@ void CSetting::Copy(const CSetting &setting)
+   m_changed = setting.m_changed;
+ }
+ 
++std::unique_lock<CCriticalSection> CSetting::LockForWrite()
++{
++  if (m_settingsManager && m_settingsManager->IsLoadingOnCurrentThread())
++    return std::unique_lock<CCriticalSection>(m_writeSection, std::defer_lock);
++  return std::unique_lock<CCriticalSection>(m_writeSection);
++}
++
+ template<class TSetting, typename TValue, typename TValidate>
+-CSetting::ApplyResult CSetting::ApplyValue(TValue& storage, const TValue& value, TValidate validate)
++CSetting::ApplyResult CSetting::ApplyValue(TValue& storage,
++                                           const TValue& value,
++                                           TValidate validate,
++                                           bool replacing)
+ {
+   TValue oldValue;
++  unsigned int replacements;
+   {
+     std::unique_lock lock(m_critical);
+ 
++    // a load or an unload decides the value, even one that a change under way has already stored
++    if (replacing)
++      m_replacements++;
++
+     if (storage == value)
+       return ApplyResult::Unchanged;
+ 
+@@ -348,6 +363,7 @@ CSetting::ApplyResult CSetting::ApplyValue(TValue& storage, const TValue& value,
+ 
+     oldValue = storage;
+     storage = value;
++    replacements = m_replacements;
+   }
+ 
+   if (OnSettingChanging(shared_from_base<TSetting>()))
+@@ -355,7 +371,9 @@ CSetting::ApplyResult CSetting::ApplyValue(TValue& storage, const TValue& value,
+ 
+   {
+     std::unique_lock lock(m_critical);
+-    storage = oldValue;
++    // not over a value that a load or an unload stored meanwhile
++    if (m_replacements == replacements)
++      storage = oldValue;
+   }
+ 
+   // the setting couldn't be changed because one of the
+@@ -531,7 +549,7 @@ bool CSettingList::CheckValidity(const std::string &value) const
+ 
+ void CSettingList::Reset()
+ {
+-  std::unique_lock writer(m_writeSection);
++  const std::unique_lock writer{LockForWrite()};
+   std::unique_lock lock(m_critical);
+   SettingList values;
+   for (const auto& it : m_defaults)
+@@ -551,12 +569,17 @@ bool CSettingList::FromString(const std::vector<std::string> &value)
+ 
+ bool CSettingList::SetValue(const SettingList &values)
+ {
+-  std::unique_lock writer(m_writeSection);
++  const std::unique_lock writer{LockForWrite()};
+ 
+   SettingList oldValues;
++  unsigned int replacements;
+   {
+     std::unique_lock lock(m_critical);
+ 
++    // see ApplyValue()
++    if (!writer.owns_lock())
++      m_replacements++;
++
+     if (static_cast<int>(values.size()) < m_minimumItems ||
+         (m_maximumItems > 0 && static_cast<int>(values.size()) > m_maximumItems))
+       return false;
+@@ -577,13 +600,15 @@ bool CSettingList::SetValue(const SettingList &values)
+     oldValues = m_values;
+     m_values.clear();
+     m_values.insert(m_values.begin(), values.begin(), values.end());
++    replacements = m_replacements;
+   }
+ 
+   if (!OnSettingChanging(shared_from_base<CSettingList>()))
+   {
+     {
+       std::unique_lock lock(m_critical);
+-      m_values = oldValues;
++      if (m_replacements == replacements)
++        m_values = oldValues;
+     }
+ 
+     // the setting couldn't be changed because one of the
+@@ -790,8 +815,9 @@ bool CSettingBool::CheckValidity(const std::string &value) const
+ 
+ bool CSettingBool::SetValue(bool value)
+ {
+-  std::unique_lock writer(m_writeSection);
+-  const ApplyResult result{ApplyValue<CSettingBool>(m_value, value, [] { return true; })};
++  const std::unique_lock writer{LockForWrite()};
++  const ApplyResult result{
++      ApplyValue<CSettingBool>(m_value, value, [] { return true; }, !writer.owns_lock())};
+   if (result != ApplyResult::Applied)
+     return result == ApplyResult::Unchanged;
+ 
+@@ -1057,9 +1083,9 @@ bool CSettingInt::CheckValidity(int value) const
+ 
+ bool CSettingInt::SetValue(int value)
+ {
+-  std::unique_lock writer(m_writeSection);
+-  const ApplyResult result{
+-      ApplyValue<CSettingInt>(m_value, value, [&] { return CheckValidity(value); })};
++  const std::unique_lock writer{LockForWrite()};
++  const ApplyResult result{ApplyValue<CSettingInt>(
++      m_value, value, [&] { return CheckValidity(value); }, !writer.owns_lock())};
+   if (result != ApplyResult::Applied)
+     return result == ApplyResult::Unchanged;
+ 
+@@ -1314,9 +1340,9 @@ bool CSettingNumber::CheckValidity(double value) const
+ 
+ bool CSettingNumber::SetValue(double value)
+ {
+-  std::unique_lock writer(m_writeSection);
+-  const ApplyResult result{
+-      ApplyValue<CSettingNumber>(m_value, value, [&] { return CheckValidity(value); })};
++  const std::unique_lock writer{LockForWrite()};
++  const ApplyResult result{ApplyValue<CSettingNumber>(
++      m_value, value, [&] { return CheckValidity(value); }, !writer.owns_lock())};
+   if (result != ApplyResult::Applied)
+     return result == ApplyResult::Unchanged;
+ 
+@@ -1523,9 +1549,9 @@ bool CSettingString::CheckValidity(const std::string &value) const
+ 
+ bool CSettingString::SetValue(const std::string &value)
+ {
+-  std::unique_lock writer(m_writeSection);
+-  const ApplyResult result{
+-      ApplyValue<CSettingString>(m_value, value, [&] { return CheckValidity(value); })};
++  const std::unique_lock writer{LockForWrite()};
++  const ApplyResult result{ApplyValue<CSettingString>(
++      m_value, value, [&] { return CheckValidity(value); }, !writer.owns_lock())};
+   if (result != ApplyResult::Applied)
+     return result == ApplyResult::Unchanged;
+ 
+diff --git a/xbmc/settings/lib/Setting.h b/xbmc/settings/lib/Setting.h
+index 3aa3f2a..b5d5e78 100644
+--- a/xbmc/settings/lib/Setting.h
++++ b/xbmc/settings/lib/Setting.h
+@@ -141,10 +141,21 @@ protected:
+    The callbacks run with m_critical released, unless the caller already holds it, because
+    one of them reading this setting back on another thread would otherwise deadlock against
+    the write. validate is the exception: it is called while the lock is held. The caller holds
+-   m_writeSection.
++   the lock that LockForWrite() gives; replacing is true when that lock is not held (see there).
+    */
+   template<class TSetting, typename TValue, typename TValidate>
+-  ApplyResult ApplyValue(TValue& storage, const TValue& value, TValidate validate);
++  ApplyResult ApplyValue(TValue& storage, const TValue& value, TValidate validate, bool replacing);
++
++  /*! \brief Takes m_writeSection for a change of the value, except while the manager loads or
++   unloads the values on this thread (CSettingsManager::Load(), Unload()).
++
++   Those never call the change callbacks, and must not wait for a change that is under way on
++   another thread: its callback may be waiting for this thread (a change of the display made on
++   another thread waits for the main thread, which changes the profile). The lock is then not
++   taken (not owned) and the value is stored as a replacement: a change under way that is refused
++   does not put its old value back over it (m_replacements).
++   */
++  std::unique_lock<CCriticalSection> LockForWrite();
+ 
+   ISettingCallback *m_callback = nullptr;
+   bool m_enabled = true;
+@@ -158,6 +169,9 @@ protected:
+   //! Held by a writer from before its value is stored until its callbacks finish, so writers apply
+   //! one at a time while readers take only m_critical. Taken before m_critical.
+   mutable CCriticalSection m_writeSection;
++  //! Values stored by a load or an unload of the manager without m_writeSection (LockForWrite()).
++  //! Guarded by m_critical.
++  unsigned int m_replacements = 0;
+ 
+   std::string m_referencedId;
+ 
+diff --git a/xbmc/settings/lib/SettingsManager.cpp b/xbmc/settings/lib/SettingsManager.cpp
+index 6b7bf56..58f76ff 100644
+--- a/xbmc/settings/lib/SettingsManager.cpp
++++ b/xbmc/settings/lib/SettingsManager.cpp
+@@ -40,6 +40,25 @@ std::unique_ptr<TiXmlElement> Clone(const TiXmlElement* root)
+   }
+   return {};
+ }
++
++// Marks the calling thread as the one that writes the values in Load() or Unload(), and puts back
++// the mark that was there (Clear() calls Unload())
++class CLoadingThread
++{
++public:
++  explicit CLoadingThread(std::atomic<std::thread::id>& loadingThread)
++    : m_loadingThread(loadingThread),
++      m_before(loadingThread.exchange(std::this_thread::get_id()))
++  {
++  }
++  ~CLoadingThread() { m_loadingThread = m_before; }
++  CLoadingThread(const CLoadingThread&) = delete;
++  CLoadingThread& operator=(const CLoadingThread&) = delete;
++
++private:
++  std::atomic<std::thread::id>& m_loadingThread;
++  const std::thread::id m_before;
++};
+ } // namespace
+ 
+ bool CSettingsManager::ParseSettingIdentifier(std::string_view settingId,
+@@ -162,9 +181,10 @@ bool CSettingsManager::Load(const TiXmlElement* root,
+                             bool triggerEvents /* = true */,
+                             LoadedSettings* loadedSettings /* = nullptr */)
+ {
+-  // The values are written without the locks of the manager: a setting's writer lock comes first
+-  // (see m_loadCritical).
++  // The values are written without the locks of the manager, and without the settings' writer
++  // locks (see m_loadCritical).
+   std::unique_lock loading(m_loadCritical);
++  const CLoadingThread loadingThread(m_loadingThread);
+   {
+     std::shared_lock settingsLock(m_settingsCritical);
+     if (m_loaded || !root)
+@@ -260,6 +280,7 @@ bool CSettingsManager::Save(
+ void CSettingsManager::Unload()
+ {
+   std::unique_lock loading(m_loadCritical);
++  const CLoadingThread loadingThread(m_loadingThread);
+   std::vector<SettingPtr> settings;
+   {
+     std::unique_lock lock(m_settingsCritical);
+@@ -275,8 +296,9 @@ void CSettingsManager::Unload()
+       settings.emplace_back(setting.setting);
+   }
+ 
+-  // Reset() takes the setting's writer lock, which a change on another thread holds while it asks
+-  // for m_settingsCritical: it is called without it.
++  // Reset() is called without m_settingsCritical, which a change on another thread asks for while
++  // it holds the setting's writer lock; and it does not take that writer lock (CLoadingThread): the
++  // change's callback may be waiting for this thread.
+   for (const auto& setting : settings)
+     setting->Reset();
+ 
+diff --git a/xbmc/settings/lib/SettingsManager.h b/xbmc/settings/lib/SettingsManager.h
+index ceb71ee..56990b4 100644
+--- a/xbmc/settings/lib/SettingsManager.h
++++ b/xbmc/settings/lib/SettingsManager.h
+@@ -193,6 +193,13 @@ public:
+    \brief Returns whether the settings system has been loaded or not.
+   */
+   bool IsLoaded() const { return m_loaded; }
++  /*!
++   \brief Returns whether Load() or Unload() writes the values on the calling thread.
++
++   Those writes do not wait for a change of the same setting under way on another thread
++   (CSetting::LockForWrite()).
++   */
++  bool IsLoadingOnCurrentThread() const { return m_loadingThread == std::this_thread::get_id(); }
+ 
+   /*!
+    \brief Adds the given section, its categories, groups and settings.
+@@ -656,11 +663,14 @@ private:
+    value is never written (SetValue(), FromString(), Reset()) with m_critical or
+    m_settingsCritical held: the settings are looked up or listed with it, and written after it is
+    released. Settings definitions read by Initialize() are the exception: they are written before
+-   the manager is used by other threads. */
++   the manager is used by other threads. Load() and Unload() do not take the writer locks at all
++   (m_loadingThread): a callback under way may be waiting for their thread. */
+ 
+   // Taken by Load(), Unload(), Clear(), SetDefaults() and SetLoaded(), so that they run one at a
+   // time while the values are written without the other locks of the manager
+   mutable CCriticalSection m_loadCritical;
++  // The thread on which Load() or Unload() writes the values, written with m_loadCritical held
++  std::atomic<std::thread::id> m_loadingThread;
+   mutable CSharedSection m_critical;
+   mutable CSharedSection m_settingsCritical;
+ 
+-- 
+2.53.0
+

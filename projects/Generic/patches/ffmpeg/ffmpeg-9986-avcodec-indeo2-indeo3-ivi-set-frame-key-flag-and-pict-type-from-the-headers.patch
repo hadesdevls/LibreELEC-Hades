@@ -1,0 +1,587 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:28:41 +0000
+Subject: [PATCH] avcodec/indeo2,indeo3,ivi: set frame key flag and pict_type
+ from the headers
+
+The frame headers of Intel Indeo 2 and 3 and the picture headers of
+Indeo 4 and 5 say whether a frame is intra coded, but their decoders
+marked no frame as a key frame and gave no picture type. A player that
+starts at a key frame, as Kodi does after it opens or seeks a stream (it
+drops the frames of a decoder until one is marked key), showed nothing of
+them.
+
+Indeo 2: a frame without deltas from the previous one (decode_delta) is
+intra. Indeo 3: BS_KEYFRAME. Indeo 4: INTRA and INTRA1, BIDIR is B.
+Indeo 5: INTRA. On the FATE samples the key frames are the ones the AVI
+index marks, except indeo41-partial.avi, whose index marks every frame.
+---
+ libavcodec/indeo2.c               |  10 +++
+ libavcodec/indeo3.c               |   8 ++
+ libavcodec/ivi.c                  |  12 +++
+ tests/fate/indeo.mak              |  13 ++-
+ tests/ref/fate/indeo2-frame-flags | 114 +++++++++++++++++++++++++
+ tests/ref/fate/indeo3-frame-flags | 100 ++++++++++++++++++++++
+ tests/ref/fate/indeo4-frame-flags | 100 ++++++++++++++++++++++
+ tests/ref/fate/indeo5-frame-flags | 133 ++++++++++++++++++++++++++++++
+ 8 files changed, 489 insertions(+), 1 deletion(-)
+ create mode 100644 tests/ref/fate/indeo2-frame-flags
+ create mode 100644 tests/ref/fate/indeo3-frame-flags
+ create mode 100644 tests/ref/fate/indeo4-frame-flags
+ create mode 100644 tests/ref/fate/indeo5-frame-flags
+
+diff --git a/libavcodec/indeo2.c b/libavcodec/indeo2.c
+index 6878ab7..6cf2786 100644
+--- a/libavcodec/indeo2.c
++++ b/libavcodec/indeo2.c
+@@ -219,6 +219,16 @@ static int ir2_decode_frame(AVCodecContext *avctx, AVFrame *picture,
+     if ((ret = av_frame_ref(picture, p)) < 0)
+         return ret;
+ 
++    /* The frame header says whether the frame is coded on its own or as
++     * deltas from the previous one. */
++    if (s->decode_delta) {
++        picture->flags    |= AV_FRAME_FLAG_KEY;
++        picture->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        picture->flags    &= ~AV_FRAME_FLAG_KEY;
++        picture->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return buf_size;
+diff --git a/libavcodec/indeo3.c b/libavcodec/indeo3.c
+index 4002b42..d92a14c 100644
+--- a/libavcodec/indeo3.c
++++ b/libavcodec/indeo3.c
+@@ -1130,6 +1130,14 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                  frame->data[2], frame->linesize[2],
+                  (avctx->height + 3) >> 2);
+ 
++    if (ctx->frame_flags & BS_KEYFRAME) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     return buf_size;
+diff --git a/libavcodec/ivi.c b/libavcodec/ivi.c
+index a38f382..f627ebc 100644
+--- a/libavcodec/ivi.c
++++ b/libavcodec/ivi.c
+@@ -1161,6 +1161,18 @@ int ff_ivi_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     ivi_output_plane(&ctx->planes[2], frame->data[1], frame->linesize[1]);
+     ivi_output_plane(&ctx->planes[1], frame->data[2], frame->linesize[2]);
+ 
++    /* The picture header gives the frame type: Indeo 4 has two intra types,
++     * Indeo 5 one (FRAMETYPE_INTRA in indeo5.c, 0 as in Indeo 4). */
++    if (ctx->frame_type == IVI4_FRAMETYPE_INTRA ||
++        (ctx->is_indeo4 && ctx->frame_type == IVI4_FRAMETYPE_INTRA1)) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = ctx->is_indeo4 && ctx->frame_type == IVI4_FRAMETYPE_BIDIR ?
++                           AV_PICTURE_TYPE_B : AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     /* If the bidirectional mode is enabled, next I and the following P
+diff --git a/tests/fate/indeo.mak b/tests/fate/indeo.mak
+index 158fd52..23ad4b8 100644
+--- a/tests/fate/indeo.mak
++++ b/tests/fate/indeo.mak
+@@ -21,4 +21,15 @@ FATE_INDEO-$(call FRAMECRC, AVI, INDEO5) += fate-indeo5
+ fate-indeo5: CMD = framecrc -i $(TARGET_SAMPLES)/iv50/Educ_Movie_DeadlyForce.avi -an
+ 
+ FATE_SAMPLES_AVCONV += $(FATE_INDEO2-yes) $(FATE_INDEO3-yes) $(FATE_INDEO-yes)
+-fate-indeo: $(FATE_INDEO2) $(FATE_INDEO3-yes) $(FATE_INDEO-yes)
++
++# (Hades) the frame types that the frame and picture headers give
++FATE_INDEO_FFPROBE-$(call DEMDEC, AVI, INDEO2) += fate-indeo2-frame-flags
++fate-indeo2-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type     -of csv $(TARGET_SAMPLES)/rt21/ISKATE.AVI
++FATE_INDEO_FFPROBE-$(call DEMDEC, AVI, INDEO3) += fate-indeo3-frame-flags
++fate-indeo3-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type     -of csv $(TARGET_SAMPLES)/iv32/OPENINGH.avi
++FATE_INDEO_FFPROBE-$(call DEMDEC, AVI, INDEO4) += fate-indeo4-frame-flags
++fate-indeo4-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type     -of csv $(TARGET_SAMPLES)/iv41/indeo41-partial.avi
++FATE_INDEO_FFPROBE-$(call DEMDEC, AVI, INDEO5) += fate-indeo5-frame-flags
++fate-indeo5-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type     -of csv $(TARGET_SAMPLES)/iv50/Educ_Movie_DeadlyForce.avi
++FATE_SAMPLES_FFPROBE += $(FATE_INDEO_FFPROBE-yes)
++fate-indeo: $(FATE_INDEO2) $(FATE_INDEO3-yes) $(FATE_INDEO-yes) $(FATE_INDEO_FFPROBE-yes)
+diff --git a/tests/ref/fate/indeo2-frame-flags b/tests/ref/fate/indeo2-frame-flags
+new file mode 100644
+index 0000000..50271b5
+--- /dev/null
++++ b/tests/ref/fate/indeo2-frame-flags
+@@ -0,0 +1,114 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
+diff --git a/tests/ref/fate/indeo3-frame-flags b/tests/ref/fate/indeo3-frame-flags
+new file mode 100644
+index 0000000..0bd4aac
+--- /dev/null
++++ b/tests/ref/fate/indeo3-frame-flags
+@@ -0,0 +1,100 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/indeo4-frame-flags b/tests/ref/fate/indeo4-frame-flags
+new file mode 100644
+index 0000000..0e0aa1b
+--- /dev/null
++++ b/tests/ref/fate/indeo4-frame-flags
+@@ -0,0 +1,100 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/indeo5-frame-flags b/tests/ref/fate/indeo5-frame-flags
+new file mode 100644
+index 0000000..ff2f840
+--- /dev/null
++++ b/tests/ref/fate/indeo5-frame-flags
+@@ -0,0 +1,133 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P

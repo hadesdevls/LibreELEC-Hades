@@ -84,8 +84,8 @@
 #   flash        how the init mounts the boot partition (mount_flash of packages/sysutils/busybox/scripts/init): the
 #                wait, the USB controllers taken out of DMA translation for that start when it is not there (after the
 #                wait, or after a shorter one on a fault of the IOMMU for one of them), what is left translated and why, and what
-#                the screen says when it is not found, on a /sys of files like the laptop of issue 35 (flash_test.sh,
-#                with the busybox of the initramfs), and kernel.iommu_group_type_locked set once it is mounted, before /flash/post-flash.sh; each of its 16 mutations must fail a check
+#                the screen says when it is not found (each USB device, three errors, USB4), on a /sys of files like the laptop of issue 35 (flash_test.sh,
+#                with the busybox of the initramfs), and kernel.iommu_group_type_locked set once it is mounted, before /flash/post-flash.sh; each of its 21 mutations must fail a check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -568,7 +568,7 @@ stage_wakesettings() {
 
 # the boot partition in the init (flash_test.sh, with the busybox of the initramfs): the wait, the USB controllers taken
 # out of DMA translation when it is not there (after a shorter wait on a fault of the IOMMU), what the screen says when it
-# is not found, and the switch of the IOMMU before /flash/post-flash.sh; each of its 16 mutations must fail a check
+# is not found, and the switch of the IOMMU before /flash/post-flash.sh; each of its 21 mutations must fail a check
 stage_flash() {
   local bb L v m T=$RG_W/le-flash I=packages/sysutils/busybox/scripts/init
   bb=${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}/initramfs/usr/bin/busybox

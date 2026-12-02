@@ -1,0 +1,657 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:00:00 +0000
+Subject: [PATCH] [Hades][GBM][GLES] Keep the composite of the GUI in the
+ window system
+
+Kodi's 02022842090b ("[GLES] Extract shared HDR GUI compositor", Garrett
+Brown) moves the FBO, the shader and the LUTs of the GUI composited over
+HDR out of the GBM GLES window system, into a class of their own,
+CGuiCompositeGLES. Only that window system uses the class.
+
+In Hades the composite is part of what the window system does with each
+frame, and shares its state: native Dolby Vision output composites the
+same FBO into its picture or has the packer read it, the FBO is kept over
+the frames whose GUI pass is left out, the tiles of the GUI have a mask,
+and it also goes into SDR of wide primaries. All of that is in the
+functions that the class holds, so the code goes back where it was.
+
+What the class changed stays: the FBO is made again when its depth buffer
+comes or goes, and the GL objects are deleted in DestroyRenderSystem(),
+before their context (a later patch moves that behind the end of native
+Dolby Vision output). So does the shader made again when the range
+changes, which b4fd1cec4288 added on top of the class.
+---
+ xbmc/rendering/gles/CMakeLists.txt            |   2 -
+ xbmc/rendering/gles/GuiCompositeGLES.cpp      | 240 ------------------
+ xbmc/rendering/gles/GuiCompositeGLES.h        |  44 ----
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 218 +++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  18 +-
+ 5 files changed, 224 insertions(+), 298 deletions(-)
+ delete mode 100644 xbmc/rendering/gles/GuiCompositeGLES.cpp
+ delete mode 100644 xbmc/rendering/gles/GuiCompositeGLES.h
+
+diff --git a/xbmc/rendering/gles/CMakeLists.txt b/xbmc/rendering/gles/CMakeLists.txt
+index bd55fc4c12a8df49ebba41f9b3a61232b98922a6..eb485511345a29f54ea090ce25672fa54810182b 100644
+--- a/xbmc/rendering/gles/CMakeLists.txt
++++ b/xbmc/rendering/gles/CMakeLists.txt
+@@ -2,13 +2,11 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+   set(SOURCES RenderSystemGLES.cpp
+               ScreenshotSurfaceGLES.cpp
+               GLESShader.cpp
+-              GuiCompositeGLES.cpp
+               GuiCompositeShaderGLES.cpp)
+ 
+   set(HEADERS RenderSystemGLES.h
+               ScreenshotSurfaceGLES.h
+               GLESShader.h
+-              GuiCompositeGLES.h
+               GuiCompositeShaderGLES.h)
+ 
+ if("webos" IN_LIST CORE_PLATFORM_NAME_LC)
+diff --git a/xbmc/rendering/gles/GuiCompositeGLES.cpp b/xbmc/rendering/gles/GuiCompositeGLES.cpp
+deleted file mode 100644
+index 576fdfb3f8f1b95745bd24e2b3f6bbf0c17d3d80..0000000000000000000000000000000000000000
+--- a/xbmc/rendering/gles/GuiCompositeGLES.cpp
++++ /dev/null
+@@ -1,240 +0,0 @@
+-/*
+- *  Copyright (C) 2005-2018 Team Kodi
+- *  This file is part of Kodi - https://kodi.tv
+- *
+- *  SPDX-License-Identifier: GPL-2.0-or-later
+- *  See LICENSES/README.md for more information.
+- */
+-
+-#include "GuiCompositeGLES.h"
+-
+-#include "GuiCompositeShaderGLES.h"
+-#include "utils/log.h"
+-
+-#include <string>
+-
+-CGuiCompositeGLES::CGuiCompositeGLES() = default;
+-
+-CGuiCompositeGLES::~CGuiCompositeGLES() = default;
+-
+-bool CGuiCompositeGLES::Enable(int colorTransfer, bool limitedRange)
+-{
+-  m_guiCompositing = (colorTransfer != 0);
+-
+-  if (m_guiCompositing)
+-  {
+-    if (!m_compositeShader)
+-    {
+-      std::string defines;
+-      if (limitedRange)
+-        defines += "#define KODI_LIMITED_RANGE 1\n";
+-      m_compositeShader = std::make_unique<CGuiCompositeShaderGLES>(defines);
+-      if (!m_compositeShader->CompileAndLink())
+-      {
+-        CLog::Log(LOGERROR, "CGuiCompositeGLES: failed to compile GUI composite shader");
+-        m_compositeShader.reset();
+-        m_guiCompositing = false;
+-        return false;
+-      }
+-    }
+-
+-    if (!m_compositeShader->CreateLUTs(colorTransfer))
+-    {
+-      CLog::Log(LOGERROR, "CGuiCompositeGLES: failed to create LUTs");
+-      m_compositeShader.reset();
+-      m_guiCompositing = false;
+-      return false;
+-    }
+-  }
+-  else
+-  {
+-    Disable();
+-  }
+-
+-  return m_guiCompositing;
+-}
+-
+-void CGuiCompositeGLES::Disable()
+-{
+-  m_guiFbo.Cleanup();
+-  m_guiFboWidth = 0;
+-  m_guiFboHeight = 0;
+-  m_guiFboAttachDepth = false;
+-  m_compositeShader.reset();
+-  m_guiCompositing = false;
+-}
+-
+-bool CGuiCompositeGLES::Prepare(int width, int height, bool attachDepth)
+-{
+-  // create or recreate FBO if size or attachments changed
+-  if (!m_guiFbo.IsValid() || m_guiFboWidth != width || m_guiFboHeight != height ||
+-      m_guiFboAttachDepth != attachDepth)
+-  {
+-    m_guiFbo.Cleanup();
+-    m_guiFboAttachDepth = false;
+-
+-    if (!m_guiFbo.Initialize())
+-    {
+-      CLog::Log(LOGERROR, "CGuiCompositeGLES: failed to initialize GUI FBO");
+-      return false;
+-    }
+-
+-    if (!m_guiFbo.CreateAndBindToTexture(GL_TEXTURE_2D, width, height, GL_RGBA))
+-    {
+-      CLog::Log(LOGERROR, "CGuiCompositeGLES: failed to create GUI FBO texture {}x{}", width,
+-                height);
+-      m_guiFbo.Cleanup();
+-      return false;
+-    }
+-
+-    if (attachDepth && !m_guiFbo.AttachDepthBuffer(width, height))
+-    {
+-      CLog::Log(LOGERROR, "CGuiCompositeGLES: failed to attach depth buffer to GUI FBO {}x{}",
+-                width, height);
+-      m_guiFbo.Cleanup();
+-      return false;
+-    }
+-
+-    m_guiFboWidth = width;
+-    m_guiFboHeight = height;
+-    m_guiFboAttachDepth = attachDepth;
+-    m_guiFboClean = false; // fresh FBO is undefined, force a clear
+-    CLog::Log(LOGDEBUG, "CGuiCompositeGLES: created GUI FBO {}x{}", width, height);
+-  }
+-
+-  return true;
+-}
+-
+-bool CGuiCompositeGLES::Begin(bool guiWillRender, int width, int height, bool attachDepth)
+-{
+-  if (!m_guiCompositing)
+-    return false;
+-
+-  m_guiWillRender = guiWillRender;
+-  if (!Prepare(width, height, attachDepth))
+-    return false;
+-
+-  // When GUI render is being skipped, leave the FBO bind/clear out: nothing
+-  // will draw into it this frame. The FBO's prior sRGB GUI content is
+-  // implicitly preserved across the skipped frame as a side effect.
+-  //! @todo The preserved sRGB FBO is currently not leveraged: D2P reuses the
+-  //! post-PQ GUI plane back buffer directly via display HW, and single-plane
+-  //! never reaches !guiWillRender (the dirty-driven skip is gated on
+-  //! IsRenderingVideoLayer). Future single-plane "gate, don't move" work
+-  //! lets the GUI walk skip while CompositeGui still runs each video frame,
+-  //! re-using this cached sRGB FBO as the composite source.
+-  if (!guiWillRender)
+-    return true;
+-
+-  if (!m_guiFbo.BeginRender())
+-    return false;
+-
+-  // Clear only when the FBO holds stale content; idle frames are already clean.
+-  if (!m_guiFboClean)
+-  {
+-    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+-    glClear(GL_COLOR_BUFFER_BIT);
+-    m_guiFboClean = true;
+-  }
+-
+-  return true;
+-}
+-
+-void CGuiCompositeGLES::End(bool videoOnSeparatePlane)
+-{
+-  if (m_guiWillRender)
+-    m_guiFbo.EndRender();
+-
+-  // When the GUI render is skipped this frame, Flip(hasRendered=false, ...)
+-  // will skip eglSwapBuffers and the back-buffer contents never reach the
+-  // screen. Clearing it is pure waste. Gate on D2P because single-plane
+-  // never reaches !m_guiWillRender (the dirty-driven skip is gated on
+-  // IsRenderingVideoLayer()), so this is the only path that triggers.
+-  if (videoOnSeparatePlane && !m_guiWillRender)
+-    return;
+-
+-  // Clear the backbuffer before video renders. In the FBO compositing path,
+-  // video renders in the RenderEx pass with clear=false, so DrawBlackBars is
+-  // never called. Without this clear, letterbox areas retain stale content
+-  // from the swap chain when the display resolution doesn't change between
+-  // GUI and video playback.
+-  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+-  glClear(GL_COLOR_BUFFER_BIT);
+-}
+-
+-// CompositeGui is the last GL operation in the frame (called just before EndRender).
+-// GL state (blend mode, active texture, vertex arrays) is not restored afterward;
+-// the next frame's rendering sets its own state.
+-void CGuiCompositeGLES::Composite(bool videoOnSeparatePlane, unsigned int guiElementCount)
+-{
+-  if (!m_guiFbo.IsValid() || !m_guiFbo.IsBound() || !m_compositeShader)
+-    return;
+-
+-  // Only update m_guiFboClean when GUI render fired this frame; otherwise the
+-  // FBO is in the same state as the previous frame and the flag stays as-is.
+-  // m_guiFboClean meaning depends on context:
+-  //   single-plane: "FBO is empty/clean" (no composite work needed)
+-  //   D2P:          "FBO is empty/clean AND back buffer cache is invalid"
+-  if (m_guiWillRender)
+-  {
+-    const bool guiEmpty = (guiElementCount == 0);
+-    m_guiFboClean = guiEmpty;
+-    if (guiEmpty)
+-      return;
+-  }
+-  else if (m_guiFboClean)
+-  {
+-    return;
+-  }
+-
+-  // D2P with no new render: the cached PQ frame is already in the GUI plane
+-  // back buffer from the prior composite. Skip the shader pass entirely; Flip
+-  // will skip eglSwapBuffers too (hasRendered==false because Render was not
+-  // called), and the display HW keeps scanning out the cached frame while the
+-  // video plane updates independently via atomic commit.
+-  if (!m_guiWillRender && videoOnSeparatePlane)
+-    return;
+-
+-  glActiveTexture(GL_TEXTURE0);
+-  glBindTexture(GL_TEXTURE_2D, m_guiFbo.Texture());
+-
+-  glEnable(GL_BLEND);
+-
+-  // In D2P, the GUI plane is composited against a separate video plane by
+-  // the display HW. The default glBlendFunc also blends the alpha channel,
+-  // leaving the GUI plane buffer with src.a^2; the hardware composite then
+-  // reads that squared alpha and translucent GUI pixels render at the
+-  // wrong opacity. Replace the stored alpha so the hardware sees src.a.
+-  if (videoOnSeparatePlane)
+-    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+-  else
+-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+-
+-  // set up orthographic projection (screen coords, Y-down)
+-  float w = static_cast<float>(m_guiFboWidth);
+-  float h = static_cast<float>(m_guiFboHeight);
+-
+-  GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
+-
+-  m_compositeShader->SetProjection(proj);
+-  m_compositeShader->Enable();
+-
+-  GLint posLoc = m_compositeShader->GetPosLoc();
+-  GLint texLoc = m_compositeShader->GetTexLoc();
+-
+-  GLfloat vert[4][2] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
+-  GLfloat tex[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+-  GLubyte idx[4] = {0, 1, 3, 2};
+-
+-  glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, vert);
+-  glVertexAttribPointer(texLoc, 2, GL_FLOAT, GL_FALSE, 0, tex);
+-  glEnableVertexAttribArray(posLoc);
+-  glEnableVertexAttribArray(texLoc);
+-
+-  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
+-
+-  glDisableVertexAttribArray(posLoc);
+-  glDisableVertexAttribArray(texLoc);
+-
+-  m_compositeShader->Disable();
+-}
+diff --git a/xbmc/rendering/gles/GuiCompositeGLES.h b/xbmc/rendering/gles/GuiCompositeGLES.h
+deleted file mode 100644
+index 7a46d3b820af92c71718f0e8a4db0699cf1cd2a3..0000000000000000000000000000000000000000
+--- a/xbmc/rendering/gles/GuiCompositeGLES.h
++++ /dev/null
+@@ -1,44 +0,0 @@
+-/*
+- *  Copyright (C) 2005-2018 Team Kodi
+- *  This file is part of Kodi - https://kodi.tv
+- *
+- *  SPDX-License-Identifier: GPL-2.0-or-later
+- *  See LICENSES/README.md for more information.
+- */
+-
+-#pragma once
+-
+-#include "cores/VideoPlayer/VideoRenderers/FrameBufferObject.h"
+-
+-#include <memory>
+-
+-class CGuiCompositeShaderGLES;
+-
+-class CGuiCompositeGLES
+-{
+-public:
+-  CGuiCompositeGLES();
+-  ~CGuiCompositeGLES();
+-
+-  bool Enable(int colorTransfer, bool limitedRange);
+-  void Disable();
+-  bool IsActive() const { return m_guiCompositing; }
+-
+-  bool Prepare(int width, int height, bool attachDepth);
+-  bool Begin(bool guiWillRender, int width, int height, bool attachDepth);
+-  void End(bool videoOnSeparatePlane);
+-  void Composite(bool videoOnSeparatePlane, unsigned int guiElementCount);
+-
+-private:
+-  bool m_guiCompositing{false};
+-  CFrameBufferObject m_guiFbo;
+-  int m_guiFboWidth{0};
+-  int m_guiFboHeight{0};
+-  bool m_guiFboAttachDepth{false};
+-  // True when the GUI FBO is empty (no draws this frame); Composite skips composite when true.
+-  bool m_guiFboClean{false};
+-  // Whether the GUI render pass will run this frame; set by Begin.
+-  bool m_guiWillRender{true};
+-
+-  std::unique_ptr<CGuiCompositeShaderGLES> m_compositeShader;
+-};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index ba9c7b2be7a6acb65bbbcaf3487ae976b3d16a95..cb0189dd24f62ee88c568e89f0427b8a12eb2554 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -23,6 +23,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "rendering/gles/GuiCompositeShaderGLES.h"
+ #include "rendering/gles/ScreenshotSurfaceGLES.h"
+ 
+ extern "C"
+@@ -195,16 +196,55 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+ {
+   m_guiColorTransfer = colorTransfer;
+-  m_compositeShaderLimited = UseLimitedColor();
+-  return m_guiComposite.Enable(colorTransfer, m_compositeShaderLimited);
++  m_guiCompositing = (colorTransfer != 0);
++
++  if (m_guiCompositing)
++  {
++    if (!m_compositeShader)
++    {
++      std::string defines;
++      m_compositeShaderLimited = UseLimitedColor();
++      if (m_compositeShaderLimited)
++        defines += "#define KODI_LIMITED_RANGE 1\n";
++      m_compositeShader = std::make_unique<CGuiCompositeShaderGLES>(defines);
++      if (!m_compositeShader->CompileAndLink())
++      {
++        CLog::Log(LOGERROR, "CWinSystemGbmGLESContext: failed to compile GUI composite shader");
++        m_compositeShader.reset();
++        m_guiCompositing = false;
++        return false;
++      }
++    }
++
++    if (!m_compositeShader->CreateLUTs(colorTransfer))
++    {
++      CLog::Log(LOGERROR, "CWinSystemGbmGLESContext: failed to create LUTs");
++      m_compositeShader.reset();
++      m_guiCompositing = false;
++      return false;
++    }
++  }
++  else
++  {
++    m_guiFbo.Cleanup();
++    m_guiFboWidth = 0;
++    m_guiFboHeight = 0;
++    m_guiFboAttachDepth = false;
++    m_compositeShader.reset();
++  }
++
++  return m_guiCompositing;
+ }
+ 
+ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+ {
++  if (!m_guiCompositing)
++    return false;
++
+   // the range is a compile time define, rebuild the shader when it changes
+-  if (m_guiComposite.IsActive() && m_compositeShaderLimited != UseLimitedColor())
++  if (m_compositeShader && m_compositeShaderLimited != UseLimitedColor())
+   {
+-    m_guiComposite.Disable();
++    m_compositeShader.reset();
+     if (!SetGuiCompositing(m_guiColorTransfer))
+       return false;
+     // a skipped GUI walk would leave the GUI plane with the old range
+@@ -212,24 +252,184 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+       CServiceBroker::GetGUI()->GetWindowManager().MarkDirty();
+   }
+ 
+-  return m_guiComposite.Begin(guiWillRender, m_nWidth, m_nHeight, GetEnabledFrontToBackRendering());
++  m_guiWillRender = guiWillRender;
++
++  int width = m_nWidth;
++  int height = m_nHeight;
++
++  // create or recreate FBO if size or attachments changed
++  const bool attachDepth = GetEnabledFrontToBackRendering();
++  if (!m_guiFbo.IsValid() || m_guiFboWidth != width || m_guiFboHeight != height ||
++      m_guiFboAttachDepth != attachDepth)
++  {
++    m_guiFbo.Cleanup();
++    m_guiFboAttachDepth = false;
++
++    if (!m_guiFbo.Initialize())
++    {
++      CLog::Log(LOGERROR, "CWinSystemGbmGLESContext: failed to initialize GUI FBO");
++      return false;
++    }
++
++    if (!m_guiFbo.CreateAndBindToTexture(GL_TEXTURE_2D, width, height, GL_RGBA))
++    {
++      CLog::Log(LOGERROR, "CWinSystemGbmGLESContext: failed to create GUI FBO texture {}x{}", width,
++                height);
++      m_guiFbo.Cleanup();
++      return false;
++    }
++
++    if (attachDepth && !m_guiFbo.AttachDepthBuffer(width, height))
++    {
++      CLog::Log(LOGERROR,
++                "CWinSystemGbmGLESContext: failed to attach depth buffer to GUI FBO {}x{}", width,
++                height);
++      m_guiFbo.Cleanup();
++      return false;
++    }
++
++    m_guiFboWidth = width;
++    m_guiFboHeight = height;
++    m_guiFboAttachDepth = attachDepth;
++    m_guiFboClean = false; // fresh FBO is undefined, force a clear
++    CLog::Log(LOGDEBUG, "CWinSystemGbmGLESContext: created GUI FBO {}x{}", width, height);
++  }
++
++  // When GUI render is being skipped, leave the FBO bind/clear out: nothing
++  // will draw into it this frame. The FBO's prior sRGB GUI content is
++  // implicitly preserved across the skipped frame as a side effect.
++  //! @todo The preserved sRGB FBO is currently not leveraged: D2P reuses the
++  //! post-PQ GUI plane back buffer directly via display HW, and single-plane
++  //! never reaches !guiWillRender (the dirty-driven skip is gated on
++  //! IsRenderingVideoLayer). Future single-plane "gate, don't move" work
++  //! lets the GUI walk skip while CompositeGui still runs each video frame,
++  //! re-using this cached sRGB FBO as the composite source.
++  if (!guiWillRender)
++    return true;
++
++  if (!m_guiFbo.BeginRender())
++    return false;
++
++  // Clear only when the FBO holds stale content; idle frames are already clean.
++  if (!m_guiFboClean)
++  {
++    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
++    m_guiFboClean = true;
++  }
++
++  return true;
+ }
+ 
+ void CWinSystemGbmGLESContext::EndGuiComposite()
+ {
++  if (m_guiWillRender)
++    m_guiFbo.EndRender();
++
++  // When the GUI render is skipped this frame, Flip(hasRendered=false, ...)
++  // will skip eglSwapBuffers and the back-buffer contents never reach the
++  // screen. Clearing it is pure waste. Gate on D2P because single-plane
++  // never reaches !m_guiWillRender (the dirty-driven skip is gated on
++  // IsRenderingVideoLayer()), so this is the only path that triggers.
+   const bool isD2P = m_DRM && m_DRM->GetVideoPlane() != nullptr && m_DRM->GetGuiPlane() != nullptr;
+-  m_guiComposite.End(isD2P);
++  if (isD2P && !m_guiWillRender)
++    return;
++
++  // Clear the backbuffer before video renders. In the FBO compositing path,
++  // video renders in the RenderEx pass with clear=false, so DrawBlackBars is
++  // never called. Without this clear, letterbox areas retain stale content
++  // from the swap chain when the display resolution doesn't change between
++  // GUI and video playback.
++  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++  glClear(GL_COLOR_BUFFER_BIT);
+ }
+ 
++// CompositeGui is the last GL operation in the frame (called just before EndRender).
++// GL state (blend mode, active texture, vertex arrays) is not restored afterward;
++// the next frame's rendering sets its own state.
+ void CWinSystemGbmGLESContext::CompositeGui()
+ {
+-  const bool isD2P = m_DRM && m_DRM->GetVideoPlane() != nullptr && m_DRM->GetGuiPlane() != nullptr;
+-  m_guiComposite.Composite(isD2P, GetGUIElementCount());
++  if (!m_guiFbo.IsValid() || !m_guiFbo.IsBound() || !m_compositeShader)
++    return;
++
++  // Only update m_guiFboClean when GUI render fired this frame; otherwise the
++  // FBO is in the same state as the previous frame and the flag stays as-is.
++  // m_guiFboClean meaning depends on context:
++  //   single-plane: "FBO is empty/clean" (no composite work needed)
++  //   D2P:          "FBO is empty/clean AND back buffer cache is invalid"
++  if (m_guiWillRender)
++  {
++    const bool guiEmpty = (GetGUIElementCount() == 0);
++    m_guiFboClean = guiEmpty;
++    if (guiEmpty)
++      return;
++  }
++  else if (m_guiFboClean)
++  {
++    return;
++  }
++
++  // D2P with no new render: the cached PQ frame is already in the GUI plane
++  // back buffer from the prior composite. Skip the shader pass entirely; Flip
++  // will skip eglSwapBuffers too (hasRendered==false because Render was not
++  // called), and the display HW keeps scanning out the cached frame while the
++  // video plane updates independently via atomic commit.
++  if (!m_guiWillRender && m_DRM && m_DRM->GetVideoPlane() != nullptr &&
++      m_DRM->GetGuiPlane() != nullptr)
++    return;
++
++  glActiveTexture(GL_TEXTURE0);
++  glBindTexture(GL_TEXTURE_2D, m_guiFbo.Texture());
++
++  glEnable(GL_BLEND);
++
++  // In D2P, the GUI plane is composited against a separate video plane by
++  // the display HW. The default glBlendFunc also blends the alpha channel,
++  // leaving the GUI plane buffer with src.a^2; the hardware composite then
++  // reads that squared alpha and translucent GUI pixels render at the
++  // wrong opacity. Replace the stored alpha so the hardware sees src.a.
++  if (m_DRM->GetVideoPlane() && m_DRM->GetGuiPlane())
++    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
++  else
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++
++  // set up orthographic projection (screen coords, Y-down)
++  float w = static_cast<float>(m_guiFboWidth);
++  float h = static_cast<float>(m_guiFboHeight);
++
++  GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
++
++  m_compositeShader->SetProjection(proj);
++  m_compositeShader->Enable();
++
++  GLint posLoc = m_compositeShader->GetPosLoc();
++  GLint texLoc = m_compositeShader->GetTexLoc();
++
++  GLfloat vert[4][2] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
++  GLfloat tex[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
++  GLubyte idx[4] = {0, 1, 3, 2};
++
++  glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, vert);
++  glVertexAttribPointer(texLoc, 2, GL_FLOAT, GL_FALSE, 0, tex);
++  glEnableVertexAttribArray(posLoc);
++  glEnableVertexAttribArray(texLoc);
++
++  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
++
++  glDisableVertexAttribArray(posLoc);
++  glDisableVertexAttribArray(texLoc);
++
++  m_compositeShader->Disable();
+ }
+ 
+ bool CWinSystemGbmGLESContext::DestroyRenderSystem()
+ {
+-  m_guiComposite.Disable();
++  m_guiFbo.Cleanup();
++  m_guiFboWidth = 0;
++  m_guiFboHeight = 0;
++  m_guiFboAttachDepth = false;
++  m_compositeShader.reset();
++  m_guiCompositing = false;
+   return CRenderSystemGLES::DestroyRenderSystem();
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 410d7325e010a3272ae9d42bf3c800a2d0c230c1..f16c7fe1886f67f2853222221af393f20db8256e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -9,12 +9,14 @@
+ #pragma once
+ 
+ #include "WinSystemGbmEGLContext.h"
+-#include "rendering/gles/GuiCompositeGLES.h"
++#include "cores/VideoPlayer/VideoRenderers/FrameBufferObject.h"
+ #include "rendering/gles/RenderSystemGLES.h"
+ #include "utils/EGLUtils.h"
+ 
+ #include <memory>
+ 
++class CGuiCompositeShaderGLES;
++
+ class CVaapiProxy;
+ 
+ namespace KODI
+@@ -46,7 +48,7 @@ public:
+   bool BeginGuiComposite(bool guiWillRender) override;
+   void EndGuiComposite() override;
+   void CompositeGui() override;
+-  bool IsHdrComposite() const override { return m_guiComposite.IsActive(); }
++  bool IsHdrComposite() const override { return m_guiCompositing; }
+ 
+ protected:
+   void SetVSyncImpl(bool enable) override {}
+@@ -54,7 +56,17 @@ protected:
+   bool CreateContext() override;
+ 
+ private:
+-  CGuiCompositeGLES m_guiComposite;
++  bool m_guiCompositing{false};
++  CFrameBufferObject m_guiFbo;
++  int m_guiFboWidth{0};
++  int m_guiFboHeight{0};
++  bool m_guiFboAttachDepth{false};
++  // True when the GUI FBO is empty (no draws this frame); CompositeGui skips composite when true.
++  bool m_guiFboClean{false};
++  // Whether the GUI render pass will run this frame; set by BeginGuiComposite.
++  bool m_guiWillRender{true};
++
++  std::unique_ptr<CGuiCompositeShaderGLES> m_compositeShader;
+   int m_guiColorTransfer{0};
+   bool m_compositeShaderLimited{false};
+ };

@@ -1,0 +1,101 @@
+From b3e3bb2a9f5f3421caf3d756dc00dfa00672dd0d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:24:26 +0000
+Subject: [PATCH] [TextureCache] A job that reserved an image always gives it
+ back
+
+An image that a job caches is reserved, so that nothing else caches it at
+the same time, and only the callback of the queue gave it back. When the
+skin is unloaded the queue is cancelled, a job already running is never
+told complete, and the image stayed reserved: whoever asked for it later
+waited for good, and kept a job busy doing so.
+
+The job gives the image back as it's destroyed if nobody else did.
+---
+ xbmc/TextureCache.cpp    | 22 +++++++++++++++-------
+ xbmc/TextureCache.h      |  5 +++++
+ xbmc/TextureCacheJob.cpp | 11 ++++++++++-
+ 3 files changed, 30 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/TextureCache.cpp b/xbmc/TextureCache.cpp
+index 000d332..46e433f 100644
+--- a/xbmc/TextureCache.cpp
++++ b/xbmc/TextureCache.cpp
+@@ -169,6 +169,15 @@ bool CTextureCache::StartCacheImage(const std::string& image)
+   return false;
+ }
+ 
++void CTextureCache::EndCacheImage(const std::string& image)
++{
++  {
++    std::unique_lock lock(m_processingSection);
++    m_processinglist.erase(image);
++  }
++  m_completeEvent.Set();
++}
++
+ std::string CTextureCache::CacheImage(const std::string& image, const std::string& knownHash)
+ {
+   return CacheImage(image, nullptr, nullptr, 0, 0, CAspectRatio::CENTER, knownHash);
+@@ -361,14 +370,13 @@ void CTextureCache::OnCachingComplete(bool success, CTextureCacheJob *job)
+   }
+ 
+   if (job->m_holdsProcessingClaim)
+-  { // remove from our processing list
+-    std::unique_lock lock(m_processingSection);
+-    std::set<std::string>::iterator i = m_processinglist.find(job->m_url);
+-    if (i != m_processinglist.end())
+-      m_processinglist.erase(i);
++  {
++    // remove from our processing list
++    job->m_holdsProcessingClaim = false;
++    EndCacheImage(job->m_url);
+   }
+-
+-  m_completeEvent.Set();
++  else
++    m_completeEvent.Set();
+ }
+ 
+ void CTextureCache::OnJobComplete(unsigned int jobID, bool success, CJob *job)
+diff --git a/xbmc/TextureCache.h b/xbmc/TextureCache.h
+index 47fbf8d..c9bbe1b 100644
+--- a/xbmc/TextureCache.h
++++ b/xbmc/TextureCache.h
+@@ -90,6 +90,11 @@ public:
+    */
+   bool StartCacheImage(const std::string& image);
+ 
++  /*! rief Give back an image that StartCacheImage() reserved
++   \param image url of the image
++   */
++  void EndCacheImage(const std::string& image);
++
+   /*! \brief Cache an image to image cache, optionally return the texture
+ 
+    Caches the given image, returning the texture if the caller wants it.
+diff --git a/xbmc/TextureCacheJob.cpp b/xbmc/TextureCacheJob.cpp
+index 212d777..10d4e5f 100644
+--- a/xbmc/TextureCacheJob.cpp
++++ b/xbmc/TextureCacheJob.cpp
+@@ -48,7 +48,16 @@ bool CTextureCacheJob::HasCachedFile() const
+          XFILE::CFile::Exists(CTextureCache::GetCachedPath(m_oldDetails.file));
+ }
+ 
+-CTextureCacheJob::~CTextureCacheJob() = default;
++CTextureCacheJob::~CTextureCacheJob()
++{
++  // One that was cancelled while it ran, and so was never told complete, gives back the image that
++  // it reserved: whoever else asks for it waits until then
++  if (m_holdsProcessingClaim)
++  {
++    if (const auto textureCache{CServiceBroker::GetTextureCache()})
++      textureCache->EndCacheImage(m_url);
++  }
++}
+ 
+ bool CTextureCacheJob::Equals(const CJob* job) const
+ {
+-- 
+2.53.0
+

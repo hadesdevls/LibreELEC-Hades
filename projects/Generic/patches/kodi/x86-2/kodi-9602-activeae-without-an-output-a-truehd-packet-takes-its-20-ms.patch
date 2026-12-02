@@ -1,0 +1,78 @@
+From c07fed099e0d234ef35e0d00a78753aa9e0b50b5 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:51:15 +0000
+Subject: [PATCH] ActiveAE: without an output, a TrueHD packet takes its 20 ms
+
+Without an output the sink waits for as long as each packet would play, and
+gives it back. It took the samples of a packet for frames, and those of a
+passthrough packet are its bytes: 1.28 s for one of TrueHD. Its thread does
+nothing else meanwhile: a flush was not answered in time, and the output was
+opened again up to that much later.
+---
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 22 +++++++++++++++++--
+ .../Engines/ActiveAE/ActiveAESink.h           |  2 ++
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 378ea0a..9cda1b5 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -51,6 +51,10 @@ CActiveAESink::~CActiveAESink() = default;
+ namespace
+ {
+ //! the file that says that a hold of the clocks was made (GpuClockHold.h, RecoverStale())
++//! Hades: the longest that a packet is waited for when there is no output (the pools have shorter
++//! ones)
++constexpr std::chrono::milliseconds MAX_PACKET_DURATION{200};
++
+ constexpr const char* GPU_HOLD_MARKER = "/run/hades-gpu-clock-hold";
+ } // namespace
+ 
+@@ -521,8 +525,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         case CSinkDataProtocol::SAMPLE:
+           CSampleBuffer *samples;
+           samples = *((CSampleBuffer**)msg->data);
+-          CThread::Sleep(std::chrono::milliseconds(1000 * samples->pkt->nb_samples /
+-                                                   samples->pkt->config.sample_rate));
++          CThread::Sleep(PacketDuration(*samples->pkt));
+           msg->Reply(CSinkDataProtocol::RETURNSAMPLE, &samples, sizeof(CSampleBuffer*));
+           m_extTimeout = 0ms;
+           return;
+@@ -1547,6 +1550,21 @@ void CActiveAESink::UpdateGpuHold(bool passthrough)
+     m_gpuHold->Set(gpu.value_or(std::string()), wanted);
+ }
+ 
++std::chrono::milliseconds CActiveAESink::PacketDuration(const CSoundPacket& packet) const
++{
++  // Hades: the samples of a passthrough packet are its bytes. As samples, a TrueHD packet of 20 ms
++  // kept this thread asleep for 1.28 s, and with it each flush and each try to open the output.
++  double ms;
++  if (m_requestedFormat.m_dataFormat != AE_FMT_RAW)
++    ms = 1000.0 * packet.nb_samples / packet.config.sample_rate;
++  else if (packet.nb_samples > 0 &&
++           m_requestedFormat.m_streamInfo.m_type != CAEStreamInfo::STREAM_TYPE_NULL)
++    ms = m_requestedFormat.m_streamInfo.GetDuration();
++  else
++    ms = packet.pause_burst_ms;
++  return std::min(std::chrono::milliseconds(static_cast<int>(ms)), MAX_PACKET_DURATION);
++}
++
+ void CActiveAESink::ReturnBuffers(bool unwritten)
+ {
+   Message *msg = nullptr;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 3f26d21..e301b10 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -203,6 +203,8 @@ protected:
+   void CloseSink(bool drain = true);
+   //! \param unwritten (Hades) given back as RETURNUNWRITTEN, for a pause that keeps them (HOLD)
+   void ReturnBuffers(bool unwritten = false);
++  //! Hades: how long a packet would take to play
++  std::chrono::milliseconds PacketDuration(const CSoundPacket& packet) const;
+   //! Hades: m_extStreaming, which ends a pause that keeps its packets (m_extHeldPause)
+   void SetStreaming(bool streaming);
+   //! Hades: the pause that goes before the first packet after a resume (m_resumeGap)
+-- 
+2.53.0
+

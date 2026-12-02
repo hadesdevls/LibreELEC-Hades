@@ -1,0 +1,344 @@
+From 11f933031c89636df6c8eb7c47e053c822b832fb Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:09:18 +0000
+Subject: [PATCH] AudioEngine: a pause of passthrough is as long as it is, to
+ the frame of the output
+
+A pause of passthrough was in whole milliseconds (pause_burst_ms an int, the IEC 61937
+packer taking unsigned ms and writing whole bursts). While the sync of a stream is
+measured, each packet goes out as a pause of its frame, and a frame of DTS is 10.667 ms
+at 48 kHz: each became a pause of 10 ms. Each muted packet put the next 0.667 ms early,
+and the engine, which counts each packet as 10.667 ms, measured the queue that much
+longer. With the real engine on a simulated device, a DTS passthrough stream started
+18.5 ms ahead of the picture and stayed so, the engine taking it for in sync. The same
+goes, less, for every frame that is not a whole number of ms (DTS of 1024 and 2048
+samples, AC-3, E-AC-3 and TrueHD at 44.1 kHz) and for the pause of a correction (27.92 ms
+went out as 27).
+
+The pause is a double, and the packer writes the frames of the output that it lasts: as
+many pause bursts as fit, and the frames left over (less than a burst) as zeros, which
+IEC 61937 allows between bursts. A pause that was whole is the same bytes as before; at
+192 kHz one of 32 ms could be a burst short, the division of the two in floating point
+falling under 1536, and no longer is. The pieces of the gap before a resumed stream follow
+to half a frame of the output, and a pause under 1 ms is still kept as a pause.
+
+The same DTS start lands 0.33 ms from the picture, and an AC-3 one 0.0.
+---
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |  4 +-
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 16 ++---
+ .../AudioEngine/Utils/AEBitstreamPacker.cpp   |  2 +-
+ .../AudioEngine/Utils/AEBitstreamPacker.h     |  4 +-
+ .../AudioEngine/Utils/AEPackIEC61937.cpp      | 29 ++++++---
+ xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h |  8 ++-
+ .../AudioEngine/Utils/PassthroughPause.h      | 16 ++---
+ .../Utils/test/TestAEPackIEC61937.cpp         | 62 +++++++++++++++++++
+ .../Utils/test/TestPassthroughPause.cpp       | 15 +++--
+ 9 files changed, 122 insertions(+), 34 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 81eebbd..8c4ca7d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -37,7 +37,9 @@ public:
+   int planes;                            // 1 for non planar formats, #channels for planar
+   int nb_samples;                        // number of frames used
+   int max_nb_samples;                    // max number of frames this packet can hold
+-  int pause_burst_ms;
++  //! a pause of passthrough, ms (Hades: as long as it is: a frame of DTS is 10.667 ms, and a
++  //! pause in whole ms put each muted frame 0.667 ms early)
++  double pause_burst_ms;
+ };
+ 
+ class CActiveAEBufferPool;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 006e87e..6671be3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -1630,12 +1630,14 @@ void CActiveAESink::OutputResumeGap()
+              leftMs, gap.aheadMs, sinceMs, deviceMs);
+ 
+   // in pauses of a frame of the stream at most, as a correction of the sync has them
+-  const int silence = m_sampleOfSilence.pkt->pause_burst_ms;
+-  const int frameMs = static_cast<int>(m_sinkFormat.m_streamInfo.GetDuration());
+-  std::vector<int> pieces;
+-  int gapMs = 0;
+-  for (int piece = AE::PTPAUSE::GapPiece(leftMs, frameMs); piece > 0;
+-       piece = AE::PTPAUSE::GapPiece(leftMs, frameMs))
++  const double silence = m_sampleOfSilence.pkt->pause_burst_ms;
++  const double frameMs = m_sinkFormat.m_streamInfo.GetDuration();
++  const double outputFrameMs =
++      m_sinkFormat.m_sampleRate > 0 ? 1000.0 / m_sinkFormat.m_sampleRate : frameMs;
++  std::vector<double> pieces;
++  double gapMs = 0;
++  for (double piece = AE::PTPAUSE::GapPiece(leftMs, frameMs, outputFrameMs); piece > 0;
++       piece = AE::PTPAUSE::GapPiece(leftMs, frameMs, outputFrameMs))
+   {
+     pieces.push_back(piece);
+     gapMs += piece;
+@@ -1716,7 +1718,7 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+     {
+       if (samples->pkt->pause_burst_ms > 0)
+       {
+-        m_sink->AddPause(samples->pkt->pause_burst_ms);
++        m_sink->AddPause(static_cast<unsigned int>(std::lround(samples->pkt->pause_burst_ms)));
+         m_sink->GetDelay(status);
+         m_stats->UpdateSinkDelay(status, samples->pool ? 1 : 0);
+         // Hades: (as below: what the engine sent is played out when the output is closed)
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+index 7889c9f..5bdabf3 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.cpp
+@@ -72,7 +72,7 @@ void CAEBitstreamPacker::Pack(CAEStreamInfo &info, uint8_t* data, int size)
+   }
+ }
+ 
+-bool CAEBitstreamPacker::PackPause(CAEStreamInfo &info, unsigned int millis, bool iecBursts)
++bool CAEBitstreamPacker::PackPause(CAEStreamInfo& info, double millis, bool iecBursts)
+ {
+   // re-use last buffer
+   if (m_pauseDuration == millis)
+diff --git a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
+index b394721..3237849 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
++++ b/xbmc/cores/AudioEngine/Utils/AEBitstreamPacker.h
+@@ -24,7 +24,7 @@ public:
+   ~CAEBitstreamPacker();
+ 
+   void Pack(CAEStreamInfo &info, uint8_t* data, int size);
+-  bool PackPause(CAEStreamInfo &info, unsigned int millis, bool iecBursts);
++  bool PackPause(CAEStreamInfo& info, double millis, bool iecBursts);
+   void Reset();
+   uint8_t* GetBuffer();
+   unsigned int GetSize() const;
+@@ -39,6 +39,6 @@ private:
+ 
+   unsigned int  m_dataSize = 0;
+   uint8_t       m_packedBuffer[MAX_IEC61937_PACKET];
+-  unsigned int m_pauseDuration = 0;
++  double m_pauseDuration = 0;
+ };
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp
+index 03062bc..9199324 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.cpp
+@@ -10,7 +10,9 @@
+ 
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <atomic>
++#include <cmath>
+ #include <cstdint>
+ #include <string.h>
+ 
+@@ -251,15 +253,26 @@ int CAEPackIEC61937::PackDTS(uint8_t *data, unsigned int size, uint8_t *dest, bo
+   return frameSize;
+ }
+ 
+-int CAEPackIEC61937::PackPause(uint8_t *dest, unsigned int millis, unsigned int framesize, unsigned int samplerate, unsigned int rep_period, unsigned int encodedRate)
++int CAEPackIEC61937::PackPause(uint8_t* dest,
++                               double millis,
++                               unsigned int framesize,
++                               unsigned int samplerate,
++                               unsigned int rep_period,
++                               unsigned int encodedRate)
+ {
+   int periodInBytes = rep_period * framesize;
+-  double periodInTime = (double)rep_period / samplerate * 1000;
+-  int periodsNeeded = millis / periodInTime;
+-  int maxPeriods = MAX_IEC61937_PACKET / periodInBytes;
+-  if (periodsNeeded > maxPeriods)
+-    periodsNeeded = maxPeriods;
+-  uint16_t gap = encodedRate * millis / 1000;
++  // Hades: as long as the pause asked, to the frame of the output: as many pause bursts as fit,
++  // and the frames left over (less than one burst) zeros, which IEC 61937 allows between bursts.
++  // In whole bursts of whole ms, a pause for a frame of DTS (10.667 ms) was 10 ms long, and one
++  // of 32 ms at 192 kHz could be a burst short, the division of the two falling under 1536.
++  const int maxFrames = MAX_IEC61937_PACKET / periodInBytes * static_cast<int>(rep_period);
++  const int frames =
++      std::clamp(static_cast<int>(std::lround(millis * samplerate / 1000)), 0, maxFrames);
++  const int periodsNeeded = frames / static_cast<int>(rep_period);
++  uint16_t gap = static_cast<uint16_t>(std::lround(encodedRate * millis / 1000));
++  memset(dest, 0, frames * framesize);
++  if (periodsNeeded == 0)
++    return frames * framesize;
+ 
+   struct IEC61937Packet *packet = (struct IEC61937Packet*)dest;
+   packet->m_preamble1 = IEC61937_PREAMBLE1;
+@@ -276,5 +289,5 @@ int CAEPackIEC61937::PackPause(uint8_t *dest, unsigned int millis, unsigned int
+   uint16_t *gapPtr = reinterpret_cast<uint16_t*>(packet->m_data);
+   *gapPtr = gap;
+ 
+-  return periodsNeeded * periodInBytes;
++  return frames * framesize;
+ }
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h
+index 7eede02..cf069ff 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPackIEC61937.h
+@@ -42,7 +42,13 @@ public:
+   static int PackDTS_2048(uint8_t *data, unsigned int size, uint8_t *dest, bool littleEndian);
+   static int PackTrueHD(const uint8_t* data, unsigned int size, uint8_t* dest);
+   static int PackDTSHD(uint8_t* data, unsigned int size, uint8_t* dest, unsigned int period);
+-  static int PackPause(uint8_t *dest, unsigned int millis, unsigned int framesize, unsigned int samplerate, unsigned int rep_period, unsigned int encodedRate);
++  static int PackPause(uint8_t* dest,
++                       double millis,
++                       unsigned int framesize,
++                       unsigned int samplerate,
++                       unsigned int rep_period,
++                       unsigned int encodedRate);
++
+ private:
+ 
+   static int PackDTS(uint8_t *data, unsigned int size, uint8_t *dest, bool littleEndian,
+diff --git a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+index d833e32..d1bd82c 100644
+--- a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
++++ b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+@@ -122,7 +122,7 @@ enum class Kept
+ //! \param ofSilence it is of the pool of pauses of the engine
+ //! \param frames its bytes (nb_samples of a passthrough packet)
+ //! \param pauseMs the pause it is (pause_burst_ms)
+-inline Kept Classify(bool ofStream, bool ofSilence, int frames, int pauseMs)
++inline Kept Classify(bool ofStream, bool ofSilence, int frames, double pauseMs)
+ {
+   if (ofStream)
+     return frames > 0 ? Kept::SOUND : (pauseMs > 0 ? Kept::PAUSE : Kept::NOTHING);
+@@ -141,14 +141,14 @@ inline double GapMs(double aheadMs, double sinceResumeMs, double deviceMs)
+   return std::max(0.0, aheadMs - sinceResumeMs - deviceMs);
+ }
+ 
+-//! The next piece of a pause of leftMs (rounded to whole ms), each at most frameMs, as a correction
+-//! of the sync puts its pauses (CActiveAE::SyncStream()); 0 when nothing is left
+-inline int GapPiece(double leftMs, int frameMs)
++//! The next piece of a pause of leftMs, each at most frameMs, as a correction of the sync puts its
++//! pauses (CActiveAE::SyncStream()); 0 when less than half a frame of the output (outputFrameMs)
++//! is left, which the packer would write as nothing (each piece is written to the frame)
++inline double GapPiece(double leftMs, double frameMs, double outputFrameMs)
+ {
+-  const double whole = std::floor(leftMs + 0.5);
+-  if (whole < 1.0 || frameMs < 1)
+-    return 0;
+-  return static_cast<int>(std::min(whole, static_cast<double>(frameMs)));
++  if (leftMs < outputFrameMs / 2 || frameMs <= 0.0)
++    return 0.0;
++  return std::min(leftMs, frameMs);
+ }
+ 
+ //! While a pause keeps the sound, the sink feeds the device its silence (pause bursts) no fuller
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp
+index 5223a47..a3439ca 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPackIEC61937.cpp
+@@ -189,3 +189,65 @@ TEST(TestAEPackIEC61937, AnOddSizedAc3FrameIsReadNoFurtherThanItsEnd)
+   EXPECT_EQ(0x00u, dest[IEC61937_DATA_OFFSET + SIZE - 1]);
+   EXPECT_EQ(0x33u, dest[IEC61937_DATA_OFFSET + SIZE]);
+ }
++
++// Hades: the pauses
++namespace
++{
++// a pause as the packer makes it (2 channels of 16 bits)
++std::vector<uint8_t> Pause(double ms,
++                           unsigned int rate,
++                           unsigned int repPeriod,
++                           unsigned int encodedRate)
++{
++  std::vector<uint8_t> out(MAX_IEC61937_PACKET + 64, 0xAA);
++  const int size = CAEPackIEC61937::PackPause(out.data(), ms, 4, rate, repPeriod, encodedRate);
++  out.resize(size);
++  return out;
++}
++
++bool BurstAt(const std::vector<uint8_t>& data, size_t at)
++{
++  return at + 8 <= data.size() && data[at] == 0x72 && data[at + 1] == 0xF8 &&
++         data[at + 2] == 0x1F && data[at + 3] == 0x4E && (data[at + 4] & 0x1F) == 3;
++}
++} // namespace
++
++// A pause is as long as it is asked, to the frame of the output: a frame of DTS (512 samples at
++// 48 kHz, 10.667 ms) is paused for 512 frames
++TEST(TestAEPackIEC61937, PauseOfAFrameOfDts)
++{
++  const auto pause = Pause(512.0 * 1000 / 48000, 48000, 3, 48000);
++  EXPECT_EQ(512u * 4, pause.size());
++  // 170 bursts of 3 frames, and the 2 frames left over are zeros
++  for (size_t at = 0; at < 170 * 12; at += 12)
++    EXPECT_TRUE(BurstAt(pause, at)) << at;
++  for (size_t i = 170 * 12; i < pause.size(); ++i)
++    EXPECT_EQ(0, pause[i]) << i;
++}
++
++// What was already whole stays as it was: AC-3 at 48 kHz and E-AC-3 at 192 kHz, 32 ms
++TEST(TestAEPackIEC61937, WholePausesAsBefore)
++{
++  const auto ac3 = Pause(32, 48000, 3, 48000);
++  ASSERT_EQ(1536u * 4, ac3.size());
++  for (size_t at = 0; at < ac3.size(); at += 12)
++    EXPECT_TRUE(BurstAt(ac3, at)) << at;
++  // the gap, in the first burst: 1536 samples of the stream
++  EXPECT_EQ(1536, ac3[8] | ac3[9] << 8);
++  EXPECT_EQ(0, ac3[12 + 8] | ac3[12 + 9] << 8);
++
++  const auto eac3 = Pause(32, 192000, 4, 48000);
++  ASSERT_EQ(6144u * 4, eac3.size());
++  for (size_t at = 0; at < eac3.size(); at += 16)
++    EXPECT_TRUE(BurstAt(eac3, at)) << at;
++}
++
++// Less than a burst is zeros only; nothing is nothing
++TEST(TestAEPackIEC61937, ShortPauses)
++{
++  const auto two = Pause(2.0 * 1000 / 48000, 48000, 3, 48000);
++  ASSERT_EQ(8u, two.size());
++  for (uint8_t b : two)
++    EXPECT_EQ(0, b);
++  EXPECT_TRUE(Pause(0, 48000, 3, 48000).empty());
++}
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+index c31998b..0bccd12 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+@@ -158,6 +158,7 @@ TEST(TestPassthroughPause, WhatAPacketGivenBackIsKeptAs)
+   EXPECT_EQ(Kept::PAUSE, Classify(true, false, 0, 20)); // muted while the sync was measured
+   EXPECT_EQ(Kept::NOTHING, Classify(true, false, 0, 0)); // left out for the sync
+   EXPECT_EQ(Kept::PAUSE, Classify(false, true, 0, 13));
++  EXPECT_EQ(Kept::PAUSE, Classify(true, false, 0, 0.667)); // less than a millisecond
+   EXPECT_EQ(Kept::NOTHING, Classify(false, true, 0, 0));
+   EXPECT_EQ(Kept::UNKNOWN, Classify(false, false, 61440, 0));
+ }
+@@ -174,21 +175,23 @@ TEST(TestPassthroughPause, TheGapBeforeTheSoundComesBack)
+ 
+ TEST(TestPassthroughPause, TheGapGoesInPiecesOfAFrame)
+ {
+-  for (const double total : {0.0, 0.4, 0.6, 1.0, 7.3, 19.5, 20.0, 47.0, 212.49})
++  const double frame = 1000.0 / 48000; // a frame of the output
++  for (const double total : {0.0, 0.01, 0.4, 0.6, 1.0, 7.3, 10.6667, 19.5, 20.0, 47.0, 212.49})
+   {
+     double left = total;
+-    int sum = 0;
++    double sum = 0;
+     int pieces = 0;
+-    for (int piece = GapPiece(left, 20); piece > 0; piece = GapPiece(left, 20))
++    for (double piece = GapPiece(left, 20.0, frame); piece > 0; piece = GapPiece(left, 20.0, frame))
+     {
+-      EXPECT_LE(piece, 20);
++      EXPECT_LE(piece, 20.0);
+       sum += piece;
+       left -= piece;
+       ASSERT_LT(++pieces, 100);
+     }
+-    EXPECT_EQ(static_cast<int>(std::floor(total + 0.5)), sum) << total;
++    // all of it, to half a frame of the output
++    EXPECT_NEAR(total, sum, frame / 2) << total;
+   }
+-  EXPECT_EQ(0, GapPiece(50.0, 0));
++  EXPECT_EQ(0.0, GapPiece(50.0, 0.0, frame));
+ }
+ 
+ TEST(TestPassthroughPause, TheSilenceOfAPauseStaysUnderTheSoundThatWasThere)
+-- 
+2.53.0
+

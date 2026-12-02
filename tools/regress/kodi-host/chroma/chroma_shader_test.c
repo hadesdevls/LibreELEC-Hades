@@ -437,15 +437,12 @@ static void one(const char *tree, int filt310, enum layout l, enum filter f, con
     }
     /* what the GPU may round: a bilinear filter has fixed-point weights of 8 bits (1/256 of the difference of
      * two samples, at most 0.8 here) and, from a texture of 8 bits, may return its result in 8 bits (half a
-     * step); samples read GL_NEAREST, float rounding only; and the basic shader of GLES 2.0 is mediump, which
-     * a GPU may compute in 16-bit floats, as Mesa's llvmpipe does: the YUV value and its product with the
-     * matrix are rounded there, half a step of 2^-11 below 1 each (Kodi's own sampling as much) */
+     * step); samples read GL_NEAREST, float rounding only. Both shaders compute in highp where the GPU has it
+     * (GL_FRAGMENT_PRECISION_HIGH, which Mesa has): nothing is allowed for 16-bit floats */
     const int deep = l == NV12_RRG || l == YV12_HI;
     double tol = 2e-5;
     if (f == KODI || f == SITED)
         tol += 0.8 / 256 + (deep ? 0 : 0.5 / 255);
-    if (!filt310)
-        tol += 2.0 / 4096;
     double worst = 0, worstY = 0;
     for (int y = 0; y < oh; ++y)
         for (int x = 0; x < ow; ++x) {
@@ -458,10 +455,9 @@ static void one(const char *tree, int filt310, enum layout l, enum filter f, con
             worstY = dy > worstY ? dy : worstY;
         }
     check(worst <= tol, "%s: the chroma is %.6f from the model at most (%.6f allowed)", what, worst, tol);
-    check(worstY <= 2e-5 + (filt310 ? 0 : 2.0 / 4096), "%s: the flat luma changed by %.6f", what, worstY);
+    check(worstY <= 2e-5, "%s: the flat luma changed by %.6f", what, worstY);
     if (flat)
-        check(worst <= (filt310 ? 2e-5 : 2e-5 + 2.0 / 4096), "%s: a flat chroma does not come out flat (%.6f)", what,
-              worst);
+        check(worst <= 2e-5, "%s: a flat chroma does not come out flat (%.6f)", what, worst);
     free(out);
     tex[2] = keep2;
     glDeleteTextures(3, tex);

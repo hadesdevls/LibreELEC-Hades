@@ -1,0 +1,115 @@
+From 5c84b56b654cb5dad8fabf4e2f64e7dbafe75cee Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:55:05 +0000
+Subject: [PATCH] [GBM] The surface of the window that is made again is freed,
+ without its buffers given back
+
+CGBMDevice kept its CGBMSurface in a unique_ptr whose deleter only called gbm_surface_destroy(): the
+object itself, its queue of locked buffers and the buffers that stand for the window's (IOwnBuffers)
+were never freed. Every time the window's surface is made again (another mode, another output format)
+one more was lost.
+
+Freeing it as it is would be worse: the buffers of its queue give themselves back to their
+gbm_surface when they go (gbm_surface_release_buffer()), and by then EGL has destroyed them with the
+window's EGL surface, also those still locked (Mesa's dri2_drm_destroy_surface() and NVIDIA's egl-gbm
+FreeSurface() call gbm_bo_destroy() on every buffer of the surface), and the gbm_surface is gone too.
+
+CGBMSurface now destroys its gbm_surface itself, after it has dropped its queue: the window's buffers
+are abandoned (not given back: they went with the EGL surface, which CreateNewWindow() and
+CreateOutputSurface() destroy before they make a new gbm_surface), and the buffers that stand for
+the window's are given back to their own, while it may still be there.
+---
+ xbmc/windowing/gbm/GBMUtils.cpp | 24 ++++++++++++++++++++++++
+ xbmc/windowing/gbm/GBMUtils.h   | 27 +++++++++++++++++----------
+ 2 files changed, 41 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/GBMUtils.cpp b/xbmc/windowing/gbm/GBMUtils.cpp
+index 49caf5a..7b8f8c4 100644
+--- a/xbmc/windowing/gbm/GBMUtils.cpp
++++ b/xbmc/windowing/gbm/GBMUtils.cpp
+@@ -75,6 +75,30 @@ CGBMUtils::CGBMDevice::CGBMSurface::CGBMSurface(gbm_surface* surface) : m_surfac
+ {
+ }
+ 
++CGBMUtils::CGBMDevice::CGBMSurface::~CGBMSurface()
++{
++  // Hades: the buffers of the window went with its EGL surface, destroyed before this one (Mesa's
++  // dri2_drm_destroy_surface() and NVIDIA's egl-gbm destroy every buffer of their gbm_surface, also
++  // those still locked): given back to it they would be used after they were freed. Those that stand
++  // for the window's are given back to their own, here, while it may still be there.
++  const auto abandon = [](const std::unique_ptr<CGBMSurfaceBuffer>& buffer)
++  {
++    if (buffer)
++      buffer->Abandon();
++  };
++  std::ranges::for_each(m_buffers, abandon);
++  abandon(m_scanoutBuffer);
++  abandon(m_pendingBuffer);
++  abandon(m_retiredBuffer);
++  m_buffers.clear();
++  m_scanoutBuffer.reset();
++  m_pendingBuffer.reset();
++  m_retiredBuffer.reset();
++  m_own.reset();
++  if (m_surface)
++    gbm_surface_destroy(m_surface);
++}
++
+ std::unique_ptr<CGBMUtils::CGBMDevice::CGBMSurface::CGBMSurfaceBuffer> CGBMUtils::CGBMDevice::
+     CGBMSurface::MakeBuffer() const
+ {
+diff --git a/xbmc/windowing/gbm/GBMUtils.h b/xbmc/windowing/gbm/GBMUtils.h
+index 43e3753..30ff198 100644
+--- a/xbmc/windowing/gbm/GBMUtils.h
++++ b/xbmc/windowing/gbm/GBMUtils.h
+@@ -105,7 +105,14 @@ public:
+       CGBMSurface(const CGBMSurface&) = delete;
+       CGBMSurface& operator=(const CGBMSurface&) = delete;
+       explicit CGBMSurface(gbm_surface* surface);
+-      ~CGBMSurface() = default;
++      /*!
++       * \brief Hades: destroys the gbm_surface, after the EGL surface made of it (CreateSurface()
++       *        makes a new one only after the window's EGL surface is gone, and EGL destroys every
++       *        buffer of its gbm_surface with it, also those that Kodi holds locked). Those are
++       *        not given back to it then; buffers that stand for the window's (IOwnBuffers) are.
++       *        (Before, this object was never freed: the deleter only destroyed the gbm_surface.)
++       */
++      ~CGBMSurface();
+ 
+       /**
+        * @brief Get the underlying gbm_surface
+@@ -136,6 +143,13 @@ public:
+         gbm_bo* Get() const { return m_buffer; }
+         //! Hades: one of the buffers that stand for the window's
+         bool Own() const { return m_ownBuffer; }
++        //! Hades: a buffer of the window's gbm_surface that went with its EGL surface: not given
++        //! back to it (~CGBMSurface())
++        void Abandon()
++        {
++          if (!m_ownBuffer)
++            m_surface = nullptr;
++        }
+ 
+       private:
+         gbm_surface* m_surface{nullptr};
+@@ -210,15 +224,8 @@ public:
+   private:
+     gbm_device* m_device{nullptr};
+ 
+-    struct CGBMSurfaceDeleter
+-    {
+-      void operator()(CGBMSurface* p) const
+-      {
+-        if (p)
+-          gbm_surface_destroy(p->Get());
+-      }
+-    };
+-    std::unique_ptr<CGBMSurface, CGBMSurfaceDeleter> m_surface;
++    // (Hades: the surface destroys its gbm_surface itself, ~CGBMSurface())
++    std::unique_ptr<CGBMSurface> m_surface;
+   };
+ 
+   /**
+-- 
+2.53.0
+

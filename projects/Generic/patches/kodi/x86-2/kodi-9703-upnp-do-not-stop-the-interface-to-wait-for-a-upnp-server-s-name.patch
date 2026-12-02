@@ -1,0 +1,176 @@
+From 8e4c1d1f781172752f0bdcebd236bd371821929f Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:29:16 +0000
+Subject: [PATCH] [upnp] Do not stop the interface to wait for a UPnP server's
+ name
+
+The title of a upnp:// path is the name of its server
+(CUPnPDirectory::GetFriendlyName()). When the UPnP client is not running
+(UPnP off in the settings, as by default), it is started and given up to
+5 s to find the server, sleeping on the calling thread
+(FindDeviceWait()). On the thread of the interface that is up to 5 s
+without a frame: in QEMU, with UPnP off and a source on a UPnP server,
+Edit source and Browse left the interface without a frame for 5010 ms
+with the server absent and 1009 ms with it present.
+
+On the thread of the interface, GetFriendlyName() no longer waits: the
+client is started as before and the name is given if the server is
+already known (a title or a label shows it once the server has
+answered, the next time it is asked). The source dialog needs the name
+at once, to know whether the source was named after its path: there it
+is asked for on a thread of its own, with the same wait, while the
+interface waits with the busy dialog (CGUIDialogBusy::WaitDetached()),
+and Back gives what the thread of the interface knows then. Other
+threads wait as before.
+---
+ xbmc/dialogs/GUIDialogMediaSource.cpp | 49 ++++++++++++++++++++++++---
+ xbmc/filesystem/UPnPDirectory.cpp     | 16 ++++++++-
+ 2 files changed, 60 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogMediaSource.cpp b/xbmc/dialogs/GUIDialogMediaSource.cpp
+index c6aa07a..91bab0e 100644
+--- a/xbmc/dialogs/GUIDialogMediaSource.cpp
++++ b/xbmc/dialogs/GUIDialogMediaSource.cpp
+@@ -16,12 +16,14 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
++#include "dialogs/GUIDialogBusy.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/PVRDirectory.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIKeyboardFactory.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "input/actions/ActionIDs.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "music/windows/GUIWindowMusicBase.h"
+ #include "pvr/recordings/PVRRecordingsPath.h"
+ #include "resources/LocalizeStrings.h"
+@@ -32,8 +34,13 @@
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/Variant.h"
++#include "utils/log.h"
+ #include "video/windows/GUIWindowVideoBase.h"
+ 
++#include <atomic>
++#include <memory>
++#include <string>
++
+ #if defined(TARGET_ANDROID)
+ #include "utils/FileUtils.h"
+ 
+@@ -46,6 +53,40 @@
+ 
+ using namespace XFILE;
+ 
++namespace
++{
++/*!
++ * \brief CUtil::GetTitleFromPath() with the interface going on while a UPnP server is looked for
++ * (Hades)
++ *
++ * The title of a upnp:// path is the name of its server, and a UPnP client that was not running
++ * (UPnP off in the settings, as by default) is started and given up to 5 s to find it
++ * (CUPnPDirectory::GetFriendlyName()): on the thread of the interface, up to 5 s without a frame
++ * when the source dialog opened the browser or took a path. That thread no longer waits for it,
++ * and the dialog needs the name at once (to know whether the source was named after its path):
++ * for a upnp:// path, on the thread of the interface, the title is made on a thread of its own
++ * while the interface waits with the busy dialog (CGUIDialogBusy::WaitDetached()). Back gives what
++ * the thread of the interface knows then, as when the server has not been found yet.
++ */
++std::string GetTitleFromPathKeepingGuiAlive(const std::string& path)
++{
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread() || !CURL(path).IsProtocol("upnp"))
++    return CUtil::GetTitleFromPath(path);
++
++  // the work owns all it uses: the wait may be cancelled before it ends
++  const auto title = std::make_shared<std::string>();
++  if (!CGUIDialogBusy::WaitDetached([title, path](const std::atomic<bool>&)
++                                    { *title = CUtil::GetTitleFromPath(path); }, 100, true))
++  {
++    CLog::Log(LOGINFO,
++              "CGUIDialogMediaSource: the wait for the name of the server of {} was cancelled",
++              CURL::GetRedacted(path));
++    return CUtil::GetTitleFromPath(path);
++  }
++  return *title;
++}
++} // namespace
++
+ #define CONTROL_HEADING          2
+ #define CONTROL_PATH            10
+ #define CONTROL_PATH_BROWSE     11
+@@ -240,7 +281,7 @@ void CGUIDialogMediaSource::OnPathBrowse(int item)
+   bool allowNetworkShares(m_type != "programs");
+   std::vector<CMediaSource> extraShares;
+ 
+-  if (m_name != CUtil::GetTitleFromPath(path))
++  if (m_name != GetTitleFromPathKeepingGuiAlive(path))
+     m_bNameChanged = true;
+   path.clear();
+ 
+@@ -425,7 +466,7 @@ void CGUIDialogMediaSource::OnPathBrowse(int item)
+       CURL url(path);
+       m_name = url.GetWithoutUserDetails();
+       URIUtils::RemoveSlashAtEnd(m_name);
+-      m_name = CUtil::GetTitleFromPath(m_name);
++      m_name = GetTitleFromPathKeepingGuiAlive(m_name);
+     }
+     UpdateButtons();
+   }
+@@ -436,7 +477,7 @@ void CGUIDialogMediaSource::OnPath(int item)
+   if (item < 0 || item >= m_paths->Size()) return;
+ 
+   std::string path(m_paths->Get(item)->GetPath());
+-  if (m_name != CUtil::GetTitleFromPath(path))
++  if (m_name != GetTitleFromPathKeepingGuiAlive(path))
+     m_bNameChanged = true;
+ 
+   CGUIKeyboardFactory::ShowAndGetInput(
+@@ -449,7 +490,7 @@ void CGUIDialogMediaSource::OnPath(int item)
+     CURL url(m_paths->Get(item)->GetPath());
+     m_name = url.GetWithoutUserDetails();
+     URIUtils::RemoveSlashAtEnd(m_name);
+-    m_name = CUtil::GetTitleFromPath(m_name);
++    m_name = GetTitleFromPathKeepingGuiAlive(m_name);
+   }
+   UpdateButtons();
+ }
+diff --git a/xbmc/filesystem/UPnPDirectory.cpp b/xbmc/filesystem/UPnPDirectory.cpp
+index adc44fc..eba08e0 100644
+--- a/xbmc/filesystem/UPnPDirectory.cpp
++++ b/xbmc/filesystem/UPnPDirectory.cpp
+@@ -16,6 +16,7 @@
+ #include "FileItemList.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "network/upnp/UPnP.h"
+ #include "network/upnp/UPnPInternal.h"
+ #include "settings/Settings.h"
+@@ -124,7 +125,20 @@ std::string CUPnPDirectory::GetFriendlyName(const CURL& url)
+ 
+     // look for device
+     PLT_DeviceDataReference device;
+-    if(!FindDeviceWait(CUPnP::GetInstance(), uuid, device))
++    if (CServiceBroker::GetAppMessenger()->IsProcessThread())
++    {
++      // Hades: on the thread of the interface, without FindDeviceWait()'s wait of up to 5 s for a
++      // client that it has just started to find the device: a name is asked for there to be shown
++      // (a title, a label), and that wait was the interface without a frame. A client that was not
++      // running (UPnP off in the settings, as by default, or turned off) is started as before, and
++      // the name is known once the device has answered, the next time it is asked. A dialog that
++      // needs the name at once asks for it on a thread of its own (CGUIDialogMediaSource).
++      CUPnP* upnp = CUPnP::GetInstance();
++      upnp->StartClient();
++      if (NPT_FAILED(upnp->m_MediaBrowser->FindServer(uuid, device)) || device.IsNull())
++        return {};
++    }
++    else if (!FindDeviceWait(CUPnP::GetInstance(), uuid, device))
+       return {};
+ 
+     return device->GetFriendlyName().GetChars();
+-- 
+2.53.0
+

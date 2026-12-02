@@ -1,0 +1,247 @@
+From da69478a43991660191527d4a920e02f68a8909e Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 00:27:46 +0000
+Subject: [PATCH] [VideoPlayer] Blu-ray: an image of HDMV is made only where
+ its plane shows it
+
+The width and the height of an image of a disc's graphics (HDMV subtitles
+and menus, from libbluray) come from the disc, 16 bits each way, and the
+callback made the whole image from their product. Make only the part of
+the image that its plane shows, with the plane taken at most as large as
+the largest video of a Blu-ray (3840x2160), and read the runs only as far
+as the last row shown (BlurayGraphicsImage.h). An image of HDMV that comes
+without its palette is not drawn: its bytes are indexes into a palette,
+and an image without one is taken as ARGB.
+
+Every image that lies inside its plane, as a disc's graphics do, is made
+byte for byte as before.
+---
+ .../DVDInputStreams/BlurayGraphicsImage.h     | 105 ++++++++++++++++++
+ .../DVDInputStreams/CMakeLists.txt            |   3 +-
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  54 ++++++---
+ .../DVDInputStreams/DVDInputStreamBluray.h    |   3 +
+ 4 files changed, 146 insertions(+), 19 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDInputStreams/BlurayGraphicsImage.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayGraphicsImage.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayGraphicsImage.h
+new file mode 100644
+index 0000000..005ccd7
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayGraphicsImage.h
+@@ -0,0 +1,105 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace KODI::BLURAYGRAPHICS
++{
++/*!
++ * \brief (Hades) The largest plane of a disc's graphics that is drawn
++ *
++ * The graphics of HDMV (subtitles and menus) are made for the video they go over: their plane is
++ * the size of that video (the video descriptor of the graphics, which libbluray opens the plane
++ * with), and no Blu-ray has a video larger than 3840x2160. The sizes come from the disc, 16 bits
++ * each way: a plane or an image up to 65535x65535 would be pixels of gigabytes to allocate.
++ */
++constexpr unsigned MAX_PLANE_WIDTH = 3840;
++constexpr unsigned MAX_PLANE_HEIGHT = 2160;
++
++//! The part of an image that its plane shows: its first width x height pixels (from its top left)
++struct PartShown
++{
++  unsigned width = 0;
++  unsigned height = 0;
++
++  bool Empty() const { return width == 0 || height == 0; }
++  bool operator==(const PartShown&) const = default;
++};
++
++/*!
++ * \brief The part of an image at x, y of width x height that its plane of planeWidth x planeHeight
++ * shows. What is outside the plane is never drawn; a plane larger than the largest one drawn
++ * shows its top left 3840x2160, and a plane that was never opened (0 x 0) is taken as that.
++ */
++inline PartShown ShownOf(unsigned x,
++                         unsigned y,
++                         unsigned width,
++                         unsigned height,
++                         unsigned planeWidth,
++                         unsigned planeHeight)
++{
++  const bool opened = planeWidth > 0 && planeHeight > 0;
++  const unsigned pw = opened ? std::min(planeWidth, MAX_PLANE_WIDTH) : MAX_PLANE_WIDTH;
++  const unsigned ph = opened ? std::min(planeHeight, MAX_PLANE_HEIGHT) : MAX_PLANE_HEIGHT;
++  PartShown part;
++  part.width = x < pw ? std::min(width, pw - x) : 0;
++  part.height = y < ph ? std::min(height, ph - y) : 0;
++  if (part.Empty())
++    part = PartShown();
++  return part;
++}
++
++/*!
++ * \brief The pixels of the part shown of an image given as runs of one colour index, row after
++ * row (part.width bytes a row)
++ *
++ * The runs are libbluray's (BD_PG_RLE_ELEM: len, color): width x height pixels in all, read in
++ * order; a run of length 0 ends a line and is skipped. libbluray gives exactly width x height
++ * pixels (its decoder refuses an object with more or fewer, and the client of the isolated BD-J
++ * host makes them so), so reading stops once the last row shown is filled and never goes on past
++ * the pixels of the image. The size allocated is the part shown, never the size the disc gives.
++ */
++template<typename Run>
++void PixelsShown(const Run* runs,
++                 unsigned width,
++                 unsigned height,
++                 const PartShown& part,
++                 std::vector<uint8_t>& pixels)
++{
++  pixels.clear();
++  if (part.Empty() || part.width > width || part.height > height)
++    return;
++  pixels.resize(static_cast<size_t>(part.width) * part.height);
++  // only the rows shown are read
++  const uint64_t end = static_cast<uint64_t>(width) * part.height;
++  uint64_t pos = 0;
++  for (const Run* run = runs; pos < end; ++run)
++  {
++    const uint64_t runEnd = std::min<uint64_t>(pos + run->len, end);
++    while (pos < runEnd)
++    {
++      const uint64_t row = pos / width;
++      const uint64_t column = pos % width;
++      const uint64_t lineEnd = std::min<uint64_t>(runEnd, (row + 1) * width);
++      if (column < part.width)
++      {
++        const uint64_t count = std::min<uint64_t>(lineEnd - pos, part.width - column);
++        std::memset(pixels.data() + row * part.width + column, run->color,
++                    static_cast<size_t>(count));
++      }
++      pos = lineEnd;
++    }
++  }
++}
++} // namespace KODI::BLURAYGRAPHICS
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+index f593bb9..0657b80 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+@@ -35,7 +35,8 @@ set(HEADERS BluraySecondaryStreams.h
+ if(TARGET ${APP_NAME_LC}::Bluray)
+   list(APPEND SOURCES DVDInputStreamBluray.cpp
+                       DVDInputStreamBlurayFile.cpp)
+-  list(APPEND HEADERS BlurayGraphicsRange.h
++  list(APPEND HEADERS BlurayGraphicsImage.h
++                      BlurayGraphicsRange.h
+                       BlurayJoin.h
+                       BlurayMenuState.h
+                       BlurayPreroll.h
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index f8f578b..cf6113d 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "DVDInputStreamBluray.h"
+ 
++#include "BlurayGraphicsImage.h"
+ #include "BlurayGraphicsRange.h"
+ #include "BlurayJoin.h"
+ #include "BlurayMenuState.h"
+@@ -1771,7 +1772,16 @@ void CDVDInputStreamBluray::OverlayCallback(const BD_OVERLAY * const ov)
+     OverlayClear(plane, ov->x, ov->y, ov->w, ov->h);
+ 
+   /* uncompress and draw bitmap */
+-  if (ov->img && ov->cmd == BD_OVERLAY_DRAW)
++  if (ov->img && ov->cmd == BD_OVERLAY_DRAW && !ov->palette)
++  {
++    // Hades: the pixels of HDMV are indexes into a palette; one without it has no colours, and
++    // taken as an image without a palette its bytes would be read as ARGB, four for each pixel
++    if (!m_hdmvImageRefused.exchange(true))
++      CLog::Log(LOGWARNING,
++                "CDVDInputStreamBluray - an image of the disc's graphics came without its palette: "
++                "not drawn (said once)");
++  }
++  else if (ov->img && ov->cmd == BD_OVERLAY_DRAW)
+   {
+     SOverlay overlay = std::make_shared<CDVDOverlayImage>();
+     // Hades: the graphics of the disc's menu, as the group that carries them says; the renderer
+@@ -1795,24 +1805,32 @@ void CDVDInputStreamBluray::OverlayCallback(const BD_OVERLAY * const ov)
+       overlay->palette = KODI::BLURAYGRAPHICS::PaletteFromSource(*source, range, matrix);
+       overlay->paletteSource = std::move(source);
+     }
+-    else
+-      overlay->palette.clear();
+-
+-    const BD_PG_RLE_ELEM *rlep = ov->img;
+-    size_t bytes = ov->w * ov->h;
+-    overlay->pixels.resize(bytes);
+ 
+-    for (size_t i = 0; i < bytes; i += rlep->len, rlep++)
+-      memset(overlay->pixels.data() + i, rlep->color, rlep->len);
+-
+-    overlay->linesize = ov->w;
+-    overlay->x = ov->x;
+-    overlay->y = ov->y;
+-    overlay->height = ov->h;
+-    overlay->width = ov->w;
+-    overlay->source_height = plane.h;
+-    overlay->source_width = plane.w;
+-    plane.o.push_back(overlay);
++    // Hades: the sizes are the disc's, 16 bits each way: only the part that the plane shows is
++    // made (BlurayGraphicsImage.h), never pixels of the size the disc gives. A disc's graphics lie
++    // inside their plane, so what a disc shows is made as before.
++    const KODI::BLURAYGRAPHICS::PartShown part =
++        KODI::BLURAYGRAPHICS::ShownOf(ov->x, ov->y, ov->w, ov->h, plane.w, plane.h);
++    if (part.width != ov->w || part.height != ov->h)
++    {
++      if (!m_hdmvImageCut.exchange(true))
++        CLog::Log(LOGWARNING,
++                  "CDVDInputStreamBluray - an image of the disc's graphics of {}x{} at {},{} goes "
++                  "past its plane of {}x{}: only its {}x{} inside it is drawn (said once)",
++                  ov->w, ov->h, ov->x, ov->y, plane.w, plane.h, part.width, part.height);
++    }
++    if (!part.Empty())
++    {
++      KODI::BLURAYGRAPHICS::PixelsShown(ov->img, ov->w, ov->h, part, overlay->pixels);
++      overlay->linesize = static_cast<int>(part.width);
++      overlay->x = ov->x;
++      overlay->y = ov->y;
++      overlay->height = static_cast<int>(part.height);
++      overlay->width = static_cast<int>(part.width);
++      overlay->source_height = plane.h;
++      overlay->source_width = plane.w;
++      plane.o.push_back(overlay);
++    }
+   }
+ 
+   // (Hades: no time of these is on the clock of a clip, so a seamless join that keeps the streams
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index b6dd212..61b2823 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -477,6 +477,9 @@ protected:
+ 
+   // PG (0), IG (1, also BD-J's graphics) and, Hades, the HAVi background (2, BD_OVERLAY_BG)
+   SPlane m_planes[3];
++  // Hades: an image of HDMV refused for having no palette, and one cut to its plane (each said once)
++  std::atomic<bool> m_hdmvImageRefused{false};
++  std::atomic<bool> m_hdmvImageCut{false};
+   // Hades: the planes are changed by the HDMV overlay callback (player thread), the BD-J one
+   // (JVM graphics thread) and SetBackgroundVisible() (player thread)
+   CCriticalSection m_overlayLock;
+-- 
+2.53.0
+

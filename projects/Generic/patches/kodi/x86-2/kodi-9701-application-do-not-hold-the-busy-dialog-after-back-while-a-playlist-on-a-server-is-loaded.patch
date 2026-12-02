@@ -1,0 +1,63 @@
+From 98315caebb6381196225c5d2d05464e3a096e29a Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:29:16 +0000
+Subject: [PATCH] [application] Do not hold the busy dialog after Back while a
+ playlist on a server is loaded
+
+CApplication::PlayMedia() makes and loads a playlist file or asks an
+internet stream for its type on a thread while the thread of the
+interface waits with the busy dialog (CCreateAndLoadPlayList,
+CGUIDialogBusy::Wait()). After Back, Wait() waits for that thread as
+well, with the busy dialog up and Back doing nothing, until the server
+answers: 35 s in QEMU after Back, for PlayMedia() of a playlist on an SMB
+server that had stopped.
+
+For a path on a server (CApplicationPlay::AsksAServer()), on the thread
+of the interface, it uses CPlayListFactory::CreateAndLoad(): the same
+Create() and Load(), with a copy of the item, as
+CGUIDialogBusy::WaitDetached() does, so a cancel returns at once and
+nothing is played, as before. As with CCreateAndLoadPlayList, a playlist
+is kept only if it was loaded, and the item gets the MIME type that
+Create() found. Any other path, or any other thread, is loaded with
+Wait() as before.
+---
+ xbmc/application/Application.cpp | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 8c10e4f..f81e83d 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -2492,8 +2492,27 @@ bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIS
+ 
+     //is or could be a playlist
+     std::unique_ptr<PLAYLIST::CPlayList> playlist;
+-    CCreateAndLoadPlayList getPlaylist(item, playlist);
+-    bool cancelled = !CGUIDialogBusy::Wait(&getPlaylist, 100, true);
++    bool cancelled = false;
++    if (CServiceBroker::GetAppMessenger()->IsProcessThread() &&
++        CApplicationPlay::AsksAServer(item.GetPath()))
++    {
++      // Hades: for a server, a cancel (Back) returns at once, instead of waiting with the busy
++      // dialog up and Back doing nothing until the server answers or its client gives up:
++      // CreateAndLoad() makes and loads the playlist on a thread of its own, with a copy of the
++      // item, as CGUIDialogBusy::WaitDetached() does (the same Create() and Load())
++      using LoadResult = PLAYLIST::CPlayListFactory::LoadResult;
++      const LoadResult loaded =
++          PLAYLIST::CPlayListFactory::CreateAndLoad(item, item.GetPath(), playlist);
++      cancelled = loaded == LoadResult::CANCELLED;
++      // as CCreateAndLoadPlayList: a playlist only if it was loaded
++      if (loaded != LoadResult::LOADED)
++        playlist.reset();
++    }
++    else
++    {
++      CCreateAndLoadPlayList getPlaylist(item, playlist);
++      cancelled = !CGUIDialogBusy::Wait(&getPlaylist, 100, true);
++    }
+ 
+     if (dlgCache)
+     {
+-- 
+2.53.0
+

@@ -1,0 +1,77 @@
+From fdabe759d37717c78217a034725737af89ed2962 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:44:02 +0000
+Subject: [PATCH] [guilib] 3D: the interface over a 3D video follows the
+ strength of its 3D effect
+
+Over a 3D video the interface (the OSD, its buttons and times) is put
+in front of what the picture shows: a shift of each eye measured from
+the picture (CStereoDepthMeter), up to 2 % of the width. It was added
+whatever "Stereoscopic 3D effect strength" said, also at 0, which the
+setting's help says "disables the stereoscopic 3D effect of the GUI":
+the interface stood far out of the screen for those who had turned its
+depth down, and showed the crosstalk that high-contrast text has there.
+
+The shift now follows the setting (GuiDepthOverVideo()): none at 0,
+the whole of it at the default, 5, and above, as before, and that share
+in between. Nothing changes at the default.
+---
+ xbmc/guilib/StereoOutputChoice.h  | 17 +++++++++++++++++
+ xbmc/windowing/GraphicContext.cpp | 12 +++++++++---
+ 2 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/guilib/StereoOutputChoice.h b/xbmc/guilib/StereoOutputChoice.h
+index e6f6dab..dd677d6 100644
+--- a/xbmc/guilib/StereoOutputChoice.h
++++ b/xbmc/guilib/StereoOutputChoice.h
+@@ -45,6 +45,23 @@ constexpr bool DrawnForFramePacking(RenderStereoMode applied, RenderStereoMode w
+          wanted == RenderStereoMode::SPLIT_VERTICAL;
+ }
+ 
++/*!
++ * \brief (Hades) The shift of each eye's interface over a 3D video, in front of what the picture
++ * shows (CGraphicContext::SetGuiDepthOverVideo()), as "Stereoscopic 3D effect strength"
++ * (lookandfeel.stereostrength) has it: 0 none, as the setting says its zero does ("disables the
++ * stereoscopic 3D effect of the GUI"); its default, 5, and above, the whole of it (which never comes
++ * nearer than a comfortable reading, CPlanner); in between, that share. The setting was not asked:
++ * the interface came forward over a 3D video at any value, also at 0.
++ * \param pixels the shift measured for the interface
++ * \param strength the setting's value, 0 to 10
++ */
++constexpr float GuiDepthOverVideo(float pixels, int strength)
++{
++  constexpr int WHOLE = 5;
++  const int share = strength < 0 ? 0 : (strength > WHOLE ? WHOLE : strength);
++  return pixels * static_cast<float>(share) / static_cast<float>(WHOLE);
++}
++
+ /*!
+  * \brief (Hades) The layout drawn for a mode asked for: side by side with each eye whole
+  * (SPLIT_VERTICAL_FULL, which says how it goes out) is drawn side by side; every other is drawn as
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index 0b3f4bb..2fcea06 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -1027,10 +1027,16 @@ void CGraphicContext::UpdateCameraPosition(const CPoint &camera, const float &fa
+     RESOLUTION_INFO res = GetResInfo();
+     RESOLUTION_INFO desktop = GetResInfo(RES_DESKTOP);
+     float scaleRes = (static_cast<float>(res.iWidth) / static_cast<float>(desktop.iWidth));
+-    float scaleX = static_cast<float>(CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_LOOKANDFEEL_STEREOSTRENGTH)) * scaleRes;
++    const int strength = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++        CSettings::SETTING_LOOKANDFEEL_STEREOSTRENGTH);
++    float scaleX = static_cast<float>(strength) * scaleRes;
+     // Hades: over a 3D video, the depth that puts the interface in front of what the picture
+-    // shows (SetGuiDepthOverVideo()), the skin's depth of each control on top of it
+-    const float overVideo = m_guiDepthApplied ? m_guiDepthOverVideo : 0.0f;
++    // shows (SetGuiDepthOverVideo()), the skin's depth of each control on top of it; as the
++    // strength of the 3D effect of the interface asks (STEREO_OUTPUT::GuiDepthOverVideo())
++    const float overVideo =
++        m_guiDepthApplied
++            ? KODI::GUILIB::STEREO_OUTPUT::GuiDepthOverVideo(m_guiDepthOverVideo, strength)
++            : 0.0f;
+     stereoFactor =
+         (factor * scaleX + overVideo) * (m_stereoView == RenderStereoView::LEFT ? 1.0f : -1.0f);
+   }
+-- 
+2.53.0
+

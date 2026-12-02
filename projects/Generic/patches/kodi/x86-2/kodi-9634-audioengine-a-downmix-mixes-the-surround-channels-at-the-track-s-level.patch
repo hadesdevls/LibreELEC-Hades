@@ -1,0 +1,620 @@
+From 95de42a192890476b17353709a116e0fe7015e5b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:20:52 +0000
+Subject: [PATCH] AudioEngine: a downmix mixes the surround channels at the
+ track's level
+
+Every downmix of 5.1 or 7.1 to fewer speakers mixed the surround channels
+at -3 dB, swresample's own level, whatever the track asked for: only the
+centre level of FFmpeg's downmix info reached the resampler
+(DVDAudioCodecFFmpeg, ActiveAEResampleFFMPEG). AC-3 asks for -3 dB, -6 dB
+or none (surmixlev), E-AC-3 for -1.5 to -6 dB or none, so on stereo a
+track mixed to keep its surround quiet, or out of the downmix, played it
+louder than its mixer chose.
+
+The surround level now travels with the centre one: DVDAudioFrame,
+IAEStream::ExtData, the engine's buffers and CActiveAEBufferPoolResample,
+which makes its resampler again when either changes, and IAEResample::Init()
+gives it to swresample as surround_mix_level. A track that asks for none
+keeps -3 dB, so it sounds the same, and sound that is not downmixed (5.1 on
+5.1, passthrough) does not change. The Lt/Rt levels are not taken: the
+engine's downmix is Lo/Ro.
+
+Music had the same fault and one more: PAPlayer gave the engine no levels
+at all, so music played neither the track's centre level nor the centre
+level setting, and CPcmFrameConverter mixed at a fixed -3 dB.
+VideoPlayerCodec now works the levels out (DOWNMIX::MusicLevels(): the
+track's, and the setting of the centre), gives them to its converter and,
+through ICodec::GetDownmixLevels(), to PAPlayer, which hands them to the
+engine. Where they are the engine's own (no levels in the track and the
+setting at 0.0 dB) nothing is given, as before.
+
+kodi.log says the surround level when it is the track's and not -3 dB, and
+the levels of a music track that has them.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  8 +--
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       | 12 ++--
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |  2 +
+ .../ActiveAE/ActiveAEResampleFFMPEG.cpp       |  3 +
+ .../Engines/ActiveAE/ActiveAEResampleFFMPEG.h |  1 +
+ .../Engines/ActiveAE/ActiveAESink.cpp         |  4 +-
+ .../Engines/ActiveAE/ActiveAEStream.cpp       |  5 +-
+ .../test/TestActiveAEResampleFFMPEG.cpp       |  5 +-
+ .../cores/AudioEngine/Interfaces/AEResample.h |  1 +
+ xbmc/cores/AudioEngine/Interfaces/AEStream.h  |  3 +
+ xbmc/cores/AudioEngine/Utils/DownmixLevels.h  | 55 +++++++++++++++++++
+ xbmc/cores/VideoPlayer/AudioSinkAE.cpp        |  1 +
+ .../DVDCodecs/Audio/DVDAudioCodec.h           |  2 +
+ .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp   |  2 +
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   | 12 ++++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h     |  1 +
+ xbmc/cores/paplayer/ICodec.h                  | 12 ++++
+ xbmc/cores/paplayer/PAPlayer.cpp              |  6 +-
+ xbmc/cores/paplayer/PcmFrameConverter.cpp     | 15 ++++-
+ xbmc/cores/paplayer/PcmFrameConverter.h       |  8 +++
+ xbmc/cores/paplayer/VideoPlayerCodec.cpp      | 37 +++++++++++++
+ xbmc/cores/paplayer/VideoPlayerCodec.h        |  8 +++
+ 22 files changed, 186 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 9de5f2a..1604ecd 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2419,6 +2419,7 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+     copy->timestamp = ofStream(buffer) ? buffer->timestamp : std::nullopt;
+     copy->pkt_start_offset = buffer->pkt_start_offset;
+     copy->centerMixLevel = buffer->centerMixLevel;
++    copy->surroundMixLevel = buffer->surroundMixLevel;
+     hold.packets.push_back(copy);
+     if (buffer->pkt->nb_samples > 0)
+     {
+@@ -6736,10 +6737,9 @@ bool CActiveAE::ResampleSound(CActiveAESound *sound)
+ 
+   // Hades: a sound whose resampler does not open is converted to no samples: it stays silent,
+   // once, instead of being mixed with a count of -1 (and converted again at each mix)
+-  const bool opened =
+-      resampler->Init(dst_config, orig_config, false, true, M_SQRT1_2,
+-                      outChannels.Count() > 0 ? &outChannels : nullptr, m_settings.resampleQuality,
+-                      false, 0.0f);
++  const bool opened = resampler->Init(dst_config, orig_config, false, true, M_SQRT1_2, M_SQRT1_2,
++                                      outChannels.Count() > 0 ? &outChannels : nullptr,
++                                      m_settings.resampleQuality, false, 0.0f);
+   if (!opened)
+     CLog::Log(LOGERROR, "CActiveAE::{} - the resampler of a GUI sound did not open: it stays silent",
+               __FUNCTION__);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 3602ecd..13b0330 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -91,6 +91,7 @@ CSampleBuffer* CActiveAEBufferPool::GetFreeBuffer()
+     m_freeSamples.pop_front();
+     buf->refCount = 1;
+     buf->centerMixLevel = M_SQRT1_2;
++    buf->surroundMixLevel = M_SQRT1_2;
+   }
+   return buf;
+ }
+@@ -205,10 +206,10 @@ void CActiveAEBufferPoolResample::ChangeResampler()
+   // Hades: a resampler that did not open is never used: the input would go on in another format
+   // than the pool's (the samples of a stream into the sink as they are), or into libswresample
+   // without a context. The engine opens its output again (CActiveAE::ResamplerFailed()).
+-  m_resamplerFailed = !m_resampler->Init(dstConfig, srcConfig, m_stereoUpmix, m_normalize,
+-                                         m_centerMixLevel,
+-                                         m_remap ? &m_format.m_channelLayout : nullptr,
+-                                         m_resampleQuality, m_forceResampler, m_mixSubLevel);
++  m_resamplerFailed =
++      !m_resampler->Init(dstConfig, srcConfig, m_stereoUpmix, m_normalize, m_centerMixLevel,
++                         m_surroundMixLevel, m_remap ? &m_format.m_channelLayout : nullptr,
++                         m_resampleQuality, m_forceResampler, m_mixSubLevel);
+   if (m_resamplerFailed)
+     CLog::Log(LOGERROR,
+               "CActiveAEBufferPoolResample - the resampler from {} to {} did not open: nothing "
+@@ -272,9 +273,10 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestam
+       if (hasInput && !skipInput && !m_changeResampler)
+       {
+         in = m_inputSamples.front();
+-        if (in->centerMixLevel != m_centerMixLevel)
++        if (in->centerMixLevel != m_centerMixLevel || in->surroundMixLevel != m_surroundMixLevel)
+         {
+           m_centerMixLevel = in->centerMixLevel;
++          m_surroundMixLevel = in->surroundMixLevel;
+           m_changeResampler = true;
+           in = nullptr;
+         }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 4b2386a..2387268 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -61,6 +61,7 @@ public:
+   int pkt_start_offset = 0;
+   int refCount = 0;
+   double centerMixLevel;
++  double surroundMixLevel; //!< Hades: of the surround channels in a downmix
+ };
+ 
+ class CActiveAEBufferPool
+@@ -118,6 +119,7 @@ protected:
+   std::unique_ptr<IAEResample> m_resampler;
+   double m_resampleRatio = 1.0;
+   double m_centerMixLevel = M_SQRT1_2;
++  double m_surroundMixLevel = M_SQRT1_2; //!< Hades
+   bool m_fillPackets = false;
+   bool m_normalize = true;
+   float m_mixSubLevel = 0.0f;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.cpp
+index 2885a1d..b5cf0fd 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.cpp
+@@ -34,6 +34,7 @@ bool CActiveAEResampleFFMPEG::Init(SampleConfig dstConfig,
+                                    bool upmix,
+                                    bool normalize,
+                                    double centerMix,
++                                   double surroundMix,
+                                    CAEChannelInfo* remapLayout,
+                                    AEQuality quality,
+                                    bool force_resample,
+@@ -187,6 +188,8 @@ bool CActiveAEResampleFFMPEG::Init(SampleConfig dstConfig,
+   }
+ 
+   av_opt_set_double(m_pContext, "center_mix_level", centerMix, 0);
++  // Hades: and the level of the surround channels (DownmixLevels.h); -3 dB, swresample's own, by default
++  av_opt_set_double(m_pContext, "surround_mix_level", surroundMix, 0);
+ 
+   if(swr_init(m_pContext) < 0)
+   {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.h
+index d1229f6..0ddbd0d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.h
+@@ -32,6 +32,7 @@ public:
+             bool upmix,
+             bool normalize,
+             double centerMix,
++            double surroundMix,
+             CAEChannelInfo* remapLayout,
+             AEQuality quality,
+             bool force_resample,
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index d151c0c..1fb7703 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -2198,8 +2198,8 @@ void CActiveAESink::GenerateNoise()
+ 
+   // Hades: where the resampler does not open, the packet is silence, as without noise: what
+   // av_samples_alloc() left in it was sent otherwise
+-  if (resampler->Init(dstConfig, srcConfig, false, false, M_SQRT1_2, nullptr, AE_QUALITY_UNKNOWN,
+-                      false, 0.0))
++  if (resampler->Init(dstConfig, srcConfig, false, false, M_SQRT1_2, M_SQRT1_2, nullptr,
++                      AE_QUALITY_UNKNOWN, false, 0.0))
+     resampler->Resample(m_sampleOfSilence.pkt->data, m_sampleOfSilence.pkt->max_nb_samples,
+                         (uint8_t**)&noise, m_sampleOfSilence.pkt->max_nb_samples, 1.0);
+   else
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index 2d40e48..cf66f90 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -168,7 +168,7 @@ void CActiveAEStream::InitRemapper()
+     // Hades: one that does not open is not used: RemapBuffer() would put its empty packet in
+     // place of each one of the stream (silence, or what the packet held before). The samples go
+     // on in the order that the decoder gave them.
+-    if (!m_remapper->Init(dstConfig, srcConfig, false, false, M_SQRT1_2, &remapLayout,
++    if (!m_remapper->Init(dstConfig, srcConfig, false, false, M_SQRT1_2, M_SQRT1_2, &remapLayout,
+                           AE_QUALITY_LOW, // not used for remapping
+                           false, 0.0f))
+     {
+@@ -343,7 +343,10 @@ unsigned int CActiveAEStream::AddData(const uint8_t* const *data, unsigned int o
+       copied += minFrames;
+ 
+       if (extData && extData->hasDownmix)
++      {
+         m_currentBuffer->centerMixLevel = extData->centerMixLevel;
++        m_currentBuffer->surroundMixLevel = extData->surroundMixLevel;
++      }
+ 
+       bool rawPktComplete = false;
+       {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEResampleFFMPEG.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEResampleFFMPEG.cpp
+index 39431af..e807208 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEResampleFFMPEG.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEResampleFFMPEG.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEResampleFFMPEG.h"
+ 
++#include <cmath>
+ #include <cstdint>
+ #include <vector>
+ 
+@@ -36,8 +37,8 @@ SampleConfig StereoFloat(int sampleRate)
+ int Resample(const std::vector<int>& chunks, double ratio)
+ {
+   CActiveAEResampleFFMPEG resampler;
+-  if (!resampler.Init(StereoFloat(48000), StereoFloat(384000), false, false, 1.0, nullptr,
+-                      AE_QUALITY_MID, true, 1.0f))
++  if (!resampler.Init(StereoFloat(48000), StereoFloat(384000), false, false, 1.0, M_SQRT1_2,
++                      nullptr, AE_QUALITY_MID, true, 1.0f))
+     return -1;
+ 
+   std::vector<float> src(2 * 6400, 0.0f);
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AEResample.h b/xbmc/cores/AudioEngine/Interfaces/AEResample.h
+index 620ce56..f68d1e2 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AEResample.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AEResample.h
+@@ -25,6 +25,7 @@ public:
+                     bool upmix,
+                     bool normalize,
+                     double centerMix,
++                    double surroundMix,
+                     CAEChannelInfo* remapLayout,
+                     AEQuality quality,
+                     bool force_resample,
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AEStream.h b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+index 5b582cf..92d8580 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AEStream.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+@@ -10,6 +10,7 @@
+ 
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ 
++#include <cmath>
+ #include <optional>
+ #include <stdint.h>
+ 
+@@ -65,6 +66,8 @@ public:
+     std::optional<double> pts;
+     bool hasDownmix = false;
+     double centerMixLevel = 1;
++    //! Hades: the level of the surround channels in a downmix (with hasDownmix)
++    double surroundMixLevel = M_SQRT1_2;
+   };
+ 
+ public:
+diff --git a/xbmc/cores/AudioEngine/Utils/DownmixLevels.h b/xbmc/cores/AudioEngine/Utils/DownmixLevels.h
+index 0f91191..3e26195 100644
+--- a/xbmc/cores/AudioEngine/Utils/DownmixLevels.h
++++ b/xbmc/cores/AudioEngine/Utils/DownmixLevels.h
+@@ -19,6 +19,14 @@
+ // downmixes (swresample's center_mix_level): sound that is passed through, or that plays on as many
+ // speakers as it has, does not change. With the track's level taken and 0.0 dB, the level is Kodi's own
+ // expression, bit for bit.
++//
++// Hades: the surround channels are mixed at the level that the track asks for as well (AC-3's surmixlev,
++// E-AC-3's Lo/Ro one: FFmpeg's AVDownmixInfo::surround_mix_level, -3, -4.5 or -6 dB, or left out), or at
++// -3 dB, swresample's own, for a track that asks for none. Before, every downmix took -3 dB, whatever the
++// track asked for. The settings above are of the centre (the dialogue) and leave it as the track has it. The
++// track's Lt/Rt levels are those of a downmix encoded for a matrix decoder (Dolby Surround, Pro Logic),
++// which the engine never makes (swresample's matrix encoding is none: its downmix is Lo/Ro), so they are not
++// taken. The same levels go for a track played as music (MusicLevels()).
+ 
+ #include <cmath>
+ #include <cstdio>
+@@ -40,6 +48,39 @@ inline double CentreMixLevel(std::optional<double> trackLevel,
+   return pow(10, (curDB + videoDb + settingDb) / 20);
+ }
+ 
++//! The surround level of a downmix, as a gain: the track's, or -3 dB for a track that asks for none
++inline double SurroundMixLevel(std::optional<double> trackLevel)
++{
++  return trackLevel ? *trackLevel : M_SQRT1_2;
++}
++
++//! Whether a surround level is swresample's own, -3 dB. swresample keeps its levels as floats (its
++//! option surround_mix_level), and FFmpeg gives the AC-3 levels as floats (ff_ac3_gain_levels), so a
++//! track's -3 dB and M_SQRT1_2 are the same level to it
++inline bool IsEngineSurround(double level)
++{
++  return static_cast<float>(level) == static_cast<float>(M_SQRT1_2);
++}
++
++//! The levels of a downmix of a track played as music (no levels of a video): false where they are
++//! the engine's own (-3 dB both: the track asks for none and the setting is 0.0 dB), and so not given
++inline bool MusicLevels(bool trackHasLevels,
++                        double trackCentre,
++                        double trackSurround,
++                        bool useTrackLevel,
++                        double settingDb,
++                        double& centre,
++                        double& surround)
++{
++  if (!trackHasLevels && settingDb == 0.0)
++    return false;
++  const std::optional<double> c =
++      trackHasLevels ? std::optional<double>(trackCentre) : std::nullopt;
++  centre = CentreMixLevel(c, useTrackLevel, 0, settingDb);
++  surround = SurroundMixLevel(trackHasLevels ? std::optional<double>(trackSurround) : std::nullopt);
++  return true;
++}
++
+ //! Whether a centre level is not the one Kodi would use: the track's set aside, or a level of the
+ //! setting
+ inline bool HadesLevel(std::optional<double> trackLevel, bool useTrackLevel, double settingDb)
+@@ -75,4 +116,18 @@ inline std::string Describe(std::optional<double> trackLevel,
+   return line;
+ }
+ 
++//! What kodi.log says of a surround level that is the track's and not -3 dB
++inline std::string DescribeSurround(double level)
++{
++  char line[200];
++  if (level > 0)
++    std::snprintf(line, sizeof(line),
++                  "in a downmix, the surround channels are mixed at %.1f dB, the track's",
++                  20 * log10(level));
++  else
++    std::snprintf(line, sizeof(line),
++                  "in a downmix, the surround channels are left out, as the track asks");
++  return line;
++}
++
+ } // namespace KODI::AE::DOWNMIX
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+index 160f482..f8e3b0b 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+@@ -153,6 +153,7 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
+     {
+       ext.hasDownmix = true;
+       ext.centerMixLevel = audioframe.centerMixLevel;
++      ext.surroundMixLevel = audioframe.surroundMixLevel;
+     }
+     unsigned int copied = m_pAudioStream->AddData(audioframe.data, offset, frames, &ext);
+     offset += copied;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+index b4161fb..fad10b9 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+@@ -46,6 +46,8 @@ typedef struct stDVDAudioFrame
+   int profile;
+   bool hasDownmix;
+   double centerMixLevel;
++  //! Hades: the level of the surround channels in a downmix, as a gain (with hasDownmix)
++  double surroundMixLevel;
+ } DVDAudioFrame;
+ 
+ class CDVDAudioCodec
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+index 0de1b31..08842ec 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+@@ -335,6 +335,8 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
+   if (frame.hasDownmix)
+   {
+     frame.centerMixLevel = m_downmixInfo.center_mix_level;
++    // Hades: and the surround one (the Lo/Ro levels: the engine's downmix is Lo/Ro)
++    frame.surroundMixLevel = m_downmixInfo.surround_mix_level;
+   }
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index a5cbd9f..7c67325 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -330,6 +330,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints,
+   m_livePassthrough = livePassthrough;
+   m_settingsSeen = settings;
+   m_centreLevelSaid = -1.0;
++  m_surroundLevelSaid = -1.0;
+ 
+   m_processInfo.ResetAudioCodecInfo();
+   m_streamInfoSaid = false;
+@@ -883,7 +884,18 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+       const int videoDb = m_processInfo.GetVideoSettings().m_CenterMixLevel;
+       audioframe.centerMixLevel =
+           KODI::AE::DOWNMIX::CentreMixLevel(trackLevel, useTrackLevel, videoDb, settingDb);
++      // (Hades: the surround channels at the track's level)
++      audioframe.surroundMixLevel = KODI::AE::DOWNMIX::SurroundMixLevel(
++          audioframe.hasDownmix ? std::optional<double>(audioframe.surroundMixLevel)
++                                : std::nullopt);
+       audioframe.hasDownmix = true;
++      if (!KODI::AE::DOWNMIX::IsEngineSurround(audioframe.surroundMixLevel) &&
++          audioframe.surroundMixLevel != m_surroundLevelSaid)
++      {
++        m_surroundLevelSaid = audioframe.surroundMixLevel;
++        CLog::Log(LOGINFO, "CVideoPlayerAudio: {}",
++                  KODI::AE::DOWNMIX::DescribeSurround(audioframe.surroundMixLevel));
++      }
+       if (KODI::AE::DOWNMIX::HadesLevel(trackLevel, useTrackLevel, settingDb) &&
+           audioframe.centerMixLevel != m_centreLevelSaid)
+       {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index ae564b6..c8de0a6 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -166,6 +166,7 @@ protected:
+   LIVEAUDIO::SETTINGS::SGenerations m_settingsSeen;
+   //! Hades: the centre level of a downmix that kodi.log said last for this stream (DownmixLevels.h)
+   double m_centreLevelSaid = -1.0;
++  double m_surroundLevelSaid = -1.0; //!< Hades: the surround level last said in kodi.log
+   //! Hades: what the stream is was told to the player information (PublishStreamInfo()). The
+   //! audio engine clears it whenever its own format changes (ActiveAE::Configure(),
+   //! CDataCacheCore::ResetAudioCache()): as it opens its sink again for a stream that it could not
+diff --git a/xbmc/cores/paplayer/ICodec.h b/xbmc/cores/paplayer/ICodec.h
+index fa699cf..0fd1eff 100644
+--- a/xbmc/cores/paplayer/ICodec.h
++++ b/xbmc/cores/paplayer/ICodec.h
+@@ -95,6 +95,18 @@ public:
+     info.valid = false;
+   }
+ 
++  /*!
++   * \brief Hades: the levels at which a downmix of the track mixes its centre and its surround
++   * channels, as gains (KODI::AE::DOWNMIX::MusicLevels(): what the track asks for and the setting of
++   * the centre level), of what was decoded last
++   * \return false where they are the engine's own (-3 dB both)
++   */
++  virtual bool GetDownmixLevels([[maybe_unused]] double& centre,
++                                [[maybe_unused]] double& surround) const
++  {
++    return false;
++  }
++
+   int64_t m_TotalTime;  // time in ms
+   int m_bitRate;
+   int m_bitsPerSample;
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 84878b4..18dcfaa 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -969,7 +969,11 @@ bool PAPlayer::QueueData(StreamInfo *si)
+     }
+ 
+     unsigned int frames = samples/si->m_audioFormat.m_channelLayout.Count();
+-    unsigned int added = si->m_stream->AddData(&data, 0, frames, nullptr);
++    // Hades: the levels of a downmix of the track (ICodec::GetDownmixLevels()); none: the engine's own
++    IAEStream::ExtData ext;
++    const ICodec* codec = si->m_decoder.GetCodec();
++    ext.hasDownmix = codec && codec->GetDownmixLevels(ext.centerMixLevel, ext.surroundMixLevel);
++    unsigned int added = si->m_stream->AddData(&data, 0, frames, ext.hasDownmix ? &ext : nullptr);
+     si->m_framesSent += added;
+   }
+   else
+diff --git a/xbmc/cores/paplayer/PcmFrameConverter.cpp b/xbmc/cores/paplayer/PcmFrameConverter.cpp
+index 42baf93..3d5c898 100644
+--- a/xbmc/cores/paplayer/PcmFrameConverter.cpp
++++ b/xbmc/cores/paplayer/PcmFrameConverter.cpp
+@@ -80,6 +80,17 @@ bool CPcmFrameConverter::Accepts(const AEAudioFormat& input)
+   return SameSamples(input, m_output) || OpenResampler(input);
+ }
+ 
++void CPcmFrameConverter::SetDownmixLevels(double centre, double surround)
++{
++  if (centre == m_centre && surround == m_surround)
++    return;
++  m_centre = centre;
++  m_surround = surround;
++  // (a resampler of other levels is made again for the next frame that needs one)
++  m_resampler.reset();
++  m_input = {};
++}
++
+ bool CPcmFrameConverter::OpenResampler(const AEAudioFormat& input)
+ {
+   if (SameSamples(input, m_input))
+@@ -87,8 +98,8 @@ bool CPcmFrameConverter::OpenResampler(const AEAudioFormat& input)
+ 
+   m_input = input;
+   m_resampler = ActiveAE::CAEResampleFactory::Create();
+-  if (!m_resampler->Init(Config(m_output), Config(input), false, m_normalize, M_SQRT1_2, nullptr,
+-                         AE_QUALITY_UNKNOWN, false, 0.0f))
++  if (!m_resampler->Init(Config(m_output), Config(input), false, m_normalize, m_centre, m_surround,
++                         nullptr, AE_QUALITY_UNKNOWN, false, 0.0f))
+   {
+     CLog::Log(
+         LOGERROR,
+diff --git a/xbmc/cores/paplayer/PcmFrameConverter.h b/xbmc/cores/paplayer/PcmFrameConverter.h
+index 3432c97..d771a4a 100644
+--- a/xbmc/cores/paplayer/PcmFrameConverter.h
++++ b/xbmc/cores/paplayer/PcmFrameConverter.h
+@@ -43,6 +43,12 @@ public:
+   //! \return whether frames of this format can be converted
+   bool Accepts(const AEAudioFormat& input);
+ 
++  /*!
++   * \brief Hades: the levels at which a frame with more channels is mixed: its centre and its
++   * surround channels, as gains (KODI::AE::DOWNMIX); -3 dB both until said otherwise
++   */
++  void SetDownmixLevels(double centre, double surround);
++
+   /*!
+    * \param data the samples: of the frame, or of this object until the next call
+    * \param size their size in bytes
+@@ -59,6 +65,8 @@ private:
+   unsigned int m_frameSize{0};
+ 
+   std::unique_ptr<ActiveAE::IAEResample> m_resampler;
++  double m_centre{M_SQRT1_2}; //!< Hades: SetDownmixLevels()
++  double m_surround{M_SQRT1_2};
+   AEAudioFormat m_input; //!< of the resampler, or of the one that did not open
+   bool m_refused{false};
+   std::vector<uint64_t> m_buffer;
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.cpp b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+index 9e14f62..4b88817 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.cpp
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+@@ -11,6 +11,7 @@
+ #include "ServiceBroker.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
++#include "cores/AudioEngine/Utils/DownmixLevels.h"
+ #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDFactoryDemuxer.h"
+@@ -464,6 +465,33 @@ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+       return READ_SUCCESS;
+     }
+ 
++    // Hades: the levels of a downmix of this frame (DownmixLevels.h), for the converter and the
++    // engine (GetDownmixLevels())
++    {
++      const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++      m_hasDownmixLevels = KODI::AE::DOWNMIX::MusicLevels(
++          m_audioFrame.hasDownmix, m_audioFrame.centerMixLevel, m_audioFrame.surroundMixLevel,
++          settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESDOWNMIXLEVELS),
++          settings->GetNumber(CSettings::SETTING_AUDIOOUTPUT_HADESCENTRELEVEL), m_downmixCentre,
++          m_downmixSurround);
++      if (!m_hasDownmixLevels)
++        m_downmixCentre = m_downmixSurround = M_SQRT1_2;
++      if (m_hasDownmixLevels &&
++          (m_downmixCentre != m_downmixCentreSaid || m_downmixSurround != m_downmixSurroundSaid))
++      {
++        m_downmixCentreSaid = m_downmixCentre;
++        m_downmixSurroundSaid = m_downmixSurround;
++        CLog::Log(LOGINFO,
++                  "VideoPlayerCodec: in a downmix of this track, the centre is mixed at {:.1f} dB "
++                  "and the surround channels at {:.1f} dB ({})",
++                  20 * std::log10(m_downmixCentre),
++                  m_downmixSurround > 0 ? 20 * std::log10(m_downmixSurround)
++                                        : -std::numeric_limits<double>::infinity(),
++                  m_audioFrame.hasDownmix ? "the levels of the track, and the setting of the centre"
++                                          : "the setting of the centre");
++      }
++      m_converter.SetDownmixLevels(m_downmixCentre, m_downmixSurround);
++    }
+     // Hades: the whole frame, by its own format, as samples of m_format
+     m_converter.Convert(m_audioFrame, m_decoded, m_nDecodedLen);
+   }
+@@ -637,6 +665,15 @@ int VideoPlayerCodec::GetStreamCount() const
+   return static_cast<int>(GetAudioStreams().size());
+ }
+ 
++bool VideoPlayerCodec::GetDownmixLevels(double& centre, double& surround) const
++{
++  if (!m_hasDownmixLevels)
++    return false;
++  centre = m_downmixCentre;
++  surround = m_downmixSurround;
++  return true;
++}
++
+ void VideoPlayerCodec::GetStreamInfo(int index, AudioStreamInfo& info) const
+ {
+   auto audioStreams = GetAudioStreams();
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.h b/xbmc/cores/paplayer/VideoPlayerCodec.h
+index 5a567f0..0241bd7 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.h
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.h
+@@ -44,6 +44,7 @@ public:
+   int GetStreamCount() const override;
+   bool SetStream(int index) override;
+   void GetStreamInfo(int index, AudioStreamInfo& info) const override;
++  bool GetDownmixLevels(double& centre, double& surround) const override;
+ 
+ private:
+   CAEStreamInfo::DataType GetPassthroughStreamType(AVCodecID codecId, int samplerate, int profile);
+@@ -100,6 +101,13 @@ private:
+   //! \brief Hades: the frames of the stream as samples of m_format, each by its own format
+   CPcmFrameConverter m_converter;
+   DVDAudioFrame m_audioFrame{};
++  //! \brief Hades: the levels of a downmix of the track (GetDownmixLevels()), and whether they are
++  //! not the engine's own; the levels last said in kodi.log
++  bool m_hasDownmixLevels{false};
++  double m_downmixCentre{M_SQRT1_2};
++  double m_downmixSurround{M_SQRT1_2};
++  double m_downmixCentreSaid{-1.0};
++  double m_downmixSurroundSaid{-1.0};
+   const uint8_t* m_decoded{nullptr}; //!< what is left to read of the frame: m_nDecodedLen bytes
+   AEAudioFormat m_srcFormat{};
+   int m_channels{0};
+-- 
+2.53.0
+

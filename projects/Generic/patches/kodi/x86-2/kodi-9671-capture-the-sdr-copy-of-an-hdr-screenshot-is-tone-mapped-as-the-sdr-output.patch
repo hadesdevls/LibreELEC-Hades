@@ -1,0 +1,753 @@
+From ac219b2c54f3828d6bff7450e600816de6c2960a Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:43:28 +0000
+Subject: [PATCH] Capture: the SDR copy of an HDR screenshot is tone mapped as
+ the SDR output
+
+The SDR copy next to an HDR screenshot (and the SDR thumbnail of an HDR
+bookmark) came out about one stop darker than the same picture on an SDR
+screen. swscale's colour management made it with SWS_INTENT_PERCEPTUAL,
+whose tone mapping is libplacebo's default spline (a knee adaptation in
+the manner of ST 2094-40). The SDR output of Hades does not use that
+curve: dvbridge_sdr_mapping() asks libplacebo for the BT.2390 EETF with
+the knee of BT.2408 (knee offset 0.5) to the reference white of
+203 cd/m2, applied per LMS cone with the gain of the brightest channel
+and the film response. Measured with the capture code on the host
+against pl_tone_map_bt2390 from the source peak to 203 cd/m2, a picture
+mastered at 1000 cd/m2 gave 80.5 instead of 159.1 cd/m2 for a 203 cd/m2
+grey and 7.0 instead of 10 for a 10 cd/m2 one (worst ratio, from
+1 cd/m2 up: 2^-1.02).
+
+The copy is now made with the mapping of the SDR output itself:
+- dvbridge_sdr_tone_new() builds the parameters exactly as libplacebo's
+  shader does for the SDR output (dvbridge_sdr_mapping() and the display
+  mapping, now dvbridge_display_mapping(), moved out of dvbridge_render.c
+  unchanged), samples the same curve with pl_tone_map_generate() and
+  keeps the knee, flare and film response;
+- dvbridge_sdr_tone_pq() is the shader's tone mapping step for one pixel:
+  linear in the mastering space, the curve per LMS cone, the gain of the
+  brightest channel, the film response, back to the container in PQ;
+- CaptureConvert.cpp takes the capture to RGBA64 PQ BT.2020 with swscale
+  (HLG at its nominal 1000 cd/m2 peak), maps every pixel (shared out among
+  up to 8 threads, the same values either way) and hands the result to
+  swscale as mastered at 203 cd/m2, so swscale only maps the gamut
+  (perceptually, as libplacebo) and codes BT.709 or sRGB: its tone mapping
+  has nothing left to do.
+
+After the change the same measurement is within 3.1 % of the output from
+1 cd/m2 up (2^0.044), about one 8-bit step, for masters at 1000 and
+4000 cd/m2 and with MaxCLL; greys stay grey and HLG keeps its tones.
+Builds without the bridge keep the swscale path.
+
+CoreELEC Canary's screen capture (ce-canary/xbmc, topic/22/screen-capture
+at 7fd916dd2f1116cdcc77ad3dbff0fb9c1d185915), pointed out by MrPhenix007,
+was read for this: it has no tone mapping of its own (its SDR capture is
+tagged sRGB and swscale only converts formats), so nothing was taken.
+
+Fixes #30.
+---
+ tools/dvbridge/dvbridge_placebo.c         | 257 ++++++++++++++++++++++
+ tools/dvbridge/dvbridge_placebo.h         |  27 +++
+ tools/dvbridge/dvbridge_render.c          |  85 +------
+ xbmc/rendering/capture/CMakeLists.txt     |   6 +
+ xbmc/rendering/capture/CaptureConvert.cpp | 177 +++++++++++++++
+ xbmc/rendering/capture/CaptureConvert.h   |  11 +-
+ 6 files changed, 478 insertions(+), 85 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 3ea4849..7e90858 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -11,8 +11,11 @@
+ /* Validate parsed Dolby Vision metadata before handing reshaping parameters to libplacebo. */
+ #include "dvbridge_placebo.h"
+ #include "dvbridge_metadata.h"
++#include <libplacebo/shaders/colorspace.h>
++#include <libplacebo/tone_mapping.h>
+ #include <libplacebo/utils/libav.h>
+ #include <math.h>
++#include <stdlib.h>
+ 
+ bool dvbridge_hdr10_static(struct dvbridge_hdr10_static *out, const void *metadata, size_t bytes)
+ {
+@@ -644,3 +647,257 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+         out->targets[i] = listed.targets[i];
+     return true;
+ }
++
++/* Hades: map_to_display() of dvbridge_render.c without the renderer (moved here from there
++ * unchanged, for dvbridge_sdr_tone_new()): the sizes of its gamut mapping table given (size).
++ * gamut_ahead_start() takes the same, so that the table it makes ahead is the one the mapping
++ * needs. */
++void dvbridge_display_mapping(const struct dvbridge_hdr10_mapping *m, const int *size,
++                              struct pl_color_space *source, struct pl_color_space *target,
++                              struct pl_color_map_params *params,
++                              const struct dvbridge_level1 *level1)
++{
++    /* Hades: the brightest and the average of the scene that libplacebo maps by
++     * (PL_HDR_METADATA_CIE_Y: max_pq_y, avg_pq_y; it does not read the minimum) are those of level 1
++     * with the offsets of level 3 where the metadata have them and ST 2094-10 6.1.9 allows them
++     * (dvbridge_level1_effective()); without level 3 they stay as dvbridge_map_color() set them, so
++     * that such a picture is mapped as before, bit for bit. Measured on the software bridge (1.0 RC5): with
++     * the level 3 offsets of the streams at hand (the averages under the floors of content mapping v2.9,
++     * and black shots) BT.2390, spline and SDR give the same bytes; an offset that a colourist sets
++     * moves the mapping as it moves level 1. */
++    if (level1 && level1->applied) {
++        source->hdr.max_pq_y = level1->max;
++        source->hdr.avg_pq_y = level1->avg;
++    }
++    if (m->source_known)
++        source->hdr.prim = (struct pl_raw_primaries){
++            .red = {m->source_xy[0], m->source_xy[1]}, .green = {m->source_xy[2], m->source_xy[3]},
++            .blue = {m->source_xy[4], m->source_xy[5]}, .white = {m->source_xy[6], m->source_xy[7]}};
++    source->hdr.min_luma = PL_COLOR_HDR_BLACK;
++    float xy[8];
++    /* Hades: or a display's own (DVBRIDGE_HDR10_GAMUT_CUSTOM: Low-Latency), inside BT.2020 */
++    if (m->gamut == DVBRIDGE_HDR10_GAMUT_CUSTOM)
++        dvbridge_hdr10_custom_xy(m, xy);
++    else
++        dvbridge_hdr10_gamut_xy(m->gamut, xy);
++    const bool sdr = m->target == DVBRIDGE_HDR10_TARGET_SDR;
++    *target = (struct pl_color_space){
++        .primaries = sdr ? dvbridge_sdr_primaries(m) : PL_COLOR_PRIM_BT_2020,
++        .transfer = sdr ? dvbridge_sdr_transfer(m) : PL_COLOR_TRC_PQ,
++        .hdr = {.min_luma = PL_COLOR_HDR_BLACK, .max_luma = m->peak,
++                .prim = {.red = {xy[0], xy[1]}, .green = {xy[2], xy[3]}, .blue = {xy[4], xy[5]},
++                         .white = {xy[6], xy[7]}}},
++    };
++    *params = pl_color_map_default_params;
++    params->tone_mapping_function =
++        m->curve == DVBRIDGE_HDR10_CURVE_BT2390 ||
++                m->curve == DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO
++            ? &pl_tone_map_bt2390
++            : &pl_tone_map_spline;
++    /* Hades: the BT.2390 curve with the knee of the EETF of ITU-R BT.2390, KS = 1.5 maxLum - 0.5
++     * (DVBRIDGE_BT2390_KNEE_OFFSET): up to that knee the picture goes out as mastered, and only what is above it
++     * is compressed. With libplacebo's default offset of 1.0 (KS = 2 maxLum - 1) the roll-off began far lower:
++     * a master of 1000 cd/m2 shown on an SDR output with its white at 203 cd/m2 was compressed from 36 cd/m2 up
++     * instead of from 88, its 100 cd/m2 came out at 86.7 instead of 99.3, and one of 4000 cd/m2 was compressed
++     * from 5.8 cd/m2 up instead of from 40. The spline does not read the offset, nor does the curve of an HDR10+
++     * picture's own metadata, which takes the place of this one (map_hdr10plus()); the gamut mapping table does
++     * not depend on it (pl_color_map_gamut_table() keys the table by the gamut mapping alone), so the one made
++     * ahead (gamut_ahead_start(), the same parameters) is still the one the mapping asks for.
++     * DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO, the user's choice, keeps libplacebo's knee: the
++     * parameters of the BT.2390 curve before the report's knee, bit for bit. */
++    if (m->curve == DVBRIDGE_HDR10_CURVE_BT2390)
++        params->tone_constants.knee_offset = DVBRIDGE_BT2390_KNEE_OFFSET;
++    params->gamut_mapping = &pl_gamut_map_perceptual;
++    params->metadata = PL_HDR_METADATA_ANY;
++    params->inverse_tone_mapping = false;
++    params->gamut_expansion = false;
++    /* Hades: the table of the gamut mapping at twice libplacebo's resolution in each dimension
++     * (96x64x512 entries of intensity, chroma and hue instead of 48x32x256). The GPU reads it with
++     * linear interpolation, and where the mapping folds a colour onto the edge of the target's gamut
++     * (a component at 0) an interpolated entry lands inside it: the dark component comes out lit,
++     * and the steep EOTF near black shows it. Against libplacebo's mapping computed exactly, a
++     * profile 5 chart mapped to SDR differed by at most 2.2 Delta E ITP (99.9 %: 1.3); now 1.1
++     * (0.5). The table is 24 MB instead of 3, is made once for a video (on one core of the build
++     * machine, 0.6 s instead of 0.08 s; its work is spread over the cores there is), and a picture
++     * costs as much to draw as with the smaller one. (Hades: GAMUT_STANDARD; the finer one where it
++     * is asked for, gamut_table_size().) */
++    params->lut3d_size[0] = size[0];
++    params->lut3d_size[1] = size[1];
++    params->lut3d_size[2] = size[2];
++}
++
++/* Hades: dvbridge_sdr_tone_new() and dvbridge_sdr_tone_pq(), the tone mapping step of libplacebo's colour
++ * mapping (pl_shader_color_map_ex(), src/shaders/colorspace.c of the libplacebo this is built with) on the CPU. */
++struct dvbridge_sdr_tone {
++    bool active;    /* whether the curve changes anything: a source brighter than the white */
++    bool mastering; /* mapped in the space of the mastering primaries, as libplacebo maps there */
++    pl_matrix3x3 to_mastering, from_mastering, rgb2lms, lms2rgb;
++    float input_min, input_range;
++    float knee_in, knee_gain, flare, film;
++    int lut_size;
++    float lut[];
++};
++
++/* libplacebo's use_mastering_space(), which it does not publish: the mastering primaries where they are valid,
++ * not the container's and inside it */
++static bool sdr_tone_mastering_space(const struct pl_color_space *csp, pl_matrix3x3 *to, pl_matrix3x3 *from)
++{
++    const struct pl_raw_primaries *cont = pl_raw_primaries_get(csp->primaries);
++    const struct pl_raw_primaries *mast = &csp->hdr.prim;
++    if (!pl_primaries_valid(mast) || pl_raw_primaries_equal(mast, cont))
++        return false;
++    const pl_matrix3x3 m2c = pl_get_color_mapping_matrix(mast, cont, PL_INTENT_RELATIVE_COLORIMETRIC);
++    for (int i = 0; i < 3; i++)
++        for (int j = 0; j < 3; j++)
++            if (m2c.m[i][j] < -0.01f)
++                return false;
++    *to = pl_get_color_mapping_matrix(cont, mast, PL_INTENT_RELATIVE_COLORIMETRIC);
++    *from = m2c;
++    return true;
++}
++
++/* (libplacebo's pl_signal_black(), private to it: a black at the sentinel of an infinite contrast is 0) */
++static float sdr_tone_black(float min)
++{
++    return min <= pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, PL_COLOR_HDR_BLACK) ? 0.0f : min;
++}
++
++struct dvbridge_sdr_tone *dvbridge_sdr_tone_new(float max_luma, float max_cll, float max_fall, const float *source_xy)
++{
++    /* the mapping of the SDR output to the reference (dvbridge_sdr_mapping()), with the parameters the renderer
++     * gives libplacebo for it */
++    const struct dvbridge_hdr10_mapping m = dvbridge_sdr_mapping(source_xy);
++    struct pl_color_space source = {
++        .primaries = PL_COLOR_PRIM_BT_2020,
++        .transfer = PL_COLOR_TRC_PQ,
++        .hdr = {.max_luma = max_luma > 0 ? max_luma : 0, .max_cll = max_cll > 0 ? max_cll : 0,
++                .max_fall = max_fall > 0 ? max_fall : 0},
++    };
++    struct pl_color_space target;
++    struct pl_color_map_params params;
++    static const int size[3] = {48, 32, 256}; /* (of a gamut mapping table, which is not made here) */
++    dvbridge_display_mapping(&m, size, &source, &target, &params, NULL);
++    pl_color_space_infer_map(&source, &target);
++
++    /* the curve as pl_shader_color_map_ex() sets it up for a picture without dynamic metadata, without a
++     * dynamic target (the renderer does not ask for one) and without inverse tone mapping */
++    struct pl_tone_map_params tone = {
++        .function = params.tone_mapping_function ? params.tone_mapping_function : &pl_tone_map_clip,
++        .constants = params.tone_constants,
++        .input_scaling = PL_HDR_PQ,
++        .output_scaling = PL_HDR_PQ,
++        .lut_size = params.lut_size ? params.lut_size : pl_color_map_default_params.lut_size,
++        .hdr = source.hdr,
++    };
++    pl_color_space_nominal_luma_ex(pl_nominal_luma_params(.color = &source, .metadata = params.metadata,
++                                                          .scaling = tone.input_scaling,
++                                                          .out_min = &tone.input_min,
++                                                          .out_max = &tone.input_max,
++                                                          .out_avg = &tone.input_avg));
++    pl_color_space_nominal_luma_ex(pl_nominal_luma_params(.color = &target, .metadata = PL_HDR_METADATA_HDR10,
++                                                          .scaling = tone.output_scaling,
++                                                          .out_min = &tone.output_min,
++                                                          .out_max = &tone.output_max));
++    pl_tone_map_params_infer(&tone);
++    if (fabsf(tone.input_max - tone.output_max) < 1e-6f)
++        tone.output_max = tone.input_max;
++    if (fabsf(tone.input_min - tone.output_min) < 1e-6f)
++        tone.output_min = tone.input_min;
++    tone.input_min = sdr_tone_black(tone.input_min);
++    tone.output_min = sdr_tone_black(tone.output_min);
++    tone.input_max = fmaxf(tone.input_max, tone.output_max);
++    if (!(tone.lut_size > 1) || tone.input_max <= tone.input_min)
++        return NULL;
++
++    struct dvbridge_sdr_tone *t = calloc(1, sizeof(*t) + (size_t)tone.lut_size * sizeof(float));
++    if (!t)
++        return NULL;
++    t->active = !pl_tone_map_params_noop(&tone);
++    t->mastering = sdr_tone_mastering_space(&source, &t->to_mastering, &t->from_mastering);
++    const struct pl_raw_primaries *space = t->mastering ? &source.hdr.prim : pl_raw_primaries_get(source.primaries);
++    t->rgb2lms = pl_ipt_rgb2lms(space);
++    t->lms2rgb = pl_ipt_lms2rgb(space);
++    t->input_min = tone.input_min;
++    t->input_range = tone.input_max - tone.input_min;
++    t->lut_size = tone.lut_size;
++    pl_tone_map_generate(t->lut, &tone);
++
++    /* the film response (shader: knee_in, knee_gain, flare_frac, film_str) */
++    const struct pl_tone_map_constants *tc = &tone.constants;
++    const float lo = tone.input_min, hi = tone.input_max;
++    float knee = tone.input_avg ? tone.input_avg : lo + (hi - lo) * tc->knee_default;
++    const float knee_lo = lo + (hi - lo) * tc->knee_minimum, knee_hi = lo + (hi - lo) * tc->knee_maximum;
++    knee = knee < knee_lo ? knee_lo : knee > knee_hi ? knee_hi : knee;
++    t->flare = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, tone.output_min) / 10000.0f;
++    t->knee_in = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, knee) / 10000.0f;
++    const float knee_out = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, pl_tone_map_sample(knee, &tone)) / 10000.0f;
++    t->knee_gain = fmaxf(knee_out - t->flare, 1e-9f) / fmaxf(t->knee_in, 1e-9f);
++    t->film = params.film_strength < 0.0f ? 0.0f : params.film_strength > 2.0f ? 2.0f : params.film_strength;
++    return t;
++}
++
++/* the curve at x (PQ), as the shader reads its table: linearly between its entries */
++static float sdr_tone_curve(const struct dvbridge_sdr_tone *t, float x)
++{
++    float u = (x - t->input_min) / t->input_range;
++    u = u < 0.0f ? 0.0f : u > 1.0f ? 1.0f : u;
++    const float p = u * (float)(t->lut_size - 1);
++    const int i = (int)p;
++    if (i >= t->lut_size - 1)
++        return t->lut[t->lut_size - 1];
++    return t->lut[i] + (t->lut[i + 1] - t->lut[i]) * (p - (float)i);
++}
++
++static float sdr_tone_clamp1(float x)
++{
++    return x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
++}
++
++void dvbridge_sdr_tone_pq(const struct dvbridge_sdr_tone *t, float pq[3])
++{
++    if (!t || !t->active)
++        return;
++    const float white = PL_COLOR_SDR_WHITE / 10000.0f;
++    /* linear, 1 at the white (pl_shader_linearize()), in the space of the mapping */
++    float c[3];
++    for (int i = 0; i < 3; i++)
++        c[i] = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NORM, pq[i]);
++    if (t->mastering)
++        pl_matrix3x3_apply(&t->to_mastering, c);
++    /* the cones, and the curve on each of them (tm_o) */
++    float lms[3] = {c[0], c[1], c[2]};
++    pl_matrix3x3_apply(&t->rgb2lms, lms);
++    float o[3];
++    for (int i = 0; i < 3; i++) {
++        const float lmspq = pl_hdr_rescale(PL_HDR_NORM, PL_HDR_PQ, fmaxf(lms[i], 0.0f));
++        o[i] = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, sdr_tone_curve(t, lmspq)) / 10000.0f;
++    }
++    /* the gain of the brightest channel (tm_lx, tm_ga) and the film response (tm_u, tm_s, tm_w) */
++    const float lx = sdr_tone_clamp1(white * fmaxf(c[0], fmaxf(c[1], c[2])));
++    const float vx = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, lx * 10000.0f);
++    const float ox = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, sdr_tone_curve(t, vx)) / 10000.0f;
++    const float ga = fmaxf(ox - t->flare, 0.0f) / fmaxf(lx, 1e-9f);
++    float u = lx > t->knee_in ? sdr_tone_clamp1(1.0f - ga / t->knee_gain) : 0.0f;
++    u *= u;
++    const float lmax = fmaxf(fmaxf(lms[0], fmaxf(lms[1], lms[2])), 1e-9f);
++    float r[3];
++    for (int i = 0; i < 3; i++) {
++        const float s = sdr_tone_clamp1(lms[i] / lmax);
++        const float w = t->film * (s + (1.0f - s) * u);
++        const float a = lms[i] * ga * white, b = o[i] - t->flare;
++        r[i] = t->flare + a + (b - a) * w;
++    }
++    pl_matrix3x3_apply(&t->lms2rgb, r);
++    for (int i = 0; i < 3; i++)
++        r[i] *= 10000.0f / PL_COLOR_SDR_WHITE;
++    /* back to the container, coded in PQ (what is below black is black) */
++    if (t->mastering)
++        pl_matrix3x3_apply(&t->from_mastering, r);
++    for (int i = 0; i < 3; i++)
++        pq[i] = pl_hdr_rescale(PL_HDR_NORM, PL_HDR_PQ, fmaxf(r[i], 0.0f));
++}
++
++void dvbridge_sdr_tone_free(struct dvbridge_sdr_tone *t)
++{
++    free(t);
++}
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index d19d970..cc9e1e9 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -13,6 +13,7 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include <libplacebo/colorspace.h>
++#include <libplacebo/shaders/colorspace.h>
+ #include "dvbridge_core.h"
+ #include "dvbridge_trims.h"
+ 
+@@ -321,4 +322,30 @@ bool dvbridge_level1_effective(const void *metadata, size_t bytes, struct dvbrid
+  * out->active
+  * whether it changes the picture (a block of all codes 2048 does not). */
+ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct dvbridge_trim *out);
++/* Hades: the mapping of a picture to a display (to HDR10, to SDR, or Low-Latency) as libplacebo is asked for it:
++ * what the source says of itself (source), the target colour space and the parameters of the colour mapping, for the
++ * mapping m, with the sizes of its gamut mapping table (size: intensity, chroma, hue) and the level 1 of the picture
++ * (or NULL). The renderer maps by it (dvbridge_render.c), and so does dvbridge_sdr_tone_new(). */
++void dvbridge_display_mapping(const struct dvbridge_hdr10_mapping *m, const int *size,
++                              struct pl_color_space *source, struct pl_color_space *target,
++                              struct pl_color_map_params *params,
++                              const struct dvbridge_level1 *level1);
++
++/* Hades: the tone mapping of the SDR output (dvbridge_sdr_mapping(): the BT.2390 curve with the knee of ITU-R
++ * BT.2408, to the reference white of 203 cd/m2) on the CPU, for a picture that is not drawn: the SDR copy of an HDR
++ * screenshot, so that it has the tones of the SDR output and not those of another curve. It is the tone mapping step
++ * of libplacebo's colour mapping (pl_shader_color_map_ex()) as it runs there for a picture without dynamic
++ * metadata, peak detection or contrast recovery (the renderer asks for none of them): the same curve from the same
++ * parameters (dvbridge_display_mapping()), applied as the shader applies it, to the cones (LMS) of the picture and,
++ * by the film response, to its brightest channel. The gamut mapping that follows it in the renderer is not done
++ * here. Of a picture coded in PQ with BT.2020 primaries: max_luma the peak of its mastering display (cd/m2), max_cll
++ * and max_fall its content light levels, 0 where they are not known, and source_xy its mastering primaries (red,
++ * green, blue, white; NULL: not known). NULL where it cannot be made. */
++struct dvbridge_sdr_tone;
++struct dvbridge_sdr_tone *dvbridge_sdr_tone_new(float max_luma, float max_cll, float max_fall, const float *source_xy);
++/* Hades: one pixel, its components coded in PQ (0 to 1, BT.2020 primaries), mapped in place: the result is coded the
++ * same way, no brighter than the white of the SDR output (DVBRIDGE_SDR_WHITE). */
++void dvbridge_sdr_tone_pq(const struct dvbridge_sdr_tone *t, float pq[3]);
++void dvbridge_sdr_tone_free(struct dvbridge_sdr_tone *t);
++
+ #endif
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 4a8dc3b..43c6ed1 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -2607,89 +2607,12 @@ static const struct dvbridge_level1 *level1_noted(struct dvbridge_renderer *r, c
+     return level1;
+ }
+ 
+-/* Hades: map_to_display() without the renderer: the sizes of its gamut mapping table given (size).
+- * gamut_ahead_start() takes the same, so that the table it makes ahead is the one the mapping
+- * needs. */
+-static void display_mapping(const struct dvbridge_hdr10_mapping *m, const int *size,
+-                            struct pl_color_space *source, struct pl_color_space *target,
+-                            struct pl_color_map_params *params,
+-                            const struct dvbridge_level1 *level1)
+-{
+-    /* Hades: the brightest and the average of the scene that libplacebo maps by
+-     * (PL_HDR_METADATA_CIE_Y: max_pq_y, avg_pq_y; it does not read the minimum) are those of level 1
+-     * with the offsets of level 3 where the metadata have them and ST 2094-10 6.1.9 allows them
+-     * (dvbridge_level1_effective()); without level 3 they stay as dvbridge_map_color() set them, so
+-     * that such a picture is mapped as before, bit for bit. Measured on the software bridge (1.0 RC5): with
+-     * the level 3 offsets of the streams at hand (the averages under the floors of content mapping v2.9,
+-     * and black shots) BT.2390, spline and SDR give the same bytes; an offset that a colourist sets
+-     * moves the mapping as it moves level 1. */
+-    if (level1 && level1->applied) {
+-        source->hdr.max_pq_y = level1->max;
+-        source->hdr.avg_pq_y = level1->avg;
+-    }
+-    if (m->source_known)
+-        source->hdr.prim = (struct pl_raw_primaries){
+-            .red = {m->source_xy[0], m->source_xy[1]}, .green = {m->source_xy[2], m->source_xy[3]},
+-            .blue = {m->source_xy[4], m->source_xy[5]}, .white = {m->source_xy[6], m->source_xy[7]}};
+-    source->hdr.min_luma = PL_COLOR_HDR_BLACK;
+-    float xy[8];
+-    /* Hades: or a display's own (DVBRIDGE_HDR10_GAMUT_CUSTOM: Low-Latency), inside BT.2020 */
+-    if (m->gamut == DVBRIDGE_HDR10_GAMUT_CUSTOM)
+-        dvbridge_hdr10_custom_xy(m, xy);
+-    else
+-        dvbridge_hdr10_gamut_xy(m->gamut, xy);
+-    const bool sdr = m->target == DVBRIDGE_HDR10_TARGET_SDR;
+-    *target = (struct pl_color_space){
+-        .primaries = sdr ? dvbridge_sdr_primaries(m) : PL_COLOR_PRIM_BT_2020,
+-        .transfer = sdr ? dvbridge_sdr_transfer(m) : PL_COLOR_TRC_PQ,
+-        .hdr = {.min_luma = PL_COLOR_HDR_BLACK, .max_luma = m->peak,
+-                .prim = {.red = {xy[0], xy[1]}, .green = {xy[2], xy[3]}, .blue = {xy[4], xy[5]},
+-                         .white = {xy[6], xy[7]}}},
+-    };
+-    *params = pl_color_map_default_params;
+-    params->tone_mapping_function =
+-        m->curve == DVBRIDGE_HDR10_CURVE_BT2390 ||
+-                m->curve == DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO
+-            ? &pl_tone_map_bt2390
+-            : &pl_tone_map_spline;
+-    /* Hades: the BT.2390 curve with the knee of the EETF of ITU-R BT.2390, KS = 1.5 maxLum - 0.5
+-     * (DVBRIDGE_BT2390_KNEE_OFFSET): up to that knee the picture goes out as mastered, and only what is above it
+-     * is compressed. With libplacebo's default offset of 1.0 (KS = 2 maxLum - 1) the roll-off began far lower:
+-     * a master of 1000 cd/m2 shown on an SDR output with its white at 203 cd/m2 was compressed from 36 cd/m2 up
+-     * instead of from 88, its 100 cd/m2 came out at 86.7 instead of 99.3, and one of 4000 cd/m2 was compressed
+-     * from 5.8 cd/m2 up instead of from 40. The spline does not read the offset, nor does the curve of an HDR10+
+-     * picture's own metadata, which takes the place of this one (map_hdr10plus()); the gamut mapping table does
+-     * not depend on it (pl_color_map_gamut_table() keys the table by the gamut mapping alone), so the one made
+-     * ahead (gamut_ahead_start(), the same parameters) is still the one the mapping asks for.
+-     * DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO, the user's choice, keeps libplacebo's knee: the
+-     * parameters of the BT.2390 curve before the report's knee, bit for bit. */
+-    if (m->curve == DVBRIDGE_HDR10_CURVE_BT2390)
+-        params->tone_constants.knee_offset = DVBRIDGE_BT2390_KNEE_OFFSET;
+-    params->gamut_mapping = &pl_gamut_map_perceptual;
+-    params->metadata = PL_HDR_METADATA_ANY;
+-    params->inverse_tone_mapping = false;
+-    params->gamut_expansion = false;
+-    /* Hades: the table of the gamut mapping at twice libplacebo's resolution in each dimension
+-     * (96x64x512 entries of intensity, chroma and hue instead of 48x32x256). The GPU reads it with
+-     * linear interpolation, and where the mapping folds a colour onto the edge of the target's gamut
+-     * (a component at 0) an interpolated entry lands inside it: the dark component comes out lit,
+-     * and the steep EOTF near black shows it. Against libplacebo's mapping computed exactly, a
+-     * profile 5 chart mapped to SDR differed by at most 2.2 Delta E ITP (99.9 %: 1.3); now 1.1
+-     * (0.5). The table is 24 MB instead of 3, is made once for a video (on one core of the build
+-     * machine, 0.6 s instead of 0.08 s; its work is spread over the cores there is), and a picture
+-     * costs as much to draw as with the smaller one. (Hades: GAMUT_STANDARD; the finer one where it
+-     * is asked for, gamut_table_size().) */
+-    params->lut3d_size[0] = size[0];
+-    params->lut3d_size[1] = size[1];
+-    params->lut3d_size[2] = size[2];
+-}
+-
+ static void map_to_display(struct dvbridge_renderer *r, const struct dvbridge_hdr10_mapping *m,
+                            struct pl_color_space *source, struct pl_color_space *target,
+                            struct pl_color_map_params *params,
+                            const struct dvbridge_level1 *level1)
+ {
+-    display_mapping(m, gamut_table_size(r), source, target, params, level1);
++    dvbridge_display_mapping(m, gamut_table_size(r), source, target, params, level1);
+     /* Hades: the gamut mapping table made ahead, where it is the one this mapping needs (the same
+      * table, byte for byte: libplacebo makes it otherwise, as before) */
+     params->gamut_table_source = &r->gamut_source;
+@@ -2748,7 +2671,7 @@ static bool gamut_ahead_start(struct dvbridge_renderer *r, const struct dvbridge
+     struct pl_color_space target;
+     struct pl_color_map_params params;
+     const bool fine = r->gamut_asked == DVBRIDGE_GAMUT_TABLE_FINE && !r->gamut_fine_failed;
+-    display_mapping(m, fine ? GAMUT_FINE : GAMUT_STANDARD, &source, &target, &params, NULL);
++    dvbridge_display_mapping(m, fine ? GAMUT_FINE : GAMUT_STANDARD, &source, &target, &params, NULL);
+     struct pl_gamut_table table;
+     if (!pl_color_map_gamut_table(r->gpu, &params, source, target, &table))
+         return false;
+@@ -2907,9 +2830,9 @@ static bool value_within(float v, float lo, float hi)
+ 
+ /* Hades: the mapping of a plain PQ picture (map_to_display(), already made) guided by its own scene as measured
+  * (dvbridge_plain::scene, dvbridge_scene_map.h): libplacebo is given the brightest and the average of the scene as
+- * the CIE Y metadata it maps by, as display_mapping() gives it the level 1 of a Dolby Vision picture shown as
++ * the CIE Y metadata it maps by, as dvbridge_display_mapping() gives it the level 1 of a Dolby Vision picture shown as
+  * HDR10, instead of the static metadata of the whole film (the gamut of its mastering display still bounds the
+- * colours). The mapping asks for any metadata (PL_HDR_METADATA_ANY, display_mapping()), and libplacebo takes the
++ * colours). The mapping asks for any metadata (PL_HDR_METADATA_ANY, dvbridge_display_mapping()), and libplacebo takes the
+  * CIE Y pair over the static values wherever both are above 0 (pl_color_space_nominal_luma_ex()). A scene that
+  * does not hold (a value outside (0, 1], an average above the brightest) is not taken: the picture is mapped by its
+  * static metadata, as before, bit for bit. The tone curve's table is made again only where the values change
+diff --git a/xbmc/rendering/capture/CMakeLists.txt b/xbmc/rendering/capture/CMakeLists.txt
+index 41826cb..6971728 100644
+--- a/xbmc/rendering/capture/CMakeLists.txt
++++ b/xbmc/rendering/capture/CMakeLists.txt
+@@ -19,3 +19,9 @@ set(HEADERS CaptureBlit.h
+             VideoFrameCapture.h)
+ 
+ core_add_library(rendering_capture)
++if(ENABLE_DVBRIDGE)
++  # Hades: the SDR copy of an HDR screenshot is tone mapped as the SDR output maps the picture
++  # (dvbridge_sdr_tone_new(), CaptureConvert.cpp)
++  # (HAVE_DVBRIDGE is defined for all of Kodi; the bridge's headers and libplacebo come with its library)
++  target_link_libraries(${CORE_LIBRARY} PRIVATE dvbridge_core)
++endif()
+diff --git a/xbmc/rendering/capture/CaptureConvert.cpp b/xbmc/rendering/capture/CaptureConvert.cpp
+index 91b2c59..69f1fce 100644
+--- a/xbmc/rendering/capture/CaptureConvert.cpp
++++ b/xbmc/rendering/capture/CaptureConvert.cpp
+@@ -16,6 +16,8 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstring>
++#include <system_error>
++#include <thread>
+ #include <vector>
+ 
+ extern "C"
+@@ -23,6 +25,10 @@ extern "C"
+ #include <libavutil/mastering_display_metadata.h>
+ #include <libavutil/pixdesc.h>
+ #include <libswscale/swscale.h>
++#if defined(HAVE_DVBRIDGE)
++#include "dvbridge_placebo.h"
++#include "dvbridge_render.h"
++#endif
+ }
+ 
+ namespace KODI
+@@ -230,6 +236,167 @@ bool ConvertColorManaged(const CaptureResult& result,
+   return converted;
+ }
+ 
++#if defined(HAVE_DVBRIDGE)
++// Hades: an HDR capture as PQ, BT.2020, full range, 16 bits a component (RGBA64LE), at its own size:
++// a PQ one as it is coded, an HLG one as the light of an HLG display of DVBRIDGE_HLG_NOMINAL_PEAK
++// (BT.2100, the peak the renderer takes HLG at)
++bool ToPQ64(const CaptureResult& result, const uint8_t* src0, std::vector<uint16_t>& out)
++{
++  std::vector<uint8_t> expanded;
++  const uint8_t* srcData = src0;
++  AVPixelFormat srcFormat = result.format;
++  int srcStride = result.stride;
++  if (result.color.range == AVCOL_RANGE_MPEG && ExpandRange(result, src0, expanded))
++  {
++    srcData = expanded.data();
++    srcFormat = AV_PIX_FMT_RGBA64LE;
++    srcStride = static_cast<int>(result.width * 8);
++  }
++  out.assign(static_cast<size_t>(result.width) * result.height * 4, 0);
++
++  bool converted = false;
++  AVFrame* srcFrame = av_frame_alloc();
++  AVFrame* dstFrame = av_frame_alloc();
++  SwsContext* sws = sws_alloc_context();
++  if (srcFrame && dstFrame && sws)
++  {
++    srcFrame->width = dstFrame->width = static_cast<int>(result.width);
++    srcFrame->height = dstFrame->height = static_cast<int>(result.height);
++    srcFrame->format = srcFormat;
++    srcFrame->data[0] = const_cast<uint8_t*>(srcData);
++    srcFrame->linesize[0] = srcStride; // signed; negative = bottom-up
++    dstFrame->format = AV_PIX_FMT_RGBA64LE;
++    dstFrame->data[0] = reinterpret_cast<uint8_t*>(out.data());
++    dstFrame->linesize[0] = static_cast<int>(result.width * 8);
++    srcFrame->colorspace = dstFrame->colorspace = AVCOL_SPC_RGB;
++    srcFrame->color_range = dstFrame->color_range = AVCOL_RANGE_JPEG;
++    srcFrame->color_primaries = static_cast<AVColorPrimaries>(result.color.primaries);
++    dstFrame->color_primaries = AVCOL_PRI_BT2020;
++    srcFrame->color_trc = static_cast<AVColorTransferCharacteristic>(result.color.transfer);
++    dstFrame->color_trc = AVCOL_TRC_SMPTE2084;
++    // HLG to PQ at the same peak, so that swscale changes the coding and not the tones (its HLG
++    // display is of 1000 cd/m2; HLG's reference white, 0.75, comes out at 203)
++    if (result.color.transfer == AVCOL_TRC_ARIB_STD_B67)
++    {
++      AVMasteringDisplayMetadata* mdm = av_mastering_display_metadata_create_side_data(dstFrame);
++      if (mdm)
++      {
++        mdm->has_luminance = 1;
++        mdm->min_luminance = AVRational{0, 1};
++        mdm->max_luminance = AVRational{static_cast<int>(DVBRIDGE_HLG_NOMINAL_PEAK), 1};
++      }
++    }
++    sws->flags = SWS_BILINEAR;
++    sws->intent = SWS_INTENT_PERCEPTUAL;
++    const int res = sws_scale_frame(sws, dstFrame, srcFrame);
++    if (res < 0)
++      CLog::LogF(LOGWARNING, "sws_scale_frame to PQ failed ({})", res);
++    else
++      converted = true;
++  }
++  sws_free_context(&sws);
++  av_frame_free(&srcFrame);
++  av_frame_free(&dstFrame);
++  return converted;
++}
++
++// Hades: an HDR (PQ or HLG) capture to width x height 8-bit BGRA in SDR, its tones mapped as the SDR
++// output of Hades maps the picture (dvbridge_sdr_tone_new(): the BT.2390 curve with the knee of ITU-R
++// BT.2408, from the peak of CaptureSourcePeak(), to the reference white of 203 cd/m2). swscale then
++// maps the gamut (perceptually, as libplacebo does) and codes it in dstTransfer; it is told that the
++// picture was mastered at that white, so its own tone mapping (a spline, darker: libplacebo's default
++// curve, not the one of the SDR output) has nothing left to do.
++bool ConvertAsSdrOutput(const CaptureResult& result,
++                        const uint8_t* src0,
++                        unsigned int width,
++                        unsigned int height,
++                        uint8_t* buffer,
++                        AVColorTransferCharacteristic dstTransfer)
++{
++  std::vector<uint16_t> pq;
++  if (!ToPQ64(result, src0, pq))
++    return false;
++
++  const bool hlg = result.color.transfer == AVCOL_TRC_ARIB_STD_B67;
++  const AVMasteringDisplayMetadata& d = result.displayMetadata;
++  float xy[8];
++  const bool known = !hlg && result.hasDisplayMetadata && d.has_primaries;
++  if (known)
++  {
++    const AVRational q[8] = {d.display_primaries[0][0], d.display_primaries[0][1],
++                             d.display_primaries[1][0], d.display_primaries[1][1],
++                             d.display_primaries[2][0], d.display_primaries[2][1],
++                             d.white_point[0],          d.white_point[1]};
++    for (int i = 0; i < 8; ++i)
++      xy[i] = q[i].den ? static_cast<float>(av_q2d(q[i])) : 0.0f;
++  }
++  const float peak =
++      hlg ? DVBRIDGE_HLG_NOMINAL_PEAK : static_cast<float>(CaptureSourcePeak(result));
++  const float fall =
++      !hlg && result.hasLightMetadata ? static_cast<float>(result.lightMetadata.MaxFALL) : 0.0f;
++  dvbridge_sdr_tone* tone = dvbridge_sdr_tone_new(peak, 0.0f, fall, known ? xy : nullptr);
++  if (!tone)
++    return false;
++  // every pixel on its own, so the pixels are shared out among up to 8 threads (a 3840x2160
++  // capture is 8 million pixels, the mapping of one is some 30 powers); the same values either way
++  const auto map = [&pq, tone](size_t first, size_t last)
++  {
++    for (size_t i = first * 4; i < last * 4; i += 4)
++    {
++      float px[3] = {pq[i] / 65535.0f, pq[i + 1] / 65535.0f, pq[i + 2] / 65535.0f};
++      dvbridge_sdr_tone_pq(tone, px);
++      for (int c = 0; c < 3; c++)
++        pq[i + c] = static_cast<uint16_t>(std::lround(std::clamp(px[c], 0.0f, 1.0f) * 65535.0f));
++    }
++  };
++  const size_t count = pq.size() / 4;
++  const size_t workers =
++      count < 65536 ? 1 : std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8);
++  const size_t share = (count + workers - 1) / workers;
++  std::vector<std::thread> threads;
++  for (size_t w = 1; w < workers && w * share < count; ++w)
++  {
++    const size_t first = w * share, last = std::min(count, first + share);
++    try
++    {
++      threads.emplace_back(map, first, last);
++    }
++    catch (const std::system_error&)
++    {
++      map(first, last); // (no thread to be had: this one does that share)
++    }
++  }
++  map(0, std::min(count, share));
++  for (std::thread& thread : threads)
++    thread.join();
++  dvbridge_sdr_tone_free(tone);
++
++  CaptureResult mapped;
++  mapped.width = result.width;
++  mapped.height = result.height;
++  mapped.stride = static_cast<int>(result.width * 8);
++  mapped.format = AV_PIX_FMT_RGBA64LE;
++  mapped.color = result.color;
++  mapped.color.primaries = AVCOL_PRI_BT2020;
++  mapped.color.transfer = AVCOL_TRC_SMPTE2084;
++  mapped.color.range = AVCOL_RANGE_JPEG;
++  mapped.hasDisplayMetadata = true;
++  mapped.displayMetadata = {};
++  if (known)
++  {
++    std::memcpy(mapped.displayMetadata.display_primaries, d.display_primaries,
++                sizeof(d.display_primaries));
++    std::memcpy(mapped.displayMetadata.white_point, d.white_point, sizeof(d.white_point));
++    mapped.displayMetadata.has_primaries = 1;
++  }
++  mapped.displayMetadata.has_luminance = 1;
++  mapped.displayMetadata.min_luminance = AVRational{0, 1};
++  mapped.displayMetadata.max_luminance = AVRational{static_cast<int>(DVBRIDGE_SDR_WHITE), 1};
++  return ConvertColorManaged(mapped, reinterpret_cast<const uint8_t*>(pq.data()), width, height,
++                             buffer, dstTransfer);
++}
++#endif
++
+ } // namespace
+ 
+ bool CaptureCopyBGRA8(const CaptureResult& result,
+@@ -265,6 +432,11 @@ bool CaptureToBGRA(const CaptureResult& result,
+     return false;
+   const uint8_t* src0 = CaptureSrcRow0(lock.data(), result.stride, result.height);
+ 
++#if defined(HAVE_DVBRIDGE)
++  // (Hades: an HDR one as the SDR output maps it)
++  if (hdr)
++    return ConvertAsSdrOutput(result, src0, width, height, buffer, AVCOL_TRC_BT709);
++#endif
+   if (CaptureIsDeep(result.format) || hdr)
+     return ConvertColorManaged(result, src0, width, height, buffer);
+ 
+@@ -303,8 +475,13 @@ bool CaptureToSdrCopy(const CaptureResult& result, uint8_t* buffer)
+   CScopedCapturePixels lock(*result.pixels);
+   if (!lock.data())
+     return false;
++#if defined(HAVE_DVBRIDGE)
++  return ConvertAsSdrOutput(result, CaptureSrcRow0(lock.data(), result.stride, result.height),
++                            result.width, result.height, buffer, AVCOL_TRC_IEC61966_2_1);
++#else
+   return ConvertColorManaged(result, CaptureSrcRow0(lock.data(), result.stride, result.height),
+                              result.width, result.height, buffer, AVCOL_TRC_IEC61966_2_1);
++#endif
+ }
+ 
+ } // namespace CAPTURE
+diff --git a/xbmc/rendering/capture/CaptureConvert.h b/xbmc/rendering/capture/CaptureConvert.h
+index 55d6382..1801f36 100644
+--- a/xbmc/rendering/capture/CaptureConvert.h
++++ b/xbmc/rendering/capture/CaptureConvert.h
+@@ -30,7 +30,8 @@ bool CaptureCopyBGRA8(const CaptureResult& result,
+                       uint8_t* buffer);
+ 
+ //! \brief Convert a delivered capture to width x height 8-bit BGRA, tonemapping
+-//! HDR-tagged or high-depth captures to SDR (bookmark-thumbnail policy).
++//! HDR-tagged or high-depth captures to SDR (bookmark-thumbnail policy). (Hades: an HDR one as
++//! CaptureToSdrCopy() maps it, coded in BT.709.)
+ //! Runs on the consumer's thread, never the render thread; the buffer must
+ //! hold width * height * 4 bytes.
+ bool CaptureToBGRA(const CaptureResult& result,
+@@ -48,9 +49,11 @@ bool CaptureToBGRA(const CaptureResult& result,
+ double CaptureSourcePeak(const CaptureResult& result, bool* assumed = nullptr);
+ 
+ //! \brief Hades: the SDR copy of an HDR (PQ or HLG) capture: at its own size, 8-bit BGRA, tone
+-//! mapped to SDR (perceptual intent, the source peak of CaptureSourcePeak()) with BT.709
+-//! primaries and the sRGB transfer, the coding that picture viewers take for a picture without
+-//! colour tags, as the SDR screenshots of Kodi are tagged. The buffer must hold
++//! mapped to SDR as the SDR output of Hades maps the picture (with the DV bridge: its BT.2390 curve
++//! with the knee of ITU-R BT.2408, from the source peak of CaptureSourcePeak() to the reference
++//! white of 203 cd/m2, dvbridge_sdr_tone_new(); without it, swscale's perceptual intent), the gamut
++//! mapped perceptually to BT.709, and coded with the sRGB transfer, the coding that picture viewers
++//! take for a picture without colour tags, as the SDR screenshots of Kodi are tagged. The buffer must hold
+ //! width * height * 4 bytes. Runs on the consumer's thread, never the render thread.
+ bool CaptureToSdrCopy(const CaptureResult& result, uint8_t* buffer);
+ 
+-- 
+2.53.0
+

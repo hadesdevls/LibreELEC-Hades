@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+Date: Wed, 18 Nov 2026 15:04:29 -0800
+Subject: [PATCH] avcodec/rawdec: signal yuv2 as full range BT.601
+
+QuickTime Component Video is full range BT.601 (QTFF yuv2 conversion).
+Old limited-range yuv2 files can be read with -color_range tv before -i.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Michael Niedermayer <michael@niedermayer.cc>
+Assisted-by: Fairy
+Signed-off-by: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+(cherry picked from commit 2345da755e230a6d1b85a0e788cf644353084760)
+[Hades: BT.601 is signalled only for a picture of standard definition (at most
+1024 pixels wide and under 600 lines). Apple's TN2162 maps every 'yuv2' with
+scheme A, wide range, which is taken as it is; for the matrix of a file
+without its 'colr' extension it assumes matrix 6 (BT.601) only for the old
+files of 240 and 288 lines, and names none for a larger picture. Such a one
+keeps its matrix unspecified, and Kodi chooses it by the size of the picture
+as before (BT.709 from 1025 pixels wide or 600 lines: the same rule). The
+test fate-mov-yuv2-color-hd is added for it. The tests go in tests/fate/mov.mak
+before fate-mov-vfr-bframes-derived-duration, as upstream: 9.1 has not the test
+that comes before them there.]
+---
+ libavcodec/rawdec.c                   | 12 +++++++++++-
+ tests/fate/mov.mak                    | 26 ++++++++++++++++++++++++++
+ tests/ref/fate/mov-yuv2-color-colr    |  2 ++
+ tests/ref/fate/mov-yuv2-color-default |  2 ++
+ tests/ref/fate/mov-yuv2-color-hd      |  2 ++
+ tests/ref/fate/mov-yuv2-color-range   |  2 ++
+ 6 files changed, 45 insertions(+), 1 deletion(-)
+ create mode 100644 tests/ref/fate/mov-yuv2-color-colr
+ create mode 100644 tests/ref/fate/mov-yuv2-color-default
+ create mode 100644 tests/ref/fate/mov-yuv2-color-hd
+ create mode 100644 tests/ref/fate/mov-yuv2-color-range
+
+diff --git a/libavcodec/rawdec.c b/libavcodec/rawdec.c
+index c9d708b..9945c31 100644
+--- a/libavcodec/rawdec.c
++++ b/libavcodec/rawdec.c
+@@ -122,8 +122,18 @@ static av_cold int raw_init_decoder(AVCodecContext *avctx)
+         context->is_nut_pal8 = 1;
+ 
+     if (avctx->codec_tag == AV_RL32("yuv2") &&
+-        avctx->pix_fmt   == AV_PIX_FMT_YUYV422)
++        avctx->pix_fmt   == AV_PIX_FMT_YUYV422) {
+         context->is_yuv2 = 1;
++        /* QuickTime Component Video is full range BT.601 */
++        if (avctx->color_range == AVCOL_RANGE_UNSPECIFIED)
++            avctx->color_range = AVCOL_RANGE_JPEG;
++        /* (Hades) BT.601 for a picture of standard definition only: Apple's
++         * TN2162 assumes no matrix for a larger one without 'colr', which
++         * stays unspecified, and a player chooses by its size as before */
++        if (avctx->colorspace == AVCOL_SPC_UNSPECIFIED &&
++            avctx->width <= 1024 && avctx->height < 600)
++            avctx->colorspace = AVCOL_SPC_SMPTE170M;
++    }
+ 
+     return 0;
+ }
+diff --git a/tests/fate/mov.mak b/tests/fate/mov.mak
+index e467acd..c8b9e56 100644
+--- a/tests/fate/mov.mak
++++ b/tests/fate/mov.mak
+@@ -395,6 +395,32 @@ fate-mov-vfr: CMD = md5 -filter_complex testsrc=size=2x2:duration=1,setpts=N*N:s
+ fate-mov-vfr: CMP = oneline
+ fate-mov-vfr: REF = 1558b4a9398d8635783c93f84eb5a60d
+ 
++# yuv2 defaults to full range BT.601; a colr matrix or a decoder option still takes precedence.
++MOV_YUV2_FILTERS = COLOR FORMAT SCALE
++FATE_MOV_FFMPEG_FFPROBE-$(call FILTERDEMDECENCMUX, $(MOV_YUV2_FILTERS), MOV, RAWVIDEO, RAWVIDEO, MOV) \
++    += fate-mov-yuv2-color-default fate-mov-yuv2-color-range fate-mov-yuv2-color-hd
++FATE_MOV_FFMPEG_FFPROBE-$(call FILTERDEMDECENCMUX, $(MOV_YUV2_FILTERS) SETPARAMS, MOV, RAWVIDEO, RAWVIDEO, MOV) \
++    += fate-mov-yuv2-color-colr
++
++MOV_YUV2_SRC = color=c=black:s=32x32:r=1:d=1,format=yuv422p
++MOV_YUV2_COLR_SRC = $(MOV_YUV2_SRC),setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709
++MOV_YUV2_GEN = $(FFMPEG) -nostdin -v error -filter_complex $(1) \
++    -pix_fmt yuyv422 -color_range pc -c:v rawvideo -tag:v yuv2 \
++    -threads 1 -flags +bitexact -fflags +bitexact -f mov -y
++MOV_YUV2_PROBE = ffprobe$(PROGSSUF)$(EXESUF) -v error -bitexact \
++    -show_entries frame=color_range,color_space -of default=nw=1
++
++fate-mov-yuv2-color-default: CMD = run_with_temp \
++    "$(call MOV_YUV2_GEN,$(MOV_YUV2_SRC))" "$(MOV_YUV2_PROBE)" mov
++fate-mov-yuv2-color-colr: CMD = run_with_temp \
++    "$(call MOV_YUV2_GEN,$(MOV_YUV2_COLR_SRC))" "$(MOV_YUV2_PROBE)" mov
++fate-mov-yuv2-color-range: CMD = run_with_temp \
++    "$(call MOV_YUV2_GEN,$(MOV_YUV2_SRC))" "$(MOV_YUV2_PROBE) -color_range tv" mov
++# (Hades) a picture larger than standard definition: full range, its matrix unspecified
++MOV_YUV2_HD_SRC = color=c=black:s=1280x720:r=1:d=1,format=yuv422p
++fate-mov-yuv2-color-hd: CMD = run_with_temp \
++    "$(call MOV_YUV2_GEN,$(MOV_YUV2_HD_SRC))" "$(MOV_YUV2_PROBE)" mov
++
+ FATE_MOV_FFMPEG_FFPROBE-$(call ALLYES, COLOR_FILTER SETPTS_FILTER MPEG4_ENCODER \
+                                       MOV_MUXER MOV_DEMUXER FILE_PROTOCOL)      \
+                                       += fate-mov-vfr-bframes-derived-duration
+diff --git a/tests/ref/fate/mov-yuv2-color-colr b/tests/ref/fate/mov-yuv2-color-colr
+new file mode 100644
+index 0000000..7ae7990
+--- /dev/null
++++ b/tests/ref/fate/mov-yuv2-color-colr
+@@ -0,0 +1,2 @@
++color_range=pc
++color_space=bt709
+diff --git a/tests/ref/fate/mov-yuv2-color-default b/tests/ref/fate/mov-yuv2-color-default
+new file mode 100644
+index 0000000..5c9996a
+--- /dev/null
++++ b/tests/ref/fate/mov-yuv2-color-default
+@@ -0,0 +1,2 @@
++color_range=pc
++color_space=smpte170m
+diff --git a/tests/ref/fate/mov-yuv2-color-hd b/tests/ref/fate/mov-yuv2-color-hd
+new file mode 100644
+index 0000000..ca5dd19
+--- /dev/null
++++ b/tests/ref/fate/mov-yuv2-color-hd
+@@ -0,0 +1,2 @@
++color_range=pc
++color_space=unknown
+diff --git a/tests/ref/fate/mov-yuv2-color-range b/tests/ref/fate/mov-yuv2-color-range
+new file mode 100644
+index 0000000..72c0f47
+--- /dev/null
++++ b/tests/ref/fate/mov-yuv2-color-range
+@@ -0,0 +1,2 @@
++color_range=tv
++color_space=smpte170m
+-- 
+2.53.0
+

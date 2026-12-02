@@ -1,0 +1,1722 @@
+From cdead7be33f00eba73ed2802c1d3d7624fef9d12 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:31:44 +0000
+Subject: [PATCH] [guilib] 3D: interlaced for passive TVs and side by side with
+ each eye whole
+
+The preferred 3D mode is the one choice of how a 3D video goes out.
+Two outputs join it, next to Same as movie (the default, unchanged),
+side by side, over/under and the anaglyphs:
+
+- Interlaced, for passive 3D TVs, whose screen polarises every other
+  line for one eye. OpenGL ES had no interlaced at all. The frame is now
+  drawn top and bottom, each eye in its half, so that the video, Dolby
+  Vision rebuilt by the bridge, subtitles and their depth, and the
+  interface draw an eye as for over/under; before the frame is swapped
+  its lines are put in order (CStereoRowInterleave): the left eye on the
+  first line and every other one, the right eye on the lines between, as
+  Kodi's own interlaced does. Each line is copied whole in the format of
+  the window (8 and 10 bits, half float): nothing is scaled, blended or
+  dithered. It goes out in a 2D mode with no 3D signal, at the display's
+  own size (its preferred mode) at the refresh rate Kodi chose, where the
+  display has it: a display that scales the picture mixes the eyes.
+
+- Side by side, full width: each eye whole in a frame twice as wide, for
+  AR glasses (3840x1080, 3840x1200) and displays that take 7680x2160.
+  It is a pseudo mode (SPLIT_VERTICAL_FULL) resolved in SetStereoMode(),
+  which every way of choosing a mode goes through, so it stays through
+  seeks, stream changes and the next video as any choice of the user.
+  It is drawn side by side; the window system sets a 2D mode twice as
+  wide at the same refresh rate where the display has one, else it goes
+  out as side by side. In a frame at least three times as wide as tall
+  side by side always draws each eye whole, with the frame's own pixels
+  (it drew them twice as wide, which is right only for a display that
+  stretches a half to the whole width), and is sent with no 3D signal.
+
+Where an output cannot be made it falls back to what works and says so:
+no mode twice as wide, side by side; interlaced whose lines cannot be
+interleaved, the frame as drawn, top and bottom. The notification of the
+mode says what goes out, and kodi.log why.
+
+Every frame and mode that is not one of these is drawn as before, byte
+for byte (the rules moved to StereoOutputChoice.h, EyeOf() and
+CalibrationOfEye(), and are tested against a copy of the old code).
+The help of the preferred mode says what each choice is for, in English
+and in Spanish. GUI.SetStereoscopicMode and the builtin take
+"split_vertical_full".
+---
+ .../resources/strings.po                      |  18 ++
+ .../resource.language.en_gb/strings.po        |  18 ++
+ .../resource.language.es_ar/strings.po        |  18 ++
+ .../resource.language.es_es/strings.po        |  18 ++
+ .../resource.language.es_mx/strings.po        |  18 ++
+ system/settings/settings.xml                  |   2 +-
+ .../VideoRenderers/StereoDepthMeter.cpp       |   4 +-
+ xbmc/guilib/StereoOutputChoice.h              | 112 +++++++
+ xbmc/guilib/StereoscopicsManager.cpp          |  83 ++++-
+ xbmc/guilib/StereoscopicsManager.h            |   9 +
+ xbmc/interfaces/json-rpc/schema/methods.json  |   1 +
+ xbmc/rendering/RenderSystem.h                 |   7 +
+ xbmc/rendering/RenderSystemTypes.h            |   4 +
+ xbmc/settings/DisplaySettings.cpp             |   7 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   3 +
+ xbmc/utils/Stereo3DVideo.h                    |  11 +-
+ xbmc/windowing/GraphicContext.cpp             |  66 ++--
+ xbmc/windowing/WinSystem.h                    |  17 +
+ xbmc/windowing/gbm/CMakeLists.txt             |   4 +-
+ xbmc/windowing/gbm/StereoRowInterleave.cpp    | 294 ++++++++++++++++++
+ xbmc/windowing/gbm/StereoRowInterleave.h      |  81 +++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 170 +++++++++-
+ xbmc/windowing/gbm/WinSystemGbm.h             |  16 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  25 +-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  10 +
+ xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp |  60 ++++
+ xbmc/windowing/gbm/drm/DRMStereo.h            |  58 ++++
+ xbmc/windowing/gbm/drm/DRMUtils.cpp           |  14 +
+ xbmc/windowing/gbm/drm/DRMUtils.h             |   3 +
+ 29 files changed, 1071 insertions(+), 80 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/StereoRowInterleave.cpp
+ create mode 100644 xbmc/windowing/gbm/StereoRowInterleave.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 5f7adcc..6882a19 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -22581,6 +22581,24 @@ msgctxt "#62990"
+ msgid "Frame packing"
+ msgstr ""
+ 
++#. Hades: the stereoscopic 3D mode "side by side with each eye whole", in a mode twice as wide (StereoscopicsManager.cpp); translated in Estuary (#55530)
++#: xbmc/guilib/StereoscopicsManager.cpp
++msgctxt "#63530"
++msgid "Side by side, full width"
++msgstr ""
++
++#. Hades: the stereoscopic 3D mode interlaced, where Hades interleaves the lines (StereoscopicsManager.cpp); translated in Estuary (#55531)
++#: xbmc/guilib/StereoscopicsManager.cpp
++msgctxt "#63531"
++msgid "Interlaced (passive 3D TV)"
++msgstr ""
++
++#. Hades: description of setting "videoscreen.preferedstereoscopicmode" with label #36524 "Preferred mode", in place of #36540; translated in Estuary (#55532)
++#: system/settings/settings.xml
++msgctxt "#63532"
++msgid "How a 3D video goes to your display. Same as movie, the default, lets Hades choose: frame packing where your display takes it (each eye whole, as from a 3D Blu-ray player), else the layout of the video; the display is told, and switches to 3D by itself where it can. Side by side and Over / Under send that layout with its HDMI signal, also where frame packing would be possible: choose one if your display shows it better. Side by side, full width puts each eye whole in a picture twice as wide, with no 3D signal: for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160. Hades switches to such a mode where your display has one at the same refresh rate, else it sends side by side. Interlaced is for passive 3D TVs, whose glasses have no batteries: each eye on every other line of the screen, at the TV's own resolution, with no signal, so leave the TV in 2D. The anaglyph modes are for glasses with coloured lenses, on any display. Your choice stays through seeks, a change of track and the next video."
++msgstr ""
++
+ #. Description of setting with label #346 "Normalize levels on downmix"
+ #: settings/DisplaySettings.cpp
+ msgctxt "#36533"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 6f0b0ea..1d0014b 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7022,3 +7022,21 @@ msgid "Off (the default): sound that Hades decodes goes out in no more channels
+ msgctxt "#54990"
+ msgid "Frame packing"
+ msgstr ""
++
++#: xbmc/guilib/StereoscopicsManager.cpp
++#. Hades, the stereoscopic 3D mode "side by side with each eye whole", in a mode twice as wide (#63530 of the core)
++msgctxt "#55530"
++msgid "Side by side, full width"
++msgstr ""
++
++#: xbmc/guilib/StereoscopicsManager.cpp
++#. Hades, the stereoscopic 3D mode interlaced, where Hades interleaves the lines (#63531 of the core)
++msgctxt "#55531"
++msgid "Interlaced (passive 3D TV)"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades, description of setting "videoscreen.preferedstereoscopicmode" (#63532 of the core)
++msgctxt "#55532"
++msgid "How a 3D video goes to your display. Same as movie, the default, lets Hades choose: frame packing where your display takes it (each eye whole, as from a 3D Blu-ray player), else the layout of the video; the display is told, and switches to 3D by itself where it can. Side by side and Over / Under send that layout with its HDMI signal, also where frame packing would be possible: choose one if your display shows it better. Side by side, full width puts each eye whole in a picture twice as wide, with no 3D signal: for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160. Hades switches to such a mode where your display has one at the same refresh rate, else it sends side by side. Interlaced is for passive 3D TVs, whose glasses have no batteries: each eye on every other line of the screen, at the TV's own resolution, with no signal, so leave the TV in 2D. The anaglyph modes are for glasses with coloured lenses, on any display. Your choice stays through seeks, a change of track and the next video."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index aaf2dae..2f71ea0 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -6829,3 +6829,21 @@ msgstr "Desactivado (el valor por defecto): el sonido que decodifica Hades sale
+ msgctxt "#54990"
+ msgid "Frame packing"
+ msgstr "Frame packing"
++
++#: xbmc/guilib/StereoscopicsManager.cpp
++#. Hades, the stereoscopic 3D mode "side by side with each eye whole", in a mode twice as wide (#63530 of the core)
++msgctxt "#55530"
++msgid "Side by side, full width"
++msgstr "Lado a lado, ancho completo"
++
++#: xbmc/guilib/StereoscopicsManager.cpp
++#. Hades, the stereoscopic 3D mode interlaced, where Hades interleaves the lines (#63531 of the core)
++msgctxt "#55531"
++msgid "Interlaced (passive 3D TV)"
++msgstr "Entrelazado (TV 3D pasiva)"
++
++#: system/settings/settings.xml
++#. Hades, description of setting "videoscreen.preferedstereoscopicmode" (#63532 of the core)
++msgctxt "#55532"
++msgid "How a 3D video goes to your display. Same as movie, the default, lets Hades choose: frame packing where your display takes it (each eye whole, as from a 3D Blu-ray player), else the layout of the video; the display is told, and switches to 3D by itself where it can. Side by side and Over / Under send that layout with its HDMI signal, also where frame packing would be possible: choose one if your display shows it better. Side by side, full width puts each eye whole in a picture twice as wide, with no 3D signal: for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160. Hades switches to such a mode where your display has one at the same refresh rate, else it sends side by side. Interlaced is for passive 3D TVs, whose glasses have no batteries: each eye on every other line of the screen, at the TV's own resolution, with no signal, so leave the TV in 2D. The anaglyph modes are for glasses with coloured lenses, on any display. Your choice stays through seeks, a change of track and the next video."
++msgstr "Cómo llega un video 3D a tu pantalla. Igual que la película, el valor predeterminado, deja elegir a Hades: frame packing donde tu pantalla lo admite (cada ojo entero, como desde un reproductor de Blu-ray 3D) y, si no, la disposición del video; se le avisa a la pantalla, que pasa a 3D sola donde puede. Lado a lado y Por encima / por abajo envían esa disposición con su señal HDMI, también donde se podría usar frame packing: elegí una si tu pantalla la muestra mejor. Lado a lado, ancho completo pone cada ojo entero en una imagen el doble de ancha, sin señal 3D: para anteojos de realidad aumentada (3840x1080 o 3840x1200) y pantallas que admiten 7680x2160. Hades cambia a ese modo donde tu pantalla lo tiene con la misma frecuencia de actualización y, si no, envía lado a lado. Entrelazado es para televisores 3D pasivos, cuyos anteojos no llevan pilas: cada ojo en una de cada dos líneas de la pantalla, a la resolución propia del televisor y sin señal, así que dejá el televisor en 2D. Los modos anaglifo son para anteojos con lentes de colores, en cualquier pantalla. Tu elección se mantiene al saltar, al cambiar de pista y en el video siguiente."
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 7dc96ac..5f746a4 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -6837,3 +6837,21 @@ msgstr "Desactivado (el valor por defecto): el sonido que decodifica Hades sale
+ msgctxt "#54990"
+ msgid "Frame packing"
+ msgstr "Frame packing"
++
++#: xbmc/guilib/StereoscopicsManager.cpp
++#. Hades, the stereoscopic 3D mode "side by side with each eye whole", in a mode twice as wide (#63530 of the core)
++msgctxt "#55530"
++msgid "Side by side, full width"
++msgstr "Lado a lado, ancho completo"
++
++#: xbmc/guilib/StereoscopicsManager.cpp
++#. Hades, the stereoscopic 3D mode interlaced, where Hades interleaves the lines (#63531 of the core)
++msgctxt "#55531"
++msgid "Interlaced (passive 3D TV)"
++msgstr "Entrelazado (TV 3D pasiva)"
++
++#: system/settings/settings.xml
++#. Hades, description of setting "videoscreen.preferedstereoscopicmode" (#63532 of the core)
++msgctxt "#55532"
++msgid "How a 3D video goes to your display. Same as movie, the default, lets Hades choose: frame packing where your display takes it (each eye whole, as from a 3D Blu-ray player), else the layout of the video; the display is told, and switches to 3D by itself where it can. Side by side and Over / Under send that layout with its HDMI signal, also where frame packing would be possible: choose one if your display shows it better. Side by side, full width puts each eye whole in a picture twice as wide, with no 3D signal: for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160. Hades switches to such a mode where your display has one at the same refresh rate, else it sends side by side. Interlaced is for passive 3D TVs, whose glasses have no batteries: each eye on every other line of the screen, at the TV's own resolution, with no signal, so leave the TV in 2D. The anaglyph modes are for glasses with coloured lenses, on any display. Your choice stays through seeks, a change of track and the next video."
++msgstr "Cómo llega un vídeo 3D a tu pantalla. Igual que la película, el valor por defecto, deja elegir a Hades: frame packing donde tu pantalla lo admite (cada ojo entero, como desde un reproductor de Blu-ray 3D) y, si no, la disposición del vídeo; se le avisa a la pantalla, que pasa a 3D sola donde puede. Lado a lado y Por encima / por abajo envían esa disposición con su señal HDMI, también donde se podría usar frame packing: elige una si tu pantalla la muestra mejor. Lado a lado, ancho completo pone cada ojo entero en una imagen el doble de ancha, sin señal 3D: para gafas de realidad aumentada (3840x1080 o 3840x1200) y pantallas que admiten 7680x2160. Hades cambia a ese modo donde tu pantalla lo tiene con la misma frecuencia de refresco y, si no, envía lado a lado. Entrelazado es para televisores 3D pasivos, cuyas gafas no llevan pilas: cada ojo en una de cada dos líneas de la pantalla, a la resolución propia del televisor y sin señal, así que deja el televisor en 2D. Los modos anaglifo son para gafas con cristales de colores, en cualquier pantalla. Tu elección se mantiene al saltar, al cambiar de pista y en el vídeo siguiente."
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 11c4970..aeb778e 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -6837,3 +6837,21 @@ msgstr "Desactivado (el valor por defecto): el sonido que decodifica Hades sale
+ msgctxt "#54990"
+ msgid "Frame packing"
+ msgstr "Frame packing"
++
++#: xbmc/guilib/StereoscopicsManager.cpp
++#. Hades, the stereoscopic 3D mode "side by side with each eye whole", in a mode twice as wide (#63530 of the core)
++msgctxt "#55530"
++msgid "Side by side, full width"
++msgstr "Lado a lado, ancho completo"
++
++#: xbmc/guilib/StereoscopicsManager.cpp
++#. Hades, the stereoscopic 3D mode interlaced, where Hades interleaves the lines (#63531 of the core)
++msgctxt "#55531"
++msgid "Interlaced (passive 3D TV)"
++msgstr "Entrelazado (TV 3D pasiva)"
++
++#: system/settings/settings.xml
++#. Hades, description of setting "videoscreen.preferedstereoscopicmode" (#63532 of the core)
++msgctxt "#55532"
++msgid "How a 3D video goes to your display. Same as movie, the default, lets Hades choose: frame packing where your display takes it (each eye whole, as from a 3D Blu-ray player), else the layout of the video; the display is told, and switches to 3D by itself where it can. Side by side and Over / Under send that layout with its HDMI signal, also where frame packing would be possible: choose one if your display shows it better. Side by side, full width puts each eye whole in a picture twice as wide, with no 3D signal: for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160. Hades switches to such a mode where your display has one at the same refresh rate, else it sends side by side. Interlaced is for passive 3D TVs, whose glasses have no batteries: each eye on every other line of the screen, at the TV's own resolution, with no signal, so leave the TV in 2D. The anaglyph modes are for glasses with coloured lenses, on any display. Your choice stays through seeks, a change of track and the next video."
++msgstr "Cómo llega un video 3D a tu pantalla. Igual que en película, el valor predeterminado, deja elegir a Hades: frame packing donde tu pantalla lo admite (cada ojo completo, como desde un reproductor de Blu-ray 3D) y, si no, la disposición del video; se le avisa a la pantalla, que pasa a 3D sola donde puede. Lado a lado y Sobre / Bajo envían esa disposición con su señal HDMI, también donde se podría usar frame packing: elige una si tu pantalla la muestra mejor. Lado a lado, ancho completo pone cada ojo completo en una imagen el doble de ancha, sin señal 3D: para lentes de realidad aumentada (3840x1080 o 3840x1200) y pantallas que admiten 7680x2160. Hades cambia a ese modo donde tu pantalla lo tiene con la misma frecuencia de actualización y, si no, envía lado a lado. Entrelazado es para televisiones 3D pasivas, cuyos lentes no llevan pilas: cada ojo en una de cada dos líneas de la pantalla, a la resolución propia de la televisión y sin señal, así que deja la televisión en 2D. Los modos anaglifo son para lentes con micas de colores, en cualquier pantalla. Tu elección se mantiene al saltar, al cambiar de pista y en el video siguiente."
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index fbdf816..36e9542 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3692,7 +3692,7 @@
+           </constraints>
+           <control type="list" format="integer"/>
+         </setting>
+-        <setting id="videoscreen.preferedstereoscopicmode" parent="videoscreen.stereoscopicmode" type="integer" label="36524" help="36540">
++        <setting id="videoscreen.preferedstereoscopicmode" parent="videoscreen.stereoscopicmode" type="integer" label="36524" help="63532">
+           <level>2</level>
+           <default>100</default> <!-- ENUM RENDER_STEREO_MODE_AUTO -->
+           <constraints>
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.cpp
+index c85c023..08c1988 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.cpp
+@@ -35,9 +35,11 @@ constexpr double COPY_EVERY = 0.075;
+ constexpr float AREA_ACROSS = 0.08f;
+ constexpr float AREA_DOWN = 0.04f;
+ 
++// (Hades: interlaced too, drawn as over/under: CRenderSystemBase::DrawsInterlacedAsTopAndBottom())
+ bool Split(RenderStereoMode mode)
+ {
+-  return mode == RenderStereoMode::SPLIT_HORIZONTAL || mode == RenderStereoMode::SPLIT_VERTICAL;
++  return mode == RenderStereoMode::SPLIT_HORIZONTAL || mode == RenderStereoMode::SPLIT_VERTICAL ||
++         mode == RenderStereoMode::INTERLACED;
+ }
+ 
+ bool Anaglyph(RenderStereoMode mode)
+diff --git a/xbmc/guilib/StereoOutputChoice.h b/xbmc/guilib/StereoOutputChoice.h
+index e0f1baa..e6f6dab 100644
+--- a/xbmc/guilib/StereoOutputChoice.h
++++ b/xbmc/guilib/StereoOutputChoice.h
+@@ -44,4 +44,116 @@ constexpr bool DrawnForFramePacking(RenderStereoMode applied, RenderStereoMode w
+   return applied == RenderStereoMode::SPLIT_HORIZONTAL &&
+          wanted == RenderStereoMode::SPLIT_VERTICAL;
+ }
++
++/*!
++ * \brief (Hades) The layout drawn for a mode asked for: side by side with each eye whole
++ * (SPLIT_VERTICAL_FULL, which says how it goes out) is drawn side by side; every other is drawn as
++ * it is (the automatic mode is resolved before)
++ */
++constexpr RenderStereoMode DrawnFor(RenderStereoMode asked)
++{
++  return asked == RenderStereoMode::SPLIT_VERTICAL_FULL ? RenderStereoMode::SPLIT_VERTICAL : asked;
++}
++
++/*!
++ * \brief (Hades) Whether a frame holds two whole pictures side by side: one at least three times as
++ * wide as it is tall (3840x1080, 3840x1200, 5120x1440, 7680x2160)
++ *
++ * Each half of it is an eye of its own shape, shown as it is: AR glasses show each half to one eye,
++ * and a display that takes 7680x2160 side by side does the same. A half of an ordinary frame (side
++ * by side (half)) is stretched by the display to the whole width, which is why the eyes of side by
++ * side are drawn with pixels twice as wide (CGraphicContext::GetResInfo()); in such a frame they are
++ * drawn with the frame's own. No ordinary picture is that wide (2.76:1, the widest film format, is
++ * less), so a frame of such a mode is one for two pictures.
++ */
++constexpr bool WholeEyesFrame(int width, int height)
++{
++  return height > 0 && width >= 3 * height;
++}
++
++/*!
++ * \brief (Hades) Whether the eyes are drawn one above the other: over/under, and interlaced where its
++ * lines are interleaved when the frame goes out (CRenderSystemBase::DrawsInterlacedAsTopAndBottom())
++ */
++constexpr bool DrawnTopAndBottom(RenderStereoMode drawn, bool interlacedAsTopAndBottom)
++{
++  return drawn == RenderStereoMode::SPLIT_HORIZONTAL ||
++         (interlacedAsTopAndBottom && drawn == RenderStereoMode::INTERLACED);
++}
++
++/*!
++ * \brief (Hades) The part of a frame that one eye is drawn in, as CGraphicContext::GetResInfo() tells
++ * it: half the lines one above the other, half the columns side by side, its pixels as the display
++ * shows them
++ * \tparam Info RESOLUTION_INFO
++ * \param flagTopAndBottom, flagSideBySide D3DPRESENTFLAG_MODE3DTB and D3DPRESENTFLAG_MODE3DSBS: set
++ *        where the frame is one of a mode with that layout, whose pixels are those of an eye already
++ */
++template<typename Info>
++void EyeOf(Info& info,
++           RenderStereoMode drawn,
++           bool interlacedAsTopAndBottom,
++           unsigned int flagTopAndBottom,
++           unsigned int flagSideBySide)
++{
++  if (DrawnTopAndBottom(drawn, interlacedAsTopAndBottom))
++  {
++    if ((info.dwFlags & flagTopAndBottom) == 0)
++    {
++      info.fPixelRatio /= 2;
++      info.iBlanking = 0;
++      info.dwFlags |= flagTopAndBottom;
++    }
++    info.iHeight = (info.iHeight - info.iBlanking) / 2;
++    info.Overscan.top /= 2;
++    info.Overscan.bottom = (info.Overscan.bottom - info.iBlanking) / 2;
++    info.iSubtitles = (info.iSubtitles - info.iBlanking) / 2;
++  }
++
++  if (drawn == RenderStereoMode::SPLIT_VERTICAL)
++  {
++    if ((info.dwFlags & flagSideBySide) == 0)
++    {
++      // (each eye whole in a frame twice as wide, of no 3D layout: its pixels are the frame's)
++      if ((info.dwFlags & flagTopAndBottom) != 0 ||
++          !WholeEyesFrame(info.iScreenWidth, info.iScreenHeight))
++        info.fPixelRatio *= 2;
++      info.iBlanking = 0;
++      info.dwFlags |= flagSideBySide;
++    }
++    info.iWidth = (info.iWidth - info.iBlanking) / 2;
++    info.Overscan.left /= 2;
++    info.Overscan.right = (info.Overscan.right - info.iBlanking) / 2;
++  }
++}
++
++/*!
++ * \brief (Hades) What a calibration made in the part of one eye (EyeOf()) is of the whole frame, as
++ * CGraphicContext::SetResInfo() keeps it
++ * \param frame the frame's information, with the eye's calibration copied into it already
++ * \param eye the eye's information that was calibrated
++ */
++template<typename Info>
++void CalibrationOfEye(Info& frame,
++                      const Info& eye,
++                      unsigned int flagTopAndBottom,
++                      unsigned int flagSideBySide)
++{
++  if (eye.dwFlags & flagSideBySide)
++  {
++    frame.Overscan.right = eye.Overscan.right * 2 + eye.iBlanking;
++    if ((frame.dwFlags & flagSideBySide) == 0 &&
++        ((frame.dwFlags & flagTopAndBottom) != 0 ||
++         !WholeEyesFrame(frame.iScreenWidth, frame.iScreenHeight)))
++      frame.fPixelRatio /= 2.0f;
++  }
++
++  if (eye.dwFlags & flagTopAndBottom)
++  {
++    frame.Overscan.bottom = eye.Overscan.bottom * 2 + eye.iBlanking;
++    frame.iSubtitles = eye.iSubtitles * 2 + eye.iBlanking;
++    if ((frame.dwFlags & flagTopAndBottom) == 0)
++      frame.fPixelRatio *= 2.0f;
++  }
++}
+ } // namespace KODI::GUILIB::STEREO_OUTPUT
+diff --git a/xbmc/guilib/StereoscopicsManager.cpp b/xbmc/guilib/StereoscopicsManager.cpp
+index a6c6e44..bfc167c 100644
+--- a/xbmc/guilib/StereoscopicsManager.cpp
++++ b/xbmc/guilib/StereoscopicsManager.cpp
+@@ -42,6 +42,7 @@
+ #include "windowing/WinSystem.h"
+ 
+ #include <stdlib.h>
++#include <utility>
+ 
+ struct StereoModeMap
+ {
+@@ -71,6 +72,9 @@ static const struct StereoModeMap VideoModeToGuiModeMap[] = {
+ static const struct StereoModeMap StringToGuiModeMap[] = {
+     {"off", RenderStereoMode::OFF},
+     {"split_vertical", RenderStereoMode::SPLIT_VERTICAL},
++    // Hades: side by side with each eye whole (StereoOutputChoice.h)
++    {"split_vertical_full", RenderStereoMode::SPLIT_VERTICAL_FULL},
++    {"side_by_side_full", RenderStereoMode::SPLIT_VERTICAL_FULL}, // alias
+     {"side_by_side", RenderStereoMode::SPLIT_VERTICAL}, // alias
+     {"sbs", RenderStereoMode::SPLIT_VERTICAL}, // alias
+     {"split_horizontal", RenderStereoMode::SPLIT_HORIZONTAL},
+@@ -133,6 +137,13 @@ void CStereoscopicsManager::SetStereoMode(const RenderStereoMode mode)
+   if (mode == RenderStereoMode::AUTO)
+     applyMode = GetStereoModeOfPlayingVideo();
+ 
++  // Hades: side by side with each eye whole is drawn side by side, and goes out in a mode twice as
++  // wide where the display has one (CWinSystem::SetStereoWholeEyes()); anything else asks for none
++  const bool wholeEyes = mode == RenderStereoMode::SPLIT_VERTICAL_FULL;
++  applyMode = KODI::GUILIB::STEREO_OUTPUT::DrawnFor(applyMode);
++  const bool wholeEyesChanged = std::exchange(m_wholeEyesAsked, wholeEyes) != wholeEyes;
++  m_wholeEyesShown = CServiceBroker::GetWinSystem()->SetStereoWholeEyes(wholeEyes);
++
+   // Hades: a display takes frame packing, the layout that keeps every line of both eyes, only
+   // with the eyes one above the other. Side by side of the automatic mode (the video's own) is
+   // drawn one above the other where the window system says that this gives frame packing. The
+@@ -153,10 +164,32 @@ void CStereoscopicsManager::SetStereoMode(const RenderStereoMode mode)
+         CLog::Log(LOGINFO,
+                   "StereoscopicsManager: side by side as chosen (not the automatic mode): it is "
+                   "drawn and sent side by side, also where the display takes frame packing");
++      // (Hades: a change of the setting from here: OnSettingChanged())
++      m_settingFromHere = true;
+       m_settings->SetInt(CSettings::SETTING_VIDEOSCREEN_STEREOSCOPICMODE,
+                          static_cast<int>(applyMode));
++      m_settingFromHere = false;
+     }
+   }
++  // Hades: side by side drawn as before, asked to go out with each eye whole or no longer: the same
++  // layout in another mode, for which the resolution is set once more (UpdateStereoOutput()), and
++  // said
++  else if (wholeEyesChanged && applyMode == currentMode &&
++           applyMode == RenderStereoMode::SPLIT_VERTICAL)
++  {
++    CLog::Log(LOGINFO, "StereoscopicsManager: side by side {}",
++              wholeEyes ? (m_wholeEyesShown ? "with each eye whole, in a mode twice as wide"
++                                            : "with each eye whole asked, but the display has no "
++                                              "mode twice as wide at this refresh rate")
++                        : "as half of the width each, no longer with each eye whole");
++    CServiceBroker::GetAppMessenger()->PostMsg(
++        TMSG_SETVIDEORESOLUTION,
++        static_cast<int>(CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution()), 1);
++    CGUIDialogKaiToast::QueueNotification(
++        CGUIDialogKaiToast::Info,
++        CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36501),
++        LabelOfOutput(applyMode));
++  }
+ }
+ 
+ RenderStereoMode CStereoscopicsManager::GetNextSupportedStereoMode(
+@@ -247,7 +280,21 @@ RenderStereoMode CStereoscopicsManager::GetStereoModeByUserChoice() const
+       selectableModes.push_back(selectableMode);
+       const std::string label = GetLabelForStereoMode(static_cast<RenderStereoMode>(i));
+       pDlgSelect->Add(label);
+-      if (mode == selectableMode)
++      // (Hades: side by side with each eye whole, where it was asked for, is the one selected)
++      if (mode == selectableMode &&
++          !(selectableMode == RenderStereoMode::SPLIT_VERTICAL && m_wholeEyesAsked))
++        pDlgSelect->SetSelected(label);
++    }
++
++    // Hades: side by side with each eye whole after side by side, where the window system has it
++    if (i == static_cast<int>(RenderStereoMode::SPLIT_VERTICAL) &&
++        CServiceBroker::GetWinSystem()->OffersStereoWholeEyes() &&
++        CServiceBroker::GetRenderSystem()->SupportsStereo(RenderStereoMode::SPLIT_VERTICAL))
++    {
++      selectableModes.push_back(RenderStereoMode::SPLIT_VERTICAL_FULL);
++      const std::string label = GetLabelForStereoMode(RenderStereoMode::SPLIT_VERTICAL_FULL);
++      pDlgSelect->Add(label);
++      if (mode == RenderStereoMode::SPLIT_VERTICAL && m_wholeEyesAsked)
+         pDlgSelect->SetSelected(label);
+     }
+ 
+@@ -298,8 +345,16 @@ std::string CStereoscopicsManager::GetLabelForStereoMode(const RenderStereoMode
+       msgId = 36510;
+       break;
+     case RenderStereoMode::INTERLACED:
++      // Hades: for a passive 3D TV, where Hades interleaves the lines itself
++      // (CRenderSystemBase::DrawsInterlacedAsTopAndBottom())
++      if (CServiceBroker::GetRenderSystem() &&
++          CServiceBroker::GetRenderSystem()->DrawsInterlacedAsTopAndBottom())
++        return CGUIUtils::GetHadesString(63531, 55531);
+       msgId = 36507;
+       break;
++    case RenderStereoMode::SPLIT_VERTICAL_FULL:
++      // Hades: side by side with each eye whole (StereoOutputChoice.h)
++      return CGUIUtils::GetHadesString(63530, 55530);
+     case RenderStereoMode::CHECKERBOARD:
+       msgId = 36511;
+       break;
+@@ -413,6 +468,13 @@ void CStereoscopicsManager::OnSettingChanged(const std::shared_ptr<const CSettin
+ 
+   if (settingId == CSettings::SETTING_VIDEOSCREEN_STEREOSCOPICMODE)
+   {
++    // Hades: a mode set elsewhere than SetStereoMode() (the list of the current mode, JSON-RPC) asks
++    // for no output of side by side with each eye whole
++    if (!m_settingFromHere && m_wholeEyesAsked)
++    {
++      m_wholeEyesAsked = false;
++      m_wholeEyesShown = CServiceBroker::GetWinSystem()->SetStereoWholeEyes(false);
++    }
+     RenderStereoMode mode = GetStereoMode();
+     CLog::Log(LOGDEBUG, "StereoscopicsManager: stereo mode setting changed to {}",
+               ConvertGuiStereoModeToString(mode));
+@@ -551,18 +613,27 @@ void CStereoscopicsManager::ApplyStereoMode(const RenderStereoMode mode, bool no
+       }
+     }
+ 
+-    // Hades: over/under drawn for frame packing is said as frame packing, what goes to the
+-    // display (STEREO_OUTPUT::DrawnForFramePacking())
++    // Hades: over/under drawn for frame packing is said as frame packing, and side by side with each
++    // eye whole as such, what goes to the display (LabelOfOutput())
+     if (notify)
+       CGUIDialogKaiToast::QueueNotification(
+           CGUIDialogKaiToast::Info,
+           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36501),
+-          mode == RenderStereoMode::SPLIT_HORIZONTAL && m_drawnForFramePacking
+-              ? CGUIUtils::GetHadesString(62990, 54990)
+-              : GetLabelForStereoMode(mode));
++          LabelOfOutput(mode));
+   }
+ }
+ 
++std::string CStereoscopicsManager::LabelOfOutput(RenderStereoMode mode) const
++{
++  // (STEREO_OUTPUT::DrawnForFramePacking())
++  if (mode == RenderStereoMode::SPLIT_HORIZONTAL && m_drawnForFramePacking)
++    return CGUIUtils::GetHadesString(62990, 54990);
++  // (CWinSystem::SetStereoWholeEyes(): asked, and possible for the resolution of the video)
++  if (mode == RenderStereoMode::SPLIT_VERTICAL && m_wholeEyesShown)
++    return GetLabelForStereoMode(RenderStereoMode::SPLIT_VERTICAL_FULL);
++  return GetLabelForStereoMode(mode);
++}
++
+ std::string CStereoscopicsManager::GetVideoStereoMode() const
+ {
+   std::string playerMode;
+diff --git a/xbmc/guilib/StereoscopicsManager.h b/xbmc/guilib/StereoscopicsManager.h
+index 13bba09..2bdf99d 100644
+--- a/xbmc/guilib/StereoscopicsManager.h
++++ b/xbmc/guilib/StereoscopicsManager.h
+@@ -81,6 +81,9 @@ private:
+   void SetStereoModeByUser(const RenderStereoMode mode);
+ 
+   void ApplyStereoMode(const RenderStereoMode mode, bool notify = true);
++  //! Hades: the name of a mode applied as it goes to the display (frame packing, side by side with
++  //! each eye whole), for the notification
++  std::string LabelOfOutput(RenderStereoMode mode) const;
+   void OnPlaybackStopped(void);
+ 
+   /**
+@@ -99,4 +102,10 @@ private:
+   RenderStereoMode m_lastStereoModeSetByUser;
+   //! Hades: over/under is drawn in place of side by side for frame packing (SetStereoMode())
+   bool m_drawnForFramePacking{false};
++  //! Hades: side by side with each eye whole is asked for (SetStereoMode()), and goes out so for the
++  //! resolution of the video now (CWinSystem::SetStereoWholeEyes())
++  bool m_wholeEyesAsked{false};
++  bool m_wholeEyesShown{false};
++  //! Hades: SetStereoMode() changes the setting of the mode (OnSettingChanged())
++  bool m_settingFromHere{false};
+ };
+diff --git a/xbmc/interfaces/json-rpc/schema/methods.json b/xbmc/interfaces/json-rpc/schema/methods.json
+index 9bf0f92..c120a7c 100644
+--- a/xbmc/interfaces/json-rpc/schema/methods.json
++++ b/xbmc/interfaces/json-rpc/schema/methods.json
+@@ -5567,6 +5567,7 @@
+           "select",
+           "off",
+           "split_vertical",
++          "split_vertical_full",
+           "split_horizontal",
+           "row_interleaved",
+           "hardware_based",
+diff --git a/xbmc/rendering/RenderSystem.h b/xbmc/rendering/RenderSystem.h
+index 5b8f232..aedd99b 100644
+--- a/xbmc/rendering/RenderSystem.h
++++ b/xbmc/rendering/RenderSystem.h
+@@ -96,6 +96,13 @@ public:
+   const std::string& GetRenderVersionString() const { return m_RenderVersion; }
+   virtual bool SupportsNPOT(bool dxt) const;
+   virtual bool SupportsStereo(RenderStereoMode mode) const;
++  /*!
++   * \brief Hades: whether interlaced (RenderStereoMode::INTERLACED) is drawn as over/under, each eye
++   *        in its half of the frame, and the lines of the two halves are interleaved when the frame
++   *        goes out (GBM with OpenGL ES 3: CStereoRowInterleave). Else Kodi's own way, where the render
++   *        system has one: each eye drawn through a mask of lines.
++   */
++  virtual bool DrawsInterlacedAsTopAndBottom() const { return false; }
+   unsigned int GetMaxTextureSize() const { return m_maxTextureSize; }
+   unsigned int GetMinDXTPitch() const { return m_minDXTPitch; }
+ 
+diff --git a/xbmc/rendering/RenderSystemTypes.h b/xbmc/rendering/RenderSystemTypes.h
+index 38fce27..613366c 100644
+--- a/xbmc/rendering/RenderSystemTypes.h
++++ b/xbmc/rendering/RenderSystemTypes.h
+@@ -31,5 +31,9 @@ enum class RenderStereoMode
+ 
+   // Pseudo modes
+   AUTO = 100,
++  //! Hades: side by side with each eye whole, in a mode twice as wide as a picture (AR glasses at
++  //! 3840x1080 or 3840x1200, a display that takes 7680x2160): chosen by the user, drawn as
++  //! SPLIT_VERTICAL (KODI::GUILIB::STEREO_OUTPUT::DrawnFor())
++  SPLIT_VERTICAL_FULL = 101,
+   UNDEFINED = 999,
+ };
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 45d7cf7..2ea0dd6 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -1232,6 +1232,13 @@ void CDisplaySettings::SettingOptionsPreferredStereoscopicViewModesFiller(
+     // also skip "mono" mode which is no real stereoscopic mode
+     if (mode != RenderStereoMode::MONO && CServiceBroker::GetRenderSystem()->SupportsStereo(mode))
+       list.emplace_back(stereoscopicsManager.GetLabelForStereoMode(mode), i);
++    // Hades: side by side with each eye whole after side by side, where the window system has it
++    if (mode == RenderStereoMode::SPLIT_VERTICAL &&
++        CServiceBroker::GetWinSystem()->OffersStereoWholeEyes() &&
++        CServiceBroker::GetRenderSystem()->SupportsStereo(mode))
++      list.emplace_back(
++          stereoscopicsManager.GetLabelForStereoMode(RenderStereoMode::SPLIT_VERTICAL_FULL),
++          static_cast<int>(RenderStereoMode::SPLIT_VERTICAL_FULL));
+   }
+ }
+ 
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index aefb159..d26f497 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -667,6 +667,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // ... its value "Automatic, keep 2160p"
+   if (labelId == 62873)
+     return CGUIUtils::GetHadesString(62873, 54952);
++  // the help of the preferred 3D mode (System > Display), with the outputs of 1.3
++  if (labelId == 63532)
++    return CGUIUtils::GetHadesString(63532, 55532);
+   // the engine of native Dolby Vision output (System > Display): the group, labels, help, values
+   if (labelId >= 59964 && labelId <= 59977)
+     return CGUIUtils::GetHadesString(labelId, 51900 + (labelId - 59964));
+diff --git a/xbmc/utils/Stereo3DVideo.h b/xbmc/utils/Stereo3DVideo.h
+index 86ca416..8ed1afc 100644
+--- a/xbmc/utils/Stereo3DVideo.h
++++ b/xbmc/utils/Stereo3DVideo.h
+@@ -184,18 +184,21 @@ constexpr const char* ByCode(Choice choice, HdrIn3D display, bool hdrVideo, bool
+ }
+ 
+ //! The ways of Kodi of showing a 3D picture that put both eyes into one picture, each eye drawn
+-//! through a mask (the colours of anaglyph glasses, lines or squares of the screen)
++//! through a mask (the colours of anaglyph glasses, squares of the screen)
++//! (Hades: not interlaced, which the window system of GBM, the one Hades is built with, draws as
++//! over/under and interleaves as the frame goes out: CRenderSystemBase::DrawsInterlacedAsTopAndBottom())
+ constexpr bool MixesEyes(RenderStereoMode mode)
+ {
+   return mode == RenderStereoMode::ANAGLYPH_RED_CYAN ||
+          mode == RenderStereoMode::ANAGLYPH_GREEN_MAGENTA ||
+-         mode == RenderStereoMode::ANAGLYPH_YELLOW_BLUE || mode == RenderStereoMode::INTERLACED ||
+-         mode == RenderStereoMode::CHECKERBOARD || mode == RenderStereoMode::HARDWAREBASED;
++         mode == RenderStereoMode::ANAGLYPH_YELLOW_BLUE || mode == RenderStereoMode::CHECKERBOARD ||
++         mode == RenderStereoMode::HARDWAREBASED;
+ }
+ 
+ constexpr bool SplitsEyes(RenderStereoMode mode)
+ {
+-  return mode == RenderStereoMode::SPLIT_HORIZONTAL || mode == RenderStereoMode::SPLIT_VERTICAL;
++  return mode == RenderStereoMode::SPLIT_HORIZONTAL || mode == RenderStereoMode::SPLIT_VERTICAL ||
++         mode == RenderStereoMode::INTERLACED;
+ }
+ 
+ /*!
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index d92f1c2..0b3f4bb 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -14,6 +14,7 @@
+ #include "application/ApplicationPlayer.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "guilib/StereoOutputChoice.h"
+ #include "guilib/TextureManager.h"
+ #include "guilib/gui3d.h"
+ #include "input/InputManager.h"
+@@ -250,11 +251,23 @@ void CGraphicContext::RestoreViewPort()
+   UpdateCameraPosition(m_cameras.top(), m_stereoFactors.top());
+ }
+ 
++namespace
++{
++// Hades: the render system draws interlaced as over/under, and its lines are interleaved as the frame
++// goes out (CRenderSystemBase::DrawsInterlacedAsTopAndBottom())
++bool InterlacedAsTopAndBottom()
++{
++  const auto renderSystem = CServiceBroker::GetRenderSystem();
++  return renderSystem && renderSystem->DrawsInterlacedAsTopAndBottom();
++}
++} // namespace
++
+ CPoint CGraphicContext::StereoCorrection(const CPoint &point) const
+ {
+   CPoint res(point);
+ 
+-  if (m_stereoMode == RenderStereoMode::SPLIT_HORIZONTAL)
++  // (Hades: and interlaced, drawn so: KODI::GUILIB::STEREO_OUTPUT::DrawnTopAndBottom())
++  if (KODI::GUILIB::STEREO_OUTPUT::DrawnTopAndBottom(m_stereoMode, InterlacedAsTopAndBottom()))
+   {
+     const RESOLUTION_INFO info = GetResInfo();
+ 
+@@ -676,32 +689,10 @@ const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output) cons
+   if (output)
+     GetStereoOutputInfo(res, info);
+ 
+-  if (m_stereoMode == RenderStereoMode::SPLIT_HORIZONTAL)
+-  {
+-    if((info.dwFlags & D3DPRESENTFLAG_MODE3DTB) == 0)
+-    {
+-      info.fPixelRatio     /= 2;
+-      info.iBlanking        = 0;
+-      info.dwFlags         |= D3DPRESENTFLAG_MODE3DTB;
+-    }
+-    info.iHeight          = (info.iHeight         - info.iBlanking) / 2;
+-    info.Overscan.top    /= 2;
+-    info.Overscan.bottom  = (info.Overscan.bottom - info.iBlanking) / 2;
+-    info.iSubtitles       = (info.iSubtitles      - info.iBlanking) / 2;
+-  }
+-
+-  if (m_stereoMode == RenderStereoMode::SPLIT_VERTICAL)
+-  {
+-    if((info.dwFlags & D3DPRESENTFLAG_MODE3DSBS) == 0)
+-    {
+-      info.fPixelRatio     *= 2;
+-      info.iBlanking        = 0;
+-      info.dwFlags         |= D3DPRESENTFLAG_MODE3DSBS;
+-    }
+-    info.iWidth           = (info.iWidth         - info.iBlanking) / 2;
+-    info.Overscan.left   /= 2;
+-    info.Overscan.right   = (info.Overscan.right - info.iBlanking) / 2;
+-  }
++  // (Hades: interlaced drawn as over/under too, and side by side in a frame twice as wide with each
++  // eye whole: KODI::GUILIB::STEREO_OUTPUT::EyeOf())
++  KODI::GUILIB::STEREO_OUTPUT::EyeOf(info, m_stereoMode, InterlacedAsTopAndBottom(),
++                                     D3DPRESENTFLAG_MODE3DTB, D3DPRESENTFLAG_MODE3DSBS);
+ 
+   if (res == m_Resolution && m_fFPSOverride != 0)
+   {
+@@ -724,20 +715,9 @@ void CGraphicContext::SetResInfo(RESOLUTION res, const RESOLUTION_INFO& info)
+   curr.fPixelRatio = info.fPixelRatio;
+   curr.guiInsets = info.guiInsets;
+ 
+-  if(info.dwFlags & D3DPRESENTFLAG_MODE3DSBS)
+-  {
+-    curr.Overscan.right  = info.Overscan.right  * 2 + info.iBlanking;
+-    if((curr.dwFlags & D3DPRESENTFLAG_MODE3DSBS) == 0)
+-      curr.fPixelRatio /= 2.0f;
+-  }
+-
+-  if(info.dwFlags & D3DPRESENTFLAG_MODE3DTB)
+-  {
+-    curr.Overscan.bottom = info.Overscan.bottom * 2 + info.iBlanking;
+-    curr.iSubtitles      = info.iSubtitles      * 2 + info.iBlanking;
+-    if((curr.dwFlags & D3DPRESENTFLAG_MODE3DTB) == 0)
+-      curr.fPixelRatio *= 2.0f;
+-  }
++  // (Hades: as GetResInfo() made the eye: KODI::GUILIB::STEREO_OUTPUT::CalibrationOfEye())
++  KODI::GUILIB::STEREO_OUTPUT::CalibrationOfEye(curr, info, D3DPRESENTFLAG_MODE3DTB,
++                                                D3DPRESENTFLAG_MODE3DSBS);
+ }
+ 
+ const RESOLUTION_INFO CGraphicContext::GetResInfo() const
+@@ -750,8 +730,10 @@ std::optional<CGraphicContext::StereoOutput> CGraphicContext::UpdateStereoOutput
+   // Only while the eyes are drawn split. Not while another way of drawing waits for the next
+   // frame (Flip()), for which the resolution is set once more: a display that is about to
+   // leave 3D is not given one more 3D mode first.
++  // (Hades: and while interlaced is drawn, which goes out at the display's own size)
+   const bool wanted = (m_stereoMode == RenderStereoMode::SPLIT_HORIZONTAL ||
+-                       m_stereoMode == RenderStereoMode::SPLIT_VERTICAL) &&
++                       m_stereoMode == RenderStereoMode::SPLIT_VERTICAL ||
++                       m_stereoMode == RenderStereoMode::INTERLACED) &&
+                       m_nextStereoMode == m_stereoMode && res >= RES_DESKTOP;
+   if (!wanted && !m_stereoOutputSet)
+     return std::nullopt;
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 1d9739d..7a69f11 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -392,6 +392,23 @@ public:
+     return wanted;
+   }
+ 
++  /*!
++   * \brief Hades: side by side with each eye whole (RenderStereoMode::SPLIT_VERTICAL_FULL) is offered:
++   *        the window system can set a mode twice as wide as a picture for it (GetStereoOutputMode())
++   */
++  virtual bool OffersStereoWholeEyes() const { return false; }
++
++  /*!
++   * \brief Hades: whether side by side is to go out with each eye whole, in a mode twice as wide as a
++   *        picture at the refresh rate of the resolution, where the display has one; else as side by
++   *        side (GetStereoOutputMode()). Set before the mode is applied, and by any change of the
++   *        3D mode made elsewhere (not asked: false).
++   * \return whether side by side goes out with each eye whole for the resolution of the video now:
++   *         its frame is that wide already (asked for or not), or it is asked for and the display has
++   *         such a mode at its refresh rate
++   */
++  virtual bool SetStereoWholeEyes(bool asked) { return false; }
++
+   /*!
+    * \brief Hades: whether the display says that it takes stereoscopic 3D
+    *
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index 5ca3b02..0667d8c 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -26,10 +26,12 @@ endif()
+ if(TARGET ${APP_NAME_LC}::OpenGLES)
+   list(APPEND SOURCES WinSystemGbmGLESContext.cpp
+                       WinSystemGbmGLESStereo.cpp
+-                      OwnScanout.cpp)
++                      OwnScanout.cpp
++                      StereoRowInterleave.cpp)
+   list(APPEND HEADERS WinSystemGbmGLESContext.h
+                       OwnScanout.h
+                       StereoGap.h
++                      StereoRowInterleave.h
+                       WholeBuffer.h
+                       DeepColourLock.h
+                       HdrMoreBits.h
+diff --git a/xbmc/windowing/gbm/StereoRowInterleave.cpp b/xbmc/windowing/gbm/StereoRowInterleave.cpp
+new file mode 100644
+index 0000000..2e49562
+--- /dev/null
++++ b/xbmc/windowing/gbm/StereoRowInterleave.cpp
+@@ -0,0 +1,294 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "StereoRowInterleave.h"
++
++#include <string>
++
++#include "system_gl.h"
++
++using namespace KODI::WINDOWING::GBM;
++
++namespace
++{
++// A triangle that covers the frame, made from the number of each corner alone: no vertex data
++constexpr const char* VERTEX_SHADER = R"(#version 300 es
++void main()
++{
++  vec2 corner = vec2(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0);
++  gl_Position = vec4(corner, 0.0, 1.0);
++}
++)";
++
++// Each line of the frame from the line of the copy that it shows (STEREO_INTERLEAVE::SourceLine(),
++// counted from the top; GL counts the lines of a framebuffer from the bottom), fetched whole: no
++// filtering, no scaling
++constexpr const char* FRAGMENT_SHADER = R"(#version 300 es
++precision highp float;
++precision highp int;
++uniform highp sampler2D frame;
++uniform int height;
++out highp vec4 color;
++void main()
++{
++  ivec2 at = ivec2(gl_FragCoord.xy);
++  int line = height - 1 - at.y;
++  int source = (line >> 1) + (line & 1) * (height >> 1);
++  color = texelFetch(frame, ivec2(at.x, height - 1 - source), 0);
++}
++)";
++
++GLuint Compile(GLenum type, const char* text, std::string& why)
++{
++  const GLuint shader = glCreateShader(type);
++  glShaderSource(shader, 1, &text, nullptr);
++  glCompileShader(shader);
++  GLint ok = GL_FALSE;
++  glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
++  if (ok != GL_TRUE)
++  {
++    char log[512] = {};
++    glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
++    why = std::string("its shader did not compile: ") + log;
++    glDeleteShader(shader);
++    return 0;
++  }
++  return shader;
++}
++
++//! The format of a copy that holds the frame's values exactly, from the size and the type of its
++//! components; 0 where there is none here
++GLenum CopyFormat(GLint red, GLint green, GLint blue, GLint type)
++{
++  if (red != green || red != blue)
++    return 0;
++  if (type == GL_UNSIGNED_NORMALIZED && red == 8)
++    return GL_RGBA8;
++  if (type == GL_UNSIGNED_NORMALIZED && red == 10)
++    return GL_RGB10_A2;
++  if (type == GL_FLOAT && red == 16)
++    return GL_RGBA16F;
++  return 0;
++}
++
++//! The state of GL that Apply() changes, as it was
++struct SavedState
++{
++  GLint program{0};
++  GLint vao{0};
++  GLint activeTexture{GL_TEXTURE0};
++  GLint texture{0};
++  GLint sampler{0};
++  GLint readFramebuffer{0};
++  GLint drawFramebuffer{0};
++  GLint viewport[4]{};
++  GLboolean colorMask[4]{GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
++  GLboolean scissor{GL_FALSE};
++  GLboolean blend{GL_FALSE};
++  GLboolean depth{GL_FALSE};
++  GLboolean stencil{GL_FALSE};
++  GLboolean cull{GL_FALSE};
++  GLboolean dither{GL_FALSE};
++
++  SavedState()
++  {
++    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
++    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexture);
++    glActiveTexture(GL_TEXTURE0);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
++    glGetIntegerv(GL_SAMPLER_BINDING, &sampler);
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFramebuffer);
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFramebuffer);
++    glGetIntegerv(GL_VIEWPORT, viewport);
++    glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
++    scissor = glIsEnabled(GL_SCISSOR_TEST);
++    blend = glIsEnabled(GL_BLEND);
++    depth = glIsEnabled(GL_DEPTH_TEST);
++    stencil = glIsEnabled(GL_STENCIL_TEST);
++    cull = glIsEnabled(GL_CULL_FACE);
++    dither = glIsEnabled(GL_DITHER);
++  }
++
++  ~SavedState()
++  {
++    const auto set = [](GLenum cap, GLboolean on) { on ? glEnable(cap) : glDisable(cap); };
++    set(GL_SCISSOR_TEST, scissor);
++    set(GL_BLEND, blend);
++    set(GL_DEPTH_TEST, depth);
++    set(GL_STENCIL_TEST, stencil);
++    set(GL_CULL_FACE, cull);
++    set(GL_DITHER, dither);
++    glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
++    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(readFramebuffer));
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFramebuffer));
++    glBindSampler(0, static_cast<GLuint>(sampler));
++    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture));
++    glActiveTexture(static_cast<GLenum>(activeTexture));
++    glBindVertexArray(static_cast<GLuint>(vao));
++    glUseProgram(static_cast<GLuint>(program));
++  }
++};
++} // namespace
++
++bool CStereoRowInterleave::Prepare(unsigned int framebuffer,
++                                   int width,
++                                   int height,
++                                   std::string& why)
++{
++  if (!m_program)
++  {
++    const GLuint vertex = Compile(GL_VERTEX_SHADER, VERTEX_SHADER, why);
++    const GLuint fragment = vertex ? Compile(GL_FRAGMENT_SHADER, FRAGMENT_SHADER, why) : 0;
++    if (!fragment)
++    {
++      if (vertex)
++        glDeleteShader(vertex);
++      return false;
++    }
++    const GLuint program = glCreateProgram();
++    glAttachShader(program, vertex);
++    glAttachShader(program, fragment);
++    glLinkProgram(program);
++    glDeleteShader(vertex);
++    glDeleteShader(fragment);
++    GLint linked = GL_FALSE;
++    glGetProgramiv(program, GL_LINK_STATUS, &linked);
++    if (linked != GL_TRUE)
++    {
++      glDeleteProgram(program);
++      why = "its shaders did not link";
++      return false;
++    }
++    m_program = program;
++    m_heightLoc = glGetUniformLocation(program, "height");
++    glGenVertexArrays(1, &m_vao);
++  }
++
++  // The copy has the format of the frame, so that it holds the frame's values exactly
++  const GLenum attachment = framebuffer == 0 ? GL_BACK : GL_COLOR_ATTACHMENT0;
++  GLint red = 0;
++  GLint green = 0;
++  GLint blue = 0;
++  GLint type = GL_NONE;
++  glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
++  glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, attachment,
++                                        GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &red);
++  glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, attachment,
++                                        GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE, &green);
++  glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, attachment,
++                                        GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE, &blue);
++  glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, attachment,
++                                        GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &type);
++  const GLenum format = CopyFormat(red, green, blue, type);
++  if (format == 0)
++  {
++    why = "the frame's format (" + std::to_string(red) + "/" + std::to_string(green) + "/" +
++          std::to_string(blue) + " bits) has no exact copy here";
++    return false;
++  }
++
++  if (m_texture && m_width == width && m_height == height && m_format == format)
++    return true;
++
++  if (m_fbo)
++    glDeleteFramebuffers(1, &m_fbo);
++  if (m_texture)
++    glDeleteTextures(1, &m_texture);
++  m_fbo = 0;
++  m_texture = 0;
++  glGenTextures(1, &m_texture);
++  glBindTexture(GL_TEXTURE_2D, m_texture);
++  glTexStorage2D(GL_TEXTURE_2D, 1, format, width, height);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++  glGenFramebuffers(1, &m_fbo);
++  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_fbo);
++  glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_texture, 0);
++  if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
++  {
++    glDeleteFramebuffers(1, &m_fbo);
++    glDeleteTextures(1, &m_texture);
++    m_fbo = 0;
++    m_texture = 0;
++    why = "a copy in the frame's format cannot be drawn into";
++    return false;
++  }
++  m_width = width;
++  m_height = height;
++  m_format = format;
++  return true;
++}
++
++bool CStereoRowInterleave::Apply(unsigned int framebuffer, int width, int height, std::string& why)
++{
++  if (width <= 0 || height <= 1 || height % 2 != 0)
++  {
++    why = "the frame has " + std::to_string(height) + " lines: the eyes cannot have as many each";
++    return false;
++  }
++
++  const SavedState saved;
++  while (glGetError() != GL_NO_ERROR)
++  {
++  }
++  if (!Prepare(framebuffer, width, height, why))
++    return false;
++
++  // the frame, as it was drawn, into the copy
++  glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
++  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_fbo);
++  glDisable(GL_SCISSOR_TEST);
++  glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++
++  // and back, each line from the line of the copy that it shows
++  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
++  glViewport(0, 0, width, height);
++  glDisable(GL_BLEND);
++  glDisable(GL_DEPTH_TEST);
++  glDisable(GL_STENCIL_TEST);
++  glDisable(GL_CULL_FACE);
++  glDisable(GL_DITHER);
++  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++  glUseProgram(m_program);
++  glUniform1i(glGetUniformLocation(m_program, "frame"), 0);
++  glUniform1i(m_heightLoc, height);
++  glBindSampler(0, 0);
++  glBindTexture(GL_TEXTURE_2D, m_texture);
++  glBindVertexArray(m_vao);
++  glDrawArrays(GL_TRIANGLES, 0, 3);
++
++  const GLenum error = glGetError();
++  if (error != GL_NO_ERROR)
++  {
++    why = "GL error " + std::to_string(error);
++    return false;
++  }
++  return true;
++}
++
++void CStereoRowInterleave::Release()
++{
++  if (m_fbo)
++    glDeleteFramebuffers(1, &m_fbo);
++  if (m_texture)
++    glDeleteTextures(1, &m_texture);
++  if (m_vao)
++    glDeleteVertexArrays(1, &m_vao);
++  if (m_program)
++    glDeleteProgram(m_program);
++  m_fbo = 0;
++  m_texture = 0;
++  m_vao = 0;
++  m_program = 0;
++  m_heightLoc = -1;
++  m_width = 0;
++  m_height = 0;
++  m_format = 0;
++}
+diff --git a/xbmc/windowing/gbm/StereoRowInterleave.h b/xbmc/windowing/gbm/StereoRowInterleave.h
+new file mode 100644
+index 0000000..478db7a
+--- /dev/null
++++ b/xbmc/windowing/gbm/StereoRowInterleave.h
+@@ -0,0 +1,81 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string>
++
++namespace KODI::WINDOWING::GBM
++{
++
++/*!
++ * \brief Hades: interlaced 3D, for a passive 3D display (its screen polarises every other line for
++ *        one eye; the glasses have no batteries)
++ *
++ * Such a display is sent a 2D picture at its own size, with each eye on every other line: the left
++ * eye on the first line and every other one after it, the right eye on the lines between (as Kodi's
++ * own interlaced output does, CRenderSystemGL's stipple). Nothing tells the display: it shows the
++ * lines as they come, and its filter does the rest.
++ *
++ * Kodi draws the frame top and bottom, each eye in its half (CRenderSystemBase::
++ * DrawsInterlacedAsTopAndBottom()), so that everything that draws an eye (the video, Dolby Vision
++ * rebuilt by the bridge, subtitles and their depth, the interface) draws it as for over/under; when
++ * the frame goes out, its lines are put in that order (Apply()). Each line is copied whole and
++ * unchanged, in the format of the frame: no line is scaled, blended or dithered.
++ */
++namespace STEREO_INTERLEAVE
++{
++/*!
++ * \brief The line of the frame drawn top and bottom that a line of the interleaved frame shows,
++ *        both counted from the top: even lines from the left eye (the upper half), odd lines from
++ *        the right one (the lower half), each eye's lines in their order
++ * \param line of the interleaved frame, 0 to height - 1
++ * \param height of the frame, even (each eye has height / 2 lines)
++ */
++constexpr int SourceLine(int line, int height)
++{
++  return (line >> 1) + (line & 1) * (height >> 1);
++}
++} // namespace STEREO_INTERLEAVE
++
++class CStereoRowInterleave
++{
++public:
++  CStereoRowInterleave() = default;
++  CStereoRowInterleave(const CStereoRowInterleave&) = delete;
++  CStereoRowInterleave& operator=(const CStereoRowInterleave&) = delete;
++  //! (the GL objects are given back by Release(), with their context current)
++  ~CStereoRowInterleave() = default;
++
++  /*!
++   * \brief Interleaves the lines of a frame drawn top and bottom, in its framebuffer, before it goes
++   *        out (OpenGL ES 3, the context current; its state is left as it was)
++   * \param framebuffer the frame's framebuffer: 0, the window's
++   * \param width, height of the frame; height even
++   * \param[out] why what failed, where it did
++   * \return whether the lines were interleaved; where not, the frame is left as it was drawn
++   */
++  bool Apply(unsigned int framebuffer, int width, int height, std::string& why);
++
++  //! Gives back the GL objects (the context current)
++  void Release();
++
++private:
++  bool Prepare(unsigned int framebuffer, int width, int height, std::string& why);
++
++  unsigned int m_program{0};
++  int m_heightLoc{-1};
++  unsigned int m_vao{0};
++  unsigned int m_texture{0};
++  unsigned int m_fbo{0};
++  int m_width{0};
++  int m_height{0};
++  unsigned int m_format{0};
++};
++
++} // namespace KODI::WINDOWING::GBM
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 95c34a4..cfabb8e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -933,21 +933,7 @@ bool CWinSystemGbm::GetStereoOffers(std::vector<STEREO::Offer>& offers,
+   if (player && player->IsPlayingVideo())
+     allowed.pictureRate = static_cast<double>(CServiceBroker::GetDataCacheCore().GetVideoFps());
+   if (!allowed.otherSize)
+-  {
+-    for (const auto& listed : settings->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST))
+-    {
+-      const RESOLUTION_INFO info = CDisplaySettings::GetInstance().GetResolutionInfo(
+-          CDisplaySettings::GetInstance().GetResFromString(listed.asString()));
+-      if (info.strId.empty())
+-        continue;
+-      const int index = std::atoi(info.strId.c_str());
+-      for (STEREO::Offer& offer : offers)
+-      {
+-        if (offer.base == index)
+-          offer.whitelisted = true;
+-      }
+-    }
+-  }
++    MarkWhitelisted(offers);
+ 
+   // A driver that takes the HDMI vendor InfoFrame from its user (nvidia-drm) can tell the
+   // display of a half layout in the 2D mode, for the timings that the display's EDID says it
+@@ -990,10 +976,119 @@ bool CWinSystemGbm::GetStereoOffers(std::vector<STEREO::Offer>& offers,
+   return true;
+ }
+ 
++void CWinSystemGbm::MarkWhitelisted(std::vector<STEREO::Offer>& offers)
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!settings)
++    return;
++  for (const auto& listed : settings->GetList(CSettings::SETTING_VIDEOSCREEN_WHITELIST))
++  {
++    const RESOLUTION_INFO info = CDisplaySettings::GetInstance().GetResolutionInfo(
++        CDisplaySettings::GetInstance().GetResFromString(listed.asString()));
++    if (info.strId.empty())
++      continue;
++    const int index = std::atoi(info.strId.c_str());
++    for (STEREO::Offer& offer : offers)
++    {
++      if (offer.base == index)
++        offer.whitelisted = true;
++    }
++  }
++}
++
++bool CWinSystemGbm::GetPlainOffers(std::vector<STEREO::Offer>& offers,
++                                   STEREO::Allowed& allowed,
++                                   bool drawing) const
++{
++  if (!m_DRM)
++    return false;
++  // (as GetStereoOffers() takes them, for any thread)
++  std::vector<STEREO::Mode> modes;
++  {
++    std::unique_lock lock(m_infoLock);
++    modes = m_stereoModes;
++  }
++  if (modes.empty() || (drawing && modes != m_DRM->GetStereoModes()))
++    return false;
++  offers = STEREO::Offers(modes);
++  allowed = STEREO::Allowed{};
++  allowed.otherSize = !CResolutionUtils::HasWhitelist();
++  if (!allowed.otherSize)
++    MarkWhitelisted(offers);
++  return true;
++}
++
++bool CWinSystemGbm::SetStereoWholeEyes(bool asked)
++{
++  m_stereoWholeEyes = asked;
++  if (!m_DRM)
++    return false;
++  // (a frame twice as wide has each eye whole, asked for or not: GetStereoOutputMode())
++  const RESOLUTION_INFO entry =
++      CDisplaySettings::GetInstance().GetResolutionInfo(GetGfxContext().GetVideoResolution());
++  if (KODI::GUILIB::STEREO_OUTPUT::WholeEyesFrame(entry.iScreenWidth, entry.iScreenHeight))
++    return true;
++  if (!asked)
++    return false;
++  std::vector<STEREO::Offer> offers;
++  STEREO::Allowed allowed;
++  return !entry.strId.empty() && GetPlainOffers(offers, allowed, false) &&
++         STEREO::WholeEyesMode(offers, std::atoi(entry.strId.c_str()), allowed) >= 0;
++}
++
++bool CWinSystemGbm::InterlacedOutputMode(RESOLUTION res, RESOLUTION_INFO& info)
++{
++  if (!m_DRM)
++    return false;
++  const RESOLUTION_INFO entry = CDisplaySettings::GetInstance().GetResolutionInfo(res);
++  if (entry.strId.empty())
++    return false;
++  const int base = std::atoi(entry.strId.c_str());
++  const int preferred = m_DRM->GetPreferredModeIndex();
++  RESOLUTION_INFO native;
++  const bool named = preferred >= 0 && m_DRM->GetModeInfo(preferred, native);
++  std::vector<STEREO::Offer> offers;
++  STEREO::Allowed allowed;
++  const int own = named && GetPlainOffers(offers, allowed, true)
++                      ? STEREO::OwnSizeMode(offers, base, preferred, allowed)
++                      : -1;
++  if (own >= 0 && m_DRM->GetModeInfo(own, info))
++  {
++    info.strOutput = entry.strOutput;
++    GetGfxContext().ResetOverscan(info);
++    TellStereoOutput(StringUtils::Format(
++        "interlaced: {} for {}, the display's own size, so that each line drawn is a line of its "
++        "screen; a 2D mode with no 3D signal, the left eye on the first line and every other one",
++        info.strMode, entry.strMode));
++    return true;
++  }
++  if (!named)
++    TellStereoOutput(StringUtils::Format(
++        "interlaced in {}: the display names no preferred mode, which would be its own size; the "
++        "mode stays. A display that scales the picture puts lines of both eyes into one",
++        entry.strMode));
++  else if (native.iScreenWidth == entry.iScreenWidth && native.iScreenHeight == entry.iScreenHeight)
++    TellStereoOutput(StringUtils::Format("interlaced in {}, the display's own size: a 2D mode with "
++                                         "no 3D signal, the left eye on the "
++                                         "first line and every other one",
++                                         entry.strMode));
++  else
++    TellStereoOutput(StringUtils::Format(
++        "interlaced in {}: the display has no mode of its own size ({}x{}) at this refresh rate{}; "
++        "the mode stays. A display that scales the picture puts lines of both eyes into one",
++        entry.strMode, native.iScreenWidth, native.iScreenHeight,
++        allowed.otherSize ? "" : " in the whitelist of modes"));
++  return false;
++}
++
+ bool CWinSystemGbm::GetStereoOutputMode(RESOLUTION res,
+                                         RenderStereoMode mode,
+                                         RESOLUTION_INFO& info)
+ {
++  // Hades: interlaced, for a passive 3D display, goes out in a 2D mode (InterlacedOutputMode())
++  if (mode == RenderStereoMode::INTERLACED)
++    return InterlacedOutputMode(res, info);
+   if (!IsSplitStereoMode(mode) || !m_DRM)
+     return false;
+ 
+@@ -1004,6 +1099,45 @@ bool CWinSystemGbm::GetStereoOutputMode(RESOLUTION res,
+     return false;
+   const int base = std::atoi(entry.strId.c_str());
+ 
++  // Hades: side by side in a frame twice as wide as a picture has each eye whole
++  // (STEREO_OUTPUT::WholeEyesFrame()): it goes out as it is, a 2D mode with no 3D signal
++  if (mode == RenderStereoMode::SPLIT_VERTICAL &&
++      KODI::GUILIB::STEREO_OUTPUT::WholeEyesFrame(entry.iScreenWidth, entry.iScreenHeight))
++  {
++    TellStereoOutput(StringUtils::Format(
++        "side by side in {}, a frame twice as wide as a picture: each eye whole, {}x{}; a 2D mode "
++        "with no 3D signal",
++        entry.strMode, entry.iScreenWidth / 2, entry.iScreenHeight));
++    return false;
++  }
++  // Hades: ... and where it is asked for (SetStereoWholeEyes()), in a mode twice as wide at the
++  // refresh rate of the resolution where the display has one (STEREO::WholeEyesMode()); else side by
++  // side (half), below
++  if (mode == RenderStereoMode::SPLIT_VERTICAL && m_stereoWholeEyes)
++  {
++    std::vector<STEREO::Offer> plain;
++    STEREO::Allowed plainAllowed;
++    const int whole = GetPlainOffers(plain, plainAllowed, true)
++                          ? STEREO::WholeEyesMode(plain, base, plainAllowed)
++                          : -1;
++    if (whole >= 0 && m_DRM->GetModeInfo(whole, info))
++    {
++      info.strOutput = entry.strOutput;
++      GetGfxContext().ResetOverscan(info);
++      TellStereoOutput(StringUtils::Format("side by side with each eye whole, as chosen: {} for "
++                                           "{}, a 2D mode twice as wide with no 3D "
++                                           "signal; each eye {}x{}",
++                                           info.strMode, entry.strMode, info.iScreenWidth / 2,
++                                           info.iScreenHeight));
++      return true;
++    }
++    TellStereoOutput(StringUtils::Format(
++        "side by side with each eye whole, as chosen: the display has no mode twice as wide as {} "
++        "at "
++        "this refresh rate{}, so it goes out as side by side",
++        entry.strMode, plainAllowed.otherSize ? "" : " in the whitelist of modes"));
++  }
++
+   std::vector<STEREO::Offer> offers;
+   STEREO::Allowed allowed;
+   const char* reason = "its modes cannot be read";
+@@ -1271,7 +1405,11 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+                          "driver tells the display of that layout itself");
+   }
+   STEREO::Layout wanted = STEREO::Layout::NONE;
+-  if (split && plain && !res.strId.empty())
++  // (Hades: never side by side in a frame twice as wide, each eye whole: a 2D mode, which no half
++  // layout tells, STEREO_OUTPUT::WholeEyesFrame())
++  if (split && plain && !res.strId.empty() &&
++      !(drawn == RenderStereoMode::SPLIT_VERTICAL &&
++        KODI::GUILIB::STEREO_OUTPUT::WholeEyesFrame(res.iScreenWidth, res.iScreenHeight)))
+   {
+     std::vector<STEREO::Offer> offers;
+     STEREO::Allowed allowed;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 616929e..c88ecea 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -420,6 +420,8 @@ public:
+   // Hades: stereoscopic 3D over HDMI (see drm/DRMStereo.h)
+   bool GetStereoOutputMode(RESOLUTION res, RenderStereoMode mode, RESOLUTION_INFO& info) override;
+   RenderStereoMode GetStereoOutputArrangement(RenderStereoMode wanted, bool automatic) override;
++  bool OffersStereoWholeEyes() const override { return true; }
++  bool SetStereoWholeEyes(bool asked) override;
+   /*!
+    * \brief Hades: whether the display is told SDR while an SDR picture goes out in BT.2020
+    *        (KODI::UTILS::SDRWIDE)
+@@ -1249,6 +1251,18 @@ private:
+                        STEREO::Allowed& allowed,
+                        const char*& reason,
+                        bool drawing) const;
++  //! Hades: the 2D modes of the display, for the outputs of 3D that are 2D modes (interlaced, side by
++  //! side with each eye whole: STEREO::OwnSizeMode(), STEREO::WholeEyesMode()), with what the
++  //! whitelist allows; whatever "Switch the display to 3D (HDMI)" says, which is about the 3D modes
++  //! \param drawing as for GetStereoOffers()
++  bool GetPlainOffers(std::vector<STEREO::Offer>& offers,
++                      STEREO::Allowed& allowed,
++                      bool drawing) const;
++  //! Hades: marks the 2D modes that the whitelist of modes has (STEREO::Offer::whitelisted)
++  static void MarkWhitelisted(std::vector<STEREO::Offer>& offers);
++  //! Hades: the output of interlaced for a resolution: its 2D mode, or one of the display's own size
++  //! (STEREO::OwnSizeMode()); as GetStereoOutputMode()
++  bool InterlacedOutputMode(RESOLUTION res, RESOLUTION_INFO& info);
+   //! Hades: why a display that takes 3D gets no 3D mode on this DisplayPort output, by what is
+   //! behind it (DV_DUAL_MODE::WhyNoStereo()); nothing where that is not the reason
+   const char* StereoAdaptorReason() const;
+@@ -1311,6 +1325,8 @@ private:
+   //! Hades: the eyes are drawn one above the other only for frame packing, from a side-by-side
+   //! source (GetStereoOutputArrangement()); for ArrangementToChoose()
+   std::atomic<bool> m_stereoDrawnForFramePacking{false};
++  //! Hades: side by side is asked to go out with each eye whole (SetStereoWholeEyes())
++  std::atomic<bool> m_stereoWholeEyes{false};
+   //! Hades: the arrangement that the next 3D layout is chosen for (STEREO::ArrangementToChoose())
+   STEREO::Arrangement ArrangementToChoose(RenderStereoMode drawn) const;
+   //! What the display says of 3D, under m_infoLock (other threads ask): the modes of its
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index b6d3550..c36bfad 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -1115,6 +1115,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     if (rendered && !videoLayer && m_heldGuiFlips && m_modeHold.GuiGoesOn())
+     {
+       ClearStereoGap(); // (Hades)
++      InterleaveStereoRows(); // (Hades)
+       if (!SwapOutputBuffers())
+       {
+         CEGLUtils::Log(LOGERROR, "eglSwapBuffers failed");
+@@ -1172,6 +1173,7 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     {
+       // Hades: before the fence of the frame, which stands for all of its GPU work
+       ClearStereoGap();
++      InterleaveStereoRows();
+ #if defined(EGL_ANDROID_native_fence_sync) && defined(EGL_KHR_fence_sync)
+       if (fenced)
+       {
+@@ -3389,15 +3391,18 @@ void CWinSystemGbmGLESContext::CompositeGui()
+     whole.emplace(m_guiFboWidth, m_guiFboHeight);
+     const RenderStereoMode stereo = GetGfxContext().GetStereoMode();
+     if (stereo != RenderStereoMode::OFF && !std::exchange(m_compositeEyesTold, true))
+-      CLog::Log(LOGINFO,
+-                "3D ({}): the video under the GUI composited into {} is drawn in the view of each "
+-                "eye shown, its half or view of the picture in its place, and the GUI over the "
+-                "whole {}x{} frame",
+-                stereo == RenderStereoMode::SPLIT_HORIZONTAL ? "eyes top and bottom"
+-                : stereo == RenderStereoMode::SPLIT_VERTICAL ? "eyes side by side"
+-                : stereo == RenderStereoMode::MONO           ? "one eye, in 2D"
+-                                                             : "eyes in one picture",
+-                m_compositeSdrWide ? "SDR of BT.2020" : "HDR", m_guiFboWidth, m_guiFboHeight);
++      CLog::Log(
++          LOGINFO,
++          "3D ({}): the video under the GUI composited into {} is drawn in the view of each "
++          "eye shown, its half or view of the picture in its place, and the GUI over the "
++          "whole {}x{} frame",
++          stereo == RenderStereoMode::SPLIT_HORIZONTAL ? "eyes top and bottom"
++          : stereo == RenderStereoMode::INTERLACED
++              ? "interlaced: eyes top and bottom, their lines interleaved as the frame goes out"
++          : stereo == RenderStereoMode::SPLIT_VERTICAL ? "eyes side by side"
++          : stereo == RenderStereoMode::MONO           ? "one eye, in 2D"
++                                                       : "eyes in one picture",
++          m_compositeSdrWide ? "SDR of BT.2020" : "HDR", m_guiFboWidth, m_guiFboHeight);
+   }
+ 
+ #ifdef HAVE_DVBRIDGE
+@@ -9417,6 +9422,8 @@ bool CWinSystemGbmGLESContext::DestroyWindow()
+   if (m_modeHold.Cancel())
+     TellModeHoldEnd();
+ #endif
++  // Hades: the GL objects of interlaced, with their context current
++  ReleaseStereoRows();
+   return CWinSystemGbmEGLContext::DestroyWindow();
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index cb91b54..0e0e482 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -11,6 +11,7 @@
+ #include "FlipStallRecovery.h"
+ #include "HDR10TunnelGuard.h"
+ #include "HotplugRelink.h"
++#include "StereoRowInterleave.h" // (Hades)
+ #include "WinSystemGbmEGLContext.h"
+ #include "cores/VideoPlayer/VideoRenderers/FrameBufferObject.h"
+ #include "rendering/gles/RenderSystemGLES.h"
+@@ -668,6 +669,15 @@ private:
+   //! drawn on, made black before the frame is swapped (StereoGap.h); said once for each layout
+   void ClearStereoGap();
+   std::array<int, 6> m_stereoGapTold{};
++  //! Hades: interlaced (a passive 3D display): drawn top and bottom, its lines interleaved before the
++  //! frame is swapped (CStereoRowInterleave, with OpenGL ES 3); where that fails, the frame goes out
++  //! as it was drawn, and kodi.log says why, once
++  bool SupportsStereo(RenderStereoMode mode) const override;
++  bool DrawsInterlacedAsTopAndBottom() const override;
++  void InterleaveStereoRows();
++  void ReleaseStereoRows();
++  std::unique_ptr<KODI::WINDOWING::GBM::CStereoRowInterleave> m_stereoRows;
++  std::string m_stereoRowsTold;
+   //! Hades: the GUI composited over the video of a 3D output was told in kodi.log (CompositeGui());
+   //! told again after the composite is set up again
+   bool m_compositeEyesTold{false};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+index 5fcd7d9..0bf000d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+@@ -22,6 +22,8 @@
+ #include "windowing/GraphicContext.h"
+ 
+ #include <algorithm>
++#include <memory>
++#include <string>
+ 
+ using namespace KODI::WINDOWING::GBM;
+ 
+@@ -104,6 +106,64 @@ int CWinSystemGbmGLESContext::Stereo3DChoiceSetting()
+              : 0;
+ }
+ 
++bool CWinSystemGbmGLESContext::DrawsInterlacedAsTopAndBottom() const
++{
++  // (before the context is made, for the lists of the settings at start: as with OpenGL ES 3, which
++  // the drivers of the image give; once it is made, as it is)
++  if (!m_bRenderCreated)
++    return true;
++  unsigned int major = 0;
++  unsigned int minor = 0;
++  GetRenderVersion(major, minor);
++  return m_renderableType == EGL_OPENGL_ES3_BIT && major >= 3;
++}
++
++bool CWinSystemGbmGLESContext::SupportsStereo(RenderStereoMode mode) const
++{
++  // Hades: interlaced, for a passive 3D display, where its lines can be interleaved (CStereoRowInterleave)
++  if (mode == RenderStereoMode::INTERLACED)
++    return DrawsInterlacedAsTopAndBottom();
++  return CRenderSystemGLES::SupportsStereo(mode);
++}
++
++void CWinSystemGbmGLESContext::InterleaveStereoRows()
++{
++  if (GetGfxContext().GetStereoMode() != RenderStereoMode::INTERLACED ||
++      !DrawsInterlacedAsTopAndBottom())
++    return;
++  if (!m_stereoRows)
++    m_stereoRows = std::make_unique<CStereoRowInterleave>();
++  std::string why;
++  const bool done = m_stereoRows->Apply(0, m_width, m_height, why);
++  // (said once each way, and for each size)
++  const std::string told =
++      done ? "interleaved " + std::to_string(m_width) + "x" + std::to_string(m_height) : why;
++  if (told == m_stereoRowsTold)
++    return;
++  m_stereoRowsTold = told;
++  if (done)
++    CLog::Log(
++        LOGINFO,
++        "3D interlaced: each frame of {}x{} is drawn top and bottom and its lines interleaved "
++        "as it goes out, the left eye on the first line and every other one, each line copied "
++        "whole",
++        m_width, m_height);
++  else
++    CLog::Log(
++        LOGERROR,
++        "3D interlaced: the lines of the eyes could not be interleaved ({}): the frame goes out "
++        "top and bottom, as it is drawn",
++        why);
++}
++
++void CWinSystemGbmGLESContext::ReleaseStereoRows()
++{
++  if (m_stereoRows)
++    m_stereoRows->Release();
++  m_stereoRows.reset();
++  m_stereoRowsTold.clear();
++}
++
+ #ifdef HAVE_DVBRIDGE
+ 
+ bool CWinSystemGbmGLESContext::PartCopyAvailable() const
+diff --git a/xbmc/windowing/gbm/drm/DRMStereo.h b/xbmc/windowing/gbm/drm/DRMStereo.h
+index 0b93fcd..ded8de6 100644
+--- a/xbmc/windowing/gbm/drm/DRMStereo.h
++++ b/xbmc/windowing/gbm/drm/DRMStereo.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "guilib/StereoOutputChoice.h"
++
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+@@ -486,6 +488,62 @@ inline Choice Choose(std::span<const Offer> offers,
+   return DETAIL::ChooseAtRate(offers, own, 2.0 * own.refresh, arrangement, allowed);
+ }
+ 
++/*!
++ * \brief Hades: the 2D mode for side by side with each eye whole, for a mode of the display: twice as
++ * wide, as tall, at its refresh rate and as progressive as it, and a frame that holds two whole
++ * pictures (KODI::GUILIB::STEREO_OUTPUT::WholeEyesFrame()): 3840x1080 for 1920x1080, 3840x1200 for
++ * 1920x1200, 7680x2160 for 3840x2160. With a whitelist, only one of it (Offer::whitelisted). -1 where
++ * the display has none (most TVs and projectors: their EDID names no such mode). Nothing tells the
++ * display: such a mode is a 2D mode, whose halves it shows to each eye (AR glasses) or as it does.
++ */
++inline int WholeEyesMode(std::span<const Offer> offers, int base, const Allowed& allowed)
++{
++  const auto own =
++      std::ranges::find_if(offers, [base](const Offer& offer) { return offer.base == base; });
++  if (base < 0 || own == offers.end())
++    return -1;
++  for (const Offer& offer : offers)
++  {
++    if (offer.width == 2 * own->width && offer.height == own->height &&
++        offer.interlaced == own->interlaced && std::fabs(offer.refresh - own->refresh) < 0.01 &&
++        KODI::GUILIB::STEREO_OUTPUT::WholeEyesFrame(offer.width, offer.height) &&
++        (allowed.otherSize || offer.whitelisted))
++      return offer.base;
++  }
++  return -1;
++}
++
++/*!
++ * \brief Hades: the 2D mode for interlaced, for a mode of the display: of the display's own size (the
++ * size of its preferred mode, which a passive 3D TV gives as that of its screen), at the refresh rate
++ * of the mode and as progressive as it, so that each line of the frame is a line of the screen (a
++ * display that scales the picture puts lines of both eyes into one, and shows no 3D). -1 where the
++ * mode is of that size already, or the display has none of it at that rate (with a whitelist, none of
++ * it: Offer::whitelisted)
++ * \param preferred the index of the display's preferred mode (CDRMUtils::GetPreferredModeIndex())
++ */
++inline int OwnSizeMode(std::span<const Offer> offers,
++                       int base,
++                       int preferred,
++                       const Allowed& allowed)
++{
++  const auto own =
++      std::ranges::find_if(offers, [base](const Offer& offer) { return offer.base == base; });
++  const auto native = std::ranges::find_if(offers, [preferred](const Offer& offer)
++                                           { return offer.base == preferred; });
++  if (base < 0 || preferred < 0 || own == offers.end() || native == offers.end() ||
++      (own->width == native->width && own->height == native->height))
++    return -1;
++  for (const Offer& offer : offers)
++  {
++    if (offer.width == native->width && offer.height == native->height &&
++        offer.interlaced == own->interlaced && std::fabs(offer.refresh - own->refresh) < 0.01 &&
++        (allowed.otherSize || offer.whitelisted))
++      return offer.base;
++  }
++  return -1;
++}
++
+ /*!
+  * \brief Whether the eyes are to be drawn one above the other although they were asked for
+  * beside each other: where that gives frame packing, which no side-by-side drawing can be sent
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+index bd02aeb..4c83a3e 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -2177,6 +2177,20 @@ std::vector<STEREO::Mode> CDRMUtils::GetStereoModes() const
+   return modes;
+ }
+ 
++int CDRMUtils::GetPreferredModeIndex() const
++{
++  if (!m_connector)
++    return -1;
++  for (int i = 0; i < m_connector->GetModesCount(); i++)
++  {
++    const drmModeModeInfo* mode = m_connector->GetModeForIndex(i);
++    if (mode && (mode->type & DRM_MODE_TYPE_PREFERRED) &&
++        STEREO::LayoutOf(mode->flags) == STEREO::Layout::NONE)
++      return i;
++  }
++  return -1;
++}
++
+ bool CDRMUtils::GetModeInfo(int index, RESOLUTION_INFO& info)
+ {
+   if (!m_connector || index < 0 || index >= m_connector->GetModesCount())
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
+index c9d3b74..d554125 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -274,6 +274,9 @@ public:
+   //! \brief Every mode of the output with its 3D layout, in the order of the connector: the
+   //! index of a mode is the strId of its RESOLUTION_INFO. Empty without an output.
+   std::vector<STEREO::Mode> GetStereoModes() const;
++  //! \brief Hades: the index of the display's preferred mode (DRM_MODE_TYPE_PREFERRED), of no 3D
++  //! layout; -1 where it names none (STEREO::OwnSizeMode())
++  int GetPreferredModeIndex() const;
+   //! \brief What Kodi is told of the mode at an index of the connector, also of one that
+   //! GetModes() leaves out
+   //! \return whether there is such a mode
+-- 
+2.53.0
+

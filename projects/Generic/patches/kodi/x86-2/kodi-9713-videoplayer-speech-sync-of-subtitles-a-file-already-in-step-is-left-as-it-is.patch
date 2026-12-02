@@ -1,0 +1,60 @@
+From 2c37035377f12765a0ba912a3f07bb5234397eb1 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:21:43 +0000
+Subject: [PATCH] [VideoPlayer] Speech sync of subtitles: a file already in
+ step is left as it is
+
+A single shift smaller than 120 ms, at the film's frame rate, is what the
+timing of subtitles allows (a line starts up to a few tenths before or
+after its speech): such a file keeps its times, and the player says it is
+in step with the speech, rather than moving every line by a few frames.
+---
+ xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.cpp | 10 +++++++++-
+ xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.h   |  3 +++
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.cpp b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.cpp
+index 1853aee..55265a9 100644
+--- a/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.cpp
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.cpp
+@@ -571,6 +571,11 @@ Alignment Align(const std::vector<int8_t>& speech,
+   // 3. each part to the frame, on the starts of speech
+   for (Run& r : runs)
+     r.offset = Refine(sums, f, r.from, r.to, r.offset, options);
++  // a file that is already in step (one part, the film's frame rate, a shift smaller than what the
++  // match can tell from how subtitles are timed) is left as it is
++  if (runs.size() == 1 && std::fabs(best.scale - 1.0) < 1e-9 &&
++      std::llabs(runs.front().offset) * FRAME_MS < static_cast<int64_t>(options.inStepMs))
++    runs.front().offset = 0;
+ 
+   result.scale = best.scale;
+   result.confidence = std::numeric_limits<double>::infinity();
+@@ -609,7 +614,10 @@ Alignment Align(const std::vector<int8_t>& speech,
+ 
+   result.sure = true;
+   const auto byOffset = [](const Part& a, const Part& b) { return a.offsetMs < b.offsetMs; };
+-  if (result.parts.size() == 1)
++  const bool rateIsOne = std::fabs(result.scale - 1.0) < 1e-9;
++  if (result.parts.size() == 1 && result.parts.front().offsetMs == 0.0 && rateIsOne)
++    result.reason = "in step with the speech already";
++  else if (result.parts.size() == 1)
+     result.reason = Format("one shift of %+.2f s", result.parts.front().offsetMs / 1000.0);
+   else
+     result.reason = Format(
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.h b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.h
+index 09321de..fde5234 100644
+--- a/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.h
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SpeechAlign.h
+@@ -69,6 +69,9 @@ struct AlignOptions
+   int onsetGapFrames{50};
+   int onsetSearchFrames{150};
+   int minOnsets{6};
++  //! one shift smaller than this (ms), at the film's frame rate, leaves the file as it is: subtitles
++  //! start up to a few tenths before or after the speech by how they are timed
++  double inStepMs{120.0};
+ };
+ 
+ //! a part of the film with one shift: from the line that starts at fileStartMs in the file
+-- 
+2.53.0
+

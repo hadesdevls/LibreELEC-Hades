@@ -47,7 +47,7 @@ if [ -e "/sys/block/$part" ]; then blk=$part; else blk=$(basename "$(readlink -f
 st=/sys/block/$blk/stat
 L=/run/hades-io.log
 [ -r "$st" ] || exit 0
-echo "# uptime writes write_ms in_flight busy_ms flushes flush_ms kodi_D_threads(name:wchan) [gpu=pstate,MHz,memMHz,load%,dec%,pcie_gen,pcie_width,W,clock_event_reasons,memUsedMiB,memTotalMiB] [amd=load%,coreMHz,vramUsedMiB,gttUsedMiB] [pwr=supply:status,...] [<disk>=reads,sectors_read,read_ms,writes,write_ms,in_flight,busy_ms ...] (device $blk)" > $L
+echo "# uptime writes write_ms in_flight busy_ms flushes flush_ms kodi_D_threads(name:wchan) [cpu=busy%,kodi%,meanMHz,maxMHz,tempC,v|m] [gpu=pstate,MHz,memMHz,load%,dec%,pcie_gen,pcie_width,W,clock_event_reasons,memUsedMiB,memTotalMiB] [amd=load%,coreMHz,vramUsedMiB,gttUsedMiB] [pwr=supply:status,...] [<disk>=reads,sectors_read,read_ms,writes,write_ms,in_flight,busy_ms ...] (device $blk)" > $L
 # Hades: a file of amdgpu that holds a number of bytes (mem_info_vram_used and the like), in MiB, rounded down;
 # nothing where it is not there or holds no number
 mib() {
@@ -92,6 +92,37 @@ pwr() {
   done
   echo "$s"
 }
+# Hades: the processors in the 10-s lines (cpu=): their use since the line before, in % of all of them; Kodi's, in %
+# of one processor; their clocks, the mean and the largest (MHz, scaling_cur_freq); the temperature of the processor
+# (the first sensor of k10temp, coretemp or zenpower); and whether Kodi plays a video (v: a thread of a video stream
+# of its player is there) or not (m). What perf.sh measures in a snapshot, every 10 s, to follow the menus and each
+# video of the session.
+ctemp=""
+for h in /sys/class/hwmon/hwmon*; do
+  case "$(cat $h/name 2>/dev/null)" in k10temp|coretemp|zenpower) ctemp=$h/temp1_input; break ;; esac
+done
+lastct=""; lastci=""; lastkt=""; lastup=""
+# (into $cl, in this shell: what it keeps for the next line would be lost in a $(...))
+cpu() {
+  local a t i k s m u
+  cl=""
+  a=$(cut -d' ' -f1 /proc/uptime); u=${a%.*}${a#*.}
+  a=$(head -n 1 /proc/stat)
+  set -- $a
+  t=$(( $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 )); i=$(( $5 + $6 ))
+  k=0
+  if [ -n "$p" ]; then
+    s=$(cat /proc/$p/stat 2>/dev/null); s=${s##*") "}
+    set -- $s
+    [ $# -ge 13 ] && k=$(( ${12} + ${13} ))
+  fi
+  m=m
+  [ -n "$p" ] && cat /proc/$p/task/*/comm 2>/dev/null | grep -q -x -E 'video_thread|VideoPlayerVid.*' && m=v
+  if [ -n "$lastct" ] && [ $t -gt $lastct ] && [ $u -gt $lastup ]; then
+    cl="$(( 100 * (t - lastct - (i - lastci)) / (t - lastct) )),$(( 100 * (k - lastkt) / (u - lastup) )),$(cat /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq 2>/dev/null | awk '{ s += $1; n++; if ($1 > x) x = $1 } END { if (n) printf "%d,%d", s / n / 1000, x / 1000; else printf "," }'),$( [ -n "$ctemp" ] && echo $(( $(cat $ctemp 2>/dev/null || echo 0) / 1000 )) ),$m"
+  fi
+  lastct=$t; lastci=$i; lastkt=$k; lastup=$u
+}
 lastw=""
 t=0
 while [ $t -lt 14400 ]; do
@@ -104,6 +135,7 @@ while [ $t -lt 14400 ]; do
     done
   fi
   g=""
+  if [ $((t % 10)) -eq 0 ]; then cpu; [ -n "$cl" ] && g=" cpu=$cl"; fi
   # (the query of NVIDIA at the lowest priority of the processor and of the disk, as the one during Dolby Vision: the
   # video comes first; what it answers is the same)
   if [ $((t % 10)) -eq 0 ] && command -v nvidia-smi >/dev/null; then
@@ -350,6 +382,8 @@ during_dv() {
   } > $S/state.txt 2>&1
   # (first, and on its own: 12 s go by before the rest, a little more than one 10-s line of kodi.log)
   nvidia_during $S && sleep 12
+  # (Hades: what the system does for 10 s while the video plays, before the rest of the capture: perf.sh)
+  sh /usr/lib/hades-diag/perf.sh 10 > $S/perf.txt 2>&1
   modetest_all > $S/modetest-connectors.txt
   for f in /sys/kernel/debug/dri/*/state; do
     [ -r "$f" ] && { echo "--- $f"; cat "$f"; }

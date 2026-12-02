@@ -1,4 +1,4 @@
-From c03ac0544eccabc0d327bd9676bf1d9252363101 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 4 Nov 2026 20:34:41 +0000
 Subject: [PATCH] windowing/gbm: an output kept on for its sound is asked of
@@ -85,7 +85,7 @@ receiver hears, only hardware shows.
  5 files changed, 478 insertions(+), 96 deletions(-)
 
 diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
-index 33f5a2f..4b7e2b2 100644
+index 33f5a2f6ad4fc4dd99331a295d32bda8cfa91e80..4b7e2b25f1dce26ad2806d45b78d0f2bcad7dbf2 100644
 --- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
 +++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
 @@ -22,6 +22,7 @@
@@ -546,7 +546,7 @@ index 33f5a2f..4b7e2b2 100644
  }
  
 diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
-index a9a3845..d7ee305 100644
+index a9a3845b48e7c8cff91570b9982cbe7191e891c1..d7ee305802064909bab47c1b42e6775804180527 100644
 --- a/xbmc/windowing/gbm/drm/DRMAtomic.h
 +++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
 @@ -9,6 +9,7 @@
@@ -619,7 +619,7 @@ index a9a3845..d7ee305 100644
    class CDRMAtomicRequest
    {
 diff --git a/xbmc/windowing/gbm/drm/DRMKeepOutputs.h b/xbmc/windowing/gbm/drm/DRMKeepOutputs.h
-index 8a46b02..06cbd12 100644
+index 8a46b02302bce33424270238ac885bfa86b412a1..06cbd1237cdbba490878be64a6b06b1d1608e8b7 100644
 --- a/xbmc/windowing/gbm/drm/DRMKeepOutputs.h
 +++ b/xbmc/windowing/gbm/drm/DRMKeepOutputs.h
 @@ -1,5 +1,6 @@
@@ -737,10 +737,10 @@ index 8a46b02..06cbd12 100644
  } // namespace GBM
  } // namespace WINDOWING
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
-index f99efc7..68d62e1 100644
+index 35e5d72e3129a91811a0b863fcb05ceea9531313..354ce29095cf6e142fc217a50b4bdc66a72fd517 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
-@@ -23,7 +23,9 @@
+@@ -26,7 +26,9 @@
  #include "PlatformDefs.h"
  #include "filesystem/SpecialProtocol.h"
  
@@ -750,7 +750,7 @@ index f99efc7..68d62e1 100644
  #include <set>
  #include <stdexcept>
  
-@@ -54,6 +56,26 @@ const KEEP_OUTPUTS::CKeepOutputs& KeptOutputs()
+@@ -56,6 +58,26 @@ const KEEP_OUTPUTS::CKeepOutputs& KeptOutputs()
    return kept;
  }
  
@@ -777,7 +777,7 @@ index f99efc7..68d62e1 100644
  // DRMStereo.h has the values of drm_mode.h without including it
  static_assert(STEREO::FLAG_INTERLACE == DRM_MODE_FLAG_INTERLACE);
  static_assert(STEREO::FLAG_DBLSCAN == DRM_MODE_FLAG_DBLSCAN);
-@@ -1289,6 +1311,39 @@ bool CDRMUtils::KeepsOutputOn(const std::string& node, const std::string& connec
+@@ -1291,6 +1313,39 @@ bool CDRMUtils::KeepsOutputOn(const std::string& node, const std::string& connec
    return KeptOutputs().Keeps(node, connector);
  }
  
@@ -817,7 +817,7 @@ index f99efc7..68d62e1 100644
  void CDRMUtils::DisableOtherDevices()
  {
    for (const std::string& node : m_otherDeviceNodes)
-@@ -1305,15 +1360,23 @@ void CDRMUtils::DisableOtherDevices()
+@@ -1307,15 +1362,23 @@ void CDRMUtils::DisableOtherDevices()
      int off = 0;
      int kept = 0;
      int byUser = 0; // Hades: outputs left on because the user keeps them on (hades-keep-outputs)
@@ -841,7 +841,7 @@ index f99efc7..68d62e1 100644
          for (int i = 0; i < resources->count_connectors; i++)
          {
            drmModeConnectorPtr connector = drmModeGetConnectorCurrent(fd, resources->connectors[i]);
-@@ -1322,14 +1385,36 @@ void CDRMUtils::DisableOtherDevices()
+@@ -1324,14 +1387,36 @@ void CDRMUtils::DisableOtherDevices()
            const char* type = drmModeGetConnectorTypeName(connector->connector_type);
            const std::string name =
                std::string(type ? type : "unknown") + "-" + std::to_string(connector->connector_type_id);
@@ -883,7 +883,7 @@ index f99efc7..68d62e1 100644
            }
            drmModeFreeConnector(connector);
          }
-@@ -1347,6 +1432,7 @@ void CDRMUtils::DisableOtherDevices()
+@@ -1349,6 +1434,7 @@ void CDRMUtils::DisableOtherDevices()
          if (keep.count(resources->crtcs[i]) != 0)
          {
            ++byUser;
@@ -891,7 +891,7 @@ index f99efc7..68d62e1 100644
            continue;
          }
  
-@@ -1365,8 +1451,8 @@ void CDRMUtils::DisableOtherDevices()
+@@ -1367,8 +1453,8 @@ void CDRMUtils::DisableOtherDevices()
      }
  
      if (byUser > 0)
@@ -903,10 +903,10 @@ index f99efc7..68d62e1 100644
      if (off > 0 || byUser > 0)
      {
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
-index e7dad60..324b890 100644
+index 7fb1539e598c76b5fe8a8e8b3341f6beaaa430bf..93dee2051c6702225171a4aa51b1a15d0ec82aa4 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.h
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.h
-@@ -317,6 +317,14 @@ protected:
+@@ -321,6 +321,14 @@ protected:
    //! Hades: whether the user keeps this output on for its sound. \param node the device
    //! ("/dev/dri/card1"), \param connector the name of the output ("DP-1")
    static bool KeepsOutputOn(const std::string& node, const std::string& connector);
@@ -921,6 +921,3 @@ index e7dad60..324b890 100644
  
    int m_fd{-1};
    CDRMConnector* m_connector{nullptr};
--- 
-2.53.0
-

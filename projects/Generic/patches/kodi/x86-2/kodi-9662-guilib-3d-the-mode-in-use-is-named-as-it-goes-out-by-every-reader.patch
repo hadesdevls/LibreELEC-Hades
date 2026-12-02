@@ -1,0 +1,264 @@
+From a5142723bf53b4c6b4d0c8013f58840f6eb9790e Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:27:09 +0000
+Subject: [PATCH] [guilib] 3D: the mode in use is named as it goes out, by
+ every reader
+
+A side-by-side video in the automatic mode ("Same as movie") is drawn
+over/under wherever the display takes frame packing: that is how frame
+packing is drawn (StereoOutputChoice.h). What SetStereoMode() decided
+was kept for the notification alone. The list of 3D modes then
+preselected "Over / Under", and the setting of the mode and JSON-RPC
+(GUI.GetProperties "stereoscopicmode") named the mode so. A user took
+his full side-by-side film, detected side by side ("3D video
+(7680x2160, left_right)" in his log), for one detected as over/under
+(issue #33). Closing the list without a choice, or confirming the entry
+preselected, also turned the automatic mode into a choice of over/under
+by the user.
+
+The decision now lasts as long as the mode it was made for
+(KeptForFramePacking()), and is made again when the same mode is asked
+for again. The list preselects "Same as movie (Frame packing)" and
+keeps the automatic mode when it is closed without a choice
+(EntryOfModeInUse()). The setting's list and JSON-RPC name the mode in
+use as the notification does (GetLabelOfModeInUse()); the mode of
+JSON-RPC stays "split_horizontal". The two flags that JSON-RPC's
+threads read are atomic.
+
+Nothing changes in how the layout of a video is detected or drawn, nor
+in what goes to the display.
+---
+ xbmc/guilib/StereoOutputChoice.h           | 33 +++++++++++++++++++
+ xbmc/guilib/StereoscopicsManager.cpp       | 38 ++++++++++++++++++----
+ xbmc/guilib/StereoscopicsManager.h         | 11 +++++--
+ xbmc/interfaces/json-rpc/GUIOperations.cpp |  3 ++
+ xbmc/settings/DisplaySettings.cpp          |  8 ++++-
+ 5 files changed, 82 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/guilib/StereoOutputChoice.h b/xbmc/guilib/StereoOutputChoice.h
+index dd677d6..7aa12d5 100644
+--- a/xbmc/guilib/StereoOutputChoice.h
++++ b/xbmc/guilib/StereoOutputChoice.h
+@@ -45,6 +45,39 @@ constexpr bool DrawnForFramePacking(RenderStereoMode applied, RenderStereoMode w
+          wanted == RenderStereoMode::SPLIT_VERTICAL;
+ }
+ 
++/*!
++ * \brief (Hades) Whether the mode in use is still over/under drawn for frame packing after a change
++ * of the setting of the mode (CStereoscopicsManager::OnSettingChanged()). A change that
++ * SetStereoMode() made keeps what it decided for as long as that mode is in use, so that the
++ * notification, the list of 3D modes, the setting and JSON-RPC all name it the same way. A change
++ * from anywhere else (the list of the setting, JSON-RPC) is the mode it is. It was kept for the
++ * notification alone: every later reader named the mode of a side-by-side video "Over / Under"
++ * (issue #33).
++ * \param drawnForFramePacking what SetStereoMode() decided for the mode that it set
++ * \param fromSetStereoMode the change was made by SetStereoMode()
++ */
++constexpr bool KeptForFramePacking(bool drawnForFramePacking, bool fromSetStereoMode)
++{
++  return drawnForFramePacking && fromSetStereoMode;
++}
++
++/*!
++ * \brief (Hades) The entry of the list of 3D modes ("Select stereoscopic 3D mode") that stands for
++ * the mode in use: the one preselected, and the one kept when the list is closed without a choice.
++ * Over/under drawn for frame packing is the automatic mode's entry ("Same as movie", named with the
++ * output): the video is side by side. "Over / Under" preselected made a side-by-side video look
++ * detected as over/under (issue #33), and picked, or kept by closing the list, it turned the
++ * automatic mode into a choice of over/under by the user. Every other mode is its own entry.
++ * \param inUse the mode in use (the setting of the mode)
++ * \param drawnForFramePacking it is over/under drawn for frame packing
++ */
++constexpr RenderStereoMode EntryOfModeInUse(RenderStereoMode inUse, bool drawnForFramePacking)
++{
++  return inUse == RenderStereoMode::SPLIT_HORIZONTAL && drawnForFramePacking
++             ? RenderStereoMode::AUTO
++             : inUse;
++}
++
+ /*!
+  * \brief (Hades) The shift of each eye's interface over a 3D video, in front of what the picture
+  * shows (CGraphicContext::SetGuiDepthOverVideo()), as "Stereoscopic 3D effect strength"
+diff --git a/xbmc/guilib/StereoscopicsManager.cpp b/xbmc/guilib/StereoscopicsManager.cpp
+index bfc167c..12b5cb6 100644
+--- a/xbmc/guilib/StereoscopicsManager.cpp
++++ b/xbmc/guilib/StereoscopicsManager.cpp
+@@ -154,6 +154,11 @@ void CStereoscopicsManager::SetStereoMode(const RenderStereoMode mode)
+   applyMode = CServiceBroker::GetWinSystem()->GetStereoOutputArrangement(
+       applyMode, mode == RenderStereoMode::AUTO);
+ 
++  // Hades: the mode in use asked for again (a stream change, the same mode chosen) is named for what
++  // asks for it now (LabelOfOutput(), STEREO_OUTPUT::EntryOfModeInUse())
++  if (applyMode == currentMode)
++    m_drawnForFramePacking = KODI::GUILIB::STEREO_OUTPUT::DrawnForFramePacking(applyMode, wanted);
++
+   if (applyMode != currentMode && applyMode >= RenderStereoMode::OFF)
+   {
+     if (CServiceBroker::GetRenderSystem()->SupportsStereo(applyMode))
+@@ -262,6 +267,11 @@ RenderStereoMode CStereoscopicsManager::GetStereoModeByUserChoice() const
+   if (mode == RenderStereoMode::OFF)
+     mode = GetStereoModeOfPlayingVideo();
+ 
++  // Hades: over/under drawn for frame packing is the automatic mode's: "Same as movie" is the entry
++  // preselected, named with the output, and kept when the list is closed without a choice (issue #33)
++  const RenderStereoMode entryInUse =
++      KODI::GUILIB::STEREO_OUTPUT::EntryOfModeInUse(mode, m_drawnForFramePacking);
++
+   CGUIDialogSelect* pDlgSelect = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
+   pDlgSelect->Reset();
+ 
+@@ -281,7 +291,7 @@ RenderStereoMode CStereoscopicsManager::GetStereoModeByUserChoice() const
+       const std::string label = GetLabelForStereoMode(static_cast<RenderStereoMode>(i));
+       pDlgSelect->Add(label);
+       // (Hades: side by side with each eye whole, where it was asked for, is the one selected)
+-      if (mode == selectableMode &&
++      if (entryInUse == selectableMode &&
+           !(selectableMode == RenderStereoMode::SPLIT_VERTICAL && m_wholeEyesAsked))
+         pDlgSelect->SetSelected(label);
+     }
+@@ -294,7 +304,7 @@ RenderStereoMode CStereoscopicsManager::GetStereoModeByUserChoice() const
+       selectableModes.push_back(RenderStereoMode::SPLIT_VERTICAL_FULL);
+       const std::string label = GetLabelForStereoMode(RenderStereoMode::SPLIT_VERTICAL_FULL);
+       pDlgSelect->Add(label);
+-      if (mode == RenderStereoMode::SPLIT_VERTICAL && m_wholeEyesAsked)
++      if (entryInUse == RenderStereoMode::SPLIT_VERTICAL && m_wholeEyesAsked)
+         pDlgSelect->SetSelected(label);
+     }
+ 
+@@ -302,7 +312,14 @@ RenderStereoMode CStereoscopicsManager::GetStereoModeByUserChoice() const
+     if (i == static_cast<int>(RenderStereoMode::OFF))
+     {
+       selectableModes.push_back(RenderStereoMode::AUTO);
+-      pDlgSelect->Add(GetLabelForStereoMode(RenderStereoMode::AUTO));
++      std::string label = GetLabelForStereoMode(RenderStereoMode::AUTO);
++      if (entryInUse == RenderStereoMode::AUTO)
++      {
++        label += " (" + LabelOfOutput(mode) + ")";
++        pDlgSelect->SetSelected(pDlgSelect->Add(label));
++      }
++      else
++        pDlgSelect->Add(label);
+     }
+   }
+ 
+@@ -312,7 +329,7 @@ RenderStereoMode CStereoscopicsManager::GetStereoModeByUserChoice() const
+   if (iItem > -1 && pDlgSelect->IsConfirmed())
+     mode = selectableModes[iItem];
+   else
+-    mode = GetStereoMode();
++    mode = entryInUse == RenderStereoMode::AUTO ? RenderStereoMode::AUTO : GetStereoMode();
+ 
+   return mode;
+ }
+@@ -475,13 +492,15 @@ void CStereoscopicsManager::OnSettingChanged(const std::shared_ptr<const CSettin
+       m_wholeEyesAsked = false;
+       m_wholeEyesShown = CServiceBroker::GetWinSystem()->SetStereoWholeEyes(false);
+     }
++    // Hades: over/under drawn for frame packing is named so, by every reader, for as long as the mode
++    // that SetStereoMode() set is in use; a change of the setting from anywhere else is the mode it
++    // is
++    m_drawnForFramePacking =
++        KODI::GUILIB::STEREO_OUTPUT::KeptForFramePacking(m_drawnForFramePacking, m_settingFromHere);
+     RenderStereoMode mode = GetStereoMode();
+     CLog::Log(LOGDEBUG, "StereoscopicsManager: stereo mode setting changed to {}",
+               ConvertGuiStereoModeToString(mode));
+     ApplyStereoMode(mode);
+-    // Hades: said once, for the mode that SetStereoMode() set; a change of the setting from
+-    // anywhere else is said as the mode it is
+-    m_drawnForFramePacking = false;
+   }
+ }
+ 
+@@ -623,6 +642,11 @@ void CStereoscopicsManager::ApplyStereoMode(const RenderStereoMode mode, bool no
+   }
+ }
+ 
++std::string CStereoscopicsManager::GetLabelOfModeInUse() const
++{
++  return LabelOfOutput(GetStereoMode());
++}
++
+ std::string CStereoscopicsManager::LabelOfOutput(RenderStereoMode mode) const
+ {
+   // (STEREO_OUTPUT::DrawnForFramePacking())
+diff --git a/xbmc/guilib/StereoscopicsManager.h b/xbmc/guilib/StereoscopicsManager.h
+index 2bdf99d..d21e704 100644
+--- a/xbmc/guilib/StereoscopicsManager.h
++++ b/xbmc/guilib/StereoscopicsManager.h
+@@ -17,6 +17,7 @@
+ #include "rendering/RenderSystemTypes.h"
+ #include "settings/lib/ISettingCallback.h"
+ 
++#include <atomic>
+ #include <stdlib.h>
+ 
+ class CAction;
+@@ -46,6 +47,9 @@ public:
+   RenderStereoMode GetStereoMode(void) const;
+   std::string DetectStereoModeByString(const std::string& needle) const;
+   std::string GetLabelForStereoMode(const RenderStereoMode mode) const;
++  //! Hades: the name of the mode in use as it goes to the display (LabelOfOutput()): the notification,
++  //! the list of the setting and JSON-RPC name it the same way
++  std::string GetLabelOfModeInUse() const;
+ 
+   void SetStereoMode(const RenderStereoMode mode);
+ 
+@@ -100,12 +104,13 @@ private:
+   // Stereoscopic parameters
+   RenderStereoMode m_stereoModeSetByUser;
+   RenderStereoMode m_lastStereoModeSetByUser;
+-  //! Hades: over/under is drawn in place of side by side for frame packing (SetStereoMode())
+-  bool m_drawnForFramePacking{false};
++  //! Hades: over/under is drawn in place of side by side for frame packing (SetStereoMode()), for as
++  //! long as that mode is in use (read by JSON-RPC's threads too)
++  std::atomic<bool> m_drawnForFramePacking{false};
+   //! Hades: side by side with each eye whole is asked for (SetStereoMode()), and goes out so for the
+   //! resolution of the video now (CWinSystem::SetStereoWholeEyes())
+   bool m_wholeEyesAsked{false};
+-  bool m_wholeEyesShown{false};
++  std::atomic<bool> m_wholeEyesShown{false};
+   //! Hades: SetStereoMode() changes the setting of the mode (OnSettingChanged())
+   bool m_settingFromHere{false};
+ };
+diff --git a/xbmc/interfaces/json-rpc/GUIOperations.cpp b/xbmc/interfaces/json-rpc/GUIOperations.cpp
+index 3bb49ab..b906862 100644
+--- a/xbmc/interfaces/json-rpc/GUIOperations.cpp
++++ b/xbmc/interfaces/json-rpc/GUIOperations.cpp
+@@ -204,6 +204,9 @@ JSONRPC_STATUS CGUIOperations::GetPropertyValue(const std::string &property, CVa
+     const CStereoscopicsManager &stereoscopicsManager = CServiceBroker::GetGUI()->GetStereoscopicsManager();
+ 
+     result = GetStereoModeObjectFromGuiMode(stereoscopicsManager.GetStereoMode());
++    // Hades: the mode in use named as it goes to the display, as the notification names it: "Over /
++    // Under" for a side-by-side video drawn for frame packing looked like a wrong detection (issue #33)
++    result["label"] = stereoscopicsManager.GetLabelOfModeInUse();
+   }
+   else
+     return InvalidParams;
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 2ea0dd6..d915b47 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -1206,13 +1206,19 @@ void CDisplaySettings::SettingOptionsStereoscopicModesFiller(
+   if (gui)
+   {
+     const CStereoscopicsManager &stereoscopicsManager = gui->GetStereoscopicsManager();
++    // Hades: the mode in use named as it goes to the display, as the notification names it: "Over /
++    // Under" for a side-by-side video drawn for frame packing looked like a wrong detection (issue
++    // #33)
++    const RenderStereoMode inUse = stereoscopicsManager.GetStereoMode();
+ 
+     for (int i = static_cast<int>(RenderStereoMode::OFF);
+          i < static_cast<int>(RenderStereoMode::COUNT); ++i)
+     {
+       const auto mode = static_cast<RenderStereoMode>(i);
+       if (CServiceBroker::GetRenderSystem()->SupportsStereo(mode))
+-        list.emplace_back(stereoscopicsManager.GetLabelForStereoMode(mode), i);
++        list.emplace_back(mode == inUse ? stereoscopicsManager.GetLabelOfModeInUse()
++                                        : stereoscopicsManager.GetLabelForStereoMode(mode),
++                          i);
+     }
+   }
+ }
+-- 
+2.53.0
+

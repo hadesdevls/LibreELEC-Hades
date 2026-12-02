@@ -1,4 +1,4 @@
-From 1483c44a9b9e75eee03c397a21a43012d3d6c112 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 28 Oct 2026 02:40:27 +0000
 Subject: [PATCH] windowing/gbm: SDR of 8 bits goes out at 8 bits over HDMI on
@@ -62,7 +62,7 @@ the kernel says how the link goes (nvidia-open-kernel-modules-9044: "Hades: head
  create mode 100644 xbmc/windowing/gbm/LinkDepth.h
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
-index 97062d2..fbf5d49 100644
+index 97062d2250a0196e6e639a613dfba7e509c922aa..fbf5d49480f7e98f18f12186f12decbe3db1da3f 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
 @@ -200,7 +200,9 @@ enum class OpenedOutput
@@ -77,21 +77,21 @@ index 97062d2..fbf5d49 100644
  //! ... and what it is, by what the stream says before its decoder is open
  constexpr OpenedOutput OutputOfStream(bool nativeDV, bool hdrType, bool pqOrHlg)
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index a451338..e1033f3 100644
+index 5a004a2e3d8467b215c7416b1ffc2afcfcd1a577..178dac201617d9ed5223c153e782c0497443ba1f 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -4754,7 +4754,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4859,7 +4859,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
                nativeDV, hint.hdrType != StreamHdrType::HDR_TYPE_NONE,
                hint.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 ||
                    hint.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67),
 -          static_cast<int>(res));
 +          static_cast<int>(res), hint.bitdepth > 8);
  #endif
-       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
- #ifdef HAVE_DVBRIDGE
+       // CloseFile() blocks the app thread in StopThread(), don't wait for it past that
+       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false,
 diff --git a/xbmc/windowing/gbm/HDRDepth.h b/xbmc/windowing/gbm/HDRDepth.h
 deleted file mode 100644
-index 17ff45d..0000000
+index 17ff45d303507759ba7980387fa29fa4e698cca4..0000000000000000000000000000000000000000
 --- a/xbmc/windowing/gbm/HDRDepth.h
 +++ /dev/null
 @@ -1,54 +0,0 @@
@@ -151,7 +151,7 @@ index 17ff45d..0000000
 -} // namespace KODI::WINDOWING::GBM
 diff --git a/xbmc/windowing/gbm/LinkDepth.h b/xbmc/windowing/gbm/LinkDepth.h
 new file mode 100644
-index 0000000..c105301
+index 0000000000000000000000000000000000000000..c105301a1cf06abe484b6cac6fb61f7a8db8d7be
 --- /dev/null
 +++ b/xbmc/windowing/gbm/LinkDepth.h
 @@ -0,0 +1,171 @@
@@ -327,10 +327,10 @@ index 0000000..c105301
 +
 +} // namespace KODI::WINDOWING::GBM
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index e807be3..284029d 100644
+index 2d6d8e6d60d912538c3194a0855ed2a359bbc571..92d0f5cf81368ff6f0335024b97fd674614374a5 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -242,11 +242,12 @@ bool CWinSystemGbm::InitWindowSystem()
+@@ -252,11 +252,12 @@ bool CWinSystemGbm::InitWindowSystem()
    CDRMConnector* connector = m_DRM->GetConnector();
    // Hades: the driver of this output takes the choice of HDR in YCbCr 4:2:0 (SetHDR())
    m_hdrYCbCr420Choice = connector && connector->SupportsProperty(DVBRIDGE::LINK::HDR_YCBCR420);
@@ -345,7 +345,7 @@ index e807be3..284029d 100644
    if (connector)
    {
      std::vector<uint8_t> edid = connector->GetEDID();
-@@ -522,6 +523,11 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
+@@ -609,6 +610,11 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
    // (nvidia-drm), it is given, or taken away, with the commit of this mode
    PrepareStereoInfoFrame(res);
  
@@ -357,7 +357,7 @@ index e807be3..284029d 100644
    struct gbm_bo* bo = nullptr;
  
    if (!std::dynamic_pointer_cast<CDRMAtomic>(m_DRM))
-@@ -1804,6 +1810,12 @@ bool CWinSystemGbm::FlipDVBridgePage(CDVBridgeState& state,
+@@ -1891,6 +1897,12 @@ bool CWinSystemGbm::FlipDVBridgePage(CDVBridgeState& state,
      const bool staged = state.Stage(*drm, restoring);
      if (staged && restoring && m_dvRestoreRequeue)
        RequeueOutputProperties();
@@ -370,7 +370,7 @@ index e807be3..284029d 100644
      return staged;
    };
    bool valid = bo != nullptr;
-@@ -3034,7 +3046,7 @@ void CWinSystemGbm::AdoptOutput()
+@@ -3120,7 +3132,7 @@ void CWinSystemGbm::AdoptOutput()
    m_hdrYCbCr420Choice = connector->SupportsProperty(DVBRIDGE::LINK::HDR_YCBCR420);
    m_hdrDepthChoice = connector->SupportsProperty("NV_OUTPUT_BPC") &&
                       connector->GetRangePropertyLimits("max bpc");
@@ -379,7 +379,7 @@ index e807be3..284029d 100644
    const std::vector<uint8_t> edid = connector->GetEDID();
    std::shared_ptr<const UTILS::CDisplayInfo> info;
    if (!edid.empty())
-@@ -3360,7 +3372,12 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+@@ -3446,7 +3458,12 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
      return false;
  
    if (!settings->GetBool(SETTING_WINSYSTEM_IS_HDR_DISPLAY))
@@ -392,7 +392,7 @@ index e807be3..284029d 100644
  
    auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
    if (!drm)
-@@ -3503,6 +3520,8 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+@@ -3589,6 +3606,8 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
      }
    } request{*this, *drm, *connector, hdr_metadata, *settings};
  
@@ -401,7 +401,7 @@ index e807be3..284029d 100644
    const CHDRSignal::Outcome outcome =
        CHDRSignal::Request(m_eotf, m_hdrBlob, m_queuedHdrMetadata, want, display, !videoPicture,
                            request, &m_hdrBefore, drm->RequestGeneration());
-@@ -3516,50 +3535,178 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
+@@ -3602,50 +3621,178 @@ bool CWinSystemGbm::SetHDR(const VideoPicture* videoPicture)
                            "(HDR_OUTPUT_METADATA was not added to the request): the output keeps "
                            "it, and so does the state of Kodi");
  
@@ -614,7 +614,7 @@ index e807be3..284029d 100644
  }
  
  void CWinSystemGbm::RequeueOutputProperties()
-@@ -3580,9 +3727,11 @@ void CWinSystemGbm::RequeueOutputProperties()
+@@ -3666,9 +3813,11 @@ void CWinSystemGbm::RequeueOutputProperties()
    // (Hades: ... and with HDR metadata, what SetHDR() takes away with them)
    if (m_queuedHdrMetadata && *m_queuedHdrMetadata)
      DropEndedStereoInfoFrame();
@@ -630,7 +630,7 @@ index e807be3..284029d 100644
  }
  
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index fce34d3..f3e093e 100644
+index 66086c8be7d75ea66ce1dc7f1c4b05c1de3f9586..56b55258cfd537498c33efc7a69008f8eeaec297 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
 @@ -9,8 +9,8 @@
@@ -643,7 +643,7 @@ index fce34d3..f3e093e 100644
  #include "VideoLayerBridge.h"
  #ifdef HAVE_DVBRIDGE
  #include "DisplayLook.h"
-@@ -428,10 +428,46 @@ protected:
+@@ -439,10 +439,46 @@ protected:
    //! Hades: the connector is driven by nvidia-drm with "max bpc" and NV_OUTPUT_BPC, and the setting
    //! of the depth of HDR is shown (SupportsHDRDepthChoice()); read when the output is chosen
    std::atomic<bool> m_hdrDepthChoice{false};
@@ -695,7 +695,7 @@ index fce34d3..f3e093e 100644
    //! Hades: see LookForWake()
    DRMWAKE::CSleepWatch m_sleepWatch;
 diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
-index 5a3445a..faae449 100644
+index 5a3445a410bad16eb008ed677b3676be8518e017..faae449b181655e334951cd41df7f228d32f1ed4 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
 @@ -310,6 +310,24 @@ bool CWinSystemGbmEGLContext::HasFloatOutput() const
@@ -724,7 +724,7 @@ index 5a3445a..faae449 100644
  // - on nvidia-drm, known by the NV_INPUT_COLORSPACE property of its planes. With that property
  //   at "None" the plane has no input colour space, and NVKMS takes a half-float buffer without
 diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.h b/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
-index b6a5f43..75a65c3 100644
+index b6a5f4398ce198a11a95f0670c23766bb4c2c4c3..75a65c300fd4f045450d71795f220e3c2aedf11d 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
 @@ -40,6 +40,9 @@ public:
@@ -738,7 +738,7 @@ index b6a5f43..75a65c3 100644
    //! \brief A new video starts (any thread): a half-float output that failed in the last one
    //! is tried again with it
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index fccfac6..31611b2 100644
+index 7fb531ccd89b252ce22df4b086f7c4cbad69fba0..4021123ef9ab8777a64437b937cf374a1be91541 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 @@ -277,7 +277,11 @@ bool CWinSystemGbmGLESContext::SetFullScreen(bool fullScreen,
@@ -753,7 +753,7 @@ index fccfac6..31611b2 100644
        if (restored)
          CLog::Log(LOGINFO,
                    "DVBridge: native Dolby Vision output left with the change of mode to "
-@@ -1777,7 +1781,7 @@ void CWinSystemGbmGLESContext::ProbeOutputDepth()
+@@ -1807,7 +1811,7 @@ void CWinSystemGbmGLESContext::ProbeOutputDepth()
      if (*bpc >= 10)
        CLog::Log(LOGINFO, "{}: {} goes out at {} bits in {}, as the driver says (NV_OUTPUT_BPC)",
                  prefix, what, *bpc, where);
@@ -762,7 +762,7 @@ index fccfac6..31611b2 100644
        CLog::Log(LOGINFO,
                  "{}: {} goes out at {} bits in {}, as the driver says (NV_OUTPUT_BPC), as the "
                  "setting \"HDR output depth\" asks",
-@@ -3231,6 +3235,8 @@ namespace
+@@ -3261,6 +3265,8 @@ namespace
  // 0 none), and its resolution
  std::atomic<int> g_modeChangeOutput{0};
  std::atomic<int> g_modeChangeResolution{-1};
@@ -771,7 +771,7 @@ index fccfac6..31611b2 100644
  
  int64_t NowMs()
  {
-@@ -3240,9 +3246,10 @@ int64_t NowMs()
+@@ -3270,9 +3276,10 @@ int64_t NowMs()
  }
  } // namespace
  
@@ -783,7 +783,7 @@ index fccfac6..31611b2 100644
    g_modeChangeOutput = static_cast<int>(output);
  }
  
-@@ -3250,25 +3257,52 @@ void DVBRIDGE::ModeChangeForVideoDone()
+@@ -3280,25 +3287,52 @@ void DVBRIDGE::ModeChangeForVideoDone()
  {
    g_modeChangeOutput = 0;
    g_modeChangeResolution = -1;
@@ -845,10 +845,10 @@ index fccfac6..31611b2 100644
    using Video = CModeChangeHold::Video;
    Video video = output == static_cast<int>(DVBRIDGE::OpenedOutput::NATIVE_DV) ? Video::NATIVE_DV
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index c626474..0e0996d 100644
+index 519c2f2024f54be01d1aee8a8e04b3412cc6d3b1..e94777269d7777afdf02a29eb405a689d27165d4 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-@@ -490,6 +490,9 @@ private:
+@@ -494,6 +494,9 @@ private:
    //! Hades: a change of mode for the video that opens (VideoPlayer) is held for the output of that
    //! video (CModeChangeHold, START): it is the one that VideoPlayer told of, and res is that change
    bool HoldsModeForVideo(const RESOLUTION_INFO& res);
@@ -859,7 +859,7 @@ index c626474..0e0996d 100644
    //! of mode that follows (SetVideoOutput() without a picture)
    void HoldEndOfVideo();
 diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
-index 5f0741d..1b9a411 100644
+index 5f0741de7bfa3bdb7903e6a154e376d931332817..1b9a4119b0bbd85de70ef9845babb293c4ce0752 100644
 --- a/xbmc/windowing/gbm/drm/DRMAtomic.h
 +++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
 @@ -72,6 +72,9 @@ public:
@@ -872,6 +872,3 @@ index 5f0741d..1b9a411 100644
    //! Hades: the ioctls of the commits of native output that change nothing but the picture since
    //! the last call (CDVFrameTest): the tests made before them, the ones committed without a test,
    //! and the time of the commits that did not wait for their flip
--- 
-2.53.0
-

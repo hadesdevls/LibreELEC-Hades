@@ -1,0 +1,246 @@
+From 8c0809371bb36108019280b62fcd0cad98d9f1e3 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 17:11:24 +0000
+Subject: [PATCH] [filesystem] A listing cancelled with Back asks nothing more
+ of its server
+
+When the server of a folder or a disc does not answer, Back cancels the wait for its listing at once,
+but the callers took the cancel for a failure and listed something else on the same server: the window
+the folder it came from (Videos, Music), the file manager the previous folder, a disc its list of all
+titles. That second listing waited for the same server again, about 45 s with an SMB server gone.
+
+A cancelled listing is now told from a failed one. The window and the file manager keep the folder
+they show, with its way back (the history going to the parent folder is restored), and show no
+"cannot connect" message; a disc on a server asks for no other list of its playlists. A listing that
+fails, or one cancelled with nothing shown yet, falls back as before.
+---
+ xbmc/filesystem/DiscDirectoryHelper.cpp | 22 ++++++++++++++++------
+ xbmc/filesystem/DiscDirectoryHelper.h   |  8 ++++++--
+ xbmc/windows/GUIMediaWindow.cpp         | 19 ++++++++++++++++++-
+ xbmc/windows/GUIMediaWindow.h           |  2 ++
+ xbmc/windows/GUIWindowFileManager.cpp   | 15 ++++++++++++---
+ xbmc/windows/GUIWindowFileManager.h     |  2 ++
+ 6 files changed, 56 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.cpp b/xbmc/filesystem/DiscDirectoryHelper.cpp
+index 65e2845..40b29c7 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.cpp
++++ b/xbmc/filesystem/DiscDirectoryHelper.cpp
+@@ -4000,10 +4000,12 @@ bool CDiscDirectoryHelper::GetOrShowPlaylistSelection(const CFileItem& item,
+ 
+   // Get items
+   CFileItemList sourceItems;
+-  if (!GetItems(sourceItems, directoryDuration, silent))
++  bool cancelled{false};
++  if (!GetItems(sourceItems, directoryDuration, silent, &cancelled))
+   {
+-    // No main movie or episode playlist found
+-    if (silent)
++    // No main movie or episode playlist found, or the wait for it cancelled (Back): then the
++    // server is asked nothing more
++    if (silent || cancelled)
+       return false;
+ 
+     // Not silent so fallback to all titles
+@@ -4212,10 +4214,13 @@ bool CDiscDirectoryHelper::ReadEpisodePlaylist(CFileItem& item)
+   return true;
+ }
+ 
+-bool CDiscDirectoryHelper::GetItems(CFileItemList& items, const std::string& directory, bool silent)
++bool CDiscDirectoryHelper::GetItems(CFileItemList& items,
++                                    const std::string& directory,
++                                    bool silent,
++                                    bool* cancelled)
+ {
+   items.Clear();
+-  if (!GetDirectoryItems(directory, items, CDirectory::CHints(), silent))
++  if (!GetDirectoryItems(directory, items, CDirectory::CHints(), silent, cancelled))
+   {
+     CLog::LogF(LOGERROR, "Failed to get play directory for {}", directory);
+     return false;
+@@ -4233,7 +4238,8 @@ bool CDiscDirectoryHelper::GetItems(CFileItemList& items, const std::string& dir
+ bool CDiscDirectoryHelper::GetDirectoryItems(const std::string& path,
+                                              CFileItemList& items,
+                                              const CDirectory::CHints& hints,
+-                                             bool silent)
++                                             bool silent,
++                                             bool* cancelled)
+ {
+   if (silent)
+   {
+@@ -4246,6 +4252,8 @@ bool CDiscDirectoryHelper::GetDirectoryItems(const std::string& path,
+     CGetDirectoryItems getItems(path, items, hints);
+     if (!CGUIDialogBusy::Wait(&getItems, 100, true))
+     {
++      if (cancelled)
++        *cancelled = true;
+       return false;
+     }
+     return getItems.m_result;
+@@ -4287,6 +4295,8 @@ bool CDiscDirectoryHelper::GetDirectoryItems(const std::string& path,
+                "the playlists of {} are not listed: the wait for its server was cancelled after {} "
+                "ms",
+                CURL::GetRedacted(path), ms);
++    if (cancelled)
++      *cancelled = true;
+     return false;
+   }
+   // the listing has ended and let go of them
+diff --git a/xbmc/filesystem/DiscDirectoryHelper.h b/xbmc/filesystem/DiscDirectoryHelper.h
+index 492daa4..6073fb7 100644
+--- a/xbmc/filesystem/DiscDirectoryHelper.h
++++ b/xbmc/filesystem/DiscDirectoryHelper.h
+@@ -393,7 +393,8 @@ protected:
+   static bool GetDirectoryItems(const std::string& path,
+                                 CFileItemList& items,
+                                 const CDirectory::CHints& hints,
+-                                bool silent = false);
++                                bool silent = false,
++                                bool* cancelled = nullptr);
+ 
+ private:
+   void Reset();
+@@ -539,6 +540,9 @@ private:
+   std::vector<unsigned int> m_candidateSpecials; // Longest first
+   std::vector<CandidatePlaylistInformation> m_nthLongestPlaylists;
+ 
+-  static bool GetItems(CFileItemList& items, const std::string& directory, bool silent = false);
++  static bool GetItems(CFileItemList& items,
++                       const std::string& directory,
++                       bool silent = false,
++                       bool* cancelled = nullptr);
+ };
+ } // namespace XFILE
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index 665bbf9..3d0ade7 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -885,6 +885,7 @@ bool CGUIMediaWindow::Update(const std::string &strDirectory, bool updateFilterP
+   if (CanContainFilter(pathNoFilter) && CURL(pathNoFilter).HasOption("filter"))
+     pathNoFilter = RemoveParameterFromPath(pathNoFilter, "filter");
+ 
++  m_listingCancelled = false;
+   if (!GetDirectory(pathNoFilter, *m_vecItems))
+   {
+     CLog::Log(LOGERROR, "CGUIMediaWindow::GetDirectory({}) failed", CURL(path).GetRedacted());
+@@ -892,6 +893,11 @@ bool CGUIMediaWindow::Update(const std::string &strDirectory, bool updateFilterP
+     if (URIUtils::PathEquals(path, GetRootPath()))
+       return false; // Nothing to fallback to
+ 
++    // Hades: a listing cancelled (Back) asks nothing more of its server: the folder shown stays
++    if (m_listingCancelled && !URIUtils::PathEquals(path, previousPath) &&
++        !(previousPath.empty() && m_vecItems->IsEmpty()))
++      return false;
++
+     // Try to return to the previous directory, if not the same
+     // else fallback to root
+     if (URIUtils::PathEquals(path, previousPath) || !Update(m_history.RemoveParentPath()))
+@@ -1185,7 +1191,7 @@ bool CGUIMediaWindow::OnClick(int iItem, const std::string &player)
+     CUpdateGuard ug(m_vecItemsUpdating);
+ 
+     CFileItem directory(*pItem);
+-    if (!Update(directory.GetPath()))
++    if (!Update(directory.GetPath()) && !m_listingCancelled)
+       ShowShareErrorMessage(&directory);
+ 
+     return true;
+@@ -1323,6 +1329,8 @@ bool CGUIMediaWindow::GoParentFolder()
+   //m_history.DumpPathHistory();
+ 
+   const std::string currentPath = m_vecItems->GetPath();
++  const CDirectoryHistory historyBefore{m_history};
++  const std::string filterPathBefore{m_strFilterPath};
+   std::string parentPath = m_history.GetParentPath();
+   // Check if a) the current folder is on the stack more than once, (parent is
+   // often same as current), OR
+@@ -1358,7 +1366,15 @@ bool CGUIMediaWindow::GoParentFolder()
+   m_history.RemoveParentPath();
+ 
+   if (!Update(parentPath, false))
++  {
++    // Hades: cancelled (Back): the folder shown stays, and so does the way back from it
++    if (m_listingCancelled)
++    {
++      m_history = historyBefore;
++      m_strFilterPath = filterPathBefore;
++    }
+     return false;
++  }
+ 
+   // No items to show so go another level up
+   if (!m_vecItems->GetPath().empty() && (m_filter.IsEmpty() ? m_vecItems->Size() : m_unfilteredItems->Size()) <= 0)
+@@ -2291,6 +2307,7 @@ bool CGUIMediaWindow::GetDirectoryItems(CURL &url, CFileItemList &items, bool us
+     if (listed == ListingResult::CANCELLED)
+     {
+       // cancelled
++      m_listingCancelled = true;
+       ret = false;
+     }
+     else if (listed == ListingResult::FAILED)
+diff --git a/xbmc/windows/GUIMediaWindow.h b/xbmc/windows/GUIMediaWindow.h
+index 62c5bbd..e0b6239 100644
+--- a/xbmc/windows/GUIMediaWindow.h
++++ b/xbmc/windows/GUIMediaWindow.h
+@@ -227,4 +227,6 @@ protected:
+   std::string m_libraryFilterNodePath;
+   std::string m_libraryFilterDbPath;
+   bool m_backgroundLoad = false;
++  // the last listing was cancelled (Back): nothing more is asked of its server
++  bool m_listingCancelled = false;
+ };
+diff --git a/xbmc/windows/GUIWindowFileManager.cpp b/xbmc/windows/GUIWindowFileManager.cpp
+index 7358764..3ff01fa 100644
+--- a/xbmc/windows/GUIWindowFileManager.cpp
++++ b/xbmc/windows/GUIWindowFileManager.cpp
+@@ -457,6 +457,12 @@ bool CGUIWindowFileManager::Update(int iList, const std::string &strDirectory)
+   CFileItemList items;
+   if (!GetDirectory(iList, m_Directory[iList]->GetPath(), items))
+   {
++    // Hades: a listing cancelled (Back) asks nothing more of its server: the folder shown stays
++    if (m_listingCancelled && strDirectory != strOldDirectory)
++    {
++      m_Directory[iList]->SetPath(strOldDirectory);
++      return false;
++    }
+     if (strDirectory != strOldDirectory && GetDirectory(iList, strOldDirectory, items))
+       m_Directory[iList]->SetPath(strOldDirectory); // Fallback to old (previous) path)
+     else
+@@ -609,7 +615,7 @@ void CGUIWindowFileManager::OnClick(int iList, int iItem)
+       if (!HaveDiscOrConnection(strPath, pItem->GetDriveType()))
+         return ;
+     }
+-    if (!Update(iList, strPath))
++    if (!Update(iList, strPath) && !m_listingCancelled)
+       ShowShareErrorMessage(pItem.get());
+   }
+   else if (pItem->IsZIP() || pItem->IsCBZ()) // mount zip archive
+@@ -932,8 +938,11 @@ bool CGUIWindowFileManager::GetDirectory(int iList, const std::string &strDirect
+   CURL pathToUrl(strDirectory);
+ 
+   // Hades: for a server, a cancel (Back) does not wait for the listing to end
+-  return m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, false, false) ==
+-         XFILE::CVirtualDirectory::ListingResult::LISTED;
++  using ListingResult = XFILE::CVirtualDirectory::ListingResult;
++  const ListingResult listed =
++      m_rootDir.GetDirectoryKeepingGuiAlive(pathToUrl, items, false, false);
++  m_listingCancelled = listed == ListingResult::CANCELLED;
++  return listed == ListingResult::LISTED;
+ }
+ 
+ bool CGUIWindowFileManager::CanRename(int iList)
+diff --git a/xbmc/windows/GUIWindowFileManager.h b/xbmc/windows/GUIWindowFileManager.h
+index 1704b9f..e2b461d 100644
+--- a/xbmc/windows/GUIWindowFileManager.h
++++ b/xbmc/windows/GUIWindowFileManager.h
+@@ -88,6 +88,8 @@ protected:
+   int m_errorHeading, m_errorLine;
+ private:
+   std::atomic_bool m_updating = {false};
++  // the last listing was cancelled (Back): nothing more is asked of its server
++  bool m_listingCancelled{false};
+   class CUpdateGuard
+   {
+   public:
+-- 
+2.53.0
+

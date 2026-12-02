@@ -1,4 +1,4 @@
-From 8eaec9dcb05d1bc102ce6a9468f5c3b6002265cb Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Tue, 3 Nov 2026 19:47:24 +0000
 Subject: [PATCH] windowing/gbm: limited colour range made by the driver where
@@ -47,17 +47,20 @@ kodi.log says once for each mode and range what Kodi asks for, the
 property and its value, and who compresses the range ("RGB range: ...");
 on nvidia-drm, also what NVIDIA tells a display that can select the range
 (full range) or one that cannot.
+
+[On Kodi cbe6334: the setting is the value "Limited" of "Colour range"
+(b4fd1cec4288), to which the boolean is migrated.]
 ---
  xbmc/windowing/gbm/RgbRange.h            | 147 ++++++++++++++++++
- xbmc/windowing/gbm/WinSystemGbm.cpp      | 190 ++++++++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbm.cpp      | 189 ++++++++++++++++++++++-
  xbmc/windowing/gbm/WinSystemGbm.h        |  14 ++
  xbmc/windowing/gbm/drm/DVBridgeState.cpp |   4 +-
- 4 files changed, 352 insertions(+), 3 deletions(-)
+ 4 files changed, 352 insertions(+), 2 deletions(-)
  create mode 100644 xbmc/windowing/gbm/RgbRange.h
 
 diff --git a/xbmc/windowing/gbm/RgbRange.h b/xbmc/windowing/gbm/RgbRange.h
 new file mode 100644
-index 0000000..9d0ef8d
+index 0000000000000000000000000000000000000000..9d0ef8df8119ab43ce773f33be3fe656d396d8fe
 --- /dev/null
 +++ b/xbmc/windowing/gbm/RgbRange.h
 @@ -0,0 +1,147 @@
@@ -209,7 +212,7 @@ index 0000000..9d0ef8d
 +} // namespace WINDOWING
 +} // namespace KODI
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index 3c544a6..efe4c2a 100644
+index 6aa497217603453a53b65e33ff96f6b2453cb44f..1a24fc0170a1d91f8bf7783dfe13dfbd95bfa0cc 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
 @@ -42,6 +42,7 @@
@@ -220,7 +223,7 @@ index 3c544a6..efe4c2a 100644
  #include "messaging/ApplicationMessenger.h"
  #include "messaging/helpers/DialogHelper.h"
  #include "resources/LocalizeStrings.h"
-@@ -252,6 +253,8 @@ bool CWinSystemGbm::InitWindowSystem()
+@@ -262,6 +263,8 @@ bool CWinSystemGbm::InitWindowSystem()
    // Hades: ... and of SDR (LinkDepth.h)
    if (connector)
      ReadLinkDepthOutput(*connector);
@@ -229,7 +232,7 @@ index 3c544a6..efe4c2a 100644
    if (connector)
    {
      std::vector<uint8_t> edid = connector->GetEDID();
-@@ -2800,10 +2803,13 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+@@ -2887,10 +2890,13 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
  
    // Hades: HDMI VRR left off, or allowed again, in a commit with a mode set (CHdmiVrrOff)
    StageHdmiVrrOff();
@@ -243,7 +246,7 @@ index 3c544a6..efe4c2a 100644
    // ... and the commit that a hold of the change of mode released, if any, went out
    m_hdr10Plus.HeldModeCommitted();
  
-@@ -2822,10 +2828,34 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+@@ -2909,9 +2915,34 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
    }
  }
  
@@ -264,8 +267,7 @@ index 3c544a6..efe4c2a 100644
 +
  bool CWinSystemGbm::UseLimitedColor()
  {
--  return CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
--      CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE);
+-  return GetColorRange() == ColorRange::LIMITED;
 +  // Hades: where the driver makes the limited range (Broadcast RGB "Limited 16:235", CRgbRange),
 +  // Kodi draws full range, so that the range is compressed once
 +  return CRgbRange::KodiCompresses(LimitedRangeSetting(),
@@ -276,11 +278,11 @@ index 3c544a6..efe4c2a 100644
 +{
 +  const auto component = CServiceBroker::GetSettingsComponent();
 +  const auto settings = component ? component->GetSettings() : nullptr;
-+  return settings && settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE);
++  return settings && GetColorRange() == ColorRange::LIMITED;
  }
  
  bool CWinSystemGbm::Hide()
-@@ -3277,6 +3307,7 @@ void CWinSystemGbm::AdoptOutput()
+@@ -3363,6 +3394,7 @@ void CWinSystemGbm::AdoptOutput()
    m_hdrDepthChoice = connector->SupportsProperty("NV_OUTPUT_BPC") &&
                       connector->GetRangePropertyLimits("max bpc");
    ReadLinkDepthOutput(*connector);
@@ -288,7 +290,7 @@ index 3c544a6..efe4c2a 100644
    const std::vector<uint8_t> edid = connector->GetEDID();
    std::shared_ptr<const UTILS::CDisplayInfo> info;
    if (!edid.empty())
-@@ -3508,6 +3539,161 @@ void CWinSystemGbm::HdmiVrrOffCommitted()
+@@ -3594,6 +3626,161 @@ void CWinSystemGbm::HdmiVrrOffCommitted()
                CHdmiVrrOff::PROPERTY);
  }
  
@@ -451,10 +453,10 @@ index 3c544a6..efe4c2a 100644
  {
    CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index 3427f2e..caa602c 100644
+index c5cdb18e8a736798ce82b134824c6a18af9ccb7e..bc27aecab727d5ba75379e18bc01a6570f517321 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
-@@ -320,6 +320,20 @@ protected:
+@@ -331,6 +331,20 @@ protected:
    std::optional<uint64_t> m_hdmiVrrOffStaged;
    void StageHdmiVrrOff();
    void HdmiVrrOffCommitted();
@@ -476,7 +478,7 @@ index 3427f2e..caa602c 100644
    //! that the display could take as two eyes: no 3D output is chosen meanwhile.
    virtual bool NativeDVOutputInUse() const { return false; }
 diff --git a/xbmc/windowing/gbm/drm/DVBridgeState.cpp b/xbmc/windowing/gbm/drm/DVBridgeState.cpp
-index 5bab189..b531a50 100644
+index 5bab1898dfe63e37a9daf3474d99c7012bafd6d7..b531a50c970abf2bfc0634891fc43422189f92fc 100644
 --- a/xbmc/windowing/gbm/drm/DVBridgeState.cpp
 +++ b/xbmc/windowing/gbm/drm/DVBridgeState.cpp
 @@ -124,7 +124,9 @@ void CDVBridgeState::ClearLeftover(CDRMAtomic& drm)
@@ -490,6 +492,3 @@ index 5bab189..b531a50 100644
    if (auto range = connector->GetPropertyEnumValue("Broadcast RGB", "Automatic"))
      drm.AddProperty(connector, "Broadcast RGB", *range);
    for (auto* plane : {drm.GetGuiPlane(), drm.GetVideoPlane()})
--- 
-2.53.0
-

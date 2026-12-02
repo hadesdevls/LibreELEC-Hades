@@ -1,0 +1,98 @@
+From 3860ab23efa3f89ac7c02a8a663adcdf1199bc43 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:11:40 +0000
+Subject: [PATCH] [input] Shift+Print Screen keeps Shift
+
+CKeyboardStat::TranslateKey() ignores Shift for every key but the letters
+and the function keys (Shift+8 is the asterisk, not Shift and 8). Print
+Screen has no shifted value either, and the keymap of LibreELEC Hades gives
+Shift+Print Screen an action of its own (TakeScreenshot(video), the frame of
+the video alone), which was never reached: it took an ordinary screenshot
+(issue #30). ShiftKept() keeps Shift for Print Screen too; it is the only
+key with a mod="shift" mapping that is not a letter.
+---
+ xbmc/input/keyboard/CMakeLists.txt   |  1 +
+ xbmc/input/keyboard/KeyboardStat.cpp |  8 +++----
+ xbmc/input/keyboard/ShiftKept.h      | 32 ++++++++++++++++++++++++++++
+ 3 files changed, 37 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/input/keyboard/ShiftKept.h
+
+diff --git a/xbmc/input/keyboard/CMakeLists.txt b/xbmc/input/keyboard/CMakeLists.txt
+index 336c75e..7e7d21e 100644
+--- a/xbmc/input/keyboard/CMakeLists.txt
++++ b/xbmc/input/keyboard/CMakeLists.txt
+@@ -11,6 +11,7 @@ set(HEADERS Key.h
+             KeyboardEasterEgg.h
+             KeyboardLayout.h
+             KeyboardLayoutManager.h
++            ShiftKept.h
+             KeyboardStat.h
+             KeyboardSymbols.h
+             KeyboardTranslator.h
+diff --git a/xbmc/input/keyboard/KeyboardStat.cpp b/xbmc/input/keyboard/KeyboardStat.cpp
+index 9cc8eae..23927e6 100644
+--- a/xbmc/input/keyboard/KeyboardStat.cpp
++++ b/xbmc/input/keyboard/KeyboardStat.cpp
+@@ -16,6 +16,7 @@
+ #include "ServiceBroker.h"
+ #include "input/keyboard/KeyboardTranslator.h"
+ #include "input/keyboard/KeyboardTypes.h"
++#include "input/keyboard/ShiftKept.h"
+ #include "input/keyboard/XBMC_keytable.h"
+ #include "input/keyboard/XBMC_vkeys.h"
+ #include "input/keymaps/keyboard/KeyIDs.h"
+@@ -184,10 +185,9 @@ CKey CKeyboardStat::TranslateKey(XBMC_keysym& keysym) const
+   // The A-Z keys are exempted because shift-A-Z is used for navigation in lists.
+   // The function keys are exempted because function keys have no shifted value and
+   // the Nyxboard remote uses keys like Shift-F3 for some buttons.
+-  if (modifiers == CKey::MODIFIER_SHIFT)
+-    if ((unicode < 'A' || unicode > 'Z') && (unicode < 'a' || unicode > 'z') &&
+-        (vkey < XBMCVK_F1 || vkey > XBMCVK_F24))
+-      modifiers = 0;
++  // (Hades: and Print Screen, which has no shifted value either: ShiftKept())
++  if (modifiers == CKey::MODIFIER_SHIFT && !ShiftKept(unicode, vkey))
++    modifiers = 0;
+ 
+   // Create and return a CKey
+ 
+diff --git a/xbmc/input/keyboard/ShiftKept.h b/xbmc/input/keyboard/ShiftKept.h
+new file mode 100644
+index 0000000..2ee8ca4
+--- /dev/null
++++ b/xbmc/input/keyboard/ShiftKept.h
+@@ -0,0 +1,32 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "input/keyboard/XBMC_vkeys.h"
++
++#include <cstdint>
++
++namespace KODI::KEYBOARD
++{
++/*!
++ * \brief Whether a key pressed with Shift alone keeps Shift (CKeyboardStat::TranslateKey())
++ *
++ * Kodi ignores Shift for a key whose shifted value is a character of its own (Shift+8 is the
++ * asterisk, seen as <asterisk> and not <asterisk mod="shift">), but for the letters (Shift+A to Z
++ * moves in lists) and the function keys, which have no shifted value. (Hades) Print Screen has
++ * none either, and the keymap of Hades gives Shift+Print Screen an action of its own
++ * (<printscreen mod="shift">TakeScreenshot(video)</printscreen>: the frame of the video alone),
++ * which Shift ignored could never reach (issue #30): it keeps Shift too.
++ */
++constexpr bool ShiftKept(uint32_t unicode, uint32_t vkey)
++{
++  return (unicode >= 'A' && unicode <= 'Z') || (unicode >= 'a' && unicode <= 'z') ||
++         (vkey >= XBMCVK_F1 && vkey <= XBMCVK_F24) || vkey == XBMCVK_PRINTSCREEN;
++}
++} // namespace KODI::KEYBOARD
+-- 
+2.53.0
+

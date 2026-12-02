@@ -1,4 +1,4 @@
-From ae8c5750aeec1053d1668f67e61983f457a854d4 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Mon, 28 Sep 2026 07:44:30 +0000
 Subject: [PATCH] dvbridge: use a transport mode for native streams, never at
@@ -57,7 +57,7 @@ Streams that are not for native output are unaffected.
  11 files changed, 195 insertions(+), 40 deletions(-)
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.cpp
-index 871984f..c18de65 100644
+index 871984fb3be58df1047ba8e25a15737b3a388c5d..c18de656e18e873f6edb565cbbefd290661808cf 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.cpp
 @@ -73,7 +73,7 @@ std::unique_ptr<CDVDVideoCodec> CDVDFactoryCodec::CreateVideoCodec(CDVDStreamInf
@@ -70,7 +70,7 @@ index 871984f..c18de65 100644
      pCodec = std::make_unique<CDVDVideoCodecFFmpeg>(processInfo);
      return pCodec->Open(hint, options) ? std::move(pCodec) : nullptr;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
-index 072cfd8..b6ec1f4 100644
+index 072cfd8ed54a112b046c50f5459f886912b28b46..b6ec1f407176bd039bab2e9dd3061d2d95839a45 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
 @@ -348,7 +348,9 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
@@ -85,7 +85,7 @@ index 072cfd8..b6ec1f4 100644
  
    const int doviProfile = hints.dovi.dv_profile;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
-index 728ee19..923af91 100644
+index 728ee191a00da77acaa684656b68066ea267c756..923af9169689afe8cdc057dc9be5eff4154839ee 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
 @@ -30,6 +30,11 @@ inline bool IsTransportMode(int width, int height, double refresh, bool interlac
@@ -101,10 +101,10 @@ index 728ee19..923af91 100644
 +bool WantsNativeOutputMode(const VideoPicture* picture);
  } // namespace DVBRIDGE
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 17d60f5..7128e79 100644
+index 1a3c0d4e9a421bdc5da4ccd4b33c2e52dbc9eaff..b61d2fbc834fc0107266101be652c3a3aeb179f0 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -4579,26 +4579,47 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+@@ -4684,21 +4684,29 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
    if (hint.flags & AV_DISPOSITION_ATTACHED_PIC)
      return false;
  
@@ -139,7 +139,9 @@ index 17d60f5..7128e79 100644
 -      nativeDV = DVBRIDGE::WantsNativeOutput(hint);
 -#endif
        RESOLUTION res = CResolutionUtils::ChooseBestResolution(static_cast<float>(framerate), hint.width, hint.height, !hint.stereo_mode.empty(), nativeDV);
-       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false);
+       // CloseFile() blocks the app thread in StopThread(), don't wait for it past that
+       CServiceBroker::GetWinSystem()->GetGfxContext().SetVideoResolution(res, false,
+@@ -4708,6 +4716,19 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
        m_renderManager.TriggerUpdateResolution(framerate, hint.width, hint.height, hint.stereo_mode,
                                                nativeDV);
      }
@@ -160,7 +162,7 @@ index 17d60f5..7128e79 100644
  
    IDVDStreamPlayer* player = GetStreamPlayer(m_CurrentVideo.player);
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
-index c35543b..77bf091 100644
+index 58ff513e078c64f6d001868226517d118b06e5ab..8940698bb5230067802d0c3aa3dac6bad28b5371 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
 @@ -145,9 +145,13 @@ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned
@@ -179,7 +181,7 @@ index c35543b..77bf091 100644
  #endif
      m_fps = fps;
      m_orientation = orientation;
-@@ -864,8 +868,7 @@ void CRenderManager::TriggerUpdateResolution(float fps, int width, int height, s
+@@ -866,8 +870,7 @@ void CRenderManager::TriggerUpdateResolution(float fps, int width, int height, s
  {
    if (width)
    {
@@ -190,7 +192,7 @@ index c35543b..77bf091 100644
      m_fps = fps;
      m_picture.iWidth = width;
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
-index 7ec1acd..e3d2526 100644
+index 7ec1acd631ee2175ca0c772ba556d02107d829cc..e3d25261818dfadc0992468a640c8af612d95d8b 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
 @@ -81,6 +81,9 @@ public:
@@ -204,7 +206,7 @@ index 7ec1acd..e3d2526 100644
    void PreInit();
    void UnInit();
 diff --git a/xbmc/windowing/Resolution.cpp b/xbmc/windowing/Resolution.cpp
-index 9238a67..312df25 100644
+index 9238a67704160292f58802f808407bbf1fdd0f36..312df25f237dc998c1d9772f7428faefc89b8518 100644
 --- a/xbmc/windowing/Resolution.cpp
 +++ b/xbmc/windowing/Resolution.cpp
 @@ -18,6 +18,9 @@
@@ -347,7 +349,7 @@ index 9238a67..312df25 100644
        }
      }
 diff --git a/xbmc/windowing/Resolution.h b/xbmc/windowing/Resolution.h
-index 7ea624d..5c81aaa 100644
+index 7ea624dbe8e40942f4ddd966d3bf1a0ae40fa052..5c81aaabcc1bf2648fe001e35a91afcdcdd3039f 100644
 --- a/xbmc/windowing/Resolution.h
 +++ b/xbmc/windowing/Resolution.h
 @@ -118,8 +118,23 @@ public:
@@ -386,10 +388,10 @@ index 7ea624d..5c81aaa 100644
    static float RefreshWeight(float refresh, float fps);
  };
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
-index 17eeca5..60ba56b 100644
+index 5e08f7c360d44e215c44ce16d69d61c15c1606f9..76c1497d3d22f85358f7a2a4176d969646bc6950 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
-@@ -325,7 +325,7 @@ bool IsDVTransportMode(const drmModeModeInfo& mode)
+@@ -412,7 +412,7 @@ bool IsDVTransportMode(const drmModeModeInfo& mode)
  }
  } // namespace
  
@@ -398,7 +400,7 @@ index 17eeca5..60ba56b 100644
  {
    const char* reason = nullptr;
    const char* code = ""; // short form of the reason, for the player information
-@@ -364,11 +364,13 @@ bool CWinSystemGbm::SupportsNativeDVOutput() const
+@@ -451,11 +451,13 @@ bool CWinSystemGbm::SupportsNativeDVOutput() const
      code = "range";
      reason = "the display cannot select the RGB range (VCDB QS), needed with NVIDIA";
    }
@@ -414,10 +416,10 @@ index 17eeca5..60ba56b 100644
    // Log the verdict once per change, for diagnosing why Dolby Vision is (not) used.
    const std::string status =
 diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
-index 8c16f37..169c8fc 100644
+index 4ef0d0de6384ba64ae17d0fc0909d62557b53a77..785a817af9972759e4d5e2b1e498e1fd69ab1467 100644
 --- a/xbmc/windowing/gbm/WinSystemGbm.h
 +++ b/xbmc/windowing/gbm/WinSystemGbm.h
-@@ -56,7 +56,10 @@ public:
+@@ -65,7 +65,10 @@ public:
    void FlipPage(bool rendered, bool videoLayer, bool async);
  #ifdef HAVE_DVBRIDGE
    bool FlipDVBridgePage(CDVBridgeState& state, bool restore);
@@ -430,10 +432,10 @@ index 8c16f37..169c8fc 100644
    void DisableNativeDVOutput(const char* reason);
    bool NativeDVOutputDisabled() const { return m_dvDisabled.load(); }
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index dd43309..6d2f058 100644
+index c5495280edf8bfa3e90873e3fd7b598d091166b0..49da1ea2f0885e5947307ef0df89450063c6814c 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-@@ -566,34 +566,55 @@ void CWinSystemGbmGLESContext::CompositeGui()
+@@ -597,34 +597,55 @@ bool CWinSystemGbmGLESContext::DestroyRenderSystem()
  #ifdef HAVE_DVBRIDGE
  namespace
  {
@@ -499,6 +501,3 @@ index dd43309..6d2f058 100644
  }
  
  bool CWinSystemGbmGLESContext::DVBridgeRequested(const VideoPicture* picture)
--- 
-2.53.0
-

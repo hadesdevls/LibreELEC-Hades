@@ -113,9 +113,10 @@ int main()
   for (const M mode : MODES)
   {
     noPictureAll = noPictureAll && Takes(true, S::Choice::AUTOMATIC, 0, mode);
+    // (1.3: interlaced is drawn top and bottom, an eye in each half, and its lines interleaved as the frame goes
+    // out: two pictures, which the bridge draws as it draws over/under)
     const bool mixes = mode == M::ANAGLYPH_RED_CYAN || mode == M::ANAGLYPH_GREEN_MAGENTA ||
-                       mode == M::ANAGLYPH_YELLOW_BLUE || mode == M::INTERLACED || mode == M::CHECKERBOARD ||
-                       mode == M::HARDWAREBASED;
+                       mode == M::ANAGLYPH_YELLOW_BLUE || mode == M::CHECKERBOARD || mode == M::HARDWAREBASED;
     for (const S::Choice c : {S::Choice::SDR_BT2020, S::Choice::SDR_BT709})
       if (mixes)
         mixedNone = mixedNone && !Takes(false, c, S::Container(c, 0), mode);
@@ -213,7 +214,9 @@ int main()
             S::RoleOf(M::OFF, V::OFF, 0, 2) == S::Role::FIRST && S::RoleOf(M::OFF, V::OFF, 1, 2) == S::Role::LAST &&
             S::RoleOf(M::ANAGLYPH_RED_CYAN, V::LEFT, 0, 1) == S::Role::ALONE &&
             S::RoleOf(M::ANAGLYPH_RED_CYAN, V::RIGHT, 0, 1) == S::Role::SKIPPED &&
-            S::RoleOf(M::INTERLACED, V::RIGHT, 0, 1) == S::Role::SKIPPED &&
+            S::RoleOf(M::CHECKERBOARD, V::RIGHT, 0, 1) == S::Role::SKIPPED &&
+            S::RoleOf(M::INTERLACED, V::LEFT, 0, 1) == S::Role::FIRST &&
+            S::RoleOf(M::INTERLACED, V::RIGHT, 0, 1) == S::Role::LAST &&
             S::RoleOf(M::SPLIT_VERTICAL, V::LEFT, 0, 2) == S::Role::FIRST &&
             S::RoleOf(M::SPLIT_VERTICAL, V::LEFT, 1, 2) == S::Role::MIDDLE,
         "the views of a frame timed together: the left eye begins, the right ends; one draw alone; the right eye "
@@ -282,10 +285,24 @@ int main()
   Check(ctx.find("(!reconstructed &&\n       (m_stereoRole != KODI::UTILS::STEREO3D::Role::NONE ||") != std::string::npos &&
             ctx.find("(mapped || m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE) &&") != std::string::npos,
         "a view of a 3D picture that could not be drawn is never replaced by the picture before (the other eye)");
-  Check(ster.find("dvbridge_gl_part_copy(&m_stereoParts[parts[i].view]") != std::string::npos &&
+  Check(ster.find("dvbridge_gl_part_copy_of(&m_stereoParts[parts[i].view], serial,") != std::string::npos &&
             ster.find("S::EyePlace(from, to,") != std::string::npos &&
             ster.find("gfx.StereoCorrection(CPoint(0.0f, 0.0f))") != std::string::npos,
-        "RenderStereoParts(): each view copied out and placed in the eye Kodi draws");
+        "RenderStereoParts(): each view copied out (once a picture, by its serial) and placed in the eye Kodi draws");
+  {
+    // the bridge names each picture by its serial for its renderer, which then takes a view shown again as it holds
+    // it (dvbridge_render_set_picture(): the pixels in the dvbridge-render stage stereo3drepeat), and such a picture
+    // is not timed as a new one by the step-down
+    const std::string dvb = Read("xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp");
+    const std::string name = "dvbridge_render_set_picture(m_renderer, serial);";
+    int named = 0;
+    for (size_t at = dvb.find(name); at != std::string::npos; at = dvb.find(name, at + 1))
+      ++named;
+    Check(named == 2 && dvb.find("m_convertDrawnNow = !dvbridge_render_reused(m_renderer);") != std::string::npos &&
+              ctx.find("if (reconstructed && m_convDrawnNow)") != std::string::npos,
+          "PrepareConversion() and PreparePlain() name the picture by its serial, and a picture shown again is not "
+          "timed as a new one");
+  }
   Check(ren.find("layer.stereo = StereoPacking();") != std::string::npos &&
             vaapi.find("layer.stereo = StereoPacking();") != std::string::npos,
         "both renderers say the packing of a 3D picture to the bridge");

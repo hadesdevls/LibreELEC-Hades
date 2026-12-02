@@ -1,0 +1,49 @@
+From 373f26192d3556985d287a02e70f04e71513f534 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:27:11 +0000
+Subject: [PATCH] ActiveAE: a remapped buffer holds the number of frames that
+ were remapped into it
+
+A stream whose channels are not in the order of FFmpeg is remapped buffer by buffer
+(RemapBuffer()): the frames go into a spare packet, which then takes the place of the packet of
+the buffer, and the packet of the buffer becomes the spare one. The count of frames of the spare
+packet was never set, so each buffer went to the engine with the count of the buffer that the
+packet had come from: none for the first buffer of a stream, which the engine dropped, and a
+full one for a last buffer that is only part full (Drain()), which put out the frames that the
+packet still held from before, with their channels in the order of the decoder.
+
+On the simulated output, a stream of 14 500 frames, right channel first, put out 14 400: the
+first 2 400 lost and 2 300 too many at the end, all of them with the channels swapped. Now it
+puts out the 14 500, each channel in its place, as a stream in the order of FFmpeg does.
+
+The spare packet takes the count that the remapper returns. A remapping that fails leaves the
+buffer as the decoder gave it, as a remapper that does not open already does (InitRemapper()).
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp      | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index 0b0c3d4..2d40e48 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -200,8 +200,17 @@ void CActiveAEStream::RemapBuffer()
+       CLog::Log(LOGERROR, "CActiveAEStream::{} - error remapping", __FUNCTION__);
+     }
+ 
++    // Hades: a remapping that failed leaves the buffer as the decoder gave it, as a remapper that
++    // does not open does (InitRemapper())
++    if (samples < 0)
++      return;
++
+     // swap sound packets (Hades: under the lock that CEngineStats::UpdateStream() reads them with)
+     std::unique_lock lock(m_statsLock);
++    // Hades: the packet that goes on in place of the buffer's own holds what was remapped into it.
++    // Its count was still that of the last buffer it came from: none for the first buffer of the
++    // stream, which the engine then dropped, and a full one for a last buffer that is part full.
++    m_remapBuffer->nb_samples = samples;
+     std::swap(m_currentBuffer->pkt, m_remapBuffer);
+   }
+ }
+-- 
+2.53.0
+

@@ -124,8 +124,13 @@ void Subtitles()
         "DVDSubtitlesLibass.cpp: libass is given LibassPixelAspect(), not 2 - ratio");
   const std::string gc = Body(Read("xbmc/windowing/GraphicContext.cpp"),
                               "const RESOLUTION_INFO CGraphicContext::ResInfo(RESOLUTION res, bool output) const");
-  check(Has(gc, "if (m_stereoMode == RenderStereoMode::SPLIT_VERTICAL)") && Has(gc, "info.fPixelRatio     *= 2;") &&
-            Has(gc, "if (m_stereoMode == RenderStereoMode::SPLIT_HORIZONTAL)") && Has(gc, "info.fPixelRatio     /= 2;"),
+  // (1.3, point 64: the rule is STEREO_OUTPUT::EyeOf(), which GetResInfo() calls; side by side in a frame twice as
+  // wide keeps the frame's pixels, tested by video/stereo64_test.cpp)
+  const std::string eyeOf = Read("xbmc/guilib/StereoOutputChoice.h");
+  check(Has(gc, "KODI::GUILIB::STEREO_OUTPUT::EyeOf(info, m_stereoMode, InterlacedAsTopAndBottom(),") &&
+            Has(eyeOf, "  if (drawn == RenderStereoMode::SPLIT_VERTICAL)") && Has(eyeOf, "        info.fPixelRatio *= 2;") &&
+            Has(eyeOf, "  if (DrawnTopAndBottom(drawn, interlacedAsTopAndBottom))") &&
+            Has(eyeOf, "      info.fPixelRatio /= 2;"),
         "GraphicContext.cpp: the pixel ratio of each eye is 2 side by side and 0.5 top and bottom");
   check(Has(Read("xbmc/windowing/Resolution.cpp"), "fPixelRatio = aspect ? aspect / (((float)width) / height) : 1.0f;"),
         "Resolution.cpp: the pixel ratio is the aspect of the display over that of its pixels (wider than 1: wide)");

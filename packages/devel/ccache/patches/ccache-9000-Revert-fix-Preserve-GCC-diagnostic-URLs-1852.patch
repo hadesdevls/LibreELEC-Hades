@@ -1,0 +1,635 @@
+From 2ce0956079d8bb9795721bfe7beb0313003aa1ee Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 18:16:40 +0000
+Subject: [PATCH] Revert "fix: Preserve GCC diagnostic URLs (#1852)"
+
+This reverts commit f3aad82a1827b1cc5bc0739c7b362fbc6dd1e841.
+
+Since that commit, new in 4.14.4, ccache adds -fdiagnostics-urls=always
+to every compilation with GCC. GCC 16.2 writes that option into
+DW_AT_producer, so what is compiled with -g through ccache is not what
+the compiler makes by itself, which it was with 4.14.3. A build must
+give the same bytes with ccache and without it.
+
+Only links in the messages of the compiler on a terminal are lost, as
+before 4.14.4. The whole commit is reverted, with its tests, and nothing
+else.
+---
+ src/ccache/argprocessing.cpp       | 66 --------------------
+ src/ccache/argsinfo.hpp            |  3 -
+ src/ccache/ccache.cpp              | 31 ++--------
+ src/ccache/context.hpp             |  3 -
+ src/ccache/core/common.cpp         | 95 ++++++++++-------------------
+ src/ccache/core/common.hpp         | 12 ++--
+ test/suites/color_diagnostics.bash | 97 +-----------------------------
+ unittest/test_argprocessing.cpp    | 16 +++--
+ unittest/test_core_common.cpp      | 38 ------------
+ 9 files changed, 50 insertions(+), 311 deletions(-)
+
+diff --git a/src/ccache/argprocessing.cpp b/src/ccache/argprocessing.cpp
+index 8281627..abc03d6 100644
+--- a/src/ccache/argprocessing.cpp
++++ b/src/ccache/argprocessing.cpp
+@@ -59,7 +59,6 @@ using util::DirEntry;
+ namespace {
+ 
+ enum class ColorDiagnostics : int8_t { never, automatic, always };
+-enum class DiagnosticUrls : int8_t { never, automatic, always };
+ 
+ // The dependency target in the dependency file is taken from the highest
+ // priority source.
+@@ -87,7 +86,6 @@ public:
+   bool found_valid_Fp = false;
+   bool found_syntax_only = false;
+   ColorDiagnostics color_diagnostics = ColorDiagnostics::automatic;
+-  DiagnosticUrls diagnostic_urls = DiagnosticUrls::automatic;
+   std::unordered_map<std::string, std::vector<std::string>> xarch_args;
+   bool found_mf_opt = false;
+   bool found_wp_md_or_mmd_opt = false;
+@@ -227,37 +225,6 @@ color_output_possible()
+ #endif
+ }
+ 
+-// Mirrors auto_enable_urls() in GCC's gcc/diagnostics/color.cc.
+-bool
+-diagnostic_urls_possible()
+-{
+-  if (!color_output_possible()) {
+-    return false;
+-  }
+-#ifdef _WIN32
+-  // URLs can't be translated to Win32 console operations.
+-  if (!enable_virtual_terminal_processing()) {
+-    return false;
+-  }
+-#endif
+-
+-  const char* color_term = getenv("COLORTERM");
+-  if (color_term
+-      && (std::string_view(color_term) == "xfce4-terminal"
+-          || std::string_view(color_term) == "gnome-terminal")) {
+-    return false;
+-  }
+-
+-  if (getenv("GCC_URLS") || getenv("TERM_URLS")) {
+-    return true;
+-  }
+-
+-  const char* term = getenv("TERM");
+-  return color_term || !term
+-         || (std::string_view(term) != "xterm"
+-             && std::string_view(term) != "linux");
+-}
+-
+ bool
+ is_wp_macro_option_list(std::string_view options)
+ {
+@@ -1604,25 +1571,6 @@ process_option_arg(const Context& ctx,
+       state.color_diagnostics = ColorDiagnostics::automatic;
+       state.add_compiler_only_arg_no_hash(args[i]);
+       return Statistic::none;
+-    } else if (arg == "-fdiagnostics-urls=always") {
+-      state.diagnostic_urls = DiagnosticUrls::always;
+-      state.add_compiler_only_arg_no_hash(args[i]);
+-      return Statistic::none;
+-    } else if (arg == "-fdiagnostics-urls=never") {
+-      state.diagnostic_urls = DiagnosticUrls::never;
+-      state.add_compiler_only_arg_no_hash(args[i]);
+-      return Statistic::none;
+-    } else if (arg == "-fdiagnostics-urls=auto") {
+-      state.diagnostic_urls = DiagnosticUrls::automatic;
+-      state.add_compiler_only_arg_no_hash(args[i]);
+-      return Statistic::none;
+-    } else if (arg == "-fdiagnostics-plain-output") {
+-      // This implies -fdiagnostics-color=never and -fdiagnostics-urls=never,
+-      // which the options forced by ccache would otherwise override. Don't
+-      // return since the option also affects other parts of the output and
+-      // therefore needs to be hashed.
+-      state.color_diagnostics = ColorDiagnostics::never;
+-      state.diagnostic_urls = DiagnosticUrls::never;
+     }
+   } else if (config.is_compiler_group_clang()) {
+     // In the "-Xclang -fcolor-diagnostics" form, -Xclang is skipped and the
+@@ -2259,17 +2207,6 @@ try {
+   }
+ #endif
+ 
+-  // GCC only emits diagnostic URLs to a terminal, so force them like colors
+-  // and strip them on output if they can't be displayed.
+-  const bool force_diagnostic_urls = config.is_compiler_group_gcc();
+-  if (force_diagnostic_urls) {
+-    const bool diagnostic_urls_enabled =
+-      state.diagnostic_urls != DiagnosticUrls::automatic
+-        ? state.diagnostic_urls == DiagnosticUrls::always
+-        : diagnostic_urls_possible();
+-    args_info.strip_diagnostics_urls = !diagnostic_urls_enabled;
+-  }
+-
+   if (args_info.generating_dependencies) {
+     if (state.output_dep_origin == OutputDepOrigin::none) {
+       args_info.output_dep = util::with_extension(args_info.output_obj, ".d");
+@@ -2382,9 +2319,6 @@ try {
+   if (diagnostics_color_arg) {
+     state.add_compiler_only_arg_no_hash(*diagnostics_color_arg);
+   }
+-  if (force_diagnostic_urls) {
+-    state.add_compiler_only_arg_no_hash("-fdiagnostics-urls=always");
+-  }
+ 
+   if (ctx.config.depend_mode() && !args_info.generating_includes) {
+     if (ctx.config.compiler_type() == CompilerType::msvc) {
+diff --git a/src/ccache/argsinfo.hpp b/src/ccache/argsinfo.hpp
+index a7e73ba..5d22c14 100644
+--- a/src/ccache/argsinfo.hpp
++++ b/src/ccache/argsinfo.hpp
+@@ -125,9 +125,6 @@ struct ArgsInfo
+   // Whether to translate color codes to Windows console operations on output.
+   bool translate_diagnostics_colors = false;
+ 
+-  // Whether to strip URL escape sequences from diagnostic messages on output.
+-  bool strip_diagnostics_urls = false;
+-
+   // Have we seen --?
+   bool seen_double_dash = false;
+ 
+diff --git a/src/ccache/ccache.cpp b/src/ccache/ccache.cpp
+index f4494ab..a0acb72 100644
+--- a/src/ccache/ccache.cpp
++++ b/src/ccache/ccache.cpp
+@@ -907,7 +907,7 @@ result_key_from_includes(Context& ctx, Hash& hash, std::string_view stdout_data)
+ }
+ 
+ // Execute the compiler/preprocessor, with logic to retry without requesting
+-// colored diagnostics messages or diagnostic URLs if that fails.
++// colored diagnostics messages if that fails.
+ static tl::expected<DoExecuteResult, Failure>
+ do_execute(Context& ctx, util::Args& args, const bool capture_stdout = true)
+ {
+@@ -915,10 +915,6 @@ do_execute(Context& ctx, util::Args& args, const bool capture_stdout = true)
+     DEBUG_ASSERT(ctx.config.is_compiler_group_gcc());
+     args.erase_last("-fdiagnostics-color");
+   }
+-  if (ctx.diagnostics_urls_failed) {
+-    DEBUG_ASSERT(ctx.config.is_compiler_group_gcc());
+-    args.erase_last("-fdiagnostics-urls=always");
+-  }
+ 
+   auto tmp_stdout = get_tmp_fd(ctx, "stdout", capture_stdout);
+   auto tmp_stderr = get_tmp_fd(ctx, "stderr", true);
+@@ -931,20 +927,10 @@ do_execute(Context& ctx, util::Args& args, const bool capture_stdout = true)
+                      std::move(tmp_stdout.fd),
+                      std::move(tmp_stderr.fd));
+   }
+-  if (status != 0 && ctx.config.is_compiler_group_gcc()) {
++  if (status != 0 && !ctx.diagnostics_color_failed
++      && ctx.config.is_compiler_group_gcc()) {
+     const auto errors = util::read_file<std::string>(tmp_stderr.path);
+-    // Check -fdiagnostics-urls first since GCC versions older than 10 reject
+-    // it with a "did you mean '-fdiagnostics-color=always'?" hint, which would
+-    // otherwise be mistaken for -fdiagnostics-color being unsupported.
+-    if (errors && !ctx.diagnostics_urls_failed
+-        && errors->find("fdiagnostics-urls") != std::string::npos) {
+-      LOG("-fdiagnostics-urls is unsupported; trying again without it");
+-
+-      ctx.diagnostics_urls_failed = true;
+-      return do_execute(ctx, args, capture_stdout);
+-    }
+-    if (errors && !ctx.diagnostics_color_failed
+-        && errors->find("fdiagnostics-color") != std::string::npos) {
++    if (errors && errors->find("fdiagnostics-color") != std::string::npos) {
+       // GCC versions older than 4.9 don't understand -fdiagnostics-color, and
+       // non-GCC compilers misclassified as GCC-like might not do it
+       // either. We assume that if the error message contains
+@@ -2036,20 +2022,13 @@ hash_common_info(const Context& ctx, const util::Args& args, Hash& hash)
+     }
+   }
+ 
+-  // Possibly hash environment variables affecting GCC diagnostics.
++  // Possibly hash GCC_COLORS (for color diagnostics).
+   if (ctx.config.is_compiler_group_gcc()) {
+     const char* gcc_colors = getenv("GCC_COLORS");
+     if (gcc_colors) {
+       hash.hash_delimiter("gcccolors");
+       hash.hash(gcc_colors);
+     }
+-    for (const char* name : {"GCC_URLS", "TERM_URLS"}) {
+-      const char* value = getenv(name);
+-      if (value) {
+-        hash.hash_delimiter(name);
+-        hash.hash(value);
+-      }
+-    }
+   }
+ 
+   // Hash QNX-specific environment variables that affect QCC behavior.
+diff --git a/src/ccache/context.hpp b/src/ccache/context.hpp
+index d5361f3..966a819 100644
+--- a/src/ccache/context.hpp
++++ b/src/ccache/context.hpp
+@@ -73,9 +73,6 @@ public:
+   // Have we tried and failed to get colored diagnostics?
+   bool diagnostics_color_failed = false;
+ 
+-  // Have we tried and failed to get diagnostic URLs?
+-  bool diagnostics_urls_failed = false;
+-
+   // The preprocessor's stderr output.
+   util::Bytes cpp_stderr_data;
+ 
+diff --git a/src/ccache/core/common.cpp b/src/ccache/core/common.cpp
+index 18c6b60..b556193 100644
+--- a/src/ccache/core/common.cpp
++++ b/src/ccache/core/common.cpp
+@@ -210,61 +210,26 @@ utf8_to_utf16(std::string_view text)
+ std::string_view
+ find_first_ansi_csi_seq(std::string_view string)
+ {
+-  for (size_t start = string.find('\x1b'); start != std::string_view::npos;
+-       start = string.find('\x1b', start + 1)) {
+-    if (start + 1 >= string.length() || string[start + 1] != '[') {
+-      continue;
+-    }
+-    size_t pos = start + 2;
+-    while (pos < string.length() && string[pos] >= 0x30
+-           && string[pos] <= 0x3f) {
+-      ++pos;
+-    }
+-    while (pos < string.length() && string[pos] >= 0x20
+-           && string[pos] <= 0x2f) {
+-      ++pos;
+-    }
+-    if (pos < string.length() && (string[pos] == 'K' || string[pos] == 'm')) {
+-      return string.substr(start, pos + 1 - start);
+-    }
++  size_t pos = 0;
++  while (pos < string.length() && string[pos] != 0x1b) {
++    ++pos;
+   }
+-  return {};
+-}
+-
+-// Search for the first OSC 8 (hyperlink) sequence, i.e. "\x1b]8;" terminated by
+-// BEL ("\x07") or ST ("\x1b\\").
+-std::string_view
+-find_first_ansi_osc8_seq(std::string_view string)
+-{
+-  const size_t start = string.find("\x1b]8;");
+-  if (start == std::string_view::npos) {
++  if (pos + 1 >= string.length() || string[pos + 1] != '[') {
+     return {};
+   }
+-  for (size_t pos = start + 4; pos < string.length(); ++pos) {
+-    if (string[pos] == '\x07') {
+-      return string.substr(start, pos + 1 - start);
+-    }
+-    if (string[pos] == '\x1b' && pos + 1 < string.length()
+-        && string[pos + 1] == '\\') {
+-      return string.substr(start, pos + 2 - start);
+-    }
++  size_t start = pos;
++  pos += 2;
++  while (pos < string.length() && string[pos] >= 0x30 && string[pos] <= 0x3f) {
++    ++pos;
+   }
+-  return {};
+-}
+-
+-// Return `string` with all sequences found by `find_seq` removed.
+-std::string
+-strip_seqs(std::string_view string,
+-           std::string_view (*find_seq)(std::string_view))
+-{
+-  std::string result;
+-  for (auto seq = find_seq(string); !seq.empty(); seq = find_seq(string)) {
+-    const size_t seq_pos = seq.data() - string.data();
+-    result.append(string.substr(0, seq_pos));
+-    string.remove_prefix(seq_pos + seq.length());
++  while (pos < string.length() && string[pos] >= 0x20 && string[pos] <= 0x2f) {
++    ++pos;
++  }
++  if (pos < string.length() && (string[pos] == 'K' || string[pos] == 'm')) {
++    return string.substr(start, pos + 1 - start);
++  } else {
++    return {};
+   }
+-  result.append(string);
+-  return result;
+ }
+ 
+ #ifdef _WIN32
+@@ -496,11 +461,6 @@ send_to_console(const Context& ctx, std::string_view text, int fd)
+     text_to_send = modified_text;
+   }
+ 
+-  if (ctx.args_info.strip_diagnostics_urls) {
+-    modified_text = strip_ansi_osc8_seqs(text_to_send);
+-    text_to_send = modified_text;
+-  }
+-
+   if (ctx.config.absolute_paths_in_stderr()) {
+     modified_text = rewrite_stderr_to_absolute_paths(text_to_send);
+     text_to_send = modified_text;
+@@ -517,8 +477,7 @@ send_to_console(const Context& ctx, std::string_view text, int fd)
+ #  endif
+     ;
+   if (translate_colors) {
+-    // Win32 console operations can't display URLs, so drop them.
+-    translate_ansi_to_console(strip_ansi_osc8_seqs(text_to_send), fd);
++    translate_ansi_to_console(text_to_send, fd);
+   } else {
+     write_console_data(fd, text_to_send);
+   }
+@@ -532,13 +491,23 @@ send_to_console(const Context& ctx, std::string_view text, int fd)
+ std::string
+ strip_ansi_csi_seqs(std::string_view string)
+ {
+-  return strip_seqs(string, find_first_ansi_csi_seq);
+-}
++  size_t pos = 0;
++  std::string result;
+ 
+-std::string
+-strip_ansi_osc8_seqs(std::string_view string)
+-{
+-  return strip_seqs(string, find_first_ansi_osc8_seq);
++  while (true) {
++    auto seq_span = find_first_ansi_csi_seq(string.substr(pos));
++    auto data_start = string.data() + pos;
++    auto data_length =
++      seq_span.empty() ? string.length() - pos : seq_span.data() - data_start;
++    result.append(data_start, data_length);
++    if (seq_span.empty()) {
++      // Reached tail.
++      break;
++    }
++    pos += data_length + seq_span.length();
++  }
++
++  return result;
+ }
+ 
+ std::size_t
+diff --git a/src/ccache/core/common.hpp b/src/ccache/core/common.hpp
+index 524f68b..b1ecca1 100644
+--- a/src/ccache/core/common.hpp
++++ b/src/ccache/core/common.hpp
+@@ -55,19 +55,15 @@ std::string rewrite_stderr_to_absolute_paths(std::string_view text);
+ // be connected to a console), optionally stripping ANSI color sequences (or
+ // translating them to Win32 console operations if
+ // `ctx.args_info.translate_diagnostics_colors` is true and `fd` refers to a
+-// console without virtual terminal processing), stripping ANSI OSC 8 (URL)
+-// sequences if `ctx.args_info.strip_diagnostics_urls` is true, and rewriting
+-// paths to absolute if `ctx.config.absolute_paths_in_stderr()` is true. On
+-// Windows, valid UTF-8 text is converted to UTF-16 for native console output.
+-// Throws `core::Error` on error.
++// console without virtual terminal processing), and rewriting paths to
++// absolute if `ctx.config.absolute_paths_in_stderr()` is true. On Windows,
++// valid UTF-8 text is converted to UTF-16 for native console output. Throws
++// `core::Error` on error.
+ void send_to_console(const Context& ctx, std::string_view text, int fd);
+ 
+ // Returns a copy of string with the specified ANSI CSI sequences removed.
+ [[nodiscard]] std::string strip_ansi_csi_seqs(std::string_view string);
+ 
+-// Returns a copy of string with ANSI OSC 8 (hyperlink) sequences removed.
+-[[nodiscard]] std::string strip_ansi_osc8_seqs(std::string_view string);
+-
+ // Get the length of paths in compiler diagnostics messages in following forms:
+ // 1. <path>:
+ // 2. <path>(line[,column]):    // MSVC
+diff --git a/test/suites/color_diagnostics.bash b/test/suites/color_diagnostics.bash
+index 045b11e..ab0dac5 100644
+--- a/test/suites/color_diagnostics.bash
++++ b/test/suites/color_diagnostics.bash
+@@ -28,7 +28,7 @@ SUITE_color_diagnostics_PROBE() {
+ }
+ 
+ SUITE_color_diagnostics_SETUP() {
+-    unset GCC_COLORS GCC_URLS TERM_URLS COLORTERM
++    unset GCC_COLORS
+     export TERM=vt100
+ }
+ 
+@@ -42,20 +42,6 @@ color_diagnostics_expect_no_color() {
+     expect_not_contains "${1:?}" $'\033['
+ }
+ 
+-color_diagnostics_expect_urls() {
+-    expect_contains <(grep -F 'Wreturn-type' "${1:?}") $'\033]8;'
+-}
+-
+-color_diagnostics_expect_no_urls() {
+-    expect_not_contains "${1:?}" $'\033]8;'
+-}
+-
+-color_diagnostics_compiler_emits_urls() {
+-    echo 'int f(void) {}' \
+-        | $COMPILER -fdiagnostics-urls=always -Wreturn-type -c -o /dev/null -x c - 2>&1 \
+-        | grep -Fq $'\033]8;'
+-}
+-
+ color_diagnostics_generate_code() {
+     cat <<'EOF' >"$1"
+ int stderr(void) { /* Warn about no return statement. */ }
+@@ -89,7 +75,7 @@ color_diagnostics_generate_permutations() {
+ color_diagnostics_run_on_pty() {
+     # command uses bash syntax, make sure that script uses the bash shell to run
+     SHELL=$BASH \
+-    script --return --quiet --command "unset GCC_COLORS GCC_URLS TERM_URLS COLORTERM; CCACHE_DIR='$CCACHE_DIR' ${2:?}" /dev/null </dev/null >"${1:?}"
++    script --return --quiet --command "unset GCC_COLORS; CCACHE_DIR='$CCACHE_DIR' ${2:?}" /dev/null </dev/null >"${1:?}"
+ 
+     # script returns early on some platforms (leaving a child process living for
+     # a short while) and the output may therefore still be pending. Work around
+@@ -164,85 +150,6 @@ SUITE_color_diagnostics() {
+             test_failed "-fcolor-diagnostics unexpectedly accepted by GCC"
+         fi
+         expect_stat preprocessor_error 1
+-
+-        # ---------------------------------------------------------------------
+-        TEST "-fdiagnostics-plain-output on a TTY"
+-
+-        color_diagnostics_generate_code test1.c
+-        color_diagnostics_run_on_pty test1.output "$CCACHE_COMPILE -fdiagnostics-plain-output -Wreturn-type -c -o test1.o test1.c"
+-        expect_contains test1.output 'Wreturn-type'
+-        expect_not_contains test1.output $'\033'
+-
+-        # ---------------------------------------------------------------------
+-        TEST "Retry without -fdiagnostics-urls for GCC older than 10"
+-
+-        generate_code 1 test.c
+-
+-        # Mimic GCC 9, which suggests -fdiagnostics-color when rejecting
+-        # -fdiagnostics-urls.
+-        cat >gcc <<EOF
+-#!/bin/sh
+-for arg in "\$@"; do
+-    case \$arg in
+-        -fdiagnostics-urls=*)
+-            echo "gcc: error: unrecognized command line option '\$arg'; did you mean '-fdiagnostics-color=always'?" >&2
+-            exit 1
+-            ;;
+-    esac
+-done
+-exec $COMPILER "\$@"
+-EOF
+-        chmod +x gcc
+-
+-        CCACHE_LOGFILE=ccache.log $CCACHE ./gcc -c test.c
+-        expect_stat cache_miss 1
+-        expect_contains ccache.log "-fdiagnostics-urls is unsupported"
+-        expect_not_contains ccache.log "-fdiagnostics-color is unsupported"
+-    fi
+-
+-    if $COMPILER_TYPE_GCC && color_diagnostics_compiler_emits_urls; then
+-        # ---------------------------------------------------------------------
+-        TEST "Diagnostic URLs automatically enabled when stderr is a TTY"
+-
+-        color_diagnostics_generate_code test1.c
+-        color_diagnostics_run_on_pty test1.output "$CCACHE_COMPILE -Wreturn-type -c -o test1.o test1.c"
+-        color_diagnostics_expect_urls test1.output
+-
+-        # Check that subsequently running without a TTY generates a cache hit.
+-        $CCACHE_COMPILE -Wreturn-type -c -o test1.o test1.c 2>test1.stderr
+-        color_diagnostics_expect_no_urls test1.stderr
+-        color_diagnostics_expect_no_color test1.stderr
+-        expect_stat cache_miss 1
+-        expect_stat preprocessed_cache_hit 1
+-
+-        # ---------------------------------------------------------------------
+-        TEST "Diagnostic URLs replayed on a TTY after a miss without a TTY"
+-
+-        color_diagnostics_generate_code test1.c
+-        $CCACHE_COMPILE -Wreturn-type -c -o test1.o test1.c 2>test1.stderr
+-        color_diagnostics_expect_no_urls test1.stderr
+-        color_diagnostics_expect_no_color test1.stderr
+-
+-        color_diagnostics_run_on_pty test1.output "$CCACHE_COMPILE -Wreturn-type -c -o test1.o test1.c"
+-        color_diagnostics_expect_urls test1.output
+-        expect_stat cache_miss 1
+-        expect_stat preprocessed_cache_hit 1
+-
+-        # ---------------------------------------------------------------------
+-        TEST "-fdiagnostics-urls=never on a TTY"
+-
+-        color_diagnostics_generate_code test1.c
+-        color_diagnostics_run_on_pty test1.output "$CCACHE_COMPILE -fdiagnostics-urls=never -Wreturn-type -c -o test1.o test1.c"
+-        color_diagnostics_expect_no_urls test1.output
+-        color_diagnostics_expect_color test1.output
+-
+-        # ---------------------------------------------------------------------
+-        TEST "-fdiagnostics-urls=always without a TTY"
+-
+-        color_diagnostics_generate_code test1.c
+-        $CCACHE_COMPILE -fdiagnostics-urls=always -Wreturn-type -c -o test1.o test1.c 2>test1.stderr
+-        color_diagnostics_expect_urls test1.stderr
+-        color_diagnostics_expect_no_color test1.stderr
+     fi
+ 
+     if $COMPILER_TYPE_CLANG; then
+diff --git a/unittest/test_argprocessing.cpp b/unittest/test_argprocessing.cpp
+index e013a8c..45bbdb4 100644
+--- a/unittest/test_argprocessing.cpp
++++ b/unittest/test_argprocessing.cpp
+@@ -776,8 +776,7 @@ TEST_CASE("GCC diagnostics output options")
+     CHECK(ctx.args_info.output_sarif.empty());
+     CHECK(result->preprocessor_args.to_string() == "gcc");
+     CHECK(result->compiler_args.to_string()
+-          == "gcc -fdiagnostics-format=text -fdiagnostics-color"
+-             " -fdiagnostics-urls=always -c");
++          == "gcc -fdiagnostics-format=text -fdiagnostics-color -c");
+     CHECK(result->extra_args_to_hash.to_string()
+           == "-fdiagnostics-format=text");
+   }
+@@ -791,8 +790,7 @@ TEST_CASE("GCC diagnostics output options")
+     CHECK(ctx.args_info.output_sarif.empty());
+     CHECK(result->preprocessor_args.to_string() == "gcc");
+     CHECK(result->compiler_args.to_string()
+-          == "gcc -fdiagnostics-format=sarif-stderr -fdiagnostics-color"
+-             " -fdiagnostics-urls=always -c");
++          == "gcc -fdiagnostics-format=sarif-stderr -fdiagnostics-color -c");
+     CHECK(result->extra_args_to_hash.to_string()
+           == "-fdiagnostics-format=sarif-stderr");
+   }
+@@ -805,9 +803,9 @@ TEST_CASE("GCC diagnostics output options")
+     REQUIRE(result);
+     CHECK(ctx.args_info.output_sarif.empty());
+     CHECK(result->preprocessor_args.to_string() == "gcc");
+-    CHECK(result->compiler_args.to_string()
+-          == "gcc -fdiagnostics-set-output=text:color=no -fdiagnostics-color"
+-             " -fdiagnostics-urls=always -c");
++    CHECK(
++      result->compiler_args.to_string()
++      == "gcc -fdiagnostics-set-output=text:color=no -fdiagnostics-color -c");
+     CHECK(result->extra_args_to_hash.to_string()
+           == "-fdiagnostics-set-output=text:color=no");
+   }
+@@ -826,7 +824,7 @@ TEST_CASE("GCC diagnostics output options")
+     CHECK(result->compiler_args.to_string()
+           == "gcc"
+              " -fdiagnostics-add-output=sarif:version=2.1,file=report.sarif"
+-             " -fdiagnostics-color -fdiagnostics-urls=always -c");
++             " -fdiagnostics-color -c");
+   }
+ 
+   SUBCASE("Absolute SARIF output under base directory")
+@@ -844,7 +842,7 @@ TEST_CASE("GCC diagnostics output options")
+     CHECK(ctx.args_info.output_sarif == "report.sarif");
+     CHECK(result->compiler_args.to_string()
+           == ("gcc -fdiagnostics-set-output=sarif:file=report.sarif"
+-              " -fdiagnostics-color -fdiagnostics-urls=always -c"));
++              " -fdiagnostics-color -c"));
+   }
+ 
+   SUBCASE("Missing SARIF file")
+diff --git a/unittest/test_core_common.cpp b/unittest/test_core_common.cpp
+index e0cdd90..96441b2 100644
+--- a/unittest/test_core_common.cpp
++++ b/unittest/test_core_common.cpp
+@@ -127,44 +127,6 @@ TEST_CASE("core::strip_ansi_csi_seqs")
+     " \x1B[1;32mbold green\x1B[m.\n";
+ 
+   CHECK(core::strip_ansi_csi_seqs(input) == "Normal, bold, red, bold green.\n");
+-
+-  SUBCASE("Sequences after other escape sequences")
+-  {
+-    CHECK(core::strip_ansi_csi_seqs(
+-            "\x1B]8;;url\x1B\\link\x1B]8;;\x1B\\ \x1B[1mbold\x1B[m")
+-          == "\x1B]8;;url\x1B\\link\x1B]8;;\x1B\\ bold");
+-  }
+-}
+-
+-TEST_CASE("core::strip_ansi_osc8_seqs")
+-{
+-  SUBCASE("ST terminator")
+-  {
+-    CHECK(
+-      core::strip_ansi_osc8_seqs(
+-        "[\x1B[1m\x1B]8;;https://gcc.gnu.org/\x1B\\-Wfoo\x1B]8;;\x1B\\\x1B[m]")
+-      == "[\x1B[1m-Wfoo\x1B[m]");
+-  }
+-
+-  SUBCASE("BEL terminator")
+-  {
+-    CHECK(core::strip_ansi_osc8_seqs("a\x1B]8;;https://x\x07"
+-                                     "b\x1B]8;;\x07"
+-                                     "c")
+-          == "abc");
+-  }
+-
+-  SUBCASE("Unterminated sequence")
+-  {
+-    CHECK(core::strip_ansi_osc8_seqs("a\x1B]8;;https://x")
+-          == "a\x1B]8;;https://x");
+-  }
+-
+-  SUBCASE("No sequences")
+-  {
+-    CHECK(core::strip_ansi_osc8_seqs("plain\n") == "plain\n");
+-    CHECK(core::strip_ansi_osc8_seqs("") == "");
+-  }
+ }
+ 
+ TEST_CASE("core::get_diagnostics_path_length")
+-- 
+2.53.0
+

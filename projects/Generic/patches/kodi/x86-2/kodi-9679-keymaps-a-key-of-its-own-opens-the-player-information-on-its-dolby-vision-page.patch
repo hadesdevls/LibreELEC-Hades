@@ -1,0 +1,105 @@
+From 87f10ebeea86fd1fd7906b164667e9d3827690b0 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:11:03 +0000
+Subject: [PATCH] [Keymaps] A key of its own opens the player information on
+ its Dolby Vision page
+
+The player information opens on its overview page; its Dolby Vision
+page is a press of left or right away, and a game controller had no
+way to reach it at once (asked for with an Xbox controller). Now
+ActivateWindow(playerprocessinfo,dolbyvision) opens it on that page:
+holding Y on a game controller (Y of an Xbox controller, Triangle of a
+PlayStation one; a short press is FullScreen, as before) and Shift+O on
+a keyboard, while a video plays. Any keymap can give it another key.
+
+CGUIDialogPlayerProcessInfo takes the parameter (CGUIDialog::Open()
+passes the first one of ActivateWindow) into the Home property
+hades.info.open before the skin's onload runs, and Estuary opens on the
+Dolby Vision page for it, on the overview otherwise, and forgets it
+when the dialog closes.
+---
+ addons/skin.estuary/xml/DialogPlayerProcessInfo.xml |  8 ++++++--
+ system/keymaps/joystick.xml                         |  3 +++
+ system/keymaps/keyboard.xml                         |  2 ++
+ xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp         | 10 ++++++++++
+ 4 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index fac3a3e..6888938 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -3,9 +3,13 @@
+ 	<depth>DepthOSD</depth>
+ 	<defaultcontrol always="true">5558</defaultcontrol>
+ 	<!-- Hades: a video opens on the overview page (5556); the other pages are a press of left or right
+-	     away. No fades: the panel is static while it is open, and it is there at once. -->
+-	<onload condition="Player.HasVideo">SetFocus(5556)</onload>
++	     away. No fades: the panel is static while it is open, and it is there at once. Opened as
++	     ActivateWindow(playerprocessinfo,dolbyvision) (a key of the keymaps: holding Y on a game controller, Shift+O
++	     on a keyboard), on the Dolby Vision page (5555): the dialog sets hades.info.open before this runs. -->
++	<onload condition="Player.HasVideo + !String.IsEqual(Window(Home).Property(hades.info.open),dolbyvision)">SetFocus(5556)</onload>
++	<onload condition="Player.HasVideo + String.IsEqual(Window(Home).Property(hades.info.open),dolbyvision)">SetFocus(5555)</onload>
+ 	<onunload>ClearProperty(PlayerInfoDialogFocus,Home)</onunload>
++	<onunload>ClearProperty(hades.info.open,Home)</onunload>
+ 	<controls>
+ 		<!-- Hades: the player information, key O (design B, the path of the signal). One opaque panel (the picture
+ 		     behind it may be bright HDR, and text on a translucent panel would be washed out) in one frame for every
+diff --git a/system/keymaps/joystick.xml b/system/keymaps/joystick.xml
+index d8ca992..b48b2d9 100644
+--- a/system/keymaps/joystick.xml
++++ b/system/keymaps/joystick.xml
+@@ -118,6 +118,9 @@
+            other controller, the button mapped as Start in Settings > System > Input -->
+       <start holdtime="500">PlayerProcessInfo</start>
+       <back>FullScreen</back>
++      <!-- Hades: holding Y opens the player information on its Dolby Vision page (a short press is FullScreen, as
++           before): Y of an Xbox controller, Triangle of a PlayStation one -->
++      <y holdtime="500">ActivateWindow(playerprocessinfo,dolbyvision)</y>
+       <guide>OSD</guide>
+       <up>ChapterOrSceneOrBigStepForward</up>
+       <down>ChapterOrSceneOrBigStepBack</down>
+diff --git a/system/keymaps/keyboard.xml b/system/keymaps/keyboard.xml
+index c549602..9f919f2 100644
+--- a/system/keymaps/keyboard.xml
++++ b/system/keymaps/keyboard.xml
+@@ -424,6 +424,8 @@
+       <menu mod="longpress">PlayerProcessInfo</menu>
+       <i>Info</i>
+       <o>PlayerProcessInfo</o>
++      <!-- Hades: Shift+O opens the player information on its Dolby Vision page -->
++      <o mod="shift">ActivateWindow(playerprocessinfo,dolbyvision)</o>
+       <o mod="ctrl,shift">PlayerDebug</o>
+       <o mod="alt">PlayerDebugVideo</o>
+       <z>AspectRatio</z>
+diff --git a/xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp b/xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp
+index 0546005..332fa08 100644
+--- a/xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp
++++ b/xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp
+@@ -19,7 +19,9 @@
+ #include "guilib/GUILabelControl.h"
+ #include "guilib/GUIMessage.h"
+ #include "guilib/GUITextBox.h"
++#include "guilib/GUIWindow.h"
+ #include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
+@@ -156,6 +158,14 @@ bool CGUIDialogPlayerProcessInfo::OnMessage(CGUIMessage& message)
+   {
+     m_refresh.Reset();
+     m_moves = false;
++    // Hades: the page it opens on, for the skin's onload (before the base class runs it): the Dolby
++    // Vision page where it was opened as ActivateWindow(playerprocessinfo,dolbyvision), which the
++    // keymaps give a key of their own (holding Y on a game controller, Shift+O on a keyboard); the
++    // overview page otherwise, as always
++    if (CGUIWindow* home = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_HOME))
++      home->SetProperty(
++          "hades.info.open",
++          StringUtils::EqualsNoCase(message.GetStringParam(0), "dolbyvision") ? "dolbyvision" : "");
+   }
+   else if (message.GetMessage() == GUI_MSG_WINDOW_DEINIT && m_refresh.Frames() > 0)
+     CLog::Log(LOGDEBUG, "Hades: the player information was processed in {} of the {} frames it was "
+-- 
+2.53.0
+

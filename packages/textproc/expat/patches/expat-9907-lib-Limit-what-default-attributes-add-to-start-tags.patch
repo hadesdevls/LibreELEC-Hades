@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:28:25 +0000
+Subject: [PATCH] lib: Limit what default attributes add to start tags
+
+Every start tag of an element gets all the default attributes with a
+value that were declared for it and are not specified. With half of a
+document declaring them and the other half using that element, the time
+grows with the square of its size: 33463 defaults and 131072 elements,
+1 MiB in all, took 17.6 seconds, only in the parser, and 4 times more
+for twice the size. An application that keeps the attributes, as
+ElementTree of Python does, needs far more. The limit on amplification
+by entities did not count them, as they add nothing that is parsed.
+
+Count them with the factor of that limit, 100 times the size of the
+document, but apart from entities, so nothing changes for those, and
+only from 256 MiB of them on: a valid document can have many defaults in
+short elements, and goes well over 100 times its size. The length of
+each default is measured once, when it is declared. An application
+which raises the factor or the threshold raises them here too. The
+error is XML_ERROR_AMPLIFICATION_LIMIT_BREACH.
+
+CVE-2025-66382 (issue 1076) is about a file of 2 MiB that takes dozens of
+seconds. Its details are not public, so it is not known whether this is
+the same case.
+---
+ lib/xmlparse.c | 59 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 59 insertions(+)
+
+diff --git a/lib/xmlparse.c b/lib/xmlparse.c
+index a11e1c3..f6aabc0 100644
+--- a/lib/xmlparse.c
++++ b/lib/xmlparse.c
+@@ -352,6 +352,9 @@ typedef struct {
+   const ATTRIBUTE_ID *id;
+   bool isCdata;
+   const XML_Char *value;
++  // What this default adds to a start tag if it is not specified there,
++  // in characters, i.e. the length of ` name="value"`
++  size_t length;
+ } DEFAULT_ATTRIBUTE;
+ 
+ // This structure allows mapping attribute names to instances of
+@@ -448,6 +451,7 @@ enum XML_Account {
+ typedef struct accounting {
+   XmlBigCount countBytesDirect;
+   XmlBigCount countBytesIndirect;
++  XmlBigCount countBytesDefaultAtts; // added to start tags, not counted above
+   unsigned long debugLevel;
+   float maximumAmplificationFactor; // >=1.0
+   unsigned long long activationThresholdBytes;
+@@ -635,6 +639,8 @@ static void accountingReportDiff(XML_Parser rootParser,
+                                  const char *before, const char *after,
+                                  ptrdiff_t bytesMore, int source_line,
+                                  enum XML_Account account);
++static XML_Bool accountingDefaultAttsTolerated(XML_Parser originParser,
++                                               XmlBigCount bytesMore);
+ static XML_Bool accountingDiffTolerated(XML_Parser originParser, int tok,
+                                         const char *before, const char *after,
+                                         int source_line,
+@@ -1586,6 +1592,7 @@ parserInit(XML_Parser parser, const XML_Char *encodingName, bool isReset) {
+ #if XML_GE == 1
+   parser->m_accounting.countBytesDirect = 0;
+   parser->m_accounting.countBytesIndirect = 0;
++  parser->m_accounting.countBytesDefaultAtts = 0;
+   if (! isReset) {
+     parser->m_accounting.debugLevel
+         = getDebugLevel("EXPAT_ACCOUNTING_DEBUG", 0);
+@@ -4515,10 +4522,16 @@ storeAtts(XML_Parser parser, const ENCODING *enc, const char *attStr,
+     parser->m_idAttIndex = -1;
+ 
+   /* do attribute defaulting */
++#if XML_GE == 1
++  XmlBigCount defaultAttsLength = 0;
++#endif
+   for (size_t i = 0; i < elementType->nValueDefaultIndex; i++) {
+     const DEFAULT_ATTRIBUTE *da
+         = elementType->defaultAtts + elementType->valueDefaultIndex[i];
+     if (! (da->id->name)[-1]) {
++#if XML_GE == 1
++      defaultAttsLength += da->length;
++#endif
+       if (da->id->prefix) {
+         if (da->id->xmlns) {
+           enum XML_Error result = addBinding(parser, da->id->prefix, da->id,
+@@ -4538,6 +4551,17 @@ storeAtts(XML_Parser parser, const ENCODING *enc, const char *attStr,
+       }
+     }
+   }
++#if XML_GE == 1
++  /* Every start tag can repeat all the defaults of the document, so they are
++   * limited as entities are, or the time would grow with the square of the
++   * size of the document. */
++  if (defaultAttsLength > 0
++      && ! accountingDefaultAttsTolerated(
++          parser, defaultAttsLength * sizeof(XML_Char))) {
++    accountingOnAbort(parser, 0, __LINE__);
++    return XML_ERROR_AMPLIFICATION_LIMIT_BREACH;
++  }
++#endif
+   appAtts[attIndex] = NULL;
+ 
+   /* expand prefixed attribute names, check for duplicates,
+@@ -8270,6 +8294,14 @@ defineAttribute(ELEMENT_TYPE *type, ATTRIBUTE_ID *attId, bool isCdata,
+   att = type->defaultAtts + type->nDefaultAtts;
+   att->id = attId;
+   att->value = value;
++  att->length = 0;
++  if (value) {
++    att->length = 4; /* space, equals sign, quotes */
++    for (const XML_Char *c = attId->name; *c; c++)
++      att->length++;
++    for (const XML_Char *c = value; *c; c++)
++      att->length++;
++  }
+   att->isCdata = isCdata;
+   if (! isCdata)
+     attId->maybeTokenized = true;
+@@ -8781,6 +8813,7 @@ dtdCopy(XML_Parser oldParser, DTD *newDtd, const DTD *oldDtd,
+       newE->defaultAtts[i].id = (ATTRIBUTE_ID *)lookup(
+           oldParser, &(newDtd->attributeIds), attributeName, 0);
+       newE->defaultAtts[i].isCdata = oldE->defaultAtts[i].isCdata;
++      newE->defaultAtts[i].length = oldE->defaultAtts[i].length;
+       if (oldE->defaultAtts[i].value) {
+         newE->defaultAtts[i].value
+             = poolCopyString(&(newDtd->pool), oldE->defaultAtts[i].value);
+@@ -9757,6 +9790,32 @@ accountingCurrentAmplificationTolerated(XML_Parser rootParser,
+   return tolerated;
+ }
+ 
++#  define DEFAULT_ATTS_ACTIVATION_THRESHOLD ((XmlBigCount)256 * 1024 * 1024)
++
++static XML_Bool
++accountingDefaultAttsTolerated(XML_Parser originParser,
++                               XmlBigCount bytesMore) {
++  const XML_Parser rootParser = getRootParserOf(originParser, NULL);
++  assert(! rootParser->m_parentParser);
++  ACCOUNTING *const accounting = &rootParser->m_accounting;
++
++  /* Detect and avoid integer overflow */
++  if (bytesMore > (XmlBigCount)(-1) - accounting->countBytesDefaultAtts)
++    return XML_FALSE;
++  accounting->countBytesDefaultAtts += bytesMore;
++
++  /* The factor of entities, for a count of its own. It starts to matter later
++   * than theirs: a valid document can have many defaults in short elements. */
++  if (accounting->countBytesDefaultAtts < DEFAULT_ATTS_ACTIVATION_THRESHOLD
++      || accounting->countBytesDefaultAtts
++             < accounting->activationThresholdBytes
++      || accounting->countBytesDirect == 0)
++    return XML_TRUE;
++  return (float)accounting->countBytesDefaultAtts
++             / (float)accounting->countBytesDirect
++         <= accounting->maximumAmplificationFactor;
++}
++
+ static XML_Bool
+ accountingDiffTolerated(XML_Parser originParser, int tok, const char *before,
+                         const char *after, int source_line,

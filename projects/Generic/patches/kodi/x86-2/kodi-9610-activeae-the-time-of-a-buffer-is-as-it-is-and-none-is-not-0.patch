@@ -1,0 +1,459 @@
+From 7173e0a748095a9a9627b7cef9d15117a8990e2d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:48:50 +0000
+Subject: [PATCH] ActiveAE: the time of a buffer is as it is, and none is not 0
+
+The engine kept the time of each buffer of a stream in whole milliseconds
+(CSampleBuffer::timestamp was an int64_t): the time that the player gives
+with each frame was cut to the millisecond below, and the resampler and
+the tempo filter carried it on in whole milliseconds too. A frame of DTS is
+10.667 ms long: the times of its packets were cut by 0, 0.667 and 0.333 ms
+in turn, and the sync error that the engine measures came out 0.33 ms
+below the real one on average. A passthrough stream was put that much
+ahead of the picture at each start, seek and resume, and the engine took
+it for in sync. The same holds for any frame that is not whole ms long
+(DTS of 1024 and 2048 samples, DTS-HD, AC-3, E-AC-3 and TrueHD at 44.1
+kHz) and for the offset of a PCM buffer, which was cut too.
+
+A time of 0 also stood for "no time": a stream that starts at 0 had no
+time for its first buffer, and a buffer without one took a time made from
+nothing in the resampler.
+
+- CSampleBuffer::timestamp and the last time of the resampler and of the
+  tempo filter are std::optional<double>, in ms as they are.
+- IAEStream::ExtData::pts is a std::optional<double>. A call to AddData()
+  without a time (the rest of a frame that did not fit) leaves the time
+  of the buffer as it is, instead of taking it away; the check for messy
+  timestamps looks only at times that were given. Add-ons keep 0 as "no
+  time", as their interface has it.
+- The offset of a buffer in the sync measure is in fractions of a ms.
+- The visualisation keeps its times in ms of the steady clock, as before.
+
+Measured with the real engine on a simulated device: DTS passthrough
+starts +0.34 ms off (the engine said -0.01); now +0.01 (and says +0.01).
+AC-3 at 48 kHz, PCM at 44.1 and 48 kHz: as before. The new test
+TestActiveAEBufferTimes fails with the code before (a time of 10.667 ms
+goes on as 10, a time of 0 as none, and buffers of 10 ms through the
+resampler are 9 or 11 ms apart) and passes now.
+---
+ xbmc/addons/interfaces/AudioEngine.cpp        |   4 +-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  10 +-
+ .../Engines/ActiveAE/ActiveAEBuffer.cpp       |  29 ++--
+ .../Engines/ActiveAE/ActiveAEBuffer.h         |  14 +-
+ .../Engines/ActiveAE/ActiveAEStream.cpp       |  16 ++-
+ .../Engines/ActiveAE/test/CMakeLists.txt      |   3 +-
+ .../ActiveAE/test/TestActiveAEBufferTimes.cpp | 132 ++++++++++++++++++
+ xbmc/cores/AudioEngine/Interfaces/AEStream.h  |   5 +-
+ 8 files changed, 183 insertions(+), 30 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
+
+diff --git a/xbmc/addons/interfaces/AudioEngine.cpp b/xbmc/addons/interfaces/AudioEngine.cpp
+index 275a4e7..4999efd 100644
+--- a/xbmc/addons/interfaces/AudioEngine.cpp
++++ b/xbmc/addons/interfaces/AudioEngine.cpp
+@@ -417,7 +417,9 @@ unsigned int Interface_AudioEngine::aestream_add_data(void* kodiBase,
+     return 0;
+ 
+   IAEStream::ExtData extData;
+-  extData.pts = pts;
++  // (Hades: for an add-on 0 is no time, as it always was)
++  if (pts != 0)
++    extData.pts = pts;
+   extData.hasDownmix = hasDownmix;
+   extData.centerMixLevel = centerMixLevel;
+   return static_cast<IAEStream*>(streamHandle)->AddData(data, offset, frames, &extData);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 877d76e..d430e49 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2319,7 +2319,7 @@ bool CActiveAE::HoldRawStream(CActiveAEStream* stream)
+     if (buffer->pkt->nb_samples > 0)
+       memcpy(copy->pkt->data[0], buffer->pkt->data[0], buffer->pkt->nb_samples);
+     // (a pause of the engine has no time of its own: it is not measured)
+-    copy->timestamp = ofStream(buffer) ? buffer->timestamp : 0;
++    copy->timestamp = ofStream(buffer) ? buffer->timestamp : std::nullopt;
+     copy->pkt_start_offset = buffer->pkt_start_offset;
+     copy->centerMixLevel = buffer->centerMixLevel;
+     hold.packets.push_back(copy);
+@@ -3031,7 +3031,9 @@ bool CActiveAE::RunStages()
+       {
+         AEDelayStatus status;
+         m_stats.GetDelay(status);
+-        double pts = buf->timestamp - (buf->pkt_start_offset * 1000 / buf->pkt->config.sample_rate);
++        // (Hades: in fractions of a ms; the offset in whole ms was up to 1 ms off in PCM)
++        double pts = *buf->timestamp - static_cast<double>(buf->pkt_start_offset) * 1000 /
++                                           buf->pkt->config.sample_rate;
+         double delay = status.GetDelay() * 1000;
+         double playingPts = pts - delay;
+         double maxError = ((*it)->m_syncState == CAESyncInfo::SYNC_INSYNC) ? 1000 : 5000;
+@@ -3316,12 +3318,12 @@ bool CActiveAE::RunStages()
+             int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+-            int64_t timestamp = now + status.GetDelay() * 1000;
++            const double timestamp = now + status.GetDelay() * 1000;
+             busy |= m_vizBuffers->ResampleBuffers(timestamp);
+             while(!m_vizBuffers->m_outputSamples.empty())
+             {
+               CSampleBuffer *buf = m_vizBuffers->m_outputSamples.front();
+-              if ((now - buf->timestamp) < 0)
++              if (buf->timestamp && now < *buf->timestamp)
+                 break;
+               else
+               {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index b4e7473..3602ecd 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -218,7 +218,7 @@ void CActiveAEBufferPoolResample::ChangeResampler()
+   m_changeResampler = false;
+ }
+ 
+-bool CActiveAEBufferPoolResample::ResampleBuffers(int64_t timestamp)
++bool CActiveAEBufferPoolResample::ResampleBuffers(std::optional<double> timestamp)
+ {
+   bool busy = false;
+   CSampleBuffer *in;
+@@ -326,15 +326,18 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(int64_t timestamp)
+         }
+ 
+         // pts of last sample we added to the buffer
+-        m_lastSamplePts += static_cast<int64_t>(in->pkt->nb_samples - in->pkt_start_offset) * 1000 /
+-                           in->pkt->config.sample_rate;
++        if (m_lastSamplePts)
++          *m_lastSamplePts += static_cast<double>(in->pkt->nb_samples - in->pkt_start_offset) *
++                              1000 / in->pkt->config.sample_rate;
+       }
+ 
+       // calculate pts for last sample in m_procSample
+       int bufferedSamples = m_resampler->GetBufferedSamples();
+       m_procSample->pkt_start_offset = m_procSample->pkt->nb_samples;
+-      m_procSample->timestamp =
+-          m_lastSamplePts - static_cast<int64_t>(bufferedSamples) * 1000 / m_format.m_sampleRate;
++      m_procSample->timestamp.reset();
++      if (m_lastSamplePts)
++        m_procSample->timestamp =
++            *m_lastSamplePts - static_cast<double>(bufferedSamples) * 1000 / m_format.m_sampleRate;
+ 
+       if ((m_drain || m_changeResampler) && m_empty)
+       {
+@@ -548,8 +551,9 @@ bool CActiveAEBufferPoolAtempo::ProcessBuffers()
+         in->timestamp = m_lastSamplePts;
+       }
+ 
+-      m_lastSamplePts += static_cast<int64_t>(in->pkt->nb_samples - in->pkt_start_offset) * 1000 /
+-                         m_format.m_sampleRate;
++      if (m_lastSamplePts)
++        *m_lastSamplePts += static_cast<double>(in->pkt->nb_samples - in->pkt_start_offset) * 1000 /
++                            m_format.m_sampleRate;
+ 
+       m_outputSamples.push_back(in);
+       busy = true;
+@@ -615,15 +619,18 @@ bool CActiveAEBufferPoolAtempo::ProcessBuffers()
+           in->pkt_start_offset = 0;
+ 
+         // pts of last sample we added to the buffer
+-        m_lastSamplePts += static_cast<int64_t>(in->pkt->nb_samples - in->pkt_start_offset) * 1000 /
+-                           m_format.m_sampleRate;
++        if (m_lastSamplePts)
++          *m_lastSamplePts += static_cast<double>(in->pkt->nb_samples - in->pkt_start_offset) *
++                              1000 / m_format.m_sampleRate;
+       }
+ 
+       // calculate pts for last sample in m_procSample
+       int bufferedSamples = m_pTempoFilter->GetBufferedSamples();
+       m_procSample->pkt_start_offset = m_procSample->pkt->nb_samples;
+-      m_procSample->timestamp =
+-          m_lastSamplePts - static_cast<int64_t>(bufferedSamples) * 1000 / m_format.m_sampleRate;
++      m_procSample->timestamp.reset();
++      if (m_lastSamplePts)
++        m_procSample->timestamp =
++            *m_lastSamplePts - static_cast<double>(bufferedSamples) * 1000 / m_format.m_sampleRate;
+ 
+       if ((m_drain || m_changeFilter) && m_empty)
+       {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 8c4ca7d..4b2386a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -8,11 +8,13 @@
+ 
+ #pragma once
+ 
+-#include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
++#include "cores/AudioEngine/Utils/AEAudioFormat.h"
++
+ #include <cmath>
+ #include <deque>
+ #include <memory>
++#include <optional>
+ 
+ extern "C" {
+ #include <libavutil/avutil.h>
+@@ -53,7 +55,9 @@ public:
+   void Return();
+   std::unique_ptr<CSoundPacket> pkt;
+   CActiveAEBufferPool *pool = nullptr;
+-  int64_t timestamp = 0;
++  //! the time of the frame at pkt_start_offset, ms (Hades: as it is, a frame of DTS is 10.667 ms
++  //! and whole ms put each measure of the sync up to 0.667 ms off; and none is not 0)
++  std::optional<double> timestamp;
+   int pkt_start_offset = 0;
+   int refCount = 0;
+   double centerMixLevel;
+@@ -82,7 +86,7 @@ public:
+   using CActiveAEBufferPool::Create;
+   bool Create(
+       unsigned int totaltime, bool remap, bool upmix, bool normalize = true, float sublevel = 0.0);
+-  bool ResampleBuffers(int64_t timestamp = 0);
++  bool ResampleBuffers(std::optional<double> timestamp = std::nullopt);
+   void ConfigureResampler(bool normalizelevels,
+                           bool stereoupmix,
+                           AEQuality quality,
+@@ -108,7 +112,7 @@ protected:
+   uint8_t* m_planes[16];
+   bool m_empty = true;
+   bool m_drain = false;
+-  int64_t m_lastSamplePts = 0;
++  std::optional<double> m_lastSamplePts;
+   bool m_remap = false;
+   CSampleBuffer *m_procSample = nullptr;
+   std::unique_ptr<IAEResample> m_resampler;
+@@ -151,7 +155,7 @@ protected:
+   bool m_drain;
+   bool m_changeFilter;
+   float m_tempo;
+-  int64_t m_lastSamplePts = 0;
++  std::optional<double> m_lastSamplePts;
+   bool m_fillPackets;
+ };
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index be30430..3d64c87 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -271,7 +271,7 @@ unsigned int CActiveAEStream::AddData(const uint8_t* const *data, unsigned int o
+   unsigned int copied = 0;
+   int sourceFrames = frames;
+   const uint8_t* const *buf = data;
+-  double pts = 0;
++  std::optional<double> pts;
+ 
+   if (extData)
+   {
+@@ -300,13 +300,14 @@ unsigned int CActiveAEStream::AddData(const uint8_t* const *data, unsigned int o
+       int planes = m_currentBuffer->pkt->planes;
+       int bufOffset = (offset + copied)*m_format.m_frameSize/planes;
+ 
+-      if (!copied)
++      // (Hades: a call without a time, the rest of a frame, leaves the time of the buffer as it is)
++      if (!copied && pts)
+       {
+-        if (pts < m_lastPts)
++        if (*pts < m_lastPts)
+         {
+           if (m_lastPtsJump != 0)
+           {
+-            auto diff = std::chrono::milliseconds(static_cast<int>(pts - m_lastPtsJump));
++            auto diff = std::chrono::milliseconds(static_cast<int>(*pts - m_lastPtsJump));
+             if (diff > m_errorInterval)
+             {
+               diff += 1s;
+@@ -318,9 +319,9 @@ unsigned int CActiveAEStream::AddData(const uint8_t* const *data, unsigned int o
+               m_errorInterval = diff;
+             }
+           }
+-          m_lastPtsJump = pts;
++          m_lastPtsJump = *pts;
+         }
+-        m_lastPts = pts;
++        m_lastPts = *pts;
+         m_currentBuffer->timestamp = pts;
+         m_currentBuffer->pkt_start_offset = m_currentBuffer->pkt->nb_samples;
+       }
+@@ -367,7 +368,8 @@ unsigned int CActiveAEStream::AddData(const uint8_t* const *data, unsigned int o
+       if (msg->signal == CActiveAEDataProtocol::STREAMBUFFER)
+       {
+         m_currentBuffer = *((CSampleBuffer**)msg->data);
+-        m_currentBuffer->timestamp = 0;
++        m_currentBuffer->timestamp.reset();
++        m_currentBuffer->pkt_start_offset = 0;
+         m_currentBuffer->pkt->nb_samples = 0;
+         m_currentBuffer->pkt->pause_burst_ms = 0;
+         msg->Release();
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+index 61d2add..79ed71b 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestActiveAEEngineStats.cpp
++set(SOURCES TestActiveAEBufferTimes.cpp
++            TestActiveAEEngineStats.cpp
+             TestActiveAEFlushRequest.cpp
+             TestActiveAEResampleFFMPEG.cpp)
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
+new file mode 100644
+index 0000000..6965e48
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
+@@ -0,0 +1,132 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h"
++
++#include <cmath>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace ActiveAE;
++
++namespace
++{
++// the time of a buffer, as the engine keeps it
++bool Has(const std::optional<double>& time)
++{
++  return time.has_value();
++}
++double Ms(const std::optional<double>& time)
++{
++  return time.value_or(0);
++}
++template<class T>
++void None(T& time)
++{
++  time = T{};
++}
++
++AEAudioFormat Pcm(unsigned int rate, unsigned int frames)
++{
++  AEAudioFormat format;
++  format.m_dataFormat = AE_FMT_FLOAT;
++  format.m_sampleRate = rate;
++  format.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
++  format.m_frames = frames;
++  format.m_frameSize = 2 * sizeof(float);
++  return format;
++}
++
++CSampleBuffer* Filled(CActiveAEBufferPool& input, int frames)
++{
++  CSampleBuffer* buffer = input.GetFreeBuffer();
++  EXPECT_NE(buffer, nullptr);
++  buffer->pkt->nb_samples = frames;
++  buffer->pkt_start_offset = 0;
++  for (int i = 0; i < buffer->pkt->planes; ++i)
++    memset(buffer->pkt->data[i], 0, buffer->pkt->linesize);
++  return buffer;
++}
++} // namespace
++
++// A frame of DTS is 10.667 ms: its time goes on as it is, and a buffer without a time has none
++TEST(TestActiveAEBufferTimes, PassedOnAsTheyAre)
++{
++  const AEAudioFormat format = Pcm(48000, 512);
++  CActiveAEBufferPool input(format);
++  ASSERT_TRUE(input.Create(100));
++  CActiveAEBufferPoolResample pool(format, format, AE_QUALITY_MID);
++  ASSERT_TRUE(pool.Create(100, false, false));
++
++  const std::vector<std::optional<double>> times{1200.0, 1210.0 + 2.0 / 3, std::nullopt, 0.0};
++  for (const auto& time : times)
++  {
++    CSampleBuffer* buffer = Filled(input, 512);
++    if (time)
++      buffer->timestamp = *time;
++    else
++      None(buffer->timestamp);
++    pool.m_inputSamples.push_back(buffer);
++  }
++  pool.ResampleBuffers();
++  ASSERT_EQ(pool.m_outputSamples.size(), times.size());
++  for (size_t i = 0; i < times.size(); ++i)
++  {
++    CSampleBuffer* buffer = pool.m_outputSamples[i];
++    EXPECT_EQ(Has(buffer->timestamp), times[i].has_value()) << i;
++    if (times[i])
++      EXPECT_DOUBLE_EQ(Ms(buffer->timestamp), *times[i]) << i;
++    buffer->Return();
++  }
++  pool.m_outputSamples.clear();
++}
++
++// Through the resampler, 1024 frames at 44.1 kHz (23.22 ms) into buffers of 480 frames at 48 kHz:
++// the time of each full buffer is 10 ms after the one before (a frame at 48 kHz is 0.021 ms; the
++// times in whole ms were up to 2 ms apart). The first buffers are left out: while its filter fills,
++// what the resampler says it holds is its own (up to 0.71 ms once, here)
++TEST(TestActiveAEBufferTimes, ThroughTheResampler)
++{
++  const AEAudioFormat in = Pcm(44100, 1024);
++  const AEAudioFormat out = Pcm(48000, 480);
++  CActiveAEBufferPool input(in);
++  ASSERT_TRUE(input.Create(1000));
++  CActiveAEBufferPoolResample pool(in, out, AE_QUALITY_MID);
++  ASSERT_TRUE(pool.Create(1000, false, false));
++
++  const double start = 1000.25;
++  std::vector<double> times;
++  for (int k = 0; k < 40; ++k)
++  {
++    CSampleBuffer* buffer = Filled(input, 1024);
++    // every other buffer without a time: the time goes on from the one before
++    if (k % 2 == 0)
++      buffer->timestamp = start + k * 1024 * 1000.0 / 44100;
++    else
++      None(buffer->timestamp);
++    pool.m_inputSamples.push_back(buffer);
++    while (pool.ResampleBuffers())
++    {
++    }
++    while (!pool.m_outputSamples.empty())
++    {
++      CSampleBuffer* buffer = pool.m_outputSamples.front();
++      pool.m_outputSamples.pop_front();
++      if (buffer->pkt->nb_samples == 480 && buffer->pkt_start_offset == 480 &&
++          Has(buffer->timestamp))
++        times.push_back(Ms(buffer->timestamp));
++      buffer->Return();
++    }
++  }
++  ASSERT_GE(times.size(), 60u);
++  for (size_t i = 4; i < times.size(); ++i)
++    EXPECT_NEAR(times[i] - times[i - 1], 10.0, 0.05) << i;
++}
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AEStream.h b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+index c0f20f6..5b582cf 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AEStream.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
+@@ -9,6 +9,8 @@
+ #pragma once
+ 
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
++
++#include <optional>
+ #include <stdint.h>
+ 
+ extern "C" {
+@@ -59,7 +61,8 @@ protected:
+ public:
+   struct ExtData
+   {
+-    double pts = 0;
++    //! ms (Hades: none is not 0)
++    std::optional<double> pts;
+     bool hasDownmix = false;
+     double centerMixLevel = 1;
+   };
+-- 
+2.53.0
+

@@ -1,0 +1,56 @@
+From 76484fb04db9e9c34715b30f28b2d525a2a7232c Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:25:53 +0000
+Subject: [PATCH] [JobManager] Don't wake the workers when unpausing with
+ nothing queued
+
+CApplication::ProcessSlow() calls UnPauseJobs() every 500 ms while no
+video plays, and since 733bcb3 ("Make a worker for each job queued, not
+just the first") UnPauseJobs() calls StartWorkers(). With an empty queue
+that only sets m_jobEvent, whose pthread_cond_broadcast wakes every idle
+worker: they take the manager's lock one after the other, find nothing
+and wait again. Each of those wakeups also counts as "a job came" in
+GetNextJob(), so no worker ever reaches the 30 s without a job that ends
+it: the workers of a burst of jobs at the start stayed for good, woken
+twice a second each.
+
+Found with perf in QEMU (image 5350270, idle in the menus): the wakeups
+of the job workers come from CEvent::Set() < StartWorkers() <
+UnPauseJobs() < CApplication::ProcessSlow(). Kodi's master has the same
+code.
+
+UnPauseJobs() now leaves StartWorkers() out where nothing is queued
+(CountQueuedJobs(), under the same lock). With jobs queued it does what it
+did; a job added later is started by its own AddJob().
+
+Measured in QEMU, idle in the menus (30 s, three times each): the job
+workers went from 4-6 threads and 23-41 wakeups a second to none (they
+end 30 s after their last job, as before 733bcb3); Kodi as a whole from
+224-242 to 193-200 wakeups a second. The jobs of a start (the add-on
+repositories, the art of the menus) still run, and kodi.log has the same
+errors as before (no network in QEMU).
+---
+ xbmc/jobs/JobManager.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/xbmc/jobs/JobManager.cpp b/xbmc/jobs/JobManager.cpp
+index 311c88c..cdaa00f 100644
+--- a/xbmc/jobs/JobManager.cpp
++++ b/xbmc/jobs/JobManager.cpp
+@@ -448,6 +448,13 @@ void CJobManager::UnPauseJobs()
+   std::unique_lock lock(m_section);
+   m_pauseJobs = false;
+ 
++  // Hades: not where nothing is queued. CApplication::ProcessSlow() calls this every 500 ms while
++  // no video plays, and with an empty queue StartWorkers() only set m_jobEvent: every idle worker
++  // woke twice a second for nothing, and none of them ever reached the 30 s without a job that
++  // ends it (GetNextJob()).
++  if (CountQueuedJobs() == 0)
++    return;
++
+   // Nothing was made to run what was queued while paused, so it would sit until something else
+   // was asked for
+   StartWorkers(CJob::PRIORITY_LOW_PAUSABLE);
+-- 
+2.53.0
+

@@ -1,0 +1,245 @@
+From 575089aeb2f49cef38a548f013b46fd550f9d35d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:10:36 +0000
+Subject: [PATCH] [addons] An install is told to the instances that asked for
+ it, held while told
+
+CBinaryAddonBase::OnPreInstall() and the other three calls of an install,
+update or uninstall of a binary add-on are made on the installer's thread,
+while the add-on's instances are made and destroyed on others (image and
+audio decoders on the thumbnail and scanner jobs, input streams on the
+player, PVR clients on their own updates).
+
+Only CPVRClient does anything on these calls; the other instances had the
+empty functions of IAddonInstanceHandler. An instance now asks for the
+calls with IAddonInstanceHandler::ObserveInstalls(), giving the shared
+pointer that owns it; the add-on keeps a weak pointer, and each call takes
+a reference of the instance for its length. An instance whose owner let it
+go is not called, and one being called stays until the call returns. The
+other instances are no longer called, which changes nothing for them.
+
+CPVRClients asks for the calls for every client it creates. A client made
+only to read whether an instance is enabled (GetUpdateClientAction()) does
+not ask: nothing of it runs, and the client of that instance is told.
+---
+ .../binary-addons/AddonInstanceHandler.cpp    |  7 ++
+ .../binary-addons/AddonInstanceHandler.h      | 16 +++++
+ xbmc/addons/binary-addons/BinaryAddonBase.cpp | 65 ++++++++++++-------
+ xbmc/addons/binary-addons/BinaryAddonBase.h   | 10 +++
+ xbmc/pvr/addons/PVRClients.cpp                |  4 ++
+ 5 files changed, 77 insertions(+), 25 deletions(-)
+
+diff --git a/xbmc/addons/binary-addons/AddonInstanceHandler.cpp b/xbmc/addons/binary-addons/AddonInstanceHandler.cpp
+index 271c00f..7180897 100644
+--- a/xbmc/addons/binary-addons/AddonInstanceHandler.cpp
++++ b/xbmc/addons/binary-addons/AddonInstanceHandler.cpp
+@@ -11,6 +11,7 @@
+ #include "ServiceBroker.h"
+ #include "addons/AddonVersion.h"
+ #include "addons/binary-addons/AddonDll.h"
++#include "addons/binary-addons/BinaryAddonBase.h"
+ #include "addons/binary-addons/BinaryAddonManager.h"
+ #include "addons/interfaces/AddonBase.h"
+ #include "addons/kodi-dev-kit/include/kodi/AddonBase.h"
+@@ -68,6 +69,12 @@ IAddonInstanceHandler::~IAddonInstanceHandler()
+   CServiceBroker::GetBinaryAddonManager().ReleaseAddonBase(m_addonBase, this);
+ }
+ 
++void IAddonInstanceHandler::ObserveInstalls(const std::shared_ptr<IAddonInstanceHandler>& handler)
++{
++  if (handler && handler->m_addonBase)
++    handler->m_addonBase->ObserveInstalls(handler);
++}
++
+ std::string IAddonInstanceHandler::ID() const
+ {
+   return m_addon ? m_addon->ID() : "";
+diff --git a/xbmc/addons/binary-addons/AddonInstanceHandler.h b/xbmc/addons/binary-addons/AddonInstanceHandler.h
+index c032e03..b4759f9 100644
+--- a/xbmc/addons/binary-addons/AddonInstanceHandler.h
++++ b/xbmc/addons/binary-addons/AddonInstanceHandler.h
+@@ -81,11 +81,27 @@ public:
+   const std::shared_ptr<CAddonDll>& Addon() const { return m_addon; }
+   AddonInfoPtr GetAddonInfo() const { return m_addonInfo; }
+ 
++  /*!
++   * @brief Called when the add-on is installed, updated or uninstalled, only for an instance that
++   * asked for it with @ref ObserveInstalls()
++   */
+   virtual void OnPreInstall() {}
+   virtual void OnPostInstall(bool update, bool modal) {}
+   virtual void OnPreUnInstall() {}
+   virtual void OnPostUnInstall() {}
+ 
++  /*!
++   * @brief Have an instance told of installs, updates and uninstalls of its add-on
++   * (@ref OnPreInstall() and the others)
++   *
++   * The install or uninstall runs on a thread of its own, and the instance may be destroyed on
++   * another one meanwhile: it is told through a reference of its owner, held while it is told.
++   * An instance that does nothing on these calls does not ask for them.
++   *
++   * @param[in] handler The instance, owned by a shared pointer
++   */
++  static void ObserveInstalls(const std::shared_ptr<IAddonInstanceHandler>& handler);
++
+ protected:
+   KODI_ADDON_INSTANCE_STRUCT m_ifc{};
+ 
+diff --git a/xbmc/addons/binary-addons/BinaryAddonBase.cpp b/xbmc/addons/binary-addons/BinaryAddonBase.cpp
+index afbd6cf..dbe575d 100644
+--- a/xbmc/addons/binary-addons/BinaryAddonBase.cpp
++++ b/xbmc/addons/binary-addons/BinaryAddonBase.cpp
+@@ -14,6 +14,7 @@
+ #include "utils/log.h"
+ 
+ #include <mutex>
++#include <vector>
+ 
+ using namespace ADDON;
+ 
+@@ -77,47 +78,61 @@ std::shared_ptr<CAddonDll> CBinaryAddonBase::GetActiveAddon()
+   return m_activeAddon;
+ }
+ 
+-namespace
++void CBinaryAddonBase::ObserveInstalls(const std::shared_ptr<IAddonInstanceHandler>& handler)
+ {
+-// The instances to tell of an install or uninstall, copied under the lock: instances of the add-on are
+-// made and destroyed on other threads meanwhile. They are told without the lock, as a PVR client
+-// stops its instance then.
+-std::unordered_set<IAddonInstanceHandler*> CopyHandlers(
+-    CCriticalSection& section, const std::unordered_set<IAddonInstanceHandler*>& handlers)
++  std::unique_lock lock(m_critSection);
++
++  std::erase_if(m_installObservers,
++                [&handler](const std::weak_ptr<IAddonInstanceHandler>& observer)
++                {
++                  return observer.expired() ||
++                         (!observer.owner_before(handler) && !handler.owner_before(observer));
++                });
++  m_installObservers.emplace_back(handler);
++}
++
++// The instances to tell of an install or uninstall, copied under the lock: instances of the add-on
++// are made and destroyed on other threads meanwhile. Each one is told without the lock, as a PVR
++// client stops its instance then, and through a reference of its owner taken for the call: an
++// instance whose owner let it go is not told, and one being told is not destroyed meanwhile.
++std::vector<std::weak_ptr<IAddonInstanceHandler>> CBinaryAddonBase::InstallObservers() const
+ {
+-  std::unique_lock lock(section);
+-  return handlers;
++  std::unique_lock lock(m_critSection);
++  return m_installObservers;
+ }
+-} // namespace
+ 
+ void CBinaryAddonBase::OnPreInstall() const
+ {
+-  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers =
+-      CopyHandlers(m_critSection, m_activeAddonHandlers);
+-  for (const auto& instance : activeAddonHandlers)
+-    instance->OnPreInstall();
++  for (const auto& observer : InstallObservers())
++  {
++    if (const std::shared_ptr<IAddonInstanceHandler> instance = observer.lock())
++      instance->OnPreInstall();
++  }
+ }
+ 
+ void CBinaryAddonBase::OnPostInstall(bool update, bool modal) const
+ {
+-  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers =
+-      CopyHandlers(m_critSection, m_activeAddonHandlers);
+-  for (const auto& instance : activeAddonHandlers)
+-    instance->OnPostInstall(update, modal);
++  for (const auto& observer : InstallObservers())
++  {
++    if (const std::shared_ptr<IAddonInstanceHandler> instance = observer.lock())
++      instance->OnPostInstall(update, modal);
++  }
+ }
+ 
+ void CBinaryAddonBase::OnPreUnInstall() const
+ {
+-  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers =
+-      CopyHandlers(m_critSection, m_activeAddonHandlers);
+-  for (const auto& instance : activeAddonHandlers)
+-    instance->OnPreUnInstall();
++  for (const auto& observer : InstallObservers())
++  {
++    if (const std::shared_ptr<IAddonInstanceHandler> instance = observer.lock())
++      instance->OnPreUnInstall();
++  }
+ }
+ 
+ void CBinaryAddonBase::OnPostUnInstall() const
+ {
+-  const std::unordered_set<IAddonInstanceHandler*> activeAddonHandlers =
+-      CopyHandlers(m_critSection, m_activeAddonHandlers);
+-  for (const auto& instance : activeAddonHandlers)
+-    instance->OnPostUnInstall();
++  for (const auto& observer : InstallObservers())
++  {
++    if (const std::shared_ptr<IAddonInstanceHandler> instance = observer.lock())
++      instance->OnPostUnInstall();
++  }
+ }
+diff --git a/xbmc/addons/binary-addons/BinaryAddonBase.h b/xbmc/addons/binary-addons/BinaryAddonBase.h
+index 7c898b2..6eaa31a 100644
+--- a/xbmc/addons/binary-addons/BinaryAddonBase.h
++++ b/xbmc/addons/binary-addons/BinaryAddonBase.h
+@@ -13,6 +13,7 @@
+ #include <memory>
+ #include <string>
+ #include <unordered_set>
++#include <vector>
+ 
+ namespace ADDON
+ {
+@@ -37,17 +38,26 @@ namespace ADDON
+ 
+     std::shared_ptr<CAddonDll> GetActiveAddon();
+ 
++    /*!
++     * @brief Tell an instance of installs, updates and uninstalls of the add-on
++     * (IAddonInstanceHandler::ObserveInstalls())
++     */
++    void ObserveInstalls(const std::shared_ptr<IAddonInstanceHandler>& handler);
++
+     void OnPreInstall() const;
+     void OnPostInstall(bool update, bool modal) const;
+     void OnPreUnInstall() const;
+     void OnPostUnInstall() const;
+ 
+   private:
++    std::vector<std::weak_ptr<IAddonInstanceHandler>> InstallObservers() const;
++
+     AddonInfoPtr m_addonInfo;
+ 
+     mutable CCriticalSection m_critSection;
+     std::shared_ptr<CAddonDll> m_activeAddon;
+     std::unordered_set<IAddonInstanceHandler*> m_activeAddonHandlers;
++    std::vector<std::weak_ptr<IAddonInstanceHandler>> m_installObservers;
+   };
+ 
+ } /* namespace ADDON */
+diff --git a/xbmc/pvr/addons/PVRClients.cpp b/xbmc/pvr/addons/PVRClients.cpp
+index 834d2fc..bccb0ef 100644
+--- a/xbmc/pvr/addons/PVRClients.cpp
++++ b/xbmc/pvr/addons/PVRClients.cpp
+@@ -193,7 +193,11 @@ void CPVRClients::UpdateClients(const std::string& changedAddonId /* = "" */)
+             if (IsKnownClient(clientId))
+               client = GetClient(clientId);
+             else
++            {
+               client = std::make_shared<CPVRClient>(addon, instanceId, clientId);
++              // stopped on an update or uninstall of its add-on (CPVRClient::OnPreInstall())
++              ADDON::IAddonInstanceHandler::ObserveInstalls(client);
++            }
+ 
+             CLog::Log(LOGINFO, "Creating PVR client: addonId={}, instanceId={}, clientId={}",
+                       addon->ID(), instanceId, clientId);
+-- 
+2.53.0
+

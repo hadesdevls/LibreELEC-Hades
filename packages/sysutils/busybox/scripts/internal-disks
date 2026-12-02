@@ -19,9 +19,11 @@
 #
 # Usage: internal-disks status   print the setting: "on", "off" or "mixed" (one menu shows and the other
 #                                hides), or "unavailable" and why. After "off", the word "live" says that it
-#                                cannot be turned on in this start. After "unavailable" and its reason, the
-#                                word "shows" says that a menu names the entry that shows the disks as its
-#                                default all the same, in a line read as loosely as a boot loader may read it.
+#                                cannot be turned on in this start. After "on", the word "libreelec-menu" says
+#                                that the menus are the ones of the installer of LibreELEC (below). After
+#                                "unavailable" and its reason, the word "shows" says that a menu names the
+#                                entry that shows the disks as its default all the same, in a line read as
+#                                loosely as a boot loader may read it.
 #        internal-disks on       the menus start the entry that shows the internal disks
 #        internal-disks off      the menus start the entry that hides them
 #        internal-disks wait     print how long the boot menus wait before they start their default entry by
@@ -53,6 +55,18 @@
 #       back for certain ("status" tells how the kernel has them)
 #   22  the boot partition could not be made read-only again
 # With 10 to 14 nothing was written.
+#
+# The menus of the installer of LibreELEC (packages/tools/installer of LibreELEC, which the builds made from it
+# have as well): a system that it put on a disk and that was then updated in place to this one keeps them, since
+# an update does not write the menus (usr/share/bootloader/update.sh). They have one entry, which starts the
+# system with nothing that hides the internal disks, and do not wait. Only a menu that is, line by line, what that
+# installer writes is read so (LE_MENU below; its words after boot= and disk= are kept). "status" says "on
+# libreelec-menu": the disks are shown, and that is the default of those menus. "off" writes in their place the
+# menus of a system that the installer of this image puts on a disk (installer-bootmenus): the entries run,
+# internal, live and installer, made from scripts/mkimage, with boot=, disk= and the other words of the entry of
+# before, and run as the default; both menus or neither, as "on" does. "on" has nothing to do. "wait" and
+# "option" tell nothing of those menus ("unavailable libreelec-menu", exit status 11) until "off" has written
+# the menus of this system; from then on everything here works on them as on any other.
 #
 # A menu is changed only when it is one that this system makes: every line of it of a known kind, both
 # entries there, one that hides and one that does not, for the same system; a menu that is not known is never
@@ -203,6 +217,169 @@ END {
 }
 '
 
+# Whether a menu is one that the installer of LibreELEC writes (see above), line by line:
+#   syslinux.cfg: "DEFAULT <name>", "PROMPT 0", "LABEL <name>", " KERNEL /KERNEL", " APPEND <words>", empty lines
+#   grub.cfg:     'set timeout="0"', 'set default="<name>"', 'menuentry "<name>" {', "<tab>search --set -f /KERNEL",
+#                 "<tab>linux /KERNEL <words>", "}", empty lines
+# each line once (but the empty ones), the default the name of the one entry, the words one boot=UUID= of a FAT
+# file system, one disk=UUID=, "quiet", and words that nothing of this system reads as its own (none that starts
+# the system in another mode, hides the internal disks, locks the kernel down, sets the translation of DMA, the
+# kernel line of the diagnostics or a kernel option of the menus). Prints "le <boot uuid> <disk uuid> [words]",
+# the words in their order, or "no".
+LE_MENU='
+function bad() { ok = 0 }
+function words(line,    n, w, i) {
+  n = split(line, w, /[ \t]+/)
+  for (i = 1; i <= n; i++) {
+    if (w[i] == "") continue
+    if (w[i] ~ /^boot=UUID=[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]-[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) { nb++; b = substr(w[i], 11) }
+    else if (w[i] ~ /^disk=UUID=[0-9A-Fa-f-]+$/) { nd++; d = substr(w[i], 11) }
+    else if (w[i] == "quiet") nq++
+    else if (w[i] ~ /^(boot|disk|BOOT_IMAGE|initcall_blacklist|lockdown|iommu|iommu\.[a-z_]+|intel_iommu|amd_iommu|initcall_debug|log_buf_len|i915\.hdmi_hdr_gmp|amdgpu\.dvbridge_dce|i915\.pcon_hd_audio|hades\.[a-z_.]+)=/) bad()
+    else if (w[i] ~ /^(live|grub_live|portable|grub_portable|installer|hades\.[a-z_.]+)$/) bad()
+    else if (w[i] !~ /^[A-Za-z0-9_.,:+\/-]+(=[A-Za-z0-9_.,:+\/-]*)?$/) bad()
+    else extra = extra " " w[i]
+  }
+}
+BEGIN { ok = 1 }
+/\r/ { bad() }
+/^[ \t]*$/ { next }
+kind == "syslinux" {
+  if ($0 ~ /^DEFAULT [A-Za-z0-9_-]+$/) { n["d"]++; def = substr($0, 9) }
+  else if ($0 == "PROMPT 0") n["p"]++
+  else if ($0 ~ /^LABEL [A-Za-z0-9_-]+$/) { n["l"]++; ent = substr($0, 7) }
+  else if ($0 ~ /^[ \t]+KERNEL \/KERNEL$/ && n["l"] == 1) n["k"]++
+  else if ($0 ~ /^[ \t]+APPEND [^ \t]/ && n["l"] == 1) { n["a"]++; a = $0; sub(/^[ \t]+APPEND /, "", a); words(a) }
+  else bad()
+  next
+}
+kind == "grub" {
+  if ($0 == "set timeout=\"0\"") n["t"]++
+  else if ($0 ~ /^set default="[^"]+"$/) { n["d"]++; def = substr($0, 14, length($0) - 14) }
+  else if ($0 ~ /^menuentry "[^"]+" [{]$/ && !open) { n["m"]++; ent = $0; sub(/^menuentry "/, "", ent); sub(/" [{]$/, "", ent); open = 1 }
+  else if ($0 == "\tsearch --set -f /KERNEL" && open && !n["k"]) n["s"]++
+  else if ($0 ~ /^\tlinux \/KERNEL [^ \t]/ && open && n["s"] == 1) { n["k"]++; a = $0; sub(/^\tlinux \/KERNEL /, "", a); words(a) }
+  else if ($0 == "}" && open) { n["e"]++; open = 0 }
+  else bad()
+  next
+}
+END {
+  if (kind == "syslinux" && (n["d"] != 1 || n["p"] != 1 || n["l"] != 1 || n["k"] != 1 || n["a"] != 1)) bad()
+  if (kind == "grub" && (n["t"] != 1 || n["d"] != 1 || n["m"] != 1 || n["s"] != 1 || n["k"] != 1 || n["e"] != 1 || open)) bad()
+  if (def != ent || nb != 1 || nd != 1 || nq != 1) bad()
+  if (ok) print "le " b " " d extra
+  else print "no"
+}
+'
+
+# What the installer of LibreELEC wrote in the menu $2 ($1: syslinux or grub): "le <boot> <disk> [words]" or "no"
+le_menu() {
+  awk -v kind="$1" "$LE_MENU" "$2" 2>/dev/null || echo no
+}
+
+# The menu of this system ($1: syslinux or grub) that takes the place of the one of the installer of LibreELEC in
+# the file $2, starting the system as that one does: the entry that shows the internal disks is the default. It is
+# what scripts/mkimage writes and installer-bootmenus makes of it for a system on a disk (with that entry as the
+# default, as the init and "on" make it; a change to either has to be made in both), with boot=
+# and disk= of the menu of before, and its other words after the ones of each entry that starts the system for use.
+# (The wait, 5 seconds, and the kernel options as scripts/mkimage writes them; nothing else of it is to be had here.)
+adopted() {
+  local k=$1 r b d x hide="hades.otherdisks=hide" lock="lockdown=integrity" dma="iommu.passthrough=0 intel_iommu=on,igfx_off"
+  local opts="i915.hdmi_hdr_gmp=0 amdgpu.dvbridge_dce=0 i915.pcon_hd_audio=0" diag="initcall_debug=0 log_buf_len=0M"
+  r=$(le_menu "$1" "$2")
+  set -- "$1" $r
+  [ "$2" = le ] || return 1
+  b=$3
+  d=$4
+  shift 4
+  x=""
+  [ $# -gt 0 ] && x=" $*"
+  case "$k" in
+    syslinux)
+      cat <<EOF
+# hades-features: storage-anywhere other-disks-hidden boot-choices
+SAY Wait for $SHOWS_SYSLINUX mode to start automatically in $(wait_words 5)
+SAY
+SAY LibreELEC Hades: type an option and press Enter
+SAY ===============================================
+SAY run:       the normal start (recommended). This computer's other NVMe and SATA disks stay hidden
+SAY internal:  like run, and shows the internal disks, mounted read-only
+SAY live:      settings and add-ons stay in memory only, gone at power off
+SAY installer: installs LibreELEC Hades on a disk you choose, erasing it. Asks twice first
+SAY
+DEFAULT $SHOWS_SYSLINUX
+TIMEOUT 050
+PROMPT 1
+INCLUDE /hades/menu.cfg
+
+LABEL run
+  MENU LABEL Run (recommended)
+  TEXT HELP
+                The normal start. The other NVMe and SATA disks stay hidden.
+  ENDTEXT
+  KERNEL /KERNEL
+  APPEND boot=UUID=$b disk=UUID=$d portable quiet $hide $lock $opts $dma $diag$x
+
+LABEL internal
+  MENU LABEL Run (internal disks read-only)
+  TEXT HELP
+                Like Run, and shows the internal disks, mounted read-only.
+  ENDTEXT
+  KERNEL /KERNEL
+  APPEND boot=UUID=$b disk=UUID=$d portable quiet $opts $diag$x
+
+LABEL live
+  MENU LABEL Live
+  TEXT HELP
+                Settings and add-ons stay in memory only, gone at power off.
+  ENDTEXT
+  KERNEL /KERNEL
+  APPEND boot=UUID=$b live quiet vga=current $hide $lock $opts $dma $diag$x
+
+LABEL installer
+  MENU LABEL Installer
+  TEXT HELP
+                Installs it on a disk you choose, erasing it. Asks twice first.
+  ENDTEXT
+  KERNEL /KERNEL
+  APPEND boot=UUID=$b installer quiet systemd.debug_shell vga=current $diag
+EOF
+      ;;
+    grub)
+      cat <<EOF
+# hades-features: storage-anywhere other-disks-hidden boot-choices
+if [ -f "\${prefix}/hades/theme.cfg" ]; then source "\${prefix}/hades/theme.cfg"; fi
+set timeout="05"
+set default="$SHOWS_GRUB"
+menuentry "Run" --class hades-run {
+	terminal_output console
+	search --no-floppy --fs-uuid --set=root --hint="\${root}" $b
+	if [ ! -f /KERNEL ]; then search --set -f /KERNEL; fi
+	linux /KERNEL boot=UUID=$b disk=UUID=$d grub_portable quiet $hide $lock $opts $dma $diag$x
+}
+menuentry "Run (internal disks read-only)" --class hades-internal {
+	terminal_output console
+	search --no-floppy --fs-uuid --set=root --hint="\${root}" $b
+	if [ ! -f /KERNEL ]; then search --set -f /KERNEL; fi
+	linux /KERNEL boot=UUID=$b disk=UUID=$d grub_portable quiet $opts $diag$x
+}
+menuentry "Live" --class hades-live {
+	terminal_output console
+	search --no-floppy --fs-uuid --set=root --hint="\${root}" $b
+	if [ ! -f /KERNEL ]; then search --set -f /KERNEL; fi
+	linux /KERNEL boot=UUID=$b grub_live quiet vga=current $hide $lock $opts $dma $diag$x
+}
+menuentry "Installer" --class hades-installer {
+	terminal_output console
+	search --no-floppy --fs-uuid --set=root --hint="\${root}" $b
+	if [ ! -f /KERNEL ]; then search --set -f /KERNEL; fi
+	linux /KERNEL boot=UUID=$b installer quiet systemd.debug_shell vga=current $diag
+}
+EOF
+      ;;
+  esac
+}
+
 say() {
   echo "internal-disks: $1" >&2
 }
@@ -235,10 +412,23 @@ menu() {
       echo "$r"
       ;;
     *)
+      if [ "$(le_menu "$1" "$2")" != no ]; then
+        echo libreelec
+        return
+      fi
       say "$2 is not a menu that is known (${r#unknown: })"
       echo unknown
       ;;
   esac
+}
+
+# Whether the menus of the installer of LibreELEC there (after read_menus) start the same system: the same boot=
+# and disk= where both are there
+le_same() {
+  local a="" b=""
+  [ "$S" = libreelec ] && a=$(le_menu syslinux "$SYSLINUX" | awk '{ print $2, $3 }')
+  [ "$G" = libreelec ] && b=$(le_menu grub "$GRUB" | awk '{ print $2, $3 }')
+  [ -z "$a" ] || [ -z "$b" ] || [ "$(echo "$a" | tr a-f A-F)" = "$(echo "$b" | tr a-f A-F)" ]
 }
 
 # Whether a line of the menu $2 names the entry that shows the disks as the default, read loosely
@@ -274,6 +464,18 @@ setting() {
   case "$S/$G" in
     absent/absent) echo no-menu ;;
     *unknown*) echo unknown-menu ;;
+    libreelec/libreelec|libreelec/absent|absent/libreelec)
+      if le_same; then
+        echo libreelec
+      else
+        say "the two menus of the installer of LibreELEC start different systems"
+        echo unknown-menu
+      fi
+      ;;
+    *libreelec*)
+      say "one menu is the installer of LibreELEC's and the other one this system's"
+      echo unknown-menu
+      ;;
     *nothide*) echo not-hidden ;;
     on/on|on/absent|absent/on) echo on ;;
     off/off|off/absent|absent/off) echo off ;;
@@ -433,18 +635,24 @@ rest() {
 
 # In RAM: a copy of the menu $1 as it is ($WORK/$1.old) and the menu with the setting $2 ($WORK/$1.new), made
 # as the init changes a default. The new one must be a menu that is known, with the setting as asked, and
-# differ from the old one in nothing but its default.
+# differ from the old one in nothing but its default. A menu of the installer of LibreELEC ($3: libreelec) is
+# first made the menu of this system that starts as it does ($WORK/$1.adopted, which must read as "on"), and the
+# new one is made from that one and differs from it in nothing but its default.
 make() {
-  local old="$WORK/$1.old" new="$WORK/$1.new" entry
+  local old="$WORK/$1.old" new="$WORK/$1.new" from="$WORK/$1.old" entry
   entry=$(entry_of "$1" "$2")
   cp "$(file_of "$1")" "$old" 2>/dev/null && same "$(file_of "$1")" "$old" || return 1
+  if [ "$3" = libreelec ]; then
+    from="$WORK/$1.adopted"
+    adopted "$1" "$old" > "$from" 2>/dev/null && [ "$(menu "$1" "$from" 2>/dev/null)" = on ] || return 1
+  fi
   case "$1" in
-    syslinux) sed -e "s/^SAY Wait for .* mode/SAY Wait for $entry mode/" -e "s/^DEFAULT .*/DEFAULT $entry/" "$old" > "$new" 2>/dev/null ;;
-    grub) sed -e "s/^set default=.*/set default=\"$entry\"/" "$old" > "$new" 2>/dev/null ;;
+    syslinux) sed -e "s/^SAY Wait for .* mode/SAY Wait for $entry mode/" -e "s/^DEFAULT .*/DEFAULT $entry/" "$from" > "$new" 2>/dev/null ;;
+    grub) sed -e "s/^set default=.*/set default=\"$entry\"/" "$from" > "$new" 2>/dev/null ;;
   esac || return 1
   [ "$(menu "$1" "$new" 2>/dev/null)" = "$2" ] || return 1
-  rest "$1" "$old" > "$old.rest" 2>/dev/null && rest "$1" "$new" > "$new.rest" 2>/dev/null &&
-    same "$old.rest" "$new.rest" && [ "$(wc -l < "$old")" = "$(wc -l < "$new")" ]
+  rest "$1" "$from" > "$from.rest" 2>/dev/null && rest "$1" "$new" > "$new.rest" 2>/dev/null &&
+    same "$from.rest" "$new.rest" && [ "$(wc -l < "$from")" = "$(wc -l < "$new")" ]
 }
 
 # The file $1, which is in RAM, takes the place of the menu $2. A copy next to the menu: written through to
@@ -468,7 +676,9 @@ do_status() {
   read_menus
   s=$(setting)
   unavailable "$s"
-  if [ "$s" = off ] && live; then
+  if [ "$s" = libreelec ]; then
+    echo "on libreelec-menu"
+  elif [ "$s" = off ] && live; then
     echo "off live"
   else
     echo "$s"
@@ -478,12 +688,13 @@ do_status() {
 
 # $1: on or off
 change() {
-  local want=$1 s m todo="" changed="" failed=no unchanged=yes certain=yes
+  local want=$1 s m todo="" changed="" failed=no unchanged=yes certain=yes whole=no
 
   read_menus
   s=$(setting)
   unavailable "$s"
-  if [ "$s" = "$want" ]; then
+  # (the menus of the installer of LibreELEC show the disks: there is nothing to turn on)
+  if [ "$s" = "$want" ] || [ "$s/$want" = libreelec/on ]; then
     echo "$want"
     exit 0
   fi
@@ -506,10 +717,13 @@ change() {
   read_menus
   s=$(setting)
   unavailable "$s"
-  if [ "$s" = "$want" ]; then
+  if [ "$s" = "$want" ] || [ "$s/$want" = libreelec/on ]; then
     echo "$want"
     exit 0
   fi
+  # (turning it on, and writing the menus of this system in the place of the ones of the installer of LibreELEC, is
+  # for both menus or for none)
+  [ "$want" = on ] || [ "$s" = libreelec ] && whole=yes
 
   if ! mkdir -m 700 "$WORK" 2>/dev/null; then
     say "$WORK could not be made"
@@ -521,7 +735,7 @@ change() {
       grub) s=$G ;;
     esac
     [ "$s" = absent ] || [ "$s" = "$want" ] && continue
-    if ! make "$m" "$want"; then
+    if ! make "$m" "$want" "$s"; then
       say "the new $(file_of "$m") could not be made"
       exit 20
     fi
@@ -547,10 +761,10 @@ change() {
       same "$WORK/$m.old" "$(file_of "$m")" || put "$WORK/$m.old" "$(file_of "$m")" ||
         { say "$(file_of "$m") could not be put back as it was"; certain=no; }
       # (turning it on is for both menus or for none; turning it off goes as far as it can)
-      [ "$want" = on ] && break
+      [ "$whole" = yes ] && break
     fi
   done
-  if [ "$failed" = yes ] && [ "$want" = on ]; then
+  if [ "$failed" = yes ] && [ "$whole" = yes ]; then
     for m in $changed; do
       put "$WORK/$m.old" "$(file_of "$m")" || { say "$(file_of "$m") could not be put back as it was"; certain=no; }
     done
@@ -705,6 +919,14 @@ wait_known() {
   fi
   if [ "$S" = unknown ] || [ "$G" = unknown ]; then
     echo "unavailable unknown-menu"
+    exit 11
+  fi
+  # (the menus of the installer of LibreELEC: until "off" writes the menus of this system in their place)
+  if [ "$S" = libreelec ] || [ "$G" = libreelec ]; then
+    case "$(setting)" in
+      libreelec) echo "unavailable libreelec-menu" ;;
+      *) echo "unavailable unknown-menu" ;;
+    esac
     exit 11
   fi
 }

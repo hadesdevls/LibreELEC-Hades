@@ -1,0 +1,52 @@
+From 80a44a3f2f4411fdc2501c4fc1b1c4713a284018 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:28:46 +0000
+Subject: [PATCH] [VideoPlayer] Test patterns: the last patterns of the file
+ stay their hour too
+
+After a seek near the end of a file of the test patterns (the last dozen patterns or so), the
+demuxer reaches the end of the file at once: the remaining pictures, an hour apart, wait in the
+decoder and the renderer for their time, the queues are empty, and the end of the input showed them
+at once and stopped the player (seen in QEMU from the pattern at 32 h on: the clock stood still and
+the next chapter ended the playback). For the files of the test patterns the player now waits there,
+as it plays, until the time of the end (a seek, a stop or another file is handled meanwhile), and
+then ends as any file does.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 50a2315..b3ed099 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -2537,6 +2537,27 @@ void CVideoPlayer::PlayLoop()
+         continue;
+       }
+ 
++      // Hades: the end of the file of the test patterns: its last pictures (the last dozen or so
++      // patterns, after a seek near the end) are in the decoder and the renderer, waiting for their
++      // time an hour apart, and the queues are empty. Ending here would show them at once and stop:
++      // the player waits for the time of the end, as it plays (a seek, a stop or another file is
++      // handled meanwhile), and then ends as any file does.
++      if (m_hadesPatterns)
++      {
++        double now = 0;
++        double end = 0;
++        {
++          std::unique_lock lock(m_StateSection);
++          now = m_State.time;
++          end = m_State.timeMax;
++        }
++        if (end > 0 && now + 100 < end)
++        {
++          AbortableWait(m_messenger.PrepareMessageWait(), 100ms);
++          continue;
++        }
++      }
++
+       // check for a still frame state (Hades: SkipStillAtDeadline(), which the wait of a BD-J
+       // title held at a still applies too)
+       if (SkipStillAtDeadline())
+-- 
+2.53.0
+

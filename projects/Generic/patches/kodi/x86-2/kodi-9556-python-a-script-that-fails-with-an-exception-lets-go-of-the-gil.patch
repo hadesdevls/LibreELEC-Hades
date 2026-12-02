@@ -1,0 +1,42 @@
+From 613a1b61c96d5c7d2ff24f5023c7a3eac3acbb55 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:05:41 +0000
+Subject: [PATCH] [python] A script that fails with an exception lets go of the
+ GIL
+
+When running a script ended with a C++ exception, CPythonInvoker::execute()
+returned at once, with the thread state of the script still attached, its
+pending calls queued and the threads it started still running. Then
+onExecutionDone() attaches that thread state again on the same thread, and
+Python stops Kodi: "_PyThreadState_Attach: non-NULL old thread state".
+
+The failed path now ends as the normal one: it waits for the threads of the
+script, clears its pending calls and releases the GIL. The state it sets
+and the error it shows are the same as before.
+---
+ xbmc/interfaces/python/PythonInvoker.cpp | 8 ++------
+ 1 file changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/interfaces/python/PythonInvoker.cpp b/xbmc/interfaces/python/PythonInvoker.cpp
+index 5c982a1..9da4ac5 100644
+--- a/xbmc/interfaces/python/PythonInvoker.cpp
++++ b/xbmc/interfaces/python/PythonInvoker.cpp
+@@ -393,13 +393,9 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
+     onError(exceptionType, exceptionValue, exceptionTraceback);
+   }
+ 
++  // also when running the script failed with an exception: the threads it started end first,
++  // and onExecutionDone() takes the GIL again
+   std::unique_lock lock(m_critical);
+-  // no need to do anything else because the script has already stopped
+-  if (failed)
+-  {
+-    setState(stateToSet);
+-    return true;
+-  }
+ 
+   if (m_threadState)
+   {
+-- 
+2.53.0
+

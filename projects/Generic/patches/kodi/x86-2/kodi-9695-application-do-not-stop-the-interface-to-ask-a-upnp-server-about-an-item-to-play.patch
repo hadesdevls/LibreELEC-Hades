@@ -1,0 +1,184 @@
+From 6feba9725164a1750305f18f5bfedd141d6d49d5 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:56:07 +0000
+Subject: [PATCH] [application] Do not stop the interface to ask a UPnP server
+ about an item to play
+
+Before an item plays, CApplicationPlay::ResolvePath() makes the directory
+that resolves it and lets that directory resolve the item
+(IDirectory::Resolve()). Since the commit before, the directory of a
+path on a server is made on a thread of its own while the interface
+goes on, but Resolve() was still called on the thread of the interface,
+and some directories ask their server there too: a UPnP item played with
+its upnp:// path (from the library, a favourite, a playlist or a script)
+is resolved by browsing its metadata on its media server
+(CUPnPDirectory::Resolve(), PLT_SyncMediaBrowser::BrowseSync(), which
+waits up to 30 s for the answer). With the media server stopped, the
+interface was frozen for those 30 s in QEMU, the thread of the interface
+waiting in BrowseSync() under CUPnPDirectory::Resolve().
+
+For a path on a server, on the thread of the interface, the directory is
+now made and resolves a copy of the item on the same thread of its own
+(CGUIDialogBusy::WaitDetached()), and the copy, resolved, replaces the
+item. What is asked, the directory made and what it makes of the item
+are the same: only the thread changes. A cancelled wait (Back) does not
+play the item, as before for the making of the directory. Any other path
+(a local file, an add-on or PVR, whose directories may show their own
+dialogs), or any other thread, is resolved where it was.
+---
+ xbmc/application/ApplicationPlay.cpp | 87 +++++++++++++++++-----------
+ 1 file changed, 52 insertions(+), 35 deletions(-)
+
+diff --git a/xbmc/application/ApplicationPlay.cpp b/xbmc/application/ApplicationPlay.cpp
+index 05421a8..ba2aa54 100644
+--- a/xbmc/application/ApplicationPlay.cpp
++++ b/xbmc/application/ApplicationPlay.cpp
+@@ -60,9 +60,17 @@ bool CApplicationPlay::AsksAServer(const std::string& path)
+ 
+ namespace
+ {
++//! Hades: what ResolveKeepingGuiAlive() made of an item to play
++enum class Resolved
++{
++  PLAYABLE,
++  NOT_PLAYABLE,
++  CANCELLED,
++};
++
+ /*!
+- * \brief CDirectoryFactory::Create() for an item to play, with the thread of the interface going on
+- * while a server is asked (Hades)
++ * \brief The directory that resolves an item to play, made and asked with the thread of the
++ * interface going on while a server is asked (Hades)
+  *
+  * To know which directory resolves the item, CDirectoryFactory::Create() asks the file system
+  * whether its path is a folder (CFile::Stat()) and, for some types of file (a disc image, an
+@@ -75,46 +83,56 @@ namespace
+  * stopped while its SMB server did not answer, with CFile::Stat() under
+  * CDirectoryFactory::Create() on the stack of that thread.
+  *
++ * The directory then resolves the item (IDirectory::Resolve()), and some ask their server for
++ * that too: a UPnP item, played from the library, a favourite or a playlist with its upnp:// path,
++ * is resolved by browsing its metadata on its media server (CUPnPDirectory::Resolve(),
++ * PLT_SyncMediaBrowser::BrowseSync(), which waits up to 30 s for the answer). With the server
++ * stopped that was the interface frozen for those 30 s in QEMU, with
++ * PLT_SyncMediaBrowser::BrowseSync() under CUPnPDirectory::Resolve() on its stack.
++ *
+  * For a path on a server (CApplicationPlay::AsksAServer()), on the thread of the interface, the
+- * directory is made on a thread of its own, and the thread of the interface waits for it as for
+- * the MIME type of a stream (FillInMimeTypeKeepingGuiAlive()): drawing and taking input, with the
+- * busy dialog after 100 ms. The wait can be cancelled (Back): the item is not played, as when the
+- * choice of a disc's playlist is cancelled, and the making of the directory is left to end on its
+- * thread, which frees what it made (CGUIDialogBusy::WaitDetached()). Wake-on-access, which shows
+- * its progress dialog only on this thread, is asked here first, as CDirectoryFactory::Create()
+- * would; that call then finds the host just woken and does not wake it again
+- * (CWakeOnAccess::FindOrTouchHostEntry()). What is asked and the directory made are the same:
+- * only the thread changes.
++ * directory is made, and resolves a copy of the item, on a thread of its own, and the thread of
++ * the interface waits for it as for the MIME type of a stream (FillInMimeTypeKeepingGuiAlive()):
++ * drawing and taking input, with the busy dialog after 100 ms; the copy, resolved, then replaces
++ * the item. The wait can be cancelled (Back): the item is not played, as when the choice of a
++ * disc's playlist is cancelled, and the work is left to end on its thread, which frees what it
++ * made (CGUIDialogBusy::WaitDetached()). Wake-on-access, which shows its progress dialog only on
++ * this thread, is asked here first, as CDirectoryFactory::Create() would; that call then finds the
++ * host just woken and does not wake it again (CWakeOnAccess::FindOrTouchHostEntry()). What is
++ * asked, the directory made and what it makes of the item are the same: only the thread changes.
+  *
+- * Any other path, or on any other thread, is made where it was.
+- * \return false if the user cancelled the wait
++ * Any other path (a local file, an add-on, PVR, whose directories may show their own dialogs), or
++ * on any other thread, is made and resolved where it was.
+  */
+-bool CreateDirectoryKeepingGuiAlive(const CFileItem& item, std::unique_ptr<IDirectory>& dir)
++Resolved ResolveKeepingGuiAlive(CFileItem& item)
+ {
+   const std::string path{item.GetDynPath()};
+   if (!CApplicationPlay::AsksAServer(path) || !CServiceBroker::GetAppMessenger()->IsProcessThread())
+   {
+-    dir.reset(CDirectoryFactory::Create(item));
+-    return true;
++    const std::unique_ptr<IDirectory> dir{CDirectoryFactory::Create(item)};
++    return dir && !dir->Resolve(item) ? Resolved::NOT_PLAYABLE : Resolved::PLAYABLE;
+   }
+ 
++  // as CDirectoryFactory::Create() does when the host could not be woken: no directory, so
++  // nothing to resolve
+   if (!CWakeOnAccess::GetInstance().WakeUpHost(CURL{path}))
+-  {
+-    // as CDirectoryFactory::Create() does when the host could not be woken
+-    dir.reset();
+-    return true;
+-  }
++    return Resolved::PLAYABLE;
+ 
+   struct Made
+   {
+     explicit Made(const CFileItem& toMake) : item(toMake) {}
+-    const CFileItem item;
+-    std::unique_ptr<IDirectory> dir;
++    CFileItem item;
++    bool resolved{true};
+   };
+   const auto made = std::make_shared<Made>(item);
+   const auto start = std::chrono::steady_clock::now();
+   const bool ended = CGUIDialogBusy::WaitDetached(
+-      [made](const std::atomic<bool>&) { made->dir.reset(CDirectoryFactory::Create(made->item)); },
++      [made](const std::atomic<bool>&)
++      {
++        const std::unique_ptr<IDirectory> dir{CDirectoryFactory::Create(made->item)};
++        if (dir)
++          made->resolved = dir->Resolve(made->item);
++      },
+       100, true);
+   const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - start)
+@@ -125,15 +143,16 @@ bool CreateDirectoryKeepingGuiAlive(const CFileItem& item, std::unique_ptr<IDire
+               "CApplicationPlay: {} is not played: the wait for its server was cancelled after {} "
+               "ms",
+               CURL::GetRedacted(path), ms);
+-    return false;
++    return Resolved::CANCELLED;
+   }
+-  dir = std::move(made->dir);
++  // the work has ended and let go of it: the item as the directory left it, as if resolved here
++  item = std::move(made->item);
+   if (ms >= 100)
+     CLog::Log(LOGINFO,
+               "CApplicationPlay: the server of {} said what it is in {} ms, the interface going on "
+               "meanwhile",
+               CURL::GetRedacted(path), ms);
+-  return true;
++  return made->resolved ? Resolved::PLAYABLE : Resolved::NOT_PLAYABLE;
+ }
+ } // namespace
+ 
+@@ -150,20 +169,18 @@ bool CApplicationPlay::ResolvePath()
+   {
+     itemResolveAttempt++;
+ 
++    // (Hades: the interface goes on while a server is asked)
++    switch (ResolveKeepingGuiAlive(m_item))
+     {
+-      // (Hades: the interface goes on while a server is asked)
+-      std::unique_ptr<IDirectory> dir;
+-      if (!CreateDirectoryKeepingGuiAlive(m_item, dir))
+-      {
++      case Resolved::CANCELLED:
+         m_cancelled = true;
+         return false;
+-      }
+-      if (dir && !dir->Resolve(m_item))
+-      {
++      case Resolved::NOT_PLAYABLE:
+         CLog::LogF(LOGERROR, "Error resolving item. Item '{}' is not playable.",
+                    m_item.GetDynPath());
+         return false;
+-      }
++      case Resolved::PLAYABLE:
++        break;
+     }
+ 
+     std::string newDynPath{m_item.GetDynPath()};
+-- 
+2.53.0
+

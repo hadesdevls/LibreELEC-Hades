@@ -1,0 +1,815 @@
+From cd42f898c7f7a9dda6efe5ecddcb3bdaa62a4925 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:49:53 +0000
+Subject: [PATCH] paplayer: every frame of a track converted by its own format
+
+CPcmFrameConverter checks each decoded frame and gives its samples in the
+format that the player was told when it opened the track, which stays the
+same until its end. A frame of that format is copied as before, and the
+planar ones that are converted to float give the same samples. Any other is
+converted by its own format, channels and rate. After a seek nothing is kept
+of what was before it.
+---
+ cmake/treedata/common/tests.txt               |   1 +
+ xbmc/cores/paplayer/CMakeLists.txt            |   2 +
+ xbmc/cores/paplayer/PcmFrameConverter.cpp     | 157 +++++++++++++
+ xbmc/cores/paplayer/PcmFrameConverter.h       |  65 ++++++
+ xbmc/cores/paplayer/VideoPlayerCodec.cpp      | 190 +++++-----------
+ xbmc/cores/paplayer/VideoPlayerCodec.h        |   7 +-
+ xbmc/cores/paplayer/test/CMakeLists.txt       |   3 +
+ .../paplayer/test/TestPcmFrameConverter.cpp   | 213 ++++++++++++++++++
+ 8 files changed, 504 insertions(+), 134 deletions(-)
+ create mode 100644 xbmc/cores/paplayer/PcmFrameConverter.cpp
+ create mode 100644 xbmc/cores/paplayer/PcmFrameConverter.h
+ create mode 100644 xbmc/cores/paplayer/test/CMakeLists.txt
+ create mode 100644 xbmc/cores/paplayer/test/TestPcmFrameConverter.cpp
+
+diff --git a/cmake/treedata/common/tests.txt b/cmake/treedata/common/tests.txt
+index 66d217a..ca46964 100644
+--- a/cmake/treedata/common/tests.txt
++++ b/cmake/treedata/common/tests.txt
+@@ -11,6 +11,7 @@ xbmc/cores/RetroPlayer/shaders/test test/retroplayer_shaders
+ xbmc/cores/RetroPlayer/streams/memory/test test/retroplayer_memory
+ xbmc/cores/RetroPlayer/test test/retroplayer
+ xbmc/cores/VideoPlayer/Buffers/test test/videoplayer_buffers
++xbmc/cores/paplayer/test          test/paplayer
+ xbmc/cores/VideoPlayer/test       test/videoplayer
+ xbmc/cores/VideoPlayer/DVDDemuxers/test test/dvddemuxers
+ xbmc/cores/VideoPlayer/DVDCodecs/Overlay/test test/dvdoverlaycodecs
+diff --git a/xbmc/cores/paplayer/CMakeLists.txt b/xbmc/cores/paplayer/CMakeLists.txt
+index 8da2e7c..1bc54f5 100644
+--- a/xbmc/cores/paplayer/CMakeLists.txt
++++ b/xbmc/cores/paplayer/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ set(SOURCES AudioDecoder.cpp
+             CodecFactory.cpp
+             PAPlayer.cpp
++            PcmFrameConverter.cpp
+             VideoPlayerCodec.cpp)
+ 
+ set(HEADERS AudioDecoder.h
+@@ -8,6 +9,7 @@ set(HEADERS AudioDecoder.h
+             CodecFactory.h
+             ICodec.h
+             PAPlayer.h
++            PcmFrameConverter.h
+             VideoPlayerCodec.h)
+ 
+ core_add_library(paplayer)
+diff --git a/xbmc/cores/paplayer/PcmFrameConverter.cpp b/xbmc/cores/paplayer/PcmFrameConverter.cpp
+new file mode 100644
+index 0000000..42baf93
+--- /dev/null
++++ b/xbmc/cores/paplayer/PcmFrameConverter.cpp
+@@ -0,0 +1,157 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "PcmFrameConverter.h"
++
++#include "cores/AudioEngine/AEResampleFactory.h"
++#include "cores/AudioEngine/Utils/AEUtil.h"
++#include "utils/log.h"
++
++#include <cmath>
++#include <limits>
++#include <string>
++
++namespace
++{
++// (of a frame: what is computed from it fits an int, at any of the rates)
++constexpr unsigned int MAX_SAMPLES = 1 << 22;
++
++bool SameSamples(const AEAudioFormat& lhs, const AEAudioFormat& rhs)
++{
++  return lhs.m_dataFormat == rhs.m_dataFormat && lhs.m_sampleRate == rhs.m_sampleRate &&
++         lhs.m_channelLayout == rhs.m_channelLayout;
++}
++
++bool HasSamples(const AEAudioFormat& format)
++{
++  return format.m_dataFormat != AE_FMT_RAW && CAEUtil::DataFormatToBits(format.m_dataFormat) >= 8 &&
++         format.m_sampleRate != 0 && format.m_channelLayout.Count() != 0;
++}
++
++SampleConfig Config(const AEAudioFormat& format)
++{
++  SampleConfig config;
++  config.channel_layout = CAEUtil::GetAVChannelLayout(format.m_channelLayout);
++  config.channels = format.m_channelLayout.Count();
++  config.sample_rate = format.m_sampleRate;
++  config.fmt = CAEUtil::GetAVSampleFormat(format.m_dataFormat);
++  config.bits_per_sample = CAEUtil::DataFormatToUsedBits(format.m_dataFormat);
++  config.dither_bits = CAEUtil::DataFormatToDitherBits(format.m_dataFormat);
++  return config;
++}
++} // unnamed namespace
++
++bool CPcmFrameConverter::Open(const AEAudioFormat& output, bool normalize)
++{
++  Close();
++  if (!HasSamples(output) || AE_IS_PLANAR(output.m_dataFormat))
++    return false;
++
++  m_output = output;
++  m_normalize = normalize;
++  m_frameSize =
++      (CAEUtil::DataFormatToBits(output.m_dataFormat) >> 3) * output.m_channelLayout.Count();
++  m_open = true;
++  return true;
++}
++
++void CPcmFrameConverter::Close()
++{
++  m_open = false;
++  Reset();
++}
++
++void CPcmFrameConverter::Reset()
++{
++  m_resampler.reset();
++  m_input = {};
++  m_refused = false;
++}
++
++bool CPcmFrameConverter::Accepts(const AEAudioFormat& input)
++{
++  if (!m_open || !HasSamples(input))
++    return false;
++  return SameSamples(input, m_output) || OpenResampler(input);
++}
++
++bool CPcmFrameConverter::OpenResampler(const AEAudioFormat& input)
++{
++  if (SameSamples(input, m_input))
++    return m_resampler != nullptr;
++
++  m_input = input;
++  m_resampler = ActiveAE::CAEResampleFactory::Create();
++  if (!m_resampler->Init(Config(m_output), Config(input), false, m_normalize, M_SQRT1_2, nullptr,
++                         AE_QUALITY_UNKNOWN, false, 0.0f))
++  {
++    CLog::Log(
++        LOGERROR,
++        "CPcmFrameConverter: the resampler from {} ({} Hz, {}) to {} ({} Hz, {}) did not open",
++        CAEUtil::DataFormatToStr(input.m_dataFormat), input.m_sampleRate,
++        static_cast<std::string>(input.m_channelLayout),
++        CAEUtil::DataFormatToStr(m_output.m_dataFormat), m_output.m_sampleRate,
++        static_cast<std::string>(m_output.m_channelLayout));
++    m_resampler.reset();
++    return false;
++  }
++  return true;
++}
++
++bool CPcmFrameConverter::Convert(const DVDAudioFrame& frame, const uint8_t*& data, size_t& size)
++{
++  data = nullptr;
++  size = 0;
++  if (!m_open || frame.nb_frames == 0 || frame.nb_frames > MAX_SAMPLES)
++    return false;
++
++  // the planes that its format has
++  const unsigned int planes =
++      AE_IS_PLANAR(frame.format.m_dataFormat) ? frame.format.m_channelLayout.Count() : 1;
++  bool valid = !frame.passthrough && frame.planes == planes && planes <= DVD_AUDIO_MAX_PLANES;
++  for (unsigned int i = 0; valid && i < planes; ++i)
++    valid = frame.data[i] != nullptr;
++
++  if (!valid || !Accepts(frame.format))
++  {
++    if (!m_refused)
++      CLog::Log(LOGERROR, "CPcmFrameConverter: frames of {} ({} Hz, {}) are left out",
++                CAEUtil::DataFormatToStr(frame.format.m_dataFormat), frame.format.m_sampleRate,
++                static_cast<std::string>(frame.format.m_channelLayout));
++    m_refused = true;
++    return false;
++  }
++  m_refused = false;
++
++  if (SameSamples(frame.format, m_output))
++  {
++    data = frame.data[0];
++    size = static_cast<size_t>(frame.nb_frames) * m_frameSize;
++    return true;
++  }
++
++  // (with a change of rate, the resampler keeps some samples from one frame to the next)
++  const int samples = static_cast<int>(frame.nb_frames);
++  const int room =
++      m_resampler->GetBufferedSamples() +
++      m_resampler->CalcDstSampleCount(samples, m_output.m_sampleRate, frame.format.m_sampleRate) +
++      1;
++  const size_t words = (static_cast<size_t>(room) * m_frameSize + 7) / sizeof(uint64_t);
++  if (m_buffer.size() < words)
++    m_buffer.resize(words);
++
++  uint8_t* out = reinterpret_cast<uint8_t*>(m_buffer.data());
++  const int converted =
++      m_resampler->Resample(&out, room, const_cast<uint8_t**>(frame.data), samples, 1.0);
++  if (converted <= 0)
++    return false;
++
++  data = out;
++  size = static_cast<size_t>(converted) * m_frameSize;
++  return true;
++}
+diff --git a/xbmc/cores/paplayer/PcmFrameConverter.h b/xbmc/cores/paplayer/PcmFrameConverter.h
+new file mode 100644
+index 0000000..3432c97
+--- /dev/null
++++ b/xbmc/cores/paplayer/PcmFrameConverter.h
+@@ -0,0 +1,65 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/AudioEngine/Interfaces/AEResample.h"
++#include "cores/AudioEngine/Utils/AEAudioFormat.h"
++#include "cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++/*!
++ * \brief Hades: the decoded frames of a track as the interleaved samples of one format
++ *
++ * The format that a player of music is told of a track stays the same until its end. Every frame
++ * is checked and taken by its own format: one of the format of the track goes on as it is, and any
++ * other is converted to it.
++ */
++class CPcmFrameConverter
++{
++public:
++  /*!
++   * \param output the format of the track: interleaved
++   * \param normalize whether a mix of a frame with more channels is kept within full scale
++   * \return false if it is not a format of interleaved samples
++   */
++  bool Open(const AEAudioFormat& output, bool normalize);
++
++  //! \brief Nothing is converted until it is opened again
++  void Close();
++
++  //! \brief What follows does not come after what was converted before (a seek)
++  void Reset();
++
++  //! \return whether frames of this format can be converted
++  bool Accepts(const AEAudioFormat& input);
++
++  /*!
++   * \param data the samples: of the frame, or of this object until the next call
++   * \param size their size in bytes
++   * \return false if the frame has none, or not in a format that can be converted
++   */
++  bool Convert(const DVDAudioFrame& frame, const uint8_t*& data, size_t& size);
++
++private:
++  bool OpenResampler(const AEAudioFormat& input);
++
++  bool m_open{false};
++  bool m_normalize{true};
++  AEAudioFormat m_output;
++  unsigned int m_frameSize{0};
++
++  std::unique_ptr<ActiveAE::IAEResample> m_resampler;
++  AEAudioFormat m_input; //!< of the resampler, or of the one that did not open
++  bool m_refused{false};
++  std::vector<uint64_t> m_buffer;
++};
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.cpp b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+index fe5ac8c..9e14f62 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.cpp
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+@@ -9,7 +9,6 @@
+ #include "VideoPlayerCodec.h"
+ 
+ #include "ServiceBroker.h"
+-#include "cores/AudioEngine/AEResampleFactory.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+ #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
+@@ -19,6 +18,8 @@
+ #include "cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h"
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
+ #include "music/tags/TagLoaderTagLib.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ 
+@@ -221,11 +222,9 @@ bool VideoPlayerCodec::InitFormatFromStream(CDemuxStreamAudio* stream, bool allo
+   m_channels = 0;
+   m_bitsPerSample = 0;
+   m_bitsPerCodedSample = 0;
+-  m_planes = 0;
+ 
+-  // The probe loop calls ReadPCM()
+-  m_pResampler.reset();
+-  m_needConvert = false;
++  // The probe loop calls ReadPCM() (Hades: which only decodes while the converter is closed)
++  m_converter.Close();
+ 
+   // The probe has to consume whatever it reads, so a skip left over from an earlier seek must not
+   // eat those packets. The caller seeks after us, which sets it again.
+@@ -312,62 +311,28 @@ bool VideoPlayerCodec::InitFormatFromStream(CDemuxStreamAudio* stream, bool allo
+ 
+   m_CodecName = m_pDemuxer->GetStreamCodecName(demuxerId, m_nAudioStream);
+ 
+-  m_planes = AE_IS_PLANAR(m_srcFormat.m_dataFormat) ? m_channels : 1;
+-
+   if (NeedConvert(m_srcFormat.m_dataFormat))
+   {
+-    m_needConvert = true;
+-    // Some codecs (notably TrueHD over slow sources like NFS) do not populate
+-    // m_frameSize within the 10-packet sanity loop above even when channels
+-    // and sample rate are already known. For PCM-decoded data the frame size
+-    // is determined by bits-per-sample and channel count - both already known
+-    // at this point - so compute it as a fallback instead of failing silently.
+-    if (m_srcFormat.m_frameSize == 0)
+-    {
+-      // The fallback only handles interleaved formats: the downstream divisor
+-      // in ReadPCM (m_frameSize / m_channels) assumes interleaved layout, and
+-      // for planar the per-plane sample width is too small to safely divide by
+-      // m_channels (e.g. 8-bit planar stereo would integer-divide to 0).
+-      // Bail out for planar - preserves pre-existing behavior for that path.
+-      if (AE_IS_PLANAR(m_srcFormat.m_dataFormat))
+-        return false;
+-      const unsigned int bytesPerSample = CAEUtil::DataFormatToBits(m_srcFormat.m_dataFormat) >> 3;
+-      // Also bail if bits-per-sample is <8: a zero frame size would propagate
+-      // to ReadPCM and divide-by-zero on m_frameSize.
+-      if (bytesPerSample == 0)
+-        return false;
+-      m_srcFormat.m_frameSize = bytesPerSample * m_channels;
+-    }
++    m_format.m_dataFormat = AE_FMT_FLOAT;
++    m_bitsPerSample = CAEUtil::DataFormatToBits(m_format.m_dataFormat);
++  }
+ 
+-    m_pResampler = ActiveAE::CAEResampleFactory::Create();
+-
+-    SampleConfig dstConfig, srcConfig;
+-    dstConfig.channel_layout = CAEUtil::GetAVChannelLayout(m_srcFormat.m_channelLayout);
+-    dstConfig.channels = m_channels;
+-    dstConfig.sample_rate = m_srcFormat.m_sampleRate;
+-    dstConfig.fmt = CAEUtil::GetAVSampleFormat(AE_FMT_FLOAT);
+-    dstConfig.bits_per_sample = CAEUtil::DataFormatToUsedBits(AE_FMT_FLOAT);
+-    dstConfig.dither_bits = CAEUtil::DataFormatToDitherBits(AE_FMT_FLOAT);
+-
+-    srcConfig.channel_layout = CAEUtil::GetAVChannelLayout(m_srcFormat.m_channelLayout);
+-    srcConfig.channels = m_channels;
+-    srcConfig.sample_rate = m_srcFormat.m_sampleRate;
+-    srcConfig.fmt = CAEUtil::GetAVSampleFormat(m_srcFormat.m_dataFormat);
+-    srcConfig.bits_per_sample = CAEUtil::DataFormatToUsedBits(m_srcFormat.m_dataFormat);
+-    srcConfig.dither_bits = CAEUtil::DataFormatToDitherBits(m_srcFormat.m_dataFormat);
+-
+-    // Hades: one that does not open fails the stream, as a format that cannot be read does:
+-    // ReadPCM() would hand on what its buffer held before
+-    if (!m_pResampler->Init(dstConfig, srcConfig, false, false, M_SQRT1_2, NULL,
+-                            AE_QUALITY_UNKNOWN, false, 0.0f))
++  // Hades: every frame is converted by its own format (PcmFrameConverter.h). A stream whose frames
++  // cannot be converted, or that gave none with a format of samples, fails here, as a format that
++  // cannot be read does.
++  if (m_srcFormat.m_dataFormat != AE_FMT_RAW)
++  {
++    const bool normalize = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++        CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME);
++    if (!m_converter.Open(m_format, normalize) || !m_converter.Accepts(m_srcFormat))
+     {
+-      CLog::Log(LOGERROR, "{}: the resampler to float did not open", __FUNCTION__);
+-      m_pResampler.reset();
++      CLog::Log(LOGERROR, "{}: audio stream uniqueId={} has no samples that can be read",
++                __FUNCTION__, uniqueId);
++      m_converter.Close();
++      m_format = {};
++      m_bitsPerSample = 0;
+       return false;
+     }
+-
+-    m_format.m_dataFormat = AE_FMT_FLOAT;
+-    m_bitsPerSample = CAEUtil::DataFormatToBits(m_format.m_dataFormat);
+   }
+ 
+   // Drop partial frame so ReadPCM() starts on a frame boundary
+@@ -392,7 +357,7 @@ void VideoPlayerCodec::DeInit()
+ 
+   m_pAudioCodec.reset();
+ 
+-  m_pResampler.reset();
++  m_converter.Close();
+ 
+   // cleanup format information
+   m_TotalTime = 0;
+@@ -415,6 +380,7 @@ bool VideoPlayerCodec::Seek(int64_t iSeekTime)
+ 
+   bool ret = m_pDemuxer->SeekTime((int)iSeekTime, seekback);
+   m_pAudioCodec->Reset();
++  m_converter.Reset();
+ 
+   m_nDecodedLen = 0;
+ 
+@@ -454,97 +420,59 @@ bool VideoPlayerCodec::PacketIsBeforeSeek(const DemuxPacket& packet)
+ 
+ int VideoPlayerCodec::ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize)
+ {
+-  if (m_nDecodedLen > 0)
++  if (m_nDecodedLen == 0)
+   {
+-    size_t nLen = (size < m_nDecodedLen) ? size : m_nDecodedLen;
+-    *actualsize = nLen;
+-    if (m_needConvert)
++    m_pAudioCodec->GetData(m_audioFrame);
++
++    if (!m_audioFrame.nb_frames)
+     {
+-      int samples = *actualsize / (m_bitsPerSample>>3);
+-      int frames = samples / m_channels;
+-      m_pResampler->Resample(&pBuffer, frames, m_audioFrame.data, frames, 1.0);
+-      for (int i=0; i<m_planes; i++)
++      DemuxPacket* pPacket = nullptr;
++      do
+       {
+-        m_audioFrame.data[i] += frames*m_srcFormat.m_frameSize/m_planes;
+-      }
+-    }
+-    else
+-    {
+-      memcpy(pBuffer, m_audioFrame.data[0], *actualsize);
+-      m_audioFrame.data[0] += (*actualsize);
+-    }
+-    m_nDecodedLen -= nLen;
+-    return READ_SUCCESS;
+-  }
++        if (pPacket)
++          CDVDDemuxUtils::FreeDemuxPacket(pPacket);
++        pPacket = m_pDemuxer->Read();
++      } while (pPacket && pPacket->iStreamId != m_nAudioStream);
+ 
+-  m_nDecodedLen = 0;
+-  m_pAudioCodec->GetData(m_audioFrame);
+-  int bytes = m_audioFrame.nb_frames * m_audioFrame.framesize;
++      if (!pPacket)
++      {
++        return READ_EOF;
++      }
+ 
+-  if (!bytes)
+-  {
+-    DemuxPacket* pPacket = nullptr;
+-    do
+-    {
+-      if (pPacket)
+-        CDVDDemuxUtils::FreeDemuxPacket(pPacket);
+-      pPacket = m_pDemuxer->Read();
+-    } while (pPacket && pPacket->iStreamId != m_nAudioStream);
++      m_skipDecodedOutput = PacketIsBeforeSeek(*pPacket);
+ 
+-    if (!pPacket)
+-    {
+-      return READ_EOF;
+-    }
++      pPacket->pts = DVD_NOPTS_VALUE;
++      pPacket->dts = DVD_NOPTS_VALUE;
+ 
+-    m_skipDecodedOutput = PacketIsBeforeSeek(*pPacket);
++      int ret = m_pAudioCodec->AddData(*pPacket);
++      CDVDDemuxUtils::FreeDemuxPacket(pPacket);
++      if (ret < 0)
++      {
++        return READ_ERROR;
++      }
+ 
+-    pPacket->pts = DVD_NOPTS_VALUE;
+-    pPacket->dts = DVD_NOPTS_VALUE;
++      m_pAudioCodec->GetData(m_audioFrame);
++    }
+ 
+-    int ret = m_pAudioCodec->AddData(*pPacket);
+-    CDVDDemuxUtils::FreeDemuxPacket(pPacket);
+-    if (ret < 0)
++    if (m_audioFrame.nb_frames && m_skipDecodedOutput)
+     {
+-      return READ_ERROR;
++      // Audio from before the seek is decoded rather than skipped, so that a codec carrying state
++      // from one frame to the next has it, and dropped here instead. A codec that needs more than
++      // one packet to produce anything relies on returning without data, so do the same.
++      m_audioFrame = {};
++      *actualsize = 0;
++      return READ_SUCCESS;
+     }
+ 
+-    m_pAudioCodec->GetData(m_audioFrame);
+-    bytes = m_audioFrame.nb_frames * m_audioFrame.framesize;
++    // Hades: the whole frame, by its own format, as samples of m_format
++    m_converter.Convert(m_audioFrame, m_decoded, m_nDecodedLen);
+   }
+ 
+-  if (bytes && m_skipDecodedOutput)
+-  {
+-    // Audio from before the seek is decoded rather than skipped, so that a codec carrying state
+-    // from one frame to the next has it, and dropped here instead. A codec that needs more than
+-    // one packet to produce anything relies on returning without data, so do the same.
+-    m_audioFrame = {};
+-    *actualsize = 0;
+-    return READ_SUCCESS;
+-  }
+-
+-  m_nDecodedLen = bytes;
+-  // scale decoded bytes to destination format
+-  if (m_needConvert)
+-    m_nDecodedLen *= (m_bitsPerSample>>3) / (m_srcFormat.m_frameSize / m_channels);
+-
+-  *actualsize = (m_nDecodedLen <= size) ? m_nDecodedLen : size;
++  *actualsize = std::min(size, m_nDecodedLen);
+   if (*actualsize > 0)
+   {
+-    if (m_needConvert)
+-    {
+-      int samples = *actualsize / (m_bitsPerSample>>3);
+-      int frames = samples / m_channels;
+-      m_pResampler->Resample(&pBuffer, frames, m_audioFrame.data, frames, 1.0);
+-      for (int i=0; i<m_planes; i++)
+-      {
+-        m_audioFrame.data[i] += frames*m_srcFormat.m_frameSize/m_planes;
+-      }
+-    }
+-    else
+-    {
+-      memcpy(pBuffer, m_audioFrame.data[0], *actualsize);
+-      m_audioFrame.data[0] += *actualsize;
+-    }
++    memcpy(pBuffer, m_decoded, *actualsize);
++    m_decoded += *actualsize;
+     m_nDecodedLen -= *actualsize;
+   }
+ 
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.h b/xbmc/cores/paplayer/VideoPlayerCodec.h
+index a6db1ec..5a567f0 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.h
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "ICodec.h"
++#include "PcmFrameConverter.h"
+ #include "cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDDemux.h"
+ #include "cores/VideoPlayer/DVDInputStreams/DVDInputStream.h"
+@@ -96,10 +97,10 @@ private:
+   bool m_bInited{false};
+   bool m_bCanSeek{false};
+ 
+-  std::unique_ptr<ActiveAE::IAEResample> m_pResampler;
++  //! \brief Hades: the frames of the stream as samples of m_format, each by its own format
++  CPcmFrameConverter m_converter;
+   DVDAudioFrame m_audioFrame{};
+-  int m_planes{0};
+-  bool m_needConvert{false};
++  const uint8_t* m_decoded{nullptr}; //!< what is left to read of the frame: m_nDecodedLen bytes
+   AEAudioFormat m_srcFormat{};
+   int m_channels{0};
+ 
+diff --git a/xbmc/cores/paplayer/test/CMakeLists.txt b/xbmc/cores/paplayer/test/CMakeLists.txt
+new file mode 100644
+index 0000000..c71a1dc
+--- /dev/null
++++ b/xbmc/cores/paplayer/test/CMakeLists.txt
+@@ -0,0 +1,3 @@
++set(SOURCES TestPcmFrameConverter.cpp)
++
++core_add_test_library(paplayer_test)
+diff --git a/xbmc/cores/paplayer/test/TestPcmFrameConverter.cpp b/xbmc/cores/paplayer/test/TestPcmFrameConverter.cpp
+new file mode 100644
+index 0000000..713b520
+--- /dev/null
++++ b/xbmc/cores/paplayer/test/TestPcmFrameConverter.cpp
+@@ -0,0 +1,213 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEUtil.h"
++#include "cores/paplayer/PcmFrameConverter.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <memory>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++namespace
++{
++AEAudioFormat Format(AEDataFormat dataFormat, AEStdChLayout layout, unsigned int rate = 48000)
++{
++  AEAudioFormat format;
++  format.m_dataFormat = dataFormat;
++  format.m_channelLayout = CAEChannelInfo(layout);
++  format.m_sampleRate = rate;
++  return format;
++}
++
++//! A frame with no plane, and no sample, besides those of its format. Its planes are ramps.
++struct SFrame
++{
++  SFrame(const AEAudioFormat& format, unsigned int samples)
++  {
++    const bool planar = AE_IS_PLANAR(format.m_dataFormat);
++    const unsigned int channels = format.m_channelLayout.Count();
++    const unsigned int bytes = CAEUtil::DataFormatToBits(format.m_dataFormat) >> 3;
++    frame.format = format;
++    frame.nb_frames = samples;
++    frame.framesize = bytes * channels;
++    frame.planes = planar ? channels : 1;
++    const size_t values = static_cast<size_t>(samples) * (planar ? 1 : channels);
++    for (unsigned int plane = 0; plane < frame.planes; ++plane)
++    {
++      planes.emplace_back(new uint8_t[values * bytes]);
++      for (size_t i = 0; i < values; ++i)
++      {
++        const double value = 0.4 * std::sin(0.01 * static_cast<double>(i));
++        const auto put = [&](auto v) { std::memcpy(planes.back().get() + i * bytes, &v, bytes); };
++        if (bytes == 1)
++          put(static_cast<uint8_t>(128 + value * 100));
++        else if (bytes == 2)
++          put(static_cast<int16_t>(value * 32767));
++        else if (bytes == 8)
++          put(value);
++        else if (format.m_dataFormat == AE_FMT_FLOAT || format.m_dataFormat == AE_FMT_FLOATP)
++          put(static_cast<float>(value));
++        else
++          put(static_cast<int32_t>(value * 2147483647.0));
++      }
++      frame.data[plane] = planes.back().get();
++    }
++  }
++
++  DVDAudioFrame frame{};
++  std::vector<std::unique_ptr<uint8_t[]>> planes;
++};
++
++std::vector<uint8_t> Convert(CPcmFrameConverter& converter, const SFrame& frame)
++{
++  const uint8_t* data = nullptr;
++  size_t size = 0;
++  if (!converter.Convert(frame.frame, data, size))
++  {
++    EXPECT_EQ(0u, size);
++    return {};
++  }
++  return {data, data + size};
++}
++
++const std::vector<AEDataFormat> FORMATS{AE_FMT_U8,     AE_FMT_U8P,    AE_FMT_S16NE, AE_FMT_S16NEP,
++                                        AE_FMT_S32NE,  AE_FMT_S32NEP, AE_FMT_FLOAT, AE_FMT_FLOATP,
++                                        AE_FMT_DOUBLE, AE_FMT_DOUBLEP};
++const std::vector<AEStdChLayout> LAYOUTS{AE_CH_LAYOUT_1_0, AE_CH_LAYOUT_2_0, AE_CH_LAYOUT_5_1,
++                                         AE_CH_LAYOUT_7_1};
++} // unnamed namespace
++
++TEST(TestPcmFrameConverter, SamplesOfItsFormatGoOnAsTheyAre)
++{
++  for (const AEDataFormat dataFormat :
++       {AE_FMT_U8, AE_FMT_S16NE, AE_FMT_S32NE, AE_FMT_FLOAT, AE_FMT_DOUBLE})
++  {
++    const AEAudioFormat format = Format(dataFormat, AE_CH_LAYOUT_5_1, 96000);
++    CPcmFrameConverter converter;
++    ASSERT_TRUE(converter.Open(format, true));
++    const SFrame frame(format, 1000);
++    const uint8_t* data = nullptr;
++    size_t size = 0;
++    ASSERT_TRUE(converter.Convert(frame.frame, data, size));
++    EXPECT_EQ(frame.frame.data[0], data);
++    EXPECT_EQ(1000u * frame.frame.framesize, size);
++  }
++}
++
++TEST(TestPcmFrameConverter, PlanarSamplesAreInterleavedExactly)
++{
++  for (const AEStdChLayout layout : LAYOUTS)
++  {
++    CPcmFrameConverter converter;
++    ASSERT_TRUE(converter.Open(Format(AE_FMT_FLOAT, layout), true));
++    const SFrame frame(Format(AE_FMT_FLOATP, layout), 777);
++    const std::vector<uint8_t> out = Convert(converter, frame);
++    ASSERT_EQ(777u * frame.frame.framesize, out.size());
++    const float* samples = reinterpret_cast<const float*>(out.data());
++    for (unsigned int i = 0; i < 777 * frame.frame.planes; ++i)
++      ASSERT_EQ(reinterpret_cast<const float*>(
++                    frame.frame.data[i % frame.frame.planes])[i / frame.frame.planes],
++                samples[i]);
++  }
++}
++
++//! Any frame after any other: what comes out is of the format of the track, for the time that the
++//! frame lasts
++TEST(TestPcmFrameConverter, AnyFrameAfterAnyOther)
++{
++  for (const AEAudioFormat& output :
++       {Format(AE_FMT_FLOAT, AE_CH_LAYOUT_2_0), Format(AE_FMT_S16NE, AE_CH_LAYOUT_5_1, 44100)})
++  {
++    CPcmFrameConverter converter;
++    ASSERT_TRUE(converter.Open(output, true));
++    const size_t frameSize =
++        (CAEUtil::DataFormatToBits(output.m_dataFormat) >> 3) * output.m_channelLayout.Count();
++    for (const AEDataFormat dataFormat : FORMATS)
++    {
++      for (const AEStdChLayout layout : LAYOUTS)
++      {
++        for (const unsigned int rate : {output.m_sampleRate, 96000u, 22050u})
++        {
++          const AEAudioFormat input = Format(dataFormat, layout, rate);
++          EXPECT_TRUE(converter.Accepts(input));
++          size_t size = 0;
++          constexpr unsigned int FRAMES = 20;
++          for (unsigned int i = 0; i < FRAMES; ++i)
++          {
++            const std::vector<uint8_t> out = Convert(converter, SFrame(input, 1024));
++            EXPECT_EQ(0u, out.size() % frameSize);
++            size += out.size();
++          }
++          // (the resampler keeps less than 64 samples)
++          const double expected = 1024.0 * FRAMES * output.m_sampleRate / rate;
++          EXPECT_NEAR(expected, static_cast<double>(size / frameSize),
++                      rate == output.m_sampleRate ? 0.1 : 64.0)
++              << dataFormat << " " << layout << " " << rate;
++        }
++      }
++    }
++  }
++}
++
++//! A mono frame in a stereo track is heard in both channels
++TEST(TestPcmFrameConverter, MonoInStereo)
++{
++  CPcmFrameConverter converter;
++  ASSERT_TRUE(converter.Open(Format(AE_FMT_FLOAT, AE_CH_LAYOUT_2_0), true));
++  EXPECT_FALSE(Convert(converter, SFrame(Format(AE_FMT_FLOATP, AE_CH_LAYOUT_2_0), 512)).empty());
++  const std::vector<uint8_t> out =
++      Convert(converter, SFrame(Format(AE_FMT_FLOATP, AE_CH_LAYOUT_1_0), 512));
++  ASSERT_EQ(512u * 8, out.size());
++  const float* samples = reinterpret_cast<const float*>(out.data());
++  float highest = 0.0f;
++  for (unsigned int i = 0; i < 512; ++i)
++  {
++    EXPECT_EQ(samples[i * 2], samples[i * 2 + 1]);
++    highest = std::max(highest, std::abs(samples[i * 2]));
++  }
++  EXPECT_GT(highest, 0.2f);
++}
++
++TEST(TestPcmFrameConverter, WhatCannotBeReadIsLeftOut)
++{
++  const AEAudioFormat stereo = Format(AE_FMT_FLOATP, AE_CH_LAYOUT_2_0);
++  CPcmFrameConverter converter;
++  EXPECT_TRUE(Convert(converter, SFrame(stereo, 512)).empty()); // (closed)
++
++  EXPECT_FALSE(converter.Open(stereo, true)); // (planar)
++  EXPECT_FALSE(converter.Open(AEAudioFormat{}, true));
++  EXPECT_FALSE(converter.Open(Format(AE_FMT_FLOAT, AE_CH_LAYOUT_2_0, 0), true));
++  ASSERT_TRUE(converter.Open(Format(AE_FMT_FLOAT, AE_CH_LAYOUT_2_0), true));
++
++  SFrame frame(stereo, 512);
++  frame.frame.data[1] = nullptr;
++  EXPECT_TRUE(Convert(converter, frame).empty());
++  SFrame fewer(stereo, 512);
++  fewer.frame.planes = 1;
++  EXPECT_TRUE(Convert(converter, fewer).empty());
++  SFrame none(stereo, 512);
++  none.frame.nb_frames = 0;
++  EXPECT_TRUE(Convert(converter, none).empty());
++  SFrame noRate(stereo, 512);
++  noRate.frame.format.m_sampleRate = 0;
++  EXPECT_TRUE(Convert(converter, noRate).empty());
++  SFrame raw(stereo, 512);
++  raw.frame.format.m_dataFormat = AE_FMT_RAW;
++  EXPECT_TRUE(Convert(converter, raw).empty());
++
++  // and what comes after it is heard
++  EXPECT_EQ(512u * 8, Convert(converter, SFrame(stereo, 512)).size());
++  converter.Reset();
++  EXPECT_EQ(512u * 8, Convert(converter, SFrame(stereo, 512)).size());
++  converter.Close();
++  EXPECT_TRUE(Convert(converter, SFrame(stereo, 512)).empty());
++}
+-- 
+2.53.0
+

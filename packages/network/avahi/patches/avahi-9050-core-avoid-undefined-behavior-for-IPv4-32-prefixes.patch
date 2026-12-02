@@ -1,0 +1,32 @@
+From aea34a53f6d9d679edc208e87e9601038831bdfc Mon Sep 17 00:00:00 2001
+From: Michal Sekletar <msekleta@redhat.com>
+Date: Tue, 1 Sep 2026 12:54:13 +0200
+Subject: [PATCH] core: avoid undefined behavior for IPv4 /32 prefixes
+
+C standard specifies that shifting by an amount greater than or equal to
+the width of the promoted left operand is undefined behavior.
+
+The IPv4 on-link check shifts a 32-bit value by the prefix length, so a
+/32 prefix triggers this rule.
+
+(upstream commit aea34a53f6d9d679edc208e87e9601038831bdfc, without its changes to avahi-core/Makefile.am, avahi-core/iface-test.c)
+---
+ avahi-core/iface.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/avahi-core/iface.c b/avahi-core/iface.c
+index 3fdaea5..aaa9df8 100644
+--- a/avahi-core/iface.c
++++ b/avahi-core/iface.c
+@@ -791,7 +791,10 @@ int avahi_interface_address_on_link(AvahiInterface *i, const AvahiAddress *a) {
+         if (a->proto == AVAHI_PROTO_INET) {
+             uint32_t m;
+ 
+-            m = ~(((uint32_t) -1) >> ia->prefix_len);
++            if (ia->prefix_len > 32)
++                continue;
++
++            m = ia->prefix_len == 0 ? 0 : UINT32_MAX << (32 - ia->prefix_len);
+ 
+             if ((ntohl(a->data.ipv4.address) & m) == (ntohl(ia->address.data.ipv4.address) & m))
+                 return 1;

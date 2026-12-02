@@ -1,0 +1,652 @@
+From cb2b15cc32204c517c294b029cef9605f4d9fafe Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:02:50 +0000
+Subject: [PATCH] [application] Do not stop the interface to ask a server what
+ an item to play is
+
+Before an item plays, CApplication::PlayFile() asks, on the thread of the
+interface, what the item is: CApplicationPlay::ResolvePath() makes the
+directory that resolves it with CDirectoryFactory::Create(), which asks the
+file system whether the path is a folder (CFile::Stat()) and, for a disc
+image, an archive or a file of an audio decoder add-on, opens it to see
+whether it holds files; and a stack whose times are not in the database
+opens each part to read its duration (CApplicationStackHelper::
+InitializeStack(), CDVDFileInfo::GetFileDuration()).
+
+For a file on a server each of those is a request to the server, which
+takes as long as the server takes to answer, up to the timeout of its
+client. SMB and NFS also have one lock for their whole client, which a
+read of another file holds while its server does not answer: a video
+stopped a moment before, whose read still waits and whose file is closed
+in the background (CFileCache::CloseInBackground()). Playing again the
+video just stopped while its SMB server did not answer left the interface
+stopped for 47 s in QEMU, the thread of the interface waiting in
+CSMB::Init() under CFile::Stat() under CDirectoryFactory::Create().
+
+For a path on a server (a network file system, or an archive or a disc
+image on one: CApplicationPlay::AsksAServer()), on the thread of the
+interface:
+- the directory is made on a thread of its own while the thread of the
+  interface waits with the busy dialog, drawing and taking input, as for
+  the MIME type of a stream (FillInMimeTypeKeepingGuiAlive());
+- the parts of a regular stack without times in the database are read on
+  a thread of their own the same way, before anything of the stack helper
+  changes, and InitializeStack() takes those durations.
+What is asked, and what is made of the answer, are the same: only the
+thread changes. Wake-on-access, which shows its progress dialog only on
+the thread of the interface, is asked there first, as before. Any other
+path, or any other thread, is handled where it was.
+
+The wait can be cancelled (Back): the item is not played, as when the
+choice of a disc's playlist is cancelled (RESULT_CANCELLED, handled as
+RESULT_NO_PLAYLIST_SELECTED). Unlike CGUIDialogBusy::Wait(), which waits
+for its thread after a cancel too, with the interface stopped, the new
+CGUIDialogBusy::WaitDetached() leaves the work to end on its thread,
+which owns all it uses and frees it there. CApplication::Stop() waits for
+such work (CGUIDialogBusy::FinishDetached(), at most the timeout of the
+SMB and NFS clients and 2 s, as CFileCache::FinishClosing()) before those
+clients go away.
+---
+ xbmc/application/Application.cpp            |   5 +-
+ xbmc/application/ApplicationPlay.cpp        | 116 +++++++++++++++++-
+ xbmc/application/ApplicationPlay.h          |  11 ++
+ xbmc/application/ApplicationStackHelper.cpp | 117 ++++++++++++++++++-
+ xbmc/application/ApplicationStackHelper.h   |   4 +-
+ xbmc/dialogs/GUIDialogBusy.cpp              | 123 ++++++++++++++++++++
+ xbmc/dialogs/GUIDialogBusy.h                |  24 ++++
+ 7 files changed, 391 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index 08d8b77..8c10e4f 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -2365,6 +2365,9 @@ bool CApplication::Stop(int exitCode)
+     SUBTITLE_SEEK::StopSearches();
+     // and the scans of the titles of a disc for soft telecine (3 s at most, at once with none)
+     CDiscSoftTelecineScan::StopAll();
++    // and the waits for a server before a playback that the user cancelled, whose work was left
++    // running (CGUIDialogBusy::WaitDetached())
++    CGUIDialogBusy::FinishDetached();
+     // and the files whose close was left to the background, their source not answering, before the
+     // SMB and NFS clients go away (CFileCache::CloseInBackground())
+     XFILE::CFileCache::FinishClosing();
+@@ -2566,7 +2569,7 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
+   if (const auto result{appPlay.GatherPlaybackDetails(item, player, bRestart)};
+       result == RESULT_ERROR)
+     return false;
+-  else if (result == RESULT_NO_PLAYLIST_SELECTED)
++  else if (result == RESULT_NO_PLAYLIST_SELECTED || result == RESULT_CANCELLED)
+   {
+     m_cancelPlayback = true;
+     return true; // Special case; not to be treated as error.
+diff --git a/xbmc/application/ApplicationPlay.cpp b/xbmc/application/ApplicationPlay.cpp
+index 90221ca..05421a8 100644
+--- a/xbmc/application/ApplicationPlay.cpp
++++ b/xbmc/application/ApplicationPlay.cpp
+@@ -22,6 +22,7 @@
+ #include "filesystem/HttpSourceMemory.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "music/MusicFileItemClassify.h"
++#include "network/WakeOnAccess.h"
+ #include "playlists/PlayList.h"
+ #include "playlists/PlayListFileItemClassify.h"
+ #include "settings/AdvancedSettings.h"
+@@ -39,6 +40,7 @@
+ #include "video/VideoFileItemClassify.h"
+ #include "video/VideoInfoTag.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <cstdint>
+ #include <memory>
+@@ -47,6 +49,94 @@
+ using namespace KODI;
+ using namespace XFILE;
+ 
++bool CApplicationPlay::AsksAServer(const std::string& path)
++{
++  const CURL url{path};
++  // an archive or a disc image (zip://, rar://, iso9660://, udf://...): the file that holds it
++  if (url.HasParentInHostname())
++    return AsksAServer(url.GetHostName());
++  return URIUtils::IsNetworkFilesystem(path);
++}
++
++namespace
++{
++/*!
++ * \brief CDirectoryFactory::Create() for an item to play, with the thread of the interface going on
++ * while a server is asked (Hades)
++ *
++ * To know which directory resolves the item, CDirectoryFactory::Create() asks the file system
++ * whether its path is a folder (CFile::Stat()) and, for some types of file (a disc image, an
++ * archive, a file of an audio decoder add-on), opens it to see whether it holds files. For a file
++ * on a server that is a request to the server, which takes as long as the server takes to answer,
++ * up to the timeout of its client; and SMB and NFS have one lock for their whole client, which a
++ * read of another file holds while its server does not answer (a video stopped a moment before,
++ * whose read still waits: CFileCache::CloseInBackground()). Asked on the thread of the interface,
++ * that was the interface frozen for all that time: 47 s in QEMU, playing again the video just
++ * stopped while its SMB server did not answer, with CFile::Stat() under
++ * CDirectoryFactory::Create() on the stack of that thread.
++ *
++ * For a path on a server (CApplicationPlay::AsksAServer()), on the thread of the interface, the
++ * directory is made on a thread of its own, and the thread of the interface waits for it as for
++ * the MIME type of a stream (FillInMimeTypeKeepingGuiAlive()): drawing and taking input, with the
++ * busy dialog after 100 ms. The wait can be cancelled (Back): the item is not played, as when the
++ * choice of a disc's playlist is cancelled, and the making of the directory is left to end on its
++ * thread, which frees what it made (CGUIDialogBusy::WaitDetached()). Wake-on-access, which shows
++ * its progress dialog only on this thread, is asked here first, as CDirectoryFactory::Create()
++ * would; that call then finds the host just woken and does not wake it again
++ * (CWakeOnAccess::FindOrTouchHostEntry()). What is asked and the directory made are the same:
++ * only the thread changes.
++ *
++ * Any other path, or on any other thread, is made where it was.
++ * \return false if the user cancelled the wait
++ */
++bool CreateDirectoryKeepingGuiAlive(const CFileItem& item, std::unique_ptr<IDirectory>& dir)
++{
++  const std::string path{item.GetDynPath()};
++  if (!CApplicationPlay::AsksAServer(path) || !CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    dir.reset(CDirectoryFactory::Create(item));
++    return true;
++  }
++
++  if (!CWakeOnAccess::GetInstance().WakeUpHost(CURL{path}))
++  {
++    // as CDirectoryFactory::Create() does when the host could not be woken
++    dir.reset();
++    return true;
++  }
++
++  struct Made
++  {
++    explicit Made(const CFileItem& toMake) : item(toMake) {}
++    const CFileItem item;
++    std::unique_ptr<IDirectory> dir;
++  };
++  const auto made = std::make_shared<Made>(item);
++  const auto start = std::chrono::steady_clock::now();
++  const bool ended = CGUIDialogBusy::WaitDetached(
++      [made](const std::atomic<bool>&) { made->dir.reset(CDirectoryFactory::Create(made->item)); },
++      100, true);
++  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now() - start)
++                      .count();
++  if (!ended)
++  {
++    CLog::Log(LOGINFO,
++              "CApplicationPlay: {} is not played: the wait for its server was cancelled after {} "
++              "ms",
++              CURL::GetRedacted(path), ms);
++    return false;
++  }
++  dir = std::move(made->dir);
++  if (ms >= 100)
++    CLog::Log(LOGINFO,
++              "CApplicationPlay: the server of {} said what it is in {} ms, the interface going on "
++              "meanwhile",
++              CURL::GetRedacted(path), ms);
++  return true;
++}
++} // namespace
++
+ bool CApplicationPlay::ResolvePath()
+ {
+   // Get bluray:// path for resolution if present
+@@ -60,11 +150,20 @@ bool CApplicationPlay::ResolvePath()
+   {
+     itemResolveAttempt++;
+ 
+-    if (const std::unique_ptr<IDirectory> dir{CDirectoryFactory::Create(m_item)};
+-        dir && !dir->Resolve(m_item))
+     {
+-      CLog::LogF(LOGERROR, "Error resolving item. Item '{}' is not playable.", m_item.GetDynPath());
+-      return false;
++      // (Hades: the interface goes on while a server is asked)
++      std::unique_ptr<IDirectory> dir;
++      if (!CreateDirectoryKeepingGuiAlive(m_item, dir))
++      {
++        m_cancelled = true;
++        return false;
++      }
++      if (dir && !dir->Resolve(m_item))
++      {
++        CLog::LogF(LOGERROR, "Error resolving item. Item '{}' is not playable.",
++                   m_item.GetDynPath());
++        return false;
++      }
+     }
+ 
+     std::string newDynPath{m_item.GetDynPath()};
+@@ -518,8 +617,12 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
+   bool isStack{item.IsStack()};
+   if (isStack)
+   {
+-    if (!m_stackHelper.InitializeStack(item))
++    // (Hades: the user may cancel the wait for the server of the parts)
++    bool cancelled{false};
++    if (!m_stackHelper.InitializeStack(item, &cancelled))
+     {
++      if (cancelled)
++        return GatherPlaybackDetailsResult::RESULT_CANCELLED;
+       CLog::LogF(LOGERROR, "Failed to initialise stack for {}. Aborting playback.",
+                  item.GetDynPath());
+       return GatherPlaybackDetailsResult::RESULT_ERROR;
+@@ -539,7 +642,8 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
+     return GatherPlaybackDetailsResult::RESULT_ERROR; // non-game playlists not supported
+ 
+   if (!ResolvePath())
+-    return GatherPlaybackDetailsResult::RESULT_ERROR;
++    return m_cancelled ? GatherPlaybackDetailsResult::RESULT_CANCELLED
++                       : GatherPlaybackDetailsResult::RESULT_ERROR;
+ 
+   // Hades: a disc image behind an address that does not say so (a streaming add-on's resolver)
+   DetectDiscImage(m_item);
+diff --git a/xbmc/application/ApplicationPlay.h b/xbmc/application/ApplicationPlay.h
+index 65e4343..adbb512 100644
+--- a/xbmc/application/ApplicationPlay.h
++++ b/xbmc/application/ApplicationPlay.h
+@@ -31,6 +31,7 @@ public:
+     RESULT_SUCCESS, // all details gathered
+     RESULT_ERROR, // not all details gathered
+     RESULT_NO_PLAYLIST_SELECTED, // playlist required, but none selected
++    RESULT_CANCELLED, // (Hades) the user cancelled the wait for the server of the item
+   };
+ 
+   /*!
+@@ -65,6 +66,14 @@ public:
+    */
+   const CPlayerOptions& GetPlayerOptions() const { return m_options; }
+ 
++  /*!
++   * \brief Hades: whether finding out what a path is asks a server: a file of a network file
++   * system (SMB, NFS, UPnP, FTP, HTTP, SFTP), or a file in an archive or a disc image on one.
++   * \param path the path
++   * \return true if it does
++   */
++  static bool AsksAServer(const std::string& path);
++
+ private:
+   /*!
+    * \brief Resolves m_item's vfs dynpath to an actual file path.
+@@ -91,6 +100,8 @@ private:
+   void DetermineFullScreen();
+ 
+   CApplicationStackHelper& m_stackHelper;
++  //! Hades: the user cancelled a wait for the server of the item (ResolvePath())
++  bool m_cancelled{false};
+   CFileItem m_item;
+   std::string m_player;
+   CPlayerOptions m_options;
+diff --git a/xbmc/application/ApplicationStackHelper.cpp b/xbmc/application/ApplicationStackHelper.cpp
+index d0636fe..f751ad9 100644
+--- a/xbmc/application/ApplicationStackHelper.cpp
++++ b/xbmc/application/ApplicationStackHelper.cpp
+@@ -8,14 +8,17 @@
+ 
+ #include "ApplicationStackHelper.h"
+ 
++#include "ApplicationPlay.h"
+ #include "FileItem.h"
+ #include "FileItemList.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "cores/IPlayer.h"
+ #include "cores/VideoPlayer/DVDFileInfo.h"
++#include "dialogs/GUIDialogBusy.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/StackDirectory.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/MediaSettings.h"
+ #include "settings/SettingsComponent.h"
+@@ -26,8 +29,11 @@
+ #include "video/VideoUtils.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <map>
++#include <memory>
++#include <optional>
+ #include <ranges>
+ #include <string>
+ #include <utility>
+@@ -56,12 +62,119 @@ void CApplicationStackHelper::OnPlayBackStarted()
+   m_seekingParts = false;
+ }
+ 
+-bool CApplicationStackHelper::InitializeStack(const CFileItem& item)
++namespace
+ {
++/*!
++ * \brief Hades: the durations of the parts of a stack on a server, read with the thread of the
++ * interface going on
++ *
++ * A stack whose times are not in the database takes them from its parts: each part is opened and
++ * its header read (CDVDFileInfo::GetFileDuration()). For parts on a server that is a request to
++ * the server per part, which takes as long as the server takes to answer, up to the timeout of its
++ * client, and longer while another read holds that client (SMB and NFS have one lock for their
++ * whole client): read on the thread of the interface, the interface was frozen for all that time.
++ *
++ * On the thread of the interface, for a regular stack on a server
++ * (CApplicationPlay::AsksAServer()) whose times are not in the database, the parts are read here,
++ * on a thread of their own, while the thread of the interface waits with the busy dialog, drawing
++ * and taking input (CGUIDialogBusy::WaitDetached()). That is before anything of the helper
++ * changes: what the loops of the busy dialog run (another playback, for one) finds the helper as it
++ * was. The wait can be cancelled (Back): the reading stops at its next read, or when its server
++ * answers. The durations are the same, read from the same paths by the same function:
++ * InitializeStack() takes them instead of reading the parts again.
++ *
++ * \return the duration read of each part (0 where none could be read); empty where nothing is read
++ * here (any other stack, or on any other thread: InitializeStack() reads as it did); nothing if
++ * the user cancelled
++ */
++std::optional<std::map<std::string, std::chrono::milliseconds>> ReadPartTimesKeepingGuiAlive(
++    const CFileItem& item)
++{
++  const std::map<std::string, std::chrono::milliseconds> none;
++  const std::string stackPath{item.GetDynPath()};
++  if (!CApplicationPlay::AsksAServer(stackPath) ||
++      !CServiceBroker::GetAppMessenger()->IsProcessThread())
++    return none;
++
++  CStackDirectory dir;
++  CFileItemList parts;
++  if (!dir.GetDirectory(CURL{stackPath}, parts) || parts.IsEmpty())
++    return none;
++  std::vector<std::string> paths;
++  for (const auto& part : parts)
++  {
++    const std::string& path{part->GetDynPath()};
++    // a disc stack (CApplicationStackHelper::HasDiscParts()), or a part read as a folder
++    if (URIUtils::IsDiscImage(path) || URIUtils::IsDVDFile(path) || URIUtils::IsBDFile(path) ||
++        URIUtils::IsBlurayPath(path))
++      return none;
++    paths.emplace_back(path);
++  }
++  {
++    CVideoDatabase db;
++    if (std::vector<std::chrono::milliseconds> times;
++        db.Open() && db.GetStackTimes(stackPath, times))
++      return none;
++  }
++
++  struct Read
++  {
++    std::vector<std::string> paths;
++    std::map<std::string, std::chrono::milliseconds> times;
++  };
++  const auto read = std::make_shared<Read>();
++  read->paths = std::move(paths);
++  const auto start = std::chrono::steady_clock::now();
++  const bool ended = CGUIDialogBusy::WaitDetached(
++      [read](const std::atomic<bool>& stop)
++      {
++        for (const std::string& path : read->paths)
++        {
++          if (stop)
++            return;
++          int duration{0};
++          read->times[path] = CDVDFileInfo::GetFileDuration(path, duration, &stop)
++                                  ? std::chrono::milliseconds{duration}
++                                  : 0ms;
++        }
++      },
++      100, true);
++  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now() - start)
++                      .count();
++  if (!ended)
++  {
++    CLog::Log(LOGINFO,
++              "CApplicationStackHelper: {} is not played: the reading of its parts was cancelled "
++              "after {} ms",
++              CURL::GetRedacted(stackPath), ms);
++    return std::nullopt;
++  }
++  CLog::Log(LOGINFO,
++            "CApplicationStackHelper: the durations of the {} part(s) of {} read in {} ms, the "
++            "interface going on meanwhile",
++            read->paths.size(), CURL::GetRedacted(stackPath), ms);
++  return std::move(read->times);
++}
++} // namespace
++
++bool CApplicationStackHelper::InitializeStack(const CFileItem& item,
++                                              bool* cancelled /* = nullptr */)
++{
++  // Hades: the parts on a server are read first, before anything here changes
++  const auto readTimes{ReadPartTimesKeepingGuiAlive(item)};
++
+   std::unique_lock stackLock(m_critSection);
+ 
+   Clear();
+ 
++  if (!readTimes)
++  {
++    if (cancelled)
++      *cancelled = true;
++    return false;
++  }
++
+   // Get a FileItem for each part of the stack
+   // (note this just populates m_strPath of the FileItem)
+   // Assumes item.GetDynPath() is the stack:// path
+@@ -116,6 +229,8 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item)
+             parts[0]->HasVideoInfoTag())
+           partTime = std::chrono::seconds{parts[0]->GetVideoInfoTag()->GetDuration()};
+       }
++      else if (const auto known{readTimes->find(partPath)}; known != readTimes->end())
++        partTime = known->second; // (Hades: read above)
+       else if (int duration{0}; CDVDFileInfo::GetFileDuration(partPath, duration))
+         partTime = std::chrono::milliseconds{duration};
+ 
+diff --git a/xbmc/application/ApplicationStackHelper.h b/xbmc/application/ApplicationStackHelper.h
+index 21d7b55..a49d964 100644
+--- a/xbmc/application/ApplicationStackHelper.h
++++ b/xbmc/application/ApplicationStackHelper.h
+@@ -31,8 +31,10 @@ public:
+   /*!
+   \brief Initialize stack and times for each part.
+   \param item the FileItem object that is the stack
++  \param cancelled (Hades) set to true when false is returned because the user cancelled the wait
++  for the server of the parts; may be null
+   */
+-  bool InitializeStack(const CFileItem& item);
++  bool InitializeStack(const CFileItem& item, bool* cancelled = nullptr);
+ 
+   /*!
+   \brief Initialize stack times for each part, start & end, total time, and current part number if resume offset is specified.
+diff --git a/xbmc/dialogs/GUIDialogBusy.cpp b/xbmc/dialogs/GUIDialogBusy.cpp
+index f51d94b..ae4d510 100644
+--- a/xbmc/dialogs/GUIDialogBusy.cpp
++++ b/xbmc/dialogs/GUIDialogBusy.cpp
+@@ -11,10 +11,22 @@
+ #include "ServiceBroker.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "settings/AdvancedSettings.h"
++#include "settings/SettingsComponent.h"
++#include "threads/Event.h"
+ #include "threads/IRunnable.h"
+ #include "threads/Thread.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <memory>
++#include <mutex>
++#include <system_error>
++#include <thread>
++#include <utility>
++
+ using namespace std::chrono_literals;
+ 
+ class CBusyWaiter : public CThread
+@@ -107,6 +119,117 @@ bool CGUIDialogBusy::WaitOnEvent(CEvent &event, unsigned int displaytime /* = 10
+   return !cancelled;
+ }
+ 
++namespace
++{
++//! Hades: the work of one WaitDetached(), shared by its thread and the waiting thread, and freed by
++//! the last of them
++struct DetachedWork
++{
++  std::function<void(const std::atomic<bool>&)> work;
++  std::atomic<bool> stop{false};
++  CEvent done{true}; // manual reset
++};
++
++//! Hades: how many threads of WaitDetached() have not ended. Never freed, so that a thread that
++//! outlives FinishDetached() does not touch a freed object when it ends.
++struct DetachedThreads
++{
++  std::mutex lock;
++  std::condition_variable ended;
++  int running = 0;
++};
++
++DetachedThreads& Detached()
++{
++  static auto* threads = new DetachedThreads;
++  return *threads;
++}
++} // namespace
++
++bool CGUIDialogBusy::WaitDetached(std::function<void(const std::atomic<bool>& stop)> work,
++                                  unsigned int displaytime,
++                                  bool allowCancel)
++{
++  auto state = std::make_shared<DetachedWork>();
++  state->work = std::move(work);
++  DetachedThreads& threads = Detached();
++  {
++    std::lock_guard lock(threads.lock);
++    threads.running++;
++  }
++  try
++  {
++    std::thread(
++        [state]
++        {
++          state->work(state->stop);
++          // what the work holds is freed before it counts as ended: on this thread, for a work
++          // that the waiting thread left
++          state->work = nullptr;
++          state->done.Set();
++          DetachedThreads& ending = Detached();
++          {
++            std::lock_guard lock(ending.lock);
++            ending.running--;
++          }
++          ending.ended.notify_all();
++        })
++        .detach();
++  }
++  catch (const std::system_error& error)
++  {
++    {
++      std::lock_guard lock(threads.lock);
++      threads.running--;
++    }
++    CLog::Log(LOGWARNING, "CGUIDialogBusy::{} - no thread for the work ({}): it runs here",
++              __FUNCTION__, error.what());
++    state->work(state->stop);
++    return true;
++  }
++
++  if (!WaitOnEvent(state->done, displaytime, allowCancel))
++  {
++    state->stop = true;
++    return false;
++  }
++  // without the busy dialog (no interface), WaitOnEvent() returns after displaytime
++  state->done.Wait();
++  return true;
++}
++
++void CGUIDialogBusy::FinishDetached()
++{
++  DetachedThreads& threads = Detached();
++  std::unique_lock lock(threads.lock);
++  if (threads.running == 0)
++    return;
++
++  // a call to a server that does not answer returns at the timeout of its client (SMB, NFS)
++  int64_t timeout = 30;
++  if (const auto component = CServiceBroker::GetSettingsComponent(); component)
++  {
++    const auto advanced = component->GetAdvancedSettings();
++    if (advanced)
++      timeout = std::max<int64_t>(advanced->m_sambaclienttimeout,
++                                  static_cast<int64_t>(advanced->m_nfsTimeout));
++  }
++  const std::chrono::seconds limit(timeout + 2);
++  CLog::Log(LOGINFO,
++            "CGUIDialogBusy::{} - {} work(s) of a cancelled wait still running: waited for (at "
++            "most {} s)",
++            __FUNCTION__, threads.running, limit.count());
++  const auto start = std::chrono::steady_clock::now();
++  if (threads.ended.wait_for(lock, limit, [&threads] { return threads.running == 0; }))
++    CLog::Log(LOGINFO, "CGUIDialogBusy::{} - ended in {} ms", __FUNCTION__,
++              std::chrono::duration_cast<std::chrono::milliseconds>(
++                  std::chrono::steady_clock::now() - start)
++                  .count());
++  else
++    CLog::Log(LOGWARNING, "CGUIDialogBusy::{} - {} work(s) did not end within {} s: left",
++              __FUNCTION__, threads.running, limit.count());
++}
++
+ CGUIDialogBusy::CGUIDialogBusy(void)
+   : CGUIDialog(WINDOW_DIALOG_BUSY, "DialogBusy.xml", DialogModalityType::MODAL)
+ {
+diff --git a/xbmc/dialogs/GUIDialogBusy.h b/xbmc/dialogs/GUIDialogBusy.h
+index b40f921..a2c4071 100644
+--- a/xbmc/dialogs/GUIDialogBusy.h
++++ b/xbmc/dialogs/GUIDialogBusy.h
+@@ -10,7 +10,9 @@
+ 
+ #include "guilib/GUIDialog.h"
+ 
++#include <atomic>
+ #include <cstdint>
++#include <functional>
+ 
+ class IRunnable;
+ class CEvent;
+@@ -39,6 +41,28 @@ public:
+    */
+   static bool WaitOnEvent(CEvent &event, unsigned int displaytime = 100, bool allowCancel = true);
+ 
++  /*! \brief Hades: run work on a thread of its own while the calling thread waits as
++   WaitOnEvent() does (the interface drawn and taking input, the busy dialog after displaytime ms).
++   Unlike Wait(), whose thread is waited for after a cancel too (with the interface stopped until
++   the work returns), a cancelled wait does not wait for the work: it is left to end on its
++   thread, stop is set for work that can end early, and what it makes is not used. So the work
++   owns all it uses (captured by value or by a shared_ptr), never the caller's stack. Without a
++   thread for it, the work runs on the calling thread.
++   \param work what is run; stop becomes true when the wait is cancelled
++   \param displaytime the time in ms to wait prior to showing the busy dialog
++   \param allowCancel whether the user can cancel the wait
++   \return true if the work ended, false if the user cancelled the wait
++   */
++  static bool WaitDetached(std::function<void(const std::atomic<bool>& stop)> work,
++                           unsigned int displaytime,
++                           bool allowCancel);
++
++  /*! \brief Hades: Kodi is closing: wait for the work that WaitDetached() left running (a cancelled
++   wait), at most the timeout of the SMB and NFS clients and 2 s, before those clients go away
++   (CApplication::Stop()).
++   */
++  static void FinishDetached();
++
+ private:
+   CGUIDialogBusy();
+   ~CGUIDialogBusy() override;
+-- 
+2.53.0
+

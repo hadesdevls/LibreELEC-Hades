@@ -1,0 +1,417 @@
+From 92f3ab924a911f3423b8b6071d9c2e9c8f722d81 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:16:36 +0000
+Subject: [PATCH] [paplayer] Closing the player ends a read that waits for its
+ source
+
+A read of PAPlayer's decoder can wait for its source with no way out: the pipe
+that AirTunes writes waits up to 5 minutes for the sender (Pipe::Read()) and
+never looks at the player. PAPlayer::CloseFile() waits for the open still under
+way (QueueNextFileEx(), on a job) and holds the application thread meanwhile: an
+AirTunes session that has sent the format header but no audio yet, stopped by
+Stop, by another file or by logging off, freezes Kodi for minutes. A stream that
+plays and whose sender stops sending holds m_streamsLock in the same read, which
+SoftStop() and CloseAllStreams() take.
+
+PAPlayer now has a flag that CloseFile() sets first and clears once nothing
+reads. It reaches the file of the decoder (ICodec::SetReadAbort(),
+VideoPlayerCodec, CDVDInputStreamFile::SetReadAbort(), IOControl::READ_ABORT):
+the pipe ends such a wait with -1 (CPipeFile, Pipe::Read()), as the file cache
+already does for VideoPlayer. An open or a stream that fails because of it does
+not advance the playlist. A reader that gives no flag reads as before.
+---
+ .../DVDInputStreams/DVDInputStreamFile.cpp    |  3 ++
+ .../DVDInputStreams/DVDInputStreamFile.h      |  9 +++++
+ xbmc/cores/paplayer/AudioDecoder.cpp          |  8 +++-
+ xbmc/cores/paplayer/AudioDecoder.h            | 10 ++++-
+ xbmc/cores/paplayer/ICodec.h                  |  8 ++++
+ xbmc/cores/paplayer/PAPlayer.cpp              | 37 +++++++++++++++----
+ xbmc/cores/paplayer/PAPlayer.h                |  4 ++
+ xbmc/cores/paplayer/VideoPlayerCodec.cpp      |  8 ++++
+ xbmc/cores/paplayer/VideoPlayerCodec.h        |  4 ++
+ xbmc/filesystem/PipeFile.cpp                  | 12 +++++-
+ xbmc/filesystem/PipeFile.h                    |  2 +
+ xbmc/filesystem/PipesManager.cpp              | 14 ++++++-
+ xbmc/filesystem/PipesManager.h                |  9 ++++-
+ 13 files changed, 114 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
+index a923362..654792b 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.cpp
+@@ -90,9 +90,12 @@ bool CDVDInputStreamFile::Open()
+   // Hades: for a player, a read or a seek that waits for data of the cache (a network source that
+   // sends nothing) ends when the player closes (Abort()), instead of after up to 10 s, or for as
+   // long as the source takes to seek. A file without a cache, or a cache-less source, ignores it.
++  // A player that does not retry its reads (PAPlayer) gives its own flag (SetReadAbort()).
+   if (m_retryReads)
+     m_pFile->IoControl(IOControl::READ_ABORT,
+                        const_cast<std::atomic<bool>*>(m_retryAbort ? m_retryAbort : &m_aborted));
++  else if (m_readAbort)
++    m_pFile->IoControl(IOControl::READ_ABORT, const_cast<std::atomic<bool>*>(m_readAbort));
+ 
+   if (m_pFile->GetImplementation() && (content.empty() || content == "application/octet-stream"))
+     m_content = m_pFile->GetImplementation()->GetProperty(XFILE::FileProperty::CONTENT_TYPE);
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
+index f61f4f5..fac894a 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h
+@@ -48,6 +48,13 @@ public:
+     m_retryAbort = abort;
+   }
+ 
++  /*!
++   * \brief Hades: called before Open() by a player that is not given RetryFailedReads() (PAPlayer,
++   *        through its codec): a read that waits for its source (a cache, a pipe) ends when abort
++   *        is true (IOControl::READ_ABORT), so that the player can close at once.
++   */
++  void SetReadAbort(const std::atomic<bool>* abort) { m_readAbort = abort; }
++
+ protected:
+   XFILE::CFile* m_pFile = nullptr;
+   bool m_eof = false;
+@@ -55,4 +62,6 @@ protected:
+   //! Hades: RetryFailedReads()
+   bool m_retryReads = false;
+   const std::atomic<bool>* m_retryAbort = nullptr;
++  //! Hades: SetReadAbort()
++  const std::atomic<bool>* m_readAbort = nullptr;
+ };
+diff --git a/xbmc/cores/paplayer/AudioDecoder.cpp b/xbmc/cores/paplayer/AudioDecoder.cpp
+index 48ffd77..372205d 100644
+--- a/xbmc/cores/paplayer/AudioDecoder.cpp
++++ b/xbmc/cores/paplayer/AudioDecoder.cpp
+@@ -63,7 +63,10 @@ void CAudioDecoder::Destroy()
+   m_canPlay = false;
+ }
+ 
+-bool CAudioDecoder::Create(const CFileItem& file, int64_t seekOffset, int streamIndex)
++bool CAudioDecoder::Create(const CFileItem& file,
++                           int64_t seekOffset,
++                           int streamIndex,
++                           const std::atomic<bool>* readAbort)
+ {
+   Destroy();
+ 
+@@ -85,6 +88,9 @@ bool CAudioDecoder::Create(const CFileItem& file, int64_t seekOffset, int stream
+   // create our codec
+   m_codec=CodecFactory::CreateCodecDemux(file, filecache * 1024);
+ 
++  if (m_codec)
++    m_codec->SetReadAbort(readAbort);
++
+   if (!m_codec || !m_codec->Init(file, filecache * 1024))
+   {
+     CLog::Log(LOGERROR, "CAudioDecoder: Unable to Init Codec while loading file {}",
+diff --git a/xbmc/cores/paplayer/AudioDecoder.h b/xbmc/cores/paplayer/AudioDecoder.h
+index 2d25744..8adc422 100644
+--- a/xbmc/cores/paplayer/AudioDecoder.h
++++ b/xbmc/cores/paplayer/AudioDecoder.h
+@@ -11,6 +11,7 @@
+ #include "threads/CriticalSection.h"
+ #include "utils/RingBuffer.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ 
+ struct AudioStreamInfo;
+@@ -46,7 +47,14 @@ public:
+   CAudioDecoder();
+   ~CAudioDecoder();
+ 
+-  bool Create(const CFileItem& file, int64_t seekOffset, int streamIndex);
++  /*!
++   * \param readAbort Hades: the player's flag; a read of the codec that waits for its source ends
++   *                  when it is true (ICodec::SetReadAbort()). It must outlive the decoder.
++   */
++  bool Create(const CFileItem& file,
++              int64_t seekOffset,
++              int streamIndex,
++              const std::atomic<bool>* readAbort = nullptr);
+   void Destroy();
+ 
+   int ReadSamples(int numsamples);
+diff --git a/xbmc/cores/paplayer/ICodec.h b/xbmc/cores/paplayer/ICodec.h
+index fa3eb92..fa699cf 100644
+--- a/xbmc/cores/paplayer/ICodec.h
++++ b/xbmc/cores/paplayer/ICodec.h
+@@ -13,6 +13,7 @@
+ #include "filesystem/File.h"
+ #include "music/tags/MusicInfoTag.h"
+ 
++#include <atomic>
+ #include <string>
+ 
+ #define READ_EOF      -1
+@@ -44,6 +45,13 @@ public:
+   // 3.  Fill in the m_TotalTime, m_SampleRate, m_BitsPerSample and m_Channels parameters.
+   virtual bool Init(const CFileItem &file, unsigned int filecache)=0;
+ 
++  /*!
++   * \brief Hades: called before Init() by a player. A read of the codec that waits for its source
++   *        ends when abort is true (IOControl::READ_ABORT): the player sets it when it closes. A
++   *        codec that does not read through such a file ignores it.
++   */
++  virtual void SetReadAbort([[maybe_unused]] const std::atomic<bool>* abort) {}
++
+   virtual bool CanSeek() {return true;}
+ 
+   // Seek()
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index fef0a9f..38e4a16 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -348,13 +348,18 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+     starttime = 0; // No resume point
+   }
+ 
+-  if (!si->m_decoder.Create(file, si->m_startOffset, m_preferredAudioStream))
++  if (!si->m_decoder.Create(file, si->m_startOffset, m_preferredAudioStream, &m_abortReads))
+   {
+     CLog::Log(LOGWARNING, "PAPlayer::QueueNextFileEx - Failed to create the decoder");
+ 
+-    // advance playlist
+-    AdvancePlaylistOnError(*si->m_fileItem);
+-    m_callback.OnQueueNextItem();
++    // advance playlist (Hades: not when the player closes, which ended the decoder's reads)
++    if (!m_abortReads)
++    {
++      AdvancePlaylistOnError(*si->m_fileItem);
++      m_callback.OnQueueNextItem();
++    }
++    else
++      CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Opening given up: the player closes");
+ 
+     delete si;
+     return false;
+@@ -372,9 +377,14 @@ bool PAPlayer::QueueNextFileEx(const CFileItem &file, bool fadeIn)
+       CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Error reading samples");
+ 
+       si->m_decoder.Destroy();
+-      // advance playlist
+-      AdvancePlaylistOnError(*si->m_fileItem);
+-      m_callback.OnQueueNextItem();
++      // advance playlist (Hades: not when the player closes, which ended the decoder's reads)
++      if (!m_abortReads)
++      {
++        AdvancePlaylistOnError(*si->m_fileItem);
++        m_callback.OnQueueNextItem();
++      }
++      else
++        CLog::Log(LOGINFO, "PAPlayer::QueueNextFileEx - Opening given up: the player closes");
+       delete si;
+       return false;
+     }
+@@ -558,6 +568,12 @@ inline bool PAPlayer::PrepareStream(StreamInfo *si)
+ 
+ bool PAPlayer::CloseFile(bool reopen)
+ {
++  // Hades: first end the reads that wait for their source: the player's thread reads under
++  // m_streamsLock (ProcessStreams()), which SoftStop() and CloseAllStreams() take, and an open
++  // still under way (QueueNextFileEx()) is waited for below. A source that sends nothing (an
++  // AirTunes session without audio yet) would hold the application thread here for minutes.
++  m_abortReads = true;
++
+   if (reopen)
+     CServiceBroker::GetActiveAE()->KeepConfiguration(3000);
+ 
+@@ -578,6 +594,8 @@ bool PAPlayer::CloseFile(bool reopen)
+       lock.lock();
+     }
+   }
++  // no decoder reads now: the next file of this player reads as usual
++  m_abortReads = false;
+   CServiceBroker::GetDataCacheCore().Reset();
+   return true;
+ }
+@@ -718,7 +736,10 @@ inline void PAPlayer::ProcessStreams(double &freeBufferTime)
+           si->m_waitOnDrain = false;
+         }
+         si->m_prepareTriggered = true;
+-        m_callback.OnQueueNextItem();
++        // Hades: a stream that ends because the player closes (CloseFile() ended its reads)
++        // queues nothing
++        if (!m_abortReads)
++          m_callback.OnQueueNextItem();
+       }
+ 
+       /* remove the stream */
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index a1e0e85..1be96c6 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -145,6 +145,10 @@ private:
+   StreamList          m_finishing;           /* finishing streams */
+   int m_jobCounter = 0;
+   CEvent              m_jobEvent;
++  /* Hades: true while CloseFile() runs: a read of a decoder that waits for its source (a pipe of
++     AirTunes, a network cache) ends, and an open or a stream that fails because of it does not
++     advance the playlist */
++  std::atomic<bool> m_abortReads{false};
+   int64_t m_newForcedPlayerTime = -1;
+   int64_t m_newForcedTotalTime = -1;
+   std::unique_ptr<CProcessInfo> m_processInfo;
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.cpp b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+index 7172416..fe5ac8c 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.cpp
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.cpp
+@@ -16,6 +16,7 @@
+ #include "cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h"
+ #include "cores/VideoPlayer/DVDDemuxers/DVDFactoryDemuxer.h"
+ #include "cores/VideoPlayer/DVDInputStreams/DVDFactoryInputStream.h"
++#include "cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h"
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
+ #include "music/tags/TagLoaderTagLib.h"
+ #include "utils/StringUtils.h"
+@@ -84,6 +85,13 @@ bool VideoPlayerCodec::Init(const CFileItem &file, unsigned int filecache)
+     return false;
+   }
+ 
++  // Hades: the player's flag, so that its close ends a read that waits for the source
++  if (m_readAbort)
++  {
++    if (auto fileStream = std::dynamic_pointer_cast<CDVDInputStreamFile>(m_pInputStream))
++      fileStream->SetReadAbort(m_readAbort);
++  }
++
+   //! @todo
+   //! convey CFileItem::ContentLookup() into Open()
+   if (!m_pInputStream->Open())
+diff --git a/xbmc/cores/paplayer/VideoPlayerCodec.h b/xbmc/cores/paplayer/VideoPlayerCodec.h
+index 1790e39..a6db1ec 100644
+--- a/xbmc/cores/paplayer/VideoPlayerCodec.h
++++ b/xbmc/cores/paplayer/VideoPlayerCodec.h
+@@ -25,6 +25,8 @@ public:
+   ~VideoPlayerCodec() override;
+ 
+   bool Init(const CFileItem &file, unsigned int filecache) override;
++  //! Hades: given to the file stream Init() opens (CDVDInputStreamFile::SetReadAbort())
++  void SetReadAbort(const std::atomic<bool>* abort) override { m_readAbort = abort; }
+   bool Seek(int64_t iSeekTime) override;
+   int ReadPCM(uint8_t* pBuffer, size_t size, size_t* actualsize) override;
+   int ReadRaw(uint8_t **pBuffer, int *bufferSize) override;
+@@ -76,6 +78,8 @@ private:
+ 
+   CDVDDemux* m_pDemuxer{nullptr};
+   std::shared_ptr<CDVDInputStream> m_pInputStream;
++  //! Hades: SetReadAbort()
++  const std::atomic<bool>* m_readAbort{nullptr};
+   std::unique_ptr<CDVDAudioCodec> m_pAudioCodec;
+ 
+   std::string m_strContentType;
+diff --git a/xbmc/filesystem/PipeFile.cpp b/xbmc/filesystem/PipeFile.cpp
+index b81d9a7..389d19d 100644
+--- a/xbmc/filesystem/PipeFile.cpp
++++ b/xbmc/filesystem/PipeFile.cpp
+@@ -77,7 +77,7 @@ ssize_t CPipeFile::Read(void* lpBuf, size_t uiBufSize)
+   if (uiBufSize > SSIZE_MAX)
+     uiBufSize = SSIZE_MAX;
+ 
+-  return m_pipe->Read((char *)lpBuf,(int)uiBufSize);
++  return m_pipe->Read((char*)lpBuf, (int)uiBufSize, -1, m_readAbort);
+ }
+ 
+ ssize_t CPipeFile::Write(const void* lpBuf, size_t uiBufSize)
+@@ -156,8 +156,16 @@ bool CPipeFile::Rename(const CURL& url, const CURL& urlnew)
+   return false;
+ }
+ 
+-int CPipeFile::IoControl(IOControl, void* param)
++int CPipeFile::IoControl(IOControl request, void* param)
+ {
++  if (request == IOControl::READ_ABORT)
++  {
++    // Hades: the reader's flag (set before its reads): a read that waits for the writer ends when
++    // it is true (Pipe::Read())
++    m_readAbort = static_cast<const std::atomic<bool>*>(param);
++    return 0;
++  }
++
+   return -1;
+ }
+ 
+diff --git a/xbmc/filesystem/PipeFile.h b/xbmc/filesystem/PipeFile.h
+index acea3cc..674f6ad 100644
+--- a/xbmc/filesystem/PipeFile.h
++++ b/xbmc/filesystem/PipeFile.h
+@@ -69,6 +69,8 @@ protected:
+   int64_t m_length = -1;
+ 
+   XFILE::Pipe *m_pipe;
++  //! Hades: IOControl::READ_ABORT of the reader, given to each read of the pipe
++  const std::atomic<bool>* m_readAbort = nullptr;
+ 
+   CCriticalSection m_lock;
+   std::vector<XFILE::IPipeListener *> m_listeners;
+diff --git a/xbmc/filesystem/PipesManager.cpp b/xbmc/filesystem/PipesManager.cpp
+index c8acd22..cb39c4b 100644
+--- a/xbmc/filesystem/PipesManager.cpp
++++ b/xbmc/filesystem/PipesManager.cpp
+@@ -86,7 +86,7 @@ void Pipe::Flush()
+   CheckStatus();
+ }
+ 
+-int  Pipe::Read(char *buf, int nMaxSize, int nWaitMillis)
++int Pipe::Read(char* buf, int nMaxSize, int nWaitMillis, const std::atomic<bool>* abort)
+ {
+   std::unique_lock lock(m_lock);
+ 
+@@ -122,8 +122,18 @@ int  Pipe::Read(char *buf, int nMaxSize, int nWaitMillis)
+     if (nMillisLeft < 0ms)
+       nMillisLeft = 300000ms; // arbitrary. 5 min.
+ 
++    // Hades: the reader may stop waiting (abort): a player that closes while the writer sends
++    // nothing (an AirTunes session that has sent no audio yet, or has paused) would otherwise wait
++    // here for up to 5 minutes, and the application thread with it (PAPlayer::CloseFile()).
++    bool bAborted = false;
+     do
+     {
++      if (abort && abort->load())
++      {
++        bAborted = true;
++        break;
++      }
++
+       for (size_t l=0; l<m_listeners.size(); l++)
+         m_listeners[l]->OnPipeUnderFlow();
+ 
+@@ -143,6 +153,8 @@ int  Pipe::Read(char *buf, int nMaxSize, int nWaitMillis)
+       m_buffer.ReadData(buf, nToRead);
+       nResult = nToRead;
+     }
++    else if (bAborted)
++      nResult = -1; // not the end of the stream (0): the reader gave up
+   }
+ 
+   CheckStatus();
+diff --git a/xbmc/filesystem/PipesManager.h b/xbmc/filesystem/PipesManager.h
+index 100f7d8..0937c4d 100644
+--- a/xbmc/filesystem/PipesManager.h
++++ b/xbmc/filesystem/PipesManager.h
+@@ -15,6 +15,7 @@
+ #include "threads/Event.h"
+ #include "utils/RingBuffer.h"
+ 
++#include <atomic>
+ #include <map>
+ #include <string>
+ #include <vector>
+@@ -51,8 +52,14 @@ class Pipe
+      *
+      * In the case where nWaitMillis is provided block for that number
+      * of milliseconds instead.
++     *
++     * Hades: a wait for data also ends, with -1, once abort is true (the reader's
++     * IOControl::READ_ABORT: a player that closes), as the writer may send nothing for long.
+      */
+-    int  Read(char *buf, int nMaxSize, int nWaitMillis = -1);
++    int Read(char* buf,
++             int nMaxSize,
++             int nWaitMillis = -1,
++             const std::atomic<bool>* abort = nullptr);
+ 
+     /**
+      * Write into the Pipe from the buffer the num of bytes asked for
+-- 
+2.53.0
+

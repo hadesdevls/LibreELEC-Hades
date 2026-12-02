@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 15:53:41 +0000
+Subject: [PATCH] [Hades][GBM][GLES] The GUI composite goes after native Dolby
+ Vision and before its context
+
+Kodi's 02022842090b ("[GLES] Extract shared HDR GUI compositor", Garrett
+Brown) deletes the GL objects of the HDR GUI composite while their context
+is current, in DestroyRenderSystem(), instead of leaving them to the
+destructor after it.
+
+In Hades native Dolby Vision output ends in DestroyWindowSystem(), and may
+still set the composite up there. The objects (FBO, shader and LUTs, and
+Hades' tile mask) are deleted there instead, after native Dolby Vision
+output has ended and before CWinSystemGbmEGLContext destroys the context.
+---
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 36 +++++++++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  7 +++-
+ 2 files changed, 31 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index c3973edfd563633bcd7981e2d8476bdef1b37ccd..4e385e101c8bf9804c63fd1a0fcd49b3cf1ee326 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -2907,17 +2907,6 @@ void CWinSystemGbmGLESContext::CompositeGui()
+ #endif
+ }
+ 
+-bool CWinSystemGbmGLESContext::DestroyRenderSystem()
+-{
+-  m_guiFbo.Cleanup();
+-  m_guiFboWidth = 0;
+-  m_guiFboHeight = 0;
+-  m_guiFboAttachDepth = false;
+-  m_compositeShader.reset();
+-  m_guiCompositing = false;
+-  return CRenderSystemGLES::DestroyRenderSystem();
+-}
+-
+ #ifdef HAVE_DVBRIDGE
+ namespace
+ {
+@@ -11448,6 +11437,7 @@ bool CWinSystemGbmGLESContext::DestroyWindowSystem()
+   m_dvL5InFlight = 0;
+   m_dvBridge.reset();
+   EndDVConversion();
++  ReleaseGuiComposite();
+   return CWinSystemGbmEGLContext::DestroyWindowSystem();
+ }
+ #else
+@@ -11455,8 +11445,32 @@ bool CWinSystemGbmGLESContext::OutputMoveBlocked() const
+ {
+   return CWinSystemGbm::OutputMoveBlocked() || m_guiCompositing || m_flipOutputOff;
+ }
++
++bool CWinSystemGbmGLESContext::DestroyWindowSystem()
++{
++  ReleaseGuiComposite();
++  return CWinSystemGbmEGLContext::DestroyWindowSystem();
++}
+ #endif
+ 
++void CWinSystemGbmGLESContext::ReleaseGuiComposite()
++{
++  // (after native Dolby Vision output has ended above, which may still set the composite up;
++  // left to the destructor, they would be deleted after the context)
++  m_guiFbo.Cleanup();
++  m_guiFboWidth = 0;
++  m_guiFboHeight = 0;
++  m_guiFboAttachDepth = false;
++  m_compositeShader.reset();
++  if (m_guiMask)
++  {
++    dvbridge_guimask_destroy(m_guiMask);
++    m_guiMask = nullptr;
++    m_hdrMaskPending = false;
++  }
++  m_guiCompositing = false;
++}
++
+ bool CWinSystemGbmGLESContext::CreateContext()
+ {
+   const EGLint version = (m_renderableType == EGL_OPENGL_ES3_BIT) ? 3 : 2;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index a6487e1e3f36f4126a9a6095e1c918cae3e0a07a..6e8237537a9971f099280543330192dc14d2c547 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -111,7 +111,6 @@ public:
+   // Implementation of CWinSystemBase via CWinSystemGbm
+   CRenderSystemBase* GetRenderSystem() override { return this; }
+   bool InitWindowSystem() override;
+-  bool DestroyRenderSystem() override;
+   bool SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool blankOtherDisplays) override;
+   void PresentRender(bool rendered, bool videoLayer) override;
+   //! Hades: the frame is drawn into the buffer that is free for it, where the frames go into
+@@ -511,12 +510,17 @@ public:
+   }
+   void FinishDVBridgeRendering() override;
+   void WaitDVBridgeFlip() override;
++#else
++  bool DestroyWindowSystem() override;
+ #endif
+ 
+ protected:
+   void SetVSyncImpl(bool enable) override {}
+   void PresentRenderImpl(bool rendered) override {};
+   bool CreateContext() override;
++  //! The GL objects of the GUI composite (FBO, shader and LUTs, tile mask) are deleted with the
++  //! context they were made in current, before the window system takes it down
++  void ReleaseGuiComposite();
+ #ifdef HAVE_DVBRIDGE
+   int VideoOutputBitDepth(const VideoPicture* picture) const override;
+   bool NativeDVOutputInUse() const override { return m_outputHandover.HoldsOutput(); }
+@@ -629,6 +633,7 @@ private:
+   CFrameBufferObject m_guiFbo;
+   int m_guiFboWidth{0};
+   int m_guiFboHeight{0};
++  //! Whether the GUI FBO has a depth buffer (front-to-back rendering); a change makes it again
+   bool m_guiFboAttachDepth{false};
+   // True when the GUI FBO is empty (no draws this frame); CompositeGui skips composite when true.
+   bool m_guiFboClean{false};

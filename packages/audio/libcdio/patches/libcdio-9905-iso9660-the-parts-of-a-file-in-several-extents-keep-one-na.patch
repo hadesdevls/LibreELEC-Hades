@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:46:28 +0000
+Subject: [PATCH] iso9660: the parts of a file in several extents keep one name
+
+_iso9660_dir_to_statbuf() allocates the stat of a file in several
+extents for the name of its first directory record, and copies the name
+of each of the following records, except the last one, over it without
+comparing them: a longer one is written past the buffer. The last one
+was already compared.
+
+Compare the name of every record after the first one, before any is
+copied, and give the file up if it is another one, as was done for the
+last one.
+
+This is the second half of upstream's "Fix two potential buffer
+overflows in iso9660_fs.c" (f84d7cd, Pete Batard), which only compares
+it when the parts before have a size, so a first part of size 0 still
+let the second one through. The first half is left out: with Joliet the buffer already has
+3 bytes for each UCS-2 character, the most that UTF-8 needs, and it
+cuts a name to the size it has in UCS-2, 2 bytes per character. A name
+with more Japanese, Chinese or Korean characters, which take 3 bytes in
+UTF-8, than Latin ones is cut: one of 60 Japanese characters keeps 40.
+---
+ lib/iso9660/iso9660_fs.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/lib/iso9660/iso9660_fs.c b/lib/iso9660/iso9660_fs.c
+index 53b44d4..057f945 100644
+--- a/lib/iso9660/iso9660_fs.c
++++ b/lib/iso9660/iso9660_fs.c
+@@ -921,6 +921,25 @@ _iso9660_dir_to_statbuf (iso9660_dir_t *p_iso9660_dir,
+   } else if (first_extent) {
+     p_stat->lsn = extent_lsn;
+   }
++  if (!first_extent) {
++    /* Every part of the file has the same name. The buffer of the stat is
++       only as long as the name of the first one, so a longer one must not
++       be copied to it below. */
++    cdio_utf8_t *p_psz_part = NULL;
++    bool b_same_name;
++
++    if (!_iso9660_recname_to_cstring(&p_iso9660_dir->filename.str[1],
++				     i_fname, &p_psz_part, NULL,
++				     u_joliet_level))
++      goto fail;
++    b_same_name = p_psz_part && 0 == strcmp(p_stat->filename, p_psz_part);
++    free(p_psz_part);
++    if (!b_same_name) {
++      cdio_warn("Data extents with another name after '%s'",
++		p_stat->filename);
++      goto fail;
++    }
++  }
+   /* Only now update .total_size */
+   p_stat->total_size += from_733(p_iso9660_dir->size);
+ 

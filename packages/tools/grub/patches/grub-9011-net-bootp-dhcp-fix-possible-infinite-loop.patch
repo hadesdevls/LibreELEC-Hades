@@ -1,0 +1,69 @@
+From a2f47452972dc3cfea904ef1ce0d93acd32c4676 Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Wed, 20 May 2026 20:27:29 -0500
+Subject: [PATCH] net/bootp / dhcp: Fix possible infinite loop
+
+Fix a possible infinite loop while processing DHCP options found
+by fuzzing.
+
+Per RFC 2131 sec 4.1, the OVERLOAD option (tag 52) is only valid
+in the main options field. But the code updated overload even while
+scanning overloaded boot_file/server_name fields, so a crafted
+boot_file containing \x34\x01\x03 (OVERLOAD=3) would make the goto
+again loop re-enter boot_file forever. Fixed in grub-core/net/bootp.c
+by adding an in_extra flag that suppresses OVERLOAD processing when
+scanning those fields
+
+Fixes: bd21d6465 ("net/dhcp: Allow overloading legacy bootfile and name field")
+
+Assisted-by: Claude:Sonnet-4.6
+
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Avnish Chouhan <avnish@linux.ibm.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/316>
+(cherry picked from commit a2f47452972dc3cfea904ef1ce0d93acd32c4676)
+---
+ grub-core/net/bootp.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/grub-core/net/bootp.c b/grub-core/net/bootp.c
+--- a/grub-core/net/bootp.c
++++ b/grub-core/net/bootp.c
+@@ -218,6 +218,7 @@ find_dhcp_option (const struct grub_net_bootp_packet *bp, grub_size_t size,
+   const grub_uint8_t *ptr;
+   grub_uint8_t overload = 0;
+   int end = 0;
++  int in_extra = 0;
+   grub_size_t i;
+ 
+   if (opt_len)
+@@ -279,7 +280,11 @@ again:
+ 	  return &ptr[i];
+ 	}
+ 
+-      if (tagtype == GRUB_NET_DHCP_OVERLOAD && taglength == 1)
++      /*
++       * RFC 2131 4.1: the overload option is only valid in the main options
++       * field.  Ignoring it elsewhere stops a crafted packet looping forever.
++       */
++      if (tagtype == GRUB_NET_DHCP_OVERLOAD && taglength == 1 && !in_extra)
+ 	overload = ptr[i];
+ 
+       i += taglength;
+@@ -315,6 +320,7 @@ again:
+     ptr = (grub_uint8_t *) &bp->boot_file[0];
+     size = sizeof (bp->boot_file);
+     i = 0;
++    in_extra = 1;
+     goto again;
+   }
+ 
+@@ -324,6 +330,7 @@ again:
+     ptr = (grub_uint8_t *) &bp->server_name[0];
+     size = sizeof (bp->server_name);
+     i = 0;
++    in_extra = 1;
+     goto again;
+   }
+ 

@@ -1,0 +1,83 @@
+From 5b173a33441545fb0208b566d526447cbb20aa24 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:16:02 +0000
+Subject: [PATCH] ActiveAE: a stopped output that streams its silence puts no
+ period before its next packet
+
+A stopped output (the sink idle) takes one period of the sink's own silence
+before its next packet, and the engine counts it in the delay from the time
+the output stops (CEngineStats::SinkStops()). Told then that a stream
+streams, the sink streams its silence instead (S_TOP_CONFIGURED_SILENCE):
+it writes a period of it when no packet comes first, counted as it writes,
+and a packet that comes first goes out with nothing before it. That happens
+when the sink is late to its messages, as on a loaded machine: the stream's
+first packets are already waiting when it takes the news that it streams.
+The period counted as the output stopped was then in the delay of every
+reading taken until the output started, and none went out: on the simulated
+device, the readings of a PCM start on a reopened output were short by
+50 ms, the average of the start by 5 to 20 ms in 3 of 100 starts, and the
+sound stayed that far ahead of the picture, under Kodi's threshold.
+
+As the sink starts to stream its silence, what it puts before the next
+packet is nothing (CEngineStats::SinkPrimes()); the output is still stopped
+until it writes.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp     | 7 +++++++
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h       | 3 +++
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp | 8 ++++++++
+ 3 files changed, 18 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 090ba1a..10bed97 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -196,6 +196,13 @@ void CEngineStats::SinkStops(double primes)
+   m_sinkStopped = true;
+ }
+ 
++void CEngineStats::SinkPrimes(double primes)
++{
++  std::unique_lock lock(m_lock);
++  if (m_sinkStopped)
++    m_sinkPrimes = primes;
++}
++
+ void CEngineStats::SinkStarts()
+ {
+   // (m_lock held)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 695fe88..87c04f4 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -220,6 +220,9 @@ public:
+   //! much (s) of its own silence before the next packet that it takes (m_sinkPrimes), and the
+   //! output starts again when the sink writes (CActiveAESink::CountPriming())
+   void SinkStops(double primes);
++  //! Hades: what the sink now puts before its next packet, while the output is still stopped
++  //! (SinkStops())
++  void SinkPrimes(double primes);
+   //! Hades: whether the output runs, and when it last started after it stopped (SinkStops())
+   bool SinkRunning(std::chrono::steady_clock::time_point& startedAt);
+   void AddSamples(int samples, const std::list<CActiveAEStream*>& streams);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index b4ff052..68bac34 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -888,6 +888,14 @@ void CActiveAESink::CountPriming()
+     }
+     m_stats->SinkStops(seconds);
+   }
++  // A stopped output told that a stream streams (STREAMING in S_TOP_CONFIGURED_IDLE) streams its
++  // silence instead: it writes a period of it when no packet comes first, counted as it writes,
++  // and a packet that comes first goes out with nothing before it. The period counted as it
++  // stopped was then in the delay of every reading until the output started, and none went out:
++  // under load, the readings of a PCM start on a reopened output were short by 50 ms, and its
++  // average by 5 to 20 ms, a start that stayed that far ahead for the whole film.
++  else if (m_state == S_TOP_CONFIGURED_SILENCE)
++    m_stats->SinkPrimes(0.0);
+ }
+ 
+ void CActiveAESink::OnExit()
+-- 
+2.53.0
+

@@ -1,0 +1,62 @@
+From 0877f3a5245a96b6b98c20471590f94f5ea27ecf Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Fri, 27 Nov 2026 22:58:18 -0500
+Subject: [PATCH] libext2fs: fix error handling and i_blocks accounting when
+ releasing an extent node
+
+When ext2fs_extent_delete() removes the last entry in a non-root node,
+it releases the node: it removes the index entry which points at the
+node from the parent, subtracts the node's block from i_blocks, and
+frees the block.  There were two problems with how it did this.
+
+First, the error returned by the recursive call which removes the
+index entry was overwritten by the return value of
+ext2fs_write_inode().  If updating the parent failed, for example
+because of an I/O error while writing the parent node, the function
+still freed the block and returned success, leaving an index entry on
+disk which points at a block that is marked as free.
+
+Second, i_blocks was adjusted by subtracting from the 32-bit i_blocks
+field directly.  That gives the wrong answer in three cases:
+
+  - If i_blocks is smaller than the block being released, it wraps
+    around to about four billion.  e2fsck calls this function on
+    corrupted file systems, where i_blocks cannot be trusted.
+  - If i_blocks is 2^32 or more, which the huge_file feature allows,
+    nothing is borrowed from l_i_blocks_hi, so the result is too
+    large by 2^32.
+  - If the inode has EXT4_HUGE_FILE_FL set, i_blocks is in units of
+    file system blocks rather than 512-byte sectors, so too much is
+    subtracted.
+
+Fix this by returning the error from the recursive call before
+anything else is changed, and by using ext2fs_iblk_sub_blocks(), which
+handles all three cases and is the counterpart of the
+ext2fs_iblk_add_blocks() call used when a node is split.  If i_blocks
+is too small, it is now left alone; the caller is in a better position
+to decide what it should be.
+
+(cherry picked from commit 0877f3a5245a96b6b98c20471590f94f5ea27ecf
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ lib/ext2fs/extent.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/lib/ext2fs/extent.c b/lib/ext2fs/extent.c
+index b3a7620..3400b81 100644
+--- a/lib/ext2fs/extent.c
++++ b/lib/ext2fs/extent.c
+@@ -1696,9 +1696,10 @@ errcode_t ext2fs_extent_delete(ext2_extent_handle_t handle, int flags)
+ 				return retval;
+ 
+ 			retval = ext2fs_extent_delete(handle, flags);
+-			handle->inode->i_blocks -=
+-				(handle->fs->blocksize *
+-				 EXT2FS_CLUSTER_RATIO(handle->fs)) / 512;
++			if (retval)
++				return retval;
++			(void) ext2fs_iblk_sub_blocks(handle->fs,
++						      handle->inode, 1);
+ 			retval = ext2fs_write_inode(handle->fs, handle->ino,
+ 						    handle->inode);
+ 			ext2fs_block_alloc_stats2(handle->fs,

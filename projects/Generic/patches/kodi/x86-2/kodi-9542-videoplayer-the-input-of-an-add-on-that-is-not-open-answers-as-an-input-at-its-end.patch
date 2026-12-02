@@ -1,0 +1,271 @@
+From 8a566ebd3769fb10bfd63456201496779a352f0a Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:52:40 +0000
+Subject: [PATCH] [VideoPlayer] The input of an add-on that is not open answers
+ as an input at its end
+
+The instance of an inputstream add-on exists from Open() to Close(). The
+input is also closed by its destructor, after a failed Open() or none, and
+by the FFmpeg demuxer, which closes an add-on's input to end it when a seek
+goes past its end and then goes on asking it for data, times and chapters.
+
+Every method now checks that the instance exists. Without it, Close() does
+nothing, IsEOF() is true and the others return what they return for a
+function the add-on does not have, as the input of a file does once closed.
+Close() also drops the provider that hands the add-on's instance to its
+decoders. An open input behaves as before.
+
+The idea of checking in Close() comes from matthane's series in CoreELEC's
+Kodi tree (61ab94f6004b); this covers every method and the end of stream.
+---
+ .../DVDInputStreams/InputStreamAddon.cpp      | 61 ++++++++++++-------
+ 1 file changed, 38 insertions(+), 23 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp
+index f26f43d..32d48ec 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/InputStreamAddon.cpp
+@@ -206,6 +206,12 @@ bool CInputStreamAddon::Open()
+ 
+ void CInputStreamAddon::Close()
+ {
++  // The instance exists from Open() to Close(). The destructor closes again, and the FFmpeg demuxer
++  // closes the input to end it at a seek past its end (CDVDDemuxFFmpeg::SeekTime()) and then goes on
++  // using it: every method answers as an input at its end while there is no instance.
++  if (!m_ifc.inputstream)
++    return;
++
+   if (m_ifc.inputstream->toAddon->close)
+     m_ifc.inputstream->toAddon->close(m_ifc.inputstream);
+   DestroyInstance();
+@@ -216,16 +222,19 @@ void CInputStreamAddon::Close()
+   delete m_ifc.inputstream->props;
+   delete m_ifc.inputstream;
+   m_ifc.inputstream = nullptr;
++
++  // the parent instance it gives to the decoders of the add-on is gone
++  m_subAddonProvider.reset();
+ }
+ 
+ bool CInputStreamAddon::IsEOF()
+ {
+-  return false;
++  return !m_ifc.inputstream;
+ }
+ 
+ int CInputStreamAddon::Read(uint8_t* buf, int buf_size)
+ {
+-  if (!m_ifc.inputstream->toAddon->read_stream)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->read_stream)
+     return -1;
+ 
+   return m_ifc.inputstream->toAddon->read_stream(m_ifc.inputstream, buf, buf_size);
+@@ -233,7 +242,7 @@ int CInputStreamAddon::Read(uint8_t* buf, int buf_size)
+ 
+ int64_t CInputStreamAddon::Seek(int64_t offset, int whence)
+ {
+-  if (!m_ifc.inputstream->toAddon->seek_stream)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->seek_stream)
+     return -1;
+ 
+   return m_ifc.inputstream->toAddon->seek_stream(m_ifc.inputstream, offset, whence);
+@@ -241,7 +250,7 @@ int64_t CInputStreamAddon::Seek(int64_t offset, int whence)
+ 
+ int64_t CInputStreamAddon::GetLength()
+ {
+-  if (!m_ifc.inputstream->toAddon->length_stream)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->length_stream)
+     return -1;
+ 
+   return m_ifc.inputstream->toAddon->length_stream(m_ifc.inputstream);
+@@ -249,7 +258,7 @@ int64_t CInputStreamAddon::GetLength()
+ 
+ int CInputStreamAddon::GetBlockSize()
+ {
+-  if (!m_ifc.inputstream->toAddon->block_size_stream)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->block_size_stream)
+     return 0;
+ 
+   return m_ifc.inputstream->toAddon->block_size_stream(m_ifc.inputstream);
+@@ -276,7 +285,7 @@ CDVDInputStream::IDisplayTime* CInputStreamAddon::GetIDisplayTime()
+ 
+ int CInputStreamAddon::GetTotalTime()
+ {
+-  if (!m_ifc.inputstream->toAddon->get_total_time)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->get_total_time)
+     return 0;
+ 
+   return m_ifc.inputstream->toAddon->get_total_time(m_ifc.inputstream);
+@@ -284,7 +293,7 @@ int CInputStreamAddon::GetTotalTime()
+ 
+ int CInputStreamAddon::GetTime()
+ {
+-  if (!m_ifc.inputstream->toAddon->get_time)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->get_time)
+     return 0;
+ 
+   return m_ifc.inputstream->toAddon->get_time(m_ifc.inputstream);
+@@ -305,7 +314,7 @@ CDVDInputStream::ITimes* CInputStreamAddon::GetITimes()
+ 
+ bool CInputStreamAddon::GetTimes(Times &times)
+ {
+-  if (!m_ifc.inputstream->toAddon->get_times)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->get_times)
+     return false;
+ 
+   INPUTSTREAM_TIMES i_times{};
+@@ -332,7 +341,7 @@ CDVDInputStream::IPosTime* CInputStreamAddon::GetIPosTime()
+ 
+ bool CInputStreamAddon::PosTime(int ms)
+ {
+-  if (!m_ifc.inputstream->toAddon->pos_time)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->pos_time)
+     return false;
+ 
+   return m_ifc.inputstream->toAddon->pos_time(m_ifc.inputstream, ms);
+@@ -357,7 +366,7 @@ bool CInputStreamAddon::OpenDemux()
+ 
+ DemuxPacket* CInputStreamAddon::ReadDemux()
+ {
+-  if (!m_ifc.inputstream->toAddon->demux_read)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->demux_read)
+     return nullptr;
+ 
+   return reinterpret_cast<DemuxPacket*>(m_ifc.inputstream->toAddon->demux_read(m_ifc.inputstream));
+@@ -367,6 +376,9 @@ std::vector<CDemuxStream*> CInputStreamAddon::GetStreams() const
+ {
+   std::vector<CDemuxStream*> streams;
+ 
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->get_stream_ids)
++    return streams;
++
+   INPUTSTREAM_IDS streamIDs = {};
+   bool ret = m_ifc.inputstream->toAddon->get_stream_ids(m_ifc.inputstream, &streamIDs);
+   if (!ret || streamIDs.m_streamCount > INPUTSTREAM_MAX_STREAM_COUNT)
+@@ -381,6 +393,9 @@ std::vector<CDemuxStream*> CInputStreamAddon::GetStreams() const
+ 
+ CDemuxStream* CInputStreamAddon::GetStream(int streamId) const
+ {
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->get_stream)
++    return nullptr;
++
+   INPUTSTREAM_INFO stream{};
+   KODI_HANDLE demuxStream = nullptr;
+   bool ret = m_ifc.inputstream->toAddon->get_stream(m_ifc.inputstream, streamId, &stream,
+@@ -595,7 +610,7 @@ KODI_HANDLE CInputStreamAddon::cb_get_stream_transfer(KODI_HANDLE handle,
+ 
+ bool CInputStreamAddon::EnableStream(int streamId, bool enable)
+ {
+-  if (!m_ifc.inputstream->toAddon->enable_stream)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->enable_stream)
+     return false;
+ 
+   m_ifc.inputstream->toAddon->enable_stream(m_ifc.inputstream, streamId, enable);
+@@ -604,7 +619,7 @@ bool CInputStreamAddon::EnableStream(int streamId, bool enable)
+ 
+ bool CInputStreamAddon::OpenStream(int streamId)
+ {
+-  if (!m_ifc.inputstream->toAddon->open_stream)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->open_stream)
+     return false;
+ 
+   return m_ifc.inputstream->toAddon->open_stream(m_ifc.inputstream, streamId);
+@@ -617,7 +632,7 @@ int CInputStreamAddon::GetNrOfStreams() const
+ 
+ void CInputStreamAddon::SetSpeed(int speed)
+ {
+-  if (!m_ifc.inputstream->toAddon->demux_set_speed)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->demux_set_speed)
+     return;
+ 
+   m_ifc.inputstream->toAddon->demux_set_speed(m_ifc.inputstream, speed);
+@@ -625,7 +640,7 @@ void CInputStreamAddon::SetSpeed(int speed)
+ 
+ bool CInputStreamAddon::SeekTime(double time, bool backward, double* startpts)
+ {
+-  if (!m_ifc.inputstream->toAddon->demux_seek_time)
++  if (!m_ifc.inputstream || !m_ifc.inputstream->toAddon->demux_seek_time)
+     return false;
+ 
+   if ((m_caps.m_mask & INPUTSTREAM_SUPPORTS_IPOSTIME) != 0)
+@@ -645,13 +660,13 @@ bool CInputStreamAddon::SeekTime(double time, bool backward, double* startpts)
+ 
+ void CInputStreamAddon::AbortDemux()
+ {
+-  if (m_ifc.inputstream->toAddon->demux_abort)
++  if (m_ifc.inputstream && m_ifc.inputstream->toAddon->demux_abort)
+     m_ifc.inputstream->toAddon->demux_abort(m_ifc.inputstream);
+ }
+ 
+ void CInputStreamAddon::FlushDemux()
+ {
+-  if (m_ifc.inputstream->toAddon->demux_flush)
++  if (m_ifc.inputstream && m_ifc.inputstream->toAddon->demux_flush)
+     m_ifc.inputstream->toAddon->demux_flush(m_ifc.inputstream);
+ }
+ 
+@@ -660,14 +675,14 @@ void CInputStreamAddon::SetVideoResolution(unsigned int width,
+                                            unsigned int maxWidth,
+                                            unsigned int maxHeight)
+ {
+-  if (m_ifc.inputstream->toAddon->set_video_resolution)
++  if (m_ifc.inputstream && m_ifc.inputstream->toAddon->set_video_resolution)
+     m_ifc.inputstream->toAddon->set_video_resolution(m_ifc.inputstream, width, height, maxWidth,
+                                                      maxHeight);
+ }
+ 
+ bool CInputStreamAddon::IsRealtime()
+ {
+-  if (m_ifc.inputstream->toAddon->is_real_time_stream)
++  if (m_ifc.inputstream && m_ifc.inputstream->toAddon->is_real_time_stream)
+     return m_ifc.inputstream->toAddon->is_real_time_stream(m_ifc.inputstream);
+   return false;
+ }
+@@ -684,7 +699,7 @@ CDVDInputStream::IChapter* CInputStreamAddon::GetIChapter()
+ 
+ int CInputStreamAddon::GetChapter()
+ {
+-  if (m_ifc.inputstream->toAddon->get_chapter)
++  if (m_ifc.inputstream && m_ifc.inputstream->toAddon->get_chapter)
+     return m_ifc.inputstream->toAddon->get_chapter(m_ifc.inputstream);
+ 
+   return -1;
+@@ -692,7 +707,7 @@ int CInputStreamAddon::GetChapter()
+ 
+ int CInputStreamAddon::GetChapterCount()
+ {
+-  if (m_ifc.inputstream->toAddon->get_chapter_count)
++  if (m_ifc.inputstream && m_ifc.inputstream->toAddon->get_chapter_count)
+     return m_ifc.inputstream->toAddon->get_chapter_count(m_ifc.inputstream);
+ 
+   return 0;
+@@ -701,7 +716,7 @@ int CInputStreamAddon::GetChapterCount()
+ void CInputStreamAddon::GetChapterName(std::string& name, int ch)
+ {
+   name.clear();
+-  if (m_ifc.inputstream->toAddon->get_chapter_name)
++  if (m_ifc.inputstream && m_ifc.inputstream->toAddon->get_chapter_name)
+   {
+     const char* res = m_ifc.inputstream->toAddon->get_chapter_name(m_ifc.inputstream, ch);
+     if (res)
+@@ -712,7 +727,7 @@ void CInputStreamAddon::GetChapterName(std::string& name, int ch)
+ std::chrono::milliseconds CInputStreamAddon::GetChapterPos(int ch)
+ {
+   //! @todo add API for ms precision
+-  if (m_ifc.inputstream->toAddon->get_chapter_pos)
++  if (m_ifc.inputstream && m_ifc.inputstream->toAddon->get_chapter_pos)
+     return std::chrono::seconds{m_ifc.inputstream->toAddon->get_chapter_pos(m_ifc.inputstream, ch)};
+ 
+   return std::chrono::milliseconds{0};
+@@ -720,7 +735,7 @@ std::chrono::milliseconds CInputStreamAddon::GetChapterPos(int ch)
+ 
+ bool CInputStreamAddon::SeekChapter(int ch)
+ {
+-  if (m_ifc.inputstream->toAddon->seek_chapter)
++  if (m_ifc.inputstream && m_ifc.inputstream->toAddon->seek_chapter)
+     return m_ifc.inputstream->toAddon->seek_chapter(m_ifc.inputstream, ch);
+ 
+   return false;
+-- 
+2.53.0
+

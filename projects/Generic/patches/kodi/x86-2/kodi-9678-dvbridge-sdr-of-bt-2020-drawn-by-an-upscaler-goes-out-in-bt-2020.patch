@@ -1,0 +1,122 @@
+From b85a4a499fea0859e64d9cfb62045070e63b6b18 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:07:28 +0000
+Subject: [PATCH] [DVBridge] SDR of BT.2020 drawn by an upscaler goes out in
+ BT.2020
+
+SDR of BT.2020 sent in BT.2020 (videoscreen.hadessdrbt2020, off by
+default) with an upscaler (RAVU, FSRCNNX, AiUpscale): the renderer told
+the display BT.2020 (SdrWideConfigure(): the upscaler did not keep it
+out), and the bridge drew every SDR picture in BT.709 (its primaries
+converted and clipped). The display took BT.709 values as BT.2020: too
+saturated, and the colours outside BT.709 were lost.
+
+dvbridge_plain::sdr_container: the container that an SDR picture goes
+out in, BT.709 (0, as before, bit for bit) or BT.2020; another value
+refuses the picture. The renderer asks for BT.2020 where it sends SDR
+of BT.2020 in BT.2020 (UpscaleColourOf(), for VAAPI too), and the 3D
+LUT of the display is the one for SDR in that container.
+---
+ tools/dvbridge/dvbridge_render.c                     |  8 ++++++--
+ tools/dvbridge/dvbridge_render.h                     |  6 ++++++
+ .../VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp |  8 +++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp       | 12 ++++++++----
+ 4 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 6d3afc1..452d8da 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -3292,6 +3292,8 @@ static bool plain_color(struct dvbridge_color *out, const struct dvbridge_plain
+         }
+         if (p->hlg)
+             return false;
++        if (p->sdr_container != DVBRIDGE_PLAIN_PRIM_BT709 && p->sdr_container != DVBRIDGE_PLAIN_PRIM_BT2020)
++            return false;
+         *out = (struct dvbridge_color){
+             .color = {.primaries = prim, .transfer = PL_COLOR_TRC_BT_1886},
+             .repr = {.sys = sys, .levels = p->full_range ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED},
+@@ -3439,10 +3441,12 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     };
+     /* Hades: an SDR picture goes out in BT.709, as Kodi's own shaders draw one without HDR (the primaries of
+      * BT.601 or BT.2020 converted in linear light and clipped, CConvertMatrix): the same conversion, no gamut
+-     * mapping */
++     * mapping. Hades: or in BT.2020, where the display is told that container (dvbridge_plain::sdr_container: SDR of
++     * BT.2020 sent in BT.2020); it was BT.709 always, and a display told BT.2020 got colours taken into BT.709 */
+     struct pl_color_map_params sdr_map;
+     if (sdr) {
+-        target.color.primaries = PL_COLOR_PRIM_BT_709;
++        target.color.primaries = plain->sdr_container == DVBRIDGE_PLAIN_PRIM_BT2020 ? PL_COLOR_PRIM_BT_2020
++                                                                                    : PL_COLOR_PRIM_BT_709;
+         sdr_map = pl_color_map_default_params;
+         sdr_map.gamut_mapping = &pl_gamut_map_clip;
+         sdr_map.tone_mapping_function = &pl_tone_map_clip;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 4c6d952..24797f6 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -194,6 +194,12 @@ struct dvbridge_plain {
+ #define DVBRIDGE_RENDER_PLAIN_SDR 1
+     int sdr;
+     int sdr_primaries;
++    /* Hades: the container that the SDR picture goes out in, as the display is told: DVBRIDGE_PLAIN_PRIM_BT709 (0,
++     * as before, bit for bit) or DVBRIDGE_PLAIN_PRIM_BT2020 (SDR of BT.2020 sent in BT.2020, videoscreen.hadessdrbt2020:
++     * its colours as they are, not taken into BT.709 for a display that is told BT.2020). Another value refuses the
++     * picture. */
++#define DVBRIDGE_RENDER_PLAIN_SDR_CONTAINER 1
++    int sdr_container;
+ };
+ enum {
+     DVBRIDGE_PLAIN_HDR = 0,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index c778d50..4737f45 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1468,7 +1468,8 @@ void CLinuxRendererGLES::UpscaleColourOf(int idx, dvbridge_plain& plain) const
+   }
+   // an SDR picture: its matrix as Kodi's shaders take it (CYUV2RGB shaders, SetColParams(): an
+   // unspecified one by the size of the picture) and its primaries (CConvertMatrix: unspecified is
+-  // BT.709); the bridge draws it in BT.709, converting other primaries as Kodi's shaders do
++  // BT.709); the bridge draws it in the container of the output, converting other primaries as
++  // Kodi's shaders do
+   AVColorSpace space = buffer.m_srcColSpace;
+   if (space == AVCOL_SPC_UNSPECIFIED)
+     space = m_sourceWidth > 1024 || m_sourceHeight >= 600 ? AVCOL_SPC_BT709 : AVCOL_SPC_BT470BG;
+@@ -1502,6 +1503,11 @@ void CLinuxRendererGLES::UpscaleColourOf(int idx, dvbridge_plain& plain) const
+       plain.sdr_primaries = DVBRIDGE_PLAIN_PRIM_BT709;
+       break;
+   }
++  // Hades: SDR of BT.2020 sent in BT.2020 (SdrWideConfigure(): the display is told BT.2020): the bridge draws it in
++  // that container, as Kodi's shaders do then; it drew BT.709 for a display told BT.2020 (the colours taken into
++  // BT.709 and shown as BT.2020: too saturated). (An HDR picture mapped to SDR in a container is not drawn here.)
++  if (m_sdrWide && !m_sdrWideMapped)
++    plain.sdr_container = DVBRIDGE_PLAIN_PRIM_BT2020;
+ }
+ 
+ int CLinuxRendererGLES::RenderUpscaled(int idx)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index bc3edf7..e52291e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6361,10 +6361,14 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+     return -1;
+   Hdr10AdaptTimerCollect(m_upscaleStats);
+   Hdr10AdaptTimerMark(true);
+-  // Hades: the 3D LUT of the display (DisplayLut.h): an SDR picture drawn as it is (in BT.709) takes the LUT for SDR;
+-  // an HDR one goes out for the display to map, and takes none
+-  m_dvConvertBridge->SetLut(LutFor(plain.sdr != DVBRIDGE_PLAIN_HDR ? DISPLAY_LUT::Output::SDR_AS_IS
+-                                                                   : DISPLAY_LUT::Output::HDR_DISPLAY_MAPS));
++  // Hades: the 3D LUT of the display (DisplayLut.h): an SDR picture drawn as it is takes the LUT for SDR, of the
++  // container it goes out in (BT.709, or BT.2020: dvbridge_plain::sdr_container); an HDR one goes out for the display
++  // to map, and takes none
++  m_dvConvertBridge->SetLut(
++      LutFor(plain.sdr != DVBRIDGE_PLAIN_HDR ? DISPLAY_LUT::Output::SDR_AS_IS
++                                             : DISPLAY_LUT::Output::HDR_DISPLAY_MAPS,
++             plain.sdr_container == DVBRIDGE_PLAIN_PRIM_BT2020 ? DISPLAY_LUT::GAMUT_BT2020
++                                                               : DISPLAY_LUT::GAMUT_BT709));
+   const bool drawn =
+       m_dvConvertBridge->PreparePlain(layer, plain, view, m_nWidth, m_nHeight, serial);
+   LutDrawn(drawn, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+-- 
+2.53.0
+

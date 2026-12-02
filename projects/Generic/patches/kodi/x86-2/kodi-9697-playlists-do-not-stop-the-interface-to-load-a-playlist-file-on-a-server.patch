@@ -1,0 +1,416 @@
+From 07b8232e2a58474564fb229113fbe99fd2b38698 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:56:07 +0000
+Subject: [PATCH] [playlists] Do not stop the interface to load a playlist file
+ on a server
+
+Playing a playlist file from the interface loads it on the thread of the
+interface: the select action of Videos and the play action of Music
+(CGUIWindowVideoBase::LoadPlayList(), CGUIWindowMusicBase::LoadPlayList()),
+a playlist started from the file manager (CGUIWindowFileManager::
+OnStart()), as a slideshow (CGUIWindowPictures::LoadPlayList()) or
+listed in Music (CGUIWindowMusicNav::GetSongsFromPlayList()), a playlist
+in a playlist (CPlayList::Expand() from CPlayListPlayer::Play()), and the
+details of a .strm played with PlayMedia(), as a favourite does
+(CFileItem::LoadDetails()). For a file on a server each is a request to
+the server, which takes as long as the server takes to answer, up to the
+timeout of its client. With the SMB server stopped, the interface was
+frozen in QEMU for 30 s on the select action of Videos and on the play
+action of Music, and for 40 s on PlayMedia() of a .strm, the thread of
+the interface waiting in CSMBFile::Open() under CPlayListM3U::Load().
+
+The new CPlayListFactory::CreateAndLoad() makes and loads the playlist,
+for a path on a server (CApplicationPlay::AsksAServer()) and on the
+thread of the interface, on a thread of its own while the interface
+waits with the busy dialog (CGUIDialogBusy::WaitDetached()), as
+CApplication::PlayMedia() already loads a playlist on a job. What is
+read and what is made of it are the same: only the thread changes, and
+the MIME type that CPlayListFactory::Create() asks a stream for is set
+on the item as before. Back cancels: nothing is played, without the
+message of a playlist that could not be loaded (the details of a .strm
+are then not loaded, and PlayMedia() goes on to load the .strm on its
+job, as it did, with its own busy dialog). As the interface goes on
+meanwhile, CPlayList::Expand() expands the item only where it still is,
+and CPlayListPlayer::Play() plays nothing if the playlist changed under
+it. Any other path, or any other thread, is loaded where it was.
+---
+ xbmc/FileItem.cpp                         |  7 ++-
+ xbmc/PlayListPlayer.cpp                   | 11 +++-
+ xbmc/music/windows/GUIWindowMusicBase.cpp | 18 ++++---
+ xbmc/music/windows/GUIWindowMusicNav.cpp  | 11 ++--
+ xbmc/pictures/GUIWindowPictures.cpp       | 17 +++---
+ xbmc/playlists/PlayList.cpp               | 14 ++---
+ xbmc/playlists/PlayList.h                 |  4 +-
+ xbmc/playlists/PlayListFactory.cpp        | 63 +++++++++++++++++++++++
+ xbmc/playlists/PlayListFactory.h          | 26 ++++++++++
+ xbmc/video/windows/GUIWindowVideoBase.cpp | 18 ++++---
+ xbmc/windows/GUIWindowFileManager.cpp     | 17 +++---
+ 11 files changed, 162 insertions(+), 44 deletions(-)
+
+diff --git a/xbmc/FileItem.cpp b/xbmc/FileItem.cpp
+index fa8e8f3..33c7755 100644
+--- a/xbmc/FileItem.cpp
++++ b/xbmc/FileItem.cpp
+@@ -2274,8 +2274,11 @@ bool CFileItem::LoadDetails()
+ 
+   if (PLAYLIST::IsPlayList(*this) && IsType(".strm"))
+   {
+-    const std::unique_ptr<PLAYLIST::CPlayList> playlist(PLAYLIST::CPlayListFactory::Create(*this));
+-    if (playlist && playlist->Load(GetPath()) && playlist->size() == 1)
++    // (Hades: the interface goes on while a server is asked)
++    std::unique_ptr<PLAYLIST::CPlayList> playlist;
++    if (PLAYLIST::CPlayListFactory::CreateAndLoad(*this, GetPath(), playlist) ==
++            PLAYLIST::CPlayListFactory::LoadResult::LOADED &&
++        playlist->size() == 1)
+     {
+       const auto item{(*playlist)[0]};
+       if (VIDEO::IsVideo(*item))
+diff --git a/xbmc/PlayListPlayer.cpp b/xbmc/PlayListPlayer.cpp
+index d21291d..511c587 100644
+--- a/xbmc/PlayListPlayer.cpp
++++ b/xbmc/PlayListPlayer.cpp
+@@ -348,9 +348,18 @@ bool CPlayListPlayer::Play(int iSong,
+   // if they refer to each other in a loop
+   for (int i=0; i<5; i++)
+   {
+-    if(!playlist.Expand(iSong))
++    bool cancelled{false};
++    if (!playlist.Expand(iSong, &cancelled))
++    {
++      // (Hades) the user cancelled the wait for the server of the playlist: nothing is played
++      if (cancelled)
++        return false;
+       break;
++    }
+   }
++  // (Hades) the interface went on while a server was asked, and the playlist may have changed
++  if (iSong >= playlist.size())
++    return false;
+ 
+   m_iCurrentSong = iSong;
+   // Expand() reads a file, which can open a dialog (a password), and an add-on can change the
+diff --git a/xbmc/music/windows/GUIWindowMusicBase.cpp b/xbmc/music/windows/GUIWindowMusicBase.cpp
+index e69098c..9d99c08 100644
+--- a/xbmc/music/windows/GUIWindowMusicBase.cpp
++++ b/xbmc/music/windows/GUIWindowMusicBase.cpp
+@@ -685,15 +685,17 @@ void CGUIWindowMusicBase::LoadPlayList(const std::string& strPlayList)
+ 
+   // load a playlist like .m3u, .pls
+   // first get correct factory to load playlist
+-  std::unique_ptr<PLAYLIST::CPlayList> pPlayList(PLAYLIST::CPlayListFactory::Create(strPlayList));
+-  if (pPlayList)
++  // (Hades: the interface goes on while a server is asked; Back cancels)
++  std::unique_ptr<PLAYLIST::CPlayList> pPlayList;
++  CFileItem playlistItem{strPlayList, false};
++  const auto loaded{
++      PLAYLIST::CPlayListFactory::CreateAndLoad(playlistItem, strPlayList, pPlayList)};
++  if (loaded == PLAYLIST::CPlayListFactory::LoadResult::CANCELLED)
++    return;
++  if (loaded == PLAYLIST::CPlayListFactory::LoadResult::NOT_LOADED)
+   {
+-    // load it
+-    if (!pPlayList->Load(strPlayList))
+-    {
+-      HELPERS::ShowOKDialogText(CVariant{6}, CVariant{477});
+-      return; //hmmm unable to load playlist?
+-    }
++    HELPERS::ShowOKDialogText(CVariant{6}, CVariant{477});
++    return; //hmmm unable to load playlist?
+   }
+ 
+   int iSize = pPlayList->size();
+diff --git a/xbmc/music/windows/GUIWindowMusicNav.cpp b/xbmc/music/windows/GUIWindowMusicNav.cpp
+index ff34517..074b7f2 100644
+--- a/xbmc/music/windows/GUIWindowMusicNav.cpp
++++ b/xbmc/music/windows/GUIWindowMusicNav.cpp
+@@ -880,11 +880,16 @@ bool CGUIWindowMusicNav::GetSongsFromPlayList(const std::string& strPlayList, CF
+   items.SetPath(strPlayList);
+   CLog::Log(LOGDEBUG, "CGUIWindowMusicNav, opening playlist [{}]", strPlayList);
+ 
+-  std::unique_ptr<PLAYLIST::CPlayList> pPlayList(PLAYLIST::CPlayListFactory::Create(strPlayList));
++  // (Hades: the interface goes on while a server is asked; Back cancels)
++  std::unique_ptr<PLAYLIST::CPlayList> pPlayList;
++  CFileItem playlistItem{strPlayList, false};
++  const auto loaded{
++      PLAYLIST::CPlayListFactory::CreateAndLoad(playlistItem, strPlayList, pPlayList)};
++  if (loaded == PLAYLIST::CPlayListFactory::LoadResult::CANCELLED)
++    return false;
+   if (nullptr != pPlayList)
+   {
+-    // load it
+-    if (!pPlayList->Load(strPlayList))
++    if (loaded == PLAYLIST::CPlayListFactory::LoadResult::NOT_LOADED)
+     {
+       HELPERS::ShowOKDialogText(CVariant{6}, CVariant{477});
+       return false; //hmmm unable to load playlist?
+diff --git a/xbmc/pictures/GUIWindowPictures.cpp b/xbmc/pictures/GUIWindowPictures.cpp
+index edca7fd..5a83ca8 100644
+--- a/xbmc/pictures/GUIWindowPictures.cpp
++++ b/xbmc/pictures/GUIWindowPictures.cpp
+@@ -533,14 +533,17 @@ void CGUIWindowPictures::LoadPlayList(const std::string& strPlayList)
+   CLog::Log(LOGDEBUG,
+             "CGUIWindowPictures::LoadPlayList()... converting playlist into slideshow: {}",
+             strPlayList);
+-  std::unique_ptr<PLAYLIST::CPlayList> pPlayList(PLAYLIST::CPlayListFactory::Create(strPlayList));
+-  if (nullptr != pPlayList)
++  // (Hades: the interface goes on while a server is asked; Back cancels)
++  std::unique_ptr<PLAYLIST::CPlayList> pPlayList;
++  CFileItem playlistItem{strPlayList, false};
++  const auto loaded{
++      PLAYLIST::CPlayListFactory::CreateAndLoad(playlistItem, strPlayList, pPlayList)};
++  if (loaded == PLAYLIST::CPlayListFactory::LoadResult::CANCELLED)
++    return;
++  if (loaded == PLAYLIST::CPlayListFactory::LoadResult::NOT_LOADED)
+   {
+-    if (!pPlayList->Load(strPlayList))
+-    {
+-      HELPERS::ShowOKDialogText(CVariant{6}, CVariant{477});
+-      return ; //hmmm unable to load playlist?
+-    }
++    HELPERS::ShowOKDialogText(CVariant{6}, CVariant{477});
++    return; //hmmm unable to load playlist?
+   }
+ 
+   PLAYLIST::CPlayList playlist = *pPlayList;
+diff --git a/xbmc/playlists/PlayList.cpp b/xbmc/playlists/PlayList.cpp
+index de43356..a0fee27 100644
+--- a/xbmc/playlists/PlayList.cpp
++++ b/xbmc/playlists/PlayList.cpp
+@@ -550,21 +550,21 @@ bool CPlayList::LoadData(const std::string& strData)
+   return false;
+ }
+ 
+-
+-bool CPlayList::Expand(int position)
++bool CPlayList::Expand(int position, bool* cancelled /* = nullptr */)
+ {
+   // the playlist the item points to is read without the lock: it can wait for the network, and
+   // other threads read this one meanwhile
+   const CFileItemPtr item = Get(position);
+   if (!item)
+     return false;
+-  std::unique_ptr<CPlayList> playlist (CPlayListFactory::Create(*item.get()));
+-  if (playlist == nullptr)
+-    return false;
+-
+   std::string path = item->GetDynPath();
+ 
+-  if (!playlist->Load(path))
++  // (Hades: the interface goes on while a server is asked)
++  std::unique_ptr<CPlayList> playlist;
++  const CPlayListFactory::LoadResult loaded{CPlayListFactory::CreateAndLoad(*item, path, playlist)};
++  if (cancelled)
++    *cancelled = loaded == CPlayListFactory::LoadResult::CANCELLED;
++  if (loaded != CPlayListFactory::LoadResult::LOADED)
+     return false;
+ 
+   // remove any item that points back to itself
+diff --git a/xbmc/playlists/PlayList.h b/xbmc/playlists/PlayList.h
+index 6a2107d..578cc74 100644
+--- a/xbmc/playlists/PlayList.h
++++ b/xbmc/playlists/PlayList.h
+@@ -62,7 +62,9 @@ public:
+   void Remove(const std::string& strFileName);
+   void Remove(int position);
+   bool Swap(int position1, int position2);
+-  bool Expand(int position); // expands any playlist at position into this playlist
++  // expands any playlist at position into this playlist (Hades: cancelled, if given, is true when
++  // the user cancelled the wait for the server of that playlist)
++  bool Expand(int position, bool* cancelled = nullptr);
+   void Clear();
+   int size() const;
+   int RemoveDVDItems();
+diff --git a/xbmc/playlists/PlayListFactory.cpp b/xbmc/playlists/PlayListFactory.cpp
+index 342e71c..6375e46 100644
+--- a/xbmc/playlists/PlayListFactory.cpp
++++ b/xbmc/playlists/PlayListFactory.cpp
+@@ -9,7 +9,11 @@
+ #include "PlayListFactory.h"
+ 
+ #include "FileItem.h"
++#include "ServiceBroker.h"
+ #include "URL.h"
++#include "application/ApplicationPlay.h"
++#include "dialogs/GUIDialogBusy.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "network/NetworkFileItemClassify.h"
+ #include "playlists/PlayListASX.h"
+ #include "playlists/PlayListB4S.h"
+@@ -22,6 +26,11 @@
+ #include "playlists/PlayListXSPF.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
++#include "utils/log.h"
++
++#include <atomic>
++#include <chrono>
++#include <utility>
+ 
+ namespace KODI::PLAYLIST
+ {
+@@ -45,6 +54,60 @@ CPlayList* CPlayListFactory::Create(const std::string& filename)
+   return Create(item);
+ }
+ 
++CPlayListFactory::LoadResult CPlayListFactory::CreateAndLoad(CFileItem& item,
++                                                             const std::string& path,
++                                                             std::unique_ptr<CPlayList>& playlist)
++{
++  playlist.reset();
++  if (!CApplicationPlay::AsksAServer(path) || !CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    playlist.reset(Create(item));
++    if (!playlist)
++      return LoadResult::NO_PLAYLIST;
++    return playlist->Load(path) ? LoadResult::LOADED : LoadResult::NOT_LOADED;
++  }
++
++  // the work owns all it uses: the wait may be cancelled before it ends
++  struct Made
++  {
++    Made(const CFileItem& toLoad, std::string toPath) : item(toLoad), path(std::move(toPath)) {}
++    CFileItem item;
++    const std::string path;
++    std::unique_ptr<CPlayList> playlist;
++    bool loaded{false};
++  };
++  const auto made = std::make_shared<Made>(item, path);
++  const auto start = std::chrono::steady_clock::now();
++  const bool ended = CGUIDialogBusy::WaitDetached(
++      [made](const std::atomic<bool>&)
++      {
++        made->playlist.reset(Create(made->item));
++        if (made->playlist)
++          made->loaded = made->playlist->Load(made->path);
++      },
++      100, true);
++  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now() - start)
++                      .count();
++  if (!ended)
++  {
++    CLog::Log(LOGINFO,
++              "CPlayListFactory: {} is not loaded: the wait for its server was cancelled after {} "
++              "ms",
++              CURL::GetRedacted(path), ms);
++    return LoadResult::CANCELLED;
++  }
++  // the work has ended and let go of it
++  item.SetMimeType(made->item.GetMimeType());
++  playlist = std::move(made->playlist);
++  if (ms >= 100)
++    CLog::Log(LOGINFO, "CPlayListFactory: {} was read in {} ms, the interface going on meanwhile",
++              CURL::GetRedacted(path), ms);
++  if (!playlist)
++    return LoadResult::NO_PLAYLIST;
++  return made->loaded ? LoadResult::LOADED : LoadResult::NOT_LOADED;
++}
++
+ CPlayList* CPlayListFactory::Create(const CFileItem& item)
+ {
+   if (NETWORK::IsInternetStream(item))
+diff --git a/xbmc/playlists/PlayListFactory.h b/xbmc/playlists/PlayListFactory.h
+index 410c1e3..9df547e 100644
+--- a/xbmc/playlists/PlayListFactory.h
++++ b/xbmc/playlists/PlayListFactory.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include <string>
+ 
+ class CFileItem;
+@@ -26,5 +27,30 @@ namespace KODI::PLAYLIST
+     static bool IsPlaylist(const CURL& url);
+     static bool IsPlaylist(const std::string& filename);
+     static bool IsPlaylist(const CFileItem& item);
++
++    //! Hades: what CreateAndLoad() made of a playlist file
++    enum class LoadResult
++    {
++      NO_PLAYLIST, //!< Create() made no playlist for it
++      LOADED,
++      NOT_LOADED, //!< CPlayList::Load() failed
++      CANCELLED, //!< the user cancelled the wait for its server
++    };
++
++    /*! \brief Hades: Create(item) and CPlayList::Load(path), with the thread of the interface
++     going on while a server is asked
++     Loading a playlist file reads it, and Create() may ask a stream for its MIME type. For a path
++     on a server (CApplicationPlay::AsksAServer()), on the thread of the interface, both run on a
++     thread of its own, with a copy of the item, while the thread of the interface waits as
++     CGUIDialogBusy::WaitDetached() does (drawing, taking input, the busy dialog after 100 ms, Back
++     cancels). Any other path, or on any other thread, is loaded here.
++     \param item the playlist file, as for Create(); its MIME type is set as Create() sets it
++     \param path the path that is loaded
++     \param[out] playlist the playlist Create() made, loaded or not; empty if it made none or the
++     wait was cancelled
++     */
++    static LoadResult CreateAndLoad(CFileItem& item,
++                                    const std::string& path,
++                                    std::unique_ptr<CPlayList>& playlist);
+   };
+ }
+diff --git a/xbmc/video/windows/GUIWindowVideoBase.cpp b/xbmc/video/windows/GUIWindowVideoBase.cpp
+index 26f9a3e..1575765 100644
+--- a/xbmc/video/windows/GUIWindowVideoBase.cpp
++++ b/xbmc/video/windows/GUIWindowVideoBase.cpp
+@@ -1319,15 +1319,17 @@ void CGUIWindowVideoBase::LoadPlayList(const std::string& strPlayList,
+ 
+   // load a playlist like .m3u, .pls
+   // first get correct factory to load playlist
+-  std::unique_ptr<PLAYLIST::CPlayList> pPlayList(PLAYLIST::CPlayListFactory::Create(strPlayList));
+-  if (pPlayList)
++  // (Hades: the interface goes on while a server is asked; Back cancels)
++  std::unique_ptr<PLAYLIST::CPlayList> pPlayList;
++  CFileItem playlistItem{strPlayList, false};
++  const auto loaded{
++      PLAYLIST::CPlayListFactory::CreateAndLoad(playlistItem, strPlayList, pPlayList)};
++  if (loaded == PLAYLIST::CPlayListFactory::LoadResult::CANCELLED)
++    return;
++  if (loaded == PLAYLIST::CPlayListFactory::LoadResult::NOT_LOADED)
+   {
+-    // load it
+-    if (!pPlayList->Load(strPlayList))
+-    {
+-      HELPERS::ShowOKDialogText(CVariant{6}, CVariant{477});
+-      return; //hmmm unable to load playlist?
+-    }
++    HELPERS::ShowOKDialogText(CVariant{6}, CVariant{477});
++    return; //hmmm unable to load playlist?
+   }
+ 
+   if (g_application.ProcessAndStartPlaylist(strPlayList, *pPlayList, playlistId))
+diff --git a/xbmc/windows/GUIWindowFileManager.cpp b/xbmc/windows/GUIWindowFileManager.cpp
+index a3549f2..81cf2de 100644
+--- a/xbmc/windows/GUIWindowFileManager.cpp
++++ b/xbmc/windows/GUIWindowFileManager.cpp
+@@ -638,14 +638,17 @@ void CGUIWindowFileManager::OnStart(CFileItem *pItem, const std::string &player)
+   if (PLAYLIST::IsPlayList(*pItem))
+   {
+     const std::string& strPlayList = pItem->GetPath();
+-    std::unique_ptr<PLAYLIST::CPlayList> pPlayList(PLAYLIST::CPlayListFactory::Create(strPlayList));
+-    if (nullptr != pPlayList)
++    // (Hades: the interface goes on while a server is asked; Back cancels)
++    std::unique_ptr<PLAYLIST::CPlayList> pPlayList;
++    CFileItem playlistItem{strPlayList, false};
++    const auto loaded{
++        PLAYLIST::CPlayListFactory::CreateAndLoad(playlistItem, strPlayList, pPlayList)};
++    if (loaded == PLAYLIST::CPlayListFactory::LoadResult::CANCELLED)
++      return;
++    if (loaded == PLAYLIST::CPlayListFactory::LoadResult::NOT_LOADED)
+     {
+-      if (!pPlayList->Load(strPlayList))
+-      {
+-        HELPERS::ShowOKDialogText(CVariant{6}, CVariant{477});
+-        return;
+-      }
++      HELPERS::ShowOKDialogText(CVariant{6}, CVariant{477});
++      return;
+     }
+     g_application.ProcessAndStartPlaylist(strPlayList, *pPlayList, PLAYLIST::Id::TYPE_MUSIC);
+     return;
+-- 
+2.53.0
+

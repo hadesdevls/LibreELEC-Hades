@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 LibreELEC Hades
+// The real audio engine (CActiveAE, CActiveAESink, their streams, buffers and threads) on a simulated device
+#pragma once
+#include "ServiceBroker.h"
+#include "cores/AudioEngine/AESinkFactory.h"
+#include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+#include "cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h"
+#include "cores/AudioEngine/Interfaces/AESink.h"
+#include "cores/AudioEngine/Interfaces/AEStream.h"
+#include "cores/AudioEngine/Utils/AEStreamData.h"
+#include "cores/AudioEngine/Utils/AEUtil.h"
+#include "cores/AudioEngine/Utils/PackerMAT.h"
+#include "settings/SettingsComponent.h"
+#include "utils/log.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+// a file that a test writes: next to the test's own program, in the folder that the harness gives each test
+inline std::string TestFile(const std::string& name)
+{
+  const std::string self = std::filesystem::read_symlink("/proc/self/exe").string();
+  return self.substr(0, self.rfind('/') + 1) + name;
+}
+
+using namespace std::chrono_literals;
+using SteadyClock = std::chrono::steady_clock;
+
+inline double NowMs()
+{
+  return std::chrono::duration<double, std::milli>(SteadyClock::now().time_since_epoch()).count();
+}
+
+// What the device was given, and when each piece of it plays
+struct Piece
+{
+  double playsAt; // ms
+  double ms;
+  std::vector<uint8_t> data;
+  unsigned rate, frameSize;
+  bool raw;
+  double writtenAt = 0; // when the device was given it
+};
+
+struct Device
+{
+  std::mutex lock;
+  std::condition_variable wake;
+  // how it behaves
+  std::atomic<int> failOpens{0};
+  std::atomic<int> openMs{0};
+  std::atomic<int> enumerateMs{0};
+  std::atomic<double> bufferMs{200};
+  std::atomic<int> periodMs{50};
+  std::atomic<double> stepMs{0}; // the position it reports moves in steps of this
+  std::atomic<double> hiddenMs{0}; // and it plays this much later than it says
+  std::atomic<int> failWrites{0};
+  // it gives back what it has not played (as ALSA), but the newest keepMs it holds
+  std::atomic<bool> takeBack{true};
+  std::atomic<double> keepMs{1.0};
+  bool hdmi = false;
+  // what it has
+  bool open = false;
+  AEAudioFormat format;
+  int opens = 0, tries = 0, flushes = 0, takenBack = 0;
+  std::string device; // the name it was last opened with
+  double endsAt = 0; // when what it was given has played
+  std::vector<Piece> pieces;
+
+  static Device& Get()
+  {
+    static Device d;
+    return d;
+  }
+  void Clear()
+  {
+    std::lock_guard<std::mutex> l(lock);
+    pieces.clear();
+  }
+  std::vector<Piece> Pieces()
+  {
+    std::lock_guard<std::mutex> l(lock);
+    return pieces;
+  }
+};
+
+inline bool Sounds(const Piece& p)
+{
+  if (p.raw)
+  {
+    // an IEC 61937 burst with a payload: Pa Pb, and not a pause (type 3) nor zeros
+    for (size_t i = 0; i + 6 <= p.data.size(); i += 2)
+      if (p.data[i] == 0x72 && p.data[i + 1] == 0xF8 && p.data[i + 2] == 0x1F && p.data[i + 3] == 0x4E)
+        return (p.data[i + 4] & 0x1F) != 3;
+    return false;
+  }
+  for (size_t i = 0; i + 4 <= p.data.size(); i += 4)
+  {
+    float f;
+    memcpy(&f, &p.data[i], 4);
+    if (std::fabs(f) > 0.01f)
+      return true;
+  }
+  return false;
+}
+
+class FakeSink : public IAESink
+{
+public:
+  const char* GetName() override { return m_name; }
+  const char* m_name = "FAKE";
+  bool Initialize(AEAudioFormat& format, std::string& device) override
+  {
+    Device& d = Device::Get();
+    std::this_thread::sleep_for(std::chrono::milliseconds(d.openMs));
+    std::lock_guard<std::mutex> l(d.lock);
+    d.tries++;
+    if (d.failOpens > 0)
+    {
+      --d.failOpens;
+      return false;
+    }
+    m_raw = format.m_dataFormat == AE_FMT_RAW;
+    d.device = device;
+    if (m_raw)
+      format.m_dataFormat = AE_FMT_S16NE;
+    else
+      format.m_dataFormat = AE_FMT_FLOAT;
+    format.m_frames = format.m_sampleRate * d.periodMs / 1000;
+    format.m_frameSize = format.m_channelLayout.Count() * (CAEUtil::DataFormatToBits(format.m_dataFormat) >> 3);
+    m_format = format;
+    d.format = format;
+    d.open = true;
+    d.opens++;
+    d.endsAt = 0;
+    return true;
+  }
+  void Deinitialize() override
+  {
+    Device& d = Device::Get();
+    std::lock_guard<std::mutex> l(d.lock);
+    d.open = false;
+    d.endsAt = 0;
+  }
+  double GetCacheTotal() override { return Device::Get().bufferMs / 1000; }
+  unsigned int AddPackets(uint8_t** data, unsigned int frames, unsigned int offset) override
+  {
+    Device& d = Device::Get();
+    if (d.failWrites > 0)
+    {
+      --d.failWrites;
+      return 0;
+    }
+    const double ms = frames * 1000.0 / m_format.m_sampleRate;
+    // waits for room
+    for (;;)
+    {
+      double wait;
+      {
+        std::lock_guard<std::mutex> l(d.lock);
+        wait = d.endsAt - NowMs() + ms - d.bufferMs;
+      }
+      if (wait <= 0)
+        break;
+      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(std::min(wait, 10.0)));
+    }
+    std::lock_guard<std::mutex> l(d.lock);
+    const double now = NowMs();
+    const double at = std::max(now, d.endsAt);
+    Piece p{at + d.hiddenMs, ms, {}, m_format.m_sampleRate, m_format.m_frameSize, m_raw};
+    p.writtenAt = now;
+    p.data.assign(data[0] + offset * m_format.m_frameSize, data[0] + (offset + frames) * m_format.m_frameSize);
+    d.pieces.push_back(std::move(p));
+    d.endsAt = at + ms;
+    return frames;
+  }
+  void GetDelay(AEDelayStatus& status) override
+  {
+    Device& d = Device::Get();
+    std::lock_guard<std::mutex> l(d.lock);
+    double ms = std::max(0.0, d.endsAt - NowMs());
+    if (d.stepMs > 0)
+      ms = std::ceil(ms / d.stepMs) * d.stepMs;
+    status.SetDelay(ms / 1000);
+  }
+  void Drain() override
+  {
+    double left;
+    {
+      Device& d = Device::Get();
+      std::lock_guard<std::mutex> l(d.lock);
+      left = d.endsAt - NowMs();
+    }
+    if (left > 0)
+      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(left));
+  }
+  // IAESink::CanTakeBack() and TakeBack() of a pause of PCM that keeps its sound,
+  // PcmPause.h; not marked override, as the trees before it have neither
+  bool CanTakeBack() { return Device::Get().takeBack && !m_raw; }
+  unsigned int TakeBack(unsigned int frames)
+  {
+    Device& d = Device::Get();
+    if (!d.takeBack || m_raw || frames == 0)
+      return 0;
+    std::lock_guard<std::mutex> l(d.lock);
+    const double rate = m_format.m_sampleRate;
+    const double from = std::max(d.endsAt - frames * 1000.0 / rate, NowMs() + d.keepMs);
+    if (from >= d.endsAt)
+      return 0;
+    const auto taken = static_cast<unsigned int>(std::floor((d.endsAt - from) * rate / 1000 + 1e-6));
+    if (taken == 0)
+      return 0;
+    const double cut = d.endsAt - taken * 1000.0 / rate;
+    while (!d.pieces.empty())
+    {
+      Piece& p = d.pieces.back();
+      const double start = p.playsAt - d.hiddenMs;
+      if (start >= cut - 1e-6)
+      {
+        d.pieces.pop_back();
+        continue;
+      }
+      if (start + p.ms > cut)
+      {
+        const auto keep = static_cast<size_t>(std::lround((cut - start) * p.rate / 1000));
+        p.data.resize(keep * p.frameSize);
+        p.ms = keep * 1000.0 / p.rate;
+      }
+      break;
+    }
+    d.endsAt = cut;
+    d.takenBack += static_cast<int>(taken);
+    return taken;
+  }
+  void Flush() override
+  {
+    Device& d = Device::Get();
+    std::lock_guard<std::mutex> l(d.lock);
+    d.flushes++;
+    const double now = NowMs();
+    // what had not played never plays
+    while (!d.pieces.empty() && d.pieces.back().playsAt >= now)
+      d.pieces.pop_back();
+    d.endsAt = 0;
+  }
+
+private:
+  AEAudioFormat m_format;
+  bool m_raw = false;
+};
+
+// What a test adds to the device as it is listed (its display's audio data)
+inline std::function<void(CAEDeviceInfo&)>& DeviceExtra()
+{
+  static std::function<void(CAEDeviceInfo&)> extra;
+  return extra;
+}
+
+inline void FillDevice(AEDeviceInfoList& list, bool)
+{
+  std::this_thread::sleep_for(std::chrono::milliseconds(Device::Get().enumerateMs));
+  CAEDeviceInfo info;
+  info.m_deviceName = "dev";
+  info.m_displayName = "Fake";
+  info.m_deviceType = Device::Get().hdmi ? AE_DEVTYPE_HDMI : AE_DEVTYPE_PCM;
+  info.m_channels = CAEChannelInfo(AE_CH_LAYOUT_7_1);
+  info.m_sampleRates = {32000, 44100, 48000, 88200, 96000, 176400, 192000};
+  info.m_dataFormats = {AE_FMT_FLOAT, AE_FMT_S16NE, AE_FMT_RAW};
+  info.m_streamTypes = {CAEStreamInfo::STREAM_TYPE_AC3,        CAEStreamInfo::STREAM_TYPE_EAC3,
+                        CAEStreamInfo::STREAM_TYPE_DTSHD_CORE, CAEStreamInfo::STREAM_TYPE_DTS_512,
+                        CAEStreamInfo::STREAM_TYPE_DTS_1024,   CAEStreamInfo::STREAM_TYPE_DTS_2048,
+                        CAEStreamInfo::STREAM_TYPE_DTSHD,      CAEStreamInfo::STREAM_TYPE_DTSHD_MA,
+                        CAEStreamInfo::STREAM_TYPE_TRUEHD};
+  info.m_wantsIECPassthrough = true;
+  if (DeviceExtra())
+    DeviceExtra()(info);
+  list.push_back(info);
+}
+
+// The clock of a player: stands still until it is started
+class FakeClock : public IAEClockCallback
+{
+public:
+  double GetClock() override
+  {
+    // every slowEvery-th read takes slowMs before it reads the time, as one does whose thread is
+    // switched out there on a loaded machine
+    if (const int every = slowEvery; every > 0 && m_reads++ % every == 0)
+      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(slowMs.load()));
+    std::lock_guard<std::mutex> l(m_lock);
+    return m_running ? m_value + NowMs() - m_since : m_value;
+  }
+  std::atomic<int> slowEvery{0};
+  std::atomic<double> slowMs{0};
+  double GetClockSpeed() override { return 1.0; }
+  void Set(double value, bool running)
+  {
+    std::lock_guard<std::mutex> l(m_lock);
+    m_value = value;
+    m_since = NowMs();
+    m_running = running;
+  }
+  void Run(bool run)
+  {
+    const double value = GetClock();
+    Set(value, run);
+  }
+  //! what it said at that time (NowMs()), with no change since
+  double At(double t)
+  {
+    std::lock_guard<std::mutex> l(m_lock);
+    return m_running ? m_value + t - m_since : m_value;
+  }
+
+private:
+  std::mutex m_lock;
+  double m_value{0}, m_since{0};
+  bool m_running{false};
+  std::atomic<unsigned> m_reads{0};
+};
+
+class EngineTest : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    Device& d = Device::Get();
+    {
+      std::lock_guard<std::mutex> l(d.lock);
+      d.pieces.clear();
+      d.opens = d.tries = d.flushes = d.takenBack = 0;
+      d.endsAt = 0;
+    }
+    d.failOpens = 0;
+    d.openMs = 0;
+    d.enumerateMs = 0;
+    d.bufferMs = 200;
+    d.periodMs = 50;
+    d.stepMs = 0;
+    d.hiddenMs = 0;
+    d.failWrites = 0;
+    d.takeBack = true;
+    d.keepMs = 1.0;
+    d.hdmi = m_hdmi;
+    auto s = CServiceBroker::GetSettingsComponent()->GetSettings();
+    s->SetString(CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE, "FAKE:dev");
+    s->SetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE, "FAKE:dev");
+    s->SetInt(CSettings::SETTING_AUDIOOUTPUT_CHANNELS, AE_CH_LAYOUT_7_1);
+    s->SetInt(CSettings::SETTING_AUDIOOUTPUT_CONFIG, AE_CONFIG_AUTO);
+    s->SetInt(CSettings::SETTING_AUDIOOUTPUT_SAMPLERATE, 48000);
+    s->SetInt(CSettings::SETTING_AUDIOOUTPUT_GUISOUNDMODE, 2);
+    s->SetInt(CSettings::SETTING_AUDIOOUTPUT_PROCESSQUALITY, AE_QUALITY_MID);
+    s->SetBool("audiooutput.hadesplacestart", getenv("HADES_PLACE") != nullptr);
+    for (auto id : {CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH, CSettings::SETTING_AUDIOOUTPUT_AC3PASSTHROUGH,
+                    CSettings::SETTING_AUDIOOUTPUT_EAC3PASSTHROUGH, CSettings::SETTING_AUDIOOUTPUT_DTSPASSTHROUGH,
+                    CSettings::SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH, CSettings::SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH})
+      s->SetBool(id, true);
+    AE::CAESinkFactory::ClearSinks();
+    AE::AESinkRegEntry entry;
+    entry.sinkName = "FAKE";
+    entry.createFunc = [](std::string& device, AEAudioFormat& format) -> std::unique_ptr<IAESink>
+    {
+      auto sink = std::make_unique<FakeSink>();
+      if (!sink->Initialize(format, device))
+        return nullptr;
+      return sink;
+    };
+    entry.enumerateFunc = FillDevice;
+    AE::CAESinkFactory::RegisterSink(entry);
+    m_ae = std::make_unique<ActiveAE::CActiveAE>();
+    m_ae->Start();
+  }
+  void TearDown() override
+  {
+    if (getenv("HADES_PLACE"))
+      printf("PLACED %zu\n", Logged("placed at its start"));
+    m_stream.reset();
+    m_ae->Shutdown();
+    m_ae.reset();
+  }
+
+  void MakePcm(bool paused, IAEClockCallback* clock = nullptr)
+  {
+    AEAudioFormat f;
+    f.m_dataFormat = AE_FMT_FLOAT;
+    f.m_sampleRate = 48000;
+    f.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
+    m_stream = m_ae->MakeStream(f, paused ? AESTREAM_PAUSED : 0, clock);
+    ASSERT_TRUE(m_stream);
+  }
+  // gives it sound for a time, without waiting more than that
+  void FeedPcm(int ms, float value = 0.5f, double pts = -1)
+  {
+    std::vector<float> data(48 * 10 * 2, value);
+    const double end = NowMs() + ms;
+    int fed = 0;
+    while (NowMs() < end && fed < ms)
+    {
+      const uint8_t* planes[1] = {reinterpret_cast<uint8_t*>(data.data())};
+      if (m_stream->GetSpace() < 480 * 8)
+      {
+        std::this_thread::sleep_for(5ms);
+        continue;
+      }
+      IAEStream::ExtData ext;
+      if (pts >= 0)
+        ext.pts = pts + fed;
+      m_stream->AddData(planes, 0, 480, &ext);
+      fed += 10;
+    }
+  }
+  bool WaitFor(const std::function<bool()>& what, int ms)
+  {
+    const double end = NowMs() + ms;
+    while (NowMs() < end)
+    {
+      if (what())
+        return true;
+      std::this_thread::sleep_for(5ms);
+    }
+    return what();
+  }
+  bool Heard()
+  {
+    const double now = NowMs();
+    for (const Piece& p : Device::Get().Pieces())
+      if (Sounds(p) && p.playsAt <= now)
+        return true;
+    return false;
+  }
+  static size_t Logged(const std::string& text)
+  {
+    std::lock_guard<std::mutex> l(TestLogLock());
+    size_t n = 0;
+    for (auto& [level, line] : TestLog())
+      n += line.find(text) != std::string::npos;
+    return n;
+  }
+
+  bool m_hdmi{false};
+  std::unique_ptr<ActiveAE::CActiveAE> m_ae;
+  IAE::StreamPtr m_stream;
+};

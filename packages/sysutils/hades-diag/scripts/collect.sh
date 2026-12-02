@@ -24,6 +24,8 @@
 #   second snapshot has the kernel log, or a video is opened.
 # It also keeps the firmware's description of the machine (acpi-tables.tar.gz), and how long the start took
 # (boot-time.txt, systemd-analyze).
+# Each snapshot begins with perf.txt (perf.sh): what the processors, Kodi and the graphics cards did for 10 s (5 s in
+# the report made on demand), how hot they were and how fast they went; nothing else of the diagnostics runs meanwhile.
 # "collect.sh report <folder>" (report.sh, the report made on demand from the settings) is one snapshot of what the
 # system is doing at that moment, "now", with the journal of this start and of the start before it and the newest
 # crash log of Kodi, into <folder> (in RAM, this run's, readable by root only), in the foreground, and nothing goes to
@@ -498,6 +500,10 @@ clock_source() {
 
 snapshot() {
   S=$T/$1; rm -rf $S $S.filtered; mkdir -p $S/edid
+  # Hades: what the system does, before the rest of the snapshot runs (perf.sh: the use of the processors by each
+  # process and each thread of Kodi, the wakeups, the clocks, the idle states, the temperatures, the energy, the
+  # graphics cards), 10 s in a snapshot; 5 s in the report made on demand, which is waited for
+  sh /usr/lib/hades-diag/perf.sh $([ -n "$REPORT" ] && echo 5 || echo 10) > $S/perf.txt 2>&1
   echo "$B" > $S/build.txt
   dmesg > $S/dmesg.txt 2>&1
   # (the second snapshot has the kernel log now: see listen())
@@ -694,6 +700,10 @@ snapshot() {
   echo "== output check (System > Check this setup, \"Check the Dolby Vision output\"): the last report, if one was asked for"
   oc=/storage/.cache/hades-output-check/result.txt
   if [ -s $oc ]; then echo "written: $(date -u -r $oc '+%F %T') UTC"; cat $oc; else echo "none"; fi
+  # Hades: the table of the function of each component of that check, where it measured it (output-check.h of
+  # hades-diag; output-check.sh writes it beside result.txt and deletes it at each new check)
+  fn=/storage/.cache/hades-output-check/function.txt
+  if [ -s $fn ]; then echo "== output check: the function of each component (function.txt, of the check above)"; head -c 65536 $fn; echo; fi
   # Hades: the last result of "Check this setup" (the settings write summary.txt, in English, at the end of each check;
   # last.json beside it holds the same results in the parts of their texts, for the settings to say them again)
   echo "== check of this setup (System > Submit Log, \"Check this setup\"): the last result, if a check was made"
@@ -733,6 +743,13 @@ snapshot() {
   [ -d /sys/class/bluetooth ] && bluetooth > $S/bluetooth.txt 2>&1
   interrupts > $S/interrupts.txt 2>&1
   [ -r /sys/kernel/debug/gpio ] && lim cat /sys/kernel/debug/gpio > $S/gpio.txt
+  # Hades: the state of each CEC adapter of the kernel (cec-status.txt): whether it is configured, its physical and
+  # logical addresses, and the messages that wait to go out or for a reply. Reading it sets four of its counters back
+  # to zero (transmit timeouts, low drive, lost arbitration and transmit errors), which nothing else reads: a count
+  # is the one since the snapshot before, or since the start for the first snapshot. (A file that only reads, which
+  # the lockdown of the kernel lets through: fs/debugfs/file.c, debugfs_locked_down().)
+  for c in /sys/kernel/debug/cec/cec*/status; do [ -r "$c" ] && { echo "--- $c"; lim cat "$c"; }; done > $S/cec-status.txt 2>&1
+  [ -s $S/cec-status.txt ] || rm -f $S/cec-status.txt
   if [ "$1" = 1-minute ] || [ "$1" = now ]; then
     # The firmware's description of the machine: its ACPI tables DSDT and SSDT, also the ones it loads while
     # it runs (how its sockets, buttons and power are wired and switched; much the same for every machine of

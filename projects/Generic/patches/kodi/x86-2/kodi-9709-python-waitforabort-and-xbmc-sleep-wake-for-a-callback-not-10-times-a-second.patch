@@ -1,0 +1,249 @@
+From 11a08ef819beaef9961cd181e3f9cd65a2084a31 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:29:50 +0000
+Subject: [PATCH] [python] waitForAbort() and xbmc.sleep() wake for a callback,
+ not 10 times a second
+
+A Python thread that waits in xbmc.Monitor.waitForAbort() or xbmc.sleep()
+woke every 100 ms to run the callbacks queued for it (onNotification(),
+onSettingsChanged(), the xbmc.Player callbacks...), which run only in the
+thread that made their object. Every Python service waits this way (the
+LibreELEC settings service, the services of LibreELEC's add-on repository,
+most add-ons), so each one woke Kodi 10 times a second for as long as it
+ran, and a callback waited up to 100 ms.
+
+A thread that waits there now holds a CallbackWaiter: an event that
+RetardedAsyncCallbackHandler::invokeCallback() sets when it queues a
+callback whose handler that thread made (the thread whose state
+isStateOk() asks for), and that is set at once if one is queued already.
+waitForAbort() waits on the abort and that event, xbmc.sleep() on that
+event, for the time left (at most an hour at a time, the longest wait
+given safely to a condition variable; an infinite waitForAbort() waits
+without a timeout). The abort ends the wait at once, as before, and the
+timeouts and return values do not change.
+
+Callbacks that come one after another still run at most once in 100 ms:
+after a run that a callback woke, the thread waits that long for nothing
+but the abort or its end. A stream of them therefore wakes the thread no
+more often than before, while a single callback runs at once.
+
+Measured in QEMU, twice each, interleaved with the code before, with a
+service whose main thread waits in waitForAbort(30) and a thread in
+xbmc.sleep(500):
+- idle: the main thread 10 -> 0 wakeups a second, the xbmc.sleep(500)
+  thread 10 -> 2.6-3.0, the LibreELEC settings service (waitForAbort(60))
+  10 -> 0;
+- a notification (JSONRPC.NotifyAll) reached onNotification() after
+  0.44-0.49 ms (median of 20), 1.6 ms at most; before, 66-87 ms, 103 ms
+  at most;
+- 200 notifications in 4.3 s: all arrive, 51.5 ms median and 100 ms
+  longest as before; the main thread woke 46-47 times (before 67-74) and
+  used 8.5-9.4 ms of CPU for them (before 11.2-11.4 ms);
+- Kodi stopped: the settings service ended 2-4 ms after "Stopping all"
+  (before 4-5 ms).
+---
+ xbmc/interfaces/legacy/CallbackHandler.cpp | 25 ++++++++++++++++
+ xbmc/interfaces/legacy/CallbackHandler.h   | 34 ++++++++++++++++++++++
+ xbmc/interfaces/legacy/ModuleXbmc.cpp      | 22 +++++++++++---
+ xbmc/interfaces/legacy/Monitor.cpp         | 26 +++++++++++++++--
+ 4 files changed, 100 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/interfaces/legacy/CallbackHandler.cpp b/xbmc/interfaces/legacy/CallbackHandler.cpp
+index 4c184c4..b0bf383 100644
+--- a/xbmc/interfaces/legacy/CallbackHandler.cpp
++++ b/xbmc/interfaces/legacy/CallbackHandler.cpp
+@@ -12,6 +12,7 @@
+ #include "commons/Exception.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -35,6 +36,23 @@ namespace XBMCAddon
+   static CCriticalSection critSection;
+   static CallbackQueue g_callQueue;
+   static bool g_callQueueClosed = false;
++  // Hades: the threads that wait for their callbacks (CallbackWaiter)
++  static std::vector<CallbackWaiter*> g_waiters;
++
++  CallbackWaiter::CallbackWaiter()
++  {
++    std::unique_lock lock(critSection);
++    g_waiters.push_back(this);
++    if (std::ranges::any_of(g_callQueue, [this](const AddonClass::Ref<AsyncCallbackMessage>& p)
++                            { return p->handler->m_thread == thread; }))
++      event.Set();
++  }
++
++  CallbackWaiter::~CallbackWaiter()
++  {
++    std::unique_lock lock(critSection);
++    std::erase(g_waiters, this);
++  }
+ 
+   void RetardedAsyncCallbackHandler::invokeCallback(Callback* cb)
+   {
+@@ -47,6 +65,13 @@ namespace XBMCAddon
+       return;
+     }
+     g_callQueue.push_back(new AsyncCallbackMessage(cb,this));
++
++    // Hades: the thread that runs it, if it waits for it now (CallbackWaiter)
++    for (CallbackWaiter* waiter : g_waiters)
++    {
++      if (waiter->thread == m_thread)
++        waiter->event.Set();
++    }
+   }
+ 
+   RetardedAsyncCallbackHandler::~RetardedAsyncCallbackHandler()
+diff --git a/xbmc/interfaces/legacy/CallbackHandler.h b/xbmc/interfaces/legacy/CallbackHandler.h
+index 9377bf5..e6c9e85 100644
+--- a/xbmc/interfaces/legacy/CallbackHandler.h
++++ b/xbmc/interfaces/legacy/CallbackHandler.h
+@@ -10,6 +10,10 @@
+ 
+ #include "AddonClass.h"
+ #include "CallbackFunction.h"
++#include "threads/Event.h"
++
++#include <chrono>
++#include <thread>
+ 
+ namespace XBMCAddon
+ {
+@@ -58,6 +62,36 @@ namespace XBMCAddon
+ 
+     virtual bool isStateOk(AddonClass* obj) =  0;
+     virtual bool shouldRemoveCallback(AddonClass* obj, void* userData) = 0;
++
++  private:
++    friend class CallbackWaiter;
++
++    // Hades: the thread that made this handler, the one its callbacks run in (isStateOk() takes the
++    // state of the thread that made it): a CallbackWaiter of it is woken by each of them
++    const std::thread::id m_thread{std::this_thread::get_id()};
++  };
++
++  /**
++   * Hades: a thread that waits for its callbacks to run them (xbmc.Monitor.waitForAbort(),
++   * xbmc.sleep()). While it exists, each callback queued for a handler that this thread made sets
++   * its event, so the thread runs it at once instead of waking 10 times a second to look for one.
++   * The event is set when it is made if a callback for this thread is queued already: a wait with
++   * it runs those first. Callbacks that come one after another run at most once in RUN_INTERVAL,
++   * the 100 ms of before: after a run that a callback woke, the thread waits that long for nothing
++   * but its end (or the abort), so a stream of them wakes it no more often than before.
++   */
++  class CallbackWaiter
++  {
++  public:
++    CallbackWaiter();
++    ~CallbackWaiter();
++    CallbackWaiter(const CallbackWaiter&) = delete;
++    CallbackWaiter& operator=(const CallbackWaiter&) = delete;
++
++    static constexpr std::chrono::milliseconds RUN_INTERVAL{100};
++
++    CEvent event;
++    const std::thread::id thread{std::this_thread::get_id()};
+   };
+ 
+ }
+diff --git a/xbmc/interfaces/legacy/ModuleXbmc.cpp b/xbmc/interfaces/legacy/ModuleXbmc.cpp
+index 0ffb3b3..be14266 100644
+--- a/xbmc/interfaces/legacy/ModuleXbmc.cpp
++++ b/xbmc/interfaces/legacy/ModuleXbmc.cpp
+@@ -11,6 +11,7 @@
+ #include "ModuleXbmc.h"
+ 
+ #include "AddonUtils.h"
++#include "CallbackHandler.h"
+ #include "DatabaseManager.h"
+ #include "FileItem.h"
+ #include "GUIInfoManager.h"
+@@ -51,6 +52,7 @@
+ #include "utils/XTimeUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <vector>
+ 
+ using namespace KODI;
+@@ -150,16 +152,28 @@ namespace XBMCAddon
+       XBMC_TRACE;
+ 
+       XbmcThreads::EndTime<> endTime{std::chrono::milliseconds(timemillis)};
++      // Hades: woken by each callback queued for this thread, not every 100 ms to look for one
++      // (as xbmc.Monitor.waitForAbort())
++      CallbackWaiter callbacks;
++      bool woken = false;
+       while (!endTime.IsTimePast())
+       {
+         LanguageHook* lh = NULL;
+         {
+           DelayedCallGuard dcguard;
+           lh = dcguard.getLanguageHook(); // borrow this
+-          long nextSleep = endTime.GetTimeLeft().count();
+-          if (nextSleep > 100)
+-            nextSleep = 100; // only sleep for 100 millis
+-          KODI::TIME::Sleep(std::chrono::milliseconds(nextSleep));
++          if (woken)
++          {
++            // (callbacks that come one after another, at most every 100 ms, as before)
++            KODI::TIME::Sleep(std::min(endTime.GetTimeLeft(), CallbackWaiter::RUN_INTERVAL));
++            woken = false;
++          }
++          else
++          {
++            // (an hour at most at a time: a wait cannot be given the longest durations)
++            woken = callbacks.event.Wait(
++                std::min(endTime.GetTimeLeft(), std::chrono::milliseconds{std::chrono::hours{1}}));
++          }
+         }
+         if (lh != NULL)
+           lh->MakePendingCalls();
+diff --git a/xbmc/interfaces/legacy/Monitor.cpp b/xbmc/interfaces/legacy/Monitor.cpp
+index 34d0553..8f7e865 100644
+--- a/xbmc/interfaces/legacy/Monitor.cpp
++++ b/xbmc/interfaces/legacy/Monitor.cpp
+@@ -45,13 +45,33 @@ namespace XBMCAddon
+       if (timeoutMS <= 0)
+         endTime.SetInfinite();
+ 
++      // Hades: woken by the abort and by each callback queued for this thread, not every 100 ms to
++      // look for one: a script that waits here no longer wakes 10 times a second for nothing
++      // (and the callbacks that come one after another, at most every 100 ms, as before)
++      CallbackWaiter callbacks;
++      bool woken = false;
+       while (!endTime.IsTimePast())
+       {
+         {
+           DelayedCallGuard dg(languageHook);
+-          auto timeout = std::min(endTime.GetTimeLeft(), 100ms);
+-          if (abortEvent.Wait(timeout))
+-            return true;
++          if (woken)
++          {
++            if (abortEvent.Wait(std::min(endTime.GetTimeLeft(), CallbackWaiter::RUN_INTERVAL)))
++              return true;
++            woken = false;
++          }
++          else
++          {
++            XbmcThreads::CEventGroup events{&abortEvent, &callbacks.event};
++            CEvent* event;
++            if (timeoutMS <= 0)
++              event = events.wait();
++            else // (an hour at most at a time: a wait cannot be given the longest durations)
++              event = events.wait(std::min(endTime.GetTimeLeft(), std::chrono::milliseconds{1h}));
++            if (abortEvent.Signaled())
++              return true;
++            woken = event == &callbacks.event;
++          }
+         }
+         if (languageHook)
+           languageHook->MakePendingCalls();
+-- 
+2.53.0
+

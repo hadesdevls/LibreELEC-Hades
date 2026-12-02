@@ -1,0 +1,39 @@
+From 86398529eb465f8441edfdd16fd14229e198e2aa Mon Sep 17 00:00:00 2001
+From: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+Date: Sat, 21 Nov 2026 05:46:46 +1000
+Subject: [PATCH] nfs4: only follow an OPEN NFS4ERR_SYMLINK for requests that
+ sent OPEN
+
+nfs4_lookup_path_1_cb() handles the replies for every path based NFSv4
+operation and calls nfs4_open_readlink() on all of them. That scanned
+the reply for an OPEN result with NFS4ERR_SYMLINK and then treated the
+request as an open, using data->filler.data as the name to READLINK.
+For a request that was not an open, a server that put such a result in
+its reply made the client use whatever filler.data held, NULL for
+chmod, as a string.
+
+Only nfs4_populate_open sends OPEN, so skip this for anything else.
+
+Reported-by: Kun-Wei Wu <kunweiwu2004@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Ronnie Sahlberg <ronniesahlberg@gmail.com>
+(cherry picked from commit 86398529eb465f8441edfdd16fd14229e198e2aa)
+---
+ lib/nfs_v4.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/lib/nfs_v4.c b/lib/nfs_v4.c
+index 290ed4519905698ec53faa0de92823247b1d95f8..00aab920809eb5c5b25ae82830e054395f75a780 100644
+--- a/lib/nfs_v4.c
++++ b/lib/nfs_v4.c
+@@ -3280,6 +3280,10 @@ nfs4_open_readlink(struct rpc_context *rpc, COMPOUND4res *res,
+         struct nfs_context *nfs = data->nfs;
+         int i;
+ 
++        if (data->filler.func != nfs4_populate_open) {
++                return 0;
++        }
++
+         for (i = 0; i < (int)res->resarray.resarray_len; i++) {
+                 OPEN4res *ores;
+ 

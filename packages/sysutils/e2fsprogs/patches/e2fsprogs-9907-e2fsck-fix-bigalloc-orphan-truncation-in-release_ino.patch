@@ -1,0 +1,139 @@
+From 83986150cff8b0fc4e3e661e1a58188df1fc001f Mon Sep 17 00:00:00 2001
+From: Jeremy Bongio <jbongio@google.com>
+Date: Mon, 23 Nov 2026 00:53:54 +0000
+Subject: [PATCH] e2fsck: fix bigalloc orphan truncation in
+ release_inode_blocks
+
+Commit 707599bf4801 ("e2fsck: release clusters only once in
+release_inode_blocks") added an early return in release_inode_block()
+whenever pb->last_cluster matches the current block's cluster. While
+that works when clearing unlinked orphaned inodes (i_links_count == 0),
+it breaks truncating still-linked orphaned inodes (pb->truncating == 1)
+on bigalloc file systems in several ways:
+
+1. On a fully truncated cluster, block 0 sets pb->last_cluster, unmaps
+   *block_nr = 0, and frees the entire cluster in fs->block_map, while
+   subsequent blocks in the same cluster return 0 early without setting
+   *block_nr = 0 or BLOCK_CHANGED. Those remaining blocks stay mapped in
+   the inode's extent tree pointing at a freed cluster.
+2. On a partially truncated boundary cluster where earlier blocks are
+   below pb->truncate_block, the retained block sets pb->last_cluster
+   before returning 0, causing truncated tail blocks in that cluster to
+   skip *block_nr = 0 as well.
+3. Freeing a cluster updated ctx->free_blocks by 1 block instead of
+   EXT2FS_CLUSTER_RATIO(fs) blocks and subtracted fs->blocksize instead
+   of EXT2_CLUSTER_SIZE(fs->super) from quota usage, leaving
+   s_free_blocks_count and quota usage inconsistent after preen-mode
+   orphan recovery.
+4. Initializing pb.last_cluster to 0 could collide with cluster 0.
+5. Under BLOCK_FLAG_DEPTH_TRAVERSE, extent tree and indirect block
+   visits (blockcnt < 0) occur between data blocks of adjacent leaves
+   and overwrote pb->last_cluster. If a physical cluster was split
+   across two extent leaves, truncating inside that cluster freed the
+   still-live cluster, and clearing an unlinked orphan aborted with
+   PR_0_ORPHAN_ALREADY_CLEARED_BLOCK.
+
+Fix this by unmapping every truncated block (*block_nr = 0 and
+BLOCK_CHANGED) before skipping duplicate per-cluster deallocation,
+recording pb->last_cluster on retained direct blocks so partially
+truncated clusters remain allocated, restricting pb->last_cluster checks
+and updates to direct blocks (blockcnt >= 0), accounting freed clusters
+in cluster units for ctx->free_blocks and quota_data_sub(), and
+initializing pb.last_cluster to ~(blk64_t)0.
+
+Addresses-Google-Bug: 572887203
+Fixes: 707599bf4801 ("e2fsck: release clusters only once in release_inode_blocks")
+Signed-off-by: Jeremy Bongio <jbongio@google.com>
+Signed-off-by: Theodore Ts'o <tytso@mit.edu>
+
+(cherry picked from commit 83986150cff8b0fc4e3e661e1a58188df1fc001f
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/super.c | 31 ++++++++++++++++++-------------
+ 1 file changed, 18 insertions(+), 13 deletions(-)
+
+diff --git a/e2fsck/super.c b/e2fsck/super.c
+index cfc0919..440453e 100644
+--- a/e2fsck/super.c
++++ b/e2fsck/super.c
+@@ -103,11 +103,6 @@ static int release_inode_block(ext2_filsys fs,
+ 	if (blk == 0)
+ 		return 0;
+ 
+-	if (pb->last_cluster == cluster)
+-		return 0;
+-
+-	pb->last_cluster = cluster;
+-
+ 	if ((blk < fs->super->s_first_data_block) ||
+ 	    (blk >= ext2fs_blocks_count(fs->super))) {
+ 		fix_problem(ctx, PR_0_ORPHAN_ILLEGAL_BLOCK_NUM, pctx);
+@@ -116,7 +111,8 @@ static int release_inode_block(ext2_filsys fs,
+ 		return BLOCK_ABORT;
+ 	}
+ 
+-	if (!ext2fs_test_block_bitmap2(fs->block_map, blk)) {
++	if ((blockcnt < 0 || pb->last_cluster != cluster) &&
++	    !ext2fs_test_block_bitmap2(fs->block_map, blk)) {
+ 		fix_problem(ctx, PR_0_ORPHAN_ALREADY_CLEARED_BLOCK, pctx);
+ 		goto return_abort;
+ 	}
+@@ -150,8 +146,10 @@ static int release_inode_block(ext2_filsys fs,
+ 		 * We don't remove direct blocks until we've reached
+ 		 * the truncation block.
+ 		 */
+-		if (blockcnt >= 0 && blockcnt < pb->truncate_block)
++		if (blockcnt >= 0 && blockcnt < pb->truncate_block) {
++			pb->last_cluster = cluster;
+ 			return 0;
++		}
+ 		/*
+ 		 * If part of the last block needs truncating, we do
+ 		 * it here.
+@@ -168,15 +166,22 @@ static int release_inode_block(ext2_filsys fs,
+ 			if (pb->errcode)
+ 				goto return_abort;
+ 		}
+-		pb->truncated_blocks++;
+ 		*block_nr = 0;
+ 		retval |= BLOCK_CHANGED;
+ 	}
+ 
++	if (blockcnt >= 0) {
++		if (pb->last_cluster == cluster)
++			return retval;
++		pb->last_cluster = cluster;
++	}
++	if (pb->truncating)
++		pb->truncated_blocks++;
+ 	if (ctx->qctx)
+-		quota_data_sub(ctx->qctx, pb->inode, 0, ctx->fs->blocksize);
++		quota_data_sub(ctx->qctx, pb->inode, 0,
++			       EXT2_CLUSTER_SIZE(fs->super));
+ 	ext2fs_block_alloc_stats2(fs, blk, -1);
+-	ctx->free_blocks++;
++	ctx->free_blocks += EXT2FS_CLUSTER_RATIO(fs);
+ 	return retval;
+ }
+ 
+@@ -203,7 +208,7 @@ static int release_inode_blocks(e2fsck_t ctx, ext2_ino_t ino,
+ 	pb.abort = 0;
+ 	pb.errcode = 0;
+ 	pb.pctx = pctx;
+-	pb.last_cluster = 0;
++	pb.last_cluster = ~(blk64_t)0;
+ 	pb.inode = inode;
+ 	if (inode->i_links_count) {
+ 		pb.truncating = 1;
+@@ -253,9 +258,9 @@ release_acl:
+ 		if (count == 0) {
+ 			if (ctx->qctx)
+ 				quota_data_sub(ctx->qctx, inode, 0,
+-						ctx->fs->blocksize);
++					       EXT2_CLUSTER_SIZE(fs->super));
+ 			ext2fs_block_alloc_stats2(fs, blk, -1);
+-			ctx->free_blocks++;
++			ctx->free_blocks += EXT2FS_CLUSTER_RATIO(fs);
+ 		}
+ 		ext2fs_file_acl_block_set(fs, EXT2_INODE(inode), 0);
+ 	}

@@ -1,0 +1,212 @@
+From 104907d642d319c447a57e0740f251da5ec69b8a Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:56:07 +0000
+Subject: [PATCH] [filesystem] Do not stop the interface to open a clicked file
+ that may be a folder
+
+A click on a file that may be a folder (an archive, a playlist, a file of
+an audio decoder add-on) in a media window or in the file manager opens
+it on the thread of the interface to see whether it holds files
+(CGUIMediaWindow::OnClick(), CGUIWindowFileManager::OnClick(),
+CFileDirectoryFactory::Create()). For a file on a server that is a
+request to the server, which takes as long as the server takes to
+answer, up to the timeout of its client. With the SMB server stopped,
+a click on a playlist in Music or in the file manager left the interface
+frozen for 55 s in QEMU, the thread of the interface waiting in
+CSMBFile::Open() under CPlaylistFileDirectory::GetDirectory() under
+CFileDirectoryFactory::Create(), and a click on an archive in the file
+manager for 30 s, in CSMBFile::Stat() under CZipManager::GetZipList().
+
+The new CFileDirectoryFactory::CreateKeepingGuiAlive() makes the
+directory, for a path on a server (CApplicationPlay::AsksAServer()) and
+on the thread of the interface, on a thread of its own with a copy of
+the item while the interface waits with the busy dialog
+(CGUIDialogBusy::WaitDetached()); the copy, as Create() left it, then
+replaces the item. What is asked and what is made of the answer are the
+same: only the thread changes. Back cancels the click: nothing is opened
+or played. As the interface goes on meanwhile, the click goes on only
+for the item it was for, still at its place in the list. Any other path,
+or any other thread, is made where it was.
+---
+ xbmc/filesystem/FileDirectoryFactory.cpp | 61 ++++++++++++++++++++++++
+ xbmc/filesystem/FileDirectoryFactory.h   | 15 ++++++
+ xbmc/windows/GUIMediaWindow.cpp          | 17 +++++--
+ xbmc/windows/GUIWindowFileManager.cpp    | 17 +++++--
+ 4 files changed, 102 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/filesystem/FileDirectoryFactory.cpp b/xbmc/filesystem/FileDirectoryFactory.cpp
+index c230139..ea84ccd 100644
+--- a/xbmc/filesystem/FileDirectoryFactory.cpp
++++ b/xbmc/filesystem/FileDirectoryFactory.cpp
+@@ -30,6 +30,9 @@
+ #include "addons/ExtsMimeSupportList.h"
+ #include "addons/VFSEntry.h"
+ #include "addons/addoninfo/AddonInfo.h"
++#include "application/ApplicationPlay.h"
++#include "dialogs/GUIDialogBusy.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "music/MusicDatabase.h"
+ #include "music/MusicFileItemClassify.h"
+ #if defined(TARGET_ANDROID)
+@@ -42,6 +45,11 @@
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ 
++#include <atomic>
++#include <chrono>
++#include <memory>
++#include <utility>
++
+ using namespace ADDON;
+ using namespace KODI;
+ using namespace KODI::ADDONS;
+@@ -92,6 +100,59 @@ CFileDirectoryFactory::CFileDirectoryFactory(void) = default;
+ 
+ CFileDirectoryFactory::~CFileDirectoryFactory(void) = default;
+ 
++bool CFileDirectoryFactory::CreateKeepingGuiAlive(CFileItem& item,
++                                                  const std::string& mask,
++                                                  bool& isFileFolder)
++{
++  isFileFolder = false;
++  const std::string path{item.GetPath()};
++  if (!CApplicationPlay::AsksAServer(path) || !CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    const std::unique_ptr<IFileDirectory> dir{Create(item.GetURL(), &item, mask)};
++    isFileFolder = dir != nullptr;
++    return true;
++  }
++
++  // the work owns all it uses: the wait may be cancelled before it ends
++  struct Made
++  {
++    Made(const CFileItem& toMake, std::string toMask) : item(toMake), mask(std::move(toMask)) {}
++    CFileItem item;
++    const std::string mask;
++    bool isFileFolder{false};
++  };
++  const auto made = std::make_shared<Made>(item, mask);
++  const auto start = std::chrono::steady_clock::now();
++  const bool ended = CGUIDialogBusy::WaitDetached(
++      [made](const std::atomic<bool>&)
++      {
++        const std::unique_ptr<IFileDirectory> dir{
++            Create(made->item.GetURL(), &made->item, made->mask)};
++        made->isFileFolder = dir != nullptr;
++      },
++      100, true);
++  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now() - start)
++                      .count();
++  if (!ended)
++  {
++    CLog::Log(LOGINFO,
++              "CFileDirectoryFactory: {} is not opened: the wait for its server was cancelled "
++              "after {} ms",
++              CURL::GetRedacted(path), ms);
++    return false;
++  }
++  // the work has ended and let go of it: the item as Create() left it, as if made here
++  item = std::move(made->item);
++  isFileFolder = made->isFileFolder;
++  if (ms >= 100)
++    CLog::Log(LOGINFO,
++              "CFileDirectoryFactory: the server of {} said what is in it in {} ms, the interface "
++              "going on meanwhile",
++              CURL::GetRedacted(path), ms);
++  return true;
++}
++
+ // return NULL + set pItem->IsFolder() to remove it completely from list.
+ IFileDirectory* CFileDirectoryFactory::Create(const CURL& url, CFileItem* pItem, const std::string& strMask)
+ {
+diff --git a/xbmc/filesystem/FileDirectoryFactory.h b/xbmc/filesystem/FileDirectoryFactory.h
+index b5b4575..c6b9dec 100644
+--- a/xbmc/filesystem/FileDirectoryFactory.h
++++ b/xbmc/filesystem/FileDirectoryFactory.h
+@@ -22,5 +22,20 @@ public:
+   CFileDirectoryFactory(void);
+   virtual ~CFileDirectoryFactory(void);
+   static IFileDirectory* Create(const CURL& url, CFileItem* pItem, const std::string& strMask="");
++
++  /*! \brief Hades: Create() for an item picked in the interface (a click), with the thread of the
++   interface going on while a server is asked
++   Create() opens the file (an archive, a playlist, a file of an audio decoder add-on...) to see
++   whether it holds files. For a path on a server (CApplicationPlay::AsksAServer()), on the thread
++   of the interface, Create() runs on a thread of its own with a copy of the item while the thread
++   of the interface waits as CGUIDialogBusy::WaitDetached() does (drawing, taking input, the busy
++   dialog after 100 ms, Back cancels); the copy, as Create() left it, then replaces the item. Any
++   other path, or on any other thread, is asked here.
++   \param item the item; changed as Create() changes it
++   \param mask as for Create()
++   \param[out] isFileFolder true if Create() made a directory for the item
++   \return false if the user cancelled the wait: the item is unchanged and isFileFolder false
++   */
++  static bool CreateKeepingGuiAlive(CFileItem& item, const std::string& mask, bool& isFileFolder);
+ };
+ }
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index 7cb4fbf..3150b06 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -1100,13 +1100,22 @@ bool CGUIMediaWindow::OnClick(int iItem, const std::string &player)
+ 
+   if (!pItem->IsFolder() && pItem->IsFileFolder(FileFolderType::MASK_ONCLICK))
+   {
+-    XFILE::IFileDirectory *pFileDirectory = nullptr;
+-    pFileDirectory = XFILE::CFileDirectoryFactory::Create(pItem->GetURL(), pItem.get(), "");
+-    if(pFileDirectory)
++    // (Hades: the interface goes on while a server is asked; Back cancels the click)
++    bool isFileFolder{false};
++    if (!XFILE::CFileDirectoryFactory::CreateKeepingGuiAlive(*pItem, "", isFileFolder))
++      return true;
++    if (isFileFolder)
+       pItem->SetFolder(true);
+     else if (pItem->IsFolder())
+       pItem->SetFolder(false);
+-    delete pFileDirectory;
++    // the list may have changed while the server was asked (a refresh, another window): the click
++    // goes on only for the item it was for, still at its place
++    if (m_vecItems->Get(iItem) != pItem)
++    {
++      CLog::Log(LOGINFO, "CGUIMediaWindow::OnClick - {} is no longer in the list: not opened",
++                CURL::GetRedacted(pItem->GetPath()));
++      return true;
++    }
+   }
+ 
+   if (pItem->IsScript())
+diff --git a/xbmc/windows/GUIWindowFileManager.cpp b/xbmc/windows/GUIWindowFileManager.cpp
+index af7bbf4..a3549f2 100644
+--- a/xbmc/windows/GUIWindowFileManager.cpp
++++ b/xbmc/windows/GUIWindowFileManager.cpp
+@@ -576,13 +576,22 @@ void CGUIWindowFileManager::OnClick(int iList, int iItem)
+ 
+   if (!pItem->IsFolder() && pItem->IsFileFolder(FileFolderType::MASK_ALL))
+   {
+-    XFILE::IFileDirectory *pFileDirectory = NULL;
+-    pFileDirectory = XFILE::CFileDirectoryFactory::Create(pItem->GetURL(), pItem.get(), "");
+-    if(pFileDirectory)
++    // (Hades: the interface goes on while a server is asked; Back cancels the click)
++    bool isFileFolder{false};
++    if (!XFILE::CFileDirectoryFactory::CreateKeepingGuiAlive(*pItem, "", isFileFolder))
++      return;
++    if (isFileFolder)
+       pItem->SetFolder(true);
+     else if (pItem->IsFolder())
+       pItem->SetFolder(false);
+-    delete pFileDirectory;
++    // the list may have changed while the server was asked: the click goes on only for the item
++    // it was for, still at its place
++    if (m_vecItems[iList]->Get(iItem) != pItem)
++    {
++      CLog::Log(LOGINFO, "CGUIWindowFileManager::OnClick - {} is no longer in the list: not opened",
++                CURL::GetRedacted(pItem->GetPath()));
++      return;
++    }
+   }
+ 
+   if (pItem->IsFolder())
+-- 
+2.53.0
+

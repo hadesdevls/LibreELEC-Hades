@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mario Limonciello <mario.limonciello@amd.com>
+Date: Thu, 9 Jul 2026 19:13:12 -0500
+Subject: [PATCH] amdgpu: fix self-deadlock in amdgpu_bo_import error path
+
+amdgpu_bo_import() holds dev->bo_table_mutex across the whole import.
+On a late failure it jumps to the free_bo_handle label, which calls
+amdgpu_bo_free() while the mutex is still held. amdgpu_bo_free() takes
+dev->bo_table_mutex itself, and since it is a plain non-recursive mutex
+this results in a permanent self-deadlock.
+
+Release the mutex before cleaning up in the error path so amdgpu_bo_free()
+can acquire it normally, then return. The dedicated unlock label used by
+the early error paths (where no bo has been created yet) keeps unlocking
+exactly once, and the success paths are unchanged, so every path still
+unlocks the mutex exactly once and returns the correct value.
+
+Signed-off-by: Mario Limonciello <mario.limonciello@amd.com>
+(cherry picked from commit 7c22100f0aab8f4cc5ee1d43ad53397cb0264ff1)
+---
+ amdgpu/amdgpu_bo.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/amdgpu/amdgpu_bo.c b/amdgpu/amdgpu_bo.c
+index 74e6398..a65c7b2 100644
+--- a/amdgpu/amdgpu_bo.c
++++ b/amdgpu/amdgpu_bo.c
+@@ -381,10 +381,14 @@ free_bo_handle:
+ 	if (flink_name && open_arg.handle)
+ 		drmCloseBufferHandle(dev->flink_fd, open_arg.handle);
+ 
++	/* Drop the lock before amdgpu_bo_free(), which re-acquires the same
++	 * non-recursive mutex and would otherwise self-deadlock. */
++	pthread_mutex_unlock(&dev->bo_table_mutex);
+ 	if (bo)
+ 		amdgpu_bo_free(bo);
+ 	else
+ 		drmCloseBufferHandle(dev->fd, handle);
++	return r;
+ unlock:
+ 	pthread_mutex_unlock(&dev->bo_table_mutex);
+ 	return r;

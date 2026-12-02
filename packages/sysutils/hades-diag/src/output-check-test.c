@@ -44,7 +44,13 @@ enum pipe_kind {
 	P_CURVE_RED,	/* a curve on red alone, green and blue as they are */
 	P_MIX_RG,	/* green made from red and green (a colour conversion), red and blue as they are */
 	P_GAIN,		/* each component times 255/256, truncated (a gain) */
+	P_CAND,		/* candidate cand of oc_fn_candidate() on each component (8 bits kept: its low 8) */
+	P_PHASE,	/* a dither by the phase of the pixel (column and line), of v * 257 / 256 at 10 bits */
+	P_HALVES,	/* the identity on the left half of the picture, times 257/256 rounded on the right */
+	P_FOLD,		/* the top bit dropped: v and v + 128 give one output, values apart */
 };
+
+static unsigned int cand;
 
 /*
  * Widenings: what a pipe that carries each component at more than 8 bits makes of the 8 bits of the output of
@@ -56,6 +62,7 @@ enum widen_kind {
 	W_REPEAT12,	/* v << 4 | v >> 4 */
 	W_SCALE12,	/* v * 4095 / 255, rounded */
 	W_SCALE10,	/* v * 1023 / 255, rounded */
+	W_CAND,		/* oc_fn_candidate(cand, v), up to 16 bits */
 };
 
 static enum widen_kind widen;
@@ -73,6 +80,8 @@ static unsigned int widen_apply(unsigned int v)
 		return (v * 4095 + 127) / 255;
 	case W_SCALE10:
 		return (v * 1023 + 127) / 255;
+	case W_CAND:
+		return oc_fn_candidate(cand, v);
 	}
 	return v;
 }
@@ -142,9 +151,43 @@ static unsigned int f_gain(unsigned int v, unsigned int c, uint32_t pos)
 	return v * 255 / 256;
 }
 
+static unsigned int f_cand(unsigned int v, unsigned int c, uint32_t pos)
+{
+	(void)c;
+	(void)pos;
+	return oc_fn_candidate(cand, v) & 255;
+}
+
+static unsigned int f_phase(unsigned int v, unsigned int c, uint32_t pos)
+{
+	/* v * 257 / 256 at 10 bits, back to 8 with a threshold of 0 to 3 by the phase of the pixel (a 2x2 pattern) */
+	const unsigned int t = (pos % W) % 2 + 2 * ((pos / W) % 2), ten = v * 4 + (v >> 6), out = (ten + t) >> 2;
+
+	(void)c;
+	return out > 255 ? 255 : out;
+}
+
+static unsigned int f_halves(unsigned int v, unsigned int c, uint32_t pos)
+{
+	const unsigned int out = (v * 257 + 128) / 256;
+
+	(void)c;
+	if (pos % W < W / 2)
+		return v;
+	return out > 255 ? 255 : out;
+}
+
 static uint32_t pipe_apply(enum pipe_kind kind, uint32_t rgb, uint32_t pos)
 {
 	switch (kind) {
+	case P_FOLD:
+		return rgb & 0x7f7f7f;
+	case P_CAND:
+		return per_component(rgb, f_cand, pos);
+	case P_PHASE:
+		return per_component(rgb, f_phase, pos);
+	case P_HALVES:
+		return per_component(rgb, f_halves, pos);
 	case P_IDENTITY:
 		return rgb;
 	case P_GAMMA:
@@ -661,6 +704,312 @@ static void test_edges(void)
 	}
 }
 
+/* ---- the function of each component (output-check.h) ---- */
+
+/* The pictures of the function measured as output-check.c measures them (fn_all()): one frame each */
+static void fn_measure(enum crc_kind ck, enum pipe_kind pk, struct oc_fn_measure *fm)
+{
+	struct oc_picture p = {.kind = OC_FN_LEVEL, .width = W, .height = H};
+	unsigned int v, c, k;
+
+	memset(fm, 0, sizeof(*fm));
+	fm->values = crc_values(ck);
+	for (v = 0; v < OC_FN_VALUES; v++) {
+		p.value = v;
+		frame_crc(ck, pk, &p, false, &fm->level[v]);
+	}
+	p.value = 0;
+	frame_crc(ck, pk, &p, false, &fm->zero_end);
+	p.kind = OC_FN_CLASS;
+	for (c = 0; c < OC_FN_CLASSES; c++)
+		for (k = 1; k < OC_FN_CLASS_VALUES; k++) {
+			p.cls = c;
+			p.value = oc_fn_class_value(k);
+			frame_crc(ck, pk, &p, false, &fm->cls[c][k]);
+		}
+}
+
+/* What the analysis must find for a function g of each component seen whole by the CRC: computed from g itself */
+static void fn_expect(const char *name, const struct oc_fn_value *f, const uint32_t *g)
+{
+	uint64_t d[OC_FN_VALUES];
+	uint32_t h[OC_FN_VALUES];
+	unsigned int v, w, distinct = 0, c;
+	bool runs = true;
+
+	for (v = 0; v < OC_FN_VALUES; v++) {
+		d[v] = g[v] ^ g[0];
+		for (w = 0; w < v && g[w] != g[v]; w++)
+			;
+		if (w == v)
+			distinct++;
+		else if (g[v - 1] != g[v])
+			runs = false;
+		CHECK(f->first[v] == w, "%s: value 0x%02x first 0x%02x, expected 0x%02x", name, v, f->first[v], w);
+	}
+	CHECK(f->measured, "%s: not measured", name);
+	CHECK(f->distinct == distinct, "%s: %u different, expected %u", name, f->distinct, distinct);
+	CHECK(f->rank == oc_rank(d, OC_FN_VALUES), "%s: rank %u, expected %u", name, f->rank,
+	      oc_rank(d, OC_FN_VALUES));
+	CHECK(f->neighbours_only == runs, "%s: runs %d, expected %d", name, f->neighbours_only, runs);
+	for (c = 0; c < oc_fn_candidates(); c++) {
+		bool want;
+
+		for (v = 0; v < OC_FN_VALUES; v++)
+			h[v] = oc_fn_candidate(c, v);
+		want = oc_fn_fits(h, g, OC_FN_VALUES);
+		CHECK(!!(f->fits & (1ull << c)) == want, "%s: candidate %u (%s) fits %d, expected %d", name, c,
+		      oc_fn_candidate_name(c), !!(f->fits & (1ull << c)), want);
+	}
+}
+
+static void fn_judge(const char *name, enum crc_kind ck, enum pipe_kind pk, struct oc_fn_result *r)
+{
+	struct oc_fn_measure fm;
+	unsigned int i, q;
+
+	fn_measure(ck, pk, &fm);
+	oc_fn_analyse(&fm, ck == C_CRC16X3_WIDE ? 16 : 8, r);
+	printf("%-44s", name);
+	for (i = 0; i < r->values; i++) {
+		printf(" [%u: %u different, rank %u, fits %#llx, position", i, r->v[i].distinct, r->v[i].rank,
+		       (unsigned long long)r->v[i].fits);
+		for (q = 0; q < OC_FN_CMPS; q++)
+			printf(" %d", r->v[i].compare[q]);
+		printf("]");
+	}
+	printf("\n");
+}
+
+static void test_fn(void)
+{
+	struct oc_fn_result r;
+	uint32_t g[OC_FN_VALUES];
+	unsigned int c, v, i, q, n = oc_fn_candidates();
+	char name[128];
+
+	CHECK(n <= OC_FN_MAX_CANDIDATES, "%u candidates", n);
+	for (c = 0; c < n; c++) {
+		uint32_t most = 0;
+
+		CHECK(oc_fn_candidate_name(c)[0] != '?', "candidate %u has no name", c);
+		for (v = 0; v < OC_FN_VALUES; v++)
+			if (oc_fn_candidate(c, v) > most)
+				most = oc_fn_candidate(c, v);
+		CHECK(most <= 0xffff, "candidate %u: up to %#x", c, most);
+	}
+	/* a few values of the candidates, by hand */
+	CHECK(oc_fn_candidate(0, 200) == 200 && oc_fn_candidate(1, 201) == 200 && oc_fn_candidate(2, 203) == 200,
+	      "identity and truncations");
+	CHECK(oc_fn_candidate(3, 201) == 202 && oc_fn_candidate(3, 255) == 254, "rounded to 7 bits");
+	CHECK(oc_fn_candidate(9, 127) == 127 && oc_fn_candidate(9, 128) == 129 && oc_fn_candidate(9, 255) == 255,
+	      "257/256 rounded");
+	CHECK(oc_fn_candidate(12, 0) == 16 && oc_fn_candidate(12, 255) == 235 && oc_fn_candidate(14, 16) == 0 &&
+		      oc_fn_candidate(14, 235) == 255,
+	      "ranges");
+	CHECK(oc_fn_candidate(21, 255) == 4095 && oc_fn_candidate(22, 255) == 1023 && oc_fn_candidate(21, 1) == 16,
+	      "widenings");
+
+	/* the values of the classes: 0 first, all different, their bits spanning all 8 */
+	{
+		uint64_t d[OC_FN_CLASS_VALUES];
+		unsigned int k, j, same = 0;
+
+		for (k = 0; k < OC_FN_CLASS_VALUES; k++) {
+			d[k] = oc_fn_class_value(k);
+			for (j = 0; j < k; j++)
+				same += oc_fn_class_value(j) == oc_fn_class_value(k);
+		}
+		CHECK(oc_fn_class_value(0) == 0 && !same && oc_rank(d, OC_FN_CLASS_VALUES) == 8,
+		      "the values of the classes: first %u, %u alike, rank %u", oc_fn_class_value(0), same,
+		      oc_rank(d, OC_FN_CLASS_VALUES));
+	}
+
+	/* oc_rank and oc_fn_fits by themselves */
+	{
+		const uint64_t w3[] = {1, 2, 3, 4, 0, 6};
+		uint32_t id[OC_FN_VALUES], swap[OC_FN_VALUES], inv[OC_FN_VALUES], gam[OC_FN_VALUES], dup[OC_FN_VALUES];
+
+		CHECK(oc_rank(w3, 6) == 3, "rank of 1, 2, 3, 4, 0, 6: %u", oc_rank(w3, 6));
+		for (v = 0; v < OC_FN_VALUES; v++) {
+			id[v] = v;
+			swap[v] = ((v & 0x0f) << 4) | (v >> 4);
+			inv[v] = (v ^ 0x5a) * 0x101;	/* affine, and wider */
+			gam[v] = oc_fn_candidate(15, v);
+			dup[v] = v & 0xfe;
+		}
+		CHECK(oc_fn_fits(id, swap, OC_FN_VALUES) && oc_fn_fits(swap, id, OC_FN_VALUES), "a swap of bits fits");
+		CHECK(oc_fn_fits(id, inv, OC_FN_VALUES), "an inversion and a repetition fit");
+		CHECK(!oc_fn_fits(id, gam, OC_FN_VALUES) && !oc_fn_fits(gam, id, OC_FN_VALUES), "a curve does not fit");
+		/* the identity with one bit dropped: a map one way, not the other */
+		CHECK(!oc_fn_fits(id, dup, OC_FN_VALUES) && !oc_fn_fits(dup, id, OC_FN_VALUES), "a dropped bit");
+		CHECK(oc_fn_same(id, swap, 16) == OC_FN_SAME, "same: a swap");
+		CHECK(oc_fn_same(id, gam, OC_FN_VALUES) == OC_FN_DIFFERENT, "same: a curve");
+		CHECK(oc_fn_same(id, dup, OC_FN_VALUES) == OC_FN_UNDECIDED, "same: a dropped bit");
+		/* two families whose 16 words are all independent: no relation to compare */
+		{
+			uint32_t ra[OC_FN_CLASS_VALUES], rb[OC_FN_CLASS_VALUES];
+
+			for (v = 0; v < OC_FN_CLASS_VALUES; v++) {
+				ra[v] = hash32(v * 2 + 1);
+				rb[v] = hash32(v * 2 + 1000);
+			}
+			CHECK(oc_fn_same(ra, rb, OC_FN_CLASS_VALUES) == OC_FN_UNDECIDED, "same: two families without a relation");
+		}
+	}
+
+	/* the pictures: oc_fn_row() as oc_pixel(), the classes, and the half */
+	{
+		uint32_t row[W];
+		uint8_t half[W * H];
+		unsigned int cls, counts[OC_FN_CLASSES] = {0}, inh = 0, bad = 0;
+
+		for (i = 0; i < W * H; i++)
+			inh += half[i] = oc_in_half(SEED, i);
+		CHECK(inh > W * H / 3 && inh < 2 * W * H / 3, "the half has %u of %u pixels", inh, W * H);
+		for (cls = 0; cls <= OC_FN_CLASSES; cls++)
+			for (v = 0; v < OC_FN_VALUES; v += 51) {
+				struct oc_picture p = {.kind = cls < OC_FN_CLASSES ? OC_FN_CLASS : OC_FN_LEVEL,
+						       .cls = cls, .value = v, .width = W, .height = H};
+				uint32_t y, x;
+
+				for (y = 0; y < H; y++) {
+					oc_fn_row(&p, half + y * W, y, row);
+					for (x = 0; x < W; x++) {
+						const uint32_t px = oc_pixel(&p, SEED, y * W + x);
+
+						bad += row[x] != (0xff000000u | px);
+						bad += px != 0 && px != v * 0x010101u;
+						if (cls < OC_FN_CLASSES && v == 255 && px)
+							counts[cls]++;
+					}
+				}
+			}
+		CHECK(!bad, "oc_fn_row() and oc_pixel(): %u differences", bad);
+		/* each phase a quarter of H, each half of the picture a half of it */
+		for (cls = OC_FN_EVEN_EVEN; cls <= OC_FN_EVEN_ODD; cls++)
+			CHECK(counts[cls] > inh / 5 && counts[cls] < inh / 3, "class %u: %u of %u", cls, counts[cls], inh);
+		CHECK(counts[OC_FN_LEFT] > inh / 3 && counts[OC_FN_LEFT] < 2 * inh / 3, "left: %u", counts[OC_FN_LEFT]);
+		CHECK(counts[OC_FN_TOP] > inh / 3 && counts[OC_FN_TOP] < 2 * inh / 3, "top: %u", counts[OC_FN_TOP]);
+	}
+
+	/* each candidate, through a pipe that keeps 8 bits and three CRC-16 over bytes (the formatter of DCE) */
+	for (c = 0; c < n; c++) {
+		uint32_t most = 0;
+
+		for (v = 0; v < OC_FN_VALUES; v++) {
+			g[v] = oc_fn_candidate(c, v);
+			most = g[v] > most ? g[v] : most;
+		}
+		if (most > 255)
+			continue;
+		cand = c;
+		snprintf(name, sizeof(name), "fn crc16x3, %s", oc_fn_candidate_name(c));
+		fn_judge(name, C_CRC16X3, P_CAND, &r);
+		CHECK(r.values == 3, "%s: %u values", name, r.values);
+		for (i = 0; i < 3; i++) {
+			fn_expect(name, &r.v[i], g);
+			CHECK(r.v[i].fits & (1ull << c), "%s: does not fit itself", name);
+			CHECK(r.v[i].classes_measured && !r.v[i].beyond && !r.v[i].mixed, "%s: classes, one function",
+			      name);
+			for (q = 0; q < OC_FN_CMPS; q++)
+				CHECK(r.v[i].compare[q] == OC_FN_SAME, "%s: comparison %u: %d", name, q, r.v[i].compare[q]);
+		}
+	}
+	/* each candidate as the CRC sees it at up to 16 bits, two bytes a component (a CRC at 12 bits, DCE's CRTC) */
+	widen = W_CAND;
+	for (c = 0; c < n; c++) {
+		for (v = 0; v < OC_FN_VALUES; v++)
+			g[v] = oc_fn_candidate(c, v);
+		cand = c;
+		snprintf(name, sizeof(name), "fn crc16x3 at 16 bits, %s", oc_fn_candidate_name(c));
+		fn_judge(name, C_CRC16X3_WIDE, P_IDENTITY, &r);
+		for (i = 0; i < 3; i++) {
+			fn_expect(name, &r.v[i], g);
+			CHECK(r.v[i].fits & (1ull << c), "%s: does not fit itself", name);
+		}
+	}
+	widen = W_NONE;
+
+	/* one CRC-32 over the three components: the identity is a function of 8 bits too */
+	fn_judge("fn crc32 identity", C_CRC32, P_IDENTITY, &r);
+	CHECK(r.values == 1 && r.v[0].fits & 1u, "crc32 identity: fits the identity");
+	for (v = 0; v < OC_FN_VALUES; v++)
+		g[v] = v;
+	fn_expect("fn crc32 identity", &r.v[0], g);
+	fn_judge("fn crc32 curve", C_CRC32, P_GAMMA, &r);
+	CHECK(!(r.v[0].fits & 1u) && (r.v[0].fits & (1ull << 15)), "crc32 curve: fits the curve, not the identity");
+
+	/* values merged that are not neighbours */
+	fn_judge("fn crc16x3 top bit dropped", C_CRC16X3, P_FOLD, &r);
+	for (v = 0; v < OC_FN_VALUES; v++)
+		g[v] = v & 0x7f;
+	for (i = 0; i < 3; i++) {
+		fn_expect("fn crc16x3 top bit dropped", &r.v[i], g);
+		CHECK(r.v[i].distinct == 128 && !r.v[i].neighbours_only && r.v[i].first[0x85] == 5,
+		      "top bit dropped: %u: %u different, runs %d", i, r.v[i].distinct, r.v[i].neighbours_only);
+	}
+
+	/* a dither by phase: the phases differ, and no single function fits */
+	fn_judge("fn crc16x3 dither by phase", C_CRC16X3, P_PHASE, &r);
+	for (i = 0; i < 3; i++) {
+		CHECK(r.v[i].measured && !(r.v[i].fits & 1u), "phase: %u: fits the identity", i);
+		CHECK(r.v[i].compare[OC_FN_CMP_ODD_EVEN] == OC_FN_DIFFERENT &&
+			      r.v[i].compare[OC_FN_CMP_EVEN_ODD] == OC_FN_DIFFERENT &&
+			      r.v[i].compare[OC_FN_CMP_ODD_ODD] == OC_FN_DIFFERENT,
+		      "phase: %u: the phases are not found different (%d %d %d)", i, r.v[i].compare[0],
+		      r.v[i].compare[1], r.v[i].compare[2]);
+		/* the halves hold every phase: a mix, compared with nothing */
+		CHECK(r.v[i].beyond && r.v[i].compare[OC_FN_CMP_LEFT_RIGHT] == OC_FN_UNDECIDED &&
+			      r.v[i].compare[OC_FN_CMP_TOP_BOTTOM] == OC_FN_UNDECIDED && !r.v[i].mixed,
+		      "phase: %u: beyond %d, halves %d %d, mixed %d", i, r.v[i].beyond, r.v[i].compare[3],
+		      r.v[i].compare[4], r.v[i].mixed);
+	}
+	/* a function that differs between the halves: those differ; the phases and top and bottom are mixes */
+	fn_judge("fn crc16x3 left and right differ", C_CRC16X3, P_HALVES, &r);
+	for (i = 0; i < 3; i++) {
+		CHECK(r.v[i].compare[OC_FN_CMP_LEFT_RIGHT] == OC_FN_DIFFERENT, "halves: %u: left and right %d", i,
+		      r.v[i].compare[OC_FN_CMP_LEFT_RIGHT]);
+		for (q = 0; q < OC_FN_CMPS; q++)
+			CHECK(q == OC_FN_CMP_LEFT_RIGHT || r.v[i].compare[q] == OC_FN_UNDECIDED,
+			      "halves: %u: comparison %u: %d", i, q, r.v[i].compare[q]);
+		CHECK(r.v[i].rank > 8 && r.v[i].beyond && !r.v[i].mixed,
+		      "halves: %u: rank %u, two functions should give more than 8", i, r.v[i].rank);
+	}
+	/* a dither by pixel (P_SPATIAL, random thresholds): more than one function of 8 bits */
+	fn_judge("fn crc16x3 dither by pixel", C_CRC16X3, P_SPATIAL, &r);
+	for (i = 0; i < 3; i++) {
+		CHECK(r.v[i].rank > 8 && !(r.v[i].fits & 1u), "dither by pixel: %u: rank %u", i, r.v[i].rank);
+		/* every class a mix of many functions: no comparison may say "the same" */
+		for (q = 0; q < OC_FN_CMPS; q++)
+			CHECK(r.v[i].compare[q] != OC_FN_SAME, "dither by pixel: %u: comparison %u the same", i, q);
+	}
+
+	/* not measured, and a drift */
+	{
+		struct oc_fn_measure fm;
+
+		fn_measure(C_CRC16X3, P_IDENTITY, &fm);
+		fm.level[77].measured = false;
+		oc_fn_analyse(&fm, 8, &r);
+		CHECK(!r.v[0].measured && !r.v[0].drift, "a level not measured");
+		fn_measure(C_CRC16X3, P_IDENTITY, &fm);
+		fm.cls[OC_FN_TOP][3].measured = false;
+		oc_fn_analyse(&fm, 8, &r);
+		CHECK(r.v[1].measured && !r.v[1].classes_measured &&
+			      r.v[1].compare[OC_FN_CMP_TOP_BOTTOM] == OC_FN_NOT_MEASURED &&
+			      r.v[1].compare[OC_FN_CMP_LEFT_RIGHT] == OC_FN_SAME,
+		      "a class not measured");
+		fn_measure(C_CRC16X3, P_IDENTITY, &fm);
+		fm.zero_end.v[2] ^= 1;
+		oc_fn_analyse(&fm, 8, &r);
+		CHECK(r.v[0].measured && !r.v[2].measured && r.v[2].drift, "a drift in one value");
+		fm.values = 0;
+		oc_fn_analyse(&fm, 8, &r);
+		CHECK(r.values == 0, "0 values");
+	}
+}
+
 int main(void)
 {
 	struct options corrupt = {.corrupt_c0 = true}, skip = {.skip_bit = true}, retry = {.force_retry = true};
@@ -669,6 +1018,7 @@ int main(void)
 
 	test_pictures();
 	test_edges();
+	test_fn();
 
 	/* One CRC-32 over the output */
 	judge("crc32 identity", C_CRC32, P_IDENTITY, NULL, OC_EXACT, 0, 0, NULL);

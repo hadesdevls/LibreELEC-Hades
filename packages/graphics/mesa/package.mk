@@ -130,11 +130,10 @@ else
   PKG_MESON_OPTS_TARGET+=" -Dgles1=disabled -Dgles2=disabled"
 fi
 
-if [ "${OPENGL_SUPPORT}" = "yes" ]; then
-  PKG_MESON_OPTS_TARGET+=" -Dopengl=true"
-else
-  PKG_MESON_OPTS_TARGET+=" -Dopengl=false"
-fi
+# Hades: desktop OpenGL too, on every build. LibreELEC builds it only where OPENGL_SUPPORT is yes
+# (ee7664b), which the GLES image is not; but the image has libglvnd's libOpenGL.so.0, which would
+# then work with NVIDIA's driver and no longer with Mesa's.
+PKG_MESON_OPTS_TARGET+=" -Dopengl=true"
 
 if [ "${VULKAN_SUPPORT}" = "yes" ]; then
   PKG_DEPENDS_TARGET+=" ${VULKAN} vulkan-tools ply:host"

@@ -1,0 +1,117 @@
+From 1cc74e68a192cfae94a01b988f56c875902071e8 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:45:11 +0000
+Subject: [PATCH] VideoPlayer: a stream player that opens as the display comes
+ back is not left paused
+
+A stream player that opens while the display is lost (a change of
+display mode) is told so: OpenAudioStream() and OpenVideoStream() send
+it a pause with the state of the display. OnResetDisplay() tells the
+players that are open that the display is back. The two ran on two
+threads without a lock: a player that opened as the display came back
+could read the display still lost, miss the resume (it was not open
+yet when the resume was sent, or the resume came first) and send itself
+its pause after it, and stay paused until the next change of the
+display.
+
+The change of the state of the display and what it tells the players
+(OnLostDisplay(), OnResetDisplay()), and the reading of that state by a
+player that opens with the pause it sends, are now under one lock
+(m_displayLostSection): each player gets the pause of the last change
+last. Under the lock only messages are queued and the clock is paused;
+FlushRenderer() stays outside it.
+
+A model of the two sides with the order of their steps forced (the
+player reads the state, the display comes back, the player sends its
+pause): without the lock the player is left paused with the display
+back; with it, it gets the resume last.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 37 ++++++++++++++++++++------
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  4 +++
+ 2 files changed, 33 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 7f851d4..297ef40 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -6144,7 +6144,12 @@ bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
+     // call above on, it reports nothing more about it)
+     m_messenger.Flush(CDVDMsg::PLAYER_AUDIO_OUTPUT_FAILED);
+ 
+-    player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
++    {
++      // Hades: the state of the display as it is now, and no change of it in between
++      // (m_displayLostSection)
++      std::unique_lock lock(m_displayLostSection);
++      player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
++    }
+ 
+     static_cast<IDVDStreamPlayerAudio*>(player)->SetSpeed(m_streamPlayerSpeed);
+     m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_STARTING;
+@@ -6375,7 +6380,12 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+     m_dvChoiceOpened = static_cast<int>(DVBRIDGE::GetOutputChoice());
+ #endif
+ 
+-    player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
++    {
++      // Hades: the state of the display as it is now, and no change of it in between
++      // (m_displayLostSection)
++      std::unique_lock lock(m_displayLostSection);
++      player->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, m_displayLost), 1);
++    }
+ 
+     // look for any EDL files
+     m_Edl.Clear();
+@@ -8610,17 +8620,28 @@ void CVideoPlayer::UpdateVideoRender(bool video)
+ void CVideoPlayer::OnLostDisplay()
+ {
+   CLog::Log(LOGINFO, "VideoPlayer: OnLostDisplay received");
+-  if (m_VideoPlayerAudio->IsInited())
+-    m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
+-  if (m_VideoPlayerVideo->IsInited())
+-    m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
+-  m_clock.Pause(true);
+-  m_displayLost = true;
++  {
++    // Hades: under the lock that a stream player that opens takes to read the state of the
++    // display (m_displayLostSection)
++    std::unique_lock lock(m_displayLostSection);
++    if (m_VideoPlayerAudio->IsInited())
++      m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true),
++                                      1);
++    if (m_VideoPlayerVideo->IsInited())
++      m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true),
++                                      1);
++    m_clock.Pause(true);
++    m_displayLost = true;
++  }
+   FlushRenderer();
+ }
+ 
+ void CVideoPlayer::OnResetDisplay()
+ {
++  // Hades: under the lock that a stream player that opens takes to read the state of the display
++  // (m_displayLostSection): one that opened as the display came back could read it still lost
++  // and send itself a pause after the one of the return, and stay paused until the next change
++  std::unique_lock lock(m_displayLostSection);
+   if (!m_displayLost)
+     return;
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 8797d84..abfd40d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -920,6 +920,10 @@ protected:
+   bool m_updateStreamDetails{false};
+ 
+   std::atomic<bool> m_displayLost;
++  //! Hades: held while the state of the display is changed and told to the stream players
++  //! (OnLostDisplay(), OnResetDisplay()), and while a stream player that opens is told it
++  //! (OpenAudioStream(), OpenVideoStream()): each player gets the pause of the last change last
++  CCriticalSection m_displayLostSection;
+ 
+   /*! Hades: playback started on a BD-J screen with no stream behind it (a screen with no
+       playlist); HasVideo() says so, so that the fullscreen video window owns the screen and
+-- 
+2.53.0
+

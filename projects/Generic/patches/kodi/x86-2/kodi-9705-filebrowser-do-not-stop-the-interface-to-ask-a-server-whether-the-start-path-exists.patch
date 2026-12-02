@@ -1,0 +1,139 @@
+From d24620d5594ec1dff13b37023498f057005de789 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:43:22 +0000
+Subject: [PATCH] [filebrowser] Do not stop the interface to ask a server
+ whether the start path exists
+
+When the file browser opens on a path (an add-on's
+xbmcgui.Dialog().browse() with a default, a setting of a path, the
+source dialog), it asks whether that path exists: CDirectory::Exists(),
+and for a file CFile::Exists() first. For a path on a server that waits
+as long as the server takes, up to the timeout of its client, on the
+thread of the interface: no frame and no input, and Back did nothing.
+
+For a path on a server (CApplicationPlay::AsksAServer()), on the thread
+of the interface, the same question is now asked on a thread of its own
+while the interface waits with the busy dialog
+(CGUIDialogBusy::WaitDetached()). The path is kept apart meanwhile:
+FrameMove(), which runs while the interface goes on, sets m_selectedPath
+from the listing, still empty. The answer does not change; Back gives
+"no", as a path that does not answer gave, and the browser opens on its
+sources.
+---
+ xbmc/dialogs/GUIDialogFileBrowser.cpp | 65 +++++++++++++++++++++++++--
+ 1 file changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/dialogs/GUIDialogFileBrowser.cpp b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+index 9c7b304..2a73754 100644
+--- a/xbmc/dialogs/GUIDialogFileBrowser.cpp
++++ b/xbmc/dialogs/GUIDialogFileBrowser.cpp
+@@ -19,6 +19,7 @@
+ #include "ServiceBroker.h"
+ #include "URL.h"
+ #include "Util.h"
++#include "application/ApplicationPlay.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
+@@ -28,6 +29,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "messaging/helpers/DialogOKHelper.h"
+ #include "network/GUIDialogNetworkSetup.h"
+ #include "network/Network.h"
+@@ -43,9 +45,60 @@
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ 
++#include <chrono>
++#include <memory>
++
+ using namespace KODI::MESSAGING;
+ using namespace XFILE;
+ 
++namespace
++{
++/*!
++ * \brief Whether the path the browser is opened on exists, asked with the interface going on
++ * while a server is asked (Hades)
++ *
++ * The browser asks whether that path exists (CDirectory::Exists(), and for a file CFile::Exists()
++ * first) when it opens. For a path on a server (CApplicationPlay::AsksAServer()) that waits as long
++ * as the server takes, up to the timeout of its client, and on the thread of the interface that was
++ * the interface without a frame and without input. There, it is asked on a thread of its own while
++ * the interface waits with the busy dialog (CGUIDialogBusy::WaitDetached()). Back gives false, as a
++ * path that does not answer gave: the browser opens on its list of sources. What is asked, and so
++ * the answer, do not change.
++ * \param asFolder only CDirectory::Exists() (a path that ends with a slash)
++ */
++bool ExistsKeepingGuiAlive(const std::string& path, bool asFolder)
++{
++  const auto exists = [](const std::string& p, bool folder)
++  { return folder ? CDirectory::Exists(p) : CFile::Exists(p) || CDirectory::Exists(p); };
++  if (!CApplicationPlay::AsksAServer(path) || !CServiceBroker::GetAppMessenger()->IsProcessThread())
++    return exists(path, asFolder);
++
++  // the work owns all it uses: the wait may be cancelled before it ends
++  const auto found = std::make_shared<bool>(false);
++  const auto start = std::chrono::steady_clock::now();
++  const bool ended =
++      CGUIDialogBusy::WaitDetached([found, path, asFolder, exists](const std::atomic<bool>&)
++                                   { *found = exists(path, asFolder); }, 100, true);
++  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now() - start)
++                      .count();
++  if (!ended)
++  {
++    CLog::Log(LOGINFO,
++              "CGUIDialogFileBrowser: the wait for the server of {} was cancelled after {} ms: the "
++              "browser opens on its sources",
++              CURL::GetRedacted(path), ms);
++    return false;
++  }
++  if (ms >= 100)
++    CLog::Log(LOGINFO,
++              "CGUIDialogFileBrowser: the server of {} said whether it exists in {} ms, the "
++              "interface going on meanwhile",
++              CURL::GetRedacted(path), ms);
++  return *found;
++}
++} // namespace
++
+ #define CONTROL_LIST          450
+ #define CONTROL_THUMBS        451
+ #define CONTROL_HEADING_LABEL 411
+@@ -142,6 +195,9 @@ bool CGUIDialogFileBrowser::OnMessage(CGUIMessage& message)
+       m_bConfirmed = false;
+       m_bFlip = false;
+       bool bIsDir = false;
++      // Hades: the interface goes on while a server is asked whether the path exists, and
++      // FrameMove() then sets m_selectedPath from the still empty listing: keep the path apart.
++      std::string selected{m_selectedPath};
+       // this code allows two different selection modes for directories
+       // end the path with a slash to start inside the directory
+       if (URIUtils::HasSlashAtEnd(m_selectedPath))
+@@ -156,14 +212,15 @@ bool CGUIDialogFileBrowser::OnMessage(CGUIMessage& message)
+             bFool = false;
+         }
+ 
+-        if (bFool && !CDirectory::Exists(m_selectedPath))
+-          m_selectedPath.clear();
++        if (bFool && !ExistsKeepingGuiAlive(selected, true))
++          selected.clear();
+       }
+       else
+       {
+-        if (!CFile::Exists(m_selectedPath) && !CDirectory::Exists(m_selectedPath))
+-            m_selectedPath.clear();
++        if (!ExistsKeepingGuiAlive(selected, false))
++          selected.clear();
+       }
++      m_selectedPath = selected;
+ 
+       // find the parent folder if we are a file browser (don't do this for folders)
+       m_Directory->SetPath(m_selectedPath);
+-- 
+2.53.0
+

@@ -1,0 +1,477 @@
+From f59d358bdd6c74891ec3a4a575bd97007ef8d086 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:36:40 +0000
+Subject: [PATCH] [network] Stopping a server lets go its requests that wait
+ for the main thread
+
+The main thread stops the network services and waits for their request
+threads when a profile is loaded or logged off, and when a server is
+switched off. A request that waited for the main thread to process a
+message (many JSON-RPC methods, AirPlay, AirTunes and the actions of the
+UPnP renderer) then never ended, and Kodi hung.
+
+A thread can now run in a stop scope (CApplicationMessenger::CStopScope):
+a message that it sends and waits for is given up once the scope's event
+is set, as SendMsgAbortable() does, unless the main thread is already
+processing it. A question or a notice on screen is then left for no one,
+as when the application stops. The JSON-RPC TCP workers, the requests of
+the web server, the AirPlay server, the AirTunes audio callbacks and the
+actions of the UPnP renderer run in one, and their server sets its event
+before it waits for them.
+---
+ xbmc/messaging/ApplicationMessenger.cpp | 52 ++++++++++++++++++++++++-
+ xbmc/messaging/ApplicationMessenger.h   | 30 ++++++++++++++
+ xbmc/network/AirPlayServer.cpp          |  4 ++
+ xbmc/network/AirPlayServer.h            |  4 ++
+ xbmc/network/AirTunesServer.cpp         |  7 ++++
+ xbmc/network/AirTunesServer.h           |  4 ++
+ xbmc/network/TCPServer.cpp              |  5 +++
+ xbmc/network/TCPServer.h                |  4 ++
+ xbmc/network/WebServer.cpp              |  8 ++++
+ xbmc/network/WebServer.h                |  4 ++
+ xbmc/network/upnp/UPnP.cpp              |  5 +++
+ xbmc/network/upnp/UPnPRenderer.cpp      | 12 ++++++
+ xbmc/network/upnp/UPnPRenderer.h        |  8 ++++
+ 13 files changed, 145 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/messaging/ApplicationMessenger.cpp b/xbmc/messaging/ApplicationMessenger.cpp
+index 2497788..fdd75d6 100644
+--- a/xbmc/messaging/ApplicationMessenger.cpp
++++ b/xbmc/messaging/ApplicationMessenger.cpp
+@@ -17,6 +17,7 @@
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <memory>
+ #include <mutex>
+@@ -28,6 +29,12 @@ namespace KODI
+ namespace MESSAGING
+ {
+ 
++namespace
++{
++// the stop of the CStopScope of this thread, if any
++thread_local CEvent* t_stop = nullptr;
++} // unnamed namespace
++
+ class CDelayedMessage : public CThread
+ {
+   public:
+@@ -105,6 +112,7 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
+ {
+   std::shared_ptr<CEvent> waitEvent;
+   std::shared_ptr<std::atomic<int>> result;
++  std::shared_ptr<std::atomic<bool>> claimed;
+ 
+   if (wait)
+   {
+@@ -117,6 +125,12 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
+       message.waitEvent = std::make_shared<CEvent>(true);
+       waitEvent = message.waitEvent;
+       result = message.result;
++      // a thread of a server that stops gives it up (CStopScope)
++      if (t_stop)
++      {
++        message.claimed = std::make_shared<std::atomic<bool>>(false);
++        claimed = message.claimed;
++      }
+     }
+     else
+     {
+@@ -149,6 +163,8 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
+     if (winSystem)
+     {
+       CSingleExit exit(winSystem->GetGfxContext());
++      if (claimed && !WaitUnlessStopped(waitEvent, *claimed, *t_stop))
++        return -1;
+       waitEvent->Wait();
+     }
+     return *result;
+@@ -157,6 +173,35 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
+   return -1;
+ }
+ 
++bool CApplicationMessenger::WaitUnlessStopped(const std::shared_ptr<CEvent>& waitEvent,
++                                              std::atomic<bool>& claimed,
++                                              CEvent& stop)
++{
++  {
++    XbmcThreads::CEventGroup group{waitEvent.get(), &stop};
++    if (group.wait() != &stop)
++      return true;
++  }
++
++  // not taken yet: dropped, it is never processed
++  if (!claimed.exchange(true))
++    return false;
++
++  // being processed: waited for, unless it is a question or a notice on screen (see Stop())
++  std::unique_lock lock(m_critSection);
++  return std::ranges::find(m_openDialogs, waitEvent) == m_openDialogs.end();
++}
++
++CApplicationMessenger::CStopScope::CStopScope(CEvent& stop) : m_previous(t_stop)
++{
++  t_stop = &stop;
++}
++
++CApplicationMessenger::CStopScope::~CStopScope()
++{
++  t_stop = m_previous;
++}
++
+ bool CApplicationMessenger::Enqueue(ThreadMessage* msg)
+ {
+   std::unique_lock lock(m_critSection);
+@@ -210,9 +255,12 @@ bool CApplicationMessenger::SendMsgAbortable(
+     exit.emplace(winSystem->GetGfxContext());
+ 
+   {
+-    XbmcThreads::CEventGroup group{waitEvent.get(), &abortEvent};
++    // the stop of a CStopScope ends the wait as abortEvent does
++    XbmcThreads::CEventGroup group =
++        t_stop ? XbmcThreads::CEventGroup{waitEvent.get(), &abortEvent, t_stop}
++               : XbmcThreads::CEventGroup{waitEvent.get(), &abortEvent};
+     // drop it, unless the app thread has already taken it
+-    if (group.wait() == &abortEvent && !claimed->exchange(true))
++    if (group.wait() != waitEvent.get() && !claimed->exchange(true))
+       return false;
+   }
+   waitEvent->Wait();
+diff --git a/xbmc/messaging/ApplicationMessenger.h b/xbmc/messaging/ApplicationMessenger.h
+index 09bec9f..1a126bb 100644
+--- a/xbmc/messaging/ApplicationMessenger.h
++++ b/xbmc/messaging/ApplicationMessenger.h
+@@ -331,6 +331,29 @@ public:
+   bool SendMsgAbortable(
+       uint32_t messageId, int param1, int param2, void* payload, CEvent& abortEvent);
+ 
++  /*!
++   * \brief While it lives, the messages that this thread sends and waits for are given up once
++   * stop is set, as with SendMsgAbortable()
++   *
++   * For the threads that serve the requests of a server whose stop waits for them: the app thread
++   * may be the one that stops the server (the network services stop as a profile is loaded) and
++   * would never take their messages. The server sets stop before it waits for them. A message
++   * that is already being processed is still waited for, except a question or a notice that is
++   * on screen (TMSG_GUI_DIALOG_YESNO, TMSG_GUI_DIALOG_OK): its handler uses a copy of what was
++   * asked, as when the application stops. A message given up returns -1 (SendMsg()) or false.
++   */
++  class CStopScope
++  {
++  public:
++    explicit CStopScope(CEvent& stop);
++    ~CStopScope();
++    CStopScope(const CStopScope&) = delete;
++    CStopScope& operator=(const CStopScope&) = delete;
++
++  private:
++    CEvent* m_previous;
++  };
++
+   /*!
+    * \brief Send a non-blocking message and return immediately
+    *
+@@ -462,6 +485,13 @@ private:
+    */
+   bool Enqueue(ThreadMessage* msg);
+   void ProcessMessage(ThreadMessage *pMsg);
++  /*!
++   * \brief Waits for a message sent with CStopScope until it is processed or stop is set
++   * \return false if it is given up (see CStopScope), true if it is to be waited for to the end
++   */
++  bool WaitUnlessStopped(const std::shared_ptr<CEvent>& waitEvent,
++                         std::atomic<bool>& claimed,
++                         CEvent& stop);
+ 
+   std::queue<ThreadMessage*> m_vecMessages; /*!< queue for regular messages */
+   std::queue<ThreadMessage*> m_vecWindowMessages; /*!< queue for UI messages */
+diff --git a/xbmc/network/AirPlayServer.cpp b/xbmc/network/AirPlayServer.cpp
+index 326d02f..90ac192 100644
+--- a/xbmc/network/AirPlayServer.cpp
++++ b/xbmc/network/AirPlayServer.cpp
+@@ -259,6 +259,8 @@ void CAirPlayServer::StopServer(bool bWait)
+ 
+   if (ServerInstance)
+   {
++    if (bWait)
++      ServerInstance->m_stopRequests.Set();
+     ServerInstance->StopThread(bWait);
+     if (bWait)
+     {
+@@ -341,6 +343,8 @@ void handleZeroconfAnnouncement()
+ 
+ void CAirPlayServer::Process()
+ {
++  // StopServer(true) may be waiting on the app thread for this one
++  const KODI::MESSAGING::CApplicationMessenger::CStopScope stopScope(m_stopRequests);
+   m_bStop = false;
+   static int sessionCounter = 0;
+ 
+diff --git a/xbmc/network/AirPlayServer.h b/xbmc/network/AirPlayServer.h
+index 986616b..bad1c72 100644
+--- a/xbmc/network/AirPlayServer.h
++++ b/xbmc/network/AirPlayServer.h
+@@ -102,6 +102,10 @@ private:
+   bool m_usePassword;
+   std::string m_password;
+   int m_origVolume;
++  // Set by StopServer(true) before it waits for this thread: a request that waits for the app
++  // thread gives that up (CApplicationMessenger::CStopScope), as the app thread may be the one that
++  // waits.
++  CEvent m_stopRequests{true};
+ 
+   static CCriticalSection ServerInstanceLock;
+   static CAirPlayServer *ServerInstance;
+diff --git a/xbmc/network/AirTunesServer.cpp b/xbmc/network/AirTunesServer.cpp
+index 9290251..4943a32 100644
+--- a/xbmc/network/AirTunesServer.cpp
++++ b/xbmc/network/AirTunesServer.cpp
+@@ -74,6 +74,7 @@ std::string CAirTunesServer::m_active_remote_header;
+ CCriticalSection CAirTunesServer::m_actionQueueLock;
+ std::list<CAction> CAirTunesServer::m_actionQueue;
+ CEvent CAirTunesServer::m_processActions;
++CEvent CAirTunesServer::m_stopRequests{true};
+ int CAirTunesServer::m_sampleRate = 44100;
+ 
+ unsigned int CAirTunesServer::m_cachedStartTime = 0;
+@@ -379,6 +380,8 @@ char session[]="Kodi-AirTunes";
+ 
+ void* CAirTunesServer::AudioOutputFunctions::audio_init(void *cls, int bits, int channels, int samplerate)
+ {
++  // Deinitialize() may be waiting on the app thread for this one
++  const KODI::MESSAGING::CApplicationMessenger::CStopScope stopScope(m_stopRequests);
+   XFILE::CPipeFile *pipe=(XFILE::CPipeFile *)cls;
+   const CURL pathToUrl(XFILE::PipesManager::GetInstance().GetUniquePipeName());
+   pipe->OpenForWrite(pathToUrl);
+@@ -530,6 +533,8 @@ void  CAirTunesServer::AudioOutputFunctions::audio_process(void *cls, void *sess
+ 
+ void  CAirTunesServer::AudioOutputFunctions::audio_destroy(void *cls, void *session)
+ {
++  // Deinitialize() may be waiting on the app thread for this one
++  const KODI::MESSAGING::CApplicationMessenger::CStopScope stopScope(m_stopRequests);
+   XFILE::CPipeFile *pipe=(XFILE::CPipeFile *)cls;
+   pipe->SetEof();
+   pipe->Close();
+@@ -718,6 +723,7 @@ bool CAirTunesServer::Initialize(const std::string &password)
+   bool ret = false;
+ 
+   Deinitialize();
++  m_stopRequests.Reset();
+ 
+   raop_callbacks_t ao = {};
+   ao.cls = m_pPipe;
+@@ -762,6 +768,7 @@ void CAirTunesServer::Deinitialize()
+ 
+   if (m_pRaop)
+   {
++    m_stopRequests.Set();
+     raop_stop(m_pRaop);
+     raop_destroy(m_pRaop);
+     m_pRaop = nullptr;
+diff --git a/xbmc/network/AirTunesServer.h b/xbmc/network/AirTunesServer.h
+index b94ffa3..50209d3b 100644
+--- a/xbmc/network/AirTunesServer.h
++++ b/xbmc/network/AirTunesServer.h
+@@ -72,6 +72,10 @@ private:
+   raop_t* m_pRaop = nullptr;
+   XFILE::CPipeFile *m_pPipe;
+   static CAirTunesServer *ServerInstance;
++  // Set by Deinitialize() before raop_stop(), which waits for the threads that call the audio
++  // functions: one that waits for the app thread gives that up
++  // (CApplicationMessenger::CStopScope), as the app thread may be the one that waits.
++  static CEvent m_stopRequests;
+   static std::string m_macAddress;
+   static CCriticalSection m_metadataLock;
+   static std::string m_metadata[3];//0 - album, 1 - title, 2 - artist
+diff --git a/xbmc/network/TCPServer.cpp b/xbmc/network/TCPServer.cpp
+index 2cf03e2..2778eb9 100644
+--- a/xbmc/network/TCPServer.cpp
++++ b/xbmc/network/TCPServer.cpp
+@@ -11,6 +11,7 @@
+ #include "ServiceBroker.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "interfaces/json-rpc/JSONRPC.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "network/Network.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/SettingsComponent.h"
+@@ -157,6 +158,8 @@ void CTCPServer::StopServer(bool bWait)
+ {
+   if (ServerInstance)
+   {
++    if (bWait)
++      ServerInstance->m_stopRequests.Set();
+     ServerInstance->StopThread(bWait);
+     if (bWait)
+     {
+@@ -957,6 +960,8 @@ void CTCPServer::CTCPClient::RunWorker(std::shared_ptr<CTCPClient> self,
+                                        std::shared_ptr<CTCPServer> host)
+ {
+   currentWorkerOf = host.get();
++  // StopServer(true) may be waiting on the app thread for this worker
++  const KODI::MESSAGING::CApplicationMessenger::CStopScope stopScope(host->m_stopRequests);
+ 
+   // A bare thread entry point: an escaping exception would call std::terminate. The connection
+   // is dropped after one, as m_workerStarted stays set and nothing would serve it again.
+diff --git a/xbmc/network/TCPServer.h b/xbmc/network/TCPServer.h
+index 8609bbb..b88c9f3 100644
+--- a/xbmc/network/TCPServer.h
++++ b/xbmc/network/TCPServer.h
+@@ -239,6 +239,10 @@ namespace JSONRPC
+     std::mutex m_workersMutex;
+     std::condition_variable m_workersDone;
+     unsigned int m_activeWorkers{0};
++    // Set by StopServer(true) before it waits for the workers: a request that waits for the app
++    // thread gives that up (CApplicationMessenger::CStopScope), as the app thread may be the one
++    // that waits.
++    CEvent m_stopRequests{true};
+ 
+     // Until when the listening sockets are left out of the select, after accept() found no
+     // descriptor or memory for a connection. The server thread's alone.
+diff --git a/xbmc/network/WebServer.cpp b/xbmc/network/WebServer.cpp
+index 87d3932..2505f66 100644
+--- a/xbmc/network/WebServer.cpp
++++ b/xbmc/network/WebServer.cpp
+@@ -12,6 +12,7 @@
+ #include "ServiceBroker.h"
+ #include "XBDateTime.h"
+ #include "filesystem/File.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "network/httprequesthandler/HTTPRequestHandlerUtils.h"
+ #include "network/httprequesthandler/IHTTPRequestHandler.h"
+ #include "settings/Settings.h"
+@@ -162,6 +163,8 @@ MHD_RESULT CWebServer::AnswerToConnection(void* cls,
+   }
+ 
+   CWebServer* webServer = reinterpret_cast<CWebServer*>(cls);
++  // Stop() may be waiting on the app thread for this request
++  const KODI::MESSAGING::CApplicationMessenger::CStopScope stopScope(webServer->m_stopRequests);
+ 
+   ConnectionHandler* connectionHandler = reinterpret_cast<ConnectionHandler*>(*con_cls);
+   HTTPMethod methodType = GetHTTPMethod(method);
+@@ -1264,6 +1267,8 @@ bool CWebServer::Start(uint16_t port, const std::string& username, const std::st
+   SetCredentials(username, password);
+   if (!m_running)
+   {
++    m_stopRequests.Reset();
++
+     // use a new logger containing the port in the name
+     m_logger = CServiceBroker::GetLogging().GetLogger(StringUtils::Format("CWebserver[{}]", port));
+ 
+@@ -1307,6 +1312,9 @@ bool CWebServer::Stop()
+   if (!m_running)
+     return true;
+ 
++  // MHD_stop_daemon() waits for the requests under way
++  m_stopRequests.Set();
++
+   if (m_daemon_ip6 != nullptr)
+   {
+     MHD_stop_daemon(m_daemon_ip6);
+diff --git a/xbmc/network/WebServer.h b/xbmc/network/WebServer.h
+index f975709..21461dc 100644
+--- a/xbmc/network/WebServer.h
++++ b/xbmc/network/WebServer.h
+@@ -10,6 +10,7 @@
+ 
+ #include "network/httprequesthandler/IHTTPRequestHandler.h"
+ #include "threads/CriticalSection.h"
++#include "threads/Event.h"
+ #include "utils/logtypes.h"
+ 
+ #include <memory>
+@@ -123,6 +124,9 @@ private:
+   struct MHD_Daemon *m_daemon_ip6 = nullptr;
+   struct MHD_Daemon *m_daemon_ip4 = nullptr;
+   bool m_running = false;
++  // Set by Stop() before it waits for the requests under way: one that waits for the app thread
++  // gives that up (CApplicationMessenger::CStopScope), as the app thread may be the one that waits.
++  CEvent m_stopRequests{true};
+   size_t m_thread_stacksize = 0;
+   bool m_authenticationRequired = false;
+   std::string m_authenticationUsername;
+diff --git a/xbmc/network/upnp/UPnP.cpp b/xbmc/network/upnp/UPnP.cpp
+index 1beb776..a778969 100644
+--- a/xbmc/network/upnp/UPnP.cpp
++++ b/xbmc/network/upnp/UPnP.cpp
+@@ -570,6 +570,9 @@ CUPnP::CUPnP()
+ +---------------------------------------------------------------------*/
+ CUPnP::~CUPnP()
+ {
++  // stopping waits for the actions under way
++  if (!m_RendererHolder->m_Device.IsNull())
++    static_cast<CUPnPRenderer*>(m_RendererHolder->m_Device.AsPointer())->StopRequests();
+   m_UPnP->Stop();
+   StopClient();
+   StopController();
+@@ -932,6 +935,8 @@ void CUPnP::StopRenderer()
+   if (m_RendererHolder->m_Device.IsNull())
+     return;
+ 
++  // removing the device waits for its actions under way
++  static_cast<CUPnPRenderer*>(m_RendererHolder->m_Device.AsPointer())->StopRequests();
+   m_UPnP->RemoveDevice(m_RendererHolder->m_Device);
+   m_RendererHolder->m_Device = NULL;
+ }
+diff --git a/xbmc/network/upnp/UPnPRenderer.cpp b/xbmc/network/upnp/UPnPRenderer.cpp
+index 41801ba..528e2c1 100644
+--- a/xbmc/network/upnp/UPnPRenderer.cpp
++++ b/xbmc/network/upnp/UPnPRenderer.cpp
+@@ -58,6 +58,18 @@ CUPnPRenderer::CUPnPRenderer(const char* friendly_name,
+                                                                    ANNOUNCEMENT::Application);
+ }
+ 
++/*----------------------------------------------------------------------
++|   CUPnPRenderer::OnAction
+++---------------------------------------------------------------------*/
++NPT_Result CUPnPRenderer::OnAction(PLT_ActionReference& action,
++                                   const PLT_HttpRequestContext& context)
++{
++  // a message that this action waits for is given up once the device is stopped
++  // (KODI::MESSAGING::CApplicationMessenger::CStopScope): stopping it waits for the action
++  const KODI::MESSAGING::CApplicationMessenger::CStopScope stopScope(m_stopRequests);
++  return PLT_MediaRenderer::OnAction(action, context);
++}
++
+ /*----------------------------------------------------------------------
+ |   CUPnPRenderer::~CUPnPRenderer
+ +---------------------------------------------------------------------*/
+diff --git a/xbmc/network/upnp/UPnPRenderer.h b/xbmc/network/upnp/UPnPRenderer.h
+index 41a98ba..42c6ef2 100644
+--- a/xbmc/network/upnp/UPnPRenderer.h
++++ b/xbmc/network/upnp/UPnPRenderer.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "interfaces/IAnnouncer.h"
++#include "threads/Event.h"
+ 
+ #include <Platinum/Source/Devices/MediaRenderer/PltMediaRenderer.h>
+ 
+@@ -45,6 +46,12 @@ public:
+                                              const NPT_HttpRequestContext& context,
+                                              NPT_HttpResponse&             response) override;
+ 
++    // Each action may wait for the app thread, which may be the one that stops the device
++    NPT_Result OnAction(PLT_ActionReference& action,
++                        const PLT_HttpRequestContext& context) override;
++    //! rief Lets go the actions under way that wait for the app thread. Before the device stops.
++    void StopRequests() { m_stopRequests.Set(); }
++
+     // AVTransport methods
+     NPT_Result OnNext(PLT_ActionReference& action) override;
+     NPT_Result OnPause(PLT_ActionReference& action) override;
+@@ -69,6 +76,7 @@ private:
+     NPT_Result Reset(PLT_Service* avt);
+     NPT_String GetTransportState();
+     NPT_Mutex m_state;
++    CEvent m_stopRequests{true};
+ };
+ 
+ } /* namespace UPNP */
+-- 
+2.53.0
+

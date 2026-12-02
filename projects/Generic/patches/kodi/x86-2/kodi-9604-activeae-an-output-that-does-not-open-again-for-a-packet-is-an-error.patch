@@ -1,0 +1,106 @@
+From dfe5181f674301d3723f6525cf1b5059f455568b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:51:15 +0000
+Subject: [PATCH] ActiveAE: an output that does not open again for a packet is
+ an error
+
+The sink closes its device when it is idle for a while and after an error of
+the device, and opens it for the next packet. When it did not open, the packet
+was lost, the engine did not know that there was no output, and the sink went
+on taking packets and playing nothing: the stream was silent until something
+else (a change of the devices or of the settings) opened the output.
+
+The packet goes back to its pool, and the engine goes to its error state, as
+when an output does not open when it is configured: it tries again, the player
+knows that there is no output, and the sound is back when it opens.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 20 +++++++++++++++++++
+ .../Engines/ActiveAE/ActiveAESink.cpp         |  5 +++++
+ .../Engines/ActiveAE/ActiveAESink.h           |  2 ++
+ 3 files changed, 27 insertions(+)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 2b41ee3..b1ea04f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -621,6 +621,10 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             (*buffer)->Return();
+           }
+           return;
++        // (Hades: the output is opened again in any case: in an error, or by a reconfiguration)
++        case CSinkDataProtocol::OPENFAILED:
++          m_sinkInitFailed = true;
++          return;
+         default:
+           break;
+         }
+@@ -1141,6 +1145,15 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           m_extTimeout = 0ms;
+           m_state = AE_TOP_CONFIGURED_PLAY;
+           return;
++        // Hades: the sink was closed (idle, or after an error) and does not open: as an output that
++        // does not open when it is configured, it is tried again, and the player knows meanwhile
++        case CSinkDataProtocol::OPENFAILED:
++          CLog::Log(LOGERROR, "CActiveAE - the output did not open again for a packet");
++          m_sinkInitFailed = true;
++          m_extError = true;
++          m_state = AE_TOP_ERROR;
++          m_extTimeout = 500ms;
++          return;
+         default:
+           break;
+         }
+@@ -1236,6 +1249,8 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             (*buffer)->Return();
+           }
+           return;
++        case CSinkDataProtocol::OPENFAILED: // (Hades: it is opened when this state ends)
++          return;
+         default:
+           break;
+         }
+@@ -2144,6 +2159,11 @@ bool CActiveAE::SinkHold(AEDelayStatus& device, std::deque<CSampleBuffer*>& unwr
+   Message* msg;
+   while (m_sink.m_dataPort.ReceiveInMessage(&msg))
+   {
++    if (msg->signal == CSinkDataProtocol::OPENFAILED)
++    {
++      m_sinkInitFailed = true;
++      m_extError = true;
++    }
+     CSampleBuffer* buffer = msg->data ? *reinterpret_cast<CSampleBuffer**>(msg->data) : nullptr;
+     if (buffer && held && msg->signal == CSinkDataProtocol::RETURNUNWRITTEN)
+       unwritten.push_back(buffer);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 9cda1b5..369d03c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -642,7 +642,12 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           }
+           else
+           {
++            // Hades: the packet goes back to its pool as any other does in that state (it was lost),
++            // and the engine hears that there is no output: it went on giving packets to nothing,
++            // and the stream stayed silent until something else opened the output
+             m_state = S_TOP_UNCONFIGURED;
++            m_bStateMachineSelfTrigger = true;
++            m_dataPort.SendInMessage(CSinkDataProtocol::OPENFAILED);
+           }
+           return;
+         case CSinkDataProtocol::DRAIN:
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index e301b10..d5fc10a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -117,6 +117,8 @@ public:
+     ACC,
+     //! Hades: a packet given back without having been written, at a pause that keeps them (HOLD)
+     RETURNUNWRITTEN,
++    //! Hades: the output was closed, and did not open again for a packet
++    OPENFAILED,
+   };
+ };
+ 
+-- 
+2.53.0
+

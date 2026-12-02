@@ -1,0 +1,85 @@
+From c3f832ea918d96ad3075bfe1b475cd47e90da309 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:26:30 +0000
+Subject: [PATCH] [application] Name the threads when a step of stopping takes
+ long
+
+When a step of CApplication::Stop() takes longer than 5 s, the log now
+also lists, once for that step, every thread of Kodi with its name, its
+state and where the kernel holds it (/proc/self/task, Linux only), so
+that the log of a stop that never ends tells which threads wait. The
+cleanup of the messenger becomes its own step ('messages'); it counted
+in 'readings' before. A stop that goes as it should writes nothing new.
+---
+ xbmc/application/Application.cpp | 36 ++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index b4b33fe..4595d83 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -191,6 +191,8 @@
+ #include <cmath>
+ #include <condition_variable>
+ #include <cstdint>
++#include <filesystem>
++#include <fstream>
+ #include <memory>
+ #include <mutex>
+ #include <thread>
+@@ -2197,11 +2199,44 @@ private:
+           LOGWARNING, "Stopping the application: still at '{}', for {} s", step,
+           std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - since)
+               .count());
++      if (step != logged)
++        LogThreads();
+       logged = step;
+       next += STEP_LOGGED_EVERY;
+     }
+   }
+ 
++  //! The threads of Kodi, once for each step that takes long: their names, their states and where
++  //! the kernel holds them, so that the log of a stop that never ends tells which ones wait
++  static void LogThreads()
++  {
++#if defined(TARGET_LINUX)
++    const auto firstLine = [](const std::string& path)
++    {
++      std::ifstream file(path);
++      std::string line;
++      std::getline(file, line);
++      return line;
++    };
++    std::string threads;
++    std::error_code error;
++    for (const auto& task : std::filesystem::directory_iterator("/proc/self/task", error))
++    {
++      const std::string dir{task.path().string()};
++      // "<id> (<name>) <state> ..."
++      const std::string stat{firstLine(dir + "/stat")};
++      const size_t close{stat.rfind(')')};
++      const char state{close != std::string::npos && close + 2 < stat.size() ? stat[close + 2]
++                                                                             : '?'};
++      const std::string wchan{firstLine(dir + "/wchan")};
++      threads += fmt::format(" {}:{}:{}:{}", task.path().filename().string(),
++                             firstLine(dir + "/comm"), state, wchan.empty() ? "-" : wchan);
++    }
++    CLog::Log(LOGWARNING, "Stopping the application: the threads (id:name:state:waiting in):{}",
++              threads);
++#endif
++  }
++
+   std::mutex m_mutex;
+   std::condition_variable m_changed;
+   const char* m_step{"start"};
+@@ -2320,6 +2355,7 @@ bool CApplication::Stop(int exitCode)
+     // and the scans of the titles of a disc for soft telecine (3 s at most, at once with none)
+     CDiscSoftTelecineScan::StopAll();
+ 
++    steps.Step("messages");
+     CServiceBroker::GetAppMessenger()->Cleanup();
+ 
+     steps.Step("network services");
+-- 
+2.53.0
+

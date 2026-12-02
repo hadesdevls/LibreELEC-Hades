@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:51:07 +0000
+Subject: [PATCH] station: go over the DS only if both APs advertise it
+
+station_fast_transition() took the way of the transition, over the air
+or over the DS, from hs->mde. That is meant to be the MDE of the current
+AP, which is the one that has to pass the request on. But the call to
+station_build_handshake_rsn() a few lines above has already replaced it
+with the MDE of the target AP.
+
+So from an AP that only does it over the air to one that also does it
+over the DS, the request went to the current AP, which refuses it. The
+station never left the current AP: each attempt to roam failed with
+"authentication timeout", and it was tried again later in the same way.
+station_can_fast_transition() reads the same field, before it is
+replaced or, if an earlier candidate failed, after.
+
+Use what both APs advertise in their beacons. Two APs that advertise the
+same go on as before, and so does a transition to one that only does it
+over the air. The one above is now over the air, or a reassociation if
+the driver cannot do it.
+
+Found with mac80211_hwsim and two hostapd with a different ft_over_ds.
+---
+ src/station.c | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/src/station.c b/src/station.c
+index 8fcf8c7..b32c7ec 100644
+--- a/src/station.c
++++ b/src/station.c
+@@ -2247,6 +2247,20 @@ static bool station_try_next_bss(struct station *station)
+ 	return true;
+ }
+ 
++/*
++ * A transition over the DS goes through the current AP, so it needs the current
++ * AP to advertise it as well as the target one. This cannot be read from hs->mde:
++ * station_build_handshake_rsn() puts the MDE of the target AP there.
++ */
++static bool station_ft_over_ds(struct station *station,
++				const struct scan_bss *target)
++{
++	const struct scan_bss *current = station->connected_bss;
++
++	return current->mde_present && (current->mde[2] & 1) &&
++				target->mde_present && (target->mde[2] & 1);
++}
++
+ static bool station_can_fast_transition(struct station *station,
+ 					struct handshake_state *hs,
+ 					struct scan_bss *bss)
+@@ -2280,7 +2294,7 @@ static bool station_can_fast_transition(struct station *station,
+ 	 * FT-over-Air in its current form relies on CMD_REMAIN_ON_CHANNEL. Some
+ 	 * drivers do not support this so only allow over-DS if this is the case
+ 	 */
+-	if (!(hs->mde[4] & 1) &&
++	if (!station_ft_over_ds(station, bss) &&
+ 			!wiphy_supports_cmd_offchannel(station->wiphy)) {
+ 		l_debug("FT-over-Air needs offchannel, using reassociation");
+ 		return false;
+@@ -2715,7 +2729,7 @@ static bool station_fast_transition(struct station *station,
+ 	}
+ 
+ 	/* Both ft_action/ft_authenticate will gate the associate work item */
+-	if ((hs->mde[4] & 1)) {
++	if (station_ft_over_ds(station, bss)) {
+ 		ft_action(netdev_get_ifindex(station->netdev),
+ 				station->connected_bss->frequency, bss);
+ 		goto done;

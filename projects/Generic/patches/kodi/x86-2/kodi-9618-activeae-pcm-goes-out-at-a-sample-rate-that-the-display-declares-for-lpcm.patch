@@ -1,0 +1,485 @@
+From 237ba9ea4eeada9e32b075b67f6a0f3a5c701e78 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:20:53 +0000
+Subject: [PATCH] ActiveAE: PCM goes out at a sample rate that the display
+ declares for LPCM
+
+The HDA HDMI codec of Linux limits a PCM device to the union of the
+rates of every short audio descriptor of the ELD, not only those of
+LPCM (snd_hdmi_eld_update_pcm_info()), and linux-9870 of LibreELEC
+Hades adds the rates of the link of E-AC-3, TrueHD and DTS-HD (192 kHz,
+issue #39), so that their passthrough opens. ALSA cannot tell PCM from
+a bitstream there: a player that sends PCM has to keep it to the rates
+of LPCM itself. Kodi asked the device for the rate of the track, so a
+96 or 192 kHz track went out as PCM at that rate to a display that
+declares LPCM at 48 kHz at most and a compressed format at more (a
+Hisense TV of the reports: LPCM at 32 to 48 kHz, DTS-HD at 44.1 to
+192 kHz), which it does not take.
+
+The rates of LPCM are now read from the ELD with its channels and bits
+(AE::PCM::PcmRatesOfSads(): basic audio, 32 to 48 kHz, raised by the
+LPCM descriptors, as the codec counts them), and PCM is asked for at a
+rate that the display declares: its own, else the nearest one
+(AE::PCM::PcmRateForDisplay()); the engine resamples to it. The log
+says once when a rate is changed. The same "Limit PCM to what the
+display declares" (on by default) turns it off, and its help says so in
+its four languages. Passthrough, and a display whose audio data are not
+known, do not change.
+
+On the simulated HDMI output with the real engine, a display of LPCM at
+32 to 48 kHz: a 96 kHz and a 192 kHz track opened the output at 96000
+and 192000 Hz before, and at 48000 Hz now; 44.1 kHz, 96 kHz to a display
+of LPCM up to 192 kHz, the limit off, a display without audio data and
+E-AC-3 passthrough (192000 Hz) are as before.
+---
+ .../resources/strings.po                      |  2 +-
+ .../resource.language.en_gb/strings.po        |  2 +-
+ .../resource.language.es_ar/strings.po        |  4 +-
+ .../resource.language.es_es/strings.po        |  4 +-
+ .../resource.language.es_mx/strings.po        |  4 +-
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 38 +++++++++
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  9 +++
+ .../Engines/ActiveAE/ActiveAESink.cpp         |  1 +
+ xbmc/cores/AudioEngine/Utils/AEDeviceInfo.cpp | 14 ++++
+ xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h   |  3 +
+ xbmc/cores/AudioEngine/Utils/AEELDParser.cpp  |  1 +
+ xbmc/cores/AudioEngine/Utils/AEPcmChannels.h  | 68 ++++++++++++++++
+ .../Utils/test/TestAEPcmChannels.cpp          | 81 +++++++++++++++++--
+ 13 files changed, 216 insertions(+), 15 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 9dc9260..785c85a 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -26565,7 +26565,7 @@ msgstr ""
+ #. Hades: help of setting "audiooutput.hadespcmlimit"; translated in Estuary (#52111)
+ #: system/settings/settings.xml
+ msgctxt "#59881"
+-msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits. This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits as the output offers, for a display that takes more than it declares. Passthrough is not affected."
++msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits, and PCM goes out at a sample rate that the display declares (a track at another rate is converted to the nearest one). This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits and at the rates that the output offers, for a display that takes more than it declares. Passthrough is not affected."
+ msgstr ""
+ 
+ #. Hades: label of setting "audiooutput.hadessurroundtodolby"; translated in Estuary (#52112)
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 59e5aec..0855529 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -2714,7 +2714,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Setting help: the channels of PCM limited to what the display declares (core #59881)
+ msgctxt "#52111"
+-msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits. This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits as the output offers, for a display that takes more than it declares. Passthrough is not affected."
++msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits, and PCM goes out at a sample rate that the display declares (a track at another rate is converted to the nearest one). This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits and at the rates that the output offers, for a display that takes more than it declares. Passthrough is not affected."
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index adbb439..e722f5e 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -2497,8 +2497,8 @@ msgstr "Limitar el PCM a lo que declara la pantalla"
+ #: system/settings/settings.xml
+ #. Setting help: the channels of PCM limited to what the display declares (core #59881)
+ msgctxt "#52111"
+-msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits. This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits as the output offers, for a display that takes more than it declares. Passthrough is not affected."
+-msgstr "Activado (lo predeterminado): el sonido que decodifica Hades sale en no más canales de PCM de los que tu pantalla dice admitir (leído de su EDID), diga lo que diga 'Número de canales'. Una tele que declara estéreo recibe estéreo, y una que declara 6 canales recibe 5.1. Una pantalla que solo declara PCM de 16 o 20 bits recibe 16 bits. Así se evita el silencio con sonido que la pantalla no puede admitir. Desactivado: el sonido decodificado sigue solo 'Número de canales', con tantos bits como ofrezca la salida, para una pantalla que admite más de lo que declara. El paso directo (passthrough) no se ve afectado."
++msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits, and PCM goes out at a sample rate that the display declares (a track at another rate is converted to the nearest one). This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits and at the rates that the output offers, for a display that takes more than it declares. Passthrough is not affected."
++msgstr "Activado (lo predeterminado): el sonido que decodifica Hades sale en no más canales de PCM de los que tu pantalla dice admitir (leído de su EDID), diga lo que diga 'Número de canales'. Una tele que declara estéreo recibe estéreo, y una que declara 6 canales recibe 5.1. Una pantalla que solo declara PCM de 16 o 20 bits recibe 16 bits, y el PCM sale a una frecuencia de muestreo que la pantalla declara (una pista a otra frecuencia se convierte a la más cercana). Así se evita el silencio con sonido que la pantalla no puede admitir. Desactivado: el sonido decodificado sigue solo 'Número de canales', con tantos bits y a las frecuencias que ofrezca la salida, para una pantalla que admite más de lo que declara. El paso directo (passthrough) no se ve afectado."
+ 
+ #: system/settings/settings.xml
+ #. Setting label: decoded surround as Dolby for a display of stereo PCM (core #59882)
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index ab3da86..a95e683 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -2529,8 +2529,8 @@ msgstr "Limitar el PCM a lo que declara la pantalla"
+ #: system/settings/settings.xml
+ #. Setting help: the channels of PCM limited to what the display declares (core #59881)
+ msgctxt "#52111"
+-msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits. This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits as the output offers, for a display that takes more than it declares. Passthrough is not affected."
+-msgstr "Activado (lo predeterminado): el sonido que decodifica Hades sale en no más canales de PCM de los que tu pantalla dice admitir (leído de su EDID), diga lo que diga 'Número de canales'. Una tele que declara estéreo recibe estéreo, y una que declara 6 canales recibe 5.1. Una pantalla que solo declara PCM de 16 o 20 bits recibe 16 bits. Así se evita el silencio con sonido que la pantalla no puede admitir. Desactivado: el sonido decodificado sigue solo 'Número de canales', con tantos bits como ofrezca la salida, para una pantalla que admite más de lo que declara. El paso directo (passthrough) no se ve afectado."
++msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits, and PCM goes out at a sample rate that the display declares (a track at another rate is converted to the nearest one). This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits and at the rates that the output offers, for a display that takes more than it declares. Passthrough is not affected."
++msgstr "Activado (lo predeterminado): el sonido que decodifica Hades sale en no más canales de PCM de los que tu pantalla dice admitir (leído de su EDID), diga lo que diga 'Número de canales'. Una tele que declara estéreo recibe estéreo, y una que declara 6 canales recibe 5.1. Una pantalla que solo declara PCM de 16 o 20 bits recibe 16 bits, y el PCM sale a una frecuencia de muestreo que la pantalla declara (una pista a otra frecuencia se convierte a la más cercana). Así se evita el silencio con sonido que la pantalla no puede admitir. Desactivado: el sonido decodificado sigue solo 'Número de canales', con tantos bits y a las frecuencias que ofrezca la salida, para una pantalla que admite más de lo que declara. El paso directo (passthrough) no se ve afectado."
+ 
+ #: system/settings/settings.xml
+ #. Setting label: decoded surround as Dolby for a display of stereo PCM (core #59882)
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 5a8bd93..7f4e72e 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -2505,8 +2505,8 @@ msgstr "Limitar el PCM a lo que declara la pantalla"
+ #: system/settings/settings.xml
+ #. Setting help: the channels of PCM limited to what the display declares (core #59881)
+ msgctxt "#52111"
+-msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits. This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits as the output offers, for a display that takes more than it declares. Passthrough is not affected."
+-msgstr "Activado (lo predeterminado): el sonido que decodifica Hades sale en no más canales de PCM de los que tu pantalla dice admitir (leído de su EDID), diga lo que diga 'Número de canales'. Una tele que declara estéreo recibe estéreo, y una que declara 6 canales recibe 5.1. Una pantalla que solo declara PCM de 16 o 20 bits recibe 16 bits. Así se evita el silencio con sonido que la pantalla no puede admitir. Desactivado: el sonido decodificado sigue solo 'Número de canales', con tantos bits como ofrezca la salida, para una pantalla que admite más de lo que declara. El paso directo (passthrough) no se ve afectado."
++msgid "On (the default): sound that Hades decodes goes out in no more channels of PCM than your display says it takes (read from its EDID), whatever 'Number of channels' says. A TV that declares stereo gets stereo, and one that declares 6 channels gets 5.1. A display that declares PCM of 16 or 20 bits only gets 16 bits, and PCM goes out at a sample rate that the display declares (a track at another rate is converted to the nearest one). This avoids silence from sound that the display cannot take. Off: decoded sound follows 'Number of channels' alone, in as many bits and at the rates that the output offers, for a display that takes more than it declares. Passthrough is not affected."
++msgstr "Activado (lo predeterminado): el sonido que decodifica Hades sale en no más canales de PCM de los que tu pantalla dice admitir (leído de su EDID), diga lo que diga 'Número de canales'. Una tele que declara estéreo recibe estéreo, y una que declara 6 canales recibe 5.1. Una pantalla que solo declara PCM de 16 o 20 bits recibe 16 bits, y el PCM sale a una frecuencia de muestreo que la pantalla declara (una pista a otra frecuencia se convierte a la más cercana). Así se evita el silencio con sonido que la pantalla no puede admitir. Desactivado: el sonido decodificado sigue solo 'Número de canales', con tantos bits y a las frecuencias que ofrezca la salida, para una pantalla que admite más de lo que declara. El paso directo (passthrough) no se ve afectado."
+ 
+ #: system/settings/settings.xml
+ #. Setting label: decoded surround as Dolby for a display of stereo PCM (core #59882)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 211220c..e1dd544 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2753,6 +2753,24 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+                 format.m_sampleRate);
+     }
+ 
++    // Hades: at a rate that the display declares for LPCM (LimitRatesToDisplay())
++    const unsigned int rate = AE::PCM::PcmRateForDisplay(format.m_sampleRate, settings.pcmRates);
++    if (rate != format.m_sampleRate)
++    {
++      const std::string told =
++          settings.device + '|' + std::to_string(format.m_sampleRate) + '|' + std::to_string(rate);
++      if (told != m_rateLimitTold)
++      {
++        m_rateLimitTold = told;
++        CLog::Log(LOGINFO,
++                  "ActiveAE - the display of '{}' does not declare PCM at {} Hz: PCM goes out at "
++                  "{} Hz, the nearest rate that it declares (\"Limit PCM to what the display "
++                  "declares\")",
++                  settings.device, format.m_sampleRate, rate);
++      }
++      format.m_sampleRate = rate;
++    }
++
+     // Hades: 16 bits for a display that takes PCM of fewer than 24 bits (LimitBitsToDisplay()):
+     // the sink is asked for them, and does not fall back to more (CAESinkALSA::InitializeHW())
+     if (settings.pcmIn16Bits)
+@@ -4337,6 +4355,7 @@ void CActiveAE::LoadSettings()
+   m_settings.channels = (m_sink.GetDeviceType(m_settings.device) == AE_DEVTYPE_IEC958) ? AE_CH_LAYOUT_2_0 : settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_CHANNELS);
+   LimitChannelsToDisplay();
+   LimitBitsToDisplay();
++  LimitRatesToDisplay();
+   m_settings.samplerate = settings->GetInt(CSettings::SETTING_AUDIOOUTPUT_SAMPLERATE);
+ 
+   m_settings.stereoupmix = IsSettingVisible(CSettings::SETTING_AUDIOOUTPUT_STEREOUPMIX) ? settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_STEREOUPMIX) : false;
+@@ -4777,6 +4796,25 @@ void CActiveAE::LimitBitsToDisplay()
+   }
+ }
+ 
++// Hades: PCM goes out at a sample rate that the display declares for LPCM
++// (AE::PCM::PcmRateForDisplay(), applied in ApplySettingsToFormat()). The HDA HDMI codec offers a
++// PCM device the rates of every format that the display declares (a TrueHD descriptor at 96 and
++// 192 kHz), and, for passthrough, those of the link of E-AC-3, TrueHD and DTS-HD (192 kHz, issue
++// #39): a track at a rate that the display does not take in LPCM went out at it as PCM. By the same
++// audio data as the channels (DisplayAudioOf(): kept through a change of display mode), and turned
++// off by the same "Limit PCM to what the display declares" (audiooutput.hadespcmlimit), for a
++// display that takes more than it says. Passthrough is not affected.
++void CActiveAE::LimitRatesToDisplay()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto advanced = component ? component->GetAdvancedSettings() : nullptr;
++  const auto settings = component ? component->GetSettings() : nullptr;
++  const bool fromDisplay =
++      (!advanced || advanced->m_audioPcmChannelsFromEld) &&
++      (!settings || settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESPCMLIMIT));
++  m_settings.pcmRates = fromDisplay ? DisplayAudioOf(m_settings.device).pcmRates : 0;
++}
++
+ AE::PCM::DisplayAudio CActiveAE::DisplayAudioOf(const std::string& device, bool* kept)
+ {
+   if (kept)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 7d4b39c..26a1974 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -80,6 +80,9 @@ struct AudioSettings
+   //! Hades: PCM goes out in 16 bits: the display of the device takes PCM of fewer than 24 bits
+   //! (CActiveAE::LimitBitsToDisplay())
+   bool pcmIn16Bits{false};
++  //! Hades: the sample rates of LPCM that the display of the device declares, as the bits of
++  //! AE::PCM::SAD_RATES (CActiveAE::LimitRatesToDisplay()); 0, PCM is not limited to them
++  unsigned int pcmRates{0};
+ };
+ 
+ class CActiveAEControlProtocol : public Protocol
+@@ -408,6 +411,9 @@ protected:
+   //! Hades: m_settings.pcmIn16Bits, by the bits of PCM that the display of the device takes (see the
+   //! definition)
+   void LimitBitsToDisplay();
++  //! Hades: m_settings.pcmRates, by the sample rates of LPCM that the display of the device takes
++  //! (see the definition)
++  void LimitRatesToDisplay();
+   //! Hades: the audio data of the display of an output (AE::PCM::KeepWhileAway()): those of the
+   //! last listing of the outputs, or, while its display is away (a change of display mode), the
+   //! last ones read from it in this run
+@@ -518,6 +524,9 @@ protected:
+   std::string m_channelsLimitTold;
+   //! What LimitBitsToDisplay() last logged (device and bits), empty when it did not limit anything
+   std::string m_bitsLimitTold;
++  //! What ApplySettingsToFormat() last logged of a rate of PCM that the display does not take
++  //! (device, the rate and the one used), empty when it did not change one
++  std::string m_rateLimitTold;
+   //! The audio data of the display of each output, the last ones read from a display of it in this
+   //! run (DisplayAudioOf()), by "driver:name"
+   std::map<std::string, AE::PCM::DisplayAudio> m_keptDisplayAudio;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 6671be3..909e8cc 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -138,6 +138,7 @@ bool CActiveAESink::GetDisplayAudio(const std::string& device,
+         audio.ac3 = info.m_maxAc3Channels;
+         audio.eac3 = info.m_maxEac3Channels;
+         audio.pcmBits = info.m_maxPcmBits;
++        audio.pcmRates = info.m_maxPcmRates;
+         displayThere = info.m_display == CAEDeviceInfo::Display::PRESENT;
+         return true;
+       }
+diff --git a/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.cpp b/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.cpp
+index 0259c3a..81d1eb0 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.cpp
+@@ -11,6 +11,7 @@
+ #include "AEPcmChannels.h"
+ #include "AEUtil.h"
+ 
++#include <iterator>
+ #include <sstream>
+ 
+ CAEDeviceInfo::operator std::string()
+@@ -29,6 +30,19 @@ CAEDeviceInfo::operator std::string()
+     ss << "m_maxPcmBits      : " << m_maxPcmBits << " (the display's audio data"
+        << (AE::PCM::PcmIn16Bits(m_maxPcmBits) ? ": no format of more than 16 bits is offered" : "")
+        << ")" << '\n';
++  if (m_maxPcmRates > 0)
++  {
++    ss << "m_maxPcmRates     : ";
++    bool first = true;
++    for (size_t i = 0; i < std::size(AE::PCM::SAD_RATES); ++i)
++    {
++      if (!(m_maxPcmRates & (1u << i)))
++        continue;
++      ss << (first ? "" : ",") << AE::PCM::SAD_RATES[i];
++      first = false;
++    }
++    ss << " (the display's audio data, for LPCM)" << '\n';
++  }
+   if (m_maxAc3Channels > 0 || m_maxEac3Channels > 0)
+     ss << "m_maxDolby        : AC-3 " << m_maxAc3Channels << ", E-AC-3 " << m_maxEac3Channels
+        << " channels (the display's audio data)" << '\n';
+diff --git a/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h b/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h
+index bceaa50..f0003fd 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h
++++ b/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h
+@@ -66,6 +66,9 @@ public:
+   //! Hades: the most bits per sample of linear PCM that it declares (AE::PCM::MaxBitsOfSads()); 0
+   //! when not known
+   unsigned int m_maxPcmBits{0};
++  //! Hades: the sample rates of linear PCM that it declares (AE::PCM::PcmRatesOfSads(): the bits of
++  //! AE::PCM::SAD_RATES); 0 when not known
++  unsigned int m_maxPcmRates{0};
+   //! Hades: who the display of an HDMI or DisplayPort output is, by its audio data (ELD:
+   //! KODI::UTILS::IdentityOfEld()); maker 0 when not known
+   KODI::UTILS::DisplayIdentity m_displayIdentity;
+diff --git a/xbmc/cores/AudioEngine/Utils/AEELDParser.cpp b/xbmc/cores/AudioEngine/Utils/AEELDParser.cpp
+index e548408..edf8612 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEELDParser.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEELDParser.cpp
+@@ -182,6 +182,7 @@ void CAEELDParser::Parse(const uint8_t *data, size_t length, CAEDeviceInfo& info
+   info.m_maxAc3Channels = audio.ac3;
+   info.m_maxEac3Channels = audio.eac3;
+   info.m_maxPcmBits = audio.pcmBits;
++  info.m_maxPcmRates = audio.pcmRates;
+ 
+   const uint8_t *sad = data + 20 + header.monitor_name_length;
+   for(uint8_t i = 0; i < header.sad_count; ++i)
+diff --git a/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h b/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h
+index 4742be5..78c1f0e 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h
++++ b/xbmc/cores/AudioEngine/Utils/AEPcmChannels.h
+@@ -100,6 +100,71 @@ constexpr unsigned int MaxBitsOfSads(const uint8_t* sads, size_t count)
+   return most;
+ }
+ 
++//! The sample rates of a short audio descriptor, by the bits of its second byte (CTA-861: bit 0
++//! 32 kHz, bit 1 44.1, bit 2 48, bit 3 88.2, bit 4 96, bit 5 176.4, bit 6 192)
++constexpr unsigned int SAD_RATES[] = {32000, 44100, 48000, 88200, 96000, 176400, 192000};
++//! The rates of basic audio, which every display with audio takes in LPCM (CTA-861): 32, 44.1 and
++//! 48 kHz
++constexpr unsigned int BASIC_AUDIO_RATES = 0x07;
++
++/*!
++ * \brief The sample rates of linear PCM that short audio descriptors declare, as the HDA HDMI codec
++ * of Linux takes them for LPCM (snd_hdmi_eld_update_pcm_info(), sound/hda/codecs/hdmi/eld.c): those
++ * of basic audio, raised by the LPCM descriptors
++ * \return the rates, as the bits of SAD_RATES; 0 when there are no descriptors (not known)
++ */
++constexpr unsigned int PcmRatesOfSads(const uint8_t* sads, size_t count)
++{
++  if (!sads || count == 0)
++    return 0;
++
++  unsigned int rates = BASIC_AUDIO_RATES;
++  for (size_t i = 0; i < count; ++i)
++  {
++    if (((sads[3 * i] >> 3) & 0xF) == FORMAT_LPCM)
++      rates |= sads[3 * i + 1] & 0x7F;
++  }
++  return rates;
++}
++
++/*!
++ * \brief The sample rate at which PCM goes out to a display, by the rates of linear PCM that it
++ * declares (PcmRatesOfSads())
++ *
++ * The HDA HDMI codec offers a PCM device the rates of every format that the display declares, not
++ * only those of LPCM: a TV that declares LPCM at 48 kHz at most and TrueHD at 96 and 192 kHz is
++ * offered 96 and 192 kHz, and a track of 96 kHz went out as PCM at 96 kHz, which that display does
++ * not take. The rates of the link of E-AC-3, TrueHD and DTS-HD, 192 kHz (issue #39), are offered
++ * the same way. PCM is now asked for at a rate that the display declares for LPCM: its own where it
++ * declares it; else the nearest one that it declares (the lower of two as near), as the sink picked
++ * among the rates of LPCM before (snd_pcm_hw_params_set_rate_near()).
++ * \param rates from PcmRatesOfSads(); 0, not known: the rate as it is
++ */
++constexpr unsigned int PcmRateForDisplay(unsigned int rate, unsigned int rates)
++{
++  if (rates == 0 || rate == 0)
++    return rate;
++
++  unsigned int nearest = 0;
++  unsigned int distance = 0;
++  for (size_t i = 0; i < sizeof(SAD_RATES) / sizeof(SAD_RATES[0]); ++i)
++  {
++    if (!(rates & (1u << i)))
++      continue;
++    const unsigned int r = SAD_RATES[i];
++    if (r == rate)
++      return rate;
++    const unsigned int d = r > rate ? r - rate : rate - r;
++    // (the rates go up: of two as near, the lower is kept)
++    if (nearest == 0 || d < distance)
++    {
++      nearest = r;
++      distance = d;
++    }
++  }
++  return nearest > 0 ? nearest : rate;
++}
++
+ /*!
+  * \brief Whether decoded sound goes out as PCM of 16 bits to a display, by the most bits per sample
+  * of linear PCM that it declares (MaxBitsOfSads())
+@@ -203,6 +268,8 @@ struct DisplayAudio
+   unsigned int eac3{0};
+   //! the most bits per sample of linear PCM (MaxBitsOfSads()); 0, not known
+   unsigned int pcmBits{0};
++  //! the sample rates of linear PCM (PcmRatesOfSads()); 0, not known
++  unsigned int pcmRates{0};
+ 
+   constexpr bool operator==(const DisplayAudio&) const = default;
+ };
+@@ -219,6 +286,7 @@ constexpr DisplayAudio DisplayAudioOfEld(const uint8_t* eld, size_t length)
+   audio.ac3 = MaxChannelsOfFormat(sads, count, FORMAT_AC3);
+   audio.eac3 = MaxChannelsOfFormat(sads, count, FORMAT_EAC3);
+   audio.pcmBits = MaxBitsOfSads(sads, count);
++  audio.pcmRates = PcmRatesOfSads(sads, count);
+   return audio;
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp
+index 2ad22a8..cf5a49c 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp
+@@ -183,16 +183,17 @@ TEST(TestAEPcmChannels, TheAudioDataOfTheEldsOfTheReports)
+     const std::vector<uint8_t> eld = Eld("TV", sads);
+     return DisplayAudioOfEld(eld.data(), eld.size());
+   };
+-  // the LG C5 with its own audio (2026-10-15 and 2026-10-21): PCM 2, AC-3 6, E-AC-3 8
+-  EXPECT_TRUE((of(LG_2) == DisplayAudio{2, 6, 8, 24}));
++  // the LG C5 with its own audio (2026-10-15 and 2026-10-21): PCM 2, AC-3 6, E-AC-3 8 (and the rates
++  // of LPCM, as the bits of SAD_RATES)
++  EXPECT_TRUE((of(LG_2) == DisplayAudio{2, 6, 8, 24, 0x57}));
+   // the same TV with its sound bar's audio data, and the bar
+-  EXPECT_TRUE((of(LG_8) == DisplayAudio{8, 6, 8, 24}));
+-  EXPECT_TRUE((of(BAR) == DisplayAudio{8, 6, 8, 24}));
+-  EXPECT_TRUE((of(HISENSE) == DisplayAudio{2, 6, 8, 24}));
++  EXPECT_TRUE((of(LG_8) == DisplayAudio{8, 6, 8, 24, 0x7f}));
++  EXPECT_TRUE((of(BAR) == DisplayAudio{8, 6, 8, 24, 0x7f}));
++  EXPECT_TRUE((of(HISENSE) == DisplayAudio{2, 6, 8, 24, 0x07}));
+   // PCM only (a monitor): no Dolby
+-  EXPECT_TRUE((of({0x09, 0x07, 0x07}) == DisplayAudio{2, 0, 0, 24}));
++  EXPECT_TRUE((of({0x09, 0x07, 0x07}) == DisplayAudio{2, 0, 0, 24, 0x07}));
+   // the Philips TV of issue #23: 16 and 20 bits
+-  EXPECT_TRUE((of(PHILIPS_23) == DisplayAudio{2, 6, 0, 20}));
++  EXPECT_TRUE((of(PHILIPS_23) == DisplayAudio{2, 6, 0, 20, 0x07}));
+   // an ELD of another version: nothing
+   std::vector<uint8_t> other = Eld("TV", LG_2);
+   other[0] = 1 << 3;
+@@ -423,6 +424,72 @@ TEST(TestAEPcmChannels, TheBitsKeptWhileTheDisplayIsAway)
+       PcmIn16Bits(KeepWhileAway(DisplayAudioOfEld(lg.data(), lg.size()), true, kept).pcmBits));
+ }
+ 
++TEST(TestAEPcmChannels, TheRatesOfTheLpcmDescriptors)
++{
++  // the Hisense TV: LPCM at 32, 44.1 and 48 kHz; its MLP (48 kHz) and DTS-HD (44.1 to 192 kHz),
++  // which the HDA HDMI codec offers to PCM too, are not counted
++  EXPECT_EQ(0x07u, PcmRatesOfSads(HISENSE.data(), HISENSE.size() / 3));
++  // the LG C5: LPCM at 32 to 192 kHz
++  EXPECT_EQ(0x7fu, PcmRatesOfSads(LG_C5_32.data(), LG_C5_32.size() / 3));
++  EXPECT_EQ(0x7fu, PcmRatesOfSads(LG_8.data(), LG_8.size() / 3));
++  // the same TV declaring 2 channels: 32, 44.1, 48, 96 and 192 kHz
++  EXPECT_EQ(0x57u, PcmRatesOfSads(LG_2.data(), LG_2.size() / 3));
++  // no LPCM descriptor: basic audio, 32, 44.1 and 48 kHz
++  const std::vector<uint8_t> compressed = {0x15, 0x07, 0x50, 0x57, 0x7f, 0x03};
++  EXPECT_EQ(BASIC_AUDIO_RATES, PcmRatesOfSads(compressed.data(), 2));
++  // an LPCM descriptor of 96 kHz alone still has basic audio
++  const std::vector<uint8_t> only96 = {0x09, 0x10, 0x07};
++  EXPECT_EQ(0x17u, PcmRatesOfSads(only96.data(), 1));
++  // the reserved bit 7 is not a rate
++  const std::vector<uint8_t> reserved = {0x09, 0x87, 0x07};
++  EXPECT_EQ(0x07u, PcmRatesOfSads(reserved.data(), 1));
++  // not known
++  EXPECT_EQ(0u, PcmRatesOfSads(nullptr, 2));
++  EXPECT_EQ(0u, PcmRatesOfSads(HISENSE.data(), 0));
++  const std::vector<uint8_t> none = Eld("TV", {});
++  EXPECT_EQ(0u, DisplayAudioOfEld(none.data(), none.size()).pcmRates);
++  const std::vector<uint8_t> hisense = Eld("HISENSE", HISENSE);
++  EXPECT_EQ(0x07u, DisplayAudioOfEld(hisense.data(), hisense.size()).pcmRates);
++}
++
++TEST(TestAEPcmChannels, PcmAtARateThatTheDisplayDeclares)
++{
++  // the Hisense TV: 32, 44.1 and 48 kHz
++  constexpr unsigned int hisense = 0x07;
++  EXPECT_EQ(48000u, PcmRateForDisplay(96000, hisense));
++  EXPECT_EQ(48000u, PcmRateForDisplay(192000, hisense));
++  EXPECT_EQ(48000u, PcmRateForDisplay(88200, hisense));
++  EXPECT_EQ(48000u, PcmRateForDisplay(176400, hisense));
++  EXPECT_EQ(44100u, PcmRateForDisplay(44100, hisense));
++  EXPECT_EQ(48000u, PcmRateForDisplay(48000, hisense));
++  EXPECT_EQ(32000u, PcmRateForDisplay(32000, hisense));
++  // below the rates it declares: the lowest, as the device picked among them before
++  EXPECT_EQ(32000u, PcmRateForDisplay(22050, hisense));
++  EXPECT_EQ(32000u, PcmRateForDisplay(8000, hisense));
++  // 32, 44.1, 48, 96 and 192 kHz: the nearest
++  constexpr unsigned int lg2 = 0x57;
++  EXPECT_EQ(96000u, PcmRateForDisplay(88200, lg2));
++  EXPECT_EQ(192000u, PcmRateForDisplay(176400, lg2));
++  EXPECT_EQ(96000u, PcmRateForDisplay(96000, lg2));
++  EXPECT_EQ(192000u, PcmRateForDisplay(384000, lg2));
++  // of two as near, the lower
++  EXPECT_EQ(44100u, PcmRateForDisplay(46050, 0x06));
++  // every rate declared: as it is
++  for (const unsigned int rate : SAD_RATES)
++    EXPECT_EQ(rate, PcmRateForDisplay(rate, 0x7f));
++  // not known: as it is
++  EXPECT_EQ(96000u, PcmRateForDisplay(96000, 0));
++  EXPECT_EQ(0u, PcmRateForDisplay(0, hisense));
++}
++
++TEST(TestAEPcmChannels, TheRatesKeptWhileTheDisplayIsAway)
++{
++  DisplayAudio kept;
++  const std::vector<uint8_t> eld = Eld("HISENSE", HISENSE);
++  KeepWhileAway(DisplayAudioOfEld(eld.data(), eld.size()), true, kept);
++  EXPECT_EQ(0x07u, KeepWhileAway({}, false, kept).pcmRates);
++}
++
+ TEST(TestAEPcmChannels, ChannelsOfTheLayouts)
+ {
+   const unsigned int channels[] = {1, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8};
+-- 
+2.53.0
+

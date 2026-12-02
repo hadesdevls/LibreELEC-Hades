@@ -1,4 +1,4 @@
-From 4d2869275635dd860b369bc46898d3b7f0e5964d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 4 Nov 2026 00:52:49 +0000
 Subject: [PATCH] VideoPlayer: Matroska editions: saved positions past a
@@ -68,7 +68,7 @@ mutations make it fail); mkveditions_test, 110 checks.
  6 files changed, 257 insertions(+), 50 deletions(-)
 
 diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
-index d92310f..f5764f3 100644
+index d92310f01ba2e6638497da5249e027a1d980439f..f5764f39494e32739897ecf303564849316d8a36 100644
 --- a/xbmc/application/Application.cpp
 +++ b/xbmc/application/Application.cpp
 @@ -2361,6 +2361,21 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
@@ -108,7 +108,7 @@ index d92310f..f5764f3 100644
  
    const auto appVolume{GetComponent<CApplicationVolumeHandling>()};
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/MatroskaEditions.h b/xbmc/cores/VideoPlayer/DVDDemuxers/MatroskaEditions.h
-index 41fe02e..83b2cfc 100644
+index 41fe02e8e67b0fde74bfb97f2c5dd4b93fb4ba6b..83b2cfc1e55817f73f47f2269259ca724c0d77a2 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/MatroskaEditions.h
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/MatroskaEditions.h
 @@ -452,6 +452,23 @@ inline std::optional<Saved> ParseStateTag(const std::string& state)
@@ -203,7 +203,7 @@ index 41fe02e..83b2cfc 100644
  
  } // namespace MKV_EDITIONS
 diff --git a/xbmc/cores/VideoPlayer/MatroskaEditionChoice.cpp b/xbmc/cores/VideoPlayer/MatroskaEditionChoice.cpp
-index ce97789..eb2231b 100644
+index ce97789f01b4600597fd0073ef44fcf1e684bc96..eb2231b1a35ad08e4a494c6137a7a01dade52391 100644
 --- a/xbmc/cores/VideoPlayer/MatroskaEditionChoice.cpp
 +++ b/xbmc/cores/VideoPlayer/MatroskaEditionChoice.cpp
 @@ -12,6 +12,7 @@
@@ -412,7 +412,7 @@ index ce97789..eb2231b 100644
 +
  } // namespace MKV_EDITIONS
 diff --git a/xbmc/cores/VideoPlayer/MatroskaEditionChoice.h b/xbmc/cores/VideoPlayer/MatroskaEditionChoice.h
-index 4de6c7d..db3ea66 100644
+index 4de6c7dc7fcfd0f1c83289d6d24be160d848aa55..db3ea66a17e4053b70941ebc37346b983d741c85 100644
 --- a/xbmc/cores/VideoPlayer/MatroskaEditionChoice.h
 +++ b/xbmc/cores/VideoPlayer/MatroskaEditionChoice.h
 @@ -24,12 +24,22 @@ constexpr const char* PROPERTY_UID = "hades.mkveditionuid";
@@ -441,10 +441,10 @@ index 4de6c7d..db3ea66 100644
 +
  } // namespace MKV_EDITIONS
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index db3057f..a29e6e7 100644
+index 213c046f57ef7d5d4852af85f029c00b69e2ac5a..7eb66ef5bce1416dc218b6806c970d6d4a27a1d4 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -1018,22 +1018,38 @@ std::optional<std::chrono::milliseconds> CVideoPlayer::EditionSavedPosition(
+@@ -1028,22 +1028,38 @@ std::optional<std::chrono::milliseconds> CVideoPlayer::EditionSavedPosition(
  {
    // Hades: Kodi restores a saved position with the cuts of this session; a position saved with
    // another edition of the file (or with none) is placed in the file with the cuts it was saved
@@ -494,7 +494,7 @@ index db3057f..a29e6e7 100644
    if (!fileTime)
    {
      CLog::Log(LOGINFO,
-@@ -1088,6 +1104,7 @@ bool CVideoPlayer::OpenDemuxStream()
+@@ -1098,6 +1114,7 @@ bool CVideoPlayer::OpenDemuxStream()
    // an ordered one plays as the file with the parts it leaves out cut (added to the edit list below)
    m_editionCuts.clear();
    m_editionStateTag.clear();
@@ -502,7 +502,7 @@ index db3057f..a29e6e7 100644
    m_seekStateTag.reset();
    if (auto* ffmpeg = dynamic_cast<CDVDDemuxFFmpeg*>(m_pDemuxer.get());
        ffmpeg && !ffmpeg->GetMatroskaEditions().editions.empty())
-@@ -1118,10 +1135,12 @@ bool CVideoPlayer::OpenDemuxStream()
+@@ -1128,10 +1145,12 @@ bool CVideoPlayer::OpenDemuxStream()
      else if (!index.isNull())
        CLog::Log(LOGINFO, "MKV editions: {}: the file plays as it is stored", choice.why);
  
@@ -519,7 +519,7 @@ index db3057f..a29e6e7 100644
    }
  
    m_SelectionStreams.Clear(StreamType::NONE, STREAM_SOURCE_DEMUX);
-@@ -3394,6 +3413,13 @@ void CVideoPlayer::HandleMessages()
+@@ -3458,6 +3477,13 @@ void CVideoPlayer::HandleMessages()
  
    while (m_messenger.Get(pMsg, 0ms) == MSGQ_OK)
    {
@@ -533,7 +533,7 @@ index db3057f..a29e6e7 100644
      if (pMsg->IsType(CDVDMsg::PLAYER_OPENFILE) &&
          m_messenger.GetPacketCount(CDVDMsg::PLAYER_OPENFILE) == 0)
      {
-@@ -3508,15 +3534,11 @@ void CVideoPlayer::HandleMessages()
+@@ -3572,15 +3598,11 @@ void CVideoPlayer::HandleMessages()
                   : time;
  
        // Hades: the seek of a bookmark saved with another edition of the file (or with none)
@@ -553,7 +553,7 @@ index db3057f..a29e6e7 100644
        }
  
        bool accurate = msg.GetAccurate();
-@@ -3899,8 +3921,10 @@ void CVideoPlayer::HandleMessages()
+@@ -3963,8 +3985,10 @@ void CVideoPlayer::HandleMessages()
  
        // Hades: the state of a bookmark names the edition its time was saved with; the seek that
        // follows it (CGUIDialogVideoBookmarks::GotoBookmark()) is placed in the file with it
@@ -567,10 +567,10 @@ index db3057f..a29e6e7 100644
  
        if (std::shared_ptr<CDVDInputStream::IMenus> ptr = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream))
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
-index 14aba18..8d9250e 100644
+index 4208f5e118488f0dff568f6475a3994154fba7dc..13b72b2c43d8c61c0196eb2b4c1cd6074506c546 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.h
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
-@@ -800,9 +800,12 @@ protected:
+@@ -804,9 +804,12 @@ protected:
    std::shared_ptr<KODI::VIDEO::BLURAY::COffsetMetadataStore> m_offsetMetadata;
    //! Hades: the cuts of the Matroska edition chosen before playback (MatroskaEditionChoice)
    std::vector<EDL::Edit> m_editionCuts;
@@ -585,6 +585,3 @@ index 14aba18..8d9250e 100644
    //! Hades: the edition of the bookmark whose seek comes next (PLAYER_SET_STATE, then the seek)
    std::optional<std::string> m_seekStateTag;
    std::optional<std::chrono::milliseconds> EditionSavedPosition(const std::string& state,
--- 
-2.53.0
-

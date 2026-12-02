@@ -1,0 +1,59 @@
+From c8141bc5832fa50ff2cdb0081680d42e2145481a Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Fri, 7 Aug 2026 07:50:09 -0500
+Subject: [PATCH] kern/mm: Don't copy the header cell in grub_realloc()
+
+grub_mm_header's size field counts cells including the header cell,
+but grub_realloc() used it as the length of the old block's data. The
+copy was one cell too long (16 bytes on 32-bit targets, 32 on 64-bit),
+reading past the end of the old block into the next block's header.
+
+Nothing was corrupted. grub_malloc() rounds a request up to whole
+cells, so the new block always had room for the extra cell. The read
+is still out of bounds though, and runs past the region entirely if
+the old block is the last one in a region with no trailing padding.
+
+Copy the payload instead, which is one cell shorter and always smaller
+than the requested size, so it stays inside both blocks. A one-cell
+block has no payload and copies nothing, which is what grub_malloc(0)
+hands out; a size of zero cannot reach here, since
+get_header_from_pointer() now rejects it.
+
+Fixes: b61599aca4b4 ("grub-core/kern/mm.c (grub_realloc): Don't copy more data than we have.")
+
+Assisted-by: Claude:Opus-5
+
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Leo Sandoval <lsandova@redhat.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/212>
+(cherry picked from commit c8141bc5832fa50ff2cdb0081680d42e2145481a)
+---
+ grub-core/kern/mm.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/grub-core/kern/mm.c b/grub-core/kern/mm.c
+--- a/grub-core/kern/mm.c
++++ b/grub-core/kern/mm.c
+@@ -716,8 +716,19 @@ grub_realloc (void *ptr, grub_size_t size)
+   if (! q)
+     return q;
+ 
+-  /* We've already checked that p->size < n.  */
+-  grub_memcpy (q, ptr, p->size << GRUB_MM_ALIGN_LOG2);
++  /*
++   * We've already checked that p->size < n. p->size counts the header
++   * cell as well (see mm_private.h), so the old block's usable payload
++   * is one cell shorter than that: copying p->size cells reads a cell
++   * past the end of it, and writes that much into q, which was only
++   * allocated for the `size' bytes the caller asked for.
++   *
++   * get_header_from_pointer() has already rejected a zero size, so the
++   * subtraction cannot underflow. A block of exactly one cell carries no
++   * payload at all -- grub_malloc(0) makes those -- and copies nothing,
++   * which is correct: there is nothing in it to keep.
++   */
++  grub_memcpy (q, ptr, (p->size - 1) << GRUB_MM_ALIGN_LOG2);
+   grub_free (ptr);
+   return q;
+ }

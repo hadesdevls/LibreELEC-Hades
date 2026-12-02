@@ -1,0 +1,80 @@
+From d069726d1ebf8de8ae58ec3cd4ea5cf934f09d21 Mon Sep 17 00:00:00 2001
+From: Tatsuhiro Tsujikawa <tatsuhiro.t@gmail.com>
+Date: Sat, 7 Nov 2026 13:50:29 +0900
+Subject: [PATCH] Fix overflow in window computation
+
+Discovered by Anthropic's OSS Scanner: ANT-2026-2ULJE2DA
+
+[Hades: without tests/nghttp2_session_test.c.]
+(cherry picked from commit d069726d1ebf8de8ae58ec3cd4ea5cf934f09d21)
+---
+ lib/includes/nghttp2/nghttp2.h | 2 ++
+ lib/nghttp2_helper.c           | 5 ++++-
+ lib/nghttp2_session.c          | 5 ++++-
+ lib/nghttp2_submit.c           | 8 ++++++++
+ 4 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/lib/includes/nghttp2/nghttp2.h b/lib/includes/nghttp2/nghttp2.h
+index 77ec931..e529bee 100644
+--- a/lib/includes/nghttp2/nghttp2.h
++++ b/lib/includes/nghttp2/nghttp2.h
+@@ -5401,6 +5401,8 @@ NGHTTP2_EXTERN int nghttp2_submit_window_update(nghttp2_session *session,
+  *
+  * :enum:`nghttp2_error.NGHTTP2_ERR_INVALID_ARGUMENT`
+  *     The |stream_id| is negative.
++ * :enum:`nghttp2_error.NGHTTP2_ERR_FLOW_CONTROL`
++ *     The local window size overflow or gets negative.
+  * :enum:`nghttp2_error.NGHTTP2_ERR_NOMEM`
+  *     Out of memory.
+  */
+diff --git a/lib/nghttp2_helper.c b/lib/nghttp2_helper.c
+index d4b04ff..ee5c07a 100644
+--- a/lib/nghttp2_helper.c
++++ b/lib/nghttp2_helper.c
+@@ -196,7 +196,10 @@ int nghttp2_adjust_local_window_size(int32_t *local_window_size_ptr,
+     return 0;
+   }
+ 
+-  if (*local_window_size_ptr + *delta_ptr < 0 ||
++  /* *local_window_size_ptr could be negative if local endpoint
++     reduced SETTINGS_INITIAL_WINDOW_SIZE, so do the addition in 64
++     bits to avoid signed integer overflow. */
++  if ((int64_t)*local_window_size_ptr + (int64_t)*delta_ptr < 0 ||
+       *recv_window_size_ptr < INT32_MIN - *delta_ptr ||
+       *recv_reduction_ptr > INT32_MAX + *delta_ptr) {
+     return NGHTTP2_ERR_FLOW_CONTROL;
+diff --git a/lib/nghttp2_session.c b/lib/nghttp2_session.c
+index 1066e03..d4ed52b 100644
+--- a/lib/nghttp2_session.c
++++ b/lib/nghttp2_session.c
+@@ -5254,7 +5254,10 @@ static int session_process_data_frame(nghttp2_session *session) {
+  */
+ static int adjust_recv_window_size(int32_t *recv_window_size_ptr, size_t delta,
+                                    int32_t local_window_size) {
+-  if (*recv_window_size_ptr > local_window_size - (int32_t)delta ||
++  /* local_window_size could be negative if local endpoint reduced
++     SETTINGS_INITIAL_WINDOW_SIZE, so do the arithmetic in 64 bits to
++     avoid signed integer overflow. */
++  if ((int64_t)*recv_window_size_ptr + (int64_t)delta > local_window_size ||
+       *recv_window_size_ptr > NGHTTP2_MAX_WINDOW_SIZE - (int32_t)delta) {
+     return -1;
+   }
+diff --git a/lib/nghttp2_submit.c b/lib/nghttp2_submit.c
+index 26ddd14..9fbd3be 100644
+--- a/lib/nghttp2_submit.c
++++ b/lib/nghttp2_submit.c
+@@ -377,6 +377,14 @@ int nghttp2_session_set_local_window_size(nghttp2_session *session,
+       return 0;
+     }
+ 
++    /* stream->local_window_size could be negative if local endpoint
++       reduced SETTINGS_INITIAL_WINDOW_SIZE, and then the increment
++       might not fit in int32_t. */
++    if ((int64_t)window_size - (int64_t)stream->local_window_size >
++        NGHTTP2_MAX_WINDOW_SIZE) {
++      return NGHTTP2_ERR_FLOW_CONTROL;
++    }
++
+     window_size_increment = window_size - stream->local_window_size;
+ 
+     if (window_size_increment == 0) {

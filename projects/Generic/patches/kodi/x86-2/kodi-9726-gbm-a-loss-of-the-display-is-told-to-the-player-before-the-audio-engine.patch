@@ -1,0 +1,68 @@
+From f55976a8f299b87fac30b35a4561abff5ddd37aa Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 17:16:41 +0000
+Subject: [PATCH] [GBM] A loss of the display is told to the player before the
+ audio engine
+
+The resources of the display were told of a loss in the order they registered: the audio engine,
+registered as Kodi starts, before a player, registered as it opens a video. The engine answers a loss
+on its own thread, and the thread that changes the mode waits for that answer; while the engine lists
+its outputs again (the ELD that the change of mode changes, about 550 ms with an AVR), the player had
+not been told and its clock ran, and a picture that came due meanwhile was late when the display came
+back and was skipped (0.7 s after the first picture of a 3D video was shown, issue #33).
+
+A loss is now told to the last one registered first, and its end, as before, to the first one first:
+the player pauses its clock before anything waits, and resumes it after the engine is told that the
+display is back.
+---
+ xbmc/windowing/gbm/DispResourceList.h | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/DispResourceList.h b/xbmc/windowing/gbm/DispResourceList.h
+index 32b8cd1..c9da1ac 100644
+--- a/xbmc/windowing/gbm/DispResourceList.h
++++ b/xbmc/windowing/gbm/DispResourceList.h
+@@ -31,6 +31,15 @@ namespace KODI::WINDOWING::GBM
+  * The flag is the window system's, which also reads it to know that a change of mode is on. Here it
+  * is set and read under the section of the resources, so that a resource that registers is told of
+  * the state that it finds and of every change after it.
++ *
++ * A loss is told to the last one registered first, and its end to the first one registered first.
++ * The audio engine registers as Kodi starts and a player as it opens a video, after it. The engine
++ * answers a loss on its own thread, and the thread that changes the mode waits for that answer;
++ * while the engine lists its outputs (the ELD that a change of mode changes: about 550 ms on an RTX
++ * 5090 with an AVR), a player told after it went on with its clock running, and the pictures that
++ * came due meanwhile were late when the display came back: one was skipped, 0.7 s after the first
++ * picture of a 3D video was shown (issue #33). Told first, the player pauses its clock before
++ * anything waits, and resumes it after the engine is told that the display is back.
+  */
+ class CDispResourceList
+ {
+@@ -59,7 +68,7 @@ public:
+     std::unique_lock lock(m_section);
+     if (m_lost.exchange(true))
+       return false;
+-    Tell(&IDispResource::OnLostDisplay);
++    Tell(&IDispResource::OnLostDisplay, true);
+     return true;
+   }
+ 
+@@ -72,10 +81,13 @@ public:
+   }
+ 
+ private:
+-  void Tell(void (IDispResource::*what)())
++  //! lastFirst: the last one registered is told first (a loss)
++  void Tell(void (IDispResource::*what)(), bool lastFirst = false)
+   {
+     // (one that a call before it unregistered is not told)
+-    const std::vector<IDispResource*> resources = m_resources;
++    std::vector<IDispResource*> resources = m_resources;
++    if (lastFirst)
++      std::reverse(resources.begin(), resources.end());
+     for (IDispResource* resource : resources)
+     {
+       if (std::find(m_resources.begin(), m_resources.end(), resource) != m_resources.end())
+-- 
+2.53.0
+

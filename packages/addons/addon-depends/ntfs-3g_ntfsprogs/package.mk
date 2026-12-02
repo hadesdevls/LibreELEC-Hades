@@ -3,8 +3,8 @@
 # Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="ntfs-3g_ntfsprogs"
-PKG_VERSION="2026.9.28"
-PKG_SHA256="350d9415c59f7c3fa74e23985ad2d56423c6a168337368f672e2e362d8f295c8"
+PKG_VERSION="2026.11.30"
+PKG_SHA256="ef7162b8a94dc1a718d6e1e035345ae5ab96e8fa662b08ffccf06dd46baded43"
 PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE="https://github.com/tuxera/ntfs-3g"
 PKG_URL="https://tuxera.com/opensource/${PKG_NAME}-${PKG_VERSION}.tgz"
@@ -22,5 +22,6 @@ PKG_CONFIGURE_OPTS_TARGET="--exec-prefix=/usr/ \
                            --enable-ntfsprogs \
                            --disable-crypto \
                            --with-fuse=external \
+                           --disable-fuse3 \
                            --with-uuid \
                            --disable-mount-helper"

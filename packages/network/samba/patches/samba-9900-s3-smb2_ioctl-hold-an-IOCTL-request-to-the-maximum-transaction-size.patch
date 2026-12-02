@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:10:45 +0000
+Subject: [PATCH] s3:smb2_ioctl: hold an IOCTL request to the maximum
+ transaction size
+
+CVE-2026-135107. smbd_smb2_ioctl_pipe_write_done() allocates the buffer
+of the answer of a named pipe with the MaxOutputResponse of the request,
+before it reads the pipe, and nothing holds that size to the one the
+server announced: smbd_smb2_request_process_ioctl() only checks that it
+fits the credit charge of the request.
+
+QUERY_INFO, SET_INFO, QUERY_DIRECTORY and CHANGE_NOTIFY answer
+NT_STATUS_INVALID_PARAMETER to a request above "smb2 max trans"
+(xconn->smb2.server.max_trans, the MaxTransactSize of the negotiation).
+IOCTL is the one that does not. [MS-SMB2] 3.3.5.15 asks for the same of
+it: "If either InputCount, MaxInputResponse, or MaxOutputResponse is
+greater than Connection.MaxTransactSize, the server SHOULD fail the
+request with STATUS_INVALID_PARAMETER." Do so, at the same point of the
+request as the others, before the credit charge.
+
+A client that keeps to the size the server announced sees no change.
+
+There is no fix in Samba's master (2026-12-01; bug 16156 is the one the
+record of the CVE names).
+---
+ source3/smbd/smb2_ioctl.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/source3/smbd/smb2_ioctl.c b/source3/smbd/smb2_ioctl.c
+index e316271..524b415 100644
+--- a/source3/smbd/smb2_ioctl.c
++++ b/source3/smbd/smb2_ioctl.c
+@@ -47,6 +47,7 @@ static NTSTATUS smbd_smb2_ioctl_recv(struct tevent_req *req,
+ static void smbd_smb2_request_ioctl_done(struct tevent_req *subreq);
+ NTSTATUS smbd_smb2_request_process_ioctl(struct smbd_smb2_request *req)
+ {
++	struct smbXsrv_connection *xconn = req->xconn;
+ 	NTSTATUS status;
+ 	const uint8_t *inbody;
+ 	uint32_t min_buffer_offset;
+@@ -159,6 +160,23 @@ NTSTATUS smbd_smb2_request_process_ioctl(struct smbd_smb2_request *req)
+ 		in_output_buffer.length = in_output_length;
+ 	}
+ 
++	/*
++	 * [MS-SMB2] 3.3.5.15: InputCount, MaxInputResponse and
++	 * MaxOutputResponse are limited by Connection.MaxTransactSize.
++	 */
++	if (in_input_length > xconn->smb2.server.max_trans ||
++	    in_max_input_length > xconn->smb2.server.max_trans ||
++	    in_max_output_length > xconn->smb2.server.max_trans)
++	{
++		DBG_NOTICE("client ignored max trans: "
++			   "0x%08X 0x%08X 0x%08X: 0x%08X\n",
++			   in_input_length,
++			   in_max_input_length,
++			   in_max_output_length,
++			   xconn->smb2.server.max_trans);
++		return smbd_smb2_request_error(req, NT_STATUS_INVALID_PARAMETER);
++	}
++
+ 	/*
+ 	 * verify the credits and avoid overflows
+ 	 * in_input_buffer.length and in_output_buffer.length

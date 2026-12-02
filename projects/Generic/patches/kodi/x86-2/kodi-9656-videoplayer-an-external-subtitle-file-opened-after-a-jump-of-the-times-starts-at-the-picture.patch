@@ -1,0 +1,39 @@
+From 8ae182e3361808c7bd9d8c700757f1627afa1357 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:46:55 +0000
+Subject: [PATCH] [VideoPlayer] An external subtitle file opened after a jump
+ of the times starts at the picture
+
+A subtitle file opened while a video plays is read from the time of the
+picture shown plus m_offset_pts. Where the times of the video jumped
+within the seconds that the player reads ahead, m_offset_pts was already
+the offset of the pictures after the jump, and the file was read from
+the wrong time. It takes the offset that the picture shown was read
+with (PtsOffsetHistory.h), as the plane offsets of a 3D Blu-ray do.
+Without jumps in the times nothing changes.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index d599d6d..339672a 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -6108,7 +6108,13 @@ bool CVideoPlayer::OpenStream(CCurrentStream& current, int64_t demuxerId, int iS
+       pts = m_CurrentVideo.dts;
+     if(pts == DVD_NOPTS_VALUE)
+       pts = 0;
+-    pts += m_offset_pts;
++    // Hades: with the offset that the picture shown was read with: the player reads seconds ahead,
++    // and across a jump of the times m_offset_pts is already the one after it
++    // (KODI::VIDEOPLAYER::PTS_OFFSET)
++    {
++      std::unique_lock lock(m_offsetMetadataSection);
++      pts += m_offsetRead.At(pts);
++    }
+     if (!subtitleDemuxer->SeekTime((int)(1000.0 * pts / (double)DVD_TIME_BASE)))
+       CLog::Log(LOGDEBUG, "{} - failed to start subtitle demuxing from: {:f}", __FUNCTION__, pts);
+     stream = subtitleDemuxer->GetStream(demuxerId, iStream);
+-- 
+2.53.0
+

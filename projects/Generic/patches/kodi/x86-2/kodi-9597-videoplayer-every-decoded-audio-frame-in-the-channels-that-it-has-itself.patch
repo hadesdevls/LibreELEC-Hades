@@ -1,0 +1,1767 @@
+From 4735dcf37f585d456a22aa73a88634819c977bbe Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:49:43 +0000
+Subject: [PATCH] VideoPlayer: every decoded audio frame in the channels that
+ it has itself
+
+Each decoded frame is now taken by what it says itself, and checked before any
+of its planes is used (CAudioFrameChannels):
+- what Kodi played before does not change: the samples of the frame go on
+  where they are;
+- the same channels in another order are put in that of Kodi, with their
+  samples as they are;
+- any other layout (channels that Kodi does not know, more channels than it
+  takes, ambisonics) is mixed in float to the loudspeakers of 7.1 that it
+  needs, with the places and gains of ITU-R BS.2127 as libswresample has
+  them, and within full scale unless "Maintain original volume on downmix"
+  is on. The track is heard, and no channel that has a place is left out;
+- 64-bit integer samples, which Kodi has no format for, become float.
+The log says it once for each layout that does not go on as it is.
+
+The mask of a layout is taken only from one that has it
+(CAEUtil::GetAVLayoutMask()), and the demuxer gives its 64 bits. With 32 of
+them, the decoder of 9.1.6 and 22.2 did not open.
+
+The names that a FLAC file gives to its channels are used where there is one
+for each that the frame has (CAEUtil::NameChannels()).
+---
+ xbmc/cores/AudioEngine/Utils/AEUtil.cpp       |  19 +-
+ xbmc/cores/AudioEngine/Utils/AEUtil.h         |  11 +
+ .../Utils/test/TestAEChannelLayout.cpp        |  58 ++
+ .../DVDCodecs/Audio/AudioFrameChannels.cpp    | 570 ++++++++++++++++++
+ .../DVDCodecs/Audio/AudioFrameChannels.h      | 105 ++++
+ .../DVDCodecs/Audio/CMakeLists.txt            |   6 +-
+ .../DVDCodecs/Audio/DVDAudioCodec.h           |   5 +-
+ .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp   | 202 ++-----
+ .../DVDCodecs/Audio/DVDAudioCodecFFmpeg.h     |  17 +-
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |   5 +-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |   4 +-
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |   1 +
+ .../test/TestAudioFrameChannels.cpp           | 492 +++++++++++++++
+ 13 files changed, 1330 insertions(+), 165 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.cpp
+ create mode 100644 xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.h
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestAudioFrameChannels.cpp
+
+diff --git a/xbmc/cores/AudioEngine/Utils/AEUtil.cpp b/xbmc/cores/AudioEngine/Utils/AEUtil.cpp
+index d2484a4..c8ff200 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEUtil.cpp
++++ b/xbmc/cores/AudioEngine/Utils/AEUtil.cpp
+@@ -10,9 +10,11 @@
+ #endif
+ 
+ #include "AEUtil.h"
+-#include "utils/log.h"
++
+ #include "utils/TimeUtils.h"
++#include "utils/log.h"
+ 
++#include <bit>
+ #include <cassert>
+ 
+ #if defined(HAVE_SSE) && defined(__SSE__)
+@@ -498,6 +500,21 @@ CAEChannelInfo CAEUtil::GetAEChannelLayout(uint64_t layout)
+   return channelLayout;
+ }
+ 
++uint64_t CAEUtil::GetAVLayoutMask(const AVChannelLayout& layout)
++{
++  if (layout.order != AV_CHANNEL_ORDER_NATIVE || !av_channel_layout_check(&layout))
++    return 0;
++  return layout.u.mask;
++}
++
++CAEChannelInfo CAEUtil::NameChannels(const CAEChannelInfo& decoded, uint64_t mask)
++{
++  const CAEChannelInfo named = GetAEChannelLayout(mask);
++  if (named.Count() != decoded.Count() || std::popcount(mask) != static_cast<int>(named.Count()))
++    return decoded;
++  return named;
++}
++
+ AVSampleFormat CAEUtil::GetAVSampleFormat(AEDataFormat format)
+ {
+   switch (format)
+diff --git a/xbmc/cores/AudioEngine/Utils/AEUtil.h b/xbmc/cores/AudioEngine/Utils/AEUtil.h
+index e47137a..9839932 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEUtil.h
++++ b/xbmc/cores/AudioEngine/Utils/AEUtil.h
+@@ -174,6 +174,17 @@ public:
+ 
+   static uint64_t GetAVChannelLayout(const CAEChannelInfo &info);
+   static CAEChannelInfo GetAEChannelLayout(uint64_t layout);
++  //! \brief Hades: the channels of a layout as a mask, or 0: only a layout in FFmpeg's own order has
++  //! one
++  static uint64_t GetAVLayoutMask(const AVChannelLayout& layout);
++  /*!
++   * \brief Hades: the channels of decoded samples, with the names that their container gives them
++   *
++   * \param decoded the channels that the samples have
++   * \param mask the names (a mask of FFmpeg's)
++   * \return the names where they are for as many channels, all of them known, and else \p decoded
++   */
++  static CAEChannelInfo NameChannels(const CAEChannelInfo& decoded, uint64_t mask);
+   static AVSampleFormat GetAVSampleFormat(AEDataFormat format);
+   static uint64_t GetAVChannelMask(enum AEChannel aechannel);
+   static enum AVChannel GetAVChannel(enum AEChannel aechannel);
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEChannelLayout.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEChannelLayout.cpp
+index fc94a7b..fd7fa02 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEChannelLayout.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEChannelLayout.cpp
+@@ -14,6 +14,11 @@
+ 
+ #include <gtest/gtest.h>
+ 
++extern "C"
++{
++#include <libavutil/channel_layout.h>
++}
++
+ namespace
+ {
+ //! Each channel of the layout once
+@@ -71,3 +76,56 @@ TEST(TestAEChannelLayout, ALayoutGoesToTheEngineAndBackTheSame)
+     EXPECT_EQ(layout, CAEUtil::GetAVChannelLayout(info)) << layout;
+   }
+ }
++
++//! Only a layout in FFmpeg's own order has a mask, of 64 bits
++TEST(TestAEChannelLayout, MaskOfALayout)
++{
++  for (const uint64_t mask :
++       {AV_CH_LAYOUT_MONO, AV_CH_LAYOUT_STEREO, AV_CH_LAYOUT_7POINT1, AV_CH_LAYOUT_9POINT1POINT6,
++        AV_CH_LAYOUT_22POINT2, AV_CH_LAYOUT_STEREO | AV_CH_WIDE_LEFT | AV_CH_WIDE_RIGHT})
++  {
++    AVChannelLayout layout{};
++    ASSERT_EQ(0, av_channel_layout_from_mask(&layout, mask));
++    EXPECT_EQ(mask, CAEUtil::GetAVLayoutMask(layout));
++    layout.nb_channels++; // (which contradicts it)
++    EXPECT_EQ(0u, CAEUtil::GetAVLayoutMask(layout));
++  }
++
++  AVChannelLayout custom{};
++  ASSERT_EQ(0, av_channel_layout_custom_init(&custom, 2));
++  custom.u.map[0].id = AV_CHAN_FRONT_RIGHT;
++  custom.u.map[1].id = AV_CHAN_FRONT_LEFT;
++  EXPECT_EQ(0u, CAEUtil::GetAVLayoutMask(custom));
++  av_channel_layout_uninit(&custom);
++
++  AVChannelLayout ambisonic{};
++  ASSERT_EQ(0, av_channel_layout_from_string(&ambisonic, "ambisonic 1+stereo"));
++  EXPECT_EQ(0u, CAEUtil::GetAVLayoutMask(ambisonic));
++  av_channel_layout_uninit(&ambisonic);
++
++  AVChannelLayout unspecified{};
++  unspecified.order = AV_CHANNEL_ORDER_UNSPEC;
++  unspecified.nb_channels = 2;
++  unspecified.u.mask = AV_CH_LAYOUT_STEREO;
++  EXPECT_EQ(0u, CAEUtil::GetAVLayoutMask(unspecified));
++}
++
++//! The names that a container gives never change how many channels are read
++TEST(TestAEChannelLayout, NamesOfTheContainer)
++{
++  const CAEChannelInfo back = CAEUtil::GetAEChannelLayout(AV_CH_LAYOUT_5POINT1_BACK);
++  const CAEChannelInfo side = CAEUtil::GetAEChannelLayout(AV_CH_LAYOUT_5POINT1);
++  EXPECT_EQ(side, CAEUtil::NameChannels(back, AV_CH_LAYOUT_5POINT1));
++  EXPECT_EQ(back, CAEUtil::NameChannels(back, AV_CH_LAYOUT_5POINT1_BACK));
++
++  const uint64_t allMasks[] = {0,
++                               AV_CH_LAYOUT_MONO,
++                               AV_CH_LAYOUT_STEREO,
++                               AV_CH_LAYOUT_7POINT1,
++                               AV_CH_LAYOUT_5POINT1 | AV_CH_LOW_FREQUENCY_2,
++                               AV_CH_LAYOUT_STEREO | AV_CH_WIDE_LEFT | AV_CH_WIDE_RIGHT |
++                                   AV_CH_SIDE_LEFT | AV_CH_SIDE_RIGHT,
++                               ~uint64_t{0}};
++  for (const uint64_t mask : allMasks)
++    EXPECT_EQ(back, CAEUtil::NameChannels(back, mask)) << mask;
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.cpp
+new file mode 100644
+index 0000000..db3a21b
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.cpp
+@@ -0,0 +1,570 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AudioFrameChannels.h"
++
++#include "cores/AudioEngine/Utils/AEUtil.h"
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstring>
++#include <limits>
++#include <map>
++#include <utility>
++
++extern "C"
++{
++#include <libavutil/samplefmt.h>
++}
++
++namespace
++{
++constexpr float SQRT1_2 = 0.70710678f;
++
++constexpr uint64_t Bit(AVChannel channel)
++{
++  return uint64_t{1} << channel;
++}
++
++constexpr bool IsNamed(AVChannel channel)
++{
++  return channel >= 0 && channel < 64;
++}
++
++//! The channels that Kodi knows
++uint64_t KnownChannels()
++{
++  static const uint64_t known =
++      CAEUtil::GetAVChannelLayout(CAEUtil::GetAEChannelLayout(~uint64_t{0}));
++  return known;
++}
++
++AEDataFormat DataFormat(AVSampleFormat format)
++{
++  switch (format)
++  {
++    case AV_SAMPLE_FMT_U8:
++      return AE_FMT_U8;
++    case AV_SAMPLE_FMT_U8P:
++      return AE_FMT_U8P;
++    case AV_SAMPLE_FMT_S16:
++      return AE_FMT_S16NE;
++    case AV_SAMPLE_FMT_S16P:
++      return AE_FMT_S16NEP;
++    case AV_SAMPLE_FMT_S32:
++      return AE_FMT_S32NE;
++    case AV_SAMPLE_FMT_S32P:
++      return AE_FMT_S32NEP;
++    case AV_SAMPLE_FMT_FLT:
++      return AE_FMT_FLOAT;
++    case AV_SAMPLE_FMT_FLTP:
++      return AE_FMT_FLOATP;
++    case AV_SAMPLE_FMT_DBL:
++      return AE_FMT_DOUBLE;
++    case AV_SAMPLE_FMT_DBLP:
++      return AE_FMT_DOUBLEP;
++    default:
++      return AE_FMT_INVALID;
++  }
++}
++
++bool IsAmbisonic(AVChannel channel)
++{
++  return channel >= AV_CHAN_AMBISONIC_BASE && channel <= AV_CHAN_AMBISONIC_END;
++}
++
++//! A mix of the other channels in stereo, or for headphones: nothing to add to them
++bool IsOtherMix(AVChannel channel)
++{
++  return channel == AV_CHAN_STEREO_LEFT || channel == AV_CHAN_STEREO_RIGHT ||
++         channel == AV_CHAN_BINAURAL_LEFT || channel == AV_CHAN_BINAURAL_RIGHT;
++}
++
++//! Whether libswresample mixes these channels: a front, and each loudspeaker with its pair
++bool IsBalanced(uint64_t mask)
++{
++  if (!(mask & AV_CH_LAYOUT_SURROUND))
++    return false;
++  for (const uint64_t pair :
++       {AV_CH_FRONT_LEFT | AV_CH_FRONT_RIGHT, AV_CH_SIDE_LEFT | AV_CH_SIDE_RIGHT,
++        AV_CH_BACK_LEFT | AV_CH_BACK_RIGHT,
++        AV_CH_FRONT_LEFT_OF_CENTER | AV_CH_FRONT_RIGHT_OF_CENTER,
++        AV_CH_TOP_FRONT_LEFT | AV_CH_TOP_FRONT_RIGHT, AV_CH_TOP_BACK_LEFT | AV_CH_TOP_BACK_RIGHT})
++  {
++    if ((mask & pair) && (mask & pair) != pair)
++      return false;
++  }
++  return true;
++}
++
++//! The channels of a frame that does not say them
++std::vector<AVChannel> UnspecifiedChannels(int count, uint64_t hint)
++{
++  AVChannelLayout layout{};
++  if (std::popcount(hint) != count || av_channel_layout_from_mask(&layout, hint) < 0)
++  {
++    av_channel_layout_default(&layout, count);
++    if (layout.order != AV_CHANNEL_ORDER_NATIVE)
++      av_channel_layout_default(&layout, std::min(count, 8));
++  }
++
++  std::vector<AVChannel> channels(count, AV_CHAN_NONE);
++  if (layout.order == AV_CHANNEL_ORDER_NATIVE)
++  {
++    for (int i = 0; i < std::min(count, layout.nb_channels); ++i)
++      channels[i] = av_channel_layout_channel_from_index(&layout, i);
++  }
++  av_channel_layout_uninit(&layout);
++  return channels;
++}
++
++//! Where each channel goes in a mix, and with which gain
++class CPlaces
++{
++public:
++  using Places = std::vector<std::pair<AVChannel, float>>;
++
++  explicit CPlaces(const std::vector<AVChannel>& channels)
++  {
++    uint64_t present = 0;
++    for (const AVChannel channel : channels)
++    {
++      if (IsNamed(channel))
++        present |= Bit(channel);
++      else if (channel == AV_CHAN_AMBISONIC_BASE + 1 || channel == AV_CHAN_AMBISONIC_BASE + 3)
++        m_directional = true;
++    }
++    m_lfe = (present & AV_CH_LOW_FREQUENCY) != 0;
++    m_side = (present &
++              (AV_CH_SIDE_LEFT | AV_CH_SIDE_RIGHT | AV_CH_SURROUND_DIRECT_LEFT |
++               AV_CH_SURROUND_DIRECT_RIGHT | Bit(AV_CHAN_SIDE_SURROUND_LEFT) |
++               Bit(AV_CHAN_SIDE_SURROUND_RIGHT) | AV_CH_TOP_SIDE_LEFT | AV_CH_TOP_SIDE_RIGHT)) != 0;
++    m_back = (present & (AV_CH_BACK_LEFT | AV_CH_BACK_RIGHT | AV_CH_BACK_CENTER |
++                         AV_CH_TOP_BACK_LEFT | AV_CH_TOP_BACK_RIGHT | AV_CH_TOP_BACK_CENTER |
++                         Bit(AV_CHAN_TOP_SURROUND_LEFT) | Bit(AV_CHAN_TOP_SURROUND_RIGHT))) != 0;
++  }
++
++  Places Of(AVChannel channel) const
++  {
++    const AVChannel surroundLeft = m_side ? AV_CHAN_SIDE_LEFT : AV_CHAN_BACK_LEFT;
++    const AVChannel surroundRight = m_side ? AV_CHAN_SIDE_RIGHT : AV_CHAN_BACK_RIGHT;
++    const bool surrounds = m_side || m_back;
++
++    switch (channel)
++    {
++      case AV_CHAN_FRONT_LEFT:
++      case AV_CHAN_FRONT_RIGHT:
++      case AV_CHAN_FRONT_CENTER:
++      case AV_CHAN_LOW_FREQUENCY:
++      case AV_CHAN_BACK_LEFT:
++      case AV_CHAN_BACK_RIGHT:
++      case AV_CHAN_SIDE_LEFT:
++      case AV_CHAN_SIDE_RIGHT:
++        return {{channel, 1.0f}};
++      case AV_CHAN_FRONT_LEFT_OF_CENTER:
++      case AV_CHAN_TOP_FRONT_LEFT:
++      case AV_CHAN_BOTTOM_FRONT_LEFT:
++      case AV_CHAN_STEREO_LEFT:
++      case AV_CHAN_BINAURAL_LEFT:
++        return {{AV_CHAN_FRONT_LEFT, 1.0f}};
++      case AV_CHAN_FRONT_RIGHT_OF_CENTER:
++      case AV_CHAN_TOP_FRONT_RIGHT:
++      case AV_CHAN_BOTTOM_FRONT_RIGHT:
++      case AV_CHAN_STEREO_RIGHT:
++      case AV_CHAN_BINAURAL_RIGHT:
++        return {{AV_CHAN_FRONT_RIGHT, 1.0f}};
++      case AV_CHAN_TOP_FRONT_CENTER:
++      case AV_CHAN_BOTTOM_FRONT_CENTER:
++        return {{AV_CHAN_FRONT_CENTER, 1.0f}};
++      case AV_CHAN_WIDE_LEFT:
++        if (!surrounds)
++          return {{AV_CHAN_FRONT_LEFT, 1.0f}};
++        return {{AV_CHAN_FRONT_LEFT, SQRT1_2}, {surroundLeft, SQRT1_2}};
++      case AV_CHAN_WIDE_RIGHT:
++        if (!surrounds)
++          return {{AV_CHAN_FRONT_RIGHT, 1.0f}};
++        return {{AV_CHAN_FRONT_RIGHT, SQRT1_2}, {surroundRight, SQRT1_2}};
++      case AV_CHAN_SURROUND_DIRECT_LEFT:
++      case AV_CHAN_SIDE_SURROUND_LEFT:
++      case AV_CHAN_TOP_SIDE_LEFT:
++        return {{AV_CHAN_SIDE_LEFT, 1.0f}};
++      case AV_CHAN_SURROUND_DIRECT_RIGHT:
++      case AV_CHAN_SIDE_SURROUND_RIGHT:
++      case AV_CHAN_TOP_SIDE_RIGHT:
++        return {{AV_CHAN_SIDE_RIGHT, 1.0f}};
++      case AV_CHAN_TOP_BACK_LEFT:
++      case AV_CHAN_TOP_SURROUND_LEFT:
++        return {{AV_CHAN_BACK_LEFT, 1.0f}};
++      case AV_CHAN_TOP_BACK_RIGHT:
++      case AV_CHAN_TOP_SURROUND_RIGHT:
++        return {{AV_CHAN_BACK_RIGHT, 1.0f}};
++      case AV_CHAN_BACK_CENTER:
++      case AV_CHAN_TOP_BACK_CENTER:
++        return {{AV_CHAN_BACK_LEFT, SQRT1_2}, {AV_CHAN_BACK_RIGHT, SQRT1_2}};
++      case AV_CHAN_TOP_CENTER:
++        if (!surrounds)
++          return {{AV_CHAN_FRONT_LEFT, SQRT1_2}, {AV_CHAN_FRONT_RIGHT, SQRT1_2}};
++        return {{AV_CHAN_FRONT_LEFT, 0.5f},
++                {AV_CHAN_FRONT_RIGHT, 0.5f},
++                {surroundLeft, 0.5f},
++                {surroundRight, 0.5f}};
++      case AV_CHAN_LOW_FREQUENCY_2:
++        return {{AV_CHAN_LOW_FREQUENCY, m_lfe ? SQRT1_2 : 1.0f}};
++      default:
++        break;
++    }
++
++    if (!IsAmbisonic(channel))
++      return {};
++
++    // FFmpeg's ambisonics are in the order of ACN and the scale of SN3D: W, Y (to the left), Z (up)
++    // and X (to the front). Four cardioids, at 45 and 135 degrees: the components above the first
++    // order would only make them narrower, and Z is the same in all four.
++    constexpr float FIRST = 0.5f * SQRT1_2;
++    switch (channel - AV_CHAN_AMBISONIC_BASE)
++    {
++      case 0:
++        if (!m_directional)
++          return {{AV_CHAN_FRONT_CENTER, 1.0f}};
++        return {{AV_CHAN_FRONT_LEFT, 0.5f},
++                {AV_CHAN_FRONT_RIGHT, 0.5f},
++                {AV_CHAN_BACK_LEFT, 0.5f},
++                {AV_CHAN_BACK_RIGHT, 0.5f}};
++      case 1:
++        return {{AV_CHAN_FRONT_LEFT, FIRST},
++                {AV_CHAN_FRONT_RIGHT, -FIRST},
++                {AV_CHAN_BACK_LEFT, FIRST},
++                {AV_CHAN_BACK_RIGHT, -FIRST}};
++      case 3:
++        return {{AV_CHAN_FRONT_LEFT, FIRST},
++                {AV_CHAN_FRONT_RIGHT, FIRST},
++                {AV_CHAN_BACK_LEFT, -FIRST},
++                {AV_CHAN_BACK_RIGHT, -FIRST}};
++      default:
++        return {};
++    }
++  }
++
++private:
++  bool m_lfe{false};
++  bool m_side{false};
++  bool m_back{false};
++  bool m_directional{false};
++};
++
++template<typename T>
++void AddSamples(
++    const uint8_t* source, size_t stride, size_t samples, double scale, double offset, float* out)
++{
++  const T* in = reinterpret_cast<const T*>(source);
++  for (size_t i = 0; i < samples; ++i)
++    out[i] += static_cast<float>((static_cast<double>(in[i * stride]) + offset) * scale);
++}
++
++//! Adds a channel of the frame to a plane
++void AddChannel(const AVFrame& frame, int channel, double gain, float* out)
++{
++  const AVSampleFormat format = static_cast<AVSampleFormat>(frame.format);
++  const bool planar = av_sample_fmt_is_planar(format);
++  const uint8_t* in = planar ? frame.extended_data[channel]
++                             : frame.extended_data[0] +
++                                   static_cast<size_t>(av_get_bytes_per_sample(format)) * channel;
++  const size_t stride = planar ? 1 : frame.ch_layout.nb_channels;
++  const size_t samples = frame.nb_samples;
++
++  switch (av_get_packed_sample_fmt(format))
++  {
++    case AV_SAMPLE_FMT_U8:
++      AddSamples<uint8_t>(in, stride, samples, gain / 128.0, -128.0, out);
++      break;
++    case AV_SAMPLE_FMT_S16:
++      AddSamples<int16_t>(in, stride, samples, gain / 32768.0, 0.0, out);
++      break;
++    case AV_SAMPLE_FMT_S32:
++      AddSamples<int32_t>(in, stride, samples, gain / 2147483648.0, 0.0, out);
++      break;
++    case AV_SAMPLE_FMT_S64:
++      AddSamples<int64_t>(in, stride, samples, gain / 9223372036854775808.0, 0.0, out);
++      break;
++    case AV_SAMPLE_FMT_FLT:
++      AddSamples<float>(in, stride, samples, gain, 0.0, out);
++      break;
++    case AV_SAMPLE_FMT_DBL:
++      AddSamples<double>(in, stride, samples, gain, 0.0, out);
++      break;
++    default:
++      break;
++  }
++}
++} // unnamed namespace
++
++CAudioFrameChannels::~CAudioFrameChannels()
++{
++  av_channel_layout_uninit(&m_layout);
++}
++
++bool CAudioFrameChannels::Map(const AVChannelLayout& layout,
++                              int format,
++                              uint64_t hint,
++                              bool normalize)
++{
++  m_mapped = false;
++  m_sources.clear();
++
++  // the channels that have a place, where the layout gives any
++  const int count = layout.nb_channels;
++  std::vector<AVChannel> channels(count, AV_CHAN_NONE);
++  bool placed = false;
++  if (layout.order != AV_CHANNEL_ORDER_UNSPEC)
++  {
++    for (int i = 0; i < count; ++i)
++      channels[i] = av_channel_layout_channel_from_index(&layout, i);
++    const CPlaces places(channels);
++    const auto hasPlace = [&places](AVChannel channel) { return !places.Of(channel).empty(); };
++    const bool loudspeakers = std::ranges::any_of(
++        channels, [&](AVChannel channel) { return hasPlace(channel) && !IsOtherMix(channel); });
++    for (AVChannel& channel : channels)
++    {
++      if (!hasPlace(channel) || (loudspeakers && IsOtherMix(channel)))
++        channel = AV_CHAN_NONE;
++      else
++        placed = true;
++    }
++  }
++  if (!placed)
++    channels = UnspecifiedChannels(count, hint);
++
++  uint64_t mask = 0;
++  int known = 0;
++  int unplaced = 0;
++  for (const AVChannel channel : channels)
++  {
++    if (channel == AV_CHAN_NONE)
++      ++unplaced;
++    else if (IsNamed(channel) && (Bit(channel) & KnownChannels() & ~mask))
++    {
++      mask |= Bit(channel);
++      ++known;
++    }
++  }
++
++  // (a std::map has them in the order of their numbers, which is that of FFmpeg's masks and of
++  // CAEUtil::GetAEChannelLayout())
++  std::map<AVChannel, std::vector<SSource>> outputs;
++  if (known + unplaced == count && known <= static_cast<int>(DVD_AUDIO_MAX_PLANES) &&
++      IsBalanced(mask))
++  {
++    for (int i = 0; i < count; ++i)
++    {
++      if (channels[i] != AV_CHAN_NONE)
++        outputs[channels[i]] = {{i, 1.0f}};
++    }
++  }
++  else
++  {
++    const CPlaces places(channels);
++    for (int i = 0; i < count; ++i)
++    {
++      for (const auto& [channel, gain] : places.Of(channels[i]))
++        outputs[channel].push_back({i, gain});
++    }
++
++    // a front, and each loudspeaker with its pair
++    const auto addPair = [&outputs](AVChannel left, AVChannel right)
++    {
++      if (outputs.contains(left) || outputs.contains(right))
++      {
++        outputs[left];
++        outputs[right];
++      }
++    };
++    if (!outputs.contains(AV_CHAN_FRONT_CENTER))
++      outputs[AV_CHAN_FRONT_LEFT];
++    addPair(AV_CHAN_FRONT_LEFT, AV_CHAN_FRONT_RIGHT);
++    addPair(AV_CHAN_BACK_LEFT, AV_CHAN_BACK_RIGHT);
++    addPair(AV_CHAN_SIDE_LEFT, AV_CHAN_SIDE_RIGHT);
++
++    float highest = 1.0f;
++    if (normalize)
++    {
++      for (const auto& [channel, sources] : outputs)
++      {
++        float sum = 0.0f;
++        for (const SSource& source : sources)
++          sum += std::abs(source.gain);
++        highest = std::max(highest, sum);
++      }
++    }
++    if (highest > 1.0f)
++    {
++      for (auto& [channel, sources] : outputs)
++      {
++        for (SSource& source : sources)
++          source.gain /= highest;
++      }
++    }
++  }
++
++  bool selected = true;
++  bool inOrder = static_cast<int>(outputs.size()) == count;
++  m_outputMask = 0;
++  for (auto& [channel, sources] : outputs)
++  {
++    const bool one = sources.size() == 1 && sources[0].gain == 1.0f;
++    selected = selected && one;
++    inOrder = inOrder && one && sources[0].channel == static_cast<int>(m_sources.size());
++    m_outputMask |= Bit(channel);
++    m_sources.emplace_back(std::move(sources));
++  }
++  m_outputLayout = CAEUtil::GetAEChannelLayout(m_outputMask);
++  if (m_sources.empty() || m_sources.size() > DVD_AUDIO_MAX_PLANES ||
++      m_outputLayout.Count() != m_sources.size())
++    return false;
++
++  m_outputFormat = DataFormat(static_cast<AVSampleFormat>(format));
++  if (!selected || m_outputFormat == AE_FMT_INVALID)
++  {
++    m_mode = Mode::MIX;
++    m_outputFormat = AE_FMT_FLOATP;
++  }
++  else if (inOrder)
++  {
++    m_mode = Mode::DIRECT;
++  }
++  else
++  {
++    m_mode = Mode::SELECT;
++    m_outputFormat = DataFormat(av_get_planar_sample_fmt(static_cast<AVSampleFormat>(format)));
++  }
++
++  if (av_channel_layout_copy(&m_layout, &layout) < 0)
++    return false;
++  m_format = format;
++  m_hint = hint;
++  m_normalize = normalize;
++  m_mapped = true;
++  return true;
++}
++
++bool CAudioFrameChannels::Convert(const AVFrame& frame, uint64_t hint, bool normalize, SOutput& out)
++{
++  out = {};
++
++  const AVSampleFormat format = static_cast<AVSampleFormat>(frame.format);
++  const int count = frame.ch_layout.nb_channels;
++  const int bytes = av_get_bytes_per_sample(format);
++  if (count <= 0 || bytes <= 0 || frame.nb_samples <= 0 || !frame.extended_data)
++    return false;
++
++  // what is read: each plane of this frame, for its own samples and channels
++  const bool planar = av_sample_fmt_is_planar(format);
++  const int64_t planeSize = static_cast<int64_t>(frame.nb_samples) * bytes * (planar ? 1 : count);
++  if (planeSize > std::numeric_limits<int>::max() || frame.linesize[0] < planeSize)
++    return false;
++  for (int i = 0; i < (planar ? count : 1); ++i)
++  {
++    if (!frame.extended_data[i])
++      return false;
++  }
++
++  // (a layout that contradicts itself says nothing of its channels)
++  AVChannelLayout unspecified{};
++  unspecified.order = AV_CHANNEL_ORDER_UNSPEC;
++  unspecified.nb_channels = count;
++  const AVChannelLayout& layout =
++      av_channel_layout_check(&frame.ch_layout) ? frame.ch_layout : unspecified;
++
++  const bool mapped = m_mapped && m_format == frame.format && m_hint == hint &&
++                      m_normalize == normalize && m_layout.order == layout.order &&
++                      av_channel_layout_compare(&m_layout, &layout) == 0;
++  if (!mapped && !Map(layout, frame.format, hint, normalize))
++    return false;
++
++  out.dataFormat = m_outputFormat;
++  out.layout = m_outputLayout;
++  out.samples = frame.nb_samples;
++  switch (m_mode)
++  {
++    case Mode::DIRECT:
++      out.planes = planar ? count : 1;
++      std::copy_n(frame.extended_data, out.planes, out.data.begin());
++      break;
++    case Mode::SELECT:
++      Select(frame, out);
++      break;
++    case Mode::MIX:
++      Mix(frame, out);
++      break;
++  }
++  return true;
++}
++
++uint8_t* CAudioFrameChannels::Plane(unsigned int plane, size_t planeSize)
++{
++  // (the size is the same for every plane of a frame: it is set with the first)
++  const size_t words = (planeSize + sizeof(uint64_t) - 1) / sizeof(uint64_t);
++  if (m_buffer.size() < words * m_sources.size())
++    m_buffer.resize(words * m_sources.size());
++  return reinterpret_cast<uint8_t*>(m_buffer.data() + words * plane);
++}
++
++void CAudioFrameChannels::Select(const AVFrame& frame, SOutput& out)
++{
++  out.planes = static_cast<unsigned int>(m_sources.size());
++
++  const AVSampleFormat format = static_cast<AVSampleFormat>(frame.format);
++  if (av_sample_fmt_is_planar(format))
++  {
++    for (unsigned int i = 0; i < out.planes; ++i)
++      out.data[i] = frame.extended_data[m_sources[i][0].channel];
++    return;
++  }
++
++  const size_t bytes = av_get_bytes_per_sample(format);
++  const size_t stride = bytes * frame.ch_layout.nb_channels;
++  for (unsigned int i = 0; i < out.planes; ++i)
++  {
++    const uint8_t* source = frame.extended_data[0] + bytes * m_sources[i][0].channel;
++    out.data[i] = Plane(i, bytes * out.samples);
++    for (size_t sample = 0; sample < out.samples; ++sample)
++      std::memcpy(out.data[i] + sample * bytes, source + sample * stride, bytes);
++  }
++}
++
++void CAudioFrameChannels::Mix(const AVFrame& frame, SOutput& out)
++{
++  out.planes = static_cast<unsigned int>(m_sources.size());
++  for (unsigned int i = 0; i < out.planes; ++i)
++  {
++    out.data[i] = Plane(i, sizeof(float) * out.samples);
++    float* plane = reinterpret_cast<float*>(out.data[i]);
++    std::fill_n(plane, out.samples, 0.0f);
++    for (const SSource& source : m_sources[i])
++      AddChannel(frame, source.channel, static_cast<double>(source.gain), plane);
++  }
++}
++
++std::string CAudioFrameChannels::Describe() const
++{
++  if (!m_mapped || m_mode == Mode::DIRECT)
++    return {};
++
++  char input[128]{};
++  av_channel_layout_describe(&m_layout, input, sizeof(input));
++  AVChannelLayout layout{};
++  av_channel_layout_from_mask(&layout, m_outputMask);
++  char output[128]{};
++  av_channel_layout_describe(&layout, output, sizeof(output));
++  av_channel_layout_uninit(&layout);
++
++  const char* format = av_get_sample_fmt_name(static_cast<AVSampleFormat>(m_format));
++  return std::to_string(m_layout.nb_channels) + " channels (" + input + ", " +
++         (format ? format : "?") + ") " + (m_mode == Mode::SELECT ? "taken" : "mixed") + " as " +
++         output;
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.h
+new file mode 100644
+index 0000000..96b6bc7
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.h
+@@ -0,0 +1,105 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DVDAudioCodec.h"
++#include "cores/AudioEngine/Utils/AEAudioFormat.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++extern "C"
++{
++#include <libavutil/channel_layout.h>
++#include <libavutil/frame.h>
++}
++
++/*!
++ * \brief Hades: the channels of a decoded frame, as the audio engine takes them
++ *
++ * Every frame is checked and taken by what it says itself. Kodi knows 18 of the channels that
++ * FFmpeg names (CAEUtil::GetAEChannelLayout()).
++ *
++ * - channels that Kodi knows, in FFmpeg's order, go on as they are: the samples of the frame.
++ * - the same channels in another order, or with others that have no place, are taken one by one,
++ *   with their samples as they are.
++ * - anything else (channels that Kodi does not know, more than the planes it holds, ambisonics) is
++ *   mixed, in float, to the loudspeakers of 7.1 that it needs: no channel that has a place is left
++ *   out. The places and gains are those of ITU-R BS.2127, as in libswresample. Ambisonics are
++ *   decoded to four loudspeakers.
++ * - channels that do not say their place are taken as the container says, or as FFmpeg's default
++ *   for their number. Where there is none, the first eight are taken as 7.1.
++ */
++class CAudioFrameChannels
++{
++public:
++  struct SOutput
++  {
++    AEDataFormat dataFormat{AE_FMT_INVALID};
++    CAEChannelInfo layout;
++    unsigned int planes{0};
++    unsigned int samples{0}; //!< of each channel
++    std::array<uint8_t*, DVD_AUDIO_MAX_PLANES> data{};
++  };
++
++  CAudioFrameChannels() = default;
++  ~CAudioFrameChannels();
++  CAudioFrameChannels(const CAudioFrameChannels&) = delete;
++  CAudioFrameChannels& operator=(const CAudioFrameChannels&) = delete;
++
++  /*!
++   * \param hint the channels that the container gives (a mask of FFmpeg's) to a frame that does
++   *             not say which ones it has, or 0
++   * \param normalize whether a mix is kept within full scale, as those of the engine are
++   *                  ("Maintain original volume on downmix" off)
++   * \param out the samples: of the frame, or of this object until the next call
++   * \return false if the frame has no samples that can be read
++   */
++  bool Convert(const AVFrame& frame, uint64_t hint, bool normalize, SOutput& out);
++
++  //! \brief What is done with the frames, for the log, or nothing where they go on as they are
++  std::string Describe() const;
++
++private:
++  struct SSource
++  {
++    int channel;
++    float gain;
++  };
++
++  enum class Mode
++  {
++    DIRECT,
++    SELECT,
++    MIX,
++  };
++
++  bool Map(const AVChannelLayout& layout, int format, uint64_t hint, bool normalize);
++  void Select(const AVFrame& frame, SOutput& out);
++  void Mix(const AVFrame& frame, SOutput& out);
++  uint8_t* Plane(unsigned int plane, size_t planeSize);
++
++  // what the mapping is of
++  bool m_mapped{false};
++  AVChannelLayout m_layout{};
++  int m_format{-1};
++  uint64_t m_hint{0};
++  bool m_normalize{true};
++
++  Mode m_mode{Mode::DIRECT};
++  AEDataFormat m_outputFormat{AE_FMT_INVALID};
++  uint64_t m_outputMask{0};
++  CAEChannelInfo m_outputLayout;
++  std::vector<std::vector<SSource>> m_sources; //!< of each channel of the output
++
++  std::vector<uint64_t> m_buffer;
++};
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/CMakeLists.txt
+index 91957ce..e29e575 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/CMakeLists.txt
+@@ -1,7 +1,9 @@
+-set(SOURCES DVDAudioCodecFFmpeg.cpp
++set(SOURCES AudioFrameChannels.cpp
++            DVDAudioCodecFFmpeg.cpp
+             DVDAudioCodecPassthrough.cpp)
+ 
+-set(HEADERS DVDAudioCodec.h
++set(HEADERS AudioFrameChannels.h
++            DVDAudioCodec.h
+             DVDAudioCodecFFmpeg.h
+             DVDAudioCodecPassthrough.h)
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+index daea3b0..b4161fb 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodec.h
+@@ -24,9 +24,12 @@ class CDVDStreamInfo;
+ class CDVDCodecOption;
+ class CDVDCodecOptions;
+ 
++//! The planes that a frame holds
++constexpr unsigned int DVD_AUDIO_MAX_PLANES = 16;
++
+ typedef struct stDVDAudioFrame
+ {
+-  uint8_t* data[16];
++  uint8_t* data[DVD_AUDIO_MAX_PLANES];
+   double pts;
+   bool hasTimestamp;
+   double duration;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+index d4418ec..0de1b31 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp
+@@ -18,6 +18,10 @@
+ #include "settings/SettingsComponent.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
++#include <iterator>
++#include <utility>
++
+ extern "C" {
+ #include <libavutil/opt.h>
+ }
+@@ -26,9 +30,6 @@ CDVDAudioCodecFFmpeg::CDVDAudioCodecFFmpeg(CProcessInfo &processInfo) : CDVDAudi
+ {
+   m_pCodecContext = NULL;
+ 
+-  m_channels = 0;
+-  m_layout = 0;
+-
+   m_pFrame = nullptr;
+   m_eof = false;
+ }
+@@ -79,7 +80,6 @@ bool CDVDAudioCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+ #endif
+ 
+   m_matrixEncoding = AV_MATRIX_ENCODING_NONE;
+-  m_channels = 0;
+   av_channel_layout_uninit(&m_pCodecContext->ch_layout);
+ 
+   if (hints.channels > 0 && hints.channellayout > 0)
+@@ -93,7 +93,9 @@ bool CDVDAudioCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+     av_channel_layout_default(&m_pCodecContext->ch_layout, hints.channels);
+   }
+ 
+-  m_hint_layout = m_pCodecContext->ch_layout.u.mask;
++  m_hint_layout = CAEUtil::GetAVLayoutMask(m_pCodecContext->ch_layout);
++  m_normalizeMix = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++      CSettings::SETTING_AUDIOOUTPUT_MAINTAINORIGINALVOLUME);
+ 
+   m_pCodecContext->sample_rate = hints.samplerate;
+   m_pCodecContext->block_align = hints.blockalign;
+@@ -154,7 +156,6 @@ bool CDVDAudioCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+     return false;
+   }
+ 
+-  m_iSampleFormat = AV_SAMPLE_FMT_NONE;
+   m_matrixEncoding = AV_MATRIX_ENCODING_NONE;
+   m_hasDownmix = false;
+ 
+@@ -257,26 +258,61 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
+ {
+   frame.nb_frames = 0;
+ 
+-  uint8_t* data[16]{};
+-  int bytes = GetData(data);
+-  if (!bytes)
++  if (avcodec_receive_frame(m_pCodecContext, m_pFrame) != 0)
++    return;
++
++  for (int i = 0; i < m_pFrame->nb_side_data; i++)
+   {
++    AVFrameSideData* sd = m_pFrame->side_data[i];
++    if (sd->data)
++    {
++      if (sd->type == AV_FRAME_DATA_MATRIXENCODING)
++      {
++        m_matrixEncoding = *(enum AVMatrixEncoding*)sd->data;
++      }
++      else if (sd->type == AV_FRAME_DATA_DOWNMIX_INFO)
++      {
++        m_downmixInfo = *(AVDownmixInfo*)sd->data;
++        m_hasDownmix = true;
++      }
++    }
++  }
++
++  // Hades: what the frame itself says it has is what the engine gets, in a layout that Kodi knows
++  // (AudioFrameChannels.h)
++  CAudioFrameChannels::SOutput output;
++  if (!m_frameChannels.Convert(*m_pFrame, m_hint_layout, m_normalizeMix, output))
++  {
++    if (!m_frameRefusedSaid)
++      CLog::Log(LOGERROR,
++                "CDVDAudioCodecFFmpeg::GetData - a frame that cannot be read ({} channels, format "
++                "{}, {} samples) is left out",
++                m_pFrame->ch_layout.nb_channels, m_pFrame->format, m_pFrame->nb_samples);
++    m_frameRefusedSaid = true;
+     return;
+   }
++  m_frameRefusedSaid = false;
++  if (std::string said = m_frameChannels.Describe(); said != m_frameChannelsSaid)
++  {
++    m_frameChannelsSaid = std::move(said);
++    if (!m_frameChannelsSaid.empty())
++      CLog::Log(LOGINFO, "CDVDAudioCodecFFmpeg::GetData - {}", m_frameChannelsSaid);
++  }
++
++  m_format.m_dataFormat = output.dataFormat;
++  m_format.m_channelLayout = output.layout;
++  m_format.m_sampleRate =
++      m_pFrame->sample_rate > 0 ? m_pFrame->sample_rate : m_pCodecContext->sample_rate;
++  m_format.m_frameSize = output.layout.Count() * CAEUtil::DataFormatToBits(output.dataFormat) >> 3;
+ 
+   frame.passthrough = false;
+   frame.format.m_dataFormat = m_format.m_dataFormat;
+   frame.format.m_channelLayout = m_format.m_channelLayout;
+-  frame.framesize = (CAEUtil::DataFormatToBits(frame.format.m_dataFormat) >> 3) * frame.format.m_channelLayout.Count();
+-  if(frame.framesize == 0)
+-    return;
+-
+-  frame.nb_frames = bytes/frame.framesize;
++  frame.framesize = m_format.m_frameSize;
++  frame.nb_frames = output.samples;
+   frame.framesOut = 0;
+-  frame.planes = AE_IS_PLANAR(frame.format.m_dataFormat) ? frame.format.m_channelLayout.Count() : 1;
+-
+-  for (unsigned int i=0; i<frame.planes; i++)
+-    frame.data[i] = data[i];
++  frame.planes = output.planes;
++  std::ranges::copy(output.data, std::begin(frame.data));
+ 
+   frame.bits_per_sample = CAEUtil::DataFormatToBits(frame.format.m_dataFormat);
+   frame.format.m_sampleRate = m_format.m_sampleRate;
+@@ -302,88 +338,12 @@ void CDVDAudioCodecFFmpeg::GetData(DVDAudioFrame &frame)
+   }
+ }
+ 
+-int CDVDAudioCodecFFmpeg::GetData(uint8_t** dst)
+-{
+-  int ret = avcodec_receive_frame(m_pCodecContext, m_pFrame);
+-  if (!ret)
+-  {
+-    if (m_pFrame->nb_side_data)
+-    {
+-      for (int i = 0; i < m_pFrame->nb_side_data; i++)
+-      {
+-        AVFrameSideData *sd = m_pFrame->side_data[i];
+-        if (sd->data)
+-        {
+-          if (sd->type == AV_FRAME_DATA_MATRIXENCODING)
+-          {
+-            m_matrixEncoding = *(enum AVMatrixEncoding*)sd->data;
+-          }
+-          else if (sd->type == AV_FRAME_DATA_DOWNMIX_INFO)
+-          {
+-            m_downmixInfo = *(AVDownmixInfo*)sd->data;
+-            m_hasDownmix = true;
+-          }
+-        }
+-      }
+-    }
+-
+-    m_format.m_dataFormat = GetDataFormat();
+-    m_format.m_channelLayout = GetChannelMap();
+-    m_format.m_sampleRate = GetSampleRate();
+-    m_format.m_frameSize = m_format.m_channelLayout.Count() *
+-                           CAEUtil::DataFormatToBits(m_format.m_dataFormat) >> 3;
+-
+-    int channels = m_pFrame->ch_layout.nb_channels;
+-    int planes = av_sample_fmt_is_planar(m_pCodecContext->sample_fmt) ? channels : 1;
+-
+-    for (int i=0; i<planes; i++)
+-      dst[i] = m_pFrame->extended_data[i];
+-
+-    return m_pFrame->nb_samples * channels * av_get_bytes_per_sample(m_pCodecContext->sample_fmt);
+-  }
+-
+-  return 0;
+-}
+-
+ void CDVDAudioCodecFFmpeg::Reset()
+ {
+   if (m_pCodecContext) avcodec_flush_buffers(m_pCodecContext);
+   m_eof = false;
+ }
+ 
+-int CDVDAudioCodecFFmpeg::GetChannels()
+-{
+-  return m_pCodecContext->ch_layout.nb_channels;
+-}
+-
+-int CDVDAudioCodecFFmpeg::GetSampleRate()
+-{
+-  if (m_pCodecContext)
+-    return m_pCodecContext->sample_rate;
+-  return 0;
+-}
+-
+-enum AEDataFormat CDVDAudioCodecFFmpeg::GetDataFormat()
+-{
+-  switch(m_pCodecContext->sample_fmt)
+-  {
+-    case AV_SAMPLE_FMT_U8 : return AE_FMT_U8;
+-    case AV_SAMPLE_FMT_U8P : return AE_FMT_U8P;
+-    case AV_SAMPLE_FMT_S16: return AE_FMT_S16NE;
+-    case AV_SAMPLE_FMT_S16P: return AE_FMT_S16NEP;
+-    case AV_SAMPLE_FMT_S32: return AE_FMT_S32NE;
+-    case AV_SAMPLE_FMT_S32P: return AE_FMT_S32NEP;
+-    case AV_SAMPLE_FMT_FLT: return AE_FMT_FLOAT;
+-    case AV_SAMPLE_FMT_FLTP: return AE_FMT_FLOATP;
+-    case AV_SAMPLE_FMT_DBL: return AE_FMT_DOUBLE;
+-    case AV_SAMPLE_FMT_DBLP: return AE_FMT_DOUBLEP;
+-    case AV_SAMPLE_FMT_NONE:
+-    default:
+-      CLog::Log(LOGERROR, "CDVDAudioCodecFFmpeg::GetDataFormat - invalid data format");
+-      return AE_FMT_INVALID;
+-  }
+-}
+-
+ int CDVDAudioCodecFFmpeg::GetBitRate()
+ {
+   if (m_pCodecContext)
+@@ -409,57 +369,3 @@ int CDVDAudioCodecFFmpeg::GetProfile()
+     return m_pCodecContext->profile;
+   return 0;
+ }
+-
+-static unsigned count_bits(int64_t value)
+-{
+-  unsigned bits = 0;
+-  for(;value;++bits)
+-    value &= value - 1;
+-  return bits;
+-}
+-
+-void CDVDAudioCodecFFmpeg::BuildChannelMap()
+-{
+-  int codecChannels = m_pCodecContext->ch_layout.nb_channels;
+-  uint64_t codecChannelLayout = m_pCodecContext->ch_layout.u.mask;
+-  if (m_channels == codecChannels && m_layout == codecChannelLayout)
+-    return; //nothing to do here
+-
+-  m_channels = codecChannels;
+-  m_layout = codecChannelLayout;
+-
+-  int64_t layout;
+-
+-  int bits = count_bits(codecChannelLayout);
+-  if (bits == codecChannels)
+-    layout = codecChannelLayout;
+-  else
+-  {
+-    CLog::Log(LOGINFO,
+-              "CDVDAudioCodecFFmpeg::GetChannelMap - FFmpeg reported {} channels, but the layout "
+-              "contains {} - trying hints",
+-              codecChannels, bits);
+-    if (static_cast<int>(count_bits(m_hint_layout)) == codecChannels)
+-      layout = m_hint_layout;
+-    else
+-    {
+-      AVChannelLayout def_layout = {};
+-      av_channel_layout_default(&def_layout, codecChannels);
+-      layout = def_layout.u.mask;
+-      av_channel_layout_uninit(&def_layout);
+-      CLog::Log(LOGINFO, "Using default layout...");
+-    }
+-  }
+-
+-  // Hades: the one translation of an FFmpeg layout (CAEUtil::GetAEChannelLayout()), not a copy
+-  // of it that took the top-back channels for the back ones
+-  m_channelLayout = CAEUtil::GetAEChannelLayout(static_cast<uint64_t>(layout));
+-
+-  m_channels = codecChannels;
+-}
+-
+-CAEChannelInfo CDVDAudioCodecFFmpeg::GetChannelMap()
+-{
+-  BuildChannelMap();
+-  return m_channelLayout;
+-}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.h
+index eaff2f3..b4ed44d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "AudioFrameChannels.h"
+ #include "DVDAudioCodec.h"
+ 
+ extern "C" {
+@@ -40,26 +41,20 @@ public:
+   bool UpdateDecoderSettings() override;
+ 
+ protected:
+-  int GetData(uint8_t** dst);
+-  enum AEDataFormat GetDataFormat();
+-  int GetSampleRate();
+-  int GetChannels();
+-  CAEChannelInfo GetChannelMap();
+   int GetBitRate() override;
+-  void BuildChannelMap();
+ 
+   AEAudioFormat m_format;
+   AVCodecContext* m_pCodecContext;
+-  enum AVSampleFormat m_iSampleFormat = AV_SAMPLE_FMT_NONE;
+-  CAEChannelInfo m_channelLayout;
+   enum AVMatrixEncoding m_matrixEncoding = AV_MATRIX_ENCODING_NONE;
+   AVFrame* m_pFrame;
+   AVDownmixInfo m_downmixInfo;
+   bool m_hasDownmix = false;
+   bool m_eof;
+-  int m_channels;
+-  uint64_t m_layout;
+   std::string m_codecName;
+-  uint64_t m_hint_layout;
++  uint64_t m_hint_layout{0};
++  bool m_normalizeMix{true};
++  CAudioFrameChannels m_frameChannels; //!< Hades: the channels of each frame
++  std::string m_frameChannelsSaid;
++  bool m_frameRefusedSaid{false};
+ };
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index d19c18c..4199fb3 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -23,6 +23,7 @@
+ #include "URL.h"
+ #include "Util.h"
+ #include "commons/Exception.h"
++#include "cores/AudioEngine/Utils/AEUtil.h"
+ #include "cores/FFmpeg.h"
+ #include "cores/MenuType.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/MultiviewPacker.h"
+@@ -3775,7 +3776,9 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+         CDemuxStreamAudioFFmpeg* st = new CDemuxStreamAudioFFmpeg(pStream);
+         stream = st;
+         int codecparChannels = pStream->codecpar->ch_layout.nb_channels;
+-        int codecparChannelLayout = pStream->codecpar->ch_layout.u.mask;
++        // (Hades: not the mask of a layout that has none, nor only its first 32 bits)
++        const uint64_t codecparChannelLayout =
++            CAEUtil::GetAVLayoutMask(pStream->codecpar->ch_layout);
+         st->iChannels = codecparChannels;
+         st->iChannelLayout = codecparChannelLayout;
+         st->iSampleRate = pStream->codecpar->sample_rate;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 67b43a8..fc6043d 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -809,8 +809,10 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+     }
+ 
+     // demuxer reads metatags that influence channel layout
++    // (Hades: where it names as many as the frame has, see NameChannels())
+     if (m_streaminfo.codec == AV_CODEC_ID_FLAC && m_streaminfo.channellayout)
+-      audioframe.format.m_channelLayout = CAEUtil::GetAEChannelLayout(m_streaminfo.channellayout);
++      audioframe.format.m_channelLayout =
++          CAEUtil::NameChannels(audioframe.format.m_channelLayout, m_streaminfo.channellayout);
+ 
+     // we have successfully decoded an audio frame, setup renderer to match
+     if (!m_audioSink.IsValidFormat(audioframe))
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index d559b1b..1af149b 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ set(SOURCES TestActiveAreaZoom.cpp
++            TestAudioFrameChannels.cpp
+             TestDVDSubtitlesLibass.cpp
+             TestFilmMemory.cpp
+             TestOverlayRendererUtil.cpp
+diff --git a/xbmc/cores/VideoPlayer/test/TestAudioFrameChannels.cpp b/xbmc/cores/VideoPlayer/test/TestAudioFrameChannels.cpp
+new file mode 100644
+index 0000000..bbe41ba
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestAudioFrameChannels.cpp
+@@ -0,0 +1,492 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEUtil.h"
++#include "cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.h"
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++extern "C"
++{
++#include <libavutil/channel_layout.h>
++#include <libavutil/frame.h>
++#include <libavutil/samplefmt.h>
++}
++
++namespace
++{
++constexpr int SAMPLES = 37;
++
++struct FrameDeleter
++{
++  void operator()(AVFrame* frame) const { av_frame_free(&frame); }
++};
++using FramePtr = std::unique_ptr<AVFrame, FrameDeleter>;
++
++//! The value of a sample of a channel, different in each, within +/- 0.5
++double Value(int channel, int sample)
++{
++  return ((channel * 7 + sample * 13) % 64 - 32) / 64.0;
++}
++
++void Put(uint8_t* to, AVSampleFormat packed, double value)
++{
++  const auto put = [to](auto v) { std::memcpy(to, &v, sizeof(v)); };
++  switch (packed)
++  {
++    case AV_SAMPLE_FMT_U8:
++      return put(static_cast<uint8_t>(value * 128 + 128));
++    case AV_SAMPLE_FMT_S16:
++      return put(static_cast<int16_t>(value * 32768));
++    case AV_SAMPLE_FMT_S32:
++      return put(static_cast<int32_t>(value * 2147483648.0));
++    case AV_SAMPLE_FMT_S64:
++      return put(static_cast<int64_t>(value * 9223372036854775808.0));
++    case AV_SAMPLE_FMT_FLT:
++      return put(static_cast<float>(value));
++    default:
++      return put(value);
++  }
++}
++
++//! A frame whose planes are no larger than its samples
++FramePtr Frame(const AVChannelLayout& layout, AVSampleFormat format, int samples = SAMPLES)
++{
++  FramePtr frame(av_frame_alloc());
++  frame->format = format;
++  frame->nb_samples = samples;
++  frame->sample_rate = 48000;
++  EXPECT_EQ(0, av_channel_layout_copy(&frame->ch_layout, &layout));
++  EXPECT_EQ(0, av_frame_get_buffer(frame.get(), 1));
++
++  const AVSampleFormat packed = av_get_packed_sample_fmt(format);
++  const int bytes = av_get_bytes_per_sample(format);
++  const int channels = layout.nb_channels;
++  for (int channel = 0; channel < channels; ++channel)
++  {
++    for (int sample = 0; sample < samples; ++sample)
++    {
++      uint8_t* to = av_sample_fmt_is_planar(format)
++                        ? frame->extended_data[channel] + sample * bytes
++                        : frame->extended_data[0] + (sample * channels + channel) * bytes;
++      Put(to, packed, Value(channel, sample));
++    }
++  }
++  return frame;
++}
++
++AVChannelLayout Native(uint64_t mask)
++{
++  AVChannelLayout layout{};
++  EXPECT_EQ(0, av_channel_layout_from_mask(&layout, mask));
++  return layout;
++}
++
++AVChannelLayout Unspecified(int channels)
++{
++  AVChannelLayout layout{};
++  layout.order = AV_CHANNEL_ORDER_UNSPEC;
++  layout.nb_channels = channels;
++  return layout;
++}
++
++struct SLayout
++{
++  explicit SLayout(const std::vector<AVChannel>& channels)
++  {
++    EXPECT_EQ(0, av_channel_layout_custom_init(&layout, static_cast<int>(channels.size())));
++    for (size_t i = 0; i < channels.size(); ++i)
++      layout.u.map[i].id = channels[i];
++  }
++  ~SLayout() { av_channel_layout_uninit(&layout); }
++  SLayout(const SLayout&) = delete;
++  SLayout& operator=(const SLayout&) = delete;
++
++  AVChannelLayout layout{};
++};
++
++//! Reads all that a frame of the player says it has, as the audio engine does
++std::vector<uint8_t> ReadAll(const CAudioFrameChannels::SOutput& out)
++{
++  std::vector<uint8_t> all;
++  const size_t frameSize = out.layout.Count() * (CAEUtil::DataFormatToBits(out.dataFormat) >> 3);
++  EXPECT_LE(out.planes, DVD_AUDIO_MAX_PLANES);
++  EXPECT_EQ(AE_IS_PLANAR(out.dataFormat) ? out.layout.Count() : 1u, out.planes);
++  for (unsigned int plane = 0; plane < out.planes; ++plane)
++  {
++    const size_t size = out.samples * frameSize / out.planes;
++    EXPECT_NE(nullptr, out.data[plane]);
++    all.insert(all.end(), out.data[plane], out.data[plane] + size);
++  }
++  return all;
++}
++
++float Mixed(const CAudioFrameChannels::SOutput& out, AEChannel channel, int sample)
++{
++  EXPECT_EQ(AE_FMT_FLOATP, out.dataFormat);
++  for (unsigned int i = 0; i < out.layout.Count(); ++i)
++  {
++    if (out.layout[i] == channel)
++      return reinterpret_cast<const float*>(out.data[i])[sample];
++  }
++  ADD_FAILURE() << "no such channel in " << static_cast<std::string>(out.layout);
++  return 0.0f;
++}
++
++const std::vector<AVSampleFormat> FORMATS{
++    AV_SAMPLE_FMT_U8,  AV_SAMPLE_FMT_U8P,  AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P,
++    AV_SAMPLE_FMT_S32, AV_SAMPLE_FMT_S32P, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP,
++    AV_SAMPLE_FMT_DBL, AV_SAMPLE_FMT_DBLP};
++} // unnamed namespace
++
++//! What Kodi played before is not touched: the samples of the frame, where they are
++TEST(TestAudioFrameChannels, KnownLayoutsAreTheSamplesOfTheFrame)
++{
++  for (const uint64_t mask : {AV_CH_LAYOUT_MONO,
++                              AV_CH_LAYOUT_STEREO,
++                              AV_CH_LAYOUT_2POINT1,
++                              AV_CH_LAYOUT_2_1,
++                              AV_CH_LAYOUT_SURROUND,
++                              AV_CH_LAYOUT_QUAD,
++                              AV_CH_LAYOUT_2_2,
++                              AV_CH_LAYOUT_4POINT0,
++                              AV_CH_LAYOUT_5POINT0,
++                              AV_CH_LAYOUT_5POINT1,
++                              AV_CH_LAYOUT_5POINT1_BACK,
++                              AV_CH_LAYOUT_6POINT1,
++                              AV_CH_LAYOUT_7POINT0,
++                              AV_CH_LAYOUT_7POINT1,
++                              AV_CH_LAYOUT_7POINT1_WIDE,
++                              AV_CH_LAYOUT_5POINT1POINT2,
++                              AV_CH_LAYOUT_5POINT1POINT4_BACK,
++                              AV_CH_LAYOUT_7POINT1POINT2,
++                              AV_CH_LAYOUT_7POINT1POINT4_BACK,
++                              AV_CH_LAYOUT_9POINT1POINT4_BACK})
++  {
++    for (const AVSampleFormat format : FORMATS)
++    {
++      const FramePtr frame = Frame(Native(mask), format);
++      CAudioFrameChannels channels;
++      CAudioFrameChannels::SOutput out;
++      ASSERT_TRUE(channels.Convert(*frame, 0, true, out)) << mask << " " << format;
++      EXPECT_EQ(CAEUtil::GetAEChannelLayout(mask), out.layout);
++      EXPECT_EQ(format, CAEUtil::GetAVSampleFormat(out.dataFormat));
++      EXPECT_EQ(static_cast<unsigned int>(SAMPLES), out.samples);
++      for (unsigned int plane = 0; plane < out.planes; ++plane)
++        EXPECT_EQ(frame->extended_data[plane], out.data[plane]);
++      EXPECT_TRUE(channels.Describe().empty());
++      ReadAll(out);
++    }
++  }
++}
++
++//! Channels that say nothing of their place are what Kodi took them for
++TEST(TestAudioFrameChannels, UnspecifiedChannels)
++{
++  for (int count = 1; count <= 8; ++count)
++  {
++    AVChannelLayout byDefault{};
++    av_channel_layout_default(&byDefault, count);
++    const FramePtr frame = Frame(Unspecified(count), AV_SAMPLE_FMT_S16P);
++    CAudioFrameChannels channels;
++    CAudioFrameChannels::SOutput out;
++    ASSERT_TRUE(channels.Convert(*frame, 0, true, out));
++    EXPECT_EQ(CAEUtil::GetAEChannelLayout(byDefault.u.mask), out.layout);
++    EXPECT_EQ(frame->extended_data[0], out.data[0]);
++  }
++
++  // as the container says, if it says as many, and not otherwise
++  const FramePtr frame = Frame(Unspecified(6), AV_SAMPLE_FMT_S16);
++  CAudioFrameChannels channels;
++  CAudioFrameChannels::SOutput out;
++  ASSERT_TRUE(channels.Convert(*frame, AV_CH_LAYOUT_5POINT1, true, out));
++  EXPECT_EQ(CAEUtil::GetAEChannelLayout(AV_CH_LAYOUT_5POINT1), out.layout);
++  ASSERT_TRUE(channels.Convert(*frame, AV_CH_LAYOUT_7POINT1, true, out));
++  EXPECT_EQ(CAEUtil::GetAEChannelLayout(AV_CH_LAYOUT_5POINT1_BACK), out.layout);
++}
++
++//! Every number of channels, however it is stored, gives samples that can be read whole
++TEST(TestAudioFrameChannels, AnyNumberOfChannelsIsHeard)
++{
++  for (int count = 1; count <= 300; count = count < 70 ? count + 1 : count + 37)
++  {
++    for (const AVSampleFormat format :
++         {AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P, AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_S64P})
++    {
++      const FramePtr frame = Frame(Unspecified(count), format);
++      CAudioFrameChannels channels;
++      CAudioFrameChannels::SOutput out;
++      ASSERT_TRUE(channels.Convert(*frame, 0, true, out)) << count;
++      const std::vector<uint8_t> all = ReadAll(out);
++      EXPECT_TRUE(std::ranges::any_of(all, [](uint8_t byte) { return byte != 0; })) << count;
++    }
++  }
++}
++
++TEST(TestAudioFrameChannels, NineChannelsWithoutPlacesAreTheFirstEight)
++{
++  for (const AVSampleFormat format : {AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P})
++  {
++    const FramePtr frame = Frame(Unspecified(9), format);
++    CAudioFrameChannels channels;
++    CAudioFrameChannels::SOutput out;
++    ASSERT_TRUE(channels.Convert(*frame, 0, true, out));
++    EXPECT_EQ(CAEUtil::GetAEChannelLayout(AV_CH_LAYOUT_7POINT1), out.layout);
++    EXPECT_EQ(AE_FMT_S16NEP, out.dataFormat);
++    for (int channel = 0; channel < 8; ++channel)
++    {
++      for (int sample = 0; sample < SAMPLES; ++sample)
++        EXPECT_EQ(static_cast<int16_t>(Value(channel, sample) * 32768),
++                  reinterpret_cast<const int16_t*>(out.data[channel])[sample]);
++    }
++    EXPECT_FALSE(channels.Describe().empty());
++  }
++}
++
++//! The channels that Kodi does not know are heard in the place that is nearest
++TEST(TestAudioFrameChannels, ChannelsThatKodiDoesNotKnowAreMixed)
++{
++  struct STest
++  {
++    uint64_t mask;
++    uint64_t output;
++  };
++  for (const auto& [mask, output] : std::vector<STest>{
++           {AV_CH_LAYOUT_9POINT1POINT6, AV_CH_LAYOUT_7POINT1},
++           {AV_CH_LAYOUT_7POINT2POINT3, AV_CH_LAYOUT_7POINT1},
++           {AV_CH_LAYOUT_22POINT2, AV_CH_LAYOUT_7POINT1},
++           {AV_CH_LAYOUT_HEXADECAGONAL, AV_CH_LAYOUT_7POINT0},
++           {AV_CH_LAYOUT_STEREO_DOWNMIX, AV_CH_LAYOUT_STEREO},
++           {AV_CH_LAYOUT_BINAURAL, AV_CH_LAYOUT_STEREO},
++           {AV_CH_LAYOUT_STEREO | AV_CH_LAYOUT_BINAURAL, AV_CH_LAYOUT_STEREO},
++           {AV_CH_LAYOUT_5POINT1 | AV_CH_LAYOUT_STEREO_DOWNMIX, AV_CH_LAYOUT_5POINT1},
++           {AV_CH_LAYOUT_STEREO | AV_CH_WIDE_LEFT | AV_CH_WIDE_RIGHT, AV_CH_LAYOUT_STEREO},
++           {AV_CH_FRONT_LEFT, AV_CH_LAYOUT_STEREO},
++           {AV_CH_LOW_FREQUENCY, AV_CH_LAYOUT_STEREO | AV_CH_LOW_FREQUENCY}})
++  {
++    for (const AVSampleFormat format : {AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P, AV_SAMPLE_FMT_FLTP})
++    {
++      const FramePtr frame = Frame(Native(mask), format);
++      CAudioFrameChannels channels;
++      CAudioFrameChannels::SOutput out;
++      ASSERT_TRUE(channels.Convert(*frame, 0, true, out)) << mask;
++      EXPECT_EQ(CAEUtil::GetAEChannelLayout(output), out.layout) << mask;
++      ReadAll(out);
++      // (two channels for headphones are the samples of the frame, with another name)
++      EXPECT_EQ(std::popcount(mask) == 2, channels.Describe().empty()) << mask;
++    }
++  }
++}
++
++//! Each channel of 22.2 alone, at full scale, is heard, and all of them together stay within it
++TEST(TestAudioFrameChannels, MixHasEveryChannelWithinFullScale)
++{
++  const AVChannelLayout layout = Native(AV_CH_LAYOUT_22POINT2);
++  for (int alone = -1; alone < layout.nb_channels; ++alone)
++  {
++    const FramePtr frame = Frame(layout, AV_SAMPLE_FMT_FLTP, 1);
++    for (int channel = 0; channel < layout.nb_channels; ++channel)
++      *reinterpret_cast<float*>(frame->extended_data[channel]) =
++          alone == -1 || alone == channel ? 1.0f : 0.0f;
++
++    CAudioFrameChannels channels;
++    CAudioFrameChannels::SOutput out;
++    ASSERT_TRUE(channels.Convert(*frame, 0, true, out));
++    float highest = 0.0f;
++    for (unsigned int plane = 0; plane < out.planes; ++plane)
++      highest = std::max(highest, std::abs(*reinterpret_cast<const float*>(out.data[plane])));
++    if (alone == -1)
++      EXPECT_NEAR(1.0f, highest, 1e-5f);
++    else
++      EXPECT_GT(highest, 0.05f) << alone;
++
++    // without that limit, the channels that Kodi knows keep their level
++    ASSERT_TRUE(channels.Convert(*frame, 0, false, out));
++    if (alone == 0)
++      EXPECT_EQ(1.0f, Mixed(out, AE_CH_FL, 0));
++  }
++}
++
++//! The same channels in another order keep their samples, in Kodi's order
++TEST(TestAudioFrameChannels, AnotherOrderIsPutInOrder)
++{
++  const SLayout custom({AV_CHAN_FRONT_CENTER, AV_CHAN_FRONT_LEFT, AV_CHAN_UNUSED,
++                        AV_CHAN_FRONT_RIGHT, AV_CHAN_LOW_FREQUENCY, AV_CHAN_SIDE_LEFT,
++                        AV_CHAN_SIDE_RIGHT});
++  const std::vector<int> order{1, 3, 0, 4, 5, 6};
++  for (const AVSampleFormat format : FORMATS)
++  {
++    const FramePtr frame = Frame(custom.layout, format);
++    CAudioFrameChannels channels;
++    CAudioFrameChannels::SOutput out;
++    ASSERT_TRUE(channels.Convert(*frame, 0, true, out)) << format;
++    EXPECT_EQ(CAEUtil::GetAEChannelLayout(AV_CH_LAYOUT_5POINT1), out.layout);
++    EXPECT_EQ(av_get_planar_sample_fmt(format), CAEUtil::GetAVSampleFormat(out.dataFormat));
++
++    const size_t bytes = av_get_bytes_per_sample(format);
++    ASSERT_EQ(order.size(), out.planes);
++    for (size_t plane = 0; plane < order.size(); ++plane)
++    {
++      for (int sample = 0; sample < SAMPLES; ++sample)
++      {
++        uint8_t expected[8]{};
++        Put(expected, av_get_packed_sample_fmt(format), Value(order[plane], sample));
++        EXPECT_EQ(0, std::memcmp(expected, out.data[plane] + sample * bytes, bytes));
++      }
++    }
++  }
++}
++
++TEST(TestAudioFrameChannels, CustomLayoutsOfAnyKindAreHeard)
++{
++  for (const std::vector<AVChannel>& custom : std::vector<std::vector<AVChannel>>{
++           {AV_CHAN_UNKNOWN, AV_CHAN_UNKNOWN},
++           {AV_CHAN_UNUSED},
++           {AV_CHAN_FRONT_LEFT, AV_CHAN_FRONT_LEFT},
++           {AV_CHAN_FRONT_LEFT, AV_CHAN_FRONT_RIGHT, AV_CHAN_UNKNOWN},
++           {AV_CHAN_SIDE_LEFT, AV_CHAN_BACK_RIGHT},
++           std::vector<AVChannel>(40, AV_CHAN_TOP_CENTER),
++           std::vector<AVChannel>(100, AV_CHAN_UNKNOWN)})
++  {
++    const SLayout layout(custom);
++    for (const AVSampleFormat format : {AV_SAMPLE_FMT_S32, AV_SAMPLE_FMT_FLTP})
++    {
++      const FramePtr frame = Frame(layout.layout, format);
++      CAudioFrameChannels channels;
++      CAudioFrameChannels::SOutput out;
++      ASSERT_TRUE(channels.Convert(*frame, 0, true, out)) << custom.size();
++      const std::vector<uint8_t> all = ReadAll(out);
++      EXPECT_TRUE(std::ranges::any_of(all, [](uint8_t byte) { return byte != 0; }));
++      EXPECT_TRUE(out.layout.HasChannel(AE_CH_FL) || out.layout.HasChannel(AE_CH_FC));
++    }
++  }
++}
++
++//! Ambisonics: a source in each direction is loudest in the loudspeakers of that direction
++TEST(TestAudioFrameChannels, AmbisonicsAreDecoded)
++{
++  struct STest
++  {
++    float azimuth; // (degrees to the left)
++    AEChannel loud;
++    AEChannel quiet;
++  };
++  for (const char* name : {"ambisonic 1", "ambisonic 2", "ambisonic 3"})
++  {
++    AVChannelLayout layout{};
++    ASSERT_EQ(0, av_channel_layout_from_string(&layout, name));
++    for (const auto& [azimuth, loud, quiet] : std::vector<STest>{{45.0f, AE_CH_FL, AE_CH_BR},
++                                                                 {-45.0f, AE_CH_FR, AE_CH_BL},
++                                                                 {135.0f, AE_CH_BL, AE_CH_FR},
++                                                                 {-135.0f, AE_CH_BR, AE_CH_FL}})
++    {
++      const FramePtr frame = Frame(layout, AV_SAMPLE_FMT_FLTP, 1);
++      const float angle = azimuth * 3.14159265f / 180.0f;
++      for (int channel = 0; channel < layout.nb_channels; ++channel)
++        *reinterpret_cast<float*>(frame->extended_data[channel]) = channel == 0   ? 1.0f
++                                                                   : channel == 1 ? std::sin(angle)
++                                                                   : channel == 3 ? std::cos(angle)
++                                                                                  : 0.0f;
++      CAudioFrameChannels channels;
++      CAudioFrameChannels::SOutput out;
++      ASSERT_TRUE(channels.Convert(*frame, 0, false, out));
++      EXPECT_EQ(CAEUtil::GetAEChannelLayout(AV_CH_LAYOUT_QUAD), out.layout);
++      EXPECT_NEAR(1.0f, Mixed(out, loud, 0), 1e-4f);
++      EXPECT_NEAR(0.0f, Mixed(out, quiet, 0), 1e-4f);
++    }
++    av_channel_layout_uninit(&layout);
++  }
++
++  // with a stereo pair of its own, and with only the first component
++  for (const char* name : {"ambisonic 1+stereo", "ambisonic 0"})
++  {
++    AVChannelLayout layout{};
++    ASSERT_EQ(0, av_channel_layout_from_string(&layout, name));
++    const FramePtr frame = Frame(layout, AV_SAMPLE_FMT_S16P);
++    CAudioFrameChannels channels;
++    CAudioFrameChannels::SOutput out;
++    ASSERT_TRUE(channels.Convert(*frame, 0, true, out)) << name;
++    ReadAll(out);
++    av_channel_layout_uninit(&layout);
++  }
++}
++
++//! Each frame is taken by itself: what the one before was does not count
++TEST(TestAudioFrameChannels, EveryFrameByItself)
++{
++  std::vector<FramePtr> frames;
++  frames.emplace_back(Frame(Native(AV_CH_LAYOUT_STEREO), AV_SAMPLE_FMT_FLTP));
++  frames.emplace_back(Frame(Native(AV_CH_LAYOUT_MONO), AV_SAMPLE_FMT_FLTP));
++  frames.emplace_back(Frame(Native(AV_CH_LAYOUT_22POINT2), AV_SAMPLE_FMT_FLTP));
++  frames.emplace_back(Frame(Native(AV_CH_LAYOUT_9POINT1POINT6), AV_SAMPLE_FMT_S16, 4096));
++  frames.emplace_back(Frame(Native(AV_CH_LAYOUT_MONO), AV_SAMPLE_FMT_S16, 1));
++  frames.emplace_back(Frame(Unspecified(17), AV_SAMPLE_FMT_S32P));
++  frames.emplace_back(Frame(Unspecified(17), AV_SAMPLE_FMT_S32, 2000));
++  frames.emplace_back(Frame(Unspecified(2), AV_SAMPLE_FMT_U8));
++  frames.emplace_back(Frame(Native(AV_CH_LAYOUT_STEREO), AV_SAMPLE_FMT_U8));
++
++  CAudioFrameChannels one;
++  for (size_t first = 0; first < frames.size(); ++first)
++  {
++    for (size_t second = 0; second < frames.size(); ++second)
++    {
++      CAudioFrameChannels::SOutput out;
++      ASSERT_TRUE(one.Convert(*frames[first], 0, true, out));
++      ReadAll(out);
++      ASSERT_TRUE(one.Convert(*frames[second], 0, true, out));
++
++      CAudioFrameChannels another;
++      CAudioFrameChannels::SOutput expected;
++      ASSERT_TRUE(another.Convert(*frames[second], 0, true, expected));
++      EXPECT_EQ(expected.layout, out.layout);
++      EXPECT_EQ(expected.dataFormat, out.dataFormat);
++      EXPECT_EQ(ReadAll(expected), ReadAll(out));
++    }
++  }
++}
++
++TEST(TestAudioFrameChannels, FramesThatCannotBeReadAreRefused)
++{
++  CAudioFrameChannels channels;
++  CAudioFrameChannels::SOutput out;
++
++  FramePtr frame(av_frame_alloc());
++  EXPECT_FALSE(channels.Convert(*frame, 0, true, out));
++
++  frame = Frame(Native(AV_CH_LAYOUT_STEREO), AV_SAMPLE_FMT_FLTP);
++  frame->nb_samples = 0;
++  EXPECT_FALSE(channels.Convert(*frame, 0, true, out));
++
++  frame = Frame(Native(AV_CH_LAYOUT_STEREO), AV_SAMPLE_FMT_FLTP);
++  frame->linesize[0] = SAMPLES * 4 - 1;
++  EXPECT_FALSE(channels.Convert(*frame, 0, true, out));
++
++  frame = Frame(Native(AV_CH_LAYOUT_STEREO), AV_SAMPLE_FMT_FLTP);
++  frame->extended_data[1] = nullptr;
++  EXPECT_FALSE(channels.Convert(*frame, 0, true, out));
++
++  frame = Frame(Native(AV_CH_LAYOUT_STEREO), AV_SAMPLE_FMT_FLTP);
++  frame->format = AV_SAMPLE_FMT_NONE;
++  EXPECT_FALSE(channels.Convert(*frame, 0, true, out));
++
++  // a layout that contradicts its number of channels is not one
++  frame = Frame(Native(AV_CH_LAYOUT_5POINT1), AV_SAMPLE_FMT_FLTP);
++  frame->ch_layout.u.mask = AV_CH_LAYOUT_STEREO;
++  ASSERT_TRUE(channels.Convert(*frame, AV_CH_LAYOUT_5POINT1, true, out));
++  EXPECT_EQ(CAEUtil::GetAEChannelLayout(AV_CH_LAYOUT_5POINT1), out.layout);
++  ReadAll(out);
++}
+-- 
+2.53.0
+

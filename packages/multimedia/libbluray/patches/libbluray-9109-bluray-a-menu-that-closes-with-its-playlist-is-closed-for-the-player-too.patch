@@ -1,0 +1,80 @@
+From e0fe77322fbdd753587973c062c81abc4d92e974 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:05:41 +0000
+Subject: [PATCH 1/3] bluray: a menu that went with its playlist is closed for
+ the player too
+
+_close_playlist() resets the graphics controller directly, so the menu
+status that _run_gc() last reported (bd->gc_status) outlived the menu.
+The status is re-read only when the controller runs again: right away
+when the HDMV VM starts another playlist (its GC_CTRL_INIT_MENU), but if
+that playlist brings a menu that is drawn at once - a preloaded IG
+sub-path - the new status equals the stale one and BD_EVENT_MENU is not
+queued. A player that forgot the menu at the title change in between
+never hears of the new one. Into a BD-J title the stale status stays
+until an HDMV title runs the controller again.
+
+The status of a controller that loses its composition is now closed
+where it is lost, as _run_gc() already does when there is no controller
+to run: BD_EVENT_MENU 0 (and BD_EVENT_POPUP 0) are queued and the status
+is cleared.
+
+Found by matthane (CoreELEC Canary, 4dc9aa0524b1).
+---
+ src/libbluray/bluray.c | 26 +++++++++++++++++++-------
+ 1 file changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 587c950..18ddba9 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -1288,6 +1288,20 @@ done:
+  * Graphics controller interface
+  */
+ 
++/* The menu the graphics controller reported (bd->gc_status) is no more: the player
++ * hears that it closed. Wherever the controller loses its composition outside
++ * _run_gc() (a playlist closed), or there is none to run. */
++static void _gc_status_closed(BLURAY *bd)
++{
++    if (bd->gc_status & GC_STATUS_MENU_OPEN) {
++        _queue_event(bd, BD_EVENT_MENU, 0);
++    }
++    if (bd->gc_status & GC_STATUS_POPUP) {
++        _queue_event(bd, BD_EVENT_POPUP, 0);
++    }
++    bd->gc_status = GC_STATUS_NONE;
++}
++
+ static int _run_gc(BLURAY *bd, gc_ctrl_e msg, uint32_t param)
+ {
+     int result = -1;
+@@ -1325,13 +1339,7 @@ static int _run_gc(BLURAY *bd, gc_ctrl_e msg, uint32_t param)
+         _update_uo_mask(bd);
+ 
+     } else {
+-        if (bd->gc_status & GC_STATUS_MENU_OPEN) {
+-            _queue_event(bd, BD_EVENT_MENU, 0);
+-        }
+-        if (bd->gc_status & GC_STATUS_POPUP) {
+-            _queue_event(bd, BD_EVENT_POPUP, 0);
+-        }
+-        bd->gc_status = GC_STATUS_NONE;
++        _gc_status_closed(bd);
+     }
+ 
+     return result;
+@@ -3192,6 +3200,10 @@ static void _close_playlist(BLURAY *bd)
+     if (bd->graphics_controller) {
+         gc_run(bd->graphics_controller, GC_CTRL_RESET, 0, NULL);
+     }
++    /* the reset dropped the menu of this playlist: what was reported of it goes too, or a
++     * menu that the next composition opens at once (a preloaded one) looks unchanged and
++     * is never told (the player forgot the menu at a title change) */
++    _gc_status_closed(bd);
+ 
+     /* stopping playback in middle of playlist ? */
+     if (bd->title && bd->st0.clip) {
+-- 
+2.53.0
+

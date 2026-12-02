@@ -1,0 +1,46 @@
+From 609972d4ccab4f2c9a80b70135139c2edc357a91 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Kacper=20Michaj=C5=82ow?= <kasper93@gmail.com>
+Date: Sat, 17 Oct 2026 01:37:53 +0200
+Subject: [PATCH] avformat/hls: keep subtitle playlists on the shared timeline
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The cue times of a subtitle playlist are on the MPEG-TS timeline, and
+the first cue of a segment says nothing about where the segment starts,
+so use an offset of 0 instead of deriving one from the first cue, which
+made a seek skip the cues within that offset.
+
+Signed-off-by: Kacper Michajłow <kasper93@gmail.com>
+(cherry picked from commit 609972d4ccab4f2c9a80b70135139c2edc357a91)
+---
+ libavformat/hls.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index d5395513cdb4..637f03e1cba4 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -3125,7 +3125,11 @@ retry:
+                     fill_timing_for_id3_timestamped_stream(pls);
+                 }
+ 
+-                if (pls->pkt->dts != AV_NOPTS_VALUE &&
++                if (pls->is_subtitle) {
++                    /* the cues are on the shared timeline */
++                    if (pls->ts_offset == AV_NOPTS_VALUE)
++                        pls->ts_offset = 0;
++                } else if (pls->pkt->dts != AV_NOPTS_VALUE &&
+                     (pls->ts_offset == AV_NOPTS_VALUE ||
+                      (!c->first_timestamp_locked &&
+                       c->first_timestamp_pls == pls &&
+@@ -3154,7 +3158,8 @@ retry:
+                         if (delta > 0 && delta <= pls->target_duration) {
+                             c->first_timestamp = ts;
+                             for (int k = 0; k < c->n_playlists; k++)
+-                                if (c->playlists[k]->ts_offset != AV_NOPTS_VALUE)
++                                if (c->playlists[k]->ts_offset != AV_NOPTS_VALUE &&
++                                    !c->playlists[k]->is_subtitle)
+                                     c->playlists[k]->ts_offset = av_sat_add64(c->playlists[k]->ts_offset, delta);
+                             adjusted = 1;
+                         }

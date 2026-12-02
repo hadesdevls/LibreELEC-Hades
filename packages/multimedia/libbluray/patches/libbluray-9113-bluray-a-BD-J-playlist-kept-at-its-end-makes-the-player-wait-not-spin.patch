@@ -1,0 +1,49 @@
+From 2196b4e9004a022879503dcab80d7f8c491c98ee Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:17:23 +0000
+Subject: [PATCH] bluray: a BD-J playlist kept at its end makes the player
+ wait, not spin
+
+A BD-J application may keep its playlist after the reading reached the
+end (an end card, a menu over the last picture, "insert the next disc").
+Every bd_read_ext() then queued another BD_EVENT_END_OF_TITLE and
+returned at once with nothing read, so a player that waits only on
+BD_EVENT_IDLE (as it does when a BD-J title plays no playlist) read in a
+loop for as long as the application stayed there.
+
+Once the end was told (BD_EVENT_END_OF_TITLE, and the application got
+BDJ_EVENT_END_OF_PLAYLIST), a read of a BD-J title whose playlist is at
+its end returns BD_EVENT_IDLE, as with no playlist. A seek, or a new
+playlist, reads again. HDMV titles are unchanged: their movie object
+goes on at the end of a playlist.
+
+Reported by pannal (pannal/CoreELEC#122, N2, where the player stopped
+such a title after 5 s instead).
+---
+ src/libbluray/bluray.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 7afaad3..fe8ee19 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -4810,6 +4810,16 @@ static int _read_ext(BLURAY *bd, unsigned char *buf, int len, BD_EVENT *event)
+             _queue_event(bd, BD_EVENT_IDLE, 1);
+             return 0;
+         }
++
++        if (!bd->st0.clip && (bd->end_of_playlist & 2)) {
++            /* the playlist was read to its end, which was told (BD_EVENT_END_OF_TITLE, and
++             * BDJ_EVENT_END_OF_PLAYLIST to the application), and the application keeps it (an
++             * end card, a menu over the last picture): there is nothing to read until it plays
++             * or seeks. The player waits, as when no playlist plays, instead of getting an
++             * END_OF_TITLE at once for every read */
++            _queue_event(bd, BD_EVENT_IDLE, 0);
++            return 0;
++        }
+     }
+ 
+     /* with the event queue, a change of clip is told before the bytes of the new clip */
+-- 
+2.53.0
+

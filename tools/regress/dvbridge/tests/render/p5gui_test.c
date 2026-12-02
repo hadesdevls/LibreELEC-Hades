@@ -44,6 +44,9 @@
 #undef AV_PIX_FMT_VAAPI
 
 #include "pack_sources.h"
+#if __has_include("dvbridge_guimask.h")
+#include "dvbridge_guimask.h"
+#endif
 
 // the GUI cache, where the bridge has it
 __attribute__((weak)) void dvbridge_render_use_gui_cache(struct dvbridge_renderer* renderer, bool use);
@@ -684,6 +687,10 @@ static double g_pts; // microseconds, a frame period apart, as Kodi passes them
 static char g_dumpPicture[1024]; // where the picture drawn over (RGBA32F) of the next frame is written, if set
 static int g_how;                // how a frame is drawn: 0 as Kodi draws it; 1, 2, 3: see GuiFrame()
 static float* g_picture;         // where the picture drawn over is read into, if set (SimplifyPart())
+// (CoverPart(): the geometry of the frames, if set, else the whole raster; where the level 5 offsets sent are read
+// into, if set)
+static const struct dvbridge_geometry* g_geometry;
+static unsigned* g_sentL5;
 
 // a frame with GUI elements as Kodi draws it; part: the render with the picture, the composite, the packing (ms)
 static int GuiFrame(struct gl* g, const struct picture* p, GLuint gui, int w, int h, int cover, uint8_t* bytes,
@@ -693,7 +700,7 @@ static int GuiFrame(struct gl* g, const struct picture* p, GLuint gui, int w, in
   if (!Import(g, p, &b, &e))
     return 0;
   g_pts += 41708.0;
-  const struct dvbridge_geometry full = {W, H, 0, 0, W, H};
+  const struct dvbridge_geometry full = g_geometry ? *g_geometry : (struct dvbridge_geometry){W, H, 0, 0, W, H};
   static GLuint fbOf, fb;
   // (g_how 1: what is drawn over is not known, the whole picture is made, as before the tiles)
   if (dvbridge_render_set_drawn_key)
@@ -762,11 +769,179 @@ static int GuiFrame(struct gl* g, const struct picture* p, GLuint gui, int w, in
   part[2] = (Now() - t0) * 1000.0;
   if (ok && bytes)
     ok = ReadInto(g->fbo, bytes);
+  if (ok && g_sentL5)
+    ok = dvbridge_sent_blocks(dvbridge_render_candidate(g->renderer), NULL, 0, g_sentL5) >= 0;
   ok = ok && dvbridge_render_commit(g->renderer);
   dvbridge_gl_frame_release(&e);
   dvbridge_gl_frame_release(&b);
   return ok;
 }
+
+#if defined(DVBRIDGE_COVER_BOX) && defined(DVBRIDGE_GUIMASK_H)
+// (issue #40) a GUI composited as Kodi composites it over a scope picture (bars of 276 rows at the top and the bottom),
+// as a frame presented a frame ahead sees it: the box of what it draws from the tile mask of its texture
+// (dvbridge_guimask_raster_box()), against what the composite drew in the raster (the picture read back) and the edges
+// measured on it (DVBRIDGE_COVER_MEASURE): which row of the raster each row of the mask is. Then the level 5 block that
+// the frames packed with that box (DVBRIDGE_COVER_BOX) send, against that of the frames measured; with nothing drawn,
+// against a frame with nothing drawn over it; and supposed over the whole raster, against every edge with bars
+// (DVBRIDGE_COVER_BARS). (The picture is made whole in every frame, g_how 1, so that what the composite drew is what
+// differs from the frame with nothing drawn; the metadata are compared by the blocks sent, as the metadata id of
+// each frame counts the changes before it.)
+static void CoverPart(struct gl* g, const struct picture* p)
+{
+  static const struct dvbridge_geometry scope = {W, H, 0, 276, W, 1608, {0, 276, W, 1884}};
+  static const unsigned margins[4] = {0, 0, 276, 276};
+  static const struct
+  {
+    double r[2][4]; // up to two rectangles of the GUI, as fractions of its width and height from its top left
+    int rects;
+    uint8_t alpha;
+    unsigned want; // the edges taken out
+    const char* what;
+  } cases[] = {
+      {{{0}}, 0, 0, 0, "nothing drawn"},
+      {{{0.25, 800 / 1080.0, 0.75, 860 / 1080.0}}, 1, 255, 0, "a subtitle inside the picture"},
+      {{{0.25, 902 / 1080.0, 0.75, 912 / 1080.0}}, 1, 255, 0, "a subtitle 60 rows of the raster above the bottom bar"},
+      {{{0.25, 980 / 1080.0, 0.75, 1040 / 1080.0}}, 1, 255, 8, "a subtitle in the bottom bar"},
+      {{{0.7, 0.02, 0.95, 0.1}}, 1, 255, 4, "a notice over the top bar"},
+      {{{0.6, 0.2, 0.95, 0.3}}, 1, 200, 0, "a notice inside the picture, translucent"},
+      {{{0, 0, 1, 0.08}, {0, 0.9, 1, 1}}, 2, 255, 12, "an OSD, a bar at the top and one at the bottom"},
+      {{{0, 0, 1, 1}}, 1, 128, 12, "a dimmed screen"},
+  };
+  static const int sizes[2][2] = {{1920, 1080}, {3840, 2160}};
+  struct dvbridge_guimask* mask = dvbridge_guimask_create();
+  Check(mask != NULL, "cover: the tile mask of a GUI texture can be made");
+  uint8_t* rgba = malloc((size_t)W * H * 4);
+  uint8_t* tiles = malloc(DVBRIDGE_GUIMASK_TILES_MAX);
+  float* nothing = malloc((size_t)W * H * 16);
+  float* drawn = malloc((size_t)W * H * 16);
+  if (!mask || !rgba || !tiles || !nothing || !drawn)
+  {
+    Check(0, "cover: memory");
+    return;
+  }
+  g_geometry = &scope;
+  unsigned sent[4];
+  g_sentL5 = sent;
+  const int how = g_how;
+  g_how = 1;
+  memset(rgba, 0, (size_t)W * H * 4);
+  for (int si = 0; si < 2; ++si)
+  {
+    const int w = sizes[si][0], h = sizes[si][1];
+    memset(rgba, 0, (size_t)w * h * 4);
+    const GLuint empty = GuiTexture(w, h, rgba);
+    for (unsigned ci = 0; ci < sizeof(cases) / sizeof(*cases); ++ci)
+    {
+      memset(rgba, 0, (size_t)w * h * 4);
+      for (int k = 0; k < cases[ci].rects; ++k)
+        GuiRect(rgba, w, h, cases[ci].r[k][0], cases[ci].r[k][1], cases[ci].r[k][2], cases[ci].r[k][3], 255, 255,
+                255, cases[ci].alpha);
+      const GLuint gui = GuiTexture(w, h, rgba);
+      char line[640];
+      // the box, from the mask of the texture as Kodi asks for it (and waits here, which Kodi does not)
+      unsigned columns = 0, rows = 0, serial = 0;
+      int box[4] = {0, 0, 0, 0};
+      int polled = dvbridge_guimask_request(mask, gui, w, h, ci + 1) ? 0 : -1;
+      glFinish();
+      while (polled == 0)
+        polled = dvbridge_guimask_poll(mask, tiles, &columns, &rows, &serial);
+      const int has = polled == 1 && dvbridge_guimask_raster_box(tiles, columns, rows, w, h, box);
+      const unsigned boxEdges = has ? dvbridge_cover_edges(margins, box) : 0;
+      // the frame measured: settled 3 s after the last (nothing held), then with the GUI over it, read back
+      double part[3];
+      int ok = polled == 1 && serial == ci + 1;
+      g_pts += 3e6;
+      ok &= GuiFrame(g, p, empty, w, h, DVBRIDGE_COVER_NONE, NULL, part, NULL);
+      g_picture = ci ? drawn : nothing;
+      ok &= GuiFrame(g, p, gui, w, h, DVBRIDGE_COVER_MEASURE, NULL, part, NULL);
+      g_picture = NULL;
+      unsigned measuredL5[4];
+      memcpy(measuredL5, sent, sizeof measuredL5);
+      const unsigned measured = (sent[2] == 0 ? 4u : 0u) | (sent[3] == 0 ? 8u : 0u);
+      // where the composite drew: the pixels that differ from the frame with nothing drawn
+      int ext[4] = {W, H, 0, 0};
+      if (ci)
+        for (int y = 0; y < H; ++y)
+          for (int x = 0; x < W; ++x)
+          {
+            const float* a = nothing + ((size_t)y * W + x) * 4;
+            const float* b = drawn + ((size_t)y * W + x) * 4;
+            if (a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3])
+            {
+              ext[0] = x < ext[0] ? x : ext[0];
+              ext[1] = y < ext[1] ? y : ext[1];
+              ext[2] = x + 1 > ext[2] ? x + 1 : ext[2];
+              ext[3] = y + 1 > ext[3] ? y + 1 : ext[3];
+            }
+          }
+      const int any = ext[2] > ext[0];
+      // (the box holds every pixel drawn, and is not larger than it by more than two tiles and a texel of the GUI)
+      const int slack = 33 * (W / w);
+      const int holds = !any ? !has
+                             : has && box[0] <= ext[0] && box[1] <= ext[1] && box[2] >= ext[2] && box[3] >= ext[3];
+      const int tight = !any || (ext[0] - box[0] <= slack && ext[1] - box[1] <= slack && box[2] - ext[2] <= slack &&
+                                 box[3] - ext[3] <= slack);
+      snprintf(line, sizeof line,
+               "cover, GUI %dx%d, %s: drawn in rows %d to %d, columns %d to %d; the box of its mask rows %d to %d, "
+               "columns %d to %d (holds it: %s, within two tiles: %s); edges measured %u, of the box %u, want %u",
+               w, h, cases[ci].what, any ? ext[1] : -1, any ? ext[3] - 1 : -1, any ? ext[0] : -1,
+               any ? ext[2] - 1 : -1, has ? box[1] : -1, has ? box[3] - 1 : -1, has ? box[0] : -1,
+               has ? box[2] - 1 : -1, holds ? "yes" : "no", tight ? "yes" : "no", measured, boxEdges, cases[ci].want);
+      Check(ok && holds && tight && measured == cases[ci].want && boxEdges == cases[ci].want, line);
+      // the frame packed with that box: the same bytes as the frame measured
+      g_pts += 3e6;
+      ok = GuiFrame(g, p, empty, w, h, DVBRIDGE_COVER_NONE, NULL, part, NULL);
+      dvbridge_render_set_cover_box(g->renderer, box, false);
+      ok &= GuiFrame(g, p, gui, w, h, DVBRIDGE_COVER_BOX, NULL, part, NULL);
+      unsigned boxL5[4];
+      memcpy(boxL5, sent, sizeof boxL5);
+      snprintf(line, sizeof line, "cover, GUI %dx%d, %s: the frame packed with the box of the mask sends the level 5 "
+               "block of the frame measured (%u %u %u %u; measured %u %u %u %u)", w, h, cases[ci].what, boxL5[0],
+               boxL5[1], boxL5[2], boxL5[3], measuredL5[0], measuredL5[1], measuredL5[2], measuredL5[3]);
+      Check(ok && !memcmp(boxL5, measuredL5, sizeof boxL5), line);
+      if (!ci)
+      {
+        // nothing drawn: the bytes of a frame with nothing drawn over it
+        g_pts += 3e6;
+        ok = GuiFrame(g, p, empty, w, h, DVBRIDGE_COVER_NONE, NULL, part, NULL);
+        ok &= GuiFrame(g, p, gui, w, h, DVBRIDGE_COVER_NONE, NULL, part, NULL);
+        snprintf(line, sizeof line, "cover, GUI %dx%d: an empty GUI packed with the box of its mask (none) sends the "
+                 "level 5 block of a frame with nothing drawn over it (%u %u %u %u)", w, h, sent[0], sent[1], sent[2],
+                 sent[3]);
+        Check(ok && !memcmp(sent, boxL5, sizeof boxL5) && sent[2] == 276 && sent[3] == 276, line);
+      }
+      if (cases[ci].want == 12 && cases[ci].alpha == 255)
+      {
+        // supposed over the whole raster (no mask back yet in the output): every edge with bars, as before
+        g_pts += 3e6;
+        ok = GuiFrame(g, p, empty, w, h, DVBRIDGE_COVER_NONE, NULL, part, NULL);
+        ok &= GuiFrame(g, p, gui, w, h, DVBRIDGE_COVER_BARS, NULL, part, NULL);
+        unsigned barsL5[4];
+        memcpy(barsL5, sent, sizeof barsL5);
+        g_pts += 3e6;
+        ok &= GuiFrame(g, p, empty, w, h, DVBRIDGE_COVER_NONE, NULL, part, NULL);
+        static const int raster[4] = {0, 0, W, H};
+        dvbridge_render_set_cover_box(g->renderer, raster, true);
+        ok &= GuiFrame(g, p, gui, w, h, DVBRIDGE_COVER_BOX, NULL, part, NULL);
+        snprintf(line, sizeof line, "cover, GUI %dx%d: the whole raster supposed sends the level 5 block of every edge "
+                 "with bars (%u %u %u %u)", w, h, sent[0], sent[1], sent[2], sent[3]);
+        Check(ok && !memcmp(sent, barsL5, sizeof barsL5) && sent[2] == 0 && sent[3] == 0, line);
+      }
+      glDeleteTextures(1, &gui);
+    }
+    glDeleteTextures(1, &empty);
+  }
+  g_geometry = NULL;
+  g_sentL5 = NULL;
+  g_how = how;
+  dvbridge_guimask_destroy(mask);
+  free(rgba);
+  free(tiles);
+  free(nothing);
+  free(drawn);
+}
+#endif
 
 // a name in a list of names separated by commas (no list: every name)
 static int Listed(const char* list, const char* name)
@@ -1489,6 +1664,13 @@ int main(int argc, char** argv)
       struct picture stepped[2] = {pictures[0], pictures[3]};
       StepsPart(&g, stepped, 2);
     }
+#if defined(DVBRIDGE_COVER_BOX) && defined(DVBRIDGE_GUIMASK_H)
+    else if (!strcmp(mode, "cover"))
+    {
+      CoverPart(&g, &pictures[5]);
+      CoverPart(&g, &pictures[3]);
+    }
+#endif
   }
   printf("libplacebo: %ld warnings and errors\n", g_messages);
   printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");

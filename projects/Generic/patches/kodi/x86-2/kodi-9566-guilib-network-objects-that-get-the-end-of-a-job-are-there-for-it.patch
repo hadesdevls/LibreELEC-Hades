@@ -1,0 +1,153 @@
+From 013c2edc351bff141c3af9916783d95bfbf9967f Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:55:04 +0000
+Subject: [PATCH] [guilib][network] Objects that get the end of a job are there
+ for it
+
+A multi image, and the wait for a server that is being woken up, cancelled
+their job as they were destroyed, but one that had just ended could still
+be telling them. The job that pings the server also kept a reference to an
+entry of the caller, who may have given up the wait by the end of a ping.
+
+- Both return from their destructor once they aren't being told.
+- The ping has its own copy of the entry.
+- A multi image takes only the job that it waits for, and not one that was
+  cancelled for another path. Its state is read by the GUI and written by
+  the job, so it's atomic.
+- As they wait in their own destructor, neither CGUIMultiImage nor
+  CDirectoryProvider can be derived from. Nothing did.
+---
+ xbmc/guilib/GUIMultiImage.cpp                 | 10 ++++++++--
+ xbmc/guilib/GUIMultiImage.h                   |  5 +++--
+ xbmc/guilib/listproviders/DirectoryProvider.h |  8 ++++----
+ xbmc/network/WakeOnAccess.cpp                 | 13 ++++++-------
+ 4 files changed, 21 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/guilib/GUIMultiImage.cpp b/xbmc/guilib/GUIMultiImage.cpp
+index e8ae25e..7948395 100644
+--- a/xbmc/guilib/GUIMultiImage.cpp
++++ b/xbmc/guilib/GUIMultiImage.cpp
+@@ -65,6 +65,10 @@ CGUIMultiImage::CGUIMultiImage(const CGUIMultiImage &from)
+ CGUIMultiImage::~CGUIMultiImage(void)
+ {
+   CancelLoading();
++
++  // OnJobComplete() only takes m_section, so this may be waited for with any other lock
++  if (const auto jobManager{CServiceBroker::GetJobManager()})
++    jobManager->RemoveCallback(this);
+ }
+ 
+ void CGUIMultiImage::UpdateVisibility(const CGUIListItem *item)
+@@ -274,7 +278,8 @@ void CGUIMultiImage::CancelLoading()
+ {
+   std::unique_lock lock(m_section);
+   if (m_directoryStatus == LOADING)
+-    CServiceBroker::GetJobManager()->CancelJob(m_jobID);
++    CServiceBroker::GetJobManager()->CancelJob(m_jobID, this);
++  m_jobID = 0;
+   m_directoryStatus = UNLOADED;
+ }
+ 
+@@ -288,7 +293,8 @@ void CGUIMultiImage::ResetMultiImage()
+ void CGUIMultiImage::OnJobComplete(unsigned int jobID, bool success, CJob *job)
+ {
+   std::unique_lock lock(m_section);
+-  if (m_directoryStatus == LOADING && strncmp(job->GetType(), "multiimage", 10) == 0)
++  // not one that was cancelled while it was being told, as the path may be another one by now
++  if (m_directoryStatus == LOADING && jobID == m_jobID)
+   {
+     m_files = ((CMultiImageJob *)job)->m_files;
+     m_directoryStatus = LOADED;
+diff --git a/xbmc/guilib/GUIMultiImage.h b/xbmc/guilib/GUIMultiImage.h
+index fa2ffdf..bfbcb93 100644
+--- a/xbmc/guilib/GUIMultiImage.h
++++ b/xbmc/guilib/GUIMultiImage.h
+@@ -19,13 +19,14 @@
+ #include "threads/CriticalSection.h"
+ #include "utils/Stopwatch.h"
+ 
++#include <atomic>
+ #include <vector>
+ 
+ /*!
+  \ingroup controls
+  \brief
+  */
+-class CGUIMultiImage : public CGUIControl, public IJobCallback
++class CGUIMultiImage final : public CGUIControl, public IJobCallback
+ {
+ public:
+   CGUIMultiImage(int parentID, int controlID, float posX, float posY, float width, float height, const CTextureInfo& texture, unsigned int timePerImage, unsigned int fadeTime, bool randomized, bool loop, unsigned int timeToPauseAtEnd);
+@@ -85,7 +86,7 @@ protected:
+   CGUIImage m_image;
+ 
+   CCriticalSection m_section;
+-  DIRECTORY_STATUS m_directoryStatus;
++  std::atomic<DIRECTORY_STATUS> m_directoryStatus; //!< LOADED is set after m_files
+   unsigned int m_jobID;
+ };
+ 
+diff --git a/xbmc/guilib/listproviders/DirectoryProvider.h b/xbmc/guilib/listproviders/DirectoryProvider.h
+index a3432e4..7aaf19d 100644
+--- a/xbmc/guilib/listproviders/DirectoryProvider.h
++++ b/xbmc/guilib/listproviders/DirectoryProvider.h
+@@ -62,10 +62,10 @@ public:
+  - to destroy or free the items that a container may have had, as their layouts take it too. The
+    items of a finished job are set aside until the next update.
+  */
+-class CDirectoryProvider : public IListProvider,
+-                           public IJobCallback,
+-                           public ISubscriberCallback,
+-                           private ITimerCallback
++class CDirectoryProvider final : public IListProvider,
++                                 public IJobCallback,
++                                 public ISubscriberCallback,
++                                 private ITimerCallback
+ {
+ public:
+   enum class BrowseMode
+diff --git a/xbmc/network/WakeOnAccess.cpp b/xbmc/network/WakeOnAccess.cpp
+index 2f0bd9b..ba30bb6 100644
+--- a/xbmc/network/WakeOnAccess.cpp
++++ b/xbmc/network/WakeOnAccess.cpp
+@@ -35,6 +35,7 @@
+ #include "utils/XTimeUtils.h"
+ #include "utils/log.h"
+ 
++#include <atomic>
+ #include <limits.h>
+ #include <mutex>
+ 
+@@ -375,11 +376,8 @@ public:
+       m_jobId = CServiceBroker::GetJobManager()->AddJob(job, this);
+     }
+   }
+-  ~PingResponseWaiter() override { CServiceBroker::GetJobManager()->CancelJob(m_jobId); }
+-  bool SuccessWaiting () const override
+-  {
+-    return m_jobId ? m_hostOnline : Ping(m_server);
+-  }
++  ~PingResponseWaiter() override { CServiceBroker::GetJobManager()->RemoveCallback(this); }
++  bool SuccessWaiting() const override { return m_jobId ? m_hostOnline.load() : Ping(m_server); }
+ 
+   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override
+   {
+@@ -426,12 +424,13 @@ private:
+       }
+ 
+     private:
+-      const CWakeOnAccess::WakeUpEntry& m_server;
++      // a copy, as a ping in progress ends after the wait was given up
++      const CWakeOnAccess::WakeUpEntry m_server;
+   };
+ 
+   const CWakeOnAccess::WakeUpEntry& m_server;
+   unsigned int m_jobId = 0;
+-  bool m_hostOnline = false;
++  std::atomic<bool> m_hostOnline{false};
+ };
+ 
+ //
+-- 
+2.53.0
+

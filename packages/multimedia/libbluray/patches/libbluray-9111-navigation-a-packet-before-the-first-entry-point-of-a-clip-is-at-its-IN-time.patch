@@ -1,0 +1,45 @@
+From afd2179def70113a49ee0e973bc72b63ef04f7d4 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:05:41 +0000
+Subject: [PATCH 3/3] navigation: a packet before the first entry point of a
+ clip is at its IN time
+
+clpi_access_point() gives time 0 for a packet before the first entry
+point of a clip (and for a clip without entry points): the beginning of
+the clip. nav_clip_packet_search() kept that 0, which callers take for
+"no timestamp": a seek to the start of a play item whose IN time is
+before the first entry point of its clip - chapter, play item or time
+seeks - told BD_EVENT_SEEK and BDJ_EVENT_SEEK with time 0 instead of the
+title time of the play item, and the text subtitle timer started at 0.
+
+The packet is at the start of the clip: its time is the IN time, as for
+an entry point a little before it. nav_packet_search() gives the same
+clip time as before (0 from the IN time).
+
+Found by matthane (CoreELEC Canary, f57f77212286), who fixed the seek
+event alone.
+---
+ src/libbluray/bdnav/navigation.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/libbluray/bdnav/navigation.c b/src/libbluray/bdnav/navigation.c
+index 448ce75..3cd06d9 100644
+--- a/src/libbluray/bdnav/navigation.c
++++ b/src/libbluray/bdnav/navigation.c
+@@ -917,8 +917,11 @@ void nav_clip_packet_search(const NAV_CLIP *clip, uint32_t pkt,
+         if (*clip_pkt < clip->start_pkt) {
+             *clip_pkt = clip->start_pkt;
+         }
+-        if (*clip_time && *clip_time < clip->in_time) {
+-            /* EP map does not store lowest 8 bits of timestamp */
++        if (*clip_time < clip->in_time) {
++            /* EP map does not store lowest 8 bits of timestamp; and a packet before the
++             * first entry point (or a clip without entry points), for which
++             * clpi_access_point() gives time 0, is at the start of the clip: its time is
++             * the IN time, not 0 (which callers take for "no timestamp") */
+             *clip_time = clip->in_time;
+         }
+ 
+-- 
+2.53.0
+

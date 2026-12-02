@@ -1,0 +1,418 @@
+From b22ed15486d29f5ceffc42fa35d6c0510519a799 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:56:39 +0000
+Subject: [PATCH] [GBM] A change to another resolution of the mode on the
+ screen keeps the output
+
+Kodi's list of resolutions has the mode of the desktop twice: as RES_DESKTOP,
+the resolution of the menus by default, and as the entry of that mode in the
+list from RES_CUSTOM on (GetAllowedResolutions()). The player does not ask for
+that entry (its search keeps the first of equal matches, RES_DESKTOP, and the
+strings of a whitelist are taken back to RES_DESKTOP by
+FindBestMatchingResolution()), but the window of video calibration steps
+through the whole list: "nextresolution" goes from RES_DESKTOP to the entry of
+the same mode, and closing the window sets RES_DESKTOP again.
+SetVideoResolutionInternal() skips only a change to the same RESOLUTION, so
+each of these went to CWinSystemGbm::SetFullScreen(), which told every
+subsystem that the display was lost (the audio engine closed its HDMI output
+and listed its outputs again, a player paused its clock until the end of the
+loss, which comes "videoscreen.delayrefreshchange" later) and committed the
+same mode again, while nothing of the output changed.
+
+The window system now says whether a change to another resolution, not
+forced and full screen on both sides, leaves the output as it is
+(CWinSystemBase::SetResolutionInPlace(), false by default: the other window
+systems as before). In GBM (RESOLUTION_IN_PLACE::InPlace(), ResolutionInPlace.h)
+only where every fact says so: atomic modesetting with the output on, the same
+window, a mode of the connector with the timing of the selected one, which is
+on the output with no modeset pending (so the same refresh rate: a change for
+the cadence is another mode); nothing of 3D (a mode of a 3D layout, the HDMI
+vendor InfoFrame, a refused 3D output, the eyes drawn in any 3D way now or with
+the next frame); native Dolby Vision neither on the output nor waiting for a
+change of mode (its end, its move, its start signal, its menus), and no video
+that opens in it; what the link carries the same as now (LinkContent: the HDR
+signalling and the depth of a video that opens go with the commit of a mode);
+not the first commit on an output whose depth Kodi sets (QueueLinkDepth());
+no change of mode held or announced, no loss told whose end has not come.
+Then Kodi's own state is set for the new
+resolution as for any change (ResolutionSwitched(), the code that followed a
+switch, moved into a function of its own), the mode of the resolution is
+selected (the same timing), and the GLES context does what a change of mode
+does besides the output: the conversion of the pictures begins again and the
+renderer is reset. Anything else, and anything not known, sets the resolution
+as before. No mode or refresh rate is chosen differently.
+---
+ xbmc/windowing/GraphicContext.cpp             | 38 +++++---
+ xbmc/windowing/GraphicContext.h               |  3 +
+ xbmc/windowing/WinSystem.h                    | 10 +++
+ xbmc/windowing/gbm/ResolutionInPlace.h        | 88 +++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 65 ++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.h             | 11 +++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 29 ++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  5 ++
+ 8 files changed, 238 insertions(+), 11 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/ResolutionInPlace.h
+
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index ea6692b..9e8f155 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -510,6 +510,17 @@ void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res,
+   UpdateInternalStateWithResolution(res);
+   RESOLUTION_INFO info_org  = CDisplaySettings::GetInstance().GetResolutionInfo(res);
+   GetStereoOutputInfo(res, info_org);
++  // Hades: another resolution whose output is the one on the screen (the mode of the menus,
++  // RES_DESKTOP, and its own entry in the list, which the window of video calibration steps to):
++  // Kodi's own state is set for it as for any change, and the output is left as it is, with no one
++  // told of a loss of the display that does not happen (CWinSystemBase::SetResolutionInPlace()).
++  // Not for a change that is forced, which asks for the mode to be set again.
++  if (!forceUpdate && res != lastRes && IsValidResolution(lastRes) && lastRes >= RES_DESKTOP &&
++      res >= RES_DESKTOP && CServiceBroker::GetWinSystem()->SetResolutionInPlace(info_org))
++  {
++    ResolutionSwitched(info_org);
++    return;
++  }
+ 
+   bool switched = false;
+   // Hades: a change of the way the eyes are drawn that leaves the output as it is (the eyes go out
+@@ -535,17 +546,7 @@ void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res,
+ 
+   if (switched)
+   {
+-    m_scissors.SetRect(0, 0, (float)m_iScreenWidth, (float)m_iScreenHeight);
+-
+-    // make sure all stereo stuff are correctly setup
+-    SetStereoView(RenderStereoView::OFF);
+-
+-    // update anyone that relies on sizing information
+-    CServiceBroker::GetInputManager().SetMouseResolution(info_org.iWidth, info_org.iHeight, 1, 1);
+-
+-    CGUIComponent *gui = CServiceBroker::GetGUI();
+-    if (gui)
+-      gui->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_WINDOW_RESIZE);
++    ResolutionSwitched(info_org);
+   }
+   else
+   {
+@@ -571,6 +572,21 @@ void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res,
+   }
+ }
+ 
++void CGraphicContext::ResolutionSwitched(const RESOLUTION_INFO& info)
++{
++  m_scissors.SetRect(0, 0, (float)m_iScreenWidth, (float)m_iScreenHeight);
++
++  // make sure all stereo stuff are correctly setup
++  SetStereoView(RenderStereoView::OFF);
++
++  // update anyone that relies on sizing information
++  CServiceBroker::GetInputManager().SetMouseResolution(info.iWidth, info.iHeight, 1, 1);
++
++  CGUIComponent* gui = CServiceBroker::GetGUI();
++  if (gui)
++    gui->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_WINDOW_RESIZE);
++}
++
+ void CGraphicContext::ApplyVideoResolution(RESOLUTION res)
+ {
+   if (!IsValidResolution(res))
+diff --git a/xbmc/windowing/GraphicContext.h b/xbmc/windowing/GraphicContext.h
+index 48b4a34..06c466b 100644
+--- a/xbmc/windowing/GraphicContext.h
++++ b/xbmc/windowing/GraphicContext.h
+@@ -264,6 +264,9 @@ protected:
+   void SetVideoResolutionInternal(RESOLUTION res, bool forceUpdate, bool stereoChange = false);
+   void ApplyVideoResolution(RESOLUTION res);
+   void UpdateInternalStateWithResolution(RESOLUTION res);
++  //! Hades: what follows the switch of the window system to a resolution, or its keeping the output
++  //! as it is for one (CWinSystemBase::SetResolutionInPlace()): everyone who relies on the sizes
++  void ResolutionSwitched(const RESOLUTION_INFO& info);
+   //! \param output what is on the screen (GetResInfo()) rather than what the list says
+   const RESOLUTION_INFO ResInfo(RESOLUTION res, bool output) const;
+ 
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index bb258ff..205c7b5 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -88,6 +88,16 @@ public:
+   virtual bool DestroyWindow(){ return false; }
+   virtual bool ResizeWindow(int newWidth, int newHeight, int newLeft, int newTop) = 0;
+   virtual bool SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool blankOtherDisplays) = 0;
++  /*!
++   * \brief Hades: a change to another resolution than the one that is set, both full screen, where
++   *        the output of the new one is on the screen already (CGraphicContext::
++   *        SetVideoResolutionInternal())
++   * \param res the new resolution (its 3D output, where it has one)
++   * \return whether it was set in place: nothing of the output changes with it, so the display is
++   *         not set again and no one is told of a change. False: res is set as any other
++   *         (SetFullScreen())
++   */
++  virtual bool SetResolutionInPlace(RESOLUTION_INFO& res) { return false; }
+   virtual void SetDirtyRegions(const CDirtyRegionList& dirtyRegionsList) {}
+   virtual int GetBufferAge() { return 2; }
+   //! \brief Bits per color channel of the presented output.
+diff --git a/xbmc/windowing/gbm/ResolutionInPlace.h b/xbmc/windowing/gbm/ResolutionInPlace.h
+new file mode 100644
+index 0000000..0e5b890
+--- /dev/null
++++ b/xbmc/windowing/gbm/ResolutionInPlace.h
+@@ -0,0 +1,88 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file ResolutionInPlace.h
++ * \brief Hades: whether a change to another resolution leaves the output as it is
++ *        (CWinSystemGbm::SetResolutionInPlace())
++ *
++ * Kodi's list of resolutions has the mode of the desktop twice: as RES_DESKTOP, the resolution of
++ * the menus by default, and as the entry of that mode in the list from RES_CUSTOM on
++ * (CGraphicContext::GetAllowedResolutions()). The player does not ask for that entry: its search
++ * keeps the first of equal matches, which is RES_DESKTOP, and a whitelist names its modes by
++ * strings that CDisplaySettings::FindBestMatchingResolution() takes back to RES_DESKTOP. The window
++ * of video calibration steps through the whole list ("nextresolution"): from RES_DESKTOP to that
++ * entry, and back to the menus when it closes. Each such change, and any other one to another
++ * entry of the mode on the screen, went to CWinSystemGbm::SetFullScreen(), which told every
++ * subsystem that the display was lost (the audio engine closed its HDMI output and listed its
++ * outputs again, a player paused its clock until the end of the loss, which comes
++ * "videoscreen.delayrefreshchange" later) and committed the same mode again, while nothing of the
++ * output changed.
++ *
++ * In place only where every fact says that the commit of the resolution would leave the output as
++ * it is: the same mode by its timing (and so the same refresh rate: a change for the cadence is
++ * another mode), the same window, on an output that is on and has that mode committed, with no
++ * modeset pending. Anything else, and anything not known, sets the resolution as before:
++ * - another mode, refresh rate or window; legacy modesetting, which does not know the mode on the
++ *   output; the output off;
++ * - a 3D output, or anything of 3D for the commit to do: a mode of a 3D layout, on the output or
++ *   asked for, the HDMI vendor InfoFrame, a 3D output that was refused, the eyes drawn in any 3D
++ *   way now or with the next frame (the change of the way they are drawn sets the resolution
++ *   again itself: CGraphicContext::Flip());
++ * - native Dolby Vision on the output, or waiting for a change of mode (its end, its move, its
++ *   start signal, its menus), and a video that opens in native Dolby Vision;
++ * - what the link carries changing with it (LinkContent: the HDR signalling of the video that
++ *   opens, a picture of more than 8 bits): the depth of the link for it goes with the commit of a
++ *   mode (CWinSystemGbm::QueueLinkDepth());
++ * - the first commit on the output, which sets the head again anyway;
++ * - a change of mode that is held or whose announcement waits, a loss of the display told already
++ *   or whose end has not been told yet.
++ *
++ * Nothing of DRM is here: a test runs it on the host.
++ */
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++namespace RESOLUTION_IN_PLACE
++{
++
++struct Facts
++{
++  bool atomic{false}; //!< atomic modesetting, and the output is on
++  bool sameWindow{false}; //!< the resolution has the size of the window
++  bool modeOfRes{false}; //!< the resolution names a mode of the connector
++  bool sameTiming{false}; //!< ... with the timing of the selected mode (CCommittedMode)
++  bool selectedCommitted{false}; //!< the selected mode is on the output, no modeset pending
++  bool stereo{false}; //!< a 3D output, or anything of 3D for the commit of a mode to do
++  bool nativeDV{false}; //!< native Dolby Vision has the output, or waits for a change of mode
++  bool nativeDVOpens{false}; //!< the video that opens goes out in native Dolby Vision
++  bool linkChanges{false}; //!< what the link carries after the change is not what it carries now
++  bool firstCommit{false}; //!< the next commit is the first one on this output
++  bool held{false}; //!< a change of mode is held, or its announcement waits
++  bool lostSent{false}; //!< a loss of the display was told already for a change of mode
++  bool resetPending{false}; //!< ... or the end of one has not been told yet
++  bool outputOff{false}; //!< the output was turned off after flips that did not come
++};
++
++constexpr bool InPlace(const Facts& f)
++{
++  return f.atomic && f.sameWindow && f.modeOfRes && f.sameTiming && f.selectedCommitted &&
++         !f.stereo && !f.nativeDV && !f.nativeDVOpens && !f.linkChanges && !f.firstCommit &&
++         !f.held && !f.lostSent && !f.resetPending && !f.outputOff;
++}
++
++} // namespace RESOLUTION_IN_PLACE
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index cb4dce1..382be60 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -773,6 +773,71 @@ bool CWinSystemGbm::SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool bl
+   return result;
+ }
+ 
++bool CWinSystemGbm::SetResolutionInPlace(RESOLUTION_INFO& res)
++{
++  RESOLUTION_IN_PLACE::Facts facts = ResolutionInPlaceFacts(res);
++  AddResolutionInPlaceFacts(res, facts);
++  if (!RESOLUTION_IN_PLACE::InPlace(facts))
++    return false;
++
++  // The mode of res is selected, as SetFullScreen() selects it first: its timing is the one on the
++  // output, so nothing of it waits for a commit (IsSelectedModeCommitted() stays true)
++  if (!m_DRM->SetMode(res))
++    return false;
++  CLog::Log(
++      LOGINFO,
++      "Display: {} is the mode on the screen already, in the same window, and nothing else of "
++      "the output changes with it: the mode is not set again and the display is not lost for "
++      "it",
++      res.strMode);
++  return true;
++}
++
++RESOLUTION_IN_PLACE::Facts CWinSystemGbm::ResolutionInPlaceFacts(const RESOLUTION_INFO& res)
++{
++  // What SetFullScreen() would do about the output for res, asked of what Kodi knows of it
++  RESOLUTION_IN_PLACE::Facts facts;
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  const CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  const drmModeModeInfo* selected = m_DRM ? m_DRM->GetSelectedMode() : nullptr;
++  const int index = res.strId.empty() ? -1 : std::atoi(res.strId.c_str());
++  const drmModeModeInfo* mode = connector && index >= 0 && index < connector->GetModesCount()
++                                    ? connector->GetModeForIndex(index)
++                                    : nullptr;
++  facts.atomic = drm && drm->IsActive();
++  facts.sameWindow = res.iWidth == m_nWidth && res.iHeight == m_nHeight;
++  facts.modeOfRes = mode != nullptr;
++  facts.sameTiming =
++      mode && selected && CCommittedMode<drmModeModeInfo>::SameTiming(*mode, *selected);
++  facts.selectedCommitted = drm && drm->IsSelectedModeCommitted();
++  // (what PrepareStereoInfoFrame(), CheckStereoInfoFrame() and CheckStereoOutput() do with the
++  // commit of a mode, and a 3D way of drawing the eyes, now or with the next frame)
++  auto& gfx = GetGfxContext();
++  facts.stereo = (res.dwFlags & (D3DPRESENTFLAG_MODE3DSBS | D3DPRESENTFLAG_MODE3DTB)) != 0 ||
++                 (mode && STEREO::LayoutOf(mode->flags) != STEREO::Layout::NONE) ||
++                 (selected && STEREO::LayoutOf(selected->flags) != STEREO::Layout::NONE) ||
++                 gfx.GetStereoMode() != RenderStereoMode::OFF ||
++                 gfx.GetNextStereoMode() != RenderStereoMode::OFF || m_stereoInfoFrame.IsValid() ||
++                 m_stereoInfoFramePending.IsValid() || m_stereoInfoFrameQueued ||
++                 m_stereoLayout != STEREO::Layout::NONE || m_stereoRefusedFramePacking ||
++                 m_stereoRefusedHalfModes || m_stereoRefusedInfoFrame;
++  facts.nativeDV = NativeDVOutputInUse();
++  // (the depth of the link for what the output carries goes with the commit of a mode:
++  // QueueLinkDepth())
++  facts.linkChanges = LinkContentOfMode(res) != CurrentLinkContent();
++  // (the first commit on the output, where QueueLinkDepth() acts on it: on an output whose depth
++  // Kodi neither manages nor puts back, m_linkNewOutput stays, and that commit has nothing to do)
++  facts.firstCommit =
++      m_linkNewOutput && (m_linkDepth.managed || m_linkDepth.defaultsToMaximum || m_maxBitsChoice);
++#ifdef HAVE_DVBRIDGE
++  facts.held = m_modeHold.Holding() != CModeChangeHold::Kind::NONE || m_modeHeldFrom ||
++               m_modeAnnounce.Pending() != CHeldModeAnnouncement::Step::NONE;
++#endif
++  facts.lostSent = m_displayLostSent;
++  facts.resetPending = m_dispReset;
++  return facts;
++}
++
+ // Hades: stereoscopic 3D over HDMI. While Kodi draws the two eyes of a picture one above the
+ // other or side by side, the display is given the mode that tells it of that layout, and shows
+ // 3D by itself. What is chosen, and the rules of it, are in drm/DRMStereo.h.
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index e5468dc..ca5e397 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -19,6 +19,7 @@
+ #include "HdrMoreBits.h"
+ #include "LinkDepth.h"
+ #include "OutputFormat.h"
++#include "ResolutionInPlace.h"
+ #include "RgbRange.h"
+ #include "VideoLayerBridge.h"
+ #ifdef HAVE_DVBRIDGE
+@@ -93,6 +94,8 @@ public:
+ 
+   bool ResizeWindow(int newWidth, int newHeight, int newLeft, int newTop) override;
+   bool SetFullScreen(bool fullScreen, RESOLUTION_INFO& res, bool blankOtherDisplays) override;
++  //! Hades: where the facts of RESOLUTION_IN_PLACE::InPlace() say so
++  bool SetResolutionInPlace(RESOLUTION_INFO& res) override;
+   //! Hades: after a wake from suspend, the mode is set again with the next frame where the
+   //! kernel has the output off while Kodi had it on (DRMWake.h); the log says which case
+   void OnSystemWake() override;
+@@ -822,6 +825,14 @@ protected:
+   //! \brief Hades: native Dolby Vision output has the output. Its transport is no picture
+   //! that the display could take as two eyes: no 3D output is chosen meanwhile.
+   virtual bool NativeDVOutputInUse() const { return false; }
++  //! \brief Hades: what decides whether a change to res leaves the output as it is
++  //! (SetResolutionInPlace()), as far as this window system knows; the GLES context adds what it
++  //! knows (AddResolutionInPlaceFacts())
++  RESOLUTION_IN_PLACE::Facts ResolutionInPlaceFacts(const RESOLUTION_INFO& res);
++  virtual void AddResolutionInPlaceFacts(const RESOLUTION_INFO& /*res*/,
++                                         RESOLUTION_IN_PLACE::Facts& /*facts*/)
++  {
++  }
+   //! \brief Hades: the output carries more than Kodi's interface now (a video's plane, HDR
+   //! signalling, a change of mode that waits, native Dolby Vision or what is left of it): Kodi does
+   //! not move to another output under it (ChangeScreen())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index e52291e..08b329a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -9248,6 +9248,35 @@ bool CWinSystemGbmGLESContext::HoldsModeForVideo(const RESOLUTION_INFO& res)
+   return CModeChangeHold::StartHolds(video, ModeChangeOf(res));
+ }
+ 
++bool CWinSystemGbmGLESContext::SetResolutionInPlace(RESOLUTION_INFO& res)
++{
++  if (!CWinSystemGbm::SetResolutionInPlace(res))
++    return false;
++#ifdef HAVE_DVBRIDGE
++  // (as after a change of mode, SetFullScreen(): the conversion of the pictures begins again for
++  // what comes next)
++  EndDVConversion();
++#endif
++  CRenderSystemGLES::ResetRenderSystem(res.iWidth, res.iHeight);
++  return true;
++}
++
++void CWinSystemGbmGLESContext::AddResolutionInPlaceFacts(const RESOLUTION_INFO& res,
++                                                         RESOLUTION_IN_PLACE::Facts& facts)
++{
++  // (the output turned off after flips that did not come is turned on by a change of mode)
++  facts.outputOff = facts.outputOff || m_flipOutputOff;
++#ifdef HAVE_DVBRIDGE
++  // Native Dolby Vision that waits for the next change of mode (SetFullScreen(): its end, its move
++  // into the mode of the next video, its start signal, its menus) or holds the output; and a video
++  // that opens in it, whose signal or hold goes with the change of mode (DVStartSignal(),
++  // HoldsModeForVideo())
++  facts.nativeDV = facts.nativeDV || m_dvEndDeferred || m_dvMovePending || m_dvHandOver ||
++                   m_dvStartWaits || m_dvMenus || m_outputHandover.HoldsOutput();
++  facts.nativeDVOpens = OutputToldFor(res) == static_cast<int>(DVBRIDGE::OpenedOutput::NATIVE_DV);
++#endif
++}
++
+ bool CWinSystemGbmGLESContext::DVStartSignal(const RESOLUTION_INFO& res)
+ {
+   // Only the change that VideoPlayer told of for a video that goes out natively, and only where
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 5e026f8..303927e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -617,6 +617,11 @@ protected:
+   //! The GL objects of the GUI composite (FBO, shader and LUTs, tile mask) are deleted with the
+   //! context they were made in current, before the window system takes it down
+   void ReleaseGuiComposite();
++  //! Hades: ... and, where the output is kept, what a change of mode does besides it: the
++  //! conversion of the pictures begins again, and the renderer is reset
++  bool SetResolutionInPlace(RESOLUTION_INFO& res) override;
++  void AddResolutionInPlaceFacts(const RESOLUTION_INFO& res,
++                                 RESOLUTION_IN_PLACE::Facts& facts) override;
+ #ifdef HAVE_DVBRIDGE
+   int VideoOutputBitDepth(const VideoPicture* picture) const override;
+   bool NativeDVOutputInUse() const override { return m_outputHandover.HoldsOutput(); }
+-- 
+2.53.0
+

@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:51:07 +0000
+Subject: [PATCH] ie: check the right byte and lengths of the HE capabilities
+
+CVE-2026-115697. ie_tlv_iter_next() leaves out the Element ID Extension,
+so the data that ie_validate_he_capabilities() gets starts with the HE
+MAC capabilities (6 bytes) and the first byte of the HE PHY capabilities
+is byte 6, as band_estimate_he_rx_rate() reads it. The check took the
+width set from byte 7, and its three lengths counted the extension byte
+as well. Thus:
+
+- an element for 160 or 80+80 MHz could be accepted without the MCS maps
+  that band_estimate_he_rx_rate() reads: an out of bounds read;
+- an element could be refused for bits that have nothing to do with the
+  width (the preamble puncturing and the device class), and one of 21
+  bytes (up to 80 MHz, with no PPE thresholds) always was. The rate of
+  that network was then estimated without HE.
+
+Use byte 6, and the size that the kernel (ieee80211_he_mcs_nss_size())
+and hostapd (ieee80211_he_mcs_set_size()) work out: 21 bytes, and 4 more
+for each of 160 and 80+80 MHz.
+
+The check also refused an element whose bits for 2.4 GHz and for 5/6 GHz
+are both set, one for 160 MHz without the bit of 40/80 MHz, and one for
+80+80 MHz without the one of 160 MHz. With the right byte those rules
+would apply for the first time, and would lower the rate of an access
+point that, for instance, sends the bits of its other band too. Neither
+the kernel nor hostapd has them, and the estimate only uses the bits that
+the local device has in that band, so leave them out. The last one was
+there because the map of 80+80 MHz goes after the one of 160 MHz:
+band_estimate_he_rx_rate() now uses it only if both are there.
+
+There is no fix in iwd's master (2026-12-01).
+---
+ src/band.c |  5 +++--
+ src/ie.c   | 54 +++++++++++++++++++-----------------------------------
+ 2 files changed, 22 insertions(+), 37 deletions(-)
+
+diff --git a/src/band.c b/src/band.c
+index 09b2d93..9707941 100644
+--- a/src/band.c
++++ b/src/band.c
+@@ -642,9 +642,10 @@ int band_estimate_he_rx_rate(const struct band *band, const uint8_t *hec,
+ 	/*
+ 	 * 802.11ax Table 9-322b
+ 	 *
+-	 * B3 indicates support for 80+80MHz MCS set
++	 * B3 indicates support for 80+80MHz MCS set. It is only set with B2,
++	 * and without it the set would be in another place.
+ 	 */
+-	if (test_bit(&width_set, 3)) {
++	if (test_bit(&width_set, 3) && test_bit(&width_set, 2)) {
+ 		if (find_rate_he(rx_map + 8, tx_map + 8,
+ 					OFDM_CHANNEL_WIDTH_160MHZ,
+ 					rssi, &new_rate))
+diff --git a/src/ie.c b/src/ie.c
+index c8bb70b..968d6b7 100644
+--- a/src/ie.c
++++ b/src/ie.c
+@@ -2692,49 +2692,33 @@ int ie_parse_oci(const void *data, size_t len, const uint8_t **oci)
+ }
+ 
+ /*
+- * Checks the supported width set (Table 9-322b) meets the following
+- * requirements:
+- *  - B0 and bits B1/B2/B3 are mutually exclusive.
+- *  - B2 is only set if B1 is set
+- *  - B3 is only set if B2 is set (and in turn, B1 is set)
+- *  - The IE length supports B2 and B3 MCS sets
++ * Checks that the element is long enough for the MCS maps that its supported
++ * width set says it has, which are the ones that band_estimate_he_rx_rate()
++ * reads. The data starts after the Element ID Extension: HE MAC (6 bytes) and
++ * PHY (11 bytes) capabilities and the maps, 4 bytes (RX and TX) each:
++ *  - <= 80MHz, always there
++ *  - 160MHz, if B2 of the width set is set
++ *  - 80+80MHz, if B3 is set
++ *
++ * The other bits of the width set depend on the band, say nothing about what
++ * the element holds, and count only if the local device has them too.
+  */
+ bool ie_validate_he_capabilities(const void *data, size_t len)
+ {
+-	uint8_t width_set;
+ 	const uint8_t *ptr = data;
+-	bool freq_2_4;
+-	bool width_40_80;
+-	bool width_160;
+-	bool width_80p80;
+-
+-	if (len < 22)
+-		return false;
+-
+-	width_set = bit_field((ptr + 7)[0], 1, 7);
+-
+-	/* B0 indicates support for 40MHz, but only in 2.4GHz band */
+-	freq_2_4 = test_bit(&width_set, 0);
+-
+-	/* B1 indicates support for 40/80MHz */
+-	width_40_80 = test_bit(&width_set, 1);
++	size_t needed = 6 + 11 + 4;
++	uint8_t width_set;
+ 
+-	if (width_40_80 && freq_2_4)
++	if (len < needed)
+ 		return false;
+ 
+-	/* B2 indicates support for 160MHz MCS table */
+-	width_160 = test_bit(&width_set, 2);
+-
+-	/* Ensure B1 is set, not B0, and the length includes this MCS table */
+-	if (width_160 && (!width_40_80 || freq_2_4 || len < 26))
+-		return false;
++	width_set = bit_field((ptr + 6)[0], 1, 7);
+ 
+-	/* B3 indicates support for 80+80Mhz MCS table */
+-	width_80p80 = test_bit(&width_set, 3);
++	if (test_bit(&width_set, 2))
++		needed += 4;
+ 
+-	/* Ensure B2 is set, not B0, and the length includes this MCS table */
+-	if (width_80p80 && (!width_160 || freq_2_4 || len < 30))
+-		return false;
++	if (test_bit(&width_set, 3))
++		needed += 4;
+ 
+-	return true;
++	return len >= needed;
+ }

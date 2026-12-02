@@ -1,0 +1,145 @@
+From a0baa3ed4c6c26cce9e594fe7ddb171fb3b3191b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:08:37 +0000
+Subject: [PATCH] ActiveAE: a stream lets go of its player's clock when it is
+ freed
+
+The engine deletes a stream when it reads the free that the player sent,
+and CActiveAE::FreeStream() can return before that: it waits a second for
+the answer. The clock that the player gave for the stream is the player's
+to keep only until then.
+
+The stream now holds that clock behind a small object of its own
+(CActiveAEStreamClock) with its own lock. FreeStream() lets go of the
+player's clock through it before it sends the free; every read of the
+clock takes the same lock, and after the release the engine reads the last
+time that it read, as of a clock that stopped. Nothing changes while the
+player keeps the stream: each read goes to the player's clock as before.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  8 ++++-
+ .../Engines/ActiveAE/ActiveAEStream.cpp       | 23 ++++++++++++++-
+ .../Engines/ActiveAE/ActiveAEStream.h         | 29 ++++++++++++++++++-
+ 3 files changed, 57 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 3316ab1..8bde695 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -1887,7 +1887,8 @@ CActiveAEStream* CActiveAE::CreateStream(MsgStreamNew *streamMsg)
+   if (streamMsg->options & AESTREAM_FORCE_RESAMPLE)
+     stream->m_forceResampler = true;
+ 
+-  stream->m_pClock = streamMsg->clock;
++  if (streamMsg->clock)
++    stream->m_pClock = std::make_unique<CActiveAEStreamClock>(streamMsg->clock);
+ 
+   m_streams.push_back(stream);
+   m_stats.AddStream(stream->m_id);
+@@ -5691,6 +5692,11 @@ IAE::StreamPtr CActiveAE::MakeStream(AEAudioFormat& audioFormat,
+ 
+ bool CActiveAE::FreeStream(IAEStream *stream, bool finish)
+ {
++  // Hades: the stream is freed when the engine reads this, which may be after the return; the
++  // player that gave its clock may be gone by then (CActiveAEStreamClock)
++  if (const auto* aeStream = static_cast<CActiveAEStream*>(stream); aeStream && aeStream->m_pClock)
++    aeStream->m_pClock->Release();
++
+   MsgStreamFree msg;
+   msg.stream = static_cast<CActiveAEStream*>(stream);
+   msg.finish = finish;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index dd728b3..433c8d8 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -47,12 +47,33 @@ CActiveAEStream::CActiveAEStream(AEAudioFormat* format, unsigned int streamid, C
+   m_profile = 0;
+   m_matrixEncoding = AV_MATRIX_ENCODING_NONE;
+   m_audioServiceType = AV_AUDIO_SERVICE_TYPE_MAIN;
+-  m_pClock = NULL;
+   m_lastPts = 0;
+   m_lastPtsJump = 0;
+   m_clockSpeed = 1.0;
+ }
+ 
++double CActiveAEStreamClock::GetClock()
++{
++  std::unique_lock lock(m_lock);
++  if (m_clock)
++    m_lastClock = m_clock->GetClock();
++  return m_lastClock;
++}
++
++double CActiveAEStreamClock::GetClockSpeed()
++{
++  std::unique_lock lock(m_lock);
++  if (m_clock)
++    m_lastSpeed = m_clock->GetClockSpeed();
++  return m_lastSpeed;
++}
++
++void CActiveAEStreamClock::Release()
++{
++  std::unique_lock lock(m_lock);
++  m_clock = nullptr;
++}
++
+ void CActiveAEStream::IncFreeBuffers()
+ {
+   std::unique_lock lock(m_streamLock);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index f44a570..3a853f3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -14,6 +14,7 @@
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ #include "cores/AudioEngine/Utils/AELimiter.h"
+ #include "cores/AudioEngine/Utils/PassthroughPause.h"
++#include "threads/CriticalSection.h"
+ #include "threads/Event.h"
+ 
+ #include <atomic>
+@@ -157,6 +158,31 @@ private:
+   CActiveAEStreamBuffers& operator=(const CActiveAEStreamBuffers&) = delete;
+ };
+ 
++/*!
++ * \brief Hades: the clock that a player gave for its stream, as the engine reads it
++ *
++ * The clock is the player's (CAudioSinkAE over its CDVDClock), and it is the player's to keep only
++ * until it frees the stream. The engine deletes a stream when it reads the free (FREESTREAM), which
++ * can be after CActiveAE::FreeStream() has returned (it waits a second for the answer). So
++ * FreeStream() lets go of the player's clock first, under the lock that each read takes; from then
++ * on the engine reads the last time that it read, as of a clock that stopped.
++ */
++class CActiveAEStreamClock : public IAEClockCallback
++{
++public:
++  explicit CActiveAEStreamClock(IAEClockCallback* clock) : m_clock(clock) {}
++  double GetClock() override;
++  double GetClockSpeed() override;
++  //! no read reaches the player's clock once this has returned
++  void Release();
++
++private:
++  CCriticalSection m_lock;
++  IAEClockCallback* m_clock;
++  double m_lastClock{0.0};
++  double m_lastSpeed{1.0};
++};
++
+ class CActiveAEStream : public IAEStream
+ {
+ protected:
+@@ -266,7 +292,8 @@ protected:
+   enum AVMatrixEncoding m_matrixEncoding;
+   enum AVAudioServiceType m_audioServiceType;
+   bool m_forceResampler;
+-  IAEClockCallback *m_pClock;
++  //! the player's clock (none for a stream without one), see CActiveAEStreamClock
++  std::unique_ptr<CActiveAEStreamClock> m_pClock;
+   CSyncError m_syncError;
+   double m_lastSyncError;
+   CAESyncInfo::AESyncState m_syncState;
+-- 
+2.53.0
+

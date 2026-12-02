@@ -1,0 +1,125 @@
+From da5f0de1aeffa669e5d419e44d6ef2cb64eebf69 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:31:18 +0000
+Subject: [PATCH] [GBM] A Dolby Vision picture shown again is not timed as a
+ new one
+
+The fidelity step-down of Dolby Vision rebuilt as HDR10 or SDR counts new pictures only (CDVConvertStep): one drawn
+again for a refresh where the video has none (24p in a 60 Hz mode, the pause) is not rebuilt and is not measured,
+and such commits only give their flips. RenderDVConversion() took every picture that PrepareConversion() gave as a
+new one, also one given from the texture that held it (the same serial at the same place), so 3 of every 5
+refreshes of a 24p video in a 60 Hz mode were timed and committed as pictures that cost the GPU next to nothing, among
+the times and the flips of the pictures that were drawn. A 3D picture rebuilt both eyes at every refresh until now
+and was measured as it cost; with its views taken as held at the refreshes that show it again (the commit before),
+it would have had the same.
+
+PrepareConversion() and PreparePlain() say whether they drew the picture now (ConversionDrawnNow(): not asked for
+again at the same place, not taken as held by the renderer), and only a picture drawn now, of a 3D one any of its
+views, is timed and committed as a new picture. A GPU that keeps up stays at level 0 as before; where one does not,
+the level is decided from the pictures that cost it, as the step-down was made to.
+---
+ xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp |  4 ++++
+ xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h   |  5 +++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp         | 10 ++++++++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h           |  3 +++
+ 4 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index b6c639b..08e522a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -2638,6 +2638,7 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+   // reconstructed is tried again (what failed may have passed), and counts once.
+   const bool again = serial != 0 && serial == m_convertSerial && width == m_convertAskedWidth &&
+                      height == m_convertAskedHeight && SameView(view, m_convertAsked);
++  m_convertDrawnNow = false;
+   if (again && m_convertDrawn)
+     return true;
+   SamplePasses();
+@@ -2787,6 +2788,7 @@ bool CDVBridgeGLES::PrepareConversion(const Layer& base,
+   if (m_failures.Count())
+     m_failures.Reset();
+   m_convertDrawn = true;
++  m_convertDrawnNow = !dvbridge_render_reused(m_renderer);
+   return true;
+ }
+ 
+@@ -2800,6 +2802,7 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+   // The same picture for the same place again: the texture holds it (as PrepareConversion())
+   const bool again = serial != 0 && serial == m_convertSerial && width == m_convertAskedWidth &&
+                      height == m_convertAskedHeight && SameView(view, m_convertAsked);
++  m_convertDrawnNow = false;
+   if (again && m_convertDrawn)
+     return true;
+   SamplePasses();
+@@ -2858,6 +2861,7 @@ bool CDVBridgeGLES::PreparePlain(const Layer& base,
+   if (m_failures.Count())
+     m_failures.Reset();
+   m_convertDrawn = true;
++  m_convertDrawnNow = !dvbridge_render_reused(m_renderer);
+   return true;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index f4b20b9..c7f104b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -560,6 +560,10 @@ public:
+   bool UpscalerFailed() const { return m_renderer && dvbridge_render_upscaler_failed(m_renderer); }
+   //! Hades: the run of the stream of the last picture that was reconstructed (PrepareConversion())
+   uintptr_t ConvertedEpoch() const { return m_convertEpoch; }
++  //! Hades: the last PrepareConversion() or PreparePlain() drew its picture now: false where it was there already (a
++  //! picture asked for again at the same place, or one that the renderer took from the texture that held it,
++  //! dvbridge_render_set_picture()) or could not be drawn
++  bool ConversionDrawnNow() const { return m_convertDrawnNow; }
+   //! Hades: nothing reconstructed is in the frame that goes out next (its base layer, or no
+   //! video), for the player information
+   static void ConversionNotShown();
+@@ -818,6 +822,7 @@ private:
+   int m_convertAskedWidth = 0;
+   int m_convertAskedHeight = 0;
+   bool m_convertDrawn = false;
++  bool m_convertDrawnNow = false; //!< see ConversionDrawnNow()
+   uintptr_t m_convertEpoch = 0; //!< see ConvertedEpoch()
+   unsigned int m_converted = 0; //!< pictures reconstructed for output as HDR10
+   unsigned int m_convertedFel = 0; //!< ... with the residual of their enhancement layer
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 61c4d41..a07f520 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6017,10 +6017,16 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+     return -1;
+   }
+   // Hades: a new picture, as it turned out to be drawn (with the residual of its layer or not), timed and committed
+-  // with this pass; one drawn again (the same serial) is not measured
++  // with this pass; one drawn again (the same serial) is not measured. Drawn again: shown from what was drawn before,
++  // the same picture at the same place or a view of a 3D picture that the bridge's renderer held, which costs the GPU
++  // next to nothing and was timed as a picture that keeps up (CDVBridgeGLES::ConversionDrawnNow()); a 3D picture of
++  // which any view was drawn now is a new one.
++  if (KODI::UTILS::STEREO3D::TimerBegins(m_stereoRole))
++    m_convDrawnNow = false;
++  m_convDrawnNow = m_convDrawnNow || (reconstructed && m_dvConvertBridge->ConversionDrawnNow());
+   {
+     CDVConvertStep::Frame frame;
+-    if (reconstructed)
++    if (reconstructed && m_convDrawnNow)
+     {
+       const bool residual = m_dvConvertBridge->ResidualDrawn();
+       frame.valid = true;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 4341265..d30a70a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -968,6 +968,9 @@ private:
+   bool m_convStepRead = false;
+   bool m_convStepTold = false;
+   CDVConvertStep::Frame m_convStepDrawn;
++  //! ... and whether the picture of this pass was drawn now (any view of a 3D one), not shown again from what was
++  //! drawn before (CDVBridgeGLES::ConversionDrawnNow()): only such a picture is a new one
++  bool m_convDrawnNow = false;
+   // Hades: the flips of the commits that carry a picture of Kodi's renderer, on a GPU without a timer (CFlipChain):
+   // the picture of this pass (KodiPictureDrawn()), and what came back, until the renderer takes it (at most
+   // KODI_FLIPS_KEPT)
+-- 
+2.53.0
+

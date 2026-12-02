@@ -1,0 +1,40 @@
+From 183fc363717ace46d58c84bf7692d665ff72b741 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 17:05:42 +0000
+Subject: [PATCH] [capture] The SDR copy of an HDR screenshot takes at most
+ half of the cores
+
+The tone mapping of the SDR copy shares the pixels out among up to 8 threads. A screenshot is often
+taken during playback, and on a machine of 4 cores that decodes in software 8 busy threads for some
+2 s could leave the decoding short and drop pictures. The copy now takes at most half of the cores
+(at least one); the values are the same, only the time changes.
+---
+ xbmc/rendering/capture/CaptureConvert.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/rendering/capture/CaptureConvert.cpp b/xbmc/rendering/capture/CaptureConvert.cpp
+index 69f1fce..ff8cb66 100644
+--- a/xbmc/rendering/capture/CaptureConvert.cpp
++++ b/xbmc/rendering/capture/CaptureConvert.cpp
+@@ -338,7 +338,8 @@ bool ConvertAsSdrOutput(const CaptureResult& result,
+   if (!tone)
+     return false;
+   // every pixel on its own, so the pixels are shared out among up to 8 threads (a 3840x2160
+-  // capture is 8 million pixels, the mapping of one is some 30 powers); the same values either way
++  // capture is 8 million pixels, the mapping of one is some 30 powers), at most half of the cores:
++  // a screenshot taken during playback leaves the rest to the decoding; the same values either way
+   const auto map = [&pq, tone](size_t first, size_t last)
+   {
+     for (size_t i = first * 4; i < last * 4; i += 4)
+@@ -351,7 +352,7 @@ bool ConvertAsSdrOutput(const CaptureResult& result,
+   };
+   const size_t count = pq.size() / 4;
+   const size_t workers =
+-      count < 65536 ? 1 : std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8);
++      count < 65536 ? 1 : std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 1, 8);
+   const size_t share = (count + workers - 1) / workers;
+   std::vector<std::thread> threads;
+   for (size_t w = 1; w < workers && w * share < count; ++w)
+-- 
+2.53.0
+

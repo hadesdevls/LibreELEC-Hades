@@ -334,6 +334,242 @@ update_bootloader() {
   fi
 }
 
+# Hades: KERNEL and SYSTEM of an update, written so that no failure leaves the system worse than before it. update_file
+# deletes the file of before, does not look at what dd says nor at what reached the disk, and the system restarts all
+# the same: a write error, a full disk, a short write, a read-back that differs or a power cut left a KERNEL or a SYSTEM
+# cut short and no system to start. hades_update_flash, for a kernel in a file (x86):
+#   - first keeps a copy of KERNEL and SYSTEM of before in the storage ($HADES_FLASH_OLD), read back from the disk; when
+#     the storage has no room for it, nothing is touched and the screen says how much room is missing;
+#   - then writes $HADES_FLASH_JOURNAL on the boot partition, with the MD5 of the files of before, and removes it once
+#     the new ones are in place and right: a start that finds it (a power cut in between) puts the files of before back
+#     before it mounts the system (hades_update_recover);
+#   - writes SYSTEM in its place (the boot partition has no room for two) and KERNEL next to it, as KERNEL.new, renamed
+#     over it once it is right: the kernel of before stays until then, as the boot loader needs a kernel to start (when
+#     the boot partition has no room for KERNEL.new, nothing is touched, and the screen says how much is missing); each
+#     file is read back from the disk, after the cache is dropped, and has to have the MD5 of the file of the update;
+#   - when any of that fails, writes the files of before back, checked in the same way, and the system starts as it was.
+# What happened is said on the screen and in the kernel log, on lines that start with "hades-update:".
+HADES_FLASH_JOURNAL=/flash/.hades-update-journal
+HADES_FLASH_OLD="$UPDATE_ROOT/.tmp/old"
+
+hades_update_tell() {
+  echo ""
+  echo "$1"
+  echo ""
+  hades_update_say "$1"
+}
+
+# What an update that was not installed came to, for the settings add-on, which says it in kodi.log and once on the
+# screen once Kodi has started (hades_update.py, last_result): $HADES_UPDATE_STATE/last-update-result, the line
+# "hades-update-result-1 <reason> <MB missing, or 0>" and the line of the screen. A start that finds the journal of an
+# update cut short does this before the storage is mounted: it is kept until hades_update_result_keep, a step after
+# check_update. (The state folder is not followed if it is a link; the file is replaced, never written through)
+HADES_UPDATE_RESULT=""
+hades_update_result() { # reason, MB, the line of the screen
+  HADES_UPDATE_RESULT="hades-update-result-1 $1 ${2:-0}"
+  HADES_UPDATE_RESULT_LINE="$3"
+  hades_update_result_keep
+}
+
+hades_update_result_keep() {
+  local f="$HADES_UPDATE_STATE/last-update-result" first
+  [ -n "$HADES_UPDATE_RESULT" ] || return 0
+  grep -q '^[^ ]* /storage [^ ]* rw[, ]' /proc/mounts || return 0
+  [ -L /storage/.cache ] || [ -L "$HADES_UPDATE_STATE" ] && return 0
+  mkdir -p "$HADES_UPDATE_STATE" || return 0
+  rm -f "$f.new"
+  # (only printable ASCII, at most 1024 of it: the busybox of the initramfs has no class [:print:] in tr. A storage
+  # that is full leaves the file short: it is kept only when its first line made it, and else written again by the
+  # step after check_update, once the update is cleaned up)
+  { echo "$HADES_UPDATE_RESULT"; echo "$HADES_UPDATE_RESULT_LINE" | awk '{ gsub(/[^ -~]/, ""); print substr($0, 1, 1024) }'; } >"$f.new" 2>/dev/null
+  sync
+  read -r first <"$f.new" 2>/dev/null
+  if [ "$first" = "$HADES_UPDATE_RESULT" ] && mv -f "$f.new" "$f"; then
+    HADES_UPDATE_RESULT=""
+  else
+    rm -f "$f.new"
+  fi
+  sync
+}
+
+# An update that is not installed: said (hades_update_tell) and kept for the settings add-on (hades_update_result)
+hades_update_fail() { # reason, MB, the line of the screen
+  hades_update_tell "$3"
+  hades_update_result "$1" "$2" "$3"
+}
+
+# What a read gets next comes from the disk, not from the memory
+hades_drop_cache() {
+  sync
+  echo 3 >/proc/sys/vm/drop_caches 2>/dev/null
+}
+
+# The MD5 of a file as the disk holds it; nothing when it cannot be read
+hades_md5_of() {
+  hades_drop_cache
+  [ -f "$1" ] || return 0
+  md5sum <"$1" 2>/dev/null | awk 'NF == 2 && length($1) == 32 { print $1 }'
+}
+
+# $1 written to $2, through to the disk, and read back: 0 when $2 then has the MD5 $3 ($4: what the screen says)
+hades_flash_write() {
+  local rc=0
+  rm -f "$2"
+  StartProgress percent "$4" "$2" $(stat -t "$1" 2>/dev/null | awk '{print $2}')
+    dd if="$1" of="$2" bs=1M conv=fsync 2>/dev/null || rc=1
+  StopProgress
+  if [ $rc = 0 ] && [ "$(hades_md5_of "$2")" = "$3" ]; then
+    return 0
+  fi
+  rm -f "$2"
+  sync
+  return 1
+}
+
+# The files of before back in their place, from the copy in the storage, as the journal names them. 0: the boot
+# partition holds the system of before again, and the journal is gone
+hades_update_restore() {
+  local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" old_k old_s ok=1 try
+  old_k=$(awk '$1 == "KERNEL" { print $2 }' "$HADES_FLASH_JOURNAL" 2>/dev/null)
+  old_s=$(awk '$1 == "SYSTEM" { print $2 }' "$HADES_FLASH_JOURNAL" 2>/dev/null)
+  [ -n "$old_k" ] && [ -n "$old_s" ] || return 1
+  mount -o remount,rw /flash
+  rm -f "$k.new"
+  if [ "$(hades_md5_of "$s")" != "$old_s" ]; then
+    ok=0
+    for try in 1 2; do
+      hades_flash_write "$HADES_FLASH_OLD/SYSTEM" "$s" "$old_s" "Putting back System" && { ok=1; break; }
+    done
+  fi
+  if [ $ok = 1 ] && [ "$(hades_md5_of "$k")" != "$old_k" ]; then
+    ok=0
+    for try in 1 2; do
+      if hades_flash_write "$HADES_FLASH_OLD/KERNEL" "$k.new" "$old_k" "Putting back Kernel" &&
+         mv -f "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$old_k" ]; then
+        ok=1
+        break
+      fi
+      rm -f "$k.new"
+    done
+  fi
+  [ $ok = 1 ] && rm -f "$HADES_FLASH_JOURNAL"
+  sync
+  if [ "${disk%%=*}" != "FILE" ]; then
+    mount -o remount,ro /flash
+  fi
+  [ $ok = 1 ]
+}
+
+# 0: KERNEL and SYSTEM are the new ones; 1: nothing was changed; 2: the files of before are back in place (the system
+# has to start again, from them); 3: they could not be put back (the copy and the journal stay, for the next start)
+hades_update_flash() {
+  local k="/flash/$IMAGE_KERNEL" s="/flash/$IMAGE_SYSTEM" ksrc="$UPDATE_DIR/$UPDATE_KERNEL" ssrc="$UPDATE_DIR/$UPDATE_SYSTEM"
+  local old_k old_s new_k new_s need free
+
+  StartProgress spinner "Reading the files of before and of the update... "
+    new_k=$(hades_md5_of "$ksrc")
+    new_s=$(hades_md5_of "$ssrc")
+    old_k=$(hades_md5_of "$k")
+    old_s=$(hades_md5_of "$s")
+  StopProgress "done"
+  if [ -z "$new_k" ] || [ -z "$new_s" ] || [ -z "$old_k" ] || [ -z "$old_s" ]; then
+    hades_update_fail other 0 "hades-update: the update was not applied: the files of the update or of the system could not be read"
+    return 1
+  fi
+
+  need=$(( $(stat -t "$k" | awk '{print $2}') + $(stat -t "$s" | awk '{print $2}') + 16 * 1024 * 1024 ))
+  free=$(( $(df "$UPDATE_ROOT" | awk '/[0-9]%/{print $4}') * 1024 ))
+  if [ $free -lt $need ]; then
+    need=$(( (need - free + 1048575) / 1048576 ))
+    hades_update_fail storage-room $need "hades-update: the update was not applied: the storage needs $need MB more free space for a copy of the system of before while it is written"
+    return 1
+  fi
+  # KERNEL.new next to KERNEL once the new SYSTEM is in place
+  need=$(( NEW_KERNEL + 1024 * 1024 - (FLASH_FREE + OLD_SYSTEM - NEW_SYSTEM) ))
+  if [ $need -gt 0 ]; then
+    need=$(( (need + 1048575) / 1048576 ))
+    hades_update_fail flash-room $need "hades-update: the update was not applied: the boot partition needs $need MB more free space to write the new kernel next to the one of before"
+    return 1
+  fi
+
+  rm -rf "$HADES_FLASH_OLD"
+  mkdir -p "$HADES_FLASH_OLD"
+  StartProgress spinner "Keeping a copy of the system of before... "
+  if ! cp "$k" "$HADES_FLASH_OLD/KERNEL" || ! cp "$s" "$HADES_FLASH_OLD/SYSTEM" ||
+     [ "$(hades_md5_of "$HADES_FLASH_OLD/KERNEL")" != "$old_k" ] || [ "$(hades_md5_of "$HADES_FLASH_OLD/SYSTEM")" != "$old_s" ]; then
+    StopProgress "FAILED"
+    rm -rf "$HADES_FLASH_OLD"
+    hades_update_fail other 0 "hades-update: the update was not applied: the copy of the system of before could not be made in the storage"
+    return 1
+  fi
+  StopProgress "done"
+
+  mount -o remount,rw /flash
+  rm -f "$HADES_FLASH_JOURNAL.new" "$k.new"
+  if ! { echo "hades-update-journal 1"; echo "KERNEL $old_k"; echo "SYSTEM $old_s"; } >"$HADES_FLASH_JOURNAL.new" ||
+     ! sync || ! mv -f "$HADES_FLASH_JOURNAL.new" "$HADES_FLASH_JOURNAL" || ! sync; then
+    rm -f "$HADES_FLASH_JOURNAL.new" "$HADES_FLASH_JOURNAL"
+    [ "${disk%%=*}" != "FILE" ] && mount -o remount,ro /flash
+    hades_update_fail other 0 "hades-update: the update was not applied: the boot partition cannot be written"
+    return 1
+  fi
+
+  # (the system of before runs from SYSTEM: not any more from here on)
+  umount /sysroot
+
+  if hades_flash_write "$ssrc" "$s" "$new_s" "Updating System    "; then
+    if [ -n "$HADES_SB_DIR" ]; then
+      hades_sb_kernel
+    else
+      hades_flash_write "$ksrc" "$k.new" "$new_k" "Updating Kernel    " && mv -f "$k.new" "$k" &&
+        [ "$(hades_md5_of "$k")" = "$new_k" ]
+    fi
+    if [ $? = 0 ]; then
+      rm -f "$HADES_FLASH_JOURNAL"
+      sync
+      # (not needed to start; as LibreELEC, next to them)
+      cp "$UPDATE_DIR/${UPDATE_KERNEL}.md5" "/flash/${IMAGE_KERNEL}.md5" 2>/dev/null
+      cp "$UPDATE_DIR/${UPDATE_SYSTEM}.md5" "/flash/${IMAGE_SYSTEM}.md5" 2>/dev/null
+      sync
+      if [ "${disk%%=*}" != "FILE" ]; then
+        mount -o remount,ro /flash
+      fi
+      hades_update_say "KERNEL and SYSTEM are the new ones, read back from the disk"
+      return 0
+    fi
+  fi
+
+  rm -f "$k.new"
+  if hades_update_restore; then
+    hades_update_fail restored 0 "hades-update: the update could not be written to the boot partition (a write error, or what was read back was not what was written). The system of before is back in place, as it was, and starts again."
+    return 2
+  fi
+  hades_update_fail not-restored 0 "hades-update: the update could not be written to the boot partition, and the system of before could not be written back either: the boot partition, or the disk that holds it, does not keep what is written to it. The next start tries again."
+  return 3
+}
+
+# A start that finds the journal of hades_update_flash: an update was cut short while it changed the boot partition.
+# The files of before go back in place, from the copy that the storage holds, before the system is mounted. The storage
+# is mounted for that, read-only, and unmounted again.
+hades_update_recover() {
+  local dev="${disk%%,*}" mounted=0
+  [ -f "$HADES_FLASH_JOURNAL" ] || return 0
+  hades_update_tell "hades-update: an update was cut short while it changed the boot partition: the system of before is put back"
+  case "$dev" in
+    UUID=* | LABEL=* | /dev/*)
+      mount -o ro,noatime "$dev" /storage 2>/dev/null && mounted=1
+      ;;
+  esac
+  if [ $mounted = 1 ] && [ -f "$HADES_FLASH_OLD/KERNEL" ] && [ -f "$HADES_FLASH_OLD/SYSTEM" ] && hades_update_restore; then
+    hades_update_say "the system of before is back in place"
+    hades_update_result cut-short 0 "hades-update: an update was cut short while it changed the boot partition: the system of before is back in place"
+  else
+    hades_update_fail not-restored 0 "hades-update: the system of before could not be put back (its copy in the storage cannot be read)"
+  fi
+  [ $mounted = 1 ] && umount /storage
+  return 0
+}
+
 load_splash() {
   local set_default_res=no
   local vres
@@ -619,6 +855,7 @@ HADES_BOOT_PROC=/proc
 HADES_BOOT_KMSG=/dev/kmsg
 HADES_USB_PT=""
 HADES_USB_PT_LEFT=""
+HADES_USB_PT_PROBED=""
 HADES_USB_PT_TRIED=""
 HADES_FAULT_RE='DMAR: \[(DMA|INTR)|DRHD: handling fault|PTE (Read|Write) access|AMD-Vi: Event logged|IO_PAGE_FAULT|iommu fault'
 HADES_USBERR_RE='(usb|xhci|ehci|ohci|uhci|uas|scsi|sd )[^:]*:.*([Ee]rror|[Ff]ail|[Tt]imeout|not respond|dead|halt|[Cc]annot|[Uu]nable|reset)'
@@ -736,13 +973,31 @@ hades_usb_passthrough() {
         echo "${x%%=*}" 2>/dev/null >"$HADES_BOOT_SYS/bus/pci/drivers_probe" ||
         HADES_USB_PT_LEFT="$HADES_USB_PT_LEFT; ${x%%=*}: its driver ${x#*=} did not take it again"
     done
+    # A device of a group now in passthrough that no driver holds (one whose driver failed with DMA translation, as
+    # xhci_hcd with -12 in issue 35, and so was not let go of above) is offered to the drivers again: nothing else
+    # would, and a USB controller without a driver finds no drive. A bridge is left to its port driver.
+    if [ "$(cat "$g/type" 2>/dev/null)" = identity ]; then
+      for x in "$g"/devices/*; do
+        [ -e "$x" ] && [ ! -e "$x/driver" ] || continue
+        case "$(cat "$x/class" 2>/dev/null)" in
+          0x0604* | 0x0609*) continue ;;
+        esac
+        echo "${x##*/}" 2>/dev/null >"$HADES_BOOT_SYS/bus/pci/drivers_probe"
+        if [ -e "$x/driver" ]; then
+          drv=$(sys_path "$x/driver")
+          HADES_USB_PT_PROBED="$HADES_USB_PT_PROBED; $(hades_boot_pci "$x"): taken by ${drv##*/}"
+        else
+          HADES_USB_PT_PROBED="$HADES_USB_PT_PROBED; $(hades_boot_pci "$x"): no driver took it"
+        fi
+      done
+    fi
   done
 }
 
 # What the screen says when the boot partition is not found ($1: what was looked for, $2: when the wait began, $3: what
 # mount said the last time)
 hades_flash_report() {
-  local now c w="" b d q t s list="" fs hcs="" drv dom cnt=0 stor="" x f log faults errs
+  local now c w="" b d q t s list="" fs hcs="" drv dom cnt=0 stor="" x f log faults errs n=0
   now=$(hades_boot_now)
   echo "" >&2
   hades_boot_say "LibreELEC Hades did not find its boot partition $1 (waited $((now - $2)) s; $now s since the kernel started)."
@@ -812,6 +1067,31 @@ hades_flash_report() {
   done
   [ -n "$stor" ] || stor=", none"
   hades_boot_say "USB controllers: ${hcs#, }. USB devices: $cnt; storage: ${stor#, }"
+  # each USB device: its bus-port, speed, class (and that of its interfaces when the device leaves it to them, 00) and
+  # vendor:product; eight at most, so that the report stays on one screen
+  for d in "$HADES_BOOT_SYS"/bus/usb/devices/*; do
+    f=${d##*/}
+    case "$f" in
+      usb* | *:*) continue ;;
+    esac
+    [ -e "$d/idVendor" ] || continue
+    n=$((n + 1))
+    [ $n -le 8 ] || continue
+    q=$(cat "$d/bDeviceClass" 2>/dev/null)
+    if [ "${q:-00}" = 00 ]; then
+      s=""
+      for x in "$d"/*:*/bInterfaceClass; do
+        [ -e "$x" ] || continue
+        case ",$s," in
+          *",$(cat "$x"),"*) ;;
+          *) s="$s,$(cat "$x")" ;;
+        esac
+      done
+      q="${q:-00}${s:+ (interfaces ${s#,})}"
+    fi
+    hades_boot_say "USB $f: $(cat "$d/speed" 2>/dev/null) Mb/s, class $q, $(cat "$d/idVendor"):$(cat "$d/idProduct" 2>/dev/null)"
+  done
+  [ $n -gt 8 ] && hades_boot_say "USB: $((n - 8)) more device(s)"
   # (busybox's dmesg starts each line with its level, <6>, and the time; a cache that cannot be synchronised is the
   # drive that went with its controller in the step above)
   log=$(hades_boot_klog | sed -e 's/^<[0-9]*>//' -e 's/^\[[^]]*\] *//' | grep -v 'Synchronize Cache')
@@ -820,6 +1100,25 @@ hades_flash_report() {
   hades_boot_say "Kernel log: $(echo "$faults" | grep -c .) fault(s) of the IOMMU, $(echo "$errs" | grep -c .) error(s) of USB"
   [ -n "$faults" ] && hades_boot_say "First fault: $(echo "$faults" | head -n 1 | sed -e 's/^\(.\{150\}\).*/\1/')"
   [ -n "$errs" ] && hades_boot_say "First error: $(echo "$errs" | head -n 1 | sed -e 's/^\(.\{150\}\).*/\1/')"
+  for x in 2 3; do
+    t=$(echo "$errs" | sed -n -e "${x}s/^\(.\{150\}\).*/\1/" -e "${x}p")
+    [ -n "$t" ] && hades_boot_say "Error $x: $t"
+  done
+  # USB4 and Thunderbolt: whether their driver and the one of the role switch of USB are loaded, and the host interfaces
+  # (NHI) on PCI with their driver
+  s=""
+  for x in thunderbolt roles; do
+    if [ -d "$HADES_BOOT_SYS/module/$x" ]; then s="$s, $x loaded"; else s="$s, $x not loaded"; fi
+  done
+  t=""
+  for x in "$HADES_BOOT_SYS"/bus/pci/devices/*; do
+    drv=$(sys_path "$x/driver")
+    drv=${drv##*/}
+    [ "$(cat "$x/class" 2>/dev/null)" = 0x0c0340 ] || [ "$drv" = thunderbolt ] || continue
+    t="$t, $(hades_boot_pci "$x") ${drv:-no driver}"
+  done
+  [ -n "$t" ] || t=", none on PCI"
+  hades_boot_say "USB4/Thunderbolt: ${s#, }; NHI: ${t#, }"
   if [ -n "$HADES_USB_PT" ]; then
     hades_boot_say "The USB controllers were taken out of DMA translation, and the drive is still not there."
   elif [ -n "$HADES_USB_PT_TRIED" ]; then
@@ -852,6 +1151,7 @@ hades_mount_flash() {
           n=0
         fi
         [ -n "$HADES_USB_PT_LEFT" ] && hades_boot_say "Left translated: ${HADES_USB_PT_LEFT#; }"
+        [ -n "$HADES_USB_PT_PROBED" ] && hades_boot_say "Offered to the drivers again in passthrough: ${HADES_USB_PT_PROBED#; }"
         continue
       fi
     fi
@@ -1140,6 +1440,7 @@ hades_sb_fail() {
   echo "Update with the installer for Windows instead (it signs the update for this computer)."
   echo ""
   hades_sb_say "the update was not applied: $1"
+  hades_update_result other 0 "Secure Boot: $1. The update was not applied."
 }
 
 hades_sb_update() {
@@ -1185,26 +1486,20 @@ hades_sb_update() {
   return 0
 }
 
-# The signed kernel in the place of KERNEL: written next to it, read back, and renamed over it, so that a power cut
-# leaves the kernel of before or the new one, each signed
+# The signed kernel in the place of KERNEL (hades_update_flash, with the boot partition writable): written next to it,
+# read back from the disk, and renamed over it, so that a power cut leaves the kernel of before or the new one, each
+# signed. 1: it could not be replaced (KERNEL.new is gone)
 hades_sb_kernel() {
-  local k="/flash/$IMAGE_KERNEL"
-  mount -o remount,rw /flash
-  rm -f "$k.new"
-  StartProgress spinner "Updating Kernel (signed for Secure Boot)... "
-  if cp "$HADES_SB_DIR/KERNEL.signed" "$k.new" && sync && [ "$(md5sum <"$k.new")" = "$(md5sum <"$HADES_SB_DIR/KERNEL.signed")" ] &&
-     mv -f "$k.new" "$k" && sync && [ "$(md5sum <"$k")" = "$(md5sum <"$HADES_SB_DIR/KERNEL.signed")" ]; then
-    StopProgress "done"
+  local k="/flash/$IMAGE_KERNEL" want
+  want=$(hades_md5_of "$HADES_SB_DIR/KERNEL.signed")
+  if [ -n "$want" ] && hades_flash_write "$HADES_SB_DIR/KERNEL.signed" "$k.new" "$want" "Updating Kernel (signed for Secure Boot) " &&
+     mv -f "$k.new" "$k" && [ "$(hades_md5_of "$k")" = "$want" ]; then
     hades_sb_say "KERNEL is the new one, signed for this computer"
-  else
-    rm -f "$k.new"
-    StopProgress "FAILED"
-    hades_sb_say "KERNEL could not be replaced"
+    return 0
   fi
-  if [ "${disk%%=*}" != "FILE" ]; then
-    mount -o remount,ro /flash
-  fi
-  sync
+  rm -f "$k.new"
+  hades_sb_say "KERNEL could not be replaced"
+  return 1
 }
 
 # Make last bootloader label (installer, live, run etc.) as the new default
@@ -1435,6 +1730,11 @@ check_update() {
     return 0
   fi
 
+  # Hades: what an update of before came to, if the settings add-on has not said it yet, is not this one's
+  if [ ! -L /storage/.cache ] && [ ! -L "$HADES_UPDATE_STATE" ]; then
+    rm -f "$HADES_UPDATE_STATE/last-update-result"
+  fi
+
   if [ "$UPDATE_DISABLED" = "yes" ]; then
     echo "Updating is not supported on netboot"
     do_cleanup
@@ -1445,6 +1745,7 @@ check_update() {
   if [ -d $UPDATE_DIR/.tmp ]; then
     echo "Failed update detected - performing recovery."
     echo ""
+    hades_update_result cut-short 0 "Failed update detected - performing recovery (an update was cut short before it changed the boot partition, and is removed)."
     do_cleanup
     StartProgress countdown "Normal startup in 10s... " 10 "NOW"
     return 0
@@ -1485,6 +1786,8 @@ check_update() {
 
     if [ "${TARRESULT}" -eq "0" ]; then
       mv $UPDATE_DIR/.tmp/*/target/* $UPDATE_DIR &>/dev/null
+      # Hades: the archive is not read again: its room is for the copy of the system of before (hades_update_flash)
+      rm -f "$UPDATE_TAR"
       sync
       StopProgress "done"
     else
@@ -1493,7 +1796,11 @@ check_update() {
       echo "Failed to extract contents of archive file!"
       echo "tar result: '$(cat /tmp/tarresult.txt)'"
 
-      check_out_of_space "archive"
+      if check_out_of_space "archive"; then
+        hades_update_result unpack-room 0 "Failed to extract contents of archive file: no free space left on /storage"
+      else
+        hades_update_result damaged 0 "Failed to extract contents of archive file: $(cat /tmp/tarresult.txt)"
+      fi
 
       do_cleanup
       StartProgress countdown "Normal startup in 30s... " 30 "NOW"
@@ -1516,7 +1823,11 @@ check_update() {
         echo "Failed to decompress image file!"
         echo "gunzip result: '$(cat /tmp/gzresult.txt)'"
 
-        check_out_of_space "compressed image"
+        if check_out_of_space "compressed image"; then
+          hades_update_result unpack-room 0 "Failed to decompress image file: no free space left on /storage"
+        else
+          hades_update_result damaged 0 "Failed to decompress image file: $(cat /tmp/gzresult.txt)"
+        fi
 
         do_cleanup
         StartProgress countdown "Normal startup in 30s... " 30 "NOW"
@@ -1540,6 +1851,7 @@ check_update() {
       OFFSET=$(fdisk -u -l $LOOP 2>/dev/null | awk '/^Number/{part=1; next}; part{print $2; exit}')
       if [ -z "$OFFSET" ]; then
         echo "Could not find a valid system partition in image file!"
+        hades_update_result damaged 0 "Could not find a valid system partition in image file"
         do_cleanup
         StartProgress countdown "Normal startup in 10s... " 10 "NOW"
         return 0
@@ -1569,6 +1881,7 @@ check_update() {
 
   if [ ! -b "/$IMAGE_KERNEL" -a ! -f "/flash/$IMAGE_KERNEL" ] || [ ! -f "/flash/$IMAGE_SYSTEM" ]; then
     echo "Missing (target) ${IMAGE_KERNEL} or ${IMAGE_SYSTEM}!"
+    hades_update_result other 0 "Missing (target) ${IMAGE_KERNEL} or ${IMAGE_SYSTEM}"
     do_cleanup
     StartProgress countdown "Normal startup in 30s... " 30 "NOW"
     return 0
@@ -1576,6 +1889,7 @@ check_update() {
 
   if [ ! -f "$UPDATE_DIR/$UPDATE_KERNEL" ] || [ ! -f "$UPDATE_DIR/$UPDATE_SYSTEM" ]; then
     echo "Missing (source) ${UPDATE_KERNEL} or ${UPDATE_SYSTEM}!"
+    hades_update_result damaged 0 "Missing (source) ${UPDATE_KERNEL} or ${UPDATE_SYSTEM} in the update"
     do_cleanup
     StartProgress countdown "Normal startup in 30s... " 30 "NOW"
     return 0
@@ -1615,6 +1929,7 @@ check_update() {
 
     if [ "$MD5_FAILED" -eq "1" ]; then
       echo "md5 check failed!"
+      hades_update_result damaged 0 "md5 check of ${UPDATE_KERNEL} or ${UPDATE_SYSTEM} failed"
       do_cleanup
       StartProgress countdown "Normal startup in 30s... " 30 "NOW"
       return 0
@@ -1627,6 +1942,7 @@ check_update() {
   # non-booting systems after (for example) an RPi tar is incorrectly applied to an RPi2 system.
   if [ ! -f "$UPDATE_ROOT/.nocompat" ]; then
     if ! check_is_compatible "$UPDATE_FILENAME"; then
+      hades_update_result incompatible 0 "$(basename "$UPDATE_FILENAME") is not compatible with this system"
       do_cleanup
       StartProgress countdown "Normal startup in 60s... " 60 "NOW"
       return 0
@@ -1666,6 +1982,7 @@ check_update() {
     echo "current release, or you must re-size your existing partitions"
     echo "so that the System (FAT) partition is at least @SYSTEM_SIZE@MB in size."
     echo ""
+    hades_update_result flash-room $(( (FLASH_FREE_MIN - TMP_SIZE + 1048575) / 1048576 )) "Checking size: FAILED. The System (FAT) partition is too small for this update"
     do_cleanup
     StartProgress countdown "Normal startup in 60s... " 60 "NOW"
     return 0
@@ -1679,20 +1996,33 @@ check_update() {
   fi
 
   # all ok, update
-  if [ -n "$HADES_SB_DIR" ]; then
-    hades_sb_kernel
-    update_file "Kernel md5" "${UPDATE_KERNEL}.md5" "/flash/${IMAGE_KERNEL}.md5"
-  elif [ -b "/$IMAGE_KERNEL" ]; then
+  if [ -b "/$IMAGE_KERNEL" ]; then
+    # (a kernel on a partition of its own, as some ARM boards have: as LibreELEC does)
     update_partition "Kernel    " "${UPDATE_KERNEL}"     "/${IMAGE_KERNEL}"
     update_partition "Kernel md5" "${UPDATE_KERNEL}.md5" "/${IMAGE_KERNEL}.md5"
+    umount /sysroot
+    update_file "System    " "${UPDATE_SYSTEM}"     "/flash/${IMAGE_SYSTEM}"
+    update_file "System md5" "${UPDATE_SYSTEM}.md5" "/flash/${IMAGE_SYSTEM}.md5"
   else
-    update_file "Kernel    " "${UPDATE_KERNEL}"     "/flash/${IMAGE_KERNEL}"
-    update_file "Kernel md5" "${UPDATE_KERNEL}.md5" "/flash/${IMAGE_KERNEL}.md5"
+    # Hades: see hades_update_flash
+    hades_update_flash
+    case $? in
+      1)
+        do_cleanup
+        StartProgress countdown "Normal startup in 30s... " 30 "NOW"
+        return 0
+        ;;
+      2)
+        do_cleanup
+        StartProgress countdown "System restarts in 30s... " 30 "NOW"
+        do_reboot
+        ;;
+      3)
+        StartProgress countdown "System restarts in 60s... " 60 "NOW"
+        do_reboot
+        ;;
+    esac
   fi
-
-  umount /sysroot
-  update_file "System    " "${UPDATE_SYSTEM}"     "/flash/${IMAGE_SYSTEM}"
-  update_file "System md5" "${UPDATE_SYSTEM}.md5" "/flash/${IMAGE_SYSTEM}.md5"
   update_bootloader
   do_cleanup
   do_reboot
@@ -2962,6 +3292,7 @@ debug_msg "Unique identifier for this client: ${MACHINE_UID:-NOT AVAILABLE}"
 for BOOT_STEP in \
     check_disks \
     mount_flash \
+    hades_update_recover \
     cleanup_flash \
     update_bootmenu \
     load_splash \
@@ -2973,6 +3304,7 @@ for BOOT_STEP in \
     hide_chosen_disks \
     hide_from_usb \
     check_update \
+    hades_update_result_keep \
     prepare_sysroot; do
   # (Hades: the step, for the copies of the kernel log: hades_diag_early_log)
   [ -n "$HADES_EARLY_PID" ] && echo "$BOOT_STEP" >/.hades-early-step

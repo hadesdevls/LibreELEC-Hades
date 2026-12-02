@@ -1,0 +1,512 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:30:39 +0000
+Subject: [PATCH] avcodec/msrle,aasc,smc,tscc2,ulti: set frame key flag and
+ pict_type
+
+The bitstreams of Microsoft RLE, Autodesk RLE, QuickTime Graphics,
+TechSmith Screen Codec 2 and IBM UltiMotion have no frame type, and their
+decoders marked no frame as a key frame. A player that starts at a key
+frame, as Kodi does after it opens or seeks a stream (it drops the frames
+of a decoder until one is marked key), showed nothing of them. Use the
+container's sync samples, as qtrle does since a4f71b2ddfa9; an
+uncompressed frame of Microsoft or Autodesk RLE is complete and is a key
+frame in any case.
+---
+ libavcodec/aasc.c                |  13 +++-
+ libavcodec/msrle.c               |  13 +++-
+ libavcodec/smc.c                 |   9 +++
+ libavcodec/tscc2.c               |   9 +++
+ libavcodec/ulti.c                |   9 +++
+ tests/fate/lossless-video.mak    |   6 ++
+ tests/fate/screen.mak            |   6 ++
+ tests/fate/video.mak             |  13 ++++
+ tests/ref/fate/aasc-frame-flags  |  24 +++++++
+ tests/ref/fate/msrle-frame-flags |  29 ++++++++
+ tests/ref/fate/smc-frame-flags   | 120 +++++++++++++++++++++++++++++++
+ tests/ref/fate/tscc2-frame-flags |  24 +++++++
+ tests/ref/fate/ulti-frame-flags  |  62 ++++++++++++++++
+ 13 files changed, 335 insertions(+), 2 deletions(-)
+ create mode 100644 tests/ref/fate/aasc-frame-flags
+ create mode 100644 tests/ref/fate/msrle-frame-flags
+ create mode 100644 tests/ref/fate/smc-frame-flags
+ create mode 100644 tests/ref/fate/tscc2-frame-flags
+ create mode 100644 tests/ref/fate/ulti-frame-flags
+
+diff --git a/libavcodec/aasc.c b/libavcodec/aasc.c
+index c8e1577..cb291e7 100644
+--- a/libavcodec/aasc.c
++++ b/libavcodec/aasc.c
+@@ -82,7 +82,7 @@ static int aasc_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     const uint8_t *buf = avpkt->data;
+     int buf_size       = avpkt->size;
+     AascContext *s     = avctx->priv_data;
+-    int compr, i, stride, psize, ret;
++    int compr, i, stride, psize, ret, intra = !!(avpkt->flags & AV_PKT_FLAG_KEY);
+ 
+     if (buf_size < 4) {
+         av_log(avctx, AV_LOG_ERROR, "frame too short\n");
+@@ -112,6 +112,7 @@ static int aasc_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+                 buf += stride;
+                 buf_size -= stride;
+             }
++            intra = 1;
+             break;
+         case 1:
+             bytestream2_init(&s->gb, buf, buf_size);
+@@ -134,6 +135,16 @@ static int aasc_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) RLE has no frame type: an uncompressed frame is complete, the
++     * others take the container's sync samples, as qtrle does. */
++    if (intra) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     /* report that the buffer was completely consumed */
+     return avpkt->size;
+ }
+diff --git a/libavcodec/msrle.c b/libavcodec/msrle.c
+index 24db12b..800e92e 100644
+--- a/libavcodec/msrle.c
++++ b/libavcodec/msrle.c
+@@ -87,7 +87,7 @@ static int msrle_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     int buf_size = avpkt->size;
+     MsrleContext *s = avctx->priv_data;
+     int istride = FFALIGN(avctx->width*avctx->bits_per_coded_sample, 32) / 8;
+-    int ret;
++    int ret, intra = !!(avpkt->flags & AV_PKT_FLAG_KEY);
+ 
+     if (buf_size < 2) //Minimally a end of picture code should be there
+         return AVERROR_INVALIDDATA;
+@@ -110,6 +110,7 @@ static int msrle_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+ 
+         if (linesize < 0)
+             return linesize;
++        intra = 1;
+ 
+         for (i = 0; i < avctx->height; i++) {
+             if (avctx->bits_per_coded_sample == 4) {
+@@ -133,6 +134,16 @@ static int msrle_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) RLE has no frame type: an uncompressed frame is complete, the
++     * others take the container's sync samples, as qtrle does. */
++    if (intra) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame      = 1;
+ 
+     /* report that the buffer was completely consumed */
+diff --git a/libavcodec/smc.c b/libavcodec/smc.c
+index 673d7a5..4bc1975 100644
+--- a/libavcodec/smc.c
++++ b/libavcodec/smc.c
+@@ -448,6 +448,15 @@ static int smc_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) The bitstream has no frame type: the container's sync samples, as qtrle does. */
++    if (avpkt->flags & AV_PKT_FLAG_KEY) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     /* always report that the buffer was completely consumed */
+     return buf_size;
+ }
+diff --git a/libavcodec/tscc2.c b/libavcodec/tscc2.c
+index cfe5a6e..ea51d90 100644
+--- a/libavcodec/tscc2.c
++++ b/libavcodec/tscc2.c
+@@ -317,6 +317,15 @@ static int tscc2_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, c->pic)) < 0)
+         return ret;
+ 
++    /* (Hades) The bitstream has no frame type: the container's sync samples, as qtrle does. */
++    if (avpkt->flags & AV_PKT_FLAG_KEY) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     /* always report that the buffer was completely consumed */
+     return buf_size;
+ }
+diff --git a/libavcodec/ulti.c b/libavcodec/ulti.c
+index c5652c6..1911242 100644
+--- a/libavcodec/ulti.c
++++ b/libavcodec/ulti.c
+@@ -406,6 +406,15 @@ static int ulti_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) The bitstream has no frame type: the container's sync samples, as qtrle does. */
++    if (avpkt->flags & AV_PKT_FLAG_KEY) {
++        rframe->flags    |= AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        rframe->flags    &= ~AV_FRAME_FLAG_KEY;
++        rframe->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     return buf_size;
+ 
+ err:
+diff --git a/tests/fate/lossless-video.mak b/tests/fate/lossless-video.mak
+index 74292d1..10db449 100644
+--- a/tests/fate/lossless-video.mak
++++ b/tests/fate/lossless-video.mak
+@@ -49,4 +49,10 @@ fate-zlib: CMD = framecrc -i $(TARGET_SAMPLES)/lcl/zlib-1frame.avi
+ FATE_LOSSLESS_VIDEO += $(FATE_LOSSLESS_VIDEO-yes)
+ 
+ FATE_SAMPLES_FFMPEG += $(FATE_LOSSLESS_VIDEO)
++
++# (Hades) the frame type of Microsoft RLE: uncompressed frames and the container's sync samples
++FATE_LOSSLESS_VIDEO_FFPROBE-$(call DEMDEC, AVI, MSRLE) += fate-msrle-frame-flags
++fate-msrle-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/msrle/Search-RLE.avi
++FATE_SAMPLES_FFPROBE += $(FATE_LOSSLESS_VIDEO_FFPROBE-yes)
+ fate-lossless-video: $(FATE_LOSSLESS_VIDEO)
+diff --git a/tests/fate/screen.mak b/tests/fate/screen.mak
+index 1320d64..9b1d1c7 100644
+--- a/tests/fate/screen.mak
++++ b/tests/fate/screen.mak
+@@ -137,4 +137,10 @@ fate-zmbv: $(FATE_ZMBV-yes)
+ FATE_SCREEN += $(FATE_SCREEN-yes)
+ 
+ FATE_SAMPLES_FFMPEG += $(FATE_SCREEN)
++
++# (Hades) the frame type of TechSmith Screen Codec 2: the container's sync samples
++FATE_SCREEN_FFPROBE-$(call DEMDEC, AVI, TSCC2) += fate-tscc2-frame-flags
++fate-tscc2-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/tscc/tsc2_16bpp.avi
++FATE_SAMPLES_FFPROBE += $(FATE_SCREEN_FFPROBE-yes)
+ fate-screen: $(FATE_SCREEN)
+diff --git a/tests/fate/video.mak b/tests/fate/video.mak
+index b41ccfe..800d6e8 100644
+--- a/tests/fate/video.mak
++++ b/tests/fate/video.mak
+@@ -434,4 +434,17 @@ fate-imm6: CMD = framecrc -i $(TARGET_SAMPLES)/imm6/imm6.avi -an -pix_fmt yuv420
+ FATE_VIDEO += $(FATE_VIDEO-yes)
+ 
+ FATE_SAMPLES_FFMPEG += $(FATE_VIDEO)
++
++# (Hades) the frame type of Autodesk RLE, QuickTime Graphics and UltiMotion: uncompressed frames and the
++# container's sync samples
++FATE_VIDEO_FFPROBE-$(call DEMDEC, AVI, AASC) += fate-aasc-frame-flags
++fate-aasc-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/aasc/AASC-1.5MB.AVI
++FATE_VIDEO_FFPROBE-$(call DEMDEC, MOV, SMC) += fate-smc-frame-flags
++fate-smc-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/smc/cass_schi.qt
++FATE_VIDEO_FFPROBE-$(call DEMDEC, AVI, ULTI) += fate-ulti-frame-flags
++fate-ulti-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/ulti/hit12w.avi
++FATE_SAMPLES_FFPROBE += $(FATE_VIDEO_FFPROBE-yes)
+ fate-video: $(FATE_VIDEO)
+diff --git a/tests/ref/fate/aasc-frame-flags b/tests/ref/fate/aasc-frame-flags
+new file mode 100644
+index 0000000..21da447
+--- /dev/null
++++ b/tests/ref/fate/aasc-frame-flags
+@@ -0,0 +1,24 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
+diff --git a/tests/ref/fate/msrle-frame-flags b/tests/ref/fate/msrle-frame-flags
+new file mode 100644
+index 0000000..a155507
+--- /dev/null
++++ b/tests/ref/fate/msrle-frame-flags
+@@ -0,0 +1,29 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/smc-frame-flags b/tests/ref/fate/smc-frame-flags
+new file mode 100644
+index 0000000..c962b7f
+--- /dev/null
++++ b/tests/ref/fate/smc-frame-flags
+@@ -0,0 +1,120 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/tscc2-frame-flags b/tests/ref/fate/tscc2-frame-flags
+new file mode 100644
+index 0000000..f3225f8
+--- /dev/null
++++ b/tests/ref/fate/tscc2-frame-flags
+@@ -0,0 +1,24 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/ulti-frame-flags b/tests/ref/fate/ulti-frame-flags
+new file mode 100644
+index 0000000..aef10cd
+--- /dev/null
++++ b/tests/ref/fate/ulti-frame-flags
+@@ -0,0 +1,62 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,1,I
++frame,0,P

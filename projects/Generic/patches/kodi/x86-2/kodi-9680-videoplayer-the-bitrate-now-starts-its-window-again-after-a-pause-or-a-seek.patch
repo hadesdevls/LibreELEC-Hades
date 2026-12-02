@@ -1,0 +1,257 @@
+From 6a5edee510c77bc17a8d63a5d5128fd3ccc8698b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:47:59 +0000
+Subject: [PATCH] [VideoPlayer] The bitrate "now" starts its window again after
+ a pause or a seek
+
+The player information shows as the bitrate of the video and of the sound
+the bytes that each stream player handed to its decoder over a window of at
+least two seconds (BitstreamStats). A pause, a seek or a wait for data was
+counted as part of that window: the first value after a pause of a minute
+was the bytes of two seconds spread over sixty-two, 0.77 Mb/s for a stream
+of 24 Mb/s, and the lowest in the three seconds after a seek that took
+1.5 s was 13.7 Mb/s.
+
+A packet that comes after a gap of more than a second, and of more than ten
+periods of the stream so that a stream of a picture a second is never cut
+up, starts the window again (LiveBitrateGap.h); until the new window is
+complete, the value from before the gap is shown. A gap shorter than that
+is counted as before.
+
+Both rows of the player information that show it say what it is: "Bitrate
+now" (es: "Tasa de bits actual"), for the video and for the sound. A video
+in two tracks (Dolby Vision with its enhancement layer in a track of its
+own) is merged into one stream before this count, and the two views of
+MV-HEVC are one stream: both are counted whole, as before.
+---
+ .../resource.language.en_gb/strings.po        |  2 +-
+ .../resource.language.es_ar/strings.po        |  4 +-
+ .../resource.language.es_es/strings.po        |  4 +-
+ .../resource.language.es_mx/strings.po        |  4 +-
+ xbmc/cores/VideoPlayer/CMakeLists.txt         |  3 +-
+ xbmc/cores/VideoPlayer/LiveBitrateGap.h       | 57 +++++++++++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp   |  4 ++
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h     |  3 +
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   |  5 ++
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.h     |  3 +
+ 10 files changed, 81 insertions(+), 8 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/LiveBitrateGap.h
+
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index f9be669..d6c5694 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -1829,7 +1829,7 @@ msgstr ""
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row: the bitrate read, during playback
+ msgctxt "#51812"
+-msgid "Bitrate"
++msgid "Bitrate now"
+ msgstr ""
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index ec57505..76bcee2 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -1635,8 +1635,8 @@ msgstr "Desentrelazado"
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row: the bitrate read, during playback
+ msgctxt "#51812"
+-msgid "Bitrate"
+-msgstr "Tasa de bits"
++msgid "Bitrate now"
++msgstr "Tasa de bits actual"
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row: the number of channels of the audio
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index c45c680..e2fc1c3 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -1643,8 +1643,8 @@ msgstr "Desentrelazado"
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row: the bitrate read, during playback
+ msgctxt "#51812"
+-msgid "Bitrate"
+-msgstr "Tasa de bits"
++msgid "Bitrate now"
++msgstr "Tasa de bits actual"
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row: the number of channels of the audio
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 7faddeb..f7f5998 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -1643,8 +1643,8 @@ msgstr "Desentrelazado"
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row: the bitrate read, during playback
+ msgctxt "#51812"
+-msgid "Bitrate"
+-msgstr "Tasa de bits"
++msgid "Bitrate now"
++msgstr "Tasa de bits actual"
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Row: the number of channels of the audio
+diff --git a/xbmc/cores/VideoPlayer/CMakeLists.txt b/xbmc/cores/VideoPlayer/CMakeLists.txt
+index b3e1e71..6d23fb8 100644
+--- a/xbmc/cores/VideoPlayer/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/CMakeLists.txt
+@@ -88,7 +88,8 @@ set(HEADERS AudioSinkAE.h
+             Interface/DemuxCrypto.h
+             Interface/InputStreamConstants.h
+             Interface/TimingConstants.h
+-            BufferWait.h)
++            BufferWait.h
++            LiveBitrateGap.h)
+ 
+ if("webos" IN_LIST CORE_PLATFORM_NAME_LC)
+     list(APPEND SOURCES MediaPipelineWebOS.cpp
+diff --git a/xbmc/cores/VideoPlayer/LiveBitrateGap.h b/xbmc/cores/VideoPlayer/LiveBitrateGap.h
+new file mode 100644
+index 0000000..6dc7285
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/LiveBitrateGap.h
+@@ -0,0 +1,57 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <utility>
++
++namespace KODI::VIDEOPLAYER
++{
++
++/*!
++ * \brief Hades: when the window of a stream's bitrate "now" starts again
++ *
++ * The bitrate that the player information shows as "now" (BitstreamStats: the bytes of the packets
++ * that the stream player handed to its decoder, over a window of at least two seconds of the wall
++ * clock) counted a pause, a seek or a wait for data as part of its window: the first value after a
++ * pause of a minute was the bytes of two seconds spread over a minute and two seconds, a thirtieth
++ * of the stream's bitrate, shown for two seconds as if the stream had dropped to it. A packet that
++ * comes after a gap of more than a second (and more than ten periods of the stream, so that a
++ * stream of a picture a second is never cut up) starts the window again: the value shown until the
++ * new window is complete is the one from before the gap. Pure: a host test runs it
++ * (live_bitrate_test.cpp).
++ */
++class CLiveBitrateGap
++{
++public:
++  using Clock = std::chrono::steady_clock;
++  static constexpr double MIN_GAP_S = 1.0;
++  static constexpr double GAP_PERIODS = 10.0;
++
++  /*!
++   * \brief A packet is counted
++   * \param now when
++   * \param periodS the period of the stream's packets in seconds, where it is known (0: not)
++   * \return true where the window starts again before this packet is counted
++   */
++  bool Restart(Clock::time_point now, double periodS = 0.0)
++  {
++    const Clock::time_point last = std::exchange(m_last, now);
++    if (last == Clock::time_point{})
++      return false;
++    const double gap = std::chrono::duration<double>(now - last).count();
++    return gap > std::max(MIN_GAP_S, GAP_PERIODS * periodS);
++  }
++
++private:
++  Clock::time_point m_last{};
++};
++
++} // namespace KODI::VIDEOPLAYER
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 7c67325..ea88582 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -731,6 +731,10 @@ void CVideoPlayerAudio::Process()
+         continue;
+       }
+ 
++      // Hades: after a pause, a seek or a wait for data, the bitrate "now" starts its window again
++      // (LiveBitrateGap.h)
++      if (m_liveBitrateGap.Restart(std::chrono::steady_clock::now()))
++        m_audioStats.Start();
+       m_audioStats.AddSampleBytes(pPacket->iSize);
+       if (m_presentation.Feed(pPacket->pData, pPacket->iSize > 0 ? pPacket->iSize : 0))
+         PublishPresentation(m_presentation.Get());
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index c8de0a6..924c259 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -13,6 +13,7 @@
+ #include "DVDMessageQueue.h"
+ #include "DVDStreamInfo.h"
+ #include "IVideoPlayer.h"
++#include "LiveBitrateGap.h"
+ #include "cores/AudioEngine/Utils/AudioPresentation.h"
+ #include "cores/AudioEngine/Utils/AudioSettingsLive.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+@@ -132,6 +133,8 @@ protected:
+   CDVDClock* m_pClock; // dvd master clock
+   std::unique_ptr<CDVDAudioCodec> m_pAudioCodec; // audio codec
+   BitstreamStats m_audioStats;
++  //! Hades: when the window of the bitrate "now" starts again (LiveBitrateGap.h)
++  KODI::VIDEOPLAYER::CLiveBitrateGap m_liveBitrateGap;
+   //! Hades: what the stream says of its presentation (the objects of Dolby Atmos, its dialogue
+   //! level), read from its packets whether it passes through or is decoded
+   KODI::AE::PRESENTATION::CReader m_presentation;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index ec767e5..0c862b78 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -12,6 +12,7 @@
+ #include "DVDCodecs/DVDFactoryCodec.h"
+ #include "DVDCodecs/Overlay/DVDOverlay.h"
+ #include "DVDCodecs/Video/DVDVideoCodecFFmpeg.h"
++#include "LiveBitrateGap.h"
+ #include "OverlayFrameMatch.h"
+ #include "RepeatedField.h"
+ #include "ServiceBroker.h"
+@@ -727,6 +728,10 @@ void CVideoPlayerVideo::Process()
+         else if (!m_packets.empty())
+           m_packets.clear();
+ 
++        // Hades: after a pause, a seek or a wait for data, the bitrate "now" starts its window again
++        // (LiveBitrateGap.h)
++        if (m_liveBitrateGap.Restart(std::chrono::steady_clock::now(), frametime / DVD_TIME_BASE))
++          m_videoStats.Start();
+         m_videoStats.AddSampleBytes(pPacket->iSize);
+         UpdatePlayerInfo();
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index 95c72fb..5e0fc01 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -18,6 +18,7 @@
+ #include "DrainProgress.h"
+ #include "FilmTimer.h"
+ #include "IVideoPlayer.h"
++#include "LiveBitrateGap.h"
+ #include "PTSTracker.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+ #include "threads/Thread.h"
+@@ -152,6 +153,8 @@ protected:
+   int m_seekDroppedPictures{0};
+ 
+   BitstreamStats m_videoStats;
++  //! Hades: when the window of the bitrate "now" starts again (LiveBitrateGap.h)
++  KODI::VIDEOPLAYER::CLiveBitrateGap m_liveBitrateGap;
+ 
+   CDVDMessageQueue m_messageQueue;
+   CDVDMessageQueue& m_messageParent;
+-- 
+2.53.0
+

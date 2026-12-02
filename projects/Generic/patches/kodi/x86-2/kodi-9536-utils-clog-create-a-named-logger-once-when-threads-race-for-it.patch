@@ -1,0 +1,77 @@
+From 9788db54c4d1344067b32704c601c0e58feeeebd Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 07:41:14 +0000
+Subject: [PATCH] [utils] CLog: create a named logger once when threads race
+ for it
+
+CLog::GetLogger() looks a logger up in the spdlog registry and creates it
+when it is missing. The lookup and the registration are two steps, so two
+threads that ask for the same new name at the same moment both find
+nothing and both register it, and spdlog throws "logger with name '...'
+already exists" for the second one. The exception leaves GetLogger(),
+the log call and the thread: CThread catches it and the thread ends, so a
+player thread dies and playback freezes.
+
+Loggers are created on first use, and several threads do reach the same
+new name together: a component logger once component logging is turned
+on (LOGVIDEO from the video player thread and from the GBM window system,
+for example), an add-on's settings logger, a web interface request
+logger. A test that starts 8 threads on the same new name, 2000 times,
+got 10 such exceptions with the code before this change and none after.
+
+Look the name up again under a lock and create it there. The lookup on
+the fast path stays as it was: a logger that exists is returned without
+taking the lock. The lock is only ever held around spdlog's registry, so
+it cannot be taken in the other order.
+
+matthane found this race in CE Canary and fixes it the same way there
+(e034ef44e003).
+---
+ xbmc/utils/log.cpp | 9 +++++++++
+ xbmc/utils/log.h   | 3 +++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/xbmc/utils/log.cpp b/xbmc/utils/log.cpp
+index 14e75b8..9bc2db6 100644
+--- a/xbmc/utils/log.cpp
++++ b/xbmc/utils/log.cpp
+@@ -273,6 +273,15 @@ Logger CLog::GetLoggerById(uint32_t component)
+ Logger CLog::GetLogger(const std::string& loggerName)
+ {
+   auto logger = spdlog::get(loggerName);
++  if (logger != nullptr)
++    return logger;
++
++  // Loggers are created on first use, so two threads can ask for the same new one at once (a component
++  // logger from the player and render threads, an add-on's settings, a web interface request). Both would
++  // find nothing and register the name, and spdlog throws for the second: the exception ends that thread.
++  // Look up again and create under one lock.
++  std::lock_guard lock(m_createLoggerMutex);
++  logger = spdlog::get(loggerName);
+   if (logger == nullptr)
+     logger = CreateLogger(loggerName);
+ 
+diff --git a/xbmc/utils/log.h b/xbmc/utils/log.h
+index 9cc6282..a3d46e5 100644
+--- a/xbmc/utils/log.h
++++ b/xbmc/utils/log.h
+@@ -30,6 +30,7 @@
+ #include "utils/IPlatformLog.h"
+ #include "utils/logtypes.h"
+ 
++#include <mutex>
+ #include <source_location>
+ #include <string>
+ #include <vector>
+@@ -179,6 +180,8 @@ private:
+   std::unique_ptr<IPlatformLog> m_platform;
+   std::shared_ptr<spdlog::sinks::dist_sink<std::mutex>> m_sinks;
+   Logger m_defaultLogger;
++  // makes looking up and creating a named logger one step: spdlog throws when a name is registered twice
++  std::mutex m_createLoggerMutex;
+ 
+   std::shared_ptr<spdlog::sinks::sink> m_fileSink;
+ 
+-- 
+2.53.0
+

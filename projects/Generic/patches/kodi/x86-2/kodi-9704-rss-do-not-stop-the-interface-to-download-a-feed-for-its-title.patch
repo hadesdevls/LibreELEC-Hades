@@ -1,0 +1,173 @@
+From ddd76fdaffccbf79c766fb97faee2e661d8aeecd Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:42:27 +0000
+Subject: [PATCH] [rss] Do not stop the interface to download a feed for its
+ title
+
+The title of an rss:// or rsss:// path is the one its feed gives
+(CUtil::GetTitleFromPath()), and when the feed was not listed within its
+time to live, it was downloaded on the calling thread. On the thread of
+the interface that is the interface without a frame for as long as the
+feed's server takes: a window that shows a feed without a title of its
+own (GUIMediaWindow labels it from its path), and the source dialog when
+it opens the browser or takes an rss:// path.
+
+On the thread of the interface, GetTitleFromPath() now takes the title
+of the feed as it was listed last, if that is still fresh
+(CRSSDirectory::GetCachedDirectory(), the cache that GetDirectory()
+already kept), and does not download it: a window that shows a feed has
+just listed it on a thread of its own, so that is the title a download
+would give. The source dialog needs the title at once (to know whether
+the source was named after its path): there it is made on a thread of
+its own for rss:// and rsss:// paths too, as for upnp://, while the
+interface waits with the busy dialog (CGUIDialogBusy::WaitDetached()).
+Other threads download as before.
+---
+ xbmc/Util.cpp                         | 12 +++++++++++-
+ xbmc/dialogs/GUIDialogMediaSource.cpp | 24 +++++++++++++----------
+ xbmc/filesystem/RSSDirectory.cpp      | 28 ++++++++++++++++-----------
+ xbmc/filesystem/RSSDirectory.h        |  6 ++++++
+ 4 files changed, 48 insertions(+), 22 deletions(-)
+
+diff --git a/xbmc/Util.cpp b/xbmc/Util.cpp
+index e660cf3..85b5a40 100644
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -73,6 +73,7 @@
+ #include "filesystem/UPnPDirectory.h"
+ #endif
+ #include "guilib/TextureManager.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "network/Network.h"
+ #include "network/NetworkFileItemClassify.h"
+ #include "platform/Environment.h"
+@@ -355,7 +356,16 @@ std::string CUtil::GetTitleFromPath(const CURL& url, bool bIsFolder /* = false *
+   {
+     CRSSDirectory dir;
+     CFileItemList items;
+-    if (dir.GetDirectory(url, items))
++    // Hades: on the thread of the interface, the feed is not downloaded for its title (a download
++    // there is the interface without a frame for as long as its server takes): the title is the one
++    // of the feed as it was listed last, if that is still fresh. A window that shows a feed has just
++    // listed it on a thread of its own, so that is the title it would download; a dialog that needs
++    // the title of a feed not listed yet asks for it on a thread of its own (CGUIDialogMediaSource).
++    const auto messenger = CServiceBroker::GetAppMessenger();
++    const bool listed = messenger && messenger->IsProcessThread()
++                            ? CRSSDirectory::GetCachedDirectory(url, items)
++                            : dir.GetDirectory(url, items);
++    if (listed)
+     {
+       const std::string& title{items.GetTitle()};
+       if (!title.empty())
+diff --git a/xbmc/dialogs/GUIDialogMediaSource.cpp b/xbmc/dialogs/GUIDialogMediaSource.cpp
+index 91bab0e..a238900 100644
+--- a/xbmc/dialogs/GUIDialogMediaSource.cpp
++++ b/xbmc/dialogs/GUIDialogMediaSource.cpp
+@@ -56,21 +56,25 @@ using namespace XFILE;
+ namespace
+ {
+ /*!
+- * \brief CUtil::GetTitleFromPath() with the interface going on while a UPnP server is looked for
+- * (Hades)
++ * \brief CUtil::GetTitleFromPath() with the interface going on while a server is asked for the
++ * title (Hades)
+  *
+  * The title of a upnp:// path is the name of its server, and a UPnP client that was not running
+  * (UPnP off in the settings, as by default) is started and given up to 5 s to find it
+- * (CUPnPDirectory::GetFriendlyName()): on the thread of the interface, up to 5 s without a frame
+- * when the source dialog opened the browser or took a path. That thread no longer waits for it,
+- * and the dialog needs the name at once (to know whether the source was named after its path):
+- * for a upnp:// path, on the thread of the interface, the title is made on a thread of its own
+- * while the interface waits with the busy dialog (CGUIDialogBusy::WaitDetached()). Back gives what
+- * the thread of the interface knows then, as when the server has not been found yet.
++ * (CUPnPDirectory::GetFriendlyName()); the title of an rss:// or rsss:// path is the one its feed
++ * gives, downloaded from its server. On the thread of the interface that was up to 5 s, or as long
++ * as the feed's server took, without a frame when the source dialog opened the browser or took a
++ * path. That thread no longer waits for either, and the dialog needs the title at once (to know
++ * whether the source was named after its path): for those paths, on the thread of the interface,
++ * the title is made on a thread of its own while the interface waits with the busy dialog
++ * (CGUIDialogBusy::WaitDetached()). Back gives what the thread of the interface knows then, as when
++ * the server has not been found or the feed not listed yet.
+  */
+ std::string GetTitleFromPathKeepingGuiAlive(const std::string& path)
+ {
+-  if (!CServiceBroker::GetAppMessenger()->IsProcessThread() || !CURL(path).IsProtocol("upnp"))
++  const CURL url{path};
++  if (!CServiceBroker::GetAppMessenger()->IsProcessThread() ||
++      (!url.IsProtocol("upnp") && !url.IsProtocol("rss") && !url.IsProtocol("rsss")))
+     return CUtil::GetTitleFromPath(path);
+ 
+   // the work owns all it uses: the wait may be cancelled before it ends
+@@ -79,7 +83,7 @@ std::string GetTitleFromPathKeepingGuiAlive(const std::string& path)
+                                     { *title = CUtil::GetTitleFromPath(path); }, 100, true))
+   {
+     CLog::Log(LOGINFO,
+-              "CGUIDialogMediaSource: the wait for the name of the server of {} was cancelled",
++              "CGUIDialogMediaSource: the wait for the title of {} from its server was cancelled",
+               CURL::GetRedacted(path));
+     return CUtil::GetTitleFromPath(path);
+   }
+diff --git a/xbmc/filesystem/RSSDirectory.cpp b/xbmc/filesystem/RSSDirectory.cpp
+index 0e86deb..a0422fe 100644
+--- a/xbmc/filesystem/RSSDirectory.cpp
++++ b/xbmc/filesystem/RSSDirectory.cpp
+@@ -582,22 +582,28 @@ static void ParseItem(CFileItem* item, tinyxml2::XMLElement* root, const std::st
+   }
+ }
+ 
++bool CRSSDirectory::GetCachedDirectory(const CURL& url, CFileItemList& items)
++{
++  std::string strPath(url.Get());
++  URIUtils::RemoveSlashAtEnd(strPath);
++  items.SetPath(strPath);
++  std::unique_lock lock(m_section);
++  const auto it = m_cache.find(strPath);
++  if (it == m_cache.end())
++    return false;
++  if (it->second > CDateTime::GetCurrentDateTime() && items.Load())
++    return true;
++  m_cache.erase(it);
++  return false;
++}
++
+ bool CRSSDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+ {
+   const std::string pathToUrl(url.Get());
+   std::string strPath(pathToUrl);
+   URIUtils::RemoveSlashAtEnd(strPath);
+-  std::map<std::string,CDateTime>::iterator it;
+-  items.SetPath(strPath);
+-  std::unique_lock lock(m_section);
+-  if ((it=m_cache.find(strPath)) != m_cache.end())
+-  {
+-    if (it->second > CDateTime::GetCurrentDateTime() &&
+-        items.Load())
+-      return true;
+-    m_cache.erase(it);
+-  }
+-  lock.unlock();
++  if (GetCachedDirectory(url, items))
++    return true;
+ 
+   CXBMCTinyXML2 xmlDoc;
+   if (!xmlDoc.LoadFile(strPath))
+diff --git a/xbmc/filesystem/RSSDirectory.h b/xbmc/filesystem/RSSDirectory.h
+index 8a98f6e..2da8864 100644
+--- a/xbmc/filesystem/RSSDirectory.h
++++ b/xbmc/filesystem/RSSDirectory.h
+@@ -30,6 +30,12 @@ namespace XFILE
+     bool ContainsFiles(const CURL& url) override;
+     CacheType GetCacheType(const CURL& url) const override { return CacheType::ONCE; }
+ 
++    /*! \brief Hades: the listing of a feed as GetDirectory() made it last, if that is still fresh
++     (within the time to live the feed gives), without asking its server
++     \return false if there is none
++     */
++    static bool GetCachedDirectory(const CURL& url, CFileItemList& items);
++
+   protected:
+     // key is path, value is cache invalidation date
+     static std::map<std::string,CDateTime> m_cache;
+-- 
+2.53.0
+

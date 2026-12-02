@@ -1,0 +1,159 @@
+From 2ba83157991fac2aee14630f1e4514ff8d3b6faf Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:11:18 +0000
+Subject: [PATCH] [VideoPlayer] Blu-ray: the colour keys of the remote reach a
+ BD-J menu
+
+libbluray gives the colour keys to a BD-J application (BD_VK_RED,
+BD_VK_GREEN, BD_VL_YELLOW and BD_VK_BLUE become VK_COLORED_KEY_0 to _3),
+and discs ask for them ("press the red button"), but Kodi never sent
+them: in a disc menu they kept their global meaning (TV channels,
+videos, music, pictures).
+
+In a disc menu (the VideoMenu keymap) red, green, yellow and blue of the
+remote and of a keyboard are now the actions Red, Green, Yellow and Blue.
+In a BD-J title they go to the disc. In any other disc menu - an HDMV
+menu, whose graphics controller ignores them, or a DVD menu - the player
+does what the key did there before: the action of the global keymap for
+the same button. The choice is made before the key goes to the thread
+that plays, so a key the disc does not take is never swallowed.
+---
+ system/keymaps/keyboard.xml                   |  4 +++
+ system/keymaps/remote.xml                     |  4 +++
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  | 21 ++++++++++++++
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  7 +++++
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 29 +++++++++++++++++++
+ 5 files changed, 65 insertions(+)
+
+diff --git a/system/keymaps/keyboard.xml b/system/keymaps/keyboard.xml
+index b7ce22b..c549602 100644
+--- a/system/keymaps/keyboard.xml
++++ b/system/keymaps/keyboard.xml
+@@ -672,6 +672,10 @@
+       <pagedown>SkipPrevious</pagedown>
+       <channel_up>SkipNext</channel_up>
+       <channel_down>SkipPrevious</channel_down>
++      <red>Red</red>
++      <green>Green</green>
++      <yellow>Yellow</yellow>
++      <blue>Blue</blue>
+     </keyboard>
+   </VideoMenu>
+   <OSDVideoSettings>
+diff --git a/system/keymaps/remote.xml b/system/keymaps/remote.xml
+index bdfbd4e..857c186 100644
+--- a/system/keymaps/remote.xml
++++ b/system/keymaps/remote.xml
+@@ -371,6 +371,10 @@
+       <play>Select</play>
+       <pageplus>SkipNext</pageplus>
+       <pageminus>SkipPrevious</pageminus>
++      <red>Red</red>
++      <green>Green</green>
++      <yellow>Yellow</yellow>
++      <blue>Blue</blue>
+     </remote>
+   </VideoMenu>
+   <OSDVideoSettings>
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 9f60809..f8f578b 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -2557,6 +2557,27 @@ void CDVDInputStreamBluray::UserInput(bd_vk_key_e vk)
+     TakeUserInputEvents();
+ }
+ 
++bool CDVDInputStreamBluray::TakesColourKeys() const
++{
++  return m_bd != nullptr && m_navmode && m_title && m_title->bdj == 1;
++}
++
++bool CDVDInputStreamBluray::ColourKey(int colour)
++{
++  // libbluray names them BD_VK_RED, BD_VK_GREEN, BD_VL_YELLOW and BD_VK_BLUE (keys.h); BD-J
++  // gives them to the application as VK_COLORED_KEY_0 to _3
++  static constexpr bd_vk_key_e keys[] = {BD_VK_RED, BD_VK_GREEN, BD_VL_YELLOW, BD_VK_BLUE};
++  if (colour < 0 || colour > 3 || !TakesColourKeys())
++    return false;
++  CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::ColourKey - {} to the BD-J application",
++            colour == 0   ? "red"
++            : colour == 1 ? "green"
++            : colour == 2 ? "yellow"
++                          : "blue");
++  UserInput(keys[colour]);
++  return true;
++}
++
+ void CDVDInputStreamBluray::TakeUserInputEvents()
+ {
+   // Hades: this is the thread of the application, while the one that plays reads the disc and
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 491e572..b6dd212 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -129,6 +129,13 @@ public:
+ 
+ 
+   void UserInput(bd_vk_key_e vk);
++  //! Hades: whether the colour keys of the remote are for the disc now: a disc in navigation mode
++  //! playing a BD-J title (its application may listen for them). The menus of HDMV have no use for
++  //! them: libbluray's graphics controller ignores them.
++  bool TakesColourKeys() const;
++  //! Hades: a colour key (0 red, 1 green, 2 yellow, 3 blue) to the disc, if it takes them now
++  //! (TakesColourKeys()); false if it was not given to it
++  bool ColourKey(int colour);
+   bool MouseMove(const CPoint &point);
+   bool MouseClick(const CPoint &point);
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 76c39f8..bfbd036 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -53,8 +53,10 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIUtils.h"
+ #include "guilib/StereoscopicsManager.h"
++#include "input/InputManager.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
++#include "input/keyboard/Key.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "jobs/JobQueue.h"
+ #include "messaging/ApplicationMessenger.h"
+@@ -7471,6 +7473,33 @@ bool CVideoPlayer::OnAction(const CAction &action)
+           pMenus->ActivateButton();
+         }
+         break;
++        case ACTION_TELETEXT_RED:
++        case ACTION_TELETEXT_GREEN:
++        case ACTION_TELETEXT_YELLOW:
++        case ACTION_TELETEXT_BLUE:
++        {
++          // Hades: in a disc menu the colour keys of the remote are "Red", "Green", "Yellow" and
++          // "Blue" (the VideoMenu keymap). They go to a disc that uses them (a BD-J title, whose
++          // application may ask for them); any other disc menu leaves them to what they did there
++          // before: the action of the global keymap for the same button, decided here, before the
++          // key goes to the thread that plays
++#if defined(HAVE_LIBBLURAY)
++          const auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInputStream);
++          if (bluray && bluray->TakesColourKeys())
++          {
++            THREAD_ACTION(action);
++            bluray->ColourKey(action.GetID() - ACTION_TELETEXT_RED);
++            return true;
++          }
++#endif
++          const CAction global = CServiceBroker::GetInputManager().GetAction(
++              -1, CKey(action.GetButtonCode(), 0u), false);
++          if (global.GetID() == ACTION_NONE)
++            return false;
++          CServiceBroker::GetAppMessenger()->PostMsg(TMSG_GUI_ACTION, WINDOW_INVALID, -1,
++                                                     static_cast<void*>(new CAction(global)));
++          return true;
++        }
+       case REMOTE_0:
+       case REMOTE_1:
+       case REMOTE_2:
+-- 
+2.53.0
+

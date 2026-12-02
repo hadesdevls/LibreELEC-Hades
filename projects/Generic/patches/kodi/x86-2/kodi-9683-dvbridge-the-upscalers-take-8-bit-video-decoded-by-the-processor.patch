@@ -1,0 +1,192 @@
+From c01993eaaf54fe6d27f604b49b35f4336455f92b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:35:53 +0000
+Subject: [PATCH] [DVBridge] The upscalers take 8-bit video decoded by the
+ processor
+
+The upscalers of the bridge (videoplayer.hadesupscaler*: RAVU lite, FSRCNNX, AiUpscale) took from
+CLinuxRendererGLES only a 10-bit 4:2:0 picture (CanUpscale(), RenderUpscaled()): an 8-bit one was drawn
+by Kodi's own scaling whatever the setting said, and the log gave "an 8-bit picture of the processor".
+On NVIDIA, where Kodi GBM decodes everything on the processor, that was all 8-bit video (H.264, MPEG-2,
+most SDR streams), while the same video decoded by VAAPI on AMD and Intel (NV12) took the upscaler.
+
+Now that the 8-bit planes are GL_R8 textures (the commit before), the renderer gives them to the bridge as
+a new layout, DVBRIDGE_YUV420P: three 8-bit planes, imported by dvbridge_gl_frame_import() as libplacebo
+planes of 8 bits (as the 8-bit NV12 of VAAPI is). Everything else is as for 10 bits: interlaced and 3D
+pictures, Kodi's brightness and contrast, a rotated picture and the size rule keep Kodi's way, and with
+the upscaler off (the default) nothing changes. Without OpenGL ES 3 (GL_LUMINANCE and GL_ALPHA planes)
+an 8-bit picture keeps Kodi's way, and the log says so.
+
+The 10-bit layouts and their numbers are unchanged (DVBRIDGE_YUV420P comes last); DVBridgeLayers.h names
+it. VAAPI's path (CRendererVAAPIGLES, NV12/P010) is not touched.
+
+Tested on the host (Mesa llvmpipe and zink on lavapipe): an 8-bit picture imported as DVBRIDGE_YUV420P
+from the renderer's GL_R8 planes and as NV12 draws the same floats x2 without an upscaler and with each of
+the five shaders of Kodi (8 294 400 values each, 0 differ), and each shader changes the picture.
+---
+ tools/dvbridge/dvbridge_gl_frame.c            |  1 +
+ tools/dvbridge/dvbridge_gl_frame.h            |  2 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           |  5 ++--
+ .../VideoRenderers/DVBridgeLayers.h           | 11 ++++----
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 25 ++++++++++++-------
+ .../VideoRenderers/LinuxRendererGLES.h        |  7 +++---
+ 6 files changed, 32 insertions(+), 19 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_gl_frame.c b/tools/dvbridge/dvbridge_gl_frame.c
+index 8a96b66..0db51ab 100644
+--- a/tools/dvbridge/dvbridge_gl_frame.c
++++ b/tools/dvbridge/dvbridge_gl_frame.c
+@@ -43,6 +43,7 @@ bool dvbridge_gl_frame_import(struct dvbridge_gl_frame *out, pl_gpu gpu,
+     case DVBRIDGE_P012: depth = 12; storage = 16; shift = 4; break;
+     case DVBRIDGE_P016: depth = storage = 16; shift = 0; break;
+     case DVBRIDGE_YUV420P10: depth = 10; storage = 16; shift = 0; planar = true; break;
++    case DVBRIDGE_YUV420P: depth = storage = 8; shift = 0; planar = true; break;
+     case DVBRIDGE_YUV444P10:
+         depth = 10; storage = 16; shift = 0; planar = true; subsampled = false; break;
+     default: return false;
+diff --git a/tools/dvbridge/dvbridge_gl_frame.h b/tools/dvbridge/dvbridge_gl_frame.h
+index a5ee0e2..65cfcb4 100644
+--- a/tools/dvbridge/dvbridge_gl_frame.h
++++ b/tools/dvbridge/dvbridge_gl_frame.h
+@@ -17,6 +17,8 @@
+ enum dvbridge_gl_layout {
+     DVBRIDGE_NV12, DVBRIDGE_P010, DVBRIDGE_P012, DVBRIDGE_P016,
+     DVBRIDGE_YUV420P10, DVBRIDGE_YUV444P10,
++    /* Hades: three 8-bit planes of 4:2:0 in GL_R8 textures (CLinuxRendererGLES, for the upscalers) */
++    DVBRIDGE_YUV420P,
+ };
+ struct dvbridge_gl_plane {
+     unsigned texture;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index afc6512..8c5e71d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -2242,8 +2242,9 @@ unsigned int CDVBridgeGLES::ContentMappingVideo()
+ }
+ 
+ // (DVBridgeLayers.h names the layouts of dvbridge_gl_layout in this order)
+-static_assert(DVBRIDGE_NV12 == 0 && DVBRIDGE_P010 == 1 && DVBRIDGE_P012 == 2 && DVBRIDGE_P016 == 3 &&
+-              DVBRIDGE_YUV420P10 == 4 && DVBRIDGE_YUV444P10 == 5);
++static_assert(DVBRIDGE_NV12 == 0 && DVBRIDGE_P010 == 1 && DVBRIDGE_P012 == 2 &&
++              DVBRIDGE_P016 == 3 && DVBRIDGE_YUV420P10 == 4 && DVBRIDGE_YUV444P10 == 5 &&
++              DVBRIDGE_YUV420P == 6);
+ 
+ namespace
+ {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeLayers.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeLayers.h
+index 94f35c7..f1808a6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeLayers.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeLayers.h
+@@ -47,7 +47,7 @@ namespace DVBRIDGE_LAYERS
+ {
+ 
+ //! One layer as the bridge has it: its size, the layout of its planes (dvbridge_gl_layout: NV12, P010,
+-//! P012, P016, YUV420P10, YUV444P10, in that order; -1 where it was not imported), the size of its luma and
++//! P012, P016, YUV420P10, YUV444P10, YUV420P, in that order; -1 where it was not imported), the size of its luma and
+ //! first chroma textures (0: none), and where its chroma sits
+ struct Shape
+ {
+@@ -96,15 +96,16 @@ inline std::string Format(const char* format, ...)
+ 
+ inline const char* LayoutName(int layout)
+ {
+-  static const char* const names[] = {"NV12", "P010", "P012", "P016", "YUV420P10", "YUV444P10"};
+-  return layout >= 0 && layout < 6 ? names[layout] : nullptr;
++  static const char* const names[] = {"NV12",      "P010",      "P012",   "P016",
++                                      "YUV420P10", "YUV444P10", "YUV420P"};
++  return layout >= 0 && layout < 7 ? names[layout] : nullptr;
+ }
+ 
+ //! The bits a sample of a layout holds
+ inline int LayoutBits(int layout)
+ {
+-  static const int bits[] = {8, 10, 12, 16, 10, 10};
+-  return layout >= 0 && layout < 6 ? bits[layout] : 0;
++  static const int bits[] = {8, 10, 12, 16, 10, 10, 8};
++  return layout >= 0 && layout < 7 ? bits[layout] : 0;
+ }
+ 
+ //! Whether the textures of a layer are of its size: the luma texture of the picture's, and the chroma
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 2fa2dbe..5008b01 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -1407,8 +1407,9 @@ bool CLinuxRendererGLES::WantsUpscale(const VideoPicture& picture, const char**
+   else if (m_videoSettings.m_Brightness != 50.0f || m_videoSettings.m_Contrast != 50.0f)
+     no = "Kodi's brightness or contrast of the video is not at its middle";
+   else if (!CanUpscale(picture))
+-    no = "this renderer cannot give the bridge the planes of this picture (an 8-bit picture of the "
+-         "processor, a 4:2:2 or 4:4:4 one, or a rotated one)";
++    no =
++        "this renderer cannot give the bridge the planes of this picture (a 4:2:2 or 4:4:4 one, an "
++        "8-bit one without OpenGL ES 3, or a rotated one)";
+   else
+     return !(WantsPlainMapping(picture) || WantsHdr10Adapt(picture));
+   if (why)
+@@ -1442,8 +1443,12 @@ bool CLinuxRendererGLES::WantsMappedUpscale(const VideoPicture& picture, const c
+ bool CLinuxRendererGLES::CanUpscale(const VideoPicture& picture) const
+ {
+   // the three planes that the renderer uploads for a 10-bit 4:2:0 picture of the processor, as for
+-  // Dolby Vision of the processor (DVCpuWhyNot(), without asking that it is Dolby Vision)
+-  return picture.videoBuffer && picture.videoBuffer->GetFormat() == AV_PIX_FMT_YUV420P10 &&
++  // Dolby Vision of the processor (DVCpuWhyNot(), without asking that it is Dolby Vision); Hades: or
++  // for an 8-bit one, in GL_R8 textures (CreatePlanarYUVTexture(): libplacebo cannot take GL_LUMINANCE
++  // and GL_ALPHA), which is every 8-bit video where Kodi decodes on the processor: all of it on NVIDIA
++  const AVPixelFormat format =
++      picture.videoBuffer ? picture.videoBuffer->GetFormat() : AV_PIX_FMT_NONE;
++  return (format == AV_PIX_FMT_YUV420P10 || (format == AV_PIX_FMT_YUV420P && m_planarR8)) &&
+          picture.iWidth >= 2 && picture.iHeight >= 2 && !(picture.iWidth % 2) &&
+          !(picture.iHeight % 2) &&
+          DVBRIDGE::SourceFitsRaster(static_cast<int>(picture.iWidth),
+@@ -1521,15 +1526,17 @@ void CLinuxRendererGLES::UpscaleColourOf(int idx, dvbridge_plain& plain) const
+ 
+ int CLinuxRendererGLES::RenderUpscaled(int idx)
+ {
+-  // a 10-bit 4:2:0 picture of the processor: its three planes (DVCpuPlanes() without asking that it
+-  // is Dolby Vision)
++  // a 4:2:0 picture of the processor: its three planes (DVCpuPlanes() without asking that it is Dolby
++  // Vision), of 10 bits in GL_R16 textures or of 8 bits in GL_R8 ones (CanUpscale())
+   auto* window =
+       dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+-  if (!window || idx < 0 || idx >= NUM_BUFFERS || m_format != AV_PIX_FMT_YUV420P10 ||
++  const bool eight = m_format == AV_PIX_FMT_YUV420P;
++  if (!window || idx < 0 || idx >= NUM_BUFFERS ||
++      (m_format != AV_PIX_FMT_YUV420P10 && !(eight && m_planarR8)) ||
+       m_textureTarget != GL_TEXTURE_2D || m_renderOrientation != 0 || !UploadTexture(idx))
+     return -1;
+   const CPictureBuffer& buffer = m_buffers[idx];
+-  if (buffer.image.bpp != 2)
++  if (buffer.image.bpp != (eight ? 1 : 2))
+     return -1;
+   CDVBridgeGLES::Layer layer{};
+   for (int p = 0; p < 3; ++p)
+@@ -1540,7 +1547,7 @@ int CLinuxRendererGLES::RenderUpscaled(int idx)
+     layer.planes[p] = {plane.id, static_cast<int>(plane.texwidth),
+                        static_cast<int>(plane.texheight)};
+   }
+-  layer.layout = DVBRIDGE_YUV420P10;
++  layer.layout = eight ? DVBRIDGE_YUV420P : DVBRIDGE_YUV420P10;
+   layer.width = m_sourceWidth;
+   layer.height = m_sourceHeight;
+   layer.chroma = buffer.doviChroma;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 8a8351f..26d44da 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -318,9 +318,10 @@ protected:
+   //! A picture that the bridge maps (to SDR, or adapted to the display) is mapped with the upscaler:
+   //! the settings give it one, and it is drawn large enough for its shaders to run. why: as above.
+   bool WantsMappedUpscale(const VideoPicture& picture, const char** why = nullptr) const;
+-  //! Whether this renderer can give the bridge the planes of the picture: a 10-bit 4:2:0 picture of
+-  //! the processor, three planes (as for Dolby Vision of the processor); CRendererVAAPIGLES, a VAAPI
+-  //! surface of 4:2:0 (NV12, P010, P012, P016)
++  //! Whether this renderer can give the bridge the planes of the picture: a 4:2:0 picture of the
++  //! processor, three planes: of 10 bits (as for Dolby Vision of the processor), or of 8 bits where
++  //! they are in GL_R8 textures (m_planarR8); CRendererVAAPIGLES, a VAAPI surface of 4:2:0 (NV12, P010,
++  //! P012, P016)
+   virtual bool CanUpscale(const VideoPicture& picture) const;
+   //! Draw the picture of buffer idx as it is, with the upscaler, by the bridge
+   //! \return as RenderPlainMapping(): 1 this picture, 0 the one before it, -1 nothing
+-- 
+2.53.0
+

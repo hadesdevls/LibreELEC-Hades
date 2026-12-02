@@ -1,0 +1,41 @@
+From 2a0775ca5ea055450bdfbfe81758a3c9e001f58a Mon Sep 17 00:00:00 2001
+From: Henrik Gramner <gramner@twoorioles.com>
+Date: Fri, 20 Nov 2026 13:47:21 +0100
+Subject: [PATCH] threading: Fix deadlock caused by a stale task queue scan
+ position
+
+When the slot of the oldest frame is reused, its frame context goes from
+being located before the cur pointer to being located after it without
+its task_cur_prev being cleared. reset_task_cur() assumes that frames
+located after the cur pointer don't have a saved scan position and returns
+early without clearing it, so subsequent scans of the task queue of the
+next frame decoded using that frame context could skip all of its tasks.
+This could result in all worker threads sleeping while the main thread is
+waiting for that frame to complete.
+
+This only happens after a decoding error. A frame normally finishes
+without a saved scan position, unless the frame is aborted in its INIT_CDF
+task (e.g. due to the input CDF being in an error state) after a scan has
+passed over that task while it was waiting for the CDF.
+
+Fix this by clearing the scan position when initializing a new frame.
+
+Upstream: https://code.videolan.org/videolan/dav1d/-/commit/2a0775ca5ea055450bdfbfe81758a3c9e001f58a
+(cherry picked from commit 2a0775ca5ea055450bdfbfe81758a3c9e001f58a)
+[Hades: without tests, which the archive does not have or is not built.]
+---
+ src/thread_task.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/thread_task.c b/src/thread_task.c
+index c2a47cd9cdab..b9a4da12c6e1 100644
+--- a/src/thread_task.c
++++ b/src/thread_task.c
+@@ -343,6 +343,7 @@ void dav1d_task_frame_init(Dav1dFrameContext *const f) {
+     const Dav1dContext *const c = f->c;
+ 
+     atomic_store(&f->task_thread.init_done, 0);
++    f->task_thread.task_cur_prev = NULL;
+     // schedule init task, which will schedule the remaining tasks
+     Dav1dTask *const t = &f->task_thread.init_task;
+     t->type = DAV1D_TASK_TYPE_INIT;

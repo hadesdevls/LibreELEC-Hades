@@ -1,0 +1,159 @@
+From a517eab53b314756e58f2c693cf4f49272d8c9a6 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:15:45 +0000
+Subject: [PATCH] ActiveAE: a stream made after its maker stopped waiting is
+ freed
+
+CActiveAE::MakeStream() waits ten seconds for the engine to make the
+stream. When the engine reads the request later (it was suspended for a
+display reset, or busy with its output), it made the stream all the same
+and its answer went nowhere: nobody had the stream to free it. It stayed
+in the engine for good, and while it was there every passthrough stream
+was refused.
+
+Message::Reply() now says whether the answer reached its sender: false
+for a synchronous message whose sender stopped waiting, decided under the
+lock under which the sender stops. Nothing used its result before. The
+engine frees a stream whose answer went nowhere as a player would free
+it, with a free on its data port: after the orders that making the stream
+sent on the control port, and without its clock from then on.
+
+Two tests of Reply() in TestActorProtocol.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 18 +++++++-
+ xbmc/utils/ActorProtocol.cpp                  |  6 ++-
+ xbmc/utils/ActorProtocol.h                    |  5 +++
+ xbmc/utils/test/TestActorProtocol.cpp         | 43 +++++++++++++++++++
+ 4 files changed, 69 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 8bde695..781b11f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -1049,7 +1049,23 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           stream = CreateStream(streamMsg);
+           if(stream)
+           {
+-            msg->Reply(CActiveAEDataProtocol::ACC, &stream, sizeof(CActiveAEStream*));
++            // Hades: MakeStream() waits ten seconds for the stream. One made after that has
++            // nobody to free it: it stayed for good, and a passthrough stream after it was refused
++            // (CreateStream()). It is freed as its player would free it: after the orders that its
++            // making sent (the control port goes first), and without its clock from now on
++            if (!msg->Reply(CActiveAEDataProtocol::ACC, &stream, sizeof(CActiveAEStream*)))
++            {
++              CLog::Log(LOGWARNING, "ActiveAE - a stream was made after its maker had stopped "
++                                    "waiting for it: it is freed");
++              if (stream->m_pClock)
++                stream->m_pClock->Release();
++              MsgStreamFree msgFree;
++              msgFree.stream = stream;
++              msgFree.finish = false;
++              m_dataPort.SendOutMessage(CActiveAEDataProtocol::FREESTREAM, &msgFree,
++                                        sizeof(MsgStreamFree));
++              return;
++            }
+             LoadSettings();
+             Configure();
+             if (!m_extError)
+diff --git a/xbmc/utils/ActorProtocol.cpp b/xbmc/utils/ActorProtocol.cpp
+index 5b685f1..50240d9 100644
+--- a/xbmc/utils/ActorProtocol.cpp
++++ b/xbmc/utils/ActorProtocol.cpp
+@@ -66,7 +66,9 @@ bool Message::Reply(int sig, void *data /* = NULL*/, size_t size /* = 0 */)
+ 
+   origin.Lock();
+ 
+-  if (!isSyncTimeout)
++  // (Hades) decided under the lock under which the sender stops waiting (SendOutMessageSync())
++  const bool delivered = !isSyncTimeout;
++  if (delivered)
+   {
+     Message *msg = origin.GetMessage();
+     msg->signal = sig;
+@@ -87,7 +89,7 @@ bool Message::Reply(int sig, void *data /* = NULL*/, size_t size /* = 0 */)
+   if (event)
+     event->Set();
+ 
+-  return true;
++  return delivered;
+ }
+ 
+ Protocol::~Protocol()
+diff --git a/xbmc/utils/ActorProtocol.h b/xbmc/utils/ActorProtocol.h
+index 7801d68..23cf4f1 100644
+--- a/xbmc/utils/ActorProtocol.h
++++ b/xbmc/utils/ActorProtocol.h
+@@ -64,6 +64,11 @@ public:
+   CEvent *event = nullptr;
+ 
+   void Release();
++  /*!
++   * \brief answers the message
++   * \return false where the answer goes nowhere: a synchronous message whose sender stopped
++   *         waiting for it (Hades)
++   */
+   bool Reply(int sig, void *data = nullptr, size_t size = 0);
+ 
+ private:
+diff --git a/xbmc/utils/test/TestActorProtocol.cpp b/xbmc/utils/test/TestActorProtocol.cpp
+index 483a11f..0bec51f 100644
+--- a/xbmc/utils/test/TestActorProtocol.cpp
++++ b/xbmc/utils/test/TestActorProtocol.cpp
+@@ -8,7 +8,10 @@
+ 
+ #include "utils/ActorProtocol.h"
+ 
++#include <atomic>
++#include <chrono>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -116,3 +119,43 @@ TEST(TestActorProtocol, PurgeInReturnsMessagesToFreeQueue)
+   msg->Release();
+   EXPECT_FALSE(protocol.ReceiveInMessage(&msg));
+ }
++
++TEST(TestActorProtocol, ReplyToASenderThatStoppedWaitingGoesNowhere)
++{
++  using namespace std::chrono_literals;
++  Protocol protocol("test");
++  Message* reply = nullptr;
++  EXPECT_FALSE(protocol.SendOutMessageSync(SIGNAL_A, &reply, 10ms));
++  EXPECT_EQ(nullptr, reply);
++
++  Message* msg;
++  ASSERT_TRUE(protocol.ReceiveOutMessage(&msg));
++  EXPECT_FALSE(msg->Reply(SIGNAL_B));
++  msg->Release();
++  EXPECT_FALSE(protocol.ReceiveInMessage(&msg));
++}
++
++TEST(TestActorProtocol, ReplyToAWaitingSenderIsDelivered)
++{
++  using namespace std::chrono_literals;
++  Protocol protocol("test");
++  std::atomic<bool> delivered{false};
++  std::thread answer(
++      [&protocol, &delivered]()
++      {
++        Message* msg;
++        while (!protocol.ReceiveOutMessage(&msg))
++          std::this_thread::sleep_for(1ms);
++        delivered = msg->Reply(SIGNAL_B);
++        msg->Release();
++      });
++
++  Message* reply = nullptr;
++  const bool answered = protocol.SendOutMessageSync(SIGNAL_A, &reply, 5s);
++  answer.join();
++  ASSERT_TRUE(answered);
++  ASSERT_NE(nullptr, reply);
++  EXPECT_EQ(SIGNAL_B, reply->signal);
++  reply->Release();
++  EXPECT_TRUE(delivered);
++}
+-- 
+2.53.0
+

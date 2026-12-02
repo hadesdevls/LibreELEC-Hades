@@ -1,0 +1,180 @@
+From 92eb2b1112a8bd0e4993fa220e008e66ec6bcd21 Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Tue, 1 Dec 2026 14:00:59 -0500
+Subject: [PATCH] e2fsck: fix quota and block accounting when deallocating a
+ bad inode in pass 2
+
+deallocate_inode() and deallocate_inode_block() in e2fsck/pass2.c had
+four accounting bugs when clearing a bad inode from
+e2fsck_process_bad_inode():
+
+1. The quota adjustment sat behind early "goto clear_inode" checks for
+   !ext2fs_inode_has_valid_blocks2() and EXT4_INLINE_DATA_FL.  Because
+   ext2fs_inode_has_valid_blocks2() returns false for bad-mode inodes,
+   devices, FIFOs, sockets, and fast symlinks, quota_data_inodes(-1)
+   only ran for invalid slow symlinks, leaving every other bad-inode
+   kind charged.
+
+2. Clearing file_acl in memory before calling
+   ext2fs_inode_has_valid_blocks2() could also misclassify an invalid
+   fast symlink with an xattr block (non-zero i_blocks, i_size == 0)
+   as having valid blocks, causing ext2fs_block_iterate3() to interpret
+   the symlink target bytes as block numbers.
+
+3. External xattr blocks were never credited to quota even though Pass 1
+   charges one cluster per referencing inode regardless of refcount.
+
+4. deallocate_inode_block() initialized del_block.last_cluster to 0
+   (colliding with cluster 0) and overwrote last_cluster for metadata
+   blocks (blockcnt < 0).  Because ext2fs_block_iterate3() is called
+   without BLOCK_FLAG_DEPTH_TRAVERSE, an extent leaf block between two
+   leaves that share a bigalloc cluster clobbered last_cluster, causing
+   the split cluster to be double-freed in ext2fs_block_alloc_stats2()
+   and double-credited in del_block.num.
+
+Compute quota eligibility and ext2fs_inode_has_valid_blocks2() before
+modifying file_acl, credit one cluster for any valid xattr block whose
+refcount is decremented, always call quota_data_inodes(..., -1) at
+clear_inode:, initialize del_block.last_cluster to ~(blk64_t)0, keep
+per-cluster deduplication for blockcnt >= 0 only, and pass
+BLOCK_FLAG_READ_ONLY to ext2fs_block_iterate3().
+
+Add a regression test (f_bad_inode_quota) covering all bad-inode kinds,
+sole and shared external xattr blocks, inline data, a bigalloc bad-mode
+file, and a bigalloc invalid slow symlink with a split cluster across
+extent leaves.
+
+(cherry picked from commit 92eb2b1112a8bd0e4993fa220e008e66ec6bcd21
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ e2fsck/pass2.c | 59 ++++++++++++++++++++++++++++++--------------------
+ 1 file changed, 35 insertions(+), 24 deletions(-)
+
+diff --git a/e2fsck/pass2.c b/e2fsck/pass2.c
+index 760ba08..bc8b4b1 100644
+--- a/e2fsck/pass2.c
++++ b/e2fsck/pass2.c
+@@ -1844,26 +1844,29 @@ struct del_block {
+  */
+ static int deallocate_inode_block(ext2_filsys fs,
+ 				  blk64_t	*block_nr,
+-				  e2_blkcnt_t blockcnt EXT2FS_ATTR((unused)),
++				  e2_blkcnt_t blockcnt,
+ 				  blk64_t ref_block EXT2FS_ATTR((unused)),
+ 				  int ref_offset EXT2FS_ATTR((unused)),
+ 				  void *priv_data)
+ {
+ 	struct del_block *p = priv_data;
+-	blk64_t cluster = EXT2FS_B2C(fs, *block_nr);
++	blk64_t cluster;
+ 
+ 	if (*block_nr == 0)
+ 		return 0;
+ 
+-	if (cluster == p->last_cluster)
+-		return 0;
+-
+-	p->last_cluster = cluster;
+ 	if ((*block_nr < fs->super->s_first_data_block) ||
+ 	    (*block_nr >= ext2fs_blocks_count(fs->super)))
+ 		return 0;
+ 
+-        ext2fs_block_alloc_stats2(fs, *block_nr, -1);
++	if (blockcnt >= 0) {
++		cluster = EXT2FS_B2C(fs, *block_nr);
++		if (cluster == p->last_cluster)
++			return 0;
++		p->last_cluster = cluster;
++	}
++
++	ext2fs_block_alloc_stats2(fs, *block_nr, -1);
+ 	p->num++;
+ 	return 0;
+ }
+@@ -1886,6 +1889,7 @@ static void deallocate_inode(e2fsck_t ctx, ext2_ino_t ino, char* block_buf)
+ 	struct problem_context	pctx;
+ 	__u32			count;
+ 	struct del_block	del_block;
++	int			charged, has_valid_blocks;
+ 
+ 	e2fsck_read_inode_full(ctx, ino, EXT2_INODE(&inode),
+ 			       sizeof(inode), "deallocate_inode");
+@@ -1898,6 +1902,11 @@ static void deallocate_inode(e2fsck_t ctx, ext2_ino_t ino, char* block_buf)
+ 	e2fsck_read_bitmaps(ctx);
+ 	ext2fs_inode_alloc_stats2(fs, ino, -1, LINUX_S_ISDIR(inode.i_mode));
+ 
++	charged = ctx->qctx &&
++		e2fsck_inode_counts_for_quota(fs, ino, EXT2_INODE(&inode));
++	has_valid_blocks = ext2fs_inode_has_valid_blocks2(fs,
++							  EXT2_INODE(&inode));
++
+ 	if (ext2fs_file_acl_block(fs, EXT2_INODE(&inode)) &&
+ 	    ext2fs_has_feature_xattr(fs->super)) {
+ 		pctx.errcode = ext2fs_adjust_ea_refcount3(fs,
+@@ -1906,21 +1915,24 @@ static void deallocate_inode(e2fsck_t ctx, ext2_ino_t ino, char* block_buf)
+ 		if (pctx.errcode == EXT2_ET_BAD_EA_BLOCK_NUM) {
+ 			pctx.errcode = 0;
+ 			count = 1;
+-		}
+-		if (pctx.errcode) {
++		} else if (pctx.errcode) {
+ 			pctx.blk = ext2fs_file_acl_block(fs, EXT2_INODE(&inode));
+ 			fix_problem(ctx, PR_2_ADJ_EA_REFCOUNT, &pctx);
+ 			ctx->flags |= E2F_FLAG_ABORT;
+ 			return;
+-		}
+-		if (count == 0) {
+-			ext2fs_block_alloc_stats2(fs,
+-				  ext2fs_file_acl_block(fs, EXT2_INODE(&inode)), -1);
++		} else {
++			if (charged)
++				quota_data_sub(ctx->qctx, &inode, ino,
++					       EXT2_CLUSTER_SIZE(fs->super));
++			if (count == 0)
++				ext2fs_block_alloc_stats2(fs,
++					ext2fs_file_acl_block(fs,
++						EXT2_INODE(&inode)), -1);
+ 		}
+ 		ext2fs_file_acl_block_set(fs, EXT2_INODE(&inode), 0);
+ 	}
+ 
+-	if (!ext2fs_inode_has_valid_blocks2(fs, EXT2_INODE(&inode)))
++	if (!has_valid_blocks)
+ 		goto clear_inode;
+ 
+ 	/* Inline data inodes don't have blocks to iterate */
+@@ -1936,9 +1948,9 @@ static void deallocate_inode(e2fsck_t ctx, ext2_ino_t ino, char* block_buf)
+ 
+ 	del_block.ctx = ctx;
+ 	del_block.num = 0;
+-	del_block.last_cluster = 0;
+-	pctx.errcode = ext2fs_block_iterate3(fs, ino, 0, block_buf,
+-					     deallocate_inode_block,
++	del_block.last_cluster = ~(blk64_t)0;
++	pctx.errcode = ext2fs_block_iterate3(fs, ino, BLOCK_FLAG_READ_ONLY,
++					     block_buf, deallocate_inode_block,
+ 					     &del_block);
+ 	if (pctx.errcode) {
+ 		fix_problem(ctx, PR_2_DEALLOC_INODE, &pctx);
+@@ -1946,15 +1958,14 @@ static void deallocate_inode(e2fsck_t ctx, ext2_ino_t ino, char* block_buf)
+ 		return;
+ 	}
+ 
+-	if (e2fsck_inode_counts_for_quota(fs, ino, EXT2_INODE(&inode))) {
+-		if (del_block.num > 0)
+-			quota_data_sub(ctx->qctx, &inode, ino,
+-				       del_block.num * EXT2_CLUSTER_SIZE(fs->super));
+-		quota_data_inodes(ctx->qctx, (struct ext2_inode_large *)&inode,
+-				  ino, -1);
+-	}
++	if (charged && del_block.num > 0)
++		quota_data_sub(ctx->qctx, &inode, ino,
++			       del_block.num * EXT2_CLUSTER_SIZE(fs->super));
+ 
+ clear_inode:
++	if (charged)
++		quota_data_inodes(ctx->qctx, &inode, ino, -1);
++
+ 	/* Inode may have changed by block_iterate, so reread it */
+ 	e2fsck_read_inode(ctx, ino, EXT2_INODE(&inode), "deallocate_inode");
+ 	e2fsck_clear_inode(ctx, ino, EXT2_INODE(&inode), 0, "deallocate_inode");

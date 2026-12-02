@@ -1,0 +1,62 @@
+From 4d271684387cbc82b8caf96ca3235584a4dfee18 Mon Sep 17 00:00:00 2001
+From: Theodore Ts'o <tytso@mit.edu>
+Date: Fri, 27 Nov 2026 23:04:26 -0500
+Subject: [PATCH] libext2fs: update i_blocks before repositioning in
+ extent_node_split()
+
+When extent_node_split() allocates and links a new extent tree block
+into the inode's extent tree, it called ext2fs_extent_goto2() to
+reposition the handle back to its original entry before updating
+i_blocks via ext2fs_iblk_add_blocks() and writing the inode.
+
+If ext2fs_extent_goto2() fails (for example, when splitting the root
+index node of a zero-length file, where the root's synthetic length
+derived from i_size is 0 so goto2 returns EXT2_ET_EXTENT_NOT_FOUND),
+the new extent tree block has already been allocated and hooked into
+the tree on disk, but i_blocks is never incremented, leaving i_blocks
+one block short.
+
+Move ext2fs_iblk_add_blocks() and ext2fs_write_inode() before the
+ext2fs_extent_goto2() call so that the on-disk block count always
+reflects the newly linked extent tree block, even if repositioning
+the handle fails.
+
+Add a unit test in tst_extents_cmds verifying that i_blocks is
+updated when splitting the root of a zero-length file (and when
+splitting at a last index entry starting at EOF).
+
+(cherry picked from commit 4d271684387cbc82b8caf96ca3235584a4dfee18
+ of the maint branch of https://github.com/tytso/e2fsprogs, without its tests)
+---
+ lib/ext2fs/extent.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/lib/ext2fs/extent.c b/lib/ext2fs/extent.c
+index 3400b81..3628326 100644
+--- a/lib/ext2fs/extent.c
++++ b/lib/ext2fs/extent.c
+@@ -1143,18 +1143,18 @@ static errcode_t extent_node_split(ext2_extent_handle_t handle,
+ 			goto done;
+ 	}
+ 
+-	/* get handle back to our original position */
+-	retval = ext2fs_extent_goto2(handle, orig_height, orig_lblk);
+-	if (retval)
+-		goto done;
+-
+-	/* new node hooked in, so update inode block count (do this here?) */
++	/* new node hooked in, so update inode block count */
+ 	ext2fs_iblk_add_blocks(handle->fs, handle->inode, 1);
+ 	retval = ext2fs_write_inode(handle->fs, handle->ino,
+ 				    handle->inode);
+ 	if (retval)
+ 		goto done;
+ 
++	/* get handle back to our original position */
++	retval = ext2fs_extent_goto2(handle, orig_height, orig_lblk);
++	if (retval)
++		goto done;
++
+ done:
+ 	if (newpath)
+ 		ext2fs_free_mem(&newpath);

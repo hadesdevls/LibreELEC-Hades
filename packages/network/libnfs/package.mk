@@ -5,7 +5,7 @@
 PKG_NAME="libnfs"
 PKG_VERSION="8.1.0"
 PKG_SHA256="7a8c39bed7678b84ac0ab4607b64b5ce44e14c1bbe463cc072314ff4e75754ae"
-PKG_LICENSE="LGPL-2.1-or-later"
+PKG_LICENSE="LGPL-2.1-or-later AND BSD-2-Clause"
 PKG_SITE="https://github.com/sahlberg/libnfs"
 PKG_URL="https://github.com/sahlberg/libnfs/archive/libnfs-${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="toolchain gnutls"

@@ -1,0 +1,54 @@
+From 29c510b0e2838de0700c95e7d85bd424689b785c Mon Sep 17 00:00:00 2001
+From: Nicos Panayides <nicosp@gmail.com>
+Date: Tue, 17 Nov 2026 08:19:04 +0200
+Subject: [PATCH] iso9660: don't read a short directory record past its block
+
+The loops over directory records read the fixed part of each record,
+33 bytes, even when _iso9660_dir_to_statbuf() rejects it for a length
+below that: file_flags decides whether a multi-extent file goes on.
+iso9660_check_dir_block_end() only checked that the record's own
+length stays within the block, so a record with a length from 1 to 32
+in the last bytes of a directory's last block made them read up to 24
+bytes past the directory buffer.
+
+Treat a record as long as its fixed part at least when checking for
+the end of the block. A short record elsewhere is still read and
+rejected as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+(cherry picked from commit 29c510b0e2838de0700c95e7d85bd424689b785c)
+---
+ lib/iso9660/iso9660_fs.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/lib/iso9660/iso9660_fs.c b/lib/iso9660/iso9660_fs.c
+index 2e14f7a..de0cacd 100644
+--- a/lib/iso9660/iso9660_fs.c
++++ b/lib/iso9660/iso9660_fs.c
+@@ -752,6 +752,8 @@ iso9660_iso_seek_read (const iso9660_t *p_iso, void *ptr, lsn_t start,
+ static bool
+ iso9660_check_dir_block_end(iso9660_dir_t *p_iso9660_dir, unsigned *offset)
+ {
++  unsigned int i_len;
++
+   if (!iso9660_get_dir_len(p_iso9660_dir))
+     {
+       /*
+@@ -766,8 +768,14 @@ iso9660_check_dir_block_end(iso9660_dir_t *p_iso9660_dir, unsigned *offset)
+       return true;
+     }
+ 
+-  if ((*offset + iso9660_get_dir_len(p_iso9660_dir) - 1) / ISO_BLOCKSIZE
+-      != *offset / ISO_BLOCKSIZE)
++  /* A record shorter than its fixed part is malformed, and callers
++     still read the fixed part: check that it fits in the block too,
++     or reading it at the end of the last block goes past the buffer. */
++  i_len = iso9660_get_dir_len(p_iso9660_dir);
++  if (i_len < sizeof(iso9660_dir_t))
++    i_len = sizeof(iso9660_dir_t);
++
++  if ((*offset + i_len - 1) / ISO_BLOCKSIZE != *offset / ISO_BLOCKSIZE)
+     {
+       /*
+ 	 Directory record spans over block limit.

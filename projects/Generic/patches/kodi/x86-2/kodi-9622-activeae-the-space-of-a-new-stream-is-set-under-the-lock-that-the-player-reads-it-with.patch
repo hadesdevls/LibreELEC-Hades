@@ -1,0 +1,41 @@
+From 72d1bc99f2f13463fb4f4612ccf8627da1cc2313 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:27:05 +0000
+Subject: [PATCH] ActiveAE: the space of a new stream is set under the lock
+ that the player reads it with
+
+Configure() sets m_streamSpace of a stream that it sets up, on the thread of the engine, while
+the player may already be asking for space with GetSpace() on its own thread, which reads it
+under m_streamLock. Nothing ordered the two: a data race, which is undefined behaviour in C++
+and which ThreadSanitizer reports in every test of the engine that makes a stream.
+
+Nothing showed of it so far: the value is set once per stream, before the engine gives the
+stream its first buffer, and until then GetSpace() multiplies it by no free buffers. It is set
+under m_streamLock now, as everything that GetSpace() reads is. The lock is taken once for each
+new stream, never on the path of the samples; the player holds it only in short getters that
+call nothing else, so the engine never waits on it for long, and the order of the locks does not
+change.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 119bfd7..a84cda8 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -1748,7 +1748,11 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+         // create buffer pool
+         (*it)->m_inputBuffers = std::make_unique<CActiveAEBufferPool>((*it)->m_format);
+         (*it)->m_inputBuffers->Create(MAX_CACHE_LEVEL*1000);
+-        (*it)->m_streamSpace = (*it)->m_format.m_frameSize * (*it)->m_format.m_frames;
++        {
++          // Hades: the player reads it (GetSpace()) on its own thread, under this lock
++          std::unique_lock lock((*it)->m_streamLock);
++          (*it)->m_streamSpace = (*it)->m_format.m_frameSize * (*it)->m_format.m_frames;
++        }
+ 
+         // if input format does not follow ffmpeg channel mask, we may need to remap channels
+         (*it)->InitRemapper();
+-- 
+2.53.0
+

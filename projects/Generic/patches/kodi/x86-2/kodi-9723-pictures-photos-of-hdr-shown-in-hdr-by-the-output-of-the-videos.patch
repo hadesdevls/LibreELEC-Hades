@@ -1,0 +1,1221 @@
+From 48ab6e5ebb42c3004fc59c0281d6c56c21fcf98b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:44:12 +0000
+Subject: [PATCH] [pictures] Photos of HDR shown in HDR, by the output of the
+ videos
+
+An AVIF or a HEIF whose picture is PQ or HLG was drawn by the slideshow as an 8-bit texture of the
+interface: FFmpegImage turned it into RGB with the matrix swscale takes by default and its transfer
+taken for sRGB, so it came out grey and washed out, and never in HDR. Such a photo is now a slide
+that the video player shows, as the slideshow already shows video slides: a still is made of it
+(pictures/HdrStill.cpp: the picture decoded by FFmpegImage, its grid put together, cropped, turned as
+its orientation says, made smaller only if it is larger than the display, 4:2:0 at 10 bits in its own
+colour, in a Matroska file of uncompressed video with its colour, mastering display and light levels,
+at the display's frame rate so that no mode changes), and it goes out as HDR10 or HLG where the display
+has HDR, mapped to SDR otherwise, and back to the interface's output when it ends. It stays for the
+slide time while the slideshow runs, and until the next is asked for otherwise; Back, Stop or the
+next slide stop it. A photo whose still cannot be made is drawn as before.
+
+pictures/HdrPicture.cpp looks at a photo's header once (its first 2 MB; a grid's first tile is
+decoded, since the tiles say no colour in the header). VideoPlayer keeps the times of these stills
+as it keeps those of the test patterns (m_hadesStills: no continuity correction, the wait for the end
+of the input, no stall for a picture that waits for its time).
+
+FFmpegImage: a single HEIF picture whose HEVC stream allows reordering (x265's default) was never
+returned, the decoder keeping it until drained; at the end of the file the decoder is drained.
+---
+ xbmc/cores/VideoPlayer/DVDStreamInfo.h |   3 +-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp |  25 +-
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |   2 +
+ xbmc/guilib/FFmpegImage.cpp            |  10 +
+ xbmc/guilib/FFmpegImage.h              |   4 +
+ xbmc/pictures/CMakeLists.txt           |   4 +
+ xbmc/pictures/GUIWindowSlideShow.cpp   |  91 +++++--
+ xbmc/pictures/HdrPicture.cpp           | 282 +++++++++++++++++++
+ xbmc/pictures/HdrPicture.h             |  36 +++
+ xbmc/pictures/HdrStill.cpp             | 363 +++++++++++++++++++++++++
+ xbmc/pictures/HdrStill.h               |  64 +++++
+ 11 files changed, 858 insertions(+), 26 deletions(-)
+ create mode 100644 xbmc/pictures/HdrPicture.cpp
+ create mode 100644 xbmc/pictures/HdrPicture.h
+ create mode 100644 xbmc/pictures/HdrStill.cpp
+ create mode 100644 xbmc/pictures/HdrStill.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.h b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+index 63192a8..947c01b 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+@@ -83,7 +83,8 @@ public:
+   bool vfr; // variable framerate
+   bool stills; // there may be odd still frames in video
+   //! Hades: the pictures are stills that wait for their time, an hour apart (the test patterns of
+-  //! /usr/share/hades/patterns): VideoPlayerVideo takes no wait for one as a stall
++  //! /usr/share/hades/patterns) or a slide away (the still of a photo of HDR, pictures/HdrPicture.h):
++  //! VideoPlayerVideo takes no wait for one as a stall
+   bool hadesStills{false};
+   int level; // encoder level of the stream reported by the decoder. used to qualify hw decoders.
+   int profile; // encoder profile of the stream reported by the decoder. used to qualify hw decoders.
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index ee91b5b..4ceea58 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -63,11 +63,12 @@
+ #include "interfaces/AnnouncementManager.h"
+ #include "jobs/JobQueue.h"
+ #include "messaging/ApplicationMessenger.h"
++#include "pictures/HdrPicture.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
+-#include "settings/Settings.h"
+ #include "settings/MediaSettings.h"
++#include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/Event.h"
+ #include "threads/SingleLock.h"
+@@ -933,6 +934,12 @@ bool IsHadesPatterns(const CFileItem& item)
+ {
+   return StringUtils::StartsWith(item.GetDynPath(), HADES_PATTERNS_FOLDER);
+ }
++
++// Hades: a file whose pictures stay as long as its times say (the test patterns, the still of a photo of HDR)
++bool IsHadesStills(const CFileItem& item)
++{
++  return IsHadesPatterns(item) || KODI::PICTURES::HDRPICTURE::IsStill(item.GetDynPath());
++}
+ } // unnamed namespace
+ 
+ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
+@@ -979,6 +986,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+   std::unique_lock itemLock(m_itemSection);
+   m_item = file;
+   m_hadesPatterns = IsHadesPatterns(m_item);
++  m_hadesStills = IsHadesStills(m_item);
+   m_hadesStillsDrained = false;
+   m_playerOptions = options;
+   itemLock.unlock();
+@@ -2542,8 +2550,9 @@ void CVideoPlayer::PlayLoop()
+       // patterns, after a seek near the end) are in the decoder and the renderer, waiting for their
+       // time an hour apart, and the queues are empty. Ending here would show them at once and stop:
+       // the player waits for the time of the end, as it plays (a seek, a stop or another file is
+-      // handled meanwhile), and then ends as any file does.
+-      if (m_hadesPatterns)
++      // handled meanwhile), and then ends as any file does. The same for the still of a photo of HDR:
++      // its two pictures are read at once, and it stays as long as its time says.
++      if (m_hadesStills)
+       {
+         // (once after each seek, as at the end of any file: the decoder gives the pictures that it
+         // keeps back, its frame threads' among them; ending is what waits)
+@@ -3942,8 +3951,8 @@ bool CVideoPlayer::CheckContinuity(CCurrentStream& current, DemuxPacket* pPacket
+   // Hades: the test patterns (the package hades-patterns) are pictures that stay on the screen an hour each, one
+   // after the other, and nothing else plays with them: their times are the file's. Without this, the jump of an
+   // hour to the next picture would be taken for a break in the stream and closed, and every pattern would be shown
+-  // for one frame.
+-  if (m_hadesPatterns)
++  // for one frame. The same for the still of a photo of HDR (pictures/HdrPicture.h): its picture again at the end.
++  if (m_hadesStills)
+     return false;
+ 
+   if( pPacket->dts == DVD_NOPTS_VALUE || current.dts == DVD_NOPTS_VALUE)
+@@ -4654,6 +4663,7 @@ void CVideoPlayer::HandleMessages()
+       std::unique_lock itemLock(m_itemSection);
+       m_item = msg.GetItem();
+       m_hadesPatterns = IsHadesPatterns(m_item);
++      m_hadesStills = IsHadesStills(m_item);
+       m_playerOptions = msg.GetOptions();
+       itemLock.unlock();
+       m_seekPending->Clear(); // (Hades)
+@@ -6563,8 +6573,9 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+   std::shared_ptr<CDVDInputStream::IMenus> pMenus = std::dynamic_pointer_cast<CDVDInputStream::IMenus>(m_pInputStream);
+   if(pMenus && pMenus->IsInMenu())
+     hint.stills = true;
+-  // Hades: the pictures of the test patterns wait for their time (VideoPlayerVideo)
+-  hint.hadesStills = m_hadesPatterns;
++  // Hades: the pictures of the test patterns and of the still of a photo of HDR wait for their time
++  // (VideoPlayerVideo)
++  hint.hadesStills = m_hadesStills;
+ 
+   if (hint.stereo_mode.empty())
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index ed14b10..38c8cfc 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -746,6 +746,8 @@ protected:
+   //! Hades: the item is one of the test patterns (/usr/share/hades/patterns): its pictures stay an hour each, and
+   //! a chapter back is the pattern before (CheckContinuity(), GetPreviousChapter())
+   std::atomic<bool> m_hadesPatterns{false};
++  //! Hades: its pictures stay as long as its times say: the test patterns, the still of a photo of HDR
++  std::atomic<bool> m_hadesStills{false};
+   //! Hades: the decoder of the test patterns was drained at the end of the input since the last flush
+   bool m_hadesStillsDrained{false};
+   CPlayerOptions m_playerOptions;
+diff --git a/xbmc/guilib/FFmpegImage.cpp b/xbmc/guilib/FFmpegImage.cpp
+index abc3baa..d3fd96d 100644
+--- a/xbmc/guilib/FFmpegImage.cpp
++++ b/xbmc/guilib/FFmpegImage.cpp
+@@ -570,6 +570,16 @@ AVFrame* CFFmpegImage::ExtractStreamFrame()
+       av_packet_unref(&pkt);
+ 
+     ret = av_read_frame(m_fctx, &pkt);
++    // Hades: the end of the file and no picture yet: a decoder that keeps pictures back for
++    // reordering (an HEVC picture whose stream allows B pictures, as x265 codes by default) gives
++    // it only when drained. Without this such a HEIF was "not loaded".
++    if (ret == AVERROR_EOF && avcodec_send_packet(m_codec_ctx, nullptr) >= 0 &&
++        avcodec_receive_frame(m_codec_ctx, frame) >= 0)
++    {
++      frame_decoded = 1;
++      ret = 0;
++      break;
++    }
+     if (ret < 0)
+     {
+       CLog::Log(LOGDEBUG, "Error [{}] while reading frame: {}", ret, strerror(AVERROR(ret)));
+diff --git a/xbmc/guilib/FFmpegImage.h b/xbmc/guilib/FFmpegImage.h
+index 21da42c..e777f2e 100644
+--- a/xbmc/guilib/FFmpegImage.h
++++ b/xbmc/guilib/FFmpegImage.h
+@@ -77,6 +77,10 @@ public:
+ 
+   std::shared_ptr<Frame> ReadFrame();
+ 
++  //! Hades: the picture decoded by LoadImageFromMemory(), as the decoder gave it (a grid put together, its crop
++  //! and display matrix kept): the stills of HDR photos are made of it (pictures/HdrPicture.cpp)
++  const AVFrame* GetDecodedFrame() const { return m_pFrame; }
++
+ private:
+   static void FreeIOCtx(AVIOContext** ioctx);
+   AVFrame* ExtractFrame();
+diff --git a/xbmc/pictures/CMakeLists.txt b/xbmc/pictures/CMakeLists.txt
+index c821df7..4cd17da 100644
+--- a/xbmc/pictures/CMakeLists.txt
++++ b/xbmc/pictures/CMakeLists.txt
+@@ -2,6 +2,8 @@ set(SOURCES GUIDialogPictureInfo.cpp
+             GUIViewStatePictures.cpp
+             GUIWindowPictures.cpp
+             GUIWindowSlideShow.cpp
++            HdrPicture.cpp
++            HdrStill.cpp
+             Picture.cpp
+             PictureFolderImageFileLoader.cpp
+             PictureInfoLoader.cpp
+@@ -16,6 +18,8 @@ set(HEADERS interfaces/ISlideShowDelegate.h
+             GUIViewStatePictures.h
+             GUIWindowPictures.h
+             GUIWindowSlideShow.h
++            HdrPicture.h
++            HdrStill.h
+             Picture.h
+             PictureFolderImageFileLoader.h
+             PictureInfoLoader.h
+diff --git a/xbmc/pictures/GUIWindowSlideShow.cpp b/xbmc/pictures/GUIWindowSlideShow.cpp
+index 54393d9..fbae17d 100644
+--- a/xbmc/pictures/GUIWindowSlideShow.cpp
++++ b/xbmc/pictures/GUIWindowSlideShow.cpp
+@@ -30,6 +30,7 @@
+ #include "input/mouse/MouseEvent.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "pictures/GUIViewStatePictures.h"
++#include "pictures/HdrPicture.h"
+ #include "pictures/PictureThumbLoader.h"
+ #include "pictures/SlideShowDelegator.h"
+ #include "playlists/PlayListTypes.h"
+@@ -48,6 +49,7 @@
+ #include "video/VideoFileItemClassify.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <algorithm>
+ #include <memory>
+ 
+ using namespace KODI;
+@@ -56,6 +58,20 @@ using namespace MESSAGING;
+ using namespace XFILE;
+ using namespace std::chrono_literals;
+ 
++namespace
++{
++// Hades: how long a photo of HDR stays when the slideshow does not run (until the next is asked for)
++constexpr int64_t HDR_PICTURE_BROWSING_MS = 8 * 3600 * 1000;
++
++// Hades: a slide that the video player shows: a video, or a photo of HDR (an AVIF or a HEIF of PQ or HLG,
++// pictures/HdrPicture.h), which goes out as HDR video does
++bool IsVideoSlide(const CFileItem& item)
++{
++  return IsVideo(item) || (!item.IsFolder() && PICTURES::HDRPICTURE::SignalOfFile(item.GetPath()) !=
++                                                   PICTURES::HDRSTILL::Signal::NONE);
++}
++} // unnamed namespace
++
+ #define MAX_ZOOM_FACTOR                     10
+ #define MAX_PICTURE_SIZE             2048*2048
+ 
+@@ -273,6 +289,21 @@ void CGUIWindowSlideShow::Reset()
+ 
+ void CGUIWindowSlideShow::OnDeinitWindow(int nextWindowID)
+ {
++  // Hades: the still of a photo of HDR plays only for the slideshow: leaving it (Back) stops it, as
++  // Stop does, so that the output goes back to what the interface shows
++  {
++    auto& components = CServiceBroker::GetAppComponents();
++    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++    if (appPlayer->IsPlayingVideo() &&
++        PICTURES::HDRPICTURE::IsStill(g_application.CurrentFileItem().GetDynPath()))
++    {
++      CLog::Log(LOGINFO, "HDR picture: the slideshow is left: its still is stopped");
++      appPlayer->ClosePlayer();
++      m_bPlayingVideo = false;
++      m_iVideoSlide = -1;
++    }
++  }
++
+   if (m_Resolution != CDisplaySettings::GetInstance().GetCurrentResolution())
+   {
+     //FIXME: Use GUI resolution for now
+@@ -485,13 +516,14 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+       {
+         CLog::Log(LOGERROR, "Error loading the current image {}: {}", m_iCurrentSlide,
+                   m_slides.at(m_iCurrentSlide)->GetPath());
+-        if (!IsVideo(*m_slides.at(m_iCurrentSlide)))
++        if (!IsVideoSlide(*m_slides.at(m_iCurrentSlide)))
+         {
+           // try next if we are in slideshow
+           CLog::Log(LOGINFO, "set image {} unplayable", m_slides.at(m_iCurrentSlide)->GetPath());
+           m_slides.at(m_iCurrentSlide)->SetProperty("unplayable", true);
+         }
+-        if (m_bLoadNextPic || (bSlideShow && !m_bPause && !IsVideo(*m_slides.at(m_iCurrentSlide))))
++        if (m_bLoadNextPic ||
++            (bSlideShow && !m_bPause && !IsVideoSlide(*m_slides.at(m_iCurrentSlide))))
+         {
+           // change to next item, wait loading.
+           m_iCurrentSlide = m_iNextSlide;
+@@ -506,7 +538,7 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+       CLog::Log(LOGERROR, "Error loading the next image {}: {}", m_iNextSlide,
+                 m_slides.at(m_iNextSlide)->GetPath());
+       // load next image failed, then skip to load next of next if next is not video.
+-      if (!IsVideo(*m_slides.at(m_iNextSlide)))
++      if (!IsVideoSlide(*m_slides.at(m_iNextSlide)))
+       {
+         CLog::Log(LOGINFO, "set image {} unplayable", m_slides.at(m_iNextSlide)->GetPath());
+         m_slides.at(m_iNextSlide)->SetProperty("unplayable", true);
+@@ -542,7 +574,7 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+     std::string picturePath = GetPicturePath(item.get());
+     if (!picturePath.empty())
+     {
+-      if (IsVideo(*item))
++      if (IsVideoSlide(*item))
+         CLog::Log(LOGDEBUG, "Loading the thumb {} for current video {}: {}", picturePath,
+                   m_iCurrentSlide, item->GetPath());
+       else
+@@ -574,7 +606,7 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+     std::string picturePath = GetPicturePath(item.get());
+     if (!picturePath.empty())
+     {
+-      if (IsVideo(*item))
++      if (IsVideoSlide(*item))
+         CLog::Log(LOGDEBUG, "Loading the thumb {} for next video {}: {}", picturePath, m_iNextSlide,
+                   item->GetPath());
+       else
+@@ -588,7 +620,7 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+     }
+   }
+ 
+-  bool bPlayVideo = IsVideo(*m_slides.at(m_iCurrentSlide)) && m_iVideoSlide != m_iCurrentSlide;
++  bool bPlayVideo = IsVideoSlide(*m_slides.at(m_iCurrentSlide)) && m_iVideoSlide != m_iCurrentSlide;
+   if (bPlayVideo)
+     bSlideShow = false;
+ 
+@@ -643,7 +675,7 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+       m_Image[1 - m_iCurrentPic]->SetTransitionTime(0,
+                                                     m_Image[m_iCurrentPic]->GetTransitionTime(1));
+       m_Image[1 - m_iCurrentPic]->Pause(!m_bSlideShow || m_bPause ||
+-                                        IsVideo(*m_slides.at(m_iNextSlide)));
++                                        IsVideoSlide(*m_slides.at(m_iNextSlide)));
+       m_Image[1 - m_iCurrentPic]->Process(currentTime, regions);
+     }
+     else // next pic isn't loaded.  We should hang around if it is in progress
+@@ -694,7 +726,7 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+       m_iCurrentSlide = m_iNextSlide;
+       m_iNextSlide    = GetNextSlide();
+ 
+-      bPlayVideo = IsVideo(*m_slides.at(m_iCurrentSlide)) && m_iVideoSlide != m_iCurrentSlide;
++      bPlayVideo = IsVideoSlide(*m_slides.at(m_iCurrentSlide)) && m_iVideoSlide != m_iCurrentSlide;
+     }
+     AnnouncePlayerPlay(m_slides.at(m_iCurrentSlide));
+ 
+@@ -714,7 +746,8 @@ void CGUIWindowSlideShow::Process(unsigned int currentTime, CDirtyRegionList &re
+   // render pass): MarkDirty every frame to keep the render pass running.
+   // D2P (video has its own hardware plane): video updates independently
+   // of the render pass.
+-  if (IsVideo(*m_slides.at(m_iCurrentSlide)) && appPlayer && !appPlayer->IsRenderingVideoLayer())
++  if (IsVideoSlide(*m_slides.at(m_iCurrentSlide)) && appPlayer &&
++      !appPlayer->IsRenderingVideoLayer())
+   {
+     MarkDirtyRegion();
+   }
+@@ -730,15 +763,15 @@ void CGUIWindowSlideShow::Render()
+   CGraphicContext& gfxCtx = CServiceBroker::GetWinSystem()->GetGfxContext();
+   // HDR video is drawn underneath the GUI, by the window below the slideshow
+   // (Hades: and SDR video of BT.2020 sent as it is: IsGuiComposite())
+-  const bool hdrVideo =
+-      IsVideo(*m_slides.at(m_iCurrentSlide)) && CServiceBroker::GetWinSystem()->IsGuiComposite();
++  const bool hdrVideo = IsVideoSlide(*m_slides.at(m_iCurrentSlide)) &&
++                        CServiceBroker::GetWinSystem()->IsGuiComposite();
+   gfxCtx.Clear(hdrVideo ? 0 : 0xff000000);
+ 
+   auto& components = CServiceBroker::GetAppComponents();
+   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+ 
+   // Keep the video's thumbnail up until its first frame
+-  if (IsVideo(*m_slides.at(m_iCurrentSlide)) && appPlayer->IsRenderingVideo())
++  if (IsVideoSlide(*m_slides.at(m_iCurrentSlide)) && appPlayer->IsRenderingVideo())
+   {
+     gfxCtx.SetViewWindow(0, 0, m_coordsRes.iWidth, m_coordsRes.iHeight);
+     gfxCtx.SetRenderingResolution(gfxCtx.GetVideoResolution(), false);
+@@ -775,7 +808,7 @@ void CGUIWindowSlideShow::Render()
+ 
+ void CGUIWindowSlideShow::RenderEx()
+ {
+-  if (IsVideo(*m_slides.at(m_iCurrentSlide)))
++  if (IsVideoSlide(*m_slides.at(m_iCurrentSlide)))
+   {
+     auto& components = CServiceBroker::GetAppComponents();
+     const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+@@ -936,7 +969,7 @@ bool CGUIWindowSlideShow::OnAction(const CAction &action)
+   case ACTION_PLAYER_PLAY:
+     if (m_slides.empty())
+       break;
+-    if (IsVideo(*m_slides.at(m_iCurrentSlide)))
++    if (IsVideoSlide(*m_slides.at(m_iCurrentSlide)))
+     {
+       if (!m_bPlayingVideo)
+       {
+@@ -1240,15 +1273,37 @@ void CGUIWindowSlideShow::Move(float fX, float fY)
+ bool CGUIWindowSlideShow::PlayVideo()
+ {
+   CFileItemPtr item = m_slides.at(m_iCurrentSlide);
+-  if (!item || !IsVideo(*item))
++  if (!item || !IsVideoSlide(*item))
+     return false;
+   CLog::Log(LOGDEBUG, "Playing current video slide {}", item->GetPath());
+   m_bPlayingVideo = true;
+   m_iVideoSlide = m_iCurrentSlide;
++  // Hades: a photo of HDR plays as a still made of it, for as long as a slide stays while the slideshow runs, and
++  // until the next is asked for otherwise; one whose still cannot be made is drawn as a picture
++  CFileItem play(*item);
++  if (!IsVideo(*item))
++  {
++    const int64_t hold =
++        m_bSlideShow && !m_bPause
++            ? int64_t{1000} *
++                  std::max(1, CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++                                  CSettings::SETTING_SLIDESHOW_STAYTIME))
++            : HDR_PICTURE_BROWSING_MS;
++    const std::string still = PICTURES::HDRPICTURE::MakeStillFile(item->GetPath(), hold);
++    if (still.empty())
++    {
++      PICTURES::HDRPICTURE::MarkFailed(item->GetPath());
++      m_bPlayingVideo = false;
++      m_iVideoSlide = -1;
++      return false;
++    }
++    play = CFileItem(still, false);
++    play.SetLabel(item->GetLabel());
++  }
+   // The clip plays inside the slideshow, so it mustn't switch the display mode like a film
+   const bool startWindowed = CMediaSettings::GetInstance().DoesMediaStartWindowed();
+   CMediaSettings::GetInstance().SetMediaStartWindowed(true);
+-  bool ret = g_application.PlayFile(*item, "");
++  bool ret = g_application.PlayFile(play, "");
+   CMediaSettings::GetInstance().SetMediaStartWindowed(startWindowed);
+   if (ret == true)
+     return true;
+@@ -1264,7 +1319,7 @@ bool CGUIWindowSlideShow::PlayVideo()
+ 
+ CSlideShowPic::DISPLAY_EFFECT CGUIWindowSlideShow::GetDisplayEffect(int iSlideNumber) const
+ {
+-  if (m_bSlideShow && !m_bPause && !IsVideo(*m_slides.at(iSlideNumber)))
++  if (m_bSlideShow && !m_bPause && !IsVideoSlide(*m_slides.at(iSlideNumber)))
+     return CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_SLIDESHOW_DISPLAYEFFECTS) ? CSlideShowPic::EFFECT_RANDOM : CSlideShowPic::EFFECT_NONE;
+   else
+     return CSlideShowPic::EFFECT_NO_TIMEOUT;
+@@ -1456,7 +1511,7 @@ void CGUIWindowSlideShow::GetCheckedSize(float width, float height, int &maxWidt
+ 
+ std::string CGUIWindowSlideShow::GetPicturePath(CFileItem *item)
+ {
+-  bool isVideo = IsVideo(*item);
++  bool isVideo = IsVideoSlide(*item);
+   std::string picturePath = item->GetDynPath();
+   if (isVideo)
+   {
+diff --git a/xbmc/pictures/HdrPicture.cpp b/xbmc/pictures/HdrPicture.cpp
+new file mode 100644
+index 0000000..a843343
+--- /dev/null
++++ b/xbmc/pictures/HdrPicture.cpp
+@@ -0,0 +1,282 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "HdrPicture.h"
++
++#include "ServiceBroker.h"
++#include "filesystem/File.h"
++#include "guilib/FFmpegImage.h"
++#include "settings/DisplaySettings.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/Resolution.h"
++#include "windowing/WinSystem.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <vector>
++
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/mem.h>
++}
++
++namespace KODI::PICTURES::HDRPICTURE
++{
++namespace
++{
++constexpr const char* STILL_PREFIX = "special://temp/hades-hdr-picture-";
++constexpr size_t PROBE_BYTES = 2 * 1024 * 1024;
++constexpr size_t SEEN_LIMIT = 4096;
++
++std::mutex g_lock;
++std::map<std::string, HDRSTILL::Signal> g_seen;
++int g_next = 0;
++
++std::string MimeOf(const std::string& path)
++{
++  const std::string ext = StringUtils::ToLower(URIUtils::GetExtension(path));
++  if (ext == ".avif")
++    return "image/avif";
++  if (ext == ".heic" || ext == ".heif")
++    return "image/heic";
++  return "";
++}
++
++struct Memory
++{
++  const uint8_t* data;
++  size_t size;
++  size_t pos;
++};
++
++int ReadMemory(void* opaque, uint8_t* buf, int size)
++{
++  auto* m = static_cast<Memory*>(opaque);
++  const size_t n = std::min(static_cast<size_t>(size), m->size - m->pos);
++  if (n == 0)
++    return AVERROR_EOF;
++  std::memcpy(buf, m->data + m->pos, n);
++  m->pos += n;
++  return static_cast<int>(n);
++}
++
++int64_t SeekMemory(void* opaque, int64_t offset, int whence)
++{
++  auto* m = static_cast<Memory*>(opaque);
++  if (whence == AVSEEK_SIZE)
++    return static_cast<int64_t>(m->size);
++  int64_t to = offset;
++  if ((whence & ~AVSEEK_FORCE) == SEEK_CUR)
++    to += static_cast<int64_t>(m->pos);
++  else if ((whence & ~AVSEEK_FORCE) == SEEK_END)
++    to += static_cast<int64_t>(m->size);
++  if (to < 0 || to > static_cast<int64_t>(m->size))
++    return -1;
++  m->pos = static_cast<size_t>(to);
++  return to;
++}
++
++HDRSTILL::Signal FirstTileSignal(AVFormatContext* fc)
++{
++  AVPacket* pkt = av_packet_alloc();
++  AVFrame* frame = av_frame_alloc();
++  HDRSTILL::Signal signal = HDRSTILL::Signal::NONE;
++  bool done = !pkt || !frame;
++  while (!done && av_read_frame(fc, pkt) >= 0)
++  {
++    const AVCodecParameters* par = fc->streams[pkt->stream_index]->codecpar;
++    if (par->codec_type == AVMEDIA_TYPE_VIDEO)
++    {
++      const AVCodec* codec = avcodec_find_decoder(par->codec_id);
++      AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
++      if (ctx && avcodec_parameters_to_context(ctx, par) >= 0 &&
++          avcodec_open2(ctx, codec, nullptr) >= 0 && avcodec_send_packet(ctx, pkt) >= 0 &&
++          avcodec_send_packet(ctx, nullptr) >= 0 && avcodec_receive_frame(ctx, frame) >= 0)
++        signal = HDRSTILL::SignalOf(frame);
++      avcodec_free_context(&ctx);
++      done = true;
++    }
++    av_packet_unref(pkt);
++  }
++  av_frame_free(&frame);
++  av_packet_free(&pkt);
++  return signal;
++}
++
++// the transfer of the picture as the file's header says it (its streams: the item, or the tiles of its grid)
++HDRSTILL::Signal Probe(const std::vector<uint8_t>& head, const std::string& mime)
++{
++  Memory m{head.data(), head.size(), 0};
++  constexpr int BUFFER = 64 * 1024;
++  auto* buffer = static_cast<unsigned char*>(av_malloc(BUFFER));
++  AVIOContext* io =
++      buffer ? avio_alloc_context(buffer, BUFFER, 0, &m, ReadMemory, nullptr, SeekMemory) : nullptr;
++  if (!io)
++  {
++    av_free(buffer);
++    return HDRSTILL::Signal::NONE;
++  }
++  AVFormatContext* fc = avformat_alloc_context();
++  HDRSTILL::Signal signal = HDRSTILL::Signal::NONE;
++  if (fc)
++  {
++    fc->pb = io;
++    const AVInputFormat* format = av_find_input_format(mime == "image/avif" ? "avif" : "heic");
++    if (avformat_open_input(&fc, nullptr, format, nullptr) == 0)
++    {
++      for (unsigned int i = 0; i < fc->nb_streams && signal == HDRSTILL::Signal::NONE; ++i)
++      {
++        const AVCodecParameters* par = fc->streams[i]->codecpar;
++        if (par->codec_type != AVMEDIA_TYPE_VIDEO)
++          continue;
++        if (par->color_trc == AVCOL_TRC_SMPTE2084)
++          signal = HDRSTILL::Signal::PQ;
++        else if (par->color_trc == AVCOL_TRC_ARIB_STD_B67)
++          signal = HDRSTILL::Signal::HLG;
++      }
++      // the tiles of a grid (HEIF, AVIF) carry no colour of their own in the header (the grid item has it):
++      // the first tile decoded says it, as the slideshow's canvas takes it (CFFmpegImage)
++      if (signal == HDRSTILL::Signal::NONE && fc->nb_stream_groups > 0 &&
++          fc->stream_groups[0]->type == AV_STREAM_GROUP_PARAMS_TILE_GRID)
++        signal = FirstTileSignal(fc);
++      avformat_close_input(&fc);
++    }
++    else
++      fc = nullptr; // (freed by avformat_open_input on failure)
++  }
++  av_freep(&io->buffer);
++  avio_context_free(&io);
++  return signal;
++}
++} // unnamed namespace
++
++HDRSTILL::Signal SignalOfFile(const std::string& path)
++{
++  const std::string mime = MimeOf(path);
++  if (mime.empty())
++    return HDRSTILL::Signal::NONE;
++  {
++    std::unique_lock lock(g_lock);
++    if (const auto it = g_seen.find(path); it != g_seen.end())
++      return it->second;
++  }
++  std::vector<uint8_t> head(PROBE_BYTES);
++  XFILE::CFile file;
++  ssize_t got = 0;
++  if (file.Open(path))
++  {
++    while (got < static_cast<ssize_t>(head.size()))
++    {
++      const ssize_t n = file.Read(head.data() + got, head.size() - got);
++      if (n <= 0)
++        break;
++      got += n;
++    }
++    file.Close();
++  }
++  head.resize(std::max<ssize_t>(got, 0));
++  const HDRSTILL::Signal signal = head.empty() ? HDRSTILL::Signal::NONE : Probe(head, mime);
++  if (signal != HDRSTILL::Signal::NONE)
++    CLog::Log(LOGINFO, "HDR picture: {} is a picture of {}: shown by the video player",
++              CURL::GetRedacted(path), HDRSTILL::SignalName(signal));
++  std::unique_lock lock(g_lock);
++  if (g_seen.size() >= SEEN_LIMIT)
++    g_seen.clear();
++  g_seen[path] = signal;
++  return signal;
++}
++
++void MarkFailed(const std::string& path)
++{
++  std::unique_lock lock(g_lock);
++  g_seen[path] = HDRSTILL::Signal::NONE;
++}
++
++bool IsStill(const std::string& path)
++{
++  return StringUtils::StartsWith(path, STILL_PREFIX);
++}
++
++std::string MakeStillFile(const std::string& path, int64_t holdMs)
++{
++  const auto start = std::chrono::steady_clock::now();
++  std::vector<uint8_t> data;
++  XFILE::CFile file;
++  if (file.LoadFile(path, data) <= 0)
++  {
++    CLog::Log(LOGERROR, "HDR picture: {} could not be read", CURL::GetRedacted(path));
++    return "";
++  }
++  CFFmpegImage image(MimeOf(path));
++  if (!image.LoadImageFromMemory(data.data(), static_cast<unsigned int>(data.size()), 0, 0) ||
++      !image.GetDecodedFrame())
++  {
++    CLog::Log(LOGERROR, "HDR picture: {} could not be decoded", CURL::GetRedacted(path));
++    return "";
++  }
++  const AVFrame* frame = image.GetDecodedFrame();
++  HDRSTILL::Options options;
++  const RESOLUTION_INFO desktop = CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP);
++  if (desktop.iWidth > 0 && desktop.iHeight > 0)
++  {
++    options.maxWidth = desktop.iWidth;
++    options.maxHeight = desktop.iHeight;
++  }
++  // the display's own rate, so that no mode is changed for a photo
++  const float fps = CServiceBroker::GetWinSystem()
++                        ? CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS()
++                        : 60.0f;
++  options.fpsNum = std::max(1, static_cast<int>(std::lround((fps > 1.0f ? fps : 60.0f) * 1000.0f)));
++  options.fpsDen = 1000;
++  options.holdMs = holdMs;
++  options.orientation =
++      image.Orientation() >= 1 && image.Orientation() <= 8 ? image.Orientation() : 1;
++  std::vector<uint8_t> still;
++  std::string why;
++  int width = 0, height = 0;
++  if (!HDRSTILL::Make(frame, options, still, why, &width, &height))
++  {
++    CLog::Log(LOGERROR, "HDR picture: {}: no still: {}", CURL::GetRedacted(path), why);
++    return "";
++  }
++  std::string out;
++  {
++    std::unique_lock lock(g_lock);
++    out = StringUtils::Format("{}{}.mkv", STILL_PREFIX, g_next);
++    g_next = 1 - g_next;
++  }
++  XFILE::CFile writer;
++  if (!writer.OpenForWrite(out, true) ||
++      writer.Write(still.data(), still.size()) != static_cast<ssize_t>(still.size()))
++  {
++    CLog::Log(LOGERROR, "HDR picture: {} could not be written", out);
++    writer.Close();
++    return "";
++  }
++  writer.Close();
++  CLog::Log(LOGINFO,
++            "HDR picture: {}: {} {}x{} (orientation {}) made {}x{} at {}/{} frames a second, shown "
++            "{} ms, in {} ms",
++            CURL::GetRedacted(path), HDRSTILL::SignalName(HDRSTILL::SignalOf(frame)), frame->width,
++            frame->height, options.orientation, width, height, options.fpsNum, options.fpsDen,
++            holdMs,
++            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
++                                                                  start)
++                .count());
++  return out;
++}
++} // namespace KODI::PICTURES::HDRPICTURE
+diff --git a/xbmc/pictures/HdrPicture.h b/xbmc/pictures/HdrPicture.h
+new file mode 100644
+index 0000000..aa27455
+--- /dev/null
++++ b/xbmc/pictures/HdrPicture.h
+@@ -0,0 +1,36 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: the photos of HDR in the slideshow (GUIWindowSlideShow): an AVIF or a HEIF whose picture is PQ or HLG is
++// shown by the video player, through the output of the videos (HDR10, HLG, or mapped to SDR where the display has no
++// HDR), from a still made of it (HdrStill.h); every other picture is drawn by the slideshow as before.
++
++#include "pictures/HdrStill.h"
++
++#include <cstdint>
++#include <string>
++
++namespace KODI::PICTURES::HDRPICTURE
++{
++//! The HDR signal of a picture file, as its header says (a look at its first 2 MB, kept for the path; a grid's first
++//! tile decoded): an AVIF or a HEIF of PQ or HLG; NONE for every other file, and for one whose still could not be made (MarkFailed())
++HDRSTILL::Signal SignalOfFile(const std::string& path);
++
++//! The still of a picture of HDR for the video player (special://temp/hades-hdr-picture-0.mkv or -1.mkv, in turn):
++//! decoded as the slideshow decodes it (CFFmpegImage: grids, rotation), at most the size of the display, the
++//! display's frame rate, shown for holdMs. Empty when it cannot be made (the reason in kodi.log).
++std::string MakeStillFile(const std::string& path, int64_t holdMs);
++
++//! The file is a still of a picture (VideoPlayer: its pictures stay, its time is the file's)
++bool IsStill(const std::string& path);
++
++//! The still of that picture could not be made: it is drawn as a picture from now on
++void MarkFailed(const std::string& path);
++} // namespace KODI::PICTURES::HDRPICTURE
+diff --git a/xbmc/pictures/HdrStill.cpp b/xbmc/pictures/HdrStill.cpp
+new file mode 100644
+index 0000000..aa0a5a7
+--- /dev/null
++++ b/xbmc/pictures/HdrStill.cpp
+@@ -0,0 +1,363 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "HdrStill.h"
++
++#include <algorithm>
++#include <cstring>
++#include <memory>
++
++extern "C"
++{
++#include <libavutil/imgutils.h>
++#include <libavutil/mastering_display_metadata.h>
++#include <libavutil/pixdesc.h>
++#include <libswscale/swscale.h>
++}
++
++namespace KODI::PICTURES::HDRSTILL
++{
++namespace
++{
++// ------------------------------------------------------------------------------------------- Matroska (RFC 9559)
++constexpr uint32_t EBML = 0x1A45DFA3, EBML_VERSION = 0x4286, EBML_READ_VERSION = 0x42F7,
++                   EBML_MAX_ID = 0x42F2, EBML_MAX_SIZE = 0x42F3, DOCTYPE = 0x4282,
++                   DOCTYPE_VERSION = 0x4287, DOCTYPE_READ_VERSION = 0x4285;
++constexpr uint32_t SEGMENT = 0x18538067, INFO = 0x1549A966, TIMESTAMP_SCALE = 0x2AD7B1,
++                   DURATION = 0x4489, MUXING_APP = 0x4D80, WRITING_APP = 0x5741;
++constexpr uint32_t TRACKS = 0x1654AE6B, TRACK_ENTRY = 0xAE, TRACK_NUMBER = 0xD7, TRACK_UID = 0x73C5,
++                   TRACK_TYPE = 0x83, FLAG_LACING = 0x9C, LANGUAGE = 0x22B59C, CODEC_ID = 0x86,
++                   DEFAULT_DURATION = 0x23E383;
++constexpr uint32_t VIDEO = 0xE0, PIXEL_WIDTH = 0xB0, PIXEL_HEIGHT = 0xBA, FLAG_INTERLACED = 0x9A,
++                   COLOUR_SPACE = 0x2EB524;
++constexpr uint32_t COLOUR = 0x55B0, MATRIX = 0x55B1, RANGE = 0x55B9, TRANSFER = 0x55BA,
++                   PRIMARIES = 0x55BB, MAX_CLL = 0x55BC, MAX_FALL = 0x55BD, MASTERING = 0x55D0,
++                   LUMINANCE_MAX = 0x55D9, LUMINANCE_MIN = 0x55DA;
++constexpr uint32_t MASTERING_XY[8] = {0x55D1, 0x55D2, 0x55D3, 0x55D4,
++                                      0x55D5, 0x55D6, 0x55D7, 0x55D8};
++constexpr uint32_t CLUSTER = 0x1F43B675, CLUSTER_TIMESTAMP = 0xE7, SIMPLE_BLOCK = 0xA3;
++constexpr uint32_t CUES = 0x1C53BB6B, CUE_POINT = 0xBB, CUE_TIME = 0xB3, CUE_TRACK_POSITIONS = 0xB7,
++                   CUE_TRACK = 0xF7, CUE_CLUSTER_POSITION = 0xF1;
++
++using Bytes = std::vector<uint8_t>;
++
++void PutId(Bytes& b, uint32_t id)
++{
++  int n = id > 0xFFFFFF ? 4 : id > 0xFFFF ? 3 : id > 0xFF ? 2 : 1;
++  for (int i = n - 1; i >= 0; --i)
++    b.push_back(static_cast<uint8_t>(id >> (8 * i)));
++}
++
++void PutSize(Bytes& b, uint64_t size)
++{
++  int n = 1;
++  while (n < 8 && size >= (uint64_t{1} << (7 * n)) - 1)
++    ++n;
++  const uint64_t v = (uint64_t{1} << (7 * n)) | size;
++  for (int i = n - 1; i >= 0; --i)
++    b.push_back(static_cast<uint8_t>(v >> (8 * i)));
++}
++
++Bytes El(uint32_t id, const Bytes& payload)
++{
++  Bytes b;
++  PutId(b, id);
++  PutSize(b, payload.size());
++  b.insert(b.end(), payload.begin(), payload.end());
++  return b;
++}
++
++Bytes Uint(uint32_t id, uint64_t v, int length = 0)
++{
++  Bytes p;
++  int n = length;
++  if (n == 0)
++    for (n = 1; n < 8 && (v >> (8 * n)) != 0; ++n)
++      ;
++  for (int i = n - 1; i >= 0; --i)
++    p.push_back(static_cast<uint8_t>(v >> (8 * i)));
++  return El(id, p);
++}
++
++Bytes Float(uint32_t id, double v)
++{
++  uint64_t bits;
++  std::memcpy(&bits, &v, sizeof bits);
++  return Uint(id, bits, 8);
++}
++
++Bytes Text(uint32_t id, const std::string& s)
++{
++  return El(id, Bytes(s.begin(), s.end()));
++}
++
++Bytes Cat(std::initializer_list<Bytes> parts)
++{
++  Bytes b;
++  for (const Bytes& p : parts)
++    b.insert(b.end(), p.begin(), p.end());
++  return b;
++}
++
++double Q(AVRational r)
++{
++  return r.den ? static_cast<double>(r.num) / r.den : 0.0;
++}
++
++// ------------------------------------------------------------------------------------------------ the picture
++struct Planes
++{
++  int w{0}, h{0};
++  std::vector<uint16_t> p[3]; // Y, Cb, Cr: 10 bits, 4:2:0
++};
++
++// the source sample (sx, sy) of the output sample (x, y) of a plane turned as an EXIF orientation says (1 to 8), the
++// source being sw x sh
++inline void Source(int o, int x, int y, int sw, int sh, int& sx, int& sy)
++{
++  switch (o)
++  {
++    case 2: // mirrored left to right
++      sx = sw - 1 - x, sy = y;
++      break;
++    case 3: // half a turn
++      sx = sw - 1 - x, sy = sh - 1 - y;
++      break;
++    case 4: // mirrored top to bottom
++      sx = x, sy = sh - 1 - y;
++      break;
++    case 5: // mirrored along the diagonal from the top left
++      sx = y, sy = x;
++      break;
++    case 6: // shown a quarter turn clockwise: the source's bottom left is the top left
++      sx = y, sy = sh - 1 - x;
++      break;
++    case 7: // mirrored along the other diagonal
++      sx = sw - 1 - y, sy = sh - 1 - x;
++      break;
++    case 8: // shown a quarter turn anticlockwise: the source's top right is the top left
++      sx = sw - 1 - y, sy = x;
++      break;
++    default:
++      sx = x, sy = y;
++      break;
++  }
++}
++
++void Turn(Planes& p, int o)
++{
++  if (o < 2 || o > 8)
++    return;
++  const bool swap = o >= 5;
++  Planes out;
++  out.w = swap ? p.h : p.w;
++  out.h = swap ? p.w : p.h;
++  for (int k = 0; k < 3; ++k)
++  {
++    const int sw = k ? p.w / 2 : p.w, sh = k ? p.h / 2 : p.h;
++    const int w = k ? out.w / 2 : out.w, h = k ? out.h / 2 : out.h;
++    out.p[k].resize(static_cast<size_t>(w) * h);
++    for (int y = 0; y < h; ++y)
++      for (int x = 0; x < w; ++x)
++      {
++        int sx, sy;
++        Source(o, x, y, sw, sh, sx, sy);
++        out.p[k][static_cast<size_t>(y) * w + x] = p.p[k][static_cast<size_t>(sy) * sw + sx];
++      }
++  }
++  p = std::move(out);
++}
++} // unnamed namespace
++
++Signal SignalOf(const AVFrame* frame)
++{
++  if (!frame)
++    return Signal::NONE;
++  if (frame->color_trc == AVCOL_TRC_SMPTE2084)
++    return Signal::PQ;
++  if (frame->color_trc == AVCOL_TRC_ARIB_STD_B67)
++    return Signal::HLG;
++  return Signal::NONE;
++}
++
++const char* SignalName(Signal signal)
++{
++  return signal == Signal::PQ ? "PQ" : signal == Signal::HLG ? "HLG" : "none";
++}
++
++bool Make(const AVFrame* frame,
++          const Options& options,
++          std::vector<uint8_t>& out,
++          std::string& why,
++          int* width,
++          int* height)
++{
++  out.clear();
++  if (SignalOf(frame) == Signal::NONE)
++  {
++    why = "the picture has no HDR signal";
++    return false;
++  }
++  const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
++  if (!desc ||
++      (desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_HWACCEL)) ||
++      desc->nb_components < 3)
++  {
++    why =
++        std::string("a picture of ") + (desc ? desc->name : "an unknown format") + " is not Y'CbCr";
++    return false;
++  }
++
++  // the crop (a grid's output size), on a reference of the frame
++  std::unique_ptr<AVFrame, void (*)(AVFrame*)> ref(av_frame_clone(frame),
++                                                   [](AVFrame* f) { av_frame_free(&f); });
++  if (!ref || av_frame_apply_cropping(ref.get(), AV_FRAME_CROP_UNALIGNED) < 0)
++  {
++    why = "the picture could not be cropped";
++    return false;
++  }
++  const int sw = ref->width, sh = ref->height;
++  if (sw < 2 || sh < 2 || options.maxWidth < 2 || options.maxHeight < 2)
++  {
++    why = "a picture too small";
++    return false;
++  }
++
++  // the size: that of the picture as it is seen (turned), made smaller to fit, never larger; even
++  const bool swap = options.orientation >= 5 && options.orientation <= 8;
++  const int vw = swap ? sh : sw, vh = swap ? sw : sh;
++  double scale = std::min({1.0, static_cast<double>(options.maxWidth) / vw,
++                           static_cast<double>(options.maxHeight) / vh});
++  int ow = std::max(2, static_cast<int>(vw * scale) & ~1),
++      oh = std::max(2, static_cast<int>(vh * scale) & ~1);
++  if (scale >= 1.0)
++  {
++    ow = vw & ~1;
++    oh = vh & ~1;
++  }
++  // (before the turn)
++  const int tw = swap ? oh : ow, th = swap ? ow : oh;
++
++  // Y'CbCr to Y'CbCr 4:2:0 at 10 bits, in the picture's own colour and range: nothing but the size and the depth
++  SwsContext* sws = sws_getContext(
++      sw, sh, static_cast<AVPixelFormat>(ref->format), tw, th, AV_PIX_FMT_YUV420P10LE,
++      SWS_LANCZOS | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, nullptr, nullptr, nullptr);
++  if (!sws)
++  {
++    why = std::string("no conversion from ") + desc->name;
++    return false;
++  }
++  const bool fullRange = ref->color_range == AVCOL_RANGE_JPEG;
++  {
++    int *inv, *table, srcRange, dstRange, brightness, contrast, saturation;
++    if (sws_getColorspaceDetails(sws, &inv, &srcRange, &table, &dstRange, &brightness, &contrast,
++                                 &saturation) >= 0)
++      sws_setColorspaceDetails(sws, inv, fullRange ? 1 : 0, table, fullRange ? 1 : 0, brightness,
++                               contrast, saturation);
++  }
++  Planes p;
++  p.w = tw;
++  p.h = th;
++  for (int k = 0; k < 3; ++k)
++    p.p[k].resize(k ? static_cast<size_t>(tw / 2) * (th / 2) : static_cast<size_t>(tw) * th);
++  uint8_t* dst[4] = {reinterpret_cast<uint8_t*>(p.p[0].data()),
++                     reinterpret_cast<uint8_t*>(p.p[1].data()),
++                     reinterpret_cast<uint8_t*>(p.p[2].data()), nullptr};
++  int dstStride[4] = {tw * 2, tw, tw, 0};
++  const int rows = sws_scale(sws, ref->data, ref->linesize, 0, sh, dst, dstStride);
++  sws_freeContext(sws);
++  if (rows != th)
++  {
++    why = "the conversion did not make the picture";
++    return false;
++  }
++  Turn(p, options.orientation);
++
++  // ---------------------------------------------------------------------------------------------- the file
++  const int fpsNum = std::max(1, options.fpsNum), fpsDen = std::max(1, options.fpsDen);
++  const uint64_t frameNs = (uint64_t{2} * 1000000000 * fpsDen + fpsNum) / (uint64_t{2} * fpsNum);
++  const int64_t hold = std::max<int64_t>(options.holdMs, 1);
++
++  Bytes colour = Cat({Uint(MATRIX, ref->colorspace), Uint(RANGE, fullRange ? 2 : 1),
++                      Uint(TRANSFER, ref->color_trc), Uint(PRIMARIES, ref->color_primaries)});
++  if (const AVFrameSideData* sd =
++          av_frame_get_side_data(ref.get(), AV_FRAME_DATA_CONTENT_LIGHT_LEVEL))
++  {
++    const auto* cll = reinterpret_cast<const AVContentLightMetadata*>(sd->data);
++    colour = Cat({colour, Uint(MAX_CLL, cll->MaxCLL), Uint(MAX_FALL, cll->MaxFALL)});
++  }
++  if (const AVFrameSideData* sd =
++          av_frame_get_side_data(ref.get(), AV_FRAME_DATA_MASTERING_DISPLAY_METADATA))
++  {
++    const auto* md = reinterpret_cast<const AVMasteringDisplayMetadata*>(sd->data);
++    if (md->has_primaries && md->has_luminance)
++    {
++      Bytes m;
++      const double xy[8] = {Q(md->display_primaries[0][0]), Q(md->display_primaries[0][1]),
++                            Q(md->display_primaries[1][0]), Q(md->display_primaries[1][1]),
++                            Q(md->display_primaries[2][0]), Q(md->display_primaries[2][1]),
++                            Q(md->white_point[0]),          Q(md->white_point[1])};
++      for (int i = 0; i < 8; ++i)
++        m = Cat({m, Float(MASTERING_XY[i], xy[i])});
++      m = Cat({m, Float(LUMINANCE_MAX, Q(md->max_luminance)),
++               Float(LUMINANCE_MIN, Q(md->min_luminance))});
++      colour = Cat({colour, El(MASTERING, m)});
++    }
++  }
++  // the FourCC of yuv420p10le in FFmpeg's raw formats (libavcodec/raw.c: 'Y', '3', 11, 10)
++  const Bytes fourcc = {'Y', '3', 11, 10};
++  const Bytes video =
++      El(VIDEO, Cat({Uint(PIXEL_WIDTH, p.w), Uint(PIXEL_HEIGHT, p.h), Uint(FLAG_INTERLACED, 2),
++                     El(COLOUR_SPACE, fourcc), El(COLOUR, colour)}));
++  const Bytes tracks =
++      El(TRACKS, El(TRACK_ENTRY, Cat({Uint(TRACK_NUMBER, 1), Uint(TRACK_UID, 1),
++                                      Uint(TRACK_TYPE, 1), Uint(FLAG_LACING, 0),
++                                      Text(LANGUAGE, "und"), Text(CODEC_ID, "V_UNCOMPRESSED"),
++                                      Uint(DEFAULT_DURATION, frameNs), video})));
++  const Bytes info = El(
++      INFO, Cat({Uint(TIMESTAMP_SCALE, 1000000), Text(MUXING_APP, "LibreELEC Hades"),
++                 Text(WRITING_APP, "LibreELEC Hades"),
++                 Float(DURATION, static_cast<double>(hold) + static_cast<double>(frameNs) / 1e6)}));
++  Bytes picture;
++  picture.reserve((p.p[0].size() + p.p[1].size() + p.p[2].size()) * 2 + 4);
++  picture.push_back(0x81); // track 1
++  picture.push_back(0x00); // at the cluster's time
++  picture.push_back(0x00);
++  picture.push_back(0x80); // a key frame
++  for (int k = 0; k < 3; ++k)
++    for (uint16_t v : p.p[k])
++    {
++      picture.push_back(static_cast<uint8_t>(v & 0xFF));
++      picture.push_back(static_cast<uint8_t>(v >> 8));
++    }
++  const Bytes block = El(SIMPLE_BLOCK, picture);
++  const Bytes c0 = El(CLUSTER, Cat({Uint(CLUSTER_TIMESTAMP, 0), block}));
++  const Bytes c1 = El(CLUSTER, Cat({Uint(CLUSTER_TIMESTAMP, static_cast<uint64_t>(hold)), block}));
++  // the cues: the position of each cluster from the start of the segment's data
++  const uint64_t pos0 = info.size() + tracks.size(), pos1 = pos0 + c0.size();
++  const Bytes cues = El(
++      CUES,
++      Cat({El(CUE_POINT, Cat({Uint(CUE_TIME, 0),
++                              El(CUE_TRACK_POSITIONS,
++                                 Cat({Uint(CUE_TRACK, 1), Uint(CUE_CLUSTER_POSITION, pos0, 8)}))})),
++           El(CUE_POINT,
++              Cat({Uint(CUE_TIME, static_cast<uint64_t>(hold)),
++                   El(CUE_TRACK_POSITIONS,
++                      Cat({Uint(CUE_TRACK, 1), Uint(CUE_CLUSTER_POSITION, pos1, 8)}))}))}));
++  const Bytes header =
++      El(EBML, Cat({Uint(EBML_VERSION, 1), Uint(EBML_READ_VERSION, 1), Uint(EBML_MAX_ID, 4),
++                    Uint(EBML_MAX_SIZE, 8), Text(DOCTYPE, "matroska"), Uint(DOCTYPE_VERSION, 4),
++                    Uint(DOCTYPE_READ_VERSION, 2)}));
++  out = Cat({header, El(SEGMENT, Cat({info, tracks, c0, c1, cues}))});
++  if (width)
++    *width = p.w;
++  if (height)
++    *height = p.h;
++  return true;
++}
++} // namespace KODI::PICTURES::HDRSTILL
+diff --git a/xbmc/pictures/HdrStill.h b/xbmc/pictures/HdrStill.h
+new file mode 100644
+index 0000000..9843004
+--- /dev/null
++++ b/xbmc/pictures/HdrStill.h
+@@ -0,0 +1,64 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: a photo of HDR (PQ or HLG: an AVIF or a HEIF; the HDR rendition of a JPEG with a gain map) shown by Kodi's
++// video player, through the same output as an HDR video: the decoded picture made a Matroska file of uncompressed
++// video, 10 bits 4:2:0, its colour as it is, shown at time 0 and again a while later, so that it stays on the screen
++// that long (VideoPlayer holds the pictures of a still: KODI::PICTURES::HDRSTILL::IsHeldStill()). Nothing of Kodi in
++// here but FFmpeg's types: the tests build it on the host (tools/regress/hdrstill).
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++extern "C"
++{
++#include <libavutil/frame.h>
++}
++
++namespace KODI::PICTURES::HDRSTILL
++{
++enum class Signal
++{
++  NONE,
++  PQ,
++  HLG
++};
++
++//! The HDR signal of a decoded picture: its transfer, PQ (SMPTE ST 2084) or HLG (ARIB STD-B67); NONE otherwise
++Signal SignalOf(const AVFrame* frame);
++const char* SignalName(Signal signal);
++
++struct Options
++{
++  int maxWidth{3840}; //!< the largest picture the output takes (never made larger)
++  int maxHeight{2160};
++  int fpsNum{
++      60}; //!< the frame rate the file says, that of the display: no change of mode for a photo
++  int fpsDen{1};
++  int64_t holdMs{5000}; //!< how long the picture stays
++  int orientation{1}; //!< EXIF orientation, 1 to 8 (1: as it is)
++};
++
++/*!
++ * \brief The picture as a Matroska file of one track of uncompressed video (V_UNCOMPRESSED, yuv420p10le): the
++ * cropped picture (a grid's crop applied), turned as its orientation says, made smaller to fit the output if it is
++ * larger (Lanczos, in its own colour: Y'CbCr to Y'CbCr, nothing converted), 4:2:0 at 10 bits; its colour (matrix,
++ * range, transfer, primaries) and, where the picture has them, its mastering display and light levels in the
++ * track's Colour. One picture at time 0 and the same at holdMs.
++ * \return false with the reason in why (a picture of no HDR signal, a size or format that cannot be made)
++ */
++bool Make(const AVFrame* frame,
++          const Options& options,
++          std::vector<uint8_t>& out,
++          std::string& why,
++          int* width = nullptr,
++          int* height = nullptr);
++} // namespace KODI::PICTURES::HDRSTILL
+-- 
+2.53.0
+

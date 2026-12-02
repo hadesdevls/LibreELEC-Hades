@@ -65,7 +65,8 @@
 #             #24: what the user chose wins while its device is there) and TestActiveAEKeptOutputs (the outputs kept
 #             lit for a sound: hades-keep-outputs, and the device of an output that the user chose), the Bluetooth logic
 #             of the LibreELEC settings add-on, its A/B comparison of native Dolby Vision and its frame packing card
-#             (LibreELEC-settings-9073, 9074, with stand-ins for Kodi), how often the player information is processed
+#             (LibreELEC-settings-9073, 9074, with stand-ins for Kodi; 1.3: its test pictures held for a projector,
+#             check_hold_test.py, 9115; a result or a report without a USB drive, check_nousb_test.py, 9116), how often the player information is processed
 #             (PlayerInfoRefresh.h; and in the source, info_refresh_src.py: every frame while a control of it animates,
 #             in both dialogs), the keys that open it while a video plays (keymap_check.py: a long press of Menu, and
 #             the short press of each key as before, in Kodi's default keymaps), the sentence of its overview and the
@@ -90,7 +91,9 @@
 #             them (chroma_step_test.cpp: CFlipChain), and in the source the bits of the GPU's timestamps, the choice
 #             of the measure, the pictures told and what kodi.log says (chroma_src_check.py); and GL_GPU_DISJOINT_EXT
 #             read once a frame and told to every reader of GPU times (gpu_disjoint_test.cpp: GpuDisjoint.h), read in
-#             one place of the source with a reader of its own for each (disjoint_src_check.py)
+#             one place of the source with a reader of its own for each (disjoint_src_check.py); and in the
+#             source the precision of the fragment shaders that draw video, highp wherever the GPU has it, and
+#             no highp where it has none in the shaders that build there (precision_src_check.py)
 #   stereo    Blu-ray 3D: the plane offsets (Kodi's TestBlurayOffsetMetadata with googletest; on the access units
 #             of a real MVC stream, an input) and the depth of a subtitle; the depth measured from a 3D
 #             video's two pictures (StereoDepth.cpp: pictures of known depth, the planner, five seconds of a film
@@ -167,7 +170,16 @@
 #             built with ProjectorLink.cpp), and in its source that its notices are made of translated strings
 #             (projector_src_check.py: ProjectorControl.cpp); 1.2.3: the anamorphic mode of a JVC (INVS) with the lens
 #             memory, the picture modes of the menus and of SDR in BT.2020 and DCI-P3 (KindOf()), and the player
-#             controls and subtitles inside a scope picture (SafeBand(), the slides of Estuary, CRenderManager)
+#             controls and subtitles inside a scope picture (SafeBand(), the slides of Estuary, CRenderManager);
+#             1.3 (list point 58, a JVC that did not answer now and then): nothing sent until the output has lasted
+#             3 s, its mode too, and a projector that locks onto a new signal asked again quietly
+#             (projector_settle_test.cpp: ProjectorPolicy.h; settle_src_check.py: ProjectorControl.cpp and the window
+#             system)
+#   surface   1.3 (list point 89): the window's surface made again while Kodi runs (gbm_surface_test.cpp, with
+#             GBMUtils.cpp, DRMFramebuffer.h and the destroy callback of DRMUtils.cpp, against a GBM and a libdrm of
+#             the test that destroy every buffer with the EGL surface as Mesa and NVIDIA's egl-gbm do): the old
+#             surface freed, nothing given back to a buffer that is gone, and the framebuffer on the screen closed,
+#             not removed, so that the plane keeps it (surface_src.py: CreateOutputSurface() marks it first)
 #   cefix     the fixes taken from CoreELEC's forks (CREDITS.md names them): Kodi's TestAEPackIEC61937,
 #             TestAEStreamParser and TestAEChannelLayout with googletest, built as a release build is (NDEBUG) with
 #             the sanitizers (the IEC 61937 packers, a DTS header without a channel arrangement, the top-back channels
@@ -192,6 +204,12 @@
 #             ELDs changed and are back as they were listed), and in the source the change of the devices of a driver or
 #             of the default device that takes the events of both kinds queued behind it and lists the outputs once for
 #             them, and the ELD events of ALSA and the engine's reset of the display (devchange/src_check.py)
+#   audio     the audio engine of the tree (CActiveAE, its sink, streams, buffers and threads) on a simulated device
+#             (audio/engine.h): the tests of the audio fronts of 1.3 and Kodi's own tests of the engine that no other
+#             stage runs, with address and undefined, and with thread sanitizers (audio/engine_build.sh, with FFmpeg of
+#             the recipe built for the host with each), the player's side (AudioSinkAE.cpp, DVDClock.cpp), and the
+#             mutants of the engine's fixes (mutants.py), each caught by its file of tests; and in the source, the
+#             audio thread of the video player while its stream is paused for the speed (audio/vpaudio_src_check.py)
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox), REGRESS_SOURCES
 # (libplacebo, FFmpeg, LibreELEC-settings) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -208,11 +226,12 @@ MUT="$RG_PY $H/mutate.py"
 CXX="g++ -std=c++20 -O1 -g -Wall -Wextra"
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=undefined"
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0} UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1}
-STAGES="existing policy window modes output linkdepth fix own ux overlay stereo capture chroma cefix setup projector permemory devchange"
+STAGES="existing policy window modes output linkdepth fix own ux overlay stereo capture chroma cefix setup projector permemory devchange video"
 SWIG_HADES_LINES=66 # the lines of the generated xbmcaddon module with the text of Hades' typemap
 IN=$RG_W/in
 VP=xbmc/cores/VideoPlayer/DVDCodecs/Video
 GB=xbmc/windowing/gbm
+STAGES="$STAGES audio" # (1.3: the audio engine, stage_audio below)
 
 kodi() { rg_kodi || rg_fail "no Kodi tree of $REGRESS_KODI_REF"; }
 inputs() { rg_inputs "$H/inputs-kodi-host.tsv" "$IN" > "$RG_W/logs/inputs.log" 2>&1; local e=$?; cat "$RG_W/logs/inputs.log"; return $e; }
@@ -328,6 +347,10 @@ build() {
              rg_bridge "$K" "$LP" "$FF" $S/window/eos_test.c $D/t || { cat $D/t.build.log; false; } ;;
       modelist) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB $S/modes/modelist_test.cpp -o $D/t ;;
       reslist-address|reslist-thread) $CXX ${WERR:-} -Wshadow -pthread -fsanitize=${t#reslist-} -I $X $S/modes/reslist_test.cpp -o $D/t ;;
+      # (a change to another resolution of the mode on the screen keeps the output: RESOLUTION_IN_PLACE, with the
+      # source of the tree; -DOLD_RULE, every change sets the mode again, must fail)
+      resinplace|resinplace-old-rule) $CXX $([ $t = resinplace ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow \
+                  $SAN -DKODI_TREE="\"$K\"" -I $X $S/modes/resinplace_test.cpp -o $D/t ;;
       dvahead|dvrepeatkeep|presentlag) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/${t}_test.cpp -o $D/t ;;
       dualmode|dualmode-table) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB -I $K/$GB/drm $S/output/dualmode_test.cpp -o $D/t ;;
       dvframetest|drmwake) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/${t}_test.cpp -o $D/t ;;
@@ -468,6 +491,80 @@ build() {
                   /usr/lib/x86_64-linux-gnu/libdrm.so.2 \
                   /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       fpcommit) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/stereo/fpcommit_test.cpp -o $D/t ;;
+      # (1.3: a drain of the decoder counts as data until its last picture is out, DrainProgress.h;
+      # -DOLD_RULE, CloseStream() and HasData() before, must fail)
+      drainprogress|drainprogress-old-rule) $CXX $([ $t = drainprogress ] && echo "${WERR:-}" || echo -DOLD_RULE) \
+                  -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X/cores/VideoPlayer $S/video/drainprogress_test.cpp -o $D/t ;;
+      # (1.3: the map of the parts of a file with jumps in its times, TimelineMap.h, and the source of the
+      # seek; the seeks in real files with FFmpeg run with the files of the front, timeline_test <dir>)
+      timeline) $CXX ${WERR:-} $SAN -DKODI_TREE="\"$K\"" -I $X/cores/VideoPlayer -DTIMELINE_NO_FFMPEG \
+                  $S/video/timeline_test.cpp -o $D/t ;;
+      # (1.3: Blu-ray graphics, 3D output, discs, playback; video/. The rule
+      # before each one carries, -DOLD_RULE, must fail)
+      bdimage|bdimage-old-rule) $CXX $([ $t = bdimage ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
+                  -I $X/cores/VideoPlayer/DVDInputStreams $S/video/bdimage_test.cpp -o $D/t ;;
+      # (bdpalette: not with -Werror, Kodi's DVDOverlay.h as it is)
+      bdpalette|bdpalette-old-rule) $CXX $([ $t = bdpalette ] || echo -DOLD_RULE) $SAN -DTARGET_POSIX -DTARGET_LINUX -I $X -I $X/platform/posix \
+                  $S/video/bdpalette_test.cpp -o $D/t ;;
+      # (1.3, point 104: the 3D mode in use named as it goes out, stereolabel)
+      stereoout|stereoout-old-rule|choice3d|choice3d-old-rule|hdr10refused|hdr10refused-old-rule|videohole|\
+videohole-old-rule|fpexit|fpexit-old-rule|queuelevel|queuelevel-old-rule|shiftkept|shiftkept-old-rule|stereolabel|\
+stereolabel-old-rule)
+        $CXX $(case $t in *-old-rule) echo -DOLD_RULE ;; *) echo "${WERR:-}" ;; esac) $SAN -DKODI_TREE="\"$K\"" -I $X \
+          $S/video/${t%-old-rule}_test.cpp -o $D/t ;;
+      chapter|chapter-old-rule) $CXX $([ $t = chapter ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -pthread \
+                  -DKODI_TREE="\"$K\"" -I $X $S/video/chapter_test.cpp -o $D/t ;;
+      chapter-tsan) $CXX ${WERR:-} -fsanitize=thread -pthread -DKODI_TREE="\"$K\"" -I $X $S/video/chapter_test.cpp \
+                  -o $D/t ;;
+      # (1.3, point 64: the 3D outputs as one choice; the rules of StereoOutputChoice.h and DRMStereo.h,
+      # the order of the lines of interlaced and the source; -DOLD_RULE, the rules of 1.2.3, must fail)
+      stereo64|stereo64-old-rule) $CXX $([ $t = stereo64 ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
+                  -DKODI_TREE="\"$K\"" -I $X $S/video/stereo64_test.cpp -o $D/t ;;
+      # (1.3: a change of the 3D drawing that leaves the output as it is goes in place, STEREO::InPlace();
+      # the average bitrate of the file, FileBitRate(); the log of the decoder of both views, SayWork(). -DOLD_RULE, the
+      # rules before, must fail)
+      stereoinplace|stereoinplace-old-rule|filebitrate|filebitrate-old-rule|mvwork|mvwork-old-rule)
+        $CXX $(case $t in *-old-rule) echo -DOLD_RULE ;; *) echo "${WERR:-}" ;; esac) $SAN -DKODI_TREE="\"$K\"" -I $X \
+          $S/video/${t%-old-rule}_test.cpp -o $D/t ;;
+      # (... interlaced: the lines interleaved by CStereoRowInterleave on Mesa, byte for byte; -DOLD_RULE, the frame
+      # sent as drawn, must fail)
+      interleave_gl|interleave_gl-old-rule) gles=$(glesinc) &&
+        $CXX $([ $t = interleave_gl ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -DHAS_GLES=3 -I $X -isystem $gles \
+          $S/video/interleave_gl_test.cpp $X/windowing/gbm/StereoRowInterleave.cpp \
+          /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
+      # (1.3, point 65: the plane offsets of a 3D Blu-ray asked with the offset each picture was read with,
+      # PtsOffsetHistory.h with the real offset store; the interface over a 3D video by the strength of its 3D
+      # effect; -DOLD_RULE, as before, must fail)
+      ptsoffset|ptsoffset-old-rule) $CXX $([ $t = ptsoffset ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
+                  -DTARGET_POSIX -DTARGET_LINUX -DKODI_TREE="\"$K\"" -I $X -I $X/platform/posix \
+                  $S/video/ptsoffset_test.cpp $X/cores/VideoPlayer/DVDDemuxers/BlurayOffsetMetadata.cpp \
+                  $X/platform/posix/threads/RecursiveMutex.cpp -o $D/t ;;
+      guidepth|guidepth-old-rule) $CXX $([ $t = guidepth ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
+                  -DKODI_TREE="\"$K\"" -I $X $S/video/guidepth_test.cpp -o $D/t ;;
+      fpdeep|fpdeep-old-rule) fp=$(fpinc) && $CXX $([ $t = fpdeep ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
+                  -I $X -isystem $fp/libdrm $S/video/fpdeep_test.cpp -o $D/t ;;
+      fpdeep_gl|fpdeep_gl-old-rule)
+        gles=$(glesinc) && fp=$(fpinc) &&
+          $CXX $SAN $([ $t = fpdeep_gl ] || echo -DOLD_RULE) -pthread -DHAS_GLES=3 -DHAS_GBM_MODIFIERS \
+            -I $S/stereo/fpstub -I $S/stereo/glstub -I $X -isystem $gles -isystem $fp -isystem $fp/libdrm \
+            $S/video/fpdeep_gl_test.cpp $X/windowing/gbm/OwnScanout.cpp /usr/lib/x86_64-linux-gnu/libgbm.so.1 \
+            /usr/lib/x86_64-linux-gnu/libdrm.so.2 \
+            /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
+      fpdeep_src|modechoice_src) cp $S/video/$t.py $D/t ;;
+      refclock) mkdir -p $D/inc && for h in ServiceBroker.h settings/Settings.h settings/SettingsComponent.h \
+                    utils/MathUtils.h utils/TimeUtils.h utils/log.h windowing/GraphicContext.h windowing/VideoSync.h \
+                    windowing/WinSystem.h threads/CriticalSection.h threads/Event.h threads/Thread.h; do
+                  mkdir -p $D/inc/$(dirname $h) && printf '#pragma once\n#include "%s"\n' "$S/video/refclock_stub/stubs.h" \
+                    > $D/inc/$h; done &&
+                $CXX $SAN -pthread -I $D/inc -I $X $S/video/refclock_test.cpp $X/cores/VideoPlayer/VideoReferenceClock.cpp \
+                  -o $D/t ;;
+      # (libbluray's headers of the sysroot alone, in a folder of their own; not with -Werror: Kodi's DVDInputStream.h as it is)
+      bdjstill|bdjstill-old-rule|bdjstill-no-rule2)
+        bd=$RG_SHARED/bdinc && mkdir -p $bd &&
+          ln -sfn $REGRESS_LE_BUILD/toolchain/x86_64-libreelec-linux-gnu/sysroot/usr/include/libbluray $bd/libbluray &&
+          $CXX $(case $t in bdjstill) echo "" ;; *-old-rule) echo -DOLD_RULE ;; *) echo -DNO_RULE2 ;; esac) $SAN \
+            -DHAVE_LIBBLURAY -DTARGET_POSIX -DTARGET_LINUX -DKODI_TREE="\"$K\"" -I $X -I $X/platform/posix -isystem $bd \
+            $S/video/bdjstill_test.cpp -o $D/t ;;
       # (1.2.3, the owner's RTX 4080 SUPER: the block-linear buffers that the GPU draws a frame-packed frame into, and
       # the copy of the processor in streaming stores; the kernel's rule from the patch, knlinc; not with -Werror, as
       # fpdumb_gl: OwnScanout.cpp as it is)
@@ -490,6 +587,23 @@ build() {
       display_lut_loader-tsan) $CXX ${WERR:-} -Wshadow -fsanitize=thread -pthread -I $X $H/display_lut_loader_test.cpp -o $D/t ;;
       lut_src) cp $H/lut_src_check.py $D/t ;;
       content_type-old-rule) $CXX $SAN -DOLD_RULE -I $X $H/content_type_test.cpp -o $D/t ;;
+      # (1.3: the primaries and the matrix of PQ or HLG that does not say them, utils/HdrColour.h; the rule before must
+      # fail)
+      hdr_colour|hdr_colour-old-rule) ff=$(ffinc) && $CXX $([ $t = hdr_colour ] && echo "${WERR:-}" || echo -DOLD_RULE) \
+                  -Wshadow $SAN -I $X -isystem $ff $H/hdr_colour_test.cpp -o $D/t ;;
+      # (1.3: what is said of a wait in vain for a buffer of the renderer, cores/VideoPlayer/BufferWait.h; the rule before,
+      # every one a warning, must fail)
+      buffer_wait|buffer_wait-old-rule) $CXX $([ $t = buffer_wait ] && echo "${WERR:-}" || echo -DOLD_RULE) \
+                  -Wshadow $SAN -I $X $H/buffer_wait_test.cpp -o $D/t ;;
+      # (1.3, point 98: the bitrate "now" after a pause or a seek, cores/VideoPlayer/LiveBitrateGap.h with Kodi's own
+      # BitstreamStats.cpp; the rule before, the window never started again, must fail)
+      live_bitrate|live_bitrate-old-rule) $CXX $([ $t = live_bitrate ] && echo "${WERR:-}" || echo -DOLD_RULE) \
+                  -Wshadow $SAN -I $X $H/live_bitrate_test.cpp $X/utils/BitstreamStats.cpp -o $D/t ;;
+      # (1.3, issue #33: the order in which the resources of the display are told of a loss and of its end,
+      # windowing/gbm/DispResourceList.h, with Kodi's CCriticalSection; with the header before, three checks of the
+      # order fail; not with -Werror: guilib/DispResource.h as it is)
+      disp_loss_order) $CXX -Wshadow $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I $X $H/disp_loss_order_test.cpp \
+                  $X/platform/posix/threads/RecursiveMutex.cpp -o $D/t ;;
       picture_defaults|subtitle_bars|info_refresh|verdict) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/${t}_test.cpp -o $D/t ;;
       # (Hades 1.2.3: the pictures left out before the first one of a video is shown, StartSkips.h; with the source of
       # RenderManager.cpp read where it takes it)
@@ -500,6 +614,10 @@ build() {
       # MeasuredLatency.h; with the source of WinSystemGbmGLESContext.cpp and RenderManager.cpp)
       measured_latency) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/measured_latency_test.cpp -o $D/t ;;
       lost_frames_src) cp $S/ux/lost_frames_src.py $D/t ;;
+      # (1.3: SDR in a wide container, DCI-P3 as well as BT.2020: the composite's flag)
+      sdrwide_src) cp $S/ux/sdrwide_src.py $D/t ;;
+      # (1.3: the key that opens the player information on its Dolby Vision page)
+      dvpage_src) cp $S/ux/dvpage_src.py $D/t ;;
       info_refresh_src) cp $S/ux/info_refresh_src.py $D/t ;;
       keymap_check) cp $S/ux/keymap_check.py $D/t ;;
       # (Kodi's file with stubs of its system_gl.h and utils/log.h, and the GLES headers of the build folder)
@@ -541,6 +659,21 @@ build() {
                       $X/cores/AudioEngine/Sinks/test/TestActiveAESuspendedChanges.cpp $RG_SHARED/gtest/main.o \
                       $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
       devchange-src) cp $S/devchange/src_check.py $D/t ;;
+      vpaudio-src) cp $S/audio/vpaudio_src_check.py $D/t ;;
+      # (1.3: the audio engine of the tree, CActiveAE with its sink, streams, buffers and threads, on the
+      # simulated device of audio/engine.h, with the tests of the audio fronts and Kodi's own of the engine, built by
+      # audio/engine_build.sh with FFmpeg of the recipe built for the host with the same sanitizer. audio-sinkae: the
+      # player's side, AudioSinkAE.cpp and DVDClock.cpp. audio-sync, -races, -remap, -sink, -seek_raw and -pause_pcm:
+      # one file of them, what the mutants of the engine run)
+      audio-asan|audio-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-} \
+                    "$(ff_audio ${t#audio-})" "$GT" $AUDIO_TESTS $AUDIO_KODI ;;
+      audio-sinkae-asan|audio-sinkae-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-sinkae-} \
+                    "$(ff_audio ${t#audio-sinkae-})" "$GT" -DHADES_ABORT_FOR_CLOSE engine_sinkae.cpp \
+                    cores/VideoPlayer/AudioSinkAE.cpp cores/VideoPlayer/DVDClock.cpp ;;
+      audio-sync|audio-remap|audio-sink|audio-seek_raw|audio-pause_pcm) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+                    "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
+      audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
+                    engine_races.cpp ;;
       edidpath) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/setup/edidpath_test.cpp -o $D/t ;;
       cachedefaults|cachedefaults-old-rule)
         $CXX $([ $t = cachedefaults ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN -I $X \
@@ -554,6 +687,7 @@ build() {
       chroma_src) cp $S/chroma/chroma_src_check.py $D/t ;;
       gpu_disjoint) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/chroma/gpu_disjoint_test.cpp -o $D/t ;;
       disjoint_src) cp $S/chroma/disjoint_src_check.py $D/t ;;
+      precision_src) cp $S/chroma/precision_src_check.py $D/t ;;
       chroma_shader) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" $S/chroma/chroma_shader_test.c -o $D/t                        /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm ;;
       copy_dither) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" -I $K/tools/dvbridge $S/chroma/copy_dither_test.c                      $K/tools/dvbridge/dvbridge_gl_pack.c -o $D/t                      /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm ;;
       projector_policy) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/projector/projector_policy_test.cpp \
@@ -561,6 +695,12 @@ build() {
       projector_link) $CXX ${WERR:-} -Wshadow $SAN -I $X/network $S/projector/projector_cli.cpp \
                         $X/network/ProjectorLink.cpp -o $D/cli && cp $S/projector/projector_link_test.py $D/t ;;
       projector_src) cp $S/projector/projector_src_check.py $D/t ;;
+      projector_settle) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/projector/projector_settle_test.cpp \
+                          $X/network/ProjectorLink.cpp -o $D/t ;;
+      settle_src) cp $S/projector/settle_src_check.py $D/t ;;
+      gbm_surface) dr=$(drminc) && fp=$(fpinc) && flag=$($RG_PY $S/surface/surface_src.py $K $D) &&
+                   $CXX ${WERR:-} -Wshadow $SAN -DHAS_GBM_MODIFIERS $flag -I $S/surface/stub -I $D -I $X -I $fp \
+                     -I $dr -I $dr/libdrm $S/surface/gbm_surface_test.cpp $X/windowing/gbm/GBMUtils.cpp -o $D/t ;;
       *) echo "no test $t"; false ;;
     esac
   } > "$D/build.log" 2>&1 < /dev/null
@@ -583,6 +723,7 @@ run() {
       cmp -s $H/ref/dualmode-table.txt $D/table.txt ;;
     strings) $RG_PY $D/t $K ;;
     src_check) $RG_PY $D/t $K ;;
+    fpdeep_src|modechoice_src) $RG_PY $D/t $K ;;
     eos) env $RG_GPU_ENV LP_NUM_THREADS=${LP_NUM_THREADS:-4} timeout 900 $D/t ;;
     render_refused) env $RG_GPU_ENV LP_NUM_THREADS=${LP_NUM_THREADS:-4} timeout 1200 $D/t $IN/BL_EL.mkv ;;
     drmconnector-*) ( cd $D && ./conn ${t#drmconnector-} ) ;;
@@ -597,6 +738,8 @@ run() {
         grep -q 'WARNING: ThreadSanitizer\|ERROR: AddressSanitizer' $D/race-$san.log && e=1
       done
       return $e ;;
+    # (1.3: the audio engine runs in real time; a report of ThreadSanitizer stops it)
+    audio-*) TSAN_OPTIONS="halt_on_error=1 report_signal_unsafe=0" timeout 3600 $D/t ;;
     swig) $RG_PY $D/t $K "$REGRESS_LE_BUILD" $D/out > $D/out.txt 2>&1; e=$?; cat $D/out.txt
       local n; n=$(sed -n 's/^lines with Hades text: //p' $D/out.txt)
       [ "$n" = "$SWIG_HADES_LINES" ] || echo "FAIL: lines with Hades text ${n:-none}, $SWIG_HADES_LINES expected"
@@ -608,18 +751,22 @@ run() {
     vrr_pacer) timeout 60 $D/t 10 ;;
     chroma_shader) env $RG_GPU_ENV timeout 600 $D/t $K ;;
     copy_dither) env $RG_GPU_ENV timeout 600 $D/t ;;
-    stereo-names|cefix-src|permemory-src|devchange-src) $RG_PY $D/t $K ;;
+    stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src) $RG_PY $D/t $K ;;
     edidpath) $D/t $IN/edid/lg-c5-direct.bin $IN/edid/lg-c5-sound-bar.bin $IN/edid/receiver-denon.bin \
                 $IN/edid/receiver-onkyo.bin $IN/edid/receiver-pioneer.bin -- $IN/edid/tv-lg-1.bin $IN/edid/tv-lg-2.bin \
                 $IN/edid/tv-lg-3.bin ;;
     cachedefaults*) $D/t $K ;;
     speakerplan) $D/t $K $IN/edid/lg-c5-direct.bin $IN/edid/lg-c5-sound-bar.bin $IN/edid/receiver-denon.bin \
                    $IN/edid/receiver-onkyo.bin $IN/edid/tv-lg-1.bin $IN/edid/lg-c5-tv-speakers.bin ;;
+    # (the CGBMDevice of the test is never freed, as Kodi's lives until the end: the deleter of the device)
+    gbm_surface) printf 'leak:CGBMUtils::CreateDevice\n' > $D/lsan.supp &&
+                 LSAN_OPTIONS=suppressions=$D/lsan.supp timeout 60 $D/t ;;
+    settle_src) $RG_PY $D/t $K ;;
     projector_link) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K ;;
-    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src) $RG_PY $D/t $K ;;
+    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|power_src|fpown_src|linkbad_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     *) $D/t ;;
@@ -649,6 +796,7 @@ pass_re() {
     pieces) echo '^PIECES PASSED' ;;
     aesink-same) echo 'SAME DONE' ;;
     aesink-race) echo '^race \(address\): 0 ThreadSanitizer reports, 0 AddressSanitizer errors' ;;
+    audio-*) echo '^\[  PASSED  \] [0-9]+ tests' ;;
     seek) echo '^PASSED: [0-9]+ passed, 0 failed' ;;
     speakers) echo '^SPEAKERS-TEST PASSED$' ;;
     speakerplan) echo '^SPEAKER-PLAN PASSED$' ;;
@@ -665,16 +813,46 @@ pass_re() {
     cefix-src) echo '^CEFIX-SRC PASSED$' ;;
     permemory-src) echo '^PERMEMORY-SRC PASSED$' ;;
     devchange-src) echo '^DEVCHANGE-SRC PASSED$' ;;
+    vpaudio-src) echo '^VPAUDIO-SRC PASSED$' ;;
     aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
     fpown_src) echo '^FPOWN-SRC PASSED$' ;;
+    bdimage*) echo '^BD-IMAGE PASSED' ;;
+    bdpalette*) echo '^BD-PALETTE PASSED' ;;
+    stereoout*) echo '^STEREO-OUT PASSED' ;;
+    stereolabel*) echo '^STEREO-LABEL PASSED' ;;
+    choice3d*) echo '^CHOICE-3D PASSED' ;;
+    hdr10refused*) echo '^HDR10-REFUSED PASSED' ;;
+    videohole*) echo '^VIDEO-HOLE PASSED' ;;
+    fpexit*) echo '^FP-EXIT PASSED' ;;
+    chapter*) echo '^CHAPTER PASSED' ;;
+    queuelevel*) echo '^QUEUE-LEVEL PASSED' ;;
+    fpdeep_gl*) echo '^0 failed$' ;;
+    stereo64*) echo '^STEREO-64 PASSED' ;;
+    stereoinplace*) echo '^STEREO-IN-PLACE PASSED' ;;
+    filebitrate*) echo '^FILE-BITRATE PASSED' ;;
+    mvwork*) echo '^MV-WORK PASSED' ;;
+    ptsoffset*) echo '^PTS-OFFSET PASSED' ;;
+    guidepth*) echo '^GUI-DEPTH PASSED' ;;
+    interleave_gl*) echo '^0 failed$' ;;
+    fpdeep_src) echo '^FPDEEP-SRC PASSED$' ;;
+    fpdeep*) echo '^FPDEEP-TEST PASSED' ;;
+    shiftkept*) echo '^SHIFT-KEPT PASSED' ;;
+    modechoice_src) echo '^MODECHOICE-SRC PASSED$' ;;
+    refclock) echo '^REFCLOCK-TEST PASSED' ;;
+    bdjstill*) echo '^BDJ-STILL PASSED' ;;
+    drainprogress*) echo '^DRAIN-PROGRESS PASSED' ;;
+    timeline) echo '^TIMELINE PASSED' ;;
     linkbad_src) echo '^LINKBAD-SRC PASSED$' ;;
     settings_resize*) echo '^[0-9]+ checks, 0 failed' ;;
-    vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type) echo '^PASSED$' ;;
+    resinplace) echo '^RES-IN-PLACE PASSED$' ;;
+    vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
     display_lut_loader|display_lut_loader-tsan) echo '^PASSED$' ;;
     lut_src) echo '^LUT-SRC PASSED$' ;;
     info_refresh_src) echo '^INFO-REFRESH-SRC PASSED$' ;;
     keymap_check) echo '^KEYMAP-CHECK PASSED$' ;;
     lost_frames_src) echo '^LOST-FRAMES-SRC PASSED$' ;;
+    sdrwide_src) echo '^SDRWIDE-SRC PASSED$' ;;
+    dvpage_src) echo '^DVPAGE-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
     picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
@@ -683,17 +861,22 @@ pass_re() {
     chroma_src) echo '^CHROMA-SRC PASSED$' ;;
     gpu_disjoint) echo '^GPU-DISJOINT PASSED$' ;;
     disjoint_src) echo '^DISJOINT-SRC PASSED$' ;;
+    precision_src) echo '^PRECISION-SRC PASSED$' ;;
     chroma_shader) echo '^CHROMA-SHADER PASSED$' ;;
     copy_dither) echo '^COPY-DITHER PASSED$' ;;
     projector_policy) echo '^PROJECTOR-POLICY PASSED$' ;;
     projector_link) echo '^PROJECTOR-LINK PASSED$' ;;
     projector_src) echo '^PROJECTOR-SRC PASSED$' ;;
+    projector_settle) echo '^PROJECTOR-SETTLE PASSED$' ;;
+    settle_src) echo '^SETTLE-SRC PASSED$' ;;
+    gbm_surface) echo '^GBM-SURFACE PASSED$' ;;
     *) echo '^ALL PASSED' ;;
   esac
 }
 fail_re() {
   case $1 in
     audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
+    audio-*) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     widths) echo 'OVER' ;;
     reachable*) echo '^WRONG' ;;
     *) echo '^FAIL' ;;
@@ -779,7 +962,7 @@ echo "Kodi tree: $KT ($(rg_kodi_commit 2> /dev/null | cut -c1-12))"
 
 stage_existing() {
   check settings_resize vrr settings_resize-tsan vrr_gui vrr_video vrr_pacer display_modes display_lut exact_rate video_size     picture_timing \
-    content_type display_lut_loader display_lut_loader-tsan lut_src
+    content_type display_lut_loader display_lut_loader-tsan lut_src hdr_colour buffer_wait live_bitrate disp_loss_order
   must_fail settings_resize-DOLD_RULE 11
   must_fail settings_resize-DIS_PLAYING_RULE 3
   must_fail settings_resize-DNO_SIGNAL 11
@@ -787,6 +970,12 @@ stage_existing() {
   must_fail vrr_video-old-rule 4
   # (the rule before: Kodi never set the content type; 9 checks and the verdict line)
   must_fail content_type-old-rule 10
+  # (the rule before: nothing taken for PQ or HLG without primaries or a matrix; 4 of its 10 checks and the verdict line)
+  must_fail hdr_colour-old-rule 5
+  # (the rule before: every wait in vain a warning; 7 of its 9 cause checks and the verdict line)
+  must_fail buffer_wait-old-rule 8
+  # (the rule before: the window never started again; 3 of its 7 checks and the verdict line)
+  must_fail live_bitrate-old-rule 4
   mutants settings_resize vrr vrr_gui vrr_video display_modes display_lut exact_rate video_size picture_timing content_type \
     display_lut_loader lut_src
   mutants_clean
@@ -806,7 +995,8 @@ stage_window() {
   mutants_clean
 }
 stage_modes() {
-  check modelist reslist-address reslist-thread
+  check modelist reslist-address reslist-thread resinplace
+  must_fail resinplace-old-rule 8
   local t
   for t in reslist-address reslist-thread; do
     grep -q 'the way before: exit [1-9][0-9]*; [1-9][0-9]* sanitizer reports' $RG_W/logs/$t.log &&
@@ -885,7 +1075,7 @@ stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
   check fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src
+    verdict lost_frames_src sdrwide_src dvpage_src
   mutants fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
     verdict lost_frames_src
   mutants_clean
@@ -990,6 +1180,38 @@ PY
       rg_item check-fp.without-9113 FAILED "it passes without 9113"
   else rg_item check-fp.without-9113 FAILED "9113 does not reverse"; fi
   rg_rm $S/without-9113
+  # Hades: (1.3) test pictures held 45 seconds for a projector or a video processor (LibreELEC-settings-9115: hades_check.py
+  # and hades_check_ui.py with stand-ins for Kodi on a clock of their own), and the same with 9115 reversed, which must fail
+  L=$RG_W/logs/check-hold.log
+  rg_log "$L" $RG_PY $H/ux/check_hold_test.py $S/src/resources/lib
+  rg_item check-hold "$(rg_say "$(rg_pass "$L" '^ALL PASSED$')")" "$(rg_rest "$(rg_pass "$L" '^ALL PASSED$')") ($(grep -c '^ok:' $L) ok)"
+  rg_fresh $S/without-9115 && cp -a $S/src/. $S/without-9115/
+  L=$RG_W/logs/check-hold.without-9115.log
+  for later in $(settings_after 9115); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9115 < "$later" || rg_item check-hold.without-9115 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9115 < "$(ls $S/le/$P/patches/LibreELEC-settings-9115-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/check_hold_test.py $S/without-9115/resources/lib
+    [ "$(rg_exit $L)" != 0 ] && rg_item check-hold.without-9115 PASSED "it fails without 9115: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
+      rg_item check-hold.without-9115 FAILED "it passes without 9115"
+  else rg_item check-hold.without-9115 FAILED "9115 does not reverse"; fi
+  rg_rm $S/without-9115
+  # Hades: (1.3) a result or a report without a USB drive: where it is kept and how to take it over the network
+  # (LibreELEC-settings-9116, with stand-ins for Kodi), and the same with 9116 reversed, which must fail
+  L=$RG_W/logs/check-nousb.log
+  rg_log "$L" $RG_PY $H/ux/check_nousb_test.py $S/src/resources/lib
+  rg_item check-nousb "$(rg_say "$(rg_pass "$L" '^ALL PASSED$')")" "$(rg_rest "$(rg_pass "$L" '^ALL PASSED$')") ($(grep -c '^ok:' $L) ok)"
+  rg_fresh $S/without-9116 && cp -a $S/src/. $S/without-9116/
+  L=$RG_W/logs/check-nousb.without-9116.log
+  for later in $(settings_after 9116); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9116 < "$later" || rg_item check-nousb.without-9116 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9116 < "$(ls $S/le/$P/patches/LibreELEC-settings-9116-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/check_nousb_test.py $S/without-9116/resources/lib
+    [ "$(rg_exit $L)" != 0 ] && rg_item check-nousb.without-9116 PASSED "it fails without 9116: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
+      rg_item check-nousb.without-9116 FAILED "it passes without 9116"
+  else rg_item check-nousb.without-9116 FAILED "9116 does not reverse"; fi
+  rg_rm $S/without-9116
   # Hades: the card "3D: HDR" of Check this setup (hades_check.py and hades_check_ui.py of LibreELEC-settings-9097,
   # with stand-ins for Kodi; the file of each display's answer against Kodi's Stereo3DVideo.h), and the same with 9097
   # reversed, which must fail
@@ -1070,10 +1292,34 @@ stage_stereo() {
     fpcommit guifbo_gl fallback2d pc3d dirtyeyes r3d libasspar
   mutants_clean
 }
+# (1.3) Blu-ray graphics, the 3D output (side by side as chosen, the colour of 3D, the
+# 10-bit frame-packed buffers and one change of the link, "no 3D" after frame packing), the video hole in a window,
+# chapters, the level of a queue, Shift+Print Screen, the choice of the display mode, the display's clock, a BD-J
+# title at a still; the last pictures of a drain, the seek in a file with jumps in its times;
+# the 3D outputs as one choice: interlaced for passive TVs, side by side with each eye whole; the depth of 3D Blu-ray
+# subtitles across a clip change, the interface over a 3D video by its strength; a change of the 3D
+# drawing that leaves the output as it is goes in place, the average bitrate of the file, the log of the decoder of
+# both views; the 3D mode in use named as it goes out (frame packing) by the list of 3D modes, the
+# setting and JSON-RPC. Each rule before must fail ("exit":
+# its test exits with an error)
+stage_video() {
+  check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
+    fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress timeline stereo64 interleave_gl \
+    ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel
+  local t
+  for t in bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter queuelevel fpdeep fpdeep_gl \
+    shiftkept bdjstill drainprogress stereo64 interleave_gl ptsoffset guidepth stereoinplace filebitrate mvwork \
+    stereolabel; do
+    must_fail $t-old-rule exit
+  done
+  must_fail bdjstill-no-rule2 exit
+  mutants fpdeep_src modechoice_src refclock
+  mutants_clean
+}
 stage_chroma() {
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
-  check chroma_step chroma_src chroma_shader copy_dither gpu_disjoint disjoint_src
-  mutants chroma_step chroma_src chroma_shader copy_dither gpu_disjoint disjoint_src
+  check chroma_step chroma_src chroma_shader copy_dither gpu_disjoint disjoint_src precision_src
+  mutants chroma_step chroma_src chroma_shader copy_dither gpu_disjoint disjoint_src precision_src
   mutants_clean
 }
 
@@ -1186,8 +1432,16 @@ stage_setup() {
 
 # the network control of a projector (xbmc/network/Projector*): its policy, and its protocols against simulators
 stage_projector() {
-  check projector_policy projector_link projector_src
-  mutants projector_policy projector_link projector_src
+  check projector_policy projector_link projector_src projector_settle settle_src
+  mutants projector_policy projector_link projector_src projector_settle settle_src
+  mutants_clean
+}
+
+# 1.3: the window's surface made again while Kodi runs (GBMUtils.cpp, DRMFramebuffer.h, DRMUtils.cpp)
+STAGES="$STAGES surface"
+stage_surface() {
+  check gbm_surface
+  mutants gbm_surface
   mutants_clean
 }
 
@@ -1197,6 +1451,54 @@ stage_permemory() {
   [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
   check permemory permemory-src
   mutants permemory permemory-src
+  mutants_clean
+}
+
+# (1.3) the audio engine, audio/: the tests of the audio fronts with the real engine on a simulated device
+# (audio/engine.h: when each frame plays, what the engine says of it), and Kodi's tests of the engine that no other
+# stage runs, with address and undefined, and with thread sanitizers; the mutants put back a rule that a fix of the
+# engine replaced, each one caught by the file of tests named there
+AUDIO_TESTS="engine_start.cpp engine_orders.cpp engine_more.cpp engine_sink.cpp engine_sounds.cpp engine_close.cpp
+  engine_after_raw.cpp engine_rates.cpp engine_beyond.cpp engine_follow.cpp engine_races.cpp engine_remap.cpp
+  engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp"
+AUDIO_KODI="cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFlushRequest.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEResampleFFMPEG.cpp cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+  cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp cores/AudioEngine/Sinks/test/TestActiveAEErrorRetry.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp
+  cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEStreamBuffers.cpp cores/AudioEngine/Utils/test/TestDTSFirstFrame.cpp
+  cores/AudioEngine/Utils/test/TestAEPcmChannels.cpp cores/AudioEngine/Sinks/test/TestActiveAEBeyondEld.cpp
+  cores/AudioEngine/Utils/test/TestPcmPause.cpp"
+# the FFmpeg the engine links with: the codecs, parsers and filters of audio, static, built with that sanitizer
+RG_FF_AUDIO="--disable-programs --disable-everything --disable-stripping --enable-debug=1
+  --enable-decoder=aac,aac_fixed,opus,vorbis,ac3,eac3,dca,truehd,mlp,flac,wavpack,pcm_s16le,pcm_s16le_planar,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_s64le,pcm_u8,mp3,mp2
+  --enable-encoder=aac,ac3,eac3,dca,truehd,mlp,flac,opus,vorbis,wavpack,pcm_s16le,pcm_s16le_planar,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_s64le,pcm_u8
+  --enable-parser=aac,ac3,dca,mlp,flac,opus,vorbis,mpegaudio --enable-demuxer=matroska,wav,ac3,eac3,dts,truehd,mlp,flac,aac,mpegts
+  --enable-muxer=matroska,wav,mlp,truehd,eac3,ac3,dts,mpegts --enable-protocol=file
+  --enable-filter=abuffer,abuffersink,atempo,aresample,aformat --enable-bsf=truehd_core,dca_core,eac3_core"
+ff_audio() { # <asan|tsan>: echoes the prefix
+  local f
+  case $1 in
+    asan) f="-fsanitize=address,undefined -fno-sanitize=alignment,shift -fno-omit-frame-pointer" ;;
+    tsan) f="-fsanitize=thread" ;;
+    *) return 1 ;;
+  esac
+  # shellcheck disable=SC2086
+  rg_locked ff-audio-$1 rg_ffmpeg "$RG_SHARED/ff-audio-$1" $RG_FF_AUDIO --extra-cflags="$f" --extra-ldflags="$f" \
+    > "$RG_SHARED/ff-audio-$1.log" 2>&1 || { cat "$RG_SHARED/ff-audio-$1.log" >&2; return 1; }
+  echo "$RG_SHARED/ff-audio-$1/prefix"
+}
+# (the audio tests run in real time: their mutants one at a time, as the heavy ones)
+eval "heavy_before_audio() $(declare -f heavy | tail -n +2)"
+heavy() { case $1 in audio-*) return 0 ;; *) heavy_before_audio "$1" ;; esac; }
+stage_audio() {
+  GT=$(gtest) || rg_fail "googletest of the build folder"
+  FMT=$(ls -d "$REGRESS_LE_BUILD"/build/libfmt-*/include 2> /dev/null | sort | tail -n 1)
+  [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
+  export FMT
+  ff_audio asan > /dev/null && ff_audio tsan > /dev/null || rg_fail "the FFmpeg of the audio tests"
+  check audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan vpaudio-src
+  mutants audio-sync audio-races audio-remap audio-sink audio-seek_raw audio-pause_pcm audio-tsan vpaudio-src
   mutants_clean
 }
 

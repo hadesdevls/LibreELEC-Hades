@@ -1,0 +1,40 @@
+From d5feb735fbbc0cc8870f216ea3cba40aacc258a3 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:11:36 +0000
+Subject: [PATCH] [VideoPlayer] FFmpeg: raw video opens with the colour of its
+ container
+
+The decoder of raw video signals the full range of QuickTime's 'yuv2' (and
+BT.601 in standard definition) where the range and the matrix are not set
+when it opens (FFmpeg 2345da755e23, ffmpeg-9982 of LibreELEC Hades). Kodi
+opened it without the range and the matrix of the container, and takes the
+full range of the decoder before the range of the container, so a 'yuv2'
+whose container says limited range would go out in full range. Raw video
+opens with them now, as avcodec_parameters_to_context() gives them.
+---
+ .../VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp  | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index cdc25f2..86f7e3a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -834,6 +834,15 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   m_pCodecContext->coded_width = hints.width;
+   m_pCodecContext->bits_per_coded_sample = hints.bitsperpixel;
+   m_pCodecContext->bits_per_raw_sample = hints.bitdepth;
++  // Hades: raw video opens with the range and the matrix that its container gives, as
++  // avcodec_parameters_to_context() gives them: the decoder of QuickTime's 'yuv2' signals its full
++  // range (and BT.601 in standard definition) only where the container says nothing
++  // (ffmpeg-9982), and a range from the container is not overridden below by the decoder's
++  if (hints.codec == AV_CODEC_ID_RAWVIDEO)
++  {
++    m_pCodecContext->color_range = hints.colorRange;
++    m_pCodecContext->colorspace = hints.colorSpace;
++  }
+ 
+   // Hades: the decoder of both views is opened with the parameter sets of the second view
+   // among those of the base view, where the private data has them in a box of their own
+-- 
+2.53.0
+

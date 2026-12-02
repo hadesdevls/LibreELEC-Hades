@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:41:30 +0000
+Subject: [PATCH] avcodec/vqcdec,idcinvideo,yop,ansi: mark VQC and TQI intra
+ only, set key flags
+
+ViewQuest VQC and Electronic Arts TQI code each frame on its own: their
+descriptors now say AV_CODEC_PROP_INTRA_ONLY, so decode.c marks their
+frames as key I frames. The VQC decoder returns a reference to its own
+frame, whose properties replace the ones decode.c sets, so it sets them
+itself.
+
+id CIN and Psygnosis YOP paint every pixel of a frame from its own data
+(their palettes are the stream's, updated by the packets, half of it by
+each YOP frame), and an ANSI frame is the whole terminal screen, an I
+picture already, from packets that the tty demuxer gives as key packets:
+their frames are key frames.
+
+A player that starts at a key frame, as Kodi does after it opens or seeks
+a stream (it drops the frames of a decoder until one is marked key),
+showed nothing of them, or (ANSI) started some six seconds of frames late.
+---
+ libavcodec/ansi.c                       |  4 ++
+ libavcodec/codec_desc.c                 |  4 +-
+ libavcodec/idcinvideo.c                 |  5 +++
+ libavcodec/vqcdec.c                     |  6 +++
+ libavcodec/yop.c                        |  5 +++
+ tests/fate/video.mak                    | 15 +++++++
+ tests/ref/fate/ansi-frame-flags         | 17 ++++++++
+ tests/ref/fate/ea-tqi-frame-flags       | 27 +++++++++++++
+ tests/ref/fate/id-cin-video-frame-flags | 52 +++++++++++++++++++++++++
+ tests/ref/fate/vqc-frame-flags          |  1 +
+ tests/ref/fate/yop-frame-flags          |  6 +++
+ 11 files changed, 140 insertions(+), 2 deletions(-)
+ create mode 100644 tests/ref/fate/ansi-frame-flags
+ create mode 100644 tests/ref/fate/ea-tqi-frame-flags
+ create mode 100644 tests/ref/fate/id-cin-video-frame-flags
+ create mode 100644 tests/ref/fate/vqc-frame-flags
+ create mode 100644 tests/ref/fate/yop-frame-flags
+
+diff --git a/libavcodec/ansi.c b/libavcodec/ansi.c
+index 4ff015e..3466914 100644
+--- a/libavcodec/ansi.c
++++ b/libavcodec/ansi.c
+@@ -463,6 +463,10 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     *got_frame = 1;
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
++    /* (Hades) Each frame is the whole screen of the terminal, an I picture;
++     * the text has no points to start from but its packets, all of which
++     * the tty demuxer gives as key packets. */
++    rframe->flags |= AV_FRAME_FLAG_KEY;
+     return buf_size;
+ }
+ 
+diff --git a/libavcodec/codec_desc.c b/libavcodec/codec_desc.c
+index 70d8df7..733317f 100644
+--- a/libavcodec/codec_desc.c
++++ b/libavcodec/codec_desc.c
+@@ -912,7 +912,7 @@ static const AVCodecDescriptor codec_descriptors[] = {
+         .type      = AVMEDIA_TYPE_VIDEO,
+         .name      = "tqi",
+         .long_name = NULL_IF_CONFIG_SMALL("Electronic Arts TQI video"),
+-        .props     = AV_CODEC_PROP_LOSSY,
++        .props     = AV_CODEC_PROP_INTRA_ONLY | AV_CODEC_PROP_LOSSY,
+     },
+     {
+         .id        = AV_CODEC_ID_AURA,
+@@ -1900,7 +1900,7 @@ static const AVCodecDescriptor codec_descriptors[] = {
+         .type      = AVMEDIA_TYPE_VIDEO,
+         .name      = "vqc",
+         .long_name = NULL_IF_CONFIG_SMALL("ViewQuest VQC"),
+-        .props     = AV_CODEC_PROP_LOSSY,
++        .props     = AV_CODEC_PROP_INTRA_ONLY | AV_CODEC_PROP_LOSSY,
+     },
+     {
+         .id        = AV_CODEC_ID_PDV,
+diff --git a/libavcodec/idcinvideo.c b/libavcodec/idcinvideo.c
+index da17ea3..fba87b1 100644
+--- a/libavcodec/idcinvideo.c
++++ b/libavcodec/idcinvideo.c
+@@ -228,6 +228,11 @@ static int idcin_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+     /* make the palette available on the way out */
+     memcpy(frame->data[1], s->pal, AVPALETTE_SIZE);
+ 
++    /* (Hades) every frame codes all its pixels (the palette is the one of
++     * the stream, sent when it changes) */
++    frame->flags    |= AV_FRAME_FLAG_KEY;
++    frame->pict_type = AV_PICTURE_TYPE_I;
++
+     *got_frame = 1;
+ 
+     /* report that the buffer was completely consumed */
+diff --git a/libavcodec/vqcdec.c b/libavcodec/vqcdec.c
+index bb69844..76ba588 100644
+--- a/libavcodec/vqcdec.c
++++ b/libavcodec/vqcdec.c
+@@ -412,6 +412,12 @@ static int vqc_decode_frame(AVCodecContext *avctx, AVFrame * rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) VQC is intra only, but the frame given is a reference to the
++     * decoder's own frame, whose properties replace the ones that decode.c
++     * sets for an intra-only codec. */
++    rframe->flags    |= AV_FRAME_FLAG_KEY;
++    rframe->pict_type = AV_PICTURE_TYPE_I;
++
+     *got_frame = 1;
+ 
+     return avpkt->size;
+diff --git a/libavcodec/yop.c b/libavcodec/yop.c
+index 225bc71..dd5eec6 100644
+--- a/libavcodec/yop.c
++++ b/libavcodec/yop.c
+@@ -259,6 +259,11 @@ static int yop_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+     if ((ret = av_frame_ref(rframe, s->frame)) < 0)
+         return ret;
+ 
++    /* (Hades) every frame paints all its pixels, from its own data (half of
++     * the palette is the previous frame's) */
++    rframe->flags    |= AV_FRAME_FLAG_KEY;
++    rframe->pict_type = AV_PICTURE_TYPE_I;
++
+     *got_frame = 1;
+     return avpkt->size;
+ }
+diff --git a/tests/fate/video.mak b/tests/fate/video.mak
+index d5f7963..14ec0f8 100644
+--- a/tests/fate/video.mak
++++ b/tests/fate/video.mak
+@@ -473,6 +473,21 @@ fate-xxan-wc4-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals
+ FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, WEBP_ANIM, WEBP_ANIM) += fate-webp-anim-frame-flags
+ fate-webp-anim-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
+     -of csv $(TARGET_SAMPLES)/webp/anim.webp
++# (Hades) the frame type of ViewQuest VQC and EA TQI (intra only), id CIN, YOP and ANSI (every frame)
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, AVI, VQC) += fate-vqc-frame-flags
++fate-vqc-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/vqc/samp1.avi
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, EA, EATQI) += fate-ea-tqi-frame-flags
++fate-ea-tqi-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/ea-wve/networkBackbone-partial.wve
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, IDCIN, IDCIN) += fate-id-cin-video-frame-flags
++fate-id-cin-video-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/idcin/idlog-2MB.cin
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, YOP, YOP) += fate-yop-frame-flags
++fate-yop-frame-flags: CMD = probeframes -select_streams v:0 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/yop/test1.yop
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, TTY, ANSI) += fate-ansi-frame-flags
++fate-ansi-frame-flags: CMD = probeframes -chars_per_frame 44100 -select_streams v:0     -show_entries frame=key_frame,pict_type -of csv $(TARGET_SAMPLES)/ansi/TRE-IOM5.ANS
+ FATE_SAMPLES_FFPROBE += $(FATE_VIDEO_KEY_FFPROBE-yes)
+ 
+ # (Hades) the frame type of Autodesk RLE, QuickTime Graphics and UltiMotion: uncompressed frames and the
+diff --git a/tests/ref/fate/ansi-frame-flags b/tests/ref/fate/ansi-frame-flags
+new file mode 100644
+index 0000000..e302e32
+--- /dev/null
++++ b/tests/ref/fate/ansi-frame-flags
+@@ -0,0 +1,17 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
+diff --git a/tests/ref/fate/ea-tqi-frame-flags b/tests/ref/fate/ea-tqi-frame-flags
+new file mode 100644
+index 0000000..eef7163
+--- /dev/null
++++ b/tests/ref/fate/ea-tqi-frame-flags
+@@ -0,0 +1,27 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
+diff --git a/tests/ref/fate/id-cin-video-frame-flags b/tests/ref/fate/id-cin-video-frame-flags
+new file mode 100644
+index 0000000..0c07da2
+--- /dev/null
++++ b/tests/ref/fate/id-cin-video-frame-flags
+@@ -0,0 +1,52 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
+diff --git a/tests/ref/fate/vqc-frame-flags b/tests/ref/fate/vqc-frame-flags
+new file mode 100644
+index 0000000..26c006c
+--- /dev/null
++++ b/tests/ref/fate/vqc-frame-flags
+@@ -0,0 +1 @@
++frame,1,I
+diff --git a/tests/ref/fate/yop-frame-flags b/tests/ref/fate/yop-frame-flags
+new file mode 100644
+index 0000000..b8da7dd
+--- /dev/null
++++ b/tests/ref/fate/yop-frame-flags
+@@ -0,0 +1,6 @@
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I
++frame,1,I

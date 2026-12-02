@@ -132,7 +132,7 @@ void Stop()
   check(Has(gc, "        m_stereoMode = RenderStereoMode::OFF;\n        m_nextStereoMode = RenderStereoMode::OFF;\n") &&
             Has(gc, "        SetVideoResolution(targetResolutionOnStop, true);\n        CServiceBroker::GetGUI()"),
         "GraphicContext.cpp: the menus' resolution after a 3D playback is set forced, with 3D off");
-  check(Has(Body(gc, "void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res, bool forceUpdate)"),
+  check(Has(Body(gc, "void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res,"),
             "  if (!forceUpdate && res == lastRes && "),
         "GraphicContext.cpp: a change to the resolution it is in is skipped unless forced (why it must be forced)");
 }

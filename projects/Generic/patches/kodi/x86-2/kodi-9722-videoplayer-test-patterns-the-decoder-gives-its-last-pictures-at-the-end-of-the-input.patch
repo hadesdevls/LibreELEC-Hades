@@ -1,0 +1,68 @@
+From 7ac7d52bc9aa8823bff1d1be51230edfb7982685 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:03:00 +0000
+Subject: [PATCH] [VideoPlayer] Test patterns: the decoder gives its last
+ pictures at the end of the input
+
+The end of the input of a file of the test patterns waits for the time of the end (7e4304c), and
+the video thread no longer squeezes pictures out when its queue is empty (e662617): so nothing
+drained the decoder any more, which keeps pictures back (its frame threads), and after a seek near
+the end (in QEMU, to the pattern at 40 h) the first picture never came out: the player never
+started and the screen stayed black. Once after each flush, at the end of the input, the player
+sends the video thread the drain that any file gets there, and keeps waiting.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 10 ++++++++++
+ xbmc/cores/VideoPlayer/VideoPlayer.h   |  2 ++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 02bec86..ee91b5b 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -979,6 +979,7 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options
+   std::unique_lock itemLock(m_itemSection);
+   m_item = file;
+   m_hadesPatterns = IsHadesPatterns(m_item);
++  m_hadesStillsDrained = false;
+   m_playerOptions = options;
+   itemLock.unlock();
+   m_supersede = false;
+@@ -2544,6 +2545,13 @@ void CVideoPlayer::PlayLoop()
+       // handled meanwhile), and then ends as any file does.
+       if (m_hadesPatterns)
+       {
++        // (once after each seek, as at the end of any file: the decoder gives the pictures that it
++        // keeps back, its frame threads' among them; ending is what waits)
++        if (!m_hadesStillsDrained && m_CurrentVideo.inited)
++        {
++          m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::VIDEO_DRAIN));
++          m_hadesStillsDrained = true;
++        }
+         double now = 0;
+         double end = 0;
+         {
+@@ -7276,6 +7284,8 @@ void CVideoPlayer::DeliverFoundSubtitles()
+ 
+ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+ {
++  // Hades: the end of a file of the test patterns drains its decoder again after this
++  m_hadesStillsDrained = false;
+   m_syncStartPtsWait.reset();
+ #ifdef HAVE_DVBRIDGE
+   // Hades: nothing read before the flush is read again after it
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 7471683..ed14b10 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -746,6 +746,8 @@ protected:
+   //! Hades: the item is one of the test patterns (/usr/share/hades/patterns): its pictures stay an hour each, and
+   //! a chapter back is the pattern before (CheckContinuity(), GetPreviousChapter())
+   std::atomic<bool> m_hadesPatterns{false};
++  //! Hades: the decoder of the test patterns was drained at the end of the input since the last flush
++  bool m_hadesStillsDrained{false};
+   CPlayerOptions m_playerOptions;
+   bool m_bAbortRequest;
+   bool m_error;
+-- 
+2.53.0
+

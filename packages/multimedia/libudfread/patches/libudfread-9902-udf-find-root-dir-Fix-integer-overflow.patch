@@ -1,0 +1,39 @@
+From c9c260f73419b210c8d753ee3a23e4cd1edf74de Mon Sep 17 00:00:00 2001
+From: Petri Hintukainen <phintuka@gmail.com>
+Date: Sun, 23 Aug 2026 18:56:14 +0300
+Subject: [PATCH] udf_find_root_dir(): Fix integer overflow
+
+A length of 0 underflowed the extent block count and started a runaway
+scan past the end of the device.
+
+[Hades: adapted to _read_root_dir() in src/udfread.c of 1.2.0.]
+(cherry picked from commit c9c260f73419b210c8d753ee3a23e4cd1edf74de)
+---
+ src/udfread.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/src/udfread.c b/src/udfread.c
+index dbcdd1b..96d9720 100644
+--- a/src/udfread.c
++++ b/src/udfread.c
+@@ -1068,13 +1068,19 @@ static int _read_root_dir(udfread *udf, const struct long_ad *fsd_loc)
+     uint8_t             buf[UDF_BLOCK_SIZE];
+     int                 tag_id = -1;
+     struct long_ad      loc = *fsd_loc;
++    uint32_t            num_blocks;
+ 
+     udf_trace("reading root directory fsd from part %u lba %u\n", fsd_loc->partition, fsd_loc->lba);
+ 
++    /* extent length can be invalid metadata. The pointer always targets the FSD itself:
++     * scan the described extent, but always probe at least one block. */
++
++    num_blocks = fsd_loc->length ? (fsd_loc->length - 1) / UDF_BLOCK_SIZE + 1 : 1;
++
+     /* search for File Set Descriptor from the area described by fsd_loc */
+ 
+     loc.length = UDF_BLOCK_SIZE;
+-    for (; loc.lba <= fsd_loc->lba + (fsd_loc->length - 1) / UDF_BLOCK_SIZE; loc.lba++) {
++    for (; num_blocks > 0; num_blocks--, loc.lba++) {
+ 
+         tag_id = _read_metadata_blocks(udf, buf, &loc);
+         if (tag_id == ECMA_FileSetDescriptor) {

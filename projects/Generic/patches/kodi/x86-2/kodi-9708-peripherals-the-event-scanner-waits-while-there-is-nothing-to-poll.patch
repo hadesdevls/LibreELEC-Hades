@@ -1,0 +1,313 @@
+From fde2e84ca815fd86f5952c853fe24af943f6e461 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:17:04 +0000
+Subject: [PATCH] [peripherals] The event scanner waits while there is nothing
+ to poll
+
+The event scanner (PeripEventScan) runs CPeripherals::ProcessEvents() 60
+times a second for as long as Kodi runs. What it polls are the joysticks
+of peripheral add-ons (CPeripheralAddon::ProcessEvents() uses the events
+of registered joysticks only) and the keys of a CEC adapter
+(CPeripheralBusCEC::ProcessEvents()). On a PC with neither, that is 64
+wakeups a second of a thread that does nothing, in the menus and while a
+video plays.
+
+A bus now says whether ProcessEvents() has anything to poll
+(HasEventSources(): the add-on bus while an add-on has a joystick
+registered, the CEC bus while it has an adapter, the Android and Darwin
+buses always, as before). While no bus has one and no poll handle is
+held, the scanner waits on its event instead of on a 16 ms timeout. It is
+woken by every device registered (CPeripherals::OnDeviceAdded()), by a
+poll handle that is registered, activated or asks for a scan, and by
+Stop(). The event resets itself only when a wait takes it, so a device
+registered between the check and the wait is not missed. With a
+joystick, a CEC adapter or a game's poll handle, the scanner runs exactly
+as before.
+
+kodi.log says when the scanner starts to wait and when it runs again.
+
+Measured in QEMU, with a pad that the kernel's xpad driver would make of
+an Xbox 360 pad, created and removed through uinput while Kodi runs:
+- no pad: PeripEventScan 64 -> 0 wakeups a second, in the menus and
+  playing;
+- the pad is registered 0.2 s after it appears, as before, the scanner
+  polls 64 times a second while it is there and waits again after it is
+  removed;
+- 20 presses of its d-pad on the home window: the focus moved after
+  2.6-57 ms, median 16 ms (before: 10-58 ms, median 17 ms).
+---
+ xbmc/peripherals/Peripherals.cpp              | 16 +++++++
+ xbmc/peripherals/Peripherals.h                |  1 +
+ xbmc/peripherals/bus/PeripheralBus.h          |  8 ++++
+ .../bus/virtual/PeripheralBusAddon.h          |  2 +
+ .../bus/virtual/PeripheralBusCEC.h            |  2 +
+ xbmc/peripherals/events/EventScanner.cpp      | 45 +++++++++++++++----
+ xbmc/peripherals/events/EventScanner.h        | 10 +++++
+ .../events/interfaces/IEventScannerCallback.h |  8 ++++
+ .../peripherals/PeripheralBusAndroid.h        |  1 +
+ .../peripherals/PeripheralBusGCController.h   |  1 +
+ 10 files changed, 86 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/peripherals/Peripherals.cpp b/xbmc/peripherals/Peripherals.cpp
+index 75f5029..2d77ae5 100644
+--- a/xbmc/peripherals/Peripherals.cpp
++++ b/xbmc/peripherals/Peripherals.cpp
+@@ -18,6 +18,7 @@
+ #include "bus/PeripheralBus.h"
+ #include "bus/PeripheralBusUSB.h"
+ 
++#include <algorithm>
+ #include <mutex>
+ #include <utility>
+ #if defined(TARGET_ANDROID)
+@@ -399,6 +400,9 @@ void CPeripherals::CreatePeripheral(CPeripheralBus& bus, const PeripheralScanRes
+ 
+ void CPeripherals::OnDeviceAdded(const CPeripheralBus& bus, const CPeripheral& peripheral)
+ {
++  // Hades: (the event scanner may wait for a device to poll)
++  m_eventScanner->Wake();
++
+   OnDeviceChanged();
+ 
+   //! @todo Improve device notifications in v18
+@@ -970,6 +974,18 @@ void CPeripherals::ProcessEvents(void)
+     bus->ProcessEvents();
+ }
+ 
++bool CPeripherals::HasEventSources(void)
++{
++  std::vector<PeripheralBusPtr> busses;
++  {
++    std::unique_lock lock(m_critSectionBusses);
++    busses = m_busses;
++  }
++
++  return std::ranges::any_of(busses,
++                             [](const PeripheralBusPtr& bus) { return bus->HasEventSources(); });
++}
++
+ void CPeripherals::EnableButtonMapping()
+ {
+   std::vector<PeripheralBusPtr> busses;
+diff --git a/xbmc/peripherals/Peripherals.h b/xbmc/peripherals/Peripherals.h
+index 56c131d..ac0a638 100644
+--- a/xbmc/peripherals/Peripherals.h
++++ b/xbmc/peripherals/Peripherals.h
+@@ -301,6 +301,7 @@ public:
+ 
+   // implementation of IEventScannerCallback
+   void ProcessEvents(void) override;
++  bool HasEventSources(void) override;
+ 
+   /*!
+    * \brief Initialize button mapping
+diff --git a/xbmc/peripherals/bus/PeripheralBus.h b/xbmc/peripherals/bus/PeripheralBus.h
+index bfe2798..7cd19cb 100644
+--- a/xbmc/peripherals/bus/PeripheralBus.h
++++ b/xbmc/peripherals/bus/PeripheralBus.h
+@@ -188,6 +188,14 @@ public:
+    */
+   virtual void ProcessEvents(void) {}
+ 
++  /*!
++   * \brief Hades: whether ProcessEvents() has anything to poll now
++   *
++   * A bus that polls in ProcessEvents() says so while it has a device to poll. The event scanner
++   * does not run while no bus has one (CEventScanner::Process()).
++   */
++  virtual bool HasEventSources(void) const { return false; }
++
+   /*!
+    * \brief Initialize button mapping
+    * \return True if button mapping is enabled for this bus
+diff --git a/xbmc/peripherals/bus/virtual/PeripheralBusAddon.h b/xbmc/peripherals/bus/virtual/PeripheralBusAddon.h
+index 83c3921..138cb07 100644
+--- a/xbmc/peripherals/bus/virtual/PeripheralBusAddon.h
++++ b/xbmc/peripherals/bus/virtual/PeripheralBusAddon.h
+@@ -71,6 +71,8 @@ public:
+                                             const int iProductId) const override;
+   void GetDirectory(const std::string& strPath, CFileItemList& items) const override;
+   void ProcessEvents(void) override;
++  //! Hades: an add-on has a joystick registered (the events of no other device are used)
++  bool HasEventSources(void) const override { return GetNumberOfPeripherals() > 0; }
+   void EnableButtonMapping() override;
+   void PowerOff(const std::string& strLocation) override;
+ 
+diff --git a/xbmc/peripherals/bus/virtual/PeripheralBusCEC.h b/xbmc/peripherals/bus/virtual/PeripheralBusCEC.h
+index 7e15a02..9460ba3 100644
+--- a/xbmc/peripherals/bus/virtual/PeripheralBusCEC.h
++++ b/xbmc/peripherals/bus/virtual/PeripheralBusCEC.h
+@@ -36,6 +36,8 @@ public:
+ 
+   // Implementation of CPeripheralBus
+   void ProcessEvents() override;
++  //! Hades: a CEC adapter is registered (its keys are taken in ProcessEvents())
++  bool HasEventSources() const override { return GetNumberOfPeripherals() > 0; }
+   bool PerformDeviceScan(PeripheralScanResults& results) override;
+ 
+ private:
+diff --git a/xbmc/peripherals/events/EventScanner.cpp b/xbmc/peripherals/events/EventScanner.cpp
+index eae255d..c718fcc 100644
+--- a/xbmc/peripherals/events/EventScanner.cpp
++++ b/xbmc/peripherals/events/EventScanner.cpp
+@@ -52,6 +52,9 @@ EventPollHandlePtr CEventScanner::RegisterPollHandle()
+ 
+   CLog::Log(LOGDEBUG, "PERIPHERALS: Event poll handle registered");
+ 
++  // Hades: (the scanner may wait for something to poll: from now on it polls for this handle)
++  m_scanEvent.Set();
++
+   return handle;
+ }
+ 
+@@ -62,6 +65,9 @@ void CEventScanner::Activate(CEventPollHandle& handle)
+     m_activeHandles.insert(&handle);
+   }
+ 
++  // Hades: (as RegisterPollHandle())
++  m_scanEvent.Set();
++
+   CLog::Log(LOGDEBUG, "PERIPHERALS: Event poll handle activated");
+ }
+ 
+@@ -115,6 +121,11 @@ EventLockHandlePtr CEventScanner::RegisterLock()
+   return handle;
+ }
+ 
++void CEventScanner::Wake()
++{
++  m_scanEvent.Set();
++}
++
+ void CEventScanner::ReleaseLock(CEventLockHandle& handle)
+ {
+   {
+@@ -139,6 +150,25 @@ void CEventScanner::Process()
+ 
+     m_scanFinishedEvent.Set();
+ 
++    // Hades: with nothing to poll (no joystick of an add-on, no CEC adapter, no poll handle), no
++    // scan until there is: a device registered (Wake()), a poll handle that asks for a scan
++    // (HandleEvents()) or Stop(). An event set meanwhile stays set (m_scanEvent resets itself only
++    // when a wait takes it), so the next wait returns at once and nothing is lost.
++    if (!m_bStop && !HasActiveHandle() && !m_callback.HasEventSources())
++    {
++      if (!m_idle)
++        CLog::Log(LOGINFO, "PERIPHERALS: No joystick or CEC adapter to poll: the event scanner "
++                           "waits until one is connected");
++      m_idle = true;
++      m_scanEvent.Wait();
++      nextScan = std::chrono::steady_clock::now();
++      continue;
++    }
++    if (m_idle)
++      CLog::Log(LOGINFO, "PERIPHERALS: A joystick, a CEC adapter or a game to poll: the event "
++                         "scanner runs again");
++    m_idle = false;
++
+     auto now = std::chrono::steady_clock::now();
+     auto scanIntervalMs = GetScanIntervalMs();
+ 
+@@ -156,16 +186,15 @@ void CEventScanner::Process()
+   }
+ }
+ 
+-std::chrono::milliseconds CEventScanner::GetScanIntervalMs() const
++bool CEventScanner::HasActiveHandle() const
+ {
+-  bool bHasActiveHandle;
+-
+-  {
+-    std::unique_lock lock(m_handleMutex);
+-    bHasActiveHandle = !m_activeHandles.empty();
+-  }
++  std::unique_lock lock(m_handleMutex);
++  return !m_activeHandles.empty();
++}
+ 
+-  if (!bHasActiveHandle)
++std::chrono::milliseconds CEventScanner::GetScanIntervalMs() const
++{
++  if (!HasActiveHandle())
+   {
+     // this truncates to 16 (from 16.666) should it round up to 17 using std::nearbyint or should we use nanoseconds?
+     return std::chrono::milliseconds(static_cast<uint32_t>(1000.0 / DEFAULT_SCAN_RATE_HZ));
+diff --git a/xbmc/peripherals/events/EventScanner.h b/xbmc/peripherals/events/EventScanner.h
+index 012b8c6..f08cf92 100644
+--- a/xbmc/peripherals/events/EventScanner.h
++++ b/xbmc/peripherals/events/EventScanner.h
+@@ -47,6 +47,12 @@ public:
+    */
+   EventLockHandlePtr RegisterLock();
+ 
++  /*!
++   * \brief Hades: a device whose events are polled may have been registered: if the scanner waits
++   * because there was nothing to poll, it looks again
++   */
++  void Wake();
++
+   // implementation of IEventPollCallback
+   void Activate(CEventPollHandle& handle) override;
+   void Deactivate(CEventPollHandle& handle) override;
+@@ -62,6 +68,7 @@ protected:
+ 
+ private:
+   std::chrono::milliseconds GetScanIntervalMs() const;
++  bool HasActiveHandle() const;
+ 
+   // Construction parameters
+   IEventScannerCallback& m_callback;
+@@ -74,5 +81,8 @@ private:
+   mutable CCriticalSection m_handleMutex;
+   CCriticalSection m_lockMutex;
+   CCriticalSection m_pollMutex; // Prevent two poll handles from polling at once
++
++  // Hades: the scanner waits because there is nothing to poll (only its own thread uses this)
++  bool m_idle{false};
+ };
+ } // namespace PERIPHERALS
+diff --git a/xbmc/peripherals/events/interfaces/IEventScannerCallback.h b/xbmc/peripherals/events/interfaces/IEventScannerCallback.h
+index 0e2cf7d..917b611 100644
+--- a/xbmc/peripherals/events/interfaces/IEventScannerCallback.h
++++ b/xbmc/peripherals/events/interfaces/IEventScannerCallback.h
+@@ -19,5 +19,13 @@ public:
+   virtual ~IEventScannerCallback(void) = default;
+ 
+   virtual void ProcessEvents(void) = 0;
++
++  /*!
++   * \brief Whether ProcessEvents() has anything to poll now
++   *
++   * Hades: while it has nothing (no joystick of an add-on, no CEC adapter), the event scanner does
++   * not poll 60 times a second for nothing, but waits until a device is registered.
++   */
++  virtual bool HasEventSources(void) = 0;
+ };
+ } // namespace PERIPHERALS
+diff --git a/xbmc/platform/android/peripherals/PeripheralBusAndroid.h b/xbmc/platform/android/peripherals/PeripheralBusAndroid.h
+index 9cc529b..02f7b01 100644
+--- a/xbmc/platform/android/peripherals/PeripheralBusAndroid.h
++++ b/xbmc/platform/android/peripherals/PeripheralBusAndroid.h
+@@ -40,6 +40,7 @@ public:
+   std::string GetAppearance(const CPeripheral& peripheral) const override;
+   void Initialise(void) override;
+   void ProcessEvents() override;
++  bool HasEventSources() const override { return true; } // Hades: (polled as before)
+ 
+   // implementations of IInputDeviceCallbacks
+   void OnInputDeviceAdded(int deviceId) override;
+diff --git a/xbmc/platform/darwin/peripherals/PeripheralBusGCController.h b/xbmc/platform/darwin/peripherals/PeripheralBusGCController.h
+index 128417d..63f2868 100644
+--- a/xbmc/platform/darwin/peripherals/PeripheralBusGCController.h
++++ b/xbmc/platform/darwin/peripherals/PeripheralBusGCController.h
+@@ -32,6 +32,7 @@ public:
+   bool InitializeProperties(CPeripheral& peripheral) override;
+   void Initialise(void) override;
+   void ProcessEvents() override;
++  bool HasEventSources() const override { return true; } // Hades: (polled as before)
+ 
+   bool PerformDeviceScan(PeripheralScanResults& results) override;
+   PeripheralScanResults GetInputDevices();
+-- 
+2.53.0
+

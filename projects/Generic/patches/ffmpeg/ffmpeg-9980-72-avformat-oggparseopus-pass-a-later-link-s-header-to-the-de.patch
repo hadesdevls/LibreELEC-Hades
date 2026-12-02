@@ -1,0 +1,41 @@
+From f944cad81ea624ae453893002e0823a74d2d8c28 Mon Sep 17 00:00:00 2001
+From: Romain Beauxis <romain.beauxis@gmail.com>
+Date: Sun, 1 Nov 2026 08:44:45 -0600
+Subject: [PATCH] avformat/oggparseopus: pass a later link's header to the
+ decoder
+
+When a chained stream moves to a new link, the decoder is still set
+up from the first link's header.
+
+Attach the new link's header to its first packet as
+AV_PKT_DATA_NEW_EXTRADATA, as the vorbis and flac parsers do.
+
+All three chained tests now decode exactly as their links decoded
+one by one.
+
+(cherry picked from commit f944cad81ea624ae453893002e0823a74d2d8c28)
+[Hades: Without its change in tests/fate/ogg-opus.mak, for tests that 9.1 does
+not have.]
+
+---
+ libavformat/oggparseopus.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/libavformat/oggparseopus.c b/libavformat/oggparseopus.c
+index 43840c003eaf6b63d5addeb06c8d03fc47919525..f1c1676087566f5bc12c17209f673fdd29e45728 100644
+--- a/libavformat/oggparseopus.c
++++ b/libavformat/oggparseopus.c
+@@ -150,6 +150,13 @@ static int opus_packet(AVFormatContext *avf, int idx)
+         if (ret < 0)
+             return ret;
+ 
++        /* A later link's header: the decoder is still set up for the previous one. */
++        av_freep(&os->new_extradata);
++        os->new_extradata = av_memdup(packet, os->psize);
++        if (!os->new_extradata)
++            return AVERROR(ENOMEM);
++        os->new_extradata_size = os->psize;
++
+         return 1;
+     }
+ 

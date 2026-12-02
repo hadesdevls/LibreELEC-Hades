@@ -80,7 +80,7 @@ MUTANTS = [
      'oracle-render', 'reader', 'reserved_0xff written 0xfe 0xff (table 3)'),
     ('l2-after-l5', M,
      [('if(e->level==2) rpu_l2=true;', 'if(e->level==2) {rpu_l2=true; rank+=256;}'),
-      ('DV_REFUSE(!area, "a level 2 block after the level 5 one"); n = 7;', 'n = 7;')],
+      ('DV_REFUSE(!area, "a level 2 block after the level 5 one"); l12++; n = 7;', 'l12++; n = 7;')],
      'oracle-render', 'reader', 'level 2 blocks after the level 5 block (CCM l.1177-1178), with the serializer\'s guard '
      'of that order taken out'),
     ('body-offset', M,

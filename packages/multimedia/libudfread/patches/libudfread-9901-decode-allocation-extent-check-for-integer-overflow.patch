@@ -1,0 +1,42 @@
+From 42f133abd1874e33069a5e1e17d1ceb4818b5716 Mon Sep 17 00:00:00 2001
+From: Petri Hintukainen <phintuka@gmail.com>
+Date: Sat, 22 Aug 2026 19:52:52 +0300
+Subject: [PATCH] decode_allocation_extent: check for integer overflow
+
+Fixes OOB write when new extent count does not fit u32.
+
+[Hades: without tests/test_ecma167.c.]
+(cherry picked from commit 42f133abd1874e33069a5e1e17d1ceb4818b5716)
+---
+ src/ecma167.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/ecma167.c b/src/ecma167.c
+index c32b324..42539bb 100644
+--- a/src/ecma167.c
++++ b/src/ecma167.c
+@@ -342,6 +342,7 @@ int decode_allocation_extent(struct file_entry **p_fe, const uint8_t *p, size_t
+ {
+     struct file_entry *fe = *p_fe;
+     uint32_t l_ad, num_ad;
++    uint64_t total_ads;
+ 
+     l_ad = _get_u32(p + 20);
+     if (size < 24 || size - 24 < l_ad) {
+@@ -362,7 +363,15 @@ int decode_allocation_extent(struct file_entry **p_fe, const uint8_t *p, size_t
+         return 0;
+     }
+ 
+-    fe = (struct file_entry *)realloc(*p_fe, sizeof(struct file_entry) + sizeof(struct long_ad) * (fe->u.ads.num_ad + num_ad));
++    /* check for integer overflow */
++    total_ads = (uint64_t)fe->u.ads.num_ad + (uint64_t)num_ad;
++    if (total_ads >= (uint64_t)1<<32 ||
++        total_ads > (SIZE_MAX - sizeof(struct file_entry)) / sizeof(struct long_ad)) {
++        ecma_error("decode_allocation_extent: too many allocation descriptors\n");
++        return -1;
++    }
++
++    fe = (struct file_entry *)realloc(*p_fe, sizeof(struct file_entry) + sizeof(struct long_ad) * (size_t)total_ads);
+     if (!fe) {
+         return -1;
+     }

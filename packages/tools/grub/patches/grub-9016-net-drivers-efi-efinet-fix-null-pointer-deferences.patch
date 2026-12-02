@@ -1,0 +1,77 @@
+From 552b59fbfeffea01aa1bce40e56b62ea7daa1913 Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Thu, 30 Jul 2026 20:48:10 -0500
+Subject: [PATCH] net/drivers/efi/efinet: Fix NULL pointer deferences
+
+Fix several possible NULL pointer deferences that could occur
+when grub_efi_find_last_device_path() returns NULL. Found
+by fuzzing.
+
+Assisted-by: Claude:Sonnet-5
+
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Avnish Chouhan <avnish@linux.ibm.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/316>
+(cherry picked from commit 552b59fbfeffea01aa1bce40e56b62ea7daa1913)
+---
+ grub-core/net/drivers/efi/efinet.c | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/grub-core/net/drivers/efi/efinet.c b/grub-core/net/drivers/efi/efinet.c
+--- a/grub-core/net/drivers/efi/efinet.c
++++ b/grub-core/net/drivers/efi/efinet.c
+@@ -479,7 +479,12 @@ grub_efinet_create_dhcp_ack_from_device_path (grub_efi_device_path_t *dp, int *u
+ 
+   ldp = grub_efi_find_last_device_path (ddp);
+ 
+-  if (GRUB_EFI_DEVICE_PATH_TYPE (ldp) != GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
++  /*
++   * grub_efi_find_last_device_path() returns NULL for an empty but valid
++   * device path, so every dereference of ldp below must check for NULL.
++   */
++  if (!ldp
++      || GRUB_EFI_DEVICE_PATH_TYPE (ldp) != GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
+       || GRUB_EFI_DEVICE_PATH_SUBTYPE (ldp) != GRUB_EFI_URI_DEVICE_PATH_SUBTYPE)
+     {
+       grub_free (ddp);
+@@ -503,7 +508,8 @@ grub_efinet_create_dhcp_ack_from_device_path (grub_efi_device_path_t *dp, int *u
+   ldp = grub_efi_find_last_device_path (ddp);
+ 
+   /* Skip the DNS Device */
+-  if (GRUB_EFI_DEVICE_PATH_TYPE (ldp) == GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
++  if (ldp
++      && GRUB_EFI_DEVICE_PATH_TYPE (ldp) == GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
+       && GRUB_EFI_DEVICE_PATH_SUBTYPE (ldp) == GRUB_EFI_DNS_DEVICE_PATH_SUBTYPE)
+     {
+       ldp->type = GRUB_EFI_END_DEVICE_PATH_TYPE;
+@@ -513,7 +519,8 @@ grub_efinet_create_dhcp_ack_from_device_path (grub_efi_device_path_t *dp, int *u
+       ldp = grub_efi_find_last_device_path (ddp);
+     }
+ 
+-  if (GRUB_EFI_DEVICE_PATH_TYPE (ldp) != GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
++  if (!ldp
++      || GRUB_EFI_DEVICE_PATH_TYPE (ldp) != GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
+       || (GRUB_EFI_DEVICE_PATH_SUBTYPE (ldp) != GRUB_EFI_IPV4_DEVICE_PATH_SUBTYPE
+           && GRUB_EFI_DEVICE_PATH_SUBTYPE (ldp) != GRUB_EFI_IPV6_DEVICE_PATH_SUBTYPE))
+     {
+@@ -641,7 +648,8 @@ grub_efinet_create_dhcp_ack_from_device_path (grub_efi_device_path_t *dp, int *u
+       ldp->length = sizeof (*ldp);
+       ldp = grub_efi_find_last_device_path (ddp);
+ 
+-      while (GRUB_EFI_DEVICE_PATH_TYPE (ldp) == GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
++      while (ldp
++	     && GRUB_EFI_DEVICE_PATH_TYPE (ldp) == GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
+ 	     && GRUB_EFI_DEVICE_PATH_SUBTYPE (ldp) == GRUB_EFI_VLAN_DEVICE_PATH_SUBTYPE)
+ 	{
+ 	  ldp->type = GRUB_EFI_END_DEVICE_PATH_TYPE;
+@@ -650,7 +658,8 @@ grub_efinet_create_dhcp_ack_from_device_path (grub_efi_device_path_t *dp, int *u
+ 	  ldp = grub_efi_find_last_device_path (ddp);
+ 	}
+ 
+-      if (GRUB_EFI_DEVICE_PATH_TYPE (ldp) == GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
++      if (ldp
++	  && GRUB_EFI_DEVICE_PATH_TYPE (ldp) == GRUB_EFI_MESSAGING_DEVICE_PATH_TYPE
+ 	  && GRUB_EFI_DEVICE_PATH_SUBTYPE (ldp) == GRUB_EFI_MAC_ADDRESS_DEVICE_PATH_SUBTYPE)
+ 	{
+ 	  grub_efi_mac_address_device_path_t *mac = (grub_efi_mac_address_device_path_t *) ldp;

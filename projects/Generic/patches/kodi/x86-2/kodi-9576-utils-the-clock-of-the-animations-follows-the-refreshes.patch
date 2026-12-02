@@ -1,0 +1,127 @@
+From 9ddededf754124a7ff6aacb8e9dc054b93a848aa Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:14:54 +0000
+Subject: [PATCH] [utils] The clock of the animations follows the refreshes
+
+UpdateFrameTime() moved the clock in whole ms steps of 1000/fps until it
+reached the time: 16 ms at 60 Hz for refreshes of 16.67 ms, so it fell
+behind by 0.67 ms each refresh and made up for it with a double step
+every 24 refreshes. Where the time of the update stands against that grid
+of steps depends on when Kodi started; with the jitter of the updates,
+steps of 0 and of two periods also came at any rate, 50 Hz included.
+
+The clock now goes on by the refreshes that passed since the last update
+(the time between the two in periods, rounded), with the fraction of the
+period kept, and is kept within one period of the time (a rate a little
+off the one reported is made up for one period at a time). In a
+measurement of 16 runs of 6000 refreshes at each of 23.976, 24, 50,
+59.94, 60 and 120 Hz, at every phase and with up to 2 ms of jitter, the
+animations no longer skip or repeat a frame (60 Hz: 5149 double and 1148
+zero steps before, none after). Video does not use this clock.
+---
+ xbmc/utils/TimeUtils.cpp | 53 +++++++++++++++++++++++++++++++---------
+ xbmc/utils/TimeUtils.h   | 15 ++++++++++++
+ 2 files changed, 56 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/utils/TimeUtils.cpp b/xbmc/utils/TimeUtils.cpp
+index 649d66c..e99cefe 100644
+--- a/xbmc/utils/TimeUtils.cpp
++++ b/xbmc/utils/TimeUtils.cpp
+@@ -13,6 +13,11 @@
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++
+ #if defined(TARGET_DARWIN)
+ #include <mach/mach_time.h>
+ #include <CoreVideo/CVHostTime.h>
+@@ -61,20 +66,44 @@ int64_t CurrentHostFrequency(void)
+ 
+ unsigned int CTimeUtils::frameTime = 0;
+ 
++namespace
++{
++// the clock of the animations with the fractions of the refresh periods (frameTime is its whole ms),
++// and the time of its last update
++double exactFrameTime = 0.0;
++double lastUpdateTime = 0.0;
++} // namespace
++
++double CTimeUtils::NextFrameTime(double last, double lastNow, double now, double period)
++{
++  // (no known refresh: the time itself)
++  if (!(period > 0.0) || !std::isfinite(period))
++    return std::max(last, now);
++  if (now <= lastNow)
++    return last;
++  double next = last + std::round((now - lastNow) / period) * period;
++  if (next < now - period)
++    next += period;
++  else if (next > now + period)
++    next -= period;
++  return std::max(last, next);
++}
++
+ void CTimeUtils::UpdateFrameTime(bool flip)
+ {
+-  auto now = std::chrono::steady_clock::now();
+-  auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - startTime);
+-
+-  unsigned int currentTime = duration.count();
+-  unsigned int last = frameTime;
+-  while (frameTime < currentTime)
+-  {
+-    frameTime += (unsigned int)(1000 / CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS());
+-    // observe wrap around
+-    if (frameTime < last)
+-      break;
+-  }
++  // Hades: the periods keep their fraction, and the steps follow the refreshes that passed. With
++  // whole ms (16 at 60 Hz for 16.67 of each refresh), the clock fell behind by 0.67 ms a refresh
++  // and made up for it with a double step (32 ms) every 24 refreshes: the animations moved by two
++  // frames in one, 2.5 times a second.
++  const double now =
++      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startTime)
++          .count();
++  exactFrameTime = NextFrameTime(
++      exactFrameTime, lastUpdateTime, now,
++      1000.0 / static_cast<double>(CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS()));
++  lastUpdateTime = now;
++  // (the whole ms wrap around after 49.7 days, as they did)
++  frameTime = static_cast<unsigned int>(static_cast<uint64_t>(exactFrameTime));
+ }
+ 
+ unsigned int CTimeUtils::GetFrameTime()
+diff --git a/xbmc/utils/TimeUtils.h b/xbmc/utils/TimeUtils.h
+index d7740d7..b20e2e6 100644
+--- a/xbmc/utils/TimeUtils.h
++++ b/xbmc/utils/TimeUtils.h
+@@ -32,6 +32,21 @@ public:
+    * @note Not threadsafe
+    */
+   static unsigned int GetFrameTime();
++
++  /*!
++   * @brief The clock of the animations after a refresh, in ms. It goes on by the refreshes that
++   * passed since the last update (the time between the two, in periods, rounded), with the fraction
++   * of the period kept (16.67 ms at 60 Hz). It never goes back, and is kept within one period of
++   * the time: a rate that differs a little from the one reported is made up for one period at a
++   * time.
++   * @param last The clock at the last update
++   * @param lastNow The time of the last update
++   * @param now The time of this update
++   * @param period The refresh period
++   * @return The clock after this update
++   */
++  static double NextFrameTime(double last, double lastNow, double now, double period);
++
+   static CDateTime GetLocalTime(time_t time);
+   
+   /*!
+-- 
+2.53.0
+

@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:05:00 +0000
+Subject: [PATCH] e2fsck: clone each node of an extent tree to its own block
+
+clone_file_block() gives the blocks of one logical cluster the same new
+cluster. It recognizes them by their logical block, but that is -1 for
+every node of an extent tree. Once it has cloned a node, it takes each
+of the nodes after it for the same cluster, even those that nothing else
+claims, until it clones a block of data. It copies them all over the
+same new block and makes their index entries point to it, so the file
+keeps only the blocks of the last one.
+
+It is enough for one block number in an extent to be wrong and to be
+that of a node. In a file with nine leaves and one wrong block, most of
+the file was lost. Now only that block is.
+
+Use that shortcut only for the blocks of data.
+---
+ e2fsck/pass1b.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/e2fsck/pass1b.c b/e2fsck/pass1b.c
+index 515d134..4e1f345 100644
+--- a/e2fsck/pass1b.c
++++ b/e2fsck/pass1b.c
+@@ -830,7 +830,7 @@ static int clone_file_block(ext2_filsys fs,
+ 
+ 	c = EXT2FS_B2C(fs, blockcnt);
+ 
+-	if (c == cs->dup_cluster && cs->alloc_block) {
++	if (blockcnt >= 0 && c == cs->dup_cluster && cs->alloc_block) {
+ 		new_block = cs->alloc_block;
+ 		goto got_block;
+ 	}
+-- 
+2.53.0
+

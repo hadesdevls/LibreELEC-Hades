@@ -1,0 +1,33 @@
+From 7b3b537d55128c5fa14df73cd216701e0ea79c41 Mon Sep 17 00:00:00 2001
+From: Martin Mirchev <mmirchev@comp.nus.edu.sg>
+Date: Tue, 27 Oct 2026 11:45:20 +0800
+Subject: [PATCH] avcodec/vp3: fix quantizer matrix update with frame threading
+
+vp3_update_thread_context() compared every s->qps[i] with s1->qps[1]
+instead of s1->qps[i]. When a thread's previous qps[i] happened to
+equal the new qps[1], qmat[i] was not copied while qps[] still was, so
+the next frame with the same quantizers was dequantized with a stale
+matrix and the output depended on the number of threads.
+
+This only affects Theora streams that use more than one quantizer per
+frame.
+
+Signed-off-by: Martin Mirchev <mmirchev@comp.nus.edu.sg>
+(cherry picked from commit 7b3b537d55128c5fa14df73cd216701e0ea79c41)
+---
+ libavcodec/vp3.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/libavcodec/vp3.c b/libavcodec/vp3.c
+index 8ec8b948f0f0..0bf14d155e8d 100644
+--- a/libavcodec/vp3.c
++++ b/libavcodec/vp3.c
+@@ -2514,7 +2514,7 @@ static int vp3_update_thread_context(AVCodecContext *dst, const AVCodecContext *
+     if (s != s1) {
+         // copy qscale data if necessary
+         for (int i = 0; i < 3; i++) {
+-            if (s->qps[i] != s1->qps[1]) {
++            if (s->qps[i] != s1->qps[i]) {
+                 qps_changed = 1;
+                 memcpy(&s->qmat[i], &s1->qmat[i], sizeof(s->qmat[i]));
+             }

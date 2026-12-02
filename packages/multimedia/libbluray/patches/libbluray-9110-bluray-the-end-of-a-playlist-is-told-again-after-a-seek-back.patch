@@ -1,0 +1,41 @@
+From 7dde465ce825a2b66291933783bf23808d08504b Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:05:41 +0000
+Subject: [PATCH 2/3] bluray: the end of a playlist is told again after a seek
+ back
+
+end_of_playlist was set when the reading reached the end of the
+playlist and cleared only when a playlist was opened. After a seek back
+from the end, the second end was never told to the BD-J application
+(BDJ_EVENT_END_OF_PLAYLIST), and one that waits for it to go back to its
+menu stayed where it was. An end read but not told yet when the seek
+came was told after the seek, ahead of the new pass.
+
+A seek clears it: the end is told each time the reading gets there.
+With presentation timing, an end held for the picture is handed over by
+the seek as before.
+
+Found by matthane (CoreELEC Canary, 449df987011c).
+---
+ src/libbluray/bluray.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+index 18ddba9..7afaad3 100644
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -2418,6 +2418,11 @@ static int64_t _seek_internal(BLURAY *bd,
+         /* update title position */
+         bd->s_pos = (uint64_t)title_pkt * 192;
+ 
++        /* the reading left the end of the playlist (if it was there): reaching it again is
++         * told again (BDJ_EVENT_END_OF_PLAYLIST), and an end read before the seek but not
++         * told yet is not told after it */
++        bd->end_of_playlist = 0;
++
+         /* Update PSR_TIME */
+         media_time = _update_time_psr_from_stream(bd);
+ 
+-- 
+2.53.0
+

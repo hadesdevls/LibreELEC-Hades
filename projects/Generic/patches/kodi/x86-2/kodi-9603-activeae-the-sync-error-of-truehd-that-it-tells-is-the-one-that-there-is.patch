@@ -1,0 +1,76 @@
+From a4cd35f8cc8cc2f1d2fe2dce6f78f94d9087c446 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:51:15 +0000
+Subject: [PATCH] ActiveAE: the sync error of TrueHD that it tells is the one
+ that there is
+
+The engine measures TrueHD scaled down by 0.45 so that its uneven packets do
+not start a correction, and told the player that error as it was. The player
+let its clock be 111 ms off where it allows 50, and moved it by less than half
+of what it was off. The engine keeps its scale for its own decisions, and
+tells the error in milliseconds of real time, as for the other formats.
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 5 +++++
+ xbmc/cores/AudioEngine/Utils/TrueHDSyncScale.h       | 5 +++--
+ xbmc/cores/VideoPlayer/AudioSinkAE.cpp               | 7 ++-----
+ 3 files changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 0631dc1..2b41ee3 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -212,6 +212,11 @@ void CEngineStats::UpdateStream(CActiveAEStream *stream)
+       float delay = 0;
+       str.m_syncState = stream->m_syncState;
+       str.m_syncError = stream->m_syncError.GetLastError(str.m_errorTime);
++      // Hades: the engine alone measures TrueHD scaled down, and what it tells is the error as it
++      // is. Scaled, the player let its clock be 111 ms off where it allows 50, and moved it by less
++      // than half of that.
++      if (!m_pcmOutput && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD)
++        str.m_syncError /= TRUEHD_SYNC_ERROR_SCALE;
+       if (stream->m_processingBuffers)
+       {
+         str.m_resampleRatio = stream->m_processingBuffers->GetRR();
+diff --git a/xbmc/cores/AudioEngine/Utils/TrueHDSyncScale.h b/xbmc/cores/AudioEngine/Utils/TrueHDSyncScale.h
+index e11d971..21b9ade 100644
+--- a/xbmc/cores/AudioEngine/Utils/TrueHDSyncScale.h
++++ b/xbmc/cores/AudioEngine/Utils/TrueHDSyncScale.h
+@@ -13,7 +13,8 @@ namespace AE
+ //! The audio engine measures the sync error of TrueHD passed through scaled down by this, as Kodi
+ //! has it (CActiveAE::RunStages(): "underestimate error for TrueHD passthrough"): its packets come
+ //! in unevenly, and the scaled error keeps that from triggering corrections. The error the engine
+-//! averages and tells (CAESyncInfo::error) is scaled; divided by this, it is the error itself, in
+-//! milliseconds of real time, which a correction of the sync is counted in (CActiveAE::SyncStream()).
++//! averages is scaled. Divided by this, it is the error itself, in milliseconds of real time, which
++//! a correction of the sync is counted in (CActiveAE::SyncStream()) and the engine tells
++//! (CAESyncInfo::error, CEngineStats::UpdateStream()).
+ constexpr double TRUEHD_SYNC_ERROR_SCALE = 0.45;
+ } // namespace AE
+diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+index 72769b7..3d07f6b 100644
+--- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
++++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
+@@ -14,7 +14,6 @@
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEAudioFormat.h"
+ #include "cores/AudioEngine/Utils/AEStreamData.h"
+-#include "cores/AudioEngine/Utils/TrueHDSyncScale.h"
+ #include "utils/XTimeUtils.h"
+ #include "utils/log.h"
+ 
+@@ -114,10 +113,8 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
+       m_syncErrorTime = info.errortime;
+       m_syncError = info.error / 1000 * DVD_TIME_BASE;
+       m_resampleRatio = info.rr;
+-      // Hades: where the sound is against the clock, in its own unit, for the A/V line
+-      m_heardError = m_bPassthrough && m_dataType == CAEStreamInfo::STREAM_TYPE_TRUEHD
+-                         ? m_syncError / AE::TRUEHD_SYNC_ERROR_SCALE
+-                         : m_syncError;
++      // Hades: where the sound is against the clock, for the A/V line
++      m_heardError = m_syncError;
+       TellSyncError(true);
+     }
+   }
+-- 
+2.53.0
+

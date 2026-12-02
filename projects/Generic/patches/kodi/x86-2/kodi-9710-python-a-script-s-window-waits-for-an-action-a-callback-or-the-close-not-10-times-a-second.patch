@@ -1,0 +1,226 @@
+From 60f7c2a37f263ddca037c0e709a8a334fa0149f1 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:42:20 +0000
+Subject: [PATCH] [python] A script's window waits for an action, a callback or
+ the close, not 10 times a second
+
+Window::doModal(), while a window of a script (xbmcgui.Window,
+WindowDialog, WindowXML, WindowXMLDialog) is open, woke every 100 ms:
+to run the callbacks queued for the script's thread (those of an
+xbmc.Monitor or xbmc.Player that it made) and to see whether Kodi was
+closing (g_application.m_bStop), for which there was no event. Actions
+and close() already woke it at once.
+
+The window now waits for its action event with the CallbackWaiter of
+waitForAbort(): a callback queued for its thread sets that event, and so
+does a new CallbackWaiter::Closing() that XBPython::NotifyScriptAborting()
+calls when all scripts are told to abort, which CApplication::Stop() does
+right after setting m_bStop. Callbacks that come one after another still
+run at most once in 100 ms, as before (CallbackWaiter::Rearm()), while
+actions, close() and the close of Kodi wake it at once; one still queued
+that cannot run yet is looked at every 100 ms, as before, never in a
+loop. Without any of those, it waits up to an hour at a time.
+
+Nothing changes for a script: the same callbacks in the same thread, the
+same values, only sooner and with fewer wakes.
+---
+ xbmc/interfaces/legacy/CallbackHandler.cpp | 58 ++++++++++++++++++++--
+ xbmc/interfaces/legacy/CallbackHandler.h   | 36 ++++++++++++++
+ xbmc/interfaces/legacy/Window.cpp          | 12 ++++-
+ xbmc/interfaces/python/XBPython.cpp        |  5 ++
+ 4 files changed, 105 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/interfaces/legacy/CallbackHandler.cpp b/xbmc/interfaces/legacy/CallbackHandler.cpp
+index b0bf383..dccd900 100644
+--- a/xbmc/interfaces/legacy/CallbackHandler.cpp
++++ b/xbmc/interfaces/legacy/CallbackHandler.cpp
+@@ -38,16 +38,57 @@ namespace XBMCAddon
+   static bool g_callQueueClosed = false;
+   // Hades: the threads that wait for their callbacks (CallbackWaiter)
+   static std::vector<CallbackWaiter*> g_waiters;
++  // Hades: Kodi is closing (CallbackWaiter::Closing())
++  static bool g_closing = false;
+ 
+-  CallbackWaiter::CallbackWaiter()
++  bool CallbackWaiter::queuedFor(std::thread::id thread)
++  {
++    return std::ranges::any_of(g_callQueue, [thread](const AddonClass::Ref<AsyncCallbackMessage>& p)
++                               { return p->handler->m_thread == thread; });
++  }
++
++  CallbackWaiter::CallbackWaiter() : m_target(event)
+   {
+     std::unique_lock lock(critSection);
+     g_waiters.push_back(this);
+-    if (std::ranges::any_of(g_callQueue, [this](const AddonClass::Ref<AsyncCallbackMessage>& p)
+-                            { return p->handler->m_thread == thread; }))
++    if (queuedFor(thread))
+       event.Set();
+   }
+ 
++  CallbackWaiter::CallbackWaiter(CEvent& wake) : m_target(wake), m_window(true)
++  {
++    std::unique_lock lock(critSection);
++    g_waiters.push_back(this);
++    if (g_closing || queuedFor(thread))
++      m_target.Set();
++  }
++
++  bool CallbackWaiter::Rearm()
++  {
++    std::unique_lock lock(critSection);
++    // (one still queued: run it after the interval, as before; setting the event for it would
++    // spin if it cannot run yet)
++    if (m_woken || queuedFor(thread))
++    {
++      m_woken = false;
++      m_armed = false;
++      return true;
++    }
++    m_armed = true;
++    return false;
++  }
++
++  void CallbackWaiter::Closing()
++  {
++    std::unique_lock lock(critSection);
++    g_closing = true;
++    for (CallbackWaiter* waiter : g_waiters)
++    {
++      if (waiter->m_window)
++        waiter->m_target.Set();
++    }
++  }
++
+   CallbackWaiter::~CallbackWaiter()
+   {
+     std::unique_lock lock(critSection);
+@@ -69,8 +110,15 @@ namespace XBMCAddon
+     // Hades: the thread that runs it, if it waits for it now (CallbackWaiter)
+     for (CallbackWaiter* waiter : g_waiters)
+     {
+-      if (waiter->thread == m_thread)
+-        waiter->event.Set();
++      if (waiter->thread == m_thread && waiter->m_armed)
++      {
++        waiter->m_target.Set();
++        if (waiter->m_window)
++        {
++          waiter->m_armed = false;
++          waiter->m_woken = true;
++        }
++      }
+     }
+   }
+ 
+diff --git a/xbmc/interfaces/legacy/CallbackHandler.h b/xbmc/interfaces/legacy/CallbackHandler.h
+index e6c9e85..0944f9d 100644
+--- a/xbmc/interfaces/legacy/CallbackHandler.h
++++ b/xbmc/interfaces/legacy/CallbackHandler.h
+@@ -84,14 +84,50 @@ namespace XBMCAddon
+   {
+   public:
+     CallbackWaiter();
++    /**
++     * Hades: the waiter of a window that a script shows (xbmcgui.Window.doModal()): it sets wake
++     * (the window's action event, which the window waits for) instead of its own event, and also
++     * when Kodi closes (Closing()). After a callback has set it, the next ones do not until
++     * Rearm(): see there.
++     */
++    explicit CallbackWaiter(CEvent& wake);
+     ~CallbackWaiter();
+     CallbackWaiter(const CallbackWaiter&) = delete;
+     CallbackWaiter& operator=(const CallbackWaiter&) = delete;
+ 
++    /**
++     * Hades (a waiter made with wake), before each wait: true if a callback has set wake since the
++     * last call, or one for this thread is still queued; then the caller waits RUN_INTERVAL, and
++     * callbacks do not set wake until the next call, so that a stream of them wakes the thread no
++     * more often than before (its other wakes, an action or the close, still come at once).
++     * Otherwise false, and the next callback for this thread sets wake.
++     */
++    bool Rearm();
++
++    /**
++     * Hades: Kodi is closing (all scripts are told to abort): every waiter made with wake is woken,
++     * and one made from now on is woken when made, so that a window sees that Kodi closes at once
++     * instead of in up to 100 ms.
++     */
++    static void Closing();
++
+     static constexpr std::chrono::milliseconds RUN_INTERVAL{100};
+ 
+     CEvent event;
+     const std::thread::id thread{std::this_thread::get_id()};
++
++  private:
++    friend class RetardedAsyncCallbackHandler;
++
++    // whether a callback for a handler that thread made is queued (the lock of the queue held)
++    static bool queuedFor(std::thread::id thread);
++
++    // what a callback for this thread sets: event, or the wake of a window
++    CEvent& m_target;
++    const bool m_window = false;
++    // (a window) whether a callback sets m_target now, and whether one has since the last Rearm()
++    bool m_armed = true;
++    bool m_woken = false;
+   };
+ 
+ }
+diff --git a/xbmc/interfaces/legacy/Window.cpp b/xbmc/interfaces/legacy/Window.cpp
+index dbf63f8..a1e4a05 100644
+--- a/xbmc/interfaces/legacy/Window.cpp
++++ b/xbmc/interfaces/legacy/Window.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "Window.h"
+ 
++#include "CallbackHandler.h"
+ #include "ServiceBroker.h"
+ #include "WindowException.h"
+ #include "WindowInterceptor.h"
+@@ -675,6 +676,11 @@ namespace XBMCAddon
+         if(iWindowId != ACTIVE_WINDOW)
+           show();
+ 
++        // Hades: woken by an action, by close(), by a callback queued for this thread and when Kodi
++        // closes, not every 100 ms to look for the last two: a script that shows a window no longer
++        // wakes 10 times a second for nothing (and callbacks that come one after another still run
++        // at most once in 100 ms, as before: CallbackWaiter::Rearm())
++        CallbackWaiter callbacks(m_actionEvent);
+         while (bModal && !g_application.m_bStop)
+         {
+           languageHook->MakePendingCalls(); // MakePendingCalls
+@@ -684,7 +690,11 @@ namespace XBMCAddon
+           {
+             {
+               DelayedCallGuard dcguard(languageHook);
+-              stillWaiting = WaitForActionEvent(100) ? false : true;
++              // (an hour at most at a time: a wait cannot be given the longest durations)
++              const std::chrono::milliseconds wait{callbacks.Rearm() ? CallbackWaiter::RUN_INTERVAL
++                                                                     : std::chrono::hours{1}};
++              stillWaiting =
++                  WaitForActionEvent(static_cast<unsigned int>(wait.count())) ? false : true;
+             }
+ 
+             // If application has quit, close the window
+diff --git a/xbmc/interfaces/python/XBPython.cpp b/xbmc/interfaces/python/XBPython.cpp
+index 63e32c8..35aea1d 100644
+--- a/xbmc/interfaces/python/XBPython.cpp
++++ b/xbmc/interfaces/python/XBPython.cpp
+@@ -723,6 +723,11 @@ void XBPython::NotifyScriptAborting(ILanguageInvoker* invoker)
+       m_abortedAllInvokers = true;
+   }
+ 
++  // Hades: all scripts abort when Kodi closes: a window that a script shows sees it at once
++  // (Window::doModal() no longer looks for it every 100 ms)
++  if (invoker == NULL)
++    XBMCAddon::CallbackWaiter::Closing();
++
+   LOCK_AND_COPY(std::vector<XBMCAddon::xbmc::Monitor*>, tmp, m_vecMonitorCallbackList);
+   for (auto& it : tmp)
+   {
+-- 
+2.53.0
+

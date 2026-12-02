@@ -1,0 +1,181 @@
+From 16c4846f65ac267cbfa3576d86fc04666a073908 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:01:57 +0000
+Subject: [PATCH] [smb] Do not stop the interface to list or count a busy share
+
+libsmbclient is used under one lock (CSMB) for all of Kodi, and a read of
+a playing video holds it for as long as the server takes to answer: up
+to the client timeout (30 s) and more while the file cache reopens the
+file. Two things on the thread of the interface waited for it:
+
+- A media window fetches its first listing there (OnInitWindow(), "to
+  ensure the items are setup prior to skin animations kicking off").
+  With the server stopped while a video played from it, opening the
+  share in Videos stopped the interface for 47 s in QEMU; Kodi's own
+  report put its thread under CSMBDirectory::CSMBDirectory() and, with
+  that out of the way, under CSMBDirectory::GetDirectory().
+- CSMBDirectory() and ~CSMBDirectory() took the lock only to count the
+  folder (AddActiveConnection(), AddIdleConnection()), and a folder is
+  also made and dropped there by a listing in a job (ReleaseDirImpl()
+  after the busy dialog, or after it was cancelled).
+
+When the client of the window's path is busy in another thread
+(CDirectory::WouldWait(), for SMB a try_lock() of that lock), take the
+delayed Refresh that plugin paths already use: it lists in a job, with
+the busy dialog over a working interface that can cancel it. When the
+client is free nothing changes, and other paths are not affected.
+
+The count of open files and folders is atomic and taken without the
+lock. CheckIfIdle() still reads it under the lock before it closes the
+context, and every use of the context takes the lock and makes it again
+if it was closed, so a count that changes in between only makes a closed
+context be made again, which could already happen when the count waited
+for the lock. The idle timer is atomic too (SetActivityTime() already
+wrote it without the lock), and AddIdleConnection() sets it before the
+count drops, so CheckIfIdle() never finds no connection with an old
+timer.
+---
+ xbmc/filesystem/Directory.cpp              | 13 +++++++++++++
+ xbmc/filesystem/Directory.h                |  5 +++++
+ xbmc/platform/posix/filesystem/SMBFile.cpp | 18 +++++++++++++++---
+ xbmc/platform/posix/filesystem/SMBFile.h   |  9 +++++++--
+ xbmc/windows/GUIMediaWindow.cpp            |  7 ++++++-
+ 5 files changed, 46 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/filesystem/Directory.cpp b/xbmc/filesystem/Directory.cpp
+index 1247bdd..5192b60 100644
+--- a/xbmc/filesystem/Directory.cpp
++++ b/xbmc/filesystem/Directory.cpp
+@@ -30,6 +30,10 @@
+ #include "utils/log.h"
+ #include "video/VideoFileItemClassify.h"
+ 
++#if defined(HAS_FILESYSTEM_SMB) && !defined(TARGET_WINDOWS)
++#include "platform/posix/filesystem/SMBFile.h"
++#endif
++
+ using namespace KODI;
+ using namespace XFILE;
+ using namespace std::chrono_literals;
+@@ -477,3 +481,12 @@ void CDirectory::FilterFileDirectories(CFileItemList &items, const std::string &
+     }
+   }
+ }
++
++bool CDirectory::WouldWait(const CURL& url)
++{
++#if defined(HAS_FILESYSTEM_SMB) && !defined(TARGET_WINDOWS)
++  if (url.IsProtocol("smb"))
++    return smb.IsBusy();
++#endif
++  return false;
++}
+diff --git a/xbmc/filesystem/Directory.h b/xbmc/filesystem/Directory.h
+index 08067ac..7a66454 100644
+--- a/xbmc/filesystem/Directory.h
++++ b/xbmc/filesystem/Directory.h
+@@ -52,6 +52,11 @@ public:
+   static bool Create(const CURL& url);
+   static bool Exists(const CURL& url, bool bUseCache = true);
+   static bool Remove(const CURL& url);
++  /*!
++   * \brief Hades: a listing of url now would wait for another thread: the client of its share is
++   * busy (for SMB, a read holds the lock of the whole client for as long as the server takes)
++   */
++  static bool WouldWait(const CURL& url);
+   static bool RemoveRecursive(const CURL& url);
+ 
+   static bool GetDirectory(const std::string& strPath
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.cpp b/xbmc/platform/posix/filesystem/SMBFile.cpp
+index 0e41640..8a802dd 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.cpp
++++ b/xbmc/platform/posix/filesystem/SMBFile.cpp
+@@ -739,18 +739,30 @@ void CSMB::SetActivityTime()
+ 
+ /* The following two function is used to keep track on how many Opened files/directories there are.
+    This makes the idle timer not count if a movie is paused for example */
++// Hades: without the lock. A read of a share holds it for as long as the server takes to answer
++// (up to the client timeout, 30 s, and more while the file is reopened), and a folder is made
++// (CSMBDirectory()) on the thread of the interface when a window lists a share: the interface
++// stopped for that long just to count the folder. The count is atomic; CheckIfIdle() still looks at
++// it under the lock before it closes the context, and every use of the context takes the lock and
++// makes the context again if it was closed (Init()), so a count that changes in between only makes
++// a context that is closed be made again, as it was when the count waited for the lock.
+ void CSMB::AddActiveConnection()
+ {
+-  std::unique_lock lock(*this);
+   m_OpenConnections++;
+ }
+ void CSMB::AddIdleConnection()
+ {
+-  std::unique_lock lock(*this);
+-  m_OpenConnections--;
+   /* If we close a file we reset the idle timer so that we don't have any weird behaviours if a user
+      leaves the movie paused for a long while and then press stop */
++  // Hades: the timer first, so that CheckIfIdle() never sees no connection with an old timer
+   m_IdleTimeout = 180;
++  m_OpenConnections--;
++}
++
++bool CSMB::IsBusy()
++{
++  std::unique_lock lock(*this, std::try_to_lock);
++  return !lock.owns_lock();
+ }
+ 
+ CURL CSMB::GetResolvedUrl(const CURL& url)
+diff --git a/xbmc/platform/posix/filesystem/SMBFile.h b/xbmc/platform/posix/filesystem/SMBFile.h
+index 005ebee..9e54cb6 100644
+--- a/xbmc/platform/posix/filesystem/SMBFile.h
++++ b/xbmc/platform/posix/filesystem/SMBFile.h
+@@ -19,6 +19,7 @@
+ #include "powermanagement/PowerState.h"
+ #include "threads/CriticalSection.h"
+ 
++#include <atomic>
+ #include <cerrno>
+ #include <cstdint>
+ #include <string>
+@@ -46,6 +47,8 @@ public:
+   void SetActivityTime();
+   void AddActiveConnection();
+   void AddIdleConnection();
++  //! Hades: another thread holds the lock (a read, a listing...), so a call now would wait for it
++  bool IsBusy();
+   std::string URLEncode(const std::string &value);
+   std::string URLEncode(const CURL &url);
+ 
+@@ -54,8 +57,10 @@ public:
+ 
+ private:
+   SMBCCTX *m_context;
+-  int m_OpenConnections;
+-  unsigned int m_IdleTimeout;
++  // Hades: atomic, so that counting a file or a folder does not wait for the lock (see
++  // AddActiveConnection())
++  std::atomic<int> m_OpenConnections{0};
++  std::atomic<unsigned int> m_IdleTimeout{0};
+   static bool IsFirstInit;
+ };
+ 
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index 83ae532..7cb4fbf 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -1753,7 +1753,12 @@ void CGUIMediaWindow::OnInitWindow()
+   // those scripts may open windows and we can't open a window
+   // while opening this one.
+   // for plugin sources delay call to Refresh
+-  if (!URIUtils::IsPlugin(m_vecItems->GetPath()))
++  // Hades: and for a share whose client another thread holds (a video that plays from it and waits
++  // for the server, for example): the fetch here, on the thread of the interface, would stop the
++  // interface until that thread lets go, up to the client's timeout and more. The delayed Refresh
++  // lists in a job, with the busy dialog over a working interface.
++  if (!URIUtils::IsPlugin(m_vecItems->GetPath()) &&
++      !XFILE::CDirectory::WouldWait(CURL(m_vecItems->GetPath())))
+   {
+     Refresh();
+   }
+-- 
+2.53.0
+

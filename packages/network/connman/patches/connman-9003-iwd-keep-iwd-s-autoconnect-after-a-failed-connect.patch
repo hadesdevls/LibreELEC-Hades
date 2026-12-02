@@ -1,0 +1,93 @@
+From 6b20da8f9b65c4209be59a21c54984f027b30ba0 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 05:30:52 +0000
+Subject: [PATCH] iwd: keep iwd's autoconnect after a failed connect
+
+When iwd answers a Connect() with an error, the plugin reports it to the
+core (net.connman.iwd.Failed becomes invalid-key) and the core then
+disconnects the network. The plugin turned that into
+Station.Disconnect(), which iwd takes as "the user disconnected": it
+turns its autoconnect off, for every network of the station. iwd had
+already ended the attempt, so there was nothing to disconnect.
+
+The service is left in failure, which the core does not autoconnect: a
+Wi-Fi service in failure is left to the user and to the native
+autoconnect (do_auto_connect() and is_ignore() in src/service.c). With
+the native one off as well, a favourite network that its access point
+rejected once, for example while it was starting, was never tried again
+until someone connected by hand.
+
+Do not send Station.Disconnect() while the core handles the error of a
+Connect() that iwd already answered. iwd then keeps its own policy: it
+retries the networks it knows, skips a BSS that rejected it for a while
+(60 seconds at first) and does not retry a network whose handshake
+failed until a new passphrase is given. When it connects, ConnMan
+follows it out of the failure state. A disconnect that the user asks
+for still turns iwd's autoconnect off.
+
+Upstream commit 499bfb619f20 ("iwd: Filter out connect failure for
+auto connect mode") kept iwd's autoconnect for the other errors by not
+reporting them; Failed is still reported, so that a wrong passphrase
+can be given again, and this keeps the autoconnect for it too.
+---
+ plugins/iwd.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/plugins/iwd.c b/plugins/iwd.c
+index 19229c1..aa4fb7e 100644
+--- a/plugins/iwd.c
++++ b/plugins/iwd.c
+@@ -118,6 +118,12 @@ struct iwd_network {
+ 	 * See Note [Managing autoconnect state] for more details.
+ 	 */
+ 	bool cm_autoconnect;
++
++	/*
++	 * Set while the core handles the error of a Connect() that iwd
++	 * already answered. See cm_network_disconnect().
++	 */
++	bool connect_failed;
+ };
+ 
+ /*
+@@ -263,6 +269,7 @@ static void cm_network_connect_cb(DBusMessage *message, void *user_data)
+ 			return;
+ 
+ 		DBG("%s connect failed: %s", path, dbus_error);
++		iwdn->connect_failed = true;
+ 		if (!strcmp(dbus_error, "net.connman.iwd.Failed") ||
+ 				!strcmp(dbus_error,
+ 					"net.connman.iwd.InvalidFormat"))
+@@ -271,6 +278,7 @@ static void cm_network_connect_cb(DBusMessage *message, void *user_data)
+ 		else if (!iwdn->cm_autoconnect)
+ 			connman_network_set_error(iwdn->network,
+ 					CONNMAN_NETWORK_ERROR_CONNECT_FAIL);
++		iwdn->connect_failed = false;
+ 		return;
+ 	}
+ 
+@@ -455,6 +463,24 @@ static int cm_network_disconnect(struct connman_network *network)
+ 	if (iwdd->disconnecting)
+ 		return -EALREADY;
+ 
++	/*
++	 * The core disconnects a network after it reports an error. When
++	 * the error is iwd's answer to our Connect(), iwd has already ended
++	 * that attempt and there is nothing to disconnect, but
++	 * Station.Disconnect() would turn off iwd's autoconnect (it means
++	 * "the user disconnected"). The service is then in failure, which
++	 * the core does not autoconnect, so a favourite that an access point
++	 * rejected once would never be tried again. Leave the station alone:
++	 * iwd keeps retrying networks it knows, skips a BSS that rejected it
++	 * for a while, and does not retry a network whose handshake failed
++	 * until a new passphrase is given.
++	 */
++	if (iwdn->connect_failed) {
++		DBG("%s connect already ended by iwd", iwdn->path);
++		connman_network_set_associating(network, false);
++		return 0;
++	}
++
+ 	iwds = g_hash_table_lookup(stations, iwdd->path);
+ 	if (!iwds)
+ 		return -EIO;

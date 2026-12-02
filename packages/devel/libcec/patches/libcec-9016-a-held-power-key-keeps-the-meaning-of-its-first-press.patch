@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:40:49 +0000
+Subject: [PATCH] cec: a held Power key keeps the meaning of its first press
+
+A device repeats <User Control Pressed> while its key is held (every
+200 to 450 ms, until <User Control Released>). HandleUserControlPressed()
+decides what a Power or Power Toggle key means at each message: 'on'
+unless this device is the active source and powered on. So when a TV
+wakes the source with a held Power key, the first message activates the
+source (and, since efe7d98c, does not hand the client the key); the
+repeat that follows finds it the active source, reads as 'off', hands
+the client its power key and sends <Inactive Source>, and the next one
+activates it again. Kodi maps the power key to its shutdown menu. A
+held key to switch the source off flips the same way.
+
+Seen with libCEC's own code and a simulated adapter: a wake-up held for
+three repeats sent <Active Source> twice and <Inactive Source> once and
+gave the client the power key; four repeats without a release left the
+source inactive.
+
+So the first press of a toggle is decided as before and remembered for
+its sender (the handler is the initiator's), destination and key; a
+repeat of it keeps that meaning: after a wake-up it does nothing more,
+after a switch-off it is the client's held key, as the repeat of any
+key is. A release, another key, or no repeat within 550 ms (the
+follower's timeout of a held key; the kernel's CEC core uses the same)
+ends it, and the next press is decided again. The time is taken on
+CLOCK_BOOTTIME where there is one, so a sleep in between ends it too.
+Power On and Power Off keys are not toggles and are left as they are.
+---
+ .../implementations/CECCommandHandler.cpp     | 57 ++++++++++++++++++-
+ .../implementations/CECCommandHandler.h       |  8 +++
+ 2 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/src/libcec/implementations/CECCommandHandler.cpp b/src/libcec/implementations/CECCommandHandler.cpp
+index 7bf8b90..382a736 100644
+--- a/src/libcec/implementations/CECCommandHandler.cpp
++++ b/src/libcec/implementations/CECCommandHandler.cpp
+@@ -43,12 +43,28 @@
+ #include "CECProcessor.h"
+ #include "LibCEC.h"
+ #include "CECTypeUtils.h"
++#include <time.h>
+ 
+ using namespace CEC;
+ 
+ #define LIB_CEC     m_busDevice->GetProcessor()->GetLib()
+ #define ToString(p) CCECTypeUtils::ToString(p)
+ #define REQUEST_POWER_STATUS_TIMEOUT 5000
++/* a held key is repeated by its sender every 200 to 450 ms; a press that comes later than
++   this after the last one of the same key is a new press (the follower's timeout of a held
++   key: the kernel's CEC core waits 550 ms for the next repeat, cec-core.c) */
++#define POWER_KEY_REPEAT_TIMEOUT_MS 550
++
++/* the time of a key press, in ms, on a clock that goes on while the system sleeps */
++static int64_t PowerKeyClockMs(void)
++{
++#if defined(CLOCK_BOOTTIME)
++  struct timespec ts;
++  if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++#endif
++  return GetTimeMs();
++}
+ 
+ CCECCommandHandler::CCECCommandHandler(CCECBusDevice *busDevice,
+                                        int32_t iTransmitTimeout /* = CEC_DEFAULT_TRANSMIT_TIMEOUT */,
+@@ -63,7 +79,11 @@ CCECCommandHandler::CCECCommandHandler(CCECBusDevice *busDevice,
+     m_bHandlerInited(false),
+     m_vendorId(CEC_VENDOR_UNKNOWN),
+     m_iActiveSourcePending(iActiveSourcePending),
+-    m_iPowerStatusRequested(0)
++    m_iPowerStatusRequested(0),
++    m_powerKeyDestination(CECDEVICE_UNKNOWN),
++    m_powerKeyCode(CEC_USER_CONTROL_CODE_UNKNOWN),
++    m_bPowerKeyOn(false),
++    m_iPowerKeyLastMs(0)
+ {
+ }
+ 
+@@ -793,6 +813,28 @@ int CCECCommandHandler::HandleUserControlPressed(const cec_command &command)
+   const bool bPowerToggle = (key == CEC_USER_CONTROL_CODE_POWER ||
+                              key == CEC_USER_CONTROL_CODE_POWER_TOGGLE_FUNCTION);
+ 
++  CECClientPtr client = device->GetClient();
++
++  // a device repeats <User Control Pressed> while its key is held. a repeat of a toggle is
++  // the same press: decided again, the repeat that follows a wake-up would read as 'off'
++  // (this device is the active source by then) and hand the client its power key, and the
++  // one after it as 'on' again. so a repeat keeps the meaning of the first press: after a
++  // wake-up it does nothing, after a switch-off it is the client's held key, as any key's
++  // repeat is. a release, another key, or no repeat within the timeout ends the press.
++  const int64_t iNowMs = PowerKeyClockMs();
++  if (bPowerToggle && m_powerKeyDestination == command.destination && m_powerKeyCode == key &&
++      iNowMs - m_iPowerKeyLastMs <= POWER_KEY_REPEAT_TIMEOUT_MS)
++  {
++    m_iPowerKeyLastMs = iNowMs;
++    LIB_CEC->AddLog(CEC_LOG_DEBUG, "%s held by %s: the repeat keeps the meaning of its first press (switch %s)",
++                    ToString(key), ToString(command.initiator), m_bPowerKeyOn ? "on" : "off");
++    if (!m_bPowerKeyOn && client)
++      client->SetCurrentButton(key);
++    return COMMAND_HANDLED;
++  }
++  m_powerKeyDestination = CECDEVICE_UNKNOWN;
++  m_powerKeyCode = CEC_USER_CONTROL_CODE_UNKNOWN;
++
+   bool bPowerOn(true);
+   if (bPowerToggle)
+   {
+@@ -802,9 +844,13 @@ int CCECCommandHandler::HandleUserControlPressed(const cec_command &command)
+     // switching off at the moment the user asked to watch it is never what was meant
+     bPowerOn = !device->IsActiveSource() ||
+         !(status == CEC_POWER_STATUS_ON || status == CEC_POWER_STATUS_IN_TRANSITION_STANDBY_TO_ON);
++
++    m_powerKeyDestination = command.destination;
++    m_powerKeyCode = key;
++    m_bPowerKeyOn = bPowerOn;
++    m_iPowerKeyLastMs = iNowMs;
+   }
+ 
+-  CECClientPtr client = device->GetClient();
+   // a toggle that woke this device is the TV's wake-up, not a keypress: the client's power
+   // key would switch off what the TV just switched on
+   if (client && !(bPowerToggle && bPowerOn))
+@@ -839,6 +885,13 @@ int CCECCommandHandler::HandleUserControlRelease(const cec_command &command)
+       !m_processor->IsHandledByLibCEC(command.destination))
+     return CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
+ 
++  // the held power key, if it was this one's, is released
++  if (m_powerKeyDestination == command.destination)
++  {
++    m_powerKeyDestination = CECDEVICE_UNKNOWN;
++    m_powerKeyCode = CEC_USER_CONTROL_CODE_UNKNOWN;
++  }
++
+   CECClientPtr client = m_processor->GetClient(command.destination);
+   if (client)
+     client->AddKey(false, true);
+diff --git a/src/libcec/implementations/CECCommandHandler.h b/src/libcec/implementations/CECCommandHandler.h
+index 070d4a5..615be9b 100644
+--- a/src/libcec/implementations/CECCommandHandler.h
++++ b/src/libcec/implementations/CECCommandHandler.h
+@@ -177,5 +177,13 @@ namespace CEC
+     CMutex             m_mutex;
+     int64_t            m_iPowerStatusRequested;
+     std::map<cec_opcode, std::vector<cec_command> > m_logsRequested;
++
++    /* the Power or Power Toggle key that this device holds down: a device repeats
++       <User Control Pressed> while its key is held, and every repeat means what the
++       first press meant (see HandleUserControlPressed()) */
++    cec_logical_address   m_powerKeyDestination;
++    cec_user_control_code m_powerKeyCode;
++    bool                  m_bPowerKeyOn;
++    int64_t               m_iPowerKeyLastMs;
+   };
+ };
+-- 
+2.53.0
+

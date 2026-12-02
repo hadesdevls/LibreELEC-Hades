@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:08:10 +0000
+Subject: [PATCH] ALSA: hda/hdmi: the rates and channels of the link of the
+ compressed formats of an ELD
+
+snd_hdmi_eld_update_pcm_info() limits the PCM device of an HDMI pin to
+the union of the sample rates and the largest channel count of the
+ELD's Short Audio Descriptors. A compressed format does not go out at
+its sample rate: IEC 61937 carries E-AC-3 at four times its rate in
+2 channels (192 kHz for 48 kHz), Dolby TrueHD (MAT) and DTS-HD Master
+Audio as HBR, 8 channels at 192 kHz (176.4 kHz for the 44.1 kHz
+family), and DTS-HD High Resolution in 2 channels at 192 kHz. Where the
+LPCM descriptor stops at 48 kHz and no other one lists 192 kHz, as on
+many TVs and sound bars, the device refused 192 kHz, so E-AC-3 and
+TrueHD could not be passed through although the sink declares them, and
+the player fell back to PCM. The only way around it was
+snd_hda_codec_hdmi.static_hdmi_pcm=1, which drops every limit of the
+ELD.
+
+Seen in issue #39 of LibreELEC Hades: TrueHD and E-AC-3 decoded to PCM;
+with static_hdmi_pcm=Y the reporter had 192 kHz and Atmos.
+
+So for each declared E-AC-3, MLP or DTS-HD descriptor the rates of its
+stream on the link are added (hdmi_eld_transport.h), and 8 channels for
+MLP and DTS-HD. Nothing is taken away. ALSA does not tell PCM from a
+bitstream here: the IEC 958 non-audio bit is written by alsa-lib's
+ctl_elems hook after hw_params, so a player that sends PCM has to limit
+it to the LPCM descriptor itself, as Kodi in LibreELEC Hades does.
+---
+ sound/hda/codecs/hdmi/eld.c                |  7 +++
+ sound/hda/codecs/hdmi/hdmi_eld_transport.h | 54 ++++++++++++++++++++++
+ 2 files changed, 61 insertions(+)
+ create mode 100644 sound/hda/codecs/hdmi/hdmi_eld_transport.h
+
+diff --git a/sound/hda/codecs/hdmi/eld.c b/sound/hda/codecs/hdmi/eld.c
+index fc6fe1b..fde0911 100644
+--- a/sound/hda/codecs/hdmi/eld.c
++++ b/sound/hda/codecs/hdmi/eld.c
+@@ -15,6 +15,7 @@
+ #include <sound/hda_chmap.h>
+ #include <sound/hda_codec.h>
+ #include "hda_local.h"
++#include "hdmi_eld_transport.h"
+ 
+ enum cea_edid_versions {
+ 	CEA_EDID_VER_NONE	= 0,
+@@ -210,6 +211,12 @@ void snd_hdmi_eld_update_pcm_info(struct snd_parsed_hdmi_eld *e,
+ 		rates |= a->rates;
+ 		if (a->channels > channels_max)
+ 			channels_max = a->channels;
++		/*
++		 * Hades: and the rates and channels that its stream takes on the link, for a
++		 * compressed format (hdmi_eld_transport.h): TrueHD and DTS-HD MA as HBR, E-AC-3
++		 * at four times its rate (issue #39)
++		 */
++		hdmi_eld_sad_transport(a->format, a->rates, &rates, &channels_max);
+ 		if (a->format == AUDIO_CODING_TYPE_LPCM) {
+ 			if (a->sample_bits & ELD_PCM_BITS_20) {
+ 				formats |= SNDRV_PCM_FMTBIT_S32_LE;
+diff --git a/sound/hda/codecs/hdmi/hdmi_eld_transport.h b/sound/hda/codecs/hdmi/hdmi_eld_transport.h
+new file mode 100644
+index 0000000..9a7bbe0
+--- /dev/null
++++ b/sound/hda/codecs/hdmi/hdmi_eld_transport.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Hades: the rates and channels that the stream of a compressed format takes on an HDMI link, for
++ * the formats that an ELD declares (issue #39).
++ *
++ * snd_hdmi_eld_update_pcm_info() limits a PCM device of an HDMI pin to the union of the sample
++ * rates and the largest channel count of the ELD's Short Audio Descriptors. A compressed format
++ * does not go out at its sample rate, though: IEC 61937 carries E-AC-3 at four times its rate in
++ * 2 channels (192 kHz for 48 kHz), and Dolby TrueHD (MAT) and DTS-HD Master Audio as HBR, 8 channels
++ * at 192 kHz (176.4 kHz for the 44.1 kHz family); DTS-HD High Resolution in 2 channels at 192 kHz.
++ * Where the LPCM descriptor stops at 48 kHz, as on many TVs and sound bars, the device refused
++ * 192 kHz, so E-AC-3 and TrueHD could not be passed through although the sink declares them.
++ *
++ * So the rates and channels of the link of each declared format are added. They are not told apart
++ * from PCM by ALSA: the IEC 958 non-audio bit that marks a bitstream is written by alsa-lib after
++ * hw_params, so a player that sends PCM limits it to the LPCM descriptor itself (Kodi does).
++ */
++#ifndef __HDMI_ELD_TRANSPORT_H
++#define __HDMI_ELD_TRANSPORT_H
++
++#include <sound/pcm.h>
++#include <sound/pcm_drm_eld.h>
++
++#define HDMI_ELD_RATES_44K1	(SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_176400)
++#define HDMI_ELD_RATES_48K	(SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000)
++
++/* @format: AUDIO_CODING_TYPE_*; @sad_rates: SNDRV_PCM_RATE_* of the descriptor */
++static inline void hdmi_eld_sad_transport(int format, u32 sad_rates, u32 *rates,
++					  unsigned int *channels_max)
++{
++	switch (format) {
++	case AUDIO_CODING_TYPE_EAC3:
++		if (sad_rates & SNDRV_PCM_RATE_32000)
++			*rates |= SNDRV_PCM_RATE_128000;
++		if (sad_rates & SNDRV_PCM_RATE_44100)
++			*rates |= SNDRV_PCM_RATE_176400;
++		if (sad_rates & SNDRV_PCM_RATE_48000)
++			*rates |= SNDRV_PCM_RATE_192000;
++		break;
++	case AUDIO_CODING_TYPE_MLP:
++	case AUDIO_CODING_TYPE_DTS_HD:
++		if (sad_rates & HDMI_ELD_RATES_48K)
++			*rates |= SNDRV_PCM_RATE_192000;
++		if (sad_rates & HDMI_ELD_RATES_44K1)
++			*rates |= SNDRV_PCM_RATE_176400;
++		if (*channels_max < 8)
++			*channels_max = 8;
++		break;
++	default:
++		break;
++	}
++}
++
++#endif /* __HDMI_ELD_TRANSPORT_H */
+-- 
+2.53.0
+

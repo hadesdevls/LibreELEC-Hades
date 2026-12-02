@@ -1,0 +1,288 @@
+From f32ccf5cfc4ad06b3053584b3bb3949613031f3a Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 02:14:54 +0000
+Subject: [PATCH] [settings] An unregistered callback is not called, and its
+ calls can be waited for
+
+CSettingsManager copies the callbacks of a setting and calls them without
+its lock. A callback that was unregistered after the copy was called all
+the same, and one that another thread was calling could be destroyed
+under that call: the settings window and JSON-RPC change settings with
+CSetting::SetValue() on their own threads.
+
+Each call now starts only if the callback is still registered for the
+setting, checked with the lock of the settings held, and is counted as
+under way with its thread. UnregisterCallback() takes an option to wait
+for the calls that other threads have under way, never for one on its own
+thread (a callback that unregisters itself). By default it does not wait,
+as before: a settings dialog cannot be waited for, its callback may need
+the lock of the GUI that the thread closing it holds.
+---
+ xbmc/settings/SettingsBase.cpp        |  5 +-
+ xbmc/settings/SettingsBase.h          |  4 +-
+ xbmc/settings/lib/SettingsManager.cpp | 97 +++++++++++++++++++++++----
+ xbmc/settings/lib/SettingsManager.h   | 44 +++++++++++-
+ 4 files changed, 132 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/settings/SettingsBase.cpp b/xbmc/settings/SettingsBase.cpp
+index 8b714f1..0dd17be 100644
+--- a/xbmc/settings/SettingsBase.cpp
++++ b/xbmc/settings/SettingsBase.cpp
+@@ -168,9 +168,10 @@ void CSettingsBase::RegisterCallback(ISettingCallback* callback,
+   m_settingsManager->RegisterCallback(callback, settingList);
+ }
+ 
+-void CSettingsBase::UnregisterCallback(ISettingCallback* callback)
++void CSettingsBase::UnregisterCallback(ISettingCallback* callback,
++                                       bool waitForCallsInProgress /* = false */)
+ {
+-  m_settingsManager->UnregisterCallback(callback);
++  m_settingsManager->UnregisterCallback(callback, waitForCallsInProgress);
+ }
+ 
+ SettingPtr CSettingsBase::GetSetting(const std::string& id) const
+diff --git a/xbmc/settings/SettingsBase.h b/xbmc/settings/SettingsBase.h
+index 904ca27..1e9ddac 100644
+--- a/xbmc/settings/SettingsBase.h
++++ b/xbmc/settings/SettingsBase.h
+@@ -96,8 +96,10 @@ public:
+    \brief Unregisters the given ISettingCallback implementation.
+ 
+    \param callback ISettingCallback implementation
++   \param waitForCallsInProgress Wait for the calls of the callback that other threads have under
++   way (see CSettingsManager::UnregisterCallback())
+    */
+-  void UnregisterCallback(ISettingCallback* callback);
++  void UnregisterCallback(ISettingCallback* callback, bool waitForCallsInProgress = false);
+ 
+   /*!
+    \brief Gets the setting with the given identifier.
+diff --git a/xbmc/settings/lib/SettingsManager.cpp b/xbmc/settings/lib/SettingsManager.cpp
+index 0fbb7dd..1ef4a37 100644
+--- a/xbmc/settings/lib/SettingsManager.cpp
++++ b/xbmc/settings/lib/SettingsManager.cpp
+@@ -444,11 +444,67 @@ void CSettingsManager::RegisterCallback(ISettingCallback* callback,
+   }
+ }
+ 
+-void CSettingsManager::UnregisterCallback(ISettingCallback *callback)
++void CSettingsManager::UnregisterCallback(ISettingCallback* callback,
++                                          bool waitForCallsInProgress /* = false */)
+ {
+-  std::unique_lock lock(m_settingsCritical);
+-  for (auto& [_, setting] : m_settings)
+-    setting.callbacks.erase(callback);
++  {
++    std::unique_lock lock(m_settingsCritical);
++    for (auto& [_, setting] : m_settings)
++      setting.callbacks.erase(callback);
++  }
++
++  // A call is only started while the callback is registered, with m_settingsCritical held
++  // (StartCallbackCall()): from here on, no new one starts.
++  if (!waitForCallsInProgress)
++    return;
++
++  const std::thread::id self = std::this_thread::get_id();
++  std::unique_lock lock(m_callbackCallsCritical);
++  m_callbackCallEnded.wait(lock,
++                           [this, callback, self]
++                           {
++                             return std::ranges::none_of(
++                                 m_callbackCalls, [callback, self](const auto& call)
++                                 { return call.first == callback && call.second != self; });
++                           });
++}
++
++bool CSettingsManager::StartCallbackCall(const std::string& settingId,
++                                         ISettingCallback* callback) const
++{
++  std::shared_lock lock(m_settingsCritical);
++  const auto settingIt = FindSetting(settingId);
++  if (settingIt == m_settings.end() || !settingIt->second.callbacks.contains(callback))
++    return false;
++
++  std::unique_lock callsLock(m_callbackCallsCritical);
++  m_callbackCalls.emplace_back(callback, std::this_thread::get_id());
++  return true;
++}
++
++void CSettingsManager::EndCallbackCall(ISettingCallback* callback) const
++{
++  std::unique_lock lock(m_callbackCallsCritical);
++  const auto it =
++      std::ranges::find(m_callbackCalls, std::make_pair(callback, std::this_thread::get_id()));
++  if (it != m_callbackCalls.end())
++    m_callbackCalls.erase(it);
++  m_callbackCallEnded.notifyAll();
++}
++
++CSettingsManager::CCallbackCall::CCallbackCall(const CSettingsManager& manager,
++                                               const std::string& settingId,
++                                               ISettingCallback* callback)
++  : m_manager(manager),
++    m_callback(callback),
++    m_underWay(manager.StartCallbackCall(settingId, callback))
++{
++}
++
++CSettingsManager::CCallbackCall::~CCallbackCall()
++{
++  if (m_underWay)
++    m_manager.EndCallbackCall(m_callback);
+ }
+ 
+ void CSettingsManager::RegisterSettingType(const std::string &settingType, ISettingCreator *settingCreator)
+@@ -883,9 +939,10 @@ bool CSettingsManager::OnSettingChanging(const std::shared_ptr<const CSetting>&
+   // now that we have a copy of the setting's data, we can leave the lock
+   settingsLock.unlock();
+ 
+-  for (auto& callback : settingData.callbacks)
++  for (auto* callback : settingData.callbacks)
+   {
+-    if (!callback->OnSettingChanging(setting))
++    const CCallbackCall call(*this, setting->GetId(), callback);
++    if (call && !callback->OnSettingChanging(setting))
+       return false;
+   }
+ 
+@@ -938,8 +995,11 @@ void CSettingsManager::OnSettingChanged(const std::shared_ptr<const CSetting>& s
+   // now that we have a copy of the setting's data, we can leave the lock
+   lock.unlock();
+ 
+-  for (auto& callback : settingData.callbacks)
+-    callback->OnSettingChanged(setting);
++  for (auto* callback : settingData.callbacks)
++  {
++    if (const CCallbackCall call(*this, setting->GetId(), callback); call)
++      callback->OnSettingChanged(setting);
++  }
+ 
+   // now handle any settings which depend on the changed setting
+   const SettingDependencyMap dependencies = GetDependencies(setting);
+@@ -964,8 +1024,11 @@ void CSettingsManager::OnSettingAction(const std::shared_ptr<const CSetting>& se
+   // now that we have a copy of the setting's data, we can leave the lock
+   lock.unlock();
+ 
+-  for (auto& callback : settingData.callbacks)
+-    callback->OnSettingAction(setting);
++  for (auto* callback : settingData.callbacks)
++  {
++    if (const CCallbackCall call(*this, setting->GetId(), callback); call)
++      callback->OnSettingAction(setting);
++  }
+ }
+ 
+ bool CSettingsManager::OnSettingUpdate(const SettingPtr& setting,
+@@ -985,8 +1048,11 @@ bool CSettingsManager::OnSettingUpdate(const SettingPtr& setting,
+   lock.unlock();
+ 
+   bool ret = false;
+-  for (auto& callback : settingData.callbacks)
+-    ret |= callback->OnSettingUpdate(setting, oldSettingId, oldSettingNode);
++  for (auto* callback : settingData.callbacks)
++  {
++    if (const CCallbackCall call(*this, setting->GetId(), callback); call)
++      ret |= callback->OnSettingUpdate(setting, oldSettingId, oldSettingNode);
++  }
+ 
+   return ret;
+ }
+@@ -1006,8 +1072,11 @@ void CSettingsManager::OnSettingPropertyChanged(const std::shared_ptr<const CSet
+   // now that we have a copy of the setting's data, we can leave the lock
+   lock.unlock();
+ 
+-  for (auto& callback : settingData.callbacks)
+-    callback->OnSettingPropertyChanged(setting, propertyName);
++  for (auto* callback : settingData.callbacks)
++  {
++    if (const CCallbackCall call(*this, setting->GetId(), callback); call)
++      callback->OnSettingPropertyChanged(setting, propertyName);
++  }
+ 
+   // check the changed property and if it may have an influence on the
+   // children of the setting
+diff --git a/xbmc/settings/lib/SettingsManager.h b/xbmc/settings/lib/SettingsManager.h
+index 4c5e3a0..1bb5890 100644
+--- a/xbmc/settings/lib/SettingsManager.h
++++ b/xbmc/settings/lib/SettingsManager.h
+@@ -17,6 +17,8 @@
+ #include "SettingConditions.h"
+ #include "SettingDefinitions.h"
+ #include "SettingDependency.h"
++#include "threads/Condition.h"
++#include "threads/CriticalSection.h"
+ #include "threads/SharedSection.h"
+ #include "utils/logtypes.h"
+ 
+@@ -24,7 +26,9 @@
+ #include <memory>
+ #include <set>
+ #include <string_view>
++#include <thread>
+ #include <unordered_set>
++#include <utility>
+ #include <vector>
+ 
+ class CSettingCategory;
+@@ -231,9 +235,16 @@ public:
+   /*!
+    \brief Unregisters the given ISettingCallback implementation.
+ 
++   \details Once this returns, no new call of the callback starts. A call that another thread
++   started before can still be under way: with waitForCallsInProgress, this waits for it, so that
++   the callback can be destroyed right after. A call on the thread that unregisters (a callback
++   that unregisters itself from its own call) is never waited for. Only ask to wait when the
++   callback takes no lock that the caller may hold (never the one of the GUI).
++
+    \param callback ISettingCallback implementation
++   \param waitForCallsInProgress Wait for the calls of the callback that other threads have under way
+    */
+-  void UnregisterCallback(ISettingCallback *callback);
++  void UnregisterCallback(ISettingCallback* callback, bool waitForCallsInProgress = false);
+ 
+   /*!
+    \brief Registers a custom setting type and its ISettingCreator
+@@ -612,8 +623,39 @@ private:
+   using SettingOptionsFillerMap = std::map<std::string, SettingOptionsFiller, std::less<>>;
+   SettingOptionsFillerMap m_optionsFillers;
+ 
++  /*!
++   \brief Marks the call of a callback for a setting as under way, if the callback is still
++   registered for it. A callback is only called through this.
++   */
++  class CCallbackCall
++  {
++  public:
++    CCallbackCall(const CSettingsManager& manager,
++                  const std::string& settingId,
++                  ISettingCallback* callback);
++    ~CCallbackCall();
++    CCallbackCall(const CCallbackCall&) = delete;
++    CCallbackCall& operator=(const CCallbackCall&) = delete;
++
++    explicit operator bool() const { return m_underWay; }
++
++  private:
++    const CSettingsManager& m_manager;
++    ISettingCallback* m_callback;
++    bool m_underWay = false;
++  };
++
++  bool StartCallbackCall(const std::string& settingId, ISettingCallback* callback) const;
++  void EndCallbackCall(ISettingCallback* callback) const;
++
+   mutable CSharedSection m_critical;
+   mutable CSharedSection m_settingsCritical;
+ 
++  // The calls of callbacks under way, with their threads. Taken after m_settingsCritical, never
++  // before it, and nothing is called with it.
++  mutable CCriticalSection m_callbackCallsCritical;
++  mutable XbmcThreads::ConditionVariable m_callbackCallEnded;
++  mutable std::vector<std::pair<ISettingCallback*, std::thread::id>> m_callbackCalls;
++
+   Logger m_logger;
+ };
+-- 
+2.53.0
+

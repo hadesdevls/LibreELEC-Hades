@@ -13,7 +13,19 @@ MUTANTS = [
     ('ser-no-reason', D + 'dvbridge_metadata.h',
      [('#define DV_REFUSE(x, why) do { if (!(x)) { d->refused = (why); return false; } } while (0)',
        '#define DV_REFUSE(x, why) do { if (!(x)) { d->refused = ""; return false; } } while (0)')],
-     'serializer', '24', 'a refused frame says no reason (an earlier bridge gave none)'),
+     'serializer', '23', 'a refused frame says no reason (an earlier bridge gave none)'),
+    # (Hades' own metadata, HDR10+ sent as Dolby Vision and HDR10 or HLG measured: dvbridge_set_own_metadata())
+    ('ser-own-not-capped', D + 'dvbridge_metadata.h',
+     [('            if (d->own_metadata) {\n', '            if (false && d->own_metadata) {\n')],
+     'serializer', '6', "Hades' own metadata go out with a level 1 maximum above the source display (a red screen on "
+     'some displays in TV-led output)'),
+    ('ser-own-not-given', D + 'dvbridge_core.c',
+     [('    candidate->state.own_metadata = context->own_metadata;\n', '')],
+     'serializer', '6', "no frame is prepared as Hades' own metadata: their level 1 maximum goes out above the source "
+     'display'),
+    ('ser-own-avg-kept', D + 'dvbridge_metadata.h',
+     [('                    if (v[2] > top - 1)\n                        v[2] = top - 1;\n', '')],
+     'serializer', '2', "the average of Hades' own metadata lowered to their maximum, not below it as dovi_tool has it"),
     ('ser-cm40-not-kept', D + 'dvbridge_metadata.h',
      [('                d->cm40_dropped = true;\n', '')],
      'serializer', '17', 'after a frame whose v4.0 part could not be carried, the next frames of the stream carry '
@@ -34,6 +46,36 @@ MUTANTS = [
     ('ser-refresh-all-not-kept', D + 'dvbridge_metadata.h',
      [('    d->refresh_all = refresh_all;\n', '')],
      'serializer', '2', 'a new stream forgets that switch: its frames go out with the flag of the RPU'),
+    # (metadata without a level 1 block, ETSI GS CCM 001 6.2.2: issue #36)
+    ('ser-l1-old-rule', D + 'dvbridge_metadata.h',
+     [('    DV_REFUSE(l1 <= 1, "two level 1 blocks");\n    d->reading.l1_none = !l1;',
+       '    DV_REFUSE(l1 == 1, l1 ? "two level 1 blocks" : "no level 1 block");\n    d->reading.l1_none = !l1;')],
+     'serializer', '10', 'the rule before: a frame without a level 1 block is refused (the video went out as HDR10)'),
+    ('ser-l1-not-inferred', D + 'dvbridge_metadata.h',
+     [('            if (!l12 && !dvbridge_dv_inferred_l1(d, c, count_pos))',
+       '            if (false && !dvbridge_dv_inferred_l1(d, c, count_pos))')],
+     'serializer', '5', 'a level 5 block of the RPU goes out with no level 1 or 2 block before it, which 6.2.2 does '
+     'not allow'),
+    ('ser-l1-made-area-not-inferred', D + 'dvbridge_metadata.h',
+     [('    if (!area && !dvbridge_dv_made_area(d, taken, count_pos, l12 ? NULL : c))',
+       '    if (!area && !dvbridge_dv_made_area(d, taken, count_pos, NULL))')],
+     'serializer', '2', 'the level 5 block made for the bars goes out with no level 1 or 2 block before it'),
+    # (what is drawn over the picture of a frame presented a frame ahead: issue #40)
+    ('ser-cover-measure-keeps-guess', D + 'dvbridge_metadata.h',
+     [('    if (cover & DVBRIDGE_DV_COVER_MEASURED)\n        memset(d->guessed_until, 0, sizeof(d->guessed_until));\n',
+       '')],
+     'serializer', '5', 'a measurement of what is drawn does not let go of the edges supposed before it: the bars '
+     'stay in the area 2 s after a subtitle inside the picture'),
+    ('ser-cover-guess-held', D + 'dvbridge_metadata.h',
+     [('            if (cover & DVBRIDGE_DV_COVER_GUESS)\n', '            if (false)\n')],
+     'serializer', '5', 'supposed edges are held as measured ones (as a frame ahead did before)'),
+    ('ser-cover-edge-row', D + 'dvbridge_core.c',
+     [('    if (margins[3] && box[3] > 2160 - (int)margins[3])', '    if (margins[3] && box[3] >= 2160 - (int)margins[3])')],
+     'serializer', '2', 'a box that ends on the last row of the picture is taken as reaching into the bottom bar'),
+    ('ser-guimask-rows-not-turned', D + 'dvbridge_guimask.h',
+     [('    const int y0 = height - t1, y1 = height - t0;', '    const int y0 = t0, y1 = t1;')],
+     'serializer', '4', 'the rows of the GUI mask taken from the raster\'s top, as the texture has them: what the GUI '
+     'draws at the top of the screen is looked for at its bottom'),
     # (the form of the metadata, dvbridge_set_form(), and the matrices of the IPT tunnel)
     ('ser-form-not-by-level', D + 'dvbridge_metadata.h',
      [('    if (d->level_order)\n        DV_REFUSE(dvbridge_dv_order_by_level(d, count_pos),',

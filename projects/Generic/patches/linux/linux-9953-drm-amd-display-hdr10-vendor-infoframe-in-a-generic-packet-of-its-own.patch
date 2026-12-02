@@ -66,6 +66,13 @@ Linux 7.4 has no struct dc_fast_update any more (30ca154558c8, one
 path for the classification of updates): the HDR10+ packet is classified
 where the other infopackets are.
 
+DCN 6.0 (dcn60) sends its HDMI packets and stops its DisplayPort ones
+with functions of its own since Linux 7.3: without the HDR10+ packet in
+them, HDR10PLUS_VSIF, which is offered from DCN 1.0 on, was taken there
+and never sent over HDMI (TMDS). They get the same lines as those of
+DCN 4.2, whose packet 7 and registers they have. HDMI FRL and the rest
+of DisplayPort go through the functions of DCN 4.0.1, 3.0 and 3.1.
+
 ---
 diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
 index 6e4e82fe2f8b..a6c564f794b4 100644
@@ -531,6 +538,29 @@ index b7671d41ea24..6b33385cbb1a 100644
  }
  
  static void enc42_dp_set_dsc_pps_info_packet(struct stream_encoder *enc,
+diff --git a/drivers/gpu/drm/amd/display/dc/dio/dcn60/dcn60_dio_stream_encoder.c b/drivers/gpu/drm/amd/display/dc/dio/dcn60/dcn60_dio_stream_encoder.c
+index b645914c1c71..cbf07fea58ea 100644
+--- a/drivers/gpu/drm/amd/display/dc/dio/dcn60/dcn60_dio_stream_encoder.c
++++ b/drivers/gpu/drm/amd/display/dc/dio/dcn60/dcn60_dio_stream_encoder.c
+@@ -183,6 +183,10 @@ static void enc60_stream_encoder_update_hdmi_info_packets(
+ 	enc3_update_hdmi_info_packet(enc1, 3, &info_frame->spd);
+ 	enc3_update_hdmi_info_packet(enc1, 4, &info_frame->hdrsmd);
+ 	enc3_update_hdmi_info_packet(enc1, 6, &info_frame->vtem);
++	/* Hades: HDR10+ (amdgpu_dm_hdr10plus.h); its packet only while it is or was sent */
++	if (info_frame->hdr10plus.valid || enc->hdr10plus_sent)
++		enc3_update_hdmi_info_packet(enc1, 7, &info_frame->hdr10plus);
++	enc->hdr10plus_sent = info_frame->hdr10plus.valid;
+ }
+ 
+ static void enc60_se_enable_audio_clock(
+@@ -281,6 +285,7 @@ static void enc60_stream_encoder_stop_dp_info_packets(
+ 	struct dcn10_stream_encoder *enc1 = DCN10STRENC_FROM_STRENC(enc);
+ 	uint32_t value = 0;
+ 
++	enc->hdr10plus_sent = false; /* Hades: the HDR10+ packet stops with the others */
+ 	REG_SET_9(DP_SEC_CNTL, 0,
+ 		DP_SEC_GSP0_ENABLE, 0,
+ 		DP_SEC_GSP1_ENABLE, 0,
 diff --git a/drivers/gpu/drm/amd/display/dc/hpo/dcn30/dcn30_hpo_frl_stream_encoder.c b/drivers/gpu/drm/amd/display/dc/hpo/dcn30/dcn30_hpo_frl_stream_encoder.c
 index f0128c5bf993..3855c75ebcec 100644
 --- a/drivers/gpu/drm/amd/display/dc/hpo/dcn30/dcn30_hpo_frl_stream_encoder.c

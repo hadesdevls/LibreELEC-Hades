@@ -1,4 +1,4 @@
-From 637502eee1026a012ab3ffeb0bf675a2d78e5931 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Wed, 4 Nov 2026 21:26:39 +0000
 Subject: [PATCH] windowing/gbm: a move to another output keeps the output it
@@ -61,7 +61,7 @@ shows.
  5 files changed, 212 insertions(+), 44 deletions(-)
 
 diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
-index 577d6ed..2105c99 100644
+index 577d6ed17812e225cb3b7e278f7e2dbe1b6c41af..2105c99b3d6e0c1810494af42afe689d97d1c0c6 100644
 --- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
 +++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
 @@ -199,9 +199,16 @@ bool CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool video
@@ -232,7 +232,7 @@ index 577d6ed..2105c99 100644
  }
  
 diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
-index d7ee305..42ec339 100644
+index d7ee305802064909bab47c1b42e6775804180527..42ec3393d47fa36e4f996a9400a4ea4dc2b29e81 100644
 --- a/xbmc/windowing/gbm/drm/DRMAtomic.h
 +++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
 @@ -190,19 +190,25 @@ private:
@@ -274,7 +274,7 @@ index d7ee305..42ec339 100644
    std::string m_keptLogged;
  
 diff --git a/xbmc/windowing/gbm/drm/DRMSoundOutputs.h b/xbmc/windowing/gbm/drm/DRMSoundOutputs.h
-index 77a49bf..e19225c 100644
+index 77a49bf0378d58a29de88348975393af32459f8e..e19225c23abb891fe54eee96021a952eb0bf23b0 100644
 --- a/xbmc/windowing/gbm/drm/DRMSoundOutputs.h
 +++ b/xbmc/windowing/gbm/drm/DRMSoundOutputs.h
 @@ -8,10 +8,12 @@
@@ -334,10 +334,10 @@ index 77a49bf..e19225c 100644
  } // namespace GBM
  } // namespace WINDOWING
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
-index a73b43d..9864296 100644
+index b97c65a8aea4039f1e528ae1ca88c959179400f2..b22469dd58e10281b6e56decead4cad53fa9a0f5 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
-@@ -1449,12 +1449,14 @@ void CDRMUtils::DecideSoundOutputs(const std::vector<KEEP_OUTPUTS::GraphicsDevic
+@@ -1451,12 +1451,14 @@ void CDRMUtils::DecideSoundOutputs(const std::vector<KEEP_OUTPUTS::GraphicsDevic
    const KEEP_OUTPUTS::SoundDecision decision =
        KEEP_OUTPUTS::OutputsForSound(sound, generation != 0, devices);
  
@@ -356,7 +356,7 @@ index a73b43d..9864296 100644
        continue;
      CLog::LogF(LOGINFO, "{}: {} ({}) stays on for {}", keep.node, keep.output,
                 keep.display.Known() ? keep.display.Describe() : "no display known",
-@@ -1466,7 +1468,7 @@ void CDRMUtils::DecideSoundOutputs(const std::vector<KEEP_OUTPUTS::GraphicsDevic
+@@ -1468,7 +1470,7 @@ void CDRMUtils::DecideSoundOutputs(const std::vector<KEEP_OUTPUTS::GraphicsDevic
        CLog::LogF(LOGINFO, "{}", note);
      m_soundNotesTold = decision.notes;
    }
@@ -365,7 +365,7 @@ index a73b43d..9864296 100644
      CLog::LogF(LOGINFO,
                 "the sound in use is on the output that Kodi draws on ({}): no other "
                 "output is kept on for it",
-@@ -1482,9 +1484,8 @@ bool CDRMUtils::WaitsForSoundOutputs()
+@@ -1484,9 +1486,8 @@ bool CDRMUtils::WaitsForSoundOutputs()
  {
    // (30 s at most: then every output that can carry sound and has a display stays on, which is
    // what KEEP_OUTPUTS::OutputsForSound() keeps while the engine has said nothing)
@@ -376,7 +376,7 @@ index a73b43d..9864296 100644
      return false;
    if (m_soundWaits++ == 0)
      CLog::LogF(LOGINFO, "the audio engine has not said yet which audio output it uses: the outputs "
-@@ -1492,6 +1493,37 @@ bool CDRMUtils::WaitsForSoundOutputs()
+@@ -1494,6 +1495,37 @@ bool CDRMUtils::WaitsForSoundOutputs()
    return true;
  }
  
@@ -414,7 +414,7 @@ index a73b43d..9864296 100644
  void CDRMUtils::ReconsiderSoundOutputs()
  {
    // The other devices as they are now where Kodi holds them (it turned outputs off there), else
-@@ -2208,16 +2240,6 @@ bool CDRMUtils::PlanOutputMove(CDRMConnector* connector, OutputMove& move, std::
+@@ -2215,16 +2247,6 @@ bool CDRMUtils::PlanOutputMove(CDRMConnector* connector, OutputMove& move, std::
      why = "no CRTC of the device can drive it";
      return false;
    }
@@ -431,7 +431,7 @@ index a73b43d..9864296 100644
  
    // The plane that shows Kodi there, which takes what it shows now (its format and modifier):
    // the one in use, where that is on the same CRTC
-@@ -2225,13 +2247,60 @@ bool CDRMUtils::PlanOutputMove(CDRMConnector* connector, OutputMove& move, std::
+@@ -2232,13 +2254,60 @@ bool CDRMUtils::PlanOutputMove(CDRMConnector* connector, OutputMove& move, std::
    const PlaneType type = HasQuirk(QUIRK_NEEDSPRIMARY) ? PLANE_TYPE_PRIMARY : PLANE_TYPE_ANY;
    const uint32_t format = m_gui_plane->GetFormat();
    const uint64_t modifier = m_gui_plane->GetModifier();
@@ -499,10 +499,10 @@ index a73b43d..9864296 100644
    if (!move.encoder || !move.plane)
    {
 diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
-index 6a4a76d..a50e4c0 100644
+index 0623ef0c7882010e818e1dbafb454eeb63339b07..bcc5f004d82403820f2ec0cfaef3649f29c99fe1 100644
 --- a/xbmc/windowing/gbm/drm/DRMUtils.h
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.h
-@@ -345,6 +345,12 @@ protected:
+@@ -349,6 +349,12 @@ protected:
    //! Hades: whether the turning off of the outputs that Kodi does not use waits a while more for
    //! the audio engine to say which audio outputs it uses (5 s each time, six times at most)
    bool WaitsForSoundOutputs();
@@ -515,6 +515,3 @@ index 6a4a76d..a50e4c0 100644
    //! Hades: turns off the outputs of another device that are not kept on, with that device open on
    //! fd, which is held when anything was turned off or is kept on, and closed otherwise
    void TurnOffOtherDevice(const std::string& node, int fd);
--- 
-2.53.0
-

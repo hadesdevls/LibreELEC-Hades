@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:38:17 +0000
+Subject: [PATCH] avcodec/bink,flicvideo: set frame key flag and pict_type
+
+The decoders of Bink and Autodesk FLIC marked no frame as a key frame and
+gave no picture type. A player that starts at a key frame, as Kodi does
+after it opens or seeks a stream (it drops the frames of a decoder until
+one is marked key), showed nothing of them.
+
+Bink has no frame type in the bitstream: its key frames are the ones of
+the file's frame index, which the demuxer gives as the packet's key flag;
+Bink b decodes only its first frame as a key frame. A FLIC frame is a key
+frame when one of its chunks sets every pixel (BLACK, BRUN, COPY, DTA_BRUN
+or DTA_COPY, those that the decoder of its depth handles); the other
+chunks are deltas from the previous frame.
+---
+ libavcodec/bink.c                    | 11 ++++
+ libavcodec/flicvideo.c               | 84 +++++++++++++++++++++++++---
+ tests/fate/video.mak                 | 15 +++++
+ tests/ref/fate/bink-b-frame-flags    | 60 ++++++++++++++++++++
+ tests/ref/fate/bink-i-frame-flags    | 31 ++++++++++
+ tests/ref/fate/flic-af12-frame-flags | 27 +++++++++
+ tests/ref/fate/flic-frame-flags      | 60 ++++++++++++++++++++
+ 7 files changed, 280 insertions(+), 8 deletions(-)
+ create mode 100644 tests/ref/fate/bink-b-frame-flags
+ create mode 100644 tests/ref/fate/bink-i-frame-flags
+ create mode 100644 tests/ref/fate/flic-af12-frame-flags
+ create mode 100644 tests/ref/fate/flic-frame-flags
+
+diff --git a/libavcodec/bink.c b/libavcodec/bink.c
+index 9025745..61ef988 100644
+--- a/libavcodec/bink.c
++++ b/libavcodec/bink.c
+@@ -1304,6 +1304,17 @@ static int decode_frame(AVCodecContext *avctx, AVFrame *frame,
+             return ret;
+     }
+ 
++    /* (Hades) Bink has no frame type in the bitstream: its key frames are
++     * the ones of the file's frame index (the container's sync samples);
++     * Bink b decodes only its first frame as a key frame. */
++    if (c->version > 'b' ? pkt->flags & AV_PKT_FLAG_KEY : c->frame_num == 1) {
++        frame->flags    |= AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_I;
++    } else {
++        frame->flags    &= ~AV_FRAME_FLAG_KEY;
++        frame->pict_type = AV_PICTURE_TYPE_P;
++    }
++
+     *got_frame = 1;
+ 
+     /* always report that the buffer was completely consumed */
+diff --git a/libavcodec/flicvideo.c b/libavcodec/flicvideo.c
+index d00ff96..e595760 100644
+--- a/libavcodec/flicvideo.c
++++ b/libavcodec/flicvideo.c
+@@ -1269,24 +1269,92 @@ static int flic_decode_frame_24BPP(AVCodecContext *avctx,
+     return buf_size;
+ }
+ 
++/* (Hades) A frame is a key frame when one of its chunks sets every pixel
++ * (BLACK, BRUN, COPY, DTA_BRUN or DTA_COPY, those that the decoder of its
++ * depth handles); the others are deltas from the previous frame. The walk
++ * over the chunks is the one of the decoders. */
++static int flic_frame_is_intra(AVCodecContext *avctx, const uint8_t *buf, int buf_size)
++{
++    GetByteContext g;
++    unsigned int frame_size, chunk_size;
++    int num_chunks, chunk_type;
++
++    if (buf_size < 16)
++        return 0;
++    bytestream2_init(&g, buf, buf_size);
++    frame_size = bytestream2_get_le32(&g);
++    if (frame_size > buf_size)
++        frame_size = buf_size;
++    bytestream2_skip(&g, 2); /* the magic number */
++    num_chunks = bytestream2_get_le16(&g);
++    bytestream2_skip(&g, 8); /* padding */
++    if (frame_size < 16)
++        return 0;
++    frame_size -= 16;
++
++    while (frame_size >= 6 && num_chunks > 0 && bytestream2_get_bytes_left(&g) >= 4) {
++        int after = bytestream2_tell(&g);
++        chunk_size = bytestream2_get_le32(&g);
++        if (chunk_size > frame_size)
++            chunk_size = frame_size;
++        chunk_type = bytestream2_get_le16(&g);
++        switch (chunk_type) {
++        case FLI_BRUN:
++            return 1;
++        case FLI_BLACK:
++        case FLI_COPY:
++            if (avctx->pix_fmt != AV_PIX_FMT_MONOBLACK)
++                return 1;
++            break;
++        case FLI_DTA_BRUN:
++        case FLI_DTA_COPY:
++            if (avctx->pix_fmt != AV_PIX_FMT_MONOBLACK && avctx->pix_fmt != AV_PIX_FMT_PAL8)
++                return 1;
++            break;
++        }
++        if (chunk_size < 6)
++            return 0;
++        bytestream2_seek(&g, after + chunk_size, SEEK_SET);
++        frame_size -= chunk_size;
++        num_chunks--;
++    }
++    return 0;
++}
++
+ static int flic_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                              int *got_frame, AVPacket *avpkt)
+ {
+     const uint8_t *buf = avpkt->data;
+     int buf_size = avpkt->size;
++    int ret, intra = flic_frame_is_intra(avctx, buf, buf_size);
++
+     if (avctx->pix_fmt == AV_PIX_FMT_MONOBLACK) {
+-        return flic_decode_frame_1BPP(avctx, frame, got_frame,
+-                                      buf, buf_size);
++        ret = flic_decode_frame_1BPP(avctx, frame, got_frame,
++                                     buf, buf_size);
+     } else if (avctx->pix_fmt == AV_PIX_FMT_PAL8) {
+-        return flic_decode_frame_8BPP(avctx, frame, got_frame,
+-                                      buf, buf_size);
++        ret = flic_decode_frame_8BPP(avctx, frame, got_frame,
++                                     buf, buf_size);
+     } else if ((avctx->pix_fmt == AV_PIX_FMT_RGB555) ||
+                (avctx->pix_fmt == AV_PIX_FMT_RGB565)) {
+-        return flic_decode_frame_15_16BPP(avctx, frame, got_frame,
+-                                          buf, buf_size);
++        ret = flic_decode_frame_15_16BPP(avctx, frame, got_frame,
++                                         buf, buf_size);
+     } else if (avctx->pix_fmt == AV_PIX_FMT_BGR24) {
+-        return flic_decode_frame_24BPP(avctx, frame, got_frame,
+-                                       buf, buf_size);
++        ret = flic_decode_frame_24BPP(avctx, frame, got_frame,
++                                      buf, buf_size);
++    } else {
++        ret = AVERROR_BUG;
++    }
++    if (ret != AVERROR_BUG) {
++        if (ret >= 0 && *got_frame) {
++            if (intra) {
++                frame->flags    |= AV_FRAME_FLAG_KEY;
++                frame->pict_type = AV_PICTURE_TYPE_I;
++            } else {
++                frame->flags    &= ~AV_FRAME_FLAG_KEY;
++                frame->pict_type = AV_PICTURE_TYPE_P;
++            }
++        }
++        return ret;
+     }
+ 
+     /* Should not get  here, ever as the pix_fmt is processed */
+diff --git a/tests/fate/video.mak b/tests/fate/video.mak
+index 800d6e8..4637a9a 100644
+--- a/tests/fate/video.mak
++++ b/tests/fate/video.mak
+@@ -435,6 +435,21 @@ FATE_VIDEO += $(FATE_VIDEO-yes)
+ 
+ FATE_SAMPLES_FFMPEG += $(FATE_VIDEO)
+ 
++# (Hades) the frame type of Bink (the file's frame index; Bink b: the first frame) and FLIC (full-frame chunks)
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, BINK, BINK) += fate-bink-b-frame-flags
++fate-bink-b-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/bink/RISE.BIK
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, BINK, BINK) += fate-bink-i-frame-flags
++fate-bink-i-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/bink/RazOnBull.bik
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, FLIC, FLIC) += fate-flic-frame-flags
++fate-flic-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/fli/fli-engines.fli
++FATE_VIDEO_KEY_FFPROBE-$(call DEMDEC, FLIC, FLIC) += fate-flic-af12-frame-flags
++fate-flic-af12-frame-flags: CMD = probeframes -select_streams v:0 -read_intervals %+\#60 -show_entries frame=key_frame,pict_type \
++    -of csv $(TARGET_SAMPLES)/fli/jj00c2.fli
++FATE_SAMPLES_FFPROBE += $(FATE_VIDEO_KEY_FFPROBE-yes)
++
+ # (Hades) the frame type of Autodesk RLE, QuickTime Graphics and UltiMotion: uncompressed frames and the
+ # container's sync samples
+ FATE_VIDEO_FFPROBE-$(call DEMDEC, AVI, AASC) += fate-aasc-frame-flags
+diff --git a/tests/ref/fate/bink-b-frame-flags b/tests/ref/fate/bink-b-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/bink-b-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/bink-i-frame-flags b/tests/ref/fate/bink-i-frame-flags
+new file mode 100644
+index 0000000..86ab96c
+--- /dev/null
++++ b/tests/ref/fate/bink-i-frame-flags
+@@ -0,0 +1,31 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/flic-af12-frame-flags b/tests/ref/fate/flic-af12-frame-flags
+new file mode 100644
+index 0000000..5c3c816
+--- /dev/null
++++ b/tests/ref/fate/flic-af12-frame-flags
+@@ -0,0 +1,27 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
+diff --git a/tests/ref/fate/flic-frame-flags b/tests/ref/fate/flic-frame-flags
+new file mode 100644
+index 0000000..24ee659
+--- /dev/null
++++ b/tests/ref/fate/flic-frame-flags
+@@ -0,0 +1,60 @@
++frame,1,I
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P
++frame,0,P

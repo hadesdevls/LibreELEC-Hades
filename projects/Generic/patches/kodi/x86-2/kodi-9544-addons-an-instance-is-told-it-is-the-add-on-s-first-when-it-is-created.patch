@@ -1,0 +1,48 @@
+From bcb31b7cbe128b6dc1144f2a95b05a2204875f20 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:52:40 +0000
+Subject: [PATCH] [addons] An instance is told it is the add-on's first when it
+ is created
+
+IAddonInstanceHandler decided whether an instance is the first one of its
+add-on (first_instance, FirstInstance() in the add-on) when the handler was
+made, without the lock that creating and destroying instances hold. Between
+then and CreateInstance() the add-on can be created by another handler (the
+PVR clients of a multi-instance add-on are all made before any is created)
+or unloaded with its last other instance, so an instance was told the
+wrong thing. It is now decided in CreateInstance(), under that lock, as the
+add-on itself is created with that instance.
+
+The idea comes from matthane's series in CoreELEC's Kodi tree
+(a57493bc33ae).
+---
+ xbmc/addons/binary-addons/AddonInstanceHandler.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/addons/binary-addons/AddonInstanceHandler.cpp b/xbmc/addons/binary-addons/AddonInstanceHandler.cpp
+index a28da18..271c00f 100644
+--- a/xbmc/addons/binary-addons/AddonInstanceHandler.cpp
++++ b/xbmc/addons/binary-addons/AddonInstanceHandler.cpp
+@@ -47,7 +47,7 @@ IAddonInstanceHandler::IAddonInstanceHandler(
+   m_info.type = m_type;
+   m_info.kodi = this;
+   m_info.parent = m_parentInstance;
+-  m_info.first_instance = m_addon && !m_addon->Initialized();
++  m_info.first_instance = false; // known when the instance is created (CreateInstance())
+   m_info.functions = &m_callbacks;
+   m_info.functions->get_instance_user_path = get_instance_user_path;
+   m_info.functions->is_instance_setting_using_default = is_instance_setting_using_default;
+@@ -115,6 +115,10 @@ ADDON_STATUS IAddonInstanceHandler::CreateInstance()
+ 
+   std::unique_lock lock(m_cdSec);
+ 
++  // The add-on is created with its first instance. Decided here, under the lock that creating and
++  // destroying instances hold: since this handler was made, the last other instance may have gone
++  // (and the add-on with it), or another handler made at the same time may have created it.
++  m_info.first_instance = !m_addon->Initialized();
+   ADDON_STATUS status = m_addon->CreateInstance(&m_ifc);
+   if (status != ADDON_STATUS_OK)
+   {
+-- 
+2.53.0
+

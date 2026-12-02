@@ -1,0 +1,42 @@
+From 3d2d0d735512e42f6262694718376441d22da679 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Caol=C3=A1n=20McNamara?= <caolan.mcnamara@collabora.com>
+Date: Tue, 24 Nov 2026 23:27:34 +0000
+Subject: [PATCH] Stop the cmap walks at the end of Unicode
+
+A format 13 cmap group can map every code point up to 0xFFFFFFFF, and
+FreeType returns each one from FT_Get_Next_Char, so building the
+charset and the spacing of a 2 KB font took over a minute. Found by
+OSS-Fuzz fuzzing LibreOffice, https://issues.oss-fuzz.com/issues/589396683
+
+Changelog: fixed
+
+[Hades: adapted to FcFreeTypeSpacing() and FcFreeTypeCharSet() of
+2.18.4.]
+(cherry picked from commit 3d2d0d735512e42f6262694718376441d22da679)
+
+---
+ src/fcfreetype.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/fcfreetype.c b/src/fcfreetype.c
+index 85b10cf7a3927c0f31e1abbf5634633a23eff176..2ae9f96857996314355d06a73c860b685168adac 100644
+--- a/src/fcfreetype.c
++++ b/src/fcfreetype.c
+@@ -2445,7 +2445,7 @@ FcFreeTypeSpacing (FT_Face face)
+ 	    continue;
+ 
+ 	ucs4 = FT_Get_First_Char (face, &glyph);
+-	while (glyph != 0 && num_advances < 3) {
++	while (glyph != 0 && ucs4 <= 0x10ffff && num_advances < 3) {
+ 	    FT_Pos advance = 0;
+ 	    if (!FT_Get_Advance (face, glyph, load_flags, &advance) && advance) {
+ 		unsigned int j;
+@@ -2493,7 +2493,7 @@ FcFreeTypeCharSet (FT_Face face, FcBlanks *blanks FC_UNUSED)
+ 	    continue;
+ 
+ 	ucs4 = FT_Get_First_Char (face, &glyph);
+-	while (glyph != 0) {
++	while (glyph != 0 && ucs4 <= 0x10ffff) {
+ 	    FcBool good = FcTrue;
+ 
+ 	    /* CID fonts built by Adobe used to make ASCII control chars to cid1

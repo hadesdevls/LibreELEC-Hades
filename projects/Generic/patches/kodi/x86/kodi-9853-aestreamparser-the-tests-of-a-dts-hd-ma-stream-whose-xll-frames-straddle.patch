@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tanio99 <tanio99@wolke7.net>
+Date: Thu, 29 Oct 2026 17:01:10 +0100
+Subject: [PATCH] AEStreamParser: the tests of a DTS-HD MA stream whose XLL
+ frames straddle
+
+The tests of commit f4d869dd924f26607038c51e957681bb8cc8f5c6 of Kodi's
+master (xbmc/xbmc pull request 30440). Its code is in Kodi's Piers branch
+(92d4a33251), whose backport leaves the tests out: they are cases of
+TestAEStreamParser.cpp, which comes with another commit of master that is
+not in Piers (256fe8a175bb, #29641).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Utils/test/TestAEStreamParser.cpp         | 70 ++++++++++++++++++-
+ 1 file changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp b/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
+index 2c1e21d1f0849c0b1d404973cab581f6b84fbd0b..1ec9a084856ae0bc5cc5a91ffa2ecd358f96145c 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestAEStreamParser.cpp
+@@ -48,6 +48,24 @@ std::vector<uint8_t> UnknownExtension()
+   return ext;
+ }
+ 
++//! A DTS-HD MA extension at peak bit rate, where an XLL frame straddles the substream frame: the
++//! word after the header is XLL payload, here one that happens to read as the XCH sync.
++std::vector<uint8_t> StraddlingExtension()
++{
++  std::vector<uint8_t> ext = HdExtension();
++  const uint8_t xchLookalike[] = {0x5A, 0x5A, 0x5A, 0x5A};
++  std::copy(std::begin(xchLookalike), std::end(xchLookalike), ext.begin() + 16);
++  return ext;
++}
++
++std::vector<uint8_t> StraddlingFrame()
++{
++  std::vector<uint8_t> frame = CoreFrame();
++  const std::vector<uint8_t> ext = StraddlingExtension();
++  frame.insert(frame.end(), ext.begin(), ext.end());
++  return frame;
++}
++
+ std::vector<uint8_t> MaFrame()
+ {
+   std::vector<uint8_t> frame = CoreFrame();
+@@ -62,9 +80,12 @@ void Append(std::vector<uint8_t>& stream, const std::vector<uint8_t>& bytes)
+ }
+ 
+ //! The type the parser reported for every frame it handed out, fed at most \p chunk bytes a call.
+-std::vector<CAEStreamInfo::DataType> Parse(std::vector<uint8_t> stream, size_t chunk = SIZE_MAX)
++std::vector<CAEStreamInfo::DataType> Parse(std::vector<uint8_t> stream,
++                                           size_t chunk = SIZE_MAX,
++                                           bool knownMa = false)
+ {
+   CAEStreamParser parser;
++  parser.SetDTSHDMA(knownMa);
+   std::vector<CAEStreamInfo::DataType> types;
+   size_t pos = 0;
+   while (pos < stream.size())
+@@ -154,3 +175,50 @@ TEST(TestAEStreamParser, ACoreOnlyStreamIsStillDts)
+   for (const CAEStreamInfo::DataType type : types)
+     EXPECT_EQ(CAEStreamInfo::STREAM_TYPE_DTS_512, type);
+ }
++
++//! At peak bit rate the word after an MA extension header can be XLL payload that reads as the XCH
++//! sync. Taking such frames as DTS-HD HRA packs 8320-byte MA frames into 8192-byte HRA bursts.
++TEST(TestAEStreamParser, AnMaStreamStaysMaThroughXllPayloadThatLooksLikeXch)
++{
++  std::vector<uint8_t> stream = MaFrame();
++  for (int i = 0; i < 4; ++i)
++    Append(stream, StraddlingFrame());
++  Append(stream, MaFrame());
++
++  // One frame per call, as the demuxer delivers them.
++  const std::vector<CAEStreamInfo::DataType> types = Parse(stream, CORE_SIZE + HD_SIZE);
++
++  ASSERT_EQ(6u, types.size());
++  for (const CAEStreamInfo::DataType type : types)
++    EXPECT_EQ(CAEStreamInfo::STREAM_TYPE_DTSHD_MA, type);
++}
++
++//! A resume or chapter jump can start inside a straddling run, before any XLL sync is seen. The
++//! codec knows the stream is MA from the demuxer's profile and tells the parser.
++TEST(TestAEStreamParser, AKnownMaStreamStartingInsideAStraddlingRunIsMa)
++{
++  std::vector<uint8_t> stream;
++  for (int i = 0; i < 4; ++i)
++    Append(stream, StraddlingFrame());
++  Append(stream, MaFrame());
++
++  const std::vector<CAEStreamInfo::DataType> types = Parse(stream, CORE_SIZE + HD_SIZE, true);
++
++  ASSERT_EQ(5u, types.size());
++  for (const CAEStreamInfo::DataType type : types)
++    EXPECT_EQ(CAEStreamInfo::STREAM_TYPE_DTSHD_MA, type);
++}
++
++//! The MA latch must not catch a real DTS-HD HRA stream, which never carries an XLL sync.
++TEST(TestAEStreamParser, ADtsHdHraStreamIsStillHra)
++{
++  std::vector<uint8_t> stream;
++  for (int i = 0; i < 4; ++i)
++    Append(stream, StraddlingFrame());
++
++  const std::vector<CAEStreamInfo::DataType> types = Parse(stream, CORE_SIZE + HD_SIZE);
++
++  ASSERT_EQ(4u, types.size());
++  for (const CAEStreamInfo::DataType type : types)
++    EXPECT_EQ(CAEStreamInfo::STREAM_TYPE_DTSHD, type);
++}

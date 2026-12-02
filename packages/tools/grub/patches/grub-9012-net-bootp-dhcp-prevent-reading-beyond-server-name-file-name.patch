@@ -1,0 +1,108 @@
+From 5ddbfa8072d15e4de73958bac7a204280887feb8 Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Mon, 25 May 2026 07:29:46 -0500
+Subject: [PATCH] net/bootp / dhcp: Prevent reading beyond server name / file
+ name
+
+Fix several possible out of bounds reads from bootp / dhcp in
+grub_net_configure_by_dhcp_ack caused by failing to properly
+handle non-null-terminated strings. Previous grub_strndup was
+being used here, but internally grub_strndup uses strlen which
+can read beyond the end of the string when the string is not
+null terminated. This fixes some crashes found while fuzzing.
+
+The fuzzing crashes looked similar to:
+=================================================================
+==57445==ERROR: AddressSanitizer: heap-buffer-overflow on address 0xXXXXXXXX at pc 0xXXXXXXXX bp 0xXXXXXXXX sp 0xXXXXXXXX
+READ of size 1 at 0xXXXXXXXX thread T0
+    #0 0xXXXXXXXX in grub_strlen /grub/grub-core/kern/misc.c:685:10
+    #1 0xXXXXXXXX in grub_strndup /grub/grub-core/kern/misc.c:621:9
+    #2 0xXXXXXXXX in grub_net_configure_by_dhcp_ack /grub/grub-core/net/bootp.c:351:12
+    #3 0xXXXXXXXX in grub_dhcp_configure_fuzz /grub/grub-core/net/bootp.c:1002:3
+    #4 0xXXXXXXXX in LLVMFuzzerTestOneInput /grub/fuzz/fuzz_net_dhcp.c:98:3
+
+Fixes: 93289dc67 ("net/dhcp: Use DHCP options for name and bootfile")
+
+Assisted-by: Claude:Sonnet-4.6
+
+Reported-by: Jeremy Erazo <mendozayt13@gmail.com>
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Avnish Chouhan <avnish@linux.ibm.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/316>
+(cherry picked from commit 5ddbfa8072d15e4de73958bac7a204280887feb8)
+---
+ grub-core/net/bootp.c | 52 ++++++++++++++++++++++++++++++-------------
+ 1 file changed, 37 insertions(+), 15 deletions(-)
+
+diff --git a/grub-core/net/bootp.c b/grub-core/net/bootp.c
+--- a/grub-core/net/bootp.c
++++ b/grub-core/net/bootp.c
+@@ -457,22 +457,39 @@ grub_net_configure_by_dhcp_ack (const char *name,
+ 
+   if (server_name)
+     {
++      char *sname;
++
+       grub_env_set_net_property (name, "dhcp_server_name", server_name, server_name_len);
+-      if (is_def && !grub_net_default_server)
+-	{
+-	  grub_net_default_server = grub_strdup (server_name);
+-	  grub_print_error ();
+-	}
+-      if (device && !*device)
+-	{
+-	  *device = grub_xasprintf ("%s,%s", vci_protocol ? : "tftp", server_name);
+-	  grub_print_error ();
+-	}
+-      else if (device && vci_protocol)
++
++      /*
++       * server_name is not NUL-terminated and GRUB's printf lacks "%.*s", so
++       * make a NUL-terminated copy.
++       */
++      sname = grub_malloc (server_name_len + 1);
++      if (sname == NULL)
++	grub_print_error ();
++      else
+ 	{
+-	  grub_free (*device);
+-	  *device = grub_xasprintf ("%s,%s", vci_protocol, server_name);
+-	  grub_print_error ();
++	  grub_memcpy (sname, server_name, server_name_len);
++	  sname[server_name_len] = '\0';
++
++	  if (is_def && !grub_net_default_server)
++	    {
++	      grub_net_default_server = grub_strdup (sname);
++	      grub_print_error ();
++	    }
++	  if (device && !*device)
++	    {
++	      *device = grub_xasprintf ("%s,%s", vci_protocol ? : "tftp", sname);
++	      grub_print_error ();
++	    }
++	  else if (device && vci_protocol)
++	    {
++	      grub_free (*device);
++	      *device = grub_xasprintf ("%s,%s", vci_protocol, sname);
++	      grub_print_error ();
++	    }
++	  grub_free (sname);
+ 	}
+     }
+ 
+@@ -481,7 +498,12 @@ grub_net_configure_by_dhcp_ack (const char *name,
+       grub_env_set_net_property (name, "boot_file", boot_file, boot_file_len);
+       if (path)
+ 	{
+-	  *path = grub_strndup (boot_file, boot_file_len);
++	  *path = grub_malloc (boot_file_len + 1);
++	  if (*path)
++	    {
++	      grub_memcpy (*path, boot_file, boot_file_len);
++	      (*path)[boot_file_len] = '\0';
++	    }
+ 	  grub_print_error ();
+ 	  if (*path)
+ 	    {

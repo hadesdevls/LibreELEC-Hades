@@ -1,0 +1,48 @@
+From f39e14597b706e8ade800fc14072e5120b695173 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Caol=C3=A1n=20McNamara?= <caolan.mcnamara@collabora.com>
+Date: Sat, 21 Nov 2026 16:34:19 +0000
+Subject: [PATCH] Fix integer overflow in FcSpacingClassify with huge advances
+
+A broken CFF font matrix can give advances of hundreds of millions of
+font units, and the spacing checks multiply advances in int:
+
+    fcfreetype.c:2408:24: runtime error: signed integer overflow: 750321664 * 33 cannot be represented in type 'int'
+
+Do those products in int64_t. The comparison has taken int since
+6f98286e, and 4bbe9811 added more products of advances.
+
+Changelog: fixed
+
+[Hades: adapted to FcFreeTypeSpacing() of 2.18.4; the other products
+are in code that came after it.]
+(cherry picked from commit f39e14597b706e8ade800fc14072e5120b695173)
+
+---
+ src/fcfreetype.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/fcfreetype.c b/src/fcfreetype.c
+index e3acf18955d413a2170bd0ac40289dfc7f46d04f..85b10cf7a3927c0f31e1abbf5634633a23eff176 100644
+--- a/src/fcfreetype.c
++++ b/src/fcfreetype.c
+@@ -2401,9 +2401,9 @@ FcFreeTypeCharIndex (FT_Face face, FcChar32 ucs4)
+ 
+ static inline int    fc_min (int a, int b) { return a <= b ? a : b; }
+ static inline int    fc_max (int a, int b) { return a >= b ? a : b; }
+-static inline FcBool fc_approximately_equal (int x, int y)
++static inline FcBool fc_approximately_equal (int64_t x, int64_t y)
+ {
+-    return abs (x - y) * 33 <= fc_max (abs (x), abs (y));
++    return llabs (x - y) * 33 <= FC_MAX (llabs (x), llabs (y));
+ }
+ 
+ static int
+@@ -2464,7 +2464,7 @@ FcFreeTypeSpacing (FT_Face face)
+     if (num_advances <= 1)
+ 	return FC_SPACING_MONO;
+     else if (num_advances == 2 &&
+-             fc_approximately_equal (fc_min (advances[0], advances[1]) * 2,
++             fc_approximately_equal ((int64_t)fc_min (advances[0], advances[1]) * 2,
+                                      fc_max (advances[0], advances[1])))
+ 	return FC_SPACING_DUAL;
+     else

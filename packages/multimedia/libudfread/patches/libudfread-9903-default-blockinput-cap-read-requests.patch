@@ -1,0 +1,42 @@
+From a852fedab44cfb3a5333baf2fb4a3838844ea58c Mon Sep 17 00:00:00 2001
+From: Petri Hintukainen <phintuka@gmail.com>
+Date: Wed, 26 Aug 2026 00:55:14 +0300
+Subject: [PATCH] default_blockinput: cap read requests
+
+- a request of more than INT_MAX blocks overflow the return value to negative
+- result is int, and the byte count must fit size_t (32-bit arch)
+
+(cherry picked from commit a852fedab44cfb3a5333baf2fb4a3838844ea58c)
+---
+ src/default_blockinput.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/default_blockinput.c b/src/default_blockinput.c
+index 3926e65..594f932 100644
+--- a/src/default_blockinput.c
++++ b/src/default_blockinput.c
+@@ -27,6 +27,7 @@
+ #include "blockinput.h"
+ 
+ #include <errno.h>
++#include <limits.h>
+ #include <stdlib.h>
+ #ifdef HAVE_UNISTD_H
+ #include <unistd.h>
+@@ -142,6 +143,16 @@ static int _def_read(udfread_block_input *p_gen, uint32_t lba, void *buf, uint32
+ 
+     (void)flags;
+ 
++    /* result is int, and the byte count must fit size_t (32-bit arch) */
++#if (SIZE_MAX/UDF_BLOCK_SIZE) < INT_MAX
++    if ((uint64_t)nblocks > SIZE_MAX / UDF_BLOCK_SIZE) {
++        nblocks = (uint32_t)(SIZE_MAX / UDF_BLOCK_SIZE);
++    }
++#endif
++    if (nblocks > (uint32_t)INT_MAX) {
++        nblocks = INT_MAX;
++    }
++
+     bytes = (size_t)nblocks * UDF_BLOCK_SIZE;
+     got   = 0;
+     pos   = (off_t)lba * UDF_BLOCK_SIZE;

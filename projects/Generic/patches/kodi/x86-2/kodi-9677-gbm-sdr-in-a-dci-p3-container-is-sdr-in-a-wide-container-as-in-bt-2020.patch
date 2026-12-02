@@ -1,0 +1,117 @@
+From 82aa89bf76698c9283b3f19e5845f6e63bc6fa02 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:07:28 +0000
+Subject: [PATCH] [GBM] SDR in a DCI-P3 container is SDR in a wide container,
+ as in BT.2020
+
+HDR mapped to SDR in DCI-P3 (videoscreen.hadessdrhdrgamut, an expert
+setting, off by default; Intel, where the connector offers DCI-P3):
+SetGuiCompositing() took the composite for SDR in a wide container only
+for the transfer SDR_BT2020, so with SDR_P3_D65 IsHdrComposite() said
+HDR (PQ graphics were drawn as the overlays of an HDR composite, not
+converted to SDR), IsSdrWide() said no (the renderer's check ended SDR
+in the container: "the GUI composite into BT.2020 is not on any more"),
+SetSdrWide(nullptr) could not turn the composite off, and the start of
+native Dolby Vision kept it instead of making it again in PQ.
+
+The flag is now the composite's own (CGuiCompositeShaderGLES::
+IsSdrWide(), set by CreateLUTs() for both containers). The lines of
+kodi.log that named BT.2020 name the container.
+---
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  2 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 20 +++++++++++++------
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  6 +++---
+ 3 files changed, 18 insertions(+), 10 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index e1e523c..c778d50 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -4200,7 +4200,7 @@ void CLinuxRendererGLES::CheckVideoParameters(int index)
+             : !KODI::UTILS::SDRWIDE::Candidate(buf.m_srcPrimaries, buf.m_srcColTransfer))
+       SdrWideEnd("the primaries or the transfer of the video changed", buf.m_srcColSpace);
+     else if (!CServiceBroker::GetWinSystem()->IsSdrWide())
+-      SdrWideEnd("the GUI composite into BT.2020 is not on any more", buf.m_srcColSpace);
++      SdrWideEnd("the GUI composite into the wide container is not on any more", buf.m_srcColSpace);
+     // (Hades: a 3D mode that puts both eyes into one picture; the eyes split side by side or one above the
+     // other are drawn into it as a 2D picture is: SDRWIDE::Facts::stereo)
+     else if (KODI::UTILS::STEREO3D::MixesEyes(
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 2b3951f..bc3edf7 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -2825,9 +2825,14 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+       m_guiCompositing = false;
+       return false;
+     }
+-    m_compositeSdrWide = colorTransfer == CGuiCompositeShaderGLES::SDR_BT2020;
+-    // (Hades: what the GUI goes out as is told for PQ and HLG; into SDR of BT.2020 the line of SDR in
+-    // BT.2020 says it, and what was told is forgotten, so that the next HDR composite is told again)
++    // (Hades: SDR in a wide container, BT.2020 or DCI-P3, as the composite's tables were made: it
++    // was BT.2020 alone, and with DCI-P3 Kodi took the composite for one of HDR (PQ graphics went
++    // over SDR unconverted), its renderer ended SDR in the container and could not turn the
++    // composite off, and native Dolby Vision kept it)
++    m_compositeSdrWide = m_compositeShader->IsSdrWide();
++    // (Hades: what the GUI goes out as is told for PQ and HLG; into SDR of a wide container the line
++    // of SDR in that container says it, and what was told is forgotten, so that the next HDR
++    // composite is told again)
+     if (m_compositeSdrWide)
+       m_compositeToldPQ = -1;
+     else
+@@ -3428,7 +3433,10 @@ void CWinSystemGbmGLESContext::CompositeGui()
+           : stereo == RenderStereoMode::SPLIT_VERTICAL ? "eyes side by side"
+           : stereo == RenderStereoMode::MONO           ? "one eye, in 2D"
+                                                        : "eyes in one picture",
+-          m_compositeSdrWide ? "SDR of BT.2020" : "HDR", m_guiFboWidth, m_guiFboHeight);
++          !m_compositeSdrWide                         ? "HDR"
++          : m_compositeShader->GetSdrContainer() == 2 ? "SDR of DCI-P3"
++                                                      : "SDR of BT.2020",
++          m_guiFboWidth, m_guiFboHeight);
+   }
+ 
+ #ifdef HAVE_DVBRIDGE
+@@ -8097,7 +8105,7 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+     m_dvEndDeferred = false;
+     m_dvHandOver = false;
+     // (the GUI is composed into the picture again: the renderer that went turned that off)
+-    // (Hades: and into PQ, never as the SDR of BT.2020 of another video)
++    // (Hades: and into PQ, never as the SDR of BT.2020 or DCI-P3 of another video)
+     if (!m_guiCompositing || !m_compositeShader || m_compositeSdrWide)
+     {
+       m_compositeShader.reset();
+@@ -10295,7 +10303,7 @@ void CWinSystemGbmGLESContext::DVMenusHandToVideo()
+   // what native output sets up for itself when it starts, for the video's (BeginDVBridge(), which the renderer
+   // calls next, finds the output captured)
+   DVNativeOutputBegins();
+-  // (Hades: into PQ, never as the SDR of BT.2020 of another video)
++  // (Hades: into PQ, never as the SDR of BT.2020 or DCI-P3 of another video)
+   if (!m_guiCompositing || !m_compositeShader || m_compositeSdrWide)
+   {
+     m_compositeShader.reset();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 30a67a8..5e026f8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -140,7 +140,7 @@ public:
+   // (Hades: not while native Dolby Vision has the output)
+   bool VideoLayerInEachEye() const override { return !m_outputHandover.HoldsOutput(); }
+ #endif
+-  // (Hades: the composite into SDR of BT.2020 is none of HDR: IsGuiComposite(), IsSdrWide())
++  // (Hades: the composite into SDR of BT.2020 or DCI-P3 is none of HDR: IsGuiComposite(), IsSdrWide())
+   bool IsHdrComposite() const override { return m_guiCompositing && !m_compositeSdrWide; }
+   bool IsGuiComposite() const override { return m_guiCompositing; }
+   std::string SetSdrWide(const VideoPicture* picture,
+@@ -840,8 +840,8 @@ private:
+   bool m_dvGuiTargetSaid{false};
+   //! The transfer function the composite LUTs were created for (SetGuiCompositing())
+   int m_compositeTransfer{0};
+-  //! Hades: the composite is into SDR of BT.2020 primaries (SetSdrWide(); the transfer
+-  //! CGuiCompositeShaderGLES::SDR_BT2020)
++  //! Hades: the composite is into SDR of BT.2020 or DCI-P3 primaries (SetSdrWide(); the transfers
++  //! CGuiCompositeShaderGLES::SDR_BT2020 and SDR_P3_D65: CGuiCompositeShaderGLES::IsSdrWide())
+   bool m_compositeSdrWide{false};
+   //! Hades: what an SDR picture in a wide container is sent with: the settings, the EDID, the connector, the output
+   //! (SetSdrWide(), SdrMappedContainer())
+-- 
+2.53.0
+

@@ -1,0 +1,43 @@
+From b1ebbfea9368319b8e29d76f3df2326777024d67 Mon Sep 17 00:00:00 2001
+From: Pu Cheng <geekpupu@gmail.com>
+Date: Fri, 20 Nov 2026 00:00:00 +0000
+Subject: [PATCH] xmlreader: Don't tie faketext to a document handed
+ to the caller
+
+xmlTextReaderReadAttributeValue on a namespace declaration creates
+reader->faketext with the current document. After xmlTextReaderCurrentDoc
+the caller frees that document once parsing has finished, and
+xmlFreeTextReader then reads the freed document in xmlFreeNode.
+
+Attached to https://gitlab.gnome.org/GNOME/libxml2/-/issues/1208
+---
+ xmlreader.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/xmlreader.c b/xmlreader.c
+index 34108f8..bcabb5d 100644
+--- a/xmlreader.c
++++ b/xmlreader.c
+@@ -2826,8 +2826,8 @@ xmlTextReaderReadAttributeValue(xmlTextReader *reader) {
+ 	xmlNsPtr ns = (xmlNsPtr) reader->curnode;
+ 
+ 	if (reader->faketext == NULL) {
+-	    reader->faketext = xmlNewDocText(reader->node->doc,
+-		                             ns->href);
++	    reader->faketext = xmlNewDocText(reader->preserve ? NULL :
++		                             reader->node->doc, ns->href);
+             if (reader->faketext == NULL) {
+                 xmlTextReaderErrMemory(reader);
+                 return(-1);
+@@ -3914,6 +3914,8 @@ xmlTextReaderCurrentDoc(xmlTextReader *reader) {
+ 	return(NULL);
+ 
+     reader->preserve = 1;
++    if (reader->faketext != NULL)
++        reader->faketext->doc = NULL;
+     return(reader->ctxt->myDoc);
+ }
+ 
+-- 
+2.53.0
+

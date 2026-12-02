@@ -1,0 +1,77 @@
+From 7bdcbd582fae759aee2d2c12c69cae802dff69c5 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:06:20 +0000
+Subject: [PATCH] VideoPlayer: passthrough turned off during a video decodes
+ with the channels of the stream
+
+When an audio setting changes during a video, SwitchCodecIfNeeded()
+makes the codec again from m_streaminfo. Its channels are what the codec
+gave out last (PublishStreamInfo()): in passthrough, the count of the
+stream parser, which is not always that of the stream's layout. DTS-HD
+MA counts its core and 2, DTS passed through as its core counts the
+core, and E-AC-3 counts its independent frame. CDVDAudioCodecFFmpeg
+sets that count with the layout of the demuxer, and FFmpeg does not open
+a decoder whose count and layout differ: the player kept passthrough,
+and turning it off took effect only with the next video.
+
+Measured with FFmpeg, opening the decoder as Open() does: DTS-HD MA 5.1
+(8 against 6), DTS-HD MA 2.0 (4 against 2), DTS-HD MA 7.1 passed through
+as its core (6 against 8) and E-AC-3 7.1 (6 against 8) do not open with
+the parser's count and open with the demuxer's. AC-3 5.1, DTS-HD MA 7.1
+passed through whole and TrueHD 7.1 open with both.
+
+The codec is now made with the channels that the demuxer gave (kept in
+OpenStream()) and the rate that the stream gave; m_streaminfo.channels
+is still what the codec gives out, for the player information.
+---
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp | 11 ++++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayerAudio.h   |  3 +++
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 6100ec3..0db5bb5 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -336,6 +336,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints,
+ 
+   /* store our stream hints */
+   m_streaminfo = hints;
++  m_hintChannels = hints.channels; // (Hades: SwitchCodecIfNeeded())
+   m_presentation.Reset(PresentationCodec(hints.codec));
+   PublishPresentation(m_presentation.Get());
+ 
+@@ -1200,8 +1201,16 @@ bool CVideoPlayerAudio::SwitchCodecIfNeeded(LIVEAUDIO::SETTINGS::CodecCheck chec
+ 
+   CAEStreamInfo::DataType streamType = m_audioSink.GetPassthroughStreamType(
+       m_streaminfo.codec, m_streaminfo.samplerate, m_streaminfo.profile);
++  // Hades: the codec is made with the channels that the demuxer gave, and the rate that the stream
++  // gave. m_streaminfo.channels is what the codec gave out last: in passthrough, the count of the
++  // stream parser (DTS-HD MA: its core and 2; DTS passed through as its core: the core; E-AC-3:
++  // the independent frame), which is not always that of the stream's layout, and FFmpeg does not
++  // open a decoder whose count and layout differ: passthrough turned off during the video went on
++  // (DTS-HD MA 5.1 and 2.0, DTS-HD MA 7.1 passed through as its core, E-AC-3 7.1)
++  CDVDStreamInfo info(m_streaminfo);
++  info.channels = m_hintChannels;
+   std::unique_ptr<CDVDAudioCodec> codec = CDVDFactoryCodec::CreateAudioCodec(
+-      m_streaminfo, m_processInfo, allowpassthrough, m_processInfo.AllowDTSHDDecode(), streamType);
++      info, m_processInfo, allowpassthrough, m_processInfo.AllowDTSHDDecode(), streamType);
+ 
+   // passthrough state has not changed (Hades: for a setting, nor which passthrough: the whole of
+   // DTS-HD or its core; for a setting of the decoder, a decoder is wanted again in any case)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index 9759f87..2725b0e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -107,6 +107,9 @@ protected:
+ 
+   // holds stream information for current playing stream
+   CDVDStreamInfo m_streaminfo;
++  //! Hades: the channels of the stream as its demuxer gave them (m_streaminfo.channels is what
++  //! the codec gave out, SwitchCodecIfNeeded())
++  int m_hintChannels{0};
+ 
+   double m_audioClock;
+ 
+-- 
+2.53.0
+

@@ -11,8 +11,8 @@
 # disc, is the player's setting (bluray.hadesbdlive, off by default): on, the player connects to
 # hades-bdj-net.socket, whose hades-bdj-net@.service reaches IPv4 addresses of the Internet only
 # (that unit says how). Names are resolved by the player; the JVM gets them through the resolver of
-# the module org.videolan.hades.bdlive (bdlive/, JEP 418), built here with the JDK of the build host
-# that also builds openjdk, and installed as /usr/lib/hades-bdj/hades-bdlive.jar.
+# the module org.videolan.hades.bdlive (bdlive/, JEP 418), built here with the compiler that openjdk
+# makes for the build host on the way, and installed as /usr/lib/hades-bdj/hades-bdlive.jar.
 
 PKG_NAME="hades-bdj"
 PKG_VERSION="1.0"
@@ -20,27 +20,26 @@ PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE=""
 PKG_URL=""
 PKG_DEPENDS_TARGET="libbluray libbluray-bdj openjdk libseccomp"
+# the module is made again when the compiler or the script that writes its jar changes
+PKG_NEED_UNPACK="$(get_pkg_directory openjdk) $(get_pkg_directory libbluray-bdj)"
 PKG_SECTION="mediacenter"
 PKG_LONGDESC="The isolated service in which the Java (BD-J) menus of a Blu-ray disc run."
 PKG_TOOLCHAIN="manual"
 
-HADES_BDLIVE_JDK="/usr/lib/jvm/java-26-openjdk-amd64"
-# the package of the build host that compiles the module, at the version reviewed (openjdk's boot JDK)
-HADES_BDLIVE_HOST_DEB="openjdk-26-jdk-headless=26.0.2+10-2~26.04.2"
-
 make_target() {
-  local deb="${HADES_BDLIVE_HOST_DEB}" have
-  have="$(dpkg-query -W -f='${Version}' "${deb%%=*}" 2>/dev/null)" || :
-  [ "${have}" = "${deb#*=}" ] ||
-    die "hades-bdj: the build host has ${deb%%=*} ${have:-(not installed)}, the version reviewed is ${deb#*=}"
+  local jdk="$(get_build_dir openjdk)/.${TARGET_NAME}/buildjdk/jdk" version
+  [ -x "${jdk}/bin/javac" ] || die "hades-bdj: openjdk left no javac in ${jdk}"
+  # the class files are of the version of that Java, which is the only one that runs them (44 + 27: 71)
+  version="$(get_pkg_version openjdk)"
+  version="$((44 + ${version%%.*}))"
+  rm -rf ${PKG_BUILD}/bdlive
   mkdir -p ${PKG_BUILD}/bdlive/classes
-  # for Java 21 and later (the runtime is openjdk of this tree); classes only of the JDK's API
-  "${HADES_BDLIVE_JDK}/bin/javac" --release 21 -Xlint:all -Werror -d ${PKG_BUILD}/bdlive/classes \
+  "${jdk}/bin/javac" -Xlint:all -Werror -d ${PKG_BUILD}/bdlive/classes \
     ${PKG_DIR}/bdlive/module-info.java ${PKG_DIR}/bdlive/org/videolan/hades/bdlive/ResolverProvider.java ||
     die "hades-bdj: the module org.videolan.hades.bdlive did not compile"
   # every entry with the date of the sources of this package, so that two builds give the same bytes
-  "${HADES_BDLIVE_JDK}/bin/jar" --create --date="2026-11-04T00:00:00Z" --no-manifest \
-    --file ${PKG_BUILD}/bdlive/hades-bdlive.jar -C ${PKG_BUILD}/bdlive/classes . ||
+  python3 -I $(get_pkg_directory libbluray-bdj)/scripts/jar-of-classes.py \
+    ${PKG_BUILD}/bdlive/classes ${PKG_BUILD}/bdlive/hades-bdlive.jar 2026-11-04 ${version} module ||
     die "hades-bdj: hades-bdlive.jar could not be written"
 }
 
