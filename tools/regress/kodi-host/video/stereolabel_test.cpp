@@ -16,7 +16,8 @@
 //    mode on a display that takes frame packing are named "Frame packing" by every reader, and the list preselects
 //    "Same as movie (Frame packing)" and keeps the automatic mode when it is closed without a choice;
 //  - every other row of the table (video layout x mode asked x frame packing or not) is drawn, notified, preselected
-//    and named as before;
+//    and named as before; but (1.3.1, issue #33) every row of the automatic mode preselects "Same as movie", named
+//    with the output, and keeps it when the list is closed without a choice (StereoOutputChoice.h, EntryOfModeInUse());
 //  - sequences: a change of the setting from elsewhere is the mode it is; over/under chosen by the user is named
 //    "Over / Under"; the end of the playback; the same mode asked again;
 //  - in the source of the tree, that the code calls the rules so.
@@ -83,6 +84,7 @@ struct Manager
   bool now;
   M setting = M::OFF; // videoscreen.stereoscopicmode, the mode in use (GetStereoMode())
   bool drawnForFramePacking = false;
+  bool automatic = false; // (1.3.1: m_automaticInUse)
   bool settingFromHere = false;
   std::string notification;
 
@@ -99,6 +101,8 @@ struct Manager
     {
 #ifndef OLD_RULE
       drawnForFramePacking = SO::KeptForFramePacking(drawnForFramePacking, settingFromHere);
+      if (!settingFromHere)
+        automatic = false;
 #endif
       notification = LabelOfOutput(setting);
 #ifdef OLD_RULE
@@ -132,6 +136,8 @@ struct Manager
 #ifndef OLD_RULE
     if (now && apply == current)
       drawnForFramePacking = SO::DrawnForFramePacking(apply, wanted);
+    if (now)
+      automatic = asked == M::AUTO;
 #endif
     if (apply != current)
     {
@@ -150,7 +156,7 @@ struct Manager
       mode = video;
 #ifndef OLD_RULE
     if (now)
-      return SO::EntryOfModeInUse(mode, drawnForFramePacking);
+      return SO::EntryOfModeInUse(mode, drawnForFramePacking, automatic);
 #endif
     return mode;
   }
@@ -199,7 +205,7 @@ const char* AskName(M m)
 int main()
 {
   // 1. the table: each row from a mode off, as a video starts
-  int rows = 0, changed = 0;
+  int rows = 0, changed = 0, automaticRows = 0;
   for (const Video& v : videos)
     for (M a : asks)
       for (bool fp : {false, true})
@@ -229,6 +235,18 @@ int main()
           check(kept.setting == M::SPLIT_HORIZONTAL && kept.JsonLabel() == "Frame packing",
                 row + ": ... still frame packing, still named so");
         }
+        else if (a == M::AUTO)
+        {
+          // (1.3.1) the mode that the automatic mode set is its entry, named with the output
+          ++automaticRows;
+          check(after.Preselected(v.layout) == M::AUTO, row + ": the list preselects Same as movie");
+          check(after.AutoEntryLabel(v.layout) == "Same as movie (" + after.LabelOfOutput(after.setting) + ")",
+                row + ": named with the output (" + after.AutoEntryLabel(v.layout) + ")");
+          check(after.JsonLabel() == before.JsonLabel(), row + ": JSON-RPC as before (" + before.JsonLabel() + ")");
+          check(after.SettingLabel() == before.SettingLabel(), row + ": the setting's list as before");
+          check(after.ClosedWithoutChoice(v.layout) == M::AUTO,
+                row + ": the list closed without a choice keeps the automatic mode");
+        }
         else
         {
           check(after.Preselected(v.layout) == before.Preselected(v.layout), row + ": preselected as before");
@@ -239,7 +257,9 @@ int main()
                 row + ": closed without a choice as before");
         }
       }
-  check(rows == 60 && changed == 4, "60 rows, 4 of them the case of the issue (" + std::to_string(changed) + ")");
+  check(rows == 60 && changed == 4 && automaticRows == 8,
+        "60 rows, 4 of them the case of the issue (" + std::to_string(changed) + "), 8 more of the automatic mode (" +
+            std::to_string(automaticRows) + ")");
 
   // 2. sequences from the case of the issue: Full-SBS, automatic mode, the display takes frame packing
   {
@@ -288,18 +308,22 @@ int main()
 
   // 4. the source of the tree
   const std::string sm = Read("xbmc/guilib/StereoscopicsManager.cpp");
-  check(Has(sm, "  if (applyMode == currentMode)\n"
-                "    m_drawnForFramePacking = KODI::GUILIB::STEREO_OUTPUT::DrawnForFramePacking(applyMode, wanted);"),
+  check(Has(sm, "  if (applyMode == currentMode)\n  {\n"
+                "    m_drawnForFramePacking = KODI::GUILIB::STEREO_OUTPUT::DrawnForFramePacking(applyMode, wanted);\n"
+                "    m_automaticInUse = mode == RenderStereoMode::AUTO;"),
         "SetStereoMode(): the mode in use asked again is named for what asks for it now");
   check(Has(sm, "    m_drawnForFramePacking =\n"
                 "        KODI::GUILIB::STEREO_OUTPUT::KeptForFramePacking(m_drawnForFramePacking, m_settingFromHere);\n"
+                "    // (Hades: ... and so is the mode that the automatic mode set)\n"
+                "    if (!m_settingFromHere)\n      m_automaticInUse = false;\n"
                 "    RenderStereoMode mode = GetStereoMode();"),
         "OnSettingChanged(): KeptForFramePacking() before the mode is applied");
   check(!Has(sm, "    ApplyStereoMode(mode);\n    // Hades: said once"),
         "OnSettingChanged(): no longer forgotten after the notification");
-  check(Has(sm, "KODI::GUILIB::STEREO_OUTPUT::EntryOfModeInUse(mode, m_drawnForFramePacking);") &&
+  check(Has(sm, "KODI::GUILIB::STEREO_OUTPUT::EntryOfModeInUse(mode, m_drawnForFramePacking, m_automaticInUse);") &&
             Has(sm, "      if (entryInUse == selectableMode &&\n") &&
-            Has(sm, "        label += \" (\" + LabelOfOutput(mode) + \")\";\n"
+            Has(sm, "        label += \" (\" + LabelOfOutput(mode) +\n") &&
+            Has(sm, "                 \")\";\n"
                     "        pDlgSelect->SetSelected(pDlgSelect->Add(label));") &&
             Has(sm, "    mode = entryInUse == RenderStereoMode::AUTO ? RenderStereoMode::AUTO : GetStereoMode();"),
         "GetStereoModeByUserChoice(): the entry of the mode in use, named, kept when closed");

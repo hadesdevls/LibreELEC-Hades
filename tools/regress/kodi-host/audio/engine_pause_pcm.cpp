@@ -362,6 +362,9 @@ struct Case
   bool takeBack = true; // the output gives back what it holds (ALSA)
   double keepMs = 1.0; // but this much of what it holds (more: through a plugin that cannot rewind)
   bool placed = false; // "Place sound at its start" (expert setting)
+  // the player moved its running clock by this much (ms) before each pause, as it follows a start
+  // that was off (CVideoPlayerAudio, SYNC_DISCON)
+  double movedMs = 0;
 };
 } // namespace
 
@@ -433,7 +436,14 @@ struct PausePcm : EngineTest
       ASSERT_GT(player.Start(), 0) << c.name << ": the player did not start";
       for (const int ms : pauses)
       {
-        std::this_thread::sleep_for(std::chrono::milliseconds(between));
+        if (c.movedMs != 0)
+        {
+          std::this_thread::sleep_for(300ms);
+          clock.Move(c.movedMs);
+          std::this_thread::sleep_for(std::chrono::milliseconds(between - 300));
+        }
+        else
+          std::this_thread::sleep_for(std::chrono::milliseconds(between));
         const double tPause = player.Pause();
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
         at.emplace_back(tPause, player.Resume());
@@ -572,6 +582,17 @@ TEST_F(PausePcm, Keeps44k1ResampledTo48k)
 {
   Case c{"PCM 44.1 kHz out at 48 kHz", 44100, 1};
   c.fixed48k = true;
+  Pauses(c, {1000});
+}
+
+// The player moved its clock back before the pause, as it does to follow a start that was 50 ms
+// off on a loaded host: the engine took the clock that ran less than the time since its reading as
+// one that had stood still, and that stand stayed in every reading after it. The pause then counted
+// that much more as played with the picture stopped, and the sound came back that much late.
+TEST_F(PausePcm, KeepsAfterThePlayerMovedItsClock)
+{
+  Case c{"PCM 48 kHz, the clock moved back before", 48000, 1};
+  c.movedMs = -30;
   Pauses(c, {1000});
 }
 

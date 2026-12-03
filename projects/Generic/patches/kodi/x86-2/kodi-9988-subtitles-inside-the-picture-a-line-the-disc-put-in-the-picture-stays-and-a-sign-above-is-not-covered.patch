@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:18:19 +0000
+Subject: [PATCH] [Hades][Subtitles] Inside the picture: a line the disc put in
+ the picture stays, and a sign above is not covered
+
+Two faults of subtitles inside the picture (subtitles.hadesinpicture) with subtitles in pictures
+(PGS, DVD, DVB):
+
+- GroupBottomAbove() moved a group whose bottom passed the bottom of the block (the bottom of the
+  active picture less the vertical margin), not only one that reached into the bar: a line that the
+  disc put inside the picture closer to the bar than the margin (20 px above it, say) was raised
+  although it never touched the bar. The setting promises that one the disc put inside the picture
+  stays. It now moves a group only where it reaches below the bottom of the active picture.
+
+- With the position of picture subtitles off (Kodi stacks nothing then), the group raised out of
+  the bar goes up by the bar and the margin (about 200 px at 1080p for 2.39:1), more than the gap
+  that makes two groups one (15 % of the picture, 162 px), and it could cover a sign that the disc
+  put above the dialogue. The groups above that the raised one would cover now go up just as much as
+  clears them, a stack gap above it, none beyond the top of the screen (ClearAbove()); with the
+  position on, Kodi's own stacking does it, as before.
+
+Fixes: 4c0fa7e ("[Hades][Subtitles] Subtitles inside the picture, just above the black bar")
+---
+ .../VideoRenderers/OverlayRenderer.cpp        | 21 +++++++++
+ .../VideoPlayer/VideoRenderers/SubtitleBars.h | 44 +++++++++++++++++--
+ 2 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 40056de8b8be3040d81c916c609daf49871ad655..c07b15e9d64803b818453f8390be1f5df886130e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -649,6 +649,27 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+         g.rect.y1 += offset;
+         g.rect.y2 += offset;
+         inBar = i;
++        // (Hades: raised inside the picture where nothing is stacked: the groups above that it would
++        // now cover go up as much as clears them, ClearAbove(); with the position of picture
++        // subtitles on, the stacking below does it)
++        if (offset < 0.0f && !m_bitmapPosition && i > 0)
++        {
++          std::vector<SUBTITLES::BARS::Span> above;
++          for (size_t n = 0; n < i; ++n)
++            above.push_back({groups[n].rect.y1, groups[n].rect.y2});
++          const std::vector<float> clear = SUBTITLES::BARS::ClearAbove(
++              above, g.rect.y1, picture.Height() * 0.02f, m_rv.y1);
++          for (size_t n = 0; n < i; ++n)
++          {
++            if (clear[n] == 0.0f)
++              continue;
++            SGroup& up = groups[n];
++            for (size_t k = up.first; k <= up.last; ++k)
++              items[subs[k].first].state.y += clear[n];
++            up.rect.y1 += clear[n];
++            up.rect.y2 += clear[n];
++          }
++        }
+       }
+       break;
+     }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+index 982771c5eb6dafdd6c223ce787589431c737dd99..c558a5963107aa48ca7f063bbe228ca5162a0f1a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <string>
++#include <vector>
+ 
+ /*!
+  * \file
+@@ -427,15 +428,50 @@ inline float GroupBottom(const Place& place, float groupHeight, float tallest, f
+ 
+ /*!
+  * \brief Hades: where a group of lines of a picture subtitle goes inside the picture (PlaceAbove() made for
+- *        its height): its bottom at the bottom of the block, where it reaches below it (into the bar);
+- *        nowhere (a negative value) where it is above it already, as the disc put it, or the place is not
+- *        above
++ *        its height): its bottom at the bottom of the block, where it reaches into the bar (below the
++ *        bottom of the active picture); nowhere (a negative value) where it is inside the picture, as the
++ *        disc put it (even closer to the bar than the margin), or the place is not above
+  */
+ inline float GroupBottomAbove(const Place& place, float groupBottom)
+ {
+-  if (!place.above || groupBottom <= place.blockBottom)
++  if (!place.above || groupBottom <= place.pictureBottom)
+     return -1.0f;
+   return place.blockBottom;
+ }
+ 
++//! The top and the bottom of a group of lines on the screen
++struct Span
++{
++  float y1 = 0, y2 = 0;
++};
++
++/*!
++ * \brief Hades: the groups of lines above one that GroupBottomAbove() raised (subtitles.hadesinpicture),
++ *        where Kodi stacks nothing (Settings > Player > Subtitles, the position of picture subtitles
++ *        off): each one that the raised group would now cover goes up just as much as clears it, a stack
++ *        gap above it, the ones above it in turn, and none beyond the top of the screen. A sign that the
++ *        disc put above the dialogue is not covered by the dialogue raised out of the bar.
++ * \param above the groups above the raised one, from the top down the screen (by their tops)
++ * \param top the top of the raised group, where it went
++ * \return what to move each group of above by (0: it stays)
++ */
++inline std::vector<float> ClearAbove(const std::vector<Span>& above,
++                                     float top,
++                                     float stackGap,
++                                     float viewTop)
++{
++  std::vector<float> offsets(above.size(), 0.0f);
++  float limit = top - stackGap;
++  for (size_t n = above.size(); n-- > 0;)
++  {
++    const Span& g = above[n];
++    if (g.y2 <= limit)
++      break;
++    const float offset = std::min(0.0f, std::max(limit - g.y2, viewTop - g.y1));
++    offsets[n] = offset;
++    limit = g.y1 + offset - stackGap;
++  }
++  return offsets;
++}
++
+ } // namespace KODI::SUBTITLES::BARS

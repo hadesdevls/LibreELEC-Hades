@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:31:21 +0000
+Subject: [PATCH] [Hades][VideoPlayer] 3D: both views read on a display that
+ shows two pictures side by side
+
+AR glasses switched to 3D come back as another display: its EDID names
+one mode, a frame of two whole pictures (3840x1200 or 3840x1080), and no
+HDMI 3D. Each half of the frame goes to one eye. The automatic setting of
+the two views ("where the display says that it takes 3D") asked only for
+HDMI 3D, so on such glasses the second view of a 3D Blu-ray, MVC or
+MV-HEVC video was not read: the film was its 2D base view, and a 3D mode
+chosen for it split that 2D picture into two eyes (NTM-3D, a 3D
+Blu-ray image: "its second view is not read (the setting for the two
+views is on automatic and the display does not say that it takes 3D)",
+then "3D video (1920x1080, top_bottom)": the top and the bottom of one
+2D picture went to the two eyes).
+
+A display shows two pictures (STEREO_OUTPUT::ShowsTwoPictures()) where
+every 2D mode it names is at least three times as wide as tall
+(WholeEyesFrame(), the rule that 1.3 draws each eye whole by) and it
+does not say that it takes 3D. A display that also shows 2D names
+modes of an ordinary shape next to such a frame (a 32:9 monitor, a TV
+that takes 7680x2160 names 3840x2160), and a 3D TV or projector says
+that it takes 3D: neither is taken for one, and nothing changes for
+them. CWinSystemGbm::ShowsTwoPictures() reads it from the modes that
+the resolutions were last made of, and the window system says it in
+kodi.log when it makes them. The automatic setting of the two views
+takes such a display as one that shows 3D, for discs
+(DiscSecondViewWanted()) and files (CDVDDemuxFFmpeg::AddStream()); the
+reason of the log for a second view not read names it.
+
+Fixes: cdead7b ([guilib] 3D: interlaced for passive TVs and side by side with each eye whole)
+---
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  7 ++-
+ xbmc/cores/VideoPlayer/MultiviewChoice.h      |  3 +-
+ xbmc/cores/VideoPlayer/MultiviewDisc.cpp      |  8 +--
+ xbmc/guilib/StereoOutputChoice.h              | 50 +++++++++++++++++++
+ xbmc/windowing/WinSystem.h                    |  7 +++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 22 ++++++++
+ xbmc/windowing/gbm/WinSystemGbm.h             |  1 +
+ 7 files changed, 92 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 9a7a230e248c8e652074faec9a0c429f1a873592..b66fcbe3e56d2d17f87d355490a550315f1c6985 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -5156,7 +5156,9 @@ void CDVDDemuxFFmpeg::ChooseTwoViews(AVStream* pStream, CDemuxStreamVideo* st, b
+   const int setting = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+       CSettings::SETTING_VIDEOPLAYER_HADES3DMVC);
+   CWinSystemBase* const winSystem = CServiceBroker::GetWinSystem();
+-  track.allowed = KODI::MULTIVIEW::Allowed(setting, winSystem && winSystem->HasStereoDisplay());
++  // (Hades: a display that shows two pictures side by side, AR glasses in 3D, shows 3D too)
++  track.allowed = KODI::MULTIVIEW::Allowed(
++      setting, winSystem && (winSystem->HasStereoDisplay() || winSystem->ShowsTwoPictures()));
+   track.decoder = KODI::MULTIVIEW::DecoderOfTwoViews(pStream->codecpar->codec_id) != nullptr;
+   track.extradata = pStream->codecpar->extradata;
+   track.extradataSize = pStream->codecpar->extradata_size;
+@@ -5272,7 +5274,8 @@ void CDVDDemuxFFmpeg::ChooseTwoViews(AVStream* pStream, CDemuxStreamVideo* st, b
+       "view plays, as before",
+       pStream->index, kind, declaredBy.empty() ? declaredBy : declaredBy + ",",
+       !track.allowed && setting == KODI::MULTIVIEW::SETTING_AUTOMATIC
+-          ? "the setting is on automatic and the display does not say that it takes 3D"
++          ? "the setting is on automatic, and the display does not say that it takes 3D nor "
++            "shows two pictures side by side"
+       : !track.allowed ? "the setting is off"
+       : !track.decoder ? "this build has no decoder for it"
+       : !setsThere     ? (inBand ? "the parameter sets of the second view are not in its private "
+diff --git a/xbmc/cores/VideoPlayer/MultiviewChoice.h b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+index 88c86533f1d6782b05ad38621459351dc6ab61dd..4311ddb531f932066214bb1e6f7c3ea614b78f2c 100644
+--- a/xbmc/cores/VideoPlayer/MultiviewChoice.h
++++ b/xbmc/cores/VideoPlayer/MultiviewChoice.h
+@@ -1013,7 +1013,8 @@ constexpr BaseEye EyeOfBaseView(BaseEye container, PictureEye stream)
+ 
+ //! The values of the setting for the two views (videoplayer.hades3dmvc): never,
+ inline constexpr int SETTING_OFF = 0;
+-//! ... where the display says that it takes stereoscopic 3D,
++//! ... where the display says that it takes stereoscopic 3D, or shows two pictures side by side
++//! (Hades: CWinSystem::ShowsTwoPictures(), AR glasses in 3D),
+ inline constexpr int SETTING_AUTOMATIC = 1;
+ //! ... on any display
+ inline constexpr int SETTING_ALWAYS = 2;
+diff --git a/xbmc/cores/VideoPlayer/MultiviewDisc.cpp b/xbmc/cores/VideoPlayer/MultiviewDisc.cpp
+index a7db82c131ddf2777df51aef7e1fc79916687ee3..c5d1252c978f61d882fdeedfff1506568624aa0f 100644
+--- a/xbmc/cores/VideoPlayer/MultiviewDisc.cpp
++++ b/xbmc/cores/VideoPlayer/MultiviewDisc.cpp
+@@ -38,15 +38,17 @@ bool KODI::MULTIVIEW::DiscSecondViewWanted(const char** why)
+   CWinSystemBase* const winSystem = CServiceBroker::GetWinSystem();
+ 
+   Player player;
+-  player.allowed = Allowed(setting, winSystem && winSystem->HasStereoDisplay());
++  // (Hades: a display that shows two pictures side by side, AR glasses in 3D, shows 3D too)
++  player.allowed = Allowed(setting, winSystem && (winSystem->HasStereoDisplay() ||
++                                                  winSystem->ShowsTwoPictures()));
+   player.decoder = avcodec_find_decoder_by_name(DECODER_NAME) != nullptr;
+   player.mono = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_STEREOSCOPICPLAYBACKMODE) ==
+                 STEREOSCOPIC_PLAYBACK_MODE_MONO;
+ 
+   if (why && !DiscWanted(player))
+     *why = !player.allowed && setting == SETTING_AUTOMATIC
+-               ? "the setting for the two views is on automatic and the display does not say "
+-                 "that it takes 3D"
++               ? "the setting for the two views is on automatic, and the display does not say "
++                 "that it takes 3D nor shows two pictures side by side"
+            : !player.allowed ? "the setting for the two views is off"
+            : !player.decoder ? "this build has no decoder for the two views"
+                              : "stereoscopic videos are set to be played as 2D";
+diff --git a/xbmc/guilib/StereoOutputChoice.h b/xbmc/guilib/StereoOutputChoice.h
+index 2282e741015c665e563fcd51b72db798dd9a2452..a3f1e81ba7ef3701d1d4bed933de1cd865d6045b 100644
+--- a/xbmc/guilib/StereoOutputChoice.h
++++ b/xbmc/guilib/StereoOutputChoice.h
+@@ -10,6 +10,8 @@
+ 
+ #include "rendering/RenderSystemTypes.h"
+ 
++#include <span>
++
+ namespace KODI::GUILIB::STEREO_OUTPUT
+ {
+ /*!
+@@ -146,6 +148,54 @@ constexpr bool WholeEyesFrame(int width, int height)
+   return height > 0 && width >= 3 * height;
+ }
+ 
++//! (Hades) The size of a 2D mode of the display (ShowsTwoPictures())
++struct FrameSize
++{
++  int width{0};
++  int height{0};
++};
++
++/*!
++ * \brief (Hades) Whether the display shows two pictures side by side by itself, one to each eye: every
++ * 2D mode that it names is a frame of two whole pictures (WholeEyesFrame()), and it does not say that
++ * it takes stereoscopic 3D
++ *
++ * AR glasses switched to 3D come back as another display, whose EDID names that one frame (3840x1080,
++ * 3840x1200) and no 3D: each half of it goes to one eye. On such a display nothing drawn across the
++ * frame is seen whole: the menus, and a 2D video, are cut in two, one half to each eye. A display that
++ * also shows 2D names modes of an ordinary shape next to such a frame (a 32:9 monitor names 16:9 and
++ * older modes too, a TV that takes 7680x2160 names 3840x2160), and a 3D TV or projector says that it
++ * takes 3D: none of them is taken for one. The second view of a 3D video (the automatic setting of the
++ * two views, KODI::MULTIVIEW::Allowed()) and the interface side by side
++ * (CStereoscopicsManager::SetStereoMode(), OnTwoPictureDisplay()) follow it.
++ * \param modes the sizes of the display's 2D modes
++ * \param takesStereo the display says that it takes stereoscopic 3D (CWinSystem::HasStereoDisplay())
++ */
++constexpr bool ShowsTwoPictures(std::span<const FrameSize> modes, bool takesStereo)
++{
++  if (takesStereo || modes.empty())
++    return false;
++  for (const FrameSize& mode : modes)
++  {
++    if (!WholeEyesFrame(mode.width, mode.height))
++      return false;
++  }
++  return true;
++}
++
++/*!
++ * \brief (Hades) The layout drawn on a display that shows two pictures (ShowsTwoPictures()), where the
++ * setting lets the interface follow it (videoscreen.hadestwopictures): no 3D (off) is drawn side by
++ * side, so that each eye sees the whole interface, and a 2D video whole, each eye whole in its half;
++ * any other mode is drawn as it was asked for (a 3D mode of the user, 2D of one view of a 3D video)
++ * \param drawn the layout that would be drawn
++ * \param twoPictures the display shows two pictures and the setting lets the interface follow it
++ */
++constexpr RenderStereoMode OnTwoPictureDisplay(RenderStereoMode drawn, bool twoPictures)
++{
++  return twoPictures && drawn == RenderStereoMode::OFF ? RenderStereoMode::SPLIT_VERTICAL : drawn;
++}
++
+ /*!
+  * \brief (Hades) Whether the eyes are drawn one above the other: over/under, and interlaced where its
+  * lines are interleaved when the frame goes out (CRenderSystemBase::DrawsInterlacedAsTopAndBottom())
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index d1d3ed040635f780337eb48bdc6a82cdea125aad..31da75e1bea88ead0bcd60d657ec3e0e9c08da3f 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -452,6 +452,13 @@ public:
+    */
+   virtual bool HasStereoDisplay() { return false; }
+ 
++  /*!
++   * \brief Hades: whether the display shows two pictures side by side by itself, one to each eye
++   *        (KODI::GUILIB::STEREO_OUTPUT::ShowsTwoPictures(): AR glasses switched to 3D), from the
++   *        modes that the resolutions were last made of. Asked from any thread, as HasStereoDisplay().
++   */
++  virtual bool ShowsTwoPictures() { return false; }
++
+   // text input interface
+   virtual std::string GetClipboardText(void);
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 8a62b458bf3939f0160d02becfebe7b0b0e4d696..b67cf1466e0f65f650b78dcf2fe5d60876e36d28 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -505,6 +505,12 @@ void CWinSystemGbm::MakeResolutions(const RESOLUTION_INFO* desktop)
+   }
+   CLog::Log(LOGINFO, "3D output: the display {} that it takes stereoscopic 3D",
+             stereoDisplay ? "says" : "does not say");
++  // Hades: ... or whether it shows two pictures side by side by itself (AR glasses in 3D)
++  if (ShowsTwoPictures())
++    CLog::Log(LOGINFO, "3D output: every mode of the display is a frame of two whole pictures side by "
++                       "side: it shows one half to each eye, as AR glasses switched to 3D do. 3D "
++                       "videos are read with both views where the setting for the two views is on "
++                       "automatic, and the interface goes side by side where its setting lets it");
+   // Hades: ... and at which sizes and rates the driver lists its 3D layouts (a layout that is not
+   // listed at the size of Kodi's mode is not used at it: STEREO::Choose())
+   if (stereoDisplay)
+@@ -1084,6 +1090,22 @@ bool CWinSystemGbm::GetPlainOffers(std::vector<STEREO::Offer>& offers,
+   return true;
+ }
+ 
++bool CWinSystemGbm::ShowsTwoPictures()
++{
++  std::vector<KODI::GUILIB::STEREO_OUTPUT::FrameSize> sizes;
++  bool takes = false;
++  {
++    std::unique_lock lock(m_infoLock);
++    for (const STEREO::Mode& mode : m_stereoModes)
++    {
++      if (STEREO::LayoutOf(mode.flags) == STEREO::Layout::NONE)
++        sizes.push_back({mode.hdisplay, mode.vdisplay});
++    }
++    takes = m_stereoDisplay;
++  }
++  return KODI::GUILIB::STEREO_OUTPUT::ShowsTwoPictures(sizes, takes);
++}
++
+ bool CWinSystemGbm::SetStereoWholeEyes(bool asked)
+ {
+   m_stereoWholeEyes = asked;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index bddf823384bbec56a4d6f4d40ae138fc8cf8d821..fbfcc5b9a15f323c2b6090b15dafd282d6ff293a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -460,6 +460,7 @@ public:
+     return m_sdrSignalId != 0 && m_queuedHdrMetadata.value_or(0) == m_sdrSignalId;
+   }
+   bool HasStereoDisplay() override { return m_stereoDisplay.load(); }
++  bool ShowsTwoPictures() override;
+   //! Hades: the 3D output as it is, for the player information (STEREO::ShownOf()): the layout of
+   //! the mode that the output was last seen in, the InfoFrame that the driver has from Kodi, and how
+   //! the eyes are drawn. Only on the thread that draws, which keeps all three.

@@ -106,7 +106,8 @@ nxt = vp.find('if(next == CDVDInputStream::NEXTSTREAM_OPEN)')
 seg = vp[nxt:nxt + 800] if nxt >= 0 else ''
 check('subtitle-file-dropped-next-stream', 'm_CurrentSubtitle.Clear();' in seg and 'm_pSubtitleDemuxer.reset();' in seg,
       'the next stream of an input keeps the old subtitle file read')
-b = body(vp, r'^void CVideoPlayer::Process\(\)')
+# (1.3: the loop that plays a file is PlayLoop(), which Process() runs for each file asked for)
+b = body(vp, r'^void CVideoPlayer::PlayLoop\(\)')
 full = b.find('if (queuesFull())') if b else -1
 check('subtitle-file-read-while-full', full >= 0 and 'ReadSubtitleFileWhileFull(queuesFull);' in b[full:full + 900],
       'the subtitle file is not read while the queues are full')
@@ -115,11 +116,15 @@ check('subtitle-file-read-while-full-bounds', has(b, 'm_VideoPlayerSubtitle->Acc
                                                   'queuesFull()', '!m_bAbortRequest', 'ProcessPacket(stream, packet);'),
       'the reading while full is not bounded by the subtitle player, the messages and the queues')
 
-# ---- the decoded channel layout: one translation
+# ---- the decoded channel layout: one translation (1.3: CAudioFrameChannels reads the layout of each frame and gives the
+# codec the layout of Kodi that it goes out in, AudioFrameChannels.cpp)
 codec = read('xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp')
-b = body(codec, r'^void CDVDAudioCodecFFmpeg::BuildChannelMap\(\)')
-check('decoded-layout-one-translation', has(b, 'CAEUtil::GetAEChannelLayout(') and 'AV_CH_TOP_BACK' not in (b or ''),
-      'BuildChannelMap() has its own copy of the table')
+afc = read('xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.cpp')
+b = body(afc, r'^bool CAudioFrameChannels::Map\(')
+check('decoded-layout-one-translation',
+      has(b, '  m_outputLayout = CAEUtil::GetAEChannelLayout(m_outputMask);') and '  out.layout = m_outputLayout;' in afc
+      and '  m_format.m_channelLayout = output.layout;' in codec and re.search(r'\+=\s*AE_CH_', codec + afc) is None,
+      'the codec or CAudioFrameChannels has its own copy of the table')
 
 # ---- SMB while the system sleeps (xbmc/xbmc#30662)
 smbh = read('xbmc/platform/posix/filesystem/SMBFile.h')

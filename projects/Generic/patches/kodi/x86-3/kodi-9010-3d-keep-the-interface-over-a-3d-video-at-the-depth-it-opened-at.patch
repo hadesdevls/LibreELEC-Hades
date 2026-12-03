@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 06:17:44 +0000
+Subject: [PATCH] [Hades][3D] Keep the interface over a 3D video at the depth
+ it opened at
+
+A 3D tester: the player's information over a 3D video "still seems to
+jump around in depth". CStereoDepthMeter gives the interface over the
+video a depth each frame (CPlanner::Gui()): as it opens, in front of
+the nearest thing of the picture, and kept while it is open; but two
+things still moved it while it was open:
+- it came forward to every subtitle nearer than itself
+  (m_gui = max(m_gui, subtitles) on every frame), the measured depth of
+  each new subtitle, or the plane offsets of a 3D Blu-ray, which change
+  from frame to frame (DepthSource::DISC, as the tester's other film
+  had): a step forward each time, never back while open;
+- a flush of the player (a seek, which is done with the interface open)
+  resets the meter (CStereoDepthMeter::Frame(): m_flush), and
+  CPlanner::Reset() put the interface back at the plane of the screen,
+  where it stayed while open, until a subtitle pushed it out again.
+
+Now the interface takes its depth as it opens: in front of the nearest
+thing of the picture in the last second, and never behind a subtitle
+shown in that frame; and keeps exactly that depth until it closes,
+whatever the picture, the subtitles or the disc's offsets do, and
+through a Reset() while it is open. A subtitle that comes later nearer
+than the interface is drawn at its own depth, as before: its place in
+front of the video it is read over is what matters for reading it; the
+interface is drawn over it where they meet, for the seconds it is open.
+Closed, it is given the depth it would open at, as before.
+
+Fixes: 5d37515 ([Hades][VideoPlayer] 3D: the depth of the nearest thing measured from two pictures, and of subtitles planned from it)
+---
+ .../VideoPlayer/VideoRenderers/StereoDepth.cpp  | 17 +++++++++++++----
+ .../VideoPlayer/VideoRenderers/StereoDepth.h    | 10 ++++++++--
+ 2 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepth.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepth.cpp
+index 613e35fdbed399493c9c23bd0b5c21a7a8cf726c..244d9ca09f1fb2103ccb9efce9635bf5313706ab 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepth.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepth.cpp
+@@ -215,7 +215,15 @@ bool IsCut(const Signature& before, const Signature& now)
+ void CPlanner::Reset()
+ {
+   const PlannerParams params = m_params;
++  // (Hades: the interface that is open keeps its depth: Gui())
++  const bool guiOpen = m_guiOpen;
++  const float gui = m_gui;
+   *this = CPlanner(params);
++  if (guiOpen)
++  {
++    m_guiOpen = true;
++    m_gui = gui;
++  }
+ }
+ 
+ void CPlanner::AddMeasure(double t, std::optional<float> area, std::optional<float> whole, bool cut)
+@@ -342,15 +350,16 @@ float CPlanner::Subtitles(double t, bool visible, uint64_t event)
+ float CPlanner::Gui(double t, bool shown, std::optional<float> subtitles)
+ {
+   // closed: the depth it would open at now, which is the one of the frame it appears in (whether
+-  // it is shown is known a frame late); open: kept, never behind the subtitles it is drawn over,
+-  // and once forward, kept there
++  // it is shown is known a frame late), never behind the subtitles of that frame; open: kept as it
++  // opened, whatever comes after (Hades: a steady interface)
+   if (!shown)
+   {
+     const std::optional<float> nearest = Recent(t, true);
+     m_gui = Clamp(nearest ? *nearest + m_params.margin : m_params.floor);
++    if (subtitles)
++      m_gui = std::max(m_gui, Clamp(*subtitles));
+   }
+-  if (subtitles)
+-    m_gui = std::max(m_gui, Clamp(*subtitles));
++  m_guiOpen = shown;
+   return m_gui;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepth.h b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepth.h
+index ec85203adbd779df9e9d32817bc0ea2787366ae3..0c9c4f17210618fc410d9e0fc24e919dff546958 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepth.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/StereoDepth.h
+@@ -131,14 +131,19 @@ struct PlannerParams
+  * PlannerParams::afterCut measures of the new shot were made.
+  *
+  * Interface: as it opens over the video, it gets the depth in front of the nearest thing of the
+- * whole picture in the last PlannerParams::hold seconds (never behind the subtitles), and keeps it
+- * while it is open; it comes forward only to stay in front of the subtitles.
++ * whole picture in the last PlannerParams::hold seconds, and never behind the subtitles shown then,
++ * and keeps it, unchanged, while it is open: neither the picture, nor the subtitles that come
++ * while it is open (each with its own depth, or a disc's offsets that change from frame to frame),
++ * nor a seek or a flush of the player (Reset()) move it. (Hades, 1.3.1: it came forward to every
++ * subtitle nearer than itself, and a seek with it open put it back at the plane of the screen; a 3D
++ * tester saw the player's information "jump around in depth".)
+  */
+ class CPlanner
+ {
+ public:
+   explicit CPlanner(const PlannerParams& params = {}) : m_params(params) {}
+ 
++  //! Forgets what was measured. Hades: the depth of an interface that is open stays (Gui())
+   void Reset();
+ 
+   /*!
+@@ -202,6 +207,7 @@ private:
+   uint64_t m_seenSeq{0};
+ 
+   float m_gui{0.0f};
++  bool m_guiOpen{false}; //!< the interface was drawn over the video at the last Gui()
+ };
+ 
+ } // namespace STEREODEPTH

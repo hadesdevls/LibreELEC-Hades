@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 06:09:07 +0000
+Subject: [PATCH] [Hades][guilib] 3D: a mode set in its setting on AR glasses
+ is drawn as set
+
+Side by side for a display that shows two pictures (AR glasses switched
+to 3D, OnTwoPictureDisplay()) is marked in use, with the mode asked
+before it, only by CStereoscopicsManager::SetStereoMode(). A 3D mode set
+in its setting (System > Display, or JSON-RPC) is applied by
+OnSettingChanged() alone, which left both as they were. The mode set
+there was drawn, but when the glasses went back to 2D,
+FollowTwoPictures() set the mode asked before over it (over/under chosen
+there became 2D again); and no 3D chosen there was drawn across the
+whole frame, each eye seeing half of the interface, and stayed so, as
+the display was no longer followed.
+
+A mode set in the setting from anywhere but SetStereoMode() now ends side
+by side for such a display (said in kodi.log, as its start and end are),
+and the display is followed again on the GUI thread once the change is
+over: no 3D is drawn side by side there, as it is when chosen in the
+list of 3D modes, and any other mode stays as the user set it, also when
+the glasses go back to 2D.
+
+Fixes: 1cb69da ([Hades][guilib] 3D: side by side by itself on AR glasses switched to 3D)
+---
+ xbmc/guilib/StereoscopicsManager.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/xbmc/guilib/StereoscopicsManager.cpp b/xbmc/guilib/StereoscopicsManager.cpp
+index 246e13e874c5ee2f0e86f85758b2a1bfd14d8b6d..81c967d9661e2edb5b4f17b1a6483679d81f5c40 100644
+--- a/xbmc/guilib/StereoscopicsManager.cpp
++++ b/xbmc/guilib/StereoscopicsManager.cpp
+@@ -610,6 +610,24 @@ void CStereoscopicsManager::OnSettingChanged(const std::shared_ptr<const CSettin
+       m_wholeEyesAsked = false;
+       m_wholeEyesShown = CServiceBroker::GetWinSystem()->SetStereoWholeEyes(false);
+     }
++    // Hades: ... and is drawn as it is set, not as side by side for a display that shows
++    // two pictures (OnTwoPictureDisplay()): that is no longer in use, so the mode asked
++    // before it is not set over this one when such a display goes (FollowTwoPictures()).
++    // No 3D set so on such a display is drawn side by side, as it is from anywhere else:
++    // the display is followed again on the GUI thread once this change is over.
++    if (!m_settingFromHere)
++    {
++      if (m_twoPicturesInUse.exchange(false))
++        CLog::Log(LOGINFO,
++                  "StereoscopicsManager: side by side for a display that shows two pictures is "
++                  "no longer in use: the 3D mode was set in its setting");
++      if (TwoPicturesFollowed())
++      {
++        if (CGUIComponent* gui = CServiceBroker::GetGUI())
++          gui->GetWindowManager().SendThreadMessage(
++              CGUIMessage(GUI_MSG_HADES_STEREO, 0, 0, STEREO_STEP_TWO_PICTURES));
++      }
++    }
+     // Hades: over/under drawn for frame packing is named so, by every reader, for as long as the mode
+     // that SetStereoMode() set is in use; a change of the setting from anywhere else is the mode it
+     // is

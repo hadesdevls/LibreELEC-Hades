@@ -133,7 +133,7 @@ MUTANTS = [
     # before, DISPLAY whatever the settings would do with it
     m('dualhdr-display-before', P, [('  if (!nativeDV)\n'
                                      '  {\n'
-                                     '    if (!hdr10Plus || profile != 8 || choice == OutputChoice::DOLBY_VISION)\n'
+                                     '    if (!hdr10Plus || (profile != 8 && profile != 10) || choice == OutputChoice::DOLBY_VISION)\n'
                                      '      return DualVerdict::DISPLAY;\n'
                                      '    if (mapped)\n'
                                      '      return DualVerdict::MAPPED;\n'
@@ -145,10 +145,10 @@ MUTANTS = [
                                      '    return DualVerdict::DISPLAY;\n',
                                      '  if (!nativeDV || !hdr10Plus)\n'
                                      '    return DualVerdict::DISPLAY;\n')], {'dualhdr': 6}),
-    m('dualhdr-profile7-taken', P, [('    if (!hdr10Plus || profile != 8 || choice == OutputChoice::DOLBY_VISION)',
+    m('dualhdr-profile7-taken', P, [('    if (!hdr10Plus || (profile != 8 && profile != 10) || choice == OutputChoice::DOLBY_VISION)',
                                      '    if (!hdr10Plus || choice == OutputChoice::DOLBY_VISION)')], {'dualhdr': 2}),
-    m('dualhdr-dv-choice-ignored', P, [('    if (!hdr10Plus || profile != 8 || choice == OutputChoice::DOLBY_VISION)',
-                                        '    if (!hdr10Plus || profile != 8)')], {'dualhdr': 2}),
+    m('dualhdr-dv-choice-ignored', P, [('    if (!hdr10Plus || (profile != 8 && profile != 10) || choice == OutputChoice::DOLBY_VISION)',
+                                        '    if (!hdr10Plus || (profile != 8 && profile != 10))')], {'dualhdr': 2}),
     m('dualhdr-mapped-ignored', P, [('    if (mapped)\n      return DualVerdict::MAPPED;\n', '')], {'dualhdr': 3}),
     m('dualhdr-always-won', P, [('    return rebuilt ? DualVerdict::HDR10PLUS_DISPLAY : DualVerdict::BASE_LAYER_HDR10PLUS;',
                                  '    return DualVerdict::HDR10PLUS_DISPLAY;')], {'dualhdr': 2}),
@@ -398,6 +398,22 @@ MUTANTS = [
       {'sdrsignal_test': 3}),
     # ---- the link set up again after a hot-plug (HotplugRelink.h); issue #24: a display with the setup of a
     # scrambled link that does not lock onto it was taken as one that kept it
+    # ---- the probe of the outputs after a hot-plug event, off the frame (HotplugRelink.h: OffFrame); Hades 1.3.1:
+    # on the thread that draws it held a frame up for about 250 ms after each change of mode (RTX 4080 SUPER)
+    m('offframe-start-waits', G + 'HotplugRelink.h',
+      [('    m_answer = std::async(std::launch::async, std::forward<F>(work));\n',
+        '    m_answer = std::async(std::launch::async, std::forward<F>(work));\n    m_answer.wait();\n')],
+      {'offframe_test': 'exit'}),
+    m('offframe-take-waits', G + 'HotplugRelink.h',
+      [('    if (!m_answer.valid() ||\n        m_answer.wait_for(std::chrono::seconds(0)) != std::future_status::ready)\n',
+        '    if (!m_answer.valid() || (m_answer.wait(), false))\n')],
+      {'offframe_test': 'exit'}),
+    # ---- what a video says where the last check of the output keeps native output away (OutputCheckVerdict.h);
+    # issues #271 and #273: Dolby Vision gone without a word
+    m('outputcheck-reason-not-read', G + 'OutputCheckVerdict.h',
+      [('    else if (resultSeen && report.reason.empty() && line.rfind("reason: ", 0) == 0)\n'
+        '      report.reason = std::string(line.substr(8));\n', '')],
+      {'outputcheck_notice_test': 'exit'}),
     m('relink-flags-ignored-before', G + 'HotplugRelink.h',
       [('  if (link != Link::TMDS && statusFlags && (*statusFlags & 0x0f) != 0x0f)\n    return Sink::NOT_LOCKED;\n', '')],
       {'relink_test': 5}),
@@ -422,8 +438,8 @@ MUTANTS = [
       {'linkdepth': 754}),
     m('linkdepth-deep-picture-as-sdr', L, [('return deep ? LinkContent::SDR_DEEP : LinkContent::SDR;\n}\n\n//! What the change',
                                             'return LinkContent::SDR;\n}\n\n//! What the change')], {'linkdepth': 361}),
-    m('linkdepth-opening-video-not-deep', L, [('  return deep ? LinkContent::SDR_DEEP : LinkContent::SDR;\n}\n\n//! A request',
-                                               '  return LinkContent::SDR;\n}\n\n//! A request')], {'linkdepth': 161}),
+    m('linkdepth-opening-video-not-deep', L, [('  return deep ? LinkContent::SDR_DEEP : LinkContent::SDR;\n}\n\n//! (Hades, 1.3, issue #33)',
+                                               '  return LinkContent::SDR;\n}\n\n//! (Hades, 1.3, issue #33)')], {'linkdepth': 161}),
     m('linkdepth-native-dv-as-sdr10', L, [('  if (nativeDV)\n    return LinkContent::DV;', '  if (nativeDV)\n    return LinkContent::SDR_DEEP;')],
       {'linkdepth': 1}),
     m('linkdepth-waiting-mode-no-head', L, [('return signalledBefore != signalledAfter || modePending;',
@@ -831,7 +847,7 @@ MUTANTS = [
       {'autodepth': 1}),
     m('autodepth-no-hysteresis', SD, [('if (follows && m_hasValue && std::abs(depth - m_value) <= m_params.hysteresis)',
                                        'if (false)')], {'autodepth': 1}),
-    m('autodepth-interface-follows-picture', SD, [('  if (!shown)\n', '  if (true)\n')], {'autodepth': 1}),
+    m('autodepth-interface-follows-picture', SD, [('  if (!shown)\n', '  if (true)\n')], {'autodepth': 4}),
     m('autodepth-gl-eyes-swapped', SC, [('const int top = eye == 0 ? eyeHeight : 0;', 'const int top = eye == 0 ? 0 : eyeHeight;')],
       {'autodepth_gl': 6}),
     m('autodepth-gl-rows-flipped', SC, [('const int glRow = (eye == 0 ? HEIGHT : 0) + (HEIGHT - 1 - row);',
@@ -1093,8 +1109,8 @@ MUTANTS = [
     m('pc3d-2160-hdmi-vic-offered', G + 'WinSystemGbm.cpp',
       [('      const uint8_t vic = STEREO::FormatNamed(modes[offer.base], aviCtaVic)\n',
         '      const uint8_t vic = true\n')], {'pc3d': 1}),
-    m('pc3d-2160-commit-before', G + 'WinSystemGbm.cpp',
-      [('      !STEREO::FormatNamed(mode, connector->SupportsProperty(STEREO::NVIDIA_3D_AVI_CTA_VIC));\n', '      true;\n')],
+    m('pc3d-2160-commit-before', G + 'drm/DRMStereo.h',
+      [('  return !plain || !FormatNamed(mode, aviCtaVic);\n', '  return true;\n')],
       {'pc3d': 1}),
     m('pc3d-2160-log-before', G + 'WinSystemGbm.cpp',
       [('aviCtaVic ? "at 2160p at 24 to 30 Hz too: the driver names those modes by their CTA-861 "',
@@ -1353,8 +1369,8 @@ MUTANTS = [
     m('timing-denial-forgotten', 'xbmc/utils/ProgressiveVideo.h',
       [('    if (m_denied)\n      return Verdict::NOT_PROGRESSIVE;\n', '')], {'picture_timing': 4}),
     m('timing-field-seq-set-ignored', 'xbmc/utils/ProgressiveVideo.cpp',
-      [('    else if (!result.progressive)\n      return result;\n  }\n  return byTiming.value_or(result);',
-        '    else if (false)\n      return result;\n  }\n  return byTiming.value_or(result);')],
+      [('    else if (!result.progressive)\n      return result;\n  }\n',
+        '    else if (false)\n      return result;\n  }\n')],
       {'picture_timing': 2}),
     m('timing-other-layer-read', 'xbmc/utils/ProgressiveVideo.cpp',
       [('HEVC_NAL_SEI_PREFIX ||\n        (((nal[0] & 1) << 5) | (nal[1] >> 3)) != 0)', 'HEVC_NAL_SEI_PREFIX)')],
@@ -1363,6 +1379,74 @@ MUTANTS = [
       [('  const std::vector<uint8_t> rbsp = Rbsp(nal.subspan(2));\n  size_t pos = 0;',
         '  const std::vector<uint8_t> rbsp(nal.begin() + 2, nal.end());\n  size_t pos = 0;')],
       {'picture_timing': 21}),
+    # (1.3.1-h) the reconstruction given up in a video whose base layer is no picture by itself: the video stops, never
+    # its base layer in false colours (a tester's profile 20 3D film)
+    m('giveup-no-picture-as-kodi', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h',
+      [('  return BaseLayerIsKnownPicture(profile, compatibility) ? ConversionGivenUp::AS_KODI_PLAYS_IT\n',
+        '  return true ? ConversionGivenUp::AS_KODI_PLAYS_IT\n')],
+      {'gap_policy': 4}),
+    m('giveup-picture-stopped', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h',
+      [('  return BaseLayerIsKnownPicture(profile, compatibility) ? ConversionGivenUp::AS_KODI_PLAYS_IT\n',
+        '  return false ? ConversionGivenUp::AS_KODI_PLAYS_IT\n')],
+      {'gap_policy': 2}),
+    # (1.3.1-i) a frame with nothing to draw into the window (a capture, a video window of no size) is no picture that
+    # could not be rebuilt: before, it counted, and two seconds of them stopped a video whose base layer is no picture
+    m('giveup-counts-not-asked', P, [('    if (drawn == CONVERSION_NOT_ASKED || serial == m_failedSerial)',
+                                      '    if (serial == m_failedSerial)')], {'gap_policy': 3}),
+    m('giveup-place-counts', G + 'WinSystemGbmGLESContext.cpp',
+      [('  if (!place.valid)\n    return DVBRIDGE::CONVERSION_NOT_ASKED;', '  if (!place.valid)\n    return -1;')],
+      {'gap_src': 1}),
+    m('giveup-capture-counts', G + 'WinSystemGbmGLESContext.cpp',
+      [('  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))\n'
+        '    return DVBRIDGE::CONVERSION_NOT_ASKED;',
+        '  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))\n    return -1;')],
+      {'gap_src': 1}),
+    m('giveup-3d-view-said-as-failed', G + 'WinSystemGbmGLESStereo.cpp',
+      [('      result = drawn;\n      break;', '      result = -1;\n      break;')], {'gap_src': 1}),
+    # (1.3.1-i) a field asked of a stream whose base layer is no picture: before, nothing was drawn, and it stopped
+    m('field-never-whole', P, [('  return !field || !baseIsPicture;', '  return !field;')], {'gap_policy': 2}),
+    m('field-renderer-asks-nothing', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('    const int drawn = whole ? RenderDVConversion(index) : -1;',
+        '    const int drawn = m_currentField == FIELD_FULL ? RenderDVConversion(index) : -1;')], {'gap_src': 1}),
+    # (1.3.1-i) what a stopped video says names its cause; a bridge that cannot be set up stops it at once
+    m('stopped-one-notification', P, [('      return {63842, 55842};', '      return {63841, 55841};')],
+      {'gap_policy': 2}),
+    m('stopped-gpu-waits', G + 'WinSystemGbmGLESContext.cpp',
+      [('      DisableDVConversion(m_dvConvertWhy.c_str(), DVBRIDGE::ConversionGiveUpCause::GPU);',
+        '      (void)0;')], {'gap_src': 1}),
+    m('stopped-output-as-pictures', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp',
+      [('"for SDR",\n                                 DVBRIDGE::ConversionGiveUpCause::OUTPUT);',
+        '"for SDR",\n                                 DVBRIDGE::ConversionGiveUpCause::PICTURES);')], {'gap_src': 1}),
+    # (1.3.1-h) the interface over a 3D video keeps the depth it opened at: neither subtitles nor a seek move it
+    m('guidepth-follows-subtitles', SD,
+      [('  m_guiOpen = shown;\n  return m_gui;', '  if (subtitles)\n    m_gui = std::max(m_gui, Clamp(*subtitles));\n  m_guiOpen = shown;\n  return m_gui;')],
+      {'autodepth': 3}),
+    m('guidepth-reset-forgets', SD,
+      [('  if (guiOpen)\n  {\n    m_guiOpen = true;', '  if (false && guiOpen)\n  {\n    m_guiOpen = true;')],
+      {'autodepth': 1}),
+    # (1.3.1-h) the SPS of every layer of a HEVC stream, each with its own syntax (H.265 Annex F): the MV-HEVC 3D
+    # Dolby Vision files of a tester were never known to be progressive
+    m('mvhevc-layer-syntax-ignored', 'xbmc/utils/ProgressiveVideo.cpp',
+      [('  const bool multiLayerExt = HevcLayerId(nal) != 0 && maxSubLayersMinus1 == 7;',
+        '  const bool multiLayerExt = false;')],
+      {'picture_timing': 4}),
+    m('mvhevc-other-layer-timing-taken', 'xbmc/utils/ProgressiveVideo.cpp',
+      [('  if (byTiming && otherLayer)\n', '  if (false && otherLayer)\n')],
+      {'picture_timing': 3}),
+    m('mvhevc-rep-format-taken', 'xbmc/utils/ProgressiveVideo.cpp',
+      [('    if (br.Bit() && br.Bits(8) != 0) // update_rep_format_flag, sps_rep_format_idx',
+        '    if (br.Bit() && br.Bits(8) != 0 && false) // update_rep_format_flag, sps_rep_format_idx')],
+      {'picture_timing': 2}),
+    m('mvhevc-infer-scaling-taken', 'xbmc/utils/ProgressiveVideo.cpp',
+      [('    if (multiLayerExt && br.Bit()) // sps_infer_scaling_list_flag\n'
+        '      return {{false, "HEVC: a sequence parameter set of another layer infers its scaling lists, "\n'
+        '                      "which FFmpeg does not take"},\n'
+        '              std::nullopt};\n'
+        '    if (br.Bit()) // sps_scaling_list_data_present_flag\n',
+        '    if (multiLayerExt && br.Bit()) // sps_infer_scaling_list_flag\n'
+        '      br.Skip(6); // sps_scaling_list_ref_layer_id\n'
+        '    else if (br.Bit()) // sps_scaling_list_data_present_flag\n')],
+      {'picture_timing': 2}),
     # (int4) the picture timing read only where its verdict can change a choice of a mode (PictureTimingNotNeeded():
     # a film at 23.976 with the VRR of videos off takes no time for it)
     m('timing-read-vrr-ignored', 'xbmc/utils/ProgressiveVideo.h',
@@ -1528,7 +1612,11 @@ MUTANTS = [
       [('  if (maxCll > 0.0 && (mastering <= 0.0 || maxCll < mastering))', '  if (maxCll > 0.0 && mastering <= 0.0)')],
       {'capture-convert': 4}),
     m('capture-copy-bt709', 'xbmc/rendering/capture/CaptureConvert.cpp',
-      [('result.width, result.height, buffer, AVCOL_TRC_IEC61966_2_1);', 'result.width, result.height, buffer, AVCOL_TRC_BT709);')],
+      # (1.3: the build with the bridge converts as the SDR output; the host test builds the other branch)
+      [('  return ConvertColorManaged(result, CaptureSrcRow0(lock.data(), result.stride, result.height),\n'
+        '                             result.width, result.height, buffer, AVCOL_TRC_IEC61966_2_1);',
+        '  return ConvertColorManaged(result, CaptureSrcRow0(lock.data(), result.stride, result.height),\n'
+        '                             result.width, result.height, buffer, AVCOL_TRC_BT709);')],
       {'capture-convert': 2}),
     m('capture-copy-of-sdr', 'xbmc/rendering/capture/CaptureConvert.cpp',
       [('      (result.color.transfer != AVCOL_TRC_SMPTE2084 &&\n       result.color.transfer != AVCOL_TRC_ARIB_STD_B67))',
@@ -1584,8 +1672,9 @@ MUTANTS = [
       [('!separate && m_pRenderer->CanCaptureVideoOwnSize()', 'm_pRenderer->CanCaptureVideoOwnSize()')],
       {'videoframe_src': 1}),
     m('vfsrc-hdr-metadata-left-out', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
-      [('      result.lightMetadata = m_picture.lightMetadata;\n      FillOutputHdrMetadata(winSystem, result);\n    }\n  }\n\n  if (!captured)',
-        '      result.lightMetadata = m_picture.lightMetadata;\n    }\n  }\n\n  if (!captured)')],
+      # (1.3: the metadata copied under m_statelock, in a block of its own)
+      [('        result.lightMetadata = m_picture.lightMetadata;\n      }\n      FillOutputHdrMetadata(winSystem, result);\n    }\n  }\n\n  if (!captured)',
+        '        result.lightMetadata = m_picture.lightMetadata;\n      }\n    }\n  }\n\n  if (!captured)')],
       {'videoframe_src': 1}),
     m('vfsrc-served-like-before', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
       [('  if (requests.front()->spec.videoOwnSize)', '  if (false)')], {'videoframe_src': 2}),
@@ -1814,7 +1903,9 @@ MUTANTS = [
         '    case CAEStreamInfo::STREAM_TYPE_TRUEHD:\n      channels = 8;')],
       {'delay_accounting': 1}),
     m('delay-pause-short', AEU + 'AEPackIEC61937.cpp',
-      [('  int periodsNeeded = millis / periodInTime;', '  int periodsNeeded = millis / periodInTime / 2;')],
+      # (1.3: the pause is as long as asked, to the frame of the output; the mutant makes it half that)
+      [('      std::clamp(static_cast<int>(std::lround(millis * samplerate / 1000)), 0, maxFrames);',
+        '      std::clamp(static_cast<int>(std::lround(millis * samplerate / 2000)), 0, maxFrames);')],
       {'delay_accounting': 6}),
     m('delay-codec-pts-of-the-next-packet', 'xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp',
       [('        m_currentPts = m_nextPts;\n        m_nextPts = packet.pts;', '        m_currentPts = packet.pts;\n        m_nextPts = packet.pts;')],
@@ -1869,9 +1960,10 @@ MUTANTS = [
     m('cefix-full-before', VPL, [('      ReadSubtitleFileWhileFull(queuesFull);\n', '')], {'cefix-src': 1}),
     m('cefix-full-unbounded', VPL, [('         m_messenger.IsEmpty() && queuesFull())', '         queuesFull())')],
       {'cefix-src': 1}),
-    m('cefix-codec-copy-before', 'xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecFFmpeg.cpp',
-      [('  m_channelLayout = CAEUtil::GetAEChannelLayout(static_cast<uint64_t>(layout));',
-        '  m_channelLayout.Reset();\n  if (layout & AV_CH_TOP_BACK_LEFT) m_channelLayout += AE_CH_BL;')], {'cefix-src': 1}),
+    # (1.3: the layout of Kodi is made in CAudioFrameChannels::Map())
+    m('cefix-codec-copy-before', 'xbmc/cores/VideoPlayer/DVDCodecs/Audio/AudioFrameChannels.cpp',
+      [('  m_outputLayout = CAEUtil::GetAEChannelLayout(m_outputMask);',
+        '  m_outputLayout.Reset();\n  if (m_outputMask & AV_CH_TOP_BACK_LEFT) m_outputLayout += AE_CH_BL;')], {'cefix-src': 1}),
     m('cefix-smb-state-before', 'xbmc/platform/posix/filesystem/SMBFile.h',
       [('class CSMB : public CCriticalSection, public CPowerState', 'class CSMB : public CCriticalSection')],
       {'cefix-src': 1}),
@@ -2201,7 +2293,9 @@ MUTANTS = [
     m('audio-stopped-readings-kept', AAE, [('        (*it)->m_syncError.Settle(startedAt);\n', '')],
       {'audio-sync': '-'}),
     # (H: decoded sound placed at its start too)
-    m('audio-pcm-not-placed', AAE, [('  if (m_mode == MODE_PCM)\n    return true;\n', '')], {'audio-sync': '-'}),
+    m('audio-pcm-not-placed', AAE,
+      [('  if (m_mode == MODE_PCM)\n    return m_settings.placeStart;\n', '  if (m_mode == MODE_PCM)\n    return false;\n')],
+      {'audio-sync': '-'}),
     # (K: a placed start reads the delay of the output and the clock of the player at one time; put back,
     # the delay is taken before the clock is read, once: PlaceStart.Pcm48kAhead120WithSlowClockReads)
     m('audio-start-clock-read-apart', AAE, [('    if (closest <= halfSample)\n      break;\n', '    break;\n'),
@@ -2217,15 +2311,14 @@ MUTANTS = [
                                               '          m_currentBuffer->pkt->nb_samples = 0;')],
       {'audio-tsan': 'exit'}),
     # (a remapped buffer holds the number of frames remapped into it)
-    # (P: after a seek with the device kept alive, the packets that the sync turns into pauses go out as
-    # pause bursts; put back, the packer re-uses the zeros of the silence for them, or reads "nothing packed yet" off
-    # the first byte of those zeros, and the receiver gets zeros up to the first frame)
+    # (P: pause bursts asked of the packer after it packed zeros go out as pause bursts; put back, the packer re-uses
+    # the zeros of the silence for them: TestAEBitstreamPacker. The other half of P, the sink reading "nothing packed
+    # yet" off the first byte of those zeros (audio-bursts-off-the-first-byte), has no mutant since 1.3.1: a seek no
+    # longer sends zeros (PLACEWAIT) and its first packet is placed at once, and the next file on an output kept alive
+    # gets no zeros either, so no host test reaches the sink asked for pause bursts after zeros)
     m('audio-pause-reused-whatever-asked', AEU + 'AEBitstreamPacker.cpp',
       [('  if (m_pauseDuration == millis && m_pauseBursts == iecBursts)', '  if (m_pauseDuration == millis)')],
-      {'audio-seek_raw': '-'}),
-    m('audio-bursts-off-the-first-byte', AAS,
-      [('m_extHeldPause, m_packer->HasPackedAudio());', 'm_extHeldPause, m_packer->GetBuffer()[0] != 0);')],
-      {'audio-seek_raw': '-'}),
+      {'audio-units': '-'}),
     # (Q: a pause of PCM keeps its sound, and none of it plays with the picture stopped, PcmPause.h; each
     # mutant puts back one part: Kodi's flush at the pause (-before: sound lost, the clock moved), the device not asked
     # to give back what it holds (it plays with the picture stopped), the silence before the first frame kept not put
@@ -2250,6 +2343,22 @@ MUTANTS = [
         '          m_syncState == IDVDStreamPlayer::SYNC_INSYNC)\n'
         '        continue;\n\n', '')],
       {'vpaudio-src': 1}),
+    # (1.3.1: a passthrough stream placed at its start, none of its beginning lost; put back behind the setting, its
+    # first packets go out as pauses while its sync is measured, 300 ms of TrueHD and 288 ms of E-AC-3)
+    m('audio-passthrough-not-placed', AAE,
+      [('  if (m_mode != MODE_RAW)\n    return false;\n  // Passthrough always (1.3.1).',
+        '  if (m_mode != MODE_RAW || !m_settings.placeStart)\n    return false;\n  // Passthrough always (1.3.1).')],
+      {'audio-sync_raw': '-'}),
+    # (1.3.1: a passthrough stream that waits for its new place after a seek has its silence sent as pause bursts;
+    # taken out, the receiver gets zeros right before the first packet, which is placed at once)
+    m('audio-place-wait-as-zeros', AAE,
+      [('      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::PLACEWAIT);\n', '      {}\n')],
+      {'audio-seek_raw': '-'}),
+    # (1.3.1: the samples out of atempo end where the frame it gave ends; put back, every buffer through atempo is
+    # stamped a frame early, 50 ms)
+    m('audio-atempo-out-from-the-first-sample', 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp',
+      [('    m_SamplesOut = outFrame->pts + outFrame->nb_samples;', '    m_SamplesOut = outFrame->pts;')],
+      {'audio-units': '-'}),
     m('audio-remapped-count-kept', AAST, [('    m_remapBuffer->nb_samples = samples;\n', '')], {'audio-remap': 2}),
     # (S1: with no output the sink waits what a packet lasts; a passthrough packet's samples are its bytes)
     m('audio-packet-bytes-as-samples', AAS, [('          CThread::Sleep(PacketDuration(*samples->pkt));',
@@ -2320,11 +2429,12 @@ MUTANTS = [
     # the rule before is the -before one), the device of the output that the user chose kept lit
     # (DRMSoundOutputs.h), the adapter of a DisplayPort output watched (PeripheralCecState.h) and its line asked
     # from the unregistered address (PeripheralCecLine.h)
-    m('follow-user-choice-before', FOLLOW, [('const bool deliberate = chosenByUser && rememberedChosen && remembered.Known();', 'const bool deliberate = false;'), ('      chosenByUser && own.Known() && ChosenPortHasItsOwnDevice(outputs, at, only(own));', '      false;'), ('choice = DisplayInUseChoice::USER_OUTPUT;', ';')], {'audio-follow': 8}),
-    m('follow-user-choice-ignored', FOLLOW, [('const bool deliberate = chosenByUser && rememberedChosen && remembered.Known();', 'const bool deliberate = false;')], {'audio-follow': 8}),
+    # (1.3: the tests of issue 43, the choice of the user for passthrough too, rest on these rules as well)
+    m('follow-user-choice-before', FOLLOW, [('const bool deliberate = chosenByUser && rememberedChosen && remembered.Known();', 'const bool deliberate = false;'), ('      chosenByUser && own.Known() && ChosenPortHasItsOwnDevice(outputs, at, only(own));', '      false;'), ('choice = DisplayInUseChoice::USER_OUTPUT;', ';')], {'audio-follow': 10}),
+    m('follow-user-choice-ignored', FOLLOW, [('const bool deliberate = chosenByUser && rememberedChosen && remembered.Known();', 'const bool deliberate = false;')], {'audio-follow': 10}),
     m('follow-chosen-by-anyone', FOLLOW, [('const bool deliberate = chosenByUser && rememberedChosen && remembered.Known();', 'const bool deliberate = chosenByUser && remembered.Known();')], {'audio-follow': 6}),
     m('follow-own-device-ignored', FOLLOW, [('      chosenByUser && own.Known() && ChosenPortHasItsOwnDevice(outputs, at, only(own));', '      false;')], {'audio-follow': 4}),
-    m('follow-same-card-is-own-port', FOLLOW, [('own.family != outputs[there].family', 'true')], {'audio-follow': 6}),
+    m('follow-same-card-is-own-port', FOLLOW, [('own.family != outputs[there].family', 'true')], {'audio-follow': 10}),
     m('follow-user-output-unsaid', FOLLOW, [('choice = DisplayInUseChoice::USER_OUTPUT;', ';')], {'audio-follow': 6}),
     m('follow-relearn-never', FOLLOW, [('  return outputs[at].identity;\n}', '  return std::nullopt;\n}')], {'audio-follow': 4}),
     m('follow-chosen-not-kept', FOLLOW, [('remembered.chosen ? "+" : ""', '""')], {'audio-follow': 2}),
@@ -2376,6 +2486,11 @@ MUTANTS = [
       [('          ? Hdr10PlusModeOf(\n                settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVFROMHDR10PLUSMODE))',
         '          ? Hdr10PlusModeOf(\n                settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVFROMHDR10PLUS))')],
       {'hdr10plus_src': 3}),
+    # (1.3: the reset of the settings of Hades keeps the boolean, a state of earlier builds; one that reset it names it)
+    m('hdr10plus-reset-resets-boolean', 'xbmc/settings/DisplaySettings.cpp',
+      [('    "videoscreen.hadeslatency",\n    "videoscreen.hadesdvfromhdr10plus",\n', '    "videoscreen.hadeslatency",\n'),
+       ('    "audiooutput.hadesdialnorm",\n', '    "audiooutput.hadesdialnorm",\n    "videoscreen.hadesdvfromhdr10plus",\n')],
+      {'hdr10plus_src': 2}),
     m('hdr10plus-over-not-published', EGLES,
       [('    input.hdr10PlusOver = DVBRIDGE::Hdr10PlusAsDolbyVisionOverNow();\n', '')], {'hdr10plus_src': 2}),
     m('hdr10plus-always-option-gone', 'system/settings/settings.xml',

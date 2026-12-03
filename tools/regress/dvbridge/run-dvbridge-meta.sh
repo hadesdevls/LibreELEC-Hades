@@ -90,7 +90,7 @@ bser() {
   # shellcheck disable=SC2086
   gcc $CF -c "$S/dvbridge_core.c" -o "$O/core.o" && gcc $CF -c "$S/dvbridge_placebo.c" -o "$O/placebo.o" &&
     gcc $CF -c "$T/serializer_test.c" -o "$O/test.o" &&
-    gcc -o "$2" "$O"/*.o "$LP/lib/libplacebo.a" -L"$FF/lib" -lavutil -lm -lpthread -ldl || { echo "BUILD FAILED"; rg_rm "$O"; return 1; }
+    gcc -o "$2" "$O"/*.o "$LP/lib/libplacebo.a" -L"$FF/lib" -lavutil -lm -lpthread -ldl -lstdc++ || { echo "BUILD FAILED"; rg_rm "$O"; return 1; }
   rg_rm "$O"
 }
 ser_run() { bser "$1" "$2" && "$2"; }
@@ -250,6 +250,11 @@ stage_cover() {
     rg_item "cover-$mode-bytes" "$([ "$d" = 0 ] && [ -s "$O/$mode.hashes" ] && echo PASSED || echo FAILED)" \
       "$(wc -l < "$O/$mode.hashes") lines of bytes, $d lines differ from ref/meta/cover-$mode.hashes"
   done
+  # (1.3.1: subtitles over the bottom bar, end to end through the pack: the level 5 block of each frame, read back)
+  L=$RG_W/logs/cover-subs.log
+  rg_log "$L" cover_run "$K" "$O/cover" subs
+  v=$(rg_pass "$L" '^ALL PASSED')
+  rg_item cover-subs "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok:' "$L") checks ok"
   for m in $(mutants "$SPEC" cover); do
     L=$RG_W/logs/mut-$m.log
     rg_log "$L" cover_mut "$m" "$O" frames

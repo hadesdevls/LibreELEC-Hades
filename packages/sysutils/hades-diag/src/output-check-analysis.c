@@ -228,6 +228,39 @@ static uint32_t differing(const struct oc_crc *x, const struct oc_crc *y, unsign
 	return d;
 }
 
+enum oc_hold_step oc_hold(struct oc_measure *m, unsigned int showing, const struct oc_crc *first,
+			  const struct oc_crc *second, struct oc_crc *out)
+{
+	if (same(first, second, m->values)) {
+		*out = *first;
+		m->held++;
+		if (showing)
+			m->held_repeated++;
+		return OC_HOLD_TAKEN;
+	}
+	if (showing + 1 < OC_SHOWINGS) {
+		m->showings_changed++;
+		return OC_HOLD_AGAIN;
+	}
+	/* changed each time it was shown: a change in time of the output, which the verdict says (OC_R_UNSTABLE); the
+	 * second frame is kept, which a change that follows a flip touches least */
+	*out = *second;
+	m->held++;
+	m->held_changes++;
+	return OC_HOLD_NEVER;
+}
+
+bool oc_z_round(struct oc_measure *m, unsigned int round, unsigned int entries, unsigned int changes)
+{
+	m->z_rounds = round + 1;
+	m->z_entries = entries;
+	m->z_changes = changes;
+	if (!changes || round + 1 >= OC_SHOWINGS)
+		return false;
+	m->z_round_changes += changes;
+	return true;
+}
+
 void oc_analyse(const struct oc_measure *m, struct oc_result *r)
 {
 	const unsigned int n = m->values;

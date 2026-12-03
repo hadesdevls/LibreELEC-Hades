@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:10:50 +0000
+Subject: [PATCH] [Hades][audio] PassthroughPause: a clock moved back while it
+ ran is not read as one that stood
+
+NoteClock() keeps when the video clock last ran, so that a pause knows how long the picture has
+stood still (FrozenFor()). A reading that moved less than the time since the last one was taken
+as a clock that ran that much and then stopped, and the time since was measured from where the
+clock had been put at the last reading, not from that reading itself. A clock that the player
+moved back while it ran (CVideoPlayerAudio, SYNC_DISCON: it follows a start that was off, 50 ms
+on a loaded host) read as one that had stood still for that long, and so did every reading after
+it: the anchor stayed that much early until the next pause. That pause counted it as sound played
+with the picture stopped, and the sound came back that much late after the resume (PCM 44.1 kHz
+out at 48 kHz: 55.2 ms told against 5.2 ms played, the sound 50 ms behind the picture; the same
+holds for a pause of passthrough).
+
+The time since is now that of the last reading itself (readAt, where it is not where the clock
+was put): the next reading of a clock that runs puts it right.
+
+Fixes: a81ae7e ("ActiveAESink: a pause of passthrough gives back what it had not written")
+---
+ .../AudioEngine/Utils/PassthroughPause.h      | 20 +++++++++---
+ .../Utils/test/TestPassthroughPause.cpp       | 31 +++++++++++++++++++
+ 2 files changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+index 44537207d714522605f73e9c916fa8aec4e3f9e0..2b732a2ac240301179460dbe95ab604a53667b25 100644
+--- a/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
++++ b/xbmc/cores/AudioEngine/Utils/PassthroughPause.h
+@@ -60,6 +60,8 @@ struct ClockRead
+ {
+   Clock::time_point at;
+   double clockMs{0};
++  //! when it read clockMs, where that is not at (the clock had stood still: NoteClock())
++  std::optional<Clock::time_point> readAt{};
+ };
+ 
+ //! A reading older than this tells nothing of when the clock stopped
+@@ -70,20 +72,30 @@ constexpr double CLOCK_READ_MAX_AGE_MS = 1000.0;
+ //! changes nothing. One that moved less than the time since the last reading stopped in between,
+ //! after it ran that much: it reached its value then, not at this reading. Any other (a clock that
+ //! ran, jumped ahead or went back) is kept as it is.
++//! The time since is that of the last reading itself, not of where the clock was put at it: a clock
++//! that the player moved back while it ran (CVideoPlayerAudio, SYNC_DISCON) reads as one that stood
++//! still for that long, and measured from there, every reading after it read the same stand, until
++//! a pause took it for time with the picture stopped and brought the sound back that much late.
++//! Against the reading before it, the next reading of a clock that runs puts it right.
+ inline void NoteClock(std::optional<ClockRead>& last, Clock::time_point at, double clockMs)
+ {
+   if (last && clockMs == last->clockMs)
++  {
++    if (last->at != at)
++      last->readAt = at;
+     return;
++  }
+   if (last && clockMs > last->clockMs)
+   {
+-    const double since = std::chrono::duration<double, std::milli>(at - last->at).count();
++    const Clock::time_point from = last->readAt.value_or(last->at);
++    const double since = std::chrono::duration<double, std::milli>(at - from).count();
+     const double ran = clockMs - last->clockMs;
+     // (1 ms and 1 % of slack: the clock is adjusted a little to the display)
+     if (ran + 1.0 + since * 0.01 < since)
+     {
+-      last = ClockRead{last->at + std::chrono::duration_cast<Clock::duration>(
+-                                      std::chrono::duration<double, std::milli>(ran)),
+-                       clockMs};
++      last = ClockRead{from + std::chrono::duration_cast<Clock::duration>(
++                                  std::chrono::duration<double, std::milli>(ran)),
++                       clockMs, at};
+       return;
+     }
+   }
+diff --git a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+index 7e7a60a1866d6c63dd416e365855d2f1fe22733a..3de9690821a813ad45f44adb18444f679e751fee 100644
+--- a/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
++++ b/xbmc/cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
+@@ -136,6 +136,37 @@ TEST(TestPassthroughPause, TheClockStoppedBetweenTwoReadings)
+   EXPECT_DOUBLE_EQ(1900.0, last->clockMs);
+ }
+ 
++TEST(TestPassthroughPause, AClockMovedBackWhileItRanDoesNotStandStillAfter)
++{
++  // it runs, read every 20 ms; at 50 ms the player moves it back by 30 ms (it follows a start that
++  // was off) and it runs on; it stops at 170 ms
++  std::optional<ClockRead> last;
++  NoteClock(last, At(0), 1000.0);
++  NoteClock(last, At(40), 1040.0);
++  NoteClock(last, At(60), 1030.0); // went back: taken as it reads
++  EXPECT_EQ(At(60), last->at);
++  NoteClock(last, At(80), 1050.0);
++  NoteClock(last, At(100), 1070.0);
++  NoteClock(last, At(160), 1130.0);
++  EXPECT_EQ(At(160), last->at);
++  NoteClock(last, At(180), 1140.0);
++  NoteClock(last, At(200), 1140.0);
++  ASSERT_TRUE(FrozenFor(last, At(200), 1140.0));
++  EXPECT_NEAR(30.0, *FrozenFor(last, At(200), 1140.0), 1e-9);
++  // moved back by less than it ran between two readings: one reading reads a stand, the next
++  // one puts it right
++  last.reset();
++  NoteClock(last, At(0), 1000.0);
++  NoteClock(last, At(20), 1020.0);
++  NoteClock(last, At(70), 1040.0); // ran 50 ms, moved back by 30
++  EXPECT_EQ(At(40), last->at);
++  NoteClock(last, At(90), 1060.0);
++  EXPECT_EQ(At(90), last->at);
++  NoteClock(last, At(110), 1080.0);
++  NoteClock(last, At(130), 1080.0); // it stopped at 110 ms
++  EXPECT_NEAR(20.0, *FrozenFor(last, At(130), 1080.0), 1e-9);
++}
++
+ TEST(TestPassthroughPause, HowLongTheClockStood)
+ {
+   std::optional<ClockRead> last;

@@ -48,7 +48,7 @@ bool NoPicture(const Case& c)
 }
 bool HdrBase(const Case& c)
 {
-  return (c.profile == 7 && c.compatibility == 6) || (c.profile == 8 && c.compatibility == 1);
+  return (c.profile == 7 && c.compatibility == 6) || ((c.profile == 8 || c.profile == 10) && c.compatibility == 1);
 }
 
 // the rule, as the commit says it; before: the rule of the code before the fix
@@ -69,7 +69,7 @@ ConversionTarget Model(const Case& c, bool before)
     if (!c.convert)
       return ConversionTarget::NONE;
     if (c.mapped || (c.fel && c.profile == 7 && c.layer) ||
-        (c.plus && c.profile == 8 && HdrBase(c) && !c.layer))
+        (c.plus && (c.profile == 8 || c.profile == 10) && HdrBase(c) && !c.layer))
       return ConversionTarget::HDR10;
     return ConversionTarget::NONE;
   }

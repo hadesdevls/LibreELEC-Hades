@@ -426,12 +426,39 @@ static void TestPlanner()
     planner.AddMeasure(0.4, 0.0f, -0.01f, false);
     const float kept = planner.Gui(0.5, true, std::nullopt);
     check(kept == open, "the picture goes back: the open interface stays", kept, open);
-    const float front = planner.Gui(0.6, true, 0.018f);
-    check(front == 0.018f, "subtitles nearer than it: it comes in front of them", front, 0.018f);
-    const float stays = planner.Gui(0.7, true, std::nullopt);
-    check(stays == 0.018f, "... and stays there when they go", stays, 0.018f);
+    // (1.3.1: the interface keeps one depth while it is open; it came forward to each nearer subtitle, and a 3D
+    // tester saw the player's information "jump around in depth")
+    const float subtitled = planner.Gui(0.6, true, 0.018f);
+    check(subtitled == open, "subtitles nearer than it while it is open: it stays where it opened", subtitled, open);
+    float most = open;
+    float least = open;
+    for (int i = 0; i < 48; ++i)
+    {
+      // a disc's offsets, or measured subtitles, that change from frame to frame
+      const float g = planner.Gui(0.62 + i / 48.0, true, (i % 3 == 0) ? std::optional<float>(0.004f * (i % 6)) : std::nullopt);
+      most = std::max(most, g);
+      least = std::min(least, g);
+    }
+    check(most == open && least == open, "subtitles of every depth frame after frame: it never moves", most - least, 0.0);
+    planner.Reset();
+    const float afterSeek = planner.Gui(1.8, true, std::nullopt);
+    check(afterSeek == open, "a seek or a flush while it is open (Reset()): it stays where it opened", afterSeek, open);
     const float again = planner.Gui(5.0, false, std::nullopt);
     check(again == p.floor, "closed, and the picture behind the screen: at the screen next time", again, p.floor);
+    planner.Reset();
+    const float closedReset = planner.Gui(5.1, false, std::nullopt);
+    check(closedReset == p.floor, "a Reset() while it is closed: nothing kept", closedReset, p.floor);
+  }
+  {
+    // the interface that opens over a subtitle nearer than the picture's nearest: in front of the subtitle, kept
+    CPlanner planner;
+    planner.AddMeasure(0.0, 0.0f, 0.004f, false);
+    planner.AddMeasure(0.1, 0.0f, 0.004f, false);
+    const float closed = planner.Gui(0.15, false, 0.015f);
+    const float open = planner.Gui(0.2, true, 0.015f);
+    check(closed == 0.015f && open == 0.015f, "it opens in front of the subtitle shown then", open, 0.015f);
+    const float gone = planner.Gui(0.4, true, std::nullopt);
+    check(gone == 0.015f, "... and stays there when it goes", gone, 0.015f);
   }
 }
 

@@ -334,6 +334,7 @@ build() {
       policy) $CXX ${WERR:-} -I $K/$VP -I $X $S/policy/policy_test.cpp -o $D/t ;;
       # (Hades 1.2.3: "Play HDR10+ videos as Dolby Vision" in the source: the setting, its take-over and its readers)
       hdr10plus_src) cp $S/policy/hdr10plus_src.py $D/t ;;
+      gap_src) cp $S/policy/gap_src.py $D/t ;;
       videopasses_missed|videopasses) $CXX ${WERR:-} $SAN -I $X/application $S/policy/${t}_test.cpp -o $D/t ;;
       dvconvert|gap_policy|dualhdr) $CXX ${WERR:-} $SAN -I $K/$VP $S/policy/${t}_test.cpp -o $D/t ;;
       reachable) $CXX ${WERR:-} $SAN -I $K/$VP $S/policy/reachable_test.cpp -o $D/t ;;
@@ -509,7 +510,7 @@ build() {
       # (1.3, point 104: the 3D mode in use named as it goes out, stereolabel)
       stereoout|stereoout-old-rule|choice3d|choice3d-old-rule|hdr10refused|hdr10refused-old-rule|videohole|\
 videohole-old-rule|fpexit|fpexit-old-rule|queuelevel|queuelevel-old-rule|shiftkept|shiftkept-old-rule|stereolabel|\
-stereolabel-old-rule)
+stereolabel-old-rule|fpprobe|fpprobe-old-rule)
         $CXX $(case $t in *-old-rule) echo -DOLD_RULE ;; *) echo "${WERR:-}" ;; esac) $SAN -DKODI_TREE="\"$K\"" -I $X \
           $S/video/${t%-old-rule}_test.cpp -o $D/t ;;
       chapter|chapter-old-rule) $CXX $([ $t = chapter ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -pthread \
@@ -523,7 +524,9 @@ stereolabel-old-rule)
       # (1.3: a change of the 3D drawing that leaves the output as it is goes in place, STEREO::InPlace();
       # the average bitrate of the file, FileBitRate(); the log of the decoder of both views, SayWork(). -DOLD_RULE, the
       # rules before, must fail)
-      stereoinplace|stereoinplace-old-rule|filebitrate|filebitrate-old-rule|mvwork|mvwork-old-rule)
+      # (1.3.1: AR glasses in 3D, a display that shows two pictures; interlaced and the Dolby Vision bridge into
+      # Kodi's own buffers, twopictures)
+      stereoinplace|stereoinplace-old-rule|filebitrate|filebitrate-old-rule|mvwork|mvwork-old-rule|twopictures|twopictures-old-rule)
         $CXX $(case $t in *-old-rule) echo -DOLD_RULE ;; *) echo "${WERR:-}" ;; esac) $SAN -DKODI_TREE="\"$K\"" -I $X \
           $S/video/${t%-old-rule}_test.cpp -o $D/t ;;
       # (... interlaced: the lines interleaved by CStereoRowInterleave on Mesa, byte for byte; -DOLD_RULE, the frame
@@ -670,10 +673,14 @@ stereolabel-old-rule)
       audio-sinkae-asan|audio-sinkae-tsan) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" ${t#audio-sinkae-} \
                     "$(ff_audio ${t#audio-sinkae-})" "$GT" -DHADES_ABORT_FOR_CLOSE engine_sinkae.cpp \
                     cores/VideoPlayer/AudioSinkAE.cpp cores/VideoPlayer/DVDClock.cpp ;;
-      audio-sync|audio-remap|audio-sink|audio-seek_raw|audio-pause_pcm) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
+      audio-sync|audio-remap|audio-sink|audio-seek_raw|audio-pause_pcm|audio-sync_raw) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan \
                     "$(ff_audio asan)" "$GT" $([ $t = audio-sync ] && echo engine_rate_sync.cpp || echo engine_${t#audio-}.cpp) ;;
       audio-races) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" tsan "$(ff_audio tsan)" "$GT" \
                     engine_races.cpp ;;
+      # (1.3.1: Kodi unit tests that a mutant needs alone: the time of the buffers through atempo, and the packer)
+      audio-units) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
+                    cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp \
+                    cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp ;;
       edidpath) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/setup/edidpath_test.cpp -o $D/t ;;
       cachedefaults|cachedefaults-old-rule)
         $CXX $([ $t = cachedefaults ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN -I $X \
@@ -764,7 +771,7 @@ run() {
     settle_src) $RG_PY $D/t $K ;;
     projector_link) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K ;;
-    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src) $RG_PY $D/t $K ;;
+    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
@@ -778,6 +785,7 @@ pass_re() {
     p5always) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     policy) echo '^policy: [0-9]+ checks, 0 failed' ;;
     hdr10plus_src) echo '^HDR10PLUS-SRC PASSED$' ;;
+    gap_src) echo '^GAP-SRC PASSED$' ;;
     reachable) echo '^REACHABLE-TEST: [0-9]+ cases .*, 0 wrong' ;;
     anyhz) echo '^ANYHZ-TEST PASSED' ;;
     strings) echo '^PROJECTOR-STRINGS PASSED' ;;
@@ -820,6 +828,7 @@ pass_re() {
     bdpalette*) echo '^BD-PALETTE PASSED' ;;
     stereoout*) echo '^STEREO-OUT PASSED' ;;
     stereolabel*) echo '^STEREO-LABEL PASSED' ;;
+    fpprobe*) echo '^FP-PROBE PASSED' ;;
     choice3d*) echo '^CHOICE-3D PASSED' ;;
     hdr10refused*) echo '^HDR10-REFUSED PASSED' ;;
     videohole*) echo '^VIDEO-HOLE PASSED' ;;
@@ -829,6 +838,7 @@ pass_re() {
     fpdeep_gl*) echo '^0 failed$' ;;
     stereo64*) echo '^STEREO-64 PASSED' ;;
     stereoinplace*) echo '^STEREO-IN-PLACE PASSED' ;;
+    twopictures*) echo '^TWO-PICTURES PASSED' ;;
     filebitrate*) echo '^FILE-BITRATE PASSED' ;;
     mvwork*) echo '^MV-WORK PASSED' ;;
     ptsoffset*) echo '^PTS-OFFSET PASSED' ;;
@@ -982,10 +992,11 @@ stage_existing() {
 }
 stage_policy() {
   # (widths: those strings where Estuary shows them, measured with its fonts by Pillow)
-  check p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy dualhdr anyhz strings widths
-  must_fail reachable-old-rule 6
-  mutants p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy dualhdr anyhz strings \
+  check p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy gap_src dualhdr anyhz strings \
     widths
+  must_fail reachable-old-rule 6
+  mutants p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy gap_src dualhdr anyhz \
+    strings widths
   mutants_clean
 }
 stage_window() {
@@ -1019,14 +1030,14 @@ for line in open(sys.argv[1], encoding="utf-8"):
   done
   check dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
-    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test \
+    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test \
     linkbad_test linkbad_src \
     sdrcontainer_gl convstep_test
   must_fail dvframetest-old-rule 4
   must_fail presentlag-old-rule 5
   mutants dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
-    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test \
+    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test \
     linkbad_test linkbad_src \
     sdrcontainer_gl convstep_test
   mutants_clean
@@ -1300,16 +1311,19 @@ stage_stereo() {
 # subtitles across a clip change, the interface over a 3D video by its strength; a change of the 3D
 # drawing that leaves the output as it is goes in place, the average bitrate of the file, the log of the decoder of
 # both views; the 3D mode in use named as it goes out (frame packing) by the list of 3D modes, the
-# setting and JSON-RPC. Each rule before must fail ("exit":
-# its test exits with an error)
+# setting and JSON-RPC; (1.3.1, issue #33) a second frame packing: its test commit carries what its commit
+# carries, the change of mode of the next video held after a frame packing, and the list of 3D modes after a
+# refusal (fpprobe); (1.3.1) AR glasses in 3D: both views read, side by side by itself and back, full width in the
+# list of the mode in use, interlaced and the Dolby Vision bridge into Kodi's own buffers (twopictures). Each rule
+# before must fail ("exit": its test exits with an error)
 stage_video() {
   check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
     fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress timeline stereo64 interleave_gl \
-    ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel
+    ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel fpprobe twopictures
   local t
   for t in bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter queuelevel fpdeep fpdeep_gl \
     shiftkept bdjstill drainprogress stereo64 interleave_gl ptsoffset guidepth stereoinplace filebitrate mvwork \
-    stereolabel; do
+    stereolabel fpprobe twopictures; do
     must_fail $t-old-rule exit
   done
   must_fail bdjstill-no-rule2 exit
@@ -1460,7 +1474,7 @@ stage_permemory() {
 # engine replaced, each one caught by the file of tests named there
 AUDIO_TESTS="engine_start.cpp engine_orders.cpp engine_more.cpp engine_sink.cpp engine_sounds.cpp engine_close.cpp
   engine_after_raw.cpp engine_rates.cpp engine_beyond.cpp engine_follow.cpp engine_races.cpp engine_remap.cpp
-  engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp"
+  engine_rate_sync.cpp engine_seek_raw.cpp engine_pause_pcm.cpp engine_sync_raw.cpp"
 AUDIO_KODI="cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEEngineStats.cpp
   cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEFlushRequest.cpp
   cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEResampleFFMPEG.cpp cores/AudioEngine/Utils/test/TestPassthroughPause.cpp
@@ -1498,7 +1512,8 @@ stage_audio() {
   export FMT
   ff_audio asan > /dev/null && ff_audio tsan > /dev/null || rg_fail "the FFmpeg of the audio tests"
   check audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan vpaudio-src
-  mutants audio-sync audio-races audio-remap audio-sink audio-seek_raw audio-pause_pcm audio-tsan vpaudio-src
+  mutants audio-sync audio-races audio-remap audio-sink audio-seek_raw audio-pause_pcm audio-sync_raw audio-units \
+    audio-tsan vpaudio-src
   mutants_clean
 }
 

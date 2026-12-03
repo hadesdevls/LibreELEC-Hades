@@ -1,0 +1,544 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 06:41:32 +0000
+Subject: [PATCH] [Hades][DVBridge] Say why a video whose base layer is no
+ picture is stopped, and stop it at once where the driver cannot run the
+ bridge
+
+Since a42e6be a Dolby Vision video whose base layer is no picture by
+itself (profile 5, 10 and 20 with compatibility 0) stops where its
+reconstruction is given up. Its notification said the same for every
+cause ("its picture could not be rebuilt on this output"), and its
+ERROR line said "its pictures could not be reconstructed" for every
+picture that was not drawn rebuilt, whatever it ran into. Where the
+bridge cannot be set up at all (CDVBridgeGLES::InitializeConversion():
+no OpenGL ES context, libplacebo cannot use the driver's OpenGL ES, its
+renderer or copier cannot be made), every frame returned -1 and the
+video stopped after two seconds of film of nothing on the screen.
+
+DVBRIDGE::ConversionFailed() and
+CWinSystemGbmGLESContext::DisableDVConversion() now take the cause
+(DVBRIDGE::ConversionGiveUpCause), and each caller gives its own:
+- PICTURES: the renderer's count (ConversionGiveUpCount); the reason
+  names what the last picture ran into: the renderer's own refusal (its
+  decoded picture or VAAPI surface could not be given to the bridge),
+  else the window's (DVConversionWhy(): the bridge's stage,
+  CDVBridgeGLES::LastFailure(), the copy into the window, a view of a
+  3D picture that could not be copied);
+- OUTPUT: the output did not take the signalling of the picture rebuilt
+  for it (Configure(), RefuseDVConversionHdr10() without OpenGL ES 3,
+  the decoder where its stream is not rebuilt for SDR);
+- GPU: the bridge cannot be set up on this graphics driver. For such a
+  stream RenderDVConversion() gives the video up at once, with the
+  stage that failed, instead of two seconds of nothing; a stream whose
+  base layer is a picture keeps the way it had (its base layer shown,
+  given up after two seconds of film).
+The ERROR line names the cause and the reason, and the notification is
+the one of its cause (DVBRIDGE::ConversionStoppedTextOf()). Streams
+whose base layer is a picture by itself play as Kodi plays it, as
+before.
+
+New strings 63842 and 63843 (Estuary 55842 and 55843), English first,
+then es_es, es_ar, es_mx.
+
+Fixes: a42e6be ([Hades][DVBridge] Stop a video whose base layer is no picture when its reconstruction is given up)
+---
+ .../resources/strings.po                      | 15 +++++
+ .../resource.language.en_gb/strings.po        | 10 ++++
+ .../resource.language.es_ar/strings.po        | 10 ++++
+ .../resource.language.es_es/strings.po        | 10 ++++
+ .../resource.language.es_mx/strings.po        | 10 ++++
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  3 +-
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        | 55 ++++++++++++++++++-
+ .../VideoRenderers/DVBridgeGLES.cpp           |  1 +
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  4 ++
+ .../HwDecRender/RendererVAAPIGLES.cpp         |  4 ++
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 26 ++++++++-
+ .../VideoRenderers/LinuxRendererGLES.h        |  5 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 46 ++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 10 +++-
+ xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp |  3 +
+ 15 files changed, 194 insertions(+), 18 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 40cb0785b878d387cba0834c1d1c71f218d3a0db..613a07b60b9198af92e1b15ca7f26df10b2cff75 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29396,3 +29396,18 @@ msgstr ""
+ msgctxt "#63841"
+ msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
+ msgstr ""
++
++#. Hades: notification when the reconstruction of a Dolby Vision video whose base layer is no picture by itself
++#. is given up because the output did not take the signal of the picture rebuilt for it, and it cannot be rebuilt
++#. for what the output takes: the video stops (the details are in the log); translated in Estuary (#55842)
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#63842"
++msgid "This Dolby Vision video was stopped: this output did not take the signal its rebuilt picture needs, and without that its colours would be wrong. The details are in the log."
++msgstr ""
++
++#. Hades: ... because the bridge that rebuilds it cannot be set up on this graphics driver; translated in
++#. Estuary (#55843)
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#63843"
++msgid "This Dolby Vision video was stopped: this graphics driver cannot run what rebuilds its picture, and without that its colours would be wrong. The details are in the log."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 5f68f1cff8a16e3f7bfbc9edd86c37d914b829b4..f0a88692d2ee6fd6e55a788f7060382ccfc5722a 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7273,3 +7273,13 @@ msgstr ""
+ msgctxt "#55841"
+ msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
+ msgstr ""
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55842"
++msgid "This Dolby Vision video was stopped: this output did not take the signal its rebuilt picture needs, and without that its colours would be wrong. The details are in the log."
++msgstr ""
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55843"
++msgid "This Dolby Vision video was stopped: this graphics driver cannot run what rebuilds its picture, and without that its colours would be wrong. The details are in the log."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index d648f2d081c1f4f51abca9a158866e9a4330f2b0..4b61a9f8a23bdf6f34975e1c8215d20855104e16 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -7077,3 +7077,13 @@ msgstr "Dolby Vision se reproduce aquí como HDR10: la última comprobación de
+ msgctxt "#55841"
+ msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
+ msgstr "Este video Dolby Vision se detuvo: su imagen no se pudo reconstruir en esta salida y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55842"
++msgid "This Dolby Vision video was stopped: this output did not take the signal its rebuilt picture needs, and without that its colours would be wrong. The details are in the log."
++msgstr "Este video Dolby Vision se detuvo: esta salida no aceptó la señal que necesita su imagen reconstruida y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55843"
++msgid "This Dolby Vision video was stopped: this graphics driver cannot run what rebuilds its picture, and without that its colours would be wrong. The details are in the log."
++msgstr "Este video Dolby Vision se detuvo: este controlador gráfico no puede ejecutar lo que reconstruye su imagen y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index db688a7a46b71ebe1de8cdb0f19fb304c1626d3a..3f2abf601fec8888f7753c3fc99087369c194c50 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -7085,3 +7085,13 @@ msgstr "Dolby Vision se reproduce aquí como HDR10: la última comprobación de
+ msgctxt "#55841"
+ msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
+ msgstr "Este vídeo Dolby Vision se ha detenido: su imagen no se pudo reconstruir en esta salida y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55842"
++msgid "This Dolby Vision video was stopped: this output did not take the signal its rebuilt picture needs, and without that its colours would be wrong. The details are in the log."
++msgstr "Este vídeo Dolby Vision se ha detenido: esta salida no aceptó la señal que necesita su imagen reconstruida y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55843"
++msgid "This Dolby Vision video was stopped: this graphics driver cannot run what rebuilds its picture, and without that its colours would be wrong. The details are in the log."
++msgstr "Este vídeo Dolby Vision se ha detenido: este controlador gráfico no puede ejecutar lo que reconstruye su imagen y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 95a498ff3af739c087f66a7b29e2df044cecf1c8..32aac3713b1047a9fe31cd1287ed8ff2b1ac4364 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -7085,3 +7085,13 @@ msgstr "Dolby Vision se reproduce aquí como HDR10: la última comprobación de
+ msgctxt "#55841"
+ msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
+ msgstr "Este video Dolby Vision se detuvo: su imagen no se pudo reconstruir en esta salida y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55842"
++msgid "This Dolby Vision video was stopped: this output did not take the signal its rebuilt picture needs, and without that its colours would be wrong. The details are in the log."
++msgstr "Este video Dolby Vision se detuvo: esta salida no aceptó la señal que necesita su imagen reconstruida y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55843"
++msgid "This Dolby Vision video was stopped: this graphics driver cannot run what rebuilds its picture, and without that its colours would be wrong. The details are in the log."
++msgstr "Este video Dolby Vision se detuvo: este controlador gráfico no puede ejecutar lo que reconstruye su imagen y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index d9e66222e37b6ff521556bb9df1c3b9a7d8ee4a4..5ed91897ad6546be7016bc405a8d13a4f6e2c51e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -3154,7 +3154,8 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+     }
+     else
+       DVBRIDGE::ConversionFailed("the output did not take HDR10, and this stream is not rebuilt "
+-                                 "for SDR");
++                                 "for SDR",
++                                 DVBRIDGE::ConversionGiveUpCause::OUTPUT);
+   }
+   pVideoPicture->doviConvertSdr = m_dvConvertSdr;
+   pVideoPicture->doviNoNative = m_dvNoNative;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 792054f7131c58bf4ba46ca734844d2b4803aba0..ebc3072d4e391270585277a3c44d60fcefdb6e47 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -1487,6 +1487,56 @@ constexpr bool ConversionDrawsWhole(bool field, bool baseIsPicture)
+   return !field || !baseIsPicture;
+ }
+ 
++//! Hades: why the reconstruction of a Dolby Vision stream is given up in a video (ConversionFailed())
++enum class ConversionGiveUpCause
++{
++  //! two seconds of film of pictures that the bridge did not rebuild (CLinuxRendererGLES::Render(),
++  //! ConversionGiveUpCount); the line names what the last one ran into
++  PICTURES,
++  //! the output did not take the signalling of the picture rebuilt for it, and it cannot be rebuilt
++  //! for what the output takes (Configure(), the decoder after ConversionHdr10Refused())
++  OUTPUT,
++  //! the bridge cannot be set up on this graphics driver (CDVBridgeGLES::InitializeConversion()):
++  //! no picture of the video can be rebuilt
++  GPU,
++};
++
++//! Hades: ... said in the line of kodi.log
++constexpr const char* ConversionGiveUpCauseText(ConversionGiveUpCause cause)
++{
++  switch (cause)
++  {
++    case ConversionGiveUpCause::OUTPUT:
++      return "the output did not take the signalling of the picture rebuilt for it";
++    case ConversionGiveUpCause::GPU:
++      return "the bridge cannot be set up on this graphics driver";
++    case ConversionGiveUpCause::PICTURES:
++      break;
++  }
++  return "its pictures could not be rebuilt for two seconds of film";
++}
++
++//! Hades: the notification of a video stopped for that cause (ConversionGivenUpOf()): Kodi's string
++//! and Estuary's, each saying the cause
++struct ConversionStoppedText
++{
++  int kodi;
++  int estuary;
++};
++constexpr ConversionStoppedText ConversionStoppedTextOf(ConversionGiveUpCause cause)
++{
++  switch (cause)
++  {
++    case ConversionGiveUpCause::OUTPUT:
++      return {63842, 55842};
++    case ConversionGiveUpCause::GPU:
++      return {63843, 55843};
++    case ConversionGiveUpCause::PICTURES:
++      break;
++  }
++  return {63841, 55841};
++}
++
+ //! Hades: what the picture of a Dolby Vision stream that is not sent natively is reconstructed for
+ enum class ConversionTarget
+ {
+@@ -1791,8 +1841,9 @@ bool Stereo3DAsSdrOf(const CDVDStreamInfo& stream);
+ //! tone mapping method of its video now: SdrConversionHolds()).
+ bool WantsConversion(const VideoPicture* picture, int toneMapMethod);
+ //! Such pictures could not be shown (the renderer says so): not tried again in this video. Hades:
+-//! where the base layer is no picture by itself, the video stops instead (ConversionGivenUpOf()).
+-void ConversionFailed(const char* reason);
++//! where the base layer is no picture by itself, the video stops instead (ConversionGivenUpOf()),
++//! saying why (cause).
++void ConversionFailed(const char* reason, ConversionGiveUpCause cause);
+ //! Hades: ... it was given up in this video where its base layer is no picture by itself: the video
+ //! is stopping, and no renderer draws that base layer meanwhile (CLinuxRendererGLES::Render())
+ bool ConversionWithheld();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 9a31a9043ad0d9fa68817daff04ba3f445f7f91a..14223ef4029a2f7da184455b02da3ea8e5c5be43 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -536,6 +536,7 @@ constexpr const char* NOT_MAPPED = "an HDR10 or HLG picture could not be mapped
+ 
+ bool CDVBridgeGLES::Fail(const char* stage)
+ {
++  m_lastFailure = stage ? stage : "";
+   const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+       std::chrono::steady_clock::now().time_since_epoch()).count();
+   if (m_failures.Record(now))
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index af717b29383630ef5366450998d9bc83a5b7fea7..b5c4564e24136e9003d11bef2bddfa92399ac7c5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -592,6 +592,9 @@ public:
+   //!        its own place is within them, and the rest of them is made black. They differ only for
+   //!        a picture kept from another place (shown again for one that could not be
+   //!        reconstructed). nullptr: the place of the picture.
++  //! Hades: the stage of the last thing it could not do (Fail()), for the line of kodi.log where
++  //! the reconstruction of a video is given up (CWinSystemGbmGLESContext::DVConversionWhy())
++  const std::string& LastFailure() const { return m_lastFailure; }
+   bool CopyConversion(unsigned int framebuffer,
+                       int width,
+                       int height,
+@@ -660,6 +663,7 @@ public:
+ 
+ private:
+   bool Fail(const char* stage);
++  std::string m_lastFailure; //!< see LastFailure()
+   void LogEarlyMask(bool packed);
+   //! Hades: what the renderer noticed of the stream (its level 5 offsets read as those of a
+   //! master, reserved levels left out, layers of another bit depth than their RPU), once each
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+index 55b9f8c771e533a4d10829a5f26b6a05d4bcdab5..8a75206d88819fd160d569cbcc4a14cf22f3981a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVAAPIGLES.cpp
+@@ -413,6 +413,9 @@ int CRendererVAAPIGLES::RenderHdr10Tunnel(int idx)
+ 
+ int CRendererVAAPIGLES::RenderDVConversion(int idx)
+ {
++  // (Hades: what the line says where the reconstruction is given up, until the window has the
++  // picture: CLinuxRendererGLES::DVConversionFailure())
++  m_dvConvertWhy = "its VAAPI surface could not be given to the bridge";
+   if (!m_isVAAPIBuffer || m_textureTarget != GL_TEXTURE_2D || m_renderOrientation != 0)
+     return -1;
+   auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
+@@ -434,6 +437,7 @@ int CRendererVAAPIGLES::RenderDVConversion(int idx)
+   // A picture without a time has no enhancement picture either (they are paired by it)
+   const bool timed = buffer.doviPts != DVD_NOPTS_VALUE;
+   layer.pts = timed ? buffer.doviPts : 0.0;
++  m_dvConvertWhy = nullptr;
+   return window->RenderDVConversion(layer, timed ? buffer.doviEnhancement.get() : nullptr,
+                                     buffer.doviMetadata, m_sourceRect, m_destRect,
+                                     buffer.doviSerial, timed && buffer.doviLayerNotDecoded,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index bba872de7931ca0ea24e83d4b6c4d5ffa5d146fb..3970d86cef2a06d5c3816440aed46a622707052f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -552,7 +552,8 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+     // next pictures on, where that can be: a base layer that is no picture by itself would else be
+     // drawn by Kodi's shaders in false colours for the rest of the video)
+     if (sdr)
+-      DVBRIDGE::ConversionFailed("the output took HDR signalling for a picture mapped to SDR");
++      DVBRIDGE::ConversionFailed("the output took HDR signalling for a picture mapped to SDR",
++                                 DVBRIDGE::ConversionGiveUpCause::OUTPUT);
+     else
+       DVBRIDGE::ConversionHdr10Refused("the output did not take HDR10");
+     convert = false;
+@@ -1017,6 +1018,21 @@ bool CLinuxRendererGLES::DVConversionShowsBase(int idx) const
+                                        buf.m_srcPrimaries == AVCOL_PRI_BT2020, m_dvConvertMapped,
+                                        m_dvConvertBaseMapped);
+ }
++
++std::string CLinuxRendererGLES::DVConversionFailure(bool field) const
++{
++  if (field)
++    return DVBRIDGE::RendererFailureReason(true, "");
++  std::string why = "its pictures could not be reconstructed";
++  std::string last = m_dvConvertWhy ? m_dvConvertWhy : "";
++  if (last.empty())
++    if (const auto* window = dynamic_cast<const KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
++            CServiceBroker::GetWinSystem()))
++      last = window->DVConversionWhy();
++  if (!last.empty())
++    why += " (" + last + ")";
++  return why;
++}
+ #endif
+ 
+ #ifdef HAVE_DVBRIDGE
+@@ -1215,7 +1231,10 @@ int CLinuxRendererGLES::RenderDVConversion(int idx)
+       dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
+   CDVBridgeGLES::Layer layer{};
+   if (!window || !DVCpuPlanes(idx, layer.planes))
++  {
++    m_dvConvertWhy = "its decoded picture could not be given to the bridge";
+     return -1;
++  }
+   auto& buffer = m_buffers[idx];
+   layer.layout = DVBRIDGE_YUV420P10;
+   layer.width = m_sourceWidth;
+@@ -3018,6 +3037,7 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     // DVBRIDGE::ConversionDrawsWhole())
+     const bool whole = DVBRIDGE::ConversionDrawsWhole(m_currentField != FIELD_FULL,
+                                                       m_buffers[index].doviBaseIsPicture);
++    m_dvConvertWhy = nullptr;
+     const int drawn = whole ? RenderDVConversion(index) : -1;
+     // Hades: a frame of the window that shows no picture rebuilt for it goes out without the HDR10+
+     // metadata decided for that picture (RenderUpdate()); not for a capture, drawn elsewhere
+@@ -3032,8 +3052,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+       }
+     }
+     if (m_dvConvertGiveUp.Drawn(drawn, m_buffers[index].doviSerial))
+-      DVBRIDGE::ConversionFailed(
+-          DVBRIDGE::RendererFailureReason(!whole, "its pictures could not be reconstructed"));
++      DVBRIDGE::ConversionFailed(DVConversionFailure(!whole).c_str(),
++                                 DVBRIDGE::ConversionGiveUpCause::PICTURES);
+     if (drawn >= 0 || !DVConversionShowsBase(index))
+     {
+       AfterRenderHook(index);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 327494463cc118e20e25503af34ecd1a9acde21d..3e3af84a5754df7b67faa215cbc954c9198a81e9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -263,6 +263,11 @@ protected:
+   //! again, as while paused, counts once; Hades: a frame with nothing to draw into the window does
+   //! not count, DVBRIDGE::ConversionGiveUpCount)
+   DVBRIDGE::ConversionGiveUpCount m_dvConvertGiveUp;
++  //! Hades: why the renderer itself gave the bridge nothing for the last picture, or none; and what
++  //! the line of kodi.log says where the reconstruction is given up (that, else the window's:
++  //! CWinSystemGbmGLESContext::DVConversionWhy())
++  const char* m_dvConvertWhy = nullptr;
++  std::string DVConversionFailure(bool field) const;
+   //! The window system's count of late output restorations when this renderer was configured.
+   unsigned int m_dvOutputRestores = 0;
+   /*!
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index de9755c1e0d01621fa7284a35d6f1543567bc185..6b77d290fc7edd5c2544e380d27243c83a398a37 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4562,10 +4562,10 @@ bool DVBRIDGE::WantsConversion(const VideoPicture* picture, int toneMapMethod)
+                                   : window->SupportsDVConversion());
+ }
+ 
+-void DVBRIDGE::ConversionFailed(const char* reason)
++void DVBRIDGE::ConversionFailed(const char* reason, ConversionGiveUpCause cause)
+ {
+   if (auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
+-    window->DisableDVConversion(reason);
++    window->DisableDVConversion(reason, cause);
+ }
+ 
+ bool DVBRIDGE::ConversionWithheld()
+@@ -5411,11 +5411,13 @@ void CWinSystemGbmGLESContext::ProbeOutputDepth()
+   PublishDVInfo(true);
+ }
+ 
+-void CWinSystemGbmGLESContext::DisableDVConversion(const char* reason)
++void CWinSystemGbmGLESContext::DisableDVConversion(const char* reason,
++                                                   DVBRIDGE::ConversionGiveUpCause cause)
+ {
+   // Hades: a base layer that is no picture by itself (profile 5, 10 and 20 with compatibility 0) or
+   // whose kind is not known is never played as Kodi plays it, in false colours: the bridge stays,
+-  // the renderer draws nothing of the base layer, and the video stops, once (ConversionGivenUpOf())
++  // the renderer draws nothing of the base layer, and the video stops, once (ConversionGivenUpOf()),
++  // saying why in the line and in the notification (DVBRIDGE::ConversionGiveUpCause)
+   const int profile = g_dvStreamProfile;
+   const int compatibility = g_dvStreamCompatibility;
+   if (DVBRIDGE::ConversionGivenUpOf(profile, compatibility) == DVBRIDGE::ConversionGivenUp::STOPPED)
+@@ -5423,12 +5425,15 @@ void CWinSystemGbmGLESContext::DisableDVConversion(const char* reason)
+     if (!m_dvConvertWithheld.exchange(true))
+     {
+       CLog::Log(LOGERROR,
+-                "DVBridge: Dolby Vision is not reconstructed in this video ({}), and its base layer "
+-                "is no picture by itself (profile {}, base layer compatibility {}): it is not "
+-                "played as Kodi plays it, in the wrong colours; the video stops, its place kept",
+-                reason, profile, compatibility);
++                "DVBridge: Dolby Vision is not reconstructed in this video: {} ({}); its base "
++                "layer is no picture by itself (profile {}, base layer compatibility {}): it is "
++                "not played as Kodi plays it, in the wrong colours; the video stops, its place "
++                "kept",
++                DVBRIDGE::ConversionGiveUpCauseText(cause), reason, profile, compatibility);
++      const DVBRIDGE::ConversionStoppedText text = DVBRIDGE::ConversionStoppedTextOf(cause);
+       CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Error, "Dolby Vision",
+-                                            CGUIUtils::GetHadesString(63841, 55841), 15000);
++                                            CGUIUtils::GetHadesString(text.kodi, text.estuary),
++                                            15000);
+       CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_STOP);
+     }
+     return;
+@@ -5445,7 +5450,7 @@ void CWinSystemGbmGLESContext::RefuseDVConversionHdr10(const char* reason)
+   // (rebuilt for SDR only where the bridge can map to SDR: OpenGL ES 3, as DVConversionToSdrChosen())
+   if (m_renderableType != EGL_OPENGL_ES3_BIT || m_dvConvertDisabled)
+   {
+-    DisableDVConversion(reason);
++    DisableDVConversion(reason, DVBRIDGE::ConversionGiveUpCause::OUTPUT);
+     return;
+   }
+   if (!m_dvConvertHdr10Refused.exchange(true))
+@@ -6065,6 +6070,8 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+                                                  uintptr_t epoch,
+                                                  bool showsBase)
+ {
++  // (Hades: what this picture ran into, where it is not drawn rebuilt: DVConversionWhy())
++  m_dvConvertWhy.clear();
+   // Hades: a picture of a 3D video, a view at a time (RenderStereoParts()): each view is a picture of its own
+   // there, without an enhancement layer (a 3D one has none); the textures of the views are let go with the
+   // first picture of another video
+@@ -6104,7 +6111,19 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+     return DVBRIDGE::CONVERSION_NOT_ASKED;
+   if (!ConversionBridge(true))
++  {
++    // Hades: the bridge cannot be set up on this graphics driver (InitializeConversion(): its
++    // OpenGL ES, libplacebo, its renderer or its copier): no picture of this video can be rebuilt.
++    // Where its base layer is no picture by itself, the video stops now, saying so
++    // (DisableDVConversion()), not after two seconds of film of nothing; where it is a picture, the
++    // renderer shows it meanwhile and gives the bridge up as before
++    m_dvConvertWhy = "the bridge could not be set up: " +
++                     (m_dvConvertBridge ? m_dvConvertBridge->LastFailure() : std::string());
++    if (DVBRIDGE::ConversionGivenUpOf(g_dvStreamProfile, g_dvStreamCompatibility) ==
++        DVBRIDGE::ConversionGivenUp::STOPPED)
++      DisableDVConversion(m_dvConvertWhy.c_str(), DVBRIDGE::ConversionGiveUpCause::GPU);
+     return -1;
++  }
+   // Hades: the GPU time of its passes (ConversionPassTimes()), and the state that says whether the
+   // times of the GPU are to be trusted, which no other timer reads in this way of drawing
+   ConversionPassTimes(false);
+@@ -6155,6 +6174,10 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+       ConvTimerMark(false);
+     // (Hades: nothing reconstructed in this frame, for the player information)
+     m_dvConvertBridge->ConversionNotShown();
++    if (reconstructed)
++      m_dvConvertWhy = "its copy into the window failed";
++    else
++      m_dvConvertWhy = "the bridge did not rebuild it: " + m_dvConvertBridge->LastFailure();
+     return -1;
+   }
+   // Hades: a new picture, as it turned out to be drawn (with the residual of its layer or not), timed and committed
+@@ -6197,6 +6220,9 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+       m_dvConvertMapping.target != DVBRIDGE_HDR10_TARGET_SDR &&
+       m_outDepth.compare_exchange_strong(expected, DVDepth::PENDING))
+     m_outDepthWaits = 0;
++  if (!reconstructed)
++    m_dvConvertWhy = "the bridge did not rebuild it, the last picture rebuilt shown instead: " +
++                     m_dvConvertBridge->LastFailure();
+   return reconstructed ? 1 : 0;
+ }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 5cc3b0665e87ac07a33cc8ae7fb08af943ab93bc..2b8612c8f8ab9e9a2f2aca4d9a943e22f35a77ac 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -60,6 +60,7 @@
+ #include "PresentLag.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
+ #include "drm/DVBridgeLink.h"
+ #include "drm/OutputHandover.h"
+@@ -467,8 +468,12 @@ public:
+   //! No renderer draws that way any more: what it took is given back (render thread)
+   void EndDVConversion();
+   //! It failed: not used again in this video (any thread). Hades: where the base layer of the stream
+-  //! is no picture by itself, it is kept and the video stops (DVBRIDGE::ConversionGivenUpOf())
+-  void DisableDVConversion(const char* reason);
++  //! is no picture by itself, it is kept and the video stops (DVBRIDGE::ConversionGivenUpOf()),
++  //! saying why (cause)
++  void DisableDVConversion(const char* reason, DVBRIDGE::ConversionGiveUpCause cause);
++  //! Hades: what the last picture that RenderDVConversion() did not draw rebuilt ran into, for the
++  //! line of kodi.log where it is given up (render thread)
++  std::string DVConversionWhy() const { return m_dvConvertWhy; }
+   //! Hades: ... that happened in this video (DVBRIDGE::ConversionWithheld())
+   bool DVConversionWithheld() const { return m_dvConvertWithheld; }
+   //! Hades: the output did not take HDR10 for a picture rebuilt for it: the pictures that follow are
+@@ -982,6 +987,7 @@ private:
+   CDVBridgeGLES* ConversionBridge(bool dolbyVision);
+   std::atomic<bool> m_dvConvertDisabled{false};
+   std::atomic<bool> m_dvConvertWithheld{false}; //!< see DisableDVConversion()
++  std::string m_dvConvertWhy; //!< see DVConversionWhy()
+   std::atomic<bool> m_dvConvertHdr10Refused{false}; //!< see RefuseDVConversionHdr10()
+   std::atomic<bool> m_dvConvertDisplay{false}; //!< see SupportsDVConversion()
+   std::atomic<bool> m_dvConvertSdr{false}; //!< see SupportsDVConversionToSdr()
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+index def5a77319b6c78d684855fd6abfd34042a1eaf8..fa659e8ced1cd18e2574a5346fb39f585fab86e2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+@@ -273,6 +273,9 @@ int CWinSystemGbmGLESContext::RenderStereoParts(
+             "3D video: a view of a {}x{} picture could not be copied for the bridge ({}x{} at "
+             "{},{}; glCopyImageSubData): this picture is not drawn by it",
+             layer.width, layer.height, part.width, part.height, parts[i].x, parts[i].y);
++      // (Hades: for the line where the reconstruction of the video is given up: DVConversionWhy())
++      m_dvConvertWhy = "a view of its 3D picture could not be copied for the bridge "
++                       "(glCopyImageSubData)";
+       result = -1;
+       break;
+     }

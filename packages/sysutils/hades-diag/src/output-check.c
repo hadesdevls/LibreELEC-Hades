@@ -870,9 +870,9 @@ struct run {
 	char fail[256];
 };
 
-/* The CRC of a picture just flipped at sequence s: the first entry from frame s + offset on, and the next one,
- * which must be equal (the picture is held). */
-static int measure_after(struct run *r, uint32_t s, struct oc_crc *out)
+/* The CRCs of a picture just flipped at sequence s: the first entry from frame s + offset on, and the next one,
+ * which must be equal for the picture to hold (oc_hold() judges them). */
+static int measure_after(struct run *r, uint32_t s, struct oc_crc *first, struct oc_crc *second)
 {
 	struct entry e, f;
 	uint32_t target = s + (uint32_t)r->offset;
@@ -904,15 +904,14 @@ static int measure_after(struct run *r, uint32_t s, struct oc_crc *out)
 	}
 	if (k == 64)
 		return -ETIMEDOUT;
-	r->m.held++;
-	if (!same_values(&e, &f))
-		r->m.held_changes++;
-	to_crc(&e, out);
+	to_crc(&e, first);
+	to_crc(&f, second);
 	r->last = f;
 	return 0;
 }
 
-static int picture(struct run *r, const struct oc_picture *pic, struct oc_crc *out)
+/* A picture drawn into the next buffer and flipped: the sequence of its flip, or <0 */
+static int64_t show_picture(struct run *r, const struct oc_picture *pic)
 {
 	struct buffer *b = &r->buf[r->next];
 	int64_t s;
@@ -922,10 +921,46 @@ static int picture(struct run *r, const struct oc_picture *pic, struct oc_crc *o
 	r->next = (r->next + 1) % BUFFERS;
 	buffer_fill(b, r->o->mode.hdisplay, r->o->mode.vdisplay, pic);
 	s = show(r->o, b->fb);
-	if (s < 0)
-		return (int)s;
-	r->pictures++;
-	return measure_after(r, (uint32_t)s, out);
+	if (s >= 0)
+		r->pictures++;
+	return s;
+}
+
+/*
+ * A picture held until its two frames agree (oc_hold(), output-check.h), from showing `from` on. Each showing after
+ * the first comes after another picture (Z, or D for Z itself), so that a change of picture comes before it, as before
+ * the first: a pipe that changes the first frame after a change does it again, and a disturbed measure, as a rule, not.
+ */
+static int show_held(struct run *r, const struct oc_picture *pic, unsigned int from, struct oc_crc *out)
+{
+	unsigned int showing;
+
+	for (showing = from;; showing++) {
+		struct oc_crc first, second;
+		int64_t s;
+		int n;
+
+		if (showing) {
+			const struct oc_picture between = {.kind = pic->kind == OC_Z ? OC_D : OC_Z};
+
+			s = show_picture(r, &between);
+			if (s < 0)
+				return (int)s;
+		}
+		s = show_picture(r, pic);
+		if (s < 0)
+			return (int)s;
+		n = measure_after(r, (uint32_t)s, &first, &second);
+		if (n)
+			return n;
+		if (oc_hold(&r->m, showing, &first, &second, out) != OC_HOLD_AGAIN)
+			return 0;
+	}
+}
+
+static int picture(struct run *r, const struct oc_picture *pic, struct oc_crc *out)
+{
+	return show_held(r, pic, 0, out);
 }
 
 /* The CRC of a picture of the function (output-check.h): the first entry from frame s + offset on. Nothing is flipped
@@ -1012,6 +1047,7 @@ static int start_measure(struct run *r)
 	struct buffer *b;
 	int64_t s;
 	int k, n;
+	unsigned int round;
 
 	for (k = 0; k < 4; k++) {
 		n = crc_read(r->crc_fd, &e);
@@ -1028,17 +1064,24 @@ static int start_measure(struct run *r)
 	r->values = e.n;
 	r->m.values = e.n;
 	prev = e;
-	for (k = 0; k < 6; k++) {
-		n = crc_read(r->crc_fd, &e);
-		if (n <= 0 || e.n != r->values) {
-			snprintf(r->fail, sizeof(r->fail), "Z: CRC entries stopped (%s)",
-				 n < 0 ? errname(n) : "none within the wait");
-			return n < 0 ? n : -ETIMEDOUT;
+	/* rounds of six, read again where one changed (oc_z_round(), output-check.h) */
+	for (round = 0;; round++) {
+		unsigned int entries = 0, changes = 0;
+
+		for (k = 0; k < 6; k++) {
+			n = crc_read(r->crc_fd, &e);
+			if (n <= 0 || e.n != r->values) {
+				snprintf(r->fail, sizeof(r->fail), "Z: CRC entries stopped (%s)",
+					 n < 0 ? errname(n) : "none within the wait");
+				return n < 0 ? n : -ETIMEDOUT;
+			}
+			entries++;
+			if (!same_values(&e, &prev))
+				changes++;
+			prev = e;
 		}
-		r->m.z_entries++;
-		if (!same_values(&e, &prev))
-			r->m.z_changes++;
-		prev = e;
+		if (!oc_z_round(&r->m, round, entries, changes))
+			break;
 	}
 	to_crc(&e, &r->m.z);
 
@@ -1065,8 +1108,12 @@ static int start_measure(struct run *r)
 	if (k == 16) {
 		/* the CRC does not follow the picture: every picture is measured all the same, at the frame
 		 * of its flip, and the judgement says so (OC_R_CONSTANT) */
+		struct oc_crc first, second;
+
 		r->offset = 0;
-		n = measure_after(r, (uint32_t)s, &r->m.a[0]);
+		n = measure_after(r, (uint32_t)s, &first, &second);
+		if (!n && oc_hold(&r->m, 0, &first, &second, &r->m.a[0]) == OC_HOLD_AGAIN)
+			n = show_held(r, &a0, 1, &r->m.a[0]);
 		if (n)
 			snprintf(r->fail, sizeof(r->fail), "no CRC entry after the first flip");
 		return n;
@@ -1076,9 +1123,10 @@ static int start_measure(struct run *r)
 		snprintf(r->fail, sizeof(r->fail), "the CRC of a flip came %d frames after it", r->offset);
 		return -EPROTO;
 	}
-	/* that entry is A0's; the next one must be equal */
+	/* that entry is A0's; the next one must be equal (A0 is shown again where it is not: oc_hold()) */
 	{
 		struct entry f;
+		struct oc_crc first, second;
 
 		for (k = 0; k < 64; k++) {
 			n = crc_read(r->crc_fd, &f);
@@ -1091,10 +1139,10 @@ static int start_measure(struct run *r)
 		}
 		if (k == 64)
 			return -ETIMEDOUT;
-		r->m.held++;
-		if (!same_values(&e, &f))
-			r->m.held_changes++;
-		to_crc(&e, &r->m.a[0]);
+		to_crc(&e, &first);
+		to_crc(&f, &second);
+		if (oc_hold(&r->m, 0, &first, &second, &r->m.a[0]) == OC_HOLD_AGAIN)
+			return show_held(r, &a0, 1, &r->m.a[0]);
 	}
 	return 0;
 }
@@ -1316,9 +1364,14 @@ static void verdict_text(const struct oc_result *res, const struct run *r)
 	    "entries came later than expected)\n",
 	    r->pictures, r->offset, r->skipped);
 	say("stability: Z held for %u entries, %u changes; %u pictures held, %u changed between their two "
-	    "frames; Z at the end %s Z at the start\n",
-	    r->m.z_entries, r->m.z_changes, r->m.held, r->m.held_changes,
+	    "frames each of the %u times they were shown; Z at the end %s Z at the start\n",
+	    r->m.z_entries, r->m.z_changes, r->m.held, r->m.held_changes, OC_SHOWINGS,
 	    memcmp(r->m.z.v, r->m.z_end.v, sizeof(r->m.z.v)) ? "unlike" : "like");
+	/* (the stability measured again: output-check.h, oc_hold()) */
+	say("measured again: %u showings of a picture changed between their two frames and it was shown again (%u "
+	    "pictures then held); Z read in %u round%s of entries (%u changes in the rounds before the last)\n",
+	    r->m.showings_changed, r->m.held_repeated, r->m.z_rounds, r->m.z_rounds == 1 ? "" : "s",
+	    r->m.z_round_changes);
 	say("calibration (changes on two separate halves of the pixels): %s\n",
 	    res->reasons & OC_R_CRC_NOT_LINEAR ? "the relation does not hold" : "the relation holds");
 	say("exactness (changes on the same pixels): %u of %u trials hold\n", OC_TRIALS - res->trials_failed,
@@ -1340,7 +1393,8 @@ static void verdict_text(const struct oc_result *res, const struct run *r)
 	case OC_NOT_EXACT:
 		if (res->reasons & (OC_R_UNSTABLE | OC_R_DRIFT))
 			finish("not-exact", reason,
-			       "the output of the card changed between frames of the same picture",
+			       "the output of the card changed between frames of the same picture, also when it was "
+			       "shown again",
 			       "the display pipe does not pass the bytes through as they are (a dither in time, "
 			       "for example): a Dolby Vision display cannot read its metadata from them, and shows "
 			       "black or wrong colours.");

@@ -68,21 +68,25 @@ int main()
 
   const std::string r = Read("xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp");
   check(Has(r, "      DVBRIDGE::ConversionHdr10Refused(\"the output did not take HDR10\");") &&
-            Has(r, "      DVBRIDGE::ConversionFailed(\"the output took HDR signalling for a picture mapped to SDR\");"),
-        "the renderer: HDR10 not taken is refused for HDR10 only; SDR with HDR signalling still gives up");
+            Has(r, "      DVBRIDGE::ConversionFailed(\"the output took HDR signalling for a picture mapped to SDR\",\n"
+                   "                                 DVBRIDGE::ConversionGiveUpCause::OUTPUT);"),
+        "the renderer: HDR10 not taken is refused for HDR10 only; SDR with HDR signalling still gives up (1.3.1: "
+        "saying that the output is the cause)");
   const std::string h = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.h");
   check(Has(h, "return m_dvConvertDisplay && !m_dvConvertDisabled && !m_dvConvertHdr10Refused;") &&
             Has(h, "return (m_dvConvertSdr || m_dvConvertHdr10Refused) && !m_dvConvertDisabled;"),
         "the window system: after the refusal, no HDR10 and SDR");
   const std::string w = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
-  check(Has(w, "  m_dvConvertDisabled = false;\n  m_dvConvertHdr10Refused = false;\n"),
-        "a new video forgets the refusal");
+  check(Has(w, "  m_dvConvertDisabled = false;\n  m_dvConvertWithheld = false;\n  m_dvConvertHdr10Refused = false;\n"),
+        "a new video forgets the refusal (and, 1.3.1, that its reconstruction was given up where it stopped)");
   check(Has(w, "  const bool convert = m_dvConvertDisabled.exchange(false);\n"
                "  const bool hdr10 = m_dvConvertHdr10Refused.exchange(false);\n"
                "  const bool plain = m_plainDisabled.exchange(false);"),
         "a choice of the user tries again what failed");
-  check(Has(w, "  if (m_renderableType != EGL_OPENGL_ES3_BIT || m_dvConvertDisabled)\n  {\n    DisableDVConversion(reason);"),
-        "the refusal gives up where SDR cannot be rebuilt (no OpenGL ES 3)");
+  check(Has(w, "  if (m_renderableType != EGL_OPENGL_ES3_BIT || m_dvConvertDisabled)\n  {\n"
+               "    DisableDVConversion(reason, DVBRIDGE::ConversionGiveUpCause::OUTPUT);"),
+        "the refusal gives up where SDR cannot be rebuilt (no OpenGL ES 3; 1.3.1: saying that the output is the "
+        "cause)");
   const std::string d = Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp");
   check(Has(d, "  if (m_dvConvert && !m_dvConvertSdr && !m_dvHdr10RefusedSeen &&\n"
                "      DVBRIDGE::ConversionHdr10WasRefused())") &&

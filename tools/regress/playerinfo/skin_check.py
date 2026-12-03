@@ -228,6 +228,12 @@ SAMPLES = {
     # the video
     "hades.video.size": "3840x2160",
     "hades.video.bitrate": "130.5",  # "{:.1f}" Mb/s
+    "hades.video.avgbitrate": "130.5",  # W (1.3) the average of the whole file, "{:.1f}" Mb/s
+    # (1.3) the brightness of a whole Dolby Vision film (xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp): the
+    # share read, 0 to 100 (shown only below 100), and the peak and the mean in whole cd/m2 (PQ: 10000 at most)
+    "hades.l1graph.progress": "99",
+    "hades.l1graph.peak": "10000",
+    "hades.l1graph.mean": "10000",
     "hades.video.area": "3840 " + X + " 1608 (2.39:1)",  # H PictureArea()
     # W ActiveAreaZoomText(): the zoom to the active area, on (Estuary #54281, {0} the area as PictureArea() writes it,
     # {1} the factor "{:.2f}", at most 2.50: an area of 40 % of the picture) or why not (#54282 to #54291); a tuple is
@@ -606,7 +612,9 @@ def core_string(n):
 def localize(text, lang):
     text = re.sub(r"\$LOCALIZE\[(\d+)\]", lambda m: skin_string(int(m.group(1)), lang) if 31000 <= int(m.group(1)) <= 31999
                   else core_string(int(m.group(1))), text)
-    return re.sub(r"\$ADDON\[skin\.estuary (\d+)\]", lambda m: skin_string(int(m.group(1)), lang), text)
+    text = re.sub(r"\$ADDON\[skin\.estuary (\d+)\]", lambda m: skin_string(int(m.group(1)), lang), text)
+    # (a number written as itself, GUIInfoLabel.cpp NumberReplacer: the scale of the graph of the brightness)
+    return re.sub(r"\$NUMBER\[(\d+)\]", lambda m: m.group(1), text)
 
 
 # ------------------------------------------------------------------ the includes

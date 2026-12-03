@@ -2,9 +2,9 @@
 # Copyright (C) 2026-present Hades
 
 PKG_NAME="nvidia-open-kernel-modules"
-PKG_VERSION="620.73.04"
-PKG_COMMIT="a4b95f6a2db0bba10ccaccef79190a3c18dcf14a"
-PKG_SHA256="ffe12eaa1f5f316d9af8f0c3995ddc45d2ae598a250df920c9d1b37f116028c4"
+PKG_VERSION="620.85.02"
+PKG_COMMIT="f6913565e860631c94879f463d0f3e0a7e7da9e2"
+PKG_SHA256="9080b037628855914531017babc5e66d04ce77cf32383fd11ce20de7c53daecb"
 PKG_ARCH="x86_64"
 PKG_LICENSE="MIT OR GPL-2.0-only"
 PKG_SITE="https://github.com/NVIDIA/open-gpu-kernel-modules"

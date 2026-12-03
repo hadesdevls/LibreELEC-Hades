@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 01:59:09 +0000
+Subject: [PATCH] [Hades][audio] ActiveAEFilter: the samples out of atempo end
+ where the frame it gave ends
+
+atempo stamps each frame it gives with the number of its first sample (FFmpeg af_atempo.c:
+start_pts plus the samples given before it, in 1/rate; Kodi's source starts at pts 0).
+CActiveAEFilter::ProcessFilter() took that pts as the samples out of the filter, while
+GetBufferedSamples() also counts what is left of the frame in hand: the frame was counted
+twice, inside the filter and in hand. CActiveAEBufferPoolAtempo::ProcessBuffers() stamps each
+buffer at the last pts less the buffered samples, so every buffer of a stream through atempo was
+stamped one frame early (2400 frames, 50 ms at 48 kHz). The sync by resampling read the sound
+50 ms behind where it played and moved it towards that error.
+
+It happens where Kodi uses atempo instead of the resampler: "Sync playback to display" with a
+video whose rate is 2 % or more off the display (25 fps at 24 Hz, for example), or a lower
+audiooutput.atempothreshold. The frames out of the filter now end where the frame given ends.
+
+Not from Hades: the line is the same in Kodi Piers cbe6334.
+
+Fixes: 454d7df ("AE: improve tempo filter")
+---
+ .../cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+index 35287e79ef43c09a94e2b5d694e1422bb18f7e64..a6ff8d0c97f6bed53c6dcf908604747cefde1037 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFilter.cpp
+@@ -288,7 +288,13 @@ int CActiveAEFilter::ProcessFilter(uint8_t **dst_buffer, int dst_samples, uint8_
+       return -1;
+     }
+ 
+-    m_SamplesOut = outFrame->pts;
++    // the frames that the filter gave so far: atempo stamps each frame it gives with the number of
++    // its first one (counted from 0 in 1/rate: the source starts at pts 0, CreateFilterGraph()),
++    // so they end where this one ends. Its own frames are counted on their own while they are
++    // handed out (GetBufferedSamples()); with the pts alone, the frame in hand was counted inside
++    // the filter as well, and every buffer of a stream through atempo was stamped a frame early
++    // (50 ms at 48 kHz): the sync by resampling read the sound 50 ms behind where it played.
++    m_SamplesOut = outFrame->pts + outFrame->nb_samples;
+ 
+     if (m_needConvert)
+     {

@@ -1,0 +1,676 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:13:02 +0000
+Subject: [PATCH] [Hades][DVBridge] A black adjustment for standard Dolby
+ Vision output, off by default
+
+A user whose TV lifts the black of Dolby Vision asked for a way to refine
+it from the player (issue #37): lowering the TV's brightness one step
+makes black black but crushes the detail near it (The Matrix, 0:42). In
+standard (TV-led) output the TV maps the picture itself; Hades composes
+the metadata it is sent and never changed a trim.
+
+The new expert setting videoscreen.hadesdvblackstep (System > Display,
+Dolby Vision engine, next to the other settings of the metadata sent;
+-256 to 256, 0 by default) adds a signed step, in 12-bit codes, to
+trim_offset of every level 2 block sent and of the video's level 8 block
+(content mapping v4.0: its second 12-bit field), clamped to 0..4095. The
+pixels are not changed. Where a frame sends no trims at all (no level 2
+or level 8 block in the video, or they are left out for the display) and
+has a level 1 block, one level 2 block is added for the display's peak
+(from its Dolby VSVDB) whose trims are all neutral but this offset: the
+trims of a target are applied by a display of that target, and neutral
+trims map as none (fandangos' measurements on an LG C1 and a MediaTek TV,
+which also apply trim_offset only with a level 5 block, which Hades
+sends). None is added where the peak is not known. A level 8 block is
+never made: its targets are not public. Low-Latency and "Adapt Dolby
+Vision to my display" send no metadata and keep their own black level.
+
+0 sends the metadata byte for byte as before. kodi.log says the step and
+what it moved once a video, in the line of the blocks sent; the engine
+line says it too, and the player information names it among the settings
+that change the picture. Whether it lowers the black of a given TV is up
+to its display management: to be measured before it is recommended.
+---
+ .../resources/strings.po                      | 12 ++++
+ .../resource.language.en_gb/strings.po        | 18 +++++
+ .../resource.language.es_ar/strings.po        | 18 +++++
+ .../resource.language.es_es/strings.po        | 18 +++++
+ .../resource.language.es_mx/strings.po        | 18 +++++
+ system/settings/settings.xml                  | 19 ++++++
+ tools/dvbridge/dvbridge_core.c                | 11 +++
+ tools/dvbridge/dvbridge_core.h                | 11 +++
+ tools/dvbridge/dvbridge_metadata.h            | 68 +++++++++++++++++++
+ tools/dvbridge/dvbridge_render.c              |  6 ++
+ tools/dvbridge/dvbridge_render.h              |  2 +
+ .../VideoRenderers/DVBridgeGLES.cpp           | 22 ++++++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  4 ++
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/PictureDefaults.h               |  1 +
+ xbmc/settings/Settings.h                      |  2 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |  4 +-
+ xbmc/windowing/gbm/DVEngineSettings.h         |  8 +++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  2 +
+ 19 files changed, 243 insertions(+), 2 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 83c7be3efc517d39f408d61e0fd685c49023f318..706d696e5970f386fbec5be0df8f60c1832c962a 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -28171,6 +28171,18 @@ msgctxt "#62360"
+ msgid "For experts. On: a video whose metadata are of content mapping v2.9 goes to the TV with a level 3 block of no offsets added, as licensed set-top boxes send it to a TV of Dolby Vision display management 4. Nothing is added for a TV of an older display management, nor to a video of v4.0. Off, the default: as the video has it. Takes effect from the next video."
+ msgstr ""
+ 
++#. Hades: label of setting "videoscreen.hadesdvblackstep"; translated in Estuary (#55832)
++#: system/settings/settings.xml
++msgctxt "#63832"
++msgid "Black adjustment (Dolby Vision)"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadesdvblackstep"; translated in Estuary (#55833)
++#: system/settings/settings.xml
++msgctxt "#63833"
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgstr ""
++
+ #. Hades: label of setting "videoscreen.hadesdvavibt2020"; translated in Estuary (#54381)
+ #: system/settings/settings.xml
+ msgctxt "#62361"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 42ba80b80828f4a5631649e5cf8df5f7f3ac8015..63c11b1a7140e7de3595fa02443b3d84ed1b5860 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -5474,6 +5474,18 @@ msgctxt "#54380"
+ msgid "For experts. On: a video whose metadata are of content mapping v2.9 goes to the TV with a level 3 block of no offsets added, as licensed set-top boxes send it to a TV of Dolby Vision display management 4. Nothing is added for a TV of an older display management, nor to a video of v4.0. Off, the default: as the video has it. Takes effect from the next video."
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadesdvblackstep"; the core string #63832
++msgctxt "#55832"
++msgid "Black adjustment (Dolby Vision)"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadesdvblackstep"; the core string #63833
++msgctxt "#55833"
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgstr ""
++
+ #: system/settings/settings.xml
+ #. Hades, label of setting "videoscreen.hadesdvavibt2020"; the core string #62361
+ msgctxt "#54381"
+@@ -5540,6 +5552,12 @@ msgctxt "#54427"
+ msgid "level 3 added"
+ msgstr ""
+ 
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvblackstep away from 0
++msgctxt "#55834"
++msgid "black adjusted"
++msgstr ""
++
+ #: xbmc/settings/PictureDefaults.h
+ #. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvtransport "As licensed players send (IPT)"
+ msgctxt "#54428"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 69cdf7ff75718d3d5dabe830766e47e4bef27500..f31860d4668dc0999b615fb3bf25cbda99e8715d 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -5280,6 +5280,18 @@ msgctxt "#54380"
+ msgid "For experts. On: a video whose metadata are of content mapping v2.9 goes to the TV with a level 3 block of no offsets added, as licensed set-top boxes send it to a TV of Dolby Vision display management 4. Nothing is added for a TV of an older display management, nor to a video of v4.0. Off, the default: as the video has it. Takes effect from the next video."
+ msgstr "Para expertos. Activado: un video cuyos metadatos son de content mapping v2.9 va a la tele con un bloque de nivel 3 sin desplazamientos añadido, como lo envían los reproductores externos con licencia a una tele de gestión de pantalla Dolby Vision 4. No se añade nada para una tele de una gestión de pantalla anterior, ni a un video de v4.0. Desactivado, lo predeterminado: como lo trae el video. Se aplica desde el siguiente video."
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadesdvblackstep"; the core string #63832
++msgctxt "#55832"
++msgid "Black adjustment (Dolby Vision)"
++msgstr "Ajuste del negro (Dolby Vision)"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadesdvblackstep"; the core string #63833
++msgctxt "#55833"
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgstr "Para expertos. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): mueve el negro de la imagen tantos pasos como indiques, sumados al desplazamiento (trim offset) de los metadatos que recibe la tele (cada bloque de nivel 2, y el bloque de nivel 8 del video si lo tiene; un fotograma sin ninguno de los dos recibe un bloque de nivel 2 neutro para el pico de tu tele, solo con este desplazamiento). Los píxeles no cambian. Para qué sirve: en una tele cuyo negro de Dolby Vision sale levantado, un valor negativo lo baja; o bajá el brillo de la tele hasta que el negro sea negro y luego subí este valor hasta que vuelva el detalle cerca del negro. Cómo aplica el desplazamiento lo decide la tele: probá pasos pequeños, como 8, 16 o 32, en una escena oscura. 0, lo predeterminado: los metadatos como los trae el video. Se aplica desde el siguiente video."
++
+ #: system/settings/settings.xml
+ #. Hades, label of setting "videoscreen.hadesdvavibt2020"; the core string #62361
+ msgctxt "#54381"
+@@ -5346,6 +5358,12 @@ msgctxt "#54427"
+ msgid "level 3 added"
+ msgstr "nivel 3 agregado"
+ 
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvblackstep away from 0
++msgctxt "#55834"
++msgid "black adjusted"
++msgstr "negro ajustado"
++
+ #: xbmc/settings/PictureDefaults.h
+ #. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvtransport "As licensed players send (IPT)"
+ msgctxt "#54428"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 1a769c0b39586344fb6822bab773744e10d7d478..3557278de472aa84b9ac728e7813a9e308706693 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -5288,6 +5288,18 @@ msgctxt "#54380"
+ msgid "For experts. On: a video whose metadata are of content mapping v2.9 goes to the TV with a level 3 block of no offsets added, as licensed set-top boxes send it to a TV of Dolby Vision display management 4. Nothing is added for a TV of an older display management, nor to a video of v4.0. Off, the default: as the video has it. Takes effect from the next video."
+ msgstr "Para expertos. Activado: un vídeo cuyos metadatos son de content mapping v2.9 va a la tele con un bloque de nivel 3 sin desplazamientos añadido, como lo envían los reproductores externos con licencia a una tele de gestión de pantalla Dolby Vision 4. No se añade nada para una tele de una gestión de pantalla anterior, ni a un vídeo de v4.0. Desactivado, lo predeterminado: como lo trae el vídeo. Se aplica desde el siguiente vídeo."
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadesdvblackstep"; the core string #63832
++msgctxt "#55832"
++msgid "Black adjustment (Dolby Vision)"
++msgstr "Ajuste del negro (Dolby Vision)"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadesdvblackstep"; the core string #63833
++msgctxt "#55833"
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgstr "Para expertos. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): mueve el negro de la imagen tantos pasos como indiques, sumados al desplazamiento (trim offset) de los metadatos que recibe la tele (cada bloque de nivel 2, y el bloque de nivel 8 del vídeo si lo tiene; un fotograma sin ninguno de los dos recibe un bloque de nivel 2 neutro para el pico de tu tele, solo con este desplazamiento). Los píxeles no cambian. Para qué sirve: en una tele cuyo negro de Dolby Vision sale levantado, un valor negativo lo baja; o baja el brillo de la tele hasta que el negro sea negro y luego sube este valor hasta que vuelva el detalle cerca del negro. Cómo aplica el desplazamiento lo decide la tele: prueba pasos pequeños, como 8, 16 o 32, en una escena oscura. 0, lo predeterminado: los metadatos como los trae el vídeo. Se aplica desde el siguiente vídeo."
++
+ #: system/settings/settings.xml
+ #. Hades, label of setting "videoscreen.hadesdvavibt2020"; the core string #62361
+ msgctxt "#54381"
+@@ -5354,6 +5366,12 @@ msgctxt "#54427"
+ msgid "level 3 added"
+ msgstr "nivel 3 añadido"
+ 
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvblackstep away from 0
++msgctxt "#55834"
++msgid "black adjusted"
++msgstr "negro ajustado"
++
+ #: xbmc/settings/PictureDefaults.h
+ #. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvtransport "As licensed players send (IPT)"
+ msgctxt "#54428"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 4b2343be9fd446fbd84b45447e14a41602b654dc..4d1d9f49ce71308c7e1898454bd058005faa4dce 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -5288,6 +5288,18 @@ msgctxt "#54380"
+ msgid "For experts. On: a video whose metadata are of content mapping v2.9 goes to the TV with a level 3 block of no offsets added, as licensed set-top boxes send it to a TV of Dolby Vision display management 4. Nothing is added for a TV of an older display management, nor to a video of v4.0. Off, the default: as the video has it. Takes effect from the next video."
+ msgstr "Para expertos. Activado: un video cuyos metadatos son de content mapping v2.9 va a la tele con un bloque de nivel 3 sin desplazamientos añadido, como lo envían los reproductores externos con licencia a una tele de gestión de pantalla Dolby Vision 4. No se añade nada para una tele de una gestión de pantalla anterior, ni a un video de v4.0. Desactivado, lo predeterminado: como lo trae el video. Se aplica desde el siguiente video."
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadesdvblackstep"; the core string #63832
++msgctxt "#55832"
++msgid "Black adjustment (Dolby Vision)"
++msgstr "Ajuste del negro (Dolby Vision)"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadesdvblackstep"; the core string #63833
++msgctxt "#55833"
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgstr "Para expertos. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): mueve el negro de la imagen tantos pasos como indiques, sumados al desplazamiento (trim offset) de los metadatos que recibe la tele (cada bloque de nivel 2, y el bloque de nivel 8 del video si lo tiene; un fotograma sin ninguno de los dos recibe un bloque de nivel 2 neutro para el pico de tu tele, solo con este desplazamiento). Los píxeles no cambian. Para qué sirve: en una tele cuyo negro de Dolby Vision sale levantado, un valor negativo lo baja; o baja el brillo de la tele hasta que el negro sea negro y luego sube este valor hasta que vuelva el detalle cerca del negro. Cómo aplica el desplazamiento lo decide la tele: prueba pasos pequeños, como 8, 16 o 32, en una escena oscura. 0, lo predeterminado: los metadatos como los trae el video. Se aplica desde el siguiente video."
++
+ #: system/settings/settings.xml
+ #. Hades, label of setting "videoscreen.hadesdvavibt2020"; the core string #62361
+ msgctxt "#54381"
+@@ -5354,6 +5366,12 @@ msgctxt "#54427"
+ msgid "level 3 added"
+ msgstr "nivel 3 agregado"
+ 
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvblackstep away from 0
++msgctxt "#55834"
++msgid "black adjusted"
++msgstr "negro ajustado"
++
+ #: xbmc/settings/PictureDefaults.h
+ #. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvtransport "As licensed players send (IPT)"
+ msgctxt "#54428"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index a1d5ad65db3bf7e17ed4c8c41773d1ada8b56105..a45538a74648bf395d11bcd7b95b8fdd1b8cb957 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4754,6 +4754,25 @@
+           <default>false</default>
+           <control type="toggle" />
+         </setting>
++        <!-- Hades: the black adjustment of standard (TV-led) output: a step added to the trim offset of the metadata
++             sent (tools/dvbridge/dvbridge_metadata.h, black_step; issue #37); 0 by default, the metadata as the video
++             has them; the pixels are not changed -->
++        <setting id="videoscreen.hadesdvblackstep" type="integer" label="63832" help="63833">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>3</level>
++          <default>0</default>
++          <constraints>
++            <minimum>-256</minimum>
++            <step>1</step>
++            <maximum>256</maximum>
++          </constraints>
++          <control type="spinner" format="integer" />
++        </setting>
+         <!-- BT.2020 in the AVI InfoFrame of the Standard tunnel, as licensed players -->
+         <setting id="videoscreen.hadesdvavibt2020" type="boolean" label="62361" help="62362">
+           <requirement>
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index fabe5fe998dabc51799f5852d7d1a9bdac9b1236..a4f27d22a3d607336abd30420ec90439cf694ee1 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -119,6 +119,12 @@ void dvbridge_set_form(struct dvbridge_context *context, int l5, unsigned form)
+     context->state.l3_neutral = (form & DVBRIDGE_FORM_L3_NEUTRAL) != 0;
+ }
+ 
++void dvbridge_set_black_step(struct dvbridge_context *context, int step)
++{
++    if (context)
++        context->state.black_step = step < -2048 ? -2048 : step > 2047 ? 2047 : step;
++}
++
+ void dvbridge_set_cm40_video(struct dvbridge_context *context, unsigned video, bool menus,
+                              const struct dvbridge_cm40_decision *known)
+ {
+@@ -344,6 +350,11 @@ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+     reading->level_order = r->level_order;
+     reading->l3_added = r->l3_added;
+     reading->l254_zeroed = r->l254_zeroed;
++    reading->black_step = candidate->state.black_step;
++    reading->black_l2 = r->black_l2;
++    reading->black_l8 = r->black_l8;
++    reading->black_clamped = r->black_clamped;
++    reading->black_l2_added = r->black_l2_added;
+     reading->cm40_auto = candidate->state.cm40_auto && candidate->state.cm40_auto_on;
+     reading->cm40_auto_source = candidate->state.cm40_auto_source;
+     reading->cm40_auto_revoked = candidate->state.cm40_auto_revoked;
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index c9ea5a5794a4b655fe65916db0265ad12f3af623..d7eca80b36de6102f9d1c6af41e950bfa07a9425 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -165,6 +165,12 @@ void dvbridge_set_cm40(struct dvbridge_context *context, int mode, unsigned disp
+ #define DVBRIDGE_FORM_L254_ZERO 2u
+ #define DVBRIDGE_FORM_L3_NEUTRAL 4u
+ void dvbridge_set_form(struct dvbridge_context *context, int l5, unsigned form);
++/* Hades: the black adjustment of standard (TV-led) output (videoscreen.hadesdvblackstep, issue #37): step, in codes
++ * of 12 bits, added to trim_offset of every level 2 block and of the video's level 8 block, clamped; a neutral level 2
++ * block for the display's peak with it where a frame sends neither (black_step in dvbridge_metadata.h). 0, the
++ * default: the metadata as before. Taken within -2048..2047. */
++#define DVBRIDGE_BLACK_STEP 1
++void dvbridge_set_black_step(struct dvbridge_context *context, int step);
+ 
+ /* No state advances until presentation succeeds and commit is called. */
+ struct dvbridge_candidate *dvbridge_prepare(
+@@ -289,6 +295,11 @@ struct dvbridge_reading {
+      * with dm_version_index 0; a level 3 block of no offsets added */
+     bool l5_left_out, l5_as_given, level_order, l3_added;
+     unsigned l254_zeroed;
++    /* Hades: the black step (dvbridge_set_black_step()), the level 2 and level 8 blocks whose trim_offset it moved,
++     * the offsets clamped, and whether a level 2 block of its own was added */
++    int black_step;
++    unsigned black_l2, black_l8, black_clamped;
++    bool black_l2_added;
+     unsigned packets;     /* transport packets of the payload */
+     bool scene_refresh;   /* the frame refreshes the scene */
+     unsigned metadata_id;
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index 397f380b89de59aa0d707bd1c18d47ac43d79c88..ab477edea0c0f1a08f8735aaec803ed85e000e11 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -69,6 +69,10 @@ struct dvbridge_dv_reading {
+      * 254 blocks whose dm_version_index went as 0 (l254_zeroed); a level 3 block of no offsets was added (l3_added) */
+     bool l5_left_out, l5_as_given, level_order, l3_added;
+     unsigned l254_zeroed;
++    /* Hades: the black step (dvbridge_dv::black_step): the level 2 and level 8 blocks whose trim_offset it moved, the
++     * offsets it took past 0 or 4095 (clamped), and whether a level 2 block of its own was added */
++    unsigned black_l2, black_l8, black_clamped;
++    bool black_l2_added;
+ };
+ 
+ /* The state of the serializer of one output: the payload of 6.2 and the packets of 6.3 made from it. */
+@@ -257,6 +261,18 @@ struct dvbridge_dv {
+      *    (cm40_dropped), nor where the default v4.0 part is added (cm40_default: it has a level 3 block of its own). */
+     unsigned l5_form;
+     bool level_order, l254_zero, l3_neutral;
++    /* Hades: black_step, the black adjustment of standard (TV-led) output (dvbridge_set_black_step(), the setting
++     * videoscreen.hadesdvblackstep; issue #37): a step, in codes of 12 bits, added to trim_offset of every level 2
++     * block sent and of the video's level 8 block (its second field of 12 bits, bytes 3 and 4 of its form for the
++     * display), clamped to 0..4095. Where a frame sends no level 2 block and no level 8 block (none in the video, or
++     * the trims or the v4.0 part left out for the display) and has a level 1 block, a level 2 block for the display's
++     * peak (cm40_auto_peak_pq, from its Dolby VSVDB) whose trims are all neutral (2048) but this offset: the trims of
++     * a target are applied by the display where it is that target, and neutral trims are no trims (fandangos, LG C1
++     * and a MediaTek TV: a neutral level 2 block maps as none). None where the display's peak is not known. A level 8
++     * block is never made: its targets are those of level 10 and of the display's own list, which are not public.
++     * The pixels are not changed. 0: the metadata as before, byte for byte. Kept through dvbridge_dv_restart(): the
++     * user's. */
++    int black_step;
+ };
+ #define DVBRIDGE_DV_L5_PLACED 0
+ #define DVBRIDGE_DV_L5_AS_GIVEN 1
+@@ -636,11 +652,13 @@ static inline void dvbridge_dv_restart(struct dvbridge_dv *d)
+     /* (Hades: and the form of the metadata, which is the user's) */
+     const unsigned l5_form = d->l5_form;
+     const bool level_order = d->level_order, l254_zero = d->l254_zero, l3_neutral = d->l3_neutral;
++    const int black_step = d->black_step;
+     memset(d, 0, sizeof(*d));
+     d->l5_form = l5_form;
+     d->level_order = level_order;
+     d->l254_zero = l254_zero;
+     d->l3_neutral = l3_neutral;
++    d->black_step = black_step;
+     d->l5_picture = l5_picture;
+     d->l5_picture_video = l5_picture_video;
+     d->l5_ignored = l5_ignored;
+@@ -860,6 +878,29 @@ static inline bool dvbridge_dv_order_by_level(struct dvbridge_dv *d, unsigned co
+  * target lift). What is left is what an RPU without trims carries: the content range of level 1
+  * and the rest, which the display maps from itself. dovi_tool's "safe" CM v4.0 default is such a
+  * set as well (levels 3, 9, 11 and 254, without 8 and 10). */
++/* Hades: trim_offset with the black step added (dvbridge_dv::black_step), clamped to its 12 bits */
++static inline unsigned dvbridge_dv_black(struct dvbridge_dv *d, unsigned offset)
++{
++    const int v = (int)offset + d->black_step;
++    if (v < 0 || v > 4095)
++        d->reading.black_clamped++;
++    return v < 0 ? 0u : v > 4095 ? 4095u : (unsigned)v;
++}
++/* Hades: the level 2 block of the black step, for a frame that sends no trims (dvbridge_dv::black_step): the
++ * display's peak as its target, every trim neutral but the offset. Not where it would leave no room for the level 5
++ * block made where the metadata have none (13 bytes, a block). */
++static inline void dvbridge_dv_black_l2(struct dvbridge_dv *d, unsigned count_pos)
++{
++    const unsigned v[7] = {d->cm40_auto_peak_pq, 2048, dvbridge_dv_black(d, 2048), 2048, 2048, 2048, 2048};
++    if (d->size + 5 + 14 + 13 > DVBRIDGE_DV_MAX_PAYLOAD || d->payload[count_pos] + 2u > AV_DOVI_MAX_EXT_BLOCKS)
++        return;
++    dvbridge_dv_u32(d, 14); /* ext_block_length (6.2.2) */
++    d->payload[d->size++] = 2;
++    for (unsigned j = 0; j < 7; j++)
++        dvbridge_dv_u16(d, v[j]);
++    d->payload[count_pos]++;
++    d->reading.black_l2_added = true;
++}
+ /* Hades: source: 0 the picture converted to BT.2020, 1 the composer's picture as it is, 2 the
+  * composer's picture (YCbCr, or ICtCp with the matrices of its RPU) in IPT-PQ-c2 with the matrices of a
+  * licensed core (dvbridge_source_to_ipt(), dvbridge_ipt.h) */
+@@ -948,6 +989,8 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     d->reading.cm40_left_out = d->reading.cm40_dropped = d->reading.cm40_added = 0;
+     d->reading.l5_left_out = d->reading.l5_as_given = d->reading.level_order = d->reading.l3_added = false;
+     d->reading.l254_zeroed = 0;
++    d->reading.black_l2 = d->reading.black_l8 = d->reading.black_clamped = 0;
++    d->reading.black_l2_added = false;
+     /* 6.2.1 table 3: dm_metadata() */
+     d->size = 0;
+     d->payload[d->size++] = 0; /* reserved_0x00_8bits */
+@@ -1031,11 +1074,13 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     unsigned order[AV_DOVI_MAX_EXT_BLOCKS];
+     bool rpu_v40 = false; /* (Hades: the RPU has a block of the v4.0 part, cm40_default) */
+     bool rpu_l2 = false;  /* (Hades: ... and one of level 2, the trims of v2.9: cm40_auto_no_trims) */
++    bool rpu_l8 = false;  /* (Hades: ... and one of level 8, the trims of v4.0: black_step) */
+     for (int i = 0; i < m->num_ext_blocks; i++) {
+         const AVDOVIDmData *e = av_dovi_get_ext(m, i);
+         unsigned rank = e->level;
+         if(e->level==3 || (e->level>=8 && e->level<=11) || e->level==254){rank+=256;rpu_v40=true;}
+         if(e->level==2) rpu_l2=true;
++        if(e->level==8) rpu_l8=true;
+         /* a stable insertion by rank: after every block already placed whose rank is not greater */
+         int k = i;
+         for (; k > 0 && order[k - 1] > rank; k--) {
+@@ -1045,9 +1090,17 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+         order[k] = rank;
+         ordered[k] = e;
+     }
++    /* Hades: the black step (black_step) on a frame that sends no trims: a level 2 block of its own, after the
++     * level 1 block and before every block of a higher level (the level 5 block among them, 6.2.2) */
++    const bool l8_sent = rpu_l8 && !d->cm29_only && !d->no_trims && !d->cm40_dropped;
++    bool black_l2 = d->black_step && (!rpu_l2 || d->no_trims) && !l8_sent && d->cm40_auto_peak_pq;
+     for (int i = 0; i < m->num_ext_blocks; i++) {
+         const AVDOVIDmData *e = ordered[i];
+         unsigned v[7] = {0}, n = 0; /* the values of a block of level 1, 2 or 5, and how many */
++        if (black_l2 && order[i] > 2 && l1 == 1 && !area) {
++            dvbridge_dv_black_l2(d, count_pos);
++            black_l2 = false;
++        }
+         /* Hades: the level 5 block made for the raster, where the metadata have none, goes where an
+          * RPU's own goes: at the end of the v2.9 part, before the first block of the v4.0 part. (It
+          * went after the v4.0 part, an order that no RPU has.) */
+@@ -1090,6 +1143,11 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             v[0] = e->l2.target_max_pq;
+             v[1] = e->l2.trim_slope;
+             v[2] = e->l2.trim_offset;
++            /* Hades: the black step (black_step) */
++            if (d->black_step && v[2] <= 4095) {
++                v[2] = dvbridge_dv_black(d, v[2]);
++                d->reading.black_l2++;
++            }
+             v[3] = e->l2.trim_power;
+             v[4] = e->l2.trim_chroma_weight;
+             v[5] = e->l2.trim_saturation_gain;
+@@ -1191,6 +1249,14 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             /* Hades: level 254 with its dm_version_index 0 (l254_zero) */
+             if (e->level == 254 && dvbridge_dv_l254_form(d, wire, size))
+                 d->reading.l254_zeroed++;
++            /* Hades: the black step (black_step) on trim_offset of level 8: bytes 3 and 4 of its form for the
++             * display (target_display_index, then trim_slope and trim_offset, two bytes each) */
++            if (e->level == 8 && d->black_step && size >= 5) {
++                const unsigned o = dvbridge_dv_black(d, (unsigned)wire[3] << 8 | wire[4]);
++                wire[3] = (uint8_t)(o >> 8);
++                wire[4] = (uint8_t)(o & 255u);
++                d->reading.black_l8++;
++            }
+             dvbridge_dv_u32(d, (unsigned)size); /* ext_block_length (6.2.1 table 4) */
+             d->payload[d->size++] = e->level;   /* ext_block_level */
+             memcpy(d->payload + d->size, wire, (size_t)size);
+@@ -1220,6 +1286,8 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     }
+     DV_REFUSE(l1 <= 1, "two level 1 blocks");
+     d->reading.l1_none = !l1;
++    if (black_l2 && l1 == 1 && !area)
++        dvbridge_dv_black_l2(d, count_pos);
+     if (!area && !dvbridge_dv_made_area(d, taken, count_pos, l12 ? NULL : c))
+         return false; /* (d->refused says why) */
+     /* Hades: the default v4.0 part (cm40_default), after the v2.9 part as an RPU has it, converted for
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 96a560976a3d8555c7d0c68194df20400a298983..ada5feafc37bcea8a51697b23e659418ab8755d8 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -4416,6 +4416,12 @@ void dvbridge_render_set_own_metadata(struct dvbridge_renderer *r, bool own)
+         dvbridge_set_own_metadata(r->context, own);
+ }
+ 
++void dvbridge_render_set_black_step(struct dvbridge_renderer *r, int step)
++{
++    if (r)
++        dvbridge_set_black_step(r->context, step);
++}
++
+ void dvbridge_render_set_form(struct dvbridge_renderer *r, int l5, unsigned form)
+ {
+     if (r)
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 6b620a06db5b375fd35971224dc3430231cc0212..ca00f043baabca572de95a6e2adb36c1f2e7d7c1 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -732,6 +732,8 @@ void dvbridge_render_set_own_metadata(struct dvbridge_renderer *renderer, bool o
+ /* Hades: the form of the metadata sent (dvbridge_set_form(): the level 5 block, DVBRIDGE_L5_*, and DVBRIDGE_FORM_*);
+  * DVBRIDGE_L5_PLACED and 0 by default */
+ void dvbridge_render_set_form(struct dvbridge_renderer *renderer, int l5, unsigned form);
++/* Hades: the black adjustment of standard output (dvbridge_set_black_step()) */
++void dvbridge_render_set_black_step(struct dvbridge_renderer *renderer, int step);
+ /* Hades: whether a frame whose RPU has no content mapping v4.0 part is sent with dovi_tool's default one
+  * (dvbridge_set_cm40_default()); false by default */
+ void dvbridge_render_add_cm40_default(struct dvbridge_renderer *renderer, bool add);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index e401f339a1aa0069f24ecd277203edcd00ea95b2..9e21b9747a45c054de611f89559a413d83be4a83 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -692,6 +692,8 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
+   dvbridge_render_send_trims(m_renderer, m_trimsWanted);
+   // ... and the form of the metadata (SetMetadataForm())
+   dvbridge_render_set_form(m_renderer, m_l5Form, m_formWanted);
++  // ... and the black adjustment (SetBlackStep())
++  dvbridge_render_set_black_step(m_renderer, m_blackStep);
+   pl_opengl_wrap_params output{};
+   output.width = 3840;
+   output.height = 2160;
+@@ -1090,6 +1092,20 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+         if (reading.l3_added)
+           form += "; a neutral level 3 added to content mapping v2.9, as licensed set-top boxes "
+                   "(the setting)";
++        // Hades: the black adjustment of standard output (videoscreen.hadesdvblackstep), once a video
++        if (reading.black_step)
++          form += StringUtils::Format(
++              "; the black adjusted by {:+d} codes of the trim offset (the setting): {} level 2 and {} "
++              "level 8 blocks of the video moved{}{}",
++              reading.black_step, reading.black_l2, reading.black_l8,
++              reading.black_l2_added ? ", and a neutral level 2 block added for the display's peak "
++                                       "(the frame sends no trims)"
++              : reading.black_l2 || reading.black_l8
++                  ? ""
++                  : ", and none added: the frame sends no trims and the display's peak is not known",
++              reading.black_clamped ? StringUtils::Format(" ({} offsets held at the end of their range)",
++                                                          reading.black_clamped)
++                                    : std::string());
+         CLog::Log(LOGINFO, "DVBridge: the display is sent the metadata blocks of levels {}{}",
+                   levels.empty() ? std::string("(none)") : levels, form);
+       }
+@@ -2143,6 +2159,12 @@ void CDVBridgeGLES::SetMetadataForm(int l5, bool levelOrder, bool l254Zero, bool
+   dvbridge_render_set_form(m_renderer, l5, m_formWanted);
+ }
+ 
++void CDVBridgeGLES::SetBlackStep(int step)
++{
++  m_blackStep = step;
++  dvbridge_render_set_black_step(m_renderer, step);
++}
++
+ unsigned int CDVBridgeGLES::TakeL1Changes()
+ {
+   const unsigned int changes = m_l1Changes;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index cc04aa54fd97bc6e308db186b1817c115379354c..af717b29383630ef5366450998d9bc83a5b7fea7 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -466,6 +466,9 @@ public:
+   //! order of their level; level 254 with version 0; a neutral level 3 for content mapping v2.9);
+   //! Hades' own (DVBRIDGE_L5_PLACED, the order of the video, nothing changed) until said otherwise
+   void SetMetadataForm(int l5, bool levelOrder, bool l254Zero, bool l3Neutral);
++  //! Hades: the black adjustment of standard (TV-led) output, in codes of the trim offset
++  //! (videoscreen.hadesdvblackstep, dvbridge_render_set_black_step()); 0 by default
++  void SetBlackStep(int step);
+   //! The prepared frame goes out in the source transport
+   bool SourceTransport() const { return m_prepared && m_pendingDetail.transport == 0; }
+ 
+@@ -797,6 +800,7 @@ private:
+   bool m_llPattern = false;
+   dvbridge_hdr10_mapping m_lowLatency{};
+   bool m_trimsWanted = true; //!< Hades: see SendTrims()
++  int m_blackStep = 0; //!< Hades: see SetBlackStep()
+   int m_l5Form = 0; //!< Hades: see SetMetadataForm()
+   unsigned int m_formWanted = 0;
+   const char* m_sourceWhyLogged = nullptr; //!< why a frame went out converted, last logged
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index cfce01f3ba2d744a6b16a2bf415a0053d2d41ec6..e10f9d790329b8fbd0a5c0daf5fe9622d4a45bec 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -375,6 +375,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvlevelorder",
+     "videoscreen.hadesdvl254zero",
+     "videoscreen.hadesdvl3neutral",
++    "videoscreen.hadesdvblackstep",
+     "videoscreen.hadesdvavibt2020",
+     "videoscreen.hadesdvkeeprepeats",
+     "videoscreen.hadesdvgamutfine",
+diff --git a/xbmc/settings/PictureDefaults.h b/xbmc/settings/PictureDefaults.h
+index 8bf0d04d35639361dc23e79d09eb8e6a97d5f945..835f7c714d193913559d1e4ca5fd8de66975d532 100644
+--- a/xbmc/settings/PictureDefaults.h
++++ b/xbmc/settings/PictureDefaults.h
+@@ -92,6 +92,7 @@ inline const std::vector<Entry>& Entries()
+       {"videoscreen.hadesdvlevelorder", DV_NATIVE, 1, 54425, "blocks reordered"},
+       {"videoscreen.hadesdvl254zero", DV_NATIVE, 1, 54426, "level 254 changed"},
+       {"videoscreen.hadesdvl3neutral", DV_NATIVE, 1, 54427, "level 3 added"},
++      {"videoscreen.hadesdvblackstep", DV_NATIVE, ANY_VALUE, 55834, "black adjusted"},
+       // how it is sent
+       {"videoscreen.hadesdvtransport", DV_NATIVE, 0, 54428, "sent in IPT"},
+       {"videoscreen.hadesdvtransport", DV_NATIVE, 1, 54429, "converted to BT.2020"},
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 554c193c9d5d2d865feb5916b3729adf6461ee46..89034d8939d420693d7b5f503428781db8327169 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -605,6 +605,8 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVLEVELORDER = "videoscreen.hadesdvlevelorder";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVL254ZERO = "videoscreen.hadesdvl254zero";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVL3NEUTRAL = "videoscreen.hadesdvl3neutral";
++  //! Hades: the black adjustment of standard (TV-led) Dolby Vision output (dvbridge_metadata.h, black_step)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVBLACKSTEP = "videoscreen.hadesdvblackstep";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVAVIBT2020 = "videoscreen.hadesdvavibt2020";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVGAMUTFINE = "videoscreen.hadesdvgamutfine";
+   //! ... and whether a picture on the screen is kept there instead of being drawn again
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index f1a368ac6501ed716d958844822e74cfb30fec18..c3e7d742f51179a38ee9092747ddb1c22ca312d5 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -610,8 +610,8 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // the test patterns (System > Display, or Picture calibration)
+   if (labelId >= 63800 && labelId <= 63802)
+     return CGUIUtils::GetHadesString(labelId, 55800 + (labelId - 63800));
+-  // subtitles inside the picture (Player > Subtitles)
+-  if (labelId == 63830 || labelId == 63831)
++  // subtitles inside the picture (Player > Subtitles), the black adjustment of Dolby Vision (System > Display)
++  if (labelId >= 63830 && labelId <= 63833)
+     return CGUIUtils::GetHadesString(labelId, 55830 + (labelId - 63830));
+   // the categories Dolby Vision, HDR, Projector and Picture calibration (System): labels, help
+   if ((labelId >= 63700 && labelId <= 63707) || (labelId >= 63710 && labelId <= 63712))
+diff --git a/xbmc/windowing/gbm/DVEngineSettings.h b/xbmc/windowing/gbm/DVEngineSettings.h
+index 572a92d56e78c66bb06023fb74a2e241ef668a16..09d10485559f6f4527fbbd9cf7d0164908e36a52 100644
+--- a/xbmc/windowing/gbm/DVEngineSettings.h
++++ b/xbmc/windowing/gbm/DVEngineSettings.h
+@@ -119,6 +119,8 @@ struct CDVEngineSettings
+     bool l254Zero = false;
+     bool l3Neutral = false;
+     bool aviBt2020 = false;
++    //! videoscreen.hadesdvblackstep
++    int blackStep = 0;
+   };
+   //! What advancedsettings.xml says (its defaults: nothing)
+   struct Advanced
+@@ -156,6 +158,8 @@ struct CDVEngineSettings
+   bool l254Zero = false;
+   bool l3Neutral = false;
+   bool aviBt2020 = false;
++  //! the black adjustment of standard output, in codes of the trim offset (CDVBridgeGLES::SetBlackStep())
++  int blackStep = 0;
+   // what advancedsettings.xml decided, for the log
+   bool aheadByAdvanced = false;
+   bool stepByAdvanced = false;
+@@ -202,6 +206,7 @@ struct CDVEngineSettings
+     s.levelOrder = read.levelOrder;
+     s.l254Zero = read.l254Zero;
+     s.l3Neutral = read.l3Neutral;
++    s.blackStep = read.blackStep < -256 ? -256 : read.blackStep > 256 ? 256 : read.blackStep;
+     s.aviBt2020 = read.aviBt2020;
+     return s;
+   }
+@@ -267,6 +272,9 @@ struct CDVEngineSettings
+       text += ", level 254 with version 0";
+     if (l3Neutral)
+       text += ", a neutral level 3 for content mapping v2.9";
++    if (blackStep)
++      text += ", the black adjusted by " + std::string(blackStep > 0 ? "+" : "") +
++              std::to_string(blackStep) + " codes of the trim offset";
+     if (aviBt2020)
+       text += "; the AVI InfoFrame of the tunnel says BT.2020";
+     if (!PathKept() || !StepKept())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 16a8484f21afc5a88fc4af7339265e18df5b3a17..dc73a7c9a27a92466006a1b3d46766c7baea8367 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -8076,6 +8076,7 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+   read.levelOrder = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVLEVELORDER, false);
+   read.l254Zero = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVL254ZERO, false);
+   read.l3Neutral = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVL3NEUTRAL, false);
++  read.blackStep = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKSTEP);
+   read.aviBt2020 = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVAVIBT2020, false);
+   CDVEngineSettings::Advanced fromFile;
+   if (advanced)
+@@ -8104,6 +8105,7 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+     m_dvBridge->UseGamutTable(m_dvEngine.fineGamut);
+     m_dvBridge->SetMetadataForm(static_cast<int>(m_dvEngine.l5Form), m_dvEngine.levelOrder,
+                                 m_dvEngine.l254Zero, m_dvEngine.l3Neutral);
++    m_dvBridge->SetBlackStep(m_dvEngine.blackStep);
+   }
+   // in the log the first time, and when they change
+   if (!m_dvEngineTold || !(m_dvEngine == m_dvEngineLogged))

@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:36:48 +0000
+Subject: [PATCH] [Hades][windowing] 3D interlaced: interleave the frame that
+ goes out
+
+Interlaced 3D for passive displays is drawn top and bottom and its lines
+are interleaved just before the frame goes out (CStereoRowInterleave).
+InterleaveStereoRows() interleaved framebuffer 0, the window of EGL.
+Where Kodi allocates the buffers that go out itself (COwnScanout: output
+of more than 8 bits on nvidia-drm, whose EGL offers no window of them),
+the frame is drawn into one of those (KODI::RENDERING::OutputFramebuffer())
+and the window never goes out: the interleave worked on an unused buffer
+and the display got the frame top and bottom (NTM-3D, GTX 1080 with the
+580 driver, AB30 buffers of Kodi's own: "when I set interlaced output it
+outputs over/under", while kodi.log said that the lines were
+interleaved).
+
+It now interleaves the output framebuffer, which is 0 wherever the
+window goes out, so nothing changes there. The copy already takes the
+format of a framebuffer object (10-bit and half float included). The
+black gap between the eyes is cleared in the framebuffer that is bound,
+which is already the output one.
+
+Fixes: cdead7b ([guilib] 3D: interlaced for passive TVs and side by side with each eye whole)
+---
+ xbmc/windowing/gbm/StereoRowInterleave.h      | 3 ++-
+ xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp | 6 +++++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/StereoRowInterleave.h b/xbmc/windowing/gbm/StereoRowInterleave.h
+index 478db7a4a99ae47fcd6e357797a229d7ba4ffe11..bfa313024f9ddd3e30fd604086b8832f4295d144 100644
+--- a/xbmc/windowing/gbm/StereoRowInterleave.h
++++ b/xbmc/windowing/gbm/StereoRowInterleave.h
+@@ -55,7 +55,8 @@ public:
+   /*!
+    * \brief Interleaves the lines of a frame drawn top and bottom, in its framebuffer, before it goes
+    *        out (OpenGL ES 3, the context current; its state is left as it was)
+-   * \param framebuffer the frame's framebuffer: 0, the window's
++   * \param framebuffer the frame's framebuffer: the window's (0), or the one of the buffers that the
++   *        window system allocates itself (KODI::RENDERING::OutputFramebuffer())
+    * \param width, height of the frame; height even
+    * \param[out] why what failed, where it did
+    * \return whether the lines were interleaved; where not, the frame is left as it was drawn
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+index b275c2ac05e9c818610ce281679fb5ae9a1d5a4f..92ec80d24d879b0c548d8d2d0e07f6cdd7e63837 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+@@ -15,6 +15,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "filesystem/File.h"
++#include "rendering/OutputFramebuffer.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/Stereo3DVideo.h"
+@@ -134,7 +135,10 @@ void CWinSystemGbmGLESContext::InterleaveStereoRows()
+   if (!m_stereoRows)
+     m_stereoRows = std::make_unique<CStereoRowInterleave>();
+   std::string why;
+-  const bool done = m_stereoRows->Apply(0, m_width, m_height, why);
++  // (the framebuffer that the frame was drawn into: Kodi's own buffers where it allocates them,
++  // COwnScanout, not the window of EGL, which then never goes out)
++  const bool done =
++      m_stereoRows->Apply(KODI::RENDERING::OutputFramebuffer(), m_width, m_height, why);
+   // (said once each way, and for each size)
+   const std::string told =
+       done ? "interleaved " + std::to_string(m_width) + "x" + std::to_string(m_height) : why;

@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:36:48 +0000
+Subject: [PATCH] [Hades][guilib] 3D: side by side, full width in the list of
+ the 3D mode in use
+
+Side by side with each eye whole (SPLIT_VERTICAL_FULL) is offered in the
+list of 3D modes and in that of the preferred mode, but not in the list
+of the setting of the 3D mode in use (System > Display), whose filler
+went over the renderers' modes only (NTM-3D: full width "is only under
+the preferred mode").
+
+CDisplaySettings::SettingOptionsStereoscopicModesFiller() names it after
+side by side where the window system offers it, as the other lists do;
+not where side by side is in use and already goes out so, as the entry
+of the mode in use names it. The pseudo mode is no renderer's mode, so a
+choice of it in that list (or by JSON-RPC) is not applied as a mode:
+CStereoscopicsManager::OnSettingChanged() takes it as the user's choice
+in the list of 3D modes (SetStereoModeByUser()), on the GUI thread once
+the change of the setting is over, and SetStereoMode() sets the setting
+to the layout it draws, side by side.
+
+Fixes: cdead7b ([guilib] 3D: interlaced for passive TVs and side by side with each eye whole)
+---
+ xbmc/guilib/StereoscopicsManager.cpp | 28 ++++++++++++++++++++++++++++
+ xbmc/guilib/StereoscopicsManager.h   |  2 ++
+ xbmc/settings/DisplaySettings.cpp    | 11 +++++++++++
+ 3 files changed, 41 insertions(+)
+
+diff --git a/xbmc/guilib/StereoscopicsManager.cpp b/xbmc/guilib/StereoscopicsManager.cpp
+index 5654d817d4105593766281c985c02a0f860dbd10..89cf66af5c9dcb8cd5bef7abf02c1bd0493003c5 100644
+--- a/xbmc/guilib/StereoscopicsManager.cpp
++++ b/xbmc/guilib/StereoscopicsManager.cpp
+@@ -44,6 +44,15 @@
+ #include <stdlib.h>
+ #include <utility>
+ 
++namespace
++{
++// Hades: a step that CStereoscopicsManager takes on the GUI thread once what asked for it is over
++// (OnMessage()), as its param1
++constexpr int GUI_MSG_HADES_STEREO = GUI_MSG_USER + 0x7a3;
++//! side by side with each eye whole chosen in the list of the mode in use (OnSettingChanged())
++constexpr int STEREO_STEP_WHOLE_EYES_CHOSEN = 1;
++} // namespace
++
+ struct StereoModeMap
+ {
+   const char* name;
+@@ -505,6 +514,20 @@ void CStereoscopicsManager::OnSettingChanged(const std::shared_ptr<const CSettin
+ 
+   if (settingId == CSettings::SETTING_VIDEOSCREEN_STEREOSCOPICMODE)
+   {
++    // Hades: side by side with each eye whole chosen in the list of the mode in use, or by JSON-RPC
++    // (CDisplaySettings::SettingOptionsStereoscopicModesFiller()): the choice of the user that it is
++    // in the list of 3D modes (SetStereoModeByUser()), made on the GUI thread once this change is
++    // over. SetStereoMode() sets the setting to the layout it draws, side by side; no mode is applied
++    // for the pseudo mode, which no renderer knows.
++    if (!m_settingFromHere && GetStereoMode() == RenderStereoMode::SPLIT_VERTICAL_FULL)
++    {
++      CLog::Log(LOGDEBUG, "StereoscopicsManager: side by side with each eye whole chosen in the "
++                          "setting of the mode in use");
++      if (CGUIComponent* gui = CServiceBroker::GetGUI())
++        gui->GetWindowManager().SendThreadMessage(
++            CGUIMessage(GUI_MSG_HADES_STEREO, 0, 0, STEREO_STEP_WHOLE_EYES_CHOSEN));
++      return;
++    }
+     // Hades: a mode set elsewhere than SetStereoMode() (the list of the current mode, JSON-RPC) asks
+     // for no output of side by side with each eye whole
+     if (!m_settingFromHere && m_wholeEyesAsked)
+@@ -535,6 +558,11 @@ bool CStereoscopicsManager::OnMessage(CGUIMessage &message)
+   case GUI_MSG_PLAYLISTPLAYER_STOPPED:
+     OnPlaybackStopped();
+     break;
++  // Hades: a step left to the GUI thread (GUI_MSG_HADES_STEREO)
++  case GUI_MSG_HADES_STEREO:
++    if (message.GetParam1() == STEREO_STEP_WHOLE_EYES_CHOSEN)
++      SetStereoModeByUser(RenderStereoMode::SPLIT_VERTICAL_FULL);
++    return true;
+   }
+ 
+   return false;
+diff --git a/xbmc/guilib/StereoscopicsManager.h b/xbmc/guilib/StereoscopicsManager.h
+index 78e0fcff129d994d0864fe6904abe79f14d69ff6..c6aef41ff1ff9f370093263d9fd377a47764e19f 100644
+--- a/xbmc/guilib/StereoscopicsManager.h
++++ b/xbmc/guilib/StereoscopicsManager.h
+@@ -50,6 +50,8 @@ public:
+   //! Hades: the name of the mode in use as it goes to the display (LabelOfOutput()): the notification,
+   //! the list of the setting and JSON-RPC name it the same way
+   std::string GetLabelOfModeInUse() const;
++  //! Hades: side by side in use goes out with each eye whole (LabelOfOutput() names it so)
++  bool WholeEyesShown() const { return m_wholeEyesShown; }
+ 
+   void SetStereoMode(const RenderStereoMode mode);
+ 
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index e10f9d790329b8fbd0a5c0daf5fe9622d4a45bec..7cf9806f3b99b076dddf3478bb9786a0d01e7937 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -1286,6 +1286,17 @@ void CDisplaySettings::SettingOptionsStereoscopicModesFiller(
+         list.emplace_back(mode == inUse ? stereoscopicsManager.GetLabelOfModeInUse()
+                                         : stereoscopicsManager.GetLabelForStereoMode(mode),
+                           i);
++      // Hades: side by side with each eye whole after side by side, where the window system has it,
++      // as in the list of 3D modes and of the preferred mode: choosing it here is that choice of the
++      // user (CStereoscopicsManager::OnSettingChanged()). Not where side by side is in use and goes
++      // out so already: its entry names it (GetLabelOfModeInUse()).
++      if (mode == RenderStereoMode::SPLIT_VERTICAL &&
++          CServiceBroker::GetWinSystem()->OffersStereoWholeEyes() &&
++          CServiceBroker::GetRenderSystem()->SupportsStereo(mode) &&
++          !(inUse == mode && stereoscopicsManager.WholeEyesShown()))
++        list.emplace_back(
++            stereoscopicsManager.GetLabelForStereoMode(RenderStereoMode::SPLIT_VERTICAL_FULL),
++            static_cast<int>(RenderStereoMode::SPLIT_VERTICAL_FULL));
+     }
+   }
+ }

@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:45:53 +0000
+Subject: [PATCH] [Hades][windowing] DVBridge: draw into the window where Kodi
+ allocates its buffers
+
+The bridge draws a reconstructed, mapped or upscaled picture only into
+the window, never into a capture: RenderDVConversion(),
+RenderPlainMapping() and RenderUpscaled() returned -1 unless framebuffer
+0 was bound, and copied their pictures to framebuffer 0. Where Kodi
+allocates the buffers that go out itself (COwnScanout: video of more
+than 8 bits on nvidia-drm whose EGL offers no window of them, the 580
+driver), the window is the framebuffer of those buffers
+(KODI::RENDERING::OutputFramebuffer()), so every picture was refused:
+after two seconds of them the video played as Kodi plays it. For a
+Dolby Vision stream whose base layer is no picture by itself (profile 5,
+or 20 with base layer compatibility 0) that is a picture in the wrong
+colours (NTM-3D, GTX 1080 with the 580 driver, an MV-HEVC Dolby Vision
+film: "the MV-HEVC DV files play in OU and the wrong colors"; kodi.log:
+own AB30 buffers started, then "Dolby Vision is not reconstructed ...
+its pictures could not be reconstructed", twice, each time about five
+seconds after the bridge started). It is the same in 2D on that driver.
+
+The three ways the bridge draws, and the renderer's checks for the 3D
+LUT of the display and for the HDR10+ metadata of a frame, now take the
+output framebuffer as the window. It is 0 wherever the window goes out,
+so nothing changes there; a capture still binds a framebuffer of its
+own and is still refused. The copy already takes a framebuffer object
+(dvbridge_gl_copy_levels(), dvbridge_gl_copy_area()), and Kodi's own
+framebuffer holds its rows as the window does (the plane or the GPU
+flips them as the frame goes out, COwnScanout).
+
+Fixes: 613b9aa (rendering: the framebuffer that stands for the window, bound where code went back to 0)
+---
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  6 ++--
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 28 ++++++++++++-------
+ 2 files changed, 22 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index fe9ebf099dfb8e79650c2e83aee6280bb032de51..25a23f102acb8287b25bf5f7f4e9879f0e18dea8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -17,6 +17,7 @@
+ #include "cores/IPlayer.h"
+ #include "guilib/Texture.h"
+ #include "network/ProjectorFeed.h"
++#include "rendering/OutputFramebuffer.h"
+ #include "rendering/GLExtensions.h"
+ #include "rendering/MatrixGL.h"
+ #include "rendering/capture/CaptureOwnSize.h"
+@@ -1575,7 +1576,8 @@ void CLinuxRendererGLES::Lut3dTake()
+   // as the bridges draw none there (they draw into the window alone), and nothing is said of it
+   GLint target = 0;
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
+-  if (!window || target != 0)
++  // (the window: the framebuffer that stands for it, KODI::RENDERING::OutputFramebuffer())
++  if (!window || target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+   {
+     m_lut3d.SetSignal(!m_fullRange, false);
+     return;
+@@ -3020,7 +3022,7 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     {
+       GLint target = 0;
+       glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
+-      if (target == 0)
++      if (target == static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+       {
+         CServiceBroker::GetWinSystem()->SetHDR10Plus(std::nullopt);
+         m_dvPlusQueued = false;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index dc73a7c9a27a92466006a1b3d46766c7baea8367..44b103f64175c88294416b83dad63fea3971cf11 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -53,6 +53,7 @@
+ #include "messaging/helpers/DialogHelper.h"
+ #include "network/ProjectorControl.h"
+ #include "network/ProjectorFeed.h"
++#include "rendering/OutputFramebuffer.h"
+ #include "rendering/MatrixGL.h"
+ #include "rendering/gles/GuiCompositeClear.h"
+ #include "rendering/gles/GuiCompositeShaderGLES.h"
+@@ -6066,10 +6067,12 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   view.dst_width = place.dstWidth;
+   view.dst_height = place.dstHeight;
+ 
+-  // Only into the window, whose size and rows are known here.
++  // Only into the window, whose size and rows are known here: the framebuffer that stands for it
++  // (KODI::RENDERING::OutputFramebuffer(), Kodi's own where it allocates the buffers that go out,
++  // COwnScanout), not a capture's.
+   GLint target = 0;
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
+-  if (target != 0)
++  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+     return -1;
+   if (!ConversionBridge(true))
+     return -1;
+@@ -6080,7 +6083,7 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // mapped to the display as the output was told when the renderer was configured
+   m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
+   // Hades: kept in the form that the copy into the window needs (dvbridge_render_hdr10_store())
+-  m_dvConvertBridge->SetConversionTarget(0, UseLimitedColor());
++  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
+   // Hades: at the fidelity step-down level of its format, where the GPU cannot keep up (CDVConvertStep: the level 0,
+   // the faithful picture, where it keeps up); the GPU times of the pictures before it taken first
+   ConvTimerCollect();
+@@ -6116,7 +6119,8 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   if ((!reconstructed &&
+        (m_stereoRole != KODI::UTILS::STEREO3D::Role::NONE ||
+         !DVBRIDGE::ConversionRepeats(m_dvConvertBridge->ConvertedEpoch() == epoch, showsBase))) ||
+-      !m_dvConvertBridge->CopyConversion(0, m_nWidth, m_nHeight, UseLimitedColor(), &area))
++      !m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
++                                         m_nHeight, UseLimitedColor(), &area))
+   {
+     if (KODI::UTILS::STEREO3D::TimerEnds(m_stereoRole))
+       ConvTimerMark(false);
+@@ -6225,14 +6229,15 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   view.dst_height = place.dstHeight;
+   GLint target = 0;
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
+-  if (target != 0)
++  // (the window: OutputFramebuffer(), as RenderDVConversion())
++  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+     return -1;
+   if (!ConversionBridge(false))
+     return -1;
+   // Hades: the GPU time of its passes (ConversionPassTimes())
+   ConversionPassTimes(false);
+   m_dvConvertBridge->SetConversionMapping(m_dvConvertMapping);
+-  m_dvConvertBridge->SetConversionTarget(0, UseLimitedColor());
++  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
+   // Hades: adapted to the display (an HDR10 target): what it costs, in the line of every 10 s
+   const bool adapted = m_dvConvertMapping.enabled &&
+                        m_dvConvertMapping.target == DVBRIDGE_HDR10_TARGET_HDR10;
+@@ -6271,7 +6276,8 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   const dvbridge_gl_rect area{place.dstX, place.dstY, place.dstWidth, place.dstHeight};
+   const bool copied =
+       (mapped || m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE) &&
+-      m_dvConvertBridge->CopyConversion(0, m_nWidth, m_nHeight, UseLimitedColor(), &area);
++      m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
++                                        m_nHeight, UseLimitedColor(), &area);
+   if (adapted)
+   {
+     Hdr10AdaptTimerMark(false);
+@@ -6423,14 +6429,15 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   view.dst_height = place.dstHeight;
+   GLint target = 0;
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
+-  if (target != 0)
++  // (the window: OutputFramebuffer(), as RenderDVConversion())
++  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+     return -1;
+   if (!ConversionBridge(false))
+     return -1;
+   // Hades: the GPU time of its passes (ConversionPassTimes())
+   ConversionPassTimes(false);
+   m_dvConvertBridge->SetConversionMapping(dvbridge_hdr10_mapping{});
+-  m_dvConvertBridge->SetConversionTarget(0, UseLimitedColor());
++  m_dvConvertBridge->SetConversionTarget(KODI::RENDERING::OutputFramebuffer(), UseLimitedColor());
+   if (!BridgeUpscaler())
+     return -1;
+   Hdr10AdaptTimerCollect(m_upscaleStats);
+@@ -6449,7 +6456,8 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   // ... or the picture before it, drawn whole, where this one could not be (none: Kodi draws it)
+   const dvbridge_gl_rect area{place.dstX, place.dstY, place.dstWidth, place.dstHeight};
+   const bool copied =
+-      m_dvConvertBridge->CopyConversion(0, m_nWidth, m_nHeight, UseLimitedColor(), &area);
++      m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
++                                        m_nHeight, UseLimitedColor(), &area);
+   Hdr10AdaptTimerMark(false);
+   ++(!copied ? m_upscaleStats.notMapped : drawn ? m_upscaleStats.mapped : m_upscaleStats.kept);
+   // its shaders failed on this GPU: the bridge drew the picture without them; the renderer goes on in

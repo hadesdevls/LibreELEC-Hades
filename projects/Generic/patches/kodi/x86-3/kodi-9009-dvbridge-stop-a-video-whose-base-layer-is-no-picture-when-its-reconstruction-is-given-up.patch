@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 06:11:25 +0000
+Subject: [PATCH] [Hades][DVBridge] Stop a video whose base layer is no picture
+ when its reconstruction is given up
+
+When the bridge cannot draw the pictures of a Dolby Vision stream it
+rebuilds (two seconds of film of failures in
+CLinuxRendererGLES::Render(), an output that did not take the
+signalling of a picture rebuilt for it in Configure(), or the decoder's
+"the output did not take HDR10, and this stream is not rebuilt for
+SDR"), DVBRIDGE::ConversionFailed() disabled the reconstruction for the
+rest of the video and it played "as Kodi plays it". For a stream whose
+base layer is no picture by itself (profile 5; profile 10 and 20 with
+compatibility 0: IPTPQc2 with reshaping) that is its base layer drawn
+as PQ YCbCr, green and purple, for the rest of the film: the colours
+the choice of output never offers for such a stream
+(OutputChoiceOffered()). A 3D tester's profile 20 film hit it: "Dolby
+Vision is not reconstructed ... (its pictures could not be
+reconstructed); it plays as Kodi plays it", then "drawn by Kodi's own
+shaders, an eye at a time".
+
+What there is to show instead, read from the code:
+- the last picture rebuilt (DVBRIDGE::ConversionRepeats()): already what
+  stands in for a failed picture of such a stream; for the rest of the
+  film it is a still while the sound goes on, which hides the fault;
+- the bridge's plain mapping (RenderPlainMapping(),
+  PlainMappingEligible()): it maps a base layer that is a picture, and
+  refuses one that is not (the same IPTPQc2);
+- Kodi's own tone mapping: it takes the base layer as PQ YCbCr, so the
+  colours are wrong all the same;
+- stopping the video with a notification: nothing false is shown, no
+  black screen stays, the place is kept for a new attempt.
+
+So DVBRIDGE::ConversionGivenUpOf() decides it, from the same knowledge
+that ConversionShowsBase() has (BaseLayerIsKnownPicture(): a stream
+whose profile is not known may be profile 5): where the base layer is
+a picture by itself, the video plays as Kodi plays it, as before;
+where it is not, CWinSystemGbmGLESContext::DisableDVConversion() keeps
+the bridge (the last picture rebuilt stays where nothing else is, and
+every later picture is still tried), logs one ERROR line with the
+reason, profile and compatibility, shows a notification and posts
+TMSG_MEDIA_STOP, once per video. Every caller of ConversionFailed() and
+of RefuseDVConversionHdr10()'s fallback goes through it. A renderer that
+Configure() left without the bridge for that video draws nothing
+meanwhile (DVBRIDGE::ConversionWithheld()), never the base layer.
+
+New string 63841 (Estuary 55841), English first, then es_es, es_ar,
+es_mx.
+
+Fixes: 8418c08 (dvbridge: send Dolby Vision as HDR10 where it cannot be sent natively)
+---
+ .../resources/strings.po                      |  8 +++++
+ .../resource.language.en_gb/strings.po        |  5 +++
+ .../resource.language.es_ar/strings.po        |  5 +++
+ .../resource.language.es_es/strings.po        |  5 +++
+ .../resource.language.es_mx/strings.po        |  5 +++
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        | 34 ++++++++++++++++++-
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  9 +++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 27 +++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  6 +++-
+ 9 files changed, 102 insertions(+), 2 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 0f0eca2e847a6729b57dc6d187b6d588a6b239db..40cb0785b878d387cba0834c1d1c71f218d3a0db 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29388,3 +29388,11 @@ msgstr ""
+ msgctxt "#63820"
+ msgid "Dolby Vision plays as HDR10 here: the last check of the Dolby Vision output found that this graphics card changes the picture on this output. To check it again: LibreELEC settings > System > Check this setup > Check the Dolby Vision output."
+ msgstr ""
++
++#. Hades: notification when the reconstruction of a Dolby Vision video whose base layer is no picture by itself
++#. (profile 5, profile 20 with base layer compatibility 0) is given up: the video stops instead of playing in the
++#. wrong colours (the details are in the log); translated in Estuary (#55841)
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#63841"
++msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index cb43eea859f65b25d6ebae9d37d2ea379262797c..5f68f1cff8a16e3f7bfbc9edd86c37d914b829b4 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7268,3 +7268,8 @@ msgstr ""
+ msgctxt "#55820"
+ msgid "Dolby Vision plays as HDR10 here: the last check of the Dolby Vision output found that this graphics card changes the picture on this output. To check it again: LibreELEC settings > System > Check this setup > Check the Dolby Vision output."
+ msgstr ""
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55841"
++msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 8f42e1d5e6281ead979a14b2021b9ae003c4e947..d648f2d081c1f4f51abca9a158866e9a4330f2b0 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -7072,3 +7072,8 @@ msgstr "Los patrones de prueba no están en este sistema."
+ msgctxt "#55820"
+ msgid "Dolby Vision plays as HDR10 here: the last check of the Dolby Vision output found that this graphics card changes the picture on this output. To check it again: LibreELEC settings > System > Check this setup > Check the Dolby Vision output."
+ msgstr "Dolby Vision se reproduce aquí como HDR10: la última comprobación de la salida Dolby Vision encontró que esta tarjeta gráfica cambia la imagen en esta salida. Para comprobarlo de nuevo: Ajustes de LibreELEC > Sistema > Comprobar imagen y sonido > Comprobar la salida Dolby Vision."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55841"
++msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
++msgstr "Este video Dolby Vision se detuvo: su imagen no se pudo reconstruir en esta salida y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 2735ccf104424b40f25727af3ddf3316e60b5d5e..db688a7a46b71ebe1de8cdb0f19fb304c1626d3a 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -7080,3 +7080,8 @@ msgstr "Los patrones de prueba no están en este sistema."
+ msgctxt "#55820"
+ msgid "Dolby Vision plays as HDR10 here: the last check of the Dolby Vision output found that this graphics card changes the picture on this output. To check it again: LibreELEC settings > System > Check this setup > Check the Dolby Vision output."
+ msgstr "Dolby Vision se reproduce aquí como HDR10: la última comprobación de la salida Dolby Vision encontró que esta tarjeta gráfica cambia la imagen en esta salida. Para comprobarlo de nuevo: Ajustes de LibreELEC > Sistema > Comprobar imagen y sonido > Comprobar la salida Dolby Vision."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55841"
++msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
++msgstr "Este vídeo Dolby Vision se ha detenido: su imagen no se pudo reconstruir en esta salida y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index d4547945704d952a64320195456d359496111823..95a498ff3af739c087f66a7b29e2df044cecf1c8 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -7080,3 +7080,8 @@ msgstr "Los patrones de prueba no están en este sistema."
+ msgctxt "#55820"
+ msgid "Dolby Vision plays as HDR10 here: the last check of the Dolby Vision output found that this graphics card changes the picture on this output. To check it again: LibreELEC settings > System > Check this setup > Check the Dolby Vision output."
+ msgstr "Dolby Vision se reproduce aquí como HDR10: la última comprobación de la salida Dolby Vision encontró que esta tarjeta gráfica cambia la imagen en esta salida. Para comprobarlo de nuevo: Ajustes de LibreELEC > Sistema > Comprobar imagen y sonido > Comprobar la salida Dolby Vision."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#55841"
++msgid "This Dolby Vision video was stopped: its picture could not be rebuilt on this output, and without that its colours would be wrong. The details are in the log."
++msgstr "Este video Dolby Vision se detuvo: su imagen no se pudo reconstruir en esta salida y, sin eso, sus colores serían incorrectos. Los detalles están en el registro."
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 03cb9f4ed477f81a3240076bf300521afc6ee596..ae72934f4067fc63a0bc8082affd91a25dc2f5e3 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -1382,6 +1382,34 @@ constexpr bool ConversionRepeats(bool sameRun, bool showsBase)
+   return sameRun || !showsBase;
+ }
+ 
++/*!
++ * \brief Hades: what follows where the reconstruction of a Dolby Vision stream is given up in a video
++ *        (ConversionFailed(): two seconds of film of pictures that could not be reconstructed, an
++ *        output that did not take what they were rebuilt for)
++ *
++ * Where its base layer is a picture by itself (BaseLayerIsKnownPicture(): HDR10, SDR or HLG), the
++ * video plays as Kodi plays it, from that picture. Where it is not (profile 5, profile 10 and 20
++ * with compatibility 0: IPTPQc2 with reshaping) or that is not known, Kodi's way would show the base
++ * layer in the wrong colours (green and purple) for the rest of the video, the colours that the
++ * choice of output never offers for such a stream (OutputChoiceOffered()): the bridge is kept, the
++ * last picture rebuilt stays where nothing else is, the base layer is never drawn, and the video
++ * stops with a notification, the place kept. Neither a picture in false colours nor a video that
++ * goes on as a still or a black screen.
++ * \param profile the profile of the stream (0 where it is not known)
++ * \param compatibility its base layer signal compatibility
++ */
++enum class ConversionGivenUp
++{
++  AS_KODI_PLAYS_IT, //!< the base layer, a picture by itself, drawn by Kodi's own way
++  STOPPED, //!< the video stops: no picture of it can be shown in its colours
++};
++
++constexpr ConversionGivenUp ConversionGivenUpOf(int profile, int compatibility)
++{
++  return BaseLayerIsKnownPicture(profile, compatibility) ? ConversionGivenUp::AS_KODI_PLAYS_IT
++                                                         : ConversionGivenUp::STOPPED;
++}
++
+ //! Hades: what the picture of a Dolby Vision stream that is not sent natively is reconstructed for
+ enum class ConversionTarget
+ {
+@@ -1685,8 +1713,12 @@ bool Stereo3DAsSdrOf(const CDVDStreamInfo& stream);
+ //! what it was decoded for (HDR10, or SDR: VideoPicture::doviConvertSdr, and then, Hades, by the
+ //! tone mapping method of its video now: SdrConversionHolds()).
+ bool WantsConversion(const VideoPicture* picture, int toneMapMethod);
+-//! Such pictures could not be shown (the renderer says so): not tried again in this video.
++//! Such pictures could not be shown (the renderer says so): not tried again in this video. Hades:
++//! where the base layer is no picture by itself, the video stops instead (ConversionGivenUpOf()).
+ void ConversionFailed(const char* reason);
++//! Hades: ... it was given up in this video where its base layer is no picture by itself: the video
++//! is stopping, and no renderer draws that base layer meanwhile (CLinuxRendererGLES::Render())
++bool ConversionWithheld();
+ //! Hades: the output did not take HDR10 for a picture rebuilt for it: rebuilt for SDR from there on
+ //! where that can be (CWinSystemGbmGLESContext::RefuseDVConversionHdr10()), else as ConversionFailed()
+ void ConversionHdr10Refused(const char* reason);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 25a23f102acb8287b25bf5f7f4e9879f0e18dea8..aa871b91398836b3da83126a0f5cacd39eeb9dee 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -3052,6 +3052,15 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+       return true;
+     }
+   }
++  // Hades: the reconstruction was given up in this video and its base layer is no picture by itself
++  // (DVBRIDGE::ConversionGivenUpOf()): the video is stopping, and a renderer configured without the
++  // bridge meanwhile (Configure(): the output did not take the signalling of the picture rebuilt)
++  // does not draw that base layer in the wrong colours
++  else if (DVBRIDGE::ConversionWithheld())
++  {
++    AfterRenderHook(index);
++    return false;
++  }
+   if (m_plainMap)
+   {
+     // Hades: mapped to SDR by the bridge. A picture that cannot be mapped shows the last one that
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 44b103f64175c88294416b83dad63fea3971cf11..7ef9b289979ec151234d71276cdff0252be089d9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4568,6 +4568,12 @@ void DVBRIDGE::ConversionFailed(const char* reason)
+     window->DisableDVConversion(reason);
+ }
+ 
++bool DVBRIDGE::ConversionWithheld()
++{
++  const auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  return window && window->DVConversionWithheld();
++}
++
+ void DVBRIDGE::ConversionHdr10Refused(const char* reason)
+ {
+   if (auto* window = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
+@@ -5023,6 +5029,7 @@ void CWinSystemGbmGLESContext::DVConversionNewVideo()
+   // mapping method of a reference display; the same bridge, OpenGL ES 3 too)
+   m_dvConvertSdr = m_renderableType == EGL_OPENGL_ES3_BIT && !m_dvConvertDisplay;
+   m_dvConvertDisabled = false;
++  m_dvConvertWithheld = false;
+   m_dvConvertHdr10Refused = false;
+   m_plainDisabled = false;
+   // Hades: "Play HDR videos as SDR" (videoscreen.hadeshdrassdr) as it is now, for this video: only
+@@ -5406,6 +5413,26 @@ void CWinSystemGbmGLESContext::ProbeOutputDepth()
+ 
+ void CWinSystemGbmGLESContext::DisableDVConversion(const char* reason)
+ {
++  // Hades: a base layer that is no picture by itself (profile 5, 10 and 20 with compatibility 0) or
++  // whose kind is not known is never played as Kodi plays it, in false colours: the bridge stays,
++  // the renderer draws nothing of the base layer, and the video stops, once (ConversionGivenUpOf())
++  const int profile = g_dvStreamProfile;
++  const int compatibility = g_dvStreamCompatibility;
++  if (DVBRIDGE::ConversionGivenUpOf(profile, compatibility) == DVBRIDGE::ConversionGivenUp::STOPPED)
++  {
++    if (!m_dvConvertWithheld.exchange(true))
++    {
++      CLog::Log(LOGERROR,
++                "DVBridge: Dolby Vision is not reconstructed in this video ({}), and its base layer "
++                "is no picture by itself (profile {}, base layer compatibility {}): it is not "
++                "played as Kodi plays it, in the wrong colours; the video stops, its place kept",
++                reason, profile, compatibility);
++      CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Error, "Dolby Vision",
++                                            CGUIUtils::GetHadesString(63841, 55841), 15000);
++      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_STOP);
++    }
++    return;
++  }
+   if (!m_dvConvertDisabled.exchange(true))
+     CLog::Log(LOGWARNING,
+               "DVBridge: Dolby Vision is not reconstructed (for output as HDR10, or mapped to SDR) "
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index ecc4af12a280a635bd88ce5d81ae0e1b8c4d59ca..9852c73bc999c682f8ad66cc2605eeaa7f8521ab 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -465,8 +465,11 @@ public:
+   void SceneOf(const CDVBridgeGLES::Layer& layer, dvbridge_plain& plain);
+   //! No renderer draws that way any more: what it took is given back (render thread)
+   void EndDVConversion();
+-  //! It failed: not used again in this video (any thread)
++  //! It failed: not used again in this video (any thread). Hades: where the base layer of the stream
++  //! is no picture by itself, it is kept and the video stops (DVBRIDGE::ConversionGivenUpOf())
+   void DisableDVConversion(const char* reason);
++  //! Hades: ... that happened in this video (DVBRIDGE::ConversionWithheld())
++  bool DVConversionWithheld() const { return m_dvConvertWithheld; }
+   //! Hades: the output did not take HDR10 for a picture rebuilt for it: the pictures that follow are
+   //! rebuilt for SDR where that can be done (OpenGL ES 3; the decoder decides it for its stream,
+   //! DVBRIDGE::ConversionTargetOf()), and the conversion is given up only where it cannot (any
+@@ -977,6 +980,7 @@ private:
+   //! where it cannot be (render thread)
+   CDVBridgeGLES* ConversionBridge(bool dolbyVision);
+   std::atomic<bool> m_dvConvertDisabled{false};
++  std::atomic<bool> m_dvConvertWithheld{false}; //!< see DisableDVConversion()
+   std::atomic<bool> m_dvConvertHdr10Refused{false}; //!< see RefuseDVConversionHdr10()
+   std::atomic<bool> m_dvConvertDisplay{false}; //!< see SupportsDVConversion()
+   std::atomic<bool> m_dvConvertSdr{false}; //!< see SupportsDVConversionToSdr()

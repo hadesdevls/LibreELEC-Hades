@@ -150,7 +150,8 @@ int main()
   const std::string sink = Read(K + "/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp");
   const size_t pack = sink.find("        m_packer->Pack(m_sinkFormat.m_streamInfo, buffer[0], frames);");
   const size_t write = sink.find("    written = m_sink->AddPackets(buffer, maxFrames, totalFrames - frames);");
-  const size_t told = sink.find("    m_stats->UpdateSinkDelay(status, counted ? 1 : 0);");
+  // (1.3: with the frames of the device that are not the stream's, ownLeft())
+  const size_t told = sink.find("    m_stats->UpdateSinkDelay(status, counted ? 1 : 0, ownLeft(0));");
   expect(pack != std::string::npos && write != std::string::npos && told != std::string::npos && pack < write &&
              write < told,
          "ActiveAESink.cpp: a packet is packed whole, written, and only then the device's delay told");
@@ -162,7 +163,10 @@ int main()
                  "m_nextPts = packet.pts;\n      }") != std::string::npos &&
              pt.find("    else\n    {\n      m_nextPts = packet.pts;\n    }") != std::string::npos,
          "DVDAudioCodecPassthrough.cpp: a frame that the parser hands over a packet later takes its own packet's time");
-  expect(pt.find("  frame.pts = m_currentPts;\n  m_currentPts = DVD_NOPTS_VALUE;") != std::string::npos,
+  // (1.3: a frame of TrueHD takes the time of its own first unit, m_trueHDPts; the others the time kept)
+  expect(pt.find("  frame.pts = frame.format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD ? m_trueHDPts\n"
+                 "                                                                                    : m_currentPts;\n"
+                 "  m_currentPts = DVD_NOPTS_VALUE;") != std::string::npos,
          "DVDAudioCodecPassthrough.cpp: each frame given takes the time kept for it, once");
 
   if (failed)

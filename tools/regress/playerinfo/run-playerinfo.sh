@@ -284,7 +284,8 @@ stage_settings() {
   v=$(rg_pass "$L" '^SETTINGS-LAYOUT ALL PASSED')
   rg_item settings-layout "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok' "$L") checks ok"
   # its other direction: a setting of 1.1 gone, the setting of Kodi back where it was, a child before its parent, an
-  # override file that names a setting where it no longer is, a translation missing
+  # override file that names a setting where it no longer is, a translation missing, the categories of 1.3 out of order
+  # or not mapped
   st_mutant gone $X "import re; t = re.sub(r'\n[ \t]*<setting id=\"videoscreen.hadesdvmenus\".*?</setting>', '', t, count=1, flags=re.S)" \
     "a copy without the setting Dolby Vision for the menus (the value of 1.1 would be lost)"
   st_mutant back $X "t = t.replace('label=\"13436\" help=\"62502\"', 'label=\"13436\" help=\"36299\"', 1)" \
@@ -293,6 +294,11 @@ stage_settings() {
     "a copy where Play HDR videos as SDR hangs from a setting of a later group"
   st_mutant unmapped xbmc/settings/dialogs/GUIDialogSettingsBase.cpp "t = t.replace('if (labelId == 62082 || labelId == 62083)', 'if (labelId == -62082)', 1)" \
     "a copy where the upscalers AiUpscale (film) and (animation) are not mapped to Estuary (English in Spanish)"
+  # (1.3: the categories of Hades for the picture after Display, and their strings, which are past 62999)
+  st_mutant categories $X "a = t.index('<category id=\"hdr\"'); b = t.index('<category id=\"projector\"'); c = t.index('<category id=\"picturecalibration\"'); t = t[:a] + t[b:c] + t[a:b] + t[c:]" \
+    "a copy where the category Projector comes before HDR"
+  st_mutant unmapped-category xbmc/settings/dialogs/GUIDialogSettingsBase.cpp "t = t.replace('if ((labelId >= 63700 && labelId <= 63707) ||', 'if ((labelId >= 63700 && labelId <= 63699) ||', 1)" \
+    "a copy where the names and help of the categories Dolby Vision, HDR, Projector and Picture calibration are not mapped to Estuary"
   cat > "$RG_W/override-old-place.xml" <<'XML'
 <?xml version="1.0" encoding="utf-8" ?>
 <settings version="1">

@@ -1,0 +1,986 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 16:21:36 +0000
+Subject: [PATCH] [Hades][videoplayer] HDR10, HDR10+ and HLG sent as Dolby
+ Vision for AV1 too
+
+HDR10 measured as Dolby Vision (videoscreen.hadesdvfromhdr10), HDR10+ sent
+as Dolby Vision (videoscreen.hadesdvfromhdr10plusmode) and HLG as Dolby
+Vision (videoscreen.hadeshlgasdv) are decided in the demuxer from the first
+access units of a stream, read before they are decoded (CDVHdr10Plus). Only
+HEVC was read, so an AV1 HDR10 video always played as HDR10, whatever the
+settings said.
+
+The demuxer now reads the temporal units of AV1 too. A new header,
+utils/Av1Obu.h, walks the OBUs of the low-overhead format that Matroska,
+WebM, MP4 and IVF carry (extension headers, sizes in leb128, an OBU without
+a size field running to the end of the data), never reading past the data,
+and says what CDVHdr10Plus takes of an access unit: a picture (a frame
+header or a frame OBU of spatial layer 0), Dolby Vision (ITU-T T.35
+metadata of Dolby, provider 0x003B), the mastering display (a whole
+HDR_MDCV metadata OBU) and HDR10+ (ITU-T T.35 of SMPTE ST 2094-40, by the
+rule of CHevcSei::FindHdr10PlusSeiMessage(), from the country code on and
+without the trailing bits: the bytes that FFmpeg's AV1 readers give its
+decoders, so that MakesLevel1() and Judge() read them as they read those of
+HEVC). A malformed temporal unit has no picture: nothing is decided from
+it. CDVHdr10Plus::Reads() names the two codecs; the probe, the read-ahead
+for a file with the picture twice (FindHdr10Plus()) and the probe again
+after the user chooses another output (DVOutputChoiceChanged()) take both.
+The RPUs of an AV1 stream are not read for a record (no RPU probe runs on
+it, as before): they keep it from being measured or made Dolby Vision, and
+give a measured one back.
+
+A measured AV1 stream declares Dolby Vision profile 8.1, as a HEVC one
+does. The record is Hades' own and never reaches the display (native
+output is display-led: the InfoFrame and the metadata in the picture), and
+everything after the demuxer that tells a base layer of HDR10 knows it as
+8.1 (DVBRIDGE::BaseLayerIsHdr10(), HasHDR10DolbyVisionBaseLayer(), the
+player information): 10.1 would have sent an AV1 video another way than
+the same video in HEVC.
+
+The search for the Dolby Vision RPU of the label
+Player.Process(video.sidedata) (SIDEDATA::Av1DoviT35()) walks the OBUs
+with the same header now; it gives the same bytes as before on two million
+random temporal units.
+
+Dolby Vision of an AV1 stream's own with HDR10+ metadata of its own too
+(ProbeDualHdr10Plus()) stays HEVC only: its profile 10 is not one whose
+base layer the choice between the two takes for HDR10, so reading its
+HDR10+ would change nothing but the log.
+
+HEVC is read as before: the same function with the same length size.
+Tests: TestAv1Obu, TestDVHdr10Plus.
+---
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  38 ++-
+ .../VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp   |  20 ++
+ .../VideoPlayer/DVDDemuxers/DVHdr10Plus.h     |  32 ++-
+ .../DVDDemuxers/test/CMakeLists.txt           |   4 +
+ .../DVDDemuxers/test/TestDVHdr10Plus.cpp      | 152 ++++++++++++
+ xbmc/utils/Av1Obu.h                           | 195 +++++++++++++++
+ xbmc/utils/CMakeLists.txt                     |   1 +
+ xbmc/utils/SideData.h                         |  63 ++---
+ xbmc/utils/test/CMakeLists.txt                |   1 +
+ xbmc/utils/test/TestAv1Obu.cpp                | 226 ++++++++++++++++++
+ 10 files changed, 669 insertions(+), 63 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVHdr10Plus.cpp
+ create mode 100644 xbmc/utils/Av1Obu.h
+ create mode 100644 xbmc/utils/test/TestAv1Obu.cpp
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index b66fcbe3e56d2d17f87d355490a550315f1c6985..357e0ebf9daf42de4a1ad559a8c6caac1201efe6 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -1589,7 +1589,8 @@ void CDVDDemuxFFmpeg::LogDVNotJoined(const char* reason)
+ 
+ // A HEVC stream that no Dolby Vision record declares, and whose first packets bring an RPU: the
+ // RPU says what it is (CDVLayerMerge::RecordFromRpu()), and only what can be told for sure makes
+-// it Dolby Vision. A stream without one stays as it is: nothing of it changes.
++// it Dolby Vision. A stream without one stays as it is: nothing of it changes. (Hades: an AV1 stream,
++// which no RPU makes Dolby Vision here, is looked at for its HDR10, HDR10+ and HLG: ProbeHdr10Plus())
+ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+                                        int streamIdx,
+                                        const uint8_t* data,
+@@ -1600,7 +1601,7 @@ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+ 
+   // Hades: HDR10+ metadata of its own in a Dolby Vision stream (also the base track of two)
+   ProbeDualHdr10Plus(stream, streamIdx, data, size);
+-  if (!stream || stream->type != StreamType::VIDEO || stream->codec != AV_CODEC_ID_HEVC ||
++  if (!stream || stream->type != StreamType::VIDEO || !CDVHdr10Plus::Reads(stream->codec) ||
+       streamIdx == m_dvBaseIndex || streamIdx == m_dvEnhancementIndex || !data || size <= 0)
+     return;
+   unsigned int& probed = m_dvProbed[streamIdx];
+@@ -1617,9 +1618,14 @@ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+   ++probed;
+ 
+   const AVStream* avStream = m_pFormatContext->streams[streamIdx];
+-  dvbridge_rpu_probe probe;
+-  dvbridge_rpu_probe_packet(data, static_cast<size_t>(size),
+-                            CDVLayerMerge::LengthSize(avStream->codecpar), &probe);
++  // Hades: the RPUs of an AV1 stream (ITU-T T.35 metadata of Dolby) are not read for a record here:
++  // without one such a stream plays as it is, as before; they keep it from being measured or made
++  // Dolby Vision from its HDR10+ metadata, and give it back where it was made so
++  // (CDVHdr10Plus::AccessUnit::dolbyVision)
++  dvbridge_rpu_probe probe{};
++  if (stream->codec == AV_CODEC_ID_HEVC)
++    dvbridge_rpu_probe_packet(data, static_cast<size_t>(size),
++                              CDVLayerMerge::LengthSize(avStream->codecpar), &probe);
+   if (!probe.rpu)
+   {
+     // Hades: or its HDR10+ metadata are sent as Dolby Vision, or it is measured
+@@ -1666,6 +1672,9 @@ void CDVDDemuxFFmpeg::ProbeDualHdr10Plus(CDemuxStream* stream,
+                                          int size)
+ {
+   static constexpr unsigned int PROBED_PACKETS = 48;
++  // (HEVC only: the Dolby Vision of an AV1 stream is of profile 10, whose base layer the choice
++  // between the two does not take for HDR10 (DVBRIDGE::DualVerdictOf(), BaseLayerIsHdr10()): its
++  // HDR10+ metadata would change nothing but the log)
+   if (!stream || stream->type != StreamType::VIDEO || stream->codec != AV_CODEC_ID_HEVC ||
+       streamIdx == m_dvEnhancementIndex || !data || size <= 0)
+     return;
+@@ -1779,8 +1788,8 @@ std::string CDVDDemuxFFmpeg::FindHdr10Plus(int index, bool& seen)
+       static_cast<unsigned int>(index) >= m_pFormatContext->nb_streams)
+     return "not known (not read ahead: not a file read from its start by a plain input)";
+   const AVCodecParameters* par = m_pFormatContext->streams[index]->codecpar;
+-  if (par->codec_id != AV_CODEC_ID_HEVC)
+-    return "not known (not HEVC)";
++  if (!CDVHdr10Plus::Reads(par->codec_id))
++    return "not known (neither HEVC nor AV1)";
+   const int lengthSize = CDVLayerMerge::LengthSize(par);
+   unsigned int units = 0;
+   size_t bytes = 0;
+@@ -1802,7 +1811,8 @@ std::string CDVDDemuxFFmpeg::FindHdr10Plus(int index, bool& seen)
+     if (packet->stream_index != index || packet->size <= 0)
+       continue;
+     ++units;
+-    seen = !CDVHdr10Plus::Read(packet->data, static_cast<size_t>(packet->size), lengthSize)
++    seen = !CDVHdr10Plus::Read(par->codec_id, packet->data, static_cast<size_t>(packet->size),
++                               lengthSize)
+                 .t35.empty();
+   }
+   m_timeout.SetInfinite();
+@@ -1812,7 +1822,7 @@ std::string CDVDDemuxFFmpeg::FindHdr10Plus(int index, bool& seen)
+                                     units, m_prefetched.size(), bytes / 1024);
+ }
+ 
+-// Hades: a HEVC stream that no Dolby Vision record declares, whose packets bring no RPU, and whose HDR10+
++// Hades: a HEVC or AV1 stream that no Dolby Vision record declares, whose packets bring no RPU, and whose HDR10+
+ // metadata are to be sent as Dolby Vision (DVBRIDGE::Hdr10PlusAsDolbyVision(),
+ // videoscreen.hadesdvfromhdr10plusmode): the first access unit that can make it so (CDVHdr10Plus) makes it Dolby
+ // Vision of profile 8.1 from here on, and the decoder makes the metadata of each of its pictures from that
+@@ -1825,8 +1835,9 @@ void CDVDDemuxFFmpeg::ProbeHdr10Plus(CDemuxStream* stream,
+                                      unsigned int done)
+ {
+   const AVStream* avStream = m_pFormatContext->streams[streamIdx];
+-  const CDVHdr10Plus::AccessUnit unit = CDVHdr10Plus::Read(
+-      data, static_cast<size_t>(size), CDVLayerMerge::LengthSize(avStream->codecpar));
++  const CDVHdr10Plus::AccessUnit unit =
++      CDVHdr10Plus::Read(avStream->codecpar->codec_id, data, static_cast<size_t>(size),
++                         CDVLayerMerge::LengthSize(avStream->codecpar));
+   auto* video = static_cast<CDemuxStreamVideo*>(stream);
+   const bool containerMastering =
+       video->masteringMetaData && video->masteringMetaData->has_luminance;
+@@ -2093,9 +2104,10 @@ void CDVDDemuxFFmpeg::DVOutputChoiceChanged()
+       }
+       continue;
+     }
+-    // its own Dolby Vision (from the container or its RPUs), or not HEVC: not this demuxer's to make
++    // its own Dolby Vision (from the container or its RPUs), or of a codec whose access units are
++    // not read (neither HEVC nor AV1, CDVHdr10Plus::Reads()): not this demuxer's to make
+     if (video->hdr_type == StreamHdrType::HDR_TYPE_DOLBYVISION || video->dovi.dv_profile ||
+-        stream->codec != AV_CODEC_ID_HEVC || streamIdx == m_dvBaseIndex ||
++        !CDVHdr10Plus::Reads(stream->codec) || streamIdx == m_dvBaseIndex ||
+         streamIdx == m_dvEnhancementIndex)
+       continue;
+     if (measured || fromHdr10Plus || fromHlg)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp
+index 0a181c5aff53552721371ecab9d35075608ca3ad..16e45a85a5061c3b83befb6c0ac914390ff23cbe 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.cpp
+@@ -10,9 +10,11 @@
+ 
+ #include "DVLayerMerge.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++#include "utils/Av1Obu.h"
+ #include "utils/HevcSei.h"
+ 
+ #include <memory>
++#include <utility>
+ 
+ extern "C"
+ {
+@@ -78,6 +80,24 @@ CDVHdr10Plus::AccessUnit CDVHdr10Plus::Read(const uint8_t* data, size_t size, in
+   return au;
+ }
+ 
++CDVHdr10Plus::AccessUnit CDVHdr10Plus::Read(AVCodecID codec,
++                                            const uint8_t* data,
++                                            size_t size,
++                                            int lengthSize)
++{
++  if (codec == AV_CODEC_ID_HEVC)
++    return Read(data, size, lengthSize);
++  AccessUnit au;
++  if (codec != AV_CODEC_ID_AV1)
++    return au;
++  KODI::UTILS::AV1::TemporalUnit unit = KODI::UTILS::AV1::ReadTemporalUnit(data, size);
++  au.picture = unit.picture;
++  au.dolbyVision = unit.dolbyVision;
++  au.mastering = unit.mastering;
++  au.t35 = std::move(unit.hdr10Plus);
++  return au;
++}
++
+ bool CDVHdr10Plus::MakesLevel1(const std::vector<uint8_t>& t35)
+ {
+   // (FFmpeg's parser takes the payload after its header: the country code 0xB5, the provider code and the
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h
+index 46107f6711fdf6f3f2a2e8bdb99fc3eba8734228..b89a1ab8ded3c789eb4c7ed08f31788728bc81e6 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h
+@@ -21,8 +21,8 @@ extern "C"
+ 
+ /*!
+  * \brief Hades: HDR10+ sent as Dolby Vision (videoscreen.hadesdvfromhdr10plusmode): what an access unit of a HEVC
+- *        stream says of its HDR10+ metadata before it is decoded, whether such a stream can be sent so, and its
+- *        Dolby Vision record then
++ *        or AV1 stream says of its HDR10+ metadata before it is decoded, whether such a stream can be sent so, and
++ *        its Dolby Vision record then
+  *
+  * A stream that no Dolby Vision record declares, whose packets bring no RPU, and whose access units carry HDR10+
+  * metadata (the SEI of ITU-T T.35 for SMPTE ST 2094-40, read with CHevcSei) becomes Dolby Vision of profile 8.1
+@@ -31,23 +31,41 @@ extern "C"
+  * the container, or in an SEI of the access unit): the decoder then makes the metadata of each picture from its own
+  * HDR10+ metadata (dvbridge_hdr10plus_metadata()). A stream with a unit of an RPU or of an enhancement layer is
+  * left to the probe of Dolby Vision (CDVDDemuxFFmpeg::ProbeDolbyVision()): its own metadata always win.
++ *
++ * Hades: an AV1 stream the same, from the OBUs of its temporal units (KODI::UTILS::AV1::ReadTemporalUnit()):
++ * its HDR10+ metadata are those of ITU-T T.35 in a metadata OBU, the mastering display that of a metadata OBU
++ * of its own, and its Dolby Vision the ITU-T T.35 metadata of Dolby (its RPU).
+  */
+ class CDVHdr10Plus
+ {
+ public:
+   struct AccessUnit
+   {
+-    bool picture = false; //!< a unit of a coded picture (VCL, nuh_layer_id 0)
+-    bool dolbyVision = false; //!< a unit of type 62 or 63 (an RPU, or the enhancement layer)
+-    bool mastering = false; //!< an SEI of the mastering display colour volume (payload type 137)
++    //! a unit of a coded picture (VCL, nuh_layer_id 0); AV1: a frame header or a frame OBU of
++    //! spatial layer 0, in a temporal unit that is not malformed
++    bool picture = false;
++    //! a unit of type 62 or 63 (an RPU, or the enhancement layer); AV1: ITU-T T.35 metadata of Dolby
++    bool dolbyVision = false;
++    //! an SEI of the mastering display colour volume (payload type 137); AV1: a metadata OBU of it
++    bool mastering = false;
+     //! Hades: the preferred transfer characteristics of an alternative transfer characteristics SEI
+-    //! (payload type 147) of the access unit; -1 where it has none
++    //! (payload type 147) of the access unit; -1 where it has none (AV1 has no such message)
+     int alternativeTransfer = -1;
+-    //! the payload of the first HDR10+ SEI, from its country code on (CHevcSei::FindHdr10PlusSeiMessage())
++    //! the payload of the first HDR10+ SEI, from its country code on (CHevcSei::FindHdr10PlusSeiMessage());
++    //! AV1: of the first HDR10+ ITU-T T.35 metadata OBU, the same bytes (KODI::UTILS::AV1::TemporalUnit)
+     std::vector<uint8_t> t35;
+   };
+   //! \param lengthSize the bytes of the length before each unit (CDVLayerMerge::LengthSize()), 0 for start codes
+   static AccessUnit Read(const uint8_t* data, size_t size, int lengthSize);
++  //! Hades: the codecs whose access units Read() takes: HEVC and AV1
++  static constexpr bool Reads(AVCodecID codec)
++  {
++    return codec == AV_CODEC_ID_HEVC || codec == AV_CODEC_ID_AV1;
++  }
++  //! Hades: an access unit of a stream of that codec: of HEVC as Read() above, of AV1 a temporal unit
++  //! (KODI::UTILS::AV1::ReadTemporalUnit()); of any other codec nothing
++  //! \param lengthSize for HEVC only, as Read() above
++  static AccessUnit Read(AVCodecID codec, const uint8_t* data, size_t size, int lengthSize);
+ 
+   enum class Verdict
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/test/CMakeLists.txt
+index eb354e66e7443f339df4415436c5d03199dea5be..03e97abfdf99b6f9856eb91229be5c54e0e47a92 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/test/CMakeLists.txt
+@@ -2,4 +2,8 @@ set(SOURCES TestBlurayOffsetMetadata.cpp
+             TestDVDDemuxClient.cpp
+             TestDVDDemuxUtils.cpp)
+ 
++if(ENABLE_DVBRIDGE)
++  list(APPEND SOURCES TestDVHdr10Plus.cpp)
++endif()
++
+ core_add_test_library(dvddemuxers_test)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVHdr10Plus.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVHdr10Plus.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f09c4636823d20fefc3dfaaf658be3bf68542f8
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVHdr10Plus.cpp
+@@ -0,0 +1,152 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/VideoPlayer/DVDDemuxers/DVHdr10Plus.h"
++
++#include <cstdint>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++extern "C"
++{
++#include <libavutil/pixfmt.h>
++}
++
++namespace
++{
++using Bytes = std::vector<uint8_t>;
++
++// an AV1 temporal unit: a temporal delimiter, then its metadata OBUs, then a frame OBU
++Bytes Av1(std::initializer_list<Bytes> metadata, bool frame = true)
++{
++  Bytes data = {0x12, 0x00};
++  for (const Bytes& payload : metadata)
++  {
++    data.push_back(0x2a);
++    data.push_back(static_cast<uint8_t>(payload.size() + 1));
++    data.insert(data.end(), payload.begin(), payload.end());
++    data.push_back(0x80);
++  }
++  if (frame)
++    data.insert(data.end(), {0x32, 0x01, 0x00});
++  return data;
++}
++
++Bytes Mdcv()
++{
++  Bytes payload = {0x02};
++  payload.resize(25, 0x11);
++  return payload;
++}
++
++const Bytes HDR10PLUS_T35 = {0x04, 0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04, 0x01, 0x05, 0x06};
++const Bytes DOLBY_T35 = {0x04, 0xb5, 0x00, 0x3b, 0x00, 0x00, 0x08, 0x00, 0x01};
++
++AVCodecParameters Stream(AVCodecID codec, AVColorTransferCharacteristic transfer)
++{
++  AVCodecParameters parameters{};
++  parameters.codec_type = AVMEDIA_TYPE_VIDEO;
++  parameters.codec_id = codec;
++  parameters.color_trc = transfer;
++  parameters.color_primaries = AVCOL_PRI_BT2020;
++  parameters.color_space = AVCOL_SPC_BT2020_NCL;
++  parameters.color_range = AVCOL_RANGE_MPEG;
++  parameters.format = AV_PIX_FMT_YUV420P10LE;
++  parameters.field_order = AV_FIELD_PROGRESSIVE;
++  parameters.width = 3840;
++  parameters.height = 2160;
++  return parameters;
++}
++
++CDVHdr10Plus::AccessUnit Read(AVCodecID codec, const Bytes& data, int lengthSize = 0)
++{
++  return CDVHdr10Plus::Read(codec, data.data(), data.size(), lengthSize);
++}
++} // namespace
++
++TEST(TestDVHdr10Plus, ReadsHevcAndAv1)
++{
++  static_assert(CDVHdr10Plus::Reads(AV_CODEC_ID_HEVC));
++  static_assert(CDVHdr10Plus::Reads(AV_CODEC_ID_AV1));
++  EXPECT_FALSE(CDVHdr10Plus::Reads(AV_CODEC_ID_H264));
++  EXPECT_FALSE(CDVHdr10Plus::Reads(AV_CODEC_ID_VP9));
++  EXPECT_FALSE(CDVHdr10Plus::Reads(AV_CODEC_ID_VVC));
++  // of another codec nothing is read: an AV1 temporal unit given as H.264 has no picture
++  EXPECT_FALSE(Read(AV_CODEC_ID_H264, Av1({Mdcv()})).picture);
++}
++
++TEST(TestDVHdr10Plus, HevcAsBefore)
++{
++  // a HEVC access unit with 4-byte lengths: an IDR slice (type 19) and an RPU (type 62)
++  const Bytes hevc = {0x00, 0x00, 0x00, 0x03, 0x26, 0x01, 0xaf,
++                      0x00, 0x00, 0x00, 0x03, 0x7c, 0x01, 0x19};
++  const CDVHdr10Plus::AccessUnit before = CDVHdr10Plus::Read(hevc.data(), hevc.size(), 4);
++  const CDVHdr10Plus::AccessUnit now = Read(AV_CODEC_ID_HEVC, hevc, 4);
++  EXPECT_TRUE(before.picture);
++  EXPECT_TRUE(before.dolbyVision);
++  EXPECT_EQ(before.picture, now.picture);
++  EXPECT_EQ(before.dolbyVision, now.dolbyVision);
++  EXPECT_EQ(before.mastering, now.mastering);
++  EXPECT_EQ(before.alternativeTransfer, now.alternativeTransfer);
++  EXPECT_EQ(before.t35, now.t35);
++}
++
++TEST(TestDVHdr10Plus, Av1Hdr10Measured)
++{
++  const AVCodecParameters pq = Stream(AV_CODEC_ID_AV1, AVCOL_TRC_SMPTE2084);
++  // the mastering display in the temporal unit, or in the container
++  const CDVHdr10Plus::AccessUnit unit = Read(AV_CODEC_ID_AV1, Av1({Mdcv()}));
++  EXPECT_TRUE(unit.picture);
++  EXPECT_TRUE(unit.mastering);
++  EXPECT_EQ(-1, unit.alternativeTransfer);
++  EXPECT_TRUE(CDVHdr10Plus::Measurable(unit, &pq, false));
++  const CDVHdr10Plus::AccessUnit bare = Read(AV_CODEC_ID_AV1, Av1({}));
++  EXPECT_FALSE(CDVHdr10Plus::Measurable(bare, &pq, false));
++  EXPECT_TRUE(CDVHdr10Plus::Measurable(bare, &pq, true));
++  // no picture, Dolby Vision, HDR10+, a malformed temporal unit, not PQ: never measured
++  EXPECT_FALSE(CDVHdr10Plus::Measurable(Read(AV_CODEC_ID_AV1, Av1({Mdcv()}, false)), &pq, true));
++  EXPECT_FALSE(
++      CDVHdr10Plus::Measurable(Read(AV_CODEC_ID_AV1, Av1({Mdcv(), DOLBY_T35})), &pq, true));
++  EXPECT_FALSE(
++      CDVHdr10Plus::Measurable(Read(AV_CODEC_ID_AV1, Av1({Mdcv(), HDR10PLUS_T35})), &pq, true));
++  Bytes cut = Av1({Mdcv()});
++  cut.insert(cut.end(), {0x32, 0x09, 0x00});
++  EXPECT_FALSE(CDVHdr10Plus::Measurable(Read(AV_CODEC_ID_AV1, cut), &pq, true));
++  const AVCodecParameters sdr = Stream(AV_CODEC_ID_AV1, AVCOL_TRC_BT709);
++  EXPECT_FALSE(CDVHdr10Plus::Measurable(unit, &sdr, true));
++}
++
++TEST(TestDVHdr10Plus, Av1Hdr10Plus)
++{
++  const AVCodecParameters pq = Stream(AV_CODEC_ID_AV1, AVCOL_TRC_SMPTE2084);
++  const CDVHdr10Plus::AccessUnit unit = Read(AV_CODEC_ID_AV1, Av1({Mdcv(), HDR10PLUS_T35}));
++  // the payload as CHevcSei gives that of HEVC, from the country code on
++  EXPECT_EQ(Bytes(HDR10PLUS_T35.begin() + 1, HDR10PLUS_T35.end()), unit.t35);
++  // (these bytes describe no distribution of the picture: no level 1 block, measured where it lacks)
++  EXPECT_EQ(CDVHdr10Plus::Verdict::NOT_YET, CDVHdr10Plus::Judge(unit, &pq, false));
++  EXPECT_TRUE(CDVHdr10Plus::WithoutStatistics(unit, &pq, false));
++  EXPECT_EQ(CDVHdr10Plus::Verdict::DOLBY_VISION,
++            CDVHdr10Plus::Judge(Read(AV_CODEC_ID_AV1, Av1({Mdcv(), HDR10PLUS_T35, DOLBY_T35})), &pq,
++                                false));
++  const AVCodecParameters hlg = Stream(AV_CODEC_ID_AV1, AVCOL_TRC_ARIB_STD_B67);
++  EXPECT_EQ(CDVHdr10Plus::Verdict::NOT_PQ, CDVHdr10Plus::Judge(unit, &hlg, false));
++}
++
++TEST(TestDVHdr10Plus, Av1Hlg)
++{
++  const AVCodecParameters hlg = Stream(AV_CODEC_ID_AV1, AVCOL_TRC_ARIB_STD_B67);
++  const CDVHdr10Plus::AccessUnit unit = Read(AV_CODEC_ID_AV1, Av1({}));
++  EXPECT_TRUE(CDVHdr10Plus::Hlg(&hlg, unit.alternativeTransfer));
++  EXPECT_TRUE(CDVHdr10Plus::HlgMeasurable(unit, &hlg));
++  EXPECT_FALSE(CDVHdr10Plus::HlgMeasurable(Read(AV_CODEC_ID_AV1, Av1({DOLBY_T35})), &hlg));
++  EXPECT_FALSE(CDVHdr10Plus::HlgMeasurable(Read(AV_CODEC_ID_AV1, Av1({}, false)), &hlg));
++  AVCodecParameters full = hlg;
++  full.color_range = AVCOL_RANGE_JPEG;
++  EXPECT_FALSE(CDVHdr10Plus::HlgMeasurable(unit, &full));
++}
+diff --git a/xbmc/utils/Av1Obu.h b/xbmc/utils/Av1Obu.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cecdaf3d81b1ca81ead30c18ef3c47b1a148efe4
+--- /dev/null
++++ b/xbmc/utils/Av1Obu.h
+@@ -0,0 +1,195 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++/*!
++ * \brief Hades: the OBUs of an AV1 temporal unit as a demuxer gives it, read without decoding it
++ *
++ * The low-overhead bitstream format of the AV1 specification (section 5.2), which Matroska, WebM,
++ * MP4 and IVF carry and FFmpeg's demuxers give: each OBU a header, an extension header where
++ * obu_extension_flag says, and its size (leb128()) where obu_has_size_field says; an OBU without a
++ * size runs to the end of the data. Read for the demuxer before a picture is decoded (what
++ * CDVHdr10Plus takes of an access unit: ReadTemporalUnit()) and for the Dolby Vision RPU of the
++ * label Player.Process(video.sidedata) (SIDEDATA::Av1DoviT35()). Nothing is read at or past the end
++ * of the data: an OBU whose header, extension or size runs past it ends the walk as malformed.
++ */
++namespace KODI::UTILS::AV1
++{
++// obu_type (6.2.2)
++constexpr unsigned int OBU_TEMPORAL_DELIMITER = 2;
++constexpr unsigned int OBU_FRAME_HEADER = 3;
++constexpr unsigned int OBU_METADATA = 5;
++constexpr unsigned int OBU_FRAME = 6;
++// metadata_type (6.7.1)
++constexpr uint64_t METADATA_TYPE_HDR_MDCV = 2;
++constexpr uint64_t METADATA_TYPE_ITUT_T35 = 4;
++//! the bytes of metadata_hdr_mdcv() (5.8.4): three primaries and the white point (two 16-bit
++//! values each), the maximum and the minimum luminance (32 bits each)
++constexpr size_t HDR_MDCV_SIZE = 24;
++
++//! leb128() (4.10.5): at most 8 bytes, from data[pos], none at or past end; pos is left after it
++inline bool ReadLeb128(const uint8_t* data, size_t end, size_t& pos, uint64_t& value)
++{
++  value = 0;
++  for (int i = 0; i < 8; ++i)
++  {
++    if (!data || pos >= end)
++      return false;
++    const uint8_t b = data[pos++];
++    value |= static_cast<uint64_t>(b & 0x7f) << (7 * i);
++    if (!(b & 0x80))
++      return true;
++  }
++  return false;
++}
++
++struct Obu
++{
++  unsigned int type = 0; //!< obu_type
++  unsigned int temporalId = 0; //!< of its extension header; 0 without one
++  unsigned int spatialId = 0; //!< of its extension header; 0 without one
++  const uint8_t* payload = nullptr; //!< its payload, after the header, the extension and the size
++  size_t size = 0; //!< the bytes of its payload
++};
++
++/*!
++ * \brief Calls visit(const Obu&) for each OBU of the data, in order, until it returns false
++ * \return false where the data are malformed: the forbidden bit set, or an extension header or a
++ *         size that runs past the end of the data (the OBUs before it were visited)
++ */
++template<typename Visit>
++bool ForEachObu(const uint8_t* data, size_t size, Visit&& visit)
++{
++  size_t pos = 0;
++  while (data && pos < size)
++  {
++    const uint8_t header = data[pos++];
++    if (header & 0x80) // obu_forbidden_bit
++      return false;
++    Obu obu;
++    obu.type = (header >> 3) & 0x0f;
++    if (header & 0x04) // obu_extension_flag
++    {
++      if (pos >= size)
++        return false;
++      const uint8_t extension = data[pos++];
++      obu.temporalId = extension >> 5;
++      obu.spatialId = (extension >> 3) & 0x03;
++    }
++    // (without obu_has_size_field, the OBU runs to the end of the data: the specification allows
++    // that for the last OBU only)
++    uint64_t length = size - pos;
++    if ((header & 0x02) && (!ReadLeb128(data, size, pos, length) || length > size - pos))
++      return false;
++    obu.payload = data + pos;
++    obu.size = static_cast<size_t>(length);
++    pos += obu.size;
++    if (!visit(static_cast<const Obu&>(obu)))
++      break;
++  }
++  return true;
++}
++
++//! The metadata_type of a metadata OBU (metadata_obu(), 5.8.1), and the offset in its payload of
++//! the syntax of that type
++inline bool ReadMetadata(const Obu& obu, uint64_t& type, size_t& offset)
++{
++  offset = 0;
++  type = 0;
++  return obu.type == OBU_METADATA && ReadLeb128(obu.payload, obu.size, offset, type);
++}
++
++//! The bytes of the payload of an ITU-T T.35 metadata OBU from itu_t_t35_country_code on, without
++//! the trailing bits that end the OBU (trailing_bits(), 5.3.4: its last byte that is not zero, and
++//! the zero bytes after it): the payload as FFmpeg's reader of AV1 (cbs_av1_get_payload_bytes_left())
++//! and dav1d give it to the decoders
++inline size_t T35Size(const uint8_t* t35, size_t size)
++{
++  while (size > 0 && t35[size - 1] == 0)
++    --size;
++  return size > 0 ? size - 1 : 0;
++}
++
++//! ITU-T T.35 of Dolby (country code 0xB5, provider code 0x003B): the RPU of Dolby Vision, or
++//! anything else that Dolby puts there
++inline bool IsDolbyT35(const uint8_t* t35, size_t size)
++{
++  return size >= 3 && t35[0] == 0xb5 && t35[1] == 0x00 && t35[2] == 0x3b;
++}
++
++//! ITU-T T.35 of HDR10+ (SMPTE ST 2094-40), by the rule of CHevcSei::FindHdr10PlusSeiMessage():
++//! country code 0xB5, provider code 0x003C, provider oriented code 0x0001, application identifier
++//! 4, application version 0 or 1
++inline bool IsHdr10PlusT35(const uint8_t* t35, size_t size)
++{
++  return size >= 7 && t35[0] == 0xb5 && t35[1] == 0x00 && t35[2] == 0x3c && t35[3] == 0x00 &&
++         t35[4] == 0x01 && t35[5] == 4 && t35[6] <= 1;
++}
++
++//! What a temporal unit says of its picture and its HDR metadata before it is decoded
++struct TemporalUnit
++{
++  //! a frame header or a frame OBU of spatial layer 0; never in a malformed temporal unit
++  bool picture = false;
++  //! ITU-T T.35 metadata of Dolby (IsDolbyT35())
++  bool dolbyVision = false;
++  //! metadata of the mastering display colour volume, whole (METADATA_TYPE_HDR_MDCV)
++  bool mastering = false;
++  //! the payload of the first ITU-T T.35 metadata of HDR10+ (IsHdr10PlusT35()), from its country
++  //! code on, without trailing bits (T35Size()): the bytes that CHevcSei gives of an SEI of HEVC
++  std::vector<uint8_t> hdr10Plus;
++  //! the walk ended on malformed data (ForEachObu()): what was read before is kept, but for picture
++  bool malformed = false;
++};
++
++/*!
++ * \brief What a temporal unit says of its picture and its HDR metadata
++ *
++ * A malformed temporal unit has no picture: nothing is decided from it. What it has of Dolby
++ * Vision and HDR10+ before the fault is kept, which only ever holds a stream back from being made
++ * Dolby Vision, or gives it back.
++ */
++inline TemporalUnit ReadTemporalUnit(const uint8_t* data, size_t size)
++{
++  TemporalUnit unit;
++  unit.malformed = !ForEachObu(data, size,
++                               [&unit](const Obu& obu)
++                               {
++                                 if (obu.type == OBU_FRAME_HEADER || obu.type == OBU_FRAME)
++                                 {
++                                   unit.picture = unit.picture || obu.spatialId == 0;
++                                   return true;
++                                 }
++                                 uint64_t type = 0;
++                                 size_t offset = 0;
++                                 if (!ReadMetadata(obu, type, offset))
++                                   return true;
++                                 if (type == METADATA_TYPE_HDR_MDCV)
++                                   unit.mastering =
++                                       unit.mastering || obu.size - offset >= HDR_MDCV_SIZE;
++                                 else if (type == METADATA_TYPE_ITUT_T35)
++                                 {
++                                   const uint8_t* t35 = obu.payload + offset;
++                                   const size_t t35Size = T35Size(t35, obu.size - offset);
++                                   if (IsDolbyT35(t35, t35Size))
++                                     unit.dolbyVision = true;
++                                   else if (unit.hdr10Plus.empty() && IsHdr10PlusT35(t35, t35Size))
++                                     unit.hdr10Plus.assign(t35, t35 + t35Size);
++                                 }
++                                 return true;
++                               });
++  if (unit.malformed)
++    unit.picture = false;
++  return unit;
++}
++} // namespace KODI::UTILS::AV1
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index b389bca9a8a353804b9b22404b0fd52231f4bf88..3e1ac8b3c6f47c3cfa902cad28f3707f61fd818d 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -111,6 +111,7 @@ set(HEADERS ActorProtocol.h
+             DiscsUtils.h
+             DisplayIdentity.h
+             DolbyVisionLibrary.h
++            Av1Obu.h
+             DolbyVisionRpu.h
+             EndianSwap.h
+             EpisodeUtils.h
+diff --git a/xbmc/utils/SideData.h b/xbmc/utils/SideData.h
+index 863f2167aa16393ec9f01212ace874482d9348a7..a5afb51b908d5bae6da3352dfe9be530d9baa928 100644
+--- a/xbmc/utils/SideData.h
++++ b/xbmc/utils/SideData.h
+@@ -14,6 +14,8 @@
+ 
+ #pragma once
+ 
++#include "utils/Av1Obu.h"
++
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
+@@ -215,49 +217,24 @@ inline std::vector<uint8_t> HevcRpuNal(const uint8_t* rpuBuffer, size_t size)
+ //! the temporal unit has none
+ inline std::vector<uint8_t> Av1DoviT35(const uint8_t* data, size_t size)
+ {
+-  const auto leb128 = [&](size_t end, size_t& pos, uint64_t& value)
+-  {
+-    value = 0;
+-    for (int i = 0; i < 8; ++i)
+-    {
+-      if (pos >= end)
+-        return false;
+-      const uint8_t b = data[pos++];
+-      value |= static_cast<uint64_t>(b & 0x7f) << (7 * i);
+-      if (!(b & 0x80))
+-        return true;
+-    }
+-    return false;
+-  };
+-  size_t pos = 0;
+-  while (data && pos < size)
+-  {
+-    const uint8_t header = data[pos++];
+-    if (header & 0x80)
+-      return {};
+-    const int type = (header >> 3) & 0x0f;
+-    if (header & 0x04)
+-      ++pos; // extension
+-    if (pos >= size)
+-      return {};
+-    uint64_t length = size - pos;
+-    if ((header & 0x02) && !leb128(size, pos, length))
+-      return {};
+-    if (length > size - pos)
+-      return {};
+-    if (type == 5) // OBU_METADATA
+-    {
+-      const size_t end = pos + length;
+-      size_t p = pos;
+-      uint64_t metadataType = 0;
+-      if (leb128(end, p, metadataType) && metadataType == 4 /* ITUT_T35 */ && end - p >= 34 &&
+-          data[p] == 0xb5 && data[p + 1] == 0x00 && data[p + 2] == 0x3b && data[p + 3] == 0x00 &&
+-          data[p + 4] == 0x00 && data[p + 5] == 0x08 && data[p + 6] == 0x00)
+-        return std::vector<uint8_t>(data + p, data + end);
+-    }
+-    pos += length;
+-  }
+-  return {};
++  std::vector<uint8_t> t35;
++  AV1::ForEachObu(data, size,
++                  [&t35](const AV1::Obu& obu)
++                  {
++                    uint64_t type = 0;
++                    size_t p = 0;
++                    if (!AV1::ReadMetadata(obu, type, p) || type != AV1::METADATA_TYPE_ITUT_T35)
++                      return true;
++                    const uint8_t* d = obu.payload;
++                    const size_t end = obu.size;
++                    if (end - p < 34 || d[p] != 0xb5 || d[p + 1] != 0x00 || d[p + 2] != 0x3b ||
++                        d[p + 3] != 0x00 || d[p + 4] != 0x00 || d[p + 5] != 0x08 ||
++                        d[p + 6] != 0x00)
++                      return true;
++                    t35.assign(d + p, d + end);
++                    return false;
++                  });
++  return t35;
+ }
+ 
+ /*!
+diff --git a/xbmc/utils/test/CMakeLists.txt b/xbmc/utils/test/CMakeLists.txt
+index 5b49aead901fc0c86a4287a9b2c8ad294b2e1b93..5a9ab55b610672c7dd39acd119aac2ce96a56e71 100644
+--- a/xbmc/utils/test/CMakeLists.txt
++++ b/xbmc/utils/test/CMakeLists.txt
+@@ -14,6 +14,7 @@ set(SOURCES TestActorProtocol.cpp
+             TestCrc32.cpp
+             TestDatabaseUtils.cpp
+             TestDigest.cpp
++            TestAv1Obu.cpp
+             TestDolbyVisionRpu.cpp
+             TestEndianSwap.cpp
+             TestExecString.cpp
+diff --git a/xbmc/utils/test/TestAv1Obu.cpp b/xbmc/utils/test/TestAv1Obu.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cff3a69e68035734c6273f19e6860873326a8f4
+--- /dev/null
++++ b/xbmc/utils/test/TestAv1Obu.cpp
+@@ -0,0 +1,226 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "utils/Av1Obu.h"
++#include "utils/SideData.h"
++
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace KODI::UTILS::AV1;
++
++namespace
++{
++using Bytes = std::vector<uint8_t>;
++
++const Bytes TEMPORAL_DELIMITER = {0x12, 0x00};
++// a frame OBU (obu_has_size_field) of one byte
++const Bytes FRAME = {0x32, 0x01, 0x00};
++// the HDR10+ header: country 0xB5, provider 0x003C, oriented code 0x0001, application 4, version 1
++const Bytes HDR10PLUS = {0xb5, 0x00, 0x3c, 0x00, 0x01, 0x04, 0x01, 0x05, 0x06};
++// the Dolby Vision header: country 0xB5, provider 0x003B, oriented code 0x00000800
++const Bytes DOLBY = {0xb5, 0x00, 0x3b, 0x00, 0x00, 0x08, 0x00};
++
++// a metadata OBU with obu_has_size_field: its type, the payload and the trailing bits
++Bytes Metadata(uint8_t type, const Bytes& payload, const Bytes& trailing = {0x80})
++{
++  Bytes body = {type};
++  body.insert(body.end(), payload.begin(), payload.end());
++  body.insert(body.end(), trailing.begin(), trailing.end());
++  Bytes obu = {0x2a, static_cast<uint8_t>(body.size())};
++  obu.insert(obu.end(), body.begin(), body.end());
++  return obu;
++}
++
++Bytes Join(std::initializer_list<Bytes> parts)
++{
++  Bytes all;
++  for (const Bytes& part : parts)
++    all.insert(all.end(), part.begin(), part.end());
++  return all;
++}
++
++TemporalUnit Read(const Bytes& data)
++{
++  return ReadTemporalUnit(data.data(), data.size());
++}
++} // namespace
++
++TEST(TestAv1Obu, Leb128)
++{
++  const Bytes one = {0x05};
++  size_t pos = 0;
++  uint64_t value = 0;
++  EXPECT_TRUE(ReadLeb128(one.data(), one.size(), pos, value));
++  EXPECT_EQ(5u, value);
++  EXPECT_EQ(1u, pos);
++  const Bytes two = {0x80, 0x01};
++  pos = 0;
++  EXPECT_TRUE(ReadLeb128(two.data(), two.size(), pos, value));
++  EXPECT_EQ(128u, value);
++  EXPECT_EQ(2u, pos);
++  // runs past the end, and more than 8 bytes
++  const Bytes cut = {0x80, 0x80};
++  pos = 0;
++  EXPECT_FALSE(ReadLeb128(cut.data(), cut.size(), pos, value));
++  const Bytes nine = {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01};
++  pos = 0;
++  EXPECT_FALSE(ReadLeb128(nine.data(), nine.size(), pos, value));
++}
++
++TEST(TestAv1Obu, TemporalDelimiterOnly)
++{
++  const TemporalUnit unit = Read(TEMPORAL_DELIMITER);
++  EXPECT_FALSE(unit.malformed);
++  EXPECT_FALSE(unit.picture);
++  EXPECT_FALSE(unit.mastering);
++  EXPECT_FALSE(unit.dolbyVision);
++  EXPECT_TRUE(unit.hdr10Plus.empty());
++}
++
++TEST(TestAv1Obu, FrameWithMasteringDisplay)
++{
++  const TemporalUnit unit =
++      Read(Join({TEMPORAL_DELIMITER, Metadata(METADATA_TYPE_HDR_MDCV, Bytes(24, 0x11)), FRAME}));
++  EXPECT_FALSE(unit.malformed);
++  EXPECT_TRUE(unit.picture);
++  EXPECT_TRUE(unit.mastering);
++  EXPECT_FALSE(unit.dolbyVision);
++  EXPECT_TRUE(unit.hdr10Plus.empty());
++  // a mastering display that is not whole is none
++  EXPECT_FALSE(
++      Read(Join({Metadata(METADATA_TYPE_HDR_MDCV, Bytes(23, 0x11), {}), FRAME})).mastering);
++  // a frame header alone is a picture too
++  EXPECT_TRUE(Read(Join({TEMPORAL_DELIMITER, Bytes{0x1a, 0x01, 0x00}})).picture);
++}
++
++TEST(TestAv1Obu, Hdr10PlusAsHevcGivesIt)
++{
++  // from the country code on, without the trailing one bit and the zero bytes after it
++  const TemporalUnit unit =
++      Read(Join({TEMPORAL_DELIMITER,
++                 Metadata(METADATA_TYPE_ITUT_T35, HDR10PLUS, {0x80, 0x00, 0x00}), FRAME}));
++  EXPECT_FALSE(unit.malformed);
++  EXPECT_TRUE(unit.picture);
++  EXPECT_FALSE(unit.dolbyVision);
++  EXPECT_EQ(HDR10PLUS, unit.hdr10Plus);
++  // the first of two
++  Bytes second = HDR10PLUS;
++  second.back() = 0x07;
++  EXPECT_EQ(HDR10PLUS, Read(Join({Metadata(METADATA_TYPE_ITUT_T35, HDR10PLUS),
++                                  Metadata(METADATA_TYPE_ITUT_T35, second), FRAME}))
++                           .hdr10Plus);
++  // not HDR10+: version 2, another application, another oriented code, another provider, too short
++  for (const auto& [at, value] : std::vector<std::pair<size_t, uint8_t>>{
++           {6, 0x02}, {5, 0x05}, {4, 0x02}, {2, 0x3d}, {0, 0xb4}})
++  {
++    Bytes other = HDR10PLUS;
++    other[at] = value;
++    const TemporalUnit not10 = Read(Join({Metadata(METADATA_TYPE_ITUT_T35, other), FRAME}));
++    EXPECT_TRUE(not10.hdr10Plus.empty()) << "byte " << at;
++    EXPECT_FALSE(not10.dolbyVision) << "byte " << at;
++  }
++  EXPECT_TRUE(
++      Read(Join({Metadata(METADATA_TYPE_ITUT_T35, Bytes(HDR10PLUS.begin(), HDR10PLUS.begin() + 6)),
++                 FRAME}))
++          .hdr10Plus.empty());
++}
++
++TEST(TestAv1Obu, DolbyVision)
++{
++  Bytes rpu = DOLBY;
++  rpu.resize(40, 0x22);
++  const Bytes data = Join({TEMPORAL_DELIMITER, Metadata(METADATA_TYPE_ITUT_T35, rpu), FRAME});
++  const TemporalUnit unit = Read(data);
++  EXPECT_FALSE(unit.malformed);
++  EXPECT_TRUE(unit.picture);
++  EXPECT_TRUE(unit.dolbyVision);
++  EXPECT_TRUE(unit.hdr10Plus.empty());
++  // any ITU-T T.35 of Dolby holds a stream back, whatever its oriented code
++  EXPECT_TRUE(
++      Read(Join({Metadata(METADATA_TYPE_ITUT_T35, Bytes{0xb5, 0x00, 0x3b}), FRAME})).dolbyVision);
++  // the RPU of the side data label: from the country code to the end of the OBU, as before
++  Bytes expected = rpu;
++  expected.push_back(0x80);
++  EXPECT_EQ(expected, KODI::UTILS::SIDEDATA::Av1DoviT35(data.data(), data.size()));
++  // HDR10+ is no RPU
++  const Bytes hdr10Plus = Join({Metadata(METADATA_TYPE_ITUT_T35, HDR10PLUS), FRAME});
++  EXPECT_TRUE(KODI::UTILS::SIDEDATA::Av1DoviT35(hdr10Plus.data(), hdr10Plus.size()).empty());
++}
++
++TEST(TestAv1Obu, WithoutSizeField)
++{
++  // the last OBU without obu_has_size_field runs to the end of the data
++  const TemporalUnit frame = Read(Join({TEMPORAL_DELIMITER, Bytes{0x30, 0x00, 0x01, 0x02}}));
++  EXPECT_FALSE(frame.malformed);
++  EXPECT_TRUE(frame.picture);
++  Bytes t35 = {0x28, METADATA_TYPE_ITUT_T35};
++  t35.insert(t35.end(), HDR10PLUS.begin(), HDR10PLUS.end());
++  t35.push_back(0x80);
++  const TemporalUnit last = Read(Join({TEMPORAL_DELIMITER, FRAME, t35}));
++  EXPECT_FALSE(last.malformed);
++  EXPECT_TRUE(last.picture);
++  EXPECT_EQ(HDR10PLUS, last.hdr10Plus);
++  // a header alone at the end, without a size
++  const TemporalUnit header = Read(Join({FRAME, Bytes{0x10}}));
++  EXPECT_FALSE(header.malformed);
++  EXPECT_TRUE(header.picture);
++}
++
++TEST(TestAv1Obu, ExtensionHeader)
++{
++  // a frame of spatial layer 1 is no picture of the base layer; one of spatial layer 0 is
++  EXPECT_FALSE(Read(Bytes{0x36, 0x08, 0x01, 0x00}).picture);
++  const TemporalUnit base = Read(Bytes{0x36, 0x20, 0x01, 0x00});
++  EXPECT_FALSE(base.malformed);
++  EXPECT_TRUE(base.picture);
++  // an extension flag on the last byte
++  const TemporalUnit cut = Read(Join({FRAME, Bytes{0x36}}));
++  EXPECT_TRUE(cut.malformed);
++  EXPECT_FALSE(cut.picture);
++}
++
++TEST(TestAv1Obu, TruncatedAndMalformed)
++{
++  // a size past the end of the data: nothing is read past it, and a malformed unit has no picture
++  const Bytes past = Join({FRAME, Bytes{0x2a, 0x20, 0x04, 0xb5}});
++  const TemporalUnit cut = Read(past);
++  EXPECT_TRUE(cut.malformed);
++  EXPECT_FALSE(cut.picture);
++  // a size one byte past the end, of a frame and of metadata
++  EXPECT_TRUE(Read(Join({FRAME, Bytes{0x32, 0x02, 0x00}})).malformed);
++  EXPECT_TRUE(Read(Join({FRAME, Bytes{0x2a, 0x03, 0x04, 0xb5}})).malformed);
++  // a size whose leb128 runs off the end
++  EXPECT_TRUE(Read(Join({FRAME, Bytes{0x32, 0x80}})).malformed);
++  // a size field with no byte for it
++  EXPECT_TRUE(Read(Join({FRAME, Bytes{0x32}})).malformed);
++  // the forbidden bit
++  const TemporalUnit forbidden = Read(Join({FRAME, Bytes{0x92, 0x00}}));
++  EXPECT_TRUE(forbidden.malformed);
++  EXPECT_FALSE(forbidden.picture);
++  // what was found of Dolby Vision and HDR10+ before the fault is kept: it only holds a stream back
++  const TemporalUnit kept =
++      Read(Join({Metadata(METADATA_TYPE_ITUT_T35, DOLBY),
++                 Metadata(METADATA_TYPE_ITUT_T35, HDR10PLUS), FRAME, Bytes{0x32, 0x05, 0x00}}));
++  EXPECT_TRUE(kept.malformed);
++  EXPECT_FALSE(kept.picture);
++  EXPECT_TRUE(kept.dolbyVision);
++  EXPECT_EQ(HDR10PLUS, kept.hdr10Plus);
++  // a metadata OBU without its type, and an ITU-T T.35 payload of trailing bits only
++  EXPECT_FALSE(Read(Join({Bytes{0x2a, 0x00}, FRAME})).malformed);
++  EXPECT_TRUE(Read(Join({Metadata(METADATA_TYPE_ITUT_T35, {}), FRAME})).hdr10Plus.empty());
++  EXPECT_TRUE(
++      Read(Join({Metadata(METADATA_TYPE_ITUT_T35, {}, {0x00, 0x00}), FRAME})).hdr10Plus.empty());
++  // no data
++  EXPECT_FALSE(ReadTemporalUnit(nullptr, 4).picture);
++  EXPECT_FALSE(ReadTemporalUnit(past.data(), 0).picture);
++  EXPECT_TRUE(KODI::UTILS::SIDEDATA::Av1DoviT35(past.data(), past.size()).empty());
++}

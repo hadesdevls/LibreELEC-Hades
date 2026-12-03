@@ -154,8 +154,10 @@ int main()
   expect(ae.find("resumeOff = fabs(error) >= AE::SYNC::RAW_RESUME_CHECK_MS * scale;") != std::string::npos,
          "ActiveAE.cpp: a resume is checked from 10 ms");
   expect(ae.find("        stream->m_rawLandedAt = error / scale;") != std::string::npos &&
-             ae.find("\"ActiveAE::SyncStream - the passthrough stream ({}) measured after its correction: \"") !=
-                 std::string::npos,
+             // (1.3: the line says a PCM stream placed at its start too)
+             ae.find("\"ActiveAE::SyncStream - the {} measured after its correction: {:+.{}f} ms against \"") !=
+                 std::string::npos &&
+             ae.find("m_mode == MODE_RAW ? StringUtils::Format(\"passthrough stream ({})\",") != std::string::npos,
          "ActiveAE.cpp: the first average after a correction is said against where it was reckoned");
   if (failed)
     std::printf("FAILED (%d)\n", failed);

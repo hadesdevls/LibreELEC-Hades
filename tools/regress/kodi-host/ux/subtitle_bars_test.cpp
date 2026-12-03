@@ -201,6 +201,51 @@ int main()
     const float one = GroupBottom(p, 50, 100, 2);
     expect(two > 0 && std::fabs(two - one) < 0.01f, "one line sits where the lower of two does");
     expect(GroupBottom(p, 136, 0, 2) < 0, "a group taller than the room stays");
+    expect(!p.above, "into the bars: never above them");
+  }
+
+  // ---- subtitles inside the picture, just above the bar (PlaceAbove(), GroupBottomAbove(); issue #40)
+  {
+    const Rect view{0, 0, 1920, 1080};
+    const Bar bar{2160, 276, HOW_MEASURED};
+    Place p = PlaceAbove({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, bar, 120, 20, 2);
+    expect(p.above && !p.inBar && std::fabs(p.pictureBottom - 942) < 0.01f && std::fabs(p.blockBottom - 922) < 0.01f,
+           "inside the picture: the margin above the bottom of the picture");
+    p = PlaceAbove({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, bar, 120, 0, 2);
+    expect(p.above && std::fabs(p.blockBottom - 940) < 0.01f, "a margin of 0: the gap, nothing into the bar");
+    p = PlaceAbove({0, 0, 3840, 1600}, {0, 140, 1920, 940}, view, Bar{1600, 0, nullptr}, 120, 20, 2);
+    expect(p.above && std::fabs(p.blockBottom - 920) < 0.01f, "Kodi's own bar under a picture drawn smaller");
+    p = PlaceAbove({0, 0, 3840, 2160}, {-344, -194, 2264, 1274}, view, bar, 120, 20, 2);
+    expect(!p.above && p.why == WHY_NO_ROOM, "a zoom that reaches the bottom: where Kodi puts them");
+    p = PlaceAbove({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, Bar{2160, 0, nullptr}, 120, 20, 2);
+    expect(!p.above && p.why == WHY_NO_ROOM, "no bar found yet: where Kodi puts them");
+    p = PlaceAbove({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, bar, 1000, 20, 2);
+    expect(!p.above && p.why == WHY_PICTURE_TOO_SMALL, "a block taller than the picture: where Kodi puts it");
+    p = PlaceAbove({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, bar, 60, 20, 2);
+    expect(std::fabs(GroupBottomAbove(p, 1060) - 922) < 0.01f, "a picture subtitle in the bar goes just above it");
+    expect(GroupBottomAbove(p, 900) < 0, "one inside the picture stays where the disc put it");
+    // (closer to the bar than the margin, 922 to 942, it is still inside the picture: it stays; one
+    // that reaches a row into the bar goes just above it)
+    expect(GroupBottomAbove(p, 935) < 0, "one inside the picture closer to the bar than the margin stays");
+    expect(GroupBottomAbove(p, 942) < 0, "one that ends where the picture ends stays");
+    expect(std::fabs(GroupBottomAbove(p, 943) - 922) < 0.01f, "one that reaches into the bar goes just above it");
+    // the groups above one raised (ClearAbove(), Kodi stacking nothing): a sign 200 px above the dialogue
+    // of the bar, raised by 138 px (1060 to 922, 60 high): it clears it, a stack gap (19 px) above it
+    {
+      const std::vector<Span> above{{100, 150}, {800, 850}};
+      const std::vector<float> clear = ClearAbove(above, 862, 19, 0);
+      expect(clear.size() == 2 && clear[0] == 0.0f && std::fabs(850 + clear[1] - (862 - 19)) < 0.01f,
+             "a sign that the raised dialogue would cover goes up as much as clears it, no more");
+      const std::vector<float> none = ClearAbove({{100, 150}, {600, 640}}, 862, 19, 0);
+      expect(none[0] == 0.0f && none[1] == 0.0f, "a sign clear of the raised dialogue stays");
+      const std::vector<float> both = ClearAbove({{780, 820}, {830, 860}}, 862, 19, 0);
+      expect(both[1] < 0 && both[0] < 0 && 820 + both[0] <= 830 + both[1] - 19 + 0.01f,
+             "the one above it is cleared in turn");
+      const std::vector<float> top = ClearAbove({{5, 855}}, 862, 19, 0);
+      expect(std::fabs(5 + top[0]) < 0.01f, "none beyond the top of the screen");
+    }
+    expect(GroupBottomAbove(PlaceIn({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, bar, 60, 2), 1060) < 0,
+           "into the bars: no place above");
   }
 
   if (failed)

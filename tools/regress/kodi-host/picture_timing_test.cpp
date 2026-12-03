@@ -178,6 +178,120 @@ static std::vector<uint8_t> Sps(bool fieldSeq, bool frameFieldInfo)
   return nal;
 }
 
+// the SPS of the second layer of an MV-HEVC stream (H.265 Annex F, F.7.3.2.2.1, nuh_layer_id 1). With ext, its
+// sps_ext_or_max_sub_layers_minus1 is 7 (MultiLayerExtSpsFlag): no profile_tier_level, size, bit depths or sub-layer
+// ordering, an update_rep_format_flag (with sps_rep_format_idx repFormat where it is not 0), and
+// sps_infer_scaling_list_flag inferScaling. Without ext, the syntax of the base layer. vui: whether it has a VUI.
+struct LayerSps
+{
+  bool ext = true;
+  bool fieldSeq = false;
+  bool frameFieldInfo = false;
+  unsigned repFormat = 0;
+  bool inferScaling = false;
+  bool vui = true;
+};
+
+static std::vector<uint8_t> Sps1(const LayerSps& l)
+{
+  CBits b;
+  b.U(1, 4); // sps_video_parameter_set_id
+  b.U(l.ext ? 7 : 0, 3); // sps_ext_or_max_sub_layers_minus1
+  if (!l.ext)
+  {
+    b.U(1, 1); // sps_temporal_id_nesting_flag
+    b.U(0x22000000, 32); // profile_tier_level (Main 10)
+    b.U(0, 32);
+    b.U(0, 24);
+    b.U(153, 8);
+  }
+  b.UE(1); // sps_seq_parameter_set_id
+  if (l.ext)
+  {
+    b.U(l.repFormat != 0 ? 1 : 0, 1); // update_rep_format_flag
+    if (l.repFormat != 0)
+      b.U(l.repFormat, 8); // sps_rep_format_idx
+  }
+  else
+  {
+    b.UE(1); // chroma_format_idc
+    b.UE(3840);
+    b.UE(2160);
+    b.U(0, 1); // conformance_window_flag
+    b.UE(2);
+    b.UE(2);
+  }
+  b.UE(4); // log2_max_pic_order_cnt_lsb_minus4
+  if (!l.ext)
+  {
+    b.U(1, 1); // sps_sub_layer_ordering_info_present_flag
+    b.UE(4);
+    b.UE(2);
+    b.UE(0);
+  }
+  b.UE(0); // log2_min_luma_coding_block_size_minus3
+  b.UE(3);
+  b.UE(0);
+  b.UE(3);
+  b.UE(0);
+  b.UE(0);
+  b.U(1, 1); // scaling_list_enabled_flag
+  if (l.ext)
+    b.U(l.inferScaling ? 1 : 0, 1); // sps_infer_scaling_list_flag
+  if (l.inferScaling)
+    b.U(0, 6); // sps_scaling_list_ref_layer_id
+  else
+    b.U(0, 1); // sps_scaling_list_data_present_flag
+  b.U(0, 1); // amp_enabled_flag
+  b.U(1, 1); // sample_adaptive_offset_enabled_flag
+  b.U(0, 1); // pcm_enabled_flag
+  b.UE(1); // num_short_term_ref_pic_sets
+  b.UE(1); // num_negative_pics
+  b.UE(0); // num_positive_pics
+  b.UE(0); // delta_poc_s0_minus1
+  b.U(1, 1); // used_by_curr_pic_s0_flag
+  b.U(0, 1); // long_term_ref_pics_present_flag
+  b.U(1, 1); // sps_temporal_mvp_enabled_flag
+  b.U(1, 1); // strong_intra_smoothing_enabled_flag
+  b.U(l.vui ? 1 : 0, 1); // vui_parameters_present_flag
+  if (l.vui)
+  {
+    b.U(0, 1); // aspect_ratio_info_present_flag
+    b.U(0, 1); // overscan_info_present_flag
+    b.U(0, 1); // video_signal_type_present_flag
+    b.U(0, 1); // chroma_loc_info_present_flag
+    b.U(0, 1); // neutral_chroma_indication_flag
+    b.U(l.fieldSeq ? 1 : 0, 1);
+    b.U(l.frameFieldInfo ? 1 : 0, 1);
+    b.U(0, 1); // default_display_window_flag
+    b.U(0, 1); // vui_timing_info_present_flag
+    b.U(0, 1); // bitstream_restriction_flag
+  }
+  b.U(0, 1); // sps_extension_present_flag
+  std::vector<uint8_t> nal = {0x42, 0x09}; // SPS, nuh_layer_id 1, nuh_temporal_id_plus1 1
+  const std::vector<uint8_t> e = Ebsp(b.Finish());
+  nal.insert(nal.end(), e.begin(), e.end());
+  return nal;
+}
+
+// an hvcC record with one array of the NAL units given (all of one type, as FFmpeg's mov demuxer appends the arrays of
+// an lhvC record to the hvcC one)
+static std::vector<uint8_t> Hvcc(const std::vector<std::vector<uint8_t>>& nals)
+{
+  std::vector<uint8_t> out(22, 0);
+  out[0] = 1;
+  out[21] = 0xFF; // lengthSizeMinusOne 3
+  out.push_back(1); // numOfArrays
+  out.insert(out.end(), {0x21, 0, static_cast<uint8_t>(nals.size())});
+  for (const auto& n : nals)
+  {
+    out.push_back(static_cast<uint8_t>(n.size() >> 8));
+    out.push_back(static_cast<uint8_t>(n.size()));
+    out.insert(out.end(), n.begin(), n.end());
+  }
+  return out;
+}
+
 static std::vector<uint8_t> AnnexB(const std::vector<std::vector<uint8_t>>& nals)
 {
   std::vector<uint8_t> out;
@@ -275,6 +389,36 @@ int main()
     const Result m = Check(AV_CODEC_ID_HEVC, mixed.data(), mixed.size());
     Check(!m.progressive && m.byPictureTiming, "a plain set and one with the flag: left to the timing");
     Check(!Check(AV_CODEC_ID_H264, flag.data(), flag.size()).byPictureTiming, "H.264: never by this");
+  }
+  // ---- MV-HEVC: the set of the second layer, read with its own syntax (H.265 Annex F)
+  {
+    const auto check = [](const std::vector<uint8_t>& data) { return Check(AV_CODEC_ID_HEVC, data.data(), data.size()); };
+    const Result plain = check(Hvcc({Sps(false, false), Sps1({})}));
+    Check(plain.progressive && !plain.byPictureTiming,
+          "MV-HEVC, both sets without fields: progressive (" + std::string(plain.reason) + ")");
+    Check(check(AnnexB({Sps(false, false), Sps1({})})).progressive, "... also in Annex B");
+    Check(check(Hvcc({Sps(false, false), Sps1({.vui = false})})).progressive, "a layer set without a VUI: progressive");
+    const Result fields = check(Hvcc({Sps(false, false), Sps1({.fieldSeq = true})}));
+    Check(!fields.progressive && !fields.byPictureTiming, "field_seq_flag in the second layer only: fields");
+    const Result timed = check(Hvcc({Sps(false, false), Sps1({.frameFieldInfo = true})}));
+    Check(!timed.progressive && !timed.byPictureTiming,
+          "frame_field_info_present_flag in the second layer: not proven, not left to the base layer's timing");
+    const Result timedBase = check(Hvcc({Sps(false, true), Sps1({})}));
+    Check(!timedBase.progressive && !timedBase.byPictureTiming,
+          "frame_field_info_present_flag in the base layer of a two-layer stream: not proven");
+    Check(check(Hvcc({Sps(false, false), Sps1({.ext = false})})).progressive,
+          "a second-layer set with the base syntax: progressive");
+    Check(!check(Hvcc({Sps(false, false), Sps1({.ext = false, .fieldSeq = true})})).progressive,
+          "... and with field_seq_flag: fields");
+    Check(!check(Hvcc({Sps(false, false), Sps1({.repFormat = 1})})).progressive,
+          "sps_rep_format_idx 1, which FFmpeg rejects: not proven");
+    Check(!check(Hvcc({Sps(false, false), Sps1({.inferScaling = true})})).progressive,
+          "sps_infer_scaling_list_flag, which FFmpeg rejects: not proven");
+    // the set read with the syntax of the base layer would end early or land on other bits
+    std::vector<uint8_t> cut = Sps1({});
+    cut.resize(cut.size() - 2);
+    Check(!check(Hvcc({Sps(false, false), cut})).progressive, "a second-layer set cut short: not proven");
+    Check(check(Hvcc({Sps(false, false)})).progressive, "the base set alone in an hvcC: progressive");
   }
   // ---- the length fields
   {

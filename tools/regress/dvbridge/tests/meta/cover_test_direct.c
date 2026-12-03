@@ -29,7 +29,11 @@
 //          before would have left it): the bytes, compared; with PQ subtitles drawn into the picture anywhere
 //          after it is made whole (dvbridge_render_complete()); the picture made whole against the whole one,
 //          for a capture; and the time of a frame each way.
-// usage: cover_test <file> <all|cover|time|frames|window|gui|fuse|guitime> [pictures] [Kodi's shaders (for gui, fuse
+//  subs:   subtitles over the bottom bar of a picture, frame by frame through the pack (dvbridge_render_set_subtitles(),
+//          dvbridge_render_pack()): the level 5 block read back from the bytes of each frame, one line and two, gaps,
+//          a pause, the subtitles turned off in a frame dropped after its pack, 30 s without a line, a video that goes
+//          back or starts again.
+// usage: cover_test <file> <all|cover|time|frames|window|gui|fuse|guitime|subs> [pictures] [Kodi's shaders (for gui, fuse
 // and guitime)]
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -738,6 +742,130 @@ static int ComposedFrame(struct gl* g, const struct picture* p, int gui, uint64_
   dvbridge_gl_frame_release(&e);
   dvbridge_gl_frame_release(&b);
   return ok;
+}
+
+// subs: a frame of a stream with nothing drawn over it, with the subtitles of the frame drawn in box (NULL: none) and
+// subtitles stream on (dvbridge_render_set_subtitles(), as RenderManager gives them) and packed as Kodi packs a frame
+// (dvbridge_render_pack()); then committed (shown) or not (dropped); its pts advanced by a frame, or not (a pause
+// that repeats the frame): the bottom offset of the level 5 block that it sends, read back from its bytes (-1: failed)
+static int SubsFrame(struct gl* g, const struct picture* p, const int* box, unsigned stream, int commit, int advance)
+{
+  struct dvbridge_gl_frame b = {0}, e = {0};
+  if (!Import(g, p, &b, &e))
+    return -1;
+  if (advance)
+    g_pts += 41708.0;
+  const struct dvbridge_geometry full = {W, H, 0, 0, W, H};
+  int ok = dvbridge_render_rgb(g->renderer, &b.frame, p->meta, p->bytes, g_pts, p->layered ? g_pts : NAN, full);
+  dvbridge_render_set_subtitles(g->renderer, box, stream);
+  ok = ok && dvbridge_render_pack(g->renderer, g->packer, g->fbo, W, H, true, DVBRIDGE_COVER_MEASURE);
+  ok = ok && ReadInto(g->fbo, g->bytes);
+  if (ok && commit)
+    ok = dvbridge_render_commit(g->renderer);
+  unsigned l5[4] = {0}, id = 0, refresh = 0;
+  if (ok && TransportL5(g->bytes, l5, &id, &refresh) < 0)
+    ok = 0;
+  dvbridge_gl_frame_release(&e);
+  dvbridge_gl_frame_release(&b);
+  return ok ? (int)l5[3] : -1;
+}
+
+// subtitles over the bottom bar, end to end (issue #40): what each frame sends in its level 5 block, read back from its
+// packed bytes. One line does not hold the bar, a second within 30 s does, and it stays held over gaps and past the 2 s
+// of a drawing; a pause that repeats the frame counts no line; the subtitles turned off or changed let it go, also when
+// the frame that says it is dropped after its pack; 30 s without a line, a video that goes back or starts again let it
+// go
+static void SubsPart(struct gl* g, struct picture* pictures)
+{
+  dvbridge_render_use_source_transport(g->renderer, 1);
+  dvbridge_renderer_reset(g->renderer);
+  const struct picture* p = &pictures[0];
+  // (the film's bottom offset, nothing over it)
+  const int m = SubsFrame(g, p, NULL, 2, 1, 1);
+  if (m < 40)
+  {
+    printf("subs: the film has no bottom bar to put subtitles over (%d)\n", m);
+    Check(0, "subtitles over the bottom bar: a film with one");
+    return;
+  }
+  const int box[4] = {1200, H - m + 10, 2600, H - 10};
+  int at[64], n = 0;
+  // frames of a line, frames without one
+#define LINE(frames, sub, stream)                                                                                     \
+  for (int i_ = 0; i_ < (frames); ++i_)                                                                               \
+    at[n++] = SubsFrame(g, p, (sub) ? box : NULL, (stream), 1, 1)
+  n = 0;
+  LINE(3, 1, 2);
+  LINE(3, 0, 2);
+  const int oneLine = at[0] == m && at[1] == m && at[2] == m && at[3] == m && at[5] == m;
+  LINE(3, 1, 2);
+  LINE(2, 0, 2);
+  const int held = at[6] == 0 && at[8] == 0 && at[9] == 0 && at[10] == 0;
+  // 3 s later, nothing drawn: still held (past the 2 s of a drawing)
+  g_pts += 3e6;
+  const int past2s = SubsFrame(g, p, NULL, 2, 1, 1) == 0;
+  // the subtitles turned off: the frame that says it is packed and dropped; the next one shown lets the bar go
+  const int dropped = SubsFrame(g, p, NULL, 0, 0, 1);
+  const int afterDropped = SubsFrame(g, p, NULL, 0, 1, 1);
+  printf("subs: bottom bar %d rows; one line %d %d %d, gap %d %d %d; a second line %d %d %d, gap %d %d; 3 s later %s; "
+         "subtitles turned off in a frame dropped after its pack (%d), the next frame shown %d\n",
+         m, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7], at[8], at[9], at[10], past2s ? "held" : "NOT held",
+         dropped, afterDropped);
+  Check(oneLine, "one line of subtitles over the bottom bar does not hold it in the area");
+  Check(held, "a second line within 30 s holds the bottom bar in the area, over the gaps between lines");
+  Check(past2s, "held past the 2 s that a drawing holds an edge");
+  Check(dropped >= 0 && afterDropped == m,
+        "subtitles turned off in a frame that is dropped after its pack: the next frame shown lets the bar go");
+
+  // a pause in the first line: the frame repeated (same pts) without the line and then with it counts no second line
+  dvbridge_renderer_reset(g->renderer);
+  n = 0;
+  LINE(3, 1, 2);
+  at[n++] = SubsFrame(g, p, NULL, 2, 1, 0);
+  at[n++] = SubsFrame(g, p, box, 2, 1, 0);
+  LINE(2, 1, 2);
+  const int paused = at[0] == m && at[3] == m && at[4] == m && at[5] == m && at[6] == m;
+  printf("subs: a pause in a line, the frame repeated without it and with it: %d %d %d | %d %d | %d %d\n", at[0], at[1],
+         at[2], at[3], at[4], at[5], at[6]);
+  Check(paused, "a pause that repeats the frame counts no second line");
+
+  // held, then: the subtitles changed (shown); 30 s without a line; the video goes back; it starts again
+  int let[4];
+  for (int k = 0; k < 4; ++k)
+  {
+    dvbridge_renderer_reset(g->renderer);
+    n = 0;
+    LINE(2, 1, 2);
+    LINE(2, 0, 2);
+    LINE(2, 1, 2);
+    const int was = at[4] == 0 && at[5] == 0;
+    if (k == 0)
+      let[k] = SubsFrame(g, p, NULL, 5, 1, 1);
+    else if (k == 1)
+    {
+      g_pts += 31e6;
+      let[k] = SubsFrame(g, p, NULL, 2, 1, 1);
+    }
+    else if (k == 2)
+    {
+      g_pts -= 10e6;
+      let[k] = SubsFrame(g, p, NULL, 2, 1, 1);
+    }
+    else
+    {
+      dvbridge_renderer_reset(g->renderer);
+      let[k] = SubsFrame(g, p, NULL, 2, 1, 1);
+    }
+    let[k] = was ? let[k] : -2;
+  }
+  printf("subs: held, then the subtitles changed %d, 30 s without a line %d, the video goes back %d, it starts again %d "
+         "(-2: not held before)\n",
+         let[0], let[1], let[2], let[3]);
+  Check(let[0] == m, "held: the subtitles changed let the bar go");
+  Check(let[1] == m, "held: 30 s without a line lets the bar go");
+  Check(let[2] == m, "held: the video that goes back lets the bar go");
+  Check(let[3] == m, "held: the video that starts again lets the bar go");
+#undef LINE
 }
 
 static void FramesPart(struct gl* g, struct picture* pictures, unsigned count)
@@ -2163,7 +2291,7 @@ int main(int argc, char** argv)
   if (shaders && !strcmp(mode, "guires"))
     GuiResPart(shaders);
   if (all || !strcmp(mode, "frames") || !strcmp(mode, "window") || !strcmp(mode, "gui") ||
-      !strcmp(mode, "fuse") || !strcmp(mode, "guitime") || !strcmp(mode, "pr"))
+      !strcmp(mode, "fuse") || !strcmp(mode, "guitime") || !strcmp(mode, "pr") || !strcmp(mode, "subs"))
   {
     struct picture* pictures = calloc(wanted, sizeof(*pictures));
     const int decoded = Decode(argv[1], pictures, wanted);
@@ -2174,6 +2302,8 @@ int main(int argc, char** argv)
         WindowPart(&g, &pictures[0]);
       if (all || !strcmp(mode, "frames"))
         FramesPart(&g, pictures, wanted);
+      if (all || !strcmp(mode, "subs"))
+        SubsPart(&g, pictures);
 #ifdef DVBRIDGE_RENDER_DRAWN
       if (shaders && (all || !strcmp(mode, "gui")))
         GuiPart(&g, pictures, wanted, shaders);

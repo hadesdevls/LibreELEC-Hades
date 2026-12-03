@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 02:01:36 +0000
+Subject: [PATCH] [Hades][GBM] The outputs are probed off the frame after a
+ hot-plug event
+
+After a hot-plug event of an nvidia-drm device, the look at the display in use (LookForRelink()) probed
+every connector of the device with drmModeGetConnector() on the thread that draws, before the commit
+of the frame. nvidia-drm answers a probe by asking each display for its state and EDID again. A TV
+sends such an event about 2 s after each change of mode, so on an RTX 4080 SUPER with three displays
+connected every start of Dolby Vision had a gap of about 250 ms there, and a picture skipped as late
+in the same millisecond as the hot-plug line of kodi.log.
+
+The probe now runs as the read of the display's SCDC already did: on a thread of its own
+(HOTPLUG_RELINK::OffFrame), through a descriptor of its own for the device (the same open file, so it
+probes as the DRM master, and it stays valid if Kodi closes its own meanwhile), and a later frame takes
+its answer once it is there; no frame waits for it. The decision is made from that answer with the
+facts of the event, as before (RelinkWithOutputs()), so its verdicts and their log lines are the same;
+how long the probe took is logged (INFO when about a frame or more and longer than before, DEBUG
+otherwise). The checks of the HDR and deep-colour lock, which wait while a read of the display's SCDC
+is in flight, also wait while the probe is, as they did when the probe ran on this thread. Where no
+descriptor or thread can be had, the probe is made on the thread that draws, as before, and kodi.log
+says so.
+
+No other probe of a connector runs on the thread that draws while a video plays: the look of a video
+that starts (CheckDisplayChange()) runs on the player's thread, the look of the menus in Dolby Vision
+only while nothing plays, and the modes are read again on the application thread, never while playing
+(ModesInTheWay()).
+
+NVKMS takes one lock for a probe of a display and for a commit, display by display, so a commit made
+while the probe reads an EDID can still wait for that one display; it no longer waits for all of them.
+
+Fixes: 8d573f5 ("windowing/gbm: a display that is back on a scrambled HDMI link of nvidia-drm has the output set up again")
+---
+ xbmc/windowing/gbm/HotplugRelink.h            | 45 ++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 82 ++++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 12 ++-
+ 3 files changed, 134 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/HotplugRelink.h b/xbmc/windowing/gbm/HotplugRelink.h
+index 2edc1bb5e65c452fa07d0b5424cc477d51734064..5c06f924ba690f34f72d3c3df7ba3927b515f3f3 100644
+--- a/xbmc/windowing/gbm/HotplugRelink.h
++++ b/xbmc/windowing/gbm/HotplugRelink.h
+@@ -9,7 +9,9 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstdint>
++#include <future>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -85,6 +87,49 @@ constexpr int64_t SPACING_MS = 30000;
+ constexpr int64_t SCRAMBLED_ABOVE_KHZ = 340000;
+ //! ... and above this one TMDS cannot carry it: HDMI 2.1 sends it over FRL
+ constexpr int64_t TMDS_MAX_KHZ = 600000;
++//! a probe of the outputs after an event (on a thread of its own: OffFrame) that took this long or
++//! longer, about a frame at 24 Hz (41.7 ms), is said at INFO where it took longer than any before;
++//! the others at DEBUG
++constexpr int64_t PROBE_TELL_MS = 40;
++
++/*!
++ * Work of the look after a hot-plug event that can block (the probe of the outputs, which
++ * nvidia-drm answers by asking each display for its state and EDID again, tens of milliseconds a
++ * display; the read of the display's SCDC over its DDC bus), done on a thread of its own: a later
++ * frame takes its answer once it is there, and no frame waits for it. The thread that draws starts
++ * it and takes its answer; nothing else touches it.
++ */
++template<typename T>
++class OffFrame
++{
++public:
++  //! Starts work() on a thread of its own (std::system_error where none can be started: nothing
++  //! is in flight then)
++  template<typename F>
++  void Start(F&& work)
++  {
++    m_at = std::chrono::steady_clock::now();
++    m_answer = std::async(std::launch::async, std::forward<F>(work));
++  }
++  //! Whether work was started and its answer not taken yet
++  bool InFlight() const { return m_answer.valid(); }
++  //! Its answer once it is there, and how long it took; nothing while it is not there or nothing
++  //! is in flight (it never waits)
++  std::optional<T> Take(int64_t& tookMs)
++  {
++    if (!m_answer.valid() ||
++        m_answer.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
++      return std::nullopt;
++    tookMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++                 std::chrono::steady_clock::now() - m_at)
++                 .count();
++    return m_answer.get();
++  }
++
++private:
++  std::future<T> m_answer;
++  std::chrono::steady_clock::time_point m_at{};
++};
+ 
+ //! The DDC addresses and SCDC registers that are read (HDMI 2.0 and 2.1)
+ constexpr uint8_t EDID_ADDRESS = 0x50;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 97c7adfe1b09854c77e07c45b0635fcb028a16f6..837bc171810a7e96525249db1fb35be80cb26cbe 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -2102,6 +2102,26 @@ void CWinSystemGbmGLESContext::LookForRelink()
+                               : read.said);
+     return;
+   }
++  // The outputs probed after an event, on a thread of their own: their answer once it is there (a
++  // frame never waits for it), and the look goes on from them with the facts of the event
++  if (m_relinkProbe.InFlight())
++  {
++    int64_t took = 0;
++    std::optional<RelinkOutputs> outputs = m_relinkProbe.Take(took);
++    if (!outputs)
++      return;
++    // (how long a probe of every output takes on nvidia-drm, which asks each display for its state
++    // and EDID again, under the lock of NVKMS that a commit takes too: measured here, at INFO the
++    // first time it takes a frame or more and each time it takes longer than ever before)
++    const bool tell = took >= HOTPLUG_RELINK::PROBE_TELL_MS && took > m_relinkProbeLongestMs;
++    m_relinkProbeLongestMs = std::max(m_relinkProbeLongestMs, took);
++    CLog::Log(tell ? LOGINFO : LOGDEBUG,
++              "Hot-plug: the {} connectors of the graphics card were probed in {} ms, on a thread "
++              "of their own (a frame does not wait for it)",
++              outputs->size(), took);
++    RelinkWithOutputs(m_relinkProbeFacts, &*outputs);
++    return;
++  }
+   const unsigned int hotplugs = m_displayWatch->Hotplugs();
+   if (hotplugs == m_relinkHotplugs ||
+       m_displayWatch->SinceHotplugMs() < HOTPLUG_RELINK::SETTLE_MS)
+@@ -2117,12 +2137,62 @@ void CWinSystemGbmGLESContext::LookForRelink()
+   facts.nvidia = nvidia;
+   facts.drivenAsHdmi = NVIDIA_DUAL_MODE::DrivenAsHdmi(
+       connector->GetType(), connector->ReadPropertyValue(NVIDIA_DUAL_MODE::PROPERTY));
+-  const uint32_t own = *connector->GetConnectorId();
+   if (nvidia)
+   {
+     // The display in use as a probe finds it, and every other output of the device: an event
+-    // that another output explains is not taken as one of the display in use
++    // that another output explains is not taken as one of the display in use. The probe runs on a
++    // thread of its own, with a descriptor of its own for the device (the same open file, so that
++    // it probes as the DRM master; it stays valid if Kodi closes its own meanwhile): nvidia-drm asks
++    // each display for its state and EDID again, which held the frame up for about 250 ms after
++    // each change of mode with three displays connected (a picture skipped as late).
++    const int probeFd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++    if (probeFd >= 0)
++    {
++      try
++      {
++        m_relinkProbeFacts = facts;
++        m_relinkProbe.Start(
++            [probeFd]
++            {
++              RelinkOutputs outputs = OutputsOfDevice(probeFd, true);
++              close(probeFd);
++              return outputs;
++            });
++        return;
++      }
++      catch (const std::system_error& error)
++      {
++        close(probeFd);
++        CLog::Log(LOGWARNING,
++                  "Hot-plug: no thread could be started to probe the outputs ({}): they are "
++                  "probed by the thread that draws",
++                  error.what());
++      }
++    }
++    else
++      CLog::Log(LOGWARNING,
++                "Hot-plug: no descriptor of the device for a probe of the outputs on a thread of "
++                "its own ({}): they are probed by the thread that draws",
++                std::strerror(errno));
+     auto outputs = OutputsOfDevice(fd, true);
++    RelinkWithOutputs(facts, &outputs);
++    return;
++  }
++  RelinkWithOutputs(facts, nullptr);
++}
++
++void CWinSystemGbmGLESContext::RelinkWithOutputs(HOTPLUG_RELINK::Facts facts,
++                                                 RelinkOutputs* probed)
++{
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
++  if (!connector)
++    return;
++  const int fd = drm->GetFileDescriptor();
++  const uint32_t own = *connector->GetConnectorId();
++  if (probed)
++  {
++    RelinkOutputs& outputs = *probed;
+     const auto ownNow = outputs.find(own);
+     const auto ownBefore = m_relinkOutputs.find(own);
+     facts.connected = ownNow != outputs.end() && ownNow->second.first;
+@@ -2313,7 +2383,10 @@ void CWinSystemGbmGLESContext::LookForDeepLock()
+                       .count();
+   check.outputOn = connector && drm->IsActive() && drm->GetCrtc() &&
+                    drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0;
+-  check.readInFlight = m_relinkRead.valid() || m_hdrLockRead.valid() || m_deepLockRead.valid();
++  // (Hades: also while the outputs are probed after a hot-plug event, which reads their EDID over
++  // the same buses: as when that probe was made by this thread)
++  check.readInFlight = m_relinkRead.valid() || m_relinkProbe.InFlight() || m_hdrLockRead.valid() ||
++                       m_deepLockRead.valid();
+   std::string said;
+   if (m_deepLockRead.valid())
+   {
+@@ -2672,7 +2745,8 @@ void CWinSystemGbmGLESContext::LookForHdrLock()
+ #ifdef HAVE_DVBRIDGE
+   check.outputOn = check.outputOn && !m_outputHandover.HoldsOutput();
+ #endif
+-  check.readInFlight = m_relinkRead.valid() || m_hdrLockRead.valid();
++  // (Hades: also while the outputs are probed after a hot-plug event: LookForDeepLock())
++  check.readInFlight = m_relinkRead.valid() || m_relinkProbe.InFlight() || m_hdrLockRead.valid();
+   std::string said;
+   if (m_hdrLockRead.valid())
+   {
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 303927e8fd3e3de1cbd1f8cbf5a755741ce6dfd7..4e90bb83e520b0c597e350a8e878e6faa813dbc9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -721,8 +721,18 @@ private:
+   unsigned int m_relinkHotplugs{0};
+   //! ... the outputs of the device as the last look found them (connected, and their EDID),
+   //! taken first with the first frame; and the driver of the device
+-  std::map<uint32_t, std::pair<bool, std::vector<uint8_t>>> m_relinkOutputs;
++  using RelinkOutputs = std::map<uint32_t, std::pair<bool, std::vector<uint8_t>>>;
++  RelinkOutputs m_relinkOutputs;
+   bool m_relinkOutputsTaken{false};
++  //! ... the probe of the outputs after an event (nvidia-drm), made on a thread of its own (a frame
++  //! never waits for it: it held one up for about 250 ms with three displays connected), and the
++  //! facts of the event that it is for
++  HOTPLUG_RELINK::OffFrame<RelinkOutputs> m_relinkProbe;
++  HOTPLUG_RELINK::Facts m_relinkProbeFacts;
++  int64_t m_relinkProbeLongestMs{0};
++  //! ... the look after an event, from the outputs that the probe found (nvidia-drm) or without
++  //! them (nullptr): the facts of the output now, the read of the display's SCDC, the decision
++  void RelinkWithOutputs(HOTPLUG_RELINK::Facts facts, RelinkOutputs* probed);
+   std::string m_relinkDriver;
+   //! ... when the output was last turned off and on for it
+   bool m_relinkDone{false};

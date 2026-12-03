@@ -1,0 +1,630 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 16:55:22 +0000
+Subject: [PATCH] [Hades][videoplayer] AV1 Dolby Vision without a record made
+ profile 10 from its RPUs
+
+A HEVC stream that no Dolby Vision record declares, but whose first
+packets bring an RPU, is made Dolby Vision where the RPU says for sure
+what it is (CDVDDemuxFFmpeg::ProbeDolbyVision(), CDVLayerMerge::
+RecordFromRpu()). An AV1 stream with the same RPUs, in the ITU-T T.35
+metadata OBUs of Dolby, was not: it played as the HDR10, HLG or SDR its
+base layer is, and its RPUs only kept it from being measured or made
+Dolby Vision from its HDR10+ metadata. FFmpeg's AV1 decoders (av1dec and
+libdav1d) read those RPUs without a record already (they take profile 10
+when none is given), so only the decision was missing.
+
+The probe now reads the RPU of an AV1 temporal unit too:
+
+- KODI::UTILS::AV1::DolbyVisionRpuPayload() (utils/Av1Obu.h) finds, with
+  the OBU walker of the AV1 metadata, the first ITU-T T.35 metadata of
+  Dolby (country 0xB5, provider 0x003B) with the provider oriented code
+  0x00000800, and gives its payload after that code, without trailing
+  bits: the bytes FFmpeg's AV1 decoders give ff_dovi_rpu_parse().
+- dvbridge_rpu_probe_av1() (tools/dvbridge/dvbridge_probe.c) reads the
+  EMDF container around the RPU as ff_dovi_rpu_parse() does for profile
+  10: its fixed 27-bit header (0x01BE6841), the size of the RPU
+  (variable_bits(8), 6 to 512 bytes), the RPU, which is not aligned to a
+  byte, and the protection after it (0x400 in 17 bits). Anything else is
+  no RPU. The header of the RPU is then read by the same code as that of
+  HEVC: it moves, unchanged, out of dvbridge_rpu_probe_packet() into
+  probe_rpu_header(), which both call.
+- CDVLayerMerge::RecordFromAv1Rpu() makes the record: profile 10, with
+  the compatibility and the level RecordFromRpu() gives where it tells
+  profile 5 (10.0) or 8 (10.1 for BT.2020 PQ, 10.4 for HLG, 10.2 for
+  BT.709). Where RecordFromRpu() cannot tell for sure (a colour that says
+  neither, an RPU of profile 4 or 7, which needs an enhancement layer AV1
+  does not have), there is no record and the stream plays as it is, as
+  for HEVC; kodi.log says so, with the guess named as one of HEVC.
+
+ProbeDolbyVision() takes the AV1 path for AV1 streams and the HEVC one
+as before for HEVC: the HEVC probe is the same code on the same bytes. A
+stream with a record of its own is never probed, so an AV1 Dolby Vision
+file as a container declares it plays exactly as before, natively too.
+An AV1 stream whose Dolby T.35 metadata cannot be read stays as it was:
+it is neither promoted nor measured nor made Dolby Vision from HDR10+.
+
+Tests: TestDVAv1Rpu (with ENABLE_DVBRIDGE) builds temporal units and
+EMDF containers bit by bit: the payload and its oriented code, the same
+RPU read alike in HEVC and in AV1, its header, protection, sizes (6 to
+512, in one and two groups of bits) and truncations, and the records of
+10.1, 10.4, 10.2 and 10.0, none for an unknown colour or for profile 7,
+and RecordFromRpu() of HEVC as before.
+---
+ tools/dvbridge/dvbridge_probe.c               |  65 +++-
+ tools/dvbridge/dvbridge_probe.h               |   8 +
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  28 +-
+ .../VideoPlayer/DVDDemuxers/DVLayerMerge.cpp  |  12 +
+ .../VideoPlayer/DVDDemuxers/DVLayerMerge.h    |  14 +
+ .../DVDDemuxers/test/CMakeLists.txt           |   3 +-
+ .../DVDDemuxers/test/TestDVAv1Rpu.cpp         | 282 ++++++++++++++++++
+ xbmc/utils/Av1Obu.h                           |  36 +++
+ 8 files changed, 424 insertions(+), 24 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVAv1Rpu.cpp
+
+diff --git a/tools/dvbridge/dvbridge_probe.c b/tools/dvbridge/dvbridge_probe.c
+index b0d737aea9922773b360d97129a8099780e4175d..783a512bbeddb4cf51586b757f989bd1c2f2d589 100644
+--- a/tools/dvbridge/dvbridge_probe.c
++++ b/tools/dvbridge/dvbridge_probe.c
+@@ -24,21 +24,11 @@ static bool find_layer_unit(const uint8_t *unit, size_t size, void *context)
+     return true;
+ }
+ 
+-void dvbridge_rpu_probe_packet(const uint8_t *data, size_t size, int length_size,
+-                               struct dvbridge_rpu_probe *out)
++/* The header of an RPU, unescaped and with its prefix (25) first, as ff_dovi_rpu_parse() reads it:
++ * what dvbridge_rpu_probe says of it (out was set to zeros) */
++static void probe_rpu_header(const uint8_t *rpu, size_t n, bool layer,
++                             struct dvbridge_rpu_probe *out)
+ {
+-    memset(out, 0, sizeof(*out));
+-    if (!data || !size || length_size < 0 || length_size > 4)
+-        return;
+-
+-    bool layer = false;
+-    dvbridge_rpu_units(data, size, length_size, find_layer_unit, &layer);
+-    struct dvbridge_rpu_find find = {0};
+-    dvbridge_rpu_units(data, size, length_size, dvbridge_rpu_find_unit, &find);
+-    if (!find.rpu)
+-        return;
+-    uint8_t rpu[DVBRIDGE_RPU_BYTES];
+-    size_t n = dvbridge_rpu_unescape(find.rpu, find.size, rpu);
+     while (n && !rpu[n - 1])
+         --n;
+     if (n < 5 || rpu[0] != 25) /* the prefix of an RPU in a NAL unit */
+@@ -93,6 +83,53 @@ void dvbridge_rpu_probe_packet(const uint8_t *data, size_t size, int length_size
+         out->profile = 8;
+ }
+ 
++void dvbridge_rpu_probe_packet(const uint8_t *data, size_t size, int length_size,
++                               struct dvbridge_rpu_probe *out)
++{
++    memset(out, 0, sizeof(*out));
++    if (!data || !size || length_size < 0 || length_size > 4)
++        return;
++
++    bool layer = false;
++    dvbridge_rpu_units(data, size, length_size, find_layer_unit, &layer);
++    struct dvbridge_rpu_find find = {0};
++    dvbridge_rpu_units(data, size, length_size, dvbridge_rpu_find_unit, &find);
++    if (!find.rpu)
++        return;
++    uint8_t rpu[DVBRIDGE_RPU_BYTES];
++    const size_t n = dvbridge_rpu_unescape(find.rpu, find.size, rpu);
++    probe_rpu_header(rpu, n, layer, out);
++}
++
++void dvbridge_rpu_probe_av1(const uint8_t *data, size_t size, struct dvbridge_rpu_probe *out)
++{
++    memset(out, 0, sizeof(*out));
++    if (!data || !size)
++        return;
++    /* the EMDF container of Dolby Vision in AV1, as ff_dovi_rpu_parse() takes it for profile 10:
++     * its fixed header (27 bits: emdf_version 0, key_id 6, emdf_payload_id 31 and its extension
++     * 225, and the flags), the size of the RPU (variable_bits(8), 6 to 512 bytes), the RPU, which
++     * is not aligned to a byte, and the protection after it (0x400 in 17 bits) */
++    struct dvbridge_rpu_bits b = {.data = data, .size = size};
++    if (dvbridge_rpu_bits_get(&b, 27) != 0x01be6841u)
++        return;
++    uint64_t length = dvbridge_rpu_bits_get(&b, 8);
++    while (!b.over && dvbridge_rpu_bits_get(&b, 1)) {
++        if (length > 512)
++            return;
++        length = (length + 1) << 8 | dvbridge_rpu_bits_get(&b, 8);
++    }
++    if (b.over || length < 6 || length > 512)
++        return;
++    uint8_t rpu[1 + 512];
++    rpu[0] = 25; /* as in a NAL unit of HEVC, for probe_rpu_header() */
++    for (size_t i = 0; i < length; ++i)
++        rpu[1 + i] = (uint8_t)dvbridge_rpu_bits_get(&b, 8);
++    if (dvbridge_rpu_bits_get(&b, 17) != 0x400 || b.over)
++        return;
++    probe_rpu_header(rpu, 1 + (size_t)length, false, out);
++}
++
+ struct dvbridge_residual_probe {
+     struct dvbridge_rpu_nlq nlq;
+     int length_size;
+diff --git a/tools/dvbridge/dvbridge_probe.h b/tools/dvbridge/dvbridge_probe.h
+index 6113cac172fbb311bebafe1cf349e1c7bba2ec06..4d7008906b5dfe29406f368e2e100343f50abf92 100644
+--- a/tools/dvbridge/dvbridge_probe.h
++++ b/tools/dvbridge/dvbridge_probe.h
+@@ -41,6 +41,14 @@ struct dvbridge_rpu_probe {
+ void dvbridge_rpu_probe_packet(const uint8_t *data, size_t size, int length_size,
+                                struct dvbridge_rpu_probe *out);
+ 
++/* Hades: the same of the RPU of an AV1 temporal unit: data is the payload of its ITU-T T.35
++ * metadata of Dolby after the provider oriented code 0x00000800 (KODI::UTILS::AV1::
++ * DolbyVisionRpuPayload()), the EMDF container that ff_dovi_rpu_parse() takes for profile 10. Its
++ * header is read as that of HEVC; layer is never set (an AV1 stream has no enhancement layer), and
++ * profile is FFmpeg's guess for HEVC, of which profile 10 is the AV1 form of 5 and 8
++ * (CDVLayerMerge::RecordFromAv1Rpu()). out is all zeros where it has no RPU that can be read. */
++void dvbridge_rpu_probe_av1(const uint8_t *data, size_t size, struct dvbridge_rpu_probe *out);
++
+ /* Hades: for the video library (CDVDFileInfo): what the RPUs of the access units of a profile 7
+  * stream say of the residual of their pictures, read as the bridge reads them before it decodes
+  * the enhancement layer (dvbridge_rpu_nlq_packet(), dvbridge_mel.h), with the mappings that the
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 46386385d952cf1c5e4cab7099cec27a55d2aaeb..0aa507f7d0265a844b8456386000d743b1e25305 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -38,6 +38,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/SystemClock.h"
++#include "utils/Av1Obu.h"
+ #include "utils/FontUtils.h"
+ #include "utils/HdrColour.h"
+ #include "utils/LanguageTag.h"
+@@ -1589,8 +1590,8 @@ void CDVDDemuxFFmpeg::LogDVNotJoined(const char* reason)
+ 
+ // A HEVC stream that no Dolby Vision record declares, and whose first packets bring an RPU: the
+ // RPU says what it is (CDVLayerMerge::RecordFromRpu()), and only what can be told for sure makes
+-// it Dolby Vision. A stream without one stays as it is: nothing of it changes. (Hades: an AV1 stream,
+-// which no RPU makes Dolby Vision here, is looked at for its HDR10, HDR10+ and HLG: ProbeHdr10Plus())
++// it Dolby Vision. A stream without one stays as it is: nothing of it changes. (Hades: an AV1 stream
++// the same, from the RPU of its ITU-T T.35 metadata of Dolby: profile 10, RecordFromAv1Rpu())
+ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+                                        int streamIdx,
+                                        const uint8_t* data,
+@@ -1618,12 +1619,19 @@ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+   ++probed;
+ 
+   const AVStream* avStream = m_pFormatContext->streams[streamIdx];
+-  // Hades: the RPUs of an AV1 stream (ITU-T T.35 metadata of Dolby) are not read for a record here:
+-  // without one such a stream plays as it is, as before; they keep it from being measured or made
+-  // Dolby Vision from its HDR10+ metadata, and give it back where it was made so
++  // Hades: of an AV1 stream, the RPU of its ITU-T T.35 metadata of Dolby, in the EMDF container in
++  // which FFmpeg's AV1 decoders read it. One that cannot be read leaves the stream as it is: it is
++  // then neither measured nor made Dolby Vision from its HDR10+ metadata
+   // (CDVHdr10Plus::AccessUnit::dolbyVision)
++  const bool av1 = stream->codec == AV_CODEC_ID_AV1;
+   dvbridge_rpu_probe probe{};
+-  if (stream->codec == AV_CODEC_ID_HEVC)
++  if (av1)
++  {
++    const KODI::UTILS::AV1::Payload rpu =
++        KODI::UTILS::AV1::DolbyVisionRpuPayload(data, static_cast<size_t>(size));
++    dvbridge_rpu_probe_av1(rpu.data, rpu.size, &probe);
++  }
++  else
+     dvbridge_rpu_probe_packet(data, static_cast<size_t>(size),
+                               CDVLayerMerge::LengthSize(avStream->codecpar), &probe);
+   if (!probe.rpu)
+@@ -1638,13 +1646,15 @@ void CDVDDemuxFFmpeg::ProbeDolbyVision(CDemuxStream* stream,
+ 
+   AVRational rate = av_guess_frame_rate(m_pFormatContext, const_cast<AVStream*>(avStream), nullptr);
+   AVDOVIDecoderConfigurationRecord record{};
+-  if (!CDVLayerMerge::RecordFromRpu(probe, avStream->codecpar, rate, record))
++  if (!(av1 ? CDVLayerMerge::RecordFromAv1Rpu(probe, avStream->codecpar, rate, record)
++            : CDVLayerMerge::RecordFromRpu(probe, avStream->codecpar, rate, record)))
+   {
+     CLog::Log(LOGINFO,
+               "CDVDDemuxFFmpeg: stream {} has Dolby Vision RPUs but no Dolby Vision record, and "
+               "they do not say for sure what it is (RPU profile {}, {} enhancement layer, a "
+-              "guess of profile {}): it plays as it is",
+-              streamIdx, probe.rpu_profile, probe.layer ? "with an" : "no", probe.profile);
++              "guess of profile {}{}): it plays as it is",
++              streamIdx, probe.rpu_profile, probe.layer ? "with an" : "no", probe.profile,
++              av1 ? " of HEVC, in AV1" : "");
+     return;
+   }
+   CLog::Log(LOGINFO,
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+index 630e31cd01fa1189b29b6a5fb713ab09f19f205e..bd546efbeb7b3de5e89b0b90c5929abc8e3f85bd 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+@@ -540,6 +540,18 @@ bool CDVLayerMerge::RecordFromRpu(const dvbridge_rpu_probe& probe,
+   return true;
+ }
+ 
++bool CDVLayerMerge::RecordFromAv1Rpu(const dvbridge_rpu_probe& probe,
++                                     const AVCodecParameters* parameters,
++                                     AVRational rate,
++                                     AVDOVIDecoderConfigurationRecord& record)
++{
++  // (an RPU of both layers would make profile 7: AV1 has no enhancement layer)
++  if (probe.layer || !RecordFromRpu(probe, parameters, rate, record))
++    return false;
++  record.dv_profile = 10;
++  return true;
++}
++
+ CDVLayerMerge::~CDVLayerMerge()
+ {
+   Forget(m_base);
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
+index 6dc33947dcf3ec4b3fe501affcda94362900055b..b0bf229c6d51eb0477bfac65d6ce1218304784dc 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
+@@ -200,6 +200,20 @@ public:
+                             AVRational rate,
+                             AVDOVIDecoderConfigurationRecord& record);
+ 
++  /*!
++   * \brief Hades: the record of an AV1 stream that no Dolby Vision record declares, from the RPU
++   *        of its ITU-T T.35 metadata (dvbridge_rpu_probe_av1())
++   *
++   * Profile 10, the Dolby Vision of AV1, single-layer: where RecordFromRpu() would tell profile 5
++   * (compatibility 0) or profile 8 (1, 4 or 2 by the colour of the stream), with the same
++   * compatibility and level. Nothing else: an RPU of an enhancement layer has no picture to go
++   * with in AV1.
++   */
++  static bool RecordFromAv1Rpu(const struct dvbridge_rpu_probe& probe,
++                               const AVCodecParameters* parameters,
++                               AVRational rate,
++                               AVDOVIDecoderConfigurationRecord& record);
++
+   //! \brief What the packets of an unverified pair said (Layers::verified)
+   enum class Verification
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/test/CMakeLists.txt
+index 03e97abfdf99b6f9856eb91229be5c54e0e47a92..d3ee1c71d5b1d3e28643437dc5dfda60c9645a35 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/test/CMakeLists.txt
+@@ -3,7 +3,8 @@ set(SOURCES TestBlurayOffsetMetadata.cpp
+             TestDVDDemuxUtils.cpp)
+ 
+ if(ENABLE_DVBRIDGE)
+-  list(APPEND SOURCES TestDVHdr10Plus.cpp)
++  list(APPEND SOURCES TestDVAv1Rpu.cpp
++                      TestDVHdr10Plus.cpp)
+ endif()
+ 
+ core_add_test_library(dvddemuxers_test)
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVAv1Rpu.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVAv1Rpu.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd7c552968c085ffe881ed7c41129d3ba59e34d7
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVAv1Rpu.cpp
+@@ -0,0 +1,282 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++// Hades: an AV1 stream with Dolby Vision RPUs and no record is made Dolby Vision of profile 10 as a
++// HEVC one is made 5 or 8 (CDVDDemuxFFmpeg::ProbeDolbyVision())
++
++#include "cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h"
++#include "utils/Av1Obu.h"
++
++#include <cstdint>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++extern "C"
++{
++#include "dvbridge_probe.h"
++
++#include <libavcodec/codec_par.h>
++}
++
++namespace
++{
++using Bytes = std::vector<uint8_t>;
++
++class Bits
++{
++public:
++  void Put(uint64_t value, unsigned int n)
++  {
++    for (unsigned int i = n; i-- > 0;)
++    {
++      if (m_bit % 8 == 0)
++        m_bytes.push_back(0);
++      m_bytes.back() |= ((value >> i) & 1) << (7 - m_bit % 8);
++      ++m_bit;
++    }
++  }
++  void Ue(uint64_t value)
++  {
++    unsigned int n = 0;
++    while ((value + 1) >> (n + 1))
++      ++n;
++    Put(0, n);
++    Put(value + 1, n + 1);
++  }
++  Bytes Get() const { return m_bytes; }
++
++private:
++  Bytes m_bytes;
++  size_t m_bit = 0;
++};
++
++struct Shape
++{
++  unsigned int rpuProfile = 1;
++  bool fullRange = false;
++  unsigned int vdrMinus8 = 4;
++  bool elResampling = false;
++  bool residualDisabled = true;
++};
++
++// an RPU of type 2 (its header, then bytes that no zero byte ends)
++Bytes Rpu(const Shape& s, size_t size = 16)
++{
++  Bits b;
++  b.Put(2, 6); // rpu_type
++  b.Put(0, 11); // rpu_format
++  b.Put(s.rpuProfile, 4);
++  b.Put(0, 4); // vdr_rpu_level
++  b.Put(1, 1); // vdr_seq_info_present_flag
++  b.Put(0, 1); // chroma_resampling_explicit_filter_flag
++  b.Put(0, 2); // coefficient_data_type
++  b.Ue(23); // coefficient_log2_denom
++  b.Put(1, 2); // vdr_rpu_normalized_idc
++  b.Put(s.fullRange, 1);
++  b.Ue(2); // bl_bit_depth_minus8
++  b.Ue(2); // el_bit_depth_minus8
++  b.Ue(s.vdrMinus8);
++  b.Put(0, 1); // spatial_resampling_filter_flag
++  b.Put(0, 3); // reserved
++  b.Put(s.elResampling, 1);
++  b.Put(s.residualDisabled, 1);
++  Bytes rpu = b.Get();
++  rpu.resize(size, 0xaa);
++  return rpu;
++}
++
++// the EMDF container of AV1 around it, as ff_dovi_rpu_parse() reads it
++Bytes Emdf(const Bytes& rpu, uint32_t magic = 0x01be6841u, uint32_t protection = 0x400)
++{
++  Bits b;
++  b.Put(magic, 27);
++  // variable_bits(8): one group of 8 bits up to 255, two up to 65791
++  if (rpu.size() < 256)
++  {
++    b.Put(rpu.size(), 8);
++    b.Put(0, 1);
++  }
++  else
++  {
++    b.Put((rpu.size() >> 8) - 1, 8);
++    b.Put(1, 1);
++    b.Put(rpu.size() & 0xff, 8);
++    b.Put(0, 1);
++  }
++  for (const uint8_t byte : rpu)
++    b.Put(byte, 8);
++  b.Put(protection, 17);
++  return b.Get();
++}
++
++// a temporal unit: a temporal delimiter, its ITU-T T.35 metadata of Dolby, a frame
++Bytes TemporalUnit(const Bytes& emdf, uint8_t oriented = 0x08)
++{
++  Bytes body = {0x04, 0xb5, 0x00, 0x3b, 0x00, 0x00, oriented, 0x00};
++  body.insert(body.end(), emdf.begin(), emdf.end());
++  body.push_back(0x80);
++  Bytes data = {0x12, 0x00, 0x2a, static_cast<uint8_t>(body.size())};
++  data.insert(data.end(), body.begin(), body.end());
++  data.insert(data.end(), {0x32, 0x01, 0x00});
++  return data;
++}
++
++dvbridge_rpu_probe ProbeAv1(const Bytes& data)
++{
++  const KODI::UTILS::AV1::Payload rpu =
++      KODI::UTILS::AV1::DolbyVisionRpuPayload(data.data(), data.size());
++  dvbridge_rpu_probe probe{};
++  dvbridge_rpu_probe_av1(rpu.data, rpu.size, &probe);
++  return probe;
++}
++
++AVCodecParameters Colour(AVColorPrimaries primaries, AVColorTransferCharacteristic transfer)
++{
++  AVCodecParameters parameters{};
++  parameters.codec_type = AVMEDIA_TYPE_VIDEO;
++  parameters.codec_id = AV_CODEC_ID_AV1;
++  parameters.color_primaries = primaries;
++  parameters.color_trc = transfer;
++  parameters.width = 3840;
++  parameters.height = 2160;
++  return parameters;
++}
++
++const AVRational RATE = {24000, 1001};
++} // namespace
++
++TEST(TestDVAv1Rpu, Payload)
++{
++  const Bytes emdf = Emdf(Rpu({}));
++  const Bytes data = TemporalUnit(emdf);
++  const KODI::UTILS::AV1::Payload rpu =
++      KODI::UTILS::AV1::DolbyVisionRpuPayload(data.data(), data.size());
++  ASSERT_EQ(emdf.size(), rpu.size);
++  EXPECT_EQ(emdf, Bytes(rpu.data, rpu.data + rpu.size));
++  // another provider oriented code, and none
++  const Bytes other = TemporalUnit(emdf, 0x09);
++  EXPECT_EQ(nullptr, KODI::UTILS::AV1::DolbyVisionRpuPayload(other.data(), other.size()).data);
++  const Bytes none = {0x12, 0x00, 0x32, 0x01, 0x00};
++  EXPECT_EQ(0u, KODI::UTILS::AV1::DolbyVisionRpuPayload(none.data(), none.size()).size);
++}
++
++TEST(TestDVAv1Rpu, ReadAsHevc)
++{
++  // the same RPU in an HEVC access unit (a slice, then the RPU in a unit of type 62) and in AV1
++  for (const Shape& s : {Shape{}, Shape{0, true, 2, false, true}, Shape{1, false, 4, true, false}})
++  {
++    Bytes rpu = Rpu(s);
++    Bytes hevc = {0x00, 0x00, 0x00, 0x03, 0x26, 0x01, 0xaf, 0x00, 0x00, 0x00};
++    hevc.push_back(static_cast<uint8_t>(rpu.size() + 3));
++    hevc.insert(hevc.end(), {0x7c, 0x01, 0x19});
++    hevc.insert(hevc.end(), rpu.begin(), rpu.end());
++    dvbridge_rpu_probe fromHevc{};
++    dvbridge_rpu_probe_packet(hevc.data(), hevc.size(), 4, &fromHevc);
++    const dvbridge_rpu_probe fromAv1 = ProbeAv1(TemporalUnit(Emdf(rpu)));
++    EXPECT_TRUE(fromHevc.rpu);
++    EXPECT_TRUE(fromAv1.rpu);
++    EXPECT_FALSE(fromAv1.layer);
++    EXPECT_EQ(fromHevc.rpu_profile, fromAv1.rpu_profile);
++    EXPECT_EQ(fromHevc.vdr_bit_depth, fromAv1.vdr_bit_depth);
++    EXPECT_EQ(fromHevc.bl_full_range, fromAv1.bl_full_range);
++    EXPECT_EQ(fromHevc.el_resampling, fromAv1.el_resampling);
++    EXPECT_EQ(fromHevc.residual_disabled, fromAv1.residual_disabled);
++    EXPECT_EQ(fromHevc.profile, fromAv1.profile);
++  }
++}
++
++TEST(TestDVAv1Rpu, NotAnRpu)
++{
++  const Bytes rpu = Rpu({});
++  EXPECT_FALSE(ProbeAv1(TemporalUnit(Emdf(rpu, 0x01be6840u))).rpu) << "its header";
++  EXPECT_FALSE(ProbeAv1(TemporalUnit(Emdf(rpu, 0x01be6841u, 0x401))).rpu) << "its protection";
++  EXPECT_FALSE(ProbeAv1(TemporalUnit(Emdf(Bytes(rpu.begin(), rpu.begin() + 5)))).rpu) << "5 bytes";
++  for (const size_t less : {1, 2})
++  {
++    Bytes cut = Emdf(rpu);
++    cut.resize(cut.size() - less);
++    EXPECT_FALSE(ProbeAv1(TemporalUnit(cut)).rpu) << "cut short by " << less;
++  }
++  Bytes type = rpu;
++  type[0] ^= 0x04; // rpu_type 3
++  EXPECT_FALSE(ProbeAv1(TemporalUnit(Emdf(type))).rpu) << "another type";
++  dvbridge_rpu_probe probe{};
++  probe.rpu = true;
++  dvbridge_rpu_probe_av1(nullptr, 20, &probe);
++  EXPECT_FALSE(probe.rpu);
++}
++
++TEST(TestDVAv1Rpu, Sizes)
++{
++  // 6 to 512 bytes, as ff_dovi_rpu_parse() takes them; the size in two groups of bits from 256 on
++  for (const size_t size : {8, 255, 256, 300, 511, 512})
++  {
++    const Bytes emdf = Emdf(Rpu({}, size));
++    dvbridge_rpu_probe probe{};
++    dvbridge_rpu_probe_av1(emdf.data(), emdf.size(), &probe);
++    EXPECT_TRUE(probe.rpu) << size;
++    EXPECT_EQ(8u, probe.profile) << size;
++  }
++  for (const size_t size : {513, 600})
++  {
++    const Bytes emdf = Emdf(Rpu({}, size));
++    dvbridge_rpu_probe probe{};
++    dvbridge_rpu_probe_av1(emdf.data(), emdf.size(), &probe);
++    EXPECT_FALSE(probe.rpu) << size;
++  }
++}
++
++TEST(TestDVAv1Rpu, RecordOfProfile10)
++{
++  AVDOVIDecoderConfigurationRecord record{};
++  const dvbridge_rpu_probe p8 = ProbeAv1(TemporalUnit(Emdf(Rpu({}))));
++  ASSERT_EQ(8u, p8.profile);
++  const AVCodecParameters pq = Colour(AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084);
++  ASSERT_TRUE(CDVLayerMerge::RecordFromAv1Rpu(p8, &pq, RATE, record));
++  EXPECT_EQ(10, record.dv_profile);
++  EXPECT_EQ(1, record.dv_bl_signal_compatibility_id);
++  EXPECT_EQ(1, record.rpu_present_flag);
++  EXPECT_EQ(1, record.bl_present_flag);
++  EXPECT_EQ(0, record.el_present_flag);
++  AVDOVIDecoderConfigurationRecord hevc{};
++  ASSERT_TRUE(CDVLayerMerge::RecordFromRpu(p8, &pq, RATE, hevc));
++  EXPECT_EQ(8, hevc.dv_profile) << "HEVC as before";
++  EXPECT_EQ(hevc.dv_level, record.dv_level);
++  EXPECT_EQ(hevc.dv_bl_signal_compatibility_id, record.dv_bl_signal_compatibility_id);
++
++  const AVCodecParameters hlg = Colour(AVCOL_PRI_BT2020, AVCOL_TRC_ARIB_STD_B67);
++  ASSERT_TRUE(CDVLayerMerge::RecordFromAv1Rpu(p8, &hlg, RATE, record));
++  EXPECT_EQ(10, record.dv_profile);
++  EXPECT_EQ(4, record.dv_bl_signal_compatibility_id);
++  const AVCodecParameters sdr = Colour(AVCOL_PRI_BT709, AVCOL_TRC_BT709);
++  ASSERT_TRUE(CDVLayerMerge::RecordFromAv1Rpu(p8, &sdr, RATE, record));
++  EXPECT_EQ(2, record.dv_bl_signal_compatibility_id);
++  // a colour that says nothing for sure
++  const AVCodecParameters unknown = Colour(AVCOL_PRI_UNSPECIFIED, AVCOL_TRC_UNSPECIFIED);
++  EXPECT_FALSE(CDVLayerMerge::RecordFromAv1Rpu(p8, &unknown, RATE, record));
++
++  // the RPU of profile 5: 10.0
++  const dvbridge_rpu_probe p5 = ProbeAv1(TemporalUnit(Emdf(Rpu({0, true, 2, false, true}))));
++  ASSERT_EQ(5u, p5.profile);
++  ASSERT_TRUE(CDVLayerMerge::RecordFromAv1Rpu(p5, &pq, RATE, record));
++  EXPECT_EQ(10, record.dv_profile);
++  EXPECT_EQ(0, record.dv_bl_signal_compatibility_id);
++
++  // the RPU of an enhancement layer (profile 7), and none: no record
++  const dvbridge_rpu_probe p7 = ProbeAv1(TemporalUnit(Emdf(Rpu({1, false, 4, true, false}))));
++  ASSERT_EQ(7u, p7.profile);
++  EXPECT_FALSE(CDVLayerMerge::RecordFromAv1Rpu(p7, &pq, RATE, record));
++  EXPECT_FALSE(CDVLayerMerge::RecordFromAv1Rpu(dvbridge_rpu_probe{}, &pq, RATE, record));
++  // that of a HEVC stream with both layers (which an AV1 one never has): profile 7 for HEVC only
++  dvbridge_rpu_probe layers = p7;
++  layers.layer = true;
++  ASSERT_TRUE(CDVLayerMerge::RecordFromRpu(layers, &pq, RATE, record));
++  EXPECT_EQ(7, record.dv_profile);
++  EXPECT_FALSE(CDVLayerMerge::RecordFromAv1Rpu(layers, &pq, RATE, record));
++}
+diff --git a/xbmc/utils/Av1Obu.h b/xbmc/utils/Av1Obu.h
+index cecdaf3d81b1ca81ead30c18ef3c47b1a148efe4..2ea7ec4f99e87df2d9b2dc965289db21fd4764b8 100644
+--- a/xbmc/utils/Av1Obu.h
++++ b/xbmc/utils/Av1Obu.h
+@@ -136,6 +136,42 @@ inline bool IsHdr10PlusT35(const uint8_t* t35, size_t size)
+          t35[4] == 0x01 && t35[5] == 4 && t35[6] <= 1;
+ }
+ 
++//! Bytes inside the data given
++struct Payload
++{
++  const uint8_t* data = nullptr;
++  size_t size = 0;
++};
++
++/*!
++ * \brief The RPU of Dolby Vision of a temporal unit, in its container: the payload of its first
++ *        ITU-T T.35 metadata of Dolby with the provider oriented code 0x00000800, after that code
++ *        and without trailing bits (T35Size()), as FFmpeg's AV1 decoders give it to
++ *        ff_dovi_rpu_parse() (ff_itut_t35_parse_buffer()); none (nullptr) where there is no such
++ *        metadata
++ */
++inline Payload DolbyVisionRpuPayload(const uint8_t* data, size_t size)
++{
++  Payload found;
++  ForEachObu(data, size,
++             [&found](const Obu& obu)
++             {
++               uint64_t type = 0;
++               size_t offset = 0;
++               if (!ReadMetadata(obu, type, offset) || type != METADATA_TYPE_ITUT_T35)
++                 return true;
++               const uint8_t* t35 = obu.payload + offset;
++               const size_t t35Size = T35Size(t35, obu.size - offset);
++               if (t35Size < 7 || !IsDolbyT35(t35, t35Size) || t35[3] != 0x00 || t35[4] != 0x00 ||
++                   t35[5] != 0x08 || t35[6] != 0x00)
++                 return true;
++               found.data = t35 + 7;
++               found.size = t35Size - 7;
++               return false;
++             });
++  return found;
++}
++
+ //! What a temporal unit says of its picture and its HDR metadata before it is decoded
+ struct TemporalUnit
+ {

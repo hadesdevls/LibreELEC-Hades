@@ -89,7 +89,7 @@ A Dolby Vision player decodes the film, puts its layers together and sends the p
 - **Smooth gradients on an 8-bit screen.** Where Hades maps or upscales a picture into 8 bits (an SDR screen, a laptop panel), it adds a fine noise instead of rounding, so skies and fades show no steps. Never on native Dolby Vision, nor on a 10-bit output.
 - **Upscalers,** an expert choice: RAVU, FSRCNNX 8, FSRCNNX 16 or AiUpscale rebuild the fine detail of a video smaller than the screen, such as 1080p on a 4K TV, with a choice of its own for animation. While a video plays, the Video page of the player information (O) has a button for them.
 - **The frame of the video, saved alone:** Shift+Print Screen, or *Save the frame of the video* in the video settings of the player, saves the frame of the film without menus or subtitles, at the video's own size, with an SDR copy beside it when it is HDR.
-- **Subtitles in the black bars,** an option: for a film wider than the screen, such as a 2.39:1 film on a 16:9 TV, subtitles go into the bar under the picture so that they never cover it.
+- **Subtitles in the black bars,** an option: for a film wider than the screen, such as a 2.39:1 film on a 16:9 TV, subtitles go into the bar under the picture so that they never cover it; or, the other way round, inside the picture just above the bar, so that nothing is drawn over the bars.
 - **Subtitles that follow the speech,** an option: subtitles that you add from a file or download are moved while the video plays so that they appear with the dialogue, whether they were made with a delay, for another frame rate or for another cut of the film.
 - **Test patterns for calibration** in SDR, HDR10 and Dolby Vision (PLUGE, clipping, grey ramp and windows, colours), played through the same path as your videos, with every sample coded without loss.
 - **HDR photos in HDR:** an AVIF or HEIF photo in PQ or HLG goes out as HDR10 or HLG on an HDR display, in the slideshow too.
@@ -312,7 +312,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 - [Changelog](CHANGELOG.md): what changed in each version.
 - [Credits](CREDITS.md): whose code, findings and ideas are in Hades, with the source of each.
 
-Versions in 1.3: Linux 7.4-rc5 (a release candidate of Linux 7.4), Kodi 22 (the `Piers` branch after 22.0rc2, up to cbe6334ad598), FFmpeg 9.1 (with fixes from `master`), Mesa 26.3.1, libplacebo (01097db3b288), NVIDIA 620.73.04 and, for the GeForce GTX 900 and GTX 10 cards and the TITAN V, NVIDIA 580.196.11, and OpenJDK 27.0.1.1 for Blu-ray Java menus, on LibreELEC `master` (13.0 in development, after 13.0 Beta 1, up to c24e955fc544). LibreELEC 13.0 is not a final release yet.
+Versions in 1.3.1: Linux 7.4-rc5 (a release candidate of Linux 7.4), Kodi 22 (the `Piers` branch after 22.0rc2, up to cbe6334ad598), FFmpeg 9.1 (with fixes from `master`), Mesa 26.3.1, libplacebo (40a885d63faf), NVIDIA 620.85.02 and, for the GeForce GTX 900 and GTX 10 cards and the TITAN V, NVIDIA 580.196.11, and OpenJDK 27.0.1.1 for Blu-ray Java menus, on LibreELEC `master` (13.0 in development, after 13.0 Beta 1, up to c24e955fc544). LibreELEC 13.0 is not a final release yet.
 
 ## Building from source
 
@@ -330,7 +330,7 @@ Good to know:
 - Everything in the image is compiled from source, except the files that [NOTICE.md](NOTICE.md) names (NVIDIA's closed parts and the BIOS boot files of syslinux, as LibreELEC takes them) and the firmware. The test clips of *Check this setup* are made during the build, with x265 and FFmpeg built for the build machine; no encoder goes into the image.
 - The dates written into a build come from the time of its commit (`SOURCE_DATE_EPOCH`), so that builds of the same commit can be compared byte for byte.
 - A clean build takes 20 to 45 minutes on a 32-thread machine, much longer on a small one. My builds run without network access, from sources fetched and verified beforehand.
-- **If you change the tree and share your build, give it your own name** (`BUILDER_NAME=<your name> make image`) and say that it is yours. Without one, the build calls itself "Hades 1.3".
+- **If you change the tree and share your build, give it your own name** (`BUILDER_NAME=<your name> make image`) and say that it is yours. Without one, the build calls itself "Hades 1.3.1".
 - The Windows installer is a small C# program in `tools/hades-installer/`. `build.ps1` builds it with the compiler that Windows already has, as `LibreELEC-Hades-Installer.exe`, the one that is published, and `LibreELEC-Hades-Installer-tests.exe`, the same installer with the self-tests for developers.
 - The pictures of this README are in `docs/images`, with the script that draws the header, the version and the diagrams from the mark of the build.
 

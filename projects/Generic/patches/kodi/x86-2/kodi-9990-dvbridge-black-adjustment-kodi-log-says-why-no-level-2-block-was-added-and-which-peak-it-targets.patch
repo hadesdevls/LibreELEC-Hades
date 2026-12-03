@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:23:31 +0000
+Subject: [PATCH] [Hades][DVBridge] Black adjustment: kodi.log says why no
+ level 2 block was added, and which peak it targets
+
+With the black adjustment of standard output on, a frame that sends no trims gets a neutral level 2
+block whose target is the display's peak. Where the frame moved no block and got none, kodi.log
+said "the display's peak is not known" whatever the reason. It is one of four, and the serializer
+now says which (reading.black_l2_none): the peak is not known; the frame has no level 1 block of
+its own for the block to follow; the video's level 8 block was left out of that frame after the
+place of a level 2 block had passed (its v4.0 part found not to be carried: the frames after it get
+one); or the frame's payload has no room left. The line says it.
+
+The peak is the one that the content mapping v4.0 is decided against: the TV's Dolby Vision block
+or, with videoscreen.hadesdvcm40manual, the one set by hand for that TV (the commit that added the
+setting said the Dolby VSVDB's only). The comments of the serializer and the log line say so; the
+help of the setting ("your TV's peak") holds for both and stays as it is.
+
+Fixes: 7e3b7fa ("[Hades][DVBridge] A black adjustment for standard Dolby Vision output, off by default")
+---
+ tools/dvbridge/dvbridge_core.c                |  1 +
+ tools/dvbridge/dvbridge_core.h                |  2 ++
+ tools/dvbridge/dvbridge_metadata.h            | 21 +++++++++++++++++--
+ .../VideoRenderers/DVBridgeGLES.cpp           | 12 +++++++----
+ 4 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index 4ae8d4d7a1462b048b92b0aa6882c597e84f990f..7ae73d3c72f8a8504d56ca7eaf66627de73fd5c6 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -361,6 +361,7 @@ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+     reading->black_l8 = r->black_l8;
+     reading->black_clamped = r->black_clamped;
+     reading->black_l2_added = r->black_l2_added;
++    reading->black_l2_none = r->black_l2_none;
+     reading->cm40_auto = candidate->state.cm40_auto && candidate->state.cm40_auto_on;
+     reading->cm40_auto_source = candidate->state.cm40_auto_source;
+     reading->cm40_auto_revoked = candidate->state.cm40_auto_revoked;
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 41ad13e8aeeb97feb7dd351127c9229a952d8ee3..5897efcb6c14a88bc79f392db6cd98cc2682b562 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -304,6 +304,8 @@ struct dvbridge_reading {
+     int black_step;
+     unsigned black_l2, black_l8, black_clamped;
+     bool black_l2_added;
++    /* Hades: where it moved none and added none, why none was added (a fixed text; NULL otherwise) */
++    const char *black_l2_none;
+     unsigned packets;     /* transport packets of the payload */
+     bool scene_refresh;   /* the frame refreshes the scene */
+     unsigned metadata_id;
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index 2a9b50607e64de9e4502796d000f62dae37d52b6..9051f62933c12c173102165e5885aa1db073b7bf 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -70,9 +70,11 @@ struct dvbridge_dv_reading {
+     bool l5_left_out, l5_as_given, level_order, l3_added;
+     unsigned l254_zeroed;
+     /* Hades: the black step (dvbridge_dv::black_step): the level 2 and level 8 blocks whose trim_offset it moved, the
+-     * offsets it took past 0 or 4095 (clamped), and whether a level 2 block of its own was added */
++     * offsets it took past 0 or 4095 (clamped), and whether a level 2 block of its own was added; where the frame
++     * moved none and got none, why none was added (black_l2_none, a fixed text; NULL otherwise) */
+     unsigned black_l2, black_l8, black_clamped;
+     bool black_l2_added;
++    const char *black_l2_none;
+ };
+ 
+ /* The state of the serializer of one output: the payload of 6.2 and the packets of 6.3 made from it. */
+@@ -268,7 +270,12 @@ struct dvbridge_dv {
+      * the trims or the v4.0 part left out for the display) and has a level 1 block, a level 2 block for the display's
+      * peak (cm40_auto_peak_pq, from its Dolby VSVDB) whose trims are all neutral (2048) but this offset: the trims of
+      * a target are applied by the display where it is that target, and neutral trims are no trims (fandangos, LG C1
+-     * and a MediaTek TV: a neutral level 2 block maps as none). None where the display's peak is not known. A level 8
++     * and a MediaTek TV: a neutral level 2 block maps as none). The display's peak is the one that the content mapping
++     * v4.0 is decided against (dvbridge_set_cm40()): its Dolby VSVDB's, or the one set by hand for it
++     * (videoscreen.hadesdvcm40manual, a TV whose block declares a wrong one). None where that peak is not known, where
++     * the frame has no level 1 block, where its payload has no room left, or in the frame whose level 8 block is left
++     * out after the place of a level 2 block (its v4.0 part found not to be carried: the frames after it get one);
++     * reading.black_l2_none says which. A level 8
+      * block is never made: its targets are those of level 10 and of the display's own list, which are not public.
+      * The pixels are not changed. 0: the metadata as before, byte for byte. Kept through dvbridge_dv_restart(): the
+      * user's. */
+@@ -998,6 +1005,7 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     d->reading.l254_zeroed = 0;
+     d->reading.black_l2 = d->reading.black_l8 = d->reading.black_clamped = 0;
+     d->reading.black_l2_added = false;
++    d->reading.black_l2_none = NULL;
+     /* 6.2.1 table 3: dm_metadata() */
+     d->size = 0;
+     d->payload[d->size++] = 0; /* reserved_0x00_8bits */
+@@ -1295,6 +1303,15 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     d->reading.l1_none = !l1;
+     if (black_l2 && l1 == 1 && !area)
+         dvbridge_dv_black_l2(d, count_pos);
++    /* Hades: a black step that moved nothing and added nothing: why (kodi.log says it) */
++    if (d->black_step && !d->reading.black_l2_added && !d->reading.black_l2 && !d->reading.black_l8)
++        d->reading.black_l2_none =
++            !d->cm40_auto_peak_pq ? "the display's peak is not known"
++            : l1 != 1             ? "the frame has no level 1 block for it to follow"
++            : l8_sent && d->reading.cm40_dropped
++                ? "the video's level 8 block was left out of this frame after the place of a level 2 block (its "
++                  "content mapping v4.0 part cannot be carried; the frames after it get one)"
++                : "the frame's metadata have no room left for it";
+     if (!area && !dvbridge_dv_made_area(d, taken, count_pos, l12 ? NULL : c))
+         return false; /* (d->refused says why) */
+     /* Hades: the default v4.0 part (cm40_default), after the v2.9 part as an RPU has it, converted for
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 9e21b9747a45c054de611f89559a413d83be4a83..9a31a9043ad0d9fa68817daff04ba3f445f7f91a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1098,11 +1098,15 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+               "; the black adjusted by {:+d} codes of the trim offset (the setting): {} level 2 and {} "
+               "level 8 blocks of the video moved{}{}",
+               reading.black_step, reading.black_l2, reading.black_l8,
+-              reading.black_l2_added ? ", and a neutral level 2 block added for the display's peak "
+-                                       "(the frame sends no trims)"
++              reading.black_l2_added
++                  ? std::string(", and a neutral level 2 block added for the display's peak, the one "
++                                "that the content mapping v4.0 is decided against (the frame sends no "
++                                "trims)")
+               : reading.black_l2 || reading.black_l8
+-                  ? ""
+-                  : ", and none added: the frame sends no trims and the display's peak is not known",
++                  ? std::string()
++                  : StringUtils::Format(", and none added: the frame sends no trims and {}",
++                                        reading.black_l2_none ? reading.black_l2_none
++                                                              : "no level 2 block could be added"),
+               reading.black_clamped ? StringUtils::Format(" ({} offsets held at the end of their range)",
+                                                           reading.black_clamped)
+                                     : std::string());

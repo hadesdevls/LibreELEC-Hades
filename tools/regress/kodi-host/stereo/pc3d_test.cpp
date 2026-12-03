@@ -173,7 +173,8 @@ void Gamepad()
   size_t holds = 0;
   for (size_t at = video.find("holdtime"); at != std::string::npos; at = video.find("holdtime", at + 1))
     ++holds;
-  check(holds == 2, "FullscreenVideo: the hold of B as before and the hold of Start, no other",
+  check(Has(video, "<y holdtime=\"500\">ActivateWindow(playerprocessinfo,dolbyvision)</y>") && holds == 3,
+        "FullscreenVideo: the hold of B as before, the hold of Start and the hold of Y (the Dolby Vision page), no other",
         std::to_string(holds));
 }
 
@@ -337,8 +338,9 @@ void Exit3D()
         "GetStereoOffers(): a half layout at 2160p told by the InfoFrame where the EDID declares it; at 24 to 30 Hz "
         "only where the driver names the format by its CTA-861 number (NV_HDMI_3D_AVI_CTA_VIC), whatever the HDMI "
         "version of the display, as the kernel");
-  check(Has(gbm, "  const bool driverTells =\n      !plain ||\n"
-                 "      !STEREO::FormatNamed(mode, connector->SupportsProperty(STEREO::NVIDIA_3D_AVI_CTA_VIC));"),
+  check(Has(gbm, "  const bool driverTells = STEREO::DriverTells(\n"
+                 "      mode, plain, connector->SupportsProperty(STEREO::NVIDIA_3D_AVI_CTA_VIC));") &&
+            Has(Read("xbmc/windowing/gbm/drm/DRMStereo.h"), "  return !plain || !FormatNamed(mode, aviCtaVic);"),
         "the commit tells a half layout at 2160p at 24 to 30 Hz by the rule of the offers");
   check(Has(gbm, "aviCtaVic ? \"at 2160p at 24 to 30 Hz too: the driver names those modes by their CTA-861 \"") &&
             Has(gbm, ": \"not at 2160p at 24 to 30 Hz, which the driver tells by a format number of \"") &&

@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:18:27 +0000
+Subject: [PATCH] [Hades][DVBridge] Subtitles turned off let the bar go even
+ when that frame is not shown
+
+A bar that subtitles keep coming over is held in the active area sent (level 5) until none has
+come for 30 s, or the subtitles are turned off or changed (DVBRIDGE_DV_SUBTITLES_GONE). The change
+was told only to the frame packed (its cover), and the state of the bridge takes a frame's only when
+it is committed (shown). dvbridge_render_pack() forgot the change once it had packed it: a frame
+packed and then not shown (dropped, its pack failing after the cover, a change of mode) lost it, and
+the bar stayed held up to 30 s after the subtitles were turned off or changed.
+
+The change now goes to the committed state too, at once (dvbridge_subtitles_gone()), as well as to
+the frame packed; the frame that follows is prepared from a state that holds nothing for the old
+subtitles, whether that frame was shown or not. (A renderer that serializes from another's state,
+for a reference, changes nothing of it.)
+
+Fixes: eed1627 ("[Hades][DVBridge] A bar that subtitles keep coming over stays in the active area")
+---
+ tools/dvbridge/dvbridge_core.c     |  6 ++++++
+ tools/dvbridge/dvbridge_core.h     |  4 ++++
+ tools/dvbridge/dvbridge_metadata.h | 23 +++++++++++++++--------
+ tools/dvbridge/dvbridge_render.c   | 22 ++++++++++++++++++----
+ 4 files changed, 43 insertions(+), 12 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index a4f27d22a3d607336abd30420ec90439cf694ee1..4ae8d4d7a1462b048b92b0aa6882c597e84f990f 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -267,6 +267,12 @@ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cov
+     return true;
+ }
+ 
++void dvbridge_subtitles_gone(struct dvbridge_context *context)
++{
++    if (context)
++        dvbridge_dv_subtitles_let_go(&context->state, "the subtitles were turned off or changed");
++}
++
+ unsigned dvbridge_candidate_subtitle_held(const struct dvbridge_candidate *candidate, const char **why)
+ {
+     if (why)
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index d7eca80b36de6102f9d1c6af41e950bfa07a9425..41ad13e8aeeb97feb7dd351127c9229a952d8ee3 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -212,6 +212,10 @@ void dvbridge_candidate_destroy(struct dvbridge_candidate *candidate);
+ #define DVBRIDGE_DV_SUBTITLES_GONE 1024u
+ #endif
+ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cover);
++/* Hades: the subtitles were turned off or changed (DVBRIDGE_DV_SUBTITLES_GONE): the committed state lets
++ * go of every bar held for them at once, whether the frame that says so is shown (committed) or not, so
++ * that a frame dropped after its pack does not leave the bar held for 30 s. */
++void dvbridge_subtitles_gone(struct dvbridge_context *context);
+ /* Hades: the edges (1 left, 2 right, 4 top, 8 bottom) that the candidate holds in the area sent for
+  * subtitles that keep coming over their bars; why (may be NULL): why one was last let go (a fixed
+  * text), NULL where none was */
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index ab477edea0c0f1a08f8735aaec803ed85e000e11..2a9b50607e64de9e4502796d000f62dae37d52b6 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -904,6 +904,18 @@ static inline void dvbridge_dv_black_l2(struct dvbridge_dv *d, unsigned count_po
+ /* Hades: source: 0 the picture converted to BT.2020, 1 the composer's picture as it is, 2 the
+  * composer's picture (YCbCr, or ICtCp with the matrices of its RPU) in IPT-PQ-c2 with the matrices of a
+  * licensed core (dvbridge_source_to_ipt(), dvbridge_ipt.h) */
++/* Hades: every bar held for subtitles is let go, and the lines over them are counted again from none
++ * (subtitles turned off or changed, the video gone back: dvbridge_dv_metadata(), dvbridge_subtitles_gone()) */
++static inline void dvbridge_dv_subtitles_let_go(struct dvbridge_dv *d, const char *why)
++{
++    if (d->sub_held)
++        d->sub_why = why;
++    memset(d->sub_last, 0, sizeof(d->sub_last));
++    memset(d->sub_seen, 0, sizeof(d->sub_seen));
++    memset(d->sub_was, 0, sizeof(d->sub_was));
++    d->sub_held = 0;
++}
++
+ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetadata *m, double pts,
+                                         int source, unsigned cover)
+ {
+@@ -939,14 +951,9 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     /* Hades: ... nor any held for subtitles (DVBRIDGE_DV_COVER_SUBTITLES), nor where the subtitles were
+      * turned off or changed */
+     const bool back = d->frames && pts < d->last_pts;
+-    if (back || (cover & DVBRIDGE_DV_SUBTITLES_GONE)) {
+-        if (d->sub_held)
+-            d->sub_why = back ? "the video went back" : "the subtitles were turned off or changed";
+-        memset(d->sub_last, 0, sizeof(d->sub_last));
+-        memset(d->sub_seen, 0, sizeof(d->sub_seen));
+-        memset(d->sub_was, 0, sizeof(d->sub_was));
+-        d->sub_held = 0;
+-    }
++    if (back || (cover & DVBRIDGE_DV_SUBTITLES_GONE))
++        dvbridge_dv_subtitles_let_go(d, back ? "the video went back"
++                                              : "the subtitles were turned off or changed");
+     /* Hades: a measurement of what is drawn over the picture now replaces what was supposed of it
+      * (DVBRIDGE_DV_COVER_GUESS): the edges supposed while it was not known are let go at once, and
+      * not held for DVBRIDGE_DV_COVER_HOLD as if something had been seen there */
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index ada5feafc37bcea8a51697b23e659418ab8755d8..af3d73644a4e05132f3aaf42019b16dba43d4d07 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -147,8 +147,9 @@ struct dvbridge_renderer {
+     int cover_box[4];
+     bool cover_supposed;
+     /* Hades: the rectangle of the raster that the subtitles of the frame are drawn in, where they are
+-     * (sub_has), and which subtitles are on (sub_stream; sub_gone: others than at the pack before),
+-     * for the pack (dvbridge_render_set_subtitles()) */
++     * (sub_has), and which subtitles are on (sub_stream; sub_gone: others than at the pack before,
++     * until a pack has told the state, dvbridge_subtitles_gone()), for the pack
++     * (dvbridge_render_set_subtitles()) */
+     int sub_box[4];
+     bool sub_has, sub_stream_known, sub_gone;
+     unsigned sub_stream;
+@@ -4673,6 +4674,18 @@ void dvbridge_render_set_subtitles(struct dvbridge_renderer *r, const int box[4]
+     r->sub_stream_known = true;
+ }
+ 
++/* Hades: the subtitles turned off or changed are told: to the frame packed (its cover, above) and to the
++ * state committed, at once. Only the commit of the frame carried it to the state (dvbridge_commit()): a frame
++ * packed and then not shown (dropped, or its pack failed after this) lost it, and the bar stayed held up to
++ * 30 s after the subtitles were turned off. (A renderer that serializes from another's state, for a
++ * reference, changes nothing of it.) */
++static void subtitles_gone(struct dvbridge_renderer *r)
++{
++    if (r->sub_gone && !r->serializer)
++        dvbridge_subtitles_gone(r->context);
++    r->sub_gone = false;
++}
++
+ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer *packer,
+                           unsigned framebuffer, int width, int height, bool flip, int cover)
+ {
+@@ -4734,12 +4747,13 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+                                                       subs * DVBRIDGE_DV_COVER_SUBTITLES |
+                                                       (r->sub_gone ? DVBRIDGE_DV_SUBTITLES_GONE : 0u)))
+             return false;
+-        r->sub_has = r->sub_gone = false;
++        r->sub_has = false;
++        subtitles_gone(r);
+     } else if (r->sub_gone) {
+         /* Hades: nothing drawn, and the subtitles turned off or changed: no bar held for them */
+         if (!dvbridge_candidate_cover(r->pending, DVBRIDGE_DV_SUBTITLES_GONE))
+             return false;
+-        r->sub_gone = false;
++        subtitles_gone(r);
+     }
+     if (!r->source) {
+         unsigned count = 0;

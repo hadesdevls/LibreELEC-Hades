@@ -5,14 +5,18 @@
 # out (docs/settings.md, "How the settings are laid out"):
 #  - every setting id of 1.1 (ref/settings-ids-1.1.txt) is still there, and no id twice: Kodi keeps a value by its id,
 #    so a value that a user set survives a move, and 1.1 reads the same guisettings.xml (the migration both ways);
-#  - the groups of System > Display, Player > Videos, Player > Subtitles and System > Audio in their order, each
+#  - the categories of Hades for the picture right after System > Display, in their order and with their headings
+#    (1.3: Dolby Vision, HDR, Projector, Picture calibration);
+#  - the groups of System > Display, of those four, of Player > Videos, Player > Subtitles and System > Audio in their
+#    order, each
 #    setting named below in its group and in that order (other settings may sit between them), at its level;
 #  - a setting with a parent comes after it, in its category; every setting that a dependency or a parent names exists;
 #  - every setting that an override file of the build names (LibreELEC's appliance*.xml, Kodi's system/settings/linux.xml)
 #    is in the section, category and group that the file names, which is where Kodi looks for it;
 #  - the heading and help strings of the layout are in the core strings, mirrored in Estuary's en_gb, translated in
 #    es_es, es_ar and es_mx, and mapped to Estuary by GUIDialogSettingsBase::GetLocalizedString();
-#  - and so is every string of Hades (59000 to 62999) that a settings file of the tree uses as a label, a help, the
+#  - and so is every string of Hades (59000 to 63999; 1.3 added 63700 and up) that a settings file of the tree uses as a
+#    label, a help, the
 #    label of an option or a format: a string without that mapping is shown in English in Spanish, as
 #    GetLocalizedString() takes it from the core strings alone (the options of the upscalers 62082 and 62083, 1.2).
 # usage: settings_layout_check.py <Kodi tree> <ids of 1.1> [<override file>...]
@@ -63,10 +67,16 @@ L = {
                         ('videoscreen.screenmode', 0), ('videoscreen.hadeshdmivrr', 3), ('videoscreen.hadesvrrvideomode', 3),
                         ('videoscreen.hadescontenttype', 3)]),
         ('3', '14126', [('videoscreen.whitelist', 3), ('videoscreen.hadeswholemultiple', 3)]),
-        ('2', '39191', [('winsystem.ishdrdisplay', 2), ('videoscreen.hadeshdrassdr', 2), ('videoscreen.hadesdvsdrtarget', 2),
-                        ('videoscreen.hadesdvsdrwhite', 3), ('videoscreen.hadesdvsdrgamma', 3),
-                        ('videoscreen.hadessdrhdrgamut', 3), ('videoscreen.hadessdrbt2020', 2), ('videoscreen.hadesguiwhite', 2), ('videoscreen.hadesguicurve', 3)]),
-        ('7', '61104', [('videoscreen.hadesdvnative', 2), ('videoscreen.hadesdvmenus', 2), ('videoscreen.hadesdvlowlatency', 2),
+        ('4', '14232', [('videoscreen.stereoscopicmode', 2), ('videoscreen.hades3doutput', 3)]),
+        ('5', '496', [('videoscreen.guicalibration', 3)]),
+        # (1.3: the reset of the settings of Hades ends Display)
+        ('13', '63710', [('videoscreen.hadesreset', 1)]),
+    ],
+    # (1.3: the groups of Hades for the picture in categories of their own, each with the settings and the order it had
+    # in Display)
+    ('system', 'dolbyvision'): [
+        ('1', '61104', [('videoscreen.hadesdvnative', 2), ('videoscreen.hadesdvmenus', 2), ('videoplayer.hadesbrightnessgraph', 1),
+                        ('videoscreen.hadesdvlowlatency', 2),
                         ('videoscreen.hadesdvllalways', 3), ('videoscreen.hadesdvllblackedid', 3),
                         ('videoscreen.hadesdvllmanual', 3), ('videoscreen.hadesdvllpeak', 3), ('videoscreen.hadesdvllgamut', 3),
                         ('videoscreen.hadesdvllblack', 3), ('videoscreen.hadesdvhdmi14b', 2),
@@ -74,16 +84,27 @@ L = {
                         ('videoscreen.hadesdvtrimpass', 3), ('videoscreen.hadesdvcm40', 3),
                         ('videoscreen.hadesdvcm40manual', 3), ('videoscreen.hadesdvcm40peak', 3)]),
         # (1.2.3: "Play HDR10+ videos as Dolby Vision" of three values; its boolean of before stays, hidden)
-        ('10', '62500', [('videoscreen.hadesdvfromhdr10plusmode', 2), ('videoscreen.hadesdvfromhdr10', 2),
+        ('2', '62500', [('videoscreen.hadesdvfromhdr10plusmode', 2), ('videoscreen.hadesdvfromhdr10', 2),
                          ('videoscreen.hadeshlgasdv', 2), ('videoscreen.hadesdualhdr', 3)]),
-        ('8', '61106', [('videoscreen.hadesdvashdr10', 2), ('videoscreen.hadesdvashdr10fel', 3),
+        ('3', '61106', [('videoscreen.hadesdvashdr10', 2), ('videoscreen.hadesdvashdr10fel', 3),
                         ('videoscreen.hadesdvashdr10plus', 3), ('videoscreen.hadesdvhdr10map', 3),
                         ('videoscreen.hadesdvhdr10peak', 3), ('videoscreen.hadesdvhdr10gamut', 3),
                         ('videoscreen.hadesdvhdr10curve', 3), ('videoscreen.hadesdvhdr10black', 3),
                         ('videoscreen.hadeshdr10adapt', 3), ('videoscreen.hadeshdr10scenes', 3),
                         ('videoscreen.hadeshdr10limiton', 3), ('videoscreen.hadeshdr10limit', 3)]),
-        # (the network control of a projector, a group of its own after the HDR of projectors: network/ProjectorControl.h)
-        ('11', '62700', [('videoscreen.hadesprojector', 2), ('videoscreen.hadesprojectoraddress', 2),
+        ('4', '59964', [('videoscreen.hadesdvpathmode', 3), ('videoscreen.hadesdvtransport', 3), ('videoscreen.hadesdvgamutfine', 3)]),
+    ],
+    ('system', 'hdr'): [
+        ('1', '39191', [('winsystem.ishdrdisplay', 2), ('videoscreen.hadeshdrassdr', 2), ('videoscreen.hadesdvsdrtarget', 2),
+                        ('videoscreen.hadesdvsdrwhite', 3), ('videoscreen.hadesdvsdrgamma', 3),
+                        ('videoscreen.hadessdrhdrgamut', 3), ('videoscreen.hadessdrbt2020', 2), ('videoscreen.hadesguiwhite', 2), ('videoscreen.hadesguicurve', 3)]),
+        ('2', '61105', [('videoscreen.hadeshdr10tunnel', 2), ('videoscreen.hadeshdr420', 3), ('videoscreen.hadescolorformat', 3),
+                        ('videoscreen.hadesmaxbpc', 3), ('videoscreen.hadesfloatoutput', 3), ('videoscreen.hadeshdrdepth', 3),
+                        ('videoscreen.hadeshdrmorebits', 3), ('videoscreen.hadeshdrdeepcolour', 3), ('videoscreen.hadeshdrgmp', 3)]),
+    ],
+    ('system', 'projector'): [
+        # (the network control of a projector, up to 1.2.3 a group of Display after the HDR of projectors: network/ProjectorControl.h)
+        ('1', '62700', [('videoscreen.hadesprojector', 2), ('videoscreen.hadesprojectoraddress', 2),
                          ('videoscreen.hadesprojectorpassword', 2), ('videoscreen.hadesprojectorconfirmed', 4),
                          ('videoscreen.hadesprojectortest', 2), ('videoscreen.hadesprojectorlens', 2),
                          # (1.2.3: the anamorphic mode of a JVC next to the lens memory of each class of shape)
@@ -100,15 +121,12 @@ L = {
                          ('videoscreen.hadesprojectormodehdr10', 2), ('videoscreen.hadesprojectormodehlg', 2),
                          ('videoscreen.hadesprojectormodedv', 2), ('videoscreen.hadesprojectormode3d', 2),
                          ('videoscreen.hadesprojectorosd', 2)]),
-        # (the 3D LUT of the display, after the mapping to it: a group of its own, expert)
-        ('12', '62800', [('videoscreen.hadeslut3d', 3), ('videoscreen.hadeslut3dsdr', 3), ('videoscreen.hadeslut3dhdr', 3),
+    ],
+    ('system', 'picturecalibration'): [
+        # (the 3D LUT of the display, after the mapping to it: up to 1.2.3 a group of Display, expert)
+        ('1', '62800', [('videoscreen.hadeslut3d', 3), ('videoscreen.hadeslut3dsdr', 3), ('videoscreen.hadeslut3dhdr', 3),
                          ('videoscreen.hadeslut3drange', 3), ('videoscreen.hadeslut3dsdrgamut', 3)]),
-        ('9', '61105', [('videoscreen.hadeshdr10tunnel', 2), ('videoscreen.hadeshdr420', 3), ('videoscreen.hadescolorformat', 3),
-                        ('videoscreen.hadesmaxbpc', 3), ('videoscreen.hadesfloatoutput', 3), ('videoscreen.hadeshdrdepth', 3),
-                        ('videoscreen.hadeshdrmorebits', 3), ('videoscreen.hadeshdrdeepcolour', 3), ('videoscreen.hadeshdrgmp', 3)]),
-        ('6', '59964', [('videoscreen.hadesdvpathmode', 3), ('videoscreen.hadesdvtransport', 3), ('videoscreen.hadesdvgamutfine', 3)]),
-        ('4', '14232', [('videoscreen.stereoscopicmode', 2), ('videoscreen.hades3doutput', 3)]),
-        ('5', '496', [('videoscreen.guicalibration', 3)]),
+        ('2', '63800', [('videoscreen.hadespatterns', 2)]),
     ],
     ('player', 'videoplayer'): [
         ('1', None, [('videoplayer.hadesmkveditions', 2)]),
@@ -149,6 +167,14 @@ for key, spec in L.items():
             check(w[3] > last, f'{sid}: in {"/".join(key)} group {gid}, after the one named before it')
             last = max(last, w[3])
             check(w[4] == level, f'{sid}: level {level} (found {w[4]})')
+
+# (1.3) the categories of Hades for the picture right after Display in System, in this order, with their heading and help
+CATS = [('display', '14220', '36603'), ('dolbyvision', '63700', '63701'), ('hdr', '63702', '63703'),
+        ('projector', '63704', '63705'), ('picturecalibration', '63706', '63707')]
+sysc = [(c.get('id'), c.get('label'), c.get('help')) for c in root.findall("section[@id='system']/category")]
+at = [c[0] for c in sysc].index('display') if 'display' in [c[0] for c in sysc] else 0
+check(sysc[at:at + len(CATS)] == CATS, f'system: the categories {[c[0] for c in CATS]} in this order, with their '
+      f'heading and help (found {sysc[at:at + len(CATS)]})')
 
 # parents and dependencies
 for sid, w in where.items():
@@ -221,7 +247,7 @@ for f in sorted((tree / 'system/settings').glob('*.xml')):
     t = f.read_text(encoding='utf-8')
     used.update(int(x) for x in re.findall(r'(?:label|help)="(\d+)"', t))
     used.update(int(x) for x in re.findall(r'<formatlabel>(\d+)</formatlabel>', t))
-hades = sorted(i for i in used if 59000 <= i < 63000)
+hades = sorted(i for i in used if 59000 <= i < 64000)
 unmapped = [i for i in hades if i not in mapped]
 check(not unmapped, f'every string of Hades that a settings file uses is mapped to Estuary by GetLocalizedString() '
                     f'({len(hades)} strings){": not #" + ", #".join(map(str, unmapped)) if unmapped else ""}')

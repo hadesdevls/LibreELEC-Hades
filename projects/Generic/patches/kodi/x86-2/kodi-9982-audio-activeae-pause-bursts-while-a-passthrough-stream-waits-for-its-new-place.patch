@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 02:18:40 +0000
+Subject: [PATCH] [Hades][audio] ActiveAE: pause bursts while a passthrough
+ stream waits for its new place
+
+At a seek the player flushes the passthrough stream and pauses it until it is fed at its new
+place (CVideoPlayerAudio, GENERAL_FLUSH). With the device kept alive (Kodi's default, a minute) the
+sink sends its silence meanwhile, as zeros: nothing streams. Until now the sync then turned the
+first packets of the new place into pauses while it measured (300 ms of TrueHD), and those went
+out as pause bursts right before the first packet heard. Placed at its start (the passthrough
+stream since the commit before), the first packet goes out at once, with none of its sound lost,
+but right after the zeros: a receiver takes zeros for the end of the stream and lets go of it,
+right before that packet (the host test SeekRaw: AC-3 192 ms of zeros and no pause burst before
+the new place, TrueHD 120 ms).
+
+A passthrough stream paused right after its flush (in SYNC_START, which only a flush or a resume
+gives it) waits for its new place: the engine tells the sink so (PLACEWAIT), and the sink sends
+its silence as pause bursts until a stream streams again, as at a pause that kept its packets.
+The silence timer runs as at any pause (it does not keep the device alive longer); a stop, a new
+configuration, a flush of the sink or the stream streaming again ends it. A pause in the middle
+of the film that keeps nothing still sends zeros, as Kodi has it.
+
+With it, SeekRaw: from the sound before the seek to the sound after it, only pause bursts (AC-3
+224 ms, E-AC-3 192, DTS 75, TrueHD 140), and none of the new place lost.
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp  |  8 ++++++++
+ .../Engines/ActiveAE/ActiveAESink.cpp          | 18 +++++++++++++++---
+ .../Engines/ActiveAE/ActiveAESink.h            |  7 +++++++
+ 3 files changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 9940fea9625949d78e50eb18f7ccede751a52de4..c78c6aa098f830e1412eab46fb52df7f437ab59d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2100,6 +2100,14 @@ void CActiveAE::PauseWithOutput(CActiveAEStream* stream)
+     }
+     bool streaming = false;
+     m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMING, &streaming, sizeof(bool));
++    // Hades: a passthrough stream paused right after its flush is a seek (the player flushes the
++    // stream and pauses it until it is fed at its new place, CVideoPlayerAudio, GENERAL_FLUSH): it
++    // waits for its new place, and the silence that keeps the device alive meanwhile goes out as
++    // pause bursts, not zeros (PLACEWAIT). Its first packet is placed at once (PlacesStart()), with
++    // no pause of the sync before it: after zeros, a receiver takes the zeros for the end of the
++    // stream, and lets go of it right before that packet.
++    if (m_mode == MODE_RAW && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
++      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::PLACEWAIT);
+   }
+   stream->m_paused = true;
+ }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 1fb7703639fdf0ef35e757c1fb126633c992b455..0b8e27e2346a462362baecea17bbc22f1c7af60f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -352,6 +352,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           m_extSilenceTimer.Set(0ms);
+           m_extStreaming = false;
+           m_extHeldPause = false; // (Hades)
++          m_extPlaceWait = false; // (Hades)
+           m_resumeGap.reset();
+           LetHeldPcmGo(); // (Hades)
+           ReturnBuffers();
+@@ -387,6 +388,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+ 
+         case CSinkControlProtocol::UNCONFIGURE:
+           m_extHeldPause = false; // (Hades)
++          m_extPlaceWait = false; // (Hades)
+           m_resumeGap.reset();
+           LetHeldPcmGo(); // (Hades)
+           ReturnBuffers();
+@@ -397,6 +399,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+ 
+         case CSinkControlProtocol::FLUSH:
+           m_extHeldPause = false; // (Hades)
++          m_extPlaceWait = false; // (Hades)
+           m_resumeGap.reset();
+           LetHeldPcmGo(); // (Hades)
+           ReturnBuffers();
+@@ -454,6 +457,12 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           LetHeldPcmGo();
+           return;
+ 
++        // Hades: a passthrough stream waits for its new place after a seek: its silence goes out
++        // as pause bursts until a stream streams again (CActiveAE::PauseWithOutput())
++        case CSinkControlProtocol::PLACEWAIT:
++          m_extPlaceWait = true;
++          return;
++
+         case CSinkControlProtocol::APPFOCUSED:
+           m_extAppFocused = *(bool*)msg->data;
+           SetSilenceTimer();
+@@ -1673,6 +1682,8 @@ void CActiveAESink::ReturnBuffers(bool unwritten)
+ void CActiveAESink::SetStreaming(bool streaming)
+ {
+   m_extStreaming = streaming;
++  // (Hades: a stream that waited for its new place after a seek waits no more, PLACEWAIT)
++  m_extPlaceWait = false;
+   // (Hades: a pause that kept its sound ends when the stream streams again)
+   if (streaming)
+     m_extHeldPause = false;
+@@ -1981,9 +1992,10 @@ unsigned int CActiveAESink::OutputSamples(CSampleBuffer* samples)
+       else if (samples->pkt->pause_burst_ms > 0)
+       {
+         // construct a pause burst if we have already output valid audio
+-        // (Hades: also while a pause keeps the sound of the stream, PassthroughPause.h)
+-        bool burst =
+-            AE::PTPAUSE::AsBursts(m_extStreaming, m_extHeldPause, m_packer->HasPackedAudio());
++        // (Hades: also while a pause keeps the sound of the stream, or while the stream waits
++        // for its new place after a seek, PassthroughPause.h)
++        bool burst = AE::PTPAUSE::AsBursts(m_extStreaming, m_extHeldPause || m_extPlaceWait,
++                                           m_packer->HasPackedAudio());
+         if (!m_packer->PackPause(m_sinkFormat.m_streamInfo, samples->pkt->pause_burst_ms, burst))
+           skipSwap = true;
+       }
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 93adee459c278f4bd967501bf8c5d57dba6438c2..56d83298c922232d3b73ada4d3930888ec09d6d6 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -108,6 +108,10 @@ public:
+     //! gives back what it has not played, the packets not written go back unwritten
+     //! (RETURNUNWRITTEN), in order; the answer is SinkHeldPcm and the frames given back
+     HOLDPCM,
++    //! Hades: a passthrough stream waits for its new place after a seek
++    //! (CActiveAE::PauseWithOutput()): until a stream streams again, the silence that keeps the
++    //! device alive goes out as pause bursts
++    PLACEWAIT,
+   };
+   enum InSignal
+   {
+@@ -279,6 +283,9 @@ protected:
+   //! device alive goes out as pause bursts, which keep the receiver on the stream, until it streams
+   //! again (PassthroughPause.h, AsBursts())
+   bool m_extHeldPause{false};
++  //! Hades: a passthrough stream waits for its new place after a seek (PLACEWAIT): its silence goes
++  //! out as pause bursts, as at a pause that kept its packets, until a stream streams again
++  bool m_extPlaceWait{false};
+   //! Hades: it resumed: the pause to put before the next packet written (RESUMEGAP)
+   std::optional<SinkResumeGap> m_resumeGap;
+   //! Hades: of the gap before a resumed stream, what is left to write after the piece being

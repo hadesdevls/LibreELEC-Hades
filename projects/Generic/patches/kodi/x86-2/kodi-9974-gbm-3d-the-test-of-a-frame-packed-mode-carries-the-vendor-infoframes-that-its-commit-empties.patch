@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 01:52:47 +0000
+Subject: [PATCH] [Hades][GBM] 3D: the test of a frame-packed mode carries the
+ vendor InfoFrames that its commit empties
+
+Issue #33 (Khazar321, 1.3, an NVIDIA card to a DENON AVR and a projector):
+the first frame packing worked, every later one was refused, and the film
+went out side by side. Since 1.3 the display is told "no 3D" by the HDMI
+vendor InfoFrame when frame packing ends, and that InfoFrame stays on the
+connector (NV_HDMI_VSIF_METADATA) in the 2D modes that follow. The commit
+of the next frame-packed mode empties it (PrepareStereoInfoFrame()), but the
+test commits that choose the buffers of that mode (AskFramePacked(), from
+CreateNewWindow(), before the commit) were made of the request as it was,
+with the InfoFrame still set. nvidia-drm refuses a mode of a 3D layout while
+a vendor InfoFrame is set (his kernel log: "NV_HDMI_VSIF_METADATA or
+HDR10PLUS_VSIF is set on the connector"), so Kodi's own buffers were
+refused, the frame went out in the window's buffer, which the driver does
+not scan out, and the commit of the mode was refused.
+
+The decision is now one, taken by the commit and by every test of it:
+CDRMAtomic::AddLayoutModeInfoFramesOff() empties, in the request it is given,
+each of NV_HDMI_VSIF_METADATA and HDR10PLUS_VSIF that the request (or else
+the kernel) would carry, for a mode of a 3D layout on nvidia-drm
+(STEREO::EmptiedWithMode()). The commit (PrepareStereoInfoFrame(), for any
+holder: Kodi's own 3D one, one left by Dolby Vision or an earlier Kodi, and
+HDR10+ metadata) and AskFramePacked() call it. HDR10+ metadata are no longer
+queued in such a mode (SetHDR10Plus()): the driver refused each commit with
+them, which went out again without them; the log says so once.
+
+Fixes: f10f629 ("[windowing][gbm] 3D: the display is told "no 3D" when frame packing ends")
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp  | 52 +++++++++++++++++++++++-----
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp | 31 +++++++++++++++++
+ xbmc/windowing/gbm/drm/DRMAtomic.h   |  7 ++++
+ xbmc/windowing/gbm/drm/DRMStereo.h   | 39 +++++++++++++++++++++
+ 4 files changed, 120 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 303636ab78574b4d61bade0d8ce1da9c80ec6449..bb5d5c0a5a54f1341966fa879af2dff7165d3245 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -1478,18 +1478,31 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+ 
+   // Hades: nvidia-drm refuses a mode with a 3D layout while the connector holds a vendor InfoFrame
+   // of anyone, which would take the place of the one it tells the display of that layout with
+-  // (nv_drm_crtc_atomic_check_frame_packed(), issue #33). Kodi's own 3D one is taken away by the
+-  // step below; one that is not Kodi's own (left there by a Dolby Vision output, or by a Kodi
+-  // before this one) goes with this commit too.
++  // (nv_drm_crtc_atomic_check_frame_packed(), issue #33): Kodi's own 3D one, one that is not Kodi's
++  // own (left there by a Dolby Vision output, or by a Kodi before this one) and HDR10+ metadata go
++  // with this commit, by the decision that the tests of this mode take too
++  // (CDRMAtomic::AddLayoutModeInfoFramesOff(), AskFramePacked()). (Kodi's own one is also taken
++  // away by the step below, which keeps what the driver has from here.)
+   if (!plain && m_DRM->GetSelectedMode())
+   {
+     const uint64_t held = connector->GetPropertyValue("NV_HDMI_VSIF_METADATA").value_or(0);
+-    if (STEREO::TakeAwayHeldInfoFrame(true, held,
+-                                      m_stereoInfoFrame.IsValid() ? m_stereoInfoFrame.Get() : 0) &&
+-        drm->AddProperty(connector, "NV_HDMI_VSIF_METADATA", 0))
+-      CLog::Log(LOGINFO, "3D output: the HDMI vendor InfoFrame that the driver holds, which is not "
+-                         "Kodi's own 3D one, is taken away with the mode of a 3D layout: the "
+-                         "driver tells the display of that layout itself");
++    const bool notOwn = STEREO::TakeAwayHeldInfoFrame(
++        true, held, m_stereoInfoFrame.IsValid() ? m_stereoInfoFrame.Get() : 0);
++    for (const std::string_view name : drm->AddLayoutModeInfoFramesOff(
++             *m_DRM->GetSelectedMode(),
++             [&drm](CDRMObject* object, const char* property, uint64_t value)
++             { return drm->AddProperty(object, property, value); }))
++    {
++      if (name != STEREO::NVIDIA_VENDOR_INFOFRAMES[0])
++        CLog::Log(LOGINFO, "3D output: the HDR10+ metadata that the driver holds ({}) are taken "
++                           "away with the mode of a 3D layout: the driver tells the display of "
++                           "that layout itself, and takes no other vendor InfoFrame in it",
++                  name);
++      else if (notOwn)
++        CLog::Log(LOGINFO, "3D output: the HDMI vendor InfoFrame that the driver holds, which is "
++                           "not Kodi's own 3D one, is taken away with the mode of a 3D layout: "
++                           "the driver tells the display of that layout itself");
++    }
+   }
+   const STEREO::Layout wanted = InfoFrameLayoutFor(res, drawn, split, plain);
+ 
+@@ -5093,6 +5106,7 @@ enum HDR10PlusTold : unsigned int
+   TOLD_NO_DRIVER = 2,
+   TOLD_MISSING = 4,
+   TOLD_VERSION = 8,
++  TOLD_LAYOUT_MODE = 16,
+ };
+ } // namespace
+ 
+@@ -6832,6 +6846,26 @@ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& o
+   if (!connector)
+     return;
+ 
++  // Hades: (issue #33) not in a mode of a 3D layout on nvidia-drm, which refuses that mode with
++  // HDR10+ metadata on the connector (STEREO::RefusesVendorInfoFrames()); the commit of the mode
++  // took them away (CDRMAtomic::AddLayoutModeInfoFramesOff()). Queued there, each commit was
++  // refused and made again without them.
++  if (const drmModeModeInfo* selected = drm->GetSelectedMode();
++      payload && selected &&
++      STEREO::RefusesVendorInfoFrames(STEREO::LayoutOf(selected->flags) != STEREO::Layout::NONE,
++                                      connector->SupportsProperty("NV_HDMI_VSIF_METADATA")))
++  {
++    payload.reset();
++    if (!(m_hdr10PlusTold & TOLD_LAYOUT_MODE))
++    {
++      m_hdr10PlusTold |= TOLD_LAYOUT_MODE | TOLD_MISSING;
++      CLog::Log(LOGINFO, "HDR10+: the dynamic metadata of this video are not sent in a mode of a 3D "
++                         "layout (frame packing): the driver tells the display of the layout with "
++                         "a vendor InfoFrame of its own, which theirs would take the place of; "
++                         "the video goes out as HDR10");
++    }
++  }
++
+   const auto info = DisplayInfo();
+   CHDR10PlusOutput::Output output;
+   output.pq = m_eotf == KODI::UTILS::Eotf::PQ;
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+index a47daf3200bbfab5d9fd7f9bf9be1b8d7bca1f99..9fd7735d49f790cd571a05719034e2385549effc 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -1382,6 +1382,15 @@ std::optional<bool> CDRMAtomic::AskFramePacked(const drmModeModeInfo& asked,
+     add(plane, "IN_FENCE_FD", static_cast<uint64_t>(-1));
+   if (m_crtc->SupportsProperty("OUT_FENCE_PTR"))
+     add(m_crtc, "OUT_FENCE_PTR", 0);
++  // Hades: (issue #33) the vendor InfoFrames that the commit of this mode empties, emptied here by
++  // the same decision: the "no 3D" one that an ended frame packing leaves is on the connector until
++  // that commit, which this test comes before
++  AddLayoutModeInfoFramesOff(asked,
++                             [&](CDRMObject* object, const char* name, uint64_t value)
++                             {
++                               add(object, name, value);
++                               return made;
++                             });
+   if (!made)
+     return std::nullopt;
+ 
+@@ -1392,6 +1401,28 @@ std::optional<bool> CDRMAtomic::AskFramePacked(const drmModeModeInfo& asked,
+   return false;
+ }
+ 
++std::vector<const char*> CDRMAtomic::AddLayoutModeInfoFramesOff(
++    const drmModeModeInfo& mode,
++    const std::function<bool(CDRMObject*, const char*, uint64_t)>& add) const
++{
++  std::vector<const char*> emptied;
++  if (!m_connector)
++    return emptied;
++  const bool layoutMode = STEREO::LayoutOf(mode.flags) != STEREO::Layout::NONE;
++  const bool nvidiaDrm = m_connector->SupportsProperty(STEREO::NVIDIA_VENDOR_INFOFRAMES[0]);
++  for (const char* name : STEREO::NVIDIA_VENDOR_INFOFRAMES)
++  {
++    if (!m_connector->SupportsProperty(name))
++      continue;
++    // (what the commit would carry: the request's value, else what the kernel keeps)
++    const uint64_t value =
++        RequestValue(m_connector, name).value_or(m_connector->GetPropertyValue(name).value_or(0));
++    if (STEREO::EmptiedWithMode(layoutMode, nvidiaDrm, value) && add(m_connector, name, 0))
++      emptied.push_back(name);
++  }
++  return emptied;
++}
++
+ bool CDRMAtomic::TestOutputMove(const OutputMove& move, struct gbm_bo* bo, std::string& why)
+ {
+   struct drm_fb* fb = bo ? DrmFbGetFromBo(bo) : nullptr;
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index fcb440e2d4c403ca7a78f01b9f1f76c28d32e7bb..6d07f32695c1198dc6db2f002a803c18613d481a 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -137,6 +137,13 @@ public:
+   {
+     return m_req ? m_req->Value(object, name) : std::nullopt;
+   }
++  //! Hades: the vendor InfoFrames that nvidia-drm refuses a mode of a 3D layout with, emptied by \p add
++  //! in the request it adds to where that request would carry one (STEREO::EmptiedWithMode()): with
++  //! the commit of \p mode (CWinSystemGbm::PrepareStereoInfoFrame()) and in its tests
++  //! (AskFramePacked()), by this one decision (issue #33). The names of those it emptied.
++  std::vector<const char*> AddLayoutModeInfoFramesOff(
++      const drmModeModeInfo& mode,
++      const std::function<bool(CDRMObject*, const char*, uint64_t)>& add) const;
+   //! Hades: the last commit did not go out as it was asked: the driver refused it, or its test
+   //! (the frame then went out with the request before it), or there was no framebuffer
+   bool LastCommitRefused() const { return m_lastCommitRefused; }
+diff --git a/xbmc/windowing/gbm/drm/DRMStereo.h b/xbmc/windowing/gbm/drm/DRMStereo.h
+index fb0a2b3c52b432a9229e89acfa65e2565341cf83..b077fbab859d9be3833a0c2324826c8241ad526e 100644
+--- a/xbmc/windowing/gbm/drm/DRMStereo.h
++++ b/xbmc/windowing/gbm/drm/DRMStereo.h
+@@ -1256,6 +1256,45 @@ constexpr bool TakeAwayHeldInfoFrame(bool layoutMode, uint64_t held, uint64_t ow
+   return layoutMode && held != 0 && held != own;
+ }
+ 
++/*!
++ * \brief Hades: the properties of a connector of nvidia-drm that carry a vendor InfoFrame from its
++ *        user: Kodi's HDMI vendor InfoFrame (NV_HDMI_VSIF_METADATA, the first) and that of HDR10+
++ *        (HDR10PLUS_VSIF)
++ *
++ * nvidia-drm refuses a mode with a 3D layout while either is set on the connector
++ * (nv_drm_crtc_atomic_check_frame_packed(), nvidia-open-kernel-modules-9084): its InfoFrame would
++ * take the place of the one that the driver tells the display of the layout with.
++ */
++inline constexpr std::array<const char*, 2> NVIDIA_VENDOR_INFOFRAMES{"NV_HDMI_VSIF_METADATA",
++                                                                     "HDR10PLUS_VSIF"};
++
++//! Hades: the driver refuses a mode with a 3D layout while a vendor InfoFrame from its user is set
++//! (NVIDIA_VENDOR_INFOFRAMES): nvidia-drm (its connectors have NV_HDMI_VSIF_METADATA)
++constexpr bool RefusesVendorInfoFrames(bool layoutMode, bool nvidiaDrm)
++{
++  return layoutMode && nvidiaDrm;
++}
++
++/*!
++ * \brief Hades: whether one of NVIDIA_VENDOR_INFOFRAMES is emptied with the commit of a mode, and in
++ *        every test of that commit: one decision for both (CDRMAtomic::AddLayoutModeInfoFramesOff())
++ *
++ * Issue #33 (Khazar321, 1.3, a DENON AVR to a projector): asked apart, the test of a frame-packed
++ * mode (CDRMAtomic::AskFramePacked(), made with the window of the mode, before its commit) carried
++ * the InfoFrame that says "no 3D", which Kodi leaves after a frame packing that ended and which the
++ * commit of the mode empties (CWinSystemGbm::PrepareStereoInfoFrame()). The driver refused every
++ * buffer in that test, the frame went out in the window's buffer, which it does not scan out, and
++ * frame packing was not used for any video after the first one.
++ * \param layoutMode the mode has a 3D layout
++ * \param nvidiaDrm the connector is one of nvidia-drm
++ * \param value what the commit would carry in the property: the value in its request, else the one
++ *        that the kernel keeps (0: none)
++ */
++constexpr bool EmptiedWithMode(bool layoutMode, bool nvidiaDrm, uint64_t value)
++{
++  return RefusesVendorInfoFrames(layoutMode, nvidiaDrm) && value != 0;
++}
++
+ /*!
+  * \brief Hades: the arrangement that the next 3D layout is chosen for (Choose())
+  *

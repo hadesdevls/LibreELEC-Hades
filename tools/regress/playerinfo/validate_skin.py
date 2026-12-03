@@ -141,6 +141,10 @@ for c in dialog.iter('include'):
 # a "flash" parameter names a key that the window system publishes and lights
 cpp = open(ROOT + 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', encoding='utf-8').read()
 cpp_all = cpp + open(ROOT + 'xbmc/windowing/gbm/WinSystemGbm.cpp', encoding='utf-8').read()
+# (1.3: and the page the dialog opens on, hades.info.open, by the dialog; the brightness of a whole Dolby Vision
+# film, hades.l1graph*, by its reader)
+for f in ('xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp'):
+    cpp_all += open(ROOT + f, encoding='utf-8').read()
 prefixes = re.search(r'static const char\* const prefixes\[\] = \{(.*?)\};', cpp, re.S).group(1)
 prefixes = re.findall(r'"([^"]+)"', prefixes)
 for c in dialog.iter('include'):

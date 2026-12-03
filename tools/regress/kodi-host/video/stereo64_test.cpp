@@ -396,8 +396,18 @@ int main()
   check(Count(sm, "SetStereoModeByUser(") >= 6 && Count(sm, "void CStereoscopicsManager::SetStereoModeByUser") == 1,
         "every choice of the user goes through SetStereoModeByUser() and SetStereoMode()");
   const std::string ds = Read("xbmc/settings/DisplaySettings.cpp");
-  check(Count(ds, "static_cast<int>(RenderStereoMode::SPLIT_VERTICAL_FULL)") == 1,
+  // (1.3.1: the list of the mode in use has it too, SettingOptionsStereoscopicModesFiller(); each list once)
+  const std::string full = "static_cast<int>(RenderStereoMode::SPLIT_VERTICAL_FULL)";
+  const auto filler = [&ds](const std::string& head)
+  {
+    const size_t from = ds.find(head);
+    return from == std::string::npos ? std::string() : ds.substr(from, ds.find("\n}\n", from) - from);
+  };
+  check(Count(filler("void CDisplaySettings::SettingOptionsPreferredStereoscopicViewModesFiller("), full) == 1,
         "the list of the preferred mode has it");
+  check(Count(filler("void CDisplaySettings::SettingOptionsStereoscopicModesFiller("), full) == 1 &&
+            Count(ds, full) == 2,
+        "the list of the mode in use has it (1.3.1), and no other list");
   const std::string gc = Read("xbmc/windowing/GraphicContext.cpp");
   check(Count(gc, "KODI::GUILIB::STEREO_OUTPUT::EyeOf(info, m_stereoMode, InterlacedAsTopAndBottom(),") == 1 &&
             Count(gc, "KODI::GUILIB::STEREO_OUTPUT::CalibrationOfEye(curr, info,") == 1 &&

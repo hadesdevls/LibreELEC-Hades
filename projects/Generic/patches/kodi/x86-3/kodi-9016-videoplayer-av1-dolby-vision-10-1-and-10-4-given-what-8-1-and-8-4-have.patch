@@ -1,0 +1,440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 16:42:46 +0000
+Subject: [PATCH] [Hades][videoplayer] AV1 Dolby Vision 10.1 and 10.4 given
+ what 8.1 and 8.4 have
+
+Profile 10 is the Dolby Vision of AV1: single-layer as profile 8 is, with
+the same base layer compatibilities (Dolby's table of bitstream profiles:
+10.1 HDR10, 10.2 SDR, 10.4 HLG, 10.0 none). Hades and Kodi knew the base
+layer of 8.1 as HDR10 and that of 8.4 as HLG, and the transfer of 10.4
+already (BaseLayerTransferOf()), but took 10.1 for a base layer that is not
+HDR10. A 10.1 video therefore had less than the same video in HEVC: no
+"measured" output choice for it, no measuring in place of its own RPU, no
+choice between its Dolby Vision and its own HDR10+, no rebuild for
+Dolby Vision sent as HDR10+, no rebuild for SDR with the tone mapping of a
+reference display, and the player information said "10" where it says
+"8.1".
+
+DVBRIDGE::BaseLayerIsHdr10() takes 10.1 now, and the two rules that also
+asked for profile 8 by name (the HDR10+ display of DualVerdictOf(), and
+ConversionEligibleForHDR10Plus(), which keeps profile 7 to the setting of
+its enhancement layer) take 10 with it. Every rule that follows them gives
+10.1 what it gives 8.1, 10.4 what it gives 8.4, and 10.0 what it gives
+profile 5, as before (TestDVPlaybackPolicyAv1 checks each rule on both).
+The reconstruction of profile 10 was there already (10.0); FFmpeg's AV1
+decoders read its RPUs.
+
+The probe of HDR10+ metadata of its own in a Dolby Vision stream
+(ProbeDualHdr10Plus()) reads AV1 too, so that the choice between the two
+reaches a 10.1 video.
+
+Kodi's CDVDStreamInfo::HasHDR10DolbyVisionBaseLayer() and
+HasHLGDolbyVisionBaseLayer() (used on tvOS) and the "8.1"/"8.4" detail of
+the player information and of the video library take profile 10 too
+("10.1", "10.4"; the HLG of a 10.4 base layer as its other HDR type).
+
+Native output is as before by default: the start of the signal with the
+change of mode (CDVStartSignal::ProfileTaken()) still leaves AV1 out, and
+a 10.1 video goes out natively the same way, with its own RPU. It differs
+only where the user asks, as an 8.1 video does: "measured" chosen for the
+video, or the HDR10+ of a video that has both chosen
+(videoscreen.hadesdualhdr).
+---
+ xbmc/GUIInfoManager.cpp                       |   2 +-
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        |  30 ++--
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  11 +-
+ xbmc/cores/VideoPlayer/DVDFileInfo.cpp        |   3 +-
+ xbmc/cores/VideoPlayer/DVDStreamInfo.h        |   7 +-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        |   3 +-
+ xbmc/cores/VideoPlayer/test/CMakeLists.txt    |   4 +
+ .../test/TestDVPlaybackPolicyAv1.cpp          | 158 ++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |   2 +-
+ 9 files changed, 195 insertions(+), 25 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/test/TestDVPlaybackPolicyAv1.cpp
+
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index c08886178d0fbacd2bb255222048de8d78c23851..a06db1d16d7b897507ec3584a552d23972f21324 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -8098,7 +8098,7 @@ constexpr std::array<InfoMap, 3> container_str = {{
+ ///                  _string_,
+ ///     @return Hades: the Dolby Vision profile of the item's video with the names of p3i's
+ ///     CoreELEC: profile, compatibility of its base layer and, for profile 7, its enhancement
+-///     layer ("5.0"\, "7.6 FEL"\, "7.6 MEL"\, "7.6 EL" where it is not known\, "8.1"\, "8.4"),
++///     layer ("5.0"\, "7.6 FEL"\, "7.6 MEL"\, "7.6 EL" where it is not known\, "8.1"\, "8.4"\, "10.1"),
+ ///     from the HDR detail that the library keeps. Empty for a video that is not Dolby Vision.
+ ///     <p>
+ ///   }
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index ebc3072d4e391270585277a3c44d60fcefdb6e47..ee2be44b7d18ba875cb9e86acce2c36f3ee3b6bc 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -475,7 +475,7 @@ enum class ConversionSetting
+   NEVER,
+   //! Hades: only a stream whose base layer is no picture by itself, which has no other picture to
+   //! show (videoscreen.hadesdvashdr10 off: the setting is for the streams whose base layer is a
+-  //! picture); not profile 8.1 for Dolby Vision sent as HDR10+ either
++  //! picture); not profile 8.1 (nor 10.1, AV1) for Dolby Vision sent as HDR10+ either
+   NO_PICTURE_ONLY,
+   //! every one, whatever its profile: the picture is mapped to the display (projectors), which
+   //! only a reconstructed picture can be; or the user chose it for the video that plays
+@@ -781,15 +781,18 @@ constexpr bool BaseLayerIsNoPicture(int profile, int compatibility)
+ 
+ /*!
+  * \brief Hades: whether the base layer of a Dolby Vision stream is the HDR10 version of its film:
+- *        profile 7 (whose base layer compatibility is 6, the HDR10 of a Blu-ray disc) and 8.1
++ *        profile 7 (whose base layer compatibility is 6, the HDR10 of a Blu-ray disc), 8.1, and 10.1
+  *
+  * A picture by itself, made for displays without Dolby Vision, in PQ and BT.2020. The
+  * reconstruction (the RPU and, in profile 7 with a full enhancement layer, its residual) is the
+- * picture as it was graded, with the metadata of each picture.
++ * picture as it was graded, with the metadata of each picture. Profile 10 is the Dolby Vision of
++ * AV1, single-layer as 8 is, with the same base layer compatibilities (Dolby Vision bitstream
++ * profiles: 10.1 HDR10, 10.2 SDR, 10.4 HLG, 10.0 none).
+  */
+ constexpr bool BaseLayerIsHdr10(int profile, int compatibility)
+ {
+-  return (profile == 7 && compatibility == 6) || (profile == 8 && compatibility == 1);
++  return (profile == 7 && compatibility == 6) ||
++         ((profile == 8 || profile == 10) && compatibility == 1);
+ }
+ 
+ /*!
+@@ -883,11 +886,11 @@ enum class DualVerdict
+   DISPLAY, //!< as before: the display does not take both
+   BASE_LAYER, //!< as before: its base layer is not HDR10, so there is no HDR10+ picture to send
+   OTHER_CHOICE, //!< as the user chose for the video: another output, which stands
+-  //! HDR10+, on a display that takes HDR10+ and not native Dolby Vision: a video of profile 8.1 that
++  //! HDR10+, on a display that takes HDR10+ and not native Dolby Vision: a video of profile 8.1 (or 10.1) that
+   //! the settings would rebuild for output as HDR10 (with HDR10+ measured from the picture, "Send it as
+   //! HDR10+ where the display takes it"), whose own HDR10+ metadata describe its base layer as graded
+   HDR10PLUS_DISPLAY,
+-  //! as before, on such a display: a video of profile 8.1 that is not rebuilt, whose base layer goes to
++  //! as before, on such a display: a video of profile 8.1 (or 10.1) that is not rebuilt, whose base layer goes to
+   //! the ordinary output with its own HDR10+ metadata already
+   BASE_LAYER_HDR10PLUS,
+   //! as before, on such a display: Dolby Vision rebuilt as HDR10 is mapped to the display
+@@ -908,11 +911,11 @@ enum class DualVerdict
+  * \param mapped the settings map Dolby Vision rebuilt as HDR10 to the display
+  *        (videoscreen.hadesdvhdr10map)
+  *
+- * HDR10+ only where its base layer is HDR10 (BaseLayerIsHdr10(): profile 7 of a Blu-ray disc, 8.1), whose
++ * HDR10+ only where its base layer is HDR10 (BaseLayerIsHdr10(): profile 7 of a Blu-ray disc, 8.1, 10.1), whose
+  * HDR10+ metadata describe that picture; only where the display takes both; with the output chosen for the
+  * video as the settings say (AUTOMATIC) or as HDR10+. Everything else is sent as before.
+  *
+- * Hades: on a display that takes HDR10+ and not native Dolby Vision, a video of profile 8.1 is sent as
++ * Hades: on a display that takes HDR10+ and not native Dolby Vision, a video of profile 8.1 or 10.1 is sent as
+  * the HDR10+ it also is where the settings would rebuild it ("Send it as HDR10+ where the display takes
+  * it": HDR10+ measured from the rebuilt picture): its own HDR10+ metadata, made for its HDR10 base layer,
+  * describe it as it was graded. Where it is not rebuilt (the default), its base layer goes out with them
+@@ -936,7 +939,7 @@ constexpr DualVerdict DualVerdictOf(int setting,
+     return DualVerdict::OTHER_CHOICE;
+   if (!nativeDV)
+   {
+-    if (!hdr10Plus || profile != 8 || choice == OutputChoice::DOLBY_VISION)
++    if (!hdr10Plus || (profile != 8 && profile != 10) || choice == OutputChoice::DOLBY_VISION)
+       return DualVerdict::DISPLAY;
+     if (mapped)
+       return DualVerdict::MAPPED;
+@@ -1115,8 +1118,8 @@ constexpr bool ConversionEligible(ConversionSetting setting,
+  *        takes
+  *
+  * hdr10Plus: the setting is on and the display takes HDR10+ (CWinSystemGbmGLESContext::
+- * DVPlusPossible()). Then a stream of profile 8.1 (its base layer the HDR10 version of its film,
+- * BaseLayerIsHdr10(), and no enhancement layer) is reconstructed too, so that the HDR10+ metadata
++ * DVPlusPossible()). Then a stream of profile 8.1 or 10.1 (its base layer the HDR10 version of its
++ * film, BaseLayerIsHdr10(), and no enhancement layer) is reconstructed too, so that the HDR10+ metadata
+  * measured from the picture go out with it (and its scenes are those of its RPU); before, it
+  * played its base layer as HDR10. A stream of profile 7 follows the setting of the enhancement
+  * layer as before (ALSO_ENHANCEMENT); nothing while the conversion is off (NEVER), and never what
+@@ -1133,7 +1136,8 @@ constexpr bool ConversionEligibleForHDR10Plus(bool hdr10Plus,
+ {
+   return hdr10Plus && setting != ConversionSetting::NEVER &&
+          setting != ConversionSetting::NO_PICTURE_ONLY && !softwareProbe && !interlaced &&
+-         !stereo && profile == 8 && BaseLayerIsHdr10(profile, compatibility) && !enhancementLayer;
++         !stereo && (profile == 8 || profile == 10) && BaseLayerIsHdr10(profile, compatibility) &&
++         !enhancementLayer;
+ }
+ 
+ //! Hades: what goes out with a picture of a Dolby Vision stream rebuilt for output as HDR10, and
+@@ -1554,7 +1558,7 @@ enum class ConversionTarget
+  * Kodi plays it, its colours are wrong (green and purple), and the reconstruction is the only
+  * picture there is. And, where the tone mapping method of the video is that of a reference
+  * display (IsReferenceToneMapMethod()), one whose base layer is the HDR10 version of the film
+- * (BaseLayerIsHdr10(): profile 7, with a full or a minimal enhancement layer, and 8.1): that
++ * (BaseLayerIsHdr10(): profile 7, with a full or a minimal enhancement layer, 8.1 and 10.1): that
+  * method maps the base layer with the static metadata of the stream, which is another grade than
+  * the reconstruction and its metadata of each picture. Mapped the same way, the reconstruction is
+  * the closer to the picture as it was graded (measured with the software bridge on the pictures
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 357e0ebf9daf42de4a1ad559a8c6caac1201efe6..46386385d952cf1c5e4cab7099cec27a55d2aaeb 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -1672,10 +1672,8 @@ void CDVDDemuxFFmpeg::ProbeDualHdr10Plus(CDemuxStream* stream,
+                                          int size)
+ {
+   static constexpr unsigned int PROBED_PACKETS = 48;
+-  // (HEVC only: the Dolby Vision of an AV1 stream is of profile 10, whose base layer the choice
+-  // between the two does not take for HDR10 (DVBRIDGE::DualVerdictOf(), BaseLayerIsHdr10()): its
+-  // HDR10+ metadata would change nothing but the log)
+-  if (!stream || stream->type != StreamType::VIDEO || stream->codec != AV_CODEC_ID_HEVC ||
++  // (Hades: HEVC and AV1, whose profile 10.1 is chosen between as 8.1 is: DVBRIDGE::DualVerdictOf())
++  if (!stream || stream->type != StreamType::VIDEO || !CDVHdr10Plus::Reads(stream->codec) ||
+       streamIdx == m_dvEnhancementIndex || !data || size <= 0)
+     return;
+   auto* video = static_cast<CDemuxStreamVideo*>(stream);
+@@ -1687,8 +1685,9 @@ void CDVDDemuxFFmpeg::ProbeDualHdr10Plus(CDemuxStream* stream,
+     return;
+   ++probed;
+   const AVStream* avStream = m_pFormatContext->streams[streamIdx];
+-  const CDVHdr10Plus::AccessUnit unit = CDVHdr10Plus::Read(
+-      data, static_cast<size_t>(size), CDVLayerMerge::LengthSize(avStream->codecpar));
++  const CDVHdr10Plus::AccessUnit unit =
++      CDVHdr10Plus::Read(avStream->codecpar->codec_id, data, static_cast<size_t>(size),
++                         CDVLayerMerge::LengthSize(avStream->codecpar));
+   if (unit.t35.empty())
+   {
+     if (probed == PROBED_PACKETS)
+diff --git a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+index ba5440256afe295deae47e5017d0b835ea7fbe5e..e4611def3930620dcf0fade9e6cb83e5992d58fe 100644
+--- a/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
++++ b/xbmc/cores/VideoPlayer/DVDFileInfo.cpp
+@@ -924,7 +924,8 @@ bool CDVDFileInfo::DemuxerToStreamDetails(const std::shared_ptr<CDVDInputStream>
+                                 ? ""
+                                 : std::to_string(static_cast<int>(vstream->dovi.dv_profile));
+         // distinguish HDR10 from HLG base
+-        if (vstream->dovi.dv_profile == 8)
++        // (Hades: of profile 10, AV1, too: "10.1", "10.4")
++        if (vstream->dovi.dv_profile == 8 || vstream->dovi.dv_profile == 10)
+         {
+           p->m_strHdrDetail += ".";
+           p->m_strHdrDetail +=
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.h b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+index 947c01b8a4499a3b42e57f245fa8a47a7a7e5224..0c436c6e1831a12cd933f7adda9b18102cf76ae6 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+@@ -128,13 +128,16 @@ public:
+ 
+   // Dolby Vision profile 8 compatibility IDs 1 and 4 identify HDR10 and HLG
+   // base layers respectively.
++  // Hades: and those of profile 10, the Dolby Vision of AV1 (10.1 and 10.4)
+   bool HasHDR10DolbyVisionBaseLayer() const
+   {
+-    return dovi.dv_profile == 8 && dovi.dv_bl_signal_compatibility_id == 1;
++    return (dovi.dv_profile == 8 || dovi.dv_profile == 10) &&
++           dovi.dv_bl_signal_compatibility_id == 1;
+   }
+   bool HasHLGDolbyVisionBaseLayer() const
+   {
+-    return dovi.dv_profile == 8 && dovi.dv_bl_signal_compatibility_id == 4;
++    return (dovi.dv_profile == 8 || dovi.dv_profile == 10) &&
++           dovi.dv_bl_signal_compatibility_id == 4;
+   }
+ 
+   // AUDIO
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index b04292008bc29e0398d3944481e601b5db49c00c..e579dbbd662fd01c1b8a15b5695bbdb10ca18359 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -9238,7 +9238,8 @@ void CVideoPlayer::GetVideoStreamInfo(int streamId, VideoStreamInfo& info) const
+     if (s.dovi.dv_profile == 7 && info.hdrDetail == "7")
+       info.hdrDetail += m_processInfo->GetVideoDVELType();
+     // distinguish HDR10 from HLG base
+-    if (s.dovi.dv_profile == 8)
++    // (Hades: of profile 10, AV1, too: "10.1", "10.4")
++    if (s.dovi.dv_profile == 8 || s.dovi.dv_profile == 10)
+     {
+       info.hdrDetail += ".";
+       info.hdrDetail += std::to_string(static_cast<int>(s.dovi.dv_bl_signal_compatibility_id));
+diff --git a/xbmc/cores/VideoPlayer/test/CMakeLists.txt b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+index 1af149b51661ec3d5fe89b3b72ef6b72477eec95..08e3d75512ab7f1dc8c8916d17e4035791610b58 100644
+--- a/xbmc/cores/VideoPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/test/CMakeLists.txt
+@@ -7,4 +7,8 @@ set(SOURCES TestActiveAreaZoom.cpp
+             TestVideoCodecPictureFormat.cpp
+             TestVideoPlayer.cpp)
+ 
++if(ENABLE_DVBRIDGE)
++  list(APPEND SOURCES TestDVPlaybackPolicyAv1.cpp)
++endif()
++
+ core_add_test_library(videoplayer_test)
+diff --git a/xbmc/cores/VideoPlayer/test/TestDVPlaybackPolicyAv1.cpp b/xbmc/cores/VideoPlayer/test/TestDVPlaybackPolicyAv1.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..603fcf38a025f31673d0ed1996c0cc94049bfe47
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/test/TestDVPlaybackPolicyAv1.cpp
+@@ -0,0 +1,158 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++// Hades: AV1 Dolby Vision (profile 10) is given what profile 8 has: 10.1 as 8.1, 10.4 as 8.4,
++// 10.0 as before (as profile 5)
++
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
++#include "cores/VideoPlayer/DVDStreamInfo.h"
++
++#include <gtest/gtest.h>
++
++using namespace DVBRIDGE;
++
++namespace
++{
++constexpr OutputChoice CHOICES[] = {
++    OutputChoice::AUTOMATIC,    OutputChoice::HDR10,     OutputChoice::KODI, OutputChoice::MEASURED,
++    OutputChoice::DOLBY_VISION, OutputChoice::HDR10PLUS, OutputChoice::SDR};
++constexpr ConversionSetting SETTINGS[] = {
++    ConversionSetting::NEEDED, ConversionSetting::ALSO_ENHANCEMENT, ConversionSetting::NEVER,
++    ConversionSetting::NO_PICTURE_ONLY, ConversionSetting::EVERY};
++constexpr bool BOOLS[] = {false, true};
++
++// the profile 10 of each profile 8 (and 5, whose AV1 twin is 10.0)
++struct Twin
++{
++  int profile8, compatibility8, profile10, compatibility10;
++};
++constexpr Twin TWINS[] = {{8, 1, 10, 1}, {8, 4, 10, 4}, {8, 2, 10, 2}, {5, 0, 10, 0}};
++} // namespace
++
++TEST(TestDVPlaybackPolicyAv1, BaseLayer)
++{
++  EXPECT_TRUE(BaseLayerIsHdr10(10, 1));
++  EXPECT_TRUE(BaseLayerIsHdr10(8, 1));
++  EXPECT_TRUE(BaseLayerIsHdr10(7, 6));
++  for (const auto& [profile, compatibility] :
++       {std::pair{10, 0}, {10, 2}, {10, 4}, {8, 2}, {8, 4}, {5, 0}, {7, 1}, {9, 1}, {20, 1}})
++    EXPECT_FALSE(BaseLayerIsHdr10(profile, compatibility)) << profile << "." << compatibility;
++  EXPECT_EQ(BASE_LAYER_HLG, BaseLayerTransferOf(10, 4));
++  EXPECT_EQ(BASE_LAYER_PQ, BaseLayerTransferOf(10, 1));
++  EXPECT_TRUE(BaseLayerIsNoPicture(10, 0));
++  EXPECT_FALSE(BaseLayerIsNoPicture(10, 1));
++}
++
++TEST(TestDVPlaybackPolicyAv1, ChoicesAsProfile8)
++{
++  for (const Twin& t : TWINS)
++    for (const OutputChoice choice : CHOICES)
++    {
++      EXPECT_EQ(OutputChoiceOffered(choice, t.profile8, t.compatibility8),
++                OutputChoiceOffered(choice, t.profile10, t.compatibility10))
++          << t.profile10 << "." << t.compatibility10;
++      for (const bool dual : BOOLS)
++        EXPECT_EQ(
++            ChoiceOffered(choice, ChoiceSource::DOLBY_VISION, t.profile8, t.compatibility8, dual),
++            ChoiceOffered(choice, ChoiceSource::DOLBY_VISION, t.profile10, t.compatibility10, dual))
++            << t.profile10 << "." << t.compatibility10;
++      for (const bool own : BOOLS)
++        EXPECT_EQ(MeasuredInPlaceOfOwn(choice, t.profile8, t.compatibility8, own),
++                  MeasuredInPlaceOfOwn(choice, t.profile10, t.compatibility10, own));
++    }
++  // what that is
++  EXPECT_TRUE(OutputChoiceOffered(OutputChoice::MEASURED, 10, 1));
++  EXPECT_FALSE(OutputChoiceOffered(OutputChoice::MEASURED, 10, 4));
++  EXPECT_FALSE(OutputChoiceOffered(OutputChoice::KODI, 10, 0));
++  EXPECT_TRUE(ChoiceOffered(OutputChoice::HDR10PLUS, ChoiceSource::DOLBY_VISION, 10, 1, true));
++  EXPECT_FALSE(ChoiceOffered(OutputChoice::HDR10PLUS, ChoiceSource::DOLBY_VISION, 10, 1, false));
++  EXPECT_TRUE(MeasuredInPlaceOfOwn(OutputChoice::MEASURED, 10, 1, true));
++  EXPECT_FALSE(MeasuredInPlaceOfOwn(OutputChoice::MEASURED, 10, 1, false));
++}
++
++TEST(TestDVPlaybackPolicyAv1, DualAsProfile8)
++{
++  for (const Twin& t : TWINS)
++    for (const OutputChoice choice : CHOICES)
++      for (const int setting : {0, 1})
++        for (const bool nativeDV : BOOLS)
++          for (const bool hdr10Plus : BOOLS)
++            for (const bool rebuilt : BOOLS)
++              for (const bool mapped : BOOLS)
++                EXPECT_EQ(DualVerdictOf(setting, choice, t.profile8, t.compatibility8, nativeDV,
++                                        hdr10Plus, rebuilt, mapped),
++                          DualVerdictOf(setting, choice, t.profile10, t.compatibility10, nativeDV,
++                                        hdr10Plus, rebuilt, mapped))
++                    << t.profile10 << "." << t.compatibility10;
++  // a display with HDR10+ and no native Dolby Vision: its own HDR10+ with its base layer
++  EXPECT_EQ(DualVerdict::BASE_LAYER_HDR10PLUS,
++            DualVerdictOf(0, OutputChoice::AUTOMATIC, 10, 1, false, true, false, false));
++  EXPECT_EQ(DualVerdict::BASE_LAYER,
++            DualVerdictOf(0, OutputChoice::AUTOMATIC, 10, 0, true, true, false, false));
++}
++
++TEST(TestDVPlaybackPolicyAv1, ConversionAsProfile8)
++{
++  for (const Twin& t : TWINS)
++    for (const OutputChoice choice : CHOICES)
++      for (const ConversionSetting setting : SETTINGS)
++        for (const bool hdr10Output : BOOLS)
++          for (const bool sdrOutput : BOOLS)
++            for (const bool reference : BOOLS)
++              for (const bool hdr10Plus : BOOLS)
++                for (const bool software : BOOLS)
++                  EXPECT_EQ(ConversionTargetOf(hdr10Output, sdrOutput, setting, reference, choice,
++                                               t.profile8, t.compatibility8, false, software, false,
++                                               false, hdr10Plus),
++                            ConversionTargetOf(hdr10Output, sdrOutput, setting, reference, choice,
++                                               t.profile10, t.compatibility10, false, software,
++                                               false, false, hdr10Plus))
++                      << t.profile10 << "." << t.compatibility10;
++  for (const Twin& t : TWINS)
++    for (const ConversionSetting setting : SETTINGS)
++      for (const bool hdr10Plus : BOOLS)
++        EXPECT_EQ(ConversionEligibleForHDR10Plus(hdr10Plus, setting, t.profile8, t.compatibility8,
++                                                 false, false, false, false),
++                  ConversionEligibleForHDR10Plus(hdr10Plus, setting, t.profile10, t.compatibility10,
++                                                 false, false, false, false));
++  EXPECT_TRUE(ConversionEligibleForHDR10Plus(true, ConversionSetting::NEEDED, 10, 1, false, false,
++                                             false, false));
++  // (profile 7 follows the setting of its enhancement layer, as before)
++  EXPECT_FALSE(ConversionEligibleForHDR10Plus(true, ConversionSetting::NEEDED, 7, 6, false, false,
++                                              false, false));
++  for (const Twin& t : TWINS)
++    for (const OutputChoice choice : CHOICES)
++      for (const bool reference : BOOLS)
++        EXPECT_EQ(SdrConversionEligible(choice, t.profile8, t.compatibility8, reference, false,
++                                        false, false),
++                  SdrConversionEligible(choice, t.profile10, t.compatibility10, reference, false,
++                                        false, false));
++  EXPECT_TRUE(SdrConversionEligible(OutputChoice::AUTOMATIC, 10, 1, true, false, false, false));
++}
++
++TEST(TestDVPlaybackPolicyAv1, StreamInfoBaseLayer)
++{
++  CDVDStreamInfo stream;
++  for (const Twin& t : TWINS)
++  {
++    stream.dovi.dv_profile = static_cast<uint8_t>(t.profile8);
++    stream.dovi.dv_bl_signal_compatibility_id = static_cast<uint8_t>(t.compatibility8);
++    const bool hdr10 = stream.HasHDR10DolbyVisionBaseLayer();
++    const bool hlg = stream.HasHLGDolbyVisionBaseLayer();
++    stream.dovi.dv_profile = static_cast<uint8_t>(t.profile10);
++    stream.dovi.dv_bl_signal_compatibility_id = static_cast<uint8_t>(t.compatibility10);
++    EXPECT_EQ(hdr10, stream.HasHDR10DolbyVisionBaseLayer()) << t.profile10;
++    EXPECT_EQ(hlg, stream.HasHLGDolbyVisionBaseLayer()) << t.profile10;
++  }
++  stream.dovi.dv_profile = 10;
++  stream.dovi.dv_bl_signal_compatibility_id = 1;
++  EXPECT_TRUE(stream.HasHDR10DolbyVisionBaseLayer());
++  stream.dovi.dv_bl_signal_compatibility_id = 4;
++  EXPECT_TRUE(stream.HasHLGDolbyVisionBaseLayer());
++  EXPECT_FALSE(stream.HasHDR10DolbyVisionBaseLayer());
++}
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 6b77d290fc7edd5c2544e380d27243c83a398a37..79594da17d3610ad050a0de06541ecc206e420b0 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4290,7 +4290,7 @@ DVBRIDGE::ConversionTarget DVBRIDGE::ConversionTargetOf(const CDVDStreamInfo& st
+   // (Hades: never a video sent as the HDR10+ it also is: CDVDStreamInfo::doviHdr10PlusWins)
+   if (!window || stream.doviHdr10PlusWins)
+     return ConversionTarget::NONE;
+-  // (Hades: profile 8.1 too where Dolby Vision goes out as HDR10+, DVPlusPossible(); not while
++  // (Hades: profile 8.1 and 10.1 too where Dolby Vision goes out as HDR10+, DVPlusPossible(); not while
+   // the conversion is mapped to the display, which rebuilds every stream anyway, nor with the
+   // choices of the video that rebuild every stream, DVBRIDGE::RebuiltChoice())
+   const ConversionSetting setting = ConversionSettingNow();

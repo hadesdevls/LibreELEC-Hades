@@ -10,7 +10,8 @@ SRC, TMP, VAL = [a if a.endswith('/') or a.endswith('.py') else a + '/' for a in
 FILES = ['addons/skin.estuary/xml/DialogPlayerProcessInfo.xml', 'addons/skin.estuary/xml/Includes_HadesPlayerInfo.xml',
          'addons/skin.estuary/xml/Variables.xml', 'addons/skin.estuary/xml/Includes_Maps.xml',
          'addons/resource.language.en_gb/resources/strings.po',
-         'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', 'xbmc/windowing/gbm/WinSystem' + 'Gbm.cpp'] + \
+         'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp', 'xbmc/windowing/gbm/WinSystem' + 'Gbm.cpp',
+         'xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', 'xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp'] + \
         ['addons/skin.estuary/language/resource.language.%s/strings.po' % l for l in ('en_gb', 'es_es', 'es_ar', 'es_mx')]
 
 
@@ -48,6 +49,13 @@ mutants = [
     ('a variable that does not exist', lambda: edit(D, '$VAR[HadesSumSubVar]', '$VAR[HadesSumNoSuchVar]')),
     ('a parameter that the include does not declare', lambda: edit(D, '<param name="kicker" value="$ADDON[skin.estuary 52740]"/>', '<param name="kicker" value="$ADDON[skin.estuary 52740]"/><param name="nonsense" value="1"/>')),
     ('a property that no one publishes', lambda: edit(D, 'hades.video.area', 'hades.video.nothing')),
+    # (1.3: one that a publisher outside the window system no longer publishes)
+    ('a property of the brightness graph that its reader no longer publishes',
+     lambda: edit('xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.cpp', '"hades.l1graph.peak"', '"hades.l1graph.top"', 2),
+     'hades.l1graph.peak is read by the skin and published by no one'),
+    ('the page the dialog opens on, no longer published',
+     lambda: edit('xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp', '"hades.info.open"', '"hades.info.opened"'),
+     'hades.info.open is read by the skin and published by no one'),
     ('a flash key that is not lit', lambda: edit(D, '<param name="flash" value="dv.l1"/>', '<param name="flash" value="sys.cpu"/>')),
     ('a flash key that is not published', lambda: edit(D, '<param name="flash" value="dv.l1"/>', '<param name="flash" value="dv.l1nothing"/>')),
     ('a duplicate control id', lambda: edit(D, 'id="5559"', 'id="5558"')),

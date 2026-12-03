@@ -309,37 +309,87 @@ struct options {
 	bool skip_bit;		/* one bit picture left unmeasured */
 	bool force_retry;	/* variant 0 of bit 0 of green made equal to Z: the second set must decide */
 	bool no_steps;		/* the sets that a widening keeps linear not measured (a check made before them) */
+	/*
+	 * A disturbed measure (output-check.h, oc_hold()): the first frame of the first `late_showings` showings of
+	 * the picture of kind late_kind (and component late_channel, for OC_ONE_*) gives the CRC of the picture shown
+	 * before it, as the Radeon of issue #271 did once for a picture of red alone; late_every: every showing of every
+	 * picture does (a pipe whose first frame after a change of picture is the one before: a change in time)
+	 */
+	bool late;
+	enum oc_kind late_kind;
+	unsigned int late_channel;
+	unsigned int late_showings;
+	bool late_every;
+	/* Z held: the first `z_glitch_rounds` rounds of six entries have one entry of another picture in them */
+	unsigned int z_glitch_rounds;
 };
+
+/* The picture shown before the one being held (what a late first frame gives) */
+static struct oc_picture shown_before;
+
+/* A picture held as output-check.c holds it (show_held()): shown again, after Z (D for Z), until its two frames agree */
+static void hold(enum crc_kind ck, enum pipe_kind pk, const struct options *o, struct oc_measure *m,
+		 const struct oc_picture *pic, bool corrupt, struct oc_crc *dest)
+{
+	unsigned int showing;
+
+	for (showing = 0;; showing++) {
+		struct oc_crc x, y;
+		bool late;
+
+		if (showing) {
+			const struct oc_picture between = {.kind = pic->kind == OC_Z ? OC_D : OC_Z};
+
+			frame_crc(ck, pk, &between, false, &x);
+			shown_before = between;
+		}
+		late = o && (o->late_every ||
+			     (o->late && pic->kind == o->late_kind && pic->channel == o->late_channel &&
+			      showing < o->late_showings));
+		if (late)
+			frame_crc(ck, pk, &shown_before, false, &x);
+		else
+			frame_crc(ck, pk, pic, corrupt, &x);
+		frame_crc(ck, pk, pic, corrupt, &y);
+		shown_before = *pic;
+		if (oc_hold(m, showing, &x, &y, dest) != OC_HOLD_AGAIN)
+			return;
+	}
+}
 
 static void measure(enum crc_kind ck, enum pipe_kind pk, const struct options *o, struct oc_measure *m)
 {
 	struct oc_picture p = {.kind = OC_Z};
-	struct oc_crc x, y, prev;
-	unsigned int i, t, c, b, s;
+	struct oc_crc x, prev;
+	unsigned int i, t, c, b, s, round;
 
 	memset(m, 0, sizeof(*m));
 	m->values = crc_values(ck);
 	frame_no = 0;
-	frame_crc(ck, pk, &p, false, &m->z);
-	prev = m->z;
-	for (i = 1; i < 6; i++) {
-		frame_crc(ck, pk, &p, false, &x);
-		m->z_entries++;
-		if (memcmp(x.v, prev.v, sizeof(x.v)))
-			m->z_changes++;
-		prev = x;
-	}
-	m->z_entries++;
+	/* Z: the entry before the six (output-check.c drops four), then rounds of six as oc_z_round() asks */
+	frame_crc(ck, pk, &p, false, &prev);
+	for (round = 0;; round++) {
+		unsigned int changes = 0;
 
-#define HOLD(pic, corrupt, dest)                                                                   \
-	do {                                                                                       \
-		frame_crc(ck, pk, (pic), (corrupt), &x);                                           \
-		frame_crc(ck, pk, (pic), (corrupt), &y);                                           \
-		m->held++;                                                                         \
-		if (memcmp(x.v, y.v, sizeof(x.v)))                                                 \
-			m->held_changes++;                                                         \
-		*(dest) = x;                                                                       \
-	} while (0)
+		for (i = 0; i < 6; i++) {
+			if (o && round < o->z_glitch_rounds && i == 3) {
+				const struct oc_picture other = {.kind = OC_D};
+
+				frame_crc(ck, pk, &other, false, &x);
+			} else {
+				frame_crc(ck, pk, &p, false, &x);
+			}
+			if (memcmp(x.v, prev.v, sizeof(x.v)))
+				changes++;
+			prev = x;
+		}
+		if (!oc_z_round(m, round, 6, changes))
+			break;
+	}
+	m->z = prev;
+	shown_before = p;
+
+#define HOLD(pic, corrupt, dest) hold(ck, pk, o, m, (pic), (corrupt), (dest))
 
 	for (t = 0; t < OC_TRIALS; t++) {
 		struct oc_picture a = {.kind = OC_A, .trial = t}, bb = {.kind = OC_B, .trial = t},
@@ -1156,6 +1206,59 @@ int main(void)
 		/* at 8 bits, a curve breaks k * 0x55 too */
 		judge("crc16x3 curve, the sets", C_CRC16X3, P_GAMMA, NULL, OC_NOT_EXACT, OC_R_TRANSFORMED, 0, &r);
 		CHECK(r.fit == OC_FIT_VALUES, "8 bits, curve: fit %d", r.fit);
+	}
+
+	/*
+	 * A disturbed measure, and a change in time (output-check.h, oc_hold(); issues #271 and #273). The Radeon of a
+	 * Ryzen 5 6600H said "unstable,transformed": 3 of 57 held pictures gave two CRCs, the relation of red alone broke
+	 * in the value of red only, everything else held. A first frame of the picture before, once, gives exactly that
+	 * where it is taken; shown again, the picture holds, and the identity is exact.
+	 */
+	{
+		struct options once = {.late = true, .late_kind = OC_ONE_B, .late_channel = 0, .late_showings = 1};
+		struct options thrice = once, always = once, every = {.late_every = true};
+		struct options zglitch = {.z_glitch_rounds = 1}, zalways = {.z_glitch_rounds = OC_SHOWINGS};
+		struct oc_measure m;
+
+		thrice.late_showings = OC_SHOWINGS - 1;
+		always.late_showings = OC_SHOWINGS;
+		judge("crc16x3 identity, one first frame late once", C_CRC16X3, P_IDENTITY, &once, OC_EXACT, 0, 0, &r);
+		CHECK(!r.channel_broken[0] && !r.values_broken, "late once: red alone broken %x, every component %x",
+		      r.channel_broken[0], r.values_broken);
+		measure(C_CRC16X3, P_IDENTITY, &once, &m);
+		CHECK(m.showings_changed == 1 && m.held_repeated == 1 && m.held_changes == 0,
+		      "late once: %u showings changed, %u repeated, %u never held (expected 1 1 0)", m.showings_changed,
+		      m.held_repeated, m.held_changes);
+		judge("crc16x3 identity, late on three showings", C_CRC16X3, P_IDENTITY, &thrice, OC_EXACT, 0, 0, NULL);
+		judge("crc32 identity, one first frame late once", C_CRC32, P_IDENTITY, &once, OC_EXACT, 0, 0, NULL);
+		/* a change the pipe makes stays found through the same disturbance, and is not taken for one in time */
+		judge("crc16x3 curve on red alone, one first frame late once", C_CRC16X3, P_CURVE_RED, &once, OC_NOT_EXACT,
+		      OC_R_TRANSFORMED, 0, &r);
+		CHECK(r.values_broken == 1 && r.channel_broken[0] == 1 && !r.channel_broken[1] && !r.channel_broken[2],
+		      "curve on red, late once: broken %x, alone %x %x %x (expected 1, 1 0 0)", r.values_broken,
+		      r.channel_broken[0], r.channel_broken[1], r.channel_broken[2]);
+		judge("crc16x3 curve, one first frame late once", C_CRC16X3, P_GAMMA, &once, OC_NOT_EXACT, OC_R_TRANSFORMED,
+		      0, NULL);
+		/* a picture that never holds, and a pipe whose first frame after each change is the one before: in time */
+		judge("crc16x3 identity, one picture late every time", C_CRC16X3, P_IDENTITY, &always, OC_NOT_EXACT,
+		      OC_R_UNSTABLE, 0, NULL);
+		judge("crc16x3 identity, every first frame late (a change in time)", C_CRC16X3, P_IDENTITY, &every,
+		      OC_NOT_EXACT, OC_R_UNSTABLE, 0, NULL);
+		judge("crc32 every first frame late (a change in time)", C_CRC32, P_IDENTITY, &every, OC_NOT_EXACT,
+		      OC_R_UNSTABLE, 0, NULL);
+		/* Z: a round with an entry of another picture is read again; one in every round is a change in time */
+		judge("crc32 identity, Z disturbed in its first round", C_CRC32, P_IDENTITY, &zglitch, OC_EXACT, 0, 0, NULL);
+		measure(C_CRC32, P_IDENTITY, &zglitch, &m);
+		CHECK(m.z_rounds == 2 && m.z_round_changes == 2 && m.z_changes == 0 && m.z_entries == 6,
+		      "Z disturbed once: %u rounds, %u changes before, %u in the last, %u entries (expected 2 2 0 6)",
+		      m.z_rounds, m.z_round_changes, m.z_changes, m.z_entries);
+		judge("crc32 identity, Z disturbed in every round", C_CRC32, P_IDENTITY, &zalways, OC_NOT_EXACT,
+		      OC_R_UNSTABLE, 0, NULL);
+		/* a dither in time still never holds, shown again or not */
+		measure(C_CRC16X3, P_TEMPORAL, NULL, &m);
+		CHECK(m.held_changes == m.held && m.z_rounds == OC_SHOWINGS && m.z_changes,
+		      "dither in time: %u of %u pictures never held, Z in %u rounds with %u changes in the last",
+		      m.held_changes, m.held, m.z_rounds, m.z_changes);
 	}
 
 	/* What is not a CRC, or measures nothing */

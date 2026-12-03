@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 06:38:33 +0000
+Subject: [PATCH] [Hades][DVBridge] Do not count frames with nothing to draw
+ into the window towards giving the reconstruction up
+
+CLinuxRendererGLES::Render() gives the reconstruction of a Dolby Vision
+video up after 48 distinct pictures in a row that were not drawn
+rebuilt, and since a42e6be a video whose base layer is no picture by
+itself (profile 5, 10 and 20 with compatibility 0) then stops. The
+count took every "nothing drawn" of
+CWinSystemGbmGLESContext::RenderDVConversion() as a picture that could
+not be rebuilt, also where nothing was to be drawn into the window at
+all:
+- the framebuffer bound is not the window's: a capture of the video
+  (CRenderCapture: screenshots, add-ons that read the picture);
+- no part of the picture lies in the window (PlaceConversion(), and
+  RenderStereoParts() for a 3D picture): a video window of no size or
+  moved out of the screen, or the window as it is being changed.
+Two seconds of film of those stopped such a video, though every picture
+could be rebuilt.
+
+They now return DVBRIDGE::CONVERSION_NOT_ASKED (-2), still less than 0
+for every other reader (the HDR10+ check of the frame, the plain mapping
+and upscaler counts, the renderer's own "drawn >= 0"), so nothing else
+changes. The count is DVBRIDGE::ConversionGiveUpCount in
+DVPlaybackPolicy.h, the same rules as before (a picture drawn again
+counts once, a picture rebuilt begins it again, 48), where such a frame
+neither counts nor begins it again, so a host test runs it.
+RenderStereoParts() gives what a view returned, not -1 for all.
+
+Fixes: a42e6be ([Hades][DVBridge] Stop a video whose base layer is no picture when its reconstruction is given up)
+---
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        | 59 +++++++++++++++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 23 ++------
+ .../VideoRenderers/LinuxRendererGLES.h        |  7 ++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  6 +-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  3 +-
+ xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp |  6 +-
+ 6 files changed, 79 insertions(+), 25 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index ae72934f4067fc63a0bc8082affd91a25dc2f5e3..5e25353e2c0e7c34a07a333c79aa57bb8b222e86 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -1410,6 +1410,65 @@ constexpr ConversionGivenUp ConversionGivenUpOf(int profile, int compatibility)
+                                                          : ConversionGivenUp::STOPPED;
+ }
+ 
++/*!
++ * \brief Hades: what CWinSystemGbmGLESContext::RenderDVConversion() returns where nothing of the
++ *        picture was to be drawn into the window in this frame
++ *
++ * The framebuffer bound is not the window's (a capture of the video), or no part of the picture
++ * lies in the window (a video window of no size, or moved out of the screen; the window as it is
++ * being changed). Nothing failed: such a frame is not counted towards giving the reconstruction up
++ * (ConversionGiveUpCount), and it is less than 0, as the -1 of a picture not drawn, for every
++ * other reader.
++ */
++constexpr int CONVERSION_NOT_ASKED = -2;
++
++/*!
++ * \brief Hades: the count after which CLinuxRendererGLES::Render() gives the reconstruction of a
++ *        video up (ConversionFailed()): two seconds of film of pictures in a row that were not
++ *        drawn rebuilt
++ *
++ * A picture drawn again (paused) counts once; one for which the last picture rebuilt is shown
++ * counts (it was not rebuilt). A picture rebuilt begins the count again. A frame with nothing to
++ * draw into the window (CONVERSION_NOT_ASKED: a capture, a video window of no size, the window
++ * being changed) neither counts nor begins it again: it says nothing of whether the pictures can
++ * be rebuilt, and a video whose base layer is no picture by itself stops where they cannot
++ * (ConversionGivenUpOf()).
++ */
++class ConversionGiveUpCount
++{
++public:
++  static constexpr unsigned int FAILURES = 48;
++  /*!
++   * \param drawn what RenderDVConversion() returned: 1 this picture, 0 the one before it, less
++   *        than 0 nothing (CONVERSION_NOT_ASKED: nothing was to be drawn)
++   * \param serial of the picture (VideoPicture::doviSerial)
++   * \return true once, with the picture after which the reconstruction is given up
++   */
++  constexpr bool Drawn(int drawn, unsigned int serial)
++  {
++    if (drawn == 1)
++    {
++      Reset();
++      return false;
++    }
++    if (drawn == CONVERSION_NOT_ASKED || serial == m_failedSerial)
++      return false;
++    m_failedSerial = serial;
++    return ++m_failures == FAILURES;
++  }
++  //! a new configuration of the renderer
++  constexpr void Reset()
++  {
++    m_failures = 0;
++    m_failedSerial = 0;
++  }
++  constexpr unsigned int Failures() const { return m_failures; }
++
++private:
++  unsigned int m_failures = 0;
++  unsigned int m_failedSerial = 0;
++};
++
+ //! Hades: what the picture of a Dolby Vision stream that is not sent natively is reconstructed for
+ enum class ConversionTarget
+ {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index aa871b91398836b3da83126a0f5cacd39eeb9dee..303c311be7324022245e0795674d6701dc598dc2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -625,8 +625,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   m_dvConvert = convert;
+   m_dvConvertSdr = convert && sdr;
+   m_dvLibplaceboKnee = LibplaceboKneeWanted();
+-  m_dvConvertFailures = 0;
+-  m_dvConvertFailedSerial = 0;
++  m_dvConvertGiveUp.Reset();
+   const int transfer = convert ? hdr10.color_transfer : picture.color_transfer;
+ #else
+   const int transfer = picture.color_transfer;
+@@ -3013,8 +3012,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     // Kodi's own way.)
+     // After two seconds of film of those, this video plays as Kodi plays it
+     // (ConfigChanged() then has the renderer configured for that). The same picture drawn again
+-    // (paused) is tried again, and counts once.
+-    constexpr unsigned int FAILURES = 48;
++    // (paused) is tried again, and counts once. (Hades: a frame with nothing to draw into the
++    // window, DVBRIDGE::CONVERSION_NOT_ASKED, does not count: DVBRIDGE::ConversionGiveUpCount.)
+     const int drawn = m_currentField == FIELD_FULL ? RenderDVConversion(index) : -1;
+     // Hades: a frame of the window that shows no picture rebuilt for it goes out without the HDR10+
+     // metadata decided for that picture (RenderUpdate()); not for a capture, drawn elsewhere
+@@ -3028,19 +3027,9 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+         m_dvPlusQueued = false;
+       }
+     }
+-    const unsigned int serial = m_buffers[index].doviSerial;
+-    if (drawn == 1)
+-    {
+-      m_dvConvertFailures = 0;
+-      m_dvConvertFailedSerial = 0;
+-    }
+-    else if (serial != m_dvConvertFailedSerial)
+-    {
+-      m_dvConvertFailedSerial = serial;
+-      if (++m_dvConvertFailures == FAILURES)
+-        DVBRIDGE::ConversionFailed(DVBRIDGE::RendererFailureReason(
+-            m_currentField != FIELD_FULL, "its pictures could not be reconstructed"));
+-    }
++    if (m_dvConvertGiveUp.Drawn(drawn, m_buffers[index].doviSerial))
++      DVBRIDGE::ConversionFailed(DVBRIDGE::RendererFailureReason(
++          m_currentField != FIELD_FULL, "its pictures could not be reconstructed"));
+     if (drawn >= 0 || !DVConversionShowsBase(index))
+     {
+       AfterRenderHook(index);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 26d44da20a06b46f3a404601434e353a2590bd7c..327494463cc118e20e25503af34ecd1a9acde21d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -38,6 +38,7 @@ extern "C" {
+ 
+ #ifdef HAVE_DVBRIDGE
+ #include "UpscalerChoice.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h"
+ #include "utils/DVBridgeDiagnosticState.h"
+ 
+ struct dvbridge_geometry;
+@@ -259,9 +260,9 @@ protected:
+   //! reconstructed can be shown for it (DVBRIDGE::ConversionShowsBase())
+   bool DVConversionShowsBase(int idx) const;
+   //! pictures in a row that could not be reconstructed, and the last of them (one that is drawn
+-  //! again, as while paused, counts once)
+-  unsigned int m_dvConvertFailures = 0;
+-  unsigned int m_dvConvertFailedSerial = 0;
++  //! again, as while paused, counts once; Hades: a frame with nothing to draw into the window does
++  //! not count, DVBRIDGE::ConversionGiveUpCount)
++  DVBRIDGE::ConversionGiveUpCount m_dvConvertGiveUp;
+   //! The window system's count of late output restorations when this renderer was configured.
+   unsigned int m_dvOutputRestores = 0;
+   /*!
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 7ef9b289979ec151234d71276cdff0252be089d9..de9755c1e0d01621fa7284a35d6f1543567bc185 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6082,8 +6082,9 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   const DVBRIDGE::ConversionPlace place =
+       DVBRIDGE::PlaceConversion(source.x1, source.y1, source.x2, source.y2, dest.x1, dest.y1,
+                                 dest.x2, dest.y2, layer.width, layer.height, m_nWidth, m_nHeight);
++  // (Hades: no part of the picture in the window: nothing failed, DVBRIDGE::CONVERSION_NOT_ASKED)
+   if (!place.valid)
+-    return -1;
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   dvbridge_view view{};
+   view.src_x0 = place.srcX0;
+   view.src_y0 = place.srcY0;
+@@ -6099,8 +6100,9 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // COwnScanout), not a capture's.
+   GLint target = 0;
+   glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
++  // (Hades: a capture's: nothing failed, DVBRIDGE::CONVERSION_NOT_ASKED)
+   if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
+-    return -1;
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   if (!ConversionBridge(true))
+     return -1;
+   // Hades: the GPU time of its passes (ConversionPassTimes()), and the state that says whether the
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 9852c73bc999c682f8ad66cc2605eeaa7f8521ab..5cc3b0665e87ac07a33cc8ae7fb08af943ab93bc 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -351,7 +351,8 @@ public:
+    *        layer (DVBRIDGE::ConversionShowsBase()); then the last one reconstructed stands in for
+    *        it only in the same run of the stream (DVBRIDGE::ConversionRepeats())
+    * \return 1: this picture; 0: it could not be reconstructed, and the one before it is in its
+-   *         place; -1: nothing was drawn
++   *         place; -1: nothing was drawn; Hades: DVBRIDGE::CONVERSION_NOT_ASKED (-2): nothing was to
++   *         be drawn into the window (a capture's framebuffer, no part of the picture in the window)
+    */
+   int RenderDVConversion(const CDVBridgeGLES::Layer& layer,
+                          const AVFrame* enhancement,
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+index 92ec80d24d879b0c548d8d2d0e07f6cdd7e63837..def5a77319b6c78d684855fd6abfd34042a1eaf8 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+@@ -240,8 +240,9 @@ int CWinSystemGbmGLESContext::RenderStereoParts(
+   const int count = S::Parts(static_cast<S::Packing>(layer.stereo), layer.width, layer.height,
+                              {source.x1, source.y1, source.x2, source.y2},
+                              {dest.x1, dest.y1, dest.x2, dest.y2}, parts);
++  // (Hades: no part of the picture in the window: nothing failed, DVBRIDGE::CONVERSION_NOT_ASKED)
+   if (count == 0)
+-    return -1;
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   // (the right eye where the eyes are mixed: the left one was drawn whole, in 2D: BridgeTakes())
+   if (S::RoleOf(mode, view, 0, count) == S::Role::SKIPPED)
+     return 1;
+@@ -280,9 +281,10 @@ int CWinSystemGbmGLESContext::RenderStereoParts(
+     const int drawn =
+         draw(part, CRect(from.x1, from.y1, from.x2, from.y2), CRect(to.x1, to.y1, to.x2, to.y2));
+     m_stereoRole = S::Role::NONE;
++    // (Hades: as the view says it: nothing drawn, or nothing to draw, DVBRIDGE::CONVERSION_NOT_ASKED)
+     if (drawn < 0)
+     {
+-      result = -1;
++      result = drawn;
+       break;
+     }
+     result = std::min(result, drawn);

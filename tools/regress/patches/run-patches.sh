@@ -7,6 +7,9 @@
 #             <15710513+hadesdevls@users.noreply.github.com> (identity_check.py): a patch signed by a misspelt account
 #             (hadesdvls, three kernel patches of 1.2 before review) or by the owner's account would be published so.
 #             And the other way: a copy of one patch of Hades with its From: line misspelt must be found.
+#   settings  (1.3.1) the download of an update says when it writes the file to the drive and checks it
+#             (settings_writing_test.py): LibreELEC-settings of the recipe (REGRESS_SOURCES, its SHA256 checked) with
+#             the tree's patches at --fuzz=0. And the other way: without LibreELEC-settings-9121 it must fail.
 # usage: run-patches.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Writes only under $REGRESS_WORK/patches.
 set -uo pipefail
@@ -42,4 +45,39 @@ stage_identity() {
   rg_rm "$T" "$M"
 }
 
-rg_main "identity" "$@"
+stage_settings() {
+  local P=packages/mediacenter/LibreELEC-settings T=$RG_W/settings ver sha tb kind p L
+  ver=$(rg_pkgvar $P PKG_VERSION)
+  sha=$(rg_pkgvar $P PKG_SHA256)
+  tb=$(rg_source LibreELEC-settings "LibreELEC-settings-$ver.tar.gz") ||
+    { rg_item settings FAILED "no LibreELEC-settings-$ver.tar.gz in REGRESS_SOURCES"; return 1; }
+  [ -n "$sha" ] && [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$sha" ] ||
+    { rg_item settings FAILED "$tb is not the archive of the recipe (its SHA256)"; return 1; }
+  rg_le_tree "$T/tree" $P
+  for kind in with without; do
+    rg_fresh "$T/$kind"
+    tar -xzf "$tb" -C "$T/$kind" --strip-components=1
+    for p in $(ls "$T/tree/$P/patches/"*.patch | sort); do
+      [ $kind = without ] && case $p in *LibreELEC-settings-9121-*) continue ;; esac
+      patch -d "$T/$kind" -p1 --fuzz=0 -s --no-backup-if-mismatch < "$p" ||
+        { rg_item settings FAILED "$(basename "$p") does not apply at --fuzz=0"; rg_rm "$T"; return 1; }
+    done
+  done
+  L=$RG_W/logs/settings.log
+  rg_log "$L" $RG_PY "$HERE/settings_writing_test.py" "$T/with"
+  if [ "$(rg_exit "$L")" = 0 ]; then
+    rg_item settings PASSED "$(rg_last "$L")"
+  else
+    rg_item settings FAILED "$(grep -a -m1 '^FAIL' "$L" | cut -c1-200)"
+  fi
+  L=$RG_W/logs/settings-without.log
+  rg_log "$L" $RG_PY "$HERE/settings_writing_test.py" "$T/without"
+  if [ "$(rg_exit "$L")" != 0 ] && grep -a -q '^FAIL: download() takes no writing callback' "$L"; then
+    rg_item settings.without PASSED "without LibreELEC-settings-9121 it fails: $(rg_last "$L")"
+  else
+    rg_item settings.without FAILED "without LibreELEC-settings-9121: $(rg_last "$L")"
+  fi
+  rg_rm "$T"
+}
+
+rg_main "identity settings" "$@"

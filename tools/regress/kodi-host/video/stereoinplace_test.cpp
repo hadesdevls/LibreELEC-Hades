@@ -326,9 +326,11 @@ int main()
   check(Count(internal, "if (stereoChange && res == lastRes && m_bFullScreenRoot &&") == 1 &&
             Count(internal, "SetStereoModeInPlace(info_org))\n    switched = true;\n  else if (") == 1,
         "SetVideoResolutionInternal(): in place only for that change, for the same resolution, else as before");
-  check(Count(internal, "SetStereoView(RenderStereoView::OFF);") == 1 &&
-            Count(internal, "GUI_MSG_WINDOW_RESIZE") == 1,
-        "SetVideoResolutionInternal(): Kodi's state set as for any change");
+  const std::string switched = Body(gc, "void CGraphicContext::ResolutionSwitched(const RESOLUTION_INFO& info)");
+  check(Count(internal, "  if (switched)\n  {\n    ResolutionSwitched(info_org);\n  }\n") == 1 &&
+            Count(switched, "SetStereoView(RenderStereoView::OFF);") == 1 &&
+            Count(switched, "GUI_MSG_WINDOW_RESIZE") == 1,
+        "SetVideoResolutionInternal(): Kodi's state set as for any change (ResolutionSwitched())");
   check(Count(Read("xbmc/windowing/WinSystem.h"),
               "virtual bool SetStereoModeInPlace(RESOLUTION_INFO& res) { return false; }") == 1,
         "CWinSystemBase: false by default (other window systems as before)");

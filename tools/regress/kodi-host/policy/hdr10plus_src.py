@@ -87,8 +87,16 @@ for top, dirs, files in os.walk(os.path.join(K, 'xbmc')):
             t = open(p, encoding='utf-8', errors='replace').read()
             if re.search(r'SETTING_VIDEOSCREEN_HADESDVFROMHDR10PLUS\b', t) or '"videoscreen.hadesdvfromhdr10plus"' in t:
                 named.append(os.path.relpath(p, K))
-need(sorted(named) == ['xbmc/settings/Settings.cpp', 'xbmc/settings/Settings.h'],
-     'the boolean is named only by the take-over (found %s)' % sorted(named))
+# (1.3: and by the reset of the settings of Hades, only in the list of the states it keeps untouched: DisplaySettings.cpp)
+ds = read('xbmc/settings/DisplaySettings.cpp')
+kept = re.search(r'^constexpr std::string_view HADES_RESET_KEPT\[\] = \{\n(.*?)^\};', ds, re.M | re.S)
+keptOnly = (kept is not None and '\n    "videoscreen.hadesdvfromhdr10plus",\n' in kept.group(1) and
+            ds.count('"videoscreen.hadesdvfromhdr10plus"') == 1 and
+            re.search(r'SETTING_VIDEOSCREEN_HADESDVFROMHDR10PLUS\b', ds) is None)
+need(sorted(named) == ['xbmc/settings/DisplaySettings.cpp', 'xbmc/settings/Settings.cpp', 'xbmc/settings/Settings.h']
+     and keptOnly,
+     'the boolean is named only by the take-over, and by the reset to keep it (found %s; kept only: %s)'
+     % (sorted(named), keptOnly))
 
 # the decision reads the setting and keeps both answers; the player information gets them
 g = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')

@@ -183,7 +183,8 @@ void Verdicts()
           "use " + std::to_string(static_cast<int>(v.use)) + ", cause " +
               std::to_string(static_cast<int>(v.cause)));
   }
-  check(std::string(FP_OWN::CauseText(Cause::NOT_BUFFER)).find("not where the buffer is") != std::string::npos,
+  check(std::string(FP_OWN::CauseText(Cause::NOT_BUFFER)).find("something else of the mode than the buffer's memory") !=
+            std::string::npos,
         "CauseText(): a refusal of both buffers says the buffer is not the cause");
 }
 

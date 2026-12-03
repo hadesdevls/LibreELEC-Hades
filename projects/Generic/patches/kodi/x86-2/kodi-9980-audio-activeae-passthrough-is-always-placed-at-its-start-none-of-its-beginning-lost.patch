@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 01:59:09 +0000
+Subject: [PATCH] [Hades][audio] ActiveAE: passthrough is always placed at its
+ start, none of its beginning lost
+
+At every start, seek and change of track, Kodi averages the sync error of a passthrough stream
+for 100 ms or more, and meanwhile every packet of the stream goes out as a pause burst of its
+length (SyncStream(), SYNC_MUTE): its sound is replaced, not delayed. A kodi.log of 1.3 (TrueHD
+over NVIDIA HDMI to a sound bar) shows it at each start and seek: "6 of its packets (120 ms of
+its sound) went out as pauses meanwhile", and then the stream starting 3 to 38 ms off the video,
+put right with a pause or packets left out, one more cut in the sound. On the simulated device
+the first heard packet is the 15th of TrueHD (300 ms lost) and the 9th of E-AC-3 (288 ms).
+
+The placed start of d604f3e (until now behind the expert setting "Place sound at its start",
+off) measures the packet that is about to go out against the clock of the video, puts a pause as
+long as the error before it (or leaves out the packets that would be late), and loses nothing
+else. It now applies to every passthrough stream; the setting keeps its meaning for decoded sound
+(PCM), whose loss is one buffer, and its label and help say so (English, and Spanish in es_es,
+es_ar and es_mx). The first average after it is logged as before ("measured after its
+correction"), so kodi.log shows where the sound landed.
+
+The measure relies on the delay that the output tells, as the average did. Measured on the
+simulated device (tools/regress kodi-host audio, engine_sync_raw.cpp): the first packet given
+is the first heard, at a start, 77 ms ahead and after each of three seeks in a row, and every
+packet then plays within 0.01 ms of the video.
+---
+ .../resources/strings.po                      |  4 ++--
+ .../resource.language.en_gb/strings.po        |  4 ++--
+ .../resource.language.es_ar/strings.po        |  8 +++----
+ .../resource.language.es_es/strings.po        |  8 +++----
+ .../resource.language.es_mx/strings.po        |  8 +++----
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 21 +++++++++++++------
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  6 +++---
+ 7 files changed, 34 insertions(+), 25 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 6eb59c9d5da663ce07e6824634cc5cf9cd6e94a9..f054de9780e764c81ade09c7d82371d70a781bd2 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29175,13 +29175,13 @@ msgid "{} settings of LibreELEC Hades are back to their defaults."
+ #. Hades: label of setting "audiooutput.hadesplacestart"; translated in Estuary (#55460)
+ #: system/settings/settings.xml
+ msgctxt "#63460"
+-msgid "Place sound at its start (test)"
++msgid "Place decoded sound at its start (test)"
+ msgstr ""
+ 
+ #. Hades: help of setting "audiooutput.hadesplacestart"; translated in Estuary (#55461)
+ #: system/settings/settings.xml
+ msgctxt "#63461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of decoded sound (PCM) is measured over a fraction of a second and then put right: the sound can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: its first sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. Sound that is passed through (AC-3, E-AC-3, DTS, TrueHD) is always placed this way, so none of its beginning goes out as silence."
+ msgstr ""
+ 
+ #. Hades: label of setting "audiooutput.hadesbeyondeld"; translated in Estuary (#55462)
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index c57222d7550adb86659df52605e2515d931a6038..7037a86b3ee14c64c8f2ecf13accf94d7bcacd32 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7003,13 +7003,13 @@ msgid "{} settings of LibreELEC Hades are back to their defaults."
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesplacestart" (core #63460)
+ msgctxt "#55460"
+-msgid "Place sound at its start (test)"
++msgid "Place decoded sound at its start (test)"
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadesplacestart" (core #63461)
+ msgctxt "#55461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of decoded sound (PCM) is measured over a fraction of a second and then put right: the sound can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: its first sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. Sound that is passed through (AC-3, E-AC-3, DTS, TrueHD) is always placed this way, so none of its beginning goes out as silence."
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index d48fd68593bb5614256c042f1129005da79a0d86..c04dae3de3f2fa37339e3f9feb347335f4633aec 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -6809,14 +6809,14 @@ msgstr "{} ajustes de LibreELEC Hades volvieron a su valor por defecto."
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesplacestart" (core #63460)
+ msgctxt "#55460"
+-msgid "Place sound at its start (test)"
+-msgstr "Colocar el sonido al empezar (prueba)"
++msgid "Place decoded sound at its start (test)"
++msgstr "Colocar el sonido decodificado al empezar (prueba)"
+ 
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadesplacestart" (core #63461)
+ msgctxt "#55461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
+-msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía del sonido se mide durante una fracción de segundo y después se corrige. AC-3, E-AC-3, DTS y TrueHD en paso directo salen como silencio mientras tanto; el sonido decodificado (PCM) puede quedar en silencio mientras tanto, o tener una pausa corta o perder unos milisegundos cuando ya se ha medido. Activado: el primer paquete o la primera muestra se coloca frente a la imagen al salir, con una pausa tan larga como el error o sin la parte que llegaría tarde, y no se pierde nada más. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of decoded sound (PCM) is measured over a fraction of a second and then put right: the sound can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: its first sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. Sound that is passed through (AC-3, E-AC-3, DTS, TrueHD) is always placed this way, so none of its beginning goes out as silence."
++msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía del sonido decodificado (PCM) se mide durante una fracción de segundo y después se corrige: el sonido puede quedar en silencio mientras tanto, o tener una pausa corta o perder unos milisegundos cuando ya se ha medido. Activado: su primera muestra se coloca frente a la imagen al salir, con una pausa tan larga como el error o sin la parte que llegaría tarde, y no se pierde nada más. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado. El sonido en paso directo (AC-3, E-AC-3, DTS y TrueHD) se coloca siempre así, de modo que nada de su principio sale como silencio."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index d9e68c6a2dc7df0b3a95d4b52cb2015e6c21c57d..0b5a2b508423ac9db8826ae2d4c93fb8f972b755 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -6817,14 +6817,14 @@ msgstr "{} ajustes de LibreELEC Hades han vuelto a su valor por defecto."
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesplacestart" (core #63460)
+ msgctxt "#55460"
+-msgid "Place sound at its start (test)"
+-msgstr "Colocar el sonido al empezar (prueba)"
++msgid "Place decoded sound at its start (test)"
++msgstr "Colocar el sonido decodificado al empezar (prueba)"
+ 
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadesplacestart" (core #63461)
+ msgctxt "#55461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
+-msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía del sonido se mide durante una fracción de segundo y después se corrige. AC-3, E-AC-3, DTS y TrueHD en paso directo salen como silencio mientras tanto; el sonido decodificado (PCM) puede quedar en silencio mientras tanto, o tener una pausa corta o perder unos milisegundos cuando ya se ha medido. Activado: el primer paquete o la primera muestra se coloca frente a la imagen al salir, con una pausa tan larga como el error o sin la parte que llegaría tarde, y no se pierde nada más. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of decoded sound (PCM) is measured over a fraction of a second and then put right: the sound can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: its first sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. Sound that is passed through (AC-3, E-AC-3, DTS, TrueHD) is always placed this way, so none of its beginning goes out as silence."
++msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía del sonido decodificado (PCM) se mide durante una fracción de segundo y después se corrige: el sonido puede quedar en silencio mientras tanto, o tener una pausa corta o perder unos milisegundos cuando ya se ha medido. Activado: su primera muestra se coloca frente a la imagen al salir, con una pausa tan larga como el error o sin la parte que llegaría tarde, y no se pierde nada más. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado. El sonido en paso directo (AC-3, E-AC-3, DTS y TrueHD) se coloca siempre así, de modo que nada de su principio sale como silencio."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 41e9ebc1b93d0cca5fbfe91bd4b240a94a9a1e3c..530421fe4210bd78735f65753d4bc0d5830b3d7a 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -6817,14 +6817,14 @@ msgstr "{} ajustes de LibreELEC Hades volvieron a su valor predeterminado."
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesplacestart" (core #63460)
+ msgctxt "#55460"
+-msgid "Place sound at its start (test)"
+-msgstr "Colocar el sonido al empezar (prueba)"
++msgid "Place decoded sound at its start (test)"
++msgstr "Colocar el sonido decodificado al empezar (prueba)"
+ 
+ #: system/settings/settings.xml
+ #. Hades: help of setting "audiooutput.hadesplacestart" (core #63461)
+ msgctxt "#55461"
+-msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of the sound is measured over a fraction of a second and then put right. AC-3, E-AC-3, DTS and TrueHD that are passed through go out as silence meanwhile; decoded sound (PCM) can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: the first packet or sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on."
+-msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía del sonido se mide durante una fracción de segundo y después se corrige. AC-3, E-AC-3, DTS y TrueHD en paso directo salen como silencio mientras tanto; el sonido decodificado (PCM) puede quedar en silencio mientras tanto, o tener una pausa corta o perder unos milisegundos cuando ya se ha medido. Activado: el primer paquete o la primera muestra se coloca frente a la imagen al salir, con una pausa tan larga como el error o sin la parte que llegaría tarde, y no se pierde nada más. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado."
++msgid "Off (the default, as in Kodi): at a start, a seek or a change of track, the sync of decoded sound (PCM) is measured over a fraction of a second and then put right: the sound can be muted meanwhile, or have a short pause or a few milliseconds left out once it is measured. On: its first sample is placed against the picture as it goes out, with a pause as long as the error or the part that would be late left out, and none of the rest is lost. It relies on the delay that the audio output reports, which has not been tried on every device: compare the line \"measured after its correction\" in the log with it off and on. Sound that is passed through (AC-3, E-AC-3, DTS, TrueHD) is always placed this way, so none of its beginning goes out as silence."
++msgstr "Desactivado (el valor por defecto, como en Kodi): al empezar, saltar o cambiar de pista, la sincronía del sonido decodificado (PCM) se mide durante una fracción de segundo y después se corrige: el sonido puede quedar en silencio mientras tanto, o tener una pausa corta o perder unos milisegundos cuando ya se ha medido. Activado: su primera muestra se coloca frente a la imagen al salir, con una pausa tan larga como el error o sin la parte que llegaría tarde, y no se pierde nada más. Depende del retardo que indica la salida de audio, que no se ha probado en todos los equipos: compara en el registro la línea \"measured after its correction\" con el ajuste desactivado y activado. El sonido en paso directo (AC-3, E-AC-3, DTS y TrueHD) se coloca siempre así, de modo que nada de su principio sale como silencio."
+ 
+ #: system/settings/settings.xml
+ #. Hades: label of setting "audiooutput.hadesbeyondeld" (core #63462)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 1604ecdcffc9621d5966128a752dd682cd4dca39..9940fea9625949d78e50eb18f7ccede751a52de4 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3913,14 +3913,23 @@ bool CActiveAE::IsSyncMeasuring() const
+ 
+ bool CActiveAE::PlacesStart(const CActiveAEStream* stream) const
+ {
+-  if (!m_settings.placeStart || !stream->m_pClock)
++  if (!stream->m_pClock)
+     return false;
+-  // decoded sound, to the sample (PlacePcmStart()); not when it is encoded (MODE_TRANSCODE): its
+-  // frames of 1536 samples are only put right whole
++  // decoded sound, to the sample (PlacePcmStart()), with the setting; not when it is encoded
++  // (MODE_TRANSCODE): its frames of 1536 samples are only put right whole
+   if (m_mode == MODE_PCM)
+-    return true;
++    return m_settings.placeStart;
+   if (m_mode != MODE_RAW)
+     return false;
++  // Passthrough always (1.3.1). Measured as Kodi has it, every packet of the stream went out as a
++  // pause of its length while its error was averaged, at every start, seek and change of track:
++  // the beginning was never heard (6 packets of TrueHD, 120 ms, at each start and seek of a
++  // kodi.log of 1.3 on NVIDIA HDMI to a sound bar; 15 of TrueHD, 300 ms, and 9 of E-AC-3, 288 ms,
++  // on the simulated device), and the stream then started 3 to 38 ms off the video, put right with
++  // a pause or packets left out that cut the sound once more. Placed, the first packet goes out
++  // where the video is, behind a pause as long as the error (or with the packets that would be late
++  // left out), and none of the rest is lost. The measure relies on the delay that the output tells,
++  // as the average does; the first average after it is logged ("measured after its correction").
+   // (TrueHD too: its MAT frames carry the time of their first unit, and its error is scaled
+   // as every error of TrueHD is in SyncStream())
+   switch (stream->m_format.m_streamInfo.m_type)
+@@ -4277,8 +4286,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+     stream->m_rawLandedAt.reset();
+   }
+ 
+-  // Hades: a passthrough stream placed at its start (setting audiooutput.hadesplacestart, off by
+-  // default). As Kodi has it, the error is averaged first (100 ms and more) while every packet of
++  // Hades: a passthrough stream placed at its start (always since 1.3.1: PlacesStart()). As Kodi
++  // has it, the error is averaged first (100 ms and more) while every packet of
+   // the stream goes out as a pause of its length, and then corrected: the sound of those packets
+   // is lost (9 packets of AC-3, 288 ms, on the simulated device). Placed, the packet that is about
+   // to go out is measured against the clock of the video as it goes, and the correction starts
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 2d8dcf967bc038d169f49a5f087e297b34662f43..9848aba151e224b05cdccb3a65b57e0d70ac0d1f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -71,9 +71,9 @@ struct AudioSettings
+   int silenceTimeoutMinutes;
+   float mixSubLevel;
+   bool lowLatencyMode;
+-  //! Hades: passthrough (AC-3, E-AC-3, DTS, TrueHD) and decoded sound (PCM) are placed at their
+-  //! start, measured as they go out, without averaging it first (audiooutput.hadesplacestart, off
+-  //! by default)
++  //! Hades: decoded sound (PCM) is placed at its start, measured as it goes out, without averaging
++  //! it first (audiooutput.hadesplacestart, off by default); passthrough (AC-3, E-AC-3, DTS,
++  //! TrueHD) always is (CActiveAE::PlacesStart())
+   bool placeStart{false};
+   //! Hades: what decoded multichannel sound is encoded to for a display of stereo PCM
+   //! (CActiveAE::DolbyForDisplay()); STREAM_TYPE_NULL, none

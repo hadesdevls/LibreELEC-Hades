@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 06:39:00 +0000
+Subject: [PATCH] [Hades][DVBridge] Rebuild the whole frame where a field is
+ asked of a stream whose base layer is no picture
+
+Where Kodi deinterlaces in the renderer (the "render bob" methods, or
+deinterlacing forced on a stream flagged interlaced), it draws each
+field alone (RENDER_FLAG_TOP, _BOT). The bridge draws whole frames only,
+so CLinuxRendererGLES::Render() asked it nothing for a field, and after
+two seconds of film the reconstruction was given up
+(RendererFailureReason(): "its pictures are drawn as fields"). For a
+stream whose base layer is a picture by itself that is its base layer
+drawn by Kodi a field at a time, as before. For one whose base layer is
+no picture by itself (profile 5, 10 and 20 with compatibility 0)
+nothing else shows it in its colours: two seconds of nothing, then,
+since a42e6be, the video stopped.
+
+There the frame is now rebuilt whole (DVBRIDGE::ConversionDrawsWhole()),
+as a progressive one; a frame that held two fields would be drawn
+woven, in its colours. The field drawn second is the same picture again,
+which the bridge holds (CDVBridgeGLES::PrepareConversion(): "again"). A
+stream whose base layer is a picture keeps the way it had.
+
+Fixes: a42e6be ([Hades][DVBridge] Stop a video whose base layer is no picture when its reconstruction is given up)
+---
+ .../DVDCodecs/Video/DVPlaybackPolicy.h         | 18 ++++++++++++++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp       | 10 +++++++---
+ 2 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 5e25353e2c0e7c34a07a333c79aa57bb8b222e86..792054f7131c58bf4ba46ca734844d2b4803aba0 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -1469,6 +1469,24 @@ private:
+   unsigned int m_failedSerial = 0;
+ };
+ 
++/*!
++ * \brief Hades: whether the bridge is asked for the whole frame of a picture that the renderer is
++ *        to draw as a field (Kodi deinterlacing in the renderer: RENDER_FLAG_TOP, _BOT)
++ *
++ * The bridge draws whole frames only. Where the base layer of the stream is a picture by itself,
++ * not, as before: that base layer is drawn by Kodi a field at a time, and the reconstruction is
++ * given up after two seconds of film (RendererFailureReason()). Where it is not (profile 5, 10 and
++ * 20 with compatibility 0), nothing but the reconstruction shows it in its colours, and giving it
++ * up stops the video (ConversionGivenUpOf()): the frame is rebuilt whole, as a progressive one (a
++ * frame that holds two fields would be drawn woven, in its colours).
++ * \param field the renderer is asked for a field of the picture
++ * \param baseIsPicture its base layer is a picture by itself (VideoPicture::doviBaseIsPicture)
++ */
++constexpr bool ConversionDrawsWhole(bool field, bool baseIsPicture)
++{
++  return !field || !baseIsPicture;
++}
++
+ //! Hades: what the picture of a Dolby Vision stream that is not sent natively is reconstructed for
+ enum class ConversionTarget
+ {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 303c311be7324022245e0795674d6701dc598dc2..bba872de7931ca0ea24e83d4b6c4d5ffa5d146fb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -3014,7 +3014,11 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+     // (ConfigChanged() then has the renderer configured for that). The same picture drawn again
+     // (paused) is tried again, and counts once. (Hades: a frame with nothing to draw into the
+     // window, DVBRIDGE::CONVERSION_NOT_ASKED, does not count: DVBRIDGE::ConversionGiveUpCount.)
+-    const int drawn = m_currentField == FIELD_FULL ? RenderDVConversion(index) : -1;
++    // (Hades: a field of a picture whose base layer is no picture by itself is rebuilt whole:
++    // DVBRIDGE::ConversionDrawsWhole())
++    const bool whole = DVBRIDGE::ConversionDrawsWhole(m_currentField != FIELD_FULL,
++                                                      m_buffers[index].doviBaseIsPicture);
++    const int drawn = whole ? RenderDVConversion(index) : -1;
+     // Hades: a frame of the window that shows no picture rebuilt for it goes out without the HDR10+
+     // metadata decided for that picture (RenderUpdate()); not for a capture, drawn elsewhere
+     if (drawn < 0 && m_dvPlusQueued)
+@@ -3028,8 +3032,8 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+       }
+     }
+     if (m_dvConvertGiveUp.Drawn(drawn, m_buffers[index].doviSerial))
+-      DVBRIDGE::ConversionFailed(DVBRIDGE::RendererFailureReason(
+-          m_currentField != FIELD_FULL, "its pictures could not be reconstructed"));
++      DVBRIDGE::ConversionFailed(
++          DVBRIDGE::RendererFailureReason(!whole, "its pictures could not be reconstructed"));
+     if (drawn >= 0 || !DVConversionShowsBase(index))
+     {
+       AfterRenderHook(index);

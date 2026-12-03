@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 01:53:47 +0000
+Subject: [PATCH] [Hades][GBM] 3D: the "no 3D" InfoFrame that stays keeps no
+ later change of mode from being held
+
+Issue #33 (Khazar321, 1.3): after a frame packing, the next play of the same
+full side-by-side HDR10 film set an HDR mode at 12 bits (01:44:14.951,
+"hades_hdr_ycbcr422 set to Y", "HDR goes out ... max bpc 12") and then the
+SDR one, where the play before it had one change of mode, held for the
+output of the video ("The change of mode ... waits for the output of the
+video that opens"). Its frame-packed window was then made before the output
+of the video, at 8 bits, and the video went out at 8 bits instead of 10.
+
+Since 1.3 the InfoFrame that says "no 3D" stays on the connector after a 3D
+layout ends, and the change of mode counted it as 3D work to do
+(CModeChangeHold::Change::stereoBusy; RESOLUTION_IN_PLACE facts.stereo the
+same): no change of mode was held or left in place for any video after a
+frame packing until HDR took the InfoFrame away. The change of mode cannot
+be held while the InfoFrame has a step to take with its commit (taken away
+where the driver tells the display of the mode itself), but in a mode where
+it stays as it is there is nothing to do: STEREO::InfoFrameStepWithPlainMode()
+asks NextInfoFrameStep() for the mode of res, and only a step counts
+(CWinSystemGbm::StereoInfoFrameActsWith()).
+
+Keeping the "no 3D" InfoFrame in 2D is right and stays: the kernel's HDMI
+code sends it in every 2D mode to a display that takes it
+(drm_hdmi_vendor_infoframe_from_display_mode(), after HDMI 2.0 appendix F).
+
+Fixes: f10f629 ("[windowing][gbm] 3D: the display is told "no 3D" when frame packing ends")
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 29 +++++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbm.h   |  4 +++
+ xbmc/windowing/gbm/drm/DRMStereo.h  | 39 +++++++++++++++++++++++++++++
+ 3 files changed, 67 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index bb5d5c0a5a54f1341966fa879af2dff7165d3245..0435dfc72fff07c3badd121a60499a00abe23aa4 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -817,7 +817,7 @@ RESOLUTION_IN_PLACE::Facts CWinSystemGbm::ResolutionInPlaceFacts(const RESOLUTIO
+                  (mode && STEREO::LayoutOf(mode->flags) != STEREO::Layout::NONE) ||
+                  (selected && STEREO::LayoutOf(selected->flags) != STEREO::Layout::NONE) ||
+                  gfx.GetStereoMode() != RenderStereoMode::OFF ||
+-                 gfx.GetNextStereoMode() != RenderStereoMode::OFF || m_stereoInfoFrame.IsValid() ||
++                 gfx.GetNextStereoMode() != RenderStereoMode::OFF || StereoInfoFrameActsWith(res) ||
+                  m_stereoInfoFramePending.IsValid() || m_stereoInfoFrameQueued ||
+                  m_stereoLayout != STEREO::Layout::NONE || m_stereoRefusedFramePacking ||
+                  m_stereoRefusedHalfModes || m_stereoRefusedInfoFrame;
+@@ -1511,9 +1511,8 @@ void CWinSystemGbm::PrepareStereoInfoFrame(const RESOLUTION_INFO& res)
+   // of, for a mode with a 3D layout and for one that HDMI has a format number of its own for
+   // (2160p at 24 to 30 Hz) where it does not name that format next to a layout from here
+   // (STEREO::FormatNamed()).
+-  const bool driverTells =
+-      !plain ||
+-      !STEREO::FormatNamed(mode, connector->SupportsProperty(STEREO::NVIDIA_3D_AVI_CTA_VIC));
++  const bool driverTells = STEREO::DriverTells(
++      mode, plain, connector->SupportsProperty(STEREO::NVIDIA_3D_AVI_CTA_VIC));
+   // (Hades: a 2D mode after one of a 3D layout, which the driver told the display of itself)
+   const bool leavesLayoutMode = leaving && plain;
+   STEREO::InfoFrameStep step =
+@@ -3240,7 +3239,7 @@ CModeChangeHold::Change CWinSystemGbm::ModeChangeOf(const RESOLUTION_INFO& res)
+   // (what PrepareStereoInfoFrame(), CheckStereoInfoFrame() and CheckStereoOutput() have nothing
+   // to do for, which come with the commit of a mode)
+   change.stereoBusy = IsSplitStereoMode(GetGfxContext().GetStereoMode()) ||
+-                      m_stereoInfoFrame.IsValid() || m_stereoLayout != STEREO::Layout::NONE ||
++                      StereoInfoFrameActsWith(res) || m_stereoLayout != STEREO::Layout::NONE ||
+                       m_stereoRefusedFramePacking || m_stereoRefusedHalfModes ||
+                       m_stereoRefusedInfoFrame;
+   change.captured = NativeDVOutputInUse();
+@@ -3250,6 +3249,26 @@ CModeChangeHold::Change CWinSystemGbm::ModeChangeOf(const RESOLUTION_INFO& res)
+   return change;
+ }
+ 
++bool CWinSystemGbm::StereoInfoFrameActsWith(const RESOLUTION_INFO& res) const
++{
++  if (!m_stereoInfoFrame.IsValid())
++    return false;
++  // (the mode of res by its place in the list of the connector, as PrepareStereoInfoFrame() asks it
++  // of the mode selected for res)
++  CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  const std::vector<STEREO::Mode> modes =
++      m_DRM ? m_DRM->GetStereoModes() : std::vector<STEREO::Mode>{};
++  const int index = res.strId.empty() ? -1 : std::atoi(res.strId.c_str());
++  if (!connector || index < 0 || static_cast<size_t>(index) >= modes.size())
++    return true;
++  const STEREO::Mode& mode = modes[index];
++  const bool driverTells =
++      STEREO::DriverTells(mode, STEREO::LayoutOf(mode.flags) == STEREO::Layout::NONE,
++                          connector->SupportsProperty(STEREO::NVIDIA_3D_AVI_CTA_VIC));
++  return STEREO::InfoFrameStepWithPlainMode(m_stereoInfoFrameLayout, m_stereoInfoFrameEnds,
++                                            driverTells, m_stereoInfoFrameNoEnd);
++}
++
+ bool CWinSystemGbm::DVLinkFromScratch() const
+ {
+   CDRMConnector* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index aa4b3c224433aca94673782cc5bda38af0a9268d..b50aa43d36133e73506935062ada2518efee4813 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -959,6 +959,10 @@ protected:
+   const drmModeModeInfo* m_modeHeldFrom = nullptr;
+   //! ... the change to res as this window system sees it
+   CModeChangeHold::Change ModeChangeOf(const RESOLUTION_INFO& res) const;
++  //! Hades: the vendor InfoFrame that the driver has from here has a step to take with the commit of
++  //! the 2D mode of res, the eyes not drawn split (STEREO::InfoFrameStepWithPlainMode()); also where
++  //! the mode of res is not known
++  bool StereoInfoFrameActsWith(const RESOLUTION_INFO& res) const;
+   //! Hades: ... as the restoration of native Dolby Vision that state has captured sees it
+   //! (DVModeChangeJoins())
+   CModeChangeHold::Change DVRestoreChangeOf(const COutputHandover& state,
+diff --git a/xbmc/windowing/gbm/drm/DRMStereo.h b/xbmc/windowing/gbm/drm/DRMStereo.h
+index b077fbab859d9be3833a0c2324826c8241ad526e..00cb3a3bba0181c44a05196185396cac77388232 100644
+--- a/xbmc/windowing/gbm/drm/DRMStereo.h
++++ b/xbmc/windowing/gbm/drm/DRMStereo.h
+@@ -994,6 +994,20 @@ inline bool FormatNamed(const Mode& mode, bool aviCtaVic)
+   return !HasHdmiVic(mode) || aviCtaVic;
+ }
+ 
++/*!
++ * \brief Whether the driver tells the display of a mode itself, in a vendor InfoFrame of its own
++ *        that one from here would be sent in place of: a mode with a 3D layout, and one that HDMI
++ *        has a format number of its own for (2160p at 24 to 30 Hz) where the driver does not name
++ *        that format next to a layout from here (FormatNamed())
++ * \param plain whether the mode has no 3D layout
++ * \param aviCtaVic whether the driver names those formats by their CTA-861 number
++ *        (NV_HDMI_3D_AVI_CTA_VIC on the connector)
++ */
++inline bool DriverTells(const Mode& mode, bool plain, bool aviCtaVic)
++{
++  return !plain || !FormatNamed(mode, aviCtaVic);
++}
++
+ /*!
+  * \brief Whether a display says that it takes stereoscopic 3D
+  * \param modes the modes of its connector: a driver that has 3D lists those of the display that
+@@ -1185,6 +1199,31 @@ constexpr InfoFrameStep NextInfoFrameStep(Layout held,
+                                         : InfoFrameStep::GIVE_NO_LAYOUT;
+ }
+ 
++/*!
++ * \brief Hades: whether the vendor InfoFrame that the driver has from Kodi has a step to take with the
++ *        commit of a 2D mode while no layout is wanted (the eyes are not drawn split) and the output
++ *        does not leave a mode of a 3D layout: NextInfoFrameStep() is not LEAVE then
++ *
++ * The one that says "no 3D", which stays after a 3D layout ended (as the kernel's HDMI code sends it
++ * in every 2D mode to a display that takes it: drm_hdmi_vendor_infoframe_from_display_mode(), after
++ * HDMI 2.0 appendix F), has nothing to do in a mode for which the driver tells the display nothing
++ * itself: it stays as it is, and such a change of mode can be held for the output of the video that
++ * opens (CModeChangeHold::Possible(), stereoBusy) or left in place (RESOLUTION_IN_PLACE) as one
++ * with no InfoFrame from here can. Issue #33 (Khazar321, 1.3): counted as work whenever it was held,
++ * every video after a frame packing had its mode set on its own, before its output was known: a 3D
++ * film of HDR10 that goes out as SDR got an HDR mode at 12 bits first, then the SDR one, and its
++ * frame-packed window was made before the output of the video, at 8 bits.
++ * \param held, holdsNoLayout, driverTells, noLayoutRefused as NextInfoFrameStep() takes them
++ */
++constexpr bool InfoFrameStepWithPlainMode(Layout held,
++                                          bool holdsNoLayout,
++                                          bool driverTells,
++                                          bool noLayoutRefused)
++{
++  return NextInfoFrameStep(held, holdsNoLayout, Layout::NONE, driverTells, noLayoutRefused,
++                           false) != InfoFrameStep::LEAVE;
++}
++
+ /*!
+  * \brief Hades: the 3D output, as the player information says it
+  *

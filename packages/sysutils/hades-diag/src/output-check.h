@@ -204,8 +204,39 @@ struct oc_measure {
 	struct oc_crc step_z[OC_SETS], step_a[OC_SETS][OC_TRIALS], step_b[OC_SETS][OC_TRIALS],
 		step_c[OC_SETS][OC_TRIALS];
 	unsigned int held;		/* pictures held for two frames, each compared with itself */
-	unsigned int held_changes;	/* of them, those whose two frames gave two CRCs */
+	unsigned int held_changes;	/* of them, those whose two frames gave two CRCs each time they were shown
+					   (OC_SHOWINGS times: oc_hold()) */
+	/* the stability measured again (oc_hold(), oc_z_round()): what a disturbed measure left, judged by its repeat */
+	unsigned int showings_changed;	/* showings of a picture whose two frames gave two CRCs, then shown again */
+	unsigned int held_repeated;	/* pictures that held when shown again, after one or more such showings */
+	unsigned int z_rounds;		/* rounds of entries read while Z was held (1: the first held) */
+	unsigned int z_round_changes;	/* changes in the rounds of Z read again before the one that counts */
 };
+
+/*
+ * The stability, measured again before it may say "not-exact" (LibreELEC Hades 1.3.1, issues #271 and #273). A card
+ * whose pipe changes the output in time (a dither in time, a filter over frames) does so on every showing of every
+ * picture, and on Z held while nothing is flipped. A measure that was disturbed does so now and then: on the Radeon of a
+ * Ryzen 5 6600H (DCN), 3 held pictures of 57 gave two CRCs, Z held for 6 entries gave one, and the relation of red
+ * alone broke in the value of red only, while the two relations of all three components (the same red bits among
+ * them), the calibration and both sets of a widening held: what the CRC of the picture shown before (one of red alone,
+ * which differs from it in red only) taken for the first frame of a flip gives, and no pipe that changes red does. So
+ * a picture whose two frames differ is shown again,
+ * after another picture (so that a change of picture comes before it, as before the first showing), up to OC_SHOWINGS
+ * times in all, and its CRC is that of the first showing whose two frames agree; only a picture that never holds counts
+ * as unstable (held_changes). Z is read again the same way, a round of entries at a time.
+ */
+#define OC_SHOWINGS 4
+enum oc_hold_step {
+	OC_HOLD_TAKEN,	/* the two frames agree: out is the CRC of the picture */
+	OC_HOLD_AGAIN,	/* they differ: show the picture again (showing + 1) */
+	OC_HOLD_NEVER,	/* they differed on each of the OC_SHOWINGS showings: out is the second frame of the last one */
+};
+enum oc_hold_step oc_hold(struct oc_measure *m, unsigned int showing, const struct oc_crc *first,
+			  const struct oc_crc *second, struct oc_crc *out);
+/* A round of Z held (round 0 the first): its entries and the changes among them; true where another round is read.
+ * z_entries and z_changes are those of the last round read. */
+bool oc_z_round(struct oc_measure *m, unsigned int round, unsigned int entries, unsigned int changes);
 
 enum oc_verdict {
 	OC_EXACT,		/* the pipe passes the bytes unchanged, as far as a CRC can tell */

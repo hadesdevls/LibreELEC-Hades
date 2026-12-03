@@ -856,6 +856,204 @@ static int Covered14(struct dvbridge_context* ctx, const struct md* d, double pt
 }
 #endif
 
+#ifdef DVBRIDGE_BLACK_STEP
+// 15. (issue #37, after 1.3) the black adjustment of standard output (dvbridge_set_black_step()): a frame prepared and
+// committed with a step (no BYTES line: the payloads of the reference stay those of the frames before)
+// (and why the last frame got no level 2 block of its own, where it moved none and got none: what kodi.log says)
+static const char* g_blackNone;
+static struct frame Black(struct dvbridge_context* ctx, const struct md* d, double pts, int step)
+{
+  dvbridge_set_black_step(ctx, step);
+  struct dvbridge_candidate* c = dvbridge_prepare(ctx, d->m, d->size, pts, RASTER, false);
+  struct dvbridge_reading reading;
+  g_blackNone = c && dvbridge_candidate_reading(c, &reading) ? reading.black_l2_none : "(no reading)";
+  struct frame f = Read(c);
+  if (c && !dvbridge_commit(ctx, c))
+    f.ok = 0;
+  dvbridge_candidate_destroy(c);
+  return f;
+}
+
+// the 12-bit field at byte j of a block's payload for the display (two bytes, the high one first)
+static unsigned Field(const uint8_t* block, unsigned j)
+{
+  return (unsigned)block[j] << 8 | block[j + 1];
+}
+
+// the payload of b is that of a, but for the two bytes at each of the offsets of want (positions in the payload) and
+// for the metadata id and the CRC that a changed payload takes (the header bytes before the blocks are compared
+// whole: an id that goes on from frame to frame is in the packet header, not in the payload)
+static int OnlyAt(const struct frame* a, const struct frame* b, const unsigned* want, unsigned n)
+{
+  if (!a->ok || !b->ok || a->size != b->size)
+    return 0;
+  for (unsigned i = 0; i < a->size; ++i)
+  {
+    int allowed = 0;
+    for (unsigned k = 0; k < n; ++k)
+      allowed |= i == want[k] || i == want[k] + 1;
+    if (!allowed && a->payload[i] != b->payload[i])
+      return 0;
+  }
+  return 1;
+}
+
+static void BlackStepTests(void)
+{
+  char line[512];
+  // a: levels 1, 2 (two targets, one near the top of the range), 5 and the v4.0 part with a level 8 block
+  struct md a = NewMetadata();
+  AddL1(&a, 62, 1000, 3000);
+  AddL2(&a, 2081);
+  const unsigned high[7] = {3079, 2048, 4000, 2048, 2048, 2048, 2048};
+  AddL2Values(&a, high);
+  AddL5(&a, 0, 0, 0, 0);
+  AddL8(&a, 1, 25);
+  // b: levels 1 and 5 only (no trims)
+  struct md b = NewMetadata();
+  AddL1(&b, 62, 1000, 3000);
+  AddL5(&b, 0, 0, 0, 0);
+  // c: levels 1 and 5 and a level 8 block, no level 2
+  struct md c = NewMetadata();
+  AddL1(&c, 62, 1000, 3000);
+  AddL5(&c, 0, 0, 0, 0);
+  AddL8(&c, 1, 25);
+  const double s = 1000000.0;
+
+  // ---- 0, the default: the payload of a context never set
+  {
+    struct dvbridge_context* never = dvbridge_create();
+    struct dvbridge_context* zero = dvbridge_create();
+    dvbridge_set_cm40(never, DVBRIDGE_CM40_AS_GIVEN, 2850);
+    dvbridge_set_cm40(zero, DVBRIDGE_CM40_AS_GIVEN, 2850);
+    const struct md* all[3] = {&a, &b, &c};
+    int same = 1;
+    for (int k = 0; k < 3; ++k)
+    {
+      struct dvbridge_candidate* p = dvbridge_prepare(never, all[k]->m, all[k]->size, 0, RASTER, false);
+      const struct frame f0 = Read(p);
+      dvbridge_candidate_destroy(p);
+      const struct frame f1 = Black(zero, all[k], 0, 0);
+      same &= Full(&f0) && SamePayload(&f0, &f1) && f0.count == f1.count;
+      dvbridge_destroy(zero);
+      zero = dvbridge_create();
+      dvbridge_set_cm40(zero, DVBRIDGE_CM40_AS_GIVEN, 2850);
+    }
+    Check(same, "black step 0: the payload of every frame is byte for byte that of a bridge without the setting");
+    dvbridge_destroy(never);
+    dvbridge_destroy(zero);
+  }
+
+  // ---- a step: only trim_offset of each level 2 block and of the level 8 block, clamped; the packets still whole
+  {
+    const int steps[3] = {-16, 200, -2100};
+    for (int k = 0; k < 3; ++k)
+    {
+      struct dvbridge_context* x0 = dvbridge_create();
+      struct dvbridge_context* x1 = dvbridge_create();
+      dvbridge_set_cm40(x0, DVBRIDGE_CM40_AS_GIVEN, 2850);
+      dvbridge_set_cm40(x1, DVBRIDGE_CM40_AS_GIVEN, 2850);
+      const struct frame f0 = Black(x0, &a, 0, 0);
+      const struct frame f1 = Black(x1, &a, 0, steps[k]);
+      const uint8_t *l2a = NULL, *l2b = NULL, *l8 = NULL, *m2a = NULL, *m2b = NULL, *m8 = NULL;
+      const int ok = BlockOf(&f0, 2, 0, &l2a) == 14 && BlockOf(&f0, 2, 1, &l2b) == 14 && BlockOf(&f0, 8, 0, &l8) > 4 &&
+                     BlockOf(&f1, 2, 0, &m2a) == 14 && BlockOf(&f1, 2, 1, &m2b) == 14 && BlockOf(&f1, 8, 0, &m8) > 4;
+      const int step = steps[k] < -2048 ? -2048 : steps[k]; // (the bridge takes -2048..2047)
+      int want2a = (int)Field(l2a ? l2a : f0.payload, 4) + step, want2b = (int)Field(l2b ? l2b : f0.payload, 4) + step,
+          want8 = (int)Field(l8 ? l8 : f0.payload, 3) + step;
+      want2a = want2a < 0 ? 0 : want2a > 4095 ? 4095 : want2a;
+      want2b = want2b < 0 ? 0 : want2b > 4095 ? 4095 : want2b;
+      want8 = want8 < 0 ? 0 : want8 > 4095 ? 4095 : want8;
+      const unsigned at[3] = {ok ? (unsigned)(l2a + 4 - f0.payload) : 0, ok ? (unsigned)(l2b + 4 - f0.payload) : 0,
+                              ok ? (unsigned)(l8 + 3 - f0.payload) : 0};
+      const int right = ok && Full(&f1) && f1.count == f0.count && OnlyAt(&f0, &f1, at, 3) &&
+                        Field(m2a, 4) == (unsigned)want2a && Field(m2b, 4) == (unsigned)want2b &&
+                        Field(m8, 3) == (unsigned)want8;
+      snprintf(line, sizeof line,
+               "black step %+d: only trim_offset moves, in both level 2 blocks (%u -> %u, %u -> %u) and the level 8 "
+               "block (%u -> %u), clamped to 0..4095; packets and CRCs whole",
+               steps[k], ok ? Field(l2a, 4) : 0, ok ? Field(m2a, 4) : 0, ok ? Field(l2b, 4) : 0, ok ? Field(m2b, 4) : 0,
+               ok ? Field(l8, 3) : 0, ok ? Field(m8, 3) : 0);
+      Check(right, line);
+      dvbridge_destroy(x0);
+      dvbridge_destroy(x1);
+    }
+  }
+
+  // ---- a frame that sends no trims: a neutral level 2 block for the display's peak, with the offset only; none with
+  // 0, none where the peak is not known, none where the video's level 8 block carries the step
+  {
+    struct dvbridge_context* x = dvbridge_create();
+    dvbridge_set_cm40(x, DVBRIDGE_CM40_AS_GIVEN, 2850);
+    const struct frame f0 = Black(x, &b, 0, 0);
+    const struct frame f1 = Black(x, &b, 0.04 * s, -16);
+    const uint8_t* l2 = NULL;
+    const int len = BlockOf(&f1, 2, 0, &l2);
+    const unsigned want[7] = {2850, 2048, 2032, 2048, 2048, 2048, 2048};
+    int same = len == 14;
+    for (unsigned j = 0; same && j < 7; ++j)
+      same = Field(l2, 2 * j) == want[j];
+    Check(Full(&f1) && f1.numBlocks == f0.numBlocks + 1 && f1.blocks[0] == 1 && f1.blocks[1] == 2 &&
+              f1.blocks[2] == 5 && same,
+          "black step -16, a frame without trims: a level 2 block for the display's peak (2850) added after level 1 "
+          "and before level 5, every trim 2048 but the offset 2032");
+    Check(BlockOf(&f0, 2, 0, &l2) < 0, "black step 0, a frame without trims: no level 2 block added");
+    Black(x, &b, 0.08 * s, -16);
+    Check(!g_blackNone, "black step -16, a level 2 block added: no reason for none");
+    struct dvbridge_context* unknown = dvbridge_create();
+    const struct frame f2 = Black(unknown, &b, 0, -16);
+    Check(Full(&f2) && f2.numBlocks == f0.numBlocks && BlockOf(&f2, 2, 0, &l2) < 0,
+          "black step -16, the display's peak not known: no level 2 block added");
+    Check(g_blackNone && strstr(g_blackNone, "peak is not known"),
+          "black step -16, the display's peak not known: that is the reason given");
+    // a frame whose level 5 block has no level 1 block before it in the RPU (the level 1 block inferred, 13.): no level
+    // 2 block, and the reason is that, not the peak, which is known
+    {
+      struct md n1 = NewMetadata();
+      AddL5(&n1, 0, 0, 0, 0);
+      struct dvbridge_context* w = dvbridge_create();
+      dvbridge_set_cm40(w, DVBRIDGE_CM40_AS_GIVEN, 2850);
+      const struct frame f6 = Black(w, &n1, 0, -16);
+      Check(f6.ok && BlockOf(&f6, 2, 0, &l2) < 0 && g_blackNone && strstr(g_blackNone, "no level 1 block"),
+            "black step -16, a frame with no level 1 block of its own, the peak known: none added, and the reason "
+            "given is the missing level 1 block, not the peak");
+      dvbridge_destroy(w);
+      Free(&n1);
+    }
+    struct dvbridge_context* y = dvbridge_create();
+    dvbridge_set_cm40(y, DVBRIDGE_CM40_AS_GIVEN, 2850);
+    const struct frame f3 = Black(y, &c, 0, -16);
+    const uint8_t* l8 = NULL;
+    Check(Full(&f3) && BlockOf(&f3, 2, 0, &l2) < 0 && BlockOf(&f3, 8, 0, &l8) > 4,
+          "black step -16, a frame with a level 8 block and no level 2 for a display of v4.0: the level 8 block carries "
+          "it, no level 2 block added");
+    // a display of display management 2 (v2.9 only): the level 8 block left out, the level 2 block added
+    struct dvbridge_context* z = dvbridge_create();
+    dvbridge_set_cm40(z, DVBRIDGE_CM40_AS_GIVEN, 2850);
+    dvbridge_set_display_management(z, 2);
+    const struct frame f4 = Black(z, &c, 0, -16);
+    Check(Full(&f4) && BlockOf(&f4, 8, 0, &l8) < 0 && BlockOf(&f4, 2, 0, &l2) == 14 && Field(l2, 4) == 2032,
+          "black step -16, the same frame for a display of v2.9: its level 8 block left out, a level 2 block added");
+    // the trims left out (videoscreen.hadesdvnotrims): the step still reaches the display, by the level 2 block made
+    struct dvbridge_context* t = dvbridge_create();
+    dvbridge_set_cm40(t, DVBRIDGE_CM40_AS_GIVEN, 2850);
+    dvbridge_set_trims(t, false);
+    const struct frame f5 = Black(t, &a, 0, -16);
+    Check(Full(&f5) && BlockOf(&f5, 8, 0, &l8) < 0 && BlockOf(&f5, 2, 0, &l2) == 14 && Field(l2, 0) == 2850 &&
+              Field(l2, 4) == 2032 && BlockOf(&f5, 2, 1, &l2) < 0,
+          "black step -16 with the trims left out: the video's trims stay out, one neutral level 2 block with the offset");
+    dvbridge_destroy(x);
+    dvbridge_destroy(unknown);
+    dvbridge_destroy(y);
+    dvbridge_destroy(z);
+    dvbridge_destroy(t);
+  }
+  Free(&a);
+  Free(&b);
+  Free(&c);
+}
+#endif
+
 int main(void)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2036,6 +2234,79 @@ int main(void)
     Check(!dvbridge_guimask_raster_box(tiles, 119, R, 1920, 1080, box),
           "the raster box of a GUI mask: a mask of another size than the texture's is not taken");
   }
+#endif
+
+#if defined(DVBRIDGE_DV_COVER_SUBTITLES) && defined(DVBRIDGE_DV_COVER_GUESS)
+  // 14d. (issue #40, after 1.3) subtitles that keep coming over a bar: the second line within 30 s of the one before
+  // holds that bar in the area sent until none has come for 30 s, the subtitles are turned off or changed, or the video
+  // goes back; the first line, and what else is drawn, as before (2 s); subtitles inside the picture never open a bar
+  {
+    struct dvbridge_context* ctx = dvbridge_create();
+    struct md d = NewMetadata();
+    AddL1(&d, 62, 1000, 3000);
+    AddL5(&d, 0, 0, 0, 0);
+    const unsigned M = DVBRIDGE_DV_COVER_MEASURED, S = DVBRIDGE_DV_COVER_SUBTITLES, GONE = DVBRIDGE_DV_SUBTITLES_GONE;
+    const double s = 1000000.0;
+    // (time in seconds, cover: 1 a subtitle over the bottom bar, 2 one inside the picture, 3 the OSD over the bottom
+    // bar, 4 the subtitles turned off; the top and bottom offsets that the display is to be sent)
+    static const struct
+    {
+      double t;
+      int what;
+      unsigned top, bottom;
+      const char* say;
+    } steps[] = {
+        {0.00, 0, 280, 280, "nothing drawn: the film's area"},
+        {1.00, 1, 280, 0, "a first line in the bottom bar: the bottom taken out"},
+        {1.04, 1, 280, 0, "... while it is shown"},
+        {4.00, 0, 280, 280, "over 2 s after it: let go, as before"},
+        {6.00, 1, 280, 0, "a second line within 30 s of the first: taken out"},
+        {6.04, 1, 280, 0, "... while it is shown"},
+        {9.00, 0, 280, 0, "between the lines: held for the subtitles (it was let go 2 s after each line)"},
+        {30.00, 0, 280, 0, "24 s without one: still held"},
+        {36.10, 0, 280, 280, "over 30 s without one: let go"},
+        {37.00, 1, 280, 0, "a line after that: taken out, as a first one"},
+        {40.00, 0, 280, 280, "... and let go 2 s after it: the one before was over 30 s before"},
+        {41.00, 1, 280, 0, "another within 30 s: held again"},
+        {44.00, 0, 280, 0, "... between the lines"},
+        {44.04, 4, 280, 280, "the subtitles turned off: let go at once"},
+        {45.00, 2, 280, 280, "a line inside the picture: no bar opened"},
+        {46.00, 2, 280, 280, "... nor by a second one"},
+        {47.00, 3, 280, 0, "the OSD over the bottom bar: taken out"},
+        {47.50, 0, 280, 0, "..."},
+        {48.00, 3, 280, 0, "the OSD again"},
+        {50.10, 0, 280, 280, "over 2 s after it: let go, the OSD is not held as subtitles are"},
+        {51.00, 1, 280, 0, "a line"},
+        {52.00, 0, 280, 0, "..."},
+        {53.00, 1, 280, 0, "a second one: held"},
+        {20.00, 0, 280, 280, "a video that goes back: nothing held from after it"},
+    };
+    int ok = 1;
+    char line[512];
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i)
+    {
+      unsigned tb[2] = {9999, 9999};
+      const unsigned cover = steps[i].what == 1   ? M | 8 | 8 * S
+                             : steps[i].what == 2 ? M
+                             : steps[i].what == 3 ? M | 8
+                             : steps[i].what == 4 ? GONE
+                                                  : 0;
+      const int done = Covered14(ctx, &d, steps[i].t * s, cover, tb);
+      const int right = done && tb[0] == steps[i].top && tb[1] == steps[i].bottom;
+      snprintf(line, sizeof line, "level 5 and subtitles over a bar, %.2f s: %s (top %u, bottom %u; want %u, %u)",
+               steps[i].t, steps[i].say, tb[0], tb[1], steps[i].top, steps[i].bottom);
+      Check(right, line);
+      ok &= right;
+    }
+    Check(ok, "level 5 and subtitles over a bar: held while they keep coming, let go after 30 s without, when turned off "
+              "or when the video goes back; the first line and the OSD as before; none inside the picture opens it");
+    Free(&d);
+    dvbridge_destroy(ctx);
+  }
+#endif
+
+#ifdef DVBRIDGE_BLACK_STEP
+  BlackStepTests();
 #endif
 
 #ifdef DVBRIDGE_OWN_METADATA

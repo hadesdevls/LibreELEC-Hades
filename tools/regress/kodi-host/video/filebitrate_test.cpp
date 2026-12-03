@@ -146,7 +146,7 @@ int main()
     const std::string po =
         Read(std::string("addons/skin.estuary/language/resource.language.") + lang + "/strings.po");
     const std::string want = std::string(lang) == "en_gb" ? "msgid \"file average\"\nmsgstr \"\""
-                                                          : "msgid \"file average\"\nmsgstr \"media del archivo\"";
+                                                          : "msgid \"file average\"\nmsgstr \"media\"";
     check(Count(po, "msgctxt \"#55533\"\n" + want) == 1, std::string("string 55533 in ") + lang);
   }
 

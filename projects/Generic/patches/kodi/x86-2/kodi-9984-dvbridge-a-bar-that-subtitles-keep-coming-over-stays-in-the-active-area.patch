@@ -1,0 +1,492 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:01:35 +0000
+Subject: [PATCH] [Hades][DVBridge] A bar that subtitles keep coming over stays
+ in the active area
+
+Native Dolby Vision, TV-led: since 1.3 the level 5 block sent takes a bar
+into the active area only while something is drawn over it, and lets it
+go 2 s after. Kodi's default subtitle position ("Bottom of screen") puts
+the subtitles of a UHD remux whose bars are inside the 16:9 picture in the
+bottom bar, so on a display that lifts the shadows inside the active area
+the black of that bar went grey and black again with every line, which is
+more disturbing than a bar that stays lifted (issue #40).
+
+Now a bar that subtitles come over again within 30 s of the last ones over
+it (the second line, and every one after it) stays in the area sent until
+none has come over it for 30 s, the subtitles are turned off or another
+stream of them is chosen, or the video goes back or starts again. The
+first line is held 2 s, as before. What else is drawn over a bar (the OSD,
+the volume, a notice) comes when the user asks for it, not line after
+line, and is held as before, so the bar is black again 2 s after it.
+Subtitles inside the picture still never open a bar.
+
+Where the subtitles are is known per frame without waiting for the GPU:
+the PQ picture subtitles by the quads drawn (RenderHDROverlays()), the
+text by the images libass returns for the frame (OVERLAY::CRenderer::
+TextDrawn(), libass's frame being the screen), whatever path the cover of
+the frame takes (measured, a frame ahead, or nothing else drawn). Which
+subtitles are on comes from the player (visible, and the stream index).
+kodi.log says once when a bar starts to be held and once when it is let
+go, and why.
+
+Fixes: 4210def5ef7f ("[DVBridge] A frame ahead takes the bars into the active area only as far as something is drawn")
+---
+ tools/dvbridge/dvbridge_core.c                | 10 +++-
+ tools/dvbridge/dvbridge_core.h                | 13 ++++-
+ tools/dvbridge/dvbridge_metadata.h            | 55 ++++++++++++++++++-
+ tools/dvbridge/dvbridge_render.c              | 32 ++++++++++-
+ tools/dvbridge/dvbridge_render.h              |  6 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           | 39 +++++++++++++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  6 ++
+ .../VideoRenderers/OverlayRenderer.cpp        | 14 +++++
+ .../VideoRenderers/OverlayRenderer.h          | 10 ++++
+ .../VideoRenderers/RenderManager.cpp          | 22 ++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 23 ++++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  5 ++
+ 12 files changed, 231 insertions(+), 4 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index 1a915c6d22ee407fe6d4d63e4cc4033289ace015..fabe5fe998dabc51799f5852d7d1a9bdac9b1236 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -248,7 +248,8 @@ struct dvbridge_candidate *dvbridge_prepare_why(
+ 
+ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cover)
+ {
+-    if (!candidate || !candidate->metadata || cover > 63)
++    if (!candidate || !candidate->metadata ||
++        cover >= DVBRIDGE_DV_SUBTITLES_GONE * 2u)
+         return false;
+     if (cover == candidate->cover)
+         return true;
+@@ -260,6 +261,13 @@ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cov
+     return true;
+ }
+ 
++unsigned dvbridge_candidate_subtitle_held(const struct dvbridge_candidate *candidate, const char **why)
++{
++    if (why)
++        *why = candidate ? candidate->state.sub_why : NULL;
++    return candidate ? candidate->state.sub_held : 0u;
++}
++
+ void dvbridge_candidate_destroy(struct dvbridge_candidate *candidate)
+ {
+     if (candidate)
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index c3e90e0edff29a41153dc4a1caae87021cf9fd90..c9ea5a5794a4b655fe65916db0265ad12f3af623 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -193,12 +193,23 @@ void dvbridge_candidate_destroy(struct dvbridge_candidate *candidate);
+  * blanking margins (dvbridge_active_area()) stay the film's.
+  * Hades: with DVBRIDGE_DV_COVER_GUESS the edges of cover are supposed (a frame presented a frame ahead,
+  * whose drawing is not measured yet) and held only until a cover with DVBRIDGE_DV_COVER_MEASURED, the
+- * edges of what is drawn now, lets them go (dvbridge_dv_metadata()). Up to 63. */
++ * edges of what is drawn now, lets them go (dvbridge_dv_metadata()).
++ * Hades: DVBRIDGE_DV_COVER_SUBTITLES times the edges that subtitles are drawn over, and
++ * DVBRIDGE_DV_SUBTITLES_GONE where the subtitles were turned off or changed: a bar that subtitles keep
++ * coming over stays in the area (issue #40, dvbridge_metadata.h). Up to 2047. */
+ #ifndef DVBRIDGE_DV_COVER_GUESS
+ #define DVBRIDGE_DV_COVER_GUESS 16u
+ #define DVBRIDGE_DV_COVER_MEASURED 32u
+ #endif
++#ifndef DVBRIDGE_DV_COVER_SUBTITLES
++#define DVBRIDGE_DV_COVER_SUBTITLES 64u
++#define DVBRIDGE_DV_SUBTITLES_GONE 1024u
++#endif
+ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cover);
++/* Hades: the edges (1 left, 2 right, 4 top, 8 bottom) that the candidate holds in the area sent for
++ * subtitles that keep coming over their bars; why (may be NULL): why one was last let go (a fixed
++ * text), NULL where none was */
++unsigned dvbridge_candidate_subtitle_held(const struct dvbridge_candidate *candidate, const char **why);
+ /* Hades: the edges of the active picture (1 left, 2 right, 4 top, 8 bottom) whose bars a rectangle of
+  * the 3840x2160 raster reaches into: box, x0, y0, x1, y1 with rows from the raster's top and x1, y1
+  * past its last pixel (empty where x1 <= x0 or y1 <= y0); margins, the blanking margins
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index 4dd2a259bb3a3cf5491a01ae4eae3c95160409f6..397f380b89de59aa0d707bd1c18d47ac43d79c88 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -114,6 +114,15 @@ struct dvbridge_dv {
+      * (cover with DVBRIDGE_DV_COVER_GUESS: a frame presented a frame ahead, whose drawing is not known
+      * yet); a measurement of what is drawn (DVBRIDGE_DV_COVER_MEASURED) takes these out at once */
+     double guessed_until[4];
++    /* Hades: subtitles over the bars (DVBRIDGE_DV_COVER_SUBTITLES), for each edge (left, right, top,
++     * bottom): the last presentation time with subtitles drawn over the bar beyond it (sub_last;
++     * sub_seen: there was one since the video began or went back), and whether the frame before had
++     * them (sub_was); the edges held in the active area sent for subtitles that keep coming
++     * (sub_held), and why one was last let go (sub_why, a fixed text; NULL: none was) */
++    double sub_last[4];
++    bool sub_seen[4], sub_was[4];
++    unsigned sub_held;
++    const char *sub_why;
+     /* Hades: the display reads Dolby Vision display management 2 or 3 (its Dolby VSVDB says so):
+      * the frames carry the content mapping v2.9 part of their metadata, levels 1, 2, 4 and 5, and
+      * the v4.0 part, levels 3, 8 to 11 and 254, is left out. An RPU carries the two parts as two
+@@ -268,6 +277,21 @@ struct dvbridge_dv {
+ #define DVBRIDGE_DV_COVER_GUESS 16u
+ #define DVBRIDGE_DV_COVER_MEASURED 32u
+ #endif
++/* Hades: subtitles over the bars (issue #40). DVBRIDGE_DV_COVER_SUBTITLES times the edges (1 left, 2
++ * right, 4 top, 8 bottom) whose bars the subtitles of the frame are drawn over; DVBRIDGE_DV_SUBTITLES_GONE:
++ * the subtitles were turned off, or others chosen, since the frame before. A bar that subtitles come
++ * over again within DVBRIDGE_DV_SUBTITLE_HOLD of the last ones over it (a second line, and every one
++ * after it) stays in the area sent until none has been drawn over it for that long, the subtitles are
++ * turned off or changed, or the video goes back or starts again: a display that lifts the shadows
++ * inside the area then lifts the black of that bar once, not with each line (it was: open with each
++ * line and closed DVBRIDGE_DV_COVER_HOLD after it). The first line is held as anything drawn is. What
++ * else is drawn (the OSD, the volume, a notice) comes when the user asks for it, not line after line:
++ * held as before, so that the bars are black again 2 s after it. */
++#ifndef DVBRIDGE_DV_COVER_SUBTITLES
++#define DVBRIDGE_DV_COVER_SUBTITLES 64u
++#define DVBRIDGE_DV_SUBTITLES_GONE 1024u
++#endif
++#define DVBRIDGE_DV_SUBTITLE_HOLD (30.0 * DVBRIDGE_PTS_PER_SECOND)
+ /* A check that the enclosing function makes: it returns false when x does not hold. */
+ #define DV_REQUIRE(x) do { if (!(x)) return false; } while (0)
+ /* Hades: the same where a frame is refused, saying why in d->refused: a fixed text, which the
+@@ -871,6 +895,17 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+         memset(d->held_until, 0, sizeof(d->held_until));
+         memset(d->guessed_until, 0, sizeof(d->guessed_until));
+     }
++    /* Hades: ... nor any held for subtitles (DVBRIDGE_DV_COVER_SUBTITLES), nor where the subtitles were
++     * turned off or changed */
++    const bool back = d->frames && pts < d->last_pts;
++    if (back || (cover & DVBRIDGE_DV_SUBTITLES_GONE)) {
++        if (d->sub_held)
++            d->sub_why = back ? "the video went back" : "the subtitles were turned off or changed";
++        memset(d->sub_last, 0, sizeof(d->sub_last));
++        memset(d->sub_seen, 0, sizeof(d->sub_seen));
++        memset(d->sub_was, 0, sizeof(d->sub_was));
++        d->sub_held = 0;
++    }
+     /* Hades: a measurement of what is drawn over the picture now replaces what was supposed of it
+      * (DVBRIDGE_DV_COVER_GUESS): the edges supposed while it was not known are let go at once, and
+      * not held for DVBRIDGE_DV_COVER_HOLD as if something had been seen there */
+@@ -884,7 +919,25 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             else
+                 d->held_until[j] = pts + DVBRIDGE_DV_COVER_HOLD;
+         }
+-        if (d->held_until[j] > pts || d->guessed_until[j] > pts)
++        /* Hades: subtitles over the bar of this edge: a line that comes within DVBRIDGE_DV_SUBTITLE_HOLD of
++         * the last one over it holds the edge, until none has come for that long (a pause, a repeat of the
++         * frame, changes nothing) */
++        if (!repeat) {
++            const bool sub = (cover / DVBRIDGE_DV_COVER_SUBTITLES) >> j & 1;
++            if (sub) {
++                if (!d->sub_was[j] && d->sub_seen[j] &&
++                    pts - d->sub_last[j] <= DVBRIDGE_DV_SUBTITLE_HOLD)
++                    d->sub_held |= 1u << j;
++                d->sub_seen[j] = true;
++                d->sub_last[j] = pts;
++            }
++            d->sub_was[j] = sub;
++            if ((d->sub_held >> j & 1) && pts - d->sub_last[j] > DVBRIDGE_DV_SUBTITLE_HOLD) {
++                d->sub_held &= ~(1u << j);
++                d->sub_why = "no subtitle over it for 30 s";
++            }
++        }
++        if (d->held_until[j] > pts || d->guessed_until[j] > pts || (d->sub_held >> j & 1))
+             taken |= 1u << j;
+     }
+     d->reading.skipped = d->reading.skipped_level = 0;
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 289de1f2f03daaa0057c6614021bd23139492ebc..96a560976a3d8555c7d0c68194df20400a298983 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -146,6 +146,12 @@ struct dvbridge_renderer {
+      * and whether it is supposed (dvbridge_render_set_cover_box()) */
+     int cover_box[4];
+     bool cover_supposed;
++    /* Hades: the rectangle of the raster that the subtitles of the frame are drawn in, where they are
++     * (sub_has), and which subtitles are on (sub_stream; sub_gone: others than at the pack before),
++     * for the pack (dvbridge_render_set_subtitles()) */
++    int sub_box[4];
++    bool sub_has, sub_stream_known, sub_gone;
++    unsigned sub_stream;
+     pl_gpu gpu;
+     pl_renderer renderer;
+     pl_tex rgb;
+@@ -4648,6 +4654,19 @@ void dvbridge_render_set_cover_box(struct dvbridge_renderer *r, const int box[4]
+     r->cover_supposed = supposed;
+ }
+ 
++void dvbridge_render_set_subtitles(struct dvbridge_renderer *r, const int box[4], unsigned stream)
++{
++    if (!r)
++        return;
++    r->sub_has = box != NULL;
++    for (int i = 0; i < 4; i++)
++        r->sub_box[i] = box ? box[i] : 0;
++    if (r->sub_stream_known && stream != r->sub_stream)
++        r->sub_gone = true;
++    r->sub_stream = stream;
++    r->sub_stream_known = true;
++}
++
+ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer *packer,
+                           unsigned framebuffer, int width, int height, bool flip, int cover)
+ {
+@@ -4701,9 +4720,20 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+             known = DVBRIDGE_DV_COVER_MEASURED;
+         else
+             edges = bars;
++        /* Hades: and the edges whose bars the subtitles of this frame reach into
++         * (DVBRIDGE_DV_COVER_SUBTITLES), and whether they were turned off or changed */
++        const unsigned subs = r->sub_has ? dvbridge_cover_edges(margins, r->sub_box) & bars : 0u;
+         /* (a picture without bars: nothing to take out, and nothing supposed to let go: as before) */
+-        if (!dvbridge_candidate_cover(r->pending, (edges & bars) | (bars ? known : 0u)))
++        if (!dvbridge_candidate_cover(r->pending, (edges & bars) | (bars ? known : 0u) |
++                                                      subs * DVBRIDGE_DV_COVER_SUBTITLES |
++                                                      (r->sub_gone ? DVBRIDGE_DV_SUBTITLES_GONE : 0u)))
++            return false;
++        r->sub_has = r->sub_gone = false;
++    } else if (r->sub_gone) {
++        /* Hades: nothing drawn, and the subtitles turned off or changed: no bar held for them */
++        if (!dvbridge_candidate_cover(r->pending, DVBRIDGE_DV_SUBTITLES_GONE))
+             return false;
++        r->sub_gone = false;
+     }
+     if (!r->source) {
+         unsigned count = 0;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 2dd3a1a19e7cb083a3a670c45a46f5fdc0a4dcb1..6b620a06db5b375fd35971224dc3430231cc0212 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -873,6 +873,12 @@ bool dvbridge_render_source_scales(const struct dvbridge_renderer *renderer,
+  * took every edge with bars, held 2 s: a subtitle inside the picture opened the bars.) */
+ #define DVBRIDGE_COVER_BOX 3
+ void dvbridge_render_set_cover_box(struct dvbridge_renderer *renderer, const int box[4], bool supposed);
++/* Hades: the subtitles of the frame, for the next pack with something drawn: box, the rectangle of the
++ * raster they are drawn in (as dvbridge_render_set_cover_box(); NULL: none drawn); stream, which
++ * subtitles are on (0: none; any other value that changes when others are chosen). A bar that they keep
++ * coming over stays in the level 5 area sent (DVBRIDGE_DV_COVER_SUBTITLES, issue #40). */
++#define DVBRIDGE_RENDER_SUBTITLES 1
++void dvbridge_render_set_subtitles(struct dvbridge_renderer *renderer, const int box[4], unsigned stream);
+ struct dvbridge_gl_packer;
+ bool dvbridge_render_pack(struct dvbridge_renderer *renderer, struct dvbridge_gl_packer *packer,
+                           unsigned framebuffer, int width, int height, bool flip_y, int cover);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index e1caac4a5e8e4f6b635e5ae0edca14aa80b8b192..e401f339a1aa0069f24ecd277203edcd00ea95b2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1903,6 +1903,40 @@ bool CDVBridgeGLES::Pack(unsigned int framebuffer, int width, int height, bool f
+                           "over the picture first from the next frame on");
+   if (!m_packed)
+     return Fail("transport-packing");
++  // Hades: a bar held in the level 5 area for subtitles that keep coming over it (issue #40): a line
++  // when that changes
++  if (!m_lowLatencyOn)
++  {
++    const char* why = nullptr;
++    const unsigned int held =
++        dvbridge_candidate_subtitle_held(dvbridge_render_candidate(m_renderer), &why);
++    if (held != m_subtitleHeldSaid)
++    {
++      const auto edges = [](unsigned int e)
++      {
++        static const char* const names[4] = {"left", "right", "top", "bottom"};
++        std::string s;
++        for (int j = 0; j < 4; ++j)
++          if (e >> j & 1)
++            s += (s.empty() ? "" : " and ") + std::string(names[j]);
++        return s;
++      };
++      if (const unsigned int taken = held & ~m_subtitleHeldSaid)
++        CLog::Log(LOGINFO,
++                  "DVBridge: subtitles keep coming over the {} bar: it stays in the active area "
++                  "sent to the display (level 5) until none has come over it for 30 s, the "
++                  "subtitles are turned off or changed, or the video goes back or starts again, so "
++                  "that a display that lifts the shadows inside that area does not lift and lower "
++                  "the black of the bar with each line",
++                  edges(taken));
++      if (const unsigned int let = m_subtitleHeldSaid & ~held)
++        CLog::Log(LOGINFO,
++                  "DVBridge: the {} bar is no longer held in the active area for subtitles ({}): "
++                  "it is black again outside the area sent",
++                  edges(let), why ? why : "native output started again");
++      m_subtitleHeldSaid = held;
++    }
++  }
+   // Hades: the check of the GUI cache (dvguicachecheck): what the frames that took it copied, and
+   // whether every tile copied was the bytes packed again
+   unsigned int cached[4];
+@@ -1958,6 +1992,11 @@ void CDVBridgeGLES::SetCoverBox(const int box[4], bool supposed)
+   dvbridge_render_set_cover_box(m_renderer, box, supposed);
+ }
+ 
++void CDVBridgeGLES::SetSubtitles(const int box[4], unsigned int stream)
++{
++  dvbridge_render_set_subtitles(m_renderer, box, stream);
++}
++
+ void CDVBridgeGLES::UseSourceTransport(bool use)
+ {
+   m_sourceWanted = use;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 0d3a0e6ac63da8b976dfa643d99f89b8a45370a3..cc04aa54fd97bc6e308db186b1817c115379354c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -349,6 +349,10 @@ public:
+   //! Hades: the box of the raster that something is drawn in (x0, y0, x1, y1, rows from the top), for
+   //! the next Pack() with Cover::BOX; supposed: not measured for this frame (dvbridge_render_set_cover_box())
+   void SetCoverBox(const int box[4], bool supposed);
++  //! Hades: the subtitles of the frame, for the next Pack(): the box of the raster they are drawn in
++  //! (nullptr: none), and which subtitles are on (0: none), so that a bar that they keep coming over
++  //! stays in the level 5 area sent (issue #40, dvbridge_render_set_subtitles())
++  void SetSubtitles(const int box[4], unsigned int stream);
+   bool Pack(unsigned int framebuffer, int width, int height, bool flipY, Cover cover = Cover::NONE);
+   //! Hades: a transport frame that marks the end of the signal (video/dveos): black, with the
+   //! packets of the last frame with EOS set (dvbridge_eos.h), into framebuffer as Pack() packs.
+@@ -720,6 +724,8 @@ private:
+   DVBRIDGE::DiagnosticFailures m_failures;
+   unsigned int m_staleGLErrors = 0; //!< times that TakeStaleGLErrors() found some
+   bool m_reportedFrame{false};
++  //! Hades: the edges held in the level 5 area for subtitles, as kodi.log said them last (Pack())
++  unsigned int m_subtitleHeldSaid{0};
+   //! Hades: the layers of the video and the RPU of its first picture drawn, in the log once a video,
+   //! whichever bridge draws it (DVBridgeLayers.h). layer: the enhancement layer as imported, or nullptr;
+   //! layerFrame: that layer as decoded (also one set aside, or one that could not be imported), or
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 1c316875a963ded1a2cae39e32ebf536d926804a..02101a9f27cf553c71f15ac965858bbbc764f148 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -968,6 +968,7 @@ void CRenderer::PrepareOverlays(int idx)
+   bool doMarkDirty = false;
+   bool newSubtitle = false;
+   m_visible.Begin();
++  m_textDrawn.reset();
+   for (auto& e : m_buffers[idx])
+   {
+     // Clear last frame's cached output; libass may have invalidated the
+@@ -1011,6 +1012,19 @@ void CRenderer::PrepareOverlays(int idx)
+         ovAss.GetLibassHandler()->RenderImage(e.pts, rOpts, m_overlayStyle, &currentChange);
+     if (e.renderedImages)
+       m_visible.Text();
++    // Hades: where the text is drawn (TextDrawn()): libass's frame is the screen (GetRenderOptions())
++    for (const ASS_Image* img = e.renderedImages; img; img = img->next)
++    {
++      if (img->w <= 0 || img->h <= 0)
++        continue;
++      const CRect r(m_rv.x1 + static_cast<float>(img->dst_x), m_rv.y1 + static_cast<float>(img->dst_y),
++                    m_rv.x1 + static_cast<float>(img->dst_x + img->w),
++                    m_rv.y1 + static_cast<float>(img->dst_y + img->h));
++      if (m_textDrawn)
++        m_textDrawn->Union(r);
++      else
++        m_textDrawn = r;
++    }
+     if (currentChange > 0)
+     {
+       // Persist on the overlay so a skipped GUI render does not drop the change.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index 74ec58e12dab56f16f7c08d0b47a20033127a529..d59cb4a0f3d46ad408b50ecb13c1debc2e98934f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -176,6 +176,14 @@ namespace OVERLAY {
+     // render overlays already in HDR (not sRGB)
+     // Hades: returns the rectangle that bounds the quads drawn (screen coordinates; none: nothing drawn)
+     std::optional<CRect> RenderHDROverlays(int idx);
++    //! Hades: the rectangle that bounds the text subtitles of the frame prepared last
++    //! (PrepareOverlays(): what libass draws, in screen coordinates; none: no text drawn), which the
++    //! GUI pass draws (for the bars of native Dolby Vision, issue #40)
++    std::optional<CRect> TextDrawn() const
++    {
++      std::unique_lock lock(m_section);
++      return m_textDrawn;
++    }
+ 
+     /*!
+      * \brief Pre-walk hook: render libass output for the present slot.
+@@ -368,6 +376,8 @@ namespace OVERLAY {
+     //! Hades: the subtitles on screen (GetSubtitleEvent()): set by PrepareOverlays(), and their
+     //! place by the drawing of the left eye (or of the one picture)
+     bool m_subtitleVisible{false};
++    // Hades: TextDrawn()
++    std::optional<CRect> m_textDrawn;
+     uint64_t m_subtitleEventCount{0};
+     std::optional<CRect> m_subtitleArea;
+     // Current subtitle position
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index c22880edc412afcbe1c9629679c36548da1ddf8c..381249970ab2476ec5124639b694533913bfaefe 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1167,6 +1167,28 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+           hdrDrawn ? std::optional<std::array<float, 4>>(
+                          {hdrDrawn->x1, hdrDrawn->y1, hdrDrawn->x2, hdrDrawn->y2})
+                    : std::nullopt);
++    // Hades: the subtitles of this frame, for the bars of the level 5 block of native Dolby Vision
++    // (issue #40): where they are drawn (the pictures above, and the text, which the GUI pass draws)
++    // and which subtitles are on
++    if (dvWindow)
++    {
++      std::optional<CRect> subs = dvOverlays ? hdrDrawn : std::nullopt;
++      if (const std::optional<CRect> text = m_overlays.TextDrawn())
++      {
++        if (subs)
++          subs->Union(*text);
++        else
++          subs = text;
++      }
++      const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++      const unsigned int stream = player && player->GetSubtitleVisible()
++                                      ? static_cast<unsigned int>(player->GetSubtitle() + 2)
++                                      : 0u;
++      dvWindow->SetDVBridgeSubtitles(
++          subs ? std::optional<std::array<float, 4>>({subs->x1, subs->y1, subs->x2, subs->y2})
++               : std::nullopt,
++          stream);
++    }
+ #endif
+   }
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index ac6b7ebcf1947bd586ca1c1481058c8bdcb7f5db..16a8484f21afc5a88fc4af7339265e18df5b3a17 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -9199,6 +9199,29 @@ void CWinSystemGbmGLESContext::EndDVBridgeHDROverlays(
+     glEnable(GL_SCISSOR_TEST);
+ }
+ 
++void CWinSystemGbmGLESContext::SetDVBridgeSubtitles(const std::optional<std::array<float, 4>>& drawn,
++                                                    unsigned int stream)
++{
++  // Hades: in the raster as the overlays are taken (EndDVBridgeHDROverlays()), two pixels more on
++  // each side for the bilinear sample
++  if (!m_dvFrame || !m_dvBridge)
++    return;
++  const float sw = static_cast<float>(GetGfxContext().GetWidth());
++  const float sh = static_cast<float>(GetGfxContext().GetHeight());
++  if (!drawn || sw <= 0.0f || sh <= 0.0f)
++  {
++    m_dvBridge->SetSubtitles(nullptr, stream);
++    return;
++  }
++  const float sx = DVBRIDGE::TRANSPORT_WIDTH / sw, sy = DVBRIDGE::TRANSPORT_HEIGHT / sh;
++  const auto at = [](float v, int lo, int hi) { return std::clamp(static_cast<int>(v), lo, hi); };
++  const std::array<int, 4> box{at(std::floor((*drawn)[0] * sx) - 2, 0, DVBRIDGE::TRANSPORT_WIDTH),
++                               at(std::floor((*drawn)[1] * sy) - 2, 0, DVBRIDGE::TRANSPORT_HEIGHT),
++                               at(std::ceil((*drawn)[2] * sx) + 2, 0, DVBRIDGE::TRANSPORT_WIDTH),
++                               at(std::ceil((*drawn)[3] * sy) + 2, 0, DVBRIDGE::TRANSPORT_HEIGHT)};
++  m_dvBridge->SetSubtitles(box.data(), stream);
++}
++
+ bool CWinSystemGbmGLESContext::EndDVBridgeAfterVideo()
+ {
+   // Hades: the output goes back to the menus in Dolby Vision, where they go on (CDVMenus::AfterVideo())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 4e90bb83e520b0c597e350a8e878e6faa813dbc9..ecc4af12a280a635bd88ce5d81ae0e1b8c4d59ca 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -224,6 +224,11 @@ public:
+   //! \param drawn Hades: the rectangle that bounds what was drawn (x1, y1, x2, y2 in screen
+   //!        coordinates), none: nothing (CRenderer::RenderHDROverlays())
+   void EndDVBridgeHDROverlays(const std::optional<std::array<float, 4>>& drawn);
++  //! Hades: the subtitles of the frame presented, for the level 5 block of native Dolby Vision: the
++  //! rectangle that bounds them (x1, y1, x2, y2 in screen coordinates; none: no subtitle drawn), and
++  //! which subtitles are on (0: none), so that a bar that they keep coming over stays in the area
++  //! sent (issue #40, CDVBridgeGLES::SetSubtitles())
++  void SetDVBridgeSubtitles(const std::optional<std::array<float, 4>>& drawn, unsigned int stream);
+   //! \param serial tells the picture from every other one (CPictureBuffer::doviSerial, never 0;
+   //!        0: not known): a picture that is on the screen and would be drawn again the same way
+   //!        is kept there (KeepDVBridgeFrame())

@@ -418,7 +418,7 @@ void TheSource()
         "(mode && STEREO::LayoutOf(mode->flags) != STEREO::Layout::NONE)",
         "(selected && STEREO::LayoutOf(selected->flags) != STEREO::Layout::NONE)",
         "gfx.GetStereoMode() != RenderStereoMode::OFF", "gfx.GetNextStereoMode() != RenderStereoMode::OFF",
-        "m_stereoInfoFrame.IsValid()", "m_stereoInfoFramePending.IsValid()", "m_stereoInfoFrameQueued",
+        "StereoInfoFrameActsWith(res)", "m_stereoInfoFramePending.IsValid()", "m_stereoInfoFrameQueued",
         "m_stereoLayout != STEREO::Layout::NONE", "m_stereoRefusedFramePacking", "m_stereoRefusedHalfModes",
         "m_stereoRefusedInfoFrame", "facts.nativeDV = NativeDVOutputInUse();",
         "facts.linkChanges = LinkContentOfMode(res) != CurrentLinkContent();",

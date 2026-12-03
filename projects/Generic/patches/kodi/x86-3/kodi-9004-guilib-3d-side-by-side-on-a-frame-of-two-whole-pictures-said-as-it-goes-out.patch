@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:38:31 +0000
+Subject: [PATCH] [Hades][guilib] 3D: side by side on a frame of two whole
+ pictures, said as it goes out
+
+On a display whose frame is itself two whole pictures side by side (AR
+glasses switched to 3D, 3840x1200), side by side and side by side, full
+width are the same output by design: each eye is whole in its half,
+asked for or not (CWinSystem::SetStereoWholeEyes(), WholeEyesFrame()).
+A change between the two still said "side by side as half of the width
+each, no longer with each eye whole", which is not what goes out, and
+set the resolution once more for an output that does not change (NTM-3D:
+"no difference between SBS and SBS full width").
+
+There, CStereoscopicsManager::SetStereoMode() now says that both go out
+with each eye whole and leaves the output as it is. Anywhere else the
+change is said and applied as before.
+
+Fixes: cdead7b ([guilib] 3D: interlaced for passive TVs and side by side with each eye whole)
+---
+ xbmc/guilib/StereoscopicsManager.cpp | 33 +++++++++++++++++++++-------
+ 1 file changed, 25 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/guilib/StereoscopicsManager.cpp b/xbmc/guilib/StereoscopicsManager.cpp
+index 89cf66af5c9dcb8cd5bef7abf02c1bd0493003c5..87e7857bf192b91fdbdc26d11fae8b3db6eca702 100644
+--- a/xbmc/guilib/StereoscopicsManager.cpp
++++ b/xbmc/guilib/StereoscopicsManager.cpp
+@@ -31,6 +31,7 @@
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/AdvancedSettings.h"
++#include "settings/DisplaySettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "settings/lib/Setting.h"
+@@ -205,14 +206,30 @@ void CStereoscopicsManager::SetStereoMode(const RenderStereoMode mode)
+   else if (wholeEyesChanged && applyMode == currentMode &&
+            applyMode == RenderStereoMode::SPLIT_VERTICAL)
+   {
+-    CLog::Log(LOGINFO, "StereoscopicsManager: side by side {}",
+-              wholeEyes ? (m_wholeEyesShown ? "with each eye whole, in a mode twice as wide"
+-                                            : "with each eye whole asked, but the display has no "
+-                                              "mode twice as wide at this refresh rate")
+-                        : "as half of the width each, no longer with each eye whole");
+-    CServiceBroker::GetAppMessenger()->PostMsg(
+-        TMSG_SETVIDEORESOLUTION,
+-        static_cast<int>(CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution()), 1);
++    // Hades: where the frame of the video's resolution is itself two whole pictures side by side
++    // (STEREO_OUTPUT::WholeEyesFrame(): AR glasses in 3D, 3840x1200), side by side goes out with each
++    // eye whole, asked for or not (CWinSystem::SetStereoWholeEyes()): the output stays as it is, and
++    // nothing is set again
++    const RESOLUTION_INFO frame = CDisplaySettings::GetInstance().GetResolutionInfo(
++        CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution());
++    if (KODI::GUILIB::STEREO_OUTPUT::WholeEyesFrame(frame.iScreenWidth, frame.iScreenHeight))
++      CLog::Log(LOGINFO,
++                "StereoscopicsManager: side by side, full width {}: the frame of the display "
++                "({}x{}) is two whole pictures side by side, so side by side goes out with each "
++                "eye whole either way, and the output stays as it is",
++                wholeEyes ? "asked" : "no longer asked", frame.iScreenWidth, frame.iScreenHeight);
++    else
++    {
++      CLog::Log(LOGINFO, "StereoscopicsManager: side by side {}",
++                wholeEyes ? (m_wholeEyesShown ? "with each eye whole, in a mode twice as wide"
++                                              : "with each eye whole asked, but the display has no "
++                                                "mode twice as wide at this refresh rate")
++                          : "as half of the width each, no longer with each eye whole");
++      CServiceBroker::GetAppMessenger()->PostMsg(
++          TMSG_SETVIDEORESOLUTION,
++          static_cast<int>(CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution()),
++          1);
++    }
+     CGUIDialogKaiToast::QueueNotification(
+         CGUIDialogKaiToast::Info,
+         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36501),

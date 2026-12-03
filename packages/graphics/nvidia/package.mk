@@ -2,8 +2,8 @@
 # Copyright (C) 2021-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="nvidia"
-PKG_VERSION="620.73.04"
-PKG_SHA256="91f162952fa1d7a4fbdcc7a1a3a0266dfa079007be43d7235e5a6896bf29172a"
+PKG_VERSION="620.85.02"
+PKG_SHA256="71fb23fadfbfd219d6eab943fe1f8576605278ab88256bb4e4fdb2d34ef4a81e"
 PKG_ARCH="x86_64"
 PKG_LICENSE="LicenseRef-nonfree"
 PKG_SITE="https://www.nvidia.com/en-us/drivers/unix/"
