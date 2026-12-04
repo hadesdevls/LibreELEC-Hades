@@ -39,7 +39,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **You would want it** to check that Dolby Vision is really on, or to see why it is not, and to change how a video goes out while it plays: O, then OK, opens the choice of output.
 
-**Where.** Press O on a keyboard, or the red key of a TV remote that sends keys over HDMI-CEC. On a remote without colour keys (a Fire TV remote over Bluetooth, for one), hold Menu while the video plays; a short press of Menu still opens the on-screen controls. On a game controller, hold Start while the video plays: the Menu button of an Xbox controller, Options on a PlayStation one, over USB or Bluetooth; on another controller, the button set as Start in *Settings > System > Input*. A short press of Start still shows the information of the video, as in Kodi. There is also a button in the video's on-screen controls. Down from the tabs goes to the button, with a remote, a keyboard or Yatse.
+**Where.** Press O on a keyboard, or the red key of a TV remote that sends keys over HDMI-CEC. On a remote without colour keys (a Fire TV remote over Bluetooth, for one), hold Menu while the video plays; a short press of Menu still opens the on-screen controls. On a game controller, hold Start while the video plays: the Menu button of an Xbox controller, Options on a PlayStation one, over USB or Bluetooth; on another controller, the button set as Start in *Settings > System > Input*. A short press of Start still shows the information of the video, as in Kodi. Inside the information, holding Start again does what pressing O again does. There is also a button in the video's on-screen controls. Down from the tabs goes to the button, with a remote, a keyboard or Yatse.
 
 **Status.** Seen working on an RTX 4080 SUPER with an LG C5 (author), and, with changing the output from the on-screen controls, on a Ryzen 7 5800H (user); see [what has been tested](tested.md).
 
@@ -247,7 +247,7 @@ JVC D-ILA (NZ, NX, NP, N, X, RS and V series), Sony ADCP (VPL-XW, and the VPL-VW
 
 ### Test patterns
 
-**What it does.** Plays calibration patterns made by LibreELEC Hades in SDR (BT.709, 1920x1080, 8 bits), HDR10 (PQ, BT.2020, 3840x2160, 10 bits) or Dolby Vision (profile 8.1): PLUGE, black and white clipping, a grey ramp, grey windows from black to white, window sizes, and the primary and secondary colours. They play as a video, through the same path as your videos, and every sample is coded without loss, so the player decodes exactly the codes in each pattern's name.
+**What it does.** Plays calibration patterns made by LibreELEC Hades in SDR (BT.709, 1920x1080, 8 bits), HDR10 (PQ, BT.2020, 3840x2160, 10 bits) or Dolby Vision (profile 8.1): PLUGE, black and white clipping, a grey ramp, grey windows from black to white, window sizes, and the primary and secondary colours. They play as a video, through the same path as your videos, and every sample is coded without loss, so the player decodes exactly the codes in each pattern's name. *Dolby Vision black* has PLUGE, black clipping and steps near black from 0.005 to 1 cd/m², mastered for 4000 cd/m², so that a TV maps them and applies *Black adjustment (Dolby Vision)*.
 
 **You would want it** to set the black level, the white level and the colours of a display, by eye or with a meter, with the picture going the way your films go.
 
@@ -335,7 +335,7 @@ It changes only together with a change of the display mode that happens anyway (
 
 **What it does.** Two more ways for a 3D video to go out. *Interlaced (passive 3D TV)* puts each eye on every other line of the screen, at the TV's own resolution, for TVs whose glasses have no batteries; the TV stays in 2D. *Side by side, full width* puts each eye whole in a picture twice as wide, for AR glasses (3840x1080 or 3840x1200) and displays that take 7680x2160; Hades switches to such a mode where the display has one at the same refresh rate, else it sends side by side.
 
-**Where.** *Settings > System > Display > Stereoscopic 3D > Preferred mode*, Advanced. *Same as movie*, the default, does not change: frame packing where the display takes it, else the layout of the video. Side by side and Over / Under chosen there go out as such, with their HDMI signal, also where frame packing would be possible. Not tried on hardware yet.
+**Where.** *Settings > System > Display > Stereoscopic 3D > Preferred mode*, Advanced. *Same as movie*, the default, does not change: frame packing where the display takes it, else the layout of the video. The list of 3D modes and the choice when a 3D video starts say when a side-by-side video goes out as frame packing. Side by side and Over / Under chosen there go out as such, with their HDMI signal, also where frame packing would be possible. Not tried on hardware yet.
 
 ### 3D in MV-HEVC
 

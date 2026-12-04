@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:17:24 +0000
+Subject: [PATCH] [Hades][GBM] The end of the HDR signalling asked for again by
+ another request keeps its refusals
+
+After the end of native Dolby Vision on amdgpu (the HDR metadata of the video before given back, the
+case of the commit before this one), the renderer of the video that went called SetHDR() without a
+picture. Its SettleHDR() found the end refused and wrote "it is asked for again with the next frames,
+then every 2 s, 6 times in all"; the same SetHDR() then took the metadata away again, and the change of
+mode 1.4 s later carried that. The display had no HDR from then on, and the log never said so: neither
+"went out after N refusal(s)" nor "given up" came.
+
+SettleHDR() did not return early there: the request of the renderer is a request of the end, and
+EndRetry::Requested() started its count again (CModesetRetry::Asked()), so the end that went out had no
+refusal to tell, and an end taken at once says nothing. The proof is in the log: "the end ... is asked
+for again" (AskHDREndAgain()) is not there before the "taken away" of 00:53:49.907.
+
+A request of the end while a refused one waits to be asked for again is that end asked for once more:
+its refusals are kept, and nothing asks for it before that request is settled. The end that goes out
+then says after how many refusals, and the bound is six commits of the end in all, whichever request
+carried each. A video that starts, a request with nothing to take away, and an end after one that was
+given up or taken start again as before. Nothing of it depends on the driver.
+
+Host test (hdrend_carry_test.cpp, EndRetry as the tree has it): the case of the report, the bound across
+requests, a new end after one given up, a video meanwhile. Against the header before, two checks fail;
+hdrend_test (the cases of a5e14cf), hdrsettle_test and sdrsignal_test pass.
+
+Fixes: a5e14cf ("windowing/gbm: the end of the HDR signalling that the driver refused is asked for again, bounded")
+---
+ xbmc/windowing/gbm/HDRSignal.h | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/HDRSignal.h b/xbmc/windowing/gbm/HDRSignal.h
+index 6135a66e2a5bf139cbb5c2e4c2256bf892cd2c1f..823ba422e59b70e1c63ebbab100d12a5325cb2d4 100644
+--- a/xbmc/windowing/gbm/HDRSignal.h
++++ b/xbmc/windowing/gbm/HDRSignal.h
+@@ -361,7 +361,11 @@ public:
+    * end of the signalling: a driver that refuses both in one commit takes each alone), nor while
+    * native Dolby Vision has the output (its end restores the output its own way), nor while the
+    * output is meant to be off. A request of SetHDR() with a picture (a video that starts) stops it,
+-   * as one that finds nothing to take away does. This class only decides.
++   * as one that finds nothing to take away does. Another request of the end while a refused one
++   * waits to be asked for again (the renderer of the video that goes, right after the refusal that
++   * a settle in its own SetHDR() found) is that end asked for once more: its refusals go on, and the
++   * log says how many it took when it goes out, or that it is given up, six commits of it in all.
++   * This class only decides.
+    */
+   class EndRetry
+   {
+@@ -381,7 +385,15 @@ public:
+     {
+       m_waiting = false;
+       if (!picture && cleared)
+-        m_retry.Asked();
++      {
++        // Hades: a refused end that waits to be asked for again is the one that this request
++        // carries: its refusals are kept (started again, the end that went out after them said
++        // nothing, as one taken at once), and nothing asks for it before this one is settled
++        if (m_retry.Pending())
++          m_waiting = true;
++        else
++          m_retry.Asked();
++      }
+       else
+         m_retry.Forget();
+     }

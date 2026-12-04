@@ -1,0 +1,500 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 03:28:11 +0000
+Subject: [PATCH] [Hades][AudioEngine] The sound of AR glasses on USB-C goes to
+ their own USB sound card
+
+AR glasses on USB-C (an Xreal Air 1) are a DisplayPort display whose
+EDID declares no audio, and they play their sound through a USB sound
+card of their own, named as the glasses name themselves ("Air"). The
+sound of the display in use goes to the output whose ELD names that
+display (OutputForDisplayInUse()); no output names the glasses so, and
+the sound stayed on an HDMI output with nothing on it until the user
+chose "Air" in the settings (reported with 1.3.1).
+
+Where no output has the display in use by its ELD, its output is now the
+default output of the one USB sound card whose name is the name that the
+display gives itself, case aside (UsbOutputOfDisplay()). A card is known
+to be a USB one by its way in sysfs, which has a USB bus between its
+device and the PCI one (CAEDeviceInfo::m_cardOnUsb). The reading of that
+way moves, with IsPciAddress(), to a header of its own, so that it is
+tested on the host (AE::CARD_PLACE::PlaceOf()). As for any display
+in use, only a setting that names an HDMI or DisplayPort output is
+followed away from, and an output that the user chose stays while its
+device is there.
+---
+ xbmc/cores/AudioEngine/CMakeLists.txt         |   1 +
+ .../Engines/ActiveAE/ActiveAEFollowDisplay.h  |  57 ++++++-
+ .../Engines/ActiveAE/ActiveAESink.cpp         |   2 +
+ xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp   |  55 +++----
+ .../Sinks/test/TestActiveAEFollowDisplay.cpp  | 143 ++++++++++++++++++
+ xbmc/cores/AudioEngine/Utils/AECardPlace.h    |  76 ++++++++++
+ xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h   |   3 +
+ 7 files changed, 298 insertions(+), 39 deletions(-)
+ create mode 100644 xbmc/cores/AudioEngine/Utils/AECardPlace.h
+
+diff --git a/xbmc/cores/AudioEngine/CMakeLists.txt b/xbmc/cores/AudioEngine/CMakeLists.txt
+index 320cb7d2b99ae36c832dd51893503f7d53b934be..d4b573de58d3b082c89e8e5efcb7d61a8f6158ec 100644
+--- a/xbmc/cores/AudioEngine/CMakeLists.txt
++++ b/xbmc/cores/AudioEngine/CMakeLists.txt
+@@ -47,6 +47,7 @@ set(HEADERS AEResampleFactory.h
+             Utils/AEAudioFormat.h
+             Utils/AEBackCentre.h
+             Utils/AEBitstreamPacker.h
++            Utils/AECardPlace.h
+             Utils/AEChannelData.h
+             Utils/AEChannelInfo.h
+             Utils/AEDeviceInfo.h
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h
+index efcf675c62bc1795cf73c7124706b26c82fa0c79..869176cb81393a4bd2122a7ed79d2c90f10f2d8c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h
+@@ -36,6 +36,10 @@ struct FollowCandidate
+   std::string family; //!< OutputFamily() of the output; empty when not known
+   //! Hades: the display on it, by its ELD (CAEDeviceInfo::m_displayIdentity); maker 0: not known
+   KODI::UTILS::DisplayIdentity identity;
++  //! Hades: its card is a USB sound card (CAEDeviceInfo::m_cardOnUsb), and the name of the card
++  //! (CAEDeviceInfo::m_displayName), for UsbOutputOfDisplay()
++  bool usbCard{false};
++  std::string cardName;
+ };
+ 
+ /*!
+@@ -398,6 +402,50 @@ inline int OnlyOutputWith(const std::vector<FollowCandidate>& outputs,
+   return found;
+ }
+ 
++/*!
++ * \brief Hades: the output of a display that plays its sound over USB, not over its HDMI or
++ *        DisplayPort output: AR glasses on USB-C, whose EDID declares no audio and whose sound card
++ *        is a USB one named as the glasses name themselves (an Xreal Air: "Air" both)
++ * \return the index of the default output ("@:CARD=...") of the one USB sound card whose name is
++ *         the name that the display gives itself (DisplayIdentity::model), case aside; -1 where an
++ *         output has the display by its ELD (its sound is there), where the display gives itself
++ *         no name, and where no such card is there, or more than one
++ */
++inline int UsbOutputOfDisplay(const std::vector<FollowCandidate>& outputs,
++                              const KODI::UTILS::DisplayIdentity& display)
++{
++  if (!display.Known() || display.model.empty())
++    return -1;
++  const auto lower = [](char c)
++  { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
++  const auto named = [&lower, &display](const std::string& name)
++  {
++    if (name.size() != display.model.size())
++      return false;
++    for (std::size_t i = 0; i < name.size(); ++i)
++    {
++      if (lower(name[i]) != lower(display.model[i]))
++        return false;
++    }
++    return true;
++  };
++  int found = -1;
++  for (std::size_t i = 0; i < outputs.size(); ++i)
++  {
++    const FollowCandidate& output = outputs[i];
++    if (output.display == FollowCandidate::Display::PRESENT &&
++        KODI::UTILS::SameDisplay(display, output.identity))
++      return -1;
++    if (!output.usbCard || !output.usable || !output.name.starts_with("@:") ||
++        !named(output.cardName))
++      continue;
++    if (found >= 0)
++      return -1;
++    found = static_cast<int>(i);
++  }
++  return found;
++}
++
+ /*!
+  * \brief Hades: whether the display that a setting was chosen with has gone to an output of another
+  *        card, while the output of the setting has a display of its own now: a device on the port
+@@ -481,7 +529,9 @@ inline std::optional<KODI::UTILS::DisplayIdentity> RelearnedDisplay(
+  * Nothing is decided where the display in use is not known, where no output has its display (a
+  * monitor without audio: the sound of another display is not taken for it; or the instant of a
+  * change of the display mode, when FollowedDisplayOutput() keeps the output followed to), or for
+- * an output that is no HDMI or DisplayPort one.
++ * an output that is no HDMI or DisplayPort one. (Hades) A display that has no output by its ELD
++ * and plays its sound over a USB sound card of its own name, AR glasses on USB-C, has the output
++ * of that card (UsbOutputOfDisplay()).
+  *
+  * \param chosenByUser (Hades) the setting is the user's own choice (ChosenByUser()). What the user
+  *        chose wins while its device is there (issue #24: the AV receiver on the Intel output, the
+@@ -555,7 +605,10 @@ inline int OutputForDisplayInUse(const std::vector<FollowCandidate>& outputs,
+   if (lightOthers || !driven.Known())
+     return -1;
+ 
+-  const int inUse = only(driven);
++  int inUse = only(driven);
++  // (Hades: ... or its USB sound card, where no output has it by its ELD: AR glasses on USB-C)
++  if (inUse < 0)
++    inUse = UsbOutputOfDisplay(outputs, driven);
+   if (inUse < 0 || inUse == at)
+     return -1;
+   choice = DisplayInUseChoice::DISPLAY_IN_USE;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index d1cc97083025753cdc59b02ef138720f281cc4e8..d0409652f86d07fc39da5f5185e47398c244fa80 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -1071,6 +1071,8 @@ std::vector<INTERNAL::FollowCandidate> CandidatesOf(const AE::AESinkInfo& sink,
+     candidate.usable = IsUsableFor(d, passthrough);
+     candidate.family = INTERNAL::OutputFamily(d.m_deviceName, d.GetFriendlyName());
+     candidate.identity = d.m_displayIdentity;
++    candidate.usbCard = d.m_cardOnUsb;
++    candidate.cardName = d.m_displayName;
+     outputs.push_back(std::move(candidate));
+   }
+   return outputs;
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index dad2ddd1c20a7cd4e3b1be1674170288026c205a..91409ce8fdf66af9f97c48c4f451f95aabe05731 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -14,6 +14,7 @@
+ #ifndef HAVE_X11
+ #include "cores/AudioEngine/Sinks/alsa/ALSAHControlMonitor.h"
+ #endif
++#include "cores/AudioEngine/Utils/AECardPlace.h"
+ #include "cores/AudioEngine/Utils/AEChannelsBeyondEld.h"
+ #include "cores/AudioEngine/Utils/AEELDParser.h"
+ #include "cores/AudioEngine/Utils/AEPcmChannels.h"
+@@ -41,59 +42,39 @@ using namespace std::chrono_literals;
+ 
+ namespace
+ {
+-// Hades: "0000:01:00.1", as sysfs names a PCI device
+-bool IsPciAddress(const std::string& name)
+-{
+-  if (name.size() != 12 || name[4] != ':' || name[7] != ':' || name[10] != '.')
+-    return false;
+-  for (std::size_t i = 0; i < name.size(); ++i)
+-  {
+-    if (i != 4 && i != 7 && i != 10 && !std::isxdigit(static_cast<unsigned char>(name[i])))
+-      return false;
+-  }
+-  return true;
+-}
+-
+ /*!
+  * \brief Hades: where a sound card is, for the windowing system, which keeps on the graphics
+  *        output whose sound is in use (KODI::UTILS::CSoundOutputsInUse)
+  *
+- * The PCI device of the card is the nearest one on the way of its device in sysfs (the device of
+- * an HD Audio card is the controller itself, "/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.1";
+- * the one of a SOF machine driver is a platform device under it). The devices that the controller
+- * is a consumer of are the links in its folder named "supplier:pci:<address>" (Linux,
+- * drivers/base/core.c, devlink_add_symlinks()): the one that the i915 audio component adds to the
+- * Intel graphics (intel_audio.c, device_link_add()). Only sysfs is read: no device is opened.
++ * The PCI device of the card is the nearest one on the way of its device in sysfs, and onUsb says
++ * whether a USB bus is on that way, between the device of the card and the PCI one (the USB
++ * controller): AE::CARD_PLACE::PlaceOf(). The devices that the controller is a consumer of are the
++ * links in its folder named "supplier:pci:<address>" (Linux, drivers/base/core.c,
++ * devlink_add_symlinks()): the one that the i915 audio component adds to the Intel graphics
++ * (intel_audio.c, device_link_add()). Only sysfs is read: no device is opened.
+  */
+-void CardDeviceOf(int cardNr, std::string& pci, std::vector<std::string>& suppliers)
++void CardDeviceOf(int cardNr,
++                  std::string& pci,
++                  std::vector<std::string>& suppliers,
++                  bool& onUsb)
+ {
+   const std::string link = "/sys/class/sound/card" + std::to_string(cardNr) + "/device";
+   char resolved[PATH_MAX];
+   if (!realpath(link.c_str(), resolved))
+     return;
+-  std::string dir = resolved;
+-  while (dir.size() > 1)
+-  {
+-    const std::size_t slash = dir.find_last_of('/');
+-    if (slash == std::string::npos)
+-      return;
+-    if (IsPciAddress(dir.substr(slash + 1)))
+-    {
+-      pci = dir.substr(slash + 1);
+-      break;
+-    }
+-    dir.erase(slash);
+-  }
+-  if (pci.empty())
++  const AE::CARD_PLACE::Place place = AE::CARD_PLACE::PlaceOf(resolved);
++  onUsb = place.onUsb;
++  if (place.pciDevice.empty())
+     return;
++  pci = place.pciDevice.substr(place.pciDevice.find_last_of('/') + 1);
+ 
+-  if (DIR* folder = opendir(dir.c_str()))
++  if (DIR* folder = opendir(place.pciDevice.c_str()))
+   {
+     constexpr std::string_view PREFIX = "supplier:pci:";
+     while (const dirent* entry = readdir(folder))
+     {
+       const std::string name = entry->d_name;
+-      if (name.starts_with(PREFIX) && IsPciAddress(name.substr(PREFIX.size())))
++      if (name.starts_with(PREFIX) && AE::CARD_PLACE::IsPciAddress(name.substr(PREFIX.size())))
+         suppliers.push_back(name.substr(PREFIX.size()));
+     }
+     closedir(folder);
+@@ -1699,7 +1680,7 @@ void CAESinkALSA::EnumerateDevice(AEDeviceInfoList &list, const std::string &dev
+     // a pcm_info that could not be read
+     if (err >= 0)
+     {
+-      CardDeviceOf(cardNr, info.m_cardDevice, info.m_cardSuppliers);
++      CardDeviceOf(cardNr, info.m_cardDevice, info.m_cardSuppliers, info.m_cardOnUsb);
+       const int pcmDevice = snd_pcm_info_get_device(pcminfo);
+       if (info.m_deviceType != AE_DEVTYPE_HDMI && pcmDevice >= 0)
+         AskDisplayPcm(cardNr, pcmDevice, info, config);
+diff --git a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEFollowDisplay.cpp b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEFollowDisplay.cpp
+index bd682f61ca9f684374dd7f3906147fd7c014610d..77f1f52e32128fa75cba2abe0ae646bcdf183bce 100644
+--- a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEFollowDisplay.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEFollowDisplay.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAEFollowDisplay.h"
++#include "cores/AudioEngine/Utils/AECardPlace.h"
+ 
+ #include <cstdint>
+ #include <string>
+@@ -1008,3 +1009,145 @@ TEST(TestActiveAEFollowDisplay, Issue43TheChosenOutputStaysWhileItsDisplayIsAway
+   EXPECT_FALSE(KeptWhileItsDisplayIsAway(Issue43(), AVR, d));
+   EXPECT_FALSE(KeptWhileItsDisplayIsAway(away, "hdmi:CARD=HDMI,DEV=5", d));
+ }
++
++namespace
++{
++// Hades: a report of 2026-12-04 (1.3.1, AR glasses on USB-C, an Xreal Air 1): the EDID of the glasses
++// declares no audio, and their sound is a USB sound card named "Air"; the setting named an HDMI output
++// of the Radeon, kept with the TV it was first seen with (a Philips), which was away
++DisplayIdentity Identity(uint16_t maker, uint16_t product, const char* model)
++{
++  DisplayIdentity d;
++  d.maker = maker;
++  d.product = product;
++  d.model = model;
++  return d;
++}
++const DisplayIdentity XREAL_AIR = Identity(0x3647, 0x3132, "Air"); // MRG
++const DisplayIdentity PHILIPS_FTV = Identity(0x410C, 0x0000, "PHILIPS FTV"); // PHL
++
++FollowCandidate Usb(const char* name, const char* card, bool usb = true)
++{
++  FollowCandidate c = Output(name, UNKNOWN);
++  c.usbCard = usb;
++  c.cardName = card;
++  return c;
++}
++
++std::vector<FollowCandidate> Glasses()
++{
++  return {Output("hdmi:CARD=HDMI,DEV=0", ABSENT), Output("hdmi:CARD=NVidia,DEV=0", ABSENT),
++          Usb("@:CARD=Generic_1,DEV=0", "HD-Audio Generic", false), Usb("@:CARD=Air,DEV=0", "Air")};
++}
++
++int Glasses(const std::vector<FollowCandidate>& outputs,
++            const DisplayIdentity& driven,
++            DisplayInUseChoice& choice)
++{
++  return OutputForDisplayInUse(outputs, "hdmi:CARD=NVidia,DEV=0", true, {}, driven, false, choice);
++}
++} // namespace
++
++TEST(TestActiveAEFollowDisplay, ArGlassesOnUsbHaveTheSoundOfTheDisplayInUse)
++{
++  DisplayInUseChoice choice = DisplayInUseChoice::NONE;
++  // the setting from before, kept with the TV that is away (not the user's choice)
++  EXPECT_EQ(3, OutputForDisplayInUse(Glasses(), "hdmi:CARD=HDMI,DEV=2", true, PHILIPS_FTV,
++                                     XREAL_AIR, false, choice));
++  EXPECT_TRUE(choice == DisplayInUseChoice::DISPLAY_IN_USE);
++  // ... and the output with nothing on it that Kodi fell back to
++  EXPECT_EQ(3, Glasses(Glasses(), XREAL_AIR, choice));
++  EXPECT_TRUE(choice == DisplayInUseChoice::DISPLAY_IN_USE);
++  // the names compared with the case aside
++  EXPECT_EQ(3, Glasses(Glasses(), Identity(0x3647, 0x3132, "AIR"), choice));
++}
++
++TEST(TestActiveAEFollowDisplay, OnlyTheUsbCardOfTheNameOfTheDisplayIsItsSound)
++{
++  DisplayInUseChoice choice = DisplayInUseChoice::NONE;
++  // a card of that name that is not a USB one
++  std::vector<FollowCandidate> outputs = Glasses();
++  outputs[3].usbCard = false;
++  EXPECT_EQ(-1, Glasses(outputs, XREAL_AIR, choice));
++  EXPECT_TRUE(choice == DisplayInUseChoice::NONE);
++  // a USB card of another name
++  outputs = Glasses();
++  outputs[3].cardName = "USB Audio";
++  EXPECT_EQ(-1, Glasses(outputs, XREAL_AIR, choice));
++  // another output of the card than its default one
++  outputs = Glasses();
++  outputs[3].name = "surround21:CARD=Air,DEV=0";
++  EXPECT_EQ(-1, Glasses(outputs, XREAL_AIR, choice));
++  // two such cards
++  outputs = Glasses();
++  outputs.push_back(Usb("@:CARD=Air_1,DEV=0", "Air"));
++  EXPECT_EQ(-1, Glasses(outputs, XREAL_AIR, choice));
++  // a display that gives itself no name
++  EXPECT_EQ(-1, Glasses(Glasses(), Identity(0x3647, 0x3132, ""), choice));
++  EXPECT_TRUE(choice == DisplayInUseChoice::NONE);
++}
++
++TEST(TestActiveAEFollowDisplay, ADisplayWithSoundOnItsOwnOutputKeepsIt)
++{
++  DisplayInUseChoice choice = DisplayInUseChoice::NONE;
++  // its output by its ELD
++  std::vector<FollowCandidate> outputs = Glasses();
++  outputs[0] = Card("hdmi:CARD=HDMI,DEV=0", "hdmi:HDMI", PRESENT, XREAL_AIR);
++  EXPECT_EQ(0, Glasses(outputs, XREAL_AIR, choice));
++  EXPECT_TRUE(choice == DisplayInUseChoice::DISPLAY_IN_USE);
++  // two outputs that have it by their ELD: neither, and not the USB card either
++  outputs[1] = Card("hdmi:CARD=NVidia,DEV=0", "hdmi:NVidia", PRESENT, XREAL_AIR);
++  EXPECT_EQ(-1, OutputForDisplayInUse(outputs, "hdmi:CARD=HDMI,DEV=2", true, {}, XREAL_AIR, false,
++                                      choice));
++  EXPECT_TRUE(choice == DisplayInUseChoice::NONE);
++  // the output that the user chose, its display there: kept
++  outputs = Glasses();
++  outputs[0] = Card("hdmi:CARD=HDMI,DEV=0", "hdmi:HDMI", PRESENT, PHILIPS_FTV);
++  EXPECT_EQ(-1, User(outputs, "hdmi:CARD=HDMI,DEV=0", PHILIPS_FTV, XREAL_AIR, choice));
++  EXPECT_TRUE(choice == DisplayInUseChoice::USER_OUTPUT);
++}
++
++// Where a sound card is, by the way of its device in sysfs (CAESinkALSA::EnumerateDevice() reads it
++// for each card): what tells the USB sound card of AR glasses from the others
++TEST(TestActiveAEFollowDisplay, ASoundCardOnUsbIsKnownByTheBusOnItsWay)
++{
++  using AE::CARD_PLACE::PlaceOf;
++  // glasses on the USB controller of a Ryzen APU (the way of their interfaces in the dmesg of a
++  // report with 1.3.1: ".../0000:66:00.3/usb5/5-1/5-1:1.6")
++  AE::CARD_PLACE::Place place =
++      PlaceOf("/sys/devices/pci0000:00/0000:00:08.3/0000:66:00.3/usb5/5-1/5-1:1.0");
++  EXPECT_TRUE(place.onUsb);
++  EXPECT_EQ("/sys/devices/pci0000:00/0000:00:08.3/0000:66:00.3", place.pciDevice);
++  // behind a hub
++  place = PlaceOf("/sys/devices/pci0000:00/0000:00:14.0/usb3/3-2/3-2.4/3-2.4:1.0");
++  EXPECT_TRUE(place.onUsb);
++  EXPECT_EQ("/sys/devices/pci0000:00/0000:00:14.0", place.pciDevice);
++  // on a USB controller that is no PCI device
++  place = PlaceOf("/sys/devices/platform/soc/dwc3.0/usb1/1-1/1-1:1.0");
++  EXPECT_TRUE(place.onUsb);
++  EXPECT_EQ("", place.pciDevice);
++}
++
++TEST(TestActiveAEFollowDisplay, ASoundCardOfTheGraphicsOrOfTheBoardIsNoUsbOne)
++{
++  using AE::CARD_PLACE::PlaceOf;
++  // the HD Audio controller of an NVIDIA card: the nearest PCI device, not the port above it
++  AE::CARD_PLACE::Place place = PlaceOf("/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.1");
++  EXPECT_FALSE(place.onUsb);
++  EXPECT_EQ("/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.1", place.pciDevice);
++  // a SOF machine driver: a platform device under the controller
++  place = PlaceOf("/sys/devices/pci0000:00/0000:00:1f.3/skl_hda_dsp_generic");
++  EXPECT_FALSE(place.onUsb);
++  EXPECT_EQ("/sys/devices/pci0000:00/0000:00:1f.3", place.pciDevice);
++}
++
++TEST(TestActiveAEFollowDisplay, OnlyTheRootHubOfABusNamesAUsbBus)
++{
++  using AE::CARD_PLACE::IsUsbBus;
++  EXPECT_TRUE(IsUsbBus("usb3"));
++  EXPECT_TRUE(IsUsbBus("usb12"));
++  EXPECT_FALSE(IsUsbBus("usb"));
++  EXPECT_FALSE(IsUsbBus("usb3-port1"));
++  EXPECT_FALSE(IsUsbBus("usbmisc"));
++  EXPECT_FALSE(IsUsbBus("3-2.4"));
++}
+diff --git a/xbmc/cores/AudioEngine/Utils/AECardPlace.h b/xbmc/cores/AudioEngine/Utils/AECardPlace.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..884d5f2b1af5fffec469d77733a9a707e84ff96b
+--- /dev/null
++++ b/xbmc/cores/AudioEngine/Utils/AECardPlace.h
+@@ -0,0 +1,76 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cctype>
++#include <cstddef>
++#include <string>
++#include <string_view>
++
++/*!
++ * Hades: where a sound card is, from the way of its device in sysfs (the link
++ * "/sys/class/sound/card<N>/device" resolved, which CAESinkALSA reads): the nearest PCI device on
++ * that way, and whether a USB bus is on it. Only the path is read here.
++ */
++namespace AE::CARD_PLACE
++{
++//! "0000:01:00.1", as sysfs names a PCI device
++inline bool IsPciAddress(std::string_view name)
++{
++  if (name.size() != 12 || name[4] != ':' || name[7] != ':' || name[10] != '.')
++    return false;
++  for (std::size_t i = 0; i < name.size(); ++i)
++  {
++    if (i != 4 && i != 7 && i != 10 && !std::isxdigit(static_cast<unsigned char>(name[i])))
++      return false;
++  }
++  return true;
++}
++
++//! "usb3": Linux names the root hub of USB bus N "usb<N>" (drivers/usb/core/usb.c, usb_alloc_dev())
++inline bool IsUsbBus(std::string_view name)
++{
++  return name.size() > 3 && name.starts_with("usb") &&
++         name.find_first_not_of("0123456789", 3) == std::string_view::npos;
++}
++
++struct Place
++{
++  std::string pciDevice; //!< the folder of the nearest PCI device; empty where there is none
++  bool onUsb{false}; //!< a USB bus between the device of the card and that PCI device
++};
++
++/*!
++ * The device of an HD Audio card is the controller itself
++ * ("/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.1"); the one of a SOF machine driver is a
++ * platform device under it; the one of a USB sound card is its USB interface (sound/usb/card.c,
++ * snd_card_new(&intf->dev, ...)), under the root hub of its bus and the USB controller
++ * (".../0000:66:00.3/usb5/5-1/5-1:1.0").
++ */
++inline Place PlaceOf(std::string_view device)
++{
++  Place place;
++  while (device.size() > 1)
++  {
++    const std::size_t slash = device.find_last_of('/');
++    if (slash == std::string_view::npos)
++      break;
++    const std::string_view part = device.substr(slash + 1);
++    if (IsUsbBus(part))
++      place.onUsb = true;
++    if (IsPciAddress(part))
++    {
++      place.pciDevice = std::string(device);
++      break;
++    }
++    device = device.substr(0, slash);
++  }
++  return place;
++}
++} // namespace AE::CARD_PLACE
+diff --git a/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h b/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h
+index f0003fd78e22abbc670fe01102a91cfea8bfd0b3..4c6cd4b007a3913b62e9b81c3622b874d425af66 100644
+--- a/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h
++++ b/xbmc/cores/AudioEngine/Utils/AEDeviceInfo.h
+@@ -83,6 +83,9 @@ public:
+   //! Hades: the PCI addresses of the devices that the card's device is a consumer of (the device
+   //! link that the i915 audio component adds from an Intel HD Audio controller to the graphics)
+   std::vector<std::string> m_cardSuppliers;
++  //! Hades: the card is a USB device, a USB sound card (CAESinkALSA, from sysfs): AR glasses on USB-C
++  //! play their sound so (ActiveAE::INTERNAL::UsbOutputOfDisplay())
++  bool m_cardOnUsb{false};
+   //! Hades: whether the PCM of the output has an ELD control, which ALSA gives the PCMs of HDMI
+   //! and DisplayPort outputs: YES, it plays to a graphics output; NO, it does not; UNKNOWN where
+   //! it could not be asked (no card or no PCM device known, or a sink that is not ALSA)

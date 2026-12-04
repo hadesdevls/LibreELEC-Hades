@@ -152,6 +152,89 @@ TEST_F(Sink, FlushWithoutAnOutput)
   EXPECT_LT(longest, 250);
 }
 
+// An output that the sink closed under a paused stream (the pause longer than the time the output is kept alive: with
+// "Off", 10 s after the stream stops, S_TOP_CONFIGURED_IDLE) is opened again by its name in the list of outputs, not
+// by the one the driver gave back as it opened it: ALSA adds its parameters to that one (",AES0=...,AES3=..."), and
+// opened by it they were added again, once more at each long pause, and the friendly name looked up by it was "Device
+// not found"
+TEST_F(Sink, OpenedAgainByItsListedName)
+{
+  TearDown();
+  CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE, 0);
+  SetUp();
+  Device& d = Device::Get();
+  d.renames = true;
+  AEAudioFormat f = Raw(CAEStreamInfo::STREAM_TYPE_TRUEHD, 8);
+  m_stream = m_ae->MakeStream(f, 0, nullptr);
+  ASSERT_TRUE(m_stream);
+  const auto isOpen = [&d]
+  {
+    std::lock_guard<std::mutex> l(d.lock);
+    return d.open;
+  };
+  const auto opens = [&d]
+  {
+    std::lock_guard<std::mutex> l(d.lock);
+    return d.opens;
+  };
+  {
+    RawFeeder feeder(m_stream.get(), 61440, 20, 1000);
+    ASSERT_TRUE(WaitFor([&] { return Heard(); }, 2000));
+    m_stream->Pause();
+    ASSERT_TRUE(WaitFor([&] { return !isOpen(); }, 13000)) << "the output was not closed in the pause";
+    const int before = opens();
+    m_stream->Resume();
+    ASSERT_TRUE(WaitFor([&] { return isOpen() && opens() > before; }, 3000)) << "not opened again";
+  }
+  std::vector<std::string> asked;
+  {
+    std::lock_guard<std::mutex> l(d.lock);
+    asked = d.asked;
+  }
+  printf("  %zu opens:", asked.size());
+  for (const std::string& name : asked)
+    printf(" \"%s\"", name.c_str());
+  printf("\n");
+  EXPECT_GE(asked.size(), 2u);
+  for (const std::string& name : asked)
+    EXPECT_EQ("dev", name) << "an open asked for a name that is not in the list of outputs";
+  EXPECT_EQ(0u, Logged("Device not found"));
+}
+
+// The engine asks whether the device open is still listed when the number of devices changes: by its name in the list
+// it is, and the output is left open (by the name that the driver gave back it never was, and every change closed and
+// opened it). The engine is told the device as the output is configured: a change of device configures it again with
+// the driver that gives back another name.
+TEST_F(Sink, ADeviceCountChangeLeavesTheListedOutputOpen)
+{
+  Device& d = Device::Get();
+  d.renames = true;
+  MakePcm(false);
+  FeedPcm(300);
+  ASSERT_TRUE(WaitFor([&] { return Heard(); }, 2000));
+  const auto opens = [&d]
+  {
+    std::lock_guard<std::mutex> l(d.lock);
+    return d.opens;
+  };
+  const int first = opens();
+  m_ae->DeviceChange();
+  ASSERT_TRUE(WaitFor([&] { FeedPcm(20); return opens() > first; }, 3000)) << "not configured again";
+  FeedPcm(300);
+  const int before = opens();
+  const size_t reopened = Logged("initialize sink");
+  m_ae->DeviceCountChange("FAKE");
+  FeedPcm(800);
+  int after;
+  {
+    std::lock_guard<std::mutex> l(d.lock);
+    after = d.opens;
+  }
+  printf("  opens: %d before the change, %d after it\n", before, after);
+  EXPECT_EQ(before, after) << "the output was closed and opened again";
+  EXPECT_EQ(reopened, Logged("initialize sink"));
+}
+
 // the error of the sync that the engine tells is the one that there is, TrueHD or not
 TEST_F(Sink, SyncErrorIsTheRealOne)
 {

@@ -4,6 +4,41 @@ The versions of LibreELEC Hades. Before 1.0 RC1 there were only private test bui
 
 Patch numbers are those of the version in whose section they appear. In 1.0 the patches of Hades were numbered again in the order in which they apply, so a number in an older section may name another patch today.
 
+## 1.3.2
+
+1.3.2 is a small release of fixes for what 1.3.1 left behind: a display or AV receiver plugged into another output while Kodi runs, the HDR signal of the menus after a Dolby Vision video on AMD and Intel graphics, passthrough sound after a long pause, the check of the Dolby Vision output with displays that offer Low-Latency only, and, on AR glasses, the menus in 3D after a video stops and the sound over USB. The black adjustment of Dolby Vision says where it acts and gets test patterns of its own, and 3D modes and picture subtitles at the top of the screen are clearer. The base is that of 1.3.1.
+
+### What's new for you
+
+- **A display or AV receiver plugged into another output of the graphics card while Kodi runs is now found without a restart,** sound included (issue #43).
+- **The menus after Dolby Vision on AMD and Intel graphics:** after a Dolby Vision video opened while an HDR10 video was paused, the menus no longer keep the HDR10 signal of that video.
+- **Stopping a Dolby Vision video with sound on AMD graphics no longer waits a second** for its sound to close.
+- **Passthrough sound after a long pause** opens its output again by its own name, instead of a name that grew with every such pause, and a change in the list of sound devices no longer closes and reopens the output that is playing.
+- ***Check the Dolby Vision output*** now also works with displays, or devices in between, that offer Dolby Vision Low-Latency only.
+- **Holding Start on a game controller inside the player information** now does what pressing O again does on a keyboard.
+- **Black adjustment (Dolby Vision)** (issue #37): its help now says where it acts (usually only on videos mastered brighter than the peak your TV declares for Dolby Vision), that some TVs apply it only with a level 5 block, and that the same value does not move every film the same way. `kodi.log` says when it most likely cannot act on a video.
+- **New test patterns, *Dolby Vision black*** (*Settings > System > Picture calibration > Show test patterns*): PLUGE, black clipping and steps near black from 0.005 to 1 cd/m², in Dolby Vision mastered for 4000 cd/m², so that a TV maps them and applies the black adjustment (issue #37).
+- **3D on AR glasses** (issue #47): stopping a video on glasses switched to 3D no longer leaves the menus as one wide picture across both eyes, and the next 3D video plays in 3D again.
+- **Sound on AR glasses:** glasses on USB-C that play their sound through a USB sound card of their own, such as the Xreal Air, now get the sound when they are the display in use, as a TV on HDMI does. An output you chose in the settings keeps the sound while its device is there.
+- **3D** (issue #33): in the list of 3D modes and in the choice when a 3D video starts, *Same as movie* says when a side-by-side video goes to the display as frame packing, and the 3D settings of the video name its layout, such as *Side by side*, instead of the name Kodi stores.
+- **Subtitles inside the picture** (issue #40): picture subtitles that a disc places at the top, such as signs, now go just under the black bar above the picture, as those at the bottom go just above the bar under it.
+- **The A/V figure in `kodi.log`** says the audio offset of the video and the video latency of `advancedsettings.xml` that it includes, so that an offset set for a projector or a receiver is not taken for a fault of the sync.
+- **No error line at the start when SSH is on:** the announcement of SSH and SFTP on the network is no longer read while it is being written.
+- **With the diagnostics on,** the start of a C-Media CMI8788 sound card (ASUS Xonar) is written to the log step by step, so that a PC that stops there shows where (issue #14).
+
+### Details
+
+- The Kodi changes of this version are `kodi-9019` to `kodi-9031` in `projects/Generic/patches/kodi/x86-3`: the HDR metadata given back at the end of native Dolby Vision, and the end of the HDR signalling asked for again, with a line in the log when it goes out after the driver refused it (`kodi-9019`, `kodi-9020`); the other outputs probed after a hot-plug event (`kodi-9021`); sound (`kodi-9022`, `kodi-9023`); the A/V line (`kodi-9024`); the game controller (`kodi-9025`); the black adjustment and its test patterns (`kodi-9026`, `kodi-9027`); the names of 3D (`kodi-9028`); subtitles at the top (`kodi-9029`); the menus after a stop on AR glasses in 3D (`kodi-9030`); the sound of AR glasses on USB-C, the USB sound card that has the name of the display in use (`kodi-9031`).
+- `linux-9809`: with the diagnostics on, the driver of the CMI8788 logs each step of the start of the card.
+- `hades-diag`: the output check measures the Low-Latency form where the display offers only that (`output-check.c`).
+- `hades-patterns`: the new file `hades-patterns-dv81-black.mkv`; the other patterns are byte for byte as in 1.3.1.
+- `avahi`: `avahi-announce.conf` copies each announcement under a hidden name and renames it into place.
+- `tools/regress` gained the tests of each change, each proven by a mutant that must make it fail.
+
+### Credits
+
+- Thank you to aeiouy12 for issues #43 and #44; to Ryudoadema for the game controller in the player information; to wright96d for issues #37 and #40; to Khazar321 for issues #33 and #14; to NTM-3D for issue #47 and the sound of AR glasses; to fandangos for the measurements of how TVs take level 5 and the trim offset.
+
 ## 1.3.1
 
 1.3.1 is mainly a release of fixes, for what 1.3 left behind: native Dolby Vision kept away by a false result of the output check, a stall when the display is detected again as a Dolby Vision video starts, frame packing on NVIDIA graphics for the next 3D video, 3D on AR glasses, interlaced 3D and Dolby Vision on NVIDIA graphics with the 580 driver, and the first moments of passthrough sound. Black bars of Dolby Vision under subtitles no longer flicker between grey and black, AV1 videos get the Dolby Vision features of HEVC videos, and the NVIDIA driver, LLVM and libplacebo are updated.

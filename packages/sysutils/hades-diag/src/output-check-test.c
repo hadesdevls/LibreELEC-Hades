@@ -1060,6 +1060,94 @@ static void test_fn(void)
 	}
 }
 
+/*
+ * The form of the tunnel that is measured (oc_form_search()), on a model of the driver: each form takes a mode or
+ * refuses every one, with the bits of DVBRIDGE_REFUSED that it gives. The report of a display that offers Dolby
+ * Vision Low-Latency only (a device between the card and the display, amdgpu): "refused: edid", and no measure.
+ * With -DOLD_RULE the search is the one before (the Standard form alone): the case of that display must fail there.
+ */
+#define BIT_EDID (1ULL << 0)
+#define BIT_OTHER (1ULL << 3)
+struct form_model {
+	bool takes[OC_FORMS];
+	uint64_t refuses[OC_FORMS];
+	unsigned int modes;
+	unsigned int calls[OC_FORMS];
+};
+
+static struct oc_pass form_pass(void *ctx, enum oc_form form)
+{
+	struct form_model *d = ctx;
+	struct oc_pass p = {.taken = d->takes[form] && d->modes > 0, .tried = d->modes};
+
+	d->calls[form]++;
+	if (!p.taken && d->modes)
+		p.refused = d->refuses[form];
+	return p;
+}
+
+static enum oc_form form_search(bool has_ll, uint64_t edid_bit, struct form_model *d, struct oc_pass passes[OC_FORMS])
+{
+#ifdef OLD_RULE
+	(void)has_ll;
+	(void)edid_bit;
+	memset(passes, 0, sizeof(*passes) * OC_FORMS);
+	passes[OC_FORM_STANDARD] = form_pass(d, OC_FORM_STANDARD);
+	return passes[OC_FORM_STANDARD].taken ? OC_FORM_STANDARD : OC_FORM_NONE;
+#else
+	return oc_form_search(has_ll, edid_bit, form_pass, d, passes);
+#endif
+}
+
+static void test_form(void)
+{
+	struct oc_pass passes[OC_FORMS];
+	enum oc_form f;
+
+	{ /* a display with Standard Dolby Vision: measured so, as before, and nothing else is tried */
+		struct form_model d = {.takes = {true, true}, .modes = 16};
+		f = form_search(true, BIT_EDID, &d, passes);
+		CHECK(f == OC_FORM_STANDARD && d.calls[OC_FORM_LOW_LATENCY] == 0, "Standard: form %d, %u passes in LL", f,
+		      d.calls[OC_FORM_LOW_LATENCY]);
+	}
+	{ /* the report: a display that offers Low-Latency only; the driver has that form */
+		struct form_model d = {.takes = {false, true}, .refuses = {BIT_EDID, 0}, .modes = 16};
+		f = form_search(true, BIT_EDID, &d, passes);
+		CHECK(f == OC_FORM_LOW_LATENCY, "Low-Latency only: measured in the Low-Latency form (form %d)", f);
+		CHECK(passes[OC_FORM_STANDARD].refused == BIT_EDID && passes[OC_FORM_LOW_LATENCY].taken,
+		      "Low-Latency only: the Standard refusal kept for the report, the Low-Latency pass taken");
+		CHECK(strcmp(oc_form_name(f), "Low-Latency") == 0, "the name of the form: %s", oc_form_name(f));
+	}
+	{ /* ... with a driver that has no Low-Latency form: not tried, no measure (the report says why) */
+		struct form_model d = {.takes = {false, true}, .refuses = {BIT_EDID, 0}, .modes = 16};
+		f = form_search(false, BIT_EDID, &d, passes);
+		CHECK(f == OC_FORM_NONE && d.calls[OC_FORM_LOW_LATENCY] == 0, "no LL in the driver: form %d, %u LL passes",
+		      f, d.calls[OC_FORM_LOW_LATENCY]);
+	}
+	{ /* a display with no Dolby Vision at all: both forms refused for it, both reasons kept */
+		struct form_model d = {.refuses = {BIT_EDID, BIT_EDID}, .modes = 16};
+		f = form_search(true, BIT_EDID, &d, passes);
+		CHECK(f == OC_FORM_NONE && passes[OC_FORM_LOW_LATENCY].tried == 16 &&
+			      passes[OC_FORM_LOW_LATENCY].refused == BIT_EDID,
+		      "no Dolby Vision: form %d, the Low-Latency pass tried and refused", f);
+	}
+	{ /* refused for another reason than the display (the same checks of the tunnel): the other form is not tried */
+		struct form_model d = {.takes = {false, true}, .refuses = {BIT_OTHER, 0}, .modes = 16};
+		f = form_search(true, BIT_EDID, &d, passes);
+		CHECK(f == OC_FORM_NONE && d.calls[OC_FORM_LOW_LATENCY] == 0, "another reason: form %d, %u LL passes", f,
+		      d.calls[OC_FORM_LOW_LATENCY]);
+	}
+	{ /* no mode to try, or a kernel without the reasons (no "edid" bit): nothing more is tried */
+		struct form_model d = {.takes = {false, true}, .refuses = {BIT_EDID, 0}, .modes = 0};
+		f = form_search(true, BIT_EDID, &d, passes);
+		CHECK(f == OC_FORM_NONE && d.calls[OC_FORM_LOW_LATENCY] == 0 && passes[OC_FORM_STANDARD].tried == 0,
+		      "no mode: form %d", f);
+		struct form_model e = {.takes = {false, true}, .refuses = {BIT_EDID, 0}, .modes = 16};
+		f = form_search(true, 0, &e, passes);
+		CHECK(f == OC_FORM_NONE && e.calls[OC_FORM_LOW_LATENCY] == 0, "no reasons: form %d", f);
+	}
+}
+
 int main(void)
 {
 	struct options corrupt = {.corrupt_c0 = true}, skip = {.skip_bit = true}, retry = {.force_retry = true};
@@ -1069,6 +1157,7 @@ int main(void)
 	test_pictures();
 	test_edges();
 	test_fn();
+	test_form();
 
 	/* One CRC-32 over the output */
 	judge("crc32 identity", C_CRC32, P_IDENTITY, NULL, OC_EXACT, 0, 0, NULL);

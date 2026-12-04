@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:10:47 +0000
+Subject: [PATCH] [Hades][audio] A flush while the display is lost leaves the
+ engine suspended
+
+FreeStream() does not wait for the engine while it is suspended: a
+suspended engine reads no message of its streams until the display is
+back, and the caller waited a whole second for nothing. It asks the
+engine's figures (CEngineStats::IsSuspended()), and those said "not
+suspended" after any flush of the only stream: FlushEngine() resets the
+figures of the output (CEngineStats::Reset()), and the reset cleared the
+suspension with them, while the engine stayed suspended.
+
+At the end of native Dolby Vision the window system tells the loss of
+the display before the player closes its streams, and the player flushes
+its audio before it frees the stream. On amdgpu that order is every stop
+of a Dolby Vision video with sound: "CActiveAE::FreeStream - failed"
+after a second, with the stream freed only after the display was back
+(two reports of 2026-12-04, RX 7800 XT; the engine was not held by
+anything: its next line is the one it writes as the display comes back).
+
+The suspension is the engine's state: a reset of the figures leaves it,
+and the engine clears it where it opens its output again (Configure(),
+before the flush that cleared it until now) and where it leaves
+AE_TOP_CONFIGURED_SUSPEND, as before. The other readers of
+IsSuspended() (MakeStream(), the video player's audio when it closes or
+makes its stream) now also see a suspension that a flush came into.
+
+Fixes: 98766b40d0f6 ("VideoPlayer: a video that closes while the display is reset does not hold the interface")
+---
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 11 ++++++++++-
+ xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h   |  5 ++++-
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index c78c6aa098f830e1412eab46fb52df7f437ab59d..ada5d47a309db967be5221fe18c12c8c0a6f4545 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -150,7 +150,13 @@ void CEngineStats::Reset(unsigned int sampleRate, bool pcm)
+   m_bufferedSamples = 0;
+   m_sinkOwnPending = 0.0;
+   m_silenceHeld = false;
+-  m_suspended = false;
++  // Hades: not m_suspended: a reset of the figures of the output is no end of a suspension. A flush
++  // of the only stream resets them (FlushEngine()), and the player flushes its audio as it closes a
++  // video: while the display was lost for the end of native Dolby Vision, the engine stayed
++  // suspended and read no message of its streams, but said that it was not, and FreeStream() waited
++  // its second for an answer that came after the display was back ("FreeStream - failed"). The
++  // engine says that it is no longer suspended where it opens its output again (Configure()) and
++  // where it leaves AE_TOP_CONFIGURED_SUSPEND.
+   m_pcmOutput = pcm;
+ }
+ 
+@@ -1651,6 +1657,9 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+     // (Hades: as what the streams have, below)
+     for (CActiveAEStream* stream : m_streams)
+       DropRawHold(stream, "the output is opened again");
++    // (Hades: the output is opened again: no longer suspended, as Kodi had it with the flush below,
++    // CEngineStats::Reset())
++    m_stats.SetSuspended(false);
+     FlushEngine();
+     m_sinkInitFailed = !InitSink();
+     if (m_sinkInitFailed)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 9848aba151e224b05cdccb3a65b57e0d70ac0d1f..ded8c54d391c5bf0f073eab6e367874502c9559c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -273,7 +273,10 @@ protected:
+   //! Hades: GetDelayHoldingSilence(), with m_lock held
+   void GetDelayLocked(AEDelayStatus& status);
+   bool m_silenceHeld{false};
+-  bool m_suspended;
++  //! whether the engine is suspended (AE_TOP_CONFIGURED_SUSPEND: it reads no message of its streams
++  //! until it is back). Hades: set and cleared by the engine as it suspends and as it is configured
++  //! again, not by Reset(), see there
++  bool m_suspended{false};
+   AEAudioFormat m_sinkFormat;
+   bool m_pcmOutput;
+   bool m_sinkNeedIecPack{false};

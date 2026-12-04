@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:29:59 +0000
+Subject: [PATCH] [Hades][DVBridge] Black adjustment: say where it acts, and
+ when it most likely cannot
+
+Users of the black adjustment of standard Dolby Vision found that it moves
+some videos and not others (issue #37). The TV applies it through the
+trims of the metadata, and a TV that maps the picture itself maps, and
+applies trims to, only a video mastered brighter than its own target: a
+TV that declares 1200 cd/m2 moved a demo mastered for 4000 and none of
+the films of 1000. Some TVs apply the trim offset only with a level 5
+block. The help said that a negative value lowers a lifted black, which
+holds only where the TV applies it.
+
+The help now says that it acts only on videos mastered brighter than the
+peak the TV declares for Dolby Vision, that some TVs need a level 5
+block, that the same value does not move every film the same way, and
+points to the patterns "Dolby Vision black"; the Spanish of Estuary too.
+
+Once a video, where the adjustment is on, kodi.log says in the line after
+the blocks sent when it most likely cannot act (DVBlackStep.h,
+WhyNotActing()): the video's mastering display (source_max_pq of its RPU)
+is not brighter than the peak that the TV declares in its Dolby VSVDB,
+with both in cd/m2, or no level 5 block is sent. The peak is the one the
+TV declares, taken before a peak set by hand for the content mapping;
+the TV's own target may be higher, which only makes the line surer.
+Nothing is said where the peak or the mastering display is not known.
+Nothing changes in what is sent.
+
+Fixes: 7e3b7fa ([Hades][DVBridge] A black adjustment for standard Dolby Vision output, off by default)
+---
+ .../resources/strings.po                      |  2 +-
+ .../resource.language.en_gb/strings.po        |  2 +-
+ .../resource.language.es_ar/strings.po        |  4 +-
+ .../resource.language.es_es/strings.po        |  4 +-
+ .../resource.language.es_mx/strings.po        |  4 +-
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |  2 +-
+ .../VideoPlayer/VideoRenderers/DVBlackStep.h  | 53 +++++++++++++++++++
+ .../VideoRenderers/DVBridgeGLES.cpp           | 40 +++++++++++++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  6 ++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  4 +-
+ 10 files changed, 108 insertions(+), 13 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/DVBlackStep.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 5dc99de6c70f9abe5e7d3714e74486883c6f3551..26cb832f227e12141c758dd2477bcf7f594b370f 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -28192,7 +28192,7 @@ msgstr ""
+ #. Hades: help of setting "videoscreen.hadesdvblackstep"; translated in Estuary (#55833)
+ #: system/settings/settings.xml
+ msgctxt "#63833"
+-msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. It usually acts only on videos mastered brighter than the peak your TV declares for Dolby Vision: a TV maps those, and applies the trims and this offset to them; a film mastered at 1000 cd/m² on a TV that declares as much or more is usually shown as it is, and nothing changes. Some TVs apply it only when the metadata carry a level 5 block (the active area), which Hades sends unless its setting leaves it out. The same value does not move every film the same way: the TV applies it through each film's own trims. kodi.log says when it most likely cannot act on a video. One way to set it: lower the TV's brightness until black is black, then raise this in small steps, such as 8, 16 or 32, until the detail near black is back, on a dark scene or on the test patterns \"Dolby Vision black\" (Show test patterns). 0, the default: the metadata as the video has them. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: label of setting "videoscreen.hadesdvavibt2020"; translated in Estuary (#54381)
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 95bf371b5123870534f4dc1e5beb56691b195847..13370234182f22322546738929d586d3c2860622 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -5483,7 +5483,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades, help of setting "videoscreen.hadesdvblackstep"; the core string #63833
+ msgctxt "#55833"
+-msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. It usually acts only on videos mastered brighter than the peak your TV declares for Dolby Vision: a TV maps those, and applies the trims and this offset to them; a film mastered at 1000 cd/m² on a TV that declares as much or more is usually shown as it is, and nothing changes. Some TVs apply it only when the metadata carry a level 5 block (the active area), which Hades sends unless its setting leaves it out. The same value does not move every film the same way: the TV applies it through each film's own trims. kodi.log says when it most likely cannot act on a video. One way to set it: lower the TV's brightness until black is black, then raise this in small steps, such as 8, 16 or 32, until the detail near black is back, on a dark scene or on the test patterns \"Dolby Vision black\" (Show test patterns). 0, the default: the metadata as the video has them. Takes effect from the next video."
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index bfd814cb612330a185b246aa2aa117415dde9773..fd5dc215a997c709123eaf76dbd76c5e9aae3cfd 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -5289,8 +5289,8 @@ msgstr "Ajuste del negro (Dolby Vision)"
+ #: system/settings/settings.xml
+ #. Hades, help of setting "videoscreen.hadesdvblackstep"; the core string #63833
+ msgctxt "#55833"
+-msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
+-msgstr "Para expertos. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): mueve el negro de la imagen tantos pasos como indiques, sumados al desplazamiento (trim offset) de los metadatos que recibe la tele (cada bloque de nivel 2, y el bloque de nivel 8 del video si lo tiene; un fotograma sin ninguno de los dos recibe un bloque de nivel 2 neutro para el pico de tu tele, solo con este desplazamiento). Los píxeles no cambian. Para qué sirve: en una tele cuyo negro de Dolby Vision sale levantado, un valor negativo lo baja; o bajá el brillo de la tele hasta que el negro sea negro y luego subí este valor hasta que vuelva el detalle cerca del negro. Cómo aplica el desplazamiento lo decide la tele: probá pasos pequeños, como 8, 16 o 32, en una escena oscura. 0, lo predeterminado: los metadatos como los trae el video. Se aplica desde el siguiente video."
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. It acts only on videos mastered brighter than the peak your TV declares for Dolby Vision: a TV maps those, and applies the trims and this offset to them; a film mastered at 1000 cd/m² on a TV that declares as much or more is shown as it is, and nothing changes. Some TVs apply it only when the metadata carry a level 5 block (the active area), which Hades sends unless its setting leaves it out. The same value does not move every film the same way: the TV applies it through each film's own trims. kodi.log says when it most likely cannot act on a video. One way to set it: lower the TV's brightness until black is black, then raise this in small steps, such as 8, 16 or 32, until the detail near black is back, on a dark scene or on the test patterns \"Dolby Vision black\" (Show test patterns). 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgstr "Para expertos. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): mueve el negro de la imagen tantos pasos como indiques, sumados al desplazamiento (trim offset) de los metadatos que recibe la tele (cada bloque de nivel 2, y el bloque de nivel 8 del video si lo tiene; un fotograma sin ninguno de los dos recibe un bloque de nivel 2 neutro para el pico de tu tele, solo con este desplazamiento). Los píxeles no cambian. Normalmente solo actúa en videos masterizados con más brillo que el pico que tu tele declara para Dolby Vision: la tele mapea esos y les aplica los trims y este desplazamiento; una película masterizada a 1000 cd/m² en una tele que declara eso o más normalmente se muestra tal cual y no cambia nada. Algunas teles solo lo aplican cuando los metadatos llevan un bloque de nivel 5 (el área activa), que Hades envía salvo que su ajuste lo quite. El mismo valor no mueve igual todas las películas: la tele lo aplica a través de los trims de cada una. El registro (kodi.log) dice cuándo lo más probable es que no pueda actuar en un video. Una forma de ajustarlo: bajá el brillo de la tele hasta que el negro sea negro y luego subí este valor en pasos pequeños, como 8, 16 o 32, hasta que vuelva el detalle cerca del negro, en una escena oscura o en los patrones de prueba «Negro de Dolby Vision» (Mostrar patrones de prueba). 0, lo predeterminado: los metadatos como los trae el video. Se aplica desde el siguiente video."
+ 
+ #: system/settings/settings.xml
+ #. Hades, label of setting "videoscreen.hadesdvavibt2020"; the core string #62361
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index d6e819aada69cfa3e57cf6cca0db3604bc9d1c90..082873e0e38141f01cf30df55f0e53762e08b0a0 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -5297,8 +5297,8 @@ msgstr "Ajuste del negro (Dolby Vision)"
+ #: system/settings/settings.xml
+ #. Hades, help of setting "videoscreen.hadesdvblackstep"; the core string #63833
+ msgctxt "#55833"
+-msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
+-msgstr "Para expertos. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): mueve el negro de la imagen tantos pasos como indiques, sumados al desplazamiento (trim offset) de los metadatos que recibe la tele (cada bloque de nivel 2, y el bloque de nivel 8 del vídeo si lo tiene; un fotograma sin ninguno de los dos recibe un bloque de nivel 2 neutro para el pico de tu tele, solo con este desplazamiento). Los píxeles no cambian. Para qué sirve: en una tele cuyo negro de Dolby Vision sale levantado, un valor negativo lo baja; o baja el brillo de la tele hasta que el negro sea negro y luego sube este valor hasta que vuelva el detalle cerca del negro. Cómo aplica el desplazamiento lo decide la tele: prueba pasos pequeños, como 8, 16 o 32, en una escena oscura. 0, lo predeterminado: los metadatos como los trae el vídeo. Se aplica desde el siguiente vídeo."
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. It acts only on videos mastered brighter than the peak your TV declares for Dolby Vision: a TV maps those, and applies the trims and this offset to them; a film mastered at 1000 cd/m² on a TV that declares as much or more is shown as it is, and nothing changes. Some TVs apply it only when the metadata carry a level 5 block (the active area), which Hades sends unless its setting leaves it out. The same value does not move every film the same way: the TV applies it through each film's own trims. kodi.log says when it most likely cannot act on a video. One way to set it: lower the TV's brightness until black is black, then raise this in small steps, such as 8, 16 or 32, until the detail near black is back, on a dark scene or on the test patterns \"Dolby Vision black\" (Show test patterns). 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgstr "Para expertos. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): mueve el negro de la imagen tantos pasos como indiques, sumados al desplazamiento (trim offset) de los metadatos que recibe la tele (cada bloque de nivel 2, y el bloque de nivel 8 del vídeo si lo tiene; un fotograma sin ninguno de los dos recibe un bloque de nivel 2 neutro para el pico de tu tele, solo con este desplazamiento). Los píxeles no cambian. Normalmente solo actúa en vídeos masterizados con más brillo que el pico que tu tele declara para Dolby Vision: la tele mapea esos y les aplica los trims y este desplazamiento; una película masterizada a 1000 cd/m² en una tele que declara eso o más normalmente se muestra tal cual y no cambia nada. Algunas teles solo lo aplican cuando los metadatos llevan un bloque de nivel 5 (el área activa), que Hades envía salvo que su ajuste lo quite. El mismo valor no mueve igual todas las películas: la tele lo aplica a través de los trims de cada una. El registro (kodi.log) dice cuándo lo más probable es que no pueda actuar en un vídeo. Una forma de ajustarlo: baja el brillo de la tele hasta que el negro sea negro y luego sube este valor en pasos pequeños, como 8, 16 o 32, hasta que vuelva el detalle cerca del negro, en una escena oscura o en los patrones de prueba «Negro de Dolby Vision» (Mostrar patrones de prueba). 0, lo predeterminado: los metadatos como los trae el vídeo. Se aplica desde el siguiente vídeo."
+ 
+ #: system/settings/settings.xml
+ #. Hades, label of setting "videoscreen.hadesdvavibt2020"; the core string #62361
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 7668f6123ce45c8bb1ca619dddd8201aedb2af44..59bb8a9d235d137977aa5f93a571bbf6711656fb 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -5297,8 +5297,8 @@ msgstr "Ajuste del negro (Dolby Vision)"
+ #: system/settings/settings.xml
+ #. Hades, help of setting "videoscreen.hadesdvblackstep"; the core string #63833
+ msgctxt "#55833"
+-msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. What it is for: on a TV whose Dolby Vision black is lifted, a negative value lowers it; or lower the TV's brightness until black is black, then raise this until the detail near black is back. How the TV applies the offset is up to the TV: try small steps, such as 8, 16 or 32, on a dark scene. 0, the default: the metadata as the video has them. Takes effect from the next video."
+-msgstr "Para expertos. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): mueve el negro de la imagen tantos pasos como indiques, sumados al desplazamiento (trim offset) de los metadatos que recibe la tele (cada bloque de nivel 2, y el bloque de nivel 8 del video si lo tiene; un fotograma sin ninguno de los dos recibe un bloque de nivel 2 neutro para el pico de tu tele, solo con este desplazamiento). Los píxeles no cambian. Para qué sirve: en una tele cuyo negro de Dolby Vision sale levantado, un valor negativo lo baja; o baja el brillo de la tele hasta que el negro sea negro y luego sube este valor hasta que vuelva el detalle cerca del negro. Cómo aplica el desplazamiento lo decide la tele: prueba pasos pequeños, como 8, 16 o 32, en una escena oscura. 0, lo predeterminado: los metadatos como los trae el video. Se aplica desde el siguiente video."
++msgid "For experts. With Dolby Vision that your TV maps itself (standard, not Low-Latency): moves the black of the picture by this many steps, added to the trim offset of the metadata the TV is sent (every level 2 block, and the video's level 8 block where it has one; a frame with neither gets a neutral level 2 block for your TV's peak with only this offset). The pixels are not changed. It acts only on videos mastered brighter than the peak your TV declares for Dolby Vision: a TV maps those, and applies the trims and this offset to them; a film mastered at 1000 cd/m² on a TV that declares as much or more is shown as it is, and nothing changes. Some TVs apply it only when the metadata carry a level 5 block (the active area), which Hades sends unless its setting leaves it out. The same value does not move every film the same way: the TV applies it through each film's own trims. kodi.log says when it most likely cannot act on a video. One way to set it: lower the TV's brightness until black is black, then raise this in small steps, such as 8, 16 or 32, until the detail near black is back, on a dark scene or on the test patterns \"Dolby Vision black\" (Show test patterns). 0, the default: the metadata as the video has them. Takes effect from the next video."
++msgstr "Para expertos. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): mueve el negro de la imagen tantos pasos como indiques, sumados al desplazamiento (trim offset) de los metadatos que recibe la tele (cada bloque de nivel 2, y el bloque de nivel 8 del video si lo tiene; un fotograma sin ninguno de los dos recibe un bloque de nivel 2 neutro para el pico de tu tele, solo con este desplazamiento). Los píxeles no cambian. Normalmente solo actúa en videos masterizados con más brillo que el pico que tu tele declara para Dolby Vision: la tele mapea esos y les aplica los trims y este desplazamiento; una película masterizada a 1000 cd/m² en una tele que declara eso o más normalmente se muestra tal cual y no cambia nada. Algunas teles solo lo aplican cuando los metadatos llevan un bloque de nivel 5 (el área activa), que Hades envía salvo que su ajuste lo quite. El mismo valor no mueve igual todas las películas: la tele lo aplica a través de los trims de cada una. El registro (kodi.log) dice cuándo lo más probable es que no pueda actuar en un video. Una forma de ajustarlo: baja el brillo de la tele hasta que el negro sea negro y luego sube este valor en pasos pequeños, como 8, 16 o 32, hasta que vuelva el detalle cerca del negro, en una escena oscura o en los patrones de prueba «Negro de Dolby Vision» (Mostrar patrones de prueba). 0, lo predeterminado: los metadatos como los trae el video. Se aplica desde el siguiente video."
+ 
+ #: system/settings/settings.xml
+ #. Hades, label of setting "videoscreen.hadesdvavibt2020"; the core string #62361
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index 94b65aacf5ecfc7fae100bbd889e85e603eaf2bf..e39def186643003d9eab79064ee5f77afd70e6a5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -79,7 +79,7 @@ if(ENABLE_DVBRIDGE)
+   file(READ "${DVBRIDGE_SOURCE_DIR}/pack_gles300.frag" DVBRIDGE_FRAGMENT_SOURCE)
+   configure_file(DVBridgeShaders.h.in DVBridgeShaders.h @ONLY)
+   list(APPEND SOURCES DVBridgeGLES.cpp)
+-  list(APPEND HEADERS DVBridgeGLES.h DVBridgeLayers.h UpscalerChoice.h)
++  list(APPEND HEADERS DVBridgeGLES.h DVBridgeLayers.h DVBlackStep.h UpscalerChoice.h)
+ endif()
+ 
+ core_add_library(videorenderers)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBlackStep.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBlackStep.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdec6ad4565b0d5f57d8594df08270ff0bb578fd
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBlackStep.h
+@@ -0,0 +1,53 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI::DVBRIDGE::BLACK
++{
++/*!
++ * \brief (Hades) Why the black adjustment of standard Dolby Vision output (videoscreen.hadesdvblackstep,
++ * issue #37) most likely cannot act on a video, for the line of kodi.log that says so once a video
++ * (CDVBridgeGLES::Prepare()). The adjustment moves the trim offset of the metadata the TV is sent, and a TV
++ * that maps the picture itself applies trims only where it maps:
++ *  - MASTER_NOT_ABOVE: the video's mastering display (source_max_pq of its RPU) is not brighter than the peak
++ *    that the TV declares for Dolby Vision (its Dolby VSVDB): a TV maps, and applies trims to, only a video
++ *    mastered brighter than its own target. That target may be higher than what the TV declares, which only
++ *    makes this the surer. (A Hisense that declares 1200 cd/m2: the adjustment moved a demo mastered for 4000
++ *    cd/m2 and none of the films of 1000.)
++ *  - NO_L5: no level 5 block is sent: some TVs apply the trim offset only with one (fandangos' measurements on
++ *    an LG C1 and a MediaTek TV).
++ * Neither is measured on every TV: kodi.log says "most likely". NONE where the adjustment is off, and where
++ * what decides is not known (no peak declared, no mastering display read).
++ */
++enum Why : unsigned int
++{
++  NONE = 0,
++  MASTER_NOT_ABOVE = 1,
++  NO_L5 = 2,
++};
++
++/*!
++ * \param step the black step in use (0: off)
++ * \param declaredPeakPq the peak that the TV declares, a 12-bit PQ level from its Dolby VSVDB (0: not known);
++ *        not a peak set by hand for the content mapping (videoscreen.hadesdvcm40manual), which is not the TV's
++ * \param sourceMaxPq source_max_pq of the video's RPU (a 12-bit PQ level; negative: not read)
++ * \param l5Sent a level 5 block is among the blocks sent
++ */
++constexpr unsigned int WhyNotActing(int step, unsigned int declaredPeakPq, int sourceMaxPq, bool l5Sent)
++{
++  if (step == 0)
++    return NONE;
++  unsigned int why = NONE;
++  if (declaredPeakPq > 0 && sourceMaxPq >= 0 && static_cast<unsigned int>(sourceMaxPq) <= declaredPeakPq)
++    why |= MASTER_NOT_ABOVE;
++  if (!l5Sent)
++    why |= NO_L5;
++  return why;
++}
++} // namespace KODI::DVBRIDGE::BLACK
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 14223ef4029a2f7da184455b02da3ea8e5c5be43..defbb0d168b6a3ebb5984dbb82f42c8cb95a8ce5 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -10,6 +10,8 @@
+  */
+ #include "DVBridgeGLES.h"
+ 
++#include "DVBlackStep.h"
++
+ #include "DVBridgeLayers.h"
+ #include "DVBridgeShaders.h"
+ #include "DVShaderCacheKey.h"
+@@ -1113,6 +1115,39 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+                                     : std::string());
+         CLog::Log(LOGINFO, "DVBridge: the display is sent the metadata blocks of levels {}{}",
+                   levels.empty() ? std::string("(none)") : levels, form);
++        // Hades: the black adjustment on, where it most likely cannot act on this video: why, once a
++        // video (DVBlackStep.h, issue #37)
++        bool l5Sent = false;
++        for (unsigned int i = 0; i < static_cast<unsigned int>(m_pendingDetail.sentCount) &&
++                                 i < static_cast<unsigned int>(PresentedDetail::MAX_BLOCKS);
++             ++i)
++          l5Sent = l5Sent || m_pendingDetail.sent[i] == 5;
++        namespace BLACK = KODI::DVBRIDGE::BLACK;
++        const unsigned int why = BLACK::WhyNotActing(reading.black_step, m_declaredPeakPq,
++                                                     m_pendingDetail.source[1], l5Sent);
++        if (why != BLACK::NONE)
++          CLog::Log(
++              LOGINFO, "DVBridge: the black adjustment ({:+d}) most likely does not act on this video: {}{}{}",
++              reading.black_step,
++              why & BLACK::MASTER_NOT_ABOVE
++                  ? StringUtils::Format(
++                        "it is mastered for {:.0f} cd/m2 (the peak of the mastering display of its metadata), "
++                        "and the TV declares a peak of {:.0f} cd/m2 for Dolby Vision; a TV that maps the picture "
++                        "itself maps, and applies the trims and the adjustment to, only a video mastered brighter "
++                        "than its own target, which may be even higher than it declares",
++                        dvbridge_trim_pq_to_nits(m_pendingDetail.source[1] / 4095.0),
++                        dvbridge_trim_pq_to_nits(m_declaredPeakPq / 4095.0))
++                  : std::string(),
++              (why & BLACK::MASTER_NOT_ABOVE) && (why & BLACK::NO_L5) ? "; and " : "",
++              why & BLACK::NO_L5
++                  ? std::string(m_l5Form == DVBRIDGE_L5_NONE
++                                    ? "no level 5 block is sent (the setting of the level 5 block leaves it out), "
++                                      "and some TVs apply the trim offset only with one (as reported for an LG C1 "
++                                      "and a MediaTek TV)"
++                                    : "no level 5 block is sent (the metadata of this video have none), and some "
++                                      "TVs apply the trim offset only with one (as reported for an LG C1 and a "
++                                      "MediaTek TV)")
++                  : std::string());
+       }
+       m_reportedFrame = true;
+     }
+@@ -2297,10 +2332,13 @@ void CDVBridgeGLES::UseMmrTableSetting()
+ // Hades: and as the setting of the content mapping v4.0 asks (videoscreen.hadesdvcm40,
+ // UseContentMapping()): as in the video (the default), that default part added, the same decided
+ // once a stream where the master is brighter than the display, or the v2.9 part only.
+-void CDVBridgeGLES::UseContentMapping(int mode, unsigned int displayPeakPq)
++void CDVBridgeGLES::UseContentMapping(int mode,
++                                      unsigned int displayPeakPq,
++                                      unsigned int declaredPeakPq)
+ {
+   m_cm40Mode = mode >= DVBRIDGE_CM40_AS_GIVEN && mode <= DVBRIDGE_CM40_AUTO_NO_TRIMS ? mode : 0;
+   m_cm40PeakPq = displayPeakPq;
++  m_declaredPeakPq = declaredPeakPq;
+   UseCm40DefaultSetting();
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index b5c4564e24136e9003d11bef2bddfa92399ac7c5..24edba46d0654827c32c62640c9b67174ff48278 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -450,8 +450,9 @@ public:
+   //! Hades: the content mapping v4.0 setting (videoscreen.hadesdvcm40, DVBRIDGE_CM40_*), and the
+   //! peak of the display as a 12-bit PQ level from its Dolby VSVDB (0 not known), from the next frame
+   //! on; with <video><dvcm40default>true</dvcm40default></video> in advancedsettings.xml, as before,
+-  //! the default v4.0 part is added whatever the setting says
+-  void UseContentMapping(int mode, unsigned int displayPeakPq);
++  //! the default v4.0 part is added whatever the setting says. (Hades: declaredPeakPq, the peak that the
++  //! Dolby VSVDB declares, also where displayPeakPq is one set by hand: for kodi.log, DVBlackStep.h)
++  void UseContentMapping(int mode, unsigned int displayPeakPq, unsigned int declaredPeakPq = 0);
+   //! Hades: a new video (DVBRIDGE::NewVideo(), any thread): the automatic choice of the content
+   //! mapping v4.0 is made again for it, once (its decision lasts the video otherwise, also through
+   //! the ends and starts of native output and a renderer made again)
+@@ -815,6 +816,7 @@ private:
+   unsigned int m_displayManagement = 0; //!< see UseDisplayManagement()
+   int m_cm40Mode = 0; //!< see UseContentMapping(): as asked
+   unsigned int m_cm40PeakPq = 0;
++  unsigned int m_declaredPeakPq = 0; //!< Hades: see UseContentMapping()
+   int m_cm40Applied = -1; //!< ... and as given to the renderer (with the expert switch), for the log
+   int m_refreshAllApplied = -1; //!< Hades: UseSceneRefreshSetting(), as given, for the log
+   bool m_cm40Revoked = false; //!< the automatic choice was taken back in the stream of now (told once)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 1585f2c0b015bf0163f14c74c273d6f89d186d73..5d02577907a6c30fee2145c1775c0f4904966753 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -8032,6 +8032,8 @@ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
+     else if (dv.valid && dv.targetMaxNits > 0)
+       // (a version 1 block gives cd/m2: as a 12-bit PQ level, SMPTE ST 2084)
+       peak = NitsToPqLevel(dv.targetMaxNits);
++    // (Hades: what the TV declares, also where a peak is set by hand below: for kodi.log, DVBlackStep.h)
++    const unsigned int declaredPeak = peak;
+     // Hades: ... or the peak set by hand, for a TV whose Dolby block declares a wrong one
+     // (videoscreen.hadesdvcm40manual)
+     if (BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVCM40MANUAL, false))
+@@ -8049,7 +8051,7 @@ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
+                 declared ? StringUtils::Format("{:.0f} cd/m2", UTILS::PqLevelToNits(declared))
+                          : std::string("none"));
+     }
+-    m_dvBridge->UseContentMapping(mode, peak);
++    m_dvBridge->UseContentMapping(mode, peak, declaredPeak);
+   }
+   // Hades: whether its frames reach the display is found for this native output
+   m_dvPresentStall.Reset();

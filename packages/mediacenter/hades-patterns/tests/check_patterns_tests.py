@@ -5,9 +5,10 @@
   - every picture decodes, sample for sample, to the picture that gen_patterns.py asks for (its planes made again
     here), and the copy that closes the file to the last pattern;
   - a picture at each pattern's time (k x hold), each a key frame; a chapter at each with the pattern's name;
-  - the colour of the stream (range, matrix, transfer, primaries); in HDR the mastering display and the light
-    levels of patterns.json; in Dolby Vision the configuration record (profile 8, compatibility 1, an RPU) and,
-    in each picture, the RPU's level 1 as patterns.json has it;
+  - the colour of the stream (range, matrix, transfer, primaries); in HDR the mastering display of the format
+    (1000 cd/m2, and 4000 for "Dolby Vision black") and the light levels of patterns.json; in Dolby Vision the
+    configuration record (profile 8, compatibility 1, an RPU) and, in each picture, the RPU's level 1 as
+    patterns.json has it, and its mastering display: source_max_pq and the level 6 of that peak;
   - patterns.json lists what was made, with the right size and SHA256.
 MUTATE=1 changes one code of what is expected (pattern 2, its first region, Y + 1): every format must then fail.
 
@@ -28,6 +29,8 @@ sys.path.insert(0, os.path.join(HERE, "..", "patterns"))
 import gen_patterns as g  # noqa: E402
 
 fails = 0
+# the peak of the mastering display of each format of HDR, in cd/m2: written here, not taken from gen_patterns.py
+PEAK = {"hdr10": 1000, "dv81": 1000, "dv81black": 4000}
 
 
 def check(ok, what):
@@ -83,9 +86,12 @@ def main():
         if hdr:
             md = sd.get("Mastering display metadata", {})
             cl = sd.get("Content light level metadata", {})
-            check(Fraction(md.get("max_luminance", "0")) == 1000 and Fraction(md.get("min_luminance", "0")) == Fraction(5, 1000),
-                  "%s: mastering display 1000 and 0.005 cd/m2 (%s, %s)" % (f["id"], md.get("max_luminance"),
-                                                                          md.get("min_luminance")))
+            peak = PEAK.get(f["id"], 0)
+            check(Fraction(md.get("max_luminance", "0")) == Fraction(peak) and
+                  Fraction(md.get("min_luminance", "0")) == Fraction(5, 1000) and
+                  e.get("mastering", {}).get("max_nits") == peak,
+                  "%s: mastering display %g and 0.005 cd/m2 (%s, %s)" % (f["id"], peak, md.get("max_luminance"),
+                                                                        md.get("min_luminance")))
             check([cl.get("max_content"), cl.get("max_average")] == [e["max_cll"], e["max_fall"]],
                   "%s: MaxCLL %s, MaxFALL %s, as patterns.json" % (f["id"], cl.get("max_content"), cl.get("max_average")))
         dv = sd.get("DOVI configuration record")
@@ -112,16 +118,25 @@ def main():
         if f.get("dovi_profile"):
             # the level 1 of each picture as FFmpeg's HEVC decoder exports it (hades-check's dovi_blocks)
             lines = subprocess.run([a.dovi_blocks, path], capture_output=True, check=True, text=True).stdout.splitlines()
-            l1s, refresh = [], []
+            l1s, refresh, l6 = [], [], set()
             for line in lines:
                 w = line.split()
                 if not w or w[0] != "frame":
                     continue
                 refresh.append(int(w[3]))
                 l1s.append([int(v) for v in w[w.index("L1") + 1:w.index("L1") + 4]] if "L1" in w else None)
+                l6.add(int(w[w.index("L6") + 1]) if "L6" in w else None)
             check(refresh == [1] * (n + 1), "%s: every picture a scene of its own (scene refresh)" % f["id"])
             want_l1 = [c["rpu"]["l1"] for c in e["chapters"]] + [e["chapters"][-1]["rpu"]["l1"]]
             check(l1s == want_l1, "%s: the level 1 of every RPU, as patterns.json (first %s)" % (f["id"], l1s[:1]))
+            # the mastering display of every RPU (what a TV compares with its own peak): source_max_pq as FFmpeg
+            # exports it, and the peak of level 6
+            peak = PEAK.get(f["id"], 0)
+            smax = {d.get("source_max_pq") for x in fr for d in x.get("side_data_list", [])
+                    if d.get("side_data_type") == "Dolby Vision Metadata"}
+            check(smax == {g.dovi.pq_code12(peak)} and l6 == {int(peak)},
+                  "%s: every RPU mastered for %g cd/m2: source_max_pq %s (%d), level 6 %s" %
+                  (f["id"], peak, sorted(smax, key=str), g.dovi.pq_code12(peak), sorted(l6, key=str)))
 
         # every sample
         pix = "yuv420p10le" if f["bits"] > 8 else "yuv420p"

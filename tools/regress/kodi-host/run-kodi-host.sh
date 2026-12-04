@@ -37,7 +37,8 @@
 #   window    the windows loaded ahead (WindowPreload.h), the frame that ends the Dolby Vision signal
 #             (DVEndOfStream.h; dvbridge_eos.h on the software GPU)
 #   modes     the modes of the display read again (ModeListRefresh.h), the resolutions replaced
-#             (ResolutionListReplace.h)
+#             (ResolutionListReplace.h), and in the source the other outputs of the device probed after a
+#             hot-plug event, the sound decided again and the outputs looked at again (hotplug_src.py, issue #43)
 #   output    the output of native Dolby Vision: frames ahead (DVAhead.h, with the 10 s windows of real logs, an
 #             input), dual-mode connectors, the frame tests, the wake, the pictures kept, the lag, the
 #             presentation fixes of 1.0 RC3, the link set up again after a hot-plug (HotplugRelink.h), and the
@@ -80,7 +81,10 @@
 #             within a millisecond either way) and the display latency measured elsewhere, taken until a mode is
 #             measured, and taken at a seek (measured_latency_test.cpp: MeasuredLatency.h),
 #             subtitles in the black bars (SubtitleBars.h; its measurement, SubtitleBarsGLES.cpp, on the host's Mesa
-#             llvmpipe through EGL surfaceless, with the GLES headers of the build folder)
+#             llvmpipe through EGL surfaceless, with the GLES headers of the build folder; 1.3.2: the bar above the
+#             picture too, and the groups that a disc puts at the top under it), and (1.3.2, issue #37) the line of
+#             kodi.log when the black adjustment of Dolby Vision most likely cannot act on a video, the help of the
+#             setting and its test patterns (dv_black_hold_test.cpp: DVBlackStep.h, and in the source)
 #   overlay   the GL matrix stacks: no function of Kodi pops a level that it did not push (overlay/matrix_balance.py)
 #   chroma    the chroma of the 4:2:0 pictures that Kodi's GLES renderer draws itself: the siting and the
 #             step-down of its filter (chroma_step_test.cpp: ChromaStepDown.h), and Kodi's YUV shaders of the tree
@@ -363,6 +367,7 @@ build() {
                          -isystem $gles -isystem $ff $S/output/sdrcontainer_gl_test.cpp \
                          /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       linkbad_src) cp $S/output/presfix/linkbad_src.py $D/t ;;
+      hotplug_src) cp $S/modes/hotplug_src.py $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
       linkdepth) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkdepth_test.cpp -o $D/t ;;
       src_check) cp $S/linkdepth/src_check.py $D/t ;;
@@ -608,6 +613,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       disp_loss_order) $CXX -Wshadow $SAN -pthread -DTARGET_POSIX -DTARGET_LINUX -I $X $H/disp_loss_order_test.cpp \
                   $X/platform/posix/threads/RecursiveMutex.cpp -o $D/t ;;
       picture_defaults|subtitle_bars|info_refresh|verdict) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/${t}_test.cpp -o $D/t ;;
+      # (1.3.2, issue #37: the black adjustment that most likely cannot act, in kodi.log; with the source of the tree)
+      dv_black_hold) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/dv_black_hold_test.cpp -o $D/t ;;
       # (Hades 1.2.3: the pictures left out before the first one of a video is shown, StartSkips.h; with the source of
       # RenderManager.cpp read where it takes it)
       start_skips) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/start_skips_test.cpp -o $D/t ;;
@@ -773,7 +780,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     *) $D/t ;;
@@ -853,6 +860,7 @@ pass_re() {
     drainprogress*) echo '^DRAIN-PROGRESS PASSED' ;;
     timeline) echo '^TIMELINE PASSED' ;;
     linkbad_src) echo '^LINKBAD-SRC PASSED$' ;;
+    hotplug_src) echo '^HOTPLUG-SRC PASSED$' ;;
     settings_resize*) echo '^[0-9]+ checks, 0 failed' ;;
     resinplace) echo '^RES-IN-PLACE PASSED$' ;;
     vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
@@ -864,7 +872,7 @@ pass_re() {
     sdrwide_src) echo '^SDRWIDE-SRC PASSED$' ;;
     dvpage_src) echo '^DVPAGE-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
-    picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency) echo '^PASSED$' ;;
+    picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
     vrr_pacer) echo '^interval against the one asked for: ' ;;
     chroma_step) echo '^CHROMA-STEP PASSED$' ;;
@@ -1006,7 +1014,7 @@ stage_window() {
   mutants_clean
 }
 stage_modes() {
-  check modelist reslist-address reslist-thread resinplace
+  check modelist reslist-address reslist-thread resinplace hotplug_src
   must_fail resinplace-old-rule 8
   local t
   for t in reslist-address reslist-thread; do
@@ -1014,7 +1022,7 @@ stage_modes() {
       rg_item $t.old "PASSED" "the way before is shown wrong: $(grep -m1 'the way before' $RG_W/logs/$t.log)" ||
       rg_item $t.old "FAILED" "the way before is not shown wrong: $(grep -m1 'the way before' $RG_W/logs/$t.log)"
   done
-  mutants modelist reslist-address reslist-thread
+  mutants modelist reslist-address reslist-thread hotplug_src
   mutants_clean
 }
 stage_output() {
@@ -1030,14 +1038,14 @@ for line in open(sys.argv[1], encoding="utf-8"):
   done
   check dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
-    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test \
+    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
     linkbad_test linkbad_src \
     sdrcontainer_gl convstep_test
   must_fail dvframetest-old-rule 4
   must_fail presentlag-old-rule 5
   mutants dvahead dualmode dualmode-table dvframetest drmwake dvrepeatkeep presentlag \
     finishrequest_test stall_ahead_test keep_pacing_test flip_recovery_test held_mode_test float_blame_test \
-    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test \
+    dv_announce_test gui_hold_test dv_move_test hdrsettle_test relink_test outputcheck_notice_test offframe_test frl_mode_change_test frl_keep_test sdrsignal_test dvform_test handback_hdr_test hdrend_carry_test \
     linkbad_test linkbad_src \
     sdrcontainer_gl convstep_test
   mutants_clean
@@ -1086,9 +1094,9 @@ stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
   check fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src sdrwide_src dvpage_src
+    verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold
   mutants fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src
+    verdict lost_frames_src dv_black_hold
   mutants_clean
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed
@@ -1314,7 +1322,8 @@ stage_stereo() {
 # setting and JSON-RPC; (1.3.1, issue #33) a second frame packing: its test commit carries what its commit
 # carries, the change of mode of the next video held after a frame packing, and the list of 3D modes after a
 # refusal (fpprobe); (1.3.1) AR glasses in 3D: both views read, side by side by itself and back, full width in the
-# list of the mode in use, interlaced and the Dolby Vision bridge into Kodi's own buffers (twopictures). Each rule
+# list of the mode in use, interlaced and the Dolby Vision bridge into Kodi's own buffers (twopictures; 1.3.2, issue
+# #47: a playback that stops on them leaves the menus side by side, with its mutants). Each rule
 # before must fail ("exit": its test exits with an error)
 stage_video() {
   check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
@@ -1327,7 +1336,7 @@ stage_video() {
     must_fail $t-old-rule exit
   done
   must_fail bdjstill-no-rule2 exit
-  mutants fpdeep_src modechoice_src refclock
+  mutants fpdeep_src modechoice_src refclock stereolabel twopictures
   mutants_clean
 }
 stage_chroma() {

@@ -2179,6 +2179,22 @@ hades_diag_dhcp() {
   fi
 }
 
+# Hades: with the switch of the diagnostics on, the driver of the C-Media CMI8788 sound cards (snd_oxygen_lib, under
+# snd_virtuoso of the ASUS Xonar cards and snd_oxygen) says each step of the start of a card in the kernel log once it
+# has ended, with the calls of its interrupt handler so far, and waits 2 s after each one (its option step_ms,
+# linux-9809): where a PC stops while the card starts (issue #14: an ASUS Xonar Essence STX II behind the ASMedia ASM1083
+# bridge of the card, and nothing in the log after "enabling device"), the journal, written every second
+# (hades_diag_journal), ends with the last step that ended. The start of such a card takes 18 s more; nothing changes on
+# a PC without one. modprobe reads the file made here in /run; nothing of it with the switch off, nor in a start of the
+# installer.
+hades_diag_oxygen() {
+  grep -qw installer /proc/cmdline && return 0
+  ls /sysroot/flash 2>/dev/null | grep -qi '^diag-on' || return 0
+  if mkdir -p /run/modprobe.d && echo 'options snd_oxygen_lib step_ms=2000' >/run/modprobe.d/hades-diag.conf; then
+    echo "hades-diag: the driver of a C-Media CMI8788 sound card says each step of its start, 2 s apart (/run/modprobe.d/hades-diag.conf)" >/dev/kmsg
+  fi
+}
+
 # Hades: with the switch of the diagnostics on, the kernel log of this start is copied to the storage from the moment the
 # storage is mounted until the journal of the start is there (systemd-journal-flush). Until then the journal lives in
 # RAM, and a start that hangs before it is in the storage leaves nothing of itself (issue #14: the start that hung with
@@ -2290,9 +2306,11 @@ prepare_sysroot() {
 
   # /etc/adjtime, which systemd reads at its very start as well
   hades_clock_mode
-  # and the drop-in of journald for the diagnostics, and the steps of DHCP in the journal
+  # and the drop-in of journald for the diagnostics, and the steps of DHCP and of the start of a CMI8788 sound card in
+  # the journal
   hades_diag_journal
   hades_diag_dhcp
+  hades_diag_oxygen
 
   if [ ! -d "/sysroot/usr/lib/kernel-overlays/base/lib/modules/$(uname -r)/" ] && [ -f "/sysroot/usr/lib/systemd/systemd" ]; then
     echo ""

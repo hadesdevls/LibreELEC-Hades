@@ -4,8 +4,10 @@
 // subtitle_bars_test.cpp: subtitles in the black bars (xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h of
 // the Kodi tree): what a measured picture says of its bar, the bar of a video over time (a dark scene, a fade,
 // an IMAX scene, the active area of Dolby Vision), the room under the picture on the screen, and the sizes of
-// text that the help of the setting gives (38 fits a 2.39:1 film on a 16:9 screen, 34 a 2.35:1 one). Prints a
-// line per failed check and PASSED or FAILED (n) last.
+// text that the help of the setting gives (38 fits a 2.39:1 film on a 16:9 screen, 34 a 2.35:1 one); (1.3.2) the bar
+// above the picture, read from the top, and a group of lines of a picture subtitle that the disc put at the top, just
+// under it with subtitles inside the picture (PlaceBelow(), TopGroupOffset(); issue #40). Prints a line per failed
+// check and PASSED or FAILED (n) last.
 #include "cores/VideoPlayer/VideoRenderers/SubtitleBars.h"
 
 #include <cmath>
@@ -246,6 +248,54 @@ int main()
     }
     expect(GroupBottomAbove(PlaceIn({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, bar, 60, 2), 1060) < 0,
            "into the bars: no place above");
+  }
+
+  // ---- (1.3.2) the bar above the picture, from the same samples read from the top (Analyse(..., fromTop))
+  {
+    // bars that differ: 100 rows of the measurement above the picture (200 of it), 138 under it
+    const auto asym = Picture(ROWS, [](int r, int) { return r < 100 || r >= ROWS - BAR ? 16 : 120; });
+    const Measure b = Analyse(asym.data(), ROWS, 2, 2160, 16.0f / 255.0f);
+    const Measure t = Analyse(asym.data(), ROWS, 2, 2160, 16.0f / 255.0f, true);
+    expect(b.black == 276 && b.across == 276 && b.edge, "from the bottom, as before: the bar under the picture");
+    expect(t.height == 2160 && t.black == 200 && t.across == 200 && t.edge, "from the top: the bar above the picture");
+    const auto under = Picture(ROWS, [](int r, int) { return r >= ROWS - BAR ? 16 : 120; });
+    const Measure u = Analyse(under.data(), ROWS, 2, 2160, 16.0f / 255.0f, true);
+    expect(u.black == 0 && !u.edge, "a bar under the picture only: none above it");
+  }
+
+  // ---- (1.3.2) a group that the disc put at the top, just under the bar above the picture (PlaceBelow(),
+  // PictureTop(), TopGroupOffset(); issue #40)
+  {
+    const Rect view{0, 0, 1920, 1080};
+    const Bar top{2160, 276, HOW_MEASURED};
+    Place p = PlaceBelow({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, top, 120, 20, 2);
+    expect(p.below && !p.above && !p.inBar && std::fabs(p.pictureTop - 138) < 0.01f &&
+               std::fabs(p.room - 138) < 0.01f && std::fabs(p.blockTop - 158) < 0.01f,
+           "inside the picture: the margin under the top of the picture");
+    p = PlaceBelow({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, top, 120, 0, 2);
+    expect(p.below && std::fabs(p.blockTop - 140) < 0.01f, "a margin of 0: the gap, nothing into the bar");
+    p = PlaceBelow({0, 0, 3840, 1600}, {0, 140, 1920, 940}, view, Bar{1600, 0, nullptr}, 120, 20, 2);
+    expect(p.below && std::fabs(p.pictureTop - 140) < 0.01f && std::fabs(p.blockTop - 160) < 0.01f,
+           "Kodi's own bar above a picture drawn smaller");
+    p = PlaceBelow({0, 0, 3840, 2160}, {-344, -194, 2264, 1274}, view, top, 120, 20, 2);
+    expect(!p.below && p.why == WHY_NO_ROOM_ABOVE, "a zoom that reaches the top: where the disc put them");
+    p = PlaceBelow({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, Bar{2160, 0, nullptr}, 120, 20, 2);
+    expect(!p.below && p.why == WHY_NO_ROOM_ABOVE, "no bar above found (a picture without bars): not moved");
+    p = PlaceBelow({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, top, 1000, 20, 2);
+    expect(!p.below && p.why == WHY_PICTURE_TOO_SMALL_BELOW, "a group taller than the picture: not moved");
+    p = PlaceBelow({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, top, 60, 20, 2);
+    // a sign in the bar above (20 to 80), nothing under it: just under the bar, the margin under the top of the picture
+    expect(std::fabs(TopGroupOffset(p, 20, 80, 1080, 19) - 138) < 0.01f, "a group in the bar goes just under it");
+    expect(TopGroupOffset(p, 150, 210, 1080, 19) == 0.0f, "one inside the picture stays where the disc put it");
+    expect(TopGroupOffset(p, 138, 198, 1080, 19) == 0.0f, "one that starts where the picture starts stays");
+    expect(std::fabs(TopGroupOffset(p, 137, 197, 1080, 19) - 21) < 0.01f,
+           "one that reaches a row into the bar goes just under it");
+    // the next group under it is not moved: no further than a stack gap above it
+    expect(std::fabs(TopGroupOffset(p, 20, 80, 160, 19) - 61) < 0.01f,
+           "the next group close under it: no further than a stack gap above it");
+    expect(TopGroupOffset(p, 20, 80, 90, 19) == 0.0f, "the next group closer than a stack gap: not moved, never up");
+    const Place none = PlaceBelow({0, 0, 3840, 2160}, {0, 0, 1920, 1080}, view, Bar{2160, 0, nullptr}, 60, 20, 2);
+    expect(TopGroupOffset(none, 20, 80, 1080, 19) == 0.0f, "no place under the bar: not moved");
   }
 
   if (failed)

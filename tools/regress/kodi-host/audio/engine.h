@@ -71,11 +71,15 @@ struct Device
   std::atomic<bool> takeBack{true};
   std::atomic<double> keepMs{1.0};
   bool hdmi = false;
+  // it gives back the device with parameters added, as ALSA gives back the name of what it opened
+  // ("hdmi:CARD=HDMI,DEV=1,AES0=0x06,AES1=0x82,AES2=0x00,AES3=0x09" for "hdmi:CARD=HDMI,DEV=1")
+  std::atomic<bool> renames{false};
   // what it has
   bool open = false;
   AEAudioFormat format;
   int opens = 0, tries = 0, flushes = 0, takenBack = 0;
   std::string device; // the name it was last opened with
+  std::vector<std::string> asked; // the name of each open that succeeded
   double endsAt = 0; // when what it was given has played
   std::vector<Piece> pieces;
 
@@ -134,6 +138,9 @@ public:
     }
     m_raw = format.m_dataFormat == AE_FMT_RAW;
     d.device = device;
+    d.asked.push_back(device);
+    if (d.renames)
+      device += ",AES0=0x06,AES3=0x02";
     if (m_raw)
       format.m_dataFormat = AE_FMT_S16NE;
     else
@@ -342,7 +349,9 @@ protected:
       d.pieces.clear();
       d.opens = d.tries = d.flushes = d.takenBack = 0;
       d.endsAt = 0;
+      d.asked.clear();
     }
+    d.renames = false;
     d.failOpens = 0;
     d.openMs = 0;
     d.enumerateMs = 0;

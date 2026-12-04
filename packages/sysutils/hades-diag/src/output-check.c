@@ -5,7 +5,9 @@
  * display pipe unchanged, measured with the card's own CRC of its output (output-check.h says how). Run only on
  * request (System > Check this setup, "Check the Dolby Vision output"), by hades-output-check.service before Kodi starts:
  * it needs the display for itself for about twenty seconds. It sets the Dolby Vision tunnel
- * (DVBRIDGE_DV_STANDARD_LAB) on the HDMI output that has it, in a mode that the driver accepts for it, shows
+ * (DVBRIDGE_DV_STANDARD_LAB) on the HDMI output that has it, in a mode that the driver accepts for it (in its
+ * Low-Latency form, DVBRIDGE_DV_LOW_LATENCY_LAB with it, where the display offers that form only: the same scanout,
+ * oc_form_search()), shows
  * test pictures of random bytes, reads the CRC that the driver computes of each frame (debugfs
  * crtc-N/crc/data, which a kernel locked down still lets read: its default source "auto" is used then), judges
  * them, writes a report and gives the display back (the console takes it, without the tunnel). Where it finds the
@@ -47,6 +49,7 @@
 #include <xf86drmMode.h>
 
 #define TUNNEL_PROP "DVBRIDGE_DV_STANDARD_LAB"
+#define LOW_LATENCY_PROP "DVBRIDGE_DV_LOW_LATENCY_LAB"
 #define REFUSED_PROP "DVBRIDGE_REFUSED"
 #define DEFAULT_SEED 0x4861646573ULL
 #define BUFFERS 3
@@ -301,6 +304,7 @@ struct output {
 	int crtc_index;
 	char connector_name[64];
 	drmModeModeInfo mode;
+	bool low_latency; /* the tunnel in its Low-Latency form (oc_form_search()) */
 	struct props cprops, crtcprops, planeprops;
 	uint32_t other_planes[32];
 	unsigned int n_other_planes;
@@ -798,7 +802,7 @@ static drmModeAtomicReqPtr mode_request(struct output *o, uint32_t mode_blob, ui
 	add(req, o->connector_id, &o->cprops, "CRTC_ID", o->crtc_id);
 	if (!plain) {
 		add(req, o->connector_id, &o->cprops, TUNNEL_PROP, 1);
-		add(req, o->connector_id, &o->cprops, "DVBRIDGE_DV_LOW_LATENCY_LAB", 0);
+		add(req, o->connector_id, &o->cprops, LOW_LATENCY_PROP, o->low_latency ? 1 : 0);
 	}
 	if (prop_find(&o->cprops, "max bpc") >= 0)
 		add(req, o->connector_id, &o->cprops, "max bpc", 8);
@@ -1624,6 +1628,91 @@ static void fn_text(const struct oc_fn_result *fr, const struct oc_result *res, 
 	}
 }
 
+/* The bits of DVBRIDGE_REFUSED that the driver set with its last refusal (0: none, or no such property) */
+static uint64_t refused_now(const struct output *o)
+{
+	struct props cp;
+	uint64_t refused = 0;
+
+	if (props_get(o->fd, o->connector_id, DRM_MODE_OBJECT_CONNECTOR, &cp)) {
+		prop_value(&cp, REFUSED_PROP, &refused);
+		props_free(&cp);
+	}
+	return refused;
+}
+
+/* The search of the mode, for oc_form_search(): the modes that Dolby Vision is sent in (or the one asked for, in a
+ * test), each tested (TEST_ONLY) with a first buffer at its size in one form of the tunnel, until the driver takes
+ * one; it is kept in o->mode, its blob in mblob */
+struct mode_search {
+	struct output *o;
+	drmModeConnectorPtr c;
+	bool plain;
+	const char *want_mode;
+	uint32_t gblob, mblob;
+};
+
+static struct oc_pass mode_pass(void *ctx, enum oc_form form)
+{
+	struct mode_search *s = ctx;
+	struct output *o = s->o;
+	struct oc_pass pass = {0};
+	unsigned int k;
+	int m;
+
+	o->low_latency = form == OC_FORM_LOW_LATENCY;
+	/* the first buffer has to exist before a request can be tested: made at the size of the mode tried, then again
+	 * at the size chosen */
+	for (k = 0; k < (s->plain ? 1u : sizeof(tunnel_modes) / sizeof(tunnel_modes[0])) && !pass.taken; k++) {
+		for (m = 0; m < s->c->count_modes && !pass.taken; m++) {
+			const drmModeModeInfo *mi = &s->c->modes[m];
+			drmModeAtomicReqPtr req;
+			struct buffer tb;
+			int w, h;
+
+			if (mi->flags & DRM_MODE_FLAG_INTERLACE)
+				continue;
+			if (s->plain) {
+				if (s->want_mode ? (sscanf(s->want_mode, "%dx%d", &w, &h) != 2 || mi->hdisplay != w ||
+						    mi->vdisplay != h)
+						 : !(mi->type & DRM_MODE_TYPE_PREFERRED))
+					continue;
+			} else if (mi->hdisplay != tunnel_modes[k].w || mi->vdisplay != tunnel_modes[k].h ||
+				   (int)mi->clock != tunnel_modes[k].clock || mi->htotal != tunnel_modes[k].htotal) {
+				continue;
+			}
+			o->mode = *mi;
+			pass.tried++;
+			if (drmModeCreatePropertyBlob(o->fd, mi, sizeof(*mi), &s->mblob))
+				continue;
+			if (!buffer_make(o->fd, mi->hdisplay, mi->vdisplay, &tb)) {
+				drmModeDestroyPropertyBlob(o->fd, s->mblob);
+				continue;
+			}
+			req = mode_request(o, s->mblob, tb.fb, s->plain, s->gblob);
+			if (req && !drmModeAtomicCommit(o->fd, req, DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET,
+							NULL)) {
+				pass.taken = true;
+				say("mode: %dx%d, %.3f Hz, %d kHz%s\n", mi->hdisplay, mi->vdisplay,
+				    mi->clock * 1000.0 / (mi->htotal * mi->vtotal), mi->clock,
+				    s->plain			    ? ""
+				    : form == OC_FORM_LOW_LATENCY ? " (the first that the driver takes with the tunnel, in its "
+								    "Low-Latency form)"
+								  : " (the first that the driver takes with the tunnel)");
+			} else {
+				drmModeDestroyPropertyBlob(o->fd, s->mblob);
+				s->mblob = 0;
+				/* (why, for the choice of the form and the report) */
+				if (!s->plain)
+					pass.refused |= refused_now(o);
+			}
+			drmModeAtomicFree(req);
+			buffer_free(o->fd, &tb);
+		}
+	}
+	return pass;
+}
+
 int main(int argc, char **argv)
 {
 	bool probe = false, plain = false, any_connected = false, any_nvidia = false, any_amdgpu = false,
@@ -1836,7 +1925,11 @@ next:
 		bool ok = false;
 		unsigned int tried = 0;
 		unsigned int k;
-		int m;
+		struct mode_search search;
+		struct oc_pass passes[OC_FORMS];
+		enum oc_form form;
+		uint64_t edid_bit = 0, bit;
+		const bool has_low_latency = !plain && prop_find(&o.cprops, LOW_LATENCY_PROP) >= 0;
 
 		memset(&r, 0, sizeof(r));
 		r.o = &o;
@@ -1854,51 +1947,23 @@ next:
 			finish("unavailable", "test", "the GAMMA_LUT of the test could not be made", "a test option.");
 			return flush_report() ? 1 : 0;
 		}
-		/* the first buffer has to exist before a request can be tested: made at the size of the
-		 * largest mode tried, then again at the size chosen */
-		for (k = 0; k < (plain ? 1u : sizeof(tunnel_modes) / sizeof(tunnel_modes[0])) && !ok; k++) {
-			for (m = 0; m < c->count_modes && !ok; m++) {
-				const drmModeModeInfo *mi = &c->modes[m];
-				drmModeAtomicReqPtr req;
-				struct buffer tb;
-				int w, h;
-
-				if (mi->flags & DRM_MODE_FLAG_INTERLACE)
-					continue;
-				if (plain) {
-					if (want_mode ? (sscanf(want_mode, "%dx%d", &w, &h) != 2 || mi->hdisplay != w ||
-							 mi->vdisplay != h)
-						      : !(mi->type & DRM_MODE_TYPE_PREFERRED))
-						continue;
-				} else if (mi->hdisplay != tunnel_modes[k].w || mi->vdisplay != tunnel_modes[k].h ||
-					   (int)mi->clock != tunnel_modes[k].clock ||
-					   mi->htotal != tunnel_modes[k].htotal) {
-					continue;
-				}
-				o.mode = *mi;
-				tried++;
-				if (drmModeCreatePropertyBlob(o.fd, mi, sizeof(*mi), &mblob))
-					continue;
-				if (!buffer_make(o.fd, mi->hdisplay, mi->vdisplay, &tb)) {
-					drmModeDestroyPropertyBlob(o.fd, mblob);
-					continue;
-				}
-				req = mode_request(&o, mblob, tb.fb, plain, gblob);
-				if (req && !drmModeAtomicCommit(o.fd, req,
-								DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET,
-								NULL)) {
-					ok = true;
-					say("mode: %dx%d, %.3f Hz, %d kHz%s\n", mi->hdisplay, mi->vdisplay,
-					    mi->clock * 1000.0 / (mi->htotal * mi->vtotal), mi->clock,
-					    plain ? "" : " (the first that the driver takes with the tunnel)");
-				} else {
-					drmModeDestroyPropertyBlob(o.fd, mblob);
-					mblob = 0;
-				}
-				drmModeAtomicFree(req);
-				buffer_free(o.fd, &tb);
-			}
-		}
+		/* the form of the tunnel: Standard; Low-Latency where the driver refused that for the display's EDID in
+		 * every mode and has it (a display that offers Low-Latency only; the same scanout: oc_form_search()) */
+		if (!plain && prop_enum(&o.cprops, REFUSED_PROP, "edid", &bit) && bit < 64)
+			edid_bit = 1ULL << bit;
+		search = (struct mode_search){.o = &o, .c = c, .plain = plain, .want_mode = want_mode, .gblob = gblob};
+		form = oc_form_search(has_low_latency, edid_bit, mode_pass, &search, passes);
+		mblob = search.mblob;
+		o.low_latency = form == OC_FORM_LOW_LATENCY;
+		ok = form != OC_FORM_NONE;
+		tried = passes[OC_FORM_STANDARD].tried;
+		if (ok && !plain)
+			say("form: %s%s\n", oc_form_name(form),
+			    form == OC_FORM_LOW_LATENCY
+				    ? " (the display offers Dolby Vision Low-Latency only: the driver refused the Standard form "
+				      "for its EDID; the scanout and the checks of the tunnel are those of the Standard form, "
+				      "only the InfoFrames differ, so the measure is the same)"
+				    : "");
 		if (!ok && !tried) {
 			finish("unavailable", "no-mode",
 			       plain ? "the output has no such mode"
@@ -1908,20 +1973,33 @@ next:
 			return flush_report() ? 1 : 0;
 		}
 		if (!ok) {
-			struct props cp;
-			uint64_t refused = 0;
-			char why[256] = "";
+			/* (the reasons of every refusal of each form, by the names of the bits of DVBRIDGE_REFUSED) */
+			char why[256] = "", why_ll[256] = "";
+			const bool ll_tried = passes[OC_FORM_LOW_LATENCY].tried > 0;
+			const bool edid = edid_bit && (passes[OC_FORM_STANDARD].refused & edid_bit);
 
-			if (props_get(o.fd, o.connector_id, DRM_MODE_OBJECT_CONNECTOR, &cp)) {
-				if (prop_value(&cp, REFUSED_PROP, &refused))
-					bitmask_names(&cp, REFUSED_PROP, refused, why, sizeof(why));
-				props_free(&cp);
-			}
-			finish("unavailable", "refused",
-			       plain ? "the driver refused the mode of the test"
-				     : "the driver refused the Dolby Vision output in every mode tried",
-			       "the display or the card does not take it; the kernel log says why.");
+			bitmask_names(&o.cprops, REFUSED_PROP, passes[OC_FORM_STANDARD].refused, why, sizeof(why));
+			bitmask_names(&o.cprops, REFUSED_PROP, passes[OC_FORM_LOW_LATENCY].refused, why_ll, sizeof(why_ll));
+			if (plain)
+				finish("unavailable", "refused", "the driver refused the mode of the test",
+				       "the display or the card does not take it; the kernel log says why.");
+			else if (ll_tried)
+				finish("unavailable", "refused",
+				       "the driver refused the Dolby Vision output in every mode tried, in its Standard form and "
+				       "in its Low-Latency form",
+				       "the display or the card does not take it; the kernel log says why.");
+			else if (edid && !has_low_latency)
+				finish("unavailable", "refused",
+				       "the driver refused the Standard form of the Dolby Vision output for the display (its "
+				       "EDID) in every mode tried",
+				       "the display offers no Standard Dolby Vision (it may offer Low-Latency only), and this "
+				       "driver has no Low-Latency form of the tunnel: the check measures the Standard form only.");
+			else
+				finish("unavailable", "refused", "the driver refused the Dolby Vision output in every mode tried",
+				       "the display or the card does not take it; the kernel log says why.");
 			say("refused: %s\n", why[0] ? why : "(no reason given)");
+			if (ll_tried)
+				say("refused in the Low-Latency form: %s\n", why_ll[0] ? why_ll : "(no reason given)");
 			drmModeFreeConnector(c);
 			return flush_report() ? 1 : 0;
 		}

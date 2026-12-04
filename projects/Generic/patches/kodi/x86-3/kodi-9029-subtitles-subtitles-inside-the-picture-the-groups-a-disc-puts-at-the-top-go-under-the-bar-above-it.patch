@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:29:59 +0000
+Subject: [PATCH] [Hades][Subtitles] Subtitles inside the picture: the groups a
+ disc puts at the top go under the bar above it
+
+With "Subtitles inside the picture" on, a picture subtitle (PGS) that the
+disc places at the bottom goes just above the bar under the picture
+(4c0fa7e), but a group of lines that the disc places at the top (signs,
+translations of text on screen) stayed in the bar above the picture, out
+of it on a letterboxed film (issue #40).
+
+The bar above the picture is measured as the one under it: from the same
+samples of the GPU, read from the top (SubtitleBars.h, Analyse(...,
+fromTop); CBarsMeasureGLES::Tick()), held with the same hysteresis, and
+taken from the active area of a level 5 block where the video has one.
+The highest group, where the disc put it at the top and it reaches into
+that bar, goes just under it, the vertical margin of the subtitles inside
+the picture (PlaceBelow(), TopGroupOffset()), no further than leaves a
+stack gap above the next group under it, which is not moved. kodi.log
+says the bar above and what is done with such a group, where they change.
+
+Nothing changes with the setting off, for a picture without bars, or for
+a group inside the picture. Where the user positioned picture subtitles,
+that group is not moved, and the stack of the groups at the top starts
+under the bar above the picture.
+---
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |  9 +-
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 12 ++-
+ .../VideoRenderers/OverlayRenderer.cpp        | 54 +++++++++++-
+ .../VideoRenderers/OverlayRenderer.h          | 12 ++-
+ .../VideoRenderers/RenderManager.cpp          | 12 +--
+ .../VideoRenderers/RenderManager.h            |  3 +-
+ .../VideoPlayer/VideoRenderers/SubtitleBars.h | 83 ++++++++++++++++++-
+ .../VideoRenderers/SubtitleBarsGLES.cpp       |  6 +-
+ .../VideoRenderers/SubtitleBarsGLES.h         |  3 +-
+ 9 files changed, 179 insertions(+), 15 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index 39ae34fa15548a49f778ad2ab55155e398f7d6ea..28176319b9a8562dd75218be19e60feecea0e209 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -160,12 +160,18 @@ public:
+   //! of a projector (network/ProjectorFeed.h)
+   bool BarsMeasured() const { return m_barsMeasured; }
+   const KODI::SUBTITLES::BARS::Bar& SubtitleBars() const { return m_subtitleBars.Now(); }
++  //! Hades: ... and the bar above the picture (its rows at the top), for subtitles inside the picture
++  const KODI::SUBTITLES::BARS::Bar& SubtitleBarsTop() const { return m_subtitleBarsTop.Now(); }
+   //! Hades: ... the active area of the Dolby Vision picture about to be presented (level 5) leaves
+   //! bottom rows of its height rows under it (0: none, or no area of its own: SetPictureL5Bars(0, 0))
+-  void SetPictureL5Bars(int height, int bottom)
++  void SetPictureL5Bars(int height, int bottom, int top = 0)
+   {
+     if (m_barsMeasured && height > 0)
++    {
+       m_subtitleBars.L5(height, bottom);
++      // (Hades: and the top rows above it, for subtitles inside the picture)
++      m_subtitleBarsTop.L5(height, top);
++    }
+   }
+ 
+   /*!
+@@ -238,6 +244,7 @@ protected:
+   //! Hades: the bars are measured (BarsMeasured())
+   bool m_barsMeasured = false;
+   KODI::SUBTITLES::BARS::CBarsHysteresis m_subtitleBars;
++  KODI::SUBTITLES::BARS::CBarsHysteresis m_subtitleBarsTop; //!< Hades: the bar above the picture
+ 
+ private:
+   bool m_alwaysClip = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 3970d86cef2a06d5c3816440aed46a622707052f..c480ffd5cb353c74fcbe3a62674feb65bb9466e9 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -303,6 +303,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   m_renderOrientation = orientation;
+   // Hades: a video (or another configuration of it) starts from no bar for its subtitles (SubtitleBars.h)
+   m_subtitleBars.Reset();
++  m_subtitleBarsTop.Reset();
+ 
+   // The stereo mode is what makes ManageRenderArea() take one half of a stereoscopic frame for
+   // each eye. The OpenGL renderer sets the same flags.
+@@ -713,6 +714,7 @@ void CLinuxRendererGLES::SubtitleBarsTick(int index)
+     {
+       m_barsMeasured = measured;
+       m_subtitleBars.Reset();
++      m_subtitleBarsTop.Reset();
+       if (!measured)
+         m_barsMeasure.Release();
+     }
+@@ -730,9 +732,15 @@ void CLinuxRendererGLES::SubtitleBarsTick(int index)
+                           : 1.0f;
+   const float black = buf.m_srcFullRange ? 0.0f : 16.0f / 255.0f;
+   KODI::SUBTITLES::BARS::Measure measure;
++  KODI::SUBTITLES::BARS::Measure measureTop; // (Hades: the bar above the picture)
+   if (m_barsMeasure.Tick(luma.id, luma.texwidth, luma.texheight, static_cast<int>(m_sourceWidth),
+-                         static_cast<int>(m_sourceHeight), scale, black, measure))
+-    m_subtitleBars.Measured(measure, std::chrono::duration<double>(now.time_since_epoch()).count());
++                         static_cast<int>(m_sourceHeight), scale, black, measure,
++                         &measureTop))
++  {
++    const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
++    m_subtitleBars.Measured(measure, seconds);
++    m_subtitleBarsTop.Measured(measureTop, seconds);
++  }
+ }
+ 
+ void CLinuxRendererGLES::LogPictureSettings(const VideoPicture& picture,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index c07b15e9d64803b818453f8390be1f5df886130e..629b0ea654eebe0533eb82c4d6781cb7813a2217 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -626,6 +626,7 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+   // the bottom of two lines goes (the tallest group placed so far is the room of two lines); a group
+   // that does not fit stays as the rest of this function places it
+   size_t inBar = groups.size();
++  float topBelow = -1.0f; // (Hades: the top of the place under the bar above the picture, where there is one)
+   if (bars)
+   {
+     for (size_t i = groups.size(); i-- > 0;)
+@@ -673,6 +674,31 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+       }
+       break;
+     }
++    // Hades: ... and inside the picture, the highest group of lines, where the disc put it at the top,
++    // goes just under the bar above the picture where it reaches into it, as the lowest goes just above
++    // the bar under it (subtitles.hadesinpicture, PlaceBelow(); issue #40): no further than clears the
++    // next group under it, which is not moved. With the position of picture subtitles on, the stacking
++    // below starts there (topBelow).
++    if (m_barsInPicture && !groups.empty() && groups.front().toTop)
++    {
++      SGroup& g = groups.front();
++      const SUBTITLES::BARS::Place place =
++          BarsPlaceTop(g.rect.Height(), static_cast<float>(m_subtitleVerticalMargin));
++      if (place.below)
++        topBelow = place.blockTop;
++      const float next = groups.size() > 1 ? groups[1].rect.y1 : m_rv.y2;
++      const float offset = m_bitmapPosition ? 0.0f
++                                            : SUBTITLES::BARS::TopGroupOffset(
++                                                  place, g.rect.y1, g.rect.y2, next,
++                                                  picture.Height() * 0.02f);
++      if (offset > 0.0f)
++      {
++        for (size_t k = g.first; k <= g.last; ++k)
++          items[subs[k].first].state.y += offset;
++        g.rect.y1 += offset;
++        g.rect.y2 += offset;
++      }
++    }
+     if (!m_bitmapPosition && !m_bitmapsInView)
+       return;
+   }
+@@ -704,7 +730,8 @@ void CRenderer::RepositionBitmapSubtitles(std::vector<SRenderItem>& items) const
+     return offset;
+   };
+ 
+-  float nextTop = topTarget;
++  // (Hades: under the bar above the picture, subtitles inside the picture)
++  float nextTop = topBelow >= 0.0f ? std::max(topTarget, topBelow) : topTarget;
+   for (const SGroup& g : groups)
+   {
+     if (g.toTop)
+@@ -763,6 +790,31 @@ bool CRenderer::BarsApply() const
+          (m_stereomode.empty() || m_stereomode == "mono") && m_rv.Height() > 0.0f;
+ }
+ 
++SUBTITLES::BARS::Place CRenderer::BarsPlaceTop(float need, float margin) const
++{
++  namespace BARS = SUBTITLES::BARS;
++  const BARS::Rect source{m_rs.x1, m_rs.y1, m_rs.x2, m_rs.y2};
++  const BARS::Rect dest{m_rd.x1, m_rd.y1, m_rd.x2, m_rd.y2};
++  const BARS::Rect view{m_rv.x1, m_rv.y1, m_rv.x2, m_rv.y2};
++  const BARS::Place place =
++      BARS::PlaceBelow(source, dest, view, m_barsTop, need, margin, BARS::GapOf(m_rv.Height()));
++  // (a line in kodi.log where the bar above changes)
++  if (m_barsTopSaid != m_barsTop.rows)
++  {
++    m_barsTopSaid = m_barsTop.rows;
++    CLog::Log(LOGINFO,
++              "Subtitles inside the picture: {}; a group of lines of a picture subtitle that the disc put at "
++              "the top {}",
++              m_barsTop.rows > 0
++                  ? StringUtils::Format("the bar above the picture is {} of its {} rows ({})", m_barsTop.rows,
++                                        m_barsTop.height, m_barsTop.how ? m_barsTop.how : "")
++                  : std::string("no bar found above the picture (yet: a bright scene shows it)"),
++              place.below ? "goes just under it where it reaches into it"
++                          : StringUtils::Format("stays where the disc put it: {}", place.why ? place.why : ""));
++  }
++  return place;
++}
++
+ SUBTITLES::BARS::Place CRenderer::BarsPlace(float need, const char* kind, float margin) const
+ {
+   namespace BARS = SUBTITLES::BARS;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+index 72db3db42b04316b46a5bd9ee486988aa59e564d..0f003d927e01872d73a417d9ac951ae42803bc43 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
+@@ -234,7 +234,12 @@ namespace OVERLAY {
+     //! Hades: subtitles in the black bars (SubtitleBars.h): the setting, the bar under the picture,
+     //! and whether a menu of the disc is shown (nothing moves then); inPicture: they go inside the
+     //! picture, just above the bar (subtitles.hadesinpicture), not into it
+-    void SetSubtitleBars(bool on, const KODI::SUBTITLES::BARS::Bar& bar, bool menu, bool inPicture)
++    //! (Hades: top, the bar above the picture, for the groups that the disc put at the top)
++    void SetSubtitleBars(bool on,
++                         const KODI::SUBTITLES::BARS::Bar& bar,
++                         bool menu,
++                         bool inPicture,
++                         const KODI::SUBTITLES::BARS::Bar& top = {})
+     {
+       if (!(bar == m_bars))
+         m_barsTallest = 0.0f;
+@@ -242,6 +247,7 @@ namespace OVERLAY {
+       m_bars = bar;
+       m_barsMenu = menu;
+       m_barsInPicture = inPicture;
++      m_barsTop = top;
+     }
+     void SetVideoRect(CRect &source, CRect &dest, CRect &view);
+     void SetStereoMode(const std::string &stereomode);
+@@ -413,6 +419,8 @@ namespace OVERLAY {
+     bool m_barsMenu{false};
+     bool m_barsInPicture{false};
+     KODI::SUBTITLES::BARS::Bar m_bars;
++    KODI::SUBTITLES::BARS::Bar m_barsTop; // (Hades: see SetSubtitleBars())
++    mutable int m_barsTopSaid{-1}; // (Hades: the rows of the bar above that kodi.log said last)
+     mutable float m_barsTallest{0.0f};
+     mutable struct
+     {
+@@ -428,6 +436,8 @@ namespace OVERLAY {
+     //! Hades: ... the room under the picture for a block of need pixels, said in kodi.log where it
+     //! changes (kind: what is placed)
+     KODI::SUBTITLES::BARS::Place BarsPlace(float need, const char* kind, float margin = 0.0f) const;
++    //! Hades: ... and under the bar above the picture, for a group that the disc put at the top
++    KODI::SUBTITLES::BARS::Place BarsPlaceTop(float need, float margin) const;
+     //! Hades: ... where the bottom of the box of text subtitles that Kodi styles goes (the line
+     //! position of libass), or nothing where they stay where Kodi puts them
+     std::optional<double> BarsTextPosition(const CDVDOverlayLibass& overlay,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index c44b62afaa2bc367c3b3a9bea88aa93480792b83..8919dd40b92572d680d0b1d9de31957e19b8b6b4 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -1092,7 +1092,8 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+       m_pRenderer->SetActiveAreaZoom(zoom, menu);
+       // Hades: and the bar under its active area, for subtitles in the black bars
+       m_pRenderer->SetPictureL5Bars(m_Queue[m_presentsource].l5Height,
+-                                    m_Queue[m_presentsource].l5Bottom);
++                                    m_Queue[m_presentsource].l5Bottom,
++                                    m_Queue[m_presentsource].l5Top);
+       // Hades: and the shape of the picture presented, for the lens memory of a projector, while
+       // that control wants it (network/ProjectorFeed.h): the frame as Kodi shows it and the bar
+       // under its active picture (a renderer that does not measure bars says none)
+@@ -1645,9 +1646,9 @@ ACTIVEAREA::Decision CRenderManager::ActiveAreaOf(const VideoPicture& picture)
+ #endif
+ }
+ 
+-void CRenderManager::L5BarsOf(const VideoPicture& picture, int& height, int& bottom) const
++void CRenderManager::L5BarsOf(const VideoPicture& picture, int& height, int& bottom, int& top) const
+ {
+-  height = bottom = 0;
++  height = bottom = top = 0;
+ #ifdef HAVE_DVBRIDGE
+   // Hades: subtitles in the black bars (SubtitleBars.h): the bar under the active area of a Dolby
+   // Vision picture of the video's own (not the level 5 block that Hades makes of HDR10 or HDR10+),
+@@ -1674,6 +1675,7 @@ void CRenderManager::L5BarsOf(const VideoPicture& picture, int& height, int& bot
+     return;
+   height = h;
+   bottom = h - area[3];
++  top = area[1]; // (Hades: the rows above the active area, SubtitleBars.h)
+ #endif
+ }
+ 
+@@ -1690,7 +1692,7 @@ void CRenderManager::SubtitleBarsToOverlays()
+     menu = player && player->IsInMenu();
+   }
+   m_overlays.SetSubtitleBars(on, m_pRenderer->SubtitleBars(), menu,
+-                             m_pRenderer->SubtitlesInPicture());
++                             m_pRenderer->SubtitlesInPicture(), m_pRenderer->SubtitleBarsTop());
+ }
+ 
+ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod, bool wait)
+@@ -1758,7 +1760,7 @@ bool CRenderManager::AddVideoPicture(const VideoPicture& picture, volatile std::
+   m.serial = ++m_addSerial; // (Hades: CSeekTrace)
+   m.sideData = picture.sideData;
+   m.zoom = ActiveAreaOf(picture); // (Hades: ActiveAreaZoom.h)
+-  L5BarsOf(picture, m.l5Height, m.l5Bottom); // (Hades: SubtitleBars.h)
++  L5BarsOf(picture, m.l5Height, m.l5Bottom, m.l5Top); // (Hades: SubtitleBars.h)
+   m_queued.push_back(m_free.front());
+   m_free.pop_front();
+   m_playerPort->UpdateRenderBuffers(m_queued.size(), m_discard.size(), m_free.size());
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index ab66c567846663ede88217d905ab67617bef85a6..b30950da2e707717fe96c6efdc0e5d1add133b9a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -362,13 +362,14 @@ protected:
+     //! subtitles in the black bars (SubtitleBars.h); 0 where it has none
+     int l5Height = 0;
+     int l5Bottom = 0;
++    int l5Top = 0; //!< (Hades: the rows above it)
+   } m_Queue[NUM_BUFFERS]{};
+   //! Hades: the zoom to the active area of the pictures as they are added (m_presentlock), and what
+   //! a picture is zoomed to (AddVideoPicture())
+   ACTIVEAREA::CAreaHysteresis m_activeArea;
+   ACTIVEAREA::Decision ActiveAreaOf(const VideoPicture& picture);
+   //! Hades: the bar under the active area of a picture, for subtitles in the black bars
+-  void L5BarsOf(const VideoPicture& picture, int& height, int& bottom) const;
++  void L5BarsOf(const VideoPicture& picture, int& height, int& bottom, int& top) const;
+   //! Hades: the bar of the picture presented to the subtitles (render thread)
+   void SubtitleBarsToOverlays();
+   //! Hades: the frames added so far, and the seeks whose first frame is to come (m_presentlock)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+index c558a5963107aa48ca7f063bbe228ca5162a0f1a..acc98bdb810203b9a2dc9c462a611582f7cf0a23 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h
+@@ -102,8 +102,11 @@ struct Measure
+  * \param rowsPerRow how many rows of the picture a row of the measurement holds (the brightest of them)
+  * \param height the rows of the picture
+  * \param black the black of the video, 0 to 1 of the range (16/255 for limited range, 0 for full)
++ * \param fromTop Hades: what it says of the bar at the top instead, read from the top down the same way (the
++ *        bar above the picture, for subtitles inside the picture: PlaceBelow())
+  */
+-inline Measure Analyse(const uint8_t* rgba, int rows, int rowsPerRow, int height, float black)
++inline Measure Analyse(
++    const uint8_t* rgba, int rows, int rowsPerRow, int height, float black, bool fromTop = false)
+ {
+   Measure m;
+   m.height = height;
+@@ -111,8 +114,10 @@ inline Measure Analyse(const uint8_t* rgba, int rows, int rowsPerRow, int height
+     return m;
+   const float blackTop = (black + BLACK_STEP) * 255.0f;
+   const float litFrom = (black + LIT_STEP) * 255.0f;
+-  const auto lit = [&](int r, float from)
++  // (k: the k-th row of the measurement from the edge read, the bottom or the top)
++  const auto lit = [&](int k, float from)
+   {
++    const int r = fromTop ? rows - 1 - k : k;
+     int n = 0;
+     for (int b = 0; b < BANDS; ++b)
+       n += rgba[(r * BANDS + b) * 4] > from;
+@@ -322,12 +327,19 @@ struct Place
+   float pictureBottom = 0; //!< the bottom of the active picture on the screen
+   float room = 0; //!< the room under it, to the bottom of the screen
+   float blockBottom = 0; //!< the bottom of the block of two lines of text, where inBar
++  //! Hades: they go inside the picture, just under the room above it (PlaceBelow()): the top of the
++  //! active picture on the screen, and the top of the block then; room is the room above it
++  bool below = false;
++  float pictureTop = 0;
++  float blockTop = 0;
+   const char* why = nullptr; //!< where not inBar, why (a fixed text, for kodi.log)
+ };
+ 
+ constexpr const char* WHY_NO_ROOM = "the picture reaches the bottom of the screen";
+ constexpr const char* WHY_TOO_SMALL = "the room under the picture is too small for two lines";
+ constexpr const char* WHY_PICTURE_TOO_SMALL = "the picture is too small for them above the bar";
++constexpr const char* WHY_NO_ROOM_ABOVE = "the picture reaches the top of the screen";
++constexpr const char* WHY_PICTURE_TOO_SMALL_BELOW = "the picture is too small for them under the bar";
+ 
+ /*!
+  * \brief Where the bottom of a block of text goes in the room under the picture
+@@ -439,6 +451,73 @@ inline float GroupBottomAbove(const Place& place, float groupBottom)
+   return place.blockBottom;
+ }
+ 
++/*!
++ * \brief Hades: the top of the active picture on the screen, under the bar above it (PlaceBelow()): the
++ *        mirror of PictureBottom(), with top the bar at the top of the picture (its rows at the top)
++ */
++inline float PictureTop(const Rect& source, const Rect& dest, const Rect& view, const Bar& top)
++{
++  const float height = static_cast<float>(top.height > 0 ? top.height : 0);
++  float y = dest.y1;
++  if (top.rows > 0 && height > 0 && source.Height() > 0)
++    y = dest.y1 + (static_cast<float>(top.rows) - source.y1) * dest.Height() / source.Height();
++  return std::clamp(y, view.y1, std::max(view.y1, view.y2));
++}
++
++/*!
++ * \brief Hades: subtitles inside the picture (subtitles.hadesinpicture), at the top: the top of a group of
++ *        lines that the disc put at the top, just under the bar above the picture, as PlaceAbove() places the
++ *        lowest one just above the bar under it (issue #40: the groups put at the top stayed in the bar)
++ * \param top the bar at the top of the picture (rows of the picture at the top)
++ * \param need the height of the group
++ * \param margin the room between the top of the picture and the group: the vertical margin of the
++ *        subtitles, at least gap
++ * \return below, with blockTop, where there is a bar or room above the picture and the group fits under it;
++ *         otherwise not moved: the picture reaches the top of the screen (a picture without bars), or the
++ *         group does not fit in the picture
++ */
++inline Place PlaceBelow(const Rect& source,
++                        const Rect& dest,
++                        const Rect& view,
++                        const Bar& top,
++                        float need,
++                        float margin,
++                        float gap)
++{
++  Place p;
++  p.pictureTop = PictureTop(source, dest, view, top);
++  p.room = p.pictureTop - view.y1;
++  if (p.room <= 0)
++  {
++    p.why = WHY_NO_ROOM_ABOVE;
++    return p;
++  }
++  const float blockTop = p.pictureTop + std::max(margin, gap);
++  const float bottom = std::min(view.y2, std::max(dest.y1, dest.y2));
++  if (blockTop + need > bottom)
++  {
++    p.why = WHY_PICTURE_TOO_SMALL_BELOW;
++    return p;
++  }
++  p.below = true;
++  p.blockTop = blockTop;
++  return p;
++}
++
++/*!
++ * \brief Hades: how far down a group of lines that the disc put at the top goes (PlaceBelow() made for its
++ *        height): to the top of the block, where it reaches into the bar above the picture (above the top
++ *        of the active picture), and no further than leaves a stack gap above the next group under it, which
++ *        is not moved; 0 where it stays: inside the picture as the disc put it, or not below
++ */
++inline float TopGroupOffset(
++    const Place& place, float groupTop, float groupBottom, float nextTop, float stackGap)
++{
++  if (!place.below || groupTop >= place.pictureTop)
++    return 0.0f;
++  return std::max(0.0f, std::min(place.blockTop - groupTop, nextTop - stackGap - groupBottom));
++}
++
+ //! The top and the bottom of a group of lines on the screen
+ struct Span
+ {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
+index 772629efb149cedacf2756d894a1f75af4d9ebf1..6766930bb672be05ee7f293a26834ba7fa4e723f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.cpp
+@@ -255,7 +255,8 @@ bool CBarsMeasureGLES::Tick(GLuint texture,
+                             int height,
+                             float scale,
+                             float black,
+-                            Measure& out)
++                            Measure& out,
++                            Measure* top)
+ {
+   if (m_failed || !texture || width <= 0 || height <= 0 || width > texWidth || height > texHeight)
+     return false;
+@@ -280,6 +281,9 @@ bool CBarsMeasureGLES::Tick(GLuint texture,
+     if (data)
+     {
+       out = Analyse(static_cast<const uint8_t*>(data), m_rows, 2, m_height, m_black);
++      // (Hades: and the bar at the top, from the same samples: subtitles inside the picture)
++      if (top)
++        *top = Analyse(static_cast<const uint8_t*>(data), m_rows, 2, m_height, m_black, true);
+       read = true;
+       glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+     }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
+index ffbce5454d45a7ad9f63ae9453c4cd560b4ffbce..9d54aeea5119d8803107fb932b4bd3c3965f8783 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h
+@@ -59,7 +59,8 @@ public:
+             int height,
+             float scale,
+             float black,
+-            Measure& out);
++            Measure& out,
++            Measure* top = nullptr);
+ 
+ private:
+   bool Init();

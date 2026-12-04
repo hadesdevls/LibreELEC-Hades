@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:17:24 +0000
+Subject: [PATCH] [Hades][GBM] The end of native Dolby Vision gives back the
+ HDR metadata that Kodi asks for
+
+A Dolby Vision video opened while an HDR10 one was paused (amdgpu, Low-Latency): when native output
+started, SetHDR() took the HDR10 metadata away in Kodi's request ("the HDR metadata of the video
+before is taken away"), and the capture of the output read the kernel 265 ms later, before any commit
+had carried that request. It found the HDR10 metadata (32 bytes) and BT2020_RGB, and the end of
+native output gave both back "as found". SettleHDR() then saw "other HDR metadata than Kodi asked
+for", the end of the HDR signalling was taken for refused, and the menus went on with the metadata of
+the video before until the change of mode 1.4 s later took them away. On nvidia-drm the same can
+happen; it was not seen there because no such request was waiting at a capture.
+
+The cause is the timing of the capture: it reads the kernel, not Kodi's own changes still in its
+request. The capture is left as it is, though: that request also carries the colorimetry and the
+link depth of the Dolby Vision video itself, which the end must not give the menus. The HDR metadata
+have an owner in Kodi, CHDRSignal (m_queuedHdrMetadata, which SettleHDR() checks against the kernel),
+so the end now gives back what that state has, as it gives back what the settings say now of the
+range, the colour format, the content type and HDMI VRR (HandBackIntents()): CSnapshot::SetIntents()
+takes a blob as well, by its id (0, or Kodi's own blob, alive while Kodi holds it). Where Kodi's state
+and the capture agree, every start with no such request waiting, the plan of the end is the same as
+before, change for change. A driver that would not take it gets what was found, as with the other
+intents. HDR over the tunnel never captures the property, and an Intel connector without
+HDR_OUTPUT_METADATA has nothing to give back. kodi.log says it once per capture when the two differ.
+
+The colorimetry stays as found: in the report it was BT2020_RGB, which is also what Kodi had asked for
+the Dolby Vision video, and the renderer that goes sets Kodi's own afterwards, as on every driver.
+
+Host test (handback_hdr_test.cpp, CSnapshot on a model of the kernel): the case of the report, a start
+with nothing waiting (the same plan with the intent as without it), and Kodi's own blob given back.
+Against the header before, three checks fail; the HDR tests of the tree pass.
+
+Fixes: f3c4a12 ("windowing/gbm: the output that native output takes is captured whole and given back verified")
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp       | 23 +++++++++++++++++++++++
+ xbmc/windowing/gbm/drm/OutputHandover.cpp |  1 +
+ xbmc/windowing/gbm/drm/OutputHandover.h   |  9 +++++++++
+ xbmc/windowing/gbm/drm/OutputState.h      | 15 +++++++++++++--
+ 4 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index b67cf1466e0f65f650b78dcf2fe5d60876e36d28..00204c6c96db01d98a80ed28de53d6ddbdce0faf 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -6608,6 +6608,29 @@ void CWinSystemGbm::HandBackIntents(COutputHandover& state)
+             "the one that the menus need, and no other follows it",
+             CHdmiVrrOff::PROPERTY, want, *found);
+     }
++    // Hades: the HDR metadata: what Kodi's own HDR state has (CHDRSignal: what SetHDR() asked for
++    // last, which SettleHDR() then compares with what the kernel has), in place of the blob found.
++    // Kodi takes the HDR metadata of the video before away for native Dolby Vision (SetHDR() is
++    // given no picture for it) in its request, and the capture reads the kernel: where that request
++    // had not gone out yet (a Dolby Vision video opened while an HDR10 one was paused, amdgpu: the
++    // capture 265 ms after the request, with no commit between), the capture found the metadata of
++    // the video before, and the end gave them back. The menus went on with them, SettleHDR() found
++    // "other HDR metadata than Kodi asked for", and only the next change of mode took them away.
++    // The capture itself is left as it is: the same request carries the video's own colorimetry
++    // and depth, which the end must not give the menus. Where the two agree (every start without
++    // such a request waiting) nothing changes. HDR over the tunnel never captures the property.
++    if (m_queuedHdrMetadata)
++    {
++      intents.emplace_back("HDR_OUTPUT_METADATA", *m_queuedHdrMetadata);
++      const auto found = state.FoundBlob("HDR_OUTPUT_METADATA");
++      if (found && *found != *m_queuedHdrMetadata && state.TakeHdrIntentNotice())
++        CLog::Log(LOGINFO,
++                  "DVBridge: the end of native output gives the output the HDR metadata that Kodi "
++                  "asks for now ({}), not what it had when native output started ({}): Kodi had "
++                  "changed them in a request that had not gone out yet then, or has since",
++                  *m_queuedHdrMetadata ? "its own" : "none",
++                  *found ? "HDR metadata" : "none");
++    }
+   }
+   state.SetHandBackIntents(intents);
+ }
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.cpp b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+index ae2827f5f85d20a0a7475c86aea0df8050504bc5..da8c4259f69d841e2291a357fc90818ea183c78f 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.cpp
++++ b/xbmc/windowing/gbm/drm/OutputHandover.cpp
+@@ -894,6 +894,7 @@ void COutputHandover::LetGo()
+   for (auto& blob : m_hdmi14bVsif)
+     blob.Reset();
+   m_refusalNoticeDue = true;
++  m_hdrIntentNoticeDue = true;
+   m_linkFromScratch = false;
+   m_entryRestart = true;
+   m_entryNotice = true;
+diff --git a/xbmc/windowing/gbm/drm/OutputHandover.h b/xbmc/windowing/gbm/drm/OutputHandover.h
+index c04eeecd46fd80ca2fc0ea11a28fd0799012bdcc..20251a1c4bf83c536488d0548cedea00c73205c4 100644
+--- a/xbmc/windowing/gbm/drm/OutputHandover.h
++++ b/xbmc/windowing/gbm/drm/OutputHandover.h
+@@ -125,12 +125,20 @@ public:
+   {
+     return m_snapshot.Found(OUTPUT_STATE::Role::CONNECTOR, property);
+   }
++  //! Hades: ... and of a blob property of the connector, the id of its blob then (0: none)
++  std::optional<uint64_t> FoundBlob(const char* property) const
++  {
++    return m_snapshot.FoundBlob(OUTPUT_STATE::Role::CONNECTOR, property);
++  }
++  //! Hades: true once per capture, for the log of the HDR metadata given back as Kodi asks for them
++  bool TakeHdrIntentNotice() { return std::exchange(m_hdrIntentNoticeDue, false); }
+   /*!
+    * \brief What the settings of Kodi say now of the properties that they own (the colour range, the
+    *        colour format), as the end of native output should leave them: the user may have changed
+    *        one while it lasted, and the end then goes with that, in the same commit, instead of
+    *        what was found. Said again before each try (replaces what was said); one that the
+    *        driver refuses is given up (HandBackRefused()) and the value found goes instead.
++   *        Hades: also the HDR metadata that Kodi's own HDR state has (CSnapshot::SetIntents()).
+    */
+   void SetHandBackIntents(const std::vector<std::pair<std::string, uint64_t>>& intents)
+   {
+@@ -200,6 +208,7 @@ private:
+   bool m_transportOn = false;
+   Driver m_driver = Driver::NONE;
+   bool m_refusalNoticeDue = true;
++  bool m_hdrIntentNoticeDue = true; //!< Hades: see TakeHdrIntentNotice()
+   std::string m_takeOverFailure;
+   bool m_aviBt2020{false}; //!< Hades: see SetAviBt2020()
+   const char* m_contentType{nullptr}; //!< Hades: see SetContentType()
+diff --git a/xbmc/windowing/gbm/drm/OutputState.h b/xbmc/windowing/gbm/drm/OutputState.h
+index 66304b13e09871dd092f277f5ca8699b916f55fd..1878e8a6ae5e15bfd35207940130f6f65b2f92ec 100644
+--- a/xbmc/windowing/gbm/drm/OutputState.h
++++ b/xbmc/windowing/gbm/drm/OutputState.h
+@@ -703,7 +703,9 @@ public:
+    *        changed a setting during native output. Replaces what was said before; a property
+    *        whose intent the driver refused is not given one again, nor one that stays at the
+    *        transport's value (Kodi asks for its own with its next change of mode). Connector
+-   *        properties only.
++   *        properties only. Hades: and the HDR metadata that Kodi's own HDR state has (a blob, by
++   *        its id: 0, or one that Kodi keeps alive while it may be queued), in place of the blob
++   *        found, which a request of Kodi's that had not gone out yet may have taken away already.
+    */
+   void SetIntents(const std::vector<std::pair<std::string, uint64_t>>& intents)
+   {
+@@ -712,7 +714,7 @@ public:
+     for (const auto& [name, value] : intents)
+       for (auto& entry : m_entries)
+         if (entry.role == Role::CONNECTOR && entry.info.name == name && entry.restorable &&
+-            !entry.leaveEmpty && !entry.atTransport && entry.info.kind != Kind::BLOB &&
++            !entry.leaveEmpty && !entry.atTransport &&
+             entry.info.Accepts(value) && !m_intentRefused.count(entry.Key()))
+         {
+           entry.hasIntent = true;
+@@ -729,6 +731,15 @@ public:
+     return entry->original;
+   }
+ 
++  //! Hades: the id of the blob that a blob property had when it was captured (0: none), for the log
++  std::optional<uint64_t> FoundBlob(Role role, std::string_view name) const
++  {
++    const Entry* entry = Find(role, name);
++    if (!entry || entry->info.kind != Kind::BLOB)
++      return std::nullopt;
++    return entry->original;
++  }
++
+   //! What gives the output back, of what is not as found
+   Plan PlanRestore(IKms& kms) const
+   {

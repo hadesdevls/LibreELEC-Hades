@@ -721,3 +721,24 @@ void oc_fn_analyse(const struct oc_fn_measure *m, unsigned int bits, struct oc_f
 			    f->compare[OC_FN_CMP_TOP_BOTTOM] == OC_FN_DIFFERENT);
 	}
 }
+
+const char *oc_form_name(enum oc_form form)
+{
+	return form == OC_FORM_LOW_LATENCY ? "Low-Latency" : form == OC_FORM_STANDARD ? "Standard" : "none";
+}
+
+enum oc_form oc_form_search(bool has_low_latency, uint64_t edid_bit, oc_pass_fn pass, void *ctx,
+			    struct oc_pass passes[OC_FORMS])
+{
+	memset(passes, 0, sizeof(*passes) * OC_FORMS);
+	passes[OC_FORM_STANDARD] = pass(ctx, OC_FORM_STANDARD);
+	if (passes[OC_FORM_STANDARD].taken)
+		return OC_FORM_STANDARD;
+	/* no mode to try, no refusal for the display's EDID (the other form has the same checks of the tunnel, and would
+	 * be refused alike), or a driver without the other form */
+	if (!passes[OC_FORM_STANDARD].tried || !edid_bit || !(passes[OC_FORM_STANDARD].refused & edid_bit) ||
+	    !has_low_latency)
+		return OC_FORM_NONE;
+	passes[OC_FORM_LOW_LATENCY] = pass(ctx, OC_FORM_LOW_LATENCY);
+	return passes[OC_FORM_LOW_LATENCY].taken ? OC_FORM_LOW_LATENCY : OC_FORM_NONE;
+}

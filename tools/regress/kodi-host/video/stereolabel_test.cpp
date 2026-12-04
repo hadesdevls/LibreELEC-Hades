@@ -20,7 +20,12 @@
 //    with the output, and keeps it when the list is closed without a choice (StereoOutputChoice.h, EntryOfModeInUse());
 //  - sequences: a change of the setting from elsewhere is the mode it is; over/under chosen by the user is named
 //    "Over / Under"; the end of the playback; the same mode asked again;
-//  - in the source of the tree, that the code calls the rules so.
+//  - (1.3.2, issue #33, Khazar321 with 1.3.1) the automatic mode is named for what goes out
+//    (StereoOutputChoice.h, NameOfAutomatic()): in use and drawn for frame packing, "Same as movie (sent to the display
+//    as frame packing)"; not in use, for a side-by-side video, "Same as movie (Side by side; sent as frame packing if
+//    the display takes it)"; every other name as before;
+//  - in the source of the tree, that the code calls the rules so, the English strings, and the row "Change mode" of
+//    the 3D settings of Estuary, which names the layout of the video with Kodi's names of its 3D modes.
 // Built with -DOLD_RULE the model of the tree decides as the code before did, which must fail.
 // Prints a FAIL line for each failed check, then "STEREO-LABEL PASSED|FAILED (<n> failed)".
 #include "guilib/StereoOutputChoice.h"
@@ -160,10 +165,27 @@ struct Manager
 #endif
     return mode;
   }
+  // the entry "Same as movie" of the list (1.3.2: LabelOfAutomatic(), the rule NameOfAutomatic())
   std::string AutoEntryLabel(M video) const
   {
     std::string label = Name(M::AUTO);
-    if (now && Preselected(video) == M::AUTO)
+    if (!now)
+      return label;
+    const bool inUse = Preselected(video) == M::AUTO;
+#ifndef OLD_RULE
+    switch (SO::NameOfAutomatic(video, inUse, drawnForFramePacking))
+    {
+      case SO::AutomaticName::SENT_AS_FRAME_PACKING:
+        return label + " (sent to the display as frame packing)";
+      case SO::AutomaticName::OUTPUT:
+        return label + " (" + LabelOfOutput(setting) + ")";
+      case SO::AutomaticName::MOVIE_FRAME_PACKING_IF_TAKEN:
+        return label + " (" + Name(video) + "; sent as frame packing if the display takes it)";
+      case SO::AutomaticName::MOVIE:
+        return label;
+    }
+#endif
+    if (inUse)
       label += " (" + LabelOfOutput(setting) + ")";
     return label;
   }
@@ -224,8 +246,9 @@ int main()
           check(before.Preselected(v.layout) == M::SPLIT_HORIZONTAL && before.JsonLabel() == "Over / Under",
                 row + ": before, the list preselected Over / Under and JSON-RPC named it so (the fault)");
           check(after.Preselected(v.layout) == M::AUTO, row + ": the list preselects Same as movie");
-          check(after.AutoEntryLabel(v.layout) == "Same as movie (Frame packing)",
-                row + ": named \"Same as movie (Frame packing)\" (" + after.AutoEntryLabel(v.layout) + ")");
+          check(after.AutoEntryLabel(v.layout) == "Same as movie (sent to the display as frame packing)",
+                row + ": named \"Same as movie (sent to the display as frame packing)\" (" +
+                    after.AutoEntryLabel(v.layout) + ")");
           check(after.JsonLabel() == "Frame packing", row + ": JSON-RPC names it Frame packing (" + after.JsonLabel() + ")");
           check(after.SettingLabel() == "Frame packing", row + ": the setting's list names it Frame packing");
           check(after.ClosedWithoutChoice(v.layout) == M::AUTO,
@@ -250,7 +273,12 @@ int main()
         else
         {
           check(after.Preselected(v.layout) == before.Preselected(v.layout), row + ": preselected as before");
-          check(after.AutoEntryLabel(v.layout) == "Same as movie", row + ": Same as movie named as before");
+          // (1.3.2) for a side-by-side video, what the automatic mode would send; for any other, as before
+          const std::string expected =
+              v.sideBySide ? "Same as movie (Side by side; sent as frame packing if the display takes it)"
+                           : "Same as movie";
+          check(after.AutoEntryLabel(v.layout) == expected,
+                row + ": Same as movie named \"" + expected + "\" (" + after.AutoEntryLabel(v.layout) + ")");
           check(after.JsonLabel() == before.JsonLabel(), row + ": JSON-RPC as before (" + before.JsonLabel() + ")");
           check(after.SettingLabel() == before.SettingLabel(), row + ": the setting's list as before");
           check(after.ClosedWithoutChoice(v.layout) == before.ClosedWithoutChoice(v.layout),
@@ -304,6 +332,19 @@ int main()
             SO::EntryOfModeInUse(M::SPLIT_VERTICAL, false) == M::SPLIT_VERTICAL &&
             SO::EntryOfModeInUse(M::MONO, false) == M::MONO,
         "EntryOfModeInUse(): Same as movie for over/under drawn for frame packing only");
+  {
+    using N = SO::AutomaticName;
+    bool ok = SO::NameOfAutomatic(M::SPLIT_VERTICAL, true, true) == N::SENT_AS_FRAME_PACKING &&
+              SO::NameOfAutomatic(M::SPLIT_VERTICAL, true, false) == N::OUTPUT &&
+              SO::NameOfAutomatic(M::SPLIT_HORIZONTAL, true, false) == N::OUTPUT &&
+              SO::NameOfAutomatic(M::OFF, true, false) == N::OUTPUT &&
+              SO::NameOfAutomatic(M::SPLIT_VERTICAL, false, false) == N::MOVIE_FRAME_PACKING_IF_TAKEN &&
+              SO::NameOfAutomatic(M::SPLIT_VERTICAL, false, true) == N::MOVIE_FRAME_PACKING_IF_TAKEN;
+    for (M m : {M::OFF, M::SPLIT_HORIZONTAL, M::MONO, M::INTERLACED, M::CHECKERBOARD, M::ANAGLYPH_RED_CYAN})
+      ok = ok && SO::NameOfAutomatic(m, false, false) == N::MOVIE && SO::NameOfAutomatic(m, false, true) == N::MOVIE;
+    check(ok, "NameOfAutomatic(): sent as frame packing in use where drawn so; if the display takes it, side by side "
+              "only; otherwise as before");
+  }
 #endif
 
   // 4. the source of the tree
@@ -322,11 +363,43 @@ int main()
         "OnSettingChanged(): no longer forgotten after the notification");
   check(Has(sm, "KODI::GUILIB::STEREO_OUTPUT::EntryOfModeInUse(mode, m_drawnForFramePacking, m_automaticInUse);") &&
             Has(sm, "      if (entryInUse == selectableMode &&\n") &&
-            Has(sm, "        label += \" (\" + LabelOfOutput(mode) +\n") &&
+            Has(sm, "        label += \" (\" + LabelOfAutomatic(GetStereoModeOfPlayingVideo(), true, mode) +\n") &&
             Has(sm, "                 \")\";\n"
                     "        pDlgSelect->SetSelected(pDlgSelect->Add(label));") &&
             Has(sm, "    mode = entryInUse == RenderStereoMode::AUTO ? RenderStereoMode::AUTO : GetStereoMode();"),
         "GetStereoModeByUserChoice(): the entry of the mode in use, named, kept when closed");
+  check(Has(sm, "        if (KODI::GUILIB::STEREO_OUTPUT::NameOfAutomatic(movie, false, false) ==\n"
+                "            KODI::GUILIB::STEREO_OUTPUT::AutomaticName::MOVIE_FRAME_PACKING_IF_TAKEN)\n"
+                "          label += \" (\" + LabelOfAutomatic(movie, false, mode) + \")\";\n"
+                "        pDlgSelect->Add(label);"),
+        "GetStereoModeByUserChoice(): Same as movie not in use, for a side-by-side video, says it may be frame packing");
+  check(Has(sm, "    case AutomaticName::SENT_AS_FRAME_PACKING:\n      return CGUIUtils::GetHadesString(63846, 55846);\n"
+                "    case AutomaticName::OUTPUT:\n      return LabelOfOutput(mode);\n"
+                "    case AutomaticName::MOVIE_FRAME_PACKING_IF_TAKEN:\n"
+                "      return GetLabelForStereoMode(movie) + \"; \" + CGUIUtils::GetHadesString(63847, 55847);\n"),
+        "LabelOfAutomatic(): the names of NameOfAutomatic()");
+  check(Has(sm, "        preferredLabel += \"; \" + CGUIUtils::GetHadesString(63847, 55847);\n") &&
+            Has(sm, "          + \" (\" + preferredLabel + \")\");") &&
+            Has(sm, "            LabelOfAutomatic(playing, false, mode) + \")\");"),
+        "OnStreamChange(): the choice when a 3D video starts names the automatic mode so");
+  const std::string po = Read("addons/resource.language.en_gb/resources/strings.po");
+  check(Has(po, "msgctxt \"#63846\"\nmsgid \"sent to the display as frame packing\"\n") &&
+            Has(po, "msgctxt \"#63847\"\nmsgid \"sent as frame packing if the display takes it\"\n"),
+        "the English strings 63846 and 63847");
+  // the row "Change mode" of the 3D settings of Estuary: the layout of the video by name, not as Kodi stores it
+  const std::string inc = Read("addons/skin.estuary/xml/Includes_SettingsDialog.xml");
+  const std::string var = Read("addons/skin.estuary/xml/Variables.xml");
+  check(Has(inc, "<label2>[B]$VAR[HadesVideoStereoModeVar][/B]</label2>") &&
+            !Has(inc, "$INFO[VideoPlayer.StereoscopicMode]"),
+        "Estuary: the row Change mode names the layout of the video (HadesVideoStereoModeVar)");
+  check(Has(var, "<variable name=\"HadesVideoStereoModeVar\">") &&
+            Has(var, "String.IsEqual(VideoPlayer.StereoscopicMode,left_right) | "
+                     "String.IsEqual(VideoPlayer.StereoscopicMode,right_left)\">$LOCALIZE[36504]</value>") &&
+            Has(var, "String.IsEqual(VideoPlayer.StereoscopicMode,top_bottom) | "
+                     "String.IsEqual(VideoPlayer.StereoscopicMode,bottom_top)\">$LOCALIZE[36503]</value>") &&
+            Has(var, "String.IsEqual(VideoPlayer.StereoscopicMode,mono)\">$LOCALIZE[36509]</value>") &&
+            Has(var, "\t\t<value>$INFO[VideoPlayer.StereoscopicMode]</value>\n\t</variable>"),
+        "Estuary: HadesVideoStereoModeVar, Kodi's names of side by side, over/under and 2D; any other as stored");
   check(Has(sm, "std::string CStereoscopicsManager::GetLabelOfModeInUse() const\n{\n"
                 "  return LabelOfOutput(GetStereoMode());"),
         "GetLabelOfModeInUse(): LabelOfOutput() of the mode in use");

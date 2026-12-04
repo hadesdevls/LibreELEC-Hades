@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 03:10:43 +0000
+Subject: [PATCH] [Hades][3D] A playback that stops on AR glasses in 3D leaves
+ the menus side by side
+
+On AR glasses switched to 3D (a display that shows two pictures), no 3D
+is drawn side by side, so that each eye sees the whole interface. A 3D
+video that stopped there turned 3D off in the graphics context, with the
+resolution of the menus, as on any display: the interface was drawn
+across the whole frame, as one 32:9 picture. The stereoscopics manager,
+whose "off" on such a display is side by side, found its mode unchanged
+and set nothing, so the menus stayed so, and the next 3D video started
+with no 3D drawn (issue #47, an Xreal Air 1).
+
+The menus now go back in the way of drawing that the manager has for no
+3D (STEREO_OUTPUT::MenusAfterStop()): side by side on such a display,
+where nothing changes at the stop, and 3D off anywhere else, as before.
+The log line says which.
+
+Fixes: 1cb69da19d4a ("[Hades][guilib] 3D: side by side by itself on AR glasses switched to 3D")
+---
+ xbmc/guilib/StereoOutputChoice.h   | 15 +++++++++++++++
+ xbmc/guilib/StereoscopicsManager.h |  7 ++++---
+ xbmc/windowing/GraphicContext.cpp  | 21 ++++++++++++++++-----
+ 3 files changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/guilib/StereoOutputChoice.h b/xbmc/guilib/StereoOutputChoice.h
+index 5e70f86480b01bcd93eb39ef74dc6530b861f84d..f664f8422732ade8cdf553cf0946dfde47127870 100644
+--- a/xbmc/guilib/StereoOutputChoice.h
++++ b/xbmc/guilib/StereoOutputChoice.h
+@@ -238,6 +238,21 @@ constexpr RenderStereoMode OnTwoPictureDisplay(RenderStereoMode drawn,
+   return drawn;
+ }
+ 
++/*!
++ * \brief (Hades) The way of drawing the menus once a playback stopped, where 3D is turned off then
++ * (videoplayer.quitstereomodeonstop): no 3D as the stereoscopics manager draws it
++ * (OnTwoPictureDisplay()), side by side on a display that shows two pictures.
++ * CGraphicContext::SetFullScreenVideo() sets it with the resolution of the menus, and the manager
++ * then finds it in use (CStereoscopicsManager::OnPlaybackStopped()). Off set there, on AR glasses in
++ * 3D, left the interface across the whole frame, with the manager's mode side by side still, and the
++ * next 3D video was drawn in it with no 3D (issue #47).
++ * \param twoPictures the display shows two pictures and the setting lets the interface follow it
++ */
++constexpr RenderStereoMode MenusAfterStop(bool twoPictures)
++{
++  return OnTwoPictureDisplay(RenderStereoMode::OFF, twoPictures, false);
++}
++
+ /*!
+  * \brief (Hades) Whether the eyes are drawn one above the other: over/under, and interlaced where its
+  * lines are interleaved when the frame goes out (CRenderSystemBase::DrawsInterlacedAsTopAndBottom())
+diff --git a/xbmc/guilib/StereoscopicsManager.h b/xbmc/guilib/StereoscopicsManager.h
+index 7e6127ce2e75eeba57e7f4678c1580eba4977ddb..31788cc4eea926a1bcf61110e68aa1c1639701a5 100644
+--- a/xbmc/guilib/StereoscopicsManager.h
++++ b/xbmc/guilib/StereoscopicsManager.h
+@@ -52,6 +52,10 @@ public:
+   std::string GetLabelOfModeInUse() const;
+   //! Hades: side by side in use goes out with each eye whole (LabelOfOutput() names it so)
+   bool WholeEyesShown() const { return m_wholeEyesShown; }
++  //! Hades: the display shows two pictures side by side (CWinSystem::ShowsTwoPictures(): AR glasses
++  //! in 3D), and the setting lets the interface follow it (videoscreen.hadestwopictures); the menus
++  //! after a playback are drawn for it (CGraphicContext::SetFullScreenVideo(), issue #47)
++  bool TwoPicturesFollowed() const;
+ 
+   void SetStereoMode(const RenderStereoMode mode);
+ 
+@@ -94,9 +98,6 @@ private:
+   //! "Same as movie", for a video of the layout movie, with the mode in use mode
+   std::string LabelOfAutomatic(RenderStereoMode movie, bool inUse, RenderStereoMode mode) const;
+   void OnPlaybackStopped(void);
+-  //! Hades: the display shows two pictures side by side (CWinSystem::ShowsTwoPictures(): AR glasses
+-  //! in 3D), and the setting lets the interface follow it (videoscreen.hadestwopictures)
+-  bool TwoPicturesFollowed() const;
+   //! Hades: side by side set, or left, as such a display comes or goes (on the GUI thread)
+   void FollowTwoPictures();
+ 
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index 9e8f155478c891ec585e4a8957be4a84484650ac..b0f2b9dd0b63d4fec485186b64fff006e8b8f936 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -15,6 +15,7 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/StereoOutputChoice.h"
++#include "guilib/StereoscopicsManager.h"
+ #include "guilib/TextureManager.h"
+ #include "guilib/gui3d.h"
+ #include "input/InputManager.h"
+@@ -388,14 +389,24 @@ void CGraphicContext::SetFullScreenVideo(bool bOnOff)
+       // layout), and turning 3D off set the mode once more: two mode sets where one does, each a
+       // switch of the display into 3D and out of it, which a projector takes seconds to follow.
+       // The manager finds 3D off then, and sets nothing.
+-      if (!appPlayer->IsPlayingVideo() && m_nextStereoMode != RenderStereoMode::OFF &&
++      // Hades: ... off as the manager draws it (STEREO_OUTPUT::MenusAfterStop()): side by side on a
++      // display that shows two pictures (AR glasses in 3D), where the menus were drawn so before the
++      // playback; off set here left them across the whole frame, and the manager, side by side
++      // still, set nothing for them or for the next 3D video (issue #47)
++      CGUIComponent* gui = CServiceBroker::GetGUI();
++      const RenderStereoMode menus = KODI::GUILIB::STEREO_OUTPUT::MenusAfterStop(
++          gui && gui->GetStereoscopicsManager().TwoPicturesFollowed());
++      if (!appPlayer->IsPlayingVideo() && m_nextStereoMode != menus &&
+           CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+               CSettings::SETTING_VIDEOPLAYER_QUITSTEREOMODEONSTOP))
+       {
+-        CLog::Log(LOGINFO, "3D: the playback stopped: the menus go back to their resolution with "
+-                           "3D off, in one change of mode");
+-        m_stereoMode = RenderStereoMode::OFF;
+-        m_nextStereoMode = RenderStereoMode::OFF;
++        CLog::Log(LOGINFO, "3D: the playback stopped: the menus go back to their resolution {}, in "
++                           "one change of mode",
++                  menus == RenderStereoMode::OFF
++                      ? "with 3D off"
++                      : "side by side, as the display shows two pictures (AR glasses in 3D)");
++        m_stereoMode = menus;
++        m_nextStereoMode = menus;
+         // (forced, as a change of the stereo mode is in Flip(): the sizes of the
+         // view are those of an eye until the resolution is set again, and the menus' resolution is
+         // often the one the video played in, 2160p60 for a film of 48 frames a second, which a

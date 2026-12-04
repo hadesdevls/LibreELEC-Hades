@@ -3,7 +3,10 @@
 """Makes the test patterns of Kodi of LibreELEC Hades (System > Picture calibration > Test patterns): one
 Matroska file for each signal, SDR (BT.709), HDR10 (PQ, BT.2020) and Dolby Vision (profile 8.1: the HDR10
 pictures with an RPU each), every pattern a chapter of its own, and patterns.json (what each pattern is: its
-regions and their codes). Runs at build time on the build host: x265 encodes, the rest is Python of this
+regions and their codes). And one more of Dolby Vision, "Dolby Vision black": the patterns near black, mastered
+for 4000 cd/m2, brighter than the peak any TV declares, so that a TV that maps the picture itself maps them and
+applies to them the black adjustment of Hades (videoscreen.hadesdvblackstep, which moves the trim offset of the
+metadata; issue #37: a TV applies trims only to a video mastered brighter than its own target). Runs at build time on the build host: x265 encodes, the rest is Python of this
 directory and of the clips of "Check this setup" (hades-check: card.py, hevc.py, mkv.py, dovi.py), standard
 library only. Deterministic: the same bytes on every run.
 
@@ -34,6 +37,9 @@ X265_COMMON = ["--preset", "medium", "--lossless", "--keyint", "1", "--min-keyin
                "--no-scenecut", "--no-open-gop", "--frame-threads", "1", "--pools", "4",
                "--lookahead-slices", "0", "--no-info", "--sar", "1:1", "--no-asm", "--log-level", "error"]
 
+# the peak of the mastering display of "Dolby Vision black", brighter than any TV declares (cd/m2)
+BLACK_MASTER_NITS = 4000.0
+
 FORMATS = [
     {"id": "sdr", "label": "SDR (BT.709)", "file": "hades-patterns-sdr.mkv", "width": 1920, "height": 1080,
      "bits": 8, "signal": "sdr", "matrix": 1, "transfer": 1, "primaries": 1},
@@ -42,6 +48,10 @@ FORMATS = [
     {"id": "dv81", "label": "Dolby Vision (profile 8.1)", "file": "hades-patterns-dv81.mkv", "width": 3840,
      "height": 2160, "bits": 10, "signal": "pq", "matrix": 9, "transfer": 16, "primaries": 9,
      "dovi_profile": 8},
+    # (the black adjustment: mastered for 4000 cd/m2, master_nits; the others as card.MASTERING)
+    {"id": "dv81black", "label": "Dolby Vision black (profile 8.1, mastered for 4000 cd/m2)",
+     "file": "hades-patterns-dv81-black.mkv", "width": 3840, "height": 2160, "bits": 10, "signal": "pq",
+     "matrix": 9, "transfer": 16, "primaries": 9, "dovi_profile": 8, "master_nits": BLACK_MASTER_NITS},
 ]
 
 # grid of 1920x1080 (as card.py): rectangles in grid pixels, multiples of 8, doubled at 3840x2160
@@ -140,16 +150,21 @@ def patterns_sdr():
 HDR_STEPS = (0, 0.1, 0.5, 1, 2, 5, 10, 20, 50, 100, 150, 203, 300, 400, 500, 600, 700, 800, 900, 1000)
 
 
+def black_hdr():
+    """the patterns of black of 10 bits, limited range, PQ: PLUGE and black clipping"""
+    black = grey_pq(0)
+    pl = [((560, 240, 720, 840), grey_code(46, 10)), ((880, 240, 1040, 840), grey_code(82, 10)),
+          ((1200, 240, 1360, 840), grey_code(99, 10))]
+    return [("PLUGE: black Y 64, bars Y 46 (-2 %), 82 (+2 %), 99 (+4 %)", black, pl),
+            ("Black clipping: bars Y 32 to 100 on Y 64", black,
+             bars([grey_code(y, 10) for y in range(32, 101, 4)], 96, 240, 840))]
+
+
 def patterns_hdr():
     """the same for HDR10 and Dolby Vision: 10 bits, limited range, BT.2020, PQ; nothing above 1000 cd/m2,
     the mastering display of the files (card.MASTERING)"""
     black = grey_pq(0)
-    out = []
-    pl = [((560, 240, 720, 840), grey_code(46, 10)), ((880, 240, 1040, 840), grey_code(82, 10)),
-          ((1200, 240, 1360, 840), grey_code(99, 10))]
-    out.append(("PLUGE: black Y 64, bars Y 46 (-2 %), 82 (+2 %), 99 (+4 %)", black, pl))
-    out.append(("Black clipping: bars Y 32 to 100 on Y 64", black,
-                bars([grey_code(y, 10) for y in range(32, 101, 4)], 96, 240, 840)))
+    out = black_hdr()
     hi = (600, 650, 700, 750, 800, 850, 900, 950, 1000)
     hv = [grey_pq(n) for n in hi]
     out.append(("Highlight steps: 600 to 1000 cd/m2 (Y %d to %d)" % (hv[0][0], hv[-1][0]), black,
@@ -177,6 +192,31 @@ def patterns_hdr():
             c = colour_pq(lin, "%s %s" % (gamut, n))
             out.append(("Colour %s: %s, white 100 cd/m2 (Y %d, Cb %d, Cr %d)" % (gamut, n, c[0], c[1], c[2]),
                         black, [(centred(0.1), c)]))
+    return out
+
+
+# the steps near black of "Dolby Vision black", in cd/m2
+NEAR_BLACK = (0, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1)
+
+
+def patterns_black():
+    """the patterns of "Dolby Vision black" (10 bits, limited range, BT.2020, PQ, mastered for 4000 cd/m2): PLUGE
+    and black clipping, the steps near black side by side and apart on black, and the steps again with a highlight
+    at the peak of the master (a picture whose own level 1 reaches it)"""
+    black = grey_pq(0)
+    out = black_hdr()
+    nb = [grey_pq(n) for n in NEAR_BLACK]
+    what = ", ".join(fmt_nits(n) for n in NEAR_BLACK)
+    steps = bars(nb, 200, 240, 840)
+    out.append(("Near-black steps: %s cd/m2 (Y %d to %d)" % (what, nb[0][0], nb[-1][0]), black, steps))
+    x0 = r8((GW - (8 * 144 + 7 * 64)) / 2.0)
+    patches = [((x0 + k * 208, 464, x0 + k * 208 + 144, 608), c) for k, c in enumerate(nb[1:])]
+    out.append(("Near-black patches on black: %s cd/m2" % ", ".join(fmt_nits(n) for n in NEAR_BLACK[1:]),
+                black, patches))
+    # (the highest code at or below the peak of the master: MaxCLL no higher than the mastering display)
+    top = int(math.floor(64 + 876 * card.pq_oetf(BLACK_MASTER_NITS)))
+    out.append(("Near-black steps with a highlight at the peak of the master (Y %d)" % top, black,
+                steps + [((1760, 40, 1880, 120), grey_code(top, 10))]))
     return out
 
 
@@ -356,9 +396,16 @@ def write_mkv(path, f, hv, aus, names, colour, mastering, cll, dv):
         out.write(header + m.el(m.SEGMENT, body, 8))
 
 
-def master_display():
-    """x265's --master-display of card.MASTERING (P3-D65, 1000 and 0.005 cd/m2), as gen_video.py writes it"""
-    mm = card.MASTERING
+def mastering_of(f):
+    """the mastering display of a format: card.MASTERING (P3-D65, 1000 and 0.005 cd/m2), or its peak master_nits"""
+    mm = dict(card.MASTERING)
+    if f.get("master_nits"):
+        mm["max_nits"] = float(f["master_nits"])
+    return mm
+
+
+def master_display(mm):
+    """x265's --master-display of a mastering display (mastering_of()), as gen_video.py writes it"""
     xy = lambda p: "(%d,%d)" % (card.rnd(p[0] / 0.00002, "x"), card.rnd(p[1] / 0.00002, "y"))
     return "G%sB%sR%sWP%sL(%d,%d)" % (xy(P3[1]), xy(P3[2]), xy(P3[0]), xy(card.D65),
                                       card.rnd(mm["max_nits"] * 10000, "Lmax"), card.rnd(mm["min_nits"] * 10000, "Lmin"))
@@ -374,8 +421,8 @@ def make(f, pats, x265, out_dir, tmp):
     if f["signal"] == "pq":
         lights = [light(f, bg, rects) for _, bg, rects in pats]
         cll = (int(math.floor(max(l[0] for l in lights) + 0.5)), int(math.floor(max(l[1] for l in lights) + 0.5)))
-        md = master_display()
-        mm = card.MASTERING
+        mm = mastering_of(f)
+        md = master_display(mm)
         mastering = (P3, card.D65, mm["max_nits"], mm["min_nits"])
         entry["mastering"] = {"primaries": [list(p) for p in P3], "white": list(card.D65),
                               "max_nits": mm["max_nits"], "min_nits": mm["min_nits"]}
@@ -396,7 +443,7 @@ def make(f, pats, x265, out_dir, tmp):
     dv = None
     rpus = []
     if f.get("dovi_profile"):
-        mm = card.MASTERING
+        mm = mastering_of(f)
         level = dovi.dv_level(f["width"], f["height"], FPS)
         for k, (peak, mean, l1) in enumerate(lights):
             # clamped as dovi_tool clamps a level 1 block for CM v2.9 (as card.level1())
@@ -439,7 +486,7 @@ def load_clips(d):
 
 
 def all_patterns(fid):
-    return patterns_sdr() if fid == "sdr" else patterns_hdr()
+    return {"sdr": patterns_sdr, "dv81black": patterns_black}.get(fid, patterns_hdr)()
 
 
 def main():

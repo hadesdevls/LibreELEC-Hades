@@ -6,7 +6,8 @@
 // surfaceless, OpenGL ES 3): pictures of 8 bits (NV12's luma, R8) and of 10 bits in 16 (P010's, R16), limited and
 // full range, a texture taller than the picture (a VAAPI surface of 2176 rows for 2160) whose rows below it are
 // left out, a measurement read back at a later frame and never waited for, at most twice a second, and the state
-// of GL put back as it was. Prints a line per failed check and PASSED or FAILED (n) last.
+// of GL put back as it was; (1.3.2) the bar above the picture from the same samples (Tick(..., top), subtitles inside
+// the picture). Prints a line per failed check and PASSED or FAILED (n) last.
 // Built with stubs of Kodi's system_gl.h and utils/log.h (stub/).
 #include "cores/VideoPlayer/VideoRenderers/SubtitleBarsGLES.h"
 
@@ -37,9 +38,12 @@ static void expect(bool ok, const char* what)
 }
 
 // a luma texture of w x th texels, the picture w x h in it: bars of bar rows at its top and bottom of code
-// black, picture of code lit, the rows below the picture (padding) of code pad
-static GLuint Luma(bool sixteen, int w, int th, int h, int bar, unsigned black, unsigned lit, unsigned pad)
+// black, picture of code lit, the rows below the picture (padding) of code pad; barTop the rows of the bar above the
+// picture where they differ from those of the bar under it
+static GLuint Luma(
+    bool sixteen, int w, int th, int h, int bar, unsigned black, unsigned lit, unsigned pad, int barTop = -1)
 {
+  const int above = barTop < 0 ? bar : barTop;
   GLuint t = 0;
   glGenTextures(1, &t);
   glBindTexture(GL_TEXTURE_2D, t);
@@ -49,7 +53,7 @@ static GLuint Luma(bool sixteen, int w, int th, int h, int bar, unsigned black, 
     for (int y = 0; y < th; ++y)
       for (int x = 0; x < w; ++x)
         v[static_cast<size_t>(y) * w + x] =
-            static_cast<uint16_t>((y >= h ? pad : (y < bar || y >= h - bar) ? black : lit) << 6);
+            static_cast<uint16_t>((y >= h ? pad : (y < above || y >= h - bar) ? black : lit) << 6);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_R16_EXT, w, th, 0, GL_RED, GL_UNSIGNED_SHORT, v.data());
   }
   else
@@ -58,7 +62,7 @@ static GLuint Luma(bool sixteen, int w, int th, int h, int bar, unsigned black, 
     for (int y = 0; y < th; ++y)
       for (int x = 0; x < w; ++x)
         v[static_cast<size_t>(y) * w + x] =
-            static_cast<uint8_t>(y >= h ? pad : (y < bar || y >= h - bar) ? black : lit);
+            static_cast<uint8_t>(y >= h ? pad : (y < above || y >= h - bar) ? black : lit);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, th, 0, GL_RED, GL_UNSIGNED_BYTE, v.data());
   }
@@ -70,11 +74,11 @@ static GLuint Luma(bool sixteen, int w, int th, int h, int bar, unsigned black, 
 
 // what Tick gives within some frames (a frame every 5 ms, as many as it takes the GPU, at most 3 s)
 static bool Measured(CBarsMeasureGLES& m, GLuint t, int tw, int th, int w, int h, float scale, float black,
-                     Measure& out, int* frames = nullptr)
+                     Measure& out, int* frames = nullptr, Measure* top = nullptr)
 {
   for (int i = 0; i < 600; ++i)
   {
-    if (m.Tick(t, tw, th, w, h, scale, black, out))
+    if (m.Tick(t, tw, th, w, h, scale, black, out, top))
     {
       if (frames)
         *frames = i;
@@ -191,6 +195,16 @@ int main()
     const bool gotDark = Measured(m, d, 3840, 2160, 3840, 2160, 1.0f, 16.0f / 255.0f, out);
     expect(gotDark && out.black == 276 && !out.edge, "a dark scene: its black rows, no edge");
     glDeleteTextures(1, &d);
+    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    // (1.3.2) the bar above the picture from the same samples: 200 rows above it, 276 under it, in a surface of
+    // 2176 rows whose rows below the picture are lit (left out from the top as from the bottom)
+    const GLuint a = Luma(true, 3840, 2176, 2160, 276, 64, 500, 1023, 200);
+    Measure above;
+    const bool gotTop = Measured(m, a, 3840, 2176, 3840, 2160, 1.0f, 16.0f / 255.0f, out, nullptr, &above);
+    expect(gotTop && out.black == 276 && out.edge && above.height == 2160 && above.black == 200 &&
+               above.across == 200 && above.edge,
+           "10 bits in 16: the bar of 200 rows above the picture and that of 276 under it, from the same samples");
+    glDeleteTextures(1, &a);
     std::this_thread::sleep_for(std::chrono::milliseconds(520));
   }
   // 10 bits of software decoding (the codes in the low bits: the scale of CConvertMatrix), full range

@@ -370,4 +370,28 @@ bool oc_fn_fits(const uint32_t *g, const uint32_t *a, unsigned int n);
 /* Two families of n words compared as two classes are (enum oc_fn_compare) */
 enum oc_fn_compare oc_fn_same(const uint32_t *a, const uint32_t *b, unsigned int n);
 
+/*
+ * The form of the Dolby Vision tunnel in which the output is measured. Standard (DVBRIDGE_DV_STANDARD_LAB alone), and
+ * Low-Latency (DVBRIDGE_DV_LOW_LATENCY_LAB with it) for a display that offers Dolby Vision Low-Latency only: an LG TV
+ * in its game mode, a device between the card and the display that offers that form alone. The scanout and every
+ * check of the tunnel are the same in both (linux-9949 for amdgpu, linux-9950 for i915 and xe): only the InfoFrames
+ * and the rule for the display differ, so what is measured is the same.
+ */
+enum oc_form { OC_FORM_NONE = -1, OC_FORM_STANDARD = 0, OC_FORM_LOW_LATENCY = 1 };
+#define OC_FORMS 2
+const char *oc_form_name(enum oc_form form);
+/* What a pass over the modes in one form found: a mode taken, the modes tried, the bits of DVBRIDGE_REFUSED of
+ * its refusals */
+struct oc_pass {
+	bool taken;
+	unsigned int tried;
+	uint64_t refused;
+};
+typedef struct oc_pass (*oc_pass_fn)(void *ctx, enum oc_form form);
+/* The form in which the check measures: the Standard form; where the driver took it in no mode, refused it for the
+ * display's EDID (edid_bit among the bits of its refusals) and has the Low-Latency form, that form. Returns the form
+ * taken, or OC_FORM_NONE; passes[] has what each pass found (a form that was not tried: all zero). */
+enum oc_form oc_form_search(bool has_low_latency, uint64_t edid_bit, oc_pass_fn pass, void *ctx,
+			    struct oc_pass passes[OC_FORMS]);
+
 #endif

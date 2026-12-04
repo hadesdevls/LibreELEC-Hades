@@ -25,6 +25,10 @@
 //    are interleaved in the framebuffer that goes out (KODI::RENDERING::OutputFramebuffer()), not in framebuffer 0;
 //  - "the MV-HEVC DV files play ... the wrong colors": the Dolby Vision bridge draws into that framebuffer too; it
 //    refused every picture there, and the stream fell back to Kodi's shaders with its IPT base layer.
+//  - (1.3.2, issue #47, an Xreal Air 1) "I stop the movie and the UI is now 32:9 superwide 2D", and the next 3D movie
+//    started broken: a playback that stopped turned 3D off in the graphics context (CGraphicContext::
+//    SetFullScreenVideo()), and the manager, whose no 3D is side by side on such a display, found its mode unchanged
+//    and set nothing; the menus now go back as the manager draws no 3D (STEREO_OUTPUT::MenusAfterStop()).
 // A model of the rules, with those of StereoOutputChoice.h of the tree, and the source of the tree for the rest.
 // Built with -DOLD_RULE the model decides as the code before did (no display shows two pictures, nothing is drawn
 // side by side for it), which must fail.
@@ -113,6 +117,17 @@ M Floor(M drawn, bool twoPictures, bool automatic)
 #endif
 }
 
+//! the way of drawing of the menus once a playback stopped, 3D turned off then (CGraphicContext::SetFullScreenVideo())
+M MenusAfterStop(bool twoPictures)
+{
+#ifdef OLD_RULE
+  (void)twoPictures;
+  return M::OFF; // (1.3.1: 3D off at every stop)
+#else
+  return SO::MenusAfterStop(twoPictures);
+#endif
+}
+
 //! KODI::MULTIVIEW::Allowed() as the call sites ask it: the automatic setting reads the second view where the display
 //! shows 3D
 bool SecondViewRead(bool takesStereo, const Sizes& modes)
@@ -130,6 +145,9 @@ struct Manager
   bool inUse{false};
   M asked{M::OFF};
   int switches{0}; //!< the lines of kodi.log that say it starts or ends
+  M gfx{M::OFF}; //!< the way of drawing of the graphics context (CGraphicContext::GetStereoMode())
+  int stopSets{0}; //!< the changes of it at the stops of the playbacks
+  bool stopping{false};
 
   M VideoLayout{M::OFF}; //!< what the automatic mode resolves to (the video's layout)
 
@@ -145,7 +163,36 @@ struct Manager
     if (inUse != two)
       ++switches;
     inUse = two;
-    setting = floored;
+    // (a change of the setting applies it: OnSettingChanged(), ApplyStereoMode())
+    if (floored != setting)
+    {
+      setting = floored;
+      Apply();
+    }
+  }
+  //! ApplyStereoMode(): the graphics context set to the mode, where it differs
+  void Apply()
+  {
+    if (gfx == setting)
+      return;
+    gfx = setting;
+    if (stopping)
+      ++stopSets;
+  }
+  //! the end of a playback, videoplayer.quitstereomodeonstop on (its default): CGraphicContext::SetFullScreenVideo()
+  //! sets the menus' way of drawing with their resolution, then OnPlaybackStopped() turns 3D off
+  void Stop()
+  {
+    stopping = true;
+    const M menus = MenusAfterStop(Followed());
+    if (gfx != menus)
+    {
+      gfx = menus;
+      ++stopSets;
+    }
+    if (setting != M::OFF)
+      SetStereoMode(M::OFF);
+    stopping = false;
   }
   void Follow()
   {
@@ -159,6 +206,7 @@ struct Manager
   void SetInSetting(M mode)
   {
     setting = mode;
+    Apply();
     if (inUse)
       ++switches;
     inUse = false;
@@ -267,6 +315,52 @@ void Sequences()
   }
 }
 
+//! (1.3.2, issue #47) a playback that stops on the glasses in 3D, and on an ordinary display
+void StopOnGlasses()
+{
+  {
+    Manager m;
+    m.SetStereoMode(M::OFF); // (Initialize())
+    m.twoPicturesDisplay = true;
+    m.Follow();
+    check(m.gfx == M::SPLIT_VERTICAL, "the glasses in 3D: the menus are drawn side by side");
+    m.VideoLayout = M::SPLIT_VERTICAL; // a 3D Blu-ray, both views side by side, "Same as movie"
+    m.SetStereoMode(M::AUTO);
+    check(m.gfx == M::SPLIT_VERTICAL, "a 3D film plays side by side on them");
+    m.Stop();
+    check(m.gfx == M::SPLIT_VERTICAL && m.setting == M::SPLIT_VERTICAL,
+          "the film stopped: the menus are side by side, as the manager has them (issue #47)");
+    check(m.stopSets == 0, "... and nothing of the output changed for it");
+    m.SetStereoMode(M::AUTO);
+    check(m.gfx == M::SPLIT_VERTICAL, "the next 3D film is drawn side by side (issue #47)");
+    m.Stop();
+    m.VideoLayout = M::OFF; // a 2D film, "Same as movie"
+    m.SetStereoMode(M::AUTO);
+    m.Stop();
+    check(m.gfx == M::SPLIT_VERTICAL && m.stopSets == 0,
+          "a 2D film stopped on them: the menus side by side, nothing changed");
+    m.VideoLayout = M::SPLIT_VERTICAL;
+    m.SetStereoMode(M::AUTO);
+    m.SetStereoMode(M::SPLIT_HORIZONTAL); // over/under chosen while it plays
+    check(m.gfx == M::SPLIT_HORIZONTAL, "over/under chosen on them is drawn so");
+    m.Stop();
+    check(m.gfx == M::SPLIT_VERTICAL && m.setting == M::SPLIT_VERTICAL && m.stopSets == 1,
+          "... and stopped: the menus side by side, in one change");
+    m.twoPicturesDisplay = false; // the glasses back to 2D
+    m.Follow();
+    check(m.gfx == M::OFF && m.setting == M::OFF, "the glasses back to 2D after the films: 2D");
+  }
+  {
+    Manager m;
+    m.SetStereoMode(M::OFF);
+    m.VideoLayout = M::SPLIT_VERTICAL;
+    m.SetStereoMode(M::AUTO);
+    m.Stop();
+    check(m.gfx == M::OFF && m.setting == M::OFF && m.stopSets == 1,
+          "an ordinary display: a 3D film stopped turns 3D off, in one change, as before");
+  }
+}
+
 void Source()
 {
   const std::string disc = Read("xbmc/cores/VideoPlayer/MultiviewDisc.cpp");
@@ -308,6 +402,17 @@ void Source()
         "source: the manager follows the display and goes back to the mode asked before");
   check(Has(sm, "CSettings::SETTING_VIDEOSCREEN_HADESTWOPICTURES});"),
         "source: the manager follows the setting");
+  {
+    // (1.3.2, issue #47) the stop sets the menus as the manager draws no 3D, side by side on the glasses
+    const std::string full = Function(Read("xbmc/windowing/GraphicContext.cpp"),
+                                      "void CGraphicContext::SetFullScreenVideo(bool bOnOff)");
+    check(Has(full, "KODI::GUILIB::STEREO_OUTPUT::MenusAfterStop(\n"
+                    "          gui && gui->GetStereoscopicsManager().TwoPicturesFollowed())") &&
+              Has(full, "m_nextStereoMode != menus &&") &&
+              Has(full, "m_stereoMode = menus;\n        m_nextStereoMode = menus;") &&
+              !Has(full, "Mode = RenderStereoMode::OFF;"),
+          "source: a playback that stops sets the menus as the manager draws no 3D (issue #47)");
+  }
   {
     // (the step is posted twice in OnSettingChanged(): for the setting of the glasses, and for the mode set in its
     // setting)
@@ -377,6 +482,7 @@ int main()
 {
   Rules();
   Sequences();
+  StopOnGlasses();
   Source();
   std::printf("%s (%d failed)\n", failures ? "TWO-PICTURES FAILED" : "TWO-PICTURES PASSED", failures);
   return failures ? 1 : 0;

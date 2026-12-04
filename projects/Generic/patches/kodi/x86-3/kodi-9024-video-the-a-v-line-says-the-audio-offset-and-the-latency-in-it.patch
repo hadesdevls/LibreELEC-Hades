@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:10:47 +0000
+Subject: [PATCH] [Hades][video] The A/V line says the audio offset and the
+ latency in it
+
+The A/V offset of the log ("DVBridge: A/V in the last 10 s", and "A/V:"
+in the minute line of the ordinary output) is the flip of each frame
+against where the audio engine plays its sound. The render manager
+chooses the frames later by the audio offset of the video's settings
+and earlier by the video latency of advancedsettings.xml, and the sound
+does not move with them: the figure has both in it (the model of the
+display latency leaves them out). An offset that a user set for a
+projector or a receiver read as a fault of the sync: a report of
+2026-12-04 had -87 to -146 ms there while the lines of the model and of
+the passthrough said that the sync was right.
+
+The render manager now tells the two settings with each frame chosen,
+and the line says them, and what they move it by, as they were for the
+frames counted (and that they changed, where they did in that time).
+Nothing of the sync changes.
+
+Fixes: bcc4f63fad2f ("dvbridge: native output in sync with the sound as the ordinary output, and its A/V offset in the log")
+---
+ .../VideoRenderers/RenderManager.cpp          |  4 +-
+ xbmc/windowing/gbm/PresentLag.h               | 55 ++++++++++++++++++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 11 ++--
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  | 17 +++++-
+ 4 files changed, 79 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index e039c3d0f19b0bdd1940bad05e642f8ec24c4c7b..c44b62afaa2bc367c3b3a9bea88aa93480792b83 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -2010,7 +2010,9 @@ void CRenderManager::PrepareNextRender()
+                     static_cast<int64_t>(
+                         (m_latencyTweak - static_cast<double>(m_videoDelay) - measuredMs) * 1e6)
+               : 0;
+-      dvWindow->VideoFrameChosen(dueNs, soundNs, modelNs);
++      // (Hades: ... with the settings of the user that the A/V offset has in it, the model not)
++      dvWindow->VideoFrameChosen(dueNs, soundNs, modelNs,
++                                 {static_cast<double>(m_videoDelay), m_latencyTweak});
+     }
+   };
+ #endif
+diff --git a/xbmc/windowing/gbm/PresentLag.h b/xbmc/windowing/gbm/PresentLag.h
+index f160e9b6c6fe1b695921009ff7b4dd8640f9ecbc..d2a9873f73721ad5197c0847463542e80a036fb7 100644
+--- a/xbmc/windowing/gbm/PresentLag.h
++++ b/xbmc/windowing/gbm/PresentLag.h
+@@ -73,6 +73,32 @@ public:
+     w.maxMs = std::max(w.maxMs, ms);
+   }
+ 
++  //! Hades: the settings of the user that move the picture against its sound, in ms: the audio
++  //! offset of the video's settings (CVideoSettings::m_AudioDelay) and the video latency of
++  //! advancedsettings.xml for the refresh rate (CAdvancedSettings::GetLatencyTweak()). The render
++  //! manager chooses the frames that much later (the offset) and earlier (the latency) than the
++  //! display latency says, and a sound measured where the audio engine plays it does not move with
++  //! them: an A/V offset counted with them has them in it (AvText())
++  struct AvSettings
++  {
++    double audioOffsetMs = 0.0;
++    double latencyMs = 0.0;
++    bool operator==(const AvSettings&) const = default;
++  };
++
++  //! An A/V offset (soundNs for dueNs), with the settings in effect for its frame
++  void Add(Way way, int64_t dueNs, int64_t flipNs, const AvSettings& settings)
++  {
++    const unsigned int before = Count(way);
++    Add(way, dueNs, flipNs);
++    if (Count(way) == before)
++      return; // (left out)
++    if (m_settingsSeen && !(settings == m_settings))
++      m_settingsChanged = true;
++    m_settings = settings;
++    m_settingsSeen = true;
++  }
++
+   unsigned int Count(Way way) const { return m_ways[static_cast<size_t>(way)].count; }
+   double AverageMs(Way way) const
+   {
+@@ -130,12 +156,32 @@ public:
+     }
+     if (text.empty())
+       return text;
+-    return "the picture went out against its sound by " + text +
++    text = "the picture went out against its sound by " + text +
+            " (positive: after it; at the output of this computer, before the display; the sound "
+            "where the audio engine measured it)";
++    // Hades: ... and what the settings of the user move it by: an offset set for a display or a
++    // receiver is in it, and is no fault of the sync
++    if (m_settingsSeen)
++    {
++      char settings[256];
++      std::snprintf(settings, sizeof(settings),
++                    "; in it: the audio offset of the video's settings, %+.3f s, and the video "
++                    "latency of advancedsettings.xml, %.0f ms, which move it by %+.1f ms%s",
++                    m_settings.audioOffsetMs / 1000.0, m_settings.latencyMs,
++                    m_settings.audioOffsetMs - m_settings.latencyMs,
++                    m_settingsChanged ? " (as they are at the end: they changed in this time)" : "");
++      text += settings;
++    }
++    return text;
+   }
+ 
+-  void Reset() { m_ways = {}; }
++  void Reset()
++  {
++    m_ways = {};
++    m_settings = {};
++    m_settingsSeen = false;
++    m_settingsChanged = false;
++  }
+ 
+ private:
+   struct Stats
+@@ -146,6 +192,11 @@ private:
+     double maxMs = 0.0;
+   };
+   std::array<Stats, static_cast<size_t>(Way::COUNT)> m_ways{};
++  //! Hades: the settings of the last offset counted with them, whether one was, and whether they
++  //! were not the same for all (Add() with AvSettings)
++  AvSettings m_settings;
++  bool m_settingsSeen = false;
++  bool m_settingsChanged = false;
+ };
+ 
+ } // namespace GBM
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 79594da17d3610ad050a0de06541ecc206e420b0..1585f2c0b015bf0163f14c74c273d6f89d186d73 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -833,7 +833,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+           {
+             const int64_t flippedNs = SteadyNowNs();
+             m_dvLag.Add(CPresentLag::Way::WAITING, m_lagFrameNs, flippedNs);
+-            m_dvAv.Add(CPresentLag::Way::WAITING, m_lagFrameSoundNs, flippedNs);
++            m_dvAv.Add(CPresentLag::Way::WAITING, m_lagFrameSoundNs, flippedNs,
++                       ChosenAvSettings());
+             MeasuredAdd(CMeasuredLatency::Way::WAITING, m_lagFrameModelNs, flippedNs);
+           }
+         }
+@@ -1246,7 +1247,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+             if (flipRead && flippedNs > 0 && m_videoLagPendingNs > 0)
+             {
+               m_videoLag.Add(CPresentLag::Way::ORDINARY, m_videoLagPendingNs, flippedNs);
+-              m_videoAv.Add(CPresentLag::Way::ORDINARY, m_videoAvPendingNs, flippedNs);
++              m_videoAv.Add(CPresentLag::Way::ORDINARY, m_videoAvPendingNs, flippedNs,
++                            ChosenAvSettings());
+               MeasuredAdd(CMeasuredLatency::Way::ORDINARY, m_videoModelPendingNs, flippedNs);
+             }
+             // (Hades: the vblank it came at anchors the grid of the next ones; a time that cannot
+@@ -1315,7 +1317,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       {
+         const int64_t flippedNs = SteadyNowNs();
+         m_videoLag.Add(CPresentLag::Way::ORDINARY, m_lagFrameNs, flippedNs);
+-        m_videoAv.Add(CPresentLag::Way::ORDINARY, m_lagFrameSoundNs, flippedNs);
++        m_videoAv.Add(CPresentLag::Way::ORDINARY, m_lagFrameSoundNs, flippedNs,
++                      ChosenAvSettings());
+         MeasuredAdd(CMeasuredLatency::Way::ORDINARY, m_lagFrameModelNs, flippedNs);
+       }
+     }
+@@ -12514,7 +12517,7 @@ void CWinSystemGbmGLESContext::DVAheadFlipped(int64_t ns)
+   if (m_dvLagAheadNs > 0 && ns > 0)
+   {
+     m_dvLag.Add(CPresentLag::Way::AHEAD, m_dvLagAheadNs, ns);
+-    m_dvAv.Add(CPresentLag::Way::AHEAD, m_dvAvAheadNs, ns);
++    m_dvAv.Add(CPresentLag::Way::AHEAD, m_dvAvAheadNs, ns, ChosenAvSettings());
+     MeasuredAdd(CMeasuredLatency::Way::AHEAD, m_dvModelAheadNs, ns);
+   }
+   m_dvLagAheadNs = m_dvAvAheadNs = m_dvModelAheadNs = 0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 2b8612c8f8ab9e9a2f2aca4d9a943e22f35a77ac..23d254e89f940d7d4f6ce1cd93eb6008b46508fd 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -583,10 +583,17 @@ public:
+   //! system tells it (GetFrameLatencyAdjustment()): without the sound's own offset, the latency
+   //! tweak, the audio offset and the measured correction; 0 without the clock sync of the render
+   //! manager (CMeasuredLatency)
+-  void VideoFrameChosen(int64_t dueNs, int64_t soundNs = 0, int64_t modelNs = 0)
++  //! Hades: ... and settings, the audio offset and the video latency of advancedsettings.xml in
++  //! effect for the frame (CPresentLag::AvSettings), told with the A/V offset
++  void VideoFrameChosen(int64_t dueNs,
++                        int64_t soundNs = 0,
++                        int64_t modelNs = 0,
++                        const CPresentLag::AvSettings& settings = {})
+   {
+     m_lagChosenSoundNs = soundNs;
+     m_lagChosenModelNs = modelNs;
++    m_lagChosenAudioOffsetMs = settings.audioOffsetMs;
++    m_lagChosenLatencyMs = settings.latencyMs;
+     m_lagChosenNs = dueNs;
+     m_lagChosenSerial++;
+   }
+@@ -1700,6 +1707,14 @@ private:
+   //! whose flips are to come
+   std::atomic<int64_t> m_lagChosenSoundNs{0};
+   int64_t m_lagFrameSoundNs = 0;
++  //! Hades: ... with the settings that move it (VideoFrameChosen()), as they are for the frame chosen
++  //! last: they change only as the user changes them
++  std::atomic<double> m_lagChosenAudioOffsetMs{0.0};
++  std::atomic<double> m_lagChosenLatencyMs{0.0};
++  CPresentLag::AvSettings ChosenAvSettings() const
++  {
++    return {m_lagChosenAudioOffsetMs.load(), m_lagChosenLatencyMs.load()};
++  }
+   //! Hades: ... and by Kodi's display latency alone (VideoFrameChosen()), for CMeasuredLatency: of
+   //! the frame of this pass, the frame presented a frame ahead and the commit of the ordinary
+   //! output whose flips are to come

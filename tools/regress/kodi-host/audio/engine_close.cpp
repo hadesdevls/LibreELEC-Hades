@@ -32,6 +32,35 @@ TEST_F(Close, FreeingAStreamWhileTheDisplayIsLost)
   EXPECT_TRUE(WaitFor([&] { return Heard(); }, 2000));
 }
 
+// The same with the stream flushed while the display is lost, as the player flushes its audio as it closes a video
+// (the end of native Dolby Vision tells the loss of the display before it): the engine is still suspended after the
+// flush, and the stream is freed when the display is back. The flush reset the figures of the output, and with them
+// the engine said that it was no longer suspended: the free waited its second, and failed.
+TEST_F(Close, FreeingAFlushedStreamWhileTheDisplayIsLost)
+{
+  MakePcm(false);
+  FeedPcm(300);
+  m_ae->OnLostDisplay();
+  ASSERT_TRUE(WaitFor([&] { return m_ae->IsSuspended(); }, 2000));
+  m_stream->Flush();
+  EXPECT_TRUE(m_ae->IsSuspended()) << "the engine says that it is not suspended after a flush";
+  const size_t failed = Logged("FreeStream - failed");
+  const double start = NowMs();
+  m_stream.reset(); // CActiveAE::FreeStream()
+  const double took = NowMs() - start;
+  printf("  freeing the flushed stream took %.0f ms\n", took);
+  EXPECT_LT(took, 200);
+  EXPECT_EQ(failed, Logged("FreeStream - failed"));
+  const size_t deleted = Logged("audio stream deleted");
+  m_ae->OnResetDisplay();
+  EXPECT_TRUE(WaitFor([&] { return Logged("audio stream deleted") > deleted; }, 3000));
+  EXPECT_TRUE(WaitFor([&] { return !m_ae->IsSuspended(); }, 3000)) << "still suspended with the display back";
+  Device::Get().Clear();
+  MakePcm(false);
+  FeedPcm(300);
+  EXPECT_TRUE(WaitFor([&] { return Heard(); }, 2000));
+}
+
 // Not suspended: freed at once and answered, as before
 TEST_F(Close, FreeingAStreamAsUsual)
 {

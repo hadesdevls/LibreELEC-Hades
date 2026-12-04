@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:23:22 +0000
+Subject: [PATCH] ALSA: oxygen: say each step of the start of a card, for
+ diagnostics
+
+Issue #14 of LibreELEC Hades: on a PC with an ASUS Xonar Essence STX II
+(C-Media CMI8788, 13f6:8788 subsystem 1043:85f4, behind the ASMedia
+ASM1083 PCIe-to-PCI bridge of the card) and an RTX 5090, some starts stop
+the whole PC while snd_virtuoso starts the card; with the driver left out
+(blacklist snd_virtuoso) the PC never stops. In each start that the
+diagnostics kept, the initcall of snd_virtuoso never returned and the last
+line of the kernel log about the card is the one of pci_enable_device()
+("enabling device (0000 -> 0001)"), also once the driver started only
+after the NVIDIA driver had (after-nvidia), alone. The journal is written
+every second, and the whole start of the card (EEPROM, bus mastering, the
+chip and the codecs of its model with 0.8 s against the pop of the
+outputs, the shared interrupt, PCM and mixer, the interrupts of the card)
+takes about 1.3 s: the log cannot tell which step does not end, nor
+whether the interrupt line of the card is flooded once it is handled.
+
+With the new parameter step_ms of snd_oxygen_lib, oxygen_pci_probe() says
+each step in the kernel log once it has ended, with the calls of the
+interrupt handler so far (those with a status of the card, and those
+without one: another device of the shared line, or a line that stays
+asserted), and waits step_ms (10 s at most) after it, so that the last
+line kept by a journal written every second names the last step that
+ended. LibreELEC Hades sets it to 2000 only with its diagnostics switched
+on (/run/modprobe.d/hades-diag.conf, written by the init). With step_ms 0,
+the default, nothing is said and nothing waits: the start of a card is
+the one of before, and the handler only counts its calls.
+---
+ sound/pci/oxygen/oxygen.h     |  2 ++
+ sound/pci/oxygen/oxygen_lib.c | 43 ++++++++++++++++++++++++++++++++++-
+ 2 files changed, 44 insertions(+), 1 deletion(-)
+
+diff --git a/sound/pci/oxygen/oxygen.h b/sound/pci/oxygen/oxygen.h
+index 820026d..3def13a 100644
+--- a/sound/pci/oxygen/oxygen.h
++++ b/sound/pci/oxygen/oxygen.h
+@@ -126,6 +126,8 @@ struct oxygen {
+ 	int irq;
+ 	void *model_data;
+ 	unsigned int interrupt_mask;
++	unsigned int irqs_handled; /* calls of the handler with a status */
++	unsigned int irqs_none; /* and without one */
+ 	u8 dac_volume[8];
+ 	u8 dac_mute;
+ 	u8 pcm_active;
+diff --git a/sound/pci/oxygen/oxygen_lib.c b/sound/pci/oxygen/oxygen_lib.c
+index 587785d..4988b45 100644
+--- a/sound/pci/oxygen/oxygen_lib.c
++++ b/sound/pci/oxygen/oxygen_lib.c
+@@ -26,6 +26,35 @@ MODULE_LICENSE("GPL v2");
+ 
+ #define DRIVER "oxygen"
+ 
++/*
++ * For diagnostics: with step_ms set, oxygen_pci_probe() says each step of the
++ * start of a card in the kernel log once it has ended, with the calls of the
++ * interrupt handler so far, and waits that long (10 s at most) after it, so
++ * that where the machine stops while a card starts, the last line of a log
++ * that is written to a disk at intervals names the last step that ended.
++ * 0, the default: nothing is said and nothing waits.
++ */
++static unsigned int step_ms;
++module_param(step_ms, uint, 0644);
++MODULE_PARM_DESC(step_ms, "Say each step of the start of a card and wait this long after it (ms, 10000 at most; 0 = neither, the default).");
++
++static __printf(2, 3) void oxygen_step(struct oxygen *chip, const char *fmt, ...)
++{
++	unsigned int ms = READ_ONCE(step_ms);
++	struct va_format vaf;
++	va_list args;
++
++	if (!ms)
++		return;
++	va_start(args, fmt);
++	vaf.fmt = fmt;
++	vaf.va = &args;
++	dev_info(chip->card->dev, "start: %pV (handler calls: %u with a status of the card, %u without)\n",
++		 &vaf, READ_ONCE(chip->irqs_handled), READ_ONCE(chip->irqs_none));
++	va_end(args);
++	msleep(min(ms, 10000U));
++}
++
+ static inline int oxygen_uart_input_ready(struct oxygen *chip)
+ {
+ 	return !(oxygen_read8(chip, OXYGEN_MPU401 + 1) & MPU401_RX_EMPTY);
+@@ -56,8 +85,11 @@ static irqreturn_t oxygen_interrupt(int dummy, void *dev_id)
+ 	unsigned int status, clear, elapsed_streams, i;
+ 
+ 	status = oxygen_read16(chip, OXYGEN_INTERRUPT_STATUS);
+-	if (!status)
++	if (!status) {
++		WRITE_ONCE(chip->irqs_none, chip->irqs_none + 1);
+ 		return IRQ_NONE;
++	}
++	WRITE_ONCE(chip->irqs_handled, chip->irqs_handled + 1);
+ 
+ 	scoped_guard(spinlock, &chip->reg_lock) {
+ 		clear = status & (OXYGEN_CHANNEL_A |
+@@ -617,6 +649,7 @@ int oxygen_pci_probe(struct pci_dev *pci, int index, char *id,
+ 		return -ENXIO;
+ 	}
+ 	chip->addr = pci_resource_start(pci, 0);
++	oxygen_step(chip, "I/O ports at %#lx, interrupt %d (pin %d)", chip->addr, pci->irq, pci->pin);
+ 
+ 	pci_id = oxygen_search_pci_id(chip, ids);
+ 	if (!pci_id)
+@@ -634,13 +667,17 @@ int oxygen_pci_probe(struct pci_dev *pci, int index, char *id,
+ 		if (!chip->model_data)
+ 			return -ENOMEM;
+ 	}
++	oxygen_step(chip, "EEPROM and model read: %s", chip->model.shortname);
+ 
+ 	pci_set_master(pci);
+ 	card->private_free = oxygen_card_free;
+ 
+ 	configure_pcie_bridge(pci);
++	oxygen_step(chip, "bus master on");
+ 	oxygen_init(chip);
++	oxygen_step(chip, "chip set up");
+ 	chip->model.init(chip);
++	oxygen_step(chip, "codecs of the model set up");
+ 
+ 	err = devm_request_irq(&pci->dev, pci->irq, oxygen_interrupt,
+ 			       IRQF_SHARED, KBUILD_MODNAME, chip);
+@@ -650,6 +687,7 @@ int oxygen_pci_probe(struct pci_dev *pci, int index, char *id,
+ 	}
+ 	chip->irq = pci->irq;
+ 	card->sync_irq = chip->irq;
++	oxygen_step(chip, "interrupt %d shared and handled from now on", chip->irq);
+ 
+ 	strscpy(card->driver, chip->model.chip);
+ 	strscpy(card->shortname, chip->model.shortname);
+@@ -681,6 +719,7 @@ int oxygen_pci_probe(struct pci_dev *pci, int index, char *id,
+ 	}
+ 
+ 	oxygen_proc_init(chip);
++	oxygen_step(chip, "PCM, mixer and MIDI set up");
+ 
+ 	scoped_guard(spinlock_irq, &chip->reg_lock) {
+ 		if (chip->model.device_config & CAPTURE_1_FROM_SPDIF)
+@@ -689,12 +728,14 @@ int oxygen_pci_probe(struct pci_dev *pci, int index, char *id,
+ 			chip->interrupt_mask |= OXYGEN_INT_AC97;
+ 		oxygen_write16(chip, OXYGEN_INTERRUPT_MASK, chip->interrupt_mask);
+ 	}
++	oxygen_step(chip, "interrupts of the card on (mask %#x)", chip->interrupt_mask);
+ 
+ 	err = snd_card_register(card);
+ 	if (err < 0)
+ 		return err;
+ 
+ 	pci_set_drvdata(pci, card);
++	oxygen_step(chip, "registered as card %d", card->number);
+ 	card = NULL; /* probe succeeded, don't release as error */
+ 	return 0;
+ }
+-- 
+2.53.0
+

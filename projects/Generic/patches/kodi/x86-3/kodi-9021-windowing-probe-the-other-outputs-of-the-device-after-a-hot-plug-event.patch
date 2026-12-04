@@ -1,0 +1,394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:11:12 +0000
+Subject: [PATCH] [Hades][windowing] Probe the other outputs of the device
+ after a hot-plug event
+
+Issue #43 (RX 7800 XT, amdgpu): with the XGIMI projector on HDMI-A-1 and a
+Marantz SR6008 plugged into HDMI-A-2 while Kodi ran, Kodi never saw the
+Marantz until it was started again: the looks at the outputs said
+"connected: HDMI-A-1", the receiver was not lit for the sound chosen with
+it, and the audio list had no Marantz. The kernel had found it: at 01:07
+the EDID property of HDMI-A-2 held the Marantz EDID, byte for byte the one
+of the boot after, with its size in the display info, while the status of
+the connector was still "disconnected".
+
+That is how amdgpu works, and what the DRM uAPI says: at the hot-plug
+interrupt, amdgpu_dm detects the sink and updates its EDID property
+(dm_helpers_read_local_edid(), amdgpu_dm_update_connector_after_detect())
+and sends the uevent, silently in the kernel log, but connector->status is
+set only by a probe of the DRM master (drm_mode_getconnector() with
+count_modes 0, drm_helper_probe_single_connector_modes()). "User-space
+needs to force-probe connectors ... after receiving a hot-plug event"
+(DRM_IOCTL_MODE_GETCONNECTOR). i915 sets the status in its own hot-plug
+work, which is why this was never seen there.
+
+Kodi read every output of its device when it started and, after a hot-plug
+event, probed only the one it shows itself on. Every other read was without
+a probe: the outputs of the device as the start read them
+(SurveyOwnDevice(), for the sound), drmModeGetConnectorCurrent() (the
+outputs offered), and the look of CDRMDisplayWatch on a handle of its own,
+which is not the master's, so that its drmModeGetConnector() is demoted to
+a read of the last probe.
+
+Now CWinSystemGbm::RefreshModes(), which runs once for the hot-plug events
+of the device, first probes every other output of the device through the
+master (CDRMUtils::RefreshOtherOutputs(), CDRMConnector::Refresh()), also
+where Kodi shows itself on no output. An output whose display came, went or
+changed (KEEP_OUTPUTS::OutputsChangedSince()) is said in the log once, the
+outputs kept on for the sound in use are decided again with the next commit
+(KEEP_OUTPUTS::DecideSoundAgain(), SoundOutputsChanged()), so that the
+receiver of a sound chosen with it is lit as one turned off at the start is
+(with the next commit that changes a mode, QueueSoundBringBack()), and the
+display watch looks at the outputs again (LookAgain()), since a look taken
+before the probe found the old status. The probe is the one that every
+compositor makes after such an event; on amdgpu it reads nothing from the
+display (the detect reports the sink found at the interrupt).
+
+Test: TestActiveAEKeptOutputs.AReceiverPluggedInWhileKodiRunsIsDecidedAgain
+(the reads of the report, and OutputsForSound() keeping HDMI-A-2 only once
+it is read as connected), and tools/regress hotplug_src.py for the callers.
+---
+ .../Sinks/test/TestActiveAEKeptOutputs.cpp    | 62 ++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 13 +++-
+ xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp    |  4 ++
+ xbmc/windowing/gbm/drm/DRMDisplayWatch.h      |  5 ++
+ xbmc/windowing/gbm/drm/DRMSoundOutputs.h      | 53 ++++++++++++++++
+ xbmc/windowing/gbm/drm/DRMUtils.cpp           | 63 ++++++++++++++++++-
+ xbmc/windowing/gbm/drm/DRMUtils.h             | 18 ++++++
+ 7 files changed, 214 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEKeptOutputs.cpp b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEKeptOutputs.cpp
+index 0e90d2d62d8e845c42ac17141ae517a7bb3f23cf..dc3edc347c7cf447d3107d2ec94dfa1602a7b9b8 100644
+--- a/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEKeptOutputs.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/test/TestActiveAEKeptOutputs.cpp
+@@ -329,3 +329,65 @@ TEST(TestActiveAEKeptOutputs, TheDeviceOfAnOutputTheUserChoseStaysLit)
+   EXPECT_FALSE(KEEP::OutputsForSound({other}, true, devices, picture, false)
+                    .Keeps("/dev/dri/card0", "DP-1"));
+ }
++
++// Hades (issue #43, reports of 2026-12-04): an RX 7800 XT (0000:2d:00.0) with the XGIMI projector on
++// HDMI-A-1, which has the picture, and the Marantz SR6008 plugged into HDMI-A-2 while Kodi ran, with
++// the audio output chosen with the Marantz. The makers by their PNP IDs, as the EDIDs of the reports
++// have them: XGIMI ("XGM"), Marantz ("MJI").
++TEST(TestActiveAEKeptOutputs, AReceiverPluggedInWhileKodiRunsIsDecidedAgain)
++{
++  constexpr uint16_t XGM = (24 << 10) | (7 << 5) | 13;
++  constexpr uint16_t MJI = (13 << 10) | (10 << 5) | 9;
++  const KEEP::OutputRead projector{"HDMI-A-1", true, Edid(XGM, 0x8030)};
++  const KEEP::OutputRead nothing{"HDMI-A-2", false, {}};
++  const KEEP::OutputRead receiver{"HDMI-A-2", true, Edid(MJI, 0x002C)};
++  const std::vector<std::string> second{"HDMI-A-2"};
++
++  // the read of the start and the one of the probe after the hot-plug event: the receiver came
++  EXPECT_EQ(second, KEEP::OutputsChangedSince({projector, nothing}, {projector, receiver}));
++  // a probe that finds what was read already: nothing is decided again
++  EXPECT_TRUE(KEEP::OutputsChangedSince({projector, receiver}, {projector, receiver}).empty());
++  EXPECT_TRUE(KEEP::OutputsChangedSince({nothing}, {nothing}).empty());
++  // unplugged, and another display in the same socket
++  EXPECT_EQ(second, KEEP::OutputsChangedSince({receiver}, {nothing}));
++  const KEEP::OutputRead tv{"HDMI-A-2", true, Edid(GSM, 0xC0A0)};
++  EXPECT_EQ(second, KEEP::OutputsChangedSince({receiver}, {tv}));
++  // an output that is not in both reads is not compared
++  EXPECT_TRUE(KEEP::OutputsChangedSince({projector}, {receiver}).empty());
++
++  // decided again at the next commit, once the outputs were decided at all
++  EXPECT_TRUE(KEEP::DecideSoundAgain(true, 7, 7, true));
++  EXPECT_FALSE(KEEP::DecideSoundAgain(true, 7, 7, false));
++  EXPECT_TRUE(KEEP::DecideSoundAgain(true, 8, 7, false));
++  EXPECT_FALSE(KEEP::DecideSoundAgain(false, 8, 7, true));
++
++  // What deciding again gives: the receiver's output is kept lit for the sound chosen with it once
++  // it is read as connected, and not while the read of the start says that nothing is there
++  KEEP::GraphicsDevice amdgpu;
++  amdgpu.node = "/dev/dri/card0";
++  amdgpu.pci = "0000:2d:00.0";
++  KEEP::GraphicsOutput hdmi1;
++  hdmi1.name = "HDMI-A-1";
++  hdmi1.sound = true;
++  hdmi1.connected = true;
++  hdmi1.identity = Display(XGM, 0x8030);
++  hdmi1.audio = true;
++  KEEP::GraphicsOutput hdmi2;
++  hdmi2.name = "HDMI-A-2";
++  hdmi2.sound = true;
++  amdgpu.outputs = {hdmi1, hdmi2};
++  const KEEP::OutputKey picture{"/dev/dri/card0", "HDMI-A-1"};
++  SoundOutput chosen;
++  chosen.device = "ALSA:hdmi:CARD=HDMI,DEV=1";
++  chosen.kind = SoundOutput::Kind::DISPLAY;
++  chosen.identity = Display(MJI, 0x002C);
++  chosen.card = "0000:2d:00.1";
++  chosen.keepLit = true;
++  EXPECT_FALSE(KEEP::OutputsForSound({chosen}, true, {amdgpu}, picture, true)
++                   .Keeps("/dev/dri/card0", "HDMI-A-2"));
++  amdgpu.outputs[1].connected = true;
++  amdgpu.outputs[1].identity = Display(MJI, 0x002C);
++  amdgpu.outputs[1].audio = true;
++  EXPECT_TRUE(KEEP::OutputsForSound({chosen}, true, {amdgpu}, picture, true)
++                  .Keeps("/dev/dri/card0", "HDMI-A-2"));
++}
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 00204c6c96db01d98a80ed28de53d6ddbdce0faf..6ef1f13fb432716698e8b8428fd516293717484b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -3911,8 +3911,7 @@ void CWinSystemGbm::RefreshModes()
+ {
+   m_modesQueued = false;
+   auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+-  CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
+-  if (!m_displayWatch || !connector)
++  if (!m_displayWatch || !drm)
+     return;
+   const unsigned int hotplugs = m_displayWatch->Hotplugs();
+   // (what came between the post and now is looked at again by a later frame)
+@@ -3920,6 +3919,16 @@ void CWinSystemGbm::RefreshModes()
+     return;
+   m_modesHotplugs = hotplugs;
+ 
++  // Hades (issue #43): the other outputs of the device first, each probed: a display plugged into
++  // one of them while Kodi runs (an AV receiver for the sound) is known from now on, and a look at
++  // the outputs taken before this finds it at the next one
++  if (drm->RefreshOtherOutputs())
++    m_displayWatch->LookAgain();
++
++  CDRMConnector* connector = drm->GetConnector();
++  if (!connector)
++    return;
++
+   const std::string output = connector->GetName();
+   // The display probed, as when a video starts after such an event (CDisplayLook): nvidia-drm and
+   // i915 read its state and its EDID again, amdgpu reports what its hot-plug handling found
+diff --git a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+index 7ad26da15a144b7b43ab3060938ef6ea0c041331..2b2bde550040ea41c94efd380df0f831955b6598 100644
+--- a/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
++++ b/xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp
+@@ -1238,6 +1238,10 @@ void CDRMDisplayWatch::Watch()
+       }
+     }
+ 
++    // Hades: Kodi probed the outputs of its device after an event and one changed (LookAgain())
++    if (m_lookAgain.exchange(false, std::memory_order_acq_rel))
++      pending = true;
++
+     // Hades: Kodi moved to another output of its device while it runs (SetInUse()): that one is
+     // in use now, named as the looks name it, and an offer that was being made starts anew. The
+     // displays seen stay as they were: the one Kodi left is no new one.
+diff --git a/xbmc/windowing/gbm/drm/DRMDisplayWatch.h b/xbmc/windowing/gbm/drm/DRMDisplayWatch.h
+index e41d3717307c3726028a308d19ede88bc9fa9064..50ebbe326303b0c1ba47d5ddfc7bece7ae02d008 100644
+--- a/xbmc/windowing/gbm/drm/DRMDisplayWatch.h
++++ b/xbmc/windowing/gbm/drm/DRMDisplayWatch.h
+@@ -112,6 +112,10 @@ public:
+   //! Hades: the hot-plug events of the device in use heard so far (from any thread): one since
+   //! the last look at the display has it probed when the next video starts (CDisplayLook)
+   unsigned int Hotplugs() const { return m_hotplugs.load(std::memory_order_acquire); }
++  //! Hades: Kodi probed the outputs of its device after such an event and one of them changed
++  //! (CDRMUtils::RefreshOtherOutputs()): the outputs are looked at again, as the kernel has them now,
++  //! which a look taken before the probe did not find (issue #43; from any thread)
++  void LookAgain() { m_lookAgain.store(true, std::memory_order_release); }
+   //! Hades: how long ago, in milliseconds, the last of those events was heard, and a video was
+   //! last set up, played or ended (VideoSeen()): what a look at the modes of the display waits
+   //! for (CWinSystemGbm::LookAtModes(); from any thread)
+@@ -189,6 +193,7 @@ private:
+   DRMOutput m_movedTo;
+   std::atomic<int64_t> m_videoSeen;
+   std::atomic<unsigned int> m_hotplugs{0}; //!< see Hotplugs()
++  std::atomic<bool> m_lookAgain{false}; //!< see LookAgain()
+   std::atomic<int64_t> m_lastHotplug{0}; //!< see SinceHotplugMs()
+   std::atomic<int> m_inUseDolbyVision{-1}; //!< see SetInUseDolbyVision(); -1: nothing new
+ };
+diff --git a/xbmc/windowing/gbm/drm/DRMSoundOutputs.h b/xbmc/windowing/gbm/drm/DRMSoundOutputs.h
+index 2d141f8dfc94e382853a0e85711f844e7a741fdd..70c3fc7c0b13b7de583906cff173df00dc28e207 100644
+--- a/xbmc/windowing/gbm/drm/DRMSoundOutputs.h
++++ b/xbmc/windowing/gbm/drm/DRMSoundOutputs.h
+@@ -499,6 +499,59 @@ inline BringBackResult BringBackVerdict(bool takenWithIt, bool takenWithout)
+   return takenWithout ? BringBackResult::REFUSED : BringBackResult::LATER;
+ }
+ 
++//! Hades: one output of a device as one read of it found it (OutputsChangedSince())
++struct OutputRead
++{
++  std::string name;
++  bool connected{false};
++  std::vector<uint8_t> edid; //!< empty where nothing is connected or none could be read
++};
++
++/*!
++ * \brief Hades: the outputs of a device whose display came, went or is another one between two
++ *        reads of it (issue #43)
++ *
++ * Kodi reads every output of its device when it starts, and after a hot-plug event read again only
++ * the one it shows itself on. An AV receiver plugged into a second output while Kodi ran stayed
++ * "nothing connected" for it until Kodi started again: not lit for the sound that the user had
++ * chosen with it, and not found by the looks at the outputs (CDRMDisplayWatch). The other outputs
++ * are read again after such an event (CDRMUtils::RefreshOtherOutputs()), and what this names is
++ * decided again. An output that is not in both reads is not compared.
++ */
++inline std::vector<std::string> OutputsChangedSince(const std::vector<OutputRead>& before,
++                                                    const std::vector<OutputRead>& now)
++{
++  std::vector<std::string> changed;
++  for (const OutputRead& read : now)
++  {
++    const auto was = std::ranges::find_if(before, [&read](const OutputRead& b)
++                                          { return b.name == read.name; });
++    if (was == before.end())
++      continue;
++    if (was->connected != read.connected || (read.connected && was->edid != read.edid))
++      changed.push_back(read.name);
++  }
++  return changed;
++}
++
++/*!
++ * \brief Hades: whether the outputs kept on for the sound in use are decided again at the next
++ *        commit (CDRMUtils::SoundOutputsChanged())
++ * \param decided they were decided once (the outputs that Kodi does not use were turned off)
++ * \param generation, decidedWith the generation of KODI::UTILS::CSoundOutputsInUse now, and the one
++ *        that the last decision was made with: the audio engine said other outputs since
++ * \param outputsChanged (issue #43) an output of the device got, lost or changed its display since
++ *        the last decision (OutputsChangedSince()): the sound chosen with a display that is
++ *        connected now is lit for it, the one of a display that went is let go
++ */
++inline bool DecideSoundAgain(bool decided,
++                             uint64_t generation,
++                             uint64_t decidedWith,
++                             bool outputsChanged)
++{
++  return decided && (generation != decidedWith || outputsChanged);
++}
++
+ } // namespace KEEP_OUTPUTS
+ } // namespace GBM
+ } // namespace WINDOWING
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+index 84e79813d0df3576785780da1d5904516ceeb51c..31118fe04f60237cb127a152eb99d7960a1e645f 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -1513,6 +1513,58 @@ KEEP_OUTPUTS::GraphicsDevice CDRMUtils::SurveyOwnDevice() const
+   return device;
+ }
+ 
++bool CDRMUtils::RefreshOtherOutputs()
++{
++  const auto readOf = [](CDRMConnector& connector)
++  {
++    KEEP_OUTPUTS::OutputRead read;
++    read.name = connector.GetName();
++    read.connected = connector.IsConnected();
++    if (read.connected)
++      read.edid = connector.GetEDID();
++    return read;
++  };
++  std::vector<KEEP_OUTPUTS::OutputRead> before;
++  std::vector<KEEP_OUTPUTS::OutputRead> now;
++  for (const auto& connector : m_connectors)
++  {
++    // (Kodi's own output is probed by whoever asks after the event: CWinSystemGbm::RefreshModes())
++    if (connector.get() == m_connector)
++      continue;
++    before.push_back(readOf(*connector));
++    // (a read that fails leaves the connector as it was; the reads before it go once no other
++    // thread can still be reading them: CDRMConnector::ForgetBefore())
++    connector->Refresh();
++    connector->ForgetBefore({});
++    now.push_back(readOf(*connector));
++  }
++
++  const std::vector<std::string> changed = KEEP_OUTPUTS::OutputsChangedSince(before, now);
++  for (const std::string& name : changed)
++  {
++    const auto read =
++        std::ranges::find_if(now, [&name](const auto& r) { return r.name == name; });
++    if (read->connected)
++    {
++      m_hotplugConnected.insert(name);
++      CLog::LogF(LOGINFO,
++                 "{}: after a hot-plug event {} has {} connected now (read again with a probe, as "
++                 "every output of the device is after such an event): it is offered, and kept on "
++                 "for its sound where that is in use",
++                 m_node, name, IdentityOf(read->edid, name).Describe());
++    }
++    else
++    {
++      m_hotplugConnected.erase(name);
++      CLog::LogF(LOGINFO, "{}: after a hot-plug event nothing is connected to {} any more", m_node,
++                 name);
++    }
++  }
++  if (!changed.empty())
++    m_ownOutputsChanged = true;
++  return !changed.empty();
++}
++
+ std::vector<uint8_t> CDRMUtils::EdidOfSoundDisplay(const KODI::UTILS::DisplayIdentity& identity) const
+ {
+   if (!identity.Known())
+@@ -1550,6 +1602,7 @@ void CDRMUtils::DecideSoundOutputs(const std::vector<KEEP_OUTPUTS::GraphicsDevic
+   const std::vector<KODI::UTILS::SoundOutput> sound =
+       KODI::UTILS::CSoundOutputsInUse::Get(generation);
+   m_soundGeneration = generation;
++  m_ownOutputsChanged = false;
+ 
+   std::vector<KEEP_OUTPUTS::GraphicsDevice> devices{SurveyOwnDevice()};
+   devices.insert(devices.end(), others.begin(), others.end());
+@@ -1606,7 +1659,11 @@ bool CDRMUtils::SoundOutputsChanged() const
+ {
+   // (a change of "Keep the display of the audio output on" moves the generation too:
+   // CSoundOutputsInUse::Touch(), so that the setting is not read at each commit)
+-  return m_otherOutputsDone && KODI::UTILS::CSoundOutputsInUse::Generation() != m_soundGeneration;
++  // (Hades, issue #43: and an output of this device whose display came, went or changed since:
++  // RefreshOtherOutputs())
++  return KEEP_OUTPUTS::DecideSoundAgain(m_otherOutputsDone,
++                                        KODI::UTILS::CSoundOutputsInUse::Generation(),
++                                        m_soundGeneration, m_ownOutputsChanged);
+ }
+ 
+ bool CDRMUtils::SoundWaitOver() const
+@@ -1724,7 +1781,9 @@ void CDRMUtils::ReconsiderSoundOutputs()
+                    node, output);
+         continue;
+       }
+-      QueueSoundBringBack(*connector->get(), "it was turned off when Kodi came up");
++      QueueSoundBringBack(*connector->get(), m_hotplugConnected.contains(output)
++                                                 ? "its display was plugged in while Kodi ran"
++                                                 : "it was turned off when Kodi came up");
+       continue;
+     }
+     // (only where Kodi holds the device, and the output drives nothing now)
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
+index d554125405e597d9642079c19682902fa34f65d7..9671a1e283fe5c14e314060e71631fbe613bcd1f 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -115,6 +115,18 @@ public:
+   CDRMPlane* GetGuiPlane() const { return m_gui_plane; }
+   CDRMCrtc* GetCrtc() const { return m_crtc; }
+   CDRMConnector* GetConnector() const { return m_connector; }
++  /*!
++   * \brief Hades: after a hot-plug event of this device, its outputs other than Kodi's own read
++   *        again, each with a probe by Kodi, which is the DRM master (issue #43)
++   *
++   * The probe is what the DRM uAPI asks of the master after such an event: amdgpu reads the display
++   * at the hot-plug interrupt, but the status that it reports of the connector without a probe
++   * (drmModeGetConnectorCurrent(), and any handle that is not the master's) is the one of the last
++   * probe. An output whose display came, went or changed is decided again for the sound in use
++   * (KEEP_OUTPUTS::DecideSoundAgain()). On the thread that draws only.
++   * \return an output changed (KEEP_OUTPUTS::OutputsChangedSince())
++   */
++  bool RefreshOtherOutputs();
+   const drmModeModeInfo* GetSelectedMode() const { return m_mode; }
+   //! Hades: the size of the resolution that was selected with the mode (SetMode()): what a commit
+   //! takes of its buffer on the plane (SRC_W, SRC_H)
+@@ -454,6 +466,12 @@ protected:
+   std::set<std::string> m_soundBringBackTold;
+   //! Hades: the generation of KODI::UTILS::CSoundOutputsInUse that the last decision was made with
+   uint64_t m_soundGeneration{0};
++  //! Hades: an output of this device got, lost or changed its display since the last decision
++  //! (RefreshOtherOutputs()): KEEP_OUTPUTS::DecideSoundAgain()
++  bool m_ownOutputsChanged{false};
++  //! Hades: the outputs of this device that a display was plugged into while Kodi ran
++  //! (RefreshOtherOutputs()), for what the log says of one that is lit for its sound
++  std::set<std::string> m_hotplugConnected;
+   //! Hades: the Expert setting "Keep the display of the audio output on"
+   //! (audiooutput.hadeslightforsound; KEEP_OUTPUTS::OutputsForSound(): lightOthers) as it is now; a
+   //! change of it moves the generation of KODI::UTILS::CSoundOutputsInUse (Touch()), and is decided

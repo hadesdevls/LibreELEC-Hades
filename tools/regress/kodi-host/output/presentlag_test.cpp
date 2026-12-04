@@ -69,6 +69,37 @@ int main()
             text.find("125.1 ms ahead of their flips") != std::string::npos);
   lag.Reset();
   Check("after a reset, nothing", lag.Text(1.0).empty());
+#ifndef OLD_RULE
+  // the A/V offset, with the settings of the user that move it: the audio offset (ms) and the latency of
+  // advancedsettings.xml (ms), counted in it as the frames are chosen with them
+  CPresentLag av;
+  for (int i = 0; i < 10; ++i)
+  {
+    const int64_t due = t0 + i * 41708333;
+    av.Add(Way::WAITING, due, due - 140 * ms, CPresentLag::AvSettings{-100.0, 0.0});
+  }
+  const std::string avText = av.AvText();
+  std::printf("A/V: %s\n", avText.c_str());
+  Check("the A/V line says the audio offset and the latency in it, and what they move it by",
+        avText.find("-140.0 ms (-140.0 to -140.0) over 10 frames, the way that waits") != std::string::npos &&
+            avText.find("the audio offset of the video's settings, -0.100 s, and the video latency of "
+                        "advancedsettings.xml, 0 ms, which move it by -100.0 ms") != std::string::npos &&
+            avText.find("changed") == std::string::npos);
+  av.Add(Way::WAITING, t0, t0 - 40 * ms, CPresentLag::AvSettings{0.0, 25.0});
+  const std::string changedText = av.AvText();
+  Check("settings changed in the time: said, with those at its end",
+        changedText.find("+0.000 s, and the video latency of advancedsettings.xml, 25 ms, which move it by -25.0 ms "
+                         "(as they are at the end: they changed in this time)") != std::string::npos);
+  CPresentLag left;
+  left.Add(Way::WAITING, 0, t0, CPresentLag::AvSettings{-100.0, 0.0});
+  Check("an offset left out says nothing of the settings", left.AvText().empty());
+  av.Reset();
+  av.Add(Way::AHEAD, t0, t0 + 2 * ms, CPresentLag::AvSettings{});
+  Check("after a reset, the settings of the time after it",
+        av.AvText().find("+0.000 s, and the video latency of advancedsettings.xml, 0 ms, which move it by +0.0 ms") !=
+                std::string::npos &&
+            av.AvText().find("changed") == std::string::npos);
+#endif
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
   return failures != 0;
 }
