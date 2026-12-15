@@ -1,0 +1,62 @@
+From 866e262eedafa170261dcda54ab4230921eafe4e Mon Sep 17 00:00:00 2001
+From: Nullpntr1337 <Nullpntr1337@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:34:37 +0100
+Subject: [PATCH] nvidia-legacy: guard the uvm bottom-half queue flush on
+ suspend
+
+Carries NVIDIA's #1340 into the kernel/ tree of the 580 .run: the
+bottom-half queue of the ISR is NULL on Maxwell, Pascal and Volta,
+so the unconditional flush of uvm_suspend() oopsed with the spinlock
+held and interrupts off when a process held /dev/nvidia-uvm at
+suspend. Fixes the suspend failure of issue #62.
+---
+ ...ere-the-gpu-has-no-replayable-faults.patch | 37 +++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+ create mode 100644 packages/graphics/nvidia-legacy/patches/nvidia-legacy-9002-uvm-guard-the-flush-of-the-bottom-half-queue-where-the-gpu-has-no-replayable-faults.patch
+
+diff --git a/packages/graphics/nvidia-legacy/patches/nvidia-legacy-9002-uvm-guard-the-flush-of-the-bottom-half-queue-where-the-gpu-has-no-replayable-faults.patch b/packages/graphics/nvidia-legacy/patches/nvidia-legacy-9002-uvm-guard-the-flush-of-the-bottom-half-queue-where-the-gpu-has-no-replayable-faults.patch
+new file mode 100644
+index 00000000..393ab837
+--- /dev/null
++++ b/packages/graphics/nvidia-legacy/patches/nvidia-legacy-9002-uvm-guard-the-flush-of-the-bottom-half-queue-where-the-gpu-has-no-replayable-faults.patch
+@@ -0,0 +1,37 @@
++From 866e262eedafa170261dcda54ab4230921eafe4e Mon Sep 17 00:00:00 2001
++From: zeus <hampus.jangborg@gmail.com>
++Date: Tue, 15 Dec 2026 13:35:37 +0100
++Subject: [PATCH] uvm: guard the flush of the bottom-half queue where the gpu
++ has no replayable faults
++
++The bottom-half queue of the ISR exists only where the GPU handles
++replayable faults: uvm_init_isr() makes it only under
++uvm_parent_gpu_replayable_faults_init(). On Maxwell, Pascal and Volta
++replayable_faults_supported is false, so the queue is NULL and the
++unconditional flush of uvm_suspend() dereferences it with the spinlock
++held and interrupts off: writing suspend to /proc/driver/nvidia/suspend
++on these cards oopses in nv_kthread_q_flush() and the suspend aborts
++(NVIDIA/open-gpu-kernel-modules#1212). Guard the flush with the same
++handling flag that the flush of kill_channel_q below it uses, as
++NVIDIA's #1340 does.
++---
++ kernel/nvidia-uvm/uvm_global.c | 3 ++-
++ 1 file changed, 2 insertions(+), 1 deletion(-)
++
++diff --git a/kernel/nvidia-uvm/uvm_global.c b/kernel/nvidia-uvm/uvm_global.c
++index 7786d20..d949196 100644
++--- a/kernel/nvidia-uvm/uvm_global.c
+++++ b/kernel/nvidia-uvm/uvm_global.c
++@@ -329,7 +329,8 @@ static NV_STATUS uvm_suspend(void)
++ 
++         uvm_parent_gpu_set_isr_suspended(gpu->parent, true);
++ 
++-        nv_kthread_q_flush(&gpu->parent->isr.bottom_half_q);
+++        if (gpu->parent->isr.replayable_faults.handling)
+++            nv_kthread_q_flush(&gpu->parent->isr.bottom_half_q);
++ 
++         if (gpu->parent->isr.non_replayable_faults.handling)
++             nv_kthread_q_flush(&gpu->parent->isr.kill_channel_q);
++-- 
++2.56.1
++
+-- 
+2.56.1
+
