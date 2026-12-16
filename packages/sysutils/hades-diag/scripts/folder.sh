@@ -23,10 +23,12 @@ FM=/run/hades-diag-mark
 # What the file .filtered of a folder holds: the filter that the folder went through. 2: with the names of the
 # Bluetooth devices; 3: with a marker for each name in the paths of drives, media folders and shares, and for the
 # labels of drives; 4: with the name of this system after "hostname is" and as the value of fqdn, host, node and
-# nodename, and as a word anywhere where it is a name of its own. An empty file, or an earlier number, is of a
-# filter before them: collect.sh puts such a folder through the filter again, and to-usb.sh leaves it out until
-# then (it has FILTERED of its own: it does not read this file).
-FILTERED=4
+# nodename, and as a word anywhere where it is a name of its own; 5: with the credentials in the files that go through
+# the identifiers only (a password on the kernel's command line), the share of a drive in the configuration of Samba
+# by where its path leads, and the parts of a DisplayID block that cannot be read for sure. An empty file, or an
+# earlier number, is of a filter before them: collect.sh puts such a folder through the filter again, and to-usb.sh
+# leaves it out until then (it has FILTERED of its own: it does not read this file).
+FILTERED=5
 
 # The folders of the starts that are here, "<number> <name>" a line, by their numbers (start-07 is start 7)
 start_folders() { ls $D 2>/dev/null | sed -n 's/^[Ss][Tt][Aa][Rr][Tt]-0*\([0-9]\{1,9\}\)$/\1 &/p' | sort -n; }

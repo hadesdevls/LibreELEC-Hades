@@ -137,7 +137,7 @@ WHAT IS WRITTEN HERE
   Folders named 1-minute, shutdown-1 and the like beside the start folders are of an earlier version.
   Folders that a version before this one wrote without the filter below, or put through an earlier
   version of it, are put through it once, when this version starts; each folder that has been through it
-  has a file named .filtered, in which this version writes 4. Every folder that it writes but shutdown
+  has a file named .filtered, in which this version writes 5. Every folder that it writes but shutdown
   also has filter.txt, which says how many times the name of this PC is left in its files (below).
 
 PRIVACY

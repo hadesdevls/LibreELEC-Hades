@@ -27,7 +27,7 @@
 # drive, was busy for too long; 16 not enough free memory; 2 not a command of this script.
 D=/flash/hades-diag
 # (the filter that a folder went through, as its file .filtered says it: the FILTERED of folder.sh)
-FILTERED=4
+FILTERED=5
 MOUNTS=/proc/mounts
 LOGS=/storage/logfiles
 BLOCK=/sys/class/block
