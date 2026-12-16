@@ -45,6 +45,8 @@ makeinstall_host() {
   cp -L nss/coreconf/nsinstall/*/nsinstall ${TOOLCHAIN}/bin
 }
 
+# Hades: the libraries are linked with DSO_LDOPTS, not with LDFLAGS: nss-9001 adds DSO_LDFLAGS to it, given here the
+# flag that binds every symbol at load
 make_target() {
   cd ${PKG_BUILD}/nss
 
@@ -70,6 +72,7 @@ make_target() {
     CC=${CC} \
     CCC=${CXX} \
     LDFLAGS="${LDFLAGS} -L${SYSROOT_PREFIX}/usr/lib" \
+    DSO_LDFLAGS="${LDFLAGS_OPTIM_BINDNOW}" \
     V=1
 }
 
