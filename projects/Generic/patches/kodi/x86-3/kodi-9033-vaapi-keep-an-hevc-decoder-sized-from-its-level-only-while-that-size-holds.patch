@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:39:24 +0000
+Subject: [PATCH] VAAPI: keep an HEVC decoder sized from its level only while
+ that size holds
+
+Since upstream commit e515d6ac6e01 ("VAAPI: keep the decoder when FFmpeg
+asks for the format again"), a VAAPI decoder carries on through a new
+sequence when the pixel format, profile, references, coded and visible
+size and aspect ratio are those it was opened with. The pool of an HEVC
+decoder is also sized from the level of the stream, and from whether a
+pool so sized has run out of surfaces in this session. A new sequence at
+another level, or one that came after a pool ran out, kept the pool it
+had, where before the decoder was opened again with the pool that fits.
+
+Such a decoder now carries on only while the new sequence gives the same
+number of references and no pool so sized has run out; otherwise it is
+opened again, as before that commit. Every other decoder carries on as
+upstream has it.
+
+Fixes: 70f157f8d833 ("VAAPI: size the pool of an HEVC decoder from the level of the stream")
+---
+ xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp | 8 ++++++++
+ xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h   | 2 ++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index 55e9c418abf45464eea2b9e3b01a7ad2337178be..9c9403f0d526f299dc02dfa89c4e145dc58ddd84 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -787,6 +787,7 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
+       m_vaapiConfig.maxReferences = CHevcDpb::References(avctx->profile, avctx->level,
+                                                          avctx->coded_width, avctx->coded_height);
+       m_hevcReduced = m_vaapiConfig.maxReferences < 16;
++      m_hevcReferences = static_cast<int>(m_vaapiConfig.maxReferences);
+     }
+   }
+   else if (avctx->codec_id == AV_CODEC_ID_VP9)
+@@ -901,6 +902,13 @@ bool CDecoder::Reuse(AVCodecContext* avctx, const enum AVPixelFormat fmt)
+       av_cmp_q(avctx->sample_aspect_ratio, m_vaapiConfig.aspect) != 0)
+     return false;
+ 
++  // Hades: a pool sized from the level of the stream (Open()) is kept while the new sequence gives
++  // it the same size, and until a pool so sized ran out of surfaces in this session
++  if (m_hevcReduced && (g_hevcFullPool.load(std::memory_order_relaxed) ||
++                        CHevcDpb::References(avctx->profile, avctx->level, avctx->coded_width,
++                                             avctx->coded_height) != m_hevcReferences))
++    return false;
++
+   avctx->hw_frames_ctx = av_buffer_ref(m_framesRef.get());
+   return true;
+ }
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+index 25c032f74c341fec12cba7893d8f4c299244660d..5addb1046a8bfa3e3160cb3f866ff68340b6c4db 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+@@ -608,6 +608,8 @@ protected:
+   //! sized from
+   bool m_hevcReduced = false;
+   int m_hevcDpb = 0;
++  //! Hades: ... and the references that it was given (Reuse())
++  int m_hevcReferences = 0;
+   //! Hades: ... the surfaces handed out so, and those whose sync waited (Close())
+   unsigned int m_reuseHanded = 0;
+   unsigned int m_reuseWaited = 0;
