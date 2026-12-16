@@ -4,10 +4,12 @@
 // LibreELEC Hades, TEST ONLY (nothing of this goes into an image): the tone curve that Kodi takes for Low-Latency
 // Dolby Vision from the setting videoscreen.hadesdvllcurve (dvbridge_ll_curve_of_setting(), dvbridge_placebo.h, which
 // CWinSystemGbmGLESContext::DVLowLatencyTarget() reads the setting with). The options and the default are read from
-// the settings.xml of the Kodi tree: the default is SMPTE ST 2094-10 Annex B.2; each option gives a curve of its own
-// (3 SMPTE ST 2094-10, 1 BT.2390 with the report's knee, 0 libplacebo's spline), none of them another's; no setting at
-// all and a value that the setting does not offer give the default's curve. Nothing is drawn: each curve is drawn by
-// the mapping that the stages llnits (SMPTE ST 2094-10, BT.2390) and dtm (the spline) check.
+// the settings.xml of the Kodi tree: the default is libplacebo's spline (2.0: measured closest to a studio's grade,
+// where it was SMPTE ST 2094-10 Annex B.2 before), the same as the bridge's DVBRIDGE_LL_CURVE_SETTING_DEFAULT, which
+// Kodi reads where there is no setting; each option gives a curve of its own (0 libplacebo's spline, 3 SMPTE ST
+// 2094-10, 1 BT.2390 with the report's knee), none of them another's; a value that the setting does not offer gives
+// the default's curve. Nothing is drawn: each curve is drawn by the mapping that the stages llnits (SMPTE ST 2094-10,
+// BT.2390) and dtm (the spline) check.
 // Prints "ok:"/"FAIL:" lines and "PASSED|FAILED".
 // Usage: llcurve_test <settings.xml>
 #include <stdio.h>
@@ -65,11 +67,12 @@ int main(int argc, char** argv)
   printf("\n");
 
   char what[200];
-  Check(dvbridge_ll_curve_of_setting(def) == DVBRIDGE_HDR10_CURVE_ST2094_10,
-        "the default of the setting: SMPTE ST 2094-10 Annex B.2");
-  Check(dvbridge_ll_curve_of_setting(DVBRIDGE_HDR10_CURVE_SETTING_AUTO) == DVBRIDGE_HDR10_CURVE_ST2094_10,
-        "no setting at all (DVBRIDGE_HDR10_CURVE_SETTING_AUTO, what Kodi reads then): SMPTE ST 2094-10 Annex B.2");
-  Check(n == 3, "three options: SMPTE ST 2094-10, BT.2390 and libplacebo's spline");
+  Check(dvbridge_ll_curve_of_setting(def) == DVBRIDGE_HDR10_CURVE_SPLINE,
+        "the default of the setting: libplacebo's spline");
+  snprintf(what, sizeof what, "no setting at all (DVBRIDGE_LL_CURVE_SETTING_DEFAULT, what Kodi reads then, %d): the "
+           "setting's default (%d)", DVBRIDGE_LL_CURVE_SETTING_DEFAULT, def);
+  Check(DVBRIDGE_LL_CURVE_SETTING_DEFAULT == def, what);
+  Check(n == 3, "three options: libplacebo's spline, SMPTE ST 2094-10 and BT.2390");
   int st2094 = 0, bt2390 = 0, spline = 0;
   for (int i = 0; i < n; ++i)
   {
@@ -83,6 +86,7 @@ int main(int argc, char** argv)
   Check(st2094 == 1 && bt2390 == 1 && spline == 1, what);
   Check(dvbridge_ll_curve_of_setting(1) == DVBRIDGE_HDR10_CURVE_BT2390, "1: BT.2390 with the report's knee");
   Check(dvbridge_ll_curve_of_setting(0) == DVBRIDGE_HDR10_CURVE_SPLINE, "0: libplacebo's spline");
+  Check(dvbridge_ll_curve_of_setting(3) == DVBRIDGE_HDR10_CURVE_ST2094_10, "3: SMPTE ST 2094-10 Annex B.2");
   const int other[] = {2, 4, -1, 255};
   for (size_t i = 0; i < sizeof(other) / sizeof(*other); ++i)
   {
@@ -90,7 +94,7 @@ int main(int argc, char** argv)
     for (int j = 0; j < n; ++j)
       offered |= values[j] == other[i];
     snprintf(what, sizeof what, "%d, a value the setting does not offer: the default's curve", other[i]);
-    Check(offered || dvbridge_ll_curve_of_setting(other[i]) == DVBRIDGE_HDR10_CURVE_ST2094_10, what);
+    Check(offered || dvbridge_ll_curve_of_setting(other[i]) == DVBRIDGE_HDR10_CURVE_SPLINE, what);
   }
   free(xml);
   printf("%s: %d failed\n", g_failures ? "FAILED" : "PASSED", g_failures);

@@ -1571,9 +1571,10 @@ stage_llnits() {
 }
 
 # The tone curve that Low-Latency takes from its setting (llcurve_test.c, 2.0): the default and each option of
-# videoscreen.hadesdvllcurve as the settings.xml of the Kodi tree has them (SMPTE ST 2094-10, BT.2390, libplacebo's
-# spline), none taking another's curve, and no setting or a value it does not offer taking the default's. The spline
-# taken as SMPTE ST 2094-10 (mutant) must fail. What each curve draws is checked by the stages llnits and dtm.
+# videoscreen.hadesdvllcurve as the settings.xml of the Kodi tree has them (libplacebo's spline, the default, SMPTE ST
+# 2094-10, BT.2390), none taking another's curve, the bridge's default for no setting the same as settings.xml's, and a
+# value it does not offer taking the default's. The spline, the default, taken as SMPTE ST 2094-10 (mutant) must fail.
+# What each curve draws is checked by the stages llnits and dtm.
 stage_llcurve() {
   local K L F O v n
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
