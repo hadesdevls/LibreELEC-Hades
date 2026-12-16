@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 22:14:41 +0000
+Subject: [PATCH] An image whose chunks are kept is read ahead for a stream
+ read in order
+
+BLURAY_PLAYER_SETTING_IMAGE_CACHE reads an image that the application
+reads itself in aligned chunks of 64 KiB, the last ones kept. A clip read
+in order then misses each of its chunks once, and each miss is a read of
+the image of 64 KiB: over a network, a request with its round trip for
+each, or for each two where the application reads in pieces of 128 KiB,
+as Kodi's stream buffer does over SMB. With a round trip of 10 ms that
+falls behind the rate of a UHD disc.
+
+A miss at the chunk that follows the last one read for a stream read in
+order is now read in one read_blocks() with the chunks after it: twice as
+many chunks as at that stream's miss before, up to 32 chunks (2 MiB) and
+an eighth of the chunks kept, so that what four streams read by turns
+have read ahead (a clip and the clip of a sub path or of a Dolby Vision
+enhancement layer) is still kept when they get there. Any other miss, as
+after a seek, reads one chunk, as before. A read ahead stops before a
+chunk already kept; of its chunks after the first only whole ones are
+kept; and one whose first chunk is not read whole is completed as a read
+of that chunk alone, so that a read gives what it gave before. With less
+than 1 MiB kept, and with none, the reads of the image are those of
+before.
+
+Measured on the host against libbluray without this change, with 16 MiB
+kept: a clip of 40 MiB read in order through libudfread, 3 blocks a read
+as libbluray reads one, took 640 reads of the image before and 24 now;
+two clips read by turns, 833 and 36. 20000 reads here and there, in
+order, to the end of an image that ends within a chunk, with a block that
+cannot be read and with reads of the image that give fewer blocks than
+asked: every read gives what it gave before.
+
+Measured in a virtual machine with Kodi, which keeps 16 MiB and reads
+such an image without its stream buffer, a UHD image of about 86 Mbit/s
+played for 30 s over SMB with a round trip of 10 ms: before, 2840
+requests of 128 KiB, and 30.3 s played in 40.1 s; now 187 requests, 178
+of them of 2 MiB, and 30.2 s played in 31.1 s.
+---
+ src/libbluray/bluray.h      |   2 +-
+ src/libbluray/disc/udf_fs.c | 211 ++++++++++++++++++++++++++++++++----
+ 2 files changed, 191 insertions(+), 22 deletions(-)
+
+diff --git a/src/libbluray/bluray.h b/src/libbluray/bluray.h
+index 2431dc6..2db3d1d 100644
+--- a/src/libbluray/bluray.h
++++ b/src/libbluray/bluray.h
+@@ -777,7 +777,7 @@ typedef enum {
+     BLURAY_PLAYER_SETTING_BDJ_NETWORK          = 0x1100, /**< (LibreELEC Hades) BD-Live: network for the Java code of a disc. bd_player_setting_bdj_network value. Default: BLURAY_BDJ_NETWORK_NONE. */
+     BLURAY_PLAYER_SETTING_BDJ_REMOTE           = 0x1101, /**< (LibreELEC Hades) Where BD-J titles run. bd_player_setting_bdj_remote value, before the disc is opened. Default: BLURAY_BDJ_REMOTE_AUTO. */
+     BLURAY_PLAYER_SETTING_VIDEO_PREROLL        = 0x1102, /**< (LibreELEC Hades) The primary video of a play item that is not joined seamlessly comes from the random-access picture at or before its IN time, not from IN: the application decodes the pictures before IN and presents none of them. Integer, 0 or 1, for the clips opened from then on. Default: 0. */
+-    BLURAY_PLAYER_SETTING_IMAGE_CACHE          = 0x1103, /**< (LibreELEC Hades) A disc image opened with bd_open_stream() is read through read_blocks() in aligned chunks of 64 KiB, and the chunks read last are kept: this many KiB of them (0 to 65536; 0: every read as asked, the default). For an image whose reads are slow to start, as over a network. Before the disc is opened. */
++    BLURAY_PLAYER_SETTING_IMAGE_CACHE          = 0x1103, /**< (LibreELEC Hades) A disc image opened with bd_open_stream() is read through read_blocks() in aligned chunks of 64 KiB, and the chunks read last are kept: this many KiB of them (0 to 65536; 0: every read as asked, the default). A stream read in order is read ahead, in reads of up to 32 chunks (2 MiB) and an eighth of the chunks kept. For an image whose reads are slow to start, as over a network. Before the disc is opened. */
+ 
+     BLURAY_PLAYER_PERSISTENT_ROOT              = 0x200, /**< Root path to the BD_J persistent storage location. String. */
+     BLURAY_PLAYER_CACHE_ROOT                   = 0x201, /**< Root path to the BD_J cache storage location. String. */
+diff --git a/src/libbluray/disc/udf_fs.c b/src/libbluray/disc/udf_fs.c
+index a844706..a88f384 100644
+--- a/src/libbluray/disc/udf_fs.c
++++ b/src/libbluray/disc/udf_fs.c
+@@ -219,9 +219,22 @@ static struct udfread_block_input *_block_input(const char *img)
+  * that does not follow the one before is a new request, with its round trip. Read in chunks, most of those pieces
+  * come from a chunk already read, and the clips are read in reads of a chunk. A read gives what it gave without the
+  * cache: whatever the cache cannot give is read as asked.
++ *
++ * A clip read in order misses each of its chunks once, and read a chunk at a time that is a request, with its round
++ * trip, for every 64 KiB: over a network with a round trip of 10 ms, too slow for the rate of a UHD disc. So a miss
++ * at the chunk that follows the last one read for a stream read in order is read in one read_blocks() with the
++ * chunks after it: twice as many chunks as at that stream's miss before, up to ahead_max. SI_STREAMS streams are
++ * followed at once (a clip and the clip of a sub path or of the enhancement layer of Dolby Vision, read by turns),
++ * and ahead_max is at most SI_AHEAD_MAX and an eighth of the chunks kept, so that what each stream has read ahead is
++ * still kept when it gets there. Any other miss, as after a seek, is read as one chunk, as before. A read ahead
++ * stops before a chunk already kept, and of the chunks after the first only whole ones are kept; a read ahead whose
++ * first chunk is not read whole is completed as a read of that chunk alone, as before. A read still gives what it
++ * gave without the cache.
+  */
+ 
+ #define SI_CHUNK_BLOCKS 32 /* 64 KiB */
++#define SI_AHEAD_MAX    32 /* the chunks read at once at most: 2 MiB */
++#define SI_STREAMS       4 /* the streams read in order followed at once */
+ 
+ typedef struct {
+     uint32_t first;  /* the first block of the chunk, when blocks > 0 */
+@@ -230,6 +243,12 @@ typedef struct {
+     uint8_t *data;
+ } SI_CHUNK;
+ 
++typedef struct {
++    uint32_t next;   /* the first block of the chunk after the last one read for it */
++    uint32_t window; /* the chunks read at its last miss (0: no stream) */
++    uint64_t used;   /* when it was followed last */
++} SI_STREAM;
++
+ typedef struct {
+     struct udfread_block_input i;
+     void *read_block_handle;
+@@ -240,6 +259,11 @@ typedef struct {
+     unsigned  nchunks;
+     SI_CHUNK *chunks;
+     uint64_t  tick;
++
++    /* the streams read in order, and the most chunks read at once ahead of one (1: none) */
++    SI_STREAM streams[SI_STREAMS];
++    unsigned  ahead_max;
++    uint8_t  *ahead; /* ahead_max chunks, for a read of more than one */
+ } UDF_SI;
+ 
+ static int _si_close(struct udfread_block_input *bi_gen)
+@@ -252,53 +276,191 @@ static int _si_close(struct udfread_block_input *bi_gen)
+             X_FREE(si->chunks[ii].data);
+         }
+         X_FREE(si->chunks);
++        X_FREE(si->ahead);
+         bd_mutex_destroy(&si->mutex);
+     }
+     X_FREE(bi_gen);
+     return 0;
+ }
+ 
+-/* the chunk that begins at block first: a kept one, or read in the place of the one used longest ago, as much of
+-   it as can be read (a read may give fewer blocks than asked: it is asked again for the rest); NULL when not a block
+-   of it can be read */
+-static SI_CHUNK *_si_chunk(UDF_SI *si, uint32_t first)
++/* the chunk kept that begins at block first, or NULL */
++static SI_CHUNK *_si_kept(UDF_SI *si, uint32_t first)
+ {
+-    SI_CHUNK *c = NULL;
+-    uint32_t got = 0;
+     unsigned ii;
+ 
+     for (ii = 0; ii < si->nchunks; ii++) {
+-        SI_CHUNK *k = &si->chunks[ii];
+-        if (k->blocks && k->first == first) {
+-            k->used = ++si->tick;
+-            return k;
+-        }
+-        if (!c || k->used < c->used) {
+-            c = k;
++        if (si->chunks[ii].blocks && si->chunks[ii].first == first) {
++            return &si->chunks[ii];
+         }
+     }
++    return NULL;
++}
+ 
++/* the chunk used longest ago, with its memory; NULL without memory */
++static SI_CHUNK *_si_oldest(UDF_SI *si)
++{
++    SI_CHUNK *c = &si->chunks[0];
++    unsigned ii;
++
++    for (ii = 1; ii < si->nchunks; ii++) {
++        if (si->chunks[ii].used < c->used) {
++            c = &si->chunks[ii];
++        }
++    }
+     if (!c->data) {
+         c->data = malloc(SI_CHUNK_BLOCKS * UDF_BLOCK_SIZE);
+         if (!c->data) {
+             return NULL;
+         }
+     }
+-    c->blocks = 0;
+-    while (got < SI_CHUNK_BLOCKS) {
+-        int r = si->read_blocks(si->read_block_handle, c->data + (size_t)got * UDF_BLOCK_SIZE,
+-                                (int)(first + got), (int)(SI_CHUNK_BLOCKS - got));
++    return c;
++}
++
++/* the blocks from first + *got to first + want into buf, *got the blocks read (a read may give fewer blocks than
++   asked: it is asked again for the rest) */
++static void _si_fill(UDF_SI *si, uint8_t *buf, uint32_t first, uint32_t want, uint32_t *got)
++{
++    while (*got < want) {
++        int r = si->read_blocks(si->read_block_handle, buf + (size_t)*got * UDF_BLOCK_SIZE, (int)(first + *got),
++                                (int)(want - *got));
+         if (r <= 0) {
+             break;
+         }
+-        got += (uint32_t)r < SI_CHUNK_BLOCKS - got ? (uint32_t)r : SI_CHUNK_BLOCKS - got;
++        *got += (uint32_t)r < want - *got ? (uint32_t)r : want - *got;
++    }
++}
++
++/* stream s goes on at block next, which no other stream follows then (they are the same stream) */
++static void _si_follow(UDF_SI *si, SI_STREAM *s, uint32_t next)
++{
++    unsigned ii;
++
++    for (ii = 0; ii < SI_STREAMS; ii++) {
++        if (&si->streams[ii] != s && si->streams[ii].window && si->streams[ii].next == next) {
++            si->streams[ii].window = 0;
++            si->streams[ii].used   = 0;
++        }
++    }
++    s->next = next;
++    s->used = si->tick;
++}
++
++/* how many chunks are read at a miss at the chunk that begins at block first, and the stream it is read for (NULL
++   without a read ahead): one that goes on there, or a new one in the place of the one followed longest ago; *grown,
++   the window that stream asks for */
++static uint32_t _si_window(UDF_SI *si, uint32_t first, SI_STREAM **stream, uint32_t *grown)
++{
++    SI_STREAM *s = NULL;
++    uint32_t window = 1, n;
++    unsigned ii;
++
++    *stream = NULL;
++    *grown  = 1;
++    if (si->ahead_max < 2) {
++        return 1;
++    }
++    for (ii = 0; ii < SI_STREAMS; ii++) {
++        if (si->streams[ii].window && si->streams[ii].next == first) {
++            s = &si->streams[ii];
++            window = s->window * 2 < si->ahead_max ? s->window * 2 : si->ahead_max;
++            break;
++        }
++    }
++    if (!s) {
++        /* a stream that may be read in order from here, in the place of the one followed longest ago */
++        s = &si->streams[0];
++        for (ii = 1; ii < SI_STREAMS; ii++) {
++            if (si->streams[ii].used < s->used) {
++                s = &si->streams[ii];
++            }
++        }
++    }
++    *stream = s;
++    *grown  = window;
++    /* up to the first chunk already kept, within the blocks of the image */
++    for (n = 1; n < window; n++) {
++        if ((uint64_t)first + (uint64_t)(n + 1) * SI_CHUNK_BLOCKS > (uint64_t)INT32_MAX + 1 ||
++            _si_kept(si, first + n * SI_CHUNK_BLOCKS)) {
++            break;
++        }
++    }
++    if (n > 1 && !si->ahead) {
++        si->ahead = malloc((size_t)si->ahead_max * SI_CHUNK_BLOCKS * UDF_BLOCK_SIZE);
++        if (!si->ahead) {
++            n = 1;
++        }
++    }
++    return n;
++}
++
++/* the chunk that begins at block first: a kept one, or read in the place of the one used longest ago, as much of
++   it as can be read, with the chunks after it of a read ahead (_si_window()); NULL when not a block of it can be
++   read */
++static SI_CHUNK *_si_chunk(UDF_SI *si, uint32_t first)
++{
++    SI_CHUNK *c = _si_kept(si, first);
++    SI_STREAM *s;
++    uint32_t got = 0, window, grown, n;
++    unsigned ii;
++    int going_on;
++
++    if (c) {
++        c->used = ++si->tick;
++        /* a stream read in order goes on through the chunks it finds kept */
++        for (ii = 0; ii < SI_STREAMS; ii++) {
++            if (si->streams[ii].window && si->streams[ii].next == first) {
++                _si_follow(si, &si->streams[ii], first + SI_CHUNK_BLOCKS);
++                break;
++            }
++        }
++        return c;
++    }
++
++    c = _si_oldest(si);
++    if (!c) {
++        return NULL;
++    }
++    c->blocks = 0;
++    window = _si_window(si, first, &s, &grown);
++    going_on = s && s->window && s->next == first;
++    if (window > 1) {
++        _si_fill(si, si->ahead, first, window * SI_CHUNK_BLOCKS, &got);
++        if (got < SI_CHUNK_BLOCKS) {
++            /* its first chunk not read whole: completed as a read of that chunk alone */
++            _si_fill(si, si->ahead, first, SI_CHUNK_BLOCKS, &got);
++            grown = 1;
++        }
++        memcpy(c->data, si->ahead, (size_t)(got < SI_CHUNK_BLOCKS ? got : SI_CHUNK_BLOCKS) * UDF_BLOCK_SIZE);
++    } else {
++        _si_fill(si, c->data, first, SI_CHUNK_BLOCKS, &got);
+     }
+     if (!got) {
++        /* a stream that meets a chunk of which nothing can be read is let go: after it, one starts again */
++        if (going_on) {
++            s->window = 0;
++            s->used   = 0;
++        }
+         return NULL;
+     }
+     c->first  = first;
+-    c->blocks = got;
++    c->blocks = got < SI_CHUNK_BLOCKS ? got : SI_CHUNK_BLOCKS;
+     c->used   = ++si->tick;
++
++    /* the whole chunks after it */
++    for (n = 1; n < window && (n + 1) * SI_CHUNK_BLOCKS <= got; n++) {
++        SI_CHUNK *k = _si_oldest(si);
++        if (!k) {
++            break;
++        }
++        memcpy(k->data, si->ahead + (size_t)n * SI_CHUNK_BLOCKS * UDF_BLOCK_SIZE, SI_CHUNK_BLOCKS * UDF_BLOCK_SIZE);
++        k->first  = first + n * SI_CHUNK_BLOCKS;
++        k->blocks = SI_CHUNK_BLOCKS;
++        k->used   = ++si->tick;
++    }
++    if (s) {
++        s->window = grown;
++        _si_follow(si, s, first + n * SI_CHUNK_BLOCKS);
++    }
+     return c;
+ }
+ 
+@@ -362,8 +524,15 @@ static struct udfread_block_input *_stream_input(void *read_block_handle,
+                 si->nchunks = 0;
+             } else {
+                 bd_mutex_init(&si->mutex);
+-                BD_DEBUG(DBG_FILE | DBG_CRIT, "The image is read in chunks of %d KiB, the last %u of them kept\n",
+-                         SI_CHUNK_BLOCKS * UDF_BLOCK_SIZE / 1024, si->nchunks);
++                si->ahead_max = si->nchunks / (2 * SI_STREAMS);
++                if (si->ahead_max > SI_AHEAD_MAX) {
++                    si->ahead_max = SI_AHEAD_MAX;
++                } else if (!si->ahead_max) {
++                    si->ahead_max = 1;
++                }
++                BD_DEBUG(DBG_FILE | DBG_CRIT, "The image is read in chunks of %d KiB, the last %u of them kept, and up "
++                         "to %u of them at once ahead of a stream read in order\n",
++                         SI_CHUNK_BLOCKS * UDF_BLOCK_SIZE / 1024, si->nchunks, si->ahead_max);
+             }
+         }
+         return &si->i;
+-- 
+2.53.0
+
