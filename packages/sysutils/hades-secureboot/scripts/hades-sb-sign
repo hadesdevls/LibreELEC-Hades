@@ -12,8 +12,8 @@
 # "endjunk" region), the same PKCS#7 structure is written (src/idc.c, IDC_set(), and the attributes that OpenSSL's
 # PKCS7_sign_add_signer() and PKCS7_dataFinal() add: contentType, signingTime, messageDigest and the
 # SMIMECapabilities of OpenSSL 3), and the same PE checksum (image_pecoff_update_checksum()). The tests of the
-# build compare the two byte for byte. The private key is used only by openssl (pkeyutl -sign); nothing here does
-# RSA by itself.
+# build compare the two byte for byte. The private key is used only by openssl (pkeyutl -sign), which gets it through
+# a pipe, never from a file of its own; nothing here does RSA by itself.
 #
 # Usage:
 #   hades-sb-sign sign --key KEY --cert CERT --in FILE --out FILE [--signing-time YYMMDDHHMMSSZ]
@@ -21,9 +21,15 @@
 #   hades-sb-sign check --anchor CA --in FILE [--anchor CA ...]
 #                                                     every signature, each up to one of the anchors (tests)
 #   hades-sb-sign hash --in FILE                      the Authenticode SHA-256 of the file
-# KEY may have text before its PEM block (the key slot of the storage, /storage/.hades-secureboot/key). CERT is
-# PEM or DER. Exit status 0 when it worked, 1 when the file or the signature is not right, 2 on a usage error.
-# Nothing is written to OUT unless the signature was made and checked; OUT is written next to itself and renamed.
+#   hades-sb-sign strip --in FILE --out FILE          the file without its signature (the same Authenticode hash)
+#   hades-sb-sign resign --key KEY --cert CERT --old-cert OLD --in FILE --out FILE [--signing-time YYMMDDHHMMSSZ]
+#                                                     a file signed once, with OLD, signed instead with CERT alone (a
+#                                                     file signed with CERT already is written as it is)
+# KEY may have text before its PEM blocks and more than one of them (the key slot of the storage,
+# /storage/.hades-secureboot/key, holds two while a new key of the computer is being enrolled): the one whose public
+# key is CERT's is used. CERT is PEM or DER. Exit status 0 when it worked, 1 when the file or the signature is not
+# right, 2 on a usage error. Nothing is written to OUT unless the result was made and checked; OUT is written next to
+# itself and renamed.
 
 import hashlib
 import os
@@ -241,6 +247,20 @@ class Pe:
             at += (length + 7) & ~7
         return out
 
+    def unsigned_bytes(self):
+        """The file without its certificate table: what image_write() of sbsign wrote before the signature was added
+        (the same regions, so the same Authenticode hash), with an empty entry of the table and its PE checksum"""
+        if not self.cert_table_size:
+            raise ValueError("the file is not signed")
+        if self.cert_addr + self.cert_table_size != len(self.buf) or self.cert_addr != self.data_size:
+            raise ValueError("the certificate table is not where a signature is appended (at the end of the file)")
+        out = bytearray(self.buf[:self.cert_addr])
+        struct.pack_into("<II", out, self.sigdir_at, 0, 0)
+        csum = csum_bytes(0, out[:self.checksum_at])
+        csum = csum_bytes(csum, out[self.checksum_at + 4:])
+        struct.pack_into("<I", out, self.checksum_at, (csum + len(out)) & 0xFFFFFFFF)
+        return bytes(out)
+
     def signed_bytes(self, pkcs7):
         """The file with the signature appended, as image_add_signature() and image_write() do"""
         if self.cert_table_size:
@@ -317,13 +337,95 @@ def run_openssl(args, stdin=None):
     return p.stdout
 
 
-def rsa_sign(keyfile, digest, work):
-    d = os.path.join(work, "digest")
-    sig = os.path.join(work, "sig")
-    with open(d, "wb") as f:
-        f.write(digest)
-    run_openssl(["pkeyutl", "-sign", "-inkey", keyfile, "-pkeyopt", "digest:sha256", "-in", d, "-out", sig])
-    return open(sig, "rb").read()
+def openssl_with_key(args, pem, stdin=None):
+    """openssl with the private key `pem` passed through a pipe, as the path /proc/self/fd/N where "{key}" stands in
+    `args`: the key is never written to a file"""
+    r, w = os.pipe()
+    try:
+        view = memoryview(pem)
+        while view:
+            n = os.write(w, view)
+            view = view[n:]
+    except BaseException:
+        os.close(r)
+        raise
+    finally:
+        os.close(w)
+    try:
+        path = "/proc/self/fd/%d" % r
+        p = subprocess.run([OPENSSL] + [path if x == "{key}" else x for x in args], input=stdin,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(r,))
+    finally:
+        os.close(r)
+    if p.returncode != 0:
+        raise RuntimeError("openssl " + args[0] + " failed: " + p.stderr.decode("utf-8", "replace").strip())
+    return p.stdout
+
+
+PEM_BEGIN = b"-----BEGIN PRIVATE KEY-----"
+PEM_END = b"-----END PRIVATE KEY-----"
+
+
+def pem_blocks(raw):
+    """[(offset, PEM block with its line end)] of the PKCS#8 private keys in `raw`. A begin line with no end line before
+    the next begin line is passed: a write of the slot that a power cut left half done may leave one, next to a key
+    that is whole."""
+    out = []
+    at = 0
+    while True:
+        b = raw.find(PEM_BEGIN, at)
+        if b < 0:
+            return out
+        e = raw.find(PEM_END, b)
+        if e < 0:
+            return out
+        nb = raw.find(PEM_BEGIN, b + 1)
+        if 0 <= nb < e:
+            at = nb
+            continue
+        e += len(PEM_END)
+        out.append((b, raw[b:e] + b"\n"))
+        at = e
+
+
+def spki_of_key(pem):
+    return openssl_with_key(["pkey", "-in", "{key}", "-pubout", "-outform", "DER"], pem)
+
+
+def spki_or_none(pem):
+    """the public key of a PEM block, or None where it is not a whole key: a write that a power cut left half done may
+    leave the beginning of one key with the end of another, which openssl reads, with the public key of the first, when
+    the lengths of their parts agree; its check (EVP_PKEY_check: the parts of an RSA key against each other) refuses it"""
+    try:
+        openssl_with_key(["pkey", "-in", "{key}", "-check", "-noout"], pem)
+        return spki_of_key(pem)
+    except RuntimeError:
+        return None
+
+
+def cert_spki(cert):
+    """the SubjectPublicKeyInfo of a certificate, as its whole DER element"""
+    _, s, e = read_tlv(cert, 0)
+    tbs = children(cert, s, e)[0]
+    parts = children(cert, tbs[2], tbs[3])
+    i = 1 if parts[0][0] == 0xA0 else 0
+    p = parts[i + 5]
+    return cert[p[1]:p[3]]
+
+
+def key_of_cert(keyfile, cert):
+    """the PEM block of KEY whose public key is the certificate's"""
+    want = cert_spki(cert)
+    with open(keyfile, "rb") as f:
+        raw = f.read()
+    for _, pem in pem_blocks(raw):
+        if spki_or_none(pem) == want:
+            return pem
+    raise ValueError(keyfile + ": no private key of the certificate " + cert_subject_text(cert))
+
+
+def rsa_sign(pem, digest):
+    return openssl_with_key(["pkeyutl", "-sign", "-inkey", "{key}", "-pkeyopt", "digest:sha256"], pem, stdin=digest)
 
 
 def rsa_verify(cert_der, digest, signature, work):
@@ -362,10 +464,10 @@ def signed_attributes(idc, signing_time):
     return b"".join(attrs)
 
 
-def make_pkcs7(pe_digest, cert, keyfile, signing_time, work):
+def make_pkcs7(pe_digest, cert, pem, signing_time):
     idc = spc_indirect(pe_digest)
     attrs = signed_attributes(idc, signing_time)
-    sig = rsa_sign(keyfile, hashlib.sha256(der_set(attrs)).digest(), work)
+    sig = rsa_sign(pem, hashlib.sha256(der_set(attrs)).digest())
     issuer, serial = cert_issuer_serial(cert)
     signer = seq(integer(1), seq(issuer, serial), seq(oid(OID_SHA256), NULL), tlv(0xA0, attrs),
                  seq(oid(OID_RSA), NULL), tlv(0x04, sig))
@@ -447,39 +549,105 @@ def find_signer(certs, who):
 # ---- commands
 
 
+def signing_time(a):
+    st = a.get("signing-time") or time.strftime("%y%m%d%H%M%SZ", time.gmtime())
+    if len(st) != 13 or not st[:12].isdigit() or st[12] != "Z":
+        raise ValueError("--signing-time: YYMMDDHHMMSSZ")
+    return st
+
+
+def sign_checked(pe, cert, pem, st):
+    """the bytes of the unsigned file `pe` signed with the key `pem` of `cert`, checked before anything is written: one
+    signature, the hash, and the RSA signature with the certificate's public key"""
+    p7 = make_pkcs7(pe.digest(), cert, pem, st)
+    signed = pe.signed_bytes(p7)
+    check = Pe(signed)
+    sigs = check.signatures()
+    if len(sigs) != 1:
+        raise RuntimeError("the signed file does not have one signature")
+    if signed_with(check, sigs[0][1], cert) != "yes" or check.digest() != pe.digest():
+        raise RuntimeError("the signed file does not verify with the certificate, or does not hash as the file that was signed")
+    return signed
+
+
+def signed_with(pe, p7, cert):
+    """"yes" when the signature `p7` is of this file and made with the key of `cert`; else why not"""
+    d, attrs, certs, who, sig = parse_pkcs7(p7)
+    if d != pe.digest():
+        return "the signature is not of this file"
+    if who != cert_issuer_serial(cert):
+        return "signed with another key"
+    with tempfile.TemporaryDirectory(prefix="hades-sb-") as work:
+        if not rsa_verify(cert, hashlib.sha256(attrs).digest(), sig, work):
+            return "the signature does not verify"
+    return "yes"
+
+
+def write_checked(out, data):
+    """`data` to OUT: written next to it, synced, read back and renamed over it"""
+    tmp = out + ".part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    with open(tmp, "rb") as f:
+        same = f.read() == data
+    if not same:
+        os.unlink(tmp)
+        raise RuntimeError(tmp + " does not read back as written")
+    os.replace(tmp, out)
+    d = os.open(os.path.dirname(os.path.abspath(out)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
 def cmd_sign(a):
     data = open(a["in"], "rb").read()
     pe = Pe(data)
     if pe.cert_table_size:
         raise ValueError(a["in"] + " is signed already")
     cert = load_cert(a["cert"])
-    st = a.get("signing-time") or time.strftime("%y%m%d%H%M%SZ", time.gmtime())
-    if len(st) != 13 or not st[:12].isdigit() or st[12] != "Z":
-        raise ValueError("--signing-time: YYMMDDHHMMSSZ")
-    out = a["out"]
-    with tempfile.TemporaryDirectory(prefix="hades-sb-") as work:
-        p7 = make_pkcs7(pe.digest(), cert, a["key"], st, work)
-        signed = pe.signed_bytes(p7)
-        # the signature is checked before anything is written: the hash, and the RSA signature with the
-        # certificate's public key
-        check = Pe(signed)
-        sigs = check.signatures()
-        if len(sigs) != 1:
-            raise RuntimeError("the signed file does not have one signature")
-        d, attrs, certs, who, sig = parse_pkcs7(sigs[0][1])
-        if d != check.digest() or d != pe.digest():
-            raise RuntimeError("the signed file does not hash as the file that was signed")
-        if not rsa_verify(cert, hashlib.sha256(attrs).digest(), sig, work):
-            raise RuntimeError("the signature does not verify with the certificate")
-    tmp = out + ".part"
-    with open(tmp, "wb") as f:
-        f.write(signed)
-        f.flush()
-        os.fsync(f.fileno())
-    if open(tmp, "rb").read() != signed:
-        os.unlink(tmp)
-        raise RuntimeError(tmp + " does not read back as written")
-    os.replace(tmp, out)
+    st = signing_time(a)
+    write_checked(a["out"], sign_checked(pe, cert, key_of_cert(a["key"], cert), st))
+    return 0
+
+
+def cmd_strip(a):
+    pe = Pe(open(a["in"], "rb").read())
+    if len(pe.signatures()) != 1:
+        raise ValueError(a["in"] + ": %d signatures, one expected" % len(pe.signatures()))
+    plain = pe.unsigned_bytes()
+    if Pe(plain).digest() != pe.digest() or Pe(plain).cert_table_size:
+        raise RuntimeError("the file without its signature does not hash as the signed file")
+    write_checked(a["out"], plain)
+    return 0
+
+
+def cmd_resign(a):
+    pe = Pe(open(a["in"], "rb").read())
+    cert = load_cert(a["cert"])
+    old = load_cert(a["old-cert"])
+    st = signing_time(a)
+    sigs = pe.signatures()
+    if len(sigs) != 1:
+        raise ValueError(a["in"] + ": %d signatures, one expected" % len(sigs))
+    if signed_with(pe, sigs[0][1], cert) == "yes":
+        if os.path.realpath(a["in"]) != os.path.realpath(a["out"]):
+            write_checked(a["out"], bytes(pe.buf))
+        print(a["in"] + ": signed with " + cert_subject_text(cert) + " already")
+        return 0
+    why = signed_with(pe, sigs[0][1], old)
+    if why != "yes":
+        raise ValueError(a["in"] + ": not signed with " + cert_subject_text(old) + " (" + why + ")")
+    plain = Pe(pe.unsigned_bytes())
+    if plain.digest() != pe.digest() or plain.cert_table_size:
+        raise RuntimeError("the file without its signature does not hash as the signed file")
+    signed = sign_checked(plain, cert, key_of_cert(a["key"], cert), st)
+    write_checked(a["out"], signed)
+    print(a["in"] + ": signed with " + cert_subject_text(cert) + " instead of " + cert_subject_text(old) +
+          ", sha256 " + pe.digest().hex())
     return 0
 
 
@@ -491,18 +659,11 @@ def cmd_verify(a):
         print(a["in"] + ": %d signatures, one expected" % len(sigs))
         return 1
     cert = load_cert(a["cert"])
-    d, attrs, certs, who, sig = parse_pkcs7(sigs[0][1])
-    if d != pe.digest():
-        print(a["in"] + ": the signature is not of this file")
+    why = signed_with(pe, sigs[0][1], cert)
+    if why != "yes":
+        print(a["in"] + ": " + why)
         return 1
-    if who != cert_issuer_serial(cert):
-        print(a["in"] + ": signed with another key")
-        return 1
-    with tempfile.TemporaryDirectory(prefix="hades-sb-") as work:
-        if not rsa_verify(cert, hashlib.sha256(attrs).digest(), sig, work):
-            print(a["in"] + ": the signature does not verify")
-            return 1
-    print(a["in"] + ": signed by " + cert_subject_text(cert) + ", sha256 " + d.hex())
+    print(a["in"] + ": signed by " + cert_subject_text(cert) + ", sha256 " + pe.digest().hex())
     return 0
 
 
@@ -564,8 +725,10 @@ def cmd_hash(a):
 
 
 def main(argv):
-    if len(argv) < 2 or argv[1] not in ("sign", "verify", "check", "hash"):
-        sys.stderr.write(__doc__ if __doc__ else "usage: hades-sb-sign sign|verify|check|hash ...\n")
+    cmds = {"sign": cmd_sign, "verify": cmd_verify, "check": cmd_check, "hash": cmd_hash, "strip": cmd_strip,
+            "resign": cmd_resign}
+    if len(argv) < 2 or argv[1] not in cmds:
+        sys.stderr.write("usage: hades-sb-sign sign|verify|check|hash|strip|resign ...\n")
         return 2
     a = {"anchor": []}
     rest = argv[2:]
@@ -580,13 +743,14 @@ def main(argv):
         else:
             a[k[2:]] = rest[i + 1]
         i += 2
-    need = {"sign": ("key", "cert", "in", "out"), "verify": ("cert", "in"), "check": ("in",), "hash": ("in",)}
+    need = {"sign": ("key", "cert", "in", "out"), "verify": ("cert", "in"), "check": ("in",), "hash": ("in",),
+            "strip": ("in", "out"), "resign": ("key", "cert", "old-cert", "in", "out")}
     for k in need[argv[1]]:
         if k not in a:
             sys.stderr.write("hades-sb-sign: --" + k + " is needed\n")
             return 2
     try:
-        return {"sign": cmd_sign, "verify": cmd_verify, "check": cmd_check, "hash": cmd_hash}[argv[1]](a)
+        return cmds[argv[1]](a)
     except (ValueError, RuntimeError, OSError) as e:
         sys.stderr.write("hades-sb-sign: " + str(e) + "\n")
         return 1

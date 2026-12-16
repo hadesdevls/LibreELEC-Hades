@@ -1,0 +1,911 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+#
+# LibreELEC Hades: a new Secure Boot key for this computer, in place of one made before LibreELEC Hades 2.0.
+#
+# The installer for Windows makes the key of a computer (RSA 2048, in the key slot of the storage) and its certificate
+# (HADES-SB.CER in the boot partition), and asks shim's MokManager to enrol the certificate. From 2.0 on its
+# certificate carries a mark (an extension of its own, MARK2 below); a key without it was made by an earlier version,
+# and the settings offer to replace it. The replacement is made by the init of the initramfs, before the seal, in three
+# steps, each in a start of its own and each kept on the boot partition (which nothing but the init writes once the
+# system is sealed), so that a power cut at any moment leaves a computer that starts:
+#   1. a new key K2 next to the old one K1 in the slot, its certificate in HADES-SB.NEW.CER, and the request to enrol
+#      it (MokNew, MokAuth with the code that the person types, MokTimeout): the firmware asks at the next start;
+#   2. once K2 is in MokListRT (shim's copy of what is enrolled, which the firmware remade at this start): GRUB and the
+#      kernel signed again with K2 alone (never with both), K1's certificate kept as HADES-SB.OLD.CER, K2's as
+#      HADES-SB.CER, K2 alone in the slot;
+#   3. in the same start, the request to delete every certificate of K1 that is enrolled (MokDel, MokDelAuth): the
+#      firmware asks at the next start, and once K1 is gone from MokListRT the renewal is done.
+# At every moment each signature of GRUB and of the kernel on the boot partition is made with a key that is enrolled,
+# and MokNew and MokDel are never asked for in the same start. A step that the person refused at the firmware is asked
+# for again only from the settings (retry); the enrolment of K2 can be given up while K2 is not enrolled (cancel), and
+# the deletion of K1 can be left (keep).
+# An update made by an installer writes a boot partition of its own, without the files of a renewal. From step 2 on,
+# while K1 is to be deleted (phase old, or kept), the renewal is also kept in the storage, which no update writes: a
+# record next to the slot with the phase, the code and K1's certificate, and an HMAC-SHA256 whose key is made from K2,
+# which only the init can read (the seal keeps the slot from the system). Where the boot partition has lost the files,
+# the record puts them back; one that does not check (written by the system, or by another computer) is removed, and
+# one that cannot be checked in a start (the slot cannot be read) is left as it is.
+#
+# Usage (by the init, in the system that runs, with /flash and the EFI variables writable):
+#   hades-sb-renew run [--request "renew CODE"|"retry CODE"|"cancel"|"keep"] [paths]
+#     prints "say: <text>" (for the screen), "log: <text>" (for the kernel log), "result: <text>" (for the settings)
+#     and "restart" when the firmware has to ask something at the next start. Exit status 0, or 1 on an error (said).
+#   hades-sb-renew status [paths]       what the settings need, as JSON (read-only; the slot is not read)
+# paths: --flash DIR (/flash) --slot FILE (/storage/.hades-secureboot/key) --efivars DIR (/sys/firmware/efi/efivars)
+#        --kernel NAME (KERNEL); the record is "renew" in the folder of the slot
+
+import base64
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import struct
+import sys
+import time
+import uuid
+
+
+def _load_signer():
+    # (no bytecode written next to it: the system's /usr is read-only, and a test must not leave files in the tree)
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "hades-sb-sign")
+    loader = importlib.machinery.SourceFileLoader("hades_sb_sign", path)
+    spec = importlib.util.spec_from_loader("hades_sb_sign", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+S = _load_signer()
+
+# The mark of a key made from LibreELEC Hades 2.0 on: an extension of its own, not critical, the last one of the
+# certificate, whose OID is 2.25.34302950247156877496004037119261977073 (the UUID 19ce8206-23bb-420c-8598-a7748366a9f1)
+# and whose value is INTEGER 2. The installer for Windows writes the same 28 bytes (SbCert.Mark2).
+MARK_OID = "2.25.34302950247156877496004037119261977073"
+MARK2 = bytes.fromhex("301a0613" "69b3cec181c4bbda889985cca9eec89b9ad371" "0403020102")
+NAME_START = "LibreELEC Hades Secure Boot "
+OID_SHA256_RSA = "1.2.840.113549.1.1.11"
+
+SHIM_GUID = "605dab50-e046-4300-abb6-3dd810dd8b23"
+X509_GUID = uuid.UUID("a5c059a1-94e4-4aa7-87b5-ab155c2bf072").bytes_le
+SHIM_OWNER = uuid.UUID(SHIM_GUID).bytes_le
+ATTR_NV_BS_RT = 7          # what MokNew, MokAuth, MokDel, MokDelAuth and MokTimeout are written with (as mokutil)
+ATTR_MIRROR = 6            # MokListRT: boot services and runtime, not kept (shim remakes it at every start)
+REQUESTS = ("MokNew", "MokAuth", "MokDel", "MokDelAuth", "MokXNew", "MokXAuth", "MokXDel", "MokXDelAuth", "MokSB",
+            "MokPW", "MokDB", "MokListTrustedNew")
+
+SLOT_SIZE = 4096
+SLOT_MAGIC = b"hades-secureboot-slot 1\n"
+SECOND = 2048              # where K2 waits in the slot during step 1, K1 being at len(SLOT_MAGIC)
+
+STATE = "hades-sb-renew"
+STATE_MAGIC = "hades-sb-renew 1"
+CUR_CER, NEW_CER, OLD_CER = "HADES-SB.CER", "HADES-SB.NEW.CER", "HADES-SB.OLD.CER"
+GRUB = "EFI/BOOT/grubx64.efi"
+RECORD = "renew"
+RECORD_MAGIC = "hades-sb-renew record 1"
+RECORD_MOST = 8192
+
+
+class Stop(Exception):
+    """the renewal cannot go on in this start: why, for the settings"""
+
+
+class Out:
+    def __init__(self):
+        self.lines = []
+        self.restart = False
+
+    def say(self, text):
+        for line in text.split("\n"):
+            self.lines.append("say: " + line)
+
+    def log(self, text):
+        self.lines.append("log: " + text)
+
+    def result(self, text):
+        self.lines.append("result: sbkey " + text)
+        self.log(text)
+
+    def flush(self):
+        for line in self.lines:
+            print(line)
+        if self.restart:
+            print("restart")
+        sys.stdout.flush()
+
+# ---- the key and its certificate
+
+
+def new_key():
+    """A new RSA 2048 key, PKCS#8 PEM, kept in memory"""
+    pem = S.run_openssl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-outform", "PEM"])
+    blocks = S.pem_blocks(pem)
+    if len(blocks) != 1 or blocks[0][0] != 0 or blocks[0][1] != pem:
+        raise RuntimeError("openssl genpkey did not give one PKCS#8 key")
+    return pem
+
+
+def short_name(spki):
+    return hashlib.sha256(spki).hexdigest()[:8]
+
+
+def make_cert(pem, now, serial=None, mark=True):
+    """The certificate of the key as the installer for Windows makes it (SbCert.Make): X.509 v3, self-signed, serial of
+    16 random bytes (not negative), SHA-256 with RSA, "CN=LibreELEC Hades Secure Boot <YYYY-MM-DD> <8 hex>", valid
+    from `now` to 9999-12-31 23:59:59, basicConstraints CA:FALSE and keyUsage digitalSignature (both critical),
+    extendedKeyUsage codeSigning, subjectKeyIdentifier and, last, the mark. `now`: seconds since 1970 (UTC)."""
+    spki = S.spki_of_key(pem)
+    _, s, e = S.read_tlv(spki, 0)
+    kids = S.children(spki, s, e)
+    if len(kids) != 2 or kids[1][0] != 0x03:
+        raise RuntimeError("the public key is not a SubjectPublicKeyInfo")
+    ski = hashlib.sha1(spki[kids[1][2] + 1:kids[1][3]]).digest()
+    serial = bytearray(serial if serial is not None else os.urandom(16))
+    if len(serial) != 16:
+        raise ValueError("the serial is 16 bytes")
+    serial[0] = (serial[0] & 0x7F) | 0x40
+    t = time.gmtime(now)
+    cn = NAME_START + time.strftime("%Y-%m-%d", t) + " " + short_name(spki)
+    name = S.seq(S.der_set(S.seq(S.oid("2.5.4.3"), S.tlv(0x0C, cn.encode("utf-8")))))
+    alg = S.seq(S.oid(OID_SHA256_RSA), S.NULL)
+    validity = S.seq(S.tlv(0x17, time.strftime("%y%m%d%H%M%S", t).encode("ascii") + b"Z"),
+                     S.tlv(0x18, b"99991231235959Z"))
+
+    def ext(dotted, critical, value):
+        if critical:
+            return S.seq(S.oid(dotted), S.tlv(0x01, b"\xff"), S.tlv(0x04, value))
+        return S.seq(S.oid(dotted), S.tlv(0x04, value))
+
+    extensions = S.seq(
+        ext("2.5.29.19", True, S.seq()),
+        ext("2.5.29.15", True, b"\x03\x02\x07\x80"),
+        ext("2.5.29.37", False, S.seq(S.oid("1.3.6.1.5.5.7.3.3"))),
+        ext("2.5.29.14", False, S.tlv(0x04, ski)),
+        MARK2 if mark else b"")
+    tbs = S.seq(S.tlv(0xA0, S.integer(2)), S.tlv(0x02, bytes(serial)), alg, name, validity, name, spki,
+                S.tlv(0xA3, extensions))
+    sig = S.rsa_sign(pem, hashlib.sha256(tbs).digest())
+    return S.seq(tbs, alg, S.tlv(0x03, b"\x00" + sig))
+
+
+def mark_of(cert):
+    """the INTEGER of the mark of a certificate, or 0 where it has none"""
+    _, s, e = S.read_tlv(cert, 0)
+    tbs = S.children(cert, s, e)[0]
+    for tag, start, cs, ce in S.children(cert, tbs[2], tbs[3]):
+        if tag != 0xA3:
+            continue
+        exts = S.children(cert, cs, ce)
+        if len(exts) != 1:
+            return 0
+        for x in S.children(cert, exts[0][2], exts[0][3]):
+            parts = S.children(cert, x[2], x[3])
+            if cert[parts[0][1]:parts[0][3]] != S.oid(MARK_OID):
+                continue
+            value = parts[-1]
+            if value[0] != 0x04:
+                return 0
+            inner = S.read_tlv(cert, value[2])
+            if inner[0] != 0x02 or inner[2] != value[3] or inner[2] - inner[1] > 4:
+                return 0
+            return int.from_bytes(cert[inner[1]:inner[2]], "big", signed=True)
+    return 0
+
+# ---- the EFI variables of shim
+
+
+def esl(cert):
+    """an EFI_SIGNATURE_LIST of one X.509 certificate, owned by shim, as mokutil and the installer write it"""
+    size = 16 + len(cert)
+    return X509_GUID + struct.pack("<III", 28 + size, 0, size) + SHIM_OWNER + cert
+
+
+def esl_certs(data):
+    """the X.509 certificates of a list of EFI_SIGNATURE_LISTs, in order (an entry that is not X.509 is passed)"""
+    out = []
+    at = 0
+    while at < len(data):
+        if at + 28 > len(data):
+            raise ValueError("a signature list is cut short")
+        kind = data[at:at + 16]
+        size, header, each = struct.unpack_from("<III", data, at + 16)
+        if size < 28 or at + size > len(data) or each < 16 or 28 + header > size or (size - 28 - header) % each:
+            raise ValueError("a signature list is not well formed")
+        if kind == X509_GUID:
+            p = at + 28 + header
+            while p < at + size:
+                out.append(bytes(data[p + 16:p + each]))
+                p += each
+        at += size
+    return out
+
+
+def auth_of(request, code):
+    """MokAuth, MokDelAuth: SHA-256 of the request and the password in UTF-16LE, with no terminator"""
+    return hashlib.sha256(request + code.encode("utf-16-le")).digest()
+
+
+class Efivars:
+    def __init__(self, path):
+        self.path = path
+
+    def file(self, name):
+        return os.path.join(self.path, name + "-" + SHIM_GUID)
+
+    def read(self, name):
+        """(attributes, data), or None where there is no such variable"""
+        try:
+            with open(self.file(name), "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            return None
+        if len(raw) < 4:
+            raise ValueError(name + ": no attributes")
+        return struct.unpack_from("<I", raw, 0)[0], raw[4:]
+
+    def exists(self, name):
+        return os.path.exists(self.file(name))
+
+    def write(self, name, data):
+        raw = struct.pack("<I", ATTR_NV_BS_RT) + data
+        fd = os.open(self.file(name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        try:
+            n = os.write(fd, raw)
+        finally:
+            os.close(fd)
+        back = self.read(name)
+        if n != len(raw) or back is None or back[1] != data or back[0] & ATTR_NV_BS_RT != ATTR_NV_BS_RT:
+            raise RuntimeError(name + " is not what was written when it is read back")
+
+    def delete(self, name):
+        try:
+            os.unlink(self.file(name))
+        except FileNotFoundError:
+            pass
+        if self.exists(name):
+            raise RuntimeError(name + " could not be deleted")
+
+    def mok_list_rt(self):
+        """the certificates that shim says are enrolled at this start (MokListRT, MokListRT1, ...: its vendor
+        certificate and MokList), or None where shim left no copy. Each part has to be shim's volatile copy."""
+        data = b""
+        n = 0
+        while True:
+            name = "MokListRT" + (str(n) if n else "")
+            v = self.read(name)
+            if v is None:
+                break
+            if v[0] != ATTR_MIRROR:
+                raise ValueError("%s has the attributes %#x, not those of shim's copy" % (name, v[0]))
+            data += v[1]
+            n += 1
+        if n == 0:
+            return None
+        return esl_certs(data)
+
+    def pending(self):
+        return [name for name in REQUESTS if self.exists(name)]
+
+    def ask(self, pairs, out):
+        """the variables written one after the other and read back, then MokTimeout; where one fails, those written
+        are deleted, the last first, and nothing is left. (The request goes before its password and is deleted after
+        it: MokManager offers "Reset MOK" where a password waits without its request.)"""
+        written = []
+        try:
+            for name, data in pairs + [("MokTimeout", struct.pack("<i", -1))]:
+                self.write(name, data)
+                written.append(name)
+                out.log("%s: %d bytes, read back the same" % (name, len(data)))
+        except (OSError, RuntimeError, ValueError):
+            for name in reversed(written):
+                try:
+                    self.delete(name)
+                except (OSError, RuntimeError):
+                    out.log(name + " could not be deleted after the failure")
+            raise
+
+# ---- the boot partition and the slot
+
+
+def read_file(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def remove(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def slot_read(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        raw = os.pread(fd, SLOT_SIZE + 1, 0)
+    finally:
+        os.close(fd)
+    if len(raw) != SLOT_SIZE or not raw.startswith(SLOT_MAGIC):
+        raise Stop("the key slot is not a key slot")
+    return raw
+
+
+def slot_write(path, at, data, want):
+    """`data` over the slot from `at` on, in place (the slot's own blocks, never a new file), synced; then the PEM
+    blocks of the slot have to be `want`, [(offset, PEM)]"""
+    if at + len(data) > SLOT_SIZE:
+        raise RuntimeError("past the end of the key slot")
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        if os.pwrite(fd, data, at) != len(data):
+            raise RuntimeError("the key slot could not be written")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if S.pem_blocks(slot_read(path)) != want:
+        raise RuntimeError("the key slot does not read back as written")
+
+
+def lines_after(pem, end):
+    return pem + b"\n" * (end - len(pem))
+
+
+class Box:
+    """the files of one computer: the boot partition, the slot, the EFI variables"""
+
+    def __init__(self, a):
+        self.flash = a.get("flash", "/flash")
+        self.slot = a.get("slot", "/storage/.hades-secureboot/key")
+        self.record = os.path.join(os.path.dirname(self.slot), RECORD)
+        self.vars = Efivars(a.get("efivars", "/sys/firmware/efi/efivars"))
+        self.kernel = a.get("kernel", "KERNEL")
+
+    def f(self, name):
+        return os.path.join(self.flash, name)
+
+    def cert(self, name):
+        path = self.f(name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            return None
+        return S.load_cert(path)
+
+    def put(self, name, data):
+        S.write_checked(self.f(name), data)
+
+    def state(self):
+        path = self.f(STATE)
+        if not os.path.exists(path):
+            return None, None
+        try:
+            lines = read_file(path).decode("ascii").split("\n")
+        except (OSError, UnicodeDecodeError):
+            lines = []
+        if len(lines) >= 3 and lines[0] == STATE_MAGIC and lines[1] in ("phase new", "phase old", "phase kept") and \
+                len(lines[2]) == 9 and lines[2].startswith("code ") and lines[2][5:].isdigit():
+            return lines[1][6:], lines[2][5:]
+        raise Stop("the state of the renewal on the boot partition is not readable")
+
+    def set_state(self, phase, code):
+        self.put(STATE, ("%s\nphase %s\ncode %s\n" % (STATE_MAGIC, phase, code)).encode("ascii"))
+
+    def room(self):
+        st = os.statvfs(self.flash)
+        return st.f_bavail * st.f_frsize
+
+
+def spki_in(certs, spki):
+    return [c for c in certs if S.cert_spki(c) == spki]
+
+
+def unique(certs):
+    out = []
+    for c in certs:
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def check_code(code):
+    if not code or len(code) != 4 or not code.isdigit():
+        raise Stop("the code is not four digits")
+
+# ---- the record of a renewal in the storage (phase old or kept)
+
+
+def record_key(pem):
+    return hashlib.sha256(b"hades-sb-renew record key\n" + pem).digest()
+
+
+def record_of(pem, phase, code, cert1):
+    body = ("%s\nphase %s\ncode %s\nold %s\n" % (RECORD_MAGIC, phase, code,
+                                               base64.b64encode(cert1).decode("ascii"))).encode("ascii")
+    return body + b"mac " + hmac.new(record_key(pem), body, hashlib.sha256).hexdigest().encode("ascii") + b"\n"
+
+
+def record_read(path):
+    """the bytes of the record, or None where there is none (a link, or what is not a file of the size of one, is
+    not read: the storage is written by the system)"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > RECORD_MOST:
+            return None
+        return os.read(fd, RECORD_MOST + 1)
+    finally:
+        os.close(fd)
+
+
+def record_write(path, data):
+    """the record written next to its place (never through a link), synced, renamed over it, and read back"""
+    folder = os.path.dirname(path)
+    if os.path.realpath(folder) != os.path.abspath(folder):
+        raise RuntimeError("the folder of the record is reached through a link")
+    part = path + ".part"
+    if os.path.lexists(part):
+        os.unlink(part)
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        if os.write(fd, data) != len(data):
+            raise RuntimeError("the record of the renewal could not be written")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(part, path)
+    dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    if record_read(path) != data:
+        raise RuntimeError("the record of the renewal does not read back as written")
+
+
+def record_parse(data, pem):
+    """(phase, code, K1's certificate) of a record made with the key `pem`; None where it does not check"""
+    try:
+        lines = data.decode("ascii").split("\n")
+    except UnicodeDecodeError:
+        return None
+    if len(lines) != 6 or lines[5] != "" or lines[0] != RECORD_MAGIC or lines[1] not in ("phase old", "phase kept") \
+            or len(lines[2]) != 9 or not lines[2].startswith("code ") or not lines[2][5:].isdigit() \
+            or not lines[3].startswith("old ") or not lines[4].startswith("mac "):
+        return None
+    body = "\n".join(lines[:4]).encode("ascii") + b"\n"
+    if not hmac.compare_digest(lines[4][4:], hmac.new(record_key(pem), body, hashlib.sha256).hexdigest()):
+        return None
+    try:
+        cert1 = base64.b64decode(lines[3][4:], validate=True)
+        S.cert_spki(cert1)
+    except (ValueError, IndexError):
+        return None
+    return lines[1][6:], lines[2][5:], cert1
+
+
+def slot_key_of(box, cert):
+    """the key of `cert` where the installer puts it in the slot (Stop where the slot cannot be read, or holds
+    another key there)"""
+    spki = S.cert_spki(cert)
+    for at, pem in S.pem_blocks(slot_read(box.slot)):
+        if at == len(SLOT_MAGIC) and S.spki_or_none(pem) == spki:
+            return pem
+    raise Stop("the key slot does not hold the key of " + CUR_CER)
+
+
+def keep_record(box, phase, code, cert1):
+    """the record of the renewal in the storage, made with the key of HADES-SB.CER (K2)"""
+    data = record_of(slot_key_of(box, box.cert(CUR_CER)), phase, code, cert1)
+    if record_read(box.record) != data:
+        record_write(box.record, data)
+
+
+def recover(box, out):
+    """the files of a renewal that the boot partition has lost, put back from its record: True where they were"""
+    data = record_read(box.record)
+    if data is None:
+        return False
+    cur = box.cert(CUR_CER)
+    if cur is None:
+        # (an update without Secure Boot: nothing of the renewal goes on without shim, and the installer that turns
+        # Secure Boot on again chooses the key)
+        remove(box.record)
+        out.log("the record of a renewal removed: this computer no longer starts with Secure Boot")
+        return False
+    try:
+        pem = slot_key_of(box, cur)
+    except (OSError, Stop) as e:
+        out.log("the record of a renewal is left as it is: it cannot be checked in this start (%s)" % e)
+        return False
+    got = record_parse(data, pem)
+    if got is None or S.cert_spki(got[2]) == S.cert_spki(cur):
+        remove(box.record)
+        out.log("a record of a renewal that does not check with the key of this computer removed")
+        return False
+    phase, code, cert1 = got
+    # (the certificate before the state: a cut in between leaves no state, and the record is read again)
+    box.put(OLD_CER, cert1)
+    box.set_state(phase, code)
+    out.log("the renewal taken up again from its record in the storage (its files on the boot partition were gone)")
+    return True
+
+# ---- the texts on the screen (the init shows them before it starts the computer again)
+
+
+def say_enrol(out, code):
+    out.say("A new Secure Boot key for this computer is ready. At the next start a blue screen asks to enrol it:\n"
+            "  choose \"Enroll MOK\", then \"Continue\", then \"Yes\", type the code %s and press Enter,\n"
+            "  then choose \"Reboot\".\n"
+            "If that screen offers \"Reset MOK\" and not \"Enroll MOK\", do not choose it: choose \"Continue boot\"."
+            % code)
+
+
+def say_delete(out, code):
+    out.say("The new Secure Boot key of this computer is in use. At the next start a blue screen asks to delete the old one:\n"
+            "  choose \"Delete MOK\", then \"Continue\", then \"Yes\", type the code %s and press Enter,\n"
+            "  then choose \"Reboot\".\n"
+            "If that screen offers \"Reset MOK\", do not choose it: choose \"Continue boot\"." % code)
+
+# ---- the steps
+
+
+def resign(path, pem2, cert2, cert1):
+    """GRUB or the kernel signed with K2 alone, from the file signed with K1 (or as it is where K2 signed it)"""
+    pe = S.Pe(read_file(path))
+    sigs = pe.signatures()
+    if len(sigs) != 1:
+        raise Stop("%s has %d signatures, not one" % (os.path.basename(path), len(sigs)))
+    if S.signed_with(pe, sigs[0][1], cert2) == "yes":
+        return False
+    why = S.signed_with(pe, sigs[0][1], cert1)
+    if why != "yes":
+        raise Stop("%s is not signed with the key of this computer (%s)" % (os.path.basename(path), why))
+    plain = S.Pe(pe.unsigned_bytes())
+    if plain.digest() != pe.digest():
+        raise RuntimeError("the file without its signature does not hash as the signed file")
+    S.write_checked(path, S.sign_checked(plain, cert2, pem2, S.signing_time({})))
+    return True
+
+
+def signed_by(path, cert):
+    pe = S.Pe(read_file(path))
+    sigs = pe.signatures()
+    return len(sigs) == 1 and S.signed_with(pe, sigs[0][1], cert) == "yes"
+
+
+def step1(box, out, code, certs):
+    cur = box.cert(CUR_CER)
+    raw = slot_read(box.slot)
+    pems = S.pem_blocks(raw)
+    if not pems or pems[0][0] != len(SLOT_MAGIC):
+        raise Stop("the key slot does not hold a key where the installer puts it")
+    pem1 = pems[0][1]
+    spki1 = S.spki_of_key(pem1)
+    if S.cert_spki(cur) != spki1:
+        raise Stop("the key in the slot is not the one of " + CUR_CER)
+    # (no mark: a key that an installer before 2.0 made, or whose certificate an installer made without the mark
+    # because it could not tell; both are renewed alike, and the new certificate has the mark)
+    if mark_of(cur) >= 2:
+        raise Stop("not needed: the key of this computer was made by LibreELEC Hades 2.0 or later")
+    if not spki_in(certs, spki1):
+        raise Stop("the key of this computer is not enrolled in the firmware")
+    if len(pem1) + len(SLOT_MAGIC) > SECOND or raw[len(SLOT_MAGIC) + len(pem1):SECOND].strip(b"\n"):
+        raise Stop("the key slot holds more than the key of this computer before the place of a second one")
+    if raw[SECOND:] != b"\n" * (SLOT_SIZE - SECOND):
+        # a new key that a renewal left whose files on the boot partition are gone (the installer for Windows writes
+        # a boot partition of its own when it updates): taken up again where its certificate is enrolled, with the
+        # mark; otherwise cleared, and a renewal begins
+        spare = [p[1] for p in pems if p[0] == SECOND]
+        spki2 = S.spki_or_none(spare[0]) if spare else None
+        mine = [c for c in certs if spki2 is not None and S.cert_spki(c) == spki2 and mark_of(c) >= 2]
+        if mine:
+            box.put(NEW_CER, mine[0])
+            box.set_state("new", code)
+            out.log("the new key %s of a renewal whose files were gone is enrolled: the renewal goes on" %
+                    short_name(spki2))
+            step2(box, out, code, certs)
+            return
+        slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND), [(len(SLOT_MAGIC), pem1)])
+        out.log("what a renewal had left in the slot, not enrolled, cleared")
+    pem2 = new_key()
+    # (the clock of the initramfs is the computer's, which keeps local time: two days before now, so that no time
+    # zone makes the certificate start in the future, which the installer for Windows would refuse)
+    cert2 = make_cert(pem2, int(time.time()) - 2 * 86400)
+    if len(pem2) > SLOT_SIZE - SECOND:
+        raise RuntimeError("the new key is too long for the slot")
+    box.set_state("new", code)
+    try:
+        slot_write(box.slot, SECOND, lines_after(pem2, SLOT_SIZE - SECOND), [(len(SLOT_MAGIC), pem1), (SECOND, pem2)])
+        box.put(NEW_CER, cert2)
+        new = esl(cert2)
+        box.vars.ask([("MokNew", new), ("MokAuth", auth_of(new, code))], out)
+    except (OSError, RuntimeError, ValueError) as e:
+        cancel(box, out, "renew: failed (%s); nothing changed" % e)
+        return
+    out.log("a new key %s next to the key %s; its enrolment asked for" % (short_name(S.cert_spki(cert2)),
+                                                                        short_name(spki1)))
+    say_enrol(out, code)
+    out.restart = True
+    out.result("renew: the firmware asks to enrol the new key at the next start")
+
+
+def cancel(box, out, why):
+    """K2 given up while it is not enrolled: its request to the firmware, its key and its certificate go"""
+    cert2 = box.cert(NEW_CER)
+    if cert2 is not None:
+        new = box.vars.read("MokNew")
+        if new is not None and new[1] == esl(cert2):
+            box.vars.delete("MokTimeout")
+            box.vars.delete("MokAuth")
+            box.vars.delete("MokNew")
+    raw = slot_read(box.slot)
+    pems = S.pem_blocks(raw)
+    keep = [p for p in pems if p[0] == len(SLOT_MAGIC)]
+    if any(len(SLOT_MAGIC) < p[0] < SECOND for p in pems) or len(keep) != 1:
+        raise Stop("the key slot is not as the renewal left it")
+    # (compared as bytes: a write that a power cut left half done may leave there what is not a whole key)
+    if raw[SECOND:] != b"\n" * (SLOT_SIZE - SECOND):
+        slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND), keep)
+    remove(box.f(NEW_CER))
+    remove(box.f(STATE))
+    out.result(why)
+
+
+def step2(box, out, code, certs):
+    """K2 is enrolled: GRUB and the kernel signed with it alone, the certificates and the slot made K2's, then step 3"""
+    cert2 = box.cert(NEW_CER)
+    cur = box.cert(CUR_CER)
+    old = box.cert(OLD_CER)
+    spki2 = S.cert_spki(cert2)
+    if cur is not None and S.cert_spki(cur) != spki2:
+        cert1 = cur
+    elif old is not None:
+        cert1 = old
+    else:
+        raise Stop("the certificate of the old key is neither in %s nor in %s" % (CUR_CER, OLD_CER))
+    pems = S.pem_blocks(slot_read(box.slot))
+    pem2 = [p for p in pems if S.spki_or_none(p[1]) == spki2]
+    if not pem2:
+        raise Stop("the new key is not in the slot")
+    pem2 = pem2[0][1]
+    grub, kernel = box.f(GRUB), box.f(box.kernel)
+    need = 0
+    for f in (grub, kernel):
+        if not signed_by(f, cert2):
+            need = max(need, os.path.getsize(f))
+    if need and box.room() < need + (1 << 20):
+        raise Stop("the boot partition needs %d MB more free space to sign the kernel again" %
+                   ((need + (1 << 20) - box.room() + (1 << 20) - 1) >> 20))
+    for f in (grub, kernel):
+        if resign(f, pem2, cert2, cert1):
+            out.log("%s signed with the new key instead of the old one" % os.path.basename(f))
+    if box.cert(OLD_CER) != cert1:
+        box.put(OLD_CER, cert1)
+    if cur != cert2:
+        box.put(CUR_CER, cert2)
+    # (K2 over K1 first, then K2's place emptied: a cut in between leaves K2 twice, never K1 alone; compared as bytes,
+    # because a write that a power cut left half done may leave what is not a whole key)
+    raw = slot_read(box.slot)
+    first = lines_after(pem2, SECOND - len(SLOT_MAGIC))
+    if raw[len(SLOT_MAGIC):SECOND] != first:
+        slot_write(box.slot, len(SLOT_MAGIC), first,
+                   [(len(SLOT_MAGIC), pem2)] + [p for p in S.pem_blocks(raw) if p[0] >= SECOND])
+    if raw[SECOND:] != b"\n" * (SLOT_SIZE - SECOND):
+        slot_write(box.slot, SECOND, b"\n" * (SLOT_SIZE - SECOND), [(len(SLOT_MAGIC), pem2)])
+    # (the record before the phase: no phase old without it; where it cannot be written, step 2 is made again)
+    keep_record(box, "old", code, cert1)
+    box.set_state("old", code)
+    remove(box.f(NEW_CER))
+    out.log("the new key is the key of this computer: %s and the slot" % CUR_CER)
+    step3(box, out, code, certs)
+
+
+def step3(box, out, code, certs):
+    """the deletion of every enrolled certificate of K1, once GRUB and the kernel are K2's alone"""
+    cert2 = box.cert(CUR_CER)
+    cert1 = box.cert(OLD_CER)
+    if cert1 is None or cert2 is None:
+        raise Stop("the certificates of the renewal are not on the boot partition")
+    if S.cert_spki(cert1) == S.cert_spki(cert2):
+        raise Stop("the old certificate is of the key in use: it is not deleted")
+    for f in (box.f(GRUB), box.f(box.kernel)):
+        if not signed_by(f, cert2):
+            raise Stop("%s is not signed with the new key alone: the old key is not deleted" % os.path.basename(f))
+    if not spki_in(certs, S.cert_spki(cert2)):
+        raise Stop("the new key is not enrolled: the old key is not deleted")
+    old = unique(spki_in(certs, S.cert_spki(cert1)))
+    if not old:
+        finish(box, out)
+        return
+    if box.vars.pending():
+        raise Stop("a request to the firmware is waiting already (%s)" % ", ".join(box.vars.pending()))
+    delete = b"".join(esl(c) for c in old)
+    box.vars.ask([("MokDel", delete), ("MokDelAuth", auth_of(delete, code))], out)
+    out.log("the deletion of %d certificate(s) of the old key asked for" % len(old))
+    say_delete(out, code)
+    out.restart = True
+    out.result("renew: the new key is in use; the firmware asks to delete the old one at the next start")
+
+
+def finish(box, out):
+    # (the old certificate goes before the state: a cut in between leaves a renewal whose old certificate is gone,
+    # which only this removal makes, and which is then finished)
+    remove(box.f(NEW_CER))
+    remove(box.f(OLD_CER))
+    remove(box.f(STATE))
+    # (the record last: a cut before it leaves it, and the next start puts the files back and finishes again)
+    remove(box.record)
+    out.result("renew: done (the Secure Boot key of this computer is new, and the old one is no longer enrolled)")
+    out.say("The Secure Boot key of this computer is new, and the old one is no longer enrolled.")
+
+
+def run(box, out, request):
+    words = (request or "").split()
+    verb = words[0] if words else ""
+    code = words[1] if len(words) == 2 else None
+    if verb not in ("", "renew", "retry", "cancel", "keep") or (verb in ("renew", "retry")) != (code is not None) or \
+            len(words) > 2:
+        out.result("request: not a request (taken as nothing)")
+        return
+    if verb in ("renew", "retry"):
+        check_code(code)
+    if box.cert(CUR_CER) is None:
+        # (a record is removed; said only to a request: a start with nothing asked says nothing)
+        recover(box, out)
+        if verb:
+            out.result("%s: not done (this computer does not start with Secure Boot)" % verb)
+        return
+    phase, saved = box.state()
+    certs = box.vars.mok_list_rt()
+    if certs is None:
+        raise Stop("shim left no copy of what is enrolled (MokListRT)")
+    if phase is None and recover(box, out):
+        phase, saved = box.state()
+    if phase is None:
+        if verb != "renew":
+            if verb:
+                out.result("%s: not done (no renewal of the key is under way)" % verb)
+            return
+        if box.vars.pending():
+            raise Stop("a request to the firmware is waiting already (%s)" % ", ".join(box.vars.pending()))
+        step1(box, out, code, certs)
+        return
+    if phase == "new":
+        cert2 = box.cert(NEW_CER)
+        pems = S.pem_blocks(slot_read(box.slot))
+        if cert2 is None or not any(S.spki_or_none(p[1]) == S.cert_spki(cert2) for p in pems):
+            if cert2 is not None and spki_in(certs, S.cert_spki(cert2)):
+                # (enrolled, but its key is gone: the old key stays the key of this computer; the new certificate
+                # stays enrolled, and no key of it is left anywhere)
+                remove(box.f(NEW_CER))
+                remove(box.f(STATE))
+                raise Stop("the new key was enrolled but is no longer in the slot: the old key stays")
+            cancel(box, out, "renew: given up (the new key was not kept: the renewal is to be asked for again)")
+            return
+        enrolled = bool(spki_in(certs, S.cert_spki(cert2)))
+        if verb == "cancel":
+            if enrolled:
+                out.result("cancel: not done (the new key is enrolled already: the renewal goes on)")
+            else:
+                cancel(box, out, "cancel: done (the new key was given up; the key of this computer is as before)")
+                return
+        if enrolled:
+            step2(box, out, saved, certs)
+            return
+        if verb == "renew":
+            out.result("renew: not done (a renewal is under way)")
+            return
+        if verb == "retry":
+            if box.vars.pending():
+                raise Stop("a request to the firmware is waiting already (%s)" % ", ".join(box.vars.pending()))
+            box.set_state("new", code)
+            new = esl(cert2)
+            box.vars.ask([("MokNew", new), ("MokAuth", auth_of(new, code))], out)
+            say_enrol(out, code)
+            out.restart = True
+            out.result("retry: the firmware asks to enrol the new key at the next start")
+            return
+        if verb == "keep":
+            out.result("keep: not done (the new key is not enrolled yet)")
+            return
+        if not box.vars.exists("MokNew"):
+            out.result("renew: the new key was not enrolled (at the blue screen, \"Enroll MOK\" was not chosen)")
+        return
+    # phase old or kept: K2 is the key of this computer; K1 is to be deleted (its certificate goes only in finish(),
+    # once K1 is no longer enrolled: where it is gone, finish() was cut short)
+    cert1 = box.cert(OLD_CER)
+    if cert1 is None or not spki_in(certs, S.cert_spki(cert1)):
+        finish(box, out)
+        return
+    if verb == "retry":
+        if box.vars.pending():
+            raise Stop("a request to the firmware is waiting already (%s)" % ", ".join(box.vars.pending()))
+        keep_record(box, "old", code, cert1)
+        box.set_state("old", code)
+        step3(box, out, code, certs)
+        return
+    if verb == "keep":
+        keep_record(box, "kept", saved, cert1)
+        box.set_state("kept", saved)
+        out.result("keep: done (the old key stays enrolled; its deletion can be asked for in the settings)")
+        return
+    if verb == "cancel":
+        out.result("cancel: not done (the new key is in use already)")
+        return
+    if verb == "renew":
+        out.result("renew: not done (a renewal is under way)")
+        return
+    if phase in ("old", "kept"):
+        # (a record that the system or a hard reset removed is made again; where it cannot be, only the log says so)
+        try:
+            keep_record(box, phase, saved, cert1)
+        except (OSError, RuntimeError, Stop) as e:
+            out.log("the record of the renewal could not be made again: %s" % e)
+    if phase == "old" and not box.vars.exists("MokDel"):
+        out.result("renew: the old key is still enrolled (at the blue screen, \"Delete MOK\" was not chosen)")
+
+
+def status(box):
+    """what the settings need (read-only, without the slot)"""
+    out = {"secureboot": False}
+    cur = box.cert(CUR_CER)
+    if cur is None:
+        return out
+    out["secureboot"] = True
+    out["mark"] = mark_of(cur)
+    try:
+        out["phase"], _ = box.state()
+    except Stop:
+        out["phase"] = "unreadable"
+    try:
+        certs = box.vars.mok_list_rt()
+    except (OSError, ValueError):
+        certs = None
+    out["mok"] = certs is not None
+    if certs is not None:
+        out["enrolled"] = bool(spki_in(certs, S.cert_spki(cur)))
+        new, old = box.cert(NEW_CER), box.cert(OLD_CER)
+        out["new_enrolled"] = new is not None and bool(spki_in(certs, S.cert_spki(new)))
+        out["old_enrolled"] = old is not None and bool(spki_in(certs, S.cert_spki(old)))
+    out["offer"] = bool(out.get("enrolled")) and out["mark"] < 2 and out["phase"] is None
+    return out
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in ("run", "status"):
+        sys.stderr.write("usage: hades-sb-renew run|status [--request WORDS] [--flash DIR] [--slot FILE] "
+                         "[--efivars DIR] [--kernel NAME]\n")
+        return 2
+    a = {}
+    rest = argv[2:]
+    if len(rest) % 2 or any(k not in ("--request", "--flash", "--slot", "--efivars", "--kernel") for k in rest[::2]):
+        sys.stderr.write("hades-sb-renew: bad arguments\n")
+        return 2
+    for i in range(0, len(rest), 2):
+        a[rest[i][2:]] = rest[i + 1]
+    box = Box(a)
+    if argv[1] == "status":
+        print(json.dumps(status(box), sort_keys=True))
+        return 0
+    out = Out()
+    rc = 0
+    try:
+        run(box, out, a.get("request"))
+    except Stop as e:
+        out.result("not done: " + str(e))
+    except (OSError, RuntimeError, ValueError) as e:
+        out.result("failed: " + str(e))
+        rc = 1
+    out.flush()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

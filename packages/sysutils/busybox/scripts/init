@@ -4702,6 +4702,74 @@ hades_drive_first() {
   return 0
 }
 
+# A new Secure Boot key for this computer in place of one made before LibreELEC Hades 2.0, asked for in the settings:
+# /storage/.hades-requests/sbkey, "renew CODE", "retry CODE", "cancel" or "keep" (CODE: four digits, what the person
+# types at the firmware). hades-sb-renew of the system that runs makes it in steps, one start each, while the boot
+# partition and the EFI variables can still be written, and keeps where it is on the boot partition (hades-sb-renew),
+# which the seal keeps from everything but the init: only in a start that is to be sealed, never in Live. Where the
+# firmware has to ask something (shim's MokManager, where the person says yes and types the code), what to do is said on
+# the screen and the system starts again at once (HADES_REQ_RESTART). A renewal left as it is ("keep") is not looked at
+# again until it is asked for, but for its record in the storage, made again where it is gone.
+HADES_RESTART_SAY=""
+hades_sb_renew() {
+  local d=$HADES_REQ req="" st=/sysroot/flash/hades-sb-renew prog=/usr/lib/hades-secureboot/hades-sb-renew out rc line
+  local rec=/sysroot/storage/.hades-secureboot/renew
+  [ -z "$HADES_SEAL_SKIP" ] && [ ! -f "$HADES_UNSEALED" ] && [ "$LIVE" != yes ] || return 0
+  if [ -e "$d/sbkey" ] || [ -L "$d/sbkey" ]; then
+    hades_request_file "$d/sbkey" && req=$(head -n 1 "$d/sbkey" 2>/dev/null)
+    rm -f "$d/sbkey"
+    case "$req" in
+      "renew "[0-9][0-9][0-9][0-9] | "retry "[0-9][0-9][0-9][0-9] | cancel | keep) ;;
+      *)
+        hades_request_result "sbkey: not a request (taken as nothing)"
+        req=""
+        ;;
+    esac
+  fi
+  # (a record of a renewal in the storage, with no state on the boot partition: an installer wrote a boot partition of
+  # its own; hades-sb-renew puts the files back, or removes a record that does not check)
+  [ -n "$req" ] || [ -f "$st" ] || { [ -f "$rec" ] && [ ! -L "$rec" ]; } || return 0
+  # (a renewal left as it is ("keep"): nothing to do while its record is in the storage; where it is not, as after a hard
+  # reset, which keeps only the key slot, hades-sb-renew makes it again)
+  [ -z "$req" ] && grep -qx 'phase kept' "$st" 2>/dev/null && [ -f "$rec" ] && [ ! -L "$rec" ] && return 0
+  [ -x /sysroot$prog ] && [ -x /sysroot/usr/bin/python3 ] || return 0
+  case " $HADES_SYS_UP " in
+    *" efivars "*) ;;
+    *)
+      hades_request_result "sbkey: not done (the EFI variables cannot be read)"
+      return 0
+      ;;
+  esac
+  if ! mount -o remount,rw /sysroot/flash; then
+    hades_request_result "sbkey: not done (the boot partition cannot be written)"
+    return 0
+  fi
+  if ! mount -o remount,rw /sysroot/sys/firmware/efi/efivars; then
+    mount -o remount,ro /sysroot/flash
+    hades_request_result "sbkey: not done (the EFI variables cannot be written)"
+    return 0
+  fi
+  out=$(hades_system /usr/bin/python3 -I $prog run ${req:+--request "$req"} </dev/null 2>&1)
+  rc=$?
+  sync
+  mount -o remount,ro /sysroot/sys/firmware/efi/efivars
+  mount -o remount,ro /sysroot/flash
+  echo "$out" | while IFS= read -r line; do
+    case "$line" in
+      "say: "*) echo "${line#say: }" ;;
+      "log: "*) hades_sb_say "${line#log: }" ;;
+      "result: "*) hades_request_result "${line#result: }" ;;
+    esac
+  done
+  [ $rc = 0 ] || hades_sb_say "hades-sb-renew: status $rc, $(echo "$out" | grep -v '^say: \|^log: \|^result: \|^restart$' | tail -n 1)"
+  if echo "$out" | grep -qx restart; then
+    HADES_REQ_RESTART=yes
+    HADES_RESTART_SAY="LibreELEC Hades starts again: the firmware asks what is said above."
+    StartProgress countdown "Restart in 30s... " 30 "NOW"
+  fi
+  return 0
+}
+
 # Whether this start is sealed, and the line of the seal (HADES_SEAL_LINE, HADES_SEAL_LOCK), made while the system can
 # still be read and the computer asked; hades_seal_now writes it at the last moment. A start goes without the seal only
 # as a person at the computer allowed it (the entry Installer, every start without it, a refusal of the kernel), or
@@ -4731,6 +4799,7 @@ hades_seal_prepare() {
     hades_seal_chores
     hades_requests
     [ "$HADES_RESET_DONE" = yes ] && hades_reset_hide
+    hades_sb_renew
     # (a start without the seal that was allowed here is this one: the menus are for the next)
     if [ -z "$HADES_SEAL_SKIP" ] && [ "$(hades_menus_sum)" != "$HADES_MENUS_BEFORE" ]; then
       HADES_REQ_RESTART=yes
@@ -4806,8 +4875,8 @@ hades_seal_prepare() {
   fi
   hades_system_down
   if [ -n "$HADES_REQ_RESTART" ]; then
-    hades_seal_say "the boot menus were changed (as asked in the settings, or by the switch of the diagnostics): the system starts again, from them"
-    echo "The boot menus were changed as asked: LibreELEC Hades starts again."
+    hades_seal_say "${HADES_RESTART_SAY:-the boot menus were changed (as asked in the settings, or by the switch of the diagnostics): the system starts again, from them}"
+    echo "${HADES_RESTART_SAY:-The boot menus were changed as asked: LibreELEC Hades starts again.}"
     sync
     umount $HADES_LIVE_STORAGE 2>/dev/null
     umount /sysroot/storage 2>/dev/null

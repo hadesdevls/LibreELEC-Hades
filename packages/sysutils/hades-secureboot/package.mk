@@ -8,6 +8,8 @@
 # the key of the computer, which lives in the key slot of the storage (/storage/.hades-secureboot/key); the init of the
 # system that applies an update in place runs the one of the system that runs, never the update's, and only for an
 # update that the update channel of that system signed (hades_sb_proof and hades_sb_update in the init).
+# hades-sb-renew replaces a key made before LibreELEC Hades 2.0 with a new one, when the settings ask for it: the init
+# runs it before the seal (hades_sb_renew), and the firmware asks the person to enrol the new key and to delete the old.
 
 PKG_NAME="hades-secureboot"
 PKG_VERSION="1"
@@ -16,11 +18,12 @@ PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE=""
 PKG_URL=""
 PKG_DEPENDS_TARGET="toolchain shim-signed shim-helpers-signed Python3 openssl"
-PKG_LONGDESC="A start with UEFI Secure Boot: shim and MokManager of Debian 13, and the signature of GRUB and the kernel with the key of the computer, which an update in place makes again."
+PKG_LONGDESC="A start with UEFI Secure Boot: shim and MokManager of Debian 13, the signature of GRUB and the kernel with the key of the computer, which an update in place makes again, and the replacement of a key made before 2.0."
 PKG_TOOLCHAIN="manual"
 
 makeinstall_target() {
   mkdir -p ${INSTALL}/usr/lib/hades-secureboot
   cp ${PKG_DIR}/scripts/hades-sb-sign ${INSTALL}/usr/lib/hades-secureboot/hades-sb-sign
-  chmod 0755 ${INSTALL}/usr/lib/hades-secureboot/hades-sb-sign
+  cp ${PKG_DIR}/scripts/hades-sb-renew ${INSTALL}/usr/lib/hades-secureboot/hades-sb-renew
+  chmod 0755 ${INSTALL}/usr/lib/hades-secureboot/hades-sb-sign ${INSTALL}/usr/lib/hades-secureboot/hades-sb-renew
 }
