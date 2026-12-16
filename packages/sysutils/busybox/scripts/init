@@ -2002,16 +2002,20 @@ hades_secureboot_start() {
 }
 
 # A program of the system that runs (/sysroot, its own files), with the /dev, /proc and /storage of this start: never
-# a program of an update, which the key of this computer would be within reach of. Its output goes to $1.
+# a program of an update, which the key of this computer would be within reach of. Its output goes to $1. While
+# HADES_SB_WORK is set (hades_sb_update), that file system in memory is its /tmp.
 hades_in_sysroot() {
   local out=$1 m bound="" rc=0
   shift
   for m in dev proc storage; do
-    mount --bind /$m /sysroot/$m && bound="$m $bound" || rc=1
+    mount --bind /$m /sysroot/$m && bound="/sysroot/$m $bound" || rc=1
   done
+  if [ -n "$HADES_SB_WORK" ]; then
+    mount --bind "$HADES_SB_WORK" /sysroot/tmp && bound="/sysroot/tmp $bound" || rc=1
+  fi
   [ $rc = 0 ] && { chroot /sysroot /usr/bin/env -i PATH=/usr/bin:/usr/sbin "$@" >>"$out" 2>&1 || rc=1; }
   for m in $bound; do
-    umount /sysroot/$m 2>/dev/null
+    umount $m 2>/dev/null
   done
   return $rc
 }
@@ -2287,10 +2291,26 @@ hades_update_gate() {
 # and its new GRUB are signed here with the key of this computer, by the program of the system that runs
 # (/usr/lib/hades-secureboot/hades-sb-sign of /sysroot, through hades_in_sysroot, which checks each signature it makes),
 # and checked again, before anything of the boot partition is replaced. The new system has to bring that program too,
-# for the updates after it. They go to $UPDATE_ROOT/.tmp/hades-sb; HADES_SB_DIR says so
-# to hades_sb_kernel and to usr/share/bootloader/update.sh (GRUB, shim and MokManager). When that cannot be done (no key
-# in the slot, a new system that cannot start with Secure Boot, a signature that does not check), the update is not
+# for the updates after it. They go to a file system in memory of their own (/tmp/hades-sb, HADES_SB_WORK), never to
+# the storage: what a file system on a disk held stays on the disk once it is deleted, and a kernel signed with the key
+# of this computer, of any release, would start on it. It is as large as what goes in it (GRUB and the kernel as the
+# update brings them, then signed, each written next to itself and renamed, and the log), so that what does not fit
+# fails there. HADES_SB_DIR says where they are to hades_sb_kernel and to usr/share/bootloader/update.sh (GRUB, shim and
+# MokManager); do_cleanup takes the file system away (hades_sb_drop). When that cannot be done (no key in the slot, a
+# new system that cannot start with Secure Boot, too little memory, a signature that does not check), the update is not
 # applied: the system starts as before, signed as before, and the screen and the kernel log say why. 1: not applied.
+HADES_SB_WORK=""
+
+hades_sb_drop() {
+  # (the busybox of the initramfs has no rmdir; where the file system could not be unmounted, what is in it goes)
+  if [ -n "$HADES_SB_WORK" ]; then
+    umount "$HADES_SB_WORK" 2>/dev/null
+    rm -rf "$HADES_SB_WORK" 2>/dev/null
+  fi
+  HADES_SB_WORK=""
+  HADES_SB_DIR=""
+}
+
 hades_sb_fail() {
   echo ""
   echo "Secure Boot: $1."
@@ -2302,8 +2322,8 @@ hades_sb_fail() {
 }
 
 hades_sb_update() {
-  local dir="$UPDATE_ROOT/.tmp/hades-sb" sign=/usr/lib/hades-secureboot/hades-sb-sign rc=0 f
-  HADES_SB_DIR=""
+  local dir=/tmp/hades-sb sign=/usr/lib/hades-secureboot/hades-sb-sign rc=0 f in k g need avail
+  hades_sb_drop
   hades_sb_installed || return 0
   if [ ! -x "/update$sign" ] || [ ! -x /update/usr/bin/python3 ] || [ ! -f /update/usr/share/grub/bootx64.efi ] ||
      [ ! -f /update/usr/share/hades-secureboot/shimx64.efi ] || [ ! -f /update/usr/share/hades-secureboot/mmx64.efi ]; then
@@ -2318,28 +2338,54 @@ hades_sb_update() {
     hades_sb_fail "the key of this computer is not in its storage (${HADES_SB_SLOT})"
     return 1
   fi
+  # (MiB: the file system, for GRUB and the kernel, each as the update brings it and signed, and 4 MiB for the
+  # signatures and the log; the memory that is left has to hold it and what the signer holds while it signs the kernel,
+  # seven times its size (measured: 334 MiB at most for a kernel of 52 MiB, 6.4 times), and 64 MiB more)
+  k=$(stat -t "$UPDATE_DIR/$UPDATE_KERNEL" 2>/dev/null | awk '{ print $2 }')
+  g=$(stat -t /update/usr/share/grub/bootx64.efi 2>/dev/null | awk '{ print $2 }')
+  avail=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
+  if [ -z "$k" ] || [ -z "$g" ]; then
+    hades_sb_fail "the new kernel or boot loader cannot be read"
+    return 1
+  fi
+  need=$(( (2 * k + 2 * g + 4 * 1048576 + 1048575) / 1048576 ))
+  if [ -z "$avail" ] || [ "$avail" -lt $(( need + 7 * k / 1048576 + 64 )) ]; then
+    hades_sb_fail "there is not enough memory to sign the update ($(( need + 7 * k / 1048576 + 64 )) MB needed, ${avail:-0} MB free)"
+    return 1
+  fi
   StartProgress spinner "Signing for Secure Boot... "
   rm -rf "$dir"
-  if ! mkdir -p "$dir/tmp" || ! cp "$UPDATE_DIR/$UPDATE_KERNEL" "$dir/KERNEL.in" ||
+  if ! mkdir -m 0700 "$dir" || ! mount -t tmpfs -o size=${need}m,mode=0700,nosuid,nodev,noexec hades-sb "$dir"; then
+    StopProgress "FAILED"
+    rm -rf "$dir"
+    hades_sb_fail "there is no memory of its own to sign the update in"
+    return 1
+  fi
+  HADES_SB_WORK=$dir
+  # (the paths of the signer are those of its /tmp: this file system)
+  in=/tmp
+  if ! mkdir "$dir/tmp" || ! cp "$UPDATE_DIR/$UPDATE_KERNEL" "$dir/KERNEL.in" ||
      ! cp /update/usr/share/grub/bootx64.efi "$dir/grubx64.efi.in" || ! cp /flash/HADES-SB.CER "$dir/cert.der"; then
     StopProgress "FAILED"
-    hades_sb_fail "there is no room in the storage to sign the update"
+    hades_sb_drop
+    hades_sb_fail "there is not enough memory to sign the update"
     return 1
   fi
   for f in KERNEL grubx64.efi; do
-    hades_in_sysroot "$dir/log" TMPDIR="$dir/tmp" /usr/bin/python3 -I $sign sign \
-        --key "$HADES_SB_SLOT" --cert "$dir/cert.der" --in "$dir/$f.in" --out "$dir/$f.signed" &&
-      hades_in_sysroot "$dir/log" TMPDIR="$dir/tmp" /usr/bin/python3 -I $sign verify \
-        --cert "$dir/cert.der" --in "$dir/$f.signed" || rc=1
+    hades_in_sysroot "$dir/log" TMPDIR="$in/tmp" /usr/bin/python3 -I $sign sign \
+        --key "$HADES_SB_SLOT" --cert "$in/cert.der" --in "$in/$f.in" --out "$in/$f.signed" &&
+      hades_in_sysroot "$dir/log" TMPDIR="$in/tmp" /usr/bin/python3 -I $sign verify \
+        --cert "$in/cert.der" --in "$in/$f.signed" || rc=1
   done
   if [ $rc != 0 ] || [ ! -s "$dir/KERNEL.signed" ] || [ ! -s "$dir/grubx64.efi.signed" ]; then
     StopProgress "FAILED"
     [ -f "$dir/log" ] && tail -n 5 "$dir/log"
+    hades_sb_drop
     hades_sb_fail "the new kernel and boot loader could not be signed with the key of this computer"
     return 1
   fi
   StopProgress "done"
-  hades_sb_say "the new kernel and GRUB are signed with the key of this computer and checked: $(grep -c 'signed by' "$dir/log") signatures"
+  hades_sb_say "the new kernel and GRUB are signed with the key of this computer and checked, in memory: $(grep -c 'signed by' "$dir/log") signatures"
   HADES_SB_DIR="$dir"
   return 0
 }
@@ -2568,6 +2614,7 @@ do_cleanup() {
   [ -f "$UPDATE_IMG_GZ" ] && rm -f "$UPDATE_IMG_GZ" &>/dev/null
   [ -f "$UPDATE_IMG" ] && rm -f "$UPDATE_IMG" &>/dev/null
 
+  hades_sb_drop
   rm -rf $UPDATE_ROOT/.tmp &>/dev/null
   rm -rf $UPDATE_ROOT/[0-9a-zA-Z]* &>/dev/null
   rm -f  $UPDATE_ROOT/.nocheck $UPDATE_ROOT/.nocompat &>/dev/null
