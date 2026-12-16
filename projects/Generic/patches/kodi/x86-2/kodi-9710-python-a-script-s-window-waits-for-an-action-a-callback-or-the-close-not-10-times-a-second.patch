@@ -31,18 +31,21 @@ sets m_bStop, and NotifyAllScriptsAborting() comes later in Stop(). Once
 Closing() has been called, Rearm() returns true, so that the window looks
 for m_bStop every 100 ms, as before, and still closes as soon as Kodi
 stops.
+
+On Piers 3a61251 (a076477, a queue of callbacks for each thread),
+queuedFor() looks for a callback of the thread in every queue.
 ---
- xbmc/interfaces/legacy/CallbackHandler.cpp | 59 ++++++++++++++++++++--
- xbmc/interfaces/legacy/CallbackHandler.h   | 38 ++++++++++++++
- xbmc/interfaces/legacy/Window.cpp          | 12 ++++-
+ xbmc/interfaces/legacy/CallbackHandler.cpp | 69 ++++++++++++++++++----
+ xbmc/interfaces/legacy/CallbackHandler.h   | 38 ++++++++++++
+ xbmc/interfaces/legacy/Window.cpp          | 12 +++-
  xbmc/interfaces/python/XBPython.cpp        |  5 ++
- 4 files changed, 108 insertions(+), 6 deletions(-)
+ 4 files changed, 113 insertions(+), 11 deletions(-)
 
 diff --git a/xbmc/interfaces/legacy/CallbackHandler.cpp b/xbmc/interfaces/legacy/CallbackHandler.cpp
-index b0bf3839c4ac970fd04afd5b843a8203b2ff1215..2212a9817812a1b8814451eae6d2eb7a77101b45 100644
+index 135efbfc0a9b42b6826335d95f33dbfe62d2a41f..a0ace594b7271fb473f6b5bbe2d2c00d97fb0d69 100644
 --- a/xbmc/interfaces/legacy/CallbackHandler.cpp
 +++ b/xbmc/interfaces/legacy/CallbackHandler.cpp
-@@ -38,16 +38,58 @@ namespace XBMCAddon
+@@ -42,19 +42,61 @@ namespace XBMCAddon
    static bool g_callQueueClosed = false;
    // Hades: the threads that wait for their callbacks (CallbackWaiter)
    static std::vector<CallbackWaiter*> g_waiters;
@@ -52,20 +55,25 @@ index b0bf3839c4ac970fd04afd5b843a8203b2ff1215..2212a9817812a1b8814451eae6d2eb7a
 -  CallbackWaiter::CallbackWaiter()
 +  bool CallbackWaiter::queuedFor(std::thread::id thread)
 +  {
-+    return std::ranges::any_of(g_callQueue, [thread](const AddonClass::Ref<AsyncCallbackMessage>& p)
-+                               { return p->handler->m_thread == thread; });
++    return std::ranges::any_of(g_callQueues,
++                               [thread](const CallbackQueues::value_type& queue)
++                               {
++                                 return std::ranges::any_of(
++                                     queue.second,
++                                     [thread](const AddonClass::Ref<AsyncCallbackMessage>& p)
++                                     { return p->handler->m_thread == thread; });
++                               });
 +  }
 +
 +  CallbackWaiter::CallbackWaiter() : m_target(event)
    {
      std::unique_lock lock(critSection);
      g_waiters.push_back(this);
--    if (std::ranges::any_of(g_callQueue, [this](const AddonClass::Ref<AsyncCallbackMessage>& p)
--                            { return p->handler->m_thread == thread; }))
+-    for (const auto& [key, queue] : g_callQueues)
 +    if (queuedFor(thread))
-       event.Set();
-   }
- 
++      event.Set();
++  }
++
 +  CallbackWaiter::CallbackWaiter(CEvent& wake) : m_target(wake), m_window(true)
 +  {
 +    std::unique_lock lock(critSection);
@@ -81,7 +89,13 @@ index b0bf3839c4ac970fd04afd5b843a8203b2ff1215..2212a9817812a1b8814451eae6d2eb7a
 +    // spin if it cannot run yet. And once Kodi closes, the window looks for its end every interval,
 +    // as before: the scripts can be told before Kodi sets m_bStop.)
 +    if (m_woken || g_closing || queuedFor(thread))
-+    {
+     {
+-      if (std::ranges::any_of(queue, [this](const AddonClass::Ref<AsyncCallbackMessage>& p)
+-                              { return p->handler->m_thread == thread; }))
+-      {
+-        event.Set();
+-        break;
+-      }
 +      m_woken = false;
 +      m_armed = false;
 +      return true;
@@ -98,13 +112,10 @@ index b0bf3839c4ac970fd04afd5b843a8203b2ff1215..2212a9817812a1b8814451eae6d2eb7a
 +    {
 +      if (waiter->m_window)
 +        waiter->m_target.Set();
-+    }
-+  }
-+
-   CallbackWaiter::~CallbackWaiter()
-   {
-     std::unique_lock lock(critSection);
-@@ -69,8 +111,15 @@ namespace XBMCAddon
+     }
+   }
+ 
+@@ -79,8 +121,15 @@ namespace XBMCAddon
      // Hades: the thread that runs it, if it waits for it now (CallbackWaiter)
      for (CallbackWaiter* waiter : g_waiters)
      {
@@ -123,10 +134,10 @@ index b0bf3839c4ac970fd04afd5b843a8203b2ff1215..2212a9817812a1b8814451eae6d2eb7a
    }
  
 diff --git a/xbmc/interfaces/legacy/CallbackHandler.h b/xbmc/interfaces/legacy/CallbackHandler.h
-index e6c9e85677d8a0d40c02cc45040308be9418b95e..778a1dc79350e1f33080dc063384c925fa0e06bc 100644
+index 821955fd6f718a00980532ab4a04d4ada732a0c4..d4cfc069aebb44aef55f2e4ef0866ab0e6780e7b 100644
 --- a/xbmc/interfaces/legacy/CallbackHandler.h
 +++ b/xbmc/interfaces/legacy/CallbackHandler.h
-@@ -84,14 +84,52 @@ namespace XBMCAddon
+@@ -87,14 +87,52 @@ namespace XBMCAddon
    {
    public:
      CallbackWaiter();

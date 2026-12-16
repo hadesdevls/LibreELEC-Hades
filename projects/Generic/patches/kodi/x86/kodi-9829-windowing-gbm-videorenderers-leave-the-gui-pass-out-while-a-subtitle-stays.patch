@@ -47,16 +47,22 @@ without the late mark or without the debug information fail on the frames;
 pgs_reuse_wiring.py, the real code (fails on the tree before); text_frame,
 the frames on llvmpipe and zink, full and limited range, the same bytes as
 a pass in every frame in each case; the other host tests of the GUI reuse and of the frame pass.
+
+On Piers 3a61251, 98720f6 kept the image overlays of the frame before to
+redraw where a disc menu drops part of its images and keeps the rest.
+The set of the subtitles on screen is the same list of overlays, in the
+same order, so it tells that change as well, and that check goes with
+the two flags.
 ---
  .../VideoPlayer/VideoRenderers/CMakeLists.txt |  1 +
- .../VideoRenderers/OverlayRenderer.cpp        | 18 +++---
- .../VideoRenderers/OverlayRenderer.h          | 12 ++--
+ .../VideoRenderers/OverlayRenderer.cpp        | 28 +++------
+ .../VideoRenderers/OverlayRenderer.h          | 15 ++---
  .../VideoRenderers/OverlayVisibleSet.h        | 63 +++++++++++++++++++
  .../VideoRenderers/RenderManager.cpp          |  4 ++
  xbmc/windowing/gbm/DVGuiReuse.h               | 14 +++--
  .../windowing/gbm/WinSystemGbmGLESContext.cpp |  3 +-
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  5 ++
- 8 files changed, 97 insertions(+), 23 deletions(-)
+ 8 files changed, 97 insertions(+), 36 deletions(-)
  create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/OverlayVisibleSet.h
 
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
@@ -72,20 +78,21 @@ index ea8999b3f6f041a35b30b0d25b063ae413444b7b..434627ab7c9fc6a2ba0134e2e0622598
              RenderFactory.h
              RenderFlags.h
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
-index 5cb57c0fdcce63fc595cbf0fe0b57e540254d9c7..5ee778c85a59347049dcf3839466ec9ce6cb7f87 100644
+index a6874670a6bcb2fd93c29f49caabac30b37f05ff..5ee778c85a59347049dcf3839466ec9ce6cb7f87 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
-@@ -765,8 +765,7 @@ void CRenderer::PrepareOverlays(int idx)
+@@ -765,9 +765,7 @@ void CRenderer::PrepareOverlays(int idx)
    UpdateSubtitlePosition(resolution);
  
    bool doMarkDirty = false;
 -  bool hasImageSpu = false;
 -  bool hasLibassImages = false;
+-  std::vector<const CDVDOverlay*> imageSpu;
 +  m_visible.Begin();
    for (auto& e : m_buffers[idx])
    {
      // Clear last frame's cached output; libass may have invalidated the
-@@ -783,10 +782,10 @@ void CRenderer::PrepareOverlays(int idx)
+@@ -784,11 +782,10 @@ void CRenderer::PrepareOverlays(int idx)
      // so finding one means it is on screen now. m_textureid == 0 is the
      // "new arrival" signal (also true every frame for animated PGS where
      // each frame is a fresh CDVDOverlay). Disappearance is caught after
@@ -94,11 +101,12 @@ index 5cb57c0fdcce63fc595cbf0fe0b57e540254d9c7..5ee778c85a59347049dcf3839466ec9c
      if (o.IsOverlayType(DVDOVERLAY_TYPE_IMAGE) || o.IsOverlayType(DVDOVERLAY_TYPE_SPU))
      {
 -      hasImageSpu = true;
+-      imageSpu.push_back(&o);
 +      m_visible.Bitmap(&o);
        if (o.m_textureid == 0)
          doMarkDirty = true;
        continue;
-@@ -809,7 +808,7 @@ void CRenderer::PrepareOverlays(int idx)
+@@ -811,7 +808,7 @@ void CRenderer::PrepareOverlays(int idx)
      e.renderedImages =
          ovAss.GetLibassHandler()->RenderImage(e.pts, rOpts, m_overlayStyle, &currentChange);
      if (e.renderedImages)
@@ -107,7 +115,7 @@ index 5cb57c0fdcce63fc595cbf0fe0b57e540254d9c7..5ee778c85a59347049dcf3839466ec9c
      if (currentChange > 0)
      {
        // Persist on the overlay so a skipped GUI render does not drop the change.
-@@ -821,13 +820,12 @@ void CRenderer::PrepareOverlays(int idx)
+@@ -823,21 +820,12 @@ void CRenderer::PrepareOverlays(int idx)
    // PGS/DVB/SPU disappearance: arrival is caught by m_textureid==0 in
    // the loop above. Without this, a PGS subtitle ending leaves its
    // cached bitmap on the GUI plane until something else dirties.
@@ -122,11 +130,19 @@ index 5cb57c0fdcce63fc595cbf0fe0b57e540254d9c7..5ee778c85a59347049dcf3839466ec9c
 -  m_prevHadImageSpu = hasImageSpu;
 -  m_prevHadLibassImages = hasLibassImages;
 -
+-  // A disc menu that removes part of its images keeps the rest, already uploaded, so neither
+-  // check above sees it and the removed images stayed on the GUI plane.
+-  if (imageSpu != m_prevImageSpu)
+-  {
+-    doMarkDirty = true;
+-    m_prevImageSpu = std::move(imageSpu);
+-  }
+-
    if (doMarkDirty)
      MarkDirty();
  }
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
-index 1c5bbbd5d149b3b09d216928ca98dbdcc8daba5b..a9fab37ebd2938467cbe9c7bf23ab9481e444554 100644
+index c7e7bcb21b1d2ddb36a55f15dcc71df59aa56191..a9fab37ebd2938467cbe9c7bf23ab9481e444554 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.h
 @@ -10,6 +10,7 @@
@@ -137,7 +153,7 @@ index 1c5bbbd5d149b3b09d216928ca98dbdcc8daba5b..a9fab37ebd2938467cbe9c7bf23ab948
  #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
  #include "cores/VideoPlayer/DVDSubtitles/SubtitlesStyle.h"
  #include "settings/SubtitlesSettings.h"
-@@ -352,12 +353,9 @@ namespace OVERLAY {
+@@ -352,15 +353,9 @@ namespace OVERLAY {
      std::atomic<bool> m_isSettingsChanged{false};
      // Set by OnViewChange; the subtitle baseline must then be recomputed
      std::atomic<bool> m_isViewChanged{false};
@@ -148,6 +164,9 @@ index 1c5bbbd5d149b3b09d216928ca98dbdcc8daba5b..a9fab37ebd2938467cbe9c7bf23ab948
 -    // Whether last frame had libass output. detect_change cannot report an
 -    // overlay that is no longer added at all, e.g. once subtitles are hidden.
 -    bool m_prevHadLibassImages{false};
+-    // The image/SPU overlays of the last prepared frame. A disc menu can drop some of its
+-    // images and keep the others, which adds no new overlay.
+-    std::vector<const CDVDOverlay*> m_prevImageSpu;
 +    // Hades: the subtitles on screen in the frame before, for PrepareOverlays() to tell their
 +    // arrival and disappearance (image/SPU have no per-frame change signal of their own, unlike
 +    // libass detect_change; and text subtitles that are turned off say nothing): OverlayVisibleSet.h
