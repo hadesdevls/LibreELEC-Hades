@@ -160,8 +160,8 @@
 #                CONFIG_CMDLINE of projects/Generic/linux), a line edited at the menu in none; the first start only with
 #                both marks and a new storage; the partitions of the internal disks that may be made writable; a
 #                console of root before the seal only where allowed; the secret of the drive (linux-9930) made where the
-#                start gives the drive one, and what of it goes to fs-resize in a first start; each of its 43 mutations
-#                must fail a check
+#                start gives the drive one, a file that the seal cannot keep never given to it, and what of it goes to
+#                fs-resize in a first start; each of its 50 mutations must fail a check
 #   bootfonts    (2.0) the fonts of the theme of GRUB (packages/tools/grub/theme/hades/fonts) are what
 #                make-boot-theme.py makes of Jost and of Liberation Mono (the archive of liberation-fonts-ttf, checked
 #                against its PKG_SHA256): the theme made again and its fonts compared byte for byte, both ways
@@ -176,8 +176,9 @@
 #                (packages/sysutils/busybox/scripts/fs-resize; fs_resize_test.sh, with the busybox of the image and
 #                stand-ins for the tools that make the file system and for the kernel's file of the drive): the secret
 #                there written over with zeros before mke2fs, never through a link, and a new one in the new file system
-#                where the init said the drive gets one; the key slot of Secure Boot carried as before; each of its 7
-#                mutations must fail a check
+#                where the init said the drive gets one (the file of the drive's secrets: a map and 16 places, all of
+#                it written over); the key slot of Secure Boot carried as before; each of its 9 mutations must fail a
+#                check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -1005,7 +1006,7 @@ stage_sealinit() {
     $S/menus/menus-older-text
   v=$(rg_pass "$L" '^seal-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item sealinit "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 43); do
+  for m in $(seq 1 50); do
     if grep -a -q "^mutation M$m caught" "$L"; then rg_item sealinit.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
     else rg_item sealinit.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1065,7 +1066,7 @@ stage_fsresize() {
   rg_log "$L" bash "$HERE/fs_resize_test.sh" "$bb" "$RG_W/le-fsresize/$F" "$RG_W/fs-resize"
   v=$(rg_pass "$L" '^fs-resize: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item fs-resize "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 7); do
+  for m in $(seq 1 9); do
     if grep -a -q "^mutation F$m caught" "$L"; then rg_item fs-resize.mut.F$m PASSED "$(grep -a -m1 "^mutation F$m caught" "$L" | cut -c1-150)"
     else rg_item fs-resize.mut.F$m FAILED "$(grep -a -m1 "MUTATION F$m " "$L" || echo 'no line of it')"; fi
   done

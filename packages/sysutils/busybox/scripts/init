@@ -1320,9 +1320,10 @@ hades_storage_on_flash_disk() {
   return 0
 }
 
-# Hades: the secret of the drive (linux-9930, /sys/kernel/security/hades/drive). The storage of each drive that this PC
-# starts holds a secret of 4096 bytes (/storage/.hades-secureboot/drive), and the EFI variable HadesDrives the SHA-256 of
-# each, with the PARTUUID of its storage and where the secret is in it. Before the seal the kernel reads a secret from the
+# Hades: the secret of the drive (linux-9930, /sys/kernel/security/hades/drive). The storage of each drive holds a secret
+# of 4096 bytes for each PC that starts it, each in its own place of one file (/storage/.hades-secureboot/drive: a map,
+# then 16 places), and the EFI variable HadesDrives of this PC the SHA-256 of the secret of each drive that it starts,
+# with the PARTUUID of its storage and where its place is in it. Before the seal the kernel reads a secret from the
 # partition, and from no other, and says whether the partition proves the drive: nothing of it is mounted or run for
 # that. A copy of the drive, which root may write to another disk in a sealed start, carries its identifiers and its
 # PARTUUIDs, never its secret.
@@ -4474,39 +4475,68 @@ hades_key_copies() {
   rm -f /tmp/hades-key-copies.log
 }
 
-# The secret of the drive in the storage $1 (hades_drive_gate), for the line of the seal (HADES_DRIVE_FILE). Made where
-# this start gives the drive one (chosen, confirmed; or proven, and its file gone: a factory reset made the storage
-# again): a file of zeros, written out (in its place, where it is there), that the kernel writes the secret over, from
-# its own random numbers and past every cache, before it writes its entry in the list. A link in its place, or in the
-# place of its folder, is not written through. A file that is there is kept by the seal as it is; nothing reads it.
+# The file of the drive's secrets in the storage $1 (hades_drive_gate), for the line of the seal (HADES_DRIVE_FILE): a map
+# and a place for each PC that starts the drive (linux-9930). A new secret where this start gives the drive one (chosen,
+# confirmed; or proven, and its file gone: the storage was made again): the kernel writes it, from its own random
+# numbers and past every cache, in the place of this PC in the file, which is made where there is none (zeros, written
+# out), then its entry in the list and the place in the map; the places of the other PCs are not touched. A file that
+# the seal could not keep (with holes, of another size, or in too many runs of sectors: none that the kernel made, but
+# one that root may leave where no file was kept) is not given to the seal, and is written over with zeros and taken
+# away (not in Live); a file whose place the kernel could not use is made again, once. A link in the place of the file
+# is not written through, and with a link in the place of its folder nothing is made nor given to the seal. Nothing
+# reads the file.
 HADES_DRIVE_REL=/.hades-secureboot/drive
+HADES_DRIVE_SIZE=69632
 HADES_DRIVE_FILE=""
+# (the file $1 written over with zeros where it is, as large as the file of the secrets, then taken away)
+hades_drive_wipe() {
+  dd if=/dev/zero of="$1" bs=4096 count=17 conv=notrunc,fsync 2>/dev/null
+  rm -f "$1"
+  sync
+}
+
 hades_drive_keep() {
-  local f=$1$HADES_DRIVE_REL a="" make="" ok=""
+  local f=$1$HADES_DRIVE_REL a="" make="" ok="" try
   HADES_DRIVE_FILE=""
-  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] && [ "$(stat -t "$f" 2>/dev/null | awk '{ print $2 }')" = 4096 ] && ok=yes
+  [ -L "${f%/*}" ] && return 0
+  if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -t "$f" 2>/dev/null | awk '{ print $2 }')" = $HADES_DRIVE_SIZE ]; then
+    ok=yes
+    if [ "$(hades_drive_order "usable $f")" = "unusable file" ]; then
+      ok=""
+      if [ "$LIVE" != yes ]; then
+        hades_drive_wipe "$f"
+        hades_seal_say "the file of the drive's secrets is not one that the seal can keep (with holes, or in too many runs of sectors): written over with zeros and taken away"
+      fi
+    fi
+  fi
   case "$HADES_DRIVE_HOW" in
     chosen | confirmed) make=yes ;;
     proven) [ -n "$ok" ] || make=yes ;;
   esac
   [ "$LIVE" = yes ] && make=""
-  if [ -n "$make" ] && [ ! -L "${f%/*}" ]; then
-    if [ -n "$ok" ]; then
-      dd if=/dev/zero of="$f" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null && sync && a=$(hades_drive_order "make $f")
-    else
+  for try in 1 2; do
+    [ -n "$make" ] || break
+    if [ -z "$ok" ]; then
       rm -f "$f.new"
-      if ( umask 077 && mkdir -p "${f%/*}" && dd if=/dev/zero of="$f.new" bs=4096 count=1 conv=fsync 2>/dev/null ) &&
+      if ( umask 077 && mkdir -p "${f%/*}" && dd if=/dev/zero of="$f.new" bs=4096 count=17 conv=fsync 2>/dev/null ) &&
          mv -f "$f.new" "$f" && sync; then
-        a=$(hades_drive_order "make $f")
+        ok=yes
       fi
       rm -f "$f.new"
     fi
+    a=""
+    [ -n "$ok" ] && a=$(hades_drive_order "make $f")
+    [ "$a" = "unusable file" ] && [ $try = 1 ] || break
+    hades_drive_wipe "$f"
+    ok=""
+  done
+  if [ -n "$make" ]; then
     case "$a" in
       "made "*) hades_seal_say "the drive has a new secret in its storage, and its entry in the list of this computer (PARTUUID ${a#made })" ;;
       *) hades_seal_say "the drive could not be given a secret (${a:-its file could not be written})" ;;
     esac
   fi
-  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] && HADES_DRIVE_FILE=$f
+  [ -n "$ok" ] && [ -f "$f" ] && [ ! -L "$f" ] && HADES_DRIVE_FILE=$f
   return 0
 }
 

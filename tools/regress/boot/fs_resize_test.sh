@@ -9,14 +9,15 @@
 # the script with its paths put in a folder of the case (each one checked to be put: never the /storage, /flash, /sys,
 # /run or /proc of this computer), and stand-ins for mount, umount, parted, mke2fs, e2fsck, blkid, sync, reboot and the
 # kernel's file of the drive (drive_order). The storage before mke2fs is a folder, the one after it another.
-#   1  a secret there (the installer for Windows made it), the drive proven: written over with zeros before mke2fs, and a
-#      new one in the new file system, a file of 4096 zeros that the kernel is asked to write the secret over, after
-#      mke2fs and e2fsck, in a folder of root's only; said in fs-resize.log
+#   1  a file of the drive's secrets there (the installer for Windows made it: a map and 16 places), the drive proven:
+#      all of it written over with zeros before mke2fs, and a new one in the new file system, a file of 69632 zeros
+#      that the kernel is asked to write the secret in, after mke2fs and e2fsck, in a folder of root's only; said in
+#      fs-resize.log
 #   2  no secret there, the drive taken as before: a new one; 3 allowed at the computer: a new one
 #   4  a start that cannot be proven, and 5 one without a list (no /dev/.hades_drive_how): the secret there written over,
 #      no new one
 #   6  a link in the place of the secret, and 7 in the place of its folder: nothing written through either (busybox's
-#      stat -t does not follow a link: the size of a link is never 4096, so the test of 6 holds without the script's
+#      stat -t does not follow a link: the size of a link is never 69632, so the test of 6 holds without the script's
 #      own -L, which is kept as what it says)
 #   8  the kernel could not write the list: said in fs-resize.log and in the kernel log
 #   9  the key slot of Secure Boot there too: carried across as before, and the drive gets its new secret beside it
@@ -99,7 +100,7 @@ case_new() { # <name> <how>
 }
 secret() { # a secret of the drive in the storage of the case
   mkdir -p "$TC/storage/.hades-secureboot"
-  head -c 4096 /dev/zero | tr '\000' s > "$TC/storage/.hades-secureboot/drive"
+  head -c 69632 /dev/zero | tr '\000' s > "$TC/storage/.hades-secureboot/drive"
 }
 run() {
   ( cd "$TC" && umask 022 && TC=$TC PATH=$W/bin "$W/bin/sh" "$S" ) > "$TC/out" 2>&1
@@ -118,13 +119,13 @@ checks() {
   local x
 
   case_new c1 proven; secret; run
-  check "1 the secret written over with zeros before mke2fs" zeros "$(cat "$TC/at-mke2fs")"
-  check "1 a new one, after mke2fs and e2fsck: a file of 4096 zeros, root's only" \
+  check "1 the file written over with zeros before mke2fs, every place of it" zeros "$(cat "$TC/at-mke2fs")"
+  check "1 a new one, after mke2fs and e2fsck: a file of 69632 zeros, root's only" \
     "umount|parted|mke2fs|e2fsck|mount -t|order make|umount" "$(events)"
   check "1 the kernel asked about the file in the new file system" "order make $TC/run/hades-drive-mnt/.hades-secureboot/drive" \
     "$(grep '^order ' "$TC/events")"
   x=$TC/newfs/.hades-secureboot
-  check "1 the file the kernel was asked to write over: 4096 zeros, its folder and it root's only" "4096 zeros 700 600" \
+  check "1 the file the kernel was asked to write in: 69632 zeros, its folder and it root's only" "69632 zeros 700 600" \
     "$(stat -c %s "$x/drive" 2>/dev/null) $([ -z "$(tr -d '\000' < "$x/drive" 2>/dev/null)" ] && echo zeros) $(stat -c '%a' "$x" "$x/drive" 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
   check "1 said, the file system left unmounted" "1 1 0" \
     "$(says "the secret of the drive is written over with zeros") $(says "the drive has a new secret in the new file system, and its entry in the list of this computer (PARTUUID 1a2b3c4d-0002-4000-8000-00000000aa02)") $([ -L "$TC/run/hades-drive-mnt" ] && echo 1 || echo 0)"
@@ -178,13 +179,15 @@ while IFS='|' read -r m prog; do
     echo "MUTATION $m ($prog) not caught"; TOTAL_FAILS=$((TOTAL_FAILS + 1))
   fi
 done << 'MUT'
-F1|s/^      dd if=\/dev\/zero of=\$DRIVE_SLOT bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null$/      :/
+F1|s/^      dd if=\/dev\/zero of=\$DRIVE_SLOT bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null$/      :/
 F2|s/^    if \[ -f \$DRIVE_SLOT \] \&\& \[ ! -L \$DRIVE_SLOT \] \&\& \[ ! -L \/storage\/.hades-secureboot \] \&\&$/    if [ -f $DRIVE_SLOT ] \&\& [ ! -L $DRIVE_SLOT ] \&\&/
 F3|s/^      proven | chosen | confirmed)$/      *)/
 F4|s/^            DRIVE_SAID=\$(drive_order "make \$DRIVE_NEW")$/            :/
 F5|s/^          if ( umask 077 \&\& mkdir -p \$DRIVE_MNT/          if ( mkdir -p $DRIVE_MNT/
 F6|s/^      proven | chosen | confirmed)$/      proven | confirmed)/
 F7|s/^  DRIVE_HOW=\$(cat \/dev\/.hades_drive_how 2>\/dev\/null)$/  DRIVE_HOW=proven/
+F8|s/^      dd if=\/dev\/zero of=\$DRIVE_SLOT bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null$/      dd if=\/dev\/zero of=$DRIVE_SLOT bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null/
+F9|s/^               dd if=\/dev\/zero of=\$DRIVE_NEW bs=4096 count=17 conv=fsync 2>\/dev\/null ) \&\& sync; then$/               dd if=\/dev\/zero of=$DRIVE_NEW bs=4096 count=1 conv=fsync 2>\/dev\/null ) \&\& sync; then/
 MUT
 echo "fs-resize: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]

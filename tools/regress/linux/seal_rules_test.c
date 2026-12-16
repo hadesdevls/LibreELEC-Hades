@@ -4,7 +4,7 @@
 // seal_rules_test.c: the rules of the seal of the disk of the system (hades_seal_rules.h, as the patches of the recipe
 // make it), on the host: the SCSI, ATA, NVMe and MMC commands that may go to a sealed disk, the usbfs ioctls, control
 // transfers and drivers of its USB device, the EFI variables that may be written, the changes on the boot partition,
-// the path of the slot of the key, the lockdown that the seal needs, the list of the drives and the secret of a drive, the disks of the PC, the new openings for writing of
+// the path of the slot of the key, the lockdown that the seal needs, the list of the drives, the secret of a drive and the map of its places, the disks of the PC, the new openings for writing of
 // a block device, the bios of a sealed disk, the partition that the firmware started from (an EFI load option) and the
 // identity of the partitions of the system; and, for every device, where its firmware may come from and the commands that would give an NVMe controller
 // or a disk that is not sealed new firmware, or have the controller use memory of the PC at an address of its own. Each check that keeps something out has a check here that fails without it (seal_rules.py mutants); the checks
@@ -360,17 +360,130 @@ static void drive_checks(void)
   CHECK(!hades_seal_drive_read_ok(true, 7, 8, 65536));
   CHECK(hades_seal_drive_read_ok(true, 8, 8, 65536));
 
-  // the entry that a new secret takes: the one of its PARTUUID, else a new one, else the one written first
+  // the entry of a PARTUUID, any letter case in the list
   size = drives(list, 3, uuids, serials);
+  CHECK(hades_seal_drives_find(list, 3, uuids[1]) == 1);
+  CHECK(hades_seal_drives_find(list, 3, uuids[5]) == -1);
+  CHECK(hades_seal_drives_find(list, 0, uuids[0]) == -1);
+  CHECK(hades_seal_drives_find(list, 3, "") == -1);
+
+  // the entry that a new secret takes: the one of its PARTUUID, else a new one, else the one written first
   CHECK(hades_seal_drives_index(list, 3, uuids[1]) == 1);
   memcpy(list + HADES_DRIVE_HEAD + 2 * HADES_DRIVE_ENTRY + HADES_DRIVE_UUID, "0A6F0A1E-1111-4F00-8000-000000000003", 36);
   CHECK(hades_seal_drives_index(list, 3, uuids[2]) == 2);            // written in capitals
+  CHECK(hades_seal_drives_find(list, 3, uuids[2]) == 2);
   CHECK(hades_seal_drives_index(list, 3, uuids[5]) == 3);
   CHECK(hades_seal_drives_index(list, 0, uuids[0]) == 0);
   size = drives(list, 16, uuids, serials);
   CHECK(hades_seal_drives_index(list, 16, uuids[16]) == 1);          // full: the lowest number, 4
   CHECK(hades_seal_drives_index(list, 16, uuids[12]) == 12);
   (void)size;
+}
+
+// a map of the places of the drive's secrets: its head, then the numbers given (one for each place)
+static void map_of(u8 *map, const unsigned int *numbers)
+{
+  int k, j;
+
+  memset(map, 0, HADES_MAP_SIZE);
+  memcpy(map, "HadesMap", 8);
+  map[8] = 1;
+  for (k = 0; k < HADES_MAP_PLACES; k++)
+    for (j = 0; j < 4; j++)
+      map[HADES_MAP_NUMBERS + 4 * k + j] = (u8)(numbers[k] >> (8 * j));
+}
+
+static void map_checks(void)
+{
+  static const unsigned int none[16] = { 0 };
+  // (places 2, 4 and 15 free; 1 taken first)
+  static const unsigned int some[16] = { 5, 3, 0, 9, 0, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 0 };
+  // (every place taken; 1 first)
+  static const unsigned int full[16] = { 9, 4, 7, 12, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41 };
+  // (every place taken; the last one first)
+  static const unsigned int last[16] = { 9, 8, 7, 12, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 2 };
+  u8 map[HADES_MAP_SIZE], other[HADES_MAP_SIZE];
+  int i, k, seen[HADES_MAP_PLACES] = { 0 }, twice = 0;
+
+  // the file: a map and 16 places of 4096 bytes, in 3 runs of sectors or fewer (the seal keeps 4 ranges)
+  CHECK(HADES_MAP_FILE == 69632);
+  CHECK(HADES_MAP_RUNS == 3);
+
+  // a map: its head, its version, a number left for a place
+  map_of(map, some);
+  CHECK(hades_seal_map_ok(map));
+  map[5] = 'x';
+  CHECK(!hades_seal_map_ok(map));                                    // not "HadesMap"
+  map_of(map, some);
+  map[8] = 2;
+  CHECK(!hades_seal_map_ok(map));                                    // another version
+  map_of(map, some);
+  memset(map + HADES_MAP_NUMBERS + 4 * 7, 0xff, 4);
+  CHECK(!hades_seal_map_ok(map));                                    // no number left after 0xffffffff
+  map[HADES_MAP_NUMBERS + 4 * 7] = 0xfe;
+  CHECK(hades_seal_map_ok(map));
+  memset(map, 0, HADES_MAP_SIZE);
+  CHECK(!hades_seal_map_ok(map));                                    // zeros: the file as the init makes it
+  memset(map, '\n', HADES_MAP_SIZE);
+  CHECK(!hades_seal_map_ok(map));                                    // the file of the image, before a secret
+
+  // a map made anew: every place free
+  memset(map, 0xa5, HADES_MAP_SIZE);
+  hades_seal_map_fresh(map);
+  map_of(other, none);
+  CHECK(!memcmp(map, other, HADES_MAP_SIZE));
+  CHECK(hades_seal_map_ok(map));
+
+  // the place that a PC takes: its own, wherever it is; else the one taken first, a free one before any
+  map_of(map, some);
+  CHECK(hades_seal_map_pick(map, 3) == 3);                           // its own, though it is not the first
+  CHECK(hades_seal_map_pick(map, 15) == 15);
+  CHECK(hades_seal_map_pick(map, 0) == 0);
+  CHECK(hades_seal_map_pick(map, -1) == 2);                          // the first free one
+  CHECK(hades_seal_map_pick(map, 16) == 2);                          // no place of this file
+  CHECK(hades_seal_map_pick(map, -7) == 2);
+  map_of(map, none);
+  CHECK(hades_seal_map_pick(map, -1) == 0);
+  map_of(map, full);
+  CHECK(hades_seal_map_pick(map, -1) == 1);                          // none free: the lowest number
+  map_of(map, last);
+  CHECK(hades_seal_map_pick(map, -1) == 15);
+  CHECK(hades_seal_map_oldest(map) == 15);
+
+  // a place taken: a number higher than those of the others, which stay as they are
+  map_of(map, full);
+  hades_seal_map_take(map, 1);
+  CHECK(hades_seal_map_number(map, 1) == 42);
+  map_of(other, full);
+  memcpy(other + HADES_MAP_NUMBERS + 4, map + HADES_MAP_NUMBERS + 4, 4);
+  CHECK(!memcmp(map, other, HADES_MAP_SIZE));
+  map_of(map, none);
+  hades_seal_map_take(map, 6);
+  CHECK(hades_seal_map_number(map, 6) == 1);
+  CHECK(hades_seal_map_number(map, 5) == 0);
+  CHECK(hades_seal_map_pick(map, -1) == 0);
+  // (the last number: the map is then no longer one in which a place may be taken, and the kernel makes it anew)
+  map_of(map, none);
+  memset(map + HADES_MAP_NUMBERS + 4 * 3, 0xff, 3);
+  map[HADES_MAP_NUMBERS + 4 * 3 + 3] = 0xff;
+  map[HADES_MAP_NUMBERS + 4 * 3] = 0xfe;
+  CHECK(hades_seal_map_ok(map));
+  hades_seal_map_take(map, 9);
+  CHECK(hades_seal_map_number(map, 9) == 0xffffffff);
+  CHECK(!hades_seal_map_ok(map));
+
+  // sixteen PCs, one after another: each in a place of its own; a 17th in the place taken first, an 18th in the next
+  map_of(map, none);
+  for (i = 0; i < HADES_MAP_PLACES; i++) {
+    k = hades_seal_map_pick(map, -1);
+    if (k < 0 || k >= HADES_MAP_PLACES || seen[k]++)
+      twice++;
+    hades_seal_map_take(map, k);
+  }
+  CHECK(twice == 0);
+  CHECK(hades_seal_map_pick(map, -1) == 0);
+  hades_seal_map_take(map, 0);
+  CHECK(hades_seal_map_pick(map, -1) == 1);
 }
 
 int main(void)
@@ -672,6 +785,7 @@ int main(void)
   CHECK(!hades_seal_unique_ok(2, 2, true, false));
   CHECK(!hades_seal_unique_ok(0, 1, true, false));   // /flash not there at all
   drive_checks();
+  map_checks();
 
   // the slots that a bio keeps off: the key's from any bio, the secret of the drive's from reads only
   CHECK(hades_seal_slot_kept(false, 0));

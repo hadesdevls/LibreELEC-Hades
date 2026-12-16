@@ -29,13 +29,16 @@
 #             (hades-unsealed), or after a yes at the computer (shell, or rescue at an error), asked once in a start;
 #             none while hades-confirm cannot run.
 #   drive     hades_drive_keep: the secret of the drive (linux-9930) made where the start gives the drive one (a drive
-#             taken as before, or allowed at the computer; a proven one whose file a factory reset took away), never in
-#             Live, never through a link in the place of the file or of its folder, in its place where it is there; and
-#             the seal's line: drive= with the file, and the lockdown to confidentiality in every sealed start. The
-#             kernel's file of the drive is a stand-in (hades_drive_order). hades_drive_first: in the first start (not
-#             sealed), whether fs-resize gives the drive a secret in the storage that it makes (/dev/.hades_drive_how:
-#             proven, taken as before or allowed at the computer; not a start that cannot be proven, nor one without a
-#             list, nor Live), nothing of an earlier start left.
+#             taken as before, or allowed at the computer; a proven one whose file is gone), never in Live, never
+#             through a link in the place of the file or of its folder; a file of the drive's secrets that is there (a
+#             map and 16 places, 69632 bytes) left as it is, the kernel writing the place of this PC; a file that the
+#             seal cannot keep (the kernel says so) or of another size never given to the seal, the first written over
+#             with zeros and taken away (not in Live); a file whose place the kernel cannot use made again once; and the
+#             seal's line: drive= with the file, and the lockdown to confidentiality in every sealed start. The kernel's
+#             file of the drive is a stand-in (hades_drive_order). hades_drive_first: in the first start (not sealed),
+#             whether fs-resize gives the drive a secret in the storage that it makes (/dev/.hades_drive_how: proven,
+#             taken as before or allowed at the computer; not a start that cannot be proven, nor one without a list,
+#             nor Live), nothing of an earlier start left.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone), with their variables; their
 # absolute paths are moved under a folder of the case. mount, sync, hades_system (blkid), hades_confirm, hades_flash_rw
 # and hades_seal_say are stand-ins. Then each mutation of the init (below) must fail a check: "mutation Mn caught", or
@@ -61,13 +64,13 @@ mkdir -p "$W/bin" || exit 1
 for a in $("$BB" --list); do ln -s "$BB" "$W/bin/$a"; done
 R=$W/root
 FN=$W/functions.sh
-FNS="hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_shell_allowed hades_drive_keep hades_drive_first"
+FNS="hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first"
 
 # the functions of the init $1 into $FN, their absolute paths under $R; 1 when one is missing or a path is left
 extract() {
   local fn
   {
-    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_WRITABLE|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE)=' "$1"
+    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_WRITABLE|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE)=' "$1"
     for fn in $FNS; do
       awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
     done
@@ -122,7 +125,17 @@ hades_flash_rw() {
 }
 hades_drive_order() {
   echo "\$1" >> \$R/orders
-  cat \$R/drive-answer 2>/dev/null || echo "made 1a2b3c4d-0002-4000-8000-00000000aa02"
+  case "\$1" in
+    "usable "*) cat \$R/answer-usable 2>/dev/null || echo usable ;;
+    *)
+      if [ -s \$R/answers-make ]; then
+        head -n 1 \$R/answers-make
+        sed -i 1d \$R/answers-make
+      else
+        cat \$R/drive-answer 2>/dev/null || echo "made 1a2b3c4d-0002-4000-8000-00000000aa02"
+      fi
+      ;;
+  esac
 }
 . $FN
 $1
@@ -336,36 +349,65 @@ checks() { # the checks, on the init $1
     start "HADES_DRIVE_HOW=$1; LIVE=${2:-no}; hades_drive_keep \$R/sysroot/storage; echo \"file=\$HADES_DRIVE_FILE\""
     echo "$(out file=) orders=$(tr '\n' '|' < "$R/orders" 2>/dev/null | sed 's/|$//')"
   }
-  zeros() { [ "$(stat -c %s "$1" 2>/dev/null)" = 4096 ] && [ -z "$(tr -d '\000' < "$1")" ] && echo zeros || echo not; }
+  zeros() { [ "$(stat -c %s "$1" 2>/dev/null)" = 69632 ] && [ -z "$(tr -d '\000' < "$1")" ] && echo zeros || echo not; }
+  file_of() { head -c 69632 /dev/zero | tr '\000' "$2" > "$1"; } # a file of the drive's secrets: 69632 bytes of $2
   setup
   check "drive 1 a drive taken as before, no file: made, the kernel asked to write the secret" \
     "file=$D/drive orders=make $D/drive" "$(keep chosen)"
-  check "drive 1 a file of 4096 zeros, the folder root's only, nothing left beside it" "zeros 700 600 drive" \
+  check "drive 1 a file of 69632 zeros (a map and 16 places), the folder root's only, nothing left beside it" "zeros 700 600 drive" \
     "$(zeros "$D/drive") $(stat -c %a "$D") $(stat -c %a "$D/drive") $(ls -A "$D" | tr '\n' ' ' | sed 's/ $//')"
   check "drive 1 said" "the drive has a new secret in its storage, and its entry in the list of this computer (PARTUUID 1a2b3c4d-0002-4000-8000-00000000aa02)" "$(cat "$R/kmsg")"
-  check "drive 2 proven, its file there: kept as it is" "file=$D/drive orders=" "$(keep proven)"
+  check "drive 2 proven, its file there: the kernel asked whether the seal can keep it, and kept as it is" \
+    "file=$D/drive orders=usable $D/drive" "$(keep proven)"
   rm "$D/drive"
-  check "drive 3 proven, its file gone (a factory reset): made again" "file=$D/drive orders=make $D/drive" "$(keep proven)"
-  head -c 4096 /dev/urandom > "$D/drive"
-  i=$(stat -c %i "$D/drive")
-  check "drive 4 allowed at the computer, a file there: made" "file=$D/drive orders=make $D/drive" "$(keep confirmed)"
-  check "drive 4 written in its place" "$i zeros" "$(stat -c %i "$D/drive") $(zeros "$D/drive")"
-  check "drive 5 no list (a BIOS start): kept as it is" "file=$D/drive orders=" "$(keep "")"
-  check "drive 6 a start that cannot be proven: kept as it is" "file=$D/drive orders=" "$(keep asked)"
+  check "drive 3 proven, its file gone (the storage made again): made again" "file=$D/drive orders=make $D/drive" "$(keep proven)"
+  file_of "$D/drive" s
+  i=$(stat -c %i "$D/drive") x=$(md5sum < "$D/drive")
+  check "drive 4 allowed at the computer, a file there: made in it" "file=$D/drive orders=usable $D/drive|make $D/drive" \
+    "$(keep confirmed)"
+  check "drive 4 the file as it was (the places of the other PCs: the kernel writes this PC's)" "$i yes" \
+    "$(stat -c %i "$D/drive") $([ "$(md5sum < "$D/drive")" = "$x" ] && echo yes)"
+  check "drive 5 no list (a BIOS start): kept as it is" "file=$D/drive orders=usable $D/drive" "$(keep "")"
+  check "drive 6 a start that cannot be proven: kept as it is" "file=$D/drive orders=usable $D/drive" "$(keep asked)"
   rm -r "$D"
   check "drive 7 no list, no file: nothing" "file= orders=" "$(keep "")"
-  setup; mkdir -p "$D"; head -c 4096 /dev/zero | tr '\000' k > "$R/victim"; ln -s ../../../victim "$D/drive"
+  setup; mkdir -p "$D"; file_of "$R/victim" k; ln -s ../../../victim "$D/drive"
   check "drive 8 a link in the place of the file: replaced by a file, not written through" "file=$D/drive orders=make $D/drive" "$(keep chosen)"
   check "drive 8 what the link named as it was, the file a file" "kkkk file" "$(head -c 4 "$R/victim") $([ -L "$D/drive" ] && echo link || echo file)"
-  setup; mkdir -p "$R/elsewhere"; ln -s ../../elsewhere "$D"
-  check "drive 9 a link in the place of the folder: nothing made" "file= orders=" "$(keep chosen)"
-  check "drive 9 nothing written where it names" "" "$(ls -A "$R/elsewhere")"
+  setup; mkdir -p "$R/elsewhere"; file_of "$R/elsewhere/drive" k; ln -s ../../elsewhere "$D"
+  check "drive 9 a link in the place of the folder: nothing made, nothing given to the seal" "file= orders=" "$(keep chosen)"
+  check "drive 9 nothing written where it names" "drive kkkk" "$(ls -A "$R/elsewhere") $(head -c 4 "$R/elsewhere/drive")"
   setup
   check "drive 10 Live: nothing made" "file= orders=" "$(keep chosen yes)"
   echo "unusable efi-write" > "$R/drive-answer"
   check "drive 11 the kernel could not write the list: said, the file kept for the seal" "file=$D/drive orders=make $D/drive" "$(keep chosen)"
   check "drive 11 said" "the drive could not be given a secret (unusable efi-write)" "$(cat "$R/kmsg")"
   rm -f "$R/drive-answer"
+  # (a file that the seal cannot keep, as root may leave where no file was kept)
+  setup; mkdir -p "$D"; file_of "$D/drive" s; ln "$D/drive" "$R/held"; echo "unusable file" > "$R/answer-usable"
+  check "drive 18 a file that the seal cannot keep, the drive proven: written over and taken away, a new one made and given to the seal" \
+    "file=$D/drive orders=usable $D/drive|make $D/drive" "$(keep proven)"
+  check "drive 18 what it held written over with zeros, all of it; the new file another one, of zeros" "zeros zeros yes" \
+    "$(zeros "$R/held") $(zeros "$D/drive") $([ "$(stat -c %i "$D/drive")" != "$(stat -c %i "$R/held")" ] && echo yes)"
+  check "drive 18 said" 1 "$(grep -c -F "the file of the drive's secrets is not one that the seal can keep (with holes, or in too many runs of sectors): written over with zeros and taken away" "$R/kmsg")"
+  setup; mkdir -p "$D"; file_of "$D/drive" s; ln "$D/drive" "$R/held"; echo "unusable file" > "$R/answer-usable"
+  check "drive 19 the same with no list (a BIOS start): not given to the seal, written over and taken away" \
+    "file= orders=usable $D/drive" "$(keep "")"
+  check "drive 19 what it held written over with zeros, the file gone" "zeros none" \
+    "$(zeros "$R/held") $([ -e "$D/drive" ] && echo there || echo none)"
+  setup; mkdir -p "$D"; file_of "$D/drive" s; ln "$D/drive" "$R/held"; echo "unusable file" > "$R/answer-usable"
+  check "drive 20 the same in Live: not given to the seal, left as it is" "file= orders=usable $D/drive" "$(keep chosen yes)"
+  check "drive 20 the file as it was" "not there" "$(zeros "$R/held") $([ -e "$D/drive" ] && echo there || echo none)"
+  setup; mkdir -p "$D"; head -c 4096 /dev/zero | tr '\000' s > "$D/drive"
+  check "drive 21 a file of another size, no list: not given to the seal, not asked about" "file= orders=" "$(keep "")"
+  check "drive 21 the same, the drive proven: a file of the secrets made in its place" "file=$D/drive orders=make $D/drive 69632" \
+    "$(keep proven) $(stat -c %s "$D/drive")"
+  setup; printf 'unusable file\nmade 1a2b3c4d-0002-4000-8000-00000000aa02\n' > "$R/answers-make"
+  check "drive 22 a file whose place the kernel could not use: made again once, then made" \
+    "file=$D/drive orders=make $D/drive|make $D/drive" "$(keep chosen)"
+  setup; printf 'unusable file\nunusable file\n' > "$R/answers-make"
+  check "drive 23 twice: no third time, said" "file=$D/drive orders=make $D/drive|make $D/drive 1" \
+    "$(keep chosen) $(grep -c -F 'the drive could not be given a secret (unusable file)' "$R/kmsg")"
   # the line of the seal and its lockdown (hades_seal_prepare)
   x=$(awk '/^hades_seal_prepare\(\) \{$/ {on = 1} on {print} on && /^}$/ {exit}' "$init")
   check "drive 12 the lockdown to confidentiality in every sealed start, never integrity alone" "1 0" \
@@ -438,7 +480,7 @@ M30|s/^    no) return 1 ;;$/    no) ;;/
 M31|s/^    hades_confirm rescue "\$BOOT_STEP"$/    hades_confirm shell "$BOOT_STEP"/
 M32|s/^HADES_KERNEL_LINE=".*"$/HADES_KERNEL_LINE="root=\/dev\/ram0 rdinit=\/init"/
 M34|s/^    proven) \[ -n "\$ok" \] || make=yes ;;$/    proven) ;;/
-M35|s/^  if \[ -n "\$make" \] \&\& \[ ! -L "\${f%\/\*}" \]; then$/  if [ -n "$make" ]; then/
+M35|s/^  \[ -L "\${f%\/\*}" \] \&\& return 0$/  :/
 M36|s/^  \[ "\$LIVE" = yes \] \&\& make=""$/  :/
 M37|s/ lock=confidentiality writable="" / lock=integrity writable="" /
 M38|s/\${HADES_DRIVE_FILE:+ drive=\$HADES_DRIVE_FILE}//
@@ -447,6 +489,13 @@ M40|s/^    proven | chosen | confirmed) echo "\$HADES_DRIVE_HOW" >"\$HADES_DRIVE
 M41|s/^  rm -f "\$HADES_DRIVE_HOW_FILE"$/  :/
 M42|/^hades_drive_first() {$/,/^}$/s/^  \[ "\$LIVE" = yes \] \&\& return 0$/  :/
 M43|s/^    hades_drive_first$/    :/
+M44|s/^    if \[ "\$(hades_drive_order "usable \$f")" = "unusable file" \]; then$/    if false; then/
+M45|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null$/  :/
+M46|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null$/  dd if=\/dev\/zero of="$1" bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null/
+M47|s/^      if \[ "\$LIVE" != yes \]; then$/      if true; then/
+M48|s/^    \[ "\$a" = "unusable file" \] \&\& \[ \$try = 1 \] || break$/    break/
+M49|s/of="\$f.new" bs=4096 count=17 conv=fsync/of="$f.new" bs=4096 count=1 conv=fsync/
+M50|s/^  \[ -n "\$ok" \] \&\& \[ -f "\$f" \] \&\& \[ ! -L "\$f" \] \&\& HADES_DRIVE_FILE=\$f$/  [ -f "$f" ] \&\& [ ! -L "$f" ] \&\& HADES_DRIVE_FILE=$f/
 MUT
 echo "seal-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]
