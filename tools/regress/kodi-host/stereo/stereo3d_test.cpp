@@ -7,9 +7,10 @@
 // of the views of a frame, the gamut of SDR in 3D (SdrWide.h: only a 3D mode that puts both eyes into one picture
 // keeps BT.709), Dolby Vision profile 20 in 3D (MultiviewChoice.h: KeptToOneView()), a picture of a 2D video where
 // the window is split between the eyes (the GUI side by side or top and bottom, as for AR glasses: PlainEyePlace(),
-// placed in the eye and moved to the eye Kodi draws), and the callers in the tree.
+// placed in the eye and moved to the eye Kodi draws), native output (Dolby Vision, HDR over the tunnel) never where the
+// window is split between the eyes (NativeOutputTakes()), and the callers in the tree.
 // -DOLD_RULE: the rules before (no 3D picture drawn by the bridge, profile 20 always one view, every 3D mode BT.709,
-// a 2D picture placed as Kodi gives it in every eye), which must fail.
+// a 2D picture placed as Kodi gives it in every eye, native output in every 3D mode of the window), which must fail.
 //
 // Prints "ok:"/"FAIL:" lines and "<n> failed".
 #include "cores/VideoPlayer/MultiviewChoice.h"
@@ -59,6 +60,10 @@ static bool Plain(M, V, S::Rect&, S::Rect&, float, float, float, float, float& s
   shiftX = shiftY = 0.0f;
   return true;
 }
+static bool NativeTakes(M)
+{
+  return true;
+}
 #else
 static bool Takes(bool noPicture, S::Choice, int, M mode)
 {
@@ -85,6 +90,10 @@ static bool Plain(M mode,
                   float& shiftY)
 {
   return S::PlainEyePlace(mode, view, source, dest, eyeWidth, eyeHeight, originX, originY, shiftX, shiftY);
+}
+static bool NativeTakes(M mode)
+{
+  return S::NativeOutputTakes(mode);
 }
 #endif
 
@@ -328,6 +337,24 @@ int main()
     Check(keptElsewhere, "TwoViews(): profile 20.0 where the bridge cannot rebuild 3D: not two views");
   }
 
+  // --- native output and a window split between the eyes (2.0, issue #50): a 2D picture is drawn in each eye there,
+  // which native output cannot do (its one picture went into the left or top eye only); every other mode as before
+  {
+    bool splitRefused = true, othersTaken = true;
+    for (const M mode : MODES)
+    {
+      const bool split = mode == M::SPLIT_HORIZONTAL || mode == M::SPLIT_VERTICAL || mode == M::INTERLACED;
+      if (split)
+        splitRefused = splitRefused && !NativeTakes(mode);
+      else
+        othersTaken = othersTaken && NativeTakes(mode);
+    }
+    Check(splitRefused, "native output: never where the window is split between the eyes (side by side, top and "
+                        "bottom, interlaced drawn top and bottom)");
+    Check(othersTaken, "native output: no 3D, mono, and the modes that mix the eyes (a 2D picture drawn whole, once) "
+                       "as before");
+  }
+
   // --- the callers in the tree
   const std::string ctx = Read("xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp");
   const std::string ren = Read("xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp");
@@ -386,6 +413,33 @@ int main()
                   std::string::npos,
           "RenderDVConversion(), RenderPlainMapping() and RenderUpscaled(): a 2D picture placed in the eye Kodi draws "
           "and its copy moved there");
+  }
+  {
+    // native output ends and starts again with the split of the window (ManageRenderArea(), on every pass, is what
+    // CanRenderDVBridge() of both renderers gives: DVBridgeConfigChanged()), the player information says why, and
+    // the tunnel's decision tells it in kodi.log
+    const std::string vars = Read("addons/skin.estuary/xml/Variables.xml");
+    const std::string inc = Read("system/hades/HadesIncludes.xml");
+    const std::string reason =
+        "<value condition=\"String.IsEqual(Window(Home).Property(hades.dv.reason),split)\">$ADDON[skin.estuary "
+        "65200]</value>";
+    Check(ren.find("const bool split = !KODI::UTILS::STEREO3D::NativeOutputTakes(\n      "
+                   "CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode());\n  m_dvGeometryUsable = !split && "
+                   "DVGeometry(geometry);") != std::string::npos &&
+              ren.find("window->SetDVBridgeSplitKeepsOrdinary(m_dvAsked && split);") != std::string::npos &&
+              ren.find("window->SetDVBridgeSplitKeepsOrdinary(false);") != std::string::npos &&
+              vaapi.find("return m_dvGeometryUsable;") != std::string::npos,
+          "ManageRenderArea(): no native output while the window is split, said to the window and cleared at the end");
+    Check(ctx.find("if (!native && reason.empty() && m_dvSplitKeepsOrdinary)\n    reason = \"split\";") !=
+                  std::string::npos &&
+              vars.find(reason) != std::string::npos && inc.find(reason) != std::string::npos,
+          "the player information: the reason \"split\", with its text in both lists");
+    Check(ctx.find("(picture.iFlags & DVP_FLAG_INTERLACED) != 0, !picture.stereoMode.empty());\n"
+                   "  // Hades: and never while the window is split between the eyes, as a 3D picture\n"
+                   "  // (KODI::UTILS::STEREO3D::NativeOutputTakes())\n"
+                   "  if (!KODI::UTILS::STEREO3D::NativeOutputTakes(GetGfxContext().GetStereoMode()))\n"
+                   "    in.pictureTaken = false;") != std::string::npos,
+          "Hdr10TunnelWanted(): the tunnel tells the split window as a format it does not take (3D)");
   }
   Check(ren.find("layer.stereo = StereoPacking();") != std::string::npos &&
             vaapi.find("layer.stereo = StereoPacking();") != std::string::npos,

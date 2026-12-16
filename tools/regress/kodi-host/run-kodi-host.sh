@@ -1408,8 +1408,9 @@ stage_stereo() {
     fpcommit guifbo_gl addondraw_gl fallback2d pc3d dirtyeyes r3d libasspar
   must_fail autodepth-old-rule 3
   must_fail hdr3d_gl-old-rule 19
-  # (2.0, issue #50: and a 2D picture placed as Kodi gives it in every eye, 5 more)
-  must_fail stereo3d-old-rule 10
+  # (2.0, issue #50: and a 2D picture placed as Kodi gives it in every eye, 5 more; and native output that steps
+  # aside while the window is split, 1 more)
+  must_fail stereo3d-old-rule 11
   # (issue #34: the right eye of each 3D layout, two frame sequences each; the base view alone taken for 3D)
   must_fail guifbo_gl-old-rule 9
   # (2.0, issue #53: projectM and screensaver.shadertoy black with the GUI composited)
