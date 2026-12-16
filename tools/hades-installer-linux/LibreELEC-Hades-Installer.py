@@ -4821,6 +4821,36 @@ class DriveProblem(Exception):
     written proves nothing).'''
 
 
+def _place_back(fd, offset, old):
+    '''The 4096 bytes old put back at offset of fd (the place of a secret that could not be had); what was done, for the
+    reason of a DriveProblem.'''
+    try:
+        if os.pwrite(fd, old, offset) != DRIVE_PLACE:
+            raise OSError(errno.EIO, 'a short write')
+        os.fsync(fd)
+        return '; the place has its old bytes again'
+    except OSError as e:
+        return f'; the place could not get its old bytes back ({e})'
+    finally:
+        _uncached(fd)
+
+
+def _list_back(efi, var):
+    '''HadesDrives as it was before (var: (attributes, bytes), or None where there was none), where it is not that now;
+    what was done, for the reason of a DriveProblem.'''
+    try:
+        now = efi.get(DRIVES_NAME, HADES_GUID)
+        if now == var:
+            return ''
+        if var is None:
+            efi.delete(DRIVES_NAME, HADES_GUID)
+        else:
+            efi.set(DRIVES_NAME, HADES_GUID, var[0], var[1])
+        return '; the list of before is back'
+    except OSError as e:
+        return f'; the list of before could not be put back ({e})'
+
+
 def drive_secret(fd, at, size, partuuid, efi, steps=None):
     '''Gives the drive a secret of this PC, as the kernel's "make" does: fd, the disk (or a file of one) open to read
     and write; at, size: where its storage is, in bytes; partuuid: the PARTUUID of the storage, lower case; efi:
@@ -4875,12 +4905,18 @@ def drive_secret(fd, at, size, partuuid, efi, steps=None):
     # (hades_seal_drive_read_ok: inside the partition, past its first 8 sectors)
     if start < DRIVE_SECTORS or start + DRIVE_SECTORS > size // SECTOR:
         raise DriveProblem(f'the place {k + 1} of the file of the drive\'s secrets is where the kernel reads none')
-    secret, back = bytearray(DRIVE_PLACE), bytearray(DRIVE_PLACE)
+    # (what the place has now: put back where the secret or its entry cannot be had, as the installer for Windows does
+    # (DriveSecret.Make), so that an entry of before, of this PC or of another, still proves the drive)
+    secret, back, old = bytearray(DRIVE_PLACE), bytearray(DRIVE_PLACE), bytearray(DRIVE_PLACE)
+    written, done = False, False
     try:
         with open('/dev/urandom', 'rb', buffering=0) as r:
             if r.readinto(secret) != DRIVE_PLACE:
                 raise DriveProblem('no random numbers')
         try:
+            if os.preadv(fd, [old], at + place) != DRIVE_PLACE:
+                raise OSError(errno.EIO, 'a short read')
+            written = True
             if os.pwrite(fd, secret, at + place) != DRIVE_PLACE:
                 raise OSError(errno.EIO, 'a short write')
             os.fsync(fd)
@@ -4891,18 +4927,28 @@ def drive_secret(fd, at, size, partuuid, efi, steps=None):
             raise DriveProblem(f'the secret could not be written: {e}')
         steps.append('secret')
         digest = drive_hash(back)
+        done = True
+    except DriveProblem as e:
+        raise DriveProblem(str(e) + (_place_back(fd, at + place, old) if written else '')) from None
     finally:
-        for b in (secret, back):
+        for b in (secret, back) + (() if done else (old,)):
             b[:] = bytes(DRIVE_PLACE)
         _uncached(fd)
     entry, data = drives_with(data, n, partuuid, digest, start)
+    failed = None
     try:
         efi.set(DRIVES_NAME, HADES_GUID, EFI_NV_BS_RT, data)
         again = efi.get(DRIVES_NAME, HADES_GUID)
+        if again is None or again[1] != data:
+            failed = 'the list of drives does not read back as it was written'
     except OSError as e:
-        raise DriveProblem(f'the list of drives could not be written: {e}')
-    if again is None or again[1] != data:
-        raise DriveProblem('the list of drives does not read back as it was written')
+        failed = f'the list of drives could not be written: {e}'
+    if failed:
+        # (as it was: the list, where it changed, and the place)
+        failed += _list_back(efi, var) + _place_back(fd, at + place, old)
+    old[:] = bytes(DRIVE_PLACE)
+    if failed:
+        raise DriveProblem(failed)
     steps.append('list')
     # (the place taken in the map, last: where the list could not be written, the map is as it was)
     map_take(m, k)
@@ -8217,6 +8263,21 @@ def selftest_drive_secret(t):
                 steps == ['secret'] and got[at + mapped:at + mapped + 4096] == before[at + mapped:at + mapped + 4096])
     finally:
         os.close(fd)
+    # a drive that this PC proves already, where the list cannot be written: the place of its secret gets its old bytes
+    # back, and its entry of before still proves it (as the installer for Windows does)
+    before = open(disk, 'rb').read()
+    fd = os.open(disk, os.O_RDWR)
+    try:
+        drive_secret(fd, at, len(fs), pu[0], efi)
+        kept = False
+    except DriveProblem:
+        now = open(disk, 'rb').read()
+        e0 = drive_entry(efi.get(DRIVES_NAME, HADES_GUID)[1], 0)
+        kept = now == before and uuid_is(e0[32:72], pu[0]) and e0[:32] == drive_hash(now[at + place:at + place + 4096])
+    finally:
+        os.close(fd)
+    t.check('a drive that this PC proves already, where the list cannot be written: the place of its secret gets its old '
+            'bytes back, and its entry of before still proves it', kept)
     efi.fail = {}
     # a list that is not one, or not non-volatile, is written again with this drive alone
     _write(efi.path(DRIVES_NAME, HADES_GUID), struct.pack('<I', 6) + listed)
