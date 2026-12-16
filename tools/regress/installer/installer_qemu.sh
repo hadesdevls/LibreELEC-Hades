@@ -9,12 +9,13 @@
 #      holds the installer, the image and the update file, and an empty USB drive of 4 GiB (usb-storage on an EHCI
 #      controller: on qemu-xhci, the OVMF_CODE_4M of Ubuntu 26.04 answered "Not Found" for the same drive). The
 #      installer, in it: the list of the drives; a write refused to the disk of the system and to that of the image; one
-#      cancelled by a wrong name; the write to the USB drive, what it holds read back by the shell (and the same as the
-#      file of the drive on this side); an update of the drive that has never started (no room yet: refused, with why).
-#      Automount is off in this start, so that nothing but the installer touches the drive. Then, on this side
-#      (ids_check.py): the drive has identifiers of its own (the GUIDs of its GPT, the serial number of its boot
-#      partition, the UUID of its storage, where the image has its own) and differs from the image in nothing else;
-#      e2fsck finds its storage clean. A copy of it is kept for D.
+#      cancelled by a wrong name; the write to the USB drive, and what it holds read back in the system, with the caches
+#      dropped, against the image (ids_check.py, which does not share code with the installers: the drive has
+#      identifiers of its own, the GUIDs of its GPT, the serial number of its boot partition and the UUID of its
+#      storage, where the image has its own, and differs from the image in nothing else); an update of the drive that
+#      has never started (no room yet: refused, with why; it mounts the storage to see its room, which changes its
+#      superblock, so the drive is compared before it). Automount is off in this start, so that nothing but the
+#      installer touches the drive. Then, on this side: e2fsck finds its storage clean. A copy of it is kept for D.
 #   B  the USB drive started alone, by the UEFI firmware (OVMF, its variables in the work folder): its first start
 #      makes the storage as large as the drive and restarts (QEMU ends there, -no-reboot). Then, on this side: the
 #      partition and the file system of the storage fill the drive.
@@ -87,7 +88,7 @@ printf 'CONTINUE\nvda\n' | $I --lang en write /storage/inst/$IMG --to vda
 printf 'CONTINUE\nvdb\n' | $I --lang en write /storage/inst/$IMG --to /dev/vdb
 printf 'CONTINUE\nsdx\n' | $I --lang en write /storage/inst/$IMG --to sda
 printf 'CONTINUE\nsda\n' | $I --lang en write /storage/inst/$IMG --to sda
-echo 3 > /proc/sys/vm/drop_caches; echo "drive \$(head -c $ISIZE /dev/sda | sha256sum)"
+echo 3 > /proc/sys/vm/drop_caches; python3 -I /storage/inst/ids_check.py /storage/inst/img.raw /dev/sda
 sleep 3; grep -c ' sda[12]\$' /proc/partitions; grep -c '^/dev/sda' /proc/mounts
 printf 'UPDATE\n' | $I --lang en update /storage/inst/$TAR --to sda
 echo after-update; grep -c '^/dev/sda' /proc/mounts
@@ -122,9 +123,12 @@ diskuuid=$(blkid -p -o value -s UUID --offset $((start * 512)) vm.img 2> /dev/nu
 # the second disk: the installer, the image and the update file (links: mke2fs copies them in)
 mkdir data
 cp "$INST" data/inst.py
+cp "$HERE/ids_check.py" data/ids_check.py
+gzip -dc "$B.img.gz" > img.raw
+ln img.raw data/img.raw
 ln "$B.img.gz" "data/$IMG" 2> /dev/null || cp "$B.img.gz" "data/$IMG"
 ln "$B.tar" "data/$TAR" 2> /dev/null || cp "$B.tar" "data/$TAR"
-mke2fs -q -t ext4 -L INST -d data data.img 2G
+mke2fs -q -t ext4 -L INST -d data data.img 4G
 rg_rm "$R/data"
 # the USB drive, empty
 truncate -s 4G usb.img
@@ -237,21 +241,18 @@ wait_vm a 1200
 L=a.log
 grep -q '^== done' $L; expect $? "A: every command ran ($(tail -n 1 $L))"
 out_of $L ' list' | grep -A3 '^/dev/sda' | grep -q 'can be written'; expect $? "A: the list offers the USB drive"
-out_of $L ' list' | grep -A3 '^/dev/vda' | grep -q 'not written: this Linux system uses it'; expect $? "A: the list does not offer the disk of the system, and says why"
-[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'cannot be written: this Linux system uses it'; expect $? "A: a write to the disk of the system is refused"
+out_of $L ' list' | grep -A3 '^/dev/vda' | grep -q 'Not written: This Linux system uses it'; expect $? "A: the list does not offer the disk of the system, and says why"
+[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'cannot be written. This Linux system uses it'; expect $? "A: a write to the disk of the system is refused"
 [ "$(rc_of $L 'to /dev/vdb')" = 1 ] && has $L 'to /dev/vdb' 'cannot be written'; expect $? "A: a write to the disk of the image is refused"
 [ "$(rc_of $L "sdx")" = 1 ] && has $L "sdx" 'Cancelled. Nothing was written.'; expect $? "A: a write with the wrong name typed is cancelled"
 has $L "CONTINUE\nsda" 'Nothing signed by LibreELEC Hades vouches for it'; expect $? "A: the image of a build of one's own is said to be unsigned, and asked about"
 [ "$(rc_of $L "CONTINUE\nsda")" = 0 ] && has $L "CONTINUE\nsda" 'written and read back, identical'; expect $? "A: the image is written to the USB drive and read back by the installer"
-d=$(sed -n 's/^drive \([0-9a-f]*\) .*/\1/p' $L) f=$(head -c $ISIZE usb.img | sha256sum | cut -d' ' -f1)
-[ -n "$d" ] && [ "$d" = "$f" ]; expect $? "A: what the drive holds, read by the shell with the caches dropped, is what the file of the drive holds ($d)"
+out_of $L 'ids_check' > a-ids.log
+grep -q '^ALL PASSED' a-ids.log; expect $? "A: what the drive holds, read in the system with the caches dropped, has identifiers of its own and nothing else differs from the image (ids_check.py: $(grep -c '^PASS' a-ids.log) passed, $(grep -c '^FAIL' a-ids.log) failed; $(grep '^sda: disk' a-ids.log))"
 out_of $L 'proc/partitions' | head -n 2 | tr '\n' ' ' | grep -q '^2 0 '; expect $? "A: the system sees the two partitions of the drive, and nothing mounts them"
 [ "$(rc_of $L 'update')" = 1 ] && has $L 'update' 'free, and the update needs'; expect $? "A: an update of a drive that has never started is refused for its room, with why"
 has $L 'update' 'LibreELEC Hades on it: ' && ! has $L 'update' 'its version cannot be read'; expect $? "A: the installer reads the version on the drive ($(out_of $L update | grep -o 'LibreELEC Hades on it: .*'))"
 [ "$(out_of $L after-update | tail -n 2 | head -n 1)" = 0 ]; expect $? "A: the installer leaves nothing of the drive mounted"
-gzip -dc "$B.img.gz" > img.raw
-python3 -I "$HERE/ids_check.py" img.raw usb.img > a-ids.log 2>&1
-grep -q '^ALL PASSED' a-ids.log; expect $? "A: the drive has identifiers of its own, and nothing else differs from the image (ids_check.py: $(grep -c '^PASS' a-ids.log) passed, $(grep -c '^FAIL' a-ids.log) failed; $(grep '^usb.img: disk' a-ids.log))"
 s2=$(field usb.img 2 start) n2=$(field usb.img 2 size)
 dd if=usb.img of=a-storage.img bs=512 skip="$s2" count="$n2" status=none
 /usr/sbin/e2fsck -fn a-storage.img > a-e2fsck.log 2>&1; expect $? "A: e2fsck finds the storage of the drive clean ($(tail -n 1 a-e2fsck.log))"
@@ -275,7 +276,7 @@ wait_vm c 1200
 L=c.log
 grep -q '^== done' $L; expect $? "C: every command ran ($(tail -n 1 $L))"
 out_of $L 'grep' | grep -q '/var/media/'; expect $? "C: LibreELEC mounted the drive as any drive plugged in ($(out_of $L grep | grep -o '/var/media/[A-Z]*' | tr '\n' ' '))"
-[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'this Linux system uses it'; expect $? "C: an update of the disk of the system is refused"
+[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'cannot be updated. This Linux system uses it'; expect $? "C: an update of the disk of the system is refused"
 [ "$(rc_of $L "$TAR --to sda")" = 0 ] && has $L "$TAR --to sda" 'is in the folder of updates of the drive, written and read back'; expect $? "C: the update file is copied to the drive and read back"
 has $L "$TAR --to sda" 'LibreELEC Hades asks on its screen before it installs it'; expect $? "C: an update file that nothing signed names is said to need a yes on the screen"
 sum=$(cut -d' ' -f1 "$B.tar.sha256")
