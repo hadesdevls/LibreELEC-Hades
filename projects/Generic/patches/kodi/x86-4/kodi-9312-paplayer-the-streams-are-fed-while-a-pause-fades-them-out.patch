@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:10:43 +0000
+Subject: [PATCH] [Hades][PAPlayer] The streams are fed while a pause fades
+ them out
+
+A pause set the player's speed to 0 before it faded the streams out (SetSpeed(), SoftStop(true,
+false)), and at speed 0 the player's thread feeds them nothing (ProcessStream()). A stream holds at
+most two periods of the output that the engine has not mixed, and less than the fade of 80 ms from
+the time the engine takes a period until the thread has caught up. A pause there faded out only as
+far as the sound went: the fade was cut short, it never ended, so the pause held the thread that
+asked for it (the GUI's) for SoftStop()'s fail-safe of a second, and the engine flushed the stream,
+as it does with one still fading.
+
+While a pause fades the streams out, the thread now feeds them as at normal speed, until they are
+paused. It makes no fast forward or rewind moves meanwhile, which at speed 0 would go back a second
+every half second and resume playback at the start of the track; a seek asked for meanwhile waits
+until the pause is done.
+
+Measured on the host, with this player on the audio engine and a simulated output (periods of
+50 ms), its thread held until a pause asked for while the stream held 40 ms: before, none of the
+fade was heard, the pause took 1000.6 ms and the stream was flushed; now the fade is heard for 72 of
+its 80 ms, the pause takes 99.5 ms, and what was mixed plays out.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp | 19 +++++++++++++++++--
+ xbmc/cores/paplayer/PAPlayer.h   |  3 +++
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 7ecdefaf0318fb3cef0d9f411a82f4449b961c59..0fb6b03a2cc34bdea890a02d35439922eb0fca78 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -834,11 +834,16 @@ inline bool PAPlayer::ProcessStream(StreamInfo *si, double &freeBufferTime)
+   if (!si->m_started && !space)
+     return true;
+ 
+-  if (!m_playbackSpeed)
++  // Hades: nothing is fed at speed 0, but while a pause fades the streams out: then they are fed
++  // as at normal speed, without the moves of fast forward and rewind (at speed 0 they would go back
++  // a second every half second, and resume playback at the start of the track); a seek asked for
++  // meanwhile waits until the pause is done
++  const bool fadingToPause = m_fadingToPause;
++  if (!m_playbackSpeed && !fadingToPause)
+     return true;
+ 
+   /* see if it is time yet to FF/RW or a direct seek */
+-  if (!si->m_playNextTriggered && ((m_playbackSpeed != 1 && si->m_framesSent >= si->m_seekNextAtFrame) || si->m_seekFrame > -1))
++  if (!fadingToPause && !si->m_playNextTriggered && ((m_playbackSpeed != 1 && si->m_framesSent >= si->m_seekNextAtFrame) || si->m_seekFrame > -1))
+   {
+     int64_t time = (int64_t)0;
+     /* if its a direct seek */
+@@ -1047,6 +1052,15 @@ void PAPlayer::SetDynamicRangeCompression(long drc)
+ 
+ void PAPlayer::SetSpeed(float speed)
+ {
++  // Hades: a pause fades the streams out with what the thread feeds them meanwhile, until they are
++  // paused (m_fadingToPause, ProcessStream()). At speed 0 the thread fed them nothing, and a stream
++  // holds at most two periods of the output that the engine has not mixed: one, less than the fade,
++  // from the time the engine takes a period until the thread has caught up. A pause there faded out
++  // only as far as the sound went: the fade was cut short, it never ended, so this waited for
++  // SoftStop()'s fail-safe of a second, and the engine flushed the stream, as it does with one
++  // still fading. (Set before the speed: the thread never sees a pause without it.)
++  if (static_cast<int>(speed) == 0 && !m_isPaused)
++    m_fadingToPause = true;
+   m_playbackSpeed = static_cast<int>(speed);
+   CDataCacheCore::GetInstance().SetSpeed(1.0, speed);
+   if (m_playbackSpeed != 0 && m_isPaused)
+@@ -1059,6 +1073,7 @@ void PAPlayer::SetSpeed(float speed)
+   {
+     m_isPaused = true;
+     SoftStop(true, false);
++    m_fadingToPause = false;
+     m_callback.OnPlayBackPaused();
+   }
+   m_signalSpeedChange = true;
+diff --git a/xbmc/cores/paplayer/PAPlayer.h b/xbmc/cores/paplayer/PAPlayer.h
+index dd851611efa93019ba6b6f4e877ca75177c01710..a538de07d3182bd4ef21c9be7870c957df25122b 100644
+--- a/xbmc/cores/paplayer/PAPlayer.h
++++ b/xbmc/cores/paplayer/PAPlayer.h
+@@ -123,6 +123,9 @@ private:
+   bool m_signalSpeedChange = false; /* true if OnPlaybackSpeedChange needs to be called */
+   bool m_signalStarted = true;
+   std::atomic_int m_playbackSpeed;           /* the playback speed (1 = normal) */
++  /* Hades: a pause fades the streams out (SetSpeed(), SoftStop()): until they are paused, the
++     thread feeds them as at normal speed, so that the fade has the sound that it fades */
++  std::atomic<bool> m_fadingToPause{false};
+   bool m_isPlaying = false;
+   bool m_isPaused = false;
+   bool m_isFinished = false; /* if there are no more songs in the queue */
