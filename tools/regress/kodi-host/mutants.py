@@ -5608,6 +5608,10 @@ MUTANTS = [
       {'lang-overlay': 2}),
     m('lang-src-not-installed', 'cmake/installdata/common/common.txt',
       [('system/language-overlay/*\n', '')], {'lang-src': 1}),
+    # (the files of the languages: an entry of German made from an English text that is not the one of the tree)
+    m('lang-src-overlay-other-english', 'system/language-overlay/resource.language.de_de/strings.po',
+      [('msgctxt "#19196"\nmsgid "PVR client specific actions"',
+        'msgctxt "#19196"\nmsgid "PVR client specific actions (before)"')], {'lang-src': 1}),
     m('lang-src-another-folder', 'xbmc/resources/LocalizeStrings.h',
       [('"special://xbmc/system/language-overlay/"', '"special://xbmc/system/language-overlays/"')], {'lang-src': 1}),
     # ---- (2.0) a disc image that an address led to (fix/discimage_src_check.py): the dispatch of its own that the
