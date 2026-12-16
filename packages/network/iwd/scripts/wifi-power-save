@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present LibreELEC Hades
+#
+# Hades: power saving of Wi-Fi, off unless the user turns it on (LibreELEC settings > Network > Wireless Power
+# Saving).
+#
+# With power saving, a Wi-Fi adapter sleeps between the beacons of the access point while nothing is sent, and the
+# access point holds what arrives for it until it wakes: what is sent to it after a pause can wait for that (a beacon
+# interval is usually about 100 ms). A player that reads a film from another computer sends a request at every seek.
+# The kernel turns power saving on for every adapter whose driver has it (CONFIG_CFG80211_DEFAULT_PS=y), and iwd
+# leaves it so unless its configuration lists the driver under [DriverQuirks] PowerSaveDisable: then iwd turns it off
+# each time it sets up an interface of that driver, and says "Driver Flags: PowerSaveDisable" in its log when it
+# starts (iwd 3.12, src/wiphy.c and src/netdev.c). An adapter without power saving makes iwd log that it could not
+# turn it off ("Operation not supported"): there was nothing to turn off.
+#
+#   conf   writes the configuration of iwd for the choice to /run/hades/iwd/main.conf, before iwd starts
+#          (iwd.service.d/hades-wifi-power-save.conf points iwd there). Off: "PowerSaveDisable=*", every driver.
+#          On: no file, and iwd starts with no configuration, as the package has it without Hades.
+#   apply  conf, then sets every Wi-Fi interface as the choice says now, with iw, so a change needs no restart.
+#          Its last line is "set <on|off> <interfaces set>".
+#
+# The choice is one word in /storage/.cache/hades-wifi-power-save: "on" for power saving. No file, or any other
+# word: off.
+
+CHOICE="${HADES_WIFI_PS_CHOICE:-/storage/.cache/hades-wifi-power-save}"
+CONF_DIR="${HADES_IWD_CONF_DIR:-/run/hades/iwd}"
+NET="${HADES_SYS_NET:-/sys/class/net}"
+
+choice() {
+  word=
+  [ -r "$CHOICE" ] && word=$(head -n 1 "$CHOICE" 2>/dev/null | tr -d ' \t\r')
+  if [ "$word" = on ]; then echo on; else echo off; fi
+}
+
+# write the configuration for the choice $1; a file is written beside it and renamed over it when whole
+conf() {
+  mkdir -p "$CONF_DIR" || return 1
+  if [ "$1" = on ]; then
+    rm -f "$CONF_DIR/main.conf" "$CONF_DIR/main.conf.new"
+  else
+    printf '%s\n' '# LibreELEC Hades: Wi-Fi power saving off (LibreELEC settings > Network > Wireless Power Saving)' \
+      '[DriverQuirks]' 'PowerSaveDisable=*' > "$CONF_DIR/main.conf.new" &&
+      mv -f "$CONF_DIR/main.conf.new" "$CONF_DIR/main.conf"
+  fi
+}
+
+say_conf() {
+  if conf $1; then
+    echo "Wi-Fi power saving: $1"
+  else
+    echo "Wi-Fi power saving: $1, but $CONF_DIR/main.conf could not be written: iwd starts without it"
+    return 1
+  fi
+}
+
+case "$1" in
+  conf)
+    say_conf $(choice)
+    ;;
+  apply)
+    c=$(choice)
+    say_conf $c
+    n=0
+    for d in "$NET"/*; do
+      [ -d "$d/wireless" ] || continue
+      i=${d##*/}
+      if iw dev "$i" set power_save $c 2>&1; then
+        echo "$i: power saving $c"
+        n=$((n + 1))
+      else
+        echo "$i: power saving could not be set $c"
+      fi
+    done
+    echo "set $c $n"
+    ;;
+  *)
+    echo "usage: $0 conf|apply" >&2
+    exit 2
+    ;;
+esac

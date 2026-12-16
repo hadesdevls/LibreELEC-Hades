@@ -92,6 +92,14 @@
 #                is not), each of its 6 mutations must fail a check; and the question of the LibreELEC settings add-on
 #                (hades_clock.py of LibreELEC-settings-9441, with stand-ins for Kodi: clock_zone_notice_test.py) on the
 #                add-on of the recipe, and the same with 9441 reversed, which must fail
+#   wifips       (2.0) Wi-Fi power saving, off unless the user turns it on (issue 51): wifi-power-save of
+#                packages/network/iwd/scripts with the busybox of the image, what iwd makes of the configuration that it
+#                writes (iwd_quirk_check.c, built with the ell of the iwd of the build folder: as iwd reads its
+#                configuration and gives the flag PowerSaveDisable), its drop-in of iwd.service and the recipe, and the
+#                lines of the diagnostics on the access point (wifi_power_save_test.sh); each of its 7 mutations must
+#                fail a check. And the setting of the LibreELEC settings add-on (LibreELEC-settings-9442, with
+#                stand-ins for Kodi: wifi_power_save_settings_test.py) on the add-on of the recipe, and the same with
+#                9442 reversed, which must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -99,7 +107,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              scripts netwait notreturned afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone
+#                                                              servicessettings flash clockzone wifips
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -625,4 +633,46 @@ stage_clockzone() {
   rg_rm $S/without
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone" "$@"
+# (2.0) Wi-Fi power saving, off unless the user turns it on: wifi-power-save, its drop-in, the recipe and the lines of
+# the diagnostics (wifi_power_save_test.sh, with the busybox of the image and iwd_quirk_check built with the ell of iwd),
+# and the setting of the settings add-on (wifi_power_save_settings_test.py), and the same without 9442
+stage_wifips() {
+  local bb L v m iwd O T=$RG_W/le-wifips S=$RG_W/wifips
+  local WPS=packages/network/iwd/scripts/wifi-power-save MK=packages/network/iwd/package.mk
+  local DI=packages/network/iwd/system.d/iwd.service.d/hades-wifi-power-save.conf
+  local CO=packages/sysutils/hades-diag/scripts/collect.sh
+  bb=$(busybox_of_image)
+  iwd=$(ls -d "$REGRESS_LE_BUILD"/build/iwd-* 2> /dev/null | sort | tail -n 1)
+  O=$iwd/.x86_64-libreelec-linux-gnu
+  rg_le_tree "$T" $WPS $MK $DI $CO
+  rg_fresh $S/src
+  if [ -z "$bb" ] || [ ! -f "$T/$WPS" ] || [ ! -f "$T/$DI" ] || [ -z "$iwd" ] || [ ! -f "$O/ell/.libs/libell-internal.a" ]; then
+    rg_item wifi-power-save FAILED "no busybox of the image, no wifi-power-save or its drop-in at $REGRESS_LE_REF, or no ell of iwd in the build folder"
+  elif ! rg_log "$RG_W/logs/iwd-quirk-check.build.log" gcc -O1 -Wall -Werror -I"$iwd" -I"$O" -o $S/iwd_quirk_check \
+         "$HERE/iwd_quirk_check.c" "$O/ell/.libs/libell-internal.a"; then
+    rg_item wifi-power-save FAILED "iwd_quirk_check does not build: $(rg_last "$RG_W/logs/iwd-quirk-check.build.log")"
+  else
+    L=$RG_W/logs/wifi-power-save.log
+    rg_log "$L" bash "$HERE/wifi_power_save_test.sh" "$bb" "$T/$WPS" "$T/$DI" "$T/$MK" "$T/$CO" $S/iwd_quirk_check
+    v=$(rg_pass "$L" '^wifi-power-save: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+    rg_item wifi-power-save "$(rg_say "$v")" "$(rg_rest "$v")"
+    for m in M1 M2 M3 M4 M5 M6 M7; do
+      if grep -a -q "^mutation $m caught" "$L"; then rg_item wifi-power-save.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+      else rg_item wifi-power-save.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
+    done
+  fi
+  addon_of_recipe $S/src wifi-power-save-settings || return 1
+  L=$RG_W/logs/wifi-power-save-settings.log
+  rg_log "$L" python3 -I "$HERE/wifi_power_save_settings_test.py" $S/src
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item wifi-power-save-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9442 $S/without; then
+    L=$RG_W/logs/wifi-power-save-settings.without-9442.log
+    rg_log "$L" python3 -I "$HERE/wifi_power_save_settings_test.py" $S/without
+    [ "$(rg_exit $L)" != 0 ] && rg_item wifi-power-save-settings.without-9442 PASSED "it fails without 9442: $(rg_last $L | cut -c1-120)" ||
+      rg_item wifi-power-save-settings.without-9442 FAILED "it passes without 9442"
+  else rg_item wifi-power-save-settings.without-9442 FAILED "it does not reverse"; fi
+  rg_rm $S/without
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips" "$@"

@@ -37,6 +37,13 @@ post_makeinstall_target() {
       -e 's|^\(ProtectKernelModules=.*\)$|#\1|g' \
       -e 's|^\(ConfigurationDirectory=.*\)$|#\1|g' \
       -i ${INSTALL}/usr/lib/systemd/system/iwd.service
+
+  # Hades: Wi-Fi power saving off unless the user turns it on (LibreELEC settings > Network > Wireless Power Saving):
+  # wifi-power-save writes the configuration of iwd for the choice before iwd starts
+  # (system.d/iwd.service.d/hades-wifi-power-save.conf) and applies a change at once (the settings add-on)
+  mkdir -p ${INSTALL}/usr/lib/hades-iwd
+  cp ${PKG_DIR}/scripts/wifi-power-save ${INSTALL}/usr/lib/hades-iwd
+  chmod 0755 ${INSTALL}/usr/lib/hades-iwd/wifi-power-save
 }
 
 post_install() {

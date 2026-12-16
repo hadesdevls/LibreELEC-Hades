@@ -235,6 +235,16 @@ bluetooth() {
   for n in /sys/class/net/*; do
     [ -d $n/wireless ] || continue
     echo "${n##*/}: $(lim iw dev ${n##*/} link | grep -E 'freq:|signal:|rx bitrate:|tx bitrate:|Not connected' | tr -s ' \t\n' ' ')"
+    # (2.0: the channel in use and its width, whether the adapter saves power, and what the access point that it is
+    # associated with offers, HT, VHT, HE or EHT and their widths: a link of Wi-Fi 5 at 80 MHz on a network of 160 MHz,
+    # issue 51, said neither. The address and the name of the access point stay out.)
+    echo "    $(lim iw dev ${n##*/} info | grep -E '^[[:space:]]*channel ' | tr -s ' \t\n' ' ')"
+    ch=$(head -n 1 /storage/.cache/hades-wifi-power-save 2>/dev/null)
+    echo "    $(lim iw dev ${n##*/} get power_save | tr -s ' \t\n' ' ')(Wireless Power Saving: ${ch:-no choice, off})"
+    lim iw dev ${n##*/} scan dump |
+      awk '/^BSS / { a = / -- associated/; next }
+           a && /^\t(HT|VHT|HE|EHT) (capabilities|operation|Operation):|channel width|center freq segment|Supported Channel Width|HE40\/HE80\/5GHz|HE160|6 GHz Operation/' |
+      tr -s ' \t' ' ' | sed 's/^ */    the access point: /'
   done
   echo "wireless regulatory domain: $(lim iw reg get | grep -m 1 -E '^country' | tr -s ' \t' ' ')"
   echo "== rfkill"; lim rfkill list
