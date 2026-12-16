@@ -5,8 +5,9 @@
 # Host test of the wait of "Wait for network before starting Kodi": network-wait (packages/sysutils/wait-time-sync/
 # scripts), and trust_keep() of clock-measure (packages/sysutils/busybox/scripts), which writes what network-wait reads
 # (/storage/.cache/clock-trusted). Their paths (the storage, /etc/adjtime, the clock of the computer, the flags of the
-# time synchronised) are moved into a folder; wait-time-sync, connmand-wait-online and logger are replaced by fakes that
-# end when and how a check says, and the busybox of a system runs the scripts.
+# time synchronised, /run) are moved into a folder; wait-time-sync, connmand-wait-online, logger and sync are replaced by
+# fakes that end when and how a check says (the sync of busybox without an argument would flush every file system of the
+# machine that runs the test), and the busybox of a system runs the scripts.
 #
 # Usage: network_wait_test.sh <busybox> <network-wait> <clock-measure>
 # Then each of its mutations (a copy of a script with one rule taken out) must fail at least one check: "mutation Mn
@@ -17,7 +18,12 @@ BBI=${1:-}; NW=${2:-}; CM=${3:-}
 T=$(mktemp -d); trap 'rm -rf -- "$T"' EXIT
 mkdir -p "$T/bb"
 for a in $($BBI --list); do ln -s "$BBI" "$T/bb/$a"; done
-rm -f "$T/bb/logger"
+rm -f "$T/bb/logger" "$T/bb/sync"
+cat > "$T/bb/sync" <<EOF
+#!$T/bb/sh
+echo "sync \$*" >> "$T/syncs"
+EOF
+chmod +x "$T/bb/sync"
 # the fakes: each says that it ran, waits, and ends as the check asks
 cat > "$T/bb/logger" <<EOF
 #!$T/bb/sh
@@ -39,6 +45,7 @@ moved() {
   sed -e "s#^CACHE=/storage/.cache#CACHE=$T/cache#" -e "s#/etc/adjtime#$T/adjtime#g" \
       -e "s#^WAIT_TIME_SYNC=.*#WAIT_TIME_SYNC=$T/wts#" -e "s#^WAIT_ONLINE=.*#WAIT_ONLINE=$T/wol#" \
       -e "s#^RTC=.*#RTC=$T/rtc#" -e "s#^CHANGED=.*#CHANGED=$T/run/clock-changed#" \
+      -e "s#^ZONE_HINT=.*#ZONE_HINT=$T/run/hades/clock-zone#" \
       -e "s#^SYNCED_CONNMAN=.*#SYNCED_CONNMAN=$T/synced#" -e "s#^SYNCED_TIMESYNCD=.*#SYNCED_TIMESYNCD=$T/none#" "$1" > "$2"
 }
 

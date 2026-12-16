@@ -33,6 +33,15 @@
 # lets Kodi start once the network is there, without waiting for the time; it is taken away where the clock was not
 # right. It is written again only where it changes, or once it is TRUST_REFRESH old.
 #
+# Each start that measures also looks at whether the time zone was left at UTC on a computer whose clock keeps local
+# time, as Windows keeps it (zone_hint()): the time zone has an offset of 0 in January and in July (UTC, or a zone that
+# is UTC all the year), and the clock is off the time from the internet by a whole number of quarter hours, not 0,
+# within ZONE_MARGIN, and by ZONE_LIMIT at most, as the offset of a time zone is. Then neither UTC nor local time fits
+# the clock, nothing is kept, and the wait of network-wait is made whole at each start; the time shown is not the
+# local one. Nothing is guessed from that and nothing changes: the difference, in seconds, is written as the first line
+# of /run/hades/clock-zone, from which the LibreELEC settings add-on says once where the time zone is set
+# (hades_clock.py), and the user chooses it. Anything else takes that file away.
+#
 # usage: clock-measure          measure, keep a verdict that is new, and say it
 #        clock-measure show     only say what the measurement gives, keep nothing (the diagnostics): one line, the
 #                               verdict (UTC, local, none, or unmeasured), a colon, and what was measured
@@ -49,6 +58,10 @@ WEEK=604800
 TRUSTED=$CACHE/clock-trusted
 TRUST_MARGIN=30
 TRUST_REFRESH=604800
+ZONE_HINT=/run/hades/clock-zone
+ZONE_STEP=900
+ZONE_MARGIN=30
+ZONE_LIMIT=50400
 
 # seconds east of UTC of an offset as date +%z gives it (+hhmm or -hhmm); fails on anything else
 seconds() {
@@ -82,6 +95,7 @@ measure() {
   esac
   now=$(date +%s)
   d=$((rtc - now))
+  DIFF=$d
   k=0
   while [ $k -le 53 ]; do
     z=$(date -d @$((now - k * WEEK)) +%z 2>/dev/null)
@@ -171,6 +185,30 @@ trust_keep() {
   TEXT_TRUST="this start read it $r s off the time from the internet: Kodi waits for the network, not for that time, from the next start ($TRUSTED)"
 }
 
+# zone_hint: as said above, with the difference of measure() (DIFF); TEXT_ZONE says what was found, where it was
+zone_hint() {
+  local y jan jul a k r
+  TEXT_ZONE=
+  rm -f $ZONE_HINT $ZONE_HINT.new
+  y=$(date +%Y)
+  jan=$(date -d "$y-01-15 12:00:00" +%z 2>/dev/null)
+  jul=$(date -d "$y-07-15 12:00:00" +%z 2>/dev/null)
+  [ "$(seconds "$jan")" = 0 ] && [ "$(seconds "$jul")" = 0 ] || return 0
+  a=${DIFF#-}
+  [ "$a" -le $ZONE_LIMIT ] || return 0
+  # (the nearest whole number of quarter hours, and how far the clock is from it)
+  k=$(( (a + ZONE_STEP / 2) / ZONE_STEP ))
+  r=$(( a - k * ZONE_STEP ))
+  [ $k -ne 0 ] && [ ${r#-} -le $ZONE_MARGIN ] || return 0
+  if ! { mkdir -p ${ZONE_HINT%/*} && printf '%s\n%s\n' $DIFF "$(date -u '+%F %T') UTC: the time zone is UTC all the year" >$ZONE_HINT.new &&
+         mv -f $ZONE_HINT.new $ZONE_HINT; }; then
+    rm -f $ZONE_HINT.new
+    TEXT_ZONE="the time zone is UTC all the year and the clock keeps another time; $ZONE_HINT could not be written"
+    return 0
+  fi
+  TEXT_ZONE="the time zone is UTC all the year, and the clock of the computer is a whole number of quarter hours off the time from the internet, as a clock in local time is: the settings say once where the time zone is set ($ZONE_HINT)"
+}
+
 # the verdict kept: the first line of the file where it is a regular file of the storage (no link followed), else
 # nothing (as the init reads it)
 kept() {
@@ -199,6 +237,8 @@ fi
 echo "measured: $TEXT"
 trust_keep
 echo "the clock as read: $TEXT_TRUST"
+zone_hint
+[ -n "$TEXT_ZONE" ] && echo "$TEXT_ZONE"
 was=$(kept)
 if [ $VERDICT = none ]; then
   echo "nothing is kept, and nothing changes (kept: ${was:-nothing})"

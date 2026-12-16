@@ -86,6 +86,12 @@
 #                wait, or after a shorter one on a fault of the IOMMU for one of them), what is left translated and why, and what
 #                the screen says when it is not found (each USB device, three errors, USB4), on a /sys of files like the laptop of issue 35 (flash_test.sh,
 #                with the busybox of the initramfs), and kernel.iommu_group_type_locked set once it is mounted, before /flash/post-flash.sh; each of its 21 mutations must fail a check
+#   clockzone    (2.0) the time zone left at UTC on a computer whose clock keeps local time: zone_hint() of clock-measure
+#                (packages/sysutils/busybox/scripts) with the busybox of the image and time zones as POSIX TZ strings
+#                (clock_zone_test.sh: UTC with the clock 1 h ahead is said, 7 min or 0 is not, a zone with an offset
+#                is not), each of its 6 mutations must fail a check; and the question of the LibreELEC settings add-on
+#                (hades_clock.py of LibreELEC-settings-9441, with stand-ins for Kodi: clock_zone_notice_test.py) on the
+#                add-on of the recipe, and the same with 9441 reversed, which must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -93,7 +99,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              scripts netwait notreturned afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash
+#                                                              servicessettings flash clockzone
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -586,4 +592,37 @@ stage_flash() {
   done
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash" "$@"
+# (2.0) the time zone left at UTC on a clock in local time: the rule of clock-measure (clock_zone_test.sh, with the busybox
+# of the image) and the question of the settings add-on (clock_zone_notice_test.py), and the same without 9441
+stage_clockzone() {
+  local bb L v m T=$RG_W/le-clockzone S=$RG_W/clockzone CM=packages/sysutils/busybox/scripts/clock-measure
+  bb=$(busybox_of_image)
+  rg_le_tree "$T" $CM
+  if [ -z "$bb" ] || [ ! -f "$T/$CM" ]; then
+    rg_item clock-zone FAILED "no busybox of the image, or no clock-measure at $REGRESS_LE_REF"
+  else
+    L=$RG_W/logs/clock-zone.log
+    rg_log "$L" bash "$HERE/clock_zone_test.sh" "$bb" "$T/$CM"
+    v=$(rg_pass "$L" '^clock-zone: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+    rg_item clock-zone "$(rg_say "$v")" "$(rg_rest "$v")"
+    for m in M1 M2 M3 M4 M5 M6; do
+      if grep -a -q "^mutation $m caught" "$L"; then rg_item clock-zone.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
+      else rg_item clock-zone.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
+    done
+  fi
+  rg_fresh $S/src
+  addon_of_recipe $S/src clock-zone-notice || return 1
+  L=$RG_W/logs/clock-zone-notice.log
+  rg_log "$L" python3 -I "$HERE/clock_zone_notice_test.py" $S/src
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item clock-zone-notice "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9441 $S/without; then
+    L=$RG_W/logs/clock-zone-notice.without-9441.log
+    rg_log "$L" python3 -I "$HERE/clock_zone_notice_test.py" $S/without
+    [ "$(rg_exit $L)" != 0 ] && rg_item clock-zone-notice.without-9441 PASSED "it fails without 9441: $(rg_last $L | cut -c1-120)" ||
+      rg_item clock-zone-notice.without-9441 FAILED "it passes without 9441"
+  else rg_item clock-zone-notice.without-9441 FAILED "it does not reverse"; fi
+  rg_rm $S/without
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone" "$@"
