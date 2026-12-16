@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:00:32 +0000
+Subject: [PATCH] [Hades][logging] Leave header values out of curl and FFmpeg
+ debug lines
+
+With component logging of libcurl or of FFmpeg on, the debug log took
+every request as it went out: libcurl's debug callback wrote each
+header sent and received (Authorization, Cookie, an API key, Set-Cookie,
+the Location of a signed link), and FFmpeg's HTTP protocol wrote its
+request with its headers at debug level and the headers it received at
+trace level, which reach Kodi's callback as well.
+
+KODI::UTILS::LOG_PRIVACY::HttpLineForLog() writes a line of HTTP as the
+log does for the headers of the options of an address: a header with
+its value only where it describes the request, a request line with its
+target without the query, any other line as it is. Curl's HEADER_IN and
+HEADER_OUT lines go through it, and so do the lines of FFmpeg's
+"request: ", "HTTP reply header: " and "header='...'" messages of the
+http, https and httpproxy protocols; FFmpeg's other messages, its
+statistics among them, are written as before.
+
+What is sent is unchanged.
+---
+ xbmc/cores/FFmpeg.cpp        | 46 +++++++++++++++++++++++++++++++++---
+ xbmc/filesystem/CurlFile.cpp |  8 ++++++-
+ xbmc/utils/LogPrivacy.h      | 30 +++++++++++++++++++++++
+ 3 files changed, 80 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/FFmpeg.cpp b/xbmc/cores/FFmpeg.cpp
+index 2a2c864b07e3632b700a80b30fe38299c6d616b3..04b5cb5949c2cd3ae0abd817a19a681679e3c3d6 100644
+--- a/xbmc/cores/FFmpeg.cpp
++++ b/xbmc/cores/FFmpeg.cpp
+@@ -13,6 +13,7 @@
+ #include "settings/SettingsComponent.h"
+ #include "threads/CriticalSection.h"
+ #include "threads/Thread.h"
++#include "utils/LogPrivacy.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ 
+@@ -24,6 +25,7 @@ extern "C"
+ #include <cstring>
+ #include <map>
+ #include <mutex>
++#include <string_view>
+ 
+ static thread_local CFFmpegLog* CFFmpegLogTls;
+ 
+@@ -65,6 +67,37 @@ void CFFmpegLog::ClearLogLevel()
+ static CCriticalSection m_logSection;
+ std::map<const CThread*, std::string> g_logbuffer;
+ 
++namespace
++{
++/*!
++ * Hades: the messages of FFmpeg's HTTP protocol that carry the headers of a request or of its answer
++ * (at debug and trace level: "request: GET ..." with the headers sent, "HTTP reply header: ..." and
++ * "header='...'" with those received): their cookies and credentials stay out of the log, each
++ * line of them written as KODI::UTILS::LOG_PRIVACY::HttpLineForLog() writes a line of HTTP
++ */
++bool HttpHeaders(std::string_view item, std::string_view message)
++{
++  return (item == "http" || item == "https" || item == "httpproxy") &&
++         (message.starts_with("request: ") || message.starts_with("HTTP reply header: ") ||
++          message.starts_with("header='"));
++}
++
++std::string HttpHeadersLine(std::string_view line)
++{
++  for (const std::string_view lead : {std::string_view{"request: "}, std::string_view{"header='"}})
++  {
++    if (!line.starts_with(lead))
++      continue;
++    std::string_view rest = line.substr(lead.size());
++    const bool quoted = lead.ends_with('\'') && rest.ends_with('\'');
++    if (quoted)
++      rest.remove_suffix(1);
++    return std::string{lead} + KODI::UTILS::LOG_PRIVACY::HttpLineForLog(rest) + (quoted ? "'" : "");
++  }
++  return KODI::UTILS::LOG_PRIVACY::HttpLineForLog(line);
++}
++} // namespace
++
+ void ff_flush_avutil_log_buffers(void)
+ {
+   std::unique_lock lock(m_logSection);
+@@ -123,19 +156,26 @@ void ff_avutil_log(void* ptr, int level, const char* format, va_list va)
+ 
+   std::string message = StringUtils::FormatV(format, va);
+   std::string prefix = StringUtils::Format("ffmpeg[{}]: ", fmt::ptr(threadId));
++  std::string_view item;
+   if (avc)
+   {
+     if (avc->item_name)
+-      prefix += std::string("[") + avc->item_name(ptr) + "] ";
++      item = avc->item_name(ptr);
+     else if (avc->class_name)
+-      prefix += std::string("[") + avc->class_name + "] ";
++      item = avc->class_name;
++    if (!item.empty())
++      prefix += std::string("[") + std::string{item} + "] ";
+   }
++  const bool headers = HttpHeaders(item, message); // Hades
+ 
+   buffer += message;
+   int pos, start = 0;
+   while ((pos = buffer.find_first_of('\n', start)) >= 0)
+   {
+-    if (pos > start)
++    if (pos > start && headers)
++      CLog::Log(type, "{}{}", prefix,
++                HttpHeadersLine(std::string_view{buffer}.substr(start, pos - start)));
++    else if (pos > start)
+       CLog::Log(type, "{}{}", prefix, buffer.substr(start, pos - start));
+     start = pos+1;
+   }
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 869dd02ec4eed65671f1f2cd715dc83c6612812e..30a07f232c8a955a01d04c9ad09e88ef8d6d3555 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -143,7 +143,13 @@ extern "C" int debug_callback(CURL_HANDLE *handle, curl_infotype info, char *out
+ 
+   while (it != vecLines.end())
+   {
+-    CLog::Log(LOGDEBUG, "Curl::Debug - {}{}", infotype, (*it));
++    // Hades: a header with its value only where it cannot be a secret, a request without its query
++    // (KODI::UTILS::LOG_PRIVACY): the headers sent carry the Authorization and the cookies
++    if (info == CURLINFO_HEADER_IN || info == CURLINFO_HEADER_OUT)
++      CLog::Log(LOGDEBUG, "Curl::Debug - {}{}", infotype,
++                KODI::UTILS::LOG_PRIVACY::HttpLineForLog(*it));
++    else
++      CLog::Log(LOGDEBUG, "Curl::Debug - {}{}", infotype, (*it));
+     ++it;
+   }
+   return 0;
+diff --git a/xbmc/utils/LogPrivacy.h b/xbmc/utils/LogPrivacy.h
+index 6fda118c9d7f6c64136650bca76be89632ed8504..f4b7d451ed86bbc2e91aa0c08a80592bb3bb84ef 100644
+--- a/xbmc/utils/LogPrivacy.h
++++ b/xbmc/utils/LogPrivacy.h
+@@ -82,4 +82,34 @@ inline std::string WithoutQuery(std::string_view uri)
+     return std::string{uri};
+   return std::string{uri.substr(0, at)} + "?...";
+ }
++
++/*!
++ * \brief A line of an HTTP request or of its answer as the log writes it (the debug lines of libcurl
++ * and of FFmpeg's HTTP protocol, which carry the Authorization and the cookies sent)
++ *
++ * A header ("Name: value", its name before the first colon and without a space) with its value only
++ * where ValueIsPublic(); a request line ("GET /path?query HTTP/1.1") with its target WithoutQuery();
++ * any other line (a status line, a sentence) as it is. A '\r' at its end is left out.
++ */
++inline std::string HttpLineForLog(std::string_view line)
++{
++  if (!line.empty() && line.back() == '\r')
++    line.remove_suffix(1);
++  const std::size_t space = line.find(' ');
++  // (a pseudo-header of HTTP/2, ":authority: host", has its name after the first colon)
++  const std::size_t colon = line.find(':', !line.empty() && line.front() == ':' ? 1 : 0);
++  if (colon != std::string_view::npos && colon > 0 && colon < space)
++  {
++    const std::string_view name = line.substr(0, colon);
++    std::string_view value = line.substr(colon + 1);
++    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
++      value.remove_prefix(1);
++    return std::string{name} + ": " + std::string{ValueForLog(name, value)};
++  }
++  const std::size_t last = line.rfind(' ');
++  if (space != std::string_view::npos && last > space && line.substr(last + 1).starts_with("HTTP/"))
++    return std::string{line.substr(0, space + 1)} +
++           WithoutQuery(line.substr(space + 1, last - space - 1)) + std::string{line.substr(last)};
++  return std::string{line};
++}
+ } // namespace KODI::UTILS::LOG_PRIVACY
