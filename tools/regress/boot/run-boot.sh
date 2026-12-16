@@ -130,6 +130,11 @@
 #                with 9613 reversed; and what the init counts of the attempts on the boot partition (3 in a start, 10
 #                until a person says yes: confirm_init_test.sh, with the busybox of the initramfs, which runs the init),
 #                each of its 15 mutations must fail a check
+#   bootfonts    (2.0) the fonts of the theme of GRUB (packages/tools/grub/theme/hades/fonts) are what
+#                make-boot-theme.py makes of Jost and of Liberation Mono (the archive of liberation-fonts-ttf, checked
+#                against its PKG_SHA256): the theme made again and its fonts compared byte for byte, both ways
+#                (boot_fonts_test.py); a byte of a font changed on either side, a font less and a font more must each
+#                be seen. Needs Pillow and NumPy in the Python of the host
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -139,7 +144,7 @@
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
-#                                                              confirm
+#                                                              confirm bootfonts
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -862,4 +867,25 @@ stage_confirm() {
   rg_rm $S
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter confirm" "$@"
+# (2.0) the fonts of the theme of GRUB are what make-boot-theme.py makes of their sources (boot_fonts_test.py)
+stage_bootfonts() {
+  local L v T=$RG_W/le-bootfonts O=$RG_W/bootfonts P=packages/x11/font/liberation-fonts-ttf ver sha tb
+  if ! python3 -I -c 'import PIL, numpy' 2> /dev/null; then
+    rg_item boot-fonts NOT-RUN "no Pillow or NumPy in the Python of the host"; return 0
+  fi
+  rg_le_tree "$T" packages/tools/grub/theme packages/mediacenter/kodi/brand/src distributions/LibreELEC/splash
+  ver=$(rg_pkgvar $P PKG_VERSION); sha=$(rg_pkgvar $P PKG_SHA256)
+  tb=$(rg_source liberation-fonts-ttf "liberation-fonts-ttf-$ver.tar.gz")
+  if [ -z "$tb" ] || [ "$(sha256sum < "$tb" | cut -c1-64)" != "$sha" ]; then
+    rg_item boot-fonts FAILED "no liberation-fonts-ttf-$ver.tar.gz with PKG_SHA256 in REGRESS_SOURCES"; return 1
+  fi
+  rg_fresh "$O/lib"
+  tar -xzf "$tb" -C "$O/lib" --strip-components=1
+  L=$RG_W/logs/boot-fonts.log
+  rg_log "$L" python3 -I "$HERE/boot_fonts_test.py" "$T" "$O/lib" "$O/work"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item boot-fonts "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok; $(grep -c '^ok: mutation' $L) of 4 mutations caught)"
+  rg_rm "$O" "$T"
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter confirm bootfonts" "$@"
