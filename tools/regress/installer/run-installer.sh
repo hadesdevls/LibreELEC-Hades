@@ -17,8 +17,9 @@
 #            Authenticode signature, the request to shim, the immutable EFI variables, the system partition and the key
 #            slot of a write, read in passes; the check of an update) and the secret of the drive in the kernel's order
 #            (the two hashes of the kernel's tests, the list of drives, the map, the ext4 of the storage); what is said
-#            of a file, of an image that cannot start with Secure Boot, of a disk, and by forget and boot-next, never
-#            with a reason in English, in any language
+#            of a file, of an image that cannot start with Secure Boot, of a disk, by forget and boot-next, and of a
+#            drive that cannot be opened to be written or whose writing fails (in use, refused by a protection of the
+#            system, by the seal of LibreELEC Hades), never with a reason in English, in any language
 #   image    the same self-test with the Python of the image (the system tree of REGRESS_LE_BUILD), in a namespace of
 #            its own; NOT-RUN without REGRESS_LE_BUILD
 #   outside  installer_test.py: OpenSSL both ways, its keys against those of the tree and of the installer for Windows,
@@ -27,7 +28,8 @@
 #            failed checks written in it (sb-*: the signature as sbsign writes it, the order of the secret of the drive,
 #            the form of MokNew, the immutable flag put back; inside-*: a check of a disk inside the PC, or of what is
 #            written to it; forget-*, boot-*: the list of the drives of the PC, and the entry that it starts next;
-#            reason-*: a reason in English put back into what is said)
+#            open-*: why a drive cannot be opened to be written; reason-*: a reason in English put back into what is
+#            said)
 # The installer writes nothing outside the folder of its self-test, and the tests no drive. In QEMU against an image
 # (installer_qemu.sh, not a stage): it writes a USB drive that is then started, and updates it.
 # usage: run-installer.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)

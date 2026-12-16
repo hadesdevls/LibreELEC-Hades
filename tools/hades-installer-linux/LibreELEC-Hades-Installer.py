@@ -2530,11 +2530,7 @@ def command_write(args):
     again = [x for x in list_disks((path, os.path.abspath(__file__))) if x.name == d.name]
     if not again or not same_disk(again[0], d) or writable_problem(again[0], image.size):
         raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
-    try:
-        fd = os.open(d.path, os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
-    except OSError as e:
-        raise Stop(F('{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was '
-                     'written.', d.path, e.strerror))
+    fd = open_alone(d.path)
     try:
         capacity = struct.unpack('<Q', fcntl.ioctl(fd, BLKGETSIZE64, b'\0' * 8))[0]
         if capacity != d.size:
@@ -2553,7 +2549,7 @@ def command_write(args):
         except (KeyboardInterrupt, Cancelled):
             raise Stop(T('Stopped. The drive is left without a valid system: write it again.'))
         except OSError as e:
-            raise Stop(F('Writing failed: {0}. The drive is left without a valid system.', e))
+            raise write_failed(e)
         if job and written == back:
             sb_finish_write(fd, plan, job, efi_of_this_pc())
     finally:
@@ -2565,6 +2561,60 @@ def command_write(args):
                      'again, or use another drive.'))
     write_done(n, written, diag_on, job, inside(d))
     return 0
+
+
+# What the init of LibreELEC Hades leaves in /dev at a start that it seals (hades_seal_now): "sealed". Sealed, its kernel
+# lets no program write to a disk of the PC that was not made writable: it refused the open of such a disk with EACCES
+# ("hades-seal: refused (open)" in its log), and a Linux system without the seal wrote that same disk.
+SEAL_MARK = '/dev/.hades_seal'
+
+
+def hades_sealed():
+    '''Whether this system is a LibreELEC Hades whose start was sealed.'''
+    try:
+        with open(SEAL_MARK, encoding='utf-8', errors='replace') as f:
+            return f.read().strip() == 'sealed'
+    except OSError:
+        return False
+
+
+def open_problem(path, error, sealed):
+    '''What the person reads where the drive path cannot be opened to be written for this program alone (error: the
+    errno): in use (EBUSY); refused by something of this system that protects its disks (EACCES, EPERM, EROFS), and with
+    the seal of LibreELEC Hades (EACCES, sealed) what to do; or another reason. The reason of the system, in English,
+    goes to the log, never into what is said.'''
+    if error == errno.EBUSY:
+        # Translators: {0} is a drive (/dev/sdb)
+        said = F('{0} cannot be opened for itself alone: something still uses it. Nothing was written.', path)
+    elif error in (errno.EACCES, errno.EPERM, errno.EROFS):
+        # Translators: {0} is a drive (/dev/sdb)
+        said = F('This system does not let {0} be written: something in it that protects the disks refuses it, not this '
+                 'program. Nothing was written.', path)
+        if sealed and error == errno.EACCES:
+            # Translators: the seal is that of LibreELEC Hades (Seal, in its settings)
+            said = sentences(said, T('This system is LibreELEC Hades, and its seal refuses it: start the PC from another '
+                                     'Linux system to write this disk.'))
+    else:
+        # Translators: {0} is a drive (/dev/sdb)
+        said = F('{0} cannot be opened to be written. Nothing was written.', path)
+    return sentences(said, log_says_why())
+
+
+def open_alone(path, opener=os.open):
+    '''The drive path opened to be written, for this program alone (nothing mounted from it, nothing built on it); a
+    Stop where it cannot be (open_problem). opener: os.open, or the tests' own.'''
+    try:
+        return opener(path, os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
+    except OSError as e:
+        sealed = hades_sealed()
+        log(f'write: {path} not opened for writing alone: {e}' + ('; this LibreELEC Hades is sealed' if sealed else ''))
+        raise Stop(open_problem(path, e.errno, sealed))
+
+
+def write_failed(e):
+    '''The Stop where writing to the drive fails (e: the OSError); its reason, in English, goes to the log.'''
+    log(f'write: failed: {e}')
+    return Stop(sentences(T('Writing failed. The drive is left without a valid system.'), log_says_why()))
 
 
 def write_to_file(path, efi, image, plan, ids, patches, diag_on, job):
@@ -7943,6 +7993,11 @@ def selftest_reasons(t):
         mine = selftest_reasons_mine(d)
         t.check('forget, boot-next and a disk inside the PC that is not written: what the firmware or udev said, in English, '
                 'is never in what is said, in any language' + (': ' + '; '.join(mine[:3]) if mine else ''), not mine)
+        opened = selftest_reasons_open(d)
+        t.check('a drive that cannot be opened to be written, or whose writing fails: the reason of the system, in English, '
+                'is never in what is said, in any language; in use, refused by a protection of the system (sealed '
+                'LibreELEC Hades: from another Linux system, only then) and any other reason each a sentence of its own' +
+                (': ' + '; '.join(opened[:3]) if opened else ''), not opened)
     finally:
         LANGUAGE = kept
         shutil.rmtree(d, ignore_errors=True)
@@ -8398,6 +8453,54 @@ def selftest_reasons_mine(folder):
     return bad
 
 
+def selftest_reasons_open(folder):
+    '''What is said where a drive cannot be opened to be written (in use, refused, refused by the seal, another reason)
+    and where writing to it fails, in every language: [what carries the reason in English, or is not what it has to
+    be]; the language and the mark of the seal are left as they were.'''
+    global LANGUAGE, SEAL_MARK
+    kept, mark, bad = LANGUAGE, SEAL_MARK, []
+    # (no log for these: what is said is then the sentences alone, and a sentence of the seal follows that of the refusal)
+    logs = (_LOG[:], _LOG_PATH[:])
+    _LOG[:], _LOG_PATH[:] = [], []
+    sealed, other = os.path.join(folder, 'seal-sealed'), os.path.join(folder, 'seal-not')
+    _write(sealed, 'sealed\n')
+    _write(other, 'not sealed: the first start (fs-resize makes the storage, and restarts)\n')
+    # (errno, the mark of the seal, what is to be said: in use, refused, refused by the seal, another reason)
+    cases = ((errno.EBUSY, sealed, 'busy'), (errno.EACCES, other, 'refused'), (errno.EACCES, os.path.join(folder, 'none'),
+             'refused'), (errno.EPERM, sealed, 'refused'), (errno.EROFS, sealed, 'refused'), (errno.EACCES, sealed, 'seal'),
+             (errno.ENXIO, sealed, 'other'))
+    english = {'busy': 'something still uses it', 'refused': 'protects the disks', 'seal': 'from another Linux system',
+               'other': 'cannot be opened to be written'}
+    try:
+        for lang in LANGUAGES:
+            LANGUAGE = lang
+            said = {}
+            for error, seal, kind in cases:
+                SEAL_MARK = seal
+
+                def refuse(path, flags, error=error):
+                    raise OSError(error, os.strerror(error), path)
+                try:
+                    open_alone('/dev/sdz', refuse)
+                    text = ''
+                except Stop as e:
+                    text = str(e)
+                said.setdefault(kind, set()).add(text)
+                if not text or os.strerror(error) in text or '/dev/sdz' not in text or \
+                        (lang == 'en' and english[kind] not in text):
+                    bad.append(f'{lang} {errno.errorcode[error]}: {text[:80]!r}')
+            if any(len(texts) != 1 for texts in said.values()) or len({min(v) for v in said.values()}) != 4 or \
+                    not min(said['seal']).startswith(min(said['refused'])):
+                bad.append(f'{lang}: not one sentence for each kind ({ {k: len(v) for k, v in said.items()} })')
+            text = str(write_failed(OSError(errno.EIO, os.strerror(errno.EIO))))
+            if not text or os.strerror(errno.EIO) in text or (lang == 'en' and 'Writing failed.' not in text):
+                bad.append(f'{lang} writing: {text[:80]!r}')
+    finally:
+        LANGUAGE, SEAL_MARK = kept, mark
+        _LOG[:], _LOG_PATH[:] = logs
+    return bad
+
+
 def _efi_refused(efi, name, guid):
     '''Whether the variable name is refused before anything is written (this program does not write it).'''
     try:
@@ -8716,6 +8819,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Este PC no tiene ninguna unidad de LibreELEC Hades en su lista: no hay nada que olvidar.',
         'This program is for Linux.': 'Este programa es para Linux.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Este sistema no arrancó por UEFI, o no muestra las variables del firmware (efivarfs): no se pueden leer ni cambiar desde aquí.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Este sistema no deja escribir en {0}: lo impide algo suyo que protege los discos, no este programa. No se escribió nada.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Este sistema es LibreELEC Hades y su sellado lo impide: arranca el PC desde otro sistema Linux para escribir este disco.',
         'Unmounted {0}.': 'Desmontado {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Desconecta la unidad y arranca el PC desde ella (el menú de arranque del PC: F8, F11, F12 o Esc, según el fabricante). El primer arranque hace el almacenamiento tan grande como la unidad.',
         'UPDATE': 'ACTUALIZAR',
@@ -8731,7 +8836,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y la línea del kernel del diagnóstico como la tiene la imagen ({0} y {1} sitios, 8 de cada uno esperados): el sistema la enciende desde el arranque siguiente al primero.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y la línea del kernel del diagnóstico en sus 8 entradas (initcall_debug=1 log_buf_len=1M), desde el primer arranque.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Escribe una imagen en una unidad USB, una tarjeta de memoria o un disco dentro del PC que este sistema no use (lo borra entero); --diagnostics: con el diagnóstico encendido.',
-        'Writing failed: {0}. The drive is left without a valid system.': 'Falló la escritura: {0}. La unidad queda sin un sistema válido.',
+        'Writing failed. The drive is left without a valid system.': 'Falló la escritura. La unidad queda sin un sistema válido.',
         'Writing. Do not unplug the drive until this says it is done.': 'Escribiendo. No desconectes la unidad hasta que esto diga que ha terminado.',
         'Writing: {0}% ({1} / {2})': 'Escribiendo: {0} % ({1} / {2})',
         'yes': 'sí',
@@ -8739,7 +8844,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} no se puede instalar sobre el LibreELEC Hades de la unidad (es demasiado antigua para ella): escribe su imagen en su lugar ("write": borra la unidad).',
         '{0} cannot be mounted: {1}': 'No se puede montar {0}: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': 'No se puede abrir {0} en exclusiva ({1}): algo la sigue usando. No se escribió nada.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': 'No se puede abrir {0} en exclusiva: algo la sigue usando. No se escribió nada.',
+        '{0} cannot be opened to be written. Nothing was written.': 'No se puede abrir {0} para escribir en ella. No se escribió nada.',
         '{0} cannot be read as an image: {1}': '{0} no se puede leer como imagen: {1}',
         '{0} cannot be read: {1}': 'No se puede leer {0}: {1}',
         '{0} cannot be unmounted: {1}': 'No se puede desmontar {0}: {1}',
@@ -8948,6 +9054,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Dieser PC führt kein Laufwerk mit LibreELEC Hades: Es gibt nichts zu vergessen.',
         'This program is for Linux.': 'Dieses Programm ist für Linux.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Dieses System wurde nicht per UEFI gestartet oder zeigt die Variablen der Firmware nicht (efivarfs): Sie lassen sich von hier aus weder lesen noch ändern.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Dieses System lässt nicht zu, dass auf {0} geschrieben wird: Etwas darin, das die Datenträger schützt, verweigert es, nicht dieses Programm. Es wurde nichts geschrieben.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Dieses System ist LibreELEC Hades, und seine Versiegelung verweigert es: Starten Sie den PC von einem anderen Linux-System, um diesen Datenträger zu beschreiben.',
         'Unmounted {0}.': '{0} ausgehängt.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Ziehen Sie das Laufwerk ab und starten Sie den PC davon (das Bootmenü des PCs: F8, F11, F12 oder Esc, je nach Hersteller). Beim ersten Start wird der Speicher so groß wie das Laufwerk.',
         'UPDATE': 'AKTUALISIEREN',
@@ -8963,7 +9071,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Bei eingeschalteter Diagnose: die Datei DIAG-ON.TXT und die Kernelzeile der Diagnose, wie das Abbild sie hat ({0} und {1} Stellen, erwartet waren je 8): Das System schaltet sie ab dem Start nach dem ersten ein.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Bei eingeschalteter Diagnose: die Datei DIAG-ON.TXT und die Kernelzeile der Diagnose in seinen 8 Einträgen (initcall_debug=1 log_buf_len=1M), vom allerersten Start an.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Schreibt ein Abbild auf ein USB-Laufwerk, eine Speicherkarte oder einen Datenträger im PC, den dieses System nicht verwendet (und löscht ihn dabei ganz); --diagnostics: mit eingeschalteter Diagnose.',
-        'Writing failed: {0}. The drive is left without a valid system.': 'Das Schreiben ist fehlgeschlagen: {0}. Das Laufwerk bleibt ohne gültiges System zurück.',
+        'Writing failed. The drive is left without a valid system.': 'Das Schreiben ist fehlgeschlagen. Das Laufwerk bleibt ohne gültiges System zurück.',
         'Writing. Do not unplug the drive until this says it is done.': 'Es wird geschrieben. Ziehen Sie das Laufwerk nicht ab, bis hier steht, dass es fertig ist.',
         'Writing: {0}% ({1} / {2})': 'Schreiben: {0} % ({1} / {2})',
         'yes': 'ja',
@@ -8971,7 +9079,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} kann nicht über das LibreELEC Hades auf dem Laufwerk installiert werden (dieses ist dafür zu alt): Schreiben Sie stattdessen sein Abbild („write“: Das Laufwerk wird gelöscht).',
         '{0} cannot be mounted: {1}': '{0} kann nicht eingehängt werden: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '{0} kann nicht exklusiv geöffnet werden ({1}): Etwas verwendet es noch. Es wurde nichts geschrieben.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '{0} kann nicht exklusiv geöffnet werden: Etwas verwendet es noch. Es wurde nichts geschrieben.',
+        '{0} cannot be opened to be written. Nothing was written.': '{0} kann nicht zum Schreiben geöffnet werden. Es wurde nichts geschrieben.',
         '{0} cannot be read as an image: {1}': '{0} kann nicht als Abbild gelesen werden: {1}',
         '{0} cannot be read: {1}': '{0} kann nicht gelesen werden: {1}',
         '{0} cannot be unmounted: {1}': '{0} kann nicht ausgehängt werden: {1}',
@@ -9180,6 +9289,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': "Ce PC ne liste aucun lecteur LibreELEC Hades\xa0: il n'y a rien à oublier.",
         'This program is for Linux.': 'Ce programme est pour Linux.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': "Ce système n'a pas démarré en UEFI, ou il ne montre pas les variables du microprogramme (efivarfs)\xa0: on ne peut ni les lire ni les modifier d'ici.",
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': "Ce système ne laisse pas écrire sur {0}\xa0: quelque chose en lui qui protège les disques le refuse, pas ce programme. Rien n'a été écrit.",
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Ce système est LibreELEC Hades, et son scellement le refuse\xa0: démarrez le PC depuis un autre système Linux pour écrire sur ce disque.',
         'Unmounted {0}.': '{0} démonté.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Débranchez le lecteur et démarrez le PC dessus (le menu de démarrage du PC\xa0: F8, F11, F12 ou Échap, selon le fabricant). Au premier démarrage, le stockage prend la taille du lecteur.',
         'UPDATE': 'METTRE À JOUR',
@@ -9195,7 +9306,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': "Avec les diagnostics activés\xa0: le fichier DIAG-ON.TXT, et la ligne de noyau des diagnostics telle que l'image l'a ({0} et {1} emplacements, 8 de chaque attendus)\xa0: le système l'active à partir du démarrage qui suit le premier.",
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Avec les diagnostics activés\xa0: le fichier DIAG-ON.TXT, et la ligne de noyau des diagnostics sur ses 8 entrées (initcall_debug=1 log_buf_len=1M), dès le tout premier démarrage.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': "Écrit une image sur un lecteur USB, une carte mémoire ou un disque interne du PC que ce système n'utilise pas (en l'effaçant entièrement)\xa0; --diagnostics\xa0: avec les diagnostics activés.",
-        'Writing failed: {0}. The drive is left without a valid system.': "L'écriture a échoué\xa0: {0}. Le lecteur reste sans système valide.",
+        'Writing failed. The drive is left without a valid system.': "L'écriture a échoué. Le lecteur reste sans système valide.",
         'Writing. Do not unplug the drive until this says it is done.': "Écriture en cours. Ne débranchez pas le lecteur avant que ce message indique que c'est terminé.",
         'Writing: {0}% ({1} / {2})': 'Écriture\xa0: {0}\xa0% ({1} / {2})',
         'yes': 'oui',
@@ -9203,7 +9314,8 @@ TEXTS = {
         '{0} B': '{0} o',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} ne peut pas être installé par-dessus le LibreELEC Hades du lecteur (il est trop ancien pour cela)\xa0: écrivez plutôt son image («\xa0write\xa0»\xa0: cela efface le lecteur).',
         '{0} cannot be mounted: {1}': '{0} ne peut pas être monté\xa0: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': "{0} ne peut pas être ouvert pour lui seul ({1})\xa0: quelque chose l'utilise encore. Rien n'a été écrit.",
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': "{0} ne peut pas être ouvert pour lui seul\xa0: quelque chose l'utilise encore. Rien n'a été écrit.",
+        '{0} cannot be opened to be written. Nothing was written.': "{0} ne peut pas être ouvert en écriture. Rien n'a été écrit.",
         '{0} cannot be read as an image: {1}': '{0} ne peut pas être lu comme une image\xa0: {1}',
         '{0} cannot be read: {1}': '{0} ne peut pas être lu : {1}',
         '{0} cannot be unmounted: {1}': '{0} ne peut pas être démonté\xa0: {1}',
@@ -9412,6 +9524,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': "Questo PC non elenca nessuna unità di LibreELEC Hades: non c'è niente da dimenticare.",
         'This program is for Linux.': 'Questo programma è per Linux.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Questo sistema non si è avviato tramite UEFI, oppure non mostra le variabili del firmware (efivarfs): da qui non si possono né leggere né modificare.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Questo sistema non consente di scrivere su {0}: lo rifiuta qualcosa al suo interno che protegge i dischi, non questo programma. Non è stato scritto nulla.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Questo sistema è LibreELEC Hades e il suo sigillo lo rifiuta: avvia il PC da un altro sistema Linux per scrivere su questo disco.',
         'Unmounted {0}.': '{0} smontato.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': "Scollega l'unità e avvia il PC da essa (il menu di avvio del PC: F8, F11, F12 o Esc, a seconda del produttore). Il primo avvio rende l'archivio grande quanto l'unità.",
         'UPDATE': 'AGGIORNA',
@@ -9427,7 +9541,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': "Con la diagnostica attiva: il file DIAG-ON.TXT e la riga del kernel della diagnostica come l'ha l'immagine ({0} e {1} posizioni, 8 di ciascuna previste): il sistema la attiva dall'avvio successivo al primo.",
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Con la diagnostica attiva: il file DIAG-ON.TXT e la riga del kernel della diagnostica sulle sue 8 voci (initcall_debug=1 log_buf_len=1M), fin dal primissimo avvio.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': "Scrive un'immagine su un'unità USB, una scheda di memoria o un disco interno del PC che questo sistema non usa (lo cancella per intero); --diagnostics: con la diagnostica attiva.",
-        'Writing failed: {0}. The drive is left without a valid system.': "Scrittura non riuscita: {0}. L'unità resta senza un sistema valido.",
+        'Writing failed. The drive is left without a valid system.': "Scrittura non riuscita. L'unità resta senza un sistema valido.",
         'Writing. Do not unplug the drive until this says it is done.': "Scrittura in corso. Non scollegare l'unità finché non dice che è finita.",
         'Writing: {0}% ({1} / {2})': 'Scrittura: {0}% ({1} / {2})',
         'yes': 'sì',
@@ -9435,7 +9549,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': "{0} non può essere installato sopra il LibreELEC Hades dell'unità (è troppo vecchio): scrivi invece la sua immagine («write»: cancella l'unità).",
         '{0} cannot be mounted: {1}': '{0} non può essere montato: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '{0} non può essere aperto per sé solo ({1}): qualcosa lo usa ancora. Non è stato scritto nulla.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '{0} non può essere aperto per sé solo: qualcosa lo usa ancora. Non è stato scritto nulla.',
+        '{0} cannot be opened to be written. Nothing was written.': '{0} non può essere aperto in scrittura. Non è stato scritto nulla.',
         '{0} cannot be read as an image: {1}': '{0} non può essere letto come immagine: {1}',
         '{0} cannot be read: {1}': 'Impossibile leggere {0}: {1}',
         '{0} cannot be unmounted: {1}': '{0} non può essere smontato: {1}',
@@ -9644,6 +9759,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Este PC não lista nenhuma unidade do LibreELEC Hades: não há nada para esquecer.',
         'This program is for Linux.': 'Este programa é para Linux.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Este sistema não iniciou por UEFI, ou não mostra as variáveis do firmware (efivarfs): não é possível lê-las nem alterá-las daqui.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Este sistema não deixa gravar em {0}: algo nele que protege os discos recusa isso, não este programa. Nada foi gravado.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Este sistema é o LibreELEC Hades, e o selo dele recusa isso: inicie o PC por outro sistema Linux para gravar este disco.',
         'Unmounted {0}.': '{0} desmontado.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Desconecte a unidade e inicie o PC por ela (o menu de inicialização do PC: F8, F11, F12 ou Esc, conforme o fabricante). A primeira inicialização deixa o armazenamento do tamanho da unidade.',
         'UPDATE': 'ATUALIZAR',
@@ -9659,7 +9776,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Com o diagnóstico ativado: o arquivo DIAG-ON.TXT e a linha do kernel do diagnóstico como a imagem a tem ({0} e {1} lugares, eram esperados 8 de cada): o sistema a ativa a partir da inicialização seguinte à primeira.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Com o diagnóstico ativado: o arquivo DIAG-ON.TXT e a linha do kernel do diagnóstico nas 8 entradas dela (initcall_debug=1 log_buf_len=1M), desde a primeiríssima inicialização.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Grava uma imagem em uma unidade USB, em um cartão de memória ou em um disco interno do PC que este sistema não usa (apagando-o por inteiro); --diagnostics: com o diagnóstico ativado.',
-        'Writing failed: {0}. The drive is left without a valid system.': 'Falha na gravação: {0}. A unidade ficou sem um sistema válido.',
+        'Writing failed. The drive is left without a valid system.': 'Falha na gravação. A unidade ficou sem um sistema válido.',
         'Writing. Do not unplug the drive until this says it is done.': 'Gravando. Não desconecte a unidade até isto dizer que terminou.',
         'Writing: {0}% ({1} / {2})': 'Gravação: {0}% ({1} / {2})',
         'yes': 'sim',
@@ -9667,7 +9784,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': 'A versão {0} não pode ser instalada sobre o LibreELEC Hades da unidade (ela é antiga demais para isso): grave a imagem dela em vez disso ("write": apaga a unidade).',
         '{0} cannot be mounted: {1}': '{0} não pode ser montado: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '{0} não pode ser aberto só para si ({1}): algo ainda o usa. Nada foi gravado.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '{0} não pode ser aberto só para si: algo ainda o usa. Nada foi gravado.',
+        '{0} cannot be opened to be written. Nothing was written.': '{0} não pode ser aberto para gravação. Nada foi gravado.',
         '{0} cannot be read as an image: {1}': '{0} não pode ser lido como imagem: {1}',
         '{0} cannot be read: {1}': 'Não é possível ler {0}: {1}',
         '{0} cannot be unmounted: {1}': '{0} não pode ser desmontado: {1}',
@@ -9876,6 +9994,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Este PC não lista nenhuma unidade do LibreELEC Hades: não há nada para esquecer.',
         'This program is for Linux.': 'Este programa é para Linux.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Este sistema não arrancou por UEFI, ou não mostra as variáveis do firmware (efivarfs): não é possível lê-las nem alterá-las a partir daqui.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Este sistema não deixa gravar em {0}: algo nele que protege os discos recusa-o, não este programa. Não foi gravado nada.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Este sistema é o LibreELEC Hades, e o selo dele recusa-o: inicie o PC a partir de outro sistema Linux para gravar este disco.',
         'Unmounted {0}.': '{0} desmontado.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Retire a unidade e arranque o PC a partir dela (o menu de arranque do PC: F8, F11, F12 ou Esc, consoante o fabricante). O primeiro arranque dá ao armazenamento o tamanho da unidade.',
         'UPDATE': 'ATUALIZAR',
@@ -9891,7 +10011,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Com os diagnósticos ativados: o ficheiro DIAG-ON.TXT e a linha do kernel dos diagnósticos tal como a imagem a tem ({0} e {1} sítios, eram esperados 8 de cada): o sistema ativa-a a partir do arranque seguinte ao primeiro.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Com os diagnósticos ativados: o ficheiro DIAG-ON.TXT e a linha do kernel dos diagnósticos nas 8 entradas dela (initcall_debug=1 log_buf_len=1M), desde o primeiríssimo arranque.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Grava uma imagem numa unidade USB, num cartão de memória ou num disco interno do PC que este sistema não usa (apagando-o por inteiro); --diagnostics: com os diagnósticos ativados.',
-        'Writing failed: {0}. The drive is left without a valid system.': 'A gravação falhou: {0}. A unidade ficou sem um sistema válido.',
+        'Writing failed. The drive is left without a valid system.': 'A gravação falhou. A unidade ficou sem um sistema válido.',
         'Writing. Do not unplug the drive until this says it is done.': 'A gravar. Não retire a unidade até isto dizer que terminou.',
         'Writing: {0}% ({1} / {2})': 'Gravação: {0}% ({1} / {2})',
         'yes': 'sim',
@@ -9899,7 +10019,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': 'A versão {0} não pode ser instalada sobre o LibreELEC Hades da unidade (é demasiado antiga para isso): grave antes a imagem dela ("write": apaga a unidade).',
         '{0} cannot be mounted: {1}': '{0} não pode ser montado: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '{0} não pode ser aberto só para si ({1}): algo ainda o usa. Não foi gravado nada.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '{0} não pode ser aberto só para si: algo ainda o usa. Não foi gravado nada.',
+        '{0} cannot be opened to be written. Nothing was written.': '{0} não pode ser aberto para gravação. Não foi gravado nada.',
         '{0} cannot be read as an image: {1}': '{0} não pode ser lido como imagem: {1}',
         '{0} cannot be read: {1}': 'Não é possível ler {0}: {1}',
         '{0} cannot be unmounted: {1}': '{0} não pode ser desmontado: {1}',
@@ -10108,6 +10229,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Deze pc heeft geen enkel station met LibreELEC Hades in zijn lijst: er is niets te vergeten.',
         'This program is for Linux.': 'Dit programma is voor Linux.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Dit systeem is niet via UEFI gestart, of toont de variabelen van de firmware niet (efivarfs): ze zijn van hieruit niet te lezen of te wijzigen.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Dit systeem laat niet toe dat naar {0} wordt geschreven: iets erin dat de schijven beschermt weigert het, niet dit programma. Er is niets geschreven.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Dit systeem is LibreELEC Hades en zijn verzegeling weigert het: start de pc vanaf een ander Linux-systeem om naar deze schijf te schrijven.',
         'Unmounted {0}.': '{0} ontkoppeld.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Koppel het station los en start de pc ervan (het opstartmenu van de pc: F8, F11, F12 of Esc, afhankelijk van de fabrikant). Bij de eerste start wordt de opslag zo groot als het station.',
         'UPDATE': 'BIJWERKEN',
@@ -10123,7 +10246,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Met de diagnose aan: het bestand DIAG-ON.TXT, en de kernelregel van de diagnose zoals het image die heeft ({0} en {1} plaatsen, 8 van elk verwacht): het systeem schakelt die in vanaf de start na de eerste.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Met de diagnose aan: het bestand DIAG-ON.TXT, en de kernelregel van de diagnose in de 8 items (initcall_debug=1 log_buf_len=1M), vanaf de allereerste start.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Schrijft een image naar een USB-station, een geheugenkaart of een schijf in de pc die dit systeem niet gebruikt (en wist die helemaal); --diagnostics: met de diagnose aan.',
-        'Writing failed: {0}. The drive is left without a valid system.': 'Schrijven mislukt: {0}. Het station heeft geen geldig systeem meer.',
+        'Writing failed. The drive is left without a valid system.': 'Schrijven mislukt. Het station heeft geen geldig systeem meer.',
         'Writing. Do not unplug the drive until this says it is done.': 'Bezig met schrijven. Koppel het station niet los voordat hier staat dat het klaar is.',
         'Writing: {0}% ({1} / {2})': 'Schrijven: {0}% ({1} / {2})',
         'yes': 'ja',
@@ -10131,7 +10254,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} kan niet over de LibreELEC Hades op het station heen worden geïnstalleerd (het is er te oud voor): schrijf in plaats daarvan het image ervan ("write": het wist het station).',
         '{0} cannot be mounted: {1}': '{0} kan niet worden aangekoppeld: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '{0} kan niet voor zichzelf alleen worden geopend ({1}): iets gebruikt het nog. Er is niets geschreven.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '{0} kan niet voor zichzelf alleen worden geopend: iets gebruikt het nog. Er is niets geschreven.',
+        '{0} cannot be opened to be written. Nothing was written.': '{0} kan niet worden geopend om te schrijven. Er is niets geschreven.',
         '{0} cannot be read as an image: {1}': '{0} kan niet als image worden gelezen: {1}',
         '{0} cannot be read: {1}': '{0} kan niet worden gelezen: {1}',
         '{0} cannot be unmounted: {1}': '{0} kan niet worden ontkoppeld: {1}',
@@ -10340,6 +10464,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Ten komputer nie ma na liście żadnego napędu z LibreELEC Hades: nie ma czego zapominać.',
         'This program is for Linux.': 'Ten program jest dla Linuksa.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Ten system nie uruchomił się przez UEFI albo nie pokazuje zmiennych oprogramowania układowego (efivarfs): nie da się ich stąd odczytać ani zmienić.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Ten system nie pozwala zapisać {0}: odmawia tego coś w nim, co chroni dyski, a nie ten program. Nic nie zostało zapisane.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Ten system to LibreELEC Hades i jego pieczęć na to nie pozwala: uruchom komputer z innego systemu Linux, aby zapisać ten dysk.',
         'Unmounted {0}.': 'Odmontowano {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Odłącz napęd i uruchom z niego komputer (menu rozruchowe komputera: F8, F11, F12 lub Esc, zależnie od producenta). Pierwszy start powiększa magazyn do rozmiaru napędu.',
         'UPDATE': 'AKTUALIZUJ',
@@ -10355,7 +10481,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Z włączoną diagnostyką: plik DIAG-ON.TXT i wiersz jądra diagnostyki taki, jaki ma obraz ({0} i {1} miejsc, oczekiwano po 8): system włącza ją od startu po pierwszym.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Z włączoną diagnostyką: plik DIAG-ON.TXT i wiersz jądra diagnostyki w jego 8 pozycjach (initcall_debug=1 log_buf_len=1M), od samego pierwszego startu.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Zapisuje obraz na napędzie USB, karcie pamięci lub dysku wewnątrz komputera, którego ten system nie używa (wymazuje go w całości); --diagnostics: z włączoną diagnostyką.',
-        'Writing failed: {0}. The drive is left without a valid system.': 'Zapis nie powiódł się: {0}. Napęd został bez prawidłowego systemu.',
+        'Writing failed. The drive is left without a valid system.': 'Zapis nie powiódł się. Napęd został bez prawidłowego systemu.',
         'Writing. Do not unplug the drive until this says it is done.': 'Zapisywanie. Nie odłączaj napędu, dopóki nie pojawi się informacja, że skończono.',
         'Writing: {0}% ({1} / {2})': 'Zapis: {0}% ({1} / {2})',
         'yes': 'tak',
@@ -10363,7 +10489,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} nie można zainstalować na LibreELEC Hades na napędzie (jest dla niego za stary): zamiast tego zapisz jego obraz („write”: wymazuje napęd).',
         '{0} cannot be mounted: {1}': 'Nie można zamontować {0}: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': 'Nie można otworzyć {0} na wyłączność ({1}): coś jeszcze go używa. Nic nie zostało zapisane.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': 'Nie można otworzyć {0} na wyłączność: coś jeszcze go używa. Nic nie zostało zapisane.',
+        '{0} cannot be opened to be written. Nothing was written.': 'Nie można otworzyć {0} do zapisu. Nic nie zostało zapisane.',
         '{0} cannot be read as an image: {1}': 'Nie można odczytać {0} jako obrazu: {1}',
         '{0} cannot be read: {1}': 'Nie można odczytać {0}: {1}',
         '{0} cannot be unmounted: {1}': 'Nie można odmontować {0}: {1}',
@@ -10572,6 +10699,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'В списке этого компьютера нет ни одного накопителя с LibreELEC Hades: забывать нечего.',
         'This program is for Linux.': 'Эта программа предназначена для Linux.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Эта система запущена не через UEFI или не показывает переменные микропрограммы (efivarfs): отсюда их нельзя ни прочитать, ни изменить.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Эта система не даёт записать {0}: это запрещает её защита дисков, а не эта программа. Ничего не записано.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Эта система — LibreELEC Hades, и её печать это запрещает: запустите компьютер с другой системы Linux, чтобы записать этот диск.',
         'Unmounted {0}.': 'Размонтировано {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Отключите накопитель и запустите с него компьютер (меню загрузки компьютера: F8, F11, F12 или Esc, в зависимости от производителя). При первом запуске хранилище становится размером с накопитель.',
         'UPDATE': 'ОБНОВИТЬ',
@@ -10587,7 +10716,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'С включённой диагностикой: файл DIAG-ON.TXT и строка ядра диагностики, как она есть в образе ({0} и {1} мест, ожидалось по 8): система включает её с запуска после первого.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'С включённой диагностикой: файл DIAG-ON.TXT и строка ядра диагностики в его 8 пунктах (initcall_debug=1 log_buf_len=1M), с самого первого запуска.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Записывает образ на USB-накопитель, карту памяти или диск внутри компьютера, который эта система не использует (стирая его целиком); --diagnostics: с включённой диагностикой.',
-        'Writing failed: {0}. The drive is left without a valid system.': 'Запись не удалась: {0}. На накопителе нет допустимой системы.',
+        'Writing failed. The drive is left without a valid system.': 'Запись не удалась. На накопителе нет допустимой системы.',
         'Writing. Do not unplug the drive until this says it is done.': 'Идёт запись. Не отключайте накопитель, пока здесь не будет сказано, что всё готово.',
         'Writing: {0}% ({1} / {2})': 'Запись: {0}% ({1} / {2})',
         'yes': 'да',
@@ -10595,7 +10724,8 @@ TEXTS = {
         '{0} B': '{0} Б',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} нельзя установить поверх LibreELEC Hades на накопителе (он для этого слишком стар): вместо этого запишите его образ («write»: он стирает накопитель).',
         '{0} cannot be mounted: {1}': '{0} не удаётся смонтировать: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '{0} не удаётся открыть в монопольном режиме ({1}): что-то ещё его использует. Ничего не записано.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '{0} не удаётся открыть в монопольном режиме: что-то ещё его использует. Ничего не записано.',
+        '{0} cannot be opened to be written. Nothing was written.': '{0} не удаётся открыть для записи. Ничего не записано.',
         '{0} cannot be read as an image: {1}': '{0} не удаётся прочитать как образ: {1}',
         '{0} cannot be read: {1}': 'Не удаётся прочитать {0}: {1}',
         '{0} cannot be unmounted: {1}': '{0} не удаётся размонтировать: {1}',
@@ -10804,6 +10934,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'Bu bilgisayarın listesinde LibreELEC Hades olan hiçbir sürücü yok: unutulacak bir şey yok.',
         'This program is for Linux.': 'Bu program Linux içindir.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'Bu sistem UEFI ile başlamadı ya da bellenimin değişkenlerini göstermiyor (efivarfs): buradan okunamaz ve değiştirilemezler.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'Bu sistem {0} üzerine yazılmasına izin vermiyor: bunu bu program değil, sistemde diskleri koruyan bir şey reddediyor. Hiçbir şey yazılmadı.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'Bu sistem LibreELEC Hades ve mührü bunu reddediyor: bu diske yazmak için bilgisayarı başka bir Linux sisteminden başlatın.',
         'Unmounted {0}.': '{0} bağlantısı kesildi.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Sürücüyü çıkarın ve bilgisayarı ondan başlatın (bilgisayarın önyükleme menüsü: üreticiye göre F8, F11, F12 veya Esc). İlk başlatma depoyu sürücü kadar büyük yapar.',
         'UPDATE': 'GÜNCELLE',
@@ -10819,7 +10951,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Tanılama açık: DIAG-ON.TXT dosyası ve tanılamanın çekirdek satırı görüntüdeki haliyle ({0} ve {1} yerde, her birinden 8 bekleniyordu): sistem onu ilk başlatmadan sonraki başlatmadan itibaren açar.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Tanılama açık: DIAG-ON.TXT dosyası ve tanılamanın çekirdek satırı 8 girdisinde (initcall_debug=1 log_buf_len=1M), en ilk başlatmadan itibaren.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'Bir görüntüyü USB sürücüye, bellek kartına veya bilgisayarın içinde bu sistemin kullanmadığı bir diske yazar (tamamen siler); --diagnostics: tanılama açık olarak.',
-        'Writing failed: {0}. The drive is left without a valid system.': 'Yazma başarısız oldu: {0}. Sürücüde geçerli bir sistem kalmadı.',
+        'Writing failed. The drive is left without a valid system.': 'Yazma başarısız oldu. Sürücüde geçerli bir sistem kalmadı.',
         'Writing. Do not unplug the drive until this says it is done.': 'Yazılıyor. Burada bittiği yazana kadar sürücüyü çıkarmayın.',
         'Writing: {0}% ({1} / {2})': 'Yazılıyor: %{0} ({1} / {2})',
         'yes': 'evet',
@@ -10827,7 +10959,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0}, sürücüdeki LibreELEC Hades\'in üzerine yüklenemez (ona göre çok eski): bunun yerine görüntüsünü yazın ("write": sürücüyü siler).',
         '{0} cannot be mounted: {1}': '{0} bağlanamıyor: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '{0} yalnızca kendisi için açılamıyor ({1}): bir şey hâlâ kullanıyor. Hiçbir şey yazılmadı.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '{0} yalnızca kendisi için açılamıyor: bir şey hâlâ kullanıyor. Hiçbir şey yazılmadı.',
+        '{0} cannot be opened to be written. Nothing was written.': '{0} yazmak için açılamıyor. Hiçbir şey yazılmadı.',
         '{0} cannot be read as an image: {1}': '{0} görüntü olarak okunamıyor: {1}',
         '{0} cannot be read: {1}': '{0} okunamıyor: {1}',
         '{0} cannot be unmounted: {1}': '{0} bağlantısı kesilemiyor: {1}',
@@ -11036,6 +11169,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': '这台电脑的列表中没有任何 LibreELEC Hades 驱动器：没有可忘记的内容。',
         'This program is for Linux.': '此程序适用于 Linux。',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': '此系统不是通过 UEFI 启动的，或者没有显示固件变量（efivarfs）：无法从这里读取或更改它们。',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': '此系统不允许写入 {0}：拒绝的是系统中保护磁盘的机制，而不是本程序。未写入任何内容。',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': '此系统是 LibreELEC Hades，它的封印拒绝了此操作：请从另一个 Linux 系统启动电脑来写入此磁盘。',
         'Unmounted {0}.': '已卸载 {0}。',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': '拔出驱动器，并从它启动电脑（电脑的引导菜单：F8、F11、F12 或 Esc，视厂商而定）。首次启动会把存储扩大到驱动器的大小。',
         'UPDATE': '更新',
@@ -11051,7 +11186,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': '已开启诊断：文件 DIAG-ON.TXT，以及镜像中的诊断内核行（{0} 处和 {1} 处，各应有 8 处）：系统从第一次启动之后就会开启它。',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': '已开启诊断：文件 DIAG-ON.TXT，以及其 8 个条目上的诊断内核行（initcall_debug=1 log_buf_len=1M），从第一次启动起就生效。',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': '把镜像写入 USB 驱动器、存储卡或此系统未使用的电脑内部磁盘（会将其整个清除）；--diagnostics：开启诊断。',
-        'Writing failed: {0}. The drive is left without a valid system.': '写入失败：{0}。驱动器上没有有效的系统。',
+        'Writing failed. The drive is left without a valid system.': '写入失败。驱动器上没有有效的系统。',
         'Writing. Do not unplug the drive until this says it is done.': '正在写入。在这里显示完成之前，请不要拔出驱动器。',
         'Writing: {0}% ({1} / {2})': '正在写入：{0}%（{1} / {2}）',
         'yes': '是',
@@ -11059,7 +11194,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '无法把 {0} 安装到驱动器上的 LibreELEC Hades 之上（驱动器上的版本太旧）：请改为写入它的镜像（“write”：它会清除驱动器）。',
         '{0} cannot be mounted: {1}': '无法挂载 {0}：{1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '无法单独打开 {0}（{1}）：仍有其他东西在使用它。未写入任何内容。',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '无法单独打开 {0}：仍有其他东西在使用它。未写入任何内容。',
+        '{0} cannot be opened to be written. Nothing was written.': '无法打开 {0} 进行写入。未写入任何内容。',
         '{0} cannot be read as an image: {1}': '无法将 {0} 作为镜像读取：{1}',
         '{0} cannot be read: {1}': '无法读取 {0}：{1}',
         '{0} cannot be unmounted: {1}': '无法卸载 {0}：{1}',
@@ -11268,6 +11404,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': '這台電腦的清單中沒有任何 LibreELEC Hades 磁碟機：沒有可遺忘的內容。',
         'This program is for Linux.': '此程式適用於 Linux。',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': '此系統不是透過 UEFI 啟動的，或沒有顯示韌體變數（efivarfs）：無法從這裡讀取或變更它們。',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': '此系統不允許寫入 {0}：拒絕的是系統中保護磁碟的機制，而不是本程式。未寫入任何內容。',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': '此系統是 LibreELEC Hades，它的封印拒絕了此操作：請從另一個 Linux 系統啟動電腦來寫入此磁碟。',
         'Unmounted {0}.': '已卸載 {0}。',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': '拔除磁碟機，並從它啟動電腦（電腦的開機選單：F8、F11、F12 或 Esc，視廠商而定）。第一次啟動會把儲存空間擴大到磁碟機的大小。',
         'UPDATE': '更新',
@@ -11283,7 +11421,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': '已開啟診斷：檔案 DIAG-ON.TXT，以及映像檔中的診斷核心行（{0} 處與 {1} 處，各應有 8 處）：系統從第一次啟動之後就會開啟它。',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': '已開啟診斷：檔案 DIAG-ON.TXT，以及其 8 個項目上的診斷核心行（initcall_debug=1 log_buf_len=1M），從第一次啟動起就生效。',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': '將映像檔寫入 USB 磁碟機、記憶卡或此系統未使用的電腦內部磁碟（會將其整個清除）；--diagnostics：開啟診斷。',
-        'Writing failed: {0}. The drive is left without a valid system.': '寫入失敗：{0}。磁碟機上沒有有效的系統。',
+        'Writing failed. The drive is left without a valid system.': '寫入失敗。磁碟機上沒有有效的系統。',
         'Writing. Do not unplug the drive until this says it is done.': '正在寫入。在這裡顯示完成之前，請不要拔除磁碟機。',
         'Writing: {0}% ({1} / {2})': '正在寫入：{0}%（{1} / {2}）',
         'yes': '是',
@@ -11291,7 +11429,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '無法把 {0} 安裝到磁碟機上的 LibreELEC Hades 之上（磁碟機上的版本太舊）：請改為寫入它的映像檔（「write」：它會清除磁碟機）。',
         '{0} cannot be mounted: {1}': '無法掛載 {0}：{1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '無法單獨開啟 {0}（{1}）：仍有其他東西在使用它。未寫入任何內容。',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '無法單獨開啟 {0}：仍有其他東西在使用它。未寫入任何內容。',
+        '{0} cannot be opened to be written. Nothing was written.': '無法開啟 {0} 進行寫入。未寫入任何內容。',
         '{0} cannot be read as an image: {1}': '無法將 {0} 當作映像檔讀取：{1}',
         '{0} cannot be read: {1}': '無法讀取 {0}：{1}',
         '{0} cannot be unmounted: {1}': '無法卸載 {0}：{1}',
@@ -11500,6 +11639,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': 'この PC の一覧に LibreELEC Hades のドライブはありません。外すものはありません。',
         'This program is for Linux.': 'このプログラムは Linux 用です。',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': 'このシステムは UEFI で起動していないか、ファームウェアの変数（efivarfs）を表示していません。ここからは読み取りも変更もできません。',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': 'このシステムは {0} への書き込みを許可していません: 拒否しているのはディスクを保護するシステム内の仕組みで、このプログラムではありません。何も書き込まれていません。',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': 'このシステムは LibreELEC Hades で、そのシールが拒否しています: このディスクに書き込むには、別の Linux システムから PC を起動してください。',
         'Unmounted {0}.': '{0} をアンマウントしました。',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'ドライブを取り外し、そこから PC を起動してください（PC のブートメニュー: メーカーにより F8、F11、F12、Esc）。初回起動でストレージがドライブいっぱいに拡張されます。',
         'UPDATE': '更新',
@@ -11515,7 +11656,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': '診断がオンの場合: ファイル DIAG-ON.TXT と、イメージにある診断のカーネル行（{0} 箇所と {1} 箇所。それぞれ 8 箇所が想定）。システムは最初の起動の後から診断をオンにします。',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': '診断がオンの場合: ファイル DIAG-ON.TXT と、8 つのエントリすべてにある診断のカーネル行（initcall_debug=1 log_buf_len=1M）。最初の起動から有効です。',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': 'イメージを USB ドライブ、メモリカード、またはこのシステムが使っていない PC 内部のディスクに書き込みます（全体が消去されます）。--diagnostics: 診断をオンにします。',
-        'Writing failed: {0}. The drive is left without a valid system.': '書き込みに失敗しました: {0}。ドライブには有効なシステムがありません。',
+        'Writing failed. The drive is left without a valid system.': '書き込みに失敗しました。ドライブには有効なシステムがありません。',
         'Writing. Do not unplug the drive until this says it is done.': '書き込み中です。完了と表示されるまで、ドライブを取り外さないでください。',
         'Writing: {0}% ({1} / {2})': '書き込み中: {0}% ({1} / {2})',
         'yes': 'はい',
@@ -11523,7 +11664,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0} は、ドライブ上の LibreELEC Hades に上書きしてインストールできません（ドライブ上のものが古すぎます）。代わりにそのイメージを書き込んでください（「write」: ドライブが消去されます）。',
         '{0} cannot be mounted: {1}': '{0} をマウントできません: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '{0} を単独で開けません（{1}）: まだ何かが使用しています。何も書き込まれていません。',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '{0} を単独で開けません: まだ何かが使用しています。何も書き込まれていません。',
+        '{0} cannot be opened to be written. Nothing was written.': '{0} を書き込み用に開けません。何も書き込まれていません。',
         '{0} cannot be read as an image: {1}': '{0} をイメージとして読み取れません: {1}',
         '{0} cannot be read: {1}': '{0} を読み取れません: {1}',
         '{0} cannot be unmounted: {1}': '{0} をアンマウントできません: {1}',
@@ -11732,6 +11874,8 @@ TEXTS = {
         'This PC lists no drive of LibreELEC Hades: there is nothing to forget.': '이 PC의 목록에 LibreELEC Hades 드라이브가 없습니다. 뺄 것이 없습니다.',
         'This program is for Linux.': '이 프로그램은 Linux용입니다.',
         'This system did not start by UEFI, or does not show the variables of the firmware (efivarfs): they cannot be read or changed from here.': '이 시스템은 UEFI로 시작되지 않았거나 펌웨어 변수(efivarfs)를 보여 주지 않습니다. 여기서는 읽거나 변경할 수 없습니다.',
+        'This system does not let {0} be written: something in it that protects the disks refuses it, not this program. Nothing was written.': '이 시스템은 {0}에 쓰는 것을 허용하지 않습니다: 거부하는 것은 이 프로그램이 아니라 디스크를 보호하는 시스템 안의 무언가입니다. 아무것도 쓰지 않았습니다.',
+        'This system is LibreELEC Hades, and its seal refuses it: start the PC from another Linux system to write this disk.': '이 시스템은 LibreELEC Hades이며 그 봉인이 이를 거부합니다: 이 디스크에 쓰려면 다른 Linux 시스템으로 PC를 시작하세요.',
         'Unmounted {0}.': '{0}을(를) 마운트 해제했습니다.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': '드라이브를 빼고 그 드라이브로 PC를 시작하세요(PC의 부팅 메뉴: 제조사에 따라 F8, F11, F12 또는 Esc). 처음 시작하면 저장소가 드라이브 크기만큼 커집니다.',
         'UPDATE': '업데이트',
@@ -11747,7 +11891,7 @@ TEXTS = {
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': '진단이 켜진 상태: DIAG-ON.TXT 파일과 이미지에 있는 진단의 커널 줄({0}곳과 {1}곳, 각각 8곳이 예상됨). 시스템은 첫 시작 이후부터 진단을 켭니다.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': '진단이 켜진 상태: DIAG-ON.TXT 파일과 8개 항목 모두의 진단 커널 줄(initcall_debug=1 log_buf_len=1M), 첫 시작부터 적용됩니다.',
         'Writes an image to a USB drive, a memory card or a disk inside the PC that this system does not use (it erases it, whole); --diagnostics: with the diagnostics on.': '이미지를 USB 드라이브, 메모리 카드 또는 이 시스템이 사용하지 않는 PC 내부의 디스크에 씁니다(전체를 지웁니다). --diagnostics: 진단을 켭니다.',
-        'Writing failed: {0}. The drive is left without a valid system.': '쓰기에 실패했습니다: {0}. 드라이브에 유효한 시스템이 없습니다.',
+        'Writing failed. The drive is left without a valid system.': '쓰기에 실패했습니다. 드라이브에 유효한 시스템이 없습니다.',
         'Writing. Do not unplug the drive until this says it is done.': '쓰는 중입니다. 완료되었다고 표시될 때까지 드라이브를 빼지 마세요.',
         'Writing: {0}% ({1} / {2})': '쓰는 중: {0}% ({1} / {2})',
         'yes': '예',
@@ -11755,7 +11899,8 @@ TEXTS = {
         '{0} B': '{0} B',
         '{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): write its image instead ("write": it erases the drive).': '{0}을(를) 드라이브의 LibreELEC Hades 위에 설치할 수 없습니다(드라이브의 것이 너무 오래되었습니다). 대신 그 이미지를 쓰세요(“write”: 드라이브를 지웁니다).',
         '{0} cannot be mounted: {1}': '{0}을(를) 마운트할 수 없습니다: {1}',
-        '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': '{0}을(를) 단독으로 열 수 없습니다({1}): 아직 다른 것이 사용 중입니다. 아무것도 쓰지 않았습니다.',
+        '{0} cannot be opened for itself alone: something still uses it. Nothing was written.': '{0}을(를) 단독으로 열 수 없습니다: 아직 다른 것이 사용 중입니다. 아무것도 쓰지 않았습니다.',
+        '{0} cannot be opened to be written. Nothing was written.': '{0}을(를) 쓰기용으로 열 수 없습니다. 아무것도 쓰지 않았습니다.',
         '{0} cannot be read as an image: {1}': '{0}을(를) 이미지로 읽을 수 없습니다: {1}',
         '{0} cannot be read: {1}': '{0}을(를) 읽을 수 없습니다: {1}',
         '{0} cannot be unmounted: {1}': '{0}을(를) 마운트 해제할 수 없습니다: {1}',
