@@ -90,11 +90,12 @@ KEY1 = 'xNiCz47zKLov6jSe9VicYhfNCA/v+rPBjEAzQsnwcww='
 KEY2 = 'XPICry2F28eC7zSIT5rfVPhSCjBTBUE7Zeb0jnu9qzs='
 
 
-def channel_dir(name, serial, keys, roots=(), url='https://example.invalid/latest/download/hades-manifest.json'):
+def channel_dir(name, serial, keys, roots=(), url='https://example.invalid/latest/download/hades-manifest.json',
+                chan='stable'):
     d = os.path.join(T, name)
     os.makedirs(os.path.join(d, 'keys'))
     with open(os.path.join(d, 'channel.conf'), 'w') as f:
-        f.write(f'URL={url}\nCHANNEL=stable\n')
+        f.write(f'URL={url}\nCHANNEL={chan}\n')
     with open(os.path.join(d, 'release-serial'), 'w') as f:
         f.write(f'{serial}\n')
     for i, k in enumerate(keys):
@@ -661,10 +662,10 @@ check('check-update: a newer release from the list is signed',
       hu.check_update(U, [tarp], os.path.join(U, 'none.json'), C20, OSR, trust_dir=TDK) == (hu.SIGNED, '2.0.1'))
 
 # ---- the system of an update (check_incoming)
-def new_root(name, serial, keys=('b',), roots=('c',), client=True, channel=True):
+def new_root(name, serial, keys=('b',), roots=('c',), client=True, channel=True, **conf):
     r = fresh(name)
     if channel:
-        d = channel_dir(name + '-ch', serial, [b64(x) for x in keys], [b64(x) for x in roots])
+        d = channel_dir(name + '-ch', serial, [b64(x) for x in keys], [b64(x) for x in roots], **conf)
         os.makedirs(os.path.join(r, 'usr/share/hades'))
         shutil.copytree(d, os.path.join(r, 'usr/share/hades/update'))
     if client:
@@ -686,6 +687,16 @@ inc = hu.check_incoming(new_root('n4', 2000199, roots=('d',)), U, name, C20, TDK
 check('incoming: signed, without the root key trusted: refused', inc[0] and 'root key' in inc[2][0], inc)
 inc = hu.check_incoming(new_root('n5', 2000199, client=False), U, name, C20, TDK, OSR)
 check('incoming: signed, without the client: refused', inc[0] and 'no client' in inc[2][0], inc)
+inc = hu.check_incoming(new_root('n5c', 2000199, chan='beta'), U, name, C20, TDK, OSR)
+check('incoming: signed, another channel: refused', inc[0] and inc[1] and len(inc[2]) == 1
+      and 'another update channel ("beta"' in inc[2][0], inc)
+inc = hu.check_incoming(new_root('n5u', 2000199, url='https://example.invalid/other/hades-manifest.json'), U, name, C20,
+                        TDK, OSR)
+check('incoming: signed, the channel at another address: refused', inc[0] and inc[1] and len(inc[2]) == 1
+      and 'another update channel' in inc[2][0] and 'example.invalid/other/' in inc[2][0], inc)
+inc = hu.check_incoming(new_root('n5a', 2000199, chan='beta'), U, 'by-hand.img.gz', C20, TDK, OSR)
+check('incoming: approved (not signed), another channel: installed, said', not inc[0] and not inc[1]
+      and any('another update channel' in p for p in inc[2]), inc)
 inc = hu.check_incoming(new_root('n6', 2000199, channel=False), U, 'by-hand.img.gz', C20, TDK, OSR)
 check('incoming: approved (not signed), without a channel: installed, said', not inc[0] and not inc[1] and inc[2], inc)
 inc = hu.check_incoming(new_root('n7', 1030199), U, 'by-hand.tar', C20, TDK, OSR)

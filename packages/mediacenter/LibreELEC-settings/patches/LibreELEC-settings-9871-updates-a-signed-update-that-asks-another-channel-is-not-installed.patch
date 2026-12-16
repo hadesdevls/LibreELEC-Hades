@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:03:41 +0000
+Subject: [PATCH] updates: a signed update that asks another channel is not
+ installed
+
+Before anything of the system of an update runs, the init has the
+client check it: its channel, its release serial, its client and the
+root keys that this system trusts. The name and the address of the
+channel that it would ask were not compared, so a signed update whose
+channel.conf named another channel, or the same one at another
+address, was installed, and the system would then ask a channel that
+this one cannot vouch for.
+
+Another name or another address is now one more problem: a signed
+update with it is refused (a publication gone wrong), and one approved
+on this system is installed with a warning, as with the other
+problems. Every release since 1.2 asks the same channel at the same
+address. Moving the channel needs a release that carries the move in a
+form this check can verify, which does not exist yet.
+---
+ resources/lib/hades_update.py | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index ee0bffe..2f440a3 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -1582,8 +1582,9 @@ def check_incoming(new_root, folder, name, channel_dir=None, trust_dir=None, os_
+     '''For the init, once the system of an update is unpacked and before anything of it is run (new_root: its channel
+     folder and its client, or what the init copied of them): (refuse, signed, problems). signed: name is a release that a
+     signed proof in folder names (proven()); problems: what keeps the new system out of the update channel of this one -
+-    no channel, a release serial other than the one signed, no client, not the root keys that this system trusts (not
+-    asked of a release older than this one: going back) - or a release that the channel has withdrawn. refuse: a
++    no channel, another channel (its name or its address), a release serial other than the one signed, no client, not
++    the root keys that this system trusts (not asked of a release older than this one: going back) - or a release that
++    the channel has withdrawn. refuse: a
+     withdrawn release, or a signed update with any problem (a publication gone wrong); an update not signed by the
+     channel (approved on this system) with other problems is installed, and the init says them.'''
+     channel = read_channel(channel_dir or CHANNEL_DIR)
+@@ -1605,6 +1606,11 @@ def check_incoming(new_root, folder, name, channel_dir=None, trust_dir=None, os_
+         if r is not None and new.release_serial != r['serial']:
+             problems.append(f'the system of the update is release {new.release_serial}, and its signed proof says '
+                             f'{r["serial"]}')
++        if (new.name, new.url) != (channel.name, channel.url):
++            # (another channel, or the same at another address: it would ask a channel that this one cannot vouch for,
++            # and nothing tells a move that the channel decided from a publication gone wrong)
++            problems.append(f'the system of the update asks another update channel ("{new.name}" at {new.url}; this '
++                            f'system asks "{channel.name}" at {channel.url})')
+         if withdrawn(t, new.release_serial):
+             refuse = True
+             problems.append(f'release {new.release_serial} has been withdrawn by the update channel (its floor is '
