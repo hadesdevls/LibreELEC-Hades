@@ -1,0 +1,983 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:45:19 +0000
+Subject: [PATCH] [Hades][DVBridge] SDR videos in Dolby Vision too, with the
+ menus in Dolby Vision (Expert, off)
+
+With "Dolby Vision for the menus" on, an SDR video ended the menus' Dolby
+Vision: the TV switched to its SDR picture mode when the video started and
+back to Dolby Vision when it ended, two changes of picture mode for each
+video, and the menus opened over it went out in SDR.
+
+A new Expert setting, "SDR videos in Dolby Vision too"
+(videoscreen.hadesdvsdrvideo, off by default, under "Dolby Vision for the
+menus"), keeps the menus' Dolby Vision for an SDR video that is not 3D and
+not of BT.2020 primaries:
+
+- Kodi's GLES renderer draws its pictures in the GUI pass into a
+  framebuffer of 10 bits a component that the window system owns, and each
+  frame of the menus converts it as it converts the GUI (the white of "GUI
+  and subtitle brightness in HDR", its tone curve, BT.709 into BT.2020)
+  under the GUI, with the menus' static metadata. The TV keeps its picture
+  mode at the start and at the end of the video, and the brightness does
+  not change when the GUI is opened over it.
+- The change of refresh rate that Kodi makes for the video stays as it is:
+  the menus' transport moves into that mode (CDVModeMove, sdrOpens). A
+  mode that cannot carry it ends them, and the video goes out in SDR, as
+  before.
+- The upscalers and the 3D LUT of the display are not used for such a
+  video (said in kodi.log). The output keeps the 8-bit surface of the
+  transport for it.
+- Fail closed: no framebuffer for the pictures, the setting turned off
+  during the video, Low-Latency or the HDMI 1.4b signalling set for the
+  video (the menus never go out in either), or any output that the menus
+  cannot carry ends them, and the video goes out in SDR. 3D, BT.2020
+  SDR, HDR and Dolby Vision videos go out as before.
+
+What changes for users: nothing while the setting is off, its default.
+With it on, an SDR video plays in Dolby Vision as the menus do, as bright
+as the menus. The player information says "Yes: SDR video in Dolby Vision
+too" in the row of Dolby Vision for the menus. The setting is reset with
+the other Hades settings.
+
+How it was checked: tools/regress/dvbridge, stage menus (dvmenus_test.cpp:
+the new rules of CDVMenus and CDVModeMove field by field and the changes of
+the TV's picture mode for SDR videos, with mutants that must fail);
+tools/regress/playerinfo (strings, skin, settings layout); every changed
+unit and every unit that includes a changed header compiles with the flags
+of the build; the setting seen in the settings window in QEMU.
+---
+ .../resources/strings.po                      |  12 +
+ .../resource.language.en_gb/strings.po        |  18 ++
+ .../resource.language.es_ar/strings.po        |  18 ++
+ .../resource.language.es_es/strings.po        |  18 ++
+ .../resource.language.es_mx/strings.po        |  18 ++
+ addons/skin.estuary/xml/Variables.xml         |   6 +-
+ system/hades/HadesIncludes.xml                |   1 +
+ system/settings/settings.xml                  |  27 +++
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  55 ++++-
+ .../VideoRenderers/LinuxRendererGLES.h        |   5 +
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/Settings.h                      |   1 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   3 +
+ xbmc/windowing/gbm/DVMenus.h                  |  49 +++-
+ xbmc/windowing/gbm/DVModeMove.h               |  11 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 228 +++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  33 +++
+ 17 files changed, 488 insertions(+), 16 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 8d7629c7f791ad58b3cdef681a23caa9912ac524..0071f66745bb7b711de681185bc78e4b6f847ef5 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -27246,6 +27246,18 @@ msgctxt "#60991"
+ msgid "Keeps the TV in Dolby Vision while the menus are on screen, so a Dolby Vision video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HDR10, HDR10+, HLG) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its Dolby Vision picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. Shown for a TV that takes Dolby Vision, with the menus at 3840x2160, and for any display at the Expert level. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself, so a black picture needs no remote to get out of it. Off by default."
+ msgstr ""
+ 
++#. Hades: label of setting "videoscreen.hadesdvsdrvideo"; the same number in Estuary
++#: system/settings/settings.xml
++msgctxt "#60430"
++msgid "SDR videos in Dolby Vision too"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadesdvsdrvideo"; the same number in Estuary
++#: system/settings/settings.xml
++msgctxt "#60431"
++msgid "With 'Dolby Vision for the menus' on, an SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision as well, as the menus do: the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. The video is converted as the menus are, its white at the white of 'GUI and subtitle brightness in HDR', so it looks as bright as the menus; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video, and the change of refresh rate that Kodi makes for it stays as it is. Where the mode that Kodi chooses for the video cannot carry Dolby Vision, the video plays in SDR, as before. Off: an SDR video plays in SDR, as before. Expert setting, off by default."
++msgstr ""
++
+ #. Hades: text of the question that follows turning on "videoscreen.hadesdvmenus"; translated in Estuary (#52196). {0}: seconds
+ #: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+ msgctxt "#60992"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index a0dfb7e40701e0956a06590afa7dc1f5e5b59589..6048ece35147846131e5c536109d62fa185c065a 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -2817,6 +2817,24 @@ msgctxt "#52196"
+ msgid "Dolby Vision for the menus is on. If the picture is right, choose Yes to keep it. Otherwise it goes back to Off by itself in {0} seconds."
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Setting label (core #60430)
++msgctxt "#60430"
++msgid "SDR videos in Dolby Vision too"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Setting help of #60430 (core #60431)
++msgctxt "#60431"
++msgid "With 'Dolby Vision for the menus' on, an SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision as well, as the menus do: the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. The video is converted as the menus are, its white at the white of 'GUI and subtitle brightness in HDR', so it looks as bright as the menus; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video, and the change of refresh rate that Kodi makes for it stays as it is. Where the mode that Kodi chooses for the video cannot carry Dolby Vision, the video plays in SDR, as before. Off: an SDR video plays in SDR, as before. Expert setting, off by default."
++msgstr ""
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Value of the row of Dolby Vision for the menus: an SDR video that goes out in Dolby Vision with them (SDR videos in Dolby Vision too)
++msgctxt "#60432"
++msgid "Yes: SDR video in Dolby Vision too"
++msgstr ""
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 5d0fe934598a94bf4ec5c64ba922094b8a53a055..da2d297f604da6d69f004bdc7e77a8d178c4c454 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -2624,6 +2624,24 @@ msgctxt "#52196"
+ msgid "Dolby Vision for the menus is on. If the picture is right, choose Yes to keep it. Otherwise it goes back to Off by itself in {0} seconds."
+ msgstr "Dolby Vision para los menús está activado. Si la imagen se ve bien, elegí Sí para mantenerlo. Si no, vuelve a desactivado por sí solo en {0} segundos."
+ 
++#: system/settings/settings.xml
++#. Setting label (core #60430)
++msgctxt "#60430"
++msgid "SDR videos in Dolby Vision too"
++msgstr "Videos SDR también en Dolby Vision"
++
++#: system/settings/settings.xml
++#. Setting help of #60430 (core #60431)
++msgctxt "#60431"
++msgid "With 'Dolby Vision for the menus' on, an SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision as well, as the menus do: the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. The video is converted as the menus are, its white at the white of 'GUI and subtitle brightness in HDR', so it looks as bright as the menus; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video, and the change of refresh rate that Kodi makes for it stays as it is. Where the mode that Kodi chooses for the video cannot carry Dolby Vision, the video plays in SDR, as before. Off: an SDR video plays in SDR, as before. Expert setting, off by default."
++msgstr "Con 'Dolby Vision para los menús' activado, un video SDR (que no sea 3D ni de colores BT.2020) también se reproduce en Dolby Vision, como los menús: la tele no cambia su modo de imagen cuando el video empieza o termina, y el brillo no cambia al abrir los menús encima. El video se convierte como los menús, con su blanco en el blanco de 'Brillo de la interfaz y los subtítulos en HDR', así que se ve tan brillante como ellos; la tele lo muestra en su modo de imagen Dolby Vision, que puede verse distinto del SDR. Los escaladores de Reproductor > Videos y la LUT 3D de la pantalla no se usan con un video así, y el cambio de frecuencia de refresco que Kodi hace para él se mantiene. Donde el modo que Kodi elige para el video no puede llevar Dolby Vision, el video se reproduce en SDR, como antes. Desactivado: un video SDR se reproduce en SDR, como antes. Ajuste de nivel Experto, viene desactivado."
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Value of the row of Dolby Vision for the menus: an SDR video that goes out in Dolby Vision with them (SDR videos in Dolby Vision too)
++msgctxt "#60432"
++msgid "Yes: SDR video in Dolby Vision too"
++msgstr "Sí: video SDR también en Dolby Vision"
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 8a6a38355e061a0ecdfe9dd7522a456aeceae53b..4781421cf8850595702ed50b856b098c50534e43 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -2632,6 +2632,24 @@ msgctxt "#52196"
+ msgid "Dolby Vision for the menus is on. If the picture is right, choose Yes to keep it. Otherwise it goes back to Off by itself in {0} seconds."
+ msgstr "Dolby Vision para los menús está activado. Si la imagen se ve bien, elige Sí para mantenerlo. Si no, vuelve a desactivado por sí solo en {0} segundos."
+ 
++#: system/settings/settings.xml
++#. Setting label (core #60430)
++msgctxt "#60430"
++msgid "SDR videos in Dolby Vision too"
++msgstr "Vídeos SDR también en Dolby Vision"
++
++#: system/settings/settings.xml
++#. Setting help of #60430 (core #60431)
++msgctxt "#60431"
++msgid "With 'Dolby Vision for the menus' on, an SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision as well, as the menus do: the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. The video is converted as the menus are, its white at the white of 'GUI and subtitle brightness in HDR', so it looks as bright as the menus; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video, and the change of refresh rate that Kodi makes for it stays as it is. Where the mode that Kodi chooses for the video cannot carry Dolby Vision, the video plays in SDR, as before. Off: an SDR video plays in SDR, as before. Expert setting, off by default."
++msgstr "Con 'Dolby Vision para los menús' activado, un vídeo SDR (que no sea 3D ni de colores BT.2020) también se reproduce en Dolby Vision, como los menús: la tele no cambia su modo de imagen cuando el vídeo empieza o termina, y el brillo no cambia al abrir los menús encima. El vídeo se convierte como los menús, con su blanco en el blanco de 'Brillo de la interfaz y los subtítulos en HDR', así que se ve tan brillante como ellos; la tele lo muestra en su modo de imagen Dolby Vision, que puede verse distinto del SDR. Los escaladores de Reproductor > Vídeos y la LUT 3D de la pantalla no se usan con un vídeo así, y el cambio de frecuencia de refresco que Kodi hace para él se mantiene. Donde el modo que Kodi elige para el vídeo no puede llevar Dolby Vision, el vídeo se reproduce en SDR, como antes. Desactivado: un vídeo SDR se reproduce en SDR, como antes. Ajuste de nivel Experto, viene desactivado."
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Value of the row of Dolby Vision for the menus: an SDR video that goes out in Dolby Vision with them (SDR videos in Dolby Vision too)
++msgctxt "#60432"
++msgid "Yes: SDR video in Dolby Vision too"
++msgstr "Sí: vídeo SDR también en Dolby Vision"
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index cfc98205bda0b763329e403670f69229f927de50..8ff0741fd670b4054db5cad9690b1817505dfb02 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -2632,6 +2632,24 @@ msgctxt "#52196"
+ msgid "Dolby Vision for the menus is on. If the picture is right, choose Yes to keep it. Otherwise it goes back to Off by itself in {0} seconds."
+ msgstr "Dolby Vision para los menús está activado. Si la imagen se ve bien, elige Sí para mantenerlo. Si no, vuelve a desactivado por sí solo en {0} segundos."
+ 
++#: system/settings/settings.xml
++#. Setting label (core #60430)
++msgctxt "#60430"
++msgid "SDR videos in Dolby Vision too"
++msgstr "Videos SDR también en Dolby Vision"
++
++#: system/settings/settings.xml
++#. Setting help of #60430 (core #60431)
++msgctxt "#60431"
++msgid "With 'Dolby Vision for the menus' on, an SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision as well, as the menus do: the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. The video is converted as the menus are, its white at the white of 'GUI and subtitle brightness in HDR', so it looks as bright as the menus; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video, and the change of refresh rate that Kodi makes for it stays as it is. Where the mode that Kodi chooses for the video cannot carry Dolby Vision, the video plays in SDR, as before. Off: an SDR video plays in SDR, as before. Expert setting, off by default."
++msgstr "Con 'Dolby Vision para los menús' activado, un video SDR (que no sea 3D ni de colores BT.2020) también se reproduce en Dolby Vision, como los menús: la tele no cambia su modo de imagen cuando el video empieza o termina, y el brillo no cambia al abrir los menús encima. El video se convierte como los menús, con su blanco en el blanco de 'Brillo de la interfaz y los subtítulos en HDR', así que se ve tan brillante como ellos; la tele lo muestra en su modo de imagen Dolby Vision, que puede verse distinto del SDR. Los escaladores de Reproductor > Videos y la LUT 3D de la pantalla no se usan con un video así, y el cambio de frecuencia de refresco que Kodi hace para él se mantiene. Donde el modo que Kodi elige para el video no puede llevar Dolby Vision, el video se reproduce en SDR, como antes. Desactivado: un video SDR se reproduce en SDR, como antes. Ajuste de nivel Experto, viene desactivado."
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Value of the row of Dolby Vision for the menus: an SDR video that goes out in Dolby Vision with them (SDR videos in Dolby Vision too)
++msgctxt "#60432"
++msgid "Yes: SDR video in Dolby Vision too"
++msgstr "Sí: video SDR también en Dolby Vision"
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 625f495e0956cd1862d090183b69935155eeca9b..8fbea0cca6c2de2ed2fff63018801b3f76a6e602 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -1118,10 +1118,12 @@
+ 	     Hades: hades.dv.step is the level of the frames without GUI elements; where the frames with
+ 	     them are drawn at another one, hades.dv.guistep, that one too: "level 0, 2 with GUI") -->
+ 	<!-- Hades: Dolby Vision for the menus (hades.dv.menus): this video took the output from the menus in
+-	     Dolby Vision (dv), they were in it and this video goes out in its own format (own), or they were not
+-	     (sdr); nothing while the setting is off -->
++	     Dolby Vision (dv), it is an SDR video that goes out with them (sdrdv: SDR videos in Dolby Vision too),
++	     they were in it and this video goes out in its own format (own), or they were not (sdr); nothing while
++	     the setting is off -->
+ 	<variable name="HadesInfoDVMenusVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.menus),dv)">$ADDON[skin.estuary 52193]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.menus),sdrdv)">$ADDON[skin.estuary 60432]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.menus),own)">$ADDON[skin.estuary 52194]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.menus),sdr)">$ADDON[skin.estuary 52195]</value>
+ 	</variable>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index 540a6ca5129147dec12a6814544807895da847d5..efb3370e95746fde744932ef3fb7351a86407828 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -205,6 +205,7 @@
+ 	</variable>
+ 	<variable name="HadesInfoDVMenusVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.menus),dv)">$ADDON[skin.estuary 52193]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.dv.menus),sdrdv)">$ADDON[skin.estuary 60432]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.menus),own)">$ADDON[skin.estuary 52194]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.dv.menus),sdr)">$ADDON[skin.estuary 52195]</value>
+ 	</variable>
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 08c410b2450147368eb2dccb94c403d2bff3b7cd..92ed518a236c28400dfca68517dc1ce61ecae1a7 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3919,6 +3919,33 @@
+         </dependencies>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: an SDR video goes out in Dolby Vision with the menus (xbmc/windowing/gbm/DVMenus.h,
++           CDVMenus::CarriesSdr()); Expert, off by default -->
++      <setting id="videoscreen.hadesdvsdrvideo" type="boolean" label="60430" help="60431">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>false</default>
++        <dependencies>
++          <dependency type="enable">
++            <and>
++              <condition setting="videoscreen.hadesdvnative" operator="is">true</condition>
++              <condition setting="videoscreen.hadesdvmenus" operator="is">true</condition>
++            </and>
++          </dependency>
++          <dependency type="visible">
++            <or>
++              <condition on="property" name="supportsdvmenus" />
++              <condition on="property" name="hadesexpertlevel" />
++            </or>
++          </dependency>
++        </dependencies>
++        <control type="toggle" />
++      </setting>
+       <!-- Hades: the brightness of a whole Dolby Vision film on a disk of this device, measured in the
+            background from the level 1 metadata of its frames and drawn on the Dolby Vision page of the
+            player information (xbmc/cores/VideoPlayer/DVDDemuxers/DoviL1Graph.h) -->
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 322fa87aeafc560afb16d52dedc59e8dde398055..c78c9293fc6a34f46e5ead5e034e46583868069c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -123,6 +123,35 @@ const ChromaTimerQueries& ChromaQueries()
+   }();
+   return queries;
+ }
++
++#ifdef HAVE_DVBRIDGE
++// Hades: an SDR picture that goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo) is drawn into
++// the framebuffer that the window system gives for it, under their GUI
++// (CWinSystemGbmGLESContext::BeginDVMenusSdrVideo()), and the framebuffer of the GUI is bound again after it
++class CDVMenusSdrTarget
++{
++public:
++  explicit CDVMenusSdrTarget(bool wanted)
++  {
++    if (!wanted)
++      return;
++    m_window =
++        dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++    m_bound = m_window && m_window->BeginDVMenusSdrVideo();
++  }
++  ~CDVMenusSdrTarget()
++  {
++    if (m_bound)
++      m_window->EndDVMenusSdrVideo();
++  }
++  CDVMenusSdrTarget(const CDVMenusSdrTarget&) = delete;
++  CDVMenusSdrTarget& operator=(const CDVMenusSdrTarget&) = delete;
++
++private:
++  KODI::WINDOWING::GBM::CWinSystemGbmGLESContext* m_window = nullptr;
++  bool m_bound = false;
++};
++#endif
+ } // namespace
+ 
+ CLinuxRendererGLES::CLinuxRendererGLES()
+@@ -130,6 +159,7 @@ CLinuxRendererGLES::CLinuxRendererGLES()
+   m_format = AV_PIX_FMT_NONE;
+ 
+   m_fullRange = !CServiceBroker::GetWinSystem()->UseLimitedColor();
++  m_fullRangeOrdinary = m_fullRange;
+ 
+   m_renderSystem = dynamic_cast<CRenderSystemGLES*>(CServiceBroker::GetRenderSystem());
+ #if defined(GL_ES_VERSION_3_0)
+@@ -392,6 +422,11 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+                    : "for native output when the output allows it, else for the reconstruction");
+     }
+     dvWindow->SetDVBridgeRendererNative(native);
++    // Hades: an SDR picture that goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo): drawn
++    // under their GUI (RenderUpdate()) and converted with it; asked before the output transition, which takes it
++    // or ends the menus
++    m_sdrInMenus = !native && dvWindow->SdrInDVMenus(picture);
++    dvWindow->AskDVMenusSdr(m_sdrInMenus);
+     // Hades: ... and how Dolby Vision Low-Latency maps its pictures to the display, where it is that
+     // (from the static metadata of the picture: the gamut of its mastering display)
+     m_dvLowLatency = native && dvWindow->NativeDVLowLatency();
+@@ -487,6 +522,10 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+   CServiceBroker::GetWinSystem()->SetColorimetry(&output);
+ 
+ #ifdef HAVE_DVBRIDGE
++  // Hades: ... taken, or not (the menus ended: the ordinary output, as before); in full range, as the GUI is
++  // drawn under the composite, which encodes the range of the output (IsGuiComposite())
++  m_sdrInMenus = m_sdrInMenus && dvWindow && dvWindow->DVMenusCarrySdr();
++  m_fullRange = m_sdrInMenus || m_fullRangeOrdinary;
+   m_dvConvert = false;
+   m_dvConvertSdr = false;
+   m_dvRequested = WantsDVBridge(picture);
+@@ -677,7 +716,7 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+               "SDR output gamut: this HDR video ({}x{}) mapped to SDR goes out in BT.709, as Kodi "
+               "sends SDR: {}",
+               picture.iWidth, picture.iHeight, sdrMappedWhy);
+-  if (!sdrPlainWhy.empty() && ordinaryOutput && !m_passthroughHDR && !m_hdrFboActive)
++  if (!sdrPlainWhy.empty() && ordinaryOutput && !m_passthroughHDR && !m_hdrFboActive && !m_sdrInMenus)
+     CLog::Log(LOGINFO,
+               "SDR output gamut: this SDR video ({}x{}) goes out in BT.709, as Kodi sends SDR: {}",
+               picture.iWidth, picture.iHeight, sdrPlainWhy);
+@@ -1018,7 +1057,10 @@ bool CLinuxRendererGLES::DVBridgeConfigChanged(const VideoPicture& picture) cons
+            // WantsMappedUpscale())
+            WantsUpscale(picture) != m_upscaleAsked ||
+            UpscaleMethod(picture) != m_upscaleMethodAsked ||
+-           (m_plainMap && WantsMappedUpscale(picture) != m_upscaleMappedAsked);
++           (m_plainMap && WantsMappedUpscale(picture) != m_upscaleMappedAsked) ||
++           // (Hades: and when an SDR picture starts or stops going out in Dolby Vision with the menus: they
++           // start, end, or carry it; videoscreen.hadesdvsdrvideo)
++           (window && window->SdrInDVMenus(picture)) != m_sdrInMenus;
+   // Hades: and when the first picture comes for which the user chose another output for the
+   // video (VideoPicture::doviNoNative: the video stream was opened again for it)
+   // Hades: HDR over the tunnel ends when the verdict of its rule is no (a failure, the setting, the
+@@ -1493,6 +1535,10 @@ bool CLinuxRendererGLES::WantsUpscale(const VideoPicture& picture, const char**
+     no = "the picture goes out as native Dolby Vision, which is rebuilt as the specification says";
+   else if (WantsDVConversion(picture))
+     no = "the picture is Dolby Vision rebuilt as HDR10 or SDR";
++  // (Hades: an SDR picture that goes out in Dolby Vision with the menus is drawn under their GUI; the upscaler
++  // draws into the window only)
++  else if (window->SdrInDVMenus(picture))
++    no = "the SDR picture goes out in Dolby Vision with the menus, drawn under their GUI";
+   else if (WantsPlainMapping(picture) || WantsHdr10Adapt(picture))
+     no = nullptr; // (mapped by the bridge, which draws it with the upscaler: not this way)
+   else if (!KODI::UPSCALER::ShadersRun(UpscaleMethod(picture), static_cast<float>(picture.iWidth),
+@@ -2290,6 +2336,11 @@ void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigne
+     return;
+   }
+ 
++#ifdef HAVE_DVBRIDGE
++  // Hades: an SDR picture that goes out in Dolby Vision with the menus: into the framebuffer under their GUI
++  const CDVMenusSdrTarget sdrTarget(m_sdrInMenus && IsGuiLayer());
++#endif
++
+   // Hades: the HDR10+ metadata of this picture goes out with this frame where its HDR is passed
+   // through as it is: not for a picture rebuilt from Dolby Vision, nor for native Dolby Vision. A
+   // picture rebuilt from Dolby Vision for output as HDR10 goes out with the HDR10+ metadata that
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 6386f2efd069549e2ef7a5611c218ee38c293c0f..012e890a7ddd8dea0e68c74b3a98ac1287921df8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -584,6 +584,11 @@ protected:
+   ESCALINGMETHOD m_scalingMethod{VS_SCALINGMETHOD_LINEAR};
+   ESCALINGMETHOD m_scalingMethodGui{VS_SCALINGMETHOD_MAX};
+   bool m_fullRange;
++  //! Hades: ... that of the ordinary output (UseLimitedColor() when the renderer is made); and an SDR picture
++  //! that goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo), drawn in full range under their
++  //! GUI (Configure(), RenderUpdate(); read by ConfigChanged() on the thread of the video)
++  bool m_fullRangeOrdinary = true;
++  std::atomic<bool> m_sdrInMenus{false};
+   AVColorPrimaries m_srcPrimaries;
+   bool m_toneMap = false;
+   ETONEMAPMETHOD m_toneMapMethod = VS_TONEMAPMETHOD_OFF;
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index e871705f5356a1d3c279a6ac4712ab45c60a33cc..985b573718276dee42debc8bc9d4064df81fba9c 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -341,6 +341,7 @@ constexpr std::string_view HADES_RESET[] = {
+     // System > Dolby Vision
+     "videoscreen.hadesdvnative",
+     "videoscreen.hadesdvmenus",
++    "videoscreen.hadesdvsdrvideo",
+     "videoscreen.hadesdvlowlatency",
+     "videoscreen.hadesdvllalways",
+     "videoscreen.hadesdvllblackedid",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index cd196fcc837fd2a7e35d3bbbf7a2fe8d3a4a8ecc..32fd2647b7f4d205f3056eedc8af4a7f52d34a7f 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -543,6 +543,7 @@ public:
+   //! display asks for it (TVs of 2016); off by default, from the next video
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVHDMI14B = "videoscreen.hadesdvhdmi14b";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVMENUS = "videoscreen.hadesdvmenus";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDRVIDEO = "videoscreen.hadesdvsdrvideo";
+   //! Hades: a short notice with the mode a video plays in, when it has started; off by default
+   //! Hades: Kodi's own player information (DialogPlayerProcessInfoKodi.xml) in place of the pages of
+   //! Hades (CGUIDialogPlayerProcessInfo::AllocResources())
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index fc491c4c4e458d613680ed18cf6531f7fd6e8bf1..0b40869532e0c07e579fa7337109311b5ec110e1 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -927,6 +927,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // Hades: Dolby Vision for the menus: label, help
+   if (labelId == 60990 || labelId == 60991)
+     return CGUIUtils::GetHadesString(labelId, 52190 + (labelId - 60990));
++  // Hades: SDR videos in Dolby Vision with the menus (Expert): label, help (the same numbers in Estuary)
++  if (labelId == 60430 || labelId == 60431)
++    return CGUIUtils::GetHadesString(labelId, labelId);
+   // Hades: with Dolby Vision and HDR10+ in one video: label, help, values
+   if (labelId >= 60994 && labelId <= 60997)
+     return CGUIUtils::GetHadesString(labelId, 52420 + (labelId - 60994));
+diff --git a/xbmc/windowing/gbm/DVMenus.h b/xbmc/windowing/gbm/DVMenus.h
+index e174cfe8a280804a97792e2b0e01058b11457601..3bcfac7b9435944c9438b8de7559402ec97bf260 100644
+--- a/xbmc/windowing/gbm/DVMenus.h
++++ b/xbmc/windowing/gbm/DVMenus.h
+@@ -30,6 +30,15 @@ namespace GBM
+  * before its picture, and the menus go out in Dolby Vision again once nothing is left of it. That is two
+  * changes of the TV's picture mode more for each such video: why it is a setting.
+  *
++ * An SDR video (no HDR, not 3D, not of BT.2020 primaries) may go out with them as well
++ * (videoscreen.hadesdvsdrvideo, Expert, off by default; CarriesSdr()): Kodi's GLES renderer draws its pictures
++ * under their GUI, into a framebuffer of 10 bits a component, and each frame of the menus converts that as it
++ * converts the GUI (the white of "GUI and subtitle brightness in HDR", its tone curve, BT.709 into BT.2020),
++ * with their static metadata: the TV keeps its picture mode at the start and at the end of the video, and the
++ * brightness does not change when the GUI is opened over it. A change of mode for it moves their transport
++ * into the mode that Kodi chose for it (CDVModeMove, sdrOpens), never into another one; a mode that cannot carry
++ * it ends them, as for any other video.
++ *
+  * This class decides only: Start() whether they may start now, Stays() whether they go on, AfterVideo()
+  * whether a native video that ends hands the output back to them; and the wait after a failure. Fail closed:
+  * anything that is not known to be right keeps the ordinary output (SDR menus, as without the setting).
+@@ -54,6 +63,7 @@ public:
+     STEREO, //!< the GUI is drawn in stereoscopic 3D
+     LOOK, //!< a hot-plug event of the display came, and it has not been looked at since
+     FAILED, //!< they failed, and the wait before they are tried again is not over
++    SDR_OFF, //!< an SDR video goes out with them, and the setting for that is turned off
+   };
+ 
+   struct State
+@@ -70,6 +80,9 @@ public:
+     bool regions = false;
+     bool stereo = false;
+     bool looked = true; //!< the display was looked at since the last hot-plug event of its device
++    //! an SDR video goes out with them (CarriesSdr()), and whether the setting for that is on
++    bool sdrVideo = false;
++    bool sdrSetting = false;
+   };
+ 
+   //! Whether they may start now (asked while they are off), and else the first reason
+@@ -107,8 +120,9 @@ public:
+   /*!
+    * \brief What ends them while they go out (asked with every frame, cheaply): the setting, native output
+    *        turned off, the display put to sleep, a hot-plug event (the display may have dropped Dolby Vision:
+-   *        it is looked at again before they start again), a game, the GUI in 3D. A video's own changes of the
+-   *        output and of the mode are handled where they happen (SetVideoOutput(), SetFullScreen()).
++   *        it is looked at again before they start again), a game, the GUI in 3D; and, while an SDR video goes
++   *        out with them, the setting for that turned off (the video goes out in SDR then). A video's own changes
++   *        of the output and of the mode are handled where they happen (SetVideoOutput(), SetFullScreen()).
+    * \param hotplug a hot-plug event came since they started
+    * \param game a game plays (RetroPlayer draws it as GUI)
+    */
+@@ -118,6 +132,8 @@ public:
+       return Why::SETTING;
+     if (s.nativeOff)
+       return Why::NATIVE_OFF;
++    if (s.sdrVideo && !s.sdrSetting)
++      return Why::SDR_OFF;
+     if (s.asleep)
+       return Why::ASLEEP;
+     if (hotplug)
+@@ -151,6 +167,32 @@ public:
+            !a.regions && !a.hotplug && !waiting;
+   }
+ 
++  //! An SDR video that goes out with them (videoscreen.hadesdvsdrvideo): what is asked of its picture, of its
++  //! renderer and of the output
++  struct Sdr
++  {
++    bool open = false; //!< they go out, and videoscreen.hadesdvsdrvideo is on
++    //! the display is sent the Standard mode for this video, as the settings read when it started say: not
++    //! Low-Latency nor the HDMI 1.4b signalling, in which the menus never go out (Start())
++    bool standard = false;
++    //! the picture is SDR: no HDR type, neither PQ nor HLG, and it does not ask for Dolby Vision
++    bool sdr = false;
++    //! ... of primaries that Kodi's shaders draw in BT.709 as they are (not BT.2020: such a video goes out as
++    //! before, in BT.2020 where "SDR video gamut" asks for it)
++    bool primaries = false;
++    bool mono = false; //!< ... not 3D (their GUI is never drawn in 3D: Stays())
++    //! its renderer draws it under their GUI (Kodi's GLES renderer, which asks for it): another one ends them
++    bool drawn = false;
++    bool surface = false; //!< the output keeps its surface for it (the 8-bit buffers of the transport)
++  };
++
++  //! Whether a picture may go out with them, as its renderer asks before its output is set up
++  static bool SdrPicture(const Sdr& v) { return v.open && v.sdr && v.primaries && v.mono && v.standard; }
++
++  //! Whether they carry an SDR video whose output is set up now (SetVideoOutput()): else they end, as for any
++  //! other video
++  static bool CarriesSdr(const Sdr& v) { return SdrPicture(v) && v.drawn && v.surface; }
++
+   //! The wait after a failure: 30 s after the first, 5 minutes after the second; after the third, until the
+   //! display changes, the setting is turned off and on again, or Kodi starts again (Forgive()).
+   static constexpr int64_t FIRST_WAIT_MS = 30000;
+@@ -221,6 +263,9 @@ public:
+       case Why::FAILED:
+         return "they failed, and are tried again later (after 30 s, then after 5 minutes, then when the "
+                "display changes or the setting is turned off and on)";
++      case Why::SDR_OFF:
++        return "SDR videos in Dolby Vision was turned off while an SDR video went out with them: the video "
++               "goes out in SDR";
+     }
+     return "";
+   }
+diff --git a/xbmc/windowing/gbm/DVModeMove.h b/xbmc/windowing/gbm/DVModeMove.h
+index e2932765c5ace158f985f04c80e9b55f72c5c964..79f4cfa22758b52cfde12b7b813ddd11bb8100c5 100644
+--- a/xbmc/windowing/gbm/DVModeMove.h
++++ b/xbmc/windowing/gbm/DVModeMove.h
+@@ -43,7 +43,8 @@ namespace GBM
+  *
+  * Hades: the menus in Dolby Vision (CDVMenus) move the same way, into a mode of the menus or into the mode
+  * of a video that opens and goes out natively, which then takes the output over from them (HandsOver(),
+- * with waiting). A video that opens and does not go out natively ends their transport with its change.
++ * with waiting), or of an SDR video that opens and that they carry (videoscreen.hadesdvsdrvideo:
++ * CDVMenus::CarriesSdr(), sdrOpens). Another video that opens ends their transport with its change.
+  *
+  * Anything else ends native output as before. A frame that carries the mode and that the driver
+  * refuses counts as any refused frame: the ordinary output comes back after them, in the new
+@@ -74,6 +75,8 @@ public:
+     bool menus = false;
+     //! ... VideoPlayer told of this change for a video that opens (whatever its output)
+     bool videoOpens = false;
++    //! ... and that video is SDR, which the menus carry with the setting for it (CDVMenus::CarriesSdr())
++    bool sdrOpens = false;
+   };
+ 
+   static bool Moves(const State& s)
+@@ -82,8 +85,10 @@ public:
+            !s.linkFromScratch &&
+            ((s.rendererNative && !s.endWaits) || (s.endWaits && s.nativeOpens) ||
+             // Hades: the menus in Dolby Vision go on into a mode of the menus, or into the mode of a
+-            // video that opens and goes out natively; not into that of another video
+-            (s.menus && !s.rendererNative && !s.endWaits && (s.nativeOpens || !s.videoOpens)));
++            // video that opens and goes out natively, or of an SDR video that they carry; not into that
++            // of another video
++            (s.menus && !s.rendererNative && !s.endWaits &&
++             (s.nativeOpens || s.sdrOpens || !s.videoOpens)));
+   }
+ 
+   //! \param waiting the end of the video before waits for a change of mode, or a move keeps the
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index d9d80790bb847a3a4728f20db23e7027b4af3238..47afd8713e6a4427320ce013df45c2a558001844 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -3642,6 +3642,9 @@ std::atomic<int> g_dvDecoderShortfall{static_cast<int>(DVBRIDGE::DecoderShortfal
+ std::atomic<int> g_dvStreamProfile{0};
+ // Hades: the video stream of the video that plays is 3D (DVBRIDGE::StreamIs3D())
+ std::atomic<bool> g_dvStreamStereo{false};
++// Hades: ... or SDR: no HDR type, neither PQ nor HLG, no Dolby Vision, not 3D, not of BT.2020 primaries (a
++// video that the menus in Dolby Vision may carry, DVModeMoves(): CDVMenus::CarriesSdr())
++std::atomic<bool> g_dvStreamSdr{false};
+ std::atomic<int> g_dvStreamCompatibility{0};
+ // ... and what its Dolby Vision is made from where it is not its own: 1 its HDR10+ metadata
+ // (CDVDStreamInfo::doviFromHdr10Plus), 2 the picture, measured (CDVDStreamInfo::doviMeasured)
+@@ -3863,6 +3866,7 @@ void DVBRIDGE::NewVideo()
+   g_dvStreamHdr10Plus = false;
+   g_dvStreamPq = false;
+   g_dvStreamHlg = false;
++  g_dvStreamSdr = false;
+   g_dvHlgTold = false;
+   {
+     std::unique_lock lock(g_dvHdr10PlusWhyLock);
+@@ -4057,6 +4061,9 @@ void DVBRIDGE::VideoStreamOpened(const CDVDStreamInfo& stream)
+                  stream.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084;
+   g_dvStreamHlg = stream.hdrType == StreamHdrType::HDR_TYPE_HLG ||
+                   stream.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67;
++  g_dvStreamSdr = stream.hdrType == StreamHdrType::HDR_TYPE_NONE && !g_dvStreamPq && !g_dvStreamHlg &&
++                  stream.dovi.dv_profile == 0 && !stream.doviMeasured && !stream.doviFromHdr10Plus &&
++                  !stream.doviFromHlg && !g_dvStreamStereo && stream.colorPrimaries != AVCOL_PRI_BT2020;
+   // Hades: and whether it has HDR10+ of its own beside its Dolby Vision, and is sent as that
+   // (CDVDDemuxFFmpeg::ProbeDualHdr10Plus(): known once its packets are looked at)
+   g_dvStreamDual = stream.doviHdr10Plus;
+@@ -4270,6 +4277,13 @@ bool BoolSetting(const std::shared_ptr<CSettings>& settings, const char* id, boo
+   return settings && settings->GetSetting(id) ? settings->GetBool(id) : absent;
+ }
+ 
++// Hades: an SDR video goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo, Expert, off by
++// default; CDVMenus::CarriesSdr())
++bool DVMenusSdrSetting()
++{
++  return BoolSetting(SettingsNow(), CSettings::SETTING_VIDEOSCREEN_HADESDVSDRVIDEO, false);
++}
++
+ // Hades: Dolby Vision rebuilt as HDR10 is sent as HDR10+ (videoscreen.hadesdvashdr10plus) only
+ // while the setting it is under is on, as the settings window shows it (greyed out while "Dolby
+ // Vision as HDR10 when needed" is off): with that off, a stream whose base layer is no picture by
+@@ -7776,7 +7790,9 @@ int CWinSystemGbmGLESContext::VideoOutputBitDepth(const VideoPicture* picture) c
+ {
+   // A picture that the renderer does not draw natively (system-memory frames, zoom, a mode that
+   // cannot carry the transport) keeps the ordinary output depth.
+-  return m_dvRendererNative && DVBridgeRequested(picture)
++  // (Hades: nor an SDR picture that the menus in Dolby Vision carry, asked by its renderer: SdrInDVMenus())
++  return (m_dvRendererNative && DVBridgeRequested(picture)) ||
++                 (picture && m_dvMenusSdrAsked && SdrInDVMenus(*picture))
+              ? 8
+              : CWinSystemGbmEGLContext::VideoOutputBitDepth(picture);
+ }
+@@ -8445,6 +8461,27 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+     DVMenusHandToVideo();
+     return CWinSystemGbmEGLContext::SetVideoOutput(picture);
+   }
++  // Hades: an SDR video that goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo): its renderer
++  // asked for it and draws it under their GUI, and the output keeps the surface of the transport for it
++  // (CDVMenus::CarriesSdr()): nothing is restored, and the TV keeps its picture mode
++  if (picture && m_dvMenus && m_dvMenusSdrAsked)
++  {
++    CDVMenus::Sdr v;
++    v.open = SdrInDVMenus(*picture);
++    v.standard = v.sdr = v.primaries = v.mono = true; // (SdrInDVMenus() asked them)
++    v.drawn = !m_dvRendererNative;
++    v.surface = v.open && VideoOutputKeepsSurface(picture);
++    if (CDVMenus::CarriesSdr(v))
++    {
++      DVMenusCarrySdr(*picture);
++      const bool set = CWinSystemGbmEGLContext::SetVideoOutput(picture);
++      m_dvMenusSdrAsked = false;
++      return set;
++    }
++  }
++  // (any other output: an SDR video that they carried has gone, or another one ends them below)
++  m_dvMenusSdrAsked = false;
++  m_dvMenusSdr = false;
+   // Hades: the renderer of the next video, configured while native output keeps the output
+   // (the end of the video before waits for a change of mode, or a move kept it for this video):
+   // where it draws natively in the same output surface, its frames go on in the transport, and
+@@ -9825,6 +9862,13 @@ bool CWinSystemGbmGLESContext::DVModeMoves(const RESOLUTION_INFO& res)
+   // Hades: the menus in Dolby Vision (CDVMenus), and whether a video opens with this change
+   state.menus = m_dvMenus;
+   state.videoOpens = OutputToldFor(res) != 0;
++  // Hades: ... and whether that video is SDR, which they carry with the setting for it in the Standard signal
++  // (CDVMenus::CarriesSdr(); its renderer may still not take it: then their transport ends after the move, in the
++  // new mode)
++  state.sdrOpens = m_dvMenus &&
++                   OutputToldFor(res) == static_cast<int>(DVBRIDGE::OpenedOutput::ORDINARY) &&
++                   g_dvStreamSdr && DVMenusSdrSetting() &&
++                   NativeDVSignal() == DV_DISPLAY::Signal::STANDARD;
+   if (!CDVModeMove::Moves(state))
+     return false;
+   // As HoldModeChange() chooses a mode: selected, and the next commit carries it (a modeset
+@@ -9855,8 +9899,9 @@ bool CWinSystemGbmGLESContext::DVModeMoves(const RESOLUTION_INFO& res)
+               "DVBridge: the menus in Dolby Vision go on into the mode {}x{} @ {:.3f} Hz{}: their next "
+               "frame carries the change of mode, in one commit",
+               res.iScreenWidth, res.iScreenHeight, res.fRefreshRate,
+-              nativeOpens ? ", of the native Dolby Vision video that opens and takes the output from them"
+-                          : "");
++              nativeOpens      ? ", of the native Dolby Vision video that opens and takes the output from them"
++              : state.sdrOpens ? ", of the SDR video that opens and goes out with them"
++                               : "");
+     return true;
+   }
+   CLog::Log(LOGINFO,
+@@ -10222,6 +10267,8 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)
+              (m_wokeAt != std::chrono::steady_clock::time_point{} && now - m_wokeAt < DV_MENUS_AFTER_WAKE);
+   s.stereo = GetGfxContext().GetStereoMode() != RenderStereoMode::OFF;
+   s.regions = DVMenusPartialRedraws();
++  s.sdrVideo = m_dvMenusSdr;
++  s.sdrSetting = DVMenusSdrSetting();
+   if (!forStart)
+     return s;
+   const auto& components = CServiceBroker::GetAppComponents();
+@@ -10246,17 +10293,29 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)
+ void CWinSystemGbmGLESContext::DVMenusUpdate()
+ {
+   m_dvMenusTarget = false;
++  // Hades: a pass of the GUI (the framebuffer of an SDR video that goes out with them is cleared once in each),
++  // and that framebuffer given back once none goes out with them
++  ++m_dvMenusSdrPass;
++  if (!m_dvMenusSdr && m_dvMenusSdrFbo.IsValid())
++    DVMenusReleaseSdrFbo();
+   DVMenusKeepStep();
+   if (m_dvMenus)
+   {
+     const auto& components = CServiceBroker::GetAppComponents();
+     const auto player = components.GetComponent<CApplicationPlayer>();
+-    const auto why = CDVMenus::Stays(DVMenusState(false), DVMenusHotplugs() != m_dvMenusHotplugs,
++    const CDVMenus::State state = DVMenusState(false);
++    const auto why = CDVMenus::Stays(state, DVMenusHotplugs() != m_dvMenusHotplugs,
+                                      player && player->IsPlayingGame());
+     if (why != CDVMenus::Why::NONE)
+       DVMenusEnd(CDVMenus::Text(why), false);
++    // Hades: an SDR video whose pictures cannot be drawn under them (no framebuffer could be made for them)
++    else if (m_dvMenusSdr && m_dvMenusSdrFboFailed)
++      DVMenusEnd("no framebuffer could be made for the pictures of the SDR video that went out with them", true);
++    // Hades: ... and whether an SDR picture may go out with them (SdrInDVMenus())
++    m_dvMenusSdrOpen = m_dvMenus && state.sdrSetting;
+     return;
+   }
++  m_dvMenusSdrOpen = false;
+   // (while they are off, asked twice a second at most; nothing at all while the setting is off, which is the
+   // default, but that turning it off and on again forgives what failed)
+   const auto now = std::chrono::steady_clock::now();
+@@ -10564,6 +10623,10 @@ bool CWinSystemGbmGLESContext::DVMenusPrepare()
+   }
+   m_dvMenusWhite = white;
+   m_dvFrame = true;
++  // Hades: ... with the SDR video that goes out with them under the GUI, drawn in this pass
++  // (videoscreen.hadesdvsdrvideo)
++  if (m_dvMenusSdr && m_dvMenusSdrDrawn == m_dvMenusSdrPass && m_dvMenusSdrFbo.IsValid())
++    DVMenusDrawSdrVideo();
+   return true;
+ }
+ 
+@@ -10709,6 +10772,9 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+ void CWinSystemGbmGLESContext::DVMenusHandToVideo()
+ {
+   m_dvMenus = false;
++  m_dvMenusSdr = false;
++  m_dvMenusSdrOpen = false;
++  m_dvMenusSdrAsked = false;
+   m_dvFrame = false;
+   m_dvMenusPrepareFailed = false;
+   m_dvFromMenus = true;
+@@ -10729,6 +10795,151 @@ void CWinSystemGbmGLESContext::DVMenusHandToVideo()
+             m_dvMovePending ? ", and the next frame carries the change of mode" : "");
+ }
+ 
++bool CWinSystemGbmGLESContext::SdrInDVMenus(const VideoPicture& picture) const
++{
++  CDVMenus::Sdr v;
++  v.open = m_dvMenusSdrOpen;
++  // (the signal for this video: the settings of Low-Latency and of the HDMI 1.4b signalling are read again when a
++  // video starts, DVNewVideo(); where they choose one of them, the video ends the menus and goes out in SDR)
++  v.standard = NativeDVSignal() == DV_DISPLAY::Signal::STANDARD;
++  v.sdr = picture.hdrType == StreamHdrType::HDR_TYPE_NONE &&
++          picture.color_transfer != AVCOL_TRC_SMPTE2084 &&
++          picture.color_transfer != AVCOL_TRC_ARIB_STD_B67 && !DVBridgeRequested(&picture);
++  v.primaries = picture.color_primaries != AVCOL_PRI_BT2020;
++  v.mono = !KODI::UTILS::STEREO3D::IsStereo(picture.stereoMode);
++  return CDVMenus::SdrPicture(v);
++}
++
++void CWinSystemGbmGLESContext::DVMenusCarrySdr(const VideoPicture& picture)
++{
++  m_dvMenusSdr = true;
++  m_dvMenusSdrFboFailed = false;
++  // what Kodi asks of the output meanwhile (the renderer sets up the colorimetry and the HDR signalling of its
++  // SDR picture) goes back after the restoration that ends the menus, as after a native video
++  m_dvRestoreRequeue = true;
++  const int white = m_compositeShader ? m_compositeShader->GetReferenceWhite() : 0;
++  CLog::Log(LOGINFO,
++            "DVBridge: this SDR video ({}x{}) goes out in Dolby Vision with the menus (SDR videos in Dolby "
++            "Vision too): drawn under their GUI at 10 bits a component and converted as the GUI is, its white "
++            "at the GUI's ({:.1f} cd/m2, tone curve {}), with their static metadata; the TV keeps its picture "
++            "mode, and the brightness does not change when the GUI is opened over it. The upscalers and the 3D "
++            "LUT of the display are not used for it",
++            picture.iWidth, picture.iHeight, 2.03 * white,
++            m_compositeShader ? CGuiCompositeShaderGLES::CurveName(m_compositeShader->GetGamma()) : "-");
++}
++
++bool CWinSystemGbmGLESContext::BeginDVMenusSdrVideo()
++{
++  if (!m_dvMenus || !m_dvMenusSdr || m_dvMenusSdrBound || m_dvMenusSdrFboFailed)
++    return false;
++  GLint previous = 0;
++  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
++  if (!m_dvMenusSdrFbo.IsValid() || m_dvMenusSdrFboWidth != m_nWidth ||
++      m_dvMenusSdrFboHeight != m_nHeight)
++  {
++    m_dvMenusSdrFbo.Cleanup();
++    // (GL_RGB10_A2: renderable in OpenGL ES 3.0 without an extension; the menus need OpenGL ES 3)
++    if (!m_dvMenusSdrFbo.Initialize() ||
++        !m_dvMenusSdrFbo.CreateAndBindToTexture(GL_TEXTURE_2D, m_nWidth, m_nHeight, GL_RGB10_A2,
++                                                GL_UNSIGNED_INT_2_10_10_10_REV))
++    {
++      m_dvMenusSdrFbo.Cleanup();
++      m_dvMenusSdrFboFailed = true;
++      glBindFramebuffer(GL_FRAMEBUFFER, previous);
++      CLog::Log(LOGWARNING, "DVBridge: no framebuffer of 10 bits could be made for the SDR video under the "
++                            "menus in Dolby Vision ({}x{}): they end, and it goes out in SDR",
++                m_nWidth, m_nHeight);
++      return false;
++    }
++    m_dvMenusSdrFboWidth = m_nWidth;
++    m_dvMenusSdrFboHeight = m_nHeight;
++    m_dvMenusSdrCleared = 0;
++  }
++  if (!m_dvMenusSdrFbo.BeginRender())
++  {
++    glBindFramebuffer(GL_FRAMEBUFFER, previous);
++    return false;
++  }
++  m_dvMenusSdrPrevious = previous;
++  m_dvMenusSdrBound = true;
++  // once in a pass of the GUI, all of it, whatever box the scissor test has (the video in a window draws into its
++  // own place only: the rest is black, under the GUI)
++  if (m_dvMenusSdrCleared != m_dvMenusSdrPass)
++  {
++    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++    glDisable(GL_SCISSOR_TEST);
++    ClearWhole(m_nWidth, m_nHeight, 0.0f, 0.0f, 0.0f, 0.0f);
++    if (scissor)
++      glEnable(GL_SCISSOR_TEST);
++    m_dvMenusSdrCleared = m_dvMenusSdrPass;
++  }
++  m_dvMenusSdrDrawn = m_dvMenusSdrPass;
++  return true;
++}
++
++void CWinSystemGbmGLESContext::EndDVMenusSdrVideo()
++{
++  if (std::exchange(m_dvMenusSdrBound, false))
++    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(m_dvMenusSdrPrevious));
++}
++
++void CWinSystemGbmGLESContext::DVMenusDrawSdrVideo()
++{
++  const auto target = m_dvBridge ? m_dvBridge->GetPQFramebuffer() : 0;
++  if (!target || !m_compositeShader)
++    return;
++  GLint previousFramebuffer = 0;
++  GLint previousViewport[4]{};
++  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
++  glGetIntegerv(GL_VIEWPORT, previousViewport);
++  const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++  const GLboolean blend = glIsEnabled(GL_BLEND);
++  glDisable(GL_SCISSOR_TEST);
++  glDisable(GL_BLEND);
++  glBindFramebuffer(GL_FRAMEBUFFER, target);
++  glViewport(0, 0, DVBRIDGE::TRANSPORT_WIDTH, DVBRIDGE::TRANSPORT_HEIGHT);
++  // the colour of the picture only: its alpha stays that of a pixel that nothing is drawn over (2, as
++  // dvbridge_render_graphics() clears it), and the GUI is composited over it as over the black (CompositeGui())
++  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
++  glActiveTexture(GL_TEXTURE0);
++  glBindTexture(GL_TEXTURE_2D, m_dvMenusSdrFbo.Texture());
++  // the same conversion as the GUI's, into the same logical orientation (CompositeGui())
++  const float w = static_cast<float>(m_dvMenusSdrFboWidth);
++  const float h = static_cast<float>(m_dvMenusSdrFboHeight);
++  GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, 2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, -1.0f, 0, 1};
++  m_compositeShader->SetProjection(proj);
++  m_compositeShader->Enable();
++  const GLint posLoc = m_compositeShader->GetPosLoc();
++  const GLint texLoc = m_compositeShader->GetTexLoc();
++  GLfloat vert[4][2] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
++  GLfloat tex[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
++  GLubyte idx[4] = {0, 1, 3, 2};
++  glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, vert);
++  glVertexAttribPointer(texLoc, 2, GL_FLOAT, GL_FALSE, 0, tex);
++  glEnableVertexAttribArray(posLoc);
++  glEnableVertexAttribArray(texLoc);
++  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
++  glDisableVertexAttribArray(posLoc);
++  glDisableVertexAttribArray(texLoc);
++  m_compositeShader->Disable();
++  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++  glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(previousFramebuffer));
++  glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
++  if (scissor)
++    glEnable(GL_SCISSOR_TEST);
++  if (blend)
++    glEnable(GL_BLEND);
++}
++
++void CWinSystemGbmGLESContext::DVMenusReleaseSdrFbo()
++{
++  m_dvMenusSdrFbo.Cleanup();
++  m_dvMenusSdrFboWidth = 0;
++  m_dvMenusSdrFboHeight = 0;
++  m_dvMenusSdrCleared = 0;
++  m_dvMenusSdrDrawn = 0;
++}
++
+ bool CWinSystemGbmGLESContext::DVEndOfStreamWanted() const
+ {
+   const auto component = CServiceBroker::GetSettingsComponent();
+@@ -10778,6 +10989,8 @@ bool CWinSystemGbmGLESContext::EndDVBridge(bool tellModeset, bool withMode)
+   // over: m_dvMenusVideo, for the player information)
+   if (std::exchange(m_dvMenus, false))
+     m_dvMenusVideo = 2;
++  m_dvMenusSdr = false;
++  m_dvMenusSdrOpen = false;
+   m_dvFromMenus = false;
+   // (Any restoration ends the wait of EndDVBridgeAfterVideo(). One that ends it puts back, after the
+   // output state of before the video, what Kodi has asked for since: the renderer that went cleared
+@@ -11268,11 +11481,12 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+   // the reason, but where Dolby Vision is turned off in the settings (StreamIs3D())
+   if (!native && reason != "settings" && DVBRIDGE::StreamIs3D() && g_dvStreamProfile != 0)
+     reason = "stereo";
+-  // Hades: Dolby Vision for the menus (CDVMenus): this video took the output from them (dv), they were in
+-  // Dolby Vision before it and it goes out in its own format (own), or they were not (sdr); nothing while
+-  // the setting is off
++  // Hades: Dolby Vision for the menus (CDVMenus): this video took the output from them (dv), it is an SDR video
++  // that goes out with them (sdrdv: videoscreen.hadesdvsdrvideo), they were in Dolby Vision before it and it goes
++  // out in its own format (own), or they were not (sdr); nothing while the setting is off
+   const std::string menus = !DVMenusSetting()                                  ? ""
+                             : native && m_dvFromMenus                          ? "dv"
++                            : !native && m_dvMenusSdr                          ? "sdrdv"
+                             : !native && m_dvMenusVideo.load() == 2            ? "own"
+                                                                                : "sdr";
+   std::map<std::string, std::string> info{
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 8f1eb4715f5d924d7dd0e6e961d519ac76ef4d10..3c893aee03b4fc7a9951b4acb788e2d1172b4b44 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -182,6 +182,19 @@ public:
+   //! Whether the configured video renderer draws its pictures natively; set before its output
+   //! transition. Only then does the output use the 8-bit transport format.
+   void SetDVBridgeRendererNative(bool native) { m_dvRendererNative = native; }
++  //! Hades: an SDR video that goes out in Dolby Vision with the menus (videoscreen.hadesdvsdrvideo,
++  //! CDVMenus::CarriesSdr()): whether this picture would, as things are now (any thread: the renderer asks it
++  //! as it is configured, and for each picture, ConfigChanged())
++  bool SdrInDVMenus(const VideoPicture& picture) const;
++  //! ... the renderer configured now draws it under their GUI (into the framebuffer of
++  //! BeginDVMenusSdrVideo()): told before its output transition, which takes it or ends them
++  void AskDVMenusSdr(bool asked) { m_dvMenusSdrAsked = asked; }
++  //! ... they carry the video of the renderer (its output transition took it)
++  bool DVMenusCarrySdr() const { return m_dvMenusSdr; }
++  //! ... its pictures are drawn into a framebuffer of 10 bits a component under their GUI, made at the size of
++  //! the window and cleared once in each pass of the GUI: false where they do not carry it, and nothing bound
++  bool BeginDVMenusSdrVideo();
++  void EndDVMenusSdrVideo();
+   //! Hades: the picture asks for native Dolby Vision output and the output takes it, but a view
+   //! setting of the user (zoom, stretch, shift) keeps it on the ordinary output: said in the
+   //! player information. Set by the renderer on every pass, cleared first thing when it goes.
+@@ -1443,6 +1456,26 @@ private:
+   //! were in Dolby Vision before the video that plays and it took the output (1) or ended them (2), 0 not
+   bool m_dvFromMenus = false;
+   std::atomic<int> m_dvMenusVideo{0};
++  //! Hades: an SDR video goes out with them (videoscreen.hadesdvsdrvideo, CDVMenus::CarriesSdr()): they carry
++  //! one now (SetVideoOutput()); they go out and the setting is on (DVMenusUpdate(), read by SdrInDVMenus() on
++  //! any thread); the renderer configured now asked for it (AskDVMenusSdr(), taken by SetVideoOutput())
++  std::atomic<bool> m_dvMenusSdr{false};
++  std::atomic<bool> m_dvMenusSdrOpen{false};
++  bool m_dvMenusSdrAsked = false;
++  //! ... the framebuffer of its pictures (10 bits a component), the passes of the GUI (DVMenusUpdate()) that it
++  //! was cleared in and drawn in, the framebuffer bound before it, and a framebuffer that could not be made
++  CFrameBufferObject m_dvMenusSdrFbo;
++  int m_dvMenusSdrFboWidth = 0;
++  int m_dvMenusSdrFboHeight = 0;
++  uint64_t m_dvMenusSdrPass = 0;
++  uint64_t m_dvMenusSdrCleared = 0;
++  uint64_t m_dvMenusSdrDrawn = 0;
++  GLint m_dvMenusSdrPrevious = 0;
++  bool m_dvMenusSdrBound = false;
++  bool m_dvMenusSdrFboFailed = false;
++  void DVMenusCarrySdr(const VideoPicture& picture);
++  void DVMenusDrawSdrVideo();
++  void DVMenusReleaseSdrFbo();
+   //! Hades: turning the setting on is kept only if the user says so (CDVMenusKeep): the first frame
+   //! of the menus that reached the display, and the application thread's question
+   //! (DVMenusAskKeep())
