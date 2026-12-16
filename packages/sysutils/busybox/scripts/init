@@ -1104,6 +1104,18 @@ hades_flash_report() {
     t=$(echo "$errs" | sed -n -e "${x}s/^\(.\{150\}\).*/\1/" -e "${x}p")
     [ -n "$t" ] && hades_boot_say "Error $x: $t"
   done
+  # the tables of ACPI that did not load (ACPICA says "[DSDT] table load failed" and "(SSDT:<its id>) while loading
+  # table"), three at most; without its DSDT a laptop can be left without its USB controllers or its disk (issue 35: the
+  # load of a DSDT that stops at an error of its own code, mended by a later BIOS of the maker)
+  t=$(echo "$log" | sed -n -E -e 's/.*ACPI Error: (AE_[A-Z0-9_]+), \[DSDT\] table load failed.*/DSDT (\1)/p' \
+    -e 's/.*ACPI Error: (AE_[A-Z0-9_]+), \(([A-Z0-9]{4}:[^)]*[^) ]) *\) while loading table.*/\2 (\1)/p' |
+    head -n 3 | tr '\n' ',' | sed -e 's/,$//' -e 's/,/, /g')
+  if [ -n "$t" ]; then
+    hades_boot_say "Firmware: ACPI tables that did not load: $t"
+    case "$t" in
+      "DSDT ("*) hades_boot_say "Without its DSDT the kernel does not know every device of this computer, and some may not work (on some laptops the USB controllers or the internal disk). A BIOS update from the maker of this computer may fix it." ;;
+    esac
+  fi
   # USB4 and Thunderbolt: whether their driver and the one of the role switch of USB are loaded, and the host interfaces
   # (NHI) on PCI with their driver
   s=""

@@ -15,7 +15,8 @@
 # each usleep is a second of /proc/uptime.
 #
 # The report names each USB device, the first three errors of USB and USB4 (its driver, the role switch of USB, the
-# host interfaces), at most eight devices (case 16).
+# host interfaces), at most eight devices (case 16), and the tables of ACPI that did not load, with a word on the BIOS
+# when the DSDT is one of them (case 17).
 #
 # Once the partition is mounted, a start with DMA translation sets kernel.iommu_group_type_locked (hades_iommu_lock), and
 # says so in the kernel log when the kernel has no such switch; that is done before /flash/post-flash.sh runs (read in the
@@ -381,6 +382,36 @@ cases() {
   run 'hades_mount_flash UUID=2611-1611'
   has "USB4/Thunderbolt: thunderbolt not loaded, roles not loaded; NHI: none on PCI" && ! grep -q -E '^(USB [0-9]|Error [23])' "$T/out"
   check "16d nothing of it without devices, errors or an NHI" $?
+
+  echo "17. The report: the tables of ACPI that did not load (issue 35, a DSDT whose load stops at an error of its own code)"
+  laptop DMA-FQ
+  printf '%s\n' "<3>[    0.150771] ACPI Error: No pointer back to namespace node in package (____ptrval____) (20260408/dsargs-301)" \
+    "<3>[    0.150779] ACPI Error: AE_AML_INTERNAL, While resolving operands for [Index] (20260408/dswexec-433)" \
+    "<3>[    0.151020] ACPI Error: AE_AML_INTERNAL, [DSDT] table load failed (20260408/tbxfload-161)" \
+    "<3>[    0.162000] ACPI Error: AE_NOT_FOUND, (SSDT:xh_mtlp4) while loading table (20260408/tbxfload-190)" \
+    "<3>[    0.163000] ACPI Error: AE_NOT_FOUND, (SSDT:Cpu0Ist ) while loading table (20260408/tbxfload-190)" \
+    "<3>[    0.170000] ACPI Error: 3 table load failures, 20 successful (20260408/tbxfload-208)" \
+    "<3>[    1.900000] xhci_hcd 0000:00:14.0: probe with driver xhci_hcd failed with error -12" > "$R/dmesg"
+  run 'hades_mount_flash UUID=2611-1611'
+  has "Firmware: ACPI tables that did not load: DSDT (AE_AML_INTERNAL), SSDT:xh_mtlp4 (AE_NOT_FOUND), SSDT:Cpu0Ist (AE_NOT_FOUND)" &&
+    has "Without its DSDT the kernel does not know every device of this computer, and some may not work (on some laptops the USB controllers or the internal disk). A BIOS update from the maker of this computer may fix it." &&
+    has "First error: xhci_hcd 0000:00:14.0: probe with driver xhci_hcd failed with error -12" &&
+    kmsg "Firmware: ACPI tables that did not load: DSDT (AE_AML_INTERNAL)" && kmsg "Without its DSDT"
+  check "17a the tables that did not load, the DSDT first, and the word on the BIOS" $?
+  o=$(grep -n -E '^(First error|Firmware|Without its DSDT|USB4/Thunderbolt|Try:)' "$T/out" | cut -d: -f2 | cut -c1-6 | tr '\n' ' ')
+  [ "$o" = "First  Firmwa Withou USB4/T Try " ]
+  check "17b after the errors of USB, before USB4 and what to try ($o)" $?
+  laptop DMA-FQ
+  printf '%s\n' "<3>[    0.162000] ACPI Error: AE_ALREADY_EXISTS, (SSDT:CpuSsdt) while loading table (20260408/tbxfload-190)" \
+    "<3>[    0.170000] ACPI Error: 1 table load failures, 22 successful (20260408/tbxfload-208)" > "$R/dmesg"
+  run 'hades_mount_flash UUID=2611-1611'
+  has "Firmware: ACPI tables that did not load: SSDT:CpuSsdt (AE_ALREADY_EXISTS)" && ! has "Without its DSDT"
+  check "17c an SSDT alone: named, without the word on the BIOS" $?
+  laptop DMA-FQ
+  echo "<6>[    0.170000] ACPI: 23 ACPI AML tables successfully acquired and loaded" > "$R/dmesg"
+  run 'hades_mount_flash UUID=2611-1611'
+  has "did not find its boot partition" && ! has "Firmware:" && ! has "Without its DSDT"
+  check "17d nothing of it when every table loaded" $?
 }
 
 echo "init: $INIT"
@@ -421,6 +452,9 @@ mutation 19 "only the first error of USB" 's/^  for x in 2 3; do$/  for x in ; d
 mutation 20 "no line of USB4" 's/^  hades_boot_say "USB4\/Thunderbolt: /  : "USB4\/Thunderbolt: /'
 mutation 21 "no limit to the lines of the devices" 's/^    \[ \$n -le 8 \] || continue$/    :/'
 mutation 17 "a device without a driver not offered to the drivers again in passthrough" 's/^        echo "\${x##\*\/}" 2>\/dev\/null >"\$HADES_BOOT_SYS\/bus\/pci\/drivers_probe"$/        :/'
+mutation 22 "no line of the tables of ACPI that did not load" 's/^    hades_boot_say "Firmware: ACPI tables that did not load: /    : "Firmware: ACPI tables that did not load: /'
+mutation 23 "the word on the BIOS for any table" 's/^      "DSDT ("\*) hades_boot_say "Without its DSDT /      *) hades_boot_say "Without its DSDT /'
+mutation 24 "the SSDTs not named" 's/^    -e '"'"'s\/\.\*ACPI Error: (AE_\[A-Z0-9_\]+), \\(/    -e '"'"'s\/NONE(AE_[A-Z0-9_]+), \\(/'
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }
 echo "FLASH FAILED: $TREE_FAILS check(s) of the init failed, $MUT_MISSED mutation(s) not caught"
