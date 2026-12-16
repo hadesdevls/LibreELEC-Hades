@@ -1349,8 +1349,8 @@ namespace Hades.Installer
         // realImage: the image that the tests were given, if any (here only where it is counts: on a PC with
         // more than one disk, an image on another disk than Windows makes the last check tell disks apart).
         // The disk that a destructive step acts on is the one that the person chose, not whatever disk has its number now
-        // (DiskInfo.SameAs and SameTable, Disks.TableId, DiskPin, Disks.DataPartition). Without a disk: what can be told
-        // apart here.
+        // (DiskInfo.SameAs and SameTable, Disks.TableId, DiskPin, Disks.DataPartition), and a disk with sectors of 4096 bytes
+        // is not written an image made for sectors of 512 (Disks.SectorsFit). Without a disk: what can be told apart here.
         static void DiskPins(string directory)
         {
             Func<string, DiskInfo> stick = delegate(string path)
@@ -1358,6 +1358,7 @@ namespace Hades.Installer
                 DiskInfo d = Make(3, "Stick", 7, 29, 'F');
                 d.Path = path;
                 d.TableId = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9";
+                d.LogicalSector = 512;
                 return d;
             };
             const string pathA = @"\\?\usbstor#disk&ven_one&prod_stick#0001#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}";
@@ -1402,7 +1403,7 @@ namespace Hades.Installer
             {
                 try
                 {
-                    using (DiskPin.Take(d, "STAGE")) return "held";
+                    using (DiskPin.Take(d, true, "STAGE")) return "held";
                 }
                 catch (DiskChangedException e) { return e.Message; }
                 catch (Exception e) { return e.GetType().Name + ": " + e.Message; }
@@ -1447,6 +1448,23 @@ namespace Hades.Installer
                   "its kind with a letter: never another volume of the disk, and none when that is not sure",
                   second == two[1] && none == null && unsure == null && unsureCount == 2 && only == two[0] && noLetter == null &&
                       gptOne == gpt[0]);
+
+            // Sectors of 4096 bytes
+            Keep keep = Keeps('C', 'D');
+            long image = 1L << 30;
+            DiskInfo e512 = stick(pathA), k4 = stick(pathA), unknown = stick(pathA), inside = Make(1, "Data disk", 17, 1863, 'E');
+            k4.LogicalSector = 4096;
+            unknown.LogicalSector = 0;
+            inside.LogicalSector = 4096;
+            string why = Disks.Classify(k4, Place.Usb, image, keep, null);
+            Check("a drive with sectors of 4096 bytes is not offered for an image, and says why; one of 512 (512e too), or whose " +
+                  "sectors Windows does not say, is offered as before, and so is a drive of 4096 where no image is written yet",
+                  why == Disks.SectorsReason(4096) && why.Contains("4096") && Disks.Classify(inside, Place.Internal, image, keep, null) != null &&
+                      Disks.Classify(e512, Place.Usb, image, keep, null) == null && Disks.Classify(unknown, Place.Usb, image, keep, null) == null &&
+                      Disks.Classify(k4, Place.Usb, 0, keep, null) == null);
+            Check("... and the disk itself, asked before anything is written, is refused with a sentence that says that nothing was written",
+                  !Disks.SectorsFit(4096) && !Disks.SectorsFit(520) && Disks.SectorsFit(512) && Disks.SectorsFit(0) &&
+                      Disks.SectorsRefusal(4096).Contains("4096") && Disks.SectorsRefusal(4096).Contains("Nothing was written"));
         }
 
         // The image that the person chose is held from then on (ImageFile): no program can write it, rename it or delete it,

@@ -241,6 +241,8 @@ namespace Hades.Installer
         public const int Head = 1024 * 1024;
         public const int TailSize = 64 * 1024;
         const int Sector = 512;
+        // the sectors of the disks that an image can be written to (Disks.SectorsFit)
+        public const int SectorBytes = Sector;
 
         // The kernel parameter with which the USB entries of the boot menu keep the NVMe and SATA
         // controllers from starting, so that the internal disks do not exist (scripts/mkimage).

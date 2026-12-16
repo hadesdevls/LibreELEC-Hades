@@ -1187,7 +1187,8 @@ namespace Hades.Installer
     // disks of the same size, made the same way: A and B. A is chosen; at one step of the work (Operations.Step) A is
     // detached and B attached, and Windows gives B the number that A had (else that case is not run: the test stops the work
     // there). Nothing may be done to B: its partition table, its first MiB, its last 64 KiB and the start of each of its
-    // partitions, read from the disk itself, are the same afterwards, and what is said is that the drive changed.
+    // partitions, read from the disk itself, are the same afterwards, and what is said is that the drive changed. And a
+    // virtual disk with sectors of 4096 bytes (4Kn) is not offered, and nothing is written to it.
     // only: "S1", the first case alone (an install on the whole disk, B taking A's place before anything is done): for a
     // build of the installer without what it checks, which has to fail it.
     static partial class VhdTest
@@ -1358,6 +1359,7 @@ namespace Hades.Installer
                 var s = new Swap();
                 s.A = Path.Combine(directory, "hades-swap-a.vhd");
                 s.B = Path.Combine(directory, "hades-swap-b.vhd");
+                string k = Path.Combine(directory, "hades-swap-4kn.vhdx");
                 var made = new List<string>();
                 try
                 {
@@ -1455,6 +1457,10 @@ namespace Hades.Installer
                         a = Case("S7 taking Hades off, once its data partition is made and before it is formatted", s,
                                  delegate(DiskInfo d) { return Operations.Uninstall(d, image, quiet); },
                                  "The drive changed while LibreELEC Hades was being removed from it", printB, null, check, say, ref notRun);
+
+                        // a disk with sectors of 4096 bytes
+                        made.Add(k);
+                        FourKn(k, plan, check, say, ref notRun);
                     }
                 }
                 catch (Exception e)
@@ -1478,6 +1484,86 @@ namespace Hades.Installer
                 say(failures > 0 ? "FAILED: " + failures : notRun > 0 ? "PASSED, BUT " + notRun + " PART(S) NOT RUN: see above" : "ALL PASSED");
             }
             return failures;
+        }
+
+        // ---- a disk with sectors of 4096 bytes (4Kn)
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct StorageType
+        {
+            public uint DeviceId;
+            public Guid VendorId;
+        }
+
+        [DllImport("virtdisk.dll", CharSet = CharSet.Unicode)]
+        static extern int CreateVirtualDisk(ref StorageType type, string path, uint access, IntPtr security, uint flags, uint providerFlags,
+                                            IntPtr parameters, IntPtr overlapped, out IntPtr handle);
+
+        [DllImport("kernel32.dll")]
+        static extern bool CloseHandle(IntPtr handle);
+
+        // A dynamic .vhdx with sectors of 4096 bytes, as Windows addresses it and inside (CREATE_VIRTUAL_DISK_PARAMETERS, version 2:
+        // the version, then from byte 8 the unique identifier (zero: Windows makes one), the size, the size of its blocks (zero:
+        // the usual one), the size of a sector and that of a physical sector; the rest zero)
+        static void MakeFourKn(string file, long megabytes)
+        {
+            var type = new StorageType();
+            type.DeviceId = 3; // VHDX
+            type.VendorId = new Guid("EC984AEC-A0F9-47E9-901F-71415A66345B"); // Microsoft
+            IntPtr p = Marshal.AllocHGlobal(256);
+            try
+            {
+                for (int i = 0; i < 256; ++i) Marshal.WriteByte(p, i, 0);
+                Marshal.WriteInt32(p, 0, 2);
+                Marshal.WriteInt64(p, 24, megabytes * 1048576);
+                Marshal.WriteInt32(p, 36, 4096);
+                Marshal.WriteInt32(p, 40, 4096);
+                IntPtr h;
+                int r = CreateVirtualDisk(ref type, file, 0, IntPtr.Zero, 0, 0, p, IntPtr.Zero, out h);
+                if (r != 0) throw new Win32Exception(r);
+                CloseHandle(h);
+            }
+            finally { Marshal.FreeHGlobal(p); }
+        }
+
+        static void FourKn(string file, ImagePlan plan, Action<string, bool> check, Action<string> say, ref int notRun)
+        {
+            if (File.Exists(file)) File.Delete(file);
+            MakeFourKn(file, SwapMegabytes);
+            DiskPartFile(file, "attach vdisk\r\nconvert gpt\r\ncreate partition primary\r\nformat fs=ntfs quick label=PRUEBA-4K\r\n");
+            System.Threading.Thread.Sleep(2000);
+            DiskInfo d = FindFile(file);
+            if (d == null) throw new InvalidOperationException("the disk with sectors of 4096 bytes was not found");
+            say("4Kn: disk " + d.Number + ", sectors of " + d.LogicalSector + " bytes");
+            if (d.LogicalSector != 4096)
+            {
+                ++notRun;
+                say("NOT RUN: Windows does not say that the virtual disk has sectors of 4096 bytes: nothing about such a disk");
+                return;
+            }
+            string before = Print(d);
+            string reason = Disks.Classify(d, Place.Internal, plan.Size, new Keep(), null);
+            check("4Kn: it is not offered, and the reason says why (" + reason + ")", reason == Disks.SectorsReason(4096));
+            // (the disk itself, asked by its handle before anything is written: the second barrier, after the list)
+            string held;
+            try { using (DiskPin.Take(d, true, "STAGE")) held = "(held)"; }
+            catch (Exception e) { held = e.Message; }
+            bool forRemoval;
+            try { using (DiskPin.Take(d, false, "STAGE")) forRemoval = true; }
+            catch (Exception) { forRemoval = false; }
+            check("4Kn: the disk itself says so before anything is written, and is refused for an image (" + OneLine(held) + "), " +
+                  "not for taking LibreELEC Hades off it", held == Disks.SectorsRefusal(4096) && forRemoval);
+            string whole, beside;
+            try { Operations.InstallWhole(d, plan, Place.Internal, false, Quiet); whole = "(it was installed)"; }
+            catch (Exception e) { whole = e.Message; }
+            d = FindFile(file);
+            try { Operations.InstallBeside(d, WithLetter(d), Operations.StorageLeast, plan, false, Quiet); beside = "(it was installed)"; }
+            catch (Exception e) { beside = e.Message; }
+            say("   whole disk: " + OneLine(whole) + "\r\n   next to the data: " + OneLine(beside));
+            DiskInfo after = FindFile(file);
+            check("4Kn: an install on the whole disk and one next to its data are refused, saying why, and nothing on the disk changed",
+                  whole.Contains(Disks.SectorsReason(4096)) && beside.Contains(Disks.SectorsReason(4096)) && after != null &&
+                      Print(after) == before);
         }
     }
 }

@@ -134,7 +134,7 @@ namespace Hades.Installer
             ImageFile.Confirm(plan.Path);
             DiskInfo now = Current(disk, place, plan.Size, Disks.Keeping(plan.Path), true);
             At("current");
-            using (DiskPin pin = DiskPin.Take(now, ChangedBefore))
+            using (DiskPin pin = DiskPin.Take(now, true, ChangedBefore))
                 return InstallWholeOn(pin, disk, plan, place, diagnostics, report, secure, ids, patches);
         }
 
@@ -316,7 +316,7 @@ namespace Hades.Installer
                     "Partition {0}: cannot give up that much space (it can give up {1}).", target.Letter, Words.Size(spare)));
 
             At("current");
-            using (DiskPin pin = DiskPin.Take(now, ChangedBefore))
+            using (DiskPin pin = DiskPin.Take(now, true, ChangedBefore))
                 BesideOn(pin, target, need, plan, diagnostics, report, secure, ids, patches);
         }
 
@@ -443,7 +443,7 @@ namespace Hades.Installer
             Keep keep = Disks.Keeping(plan.Path);
             DiskInfo now = Current(disk, place, 0, keep, false);
             At("current");
-            using (DiskPin pin = DiskPin.Take(now, ChangedBefore))
+            using (DiskPin pin = DiskPin.Take(now, true, ChangedBefore))
                 return UpdateOn(pin, plan, diagnostics, report, take, secure, keep);
         }
 
@@ -574,7 +574,7 @@ namespace Hades.Installer
             Removal how = HowToRemove(now, system, storage, keep, out held, out before);
             if (how == Removal.Refused) throw OnHades(held);
             At("current");
-            using (DiskPin pin = DiskPin.Take(now, ChangedBefore))
+            using (DiskPin pin = DiskPin.Take(now, false, ChangedBefore))
             {
                 // (the PARTUUID of the storage, read before it goes)
                 Guid storageGuid = pin.PartitionGuid(storage.Offset);

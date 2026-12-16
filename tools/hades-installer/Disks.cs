@@ -73,6 +73,7 @@ namespace Hades.Installer
                     disk.IsReadOnly = Convert.ToBoolean(d["IsReadOnly"] ?? false);
                     disk.PartitionStyle = Convert.ToInt32(d["PartitionStyle"] ?? 0);
                     disk.Path = Clean(Property(d, "Path"));
+                    disk.LogicalSector = Convert.ToInt32(Property(d, "LogicalSectorSize") ?? 0);
                     disk.TableId = TableId(disk.PartitionStyle, Clean(Property(d, "Guid")), Property(d, "Signature"));
                     List<PartitionInfo> own;
                     if (parts.TryGetValue(disk.Number, out own))
@@ -257,7 +258,31 @@ namespace Hades.Installer
             if (d.IsOffline) return L.T("It is offline in Windows.");
             if (imageSize > 0 && d.Size < imageSize)
                 return L.F("It is smaller than the image ({0}).", Words.Size(imageSize));
+            if (imageSize > 0 && !SectorsFit(d.LogicalSector)) return SectorsReason(d.LogicalSector);
             return null;
+        }
+
+        // Whether an image of LibreELEC Hades can be written to a disk with sectors of that many bytes as Windows addresses it
+        // (0: Windows does not say; the disk itself is asked before anything is written: DiskPin). The image is made for
+        // sectors of 512 bytes: its partition table is at byte 512, and on a disk with sectors of 4096 bytes (4Kn) the
+        // firmware looks for it at byte 4096, so it would not start, and an update could not find it. A disk that is
+        // 4096 bytes inside but addressed in sectors of 512 (512e, most of them) is written as any other.
+        public static bool SectorsFit(int bytes)
+        {
+            return bytes == 0 || bytes == Engine.SectorBytes;
+        }
+
+        // (a sentence of its own, as every reason why a disk is not offered)
+        public static string SectorsReason(int bytes)
+        {
+            return L.F("It has sectors of {0} bytes, and LibreELEC Hades needs sectors of 512 bytes.", bytes);
+        }
+
+        // What is said when the disk itself says so, before anything is done to it (DiskPin.Take)
+        public static string SectorsRefusal(int bytes)
+        {
+            return L.F("This drive has sectors of {0} bytes. LibreELEC Hades can only be written to a drive with sectors of 512 bytes. " +
+                       "Nothing was written.", bytes);
         }
 
         // Why a disk may not be changed in the way that is meant, or null. What erases the whole disk is
@@ -709,7 +734,7 @@ namespace Hades.Installer
         const uint FsctlLockVolume = 0x00090018, FsctlDismountVolume = 0x00090020, IoctlDiskGetPartitionInfoEx = 0x00070048;
         const uint FsctlAllowExtendedDasdIo = 0x00090083;
         const uint IoctlVolumeGetVolumeDiskExtents = 0x00560000;
-        const uint IoctlStorageGetDeviceNumber = 0x002D1080, IoctlDiskGetDriveLayoutEx = 0x00070050;
+        const uint IoctlStorageGetDeviceNumber = 0x002D1080, IoctlDiskGetDriveGeometryEx = 0x000700A0, IoctlDiskGetDriveLayoutEx = 0x00070050;
         const int FileDeviceDisk = 7;
         const int ErrorMoreData = 234, ErrorAccessDenied = 5;
 
@@ -854,6 +879,22 @@ namespace Hades.Installer
                 disk = Marshal.ReadInt32(b, 4);
                 partition = Marshal.ReadInt32(b, 8);
                 return true;
+            }
+            finally { Marshal.FreeHGlobal(b); }
+        }
+
+        // The bytes of a sector as the disk itself is addressed (512 also for a disk that is 4096 bytes inside), or 0 when it
+        // does not say
+        public static int SectorBytes(SafeFileHandle h)
+        {
+            IntPtr b = Marshal.AllocHGlobal(256);
+            try
+            {
+                uint returned;
+                // DISK_GEOMETRY_EX: DISK_GEOMETRY (cylinders 8, media type 4, tracks 4, sectors 4, bytes per sector 4), then the size
+                if (!DeviceIoControl(h, IoctlDiskGetDriveGeometryEx, IntPtr.Zero, 0, b, 256, out returned, IntPtr.Zero) || returned < 32)
+                    return 0;
+                return Marshal.ReadInt32(b, 20);
             }
             finally { Marshal.FreeHGlobal(b); }
         }
@@ -1092,9 +1133,10 @@ namespace Hades.Installer
 
         public int Number { get { return Disk.Number; } }
 
-        // now: the disk as Operations.Current has just found it, the one that was chosen. stage: what is said when it is not
-        // that disk.
-        public static DiskPin Take(DiskInfo now, string stage)
+        // now: the disk as Operations.Current has just found it, the one that was chosen. image: what is written to it is (a
+        // part of) an image of LibreELEC Hades, which needs sectors of 512 bytes (Disks.SectorsFit): a disk with others is
+        // refused here, before anything is done to it. stage: what is said when it is not that disk.
+        public static DiskPin Take(DiskInfo now, bool image, string stage)
         {
             // (a disk that Windows gives no path for, which does not happen with its own storage management: by its number,
             // which still makes sure that it is the same disk from here to the end)
@@ -1117,7 +1159,12 @@ namespace Hades.Installer
                     Log.Line("disk " + now.Number + ": its partition table is " + (table ?? "not read") + ", it was listed with " + now.TableId);
                     throw pin.Changed();
                 }
-                Log.Line("disk " + now.Number + ": held by its path" + (now.Path.Length > 0 ? "" : " (none: by its number)"));
+                // (what Windows listed when the disk does not say it)
+                int sector = Native.SectorBytes(h);
+                if (sector == 0) sector = now.LogicalSector;
+                Log.Line("disk " + now.Number + ": held by its path" + (now.Path.Length > 0 ? "" : " (none: by its number)") + ", sectors of " +
+                         sector + " bytes");
+                if (image && !Disks.SectorsFit(sector)) throw new InvalidOperationException(Disks.SectorsRefusal(sector));
                 pin.Check();
                 return pin;
             }

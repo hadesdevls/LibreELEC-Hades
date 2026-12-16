@@ -65,6 +65,9 @@ namespace Hades.Installer
         // Where Windows opens the disk itself (MSFT_Disk.Path, "\\?\..."): it names this disk, while its number is only the one
         // that it has now and can pass to another disk (DiskPin)
         public string Path = "";
+        // The bytes of a sector as Windows addresses the disk (MSFT_Disk.LogicalSectorSize: 512, also for a disk that is
+        // 4096 bytes inside; 4096 for a 4Kn disk); 0: Windows does not say (a card reader with no card in it)
+        public int LogicalSector;
         // What identifies its partition table: the GUID of a GPT disk or the signature of an MBR disk (Disks.TableId)
         public string TableId = "";
         public List<PartitionInfo> Partitions = new List<PartitionInfo>();

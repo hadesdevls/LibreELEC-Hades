@@ -37,7 +37,7 @@ namespace Hades.Installer
             if (args.Length >= 2 && (test == "--capture" || test == "--captura"))
                 return SelfTest.Capture(args[1], args.Length > 2 ? args[2] : null);
             if (args.Length >= 3 && (test == "--vhd-test" || test == "--prueba-vhd")) return VhdTest.Run(args[1], args[2]);
-            // (the disk that was chosen leaves while it is worked on, and another takes its number)
+            // (the disk that was chosen leaves while it is worked on, and another takes its number; and a disk with sectors of 4096 bytes)
             if (args.Length >= 3 && test == "--vhd-swap-test") return VhdTest.RunSwaps(args[1], args[2], args.Length > 3 ? args[3] : null);
             if (args.Length >= 4 && (test == "--simulate-update" || test == "--simular-actualizar"))
             {
