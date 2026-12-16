@@ -5568,3 +5568,178 @@ MUTANTS += [
         '        {}\n')],
       {'logind': 2}),
 ]
+
+# (2.0) "Lip sync with the sound on another output": utils/LipSync.h (lipsync/lipsync_test.cpp, with EDIDs written byte
+# by byte and seven real ones: a FAIL line for each check that the mutant breaks, and the FAILED line) and where Kodi
+# takes it (lipsync/lipsync_src.py)
+LIPSYNC = 'xbmc/utils/LipSync.h'
+LIPSYNC_RM = 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp'
+MUTANTS += [
+    # Latency_Fields_Present not looked at: bytes 9 and 10 read from any HDMI VSDB long enough (the Pioneer receiver
+    # of the inputs would declare 14 ms)
+    m('lipsync-latency-flag-ignored', LIPSYNC,
+      [('        const bool fields = length >= 8 && (block[8] & 0x80) != 0;\n',
+        '        const bool fields = length >= 8;\n')],
+      {'lipsync': 4}),
+    # I_Latency_Fields_Present taken without Latency_Fields_Present
+    m('lipsync-interlaced-flag-alone', LIPSYNC,
+      [('        if (fields && (block[8] & 0x40) != 0 && length >= 12)\n',
+        '        if (length >= 8 && (block[8] & 0x40) != 0 && length >= 12)\n')],
+      {'lipsync': 2}),
+    # a latency of 0 (not known) read as 0 ms
+    m('lipsync-unknown-read-as-zero', LIPSYNC,
+      [('  if (value == 0 || value > 251)\n    return -1;\n  return (value - 1) * 2;\n',
+        '  if (value > 251)\n    return -1;\n  return value == 0 ? 0 : (value - 1) * 2;\n')],
+      {'lipsync': 3}),
+    # 252 to 254 (not defined) read as latencies
+    m('lipsync-reserved-read', LIPSYNC, [('  if (value == 0 || value > 251)\n', '  if (value == 0 || value > 254)\n')],
+      {'lipsync': 2}),
+    # the progressive latencies read from a block too short to hold both
+    m('lipsync-short-block-read', LIPSYNC,
+      [('        if (fields && length >= 10)\n', '        if (fields && length >= 9)\n')],
+      {'lipsync': 2}),
+    # ... and the interlaced ones
+    m('lipsync-short-block-interlaced-read', LIPSYNC,
+      [('(block[8] & 0x40) != 0 && length >= 12)\n', '(block[8] & 0x40) != 0 && length >= 11)\n')],
+      {'lipsync': 2}),
+    # the checksum of an extension not checked
+    m('lipsync-extension-checksum-ignored', LIPSYNC,
+      [('    if (edid[at] != 0x02 || edid[at + 1] < 3 || !LIP_SYNC::ValidBlock(edid, at))\n',
+        '    if (edid[at] != 0x02 || edid[at + 1] < 3)\n')],
+      {'lipsync': 2}),
+    # ... nor that of the base block
+    m('lipsync-base-checksum-ignored', LIPSYNC,
+      [('  if (edid.size() < BLOCK || !std::equal(std::begin(HEADER), std::end(HEADER), edid.begin()) ||\n'
+        '      !LIP_SYNC::ValidBlock(edid, 0))\n',
+        '  if (edid.size() < BLOCK || !std::equal(std::begin(HEADER), std::end(HEADER), edid.begin()))\n')],
+      {'lipsync': 2}),
+    # a CTA-861 extension of revision 2 (no data block collection) read as one of revision 3
+    m('lipsync-revision-2-read', LIPSYNC, [('edid[at + 1] < 3', 'edid[at + 1] < 2')], {'lipsync': 2}),
+    # a data block read past the end of the data block collection
+    m('lipsync-past-the-collection', LIPSYNC, [('      if (db + 1 + length > end)\n        break;\n', '')],
+      {'lipsync': 2}),
+    # an HDMI VSDB after the first one read
+    m('lipsync-later-vsdb-read', LIPSYNC,
+      [('        return latency;\n      }\n      db += 1 + length;\n', '      }\n      db += 1 + length;\n')],
+      {'lipsync': 2}),
+    # a VSDB of another OUI read as the HDMI one (the HDMI Forum's, before it, ends the search)
+    m('lipsync-any-oui', LIPSYNC,
+      [('      if (tag == 3 && length >= 3 && block[1] == 0x03 && block[2] == 0x0C && block[3] == 0x00)\n',
+        '      if (tag == 3 && length >= 3)\n')],
+      {'lipsync': 3}),
+    # the setting not looked at
+    m('lipsync-off-not-looked-at', LIPSYNC,
+      [('  if (!on)\n  {\n    choice.why = LipSyncWhy::OFF;\n    choice.detail = "off";\n    return choice;\n  }\n', '')],
+      {'lipsync': 7}),
+    # a display latency of advancedsettings.xml counted with the declared one
+    m('lipsync-manual-counted-twice', LIPSYNC, [('  if (manualMs != 0.0f)\n', '  if (false)\n')], {'lipsync': 3}),
+    # the display that plays the sound itself: delayed all the same
+    m('lipsync-own-sound-delayed', LIPSYNC,
+      [('      else if (SameDisplay(sound.identity, driven))\n', '      else if (false)\n')],
+      {'lipsync': 4}),
+    # an HDMI output whose display is not known taken for another display
+    m('lipsync-unknown-display-delayed', LIPSYNC, [('      if (!sound.identity.Known())\n', '      if (false)\n')],
+      {'lipsync': 2}),
+    # a USB sound card named as the display names itself (AR glasses) taken for another output
+    m('lipsync-glasses-delayed', LIPSYNC,
+      [('        if (sound.usbCard && LIP_SYNC::SameNameCaseAside(sound.cardName, driven.model))\n',
+        '        if (false)\n')],
+      {'lipsync': 2}),
+    # ... any card of the display's name taken for the display, on USB or not
+    m('lipsync-glasses-any-card', LIPSYNC,
+      [('        if (sound.usbCard && LIP_SYNC::SameNameCaseAside(sound.cardName, driven.model))\n',
+        '        if (LIP_SYNC::SameNameCaseAside(sound.cardName, driven.model))\n')],
+      {'lipsync': 2}),
+    # ... any USB sound card taken for the display
+    m('lipsync-glasses-any-usb', LIPSYNC,
+      [('        if (sound.usbCard && LIP_SYNC::SameNameCaseAside(sound.cardName, driven.model))\n',
+        '        if (sound.usbCard)\n')],
+      {'lipsync': 2}),
+    # an output of a sound server other than a Bluetooth one taken for another output
+    m('lipsync-sound-server-delayed', LIPSYNC,
+      [('      else if (LIP_SYNC::BluetoothOutput(sound.device))\n', '      else if (true)\n')],
+      {'lipsync': 2}),
+    # a Bluetooth output not delayed
+    m('lipsync-bluetooth-not-delayed', LIPSYNC,
+      [('      else if (LIP_SYNC::BluetoothOutput(sound.device))\n', '      else if (false)\n')],
+      {'lipsync': 3}),
+    # an output of no known kind delayed
+    m('lipsync-unknown-kind-delayed', LIPSYNC,
+      [('    case SoundOutput::Kind::UNKNOWN:\n      choice.why = LipSyncWhy::SOUND_NOT_KNOWN;\n',
+        '    case SoundOutput::Kind::UNKNOWN:\n      choice.why = LipSyncWhy::APPLIES;\n')],
+      {'lipsync': 2}),
+    # the progressive latency in an interlaced mode whose own latency the display declares
+    m('lipsync-interlaced-ignored', LIPSYNC,
+      [('  const int video = declared.VideoMs(interlaced);\n', '  const int video = declared.VideoMs(false);\n')],
+      {'lipsync': 2}),
+    # an interlaced mode of a display that declares no interlaced latency: nothing, not the progressive one
+    m('lipsync-interlaced-no-fallback', LIPSYNC,
+      [('    return interlaced && interlacedVideoMs >= 0 ? interlacedVideoMs : videoMs;\n',
+        '    return interlaced ? interlacedVideoMs : videoMs;\n')],
+      {'lipsync': 2}),
+    # the display's audio latency in place of its video latency (each of the ten choices that delay the sound)
+    m('lipsync-audio-latency', LIPSYNC,
+      [('  const int video = declared.VideoMs(interlaced);\n',
+        '  const int video =\n'
+        '      interlaced && declared.interlacedAudioMs >= 0 ? declared.interlacedAudioMs : declared.audioMs;\n')],
+      {'lipsync': 11}),
+    # the first output listed, open or not
+    m('lipsync-first-output', LIPSYNC,
+      [('  const auto open =\n'
+        '      std::find_if(outputs.begin(), outputs.end(), [](const SoundOutput& o) { return o.open; });\n',
+        '  const auto open = outputs.begin();\n')],
+      {'lipsync': 4}),
+    # ---- where Kodi takes it (lipsync/lipsync_src.py: a FAIL line for each check, and the FAILED line)
+    # off, the outputs, the display and the mode read all the same
+    m('lipsync-off-reads', LIPSYNC_RM, [('  if (!on && m_lipSyncTold.empty())\n    return 0;\n', '')],
+      {'lipsync-src': 2}),
+    # not added to the display latency
+    m('lipsync-not-added', LIPSYNC_RM,
+      [('  m_latencyTweak = static_cast<double>(manual) + static_cast<double>(LipSyncMs(manual));\n',
+        '  m_latencyTweak = static_cast<double>(manual);\n')],
+      {'lipsync-src': 3}),
+    # chosen again during a video while it is off
+    m('lipsync-chosen-again-while-off', LIPSYNC_RM, [('    if (m_lipSyncOn && (KODI::', '    if ((KODI::')],
+      {'lipsync-src': 2}),
+    # not chosen again when the display changes during a video
+    m('lipsync-display-change-missed', LIPSYNC_RM,
+      [(' ||\n                        KODI::UTILS::CDrivenDisplayLatency::Generation() != m_lipSyncDisplay))\n',
+        '))\n')],
+      {'lipsync-src': 2}),
+    # the mode taken for a progressive one
+    m('lipsync-mode-not-asked', LIPSYNC_RM, [('      on, manualMs, interlaced, ', '      on, manualMs, false, ')],
+      {'lipsync-src': 2}),
+    # the latencies not said where the display is taken from a new EDID
+    m('lipsync-latency-not-said', WSG,
+      [('    driven.output = connector ? connector->GetName() : std::string();\n'
+        '    UTILS::CDrivenDisplay::Set(driven);\n'
+        '    // (Hades: ... and the latencies it declares, for the lip sync with the sound on another\n'
+        '    // output: KODI::UTILS::ChooseLipSync())\n'
+        '    UTILS::CDrivenDisplayLatency::Set(UTILS::DeclaredLatencyOfEdid(edid));\n',
+        '    driven.output = connector ? connector->GetName() : std::string();\n'
+        '    UTILS::CDrivenDisplay::Set(driven);\n')],
+      {'lipsync-src': 2}),
+    # the open output not said
+    m('lipsync-open-not-said', AAE, [('      o.open = o.device == opened;\n', '      o.open = false;\n')],
+      {'lipsync-src': 2}),
+    # the card's kind not said
+    m('lipsync-card-not-said', AAE, [('    out.usbCard = d.m_cardOnUsb;\n', '')], {'lipsync-src': 2}),
+    # on by default
+    m('lipsync-on-by-default', 'system/settings/settings.xml',
+      [('help="63201">\n          <level>3</level>\n          <default>false</default>\n',
+        'help="63201">\n          <level>3</level>\n          <default>true</default>\n')],
+      {'lipsync-src': 2}),
+    # out of the expert level
+    m('lipsync-not-expert', 'system/settings/settings.xml',
+      [('help="63201">\n          <level>3</level>\n', 'help="63201">\n          <level>2</level>\n')],
+      {'lipsync-src': 2}),
+    # the strings not taken from Estuary
+    m('lipsync-strings-not-taken', 'xbmc/settings/dialogs/GUIDialogSettingsBase.cpp',
+      [('  if (labelId >= 63200 && labelId <= 63219)\n'
+        '    return CGUIUtils::GetHadesString(labelId, labelId - 63200 + 57820);\n', '')],
+      {'lipsync-src': 2}),
+    # the Spanish of Spain in the Spanish of Argentina
+    m('lipsync-spanish-of-spain-in-argentina', 'addons/skin.estuary/language/resource.language.es_ar/strings.po',
+      [('latencia de video que la pantalla', 'latencia de vídeo que la pantalla')],
+      {'lipsync-src': 2}),
+]

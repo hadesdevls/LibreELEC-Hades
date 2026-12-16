@@ -1,0 +1,792 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:21:03 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Lip sync with the sound on another
+ output, from the display's EDID (expert, off)
+
+Where the picture goes to a display and the sound to another output (an
+analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an
+HDMI output of its own), the display shows each picture as late as its
+processing makes it, while the sound comes out at once: the sound is early
+by that much. Many displays declare that delay in their EDID, as the video
+latency of the HDMI Vendor-Specific Data Block (HDMI 1.4b, 8.3.2), for
+progressive and for interlaced modes.
+
+The new expert setting "Lip sync with the sound on another output" (System >
+Audio, off by default) adds that latency to the display latency of the
+render manager, as a <latency> of advancedsettings.xml does, so that the
+sound is delayed by it:
+- the latency of the mode in use, interlaced or progressive (the progressive
+  one where the display declares none for interlaced modes);
+- only where the sound plays elsewhere: nothing is added where the display
+  plays it itself (an HDMI or DisplayPort output of the same display, or a
+  USB sound card named as the display names itself, as AR glasses do), nor
+  where Kodi cannot tell (an HDMI output whose display is not known, an
+  output of a sound server other than a Bluetooth one, an output of no known
+  kind);
+- a display latency set in advancedsettings.xml for the mode is used in its
+  place: it is the same delay, measured by the user, and the two would count
+  it twice. The audio offset of each video is added to either, as before.
+The windowing system reads the latencies from each EDID it takes the display
+from; the audio engine says which output it has open, and whether its card
+is a USB one. A change of the outputs or of the display during a video is
+taken at once; a change of the setting, from the next video. The log says
+each choice and why.
+
+The display's audio latency is not used: it is the delay of its own sound,
+which is not the one playing. A receiver's own processing is not declared to
+Kodi, and stays the audio offset's to correct.
+
+English, and Spanish (Spain, Argentina, Mexico) in Estuary.
+
+What changes for users: nothing until the setting is turned on. Off, the
+display latency is that of advancedsettings.xml alone, as before, and
+nothing more is read during playback than the setting.
+
+Checked with a host test of the EDID reading (EDIDs written byte by byte,
+with and without the fields; the values 0, 1, 251, 252 to 255; short blocks,
+wrong checksums, revision 2, a block past the data block collection), with
+four EDIDs of the linuxhw database that declare 0, 80 and 180 ms and three
+that declare none, of the choice for each kind of output, and of the source
+where Kodi takes it; each rule with a mutant that the tests catch. Not tried
+on hardware.
+---
+ .../resources/strings.po                      |  12 +
+ .../resource.language.en_gb/strings.po        |  12 +
+ .../resource.language.es_ar/strings.po        |  12 +
+ .../resource.language.es_es/strings.po        |  12 +
+ .../resource.language.es_mx/strings.po        |  12 +
+ system/settings/settings.xml                  |   7 +
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp |  11 +
+ .../VideoRenderers/RenderManager.cpp          |  49 ++-
+ .../VideoRenderers/RenderManager.h            |  13 +
+ xbmc/settings/Settings.h                      |   3 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   4 +
+ xbmc/utils/LipSync.h                          | 350 ++++++++++++++++++
+ xbmc/utils/SoundOutputs.h                     |   6 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  10 +
+ 14 files changed, 511 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/utils/LipSync.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 29f568b39ce082047c1c4c43697a328e037a34ef..bc7b729d504a62cd89022b684db6ec439151d14e 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29977,6 +29977,18 @@ msgctxt "#63463"
+ msgid "Off (the default): sound that Hades decodes goes out in no more channels of PCM than the display declares, with 'Limit PCM to what the display declares'. On: for the audio output in use now and the display it has, PCM goes out in the channels of 'Number of channels' whatever the display declares, and the system is asked to open the output for them. It is for an adaptor, or a display, that declares stereo in front of a receiver that takes 5.1 or 7.1. It does not apply to another output, nor to another display on this one: turn it off and on again there. Warning: if the display, adaptor or receiver does not take those channels, the sound is silent or mixed wrong. Passthrough, sample rates and bits do not change."
+ msgstr ""
+ 
++#. Hades: label of setting "audiooutput.hadeslipsync"; translated in Estuary (#57820)
++#: system/settings/settings.xml
++msgctxt "#63200"
++msgid "Lip sync with the sound on another output"
++msgstr ""
++
++#. Hades: help of setting "audiooutput.hadeslipsync"; translated in Estuary (#57821)
++#: system/settings/settings.xml
++msgctxt "#63201"
++msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
++msgstr ""
++
+ #. Hades: notification when native output sends Dolby Vision Low-Latency because the display offers no other
+ #. form (a TV input in its game mode); once while Kodi runs (the details are in the log); translated in Estuary
+ #. (#55401)
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 3b7c285093b8f4a58bd5e72c9771f607c0708d0b..fd46510bd9b7a3370cef8e04a43de63b7691e654 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4051,6 +4051,18 @@ msgctxt "#57712"
+ msgid "Dolby Vision did not go out through this converter (the reason that the player information gives: {0}). Nothing was kept; the log says more."
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "audiooutput.hadeslipsync" (core #63200)
++msgctxt "#57820"
++msgid "Lip sync with the sound on another output"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: help of setting "audiooutput.hadeslipsync" (core #63201)
++msgctxt "#57821"
++msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
++msgstr ""
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index dfa297a22cdaddd9e2fb25a1ff32eed2f40ed258..58fd7486199e5914403ea8346a6a51cf750ecb23 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3804,6 +3804,18 @@ msgctxt "#57712"
+ msgid "Dolby Vision did not go out through this converter (the reason that the player information gives: {0}). Nothing was kept; the log says more."
+ msgstr "Dolby Vision no salió a través de este conversor (el motivo que da la información del reproductor: {0}). No se guardó nada; el registro dice más."
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "audiooutput.hadeslipsync" (core #63200)
++msgctxt "#57820"
++msgid "Lip sync with the sound on another output"
++msgstr "Sincronía labial con el sonido en otra salida"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "audiooutput.hadeslipsync" (core #63201)
++msgctxt "#57821"
++msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
++msgstr "Desactivado (el valor por defecto): la imagen y el sonido salen como los temporiza Kodi. Activado: cuando la imagen va a una pantalla y el sonido a otra salida (una tarjeta de sonido analógica, S/PDIF o USB, un dispositivo Bluetooth o un receptor en una salida HDMI propia), el sonido se retrasa la latencia de video que la pantalla declara en su EDID, el tiempo que tarda en mostrar la imagen, para que coincidan. No cambia nada cuando la pantalla reproduce el sonido ella misma, cuando no declara latencia (muchas pantallas no lo hacen) o cuando Kodi no puede saber adónde va el sonido; el registro dice cuál es el caso. Una latencia de pantalla fijada en advancedsettings.xml se usa en su lugar, y el «Desplazamiento de audio» de cada video se suma como siempre. Un cambio cuenta desde el siguiente video. Atención: si la latencia que declara la pantalla no es la de su modo de imagen en uso (un modo de juego, más o menos procesado), el sonido llega antes o después en la diferencia: comprobalo con una prueba de sincronía labial y corregilo con el «Desplazamiento de audio»."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index f4cb4b4499184f82bfd327f8b5e9d47469a6016e..79e4fcfa13030aa8983254f3d17beefb0506fcd5 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3812,6 +3812,18 @@ msgctxt "#57712"
+ msgid "Dolby Vision did not go out through this converter (the reason that the player information gives: {0}). Nothing was kept; the log says more."
+ msgstr "Dolby Vision no salió a través de este conversor (el motivo que da la información del reproductor: {0}). No se guardó nada; el registro dice más."
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "audiooutput.hadeslipsync" (core #63200)
++msgctxt "#57820"
++msgid "Lip sync with the sound on another output"
++msgstr "Sincronía labial con el sonido en otra salida"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "audiooutput.hadeslipsync" (core #63201)
++msgctxt "#57821"
++msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
++msgstr "Desactivado (el valor por defecto): la imagen y el sonido salen como los temporiza Kodi. Activado: cuando la imagen va a una pantalla y el sonido a otra salida (una tarjeta de sonido analógica, S/PDIF o USB, un dispositivo Bluetooth o un receptor en una salida HDMI propia), el sonido se retrasa la latencia de vídeo que la pantalla declara en su EDID, el tiempo que tarda en mostrar la imagen, para que coincidan. No cambia nada cuando la pantalla reproduce el sonido ella misma, cuando no declara latencia (muchas pantallas no lo hacen) o cuando Kodi no puede saber adónde va el sonido; el registro dice cuál es el caso. Una latencia de pantalla fijada en advancedsettings.xml se usa en su lugar, y el «Desplazamiento de audio» de cada vídeo se suma como siempre. Un cambio cuenta desde el siguiente vídeo. Atención: si la latencia que declara la pantalla no es la de su modo de imagen en uso (un modo de juego, más o menos procesado), el sonido llega antes o después en la diferencia: compruébalo con una prueba de sincronía labial y corrígelo con el «Desplazamiento de audio»."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 8d7f710ba876a2ccd0fca9ce120dc9c0f296a1d1..ed7cef8ee8e74fe084b16ce15435f21f73a929b2 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3812,6 +3812,18 @@ msgctxt "#57712"
+ msgid "Dolby Vision did not go out through this converter (the reason that the player information gives: {0}). Nothing was kept; the log says more."
+ msgstr "Dolby Vision no salió a través de este conversor (el motivo que da la información del reproductor: {0}). No se guardó nada; el registro dice más."
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "audiooutput.hadeslipsync" (core #63200)
++msgctxt "#57820"
++msgid "Lip sync with the sound on another output"
++msgstr "Sincronía labial con el sonido en otra salida"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "audiooutput.hadeslipsync" (core #63201)
++msgctxt "#57821"
++msgid "Off (the default): the picture and the sound go out as Kodi times them. On: where the picture goes to a display and the sound to another output (an analogue, S/PDIF or USB sound card, a Bluetooth device, or a receiver on an HDMI output of its own), the sound is delayed by the video latency that the display declares in its EDID, the time it takes to show the picture, so that the two meet. Nothing changes where the display plays the sound itself, where it declares no latency (many displays do not), or where Kodi cannot tell where the sound goes; the log says which. A display latency set in advancedsettings.xml is used in its place, and the audio offset of each video is added as always. A change counts from the next video. Warning: where the latency that the display declares is not that of the picture mode in use (a game mode, more or less processing), the sound is early or late by the difference: check it with a lip sync test, and correct it with the audio offset."
++msgstr "Desactivado (el valor por defecto): la imagen y el sonido salen como los temporiza Kodi. Activado: cuando la imagen va a una pantalla y el sonido a otra salida (una tarjeta de sonido analógica, S/PDIF o USB, un dispositivo Bluetooth o un receptor en una salida HDMI propia), el sonido se retrasa la latencia de video que la pantalla declara en su EDID, el tiempo que tarda en mostrar la imagen, para que coincidan. No cambia nada cuando la pantalla reproduce el sonido ella misma, cuando no declara latencia (muchas pantallas no lo hacen) o cuando Kodi no puede saber adónde va el sonido; el registro dice cuál es el caso. Una latencia de pantalla fijada en advancedsettings.xml se usa en su lugar, y el «Desplazamiento de audio» de cada video se suma como siempre. Un cambio cuenta desde el siguiente video. Atención: si la latencia que declara la pantalla no es la de su modo de imagen en uso (un modo de juego, más o menos procesado), el sonido llega antes o después en la diferencia: compruébalo con una prueba de sincronía labial y corrígelo con el «Desplazamiento de audio»."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 46d09d59019c3b6232b18d08c7cb9e4fc89ce2e1..1c9b5cd806bf9d715a88476ac6c63857faf57998 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -6428,6 +6428,13 @@
+           </constraints>
+           <control type="edit" format="string" />
+         </setting>
++        <!-- Hades: the sound delayed by the video latency that the display declares, where it plays
++             on another output (KODI::UTILS::ChooseLipSync(), CRenderManager::LipSyncMs()) -->
++        <setting id="audiooutput.hadeslipsync" type="boolean" label="63200" help="63201">
++          <level>3</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
+         <setting id="audiooutput.config" type="integer" label="337" help="36361">
+           <level>2</level>
+           <default>2</default>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 299f6cbfc67d3b058962b3ffb677c0fb154abf25..71e8b1a5d7c089d9a580fd311d4d4de19d3e3379 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -5266,6 +5266,8 @@ void CActiveAE::PublishSoundOutputs()
+     const CAEDeviceInfo& d = info->second;
+     out.card = d.m_cardDevice;
+     out.cardSuppliers = d.m_cardSuppliers;
++    out.usbCard = d.m_cardOnUsb;
++    out.cardName = d.m_displayName;
+     if (d.m_deviceType == AE_DEVTYPE_HDMI || d.m_deviceType == AE_DEVTYPE_DP ||
+         d.m_displayPcm == CAEDeviceInfo::DisplayPcm::YES)
+       out.kind = SoundOutput::Kind::DISPLAY;
+@@ -5326,6 +5328,15 @@ void CActiveAE::PublishSoundOutputs()
+     outputs.push_back(std::move(out));
+   }
+ 
++  // Hades: ... and which of them the sink has open, for the lip sync with the sound on another
++  // output (KODI::UTILS::ChooseLipSync())
++  if (!m_openedDriver.empty() && !m_openedDevice.empty())
++  {
++    const std::string opened = m_openedDriver + ':' + m_openedDevice;
++    for (SoundOutput& o : outputs)
++      o.open = o.device == opened;
++  }
++
+   if (KODI::UTILS::CSoundOutputsInUse::Set(outputs))
+   {
+     for (const SoundOutput& o : outputs)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 601712afb652aa6bed9a41b3d9add61fd352115c..b2a4a376fbcc28cc18e4b94274c8ba63cf6e0578 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -30,8 +30,11 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/SingleLock.h"
++#include "utils/DisplayIdentity.h"
++#include "utils/LipSync.h"
+ #include "utils/MathUtils.h"
+ #include "utils/SideData.h"
++#include "utils/SoundOutputs.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+@@ -469,6 +472,12 @@ void CRenderManager::FrameMove()
+     }
+ 
+     CheckEnableClockSync();
++
++    // Hades: the sound outputs or the display changed during the video: the lip sync with the
++    // sound on another output is chosen again (LipSyncMs()); never while it is off
++    if (m_lipSyncOn && (KODI::UTILS::CSoundOutputsInUse::Generation() != m_lipSyncSound ||
++                        KODI::UTILS::CDrivenDisplayLatency::Generation() != m_lipSyncDisplay))
++      UpdateLatencyTweak();
+   }
+ #ifdef HAVE_DVBRIDGE
+   // Hades: a seek (or a decoder reset) since the last pass: what was measured of the display latency
+@@ -1367,9 +1376,45 @@ void CRenderManager::UpdateLatencyTweak()
+   float refresh = fps;
+   if (CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution() == RES_WINDOW)
+     refresh = 0; // No idea about refresh rate when windowed, just get the default latency
+-  m_latencyTweak = static_cast<double>(
++  const float manual =
+       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLatencyTweak(refresh,
+-                                                                                     isHDREnabled));
++                                                                                     isHDREnabled);
++  m_latencyTweak = static_cast<double>(manual) + static_cast<double>(LipSyncMs(manual));
++}
++
++// Hades: "Lip sync with the sound on another output" (audiooutput.hadeslipsync, System > Audio,
++// expert level, off by default; KODI::UTILS::ChooseLipSync()). Turned off and never on since Kodi
++// started, only the setting is read and nothing is said: the display latency is that of
++// advancedsettings.xml alone, as before. On, it is chosen again when the sound outputs or the
++// display change during a video (FrameMove()); a change of the setting itself counts from the
++// next video, or the next change of mode.
++int CRenderManager::LipSyncMs(float manualMs)
++{
++  std::unique_lock lock(m_lipSyncLock);
++  m_lipSyncSound = KODI::UTILS::CSoundOutputsInUse::Generation();
++  m_lipSyncDisplay = KODI::UTILS::CDrivenDisplayLatency::Generation();
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const bool on = settings && settings->GetBool(CSettings::SETTING_AUDIOOUTPUT_HADESLIPSYNC);
++  m_lipSyncOn = on;
++  if (!on && m_lipSyncTold.empty())
++    return 0;
++
++  uint64_t generation = 0;
++  const std::vector<KODI::UTILS::SoundOutput> outputs =
++      KODI::UTILS::CSoundOutputsInUse::Get(generation);
++  const bool interlaced =
++      (CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo().dwFlags &
++       D3DPRESENTFLAG_INTERLACED) != 0;
++  const KODI::UTILS::LipSyncChoice choice = KODI::UTILS::ChooseLipSync(
++      on, manualMs, interlaced, KODI::UTILS::CDrivenDisplayLatency::Get(),
++      KODI::UTILS::CDrivenDisplay::Get(), outputs);
++  if (choice.detail != m_lipSyncTold)
++  {
++    CLog::Log(LOGINFO, "CRenderManager - lip sync with the sound on another output: {}",
++              choice.detail);
++    m_lipSyncTold = choice.detail;
++  }
++  return choice.ms;
+ }
+ 
+ void CRenderManager::UpdateResolution()
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index fcae53363f518450e4ac5b0568b5388f84d80d37..8f01c84760ddd2226406c5ec4661bbf51261d291 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -31,7 +31,9 @@
+ #include <deque>
+ #include <list>
+ #include <memory>
++#include <mutex>
+ #include <optional>
++#include <string>
+ 
+ #include "PlatformDefs.h"
+ 
+@@ -260,6 +262,9 @@ protected:
+   void StereoDepthFrame();
+ 
+   void UpdateLatencyTweak();
++  //! Hades: what the lip sync with the sound on another output adds to the display latency, in
++  //! ms (KODI::UTILS::ChooseLipSync()), with the display latency of advancedsettings.xml
++  int LipSyncMs(float manualMs);
+   void CheckEnableClockSync();
+ 
+   CBaseRenderer *m_pRenderer = nullptr;
+@@ -337,6 +342,14 @@ protected:
+   /// Display latency updated in PrepareNextRender in DVD clock units, includes m_latencyTweak
+   std::atomic<double> m_displayLatency = 0.0;
+   std::atomic_int m_videoDelay = {};
++  //! Hades: the lip sync with the sound on another output (LipSyncMs()): whether it was on, and
++  //! what the sound outputs and the display were when it was chosen, to choose again when they
++  //! change during a video; what the log was told of it
++  std::mutex m_lipSyncLock;
++  std::atomic<bool> m_lipSyncOn{false};
++  std::atomic<uint64_t> m_lipSyncSound{0};
++  std::atomic<uint64_t> m_lipSyncDisplay{0};
++  std::string m_lipSyncTold;
+ 
+   int m_QueueSize = 2;
+   int m_QueueSkip = 0;
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 29d4ff5c692dc4e9843f786cb0cd85292ee99be2..faa181cc3abc51e4b6bded8447a1e4688913b123 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -791,6 +791,9 @@ public:
+   //! Hades: multichannel PCM to one output whatever its display declares, and the output it is kept
+   //! for (ActiveAE::INTERNAL::BeyondEldOutput; cores/AudioEngine/Utils/AEChannelsBeyondEld.h)
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESBEYONDELD = "audiooutput.hadesbeyondeld";
++  // Hades: the sound delayed by the video latency that the display declares, where it plays on
++  // another output (KODI::UTILS::ChooseLipSync())
++  static constexpr auto SETTING_AUDIOOUTPUT_HADESLIPSYNC = "audiooutput.hadeslipsync";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESBEYONDELDOUTPUT =
+       "audiooutput.hadesbeyondeldoutput";
+   static constexpr auto SETTING_AUDIOOUTPUT_HADESGPUHOLD = "audiooutput.hadesgpuhold";
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index f2ab8ecb5e3e257b71c664678afb355f672389f2..8bbebaa7f2ab2173987e66fd05a6ef44c5d65ebb 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -1077,6 +1077,10 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // of its scenes, looking further ahead): labels, help and values (Estuary: the core id less 8000)
+   if (labelId >= 64850 && labelId <= 64866)
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
++  // Hades (2.0): the lip sync with the sound on another output (System > Audio, expert): label and
++  // help (Estuary: 57820 and on)
++  if (labelId >= 63200 && labelId <= 63219)
++    return CGUIUtils::GetHadesString(labelId, labelId - 63200 + 57820);
+   // Hades (2.0): the settings of the sound (System > Audio): labels, help (Estuary: the core id less
+   // 8000)
+   if (labelId >= 65000 && labelId <= 65199)
+diff --git a/xbmc/utils/LipSync.h b/xbmc/utils/LipSync.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..249b482cc5fd122b3a1b29edd3a833d188caf822
+--- /dev/null
++++ b/xbmc/utils/LipSync.h
+@@ -0,0 +1,350 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "utils/DisplayIdentity.h"
++#include "utils/SoundOutputs.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace KODI::UTILS
++{
++/*!
++ * \brief Hades: the latencies that a display declares in its EDID, in ms; -1 where it declares none
++ *
++ * The HDMI Vendor-Specific Data Block (IEEE OUI 00-0C-03) of a CTA-861 extension may carry them
++ * (HDMI 1.4b, 8.3.2): byte 8 of the block says whether they are there (bit 7,
++ * Latency_Fields_Present; bit 6, I_Latency_Fields_Present, which counts only with bit 7), bytes 9
++ * and 10 are the video and the audio latency of progressive modes, 11 and 12 those of interlaced
++ * ones. A value is the latency in ms divided by 2, plus 1 (1 to 251: 0 to 500 ms); 0 says that the
++ * latency is not known, 255 that the display takes no video (or no audio), and 252 to 254 are not
++ * defined. Where the interlaced latencies are not there, those of progressive modes hold for
++ * interlaced ones too.
++ */
++struct DeclaredLatency
++{
++  int videoMs{-1};
++  int audioMs{-1};
++  int interlacedVideoMs{-1};
++  int interlacedAudioMs{-1};
++
++  bool operator==(const DeclaredLatency&) const = default;
++
++  //! The video latency for a mode: the interlaced one where it is declared, else the progressive
++  int VideoMs(bool interlaced) const
++  {
++    return interlaced && interlacedVideoMs >= 0 ? interlacedVideoMs : videoMs;
++  }
++};
++
++namespace LIP_SYNC
++{
++//! A latency field of the HDMI VSDB in ms; -1 where it says nothing (0, and 252 to 255)
++inline int LatencyMs(uint8_t value)
++{
++  if (value == 0 || value > 251)
++    return -1;
++  return (value - 1) * 2;
++}
++
++inline bool ValidBlock(const std::vector<uint8_t>& edid, std::size_t at)
++{
++  unsigned int sum = 0;
++  for (std::size_t i = 0; i < 128; ++i)
++    sum += edid[at + i];
++  return sum % 256 == 0;
++}
++
++inline char Lower(char c)
++{
++  return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
++}
++
++inline bool SameNameCaseAside(const std::string& a, const std::string& b)
++{
++  return !a.empty() && a.size() == b.size() &&
++         std::equal(a.begin(), a.end(), b.begin(),
++                    [](char x, char y) { return Lower(x) == Lower(y); });
++}
++
++//! A device of a sound server (PulseAudio, PipeWire) that is a Bluetooth output: "bluez_sink.*",
++//! "bluez_output.*", as the bluetooth modules of both name their sinks
++inline bool BluetoothOutput(const std::string& device)
++{
++  std::string lower;
++  for (const char c : device)
++    lower += Lower(c);
++  return lower.find("bluez_") != std::string::npos;
++}
++} // namespace LIP_SYNC
++
++/*!
++ * \brief The latencies that the display of an EDID declares (DeclaredLatency): from the first HDMI
++ *        VSDB of its CTA-861 extensions
++ *
++ * Nothing is read from an EDID whose base block is not valid (its header or its checksum), nor from
++ * an extension whose checksum is not valid, nor from a data block that runs past the data block
++ * collection of its extension (CTA-861 revision 3 or later: from byte 4 to the byte that byte 2
++ * names), nor beyond the length of the block itself.
++ */
++inline DeclaredLatency DeclaredLatencyOfEdid(const std::vector<uint8_t>& edid)
++{
++  constexpr std::size_t BLOCK = 128;
++  constexpr uint8_t HEADER[8] = {0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
++  DeclaredLatency latency;
++  if (edid.size() < BLOCK || !std::equal(std::begin(HEADER), std::end(HEADER), edid.begin()) ||
++      !LIP_SYNC::ValidBlock(edid, 0))
++    return latency;
++
++  const std::size_t extensions = edid[126];
++  for (std::size_t e = 1; e <= extensions && (e + 1) * BLOCK <= edid.size(); ++e)
++  {
++    const std::size_t at = e * BLOCK;
++    if (edid[at] != 0x02 || edid[at + 1] < 3 || !LIP_SYNC::ValidBlock(edid, at))
++      continue;
++    const std::size_t end = std::min<std::size_t>(edid[at + 2], BLOCK - 1);
++    for (std::size_t db = 4; db < end;)
++    {
++      const uint8_t* block = &edid[at + db];
++      const unsigned int tag = block[0] >> 5;
++      const std::size_t length = block[0] & 0x1F;
++      if (db + 1 + length > end)
++        break;
++      if (tag == 3 && length >= 3 && block[1] == 0x03 && block[2] == 0x0C && block[3] == 0x00)
++      {
++        const bool fields = length >= 8 && (block[8] & 0x80) != 0;
++        if (fields && length >= 10)
++        {
++          latency.videoMs = LIP_SYNC::LatencyMs(block[9]);
++          latency.audioMs = LIP_SYNC::LatencyMs(block[10]);
++        }
++        if (fields && (block[8] & 0x40) != 0 && length >= 12)
++        {
++          latency.interlacedVideoMs = LIP_SYNC::LatencyMs(block[11]);
++          latency.interlacedAudioMs = LIP_SYNC::LatencyMs(block[12]);
++        }
++        return latency;
++      }
++      db += 1 + length;
++    }
++  }
++  return latency;
++}
++
++/*!
++ * \brief Hades: the latencies that the display Kodi shows its picture on declares, as the windowing
++ *        system last read them from its EDID (CWinSystemGbm, with KODI::UTILS::CDrivenDisplay),
++ *        for the render manager (CRenderManager::UpdateLatencyTweak())
++ */
++class CDrivenDisplayLatency
++{
++public:
++  static void Set(const DeclaredLatency& latency)
++  {
++    std::unique_lock lock(Lock());
++    State& state = Value();
++    if (state.generation.load() != 0 && state.latency == latency)
++      return;
++    state.latency = latency;
++    state.generation.fetch_add(1);
++  }
++
++  static DeclaredLatency Get()
++  {
++    std::unique_lock lock(Lock());
++    return Value().latency;
++  }
++
++  //! 0 while the windowing system has said nothing; it goes up each time what it says changes
++  static uint64_t Generation() { return Value().generation.load(); }
++
++private:
++  struct State
++  {
++    std::atomic<uint64_t> generation{0};
++    DeclaredLatency latency;
++  };
++  static std::mutex& Lock()
++  {
++    static std::mutex lock;
++    return lock;
++  }
++  static State& Value()
++  {
++    static State value;
++    return value;
++  }
++};
++
++/*!
++ * \brief Hades: why the sound is delayed by the video latency of the display, or why not
++ *        (ChooseLipSync())
++ */
++enum class LipSyncWhy
++{
++  APPLIES, //!< the sound plays elsewhere: it is delayed by the display's video latency
++  OFF, //!< the setting is off
++  MANUAL, //!< a display latency of advancedsettings.xml is set for this mode: it is used instead
++  NOT_DECLARED, //!< the display declares no video latency for the mode (or no display is known)
++  NO_SOUND, //!< no audio output is open
++  SOUND_ON_DISPLAY, //!< the display plays the sound itself
++  SOUND_NOT_KNOWN, //!< where the sound goes is not known
++};
++
++struct LipSyncChoice
++{
++  int ms{0}; //!< added to the display latency of the render manager
++  LipSyncWhy why{LipSyncWhy::OFF};
++  std::string detail; //!< in words, for the log
++};
++
++/*!
++ * \brief Hades: "Lip sync with the sound on another output" (audiooutput.hadeslipsync, System >
++ *        Audio, expert level, off by default): how much the render manager adds to its display
++ *        latency, in ms, so that the sound comes out with a picture that the display shows that much
++ *        late
++ * \param on the setting
++ * \param manualMs the display latency of advancedsettings.xml for this mode
++ *        (CAdvancedSettings::GetLatencyTweak())
++ * \param interlaced the mode is interlaced (D3DPRESENTFLAG_INTERLACED)
++ * \param declared what the display of the picture declares (CDrivenDisplayLatency)
++ * \param driven who that display is (CDrivenDisplay)
++ * \param outputs the audio outputs in use (CSoundOutputsInUse): the one that is open plays the sound
++ *
++ * A display that plays the sound itself syncs it with its picture; a sound that plays elsewhere
++ * (an analogue, S/PDIF or USB sound card, a Bluetooth output, or the HDMI or DisplayPort output of
++ * another display such as an AV receiver) comes out as soon as Kodi plays it, and the picture as
++ * late as the display's processing makes it. Kodi delays the sound by the video latency that the
++ * display declares for the mode (interlaced or progressive), with the display latency of the render
++ * manager, as advancedsettings.xml does (frames chosen that much earlier against the sound).
++ *
++ * Nothing is added:
++ * - where a display latency of advancedsettings.xml is set for the mode: it says the same thing (how
++ *   late this display shows the picture), measured by the user, and the two would count it twice;
++ * - where the display declares no video latency for the mode;
++ * - where the sound may be on the display: an HDMI or DisplayPort output whose display is the same
++ *   one or is not known, a USB sound card named as the display names itself (AR glasses), an output
++ *   of a sound server other than a Bluetooth one (PulseAudio gives an HDMI output no type of its
++ *   own), and an output whose kind the audio engine does not know.
++ * The audio offset of each video (Audio offset, in the settings of the video) is added to it as it
++ * is to any display latency. The display's audio latency (bytes 10 and 12) is the delay of its own
++ * sound, which does not play here; the latency of the device that plays it (a receiver's
++ * processing) is not declared to Kodi, and stays the audio offset's.
++ */
++inline LipSyncChoice ChooseLipSync(bool on,
++                                   float manualMs,
++                                   bool interlaced,
++                                   const DeclaredLatency& declared,
++                                   const DisplayIdentity& driven,
++                                   const std::vector<SoundOutput>& outputs)
++{
++  LipSyncChoice choice;
++  if (!on)
++  {
++    choice.why = LipSyncWhy::OFF;
++    choice.detail = "off";
++    return choice;
++  }
++  if (manualMs != 0.0f)
++  {
++    choice.why = LipSyncWhy::MANUAL;
++    choice.detail = "a display latency of advancedsettings.xml is set for this mode (" +
++                    std::to_string(static_cast<int>(manualMs)) +
++                    " ms): it is used in place of the one that the display declares";
++    return choice;
++  }
++  const int video = declared.VideoMs(interlaced);
++  const std::string mode = interlaced ? "interlaced" : "progressive";
++  if (!driven.Known() || video < 0)
++  {
++    choice.why = LipSyncWhy::NOT_DECLARED;
++    choice.detail = "the display (" + driven.Describe() + ") declares no video latency for " + mode +
++                    " modes in its EDID: nothing is added";
++    return choice;
++  }
++  const auto open =
++      std::find_if(outputs.begin(), outputs.end(), [](const SoundOutput& o) { return o.open; });
++  if (open == outputs.end())
++  {
++    choice.why = LipSyncWhy::NO_SOUND;
++    choice.detail = "no audio output is open: nothing is added";
++    return choice;
++  }
++
++  const SoundOutput& sound = *open;
++  std::string where;
++  switch (sound.kind)
++  {
++    case SoundOutput::Kind::DISPLAY:
++      if (!sound.identity.Known())
++      {
++        choice.why = LipSyncWhy::SOUND_NOT_KNOWN;
++        where = "an HDMI or DisplayPort output whose display is not known";
++      }
++      else if (SameDisplay(sound.identity, driven))
++      {
++        choice.why = LipSyncWhy::SOUND_ON_DISPLAY;
++        where = "the display itself, which syncs it with its picture";
++      }
++      else
++      {
++        choice.why = LipSyncWhy::APPLIES;
++        where = "another display, " + sound.identity.Describe();
++      }
++      break;
++    case SoundOutput::Kind::OTHER:
++      if (sound.device.starts_with("ALSA:"))
++      {
++        if (sound.usbCard && LIP_SYNC::SameNameCaseAside(sound.cardName, driven.model))
++        {
++          choice.why = LipSyncWhy::SOUND_ON_DISPLAY;
++          where = "the USB sound card of the display itself";
++        }
++        else
++        {
++          choice.why = LipSyncWhy::APPLIES;
++          where = "no graphics output" + (sound.why.empty() ? "" : " (" + sound.why + ")");
++        }
++      }
++      else if (LIP_SYNC::BluetoothOutput(sound.device))
++      {
++        choice.why = LipSyncWhy::APPLIES;
++        where = "a Bluetooth output";
++      }
++      else
++      {
++        choice.why = LipSyncWhy::SOUND_NOT_KNOWN;
++        where = "an output of a sound server, which may be the display's";
++      }
++      break;
++    case SoundOutput::Kind::UNKNOWN:
++      choice.why = LipSyncWhy::SOUND_NOT_KNOWN;
++      where = "an output whose kind is not known" + (sound.why.empty() ? "" : " (" + sound.why + ")");
++      break;
++  }
++
++  choice.detail = "the sound plays on '" + sound.device + "', " + where + "; the picture on " +
++                  driven.Describe() + ", which declares a video latency of " +
++                  std::to_string(video) + " ms for " + mode + " modes: ";
++  if (choice.why == LipSyncWhy::APPLIES)
++  {
++    choice.ms = video;
++    choice.detail += "the sound is delayed by " + std::to_string(video) + " ms";
++  }
++  else
++    choice.detail += "nothing is added";
++  return choice;
++}
++} // namespace KODI::UTILS
+diff --git a/xbmc/utils/SoundOutputs.h b/xbmc/utils/SoundOutputs.h
+index 4ff1c880eb8a71a2867486e22a72d21444512e8d..ef7b313bfe0f0467eb8e42cd282b736166e2c2dc 100644
+--- a/xbmc/utils/SoundOutputs.h
++++ b/xbmc/utils/SoundOutputs.h
+@@ -62,6 +62,12 @@ struct SoundOutput
+   //! Hades: its ELD, as ALSA gave it now or, with fromBefore, earlier in this run (empty: none), for
+   //! the speakers that the display or receiver declares (SpeakerPlan.h)
+   std::vector<uint8_t> eld;
++  //! Hades: the sink has this output open: it plays the sound now (KODI::UTILS::ChooseLipSync())
++  bool open{false};
++  //! Hades: its card is a USB sound card, and the name of the card (CAEDeviceInfo::m_cardOnUsb and
++  //! m_displayName): AR glasses play their sound so (KODI::UTILS::ChooseLipSync())
++  bool usbCard{false};
++  std::string cardName;
+ 
+   bool operator==(const SoundOutput&) const = default;
+ };
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index f656af0566d5b9f575fdf8708c130ea9e79bf4b5..609f192802d24647d8a36210c088ad592564da13 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -69,6 +69,7 @@
+ #include "utils/HDR10PlusVsif.h"
+ #include "utils/HDRUtils.h"
+ #include "utils/HadesPlayerInfo.h"
++#include "utils/LipSync.h"
+ #include "utils/Map.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+@@ -342,6 +343,9 @@ bool CWinSystemGbm::InitWindowSystem()
+     driven.model = EdidDisplayName(edid);
+     driven.output = connector->GetName();
+     UTILS::CDrivenDisplay::Set(driven);
++    // (Hades: ... and the latencies it declares, for the lip sync with the sound on another
++    // output: KODI::UTILS::ChooseLipSync())
++    UTILS::CDrivenDisplayLatency::Set(UTILS::DeclaredLatencyOfEdid(edid));
+     // (Hades: ... and on which output, for the CEC adapter of that output)
+     UTILS::CDrivenOutput::Set(DrivenOutputOf(m_DRM.get(), connector));
+   }
+@@ -3219,6 +3223,9 @@ bool CWinSystemGbm::AdoptDisplayEdid(const std::vector<uint8_t>& edid,
+     driven.model = EdidDisplayName(edid);
+     driven.output = connector ? connector->GetName() : std::string();
+     UTILS::CDrivenDisplay::Set(driven);
++    // (Hades: ... and the latencies it declares, for the lip sync with the sound on another
++    // output: KODI::UTILS::ChooseLipSync())
++    UTILS::CDrivenDisplayLatency::Set(UTILS::DeclaredLatencyOfEdid(edid));
+     // (Hades: ... and on which output, for the CEC adapter of that output)
+     UTILS::CDrivenOutput::Set(DrivenOutputOf(m_DRM.get(), connector));
+   }
+@@ -5121,6 +5128,9 @@ void CWinSystemGbm::AdoptOutput()
+     driven.model = EdidDisplayName(edid);
+     driven.output = connector->GetName();
+     UTILS::CDrivenDisplay::Set(driven);
++    // (Hades: ... and the latencies it declares, for the lip sync with the sound on another
++    // output: KODI::UTILS::ChooseLipSync())
++    UTILS::CDrivenDisplayLatency::Set(UTILS::DeclaredLatencyOfEdid(edid));
+     // (Hades: ... and on which output, for the CEC adapter of that output)
+     UTILS::CDrivenOutput::Set(DrivenOutputOf(m_DRM.get(), connector));
+   }

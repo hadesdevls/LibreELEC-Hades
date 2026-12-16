@@ -2652,4 +2652,35 @@ stage_logind() {
 }
 STAGES="$STAGES logind"
 
+# (2.0) "Lip sync with the sound on another output" (utils/LipSync.h): the latencies that a display declares in its
+# EDID, read from EDIDs written byte by byte and from seven real ones (four that declare them, three that do not), and
+# the choice for each kind of output (lipsync/lipsync_test.cpp); where Kodi takes it, in the source
+# (lipsync/lipsync_src.py); and their mutants
+eval "build_before_lipsync() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    lipsync) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -I "$2/xbmc" $H/lipsync/lipsync_test.cpp -o "$3/t" \
+               > "$3/build.log" 2>&1 < /dev/null ;;
+    lipsync-src) mkdir -p "$3" && cp $H/lipsync/lipsync_src.py "$3/t" ;;
+    *) build_before_lipsync "$@" ;;
+  esac
+}
+eval "run_before_lipsync() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    lipsync) "$3/t" $IN/edid/latency-denon-don0047.bin=180 $IN/edid/latency-philips-phl01ea.bin=80 \
+               $IN/edid/latency-vizio-viz1033.bin=0 $IN/edid/latency-vizio-viz1040.bin=180 \
+               $IN/edid/lg-c5-direct.bin=-1 $IN/edid/receiver-denon.bin=-1 $IN/edid/receiver-pioneer.bin=-1 ;;
+    lipsync-src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_lipsync "$@" ;;
+  esac
+}
+stage_lipsync() {
+  inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
+  check lipsync lipsync-src
+  mutants lipsync lipsync-src
+  mutants_clean
+}
+STAGES="$STAGES lipsync"
+
 rg_main "$STAGES" "$@"
