@@ -17,6 +17,9 @@
 // base layer with the profile 8.1 RPU of those assets; the FEL ones are pictures 3 and 27 of the test stream with
 // their enhancement layer.
 //
+// Mode fold: the GUI of a frame of standard Dolby Vision that goes out converted composited by the packer of the
+// converted transport as it packs, against Kodi's composite into the picture (FoldPart()).
+//
 // usage: p5gui_test <FEL file> <bytes|time> <Kodi's shaders> <dir of the p5sdr pictures> <dir of their metadata>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -382,6 +385,9 @@ static int Decode(const char* file, struct picture* pictures, unsigned wanted)
 
 // ---- Kodi's composite of its GUI (CWinSystemGbmGLESContext::CompositeGui() with native Dolby Vision)
 static GLuint g_kodiProgram, g_lutDegamma, g_lutTF;
+// (mode fold: the GUI white and tone curve of the composite's exact conversion, u_pqPeak and u_guiGamma, as Kodi sets
+// them; 0: not set, the shader's defaults, as the other modes take them)
+static float g_compositePeak, g_compositeGamma;
 static GLint g_kPos = -1, g_kTex = -1, g_kProj = -1, g_kOotf = -1, g_kSamp = -1, g_kLutD = -1, g_kLutT = -1;
 
 static char* ReadText(const char* dir, const char* name)
@@ -488,6 +494,11 @@ static void KodiComposite(GLuint fb, GLuint gui, int w, int h)
   glUniform1i(g_kSamp, 0);
   glUniform1i(g_kLutD, 1);
   glUniform1i(g_kLutT, 2);
+  if (g_compositePeak > 0.0f)
+  {
+    glUniform1f(glGetUniformLocation(g_kodiProgram, "u_pqPeak"), g_compositePeak);
+    glUniform1f(glGetUniformLocation(g_kodiProgram, "u_guiGamma"), g_compositeGamma);
+  }
   GLfloat vert[4][2] = {{0, 0}, {fw, 0}, {fw, fh}, {0, fh}};
   GLfloat tex[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
   GLubyte idx[4] = {0, 1, 3, 2};
@@ -1543,6 +1554,795 @@ static void MemoryPart(struct gl* g, struct picture* pictures)
 }
 #endif
 
+#ifdef DVBRIDGE_RENDER_GUI_IN_PLACE_STANDARD
+// ---- mode fold: standard Dolby Vision converted, Kodi's GUI composited by the packer of the converted transport as it
+// packs (dvbridge_render_set_gui_in_place_standard(), dvbridge_gl_pack_gui()) against Kodi's composite into the
+// picture (today's way), frame by frame on two renderers that draw the same frames: renderer 0 the composite, renderer 1
+// the packer. P5GUI_FOLD_PARTS (comma separated; all but time where not set): bytes, l5, seq, threshold, reuse, level,
+// lift, time.
+//   bytes:     every pixel that the GUI covers neither at itself nor at the even pixel of its pair (the GUI's alpha
+//              sampled as the composite samples it is 0 at both) the same 4 bytes; under the GUI the largest difference
+//              of the luma and chroma codes (the chroma of the pixels that carry the metadata without its bit 0); the
+//              metadata packets and the level 5 block sent the same. Six pictures, GUI drawings at 3840x2160,
+//              1920x1080, 2560x1440 and 1280x720, the whole raster and a scope picture with bars;
+//   l5:        the level 5 block of a frame measured (DVBRIDGE_COVER_MEASURE) with GUIs over and beside the bars of a
+//              scope picture, the same with both;
+//   seq:       an OSD that covers the bars coming in and going out (its opacity frame by frame), measured and with the
+//              box of what is drawn (a frame ahead): every frame as above;
+//   threshold: a GUI texture of floats whose alphas lie around the bounds at which the composite's blend leaves the
+//              picture's alpha at 2 (COVER_GUI): the composite draws over (alpha not 2) where the bounds say, and the
+//              edges measured the same;
+//   reuse:     a picture drawn again under the GUI (a pause): taken again without a copy where the packer composites,
+//              the same bytes as with the reuse off, also where PQ subtitles give the composite back for a frame;
+//   level:     the source transport at level 1 of the conversion under the GUI (dvguilevel): the frames that go out
+//              converted take the packer's composite, the others are as before;
+//   lift:      the black lifted, and another GUI white and tone curve;
+//   time:      the render, the composite and the packing of a frame, and of a frame drawn again, both ways.
+static float g_foldPeak = 203.0f / 10000.0f; // the GUI white of the composite (u_pqPeak) and the packer
+static float g_foldGamma = 0.0f;              // its tone curve (u_guiGamma: 0 the sRGB EOTF)
+static const char* g_foldParts;
+
+static int FoldAsked(const char* part)
+{
+  return !g_foldParts ? strcmp(part, "time") != 0 : Listed(g_foldParts, part);
+}
+
+struct fold_gl
+{
+  struct dvbridge_renderer* r[2];
+  GLuint fb[2], fbOf[2];
+};
+
+struct fold_frame
+{
+  int packed, inplace, source, drawn, reused, kept;
+  unsigned sent[4];
+  unsigned count;
+  uint32_t packets[512];
+  double ms[3];
+};
+
+// one frame as Kodi draws it with renderer k: its GUI composited by Kodi's composite (fold 0) or, where the frame takes
+// it, by the packer (fold 1; CDVBridgeGLES::SetDrawnOver() asks, CompositeGui() is left out where the bridge took it);
+// subs: PQ subtitles drawn into the picture first (BeginDVBridgeHDROverlays(): the picture made whole, the composite
+// given back); box: the box of what is drawn for DVBRIDGE_COVER_BOX; picture: the picture read back after the
+// composite (RGBA32F, its first row the top), if given
+static struct fold_frame FoldFrame(struct gl* g, struct fold_gl* f, int k, const struct picture* p, double pts,
+                                   const struct dvbridge_geometry* geometry, GLuint gui, int w, int h, int fold,
+                                   int subs, int cover, const int box[4], uint8_t* bytes, float* picture)
+{
+  struct fold_frame out;
+  memset(&out, 0, sizeof(out));
+  struct dvbridge_renderer* r = f->r[k];
+  struct dvbridge_gl_frame b = {0}, e = {0};
+  if (!Import(g, p, &b, &e))
+    return out;
+  dvbridge_render_set_drawn(r, gui, w, h);
+  dvbridge_render_set_gui_in_place_standard(r, gui && fold ? g_foldPeak : 0.0f, g_foldGamma);
+  glFinish();
+  double t0 = Now();
+  int ok = dvbridge_render_rgb(r, &b.frame, p->meta, p->bytes, pts, p->layered ? pts : NAN, *geometry);
+  glFinish();
+  out.ms[0] = (Now() - t0) * 1000.0;
+  out.reused = ok && dvbridge_render_reused(r);
+  pl_tex tex = ok ? dvbridge_render_texture(r) : NULL;
+  const GLuint id = tex ? pl_opengl_unwrap(g->gl->gpu, tex, NULL, NULL, NULL) : 0;
+  ok = ok && id;
+  if (ok && id != f->fbOf[k])
+  {
+    glDeleteFramebuffers(1, &f->fb[k]);
+    f->fb[k] = FramebufferOf(id);
+    f->fbOf[k] = id;
+  }
+  ok = ok && f->fb[k];
+  out.source = ok && dvbridge_render_source(r, NULL);
+  if (ok && subs)
+  {
+    ok = dvbridge_render_complete(r);
+    Rect(f->fb[k], 700, 1500, 3100, 2100, 0.7f, 0.7f, 0.2f, 0.8f);
+    dvbridge_render_texture_drawn(r);
+  }
+  out.inplace = ok && dvbridge_render_gui_in_place(r);
+  t0 = Now();
+  if (ok && gui && !out.inplace)
+  {
+    KodiComposite(f->fb[k], gui, w, h);
+    dvbridge_render_texture_drawn(r);
+  }
+  glFinish();
+  out.ms[1] = (Now() - t0) * 1000.0;
+  if (ok && picture)
+  {
+    glBindFramebuffer(GL_FRAMEBUFFER, f->fb[k]);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_FLOAT, picture);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  }
+  if (ok && box)
+    dvbridge_render_set_cover_box(r, box, false);
+  t0 = Now();
+  ok = ok && dvbridge_render_pack(r, g->packer, g->fbo, W, H, true, cover);
+  glFinish();
+  out.ms[2] = (Now() - t0) * 1000.0;
+  if (ok && bytes)
+    ok = ReadInto(g->fbo, bytes);
+  if (ok)
+  {
+    const struct dvbridge_candidate* c = dvbridge_render_candidate(r);
+    ok = dvbridge_sent_blocks(c, NULL, 0, out.sent) >= 0;
+    const uint32_t* words = dvbridge_packets(c, &out.count);
+    ok = ok && words && out.count >= 1 && out.count <= 16;
+    if (ok)
+      memcpy(out.packets, words, (size_t)out.count * 32 * sizeof(uint32_t));
+  }
+  out.drawn = ok ? dvbridge_render_gui_drawn(r) : -1;
+  out.kept = dvbridge_render_kept(r);
+  ok = ok && dvbridge_render_commit(r);
+  dvbridge_gl_frame_release(&e);
+  dvbridge_gl_frame_release(&b);
+  out.packed = ok;
+  return out;
+}
+
+// the alpha of a GUI texture sampled where the composite samples it, for every pixel of the raster (row 0 the top)
+static const char ALPHA_FRAGMENT[] =
+    "#version 300 es\nprecision highp float;\nuniform highp sampler2D gui;\nout vec4 color;\n"
+    "void main() {\n"
+    " ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    " color = vec4(textureLod(gui, vec2((float(p.x) + 0.5) / 3840.0, 1.0 - (float(p.y) + 0.5) / 2160.0), 0.0).a,"
+    " 0.0, 0.0, 1.0);\n}\n";
+static GLuint g_alphaProgram, g_alphaTexture, g_alphaFb;
+
+static int GuiAlpha(GLuint gui, float* rgba, float* ga)
+{
+  if (!g_alphaProgram)
+  {
+    g_alphaProgram = Program(FS_VERTEX, ALPHA_FRAGMENT);
+    glGenTextures(1, &g_alphaTexture);
+    glBindTexture(GL_TEXTURE_2D, g_alphaTexture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, W, H);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    g_alphaFb = FramebufferOf(g_alphaTexture);
+    if (!g_vao)
+      glGenVertexArrays(1, &g_vao);
+  }
+  if (!g_alphaProgram || !g_alphaFb)
+    return 0;
+  glBindFramebuffer(GL_FRAMEBUFFER, g_alphaFb);
+  glViewport(0, 0, W, H);
+  glDisable(GL_BLEND);
+  glDisable(GL_SCISSOR_TEST);
+  glUseProgram(g_alphaProgram);
+  glBindVertexArray(g_vao);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, gui);
+  glBindSampler(0, 0);
+  glUniform1i(glGetUniformLocation(g_alphaProgram, "gui"), 0);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  glPixelStorei(GL_PACK_ALIGNMENT, 4);
+  glReadPixels(0, 0, W, H, GL_RGBA, GL_FLOAT, rgba);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glUseProgram(0);
+  glBindVertexArray(0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  for (size_t i = 0; i < (size_t)W * H; ++i)
+    ga[i] = rgba[i * 4];
+  return glGetError() == GL_NO_ERROR;
+}
+
+// the bounds of COVER_GUI (dvbridge_source.c): the composite leaves the picture's alpha of 2 not 2 at a sample of alpha g
+static int Covers(float g)
+{
+  if (g == 0.0f)
+    return 0;
+  const float a = g * g;
+  return a > 0x1p-25f && !(a >= 0x1p-24f && a < 0x1.8p-24f);
+}
+
+struct fold_diff
+{
+  long plain, plainDiffer, under, underDiffer;
+  int lumaMax, chromaMax;
+};
+
+// the bytes of the two packs of a frame (packed with their rows the other way up: framebuffer row r is raster row
+// 2159 - r), against the GUI's alpha ga
+static void FoldCompare(const uint8_t* a, const uint8_t* b, const float* ga, unsigned packets, struct fold_diff* d)
+{
+  for (int r = 0; r < H; ++r)
+  {
+    const int y = H - 1 - r;
+    for (int x = 0; x < W; ++x)
+    {
+      const size_t i = ((size_t)r * W + x) * 4;
+      const int covered = ga[(size_t)y * W + x] != 0.0f || ga[(size_t)y * W + (x & ~1)] != 0.0f;
+      const int same = !memcmp(a + i, b + i, 4);
+      if (!covered)
+      {
+        ++d->plain;
+        d->plainDiffer += !same;
+        continue;
+      }
+      ++d->under;
+      d->underDiffer += !same;
+      const int ya = a[i + 1] << 4 | (a[i + 2] & 15), yb = b[i + 1] << 4 | (b[i + 2] & 15);
+      int ca = a[i] << 4 | a[i + 2] >> 4, cb = b[i] << 4 | b[i + 2] >> 4;
+      if ((unsigned)y * W + (unsigned)x < 3072u * packets)
+      {
+        ca >>= 1;
+        cb >>= 1;
+      }
+      const int dy = abs(ya - yb), dc = abs(ca - cb);
+      d->lumaMax = dy > d->lumaMax ? dy : d->lumaMax;
+      d->chromaMax = dc > d->chromaMax ? dc : d->chromaMax;
+    }
+  }
+}
+
+static uint8_t* g_foldBytes[2];
+static float *g_foldFloats, *g_foldAlpha;
+static struct fold_diff g_foldTotal;
+static long g_foldFrames, g_foldInPlace;
+
+// a frame on both renderers, compared: what is checked and said of it in what
+static int FoldPair(struct gl* g, struct fold_gl* f, const struct picture* p, double pts,
+                    const struct dvbridge_geometry* geometry, GLuint gui, int w, int h, int cover, const int box[4],
+                    int alphaKnown, const char* what, struct fold_frame out[2])
+{
+  if (!alphaKnown && !GuiAlpha(gui, g_foldFloats, g_foldAlpha))
+  {
+    Check(0, "fold: the alpha of the GUI read back");
+    return 0;
+  }
+  for (int k = 0; k < 2; ++k)
+    out[k] = FoldFrame(g, f, k, p, pts, geometry, gui, w, h, k, 0, cover, box, g_foldBytes[k], NULL);
+  struct fold_diff d;
+  memset(&d, 0, sizeof(d));
+  const int packed = out[0].packed && out[1].packed;
+  if (packed)
+    FoldCompare(g_foldBytes[0], g_foldBytes[1], g_foldAlpha, out[0].count, &d);
+  const int sameMeta = packed && out[0].count == out[1].count &&
+                       !memcmp(out[0].packets, out[1].packets, (size_t)out[0].count * 32 * sizeof(uint32_t));
+  const int sameL5 = packed && !memcmp(out[0].sent, out[1].sent, sizeof(out[0].sent));
+  // (the packer composites only a frame that goes out converted; one in the source transport as before)
+  const int way = out[1].source ? !out[1].inplace && !out[0].inplace : out[1].inplace && !out[0].inplace;
+  const int ok = packed && way && sameMeta && sameL5 && !d.plainDiffer && d.lumaMax <= 1 && d.chromaMax <= 1 &&
+                 out[0].drawn == out[1].drawn;
+  char line[768];
+  snprintf(line, sizeof(line),
+           "fold: %s: %s, packer's composite %d; not under the GUI %ld pixels, %ld differ; under it %ld, %ld differ, "
+           "luma %d and chroma %d codes apart at most; metadata the same %d, level 5 sent %u %u %u %u (%s); "
+           "level drawn %d %d",
+           what, out[1].source ? "source transport" : "converted", out[1].inplace, d.plain, d.plainDiffer, d.under,
+           d.underDiffer, d.lumaMax, d.chromaMax, sameMeta, out[1].sent[0], out[1].sent[1], out[1].sent[2],
+           out[1].sent[3], sameL5 ? "the same" : "DIFFERS", out[0].drawn, out[1].drawn);
+  Check(ok, line);
+  g_foldTotal.plain += d.plain;
+  g_foldTotal.plainDiffer += d.plainDiffer;
+  g_foldTotal.under += d.under;
+  g_foldTotal.underDiffer += d.underDiffer;
+  g_foldTotal.lumaMax = d.lumaMax > g_foldTotal.lumaMax ? d.lumaMax : g_foldTotal.lumaMax;
+  g_foldTotal.chromaMax = d.chromaMax > g_foldTotal.chromaMax ? d.chromaMax : g_foldTotal.chromaMax;
+  ++g_foldFrames;
+  g_foldInPlace += out[1].inplace;
+  return ok;
+}
+
+static void FoldReset(struct fold_gl* f)
+{
+  for (int k = 0; k < 2; ++k)
+    dvbridge_renderer_reset(f->r[k]);
+}
+
+// an alpha scaled by s of 255 (a fade), at least 1 where neither is 0
+static void FoldFade(uint8_t* rgba, int w, int h, int s)
+{
+  for (size_t i = 0; i < (size_t)w * h; ++i)
+  {
+    const int a = rgba[i * 4 + 3];
+    int v = (a * s + 127) / 255;
+    if (a && s && !v)
+      v = 1;
+    rgba[i * 4 + 3] = (uint8_t)v;
+  }
+}
+
+static const struct dvbridge_geometry FOLD_WHOLE = {W, H, 0, 0, W, H};
+static const struct dvbridge_geometry FOLD_SCOPE = {W, H, 0, 276, W, 1608, {0, 276, W, 1884}};
+
+static const char* FoldName(int k)
+{
+  return k == 9 ? "a menu over the whole screen (Home)"
+                : k == 10 ? "a dialog over a dimmed screen" : k >= 0 && k < GUI_KINDS ? GUI_NAMES[k] : "?";
+}
+
+static void FoldBytes(struct gl* g, struct fold_gl* f, struct picture* pictures, unsigned count)
+{
+  static const struct
+  {
+    int w, h;
+    int kinds[8];
+  } SETS[] = {{3840, 2160, {1, 2, 3, 5, 7, 9, 10, -1}},
+              {1920, 1080, {1, 3, 4, 6, 7, 8, -1}},
+              {2560, 1440, {3, 7, -1}},
+              {1280, 720, {3, -1}}};
+  uint8_t* rgba = malloc((size_t)W * H * 4);
+  for (unsigned i = 0; i < count; ++i)
+    for (unsigned s = 0; s < sizeof(SETS) / sizeof(*SETS); ++s)
+      for (int j = 0; SETS[s].kinds[j] >= 0; ++j)
+      {
+        const int w = SETS[s].w, h = SETS[s].h, k = SETS[s].kinds[j];
+        g_seed = 991u + (unsigned)(i * 37 + s * 11 + k);
+        GuiPattern(rgba, w, h, k);
+        const GLuint gui = GuiTexture(w, h, rgba);
+        // the whole raster; and a scope picture with bars, for some
+        const int scopes = (i == 3 || i == 5) && (k == 3 || k == 9) && w != 2560 && w != 1280;
+        for (int sc = 0; sc <= scopes; ++sc)
+        {
+          FoldReset(f);
+          char what[200];
+          snprintf(what, sizeof(what), "%s, %s at %dx%d%s", pictures[i].name, FoldName(k), w, h,
+                   sc ? ", a scope picture with bars" : "");
+          struct fold_frame out[2];
+          FoldPair(g, f, &pictures[i], g_pts += 41708.0, sc ? &FOLD_SCOPE : &FOLD_WHOLE, gui, w, h,
+                   DVBRIDGE_COVER_MEASURE, NULL, sc, what, out);
+        }
+        glDeleteTextures(1, &gui);
+      }
+  free(rgba);
+}
+
+// the level 5 block measured, as CoverPart() draws its cases (and a menu over the whole screen): a frame with nothing
+// drawn over it first, then the GUI
+static void FoldL5(struct gl* g, struct fold_gl* f, const struct picture* p)
+{
+  static const struct
+  {
+    double r[2][4];
+    int rects, kind;
+    uint8_t alpha;
+    const char* what;
+  } cases[] = {
+      {{{0}}, 0, 0, 0, "nothing drawn"},
+      {{{0.25, 800 / 1080.0, 0.75, 860 / 1080.0}}, 1, 0, 255, "a subtitle inside the picture"},
+      {{{0.25, 902 / 1080.0, 0.75, 912 / 1080.0}}, 1, 0, 255, "a subtitle 60 rows of the raster above the bottom bar"},
+      {{{0.25, 980 / 1080.0, 0.75, 1040 / 1080.0}}, 1, 0, 255, "a subtitle in the bottom bar"},
+      {{{0.7, 0.02, 0.95, 0.1}}, 1, 0, 255, "a notice over the top bar"},
+      {{{0.6, 0.2, 0.95, 0.3}}, 1, 0, 200, "a notice inside the picture, translucent"},
+      {{{0, 0, 1, 0.08}, {0, 0.9, 1, 1}}, 2, 0, 255, "an OSD, a bar at the top and one at the bottom over the bars"},
+      {{{0, 0, 1, 1}}, 1, 0, 128, "a dimmed screen"},
+      {{{0}}, 0, 9, 0, "a menu over the whole screen (Home)"},
+      {{{0}}, 0, 10, 0, "a dialog over a dimmed screen"},
+      {{{0, 0.126, 1, 0.128}}, 1, 0, 1, "a line of opacity 1 of 255 at the top edge of the picture"},
+  };
+  static const int sizes[2][2] = {{1920, 1080}, {3840, 2160}};
+  uint8_t* rgba = malloc((size_t)W * H * 4);
+  for (int si = 0; si < 2; ++si)
+    for (unsigned ci = 0; ci < sizeof(cases) / sizeof(*cases); ++ci)
+    {
+      const int w = sizes[si][0], h = sizes[si][1];
+      memset(rgba, 0, (size_t)w * h * 4);
+      if (cases[ci].kind)
+        GuiPattern(rgba, w, h, cases[ci].kind);
+      for (int k = 0; k < cases[ci].rects; ++k)
+        GuiRect(rgba, w, h, cases[ci].r[k][0], cases[ci].r[k][1], cases[ci].r[k][2], cases[ci].r[k][3], 255, 255,
+                255, cases[ci].alpha);
+      const GLuint gui = GuiTexture(w, h, rgba);
+      FoldReset(f);
+      // (settled 3 s after the last frame, nothing held: as CoverPart())
+      g_pts += 3e6;
+      for (int k = 0; k < 2; ++k)
+        FoldFrame(g, f, k, p, g_pts, &FOLD_SCOPE, 0, w, h, k, 0, DVBRIDGE_COVER_NONE, NULL, NULL, NULL);
+      char what[200];
+      snprintf(what, sizeof(what), "level 5, %s, %s at %dx%d", p->name, cases[ci].what, w, h);
+      struct fold_frame out[2];
+      FoldPair(g, f, p, g_pts += 41708.0, &FOLD_SCOPE, gui, w, h, DVBRIDGE_COVER_MEASURE, NULL, 0, what, out);
+      glDeleteTextures(1, &gui);
+    }
+  free(rgba);
+}
+
+// an OSD over the bars coming in and going out, frame after frame, measured; then the same with the box of what is
+// drawn (frames presented a frame ahead), and frames with nothing over them after it
+static void FoldSequence(struct gl* g, struct fold_gl* f, const struct picture* p)
+{
+  static const int FADE[] = {0, 1, 8, 32, 96, 160, 255, 255, 160, 96, 32, 8, 1, 0};
+  uint8_t* rgba = malloc((size_t)W * H * 4);
+  static const int box[4] = {0, 0, W, H};
+  for (int how = 0; how < 2; ++how)
+  {
+    FoldReset(f);
+    for (unsigned n = 0; n < sizeof(FADE) / sizeof(*FADE) + 3; ++n)
+    {
+      const int s = n < sizeof(FADE) / sizeof(*FADE) ? FADE[n] : -1;
+      char what[160];
+      if (s < 0)
+      {
+        // nothing over the picture: the frames of both renderers the same bytes and blocks
+        struct fold_frame out[2];
+        g_pts += 41708.0;
+        for (int k = 0; k < 2; ++k)
+          out[k] = FoldFrame(g, f, k, p, g_pts, &FOLD_SCOPE, 0, 0, 0, k, 0, DVBRIDGE_COVER_NONE, NULL,
+                             g_foldBytes[k], NULL);
+        snprintf(what, sizeof(what), "fold: the OSD gone (%s), frame %u: the same bytes and level 5 (%u %u %u %u)",
+                 how ? "a frame ahead" : "measured", n, out[1].sent[0], out[1].sent[1], out[1].sent[2],
+                 out[1].sent[3]);
+        Check(out[0].packed && out[1].packed && !memcmp(g_foldBytes[0], g_foldBytes[1], (size_t)W * H * 4) &&
+                  !memcmp(out[0].sent, out[1].sent, sizeof(out[0].sent)),
+              what);
+        continue;
+      }
+      memset(rgba, 0, (size_t)1920 * 1080 * 4);
+      GuiRect(rgba, 1920, 1080, 0, 0, 1, 0.08, 10, 10, 10, 160);
+      GuiRect(rgba, 1920, 1080, 0, 0.8, 1, 1, 10, 10, 10, 200);
+      GuiRect(rgba, 1920, 1080, 0.05, 0.9, 0.7, 0.91, 230, 230, 230, 255);
+      FoldFade(rgba, 1920, 1080, s);
+      const GLuint gui = GuiTexture(1920, 1080, rgba);
+      snprintf(what, sizeof(what), "the OSD %s (%s), frame %u, opacity %d of 255", n < 7 ? "coming in" : "going out",
+               how ? "a frame ahead, the box of what is drawn" : "measured", n, s);
+      struct fold_frame out[2];
+      FoldPair(g, f, p, g_pts += 41708.0, &FOLD_SCOPE, gui, 1920, 1080,
+               how ? DVBRIDGE_COVER_BOX : DVBRIDGE_COVER_MEASURE, how ? box : NULL, 0, what, out);
+      glDeleteTextures(1, &gui);
+    }
+  }
+  free(rgba);
+}
+
+// a GUI texture of floats (3840x2160, nearest texel) with alphas around the bounds of COVER_GUI, each over a block of 4
+// x 3 texels (4 x 4 in the bottom bar), so that a pixel inside a block takes that alpha however the sampler rounds a
+// coordinate at a texel's centre (zink on lavapipe takes the next texel at some centres, and not at the same ones for
+// the composite's interpolated coordinate and for one computed in a shader): every pixel inside a block is drawn over
+// by Kodi's composite (its alpha left other than 2) exactly where the bounds say (Covers()), no pixel away from the
+// blocks is, and the edges measured from the texture are those measured on the picture. Row 100: a ramp of 960 alphas,
+// a from 2^-27 to 2^-23; row 150: each bound of a and the three floats of g either side of it (c 1: only the alphas
+// that leave 2, and a block that does not in the bottom bar)
+static void FoldBlock(float* t, int x0, int y0, int w, int h, float g)
+{
+  for (int y = y0; y < y0 + h; ++y)
+    for (int x = x0; x < x0 + w; ++x)
+    {
+      // (rows from the top of the GUI as laid out, which the composite puts on the same rows of the raster)
+      float* p = t + ((size_t)(H - 1 - y) * W + x) * 4;
+      p[0] = p[1] = p[2] = 1.0f;
+      p[3] = g;
+    }
+}
+
+static void FoldThreshold(struct gl* g, struct fold_gl* f, const struct picture* p)
+{
+  float* t = malloc((size_t)W * H * 16);
+  float* picture = malloc((size_t)W * H * 16);
+  signed char* want = malloc((size_t)W * H);
+  static const float bounds[3] = {0x1p-25f, 0x1p-24f, 0x1.8p-24f};
+  for (int c = 0; c < 2; ++c)
+  {
+    memset(t, 0, (size_t)W * H * 16);
+    // want: 1 drawn over, 0 not, -1 not judged (the edge of a block, and the texels next to it)
+    memset(want, 0, (size_t)W * H);
+    long inside[2] = {0, 0};
+    int blocks = 0;
+    struct
+    {
+      int x, y, w, h;
+      float g;
+    } b[1024];
+    for (int k = 0; k < 960; ++k)
+    {
+      float gv;
+      if (c == 0)
+        gv = exp2f(-13.5f + 2.0f * (float)k / 959.0f);
+      else
+      {
+        // a from 2^-26 to 2^-25, and from 2^-24 to 1.49 2^-24: alphas that leave 2, each moved down to one that does
+        const float a = k < 480 ? 0x1p-26f * (1.0f + (float)k / 479.0f)
+                                : 0x1p-24f * (1.0f + 0.49f * (float)(k - 480) / 479.0f);
+        gv = sqrtf(a);
+        while (Covers(gv))
+          gv = nextafterf(gv, 0.0f);
+      }
+      b[blocks++] = (__typeof__(b[0])){4 * k, 99, 4, 3, gv};
+    }
+    int n = 0;
+    for (int i = 0; i < 3; ++i)
+    {
+      float gv = sqrtf(bounds[i]);
+      for (int u = 0; u < 3; ++u)
+        gv = nextafterf(gv, 0.0f);
+      for (int u = 0; u < 7; ++u, gv = nextafterf(gv, 1.0f))
+        if (c == 0 || !Covers(gv))
+          b[blocks++] = (__typeof__(b[0])){8 * n++, 149, 4, 3, gv};
+    }
+    if (c == 1)
+    {
+      float gv = sqrtf(0x1.8p-25f);
+      while (!Covers(gv))
+        gv = nextafterf(gv, 1.0f);
+      b[blocks++] = (__typeof__(b[0])){1900, 1999, 4, 4, gv};
+    }
+    for (int i = 0; i < blocks; ++i)
+    {
+      FoldBlock(t, b[i].x, b[i].y, b[i].w, b[i].h, b[i].g);
+      for (int y = b[i].y - 1; y <= b[i].y + b[i].h; ++y)
+        for (int x = b[i].x - 1; x <= b[i].x + b[i].w; ++x)
+          if (x >= 0 && y >= 0 && x < W && y < H)
+            want[(size_t)y * W + x] = -1;
+    }
+    for (int i = 0; i < blocks; ++i)
+      for (int y = b[i].y + 1; y < b[i].y + b[i].h - 1; ++y)
+        for (int x = b[i].x + 1; x < b[i].x + b[i].w - 1; ++x)
+        {
+          want[(size_t)y * W + x] = (signed char)Covers(b[i].g);
+          ++inside[Covers(b[i].g)];
+        }
+    GLuint gui = 0;
+    glGenTextures(1, &gui);
+    glBindTexture(GL_TEXTURE_2D, gui);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, W, H, 0, GL_RGBA, GL_FLOAT, t);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    FoldReset(f);
+    struct fold_frame out[2];
+    g_pts += 3e6;
+    for (int k = 0; k < 2; ++k)
+      out[k] = FoldFrame(g, f, k, p, g_pts, &FOLD_SCOPE, 0, W, H, k, 0, DVBRIDGE_COVER_NONE, NULL, NULL, NULL);
+    // the composite's picture (renderer 0), and the frame measured both ways
+    g_pts += 41708.0;
+    for (int k = 0; k < 2; ++k)
+      out[k] = FoldFrame(g, f, k, p, g_pts, &FOLD_SCOPE, gui, W, H, k, 0, DVBRIDGE_COVER_MEASURE, NULL, NULL,
+                         k ? NULL : picture);
+    long mismatched = 0, away = 0;
+    for (size_t i = 0; i < (size_t)W * H; ++i)
+    {
+      const int composite = picture[i * 4 + 3] != 2.0f;
+      away += want[i] == 0;
+      if (want[i] >= 0 && composite != want[i] && ++mismatched <= 8)
+        printf("fold: threshold %d: pixel %zu, %zu: the composite left %a, the bounds say %s\n", c, i % W, i / W,
+               picture[i * 4 + 3], want[i] ? "drawn over" : "not drawn over");
+    }
+    char line[600];
+    snprintf(line, sizeof(line),
+             "fold: threshold %d: %d blocks; inside them %ld pixels of an alpha whose blend leaves 2 and %ld of one "
+             "that does not, %ld pixels away from them; %ld where the composite and the bounds differ; level 5 "
+             "measured %u %u %u %u and %u %u %u %u (%s), packer's composite %d",
+             c, blocks, inside[0], inside[1], away, mismatched, out[0].sent[0], out[0].sent[1], out[0].sent[2],
+             out[0].sent[3], out[1].sent[0], out[1].sent[1], out[1].sent[2], out[1].sent[3],
+             memcmp(out[0].sent, out[1].sent, sizeof(out[0].sent)) ? "DIFFER" : "the same", out[1].inplace);
+    Check(out[0].packed && out[1].packed && out[1].inplace && !mismatched && inside[0] > 0 &&
+              (c == 1 || inside[1] > 0) && !memcmp(out[0].sent, out[1].sent, sizeof(out[0].sent)) &&
+              // (c 0: the top bar drawn over, not the bottom one; c 1: the bottom bar drawn over, not the top one)
+              out[0].sent[2] == (c ? 276u : 0u) && out[0].sent[3] == (c ? 0u : 276u),
+          line);
+    glDeleteTextures(1, &gui);
+  }
+  free(t);
+  free(picture);
+  free(want);
+}
+
+// a picture drawn again under the GUI (a pause): the reuse on (renderer 1) against off (renderer 0), the same frames
+static void FoldReuse(struct gl* g, struct fold_gl* f, const struct picture* p)
+{
+  uint8_t* rgba = malloc((size_t)1920 * 1080 * 4);
+  GuiPattern(rgba, 1920, 1080, 1);
+  const GLuint gui = GuiTexture(1920, 1080, rgba);
+  // fold: the packer's composite in each frame; subs: the frame whose PQ subtitles give the composite back
+  static const struct
+  {
+    int fold, subs[4];
+    int reused[4], kept;
+    const char* what;
+  } runs[] = {
+      {1, {0, 0, 0, 0}, {0, 1, 1, 1}, 0, "the packer's composite in every frame"},
+      {1, {0, 1, 0, 0}, {0, 1, 0, 1}, 0, "the packer's composite, PQ subtitles in the second frame"},
+      {0, {0, 0, 0, 0}, {0, 0, 1, 1}, 1, "Kodi's composite (as before: a copy kept)"},
+  };
+  for (unsigned ri = 0; ri < sizeof(runs) / sizeof(*runs); ++ri)
+  {
+    FoldReset(f);
+    dvbridge_render_allow_reuse(f->r[0], false);
+    dvbridge_render_allow_reuse(f->r[1], true);
+    g_pts += 41708.0;
+    int same = 1, packed = 1, reused[4] = {0}, kept = 0;
+    for (int n = 0; n < 4; ++n)
+    {
+      struct fold_frame out[2];
+      for (int k = 0; k < 2; ++k)
+        out[k] = FoldFrame(g, f, k, p, g_pts, &FOLD_SCOPE, gui, 1920, 1080, runs[ri].fold, runs[ri].subs[n],
+                           DVBRIDGE_COVER_MEASURE, NULL, g_foldBytes[k], NULL);
+      packed &= out[0].packed && out[1].packed && out[1].inplace == (runs[ri].fold && !runs[ri].subs[n]);
+      same &= !memcmp(g_foldBytes[0], g_foldBytes[1], (size_t)W * H * 4) &&
+              !memcmp(out[0].sent, out[1].sent, sizeof(out[0].sent));
+      reused[n] = out[1].reused;
+      kept = out[1].kept;
+    }
+    char line[400];
+    snprintf(line, sizeof(line),
+             "fold: reuse, %s: the same bytes and level 5 as with the reuse off %d; taken again %d %d %d %d (want %d %d "
+             "%d %d); a copy kept %d (want %d)",
+             runs[ri].what, same, reused[0], reused[1], reused[2], reused[3], runs[ri].reused[0], runs[ri].reused[1],
+             runs[ri].reused[2], runs[ri].reused[3], kept, runs[ri].kept);
+    Check(packed && same && !memcmp(reused, runs[ri].reused, sizeof(reused)) && kept == runs[ri].kept, line);
+  }
+  dvbridge_render_allow_reuse(f->r[0], true);
+  glDeleteTextures(1, &gui);
+  free(rgba);
+}
+
+static void FoldTime(struct gl* g, struct fold_gl* f, struct picture* pictures, const unsigned* which, unsigned n)
+{
+  static const int kinds[] = {1, 3, 5, 9};
+  uint8_t* rgba = malloc((size_t)1920 * 1080 * 4);
+  for (unsigned i = 0; i < n; ++i)
+    for (unsigned ki = 0; ki < sizeof(kinds) / sizeof(*kinds); ++ki)
+      for (int sc = 0; sc < 2; ++sc)
+      {
+        GuiPattern(rgba, 1920, 1080, kinds[ki]);
+        const GLuint gui = GuiTexture(1920, 1080, rgba);
+        // [way][part: render, composite, packing, all][repetition]; then the same picture drawn again (a pause)
+        double t[2][2][4][7];
+        for (int again = 0; again < 2; ++again)
+        {
+          FoldReset(f);
+          for (int rep = 0; rep < 7 + 1; ++rep)
+          {
+            if (!again || rep == 0)
+              g_pts += 41708.0;
+            for (int k = 0; k < 2; ++k)
+            {
+              const double t0 = Now();
+              const struct fold_frame out =
+                  FoldFrame(g, f, k, &pictures[which[i]], g_pts, sc ? &FOLD_SCOPE : &FOLD_WHOLE, gui, 1920, 1080, k,
+                            0, DVBRIDGE_COVER_MEASURE, NULL, NULL, NULL);
+              const double all = (Now() - t0) * 1000.0;
+              if (rep == 0)
+                continue; // (the first: the program cache, and for a pause the frame that is drawn)
+              for (int part = 0; part < 3; ++part)
+                t[again][k][part][rep - 1] = out.ms[part];
+              t[again][k][3][rep - 1] = all;
+            }
+          }
+        }
+        for (int a = 0; a < 2; ++a)
+          for (int k = 0; k < 2; ++k)
+            for (int part = 0; part < 4; ++part)
+              qsort(t[a][k][part], 7, sizeof(double), Compare);
+        for (int a = 0; a < 2; ++a)
+          printf("time: %s, %s%s%s: Kodi's composite %.1f ms (render %.1f, composite %.1f, packing %.1f); the packer's "
+                 "%.1f ms (render %.1f, packing %.1f) (medians of 7)\n",
+                 pictures[which[i]].name, FoldName(kinds[ki]), sc ? ", scope picture" : "",
+                 a ? ", the picture drawn again" : "", t[a][0][3][3], t[a][0][0][3], t[a][0][1][3], t[a][0][2][3],
+                 t[a][1][3][3], t[a][1][0][3], t[a][1][2][3]);
+        glDeleteTextures(1, &gui);
+      }
+  free(rgba);
+}
+
+static void FoldPart(struct gl* g, struct picture* pictures, unsigned count)
+{
+  g_foldParts = getenv("P5GUI_FOLD_PARTS");
+  struct fold_gl f;
+  memset(&f, 0, sizeof(f));
+  for (int k = 0; k < 2; ++k)
+  {
+    f.r[k] = dvbridge_renderer_create(g->gl->gpu, g->log);
+    if (f.r[k])
+      dvbridge_render_use_source_transport(f.r[k], 0);
+  }
+  g_foldBytes[0] = malloc((size_t)W * H * 4);
+  g_foldBytes[1] = malloc((size_t)W * H * 4);
+  g_foldFloats = malloc((size_t)W * H * 16);
+  g_foldAlpha = malloc((size_t)W * H * sizeof(float));
+  g_compositePeak = g_foldPeak;
+  g_compositeGamma = g_foldGamma;
+  Check(f.r[0] && f.r[1] && g_foldBytes[0] && g_foldBytes[1] && g_foldFloats && g_foldAlpha &&
+            dvbridge_gl_packer_gui(g->packer),
+        "fold: two renderers, and the packer has the program that composites the GUI");
+  Check(dvbridge_render_can_cover_gui(f.r[1]),
+        "fold: the edges drawn over can be measured from the GUI texture on this GPU (its blend rounds as that "
+        "measure supposes)");
+  if (g_failures)
+    return;
+  if (FoldAsked("bytes"))
+    FoldBytes(g, &f, pictures, count);
+  if (FoldAsked("l5"))
+  {
+    FoldL5(g, &f, &pictures[5]);
+    FoldL5(g, &f, &pictures[3]);
+  }
+  if (FoldAsked("seq"))
+    FoldSequence(g, &f, &pictures[3]);
+  if (FoldAsked("threshold"))
+    FoldThreshold(g, &f, &pictures[5]);
+  if (FoldAsked("reuse"))
+    FoldReuse(g, &f, &pictures[3]);
+  if (FoldAsked("level"))
+  {
+    // the source transport, level 1 of the conversion under the GUI: a picture that it carries at level 1 only goes out
+    // converted under the GUI (dvbridge_render_gui_level()), the others in the source transport as before
+    for (int k = 0; k < 2; ++k)
+    {
+      dvbridge_render_use_source_transport(f.r[k], 1);
+      dvbridge_render_gui_level(f.r[k], 1);
+    }
+    uint8_t* rgba = malloc((size_t)1920 * 1080 * 4);
+    GuiPattern(rgba, 1920, 1080, 1);
+    const GLuint gui = GuiTexture(1920, 1080, rgba);
+    long converted = 0;
+    for (unsigned i = 0; i < count; ++i)
+    {
+      FoldReset(&f);
+      char what[160];
+      snprintf(what, sizeof(what), "dvguilevel 1, %s, the player information at 1920x1080", pictures[i].name);
+      struct fold_frame out[2];
+      FoldPair(g, &f, &pictures[i], g_pts += 41708.0, &FOLD_WHOLE, gui, 1920, 1080, DVBRIDGE_COVER_MEASURE, NULL,
+               i > 0, what, out);
+      converted += !out[1].source && out[1].drawn == 1 && out[1].inplace;
+    }
+    char line[200];
+    snprintf(line, sizeof(line), "fold: dvguilevel 1: %ld of %u pictures go out converted at level 1 under the GUI, "
+             "with the packer's composite; the others in the source transport as before", converted, count);
+    Check(converted >= 1, line);
+    for (int k = 0; k < 2; ++k)
+    {
+      dvbridge_render_gui_level(f.r[k], 0);
+      dvbridge_render_use_source_transport(f.r[k], 0);
+    }
+    glDeleteTextures(1, &gui);
+    free(rgba);
+  }
+  if (FoldAsked("lift"))
+  {
+    // the black lifted (standard output), and another GUI white and tone curve (300 %, a pure power of 2.4)
+    uint8_t* rgba = malloc((size_t)W * H * 4);
+    for (int v = 0; v < 2; ++v)
+    {
+      for (int k = 0; k < 2; ++k)
+        dvbridge_render_set_black_lift(f.r[k], v ? 0 : 32);
+      g_foldPeak = g_compositePeak = v ? 609.0f / 10000.0f : 203.0f / 10000.0f;
+      g_foldGamma = g_compositeGamma = v ? 2.4f : 0.0f;
+      for (int kind = 1; kind <= 7; kind += 6)
+      {
+        g_seed = 4242u + (unsigned)kind;
+        GuiPattern(rgba, W, H, kind);
+        const GLuint gui = GuiTexture(W, H, rgba);
+        FoldReset(&f);
+        char what[160];
+        snprintf(what, sizeof(what), "%s, %s at 3840x2160, %s", pictures[3].name, GUI_NAMES[kind],
+                 v ? "the GUI white at 300 % and a pure power of 2.4" : "the black lifted by 32 codes");
+        struct fold_frame out[2];
+        FoldPair(g, &f, &pictures[3], g_pts += 41708.0, &FOLD_WHOLE, gui, W, H, DVBRIDGE_COVER_MEASURE, NULL, 0,
+                 what, out);
+        glDeleteTextures(1, &gui);
+      }
+    }
+    for (int k = 0; k < 2; ++k)
+      dvbridge_render_set_black_lift(f.r[k], 0);
+    g_foldPeak = g_compositePeak = 203.0f / 10000.0f;
+    g_foldGamma = g_compositeGamma = 0.0f;
+    free(rgba);
+  }
+  if (FoldAsked("time"))
+  {
+    static const unsigned which[2] = {3, 5};
+    FoldTime(g, &f, pictures, which, 2);
+  }
+  printf("fold: %ld frames compared, %ld with the packer's composite; not under the GUI %ld pixels, %ld differ; under "
+         "it %ld, %ld differ, luma %d and chroma %d codes apart at most\n",
+         g_foldFrames, g_foldInPlace, g_foldTotal.plain, g_foldTotal.plainDiffer, g_foldTotal.under,
+         g_foldTotal.underDiffer, g_foldTotal.lumaMax, g_foldTotal.chromaMax);
+  for (int k = 0; k < 2; ++k)
+  {
+    glDeleteFramebuffers(1, &f.fb[k]);
+    dvbridge_renderer_destroy(f.r[k]);
+  }
+}
+#endif
+
 int main(int argc, char** argv)
 {
   if (argc < 6)
@@ -1670,6 +2470,10 @@ int main(int argc, char** argv)
       CoverPart(&g, &pictures[5]);
       CoverPart(&g, &pictures[3]);
     }
+#endif
+#ifdef DVBRIDGE_RENDER_GUI_IN_PLACE_STANDARD
+    else if (!strcmp(mode, "fold"))
+      FoldPart(&g, pictures, COUNT);
 #endif
   }
   printf("libplacebo: %ld warnings and errors\n", g_messages);

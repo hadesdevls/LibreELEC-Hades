@@ -48,7 +48,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover guifold blacklift brighter dtm scopeaside"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -2206,6 +2206,48 @@ stage_p5cover() {
     else rg_item p5cover-rows-mutant FAILED "not caught"; fi
   else rg_item p5cover-rows-mutant FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/p5cover" "$O/p" "$O/p-mut"
+}
+
+# The GUI over a frame of standard Dolby Vision that goes out converted composited by the packer of the converted
+# transport as it packs (dvbridge_render_set_gui_in_place_standard(); p5gui_test.c, fold): two renderers draw the same
+# frames, one with Kodi's composite of the tree's shaders into the picture as before, the other with the packer's. Every
+# pixel that the GUI covers neither at itself nor at the even pixel of its pair the same bytes; under the GUI at most a
+# code apart (the largest difference said); the metadata and the level 5 block measured the same, with GUIs over and
+# beside the bars of a scope picture, an OSD coming in and going out (measured, and with the box of a frame presented a
+# frame ahead), menus over the whole screen, and alphas around the bounds at which the blend leaves the picture's alpha
+# of 2; a picture drawn again under the GUI taken again without a copy; dvguilevel; the black lifted and another GUI
+# white. Then the times (llvmpipe: said, not judged), and six mutants that must each fail: the edges measured on the
+# picture alone, any alpha of the GUI over a bar drawn over, the copy kept, the black not lifted, the alpha not squared,
+# and the check of the GPU's blend that supposes every alpha draws.
+FOLD_MUTANTS="cover-picture:mut-fold-cover-picture.py:dvbridge_render.c:l5 cover-any:mut-fold-cover-any.py:dvbridge_source.c:threshold kept:mut-fold-kept.py:dvbridge_render.c:reuse lift:mut-fold-lift.py:dvbridge_gl_pack.c:lift alpha:mut-fold-alpha.py:pack_gles300.frag:lift blend:mut-fold-blend.py:dvbridge_source.c:threshold"
+stage_guifold() {
+  local K L F O v m name edit file parts caught=0 total=0 detail=""
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/guifold; rg_fresh "$O"
+  if ! grep -q 'DVBRIDGE_RENDER_GUI_IN_PLACE_STANDARD' "$K/tools/dvbridge/dvbridge_render.h"; then
+    rg_item guifold FAILED "the tree has no dvbridge_render_set_gui_in_place_standard()"; return 1
+  fi
+  rg_bridge "$K" "$L" "$F" "$TS/p5gui_test.c" "$O/p" ||
+    { rg_item guifold FAILED "not built: $(tail -n 3 "$O/p.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/fold.log" gpu nice -n 19 timeout 7200 "$O/p" "$IN/bl_el.mkv" fold "$K/system/shaders/GLES/2.0" "$IN" "$IN"
+  v=$(rg_pass "$O/fold.log" '^ALL PASSED$')
+  rg_item guifold "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:   fold' "$O/fold.log") checks, $(grep -a -c '^FAIL' "$O/fold.log") failed; $(grep -a -m1 '^fold: [0-9]* frames compared' "$O/fold.log" | cut -c7-)"
+  rg_log "$O/time.log" gpu P5GUI_FOLD_PARTS=time nice -n 19 timeout 3600 "$O/p" "$IN/bl_el.mkv" fold "$K/system/shaders/GLES/2.0" "$IN" "$IN"
+  for m in $FOLD_MUTANTS; do
+    IFS=: read -r name edit file parts <<< "$m"
+    total=$((total + 1))
+    if mutant "fold-$name" "$TS/$edit" "$file" && rg_bridge "$RG_W/mut/fold-$name" "$L" "$F" "$TS/p5gui_test.c" "$O/p-$name"; then
+      rg_log "$O/mut-$name.log" gpu P5GUI_FOLD_PARTS="$parts" nice -n 19 timeout 3600 "$O/p-$name" "$IN/bl_el.mkv" fold "$K/system/shaders/GLES/2.0" "$IN" "$IN"
+      if grep -a -q '^FAILED' "$O/mut-$name.log"; then
+        caught=$((caught + 1)); detail="$detail $name: $(grep -a -c '^FAIL:' "$O/mut-$name.log") checks fail;"
+      else detail="$detail $name: NOT CAUGHT;"; fi
+    else detail="$detail $name: does not apply or build;"; fi
+    rg_rm "$RG_W/mut/fold-$name" "$O/p-$name"
+  done
+  if [ "$caught" = "$total" ]; then rg_item guifold-mutants PASSED "$caught of $total fail as they must:$detail"
+  else rg_item guifold-mutants FAILED "$caught of $total caught:$detail"; fi
+  rg_rm "$O/p"
 }
 
 # The black lifted in the pixels of standard output (issue #37; a choice that is not the most faithful,
