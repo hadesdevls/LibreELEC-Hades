@@ -1,0 +1,97 @@
+# Installing LibreELEC Hades
+
+How to write LibreELEC Hades to a drive and start it, from Windows or from Linux, with or without Secure Boot, and how it lives next to Windows on one PC. The short version is in the [README](../README.md#installing-and-starting).
+
+## What to download
+
+From the [releases](https://github.com/hadesdevls/LibreELEC-Hades/releases/latest):
+
+- the image, `LibreELEC-Hades-<version>-Generic.x86_64.img.gz`;
+- `SHA256SUMS` and `SHA256SUMS.sig`, the signed list of the files of the release: keep them in the same folder as the image, and the installer checks that the image is the one that I published ([how](updates.md#the-list-of-a-release-sha256sumssig));
+- an installer: `LibreELEC-Hades-Installer.exe` for Windows, which comes with its own README, or `LibreELEC-Hades-Installer.py` for Linux.
+
+Any other program that writes disk images works too, without the check of the signed list. A USB drive of 8 GB or more is enough; a USB SSD runs more smoothly than a stick.
+
+## With Windows
+
+Run `LibreELEC-Hades-Installer.exe`. It lists your drives with their model, size and serial number, asks you to type a word before it touches anything, writes the image, and checks what it wrote. It can also update LibreELEC Hades on a drive without touching your settings, download a release (*Download...*, the newest or an earlier one that has not been withdrawn, kept only when it matches the signed list), restart the PC once into LibreELEC Hades, and remove LibreELEC Hades. It speaks 15 languages.
+
+## With Linux
+
+`LibreELEC-Hades-Installer.py` is one Python program (Python 3.8 or newer, nothing else to install). Writing and updating need root (sudo); downloading and checking do not.
+
+1. Download the image with `SHA256SUMS` and `SHA256SUMS.sig` into one folder, or let the program do it: `python3 LibreELEC-Hades-Installer.py download`.
+2. Plug in the USB drive and run `sudo python3 LibreELEC-Hades-Installer.py write LibreELEC-Hades-<version>-Generic.x86_64.img.gz`. The program offers only the drives that it may write; to confirm, you type the name of the drive (for example `sdb`). Everything on it is erased, and what is written is read back and compared.
+3. Start the PC from the drive.
+
+It also does, as the installer for Windows does:
+
+- `--secure-boot` with `write`: the drive starts with Secure Boot on this PC ([below](#secure-boot-optional)); it needs the `openssl` program of your system;
+- `update` and an update file (`.tar`): LibreELEC Hades on a drive is updated at its next start, keeping its settings and add-ons;
+- `write` to a whole disk inside the PC that your Linux does not use (not the disk it starts from, nor one with anything mounted, a swap, LVM, RAID or an encrypted volume on it): it shows the model, serial number, size and partitions of the disk, and to confirm you type ERASE, a space and the last 4 characters of its serial number;
+- `forget`: this PC forgets a drive that it starts with Secure Boot without asking (the drive keeps everything on it);
+- `boot-next`: the PC restarts once into LibreELEC Hades, through an entry that its boot menu already lists; it makes no entry and changes no boot order;
+- `--diagnostics` with `write`: the diagnostics are on from the first start ([diagnostics](diagnostics.md));
+- `verify` says what vouches for a file, and `list` lists the drives and which can be written.
+
+It speaks 15 languages and follows the language of the system; `--language` chooses one. It never writes the disk that your Linux runs from, nor the drive that holds the image or the program, and goes to the network only for `download`, only to the release page of LibreELEC Hades on GitHub. Not tried on hardware yet.
+
+## The first start
+
+1. **Start the PC from the drive.** Restart the PC, open its boot menu (F8, F11, F12 or Esc on most PCs) and choose the drive.
+2. **Choose "Run"** in the boot menu of LibreELEC Hades (it starts by itself after 5 seconds). The first start prepares the storage and restarts once.
+3. **Answer the first-run wizard:** language, the name of the system, the network and the services. If you want to copy files to the system over the network, turn Samba on here; the wizard then shows the address, the user and the password that you need. SSH is a separate switch.
+4. **Tell LibreELEC Hades about your display.** *Your display* says what it found (the display, what it takes, a sound bar or receiver in between, the TV remote over HDMI-CEC) and asks only whether it is a projector (and how bright) and whether you want HDR videos as HDR or SDR. Going on without an answer changes nothing.
+
+<p align="center">
+  <img alt="The boot menu of LibreELEC Hades: the eclipse on the right, and four entries with a line each: Run (recommended), Run (internal disks read-only), Live and Installer, with the wait of 5 seconds below them" src="images/boot-menu.png" width="760">
+  <br><sub>The boot menu on a UEFI PC (a capture of the real menu in a virtual machine).</sub>
+</p>
+
+| Entry | What it does |
+| --- | --- |
+| Run (recommended) | The normal start. The PC's internal disks stay hidden, and each device reaches only its own memory. |
+| Run (internal disks read-only) | Shows the internal disks, mounted read-only, and starts devices as LibreELEC does. Since 2.0 it needs a yes at the computer. |
+| Live | Settings and add-ons stay in memory only and are gone at power off. |
+| Installer | Installs LibreELEC Hades on a disk that you choose, erasing it. It asks twice first, it is never the entry that starts by itself, and since 2.0 it needs a yes at the computer. |
+
+## A PC for LibreELEC Hades alone
+
+Without Windows: write the image to a USB drive, start the PC from it and choose *Installer* in the boot menu. It installs LibreELEC Hades on the internal disk that you choose, erasing it, and from then on the PC starts from that disk, without the USB drive. From Linux, the installer for Linux can write a whole disk inside the PC that Linux does not use ([above](#with-linux)).
+
+## Windows and LibreELEC Hades on one PC
+
+- **Back to Windows:** shut LibreELEC Hades down and start the PC normally, or choose *Restart into Windows* in the power menu.
+- **Into LibreELEC Hades from Windows:** *Restart into LibreELEC Hades* in the installer (and a shortcut on the desktop, if you want one) starts it once, without the boot menu key. *Restart LibreELEC Hades* in the power menu comes back to it even where Windows comes first. When a restart meant for LibreELEC Hades came back to Windows, the installer says so the next time it is opened, with the key of the boot menu.
+- **Started from USB, LibreELEC Hades changes nothing in Windows.** Of the PC's boot settings it only sets which entry starts next, once. It never adds, removes or reorders the PC's boot entries.
+- **On an internal disk instead of a USB drive:** the installer for Windows explains the two ways, making room without erasing anything, or using a whole secondary disk, never the one Windows starts from.
+
+## Secure Boot (optional)
+
+If your PC keeps Secure Boot on, as many Windows 11 PCs do, tick **Start with Secure Boot** in the installer for Windows, or add `--secure-boot` to `write` in the installer for Linux. Without it nothing changes, and LibreELEC Hades needs Secure Boot turned off.
+
+- The installer makes a key for that PC alone and signs the boot loader and the kernel with it. The private key stays in the storage of the drive.
+- On the first start the PC shows a blue screen once: choose **Enroll MOK**, **Continue**, **Yes**, type the 4-digit code that the installer showed, and **Reboot**. Updates do not ask for it again.
+- From then on LibreELEC Hades starts with Secure Boot on, and the kernel loads only signed drivers. An update made inside LibreELEC Hades is signed in memory on the PC itself.
+- It starts through shim and MokManager of Debian 13, signed by Microsoft. It never changes the Secure Boot keys of your PC, its boot order or Windows.
+- A drive that this PC cannot tell is its own (one it has not started before, one whose storage was made again, or a copy) starts only after Enter or the power button at the computer, within 30 seconds, once the screen has said which disk it is.
+- On a PC whose key was made by a LibreELEC Hades before 2.0, *Settings > LibreELEC > System > Seal > Secure Boot key* offers to replace it ([Extras](features.md#a-new-secure-boot-key)).
+
+Good to know before you choose it:
+
+- Another Linux on the same PC should be up to date (from February 2025 or later): with Secure Boot on, shim keeps older Linux boot loaders from starting. Windows is not affected.
+- Some PCs, laptops above all, come with *Allow Microsoft 3rd Party UEFI CA* turned off in their firmware settings. Turn it on, or LibreELEC Hades will not start with Secure Boot; Windows starts as before either way.
+- Turning Secure Boot itself on or off in the firmware settings can make Windows ask for its BitLocker recovery key. Enrolling the key of LibreELEC Hades does not.
+
+## Updating without the update channel
+
+From 1.2, LibreELEC Hades finds its new versions itself (*Settings > LibreELEC > Updates*). 1.0 and 1.1 do not, so they are updated one of these ways, which also work on any version:
+
+- **With an installer:** the installer for Windows ("Update" on the drive that has LibreELEC Hades), or `update` of the installer for Linux. It writes the new system and keeps everything else.
+- **As in LibreELEC, with the `.tar` file** of the new version: copy it to the `Update` folder (`/storage/.update`) and restart. Over the network that folder is a share of the system, and file sharing (Samba) is off until you turn it on:
+  1. In *Settings > LibreELEC > Services* turn Samba on. A window shows the name of the system, the user (`libreelec`) and the password that LibreELEC Hades generates for it; the same page keeps them if you need them again.
+  2. On your computer open `\\<name of the system>\Update` (Windows) or `smb://<name of the system>/Update` (Mac, Linux), and sign in with that user and password.
+  3. Copy the `.tar` file there and restart the system.
+
+  A `.tar` that LibreELEC Hades cannot confirm as signed is installed only after you say yes on the TV, and since 2.0 after a yes at the computer at the next start. To skip the question, copy the release's `hades-manifest.json` and `hades-manifest.json.sig` with it, or let the system reach GitHub: it recognizes the newest release by itself. [How updates are kept safe](updates.md).
+- **SSH is a separate switch.** While root still has LibreELEC's default password, SSH only accepts keys: set a password first (the first-run wizard asks for it when you turn SSH on) if you want to log in with one.

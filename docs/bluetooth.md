@@ -50,3 +50,17 @@ echo "options btusb enable_autosuspend=0" > /storage/.config/modprobe.d/btusb.co
 ```
 
 and restart; `/sys/module/btusb/parameters/enable_autosuspend` then shows `N`. Delete the file to undo it.
+
+## Codecs
+
+Since 2.0, headphones and speakers that take aptX, aptX HD or LDAC get their sound in that codec instead of SBC. When a device connects, the sound server offers LDAC (high, standard, then mobile quality), aptX HD, aptX and SBC, in that order, and the first one that the device takes is used; the codec last used with a device is tried first the next time. LDAC is for sending only. Not tried with real headphones yet: the encoders were checked on the host and the sound server in a virtual machine.
+
+To see the codecs of a device and change the one in use, over SSH, while it is connected:
+
+```
+pactl list cards short
+pactl send-message /card/bluez_card.XX_XX_XX_XX_XX_XX/bluez list-codecs
+pactl send-message /card/bluez_card.XX_XX_XX_XX_XX_XX/bluez switch-codec '"aptx_hd"'
+```
+
+The first line gives the name of the card, `bluez_card.` and the address of the device. The names of the codecs are `ldac_hq`, `ldac_sq`, `ldac_mq`, `aptx_hd`, `aptx`, `sbc`, `sbc_xq_453`, `sbc_xq_512`, `sbc_xq_552` and `faststream`; a device takes only some of them.
