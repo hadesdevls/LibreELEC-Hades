@@ -12,8 +12,13 @@
 //
 // Checked: the scene not further from the master than the static metadata, where the display can show the master;
 // no more hues turned round (more than 90 degrees) than with the static metadata; every value within the display's
-// range; a trade that is asked for changes the picture, the brighter ones brighter in order; and the scene drawn
-// again after the trades the same bytes as before them (nothing of a trade stays). Printed for the report: the means,
+// range; a trade that is asked for changes the picture, the brighter ones brighter in order; the scene drawn again
+// after the trades the same bytes as before them (nothing of a trade stays); and a scene held at the static peak (its
+// brightest at or above the 12-bit code under it) drawn as with the static metadata, byte for byte, where the scene
+// below that peak changes the picture (the scene map saying where it holds the scene at that peak); and a scene of
+// half the static peak drawn as a film whose static metadata had that peak, byte for byte, by BT.2390 and by the
+// spline (its knee where libplacebo puts a film's, map_scene(); the scene's own average there is caught). Printed for
+// the report: the means,
 // the highlights, the light of each, and the pixels brighter than the scene's 2x2 measurement (a point of a pixel).
 //
 // Usage: dtm_test <picture> <chroma location> <max luminance> <min luminance> <maxcll> <maxfall> <p3|2020|none>
@@ -571,8 +576,10 @@ int main(int argc, char** argv)
   g.pic = malloc(N * 16);
   struct master ms = {malloc(N * 3 * sizeof(float)), malloc(N * sizeof(float)), malloc(N)};
   float* sceneBytes = malloc(N * 16);
-  Check(g.gl && g.renderer && g.pic && ms.itp && ms.top && ms.inner && sceneBytes, "libplacebo and the renderer");
-  if (!g.gl || !g.renderer || !g.pic || !ms.itp || !ms.top || !ms.inner || !sceneBytes)
+  float* staticBytes = malloc(N * 16);
+  Check(g.gl && g.renderer && g.pic && ms.itp && ms.top && ms.inner && sceneBytes && staticBytes,
+        "libplacebo and the renderer");
+  if (!g.gl || !g.renderer || !g.pic || !ms.itp || !ms.top || !ms.inner || !sceneBytes || !staticBytes)
     return 1;
 
   // --- the picture as P010, as Kodi imports a VAAPI surface
@@ -689,11 +696,13 @@ int main(int argc, char** argv)
     scene.scene.present = dvbridge_scene_map_next(&sm, &p, &mx);
     scene.scene.max_pq = mx;
     scene.scene.avg_pq = sm.avg > 0 ? (float)sm.avg / 4095.0f : 0.0f;
+    scene.scene.at_peak = scene.scene.present && sm.at_peak;
     dvbridge_scene_map_reset(&sm);
     p.max_pq = p.shown_max_pq = specksCode;
     specks.scene.present = dvbridge_scene_map_next(&sm, &p, &mx);
     specks.scene.max_pq = mx;
     specks.scene.avg_pq = sm.avg > 0 ? (float)sm.avg / 4095.0f : 0.0f;
+    specks.scene.at_peak = specks.scene.present && sm.at_peak;
   }
   Check(scene.scene.present && specks.scene.present, "the scene map takes the scene");
   // the pixels brighter than the measurement: a point of light of a pixel or two, above the mean of its 2x2 block
@@ -767,7 +776,10 @@ int main(int argc, char** argv)
     struct result st = {.de = deStatic}, sc = {.de = deScene}, tr = {.de = deTrade};
     const int s1 = Draw(&g, &b.frame, &plain, &D->m);
     if (s1)
+    {
+      memcpy(staticBytes, g.pic, N * 16);
       Measure(D, g.pic, &ms, &st);
+    }
     const int s2 = Draw(&g, &b.frame, &scene, &D->m);
     if (s2)
     {
@@ -780,6 +792,25 @@ int main(int argc, char** argv)
       continue;
     Print(name, D, "static", &st);
     Print(name, D, "scene", &sc);
+    // a scene held at the static peak is mapped as without the setting, byte for byte; one below it is not
+    {
+      long differ = 0;
+      for (size_t i = 0; i < N * 4; ++i)
+        differ += sceneBytes[i] != staticBytes[i];
+      const int atPeak = topCode >= dvbridge_scene_map_peak_code(plain.max_luma > 0 ? plain.max_luma : plain.max_cll);
+      printf("R %s %s scene-vs-static: %ld of %zu values differ (the scene %s the static peak)\n", name, D->name,
+             differ, N * 4, atPeak ? "held at" : "below");
+      if (atPeak)
+        snprintf(what, sizeof(what), "%s: the scene held at the static peak drawn as with the static metadata, "
+                 "byte for byte (%ld values differ)", D->name, differ);
+      else
+        snprintf(what, sizeof(what), "%s: the scene below the static peak changes the picture (%ld values)",
+                 D->name, differ);
+      Check(atPeak ? differ == 0 : differ > 0, what);
+      snprintf(what, sizeof(what), "%s: the scene map holds the scene at the static peak where its brightest is at "
+               "or above the code under it (%d, %d)", D->name, (int)scene.scene.at_peak, atPeak);
+      Check((int)scene.scene.at_peak == atPeak, what);
+    }
     snprintf(what, sizeof(what), "%s: the scene not further from the master than the static metadata where the "
              "display can show it (%.4f, %.4f)", D->name, sc.show_mean, st.show_mean);
     Check(sc.show_mean <= st.show_mean + 1e-3, what);
@@ -867,6 +898,45 @@ int main(int argc, char** argv)
     snprintf(what, sizeof(what), "%s: the scene drawn again after the trades, the same bytes", D->name);
     Check(again, what);
   }
+  // a scene below the static peak (half of it, as libplacebo converts it: above every display's peak) drawn as a film
+  // whose static metadata had that peak, byte for byte, by each curve: BT.2390, which does not read the knee, and the
+  // spline, which has the knee of such a film (map_scene()). The scene's own average is below its brightest, as a
+  // measured one is: a knee taken from it draws the scene unlike the film. The black of these pictures (0.005 cd/m2)
+  // is given to the renderer, which gives libplacebo its sentinel of infinite contrast (dvbridge_display_mapping()):
+  // were the source's black to reach the curve, the film's knee would move and the scene's not
+  {
+    const float half = 0.5f * (plain.max_luma > 0 ? plain.max_luma : plain.max_cll);
+    struct dvbridge_plain film = plain, held = plain;
+    film.max_luma = half;
+    held.scene.present = true;
+    held.scene.max_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, half);
+    held.scene.avg_pq = 0.5f * held.scene.max_pq;
+    held.scene.at_peak = false;
+    static const struct
+    {
+      const char* name;
+      int curve;
+    } curves[] = {{"bt2390", DVBRIDGE_HDR10_CURVE_BT2390}, {"spline", DVBRIDGE_HDR10_CURVE_SPLINE}};
+    for (unsigned c = 0; c < sizeof(curves) / sizeof(*curves); ++c)
+    {
+      struct dvbridge_hdr10_mapping m = displays[0].m;
+      m.curve = curves[c].curve;
+      const int s1 = Draw(&g, &b.frame, &film, &m);
+      if (s1)
+        memcpy(staticBytes, g.pic, N * 16);
+      const int s2 = s1 && Draw(&g, &b.frame, &held, &m);
+      long differ = 0;
+      for (size_t i = 0; s2 && i < N * 4; ++i)
+        differ += g.pic[i] != staticBytes[i];
+      printf("R %s %s-%s scene-vs-film: %ld of %zu values differ (a scene of %.0f cd/m2 against a film of that "
+             "peak)\n", name, displays[0].name, curves[c].name, differ, N * 4, half);
+      char what[200];
+      snprintf(what, sizeof(what), "%s %s: a scene below the static peak drawn as a film of that peak, byte for byte "
+               "(%ld values differ)", displays[0].name, curves[c].name, differ);
+      Check(s1 && s2 && differ == 0, what);
+    }
+  }
+  free(staticBytes);
   free(deStatic);
   free(deScene);
   free(deTrade);

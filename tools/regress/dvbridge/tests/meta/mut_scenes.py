@@ -24,7 +24,7 @@ MUTANTS = [
      [('            if (a > s->max) {', '            if (a > s->max && k > DVBRIDGE_SCENE_MAP_AHEAD_MAX) {')],
      'scenes', '-', 'no step toward a light measured ahead: the whole rise on the light\'s own picture'),
     ('scenes-peak-floor', 'tools/dvbridge/dvbridge_scene_map.c',
-     [('    *max_out = s->max >= bound ? (float)peak_pq(picture->static_peak) : (float)s->max / 4095.0f;',
+     [('    *max_out = s->at_peak ? (float)peak_pq(picture->static_peak) : (float)s->max / 4095.0f;',
        '    *max_out = (float)s->max / 4095.0f;')],
      'scenes', '-', 'a scene at the mastering peak mapped from the 12-bit code under the peak'),
     ('scenes-shown-ahead', 'tools/dvbridge/dvbridge_measured.c',

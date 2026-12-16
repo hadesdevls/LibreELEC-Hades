@@ -1821,15 +1821,20 @@ stage_reuse() {
 # hadeshdr10brightness, hadeshdr10highlights, hadeshdr10specks): the PQ chart and the base layer of the profile 8.1
 # picture, each drawn as it is and mapped to SDR at 100 and 203 cd/m2 and to HDR10 at 150 cd/m2 with the static
 # metadata, by its own scene (the scene map of the tree) and with each trade, every pixel against the picture as it is
-# in Delta E ITP; the tone curves of every gain (libplacebo-9100); the brightest of a picture with the specks left out
-# (dvbridge_measured.c). Five mutants, each caught by the check named: a gain where none is asked for, highlight detail
-# where none is asked for, the highlight detail not applied (dvbridge_render.c), the specks never left out
-# (dvbridge_measured.c), the gain not applied after the curve (libplacebo).
+# in Delta E ITP; a scene held at the static peak drawn as by the static metadata and a scene of half that peak as a
+# film of that peak, byte for byte; the tone curves of every gain (libplacebo-9100); the brightest of a picture with
+# the specks left out (dvbridge_measured.c). Seven mutants, each caught by the check named: a gain where none is asked
+# for, highlight detail where none is asked for, the highlight detail not applied (dvbridge_render.c), the specks
+# never left out (dvbridge_measured.c), the gain not applied after the curve (libplacebo), a scene held at the static
+# peak mapped from the peak converted again, the spline's knee of a scene at the scene's own average
+# (dvbridge_render.c).
 DTM_MUTS="gain-leak:render:mut-dtm-gain-leak.py:with no trade, the pixels well within
 detail-leak:render:mut-dtm-detail-leak.py:detail-low: the picture changed
 detail-ignored:render:mut-dtm-detail-ignored.py:detail-high: the picture changed
 specks-ignored:measured:mut-dtm-specks-ignored.py:specks: the specks left out
-gain-no-exposure:lp:lp-mut-dtm-gain-exposure.py:brighter-1/3: brighter than the one before"
+gain-no-exposure:lp:lp-mut-dtm-gain-exposure.py:brighter-1/3: brighter than the one before
+peak-converted:render:mut-dtm-peak-converted.py:the scene held at the static peak drawn as with the static metadata
+knee-scene-average:render:mut-dtm-knee-scene-average.py:spline: a scene below the static peak drawn as a film of that peak"
 stage_dtm() {
   local K L F O v t lp rc ok=0 n=0 name kind edit want tree log pics detail
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -1855,7 +1860,7 @@ stage_dtm() {
     case $t in
       curves) detail=$(grep -a -m1 '^curves:' "$O/tree-$t.log" | cut -c1-200) ;;
       specks) detail="$(grep -a -c '^ok:' "$O/tree-$t.log") checks" ;;
-      *) detail="$(grep -a -c '^ok:' "$O/tree-$t.log") checks; $(grep -a -E '^R .* (sdr100|hdr150) scene-vs-static' "$O/tree-$t.log" | sed 's/^R [^ ]* //' | cut -c1-120 | tr '\n' ';')" ;;
+      *) detail="$(grep -a -c '^ok:' "$O/tree-$t.log") checks; $(grep -a -E '^R .* ((sdr100|hdr150) scene-vs-static|scene-vs-film)' "$O/tree-$t.log" | sed 's/^R [^ ]* //' | cut -c1-120 | tr '\n' ';')" ;;
     esac
     rg_item "dtm-$t" "$(rg_say "$v")" "$(rg_rest "$v"): $detail"
   done
@@ -1875,7 +1880,7 @@ stage_dtm() {
     else echo "mutant $name: not caught by \"$want\" ($(grep -a -c '^FAIL' "$log") failed checks)"; fi
     rg_rm "$RG_W/mut/dtm-$name" "$RG_W/lp-dtm-$name"
   done 3<<< "$DTM_MUTS"
-  rg_item dtm-mutants "$([ $ok = $n ] && [ $n = 5 ] && echo PASSED || echo FAILED)" "$ok of $n mutants caught by the check named (a gain where none is asked for; highlight detail where none is asked for; the highlight detail not applied; the specks never left out; the gain not applied after the curve)"
+  rg_item dtm-mutants "$([ $ok = $n ] && [ $n = 7 ] && echo PASSED || echo FAILED)" "$ok of $n mutants caught by the check named (a gain where none is asked for; highlight detail where none is asked for; the highlight detail not applied; the specks never left out; the gain not applied after the curve; a scene at the static peak mapped from the peak converted again; the spline's knee at the scene's own average)"
 }
 
 rg_main "$STAGES" "$@"
