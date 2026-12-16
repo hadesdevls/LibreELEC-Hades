@@ -50,7 +50,7 @@ MUTANTS = [
     ('ser-l1-old-rule', D + 'dvbridge_metadata.h',
      [('    DV_REFUSE(l1 <= 1, "two level 1 blocks");\n    d->reading.l1_none = !l1;',
        '    DV_REFUSE(l1 == 1, l1 ? "two level 1 blocks" : "no level 1 block");\n    d->reading.l1_none = !l1;')],
-     'serializer', '10', 'the rule before: a frame without a level 1 block is refused (the video went out as HDR10)'),
+     'serializer', '11', 'the rule before: a frame without a level 1 block is refused (the video went out as HDR10)'),
     ('ser-l1-not-inferred', D + 'dvbridge_metadata.h',
      [('            if (!l12 && !dvbridge_dv_inferred_l1(d, c, count_pos))',
        '            if (false && !dvbridge_dv_inferred_l1(d, c, count_pos))')],
