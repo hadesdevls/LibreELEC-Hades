@@ -2841,4 +2841,24 @@ MUTANTS = [
       [('        state.y -= static_cast<float>(m_crop.top);\n', '')], {'crop': 1}),
     m('sceneahead-no-render-pictures', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp',
       [('      m_vaapiOutput.ReserveRenderPictures(NUM_RENDER_PICS + m_sceneAheadMore);\n', '')], {'scene_ahead': 2}),
+    # ---- (2.0) ArtCNN C4F16, the upscaler for animation (upscalers/artcnn_src.py): the shader that Kodi carries no
+    # longer what the tool makes of the original, the original another file, ArtCNN asked at the size of AiUpscale,
+    # offered for videos of 1080p and above as well, given the file of another model, and a tool that reads past a line
+    # it does not know
+    m('artcnn-shader-weight-changed', 'system/hades/upscalers/ArtCNN_C4F16.glsl',
+      [('mat4(-0.08193566,', 'mat4(-0.08193567,')], {'artcnn_src': 2}),
+    m('artcnn-original-changed', 'tools/dvbridge/artcnn/ArtCNN_C4F16.glsl',
+      [('M4(-0.08193566,', 'M4(-0.08193567,')], {'artcnn_src': 2}),
+    m('artcnn-runs-at-aiupscale-size', 'xbmc/cores/VideoPlayer/VideoRenderers/UpscalerChoice.h',
+      [('    case FSRCNNX16:\n    case ARTCNN:\n', '    case FSRCNNX16:\n'),
+       ('    case AIUPSCALE_LINEART:\n', '    case AIUPSCALE_LINEART:\n    case ARTCNN:\n')], {'artcnn_src': 1}),
+    m('artcnn-offered-for-film', 'system/settings/settings.xml',
+      [('              <option label="62083">5</option> <!-- AiUpscale Fast 2x LineArt -->\n',
+        '              <option label="62083">5</option> <!-- AiUpscale Fast 2x LineArt -->\n'
+        '              <option label="60000">6</option>\n', 3)], {'artcnn_src': 1}),
+    m('artcnn-other-model-file', 'tools/dvbridge/dvbridge_upscale.c',
+      [('{"ArtCNN_C4F16.glsl", NULL}', '{"ArtCNN_C4F32.glsl", NULL}')], {'artcnn_src': 1}),
+    m('artcnn-tool-takes-any-line', 'tools/dvbridge/artcnn/artcnn_fragment.py',
+      [("            fail('%s: a line of an unknown form: %s' % (desc, line.strip()[:120]))\n", '            pass\n')],
+      {'artcnn_src': 1}),
 ]

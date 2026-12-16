@@ -249,6 +249,11 @@
 #             polls of address 1 timing out, and a hot plug after which another device holds it. With every patch
 #             each one must end with libCEC on the kernel's address, every key of the TV given to the client and no
 #             message refused; without libcec-9017 the last two must fail and the first two pass
+#   upscalers (2.0) ArtCNN C4F16, the upscaler for animation made from the compute passes that ArtCNN publishes, in
+#             the source (upscalers/artcnn_src.py: the original of v1.6.2, the shader that the tool of
+#             tools/dvbridge/artcnn makes again from it byte for byte, the tool that stops on a line it does not
+#             know, and the condition, value and file of ArtCNN alike in the settings, UpscalerChoice.h and the
+#             bridge), with its mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -403,6 +408,7 @@ build() {
                          /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       linkbad_src) cp $S/output/presfix/linkbad_src.py $D/t ;;
       hotplug_src) cp $S/modes/hotplug_src.py $D/t ;;
+      artcnn_src) cp $S/upscalers/artcnn_src.py $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
       linkdepth) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkdepth_test.cpp -o $D/t ;;
       src_check) cp $S/linkdepth/src_check.py $D/t ;;
@@ -846,7 +852,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     *) $D/t ;;
@@ -962,6 +968,7 @@ pass_re() {
     projector_settle) echo '^PROJECTOR-SETTLE PASSED$' ;;
     settle_src) echo '^SETTLE-SRC PASSED$' ;;
     gbm_surface) echo '^GBM-SURFACE PASSED$' ;;
+    artcnn_src) echo '^ARTCNN-SRC PASSED$' ;;
     *) echo '^ALL PASSED' ;;
   esac
 }
@@ -1751,5 +1758,13 @@ stage_libcec() {
   fi
 }
 STAGES="$STAGES libcec"
+
+# (2.0) the upscalers: ArtCNN C4F16 for animation (upscalers/artcnn_src.py), and its mutants
+stage_upscalers() {
+  check artcnn_src
+  mutants artcnn_src
+  mutants_clean
+}
+STAGES="$STAGES upscalers"
 
 rg_main "$STAGES" "$@"
