@@ -32,17 +32,41 @@ scrambles at low rates. A link above 340 MHz now always has the 1/40
 ratio, so the check after a hot-plug looks at it. The kernel log says
 when the 1/40 ratio was taken without the EDID saying it.
 
+The EDID also decides whether the link goes out as HDMI or as DVI, and
+issue #28 showed it after a resume from a sleep of 17 hours: the kernel
+set the 594 MHz link up with scrambling and the 1/40 ratio, which the
+EDID did not say ("no SCDC in it"), and the check of the state right
+after found both missing ("mismatch in hdmi_scrambling (expected yes,
+found no)", the same for the 1/40 ratio) and nothing else; the AV
+receiver, already on that input, showed no picture, and no HPD came to
+repair it. An EDID that does not say HDMI (the receiver's while its TV
+is off is the likely one) makes i915 set the transcoder up in DVI mode,
+and the retry of intel_hdmi_compute_config() that assumes the user knows
+better lets the 594 MHz link past the 165 MHz of DVI; i915 reads the
+scrambling bits back only from a transcoder in HDMI mode. There is no
+DVI link above 165 MHz, and none above 340 MHz without scrambling, so
+above 340 MHz, wherever the port scrambles, the link now goes out as
+HDMI as well: with the AVI InfoFrame, the RGB range that the Broadcast
+RGB property gives an HDMI sink (limited for a CTA mode when it is left
+on automatic), and no audio unless the "audio" property asks for it,
+since the EDID says none. DVI stays where the user asked for it (the
+"audio" property, force-dvi) and where the pipe also drives another
+output, as in intel_hdmi_compute_has_hdmi_sink(). The kernel log says
+"HDMI, scrambling and TMDS bit clock ratio 1/40, which the sink's EDID
+does not say".
+
 The decision is in intel_hdmi_scrambling.h, with KUnit tests in
 drm_hdmi_scrambling_test.c (594 MHz with and without the EDID, the
 limit, 4K at 24/30 Hz, a port that does not scramble, the SCDC writes
-with and without the EDID).
+with and without the EDID, a link above 340 MHz as HDMI where the EDID
+does not say HDMI, and not where DVI was asked for or the pipe is cloned).
 ---
- .../drm/i915/display/intel_display_types.h    |  5 ++
- drivers/gpu/drm/i915/display/intel_hdmi.c     | 36 ++++++--
- .../drm/i915/display/intel_hdmi_scrambling.h  | 79 +++++++++++++++++
- drivers/gpu/drm/tests/Makefile                |  1 +
- .../gpu/drm/tests/drm_hdmi_scrambling_test.c  | 85 +++++++++++++++++++
- 5 files changed, 197 insertions(+), 9 deletions(-)
+ .../drm/i915/display/intel_display_types.h    |   5 +
+ drivers/gpu/drm/i915/display/intel_hdmi.c     |  57 ++++++++--
+ .../drm/i915/display/intel_hdmi_scrambling.h  | 104 +++++++++++++++++
+ drivers/gpu/drm/tests/Makefile                |   1 +
+ .../gpu/drm/tests/drm_hdmi_scrambling_test.c  | 106 ++++++++++++++++++
+ 5 files changed, 264 insertions(+), 9 deletions(-)
  create mode 100644 drivers/gpu/drm/i915/display/intel_hdmi_scrambling.h
  create mode 100644 drivers/gpu/drm/tests/drm_hdmi_scrambling_test.c
 
@@ -63,7 +87,7 @@ index d0fb5dc..8167a17 100644
  	 * connected since hpd_low_since (intel_hdmi_detect, i915.hpd_hold_ms) */
  	bool hpd_held;
 diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
-index f81895a..1564b61 100644
+index bf3396a..4beca12 100644
 --- a/drivers/gpu/drm/i915/display/intel_hdmi.c
 +++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
 @@ -71,6 +71,7 @@
@@ -74,7 +98,36 @@ index f81895a..1564b61 100644
  #include "intel_hdmi_vsif.h"
  #include "intel_link_bw.h"
  #include "intel_lspcon.h"
-@@ -3498,14 +3499,26 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+@@ -3279,6 +3280,8 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 	/* Hades: ... carrying HDR as YCbCr 4:2:2 (drm_dvbridge_hdr10t.h) */
+ 	const bool hdr10t = dv_requested && to_intel_digital_connector_state(conn_state)->dv_lab_hdr10t;
+ 	const bool hdr10_guarded = intel_hdmi_hdr10_guarded(conn_state);
++	/* Hades: an HDMI link that the sink's EDID does not say HDMI for (intel_hdmi_scrambling.h) */
++	bool hdmi_by_clock;
+ 	int requested_bpp;
+ 	char detail[384];
+ 	int ret;
+@@ -3303,6 +3306,19 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 	pipe_config->output_format = INTEL_OUTPUT_FORMAT_RGB;
+ 	pipe_config->dv_lab_hdr10t = hdr10t;
+ 
++	/*
++	 * Hades: above 340 MHz HDMI, also where the sink's EDID does not say it (none, or an AV
++	 * receiver's while its TV is off): there is no DVI link of that rate (#28)
++	 */
++	hdmi_by_clock = !pipe_config->has_hdmi_sink &&
++		intel_hdmi_link_as_hdmi(adjusted_mode->crtc_clock,
++					source_supports_scrambling(encoder),
++					to_intel_digital_connector_state(conn_state)->force_audio ==
++					HDMI_AUDIO_OFF_DVI,
++					intel_hdmi_is_cloned(pipe_config));
++	if (hdmi_by_clock)
++		pipe_config->has_hdmi_sink = true;
++
+ 	if (pipe_config->has_hdmi_sink)
+ 		pipe_config->has_infoframe = true;
+ 
+@@ -3498,14 +3514,32 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
  
  	pipe_config->lane_count = 4;
  
@@ -100,16 +153,22 @@ index f81895a..1564b61 100644
 +
 +		pipe_config->hdmi_scrambling |= link.scrambling;
 +		pipe_config->hdmi_high_tmds_clock_ratio |= link.high_tmds_clock_ratio;
-+		if (link.high_tmds_clock_ratio && !scdc->scrambling.supported)
++		if (hdmi_by_clock || (link.high_tmds_clock_ratio && !scdc->scrambling.supported))
 +			drm_info(display->drm,
-+				 "[CONNECTOR:%d:%s] TMDS clock %d kHz: scrambling and TMDS bit clock ratio 1/40, which the sink's EDID does not say (%s)\n",
++				 "[CONNECTOR:%d:%s] TMDS clock %d kHz: %s, which the sink's EDID does not say (%s)\n",
 +				 connector->base.base.id, connector->base.name,
 +				 pipe_config->port_clock,
-+				 connector->detect_edid ? "no SCDC in it" : "not read");
++				 !hdmi_by_clock ? "scrambling and TMDS bit clock ratio 1/40" :
++				 scdc->scrambling.supported ? "HDMI" :
++				 "HDMI, scrambling and TMDS bit clock ratio 1/40",
++				 !connector->detect_edid ? "not read" :
++				 !hdmi_by_clock ? "no SCDC in it" :
++				 scdc->scrambling.supported ? "no HDMI vendor block in it" :
++				 "no HDMI vendor block and no SCDC in it");
  	}
  
  	intel_vrr_compute_config(pipe_config, conn_state);
-@@ -4205,7 +4218,12 @@ bool intel_hdmi_handle_sink_scrambling(struct intel_encoder *encoder,
+@@ -4205,7 +4239,12 @@ bool intel_hdmi_handle_sink_scrambling(struct intel_encoder *encoder,
  	struct drm_scrambling *sink_scrambling =
  		&connector->base.display_info.hdmi.scdc.scrambling;
  
@@ -125,10 +184,10 @@ index f81895a..1564b61 100644
  	drm_dbg_kms(display->drm,
 diff --git a/drivers/gpu/drm/i915/display/intel_hdmi_scrambling.h b/drivers/gpu/drm/i915/display/intel_hdmi_scrambling.h
 new file mode 100644
-index 0000000..80a4df8
+index 0000000..e1b7ab6
 --- /dev/null
 +++ b/drivers/gpu/drm/i915/display/intel_hdmi_scrambling.h
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,104 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
 + * Hades: the scrambling and the TMDS bit clock ratio of an HDMI link, and when the sink's SCDC is
@@ -147,6 +206,16 @@ index 0000000..80a4df8
 + * where the sink's EDID says it scrambles at low rates. The sink is told through its SCDC where
 + * its EDID says it has one, and also where the link needs it and the EDID is not known; what was
 + * written that way is written back once the link no longer needs it.
++ *
++ * The EDID also decides whether the link goes out as HDMI or as DVI (display_info.is_hdmi), and
++ * one that does not say HDMI (none, or one that an AV receiver gives while its TV is off) sent the
++ * link of 594 MHz as DVI, past the sink's limits by the retry of intel_hdmi_compute_config() that
++ * assumes the user knows better. i915 reads the scrambling bits back only from a transcoder in
++ * HDMI mode, so the check of the state after the resume found them missing ("mismatch in
++ * hdmi_scrambling"), and the AV receiver showed no picture. There is no DVI link above 165 MHz,
++ * and none above 340 MHz without scrambling, so such a link goes out as HDMI too, wherever the
++ * port scrambles; DVI stays where the user asked for it (the "audio" property) and where the pipe
++ * also drives another output, whose InfoFrames are not sent (intel_hdmi_compute_has_hdmi_sink()).
 + */
 +#ifndef __INTEL_HDMI_SCRAMBLING_H__
 +#define __INTEL_HDMI_SCRAMBLING_H__
@@ -182,6 +251,21 @@ index 0000000..80a4df8
 +		s.high_tmds_clock_ratio = true;
 +	}
 +	return s;
++}
++
++/*
++ * Whether a link whose sink's EDID does not say HDMI goes out as HDMI all the same.
++ *
++ * @clock: the pixel clock of the mode, kHz (the TMDS character rate of such a link: RGB, 8 bits)
++ * @source_scrambles: the port scrambles
++ * @dvi_asked: the user asked for DVI (the "audio" property: force-dvi)
++ * @cloned: the pipe also drives another output
++ */
++static inline bool intel_hdmi_link_as_hdmi(int clock, bool source_scrambles, bool dvi_asked,
++					   bool cloned)
++{
++	return clock > INTEL_HDMI_TMDS_MAX_UNSCRAMBLED_KHZ && source_scrambles && !dvi_asked &&
++	       !cloned;
 +}
 +
 +/*
@@ -222,14 +306,15 @@ index bf4d7d0..a2e8c38 100644
  	drm_format_helper_test.o \
 diff --git a/drivers/gpu/drm/tests/drm_hdmi_scrambling_test.c b/drivers/gpu/drm/tests/drm_hdmi_scrambling_test.c
 new file mode 100644
-index 0000000..43dfdae
+index 0000000..604c11d
 --- /dev/null
 +++ b/drivers/gpu/drm/tests/drm_hdmi_scrambling_test.c
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,106 @@
 +// SPDX-License-Identifier: MIT
 +/*
 + * Hades: KUnit tests of intel_hdmi_scrambling.h (issue #28): the scrambling and TMDS bit clock
-+ * ratio of an HDMI link with and without the sink's EDID, and when the sink's SCDC is written.
++ * ratio of an HDMI link with and without the sink's EDID, when the sink's SCDC is written, and
++ * when a link goes out as HDMI where the EDID does not say HDMI.
 + */
 +#include <kunit/test.h>
 +
@@ -296,9 +381,29 @@ index 0000000..43dfdae
 +	KUNIT_EXPECT_FALSE(test, blind);
 +}
 +
++static void drm_test_hdmi_scrambling_as_hdmi(struct kunit *test)
++{
++	/* 3840x2160 at 60 Hz, 8 bit RGB: 594 MHz with an EDID that does not say HDMI, or none (#28) */
++	KUNIT_EXPECT_TRUE(test, intel_hdmi_link_as_hdmi(594000, true, false, false));
++
++	/* just above and at the limit; HDMI 1.4 rates go out as the EDID says, as before */
++	KUNIT_EXPECT_TRUE(test, intel_hdmi_link_as_hdmi(340001, true, false, false));
++	KUNIT_EXPECT_FALSE(test, intel_hdmi_link_as_hdmi(340000, true, false, false));
++	KUNIT_EXPECT_FALSE(test, intel_hdmi_link_as_hdmi(297000, true, false, false));
++	KUNIT_EXPECT_FALSE(test, intel_hdmi_link_as_hdmi(148500, true, false, false));
++
++	/* a port that does not scramble */
++	KUNIT_EXPECT_FALSE(test, intel_hdmi_link_as_hdmi(594000, false, false, false));
++
++	/* DVI asked for by the user, a pipe that drives another output too: DVI, as before */
++	KUNIT_EXPECT_FALSE(test, intel_hdmi_link_as_hdmi(594000, true, true, false));
++	KUNIT_EXPECT_FALSE(test, intel_hdmi_link_as_hdmi(594000, true, false, true));
++}
++
 +static struct kunit_case drm_hdmi_scrambling_tests[] = {
 +	KUNIT_CASE(drm_test_hdmi_scrambling_link),
 +	KUNIT_CASE(drm_test_hdmi_scrambling_sink_scdc),
++	KUNIT_CASE(drm_test_hdmi_scrambling_as_hdmi),
 +	{ }
 +};
 +
