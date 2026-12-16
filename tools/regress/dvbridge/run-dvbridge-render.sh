@@ -13,9 +13,9 @@
 # 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
 # again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
-# that Low-Latency takes from its setting (stage llcurve), the black lifted in the
-# pixels of standard output (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can ask for (stage
-# dtm).
+# that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
+# measurement and the choices around them (stage dvdefaults), the black lifted in the pixels of standard output
+# (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can ask for (stage dtm).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -38,7 +38,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve trims p5cover blacklift dtm"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults trims p5cover blacklift dtm"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1594,6 +1594,54 @@ stage_llcurve() {
     else rg_item llcurve-mutant-spline FAILED "NOT CAUGHT"; fi
   else rg_item llcurve-mutant-spline FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/llcurve-spline" "$O/m"
+}
+
+# The defaults of the mappings of Dolby Vision decided by measurement (dvdefaults_test.c, 2.0), as the settings.xml of
+# the Kodi tree and the bridge have them: the automatic curve of Dolby Vision mapped to an HDR display (libplacebo's
+# spline; BT.2390 for HDR10, HDR10+ and HLG; SMPTE ST 2094-10 an option of its own), the trim pass by output (on by
+# default for an HDR display, off for SDR, and why it is off where it is), and the automatic curve of Dolby Vision mapped
+# to SDR (libplacebo's knee or the report's by the white and the gamma of the display) at every display measured, the
+# three named ones and custom ones of their values, a white between two measured, the per-video method "BT.2390,
+# libplacebo's knee" first and HDR10, HDR10+ and HLG keeping their curve. Each mutant must break the check named after
+# it: ten of the bridge's header (built again) and three of settings.xml (the same test on an edited copy).
+stage_dvdefaults() {
+  local K L F O v m name x file want n
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/dvdefaults; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/dvdefaults_test.c" "$O/t" ||
+    { rg_item dvdefaults FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/dvdefaults.log" nice -n 19 timeout 600 "$O/t" "$K/system/settings/settings.xml"
+  v=$(rg_pass "$O/dvdefaults.log" '^PASSED: 0 failed$')
+  rg_item dvdefaults "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/dvdefaults.log") checks"
+  # <mutant>:<file it edits: under tools/dvbridge, or settings.xml>:<the check it must break>
+  for m in hdr-auto-st2094:dvbridge_placebo.h:hdr-auto-dv trim-hdr-off:dvbridge_placebo.h:trim-hdr-default \
+           trim-sdr-on:dvbridge_placebo.h:trim-sdr-default trim-reason:dvbridge_placebo.h:trim-reasons \
+           sdr-knees-swapped:dvbridge_placebo.h:sdr-presets sdr-edges-open:dvbridge_placebo.h:sdr-measured \
+           sdr-gamma-ignored:dvbridge_placebo.h:sdr-measured sdr-gamma22-ignored:dvbridge_placebo.h:sdr-gamma \
+           sdr-on-plain:dvbridge_placebo.h:sdr-plain sdr-knee-ignored:dvbridge_placebo.h:sdr-knee \
+           xml-trimpasshdr-off:settings.xml:trim-hdr-default xml-sdrcurve-bt2390:settings.xml:sdr-default \
+           xml-hdr10curve-no-st2094:settings.xml:hdr-st2094; do
+    name=${m%%:*}; x=${m#*:}; file=${x%%:*}; want=${x#*:}
+    if [ "$file" = settings.xml ]; then
+      cp "$K/system/settings/settings.xml" "$O/settings-$name.xml"
+      if rg_edit "$O/settings-$name.xml" "$TS/mut-dvdefaults-$name.py" > "$O/m-$name.edit.log" 2>&1; then
+        rg_log "$O/m-$name.log" nice -n 19 timeout 600 "$O/t" "$O/settings-$name.xml"
+      else rg_item "dvdefaults-mutant-$name" FAILED "the mutant no longer applies"; continue; fi
+      rg_rm "$O/settings-$name.xml"
+    elif mutant "dvdefaults-$name" "$TS/mut-dvdefaults-$name.py" "$file" &&
+      rg_bridge "$RG_W/mut/dvdefaults-$name" "$L" "$F" "$TS/dvdefaults_test.c" "$O/m-$name"; then
+      rg_log "$O/m-$name.log" nice -n 19 timeout 600 "$O/m-$name" "$K/system/settings/settings.xml"
+      rg_rm "$RG_W/mut/dvdefaults-$name" "$O/m-$name"
+    else
+      rg_item "dvdefaults-mutant-$name" FAILED "the mutant no longer applies or does not build"
+      rg_rm "$RG_W/mut/dvdefaults-$name" "$O/m-$name"; continue
+    fi
+    n=$(grep -a -c '^FAIL:' "$O/m-$name.log")
+    if grep -a -q "^FAIL: $want:" "$O/m-$name.log"; then
+      rg_item "dvdefaults-mutant-$name" PASSED "caught by $want: $n checks fail ($(grep -a '^FAIL:' "$O/m-$name.log" | sed 's/^FAIL: //; s/:.*//' | sort | uniq -c | awk '{print $2 " " $1}' | tr '\n' ';' | sed 's/;$//'))"
+    else rg_item "dvdefaults-mutant-$name" FAILED "NOT CAUGHT by $want: $n checks fail"; fi
+  done
+  rg_rm "$O/t"
 }
 
 # Which trim block of the Dolby Vision metadata the trim pass takes for a display (trims_test.c, issue #54): a level 2
