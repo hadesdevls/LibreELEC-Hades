@@ -405,10 +405,20 @@ if [ "${1}" = "release" ] || [ "${1}" = "mkimage" ] || [ "${1}" = "noobs" ]; the
 
   # Create image files if requested
   if [[ ("${1}" = "noobs" || "${1}" = "mkimage") && -n "${BOOTLOADER}" ]]; then
-    # Hades: the identifiers of the two partitions stay new for every image, by the clock and at random,
-    # not from SOURCE_DATE_EPOCH: the boot menus and the init find their own partitions by them, also
-    # when another image, even of the same commit, is on another disk of the same computer
-    UUID_SYSTEM="$(date '+%d%m')-$(date '+%M%S')"
+    # Hades: the identifiers of the two partitions stay new for every image, at random, not from
+    # SOURCE_DATE_EPOCH: the boot menus and the init find their own partitions by them, also when another
+    # image, even of the same commit, is on another disk of the same computer. The serial number of the
+    # boot partition takes its 32 bits at random (not 0), as the installers give each drive one, and is
+    # written as blkid prints it (XXXX-XXXX, capitals). It was the day, the month, the minute and the
+    # second: the same for two images made at the same minute and second of any hour of a day.
+    UUID_SYSTEM=""
+    for _try in 1 2 3; do
+      UUID_SYSTEM="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F')"
+      [[ "${UUID_SYSTEM}" =~ ^[0-9A-F]{8}$ ]] && [ "${UUID_SYSTEM}" != "00000000" ] && break
+      UUID_SYSTEM=""
+    done
+    [ -n "${UUID_SYSTEM}" ] || die "no serial number for the boot partition: /dev/urandom gave none"
+    UUID_SYSTEM="${UUID_SYSTEM:0:4}-${UUID_SYSTEM:4:4}"
     UUID_STORAGE="$(uuidgen)"
 
     if [ "${BOOTLOADER}" = "u-boot" ] && [ -z "${UBOOT_SYSTEM}" ] && [ -n "${DEVICE}" ]; then
