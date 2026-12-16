@@ -104,7 +104,7 @@ stage_serializer() {
   L=$RG_W/logs/serializer.log
   rg_log "$L" ser_run "$K" "$O/ser"
   grep -a '^BYTES' "$L" > "$O/bytes.txt"
-  v=$(rg_pass "$L" '^[0-9]+ checks, 0 failed')
+  v=$(rg_pass "$L" '^[1-9][0-9]* checks, 0 failed')
   rg_item serializer "$(rg_say "$v")" "$(rg_rest "$v")"
   n=$(wc -l < "$O/bytes.txt"); d=$(diff "$REF/serializer-bytes.txt" "$O/bytes.txt" | grep -c '^>')
   if [ "$d" = 0 ] && [ "$n" = "$(wc -l < "$REF/serializer-bytes.txt")" ]; then
@@ -152,7 +152,7 @@ stage_hdr10plus() {
   for t in vsif:hdr10plus_vsif_test h10:hdr10plus_test gap:hdr10plus_gap_test; do
     L=$RG_W/logs/${t%%:*}.log
     rg_log "$L" cxx_run "$T/${t#*:}.cpp" "$O/${t%%:*}"
-    v=$(rg_pass "$L" '^[0-9]+ checks, 0 failed')
+    v=$(rg_pass "$L" '^[1-9][0-9]* checks, 0 failed')
     rg_item "${t%%:*}" "$(rg_say "$v")" "$(rg_rest "$v")"
     for m in $(mutants "$SPEC" "${t%%:*}"); do
       L=$RG_W/logs/mut-$m.log
@@ -185,7 +185,7 @@ stage_rows() {
   rg_fresh "$O"
   L=$RG_W/logs/rows.log
   rg_log "$L" gl_run "$T/rows_test.c" "$O/rows"
-  v=$(rg_pass "$L" '^[0-9]+ checks, 0 failed')
+  v=$(rg_pass "$L" '^[1-9][0-9]* checks, 0 failed')
   rg_item rows "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^codes compared' "$L" | cut -c1-120)"
   for m in $(mutants "$SPEC" rows); do
     L=$RG_W/logs/mut-$m.log
@@ -201,7 +201,7 @@ stage_pack() {
   rg_fresh "$O"
   L=$RG_W/logs/pack.log
   rg_log "$L" gl_run "$T/pack_state_test.c" "$O/pack" pack
-  v=$(rg_pass "$L" '^[0-9]+ checks, 0 failed')
+  v=$(rg_pass "$L" '^[1-9][0-9]* checks, 0 failed')
   rg_item pack "$(rg_say "$v")" "$(rg_rest "$v")"
   grep -a '^pack:' "$L" > "$O/pack.hashes"
   d=$(diff "$REF/pack.hashes" "$O/pack.hashes" | grep -c '^[<>]')
@@ -276,7 +276,7 @@ stage_passtimes() {
   rg_fresh "$O"
   L=$RG_W/logs/passtimes.log
   rg_log "$L" pass_run "$O/passtimes"
-  v=$(rg_pass "$L" '^PASSTIMES PASSED: [0-9]+ checks, 0 failed')
+  v=$(rg_pass "$L" '^PASSTIMES PASSED: [1-9][0-9]* checks, 0 failed')
   rg_item passtimes "$(rg_say "$v")" "$(rg_rest "$v")"
   for m in $(mutants "$SPEC" passtimes); do
     L=$RG_W/logs/mut-$m.log
@@ -623,7 +623,7 @@ stage_kernel() {
   for t in khost kodi cross; do
     L=$RG_W/logs/kernel-$t.log
     rg_log "$L" k_one "$t" "$KR" "$O/$t"
-    v=$(rg_pass "$L" '^PASSED: [0-9]+ checks, 0 failed')
+    v=$(rg_pass "$L" '^PASSED: [1-9][0-9]* checks, 0 failed')
     rg_item "kernel-$t" "$(rg_say "$v")" "$(rg_rest "$v")$([ $t = cross ] && echo "; $(grep -a -m1 '^EDIDs read' "$L" | cut -c1-100)")"
   done
   # the mutants of the headers: their texts in the kernel's files, then each
@@ -702,7 +702,7 @@ stage_menus() {
   for t in meta unit render guipq; do
     L=$RG_W/logs/menus-$t.log
     rg_log "$L" mn_one "$t" "$O/$t"
-    v=$(rg_pass "$L" '^ALL PASSED: [0-9]+ checks, 0 failed|^ALL PASSED: [0-9]+ checks')
+    v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* checks, 0 failed|^ALL PASSED: [1-9][0-9]* checks')
     rg_item "menus-$t" "$(rg_say "$v")" "$(rg_rest "$v")"
     for m in $(mutants "$SPEC" "$t"); do
       L=$RG_W/logs/mut-$m.log
@@ -897,7 +897,7 @@ stage_synth81() {
   fi
   L=$RG_W/logs/synth81.log
   rg_log "$L" syn_run "$K" "$O/syn"
-  v=$(rg_pass "$L" '^[0-9]+ checks, 0 failed')
+  v=$(rg_pass "$L" '^[1-9][0-9]* checks, 0 failed')
   rg_item synth81 "$(rg_say "$v")" "$(rg_rest "$v"): $(tr '\n' ' ' < "$O/rpu.log")"
   for m in $(mutants "$SPEC" synth81); do
     L=$RG_W/logs/mut-$m.log

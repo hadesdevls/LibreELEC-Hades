@@ -658,7 +658,7 @@ stage_slkeep() {
   done
   if [ -x "$SL/after/slkeep" ] && [ -x "$SL/before/slkeep" ] && [ -f "$SL/va/drivers/hadesfake_drv_video.so" ]; then
     rg_log "$L/slkeep.log" slcheck after
-    v=$(rg_pass "$L/slkeep.log" '^[0-9]+ streams, 1 and 4 threads$' '^FAIL')
+    v=$(rg_pass "$L/slkeep.log" '^[1-9][0-9]* streams, 1 and 4 threads$' '^FAIL')
     rg_item slkeep "$(rg_say "$v")" "ffmpeg-9977: $(grep -c '^ok:' "$L/slkeep.log") ok; $(rg_rest "$v")"
   else rg_item slkeep FAILED "no libva and fakeva.c, or no FFmpeg with and without ffmpeg-9977"; fi
   while IFS=: read -r m n what; do

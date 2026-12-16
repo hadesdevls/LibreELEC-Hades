@@ -907,7 +907,7 @@ stage_startsignal() {
   rg_log "$O/session.log" gpu TEST_AFTER_SESSION=1 nice -n 19 timeout 600 "$O/t"
   for v in "start-signal fresh" "start-signal-session session"; do
     set -- $v
-    v=$(rg_pass "$O/$2.log" '^START-SIGNAL-OK: [0-9]+ checks, 0 failed$')
+    v=$(rg_pass "$O/$2.log" '^START-SIGNAL-OK: [1-9][0-9]* checks, 0 failed$')
     rg_item "$1" "$(rg_say "$v")" "$(rg_rest "$v")$([ "$2" = session ] && echo " (after a native output before it)")"
   done
   if mutant nocommit "$TS/mut-no-commit.py" dvbridge_render.c && rg_bridge "$RG_W/mut/nocommit" "$L" "$F" "$TS/start_signal_test.c" "$O/t-mut" "$SRC"; then
@@ -1070,9 +1070,9 @@ stage_hostpol() {
     if [ "$a" = 0 ] && echo "$c" | grep -q -E '^MUTATIONS: ([0-9]+) of \1 caught$'; then rg_item "$1" PASSED "$c"
     else rg_item "$1" FAILED "${c:-no MUTATIONS line}; $(grep -a -E '^(MUTATION NOT APPLIED|NOT CAUGHT)' "$O/$1.log" | head -n 3 | tr '\n' ';' | cut -c1-200)"; fi
   }
-  hostrun dpdual c++20 "$TS/dpdual_test.cpp" '^DPDUAL-OK: [0-9]+ checks, 0 failed$' "$GB" "$GB/drm" "$K/xbmc"
+  hostrun dpdual c++20 "$TS/dpdual_test.cpp" '^DPDUAL-OK: [1-9][0-9]* checks, 0 failed$' "$GB" "$GB/drm" "$K/xbmc"
   mutrun dpdual-mutants "$TS/dpdual_mut.py" "$TS/dpdual_test.cpp"
-  hostrun dvstartsignal c++17 "$TS/dvstartsignal_test.cpp" '^DVSTARTSIGNAL-OK: [0-9]+ checks, 0 failed$' "$GB" "$GB/drm" "$K/xbmc"
+  hostrun dvstartsignal c++17 "$TS/dvstartsignal_test.cpp" '^DVSTARTSIGNAL-OK: [1-9][0-9]* checks, 0 failed$' "$GB" "$GB/drm" "$K/xbmc"
   mutrun dvstartsignal-mutants "$TS/dvstartsignal_mut.py" "$TS/dvstartsignal_test.cpp"
   hostrun policy84 c++20 "$TS/policy84_test.cpp" '^ALL PASSED \(0 failed\)$' "$K/xbmc/cores/VideoPlayer/DVDCodecs/Video" "$K/xbmc"
   mutrun policy84-mutants "$TS/policy84_mut.py" "$TS/policy84_test.cpp"

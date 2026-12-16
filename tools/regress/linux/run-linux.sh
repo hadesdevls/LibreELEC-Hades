@@ -116,7 +116,7 @@ stage_pconpolicy() {
   L=$RG_W/logs/pconpolicy.log
   rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/pcon_policy.py" header "$D/intel_dv_pcon_policy.h"
   [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/pconpolicy-test.log && rg_log "$L" pcon_run "$D/intel_dv_pcon_policy.h" "$D/test"
-  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^pcon policy: [0-9]* checks, 0 failed$' "$L"; then
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^pcon policy: [1-9][0-9]* checks, 0 failed$' "$L"; then
     rg_item pconpolicy PASSED "$(grep -a -m1 '^header:' "$RG_W/logs/pconpolicy.log"); $(grep -a -m1 '^pcon policy:' "$L")"
   else
     rg_item pconpolicy FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED|no patch)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
@@ -153,7 +153,7 @@ stage_pconcommon() {
   L=$RG_W/logs/pconcommon.log
   rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/pcon_policy.py" header-common "$H"
   [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/pconcommon-test.log && rg_log "$L" pcon_run "$H" "$D/test" $C
-  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^pcon common: [0-9]* checks, 0 failed$' "$L"; then
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^pcon common: [1-9][0-9]* checks, 0 failed$' "$L"; then
     rg_item pconcommon PASSED "$(grep -a -m1 '^header:' "$RG_W/logs/pconcommon.log"); $(grep -a -m1 '^pcon common:' "$L")"
   else
     rg_item pconcommon FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED|no patch)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
@@ -201,7 +201,7 @@ stage_lspconls() {
   L=$RG_W/logs/lspconls.log
   rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/lspcon_ls_src.py" patch "$S"
   [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/lspconls-check.log && rg_log "$L" $RG_PY "$HERE/lspcon_ls_src.py" check "$S"
-  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^lspcon ls source: [0-9]* rules, 0 failed$' "$L"; then
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^lspcon ls source: [1-9][0-9]* rules, 0 failed$' "$L"; then
     rg_item lspconls PASSED "$(grep -a -m1 '^patches:' "$RG_W/logs/lspconls.log"); $(grep -a -m1 '^lspcon ls source:' "$L")"
   else
     rg_item lspconls FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
@@ -275,7 +275,7 @@ stage_dcetunnel() {
     rg_item dcetunnel.normal FAILED "exit $rb (without linux-9281), $rn (with it); $(cmp "$D/out-base/normal.log" "$D/out-new/normal.log" 2>&1 | head -n 1); $(rg_last "$RG_W/logs/dcetunnel-new-normal.txt")"
   fi
   L=$RG_W/logs/dcetunnel-new-tunnel.txt
-  if [ $rt = 0 ] && grep -a -q '^tunnel: [0-9]* checks, 0 failures$' "$L" && ! grep -a -q '^FAIL' "$L" && [ "$(rg_san "$L")" = 0 ]; then
+  if [ $rt = 0 ] && grep -a -q '^tunnel: [1-9][0-9]* checks, 0 failures$' "$L" && ! grep -a -q '^FAIL' "$L" && [ "$(rg_san "$L")" = 0 ]; then
     rg_item dcetunnel PASSED "the tunnel on DCE 11.2 and 12, through each input path: $(grep -a '^tunnel: ' "$L" | tail -n 1)"
   else
     rg_item dcetunnel FAILED "$(grep -a -m3 '^FAIL' "$L" | tr '\n' ';') $(rg_last "$L")"
@@ -329,7 +329,7 @@ stage_sealrules() {
   L=$RG_W/logs/sealrules.log
   rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/seal_rules.py" header "$D/hades_seal_rules.h"
   [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/sealrules-test.log && rg_log "$L" seal_run "$D/hades_seal_rules.h" "$D/test"
-  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^seal rules: [0-9]* checks, 0 failed$' "$L"; then
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^seal rules: [1-9][0-9]* checks, 0 failed$' "$L"; then
     rg_item sealrules PASSED "$(grep -a -m1 '^header:' "$RG_W/logs/sealrules.log"); $(grep -a -m1 '^seal rules:' "$L")"
   else
     rg_item sealrules FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED|no patch)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"

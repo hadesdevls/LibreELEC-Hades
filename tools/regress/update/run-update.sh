@@ -160,7 +160,7 @@ stage_init() {
     { rg_item init FAILED "no init at $BEFORE"; return 1; }
   L=$RG_W/logs/init.log
   rg_log "$L" bash "$HERE/init_test.sh" "$bb" "$T/packages/sysutils/busybox/scripts/init"
-  v=$(rg_pass "$L" '^[0-9]+ of [0-9]+ mutations caught$' '^  FAIL|NOT caught|^INIT FAILED')
+  v=$(rg_pass "$L" '^[1-9][0-9]* of [1-9][0-9]* mutations caught$' '^  FAIL|NOT caught|^INIT FAILED')
   rg_item init "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^  ok ' "$L") checks"
   L=$RG_W/logs/init-before.log
   rg_log "$L" bash "$HERE/init_test.sh" "$bb" "$T/init.before"

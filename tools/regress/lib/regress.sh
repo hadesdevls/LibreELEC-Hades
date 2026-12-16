@@ -126,8 +126,14 @@ rg_last() { grep -a -v '^== ' "$1" 2> /dev/null | grep -a -v '^$' | tail -n 1 | 
 rg_san() {
   grep -a -c -E 'runtime error:|ERROR: AddressSanitizer|ERROR: LeakSanitizer|WARNING: ThreadSanitizer|SUMMARY: (Address|Undefined|Thread)Sanitizer' "$1" 2> /dev/null
 }
+# rg_none <line>: the line that says a run passed says that nothing was run: googletest's "0 tests", a count of none
+# of what a test runs ("0 checks", "0 cases", "0 passed" and the like) or a total of none ("ALL PASSED: 0 of 0", "of 0")
+rg_none() {
+  grep -q -E '(^|[^0-9.,])0 (tests?|checks?|cases?|passed|rules|lines|streams|uses|mutations|transports|patches|lists)([^A-Za-z]|$)|(^|[^0-9.,])[0-9]+ (of|out of) 0([^0-9.,]|$)' <<< "$1"
+}
 # rg_pass <log> <ERE of the line that says it passed> [<ERE of a failed check>]: the verdict of a run (made by rg_log)
-# that must pass: it ended with status 0, no sanitizer report, no failed check, and the line is there
+# that must pass: it ended with status 0, no sanitizer report, no failed check, and the line is there and does not say
+# that nothing was run (rg_none)
 rg_pass() {
   local L=$1 re=$2 fre=${3:-'^FAIL'} e s n p
   [ -f "$L" ] || { echo "FAILED no log"; return; }
@@ -136,6 +142,7 @@ rg_pass() {
   elif [ "${s:-0}" -gt 0 ]; then echo "FAILED $s sanitizer report lines, exit $e"
   elif [ "$n" -gt 0 ]; then echo "FAILED $n failed checks, exit $e: $(grep -a -m1 -E "$fre" "$L" | cut -c1-180)"
   elif [ -z "$p" ]; then echo "FAILED no line /$re/, exit $e; last: $(rg_last "$L")"
+  elif rg_none "$p"; then echo "FAILED nothing was run, exit $e: $p"
   elif [ "$e" != 0 ]; then echo "FAILED exit $e; $p"
   else echo "PASSED $p"; fi
 }

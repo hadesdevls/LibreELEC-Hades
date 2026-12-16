@@ -229,7 +229,7 @@ stage_notice() {
   fi
   L=$RG_W/logs/failed-notice.log
   rg_log "$L" bash "$HERE/failed_notice_test.sh" "$bb" "$S"
-  v=$(rg_pass "$L" '^failed-notice: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^failed-notice: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item failed-notice "$(rg_say "$v")" "$(rg_rest "$v")"
   : > "$RG_W/empty-notice"
   L=$RG_W/logs/failed-notice-empty.log
@@ -253,7 +253,7 @@ stage_themeupdate() {
   git -C "$REGRESS_LE_GIT" archive "$old" $U $TH | tar -x -C "$O"
   L=$RG_W/logs/theme-update.log
   rg_log "$L" bash "$HERE/theme_update_test.sh" "$bb" "$T/$U" "$T/$TH" "$O/$TH" "$G" "$SY"
-  v=$(rg_pass "$L" '^theme-update: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^theme-update: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item theme-update "$(rg_say "$v")" "$(rg_rest "$v")"
   L=$RG_W/logs/theme-update-old.log
   rg_log "$L" bash "$HERE/theme_update_test.sh" "$bb" "$O/$U" "$T/$TH" "$O/$TH" "$G" "$SY"
@@ -289,7 +289,7 @@ stage_termfont() {
   rg_le_tree "$T" packages/tools/grub/theme/hades || { rg_item term-font FAILED "the tree at $REGRESS_LE_REF"; return 1; }
   L=$RG_W/logs/term-font.log
   rg_log "$L" $RG_PY "$HERE/term_font_test.py" "$T/packages/tools/grub/theme/hades"
-  v=$(rg_pass "$L" '^term-font: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^term-font: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item term-font "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 
@@ -320,7 +320,7 @@ stage_picture() {
   L=$RG_W/logs/picture.log
   rg_log "$L" "$ld" --library-path "$sr/usr/lib" "$RG_W/test-picture" "$T/distributions/LibreELEC" \
     "$T/packages/tools/grub/theme/hades" "$T/packages/mediacenter/kodi/brand/notice" "$RG_W/tmp-picture"
-  v=$(rg_pass "$L" '^picture: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^picture: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item picture "$(rg_say "$v")" "$(rg_rest "$v")"
   L=$RG_W/logs/picture-version.log
   rg_log "$L" $RG_PY "$HERE/version_check.py" "$RG_W/tmp-picture/version-1080.png" \
@@ -357,7 +357,7 @@ stage_scripts() {
   fi
   L=$RG_W/logs/picture-scripts.log
   rg_log "$L" bash "$HERE/picture_scripts_test.sh" "$bb" "$T/$BP" "$T/$K/kodi-display-notice" "$T/$K/kodi-failed-notice"
-  v=$(rg_pass "$L" '^picture-scripts: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^picture-scripts: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item picture-scripts "$(rg_say "$v")" "$(rg_rest "$v")"
   rg_fresh "$E"
   : > "$E/bp"; : > "$E/dn"; : > "$E/fn"
@@ -377,7 +377,7 @@ stage_netwait() {
   fi
   L=$RG_W/logs/network-wait.log
   rg_log "$L" bash "$HERE/network_wait_test.sh" "$bb" "$T/$NW" "$T/$CM"
-  v=$(rg_pass "$L" '^network-wait: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^network-wait: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item network-wait "$(rg_say "$v")" "$(rg_rest "$v")"
   for m in M1 M2 M3 M4 M5 M6 M7; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item network-wait.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
@@ -395,7 +395,7 @@ stage_notreturned() {
   fi
   L=$RG_W/logs/not-returned.log
   rg_log "$L" bash "$HERE/not_returned_test.sh" "$bb" "$T/$S/not-returned.awk" "$T/$S/collect.sh"
-  v=$(rg_pass "$L" '^not-returned: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^not-returned: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item not-returned "$(rg_say "$v")" "$(rg_rest "$v")"
   # (the mutants: the returns not counted; the PCI fixups of initcall_debug counted as starts of drivers)
   sed 's/^\t\tpend\[k\]--$/\t\tpend[k] += 0/' "$T/$S/not-returned.awk" > "$RG_W/nr-returns.awk"
@@ -649,7 +649,7 @@ stage_clockzone() {
   else
     L=$RG_W/logs/clock-zone.log
     rg_log "$L" bash "$HERE/clock_zone_test.sh" "$bb" "$T/$CM"
-    v=$(rg_pass "$L" '^clock-zone: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+    v=$(rg_pass "$L" '^clock-zone: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
     rg_item clock-zone "$(rg_say "$v")" "$(rg_rest "$v")"
     for m in M1 M2 M3 M4 M5 M6; do
       if grep -a -q "^mutation $m caught" "$L"; then rg_item clock-zone.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
@@ -692,7 +692,7 @@ stage_wifips() {
   else
     L=$RG_W/logs/wifi-power-save.log
     rg_log "$L" bash "$HERE/wifi_power_save_test.sh" "$bb" "$T/$WPS" "$T/$DI" "$T/$MK" "$T/$CO" $S/iwd_quirk_check
-    v=$(rg_pass "$L" '^wifi-power-save: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+    v=$(rg_pass "$L" '^wifi-power-save: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
     rg_item wifi-power-save "$(rg_say "$v")" "$(rg_rest "$v")"
     for m in M1 M2 M3 M4 M5 M6 M7; do
       if grep -a -q "^mutation $m caught" "$L"; then rg_item wifi-power-save.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
@@ -772,7 +772,7 @@ stage_menulabel() {
   L=$RG_W/logs/menu-label.log
   rg_log "$L" bash "$HERE/menu_label_test.sh" "$bb" "$T/$ID" "$MN/today" "$MN/menus-older-look" "$MN/menus-older-text" \
     "$RG_W/menu-label"
-  v=$(rg_pass "$L" '^menu-label: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^menu-label: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item menu-label "$(rg_say "$v")" "$(rg_rest "$v")"
   for m in M1 M2 M3 M4 M5 M6 M7 M8; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item menu-label.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
@@ -793,7 +793,7 @@ stage_targetgen() {
   git -C "$REGRESS_LE_GIT" archive "$old" $G | tar -x -C "$O"
   L=$RG_W/logs/target-generator.log
   rg_log "$L" bash "$HERE/target_generator_test.sh" "$bb" "$T/$G" "$RG_W/target-generator"
-  v=$(rg_pass "$L" '^target-generator: [0-9]+ checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^target-generator: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item target-generator "$(rg_say "$v")" "$(rg_rest "$v")"
   L=$RG_W/logs/target-generator-old.log
   rg_log "$L" bash "$HERE/target_generator_test.sh" "$bb" "$O/$G" "$RG_W/target-generator-old"
@@ -859,7 +859,7 @@ stage_confirm() {
   else rg_item confirm.without-9613 FAILED "it does not reverse"; fi
   L=$RG_W/logs/confirm-init.log
   rg_log "$L" bash "$HERE/confirm_init_test.sh" "$bb" "$T/$I" $S/init
-  v=$(rg_pass "$L" '^confirm-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
+  v=$(rg_pass "$L" '^confirm-init: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item confirm-init "$(rg_say "$v")" "$(rg_rest "$v")"
   for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item confirm-init.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"

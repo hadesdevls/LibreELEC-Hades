@@ -1029,21 +1029,21 @@ run() {
 # the line that says a test passed, and the line of a failed check
 pass_re() {
   case $1 in
-    p5always) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
-    policy) echo '^policy: [0-9]+ checks, 0 failed' ;;
+    p5always) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
+    policy) echo '^policy: [1-9][0-9]* checks, 0 failed' ;;
     hdr10plus_src) echo '^HDR10PLUS-SRC PASSED$' ;;
     gap_src) echo '^GAP-SRC PASSED$' ;;
-    reachable) echo '^REACHABLE-TEST: [0-9]+ cases .*, 0 wrong' ;;
+    reachable) echo '^REACHABLE-TEST: [1-9][0-9]* cases .*, 0 wrong' ;;
     anyhz) echo '^ANYHZ-TEST PASSED' ;;
     hdr10tunnel) echo '^HDR10TUNNEL-TEST PASSED$' ;;
     strings) echo '^PROJECTOR-STRINGS PASSED' ;;
     widths) echo 'rows over their space: 0' ;;
     dveos) echo '^X1 16 cases, 0 failed' ;;
-    eos) echo '^eos: [0-9]+ checks, 0 failed' ;;
-    modelist) echo '^PASSED: 0 of [0-9]+ checks failed' ;;
-    reslist-*) echo '^race new: [0-9]+ lists made again, [0-9]+ reads, 0 entries read half made$' ;;
-    dualmode-table) echo '^table: [0-9]+ lines' ;;
-    *_test) echo '(-TEST PASSED|^HDRSETTLE-TEST: [0-9]+ checks, 0 failed)' ;;
+    eos) echo '^eos: [1-9][0-9]* checks, 0 failed' ;;
+    modelist) echo '^PASSED: 0 of [1-9][0-9]* checks failed' ;;
+    reslist-*) echo '^race new: [1-9][0-9]* lists made again, [1-9][0-9]* reads, 0 entries read half made$' ;;
+    dualmode-table) echo '^table: [1-9][0-9]* lines' ;;
+    *_test) echo '(-TEST PASSED|^HDRSETTLE-TEST: [1-9][0-9]* checks, 0 failed)' ;;
     linkdepth) echo 'LINKDEPTH-TEST PASSED' ;;
     src_check) echo '^SRC-CHECK PASSED' ;;
     render_refused) echo '^RENDER-REFUSED PASSED' ;;
@@ -1053,16 +1053,16 @@ pass_re() {
     aesink-same) echo 'SAME DONE' ;;
     aesink-race) echo '^race \(address\): 0 ThreadSanitizer reports, 0 AddressSanitizer errors' ;;
     # (googletest says "1 test." for one)
-    audio-*) echo '^\[  PASSED  \] [0-9]+ tests?\.' ;;
-    seek) echo '^PASSED: [0-9]+ passed, 0 failed' ;;
+    audio-*) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
+    seek) echo '^PASSED: [1-9][0-9]* passed, 0 failed' ;;
     speakers) echo '^SPEAKERS-TEST PASSED$' ;;
     speakerplan) echo '^SPEAKER-PLAN PASSED$' ;;
     edidpath) echo '^EDIDPATH-TEST PASSED$' ;;
     cachedefaults*) echo '^CACHEDEFAULTS-TEST PASSED$' ;;
     dvpathprior*) echo '^DVPATHPRIOR-TEST PASSED$' ;;
     swig) echo "^lines with Hades text: $SWIG_HADES_LINES\$" ;;
-    fadelabel) echo '^PASSED: 0 of [0-9]+ passes' ;;
-    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange) echo '^\[  PASSED  \] [0-9]+ tests' ;;
+    fadelabel) echo '^PASSED: 0 of [1-9][0-9]* passes' ;;
+    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
     videoframe_gl) echo '^PASSED$' ;;
     videoframe_src) echo '^VIDEOFRAME-SRC PASSED$' ;;
     pngmeta*) echo '^PNGMETA-TEST ALL PASSED$' ;;
@@ -1106,7 +1106,7 @@ pass_re() {
     timeline) echo '^TIMELINE PASSED' ;;
     linkbad_src) echo '^LINKBAD-SRC PASSED$' ;;
     hotplug_src) echo '^HOTPLUG-SRC PASSED$' ;;
-    settings_resize*) echo '^[0-9]+ checks, 0 failed' ;;
+    settings_resize*) echo '^[1-9][0-9]* checks, 0 failed' ;;
     resinplace) echo '^RES-IN-PLACE PASSED$' ;;
     vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
     display_lut_loader|display_lut_loader-tsan) echo '^PASSED$' ;;
@@ -1124,7 +1124,7 @@ pass_re() {
     power_src) echo '^POWER-SRC PASSED$' ;;
     filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
     bluray_analysis_src) echo '^BLURAY-ANALYSIS-SRC PASSED$' ;;
-    bluray_analysis) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    bluray_analysis) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     filecache|cacheturns) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     netcache) echo '^NETCACHE PASSED: [0-9]+ of [0-9]+$' ;;
     picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
@@ -1149,19 +1149,19 @@ pass_re() {
     upscaledv_src) echo '^UPSCALEDV-SRC PASSED$' ;;
     declares_src) echo '^DECLARES-SRC PASSED$' ;;
     guiinfo_src) echo '^GUIINFO-SRC PASSED$' ;;
-    upscaler_choice) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    upscaler_choice) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
     gainmap_src) echo '^GAINMAP-SRC PASSED$' ;;
     deeprgb) echo '^DEEPRGB-TEST PASSED$' ;;
     deeprgb_gl) echo '^0 failed$' ;;
-    profiles) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    profiles) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     profiles_src) echo '^PROFILES-SRC PASSED$' ;;
     scopes|scopes_gl) echo '^PASSED$' ;;
     scopes_src) echo '^SCOPES-SRC PASSED$' ;;
-    profilesio) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
-    chosen) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    profilesio) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
+    chosen) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     chosen_src) echo '^CHOSEN-SRC PASSED$' ;;
-    summary) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    summary) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     summary_src) echo '^SUMMARY-SRC PASSED$' ;;
     *) echo '^ALL PASSED' ;;
   esac

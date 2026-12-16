@@ -175,7 +175,7 @@ stage_imagecache() {
   L=$RG_W/logs/imagecache.log
   if ic_test "$IC/after" "$IC/o/t" -Werror > "$RG_W/logs/imagecache.build.log" 2>&1; then
     rg_log "$L" timeout 900 "$IC/o/t" "$IC/disc/disc.iso" "$IC/disc/disc"
-    v=$(rg_pass "$L" '^ALL PASSED: [0-9]+ of [0-9]+$' '^FAIL')
+    v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' '^FAIL')
     rg_item imagecache "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^CALLS through libudfread, a clip' "$L")"
   else
     rg_item imagecache FAILED "not built: $(grep -a -m1 -E 'error' "$RG_W/logs/imagecache.build.log" | cut -c1-180)"
@@ -239,7 +239,7 @@ stage_bdlivenet() {
   rg_log "$L" bn_run "$BN/src/libbluray/bdj" "$unit" "" "$BN.out/all"
   cp "$BN.out/all.c.log" "$RG_W/logs/bdlivenet-c.log"
   cp "$BN.out/all.j.log" "$RG_W/logs/bdlivenet-java.log"
-  v=$(rg_pass "$L" '^ALL PASSED: [0-9]+ of [0-9]+$')
+  v=$(rg_pass "$L" '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$')
   rg_item bdlivenet "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^ok the probes' "$L" | cut -c4-)"
   # the mutants, each a place of the table changed in a copy
   $RG_PY "$HERE/bdlivenet_mutants.py" list > "$RG_W/logs/bdlivenet-mutants.txt" || {
