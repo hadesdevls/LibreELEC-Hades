@@ -1,0 +1,469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 03:24:07 +0000
+Subject: [PATCH] [VideoPlayer] Two HEVC tracks are a pair only as their RPUs
+ say
+
+Two HEVC tracks that nothing groups (Matroska, or a transport stream
+at the stream numbers of a disc outside a Blu-ray program) were made a
+Dolby Vision pair once the first packets of the second track had an
+RPU of a dual-layer stream and those of the first had none. What the
+RPU says was not looked at.
+
+The header of the RPU says the bit depth of the base layer that it is
+made for, and whether the residual of the enhancement layer is used at
+all. Each RPU of the first packets is now read for both before the
+pair is made, so the stream changes once, as before, and nothing waits
+longer:
+
+- An RPU made for a base of another bit depth than the first track
+  has: no pair, and both tracks play as they are. Such a pair was
+  made before, and the renderer drew none of its frames (it does not
+  reconstruct a picture from samples of another scale): after two
+  seconds of frames not shown, it gave up on Dolby Vision.
+- An RPU whose residual is disabled (profile 8) uses no enhancement
+  layer, and the pictures of the second track were never decoded:
+  such a file played as profile 7 without its layer. Where the first
+  track has the colour of HDR10 or says none, only its RPUs are now
+  joined, and the first track plays as profile 8.1, the same picture
+  made from the same base and the same RPUs. With another colour
+  (HLG, SDR) the pair is joined with its layer, as before.
+- Every other pair is joined with its layer, as before.
+
+The log says which it is, and why. Pairs that their container groups
+are not touched, and the test files of two such tracks, in Matroska
+and in a transport stream, are joined to the same access units as
+before.
+
+Fixes: 7c9b42b7093a ("VideoPlayer: join two Dolby Vision tracks of Matroska that libavformat does not group, once their packets show them")
+Fixes: ab3075cc3fc6 ("[Hades][DVLayerMerge] Join the two layers of a TS by their Blu-ray PIDs")
+---
+ tools/dvbridge/dvbridge_probe.c               |  1 +
+ tools/dvbridge/dvbridge_probe.h               |  2 +
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 43 +++++++---
+ .../VideoPlayer/DVDDemuxers/DVLayerMerge.cpp  | 81 +++++++++++++++++--
+ .../VideoPlayer/DVDDemuxers/DVLayerMerge.h    | 65 ++++++++++++++-
+ 5 files changed, 169 insertions(+), 23 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_probe.c b/tools/dvbridge/dvbridge_probe.c
+index 783a512bbeddb4cf51586b757f989bd1c2f2d589..c8174bef06bed6622f298715a933ba1af22dab7f 100644
+--- a/tools/dvbridge/dvbridge_probe.c
++++ b/tools/dvbridge/dvbridge_probe.c
+@@ -74,6 +74,7 @@ static void probe_rpu_header(const uint8_t *rpu, size_t n, bool layer,
+     out->bl_full_range = full_range;
+     out->el_resampling = el_resampling;
+     out->residual_disabled = disabled;
++    out->bl_bit_depth = (unsigned)bl + 8;
+     /* ff_dovi_guess_profile_hevc() */
+     if (rpu_profile == 0 && full_range)
+         out->profile = 5;
+diff --git a/tools/dvbridge/dvbridge_probe.h b/tools/dvbridge/dvbridge_probe.h
+index 4d7008906b5dfe29406f368e2e100343f50abf92..a7162dc8e17c28b348ffa51f82fc5abd4358013b 100644
+--- a/tools/dvbridge/dvbridge_probe.h
++++ b/tools/dvbridge/dvbridge_probe.h
+@@ -33,6 +33,8 @@ struct dvbridge_rpu_probe {
+     /* the profile as FFmpeg guesses it from the header (ff_dovi_guess_profile_hevc()): 4, 5, 7 or
+      * 8; 0 when it cannot be told */
+     unsigned profile;
++    /* Hades: bl_bit_depth_minus8 + 8, the bit depth of the base layer that the RPU is made for */
++    unsigned bl_bit_depth;
+ };
+ 
+ /* data: an access unit framed with a length of length_size bytes before each unit (an hvcC
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 2ae41ce438b4d77ce64c23f1c5efc9a59aba6d11..189dce1f37e1f975361c9a34b9ab837ab122d505 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -1381,8 +1381,9 @@ void CDVDDemuxFFmpeg::FindDVLayers()
+     if (joined)
+     {
+       // more may be known of it by now (the size, the frame rate)
+-      m_dvRecord = layers.record;
+       m_dvMerge.Configure(layers);
++      // (Hades: the record of a pair of RPUs alone stays that)
++      m_dvRecord = m_dvMerge.Record();
+     }
+     return;
+   }
+@@ -1456,23 +1457,36 @@ void CDVDDemuxFFmpeg::CheckDVLayers()
+   if (verification == Verification::VERIFIED)
+   {
+     m_dvVerified = true;
+-    CLog::Log(LOGINFO,
+-              "CDVDDemuxFFmpeg: stream {} has the RPUs of a Dolby Vision enhancement layer and "
+-              "stream {} none: they are a pair, and stream {} is Dolby Vision profile 7 from "
+-              "here on",
+-              m_dvEnhancementIndex, m_dvBaseIndex, m_dvBaseIndex);
++    // Hades: the RPUs of the second track may use no enhancement layer (CDVLayerMerge::
++    // Verification): its pictures are then not joined, and the first track becomes profile 8.1
++    m_dvRecord = m_dvMerge.Record();
++    if (m_dvMerge.RpuOnly())
++      CLog::Log(LOGINFO,
++                "CDVDDemuxFFmpeg: the RPUs of stream {} use no enhancement layer (their residual "
++                "is disabled: profile 8), and stream {} has none: only the RPUs of stream {} are "
++                "joined to stream {}, which is Dolby Vision profile 8.1 from here on; the pictures "
++                "of stream {} are not joined (they are no enhancement layer, and no RPU uses them)",
++                m_dvEnhancementIndex, m_dvBaseIndex, m_dvEnhancementIndex, m_dvBaseIndex,
++                m_dvEnhancementIndex);
++    else
++      CLog::Log(LOGINFO,
++                "CDVDDemuxFFmpeg: stream {} has the RPUs of a Dolby Vision enhancement layer and "
++                "stream {} none: they are a pair, and stream {} is Dolby Vision profile 7 from "
++                "here on",
++                m_dvEnhancementIndex, m_dvBaseIndex, m_dvBaseIndex);
+     if (CDemuxStream* stream = GetStream(m_dvBaseIndex))
+       PromoteDolbyVision(stream, m_dvRecord,
+-                         m_pFormatContext->streams[m_dvEnhancementIndex]->codecpar);
++                         m_dvRecord.el_present_flag
++                             ? m_pFormatContext->streams[m_dvEnhancementIndex]->codecpar
++                             : nullptr);
+   }
+   else if (verification == Verification::REFUSED)
+   {
+     if (m_dvEnhancementIndex >= 0)
+       CLog::Log(LOGINFO,
+-                "CDVDDemuxFFmpeg: streams {} and {} are no Dolby Vision pair (no RPU in the "
+-                "first packets of the second, or one in those of the first): two streams, as "
+-                "they were",
+-                m_dvBaseIndex, m_dvEnhancementIndex);
++                "CDVDDemuxFFmpeg: streams {} and {} are no Dolby Vision pair ({}): two streams, "
++                "as they were",
++                m_dvBaseIndex, m_dvEnhancementIndex, m_dvMerge.Refusal());
+     // the second track becomes a stream with its next packet (AddStream())
+     m_dvEnhancementIndex = -1;
+     // what waited goes out first
+@@ -2164,12 +2178,13 @@ void CDVDDemuxFFmpeg::ReportDVLayers()
+         counts.offset * av_q2d(m_pFormatContext->streams[m_dvBaseIndex]->time_base) * 1000,
+         counts.offsets, counts.unconfirmed);
+   CLog::Log(LOGINFO,
+-            "CDVDDemuxFFmpeg: Dolby Vision in two tracks so far: {} access units joined and {} "
++            "CDVDDemuxFFmpeg: Dolby Vision in two tracks so far{}: {} access units joined and {} "
+             "without their enhancement layer; {} enhancement packets had no base packet ({} of "
+             "them before the first access unit joined after the start or a seek) and {} were not "
+             "unit streams; at most {} base and {} enhancement packets waited for the other layer; "
+             "the time of {} enhancement access units could not be used (they are presented "
+             "before the start time of the file){}",
++            m_dvMerge.RpuOnly() ? " (the RPUs of the second track alone, profile 8.1)" : "",
+             counts.joined, counts.alone, counts.dropped, counts.droppedFirst, counts.malformed,
+             counts.waited, counts.queued, counts.unusable, offset);
+ }
+@@ -4699,9 +4714,11 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+           // of its track, and may be nowhere else ('dvh1'): its decoder takes that record, as it
+           // takes the one of the enhancement layer of a one-track MP4 file. A transport stream has
+           // them in the stream and no record.
++          // (Hades: none for a pair of RPUs alone, which has no enhancement layer)
+           const AVCodecParameters* layer =
+               m_pFormatContext->streams[m_dvEnhancementIndex]->codecpar;
+-          if (CDVLayerMerge::IsConfigurationRecord(layer->extradata, layer->extradata_size))
++          if (m_dvRecord.el_present_flag &&
++              CDVLayerMerge::IsConfigurationRecord(layer->extradata, layer->extradata_size))
+             st->doviELConfig = FFmpegExtraData(layer->extradata, layer->extradata_size);
+         }
+ #endif
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+index 26f710deb1cab58704afec1e025796d9cddf123f..64760da2bde3f5c6b72e7f5f83a6d04cdad550b4 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.cpp
+@@ -29,6 +29,7 @@ extern "C"
+ #include <libavutil/dict.h>
+ #include <libavutil/mathematics.h>
+ #include <libavutil/mem.h>
++#include <libavutil/pixdesc.h>
+ }
+ 
+ namespace
+@@ -168,6 +169,17 @@ bool CDVLayerMerge::IsConfigurationRecord(const uint8_t* data, int size)
+   return data && size >= 23 && size <= RECORD_MAX && data[0] == 1;
+ }
+ 
++int CDVLayerMerge::Depth(const AVCodecParameters* parameters)
++{
++  if (!parameters)
++    return 0;
++  // (the format of its pictures, as libavformat found it in their parameter sets)
++  if (const AVPixFmtDescriptor* format =
++          av_pix_fmt_desc_get(static_cast<AVPixelFormat>(parameters->format)))
++    return format->comp[0].depth;
++  return parameters->bits_per_raw_sample > 0 ? parameters->bits_per_raw_sample : 0;
++}
++
+ uint8_t CDVLayerMerge::Level(int width, int height, AVRational rate)
+ {
+   struct Limit
+@@ -519,6 +531,19 @@ CDVLayerMerge::Layers CDVLayerMerge::Find(AVFormatContext* context, unsigned int
+   layers.record.bl_present_flag = 1;
+   layers.record.dv_bl_signal_compatibility_id = 6;
+   layers.record.dv_md_compression = AV_DOVI_COMPRESSION_NONE;
++  // Hades: what the RPUs of the second track are held to (Verification)
++  layers.baseDepth = Depth(b);
++  // ... and the record of the first track with the RPUs alone: profile 8.1, the one of an HDR10
++  // base (where the first track says another colour, HLG or SDR, the pair is joined with its
++  // layer, as the record above has it: that is what it was before, and how it was drawn)
++  const bool hdr10 = b->color_primaries == AVCOL_PRI_BT2020 && b->color_trc == AVCOL_TRC_SMPTE2084;
++  const bool unsaid =
++      b->color_primaries == AVCOL_PRI_UNSPECIFIED && b->color_trc == AVCOL_TRC_UNSPECIFIED;
++  layers.rpuJoin = hdr10 || unsaid;
++  layers.rpuRecord = layers.record;
++  layers.rpuRecord.dv_profile = 8;
++  layers.rpuRecord.el_present_flag = 0;
++  layers.rpuRecord.dv_bl_signal_compatibility_id = 1;
+   layers.result = Layers::Result::JOINED;
+   return layers;
+ }
+@@ -609,6 +634,11 @@ void CDVLayerMerge::Configure(const Layers& layers)
+   m_base.lengthSize = layers.baseLengthSize;
+   m_enhancement.lengthSize = layers.enhancementLengthSize;
+   m_fromPresentation = !layers.decodingTimes;
++  // Hades: what the RPUs of the second track are held to, and the records of the pair
++  m_baseDepth = layers.baseDepth;
++  m_record = layers.record;
++  m_rpuRecord = layers.rpuRecord;
++  m_rpuJoin = layers.rpuJoin;
+   // (decided once for the pair: the same pair found again keeps what its packets said)
+   if (layers.verified)
+     m_verification = Verification::VERIFIED;
+@@ -627,12 +657,16 @@ void CDVLayerMerge::Restart()
+   m_verifyLayer = 0;
+   m_verifyBase = 0;
+   m_layerRpu = false;
++  m_layerResidual = false;
++  m_rpuOnly = false;
++  m_refusal = "";
+ }
+ 
+ // For an unverified pair (Layers::verified): the first packets of the first track must have no
+ // RPU and no units of an enhancement layer (it would be a Dolby Vision stream of its own), and one
+ // of the first VERIFY_PACKETS of the second track must have the RPU of a dual-layer stream, and
+-// no units of type 63.
++// no units of type 63. Hades: an RPU for a base of another bit depth refuses the pair, and one
++// that uses no enhancement layer can make it a pair of the RPUs alone (Verification).
+ void CDVLayerMerge::Verify(const AVPacket* packet, bool enhancement)
+ {
+   if (m_verification != Verification::PENDING)
+@@ -643,17 +677,41 @@ void CDVLayerMerge::Verify(const AVPacket* packet, bool enhancement)
+   if (!enhancement)
+   {
+     if (probe.rpu || probe.layer)
++    {
+       m_verification = Verification::REFUSED;
++      m_refusal = "the first packets of the first track have an RPU or units of an enhancement "
++                  "layer of their own";
++    }
+     else if (m_verifyBase < VERIFY_PACKETS)
+       ++m_verifyBase;
+   }
+   else if (probe.rpu && !probe.layer && probe.rpu_profile == 1)
+-    m_layerRpu = true;
++  {
++    if (m_baseDepth > 0 && probe.bl_bit_depth != static_cast<unsigned int>(m_baseDepth))
++    {
++      m_verification = Verification::REFUSED;
++      m_refusal = "the RPUs of the second track are made for a base layer of another bit depth "
++                  "than the first track has, and no picture would be drawn from them";
++    }
++    else
++    {
++      m_layerRpu = true;
++      m_layerResidual |= !probe.residual_disabled;
++    }
++  }
+   else if (++m_verifyLayer >= VERIFY_PACKETS && !m_layerRpu)
++  {
+     m_verification = Verification::REFUSED;
++    m_refusal = "no RPU in the first packets of the second track";
++  }
+ 
+   if (m_verification == Verification::PENDING && m_layerRpu && m_verifyBase > 0)
++  {
++    // (RPUs that use no enhancement layer, over a base in the colour of HDR10 or in none: their
++    // pictures are no enhancement layer of the first track, the RPUs are joined alone)
+     m_verification = Verification::VERIFIED;
++    m_rpuOnly = !m_layerResidual && m_rpuJoin;
++  }
+   m_verifyDone = m_verification != Verification::PENDING;
+ }
+ 
+@@ -887,7 +945,8 @@ bool CDVLayerMerge::Append(AVPacket* base,
+                            const uint8_t* enhancement,
+                            size_t size,
+                            int baseLengthSize,
+-                           int enhancementLengthSize)
++                           int enhancementLengthSize,
++                           bool rpuOnly)
+ {
+   if (!base || base->size < 0 || !enhancement || size == 0 || baseLengthSize < 0 ||
+       baseLengthSize > 4 || enhancementLengthSize < 0 || enhancementLengthSize > 4)
+@@ -904,6 +963,8 @@ bool CDVLayerMerge::Append(AVPacket* base,
+                    {
+                      const unsigned int type = (unit[0] >> 1) & 0x3f;
+                      wrapped |= type == NAL_WRAPPED;
++                     if (rpuOnly && type != NAL_RPU)
++                       return;
+                      const size_t body = (type == NAL_RPU ? 0 : sizeof(WRAP)) + length;
+                      fits &= body <= most;
+                      extra += prefix + body;
+@@ -911,6 +972,9 @@ bool CDVLayerMerge::Append(AVPacket* base,
+       wrapped || !fits)
+     return false;
+ 
++  // (Hades: RPUs alone, an access unit without one: the base packet goes as it is)
++  if (rpuOnly && extra == 0)
++    return true;
+   if (extra == 0 ||
+       extra > static_cast<size_t>(std::numeric_limits<int>::max() - AV_INPUT_BUFFER_PADDING_SIZE) -
+                   static_cast<size_t>(base->size))
+@@ -922,9 +986,11 @@ bool CDVLayerMerge::Append(AVPacket* base,
+ 
+   uint8_t* out = base->data + before;
+   ForEachUnit(enhancement, size, enhancementLengthSize,
+-              [&out, baseLengthSize](const uint8_t* unit, size_t length)
++              [&out, baseLengthSize, rpuOnly](const uint8_t* unit, size_t length)
+               {
+                 const unsigned int type = (unit[0] >> 1) & 0x3f;
++                if (rpuOnly && type != NAL_RPU)
++                  return;
+                 const size_t body = (type == NAL_RPU ? 0 : sizeof(WRAP)) + length;
+                 if (baseLengthSize)
+                 {
+@@ -1293,6 +1359,7 @@ bool CDVLayerMerge::Pop(AVPacket* packet, bool end)
+     // what the first packets would say did not come: no pair
+     m_verification = Verification::REFUSED;
+     m_verifyDone = true;
++    m_refusal = "what the first packets of the two tracks would say did not come";
+   }
+   if (m_verification == Verification::REFUSED)
+     return PopRefused(packet);
+@@ -1358,10 +1425,12 @@ bool CDVLayerMerge::Pop(AVPacket* packet, bool end)
+     m_enhancement.waiting.erase(m_enhancement.waiting.begin(), match + 1);
+ 
+     if (Append(base.packet, enhancement->data, static_cast<size_t>(std::max(enhancement->size, 0)),
+-               m_base.lengthSize, m_enhancement.lengthSize))
++               m_base.lengthSize, m_enhancement.lengthSize, m_rpuOnly))
+     {
+       m_counts.joined++;
+-      AttachLayerTime(base.packet, enhancement->pts);
++      // (Hades: RPUs alone have no enhancement picture to be paired with)
++      if (!m_rpuOnly)
++        AttachLayerTime(base.packet, enhancement->pts);
+     }
+     else
+     {
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
+index 11d9f2fb7940426dbe441091ff3d2f3d521fa8ec..afbe51e1058495d00b9e6222bbdf567e729069e7 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVLayerMerge.h
+@@ -126,6 +126,15 @@ public:
+     //! when not joined: why, in words for the log (a static string; empty when the stream has no
+     //! second video track to speak of)
+     const char* reason = "";
++
++    // Hades: for an unverified pair, what its packets are held to (Verification)
++    //! bits of a sample of the first track, as its parameters say; 0: not known
++    int baseDepth = 0;
++    //! The record of the first track with the RPUs of the second one alone: profile 8.1, where
++    //! the first track says the colour of HDR10 or says none (as the record of the pair takes it,
++    //! an HDR10 base); rpuJoin false where it says another one
++    AVDOVIDecoderConfigurationRecord rpuRecord{};
++    bool rpuJoin = false;
+   };
+ 
+   /*!
+@@ -146,7 +155,8 @@ public:
+    * a Matroska file with exactly two HEVC tracks, one of the size of an enhancement layer of the
+    * other, and no record that speaks against it, the pair is found unverified (Layers::verified):
+    * it is one only if the first packets of the second track have an RPU, and the ones of the
+-   * first track have none. (Hades) So is a Matroska group the wrong way round, whose
++   * first track have none (Hades: and with an RPU made for the bit depth of the first track,
++   * see Verification). (Hades) So is a Matroska group the wrong way round, whose
+    * "enhancement" track is the larger one: libavformat takes the track with the record as the
+    * enhancement layer, and some files have the record on the base track alone (a one-track
+    * Dolby Vision file with a second HEVC track is grouped alike, and its packets refuse it).
+@@ -221,7 +231,24 @@ public:
+                                AVRational rate,
+                                AVDOVIDecoderConfigurationRecord& record);
+ 
+-  //! \brief What the packets of an unverified pair said (Layers::verified)
++  /*!
++   * \brief What the packets of an unverified pair said (Layers::verified)
++   *
++   * (Hades) What the RPU of a packet of the second track says (ETSI GS CCM 001):
++   * - The bit depth of the base layer that it is made for must be that of the first track
++   *   (Layers::baseDepth; one that is not known does not speak against it). Else no pair: the
++   *   bridge would draw no frame of it (it reconstructs no picture from samples of another
++   *   scale), so it plays as two tracks.
++   * - An RPU whose residual is disabled uses no enhancement layer (profile 8): the pictures of the
++   *   second track are not used, whatever they are. Where the first track says the colour of
++   *   HDR10 or says none (Layers::rpuJoin), the pair is one of the RPUs alone (RpuOnly()): its
++   *   pictures are not joined, the RPUs are, and the first track becomes profile 8.1
++   *   (Layers::rpuRecord), the picture that the layer without residual made before. With another
++   *   colour the pair is joined with its layer, as before.
++   * - An RPU whose residual is not disabled (FEL, MEL) makes the pair with its layer, as before.
++   * Where both come before the pair is known, the RPUs of an enhancement layer make it (no
++   * residual is left out).
++   */
+   enum class Verification
+   {
+     VERIFIED, //!< a pair, or one whose container said so
+@@ -230,6 +257,23 @@ public:
+   };
+   Verification GetVerification() const { return m_verification; }
+ 
++  //! \brief Hades: a pair whose second track is joined with its RPUs alone (Verification)
++  bool RpuOnly() const { return m_rpuOnly; }
++
++  //! \brief Hades: the record of the stream that the pair becomes: Layers::record, or
++  //!        Layers::rpuRecord for RPUs alone
++  const AVDOVIDecoderConfigurationRecord& Record() const
++  {
++    return m_rpuOnly ? m_rpuRecord : m_record;
++  }
++
++  //! \brief Hades: why the packets refused the pair, in words for the log (a static string; empty
++  //!        while they did not)
++  const char* Refusal() const { return m_refusal; }
++
++  //! \brief Hades: the bits of a sample of a track as its parameters say, 0 when they do not
++  static int Depth(const AVCodecParameters* parameters);
++
+   //! \brief No packet waits (after a refusal, the join can be left)
+   bool Empty() const { return m_base.waiting.empty() && m_enhancement.waiting.empty(); }
+ 
+@@ -421,6 +465,8 @@ public:
+    * \param baseLengthSize framing of the base packet, and of what is appended: the bytes of the
+    *        length before each unit, 0 for start codes
+    * \param enhancementLengthSize framing of the enhancement access unit
++   * \param rpuOnly Hades: only its RPU is appended (RpuOnly()); an access unit without one
++   *        appends nothing
+    * \return false when the enhancement layer is not a sequence of units, has a unit of type 63
+    *         (no enhancement layer has one: such a track would be the one-track form itself), a
+    *         unit does not fit the length of the base framing, or there is no memory; the base
+@@ -430,7 +476,8 @@ public:
+                      const uint8_t* enhancement,
+                      size_t size,
+                      int baseLengthSize = 0,
+-                     int enhancementLengthSize = 0);
++                     int enhancementLengthSize = 0,
++                     bool rpuOnly = false);
+ 
+   /*!
+    * \brief The level of a Dolby Vision stream (Dolby Vision Profiles and Levels): the first one
+@@ -511,8 +558,18 @@ private:
+   Verification m_verification = Verification::VERIFIED;
+   unsigned int m_verifyLayer = 0; //!< packets of the second track probed without an RPU
+   unsigned int m_verifyBase = 0; //!< packets of the first track probed without one
+-  bool m_layerRpu = false; //!< a packet of the second track had the RPU of a dual-layer stream
++  //! a packet of the second track had the RPU of a dual-layer stream (Hades: for a base of the
++  //! bit depth of the first track, see Verification)
++  bool m_layerRpu = false;
+   bool m_verifyDone = false; //!< the packets said it (VERIFIED or REFUSED)
++  // Hades: what the RPUs of the second track said (Verification)
++  bool m_layerResidual = false; //!< one whose residual is not disabled
++  bool m_rpuOnly = false; //!< the pair is one of the RPUs alone
++  const char* m_refusal = "";
++  int m_baseDepth = 0;
++  AVDOVIDecoderConfigurationRecord m_record{};
++  AVDOVIDecoderConfigurationRecord m_rpuRecord{};
++  bool m_rpuJoin = false;
+   int64_t m_offset = 0; //!< Hades: see CONFIRM
+   //! Hades: an enhancement packet that left the queue (joined or dropped), as LearnOffset() looks
+   //! at it: oldest first, at most SEEN, none from before the last Clear()
