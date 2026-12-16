@@ -190,7 +190,106 @@ namespace Hades.Installer
             Check("restart into Hades: in both languages the question names the entry and the drive, Enter does not restart, the shortcut " +
                   "is offered only from the window, its box is off unless it was ticked in the window, and every text that cannot restart " +
                   "says the key of the boot menu", texts);
+            AfterwardsChecks(windows, hiksemi, cd, removable, network, hadesGuid);
             UsbRemovalChecks();
+        }
+
+        // An ext4 superblock (1024 bytes) with its magic and the fields that a mount changes
+        static byte[] Superblock(uint mountTime, int mounts)
+        {
+            var sb = new byte[1024];
+            BitConverter.GetBytes(mountTime).CopyTo(sb, 0x2C);
+            BitConverter.GetBytes(mountTime + 5).CopyTo(sb, 0x30);
+            BitConverter.GetBytes((ushort)mounts).CopyTo(sb, 0x34);
+            sb[0x38] = 0x53;
+            sb[0x39] = 0xEF;
+            sb[0x3A] = 1;
+            return sb;
+        }
+
+        // Whether a restart into Hades came to Hades (FirmwareBoot.Judge), from what the PC of the user showed on 2026-12-02:
+        // before the restart its firmware listed 0000 0001 0002 0003 0004 (Boot0001 "UEFI: HIKSEMI, Partition 1"); 80 s later,
+        // in Windows again, only 0000, and Windows saw the SSD only 20 s after that.
+        static void AfterwardsChecks(byte[] windows, byte[] hiksemi, byte[] cd, byte[] removable, byte[] network, Guid hadesGuid)
+        {
+            string before = FirmwareBoot.Mark(Superblock(1764700000, 7));
+            string mounted = FirmwareBoot.Mark(Superblock(1764700300, 8));
+            var notExt = Superblock(1764700000, 7);
+            notExt[0x38] = 0;
+            Check("restart into Hades: the mark of a storage is the fields of its superblock that a mount changes (60 hex digits); a mount " +
+                  "changes it; anything but an ext superblock has none",
+                  before != null && before.Length == FirmwareBoot.MarkLength && mounted != null && mounted != before && FirmwareBoot.Mark(notExt) == null &&
+                      FirmwareBoot.Mark(new byte[100]) == null && FirmwareBoot.Mark(null) == null);
+
+            var asked = new DateTime(2026, 12, 2, 18, 38, 30, DateTimeKind.Utc);
+            var a = new FirmwareBoot.Attempt();
+            a.Utc = asked;
+            a.Entry = 1;
+            a.Description = "UEFI: HIKSEMI, Partition 1";
+            a.PartitionGuid = hadesGuid;
+            a.Drive = "HIKSEMI HS-USB-SYNC C PRO (117 GB, USB)";
+            a.Mark = before;
+            FirmwareBoot.Attempt back = FirmwareBoot.ParseAttempt(FirmwareBoot.AttemptText(a));
+            Check("restart into Hades: the note of a restart is read back as it was written",
+                  back != null && back.Utc == asked && back.Entry == 1 && back.Description == a.Description && back.PartitionGuid == hadesGuid &&
+                      back.Drive == a.Drive && back.Mark == before);
+            string text = FirmwareBoot.AttemptText(a);
+            Check("... and a note that is not one is none: another first line, a field twice or one that it does not have, a field " +
+                  "missing, a mark that is not one, a line end inside a description (written as a space)",
+                  FirmwareBoot.ParseAttempt(text.Replace("hades-installer-restart-1", "hades-installer-restart-2")) == null &&
+                      FirmwareBoot.ParseAttempt(text + "entry=0002\n") == null && FirmwareBoot.ParseAttempt(text + "other=1\n") == null &&
+                      FirmwareBoot.ParseAttempt(text.Replace("drive=", "driv=")) == null &&
+                      FirmwareBoot.ParseAttempt(text.Replace("mark=" + before, "mark=12")) == null &&
+                      FirmwareBoot.ParseAttempt(text.Replace("mark=" + before, "mark=" + before.ToUpperInvariant().Replace('0', 'G'))) == null &&
+                      FirmwareBoot.ParseAttempt(text.Replace("partition=", "partition=x")) == null &&
+                      FirmwareBoot.ParseAttempt(null) == null &&
+                      FirmwareBoot.ParseAttempt(FirmwareBoot.AttemptText(new FirmwareBoot.Attempt {
+                          Utc = asked, Entry = 1, Description = "two\nlines", PartitionGuid = hadesGuid, Drive = "d", Mark = "" })).Description == "two lines");
+
+            FirmwareBoot.Firmware beforeFw = Fw(0, new[] { 0, 1, 2, 3, 4 }, 0, windows, 1, hiksemi, 2, cd, 3, removable, 4, network);
+            FirmwareBoot.Firmware afterFw = Fw(0, new[] { 0 }, 0, windows);
+            DateTime boot = asked.AddSeconds(80), now = boot.AddMinutes(3);
+            var J = new Func<FirmwareBoot.Attempt, DateTime, DateTime, FirmwareBoot.Firmware, string, FirmwareBoot.After>(FirmwareBoot.Judge);
+            Check("restart into Hades: the restart of 2026-12-02 is told for what it was: the storage was not mounted since and the " +
+                  "firmware no longer lists the SSD (Gone)", J(a, boot, now, afterFw, before) == FirmwareBoot.After.Gone);
+            Check("... while Hades starting (its storage mounted since) says nothing, also when the firmware no longer lists the drive " +
+                  "later (it was unplugged and put back) or still has it",
+                  J(a, boot, now, afterFw, mounted) == FirmwareBoot.After.Started && J(a, boot, now, beforeFw, mounted) == FirmwareBoot.After.Started);
+            Check("... the firmware still listing the drive, with Hades not started, is Passed; BootNext still naming it is Pending",
+                  J(a, boot, now, beforeFw, before) == FirmwareBoot.After.Passed &&
+                      J(a, boot, now, new Func<FirmwareBoot.Firmware>(() => { var f = Fw(0, new[] { 0, 1 }, 0, windows, 1, hiksemi); f.Next = 1; return f; })(),
+                        before) == FirmwareBoot.After.Pending);
+            Check("... an entry with that number that now names another partition counts as gone",
+                  J(a, boot, now, Fw(0, new[] { 0, 1 }, 0, windows, 1, removable), before) == FirmwareBoot.After.Gone);
+            Check("... with Windows not started again since the note it is NotYet; with the drive not seen now, NotFound for 14 days " +
+                  "and then dropped; a note without a mark tells nothing; no note, None",
+                  J(a, asked.AddSeconds(-5), now, afterFw, before) == FirmwareBoot.After.NotYet &&
+                      J(a, asked, now, afterFw, before) == FirmwareBoot.After.NotYet &&
+                      J(a, boot, now, afterFw, null) == FirmwareBoot.After.NotFound &&
+                      J(a, boot, asked.AddDays(15), afterFw, null) == FirmwareBoot.After.Unknown &&
+                      J(new FirmwareBoot.Attempt { Utc = asked, Entry = 1, PartitionGuid = hadesGuid, Mark = "" }, boot, now, afterFw, before) ==
+                          FirmwareBoot.After.Unknown &&
+                      J(null, boot, now, afterFw, before) == FirmwareBoot.After.None);
+            Check("... without the firmware read now, Hades not started is Passed (not Gone: nothing says the firmware dropped it)",
+                  J(a, boot, now, null, before) == FirmwareBoot.After.Passed);
+
+            bool texts = true;
+            foreach (bool spanish in new[] { false, true })
+            {
+                L.Spanish = spanish;
+                string gone = FirmwareBoot.AfterText(FirmwareBoot.After.Gone, a, "F8", false);
+                string passed = FirmwareBoot.AfterText(FirmwareBoot.After.Passed, a, "F8", true);
+                string pending = FirmwareBoot.AfterText(FirmwareBoot.After.Pending, a, null, false);
+                texts &= gone != null && gone.Contains(a.Drive) && gone.Contains("UEFI: HIKSEMI, Partition 1") && gone.Contains("F8") &&
+                         !gone.Contains("Secure Boot") && passed.Contains("Secure Boot") && passed.Contains("F8") &&
+                         pending.Contains("ASUS F8") && pending.Contains(a.Description);
+                foreach (FirmwareBoot.After k in new[] { FirmwareBoot.After.None, FirmwareBoot.After.NotYet, FirmwareBoot.After.Started,
+                                                         FirmwareBoot.After.NotFound, FirmwareBoot.After.Unknown })
+                    texts &= FirmwareBoot.AfterText(k, a, "F8", true) == null;
+            }
+            L.Spanish = false;
+            Check("restart into Hades: in both languages a restart that did not come to Hades names the drive and its entry and says the " +
+                  "key of the boot menu (and Secure Boot when it is on and the firmware went on to Windows); the others say nothing", texts);
         }
 
         // Taking Hades off a USB drive (Operations.Uninstall with Place.Usb): what decides it is HowToRemove, tested above with a
@@ -249,7 +348,13 @@ namespace Hades.Installer
                     new { Name = "restart-1-ask.png", Text = FirmwareBoot.Text(FirmwareBoot.Outcome.Ready, chosen, all, "F8", null, false), Ready = true, Box = true },
                     new { Name = "restart-2-from-shortcut.png", Text = FirmwareBoot.Text(FirmwareBoot.Outcome.Ready, chosen, all, "F8", null, true), Ready = true, Box = false },
                     new { Name = "restart-3-not-listed.png", Text = FirmwareBoot.Text(FirmwareBoot.Outcome.NotListed, null, null, "F8", null, false), Ready = false, Box = false },
-                    new { Name = "restart-4-no-drive.png", Text = FirmwareBoot.Text(FirmwareBoot.Outcome.NoHades, null, null, "F8", null, false), Ready = false, Box = false } };
+                    new { Name = "restart-4-no-drive.png", Text = FirmwareBoot.Text(FirmwareBoot.Outcome.NoHades, null, null, "F8", null, false), Ready = false, Box = false },
+                    new { Name = "restart-5-came-back.png", Text = FirmwareBoot.AfterText(FirmwareBoot.After.Gone, new FirmwareBoot.Attempt {
+                              Utc = new DateTime(2026, 12, 2, 18, 38, 30, DateTimeKind.Utc), Entry = 3, Description = "UEFI: HIKSEMI, Partition 1",
+                              PartitionGuid = hadesGuid, Drive = disk.Shown }, "F8", false), Ready = false, Box = false },
+                    new { Name = "restart-6-came-back-secure-boot.png", Text = FirmwareBoot.AfterText(FirmwareBoot.After.Passed, new FirmwareBoot.Attempt {
+                              Utc = new DateTime(2026, 12, 2, 18, 38, 30, DateTimeKind.Utc), Entry = 3, Description = "UEFI: HIKSEMI, Partition 1",
+                              PartitionGuid = hadesGuid, Drive = disk.Shown }, "F8", true), Ready = false, Box = false } };
                 foreach (var s in shots)
                     using (var form = new RestartForm(s.Text, s.Ready, s.Box))
                     {

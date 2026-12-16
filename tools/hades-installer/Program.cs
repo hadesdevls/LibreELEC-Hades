@@ -113,6 +113,10 @@ namespace Hades.Installer
             WindowsFirmware.Allowed = true;
             Log.Open(here);
             Log.Line("started; Secure Boot " + Pc.SecureBoot + ", UEFI " + Native.Uefi);
+            // a restart into Hades from here that came back to Windows without Hades is said once, before the window
+            if (!Ui.FixedScale) Ui.Scale = Ui.SystemScale();
+            Ui.Apply();
+            FirmwareBoot.Afterwards(null);
             Application.Run(new MainForm(MainForm.FindImage(here)));
             return 0;
         }

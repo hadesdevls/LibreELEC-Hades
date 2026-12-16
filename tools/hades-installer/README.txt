@@ -67,6 +67,10 @@ Starting Hades from Windows, without the key
   drive with Hades in its boot menu: most PCs list a USB drive that was plugged in when they started; if
   yours does not, the window says so and which key to press. It changes nothing else in the PC: it does
   not add or remove anything in its boot menu, and the order of that menu stays as it is.
+  If the PC comes back to Windows without starting Hades (some USB drives are not ready in time when the
+  PC starts), the installer says so the next time you open it or its shortcut, with the key of the boot
+  menu. For that it keeps a small note next to its log (LibreELEC-Hades-Installer.restart.txt) and reads,
+  without changing anything, whether the drive's storage was used since.
 
 Updating to a new version
   1. Put the new image (.img.gz and its .sha256, with SHA256SUMS and SHA256SUMS.sig of its release) in

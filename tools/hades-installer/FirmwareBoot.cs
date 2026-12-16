@@ -6,7 +6,9 @@
 // partition (GPT), never by a drive letter; and sets BootNext to it: the firmware starts that entry at the next start
 // only, and deletes BootNext when it does, so the start after that one is Windows again, as always. Nothing else of the
 // firmware is written: no boot entry is made, changed, deleted or moved, and the boot order stays as it is. When the
-// firmware does not list the drive, it says so and how to start it from the boot menu of the PC.
+// firmware does not list the drive, it says so and how to start it from the boot menu of the PC. A restart that comes back
+// to Windows without Hades is said the next time this program is opened (Afterwards: a note next to the log, and the mark
+// of the storage of that Hades, read only).
 // It needs administrator rights, which Windows asks for every time, and the privilege to change the variables of the
 // firmware, which an administrator has (it is turned on for this program only, and for this run only).
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -144,6 +146,8 @@ namespace Hades.Installer
             public int Partition;
             public long Offset;
             public Guid PartitionGuid;
+            // where its storage partition starts (the one after the system partition, ext4), for StorageMark
+            public long StorageOffset = -1;
         }
 
         public static bool Matches(HardDrive hd, HadesDisk h)
@@ -367,6 +371,7 @@ namespace Hades.Installer
                 h.Bus = d.BusName;
                 h.Partition = system.Number;
                 h.Offset = system.Offset;
+                h.StorageOffset = storage.Offset;
                 h.PartitionGuid = PartitionGuid(d.Number, system.Offset);
                 if (h.PartitionGuid != Guid.Empty) found.Add(h);
                 else Log.Line("restart into Hades: disk " + d.Number + " has Hades, but Windows gives no identifier of its partition");
@@ -528,6 +533,271 @@ namespace Hades.Installer
             }
         }
 
+        // ---- after a restart into Hades: did Hades start?
+        // A restart into Hades can come back to Windows without Hades: the firmware did not find the drive at that start
+        // (seen on the PC of the user on 2026-12-02: the firmware listed the SSD before the restart and not after it, and
+        // Windows saw the SSD only 20 s after it had started), it went on to the next entry (a drive that it cannot start,
+        // Secure Boot), or Hades stopped before it started. Nothing of Windows runs at that start to see it, and this
+        // program never makes itself start with Windows. So the restart is noted next to the log, with the mark of the
+        // storage partition of that Hades as it was then (StorageMark: the parts of its ext4 superblock that every mount
+        // changes); and the next time this program is opened (its window or its shortcut) after Windows has started again,
+        // the mark is read again: the same mark means that nothing mounted that storage since, so Hades did not start,
+        // and this program says so, once, with what the firmware shows now and the key of the boot menu of the PC. A
+        // changed mark (Hades started, whatever came after it) says nothing. Nothing is written to the firmware or to
+        // the drive for this: the mark is read, the note is a file of this program.
+
+        public const string AttemptName = "LibreELEC-Hades-Installer.restart.txt";
+        const string AttemptFormat = "hades-installer-restart-1";
+        const string UtcFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'";
+        // a note whose drive is not seen again within this many days is dropped without a word
+        static readonly TimeSpan AttemptKeep = TimeSpan.FromDays(14);
+
+        // What was set before a restart into Hades
+        public sealed class Attempt
+        {
+            public DateTime Utc;           // when the restart was asked for
+            public int Entry;              // the entry that BootNext named
+            public string Description = "";
+            public Guid PartitionGuid;     // the system partition of that Hades
+            public string Drive = "";      // how the texts name the drive
+            public string Mark = "";       // StorageMark of its storage then ("" when it could not be read)
+        }
+
+        // The parts of an ext4 superblock (the 1024 bytes at 1024 of the partition) that a mount or a write changes: the
+        // times of the last mount and write, the count of mounts and its limit, the state, the time of the last check, the
+        // kilobytes written, and the high bytes of the times; as hexadecimal (30 bytes, MarkLength digits). null when it is not an
+        // ext superblock.
+        public const int MarkLength = 60;
+
+        public static string Mark(byte[] superblock)
+        {
+            if (superblock == null || superblock.Length < 1024 || superblock[0x38] != 0x53 || superblock[0x39] != 0xEF) return null;
+            var sb = new StringBuilder();
+            foreach (int[] range in new[] { new[] { 0x2C, 0x38 }, new[] { 0x3A, 0x3C }, new[] { 0x40, 0x44 }, new[] { 0x178, 0x180 },
+                                            new[] { 0x274, 0x278 } })
+                for (int i = range[0]; i < range[1]; ++i) sb.Append(superblock[i].ToString("x2"));
+            return sb.ToString();
+        }
+
+        // StorageMark of the storage partition at offset of a disk, read only; null when it cannot be read
+        static string StorageMark(int disk, long offset)
+        {
+            if (offset < 0) return null;
+            try
+            {
+                // (4096 bytes from the start of the partition: whole sectors of any disk)
+                var first = new byte[4096];
+                using (FileStream f = Native.OpenDisk(disk, false))
+                {
+                    f.Seek(offset, SeekOrigin.Begin);
+                    int at = 0, read;
+                    while (at < first.Length && (read = f.Read(first, at, first.Length - at)) > 0) at += read;
+                    if (at != first.Length) return null;
+                }
+                var superblock = new byte[1024];
+                Buffer.BlockCopy(first, 1024, superblock, 0, 1024);
+                return Mark(superblock);
+            }
+            catch (Exception e)
+            {
+                Log.Line("restart into Hades: storage of disk " + disk + " not read: " + e.Message);
+                return null;
+            }
+        }
+
+        // The note as its file holds it; null when there is none or it is not one
+        public static Attempt ParseAttempt(string text)
+        {
+            if (text == null || text.Length > 4096) return null;
+            var a = new Attempt();
+            var seen = new List<string>();
+            string[] lines = text.Replace("\r", "").Split('\n');
+            if (lines.Length < 1 || lines[0] != AttemptFormat) return null;
+            for (int i = 1; i < lines.Length; ++i)
+            {
+                if (lines[i].Length == 0) continue;
+                int eq = lines[i].IndexOf('=');
+                if (eq <= 0) return null;
+                string k = lines[i].Substring(0, eq), v = lines[i].Substring(eq + 1);
+                if (seen.Contains(k)) return null;
+                seen.Add(k);
+                try
+                {
+                    if (k == "utc") a.Utc = DateTime.ParseExact(v, UtcFormat, System.Globalization.CultureInfo.InvariantCulture,
+                                                                System.Globalization.DateTimeStyles.AdjustToUniversal |
+                                                                System.Globalization.DateTimeStyles.AssumeUniversal);
+                    else if (k == "entry") a.Entry = int.Parse(v, System.Globalization.NumberStyles.HexNumber);
+                    else if (k == "description") a.Description = v;
+                    else if (k == "partition") a.PartitionGuid = new Guid(v);
+                    else if (k == "drive") a.Drive = v;
+                    else if (k == "mark") a.Mark = v;
+                    else return null;
+                }
+                catch (Exception) { return null; }
+            }
+            if (seen.Count != 6 || a.Entry < 0 || a.Entry > 0xFFFF || a.PartitionGuid == Guid.Empty ||
+                (a.Mark.Length != 0 && (a.Mark.Length != MarkLength || !System.Text.RegularExpressions.Regex.IsMatch(a.Mark, "^[0-9a-f]+$"))))
+                return null;
+            return a;
+        }
+
+        public static string AttemptText(Attempt a)
+        {
+            // (one line each: what a description or a name could carry of line ends is taken out)
+            Func<string, string> one = s => (s ?? "").Replace('\r', ' ').Replace('\n', ' ');
+            return AttemptFormat + "\n" + "utc=" + a.Utc.ToUniversalTime().ToString(UtcFormat, System.Globalization.CultureInfo.InvariantCulture) +
+                   "\nentry=" + a.Entry.ToString("X4") + "\ndescription=" + one(a.Description) + "\npartition=" + a.PartitionGuid.ToString("D") +
+                   "\ndrive=" + one(a.Drive) + "\nmark=" + (a.Mark ?? "") + "\n";
+        }
+
+        public enum After { None, NotYet, Started, NotFound, Unknown, Gone, Passed, Pending }
+
+        // What became of the restart of note a, from what is seen now: bootUtc, when this start of Windows began; fw, what the
+        // firmware lists now (null: not read); markNow, the mark of the storage of that Hades now (null: its drive is not
+        // connected, or its storage could not be read). Nothing here asks Windows anything (the self-test runs it).
+        //   None      no note;
+        //   NotYet    Windows has not started again since the note (the restart did not happen yet): the note stays;
+        //   Started   the storage was mounted since: Hades started (whatever came after it); nothing is said;
+        //   NotFound  the drive is not seen now: the note stays (until AttemptKeep), as nothing can be told;
+        //   Unknown   no mark was read then: nothing can be told, nothing is said;
+        //   Gone      Hades did not start, and the firmware no longer lists the entry: it did not find the drive at that start;
+        //   Passed    Hades did not start, and the firmware still lists the entry: it went on to Windows;
+        //   Pending   Hades did not start, and BootNext still names the entry: the firmware did not use it.
+        public static After Judge(Attempt a, DateTime bootUtc, DateTime nowUtc, Firmware fw, string markNow)
+        {
+            if (a == null) return After.None;
+            if (bootUtc <= a.Utc) return After.NotYet;
+            if (a.Mark.Length == 0) return After.Unknown;
+            if (markNow == null) return nowUtc - a.Utc > AttemptKeep ? After.Unknown : After.NotFound;
+            if (markNow != a.Mark) return After.Started;
+            if (fw != null && fw.Next == a.Entry) return After.Pending;
+            if (fw != null && fw.Order != null)
+            {
+                Entry e;
+                bool listed = fw.Order.Contains(a.Entry) && fw.Entries.TryGetValue(a.Entry, out e) && e != null &&
+                              e.Partitions.Exists(hd => hd.SignatureType == 2 && hd.PartitionGuid == a.PartitionGuid);
+                if (!listed) return After.Gone;
+            }
+            return After.Passed;
+        }
+
+        // What is said for a judgement that says Hades did not start; null for the others
+        public static string AfterText(After after, Attempt a, string key, bool secureBoot)
+        {
+            if (after != After.Gone && after != After.Passed && after != After.Pending) return null;
+            string when = a.Utc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+            var sb = new StringBuilder();
+            sb.Append(L.T("The last time the PC was restarted into LibreELEC Hades from here (" + when + "), it started Windows again: " +
+                          "LibreELEC Hades did not start from " + a.Drive + ".\r\n\r\n",
+                          "La última vez que el PC se reinició en LibreELEC Hades desde aquí (" + when + "), volvió a arrancar Windows: " +
+                          "LibreELEC Hades no arrancó desde " + a.Drive + ".\r\n\r\n"));
+            if (after == After.Gone)
+                sb.Append(L.T("When the PC started, it did not find that drive: its boot menu no longer lists it (entry “" + a.Description +
+                              "”). Some USB drives are not ready in time when the PC starts. Restart into LibreELEC Hades from here again; " +
+                              "if it happens again, use the boot menu of the PC.\r\n\r\n",
+                              "Cuando el PC arrancó, no encontró esa unidad: su menú de arranque ya no la incluye (entrada «" + a.Description +
+                              "»). Algunas unidades USB no están listas a tiempo cuando el PC arranca. Vuelve a reiniciar en LibreELEC Hades " +
+                              "desde aquí; si vuelve a pasar, usa el menú de arranque del PC.\r\n\r\n"));
+            else if (after == After.Pending)
+                sb.Append(L.T("The PC did not use what was set: it still has LibreELEC Hades (entry “" + a.Description + "”) for its next " +
+                              "start, so the next restart may start it.\r\n\r\n",
+                              "El PC no usó lo que se le indicó: sigue teniendo LibreELEC Hades (entrada «" + a.Description + "») para su " +
+                              "próximo arranque, así que el próximo reinicio puede arrancarlo.\r\n\r\n"));
+            else
+            {
+                sb.Append(L.T("The PC still lists the drive (entry “" + a.Description + "”), but it went on to Windows: it could not start " +
+                              "the drive, or LibreELEC Hades stopped before it had started.",
+                              "El PC sigue teniendo la unidad (entrada «" + a.Description + "»), pero siguió con Windows: no pudo arrancar " +
+                              "la unidad, o LibreELEC Hades se detuvo antes de llegar a arrancar."));
+                if (secureBoot)
+                    sb.Append(L.T(" Secure Boot is on in this PC: the PC starts LibreELEC Hades with it only when it was installed with " +
+                                  "Secure Boot for this PC.", " Secure Boot está activado en este PC: el PC solo arranca LibreELEC Hades " +
+                                  "con él cuando se instaló con Secure Boot para este PC."));
+                sb.Append("\r\n\r\n");
+            }
+            return sb.ToString() + KeyText(key);
+        }
+
+        [DllImport("kernel32.dll")]
+        static extern ulong GetTickCount64();
+
+        static string AttemptPath()
+        {
+            string folder = Log.Folder;
+            return folder == null ? null : Path.Combine(folder, AttemptName);
+        }
+
+        // The note of a restart into Hades, kept next to the log (once BootNext is set, before Windows restarts)
+        static void NoteAttempt(Found chosen)
+        {
+            string path = AttemptPath();
+            if (path == null) return;
+            var a = new Attempt();
+            a.Utc = DateTime.UtcNow;
+            a.Entry = chosen.Entry.Number;
+            a.Description = chosen.Entry.Description;
+            a.PartitionGuid = chosen.Hades.PartitionGuid;
+            a.Drive = chosen.Hades.Shown;
+            a.Mark = StorageMark(chosen.Hades.Disk, chosen.Hades.StorageOffset) ?? "";
+            try
+            {
+                File.WriteAllText(path, AttemptText(a), new UTF8Encoding(false));
+                Log.Line("restart into Hades: noted in " + path + (a.Mark.Length == 0 ? " (the storage of the drive was not read: " +
+                         "whether Hades starts will not be told)" : ""));
+            }
+            catch (Exception e) { Log.Line("restart into Hades: not noted: " + e.Message); }
+        }
+
+        static void ForgetAttempt(string path)
+        {
+            try { File.Delete(path); }
+            catch (Exception e) { Log.Line("restart into Hades: note not removed: " + e.Message); }
+        }
+
+        // Once Log is open, in the window and from the shortcut: a note of a restart into Hades is judged (Judge), what it
+        // came to is logged, and when Hades did not start it is said, once. The note goes, unless nothing can be told yet.
+        public static void Afterwards(IWin32Window owner)
+        {
+            string path = AttemptPath();
+            if (path == null || !File.Exists(path)) return;
+            Attempt a;
+            try { a = ParseAttempt(File.ReadAllText(path, Encoding.UTF8)); }
+            catch (Exception e)
+            {
+                Log.Line("restart into Hades: note not read: " + e.Message);
+                return;
+            }
+            if (a == null)
+            {
+                Log.Line("restart into Hades: " + path + " is not a note of this program: removed");
+                ForgetAttempt(path);
+                return;
+            }
+            DateTime now = DateTime.UtcNow, boot = now - TimeSpan.FromMilliseconds(GetTickCount64());
+            string why;
+            Firmware fw = Native.Uefi ? ReadFirmware(out why) : null;
+            string markNow = null;
+            try
+            {
+                foreach (HadesDisk h in HadesDisks())
+                    if (h.PartitionGuid == a.PartitionGuid) markNow = StorageMark(h.Disk, h.StorageOffset);
+            }
+            catch (Exception e) { Log.Line("restart into Hades: disks not looked at: " + e.Message); }
+            After after = Judge(a, boot, now, fw, markNow);
+            Log.Line("restart into Hades: the restart of " + a.Utc.ToString(UtcFormat, System.Globalization.CultureInfo.InvariantCulture) +
+                     " (Boot" + a.Entry.ToString("X4") + " \"" + a.Description + "\", " + a.Drive + ") came to: " + after +
+                     (fw != null ? "; boot order now " + Order(fw.Order) + (fw.Next >= 0 ? ", BootNext " + fw.Next.ToString("X4") : "") : "") +
+                     "; Windows started " + boot.ToString(UtcFormat, System.Globalization.CultureInfo.InvariantCulture) +
+                     "; storage mark " + (markNow == null ? "not read" : markNow == a.Mark ? "the same" : "changed"));
+            if (after == After.NotYet || after == After.NotFound) return;
+            ForgetAttempt(path);
+            string maker;
+            bool laptop;
+            Maker(out maker, out laptop);
+            string text = AfterText(after, a, MenuKey(maker, laptop), Pc.SecureBoot == 1);
+            if (text != null) Say(owner, text);
+        }
+
         // ---- the shortcut on the desktop
 
         public static string ShortcutPath
@@ -656,10 +926,14 @@ namespace Hades.Installer
                     return shortcutWanted;
                 }
                 Log.Line("restart into Hades: BootNext=" + chosen.Entry.Number.ToString("X4") + " set and read back; restarting");
+                // (whether Hades starts is looked at the next time this program is opened: Afterwards)
+                NoteAttempt(chosen);
                 string notRestarted;
                 if (!Restart(out notRestarted))
                 {
                     ClearNext();
+                    string noted = AttemptPath();
+                    if (noted != null && File.Exists(noted)) ForgetAttempt(noted);
                     Log.Line("restart into Hades: Windows did not restart: " + notRestarted);
                     Say(owner, L.T("Windows did not restart (" + notRestarted + "). Nothing is left set: restart from here again when " +
                                    "you want.", "Windows no se ha reiniciado (" + notRestarted + "). No queda nada cambiado: vuelve a " +
@@ -724,6 +998,7 @@ namespace Hades.Installer
             Log.Open(here);
             if (!Ui.FixedScale) Ui.Scale = Ui.SystemScale();
             Ui.Apply();
+            Afterwards(null);
             Ask(null, true);
             return 0;
         }
