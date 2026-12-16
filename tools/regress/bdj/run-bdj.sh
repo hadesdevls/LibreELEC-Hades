@@ -16,6 +16,12 @@
 #           and its read ahead of a clip read in order, udf_fs.c of the tree against udf_fs.c of the tree without the
 #           patch that reads ahead (found by its content), over libudfread of its recipe and an image that
 #           imagecache_disc.py makes with genisoimage; and each mutant of imagecache_mutants.py caught.
+#   bdlivenet  BD-Live's table of the addresses that are not the Internet is one table in its three places: the
+#           rule of bdlive_net.c (bdlivenet_test.c, built for the host with the sanitizers) and of
+#           org.videolan.NetAddress of the jar (BdliveNetSweep.java) refuse the same addresses, block by block over
+#           all of IPv4; the IPAddressDeny= of hades-bdj-net@.service are those addresses and all of IPv6; the
+#           addresses that hades-bdj-netwall sends to are one in each range, and its Internet one in none
+#           (bdlivenet_check.py); and each mutant of bdlivenet_mutants.py caught.
 # usage: run-bdj.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Needs REGRESS_SOURCES (the archives of libbluray and libudfread that their recipes name), REGRESS_LE_BUILD, with
 # openjdk built, and genisoimage.
@@ -196,4 +202,73 @@ stage_imagecache() {
   rg_rm "$IC"
 }
 
-rg_main "havi imagecache" "$@"
+# BD-Live's table of the addresses that are not the Internet, in its three places: the rule of bdlive_net.c (C side,
+# built for the host with the sanitizers), org.videolan.NetAddress of the jar, and the IPAddressDeny= of
+# hades-bdj-net@.service; and the addresses that hades-bdj-netwall sends to, one in each range and one of the Internet
+BN_CF="-std=gnu99 -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror"
+# bn_run <folder with bdlive_net.c and bdlive_net.h> <unit> <classes before the jar's, or ""> <prefix>: both sides
+# built and run, then bdlivenet_check.py
+bn_run() {
+  local S=$1 U=$2 X=$3 o=$4 jar addrs
+  jar=$(ls "$BN.build"/libbluray-j2se-*.jar | head -n 1)
+  # shellcheck disable=SC2086
+  gcc $BN_CF -I "$S" -I "$BN/src" "$HERE/bdlivenet_test.c" "$S/bdlive_net.c" -o "$o.c.bin" > "$o.c.build.log" 2>&1 ||
+    { echo "the C side was not built: $(grep -a -m1 -E 'error|warning' "$o.c.build.log" | cut -c1-160)"; return 1; }
+  timeout 600 "$o.c.bin" > "$o.c.log" 2>&1
+  addrs=$(sed -n 's/^C-\(PROBE [0-9]*\|INTERNET\) \([0-9.]*\) .*/\2/p' "$o.c.log")
+  # shellcheck disable=SC2086
+  timeout 600 "$JRE/bin/java" -cp "${X:+$X:}$BN.classes:$jar" BdliveNetSweep $addrs > "$o.j.log" 2>&1
+  $RG_PY "$HERE/bdlivenet_check.py" "$o.c.log" "$o.j.log" "$U"
+}
+stage_bdlivenet() {
+  local BN=$B/net L v jar unit name target want M f
+  L=$RG_W/logs/bdlivenet-tree.log
+  if ! rg_log "$L" jartree "$BN" '^$'; then rg_item bdlivenet FAILED "no jar with the patches: $(rg_last "$L")"; return 1; fi
+  grep -a '^PKGTREE' "$L"
+  jar=$(ls "$BN.build"/libbluray-j2se-*.jar | head -n 1)
+  rg_le_tree "$BN.unit" packages/mediacenter/hades-bdj/system.d
+  unit=$BN.unit/packages/mediacenter/hades-bdj/system.d/hades-bdj-net@.service
+  [ -f "$unit" ] || { rg_item bdlivenet FAILED "no hades-bdj-net@.service at $REGRESS_LE_REF"; return 1; }
+  rg_fresh "$BN.classes" "$BN.out"
+  if ! "$K/bin/javac" -nowarn -source 8 -target 8 -Xlint:-options -bootclasspath "$CP" -cp "$jar" -d "$BN.classes" \
+      "$HERE/BdliveNetSweep.java" > "$RG_W/logs/bdlivenet.javac.log" 2>&1; then
+    rg_item bdlivenet FAILED "BdliveNetSweep.java: $(grep -a -m1 error "$RG_W/logs/bdlivenet.javac.log" | cut -c1-160)"
+    return 1
+  fi
+  L=$RG_W/logs/bdlivenet.log
+  rg_log "$L" bn_run "$BN/src/libbluray/bdj" "$unit" "" "$BN.out/all"
+  cp "$BN.out/all.c.log" "$RG_W/logs/bdlivenet-c.log"
+  cp "$BN.out/all.j.log" "$RG_W/logs/bdlivenet-java.log"
+  v=$(rg_pass "$L" '^ALL PASSED: [0-9]+ of [0-9]+$')
+  rg_item bdlivenet "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^ok the probes' "$L" | cut -c4-)"
+  # the mutants, each a place of the table changed in a copy
+  $RG_PY "$HERE/bdlivenet_mutants.py" list > "$RG_W/logs/bdlivenet-mutants.txt" || {
+    rg_item bdlivenet.mutants FAILED "bdlivenet_mutants.py list failed"; return 1; }
+  while read -r name target want; do
+    M=$BN.mut/$name
+    rg_fresh "$M"
+    cp "$BN/src/libbluray/bdj/bdlive_net.c" "$BN/src/libbluray/bdj/bdlive_net.h" "$unit" "$M/"
+    case $target in
+      unit) f=$M/hades-bdj-net@.service ;;
+      c) f=$M/bdlive_net.c ;;
+      h) f=$M/bdlive_net.h ;;
+      java) cp "$BN/src/libbluray/bdj/java/org/videolan/NetAddress.java" "$M/"; f=$M/NetAddress.java ;;
+      *) rg_item bdlivenet.mut.$name FAILED "no place $target"; continue ;;
+    esac
+    L=$RG_W/logs/bdlivenet-mut-$name.log
+    if ! $RG_PY "$HERE/bdlivenet_mutants.py" apply "$name" "$f" > "$M.apply.log" 2>&1; then
+      rg_item bdlivenet.mut.$name FAILED "the mutant no longer applies: $(tail -n 1 "$M.apply.log" | cut -c1-160)"
+    elif [ "$target" = java ] && ! "$K/bin/javac" -nowarn -source 8 -target 8 -Xlint:-options -bootclasspath "$CP" \
+        -cp "$jar" -d "$M/classes" "$f" > "$M.javac.log" 2>&1; then
+      rg_item bdlivenet.mut.$name FAILED "NetAddress.java of the mutant not built: $(grep -a -m1 error "$M.javac.log" | cut -c1-160)"
+    else
+      rg_log "$L" bn_run "$M" "$M/hades-bdj-net@.service" "$([ "$target" = java ] && echo "$M/classes")" "$M/run"
+      v=$(rg_fails "$L" "$want")
+      rg_item bdlivenet.mut.$name "$(rg_say "$v")" "$(rg_rest "$v")"
+    fi
+    rg_rm "$M" "$M.apply.log" "$M.javac.log"
+  done < "$RG_W/logs/bdlivenet-mutants.txt"
+  rg_rm "$BN" "$BN.build" "$BN.sources" "$BN.javac.log" "$BN.classes" "$BN.out" "$BN.mut" "$BN.unit" "$JRE"
+}
+
+rg_main "havi imagecache bdlivenet" "$@"
