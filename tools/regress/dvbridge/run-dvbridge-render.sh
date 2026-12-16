@@ -12,8 +12,9 @@
 # stereo3d) and the refreshes that show it again, which draw each view once a picture (stage stereo3drepeat), an
 # 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
 # again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
-# display (stage trims), the black lifted in the pixels of standard output (stage blacklift), HDR10 mapped scene by
-# scene and the trades a viewer can ask for (stage dtm).
+# display (stage trims), the curve that Low-Latency takes from its setting (stage llcurve), the black lifted in the
+# pixels of standard output (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can ask for (stage
+# dtm).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -35,7 +36,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits trims p5cover blacklift dtm"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve trims p5cover blacklift dtm"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1565,6 +1566,31 @@ stage_llnits() {
     else rg_item llnits-mutant-expand FAILED "brighter than mastered without its gate: $n checks of its cases fail, $o others; the scene under 100 cd/m2 $(grep -a -c '^FAIL: ll1000-dim-st2094-expand2: every sample' "$O/me.log")"; fi
   else rg_item llnits-mutant-expand FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/llnits-expand" "$O/me"
+}
+
+# The tone curve that Low-Latency takes from its setting (llcurve_test.c, 2.0): the default and each option of
+# videoscreen.hadesdvllcurve as the settings.xml of the Kodi tree has them (SMPTE ST 2094-10, BT.2390, libplacebo's
+# spline), none taking another's curve, and no setting or a value it does not offer taking the default's. The spline
+# taken as SMPTE ST 2094-10 (mutant) must fail. What each curve draws is checked by the stages llnits and dtm.
+stage_llcurve() {
+  local K L F O v n
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/llcurve; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/llcurve_test.c" "$O/t" ||
+    { rg_item llcurve FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/llcurve.log" nice -n 19 timeout 600 "$O/t" "$K/system/settings/settings.xml"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/llcurve.log" '^PASSED: 0 failed$')
+  rg_item llcurve "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/llcurve.log") checks; $(grep -a -m1 '^settings.xml:' "$O/llcurve.log" | cut -c15-200)"
+  if mutant llcurve-spline "$TS/mut-llcurve-spline-as-st2094.py" dvbridge_placebo.h &&
+    rg_bridge "$RG_W/mut/llcurve-spline" "$L" "$F" "$TS/llcurve_test.c" "$O/m"; then
+    rg_log "$O/m.log" nice -n 19 timeout 600 "$O/m" "$K/system/settings/settings.xml"
+    n=$(grep -a -c '^FAIL:' "$O/m.log")
+    if [ "$n" -gt 0 ]; then
+      rg_item llcurve-mutant-spline PASSED "caught: $n checks fail ($(grep -a '^FAIL:' "$O/m.log" | sed 's/^FAIL: //; s/:.*//' | tr '\n' ';' | sed 's/;$//'))"
+    else rg_item llcurve-mutant-spline FAILED "NOT CAUGHT"; fi
+  else rg_item llcurve-mutant-spline FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/llcurve-spline" "$O/m"
 }
 
 # Which trim block of the Dolby Vision metadata the trim pass takes for a display (trims_test.c, issue #54): a level 2
