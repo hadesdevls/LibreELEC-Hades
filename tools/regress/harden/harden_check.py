@@ -7,7 +7,8 @@
 #   harden_check.py elf <system tree> <exceptions.tsv>
 #       every dynamic executable is position-independent (PIE: ET_DYN with an interpreter), and every dynamic executable
 #       and shared library binds its symbols at load with its relocated data read-only (full RELRO: DT_BIND_NOW,
-#       DF_BIND_NOW or DF_1_NOW, and PT_GNU_RELRO)
+#       DF_BIND_NOW or DF_1_NOW, and a PT_GNU_RELRO whose pages, as the loader makes them read-only, hold the dynamic
+#       section and the GOT whole)
 #   harden_check.py loader <system tree> <res-d> <res-r> <exceptions.tsv> [<traced path>=<ELF file>...]
 #       what the image's loader said of each file (run-harden.sh: "undefined symbol" lines binding data only, as ldd -d,
 #       and binding everything at load, as ldd -r): no executable leaves a symbol unresolved or a library unfound when
@@ -16,89 +17,150 @@
 #       (which the loader binds at load in both traces), every one it leaves. The mutants (not in the tree, each read
 #       from its own file for what it is) must be found doing so.
 #   harden_check.py census <system tree>
-#       what each dynamic ELF is: path, kind, pie, now, relro
+#       what each dynamic ELF is: path, kind, pie, now, relro (or path, "error", why it cannot be read)
 #
 # The exceptions (tab-separated: a glob of the path, what the file is exempt from: pie, now, both or loader, and why)
-# are counted apart; one that matches no file that needs it fails as stale. One line FAIL per finding; exit 1 if any.
+# are counted apart, each for what it exempts from; one that matches no file that needs it (for both: as a PIE and as
+# bound at load) fails as stale. A file that is, or may be, such an ELF and cannot be read whole, and a folder that
+# cannot be listed, fail: nothing leaves the census unnoticed. One line FAIL per finding; exit 1 if any.
 import fnmatch, os, re, struct, sys
 
 ET_DYN = 3
 PT_DYNAMIC, PT_INTERP, PT_GNU_RELRO = 2, 3, 0x6474e552
-DT_NULL, DT_BIND_NOW, DT_FLAGS, DT_FLAGS_1 = 0, 24, 30, 0x6ffffffb
+DT_NULL, DT_PLTRELSZ, DT_PLTGOT, DT_BIND_NOW, DT_FLAGS, DT_FLAGS_1 = 0, 2, 3, 24, 30, 0x6ffffffb
 DF_BIND_NOW, DF_1_NOW = 0x8, 0x1
 SHT_DYNSYM = 11
+PAGE = 4096
+
+
+class ElfError(Exception):
+    """a file that is, or may be, an x86-64 ELF with a dynamic section, and cannot be read whole"""
+
+
+def need(f, off, size, what):
+    f.seek(off)
+    b = f.read(size)
+    if len(b) != size:
+        raise ElfError('%s cut short: %d of %d bytes at %d' % (what, len(b), size, off))
+    return b
 
 
 def read_elf(path, want_defs=False):
-    """None for a file that is not a 64-bit little-endian x86-64 ELF with a dynamic section; else what is checked"""
+    """None for a file that is not a 64-bit little-endian x86-64 executable or shared library with a dynamic section
+    (nothing to check); ElfError for one that is, or may be, and cannot be read whole; else what is checked"""
     try:
         with open(path, 'rb') as f:
             h = f.read(64)
-            if len(h) < 64 or h[:4] != b'\x7fELF' or h[4] != 2 or h[5] != 1:
+            if h[:4] != b'\x7fELF':
+                return None
+            if len(h) < 64:
+                raise ElfError('an ELF cut short: %d bytes' % len(h))
+            if h[4] != 2 or h[5] != 1:
                 return None
             e_type, e_machine = struct.unpack_from('<HH', h, 16)
             if e_machine != 62:
                 return None
             e_phoff, e_shoff = struct.unpack_from('<QQ', h, 32)
             e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from('<HHHH', h, 54)
-            f.seek(e_phoff)
-            ph = f.read(e_phentsize * e_phnum)
-            interp = relro = False
-            dyn = None
+            if e_phnum and e_phentsize < 56:
+                raise ElfError('program headers of %d bytes' % e_phentsize)
+            ph = need(f, e_phoff, e_phentsize * e_phnum, 'program headers')
+            interp = False
+            relro = dyn = None
             for i in range(e_phnum):
-                p_type, _, p_offset, _, _, p_filesz = struct.unpack_from('<IIQQQQ', ph, i * e_phentsize)
+                p_type, _, p_offset, p_vaddr, _, p_filesz, p_memsz = struct.unpack_from('<IIQQQQQ', ph, i * e_phentsize)
                 if p_type == PT_INTERP:
                     interp = True
                 elif p_type == PT_GNU_RELRO:
-                    relro = True
+                    relro = (p_vaddr, p_memsz)
                 elif p_type == PT_DYNAMIC:
-                    dyn = (p_offset, p_filesz)
-            if dyn is None:
+                    dyn = (p_offset, p_filesz, p_vaddr, p_memsz)
+            kind = 'executable' if interp else 'library' if e_type == ET_DYN else None
+            if dyn is None or kind is None:
                 return None
-            f.seek(dyn[0])
-            d = f.read(dyn[1])
-            now = False
+            d = need(f, dyn[0], dyn[1], 'dynamic section')
+            now = ended = False
+            pltgot = None
+            pltrelsz = 0
             for j in range(0, len(d) - 15, 16):
                 tag, val = struct.unpack_from('<qQ', d, j)
                 if tag == DT_NULL:
+                    ended = True
                     break
                 if tag == DT_BIND_NOW or (tag == DT_FLAGS and val & DF_BIND_NOW) or (tag == DT_FLAGS_1 and val & DF_1_NOW):
                     now = True
+                elif tag == DT_PLTGOT:
+                    pltgot = val
+                elif tag == DT_PLTRELSZ:
+                    pltrelsz = val
+            if not ended:
+                raise ElfError('a dynamic section with no end (DT_NULL)')
+            # what the loader makes read-only: from the page of the start of PT_GNU_RELRO to the page of its end, which
+            # must hold the dynamic section and the GOT whole (its three reserved entries and one per PLT relocation)
+            if relro is None:
+                why = 'no PT_GNU_RELRO'
+            elif not relro[1]:
+                why = 'a PT_GNU_RELRO of 0 bytes'
+            else:
+                lo, hi = relro[0] & ~(PAGE - 1), (relro[0] + relro[1]) & ~(PAGE - 1)
+                if not lo <= dyn[2] <= dyn[2] + dyn[3] <= hi:
+                    why = 'a PT_GNU_RELRO that leaves the dynamic section writable'
+                elif pltgot is not None and not lo <= pltgot <= pltgot + (3 + pltrelsz // 24) * 8 <= hi:
+                    why = 'a PT_GNU_RELRO that leaves the GOT writable'
+                else:
+                    why = ''
             defs = set()
             if want_defs and e_shoff and e_shnum:
-                f.seek(e_shoff)
-                sh = f.read(e_shentsize * e_shnum)
+                if e_shentsize < 64:
+                    raise ElfError('section headers of %d bytes' % e_shentsize)
+                sh = need(f, e_shoff, e_shentsize * e_shnum, 'section headers')
                 secs = [struct.unpack_from('<IIQQQQIIQQ', sh, i * e_shentsize) for i in range(e_shnum)]
                 for s in secs:
-                    if s[1] != SHT_DYNSYM or s[6] >= len(secs):
+                    if s[1] != SHT_DYNSYM:
                         continue
-                    f.seek(s[4])
-                    syms = f.read(s[5])
+                    if s[6] >= len(secs):
+                        raise ElfError('dynamic symbols whose names are in section %d of %d' % (s[6], len(secs)))
+                    syms = need(f, s[4], s[5], 'dynamic symbols')
                     st = secs[s[6]]
-                    f.seek(st[4])
-                    strs = f.read(st[5])
+                    strs = need(f, st[4], st[5], 'names of the dynamic symbols')
                     for k in range(0, len(syms) - 23, 24):
                         st_name, st_info, _, st_shndx = struct.unpack_from('<IBBH', syms, k)
                         if st_shndx != 0 and st_info >> 4 != 0 and st_name:
-                            defs.add(strs[st_name:strs.index(b'\0', st_name)].decode('ascii', 'replace'))
-    except (OSError, struct.error, ValueError):
-        return None
-    kind = 'executable' if interp else 'library' if e_type == ET_DYN else None
-    if kind is None:
-        return None
-    return {'kind': kind, 'pie': kind == 'executable' and e_type == ET_DYN, 'now': now, 'relro': relro, 'defs': defs}
+                            end = strs.find(b'\0', st_name)
+                            if end < 0:
+                                raise ElfError('the name of a dynamic symbol out of its section')
+                            defs.add(strs[st_name:end].decode('ascii', 'replace'))
+    except OSError as x:
+        raise ElfError('it cannot be read: %s' % (x.strerror or x))
+    except struct.error as x:
+        raise ElfError('it cannot be read whole: %s' % x)
+    return {'kind': kind, 'pie': kind == 'executable' and e_type == ET_DYN, 'now': now, 'relro': not why,
+            'relro_why': why, 'defs': defs}
 
 
 def walk(root, want_defs=False):
-    for d, dirs, files in os.walk(root):
+    """(path relative to root, what read_elf says) for each ELF, or (path, {'error': why}) for a file that cannot be
+    read whole or a folder that cannot be listed"""
+    errs = []
+    for d, dirs, files in os.walk(root, onerror=errs.append):
         dirs.sort()
         for n in sorted(files):
             p = os.path.join(d, n)
             if os.path.islink(p) or not os.path.isfile(p):
                 continue
-            e = read_elf(p, want_defs)
-            if e:
-                yield os.path.relpath(p, root), e
+            rel = os.path.relpath(p, root)
+            try:
+                e = read_elf(p, want_defs)
+            except ElfError as x:
+                yield rel, {'error': str(x)}
+                continue
+            if e and ('\t' in rel or '\n' in rel):
+                yield rel, {'error': 'a tab or a new line in its path, which a trace of the loader cannot carry'}
+            elif e:
+                yield rel, e
+    for x in errs:
+        yield (os.path.relpath(x.filename, root) if x.filename else '.'), {'error': 'it cannot be listed: %s'
+                                                                            % (x.strerror or x)}
 
 
 def load_exceptions(path):
@@ -110,24 +172,27 @@ def load_exceptions(path):
         glob, what, why = line.split('\t', 2)
         if what not in ('pie', 'now', 'both', 'loader'):
             raise SystemExit('FAIL exceptions: %r is none of pie, now, both, loader (%s)' % (what, glob))
-        exc.append([glob, what, why, 0])
+        exc.append([glob, what, why, {}])
     return exc
 
 
 def exempt(exc, rel, what):
     for x in exc:
         if fnmatch.fnmatchcase(rel, x[0]) and (x[1] == what or (x[1] == 'both' and what in ('pie', 'now'))):
-            x[3] += 1
+            x[3][what] = x[3].get(what, 0) + 1
             return True
     return False
 
 
 def stale(exc, kinds):
+    """an exception that no file needed, for each thing it exempts from (both: as a PIE and as bound at load)"""
     n = 0
     for glob, what, why, used in exc:
-        if not used and (what in kinds or (what == 'both' and 'pie' in kinds)):
-            n += 1
-            print('FAIL exceptions: %s (%s) matches no file that needs it: stale' % (glob, what))
+        for k in (('pie', 'now') if what == 'both' else (what,)):
+            if k in kinds and not used.get(k):
+                n += 1
+                print('FAIL exceptions: %s (%s) matches no file that needs it%s: stale'
+                      % (glob, what, ' to be exempt from ' + k if what == 'both' else ''))
     return n
 
 
@@ -136,8 +201,13 @@ def cmd_elf(root, exc_file):
     n = {'executable': 0, 'library': 0}
     ok = {'pie': 0, 'now': 0}
     ex = {'pie': 0, 'now': 0}
-    fails = 0
+    fails = unread = 0
     for rel, e in walk(root):
+        if 'error' in e:
+            unread += 1
+            fails += 1
+            print('FAIL %s: %s' % (rel, e['error']))
+            continue
         n[e['kind']] += 1
         for what in (['pie', 'now'] if e['kind'] == 'executable' else ['now']):
             good = e['pie'] if what == 'pie' else e['now'] and e['relro']
@@ -148,10 +218,10 @@ def cmd_elf(root, exc_file):
             else:
                 fails += 1
                 print('FAIL %s: %s %s' % (rel, e['kind'], 'not PIE' if what == 'pie' else
-                                           'without BIND_NOW' if not e['now'] else 'BIND_NOW without RELRO'))
+                                           'without BIND_NOW' if not e['now'] else 'BIND_NOW with ' + e['relro_why']))
     fails += stale(exc, ('pie', 'now'))
-    print('executables %d: PIE %d, exempt %d; dynamic ELF %d: full RELRO %d, exempt %d; %d failed'
-          % (n['executable'], ok['pie'], ex['pie'], n['executable'] + n['library'], ok['now'], ex['now'], fails))
+    print('executables %d: PIE %d, exempt %d; dynamic ELF %d: full RELRO %d, exempt %d; not read whole %d; %d failed'
+          % (n['executable'], ok['pie'], ex['pie'], n['executable'] + n['library'], ok['now'], ex['now'], unread, fails))
     return 1 if fails else 0
 
 
@@ -175,7 +245,12 @@ def read_res(path):
 def cmd_loader(root, res_d, res_r, exc_file, mutants):
     exc = load_exceptions(exc_file)
     kinds, nows, defined = {}, {}, set()
+    fails = 0
     for rel, e in walk(root, True):
+        if 'error' in e:
+            fails += 1
+            print('FAIL %s: %s' % (rel, e['error']))
+            continue
         kinds['/' + rel] = e['kind']
         nows['/' + rel] = e['now']
         defined |= e['defs']
@@ -183,13 +258,15 @@ def cmd_loader(root, res_d, res_r, exc_file, mutants):
     found = {}
     for m in mutants:
         path, sep, f = m.partition('=')
-        e = read_elf(f) if sep and os.path.isfile(f) else None
+        try:
+            e = read_elf(f) if sep and os.path.isfile(f) else None
+        except ElfError:
+            e = None
         if not e:
             raise SystemExit('FAIL mutant %s: not <traced path>=<ELF file>' % m)
         kinds[path], nows[path], found[path] = e['kind'], e['now'], False
     und_d, _ = read_res(res_d)
     und_r, nf_r = read_res(res_r)
-    fails = 0
     hosted = ex = 0
     for path in sorted(set(und_r) | set(nf_r)):
         kind = kinds.get(path)
@@ -244,9 +321,14 @@ def cmd_loader(root, res_d, res_r, exc_file, mutants):
 def main():
     a = sys.argv[1:]
     if len(a) == 2 and a[0] == 'census':
+        rc = 0
         for rel, e in walk(a[1]):
-            print('%s\t%s\tpie=%d\tnow=%d\trelro=%d' % (rel, e['kind'], e['pie'], e['now'], e['relro']))
-        return 0
+            if 'error' in e:
+                rc = 1
+                print('%s\terror\t%s' % (rel, e['error']))
+            else:
+                print('%s\t%s\tpie=%d\tnow=%d\trelro=%d' % (rel, e['kind'], e['pie'], e['now'], e['relro']))
+        return rc
     if len(a) == 3 and a[0] == 'elf':
         return cmd_elf(a[1], a[2])
     if len(a) >= 5 and a[0] == 'loader':

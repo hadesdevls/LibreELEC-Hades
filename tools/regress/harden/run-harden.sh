@@ -7,8 +7,10 @@
 #   elf     every dynamic executable is a PIE and every dynamic executable and library has full RELRO (bound at
 #           load), read from their own headers (harden_check.py elf), but for the files of exceptions.tsv (prebuilt by
 #           NVIDIA, syslinux's UEFI module), each with its reason. And the other way: a copy of one PIE with full RELRO
-#           of the tree, made an ordinary executable that binds lazily, must be found twice. And every one of the
-#           initramfs of REGRESS_LE_BUILD (its init runs as root before the seal), with no exception.
+#           of the tree, made an ordinary executable that binds lazily, must be found twice; so must a copy whose
+#           PT_GNU_RELRO is 0 bytes and one cut short in its program headers; and an exception for both that a copy
+#           needs for one only is stale for the other. And every one of the initramfs of REGRESS_LE_BUILD (its init
+#           runs as root before the seal), with no exception.
 #   loader  every dynamic ELF of the tree through the image's own loader, in the tree as its root (a user and mount
 #           namespace, no privilege, the tree read only): binding data only (ldd -d) and everything (ldd -r). No
 #           executable may leave a symbol unresolved or a library unfound bound at load, and a module only symbols that
@@ -65,35 +67,68 @@ stage_elf() {
   fi
   rg_fresh "$M"
   cp "$SYS/$one" "$M/mutant"
-  $RG_PY - "$M/mutant" << 'PY'
+  $RG_PY - "$M" << 'PY'
 import struct, sys
-p = sys.argv[1]
-b = bytearray(open(p, 'rb').read())
-struct.pack_into('<H', b, 16, 2)                     # e_type: ET_EXEC
-phoff, = struct.unpack_from('<Q', b, 32)
-phentsize, phnum = struct.unpack_from('<HH', b, 54)
-for i in range(phnum):
-    t, _, off, _, _, sz = struct.unpack_from('<IIQQQQ', b, phoff + i * phentsize)
-    if t == 2:
-        for j in range(off, off + sz - 15, 16):
-            tag, val = struct.unpack_from('<qQ', b, j)
-            if tag == 0:
-                break
-            if tag == 24:                                # DT_BIND_NOW -> DT_DEBUG
-                struct.pack_into('<q', b, j, 21)
-            elif tag == 30:                              # DT_FLAGS without DF_BIND_NOW
-                struct.pack_into('<Q', b, j + 8, val & ~0x8)
-            elif tag == 0x6ffffffb:                      # DT_FLAGS_1 without DF_1_NOW and DF_1_PIE
-                struct.pack_into('<Q', b, j + 8, val & ~0x08000001)
-open(p, 'wb').write(b)
+m = sys.argv[1]
+src = open(m + '/mutant', 'rb').read()
+phoff, = struct.unpack_from('<Q', src, 32)
+phentsize, phnum = struct.unpack_from('<HH', src, 54)
+ph = [(phoff + i * phentsize,) + struct.unpack_from('<IIQQQQ', src, phoff + i * phentsize) for i in range(phnum)]
+
+def lazy(b, keep_pie):
+    for at, t, _, off, _, _, sz in ph:
+        if t == 2:
+            for j in range(off, off + sz - 15, 16):
+                tag, val = struct.unpack_from('<qQ', b, j)
+                if tag == 0:
+                    break
+                if tag == 24:                            # DT_BIND_NOW -> DT_DEBUG
+                    struct.pack_into('<q', b, j, 21)
+                elif tag == 30:                          # DT_FLAGS without DF_BIND_NOW
+                    struct.pack_into('<Q', b, j + 8, val & ~0x8)
+                elif tag == 0x6ffffffb:                  # DT_FLAGS_1 without DF_1_NOW (and DF_1_PIE)
+                    struct.pack_into('<Q', b, j + 8, val & ~(0x1 if keep_pie else 0x08000001))
+    return b
+
+b = lazy(bytearray(src), False)                          # an ordinary executable bound lazily
+struct.pack_into('<H', b, 16, 2)                         # e_type: ET_EXEC
+open(m + '/mutant', 'wb').write(b)
+open(m + '/pie-lazy', 'wb').write(lazy(bytearray(src), True))
+b = bytearray(src)
+for at, t, *_ in ph:
+    if t == 0x6474e552:                                  # PT_GNU_RELRO of 0 bytes
+        struct.pack_into('<QQ', b, at + 32, 0, 0)
+open(m + '/relro0', 'wb').write(b)
+open(m + '/cut', 'wb').write(src[:phoff + phentsize + 8])
 PY
-  printf '# none\n' > "$M/none.tsv"
+  printf 'pie-lazy\tboth\ta PIE bound lazily, which needs the exception for one of the two only\n' > "$M/exc.tsv"
   L=$RG_W/logs/elf-mutant.log
-  rg_log "$L" $RG_PY "$HERE/harden_check.py" elf "$M" "$M/none.tsv"
+  rg_log "$L" $RG_PY "$HERE/harden_check.py" elf "$M" "$M/exc.tsv"
   if [ "$(rg_exit "$L")" != 0 ] && grep -a -q '^FAIL mutant: executable not PIE$' "$L" && grep -a -q '^FAIL mutant: executable without BIND_NOW$' "$L"; then
     rg_item elf.mutant PASSED "a copy of $one made an ordinary executable bound lazily is found twice"
   else
     rg_item elf.mutant FAILED "a copy of $one made an ordinary executable bound lazily: $(rg_last "$L")"
+  fi
+  if grep -a -q '^FAIL relro0: executable BIND_NOW with a PT_GNU_RELRO of 0 bytes$' "$L"; then
+    rg_item elf.mutant.relro PASSED "a copy whose PT_GNU_RELRO is 0 bytes is found"
+  else
+    rg_item elf.mutant.relro FAILED "a copy whose PT_GNU_RELRO is 0 bytes: $(grep -a -c '^FAIL relro0' "$L") findings"
+  fi
+  if grep -a -q '^FAIL cut: program headers cut short: ' "$L"; then
+    rg_item elf.mutant.cut PASSED "a copy cut short in its program headers is found, not left out of the census"
+  else
+    rg_item elf.mutant.cut FAILED "a copy cut short in its program headers: $(grep -a -c '^FAIL cut' "$L") findings"
+  fi
+  if grep -a -q '^FAIL exceptions: pie-lazy (both) matches no file that needs it to be exempt from pie: stale$' "$L" &&
+    ! grep -a -q '^FAIL pie-lazy' "$L"; then
+    rg_item elf.mutant.both PASSED "an exception for both, used by a PIE bound lazily for one only, is stale for the other"
+  else
+    rg_item elf.mutant.both FAILED "an exception for both, used for one only: $(grep -a -c 'pie-lazy' "$L") lines"
+  fi
+  if [ "$(grep -a -c '^FAIL' "$L")" = 5 ]; then
+    rg_item elf.mutant.only PASSED "the copies give their five findings and no other"
+  else
+    rg_item elf.mutant.only FAILED "the copies give $(grep -a -c '^FAIL' "$L") findings, not 5"
   fi
   rg_rm "$M"
 }
@@ -120,8 +155,8 @@ stage_loader() {
     >> "$RG_W/logs/loader-mutant-build.log" 2>&1 ||
     { rg_item loader FAILED "the mutant bound at load does not build: $(tail -n 1 "$RG_W/logs/loader-mutant-build.log" | cut -c1-160)"; return 1; }
   rm -f "$W/mut/"*.c
-  { $RG_PY "$HERE/harden_check.py" census "$SYS" | cut -f1 | sed 's|^|/|'; echo /storage/mut/hmut; echo /storage/mut/libhmutnow.so; } \
-    > "$W/list.txt"
+  { $RG_PY "$HERE/harden_check.py" census "$SYS" | awk -F'\t' '$2 != "error" {print "/" $1}'; echo /storage/mut/hmut
+    echo /storage/mut/libhmutnow.so; } > "$W/list.txt"
   cat > "$W/run.sh" << 'EOF'
 LD=/usr/lib/ld-linux-x86-64.so.2
 : > /storage/res-d.txt; : > /storage/res-r.txt
