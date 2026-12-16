@@ -558,6 +558,11 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                   -DTARGET_POSIX -DTARGET_LINUX -DKODI_TREE="\"$K\"" -I $X -I $X/platform/posix \
                   $S/video/ptsoffset_test.cpp $X/cores/VideoPlayer/DVDDemuxers/BlurayOffsetMetadata.cpp \
                   $X/platform/posix/threads/RecursiveMutex.cpp -o $D/t ;;
+      # (2.0, issue #52: the lines of a subtitle file at the time of the title, on a Blu-ray played from its menus:
+      # BlurayTitleTime.h and PtsOffsetHistory.h of the tree with a model of the player; -DOLD_RULE, the lines at the
+      # player's time as before, must fail)
+      titleshift|titleshift-old-rule) $CXX $([ $t = titleshift ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
+                  -DKODI_TREE="\"$K\"" -I $X $S/video/titleshift_test.cpp -o $D/t ;;
       guidepth|guidepth-old-rule) $CXX $([ $t = guidepth ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
                   -DKODI_TREE="\"$K\"" -I $X $S/video/guidepth_test.cpp -o $D/t ;;
       fpdeep|fpdeep-old-rule) fp=$(fpinc) && $CXX $([ $t = fpdeep ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
@@ -862,6 +867,7 @@ pass_re() {
     filebitrate*) echo '^FILE-BITRATE PASSED' ;;
     mvwork*) echo '^MV-WORK PASSED' ;;
     ptsoffset*) echo '^PTS-OFFSET PASSED' ;;
+    titleshift*) echo '^TITLE-SHIFT PASSED' ;;
     guidepth*) echo '^GUI-DEPTH PASSED' ;;
     interleave_gl*) echo '^0 failed$' ;;
     fpdeep_src) echo '^FPDEEP-SRC PASSED$' ;;
@@ -1340,20 +1346,21 @@ stage_stereo() {
 # carries, the change of mode of the next video held after a frame packing, and the list of 3D modes after a
 # refusal (fpprobe); (1.3.1) AR glasses in 3D: both views read, side by side by itself and back, full width in the
 # list of the mode in use, interlaced and the Dolby Vision bridge into Kodi's own buffers (twopictures; 1.3.2, issue
-# #47: a playback that stops on them leaves the menus side by side, with its mutants). Each rule
+# #47: a playback that stops on them leaves the menus side by side, with its mutants); (2.0, issue #52) the lines
+# of a subtitle file at the time of the title on a Blu-ray played from its menus (titleshift). Each rule
 # before must fail ("exit": its test exits with an error)
 stage_video() {
   check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
     fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress timeline stereo64 interleave_gl \
-    ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel fpprobe twopictures
+    ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel fpprobe twopictures titleshift
   local t
   for t in bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter queuelevel fpdeep fpdeep_gl \
     shiftkept bdjstill drainprogress stereo64 interleave_gl ptsoffset guidepth stereoinplace filebitrate mvwork \
-    stereolabel fpprobe twopictures; do
+    stereolabel fpprobe twopictures titleshift; do
     must_fail $t-old-rule exit
   done
   must_fail bdjstill-no-rule2 exit
-  mutants fpdeep_src modechoice_src refclock stereolabel twopictures
+  mutants fpdeep_src modechoice_src refclock stereolabel twopictures titleshift
   mutants_clean
 }
 stage_chroma() {
