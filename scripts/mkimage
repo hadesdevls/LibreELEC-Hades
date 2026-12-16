@@ -10,7 +10,7 @@
 ################################################################################
 
 # set variables
-IMG_TMP=$(mktemp -d -p ${TARGET_IMG})
+IMG_TMP=$(mktemp -d -p ${TARGET_IMG}) || { echo "mkimage: no folder for the work in ${TARGET_IMG}"; exit 1; }
 SAVE_ERROR="${IMG_TMP}/save_error"
 
 if [ -z "${SYSTEM_SIZE}" -o -z "${SYSTEM_PART_START}" ]; then
@@ -30,6 +30,14 @@ cleanup() {
   rm -rf "${IMG_TMP}"
 }
 
+# Hades: what this run makes under the name of the image: the image, its archive and checksum, and the virtual
+# appliance with its parts. They are removed before the run, so that nothing that an earlier run left under these
+# names can be taken for what this one made, and when it fails, so that a failed run leaves nothing that looks made.
+remove_outputs() {
+  rm -f "${DISK}" "${DISK}.gz" "${DISK}.gz.sha256" "${DISK_BASENAME}.tmp" "${DISK_BASENAME}.vmdk" \
+    "${DISK_BASENAME}.ovf" "${DISK_BASENAME}.ova" "${DISK_BASENAME}.ova.sha256"
+}
+
 show_error() {
   echo "image: An error has occurred..."
   echo
@@ -39,11 +47,25 @@ show_error() {
     echo "Folder ${IMG_TMP} might be out of free space..."
   fi
   echo
+  remove_outputs
   cleanup
   exit 1
 }
 
-trap cleanup SIGINT
+# Hades: die() of config/functions, which this script does not have (scripts/image starts it with env, and the
+# functions of the shell that runs scripts/image do not reach it): a check of this script that fails stops the image
+# and leaves nothing made, as a command that fails does. Without it, "die" was a command not found, and the image went on.
+die() {
+  echo "${1}" >&2
+  remove_outputs
+  cleanup
+  exit 1
+}
+
+# Hades: an image stopped by a signal stops there, and leaves nothing made (the commands after it used to go on)
+trap 'echo "image: stopped by a signal"; remove_outputs; cleanup; exit 1' SIGINT SIGTERM
+
+remove_outputs
 
 # create an image
 echo -e "\nimage: creating sparse file for disk image ${DISK##*/}..."
@@ -57,7 +79,7 @@ fi
 
 # write a disklabel
 echo "image: creating ${DISK_LABEL} partition table..."
-parted -s "${DISK}" mklabel ${DISK_LABEL}
+parted -s "${DISK}" mklabel ${DISK_LABEL} >"${SAVE_ERROR}" 2>&1 || show_error
 sync
 
 # create partitions
@@ -68,13 +90,15 @@ STORAGE_PART_START=$((${SYSTEM_PART_END} + 1))
 STORAGE_PART_END=$((${STORAGE_PART_START} + (${STORAGE_SIZE} * 1024 * 1024 / 512) - 1))
 
 if [ "${DISK_LABEL}" = "gpt" ]; then
-  parted -s "${DISK}" -a min unit s mkpart system fat32 ${SYSTEM_PART_START} ${SYSTEM_PART_END}
-  parted -s "${DISK}" -a min unit s mkpart storage ext4 ${STORAGE_PART_START} ${STORAGE_PART_END}
-  parted -s "${DISK}" set 1 legacy_boot on
+  BOOT_FLAG=legacy_boot
+  parted -s "${DISK}" -a min unit s mkpart system fat32 ${SYSTEM_PART_START} ${SYSTEM_PART_END} >"${SAVE_ERROR}" 2>&1 || show_error
+  parted -s "${DISK}" -a min unit s mkpart storage ext4 ${STORAGE_PART_START} ${STORAGE_PART_END} >"${SAVE_ERROR}" 2>&1 || show_error
+  parted -s "${DISK}" set 1 legacy_boot on >"${SAVE_ERROR}" 2>&1 || show_error
 else
-  parted -s "${DISK}" -a min unit s mkpart primary fat32 ${SYSTEM_PART_START} ${SYSTEM_PART_END}
-  parted -s "${DISK}" -a min unit s mkpart primary ext4 ${STORAGE_PART_START} ${STORAGE_PART_END}
-  parted -s "${DISK}" set 1 boot on
+  BOOT_FLAG=boot
+  parted -s "${DISK}" -a min unit s mkpart primary fat32 ${SYSTEM_PART_START} ${SYSTEM_PART_END} >"${SAVE_ERROR}" 2>&1 || show_error
+  parted -s "${DISK}" -a min unit s mkpart primary ext4 ${STORAGE_PART_START} ${STORAGE_PART_END} >"${SAVE_ERROR}" 2>&1 || show_error
+  parted -s "${DISK}" set 1 boot on >"${SAVE_ERROR}" 2>&1 || show_error
 fi
 sync
 
@@ -92,20 +116,20 @@ dd if="${DISK}" of="${IMG_TMP}/part2.ext4" bs=512 count=0 seek="${STORAGE_PART_C
 
 # create filesystem on part2
 echo "image: creating filesystem on part2..."
-mke2fs -F -q -t ext4 -O ^orphan_file -m 0 "${IMG_TMP}/part2.ext4"
+mke2fs -F -q -t ext4 -O ^orphan_file -m 0 "${IMG_TMP}/part2.ext4" >"${SAVE_ERROR}" 2>&1 || show_error
 tune2fs -L "${DISTRO_DISKLABEL}" -U ${UUID_STORAGE} "${IMG_TMP}/part2.ext4" >"${SAVE_ERROR}" 2>&1 || show_error
 e2fsck -n "${IMG_TMP}/part2.ext4" >"${SAVE_ERROR}" 2>&1 || show_error
 sync
 
 # add resize mark
-mkdir "${IMG_TMP}/part2.fs"
-touch "${IMG_TMP}/part2.fs/.please_resize_me"
+mkdir "${IMG_TMP}/part2.fs" >"${SAVE_ERROR}" 2>&1 || show_error
+touch "${IMG_TMP}/part2.fs/.please_resize_me" >"${SAVE_ERROR}" 2>&1 || show_error
 # Hades: the key slot of Secure Boot, empty (packages/sysutils/hades-secureboot): 4096 bytes, the line
 # "hades-secureboot-slot 1" and line ends; root only. The installer for Windows writes the key of the computer into it
 # when its box "Start with Secure Boot" is ticked; fs-resize carries it into the storage that the first start makes.
-mkdir -m 0700 "${IMG_TMP}/part2.fs/.hades-secureboot"
+mkdir -m 0700 "${IMG_TMP}/part2.fs/.hades-secureboot" >"${SAVE_ERROR}" 2>&1 || show_error
 { printf 'hades-secureboot-slot 1\n'; head -c 4072 /dev/zero | tr '\0' '\n'; } >"${IMG_TMP}/part2.fs/.hades-secureboot/key"
-chmod 0600 "${IMG_TMP}/part2.fs/.hades-secureboot/key"
+chmod 0600 "${IMG_TMP}/part2.fs/.hades-secureboot/key" || die "mkimage: the key slot cannot be made root's only"
 [ "$(stat -c %s "${IMG_TMP}/part2.fs/.hades-secureboot/key")" = 4096 ] || die "mkimage: the key slot is not 4096 bytes"
 # Hades: the file of the drive's secrets (linux-9930), empty: 69632 bytes, a map with its 16 places free ("HadesMap",
 # the version 1, 7 zeros, 16 numbers of 4 bytes that are 0, then line ends), then the 16 places of 4096 bytes, line
@@ -114,7 +138,7 @@ chmod 0600 "${IMG_TMP}/part2.fs/.hades-secureboot/key"
 # the computer that it installs on with Secure Boot into its first place; fs-resize makes it again in the storage that
 # the first start makes.
 { printf 'HadesMap\001'; head -c 71 /dev/zero; head -c 69552 /dev/zero | tr '\0' '\n'; } >"${IMG_TMP}/part2.fs/.hades-secureboot/drive"
-chmod 0600 "${IMG_TMP}/part2.fs/.hades-secureboot/drive"
+chmod 0600 "${IMG_TMP}/part2.fs/.hades-secureboot/drive" || die "mkimage: the file of the drive's secrets cannot be made root's only"
 [ "$(stat -c %s "${IMG_TMP}/part2.fs/.hades-secureboot/drive")" = 69632 ] || die "mkimage: the file of the drive's secrets is not 69632 bytes"
 echo "image: populating filesystem on part2..."
 populatefs -U -d "${IMG_TMP}/part2.fs" "${IMG_TMP}/part2.ext4" >"${SAVE_ERROR}" 2>&1 || show_error
@@ -232,7 +256,7 @@ if [ "${BOOTLOADER}" = "syslinux" ]; then
   # vesamenu.c32, the words below and the prompt, as before. The
   # labels are what is typed, and the init and internal-disks know them; the entry that starts by
   # itself is first and the installer last.
-  cat <<EOF >"${IMG_TMP}/syslinux.cfg"
+  cat <<EOF >"${IMG_TMP}/syslinux.cfg" || die "mkimage: cannot write syslinux.cfg"
 # hades-features: storage-anywhere other-disks-hidden boot-choices
 SAY Wait for run mode to start automatically in ${BOOT_WAIT_WORDS}
 SAY
@@ -297,7 +321,7 @@ EOF
   # it has one, and only then the first /KERNEL on any disk, as before: what started before still starts.
   # The installers know these lines (installer-bootmenus, internal-disks; the installer for Windows
   # writes this partition as it is, with its identifier).
-  cat <<EOF >"${IMG_TMP}/grub.cfg"
+  cat <<EOF >"${IMG_TMP}/grub.cfg" || die "mkimage: cannot write grub.cfg"
 # hades-features: storage-anywhere other-disks-hidden boot-choices
 if [ -f "\${prefix}/hades/theme.cfg" ]; then source "\${prefix}/hades/theme.cfg"; fi
 set timeout="${BOOT_WAIT_SECONDS}"
@@ -377,7 +401,7 @@ EOF
   # writes it with the rest of the partition.
   printf '%s\r\n' "LibreELEC Hades: the first start of this installation has not run yet." \
     "It makes the storage as large as its partition, without the seal, and then removes this file." \
-    "It counts only together with a storage that is new." >"${IMG_TMP}/FIRSTRUN.TXT"
+    "It counts only together with a storage that is new." >"${IMG_TMP}/FIRSTRUN.TXT" || die "mkimage: cannot write FIRSTRUN.TXT"
   mcopy "${IMG_TMP}/FIRSTRUN.TXT" :: >"${SAVE_ERROR}" 2>&1 || show_error
 
 elif [ "${BOOTLOADER}" = "bcm2835-bootloader" ]; then
@@ -475,17 +499,37 @@ fsck.fat -n "${IMG_TMP}/part1.fat" >"${SAVE_ERROR}" 2>&1 || show_error
 echo "image: merging part1 into disk image..."
 dd if="${IMG_TMP}/part1.fat" of="${DISK}" bs=512 seek="${SYSTEM_PART_START}" conv=fsync,notrunc >"${SAVE_ERROR}" 2>&1 || show_error
 
+# Hades: the image as a whole, read back from its file. A table and two file systems that are each sound alone do not
+# make an image that starts: its partition table must name the two partitions where they were made, the first one
+# bootable, and nothing more, and each partition must hold, byte for byte, the file system that was checked above.
+echo "image: checking the partition table and the partitions of the image..."
+TABLE=$(parted -s -m "${DISK}" unit s print 2>"${SAVE_ERROR}") || show_error
+P1=$(echo "${TABLE}" | awk -F: '$1 == "1" { print $2 ":" $3 ":" $7 }')
+P2=$(echo "${TABLE}" | awk -F: '$1 == "2" { print $2 ":" $3 }')
+PN=$(echo "${TABLE}" | awk -F: '$1 ~ /^[0-9]+$/ { n++ } END { print n + 0 }')
+case "${P1}" in
+  "${SYSTEM_PART_START}s:${SYSTEM_PART_END}s:"*"${BOOT_FLAG}"*) ;;
+  *) die "mkimage: partition 1 of the image is not the bootable system partition that was made (${P1:-none})" ;;
+esac
+[ "${P2}" = "${STORAGE_PART_START}s:${STORAGE_PART_END}s" ] ||
+  die "mkimage: partition 2 of the image is not the storage that was made (${P2:-none})"
+[ "${PN}" = 2 ] || die "mkimage: the image has ${PN} partitions, not 2"
+cmp -s -n $((SYSTEM_PART_COUNT * 512)) -i $((SYSTEM_PART_START * 512)):0 "${DISK}" "${IMG_TMP}/part1.fat" ||
+  die "mkimage: partition 1 of the image does not hold the file system of part1"
+cmp -s -n $((STORAGE_PART_COUNT * 512)) -i $((STORAGE_PART_START * 512)):0 "${DISK}" "${IMG_TMP}/part2.ext4" ||
+  die "mkimage: partition 2 of the image does not hold the file system of part2"
+
 # finalize virtual appliance
 if [ "${PROJECT}" = "Generic" ]; then
   # change syslinux default to 'run'
   echo "image: modifying files on part1 for open virtual appliance..."
-  sed -e "/DEFAULT/ s/installer/run/" -i "${IMG_TMP}/syslinux.cfg"
-  sed -e "/set default=/s/\"Installer\"/\"Run\"/" -i "${IMG_TMP}/grub.cfg"
+  sed -e "/DEFAULT/ s/installer/run/" -i "${IMG_TMP}/syslinux.cfg" >"${SAVE_ERROR}" 2>&1 || show_error
+  sed -e "/set default=/s/\"Installer\"/\"Run\"/" -i "${IMG_TMP}/grub.cfg" >"${SAVE_ERROR}" 2>&1 || show_error
   # the virtual machine's system disk is internal: never hide internal disks in the .ova, nor lock
   # the kernel down for that, nor ask for DMA translation (an IOMMU that a hypervisor emulates makes every
   # unmapping a trap to it)
   sed -e "s/ ${HIDE_INTERNAL_DISKS}//" -e "s/ ${LOCK_DOWN_KERNEL}//" -e "s/ ${PROTECT_DMA//./\\.}//" \
-    -i "${IMG_TMP}/syslinux.cfg" "${IMG_TMP}/grub.cfg"
+    -i "${IMG_TMP}/syslinux.cfg" "${IMG_TMP}/grub.cfg" >"${SAVE_ERROR}" 2>&1 || show_error
   mcopy "${IMG_TMP}/syslinux.cfg" :: >"${SAVE_ERROR}" 2>&1 || show_error
   mcopy "${IMG_TMP}/grub.cfg" ::/EFI/BOOT >"${SAVE_ERROR}" 2>&1 || show_error
   sync
@@ -497,39 +541,45 @@ if [ "${PROJECT}" = "Generic" ]; then
   dd if="${IMG_TMP}/part1.fat" of="${DISK_BASENAME}.tmp" bs=512 seek="${SYSTEM_PART_START}" conv=fsync,notrunc >"${SAVE_ERROR}" 2>&1 || show_error
   # create vmdk from tmp ${DISK}
   echo "image: creating vmdk for open virtual appliance..."
-  qemu-img convert -O vmdk -o subformat=streamOptimized "${DISK_BASENAME}.tmp" "${DISK_BASENAME}.vmdk"
+  qemu-img convert -O vmdk -o subformat=streamOptimized "${DISK_BASENAME}.tmp" "${DISK_BASENAME}.vmdk" >"${SAVE_ERROR}" 2>&1 || show_error
   # generate ovf from template
   sed -e "s,@DISTRO@,${DISTRO},g" \
     -e "s,@DISTRO_HOME_URL@,${DISTRO_HOME_URL},g" \
     -e "s,@DISK@,${IMAGE_NAME},g" \
     -e "s,@OVA_SIZE@,$((${OVA_SIZE} * 1024 * 1024)),g" \
-    "${PROJECT_DIR}/${PROJECT}/config/ovf.template" >"${DISK_BASENAME}.ovf"
+    "${PROJECT_DIR}/${PROJECT}/config/ovf.template" >"${DISK_BASENAME}.ovf" || die "mkimage: cannot write ${IMAGE_NAME}.ovf"
   # combine ovf and vmdk into official ova
-  tar -C "${TARGET_IMG}" -cf "${DISK_BASENAME}.ova" "${IMAGE_NAME}.ovf" "${IMAGE_NAME}.vmdk"
+  tar -C "${TARGET_IMG}" -cf "${DISK_BASENAME}.ova" "${IMAGE_NAME}.ovf" "${IMAGE_NAME}.vmdk" >"${SAVE_ERROR}" 2>&1 || show_error
+  # Hades: the appliance holds its two files, read back from it
+  [ "$(tar -tf "${DISK_BASENAME}.ova" 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')" = "${IMAGE_NAME}.ovf ${IMAGE_NAME}.vmdk " ] ||
+    die "mkimage: ${IMAGE_NAME}.ova does not hold the two files of the appliance"
   # create sha256 checksum of ova image
   (
-    cd "${TARGET_IMG}"
-    sha256sum "${IMAGE_NAME}.ova" >"${IMAGE_NAME}.ova.sha256"
-  )
+    cd "${TARGET_IMG}" &&
+      sha256sum "${IMAGE_NAME}.ova" >"${IMAGE_NAME}.ova.sha256"
+  ) || die "mkimage: no checksum of ${IMAGE_NAME}.ova"
   echo "image: cleaning up open virtual appliance..."
   # remove tmp ${DISK}, vmdk and ovf
-  rm "${DISK_BASENAME}.tmp" "${DISK_BASENAME}.vmdk" "${DISK_BASENAME}.ovf"
+  rm "${DISK_BASENAME}.tmp" "${DISK_BASENAME}.vmdk" "${DISK_BASENAME}.ovf" || die "mkimage: cannot remove the parts of the appliance"
 fi
 
 # gzip
 echo "image: compressing..."
 # Hades: the gzip header keeps the time of the file: the one of SOURCE_DATE_EPOCH (config/options)
 if [ -n "${SOURCE_DATE_EPOCH}" ]; then
-  touch -d "@${SOURCE_DATE_EPOCH}" "${DISK}"
+  touch -d "@${SOURCE_DATE_EPOCH}" "${DISK}" || die "mkimage: cannot set the time of ${DISK##*/}"
 fi
-pigz --best --force "${DISK}"
+pigz --best --force "${DISK}" >"${SAVE_ERROR}" 2>&1 || show_error
+# Hades: the archive is read back whole (every byte decompressed and its CRC checked) before it gets a checksum
+echo "image: checking the compressed image..."
+pigz -t "${DISK}.gz" >"${SAVE_ERROR}" 2>&1 || show_error
 
 # create sha256 checksum of image
 (
-  cd "${TARGET_IMG}"
-  sha256sum "${DISK##*/}.gz" >"${DISK##*/}.gz.sha256"
-)
+  cd "${TARGET_IMG}" &&
+    sha256sum "${DISK##*/}.gz" >"${DISK##*/}.gz.sha256"
+) || die "mkimage: no checksum of ${DISK##*/}.gz"
 
 # cleanup
 cleanup
-exit
+exit 0
