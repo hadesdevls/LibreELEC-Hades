@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:45:30 +0000
+Subject: [PATCH] check this setup: a 3D video shown in 2D and an HDR10+ video
+ not sent as Dolby Vision said as the player information says them
+
+Check this setup says, for each of its clips, the sentence of the overview
+of the player information. Two of its codes have their words chosen by
+their argument in Estuary (HadesSumSubVar of Variables.xml), and the
+table of the check did not have them: second_view (a 3D video back to 2D
+because the processor did not decode both views in time; a Dolby Vision
+3D video shown as one view) and hdr10plus_not_dv (an HDR10+ video that
+"Play HDR10+ videos as Dolby Vision" did not send as Dolby Vision: the
+display takes HDR10+, another output was chosen, or Dolby Vision is not
+possible, with its reason). For those, the check said "Everything is
+working as intended", while the player information said what happened.
+
+They are now said with the same strings of Estuary (54361, 54362,
+54958, 54959, and 52711 with the reason of Dolby Vision), followed by
+what to do where the player information has it. A code that the check
+does not know is no longer said as "as intended": the page says nothing
+of it, and so does the check.
+
+The host test of the sentence (check_verdict_test.py) now reads every
+value of HadesSumSubVar, the code and its argument where the condition
+names one, and checks that the check says the same first string, never
+"as intended" where that is not the string, and the reason of Dolby
+Vision where the sentence has it. It fails without this change on the
+five sentences above and on a code no table has, and passes with it.
+---
+ resources/lib/hades_check.py | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/resources/lib/hades_check.py b/resources/lib/hades_check.py
+index af7036f..99c5320 100644
+--- a/resources/lib/hades_check.py
++++ b/resources/lib/hades_check.py
+@@ -506,6 +506,12 @@ SUM = {'ok': 52710, 'dv_not_native': 52711, 'hdr_to_sdr': 52712, 'hdr_not_sent':
+        'audio_decoded': 52718, 'unknown_output': 52719, 'hdr_as_sdr': 52596,
+        'frames_dropped': 52752, 'frames_skipped': 52753, 'frames_gpu': 52755, 'frames_buffering': 52757,
+        'hdr10plus_as_dv': 54969}
++# the sentences whose words Estuary chooses by the argument of the code too (HadesSumSubVar): a 3D video shown in 2D
++# (second_view: slow, the processor did not decode both views in time; dvipt, Dolby Vision 3D shown as one view) and
++# an HDR10+ video not sent as Dolby Vision (hdr10plus_not_dv: hdr10plus, the display takes HDR10+; choice, another
++# output chosen for the video; and nodv, said as dv_not_native with the reason of Dolby Vision)
++SUM_ARG = {('second_view', 'slow'): 54361, ('second_view', 'dvipt'): 54362,
++           ('hdr10plus_not_dv', 'hdr10plus'): 54958, ('hdr10plus_not_dv', 'choice'): 54959}
+ HDR_WHY = {'noprop': 52720, 'noedid': 52721, 'nostatic': 52722, 'noeotf': 52723, 'noblob': 52724,
+            'notqueued': 52724, 'setting': 52725}
+ AUDIO_WHY = {'syncdisplay': 52726, 'passthroughoff': 52727, 'codecoff': 52728}
+@@ -618,10 +624,12 @@ def picture_lines(fmt, info, answer, dark=None, light=None, shown=True):
+     code = info.get('hades.sum.code', '')
+     arg = info.get('hades.sum.arg', '')
+     verdict = []
+-    if code == 'dv_not_native':
+-        reason = info.get('hades.dv.reason', '') or arg
+-        verdict = [('e', SUM[code])] + ([('e', DV_REASON[reason])] if reason in DV_REASON else
+-                                        [('t', reason)]) + [('t', '.')]
++    if code == 'dv_not_native' or (code, arg) == ('hdr10plus_not_dv', 'nodv'):
++        reason = info.get('hades.dv.reason', '') or (arg if code == 'dv_not_native' else '')
++        verdict = [('e', SUM['dv_not_native'])] + ([('e', DV_REASON[reason])] if reason in DV_REASON else
++                                                   [('t', reason)]) + [('t', '.')]
++    elif (code, arg) in SUM_ARG:
++        verdict = [('e', SUM_ARG[(code, arg)])]
+     elif code == 'hdr_not_sent':
+         verdict = [('e', SUM[code])] + ([('e', HDR_WHY[arg])] if arg in HDR_WHY else [('t', arg)]) + \
+                   [('t', '.')]
+@@ -634,9 +642,11 @@ def picture_lines(fmt, info, answer, dark=None, light=None, shown=True):
+         verdict = [('e', SUM[code]), ('t', ' ' + arg + ' %.')]
+     elif code in SUM:
+         verdict = [('e', SUM[code])]
+-    elif head:
++    elif head and not code:
+         # (nothing worth saying: the page says so too)
+         verdict = [('e', SUM['ok'])]
++    # (a code that this table does not know, or an argument Estuary has no words for, is not taken for "as intended":
++    # the page says nothing of it, and so does this)
+     todo = info.get('hades.sum.todo', '')
+     if verdict and todo in TODO and code != 'audio_decoded':
+         verdict += [('t', ' '), ('e', TODO[todo])]

@@ -6,7 +6,10 @@ information as Check this setup says it (hades_check.picture_lines(), with stand
 sentence that Estuary's Variables.xml has is in the table SUM of hades_check.py with the same string of Estuary, and
 the frames that Kodi lost in steady playback (frames_dropped, frames_skipped: their number first; frames_gpu: the
 percent after; frames_buffering) are said, never taken for "as intended"; (2.0) every code of what to do that
-Variables.xml has (HadesSumTodoVar) is in the table TODO with the same string, and is said (LibreELEC-settings-9250).
+Variables.xml has (HadesSumTodoVar) is in the table TODO with the same string, and is said (LibreELEC-settings-9250);
+every sentence of HadesSumSubVar, also those Estuary chooses by the argument of the code (second_view,
+hdr10plus_not_dv), is what Check this setup says for that code and argument, and a code that is not "as intended" is
+never said as "as intended" (LibreELEC-settings-9440).
 Prints ok:/FAIL: lines and ALL PASSED last."""
 import importlib
 import re
@@ -82,5 +85,31 @@ info = {'hades.sum.head': 'hdr_lost', 'hades.sum.code': 'hdr_not_sent', 'hades.s
 s = [part for line in hc.picture_lines('hdr10', info, None) for part in line]
 check(('e', hc.SUM['hdr_not_sent']) in s and ('e', 64550) in s,
       f'an HDR video on a connector without HDR property, the Intel setting offered: it is what to do ({s})')
+
+# (2.0) every value of HadesSumSubVar, as the page chooses it (the code, and the argument where its condition names
+# one): Check this setup says the same first string of Estuary, and "as intended" only where that is the string; the
+# reason of Dolby Vision, where the sentence has it, from hades.dv.reason (here: edid)
+sub = re.search(r'<variable name="HadesSumSubVar">(.*?)</variable>', variables, re.S)
+values = re.findall(r'<value condition="String\.IsEqual\(Window\(Home\)\.Property\(hades\.sum\.code\),(\w+)\)'
+                    r'(?: \+ String\.IsEqual\(Window\(Home\)\.Property\(hades\.sum\.arg\),(\w+)\))?">'
+                    r'[^<]*?\$ADDON\[skin\.estuary (\d+)\]([^<]*)</value>', sub.group(1) if sub else '')
+check(sub is not None and len(values) == sub.group(1).count('<value '),
+      f'every sentence of HadesSumSubVar read ({len(values)})')
+for code, arg, sid, rest in values:
+    info = {'hades.sum.head': 'hdr10', 'hades.sum.code': code, 'hades.sum.arg': arg or '1', 'hades.sum.todo': '',
+            'hades.dv.reason': 'edid'}
+    s = [part for line in hc.picture_lines('hdr10', info, None) for part in line]
+    told = f'{code}{"/" + arg if arg else ""}'
+    if code == 'audio_decoded':
+        # (a clip of the check has no sound: its sound is not said, on purpose)
+        check(('e', int(sid)) not in s, f'{told}: not said, the clips of the check have no sound ({s})')
+        continue
+    check(('e', int(sid)) in s, f'{told}: Check this setup says string {sid}, as the page ({s})')
+    if int(sid) != hc.SUM['ok']:
+        check(('e', hc.SUM['ok']) not in s, f'{told}: never said as "as intended" ({s})')
+    if 'HadesDVReasonVar' in rest:
+        check(('e', hc.DV_REASON['edid']) in s, f'{told}: with the reason of Dolby Vision, as the page ({s})')
+s = said('a_code_no_table_has', 'x')
+check(('e', hc.SUM['ok']) not in s, f'a code no table has: not said as "as intended" ({s})')
 print('ALL PASSED' if not fails else f'FAILED ({fails})')
 sys.exit(1 if fails else 0)

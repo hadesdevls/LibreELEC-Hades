@@ -74,7 +74,8 @@
 #             frames that Kodi loses (verdict_test.cpp: CLostFrames of HadesPlayerInfo.h, only sustained loss in
 #             steady playback is said, with its cause; lost_frames_src.py: what the window system samples and when it
 #             starts again; check_verdict_test.py: the sentence as Check this setup says it, LibreELEC-settings-9087,
-#             and the same with 9087 reversed, which must fail), the settings that change the picture
+#             and the same with 9087 reversed, which must fail; 2.0: every sentence of HadesSumSubVar, also those chosen
+#             by the argument of their code, 9440, and the same with it reversed), the settings that change the picture
 #             from the film (PictureDefaults.h), and (1.2.3) the pictures left out before the first one of a video or
 #             of its stream set up again and each choice that skips pictures, told (start_skips_test.cpp: StartSkips.h),
 #             where a correction of the sync of passthrough sound lands (sync_landing_test.cpp: ActiveAESyncLanding.h,
@@ -1347,6 +1348,19 @@ PY
       rg_item check-verdict.without-9250 FAILED "it passes without 9250"
   else rg_item check-verdict.without-9250 FAILED "9250 does not reverse"; fi
   rg_rm $S/without-9250
+  # (2.0) ... and with 9440 reversed, which must fail: the sentences that Estuary chooses by the argument of their
+  # code (second_view, hdr10plus_not_dv), which the check said as "as intended"
+  rg_fresh $S/without-9440 && cp -a $S/src/. $S/without-9440/
+  L=$RG_W/logs/check-verdict.without-9440.log
+  for later in $(settings_after 9440); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9440 < "$later" || rg_item check-verdict.without-9440 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9440 < "$(ls $S/le/$P/patches/LibreELEC-settings-9440-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/without-9440/resources/lib "$K"
+    [ "$(rg_exit $L)" != 0 ] && rg_item check-verdict.without-9440 PASSED "it fails without 9440: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
+      rg_item check-verdict.without-9440 FAILED "it passes without 9440"
+  else rg_item check-verdict.without-9440 FAILED "9440 does not reverse"; fi
+  rg_rm $S/without-9440
   # (2.0, issue #14) "Drivers that do not start" (system.py of LibreELEC-settings-9251, with stand-ins for Kodi and a
   # made-up computer: what is offered, what is written, every answer), and the same with 9251 reversed, which must fail
   L=$RG_W/logs/drivers-settings.log
