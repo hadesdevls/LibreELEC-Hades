@@ -13,6 +13,10 @@
 #   thread is) depend on its timing: their numbers of LIMITS are those of the cache as before.
 # - Several places (many-*): the numbers of LIMITS (the time to play 25 s, the waits, the requests or reads of the
 #   source and what it sent), each at most what the cache as before gave, and where it did worse by far, well under it.
+# - The *-ff ones read as FFmpeg's demuxer of an MP4 reads over a network protocol: its buffer is made twice the
+#   largest gap between the tracks, up to 16 MiB (ff_configure_buffers_for_index()), so it takes all that the cache
+#   holds ahead, up to that, uses a little and comes back behind where its reads stopped. The others read through
+#   a buffer of 64 KiB, as Kodi's other demuxers do.
 # With --old, the same scenarios against the code before, at the same time, side by side: the seeks and reads of the
 # source of each scenario of one reader must be the same (of a quick one: the same seeks and requests, each where it
 # was before and as much read, up to two chunks either way), and the numbers are printed for both.
@@ -24,7 +28,7 @@ import threading
 
 # The seeks and reads of the source with one reader: (where it was asked from, a new HTTP request, reads, bytes) for
 # each seek of the source. Kodi's double cache as it was (the code before the turns) gives these; also with two
-# places read together in one zone (many-http-inter-256: the turns never begin).
+# places read together in one zone (many-http-inter-256 and its -ff: the turns never begin).
 GOLDEN = {
     'one-http-linear': [(0, 1, 749, 98127443)],
     'one-smb-linear': [(0, 1, 749, 98127443)],
@@ -57,6 +61,19 @@ GOLDEN = {
         (71565312, 0, 0, 0), (71565312, 0, 0, 0), (98127443, 1, 494, 64749568),
     ],
     'many-http-inter-256': [(0, 1, 1479, 193855488)],
+    'one-http-linear-ff': [(0, 1, 749, 98127443)],
+    'one-smb-linear-ff': [(0, 1, 749, 98127443)],
+    'one-http-seeks-64-ff': [
+        (0, 1, 1, 131072), (195843217, 1, 2, 204800), (131072, 0, 515, 67502080), (97922643, 1, 516, 67633152),
+        (67633152, 0, 299, 39190528), (165555795, 0, 233, 30492222), (106823680, 0, 473, 61997056),
+        (16320874, 1, 516, 67633152),
+    ],
+    'one-http-pingpong-ff': [
+        (0, 1, 516, 67633152), (130766605, 1, 256, 33554432), (9996435, 1, 256, 33554432), (164321037, 0, 0, 0),
+        (43550867, 0, 0, 0), (164321037, 0, 0, 0), (43550867, 0, 0, 0), (164321037, 0, 0, 0),
+        (43550867, 0, 260, 34078720),
+    ],
+    'many-http-inter-256-ff': [(0, 1, 1496, 196048017)],
 }
 
 # The most each may take (wall: seconds to play 25 s from the opening; start: seconds before playback; stalls;
@@ -66,14 +83,25 @@ GOLDEN = {
 # 1.872, 0, 17, 248.5 MB, 2.1 MB; 3reg-256 39.49, 8.205, 1, 524, 455.1 MB, 170.0 MB; smb-3reg-256 45.90, 7.301, 3,
 # 1492, 195.4 MB; 3reg-64 33.26, 8.236, 0, 560, 415.5 MB, 181.7 MB; 3reg-2048 41.23, 8.226, 1, 668, 515.2 MB,
 # 216.4 MB; regions-256 29.23, 4.211, 0, 88, 238.1 MB, 29.2 MB; smb-regions-256 39.86, 5.910, 2, 1294, 169.4 MB.
-# one-http-pingpong-quick: 3 requests, and a fourth where a chunk of the source crosses the wrap of the ring of its
-# zone at 128 MiB just as the reader seeks: CFileCache::Process() writes the part before the wrap, takes the seek and
-# drops the rest, and the source goes back for it later (Kodi's own write loop, the same before and now).
+# With FFmpeg's buffer (-ff): inter-256 25.86, 0.835, 0, 1, 196.0 MB, 0; lag5-256 26.87, 1.843, 0, 15, 238.1 MB,
+# 1.0 MB; 3reg-256 27.17, 2.137, 0, 15, 292.5 MB, 1.0 MB; smb-3reg-256 40.29, 6.163, 2, 1309, 171.4 MB; 3reg-64
+# 27.22, 2.158, 0, 245, 335.7 MB, 78.1 MB. The turns that follow such a reader as one that uses all it takes
+# (cache-lead-never) leave 3reg-256 and smb-3reg-256 as they were: on SMB they never begin, over HTTP they end
+# after a few seconds. many-smb-3reg-256-ff starts up to two reads of SMB later than before (6.227 s where it was
+# 6.163 s): the turns begin there before playback, and the source reads two chunks at a place each time where it
+# read one, so at the first frame a place may hold a read that it does not need yet. many-http-3reg-64-ff: with
+# 16 MiB a zone its three places do not fit in runs, and what the source sends depends on when each turn ends
+# (241 and 289 MB in two runs, with 3 and 5 requests and 2 and 4 MB thrown): what it sends at most what the cache
+# before gave, its requests and what it throws well under.
+# one-http-pingpong-quick (and its -ff): 3 requests, and a fourth where a chunk of the source crosses the wrap of the
+# ring of its zone at 128 MiB just as the reader seeks: CFileCache::Process() writes the part before the wrap, takes
+# the seek and drops the rest, and the source goes back for it later (Kodi's own write loop, the same before and now).
 MB = 1e6
 LIMITS = {
     'one-http-pingpong-quick': {'requests': 4, 'seeks': 8, 'link': 133.3 * MB + 2 * 131072},
     'one-http-mkvopen-quick': {'requests': 4, 'seeks': 6, 'link': 73.8 * MB + 2 * 131072},
     'one-http-tsseek-quick': {'requests': 3, 'seeks': 6, 'link': 146.6 * MB + 2 * 131072},
+    'one-http-pingpong-quick-ff': {'requests': 4, 'seeks': 8, 'link': 140.65 * MB + 2 * 131072},
     'many-http-inter-256': {'wall': 26.0, 'start': 0.9, 'stalls': 0, 'requests': 1, 'link': 194.8 * MB},
     'many-http-lag5-256': {'wall': 26.95, 'start': 1.9, 'stalls': 0, 'requests': 5, 'link': 215 * MB,
                            'thrown': 1.1 * MB},
@@ -86,6 +114,14 @@ LIMITS = {
     'many-http-regions-256': {'wall': 28, 'start': 3, 'stalls': 0, 'requests': 40, 'link': 215 * MB,
                               'thrown': 18 * MB},
     'many-smb-regions-256': {'wall': 31, 'start': 4.5, 'stalls': 0, 'requests': 1050, 'link': 140 * MB},
+    'many-http-inter-256-ff': {'wall': 26.0, 'start': 0.9, 'stalls': 0, 'requests': 1, 'link': 196.1 * MB},
+    'many-http-lag5-256-ff': {'wall': 26.95, 'start': 1.9, 'stalls': 0, 'requests': 5, 'link': 215 * MB,
+                              'thrown': 1.1 * MB},
+    'many-http-3reg-256-ff': {'wall': 27.25, 'start': 2.2, 'stalls': 0, 'requests': 5, 'link': 215 * MB,
+                              'thrown': 1.1 * MB},
+    'many-smb-3reg-256-ff': {'wall': 33, 'start': 6.3, 'stalls': 0, 'requests': 1100, 'link': 145 * MB},
+    'many-http-3reg-64-ff': {'wall': 27.3, 'start': 2.2, 'stalls': 0, 'requests': 10, 'link': 330 * MB,
+                             'thrown': 10 * MB},
 }
 
 

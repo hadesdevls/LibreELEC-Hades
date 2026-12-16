@@ -27,6 +27,12 @@
  *   thread; nothing is fetched twice. Held from 1 MiB before each place (a return there is read), and kept while
  *   the leader has TURN_SHORT seconds of room, let go beyond. Places too far apart for a zone: no hold, the zone
  *   ahead fills for its own reader. A place that goes on up to 2 MiB past the data of its zone waits there for it.
+ * - A reader that reads ahead (FFmpeg's buffer for an MP4 read over the network: it asks for up to 16 MiB at once
+ *   and takes all that its zone holds, uses a little and goes on elsewhere): it comes back past where it went to,
+ *   behind where its reads stopped, and the turns begin; not where it comes back to where it went to before (a
+ *   user's two places), nor further back than it asks for at once. By turns, the rates of its places are what it
+ *   uses, not what it takes again; a zone filled as far as it can keeps what its reader comes back to; the seconds
+ *   ahead of it count from where it went to.
  * Every byte read is checked against the file. Prints FAIL lines and "ALL PASSED: n of n" last.
  */
 #include "filesystem/CacheStrategy.h"
@@ -347,6 +353,25 @@ public:
       m_cache.Waits(false);
     }
     return got;
+  }
+  // a reader that reads ahead (FFmpeg's buffer for an MP4 read over the network): it seeks to pos and asks for
+  // `ask` bytes at once, `reads` times, taking what its zone holds there each time; what it took, checked
+  int64_t Take(int64_t pos, int64_t ask, int reads = 1)
+  {
+    if (!Seek(pos))
+      return -1;
+    int64_t took = 0;
+    std::vector<char> buf(static_cast<size_t>(ask));
+    for (int n = 0; n < reads; ++n)
+    {
+      const int r = m_cache.ReadFromCache(buf.data(), buf.size());
+      if (r <= 0)
+        break;
+      for (int i = 0; i < r; ++i)
+        dataOk = dataOk && static_cast<uint8_t>(buf[i]) == ByteAt(pos + took + i);
+      took += r;
+    }
+    return took;
   }
   // the reader reads n bytes from pos (it seeks there first), checking them
   int64_t Read(int64_t pos, int64_t n)
@@ -829,6 +854,147 @@ void Runs()
     Need(d.dataOk, "runs: the bytes read after the wait are the file's");
   }
 }
+
+// a reader that reads ahead: FFmpeg's buffer for an MP4 whose tracks lie up to 8 MiB apart, read over the network
+// (ff_configure_buffers_for_index()), asks for up to 16 MiB at once and takes all that its zone holds
+void Takes()
+{
+  constexpr int64_t ASK = 16 * MIB;
+  constexpr int64_t USED = 256 << 10;
+  // one visit: without turns the cache thread writes `ahead` bytes there; the reader takes all that its zone holds,
+  // up to 16 MiB, uses 256 KiB and goes on elsewhere (it comes back 256 KiB past where it went to)
+  const auto visit = [&](Driver& d, int64_t& at, int64_t ahead)
+  {
+    d.Seek(at);
+    if (!d.cache().InTurns())
+      d.Write(ahead);
+    const int64_t took = d.Take(at, ASK);
+    at += USED;
+    return took;
+  };
+  // two places: a miss each, then returns; the turns at the sixth (B's third visit back)
+  const auto begin = [&](Driver& d, int64_t& a, int64_t& b, int64_t ahead)
+  {
+    visit(d, a, ahead);
+    visit(d, b, ahead);
+    for (int i = 0; i < 2; ++i)
+    {
+      visit(d, a, ahead);
+      visit(d, b, ahead);
+    }
+    visit(d, a, ahead);
+    const bool five = d.cache().InTurns();
+    visit(d, b, ahead);
+    return !five && d.cache().InTurns();
+  };
+  {
+    Driver d(true, MEMORY);
+    int64_t a = A, b = B;
+    Need(begin(d, a, b, 6 * MIB), "a reader that takes all that its zone holds, up to 16 MiB at once, and comes back "
+                                  "past where it went to: no turns at the fifth quick return, the turns at the sixth");
+    Need(d.dataOk, "the bytes taken ahead are the file's");
+  }
+  // a reader that goes back each time to where it went to before (a user's two places, an MP4): no turns
+  {
+    Driver d(true, MEMORY);
+    for (int i = 0; i < 8; ++i)
+    {
+      int64_t a = A + 8 * MIB, b = B + 8 * MIB;
+      visit(d, a, 6 * MIB);
+      visit(d, b, 6 * MIB);
+    }
+    Need(!d.cache().InTurns(), "a reader that takes ahead and goes back each time to where it went to before: no turns");
+  }
+  // a reader that asks for 2 MiB at once (4 MiB in a visit) holds no more than 2 MiB it did not use: 3 MiB before
+  // where its reads stopped is elsewhere; 1.5 MiB before is its place
+  {
+    Driver d(true, MEMORY);
+    int64_t a = A, b = B;
+    const auto visit2 = [&](int64_t& at, int64_t back)
+    {
+      d.Seek(at);
+      if (!d.cache().InTurns())
+        d.Write(8 * MIB);
+      at += d.Take(at, 2 * MIB, 2) - back;
+    };
+    for (int i = 0; i < 4; ++i)
+    {
+      visit2(a, 3 * MIB);
+      visit2(b, 3 * MIB);
+    }
+    Need(!d.cache().InTurns(), "a reader that asks for 2 MiB at once, back 3 MiB before where its reads stopped: no "
+                               "turns");
+    // (the first visit to each place still comes back where the last one left it, 3 MiB before)
+    for (int i = 0; i < 3; ++i)
+    {
+      visit2(a, 3 * MIB / 2);
+      visit2(b, 3 * MIB / 2);
+    }
+    visit2(a, 3 * MIB / 2);
+    const bool five = d.cache().InTurns();
+    visit2(b, 3 * MIB / 2);
+    Need(!five && d.cache().InTurns(), "a reader that asks for 2 MiB at once, back 1.5 MiB before where its reads "
+                                       "stopped: no turns at the fifth return, the turns at the sixth");
+    Need(d.dataOk, "the bytes taken 2 MiB at a time are the file's");
+  }
+  // by turns, the rate of each place is what its reader uses there (256 KiB a visit, eight visits in a second: 2
+  // MiB/s), not what it takes again: each rate goes a fifth of the way from 0.5 MiB/s (averaged over 4 s)
+  {
+    Driver d(true, MEMORY);
+    int64_t a = A, b = B;
+    Need(begin(d, a, b, 6 * MIB), "rates: the turns (a reader that takes ahead)");
+    d.Plan();
+    int64_t taken = 0;
+    for (int i = 0; i < 8; ++i)
+    {
+      taken += visit(d, a, 0);
+      taken += visit(d, b, 0);
+    }
+    d.cache().Wait(1.0);
+    const CDoubleCache::STurn t = d.Plan();
+    const double want = 2 * (0.5 + (2.0 - 0.5) / 5) * MIB;
+    Need(std::abs(t.need - want) < 1024, "by turns the rates of a reader that takes ahead are what it uses: " +
+                                             std::to_string(t.need / MIB) + " MiB/s together (" +
+                                             std::to_string(want / MIB) + " expected; it took " +
+                                             std::to_string(taken / MIB) + " MiB)");
+  }
+  // by turns, a zone filled as far as it can keeps the data from where its reader went to: it comes back to it
+  // there, without the cache thread
+  {
+    Driver d(true, MEMORY);
+    d.cache().SetStreamRate(1 * MIB);
+    int64_t a = A, b = B;
+    Need(begin(d, a, b, 6 * MIB), "hold: the turns (a reader that takes ahead)");
+    const int64_t took = visit(d, a, 0);
+    CCacheStrategy* za = d.cache().ReadZone();
+    visit(d, b, 0);
+    d.Plan();
+    d.Fill(za);
+    d.Write(64 * MIB);
+    const int before = d.handshakes;
+    visit(d, a, 0);
+    Need(took > 9 * MIB && d.handshakes == before && d.cache().ReadZone() == za,
+         "by turns a zone filled as far as it can keeps what its reader comes back to, " + std::to_string(took / MIB) +
+             " MiB behind where its reads stopped (" + std::to_string(d.handshakes - before) + " handshakes)");
+    Need(d.dataOk, "the bytes taken where the zone was held are the file's");
+  }
+  // by turns, the seconds ahead of a reader that took all that its zones hold count from where it went to: 11 MiB in
+  // the zone of A, 8 MiB in the zone of B (the visit that began the turns wrote nothing there), at 0.5 MiB/s each:
+  // the shortest, 16 s, at the 1 MiB/s of the stream
+  {
+    Driver d(true, MEMORY);
+    d.cache().SetStreamRate(1 * MIB);
+    int64_t a = A, b = B;
+    Need(begin(d, a, b, 3 * MIB), "seconds: the turns (a reader that takes ahead)");
+    visit(d, a, 0);
+    visit(d, b, 0);
+    const CDoubleCache::STurn t = d.Plan();
+    Need(std::abs(t.forward - 16 * MIB) < 64 * 1024, "by turns the zones hold for a reader that took all they hold "
+                                                     "what lies past where it went to (" +
+                                                         std::to_string(static_cast<double>(t.forward) / MIB) +
+                                                         " MiB, 16 expected)");
+  }
+}
 } // namespace
 
 int main()
@@ -837,6 +1003,7 @@ int main()
   Holds();
   Turns();
   Runs();
+  Takes();
   if (g_failed)
     std::printf("FAILED: %d of %d\n", g_failed, g_checks);
   else

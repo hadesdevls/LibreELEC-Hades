@@ -489,17 +489,18 @@ MUTANTS = [
     # file); the rates of the places not measured; the turns that never end; a miss that takes the zone written
     # longest ago; a zone that holds nothing given a place; the reader that never goes on into the zone ahead, nor
     # waits just past the data of its zone; a run behind not kept by the zone it runs into; no hold, a hold let go
-    # where it is less than safe, a hold from the cursor (not 1 MiB before it); CCircularCache's hold not kept, or kept
-    # after a Reset(); CFileCache not waiting at a seek just past the data of a zone, nor following the turns
+    # where it is less than safe, a hold from the cursor (not from where its reader comes back to); CCircularCache's
+    # hold not kept, or kept after a Reset(); CFileCache not waiting at a seek just past the data of a zone, nor
+    # following the turns
     m('cache-turns-before', CSTRAT,
       [('  return !m_turns && m_turnsAllowed && m_quickReturns >= QUICK_RETURNS &&\n',
-        '  return false && m_turnsAllowed && m_quickReturns >= QUICK_RETURNS &&\n')], {'cacheturns': 34, 'netcache': '-'}),
+        '  return false && m_turnsAllowed && m_quickReturns >= QUICK_RETURNS &&\n')], {'cacheturns': 42, 'netcache': '-'}),
     m('cache-turns-at-the-third-return', CSTRAT,
       [('constexpr int QUICK_RETURNS = 6;\n',
-        'constexpr int QUICK_RETURNS = 3;\n')], {'cacheturns': 4}),
+        'constexpr int QUICK_RETURNS = 3;\n')], {'cacheturns': 11}),
     m('cache-turns-returns-anywhere', CSTRAT,
-      [('      begin = CountReturn(readBefore, iSourcePosition >= cursor - RETURN_BEHIND &&\n',
-        '      begin = CountReturn(readBefore, true ||\n')], {'cacheturns': 3}),
+      [('                          ToItsPlace(iSourcePosition, cursor, m_slotEntry[m_order[found]]));\n',
+        '                          true);\n')], {'cacheturns': 6}),
     m('cache-turns-short-not-taken', CSTRAT,
       [('      plan.fill = other >= 0 && time[other] < TURN_SHORT && time[writing] >= TURN_SAFE ? other : writing;\n',
         '      plan.fill = writing;\n')], {'cacheturns': 4}),
@@ -523,7 +524,7 @@ MUTANTS = [
         '    fillable[i] = zone.capacity - zone.ahead >= chunk;\n')], {'cacheturns': 2}),
     m('cache-turns-rates-not-measured', CSTRAT,
       [('      place.rate += (measured - place.rate) * step / (step + RATE_SECONDS);\n',
-        '      place.rate += (measured - measured) * step;\n')], {'cacheturns': 2}),
+        '      place.rate += (measured - measured) * step;\n')], {'cacheturns': 3}),
     m('cache-turns-never-end', CSTRAT, [('  if (places < 2)\n', '  if (places < 1)\n')], {'cacheturns': 2}),
     m('cache-turns-victim-written-longest-ago', CSTRAT,
       [('    index = m_count - 1;\n    if (m_turns)\n',
@@ -540,16 +541,41 @@ MUTANTS = [
     m('cache-turns-run-behind-not-kept', CSTRAT,
       [('    if (!fits(w, first[a], TURN_SAFE))\n      continue;\n',
         '    if (true)\n      continue;\n')], {'cacheturns': 2}),
-    m('cache-turns-no-hold', CSTRAT, [('    zone->SetHold(hold);\n', '    zone->SetHold(-1);\n')], {'cacheturns': 6}),
+    m('cache-turns-no-hold', CSTRAT, [('    zone->SetHold(hold);\n', '    zone->SetHold(-1);\n')], {'cacheturns': 7}),
     m('cache-turns-hold-only-when-safe', CSTRAT,
       [('      if (keep[i] >= 0 && fits(i, first[i], TURN_SHORT))\n',
         '      if (keep[i] >= 0 && fits(i, first[i], TURN_SAFE))\n')], {'cacheturns': 2}),
     m('cache-turns-hold-at-the-cursor', CSTRAT,
-      [('  return cursor >= zone.beg ? std::max(cursor - RETURN_BEHIND, zone.beg) : cursor;\n',
-        '  return cursor >= zone.beg ? cursor : cursor;\n')], {'cacheturns': 2}),
+      [('  return zone.first >= zone.beg ? std::max(zone.back, zone.beg) : zone.first;\n',
+        '  return zone.first >= zone.beg ? zone.first : zone.first;\n')], {'cacheturns': 3}),
+    # (2.0, #51) a reader that reads ahead (FFmpeg's buffer for an MP4 read over the network): followed as if it used
+    # all it took (no lead); a return to where it went to before taken as one to its place; a return anywhere past
+    # where it went to, however far before where its reads stopped; what it takes again counted as read; what it used
+    # between two visits not counted (counted from where its reads stopped); its place where its reads stopped; its
+    # zone held from where its reads stopped
+    m('cache-lead-never', CSTRAT,
+      [('  return most > static_cast<uint64_t>(RETURN_BEHIND) ? static_cast<int64_t>(most) : 0;\n',
+        '  return most > 0 ? 0 : 0;\n')], {'cacheturns': 9, 'netcache': '-'}),
+    m('cache-lead-back-to-the-entry', CSTRAT,
+      [('  return std::min(cursor - RETURN_BEHIND, std::max(entry + 1, cursor - Lead()));\n',
+        '  return std::min(cursor - RETURN_BEHIND, std::max(entry, cursor - Lead()));\n')], {'cacheturns': 2}),
+    m('cache-lead-unbounded', CSTRAT,
+      [('  return std::min(cursor - RETURN_BEHIND, std::max(entry + 1, cursor - Lead()));\n',
+        '  return std::min(cursor - RETURN_BEHIND, entry + 1);\n')], {'cacheturns': 4}),
+    m('cache-lead-reads-counted', CSTRAT,
+      [('      went = after > before ? static_cast<uint64_t>(after - before) : 0;\n',
+        '      went = static_cast<uint64_t>(read);\n')], {'cacheturns': 9}),
+    m('cache-lead-went-from-the-cursor', CSTRAT,
+      [('            from = Lead() > 0 ? Where(m_places[place].cursor, m_places[place].entry)\n',
+        '            from = Lead() > 0 ? m_places[place].cursor\n')], {'cacheturns': 2}),
+    m('cache-lead-at-the-cursor', CSTRAT,
+      [('  return std::clamp(entry, cursor - Lead(), cursor);\n', '  return cursor;\n')], {'cacheturns': 9}),
+    m('cache-lead-held-from-the-cursor', CSTRAT,
+      [('    const int64_t back = std::max<int64_t>(BackTo(cursor, place.entry), 0);\n',
+        '    const int64_t back = std::max<int64_t>(cursor - RETURN_BEHIND, 0);\n')], {'cacheturns': 2}),
     m('cache-hold-not-kept', CCIRC,
       [('  if (m_hold >= m_beg && m_hold < m_cur - static_cast<int64_t>(kept))\n',
-        '  if (false)\n')], {'cacheturns': 11}),
+        '  if (false)\n')], {'cacheturns': 12}),
     m('cache-hold-kept-after-a-reset', CCIRC,
       [('  m_beg = pos;\n  m_cur = pos;\n  m_hold = -1; // (Hades)\n',
         '  m_beg = pos;\n  m_cur = pos;\n')], {'cacheturns': 2}),

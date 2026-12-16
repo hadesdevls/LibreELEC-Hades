@@ -17,7 +17,11 @@
  *   byte is a function of its position, and the player checks each byte it reads.
  * - The player: the next sample is the one of lowest position among those within 1 s of the lowest time, else that
  *   of the lowest time (mov_find_next_sample()); its reads go through a buffer of 64 KiB, which reads through a gap of
- *   up to 32 KiB and seeks the cache otherwise (avio). It reads up to 8 s ahead of the clock of playback, starts and
+ *   up to 32 KiB and seeks the cache otherwise (avio). Or (the scenarios *-ff) through the buffer that FFmpeg gives
+ *   the demuxer of an MP4 read over a network protocol (ff_configure_buffers_for_index(): twice the largest gap
+ *   between its tracks, under 16 MiB; a gap of up to half of it, or of its largest sample, read through), which
+ *   asks for the room left in it and takes what one read gives (fill_buffer()): all that its zone holds there, up
+ *   to that. It reads up to 8 s ahead of the clock of playback, starts and
  *   goes on after a stall once every track is 3 s ahead, and gives the cache the rate of the file plus 10 %
  *   (CACHE_SETRATE), its abort flag (READ_ABORT) and its wait (READ_WAIT), and asks it for its status every 100 ms.
  * - The scenarios of one reader (one place, the user's seeks, the probes of a demuxer) end with the cache settled
@@ -540,11 +544,26 @@ struct Step
 class Player
 {
 public:
-  Player(CFileCache& file, NetSource& source, const Layout& layout, double deadline)
+  // ffBuffer: FFmpeg's buffer for an MP4 read over the network (0: Kodi's of 64 KiB, as for any other demuxer)
+  Player(CFileCache& file, NetSource& source, const Layout& layout, double deadline, int64_t ffBuffer = 0)
     : m_file(file), m_source(source), m_l(layout), m_deadline(deadline)
   {
     m_next.assign(m_l.tracks.size(), 0);
     m_demuxed.assign(m_l.tracks.size(), 0.0);
+    if (ffBuffer > AVIO_BUFFER)
+    {
+      // ff_configure_buffers_for_index(): a skip forward of up to the gap between the tracks (half the buffer), or
+      // of the largest sample, is read through
+      int64_t largest = 0;
+      for (const auto& track : m_l.tracks)
+        for (const Sample& sample : track)
+          largest = std::max(largest, sample.size);
+      m_bufSize = ffBuffer;
+      m_shortSeek = std::max({AVIO_SHORT_SEEK, ffBuffer / 2, largest});
+      m_big.resize(static_cast<size_t>(ffBuffer));
+      std::printf("AVIO buffer=%lld shortseek=%lld\n", static_cast<long long>(m_bufSize),
+                  static_cast<long long>(m_shortSeek));
+    }
   }
 
   bool ok = true; // every byte the file's, no read failed
@@ -784,7 +803,8 @@ private:
     m_waitFrom = Now();
   }
 
-  // avio: [m_bufStart, m_bufEnd) is in its buffer; a gap of up to 32 KiB after it is read through, anything else seeks
+  // avio: [m_bufStart, m_bufEnd) is in its buffer; a gap of up to its short seek after it is read through, anything
+  // else seeks
   bool ReadAt(int64_t pos, int64_t n)
   {
     while (n > 0)
@@ -796,7 +816,7 @@ private:
         n -= take;
         continue;
       }
-      if (!(pos >= m_bufEnd && pos <= m_bufEnd + AVIO_SHORT_SEEK && m_bufEnd == m_filePos))
+      if (!(pos >= m_bufEnd && pos <= m_bufEnd + m_shortSeek && m_bufEnd == m_filePos))
       {
         ++cacheSeeks;
         const double seekFrom = Now();
@@ -812,9 +832,47 @@ private:
         m_filePos = pos;
         m_bufStart = m_bufEnd = pos;
       }
-      if (!Fill())
+      if (!(m_big.empty() ? Fill() : FillFF()))
         return false;
     }
+    return true;
+  }
+  // FFmpeg's fill_buffer() with the buffer of an MP4 read over the network (its samples are far smaller): it adds
+  // to what the buffer holds while that leaves room for a packet (64 KiB), else starts it over, asks for the room
+  // left and takes what one read gives. Its bytes are checked every 4 KiB and the last (up to 16 MiB a read)
+  bool FillFF()
+  {
+    if (m_bufEnd - m_bufStart + AVIO_BUFFER > m_bufSize)
+      m_bufStart = m_bufEnd;
+    const int64_t want = std::min(m_bufSize - (m_bufEnd - m_bufStart), m_l.size - m_filePos);
+    if (want <= 0)
+    {
+      Fail("a read past the end of the file");
+      return false;
+    }
+    m_file.IoControl(IOControl::READ_WAIT, &m_wait);
+    ++cacheReads;
+    const double readFrom = Now();
+    const ssize_t r = m_file.Read(m_big.data(), static_cast<size_t>(want));
+    m_file.IoControl(IOControl::READ_WAIT, nullptr);
+    if (CLogStub::Debug() && Now() - readFrom > 0.02)
+      std::printf("PLAYER readwait %.4f %.4f %lld\n", readFrom - opened, Now() - readFrom,
+                  static_cast<long long>(m_filePos));
+    if (r <= 0)
+    {
+      Fail("the cache read " + std::to_string(r) + " at " + std::to_string(m_filePos));
+      return false;
+    }
+    for (int64_t i = 0; i < r; i = i + 4096 < r ? i + 4096 : (i == r - 1 ? r : r - 1))
+    {
+      if (static_cast<uint8_t>(m_big[static_cast<size_t>(i)]) != ByteAt(m_filePos + i))
+      {
+        Fail("a byte read at " + std::to_string(m_filePos + i) + " is not the file's");
+        return false;
+      }
+    }
+    m_filePos += r;
+    m_bufEnd = m_filePos;
     return true;
   }
   // a block of the buffer, read whole (up to the end of the file)
@@ -880,6 +938,8 @@ private:
   int64_t m_bufStart = 0, m_bufEnd = 0, m_filePos = 0, m_mark = 0;
   bool m_afterSeek = false;
   char m_buffer[AVIO_BUFFER];
+  int64_t m_bufSize = AVIO_BUFFER, m_shortSeek = AVIO_SHORT_SEEK;
+  std::vector<char> m_big; // FFmpeg's buffer for an MP4 read over the network (empty: Kodi's)
 };
 
 // ---------------------------------------------------------------------------------------------------- the scenarios
@@ -894,6 +954,7 @@ struct Scenario
   bool moovAtEnd;
   std::vector<Step> steps;
   double limit; // seconds of the run at most
+  int64_t ffBuffer = 0; // FFmpeg's buffer for an MP4 read over the network (0: Kodi's of 64 KiB)
 };
 
 // the tracks of play's MP4 (mp4re.py): video, and audio; m-3reg has the video twice (half the rate each)
@@ -1005,6 +1066,23 @@ std::vector<Scenario> Scenarios()
   s.push_back({"many-http-3reg-2048", true, 2048, true, Tracks(reg3lags, true), 60, false, play25, 150});
   s.push_back({"many-http-regions-256", true, 256, true, Tracks(regions, true), 60, false, play25, 150});
   s.push_back({"many-smb-regions-256", false, 256, true, Tracks(regions, true), 60, false, play25, 150});
+  // read by FFmpeg's demuxer of an MP4 over the network, its buffer as FFmpeg made it for play's files (the reads of
+  // Kodi in QEMU: 7,085,622 bytes for m-inter, 16,663,502 for m-lag5, 16,731,450 for m-3reg)
+  constexpr int64_t FF_INTER = 7085622, FF_LAG5 = 16663502, FF_3REG = 16731450;
+  s.push_back({"one-http-linear-ff", true, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120,
+               FF_INTER});
+  s.push_back({"one-smb-linear-ff", false, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120,
+               FF_INTER});
+  s.push_back({"one-http-seeks-64-ff", true, 64, true, Tracks(inter, false), 60, true, seeks, 240, FF_INTER});
+  s.push_back({"one-http-pingpong-ff", true, 64, true, Tracks(inter, false), 60, false, pingpong(false), 240,
+               FF_INTER});
+  s.push_back({"one-http-pingpong-quick-ff", true, 64, true, Tracks(inter, false), 60, false, pingpong(true), 240,
+               FF_INTER});
+  s.push_back({"many-http-inter-256-ff", true, 256, true, Tracks(inter, false), 60, false, play25, 150, FF_INTER});
+  s.push_back({"many-http-lag5-256-ff", true, 256, true, Tracks(lag5, false), 60, false, play25, 150, FF_LAG5});
+  s.push_back({"many-http-3reg-256-ff", true, 256, true, Tracks(reg3lags, true), 60, false, play25, 150, FF_3REG});
+  s.push_back({"many-smb-3reg-256-ff", false, 256, true, Tracks(reg3lags, true), 60, false, play25, 150, FF_3REG});
+  s.push_back({"many-http-3reg-64-ff", true, 64, true, Tracks(reg3lags, true), 60, false, play25, 150, FF_3REG});
   return s;
 }
 
@@ -1027,7 +1105,7 @@ int RunScenario(const Scenario& sc)
     std::printf("DATA bad\nERROR the cache did not open\n");
     return 1;
   }
-  Player player(*cache, source, layout, begin + sc.limit);
+  Player player(*cache, source, layout, begin + sc.limit, sc.ffBuffer);
   player.Open();
   for (const Step& step : sc.steps)
   {
