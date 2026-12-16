@@ -277,32 +277,58 @@ rg_vkinc() {
 }
 # rg_vastub: the stub of va/va.h for the bridge on a host without libva
 rg_vastub() { echo "$RG_LIB/stub"; }
+# rg_hosttools: what the host builds with (its compilers, its C library, meson, ninja), one line each, for the stamps of
+# the builds kept from one run to the next
+rg_hosttools() {
+  local t
+  for t in gcc g++ meson ninja; do echo "$t $("$t" --version 2>&1 < /dev/null | head -n 1)"; done
+  echo "libc $(ldd --version 2>&1 < /dev/null | head -n 1)"
+}
+# rg_treesum <folder>...: one SHA256 of the names and contents of the files under those folders (links followed,
+# Python's caches left out)
+rg_treesum() {
+  local d
+  for d in "$@"; do
+    echo "=="
+    (cd "$d" && find -L . -type f ! -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum) || echo unreadable
+  done | sha256sum | cut -c1-64
+}
 
 # --------------------------------------------------------------------------------------------------- libplacebo
+# rg_lp_stamp <version> <sha256> <ERE> <edit file or -> <GL headers> <Vulkan headers> <site-packages with glad>: the
+# stamp of a libplacebo build: the archive, the patches of the recipe that are applied, the edit as it is applied
+# (FILE and PAIRS evaluated, so that an edit file that takes its pairs from another file is made again when that file
+# changes), and what it is built with: the host's tools, the GL and Vulkan headers and glad
+rg_lp_stamp() {
+  local f
+  { echo "$1 $2 $3 v4"
+    rg_hosttools
+    echo "headers $(rg_treesum "$5" "$6") glad $(rg_treesum "$7/glad" "$7"/glad2-*.dist-info)"
+    [ "$4" = - ] || $RG_PY -c 'import runpy, sys; g = runpy.run_path(sys.argv[1]); print(repr((g["FILE"], g["PAIRS"])))' "$4" || echo "edit unreadable"
+    for f in $(git -C "$REGRESS_LE_GIT" ls-tree --name-only "$REGRESS_LE_REF" $RG_LPDIR/patches/); do
+      basename "$f" | grep -E -q -- "$3" && continue; git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$f"; done; } | sha256sum | cut -c1-64
+}
 # rg_libplacebo <dest> [<python edit file for src/... or -> [<ERE of patch names to leave out>]: libplacebo of the
 # recipe at $REGRESS_LE_REF (archive checked against PKG_SHA256, every patch of the recipe with -F0) built static
 # for the host (OpenGL, dovi; no Vulkan, no lcms) into <dest>/prefix. Made again only when the archive, the patches,
-# the edit or the options changed. The edit file defines FILE (path under the source) and PAIRS (see rg_edit).
+# the edit, the options, the host's tools (rg_hosttools) or the GL and Vulkan headers and glad of the build folder
+# changed; the archive is checked every time, before a build is taken again. The edit file defines FILE (path under
+# the source) and PAIRS (see rg_edit).
 rg_libplacebo() {
-  local D=$1 edit=${2:--} skip=${3:-^$} ver sha tb stamp f p out n=0 inc vk glinc
+  local D=$1 edit=${2:--} skip=${3:-^$} ver sha tb stamp f p out n=0 inc vk glinc sp
   ver=$(rg_pkgvar $RG_LPDIR PKG_VERSION); sha=$(rg_pkgvar $RG_LPDIR PKG_SHA256)
   [ -n "$ver" ] && [ -n "$sha" ] || { echo "LP: no version or hash of libplacebo at $REGRESS_LE_REF"; return 1; }
   tb=$(rg_source libplacebo "libplacebo-$ver.tar.gz") || { echo "LP: no libplacebo-$ver.tar.gz in REGRESS_SOURCES"; return 1; }
   vk=$(rg_vkinc); glinc=$(rg_glinc) || return 1
   [ -n "$vk" ] || { echo "LP: no Vulkan headers in $REGRESS_LE_BUILD"; return 1; }
-  # (the edit as it is applied: FILE and PAIRS evaluated, so that an edit file that takes its pairs from another file
-  # is made again when that file changes)
-  stamp=$( { echo "$ver $sha $skip v3"
-             [ "$edit" = - ] || $RG_PY -c 'import runpy, sys; g = runpy.run_path(sys.argv[1]); print(repr((g["FILE"], g["PAIRS"])))' "$edit" || echo "edit unreadable"
-             for f in $(git -C "$REGRESS_LE_GIT" ls-tree --name-only "$REGRESS_LE_REF" $RG_LPDIR/patches/); do
-               basename "$f" | grep -E -q -- "$skip" && continue; git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$f"; done; } | sha256sum | cut -c1-64)
-  if [ -f "$D/prefix/lib/libplacebo.a" ] && [ "$(cat "$D/stamp" 2> /dev/null)" = "$stamp" ]; then
-    echo "LP: $D already built from the same archive, patches and edit"; return 0
-  fi
-  [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "LP: sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
-  rg_fresh "$D/src" "$D/patches" "$D/py"; rg_rm "$D/build" "$D/prefix" "$D/stamp"
-  local sp; sp=$(ls -d "$REGRESS_LE_BUILD"/toolchain/lib/python3*/site-packages 2> /dev/null | head -n 1)
+  sp=$(ls -d "$REGRESS_LE_BUILD"/toolchain/lib/python3*/site-packages 2> /dev/null | head -n 1)
   [ -n "$sp" ] && [ -d "$sp/glad" ] || { echo "LP: no glad in the build folder's toolchain"; return 1; }
+  [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "LP: sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
+  stamp=$(rg_lp_stamp "$ver" "$sha" "$skip" "$edit" "$glinc" "$vk" "$sp")
+  if [ -f "$D/prefix/lib/libplacebo.a" ] && [ "$(cat "$D/stamp" 2> /dev/null)" = "$stamp" ]; then
+    echo "LP: $D already built from the same archive, patches, edit, tools and headers"; return 0
+  fi
+  rg_fresh "$D/src" "$D/patches" "$D/py"; rg_rm "$D/build" "$D/prefix" "$D/stamp"
   cp -a "$sp"/glad "$sp"/glad2-*.dist-info "$D/py/" || return 1
   for f in $(git -C "$REGRESS_LE_GIT" ls-tree --name-only "$REGRESS_LE_REF" $RG_LPDIR/patches/); do
     basename "$f" | grep -E -q -- "$skip" && { echo "LP: left out $(basename "$f")"; continue; }
@@ -349,11 +375,19 @@ rg_ff_patches() {
     done
   done
 }
+# rg_ff_stamp <tree> <version> <sha256> <ERE> <what the build adds>: the stamp of an FFmpeg build: the archive, the
+# patches applied (rg_ff_patches of the tree), the build's own part and the host's tools
+rg_ff_stamp() {
+  local p
+  { echo "$2 $3 $4 $5 v3"
+    rg_hosttools
+    for p in $(rg_ff_patches "$1"); do basename "$p" | grep -E -q -- "$4" && continue; cat "$p"; done; } | sha256sum | cut -c1-64
+}
 # rg_ff_source <dest> <ERE of patch names left out, or -> <what the build adds to the stamp>: <dest>/src, FFmpeg of the
 # recipe at $REGRESS_LE_REF (archive checked against PKG_SHA256) with its patches (rg_ff_patches) applied with -F0,
 # but those whose names match the ERE; an "FFSRC" line says what was applied and left out. Status 2 when <dest>/built
-# is there from the same archive, patches and stamp (nothing to do); else <dest> is made again from nothing, and the
-# caller makes <dest>/built when its build is done.
+# is there from the same archive (checked every time, first), patches, stamp and host's tools (nothing to do); else
+# <dest> is made again from nothing, and the caller makes <dest>/built when its build is done.
 rg_ff_source() {
   local D=$1 skip=$2 extra=$3 ver sha tb T stamp p n=0 out=""
   ver=$(rg_pkgvar packages/multimedia/ffmpeg PKG_VERSION); sha=$(rg_pkgvar packages/multimedia/ffmpeg PKG_SHA256)
@@ -362,10 +396,9 @@ rg_ff_source() {
   T=$D.tree
   rg_le_tree "$T" packages/multimedia/ffmpeg/patches projects/Generic/patches/ffmpeg || { echo "FF: the patches of $REGRESS_LE_REF"; return 1; }
   [ "$skip" = - ] && skip='^$'
-  stamp=$( { echo "$ver $sha $skip $extra v2"; for p in $(rg_ff_patches "$T"); do basename "$p" | grep -E -q -- "$skip" && continue; cat "$p"; done; } |
-           sha256sum | cut -c1-64)
+  [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "FF: sha256 of $tb is not PKG_SHA256 $sha"; rg_rm "$T"; return 1; }
+  stamp=$(rg_ff_stamp "$T" "$ver" "$sha" "$skip" "$extra")
   if [ -f "$D/built" ] && [ "$(cat "$D/stamp" 2> /dev/null)" = "$stamp" ]; then rg_rm "$T"; return 2; fi
-  [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "FF: sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
   rg_fresh "$D/src"
   rg_rm "$D/prefix" "$D/build" "$D/built" "$D/stamp"
   tar --no-same-owner -xf "$tb" --strip-components=1 -C "$D/src" || { echo "FF: unpack $tb"; return 1; }
@@ -381,13 +414,13 @@ rg_ff_source() {
 }
 # rg_ffmpeg <dest> <configure options...>: that FFmpeg built static for the host into <dest>/prefix (the source is
 # not kept). RG_FF_LEAVE_OUT: an ERE of patch names left out (the code before those patches). Made again only when the
-# archive, the patches applied or the options changed.
+# archive, the patches applied, the options or the host's tools changed.
 rg_ffmpeg() {
   local D=$1 rc
   shift
   rg_ff_source "$D" "${RG_FF_LEAVE_OUT:--}" "$*"
   rc=$?
-  [ $rc = 2 ] && { echo "FF: $D already built from the same archive, patches and options"; return 0; }
+  [ $rc = 2 ] && { echo "FF: $D already built from the same archive, patches, options and tools"; return 0; }
   [ $rc = 0 ] || return 1
   ( cd "$D/src" && nice -n 19 ./configure --prefix="$D/prefix" --disable-doc --disable-network --disable-x86asm \
       --enable-static --disable-shared --disable-autodetect "$@" > "$D/configure.log" 2>&1 < /dev/null &&
