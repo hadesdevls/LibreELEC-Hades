@@ -6,9 +6,11 @@
 // (dvbridge_trim_select(), dvbridge_placebo.c): a level 2 block for the display's peak first; where there is none, a
 // level 8 block (content mapping v4.0) whose target is that peak, the target read from the level 10 block of its
 // index or, without one, from the predefined targets that are published (dvbridge_trim_l8_preset_nits()); a target
-// known neither way, two blocks for one target and a block for another display taken by none; in metadata of content
-// mapping v4.0 (a level 254 block) no level 2 block, as a licensed decoder takes none there. The metadata are made
-// here with FFmpeg's av_dovi_metadata_alloc(), a level 1 block and the trim blocks of each case; nothing is drawn.
+// known neither way, two level 2 blocks for one target and a block for another display taken by none; of several
+// level 8 blocks for the display (within one code), the first in the order of the metadata, whatever their primaries
+// and not the nearest (as a licensed decoder took them, measured in 2.0); in metadata of content mapping v4.0 (a level
+// 254 block) no level 2 block, as a licensed decoder takes none there. The metadata are made here with FFmpeg's
+// av_dovi_metadata_alloc(), a level 1 block and the trim blocks of each case; nothing is drawn.
 // 2. What the codes of a block mean (dvbridge_trim_decode()): level 2 as ETSI TS 103 572 (4) to (8) give them, over
 // the whole of PQ; level 8 with twice the range for slope, offset and power, over the range of PQ from black to the
 // block's target.
@@ -17,6 +19,10 @@
 // of its table without, for targets of 100, 1000 and 1202 cd/m2; level 8 with the decoder's black as the bottom of
 // its range (the bridge maps black to 0). trims_core_points.h is not in the tree: it is a private input found by its
 // SHA256 (inputs-dvbridge-trims.tsv), linked by run-dvbridge-render.sh.
+// 4. Level 1 with level 3 as the mapping takes it (dvbridge_level1_effective(), dvbridge_core.h): a minimum that its
+// offset takes below 0 taken as 0, the rest of the block kept (as the licensed decoder, measured in 2.0); the minimum
+// above 0 kept as the sum; a block whose sums break ST 2094-10 6.1.9 otherwise refused as before (a black shot, an
+// average above the maximum).
 // Prints "case", "decode" and "core" lines, "ok:"/"FAIL:" lines and "PASSED|FAILED".
 // Usage: trims_test
 #include <libavutil/dovi_meta.h>
@@ -39,13 +45,15 @@ static void Check(int ok, const char* what)
 
 // a block of the case: its level (2, 8, 10, or 254: the metadata are of content mapping v4.0), the target (level 2:
 // its target_max_PQ as cd/m2; levels 8 and 10: target_display_index), level 10's maximum and minimum (cd/m2; a maximum
-// of 0 writes a maximum code at or below the minimum's) and the first code of the five trims (the others 2048)
+// of 0 writes a maximum code at or below the minimum's) and the first code of the five trims (the others 2048); a
+// level 10 block's maximum as a code where max_code is not 0
 struct block
 {
   int level;
   unsigned target;
   double max_nits, min_nits;
   unsigned slope;
+  unsigned max_code;
 };
 struct the_case
 {
@@ -92,8 +100,9 @@ static AVDOVIMetadata* Make(const struct the_case* c, size_t* size)
     {
       e->l10.target_display_index = (uint8_t)b->target;
       e->l10.target_min_pq = (uint16_t)dvbridge_trim_pq12(b->min_nits);
-      e->l10.target_max_pq =
-          b->max_nits > 0.0 ? (uint16_t)dvbridge_trim_pq12(b->max_nits) : e->l10.target_min_pq;
+      e->l10.target_max_pq = b->max_code ? (uint16_t)b->max_code
+                             : b->max_nits > 0.0 ? (uint16_t)dvbridge_trim_pq12(b->max_nits)
+                                                 : e->l10.target_min_pq;
     }
     else if (b->level == 254)
     {
@@ -142,6 +151,77 @@ static void Decode(void)
             !dvbridge_trim_decode(&x, 8, 0, code),
         "decode: refused a power of 0 in level 8 (in level 2 that code is 0.5), a code over 12 bits, another level, "
         "a level 8 target of 0");
+}
+
+// 4. level 1 with level 3: <case> <level 1 min, max, avg> <level 3 min, max, avg offsets (codes)> <taken> <min,
+// max, avg expected in codes of 4095, where taken>
+static void Level3(void)
+{
+  static const struct
+  {
+    const char* name;
+    unsigned l1[3];
+    unsigned l3[3];
+    bool applied;
+    double min, max, avg;
+  } cases[] = {
+      // the decoder's: a min offset that takes the minimum below 0 with an avg offset: the avg offset taken
+      {"min-below-0-avg", {0, 3696, 1227}, {1984, 2048, 2112}, true, 0.0, 3696.0, 1227.0 + 64.0 * 4095.0 / 2048.0},
+      // the min offset alone: taken, the same values as level 1
+      {"min-below-0", {0, 3696, 1227}, {1984, 2048, 2048}, true, 0.0, 3696.0, 1227.0},
+      // a minimum that stays above 0: the sum
+      {"min-above-0", {62, 3696, 1227}, {2032, 2048, 2048}, true, 62.0 - 16.0 * 4095.0 / 2048.0, 3696.0, 1227.0},
+      // a minimum taken far below 0: 0
+      {"min-far-below-0", {62, 3696, 1227}, {1024, 2048, 2048}, true, 0.0, 3696.0, 1227.0},
+      // as before: a black shot (the maximum brought to 0) and an average above the maximum are refused
+      {"black-shot", {0, 2081, 1229}, {2048, 1007, 1434}, false, 0, 0, 0},
+      {"avg-over-max", {0, 2081, 1229}, {2048, 2048, 2600}, false, 0, 0, 0},
+      // a neutral block: taken, level 1 as it is
+      {"neutral", {62, 3696, 1227}, {2048, 2048, 2048}, true, 62.0, 3696.0, 1227.0},
+  };
+  for (size_t k = 0; k < sizeof(cases) / sizeof(*cases); ++k)
+  {
+    size_t size = 0;
+    AVDOVIMetadata* m = av_dovi_metadata_alloc(&size);
+    if (!m)
+    {
+      Check(0, "level3: no metadata");
+      return;
+    }
+    AVDOVIDmData* l1 = av_dovi_get_ext(m, 0);
+    l1->level = 1;
+    l1->l1.min_pq = (uint16_t)cases[k].l1[0];
+    l1->l1.max_pq = (uint16_t)cases[k].l1[1];
+    l1->l1.avg_pq = (uint16_t)cases[k].l1[2];
+    AVDOVIDmData* l3 = av_dovi_get_ext(m, 1);
+    l3->level = 3;
+    l3->l3.min_pq_offset = (uint16_t)cases[k].l3[0];
+    l3->l3.max_pq_offset = (uint16_t)cases[k].l3[1];
+    l3->l3.avg_pq_offset = (uint16_t)cases[k].l3[2];
+    m->num_ext_blocks = 2;
+    struct dvbridge_level1 e;
+    memset(&e, 0xA5, sizeof e);
+    const bool read = dvbridge_level1_effective(m, size, &e);
+    printf("level3 %s: read %d, level3 %d, applied %d, min %.4f max %.4f avg %.4f\n", cases[k].name, read, e.level3,
+           e.applied, e.min * 4095.0, e.max * 4095.0, e.avg * 4095.0);
+    char what[200];
+    bool ok = read && e.level3 && e.applied == cases[k].applied;
+    if (cases[k].applied)
+    {
+      ok = ok && Near(e.min * 4095.0, cases[k].min, 0.01) && Near(e.max * 4095.0, cases[k].max, 0.01) &&
+           Near(e.avg * 4095.0, cases[k].avg, 0.01) && e.min >= 0.0f;
+      snprintf(what, sizeof what, "level3 %s: taken, min %.2f max %.2f avg %.2f", cases[k].name, cases[k].min,
+               cases[k].max, cases[k].avg);
+    }
+    else
+    {
+      ok = ok && e.min == cases[k].l1[0] / 4095.0f && e.max == cases[k].l1[1] / 4095.0f &&
+           e.avg == cases[k].l1[2] / 4095.0f;
+      snprintf(what, sizeof what, "level3 %s: refused, level 1 alone", cases[k].name);
+    }
+    Check(ok, what);
+    av_free(m);
+  }
 }
 
 // 3. the reference against the decoder's tables: within 1.5 codes of 12-bit PQ (the tables hold whole codes; the
@@ -203,8 +283,16 @@ int main(void)
       {"l8-l10-over-preset-1000", 1000, {{10, 48, 600, 0.005, 0}, {8, 48, 0, 0, 2600}}, 0, 0, 0, 1},
       // a level 10 block whose maximum is not above its minimum is not read: the preset is
       {"l8-l10-invalid", 1000, {{10, 48, 0, 0.005, 0}, {8, 48, 0, 0, 2700}}, 1, 8, 2700, 1},
-      // two level 8 blocks for one target (48 and 49 are both 1000 cd/m2): none
-      {"l8-tie", 1000, {{8, 48, 0, 0, 2300}, {8, 49, 0, 0, 2400}}, 0, 0, 0, 2},
+      // two level 8 blocks for one target (48 and 49 are both 1000 cd/m2, P3 and BT.2020): the first, in either
+      // order, as the licensed decoder took it (until 2.0: none)
+      {"l8-same-target-48-first", 1000, {{8, 48, 0, 0, 2300}, {8, 49, 0, 0, 2400}}, 1, 8, 2300, 2},
+      {"l8-same-target-49-first", 1000, {{8, 49, 0, 0, 2400}, {8, 48, 0, 0, 2300}}, 1, 8, 2400, 2},
+      // a block one code under the display's peak before one at it: the first, not the nearest (as the decoder)
+      {"l8-near-before-exact", 1000,
+       {{10, 20, 0, 0.005, 0, 3078}, {10, 21, 0, 0.005, 0, 3079}, {8, 20, 0, 0, 2500}, {8, 21, 0, 0, 2600}},
+       1, 8, 2500, 2},
+      // two level 2 blocks for one target: none, as before (not measured on the decoder)
+      {"l2-tie", 1000, {{2, 1000, 0, 0, 2100}, {2, 1000, 0, 0, 2200}}, 0, 0, 0, 2},
       // a level 8 block for another display only: none
       {"l8-other", 2000, {{8, 48, 0, 0, 2300}}, 0, 0, 0, 1},
       // the neutral block: found, nothing to draw
@@ -240,6 +328,7 @@ int main(void)
   }
   Decode();
   Core();
+  Level3();
   printf("%s: %d failed\n", g_failures ? "FAILED" : "PASSED", g_failures);
   return g_failures ? 1 : 0;
 }

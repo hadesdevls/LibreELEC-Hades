@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:03:54 +0000
+Subject: [PATCH] [Hades][DVBridge] Level 8 trims and level 3 as a licensed
+ decoder takes them
+
+Two rules of the metadata mapping, changed to what a licensed Dolby Vision
+decoder was measured to do (its display management tables read back while it
+mapped test streams to 100, 1000 and 1202 cd/m2):
+
+- Of several level 8 trim blocks for the display's peak (within one code of
+  12-bit PQ), the first in the order of the metadata is taken, whatever
+  primaries its level 10 block or its preset gives, and not the nearest to
+  the peak. Films carry the presets 48 and 49 (1000 cd/m2, P3 and BT.2020)
+  together; until now such a pair gave no trim pass at all.
+- A level 3 block whose minimum offset takes the minimum below 0 is taken
+  with the minimum at 0 and its other offsets kept, instead of being refused
+  as a whole. The mapping does not read the minimum, so what changes is that
+  the average and maximum offsets of such a block are taken.
+
+Two level 2 blocks for one target still give no pass (not measured). The
+other values of level 8 stay unused: ms_weight and the saturation and hue
+vectors changed none of the decoder's tables; mid contrast and clip trim did,
+in a way two codes of each do not define.
+---
+ tools/dvbridge/dvbridge_core.h    | 11 +++++++++--
+ tools/dvbridge/dvbridge_placebo.c | 29 +++++++++++++----------------
+ tools/dvbridge/dvbridge_trims.h   | 17 ++++++++++++++---
+ 3 files changed, 36 insertions(+), 21 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 5897efcb6c14a88bc79f392db6cd98cc2682b562..cadf7d17f5346cd44c8c73267e4c94ab2a3d3516 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -316,11 +316,18 @@ struct dvbridge_reading {
+  * (6.1.9). Where they do not, the level 1 block alone is taken: Dolby's tools write a black shot of content
+  * mapping v4.0 as level 1 at the floors of v2.9 with offsets that bring it to 0, 0, 0, which 6.1.9 does not
+  * take, and libplacebo would take a maximum of 0 as no metadata at all (and map from the mastering
+- * display's peak). Only the mapping of a picture to a display reads this (dvbridge_level1_effective());
++ * display's peak). Hades: a minimum that its offset takes below 0 is the one exception, taken as 0 with the rest of
++ * the block kept, as a licensed decoder takes it (measured, 2.0: a level 3 block whose min offset of -64 took a level
++ * 1 minimum of 0 below 0, with an avg offset of +64, gave the decoder's tone table of the avg offset alone, bit for
++ * bit, mapping to 100, 1000 and 1202 cd/m2; the min offset alone left it as without level 3; where a minimum of 62
++ * stayed above 0 with an offset of -16, the offset moved the decoder's shadows). Until 2.0 the whole block was refused
++ * there.
++ * The minimum is not read by the mapping (dvbridge_display_mapping()): only whether the block is taken depends on it.
++ * Only the mapping of a picture to a display reads this (dvbridge_level1_effective());
+  * the metadata sent to a display are the RPU's, untouched. */
+ struct dvbridge_level1 {
+     bool level3;         /* the metadata have a level 3 block */
+-    bool applied;        /* ... and its offsets are added (the sums keep 6.1.9) */
++    bool applied;        /* ... and its offsets are added (the sums keep 6.1.9, the minimum taken as 0 at least) */
+     unsigned l1[3];      /* the level 1 block: min, max, avg (codes of 4095) */
+     int offset[3];       /* the level 3 block: the min, max and avg offsets in its codes, less 2048 */
+     float min, max, avg; /* PQ in [0, 1]: level 1 + level 3 where applied, else level 1 */
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 05fe1a303fdc05b6f05b7266bc8809adfbc9cf7b..8845e435818f74977ccb9b405394b98314e9aca6 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -593,14 +593,18 @@ bool dvbridge_level1_effective(const void *metadata, size_t bytes, struct dvbrid
+     out->offset[0] = (int)l3->l3.min_pq_offset - 2048;
+     out->offset[1] = (int)l3->l3.max_pq_offset - 2048;
+     out->offset[2] = (int)l3->l3.avg_pq_offset - 2048;
+-    const double mn = l1->l1.min_pq / 4095.0 + out->offset[0] / 2048.0;
++    /* Hades: a minimum that its offset takes below 0 is taken as 0, the rest of the block kept (struct
++     * dvbridge_level1: what a licensed decoder does) */
++    double mn = l1->l1.min_pq / 4095.0 + out->offset[0] / 2048.0;
++    mn = mn < 0.0 ? 0.0 : mn;
+     const double mx = l1->l1.max_pq / 4095.0 + out->offset[1] / 2048.0;
+     const double av = l1->l1.avg_pq / 4095.0 + out->offset[2] / 2048.0;
+-    if (!(0 <= mn && mn < av && av < mx && mx <= 1))
++    if (!(mn < av && av < mx && mx <= 1))
+         return true; /* ST 2094-10 6.1.9: the level 1 block alone */
+     out->applied = true;
+     /* (an offset of 0 leaves the value of level 1 as it is, bit for bit) */
+     out->min += out->offset[0] / 2048.0f;
++    out->min = out->min < 0.0f ? 0.0f : out->min;
+     out->max += out->offset[1] / 2048.0f;
+     out->avg += out->offset[2] / 2048.0f;
+     return true;
+@@ -645,12 +649,11 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+     }
+     /* Hades: where no level 2 block is for the display, a level 8 one (content mapping v4.0), its target from the
+      * level 10 block of its index or from the predefined targets that are published (dvbridge_trims.h); the same
+-     * rule of one code and of a tie. A level 2 block for the display goes first (not in metadata of content mapping
+-     * v4.0, above). */
++     * rule of one code, and of several such blocks the first in the order of the metadata, whatever their primaries
++     * (as a licensed decoder takes them, dvbridge_trims.h). A level 2 block for the display goes first (not in
++     * metadata of content mapping v4.0, above). */
+     int best8 = -1;
+     unsigned best8_target = 0;
+-    bool tie8 = false;
+-    best_distance = 2;
+     for (int i = 0; i < m->num_ext_blocks; ++i) {
+         const AVDOVIDmData *e = av_dovi_get_ext(m, i);
+         if (e->level != 8)
+@@ -673,16 +676,10 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+         if (best >= 0 && !tie)
+             continue; /* listed only: a level 2 block is for the display */
+         const unsigned distance = target > want ? target - want : want - target;
+-        if (distance > 1)
++        if (distance > 1 || best8 >= 0)
+             continue;
+-        if (best8 < 0 || distance < best_distance) {
+-            best8 = i;
+-            best8_target = target;
+-            best_distance = distance;
+-            tie8 = false;
+-        } else if (distance == best_distance) {
+-            tie8 = true;
+-        }
++        best8 = i;
++        best8_target = target;
+     }
+     const struct dvbridge_trim listed = *out;
+     if (best >= 0 && !tie) {
+@@ -693,7 +690,7 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+             out->level = 2;
+         else
+             *out = (struct dvbridge_trim){0};
+-    } else if (best8 >= 0 && !tie8) {
++    } else if (best8 >= 0) {
+         const AVDOVIDmData *e = av_dovi_get_ext(m, best8);
+         const unsigned code[5] = {e->l8.trim_slope, e->l8.trim_offset, e->l8.trim_power,
+                                   e->l8.trim_chroma_weight, e->l8.trim_saturation_gain};
+diff --git a/tools/dvbridge/dvbridge_trims.h b/tools/dvbridge/dvbridge_trims.h
+index 4564ae7374eb5fe60ba0f97998450e0f25522cc3..8276ec1cacd43e17dc722336ef3219ea6f23e986 100644
+--- a/tools/dvbridge/dvbridge_trims.h
++++ b/tools/dvbridge/dvbridge_trims.h
+@@ -54,8 +54,9 @@
+  * document"), so a pass is used only for the display it was made for: the block whose target_max_PQ
+  * is the display's peak in 12-bit PQ, to within one code (what the rounding of a peak in cd/m2 to a
+  * code is). With no such block the picture is mapped as it was before, bit for bit. (The licensed decoder applied a
+- * single level 2 block in full while it mapped to 1202 cd/m2 whether the block was for 1202 or for 4000 cd/m2; how
+- * it chooses among several blocks was not read, so the pass keeps to the block for the display.) Dolby documents
++ * single level 2 block in full while it mapped to 1202 cd/m2 whether the block was for 1202 or for 4000 cd/m2; with
++ * several level 8 blocks it took the first of them, whatever its target, as below; the pass keeps to the blocks for
++ * the display.) Dolby documents
+  * that its own display management and grading tools interpolate trims for targets in between (its
+  * UHD Blu-ray authoring guide, and the "Interpolate" function of its grading guide), but does not
+  * publish how; no standard defines it. A linear blend of the five codes in PQ, as other builds make
+@@ -85,7 +86,17 @@
+  * 100 cd/m2 one of the decoder's chroma tables was the same for a level 8 saturation gain as for a level 2 one of
+  * the same code; at 1202 a neutral level 8 block itself changed two words of one, and the two did not agree; the
+  * chroma weight's agreed at neither: not verified). The other values of level 8 (ms_weight, target_mid_contrast,
+- * clip_trim and the six saturation and six hue vectors) have no public definition at all and are not applied. Where
++ * clip_trim and the six saturation and six hue vectors) have no public definition at all and are not applied (the
++ * decoder, measured in 2.0 with one of them moved at a time in a block for its target: ms_weight 3072 and a saturation
++ * or a hue vector moved by 64 changed none of its tables, registers or composer at any of the three targets; a
++ * target_mid_contrast or a clip_trim moved by 512 either way moved its tone table, about the scene's average and in
++ * the highlights, which two codes of each do not define). Of several level 8 blocks for the display's peak (to
++ * within the one code), the first in the order of the metadata is taken, whatever primaries its level 10 block or
++ * its preset gives, and not the nearest to the peak: what the decoder took (measured in 2.0: of two blocks of one
++ * target, indices 20 and 21 with level 10 blocks of DCI-P3, BT.2020 or BT.709 primaries, or the presets 48 and 49 of
++ * 1000 cd/m2, P3 and BT.2020, in either order, its tables were those of the first block alone, bit for bit, at 100,
++ * 1000 and 1202 cd/m2, including at 1202 a block of custom primaries that were the display's own; and of a block one
++ * code under the peak before one at it, the first). Until 2.0 two such blocks gave no pass. Where
+  * the metadata are of content mapping v4.0 (they carry a level 254 block), the decoder took no level 2 block (one
+  * for the target, with no level 8 block, changed nothing at any of the three targets), and nor does this pass: there
+  * only level 8 gives it. Elsewhere a level 2 block for the display goes first.

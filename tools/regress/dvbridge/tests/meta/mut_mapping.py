@@ -15,7 +15,7 @@ MUTANTS = [
      [('    out->offset[1] = (int)l3->l3.max_pq_offset - 2048;', '    out->offset[1] = (int)l3->l3.max_pq_offset - 1948;')],
      'level3', '-', 'the maximum offset of level 3 read 100 codes off: a neutral level 3 changes the mapping'),
     ('l3-no-guard', 'tools/dvbridge/dvbridge_placebo.c',
-     [('    if (!(0 <= mn && mn < av && av < mx && mx <= 1))\n        return true; /* ST 2094-10 6.1.9: the level 1 block alone */',
+     [('    if (!(mn < av && av < mx && mx <= 1))\n        return true; /* ST 2094-10 6.1.9: the level 1 block alone */',
        '    if (false)\n        return true; /* ST 2094-10 6.1.9: the level 1 block alone */')],
      'level3', '-', 'level 3 taken where ST 2094-10 6.1.9 refuses it (a black shot)'),
 ]
