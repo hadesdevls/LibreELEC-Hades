@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:37:13 +0000
+Subject: [PATCH] [Hades][PowerManager] Take the screen saver off when the
+ system wakes
+
+OnSleep() stops the timer of the screen saver, and OnWake() started it
+again only on macOS and Windows. On Linux the screen saver that was on
+when the system went to sleep (the dimmer, black) stayed on after the
+wake until a key that Kodi sees was pressed, and a system woken by a key
+or a command that Kodi does not see (the one that woke the PC, a command
+of CEC) came back dimmed. And with the timer stopped, the screen saver
+never came again over a paused video until then.
+
+On Linux, OnWake() now takes off the screen saver and a display that
+Kodi turned off (WakeUpScreenSaverAndDPMS(): as a key of the user
+would; a screen saver with a lock asks for it, and a display turned off
+by hand stays off), once the output is back, and starts the timer of
+the screen saver again from zero, before the player state is restored:
+with a paused video the screen saver comes back after its time, never
+at once.
+---
+ xbmc/powermanagement/PowerManager.cpp | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/xbmc/powermanagement/PowerManager.cpp b/xbmc/powermanagement/PowerManager.cpp
+index d86964414f3bbccfe41132f6138fb4e185b7a658..954e3f37a587800e0378098ebdacac1bc59da30b 100644
+--- a/xbmc/powermanagement/PowerManager.cpp
++++ b/xbmc/powermanagement/PowerManager.cpp
+@@ -266,6 +266,15 @@ void CPowerManager::OnWake()
+ #endif
+   }
+   appPower->ResetScreenSaver();
++#else
++  // Hades: the screen saver that was on when the system went to sleep (the dimmer, black) is taken
++  // off, and a display that Kodi turned off (not by hand) is turned on: the system woke, most often
++  // by a key or a command that Kodi does not see (the one that woke the PC, a command of CEC). As a
++  // key of the user would: a screen saver with a lock asks for it. Its timer, stopped by OnSleep(),
++  // starts again from zero: with a paused video the screen saver comes back after its time, as it
++  // would have before the sleep, never at once.
++  appPower->WakeUpScreenSaverAndDPMS();
++  appPower->ResetScreenSaver();
+ #endif
+ 
+   CServiceBroker::GetActiveAE()->Resume();
