@@ -366,7 +366,9 @@
 #             of the timeline on a connection of its own there (onecon_src_check.py); and a disc image read for
 #             30 s where its address redirected to, without asking the address again, and the address asked
 #             where that fails (knownredirect_test.cpp: FindRecentRedirect() of HttpSourceMemory.cpp;
-#             knownredirect_src_check.py: CCurlFile)
+#             knownredirect_src_check.py: CCurlFile); what the memory of the addresses learns of an address taken
+#             again by a request with the same credentials only, by their fingerprint (knownredirect_test.cpp,
+#             credentials_test.cpp, credentials_src_check.py)
 #   discimage (2.0) a disc image that an address of the internet led to, opened by the stream factory as one on a
 #             disk: the factory once more with where the address leads, whose own branch of a disc image takes it
 #             (fix/discimage_src_check.py), with its mutants
@@ -2843,7 +2845,8 @@ STAGES="$STAGES mode48"
 
 # (2.0) what the debug log writes of a request, and the options of an address kept for that address: utils/LogPrivacy.h
 # and filesystem/OptionHeaders.h (netprivacy/netprivacy_test.cpp); where CCurlFile, CDVDDemuxFFmpeg and CWebServer take
-# them, in the source (netprivacy/netprivacy_src.py); and their mutants
+# them, in the source (netprivacy/netprivacy_src.py); Kodi's user agent, in full or minimal as the user chose it
+# (utils/UserAgent.h in netprivacy_test.cpp, its readers and its setting in netprivacy_src.py); and their mutants
 eval "build_before_netprivacy() $(declare -f build | tail -n +2)"
 build() {
   case $1 in

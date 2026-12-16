@@ -10,9 +10,14 @@ options is logged through LOG_PRIVACY. CDVDDemuxFFmpeg logs the values of cookie
 CWebServer the address and the arguments of a request without their values, the values of the headers of a request
 and of an answer through it, and no longer the headers of the request as those of the answer; libcurl's debug callback
 writes the headers sent and received through it, and Kodi's log of FFmpeg the messages of its HTTP protocol that carry
-headers. One line per check,
+headers. (2.0) Kodi's user agent: the full one as Kodi has always written it (CSysInfo::GetFullUserAgent(), the body of
+Kodi's GetUserAgent() byte for byte), or its minimal form where the user chose it (network.hadesminimaluseragent, off
+by default), read at each request by CCurlFile, the demuxer of FFmpeg and the RSS reader and given to add-ons as it is;
+the setting and its strings, translated in Estuary. One line per check,
 "ok: <check>" or "FAIL: <check>: <why>", then NETPRIVACY-SRC PASSED or NETPRIVACY-SRC FAILED (n). Each mutant of
 mutants.py that names this check takes one rule out, and the check of that rule must fail."""
+import hashlib
+import os
 import re
 import sys
 
@@ -81,7 +86,7 @@ check('curl-option-headers-of-the-address',
       'a header of the options is set for good (SetRequestHeader()) and not as the address\'s (COptionHeaders)')
 check('curl-cookie-of-options-noted', len(re.findall(r'SetCookie\(value\);\s+m_cookieOfOptions = true;', parse)) == 1,
       'the cookie of the options is not noted as theirs')
-cred = body(curl, 'void CCurlFile::TakeCredentialsFor(const std::string& url)')
+cred = body(curl, 'void CCurlFile::TakeCredentialsFor(const std::string& url, const std::string& fingerprint)')
 check('curl-credentials-of-the-address',
       cred != '' and 'SetRequestHeader(' not in cred and 'm_optionHeaders.Set(m_requestheaders,' in cred and
       re.search(r'SetCookie\(value\);\s+m_cookieOfOptions = true;', cred) is not None,
@@ -165,6 +170,85 @@ check('webserver-added-headers-masked',
 check('cmake-lists', re.search(r'^\s+LogPrivacy\.h$', read('xbmc/utils/CMakeLists.txt'), re.M) is not None and
       re.search(r'^\s+OptionHeaders\.h$', read('xbmc/filesystem/CMakeLists.txt'), re.M) is not None,
       'LogPrivacy.h or OptionHeaders.h is not in the headers of its folder')
+
+# ---- (2.0) the user agent: in full as Kodi has always written it, or minimal where the user chose it
+# (the body of Kodi's CSysInfo::GetUserAgent() as Kodi has it, piers d3c8102: where Kodi changes it, it is read, and its
+# hash taken again)
+FULL_SHA256 = '74d6f1903da80317ab3f21206e485049c3068a4c92038e822cb8e400a7c9a0d7'
+si = read('xbmc/utils/SystemInfo.cpp')
+full = body(si, 'std::string CSysInfo::GetFullUserAgent()')
+check('useragent-full-as-always', hashlib.sha256(full.encode('utf-8')).hexdigest() == FULL_SHA256 and
+      'static std::string GetFullUserAgent();' in read('xbmc/utils/SystemInfo.h'),
+      'the full user agent is not the one Kodi has always written, byte for byte')
+ua = body(si, 'std::string CSysInfo::GetUserAgent()')
+check('useragent-chosen-at-each-request',
+      'bool minimal = false;' in ua and 'settings && settings->IsLoaded()' in ua and
+      'minimal = settings->GetBool(CSettings::SETTING_NETWORK_HADESMINIMALUSERAGENT);' in ua and
+      'return KODI::UTILS::USER_AGENT::Choose(GetFullUserAgent(), minimal);' in ua and 'static' not in ua and
+      '#include "utils/UserAgent.h"' in si,
+      'GetUserAgent() does not give the full user agent or its minimal form as the setting says at each call')
+READERS = {'xbmc/filesystem/CurlFile.cpp':
+           '    g_curlInterface.easy_setopt(h, CURLOPT_USERAGENT, CSysInfo::GetUserAgent().c_str());\n',
+           'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp':
+           '      av_dict_set(&options, "user_agent", CSysInfo::GetUserAgent().c_str(), 0);\n',
+           'xbmc/utils/RssReader.cpp': '    http->SetUserAgent(CSysInfo::GetUserAgent());\n'}
+check('useragent-readers-as-chosen',
+      all(text in read(rel) and '#include "utils/SystemInfo.h"' in read(rel) for rel, text in READERS.items()),
+      'CCurlFile, the demuxer of FFmpeg or the RSS reader does not take the user agent as chosen at each request')
+cached = []
+for root, _, files in os.walk(os.path.join(K, 'xbmc')):
+    for f in files:
+        if f.endswith(('.cpp', '.h')) and f not in ('AdvancedSettings.cpp', 'AdvancedSettings.h'):
+            with open(os.path.join(root, f), encoding='utf-8', errors='replace') as src:
+                if re.search(r'(->|\.)m_userAgent\b', src.read()):
+                    cached.append(os.path.relpath(os.path.join(root, f), K))
+check('useragent-none-from-the-start', not cached,
+      'the user agent of the start (the advanced settings) is read in %s' % cached)
+check('useragent-add-ons-as-chosen',
+      'return CSysInfo::GetUserAgent();' in read('xbmc/interfaces/legacy/ModuleXbmc.cpp') and
+      'const std::string string{CSysInfo::GetUserAgent()};' in
+      body(read('xbmc/addons/interfaces/Network.cpp'), 'char* Interface_Network::get_user_agent(void* kodiBase)'),
+      'add-ons (xbmc.getUserAgent(), kodi::network::GetUserAgent()) are not given the user agent as chosen')
+xml = read('system/settings/settings.xml')
+check('useragent-setting-off-by-default',
+      xml.count('"network.hadesminimaluseragent"') == 1 and
+      re.search(r'<setting id="network.hadesminimaluseragent" type="boolean" label="63154" help="63155">\s*'
+                r'<level>\d</level>\s*<default>false</default>\s*<control type="toggle" />\s*</setting>', xml) and
+      'static constexpr auto SETTING_NETWORK_HADESMINIMALUSERAGENT = "network.hadesminimaluseragent";' in
+      read('xbmc/settings/Settings.h'),
+      'the setting of the minimal user agent is not there once, off by default')
+check('useragent-strings-mapped',
+      'if (labelId >= 63150 && labelId <= 63155)\n    return CGUIUtils::GetHadesString(labelId, labelId - 5350);' in
+      read('xbmc/settings/dialogs/GUIDialogSettingsBase.cpp'),
+      'the label and the help of the setting are not taken from Estuary')
+
+
+def entry(text, ctx):
+    found = re.search(r'msgctxt "#%s"\nmsgid "((?:[^"\\]|\\.)*)"\nmsgstr "((?:[^"\\]|\\.)*)"\n' % ctx, text)
+    return found.groups() if found else None
+
+
+core = read('addons/resource.language.en_gb/resources/strings.po')
+label, help_ = entry(core, '63154'), entry(core, '63155')
+est = os.path.join(K, 'addons/skin.estuary/language')
+langs, bad = [], []
+for d in sorted(os.listdir(est)):
+    with open(os.path.join(est, d, 'strings.po'), encoding='utf-8') as po:
+        text = po.read()
+    if 'msgctxt "#57803"\n' not in text:
+        continue
+    langs.append(d)
+    lab, hlp = entry(text, '57804'), entry(text, '57805')
+    english = d == 'resource.language.en_gb'
+    if not (lab and hlp and label and help_ and lab[0] == label[0] and hlp[0] == help_[0] and
+            bool(lab[1]) != english and bool(hlp[1]) != english):
+        bad.append(d)
+check('useragent-strings-translated',
+      label is not None and help_ is not None and label[0] != '' and help_[0] != '' and len(langs) >= 72 and not bad,
+      'the strings of the setting are not in the core, or not translated in every language of Estuary that has the '
+      'strings of Hades (%d languages; %s)' % (len(langs), bad))
+check('useragent-cmake', re.search(r'^\s+UserAgent\.h$', read('xbmc/utils/CMakeLists.txt'), re.M) is not None,
+      'UserAgent.h is not in the headers of its folder')
 
 print('NETPRIVACY-SRC PASSED' if fails == 0 else 'NETPRIVACY-SRC FAILED (%d)' % fails)
 sys.exit(0 if fails == 0 else 1)

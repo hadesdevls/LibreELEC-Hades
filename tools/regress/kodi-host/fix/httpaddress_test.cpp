@@ -91,13 +91,14 @@ int main()
         CHttpSourceMemory::Key(written) + " / " + CHttpSourceMemory::Key(reported));
   // an address that is not a redirect is not remembered as one to itself
   CHttpSourceMemory::Clear();
-  CHttpSourceMemory::RememberRedirect(written, reported, "video/mp2t");
-  Check("no-redirect-to-itself", !CHttpSourceMemory::FindByOrigin(written, std::chrono::seconds(30)).has_value(),
+  CHttpSourceMemory::RememberRedirect(written, reported, "video/mp2t", "");
+  Check("no-redirect-to-itself",
+        !CHttpSourceMemory::FindByOrigin(written, std::chrono::seconds(30), "").has_value(),
         "a redirect from the address to its own encoded form was kept");
   // a redirect learned from the address as it is written is found by the one libcurl reports, and back
-  CHttpSourceMemory::RememberRedirect(written, "http://cdn.example:8081/f/x.ts?t=1", "video/mp2t");
-  const auto byReported = CHttpSourceMemory::FindByOrigin(reported, std::chrono::seconds(30));
-  const auto target = CHttpSourceMemory::FindByTarget("http://cdn.example:8081/f/x.ts?t=1");
+  CHttpSourceMemory::RememberRedirect(written, "http://cdn.example:8081/f/x.ts?t=1", "video/mp2t", "");
+  const auto byReported = CHttpSourceMemory::FindByOrigin(reported, std::chrono::seconds(30), "");
+  const auto target = CHttpSourceMemory::FindByTarget("http://cdn.example:8081/f/x.ts?t=1", "");
   Check("redirect-found-either-way",
         byReported.has_value() && byReported->target == "http://cdn.example:8081/f/x.ts?t=1" &&
             target.has_value() && target->origin == reported,

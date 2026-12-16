@@ -6,11 +6,15 @@
  * Authorization and Cookie; where a redirect sends it to another server (another scheme, host or port, as libcurl
  * compares them before it sends credentials on a redirect), the address it led to gets its other options (the user
  * agent, the referer, the headers of the add-on) and not the credentials, which are kept for the first address (2.0:
- * that address as CCurlFile asks for it, AddressAsAsked(), and no other address of its server); on the same server,
- * all of it. Prints one line a check, "FAIL: <check>: <what>" for each failed one, and "ALL PASSED: <n> of <n>".
+ * that address as CCurlFile asks for it, AddressAsAsked(), and no other address of its server; and for the same
+ * credentials only, by their fingerprint, FingerprintOf(): a request for that address with other credentials, another
+ * session, never gets them); on the same server, all of it. The fingerprint is the same for the same credentials
+ * however the address is written, another for any other, none without credentials, and it is not the credentials.
+ * Prints one line a check, "FAIL: <check>: <what>" for each failed one, and "ALL PASSED: <n> of <n>".
  */
 #include "filesystem/CredentialOrigin.h"
 #include "filesystem/HttpSourceMemory.h"
+#include "utils/Digest.h"
 
 #include <cstdio>
 #include <string>
@@ -34,9 +38,9 @@ void Check(const char* name, bool ok, const std::string& what)
   }
 }
 
-std::string Kept(const std::string& address)
+std::string Kept(const std::string& address, const std::string& fingerprint)
 {
-  const auto kept = CHttpSourceMemory::FindCredentials(address);
+  const auto kept = CHttpSourceMemory::FindCredentials(address, fingerprint);
   return kept.has_value() ? *kept : "(none)";
 }
 
@@ -77,21 +81,24 @@ int main()
     const bool left = CarryOver(from, to);
     Check("same-server-carries-all",
           !left && to.GetProtocolOptions() == OPTIONS && to.GetUserName() == "user" &&
-              to.GetPassWord() == "secret" && Kept(AddressAsAsked(from)) == "(none)",
+              to.GetPassWord() == "secret" && Kept(AddressAsAsked(from), FingerprintOf(from)) == "(none)",
           to.Get() + (left ? " (said left out)" : ""));
   }
 
   {
     CHttpSourceMemory::Clear();
     const CURL from("https://user:secret@api.example/play/1|" + OPTIONS);
+    const std::string session = FingerprintOf(from);
     CURL to("https://cdn.other/t/abcdef/movie.iso");
     const bool left = CarryOver(from, to);
     Check("other-host-leaves-credentials-out",
           left && to.GetProtocolOptions() == WITHOUT && to.GetUserName().empty() && to.GetPassWord().empty() &&
-              Kept("https://api.example/play/1") == from.Get() && Kept(AddressAsAsked(to)) == "(none)" &&
-              Kept("https://api.example/play/2") == "(none)" && Kept("https://api.example:443") == "(none)",
-          to.Get() + ", kept for https://api.example/play/1: " + Kept("https://api.example/play/1") +
-              ", for another address of its server: " + Kept("https://api.example/play/2"));
+              Kept("https://api.example/play/1", session) == from.Get() &&
+              Kept(AddressAsAsked(to), session) == "(none)" &&
+              Kept("https://api.example/play/2", session) == "(none)" &&
+              Kept("https://api.example:443", session) == "(none)",
+          to.Get() + ", kept for https://api.example/play/1: " + Kept("https://api.example/play/1", session) +
+              ", for another address of its server: " + Kept("https://api.example/play/2", session));
   }
 
   {
@@ -112,22 +119,23 @@ int main()
     CURL to("https://cdn.other/movie.iso");
     const bool left = CarryOver(from, to);
     Check("no-credentials-carries-the-options",
-          !left && to.GetProtocolOptions() == "User-Agent=Kodi&Referer=r" &&
-              Kept("https://api.example/play/1") == "(none)",
+          !left && to.GetProtocolOptions() == "User-Agent=Kodi&Referer=r" && FingerprintOf(from).empty() &&
+              Kept("https://api.example/play/1", FingerprintOf(from)) == "(none)",
           to.Get() + (left ? " (said left out)" : ""));
   }
 
   {
     CHttpSourceMemory::Clear();
+    const std::string session = CHttpSourceMemory::Fingerprint("cookie:1:x\n");
     for (int i = 0; i <= static_cast<int>(CHttpSourceMemory::MAX_CREDENTIALS); i++)
-      CHttpSourceMemory::RememberCredentials("https://s" + std::to_string(i) + ".example/",
+      CHttpSourceMemory::RememberCredentials("https://s" + std::to_string(i) + ".example/", session,
                                              "https://s" + std::to_string(i) + ".example/|cookie=" +
                                                  std::to_string(i));
-    CHttpSourceMemory::RememberCredentials("https://s5.example/", "https://s5.example/|cookie=new");
+    CHttpSourceMemory::RememberCredentials("https://s5.example/", session, "https://s5.example/|cookie=new");
     Check("kept-credentials-bounded-and-latest",
-          Kept("https://s0.example/") == "(none)" && Kept("https://s1.example/") != "(none)" &&
-              Kept("https://s5.example/") == "https://s5.example/|cookie=new",
-          "s0: " + Kept("https://s0.example/") + ", s5: " + Kept("https://s5.example/"));
+          Kept("https://s0.example/", session) == "(none)" && Kept("https://s1.example/", session) != "(none)" &&
+              Kept("https://s5.example/", session) == "https://s5.example/|cookie=new",
+          "s0: " + Kept("https://s0.example/", session) + ", s5: " + Kept("https://s5.example/", session));
   }
 
   // (2.0) two addresses of one server, each with credentials of its own, both led to another server: each keeps
@@ -141,9 +149,11 @@ int main()
     const bool leftFirst = CarryOver(first, toFirst);
     const bool leftSecond = CarryOver(second, toSecond);
     Check("each-address-keeps-its-own",
-          leftFirst && leftSecond && Kept("https://api.example/play/1") == first.Get() &&
-              Kept("https://api.example/play/2") == second.Get() && Kept("https://api.example/play/3") == "(none)",
-          "play/1: " + Kept("https://api.example/play/1") + ", play/2: " + Kept("https://api.example/play/2"));
+          leftFirst && leftSecond && Kept("https://api.example/play/1", FingerprintOf(first)) == first.Get() &&
+              Kept("https://api.example/play/2", FingerprintOf(second)) == second.Get() &&
+              Kept("https://api.example/play/3", FingerprintOf(first)) == "(none)",
+          "play/1: " + Kept("https://api.example/play/1", FingerprintOf(first)) +
+              ", play/2: " + Kept("https://api.example/play/2", FingerprintOf(second)));
   }
 
   // (2.0) the address as CCurlFile asks for it (ParseAndCorrectUrl()): the scheme translated, no options, no user
@@ -160,12 +170,70 @@ int main()
           dav + ", " + token + ", " + password);
     CHttpSourceMemory::Clear();
     const CURL from("davs://user:pw@nas.local/a b.iso|Cookie=s%3D1");
+    const std::string session = FingerprintOf(from);
     CURL to("https://cdn.other/a.iso");
     CarryOver(from, to);
     Check("kept-for-the-address-asked",
-          Kept("https://nas.local/a%20b.iso") == from.Get() && Kept("https://nas.local/a b.iso") == from.Get() &&
-              Kept("davs://user:pw@nas.local/a b.iso") == "(none)",
-          Kept("https://nas.local/a%20b.iso"));
+          Kept("https://nas.local/a%20b.iso", session) == from.Get() &&
+              Kept("https://nas.local/a b.iso", session) == from.Get() &&
+              Kept("davs://user:pw@nas.local/a b.iso", session) == "(none)",
+          Kept("https://nas.local/a%20b.iso", session));
+  }
+
+  // ---- (2.0) the fingerprint of the credentials of an address: what the memory keeps in their place
+  {
+    const std::string one = FingerprintOf(CURL("https://u:p@api.example/play/1|Authorization=Bearer%20tok1&"
+                                               "User-Agent=a&cookie=sid%3D42"));
+    const std::string same = FingerprintOf(CURL("https://u:p@cdn.other/other.iso|!Cookie=sid=42&Referer=r&"
+                                                "!authorization=Bearer+tok1"));
+    Check("fingerprint-same-credentials", !one.empty() && one == same,
+          "the same user, password, Authorization and cookie, written otherwise, give two fingerprints");
+    const std::string tok2 = FingerprintOf(CURL("https://u:p@api.example/play/1|Authorization=Bearer%20tok2&"
+                                                "cookie=sid%3D42"));
+    const std::string user2 = FingerprintOf(CURL("https://u2:p@api.example/play/1|Authorization=Bearer%20tok1&"
+                                                 "cookie=sid%3D42"));
+    const std::string asCookie = FingerprintOf(CURL("https://api.example/x|Cookie=x"));
+    const std::string asAuthorization = FingerprintOf(CURL("https://api.example/x|Authorization=x"));
+    const std::string userAb = FingerprintOf(CURL("https://ab@api.example/x"));
+    const std::string userAPasswordB = FingerprintOf(CURL("https://a:b@api.example/x"));
+    Check("fingerprint-other-credentials",
+          one != tok2 && one != user2 && asCookie != asAuthorization && userAb != userAPasswordB &&
+              !tok2.empty() && !user2.empty() && !asCookie.empty() && !userAb.empty(),
+          "other credentials give the same fingerprint");
+    const CURL none("https://api.example/play/1|User-Agent=Kodi&X-Api-Key=k&Referer=r");
+    Check("fingerprint-none-without-credentials", CredentialsOf(none).empty() && FingerprintOf(none).empty(),
+          "'" + CredentialsOf(none) + "'");
+    const CURL secret("https://api.example/play/1|Authorization=Bearer%20secret123");
+    const std::string fingerprint = FingerprintOf(secret);
+    Check("fingerprint-is-not-the-credentials",
+          fingerprint.find("secret123") == std::string::npos && fingerprint != CredentialsOf(secret) &&
+              fingerprint != KODI::UTILITY::CDigest::Calculate(KODI::UTILITY::CDigest::Type::SHA256,
+                                                               CredentialsOf(secret)),
+          "the fingerprint shows the credentials, or is their digest alone (no key of this run)");
+  }
+
+  // (2.0) credentials kept for an address are taken by a request with the same credentials only
+  {
+    CHttpSourceMemory::Clear();
+    const CURL a("https://api.example/play/1|Authorization=Bearer%20a");
+    const CURL b("https://api.example/play/1|Authorization=Bearer%20b");
+    CURL toA("https://cdn.other/t/a/movie.iso");
+    CarryOver(a, toA);
+    Check("kept-for-its-session-only",
+          Kept("https://api.example/play/1", FingerprintOf(a)) == a.Get() &&
+              Kept("https://api.example/play/1", FingerprintOf(b)) == "(none)" &&
+              Kept("https://api.example/play/1", "") == "(none)",
+          "another session: " + Kept("https://api.example/play/1", FingerprintOf(b)));
+    CURL toB("https://cdn.other/t/b/movie.iso");
+    CarryOver(b, toB);
+    Check("kept-for-each-session",
+          Kept("https://api.example/play/1", FingerprintOf(a)) == a.Get() &&
+              Kept("https://api.example/play/1", FingerprintOf(b)) == b.Get(),
+          Kept("https://api.example/play/1", FingerprintOf(a)) + ", " +
+              Kept("https://api.example/play/1", FingerprintOf(b)));
+    CHttpSourceMemory::RememberCredentials("https://x.example/a", "", "https://x.example/a|cookie=1");
+    Check("kept-never-without-fingerprint", Kept("https://x.example/a", "") == "(none)",
+          Kept("https://x.example/a", ""));
   }
 
   if (g_failed == 0)

@@ -5,7 +5,8 @@
 # ago, without asking the address again (CCurlFile::TakeKnownRedirect(); knownredirect_test.cpp runs the rule of the
 # memory it takes it from, CHttpSourceMemory::FindRecentRedirect()).
 # - Only for a disc image of HTTP or HTTPS (CURL::IsDiscImage()), for 30 s (KNOWN_REDIRECT_AGE), and the credentials
-#   of the address stay with its own server: TakeKnownRedirect() changes m_url and not m_credentialsOrigin.
+#   of the address stay with its own server: TakeKnownRedirect() changes m_url and not m_credentialsOrigin; (2.0)
+#   and only where the address was asked with the same credentials (m_fingerprint, credentials_src_check.py).
 # - Open(), Stat() and Exists() take it before their request; ProbeTarget(), which is asked where an address leads,
 #   does not.
 # - Where it does not answer (any failure: a refusal, another error of HTTP, no connection), the address itself is
@@ -64,7 +65,7 @@ first = re.search(r'if \((.*?)\)\n    return false;', take, re.S)
 need(first and 'm_knownRedirectOff' in first.group(1) and 'url.IsProtocol("http")' in first.group(1) and
      'url.IsProtocol("https")' in first.group(1) and '!url.IsDiscImage()' in first.group(1),
      'TakeKnownRedirect() takes an address for other files than disc images of HTTP, or with the shortcut off')
-need('CHttpSourceMemory::FindRecentRedirect(m_url, KNOWN_REDIRECT_AGE)' in take and 'm_url = known->target;' in take,
+need('CHttpSourceMemory::FindRecentRedirect(m_url, KNOWN_REDIRECT_AGE, m_fingerprint)' in take and 'm_url = known->target;' in take,
      'TakeKnownRedirect() does not take the recent redirect of the address as m_url')
 need('m_credentialsOrigin' not in take and 'TakeCredentialsFor' not in take,
      'TakeKnownRedirect() moves the credentials of the address to the server it led to')

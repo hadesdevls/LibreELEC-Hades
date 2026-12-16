@@ -6,10 +6,13 @@
 // lines of HTTP of libcurl and FFmpeg) and the headers that the options of an address set in a CCurlFile
 // (filesystem/OptionHeaders.h), as CCurlFile uses them: an address with
 // Authorization or an API key in its options, then another address on the same file; a header that the user of the
-// file sets; a file cleared by its user; the same address opened again. One line per check, "ok: <check>" or
+// file sets; a file cleared by its user; the same address opened again. (2.0) Kodi's user agent (utils/UserAgent.h):
+// the full one as it is with the setting off, and with it on, its name, version and platform alone, for the user agent
+// of Kodi on each platform; one not written so as it is. One line per check, "ok: <check>" or
 // "FAIL: <check>: <why>", then "ALL PASSED: <n> of <n>" or "FAILED (<n>)".
 #include "filesystem/OptionHeaders.h"
 #include "utils/LogPrivacy.h"
+#include "utils/UserAgent.h"
 
 #include <cstdio>
 #include <map>
@@ -166,6 +169,31 @@ int main()
     headers["X-User"] = "u";
     options.Undo(headers);
     Check(headers == Headers{{"X-User", "u"}}, "a second Undo() changes nothing", Show(headers));
+  }
+
+  // ---- (2.0) Kodi's user agent: in full, or minimal where the user chose it
+  {
+    namespace UA = KODI::UTILS::USER_AGENT;
+    const std::string full = "Kodi/22.0 (X11; Linux x86_64) LibreELEC/13.0 App_Bitness/64 "
+                             "Version/22.0-ALPHA1-Git:20261201-abcdef0123";
+    Check(UA::Choose(full, false) == full, "user agent off: the full one, byte for byte", UA::Choose(full, false));
+    const std::string minimal = UA::Choose(full, true);
+    Check(minimal == "Kodi/22.0 (X11; Linux x86_64)", "user agent on: Kodi, its version and the platform", minimal);
+    Check(minimal.find("LibreELEC") == std::string::npos && minimal.find("13.0") == std::string::npos &&
+              minimal.find("Version/") == std::string::npos && minimal.find("Git:") == std::string::npos &&
+              minimal.find("App_Bitness") == std::string::npos,
+          "user agent on: neither the system nor the build", minimal);
+    const std::string windows = "Kodi/22.0 (Windows NT 10.0; Win64; x64) App_Bitness/64 Version/22.0-ALPHA1";
+    const std::string android = "Kodi/22.0 (Linux; Android 12; SHIELD Android TV Build/SQ3A) Android/12.0.0 "
+                                "Sys_CPU/aarch64 App_Bitness/64 Version/22.0-ALPHA1";
+    Check(UA::Minimal(windows) == "Kodi/22.0 (Windows NT 10.0; Win64; x64)" &&
+              UA::Minimal(android) == "Kodi/22.0 (Linux; Android 12; SHIELD Android TV Build/SQ3A)",
+          "user agent on: the platform of Kodi on other systems as Kodi writes it",
+          UA::Minimal(windows) + " / " + UA::Minimal(android));
+    Check(UA::Minimal("Kodi/22.0") == "Kodi/22.0" && UA::Minimal("Kodi 22.0 (X11) x") == "Kodi 22.0 (X11) x" &&
+              UA::Minimal("Kodi/22.0 (X11; Linux") == "Kodi/22.0 (X11; Linux" && UA::Minimal("").empty(),
+          "a user agent not written as Kodi writes its own: as it is",
+          UA::Minimal("Kodi 22.0 (X11) x") + " / " + UA::Minimal("Kodi/22.0 (X11; Linux"));
   }
 
   if (failed)
