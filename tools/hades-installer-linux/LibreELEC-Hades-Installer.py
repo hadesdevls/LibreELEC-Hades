@@ -225,11 +225,13 @@ def say(text=''):
 
 
 # The log, as the installer for Windows keeps it (Model.cs, Log): LibreELEC-Hades-Installer.log next to this program, or
-# in the current folder where it cannot be written there; a line, with the time, for each thing done to a drive and each
-# download, in English (it is for a report). Run by root for someone (sudo), a log that root makes is theirs. A name there
-# that is a link, or a file that is not a plain one with one name, is not written: root would write where it leads.
+# in the current folder where it cannot be written there; a line, with the time, for each thing done to a drive, each
+# download and each check of a file (verify: the reasons of what it found), in English (it is for a report). Run by root
+# for someone (sudo), a log that root makes is theirs. A name there that is a link, or a file that is not a plain one
+# with one name, is not written: root would write where it leads.
 LOG_NAME = 'LibreELEC-Hades-Installer.log'
 _LOG = []
+_LOG_PATH = []
 
 
 def log_open(folders=None):
@@ -253,7 +255,7 @@ def log_open(folders=None):
                 pass
         for old in _LOG:
             os.close(old)
-        _LOG[:] = [fd]
+        _LOG[:], _LOG_PATH[:] = [fd], [path]
         return path
     return None
 
@@ -265,6 +267,13 @@ def log(text):
             os.write(_LOG[0], (time.strftime('%Y-%m-%d %H:%M:%S') + '  ' + text + '\n').encode('utf-8', 'replace'))
         except OSError:
             pass
+
+
+def log_says_why():
+    '''That the log says why something cannot be done (the reason, in English, went there), in the language of the
+    person; empty where no log is open.'''
+    # Translators: {0} is the path of the log of the installer (a file LibreELEC-Hades-Installer.log)
+    return F('The log, {0}, says why.', _LOG_PATH[0]) if _LOG and _LOG_PATH else ''
 
 
 def ask(prompt):
@@ -455,12 +464,34 @@ class Origin:
     '''What the check of a file against the signed list of its release found: result (VERIFIED, NOT_SIGNED: nothing
     signed says anything of it, NO_MATCH: something signed is there and does not hold), what (Listed, NoSignature,
     NoList, NotListed, NotASignature, OtherKey, Changed, OtherHash, Unreadable), the key that signed (1, 2, ...), the
-    name that the list gives the file, why (in English, for the tests), the list and signature that verified when they
-    are copies of a second download, and whether there were other copies.'''
+    name that the list gives the file, why (in English, for the tests and the log: the person reads origin_text), the
+    list and signature that verified when they are copies of a second download, and whether there were other copies.'''
 
     def __init__(self, result, what, why, key=0, line=''):
         self.result, self.what, self.why, self.key, self.line = result, what, why, key, line
         self.files, self.other_copies = '', False
+
+
+def origin_text(o):
+    '''What the check of a file against SHA256SUMS found (o, an Origin that did not verify it), as the person is told it: a
+    whole sentence for each kind of finding, in their language, as the installer for Windows says it (OriginWhat in
+    Window.cs), of "this file" (here it is an update file too). The reason itself, in English (why), is for the log.'''
+    texts = {'NoSignature': T('There is no SHA256SUMS.sig next to this file.'),
+             'NoList': T('There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.'),
+             'NotListed': T('The signed SHA256SUMS next to this file does not list it.'),
+             'NotASignature': T('SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the '
+                                'release again.'),
+             'OtherKey': T('SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the '
+                           'release again.'),
+             'Changed': T("SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them "
+                          "was changed. Put the two of this file's release next to it (download them again, into a "
+                          "folder of their own) and run the command again."),
+             'OtherHash': T('The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download '
+                            'it again.')}
+    text = texts.get(o.what) or T('SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.')
+    if o.other_copies:
+        text = sentences(text, T('The other copies of them there (such as SHA256SUMS (1)) are not of this file either.'))
+    return text
 
 
 def _read_at_most(path, limit):
@@ -862,17 +893,25 @@ def _read_pair(folder, name, limit):
 
 def local_trust(folder, roots=None):
     '''(Trust, note) for the files in folder: that of the policy next to them (hades-policy.json and its .sig, which
-    "download" keeps) when a root key signs it, else the keys written above. note says what was used, or why a policy
-    there was not taken (then nothing next to it is trusted more than the keys written above).'''
+    "download" keeps) when a root key signs it, else the keys written above. note: what was used, or why a policy there
+    was not taken (then nothing next to it is trusted more than the keys written above), as (in English, for the log; in
+    the language of the person), or None.'''
     roots = key_map(ROOT_KEYS) if roots is None else roots
     try:
         pair = _read_pair(folder, POLICY_NAME, POLICY_MAX)
         if pair is None:
             return pinned_trust(), None
         t = accept_policy(pair[0], pair[1], roots)
-        return t, f'policy {t.policy} of the root keys (next to it)'
+        return t, (f'policy {t.policy} of the root keys (next to it)',
+                   # Translators: {0} is the file of the policy (hades-policy.json); {1}, the number of the policy
+                   F('{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are '
+                     'used.', POLICY_NAME, t.policy))
     except (OSError, Untrusted) as e:
-        return pinned_trust(), f'the policy next to it was not taken: {e}'
+        return pinned_trust(), (f'the policy next to it was not taken: {e}',
+                                # Translators: {0} is a signed file next to the file that is checked (hades-manifest.json, hades-releases.json or hades-policy.json)
+                                sentences(F('{0} next to this file is not taken: it cannot be read, or it does not hold '
+                                            'its signature of LibreELEC Hades.', POLICY_NAME),
+                                          T('Only the keys written in this program are used.')))
 
 
 class Proof:
@@ -965,17 +1004,24 @@ def vouch_text(v):
         if problem is None:
             name = p.entry[p.kind]['name']
             lines.append(F('Signed by LibreELEC Hades: {0} names it ({1}, {2}).', p.names[0], p.entry["version"], name))
+    # (what was found, in a sentence of each kind; the reason itself, in English, goes to the log)
+    checked = os.path.basename(v.path)
     if not v.signed:
+        log(f'{checked}: SHA256SUMS: {v.sums.result}, {v.sums.what}: {v.sums.why}')
         if v.sums.result == NO_MATCH:
-            lines.append(F('The signature next to it does NOT hold: {0}. Download it again.', v.sums.why))
+            lines.append(origin_text(v.sums))
         else:
-            lines.append(F('Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its '
-                           'release next to it, or they do not list it: {0}).', v.sums.why))
+            lines.append(sentences(T('Nothing signed by LibreELEC Hades vouches for this file.'), origin_text(v.sums)))
     for p, problem in v.proofs:
         if problem is not None:
-            lines.append(F('{0}: not taken: {1}', p.how, problem))
+            signed = MANIFEST_NAME if p.how == 'manifest' else RELEASES_NAME
+            log(f'{checked}: {signed} next to it is not taken: {problem}')
+            # Translators: {0} is a signed file next to the file that is checked (hades-manifest.json, hades-releases.json or hades-policy.json)
+            lines.append(F('{0} next to this file is not taken: it cannot be read, or it does not hold its signature of '
+                           'LibreELEC Hades.', signed))
     if v.note:
-        lines.append(v.note)
+        log(f'{checked}: {v.note[0]}')
+        lines.append(v.note[1])
     if v.withdrawn:
         lines.append(F('LibreELEC Hades has WITHDRAWN this release ({0}): its policy no longer lets it be '
                        'installed (a security problem, most likely). Use a newer one.', v.entry["version"]))
@@ -1131,6 +1177,10 @@ SKIPPED = re.compile(r'(loop|ram|zram|dm-|md|sr|nbd|fd|mtdblock|ubiblock)')
 SECTOR = 512
 HEAD = 1024 * 1024
 
+# The buses of a disk as the person reads them: names that are the same in every language. A disk on another bus (the
+# kernel says "other", or nothing) is said without one.
+TRANSPORT_NAMES = {'usb': 'USB', 'mmc': 'MMC', 'nvme': 'NVMe', 'sata': 'SATA', 'virtio': 'virtio'}
+
 
 class Disk:
     def __init__(self, name):
@@ -1151,8 +1201,8 @@ class Disk:
             bits.append(self.model)
         if self.serial:
             bits.append(F('serial {0}', self.serial))
-        if self.transport:
-            bits.append(self.transport.upper())
+        if self.transport in TRANSPORT_NAMES:
+            bits.append(TRANSPORT_NAMES[self.transport])
         return listed(*bits)
 
 
@@ -1353,8 +1403,11 @@ def writable_problem(d, need):
         return F('It holds {0}.', listed(*d.keep))
     # (a memory card: an SD card in a reader of the PC; the eMMC of a laptop is the memory "MMC" soldered inside it)
     if d.transport not in ('usb', 'mmc') or (d.transport == 'mmc' and d.mmc_type != 'SD'):
-        return F('It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of '
-                 'LibreELEC Hades, to install there.', d.transport or '?')
+        if d.transport in TRANSPORT_NAMES:
+            return F('It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive '
+                     'of LibreELEC Hades, to install there.', TRANSPORT_NAMES[d.transport])
+        return T('It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of '
+                 'LibreELEC Hades, to install there.')
     if re.fullmatch(r'mmcblk[0-9]+boot[0-9]+|mmcblk[0-9]+rpmb', d.name):
         return T('It is a boot area of a memory chip.')
     if d.readonly:
@@ -3173,10 +3226,12 @@ class SbSystem:
     '''What the scan of an image collected of it for Secure Boot (SbCollector): the metadata of its system partition
     (boot sector, FATs, root directory), /EFI/BOOT, bootx64.efi (GRUB), KERNEL, shimx64.efi and mmx64.efi of
     /secureboot, and the storage partition whole (its key slot). known: everything was found as it has to be; why:
-    else, why not.'''
+    else, why not (in English, for the log: the person reads sb_cannot); kind: 'changed' (it was made to start with
+    Secure Boot before: name, the file that says so) or 'old' (it has not the programs of Secure Boot), else None.'''
 
     def __init__(self):
         self.known, self.why = False, 'not read'
+        self.kind, self.name = None, ''
         self.fat = self.kernel = self.grub = None
         self.meta = b''
         self.boot_dir, self.boot_dir_chain = b'', []
@@ -3206,8 +3261,8 @@ class SbCollector:
         self.storage = bytearray() if storage[1] <= 64 * 1024 * 1024 else None
         self.cur = (0, b'')
 
-    def fail(self, why):
-        self.failed, self.s.known, self.s.why = True, False, why
+    def fail(self, why, kind=None, name=''):
+        self.failed, self.s.known, self.s.why, self.s.kind, self.s.name = True, False, why, kind, name
 
     def feed(self, piece, done):
         '''A piece of the image, from its offset done.'''
@@ -3333,7 +3388,7 @@ class SbCollector:
         root = dir_list(self.fat.root)
         sec = dir_find(root, 'secureboot')
         if sec is None or not sec.folder:
-            self.fail('the image has no /secureboot folder')
+            self.fail('the image has no /secureboot folder', 'old')
             return
         efi, kernel = dir_find(root, 'EFI'), dir_find(root, 'KERNEL')
         if efi is None or not efi.folder:
@@ -3341,7 +3396,7 @@ class SbCollector:
         if kernel is None or kernel.folder:
             return self.fail('the image has no /KERNEL file')
         if dir_find(root, SB_CERT_NAME) is not None:
-            return self.fail(f'the image has a {SB_CERT_NAME} already')
+            return self.fail(f'the image has a {SB_CERT_NAME} already', 'changed', SB_CERT_NAME)
         self.sec_chain, self.efi_chain = self._chain_of(sec, False), self._chain_of(efi, False)
         self.s.kernel_chain = self._chain_of(kernel, True)
         if not self.sec_chain or not self.efi_chain or not self.s.kernel_chain:
@@ -3355,7 +3410,7 @@ class SbCollector:
         entries = dir_list(self._join(self.sec_chain))
         self.shim, self.mm = dir_find(entries, 'shimx64.efi'), dir_find(entries, 'mmx64.efi')
         if any(x is None or x.folder or x.size < 4096 for x in (self.shim, self.mm)):
-            return self.fail('/secureboot does not have shimx64.efi and mmx64.efi')
+            return self.fail('/secureboot does not have shimx64.efi and mmx64.efi', 'old')
         self.shim_chain, self.mm_chain = self._chain_of(self.shim, True), self._chain_of(self.mm, True)
         if not self.shim_chain or not self.mm_chain:
             return self.fail('the chain of shimx64.efi or of mmx64.efi is broken')
@@ -3383,7 +3438,7 @@ class SbCollector:
             return self.fail('the image has no /EFI/BOOT/bootx64.efi')
         for n in ('grubx64.efi', 'mmx64.efi', 'fbx64.efi'):
             if dir_find(entries, n) is not None:
-                return self.fail(f'the image has /EFI/BOOT/{n} already')
+                return self.fail(f'the image has /EFI/BOOT/{n} already', 'changed', f'/EFI/BOOT/{n}')
         self.s.grub, self.s.grub_chain = grub, self._chain_of(grub, True)
         if not self.s.grub_chain:
             return self.fail('the chain of bootx64.efi is broken')
@@ -3499,13 +3554,30 @@ class SbBuild:
         self.summary = ''
 
 
+def sb_cannot(s=None, why=None):
+    '''What the person is told when an image cannot start with Secure Boot (s: the SbSystem of its scan; why: another
+    reason, in English): a whole sentence where the reason is one they can act on, else that it cannot and that the log
+    says why. The reason, in English, goes to the log.'''
+    kind = s.kind if s is not None and why is None else None
+    reason = why or (s.why if s is not None else '')
+    if reason:
+        log(f'secure boot: the image cannot start with it: {reason}')
+    if kind == 'changed':
+        # Translators: {0} is a file of the image (HADES-SB.CER, /EFI/BOOT/mmx64.efi...)
+        return F('This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot '
+                 'before. Use the image as it was downloaded.', s.name)
+    if kind == 'old':
+        return T('This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs '
+                 '(shimx64.efi and mmx64.efi, in the folder /secureboot).')
+    return sentences(T('This image cannot start with Secure Boot.'), log_says_why() if reason else '')
+
+
 def sb_build(system, storage, s, key, cert, write_slot, signing_time):
     '''The patches that make an image start with Secure Boot (SecureBoot.Build): system and storage, (first byte, size)
     of the two partitions in the image; s, the SbSystem of the scan; key and cert, those of the PC. write_slot: the key
     goes into the key slot of the image's storage. Raises SbError (why, in the language of the person) or ValueError.'''
     if s is None or not s.known:
-        raise SbError(F('This image cannot start with Secure Boot ({0}).', s.why) if s is not None and s.why else
-                      T('This image cannot start with Secure Boot.'))
+        raise SbError(sb_cannot(s))
     wrong = sb_cert_check(cert, key)
     if wrong is not None:
         raise ValueError('the certificate is not the key\'s: ' + wrong)
@@ -4386,8 +4458,7 @@ def sb_prepare_write(plan, others):
     without Secure Boot (no patch of Secure Boot may cover one of them). Raises Stop, having written nothing.'''
     s = plan.sb
     if s is None or not s.known:
-        raise Stop(F('This image cannot start with Secure Boot ({0}).', s.why) if s is not None and s.why else
-                   T('This image cannot start with Secure Boot.'))
+        raise Stop(sb_cannot(s))
     try:
         key = SbKey.generate()
     except SbError as e:
@@ -4398,9 +4469,9 @@ def sb_prepare_write(plan, others):
     except SbError as e:
         raise Stop(str(e))
     except ValueError as e:
-        raise Stop(F('This image cannot start with Secure Boot ({0}).', e))
+        raise Stop(sb_cannot(why=str(e)))
     if overlapping(build.system + build.storage, others):
-        raise Stop(F('This image cannot start with Secure Boot ({0}).', 'another change of the write covers it'))
+        raise Stop(sb_cannot(why='another change of the write covers it'))
     log(f'secure boot, new key {key.short()}: {build.summary}' +
         (f'; {s.rereads} clusters read again in {s.passes} passes' if s.passes else ''))
     return SbWrite(key, cert, mok_code(), build)
@@ -7116,12 +7187,97 @@ def selftest_sb_write(t):
     shutil.rmtree(p)
 
 
+def selftest_reasons(t):
+    '''What the person reads never carries a reason in English (which goes to the log), in any of the languages: what the
+    check against SHA256SUMS found, of each kind; a manifest, a list of releases and a policy next to the file that are
+    not taken; an image that cannot start with Secure Boot; a disk on a bus that the kernel does not name.'''
+    global LANGUAGE
+    kept = LANGUAGE
+    d = t.fresh('reasons')
+    try:
+        # (next to a file: a SHA256SUMS.sig that is no signature, and a manifest, a list of releases and a policy that do
+        # not hold; and, in folders of their own, none of the two, and a signature without its list)
+        path = os.path.join(d, 'LibreELEC-Hades-test.img.gz')
+        for name in (SUMS_SIGNATURE_NAME, SUMS_NAME, MANIFEST_NAME, MANIFEST_NAME + '.sig', RELEASES_NAME,
+                     RELEASES_NAME + '.sig', POLICY_NAME, POLICY_NAME + '.sig'):
+            _write(os.path.join(d, name), '{"format": "x"}\n')
+        _write(path, b'not an image')
+        bare, half = os.path.join(d, 'bare'), os.path.join(d, 'half')
+        os.makedirs(bare)
+        os.makedirs(os.path.join(half))
+        _write(os.path.join(half, SUMS_SIGNATURE_NAME), '{"format": "x"}\n')
+        real = [check_sums(os.path.join(folder, 'x.img.gz'), '0' * 64, []) for folder in (bare, half)]
+        made = [Origin(result, what, f'{what}: the reason in English next to the file')
+                for result, what in ((NOT_SIGNED, 'NotListed'), (NO_MATCH, 'OtherKey'), (NO_MATCH, 'Changed'),
+                                     (NO_MATCH, 'OtherHash'), (NO_MATCH, 'Unreadable'))]
+        made[2].other_copies = True
+        leaks, said = [], {}
+        for lang in LANGUAGES:
+            LANGUAGE = lang
+            v = vouch(path)
+            kinds = [v.sums] + real + made
+            for o in kinds:
+                v.sums = o
+                lines = vouch_text(v)
+                english = [o.why, v.note[0]] + [problem for _, problem in v.proofs if problem]
+                said.setdefault(lang, []).append(lines)
+                for line in lines:
+                    if 'next to the file' in line or any(e and e in line for e in english):
+                        leaks.append(f'{lang} {o.what}: {line[:80]}')
+        whats = [o.what for o in kinds]
+        same = [f'{lang} {whats[i]}' for lang in LANGUAGES[1:] for i, lines in enumerate(said[lang])
+                if set(lines) & set(said['en'][i])]
+        firsts = [lines[0] for lines in said['en']]
+        t.check('what is said of a file never carries the reason in English, in any language (that is for the log): '
+                f'SHA256SUMS of each kind ({", ".join(whats)}), a manifest, a list of releases and a policy next to it that '
+                'are not taken; each kind its own sentence, and each sentence translated' +
+                (': ' + '; '.join((leaks + same)[:3]) if leaks or same else ''),
+                not leaks and not same and len(set(firsts)) == len(firsts))
+        bad = []
+        for lang in LANGUAGES:
+            LANGUAGE = lang
+            cases = []
+            for why, kind, name, must in (('the chain of bootx64.efi is broken', None, '', 'bootx64'),
+                                          ('the image has a HADES-SB.CER already', 'changed', SB_CERT_NAME, SB_CERT_NAME),
+                                          ('the image has no /secureboot folder', 'old', '', '/secureboot')):
+                s = SbSystem()
+                s.why, s.kind, s.name = why, kind, name
+                try:
+                    sb_build((0, 0), (0, 0), s, None, None, False, 0)
+                    cases.append((why, '', must, False))
+                except SbError as e:
+                    cases.append((why, str(e), must, True))
+            cases.append(('another change of the write covers it', sb_cannot(why='another change of the write covers it'),
+                          '', True))
+            for why, text, must, raised in cases:
+                if not raised or not text or why in text or (must == 'bootx64') == (must in text):
+                    bad.append(f'{lang}: {why}: {text[:70]!r}')
+        t.check('an image that cannot start with Secure Boot: the reason in English never in what is said, in any '
+                'language; a sentence of its own where it was made for Secure Boot before (the file named) or has not '
+                'its programs (the folder named)' + (': ' + '; '.join(bad[:3]) if bad else ''), not bad)
+        bus = []
+        for lang in LANGUAGES:
+            LANGUAGE = lang
+            for transport, want in (('other', None), ('', None), ('nvme', 'NVMe'), ('sata', 'SATA')):
+                x = Disk('sdc')
+                x.transport, x.size = transport, 64 * 10 ** 9
+                text, title = writable_problem(x, 10 ** 9) or '', x.title()
+                if not text or 'other' in text or 'OTHER' in title or (want and (want not in text or want not in title)):
+                    bus.append(f'{lang} {transport or "none"}: {text[:60]!r} / {title!r}')
+        t.check('a disk on a bus that the kernel calls "other", or none, is said without it (a word in English); NVMe and '
+                'SATA by those names, which are the same in every language' + (': ' + '; '.join(bus[:3]) if bus else ''),
+                not bus)
+    finally:
+        LANGUAGE = kept
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def selftest(folder):
     os.makedirs(folder, exist_ok=True)
     t = SelfTest(os.path.abspath(folder))
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
-                 selftest_download, selftest_diag, selftest_ids, selftest_log, selftest_language, selftest_secure_boot,
-                 selftest_drive_secret, selftest_sb_write):
+                 selftest_download, selftest_diag, selftest_ids, selftest_log, selftest_language, selftest_reasons,
+                 selftest_secure_boot, selftest_drive_secret, selftest_sb_write):
         try:
             part(t)
         except Exception as e:
@@ -7213,7 +7369,7 @@ def main(argv):
     if sys.platform != 'linux':
         say(T('This program is for Linux.'))
         return 2
-    if command in (command_write, command_update, command_download):
+    if command in (command_write, command_update, command_download, command_verify):
         log_open()
         log(f'started: {args["command"]}; {PROGRAM_VERSION}, Python {sys.version.split()[0]}, language {LANGUAGE}')
     try:
@@ -7276,6 +7432,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Instala {0} en su próximo arranque, por sí solo: el {1} firmado se copia junto al archivo, y el sistema lo comprueba.',
         'It is a boot area of a memory chip.': 'Es un área de arranque de un chip de memoria.',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Es un disco dentro del PC ({0}): para instalar ahí, usa el instalador para Windows o la entrada "Installer" de una unidad USB de LibreELEC Hades.',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Es un disco dentro del PC: para instalar ahí, usa el instalador para Windows o la entrada "Installer" de una unidad USB de LibreELEC Hades.',
         'It is not an image of a disk (its size).': 'No es una imagen de un disco (su tamaño).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'No es una imagen de un disco con tabla de particiones GPT, como las de LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'No se copia: LibreELEC Hades no instalaría una versión retirada.',
@@ -7295,12 +7452,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'No se encontró ningún archivo de actualización aquí: indica su ruta, o descárgalo antes ("download").',
         'Not offered: {0}': 'No se ofrece: {0}',
         'Not written: {0}': 'No se escribe: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'Nada firmado por LibreELEC Hades lo respalda (no hay junto a él SHA256SUMS y SHA256SUMS.sig de su versión, o no lo incluyen: {0}).',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'Nada firmado por LibreELEC Hades respalda este archivo.',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada firmado que el sistema lea nombra este archivo: en su próximo arranque LibreELEC Hades pregunta en su pantalla antes de instalarlo, y con Secure Boot no lo instala.',
         'Nothing was copied: the system would install one of those in place of this one.': 'No se copió nada: el sistema instalaría uno de esos en lugar de este.',
         'Number of the drive (Enter: cancel):': 'Número de la unidad (Intro: cancelar):',
         'Number of the release (Enter: the newest):': 'Número de la versión (Intro: la más nueva):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Continúa solo si sabes de dónde viene (una compilación tuya, por ejemplo). Escribe {0} para seguir:',
+        'Only the keys written in this program are used.': 'Solo se usan las claves escritas en este programa.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} de las claves raíz: {1} claves, suelo {2}, versiones retiradas: {3}.',
         'Reading: {0}% ({1} / {2})': 'Leyendo: {0} % ({1} / {2})',
         'Releases (newest first):': 'Versiones (la más nueva primero):',
@@ -7310,6 +7468,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: acepta la llave en el primer arranque',
         'Secure Boot: one step the first time': 'Secure Boot: un paso la primera vez',
         'serial {0}': 'serie {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS y SHA256SUMS.sig, junto a este archivo, no son de la misma versión, o uno de los dos se cambió. Pon junto a él los dos de la versión de este archivo (descárgalos otra vez, en una carpeta propia) y vuelve a ejecutar la orden.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'No se puede leer SHA256SUMS o SHA256SUMS.sig, junto a este archivo.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'El SHA256SUMS.sig que hay junto a este archivo no es una firma de LibreELEC Hades. Vuelve a descargar la versión.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'El SHA256SUMS.sig que hay junto a este archivo no se hizo con una clave de LibreELEC Hades. Vuelve a descargar la versión.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Firmado por LibreELEC Hades: SHA256SUMS lo incluye como {0} (clave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Firmado por LibreELEC Hades: {0} lo nombra ({1}, {2}).',
         'Start with Secure Boot': 'Arrancar con Secure Boot',
@@ -7336,20 +7498,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'El idioma de los textos (si no, el del sistema).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'El LibreELEC Hades de esta unidad tiene un certificado de Secure Boot, pero su clave ya no está en su almacenamiento y sus actualizaciones no se pueden firmar. Escribe la imagen con --secure-boot (borra la unidad), o usa el instalador para Windows, que puede crearle una clave nueva. No se ha cambiado nada.',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'La lista de versiones NO está firmada por LibreELEC Hades, y no se descarga nada: {0}',
+        'The log, {0}, says why.': 'El motivo está en el registro, {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'El manifiesto NO está firmado por LibreELEC Hades: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': 'La firma que hay junto a él NO coincide: {0}. Vuelve a descargarlo.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Las otras copias que hay allí (como SHA256SUMS (1)) tampoco son de este archivo.',
+        'The signed SHA256SUMS next to this file does not list it.': 'El SHA256SUMS firmado que hay junto a este archivo no lo incluye.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'El SHA256SUMS firmado que hay junto a este archivo le da otra huella: se cambió. Vuelve a descargarlo.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'El almacenamiento de LibreELEC Hades de la unidad tiene {0} libres, y la actualización necesita {1} (el archivo y sitio para que el sistema lo desempaquete). Arranca LibreELEC Hades una vez desde esta unidad si nunca ha arrancado (su primer arranque hace el almacenamiento tan grande como la unidad), o libera espacio en él.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'El almacenamiento de este Hades todavía no tiene su hueco para la clave. Arranca Hades una vez con esta versión, apágalo y vuelve a actualizar con Secure Boot. No se ha cambiado nada.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'El almacenamiento de este Hades no se apagó limpiamente: arranca Hades, apágalo y vuelve a actualizar. No se ha cambiado nada.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'El sistema aún no muestra las particiones de LibreELEC Hades de esta unidad: desconéctala y vuelve a conectarla.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Hay un SHA256SUMS.sig junto a este archivo, pero ningún SHA256SUMS.',
         'There is no drive {0}.': 'No hay ninguna unidad {0}.',
         'There is no file {0}.': 'No existe el archivo {0}.',
         'There is no room for three more entries in the folders of the image.': 'No hay sitio para tres entradas más en las carpetas de la imagen.',
+        'There is no SHA256SUMS.sig next to this file.': 'No hay ningún SHA256SUMS.sig junto a este archivo.',
         'There is not enough room in the system partition of the image for Secure Boot.': 'No hay sitio suficiente en la partición de sistema de la imagen para Secure Boot.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'En su carpeta de actualizaciones hay estas otras, y el sistema instalaría una de ellas en lugar de esta: {0}. Escribe {1} para quitarlas:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Esta unidad se BORRARÁ entera y quedará solo para LibreELEC Hades:',
-        'This image cannot start with Secure Boot ({0}).': 'Esta imagen no puede arrancar con Secure Boot ({0}).',
         'This image cannot start with Secure Boot.': 'Esta imagen no puede arrancar con Secure Boot.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Esta imagen no puede arrancar con Secure Boot: no trae los programas que Secure Boot necesita (shimx64.efi y mmx64.efi, en la carpeta /secureboot).',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Esta imagen no puede arrancar con Secure Boot: ya tiene {0}, así que ya se preparó antes para arrancar con Secure Boot. Usa la imagen tal como se descargó.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Esta imagen ya tiene el diagnóstico encendido: lo que se escriba con ella lo tendrá encendido.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Esta imagen de LibreELEC Hades no tiene diagnóstico que encender: hace falta una más reciente. No se escribió nada.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Este LibreELEC Hades no arranca con Secure Boot, y una actualización no lo activa (para eso hay que volver a escribir su partición del sistema). Escribe la imagen con --secure-boot (borra la unidad), o usa el instalador para Windows. No se ha cambiado nada.',
@@ -7401,9 +7569,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} ya existe y no es ese archivo: muévelo antes.',
         '{0} is there already, whole.': '{0} ya está, entero.',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '{0}, junto a este archivo, no se tiene en cuenta: no se puede leer, o no cuadra con su firma de LibreELEC Hades.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0}, junto a este archivo, está firmado por una clave raíz de LibreELEC Hades: se usan las claves de su política {1}.',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: no se acepta: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'de': {
@@ -7449,6 +7618,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Es installiert {0} beim nächsten Start von selbst: Das signierte {1} wird neben die Update-Datei kopiert, und das System prüft es.',
         'It is a boot area of a memory chip.': 'Es ist ein Boot-Bereich eines Speicherchips.',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Es ist ein Datenträger im PC ({0}): Verwenden Sie zum Installieren dort das Installationsprogramm für Windows oder den Eintrag „Installer“ eines USB-Laufwerks mit LibreELEC Hades.',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Es ist ein Datenträger im PC: Verwenden Sie zum Installieren dort das Installationsprogramm für Windows oder den Eintrag „Installer“ eines USB-Laufwerks mit LibreELEC Hades.',
         'It is not an image of a disk (its size).': 'Es ist kein Abbild eines Datenträgers (seine Größe).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Es ist kein Abbild eines Datenträgers mit GPT-Partitionstabelle, wie es die von LibreELEC Hades haben.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Es wird nicht kopiert: LibreELEC Hades würde keine Version installieren, die zurückgezogen wurde.',
@@ -7468,12 +7638,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'Hier wurde keine Update-Datei gefunden: Geben Sie ihren Pfad an, oder laden Sie zuerst eine herunter („download“).',
         'Not offered: {0}': 'Nicht angeboten: {0}',
         'Not written: {0}': 'Nicht geschrieben: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'Nichts, was von LibreELEC Hades signiert wurde, bürgt dafür (daneben liegen keine SHA256SUMS und SHA256SUMS.sig seiner Version, oder sie führen es nicht auf: {0}).',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'Nichts, was von LibreELEC Hades signiert wurde, bürgt für diese Datei.',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nichts Signiertes, das das System liest, nennt diese Datei: Beim nächsten Start fragt LibreELEC Hades auf seinem Bildschirm nach, bevor es sie installiert, und mit Secure Boot installiert es sie nicht.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Es wurde nichts kopiert: Das System würde eine davon anstelle dieser installieren.',
         'Number of the drive (Enter: cancel):': 'Nummer des Laufwerks (Eingabetaste: abbrechen):',
         'Number of the release (Enter: the newest):': 'Nummer der Version (Eingabetaste: die neueste):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Fahren Sie nur fort, wenn Sie wissen, woher sie stammt (zum Beispiel Ihr eigener Build). Geben Sie {0} ein, um fortzufahren:',
+        'Only the keys written in this program are used.': 'Es werden nur die in diesem Programm eingetragenen Schlüssel verwendet.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Richtlinie {0} der Stammschlüssel: {1} Schlüssel, Untergrenze {2}, zurückgezogene Versionen: {3}.',
         'Reading: {0}% ({1} / {2})': 'Lesen: {0} % ({1} / {2})',
         'Releases (newest first):': 'Versionen (neueste zuerst):',
@@ -7483,6 +7654,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: den Schlüssel beim ersten Start akzeptieren',
         'Secure Boot: one step the first time': 'Secure Boot: ein Schritt beim ersten Mal',
         'serial {0}': 'Seriennummer {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS und SHA256SUMS.sig neben dieser Datei gehören nicht zur selben Version, oder eine von ihnen wurde verändert. Legen Sie die beiden der Version dieser Datei daneben (laden Sie sie erneut herunter, in einen eigenen Ordner) und führen Sie den Befehl erneut aus.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS oder SHA256SUMS.sig neben dieser Datei kann nicht gelesen werden.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig neben dieser Datei ist keine Signatur von LibreELEC Hades. Laden Sie die Version erneut herunter.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig neben dieser Datei wurde nicht mit einem Schlüssel von LibreELEC Hades erstellt. Laden Sie die Version erneut herunter.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Von LibreELEC Hades signiert: SHA256SUMS führt es als {0} auf (Schlüssel {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Von LibreELEC Hades signiert: {0} nennt es ({1}, {2}).',
         'Start with Secure Boot': 'Mit Secure Boot starten',
@@ -7509,20 +7684,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'Die Sprache der Texte (sonst die des Systems).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'Das LibreELEC Hades auf diesem Laufwerk hat ein Secure-Boot-Zertifikat, aber sein Schlüssel ist nicht mehr in seinem Speicher, und seine Updates können nicht signiert werden. Schreiben Sie das Abbild mit --secure-boot (das Laufwerk wird gelöscht), oder verwenden Sie das Installationsprogramm für Windows, das ihm einen neuen Schlüssel erstellen kann. Es wurde nichts geändert.',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Die Liste der Versionen ist NICHT von LibreELEC Hades signiert, und es wird nichts heruntergeladen: {0}',
+        'The log, {0}, says why.': 'Der Grund steht im Protokoll {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'Das Manifest ist NICHT von LibreELEC Hades signiert: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': 'Die Signatur daneben stimmt NICHT: {0}. Laden Sie sie erneut herunter.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Die anderen Kopien davon dort (etwa SHA256SUMS (1)) gehören auch nicht zu dieser Datei.',
+        'The signed SHA256SUMS next to this file does not list it.': 'Die signierte SHA256SUMS neben dieser Datei führt sie nicht auf.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Die signierte SHA256SUMS neben dieser Datei nennt für sie eine andere Prüfsumme: Die Datei wurde verändert. Laden Sie sie erneut herunter.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Der Speicher von LibreELEC Hades auf dem Laufwerk hat {0} frei, und das Update benötigt {1} (die Datei und Platz, damit das System sie entpacken kann). Starten Sie LibreELEC Hades einmal auf diesem Laufwerk, falls es noch nie gestartet wurde (beim ersten Start wird der Speicher so groß wie das Laufwerk), oder geben Sie darin etwas Platz frei.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'Der Speicher dieses Hades hat noch keinen Schlüsselplatz. Starten Sie Hades einmal mit dieser Version, fahren Sie es herunter und kommen Sie zurück, um mit Secure Boot zu aktualisieren. Es wurde nichts geändert.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Der Speicher dieses Hades wurde nicht sauber heruntergefahren: Starten Sie Hades, fahren Sie es herunter und aktualisieren Sie erneut. Es wurde nichts geändert.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Das System zeigt die Partitionen von LibreELEC Hades auf diesem Laufwerk noch nicht an: Ziehen Sie es ab und stecken Sie es erneut an.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Neben dieser Datei liegt eine SHA256SUMS.sig, aber keine SHA256SUMS.',
         'There is no drive {0}.': 'Es gibt kein Laufwerk {0}.',
         'There is no file {0}.': 'Es gibt keine Datei {0}.',
         'There is no room for three more entries in the folders of the image.': 'In den Ordnern des Abbilds ist kein Platz für drei weitere Einträge.',
+        'There is no SHA256SUMS.sig next to this file.': 'Neben dieser Datei liegt keine SHA256SUMS.sig.',
         'There is not enough room in the system partition of the image for Secure Boot.': 'In der Systempartition des Abbilds ist nicht genug Platz für Secure Boot.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Diese anderen Updates liegen in seinem Update-Ordner, und das System würde eines davon anstelle dieses installieren: {0}. Geben Sie {1} ein, um sie zu entfernen:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Dieses Laufwerk wird ganz GELÖSCHT und gehört dann allein LibreELEC Hades:',
-        'This image cannot start with Secure Boot ({0}).': 'Dieses Abbild kann nicht mit Secure Boot starten ({0}).',
         'This image cannot start with Secure Boot.': 'Dieses Abbild kann nicht mit Secure Boot starten.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Dieses Abbild kann nicht mit Secure Boot starten: Es enthält die Programme nicht, die Secure Boot braucht (shimx64.efi und mmx64.efi im Ordner /secureboot).',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Dieses Abbild kann nicht mit Secure Boot starten: Es hat bereits {0}, wurde also schon zuvor für den Start mit Secure Boot eingerichtet. Verwenden Sie das Abbild so, wie es heruntergeladen wurde.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Bei diesem Abbild ist die Diagnose bereits eingeschaltet: Was davon geschrieben wird, hat sie eingeschaltet.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Dieses Abbild von LibreELEC Hades hat keine Diagnose zum Einschalten: Ein neueres wird benötigt. Es wurde nichts geschrieben.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Dieses LibreELEC Hades startet nicht mit Secure Boot, und ein Update schaltet es nicht ein (dafür muss seine Systempartition neu geschrieben werden). Schreiben Sie das Abbild mit --secure-boot (das Laufwerk wird gelöscht), oder verwenden Sie das Installationsprogramm für Windows. Es wurde nichts geändert.',
@@ -7574,9 +7755,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} ist bereits vorhanden und nicht diese Datei: Verschieben Sie sie zuerst weg.',
         '{0} is there already, whole.': '{0} ist bereits vorhanden, vollständig.',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '{0} neben dieser Datei wird nicht verwendet: Sie kann nicht gelesen werden, oder ihre Signatur von LibreELEC Hades stimmt nicht.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0} neben dieser Datei ist mit einem Stammschlüssel von LibreELEC Hades signiert: Die Schlüssel ihrer Richtlinie {1} werden verwendet.',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: nicht übernommen: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'fr': {
@@ -7622,6 +7804,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Il installe {0} à son prochain démarrage, tout seul\xa0: le fichier {1} signé est copié à côté du fichier de mise à jour, et le système le vérifie.',
         'It is a boot area of a memory chip.': "C'est une zone de démarrage d'une puce mémoire.",
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': "C'est un disque interne du PC ({0})\xa0: pour y installer, utilisez le programme d'installation pour Windows, ou l'entrée «\xa0Installer\xa0» d'un lecteur USB LibreELEC Hades.",
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': "C'est un disque interne du PC\xa0: pour y installer, utilisez le programme d'installation pour Windows, ou l'entrée «\xa0Installer\xa0» d'un lecteur USB LibreELEC Hades.",
         'It is not an image of a disk (its size).': "Ce n'est pas une image de disque (sa taille).",
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': "Ce n'est pas une image de disque avec une table de partitions GPT, comme celles de LibreELEC Hades.",
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': "Il n'est pas copié\xa0: LibreELEC Hades n'installerait pas une version retirée.",
@@ -7641,12 +7824,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': "Aucun fichier de mise à jour trouvé ici\xa0: indiquez son chemin, ou téléchargez-en un d'abord («\xa0download\xa0»).",
         'Not offered: {0}': 'Non proposé\xa0: {0}',
         'Not written: {0}': 'Non écrit\xa0: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': "Rien de signé par LibreELEC Hades ne l'atteste (pas de SHA256SUMS ni de SHA256SUMS.sig de sa version à côté, ou ils ne le listent pas\xa0: {0}).",
+        'Nothing signed by LibreELEC Hades vouches for this file.': "Rien de signé par LibreELEC Hades n'atteste ce fichier.",
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': "Aucune signature lue par le système ne nomme ce fichier\xa0: à son prochain démarrage, LibreELEC Hades pose la question à l'écran avant de l'installer, et avec Secure Boot il ne l'installe pas.",
         'Nothing was copied: the system would install one of those in place of this one.': "Rien n'a été copié\xa0: le système installerait l'une d'elles à la place de ce fichier.",
         'Number of the drive (Enter: cancel):': 'Numéro du lecteur (Entrée\xa0: annuler)\xa0:',
         'Number of the release (Enter: the newest):': 'Numéro de la version (Entrée\xa0: la plus récente)\xa0:',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': "Ne continuez que si vous savez d'où il vient (votre propre version compilée, par exemple). Saisissez {0} pour continuer\xa0:",
+        'Only the keys written in this program are used.': 'Seules les clés écrites dans ce programme sont utilisées.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Politique {0} des clés racines\xa0: {1} clés, plancher {2}, versions retirées\xa0: {3}.',
         'Reading: {0}% ({1} / {2})': 'Lecture\xa0: {0}\xa0% ({1} / {2})',
         'Releases (newest first):': "Versions (les plus récentes d'abord)\xa0:",
@@ -7656,6 +7840,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot\xa0: accepter la clé au premier démarrage',
         'Secure Boot: one step the first time': 'Secure Boot\xa0: une étape la première fois',
         'serial {0}': 'série {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": "SHA256SUMS et SHA256SUMS.sig à côté de ce fichier ne sont pas de la même version, ou l'un d'eux a été modifié. Placez les deux de la version de ce fichier à côté de lui (téléchargez-les de nouveau, dans un dossier à part) et relancez la commande.",
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS ou SHA256SUMS.sig à côté de ce fichier est illisible.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': "SHA256SUMS.sig à côté de ce fichier n'est pas une signature de LibreELEC Hades. Téléchargez de nouveau la version.",
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': "SHA256SUMS.sig à côté de ce fichier n'a pas été créé avec une clé de LibreELEC Hades. Téléchargez de nouveau la version.",
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Signé par LibreELEC Hades\xa0: SHA256SUMS le liste sous {0} (clé {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Signé par LibreELEC Hades\xa0: {0} le nomme ({1}, {2}).',
         'Start with Secure Boot': 'Démarrer avec Secure Boot',
@@ -7682,20 +7870,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'La langue des textes (sinon celle du système).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': "Le LibreELEC Hades de ce lecteur a un certificat Secure Boot, mais sa clé n'est plus dans son stockage, et ses mises à jour ne peuvent pas être signées. Écrivez l'image avec --secure-boot (cela efface le lecteur), ou utilisez le programme d'installation pour Windows, qui peut lui créer une nouvelle clé. Rien n'a été modifié.",
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': "La liste des versions n'est PAS signée par LibreELEC Hades, et rien n'est téléchargé\xa0: {0}",
+        'The log, {0}, says why.': 'La raison figure dans le journal {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': "Le manifeste n'est PAS signé par LibreELEC Hades\xa0: {0}",
-        'The signature next to it does NOT hold: {0}. Download it again.': 'La signature à côté ne correspond PAS\xa0: {0}. Téléchargez-la de nouveau.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': "Les autres copies qui s'y trouvent (comme SHA256SUMS (1)) ne sont pas non plus de ce fichier.",
+        'The signed SHA256SUMS next to this file does not list it.': 'Le SHA256SUMS signé à côté de ce fichier ne le contient pas.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Le SHA256SUMS signé à côté de ce fichier lui donne une autre somme de contrôle\xa0: il a été modifié. Téléchargez-le de nouveau.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': "Le stockage de LibreELEC Hades sur le lecteur a {0} de libre, et la mise à jour en demande {1} (le fichier, et de la place pour que le système le décompresse). Démarrez une fois LibreELEC Hades sur ce lecteur s'il n'a jamais démarré (son premier démarrage agrandit le stockage à la taille du lecteur), ou libérez de l'espace dedans.",
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': "Le stockage de ce Hades n'a pas encore son emplacement de clé. Démarrez Hades une fois avec cette version, éteignez-le, puis revenez mettre à jour avec Secure Boot. Rien n'a été modifié.",
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "Le stockage de ce Hades n'a pas été arrêté proprement\xa0: démarrez Hades, éteignez-le, puis mettez à jour de nouveau. Rien n'a été modifié.",
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': "Le système n'affiche pas encore les partitions de LibreELEC Hades sur ce lecteur\xa0: débranchez-le puis rebranchez-le.",
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Il y a un SHA256SUMS.sig à côté de ce fichier, mais pas de SHA256SUMS.',
         'There is no drive {0}.': "Il n'y a pas de lecteur {0}.",
         'There is no file {0}.': "Il n'y a pas de fichier {0}.",
         'There is no room for three more entries in the folders of the image.': "Il n'y a pas de place pour trois entrées de plus dans les dossiers de l'image.",
+        'There is no SHA256SUMS.sig next to this file.': "Il n'y a pas de SHA256SUMS.sig à côté de ce fichier.",
         'There is not enough room in the system partition of the image for Secure Boot.': "Il n'y a pas assez de place dans la partition système de l'image pour Secure Boot.",
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Ces autres mises à jour se trouvent dans son dossier de mises à jour, et le système en installerait une à la place de celle-ci\xa0: {0}. Saisissez {1} pour les supprimer\xa0:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Ce lecteur sera EFFACÉ, en entier, et réservé à LibreELEC Hades seul\xa0:',
-        'This image cannot start with Secure Boot ({0}).': 'Cette image ne peut pas démarrer avec Secure Boot ({0}).',
         'This image cannot start with Secure Boot.': 'Cette image ne peut pas démarrer avec Secure Boot.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Cette image ne peut pas démarrer avec Secure Boot\xa0: elle ne contient pas les programmes dont Secure Boot a besoin (shimx64.efi et mmx64.efi, dans le dossier /secureboot).',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': "Cette image ne peut pas démarrer avec Secure Boot\xa0: elle contient déjà {0}, elle a donc déjà été préparée pour démarrer avec Secure Boot. Utilisez l'image telle qu'elle a été téléchargée.",
         'This image has its diagnostics on already: what is written from it has them on.': 'Cette image a déjà ses diagnostics activés\xa0: ce qui en est écrit les a activés.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': "Cette image de LibreELEC Hades n'a pas de diagnostics à activer\xa0: il en faut une plus récente. Rien n'a été écrit.",
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': "Ce LibreELEC Hades ne démarre pas avec Secure Boot, et une mise à jour ne l'active pas (il faudrait réécrire sa partition système). Écrivez l'image avec --secure-boot (cela efface le lecteur), ou utilisez le programme d'installation pour Windows. Rien n'a été modifié.",
@@ -7747,9 +7941,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': "{0} existe déjà et n'est pas ce fichier\xa0: déplacez-le d'abord.",
         '{0} is there already, whole.': '{0} existe déjà, en entier.',
         '{0} MB': '{0} Mo',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': "{0} à côté de ce fichier n'est pas pris en compte\xa0: il est illisible, ou sa signature de LibreELEC Hades ne correspond pas.",
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0} à côté de ce fichier est signé par une clé racine de LibreELEC Hades\xa0: les clés de sa politique {1} sont utilisées.',
         '{0} TB': '{0} To',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}\xa0: non retenu\xa0: {1}',
         '{0}: {1}': '{0}\xa0: {1}',
     },
     'it': {
@@ -7795,6 +7990,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Installa {0} al prossimo avvio, da solo: il {1} firmato viene copiato accanto al file di aggiornamento e il sistema lo verifica.',
         'It is a boot area of a memory chip.': "È un'area di avvio di un chip di memoria.",
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': "È un disco interno del PC ({0}): per installare lì, usa il programma di installazione per Windows o la voce «Installer» di un'unità USB di LibreELEC Hades.",
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': "È un disco interno del PC: per installare lì, usa il programma di installazione per Windows o la voce «Installer» di un'unità USB di LibreELEC Hades.",
         'It is not an image of a disk (its size).': "Non è un'immagine di disco (la sua dimensione).",
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': "Non è un'immagine di disco con tabella delle partizioni GPT, come quelle di LibreELEC Hades.",
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Non viene copiato: LibreELEC Hades non installerebbe una versione ritirata.',
@@ -7814,12 +8010,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'Qui non è stato trovato nessun file di aggiornamento: indica il suo percorso, oppure scaricane prima uno («download»).',
         'Not offered: {0}': 'Non proposto: {0}',
         'Not written: {0}': 'Non scritto: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'Nulla di firmato da LibreELEC Hades lo garantisce (nessun SHA256SUMS e SHA256SUMS.sig della sua versione accanto, oppure non lo elencano: {0}).',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'Nulla di firmato da LibreELEC Hades garantisce questo file.',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nulla di firmato che il sistema legga nomina questo file: al prossimo avvio LibreELEC Hades lo chiede sullo schermo prima di installarlo, e con Secure Boot non lo installa.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Non è stato copiato nulla: il sistema installerebbe uno di quelli al posto di questo.',
         'Number of the drive (Enter: cancel):': "Numero dell'unità (Invio: annulla):",
         'Number of the release (Enter: the newest):': 'Numero della versione (Invio: la più recente):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Continua solo se sai da dove viene (una tua compilazione, per esempio). Scrivi {0} per procedere:',
+        'Only the keys written in this program are used.': 'Vengono usate solo le chiavi scritte in questo programma.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Politica {0} delle chiavi radice: {1} chiavi, soglia minima {2}, versioni ritirate: {3}.',
         'Reading: {0}% ({1} / {2})': 'Lettura: {0}% ({1} / {2})',
         'Releases (newest first):': 'Versioni (prima le più recenti):',
@@ -7829,6 +8026,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: accetta la chiave al primo avvio',
         'Secure Boot: one step the first time': 'Secure Boot: un passaggio la prima volta',
         'serial {0}': 'serie {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS e SHA256SUMS.sig accanto a questo file non sono della stessa versione, oppure uno dei due è stato modificato. Metti accanto al file i due della sua versione (scaricali di nuovo, in una cartella a parte) e ripeti il comando.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS o SHA256SUMS.sig accanto a questo file non può essere letto.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig accanto a questo file non è una firma di LibreELEC Hades. Scarica di nuovo la versione.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig accanto a questo file non è stato creato con una chiave di LibreELEC Hades. Scarica di nuovo la versione.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Firmato da LibreELEC Hades: SHA256SUMS lo elenca come {0} (chiave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Firmato da LibreELEC Hades: {0} lo nomina ({1}, {2}).',
         'Start with Secure Boot': 'Avvia con Secure Boot',
@@ -7855,20 +8056,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'La lingua dei testi (altrimenti quella del sistema).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': "Il LibreELEC Hades di questa unità ha un certificato di Secure Boot, ma la sua chiave non è più nel suo archivio e i suoi aggiornamenti non possono essere firmati. Scrivi l'immagine con --secure-boot (cancella l'unità), oppure usa il programma di installazione per Windows, che può creargli una nuova chiave. Non è stato modificato nulla.",
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': "L'elenco delle versioni NON è firmato da LibreELEC Hades e non viene scaricato nulla: {0}",
+        'The log, {0}, says why.': 'Il motivo è nel registro {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'Il manifesto NON è firmato da LibreELEC Hades: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': 'La firma accanto NON è valida: {0}. Scaricala di nuovo.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Anche le altre copie di essi lì (come SHA256SUMS (1)) non sono di questo file.',
+        'The signed SHA256SUMS next to this file does not list it.': 'Il SHA256SUMS firmato accanto a questo file non lo elenca.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Il SHA256SUMS firmato accanto a questo file gli dà un altro checksum: è stato modificato. Scaricalo di nuovo.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': "L'archivio di LibreELEC Hades sull'unità ha {0} liberi e l'aggiornamento ne richiede {1} (il file, e lo spazio perché il sistema lo decomprima). Avvia LibreELEC Hades una volta su questa unità se non è mai partito (il primo avvio rende l'archivio grande quanto l'unità), oppure libera dello spazio al suo interno.",
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': "L'archivio di questo Hades non ha ancora il suo slot della chiave. Avvia Hades una volta con questa versione, spegnilo e torna ad aggiornare con Secure Boot. Non è stato modificato nulla.",
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "L'archivio di questo Hades non è stato chiuso correttamente: avvia Hades, spegnilo e aggiorna di nuovo. Non è stato modificato nulla.",
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Il sistema non mostra ancora le partizioni di LibreELEC Hades su questa unità: scollegala e ricollegala.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': "Accanto a questo file c'è un SHA256SUMS.sig, ma non un SHA256SUMS.",
         'There is no drive {0}.': "Non esiste l'unità {0}.",
         'There is no file {0}.': 'Non esiste il file {0}.',
         'There is no room for three more entries in the folders of the image.': "Non c'è spazio per altre tre voci nelle cartelle dell'immagine.",
+        'There is no SHA256SUMS.sig next to this file.': "Accanto a questo file non c'è nessun SHA256SUMS.sig.",
         'There is not enough room in the system partition of the image for Secure Boot.': "Nella partizione di sistema dell'immagine non c'è abbastanza spazio per Secure Boot.",
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Questi altri aggiornamenti sono nella sua cartella degli aggiornamenti e il sistema ne installerebbe uno al posto di questo: {0}. Scrivi {1} per rimuoverli:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Questa unità verrà CANCELLATA, per intero, e lasciata solo per LibreELEC Hades:',
-        'This image cannot start with Secure Boot ({0}).': 'Questa immagine non può avviarsi con Secure Boot ({0}).',
         'This image cannot start with Secure Boot.': 'Questa immagine non può avviarsi con Secure Boot.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Questa immagine non può avviarsi con Secure Boot: non contiene i programmi di cui Secure Boot ha bisogno (shimx64.efi e mmx64.efi, nella cartella /secureboot).',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': "Questa immagine non può avviarsi con Secure Boot: ha già {0}, quindi è già stata preparata in precedenza per avviarsi con Secure Boot. Usa l'immagine così come è stata scaricata.",
         'This image has its diagnostics on already: what is written from it has them on.': "Questa immagine ha già la diagnostica attiva: ciò che ne viene scritto ce l'ha attiva.",
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Questa immagine di LibreELEC Hades non ha una diagnostica da attivare: ne serve una più recente. Non è stato scritto nulla.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': "Questo LibreELEC Hades non si avvia con Secure Boot, e un aggiornamento non lo attiva (per farlo bisogna riscrivere la sua partizione di sistema). Scrivi l'immagine con --secure-boot (cancella l'unità), oppure usa il programma di installazione per Windows. Non è stato modificato nulla.",
@@ -7920,9 +8127,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': "{0} c'è già e non è quel file: spostalo prima.",
         '{0} is there already, whole.': "{0} c'è già, per intero.",
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '{0} accanto a questo file non viene preso in considerazione: non può essere letto, oppure la sua firma di LibreELEC Hades non corrisponde.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0} accanto a questo file è firmato da una chiave radice di LibreELEC Hades: vengono usate le chiavi della sua politica {1}.',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: non preso: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'pt_br': {
@@ -7968,6 +8176,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Ele instala {0} na próxima inicialização, sozinho: o {1} assinado é copiado ao lado do arquivo de atualização, e o sistema o verifica.',
         'It is a boot area of a memory chip.': 'É uma área de inicialização de um chip de memória.',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'É um disco interno do PC ({0}): para instalar nele, use o instalador para Windows ou a entrada "Installer" de uma unidade USB do LibreELEC Hades.',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'É um disco interno do PC: para instalar nele, use o instalador para Windows ou a entrada "Installer" de uma unidade USB do LibreELEC Hades.',
         'It is not an image of a disk (its size).': 'Não é uma imagem de disco (o tamanho dela).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Não é uma imagem de disco com tabela de partições GPT, como as do LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Não é copiado: o LibreELEC Hades não instalaria uma versão que foi retirada.',
@@ -7987,12 +8196,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'Nenhum arquivo de atualização foi encontrado aqui: informe o caminho dele ou baixe um primeiro ("download").',
         'Not offered: {0}': 'Não oferecido: {0}',
         'Not written: {0}': 'Não gravado: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'Nada assinado pelo LibreELEC Hades a garante (não há SHA256SUMS e SHA256SUMS.sig da versão dela ao lado, ou eles não a listam: {0}).',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'Nada assinado pelo LibreELEC Hades garante este arquivo.',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada assinado que o sistema leia cita este arquivo: na próxima inicialização, o LibreELEC Hades pergunta na tela antes de instalá-lo e, com o Secure Boot, não o instala.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Nada foi copiado: o sistema instalaria um desses no lugar deste.',
         'Number of the drive (Enter: cancel):': 'Número da unidade (Enter: cancelar):',
         'Number of the release (Enter: the newest):': 'Número da versão (Enter: a mais recente):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Só continue se souber de onde ele vem (uma compilação sua, por exemplo). Digite {0} para prosseguir:',
+        'Only the keys written in this program are used.': 'São usadas apenas as chaves escritas neste programa.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} das chaves raiz: {1} chaves, piso {2}, versões retiradas: {3}.',
         'Reading: {0}% ({1} / {2})': 'Leitura: {0}% ({1} / {2})',
         'Releases (newest first):': 'Versões (a mais recente primeiro):',
@@ -8002,6 +8212,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: aceite a chave na primeira inicialização',
         'Secure Boot: one step the first time': 'Secure Boot: uma etapa na primeira vez',
         'serial {0}': 'série {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS e SHA256SUMS.sig ao lado deste arquivo não são da mesma versão, ou um deles foi alterado. Coloque os dois da versão deste arquivo ao lado dele (baixe-os de novo, em uma pasta só deles) e execute o comando de novo.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS ou SHA256SUMS.sig ao lado deste arquivo não pode ser lido.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig ao lado deste arquivo não é uma assinatura do LibreELEC Hades. Baixe a versão de novo.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig ao lado deste arquivo não foi feito com uma chave do LibreELEC Hades. Baixe a versão de novo.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Assinado pelo LibreELEC Hades: o SHA256SUMS a lista como {0} (chave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Assinado pelo LibreELEC Hades: {0} a cita ({1}, {2}).',
         'Start with Secure Boot': 'Iniciar com Secure Boot',
@@ -8028,20 +8242,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'O idioma dos textos (senão, o do sistema).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'O LibreELEC Hades desta unidade tem um certificado do Secure Boot, mas a chave dele não está mais no armazenamento, e as atualizações dele não podem ser assinadas. Grave a imagem com --secure-boot (isso apaga a unidade) ou use o instalador para Windows, que pode criar uma chave nova para ele. Nada foi alterado.',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'A lista de versões NÃO está assinada pelo LibreELEC Hades, e nada é baixado: {0}',
+        'The log, {0}, says why.': 'O motivo está no registro {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'O manifesto NÃO está assinado pelo LibreELEC Hades: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': 'A assinatura ao lado NÃO confere: {0}. Baixe-a de novo.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'As outras cópias deles lá (como SHA256SUMS (1)) também não são deste arquivo.',
+        'The signed SHA256SUMS next to this file does not list it.': 'O SHA256SUMS assinado ao lado deste arquivo não o inclui.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'O SHA256SUMS assinado ao lado deste arquivo informa outra soma de verificação para ele: ele foi alterado. Baixe-o de novo.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'O armazenamento do LibreELEC Hades na unidade tem {0} livres, e a atualização precisa de {1} (o arquivo e espaço para o sistema descompactá-lo). Inicie o LibreELEC Hades uma vez nesta unidade se ele nunca iniciou (a primeira inicialização deixa o armazenamento do tamanho da unidade), ou libere espaço nele.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'O armazenamento deste Hades ainda não tem o espaço da chave. Inicie o Hades uma vez com esta versão, desligue-o e volte para atualizar com o Secure Boot. Nada foi alterado.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'O armazenamento deste Hades não foi desligado corretamente: inicie o Hades, desligue-o e atualize de novo. Nada foi alterado.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'O sistema ainda não mostra as partições do LibreELEC Hades nesta unidade: desconecte-a e conecte-a de novo.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Há um SHA256SUMS.sig ao lado deste arquivo, mas não há SHA256SUMS.',
         'There is no drive {0}.': 'Não existe a unidade {0}.',
         'There is no file {0}.': 'Não existe o arquivo {0}.',
         'There is no room for three more entries in the folders of the image.': 'Não há espaço para mais três entradas nas pastas da imagem.',
+        'There is no SHA256SUMS.sig next to this file.': 'Não há SHA256SUMS.sig ao lado deste arquivo.',
         'There is not enough room in the system partition of the image for Secure Boot.': 'Não há espaço suficiente na partição de sistema da imagem para o Secure Boot.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Estas outras atualizações estão na pasta de atualizações dele, e o sistema instalaria uma delas no lugar desta: {0}. Digite {1} para removê-las:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Esta unidade será APAGADA, inteira, e ficará só para o LibreELEC Hades:',
-        'This image cannot start with Secure Boot ({0}).': 'Esta imagem não pode iniciar com o Secure Boot ({0}).',
         'This image cannot start with Secure Boot.': 'Esta imagem não pode iniciar com o Secure Boot.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Esta imagem não pode iniciar com o Secure Boot: ela não traz os programas de que o Secure Boot precisa (shimx64.efi e mmx64.efi, na pasta /secureboot).',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Esta imagem não pode iniciar com o Secure Boot: ela já tem {0}, então já foi preparada antes para iniciar com o Secure Boot. Use a imagem como ela foi baixada.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Esta imagem já tem o diagnóstico ativado: o que for gravado a partir dela também o terá.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Esta imagem do LibreELEC Hades não tem diagnóstico para ativar: é preciso uma mais recente. Nada foi gravado.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Este LibreELEC Hades não inicia com o Secure Boot, e uma atualização não o ativa (para isso é preciso gravar de novo a partição do sistema dele). Grave a imagem com --secure-boot (isso apaga a unidade) ou use o instalador para Windows. Nada foi alterado.',
@@ -8093,9 +8313,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} já está lá e não é esse arquivo: mova-o antes.',
         '{0} is there already, whole.': '{0} já está lá, inteiro.',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '{0} ao lado deste arquivo não é levado em conta: não pode ser lido, ou sua assinatura do LibreELEC Hades não confere.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0} ao lado deste arquivo está assinado por uma chave raiz do LibreELEC Hades: são usadas as chaves da sua política {1}.',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: não aceito: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'pt_pt': {
@@ -8141,6 +8362,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Instala {0} no próximo arranque, sozinho: o {1} assinado é copiado para junto do ficheiro de atualização, e o sistema verifica-o.',
         'It is a boot area of a memory chip.': 'É uma área de arranque de um chip de memória.',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'É um disco interno do PC ({0}): para instalar nele, use o instalador para Windows ou a entrada "Installer" de uma unidade USB do LibreELEC Hades.',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'É um disco interno do PC: para instalar nele, use o instalador para Windows ou a entrada "Installer" de uma unidade USB do LibreELEC Hades.',
         'It is not an image of a disk (its size).': 'Não é uma imagem de disco (o tamanho).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Não é uma imagem de disco com tabela de partições GPT, como as do LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Não é copiado: o LibreELEC Hades não instalaria uma versão que foi retirada.',
@@ -8160,12 +8382,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'Não foi encontrado aqui nenhum ficheiro de atualização: indique o caminho dele ou transfira um primeiro ("download").',
         'Not offered: {0}': 'Não oferecido: {0}',
         'Not written: {0}': 'Não gravado: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'Nada assinado pelo LibreELEC Hades a garante (não há SHA256SUMS e SHA256SUMS.sig da sua versão junto dela, ou não a listam: {0}).',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'Nada assinado pelo LibreELEC Hades garante este ficheiro.',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nada assinado que o sistema leia refere este ficheiro: no próximo arranque, o LibreELEC Hades pergunta no ecrã antes de o instalar e, com o Secure Boot, não o instala.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Não foi copiado nada: o sistema instalaria uma dessas em vez desta.',
         'Number of the drive (Enter: cancel):': 'Número da unidade (Enter: cancelar):',
         'Number of the release (Enter: the newest):': 'Número da versão (Enter: a mais recente):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Só continue se souber de onde vem (uma compilação sua, por exemplo). Escreva {0} para prosseguir:',
+        'Only the keys written in this program are used.': 'São usadas apenas as chaves escritas neste programa.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Política {0} das chaves de raiz: {1} chaves, mínimo {2}, versões retiradas: {3}.',
         'Reading: {0}% ({1} / {2})': 'Leitura: {0}% ({1} / {2})',
         'Releases (newest first):': 'Versões (as mais recentes primeiro):',
@@ -8175,6 +8398,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: aceite a chave no primeiro arranque',
         'Secure Boot: one step the first time': 'Secure Boot: um passo na primeira vez',
         'serial {0}': 'série {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS e SHA256SUMS.sig junto deste ficheiro não são da mesma versão, ou um deles foi alterado. Coloque os dois da versão deste ficheiro junto dele (transfira-os de novo, para uma pasta só deles) e execute o comando de novo.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS ou SHA256SUMS.sig junto deste ficheiro não pode ser lido.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig junto deste ficheiro não é uma assinatura do LibreELEC Hades. Transfira a versão de novo.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig junto deste ficheiro não foi feito com uma chave do LibreELEC Hades. Transfira a versão de novo.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Assinado pelo LibreELEC Hades: o SHA256SUMS lista-a como {0} (chave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Assinado pelo LibreELEC Hades: {0} refere-a ({1}, {2}).',
         'Start with Secure Boot': 'Arrancar com Secure Boot',
@@ -8201,20 +8428,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'A língua dos textos (caso contrário, a do sistema).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'O LibreELEC Hades desta unidade tem um certificado do Secure Boot, mas a chave dele já não está no armazenamento, e as atualizações dele não podem ser assinadas. Grave a imagem com --secure-boot (apaga a unidade) ou utilize o instalador para Windows, que lhe pode criar uma chave nova. Não foi alterado nada.',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'A lista de versões NÃO está assinada pelo LibreELEC Hades, e não é transferido nada: {0}',
+        'The log, {0}, says why.': 'O motivo está no registo {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'O manifesto NÃO está assinado pelo LibreELEC Hades: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': 'A assinatura junto dela NÃO é válida: {0}. Transfira-a de novo.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'As outras cópias deles aí (como SHA256SUMS (1)) também não são deste ficheiro.',
+        'The signed SHA256SUMS next to this file does not list it.': 'O SHA256SUMS assinado junto deste ficheiro não o inclui.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'O SHA256SUMS assinado junto deste ficheiro dá-lhe outra soma de verificação: foi alterado. Transfira-o de novo.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'O armazenamento do LibreELEC Hades na unidade tem {0} livres, e a atualização precisa de {1} (o ficheiro e espaço para o sistema o descomprimir). Inicie o LibreELEC Hades uma vez nesta unidade, se nunca arrancou (o primeiro arranque dá ao armazenamento o tamanho da unidade), ou liberte espaço nele.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'O armazenamento deste Hades ainda não tem a ranhura da chave. Inicie o Hades uma vez com esta versão, desligue-o e volte para atualizar com o Secure Boot. Não foi alterado nada.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'O armazenamento deste Hades não foi encerrado corretamente: inicie o Hades, desligue-o e atualize de novo. Não foi alterado nada.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'O sistema ainda não mostra as partições do LibreELEC Hades nesta unidade: retire-a e ligue-a de novo.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Junto deste ficheiro há um SHA256SUMS.sig, mas não há SHA256SUMS.',
         'There is no drive {0}.': 'Não existe a unidade {0}.',
         'There is no file {0}.': 'Não existe o ficheiro {0}.',
         'There is no room for three more entries in the folders of the image.': 'Não há espaço para mais três entradas nas pastas da imagem.',
+        'There is no SHA256SUMS.sig next to this file.': 'Não há nenhum SHA256SUMS.sig junto deste ficheiro.',
         'There is not enough room in the system partition of the image for Secure Boot.': 'Não há espaço suficiente na partição de sistema da imagem para o Secure Boot.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Estas outras atualizações estão na pasta de atualizações dele, e o sistema instalaria uma delas em vez desta: {0}. Escreva {1} para as remover:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Esta unidade vai ser APAGADA, por inteiro, e ficará só para o LibreELEC Hades:',
-        'This image cannot start with Secure Boot ({0}).': 'Esta imagem não pode arrancar com o Secure Boot ({0}).',
         'This image cannot start with Secure Boot.': 'Esta imagem não pode arrancar com o Secure Boot.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Esta imagem não pode arrancar com o Secure Boot: não traz os programas de que o Secure Boot precisa (shimx64.efi e mmx64.efi, na pasta /secureboot).',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Esta imagem não pode arrancar com o Secure Boot: já tem {0}, por isso já foi preparada antes para arrancar com o Secure Boot. Use a imagem tal como foi transferida.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Esta imagem já tem os diagnósticos ativados: o que for gravado a partir dela também os tem.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Esta imagem do LibreELEC Hades não tem diagnósticos para ativar: é preciso uma mais recente. Não foi gravado nada.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Este LibreELEC Hades não arranca com o Secure Boot, e uma atualização não o ativa (para isso é preciso voltar a gravar a partição do sistema dele). Grave a imagem com --secure-boot (apaga a unidade) ou utilize o instalador para Windows. Não foi alterado nada.',
@@ -8266,9 +8499,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} já lá está e não é esse ficheiro: mova-o primeiro.',
         '{0} is there already, whole.': '{0} já lá está, inteiro.',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '{0} junto deste ficheiro não é tido em conta: não pode ser lido, ou a sua assinatura do LibreELEC Hades não confere.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0} junto deste ficheiro está assinado por uma chave de raiz do LibreELEC Hades: são usadas as chaves da sua política {1}.',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: não tomado: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'nl': {
@@ -8314,6 +8548,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Het installeert {0} bij de volgende start, vanzelf: de ondertekende {1} wordt naast het updatebestand gekopieerd, en het systeem controleert die.',
         'It is a boot area of a memory chip.': 'Het is een opstartgebied van een geheugenchip.',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Het is een schijf in de pc ({0}): gebruik het installatieprogramma voor Windows, of het item "Installer" van een USB-station met LibreELEC Hades, om er te installeren.',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Het is een schijf in de pc: gebruik het installatieprogramma voor Windows, of het item "Installer" van een USB-station met LibreELEC Hades, om er te installeren.',
         'It is not an image of a disk (its size).': 'Het is geen image van een schijf (de grootte).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Het is geen image van een schijf met een GPT-partitietabel, zoals die van LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Het wordt niet gekopieerd: LibreELEC Hades zou een ingetrokken release niet installeren.',
@@ -8333,12 +8568,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'Hier is geen updatebestand gevonden: geef het pad op, of download er eerst een ("download").',
         'Not offered: {0}': 'Niet aangeboden: {0}',
         'Not written: {0}': 'Niet geschreven: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'Niets dat door LibreELEC Hades is ondertekend, staat ervoor in (geen SHA256SUMS en SHA256SUMS.sig van de release ernaast, of ze vermelden het niet: {0}).',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'Niets dat door LibreELEC Hades is ondertekend, staat in voor dit bestand.',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Niets wat het systeem leest en dat is ondertekend, noemt dit bestand: bij de volgende start vraagt LibreELEC Hades op zijn scherm of het mag worden geïnstalleerd, en met Secure Boot installeert het dit niet.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Er is niets gekopieerd: het systeem zou een van die in plaats van deze installeren.',
         'Number of the drive (Enter: cancel):': 'Nummer van het station (Enter: annuleren):',
         'Number of the release (Enter: the newest):': 'Nummer van de release (Enter: de nieuwste):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Ga alleen verder als u weet waar het vandaan komt (bijvoorbeeld uw eigen build). Typ {0} om door te gaan:',
+        'Only the keys written in this program are used.': 'Alleen de sleutels die in dit programma staan worden gebruikt.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Beleid {0} van de rootsleutels: {1} sleutels, ondergrens {2}, ingetrokken releases: {3}.',
         'Reading: {0}% ({1} / {2})': 'Lezen: {0}% ({1} / {2})',
         'Releases (newest first):': 'Releases (nieuwste eerst):',
@@ -8348,6 +8584,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: de sleutel accepteren bij de eerste start',
         'Secure Boot: one step the first time': 'Secure Boot: de eerste keer één stap',
         'serial {0}': 'serienummer {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS en SHA256SUMS.sig naast dit bestand zijn niet van dezelfde release, of een van beide is gewijzigd. Zet de twee van de release van dit bestand ernaast (download ze opnieuw, in een eigen map) en voer de opdracht opnieuw uit.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS of SHA256SUMS.sig naast dit bestand kan niet worden gelezen.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig naast dit bestand is geen handtekening van LibreELEC Hades. Download de release opnieuw.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig naast dit bestand is niet gemaakt met een sleutel van LibreELEC Hades. Download de release opnieuw.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Ondertekend door LibreELEC Hades: SHA256SUMS vermeldt het als {0} (sleutel {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Ondertekend door LibreELEC Hades: {0} vermeldt het ({1}, {2}).',
         'Start with Secure Boot': 'Starten met Secure Boot',
@@ -8374,20 +8614,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'De taal van de teksten (anders die van het systeem).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'De LibreELEC Hades op dit station heeft een Secure Boot-certificaat, maar de sleutel staat niet meer in de opslag, en de updates kunnen niet worden ondertekend. Schrijf het image met --secure-boot (dit wist het station), of gebruik het installatieprogramma voor Windows, dat er een nieuwe sleutel voor kan maken. Er is niets gewijzigd.',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'De lijst met releases is NIET ondertekend door LibreELEC Hades, en er wordt niets gedownload: {0}',
+        'The log, {0}, says why.': 'De reden staat in het logboek {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'Het manifest is NIET ondertekend door LibreELEC Hades: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': 'De handtekening ernaast klopt NIET: {0}. Download het opnieuw.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'De andere exemplaren ervan daar (zoals SHA256SUMS (1)) zijn ook niet van dit bestand.',
+        'The signed SHA256SUMS next to this file does not list it.': 'De ondertekende SHA256SUMS naast dit bestand vermeldt het niet.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'De ondertekende SHA256SUMS naast dit bestand geeft het een andere controlesom: het is gewijzigd. Download het opnieuw.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'De opslag van LibreELEC Hades op het station heeft {0} vrij, en de update heeft {1} nodig (het bestand, en ruimte voor het systeem om het uit te pakken). Start LibreELEC Hades één keer op dit station als het nog nooit is gestart (bij de eerste start wordt de opslag zo groot als het station), of maak er wat ruimte in vrij.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'De opslag van deze Hades heeft zijn sleutelsleuf nog niet. Start Hades één keer met deze versie, sluit het af en kom terug om bij te werken met Secure Boot. Er is niets gewijzigd.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'De opslag van deze Hades is niet netjes afgesloten: start Hades, sluit het af en werk opnieuw bij. Er is niets gewijzigd.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Het systeem toont de partities van LibreELEC Hades op dit station nog niet: koppel het los en sluit het opnieuw aan.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Er staat een SHA256SUMS.sig naast dit bestand, maar geen SHA256SUMS.',
         'There is no drive {0}.': 'Er is geen station {0}.',
         'There is no file {0}.': 'Er is geen bestand {0}.',
         'There is no room for three more entries in the folders of the image.': 'Er is geen ruimte voor nog drie items in de mappen van het image.',
+        'There is no SHA256SUMS.sig next to this file.': 'Er staat geen SHA256SUMS.sig naast dit bestand.',
         'There is not enough room in the system partition of the image for Secure Boot.': 'Er is niet genoeg ruimte in de systeempartitie van het image voor Secure Boot.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Deze andere updates staan in de updatemap, en het systeem zou er een van installeren in plaats van deze: {0}. Typ {1} om ze te verwijderen:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Dit station wordt GEWIST, helemaal, en blijft over voor LibreELEC Hades alleen:',
-        'This image cannot start with Secure Boot ({0}).': 'Dit image kan niet starten met Secure Boot ({0}).',
         'This image cannot start with Secure Boot.': 'Dit image kan niet starten met Secure Boot.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': "Dit image kan niet starten met Secure Boot: het bevat de programma's niet die Secure Boot nodig heeft (shimx64.efi en mmx64.efi, in de map /secureboot).",
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Dit image kan niet starten met Secure Boot: het heeft al {0}, dus het is al eerder klaargemaakt om met Secure Boot te starten. Gebruik het image zoals het is gedownload.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Dit image heeft zijn diagnose al aan: wat ervan wordt geschreven, heeft haar aan.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Dit image van LibreELEC Hades heeft geen diagnose om in te schakelen: een recenter image is nodig. Er is niets geschreven.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Deze LibreELEC Hades start niet met Secure Boot, en een update schakelt het niet in (daarvoor moet de systeempartitie opnieuw worden geschreven). Schrijf het image met --secure-boot (dit wist het station), of gebruik het installatieprogramma voor Windows. Er is niets gewijzigd.',
@@ -8439,9 +8685,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} staat er al en is niet dat bestand: verplaats het eerst.',
         '{0} is there already, whole.': '{0} staat er al, compleet.',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '{0} naast dit bestand wordt niet gebruikt: het kan niet worden gelezen, of de handtekening van LibreELEC Hades klopt niet.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0} naast dit bestand is ondertekend met een rootsleutel van LibreELEC Hades: de sleutels van beleid {1} worden gebruikt.',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: niet overgenomen: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'pl': {
@@ -8487,6 +8734,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Zainstaluje {0} przy następnym uruchomieniu, samo: podpisany {1} jest kopiowany obok pliku aktualizacji, a system go sprawdza.',
         'It is a boot area of a memory chip.': 'To obszar rozruchowy układu pamięci.',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'To dysk wewnątrz komputera ({0}): aby tam zainstalować, użyj instalatora dla systemu Windows lub pozycji „Installer” napędu USB z LibreELEC Hades.',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'To dysk wewnątrz komputera: aby tam zainstalować, użyj instalatora dla systemu Windows lub pozycji „Installer” napędu USB z LibreELEC Hades.',
         'It is not an image of a disk (its size).': 'To nie jest obraz dysku (jego rozmiar).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'To nie jest obraz dysku z tablicą partycji GPT, jak obrazy LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Nie zostanie skopiowany: LibreELEC Hades nie zainstalowałby wycofanego wydania.',
@@ -8506,12 +8754,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'Nie znaleziono tu pliku aktualizacji: podaj jego ścieżkę lub najpierw jeden pobierz („download”).',
         'Not offered: {0}': 'Nie oferowany: {0}',
         'Not written: {0}': 'Nie zapisano: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'Nic podpisanego przez LibreELEC Hades go nie poświadcza (brak SHA256SUMS i SHA256SUMS.sig jego wydania obok albo nie wymieniają go: {0}).',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'Nic podpisanego przez LibreELEC Hades nie poświadcza tego pliku.',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Nic podpisanego, co czyta system, nie wymienia tego pliku: przy następnym uruchomieniu LibreELEC Hades zapyta na swoim ekranie, zanim go zainstaluje, a przy Secure Boot go nie zainstaluje.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Nic nie skopiowano: system zainstalowałby któryś z nich zamiast tego.',
         'Number of the drive (Enter: cancel):': 'Numer napędu (Enter: anuluj):',
         'Number of the release (Enter: the newest):': 'Numer wydania (Enter: najnowsze):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Kontynuuj tylko wtedy, gdy wiesz, skąd pochodzi (na przykład własna kompilacja). Wpisz {0}, aby przejść dalej:',
+        'Only the keys written in this program are used.': 'Używane są tylko klucze zapisane w tym programie.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Zasady {0} kluczy głównych: kluczy {1}, dolny próg {2}, wycofanych wydań: {3}.',
         'Reading: {0}% ({1} / {2})': 'Odczyt: {0}% ({1} / {2})',
         'Releases (newest first):': 'Wydania (od najnowszego):',
@@ -8521,6 +8770,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: zaakceptuj klucz przy pierwszym uruchomieniu',
         'Secure Boot: one step the first time': 'Secure Boot: jeden krok za pierwszym razem',
         'serial {0}': 'numer seryjny {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS i SHA256SUMS.sig obok tego pliku nie pochodzą z tego samego wydania albo jeden z nich został zmieniony. Umieść obok niego oba pliki wydania tego pliku (pobierz je ponownie, do osobnego folderu) i uruchom polecenie ponownie.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'Nie można odczytać SHA256SUMS lub SHA256SUMS.sig obok tego pliku.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig obok tego pliku nie jest podpisem LibreELEC Hades. Pobierz wydanie ponownie.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig obok tego pliku nie został wykonany kluczem LibreELEC Hades. Pobierz wydanie ponownie.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Podpisano przez LibreELEC Hades: SHA256SUMS wymienia go jako {0} (klucz {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Podpisano przez LibreELEC Hades: {0} wymienia go ({1}, {2}).',
         'Start with Secure Boot': 'Uruchamiaj z Secure Boot',
@@ -8547,20 +8800,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'Język tekstów (w przeciwnym razie język systemu).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'LibreELEC Hades na tym napędzie ma certyfikat Secure Boot, ale jego klucza nie ma już w magazynie i jego aktualizacji nie można podpisać. Zapisz obraz z --secure-boot (wymaże to napęd) albo użyj instalatora dla Windows, który może utworzyć mu nowy klucz. Nic nie zostało zmienione.',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Lista wydań NIE jest podpisana przez LibreELEC Hades i nic nie jest pobierane: {0}',
+        'The log, {0}, says why.': 'Przyczyna jest w dzienniku {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'Manifest NIE jest podpisany przez LibreELEC Hades: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': 'Podpis obok niego NIE jest prawidłowy: {0}. Pobierz go ponownie.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Inne ich kopie tam (takie jak SHA256SUMS (1)) również nie pochodzą od tego pliku.',
+        'The signed SHA256SUMS next to this file does not list it.': 'Podpisany SHA256SUMS obok tego pliku go nie zawiera.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Podpisany SHA256SUMS obok tego pliku podaje dla niego inną sumę kontrolną: został zmieniony. Pobierz go ponownie.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Magazyn LibreELEC Hades na napędzie ma {0} wolnego miejsca, a aktualizacja potrzebuje {1} (plik i miejsce, aby system mógł go rozpakować). Uruchom LibreELEC Hades raz na tym napędzie, jeśli nigdy nie był uruchamiany (jego pierwszy start powiększa magazyn do rozmiaru napędu), albo zwolnij w nim trochę miejsca.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'Magazyn tego Hades nie ma jeszcze swojego gniazda klucza. Uruchom Hades raz w tej wersji, wyłącz go i wróć, aby zaktualizować z Secure Boot. Nic nie zostało zmienione.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Magazyn tego Hades nie został poprawnie wyłączony: uruchom Hades, wyłącz go i zaktualizuj ponownie. Nic nie zostało zmienione.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'System nie pokazuje jeszcze partycji LibreELEC Hades na tym napędzie: odłącz go i podłącz ponownie.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Obok tego pliku jest SHA256SUMS.sig, ale nie ma SHA256SUMS.',
         'There is no drive {0}.': 'Nie ma napędu {0}.',
         'There is no file {0}.': 'Nie ma pliku {0}.',
         'There is no room for three more entries in the folders of the image.': 'W folderach obrazu nie ma miejsca na trzy kolejne pozycje.',
+        'There is no SHA256SUMS.sig next to this file.': 'Obok tego pliku nie ma SHA256SUMS.sig.',
         'There is not enough room in the system partition of the image for Secure Boot.': 'W partycji systemowej obrazu nie ma dość miejsca na Secure Boot.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Te inne aktualizacje są w jego folderze aktualizacji, a system zainstalowałby jedną z nich zamiast tej: {0}. Wpisz {1}, aby je usunąć:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Ten napęd zostanie WYMAZANY w całości i przeznaczony wyłącznie dla LibreELEC Hades:',
-        'This image cannot start with Secure Boot ({0}).': 'Ten obraz nie może startować z Secure Boot ({0}).',
         'This image cannot start with Secure Boot.': 'Ten obraz nie może startować z Secure Boot.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Ten obraz nie może startować z Secure Boot: nie zawiera programów potrzebnych do Secure Boot (shimx64.efi i mmx64.efi w folderze /secureboot).',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Ten obraz nie może startować z Secure Boot: ma już {0}, więc został już wcześniej przygotowany do startu z Secure Boot. Użyj obrazu w takiej postaci, w jakiej został pobrany.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Ten obraz ma już włączoną diagnostykę: to, co z niego zapisano, ma ją włączoną.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Ten obraz LibreELEC Hades nie ma diagnostyki do włączenia: potrzebny jest nowszy. Nic nie zostało zapisane.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Ten LibreELEC Hades nie uruchamia się z Secure Boot, a aktualizacja go nie włącza (do tego trzeba ponownie zapisać jego partycję systemową). Zapisz obraz z --secure-boot (wymaże to napęd) albo użyj instalatora dla Windows. Nic nie zostało zmienione.',
@@ -8612,9 +8871,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} już tam jest i nie jest tym plikiem: najpierw go przenieś.',
         '{0} is there already, whole.': '{0} już tam jest, w całości.',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '{0} obok tego pliku nie jest brany pod uwagę: nie można go odczytać albo jego podpis LibreELEC Hades się nie zgadza.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0} obok tego pliku jest podpisany kluczem głównym LibreELEC Hades: używane są klucze jego zasad {1}.',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: nie przejęto: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'ru': {
@@ -8660,6 +8920,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': 'Он установит {0} при следующем запуске сам: подписанный {1} копируется рядом с файлом обновления, и система проверяет его.',
         'It is a boot area of a memory chip.': 'Это загрузочная область микросхемы памяти.',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Это диск внутри компьютера ({0}): чтобы установить на него, используйте установщик для Windows или пункт «Installer» USB-накопителя с LibreELEC Hades.',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Это диск внутри компьютера: чтобы установить на него, используйте установщик для Windows или пункт «Installer» USB-накопителя с LibreELEC Hades.',
         'It is not an image of a disk (its size).': 'Это не образ диска (его размер).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'Это не образ диска с таблицей разделов GPT, как у образов LibreELEC Hades.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Он не копируется: LibreELEC Hades не установил бы отозванный выпуск.',
@@ -8679,12 +8940,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'Здесь файл обновления не найден: укажите путь к нему или сначала скачайте его («download»).',
         'Not offered: {0}': 'Не предлагается: {0}',
         'Not written: {0}': 'Не записывается: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'Ничто, подписанное LibreELEC Hades, не подтверждает его (рядом нет SHA256SUMS и SHA256SUMS.sig его выпуска, или в них его нет: {0}).',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'Ничто, подписанное LibreELEC Hades, не подтверждает этот файл.',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Ничто подписанное, что читает система, не называет этот файл: при следующем запуске LibreELEC Hades спросит на своём экране, прежде чем установить его, а при Secure Boot не установит его.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Ничего не скопировано: система установила бы один из них вместо этого.',
         'Number of the drive (Enter: cancel):': 'Номер накопителя (Enter: отмена):',
         'Number of the release (Enter: the newest):': 'Номер выпуска (Enter: самый новый):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Продолжайте, только если знаете, откуда он (например, ваша собственная сборка). Введите {0}, чтобы продолжить:',
+        'Only the keys written in this program are used.': 'Используются только ключи, записанные в этой программе.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Политика {0} корневых ключей: ключей {1}, нижний порог {2}, отозванных выпусков: {3}.',
         'Reading: {0}% ({1} / {2})': 'Чтение: {0}% ({1} / {2})',
         'Releases (newest first):': 'Выпуски (сначала новые):',
@@ -8694,6 +8956,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: принять ключ при первом запуске',
         'Secure Boot: one step the first time': 'Secure Boot: один шаг в первый раз',
         'serial {0}': 'серийный номер {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'SHA256SUMS и SHA256SUMS.sig рядом с этим файлом — не от одного выпуска, или один из них изменён. Положите рядом с ним оба файла выпуска этого файла (скачайте их снова, в отдельную папку) и запустите команду снова.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'SHA256SUMS или SHA256SUMS.sig рядом с этим файлом не удаётся прочитать.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig рядом с этим файлом не является подписью LibreELEC Hades. Скачайте выпуск снова.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'SHA256SUMS.sig рядом с этим файлом сделан не ключом LibreELEC Hades. Скачайте выпуск снова.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Подписано LibreELEC Hades: SHA256SUMS перечисляет его как {0} (ключ {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Подписано LibreELEC Hades: {0} называет его ({1}, {2}).',
         'Start with Secure Boot': 'Запускать с Secure Boot',
@@ -8720,20 +8986,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'Язык текстов (иначе язык системы).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'У LibreELEC Hades на этом накопителе есть сертификат Secure Boot, но его ключа больше нет в хранилище, и его обновления нельзя подписать. Запишите образ с --secure-boot (это сотрёт накопитель) или воспользуйтесь установщиком для Windows, который может создать ему новый ключ. Ничего не изменено.',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Список выпусков НЕ подписан LibreELEC Hades, и ничего не скачивается: {0}',
+        'The log, {0}, says why.': 'Причина указана в журнале {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'Манифест НЕ подписан LibreELEC Hades: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': 'Подпись рядом с ним НЕ верна: {0}. Скачайте её снова.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Другие их копии там (например, SHA256SUMS (1)) тоже не от этого файла.',
+        'The signed SHA256SUMS next to this file does not list it.': 'Подписанный SHA256SUMS рядом с этим файлом не содержит его.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Подписанный SHA256SUMS рядом с этим файлом указывает для него другую контрольную сумму: он изменён. Скачайте его снова.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'В хранилище LibreELEC Hades на накопителе свободно {0}, а обновлению нужно {1} (файл и место, чтобы система могла его распаковать). Запустите LibreELEC Hades на этом накопителе один раз, если он ни разу не запускался (при первом запуске хранилище становится размером с накопитель), или освободите в нём немного места.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'В хранилище этого Hades ещё нет слота для ключа. Запустите Hades один раз с этой версией, выключите его и вернитесь, чтобы обновить с Secure Boot. Ничего не изменено.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'Хранилище этого Hades было выключено некорректно: запустите Hades, выключите его и обновите снова. Ничего не изменено.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Система ещё не показывает разделы LibreELEC Hades на этом накопителе: отключите его и подключите снова.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Рядом с этим файлом есть SHA256SUMS.sig, но нет SHA256SUMS.',
         'There is no drive {0}.': 'Накопителя {0} нет.',
         'There is no file {0}.': 'Файла {0} нет.',
         'There is no room for three more entries in the folders of the image.': 'В папках образа нет места для ещё трёх записей.',
+        'There is no SHA256SUMS.sig next to this file.': 'Рядом с этим файлом нет SHA256SUMS.sig.',
         'There is not enough room in the system partition of the image for Secure Boot.': 'В системном разделе образа недостаточно места для Secure Boot.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Эти другие обновления лежат в его папке обновлений, и система установила бы одно из них вместо этого: {0}. Введите {1}, чтобы удалить их:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Этот накопитель будет СТЁРТ целиком и отдан только LibreELEC Hades:',
-        'This image cannot start with Secure Boot ({0}).': 'Этот образ не может запускаться с Secure Boot ({0}).',
         'This image cannot start with Secure Boot.': 'Этот образ не может запускаться с Secure Boot.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'Этот образ не может запускаться с Secure Boot: в нём нет программ, которые нужны Secure Boot (shimx64.efi и mmx64.efi в папке /secureboot).',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Этот образ не может запускаться с Secure Boot: в нём уже есть {0}, значит, он уже был подготовлен к запуску с Secure Boot. Используйте образ в том виде, в каком он был скачан.',
         'This image has its diagnostics on already: what is written from it has them on.': 'В этом образе диагностика уже включена: записанное с него имеет её включённой.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'В этом образе LibreELEC Hades нет диагностики, которую можно включить: нужен более новый. Ничего не записано.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Этот LibreELEC Hades не запускается с Secure Boot, и обновление его не включает (для этого нужно заново записать его системный раздел). Запишите образ с --secure-boot (это сотрёт накопитель) или воспользуйтесь установщиком для Windows. Ничего не изменено.',
@@ -8785,9 +9057,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} уже есть, и это не тот файл: сначала переместите его.',
         '{0} is there already, whole.': '{0} уже есть, целиком.',
         '{0} MB': '{0} МБ',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '{0} рядом с этим файлом не принимается: его не удаётся прочитать, или его подпись LibreELEC Hades не сходится.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0} рядом с этим файлом подписан корневым ключом LibreELEC Hades: используются ключи его политики {1}.',
         '{0} TB': '{0} ТБ',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: не забран: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'tr': {
@@ -8833,6 +9106,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '{0} sürümünü bir sonraki başlatmada kendi kendine yükler: imzalı {1}, güncelleme dosyasının yanına kopyalanır ve sistem onu denetler.',
         'It is a boot area of a memory chip.': 'Bir bellek yongasının önyükleme alanıdır.',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Bilgisayarın içindeki bir disk ({0}): oraya yüklemek için Windows yükleyicisini veya LibreELEC Hades USB sürücüsünün "Installer" girdisini kullanın.',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'Bilgisayarın içindeki bir disk: oraya yüklemek için Windows yükleyicisini veya LibreELEC Hades USB sürücüsünün "Installer" girdisini kullanın.',
         'It is not an image of a disk (its size).': 'Bir disk görüntüsü değil (boyutu).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'LibreELEC Hades görüntüleri gibi GPT bölüm tablolu bir disk görüntüsü değil.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'Kopyalanmaz: LibreELEC Hades geri çekilmiş bir sürümü yüklemezdi.',
@@ -8852,12 +9126,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'Burada güncelleme dosyası bulunamadı: yolunu verin veya önce bir tane indirin ("download").',
         'Not offered: {0}': 'Sunulmuyor: {0}',
         'Not written: {0}': 'Yazılmadı: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': "LibreELEC Hades'in imzaladığı hiçbir şey bunu doğrulamıyor (yanında sürümünün SHA256SUMS ve SHA256SUMS.sig dosyaları yok veya onu listelemiyorlar: {0}).",
+        'Nothing signed by LibreELEC Hades vouches for this file.': "LibreELEC Hades'in imzaladığı hiçbir şey bu dosyayı doğrulamıyor.",
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'Sistemin okuduğu imzalı hiçbir şey bu dosyayı adlandırmıyor: bir sonraki başlatmada LibreELEC Hades onu yüklemeden önce ekranında sorar ve Secure Boot ile yüklemez.',
         'Nothing was copied: the system would install one of those in place of this one.': 'Hiçbir şey kopyalanmadı: sistem bunun yerine onlardan birini yüklerdi.',
         'Number of the drive (Enter: cancel):': 'Sürücünün numarası (Enter: iptal):',
         'Number of the release (Enter: the newest):': 'Sürümün numarası (Enter: en yeni):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': 'Yalnızca nereden geldiğini biliyorsanız devam edin (örneğin kendi derlemeniz). Devam etmek için {0} yazın:',
+        'Only the keys written in this program are used.': 'Yalnızca bu programda yazılı anahtarlar kullanılır.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'Kök anahtarların {0} ilkesi: {1} anahtar, alt sınır {2}, geri çekilen sürümler: {3}.',
         'Reading: {0}% ({1} / {2})': 'Okunuyor: %{0} ({1} / {2})',
         'Releases (newest first):': 'Sürümler (en yeni önce):',
@@ -8867,6 +9142,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: anahtarı ilk başlatmada kabul edin',
         'Secure Boot: one step the first time': 'Secure Boot: ilk seferde tek bir adım',
         'serial {0}': 'seri no {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'Bu dosyanın yanındaki SHA256SUMS ve SHA256SUMS.sig aynı sürümden değil veya biri değiştirilmiş. Bu dosyanın sürümüne ait ikisini yanına koyun (yeniden, kendi klasörlerine indirin) ve komutu yeniden çalıştırın.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'Bu dosyanın yanındaki SHA256SUMS veya SHA256SUMS.sig okunamıyor.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'Bu dosyanın yanındaki SHA256SUMS.sig bir LibreELEC Hades imzası değil. Sürümü yeniden indirin.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'Bu dosyanın yanındaki SHA256SUMS.sig bir LibreELEC Hades anahtarıyla yapılmamış. Sürümü yeniden indirin.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'LibreELEC Hades tarafından imzalandı: SHA256SUMS bunu {0} olarak listeliyor (anahtar {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'LibreELEC Hades tarafından imzalandı: {0} bunu adlandırıyor ({1}, {2}).',
         'Start with Secure Boot': 'Secure Boot ile başlat',
@@ -8893,20 +9172,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'Metinlerin dili (yoksa sistemin dili).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': "Bu sürücüdeki LibreELEC Hades'in bir Secure Boot sertifikası var, ancak anahtarı artık deposunda değil ve güncellemeleri imzalanamıyor. Görüntüyü --secure-boot ile yazın (sürücüyü siler) ya da ona yeni bir anahtar oluşturabilen Windows yükleyicisini kullanın. Hiçbir şey değiştirilmedi.",
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Sürümler listesi LibreELEC Hades tarafından İMZALANMAMIŞ ve hiçbir şey indirilmiyor: {0}',
+        'The log, {0}, says why.': 'Nedeni günlükte yazıyor: {0}.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'Manifest LibreELEC Hades tarafından İMZALANMAMIŞ: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': 'Yanındaki imza GEÇERLİ DEĞİL: {0}. Yeniden indirin.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'Orada bunların diğer kopyaları (SHA256SUMS (1) gibi) de bu dosyaya ait değil.',
+        'The signed SHA256SUMS next to this file does not list it.': 'Bu dosyanın yanındaki imzalı SHA256SUMS onu listelemiyor.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Bu dosyanın yanındaki imzalı SHA256SUMS onun için başka bir sağlama toplamı veriyor: değiştirilmiş. Yeniden indirin.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Sürücüdeki LibreELEC Hades deposunda {0} boş yer var ve güncelleme {1} gerektiriyor (dosya ve sistemin açması için yer). LibreELEC Hades hiç başlatılmadıysa bu sürücüde bir kez başlatın (ilk başlatma depoyu sürücü kadar büyük yapar) veya içinde biraz yer açın.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': "Bu Hades'in deposunda henüz anahtar yuvası yok. Hades'i bu sürümle bir kez başlatın, kapatın ve Secure Boot ile güncellemek için geri gelin. Hiçbir şey değiştirilmedi.",
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': "Bu Hades'in deposu düzgün kapatılmamış: Hades'i başlatın, kapatın ve yeniden güncelleyin. Hiçbir şey değiştirilmedi.",
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'Sistem bu sürücüdeki LibreELEC Hades bölümlerini henüz göstermiyor: sürücüyü çıkarıp yeniden takın.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Bu dosyanın yanında bir SHA256SUMS.sig var, ancak SHA256SUMS yok.',
         'There is no drive {0}.': '{0} sürücüsü yok.',
         'There is no file {0}.': '{0} dosyası yok.',
         'There is no room for three more entries in the folders of the image.': 'Görüntünün klasörlerinde üç girdi daha için yer yok.',
+        'There is no SHA256SUMS.sig next to this file.': 'Bu dosyanın yanında SHA256SUMS.sig yok.',
         'There is not enough room in the system partition of the image for Secure Boot.': 'Görüntünün sistem bölümünde Secure Boot için yeterli yer yok.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'Bu diğer güncellemeler güncelleme klasöründe ve sistem bunun yerine onlardan birini yüklerdi: {0}. Kaldırmak için {1} yazın:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Bu sürücü bütünüyle SİLİNECEK ve yalnızca LibreELEC Hades için bırakılacak:',
-        'This image cannot start with Secure Boot ({0}).': 'Bu görüntü Secure Boot ile başlayamaz ({0}).',
         'This image cannot start with Secure Boot.': 'Bu görüntü Secure Boot ile başlayamaz.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': "Bu görüntü Secure Boot ile başlayamaz: Secure Boot'un ihtiyaç duyduğu programları içermiyor (/secureboot klasöründeki shimx64.efi ve mmx64.efi).",
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'Bu görüntü Secure Boot ile başlayamaz: içinde zaten {0} var, yani daha önce Secure Boot ile başlayacak şekilde hazırlanmış. Görüntüyü indirildiği haliyle kullanın.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Bu görüntüde tanılama zaten açık: ondan yazılanda da açık olur.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': "LibreELEC Hades'in bu görüntüsünde açılacak tanılama yok: daha yenisi gerekir. Hiçbir şey yazılmadı.",
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Bu LibreELEC Hades Secure Boot ile başlamıyor ve bir güncelleme onu açmaz (bunun için sistem bölümünün yeniden yazılması gerekir). Görüntüyü --secure-boot ile yazın (sürücüyü siler) ya da Windows yükleyicisini kullanın. Hiçbir şey değiştirilmedi.',
@@ -8958,9 +9243,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} zaten orada ve o dosya değil: önce başka yere taşıyın.',
         '{0} is there already, whole.': '{0} zaten orada, tam.',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': 'Bu dosyanın yanındaki {0} dikkate alınmıyor: okunamıyor veya LibreELEC Hades imzası tutmuyor.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': 'Bu dosyanın yanındaki {0}, bir LibreELEC Hades kök anahtarıyla imzalanmış: {1} ilkesinin anahtarları kullanılır.',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: alınmadı: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'zh_cn': {
@@ -9006,6 +9292,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '下次启动时它会自动安装 {0}：已签名的 {1} 会复制到更新文件旁边，系统会对其进行检查。',
         'It is a boot area of a memory chip.': '它是存储芯片的引导区。',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': '它是电脑内部的磁盘（{0}）：要安装到那里，请使用 Windows 版安装程序，或 LibreELEC Hades USB 驱动器的“Installer”条目。',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': '它是电脑内部的磁盘：要安装到那里，请使用 Windows 版安装程序，或 LibreELEC Hades USB 驱动器的“Installer”条目。',
         'It is not an image of a disk (its size).': '它不是磁盘镜像（根据其大小判断）。',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': '它不是带有 GPT 分区表的磁盘镜像，而 LibreELEC Hades 的镜像都是如此。',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': '未复制：LibreELEC Hades 不会安装已被撤回的版本。',
@@ -9025,12 +9312,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': '这里没有找到更新文件：请提供其路径，或先下载一个（“download”）。',
         'Not offered: {0}': '不提供：{0}',
         'Not written: {0}': '未写入：{0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'LibreELEC Hades 没有签名为它作保（其旁边没有同一版本的 SHA256SUMS 和 SHA256SUMS.sig，或者它们没有列出它：{0}）。',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'LibreELEC Hades 没有签名为此文件作保。',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': '系统读取的已签名文件中没有提到此文件：下次启动时，LibreELEC Hades 会先在屏幕上询问，然后才安装它；启用 Secure Boot 时则不会安装它。',
         'Nothing was copied: the system would install one of those in place of this one.': '未复制：系统会安装其中之一，而不是这个文件。',
         'Number of the drive (Enter: cancel):': '驱动器编号（按 Enter：取消）：',
         'Number of the release (Enter: the newest):': '版本编号（按 Enter：最新版）：',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '只有在你知道它的来源时才继续（例如你自己构建的镜像）。输入 {0} 继续：',
+        'Only the keys written in this program are used.': '仅使用写在本程序中的密钥。',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': '根密钥策略 {0}：{1} 个密钥，下限 {2}，已撤回的版本：{3}。',
         'Reading: {0}% ({1} / {2})': '正在读取：{0}%（{1} / {2}）',
         'Releases (newest first):': '版本（最新的在前）：',
@@ -9040,6 +9328,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot：首次启动时接受密钥',
         'Secure Boot: one step the first time': 'Secure Boot：首次需要一个步骤',
         'serial {0}': '序列号 {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": '此文件旁边的 SHA256SUMS 和 SHA256SUMS.sig 不属于同一个版本，或其中之一已被更改。请把此文件所属版本的这两个文件放到它旁边（重新下载，放到单独的文件夹中），然后重新运行该命令。',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': '无法读取此文件旁边的 SHA256SUMS 或 SHA256SUMS.sig。',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': '此文件旁边的 SHA256SUMS.sig 不是 LibreELEC Hades 的签名。请重新下载该版本。',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': '此文件旁边的 SHA256SUMS.sig 不是用 LibreELEC Hades 的密钥生成的。请重新下载该版本。',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': '由 LibreELEC Hades 签名：SHA256SUMS 将其列为 {0}（密钥 {1}）。',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': '由 LibreELEC Hades 签名：{0} 提到了它（{1}，{2}）。',
         'Start with Secure Boot': '以 Secure Boot 启动',
@@ -9066,20 +9358,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': '文本的语言（否则使用系统的语言）。',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': '此驱动器上的 LibreELEC Hades 有 Secure Boot 证书，但它的密钥已不在其存储中，因此无法为它的更新签名。请用 --secure-boot 写入镜像（会清除驱动器），或者使用 Windows 版安装程序，它可以为其生成新密钥。未做任何更改。',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': '版本列表没有 LibreELEC Hades 的签名，因此不会下载任何内容：{0}',
+        'The log, {0}, says why.': '原因见日志 {0}。',
         'The manifest is NOT signed by LibreELEC Hades: {0}': '清单没有 LibreELEC Hades 的签名：{0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': '它旁边的签名不成立：{0}。请重新下载。',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': '那里的其他副本（例如 SHA256SUMS (1)）同样不属于此文件。',
+        'The signed SHA256SUMS next to this file does not list it.': '此文件旁边的已签名 SHA256SUMS 中没有列出它。',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '此文件旁边的已签名 SHA256SUMS 给出的此文件校验和不同：它被更改过。请重新下载。',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '驱动器上 LibreELEC Hades 的存储只有 {0} 可用，而更新需要 {1}（文件本身，以及供系统解压的空间）。如果 LibreELEC Hades 从未在此驱动器上启动过，请先启动一次（首次启动会把存储扩大到驱动器的大小），或者释放其中的一些空间。',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': '此 Hades 的存储中还没有密钥槽。请用此版本启动一次 Hades，将其关机，然后再回来以 Secure Boot 方式更新。未做任何更改。',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '此 Hades 的存储没有被正常关闭：请启动 Hades，将其关机，然后再次更新。未做任何更改。',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': '系统尚未显示此驱动器上的 LibreELEC Hades 分区：请拔出后重新插入。',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': '此文件旁边有 SHA256SUMS.sig，但没有 SHA256SUMS。',
         'There is no drive {0}.': '没有驱动器 {0}。',
         'There is no file {0}.': '没有文件 {0}。',
         'There is no room for three more entries in the folders of the image.': '镜像的文件夹中没有再容纳三个条目的空间。',
+        'There is no SHA256SUMS.sig next to this file.': '此文件旁边没有 SHA256SUMS.sig。',
         'There is not enough room in the system partition of the image for Secure Boot.': '镜像的系统分区中没有足够的空间来支持 Secure Boot。',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': '更新文件夹中还有这些其他更新，系统会安装其中之一，而不是这个：{0}。输入 {1} 将它们移除：',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': '此驱动器将被整个清除，并仅留给 LibreELEC Hades 使用：',
-        'This image cannot start with Secure Boot ({0}).': '此镜像无法以 Secure Boot 启动（{0}）。',
         'This image cannot start with Secure Boot.': '此镜像无法以 Secure Boot 启动。',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': '此镜像无法以 Secure Boot 启动：它不含 Secure Boot 所需的程序（/secureboot 文件夹中的 shimx64.efi 和 mmx64.efi）。',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': '此镜像无法以 Secure Boot 启动：它已经含有 {0}，说明之前已被处理为以 Secure Boot 启动。请使用下载时的原始镜像。',
         'This image has its diagnostics on already: what is written from it has them on.': '此镜像已开启诊断：由它写入的内容也已开启诊断。',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': '此 LibreELEC Hades 镜像没有可开启的诊断：需要较新的镜像。未写入任何内容。',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': '此 LibreELEC Hades 不以 Secure Boot 启动，而更新不会开启它（那需要重新写入它的系统分区）。请用 --secure-boot 写入镜像（会清除驱动器），或者使用 Windows 版安装程序。未做任何更改。',
@@ -9131,9 +9429,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} 已存在，而且不是该文件：请先把它移走。',
         '{0} is there already, whole.': '{0} 已存在，且完整。',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '此文件旁边的 {0} 未被采用：无法读取，或其 LibreELEC Hades 签名不符。',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '此文件旁边的 {0} 由 LibreELEC Hades 的根密钥签名：使用其策略 {1} 中的密钥。',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}、{1}',
-        '{0}: not taken: {1}': '{0}：未采用：{1}',
         '{0}: {1}': '{0}：{1}',
     },
     'zh_tw': {
@@ -9179,6 +9478,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '下次啟動時它會自動安裝 {0}：已簽署的 {1} 會複製到更新檔旁邊，系統會對其進行檢查。',
         'It is a boot area of a memory chip.': '它是記憶體晶片的開機區。',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': '它是電腦內部的磁碟（{0}）：要安裝到那裡，請使用 Windows 版安裝程式，或 LibreELEC Hades USB 磁碟機的「Installer」項目。',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': '它是電腦內部的磁碟：要安裝到那裡，請使用 Windows 版安裝程式，或 LibreELEC Hades USB 磁碟機的「Installer」項目。',
         'It is not an image of a disk (its size).': '它不是磁碟映像檔（依其大小判斷）。',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': '它不是具有 GPT 分割表的磁碟映像檔，而 LibreELEC Hades 的映像檔皆是如此。',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': '未複製：LibreELEC Hades 不會安裝已被撤回的版本。',
@@ -9198,12 +9498,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': '這裡找不到更新檔：請提供其路徑，或先下載一個（「download」）。',
         'Not offered: {0}': '不提供：{0}',
         'Not written: {0}': '未寫入：{0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': '沒有任何由 LibreELEC Hades 簽署的內容為它作保（其旁邊沒有同一版本的 SHA256SUMS 與 SHA256SUMS.sig，或它們未列出它：{0}）。',
+        'Nothing signed by LibreELEC Hades vouches for this file.': '沒有任何由 LibreELEC Hades 簽署的內容為此檔案作保。',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': '系統所讀取的已簽署內容中沒有提到此檔案：下次啟動時，LibreELEC Hades 會先在畫面上詢問，才會安裝它；啟用 Secure Boot 時則不會安裝它。',
         'Nothing was copied: the system would install one of those in place of this one.': '未複製：系統會安裝其中之一，而不是這個檔案。',
         'Number of the drive (Enter: cancel):': '磁碟機編號（按 Enter：取消）：',
         'Number of the release (Enter: the newest):': '版本編號（按 Enter：最新版）：',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '只有在您知道它的來源時才繼續（例如您自己建置的映像檔）。輸入 {0} 即可繼續：',
+        'Only the keys written in this program are used.': '僅使用寫在本程式中的金鑰。',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': '根金鑰原則 {0}：{1} 個金鑰，下限 {2}，已撤回的版本：{3}。',
         'Reading: {0}% ({1} / {2})': '正在讀取：{0}%（{1} / {2}）',
         'Releases (newest first):': '版本（最新的在前）：',
@@ -9213,6 +9514,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot：第一次啟動時接受金鑰',
         'Secure Boot: one step the first time': 'Secure Boot：第一次需要一個步驟',
         'serial {0}': '序號 {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": '此檔案旁邊的 SHA256SUMS 與 SHA256SUMS.sig 不屬於同一個版本，或其中之一已被變更。請把此檔案所屬版本的這兩個檔案放到它旁邊（重新下載，放到單獨的資料夾中），然後重新執行該命令。',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': '無法讀取此檔案旁邊的 SHA256SUMS 或 SHA256SUMS.sig。',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': '此檔案旁邊的 SHA256SUMS.sig 不是 LibreELEC Hades 的簽章。請重新下載該版本。',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': '此檔案旁邊的 SHA256SUMS.sig 不是以 LibreELEC Hades 的金鑰產生的。請重新下載該版本。',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': '由 LibreELEC Hades 簽署：SHA256SUMS 將其列為 {0}（金鑰 {1}）。',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': '由 LibreELEC Hades 簽署：{0} 提到了它（{1}，{2}）。',
         'Start with Secure Boot': '以 Secure Boot 啟動',
@@ -9239,20 +9544,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': '文字的語言（否則使用系統的語言）。',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': '此磁碟機上的 LibreELEC Hades 有 Secure Boot 憑證，但它的金鑰已不在其儲存空間中，因此無法為它的更新簽署。請用 --secure-boot 寫入映像檔（會清除磁碟機），或使用 Windows 版安裝程式，它可以為其產生新金鑰。未做任何變更。',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': '版本清單沒有 LibreELEC Hades 的簽署，因此不會下載任何內容：{0}',
+        'The log, {0}, says why.': '原因請見記錄檔 {0}。',
         'The manifest is NOT signed by LibreELEC Hades: {0}': '資訊清單沒有 LibreELEC Hades 的簽署：{0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': '其旁邊的簽章不成立：{0}。請重新下載。',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': '那裡的其他複本（例如 SHA256SUMS (1)）同樣不屬於此檔案。',
+        'The signed SHA256SUMS next to this file does not list it.': '此檔案旁邊的已簽署 SHA256SUMS 中沒有列出它。',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '此檔案旁邊的已簽署 SHA256SUMS 給出的此檔案總和檢查碼不同：它被變更過。請重新下載。',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '磁碟機上 LibreELEC Hades 的儲存空間只剩 {0} 可用，而更新需要 {1}（檔案本身，以及供系統解壓縮的空間）。如果 LibreELEC Hades 從未在此磁碟機上啟動過，請先啟動一次（第一次啟動會把儲存空間擴大到磁碟機的大小），或釋出其中的一些空間。',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': '此 Hades 的儲存空間中還沒有金鑰槽。請用此版本啟動一次 Hades，將其關機，然後再回來以 Secure Boot 方式更新。未做任何變更。',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '此 Hades 的儲存空間沒有被正常關閉：請啟動 Hades，將其關機，然後再更新一次。未做任何變更。',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': '系統尚未顯示此磁碟機上的 LibreELEC Hades 分割區：請拔除後再重新插入。',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': '此檔案旁邊有 SHA256SUMS.sig，但沒有 SHA256SUMS。',
         'There is no drive {0}.': '沒有磁碟機 {0}。',
         'There is no file {0}.': '沒有檔案 {0}。',
         'There is no room for three more entries in the folders of the image.': '映像檔的資料夾中沒有再容納三個項目的空間。',
+        'There is no SHA256SUMS.sig next to this file.': '此檔案旁邊沒有 SHA256SUMS.sig。',
         'There is not enough room in the system partition of the image for Secure Boot.': '映像檔的系統分割區中沒有足夠的空間來支援 Secure Boot。',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': '更新資料夾中還有這些其他更新，系統會安裝其中之一，而不是這個：{0}。輸入 {1} 將它們移除：',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': '此磁碟機將被整個清除，並僅留給 LibreELEC Hades 使用：',
-        'This image cannot start with Secure Boot ({0}).': '此映像檔無法以 Secure Boot 啟動（{0}）。',
         'This image cannot start with Secure Boot.': '此映像檔無法以 Secure Boot 啟動。',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': '此映像檔無法以 Secure Boot 啟動：它不含 Secure Boot 所需的程式（/secureboot 資料夾中的 shimx64.efi 與 mmx64.efi）。',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': '此映像檔無法以 Secure Boot 啟動：它已經含有 {0}，表示先前已被處理為以 Secure Boot 啟動。請使用下載時的原始映像檔。',
         'This image has its diagnostics on already: what is written from it has them on.': '此映像檔已開啟診斷：由它寫入的內容也已開啟診斷。',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': '此 LibreELEC Hades 映像檔沒有可開啟的診斷：需要較新的映像檔。未寫入任何內容。',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': '此 LibreELEC Hades 不以 Secure Boot 啟動，而更新不會開啟它（那需要重新寫入它的系統磁碟分割）。請用 --secure-boot 寫入映像檔（會清除磁碟機），或使用 Windows 版安裝程式。未做任何變更。',
@@ -9304,9 +9615,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} 已存在，而且不是該檔案：請先把它移走。',
         '{0} is there already, whole.': '{0} 已存在，且完整。',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '此檔案旁邊的 {0} 未被採用：無法讀取，或其 LibreELEC Hades 簽章不符。',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '此檔案旁邊的 {0} 由 LibreELEC Hades 的根金鑰簽署：使用其原則 {1} 中的金鑰。',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}、{1}',
-        '{0}: not taken: {1}': '{0}：未採用：{1}',
         '{0}: {1}': '{0}：{1}',
     },
     'ja': {
@@ -9352,6 +9664,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '次回の起動時に、{0} が自動でインストールされます。署名済みの {1} が更新ファイルの隣にコピーされ、システムがそれを確認します。',
         'It is a boot area of a memory chip.': 'メモリチップのブート領域です。',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'PC 内部のディスクです（{0}）。そこにインストールするには、Windows 用のインストーラー、または LibreELEC Hades の USB ドライブの「Installer」エントリを使ってください。',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'PC 内部のディスクです。そこにインストールするには、Windows 用のインストーラー、または LibreELEC Hades の USB ドライブの「Installer」エントリを使ってください。',
         'It is not an image of a disk (its size).': 'ディスクのイメージではありません（サイズ）。',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'LibreELEC Hades のイメージのような GPT パーティションテーブルを持つディスクのイメージではありません。',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': 'コピーされません。LibreELEC Hades は、取り下げられたリリースをインストールしません。',
@@ -9371,12 +9684,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': 'ここには更新ファイルが見つかりませんでした。パスを指定するか、先にダウンロードしてください（「download」）。',
         'Not offered: {0}': '表示されません: {0}',
         'Not written: {0}': '書き込まれません: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'LibreELEC Hades による署名で保証されていません（リリースの SHA256SUMS と SHA256SUMS.sig が隣にないか、一覧にこのファイルがありません: {0}）。',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'このファイルは LibreELEC Hades による署名で保証されていません。',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': 'システムが読み取る署名済みの内容に、このファイルの名前がありません。次回の起動時、LibreELEC Hades はインストールする前に画面で確認します。Secure Boot が有効な場合はインストールしません。',
         'Nothing was copied: the system would install one of those in place of this one.': 'コピーされませんでした。システムはこれではなく、そのうちの 1 つをインストールしてしまいます。',
         'Number of the drive (Enter: cancel):': 'ドライブの番号（Enter: キャンセル）:',
         'Number of the release (Enter: the newest):': 'リリースの番号（Enter: 最新）:',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '入手元がわかっている場合（たとえば自分でビルドしたもの）にのみ続けてください。続けるには {0} と入力してください:',
+        'Only the keys written in this program are used.': 'このプログラムに書かれているキーだけを使用します。',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': 'ルートキーのポリシー {0}: キー {1} 個、下限 {2}、取り下げられたリリース: {3}。',
         'Reading: {0}% ({1} / {2})': '読み取り中: {0}% ({1} / {2})',
         'Releases (newest first):': 'リリース（新しい順）:',
@@ -9386,6 +9700,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: 初回起動時にキーを受け入れる',
         'Secure Boot: one step the first time': 'Secure Boot: 初回のみ 1 つ手順があります',
         'serial {0}': 'シリアル番号 {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": 'このファイルの隣にある SHA256SUMS と SHA256SUMS.sig が同じリリースのものではないか、どちらかが変更されています。このファイルのリリースの 2 つを隣に置いてください（専用のフォルダーにダウンロードし直してください）。その後、コマンドをもう一度実行してください。',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': 'このファイルの隣にある SHA256SUMS または SHA256SUMS.sig を読み取れません。',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': 'このファイルの隣にある SHA256SUMS.sig は LibreELEC Hades の署名ではありません。リリースをダウンロードし直してください。',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': 'このファイルの隣にある SHA256SUMS.sig は LibreELEC Hades のキーで作成されたものではありません。リリースをダウンロードし直してください。',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'LibreELEC Hades が署名: SHA256SUMS ではこれを {0} として記載しています（キー {1}）。',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'LibreELEC Hades が署名: {0} がこれを示しています（{1}、{2}）。',
         'Start with Secure Boot': 'Secure Boot で起動',
@@ -9412,20 +9730,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': 'テキストの言語（指定しない場合はシステムの言語）。',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'このドライブの LibreELEC Hades には Secure Boot の証明書がありますが、そのキーがストレージにもうないため、更新に署名できません。--secure-boot を付けてイメージを書き込む（ドライブは消去されます）か、新しいキーを作成できる Windows 用インストーラーを使ってください。何も変更されていません。',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'リリースの一覧は LibreELEC Hades によって署名されていないため、何もダウンロードしません: {0}',
+        'The log, {0}, says why.': '理由はログ {0} に記録されています。',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'マニフェストは LibreELEC Hades によって署名されていません: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': '隣にある署名は有効ではありません: {0}。ダウンロードし直してください。',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': 'そこにある他のコピー（SHA256SUMS (1) など）も、このファイルのものではありません。',
+        'The signed SHA256SUMS next to this file does not list it.': 'このファイルの隣にある署名済みの SHA256SUMS に、このファイルが記載されていません。',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'このファイルの隣にある署名済みの SHA256SUMS が示すこのファイルのチェックサムが異なります。変更されています。ダウンロードし直してください。',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'ドライブ上の LibreELEC Hades のストレージの空きは {0} で、更新には {1} が必要です（ファイルと、システムが展開するための領域）。一度も起動していない場合は、このドライブで LibreELEC Hades を一度起動するか（初回起動でストレージがドライブいっぱいに拡張されます）、ストレージの空きを増やしてください。',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'この Hades のストレージには、まだキースロットがありません。このバージョンで Hades を一度起動してシャットダウンし、戻ってきて Secure Boot 付きで更新してください。何も変更されていません。',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'この Hades のストレージは正常にシャットダウンされていません。Hades を起動してシャットダウンし、もう一度更新してください。何も変更されていません。',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'システムはこのドライブの LibreELEC Hades のパーティションをまだ認識していません。ドライブを取り外して、もう一度接続してください。',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'このファイルの隣に SHA256SUMS.sig はありますが、SHA256SUMS がありません。',
         'There is no drive {0}.': 'ドライブ {0} はありません。',
         'There is no file {0}.': 'ファイル {0} はありません。',
         'There is no room for three more entries in the folders of the image.': 'イメージのフォルダーに、あと 3 つのエントリを追加する空きがありません。',
+        'There is no SHA256SUMS.sig next to this file.': 'このファイルの隣に SHA256SUMS.sig がありません。',
         'There is not enough room in the system partition of the image for Secure Boot.': 'イメージのシステムパーティションに、Secure Boot 用の十分な空きがありません。',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': '更新フォルダーには、これ以外の更新もあります。システムはこれではなく、そのうちの 1 つをインストールします: {0}。削除するには {1} と入力してください:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'このドライブは全体が消去され、LibreELEC Hades 専用になります:',
-        'This image cannot start with Secure Boot ({0}).': 'このイメージは Secure Boot では起動できません（{0}）。',
         'This image cannot start with Secure Boot.': 'このイメージは Secure Boot では起動できません。',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': 'このイメージは Secure Boot では起動できません。Secure Boot に必要なプログラム（/secureboot フォルダーの shimx64.efi と mmx64.efi）が含まれていません。',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': 'このイメージは Secure Boot では起動できません。すでに {0} があり、以前に Secure Boot で起動するよう変更されています。ダウンロードしたままのイメージを使ってください。',
         'This image has its diagnostics on already: what is written from it has them on.': 'このイメージでは診断がすでにオンです。これから書き込まれるものも診断がオンになります。',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'この LibreELEC Hades のイメージには、オンにできる診断がありません。より新しいイメージが必要です。何も書き込まれていません。',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'この LibreELEC Hades は Secure Boot で起動せず、更新でもオンになりません（それにはシステム パーティションを書き直す必要があります）。--secure-boot を付けてイメージを書き込む（ドライブは消去されます）か、Windows 用インストーラーを使ってください。何も変更されていません。',
@@ -9477,9 +9801,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0} がすでにありますが、そのファイルではありません。先に別の場所に移してください。',
         '{0} is there already, whole.': '{0} はすでにあり、完全です。',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': 'このファイルの隣にある {0} は使用しません。読み取れないか、LibreELEC Hades の署名が一致しません。',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': 'このファイルの隣にある {0} は LibreELEC Hades のルートキーで署名されています。そのポリシー {1} のキーを使用します。',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}、{1}',
-        '{0}: not taken: {1}': '{0}: 引き継がれません: {1}',
         '{0}: {1}': '{0}: {1}',
     },
     'ko': {
@@ -9525,6 +9850,7 @@ TEXTS = {
         'It installs {0} at its next start, by itself: the signed {1} is copied next to the update file, and the system checks it.': '다음에 시작할 때 {0}을(를) 자동으로 설치합니다. 서명된 {1}이(가) 업데이트 파일 옆에 복사되고, 시스템이 이를 확인합니다.',
         'It is a boot area of a memory chip.': '메모리 칩의 부팅 영역입니다.',
         'It is a disk inside the PC ({0}): use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'PC 내부의 디스크입니다({0}). 그곳에 설치하려면 Windows용 설치 프로그램이나 LibreELEC Hades USB 드라이브의 “Installer” 항목을 사용하세요.',
+        'It is a disk inside the PC: use the installer for Windows, or the entry "Installer" of a USB drive of LibreELEC Hades, to install there.': 'PC 내부의 디스크입니다. 그곳에 설치하려면 Windows용 설치 프로그램이나 LibreELEC Hades USB 드라이브의 “Installer” 항목을 사용하세요.',
         'It is not an image of a disk (its size).': '디스크 이미지가 아닙니다(크기).',
         'It is not an image of a disk with a GPT partition table, as those of LibreELEC Hades are.': 'LibreELEC Hades의 이미지처럼 GPT 파티션 테이블이 있는 디스크 이미지가 아닙니다.',
         'It is not copied: LibreELEC Hades would not install a release that has been withdrawn.': '복사하지 않았습니다. LibreELEC Hades는 철회된 릴리스를 설치하지 않습니다.',
@@ -9544,12 +9870,13 @@ TEXTS = {
         'No update file was found here: give its path, or download one first ("download").': '여기서 업데이트 파일을 찾지 못했습니다. 경로를 지정하거나 먼저 다운로드하세요(“download”).',
         'Not offered: {0}': '표시되지 않음: {0}',
         'Not written: {0}': '쓰지 않음: {0}',
-        'Nothing signed by LibreELEC Hades vouches for it (no SHA256SUMS and SHA256SUMS.sig of its release next to it, or they do not list it: {0}).': 'LibreELEC Hades가 서명한 내용 중 이 파일을 보증하는 것이 없습니다(옆에 같은 릴리스의 SHA256SUMS와 SHA256SUMS.sig 파일이 없거나, 거기에 이 파일이 없습니다: {0}).',
+        'Nothing signed by LibreELEC Hades vouches for this file.': 'LibreELEC Hades가 서명한 내용 중 이 파일을 보증하는 것이 없습니다.',
         'Nothing signed that the system reads names this file: at its next start LibreELEC Hades asks on its screen before it installs it, and with Secure Boot it does not install it.': '시스템이 읽는 서명된 내용 중 이 파일을 언급하는 것이 없습니다. 다음에 시작할 때 LibreELEC Hades는 설치하기 전에 화면에서 묻고, Secure Boot에서는 설치하지 않습니다.',
         'Nothing was copied: the system would install one of those in place of this one.': '복사하지 않았습니다. 시스템이 이 파일 대신 그중 하나를 설치하게 됩니다.',
         'Number of the drive (Enter: cancel):': '드라이브 번호(Enter: 취소):',
         'Number of the release (Enter: the newest):': '릴리스 번호(Enter: 최신):',
         'Only continue if you know where it comes from (your own build, for one). Type {0} to go on:': '출처를 아는 경우(예: 직접 빌드한 것)에만 계속하세요. 계속하려면 {0}을(를) 입력하세요:',
+        'Only the keys written in this program are used.': '이 프로그램에 적힌 키만 사용합니다.',
         'Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.': '루트 키의 정책 {0}: 키 {1}개, 하한 {2}, 철회된 릴리스: {3}.',
         'Reading: {0}% ({1} / {2})': '읽는 중: {0}% ({1} / {2})',
         'Releases (newest first):': '릴리스(최신순):',
@@ -9559,6 +9886,10 @@ TEXTS = {
         'Secure Boot: accept the key on the first start': 'Secure Boot: 처음 시작할 때 키 수락',
         'Secure Boot: one step the first time': 'Secure Boot: 처음에만 한 단계',
         'serial {0}': '일련 번호 {0}',
+        "SHA256SUMS and SHA256SUMS.sig next to this file are not of the same release, or one of them was changed. Put the two of this file's release next to it (download them again, into a folder of their own) and run the command again.": '이 파일 옆에 있는 SHA256SUMS와 SHA256SUMS.sig 파일이 같은 릴리스의 것이 아니거나 둘 중 하나가 변경되었습니다. 이 파일의 릴리스에 해당하는 둘을 옆에 두고(전용 폴더에 다시 다운로드) 명령을 다시 실행하세요.',
+        'SHA256SUMS or SHA256SUMS.sig next to this file cannot be read.': '이 파일 옆에 있는 SHA256SUMS 또는 SHA256SUMS.sig 파일을 읽을 수 없습니다.',
+        'SHA256SUMS.sig next to this file is not a signature of LibreELEC Hades. Download the release again.': '이 파일 옆에 있는 SHA256SUMS.sig 파일은 LibreELEC Hades의 서명이 아닙니다. 릴리스를 다시 다운로드하세요.',
+        'SHA256SUMS.sig next to this file was not made with a key of LibreELEC Hades. Download the release again.': '이 파일 옆에 있는 SHA256SUMS.sig 파일은 LibreELEC Hades의 키로 만든 것이 아닙니다. 릴리스를 다시 다운로드하세요.',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'LibreELEC Hades가 서명: SHA256SUMS에 {0}(으)로 나열되어 있습니다(키 {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'LibreELEC Hades가 서명: {0}이(가) 이를 지정합니다({1}, {2}).',
         'Start with Secure Boot': 'Secure Boot로 시작',
@@ -9585,20 +9916,26 @@ TEXTS = {
         'The language of the texts (else that of the system).': '텍스트의 언어(지정하지 않으면 시스템의 언어).',
         'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': '이 드라이브의 LibreELEC Hades에는 Secure Boot 인증서가 있지만, 그 키가 더 이상 저장소에 없어 업데이트에 서명할 수 없습니다. --secure-boot로 이미지를 쓰거나(드라이브가 지워집니다), 새 키를 만들어 줄 수 있는 Windows용 설치 프로그램을 사용하세요. 아무것도 변경하지 않았습니다.',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': '릴리스 목록이 LibreELEC Hades의 서명이 아니므로 아무것도 다운로드하지 않습니다: {0}',
+        'The log, {0}, says why.': '이유는 로그 {0}에 기록되어 있습니다.',
         'The manifest is NOT signed by LibreELEC Hades: {0}': '매니페스트가 LibreELEC Hades의 서명이 아닙니다: {0}',
-        'The signature next to it does NOT hold: {0}. Download it again.': '옆에 있는 서명이 유효하지 않습니다: {0}. 다시 다운로드하세요.',
+        'The other copies of them there (such as SHA256SUMS (1)) are not of this file either.': '그곳에 있는 다른 사본(예: SHA256SUMS (1))도 이 파일의 것이 아닙니다.',
+        'The signed SHA256SUMS next to this file does not list it.': '이 파일 옆에 있는 서명된 SHA256SUMS에 이 파일이 없습니다.',
+        'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '이 파일 옆에 있는 서명된 SHA256SUMS가 이 파일에 다른 체크섬을 지정합니다. 변경되었습니다. 다시 다운로드하세요.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '드라이브에 있는 LibreELEC Hades의 저장소에는 {0}이(가) 남아 있고, 업데이트에는 {1}이(가) 필요합니다(파일과 시스템이 압축을 풀 공간). 한 번도 시작한 적이 없다면 이 드라이브에서 LibreELEC Hades를 한 번 시작하거나(처음 시작하면 저장소가 드라이브 크기만큼 커집니다), 저장소의 공간을 확보하세요.',
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': '이 Hades의 저장소에는 아직 키 슬롯이 없습니다. 이 버전으로 Hades를 한 번 시작해 종료한 다음, 돌아와서 Secure Boot로 업데이트하세요. 아무것도 변경하지 않았습니다.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': '이 Hades의 저장소가 정상적으로 종료되지 않았습니다. Hades를 시작해 종료한 다음 다시 업데이트하세요. 아무것도 변경하지 않았습니다.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': '시스템이 아직 이 드라이브의 LibreELEC Hades 파티션을 표시하지 않습니다. 드라이브를 뺐다가 다시 연결하세요.',
+        'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': '이 파일 옆에 SHA256SUMS.sig 파일은 있지만 SHA256SUMS 파일이 없습니다.',
         'There is no drive {0}.': '드라이브 {0}이(가) 없습니다.',
         'There is no file {0}.': '파일 {0}이(가) 없습니다.',
         'There is no room for three more entries in the folders of the image.': '이미지의 폴더에 항목 세 개를 더 넣을 공간이 없습니다.',
+        'There is no SHA256SUMS.sig next to this file.': '이 파일 옆에 SHA256SUMS.sig 파일이 없습니다.',
         'There is not enough room in the system partition of the image for Secure Boot.': '이미지의 시스템 파티션에 Secure Boot용 공간이 충분하지 않습니다.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': '업데이트 폴더에 다음과 같은 다른 업데이트가 있으며, 시스템은 이 파일 대신 그중 하나를 설치하게 됩니다: {0}. 제거하려면 {1}을(를) 입력하세요:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': '이 드라이브는 전체가 지워지고 LibreELEC Hades 전용으로 남습니다:',
-        'This image cannot start with Secure Boot ({0}).': '이 이미지는 Secure Boot로 시작할 수 없습니다({0}).',
         'This image cannot start with Secure Boot.': '이 이미지는 Secure Boot로 시작할 수 없습니다.',
+        'This image cannot start with Secure Boot: it does not carry the programs that Secure Boot needs (shimx64.efi and mmx64.efi, in the folder /secureboot).': '이 이미지는 Secure Boot로 시작할 수 없습니다. Secure Boot에 필요한 프로그램(/secureboot 폴더의 shimx64.efi 및 mmx64.efi)이 들어 있지 않습니다.',
+        'This image cannot start with Secure Boot: it has {0} already, so it was made to start with Secure Boot before. Use the image as it was downloaded.': '이 이미지는 Secure Boot로 시작할 수 없습니다. 이미 {0} 파일이 있어, 이전에 Secure Boot로 시작하도록 만들어진 것입니다. 다운로드한 그대로의 이미지를 사용하세요.',
         'This image has its diagnostics on already: what is written from it has them on.': '이 이미지는 이미 진단이 켜져 있습니다. 이 이미지에서 쓴 것도 진단이 켜져 있습니다.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': '이 LibreELEC Hades 이미지에는 켤 수 있는 진단이 없습니다. 더 최신 이미지가 필요합니다. 아무것도 쓰지 않았습니다.',
         'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': '이 LibreELEC Hades는 Secure Boot로 시작하지 않으며, 업데이트로는 켜지지 않습니다(그러려면 시스템 파티션을 다시 써야 합니다). --secure-boot로 이미지를 쓰거나(드라이브가 지워집니다), Windows용 설치 프로그램을 사용하세요. 아무것도 변경하지 않았습니다.',
@@ -9650,9 +9987,10 @@ TEXTS = {
         '{0} is there already and is not that file: move it away first.': '{0}이(가) 이미 있으며 그 파일이 아닙니다. 먼저 다른 곳으로 옮기세요.',
         '{0} is there already, whole.': '{0}이(가) 이미 있으며 완전합니다.',
         '{0} MB': '{0} MB',
+        '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '이 파일 옆에 있는 {0} 파일은 사용하지 않습니다. 읽을 수 없거나 LibreELEC Hades의 서명이 맞지 않습니다.',
+        '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '이 파일 옆에 있는 {0} 파일은 LibreELEC Hades의 루트 키로 서명되어 있습니다. 해당 정책 {1}의 키를 사용합니다.',
         '{0} TB': '{0} TB',
         '{0}, {1}': '{0}, {1}',
-        '{0}: not taken: {1}': '{0}: 넘겨받지 않음: {1}',
         '{0}: {1}': '{0}: {1}',
     },
 }

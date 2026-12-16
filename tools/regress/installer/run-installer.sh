@@ -2,21 +2,28 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# run-installer.sh: the installer for Linux (tools/hades-installer-linux) of the tree at REGRESS_LE_REF.
+# run-installer.sh: the installer for Linux (tools/hades-installer-linux) of the tree at REGRESS_LE_REF, and the texts of
+# the two installers.
+#   texts    tools/hades-installer/texts.py check, with the installer for Linux named so that it cannot be left out: each
+#            text of the two installers written whole in its call, the catalogs of the languages and the markers of every
+#            translation, the TEXTS of the installer for Linux; and each mutant of texts-mutants/ (a text that is not
+#            written whole, T(variable), in the file named in it) must fail it, with the number of problems written in it
 #   host     its self-test (--selftest) with the Python of the host: Ed25519 (RFC 8032), the signed SHA256SUMS with the
 #            vectors of the installer for Windows, the policy of the root keys and the list of releases, the update file
 #            placed in the storage of a drive, the disks that may be written, the write itself into a file, the download;
 #            Secure Boot with the vectors of the installer for Windows and of sbsign 0.9.4 (the key, its certificate, the
 #            Authenticode signature, the request to shim, the immutable EFI variables, the system partition and the key
 #            slot of a write, read in passes; the check of an update) and the secret of the drive in the kernel's order
-#            (the two hashes of the kernel's tests, the list of drives, the map, the ext4 of the storage)
+#            (the two hashes of the kernel's tests, the list of drives, the map, the ext4 of the storage); what is said
+#            of a file, of an image that cannot start with Secure Boot and of a disk, never with a reason in English, in
+#            any language
 #   image    the same self-test with the Python of the image (the system tree of REGRESS_LE_BUILD), in a namespace of
 #            its own; NOT-RUN without REGRESS_LE_BUILD
 #   outside  installer_test.py: OpenSSL both ways, its keys against those of the tree and of the installer for Windows,
 #            and Python 3.8 (its grammar, and no call of the standard library that is newer)
 #   mutants  each mutant of mutants/ (a check taken out of the installer) must fail the self-test, with the number of
 #            failed checks written in it (sb-*: the signature as sbsign writes it, the order of the secret of the drive,
-#            the form of MokNew, the immutable flag put back)
+#            the form of MokNew, the immutable flag put back; reason-*: a reason in English put back into what is said)
 # The installer writes nothing outside the folder of its self-test, and the tests no drive. In QEMU against an image
 # (installer_qemu.sh, not a stage): it writes a USB drive that is then started, and updates it.
 # usage: run-installer.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
@@ -31,6 +38,32 @@ SCRIPT=tools/hades-installer-linux/LibreELEC-Hades-Installer.py
 take() {
   mkdir -p "$1"
   git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$SCRIPT" > "$1/inst.py" || { echo "no $SCRIPT at $REGRESS_LE_REF"; return 1; }
+}
+
+# texts_check <tree>: texts.py check of the two installers of <tree>
+texts_check() {
+  $RG_PY "$1/tools/hades-installer/texts.py" check --linux "$1/$SCRIPT"
+}
+
+stage_texts() {
+  local T=$RG_W/texts m n f v
+  rg_fresh "$T/tree"
+  git -C "$REGRESS_LE_GIT" archive "$REGRESS_LE_REF" tools/hades-installer tools/hades-installer-linux | tar -x -C "$T/tree" ||
+    { rg_item texts FAILED "no installers at $REGRESS_LE_REF"; return 1; }
+  rg_log "$RG_W/logs/texts.log" texts_check "$T/tree"
+  v=$(rg_pass "$RG_W/logs/texts.log" '^TEXTS OK$' '^PROBLEM')
+  rg_item texts "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -m1 '^texts: ' "$RG_W/logs/texts.log" | cut -d';' -f1)"
+  for m in "$HERE"/texts-mutants/*.py; do
+    n=$(basename "$m" .py)
+    f=$(sed -n 's/^# file: //p' "$m" | head -n 1)
+    cp -a "$T/tree" "$T/$n"
+    rg_edit "$T/$n/$f" "$m" > "$RG_W/logs/texts-mutant-$n.log" 2>&1 ||
+      { rg_item "texts-mutant.$n" FAILED "the mutant does not apply: $(tail -n 1 "$RG_W/logs/texts-mutant-$n.log")"; continue; }
+    rg_log "$RG_W/logs/texts-mutant-$n.log" texts_check "$T/$n"
+    v=$(rg_fails "$RG_W/logs/texts-mutant-$n.log" "$(sed -n 's/^# fails: //p' "$m" | head -n 1)" '^PROBLEM')
+    rg_item "texts-mutant.$n" "$(rg_say "$v")" "$(sed -n 's/^# //p' "$m" | head -n 1): $(rg_rest "$v"); $(grep -a -m1 '^PROBLEM' "$RG_W/logs/texts-mutant-$n.log" | cut -c1-120)"
+  done
+  rg_rm "$T"
 }
 
 stage_host() {
@@ -109,4 +142,4 @@ stage_mutants() {
   rg_rm "$T"
 }
 
-rg_main "host image outside mutants" "$@"
+rg_main "texts host image outside mutants" "$@"
