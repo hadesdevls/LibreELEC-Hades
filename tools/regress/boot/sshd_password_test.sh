@@ -7,7 +7,8 @@
 # to set one; none of that once root has a password of its own, or SSH was turned on with the boot parameter "ssh", or
 # Network access is "As in LibreELEC" (the file /storage/.cache/hades-network says libreelec), where SSH takes the
 # default password as LibreELEC does. And the line of the diagnostic report that says which network access is in
-# effect (packages/sysutils/hades-diag/scripts/net-access.sh). A root folder of files stands for the system; the
+# effect (packages/sysutils/hades-diag/scripts/net-access.sh), Samba without a password for the media shares only or
+# for every share as samba-config reads it, also after an update. A root folder of files stands for the system; the
 # busybox of the image runs them.
 #
 # Usage: sshd_password_test.sh <busybox> <sshd-default-password> <net-access.sh>
@@ -84,6 +85,21 @@ cases() {
   echo 'SAMBA_SECURE="true"' > "$S/samba.disabled"
   out=$(PATH="$T/bb" HADES_ROOT="$R" "$T/bb/sh" "$na")
   case "$out" in *"samba=off "*) r=0 ;; *) r=1 ;; esac; check "6d Samba turned off: $out" $r
+  # Samba without a password: the media shares only unless every share was chosen (SAMBA_GUEST_ALL), and where that is
+  # not set yet (an update), as samba-config sets it: every share for As in LibreELEC (6b), the media otherwise
+  rm "$S/samba.disabled"; printf 'SAMBA_SECURE="false"\nSAMBA_GUEST_ALL="false"\n' > "$S/samba.conf"
+  sed -i 's/>false</>true</' "$R/storage/.kodi/userdata/guisettings.xml"
+  out=$(PATH="$T/bb" HADES_ROOT="$R" "$T/bb/sh" "$na")
+  [ "$out" = "network access: own settings (samba=guest ssh=accepts firewall=none airplay=on)" ]
+  check "6e without a password, the media shares only: $out" $?
+  echo 'SAMBA_GUEST_ALL="true"' >> "$S/samba.conf"; rm "$R/storage/.cache/hades-network"
+  out=$(PATH="$T/bb" HADES_ROOT="$R" "$T/bb/sh" "$na")
+  [ "$out" = "network access: own settings (samba=open ssh=refuses firewall=none airplay=on)" ]
+  check "6f without a password, every share chosen: $out" $?
+  echo 'SAMBA_SECURE="false"' > "$S/samba.conf"
+  out=$(PATH="$T/bb" HADES_ROOT="$R" "$T/bb/sh" "$na")
+  [ "$out" = "network access: own settings (samba=guest ssh=refuses firewall=none airplay=on)" ]
+  check "6g an update without a password, not As in LibreELEC: the media shares only: $out" $?
 }
 
 echo "sshd-default-password: $SP"
@@ -107,6 +123,8 @@ mutation 2 "an old banner left" 's|^rm -f "${CONF}" "${BANNER}"$|rm -f "${CONF}"
 mutation 3 "the salt of the default password not tried" 's|^      \[ "$(cryptpw -m sha512 -S "${salt}" "${DEFAULT_PASSWORD}" 2>/dev/null)" = "${current}" \] && return 0$|      :|'
 mutation 4 "As in LibreELEC not read" 's|^  elif ssh_as_libreelec; then$|  elif false; then|'
 mutation 5 "the report: AirPlay not counted" 's/^  open:accepts:none:on) state="As in LibreELEC" ;;$/  open:accepts:none:*) state="As in LibreELEC" ;;/' n
+mutation 6 "the report: every share chosen taken for the media only" 's/^        true) samba=open ;;$/        true) ;;/' n
+mutation 7 "the report: a Samba of before the choice not read as samba-config reads it" 's/^        \(..\)) \[ .* && samba=open ;;$/        \1) ;;/' n
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "SSHD PASSED"; exit 0; }
 echo "SSHD FAILED: $TREE_FAILS check(s) failed, $MUT_MISSED mutation(s) not caught"
 exit 1

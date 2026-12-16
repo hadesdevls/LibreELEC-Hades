@@ -4,10 +4,13 @@
 #
 # Hades diagnostics: which network access is in effect (Settings > LibreELEC > Services > Network access, and the
 # wizard of the first start), read from the settings themselves as the settings add-on reads them (hades_netaccess.py):
-#   network access: <Recommended | As in LibreELEC | own settings> (samba=<off|password|open> ssh=<refuses|accepts>
-#   firewall=<none|home|public|custom> airplay=<on|off|unknown>)
+#   network access: <Recommended | As in LibreELEC | own settings> (samba=<off|password|guest|open>
+#   ssh=<refuses|accepts> firewall=<none|home|public|custom> airplay=<on|off|unknown>)
+# Samba without a password: guest, the media shares only (the others ask for the user and the password); open, every
+# share (SAMBA_GUEST_ALL="true"), read as samba-config reads it.
 # Recommended: Samba off or with a password, SSH refusing root's default password, a firewall, AirPlay off. As in
-# LibreELEC: Samba on without a password, SSH taking the default password, no firewall, AirPlay on. Only reads.
+# LibreELEC: Samba on without a password for every share, SSH taking the default password, no firewall, AirPlay on.
+# Only reads.
 # HADES_ROOT stands for / in a test.
 S="${HADES_ROOT:-}/storage/.cache/services"
 one() { head -n 1 "$1" 2>/dev/null; }
@@ -17,7 +20,18 @@ on() { [ -f "$S/$1.conf" ] && [ ! -f "$S/$1.disabled" ]; }
 
 samba=off
 if on samba; then
-  case "$(opt samba SAMBA_SECURE)" in false|0) samba=open ;; *) samba=password ;; esac
+  case "$(opt samba SAMBA_SECURE)" in
+    false|0)
+      # every share only where the user chose it; where that is not set yet, as samba-config sets it at its next
+      # start: every share for Network access As in LibreELEC, the media shares otherwise
+      samba=guest
+      case "$(opt samba SAMBA_GUEST_ALL)" in
+        true) samba=open ;;
+        '') [ "$(one "${HADES_ROOT:-}/storage/.cache/hades-network")" = libreelec ] && samba=open ;;
+      esac
+      ;;
+    *) samba=password ;;
+  esac
 fi
 ssh=refuses
 [ "$(one "${HADES_ROOT:-}/storage/.cache/hades-network")" = libreelec ] && ssh=accepts

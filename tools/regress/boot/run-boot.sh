@@ -76,8 +76,9 @@
 #                mutations must fail a check
 #   netaccess    what sshd is told while root has the default password (no password logins, and a banner that says
 #                why), not with the boot parameter ssh nor with Network access As in LibreELEC, and the line of the
-#                diagnostic report that says the network access in effect (sshd_password_test.sh, with the busybox
-#                of the image); each of its 5 mutations must fail a check
+#                diagnostic report that says the network access in effect, Samba without a password for the media
+#                shares only or for every share (sshd_password_test.sh, with the busybox of the image); each of its 7
+#                mutations must fail a check
 #   servicessettings Services of the LibreELEC settings add-on: Samba's How to connect and the question before sharing
 #                without a password, the button of the SSH password, Network access and its page of the wizard, the
 #                control from a phone app (LibreELEC-settings-9095, 9096 and 9545, with stand-ins for Kodi:
@@ -614,7 +615,7 @@ stage_netaccess() {
   rg_log "$L" bash "$HERE/sshd_password_test.sh" "$bb" "$T/$SP" "$T/$NA"
   v=$(rg_pass "$L" '^SSHD PASSED$' '^  FAIL ')
   rg_item netaccess "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5; do
+  for m in M1 M2 M3 M4 M5 M6 M7; do
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item netaccess.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item netaccess.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
   done
