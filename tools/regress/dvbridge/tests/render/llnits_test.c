@@ -19,6 +19,11 @@
 //     12 bits. Its cases also print how far apart the brightest bands come out ("spread" lines: the scene's top
 //     1000 cd/m2, 3000 to 4000), and check that the curve keeps them apart where BT.2390 flattens them. One of them
 //     has no level 1 block (issue #36): the curve from the source's range, with libplacebo's knee for no average;
+//   - Low-Latency with libplacebo's spline, the curve by default (the cases "-spline"): no standard defines it, so the
+//     reference is its definition in libplacebo (spline() of src/tone_mapping.c: the same adaptation point as above, a
+//     straight line through it whose slope is tuned by the ratio of the peaks, a hyperbolic toe below it and, above a
+//     linear stretch, a hyperbolic shoulder to the display's peak), written out again here in double precision with
+//     libplacebo's default constants; its "spread" lines and the same check against BT.2390;
 //   - Low-Latency brighter than mastered (videoscreen.hadesdvexpand, the cases "-expand1" for the highlights and
 //     "-expand2" for the mid-tones too; expand_ref()), written here again from its definition. A scene that it does
 //     not take up (one at or above the display's peak, or under 100 cd/m2) has the reference of its curve. The curve
@@ -100,10 +105,10 @@ static double eetf(double e, double smax_nits, double dmax_nits)
 // scene's knee is below the display's lowest knee), the coefficients solved from equation (2) through the three
 // points (Cramer's rule on c1 + c2 x - c3 x y = y); a scene the display can show is left as it is (what is above the
 // display's peak, beyond the scene's level 1 maximum, clipped to it, as with BT.2390)
-static double st2094_10(double nits, double smin, double savg, double smax, double dmin, double dmax)
+// the adaptation point (sk, dk in PQ) of the scene [smin, smax] with its average savg (0: unknown) on the display
+// [dmin, dmax], cd/m2, as libplacebo's st2094_pick_knee() picks it
+static void pick_knee(double smin, double savg, double smax, double dmin, double dmax, double* out_sk, double* out_dk)
 {
-  if (smax <= dmax)
-    return fmin(nits, dmax);
   const double pmin = pq_of(smin), pmax = pq_of(smax), qmin = pq_of(dmin), qmax = pq_of(dmax);
   const double skmin = pmin + 0.1 * (pmax - pmin), skmax = pmin + 0.8 * (pmax - pmin);
   const double dkmin = qmin + 0.1 * (qmax - qmin), dkmax = qmin + 0.8 * (qmax - qmin);
@@ -114,7 +119,16 @@ static double st2094_10(double nits, double smin, double savg, double smax, doub
   t = fmin(fmax(t, 0.0), 1.0);
   const double adaptation = 1.0 + (0.3 - 1.0) * (t * t * (3.0 - 2.0 * t));
   const double anchor = fmin(sk, dkmax);
-  const double dk = fmax(anchor + (adapted - anchor) * adaptation, dkmin);
+  *out_sk = sk;
+  *out_dk = fmax(anchor + (adapted - anchor) * adaptation, dkmin);
+}
+
+static double st2094_10(double nits, double smin, double savg, double smax, double dmin, double dmax)
+{
+  if (smax <= dmax)
+    return fmin(nits, dmax);
+  double sk, dk;
+  pick_knee(smin, savg, smax, dmin, dmax, &sk, &dk);
   const double x[3] = {smin, nits_of(sk), smax}, y[3] = {dmin, nits_of(dk), dmax};
   // rows (1, x, -x y) . (c1, c2, c3) = y
   double a[3][3], det, c[3];
@@ -140,6 +154,36 @@ static double st2094_10(double nits, double smin, double savg, double smax, doub
 #undef DET3
   const double l = fmin(fmax(nits, smin), smax);
   return fmin(fmax((c[0] + c[1] * l) / (1.0 + c[2] * l), dmin), dmax);
+}
+
+// libplacebo's spline (spline() of its src/tone_mapping.c, in PQ) from the scene [smin, smax] with its average savg to
+// the display [dmin, dmax], with the constants of PL_TONE_MAP_CONSTANTS (slope tuning 1.5, slope offset 0.2, contrast
+// 0.5, shoulder 0.15): through the adaptation point with a slope (dk - dmin) / (sk - smin) raised to 0.5 times the
+// ratio of the peaks in PQ less 1 (times 1.5, held to [0.2, 1.2]); below it the toe slope x / (1 + Pk x) to the
+// blacks; above it a straight line up to 0.135 of the display's range above the point where the line would pass the
+// peak, then the shoulder to the peak. A scene the display can show is left as it is, as above.
+static double spline_ref(double nits, double smin, double savg, double smax, double dmin, double dmax)
+{
+  if (smax <= dmax)
+    return fmin(nits, dmax);
+  const double pmin = pq_of(smin), pmax = pq_of(smax), qmin = pq_of(dmin), qmax = pq_of(dmax);
+  double sk, dk;
+  pick_knee(smin, savg, smax, dmin, dmax, &sk, &dk);
+  double slope = (dk - qmin) / (sk - pmin);
+  const double ratio = fmin(fmax(1.5 * (pmax / qmax - 1.0), 0.2), 1.2);
+  slope = pow(slope, (1.0 - 0.5) * ratio);
+  const double in_min = pmin - sk, in_max = pmax - sk, out_min = qmin - dk, out_max = qmax - dk;
+  const double xu = slope * in_max > out_max ? 0.9 * 0.15 * out_max / slope : 0.0, yu = slope * xu;
+  const double pk = (slope * in_min - out_min) / (out_min * in_min);
+  const double qk = (slope * (in_max - xu) - (out_max - yu)) / ((out_max - yu) * (in_max - xu));
+  double x = pq_of(fmin(fmax(nits, smin), smax)) - sk;
+  if (x > xu)
+    x = yu + slope * (x - xu) / (1.0 + qk * (x - xu));
+  else if (x > 0)
+    x *= slope;
+  else
+    x = slope * x / (1.0 + pk * x);
+  return nits_of(fmin(fmax(x + dk, qmin), qmax));
 }
 
 // brighter than mastered (videoscreen.hadesdvexpand), from its definition: the scene's brightest S (its level 1 maximum
@@ -183,6 +227,7 @@ struct the_case
   int st2094;                                // Low-Latency with the curve of SMPTE ST 2094-10 (else BT.2390)
   int nol1;                                  // the RPU without its level 1 block (issue #36)
   int expand;                                // brighter than mastered: 1 the highlights, 2 the mid-tones too
+  int spline;                                // Low-Latency with libplacebo's spline, the curve by default
 };
 
 static unsigned pq12(double nits) { return (unsigned)floor(pq_of(nits) * 4095.0 + 0.5); }
@@ -361,6 +406,12 @@ int main(int argc, char** argv)
       {"ll1000-dim-st2094-expand2", 1000, 0.005, 5, 80, 1000, 0.0f, 1, 0, 2},
       {"ll1000-4000-st2094-expand2", 4000, 0.005, 200, 4000, 1000, 0.0f, 1, 0, 2},
       {"ll1000-levi-black-expand1", 1001, 0.005, 60, 381, 1000, 0.05f, 0, 0, 1},
+      // libplacebo's spline, the curve of Low-Latency by default (issue #54): the scenes and displays of ST 2094-10
+      {"ll1000-4000-spline", 4000, 0.005, 200, 4000, 1000, 0.0f, 0, 0, 0, 1},
+      {"ll2485-4000-spline", 4000, 0.005, 200, 4000, 2485, 0.0f, 0, 0, 0, 1},
+      {"ll800-1000-spline", 1000, 0.005, 100, 1000, 800, 0.0f, 0, 0, 0, 1},
+      {"ll600-levi-spline", 1001, 0.005, 60, 381, 600, 0.0f, 0, 0, 0, 1},
+      {"ll2485-levi-spline", 1001, 0.005, 60, 381, 2485, 0.0f, 0, 0, 0, 1},
   };
   // the luminance that the bands of 3000 and 4000 cd/m2 came out at, by case (measured; reference)
   double top[sizeof(cases) / sizeof(*cases)][2][2];
@@ -383,7 +434,9 @@ int main(int argc, char** argv)
       ll.enabled = true;
       ll.peak = (float)c->ll;
       ll.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65;
-      ll.curve = c->st2094 ? DVBRIDGE_HDR10_CURVE_ST2094_10 : DVBRIDGE_HDR10_CURVE_BT2390;
+      ll.curve = c->st2094   ? DVBRIDGE_HDR10_CURVE_ST2094_10
+                 : c->spline ? DVBRIDGE_HDR10_CURVE_SPLINE
+                             : DVBRIDGE_HDR10_CURVE_BT2390;
       ll.black = c->black;
       ll.expand = c->expand;
       Check(dvbridge_render_set_low_latency(d, &ll), "Low-Latency set");
@@ -475,6 +528,11 @@ int main(int argc, char** argv)
                                                        nits_of(pq12(c->nol1 ? c->source_max : c->l1_max) / 4095.0),
                                                        1e-6, c->ll)) +
                       0.5);
+        else if (c->spline)
+          // the same scene as the metadata carry it, and the same blacks
+          ref = floor(256.0 + 3504.0 * pq_of(spline_ref(nits_of(in_pq), 1e-6, nits_of(pq12(c->l1_avg) / 4095.0),
+                                                        nits_of(pq12(c->l1_max) / 4095.0), 1e-6, c->ll)) +
+                      0.5);
         else
           ref = floor(256.0 + 3504.0 * fmin(eetf(in_pq, smax, c->ll), pq_of(c->ll)) + 0.5);
         if (pass == 0 && (x % bw) == bw / 2 && (x / bw == NB - 2 || x / bw == NB - 1))
@@ -541,8 +599,8 @@ int main(int argc, char** argv)
              top[k][0][0], top[k][1][0], top[k][1][0] - top[k][0][0], top[k][1][1] - top[k][0][1]);
   for (size_t k = 0; k < sizeof(cases) / sizeof(*cases); ++k)
     for (size_t j = 0; j < sizeof(cases) / sizeof(*cases); ++j)
-      if (cases[k].st2094 && !cases[j].st2094 && cases[k].ll == cases[j].ll && cases[k].l1_max == cases[j].l1_max &&
-          cases[k].l1_max >= 4000 && cases[j].black == 0.0f)
+      if ((cases[k].st2094 || cases[k].spline) && !cases[j].st2094 && !cases[j].spline && cases[k].ll == cases[j].ll &&
+          cases[k].l1_max == cases[j].l1_max && cases[k].l1_max >= 4000 && cases[j].black == 0.0f)
       {
         char what[200];
         const double s = top[k][1][0] - top[k][0][0], b = top[j][1][0] - top[j][0][0];

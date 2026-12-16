@@ -1535,8 +1535,10 @@ stage_lutsdr() {
 # one code, and the top 1000 cd/m2 of a 4000 cd/m2 scene kept apart where BT.2390 flattens them (the "spread" lines).
 # Low-Latency brighter than mastered (videoscreen.hadesdvexpand, a choice that is not the most faithful), against its
 # curve computed apart: the scenes it takes up, over either curve, and those it leaves to the curve (under 100 cd/m2,
-# above the peak); every code in order along the fine ramp. Two mutants: the curve of SMPTE ST 2094-10 drawn as BT.2390,
-# and brighter than mastered without its gate.
+# above the peak); every code in order along the fine ramp. Low-Latency with libplacebo's spline, its curve by default
+# (issue #54), against that curve computed apart from its definition in libplacebo: every sample within one code, and
+# the same "spread" check against BT.2390. Three mutants: the curve of SMPTE ST 2094-10 drawn as BT.2390, the spline
+# drawn as BT.2390, and brighter than mastered without its gate.
 stage_llnits() {
   local K L F O v
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
@@ -1561,6 +1563,17 @@ stage_llnits() {
     else rg_item llnits-mutant-st2094 FAILED "the curve drawn as BT.2390: $n checks of its cases fail, $o others"; fi
   else rg_item llnits-mutant-st2094 FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/llnits-st2094" "$O/m"
+  # ... the spline drawn as BT.2390 (a mutant): the checks of its cases fail and no other
+  if mutant llnits-spline "$TS/mut-llnits-spline-as-bt2390.py" dvbridge_placebo.c &&
+    rg_bridge "$RG_W/mut/llnits-spline" "$L" "$F" "$TS/llnits_test.c" "$O/ms"; then
+    rg_log "$O/ms.log" gpu nice -n 19 timeout 1800 "$O/ms" "$IN/profile8.meta"
+    n=$(grep -a '^FAIL:' "$O/ms.log" | grep -a -c -- '-spline')
+    o=$(grep -a '^FAIL:' "$O/ms.log" | grep -a -c -v -- '-spline')
+    if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then
+      rg_item llnits-mutant-spline PASSED "the spline drawn as BT.2390: caught, $n checks of its cases fail and no other"
+    else rg_item llnits-mutant-spline FAILED "the spline drawn as BT.2390: $n checks of its cases fail, $o others"; fi
+  else rg_item llnits-mutant-spline FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/llnits-spline" "$O/ms"
   # ... and brighter than mastered without its gate (every scene taken all the way to the peak): the scene under
   # 100 cd/m2 is taken up, and only checks of its cases fail
   if mutant llnits-expand "$TS/mut-llnits-expand-ungated.py" dvbridge_placebo.c &&
