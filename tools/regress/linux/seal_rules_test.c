@@ -4,7 +4,7 @@
 // seal_rules_test.c: the rules of the seal of the disk of the system (hades_seal_rules.h, as the patches of the recipe
 // make it), on the host: the SCSI, ATA, NVMe and MMC commands that may go to a sealed disk, the usbfs ioctls, control
 // transfers and drivers of its USB device, the EFI variables that may be written, the changes on the boot partition,
-// the path of the slot of the key, the lockdown that the seal needs, the disks of the PC, the new openings for writing of
+// the path of the slot of the key, the lockdown that the seal needs, the list of the drives and the secret of a drive, the disks of the PC, the new openings for writing of
 // a block device, the bios of a sealed disk, the partition that the firmware started from (an EFI load option) and the
 // identity of the partitions of the system; and, for every device, where its firmware may come from and the commands that would give an NVMe controller
 // or a disk that is not sealed new firmware, or have the controller use memory of the PC at an address of its own. Each check that keeps something out has a check here that fails without it (seal_rules.py mutants); the checks
@@ -117,6 +117,9 @@ static const u8 DUMMY[16] = {0x57, 0xac, 0x24, 0x44, 0x4b, 0xbe, 0xdd, 0x47,
 // the vendor GUID of shim (MokNew, MokList)
 static const u8 SHIM[16] = {0x23, 0x00, 0x5f, 0x60, 0x3e, 0x61, 0x5b, 0x43,
                             0x8f, 0xd5, 0x8e, 0x62, 0xd7, 0x2f, 0x63, 0x9b};
+// Hades' own (HadesDrives), 950551e4-7795-4444-a31d-91365264cad8
+static const u8 HADES[16] = {0xe4, 0x51, 0x05, 0x95, 0x95, 0x77, 0x44, 0x44,
+                             0xa3, 0x1d, 0x91, 0x36, 0x52, 0x64, 0xca, 0xd8};
 
 // an EFI load option (a Boot#### variable) into o: its attributes, the length of its device path, the description in
 // UCS-2 (not ended when desc_end is false), the device path, then extra bytes (its optional data); its size
@@ -284,6 +287,91 @@ static void boot_partition_checks(void)
 #define REFUSE HADES_SEAL_EFI_REFUSE
 #define ALLOW HADES_SEAL_EFI_ALLOW
 #define IF_SAME HADES_SEAL_EFI_IF_SAME
+
+// a list of the drives: the head, then @n entries; entry i of PARTUUID uuids[i], at 2048 + 8 * i, numbered serials[i]
+static unsigned long drives(u8 *out, int n, const char *const *uuids, const unsigned int *serials)
+{
+  int i, j;
+
+  memset(out, 0, HADES_DRIVE_HEAD + 20 * HADES_DRIVE_ENTRY);
+  memcpy(out, "HadesDrv", 8);
+  out[8] = 1;
+  out[9] = (u8)n;
+  for (i = 0; i < n; i++) {
+    u8 *e = out + HADES_DRIVE_HEAD + i * HADES_DRIVE_ENTRY;
+    unsigned long long start = 2048 + 8 * i;
+
+    memset(e, 0x11 * (i + 1), 32);
+    memcpy(e + HADES_DRIVE_UUID, uuids[i], strlen(uuids[i]));
+    for (j = 0; j < 8; j++)
+      e[HADES_DRIVE_START + j] = (u8)(start >> (8 * j));
+    e[HADES_DRIVE_COUNT] = HADES_DRIVE_SECTORS;
+    for (j = 0; j < 4; j++)
+      e[HADES_DRIVE_SERIAL + j] = (u8)(serials[i] >> (8 * j));
+  }
+  return HADES_DRIVE_HEAD + n * HADES_DRIVE_ENTRY;
+}
+
+static void drive_checks(void)
+{
+  static const char *const uuids[17] = {
+    "0a6f0a1e-1111-4f00-8000-000000000001", "0a6f0a1e-1111-4f00-8000-000000000002",
+    "0a6f0a1e-1111-4f00-8000-000000000003", "0a6f0a1e-1111-4f00-8000-000000000004",
+    "0a6f0a1e-1111-4f00-8000-000000000005", "0a6f0a1e-1111-4f00-8000-000000000006",
+    "0a6f0a1e-1111-4f00-8000-000000000007", "0a6f0a1e-1111-4f00-8000-000000000008",
+    "0a6f0a1e-1111-4f00-8000-000000000009", "0a6f0a1e-1111-4f00-8000-00000000000a",
+    "0a6f0a1e-1111-4f00-8000-00000000000b", "0a6f0a1e-1111-4f00-8000-00000000000c",
+    "0a6f0a1e-1111-4f00-8000-00000000000d", "0a6f0a1e-1111-4f00-8000-00000000000e",
+    "0a6f0a1e-1111-4f00-8000-00000000000f", "0a6f0a1e-1111-4f00-8000-000000000010",
+    "0a6f0a1e-1111-4f00-8000-000000000011" };
+  static const unsigned int serials[17] = { 9, 4, 7, 12, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42 };
+  u8 list[HADES_DRIVE_HEAD + 20 * HADES_DRIVE_ENTRY];
+  unsigned long size;
+
+  // the list: its head, its version, its number of entries and its size
+  size = drives(list, 3, uuids, serials);
+  CHECK(hades_seal_drives_count(list, size) == 3);
+  CHECK(hades_seal_drives_count(list, HADES_DRIVE_HEAD) == -1);      // cut short
+  CHECK(hades_seal_drives_count(list, size + 1) == -1);              // longer than its entries
+  CHECK(hades_seal_drives_count(list, 8) == -1);
+  CHECK(hades_seal_drives_count(NULL, 0) == -1);
+  list[3] = 'X';
+  CHECK(hades_seal_drives_count(list, size) == -1);                  // not "HadesDrv"
+  size = drives(list, 3, uuids, serials);
+  list[8] = 2;
+  CHECK(hades_seal_drives_count(list, size) == -1);                  // another version
+  size = drives(list, 0, uuids, serials);
+  CHECK(hades_seal_drives_count(list, size) == 0);
+  size = drives(list, 16, uuids, serials);
+  CHECK(hades_seal_drives_count(list, size) == 16);
+  size = drives(list, 17, uuids, serials);
+  CHECK(hades_seal_drives_count(list, size) == -1);                  // more than 16
+
+  // what of a partition may be read: only with an entry of its PARTUUID, only its 8 sectors, inside it
+  CHECK(hades_seal_drive_read_ok(true, 2048, 8, 65536));
+  CHECK(hades_seal_drive_read_ok(true, 65528, 8, 65536));            // its last 8 sectors
+  CHECK(!hades_seal_drive_read_ok(false, 2048, 8, 65536));           // a partition that no entry names (a disk of the PC)
+  CHECK(!hades_seal_drive_read_ok(true, 2048, 16, 65536));
+  CHECK(!hades_seal_drive_read_ok(true, 2048, 0, 65536));
+  CHECK(!hades_seal_drive_read_ok(true, 65529, 8, 65536));           // past its end
+  CHECK(!hades_seal_drive_read_ok(true, 70000, 8, 65536));
+  CHECK(!hades_seal_drive_read_ok(true, 0xfffffffffffffffcULL, 8, 65536)); // wraps around
+  CHECK(!hades_seal_drive_read_ok(true, 0, 8, 65536));               // the start of its file system
+  CHECK(!hades_seal_drive_read_ok(true, 7, 8, 65536));
+  CHECK(hades_seal_drive_read_ok(true, 8, 8, 65536));
+
+  // the entry that a new secret takes: the one of its PARTUUID, else a new one, else the one written first
+  size = drives(list, 3, uuids, serials);
+  CHECK(hades_seal_drives_index(list, 3, uuids[1]) == 1);
+  memcpy(list + HADES_DRIVE_HEAD + 2 * HADES_DRIVE_ENTRY + HADES_DRIVE_UUID, "0A6F0A1E-1111-4F00-8000-000000000003", 36);
+  CHECK(hades_seal_drives_index(list, 3, uuids[2]) == 2);            // written in capitals
+  CHECK(hades_seal_drives_index(list, 3, uuids[5]) == 3);
+  CHECK(hades_seal_drives_index(list, 0, uuids[0]) == 0);
+  size = drives(list, 16, uuids, serials);
+  CHECK(hades_seal_drives_index(list, 16, uuids[16]) == 1);          // full: the lowest number, 4
+  CHECK(hades_seal_drives_index(list, 16, uuids[12]) == 12);
+  (void)size;
+}
 
 int main(void)
 {
@@ -473,6 +561,16 @@ int main(void)
   CHECK(hades_seal_efi_rule(ucs2("BootOrder"), GLOBAL, 7, 6, order, allowed, 2, true, false) == REFUSE);
   CHECK(hades_seal_efi_rule(ucs2("MokNew"), SHIM, 7, 4, four, allowed, 2, false, false) == IF_SAME);
   CHECK(hades_seal_efi_rule(ucs2("MokNew"), SHIM, 7, 4, four, allowed, 2, true, false) == REFUSE);
+  // Hades' own variables (the list of the drives): never after the seal, whatever is written, even what it holds
+  CHECK(hades_seal_efi_rule(ucs2("HadesDrives"), HADES, 7, 4, four, allowed, 2, false, false) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("HadesDrives"), HADES, 0, 0, NULL, allowed, 2, false, false) == REFUSE); // deleted
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), HADES, 7, 2, to_this, allowed, 2, false, false) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("HadesDrives"), SHIM, 7, 4, four, allowed, 2, false, false) == IF_SAME); // another GUID
+  // an append, never: not even BootNext to this entry, nor what a variable may hold already
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 0x47, 2, to_this, allowed, 2, false, false) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("MokNew"), SHIM, 0x47, 4, four, allowed, 2, false, false) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("db"), SHIM, 0x67, 4, four, allowed, 2, false, false) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("MokNew"), SHIM, 0x27, 4, four, allowed, 2, false, false) == IF_SAME); // time-based, no append
 
   // the boot partition: hades-diag and the switch of the diagnostics, nothing else
   CHECK(hades_seal_flash_change_ok("hades-diag", true));
@@ -558,14 +656,28 @@ int main(void)
   CHECK(!hades_seal_slot_move_ok(false, true));
   CHECK(!hades_seal_slot_move_ok(true, true));
   // the lockdown of the seal: integrity; confidentiality with a key in the slot or with Secure Boot
-  CHECK(hades_seal_lockdown_ok(true, false, false, false));
-  CHECK(hades_seal_lockdown_ok(true, true, true, false));
-  CHECK(hades_seal_lockdown_ok(true, true, false, true));
-  CHECK(hades_seal_lockdown_ok(true, true, true, true));
-  CHECK(!hades_seal_lockdown_ok(false, false, false, false));
-  CHECK(!hades_seal_lockdown_ok(false, true, false, false));
-  CHECK(!hades_seal_lockdown_ok(true, false, true, false));
-  CHECK(!hades_seal_lockdown_ok(true, false, false, true));
+  // integrity and confidentiality, in every sealed start
+  CHECK(hades_seal_lockdown_ok(true, true));
+  CHECK(!hades_seal_lockdown_ok(true, false));
+  CHECK(!hades_seal_lockdown_ok(false, true));
+  CHECK(!hades_seal_lockdown_ok(false, false));
+
+  // /flash and /storage alone with their PARTUUID, or a copy of a drive whose storage this start proved
+  CHECK(hades_seal_unique_ok(1, 1, true, false));
+  CHECK(hades_seal_unique_ok(1, 0, false, false));   // no storage on a partition (live)
+  CHECK(hades_seal_unique_ok(2, 2, true, true));     // a copy, the storage proven
+  CHECK(hades_seal_unique_ok(1, 2, true, true));
+  CHECK(!hades_seal_unique_ok(2, 1, true, false));
+  CHECK(!hades_seal_unique_ok(1, 2, true, false));
+  CHECK(!hades_seal_unique_ok(2, 2, true, false));
+  CHECK(!hades_seal_unique_ok(0, 1, true, false));   // /flash not there at all
+  drive_checks();
+
+  // the slots that a bio keeps off: the key's from any bio, the secret of the drive's from reads only
+  CHECK(hades_seal_slot_kept(false, 0));
+  CHECK(hades_seal_slot_kept(true, 0));
+  CHECK(hades_seal_slot_kept(false, 1));
+  CHECK(!hades_seal_slot_kept(true, 1));
 
   boot_partition_checks();
 
