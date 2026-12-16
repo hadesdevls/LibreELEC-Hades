@@ -84,6 +84,7 @@ struct Device
   int opens = 0, tries = 0, flushes = 0, takenBack = 0;
   std::string device; // the name it was last opened with
   std::vector<std::string> asked; // the name of each open that succeeded
+  std::vector<bool> rawOpens; // and whether it was for bursts
   double endsAt = 0; // when what it was given has played
   double flushedAt = 0; // when it was last flushed
   std::vector<Piece> pieces;
@@ -144,6 +145,7 @@ public:
     m_raw = format.m_dataFormat == AE_FMT_RAW;
     d.device = device;
     d.asked.push_back(device);
+    d.rawOpens.push_back(m_raw);
     if (d.renames)
       device += ",AES0=0x06,AES3=0x02";
     if (m_raw)
@@ -360,6 +362,7 @@ protected:
       d.endsAt = 0;
       d.flushedAt = 0;
       d.asked.clear();
+      d.rawOpens.clear();
     }
     d.renames = false;
     d.failOpens = 0;

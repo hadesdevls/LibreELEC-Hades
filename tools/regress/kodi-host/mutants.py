@@ -2637,6 +2637,27 @@ MUTANTS = [
         '          m_syncState == IDVDStreamPlayer::SYNC_INSYNC)\n'
         '        continue;\n\n', '')],
       {'vpaudio-src': 1}),
+    # (a join of a disc with a cut, the next stream of the input, a track chosen by the user: the audio is closed for
+    # the stream that follows, and the engine keeps its output for it; put back, as the end, the output goes back to
+    # PCM 2.0 and is opened again, and a receiver locks on twice. The engine's side: JoinRaw)
+    m('vpaudio-next-closed-as-the-end', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp',
+      [('  Close(bWaitForBuffers, false);\n', '  Close(bWaitForBuffers, true);\n')], {'vpaudio-src': 1}),
+    m('vpaudio-join-closed-as-the-end-before', VPL,
+      [('    CloseStream(current, true, true); // (Hades: the stream that replaces it, as at a join of a disc)\n',
+        '    CloseStream(current, true);\n')], {'vpaudio-src': 1}),
+    m('vpaudio-next-ignored-by-the-player', VPL,
+      [('    if (nextFollows && current.player == VideoPlayer_AUDIO && !m_bAbortRequest)\n',
+        '    if (false && nextFollows && current.player == VideoPlayer_AUDIO && !m_bAbortRequest)\n')],
+      {'vpaudio-src': 1}),
+    m('vpaudio-end-kept-for-a-next', VPL,
+      [('  CloseStream(m_CurrentAudio, !m_bAbortRequest);\n', '  CloseStream(m_CurrentAudio, !m_bAbortRequest, true);\n')],
+      {'vpaudio-src': 1}),
+    # (the engine: a stream freed as not the end keeps the output for the next one, one freed as the end gives it back
+    # to the interface once the device played out what it held)
+    m('audio-free-always-the-end', AAE, [('              if (msgStreamFree->finish)\n', '              if (true)\n')],
+      {'audio-seek_raw': '-'}),
+    m('audio-free-never-the-end', AAE, [('              if (msgStreamFree->finish)\n', '              if (false)\n')],
+      {'audio-seek_raw': '-'}),
     # (1.3.1: a passthrough stream placed at its start, none of its beginning lost; put back behind the setting, its
     # first packets go out as pauses while its sync is measured, 300 ms of TrueHD and 288 ms of E-AC-3)
     m('audio-passthrough-not-placed', AAE,

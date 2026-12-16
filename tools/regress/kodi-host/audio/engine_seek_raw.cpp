@@ -298,6 +298,121 @@ TEST_F(SeekRaw, PauseBurstsBeforeTheNewPlaceWithTheDeviceNotKeptAlive)
   SeekAndCheck(FORMATS[3]);
 }
 
+// A join of a Blu-ray with a cut (connection condition 1), the next stream of the input, or another track chosen by
+// the user: the player closes the stream of its audio as CVideoPlayerAudio does (played out, or flushed where it is not
+// in sync), frees it, and makes one of the same format once it has its first frame. Freed as not the end
+// (CloseStreamForNext(), CAudioSinkAE::Destroy(false)), the output stays as it is in between, also once the device
+// played out what it held: opened again for the sound of the interface (PCM 2.0) and then for the bursts once more, a
+// receiver locks on twice and loses the start of the next stream. Freed as the end (the playback is over,
+// Destroy(true)), the output goes back to the interface once the device played out what it held, as Kodi has it.
+struct JoinRaw : SeekRaw
+{
+  struct Seen
+  {
+    int opens = 0; // the output opened again between the two streams
+    int pcmOpens = 0; // of them, for PCM
+    int pcmPieces = 0; // PCM the device was given after the close
+    double heard = -1; // when the next stream sounded, after the close (ms)
+  };
+  Seen Join(const Format& f, bool drained, bool end, int gapMs)
+  {
+    SCOPED_TRACE(f.name);
+    SCOPED_TRACE(drained ? "played out" : "flushed");
+    Seen seen;
+    FakeClock clock;
+    clock.Set(10000, false);
+    AEAudioFormat format;
+    format.m_dataFormat = AE_FMT_RAW;
+    format.m_sampleRate = 48000;
+    for (int i = 0; i < f.channels; ++i)
+      format.m_channelLayout += AE_CH_RAW;
+    format.m_streamInfo.m_type = f.type;
+    format.m_streamInfo.m_sampleRate = 48000;
+    format.m_streamInfo.m_channels = f.channels;
+    format.m_streamInfo.m_repeat = 1;
+    m_stream = m_ae->MakeStream(format, AESTREAM_PAUSED, &clock);
+    EXPECT_TRUE(m_stream);
+    if (!m_stream)
+      return seen;
+    double pts = Feed(f, 0x55, 10000, -1);
+    clock.Set(pts - m_stream->GetDelay() * 1000, true);
+    m_stream->Resume();
+    Feed(f, 0x55, pts, 400);
+    Device& d = Device::Get();
+    int opens;
+    size_t rawOpens;
+    {
+      std::lock_guard<std::mutex> l(d.lock);
+      opens = d.opens;
+      rawOpens = d.rawOpens.size();
+    }
+    // the stream ends
+    if (drained)
+      m_stream->Drain(true);
+    else
+      m_stream->Flush();
+    m_stream.get_deleter().setFinish(end);
+    m_stream.reset();
+    const double closedAt = NowMs();
+    std::this_thread::sleep_for(std::chrono::milliseconds(gapMs));
+    // the next one
+    m_stream = m_ae->MakeStream(format, AESTREAM_PAUSED, &clock);
+    EXPECT_TRUE(m_stream);
+    if (!m_stream)
+      return seen;
+    m_next = 0;
+    clock.Run(false);
+    pts = Feed(f, 0x66, 60000, -1);
+    clock.Set(pts - m_stream->GetDelay() * 1000, true);
+    m_stream->Resume();
+    Feed(f, 0x66, pts, 300);
+    {
+      std::lock_guard<std::mutex> l(d.lock);
+      seen.opens = d.opens - opens;
+      for (size_t i = rawOpens; i < d.rawOpens.size(); ++i)
+        seen.pcmOpens += !d.rawOpens[i];
+    }
+    for (const Piece& p : d.Pieces())
+    {
+      if (p.writtenAt >= closedAt && !p.raw)
+        ++seen.pcmPieces;
+      if (KindOf(p) == Kind::NEW && (seen.heard < 0 || p.playsAt - closedAt < seen.heard))
+        seen.heard = p.playsAt - closedAt;
+    }
+    printf("JOINRAW %s, %s, freed as %s, the next stream %d ms later: the output opened %d times in between (%d "
+           "for PCM), %d pieces of PCM; the next stream heard %.1f ms after the close\n",
+           f.name, drained ? "played out" : "flushed", end ? "the end" : "not the end", gapMs, seen.opens,
+           seen.pcmOpens, seen.pcmPieces, seen.heard);
+    m_stream.reset();
+    return seen;
+  }
+};
+
+// (700 ms: longer than what the device holds, 200 ms, so that the output would have gone back to the interface had
+// the stream been freed as the end)
+TEST_F(JoinRaw, TheOutputStaysForTheNextStream)
+{
+  for (const Format& f : FORMATS)
+    for (bool drained : {true, false})
+    {
+      SCOPED_TRACE(f.name);
+      SCOPED_TRACE(drained ? "played out" : "flushed");
+      Use(1);
+      const Seen seen = Join(f, drained, false, 700);
+      EXPECT_EQ(0, seen.opens) << "the output was opened again between the two streams";
+      EXPECT_EQ(0, seen.pcmPieces) << "the output played PCM between the two streams";
+      EXPECT_GE(seen.heard, 0.0) << "the next stream was not heard";
+    }
+}
+
+TEST_F(JoinRaw, TheOutputGoesBackToTheInterfaceAtTheEnd)
+{
+  Use(1);
+  const Seen seen = Join(FORMATS[0], false, true, 700);
+  EXPECT_GE(seen.pcmOpens, 1) << "the output did not go back to the sound of the interface";
+  EXPECT_GE(seen.heard, 0.0) << "the next stream was not heard";
+}
+
 // The start of a passthrough stream on an output that was stopped (the first stream of the engine), started as the
 // player does it: before its first frame the receiver gets what the sink sends while the stream waits for its time.
 // As Kodi has it, zeros: nothing was packed yet on that output. With the receiver woken

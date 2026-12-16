@@ -254,7 +254,8 @@
 #             stage runs, with address and undefined, and with thread sanitizers (audio/engine_build.sh, with FFmpeg of
 #             the recipe built for the host with each), the player's side (AudioSinkAE.cpp, DVDClock.cpp), and the
 #             mutants of the engine's fixes (mutants.py), each caught by its file of tests; and in the source, the
-#             audio thread of the video player while its stream is paused for the speed (audio/vpaudio_src_check.py)
+#             audio thread of the video player while its stream is paused for the speed, and the player that closes
+#             its audio for another stream (audio/vpaudio_src_check.py)
 #   libcec    the logical address of libCEC on a kernel CEC adapter (issue #24): libCEC of the recipe (its archive
 #             and its patches, with --fuzz=0) built for the host with the toolchain's CMake, with every patch and
 #             again without libcec-9017, and a client set up as Kodi's (libcec/libcec_claim_test.cpp) on a simulated

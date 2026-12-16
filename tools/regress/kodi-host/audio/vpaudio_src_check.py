@@ -5,8 +5,12 @@
 runs in no host test). While its stream is paused for a speed without sound (a pause, fast forward or rewind:
 PLAYER_SETSPEED pauses it), a timeout of the message queue outputs nothing: the paused stream takes nothing, and
 AddPackets() waited for it up to its delay and 2 s more, the thread hearing no order meanwhile, the resume among them
-(CoreELEC's M4). The packets are left out in that state as before (DEMUXER_PACKET). One line per check,
-"ok: <check>" or "FAIL: <check>: <why>", then VPAUDIO-SRC PASSED or VPAUDIO-SRC FAILED."""
+(CoreELEC's M4). The packets are left out in that state as before (DEMUXER_PACKET). And the player that closes its
+audio stream for another one (a join of a disc with a cut, the next stream of the input, a track chosen by the user)
+frees it as not the end, CAudioSinkAE::Destroy(false): the engine keeps the output for the stream that follows instead
+of giving it back to the sounds of the interface (PCM 2.0) and opening it again, which a receiver locks on to twice
+(engine_seek_raw.cpp, JoinRaw, runs the engine's side). At the end of the playback it is freed as the end, as before.
+One line per check, "ok: <check>" or "FAIL: <check>: <why>", then VPAUDIO-SRC PASSED or VPAUDIO-SRC FAILED."""
 import os
 import re
 import sys
@@ -44,6 +48,43 @@ s = re.search(r'IsType\(CDVDMsg::PLAYER_SETSPEED\)\).*?if \(m_processInfo\.IsTem
               r'/DVD_PLAYSPEED_NORMAL\)\).*?else\s*\{\s*m_audioSink\.Pause\(\);', src, re.S)
 check('SETSPEED pauses the stream where the tempo is not allowed', s is not None,
       'the stream is no longer paused for a speed without sound: the rule above would leave frames out')
+
+# the close for another stream, in the audio thread of the player
+c = re.search(r'void CVideoPlayerAudio::CloseStream\(bool bWaitForBuffers\)\s*\{\s*Close\(bWaitForBuffers, true\);\s*\}',
+              src)
+check('CloseStream() closes as the end', c is not None, 'CloseStream() is no longer Close(bWaitForBuffers, true)')
+n = re.search(r'void CVideoPlayerAudio::CloseStreamForNext\(bool bWaitForBuffers\)\s*\{\s*'
+              r'Close\(bWaitForBuffers, false\);\s*\}', src)
+check('CloseStreamForNext() closes as not the end', n is not None,
+      'CloseStreamForNext() is no longer Close(bWaitForBuffers, false): the output goes back to the interface at a join')
+body = re.search(r'void CVideoPlayerAudio::Close\(bool bWaitForBuffers, bool end\)\s*\{(.*?)\n\}', src, re.S)
+destroys = re.findall(r'm_audioSink\.Destroy\(([^)]*)\);', body.group(1)) if body else []
+check('Close() frees the stream as the end only where it is the end', destroys == ['end'],
+      'Close() frees the stream with %s, not Destroy(end)' % (destroys or 'nothing'))
+
+vp = open(os.path.join(K, 'xbmc/cores/VideoPlayer/VideoPlayer.cpp')).read()
+close = re.search(r'bool CVideoPlayer::CloseStream\(CCurrentStream& current, bool bWaitForBuffers, bool nextFollows\)'
+                  r'\s*\{(.*?)\n\}', vp, re.S)
+forward = close and re.search(r'if \(nextFollows && current\.player == VideoPlayer_AUDIO && !m_bAbortRequest\)\s*'
+                              r'static_cast<IDVDStreamPlayerAudio\*>\(player\)->CloseStreamForNext\(bWaitForBuffers\);'
+                              r'\s*else\s*player->CloseStream\(bWaitForBuffers\);', close.group(1))
+check('the player closes its audio for the next stream with CloseStreamForNext()', bool(forward),
+      'CVideoPlayer::CloseStream() no longer passes nextFollows on to the audio, outside a stop')
+better = re.search(r'void CVideoPlayer::CheckBetterStream\(.*?\n\}', vp, re.S)
+check('the stream of a join is closed for the next one', bool(better and re.search(
+      r'player->IsStalled\(\)\)\)\s*CloseStream\(current, true, true\);', better.group(0))),
+      'CheckBetterStream() closes the stream that a join replaced as the end')
+nxt = re.search(r'NEXTSTREAM_OPEN\)\s*\{.*?CloseStream\(m_CurrentAudio, true(, true)?\);', vp, re.S)
+check('the audio of the input\'s next stream is closed for it', bool(nxt and nxt.group(1)),
+      'NEXTSTREAM_OPEN closes the audio as the end')
+chosen = re.search(r'IsType\(CDVDMsg::PLAYER_SET_AUDIOSTREAM\)\)(.*?)IsType\(CDVDMsg::', vp, re.S)
+closes = re.findall(r'CloseStream\(m_CurrentAudio, false(, true)?\);', chosen.group(1)) if chosen else []
+check('the audio is closed for the track the user chose', len(closes) == 2 and all(closes),
+      'PLAYER_SET_AUDIOSTREAM closes the audio %s' % (closes or 'nowhere'))
+onexit = re.search(r'void CVideoPlayer::OnExit\(\)(.*?)\n\}', vp, re.S)
+check('the end of the playback closes the audio as the end', bool(onexit and re.search(
+      r'\n  CloseStream\(m_CurrentAudio, !m_bAbortRequest\);', onexit.group(1))),
+      'OnExit() no longer closes the audio as the end: the output stays away from the interface after the playback')
 
 print('VPAUDIO-SRC %s' % ('PASSED' if fails == 0 else 'FAILED'))
 sys.exit(1 if fails else 0)
