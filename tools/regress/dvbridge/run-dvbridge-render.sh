@@ -17,7 +17,8 @@
 # measurement and the choices around them (stage dvdefaults), what the luma hook of an upscaler's shader sees in a
 # picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the
 # upscalers with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), what the bridge
-# says of an HDR10+ scene that the display holds (stage hdr10plusfits), the black
+# says of an HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the
+# player makes the output picture (stage greyramp), the black
 # lifted in the pixels of standard output (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can
 # ask for (stage dtm).
 # Host test only.
@@ -42,7 +43,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits trims p5cover blacklift dtm"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits greyramp trims p5cover blacklift dtm"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1792,6 +1793,46 @@ stage_hdr10plusfits() {
       fi
     else rg_item "hdr10plusfits-mutant-$n" FAILED "the mutant no longer applies or does not build"; fi
     rg_rm "$RG_W/mut/hdr10plusfits-$n" "$O/m-$n"
+  done
+}
+
+# Neutral grey out of every way that the player makes the output picture itself (greyramp_test.c, 2.0; an outside
+# report on another player: most greys of a ramp came out with R, G and B apart in its RGB output). The bridge's own
+# steps, exactly: a picture of floats that is exactly grey copied as Kodi copies it into 10 bits (full and limited
+# range), 8 bits (dithered) and half floats (the finest target the copy takes), every pixel R = G = B. A grey ramp of
+# profile 8.1 and of profile 5, each with an identity composer, drawn as HDR10 (as mastered and adjusted to a display
+# of 1000 cd/m2) into the same targets: in half floats the components of every pixel within half a 10-bit code (the
+# same ramp with its chroma a code off grey must be seen past that), in 10 and 8 bits no pixel more than a code apart
+# (libplacebo's 32-bit floats and the fixed-point matrices of a profile 5 RPU round apart only where a grey falls
+# between two levels); and packed as Dolby Vision Low-Latency and as native Dolby Vision (YCbCr 4:2:2 at 12 bits),
+# every chroma sample 2048, exactly. Three mutants must each fail their check: the dither of 8 bits with another
+# threshold for blue, the limited range of 10 bits with blue's black a code higher, and the Cb of the transport from a
+# luma 0.1 % off.
+stage_greyramp() {
+  local K L F O v m n want file
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/greyramp; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/greyramp_test.c" "$O/t" ||
+    { rg_item greyramp FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/greyramp.log" gpu nice -n 19 timeout 3600 "$O/t" "$IN/profile8.meta" "$IN/p5-96.meta"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/greyramp.log" '^PASSED: 0 failed$')
+  rg_item greyramp "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/greyramp.log") checks, $(grep -a -c '^grey ' "$O/greyramp.log") ways"
+  for m in "dither-channels:dvbridge_gl_pack.c synthetic grey, 8-bit full range, dithered: every pixel grey" \
+           "limited-blue:dvbridge_gl_pack.c synthetic grey, 10-bit limited range: every pixel grey" \
+           "cb:pack_gles300.frag profile 8.1 as Dolby Vision Low-Latency to 1000 cd/m2, YCbCr 4:2:2 12 bits: every pixel grey"; do
+    n=${m%%:*}; want=${m#*:}; file=${want%% *}; want=${want#* }
+    if mutant "greyramp-$n" "$TS/mut-greyramp-$n.py" "$file" &&
+      rg_bridge "$RG_W/mut/greyramp-$n" "$L" "$F" "$TS/greyramp_test.c" "$O/m-$n"; then
+      rg_log "$O/m-$n.log" gpu nice -n 19 timeout 3600 "$O/m-$n" "$IN/profile8.meta" "$IN/p5-96.meta"
+      if grep -a -q "^FAIL: $want" "$O/m-$n.log"; then
+        rg_item "greyramp-mutant-$n" PASSED "caught by \"$want\": $(grep -a -c '^FAIL:' "$O/m-$n.log") checks fail"
+      else
+        rg_item "greyramp-mutant-$n" FAILED "NOT CAUGHT by \"$want\": $(grep -a -c '^FAIL:' "$O/m-$n.log") checks fail"
+      fi
+    else rg_item "greyramp-mutant-$n" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/greyramp-$n" "$O/m-$n"
   done
 }
 
