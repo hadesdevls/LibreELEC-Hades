@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:38:06 +0000
+Subject: [PATCH] [guiinfo] Read the player's copy of the item from a published
+ copy
+
+CPlayerGUIInfo keeps a copy of the playing item of its own
+(m_currentItem) to tell whether an item of a list plays
+(ListItem.IsPlaying). InitCurrentItem() replaced it on the main thread
+as playback started and stopped, while jobs (the settings of an add-on,
+the directories of the library) and add-ons that read skin variables
+evaluated ListItem.IsPlaying on their own threads: the copy could be
+freed while they read its path.
+
+The copy is a CGUIInfoValue: the main thread sets a new one and reads
+its own reference; other threads read a counted reference to the one
+set.
+
+What changes for users: nothing that shows.
+
+Checked with the bench of the change before (tools/regress/conc in the
+LibreELEC Hades tree): before the change, 1 report. After it, none.
+
+Measured on that bench with the four changes: ListItem.IsPlaying on the
+main thread, 57.0 ns before and 58.8 ns after (the test of the thread);
+on another thread, 4 ns more (the counted reference).
+---
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp | 34 +++++++++++++++++----------
+ xbmc/guilib/guiinfo/PlayerGUIInfo.h   |  4 +++-
+ 2 files changed, 24 insertions(+), 14 deletions(-)
+
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index afdbcfdaf80283ac5d9d65cc98e3f9c20efa31ae..e424712e5b517ed2909ee5bb2296842709234da5 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -204,11 +204,11 @@ bool CPlayerGUIInfo::InitCurrentItem(CFileItem* item)
+   if (item && m_appPlayer->IsPlaying())
+   {
+     CLog::Log(LOGDEBUG, "CPlayerGUIInfo::InitCurrentItem({})", CURL::GetRedacted(item->GetPath()));
+-    m_currentItem = std::make_unique<CFileItem>(*item);
++    m_currentItem.Set(std::make_shared<const CFileItem>(*item));
+   }
+   else
+   {
+-    m_currentItem.reset();
++    m_currentItem.Set(nullptr);
+   }
+   return false;
+ }
+@@ -849,18 +849,26 @@ bool CPlayerGUIInfo::GetBool(bool& value,
+           // playing file path
+           value = item->GetProperty("isplaying").asBoolean();
+         }
+-        else if (m_currentItem && !m_currentItem->GetPath().empty())
++        else if (m_currentItem.Read(
++                     [&](const CFileItem* currentItem)
++                     {
++                       if (!currentItem || currentItem->GetPath().empty())
++                         return false;
++
++                       if (!g_application.m_strPlayListFile.empty())
++                       {
++                         //playlist file that is currently playing or the playlistitem that is
++                         //currently playing.
++                         value = item->IsPath(g_application.m_strPlayListFile) ||
++                                 currentItem->IsSamePath(item);
++                       }
++                       else
++                       {
++                         value = currentItem->IsSamePath(item);
++                       }
++                       return true;
++                     }))
+         {
+-          if (!g_application.m_strPlayListFile.empty())
+-          {
+-            //playlist file that is currently playing or the playlistitem that is currently playing.
+-            value =
+-                item->IsPath(g_application.m_strPlayListFile) || m_currentItem->IsSamePath(item);
+-          }
+-          else
+-          {
+-            value = m_currentItem->IsSamePath(item);
+-          }
+           return true;
+         }
+       }
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.h b/xbmc/guilib/guiinfo/PlayerGUIInfo.h
+index 37ed43b0d18ac97c677e5633e733c9e8ae1d086f..c92f61f086913b9619e15f7edeaa8affecea908a 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.h
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "guilib/guiinfo/GUIInfoProvider.h"
++#include "guilib/guiinfo/GUIInfoValue.h"
+ #include "utils/EventStream.h"
+ #include "utils/SampledValues.h"
+ #include "utils/TimeFormat.h"
+@@ -89,7 +90,8 @@ private:
+   std::vector<std::pair<float, float>> GetBookmarks(const CDataCacheCore& data,
+                                                     std::time_t duration) const;
+ 
+-  std::unique_ptr<CFileItem> m_currentItem;
++  //! A copy of the playing item while the player plays (ListItem.IsPlaying, read by any thread)
++  CGUIInfoValue<CFileItem> m_currentItem;
+   std::atomic_bool m_playerShowTime{false};
+   std::atomic_bool m_playerShowInfo{false};
+   const std::shared_ptr<CApplicationPlayer> m_appPlayer;

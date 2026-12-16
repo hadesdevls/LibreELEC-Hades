@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:38:06 +0000
+Subject: [PATCH] [guiinfo] Read the slide shown from a published copy
+
+CPicturesGUIInfo keeps a copy of the slide that the slideshow shows
+(m_currentSlide), for the Slideshow.* labels. The main thread replaced
+it at each slide, while add-ons read those labels on their own threads:
+the copy could be freed while they read it.
+
+- The copy is a CGUIInfoValue: the main thread sets a new one and reads
+  its own reference; other threads read a counted reference to the one
+  set. The Slideshow.* labels are made where they were, in one read of
+  the slide.
+- GetCurrentSlide() takes a std::shared_ptr<const CFileItem> where a
+  thread other than the main one keeps the slide while it reads it, as
+  for the tags of the playing item.
+- A label of the picture information of a slide that has none (a video
+  in the slideshow) made an empty picture tag on the copy as it was
+  read; it now reads no tag as no information: the same empty label,
+  with nothing changed.
+
+What changes for users: nothing that shows.
+
+Checked with the bench of the change before last (tools/regress/conc in
+the LibreELEC Hades tree): before the change, 8 reports. After it, none.
+
+Measured on that bench with the four changes: Slideshow.Filename on the
+main thread, 38.5 ns before and 38.9 ns after; on another thread, 7 ns
+more (the counted reference).
+---
+ xbmc/guilib/guiinfo/PicturesGUIInfo.cpp | 130 +++++++++++++-----------
+ xbmc/guilib/guiinfo/PicturesGUIInfo.h   |  12 ++-
+ xbmc/pictures/GUIDialogPictureInfo.cpp  |   7 +-
+ 3 files changed, 88 insertions(+), 61 deletions(-)
+
+diff --git a/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp b/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp
+index a654b5015a541016970da0870461fd475b4fc07a..f87961472783b2757e3c1dc94dbb042c8d4f594f 100644
+--- a/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp
+@@ -92,7 +92,9 @@ CPicturesGUIInfo::~CPicturesGUIInfo() = default;
+ 
+ void CPicturesGUIInfo::SetCurrentSlide(CFileItem* item)
+ {
+-  if (m_currentSlide && item && m_currentSlide->GetPath() == item->GetPath())
++  std::shared_ptr<const CFileItem> currentSlideHeld;
++  const CFileItem* currentSlide = m_currentSlide.Get(currentSlideHeld);
++  if (currentSlide && item && currentSlide->GetPath() == item->GetPath())
+     return;
+ 
+   if (item)
+@@ -103,17 +105,17 @@ void CPicturesGUIInfo::SetCurrentSlide(CFileItem* item)
+       if (!tag->Loaded()) // If picture metadata has not been loaded yet, load it now
+         tag->Load(item->GetPath());
+     }
+-    m_currentSlide = std::make_unique<CFileItem>(*item);
++    m_currentSlide.Set(std::make_shared<const CFileItem>(*item));
+   }
+-  else if (m_currentSlide)
++  else if (currentSlide)
+   {
+-    m_currentSlide.reset();
++    m_currentSlide.Set(nullptr);
+   }
+ }
+ 
+-const CFileItem* CPicturesGUIInfo::GetCurrentSlide() const
++const CFileItem* CPicturesGUIInfo::GetCurrentSlide(std::shared_ptr<const CFileItem>& hold) const
+ {
+-  return m_currentSlide.get();
++  return m_currentSlide.Get(hold);
+ }
+ 
+ bool CPicturesGUIInfo::InitCurrentItem(CFileItem* item)
+@@ -150,60 +152,72 @@ bool CPicturesGUIInfo::GetLabel(std::string& value,
+       return false;
+     }
+   }
+-  else if (m_currentSlide && info.GetInfo() >= SLIDESHOW_LABELS_START &&
+-           info.GetInfo() <= SLIDESHOW_LABELS_END)
++  else if (info.GetInfo() >= SLIDESHOW_LABELS_START && info.GetInfo() <= SLIDESHOW_LABELS_END)
+   {
+-    ///////////////////////////////////////////////////////////////////////////////////////////////
+-    // SLIDESHOW_*
+-    ///////////////////////////////////////////////////////////////////////////////////////////////
+-    switch (info.GetInfo())
+-    {
+-      case SLIDESHOW_FILE_NAME:
+-      {
+-        value = URIUtils::GetFileName(m_currentSlide->GetPath());
+-        return true;
+-      }
+-      case SLIDESHOW_FILE_PATH:
+-      {
+-        const std::string path = URIUtils::GetDirectory(m_currentSlide->GetPath());
+-        value = CURL(path).GetWithoutUserDetails();
+-        return true;
+-      }
+-      case SLIDESHOW_FILE_SIZE:
+-      {
+-        if (!m_currentSlide->IsFolder() || m_currentSlide->GetSize())
+-        {
+-          value = StringUtils::SizeToString(m_currentSlide->GetSize());
+-          return true;
+-        }
+-        break;
+-      }
+-      case SLIDESHOW_FILE_DATE:
+-      {
+-        const CDateTime& dateTime{m_currentSlide->GetDateTime()};
+-        if (dateTime.IsValid())
++    const bool hasLabel = m_currentSlide.Read(
++        [&value, &info](const CFileItem* currentSlide)
+         {
+-          value = dateTime.GetAsLocalizedDate();
+-          return true;
+-        }
+-        break;
+-      }
+-      case SLIDESHOW_INDEX:
+-      {
+-        const CSlideShowDelegator& slideshow{CServiceBroker::GetSlideShowDelegator()};
+-        if (slideshow.NumSlides() > 0)
+-        {
+-          value = StringUtils::Format("{}/{}", slideshow.CurrentSlide(), slideshow.NumSlides());
+-          return true;
+-        }
+-        break;
+-      }
+-      default:
+-      {
+-        value = m_currentSlide->GetPictureInfoTag()->GetInfo(info.GetInfo());
+-        return true;
+-      }
+-    }
++          if (!currentSlide)
++            return false;
++
++          ///////////////////////////////////////////////////////////////////////////////////////
++          // SLIDESHOW_*
++          ///////////////////////////////////////////////////////////////////////////////////////
++          switch (info.GetInfo())
++          {
++            case SLIDESHOW_FILE_NAME:
++            {
++              value = URIUtils::GetFileName(currentSlide->GetPath());
++              return true;
++            }
++            case SLIDESHOW_FILE_PATH:
++            {
++              const std::string path = URIUtils::GetDirectory(currentSlide->GetPath());
++              value = CURL(path).GetWithoutUserDetails();
++              return true;
++            }
++            case SLIDESHOW_FILE_SIZE:
++            {
++              if (!currentSlide->IsFolder() || currentSlide->GetSize())
++              {
++                value = StringUtils::SizeToString(currentSlide->GetSize());
++                return true;
++              }
++              break;
++            }
++            case SLIDESHOW_FILE_DATE:
++            {
++              const CDateTime& dateTime{currentSlide->GetDateTime()};
++              if (dateTime.IsValid())
++              {
++                value = dateTime.GetAsLocalizedDate();
++                return true;
++              }
++              break;
++            }
++            case SLIDESHOW_INDEX:
++            {
++              const CSlideShowDelegator& slideshow{CServiceBroker::GetSlideShowDelegator()};
++              if (slideshow.NumSlides() > 0)
++              {
++                value =
++                    StringUtils::Format("{}/{}", slideshow.CurrentSlide(), slideshow.NumSlides());
++                return true;
++              }
++              break;
++            }
++            default:
++            {
++              // a slide without picture information (a video) has none to show
++              const CPictureInfoTag* tag{currentSlide->GetPictureInfoTag()};
++              value = tag ? tag->GetInfo(info.GetInfo()) : "";
++              return true;
++            }
++          }
++          return false;
++        });
++    if (hasLabel)
++      return true;
+   }
+ 
+   if (item->IsPicture())
+diff --git a/xbmc/guilib/guiinfo/PicturesGUIInfo.h b/xbmc/guilib/guiinfo/PicturesGUIInfo.h
+index dacf2bf28919eb5511f33a48f055f313afbf9b5e..87aef7a255162f373c0aaf9e72fd66bc12f6c191 100644
+--- a/xbmc/guilib/guiinfo/PicturesGUIInfo.h
++++ b/xbmc/guilib/guiinfo/PicturesGUIInfo.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "guilib/guiinfo/GUIInfoProvider.h"
++#include "guilib/guiinfo/GUIInfoValue.h"
+ 
+ #include <memory>
+ 
+@@ -40,10 +41,17 @@ public:
+                const CGUIInfo& info) const override;
+ 
+   void SetCurrentSlide(CFileItem* item);
+-  const CFileItem* GetCurrentSlide() const;
++  /*!
++   * \brief The slide shown, for any thread.
++   * \param hold where a thread other than the application's keeps the slide while it uses it (see
++   * CGUIInfoValue::Get())
++   * \return the slide, or nullptr if none is shown
++   */
++  const CFileItem* GetCurrentSlide(std::shared_ptr<const CFileItem>& hold) const;
+ 
+ private:
+-  std::unique_ptr<CFileItem> m_currentSlide;
++  //! A copy of the slide shown (Slideshow.*, read by any thread)
++  CGUIInfoValue<CFileItem> m_currentSlide;
+ };
+ 
+ } // namespace KODI::GUILIB::GUIINFO
+diff --git a/xbmc/pictures/GUIDialogPictureInfo.cpp b/xbmc/pictures/GUIDialogPictureInfo.cpp
+index e03c632f776c75a602229413a22d4a090ec0d1de..4a35c4bf7de12817b5df0988a6dc9dbc6cd75db2 100644
+--- a/xbmc/pictures/GUIDialogPictureInfo.cpp
++++ b/xbmc/pictures/GUIDialogPictureInfo.cpp
+@@ -128,7 +128,12 @@ bool CGUIDialogPictureInfo::OnAction(const CAction& action)
+ 
+ void CGUIDialogPictureInfo::FrameMove()
+ {
+-  const CFileItem* item = CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetPicturesInfoProvider().GetCurrentSlide();
++  std::shared_ptr<const CFileItem> itemHeld;
++  const CFileItem* item = CServiceBroker::GetGUI()
++                              ->GetInfoManager()
++                              .GetInfoProviders()
++                              .GetPicturesInfoProvider()
++                              .GetCurrentSlide(itemHeld);
+   if (item && item->GetPath() != m_currentPicture)
+   {
+     UpdatePictureInfo();

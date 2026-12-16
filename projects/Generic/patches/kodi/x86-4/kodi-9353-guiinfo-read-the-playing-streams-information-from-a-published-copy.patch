@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:38:06 +0000
+Subject: [PATCH] [guiinfo] Read the playing streams' information from a
+ published copy
+
+Each info provider keeps the information of the playing streams
+(m_videoInfo, m_audioInfo, m_subtitleInfo of CGUIInfoProvider), which
+the main thread writes again in CGUIWindowManager::FrameMove() when the
+streams change (CGUIInfoManager::UpdateAVInfo()). Add-ons read it on
+their own threads through VideoPlayer.VideoCodec, VideoPlayer.HdrDetail,
+VideoPlayer.AudioLanguage, MusicPlayer.Codec and the like: a name longer
+than a std::string keeps in itself was freed while they read it.
+
+The three are one AVStreamsInfo in a CGUIInfoValue: the main thread sets
+a new one as the streams change and reads its own reference; other
+threads read a counted reference to the one set. Each label reads one of
+them whole (ReadAVInfo()), so that VideoPlayer.HdrDetail reads the
+detail and the type of the same streams.
+
+What changes for users: nothing that shows.
+
+Checked with the bench of the first of these changes (tools/regress/conc
+in the LibreELEC Hades tree): before the change, 8 reports. After it,
+none.
+
+Measured on that bench with the four changes: VideoPlayer.VideoCodec on
+the main thread, 17.5 ns before and 18.0 ns after; on another thread,
+6 ns more (the counted reference).
+---
+ xbmc/guilib/guiinfo/GUIInfoProvider.h  | 37 ++++++++++++++---
+ xbmc/guilib/guiinfo/MusicGUIInfo.cpp   | 12 +++---
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp   | 57 +++++++++++++++-----------
+ xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp | 10 +++--
+ 4 files changed, 78 insertions(+), 38 deletions(-)
+
+diff --git a/xbmc/guilib/guiinfo/GUIInfoProvider.h b/xbmc/guilib/guiinfo/GUIInfoProvider.h
+index 0a19b182f034124998ac79df4c3b25c9261ddfc6..9011cf8657a77cd6736a4471e539e522faf70dfc 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoProvider.h
++++ b/xbmc/guilib/guiinfo/GUIInfoProvider.h
+@@ -9,13 +9,24 @@
+ #pragma once
+ 
+ #include "cores/VideoPlayer/Interface/StreamInfo.h"
++#include "guilib/guiinfo/GUIInfoValue.h"
+ #include "guilib/guiinfo/IGUIInfoProvider.h"
+ 
++#include <memory>
++
+ namespace KODI::GUILIB::GUIINFO
+ {
+ 
+ class CGUIInfo;
+ 
++//! The information of the playing streams that the info providers show
++struct AVStreamsInfo
++{
++  VideoStreamInfo video;
++  AudioStreamInfo audio;
++  SubtitleStreamInfo subtitle;
++};
++
+ class CGUIInfoProvider : public IGUIInfoProvider
+ {
+ public:
+@@ -35,15 +46,29 @@ public:
+                     const VideoStreamInfo& videoInfo,
+                     const SubtitleStreamInfo& subtitleInfo) override
+   {
+-    m_audioInfo = audioInfo;
+-    m_videoInfo = videoInfo;
+-    m_subtitleInfo = subtitleInfo;
++    auto avInfo = std::make_shared<AVStreamsInfo>();
++    avInfo->video = videoInfo;
++    avInfo->audio = audioInfo;
++    avInfo->subtitle = subtitleInfo;
++    m_avInfo.Set(std::move(avInfo));
+   }
+ 
+ protected:
+-  VideoStreamInfo m_videoInfo;
+-  AudioStreamInfo m_audioInfo;
+-  SubtitleStreamInfo m_subtitleInfo;
++  /*!
++   * \brief Call a function with the information of the playing streams, for the calling thread
++   * (any; see CGUIInfoValue::Read()).
++   * \param read called with the information; it keeps no reference into it after it returns
++   * \return what read returns
++   */
++  template<typename F>
++  auto ReadAVInfo(F&& read) const
++  {
++    return m_avInfo.Read([&read](const AVStreamsInfo* avInfo) { return read(*avInfo); });
++  }
++
++private:
++  //! Set by the application's thread as the streams change, read by any thread
++  CGUIInfoValue<AVStreamsInfo> m_avInfo{std::make_shared<const AVStreamsInfo>()};
+ };
+ 
+ } // namespace KODI::GUILIB::GUIINFO
+diff --git a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
+index 8ad47664ee2c1024b25194e71d4e31718cf926e2..33f80088c2fc79ca9b58bc701bfac29c8d1794fd 100644
+--- a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
+@@ -485,7 +485,7 @@ bool CMusicGUIInfo::GetLabel(std::string& value,
+     }
+     case MUSICPLAYER_BITRATE:
+     {
+-      int iBitrate = m_audioInfo.bitrate;
++      int iBitrate = ReadAVInfo([](const AVStreamsInfo& av) { return av.audio.bitrate; });
+       if (iBitrate > 0)
+       {
+         value = std::to_string(std::lrint(static_cast<double>(iBitrate) / 1000.0));
+@@ -495,8 +495,8 @@ bool CMusicGUIInfo::GetLabel(std::string& value,
+     }
+     case MUSICPLAYER_CHANNELS:
+     {
+-      const auto formatted{
+-          CGUIInfoUtils::FormatAudioChannels(info.GetData3(), m_audioInfo.channels)};
++      const auto formatted{CGUIInfoUtils::FormatAudioChannels(
++          info.GetData3(), ReadAVInfo([](const AVStreamsInfo& av) { return av.audio.channels; }))};
+ 
+       if (formatted.has_value())
+       {
+@@ -507,7 +507,7 @@ bool CMusicGUIInfo::GetLabel(std::string& value,
+     }
+     case MUSICPLAYER_BITSPERSAMPLE:
+     {
+-      int iBPS = m_audioInfo.bitspersample;
++      int iBPS = ReadAVInfo([](const AVStreamsInfo& av) { return av.audio.bitspersample; });
+       if (iBPS > 0)
+       {
+         value = std::to_string(iBPS);
+@@ -517,7 +517,7 @@ bool CMusicGUIInfo::GetLabel(std::string& value,
+     }
+     case MUSICPLAYER_SAMPLERATE:
+     {
+-      int iSamplerate = m_audioInfo.samplerate;
++      int iSamplerate = ReadAVInfo([](const AVStreamsInfo& av) { return av.audio.samplerate; });
+       if (iSamplerate > 0)
+       {
+         value = StringUtils::Format("{:.5}", static_cast<double>(iSamplerate) / 1000.0);
+@@ -526,7 +526,7 @@ bool CMusicGUIInfo::GetLabel(std::string& value,
+       break;
+     }
+     case MUSICPLAYER_CODEC:
+-      value = m_audioInfo.codecName;
++      ReadAVInfo([&value](const AVStreamsInfo& av) { value = av.audio.codecName; });
+       return true;
+     default:
+       break;
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index a33d42e52bd22030e3efd5cc8f8a9cf8e034dc7b..c353e775473b50b69b0ce3f99d4fcb6c5eee6032 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -689,18 +689,19 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+       value = CServiceBroker::GetDataCacheCore().GetVideoStereoMode();
+       return true;
+     case VIDEOPLAYER_SUBTITLES_LANG:
+-      value = m_subtitleInfo.language.AsIso6392B();
++      value = ReadAVInfo([](const AVStreamsInfo& av) { return av.subtitle.language.AsIso6392B(); });
+       return true;
+     case VIDEOPLAYER_SUBTITLE_CODEC:
+-      value = m_subtitleInfo.codecName;
++      ReadAVInfo([&value](const AVStreamsInfo& av) { value = av.subtitle.codecName; });
+       return true;
+     case VIDEOPLAYER_SUBTITLE_LANG_EX:
+     {
+-      value = CGUIInfoUtils::FormatLanguage(m_subtitleInfo.language);
++      value = ReadAVInfo([](const AVStreamsInfo& av)
++                         { return CGUIInfoUtils::FormatLanguage(av.subtitle.language); });
+       return true;
+     }
+     case VIDEOPLAYER_SUBTITLE_NAME:
+-      value = m_subtitleInfo.name;
++      ReadAVInfo([&value](const AVStreamsInfo& av) { value = av.subtitle.name; });
+       return true;
+     case VIDEOPLAYER_COVER:
+       if (m_appPlayer->IsPlayingVideo())
+@@ -726,33 +727,42 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+     // VIDEOPLAYER_*
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+     case VIDEOPLAYER_VIDEO_CODEC:
+-      value = m_videoInfo.codecName;
++      ReadAVInfo([&value](const AVStreamsInfo& av) { value = av.video.codecName; });
+       return true;
+     case VIDEOPLAYER_VIDEO_RESOLUTION:
+-      value =
+-          CStreamDetails::VideoDimsToResolutionDescription(m_videoInfo.width, m_videoInfo.height);
++      value = ReadAVInfo(
++          [](const AVStreamsInfo& av)
++          {
++            return CStreamDetails::VideoDimsToResolutionDescription(av.video.width,
++                                                                    av.video.height);
++          });
+       return true;
+     case VIDEOPLAYER_HDR_TYPE:
+-      value = CStreamDetails::HdrTypeToString(m_videoInfo.hdrType);
++      value = ReadAVInfo([](const AVStreamsInfo& av)
++                         { return CStreamDetails::HdrTypeToString(av.video.hdrType); });
+       return true;
+     case VIDEOPLAYER_HDR_DETAIL:
+-      value = m_videoInfo.hdrDetail;
++      ReadAVInfo(
++          [&value](const AVStreamsInfo& av)
++          {
++            value = av.video.hdrDetail;
+ #ifdef HAVE_DVBRIDGE
+-      if (m_videoInfo.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+-      {
+-        const unsigned output = CDVPlaybackInfo::presented.load();
+-        // Do not turn source-format metadata into a claim of active HDMI DV.
+-        value = CDVPlaybackInfo::Detail(value, output);
+-      }
++            if (av.video.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
++            {
++              const unsigned output = CDVPlaybackInfo::presented.load();
++              // Do not turn source-format metadata into a claim of active HDMI DV.
++              value = CDVPlaybackInfo::Detail(value, output);
++            }
+ #endif
++          });
+       return true;
+     case VIDEOPLAYER_AUDIO_CODEC:
+-      value = m_audioInfo.codecName;
++      ReadAVInfo([&value](const AVStreamsInfo& av) { value = av.audio.codecName; });
+       return true;
+     case VIDEOPLAYER_AUDIO_CHANNELS:
+     {
+-      const auto formatted{
+-          CGUIInfoUtils::FormatAudioChannels(info.GetData3(), m_audioInfo.channels)};
++      const auto formatted{CGUIInfoUtils::FormatAudioChannels(
++          info.GetData3(), ReadAVInfo([](const AVStreamsInfo& av) { return av.audio.channels; }))};
+ 
+       if (formatted.has_value())
+       {
+@@ -763,7 +773,7 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+     }
+     case VIDEOPLAYER_AUDIO_BITRATE:
+     {
+-      int iBitrate = m_audioInfo.bitrate;
++      int iBitrate = ReadAVInfo([](const AVStreamsInfo& av) { return av.audio.bitrate; });
+       if (iBitrate > 0)
+       {
+         value = std::to_string(std::lrint(static_cast<double>(iBitrate) / 1000.0));
+@@ -773,7 +783,7 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+     }
+     case VIDEOPLAYER_VIDEO_BITRATE:
+     {
+-      int iBitrate = m_videoInfo.bitrate;
++      int iBitrate = ReadAVInfo([](const AVStreamsInfo& av) { return av.video.bitrate; });
+       if (iBitrate > 0)
+       {
+         value = std::to_string(std::lrint(static_cast<double>(iBitrate) / 1000.0));
+@@ -782,15 +792,16 @@ bool CVideoGUIInfo::GetLabel(std::string& value,
+       break;
+     }
+     case VIDEOPLAYER_AUDIO_LANG:
+-      value = m_audioInfo.language.AsIso6392B();
++      value = ReadAVInfo([](const AVStreamsInfo& av) { return av.audio.language.AsIso6392B(); });
+       return true;
+     case VIDEOPLAYER_AUDIO_LANG_EX:
+     {
+-      value = CGUIInfoUtils::FormatLanguage(m_audioInfo.language);
++      value = ReadAVInfo([](const AVStreamsInfo& av)
++                         { return CGUIInfoUtils::FormatLanguage(av.audio.language); });
+       return true;
+     }
+     case VIDEOPLAYER_AUDIO_NAME:
+-      value = m_audioInfo.name;
++      ReadAVInfo([&value](const AVStreamsInfo& av) { value = av.audio.name; });
+       return true;
+     default:
+       break;
+diff --git a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+index 7a9c5111472da999a995917be7a5422732af8dfd..2faa09a9be5461bf030e8c7e4581e26e5b8eef01 100644
+--- a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
++++ b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+@@ -1912,9 +1912,13 @@ bool CPVRGUIInfo::GetListItemAndPlayerBool(const CFileItem* item,
+         }
+         else
+         {
+-          bValue = !m_videoInfo.valid;
+-          if (bValue && item->GetPVRChannelInfoTag()->IsRadio())
+-            bValue = !m_audioInfo.valid;
++          ReadAVInfo(
++              [&](const AVStreamsInfo& av)
++              {
++                bValue = !av.video.valid;
++                if (bValue && item->GetPVRChannelInfoTag()->IsRadio())
++                  bValue = !av.audio.valid;
++              });
+         }
+         return true;
+       }
