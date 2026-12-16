@@ -12,8 +12,10 @@
 #      every start; the restore finds no backup, removes nothing and restarts: a loop)
 #   4  a backup and another file: the restore
 #   5  a folder with the name of a backup: no target
-#   6  the first start and a backup: the first start comes first
+#   6  the first start (as the init decided it: /dev/.hades_first_start) and a backup: the first start comes first
 #   7  textmode on the kernel line: textmode
+#   8  the mark of the storage alone (.please_resize_me, which root writes while the system is sealed): no target
+#      (a start without the seal is never taken from the storage alone; a generator that takes it fails here)
 # Each check prints "ok   ..." or "FAIL ..."; the last line is "target-generator: N checks passed, M failed".
 set -u
 BB=$1 SRC=$2 W=$3
@@ -33,13 +35,14 @@ rm -rf -- "$W"
 mkdir -p "$W"
 
 # the copy, with its paths in $TC (set when it runs)
-sed -e 's|/proc/cmdline|$TC/cmdline|g' -e 's|/dev/kmsg|$TC/kmsg|g' -e 's|/storage/|$TC/storage/|g' "$SRC" > "$W/gen"
-n=$(grep -c -E '/proc/|/dev/kmsg|[^C]/storage/' "$W/gen")
+sed -e 's|/proc/cmdline|$TC/cmdline|g' -e 's|/dev/kmsg|$TC/kmsg|g' -e 's|/dev/\.hades|$TC/dev/.hades|g' \
+  -e 's|/storage/|$TC/storage/|g' "$SRC" > "$W/gen"
+n=$(grep -c -E '/proc/|/dev/kmsg|[^C]/dev/\.hades|[^C]/storage/' "$W/gen")
 check "0 the copy has none of the paths of this computer" 0 "$n"
 
 case_new() { # <name> <kernel line>
   TC=$W/$1
-  mkdir -p "$TC/storage/.restore" "$TC/early"
+  mkdir -p "$TC/storage/.restore" "$TC/early" "$TC/dev"
   echo "$2" > "$TC/cmdline"
   : > "$TC/kmsg"
 }
@@ -71,10 +74,15 @@ check "5 a folder with the name of a backup" none "$(target)"
 case_new t6 "boot=UUID=0A1B-2C3D quiet"
 echo backup > "$TC/storage/.restore/20261210.tar"
 : > "$TC/storage/.please_resize_me"
+echo yes > "$TC/dev/.hades_first_start"
 check "6 the first start and a backup" fs-resize.target "$(target)"
 
 case_new t7 "boot=UUID=0A1B-2C3D quiet textmode"
 check "7 textmode" textmode.target "$(target)"
+
+case_new t8 "boot=UUID=0A1B-2C3D quiet"
+: > "$TC/storage/.please_resize_me"
+check "8 the mark of the storage alone" none "$(target)"
 
 echo "target-generator: $PASS checks passed, $FAILS failed"
 [ $FAILS = 0 ]

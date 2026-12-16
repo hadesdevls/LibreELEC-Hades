@@ -15,12 +15,17 @@ the clock and the console:
     only the power button;
   - the code goes only to the console: never an arrow on the standard output or error, nor on what the init keeps;
   - the name of a release is shown without what would act on the screen;
-  - the texts: the English of the screen is that of the add-on's en_gb strings.po (#31660 to #31674), and es_es, es_ar
-    and es_mx have each once, with the English as msgid and the same % as the English; every character of each can be
-    shown by the console's font (code page 437); the screen takes the language of Kodi, English where the language has
-    no text or a text with a wrong %, and never a folder that a crafted language would name;
+  - the texts: the English of the screen is that of the add-on's en_gb strings.po (#31660 to #31674, #31770 to
+    #31779), and es_es, es_ar and es_mx have each once, with the English as msgid and the same % as the English; every
+    character of each can be shown by the console's font (code page 437); the screen takes the language of Kodi,
+    English where the language has no text or a text with a wrong %, and never a folder that a crafted language would
+    name;
   - the arguments, and the requests of evdev (EVIOCGID, EVIOCGPHYS, EVIOCGBIT, EVIOCGKEY) as linux/input.h makes them;
-  - the init asks only what the program knows (once, always, menu, any, approved, older), for 60 seconds;
+  - the init asks only what the program knows (once, always, menu, any, approved, older, installer, line, nokey,
+    sealfail, writable, shell, rescue, internal), for 60 seconds; each question says what it is about (the release, the
+    kernel line, why the seal was refused, the partitions, the step), and those whose "no" turns the computer off
+    (installer, line, nokey, sealfail, rescue, internal) say so instead of "nothing changes", with the code and with
+    the power button only;
   - the font (a stand-in for the kernel's console, KDFONTOP and TIOCGWINSZ as drivers/tty/vt does them, which is the
     dummy console without a font until a text that is not blank, and fbcon a moment after it): the program writes such a
     text, black on black and cleared in the same write, and waits for fbcon, a second at most, and not on a console that
@@ -67,7 +72,10 @@ DEV = {
     'vbutton': (0x06, 'LNXPWRBN/button/input0', {POWER}),
     'vkeyboard': (0x06, 'py-evdev-uinput', {ENTER, POWER} | ARROWS),
 }
-IDS = range(31660, 31675)
+IDS = list(range(31660, 31675)) + list(range(31770, 31780))
+# (what the init does not let start at a "no", and what each question says it is about)
+TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
+DETAILED = {'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}
 SPANISH = ('es_es', 'es_ar', 'es_mx')
 
 
@@ -527,6 +535,29 @@ def checks(mod, say):
         r = Run(mod, ['button'], lambda c: iter(idle(8)), what=what)
         say(tx(n) in flat(r.console) and tx(31660) in flat(r.console),
             f'what is asked, {what}: the screen says it')
+    # (the questions of the seal: what each is about, and what a "no" does)
+    for what, n in (('installer', 31770), ('line', 31771), ('nokey', 31772), ('sealfail', 31773), ('writable', 31774),
+                    ('shell', 31775), ('rescue', 31776), ('internal', 31777)):
+        detail = 'DETAIL-%s' % what
+        for tries in (3, 0):
+            r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), what=what, detail=detail, tries=tries)
+            f = flat(r.console)
+            text = mod.Texts('en_gb', LANGUAGES)(n, detail) if what in DETAILED else tx(n)
+            say(r.status == 1 and text in f and (detail in f) == (what in DETAILED),
+                f'what is asked, {what} ({tries} attempts): the screen says it, '
+                f'{"with" if what in DETAILED else "without"} what it is about')
+            off = what in TURNS_OFF
+            ends = ((tx(31778), tx(31668)) if tries else
+                    (mod.Texts('en_gb', LANGUAGES)(31779, 60), mod.Texts('en_gb', LANGUAGES)(31673, 60)))
+            say((ends[0] in f, ends[1] in f) == (off, not off),
+                f'{what} ({tries} attempts): the end of the question says '
+                f'{"the computer turns off" if off else "nothing changes"}')
+    r = Run(mod, ['button'], lambda c: iter(idle(8)), what='line',
+            detail='BOOT_IMAGE=/KERNEL boot=UUID=1 \x1b]0;x\x07 quiet ' + 'y' * 400)
+    f = flat(r.console)
+    say('\x1b]0;x' not in r.console and '\x07' not in r.console and 'BOOT_IMAGE=/KERNEL boot=UUID=1 ]0;x quiet' in f and
+        'y' * 258 in f.replace('\n', '').replace(' ', '') and 'y' * 259 not in f.replace('\n', '').replace(' ', ''),
+        'a kernel line: shown without what acts on the screen, up to 300 characters')
     sp = po(os.path.join(LANGUAGES, 'resource.language.es_es', 'strings.po'))
     r = Run(mod, ['keyboard', 'button'], lambda c: iter(idle(8)), lang='es_es')
     want = sp.get(31660, [('', '')])[0][1]
@@ -585,14 +616,14 @@ def strings_and_init(say):
     mod = load(SOURCE, 'hades_confirm_texts')
     en = po(os.path.join(LANGUAGES, 'resource.language.en_gb', 'strings.po'))
     say(all(len(en.get(n, [])) == 1 and en[n][0] == (mod.TEXTS[n], '') for n in IDS),
-        'en_gb: #31660 to #31674 once each, msgid as the screen has it, msgstr empty')
+        'en_gb: #31660 to #31674 and #31770 to #31779 once each, msgid as the screen has it, msgstr empty')
     for n in IDS:
         if len(en.get(n, [])) == 1 and en[n][0][0] != mod.TEXTS[n]:
             print(f'  #{n}: {en[n][0][0]!r}\n   screen: {mod.TEXTS[n]!r}')
     for lang in SPANISH:
         tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
         ok = all(len(tr.get(n, [])) == 1 for n in IDS)
-        say(ok, f'{lang}: #31660 to #31674 once each')
+        say(ok, f'{lang}: #31660 to #31674 and #31770 to #31779 once each')
         if not ok:
             continue
         say(all(tr[n][0][0] == mod.TEXTS[n] for n in IDS), f'{lang}: the msgids are the English ones')
@@ -658,6 +689,15 @@ MUTANTS = {
     'P17 a random that is not for secrets': ('    return [secrets.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]\n',
                                              '    import random\n'
                                              '    return [random.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]\n'),
+    'P18 a question whose "no" turns the computer off says that nothing changes': (
+        "TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}\n", 'TURNS_OFF = set()\n'),
+    'P19 every question says that the computer turns off': (
+        'ENDS = {False: (31668, 31673), True: (31778, 31779)}', 'ENDS = {False: (31778, 31779), True: (31778, 31779)}'),
+    'P20 the kernel line and the step not shown': (
+        "DETAILED = {'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}",
+        "DETAILED = {'approved', 'older'}"),
+    'P21 the end of the question for the power button alone as for the code': (
+        "            out += self.para(t(self.ends[1], left))\n", "            out += self.para(t(31673, left))\n"),
     'F1 the font not put back': ('        font.back()\n', '        pass\n'),
     'F2 a font changed where the font of now cannot be read': (
         "            return False  # (a console that is not the kernel's, or a font that cannot be put back as it is)\n",

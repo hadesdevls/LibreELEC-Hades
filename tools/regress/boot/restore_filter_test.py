@@ -20,7 +20,14 @@ of any mode, folders, an empty folder, symbolic links to files, to folders, out 
 within a folder and from one folder to another, a FIFO, a socket, the folders that BACKUP_FILTER leaves out, long names
 and targets, names with spaces, a new line, characters of UTF-8 and a byte that is not, and .cache itself a symbolic
 link to a folder elsewhere), in the form of each release: a .tar ('w', GNU format), as LibreELEC 11 and 12 write it, and
-as do_backup of that system.py opens the archive (13: zstd).
+as do_backup of that system.py opens the archive (13: zstd). Those two backups are also unpacked for real, by the
+script's own extraction, into a folder that stands for /, and every entry of each is there as the backup has it.
+Nothing is written through a symbolic link: an entry other than a symbolic link at the name of a symbolic link of the
+backup is refused, and so is an entry that a symbolic link of the storage of now would lead elsewhere (a folder above
+it, its own name but for a symbolic link, the target of a hard link); links in the folders that the restore removes
+first (.kodi, .cache, .config) do not count. Where such a link comes between the check and the extraction, the
+extraction stops before it writes through it. Names such as ./storage/ and /storage/ are written below the root of the
+restore. The script runs in the system's Python isolated (#!/usr/bin/python3 -I).
 The backup of Hades (2.0): tar_add_folder and BACKUP_FILTER of <add-on> (the add-on of the recipe with its patches), over
 the same storage with the two stores of what Blu-ray discs keep (usr/lib/hades-bdj/hades-bdj-store, in .cache), holds
 the store of saved games and bookmarks, and neither the BD-Live store (a sparse file of 1 GiB) nor what is in the folders
@@ -28,7 +35,7 @@ the stores are mounted on; the copies before an update and before a restore (BAC
 out all that BACKUP_FILTER leaves out; that backup, and one with the stores in it (LibreELEC's BACKUP_FILTER, as before
 2.0), are restored as always. The stage runs it again without LibreELEC-settings-9720 and with BACKUP_SKIP short of the
 BD-Live store: each must fail its check.
-Each of the 8 mutations of the script (MUTANTS) must fail a check. The last line: ALL PASSED, or N FAILED."""
+Each of the 16 mutations of the script (MUTANTS) must fail a check. The last line: ALL PASSED, or N FAILED."""
 import ast
 import importlib.util
 import io
@@ -120,6 +127,8 @@ BAD = {
                                              'of the backup', ti('storage/.config/crafted-hard-through', tarfile.LNKTYPE,
                                                                  linkname='storage/.config/crafted-link/x')),
     'storage/../\x1b[2Jcrafted-escape': ('outside /storage', ti('storage/../\x1b[2Jcrafted-escape', data=b'x\n')),
+    'storage/.config/crafted-link': ('at the name of a symbolic link of the backup',
+                                     ti('storage/.config/crafted-link', data=b'written through the link\n')),
 }
 CRAFTED = [ti('storage/.config/crafted-link', tarfile.SYMTYPE, linkname='/flash'),
            ti('storage/.kodi/userdata/crafted-ok', data=b'inside\n')] + [e for _, e in BAD.values()]
@@ -141,17 +150,37 @@ MUTANTS = {
     'M7 a backup that cannot be read through': ('        print(f"Error: Unable to read the backup: {err}")\n        return None\n',
                                                 '        print(f"Error: Unable to read the backup: {err}")\n        return {}\n'),
     'M8 a file in the place of /storage': ('        elif path == STORAGE and not member.isdir():\n', '        elif False:\n'),
+    'M9 the links of the storage not looked at before': ('        elif storage_link(member, PURGE_DIRS) is not None:\n',
+                                                          '        elif False:\n'),
+    'M10 the extraction not checked again': ('    if found is not None:\n        raise StorageLink(',
+                                             '    if False:\n        raise StorageLink('),
+    'M11 a link of the storage at the name itself': ('    found = link_on_storage(path, not member.issym(), purged)\n',
+                                                     '    found = link_on_storage(path, False, purged)\n'),
+    'M12 the target of a hard link not looked at': ('    if found is None and member.islnk():\n', '    if False:\n'),
+    'M13 an entry at the name of a link of the backup': ('        elif not member.issym() and path in links:\n',
+                                                         '        elif False:\n'),
+    'M14 the Python of the system not isolated': ('#!/usr/bin/python3 -I\n', '#!/usr/bin/env python3\n'),
+    'M15 names written as they come': ('    changes = {"name": archive_path(member.name).lstrip("/")}\n',
+                                       '    changes = {"name": member.name}\n'),
+    'M16 links in the folders that the restore removes': (
+        '    if any(path == folder or path.startswith(folder + "/") for folder in purged):\n        return None\n',
+        '    if False:\n        return None\n'),
 }
 
 
 class Flow:
     """the restore of one backup with the steps that change the storage as stand-ins: what it called and said"""
 
-    def __init__(self, mod, entries, name='backup.tar.zst', raw=None):
+    def __init__(self, mod, entries, name='backup.tar.zst', raw=None, disk=None):
         self.root = os.path.join(WORK, 'flow')
         shutil.rmtree(self.root, ignore_errors=True)
         restore, refused_dir = os.path.join(self.root, '.restore'), os.path.join(self.root, 'backup')
         os.makedirs(restore)
+        # (the storage of now, below a folder that stands for /, with the links that disk puts there)
+        mod.ROOT = os.path.join(self.root, 'disk')
+        os.makedirs(os.path.join(mod.ROOT, 'storage', '.ssh'))
+        if disk:
+            disk(mod.ROOT)
         self.file = os.path.join(restore, name)
         if raw is not None:
             open(self.file, 'wb').write(raw)
@@ -284,6 +313,10 @@ def le_backup(root, path, fn, kw, filt=LE_FILTER, dirs=LE_DIRS):
 
 def checks(mod, say):
     """every check on one version of the script; say(ok, what) for each"""
+    # (the storage of now looked at below a folder that stands for /, never the /storage of this computer)
+    mod.ROOT = os.path.join(WORK, 'empty-root')
+    # (the script's own extraction, before Flow puts its stand-in in its place)
+    extract = mod.extract_backup
     # (the check alone)
     good = make(os.path.join(WORK, 'good.tar.zst'), GOOD)
     say(mod.refused_entries(good) == {}, f'a backup of every kind of entry of LibreELEC: nothing refused '
@@ -353,6 +386,131 @@ def checks(mod, say):
     f = Flow(mod, None, name='cut.tar', raw=whole[:20 * 1024 + 300])
     say(f.calls == ['reboot 30'] and f.removed and 'RESTORE ABORTED: nothing was changed.' in f.said,
         f'a backup cut short: nothing changed, the restart after 30 s: {f.calls}')
+    links_of_storage(mod, say)
+    extraction(mod, extract, say, fn, kw13, root)
+    say(open(mod.__file__, encoding='utf-8').readline() == '#!/usr/bin/python3 -I\n',
+        'the script runs in the system\'s Python, isolated (#!/usr/bin/python3 -I)')
+
+
+def link(target, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.symlink(target, path)
+
+
+def links_of_storage(mod, say):
+    """the restore of a backup over a storage that has symbolic links"""
+    keys = [ti('storage/.ssh/authorized_keys', data=b'ssh-ed25519 AAAA test\n', mode=0o600),
+            ti('storage/.kodi/userdata/guisettings.xml', data=b'<settings/>\n')]
+    full = ['copy', 'purge', 'purge', 'purge', 'extract', 'reboot 5']
+    for what, disk, entries, at in (
+            ('a folder of the storage', lambda r: (shutil.rmtree(os.path.join(r, 'storage/.ssh')),
+                                                    link('/elsewhere', os.path.join(r, 'storage/.ssh'))),
+             keys, '/storage/.ssh'),
+            ('the name of an entry', lambda r: link('/storage/.hades-update/policy',
+                                                    os.path.join(r, 'storage/.ssh/authorized_keys')),
+             keys, '/storage/.ssh/authorized_keys'),
+            ('the target of a hard link', lambda r: (shutil.rmtree(os.path.join(r, 'storage/.ssh')),
+                                                     link('/elsewhere', os.path.join(r, 'storage/.ssh'))),
+             [ti('storage/.config/hard', tarfile.LNKTYPE, linkname='storage/.ssh/authorized_keys')],
+             '/storage/.ssh')):
+        f = Flow(mod, entries, name='links.tar.zst', disk=disk)
+        say(f.calls == ['reboot 30'] and 'RESTORE ABORTED: nothing was changed.' in f.said and
+            f"through the symbolic link {at!r} of the storage" in (f.kept or ''),
+            f'a symbolic link of the storage at {what}: nothing changed, and said: {f.calls}')
+    f = Flow(mod, keys + [ti('storage/.ssh/known', tarfile.SYMTYPE, linkname='authorized_keys')], name='links.tar.zst',
+             disk=lambda r: link('/elsewhere', os.path.join(r, 'storage/.ssh/known')))
+    say(f.calls == full, f'a symbolic link of the storage where the backup has a symbolic link: restored: {f.calls}')
+    f = Flow(mod, keys, name='links.tar.zst',
+             disk=lambda r: (link('/var/media/USB/userdata', os.path.join(r, 'storage/.kodi/userdata')),
+                             link('/elsewhere', os.path.join(r, 'storage/.config'))))
+    say(f.calls == full, f'symbolic links in the folders that the restore removes first: restored: {f.calls}')
+
+
+def tree_of(base):
+    """{name below base: (kind, the target of a link or the bytes of a file)}, links not followed"""
+    got = {}
+    for top, dirs, files in os.walk(base):
+        for n in dirs + files:
+            p = os.path.join(top, n)
+            st = os.lstat(p)
+            rel = os.path.relpath(p, base)
+            if os.path.islink(p):
+                got[rel] = ('link', os.readlink(p))
+            elif os.path.isdir(p):
+                got[rel] = ('folder', None)
+            elif os.path.isfile(p):
+                got[rel] = ('file', open(p, 'rb').read(), st.st_mode & 0o7777)
+            else:
+                got[rel] = ('other', None)
+    return got
+
+
+def extraction(mod, extract_backup, say, fn, kw13, le_root):
+    """the script's own extraction, into a folder that stands for /"""
+    dest = os.path.join(WORK, 'extract')
+    for label, name, kw in (('LibreELEC 11 and 12', 'le-11.tar', {'mode': 'w', 'format': tarfile.GNU_FORMAT}),
+                            ('LibreELEC 13', 'le-13.tar.zst', kw13)):
+        p = le_backup(le_root, os.path.join(WORK, name), fn, kw)
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(os.path.join(dest, 'storage'))
+        mod.ROOT = dest
+        with redirect_stdout(io.StringIO()):
+            ok = extract_backup(p)
+        bad = []
+        with tarfile.open(p, 'r:*') as t:
+            for m in t.getmembers():
+                q = os.path.join(dest, m.name)
+                if m.issym():
+                    good = os.path.islink(q) and os.readlink(q) == m.linkname
+                elif m.isdir():
+                    good = os.path.isdir(q) and not os.path.islink(q)
+                elif m.isfifo():
+                    good = os.path.exists(q) and not os.path.isfile(q) and not os.path.islink(q)
+                elif m.islnk():
+                    good = os.path.isfile(q) and os.path.samefile(q, os.path.join(dest, m.linkname))
+                else:
+                    good = (os.path.isfile(q) and not os.path.islink(q) and
+                            open(q, 'rb').read() == t.extractfile(m).read() and os.lstat(q).st_mode & 0o7777 == m.mode)
+                if not good:
+                    bad.append(m.name)
+        say(ok and not bad, f'{label}: a backup made by LibreELEC\'s code, unpacked by the script: every entry as the '
+                            f'backup has it: {ok} {bad[:3]}')
+    # (a link that comes between the check and the extraction)
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(os.path.join(dest, 'storage'))
+    os.makedirs(os.path.join(dest, 'elsewhere'))
+    os.symlink('../elsewhere', os.path.join(dest, 'storage', '.ssh'))
+    p = make(os.path.join(WORK, 'race.tar'), [ti('storage/.ssh/authorized_keys', data=b'k\n')], 'w')
+    mod.ROOT = dest
+    with redirect_stdout(io.StringIO()) as out:
+        ok = extract_backup(p)
+    say(not ok and os.listdir(os.path.join(dest, 'elsewhere')) == [] and 'Unable to extract' in out.getvalue(),
+        f'a symbolic link of the storage that comes after the check: the extraction stops before it writes through '
+        f'it: {ok} {os.listdir(os.path.join(dest, "elsewhere"))}')
+    # (an entry at the name of a symbolic link of the backup, should it get there: not written through the link)
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(os.path.join(dest, 'storage', '.config'))
+    p = make(os.path.join(WORK, 'twice.tar'), [ti('storage/.config/a', tarfile.SYMTYPE, linkname='../.ssh-key'),
+                                                ti('storage/.config/a', data=b'through the link\n')], 'w')
+    with redirect_stdout(io.StringIO()):
+        ok = extract_backup(p)
+    say(not ok and not os.path.lexists(os.path.join(dest, 'storage', '.ssh-key')),
+        f'an entry at the name of a symbolic link of the backup: not written through it: {ok}')
+    # (names as LibreELEC's restore always took them: below the root of the restore)
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(os.path.join(dest, 'storage'))
+    p = make(os.path.join(WORK, 'names.tar'), [ti('./storage/.config/dot-slash', data=b'1\n'),
+                                               ti('/storage/.config/absolute-name', data=b'2\n'),
+                                               ti('storage//.config/./double-slash', data=b'3\n'),
+                                               ti('storage/.config/hard', tarfile.LNKTYPE,
+                                                  linkname='/storage/.config/absolute-name')], 'w')
+    with redirect_stdout(io.StringIO()):
+        ok = extract_backup(p)
+    got = tree_of(os.path.join(dest, 'storage', '.config'))
+    say(ok and {k: v[1] for k, v in got.items()} == {'dot-slash': b'1\n', 'absolute-name': b'2\n',
+                                                      'double-slash': b'3\n', 'hard': b'2\n'} and
+        os.path.samefile(os.path.join(dest, 'storage/.config/hard'), os.path.join(dest, 'storage/.config/absolute-name')),
+        f'./storage/, /storage/ and storage//: written below the root of the restore: {ok} {sorted(got)}')
 
 
 def tarfile_kind(m):

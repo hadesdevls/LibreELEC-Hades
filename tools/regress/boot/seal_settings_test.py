@@ -35,7 +35,7 @@ def finish():
 
 
 # ---- the strings
-IDS = [n for n in range(31600, 31650) if n not in (31620, 31630, 31635, 31636, 31637, 31638, 31639)]
+IDS = [n for n in range(31600, 31650) if n not in (31620, 31622, 31630, 31635, 31636, 31637, 31638, 31639)]
 
 
 def po_entries(path):

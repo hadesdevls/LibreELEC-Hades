@@ -247,9 +247,20 @@ checks() { # the checks, on the init $1
   harness hades_update_anchor
   ok $(has flash/hades-update-anchor.json '^P1$' && [ ! -f "$R/mounts" ] && has kmsg 'put back'; echo $?) \
     'anchor: no new copy from the client, the boot partition not written'
+  # (a link in the place of the folder: moved aside, the folder made again and the policy put back from the boot
+  # partition, nothing written where the link points; where it cannot be moved aside, nothing is asked of the client)
   setup; rm -rf "$R/storage/.hades-update"; ln -s "$R/tmp" "$R/storage/.hades-update"; echo P1 > "$A"
+  echo 'hades_update: policy 1 put back from the boot partition' > "$R/answer"; harness hades_update_anchor
+  ok $([ -d "$R/storage/.hades-update" ] && [ ! -L "$R/storage/.hades-update" ] &&
+       [ "$(ls -d "$R"/storage/.hades-update.link-* 2>/dev/null | wc -l)" = 1 ] && [ -L "$(ls -d "$R"/storage/.hades-update.link-*)" ] &&
+       has kmsg 'was a link: moved aside to' && has calls "anchor $R/storage/.hades-update/.anchor-in" && has seen-in '^P1$'
+       echo $?) 'anchor: a link in the place of the folder moved aside, and the policy put back from the boot partition'
+  ok $([ -z "$(ls -A "$R/tmp")" ]; echo $?) 'anchor: never through a link'
+  setup; rm -rf "$R/storage/.hades-update"; ln -s "$R/tmp" "$R/storage/.hades-update"; echo P1 > "$A"; chmod 555 "$R/storage"
   harness hades_update_anchor
-  ok $([ ! -f "$R/calls" ]; echo $?) 'anchor: never through a link'
+  chmod 755 "$R/storage"
+  ok $([ ! -f "$R/calls" ] && [ -L "$R/storage/.hades-update" ] && [ -z "$(ls -A "$R/tmp")" ] &&
+       has kmsg 'is a link that cannot be moved aside'; echo $?) 'anchor: a link that cannot be moved aside: nothing asked, nothing written'
   setup; echo yes > "$R/live"; echo P2 > "$P"; echo P1 > "$A"; harness hades_update_anchor
   ok $([ ! -f "$R/calls" ]; echo $?) 'anchor: not in a Live start'
   ok $(awk '/^for BOOT_STEP in/ {on = 1} on && /^    hide_from_usb \\$/ {h = NR} on && /^    hades_update_anchor \\$/ {a = NR}
@@ -307,10 +318,11 @@ M13|s/^    rm -f "\$HADES_UPDATE_STATE\/manual-updates"$/    :/
 M14|s/^      if ! hades_confirm "\$what" .*; then$/      if false; then/
 M15|s/^    elif grep -q '^hades_update: \.\* is the update approved on this system' "\$log"; then$/    elif false; then/
 M16|s/^       ! hades_confirm older /       false \&\& ! hades_confirm older /
-M17|s/^  \[ -L "\$HADES_UPDATE_TRUST" \] \&\& return 0$/  :/
+M17|s/^    if mv "\$HADES_UPDATE_TRUST" "\$q"; then$/    if false; then/
 M18|/^    hades_update_anchor \\$/d
 M19|s/^  if \[ -f "\$kept" \] \&\& \[ -f "\$HADES_UPDATE_ANCHOR" \] \&\& \[ "\$(md5sum/  if false \&\& [ "$(md5sum/
 M20|/^hades_update_anchor() {$/,/^}$/s/^  \[ "\$LIVE" = "yes" \] \&\& return 0$/  :/
+M21|/^hades_update_anchor() {$/,/^}$/s/^  if \[ -L "\$HADES_UPDATE_TRUST" \]; then$/  if false; then/
 MUT
 echo "$CAUGHT of $N mutations caught"
 [ $rc = 0 ] && [ $CAUGHT = $N ] && exit 0

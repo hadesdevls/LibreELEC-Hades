@@ -82,11 +82,16 @@
 #                without a password, the button of the SSH password, Network access and its page of the wizard
 #                (LibreELEC-settings-9095 and 9096, with stand-ins for Kodi: services_settings_test.py); the same with
 #                9096 reversed, and with 9095 reversed, must fail, and so must each of its 5 mutations of the add-on
-#   flash        how the init mounts the boot partition (mount_flash of packages/sysutils/busybox/scripts/init): the
-#                wait, the USB controllers taken out of DMA translation for that start when it is not there (after the
-#                wait, or after a shorter one on a fault of the IOMMU for one of them), what is left translated and why, and what
-#                the screen says when it is not found (each USB device, three errors, USB4, the tables of ACPI that did not load or loaded past errors of their code), on a /sys of files like the laptop of issue 35 (flash_test.sh,
-#                with the busybox of the initramfs), and kernel.iommu_group_type_locked set once it is mounted, before /flash/post-flash.sh; each of its 25 mutations must fail a check
+#   flash        how the init finds and mounts the boot partition and the storage (hades_find_disks and mount_flash of
+#                packages/sysutils/busybox/scripts/init): the wait, the USB controllers taken out of DMA translation for
+#                that start when it is not there (after the wait, or after a shorter one on a fault of the IOMMU for one
+#                of them), what is left translated and why, and what the screen says when it is not found, or found and
+#                not mounted (each USB device, three errors, USB4, the tables of ACPI that did not load or loaded past
+#                errors of their code); which partition is /flash and which /storage when more
+#                carry their identifier (once every USB disk is there: the one that the PC started from, the storage on
+#                its disk, or the start stops), on a /sys of files like the laptop of issue 35 (flash_test.sh, with the
+#                busybox of the initramfs), and kernel.iommu_group_type_locked set once it is mounted, before
+#                /flash/post-flash.sh; each of its 33 mutations must fail a check
 #   clockzone    (2.0) the time zone left at UTC on a computer whose clock keeps local time: zone_hint() of clock-measure
 #                (packages/sysutils/busybox/scripts) with the busybox of the image and time zones as POSIX TZ strings
 #                (clock_zone_test.sh: UTC with the clock 1 h ahead is said, 7 min or 0 is not, a zone with an offset
@@ -114,27 +119,43 @@
 #                and internal-partitions (menu_label_test.sh); each of its 8 mutations must fail a check
 #   targetgen    (2.0) the target that libreelec-target-generator makes the default, from the files of the storage
 #                (target_generator_test.sh, with the busybox of the image): a backup in /storage/.restore starts
-#                the restore, another file there does not; the generator of REGRESS_LE_OLD (default v1.0), which
-#                takes any file there, must fail its 1 check of that
+#                the restore, another file there does not; the first start only as the init decided it
+#                (/dev/.hades_first_start), never from the mark of the storage alone; the generator of REGRESS_LE_OLD
+#                (default v1.0), which takes any file there and the mark of the storage, must fail its 2 checks of that
 #   restorefilter (2.0) the restore of a backup reads it through before anything is changed
 #                (usr/lib/libreelec/backup-restore: restore_filter_test.py, with stand-ins for the steps that change the
 #                storage): a backup of every kind of entry of LibreELEC's backup is restored as always, and so are the
 #                backups that LibreELEC's own code makes (tar_add_folder of the archive of the recipe, checked against
 #                its PKG_SHA256, without the patches of Hades) of a storage of files, as LibreELEC 11 and 12 write them
-#                and as 13 does; one with entries that it never has is not restored and says them; each of its 8
-#                mutations must fail a check. The backup of Hades (the add-on of the recipe with its patches) leaves out
+#                and as 13 does, also unpacked for real by the script's own extraction; one with entries that it
+#                never has, or that a symbolic link of the backup or of the storage would lead elsewhere, is not
+#                restored and says them, and the extraction never writes through a link; the script runs in the
+#                system's Python isolated (-I); each of its 16 mutations must fail a check. The backup of Hades (the add-on of the recipe with its patches) leaves out
 #                the BD-Live store and the folders the stores of discs are mounted on (LibreELEC-settings-9720), and the
 #                copies before an update and a restore all that it leaves out: without 9720, and with BACKUP_SKIP short
 #                of the BD-Live store, each must fail its check
+#   keycopies    (2.0) the old copies of the key of Secure Boot in the storage written over where no file reads them
+#                (usr/lib/libreelec/hades-key-copies: key_copies_test.py, on ext4 file systems that mke2fs and debugfs of
+#                the host make, with blocks of 1024 and of 4096 bytes, and a stand-in for FIEMAP): an old slot with
+#                another key split over free blocks, the end and the body of an old key alone, an old slot in blocks
+#                that a file holds unwritten, all written over; the slot, files and other text not changed, the file
+#                system whole; each of its 10 mutations must fail a check
 #   confirm      (2.0) the yes of a person at the computer that the init asks for before the seal: hades-confirm
 #                (projects/Generic/filesystem/usr/lib/libreelec: the power button of the computer, or a code of 12
 #                arrows drawn for each attempt and shown only on the screen, 3 attempts, in the kernel's TER16x32
 #                where the font is smaller, once fbcon has the screen; confirm_test.py, with stand-ins for the
 #                devices, the clock, the console and its font) and its texts in the settings add-on of the recipe
-#                (LibreELEC-settings-9613), each of its 30 mutations must fail a check, and so must the add-on
+#                (LibreELEC-settings-9613), each of its 34 mutations must fail a check, and so must the add-on
 #                with 9613 reversed; and what the init counts of the attempts on the boot partition (3 in a start, 10
 #                until a person says yes: confirm_init_test.sh, with the busybox of the initramfs, which runs the init),
 #                each of its 15 mutations must fail a check
+#   sealinit     (2.0) what the init decides before the seal from the boot partition and the storage (seal_init_test.sh,
+#                with the busybox of the initramfs): whether the kernel line is a line of the boot menus, and the one of
+#                the entry that they start by themselves (the menus of scripts/mkimage of the tree and of older images,
+#                as they are and with the entry that shows the internal disks as the default, against the kernel's
+#                CONFIG_CMDLINE of projects/Generic/linux), a line edited at the menu in none; the first start only with
+#                both marks and a new storage; the partitions of the internal disks that may be made writable; a
+#                console of root before the seal only where allowed; each of its 33 mutations must fail a check
 #   bootfonts    (2.0) the fonts of the theme of GRUB (packages/tools/grub/theme/hades/fonts) are what
 #                make-boot-theme.py makes of Jost and of Liberation Mono (the archive of liberation-fonts-ttf, checked
 #                against its PKG_SHA256): the theme made again and its fonts compared byte for byte, both ways
@@ -149,7 +170,7 @@
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
-#                                                              confirm bootfonts
+#                                                              keycopies confirm sealinit bootfonts
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -648,7 +669,7 @@ stage_flash() {
   rg_log "$L" bash "$HERE/flash_test.sh" "$bb" "$T/$I"
   v=$(rg_pass "$L" '^FLASH PASSED$' '^  FAIL ')
   rg_item flash "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16; do
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16 M17 M18 M19 M20 M21 M22 M23 M24 M25 M26 M27 M28 M29; do
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item flash.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item flash.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
   done
@@ -813,7 +834,7 @@ stage_targetgen() {
   rg_item target-generator "$(rg_say "$v")" "$(rg_rest "$v")"
   L=$RG_W/logs/target-generator-old.log
   rg_log "$L" bash "$HERE/target_generator_test.sh" "$bb" "$O/$G" "$RG_W/target-generator-old"
-  v=$(rg_fails "$L" 1 '^FAIL ')
+  v=$(rg_fails "$L" 2 '^FAIL ')
   rg_item target-generator.old "$(rg_say "$v")" "$(rg_rest "$v") (the generator of $old)"
 }
 
@@ -841,7 +862,7 @@ stage_restorefilter() {
   rg_log "$L" python3 -I "$HERE/restore_filter_test.py" "$T/$B" "$RG_W/restore-filter" "$E/resources/lib/modules/system.py" "$A"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item restore-filter "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8; do
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M14 M15 M16; do
     if grep -a -q "^ok: mutation $m " "$L"; then rg_item restore-filter.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
     else rg_item restore-filter.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
@@ -865,6 +886,25 @@ stage_restorefilter() {
   rg_rm "$RG_W/restore-filter" "$E" "$A" "$A.le" "$A-without-9720" "$A-skip-short"
 }
 
+# (2.0) the old copies of the key of Secure Boot where no file reads them (key_copies_test.py), and its mutations
+stage_keycopies() {
+  local L v m T=$RG_W/le-keycopies K=projects/Generic/filesystem/usr/lib/libreelec/hades-key-copies
+  rg_le_tree "$T" $K
+  if [ ! -f "$T/$K" ]; then
+    rg_item key-copies FAILED "no hades-key-copies at $REGRESS_LE_REF"; return 1
+  fi
+  rg_fresh "$RG_W/key-copies"
+  L=$RG_W/logs/key-copies.log
+  rg_log "$L" python3 -I "$HERE/key_copies_test.py" "$T/$K" "$RG_W/key-copies"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item key-copies "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in K1 K2 K3 K4 K5 K6 K7 K8 K9 K10; do
+    if grep -a -q "^ok: mutation $m " "$L"; then rg_item key-copies.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
+    else rg_item key-copies.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/key-copies" "$T"
+}
+
 # (2.0) the yes of a person at the computer before the seal: hades-confirm and its texts (confirm_test.py), what the init
 # counts of the attempts (confirm_init_test.sh), and their mutations
 stage_confirm() {
@@ -882,7 +922,7 @@ stage_confirm() {
   rg_log "$L" python3 -I "$HERE/confirm_test.py" "$T/$C" $S/src "$T/$I" $S/work
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item confirm "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
+  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P21 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
     if grep -a -q "^ok: mutation $m " "$L"; then rg_item confirm.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
     else rg_item confirm.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
@@ -901,6 +941,34 @@ stage_confirm() {
     else rg_item confirm-init.mut.$m FAILED "$(grep -a -m1 "MUTATION $m " "$L" || echo 'no line of it')"; fi
   done
   rg_rm $S
+}
+
+# (2.0) what the init decides before the seal from the boot partition and the storage (seal_init_test.sh), on the
+# menus of scripts/mkimage of the tree and of older images, and its mutations
+stage_sealinit() {
+  local bb L v m kl S=$RG_W/sealinit T=$RG_W/le-sealinit I=packages/sysutils/busybox/scripts/init
+  local LT=$RG_W/le-sealinit
+  bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox
+  rg_le_tree "$T" $I scripts/mkimage projects/Generic/linux/linux.x86_64.conf
+  kl=$(sed -n 's/^CONFIG_CMDLINE="\(.*\)"$/\1/p' "$T/projects/Generic/linux/linux.x86_64.conf")
+  if [ ! -x "$bb" ] || [ ! -f "$T/$I" ] || [ -z "$kl" ]; then
+    rg_item sealinit FAILED "no busybox of the initramfs, or no init or CONFIG_CMDLINE at $REGRESS_LE_REF"; return 1
+  fi
+  rg_fresh $S/menus
+  if ! menus_of_mkimage $S/menus/today > $S/menus.log 2>&1; then
+    rg_item sealinit FAILED "the menus of scripts/mkimage: $(tail -n 1 $S/menus.log)"; return 1
+  fi
+  cp -a "$HERE/ref/menus-older-look" "$HERE/ref/menus-older-text" $S/menus/
+  L=$RG_W/logs/sealinit.log
+  rg_log "$L" bash "$HERE/seal_init_test.sh" "$bb" "$T/$I" $S/work "$kl" $S/menus/today $S/menus/menus-older-look \
+    $S/menus/menus-older-text
+  v=$(rg_pass "$L" '^seal-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
+  rg_item sealinit "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(seq 1 33); do
+    if grep -a -q "^mutation M$m caught" "$L"; then rg_item sealinit.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
+    else rg_item sealinit.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm $S "$T"
 }
 
 # (2.0) the fonts of the theme of GRUB are what make-boot-theme.py makes of their sources (boot_fonts_test.py)
@@ -924,4 +992,4 @@ stage_bootfonts() {
   rg_rm "$O" "$T"
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter confirm bootfonts" "$@"
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts" "$@"
