@@ -17,8 +17,10 @@ pre_make_target() {
   unset LDFLAGS
 }
 
+# Hades: kernel_make runs make with LDFLAGS empty, as the builds of the kernel need, and wg is linked with $(LDFLAGS):
+# the flag that binds every symbol at load, and only it
 make_target() {
-  kernel_make KERNELDIR=$(kernel_path) -C src/ wg
+  kernel_make KERNELDIR=$(kernel_path) -C src/ wg LDFLAGS="${LDFLAGS_OPTIM_BINDNOW}"
 }
 
 makeinstall_target() {
