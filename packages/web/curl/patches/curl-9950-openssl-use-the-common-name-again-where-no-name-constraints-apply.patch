@@ -1,0 +1,318 @@
+From 6896ed5d8b4ba978f7efbf4b089061d0f20c9db9 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:10:33 +0000
+Subject: [PATCH] openssl: use the common name again where no name constraints
+ apply
+
+curl 8.24.0 removed the common name fallback of the OpenSSL backend
+(575afad2976e, curl pull request #23986, a rebase of #22845). A server
+certificate that has its name only in the subject common name, with no
+DNS or IP subjectAltName, is refused since then, also when it was added
+as trusted. Certificates made with "openssl req -x509 -subj /CN=..." for
+a NAS or a home server look like that, and they worked until 8.23.0.
+
+The security reason for the removal is name constraints. OpenSSL 4.1
+follows RFC 5280 and checks DNS name constraints against the
+subjectAltName only, not against the common name (OpenSSL issue #33890,
+closed as intended behaviour). A client that still matches the common
+name on its own can then accept a name that a constrained CA was not
+allowed to issue. Turning on OpenSSL's own check of the common name
+(X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT) is no full answer: OpenSSL only
+checks a common name that looks like a DNS name to it, and leaves out
+wildcards and single labels, which curl's matcher does accept.
+
+This brings back the fallback of 8.23.0, matching exactly as it did (the
+last common name, wildcards and IP addresses as Curl_cert_hostcheck()
+handles them; a DNS or IP subjectAltName still turns the common name
+off), but only where it adds no exposure:
+
+- with CURLOPT_SSL_VERIFYPEER on, only when no certificate of the
+  verified chain, the trust anchor included, carries the name
+  constraints extension. Without name constraints a trusted CA can issue
+  any name in a subjectAltName as well. With any name constraint in the
+  chain the certificate is refused as in 8.24.0, also when the
+  constraint would allow the name: checking it by hand would mean a
+  second RFC 5280 implementation next to OpenSSL's. A verified chain
+  that is not there (an application certificate verify callback that
+  does not build one) refuses the fallback too;
+- with CURLOPT_SSL_VERIFYPEER off, as in 8.23.0: nothing is verified,
+  and any certificate with any name can be presented anyway.
+
+A resumed handshake has no chain. The answer of the full handshake is
+kept with each cached session, and a session that comes from a resumed
+connection (a TLS 1.3 ticket sent on it, or the FTP data connection
+that reuses the session of the control connection) takes over the
+answer of the session it resumed instead of working it out again. A
+session without that answer, such as one imported with
+curl_easy_ssls_import(), refuses the fallback. The session cache key
+holds the host name, the port and the verification settings, so an
+answer is never used for another name.
+
+The trailing dot handling of 8.24.0 (curl issue #23780) is kept: a
+common name that ends in a dot does not match the host name.
+
+curl decided to drop the fallback; this is a LibreELEC Hades change.
+---
+ lib/vtls/openssl.c     | 140 ++++++++++++++++++++++++++++++++++++++++-
+ lib/vtls/openssl.h     |   3 +
+ lib/vtls/vtls_scache.c |   1 +
+ lib/vtls/vtls_scache.h |   2 +
+ 4 files changed, 144 insertions(+), 2 deletions(-)
+
+diff --git a/lib/vtls/openssl.c b/lib/vtls/openssl.c
+index 9e024ad..98e7d35 100644
+--- a/lib/vtls/openssl.c
++++ b/lib/vtls/openssl.c
+@@ -2042,15 +2042,61 @@ static void ossl_close_all(struct Curl_easy *data)
+ 
+ /* ====================================================== */
+ 
++/* TRUE when no certificate of the verified chain, the trust anchor
++ * included, carries the name constraints extension. Worked out once per
++ * connection: a full handshake looks at the chain OpenSSL verified, while a
++ * resumed one has no chain and takes over the answer of the session it
++ * resumed, which carries the answer of the full handshake it comes from
++ * (see Curl_ossl_add_session() and ossl_apply_session()). No chain, or a
++ * session without the answer (one imported with curl_easy_ssls_import(),
++ * for instance), gives FALSE.
++ */
++static bool ossl_chain_nc_free(struct ossl_ctx *octx)
++{
++  if(!octx->nc_known) {
++    bool nc_free = FALSE;
++    if(SSL_session_reused(octx->ssl))
++      nc_free = (bool)octx->session_nc_free;
++#if !defined(HAVE_BORINGSSL_LIKE) && !defined(LIBRESSL_VERSION_NUMBER)
++    else {
++      STACK_OF(X509) *chain = SSL_get0_verified_chain(octx->ssl);
++      numcert_t n = chain ? sk_X509_num(chain) : 0;
++      numcert_t i;
++      nc_free = (n > 0);
++      for(i = 0; nc_free && (i < n); i++) {
++        if(X509_get_ext_by_NID(sk_X509_value(chain, i),
++                               NID_name_constraints, -1) != -1)
++          nc_free = FALSE;
++      }
++    }
++#endif
++    octx->nc_free = nc_free;
++    octx->nc_known = TRUE;
++  }
++  return (bool)octx->nc_free;
++}
++
+ /* See RFC9525. Historically, this function checked both subjectAltName and
+    the Common Name in the Subject field. This was deprecated since RFC2818.
+    Checking it was downgraded to a SHOULD in RFC6125 and finally removed in
+    RFC9525.
+ 
++   The Common Name is still used, as in curl 8.23.0, when the certificate has
++   no DNS or IP subjectAltName and either the peer is not verified (then any
++   certificate with any name can be presented anyway) or no certificate of
++   the verified chain carries name constraints. OpenSSL 4.1 applies DNS name
++   constraints to the subjectAltName only (RFC 5280 section 6.1.3), so a
++   Common Name under a constrained CA is never read: that would accept a name
++   the CA was not allowed to issue. Without name constraints a trusted CA can
++   issue any name in a subjectAltName as well, so the fallback adds no
++   exposure there.
++
+    This function is now used from ngtcp2 (QUIC) as well.
+  */
+ static CURLcode ossl_verifyhost(struct Curl_easy *data,
+                                 struct connectdata *conn,
++                                struct ossl_ctx *octx,
++                                bool verifypeer,
+                                 struct ssl_peer *peer,
+                                 X509 *server_cert)
+ {
+@@ -2064,6 +2110,8 @@ static CURLcode ossl_verifyhost(struct Curl_easy *data,
+   struct in_addr addr;
+ #endif
+   CURLcode result = CURLE_OK;
++  bool dNSName = FALSE; /* if a dNSName field exists in the cert */
++  bool iPAddress = FALSE; /* if an iPAddress field exists in the cert */
+   size_t hostlen = strlen(peer->origin->hostname);
+ 
+   (void)conn;
+@@ -2112,6 +2160,11 @@ static CURLcode ossl_verifyhost(struct Curl_easy *data,
+       /* get a handle to alternative name number i */
+       const GENERAL_NAME *check = sk_GENERAL_NAME_value(altnames, i);
+ 
++      if(check->type == GEN_DNS)
++        dNSName = TRUE;
++      else if(check->type == GEN_IPADD)
++        iPAddress = TRUE;
++
+       /* only check alternatives of the same type the target is */
+       if(check->type == target) {
+         /* get data and length */
+@@ -2147,16 +2200,93 @@ static CURLcode ossl_verifyhost(struct Curl_easy *data,
+   if(matched)
+     /* an alternative name matched */
+     ;
+-  else {
++  else if(dNSName || iPAddress ||
++          (verifypeer && !ossl_chain_nc_free(octx))) {
+     const char *tname = (peer->type == CURL_SSL_PEER_DNS) ? "hostname" :
+                         (peer->type == CURL_SSL_PEER_IPV4) ?
+                         "IPv4 address" : "IPv6 address";
++    if(!dNSName && !iPAddress)
++      infof(data, " common name not used: the verified chain has name "
++            "constraints or is not known");
+     infof(data, " subjectAltName does not match %s %s", tname,
+           peer->origin->user_hostname);
+     failf(data, "SSL: no alternative certificate subject name matches "
+           "target %s '%s'", tname, peer->origin->user_hostname);
+     result = CURLE_PEER_FAILED_VERIFICATION;
+   }
++  else {
++    /* we have to look to the last occurrence of a commonName in the
++       distinguished one to get the most significant one. */
++    int i = -1;
++    unsigned char *cn = NULL;
++    size_t cnlen = 0;
++    bool free_cn = FALSE;
++
++    /* The following is done because of a bug in 0.9.6b */
++    const X509_NAME *name = X509_get_subject_name(server_cert);
++    if(name) {
++      int j;
++      while((j = X509_NAME_get_index_by_NID(name, NID_commonName, i)) >= 0)
++        i = j;
++    }
++
++    /* we have the name entry and we now convert this to a string
++       that we can use for comparison. Doing this we support BMPstring,
++       UTF8, etc. */
++
++    if(i >= 0) {
++      const ASN1_STRING *tmp =
++        X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, i));
++
++      /* In OpenSSL 0.9.7d and earlier, ASN1_STRING_to_UTF8 fails if the input
++         is already UTF-8 encoded. We check for this case and copy the raw
++         string manually to avoid the problem. This code can be made
++         conditional in the future when OpenSSL has been fixed. */
++      if(tmp) {
++        if(ASN1_STRING_type(tmp) == V_ASN1_UTF8STRING) {
++          cnlen = ossl_ASN1_STRING_get_length(tmp);
++          cn = (unsigned char *)CURL_UNCONST(ASN1_STRING_get0_data(tmp));
++        }
++        else { /* not a UTF8 name */
++          const int utf8len = ASN1_STRING_to_UTF8(&cn, tmp);
++          if(utf8len < 0)
++            cnlen = 0;
++          else
++            cnlen = (size_t)utf8len;
++          free_cn = TRUE;
++        }
++
++        if((cnlen == 0) || !cn)
++          result = CURLE_OUT_OF_MEMORY;
++        else if(memchr(cn, '\0', cnlen)) {
++          /* there was a null-terminator before the end of string, this
++             cannot match and we return failure! */
++          failf(data, "SSL: illegal cert name field");
++          result = CURLE_PEER_FAILED_VERIFICATION;
++        }
++      }
++    }
++
++    if(result)
++      /* error already detected, pass through */
++      ;
++    else if(!cn) {
++      failf(data, "SSL: unable to obtain common name from peer certificate");
++      result = CURLE_PEER_FAILED_VERIFICATION;
++    }
++    else if(!Curl_cert_hostcheck((const char *)cn, cnlen,
++                                 peer->origin->hostname, hostlen)) {
++      failf(data, "SSL: certificate subject name '%.*s' does not match "
++            "target hostname '%s'", (int)cnlen, cn,
++            peer->origin->user_hostname);
++      result = CURLE_PEER_FAILED_VERIFICATION;
++    }
++    else {
++      infof(data, " common name: %.*s (matched)", (int)cnlen, cn);
++    }
++    if(free_cn)
++      OPENSSL_free(cn);
++  }
+ 
+   return result;
+ }
+@@ -2635,6 +2765,8 @@ CURLcode Curl_ossl_add_session(struct Curl_cfilter *cf,
+                                       earlydata_max, qtp_clone, quic_tp_len,
+                                       &sc_session);
+     der_session_buf = NULL;  /* took ownership of sdata */
++    if(!result)
++      sc_session->nc_free = ossl_chain_nc_free(octx);
+ #ifdef USE_APPLE_SECTRUST
+     if(!result)
+       sc_session->sectrust_verified = octx->sectrust_verified;
+@@ -3394,6 +3526,7 @@ static bool ossl_apply_session(
+         infof(data, "SSL reusing session with ALPN '%s'",
+               scs->alpn ? scs->alpn : "-");
+         octx->reused_session = TRUE;
++        octx->session_nc_free = scs->nc_free;
+ #ifdef USE_APPLE_SECTRUST
+         octx->sectrust_session = scs->sectrust_verified;
+ #endif
+@@ -3443,6 +3576,8 @@ static CURLcode ossl_init_session_and_alpns(
+   Curl_alpn_copy(&alpns, alpns_requested);
+ 
+   octx->reused_session = FALSE;
++  octx->session_nc_free = FALSE;
++  octx->nc_known = FALSE;
+ 
+   if(!CF_IS_PRIMARY(cf) && !(cf->cft->flags & CF_TYPE_PROXY)) {
+     /* FTP is a bitch. On TLS secured transfers, it is a common server
+@@ -4834,7 +4969,8 @@ CURLcode Curl_ossl_check_peer_cert(struct Curl_cfilter *cf,
+ #endif
+ 
+   if(conn_config->verifyhost) {
+-    result = ossl_verifyhost(data, conn, peer, server_cert);
++    result = ossl_verifyhost(data, conn, octx, (bool)conn_config->verifypeer,
++                             peer, server_cert);
+     if(result)
+       goto out;
+   }
+diff --git a/lib/vtls/openssl.h b/lib/vtls/openssl.h
+index 1a37857..1f05241 100644
+--- a/lib/vtls/openssl.h
++++ b/lib/vtls/openssl.h
+@@ -107,6 +107,9 @@ struct ossl_ctx {
+   BIT(x509_store_setup);            /* x509 store has been set up */
+   BIT(store_is_empty);              /* no certs/paths/blobs in x509 store */
+   BIT(reused_session);              /* session-ID was reused for this */
++  BIT(nc_known);                    /* nc_free has been worked out */
++  BIT(nc_free);                     /* no name constraints in the chain */
++  BIT(session_nc_free);             /* nc_free of the session offered */
+ #ifdef USE_APPLE_SECTRUST
+   BIT(sectrust_verified);           /* peer was verified by sectrust */
+   BIT(sectrust_session);            /* session from sectrust verified peer */
+diff --git a/lib/vtls/vtls_scache.c b/lib/vtls/vtls_scache.c
+index 5cf5fd3..7b81880 100644
+--- a/lib/vtls/vtls_scache.c
++++ b/lib/vtls/vtls_scache.c
+@@ -488,6 +488,7 @@ CURLcode Curl_ssl_session_dup(struct Curl_ssl_session *src,
+   dest->valid_until = src->valid_until;
+   dest->earlydata_max = src->earlydata_max;
+   dest->sectrust_verified = src->sectrust_verified;
++  dest->nc_free = src->nc_free;
+   if(src->sdata_len) {
+     dest->sdata = curlx_memdup(src->sdata, src->sdata_len);
+     if(!dest->sdata)
+diff --git a/lib/vtls/vtls_scache.h b/lib/vtls/vtls_scache.h
+index 9a393c7..a837e66 100644
+--- a/lib/vtls/vtls_scache.h
++++ b/lib/vtls/vtls_scache.h
+@@ -132,6 +132,8 @@ struct Curl_ssl_session {
+   size_t quic_tp_len;          /* number of bytes in quic_tp */
+   struct Curl_llist_node list; /*  internal storage handling */
+   BIT(sectrust_verified);      /* session comes from sectrust verified TLS */
++  BIT(nc_free);                /* OpenSSL: no name constraints in the
++                                  verified chain of the full handshake */
+ };
+ 
+ /* Create a `session` instance. Does NOT need locking.
