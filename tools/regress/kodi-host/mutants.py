@@ -694,7 +694,7 @@ MUTANTS = [
     # ---- the settings that change the picture from the film (PictureDefaults.h)
     m('picture-default-counts', PD, [('    if (!v || v->isDefault || (e.value != ANY_VALUE && v->value != e.value))',
                                       '    if (!v || (e.value != ANY_VALUE && v->value != e.value))')],
-      {'picture_defaults': 25}),
+      {'picture_defaults': 26}),
     m('picture-any-value', PD, [('    if (!v || v->isDefault || (e.value != ANY_VALUE && v->value != e.value))',
                                  '    if (!v || v->isDefault)')], {'picture_defaults': 5}),
     m('picture-scope-ignored', PD, [('    if (!(e.scope & scope))\n      continue;\n', '')],

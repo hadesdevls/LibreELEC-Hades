@@ -47,7 +47,7 @@ static Kodi Defaults()
          {"videoscreen.hadesdvllblackedid", {1, 1}}, {"videoscreen.hadeshdrdepth", {0, 0}},
          {"videoscreen.hadesmaxbpc", {0, 0}},        {"videoscreen.hadeshdr420", {0, 0}},
          {"videoscreen.hadesdvhdr10map", {0, 0}},    {"videoscreen.hadesdvtrimpass", {0, 0}},
-         {"videoscreen.hadeshdr10adapt", {0, 0}},    {"videoscreen.hadeshdr10scenes", {0, 0}},
+         {"videoscreen.hadeshdr10adapt", {0, 0}},    {"videoscreen.hadeshdr10scenes", {1, 1}},
          {"videoscreen.hadeshdr10limiton", {0, 0}},  {"videoscreen.hadesdvfromhdr10", {0, 0}},
          {"videoscreen.hadesdvfromhdr10plusmode", {0, 0}}, {"videoscreen.hadeshlgasdv", {0, 0}},
          // (1.2.3: the boolean that videoscreen.hadesdvfromhdr10plusmode took over, kept hidden for earlier builds)
@@ -180,6 +180,10 @@ int main()
     k = Defaults();
     k.s["videoscreen.hadeshdr10adapt"].first = 2;
     expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "adapted to your TV", "HDR10 adapted, any value");
+    // (2.0: HDR10 mapped scene by scene is on by default, nearer to the master; off, it is named)
+    k = Defaults();
+    k.s["videoscreen.hadeshdr10scenes"].first = 0;
+    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "not scene by scene", "HDR10 scene by scene off, its default on");
   }
 
   // the video's own choice of its output ("HDR output (this video)") overrides the settings: a setting
