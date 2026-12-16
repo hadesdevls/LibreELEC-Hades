@@ -1,0 +1,360 @@
+From a3665a03d0d1454b06a690c4580cf3ea7dbc99c2 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:20:30 +0000
+Subject: [PATCH] socket: a lookup of both families does not wait for an IPv6
+ answer that never comes
+
+getaddrinfo() of a name for both families (AF_UNSPEC) sends the A and
+AAAA queries together and returns once both are answered. A resolver
+that never answers AAAA queries (some routers and providers do) leaves
+every lookup of a new name waiting for its timeouts: glibc sends the
+two queries again and again, 15 s with one nameserver the first time
+on a thread and 5 s after that, and only then returns the IPv4 address
+that came at once. LibreELEC runs ConnMan without its DNS proxy, so the
+resolver is the network's own, and an add-on of Kodi that connects
+with socket.create_connection() or urllib waited that long for every
+new server; Kodi's own lookups no longer do (KODI::NETWORK::GetAddrInfo
+of LibreELEC Hades 1.3).
+
+socket.getaddrinfo() now looks such a name up as RFC 8305 (Happy
+Eyeballs version 2, section 3) describes and Kodi does: the lookup of
+both families runs on a thread of its own and the IPv4 lookup beside
+it; once the IPv4 one is answered, the lookup of both families has the
+resolution delay more, 50 ms, and whenever it answers by then its
+answer is used as before (both families in the order of RFC 6724, or
+its error). Otherwise the IPv4 answer is used if the system has a route
+to it (a UDP socket connected to it: nothing is sent); without one, on
+a network of IPv6 alone, the lookup of both families is waited for, as
+before. A name without an IPv4 address waits for both, as before: IPv4
+is never forced. A literal address and a family given by the caller
+are looked up as before. The thread holds nothing of Python, only its
+own state, so it may outlive its caller and the interpreter.
+
+What it costs, measured: one A query more for each such lookup, and a
+thread that may go on waiting after its caller has the answer. An AAAA
+answer more than 50 ms after the A one gives the IPv4 address alone
+where both came before, so on a network whose IPv4 has a route but
+does not work such a name may now fail to connect.
+
+_socket._hades_resolution_delay is the delay in milliseconds, 0 to
+1000 (anything else raises ValueError at the lookup), 50 at import,
+read at each call in the interpreter that calls: an add-on's change is
+its own. 0 looks names up as before, with one call of getaddrinfo().
+Kodi of LibreELEC Hades sets it to 0 in the interpreter of each add-on
+when its setting "Fast name lookups for add-ons" is off.
+---
+ Modules/socketmodule.c | 278 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 277 insertions(+), 1 deletion(-)
+
+diff --git a/Modules/socketmodule.c b/Modules/socketmodule.c
+index a93eb18..1a82185 100644
+--- a/Modules/socketmodule.c
++++ b/Modules/socketmodule.c
+@@ -6911,6 +6911,251 @@ socket_inet_ntop(PyObject *self, PyObject *args)
+ #endif /* HAVE_INET_PTON */
+ 
+ #ifdef HAVE_GETADDRINFO
++/* Hades: a lookup of a name for both families (AF_UNSPEC) that does not wait
++ * for an IPv6 answer that never comes. glibc sends the A and AAAA queries
++ * together and returns once both are answered: with a resolver that never
++ * answers AAAA queries (some routers and providers do), each lookup of a new
++ * name waits for its timeouts, 15 s with one nameserver, before it returns the
++ * IPv4 addresses that came at once. As RFC 8305 (Happy Eyeballs version 2,
++ * section 3) describes, and Kodi does for its own lookups: the lookup of both
++ * families runs on a thread of its own and the IPv4 lookup beside it; once the
++ * IPv4 one is answered, the lookup of both families has the resolution delay
++ * more, and whenever it answers by then its answer is used as before (both
++ * families in the order of RFC 6724, or its error). Otherwise the IPv4 answer
++ * is used if the system has a route to it; without one (a network of IPv6
++ * alone) the lookup of both families is waited for, as before. A name without
++ * an IPv4 address waits for both, as before: IPv4 is never forced. A literal
++ * address and a family given by the caller are looked up as before. The thread
++ * holds nothing of Python, only its own state, so it may outlive its caller
++ * and the interpreter.
++ *
++ * _socket._hades_resolution_delay is that delay in milliseconds, 0 to 1000 (50
++ * at import, that of RFC 8305), read at each call in the interpreter that
++ * calls: 0 looks names up as before, with one call of getaddrinfo(). */
++#define HADES_RESOLUTION_DELAY_MS 50
++#define HADES_RESOLUTION_DELAY_MAX_MS 1000
++
++#ifdef HAVE_PTHREAD_H
++#include <pthread.h>
++#include <time.h>
++
++struct hades_lookup {
++    pthread_mutex_t mutex;
++    pthread_cond_t answered;
++    int refs;                   /* the caller's and the thread's */
++    int finished;
++    int error;
++    struct addrinfo *res;
++    char *node;
++    char *service;
++    struct addrinfo hints;
++};
++
++static void
++hades_lookup_free(struct hades_lookup *lookup)
++{
++    free(lookup->node);
++    free(lookup->service);
++    free(lookup);
++}
++
++static void
++hades_lookup_release(struct hades_lookup *lookup)
++{
++    pthread_mutex_lock(&lookup->mutex);
++    int last = --lookup->refs == 0;
++    pthread_mutex_unlock(&lookup->mutex);
++    if (!last) {
++        return;
++    }
++    if (lookup->res != NULL) {
++        freeaddrinfo(lookup->res);
++    }
++    pthread_cond_destroy(&lookup->answered);
++    pthread_mutex_destroy(&lookup->mutex);
++    hades_lookup_free(lookup);
++}
++
++static void *
++hades_lookup_both(void *arg)
++{
++    struct hades_lookup *lookup = arg;
++    struct addrinfo *res = NULL;
++    int error = getaddrinfo(lookup->node, lookup->service, &lookup->hints,
++                            &res);
++    pthread_mutex_lock(&lookup->mutex);
++    lookup->error = error;
++    lookup->res = error ? NULL : res;
++    lookup->finished = 1;
++    pthread_cond_broadcast(&lookup->answered);
++    pthread_mutex_unlock(&lookup->mutex);
++    hades_lookup_release(lookup);
++    return NULL;
++}
++
++/* whether a name is a literal IPv4 or IPv6 address */
++static int
++hades_literal(const char *node)
++{
++#ifdef HAVE_INET_PTON
++    unsigned char addr[16];
++    if (inet_pton(AF_INET, node, addr) == 1) {
++        return 1;
++    }
++#ifdef AF_INET6
++    if (inet_pton(AF_INET6, node, addr) == 1) {
++        return 1;
++    }
++#endif
++#endif
++    return 0;
++}
++
++/* whether the system has a route to an IPv4 address of an answer: a UDP
++ * socket connected to it (nothing is sent) */
++static int
++hades_ipv4_routable(const struct addrinfo *ipv4)
++{
++    for (const struct addrinfo *ai = ipv4; ai != NULL; ai = ai->ai_next) {
++        if (ai->ai_family != AF_INET || ai->ai_addr == NULL
++            || ai->ai_addrlen < sizeof(struct sockaddr_in)) {
++            continue;
++        }
++        struct sockaddr_in to;
++        memcpy(&to, ai->ai_addr, sizeof(to));
++        to.sin_port = htons(9);
++        int type = SOCK_DGRAM;
++#ifdef SOCK_CLOEXEC
++        type |= SOCK_CLOEXEC;
++#endif
++        int fd = socket(AF_INET, type, 0);
++        if (fd < 0) {
++            return 0;
++        }
++        int connected = connect(fd, (struct sockaddr *)&to, sizeof(to)) == 0;
++        close(fd);
++        if (connected) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
++/* getaddrinfo() of a name for both families with the resolution delay;
++ * anything else, a delay of 0, or no thread for the lookup, as before */
++static int
++hades_getaddrinfo(const char *node, const char *service,
++                  const struct addrinfo *hints, struct addrinfo **res,
++                  long delay)
++{
++    if (delay <= 0 || node == NULL || hints->ai_family != AF_UNSPEC
++        || (hints->ai_flags & AI_NUMERICHOST) || hades_literal(node)) {
++        return getaddrinfo(node, service, hints, res);
++    }
++    struct hades_lookup *lookup = calloc(1, sizeof(*lookup));
++    if (lookup == NULL) {
++        return getaddrinfo(node, service, hints, res);
++    }
++    lookup->node = strdup(node);
++    lookup->service = service != NULL ? strdup(service) : NULL;
++    lookup->hints.ai_flags = hints->ai_flags;
++    lookup->hints.ai_family = AF_UNSPEC;
++    lookup->hints.ai_socktype = hints->ai_socktype;
++    lookup->hints.ai_protocol = hints->ai_protocol;
++    lookup->refs = 2;
++    int copied = lookup->node != NULL
++                 && (service == NULL || lookup->service != NULL);
++    int mutex = copied && pthread_mutex_init(&lookup->mutex, NULL) == 0;
++    pthread_condattr_t monotonic;
++    int attr = mutex && pthread_condattr_init(&monotonic) == 0;
++    int cond = attr
++               && pthread_condattr_setclock(&monotonic, CLOCK_MONOTONIC) == 0
++               && pthread_cond_init(&lookup->answered, &monotonic) == 0;
++    if (attr) {
++        pthread_condattr_destroy(&monotonic);
++    }
++    int started = 0;
++    pthread_attr_t detached;
++    if (cond && pthread_attr_init(&detached) == 0) {
++        pthread_t thread;
++        started = pthread_attr_setdetachstate(&detached,
++                                              PTHREAD_CREATE_DETACHED) == 0
++                  && pthread_create(&thread, &detached, hades_lookup_both,
++                                    lookup) == 0;
++        pthread_attr_destroy(&detached);
++    }
++    if (!started) {
++        if (cond) {
++            pthread_cond_destroy(&lookup->answered);
++        }
++        if (mutex) {
++            pthread_mutex_destroy(&lookup->mutex);
++        }
++        hades_lookup_free(lookup);
++        return getaddrinfo(node, service, hints, res);
++    }
++
++    struct addrinfo ipv4_hints = lookup->hints;
++    ipv4_hints.ai_family = AF_INET;
++    struct addrinfo *ipv4 = NULL;
++    if (getaddrinfo(node, service, &ipv4_hints, &ipv4) != 0) {
++        ipv4 = NULL;
++    }
++
++    pthread_mutex_lock(&lookup->mutex);
++    if (ipv4 != NULL) {
++        struct timespec until;
++        clock_gettime(CLOCK_MONOTONIC, &until);
++        until.tv_sec += delay / 1000;
++        until.tv_nsec += (delay % 1000) * 1000000L;
++        if (until.tv_nsec >= 1000000000L) {
++            until.tv_sec += 1;
++            until.tv_nsec -= 1000000000L;
++        }
++        while (!lookup->finished
++               && pthread_cond_timedwait(&lookup->answered, &lookup->mutex,
++                                         &until) == 0) {
++        }
++        if (!lookup->finished) {
++            /* the resolution delay is over: the IPv4 answer, if IPv4 has a
++             * route to it */
++            pthread_mutex_unlock(&lookup->mutex);
++            int routable = hades_ipv4_routable(ipv4);
++            pthread_mutex_lock(&lookup->mutex);
++            if (!routable) {
++                freeaddrinfo(ipv4);
++                ipv4 = NULL;
++            }
++        }
++    }
++    while (ipv4 == NULL && !lookup->finished) {
++        pthread_cond_wait(&lookup->answered, &lookup->mutex);
++    }
++    int error = 0;
++    if (lookup->finished) {
++        /* the answer of both families, or its error, as before */
++        error = lookup->error;
++        if (error == 0) {
++            *res = lookup->res;
++            lookup->res = NULL;
++        }
++    }
++    else {
++        *res = ipv4;
++        ipv4 = NULL;
++    }
++    pthread_mutex_unlock(&lookup->mutex);
++    if (ipv4 != NULL) {
++        freeaddrinfo(ipv4);
++    }
++    hades_lookup_release(lookup);
++    return error;
++}
++#else
++#define hades_getaddrinfo(node, service, hints, res, delay) \
++    getaddrinfo((node), (service), (hints), (res))
++#endif /* HAVE_PTHREAD_H */
++
+ /* Python interface to getaddrinfo(host, port). */
+ 
+ /*ARGSUSED*/
+@@ -7005,13 +7250,36 @@ socket_getaddrinfo(PyObject *self, PyObject *args, PyObject* kwargs)
+         goto err;
+     }
+ 
++    /* Hades: the resolution delay of this interpreter (hades_getaddrinfo()) */
++    long delay = HADES_RESOLUTION_DELAY_MS;
++    PyObject *setting = NULL;
++    int found = PyObject_GetOptionalAttrString(self, "_hades_resolution_delay",
++                                               &setting);
++    if (found < 0) {
++        goto err;
++    }
++    if (found > 0) {
++        delay = PyLong_AsLong(setting);
++        Py_DECREF(setting);
++        if (delay == -1 && PyErr_Occurred()) {
++            goto err;
++        }
++        if (delay < 0 || delay > HADES_RESOLUTION_DELAY_MAX_MS) {
++            PyErr_Format(PyExc_ValueError,
++                         "_hades_resolution_delay must be 0 to %d "
++                         "milliseconds",
++                         HADES_RESOLUTION_DELAY_MAX_MS);
++            goto err;
++        }
++    }
++
+     memset(&hints, 0, sizeof(hints));
+     hints.ai_family = family;
+     hints.ai_socktype = socktype;
+     hints.ai_protocol = protocol;
+     hints.ai_flags = flags;
+     Py_BEGIN_ALLOW_THREADS
+-    error = getaddrinfo(hptr, pptr, &hints, &res0);
++    error = hades_getaddrinfo(hptr, pptr, &hints, &res0, delay);
+     Py_END_ALLOW_THREADS
+     if (error) {
+         res0 = NULL;  // gh-100795
+@@ -7681,6 +7949,14 @@ socket_exec(PyObject *m)
+         goto error;
+     }
+ 
++#ifdef HAVE_GETADDRINFO
++    /* Hades: the resolution delay of getaddrinfo() (hades_getaddrinfo()) */
++    if (PyModule_AddIntConstant(m, "_hades_resolution_delay",
++                                HADES_RESOLUTION_DELAY_MS) < 0) {
++        goto error;
++    }
++#endif
++
+     /* Export C API */
+     PySocketModule_APIObject *capi = sock_get_api(state);
+     if (capi == NULL) {
+-- 
+2.53.0
+
