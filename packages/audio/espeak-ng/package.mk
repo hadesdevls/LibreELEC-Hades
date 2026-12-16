@@ -2,8 +2,8 @@
 # Copyright (C) 2021-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="espeak-ng"
-PKG_VERSION="ee9fa7cc4704d683020526f47a9655f14c8d5f4c"
-PKG_SHA256="b51ff07f2f41bfd25617bbb7c205578d6e28731ef6b7a0bd462edc0d2ddec3dc"
+PKG_VERSION="022177718441cc2d31ed03659f7199862e43deca"
+PKG_SHA256="50f97e9c3348ed1927ac30065206390364945967289352d2100982473fc772fd"
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="https://github.com/espeak-ng/espeak-ng"
 PKG_URL="https://github.com/espeak-ng/espeak-ng/archive/${PKG_VERSION}.tar.gz"
