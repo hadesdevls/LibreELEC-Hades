@@ -372,9 +372,10 @@ int main(int argc, char** argv)
     // a white outside what the setting takes is held to its limits (dvbridge_sdr_mapping_custom())
     const enum dvbridge_hdr10_curve lo = Sdr(sdr.def, dvbridge_sdr_mapping_custom(5.0f, 2.4f, NULL), 0, 1),
                                      lo20 = Sdr(sdr.def, dvbridge_sdr_mapping_custom(DVBRIDGE_SDR_WHITE_MIN, 2.4f, NULL), 0, 1),
-                                     hi = Sdr(sdr.def, dvbridge_sdr_mapping_custom(900.0f, 1.8f, NULL), 0, 1),
-                                     hi500 = Sdr(sdr.def, dvbridge_sdr_mapping_custom(DVBRIDGE_SDR_WHITE_MAX, 1.8f, NULL), 0, 1);
-    Check(lo == lo20 && hi == hi500, "sdr-limits", "a white below 20 or above 500 cd/m2 takes the curve of the limit");
+                                     hi = Sdr(sdr.def, dvbridge_sdr_mapping_custom(2000.0f, 1.8f, NULL), 0, 1),
+                                     hi1500 = Sdr(sdr.def, dvbridge_sdr_mapping_custom(DVBRIDGE_SDR_WHITE_MAX, 1.8f, NULL), 0, 1);
+    Check(lo == lo20 && hi == hi1500 && DVBRIDGE_SDR_WHITE_MAX == 1500.0f, "sdr-limits",
+          "a white below 20 or above 1500 cd/m2 takes the curve of the limit");
   }
   // the tone mapping method of the video "BT.2390, libplacebo's knee" decides first, as before
   for (int t = 0; t < 3; ++t)
