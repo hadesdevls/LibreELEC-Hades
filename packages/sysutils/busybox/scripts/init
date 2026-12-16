@@ -1263,6 +1263,10 @@ hades_storage_choose() {
     HADES_STORAGE_DEV=$1
     return 0
   fi
+  # (Hades: the one that proves the drive, hades_drive_pick)
+  for d in $devs; do
+    [ -n "$HADES_DRIVE_PROVEN" ] && [ "$d" = "$HADES_DRIVE_PROVEN" ] && { HADES_STORAGE_DEV=$d; return 0; }
+  done
   fd=$(hades_disk_of_part "$HADES_FLASH_DEV")
   for d in $devs; do
     [ "$(hades_disk_of_part "$d")" = "$fd" ] && { on=$d; k=$((k + 1)); }
@@ -1316,13 +1320,270 @@ hades_storage_on_flash_disk() {
   return 0
 }
 
+# Hades: the secret of the drive (linux-9930, /sys/kernel/security/hades/drive). The storage of each drive that this PC
+# starts holds a secret of 4096 bytes (/storage/.hades-secureboot/drive), and the EFI variable HadesDrives the SHA-256 of
+# each, with the PARTUUID of its storage and where the secret is in it. Before the seal the kernel reads a secret from the
+# partition, and from no other, and says whether the partition proves the drive: nothing of it is mounted or run for
+# that. A copy of the drive, which root may write to another disk in a sealed start, carries its identifiers and its
+# PARTUUIDs, never its secret.
+#   - The storage that proves the drive, and the boot partition on its disk, are taken whatever else carries their
+#     identifiers (the seal guards the copies as it guards the drive, and counts them: copies= in its file); at once,
+#     without the wait for the USB disks, where one look at every partition of this PC finds no other that proves a
+#     drive (hades_drive_all).
+#   - Where two partitions prove it (a copy made sector by sector, with dd, carries the secret too), or none does, the
+#     rules of before decide (hades_flash_choose, hades_storage_choose: the partition that the PC started from, or a
+#     stop).
+#   - A drive that proves nothing (hades_drive_gate): with Secure Boot and a list that has entries, it starts only as a
+#     person at the computer says, with the initramfs alone (hades_drive_confirm); and so does, every time, a start that
+#     cannot be proven at all (its boot partition or its storage over the network, in a file, or not on one disk).
+#     Without Secure Boot, or with a list without entries, it is taken as before, and gets a secret before the seal
+#     (hades_drive_keep; in its first start, from fs-resize in the storage that it makes: hades_drive_first), as does
+#     one allowed at the computer.
+# A start without a list that the kernel can read (no EFI variables, a BIOS start, a kernel without the file) is as
+# before.
+HADES_DRIVE_ON=""
+HADES_DRIVE_N=""
+HADES_DRIVE_SB=""
+HADES_DRIVE_SEEN=""
+HADES_DRIVE_IS=""
+HADES_DRIVE_ALL=""
+HADES_DRIVE_PROVEN=""
+HADES_DRIVE_HOW=""
+HADES_DRIVE_ASK=30
+HADES_INPUT_DIR=/dev/input
+HADES_KEYS_DIR=/tmp/.hades-keys
+
+# the answer of the kernel to the order $1, one line
+hades_drive_order() {
+  local f=$HADES_BOOT_SYS/kernel/security/hades/drive a=""
+  echo "$1" 2>/dev/null >"$f" || return 1
+  read -r a 2>/dev/null <"$f"
+  echo "$a"
+}
+
+# Once a start: whether the firmware started the kernel with Secure Boot (the file of the seal says it), and the number
+# of entries of the list (HADES_DRIVE_N; nothing where the kernel has no list to read)
+hades_drive_setup() {
+  local s=$HADES_BOOT_SYS/kernel/security a
+  [ -n "$HADES_DRIVE_ON" ] && return 0
+  HADES_DRIVE_ON=yes
+  [ -e "$s/hades" ] || mount -t securityfs -o nosuid,nodev,noexec securityfs "$s" 2>/dev/null
+  [ "$(sed -n 's/^secureboot=//p' "$s/hades/seal" 2>/dev/null)" = yes ] && HADES_DRIVE_SB=yes
+  a=$(hades_drive_order entries)
+  case "$a" in
+    "entries "[0-9]*) HADES_DRIVE_N=${a#entries } ;;
+  esac
+  return 0
+}
+
+# What the kernel says of the partition $1 (/dev/...), in HADES_DRIVE_IS: proven, none or unusable (it could not be
+# read, or the list not); asked once in a start (HADES_DRIVE_SEEN)
+hades_drive_check() {
+  local p=${1#/dev/} a mm
+  case "$HADES_DRIVE_SEEN " in
+    *" $p="*)
+      a=${HADES_DRIVE_SEEN##* $p=}
+      HADES_DRIVE_IS=${a%% *}
+      return 0
+      ;;
+  esac
+  a=""
+  mm=$(cat "$HADES_BOOT_SYS/class/block/$p/dev" 2>/dev/null)
+  [ -n "$mm" ] && a=$(hades_drive_order "check $mm")
+  case "$a" in
+    proven | none) ;;
+    *) a=unusable ;;
+  esac
+  HADES_DRIVE_SEEN="$HADES_DRIVE_SEEN $p=$a"
+  HADES_DRIVE_IS=$a
+}
+
+# Every partition of this PC that proves a drive, one look without waiting: HADES_DRIVE_ALL. (The kernel reads only a
+# partition with the PARTUUID of an entry, and only its 8 sectors: the disks of the PC, with their data, are not read.)
+hades_drive_all() {
+  local d
+  HADES_DRIVE_ALL=""
+  for d in "$HADES_BOOT_SYS"/class/block/*; do
+    [ -e "$d/partition" ] || continue
+    hades_drive_check "/dev/${d##*/}"
+    [ "$HADES_DRIVE_IS" = proven ] && HADES_DRIVE_ALL="$HADES_DRIVE_ALL /dev/${d##*/}"
+  done
+  HADES_DRIVE_ALL=${HADES_DRIVE_ALL# }
+}
+
+# The storage, among the partitions that carry $1, that proves the drive (HADES_DRIVE_PROVEN, where only one does), and
+# the boot partition on its disk among those that carry $2: HADES_STORAGE_DEV and HADES_FLASH_DEV. 1 where none proves
+# it, more than one does, or its disk has not exactly one boot partition
+hades_drive_pick() {
+  local d p="" k=0 f="" n=0 fd
+  HADES_DRIVE_PROVEN=""
+  for d in $(hades_devs_with "$1"); do
+    hades_drive_check "$d"
+    [ "$HADES_DRIVE_IS" = proven ] && { p=$d; k=$((k + 1)); }
+  done
+  [ $k = 1 ] || return 1
+  HADES_DRIVE_PROVEN=$p
+  fd=$(hades_disk_of_part "$p")
+  for d in $(hades_devs_with "$2"); do
+    [ "$(hades_disk_of_part "$d")" = "$fd" ] && { f=$d; n=$((n + 1)); }
+  done
+  [ $n = 1 ] || return 1
+  HADES_FLASH_DEV=$f
+  HADES_STORAGE_DEV=$p
+  return 0
+}
+
+# What a disk is, for a person: its maker and model, its serial number, its size, its name and how it is attached (the
+# disk of the partition $1)
+hades_drive_about() {
+  local d b m s u t="" z
+  d=$(hades_disk_of_part "$1")
+  b=$HADES_BOOT_SYS/block/$d
+  m=$(cat "$b/device/vendor" "$b/device/model" 2>/dev/null | tr '\n' ' ')
+  # (NVMe: the serial number of its controller; SCSI and SATA: the page 80h of its vital product data, after its head of
+  # four bytes; a USB disk: the one of its USB device)
+  s=$(cat "$b/device/serial" 2>/dev/null)
+  [ -n "$s" ] || s=$(tail -c +5 "$b/device/vpd_pg80" 2>/dev/null | tr -d '\000')
+  u=$(sys_path "$b")
+  case "$u" in
+    */usb[0-9]*) t=USB ;;
+  esac
+  while [ -z "$s" ] && [ "$t" = USB ] && [ "${u#$HADES_BOOT_SYS/devices/}" != "$u" ]; do
+    [ -f "$u/idVendor" ] && { s=$(cat "$u/serial" 2>/dev/null); break; }
+    u=${u%/*}
+  done
+  case "$d" in
+    nvme*) t=NVMe ;;
+    mmcblk*) t=card ;;
+  esac
+  z=$(awk -v s="$(cat "$b/size" 2>/dev/null)" 'BEGIN { printf "%.1f GB", (s + 0) * 512 / 1e9 }')
+  m=$(echo $m)
+  s=$(echo $s)
+  echo "${m:-model not known}, serial number ${s:-not known}, $z ($d${t:+, $t})"
+}
+
+# Whether a person at the computer pressed Enter (of a keyboard or of its keypad) or the power button within $1
+# seconds: the events of every input device of the kernel (struct input_event, 24 bytes: the time, then the type, the
+# code and the value; a key pressed is type 1 and value 1; Enter is 28, the Enter of the keypad 96, the power button
+# 116), read from the moment of the question on, by the busybox of the initramfs alone (dd, tr, awk)
+hades_drive_key() {
+  local t=$(($1 * 10)) e n=0 pids="" d=$HADES_KEYS_DIR x hit=1
+  rm -rf "$d"
+  mkdir -p "$d" || return 1
+  for e in "$HADES_INPUT_DIR"/event*; do
+    [ -e "$e" ] || continue
+    n=$((n + 1))
+    dd if="$e" of="$d/$n" bs=24 2>/dev/null &
+    pids="$pids $!"
+  done
+  while [ $t -gt 0 ]; do
+    for x in "$d"/*; do
+      [ -f "$x" ] || continue
+      # (each byte that matters to a letter, every other one to z: one line, 24 letters an event)
+      tr -c '\000\001\034\140\164' z <"$x" | tr '\000\001\034\140\164' abcde |
+        awk '{ for (i = 0; i + 24 <= length($0); i += 24) { k = substr($0, i + 17, 8)
+               if (k == "bacabaaa" || k == "badabaaa" || k == "baeabaaa") f = 1 } } END { exit !f }' &&
+        { hit=0; break 2; }
+    done
+    t=$((t - 1))
+    usleep 100000
+  done
+  [ -n "$pids" ] && kill $pids 2>/dev/null
+  rm -rf "$d"
+  return $hit
+}
+
+# A person at the computer allows the start of a drive that proves nothing ($1 its boot partition, $2 its storage, $3
+# why), with the initramfs alone: nothing of the drive is mounted, checked or run before it. The screen says what the
+# drive is (its disk, and its partitions with their PARTUUIDs) and why it is asked; Enter or the power button within
+# HADES_DRIVE_ASK seconds allows it.
+hades_drive_confirm() {
+  local p said=""
+  {
+    echo
+    echo "LibreELEC Hades cannot tell that this drive is the one this computer started before: $3."
+    for p in $1 $2; do
+      case " $said " in
+        *" $(hades_disk_of_part "$p") "*) ;;
+        *)
+          echo "  Disk: $(hades_drive_about "$p")"
+          said="$said $(hades_disk_of_part "$p")"
+          ;;
+      esac
+    done
+    [ -n "$1" ] && echo "  Boot partition: $1 (PARTUUID $(hades_partuuid "$1"))"
+    [ -n "$2" ] && echo "  Storage: $2 (PARTUUID $(hades_partuuid "$2"))"
+    echo "If this is your LibreELEC Hades, press Enter, or the power button of the computer once, within $HADES_DRIVE_ASK seconds."
+    echo "Nothing on the drive runs before that."
+  } >&2
+  hades_drive_key "$HADES_DRIVE_ASK"
+}
+
+# The drive of this start, once it is chosen (boot= and disk= name its partitions by their device, hades_find_disks):
+# proven where its storage proves it and its boot partition is on that disk (HADES_DRIVE_HOW=proven). Otherwise, with
+# Secure Boot and a list with entries, a person at the computer allows the start or it stops (confirmed: the drive then
+# gets a secret; asked: a start that cannot be proven, asked again at the next); without them, as before (chosen: the
+# drive gets a secret).
+hades_drive_gate() {
+  local f="" s="" fd p why how
+  hades_drive_setup
+  [ -n "$HADES_DRIVE_N" ] || return 0
+  case "$boot" in
+    /dev/*) f=$boot ;;
+  esac
+  case "$disk" in
+    /dev/*) s=${disk%%,*} ;;
+  esac
+  # (Live keeps its storage in RAM: the storage of the disk of its boot partition proves the drive)
+  if [ -z "$s" ] && [ "$LIVE" = yes ] && [ -n "$f" ]; then
+    fd=$(hades_disk_of_part "$f")
+    for p in "$HADES_BOOT_SYS"/block/$fd/$fd*; do
+      [ -e "$p/partition" ] || continue
+      hades_drive_check "/dev/${p##*/}"
+      [ "$HADES_DRIVE_IS" = proven ] && { s=/dev/${p##*/}; break; }
+    done
+  fi
+  how=asked
+  if [ -n "$f" ] && [ -n "$s" ] && [ -e "$HADES_BOOT_SYS/class/block/${s#/dev/}/partition" ]; then
+    hades_drive_check "$s"
+    if [ "$HADES_DRIVE_IS" != proven ]; then
+      why="its storage $s does not prove it (this computer has not started it before, its storage was made again, or it is a copy of a drive)"
+      how=confirmed
+    elif [ "$(hades_disk_of_part "$f")" != "$(hades_disk_of_part "$s")" ]; then
+      why="its boot partition $f is not on the disk of its storage $s: a start from there cannot be proven, and is asked for every time"
+    else
+      HADES_DRIVE_HOW=proven
+      hades_seal_say "the drive is proven: its storage $s (PARTUUID $(hades_partuuid "$s")) holds its secret, and its boot partition $f is on that disk"
+      return 0
+    fi
+  else
+    why="its boot partition or its storage is not a partition of this computer (boot=$boot disk=${disk:-none}): a start from there cannot be proven, and is asked for every time"
+  fi
+  if [ "$HADES_DRIVE_SB" != yes ] || [ "$HADES_DRIVE_N" = 0 ]; then
+    [ "$how" = confirmed ] && HADES_DRIVE_HOW=chosen
+    hades_seal_say "the drive is not proven ($why): taken as before${HADES_DRIVE_HOW:+, and given a secret before the seal}"
+    return 0
+  fi
+  if hades_drive_confirm "$f" "$s" "$why"; then
+    HADES_DRIVE_HOW=$how
+    hades_seal_say "the drive is not proven ($why): its start was allowed at the computer"
+    return 0
+  fi
+  hades_stop "nobody allowed at the computer the start of a drive that this computer cannot tell is its own ($why). If it is your LibreELEC Hades, start again and press Enter or the power button when asked; if it is not, unplug it and start again"
+}
+
 hades_find_disks() {
-  local id t0 n=0 s=0 k=0 rc why sid fast=""
+  local id t0 n=0 s=0 k=0 rc why sid fast="" dsid=""
   case "$boot" in
     UUID=* | LABEL=*) ;;
     *) return 0 ;;
   esac
   id=${boot//@UID@/$MACHINE_UID}
+  # (the secret of the drive: the storage that proves it, by the identifier of disk=)
+  hades_drive_setup
+  case "$disk" in
+    UUID=* | LABEL=*) [ "${HADES_DRIVE_N:-0}" -gt 0 ] && dsid=${disk//@UID@/$MACHINE_UID} ;;
+  esac
   progress "find the boot partition $id ..."
   t0=$(hades_boot_now)
   HADES_FLASH_ID=$id
@@ -1331,6 +1592,13 @@ hades_find_disks() {
     hades_flash_choose "$id"
     rc=$?
     if [ $rc != 1 ]; then
+      # (the storage that proves the drive and the boot partition on its disk go at once, where no other partition of
+      # this PC proves a drive)
+      if [ -n "$dsid" ] && hades_drive_pick "$dsid" "$id"; then
+        hades_drive_all
+        [ "$HADES_DRIVE_ALL" = "$HADES_STORAGE_DEV" ] && { fast=drive; break; }
+        HADES_STORAGE_DEV=""
+      fi
       # (found: one that no USB disk can be taken for goes at once; any other is looked for again once every USB disk
       # is there)
       [ $rc = 0 ] && hades_flash_internal && { fast=yes; break; }
@@ -1378,9 +1646,14 @@ hades_find_disks() {
     fi
     usleep $HADES_FIND_TICK
   done
-  hades_flash_choose "$id"
-  rc=$?
-  [ $rc = 0 ] || hades_stop "$HADES_FIND_WHY. Unplug the disks that are not this system, and start again"
+  # (the storage that proves the drive, and the boot partition on its disk, whatever else carries their identifiers;
+  # otherwise the rules of before)
+  if [ "$fast" != drive ] && ! { [ -n "$dsid" ] && hades_drive_pick "$dsid" "$id"; }; then
+    HADES_STORAGE_DEV=""
+    hades_flash_choose "$id"
+    rc=$?
+    [ $rc = 0 ] || hades_stop "$HADES_FIND_WHY. Unplug the disks that are not this system, and start again"
+  fi
   [ -n "$HADES_USB_PT" ] &&
     hades_boot_say "the boot partition was found with the USB controllers in passthrough, $(($(hades_boot_now) - t0)) s after the wait began"
   RUN_FSCK_DISKS=$(echo " $RUN_FSCK_DISKS " | sed "s# $boot # $HADES_FLASH_DEV #")
@@ -1393,7 +1666,7 @@ hades_find_disks() {
   sid=${disk//@UID@/$MACHINE_UID}
   # (a boot partition that did not wait for the USB disks: the storage on its disk is taken at once; any other storage
   # is looked for once every USB disk is there, as the boot partition would have been)
-  if [ -n "$fast" ] && ! hades_storage_on_flash_disk "$sid"; then
+  if [ "$fast" = yes ] && [ -z "$HADES_STORAGE_DEV" ] && ! hades_storage_on_flash_disk "$sid"; then
     s=0
     until hades_usb_disks_settled || [ $s -ge $((HADES_SETTLE_WAIT * HADES_FIND_TICKS)) ]; do
       s=$((s + 1))
@@ -4201,13 +4474,63 @@ hades_key_copies() {
   rm -f /tmp/hades-key-copies.log
 }
 
+# The secret of the drive in the storage $1 (hades_drive_gate), for the line of the seal (HADES_DRIVE_FILE). Made where
+# this start gives the drive one (chosen, confirmed; or proven, and its file gone: a factory reset made the storage
+# again): a file of zeros, written out (in its place, where it is there), that the kernel writes the secret over, from
+# its own random numbers and past every cache, before it writes its entry in the list. A link in its place, or in the
+# place of its folder, is not written through. A file that is there is kept by the seal as it is; nothing reads it.
+HADES_DRIVE_REL=/.hades-secureboot/drive
+HADES_DRIVE_FILE=""
+hades_drive_keep() {
+  local f=$1$HADES_DRIVE_REL a="" make="" ok=""
+  HADES_DRIVE_FILE=""
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] && [ "$(stat -t "$f" 2>/dev/null | awk '{ print $2 }')" = 4096 ] && ok=yes
+  case "$HADES_DRIVE_HOW" in
+    chosen | confirmed) make=yes ;;
+    proven) [ -n "$ok" ] || make=yes ;;
+  esac
+  [ "$LIVE" = yes ] && make=""
+  if [ -n "$make" ] && [ ! -L "${f%/*}" ]; then
+    if [ -n "$ok" ]; then
+      dd if=/dev/zero of="$f" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null && sync && a=$(hades_drive_order "make $f")
+    else
+      rm -f "$f.new"
+      if ( umask 077 && mkdir -p "${f%/*}" && dd if=/dev/zero of="$f.new" bs=4096 count=1 conv=fsync 2>/dev/null ) &&
+         mv -f "$f.new" "$f" && sync; then
+        a=$(hades_drive_order "make $f")
+      fi
+      rm -f "$f.new"
+    fi
+    case "$a" in
+      "made "*) hades_seal_say "the drive has a new secret in its storage, and its entry in the list of this computer (PARTUUID ${a#made })" ;;
+      *) hades_seal_say "the drive could not be given a secret (${a:-its file could not be written})" ;;
+    esac
+  fi
+  [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] && HADES_DRIVE_FILE=$f
+  return 0
+}
+
+# The first start (hades_first_start) is not sealed, and fs-resize makes its storage again: whether the drive gets a
+# secret there (proven, chosen or confirmed, hades_drive_gate) goes to fs-resize (/dev/.hades_drive_how), which gives it
+# one in the new file system; the next start, the first one that is sealed, then proves the drive without asking. Never
+# in Live.
+HADES_DRIVE_HOW_FILE=/dev/.hades_drive_how
+hades_drive_first() {
+  rm -f "$HADES_DRIVE_HOW_FILE"
+  [ "$LIVE" = yes ] && return 0
+  case "$HADES_DRIVE_HOW" in
+    proven | chosen | confirmed) echo "$HADES_DRIVE_HOW" >"$HADES_DRIVE_HOW_FILE" ;;
+  esac
+  return 0
+}
+
 # Whether this start is sealed, and the line of the seal (HADES_SEAL_LINE, HADES_SEAL_LOCK), made while the system can
 # still be read and the computer asked; hades_seal_now writes it at the last moment. A start goes without the seal only
 # as a person at the computer allowed it (the entry Installer, every start without it, a refusal of the kernel), or
 # for the first start and a boot partition over the network; whatever else keeps the seal from being put stops the
 # start (hades_stop), never a start without the seal that nobody asked for.
 hades_seal_prepare() {
-  local f=/sys/kernel/security st cur win list slot="" lock=integrity writable="" keep_slot keep_dir state why
+  local f=/sys/kernel/security st cur win list slot="" lock=confidentiality writable="" keep_slot keep_dir state why
   local storage=/sysroot/storage rec=/sysroot/flash/hades-sb-key fp=""
   if [ "$HADES_INSTALLER" = yes ]; then
     # (the installer writes any disk of this computer, and its line gives a console of root: allowed at the computer,
@@ -4223,6 +4546,7 @@ hades_seal_prepare() {
   elif [ "$HADES_FIRST_START" = yes ]; then
     HADES_SEAL_SKIP="the first start (fs-resize makes the storage, and restarts)"
     echo yes >/dev/.hades_first_start
+    hades_drive_first
   fi
   if [ -z "$HADES_SEAL_SKIP" ]; then
     hades_system_up || hades_stop "the system could not be made ready for the seal (its folders could not be bound)"
@@ -4263,7 +4587,6 @@ hades_seal_prepare() {
     [ -f /sysroot/flash/HADES-SB.CER ] && fp=$(md5sum </sysroot/flash/HADES-SB.CER | awk '{ print $1 }')
     if [ "$state" = key ]; then
       slot=$storage${HADES_SB_SLOT#/storage}
-      lock=confidentiality
       [ "$LIVE" = yes ] || hades_key_copies
       # (this computer has a key: said on the boot partition, which the seal keeps, so that a start that does not find
       # it in its slot asks before it goes on without it)
@@ -4279,11 +4602,13 @@ hades_seal_prepare() {
         hades_stop "the Secure Boot key of this computer is not in its slot in the storage"
       fi
     fi
-    # (with Secure Boot, nothing reads the memory of the kernel either, as the seal asks)
-    [ "$(sed -n 's/^secureboot=//p' $f/hades/seal 2>/dev/null)" = yes ] && lock=confidentiality
+    # (nothing reads the memory of the kernel in a sealed start, with Secure Boot or without, as the seal asks: the
+    # secret of the drive passes through it when it is checked, and the key of this computer where there is one)
+    # the secret of the drive: made where this start gives the drive one, and kept by the seal (hades_drive_keep)
+    hades_drive_keep "$storage"
     # the partitions made writable, in the entry that shows the internal disks that the menus start by themselves
     [ "$HADES_ENTRY_HIDES" = no ] && [ "$HADES_LINE_DEFAULT" = yes ] && writable=$(hades_writable_partitions)
-    HADES_SEAL_LINE="flash=/sysroot/flash firmware=/sysroot/usr/lib/kernel-overlays/base/lib/firmware storage=$storage${slot:+ slot=$slot}${list:+ bootnext=$list}${writable:+ writable=$writable}"
+    HADES_SEAL_LINE="flash=/sysroot/flash firmware=/sysroot/usr/lib/kernel-overlays/base/lib/firmware storage=$storage${slot:+ slot=$slot}${HADES_DRIVE_FILE:+ drive=$HADES_DRIVE_FILE}${list:+ bootnext=$list}${writable:+ writable=$writable}"
     HADES_SEAL_LOCK=$lock
     # locked down from here on: kernel-overlays-setup and the rest of the init run nothing of the storage before it
     echo "$lock" >$f/lockdown 2>/dev/null
@@ -4471,6 +4796,7 @@ debug_msg "Unique identifier for this client: ${MACHINE_UID:-NOT AVAILABLE}"
 # main boot sequence
 for BOOT_STEP in \
     hades_find_disks \
+    hades_drive_gate \
     check_disks \
     mount_flash \
     hades_update_recover \

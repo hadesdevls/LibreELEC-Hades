@@ -11,6 +11,10 @@
 # with their names from the kernel log and the setting that loads them, and nothing where none was refused; the contract
 # with the kernel (linux-9820 and linux-9825 of the tree): the count in /sys/kernel/security/hades/refused and the words
 # of the line of the log, from which the log that the test reads is made. Every check of that part starts "firmware:".
+# Copies of the drive that the seal guards in a start (LibreELEC-settings-9790): told once at the start of Kodi for the
+# same disks, by their name from the kernel log and their maker, model and size, and in the log of Kodi at every start;
+# nothing where there is none; the contract with the kernel (linux-9930 of the tree): copies= in
+# /sys/kernel/security/hades/seal and the words of the line of the log. Every check of that part starts "copies:".
 # modules/system.py of the add-on is imported with stand-ins for Kodi (xbmc, xbmcgui, oe, log, hostname, timezone,
 # os_tools).
 # usage: seal_settings_test.py <the add-on: its folder with resources/> <the init of the tree>
@@ -357,6 +361,89 @@ try:
         said = told()
         check(said == [('ok', english.get(31781, '') % (2, text(31605), f'{text(32002)} > {text(31600)}'))],
               f'firmware: a log that cannot be read: said with the count ({said})')
+
+    # ---- copies of the drive that the seal guards in this start (9790)
+    CP_IDS = (31782, 31783, 31784)
+    for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
+        p = os.path.join(ADDON, 'resources', 'language', f'resource.language.{lang}', 'strings.po')
+        e = po_entries(p)
+        ok = all(len(e.get(n, [])) == 1 for n in CP_IDS)
+        if ok and lang == 'en_gb':
+            english.update({n: unescape(e[n][0][0]) for n in CP_IDS})
+            ok = all(e[n][0][1] == '' for n in CP_IDS)
+        elif ok:
+            ok = all(unescape(e[n][0][0]) == english.get(n) and e[n][0][1] and
+                     sorted(re.findall(r'%[sd]', unescape(e[n][0][1]))) == sorted(re.findall(r'%[sd]', english[n]))
+                     for n in CP_IDS)
+        check(ok, f'copies: {lang}: its strings (31782 to 31784), once each, translated with the same %s and %d')
+    k30 = glob.glob(os.path.join(LINUX, 'linux-9930-*.patch'))
+    k30 = open(k30[0], encoding='utf-8').read() if len(k30) == 1 else ''
+    copy_words = 'carries the PARTUUID of /flash or /storage and is not the disk of the system: a copy of the drive'
+    check('pr_warn("%s ' + copy_words + ', guarded as it is\\n",' in k30 and '\\ncopies=%d\\n' in k30 and
+          'atomic_read(&seal_copies),' in k30 and '#define pr_fmt(fmt) "hades-seal: " fmt' in k20,
+          'copies: the kernel counts them as copies= of its seal and names each in its log in the words read here')
+    has = hasattr(S, 'tell_seal_copies')
+    check(has and 'self.tell_seal_copies()' in inspect.getsource(S.start_service),
+          'copies: the service tells them when Kodi starts')
+    check(d.get('SYS_BLOCK') == '/sys/block', 'copies: defaults: the disks of the kernel')
+    if has:
+        SETTINGS = {}
+        oe.read_setting = lambda module, name, default=None: SETTINGS.get((module, name), default)
+        oe.write_setting = lambda module, name, value: SETTINGS.__setitem__((module, name), value)
+        # (the dialog in a thread of its own: here at once)
+        system.threading = types.SimpleNamespace(Thread=lambda target, args, daemon=False: types.SimpleNamespace(
+            start=lambda: target(*args)))
+        s.SYS_BLOCK = os.path.join(work, 'block')
+        s.KERNEL_LOG = os.path.join(work, 'kmsg')
+        seal = 'sealed\nflash=1a2b3c4d-0001-4000-8000-00000000aa01\nstorage=1a2b3c4d-0002-4000-8000-00000000aa02\n' + \
+               'writable=\nbootnext=\nslot=none\ndrive=closed\ncopies=%d\nsecureboot=yes\nfirmware=/usr/lib/firmware\n'
+
+        def disk(name, vendor, model, sectors):
+            for item, value in (('device/vendor', vendor), ('device/model', model), ('size', sectors)):
+                if value is not None:
+                    os.makedirs(os.path.dirname(os.path.join(s.SYS_BLOCK, name, item)), exist_ok=True)
+                    put(os.path.join(s.SYS_BLOCK, name, item), value + '\n')
+
+        def copy_line(seq, name):
+            return '4,%d,%d,-;hades-seal: %s %s, guarded as it is\n' % (seq, seq * 1000, name, copy_words)
+
+        def told():
+            Dialog.calls.clear()
+            NOTIFY.clear()
+            LOG.clear()
+            s.tell_seal_copies()
+            return [c for c in Dialog.calls] + [('notify', n) for n in NOTIFY]
+
+        def warned():
+            return [m for l, m in LOG if l == log.WARNING and m.startswith('seal: copies of the drive')]
+
+        if os.path.exists(s.SEAL_STATE):
+            os.remove(s.SEAL_STATE)
+        check(told() == [] and not SETTINGS and not warned(), 'copies: a kernel without the seal: nothing said')
+        put(s.SEAL_STATE, 'unsealed\nsecureboot=no\n')
+        check(told() == [] and not SETTINGS, 'copies: a start without the seal: nothing said')
+        put(s.SEAL_STATE, seal % 0)
+        put(s.KERNEL_LOG, copy_line(1, 'sdb'))
+        check(told() == [] and not SETTINGS and not warned(), 'copies: none (copies=0): nothing said, whatever the log says')
+        disk('sdb', 'Kingston', 'DataTraveler 3.0   ', '60555264')
+        disk('sdc', None, 'HIKSEMI', '228673536')
+        put(s.SEAL_STATE, seal % 2)
+        put(s.KERNEL_LOG, '6,1,1000,-;hades-seal: sdb holds /flash or /storage: sealed\n' + copy_line(2, 'sdb') +
+            '6,3,3000,-;hades-seal: sda is a disk of the PC: written only where made writable\n' + copy_line(4, 'sdc') +
+            copy_line(5, 'sdb') + '4,6,6000,-;hades-seal: ../x ' + copy_words + ', guarded as it is\n')
+        said = told()
+        want = english.get(31783, '') % 'sdb (Kingston DataTraveler 3.0, 31.0 GB), sdc (HIKSEMI, 117.1 GB)'
+        check(said == [('ok', want)], f'copies: two: one dialog, each disk of the log once, with its maker, model and size ({said})')
+        check(len(warned()) == 1 and '2 (' in warned()[0], f'copies: and a line in the log of Kodi ({warned()})')
+        check(told() == [] and len(warned()) == 1, 'copies: the same disks at the next start: not said again, in the log again')
+        put(s.SEAL_STATE, seal % 1)
+        put(s.KERNEL_LOG, copy_line(7, 'nvme1n1'))
+        said = told()
+        check(said == [('ok', english.get(31782, '') % 'nvme1n1')], f'copies: another disk: said, with that one alone ({said})')
+        put(s.SEAL_STATE, seal % 3)
+        s.KERNEL_LOG = os.path.join(work, 'no-kmsg')
+        said = told()
+        check(said == [('ok', english.get(31784, '') % 3)], f'copies: a log that cannot be read: said with the count ({said})')
 finally:
     shutil.rmtree(work, ignore_errors=True)
 finish()

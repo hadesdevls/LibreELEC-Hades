@@ -159,7 +159,9 @@
 #                as they are and with the entry that shows the internal disks as the default, against the kernel's
 #                CONFIG_CMDLINE of projects/Generic/linux), a line edited at the menu in none; the first start only with
 #                both marks and a new storage; the partitions of the internal disks that may be made writable; a
-#                console of root before the seal only where allowed; each of its 33 mutations must fail a check
+#                console of root before the seal only where allowed; the secret of the drive (linux-9930) made where the
+#                start gives the drive one, and what of it goes to fs-resize in a first start; each of its 43 mutations
+#                must fail a check
 #   bootfonts    (2.0) the fonts of the theme of GRUB (packages/tools/grub/theme/hades/fonts) are what
 #                make-boot-theme.py makes of Jost and of Liberation Mono (the archive of liberation-fonts-ttf, checked
 #                against its PKG_SHA256): the theme made again and its fonts compared byte for byte, both ways
@@ -170,6 +172,12 @@
 #                mounted at /storage, which the start chose, also where blkid gives first another partition with the same
 #                identifier (a second drive written with dd); a factory-reset that takes the first one blkid gives, as
 #                before 2.0, must fail its 2 checks
+#   fsresize     (2.0) the secret of the drive (linux-9930) when the first start makes the storage again
+#                (packages/sysutils/busybox/scripts/fs-resize; fs_resize_test.sh, with the busybox of the image and
+#                stand-ins for the tools that make the file system and for the kernel's file of the drive): the secret
+#                there written over with zeros before mke2fs, never through a link, and a new one in the new file system
+#                where the init said the drive gets one; the key slot of Secure Boot carried as before; each of its 7
+#                mutations must fail a check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -180,6 +188,7 @@
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
+#                                                              fsresize
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -679,7 +688,7 @@ stage_flash() {
   rg_log "$L" bash "$HERE/flash_test.sh" "$bb" "$T/$I"
   v=$(rg_pass "$L" '^FLASH PASSED$' '^  FAIL ')
   rg_item flash "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 40); do
+  for m in $(seq 1 50); do
     m=M$m
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item flash.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item flash.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
@@ -785,8 +794,9 @@ stage_internalwrite() {
 }
 
 # (2.0) the seal in the settings add-on (seal_settings_test.py, with stand-ins for Kodi, the init of the tree for the
-# requests it takes and the results it leaves, and its patches of Linux for the words of a refused firmware), the same
-# without 9740 (only the checks of the firmware fail), and without 9611
+# requests it takes and the results it leaves, and its patches of Linux for the words of a refused firmware and of a
+# copy of the drive), the same without 9790 (only the checks of the copies fail), without 9740 (only those of the
+# firmware and of the copies, which 9790 adds after it), and without 9611
 stage_sealsettings() {
   local L v n f T=$RG_W/le-sealsettings S=$RG_W/sealsettings I=packages/sysutils/busybox/scripts/init
   local K=projects/Generic/patches/linux/x86
@@ -800,13 +810,22 @@ stage_sealsettings() {
   rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/src "$T/$I" "$T/$K"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item seal-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9790 $S/without; then
+    L=$RG_W/logs/seal-settings.without-9790.log
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c '^FAIL: copies: ' $L)
+    [ "$(rg_exit $L)" != 0 ] && [ "$n" -gt 0 ] && [ "$f" = "$n" ] &&
+      rg_item seal-settings.without-9790 PASSED "it fails without 9790, in the checks of the copies only: $n" ||
+      rg_item seal-settings.without-9790 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the copies"
+  else rg_item seal-settings.without-9790 FAILED "it does not reverse"; fi
+  rg_rm $S/without
   if addon_without $S/src 9740 $S/without; then
     L=$RG_W/logs/seal-settings.without-9740.log
     rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
-    n=$(grep -c '^FAIL: ' $L); f=$(grep -c '^FAIL: firmware: ' $L)
-    [ "$(rg_exit $L)" != 0 ] && [ "$n" -gt 0 ] && [ "$f" = "$n" ] &&
-      rg_item seal-settings.without-9740 PASSED "it fails without 9740, in the checks of the firmware only: $n" ||
-      rg_item seal-settings.without-9740 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the firmware"
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (firmware|copies): ' $L); v=$(grep -c '^FAIL: firmware: ' $L)
+    [ "$(rg_exit $L)" != 0 ] && [ "$v" -gt 0 ] && [ "$f" = "$n" ] &&
+      rg_item seal-settings.without-9740 PASSED "it fails without 9740, in the checks of the firmware ($v) and of the copies only: $n" ||
+      rg_item seal-settings.without-9740 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the firmware or the copies, $v of the firmware"
   else rg_item seal-settings.without-9740 FAILED "it does not reverse"; fi
   rg_rm $S/without
   if addon_without $S/src 9611 $S/without; then
@@ -986,7 +1005,7 @@ stage_sealinit() {
     $S/menus/menus-older-text
   v=$(rg_pass "$L" '^seal-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item sealinit "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 33); do
+  for m in $(seq 1 43); do
     if grep -a -q "^mutation M$m caught" "$L"; then rg_item sealinit.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
     else rg_item sealinit.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1034,4 +1053,22 @@ stage_factoryreset() {
   rg_item factory-reset.first-found "$(rg_say "$v")" "$(rg_rest "$v")"
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset" "$@"
+# (2.0) the secret of the drive when the first start makes the storage again (fs_resize_test.sh), and its mutations
+stage_fsresize() {
+  local bb L v m F=packages/sysutils/busybox/scripts/fs-resize
+  bb=$(busybox_of_image)
+  rg_le_tree "$RG_W/le-fsresize" "$F"
+  if [ -z "$bb" ] || [ ! -f "$RG_W/le-fsresize/$F" ]; then
+    rg_item fs-resize FAILED "no busybox of the image, or no fs-resize at $REGRESS_LE_REF"; return 1
+  fi
+  L=$RG_W/logs/fs-resize.log
+  rg_log "$L" bash "$HERE/fs_resize_test.sh" "$bb" "$RG_W/le-fsresize/$F" "$RG_W/fs-resize"
+  v=$(rg_pass "$L" '^fs-resize: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
+  rg_item fs-resize "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(seq 1 7); do
+    if grep -a -q "^mutation F$m caught" "$L"; then rg_item fs-resize.mut.F$m PASSED "$(grep -a -m1 "^mutation F$m caught" "$L" | cut -c1-150)"
+    else rg_item fs-resize.mut.F$m FAILED "$(grep -a -m1 "MUTATION F$m " "$L" || echo 'no line of it')"; fi
+  done
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize" "$@"

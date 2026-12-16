@@ -26,6 +26,15 @@
 # host interfaces), at most eight devices (case 16), and the tables of ACPI that did not load, with a word on the BIOS
 # when the DSDT is one of them, or the errors of their code that the kernel went past to load them (case 17).
 #
+# The secret of the drive (linux-9930; hades_drive_*, cases 28 to 35): the storage that proves the drive, and the boot
+# partition on its disk, are taken whatever else carries their identifiers and their PARTUUIDs (a copy that root wrote),
+# at once where no other partition of the PC proves a drive; with two that prove it (a copy made with dd) or none, as
+# before. A drive that proves nothing starts, with Secure Boot and a list with entries, only after Enter or the power
+# button at the computer (read from the input devices by dd, tr and awk), and the screen says what it is; a start that
+# cannot be proven (a boot partition over the network, a storage on another disk) is asked every time. The kernel is
+# a stand-in (hades_drive_order: the list, and the devices whose partition proves it), and so are the input devices
+# (files of events as the kernel gives them).
+#
 # Once the partition is mounted, a start with DMA translation sets kernel.iommu_group_type_locked (hades_iommu_lock), and
 # says so in the kernel log when the kernel has no such switch; that is done before /flash/post-flash.sh runs (read in the
 # text of mount_flash: the hook is at a fixed path of the boot partition).
@@ -95,6 +104,9 @@ stick() {
   echo 60751872 > "$R/sys/block/sda/size"
   local u=$R/sys/devices/pci0000:00/0000:00:14.0/usb3/3-1
   echo 0951 > "$u/idVendor"; echo 1666 > "$u/idProduct"; echo DataTraveler 3.0 > "$u/product"; echo 5000 > "$u/speed"
+  echo 60A44C413B1AF2B0 > "$u/serial"
+  mkdir -p "$R/sys/block/sda/device"; echo "Kingston" > "$R/sys/block/sda/device/vendor"
+  echo "DataTraveler 3.0" > "$R/sys/block/sda/device/model"
   echo 08 > "$u/3-1:1.0/bInterfaceClass"
   ln -s "../../../devices/pci0000:00/0000:00:14.0/usb3/3-1" "$R/sys/bus/usb/devices/3-1"
   ln -s "../../../devices/pci0000:00/0000:00:14.0/usb3" "$R/sys/bus/usb/devices/usb3"
@@ -107,9 +119,30 @@ stick() {
 }
 # partition <disk> <n> <PARTUUID>: a partition of a disk that /sys/block has
 partition() {
+  local n
   mkdir -p "$R/sys/block/$1/$1$2" "$R/sys/class/block/$1$2"
   echo "$2" > "$R/sys/block/$1/$1$2/partition"
+  echo "$2" > "$R/sys/class/block/$1$2/partition"
   printf 'MAJOR=8\nPARTN=%s\nPARTUUID=%s\n' "$2" "$3" > "$R/sys/class/block/$1$2/uevent"
+  if [ ! -e "$R/sys/class/block/$1$2/dev" ]; then
+    n=$(cat "$R/devn" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$R/devn"
+    echo "8:$n" > "$R/sys/class/block/$1$2/dev"
+  fi
+}
+# the secret of the drive: a list of $1 entries (none: no list the kernel can read), the partitions $2... proving it
+drive() {
+  local p
+  echo "$1" > "$R/drive-entries"
+  shift
+  for p; do cat "$R/sys/class/block/$p/dev" >> "$R/drive-proven"; done
+}
+# the firmware started the kernel with Secure Boot (the file of the seal says it)
+sb() { mkdir -p "$R/sys/kernel/security/hades"; printf 'unsealed\nsecureboot=yes\n' > "$R/sys/kernel/security/hades/seal"; }
+# key <device> <code> <value>: an event of a key of the input device <device>, as the kernel gives it (24 bytes: the
+# time, then the type 1, the code and the value, little endian)
+key() {
+  mkdir -p "$R/input"
+  printf "\\x10\\x27\\x00\\x00\\x00\\x00\\x00\\x00\\x40\\xe2\\x01\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x$(printf %02x "$2")\\x00\\x$(printf %02x "$3")\\x00\\x00\\x00" >> "$R/input/$1"
 }
 # a second USB disk (sdb, on 3-2) with a copy of the stick: its partitions carry the same identifiers, their PARTUUIDs
 # their own; $1: "late" when its disk is not there yet (the interface has its driver)
@@ -223,6 +256,17 @@ usleep() {
   if [ -f "$R/on-sleep" ]; then . "$R/on-sleep"; rm -f "$R/on-sleep"; fi
   if [ -f "$R/at-hook" ] && [ \$t -ge \$(cat "$R/at-us") ]; then . "$R/at-hook"; rm -f "$R/at-hook"; fi
 }
+HADES_DRIVE_ASK=3
+HADES_INPUT_DIR=$R/input
+HADES_KEYS_DIR=$R/keys
+hades_drive_order() {
+  echo "\$1" >> "$R/drive-orders"
+  case "\$1" in
+    entries) [ -f "$R/drive-entries" ] || return 1; echo "entries \$(cat "$R/drive-entries")" ;;
+    "check "*) if grep -q -x -F -- "\${1#check }" "$R/drive-proven" 2>/dev/null; then echo proven; else echo none; fi ;;
+    *) echo "unusable order" ;;
+  esac
+}
 mount() {
   echo "mount \$*" >> "$R/calls"
   if [ -e "$R/nomount" ]; then
@@ -234,11 +278,13 @@ mount() {
 $1
 echo "returned \$?"
 echo "boot=\$boot disk=\$disk fsck=\$(echo \$RUN_FSCK_DISKS)"
+echo "how=\$HADES_DRIVE_HOW"
 EOF
 }
 run() { # what to call
   harness "$1"
-  rm -f "$R/calls" "$R/sleeps" "$R/after" "$R/tries" "$R/said"
+  rm -f "$R/calls" "$R/sleeps" "$R/after" "$R/tries" "$R/said" "$R/drive-orders"
+  echo 0 > "$R/now-us" 2>/dev/null
   env -i PATH="$T/bb" "$T/bb/sh" "$T/run.sh" > "$T/out" 2>&1
 }
 
@@ -664,6 +710,129 @@ cases() {
   run "$F"
   has "stopped: 2 partitions carry the boot partition's UUID=2611-1611" && ! has "returned"
   check "27 a copy of the PARTUUID on a USB disk: stops" $?
+
+  G='boot=UUID=2611-1611; disk=UUID=x; RUN_FSCK_DISKS=" $boot $disk"; hades_find_disks && hades_drive_gate && mount_flash'
+  # a copy of the stick on sdb that root wrote: its identifiers, and its PARTUUIDs too
+  clone() { second; partition sdb 1 1a2b3c4d-0001-4000-8000-00000000aa01; partition sdb 2 1a2b3c4d-0002-4000-8000-00000000aa02; }
+  echo "28. The secret of the drive: the stick proves it, a copy of it on sdb (its identifiers and PARTUUIDs), a USB disk"
+  echo "    of films that never gets its disk: the stick at once, nothing waited for, nothing stopped; also with the copy"
+  echo "    first, and with the PC naming the PARTUUID that both carry"
+  laptop DMA-FQ; stick; clone; films never; drive 1 sda2; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && [ "$(sleeps)" = 0 ] && has "boot=/dev/sda1 disk=/dev/sda2 fsck=/dev/sda1 /dev/sda2" && has "how=proven" &&
+    grep -q -F "the drive is proven: its storage /dev/sda2 (PARTUUID 1a2b3c4d-0002-4000-8000-00000000aa02) holds its secret" "$R/said"
+  r1=$?
+  laptop DMA-FQ; stick; clone; films never; drive 1 sda2; echo now > "$R/when"
+  { grep sdb "$R/blkid"; grep sda "$R/blkid"; } > "$R/blkid.new"; mv "$R/blkid.new" "$R/blkid"
+  bootpart 1A2B3C4D-0001-4000-8000-00000000AA01
+  run "$G"
+  has "returned 0" && [ "$(sleeps)" = 0 ] && has "boot=/dev/sda1 disk=/dev/sda2 " && has "how=proven"
+  r2=$?
+  [ $r1 = 0 ] && [ $r2 = 0 ]
+  check "28 the drive that proves its secret, a copy there ($r1 $r2)" $?
+
+  echo "29. The same, a second drive of this PC that proves a drive too (an NVMe with identifiers of its own): the USB"
+  echo "    disks waited for, then the stick, not a stop"
+  laptop DMA-FQ; stick; clone; films never; nvme
+  printf '%s\n' '/dev/sda1: LABEL="LIBREELEC" UUID="2611-1611" TYPE="vfat"' '/dev/sda2: LABEL="STORAGE" UUID="x" TYPE="ext4"' \
+    '/dev/sdb1: LABEL="LIBREELEC" UUID="2611-1611" TYPE="vfat"' '/dev/sdb2: LABEL="STORAGE" UUID="x" TYPE="ext4"' \
+    '/dev/nvme0n1p1: LABEL="LIBREELEC" UUID="7E57-0001" TYPE="vfat"' '/dev/nvme0n1p2: LABEL="STORAGE" UUID="z" TYPE="ext4"' > "$R/blkid"
+  drive 2 sda2 nvme0n1p2; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && [ "$(sleeps)" = 2 ] && has "boot=/dev/sda1 disk=/dev/sda2 " && has "how=proven"
+  got=$?; took=$(sleeps)
+  check "29 another drive that proves: the wait, then the drive ($took s)" $got
+
+  echo "30. Two partitions prove it (a copy made with dd carries the secret too): as before, the start stops"
+  laptop DMA-FQ; stick; clone; drive 1 sda2 sdb2; echo now > "$R/when"
+  run "$G"
+  has "stopped: 2 partitions carry the boot partition's UUID=2611-1611 (/dev/sda1 /dev/sdb1)" && ! has "returned"
+  r1=$?
+  bootpart 1A2B3C4D-0001-4000-8000-00000000AA01
+  run "$G"
+  has "stopped: 2 partitions carry the boot partition's UUID=2611-1611" && ! has "returned"
+  r2=$?
+  [ $r1 = 0 ] && [ $r2 = 0 ]
+  check "30 two that prove it: a stop ($r1 $r2)" $?
+
+  echo "31. A list with entries, the stick proving nothing: without Secure Boot as before; with it, Enter or the power"
+  echo "    button allows it (the screen says what the drive is), nothing, another key or a key let go stop the start"
+  laptop DMA-FQ; stick; drive 1; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "boot=/dev/sda1 disk=/dev/sda2 " && has "how=chosen" && ! has "press Enter" &&
+    grep -q -F "taken as before, and given a secret before the seal" "$R/said"
+  r1=$?
+  laptop DMA-FQ; stick; drive 1; sb; key event0 28 1; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=confirmed" &&
+    has "LibreELEC Hades cannot tell that this drive is the one this computer started before: its storage /dev/sda2 does not prove it" &&
+    has "  Disk: Kingston DataTraveler 3.0, serial number 60A44C413B1AF2B0, 31.1 GB (sda, USB)" &&
+    has "  Boot partition: /dev/sda1 (PARTUUID 1a2b3c4d-0001-4000-8000-00000000aa01)" &&
+    has "  Storage: /dev/sda2 (PARTUUID 1a2b3c4d-0002-4000-8000-00000000aa02)" &&
+    has "If this is your LibreELEC Hades, press Enter, or the power button of the computer once, within 3 seconds." &&
+    has "Nothing on the drive runs before that." && grep -q -x "mount -o ro,noatime /dev/sda1 /flash" "$R/calls"
+  r2=$?
+  laptop DMA-FQ; stick; drive 1; sb; echo now > "$R/when"
+  run "$G"
+  has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (its storage /dev/sda2 does not prove it" &&
+    has "If it is your LibreELEC Hades, start again and press Enter or the power button when asked; if it is not, unplug it and start again" &&
+    ! has "returned" && ! grep -q /flash "$R/calls" && [ "$(sleeps)" = 3 ]
+  r3=$?
+  laptop DMA-FQ; stick; drive 1; sb; key event3 116 1; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=confirmed"
+  r4=$?
+  laptop DMA-FQ; stick; drive 1; sb; key event0 96 1; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=confirmed"
+  r5=$?
+  laptop DMA-FQ; stick; drive 1; sb; key event0 28 0; key event0 28 2; key event0 30 1; key event1 57 1; echo now > "$R/when"
+  run "$G"
+  has "stopped: nobody allowed" && ! has "returned"
+  r6=$?
+  [ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ] && [ $r5 = 0 ] && [ $r6 = 0 ]
+  check "31 a drive that proves nothing ($r1 $r2 $r3 $r4 $r5 $r6)" $?
+
+  echo "32. Secure Boot and a list with entries, a boot partition over the network: asked every time, and said why"
+  laptop DMA-FQ; drive 1; sb; key event0 28 1
+  run 'boot=NFS=10.0.0.1:/srv; disk=NFS=10.0.0.1:/st; hades_find_disks && hades_drive_gate && mount_flash'
+  has "returned 0" && has "how=asked" &&
+    has "cannot tell that this drive is the one this computer started before: its boot partition or its storage is not a partition of this computer (boot=NFS=10.0.0.1:/srv disk=NFS=10.0.0.1:/st): a start from there cannot be proven, and is asked for every time." &&
+    grep -q -x "mount_part NFS=10.0.0.1:/srv /flash ro,noatime" "$R/calls"
+  check "32 a start that cannot be proven" $?
+
+  echo "33. Secure Boot and a list without entries: as before, no question; no list (no EFI variables): nothing asked of"
+  echo "    the kernel but the list"
+  laptop DMA-FQ; stick; drive 0; sb; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=chosen" && ! has "press Enter"
+  r1=$?
+  laptop DMA-FQ; stick; sb; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=" && ! has "how=c" && ! has "press Enter" && [ "$(grep -c . "$R/drive-orders")" = 1 ] &&
+    grep -q -x entries "$R/drive-orders"
+  r2=$?
+  [ $r1 = 0 ] && [ $r2 = 0 ]
+  check "33 no entries, no list ($r1 $r2)" $?
+
+  echo "34. Secure Boot, the storage proving the drive on another disk than the boot partition: asked every time"
+  laptop DMA-FQ; stick; second; sed -i '/sda2\|sdb1/d' "$R/blkid"; drive 1 sdb2; sb; key event0 28 1; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "boot=/dev/sda1 disk=/dev/sdb2 " && has "how=asked" &&
+    has "its boot partition /dev/sda1 is not on the disk of its storage /dev/sdb2: a start from there cannot be proven, and is asked for every time"
+  check "34 a storage on a disk of its own" $?
+
+  echo "35. The kernel is asked about partitions only (it reads one only with the PARTUUID of an entry), each once"
+  laptop DMA-FQ; stick; clone; nvme
+  printf '%s\n' '/dev/sda1: LABEL="LIBREELEC" UUID="2611-1611" TYPE="vfat"' '/dev/sda2: LABEL="STORAGE" UUID="x" TYPE="ext4"' >> "$R/blkid"
+  mkdir -p "$R/sys/class/block/sda" "$R/sys/class/block/nvme0n1"; echo 8:90 > "$R/sys/class/block/sda/dev"
+  echo 259:0 > "$R/sys/class/block/nvme0n1/dev"
+  drive 1 sda2; echo now > "$R/when"
+  run "$G"
+  q=$(sed -n 's/^check //p' "$R/drive-orders" | sort | tr '\n' ' ')
+  w=$(for p in "$R"/sys/class/block/*; do [ -e "$p/partition" ] && cat "$p/dev"; done | sort | tr '\n' ' ')
+  has "returned 0" && [ -n "$q" ] && [ "$q" = "$w" ] && [ "$(sed -n 's/^check //p' "$R/drive-orders" | sort | uniq -d)" = "" ]
+  check "35 partitions only, once each ($q)" $?
 }
 
 echo "init: $INIT"
@@ -723,6 +892,16 @@ mutation 37 "a partition that the firmware does not name goes without waiting" '
 mutation 38 "a disk on USB goes without waiting" '/^    \*\/usb\[0-9\]\*) return 1 ;;$/d'
 mutation 39 "a disk with removable media goes without waiting" 's/^    sd\*) \[ "\$(cat "\$HADES_BOOT_SYS\/block\/\$d\/removable" 2>\/dev\/null)" = 0 \] ;;$/    sd*) return 0 ;;/'
 mutation 40 "a storage on another disk taken without waiting" '/^hades_storage_on_flash_disk() {$/,/^}$/s/^    \[ "\$(hades_disk_of_part "\$d")" = "\$fd" \] \&\& /    true \&\& /'
+mutation 41 "the drive that proves its secret not taken at once" 's/^        \[ "\$HADES_DRIVE_ALL" = "\$HADES_STORAGE_DEV" \] \&\& { fast=drive; break; }$/        :/'
+mutation 42 "the other partitions of the PC not looked at before" 's/^        \[ "\$HADES_DRIVE_ALL" = "\$HADES_STORAGE_DEV" \] \&\& /        true \&\& /'
+mutation 43 "the drive that proves it not taken after the wait" 's/^  if \[ "\$fast" != drive \] \&\& ! { \[ -n "\$dsid" \] \&\& hades_drive_pick "\$dsid" "\$id"; }; then$/  if [ "$fast" != drive ]; then/'
+mutation 44 "two that prove it: the first taken" '/^hades_drive_pick() {$/,/^}$/s/^  \[ \$k = 1 \] || return 1$/  [ $k -ge 1 ] || return 1/'
+mutation 45 "a drive that proves nothing started without a yes" 's/^  if hades_drive_confirm "\$f" "\$s" "\$why"; then$/  if true; then/'
+mutation 46 "a key let go taken for a key pressed" 's/k = substr(\$0, i + 17, 8)$/k = substr($0, i + 17, 4) "baaa"/'
+mutation 47 "a boot partition on another disk than its storage taken as proven" 's/^    elif \[ "\$(hades_disk_of_part "\$f")" != "\$(hades_disk_of_part "\$s")" \]; then$/    elif false; then/'
+mutation 48 "Secure Boot not asked about" 's/^  if \[ "\$HADES_DRIVE_SB" != yes \] || \[ "\$HADES_DRIVE_N" = 0 \]; then$/  if true; then/'
+mutation 49 "a list without entries taken as one with entries" 's/^  if \[ "\$HADES_DRIVE_SB" != yes \] || \[ "\$HADES_DRIVE_N" = 0 \]; then$/  if [ "$HADES_DRIVE_SB" != yes ]; then/'
+mutation 50 "the kernel asked about whole disks too" 's/^    \[ -e "\$d\/partition" \] || continue$/    [ -e "$d\/dev" ] || continue/'
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }
 echo "FLASH FAILED: $TREE_FAILS check(s) of the init failed, $MUT_MISSED mutation(s) not caught"
