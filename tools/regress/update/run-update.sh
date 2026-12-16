@@ -7,9 +7,10 @@
 # back, and the copy of the settings before an update.
 #   client   the client (resources/lib/hades_update.py of LibreELEC-settings: the archive of the recipe with the tree's
 #            patches at --fuzz=0) with client_test.py, inside the system tree of the build folder (its Python and its
-#            pycryptodome); and the other way: without LibreELEC-settings-9200 and 9201 it must fail
-#   ui       Settings > LibreELEC > Updates (modules/updates.py) with ui_test.py, the same way; without 9200 and 9201 it
-#            must fail
+#            pycryptodome); and the other way: without LibreELEC-settings-9200 and 9201 (and 9610, which changes what
+#            9200 adds: the chain of the policy from the keys of the image, its anchor) it must fail
+#   ui       Settings > LibreELEC > Updates (modules/updates.py) with ui_test.py, the same way; without 9200, 9201 and
+#            9610 it must fail
 #   init     what the init of the initramfs adds to an update (init_test.sh, with the busybox of the initramfs of the
 #            build folder): every check, and each of its mutations caught; the init of REGRESS_UPDATE_BEFORE must fail
 #   channel  the root keys in the image (channel_test.sh on packages/sysutils/hades-update-channel); the package at
@@ -94,14 +95,15 @@ must_fail() {
   else echo "FAILED it does not fail: exit $e; $(rg_last "$1")"; fi
 }
 
-# the add-on of the tree, with and without 9200 and 9201, and <test> inside the system tree on each
+# the add-on of the tree, with and without the patches of the channel (WITHOUT), and <test> inside the system tree on each
+WITHOUT="9200 9201 9610"
 addon_stage() {
   local name=$1 test=$2 T=$RG_W/$1 kind L v why
   rg_fresh "$T"
   for kind in with without; do
     mkdir -p "$T/$kind"
     if [ $kind = with ]; then why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF")
-    else why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9200 9201); fi ||
+    else why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $WITHOUT); fi ||
       { rg_item "$name" FAILED "$why"; rg_rm "$T"; return 1; }
     cp "$HERE/$test" "$T/$kind/"
     mkdir -p "$T/$kind/ref" && cp "$HERE/ref/1.3.2/"* "$T/$kind/ref/"
@@ -111,7 +113,7 @@ addon_stage() {
   v=$(rg_pass "$RG_W/logs/$name-with.log" '^ALL PASSED$')
   rg_item "$name" "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$RG_W/logs/$name-with.log") checks"
   v=$(must_fail "$RG_W/logs/$name-without.log")
-  rg_item "$name.without" "$(rg_say "$v")" "without LibreELEC-settings-9200 and 9201: $(rg_rest "$v")"
+  rg_item "$name.without" "$(rg_say "$v")" "without LibreELEC-settings-${WITHOUT// /, }: $(rg_rest "$v")"
   rg_rm "$T"
 }
 stage_client() { addon_stage client client_test.py; }

@@ -12,11 +12,18 @@
 #   - hades_update_backup: the copy of the settings before the boot partition is written, with the room that
 #     hades_update_flash needs next as its reserve; off with "no"; a copy not made never stops the update;
 #   - hades_update_used: the approval and the yes to going back are used once (never through a link);
+#   - hades_update_gate and hades_sb_proof: what lowers the protection waits for a press (hades_confirm): "any", an
+#     update approved on the screen and going back to an older release; without the press, not installed, "any" goes
+#     back to asking and the approval and the yes are used; a signed update asks nothing;
+#   - hades_update_anchor: the policy of the root keys kept in the storage and its copy in the boot partition; where they
+#     differ, the client of the system decides, and only a new copy that it gives is written to the boot partition
+#     (writable for that alone); never through a link, not in a Live start; a boot step before check_update;
 #   - where check_update calls them: after check_is_compatible and before the signing for Secure Boot, and just before
 #     the boot partition is written; hades_update_used after the gate and after the proof of Secure Boot.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths
 # (/update, /sysroot, /tmp) moved under a folder of the test; hades_in_sysroot, StartProgress, StopProgress,
-# hades_update_say, hades_update_result and hades_sb_installed are stand-ins.
+# hades_update_say, hades_update_result, hades_update_fail, hades_sb_installed, hades_sb_say, hades_sb_fail,
+# hades_confirm and mount are stand-ins.
 # Usage: init_test.sh <busybox> <init>
 # Then each of its mutations (a copy of the init with one rule taken out) must fail at least one check: "mutation Mn
 # caught". Exit 0 when every check passes and every mutation is caught, 1 otherwise, 2 when the test could not run.
@@ -29,17 +36,20 @@ mkdir -p "$T/bb"
 for a in $("$BBI" --list); do ln -s "$BBI" "$T/bb/$a"; done
 R=$T/root
 CLIENT=/usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_update.pyc
+TARN=LibreELEC-Hades-2.0.1-Generic.x86_64.tar
+FNS="hades_update_used hades_update_incoming hades_update_backup hades_update_gate hades_sb_proof hades_update_anchor"
 
 # the functions of the init under test ($1) into $2, their absolute paths under $R; 1 when one is missing or a path of the
 # computer is left
 extract() {
   local fn
-  for fn in hades_update_used hades_update_incoming hades_update_backup; do
+  for fn in $FNS; do
     awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
   done | sed -e 's|\${f#/update}|${f#$R/update}|g' -e 's|/update/|$R/update/|g' -e 's|"/update\$|"$R/update$|g' \
              -e 's|/sysroot/|$R/sysroot/|g' -e 's|"/sysroot\$|"$R/sysroot$|g' -e 's|/tmp/|$R/tmp/|g' > "$2"
-  grep -q '^hades_update_used() {$' "$2" && grep -q '^hades_update_incoming() {$' "$2" &&
-    grep -q '^hades_update_backup() {$' "$2" || return 1
+  for fn in $FNS; do
+    grep -q "^$fn() {\$" "$2" || return 1
+  done
   ! grep -E '(^|[^R])/(update|sysroot|tmp)[/$"]' "$2" | grep -v '^ *#' | grep -q .
 }
 
@@ -51,14 +61,28 @@ HADES_UPDATE_STATE=\$R/storage/.cache/hades-update
 HADES_UPDATE_TRUST=\$R/storage/.hades-update
 HADES_UPDATE_CLIENT=$CLIENT
 UPDATE_ROOT=\$R/storage/.update
-UPDATE_FILENAME=\$UPDATE_ROOT/LibreELEC-Hades-2.0.1-Generic.x86_64.tar
+UPDATE_FILENAME=\$UPDATE_ROOT/$TARN
+UPDATE_TAR=\$UPDATE_ROOT/$TARN
+UPDATE_IMG_GZ=
+UPDATE_IMG=
+UPDATE_DIR=\$UPDATE_ROOT
+UPDATE_KERNEL=KERNEL
+UPDATE_SYSTEM=SYSTEM
+HADES_UPDATE_ANCHOR=\$R/flash/hades-update-anchor.json
+LIVE=\$(cat \$R/live 2>/dev/null)
+disk=LABEL=STORAGE
 OLD_KERNEL=1000
 OLD_SYSTEM=2000
 StartProgress() { echo "progress: \$*"; }
 StopProgress() { echo "stop: \$*"; }
 hades_update_say() { echo "\$1" >> \$R/kmsg; }
 hades_update_result() { echo "\$1 \$2 \$3" >> \$R/result; }
+hades_update_fail() { echo "\$1 \$2 \$3" >> \$R/result; }
 hades_sb_installed() { [ -f \$R/sb ]; }
+hades_sb_say() { echo "\$1" >> \$R/kmsg; }
+hades_sb_fail() { echo "sb-fail: \$1" >> \$R/result; }
+hades_confirm() { echo "\$1" >> \$R/asked; return \$(cat \$R/press); }
+mount() { echo "mount \$*" >> \$R/mounts; }
 hades_in_sysroot() {
   local out=\$1
   shift
@@ -66,6 +90,10 @@ hades_in_sysroot() {
   if [ -d "\$UPDATE_ROOT/.tmp/incoming" ]; then
     (cd "\$UPDATE_ROOT/.tmp/incoming" && /usr/bin/find . | /usr/bin/sort) > \$R/seen
     /usr/bin/wc -c < "\$UPDATE_ROOT/.tmp/incoming/usr/share/hades/update/release-serial" > \$R/serial-size 2>/dev/null
+  fi
+  if [ "\$4" = anchor ]; then
+    cat "\$5" > \$R/seen-in 2>/dev/null
+    [ -f \$R/anchor-new ] && cp \$R/anchor-new "\$6"
   fi
   cat \$R/answer >> "\$out"
   return \$(cat \$R/rc)
@@ -97,7 +125,8 @@ setup() {
     linkclient) rm -f "$R/update$CLIENT"; echo client > "$R/update/real.pyc"; ln -s "$R/update/real.pyc" "$R/update$CLIENT" ;;
     nopython) rm -f "$R/update/usr/bin/python3" ;;
   esac
-  echo 0 > "$R/rc"; : > "$R/answer"
+  mkdir -p "$R/flash"; : > "$R/storage/.update/$TARN"
+  echo 0 > "$R/rc"; : > "$R/answer"; echo 0 > "$R/press"
 }
 
 FAILS=0
@@ -165,6 +194,66 @@ checks() { # the checks, on the init $1
   setup; rm -rf "$R/storage/.hades-update"; mkdir -p "$R/other"; echo '{}' > "$R/other/rollback.json"
   ln -s "$R/other" "$R/storage/.hades-update"; harness hades_update_used
   ok $([ -e "$R/other/rollback.json" ]; echo $?) 'used: never through a link'
+  # --- hades_update_gate: what lowers the protection waits for a press
+  local signed="hades_update: $TARN is release 2.0.1 of the update channel of this system, as its signed manifest says"
+  local back="hades_update: $TARN is release 1.3.2 of the update channel of this system, as its signed manifest says; going back to an older release, with the yes of the person at the screen"
+  local approved="hades_update: $TARN is the update approved on this system (not signed by its update channel)"
+  local S=$R/storage/.cache/hades-update
+  setup; echo any > "$S/manual-updates"; harness hades_update_gate
+  ok $(has asked '("any", chosen in the settings)' && has out 'returned 0' && [ ! -f "$R/calls" ] &&
+       has kmsg 'allowed with a press'; echo $?) 'gate: "any" asks for a press; with it, installed without a check'
+  setup; echo any > "$S/manual-updates"; echo 1 > "$R/press"; harness hades_update_gate
+  ok $(has out 'returned 1' && [ ! -e "$S/manual-updates" ] && [ ! -f "$R/calls" ] && [ -f "$R/storage/.update/$TARN" ] &&
+       has result '^other 0 The update was not installed: nobody pressed'; echo $?) \
+    'gate: "any" without a press: not installed, left in the folder, and updates placed by hand are asked about again'
+  setup; echo "$signed" > "$R/answer"; harness hades_update_gate
+  ok $(has out 'returned 0' && [ ! -f "$R/asked" ] && has calls 'check-update'; echo $?) 'gate: a signed update, nothing asked'
+  setup; echo "$approved" > "$R/answer"; echo '{}' > "$S/approved-update.json"; harness hades_update_gate
+  ok $(has asked "install the update approved on the screen, which the update channel did not sign: $TARN\.\$" &&
+       has out 'returned 0' && [ ! -e "$S/approved-update.json" ]; echo $?) \
+    'gate: an update approved on the screen asks for a press; with it, installed and the approval used'
+  setup; echo "$approved" > "$R/answer"; echo '{}' > "$S/approved-update.json"; echo 1 > "$R/press"; harness hades_update_gate
+  ok $(has out 'returned 1' && [ ! -e "$S/approved-update.json" ] && [ -f "$R/storage/.update/$TARN" ] &&
+       has result '^other 0 The update was not installed: nobody pressed'; echo $?) \
+    'gate: approved, without a press: not installed, left in the folder, the approval used'
+  setup; echo "$back" > "$R/answer"; echo '{}' > "$R/storage/.hades-update/rollback.json"; echo 1 > "$R/press"
+  harness hades_update_gate
+  ok $(has asked "^go back to an older release: $TARN\.\$" && has out 'returned 1' &&
+       [ ! -e "$R/storage/.hades-update/rollback.json" ]; echo $?) \
+    'gate: going back asks for a press; without it, not installed and the yes used'
+  # --- hades_sb_proof: going back, with Secure Boot too
+  setup; : > "$R/sb"; echo "$back" > "$R/answer"; echo '{}' > "$R/storage/.hades-update/rollback.json"; echo 1 > "$R/press"
+  harness hades_sb_proof
+  ok $(has asked "^go back to an older release: $TARN\.\$" && has out 'returned 1' &&
+       [ ! -e "$R/storage/.hades-update/rollback.json" ] && has result '^sb-fail: nobody pressed'; echo $?) \
+    'Secure Boot: going back asks for a press; without it, not installed and the yes used'
+  setup; : > "$R/sb"; echo "$signed" > "$R/answer"; harness hades_sb_proof
+  ok $(has out 'returned 0' && [ ! -f "$R/asked" ] && has calls 'check-kept'; echo $?) 'Secure Boot: a newer release, nothing asked'
+  # --- hades_update_anchor: the policy kept and its copy in the boot partition
+  local P=$R/storage/.hades-update/policy.json A=$R/flash/hades-update-anchor.json
+  setup; echo P1 > "$P"; echo P1 > "$A"; harness hades_update_anchor
+  ok $([ ! -f "$R/calls" ] && [ ! -f "$R/mounts" ]; echo $?) 'anchor: the two the same, nothing asked and nothing written'
+  setup; echo P2 > "$P"; echo P1 > "$A"; echo P2 > "$R/anchor-new"
+  echo 'hades_update: policy 2 anchored in the boot partition' > "$R/answer"; harness hades_update_anchor
+  ok $(has calls "anchor $R/storage/.hades-update/.anchor-in $R/storage/.hades-update/.anchor-out\$" && has seen-in '^P1$'
+       echo $?) 'anchor: they differ: the client of the system asked, with what the boot partition holds'
+  ok $(has flash/hades-update-anchor.json '^P2$' && has mounts 'remount,rw' && has mounts 'remount,ro' &&
+       has kmsg 'policy 2 anchored'; echo $?) 'anchor: the new copy written to the boot partition, writable for that alone, and said'
+  ok $([ ! -e "$R/storage/.hades-update/.anchor-in" ] && [ ! -e "$R/storage/.hades-update/.anchor-out" ] &&
+       [ ! -e "$A.new" ]; echo $?) 'anchor: nothing left behind'
+  setup; echo P0 > "$P"; echo P1 > "$A"
+  echo 'hades_update: the policy kept was not taken (policy 0 is older than policy 1): policy 1 put back from the boot partition' > "$R/answer"
+  harness hades_update_anchor
+  ok $(has flash/hades-update-anchor.json '^P1$' && [ ! -f "$R/mounts" ] && has kmsg 'put back'; echo $?) \
+    'anchor: no new copy from the client, the boot partition not written'
+  setup; rm -rf "$R/storage/.hades-update"; ln -s "$R/tmp" "$R/storage/.hades-update"; echo P1 > "$A"
+  harness hades_update_anchor
+  ok $([ ! -f "$R/calls" ]; echo $?) 'anchor: never through a link'
+  setup; echo yes > "$R/live"; echo P2 > "$P"; echo P1 > "$A"; harness hades_update_anchor
+  ok $([ ! -f "$R/calls" ]; echo $?) 'anchor: not in a Live start'
+  ok $(awk '/^for BOOT_STEP in/ {on = 1} on && /^    hide_from_usb \\$/ {h = NR} on && /^    hades_update_anchor \\$/ {a = NR}
+            on && /^    check_update \\$/ {c = NR} END {exit !(h && a && c && h < a && a < c)}' "$1"; echo $?) \
+    'anchor: a boot step once the disks are hidden, before check_update'
   # --- where check_update calls them
   local body
   body=$(awk '/^check_update\(\) \{$/ {on = 1} on {print NR": "$0} on && /^}$/ {exit}' "$1")
@@ -212,6 +301,15 @@ M8|s/^  if ! hades_update_incoming; then$/  if false; then/
 M9|s/bs=65536 count=1/bs=65536 count=4/
 M10|s/^  \[ -L "\$HADES_UPDATE_TRUST" \] || rm -f/  rm -f/
 M11|s/\[ ! -L "\/update\$HADES_UPDATE_CLIENT" \]/true/
+M12|s/^    if hades_confirm "install the update placed/    if true || hades_confirm "install the update placed/
+M13|s/^    rm -f "\$HADES_UPDATE_STATE\/manual-updates"$/    :/
+M14|s/^      if ! hades_confirm "\$what"; then$/      if false; then/
+M15|s/^    elif grep -q '^hades_update: \.\* is the update approved on this system' "\$log"; then$/    elif false; then/
+M16|s/^       ! hades_confirm "go back to an older release/       false \&\& ! hades_confirm "go back to an older release/
+M17|s/^  \[ -L "\$HADES_UPDATE_TRUST" \] \&\& return 0$/  :/
+M18|/^    hades_update_anchor \\$/d
+M19|s/^  if \[ -f "\$kept" \] \&\& \[ -f "\$HADES_UPDATE_ANCHOR" \] \&\& \[ "\$(md5sum/  if false \&\& [ "$(md5sum/
+M20|/^hades_update_anchor() {$/,/^}$/s/^  \[ "\$LIVE" = "yes" \] \&\& return 0$/  :/
 MUT
 echo "$CAUGHT of $N mutations caught"
 [ $rc = 0 ] && [ $CAUGHT = $N ] && exit 0

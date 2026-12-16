@@ -104,6 +104,9 @@
 #                (LibreELEC-settings-9540, with stand-ins for Kodi: internal_write_settings_test.py, which also reads
 #                where /usr/lib/udevil/internal-mount of the tree leaves why a partition is read-only) on the add-on of
 #                the recipe, and the same with 9540 reversed, which must fail
+#   sealsettings (2.0) the seal in the LibreELEC settings add-on (LibreELEC-settings-9611, with stand-ins for Kodi:
+#                seal_settings_test.py, which also reads the names and words of the requests and results in the init
+#                of the tree) on the add-on of the recipe, and the same with 9611 reversed, which must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -112,6 +115,7 @@
 #                                                              scripts netwait notreturned afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone wifips internalwrite
+#                                                              sealsettings
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -702,4 +706,27 @@ stage_internalwrite() {
   rg_rm $S/without
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite" "$@"
+# (2.0) the seal in the settings add-on (seal_settings_test.py, with stand-ins for Kodi, and the init of the tree for the
+# requests it takes and the results it leaves), and the same without 9611
+stage_sealsettings() {
+  local L v T=$RG_W/le-sealsettings S=$RG_W/sealsettings I=packages/sysutils/busybox/scripts/init
+  rg_le_tree "$T" $I
+  rg_fresh $S/src
+  if [ ! -f "$T/$I" ]; then
+    rg_item seal-settings FAILED "no init at $REGRESS_LE_REF"; return 1
+  fi
+  addon_of_recipe $S/src seal-settings || return 1
+  L=$RG_W/logs/seal-settings.log
+  rg_log "$L" python3 -I "$HERE/seal_settings_test.py" $S/src "$T/$I"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item seal-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9611 $S/without; then
+    L=$RG_W/logs/seal-settings.without-9611.log
+    rg_log "$L" python3 -I "$HERE/seal_settings_test.py" $S/without "$T/$I"
+    [ "$(rg_exit $L)" != 0 ] && rg_item seal-settings.without-9611 PASSED "it fails without 9611: $(rg_last $L | cut -c1-120)" ||
+      rg_item seal-settings.without-9611 FAILED "it passes without 9611"
+  else rg_item seal-settings.without-9611 FAILED "it does not reverse"; fi
+  rg_rm $S/without
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings" "$@"

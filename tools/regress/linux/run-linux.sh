@@ -38,9 +38,16 @@
 #           the tunnel through each input path of amdgpu.dvbridge_dce_input, the way out, the InfoFrames, the read back,
 #           the CRC and the checks of amdgpu_dm. And the other way: each mutation of dce/mutate.py, on a copy of the
 #           source, caught by the ordinary scenarios or by the checks of the tunnel.
+#   sealrules  the seal of the disk of the system (hades_seal_rules.h, made by linux-9820 and read by 9820 to 9823): the
+#           header, which only the patches make, from every part of them for it in the order of scripts/unpack and with
+#           -F0, built on the host with a test (seal_rules_test.c) of what may still reach a sealed disk (SCSI, ATA, NVMe and MMC
+#           commands, usbfs, control transfers and drivers of its USB device), the EFI variables that may be written,
+#           the changes on the boot partition, the openings and bios of a block device and the partitions of the system;
+#           what is let through is checked as well as what is kept out. And the other way: one mutant for each check
+#           marked "seal-check:" in the header (seal_rules.py), built in place of it, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, lspconls and dcetunnel; pconpolicy
-# and pconcommon need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, lspconls and dcetunnel; pconpolicy,
+# pconcommon and sealrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -305,4 +312,49 @@ stage_dcetunnel() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus pconpolicy pconcommon lspconls dcetunnel" "$@"
+# seal_run <header> <exe>: the test of the rules of the seal built against a header (a shim of linux/types.h), and run
+seal_run() {
+  local inc=$RG_W/seal/inc
+  mkdir -p "$inc/linux" || return 1
+  printf '#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\ntypedef uint8_t u8;\ntypedef uint16_t u16;\ntypedef uint32_t u32;\ntypedef uint64_t u64;\n' > "$inc/linux/types.h"
+  gcc -std=gnu11 -O0 -Wall -Wextra -Werror -Wno-unused-parameter -include linux/types.h -I"$inc" "-DRULES_H=\"$1\"" \
+    -o "$2" "$HERE/seal_rules_test.c" && "$2"
+}
+
+stage_sealrules() {
+  local T=$RG_W/le D=$RG_W/seal L m n made total=0 caught=0 missed=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item sealrules FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  rg_fresh "$D" "$D/mutants"
+  L=$RG_W/logs/sealrules.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/seal_rules.py" header "$D/hades_seal_rules.h"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/sealrules-test.log && rg_log "$L" seal_run "$D/hades_seal_rules.h" "$D/test"
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^seal rules: [0-9]* checks, 0 failed$' "$L"; then
+    rg_item sealrules PASSED "$(grep -a -m1 '^header:' "$RG_W/logs/sealrules.log"); $(grep -a -m1 '^seal rules:' "$L")"
+  else
+    rg_item sealrules FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED|no patch)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant of the header made, and caught by a check of the test (not by its build)
+  L=$RG_W/logs/sealrules-mutants.log
+  rg_log "$L" $RG_PY "$HERE/seal_rules.py" mutants "$D/hades_seal_rules.h" "$D/mutants"
+  made=$(grep -a -c '^mutant ' "$L")
+  for m in "$D"/mutants/*.h; do
+    [ -e "$m" ] || continue
+    n=$(basename "$m" .h)
+    total=$((total + 1))
+    if ! seal_run "$m" "$D/mutants/$n" > "$D/mutants/$n.log" 2>&1 && grep -a -q '^FAILED line' "$D/mutants/$n.log"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED line' "$D/mutants/$n.log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n: $(tail -n 1 "$D/mutants/$n.log")" >> "$L"
+    fi
+  done
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$made" -ge 29 ] && [ "$total" = "$made" ] && [ "$caught" = "$total" ]; then
+    rg_item sealrules.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item sealrules.mutants FAILED "exit $(rg_exit "$L"); made $made, built $total, caught $caught; not caught:${missed:- none}; $(grep -a '^MUTANT' "$L" | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$D"
+}
+
+rg_main "dcnhdr10plus pconpolicy pconcommon lspconls dcetunnel sealrules" "$@"

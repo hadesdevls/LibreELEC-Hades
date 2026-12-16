@@ -2,8 +2,9 @@
 # Copyright (C) 2026 LibreELEC Hades
 #
 # Test of the client of the update channel (resources/lib/hades_update.py of the LibreELEC settings add-on) on what 2.0
-# adds to it: the policy of the root keys (taken, kept, rotated, never lowered), the keys that it puts in place of the
-# image's, the floor and the revoked releases, the signed list of releases and what it offers, the proofs kept next to a
+# adds to it: the policy of the root keys (taken, kept as a chain that holds together from the root keys of the image,
+# rotated, never lowered, and its copy in the boot partition that the init keeps: anchor), the keys that it puts in
+# place of the image's, the floor and the revoked releases, the signed list of releases and what it offers, the proofs kept next to a
 # file, going back with the consent of the person at the screen (and the hold that keeps automatic updates from
 # installing the release left again), what the init checks of the system of an update
 # (check_incoming), the copy of the settings before an update (backup) and the manifest serial kept where no restore
@@ -214,7 +215,8 @@ check('trust: the release keys of the policy in place of the image\'s', set(t.ke
 check('trust: without root keys in the image, the policy kept is not used', hu.trust(hu.read_channel(CN), TD).policy is None)
 # damaged: the policy kept with other bytes
 k = json.load(open(os.path.join(TD, 'policy.json')))
-bad = dict(k, data=base64.b64encode(policy(1, 'c', 'a')[0]).decode())
+check('policy: kept as a chain of one policy', k.get('format') == 'hades-update-kept-2' and len(k.get('chain', [])) == 1, k)
+bad = dict(k, chain=[dict(k['chain'][0], data=base64.b64encode(policy(1, 'c', 'a')[0]).decode())])
 TDB = fresh('trust-bad')
 with open(os.path.join(TDB, 'policy.json'), 'w') as f:
     json.dump(bad, f)
@@ -223,7 +225,7 @@ check('trust: a policy kept that its signature does not match is not taken (and 
       and set(tb.keys) == {kid('a'), kid('b')} and tb.note and 'not one' in tb.note, tb.note)
 
 # newer, older, the same; never lower
-stored = hu.stored_policy(TD)
+stored = hu.stored_policy(TD, ch.roots)
 raises('policy: older than the one taken', hu.Untrusted, hu.accept_policy, *policy(1, 'c', 'a', floor=1030299), ch,
        stored=hu.parse_policy(*policy(2, 'c', 'b', floor=1030299)), contains='older')
 check('policy: the same one again changes nothing', hu.accept_policy(d, s, ch, stored) is stored)
@@ -280,6 +282,141 @@ check('update_policy: a lower floor is not taken, the one kept stays', t2c.polic
 SERVED[base + 'hades-policy.json'] = hu.Transient('cut')
 t2d, note = hu.update_policy(ch, TD2)
 check('update_policy: a cut leaves the trust as it was', t2d.policy.serial == 1 and 'not taken' in (note or ''), note)
+
+# ---- the policy kept holds together from the root keys of the image: a program that writes the storage cannot choose
+# what this system trusts; and its copy in the boot partition, for the init (anchor)
+
+
+def kept_file(folder, pairs, fmt='hades-update-kept-2'):
+    os.makedirs(folder, exist_ok=True)
+    links = [{'data': base64.b64encode(x).decode(), 'signature': base64.b64encode(y).decode()} for x, y in pairs]
+    obj = dict(links[0], format=fmt) if fmt == 'hades-update-kept-1' else {'format': fmt, 'chain': links}
+    path = os.path.join(folder, 'policy.json')
+    with open(path, 'w') as f:
+        json.dump(obj, f)
+    return path
+
+
+def chain_serials(folder):
+    k = json.load(open(os.path.join(folder, 'policy.json')))
+    return [json.loads(base64.b64decode(x['data']))['serial'] for x in k['chain']]
+
+
+self_signed = policy(9, 'd', 'e', signers='d')
+TDS = fresh('trust-self')
+kept_file(TDS, [self_signed])
+ts = hu.trust(ch, TDS)
+check('chain: a policy written into the storage, signed by a root key of its own, is not taken (and said)',
+      ts.policy is None and set(ts.keys) == {kid('a'), kid('b')} and 'no policy kept is signed by a root key of this image'
+      in (ts.note or ''),
+      ts.note)
+TDS1 = fresh('trust-self1')
+kept_file(TDS1, [self_signed], 'hades-update-kept-1')
+check('chain: nor in the format of before 2.0', hu.trust(ch, TDS1).policy is None)
+TDS2 = fresh('trust-self2')
+kept_file(TDS2, [policy(1, 'c', 'b'), self_signed])
+check('chain: nor after a policy of the channel', hu.trust(ch, TDS2).policy is None)
+TD1 = fresh('trust-kept1')
+kept_file(TD1, [policy(1, 'c', 'b', floor=1030299)], 'hades-update-kept-1')
+check('chain: a policy kept before 2.0 (one policy) is read', hu.stored_policy(TD1, ch.roots).serial == 1)
+raises('chain: without the root keys of the image, no policy kept is taken', hu.ChannelError, hu.stored_policy, TD1,
+       contains='trusts no root key')
+TDR = fresh('trust-rot')
+p1 = hu.accept_policy(*policy(1, 'c', 'b'), ch)
+hu.keep_policy(p1, TDR, ch.roots)
+p5 = hu.accept_policy(*policy(5, 'd', 'b', signers='cd'), ch, stored=p1)
+hu.keep_policy(p5, TDR, ch.roots)
+p6 = hu.accept_policy(*policy(6, 'd', 'a', signers='d'), ch, stored=p5)
+hu.keep_policy(p6, TDR, ch.roots)
+check('chain: a rotation of the root key kept from the newest policy that the root key of the image signs',
+      chain_serials(TDR) == [5, 6] and hu.stored_policy(TDR, ch.roots).serial == 6
+      and set(hu.trust(ch, TDR).keys) == {kid('a')}, chain_serials(TDR))
+p7 = hu.accept_policy(*policy(7, 'e', 'b', signers='de'), ch, stored=p6)
+hu.keep_policy(p7, TDR, ch.roots)
+p8 = hu.accept_policy(*policy(8, 'e', 'b', signers='e'), ch, stored=p7)
+hu.keep_policy(p8, TDR, ch.roots)
+p9 = hu.accept_policy(*policy(9, 'e', 'b', signers='e'), ch, stored=p8)
+hu.keep_policy(p9, TDR, ch.roots)
+check('chain: only the policies that the next one needs are kept (it grows with the root keys, not each policy)',
+      chain_serials(TDR) == [5, 7, 9] and hu.stored_policy(TDR, ch.roots).serial == 9, chain_serials(TDR))
+K9 = open(os.path.join(TDR, 'policy.json'), 'rb').read()
+CE = hu.read_channel(channel_dir('ce', 2000099, [b64('a'), b64('b')], [b64('e')]))
+check('chain: an image that brings the new root key starts from the newest policy that it signs',
+      hu.stored_policy(TDR, CE.roots).serial == 9)
+kk = json.load(open(os.path.join(TDR, 'policy.json')))
+TDG = fresh('trust-gap')
+with open(os.path.join(TDG, 'policy.json'), 'w') as f:
+    json.dump(dict(kk, chain=[kk['chain'][0], kk['chain'][2]]), f)
+tg = hu.trust(ch, TDG)
+check('chain: a policy taken out of the chain, not taken (and said)', tg.policy is None and tg.note, tg.note)
+TDL = fresh('trust-long')
+with open(os.path.join(TDL, 'policy.json'), 'w') as f:
+    json.dump(dict(kk, chain=kk['chain'] * 6), f)
+check('chain: more policies than a chain holds, not taken', hu.trust(ch, TDL).policy is None)
+
+# the copy in the boot partition (anchor_in: what the init copied of it; anchor_out: the new copy for it)
+AIN, AOUT, TDA = os.path.join(T, 'anchor-in.json'), os.path.join(T, 'anchor-out.json'), os.path.join(T, 'trust-anchor')
+
+
+def anchor_case(kept, copy):
+    for x in (AIN, AOUT):
+        if os.path.exists(x):
+            os.remove(x)
+    shutil.rmtree(TDA, ignore_errors=True)
+    os.makedirs(TDA)
+    if isinstance(kept, bytes):
+        with open(os.path.join(TDA, 'policy.json'), 'wb') as f:
+            f.write(kept)
+    elif kept is not None:
+        kept_file(TDA, kept)
+    if isinstance(copy, bytes):
+        with open(AIN, 'wb') as f:
+            f.write(copy)
+    elif copy is not None:
+        kept_file(T, copy)
+        os.replace(os.path.join(T, 'policy.json'), AIN)
+    return hu.anchor(AIN, AOUT, C20, TDA)
+
+
+def kept_now():
+    try:
+        return open(os.path.join(TDA, 'policy.json'), 'rb').read()
+    except FileNotFoundError:
+        return None
+
+
+said = anchor_case(K9, None)
+check('anchor: no copy yet, the policy kept becomes the copy', said == 'policy 9 anchored in the boot partition'
+      and open(AOUT, 'rb').read() == K9, said)
+said = anchor_case([policy(1, 'c', 'b')], K9)
+check('anchor: an older policy kept is not taken, the copy put back', 'policy 1 is older than policy 9' in said
+      and 'put back' in said and kept_now() == K9 and not os.path.exists(AOUT), said)
+said = anchor_case(None, K9)
+check('anchor: no policy kept, the copy put back', 'there is none' in said and kept_now() == K9, said)
+said = anchor_case([self_signed], K9)
+check('anchor: a policy kept that the channel did not sign, the copy put back',
+      'no policy kept is signed by a root key of this image' in said and kept_now() == K9, said)
+said = anchor_case([policy(9, 'c', 'a')], K9)
+check('anchor: another policy with the serial of the copy, the copy put back', 'another policy' in said
+      and kept_now() == K9, said)
+FLOOR = [policy(3, 'c', 'b', floor=2000099, revoked=[2000199])]
+said = anchor_case([policy(4, 'c', 'b', floor=1000099, revoked=[2000199])], FLOOR)
+check('anchor: a lower floor, the copy put back', 'lowers the floor' in said and kept_now() == open(AIN, 'rb').read(), said)
+said = anchor_case([policy(4, 'c', 'b', floor=2000099)], FLOOR)
+check('anchor: a revocation taken back, the copy put back', 'takes back' in said and kept_now() == open(AIN, 'rb').read(), said)
+TDN = fresh('trust-newer')
+with open(os.path.join(TDN, 'policy.json'), 'wb') as f:
+    f.write(K9)
+hu.keep_policy(hu.accept_policy(*policy(10, 'e', 'b', floor=1030299, signers='e'), ch, stored=p9), TDN, ch.roots)
+K10 = open(os.path.join(TDN, 'policy.json'), 'rb').read()
+said = anchor_case(K10, K9)
+check('anchor: a newer policy that the channel signed becomes the copy', said == 'policy 10 anchored in the boot partition'
+      and open(AOUT, 'rb').read() == K10 and kept_now() == K10, said)
+said = anchor_case(K9, [self_signed])
+check('anchor: a copy that is not one is made again from the policy kept', 'policy 9 anchored' in said
+      and 'the copy there was not one' in said and open(AOUT, 'rb').read() == K9, said)
+said = hu.anchor(AIN, AOUT, CN, TDA)
+check('anchor: an image without root keys, nothing to anchor', said.startswith('nothing to anchor'), said)
 
 # ---- what the policy changes in a manifest: the keys, the floor, the revocations
 now = hu.parse_time('2026-12-21T00:00:00Z')
@@ -372,6 +509,9 @@ def placed_tar(folder, version, serial, proof='list', min_serial=1000099, signer
 U = fresh('update1')
 tarp, e = placed_tar(U, '2.0.1', 2000199)
 check('kept: a newer release from the list', hu.check_kept(U, tarp, C20, OSR, trust_dir=TDK) == '2.0.1')
+B = []
+check('kept: a newer release is not going back (nothing for the init to ask)',
+      hu.check_kept(U, tarp, C20, OSR, trust_dir=TDK, back=B) == '2.0.1' and B == [], B)
 U = fresh('update2')
 tarp, e = placed_tar(U, '1.3.2', 1030299)
 raises('kept: an older release from the list, without the yes at the screen', hu.ChannelError, hu.check_kept, U, tarp,
@@ -381,6 +521,9 @@ raises('kept: an older release, with a yes for other bytes', hu.ChannelError, hu
        trust_dir=TDK, contains='needs the yes')
 hu.consent_rollback(e, TDK)
 check('kept: an older release, with the yes for that file', hu.check_kept(U, tarp, C20, OSR, trust_dir=TDK) == '1.3.2')
+B = []
+check('kept: going back is told to the init (it asks for a press)',
+      hu.check_kept(U, tarp, C20, OSR, trust_dir=TDK, back=B) == '1.3.2' and B == ['1.3.2'], B)
 check('kept: the yes is in the trust folder, for its owner only',
       (os.stat(os.path.join(TDK, 'rollback.json')).st_mode & 0o777) == 0o600)
 U = fresh('update3')
@@ -579,6 +722,38 @@ check('command line: check-incoming refuses a signed update without the client (
 check('command line: check-incoming takes one that keeps the channel (exit 0)', rc2 == 0, out)
 check('command line: an approved one without a channel is installed, with a warning (exit 0)', rc3 == 0
       and 'hades_update: warning: ' in out and 'installed anyway' in out, out)
+
+# going back said at the end of the last line of check-kept and check-update (the init asks for a press then); anchor
+real_ck = hu.check_kept
+hu.check_kept = lambda folder, tar, *a, back=None, **kw: real_ck(folder, tar, C20, OSR, trust_dir=TDK, back=back)
+UB, UN = fresh('cli-back'), fresh('cli-newer')
+tarb, eb = placed_tar(UB, '1.3.2', 1030299)
+tarn, _ = placed_tar(UN, '2.0.1', 2000199)
+NOT_A_FOLDER = os.path.join(T, 'os-release', 'x.json')
+outs = []
+for args in (['check-kept', UB, tarb], ['check-update', UB, os.path.join(UB, 'none.json'), tarb], ['check-kept', UN, tarn],
+             ['check-update', UN, os.path.join(UN, 'none.json'), tarn], ['anchor', AIN, AOUT], ['anchor', AIN, NOT_A_FOLDER]):
+    buf = io.StringIO()
+    hu.consent_rollback(eb, TDK)
+    hu.CHANNEL_DIR, hu.TRUST_DIR = C20, TDK
+    try:
+        sys.stdout = buf
+        rc = hu.main(['hu'] + args)
+    finally:
+        sys.stdout = real_stdout
+        hu.CHANNEL_DIR, hu.TRUST_DIR = real_cd, real_td
+    outs.append((rc, buf.getvalue().strip().splitlines()[-1] if buf.getvalue().strip() else ''))
+hu.check_kept = real_ck
+hu.forget_rollback(TDK)
+GB = '; going back to an older release, with the yes of the person at the screen'
+check('command line: check-kept says going back at the end of its last line', outs[0][0] == 0 and outs[0][1].endswith(GB), outs[0])
+check('command line: check-update too', outs[1][0] == 0 and outs[1][1].endswith(GB), outs[1])
+check('command line: a newer release, not', outs[2][0] == 0 and outs[3][0] == 0 and 'going back' not in outs[2][1] + outs[3][1],
+      outs[2:4])
+check('command line: anchor (exit 0, what it did on its last line)', outs[4][0] == 0
+      and outs[4][1].startswith('hades_update: policy ') and 'anchored' in outs[4][1], outs[4])
+check('command line: anchor that cannot write the new copy (exit 1)', outs[5][0] == 1
+      and 'could not be anchored' in outs[5][1], outs[5])
 
 hu.fetch = real_fetch
 shutil.rmtree(T, ignore_errors=True)
