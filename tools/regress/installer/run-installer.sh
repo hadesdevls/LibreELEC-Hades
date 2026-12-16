@@ -1,0 +1,107 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# run-installer.sh: the installer for Linux (tools/hades-installer-linux) of the tree at REGRESS_LE_REF.
+#   host     its self-test (--selftest) with the Python of the host: Ed25519 (RFC 8032), the signed SHA256SUMS with the
+#            vectors of the installer for Windows, the policy of the root keys and the list of releases, the update file
+#            placed in the storage of a drive, the disks that may be written, the write itself into a file, the download
+#   image    the same self-test with the Python of the image (the system tree of REGRESS_LE_BUILD), in a namespace of
+#            its own; NOT-RUN without REGRESS_LE_BUILD
+#   outside  installer_test.py: OpenSSL both ways, its keys against those of the tree and of the installer for Windows,
+#            and Python 3.8 (its grammar, and no call of the standard library that is newer)
+#   mutants  each mutant of mutants/ (a check taken out of the installer) must fail the self-test, with the number of
+#            failed checks written in it
+# The installer writes nothing outside the folder of its self-test, and the tests no drive. In QEMU against an image
+# (installer_qemu.sh, not a stage): it writes a USB drive that is then started, and updates it.
+# usage: run-installer.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
+# Writes only under $REGRESS_WORK/installer.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/../lib/regress.sh"
+rg_init installer
+SCRIPT=tools/hades-installer-linux/LibreELEC-Hades-Installer.py
+
+# the installer of the tree at REGRESS_LE_REF into <dest>/inst.py
+take() {
+  mkdir -p "$1"
+  git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$SCRIPT" > "$1/inst.py" || { echo "no $SCRIPT at $REGRESS_LE_REF"; return 1; }
+}
+
+stage_host() {
+  local T=$RG_W/host v
+  rg_fresh "$T"
+  take "$T" || { rg_item host FAILED "no installer"; return 1; }
+  rg_log "$RG_W/logs/host.log" $RG_PY "$T/inst.py" --selftest "$T/st"
+  v=$(rg_pass "$RG_W/logs/host.log" '^ALL PASSED$')
+  rg_item host "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$RG_W/logs/host.log") checks, $(python3 -V)"
+  rg_rm "$T"
+}
+
+# in_image <folder with run.sh>: run.sh by the shell of the image, inside its system tree (a user and mount namespace of
+# its own, no privilege; the tree read only, the folder at /storage)
+in_image() {
+  local s=$REGRESS_LE_BUILD/image/system r rc
+  [ -x "$s/usr/bin/python3" ] && [ -d "$s/storage" ] || { echo "no system tree with python3 in $s"; return 2; }
+  r=$(mktemp -d)
+  unshare --user --map-root-user --mount bash -c '
+    set -e
+    mount --rbind "$1" "$3"
+    mount --rbind /dev "$3/dev"
+    mount --rbind /proc "$3/proc"
+    mount --bind "$2" "$3/storage"
+    mount -o remount,bind,ro "$3"
+    exec chroot "$3" /bin/sh /storage/run.sh
+  ' bash "$s" "$1" "$r"
+  rc=$?
+  rmdir "$r" 2> /dev/null
+  return $rc
+}
+
+stage_image() {
+  local T=$RG_W/image v
+  if [ -z "${REGRESS_LE_BUILD:-}" ]; then rg_item image NOT-RUN "REGRESS_LE_BUILD is not set"; return 0; fi
+  rg_fresh "$T"
+  take "$T" || { rg_item image FAILED "no installer"; return 1; }
+  echo 'cd /storage && /usr/bin/python3 -I -B /storage/inst.py --selftest /storage/st' > "$T/run.sh"
+  rg_log "$RG_W/logs/image.log" in_image "$T"
+  v=$(rg_pass "$RG_W/logs/image.log" '^ALL PASSED$')
+  rg_item image "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -o 'Python [0-9.]*' "$RG_W/logs/image.log" | tail -n 1) of the image"
+  rg_rm "$T"
+}
+
+stage_outside() {
+  local T=$RG_W/outside v
+  rg_fresh "$T/keys"
+  take "$T" || { rg_item outside FAILED "no installer"; return 1; }
+  git -C "$REGRESS_LE_GIT" archive "$REGRESS_LE_REF" packages/sysutils/hades-update-channel/keys \
+    packages/sysutils/hades-update-channel/roots tools/hades-installer/Signature.cs tools/hades-installer/Download.cs |
+    tar -x -C "$T/keys" &&
+    mv "$T/keys/packages/sysutils/hades-update-channel/keys" "$T/keys/packages/sysutils/hades-update-channel/roots" \
+      "$T/keys/tools/hades-installer/Signature.cs" "$T/keys/tools/hades-installer/Download.cs" "$T/keys/" ||
+    { rg_item outside FAILED "no keys of the update channel at $REGRESS_LE_REF"; return 1; }
+  rg_log "$RG_W/logs/outside.log" $RG_PY "$HERE/installer_test.py" "$T/inst.py" "$T/work" "$T/keys"
+  v=$(rg_pass "$RG_W/logs/outside.log" '^ALL PASSED$')
+  rg_item outside "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$RG_W/logs/outside.log") checks, $(openssl version | cut -d' ' -f1-2)"
+  rg_rm "$T"
+}
+
+stage_mutants() {
+  local T=$RG_W/mutants m n v
+  rg_fresh "$T"
+  take "$T" || { rg_item mutants FAILED "no installer"; return 1; }
+  for m in "$HERE"/mutants/*.py; do
+    n=$(basename "$m" .py)
+    mkdir -p "$T/$n"
+    cp "$T/inst.py" "$T/$n/inst.py"
+    rg_edit "$T/$n/inst.py" "$m" > "$RG_W/logs/mutant-$n.log" 2>&1 ||
+      { rg_item "mutant.$n" FAILED "the mutant does not apply: $(tail -n 1 "$RG_W/logs/mutant-$n.log")"; continue; }
+    rg_log "$RG_W/logs/mutant-$n.log" $RG_PY "$T/$n/inst.py" --selftest "$T/$n/st"
+    # (the number of failed checks that the mutant makes, measured when it was written: "# fails: <n>" in it)
+    v=$(rg_fails "$RG_W/logs/mutant-$n.log" "$(sed -n 's/^# fails: //p' "$m" | head -n 1)" '^FAIL: ')
+    rg_item "mutant.$n" "$(rg_say "$v")" "$(sed -n 's/^# //p' "$m" | head -n 1): $(rg_rest "$v"); $(grep -a -m1 '^FAIL: ' "$RG_W/logs/mutant-$n.log" | cut -c1-120)"
+  done
+  rg_rm "$T"
+}
+
+rg_main "host image outside mutants" "$@"

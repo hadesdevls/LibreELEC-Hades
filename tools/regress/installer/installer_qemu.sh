@@ -1,0 +1,236 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# installer_qemu.sh <build>: the installer for Linux of the tree (tools/hades-installer-linux) in QEMU, against the
+# image of a build (<build> = the path of its files without the extension: <build>.img.gz, .kernel and .tar). No disk of
+# this PC is touched: the drives are files in the work folder.
+#   A  LibreELEC Hades started from a virtual disk (virtio, the disk of the system), with a second one (virtio) that
+#      holds the installer, the image and the update file, and an empty USB drive of 4 GiB (usb-storage on an EHCI
+#      controller: on qemu-xhci, the OVMF_CODE_4M of Ubuntu 26.04 answered "Not Found" for the same drive). The
+#      installer, in it: the list of the drives; a write refused to the disk of the system and to that of the image; one
+#      cancelled by a wrong name; the write to the USB drive, and what it holds read back by the shell against the
+#      image; an update of the drive that has never started (no room yet: refused, with why). Automount is off in this
+#      start, so that nothing but the installer touches the drive.
+#   B  the USB drive started alone, by the UEFI firmware (OVMF, its variables in the work folder): its first start
+#      makes the storage as large as the drive and restarts (QEMU ends there, -no-reboot). Then, on this side: the
+#      partition and the file system of the storage fill the drive.
+#   C  LibreELEC Hades from the virtual disk again, with the USB drive mounted by LibreELEC as any drive plugged in: an
+#      update refused to the disk of the system; the update of the USB drive (the file in its folder of updates, read
+#      back, and seen as the update by the client of the system, hades_update.placed()); the image written again over
+#      the mounted drive, in Spanish.
+# One VM at a time; refuses with less than 8 GB available. Writes only under $REGRESS_WORK/installer-qemu.
+# Settings: REGRESS_OVMF_CODE and REGRESS_OVMF_VARS (default /usr/share/OVMF/OVMF_CODE_4M.fd and OVMF_VARS_4M.fd).
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/../lib/regress.sh"
+rg_init installer-qemu
+B=${1:?usage: installer_qemu.sh <build: the path of its .img.gz, .kernel and .tar without the extension>}
+INST=$HERE/../../hades-installer-linux/LibreELEC-Hades-Installer.py
+CODE=${REGRESS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
+VARS=${REGRESS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
+R=$RG_W/run
+for f in "$B.img.gz" "$B.kernel" "$B.tar" "$INST" "$CODE" "$VARS"; do [ -f "$f" ] || rg_fail "no $f"; done
+[ -e /dev/kvm ] || rg_fail "no /dev/kvm"
+avail=$(free -g | awk '/^Mem:/ { print $7 }')
+[ "${avail:-0}" -ge 8 ] || rg_fail "only ${avail} GB available: wait"
+IMG=$(basename "$B.img.gz") TAR=$(basename "$B.tar")
+FAILS=0
+pass() { echo "PASS: $1"; }
+fail() { echo "FAIL: $1"; FAILS=$((FAILS + 1)); }
+expect() { if [ "$1" = 0 ]; then pass "$2"; else fail "$2"; fi; }
+# the output of the command of a transcript that starts with "$ <text>": up to its "== rc"
+# (the text is given to awk through the environment: -v would turn the backslash and n in it into a new line)
+out_of() { T="$2" awk 'index($0, "$ ") == 1 && index($0, ENVIRON["T"]) { on = 1; next } on && /^== rc/ { print; exit } on' "$1"; }
+rc_of() { out_of "$1" "$2" | tail -n 1 | sed -n 's/^== rc //p'; }
+has() { out_of "$1" "$2" | grep -q -F -- "$3"; }
+
+rg_fresh "$R"
+cd "$R" || exit 1
+echo "== prep $(date -u +%T)"
+# the disk of the system: the image, its storage grown to fill 4 GiB, a root shell on the second serial port
+gzip -dc "$B.img.gz" > vm.img
+ISIZE=$(stat -c %s vm.img)
+truncate -s 4G vm.img
+field() { sfdisk -d "$1" | awk -v d="$1$2" -v f="$3" '$1 == d { for (i = 1; i <= NF; i++) if ($i ~ "^" f "=") { v = $(i+1); if ($i != f "=") v = substr($i, length(f) + 2); gsub(/[ ,]/, "", v); print v } }'; }
+start=$(field vm.img 2 start); old=$(field vm.img 2 size)
+sfdisk -q --relocate gpt-bak-std vm.img
+echo ",+" | sfdisk -q -N 2 --no-reread vm.img > /dev/null 2>&1
+new=$(field vm.img 2 size)
+dd if=vm.img of=p2.img bs=1M iflag=skip_bytes,count_bytes skip=$((start * 512)) count=$((old * 512)) status=none
+truncate -s $((new * 512)) p2.img
+/usr/sbin/e2fsck -fy p2.img > /dev/null 2>&1 || true
+/usr/sbin/resize2fs -f p2.img > /dev/null 2>&1
+debugfs -w -R "rm /.please_resize_me" p2.img > /dev/null 2>&1 || true
+# The commands of a start (a.cmd, c.cmd), run in the system by autostart.sh (kodi-autostart.service, once it has
+# started) one by one with run.sh: "$ <line>", what it prints and "== rc <status>", then "== done", on the second serial
+# port (a file on this side), and then the VM powers off. Which ones: hadestest=<a|c> on the kernel command line.
+# (A shell on a serial port that is a socket here held back what it printed until it was sent something more.)
+I="python3 /storage/inst/inst.py"
+cat > a.cmd << EOF
+mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && ls /storage/inst
+$I --lang en list
+printf 'CONTINUE\nvda\n' | $I --lang en write /storage/inst/$IMG --to vda
+printf 'CONTINUE\nvdb\n' | $I --lang en write /storage/inst/$IMG --to /dev/vdb
+printf 'CONTINUE\nsdx\n' | $I --lang en write /storage/inst/$IMG --to sda
+printf 'CONTINUE\nsda\n' | $I --lang en write /storage/inst/$IMG --to sda
+echo 3 > /proc/sys/vm/drop_caches; echo "drive \$(head -c $ISIZE /dev/sda | sha256sum)"; echo "image \$(gzip -dc /storage/inst/$IMG | sha256sum)"
+sleep 3; grep -c ' sda[12]\$' /proc/partitions; grep -c '^/dev/sda' /proc/mounts
+printf 'UPDATE\n' | $I --lang en update /storage/inst/$TAR --to sda
+echo after-update; grep -c '^/dev/sda' /proc/mounts
+EOF
+cat > c.cmd << EOF
+mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && sleep 5 && grep '^/dev/sda' /proc/mounts
+printf 'UPDATE\n' | $I --lang en update /storage/inst/$TAR --to vda
+printf 'UPDATE\n' | $I --lang en update /storage/inst/$TAR --to sda
+P=\$(grep '^/dev/sda2 ' /proc/mounts | cut -d' ' -f2); [ -n "\$P" ] || { mkdir -p /tmp/s && mount -o ro /dev/sda2 /tmp/s && P=/tmp/s; }; ls -a "\$P/.update"; sha256sum "\$P/.update/$TAR"; python3 -I -c "import sys; sys.path.insert(0, '/usr/share/kodi/addons/service.libreelec.settings/resources/lib'); import hades_update as h; print('placed', h.placed(sys.argv[1]))" "\$P/.update"
+printf 'CONTINUAR\nsda\n' | $I --lang es write /storage/inst/$IMG --to sda
+EOF
+cat > run.sh << 'EOF'
+while IFS= read -r line; do
+  case $line in '' | '#'*) continue ;; esac
+  echo "\$ $line"
+  sh -c "$line" < /dev/null 2>&1
+  echo "== rc $?"
+done < "$1"
+echo "== done"
+EOF
+cat > autostart.sh << 'EOF'
+t=$(sed -n 's/.* hadestest=\([a-z]*\).*/\1/p' /proc/cmdline)
+[ -n "$t" ] && ( sh /storage/.config/run.sh "/storage/.config/$t.cmd" > /dev/ttyS1 2>&1; poweroff ) &
+EOF
+debugfs -w -R "mkdir /.config" p2.img > /dev/null 2>&1 || true
+for f in autostart.sh run.sh a.cmd c.cmd; do debugfs -w -R "write $f /.config/$f" p2.img > /dev/null; done
+dd if=p2.img of=vm.img bs=1M oflag=seek_bytes seek=$((start * 512)) conv=notrunc status=none
+rm -f p2.img
+bootuuid=$(blkid -p -o value -s UUID --offset $(( $(field vm.img 1 start) * 512 )) vm.img 2> /dev/null)
+diskuuid=$(blkid -p -o value -s UUID --offset $((start * 512)) vm.img 2> /dev/null)
+# the second disk: the installer, the image and the update file (links: mke2fs copies them in)
+mkdir data
+cp "$INST" data/inst.py
+ln "$B.img.gz" "data/$IMG" 2> /dev/null || cp "$B.img.gz" "data/$IMG"
+ln "$B.tar" "data/$TAR" 2> /dev/null || cp "$B.tar" "data/$TAR"
+mke2fs -q -t ext4 -L INST -d data data.img 2G
+rg_rm "$R/data"
+# the USB drive, empty
+truncate -s 4G usb.img
+cp "$VARS" vars.fd
+echo "image $IMG ($ISIZE bytes unpacked), boot=$bootuuid disk=$diskuuid"
+
+# vm <name> kernel|firmware [<more kernel parameters>]: one start, its serial ports and monitor in the work folder
+vm() {
+  local name=$1 how=$2 more=${3:-} args
+  args=(-enable-kvm -machine q35 -m 3072 -smp 2 -cpu host -display none -nic none
+        -serial "file:$R/$name-serial.log" -serial "file:$R/$name-sh.log"
+        -monitor "unix:$R/$name-qm.sock,server,nowait" -device ich9-usb-ehci1,id=ehci
+        -drive "if=none,id=usb,file=$R/usb.img,format=raw")
+  if [ "$how" = kernel ]; then
+    args+=(-device usb-storage,bus=ehci.0,drive=usb)
+    # (a display, as the other tests that start Kodi have: kodi.service, which starts autostart.sh and so the commands, waits
+    # for the graphical target, which needs one)
+    args+=(-vga none -device virtio-vga -drive "if=none,id=d0,file=$R/vm.img,format=raw" -device virtio-blk-pci,drive=d0
+           -drive "if=none,id=d1,file=$R/data.img,format=raw,readonly=on" -device virtio-blk-pci,drive=d1
+           -kernel "$B.kernel" -append "boot=UUID=$bootuuid disk=UUID=$diskuuid grub_portable quiet console=ttyS0,115200 $more")
+  else
+    # (the drive first: -kernel takes boot index 0 for itself, so only this start names one)
+    args+=(-device usb-storage,bus=ehci.0,drive=usb,bootindex=0)
+    args+=(-vga std -no-reboot -drive "if=pflash,format=raw,unit=0,readonly=on,file=$CODE"
+           -drive "if=pflash,format=raw,unit=1,file=$R/vars.fd")
+  fi
+  setsid nohup timeout 1500 systemd-run --user --scope -q -p MemoryMax=4G -p MemorySwapMax=0 \
+    qemu-system-x86_64 "${args[@]}" > "$R/$name-qemu.log" 2>&1 < /dev/null &
+  # (a start that QEMU refuses is said at once, with QEMU's words, instead of after the wait for its shell)
+  sleep 3
+  pgrep -f "$R/$name-qm.sock" > /dev/null || fail "$name: QEMU did not start: $(tr '\n' ' ' < "$R/$name-qemu.log")"
+}
+# wait_vm <name> <s>: until the VM has powered off by itself (its commands have ended), at most <s> seconds; then
+# what they printed, without the carriage returns of the terminal, in <name>.log
+wait_vm() {
+  local t0
+  t0=$(date +%s)
+  while pgrep -f "$R/$1-qm.sock" > /dev/null && [ $(( $(date +%s) - t0 )) -lt "$2" ]; do sleep 5; done
+  if pgrep -f "$R/$1-qm.sock" > /dev/null; then quit_vm "$1"; echo "== stuck: still running after $2 s" >> "$R/$1-sh.log"; fi
+  tr -d '\r' < "$R/$1-sh.log" > "$R/$1.log"
+}
+quit_vm() {
+  python3 -I - "$R/$1-qm.sock" << 'PY'
+import socket, sys, time
+try:
+    s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(3); time.sleep(0.3)
+    try: s.recv(65536)
+    except Exception: pass
+    s.sendall(b'quit\n'); time.sleep(1)
+except Exception as e:
+    print('monitor:', e)
+PY
+  local i
+  for i in $(seq 1 30); do pgrep -f "$R/$1-qm.sock" > /dev/null || return 0; sleep 1; done
+  pkill -f "$R/$1-qm.sock"
+}
+
+# ---- A
+echo "== A $(date -u +%T)"
+vm a kernel "hadestest=a systemd.mask=udevil-mount@.service"
+wait_vm a 1200
+L=a.log
+grep -q '^== done' $L; expect $? "A: every command ran ($(tail -n 1 $L))"
+out_of $L ' list' | grep -A3 '^/dev/sda' | grep -q 'can be written'; expect $? "A: the list offers the USB drive"
+out_of $L ' list' | grep -A3 '^/dev/vda' | grep -q 'not written: this Linux system uses it'; expect $? "A: the list does not offer the disk of the system, and says why"
+[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'cannot be written: this Linux system uses it'; expect $? "A: a write to the disk of the system is refused"
+[ "$(rc_of $L 'to /dev/vdb')" = 1 ] && has $L 'to /dev/vdb' 'cannot be written'; expect $? "A: a write to the disk of the image is refused"
+[ "$(rc_of $L "sdx")" = 1 ] && has $L "sdx" 'Cancelled. Nothing was written.'; expect $? "A: a write with the wrong name typed is cancelled"
+has $L "CONTINUE\nsda" 'Nothing signed by LibreELEC Hades vouches for it'; expect $? "A: the image of a build of one's own is said to be unsigned, and asked about"
+[ "$(rc_of $L "CONTINUE\nsda")" = 0 ] && has $L "CONTINUE\nsda" 'written and read back, identical'; expect $? "A: the image is written to the USB drive and read back by the installer"
+d=$(sed -n 's/^drive \([0-9a-f]*\) .*/\1/p' $L) i=$(sed -n 's/^image \([0-9a-f]*\) .*/\1/p' $L)
+[ -n "$d" ] && [ "$d" = "$i" ]; expect $? "A: what the drive holds, read by the shell with the caches dropped, is the image ($d)"
+out_of $L 'proc/partitions' | head -n 2 | tr '\n' ' ' | grep -q '^2 0 '; expect $? "A: the system sees the two partitions of the drive, and nothing mounts them"
+[ "$(rc_of $L 'update')" = 1 ] && has $L 'update' 'free, and the update needs'; expect $? "A: an update of a drive that has never started is refused for its room, with why"
+has $L 'update' 'LibreELEC Hades on it: ' && ! has $L 'update' 'its version cannot be read'; expect $? "A: the installer reads the version on the drive ($(out_of $L update | grep -o 'LibreELEC Hades on it: .*'))"
+[ "$(out_of $L after-update | tail -n 2 | head -n 1)" = 0 ]; expect $? "A: the installer leaves nothing of the drive mounted"
+
+# ---- B
+echo "== B $(date -u +%T)"
+p2before=$(field usb.img 2 size)
+vm b firmware
+t0=$(date +%s)
+while pgrep -f "$R/b-qm.sock" > /dev/null && [ $(( $(date +%s) - t0 )) -lt 400 ]; do sleep 5; done
+took=$(( $(date +%s) - t0 ))
+pgrep -f "$R/b-qm.sock" > /dev/null && { quit_vm b; fail "B: the drive did not restart within 400 s"; } || pass "B: the USB drive started from the firmware and restarted after ${took} s (its first start)"
+p2start=$(field usb.img 2 start) p2after=$(field usb.img 2 size)
+python3 -I - usb.img "$p2start" "$p2after" "$p2before" << 'PY' > b-check.log
+import os, struct, sys
+path, start, size, before = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+with open(path, 'rb') as f:
+    f.seek(start * 512 + 1024)
+    sb = f.read(1024)
+magic, = struct.unpack_from('<H', sb, 0x38)
+blocks = struct.unpack_from('<I', sb, 4)[0] | (struct.unpack_from('<I', sb, 0x150)[0] << 32)
+bsize = 1024 << struct.unpack_from('<I', sb, 24)[0]
+mounts, = struct.unpack_from('<H', sb, 0x34)
+drive = os.path.getsize(path)
+print(f'partition 2: {before * 512} -> {size * 512} bytes, ending {drive - (start + size) * 512} bytes before the end of '
+      f'the drive; ext4 {hex(magic)}: {blocks * bsize} bytes, mounted {mounts} times')
+# (it ends where the drive does, but for the backup of the GPT and an alignment: under 2 MiB)
+ok = (magic == 0xEF53 and size > before and drive - (start + size) * 512 < 2 ** 21 and blocks * bsize > 0.98 * size * 512
+      and mounts > 0)
+print('RESIZED' if ok else 'NOT RESIZED')
+PY
+grep -q '^RESIZED' b-check.log; expect $? "B: the storage partition and its file system fill the drive: $(head -n 1 b-check.log)"
+
+# ---- C
+echo "== C $(date -u +%T)"
+vm c kernel hadestest=c
+wait_vm c 1200
+L=c.log
+grep -q '^== done' $L; expect $? "C: every command ran ($(tail -n 1 $L))"
+out_of $L 'grep' | grep -q '/var/media/'; expect $? "C: LibreELEC mounted the drive as any drive plugged in ($(out_of $L grep | grep -o '/var/media/[A-Z]*' | tr '\n' ' '))"
+[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'this Linux system uses it'; expect $? "C: an update of the disk of the system is refused"
+[ "$(rc_of $L "$TAR --to sda")" = 0 ] && has $L "$TAR --to sda" 'is in the folder of updates of the drive, written and read back'; expect $? "C: the update file is copied to the drive and read back"
+has $L "$TAR --to sda" 'LibreELEC Hades asks on its screen before it installs it'; expect $? "C: an update file that nothing signed names is said to need a yes on the screen"
+sum=$(cut -d' ' -f1 "$B.tar.sha256")
+out_of $L 'sha256sum' | grep -q "^$sum "; expect $? "C: the file in the folder of updates is the update file ($sum)"
+out_of $L 'sha256sum' | grep -q "^placed \[.*/.update/$TAR'\]"; expect $? "C: the client of the system takes it as the update of its next start (hades_update.placed)"
+[ "$(rc_of $L 'lang es write')" = 0 ] && has $L 'lang es write' 'Desmontado /var/media/' && has $L 'lang es write' 'idénticos'; expect $? "C: the image is written again over the mounted drive (unmounted first), in Spanish"
+echo "== end $(date -u +%T): $FAILS failed"
+rm -f vm.img usb.img data.img
+[ $FAILS = 0 ] && echo "ALL PASSED" || echo "FAILED: $FAILS"
