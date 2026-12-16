@@ -33,7 +33,10 @@
 #             HDR10+ of its own is sent with (dualhdr_test.cpp), the passes of the interface loop (VideoPasses.h),
 #             and the strings of the projector settings in Estuary; "Play HDR10+ videos as Dolby Vision", its three
 #             values and the boolean of earlier builds taken over (policy_test.cpp), and in the source the setting,
-#             its take-over and its readers (hdr10plus_src.py)
+#             its take-over and its readers (hdr10plus_src.py); (2.0) HDR over the tunnel in every mode
+#             (hdr10tunnel_test.cpp: HDR10Tunnel.h off as before and on against the rule written the other way
+#             round, in every combination, and in the source the setting, what the window feeds the rule with, the
+#             reset list and the strings)
 #   window    the windows loaded ahead (WindowPreload.h), the frame that ends the Dolby Vision signal
 #             (DVEndOfStream.h; dvbridge_eos.h on the software GPU)
 #   modes     the modes of the display read again (ModeListRefresh.h), the resolutions replaced
@@ -389,6 +392,7 @@ build() {
       reachable) $CXX ${WERR:-} $SAN -I $K/$VP $S/policy/reachable_test.cpp -o $D/t ;;
       reachable-old-rule) $CXX $SAN -DOLD_RULE -I $K/$VP $S/policy/reachable_test.cpp -o $D/t ;;
       anyhz) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/policy/anyhz_test.cpp -o $D/t ;;
+      hdr10tunnel) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/policy/hdr10tunnel_test.cpp -o $D/t ;;
       strings) cp $S/policy/projector_strings.py $D/t ;;
       widths) cp $S/policy/measure_es.py $D/t ;;
       windowpreload) $CXX ${WERR:-} $SAN -I $X/guilib $S/window/windowpreload_test.cpp -o $D/t ;;
@@ -875,6 +879,7 @@ pass_re() {
     gap_src) echo '^GAP-SRC PASSED$' ;;
     reachable) echo '^REACHABLE-TEST: [0-9]+ cases .*, 0 wrong' ;;
     anyhz) echo '^ANYHZ-TEST PASSED' ;;
+    hdr10tunnel) echo '^HDR10TUNNEL-TEST PASSED$' ;;
     strings) echo '^PROJECTOR-STRINGS PASSED' ;;
     widths) echo 'rows over their space: 0' ;;
     dveos) echo '^X1 16 cases, 0 failed' ;;
@@ -1093,10 +1098,10 @@ stage_existing() {
 stage_policy() {
   # (widths: those strings where Estuary shows them, measured with its fonts by Pillow)
   check p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy gap_src dualhdr anyhz strings \
-    widths
+    widths hdr10tunnel
   must_fail reachable-old-rule 6
   mutants p5always policy hdr10plus_src videopasses_missed videopasses dvconvert reachable gap_policy gap_src dualhdr anyhz \
-    strings widths
+    strings widths hdr10tunnel
   mutants_clean
 }
 stage_window() {

@@ -2984,4 +2984,32 @@ MUTANTS = [
     m('upscaledv-take-touches-output', 'xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp',
       [('  m_upscaleNative = native;\n', '  m_upscaleNative = native;\n  m_dvRequestedOutput = true;\n')],
       {'upscaledv_src': 1}),
+    # ---- (2.0) HDR over the tunnel in every mode (policy/hdr10tunnel_test.cpp: HDR10Tunnel.h, Input::everyMode, and
+    # in the source its setting, its feed and its reset): the rule of the mode kept (a static assertion of the test
+    # fails), any mode taken without one known, the driver's own 4:2:2 replaced, RGB at 10 bits replaced without the
+    # setting, the setting on by default, not fed to the rule, not reset
+    m('tunnel-all-mode-kept', G + 'HDR10Tunnel.h',
+      [('  if (in.everyMode ? !IsKnownMode(in.width, in.height, in.refresh)\n'
+        '                   : !IsUhd2160p50Or60(in.width, in.height, in.refresh))\n',
+        '  if (!IsUhd2160p50Or60(in.width, in.height, in.refresh))\n')], {'hdr10tunnel': 'static'}),
+    m('tunnel-all-no-known-mode', G + 'HDR10Tunnel.h',
+      [('  if (in.everyMode ? !IsKnownMode(in.width, in.height, in.refresh)\n',
+        '  if (in.everyMode ? false\n')], {'hdr10tunnel': 5}),
+    m('tunnel-all-driver-422', G + 'HDR10Tunnel.h',
+      [('      !(in.everyMode && in.ordinary == Link::RGB_DEEP))\n',
+        '      !(in.everyMode && (in.ordinary == Link::RGB_DEEP || in.ordinary == Link::YCBCR422)))\n')],
+      {'hdr10tunnel': 2}),
+    m('tunnel-all-rgb-deep-without-setting', G + 'HDR10Tunnel.h',
+      [('      !(in.everyMode && in.ordinary == Link::RGB_DEEP))\n', '      in.ordinary != Link::RGB_DEEP)\n')],
+      {'hdr10tunnel': 2}),
+    m('tunnel-all-on-by-default', 'system/settings/settings.xml',
+      [('        <level>3</level>\n        <default>false</default>\n        <control type="toggle" />\n      </setting>\n'
+        '      <setting id="videoscreen.hadeshdr420"',
+        '        <level>3</level>\n        <default>true</default>\n        <control type="toggle" />\n      </setting>\n'
+        '      <setting id="videoscreen.hadeshdr420"')], {'hdr10tunnel': 1}),
+    m('tunnel-all-not-fed', G + 'WinSystemGbmGLESContext.cpp',
+      [('  in.everyMode = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESHDR10TUNNELALL, false);\n', '')],
+      {'hdr10tunnel': 1}),
+    m('tunnel-all-not-reset', 'xbmc/settings/DisplaySettings.cpp',
+      [('    "videoscreen.hadeshdr10tunnelall",\n', '')], {'hdr10tunnel': 1}),
 ]
