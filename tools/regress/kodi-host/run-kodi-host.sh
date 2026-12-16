@@ -63,6 +63,10 @@
 #             VAAPIStreamFormat.h with libavutil, and in the source Reuse() and Open()), the dialogue
 #             normalisation of passed-through DTS at 0 dB, from VERNUM 6 and 7 alike (dialnorm_test.cpp:
 #             DialnormOverride.h on core frames made there, read again by AudioPresentation.h),
+#             the cache of a video read over the network in three places or more by turns, its memory shared among
+#             four zones where two drop at each jump what is asked next (filecache_test.cpp: CacheStrategy.cpp and
+#             CircularCache.cpp driven as CFileCache drives them, issue #51; filecache_src_check.py: CFileCache
+#             following the room ahead of the zone in use),
 #             and a drain of the video decoder that keeps the picture the renderer had no room for
 #             (decoderdrain_test.cpp: DecoderDrain.h, and in the source that VideoPlayerVideo drains only through it),
 #             and why an HLG video stays HLG where HLG as Dolby Vision cannot take it (hlgreason_test.cpp:
@@ -529,6 +533,12 @@ build() {
       vaapireuse) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -DKODI_TREE="\"$K\"" -I $X -isystem $FF/include \
                     $S/fix/vaapireuse_test.cpp $FF/lib/libavutil.a -lm -o $D/t ;;
       dialnorm) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I $X $S/fix/dialnorm_test.cpp -o $D/t ;;
+      # (no -Werror: Kodi's headers of the file system have parameters that they do not use)
+      filecache) $CXX $SAN -fno-sanitize-recover=all -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/cachestubs -I $X \
+                   -I $X/platform/posix $X/filesystem/CacheStrategy.cpp $X/filesystem/CircularCache.cpp \
+                   $X/filesystem/IFile.cpp $X/threads/Event.cpp $X/platform/posix/threads/RecursiveMutex.cpp \
+                   $S/fix/filecache_test.cpp -pthread -o $D/t ;;
+      filecache_src) cp $S/fix/filecache_src_check.py $D/t ;;
       pieces) $RG_PY $S/fix/pieces_gen.py $K $D/gen && $CXX $SAN -fno-sanitize-recover=all -I $D/gen -I $S/fix/stubs \
                 -I $K/$GB/drm -I $X -isystem $DRM -isystem $DRM/libdrm $K/$GB/drm/DRMConnector.cpp $K/$GB/drm/DRMObject.cpp \
                 $S/fix/pieces_test.cpp -o $D/t ;;
@@ -962,7 +972,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     scopes_gl) timeout 900 $D/t ;;
@@ -1066,6 +1076,8 @@ pass_re() {
     subtitle_bars_src) echo '^SUBTITLE-BARS-SRC PASSED$' ;;
     settings_default_src) echo '^SETTINGS-DEFAULT-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
+    filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
+    filecache) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
     vrr_pacer) echo '^interval against the one asked for: ' ;;
@@ -1276,11 +1288,11 @@ stage_fix() {
   check drmconnector-bounded &
   check render_refused drmconnector-connected drmconnector-never drmconnector-kept drmconnector-failed retiredkept \
     pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
-    dialnorm
+    dialnorm filecache filecache_src
   wait
   mutants render_refused drmconnector-never drmconnector-kept drmconnector-failed drmconnector-bounded retiredkept \
     pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
-    dialnorm
+    dialnorm filecache filecache_src
   mutants_clean
 }
 stage_own() {

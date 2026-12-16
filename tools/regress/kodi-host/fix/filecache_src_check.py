@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# filecache_src_check.py <Kodi tree>: in the source, CFileCache follows the zones of its CDoubleCache (issue #51):
+# the cache of a video is made with a least room ahead of two chunks for each zone, and after every Reset() of it the
+# cache thread takes the room ahead of the zone in use as the bound of what it writes ahead (m_forwardCacheSize) and
+# as the level it tells the player (m_maxForward), which IoControl() reads on another thread (an atomic); a cache on
+# disk (no bound) is left as it is. Prints FAIL lines and FILECACHE-SRC PASSED or FAILED (n) last.
+import os
+import re
+import sys
+
+K = sys.argv[1]
+fails = []
+
+
+def need(cond, text):
+    if not cond:
+        fails.append(text)
+        print('FAIL: ' + text)
+
+
+def read(rel):
+    return open(os.path.join(K, rel), encoding='utf-8').read()
+
+
+def body(text, signature):
+    at = text.find(signature)
+    if at < 0:
+        return ''
+    start = text.index('{', at)
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return ''
+
+
+cpp = read('xbmc/filesystem/FileCache.cpp')
+h = read('xbmc/filesystem/FileCache.h')
+
+open_ = body(cpp, 'bool CFileCache::Open(')
+need(re.search(r'std::make_unique<CDoubleCache>\(\s*m_pCache\.release\(\),\s*'
+               r'static_cast<int64_t>\(m_chunkSize\)\s*\*\s*2\s*\)', open_),
+     'the cache of a video is not made with two chunks ahead as the least room of a zone')
+
+process = body(cpp, 'void CFileCache::Process(')
+resets = list(re.finditer(r'm_pCache->Reset\([^;]*;', process))
+need(len(resets) == 2, f'Process() resets the cache in {len(resets)} places, not the 2 known')
+for r in resets:
+    after = process[r.end():].lstrip()
+    need(after.startswith('FollowForwardSize();'),
+         f'after "{r.group(0)}" the cache thread does not follow the room ahead of the zone in use')
+
+follow = body(cpp, 'void CFileCache::FollowForwardSize(')
+need(re.search(r'const int64_t forward = m_pCache->GetForwardSize\(\);', follow),
+     'FollowForwardSize() does not ask the cache for the room ahead of the zone in use')
+need(re.search(r'if \(forward > 0 && m_forwardCacheSize != 0', follow),
+     'FollowForwardSize() changes a cache with no bound (on disk)')
+need(re.search(r'm_forwardCacheSize = forward;', follow), 'FollowForwardSize() leaves the bound of the writes')
+need(re.search(r'm_maxForward = forward;', follow), 'FollowForwardSize() leaves the level told to the player')
+need(re.search(r'std::atomic<int64_t> m_maxForward\{0\};', h),
+     'm_maxForward, written by the cache thread and read by IoControl(), is no atomic')
+
+if fails:
+    print(f'FILECACHE-SRC FAILED ({len(fails)})')
+    sys.exit(1)
+print('FILECACHE-SRC PASSED')

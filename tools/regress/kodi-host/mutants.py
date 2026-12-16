@@ -57,6 +57,8 @@ def m(name, file, pairs, tests):
 
 ST3 = 'xbmc/utils/Stereo3DVideo.h'
 AD = 'xbmc/windowing/gbm/AddonDraw.h'
+CSTRAT = 'xbmc/filesystem/CacheStrategy.cpp'
+FCACHE = 'xbmc/filesystem/FileCache.cpp'
 AP = 'xbmc/utils/ActorProtocol.cpp'
 AE = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp'
 DC = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEDeviceChange.h'
@@ -442,6 +444,32 @@ MUTANTS = [
         '    result.attenuation = static_cast<int>(core.dialnorm);\n')], {'dialnorm': 19}),
     m('dts-other-version-rewritten', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
       [('    else if (core.vernum != 6 && core.vernum != 7)\n', '    else if (false)\n')], {'dialnorm': 4}),
+    # (2.0, #51) the cache of a video read in three places or more by turns: its memory never shared among four zones
+    # (as before), shared at the first return to a dropped place (a seek back of the user), the count of misses not
+    # ended by a zone that had the place, shared where a zone would hold less than two chunks ahead, a new zone with
+    # the whole memory, the memory not given back at Close(); and CFileCache not following the room ahead of the zone
+    # in use after a seek, made without the least room, its level for the player not following it
+    m('cache-zones-never-shared', CSTRAT,
+      [('  if (!m_shared && !m_shareRefused && m_missesInDropped >= 3)\n', '  if (false)\n')], {'filecache': 7}),
+    m('cache-shared-at-the-first-return', CSTRAT,
+      [('  if (!m_shared && !m_shareRefused && m_missesInDropped >= 3)\n',
+        '  if (!m_shared && !m_shareRefused && m_missesInDropped >= 1)\n')], {'filecache': 1}),
+    m('cache-hit-keeps-the-count', CSTRAT, [('    m_missesInDropped = 0; // (Hades: a zone had it)\n', '')],
+      {'filecache': 1}),
+    m('cache-shared-under-two-chunks', CSTRAT,
+      [('  if (m_pCache.load()->GetForwardSize() / 2 < std::max<int64_t>(m_minForward, 1))\n',
+        '  if (m_pCache.load()->GetForwardSize() / 2 < 1)\n')], {'filecache': 1}),
+    m('cache-new-zone-whole-memory', CSTRAT, [('    if (m_shared)\n      pCacheTmp->ShareMemory(2);\n', '')],
+      {'filecache': 5}),
+    m('cache-close-keeps-a-quarter', CSTRAT, [('  if (m_shared)\n    cache->ShareMemory(1);\n', '')], {'filecache': 1}),
+    m('filecache-forward-not-followed-at-a-seek', FCACHE,
+      [('        const bool bCompleteReset = m_pCache->Reset(m_seekPos);\n        FollowForwardSize(); // (Hades)\n',
+        '        const bool bCompleteReset = m_pCache->Reset(m_seekPos);\n')], {'filecache_src': 1}),
+    m('filecache-no-least-room', FCACHE,
+      [('      m_pCache = std::make_unique<CDoubleCache>(m_pCache.release(),\n'
+        '                                                static_cast<int64_t>(m_chunkSize) * 2);\n',
+        '      m_pCache = std::make_unique<CDoubleCache>(m_pCache.release());\n')], {'filecache_src': 1}),
+    m('filecache-level-not-followed', FCACHE, [('    m_maxForward = forward;\n', '')], {'filecache_src': 1}),
     m('cecline-nack-dead', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  if (status & (TX_OK | TX_NACK))', '  if (status & TX_OK)')], {'cecline': 1}),
     m('cecline-one-is-enough', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  return deadInRow >= DEAD_IN_ROW;', '  return deadInRow >= 1;')], {'cecline': 5}),
     # (Hades 1.2) one poll a look, as before: libCEC was asked to open the line between two polls without a result
