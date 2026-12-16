@@ -273,6 +273,13 @@
 #             of a file and spoilt files under the address sanitizer; the rule; the files refused), HdrPicture.cpp
 #             and the build in the source (gainmap/gainmap_src.py), the recipe of Kodi that brings libultrahdr and
 #             requires it, and their mutants
+#   deeprgb   (2.0) HDR as RGB at 12 bits from Kodi's own buffers of 16-bit components on amdgpu (the expert
+#             setting videoscreen.hadeshdrrgb12, off): the rule of DeepRgb.h in every combination of its facts
+#             against the rule written the other way round, each of its reasons, the 12-bit codes of the probe and
+#             the callers in the source (deeprgb/deeprgb_test.cpp); OwnScanout.cpp of the tree on llvmpipe: XB48
+#             and AB48 apart from the half floats, buffers of 16-bit components that give the 12-bit codes back,
+#             written, read and flipped, buffers of 10 and of 8 bits refused, with the reason, and one of red
+#             alone refused by the comparison of the codes (deeprgb/deeprgb_gl_test.cpp); and their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -439,6 +446,14 @@ build() {
                  $X/pictures/HdrStill.cpp $UHDR/lib/libuhdr.a $REGRESS_LE_BUILD/toolchain/lib/libjpeg.a \
                  $FFB/lib/libswscale.a $FFB/lib/libavutil.a -lm -pthread -o $D/t ;;
       gainmap_src) cp $S/gainmap/gainmap_src.py $D/t ;;
+      # (2.0) HDR as RGB at 12 bits on amdgpu: DeepRgb.h and its callers in the tree; OwnScanout.cpp as fpown_gl
+      # builds it
+      deeprgb) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/deeprgb/deeprgb_test.cpp -o $D/t ;;
+      deeprgb_gl) gles=$(glesinc) && fp=$(fpinc) && $CXX $SAN -pthread -DHAS_GLES=3 -DHAS_GBM_MODIFIERS \
+                  -I $S/stereo/fpstub -I $S/stereo/glstub -I $X -isystem $gles -isystem $fp -isystem $fp/libdrm \
+                  $S/deeprgb/deeprgb_gl_test.cpp $X/windowing/gbm/OwnScanout.cpp /usr/lib/x86_64-linux-gnu/libgbm.so.1 \
+                  /usr/lib/x86_64-linux-gnu/libdrm.so.2 \
+                  /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
       linkdepth) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkdepth_test.cpp -o $D/t ;;
       src_check) cp $S/linkdepth/src_check.py $D/t ;;
@@ -1012,6 +1027,8 @@ pass_re() {
     upscaler_choice) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
     gainmap_src) echo '^GAINMAP-SRC PASSED$' ;;
+    deeprgb) echo '^DEEPRGB-TEST PASSED$' ;;
+    deeprgb_gl) echo '^0 failed$' ;;
     *) echo '^ALL PASSED' ;;
   esac
 }
@@ -1870,5 +1887,14 @@ stage_gainmap() {
   mutants_clean
 }
 STAGES="$STAGES gainmap"
+# (2.0) HDR as RGB at 12 bits from Kodi's own buffers of 16-bit components on amdgpu: the rule of DeepRgb.h, the
+# 12-bit codes and the callers in the source (deeprgb/deeprgb_test.cpp), the probes of OwnScanout.cpp on llvmpipe
+# (deeprgb/deeprgb_gl_test.cpp), and their mutants
+stage_deeprgb() {
+  check deeprgb deeprgb_gl
+  mutants deeprgb deeprgb_gl
+  mutants_clean
+}
+STAGES="$STAGES deeprgb"
 
 rg_main "$STAGES" "$@"

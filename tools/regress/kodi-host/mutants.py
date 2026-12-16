@@ -3004,9 +3004,9 @@ MUTANTS = [
       {'hdr10tunnel': 2}),
     m('tunnel-all-on-by-default', 'system/settings/settings.xml',
       [('        <level>3</level>\n        <default>false</default>\n        <control type="toggle" />\n      </setting>\n'
-        '      <setting id="videoscreen.hadeshdr420"',
+        '      <!-- Hades (2.0): HDR as RGB at 12 bits',
         '        <level>3</level>\n        <default>true</default>\n        <control type="toggle" />\n      </setting>\n'
-        '      <setting id="videoscreen.hadeshdr420"')], {'hdr10tunnel': 1}),
+        '      <!-- Hades (2.0): HDR as RGB at 12 bits')], {'hdr10tunnel': 1}),
     m('tunnel-all-not-fed', G + 'WinSystemGbmGLESContext.cpp',
       [('  in.everyMode = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESHDR10TUNNELALL, false);\n', '')],
       {'hdr10tunnel': 1}),
@@ -3118,4 +3118,100 @@ MUTANTS = [
     m('gainmap-decoder-always', 'xbmc/pictures/HdrGainMap.cpp',
       [('#else\n  return false;\n#endif',
         '#else\n  return true;\n#endif')], {'gainmap_src': 1}),
+    # (2.0) HDR as RGB at 12 bits from Kodi's own buffers of 16-bit components on amdgpu (deeprgb/deeprgb_test.cpp:
+    # the rule of DeepRgb.h in every combination, its codes and its callers; deeprgb/deeprgb_gl_test.cpp: the formats
+    # and the probes of OwnScanout.cpp on llvmpipe). The rule: another driver, DCE, desktop GL, no HG + 'DeepRgb.h', Dolby Vision,
+    # the tunnel or frame packing taken; a video of 8 bits taken; a link not said, one of YCbCr or one of 10 bits
+    # (which amdgpu dithers) taken
+    m('deeprgb-any-driver', G + 'DeepRgb.h', [('  if (f.driver != "amdgpu")\n    return Why::DRIVER;\n', '')], {'deeprgb': 5}),
+    m('deeprgb-dce-taken', G + 'DeepRgb.h', [('  if (!f.reviewedCore || f.dceRequested)\n', '  if (!f.reviewedCore)\n')],
+      {'deeprgb': 3}),
+    m('deeprgb-desktop-gl', G + 'DeepRgb.h', [('  if (!f.gles)\n    return Why::GL;\n', '')], {'deeprgb': 4}),
+    m('deeprgb-without-hdr', G + 'DeepRgb.h', [('  if (!f.hdr)\n    return Why::NOT_HDR;\n', '')], {'deeprgb': 4}),
+    m('deeprgb-with-dolby-vision', G + 'DeepRgb.h', [('  if (f.dv)\n    return Why::DOLBY_VISION;\n', '')], {'deeprgb': 4}),
+    m('deeprgb-over-the-tunnel', G + 'DeepRgb.h', [('  if (f.tunnel)\n    return Why::TUNNEL;\n', '')], {'deeprgb': 4}),
+    m('deeprgb-frame-packed', G + 'DeepRgb.h', [('  if (f.framePacked)\n    return Why::FRAME_PACKED;\n', '')], {'deeprgb': 4}),
+    m('deeprgb-eight-bit-video', G + 'DeepRgb.h', [('  if (f.videoBits <= 8)\n', '  if (f.videoBits < 8)\n')], {'deeprgb': 3}),
+    m('deeprgb-link-not-said', G + 'DeepRgb.h', [('  if (f.linkFormat.empty() || f.linkBpc == 0)\n    return Why::LINK_UNKNOWN;\n', '')],
+      {'deeprgb': 4}),
+    m('deeprgb-ycbcr-link', G + 'DeepRgb.h', [('  if (f.linkFormat != "rgb")\n    return Why::LINK_NOT_RGB;\n', '')], {'deeprgb': 5}),
+    m('deeprgb-ten-bit-link', G + 'DeepRgb.h', [('  if (f.linkBpc < 12)\n', '  if (f.linkBpc < 10)\n')], {'deeprgb': 3}),
+    # the setting on by default, offered on every output, left out of "Reset the settings of LibreELEC Hades"
+    m('deeprgb-on-by-default', 'system/settings/settings.xml',
+      [('          <dependency type="visible" on="property" name="supportsdeeprgb"/>\n        </dependencies>\n'
+        '        <level>3</level>\n        <default>false</default>\n',
+        '          <dependency type="visible" on="property" name="supportsdeeprgb"/>\n        </dependencies>\n'
+        '        <level>3</level>\n        <default>true</default>\n')], {'deeprgb': 1}),
+    m('deeprgb-offered-everywhere', G + 'WinSystemGbm.h',
+      [('    return m_hdr10TunnelProperty && m_DRM && m_DRM->DriverName() == "amdgpu";\n', '    return true;\n')],
+      {'deeprgb': 1}),
+    m('deeprgb-not-reset', 'xbmc/settings/DisplaySettings.cpp', [('    "videoscreen.hadeshdrrgb12",\n', '')],
+      {'deeprgb': 1}),
+    # the buffers: XB48 and AB48 taken for half floats; checked with the depth of their bits (16) and not with 12-bit
+    # codes; a probe that compares nothing, or reads them as 10 bits (Probe()) or as bytes (FlipProbe()); codes that
+    # a buffer of 10 bits keeps; made where GL cannot draw into them; the frame flipped by the GPU in half floats
+    m('deeprgb-unorm16-as-float', OWN,
+      [('  return format == DRM_FORMAT_ABGR16161616F || format == DRM_FORMAT_XBGR16161616F;\n',
+        '  return Bits(format) == 16;\n')], {'deeprgb': 1, 'deeprgb_gl': 1}),
+    m('deeprgb-probed-at-16-bits', OWN,
+      [('  const int probeBits = IsUnorm16(format) ? 12 : bits;\n', '  const int probeBits = bits;\n')],
+      {'deeprgb': 1}),
+    m('deeprgb-probe-blind', OWN, [('        if (code != PROBE_CODES12[pixel][c])\n', '        if (false)\n')],
+      {'deeprgb': 1, 'deeprgb_gl': 1}),
+    m('deeprgb-probe-read-as-10-bits', OWN,
+      [('    glReadPixels(0, 0, 4, 1, GL_RGBA, GL_UNSIGNED_SHORT, values);\n',
+        '    glReadPixels(0, 0, 4, 1, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, values);\n')],
+      {'deeprgb': 1, 'deeprgb_gl': 2}),
+    m('deeprgb-flip-probe-read-as-bytes', OWN,
+      [('        glReadPixels(pixel, row, 1, 1, GL_RGBA, GL_UNSIGNED_SHORT, values);\n',
+        '        glReadPixels(pixel, row, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, values);\n')],
+      {'deeprgb': 1, 'deeprgb_gl': 1}),
+    m('deeprgb-codes-kept-by-10-bits', OWN,
+      [('    {1, 2, 3}, {2049, 2051, 4093}, {4094, 1, 2049}, {3, 4094, 2051}};',
+        '    {4, 8, 12}, {2049, 2051, 4093}, {4094, 1, 2049}, {3, 4094, 2051}};')], {'deeprgb': 1}),
+    m('deeprgb-norm16-not-asked', OWN,
+      [('  if (IsUnorm16(format) && !HasGLExtension("GL_EXT_texture_norm16"))\n  {\n'
+        '    failed = "GL cannot draw into buffers of 16-bit components (no GL_EXT_texture_norm16)";\n'
+        '    return nullptr;\n  }\n', '')], {'deeprgb': 1}),
+    m('deeprgb-flipped-in-half-floats', OWN,
+      [('IsUnorm16(format) ? GL_RGBA16_EXT\n', 'IsUnorm16(format) ? GL_RGBA16F\n')], {'deeprgb': 1}),
+    # the window system: the window takes a format of 16-bit components; a new window makes buffers of 10 bits where
+    # those of 16 were; not asked again for each video; the depth of the video not kept for DeepRgbAsk(); the buffers
+    # in use not marked; not given up where not wanted; made of other formats than XB48 and AB48
+    m('deeprgb-window-takes-16-bits', EGLC,
+      [(' &&\n                                  !COwnScanout::IsUnorm16(format.drm);', ';')], {'deeprgb': 1}),
+    m('deeprgb-new-window-at-10-bits', EGLC,
+      [('  const int ownDepth = OwnScanoutOn() && !m_ownDeepRgb ? m_ownDepth : 0;\n',
+        '  const int ownDepth = OwnScanoutOn() ? m_ownDepth : 0;\n')], {'deeprgb': 1}),
+    m('deeprgb-not-asked-for-each-video', EGLC,
+      [('  m_deepRgbAsked = false;\n  if (OwnScanoutOn() && m_ownDeepRgb && bitDepth > 8)\n',
+        '  if (OwnScanoutOn() && m_ownDeepRgb && bitDepth > 8)\n')], {'deeprgb': 1}),
+    m('deeprgb-video-depth-not-kept', EGLC, [('  m_videoBits = bitDepth;\n', '')], {'deeprgb': 1}),
+    m('deeprgb-buffers-not-marked', EGLC, [('    m_ownDeepRgb = deepRgb;\n', '')], {'deeprgb': 1}),
+    m('deeprgb-not-given-up', EGLC,
+      [('    if (OwnScanoutOn() && m_ownDeepRgb)\n      OwnScanoutStop(std::string(',
+        '    if (false)\n      OwnScanoutStop(std::string(')], {'deeprgb': 1}),
+    m('deeprgb-other-formats', EGLC,
+      [('      if (format.active && COwnScanout::IsUnorm16(format.drm))\n',
+        '      if (format.active && format.bpp >= 10)\n')], {'deeprgb': 1}),
+    # the GLES context: kept where no HDR goes out; used whatever Decide() says; a parameter of amdgpu not read taken
+    # as DCE off; not asked again with the next answer of the depth, or never; the tunnel or the signalling of Dolby
+    # Vision not read
+    m('deeprgb-kept-without-hdr', EGLES, [('    if (!hdrOut)\n      DeepRgbFollow(false, "no HDR goes out");\n', '')],
+      {'deeprgb': 1}),
+    m('deeprgb-whatever-decide-says', EGLES,
+      [('  if (why == DR::Why::USE)\n  {\n    DeepRgbFollow(true, "");', '  if (true)\n  {\n    DeepRgbFollow(true, "");')],
+      {'deeprgb': 1}),
+    m('deeprgb-unread-parameter-not-dce', EGLES,
+      [('  facts.dceRequested = !dce || (*dce != "N" && *dce != "0");',
+        '  facts.dceRequested = dce && (*dce != "N" && *dce != "0");')], {'deeprgb': 1}),
+    m('deeprgb-not-asked-again', EGLES,
+      [('void CWinSystemGbmGLESContext::ResetOutputDepth()\n{\n  m_deepRgbAsked = false;\n',
+        'void CWinSystemGbmGLESContext::ResetOutputDepth()\n{\n')], {'deeprgb': 1}),
+    m('deeprgb-never-asked', EGLES, [('      else if (!m_deepRgbAsked)\n        DeepRgbAsk();\n', '')], {'deeprgb': 1}),
+    m('deeprgb-tunnel-not-read', EGLES, [('  facts.tunnel = Hdr10TunnelOwnsOutput();', '  facts.tunnel = false;')],
+      {'deeprgb': 1}),
+    m('deeprgb-dv-signalling-not-read', EGLES,
+      [('  facts.dv = NativeDVOutputInUse() || m_dvSignalling;', '  facts.dv = NativeDVOutputInUse();')],
+      {'deeprgb': 1}),
 ]

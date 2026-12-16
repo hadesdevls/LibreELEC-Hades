@@ -1,0 +1,1057 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 06:09:05 +0000
+Subject: [PATCH] [Hades][HDR] HDR as RGB at 12 bits from buffers of 16 bits on
+ amdgpu, as an expert setting (off)
+
+videoscreen.hadeshdrrgb12, an expert setting, off by default: on amdgpu, where the link carries HDR
+as RGB at 12 bits or more (3840x2160 at 24, 25 and 30 Hz, 1080p and the rest, with a display that
+takes 36-bit deep colour), Kodi draws HDR into its own buffers of 16-bit components (XB48 or AB48,
+DRM_FORMAT_XBGR16161616 and ABGR16161616) in place of the window's buffer of 10 bits.
+
+Why: the EGL of Mesa offers a window of 10 bits at most (the half-float one is for nvidia-drm only,
+FloatOutputUsable()), which rounds each pixel to 10 bits after its conversion from YCbCr to RGB,
+whatever the depth of the link; amdgpu takes the link to 12 bits where the display allows it
+(LinkDepth.h). Measured against 10-bit PQ masters (six film frames and two ramps): RGB at 10 bits
+errs 0.22 to 0.29 delta E ITP on average and 0.54 to 0.69 at the 99th percentile; written into
+16-bit components as it is, 0.06 to 0.12 on average, 0.13 to 0.20 at the 99th percentile and never
+0.26, under each rule by which the display pipe may take 12 of the 16 bits (the low bits dropped or
+rounded away, scaled and floored or rounded: that rule is not documented). Rounded to 12-bit codes
+in the shader first, the floored rule gives 0.13 to 0.17: the picture is written as it is. Both
+outputs stay below what can be seen, and what is drawn over the video keeps the full colour detail
+of RGB in both: an option, off.
+
+What amdgpu does with them (Linux 7.4): the planes offer both formats (amdgpu_dm_plane.c:52-66),
+mapped to SURFACE_PIXEL_FORMAT_GRPH_ABGR16161616 (amdgpu_dm.c:3047-3062), which the DPP of every DCN
+takes as pixel format 26 (dcn10_dpp.c:376, dcn20_dpp.c:176, dcn30_dpp.c:298-300, dcn401_dpp.c:128,
+dcn42_dpp.c:188), with the HUBP crossbar for ABGR (dcn20_hubp.c:450-458, 486-487); the input CSC
+stays in bypass (dcn30_dpp.c:230, 376-392) and so does the regamma (amdgpu_dm_color.c:777-778); the
+dither is off at 12 bits per component and more, spatial to 10 bits at 10 (dc_resource.c:5856-5869),
+which is why the link must carry 12. The display cores before DCN (amdgpu.dvbridge_dce) are not
+reviewed for this, and are left out.
+
+How it stays safe: DeepRgb.h decides, in this order: the setting; amdgpu; a reviewed display core
+and dvbridge_dce not asked for; GLES; HDR (PQ or HLG) going out; not Dolby Vision; not the tunnel;
+not a frame-packed mode; video of more than 8 bits; the link known (DVBRIDGE_LINK_FORMAT), RGB, at 12
+bits per component or more. Then the buffers are made and checked as Kodi's own buffers are
+(COwnScanout): 12-bit codes that neither 10 bits nor 8 keep, written and read back as 16-bit values
+(EXT_texture_norm16), and a test commit; a refusal goes back to the window's buffer, and the log
+says why. They go with a change of mode, of EOTF or of signalling, and where no HDR goes out, and
+DeepRgb.h is asked again for each video. The window never takes those formats (ChooseEGLConfig()),
+and COwnScanout::IsFloat() names the half-float formats instead of every format of 16 bits.
+
+Not built: a check through a CRC of the output that the pipe keeps 12 of the 16 bits. A CRC is
+linear in the bits that are dropped, and what it covers of the low bits is not documented, so a
+match would not prove them kept.
+
+No such path on Intel: from Gen11 on (and on xe) HDMI has no 12 bits per component in LibreELEC
+(linux-9800, intel_hdmi.c:2592-2596, for 3840x2160 at 23.976 Hz with HBR audio); Gen9 drives HDMI at
+300 MHz; Gen10 has half floats only, 11 significant bits. nvidia-drm goes out at 12 bits from half
+floats already.
+
+Strings 60492 and 60493, in English and Spanish. The setting shows on amdgpu outputs that have the
+tunnel's properties (the reviewed display cores, supportsdeeprgb) and is in the list that "Reset
+the settings of LibreELEC Hades" resets.
+
+Host tests (tools/regress/kodi-host/deeprgb/ of LibreELEC Hades): deeprgb_test.cpp holds the rule
+against the same rule written the other way round in every combination of its facts, with each
+reason in its order, and reads the 12-bit codes of the probe and its callers; deeprgb_gl_test.cpp
+draws the formats and the probes of OwnScanout.cpp on llvmpipe. Their 36 mutants are caught. Not
+tried on hardware.
+---
+ .../resources/strings.po                      |  12 ++
+ .../resource.language.en_gb/strings.po        |  12 ++
+ .../resource.language.es_ar/strings.po        |  12 ++
+ .../resource.language.es_es/strings.po        |  12 ++
+ .../resource.language.es_mx/strings.po        |  12 ++
+ system/settings/settings.xml                  |  17 ++
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/SettingConditions.cpp           |  10 ++
+ xbmc/settings/Settings.h                      |   3 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   6 +-
+ xbmc/windowing/WinSystem.h                    |   3 +
+ xbmc/windowing/gbm/DeepRgb.h                  | 160 ++++++++++++++++++
+ xbmc/windowing/gbm/OwnScanout.cpp             | 103 +++++++++--
+ xbmc/windowing/gbm/OwnScanout.h               |   8 +-
+ xbmc/windowing/gbm/WinSystemGbm.h             |   4 +
+ xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp |  87 ++++++++--
+ xbmc/windowing/gbm/WinSystemGbmEGLContext.h   |  17 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  64 ++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   3 +
+ xbmc/windowing/gbm/drm/DRMUtils.h             |   7 +-
+ 20 files changed, 519 insertions(+), 34 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/DeepRgb.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index f56641e6f0adddeceeb71651683104265200bea4..dc12ab3885fcac0c22672b6e4b34ec1cb9ef0cfd 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29720,3 +29720,15 @@ msgstr ""
+ msgctxt "#60491"
+ msgid "For experts. In the modes where HDMI carries RGB at 10 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest), HDR goes out as RGB at 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. Measured against 10-bit films, that rounding stays below the smallest colour difference a person can see. On: those modes also send HDR10, HLG and HDR10+ over the tunnel as YCbCr 4:2:2 at 12 bits, which carries a 10-bit video exactly where the graphics card passes the pixels through unchanged; the colour of what Hades draws over the video (subtitles, the on-screen display) then has half the horizontal detail of RGB, as at 50 and 60 Hz, and the colour of the video itself loses nothing. Only with \"HDR in 4:2:2 at 12 bits over HDMI 2.0\" on, and where that is used (Intel and AMD graphics). It applies with the next video. Off (the default): those modes send RGB at 10 bits, as before."
+ msgstr ""
++
++#. Hades (2.0): label of setting "videoscreen.hadeshdrrgb12"; translated in Estuary (#60492)
++#: system/settings/settings.xml
++msgctxt "#60492"
++msgid "HDR as RGB at 12 bits"
++msgstr ""
++
++#. Hades (2.0): help of setting "videoscreen.hadeshdrrgb12"; translated in Estuary (#60493)
++#: system/settings/settings.xml
++msgctxt "#60493"
++msgid "For experts, AMD graphics. In the modes where HDMI carries RGB at 12 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest, with a display that takes 12 bits), HDR goes out from a buffer of 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. On: Hades draws HDR into buffers of 16 bits and the link carries 12 of them, so that rounding is four times finer, and the colour of what Hades draws over the video (subtitles, the on-screen display) keeps the full detail of RGB, as with this off. Measured against 10-bit films, both roundings stay below the smallest colour difference a person can see. It is not used where the link carries fewer than 12 bits, where Dolby Vision or the 4:2:2 tunnel carries the video, or where the graphics card refuses those buffers: HDR then goes out as before, and the log says why. It applies with the next video. Off (the default): a buffer of 10 bits, as before."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 9ba1c0d040a2d2f5b7d2615d41f731a79cfe4c96..8e1af7a4c2d321cd28b215a52c218f227a713fc9 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7628,3 +7628,15 @@ msgstr ""
+ msgctxt "#60491"
+ msgid "For experts. In the modes where HDMI carries RGB at 10 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest), HDR goes out as RGB at 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. Measured against 10-bit films, that rounding stays below the smallest colour difference a person can see. On: those modes also send HDR10, HLG and HDR10+ over the tunnel as YCbCr 4:2:2 at 12 bits, which carries a 10-bit video exactly where the graphics card passes the pixels through unchanged; the colour of what Hades draws over the video (subtitles, the on-screen display) then has half the horizontal detail of RGB, as at 50 and 60 Hz, and the colour of the video itself loses nothing. Only with \"HDR in 4:2:2 at 12 bits over HDMI 2.0\" on, and where that is used (Intel and AMD graphics). It applies with the next video. Off (the default): those modes send RGB at 10 bits, as before."
+ msgstr ""
++
++#. Hades (2.0): Setting label: videoscreen.hadeshdrrgb12 (core #60492)
++#: system/settings/settings.xml
++msgctxt "#60492"
++msgid "HDR as RGB at 12 bits"
++msgstr ""
++
++#. Hades (2.0): Setting help: videoscreen.hadeshdrrgb12 (core #60493)
++#: system/settings/settings.xml
++msgctxt "#60493"
++msgid "For experts, AMD graphics. In the modes where HDMI carries RGB at 12 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest, with a display that takes 12 bits), HDR goes out from a buffer of 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. On: Hades draws HDR into buffers of 16 bits and the link carries 12 of them, so that rounding is four times finer, and the colour of what Hades draws over the video (subtitles, the on-screen display) keeps the full detail of RGB, as with this off. Measured against 10-bit films, both roundings stay below the smallest colour difference a person can see. It is not used where the link carries fewer than 12 bits, where Dolby Vision or the 4:2:2 tunnel carries the video, or where the graphics card refuses those buffers: HDR then goes out as before, and the log says why. It applies with the next video. Off (the default): a buffer of 10 bits, as before."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index c022c77ad507f6667e34eb8112788246650c9129..622552ab6a57a4c84dd61a6defaeae8ab73e048f 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -7433,3 +7433,15 @@ msgstr "HDR en 4:2:2 a 12 bits en todos los modos"
+ msgctxt "#60491"
+ msgid "For experts. In the modes where HDMI carries RGB at 10 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest), HDR goes out as RGB at 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. Measured against 10-bit films, that rounding stays below the smallest colour difference a person can see. On: those modes also send HDR10, HLG and HDR10+ over the tunnel as YCbCr 4:2:2 at 12 bits, which carries a 10-bit video exactly where the graphics card passes the pixels through unchanged; the colour of what Hades draws over the video (subtitles, the on-screen display) then has half the horizontal detail of RGB, as at 50 and 60 Hz, and the colour of the video itself loses nothing. Only with \"HDR in 4:2:2 at 12 bits over HDMI 2.0\" on, and where that is used (Intel and AMD graphics). It applies with the next video. Off (the default): those modes send RGB at 10 bits, as before."
+ msgstr "Para expertos. En los modos en los que HDMI lleva RGB a 10 bits (3840x2160 a 24, 25 o 30 Hz, 1080p y los demás), el HDR sale en RGB a 10 bits: cada píxel se redondea a 10 bits después de pasar el YCbCr del video a RGB. Medido frente a películas de 10 bits, ese redondeo queda por debajo de la menor diferencia de color que una persona puede ver. Activado: esos modos también envían HDR10, HLG y HDR10+ por el túnel como YCbCr 4:2:2 a 12 bits, que lleva un video de 10 bits exactamente donde la tarjeta gráfica deja pasar los píxeles sin cambiarlos; el color de lo que Hades dibuja sobre el video (subtítulos, la información en pantalla) tiene entonces la mitad del detalle horizontal de RGB, como a 50 y 60 Hz, y el color del propio video no pierde nada. Solo con \"HDR en 4:2:2 a 12 bits por HDMI 2.0\" activado y donde este se usa (gráficas Intel y AMD). Se aplica con el siguiente video. Desactivado (el valor por defecto): esos modos envían RGB a 10 bits, como antes."
++
++#. Hades (2.0): Setting label: videoscreen.hadeshdrrgb12 (core #60492)
++#: system/settings/settings.xml
++msgctxt "#60492"
++msgid "HDR as RGB at 12 bits"
++msgstr "HDR en RGB a 12 bits"
++
++#. Hades (2.0): Setting help: videoscreen.hadeshdrrgb12 (core #60493)
++#: system/settings/settings.xml
++msgctxt "#60493"
++msgid "For experts, AMD graphics. In the modes where HDMI carries RGB at 12 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest, with a display that takes 12 bits), HDR goes out from a buffer of 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. On: Hades draws HDR into buffers of 16 bits and the link carries 12 of them, so that rounding is four times finer, and the colour of what Hades draws over the video (subtitles, the on-screen display) keeps the full detail of RGB, as with this off. Measured against 10-bit films, both roundings stay below the smallest colour difference a person can see. It is not used where the link carries fewer than 12 bits, where Dolby Vision or the 4:2:2 tunnel carries the video, or where the graphics card refuses those buffers: HDR then goes out as before, and the log says why. It applies with the next video. Off (the default): a buffer of 10 bits, as before."
++msgstr "Para expertos, gráficas AMD. En los modos en los que HDMI lleva RGB a 12 bits (3840x2160 a 24, 25 o 30 Hz, 1080p y los demás, con una pantalla que acepta 12 bits), el HDR sale de un búfer de 10 bits: cada píxel se redondea a 10 bits después de pasar el YCbCr del video a RGB. Activado: Hades dibuja el HDR en búferes de 16 bits y el enlace lleva 12 de ellos, así que ese redondeo es cuatro veces más fino, y el color de lo que Hades dibuja sobre el video (subtítulos, la información en pantalla) conserva todo el detalle de RGB, como con este ajuste desactivado. Medidos frente a películas de 10 bits, los dos redondeos quedan por debajo de la menor diferencia de color que una persona puede ver. No se usa donde el enlace lleva menos de 12 bits, donde Dolby Vision o el túnel 4:2:2 llevan el video, o donde la tarjeta gráfica rechaza esos búferes: el HDR sale entonces como antes, y el registro dice por qué. Se aplica con el siguiente video. Desactivado (el valor por defecto): un búfer de 10 bits, como antes."
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 94938294a837a978428e90dd685bcd7bbee69631..fe9e4f2f1a3e7169ad130e7ccc1693fc1d81c4a4 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -7441,3 +7441,15 @@ msgstr "HDR en 4:2:2 a 12 bits en todos los modos"
+ msgctxt "#60491"
+ msgid "For experts. In the modes where HDMI carries RGB at 10 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest), HDR goes out as RGB at 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. Measured against 10-bit films, that rounding stays below the smallest colour difference a person can see. On: those modes also send HDR10, HLG and HDR10+ over the tunnel as YCbCr 4:2:2 at 12 bits, which carries a 10-bit video exactly where the graphics card passes the pixels through unchanged; the colour of what Hades draws over the video (subtitles, the on-screen display) then has half the horizontal detail of RGB, as at 50 and 60 Hz, and the colour of the video itself loses nothing. Only with \"HDR in 4:2:2 at 12 bits over HDMI 2.0\" on, and where that is used (Intel and AMD graphics). It applies with the next video. Off (the default): those modes send RGB at 10 bits, as before."
+ msgstr "Para expertos. En los modos en los que HDMI lleva RGB a 10 bits (3840x2160 a 24, 25 o 30 Hz, 1080p y los demás), el HDR sale en RGB a 10 bits: cada píxel se redondea a 10 bits después de pasar el YCbCr del vídeo a RGB. Medido frente a películas de 10 bits, ese redondeo queda por debajo de la menor diferencia de color que una persona puede ver. Activado: esos modos también envían HDR10, HLG y HDR10+ por el túnel como YCbCr 4:2:2 a 12 bits, que lleva un vídeo de 10 bits exactamente donde la tarjeta gráfica deja pasar los píxeles sin cambiarlos; el color de lo que Hades dibuja sobre el vídeo (subtítulos, la información en pantalla) tiene entonces la mitad del detalle horizontal de RGB, como a 50 y 60 Hz, y el color del propio vídeo no pierde nada. Solo con \"HDR en 4:2:2 a 12 bits por HDMI 2.0\" activado y donde este se usa (gráficas Intel y AMD). Se aplica con el siguiente vídeo. Desactivado (el valor por defecto): esos modos envían RGB a 10 bits, como antes."
++
++#. Hades (2.0): Setting label: videoscreen.hadeshdrrgb12 (core #60492)
++#: system/settings/settings.xml
++msgctxt "#60492"
++msgid "HDR as RGB at 12 bits"
++msgstr "HDR en RGB a 12 bits"
++
++#. Hades (2.0): Setting help: videoscreen.hadeshdrrgb12 (core #60493)
++#: system/settings/settings.xml
++msgctxt "#60493"
++msgid "For experts, AMD graphics. In the modes where HDMI carries RGB at 12 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest, with a display that takes 12 bits), HDR goes out from a buffer of 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. On: Hades draws HDR into buffers of 16 bits and the link carries 12 of them, so that rounding is four times finer, and the colour of what Hades draws over the video (subtitles, the on-screen display) keeps the full detail of RGB, as with this off. Measured against 10-bit films, both roundings stay below the smallest colour difference a person can see. It is not used where the link carries fewer than 12 bits, where Dolby Vision or the 4:2:2 tunnel carries the video, or where the graphics card refuses those buffers: HDR then goes out as before, and the log says why. It applies with the next video. Off (the default): a buffer of 10 bits, as before."
++msgstr "Para expertos, gráficas AMD. En los modos en los que HDMI lleva RGB a 12 bits (3840x2160 a 24, 25 o 30 Hz, 1080p y los demás, con una pantalla que acepta 12 bits), el HDR sale de un búfer de 10 bits: cada píxel se redondea a 10 bits después de pasar el YCbCr del vídeo a RGB. Activado: Hades dibuja el HDR en búferes de 16 bits y el enlace lleva 12 de ellos, así que ese redondeo es cuatro veces más fino, y el color de lo que Hades dibuja sobre el vídeo (subtítulos, la información en pantalla) conserva todo el detalle de RGB, como con este ajuste desactivado. Medidos frente a películas de 10 bits, los dos redondeos quedan por debajo de la menor diferencia de color que una persona puede ver. No se usa donde el enlace lleva menos de 12 bits, donde Dolby Vision o el túnel 4:2:2 llevan el vídeo, o donde la tarjeta gráfica rechaza esos búferes: el HDR sale entonces como antes, y el registro dice por qué. Se aplica con el siguiente vídeo. Desactivado (el valor por defecto): un búfer de 10 bits, como antes."
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index b5c7edd8a0c603ab39168612319fd4af3e8097f4..2c1bded338aa10cc06e8deaf4c48641c5fa30b72 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -7441,3 +7441,15 @@ msgstr "HDR en 4:2:2 a 12 bits en todos los modos"
+ msgctxt "#60491"
+ msgid "For experts. In the modes where HDMI carries RGB at 10 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest), HDR goes out as RGB at 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. Measured against 10-bit films, that rounding stays below the smallest colour difference a person can see. On: those modes also send HDR10, HLG and HDR10+ over the tunnel as YCbCr 4:2:2 at 12 bits, which carries a 10-bit video exactly where the graphics card passes the pixels through unchanged; the colour of what Hades draws over the video (subtitles, the on-screen display) then has half the horizontal detail of RGB, as at 50 and 60 Hz, and the colour of the video itself loses nothing. Only with \"HDR in 4:2:2 at 12 bits over HDMI 2.0\" on, and where that is used (Intel and AMD graphics). It applies with the next video. Off (the default): those modes send RGB at 10 bits, as before."
+ msgstr "Para expertos. En los modos en los que HDMI lleva RGB a 10 bits (3840x2160 a 24, 25 o 30 Hz, 1080p y los demás), el HDR sale en RGB a 10 bits: cada píxel se redondea a 10 bits después de pasar el YCbCr del video a RGB. Medido frente a películas de 10 bits, ese redondeo queda por debajo de la menor diferencia de color que una persona puede ver. Activado: esos modos también envían HDR10, HLG y HDR10+ por el túnel como YCbCr 4:2:2 a 12 bits, que lleva un video de 10 bits exactamente donde la tarjeta gráfica deja pasar los píxeles sin cambiarlos; el color de lo que Hades dibuja sobre el video (subtítulos, la información en pantalla) tiene entonces la mitad del detalle horizontal de RGB, como a 50 y 60 Hz, y el color del propio video no pierde nada. Solo con \"HDR en 4:2:2 a 12 bits por HDMI 2.0\" activado y donde este se usa (gráficas Intel y AMD). Se aplica con el siguiente video. Desactivado (el valor por defecto): esos modos envían RGB a 10 bits, como antes."
++
++#. Hades (2.0): Setting label: videoscreen.hadeshdrrgb12 (core #60492)
++#: system/settings/settings.xml
++msgctxt "#60492"
++msgid "HDR as RGB at 12 bits"
++msgstr "HDR en RGB a 12 bits"
++
++#. Hades (2.0): Setting help: videoscreen.hadeshdrrgb12 (core #60493)
++#: system/settings/settings.xml
++msgctxt "#60493"
++msgid "For experts, AMD graphics. In the modes where HDMI carries RGB at 12 bits (3840x2160 at 24, 25 or 30 Hz, 1080p and the rest, with a display that takes 12 bits), HDR goes out from a buffer of 10 bits: each pixel is rounded to 10 bits after the YCbCr of the video is turned into RGB. On: Hades draws HDR into buffers of 16 bits and the link carries 12 of them, so that rounding is four times finer, and the colour of what Hades draws over the video (subtitles, the on-screen display) keeps the full detail of RGB, as with this off. Measured against 10-bit films, both roundings stay below the smallest colour difference a person can see. It is not used where the link carries fewer than 12 bits, where Dolby Vision or the 4:2:2 tunnel carries the video, or where the graphics card refuses those buffers: HDR then goes out as before, and the log says why. It applies with the next video. Off (the default): a buffer of 10 bits, as before."
++msgstr "Para expertos, gráficas AMD. En los modos en los que HDMI lleva RGB a 12 bits (3840x2160 a 24, 25 o 30 Hz, 1080p y los demás, con una pantalla que acepta 12 bits), el HDR sale de un búfer de 10 bits: cada píxel se redondea a 10 bits después de pasar el YCbCr del video a RGB. Activado: Hades dibuja el HDR en búferes de 16 bits y el enlace lleva 12 de ellos, así que ese redondeo es cuatro veces más fino, y el color de lo que Hades dibuja sobre el video (subtítulos, la información en pantalla) conserva todo el detalle de RGB, como con este ajuste desactivado. Medidos frente a películas de 10 bits, los dos redondeos quedan por debajo de la menor diferencia de color que una persona puede ver. No se usa donde el enlace lleva menos de 12 bits, donde Dolby Vision o el túnel 4:2:2 llevan el video, o donde la tarjeta gráfica rechaza esos búferes: el HDR sale entonces como antes, y el registro dice por qué. Se aplica con el siguiente video. Desactivado (el valor por defecto): un búfer de 10 bits, como antes."
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 78209370af18bceba49649d0aa67456f5d875ac2..808d18b5aefef26554c3f2b6f57b24c01ca58ff0 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -5423,6 +5423,23 @@
+         <default>false</default>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades (2.0): HDR as RGB at 12 bits from Kodi's own buffers of 16-bit components, on amdgpu
++           where the link carries RGB at 12 bits (windowing/gbm/DeepRgb.h): off, because what it gains
++           is below what can be seen and it has not been seen on hardware -->
++      <setting id="videoscreen.hadeshdrrgb12" type="boolean" label="60492" help="60493">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <dependencies>
++          <dependency type="visible" on="property" name="supportsdeeprgb"/>
++        </dependencies>
++        <level>3</level>
++        <default>false</default>
++        <control type="toggle" />
++      </setting>
+       <setting id="videoscreen.hadeshdr420" type="integer" label="59848" help="59849">
+         <requirement>
+           <and>
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 6483f2f38b18e24343861a10c9f381bb659680ed..08219c9ea25c02fe588dc8ef3a142a50697a5779 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -405,6 +405,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesguicurve",
+     "videoscreen.hadeshdr10tunnel",
+     "videoscreen.hadeshdr10tunnelall",
++    "videoscreen.hadeshdrrgb12",
+     "videoscreen.hadeshdr420",
+     "videoscreen.hadescolorformat",
+     "videoscreen.hadesmaxbpc",
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index 6ed8f6273f62f7af6b4ee68b8eb37543e1f4f0cf..c6007d71a80e86fc71380a02a7f02466a11edd1c 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -220,6 +220,15 @@ bool SupportsHdr10TunnelChoice(const std::string& /*condition*/,
+   return winSystem && winSystem->SupportsHdr10TunnelChoice();
+ }
+ 
++// Hades (2.0): the setting of HDR as RGB at 12 bits, where the output may have it (DeepRgb.h)
++bool SupportsDeepRgbChoice(const std::string& /*condition*/,
++                           const std::string& /*value*/,
++                           const SettingConstPtr& /*setting*/)
++{
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->SupportsDeepRgbChoice();
++}
++
+ // Hades: the setting of Dolby Vision through the converter of the board, where the output has one
+ bool SupportsDVConverterChoice(const std::string& /*condition*/,
+                                const std::string& /*value*/,
+@@ -674,6 +683,7 @@ void CSettingConditions::Initialize()
+   m_complexConditions.try_emplace("offerspconaudio", OffersBootOptionPconAudio);
+   m_complexConditions.try_emplace("supportsoutputformat", SupportsOutputFormatChoice);
+   m_complexConditions.try_emplace("supportshdr10tunnel", SupportsHdr10TunnelChoice);
++  m_complexConditions.try_emplace("supportsdeeprgb", SupportsDeepRgbChoice);
+   m_complexConditions.try_emplace("supportsmaxbits", SupportsMaxBitsChoice);
+   m_complexConditions.try_emplace("supportshdmivrroff", SupportsHdmiVrrChoice);
+   m_complexConditions.try_emplace("supportscontenttype", SupportsContentTypeChoice);
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 91e04a35415c315018a7489edabbaee249361951..d08f4109687189632567ff127620f8611d4713b4 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -512,6 +512,9 @@ public:
+   //! Hades (2.0): ... and in every mode, also where the ordinary output is RGB at 10 bits or more:
+   //! HDR10Tunnel.h, Input::everyMode
+   static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10TUNNELALL = "videoscreen.hadeshdr10tunnelall";
++  //! Hades (2.0): HDR as RGB at 12 bits from buffers of 16-bit components, on amdgpu:
++  //! windowing/gbm/DeepRgb.h
++  static constexpr auto SETTING_VIDEOSCREEN_HADESHDRRGB12 = "videoscreen.hadeshdrrgb12";
+   //! Hades: the depth of the link by the user's choice: 0 automatic, 8, 10 or 12 ("max bpc")
+   static constexpr auto SETTING_VIDEOSCREEN_HADESMAXBPC = "videoscreen.hadesmaxbpc";
+   //! Hades: native output through the DisplayPort to HDMI converter of a board (i915 and xe): 0
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 5034a979395fffeb52bcf5deeafea2a392e0a982..5dcfa92e963986c665482bb61d4e4c66af8f03bd 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -994,9 +994,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // second and the folder of animation: labels, help (the same numbers in Estuary)
+   if (labelId >= 60000 && labelId <= 60004)
+     return CGUIUtils::GetHadesString(labelId, labelId);
+-  // ... and (2.0) HDR in 4:2:2 at 12 bits in every mode (System > HDR): label, help (the same
+-  // numbers in Estuary)
+-  if (labelId == 60490 || labelId == 60491)
++  // ... and (2.0) HDR in 4:2:2 at 12 bits in every mode, HDR as RGB at 12 bits (System > HDR):
++  // labels, help (the same numbers in Estuary)
++  if (labelId >= 60490 && labelId <= 60493)
+     return CGUIUtils::GetHadesString(labelId, labelId);
+   // SDR videos of BT.2020 sent as they are (System > Display): label, help
+   if (labelId == 62120 || labelId == 62121)
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 430094d6613296b178d301ba4e108d26e0e52949..3099f70cf419007047c81bee5855695a810d3fbf 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -122,6 +122,9 @@ public:
+   //! the
+   //! tunnel, i915 and amdgpu): the setting of it is shown.
+   virtual bool SupportsHdr10TunnelChoice() const { return false; }
++  //! \brief Hades (2.0): amdgpu on a display core that has the tunnel (DCN): the setting of HDR as
++  //! RGB at 12 bits is shown (windowing/gbm/DeepRgb.h)
++  virtual bool SupportsDeepRgbChoice() const { return false; }
+   //! \brief Hades: Kodi can set the depth of the link ("max bpc") on this output by the user's
+   //! choice (not nvidia-drm, which has its own setting for HDR): the setting for it is shown.
+   virtual bool SupportsMaxBitsChoice() const { return false; }
+diff --git a/xbmc/windowing/gbm/DeepRgb.h b/xbmc/windowing/gbm/DeepRgb.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..92d287180e9de7307deacd930cd90878910f5e55
+--- /dev/null
++++ b/xbmc/windowing/gbm/DeepRgb.h
+@@ -0,0 +1,160 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string_view>
++
++namespace KODI::WINDOWING::GBM::DEEP_RGB
++{
++
++/*!
++ * \brief Hades (2.0): HDR as RGB at 12 bits from buffers of 16 bits per component, on amdgpu
++ *        (videoscreen.hadeshdrrgb12, an expert setting, off)
++ *
++ * Kodi draws HDR into a buffer of 10 bits on amdgpu (the window of EGL: FormatBits()), which
++ * rounds each pixel to 10 bits after its conversion from YCbCr to RGB, also where the link carries
++ * 12 (3840x2160 at 24, 25 and 30 Hz and 1080p over HDMI TMDS, with a display that declares
++ * 36-bit deep colour). Here, instead, Kodi's own buffers of 16-bit unsigned normalized components
++ * (DRM_FORMAT_XBGR16161616/ABGR16161616, COwnScanout) take the place of the window's, so that the
++ * display pipe gets more than the link carries:
++ * - amdgpu offers those formats on its primary planes (amdgpu_dm_plane.c, rgb_formats[]) and DC
++ *   reads them as ARGB16161616 UNORM (amdgpu_dm.c, fill_dc_plane_info_and_addr(); the DPP's format
++ *   converter, pixel format 26, in dcn10_dpp.c, dcn20_dpp.c, dcn30_dpp.c, dcn401_dpp.c and
++ *   dcn42_dpp.c), red and blue put in place by the crossbar of the HUBP (dcn20_hubp.c);
++ * - with RGB input the input CSC is bypassed (dpp3_cnv_setup(): INPUT_CSC_SELECT_BYPASS), a CRTC
++ *   without a gamma table has its output transfer function bypassed
++ *   (amdgpu_dm_set_atomic_regamma(): TF_TYPE_BYPASS), and Kodi sets no table, CTM or plane
++ *   colour property for HDR;
++ * - at 12 bits and more the output formatter neither truncates nor dithers
++ *   (resource_build_bit_depth_reduction_params(): DITHER_OPTION_DISABLE above 10 bits), while at
++ *   10 it dithers spatially (DITHER_OPTION_SPATIAL10): so only where the link carries RGB at 12
++ *   bits or more, as the kernel says it (DVBRIDGE_LINK_FORMAT, after the HDR signalling is on).
++ * What the pipe does between the 16 bits of the buffer and the 12 of the link (truncation or
++ * rounding) is not documented. Measured against 10-bit PQ masters, every such rule errs 0.06 to
++ * 0.12 delta E ITP on average where the 10-bit buffer errs 0.22 to 0.29 (both below 1, what can
++ * be seen); the colour of what is drawn over the video keeps the full detail of RGB.
++ *
++ * Only on a display core of amdgpu that the Hades kernel has reviewed for the pipe of the tunnel:
++ * the connector has DVBRIDGE_HDR10_TUNNEL_LAB (amdgpu_dm_dvbridge_reviewed(): DCN, not 2.0.1 nor
++ * 6.0) and the kernel was not told to offer it on DCE (amdgpu.dvbridge_dce). Not on i915 and xe:
++ * HDMI at 12 bits is off there from display version 11 on (linux-9800: intel_hdmi.c,
++ * intel_hdmi_source_bpc_possible(), for 4K at 23.976 Hz with HBR audio), and before that FP16 is
++ * the only deep scanout format (11 significant bits). Not on nvidia-drm: its half-float output
++ * already goes out at 12 bits where the link carries them (FloatOutputUsable()).
++ *
++ * Nothing of DRM or GL is here: a test runs it on the host.
++ */
++
++//! What the decision looks at (read on the thread that presents, after the depth question)
++struct Facts
++{
++  bool setting = false; //!< videoscreen.hadeshdrrgb12 is on
++  std::string_view driver; //!< "amdgpu", "i915", "nvidia-drm"...
++  bool reviewedCore = false; //!< the connector has DVBRIDGE_HDR10_TUNNEL_LAB
++  bool dceRequested = false; //!< amdgpu.dvbridge_dce is on (or could not be read as off)
++  bool gles = false; //!< the GLES window system (Kodi's own buffers are GLES only)
++  bool hdr = false; //!< PQ or HLG signalling on the output
++  bool dv = false; //!< native Dolby Vision (its own transport)
++  bool tunnel = false; //!< HDR goes over the tunnel (YCbCr 4:2:2 in RGB at 8 bits)
++  bool framePacked = false; //!< a frame-packed (3D) mode, which has buffers of its own
++  int videoBits = 0; //!< the depth of the video (VideoPicture::colorBits)
++  std::string_view linkFormat; //!< DVBRIDGE_LINK_FORMAT: "rgb", "ycbcr422"... (empty: not said)
++  unsigned int linkBpc = 0; //!< ... and its bits per component (0: not said)
++};
++
++//! The answer, and why not
++enum class Why
++{
++  USE, //!< buffers of 16 bits for this output
++  SETTING, //!< the setting is off
++  DRIVER, //!< not amdgpu
++  CORE, //!< a display core that the kernel has not reviewed for it, or DCE on request
++  GL, //!< not GLES
++  NOT_HDR, //!< no HDR signalling
++  DOLBY_VISION, //!< native Dolby Vision
++  TUNNEL, //!< HDR over the tunnel
++  FRAME_PACKED, //!< a frame-packed mode
++  VIDEO, //!< a video of 8 bits (nothing more to keep)
++  LINK_UNKNOWN, //!< the kernel did not say what the link carries
++  LINK_NOT_RGB, //!< the link carries YCbCr
++  LINK_SHALLOW, //!< the link carries fewer than 12 bits (dithered at 10 on amdgpu)
++};
++
++//! Checked in this order: the first that fails is the reason
++constexpr Why Decide(const Facts& f)
++{
++  if (!f.setting)
++    return Why::SETTING;
++  if (f.driver != "amdgpu")
++    return Why::DRIVER;
++  if (!f.reviewedCore || f.dceRequested)
++    return Why::CORE;
++  if (!f.gles)
++    return Why::GL;
++  if (!f.hdr)
++    return Why::NOT_HDR;
++  if (f.dv)
++    return Why::DOLBY_VISION;
++  if (f.tunnel)
++    return Why::TUNNEL;
++  if (f.framePacked)
++    return Why::FRAME_PACKED;
++  if (f.videoBits <= 8)
++    return Why::VIDEO;
++  if (f.linkFormat.empty() || f.linkBpc == 0)
++    return Why::LINK_UNKNOWN;
++  if (f.linkFormat != "rgb")
++    return Why::LINK_NOT_RGB;
++  if (f.linkBpc < 12)
++    return Why::LINK_SHALLOW;
++  return Why::USE;
++}
++
++constexpr bool Use(const Facts& f)
++{
++  return Decide(f) == Why::USE;
++}
++
++//! For the log line that says why not, where the setting is on
++constexpr const char* WhyText(Why why)
++{
++  switch (why)
++  {
++    case Why::USE:
++      return "it is used";
++    case Why::SETTING:
++      return "the setting is off";
++    case Why::DRIVER:
++      return "the graphics driver is not amdgpu";
++    case Why::CORE:
++      return "the display core is not one that the kernel reviewed for it (DCN with the tunnel; "
++             "not DCE, also with amdgpu.dvbridge_dce)";
++    case Why::GL:
++      return "Kodi runs with desktop OpenGL";
++    case Why::NOT_HDR:
++      return "the output has no HDR signalling";
++    case Why::DOLBY_VISION:
++      return "native Dolby Vision has its own transport";
++    case Why::TUNNEL:
++      return "HDR goes over the tunnel";
++    case Why::FRAME_PACKED:
++      return "the mode is frame-packed 3D";
++    case Why::VIDEO:
++      return "the video has 8 bits";
++    case Why::LINK_UNKNOWN:
++      return "the kernel did not say what the link carries";
++    case Why::LINK_NOT_RGB:
++      return "the link carries YCbCr, not RGB";
++    case Why::LINK_SHALLOW:
++      return "the link carries fewer than 12 bits per component (amdgpu dithers at 10)";
++  }
++  return "";
++}
++
++} // namespace KODI::WINDOWING::GBM::DEEP_RGB
+diff --git a/xbmc/windowing/gbm/OwnScanout.cpp b/xbmc/windowing/gbm/OwnScanout.cpp
+index 1c32a75a619327e1e0248fab949ad614558e8f67..825d9b504f13b534ff7ad07a876789627cc49e2c 100644
+--- a/xbmc/windowing/gbm/OwnScanout.cpp
++++ b/xbmc/windowing/gbm/OwnScanout.cpp
+@@ -29,6 +29,11 @@
+ 
+ #include "system_gl.h"
+ 
++// (Hades, 2.0: EXT_texture_norm16, where the headers of GLES lack it)
++#ifndef GL_RGBA16_EXT
++#define GL_RGBA16_EXT 0x805B
++#endif
++
+ #if defined(__SSE2__)
+ #include <emmintrin.h>
+ #endif
+@@ -77,11 +82,21 @@ constexpr float PROBE_FLOATS[4][3] = {{0.0009765625f, 0.5009765625f, 0.250244140
+ // comes back as it was written, or the buffer is not one that Kodi can draw into and read
+ constexpr unsigned int PROBE_BYTES[4][3] = {
+     {1, 2, 3}, {128, 129, 254}, {254, 1, 128}, {3, 254, 129}};
+-
+-// The clear colour of a probe pixel, in the depth of the buffer
++// Hades (2.0): 12-bit codes for the buffers of 16-bit components (IsUnorm16()), which neither a
++// buffer of 10 bits nor one of 8 keeps (each comes back as another after round(code * 1023 / 4095)
++// and round(value * 4095 / 1023), or the same with 255); read back as 16-bit values, round(value *
++// 4095 / 65535) gives each one as it was written
++constexpr unsigned int PROBE_CODES12[4][3] = {
++    {1, 2, 3}, {2049, 2051, 4093}, {4094, 1, 2049}, {3, 4094, 2051}};
++
++// The clear colour of a probe pixel, in the depth of the buffer (12: a buffer of 16-bit components,
++// with 12-bit codes)
+ void ProbeColour(int pixel, int bits)
+ {
+-  if (bits == 16)
++  if (bits == 12)
++    glClearColor(PROBE_CODES12[pixel][0] / 4095.0f, PROBE_CODES12[pixel][1] / 4095.0f,
++                 PROBE_CODES12[pixel][2] / 4095.0f, 1.0f);
++  else if (bits == 16)
+     glClearColor(PROBE_FLOATS[pixel][0], PROBE_FLOATS[pixel][1], PROBE_FLOATS[pixel][2], 1.0f);
+   else if (bits == 8)
+     glClearColor(PROBE_BYTES[pixel][0] / 255.0f, PROBE_BYTES[pixel][1] / 255.0f,
+@@ -350,6 +365,9 @@ int COwnScanout::Bits(uint32_t format)
+       return 10;
+     case DRM_FORMAT_ABGR16161616F:
+     case DRM_FORMAT_XBGR16161616F:
++    // (Hades, 2.0: DeepRgb.h)
++    case DRM_FORMAT_ABGR16161616:
++    case DRM_FORMAT_XBGR16161616:
+       return 16;
+     default:
+       return 0;
+@@ -358,7 +376,12 @@ int COwnScanout::Bits(uint32_t format)
+ 
+ bool COwnScanout::IsFloat(uint32_t format)
+ {
+-  return Bits(format) == 16;
++  return format == DRM_FORMAT_ABGR16161616F || format == DRM_FORMAT_XBGR16161616F;
++}
++
++bool COwnScanout::IsUnorm16(uint32_t format)
++{
++  return format == DRM_FORMAT_ABGR16161616 || format == DRM_FORMAT_XBGR16161616;
+ }
+ 
+ std::optional<bool> COwnScanout::MemoryIsBgra(uint32_t format)
+@@ -822,6 +845,23 @@ bool COwnScanout::FlipProbe(
+           expected[c] = pass == 0 ? static_cast<double>(PROBE_FLOATS[pixel][c]) : 0.0;
+         }
+       }
++      else if (bits == 12)
++      {
++        // (Hades, 2.0: 16-bit components, read as such: EXT_texture_norm16)
++        uint16_t values[4]{};
++        glReadPixels(pixel, row, 1, 1, GL_RGBA, GL_UNSIGNED_SHORT, values);
++        if (glGetError() != GL_NO_ERROR)
++        {
++          failed = "the buffer cannot be read back as 16-bit values";
++          same = false;
++          break;
++        }
++        for (int c = 0; c < 3; ++c)
++        {
++          value[c] = static_cast<double>(std::lround(values[c] * 4095.0 / 65535.0));
++          expected[c] = pass == 0 ? PROBE_CODES12[pixel][c] : 0.0;
++        }
++      }
+       else if (bits == 8)
+       {
+         uint8_t bytes[4]{};
+@@ -957,6 +997,34 @@ bool COwnScanout::Probe(unsigned int framebuffer, int bits, std::string& failed)
+           break;
+         }
+   }
++  else if (bits == 12)
++  {
++    // Hades (2.0): 16-bit components, read as such (EXT_texture_norm16), and the 12-bit codes
++    // that they stand for compared
++    uint16_t values[16]{};
++    glReadPixels(0, 0, 4, 1, GL_RGBA, GL_UNSIGNED_SHORT, values);
++    if (glGetError() != GL_NO_ERROR)
++    {
++      failed = "the buffer cannot be read back as 16-bit values";
++      same = false;
++    }
++    for (int pixel = 0; same && pixel < 4; ++pixel)
++      for (int c = 0; c < 3; ++c)
++      {
++        const auto code =
++            static_cast<unsigned int>(std::lround(values[pixel * 4 + c] * 4095.0 / 65535.0));
++        if (code != PROBE_CODES12[pixel][c])
++        {
++          snprintf(text, sizeof(text),
++                   "a 12-bit value did not come back as it was written (%u for %u, pixel %d "
++                   "component %d; %d bits of red)",
++                   code, PROBE_CODES12[pixel][c], pixel, c, redBits);
++          failed = text;
++          same = false;
++          break;
++        }
++      }
++  }
+   else if (bits == 8)
+   {
+     uint8_t bytes[16]{};
+@@ -1053,10 +1121,18 @@ std::shared_ptr<COwnScanout> COwnScanout::Create(gbm_device* device,
+ {
+   if (!Supported(format))
+   {
+-    failed = "the format " + FourCC(format) + " is not one of 8 or 10 bits or of half floats";
++    failed = "the format " + FourCC(format) + " is not one of 8, 10 or 16 bits or of half floats";
+     return nullptr;
+   }
+   const int bits = Bits(format);
++  // (Hades, 2.0: those of 16-bit components are checked with 12-bit codes, and GL draws into them
++  // only with EXT_texture_norm16)
++  const int probeBits = IsUnorm16(format) ? 12 : bits;
++  if (IsUnorm16(format) && !HasGLExtension("GL_EXT_texture_norm16"))
++  {
++    failed = "GL cannot draw into buffers of 16-bit components (no GL_EXT_texture_norm16)";
++    return nullptr;
++  }
+   std::shared_ptr<COwnScanout> own(new COwnScanout());
+   own->m_display = display;
+   own->m_width = width;
+@@ -1148,7 +1224,7 @@ std::shared_ptr<COwnScanout> COwnScanout::Create(gbm_device* device,
+       }
+       if (buffer.image == EGL_NO_IMAGE_KHR ||
+           !MakeTarget(buffer.image, buffer.renderbuffer, buffer.framebuffer, drawFailed) ||
+-          !Probe(buffer.framebuffer, bits, drawFailed))
++          !Probe(buffer.framebuffer, probeBits, drawFailed))
+       {
+         own->m_copy = true;
+         own->m_copyReason = drawFailed;
+@@ -1256,7 +1332,7 @@ std::shared_ptr<COwnScanout> COwnScanout::Create(gbm_device* device,
+     const bool drawn =
+         buffer.image != EGL_NO_IMAGE_KHR &&
+         MakeTarget(buffer.image, buffer.renderbuffer, buffer.framebuffer, drawFailed) &&
+-        Probe(buffer.framebuffer, bits, drawFailed);
++        Probe(buffer.framebuffer, probeBits, drawFailed);
+     if (!drawn)
+     {
+       failed = drawFailed;
+@@ -1275,7 +1351,8 @@ std::shared_ptr<COwnScanout> COwnScanout::Create(gbm_device* device,
+ 
+   if (flipOnGpu)
+   {
+-    // Where the frame is drawn, upright, in the format of the buffers (RGBA8, RGB10_A2 or RGBA16F)
++    // Where the frame is drawn, upright, in the format of the buffers (RGBA8, RGB10_A2, RGBA16F or,
++    // Hades 2.0, RGBA16)
+     GLint previousFramebuffer = 0, previousRenderbuffer = 0;
+     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
+     glGetIntegerv(GL_RENDERBUFFER_BINDING, &previousRenderbuffer);
+@@ -1286,8 +1363,10 @@ std::shared_ptr<COwnScanout> COwnScanout::Create(gbm_device* device,
+     glGenRenderbuffers(1, &rb);
+     glBindRenderbuffer(GL_RENDERBUFFER, rb);
+     glRenderbufferStorage(GL_RENDERBUFFER,
+-                          bits == 16 ? GL_RGBA16F : (bits == 8 ? GL_RGBA8 : GL_RGB10_A2), width,
+-                          height);
++                          IsUnorm16(format) ? GL_RGBA16_EXT
++                          : bits == 16      ? GL_RGBA16F
++                                            : (bits == 8 ? GL_RGBA8 : GL_RGB10_A2),
++                          width, height);
+     const GLenum storageError = glGetError();
+     glGenFramebuffers(1, &fb);
+     glBindFramebuffer(GL_FRAMEBUFFER, fb);
+@@ -1316,7 +1395,7 @@ std::shared_ptr<COwnScanout> COwnScanout::Create(gbm_device* device,
+     if (!own->m_copy && memory == Memory::DUMB)
+     {
+       std::string layout;
+-      if (!FlipProbe(fb, own->m_buffers.front().framebuffer, width, height, bits, layout) ||
++      if (!FlipProbe(fb, own->m_buffers.front().framebuffer, width, height, probeBits, layout) ||
+           !own->DumbLayoutProbe(layout))
+       {
+         own->ReleaseTargets();
+@@ -1341,7 +1420,7 @@ std::shared_ptr<COwnScanout> COwnScanout::Create(gbm_device* device,
+       own->MakePackBuffers();
+     if (own->m_copy
+             ? !own->CopyProbe(failed)
+-            : !FlipProbe(fb, own->m_buffers.front().framebuffer, width, height, bits, failed))
++            : !FlipProbe(fb, own->m_buffers.front().framebuffer, width, height, probeBits, failed))
+       return nullptr;
+   }
+   return own;
+diff --git a/xbmc/windowing/gbm/OwnScanout.h b/xbmc/windowing/gbm/OwnScanout.h
+index 3ff73703a7880fb1e501626d372d35f055abdc06..63eeb44094145beb8a5002191507edc9a5b43193 100644
+--- a/xbmc/windowing/gbm/OwnScanout.h
++++ b/xbmc/windowing/gbm/OwnScanout.h
+@@ -323,11 +323,15 @@ public:
+   static bool RowHolds(
+       const uint8_t* row, uint32_t format, bool probe, const char* where, std::string& failed);
+ 
+-  //! The format is one these buffers can be made of (8-bit, 10-bit or half-float RGB)
++  //! The format is one these buffers can be made of (8-bit, 10-bit, 16-bit or half-float RGB)
+   static bool Supported(uint32_t format);
+-  //! Bits of each component of the format (8, 10, or 16 for half floats; 0 when not Supported())
++  //! Bits of each component of the format (8, 10, or 16 for half floats and for 16-bit unsigned
++  //! normalized components; 0 when not Supported())
+   static int Bits(uint32_t format);
+   static bool IsFloat(uint32_t format);
++  //! Hades (2.0): 16-bit unsigned normalized components (XBGR16161616, ABGR16161616), for RGB at
++  //! 12 bits on amdgpu (DeepRgb.h): checked with 12-bit codes, the depth of the link
++  static bool IsUnorm16(uint32_t format);
+ 
+   // Steps of Create(), on their own for the test of the host (and for nothing else)
+   //! \brief An EGL image of the buffer that the descriptor names (the fds are not taken)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index fbfcc5b9a15f323c2b6090b15dafd282d6ff293a..b89f1a7d71bc1cab8144e559d88269a38513a0ef 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -332,6 +332,10 @@ public:
+   bool SupportsHDRDepthChoice() const override { return m_hdrDepthChoice; }
+   bool SupportsOutputFormatChoice() const override { return m_outputFormatChoice; }
+   bool SupportsHdr10TunnelChoice() const override { return m_hdr10TunnelProperty; }
++  bool SupportsDeepRgbChoice() const override
++  {
++    return m_hdr10TunnelProperty && m_DRM && m_DRM->DriverName() == "amdgpu";
++  }
+   bool SupportsMaxBitsChoice() const override { return m_maxBitsChoice; }
+   bool SupportsHdmiVrrChoice() const override { return m_hdmiVrrChoice; }
+   bool SupportsVrrVideoChoice() const override { return m_vrrVideoChoice; }
+diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+index aa616f535707ab6448594df603cd381b2cc26640..6dee7856eb05432ab4c5d2743ad08727388b0d6c 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+@@ -167,8 +167,11 @@ bool CWinSystemGbmEGLContext::ChooseEGLConfig(EGLint renderableType, int bitDept
+                        {
+                          if (!format.active)
+                            return false;
++                         // (Hades, 2.0: those of 16-bit components are for Kodi's own
++                         // buffers alone, DeepRgb.h)
+                          if (bitDepth > 8)
+-                           return format.bpp >= 10 && format.bpp <= bitDepth;
++                           return format.bpp >= 10 && format.bpp <= bitDepth &&
++                                  !COwnScanout::IsUnorm16(format.drm);
+                          return format.bpp <= 8;
+                        });
+   // Among formats of the same depth keep the order of the list (RGB before BGR).
+@@ -218,13 +221,19 @@ bool CWinSystemGbmEGLContext::CreateNewWindow(const std::string& name,
+   // again during that video: the renderer is configured (SetVideoOutput()) before the mode of the
+   // video is chosen (CRenderManager::UpdateResolution(), which only updates the renderer), and the
+   // GUI resolution set during a video changes the window too.
+-  const int ownDepth = OwnScanoutOn() ? m_ownDepth : 0;
++  const int ownDepth = OwnScanoutOn() && !m_ownDeepRgb ? m_ownDepth : 0;
+   if (ownDepth)
+     OwnScanoutStop("the window is made again, for another mode", false);
+   // Hades: ... and those of a frame-packed mode go with its window: a new frame-packed mode asks for
+   // them again (FramePackedOwnStart(), below)
+   else if (OwnScanoutOn() && m_ownFramePacked)
+     OwnScanoutStop("the window is made again, for another mode", false);
++  // Hades (2.0): ... and those of 16-bit components too: asked again once what the link of the new
++  // mode carries is known (DeepRgbFollow())
++  else if (OwnScanoutOn() && m_ownDeepRgb)
++    OwnScanoutStop("the window is made again, for another mode: RGB at 12 bits is asked again once "
++                   "what its link carries is known",
++                   false);
+ 
+   if (!DestroyWindow())
+   {
+@@ -725,6 +734,8 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+   // across the rebuild, no shader-rebuild. The next flip forces a modeset
+   // when needed (amdgpu), on other drivers it is a fast flip."
+   const int bitDepth = VideoOutputBitDepth(videoPicture);
++  // (Hades, 2.0: for DeepRgbFollow())
++  m_videoBits = bitDepth;
+ 
+   // Another video has started since this was last here (VideoStarted(); a renderer is also made
+   // again within a video). A half-float output that showed the last video and did not fail in
+@@ -765,6 +776,13 @@ bool CWinSystemGbmEGLContext::SetVideoOutput(const VideoPicture* videoPicture)
+   if (OwnScanoutOn() && m_ownFramePacked)
+     return CWinSystemGbm::SetVideoOutput(videoPicture);
+ 
++  // Hades (2.0): buffers of 16-bit components stay for the next video of more than 8 bits, or the
++  // renderer made again within this one, and DeepRgb.h is asked again for it once the depth
++  // question has its answer (DeepRgbAsk(): what it says then decides whether they stay)
++  m_deepRgbAsked = false;
++  if (OwnScanoutOn() && m_ownDeepRgb && bitDepth > 8)
++    return CWinSystemGbm::SetVideoOutput(videoPicture);
++
+   // Hades: video of more than 8 bits through buffers that Kodi allocates itself, where the planes
+   // take them and EGL offers no window of them (OwnScanoutWanted()). Where they cannot be made, or
+   // fail their checks, the output is the window's, as below.
+@@ -873,6 +891,7 @@ bool CWinSystemGbmEGLContext::DestroyWindowSystem()
+   m_ownRetired.clear();
+   m_ownBits = 0;
+   m_ownFramePacked = false;
++  m_ownDeepRgb = false;
+   CDVDFactoryCodec::ClearHWAccels();
+   VIDEOPLAYER::CRendererFactory::ClearRenderer();
+   m_eglContext.Destroy();
+@@ -915,7 +934,7 @@ bool CWinSystemGbmEGLContext::OwnScanoutWanted(int bitDepth)
+   return !window;
+ }
+ 
+-bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
++bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth, bool deepRgb)
+ {
+ #if defined(HAS_GLES)
+   if (OwnScanoutOn())
+@@ -932,14 +951,31 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
+   const bool flipOnGpu = !CDRMUtils::CanReflectY(plane);
+ 
+   std::vector<const outputformat*> candidates;
+-  for (const auto& format : m_DRM->GetOutputFormats())
+-    if (format.active && format.bpp >= 10 && format.bpp <= bitDepth &&
+-        COwnScanout::Bits(format.drm) == 10)
+-      candidates.push_back(&format);
+-  if (FloatOutputUsable())
++  // Hades (2.0): those of 16-bit components alone, for RGB at 12 bits (DeepRgb.h)
++  if (deepRgb)
++  {
++    for (const auto& format : m_DRM->GetOutputFormats())
++      if (format.active && COwnScanout::IsUnorm16(format.drm))
++        candidates.push_back(&format);
++    if (candidates.empty())
++    {
++      if (m_ownFailedKeys.insert("no-formats-16").second)
++        CLog::LogF(LOGINFO, "HDR output: no plane takes a buffer of 16-bit components: HDR goes "
++                            "out from the window's buffer of 10 bits");
++      return false;
++    }
++  }
++  else
++  {
+     for (const auto& format : m_DRM->GetOutputFormats())
+-      if (format.active && COwnScanout::IsFloat(format.drm))
++      if (format.active && format.bpp >= 10 && format.bpp <= bitDepth &&
++          COwnScanout::Bits(format.drm) == 10)
+         candidates.push_back(&format);
++    if (FloatOutputUsable())
++      for (const auto& format : m_DRM->GetOutputFormats())
++        if (format.active && COwnScanout::IsFloat(format.drm))
++          candidates.push_back(&format);
++  }
+   if (candidates.empty())
+   {
+     if (m_ownFailedKeys.insert("no-formats").second)
+@@ -1001,6 +1037,7 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
+     m_ownFloat = own->Floating();
+     m_ownBits = own->OutputBits();
+     m_ownDepth = bitDepth;
++    m_ownDeepRgb = deepRgb;
+     plane->SetFormat(own->Format());
+     plane->SetModifier(own->Modifier());
+     BindOwnBack();
+@@ -1019,14 +1056,18 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
+                "HDR output: video of more than 8 bits goes out at {} bits through {} buffers of {} "
+                "(modifier {}) that Kodi allocates itself and draws into, {}x{}, {}: {}; checked "
+                "before use (values of more than 8 bits written and read back, {})",
+-               own->OutputBits() == 16 ? "more than 10" : "10", COwnScanout::BUFFERS,
+-               DRMHELPERS::FourCCToString(own->Format()),
++               deepRgb                   ? "12"
++               : own->OutputBits() == 16 ? "more than 10"
++                                         : "10",
++               COwnScanout::BUFFERS, DRMHELPERS::FourCCToString(own->Format()),
+                DRMHELPERS::ModifierToString(own->Modifier()), m_nWidth, m_nHeight,
+                flipOnGpu ? "flipped from top to bottom by the GPU when each frame is swapped (the "
+                            "plane cannot reflect them)"
+                          : "reflected from top to bottom by the plane",
+-               m_floatOutputSupported ? "the EGL of nvidia-drm offers no window of that depth"
+-                                      : "asked for in advancedsettings.xml (hdrownbuffersalways)",
++               deepRgb ? "the link carries RGB at 12 bits, and the setting \"HDR as RGB at 12 "
++                         "bits\" is on (DeepRgb.h)"
++               : m_floatOutputSupported ? "the EGL of nvidia-drm offers no window of that depth"
++                                        : "asked for in advancedsettings.xml (hdrownbuffersalways)",
+                flipOnGpu ? "a frame flipped by the GPU and read back, and a test commit"
+                          : "and a test commit with the reflection");
+     return true;
+@@ -1037,6 +1078,25 @@ bool CWinSystemGbmEGLContext::OwnScanoutStart(int bitDepth)
+ #endif
+ }
+ 
++void CWinSystemGbmEGLContext::DeepRgbFollow(bool wanted, const char* why)
++{
++#if defined(HAS_GLES)
++  if (!wanted)
++  {
++    if (OwnScanoutOn() && m_ownDeepRgb)
++      OwnScanoutStop(std::string("RGB at 12 bits is not asked for any more (") + why +
++                         "): back to the window's buffer of 10 bits",
++                     false);
++    return;
++  }
++  // (the video of more than 8 bits goes on in the window's buffer of 10 bits where Kodi's own of 16
++  // bits cannot be made, or fail their checks: OwnScanoutStart() says why, and does not try them
++  // again in this mode on this display)
++  if (!OwnScanoutOn() && m_DRM && m_DRM->GetCrtc())
++    OwnScanoutStart(m_videoBits, true);
++#endif
++}
++
+ void CWinSystemGbmEGLContext::OwnScanoutStop(const std::string& why, bool failed)
+ {
+   if (!OwnScanoutOn())
+@@ -1051,6 +1111,7 @@ void CWinSystemGbmEGLContext::OwnScanoutStop(const std::string& why, bool failed
+   m_ownBits = 0;
+   m_ownFloat = false;
+   m_ownDepth = 0;
++  m_ownDeepRgb = false;
+   m_ownFullFrames = COwnScanout::BUFFERS + 1;
+   COwnScanout::UnbindAll();
+   if (CDRMPlane* plane = m_DRM->GetGuiPlane() ? m_DRM->GetGuiPlane() : m_DRM->GetVideoPlane())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.h b/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
+index 87dca4e650ab14eafb793a9a7efce28a4d4e80ec..0fc5c0ea049ffc2a1dcabb330c091817a151cac3 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.h
+@@ -139,7 +139,14 @@ protected:
+   //! advancedsettings.xml says so, or nvidia-drm has planes and no EGL window of that depth
+   bool OwnScanoutWanted(int bitDepth);
+   //! \brief Kodi's own buffers made, checked and put in place of the window's
+-  bool OwnScanoutStart(int bitDepth);
++  //! \param deepRgb Hades (2.0): those of 16-bit components alone, for RGB at 12 bits on amdgpu
++  //!        (DeepRgb.h, DeepRgbFollow())
++  bool OwnScanoutStart(int bitDepth, bool deepRgb = false);
++  //! \brief Hades (2.0): HDR as RGB at 12 bits from Kodi's own buffers of 16-bit components where
++  //! DeepRgb.h says so (asked by the GLES window system once the depth of HDR on the link is
++  //! known); back to the window's buffers where it says so no more
++  //! \param why what changed, for the log, when \p wanted is false
++  void DeepRgbFollow(bool wanted, const char* why);
+   //! \brief Back to the window's buffers (which stayed, unswapped); a failure keeps Kodi's own
+   //! from this video, as a half-float output that failed
+   void OwnScanoutStop(const std::string& why, bool failed);
+@@ -196,6 +203,14 @@ protected:
+   //! The depth of the video that Kodi's own buffers were made for (0: none in use): a window made
+   //! anew for another mode during that video has them made again for it (CreateNewWindow())
+   int m_ownDepth{0};
++  //! Hades (2.0): Kodi's own buffers in use are those of 16-bit components (DeepRgbFollow()): a
++  //! window made anew takes them away, and they are asked again once the link of its mode is known
++  bool m_ownDeepRgb{false};
++  //! Hades (2.0): the depth of the video, as SetVideoOutput() was last told it
++  std::atomic<int> m_videoBits{0};
++  //! Hades (2.0): DeepRgb.h asked for this answer of the depth question and this video (asked
++  //! again after ResetOutputDepth() and SetVideoOutput())
++  std::atomic<bool> m_deepRgbAsked{false};
+   //! Hades: Kodi's own buffers in use are those of a frame-packed mode (FramePackedOwnStart()), of
+   //! 8 bits, or of 10 (1.3, FramePackedDeepStart()): they stay with that mode and go with its window
+   bool m_ownFramePacked{false};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 99239e83400eda16f8c02a7e111a3a768b51f6b5..9cf9032401286a0acda88b02dcfe0d5414ff6824 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -9,11 +9,13 @@
+ #include "WinSystemGbmGLESContext.h"
+ 
+ #include "DVPeak.h"
++#include "DeepRgb.h"
+ #include "GPUPowerProfile.h"
+ #include "GPUSensors.h"
+ #include "HDR10Tunnel.h"
+ #include "LangInfo.h"
+ #include "OptionalsReg.h"
++#include "OutputCheckVerdict.h"
+ #include "ServiceBroker.h"
+ #include "StereoGap.h"
+ #include "WholeBuffer.h"
+@@ -1340,18 +1342,26 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+       m_outDepthEotf = eotf;
+       ResetOutputDepth();
+     }
+-    if ((eotf == KODI::UTILS::Eotf::PQ || eotf == KODI::UTILS::Eotf::HLG) &&
+-        !m_outputHandover.HoldsOutput() && !m_dvSignalling)
++    const bool hdrOut = (eotf == KODI::UTILS::Eotf::PQ || eotf == KODI::UTILS::Eotf::HLG) &&
++                        !m_outputHandover.HoldsOutput() && !m_dvSignalling;
++    if (hdrOut)
+     {
+       if (DVDepth expected = DVDepth::UNKNOWN;
+           m_outDepth.compare_exchange_strong(expected, DVDepth::PENDING))
+         m_outDepthWaits = 0;
+       if (m_outDepth == DVDepth::PENDING)
+         ProbeOutputDepth();
++      // Hades (2.0): ... and once it has its answer, RGB at 12 bits from buffers of 16-bit
++      // components where DeepRgb.h says so (once for each answer: ResetOutputDepth())
++      else if (!m_deepRgbAsked)
++        DeepRgbAsk();
+     }
+     else if (eotf == KODI::UTILS::Eotf::TRADITIONAL_SDR && !m_outputHandover.HoldsOutput() &&
+              !m_dvSignalling)
+       ProbeHdr10DepthAhead();
++    // Hades (2.0): ... given up where HDR is not what goes out (asked again with the next answer)
++    if (!hdrOut)
++      DeepRgbFollow(false, "no HDR goes out");
+ #endif
+   }
+   else
+@@ -5174,8 +5184,58 @@ std::string HDRShallowWhy()
+ }
+ } // namespace
+ 
++void CWinSystemGbmGLESContext::DeepRgbAsk()
++{
++  namespace DR = KODI::WINDOWING::GBM::DEEP_RGB;
++  m_deepRgbAsked = true;
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  DR::Facts facts;
++  facts.setting = settings && settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESHDRRGB12);
++  // (nothing to say, and nothing asked of the kernel, while the setting is off)
++  if (!facts.setting)
++  {
++    DeepRgbFollow(false, DR::WhyText(DR::Why::SETTING));
++    return;
++  }
++  const std::string driver = m_DRM ? m_DRM->DriverName() : std::string();
++  facts.driver = driver;
++  facts.reviewedCore = SupportsHdr10TunnelChoice();
++  // (a parameter that cannot be read counts as on: the display core is then not known)
++  const auto dce = KODI::WINDOWING::GBM::OUTPUT_CHECK::ParameterNow("amdgpu.dvbridge_dce");
++  facts.dceRequested = !dce || (*dce != "N" && *dce != "0");
++  facts.gles = m_renderableType != EGL_OPENGL_BIT;
++  facts.hdr = true;
++  facts.dv = NativeDVOutputInUse() || m_dvSignalling;
++  facts.tunnel = Hdr10TunnelOwnsOutput();
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  const drmModeModeInfo* mode = drm ? drm->GetSelectedMode() : nullptr;
++  facts.framePacked = m_ownFramePacked || (mode && (mode->flags & DRM_MODE_FLAG_3D_MASK) ==
++                                                       DRM_MODE_FLAG_3D_FRAME_PACKING);
++  facts.videoBits = m_videoBits;
++  std::string linkFormat;
++  {
++    std::unique_lock lock(m_outLinkLock);
++    linkFormat = m_outLink.format;
++    facts.linkBpc = m_outLink.bpc;
++  }
++  facts.linkFormat = linkFormat;
++  const DR::Why why = DR::Decide(facts);
++  if (why == DR::Why::USE)
++  {
++    DeepRgbFollow(true, "");
++    return;
++  }
++  CLog::Log(LOGINFO,
++            "HDR output: \"HDR as RGB at 12 bits\" is on, and not used for this video: {} "
++            "(the window's buffer of 10 bits stays)",
++            DR::WhyText(why));
++  DeepRgbFollow(false, DR::WhyText(why));
++}
++
+ void CWinSystemGbmGLESContext::ResetOutputDepth()
+ {
++  m_deepRgbAsked = false;
+   m_outDepth = DVDepth::UNKNOWN;
+   m_outNvidiaBpc = 0;
+   // (Hades: nothing made by the parameters is known on the output until it is asked again)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 8f1eb4715f5d924d7dd0e6e961d519ac76ef4d10..2f85b05b0d099dfc62583b5dcb1972cea1d9ab23 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1348,6 +1348,9 @@ private:
+   std::optional<KODI::WINDOWING::WholeMultipleDepthKey> m_hdrAheadTried;
+   //! not asked, and nothing known of the link (a change of mode, another video, other signalling)
+   void ResetOutputDepth();
++  //! Hades (2.0): RGB at 12 bits from buffers of 16-bit components (DeepRgb.h), asked once the depth
++  //! question has its answer
++  void DeepRgbAsk();
+   //! Hades: one more transport frame, black, that marks the end of the signal (video/dveos;
+   //! DVBRIDGE::EndOfStreamFrame()), in a commit that waits for its flip; said in the log
+   void PresentDVEndOfStream();
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.h b/xbmc/windowing/gbm/drm/DRMUtils.h
+index 9671a1e283fe5c14e314060e71631fbe613bcd1f..15cd49a77284326b8beecd4b2b6aaa618d7f4987 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -592,7 +592,12 @@ private:
+                                                 // Half-float components (bpp 16), for a driver
+                                                 // whose EGL has a window of them and none of 10
+                                                 // bits: CWinSystemGbmEGLContext::ChooseEGLConfig().
+-                                                {DRM_FORMAT_ABGR16161616F, 16, 16, false, {}}};
++                                                {DRM_FORMAT_ABGR16161616F, 16, 16, false, {}},
++                                                // Hades (2.0): 16-bit unsigned normalized
++                                                // components (bpp 16), for Kodi's own buffers on
++                                                // amdgpu only (DeepRgb.h), never for a window
++                                                {DRM_FORMAT_XBGR16161616, 16, 0, false, {}},
++                                                {DRM_FORMAT_ABGR16161616, 16, 16, false, {}}};
+ };
+ 
+ } // namespace GBM

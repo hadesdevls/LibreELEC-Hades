@@ -138,7 +138,7 @@ need(before(dumb_branch, 'MakeDumb(', 'MapDumb(drmFd, buffer.dumbHandle') and
      before(dumb_branch, 'MapDumb(drmFd, buffer.dumbHandle', 'drmPrimeHandleToFD(drmFd, buffer.dumbHandle') and
      'dmabuf.pitch[0] = buffer.pitch;' in dumb_branch and 'dmabuf.modifier = DRM_FORMAT_MOD_LINEAR;' in dumb_branch and
      'dmabuf.hasModifier = true;' in dumb_branch and
-     before(dumb_branch, 'Probe(buffer.framebuffer, bits, drawFailed)', 'own->m_copy = true;'),
+     before(dumb_branch, 'Probe(buffer.framebuffer, probeBits, drawFailed)', 'own->m_copy = true;'),
      'Create(): each dumb buffer made, mapped, imported into EGL at its pitch, linear, and checked; copied into where '
      'EGL cannot draw into it')
 need(before(create_own, 'if (!own->m_copy && memory == Memory::DUMB)', '!own->DumbLayoutProbe(layout)') and
