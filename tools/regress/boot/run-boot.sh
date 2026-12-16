@@ -120,7 +120,10 @@
 #   menulabel    (2.0, D5) what the entry of the boot menus that shows the internal disks says of itself, read-only or
 #                that the partitions chosen in the settings are writable: internal-disks label on the menus of today
 #                (stage menus), of 1.0 RC6 to RC8 and of 1.0 RC4, with the busybox of the image and stand-ins for mount
-#                and internal-partitions (menu_label_test.sh); each of its 8 mutations must fail a check
+#                and internal-partitions (menu_label_test.sh); and an option whose word a menu has twice, put there
+#                by hand: refused with the line and the word to take out, sealed or not, through kernel-line.sh of
+#                hades-diag too, and no request left that every start would fail; each of its 13 mutations must fail
+#                a check
 #   targetgen    (2.0) the target that libreelec-target-generator makes the default, from the files of the storage
 #                (target_generator_test.sh, with the busybox of the image): a backup in /storage/.restore starts
 #                the restore, another file there does not; the first start only as the init decided it
@@ -854,21 +857,23 @@ stage_sealsettings() {
 }
 
 # (2.0, D5) what the entry of the boot menus that shows the internal disks says of itself (menu_label_test.sh, with the
-# busybox of the image), and each of its 7 mutations
+# busybox of the image), and each of its 13 mutations
 stage_menulabel() {
   local bb L v m T=$RG_W/le-menulabel ID=packages/sysutils/busybox/scripts/internal-disks
+  local KL=packages/sysutils/hades-diag/scripts/kernel-line.sh
   bb=$(busybox_of_image)
-  rg_le_tree "$T" $ID
-  if [ -z "$bb" ] || [ ! -f "$T/$ID" ] || [ ! -f "$MN/today/EFI_BOOT_grub.cfg" ] || [ ! -d "$MN/menus-older-text" ]; then
-    rg_item menu-label FAILED "no busybox of the image, no internal-disks at $REGRESS_LE_REF, or no menus (stage menus)"
+  rg_le_tree "$T" $ID $KL
+  if [ -z "$bb" ] || [ ! -f "$T/$ID" ] || [ ! -f "$T/$KL" ] || [ ! -f "$MN/today/EFI_BOOT_grub.cfg" ] ||
+     [ ! -d "$MN/menus-older-text" ]; then
+    rg_item menu-label FAILED "no busybox of the image, no internal-disks or kernel-line.sh at $REGRESS_LE_REF, or no menus (stage menus)"
     return 1
   fi
   L=$RG_W/logs/menu-label.log
   rg_log "$L" bash "$HERE/menu_label_test.sh" "$bb" "$T/$ID" "$MN/today" "$MN/menus-older-look" "$MN/menus-older-text" \
-    "$RG_W/menu-label"
+    "$RG_W/menu-label" "$T/$KL"
   v=$(rg_pass "$L" '^menu-label: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
   rg_item menu-label "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in M1 M2 M3 M4 M5 M6 M7 M8; do
+  for m in M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 K1 K2 K3; do
     if grep -a -q "^mutation $m caught" "$L"; then rg_item menu-label.mut.$m PASSED "$(grep -a -m1 "^mutation $m caught" "$L" | cut -c1-150)"
     else rg_item menu-label.mut.$m FAILED "$(grep -a -m1 "MUTATION $m" "$L" || echo 'no line of it')"; fi
   done

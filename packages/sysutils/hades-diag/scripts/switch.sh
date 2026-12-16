@@ -22,7 +22,9 @@
 # Once the switch says what was asked for, and the lock is given back, the kernel line of the boot menus is made to say
 # the same (kernel-line.sh: initcall_debug=1 while it is on, 0 while it is off, from the next start). What that says
 # goes to the standard error, which the settings write to kodi.log; its outcome does not change what this says of the
-# switch or its exit status: where it could not be done, the next start does it (hades-diag-kernel-line.service).
+# switch or its exit status: where it could not be done, the next start tries again (hades-diag-kernel-line.service),
+# which cannot do it either where a line of a menu has initcall_debug= or log_buf_len= twice, put there by hand: that
+# line, and the word to take out of it, are said.
 #
 # Exit status:
 #    0  status: told. on, off: the partition says so, looked at again after the change (or did so already)

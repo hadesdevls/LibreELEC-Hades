@@ -23,8 +23,11 @@
 #                              from the start after that one)
 # What it did, or why not, goes to the kernel log and to its standard error, on lines that start with
 # "hades-diag: the kernel line"; nothing is written where the menus say what the switch says already.
-# Exit status: 0 the menus say what the switch says (or said so already); otherwise the status of internal-disks (10
-# no menu, 11 a menu that this system does not make, 14 the partition was busy, 20 to 22 the change could not be made).
+# Exit status: 0 the menus say what the switch says (or said so already; while the system is sealed: it is asked for the
+# next start, or was already); otherwise the status of internal-disks (10 no menu, 11 a menu that this system does not
+# make, 14 the partition was busy, 20 to 22 the change could not be made: 20 also for a line of a menu that has
+# initcall_debug= or log_buf_len= more than once, put there by hand, which internal-disks names with the word to take
+# out, and which no start can change until it is taken out).
 
 PATH=/usr/bin:/usr/sbin
 export PATH
@@ -44,7 +47,8 @@ want=off
 ls $FLASH 2>/dev/null | grep -qi '^diag-on' && want=on
 [ -x $ID ] || { say "internal-disks is not there: initcall_debug is left as the menus have it"; exit 1; }
 now=$($ID option $OPTION 2>/dev/null)
-case "$now" in
+# (while the system is sealed, what was asked for already comes with "requested" on a second line)
+case "$(echo "$now" | head -n 1)" in
   "$want")
     exit 0 ;;
   unavailable*)
@@ -53,13 +57,24 @@ case "$now" in
 esac
 out=$($ID option $OPTION $want 2>&1)
 st=$?
-if [ $st -eq 0 ]; then
+if [ $st -eq 0 ] && echo "$out" | grep -qx requested; then
+  # (sealed: the init makes the change at the next start, before the seal, and starts the system again from the menus)
+  if [ $want = on ]; then
+    say "the diagnostics are on: initcall_debug=1 log_buf_len=1M is asked for the next start, which writes it to the menus before the seal and starts again from them"
+  else
+    say "the diagnostics are off: initcall_debug=0 log_buf_len=0M is asked for the next start, which writes it to the menus before the seal and starts again from them"
+  fi
+elif [ $st -eq 0 ]; then
   if [ $want = on ]; then
     say "the diagnostics are on: from the next start the kernel notes each driver that it starts (initcall_debug=1 log_buf_len=1M)"
   else
     say "the diagnostics are off: from the next start the kernel does not note each driver that it starts (initcall_debug=0 log_buf_len=0M)"
   fi
 else
-  say "initcall_debug could not be set to $([ $want = on ] && echo 1 || echo 0) (internal-disks: status $st, $(echo "$out" | tr '\n' ' ')): the next start tries again"
+  case "$out" in
+    *" times ("*"), and a change writes it once; take "*) again="every start tries again, and fails until that line has the word once" ;;
+    *) again="the next start tries again" ;;
+  esac
+  say "initcall_debug could not be set to $([ $want = on ] && echo 1 || echo 0) (internal-disks: status $st, $(echo "$out" | tr '\n' ' ' | sed 's/ $//')): $again"
 fi
 exit $st

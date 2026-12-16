@@ -3,6 +3,7 @@
 # Copyright (C) 2026 LibreELEC Hades
 #
 # menu_label_test.sh <busybox> <internal-disks> <menus of today> <menus older-look> <menus older-text> <work folder>
+#                    <kernel-line.sh>
 #
 # (2.0, D5) What the entry of the boot menus that shows the internal disks says of itself: "internal-disks label"
 # (packages/sysutils/busybox/scripts/internal-disks) with the busybox of the image, on a boot partition of files in the
@@ -21,10 +22,19 @@
 #   8  sealed: nothing written, "next-start"
 #   9  the menus of 1.0 RC6 to RC8 and of 1.0 RC4: there and back; a menu without those lines is left as it is
 #  10  the boot partition cannot be made writable: the menus as they were; an unknown menu: nothing written
-# Then each mutation of the script (MUTATIONS below) must fail a check: "mutation Mn caught", or "MUTATION Mn not
-# caught". Last line: "menu-label: N checks passed, M failed".
+#  11  (2.0) an option whose word is in a line more than once (log_buf_len=, put there by hand beside the one that
+#      scripts/mkimage writes), which a change of one word cannot make off: "option initcall_debug off" refused with
+#      exit status 20, not sealed and sealed, saying the line and the word to take out, the menus as they were and,
+#      sealed, no request left (one that the next start would try and fail at every start); the same through
+#      kernel-line.sh of hades-diag (a copy of it with its paths put in the case, run with the busybox of the image),
+#      which says so and that every start fails until the word goes, never that the diagnostics are off. And the other
+#      way, sealed: one word with another value is asked for ("requested"), and so is the switch of the diagnostics
+#      turned on, which kernel-line.sh says is asked for the next start, and says nothing more when it is asked for
+#      already
+# Then each mutation of the script (MUTATIONS below), and of kernel-line.sh (KMUTATIONS), must fail a check: "mutation
+# Mn caught", or "MUTATION Mn not caught". Last line: "menu-label: N checks passed, M failed".
 set -u
-BB=$1 SRC=$2 TODAY=$3 OLOOK=$4 OTEXT=$5 W=$6
+BB=$1 SRC=$2 TODAY=$3 OLOOK=$4 OTEXT=$5 W=$6 KSRC=${7:-}
 PASS=0 FAILS=0
 QUIET=0
 ok() { PASS=$((PASS + 1)); [ $QUIET = 1 ] || echo "ok   $1"; }
@@ -83,6 +93,32 @@ if [ "$n" != 9 ] || [ "$m" != 9 ]; then
   echo "menu-label: 0 checks passed, 1 failed"
   exit 1
 fi
+# kernel-line.sh of hades-diag, with its paths in the case $TC and internal-disks the script under test (IDS, through a
+# stand-in that runs it with the busybox of the image), and the mutation $2, if any
+SED_KLINE='
+s|^PATH=/usr/bin:/usr/sbin$|PATH=@BIN@|
+s|^FLASH=/flash$|FLASH=$TC/flash|
+s|^ID=/usr/lib/libreelec/internal-disks$|ID=@ID@|
+s|^KMSG=/dev/kmsg$|KMSG=$TC/kmsg|
+'
+printf '#!%s/bin/sh\nexec %s/bin/sh "$IDS" "$@"\n' "$W" "$W" > "$W/id-run"
+chmod 755 "$W/id-run"
+make_kline() { # <out> [<mutation sed>]
+  sed -e "$(echo "$SED_KLINE" | sed -e "s|@BIN@|$W/bin|" -e "s|@ID@|$W/id-run|")" ${2:+-e "$2"} "$KSRC" > "$1"
+}
+if [ ! -f "$KSRC" ]; then
+  echo "FAIL 0 no kernel-line.sh given: nothing is run"
+  echo "menu-label: 0 checks passed, 1 failed"
+  exit 1
+fi
+make_kline "$W/kernel-line.sh"
+n=$(grep -c -E '^(PATH=|FLASH=|ID=|KMSG=)' "$W/kernel-line.sh")
+m=$(grep -c -E "^(PATH=$W/bin|FLASH=\\\$TC/|ID=$W/id-run|KMSG=\\\$TC/)" "$W/kernel-line.sh")
+if [ "$n" != 4 ] || [ "$m" != 4 ]; then
+  echo "FAIL 0 the paths of kernel-line.sh are not where they were ($m of 4 put, $n lines): nothing is run"
+  echo "menu-label: 0 checks passed, 1 failed"
+  exit 1
+fi
 
 # case <name> <menus folder> <theme: both|missing|none>: a boot partition of its own, read-only, not sealed, the
 # list without write access
@@ -111,6 +147,7 @@ case_new() {
   : > "$TC/mount.log"
 }
 idisks() { "$W/bin/sh" "$SCRIPT" "$@" 2> "$TC/err"; }
+kline() { IDS=$SCRIPT "$W/bin/sh" "$KLINE" 2> "$TC/kerr"; }
 G() { echo "$TC/flash/EFI/BOOT/grub.cfg"; }
 S() { echo "$TC/flash/syslinux.cfg"; }
 lines() { grep -c -x -F -e "$2" "$1" 2> /dev/null; }
@@ -244,6 +281,51 @@ run_cases() {
   idisks label > /dev/null; rc=$?
   check "10 an unknown menu: exit status" "11" "$rc"
   yes_if "10 an unknown menu: nothing written" 'same_files "$TC/g0" "$(G)" && same_files "$TC/s0" "$(S)"'
+
+  # 11: a word twice in a line (log_buf_len=, added by hand), which a change of one word cannot make off
+  case_new t11 "$TODAY" both
+  sed -i 's/ log_buf_len=0M/ log_buf_len=0M log_buf_len=4M/' "$(S)" "$(G)"
+  local n say
+  n=$(grep -n -m1 'log_buf_len=4M' "$(S)" | cut -d: -f1)
+  say="syslinux.cfg could not be made: its line $n has log_buf_len= 2 times (log_buf_len=0M log_buf_len=4M), and a change writes it once; take log_buf_len=4M out of that line"
+  cp "$(G)" "$TC/g0"; cp "$(S)" "$TC/s0"
+  check "11 a word twice: the option" "other" "$(idisks option initcall_debug)"
+  idisks option initcall_debug off > /dev/null; rc=$?
+  check "11 a word twice, not sealed: exit status" "20" "$rc"
+  check "11 not sealed: the line and the word to take out" "1" "$(grep -c -F "$say" "$TC/err")"
+  : > "$TC/kmsg"
+  kline; rc=$?
+  check "11 not sealed: kernel-line.sh, its exit status" "20" "$rc"
+  check "11 not sealed: kernel-line.sh names the line, and says that every start fails until it has the word once" "1" \
+    "$(grep -F "$say" "$TC/kmsg" | grep -c -F 'every start tries again, and fails until that line has the word once')"
+  echo sealed > "$TC/seal"
+  idisks option initcall_debug off > /dev/null; rc=$?
+  check "11 a word twice, sealed: exit status, and no request left" "20 none" "$rc $([ -e "$TC/requests/menu" ] && echo request || echo none)"
+  check "11 sealed: the line and the word to take out" "1" "$(grep -c -F "$say" "$TC/err")"
+  : > "$TC/kmsg"
+  kline; rc=$?
+  check "11 sealed: kernel-line.sh, its exit status, and no request left" "20 none" "$rc $([ -e "$TC/requests/menu" ] && echo request || echo none)"
+  check "11 sealed: kernel-line.sh names the line, and never says that the diagnostics are off" "1 0" \
+    "$(grep -c -F "$say" "$TC/kmsg") $(grep -c 'the diagnostics are' "$TC/kmsg")"
+  yes_if "11 the menus as they were, the boot partition not remounted" 'same_files "$TC/g0" "$(G)" && same_files "$TC/s0" "$(S)" && [ ! -s "$TC/mount.log" ]'
+  # (the other way, sealed: one word with another value can be made off, and is asked for)
+  cp "$TODAY/syslinux.cfg" "$(S)"; cp "$TODAY/EFI_BOOT_grub.cfg" "$(G)"
+  sed -i 's/ log_buf_len=0M/ log_buf_len=4M/' "$(S)" "$(G)"
+  check "11 one word with another value, sealed: asked for" "off requested" "$(idisks option initcall_debug off | tr '\n' ' ' | sed 's/ $//')"
+  check "11 one word with another value: the request" "option initcall_debug off" "$(cat "$TC/requests/menu" 2> /dev/null)"
+  rm -rf -- "$TC/requests"
+  # (the switch of the diagnostics turned on, sealed, with the menus of today: asked for the next start, said so once)
+  cp "$TODAY/syslinux.cfg" "$(S)"; cp "$TODAY/EFI_BOOT_grub.cfg" "$(G)"
+  : > "$TC/flash/DIAG-ON.TXT"
+  : > "$TC/kmsg"
+  kline; rc=$?
+  check "11 the switch on, sealed: kernel-line.sh, its exit status and the request" "0 option initcall_debug on" "$rc $(cat "$TC/requests/menu" 2> /dev/null)"
+  check "11 the switch on, sealed: kernel-line.sh says it is asked for the next start" "1" \
+    "$(grep -c -F 'the diagnostics are on: initcall_debug=1 log_buf_len=1M is asked for the next start' "$TC/kmsg")"
+  : > "$TC/kmsg"
+  kline; rc=$?
+  check "11 asked for already: kernel-line.sh says nothing more" "0 0" "$rc $(grep -c '' "$TC/kmsg")"
+  yes_if "11 sealed: the menus of today not written" 'cmp -s "$TODAY/syslinux.cfg" "$(S)" && cmp -s "$TODAY/EFI_BOOT_grub.cfg" "$(G)" && [ ! -s "$TC/mount.log" ]'
 }
 
 # (what label says of the menus of 1.0 RC4: grub.cfg has none of the lines; syslinux.cfg may)
@@ -253,6 +335,7 @@ else
   NINE_B=none
 fi
 SCRIPT=$W/internal-disks
+KLINE=$W/kernel-line.sh
 run_cases
 echo "menu-label: $PASS checks passed, $FAILS failed"
 RESULT_FAILS=$FAILS RESULT_PASS=$PASS
@@ -267,6 +350,13 @@ M5~s/^  if \[ \$# -eq 1 \] && \[ "\$1" = label \]; then$/  if false; then/~seale
 M6~s/^      \[ \$rc = 0 \] && ( label_change ) >\/dev\/null 2>&1$/      :/~on and off leave what the entry says
 M7~s/^    \[ "\$t" = none \] && continue$/    :/~a menu without those lines is written
 M8~s/^  read -r s 2>\/dev\/null <"\$SEAL"$/  read -r s <"$SEAL" 2>\/dev\/null/~a missing seal file is said on the standard error
+M9~s/^      option_possible "\$2" "\$3" || exit 20$/      :/~sealed, an option that the menus cannot be given is asked for
+M10~s/^  t=\$(option_twice "\$1" "\$2" "\$(file_of "\$1")")$/  t=""/~the line and the word to take out are not said
+'
+KMUTATIONS='
+K1~s/^if \[ \$st -eq 0 \] && echo "\$out" | grep -qx requested; then$/if false; then/~kernel-line.sh says that a change asked for is made
+K2~s/^    \*" times ("\*"), and a change writes it once; take "\*) again=.*$/    *) again="the next start tries again" ;;/~kernel-line.sh says that the next start may do what no start can
+K3~s/^case "\$(echo "\$now" | head -n 1)" in$/case "$now" in/~kernel-line.sh asks again what is asked for already
 '
 echo "$MUTATIONS" | while IFS='~' read -r id expr what; do
   [ -n "$id" ] || continue
@@ -276,6 +366,18 @@ echo "$MUTATIONS" | while IFS='~' read -r id expr what; do
     continue
   fi
   SCRIPT=$W/internal-disks.$id PASS=0 FAILS=0 QUIET=1
+  run_cases > /dev/null 2>&1
+  if [ "$FAILS" -gt 0 ]; then echo "mutation $id caught: $FAILS checks fail ($what)"
+  else echo "MUTATION $id not caught: every check passes ($what)"; fi
+done
+echo "$KMUTATIONS" | while IFS='~' read -r id expr what; do
+  [ -n "$id" ] || continue
+  make_kline "$W/kernel-line.sh.$id" "$expr"
+  if cmp -s "$W/kernel-line.sh" "$W/kernel-line.sh.$id"; then
+    echo "MUTATION $id not caught: it changes nothing in kernel-line.sh ($what)"
+    continue
+  fi
+  SCRIPT=$W/internal-disks KLINE=$W/kernel-line.sh.$id PASS=0 FAILS=0 QUIET=1
   run_cases > /dev/null 2>&1
   if [ "$FAILS" -gt 0 ]; then echo "mutation $id caught: $FAILS checks fail ($what)"
   else echo "MUTATION $id not caught: every check passes ($what)"; fi
