@@ -101,9 +101,9 @@ for name, (how, n) in READS.items():
 TRADES = 'void CWinSystemGbmGLESContext::SceneTrades('
 for name, head, taken in (
         ('HADESHDR10BRIGHTNESS', TRADES,
-         r'\)\n\s*\.value_or\(m_sceneBrightness\.load\(std::memory_order_relaxed\)\);'),
+         r'\);\n\s*const int brightness = brightnessOf\.value_or\(m_sceneBrightness\.load\(std::memory_order_relaxed\)\);'),
         ('HADESHDR10HIGHLIGHTS', TRADES,
-         r'\)\n\s*\.value_or\(m_sceneHighlights\.load\(std::memory_order_relaxed\)\);'),
+         r'\);\n\s*const int highlights = highlightsOf\.value_or\(m_sceneHighlights\.load\(std::memory_order_relaxed\)\);'),
         ('HADESHDR10SPECKS', 'float CWinSystemGbmGLESContext::SceneLeaveOut(',
          r'\);\n\s*const bool specks = profile \? \*profile != 0 : m_sceneSpecks\.load\(std::memory_order_relaxed\);')):
     need(re.search(r'PROFILES::Override\(\s*CSettings::SETTING_VIDEOSCREEN_' + name +

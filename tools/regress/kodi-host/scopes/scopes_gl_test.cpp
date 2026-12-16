@@ -6,9 +6,12 @@
 // HadesScopes.h (Accumulate()): a picture of 10 bits in a window's framebuffer (rows from the bottom) copied at its
 // own size, the same picture in a framebuffer of 16 bits whose first row is the top (native Dolby Vision's capture),
 // a 4K picture sampled to 2048 x 1152 (every sample a pixel of it), and the input from the planes of Y'CbCr (P010,
-// and three 8-bit planes); nothing exists before Init() and after Release(), the picture read is left as it was,
-// the state of GL is put back, and no more than three passes are in flight. Prints a line per failed check and
-// PASSED or FAILED (n) last.
+// and three 8-bit planes); (2.0) a picture of RGB that the bridge draws aside (10-bit codes, its first row the top,
+// a part of it shown) as the input of a frame, and another as its comparison, each into its own counters, timed from
+// before it is drawn; Kodi's own planes of 8 bits, which keep Cr in the alpha of their texture (three planes with V in
+// GL_ALPHA, NV12 with CbCr in GL_LUMINANCE_ALPHA); nothing exists before Init() and after Release(), the picture read
+// is left as it was, the state of GL is put back, and no more than three passes are in flight. Prints a line per
+// failed check and PASSED or FAILED (n) last.
 #include "cores/VideoPlayer/VideoRenderers/HadesScopesGL.h"
 
 #include <EGL/egl.h>
@@ -407,6 +410,172 @@ static void Input(CEngine& e)
   glDeleteTextures(1, &tex);
 }
 
+// the counters of the reference for a part of a picture (x0, y0)-(x1, y1) sampled as the engine samples it; sample
+// (px, py): the RGB codes of a pixel
+static std::vector<uint32_t> Sampled(const Params& p, const InputSource& s,
+                                     const std::function<std::array<int, 3>(int, int)>& sample)
+{
+  return Reference(p, [&](int x, int y)
+                   {
+                     const float fx = static_cast<float>(s.x0) + (static_cast<float>(x) + 0.5f) *
+                                                                     (static_cast<float>(s.x1) - static_cast<float>(s.x0)) /
+                                                                     static_cast<float>(p.width);
+                     const float fy = static_cast<float>(s.y0) + (static_cast<float>(y) + 0.5f) *
+                                                                     (static_cast<float>(s.y1) - static_cast<float>(s.y0)) /
+                                                                     static_cast<float>(p.height);
+                     return sample(std::clamp(static_cast<int>(fx), 0, s.width - 1),
+                                   std::clamp(static_cast<int>(fy), 0, s.height - 1));
+                   });
+}
+
+// (2.0) a picture of RGB that the bridge drew aside, as the input of a frame and as its comparison; Kodi's own planes
+// of 8 bits, Cr in the alpha of their texture
+static void Aside(CEngine& e)
+{
+  const int w = 1280, h = 720;
+  const Picture composed = [&](int x, int y) { return Synthetic(x, y, w, h); };
+  const Picture saved = [&](int x, int y)
+  {
+    const auto c = Synthetic(x, y, w, h);
+    return std::array<int, 3>{c[0] / 2, c[1] * 3 / 4, 1023 - c[2]};
+  };
+  GLuint tc = 0, ts = 0;
+  const GLuint fc = Framebuffer(tc, GL_RGB10_A2, w, h, true, composed);
+  const GLuint fs = Framebuffer(ts, GL_RGB10_A2, w, h, true, saved);
+  expect(fc != 0 && fs != 0, "pictures of RGB, 10 bits, the first row the top");
+  InputSource in;
+  in.rgb = true;
+  in.textures = {tc, 0, 0};
+  in.width = w;
+  in.height = h;
+  // a part of it (the part of the picture shown)
+  in.x0 = 64;
+  in.y0 = 36;
+  in.x1 = w - 64;
+  in.y1 = h - 36;
+  InputSource cmp = in;
+  cmp.textures = {ts, 0, 0};
+  cmp.x0 = cmp.y0 = 0;
+  cmp.x1 = w;
+  cmp.y1 = h;
+  const int d = MaxDensityFor(in.x1 - in.x0), dc = MaxDensityFor(w);
+  const Params p = ParamsOf(Pq(), d, RowsFor(d, in.x1 - in.x0, in.y1 - in.y0), 0.0);
+  Signal sdr;
+  sdr.transfer = Transfer::SDR;
+  sdr.primaries = Primaries::BT2020;
+  const Params pc = ParamsOf(sdr, dc, RowsFor(dc, w, h), 0.0);
+  const auto ref = Sampled(p, in, composed);
+  const auto refc = Sampled(pc, cmp, saved);
+  const Picture grey = [](int, int) { return std::array<int, 3>{512, 512, 512}; };
+  GLuint tex = 0;
+  const GLuint fbo = Framebuffer(tex, GL_RGB10_A2, 256, 144, false, grey);
+  OutputSource out;
+  out.framebuffer = fbo;
+  out.x1 = 256;
+  out.y1 = 144;
+  const Params po = ParamsOf(Pq(), 1, 144, 0.0);
+  // each timed from before its picture is drawn aside (here, nothing drawn between)
+  e.TimeFrom(false);
+  expect(e.MeasureInput(in, p), "a picture drawn aside measured as the input");
+  e.TimeFrom(true);
+  expect(e.MeasureInput(cmp, pc, true), "another measured as its comparison");
+  expect(e.MeasureOutput(out, po), "with the output of its frame");
+  e.Submit(0.0);
+  Pass pass;
+  expect(Wait(e, pass) && pass.hasInput && pass.hasCompare && pass.inputCounts.size() == WORDS &&
+             pass.compareCounts.size() == WORDS,
+         "the input, its comparison and the output back together");
+  if (pass.inputCounts.size() == WORDS)
+    Compare(pass.inputCounts, ref, "RGB drawn aside, a part of it");
+  if (pass.compareCounts.size() == WORDS)
+    Compare(pass.compareCounts, refc, "RGB drawn aside, the comparison (SDR)");
+  expect(pass.compare.width == pc.width && pass.compare.height == pc.height && pass.input.width == p.width,
+         "the pass says what each measured");
+  expect(pass.outputCounts.size() == WORDS && pass.outputCounts[OFF_HIST_MAX + 512] == 256u * 144u,
+         "the output of the frame with them");
+  std::printf("aside: GPU %.0f us (input, comparison and output), %d GL objects, %zu bytes\n", pass.gpuUs,
+              CEngine::LiveObjects(), CEngine::ReservedBytes());
+  if (e.Timed())
+    expect(pass.gpuUs > 0.0, "a pass with a comparison has its time");
+  // a comparison asked and nothing came to measure (TimeDrop()): the frame goes on without it
+  e.TimeFrom(true);
+  e.TimeDrop();
+  expect(e.MeasureOutput(out, po), "a frame whose comparison was not drawn");
+  e.Submit(0.0);
+  Pass none;
+  expect(Wait(e, none) && !none.hasCompare && !none.hasInput && none.compareCounts.empty(),
+         "... comes back without it");
+  if (e.Timed())
+    expect(none.gpuUs > 0.0, "... timed");
+  glDeleteFramebuffers(1, &fc);
+  glDeleteFramebuffers(1, &fs);
+  GLuint pictures[2] = {tc, ts};
+  glDeleteTextures(2, pictures);
+
+  // Kodi's three planes of 8 bits where they are not GL_R8: Y and U in GL_LUMINANCE, V in GL_ALPHA (BT.601,
+  // limited, the whole picture)
+  const int w8 = 640, h8 = 360, cw = w8 / 2, ch = h8 / 2;
+  std::vector<uint8_t> y8(static_cast<size_t>(w8) * h8), u8(static_cast<size_t>(cw) * ch), v8(u8.size()),
+      uv(u8.size() * 2);
+  for (int y = 0; y < h8; ++y)
+    for (int x = 0; x < w8; ++x)
+      y8[static_cast<size_t>(y) * w8 + x] = static_cast<uint8_t>(16 + (x * 3 + y) % 220);
+  for (int y = 0; y < ch; ++y)
+    for (int x = 0; x < cw; ++x)
+    {
+      u8[static_cast<size_t>(y) * cw + x] = static_cast<uint8_t>(16 + (x * 7 + y) % 225);
+      v8[static_cast<size_t>(y) * cw + x] = static_cast<uint8_t>(16 + (y * 5 + x * 2) % 225);
+      uv[(static_cast<size_t>(y) * cw + x) * 2] = u8[static_cast<size_t>(y) * cw + x];
+      uv[(static_cast<size_t>(y) * cw + x) * 2 + 1] = v8[static_cast<size_t>(y) * cw + x];
+    }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  InputSource k8;
+  k8.textures = {Plane(GL_LUMINANCE, GL_LUMINANCE, GL_UNSIGNED_BYTE, w8, h8, y8.data()),
+                 Plane(GL_LUMINANCE, GL_LUMINANCE, GL_UNSIGNED_BYTE, cw, ch, u8.data()),
+                 Plane(GL_ALPHA, GL_ALPHA, GL_UNSIGNED_BYTE, cw, ch, v8.data())};
+  k8.planar = true;
+  k8.crAlpha = true;
+  k8.width = w8;
+  k8.height = h8;
+  k8.format = {8, false, Matrix::BT601};
+  k8.x1 = w8;
+  k8.y1 = h8;
+  Signal s601;
+  s601.transfer = Transfer::SDR;
+  s601.primaries = Primaries::BT601_625;
+  const Params p8 = ParamsOf(s601, 2, RowsFor(2, w8, h8), 0.0);
+  const auto ycc = [&](int px, int py)
+  {
+    const size_t c = static_cast<size_t>(py >> 1) * cw + (px >> 1);
+    const auto rgb = RgbCodesOfYcbcr(k8.format, y8[static_cast<size_t>(py) * w8 + px], u8[c], v8[c]);
+    return std::array<int, 3>{static_cast<int>(rgb[0]), static_cast<int>(rgb[1]), static_cast<int>(rgb[2])};
+  };
+  const auto ref8 = Sampled(p8, k8, ycc);
+  expect(e.MeasureInput(k8, p8) && e.MeasureOutput(out, po), "Kodi's 8-bit planes, V in GL_ALPHA, measured");
+  e.Submit(0.0);
+  Pass b8;
+  expect(Wait(e, b8) && b8.hasInput, "... back");
+  if (b8.inputCounts.size() == WORDS)
+    Compare(b8.inputCounts, ref8, "Kodi's three 8-bit planes, V in GL_ALPHA");
+
+  // NV12 as Kodi uploads it: Y in GL_LUMINANCE, CbCr in GL_LUMINANCE_ALPHA (Cb in its luminance, Cr in its alpha)
+  InputSource nv = k8;
+  nv.textures = {k8.textures[0], Plane(GL_LUMINANCE_ALPHA, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, cw, ch, uv.data()),
+                 0};
+  nv.planar = false;
+  expect(e.MeasureInput(nv, p8) && e.MeasureOutput(out, po), "NV12 in GL_LUMINANCE_ALPHA measured");
+  e.Submit(0.0);
+  Pass bn;
+  expect(Wait(e, bn) && bn.hasInput, "... back");
+  if (bn.inputCounts.size() == WORDS)
+    Compare(bn.inputCounts, ref8, "NV12, CbCr in GL_LUMINANCE_ALPHA");
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glDeleteTextures(3, k8.textures.data());
+  glDeleteTextures(1, &nv.textures[1]);
+  glDeleteFramebuffers(1, &fbo);
+  glDeleteTextures(1, &tex);
+}
+
 static void InFlight(CEngine& e)
 {
   const Picture grey = [](int, int) { return std::array<int, 3>{300, 300, 300}; };
@@ -550,6 +719,7 @@ int main()
   {
     Output(e);
     Input(e);
+    Aside(e);
     InFlight(e);
     StateKept(e);
   }

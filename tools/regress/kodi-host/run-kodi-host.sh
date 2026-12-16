@@ -318,7 +318,8 @@
 #   scopes    (2.0) the video analyser: its arithmetic with pictures made here (scopes/scopes_test.cpp:
 #             HadesScopes.h: the curves, the histogram, the waveform, the CIE chart, the clip marks, the cadence),
 #             its engine run on llvmpipe (scopes/scopes_gl_test.cpp: HadesScopesGL.cpp: the output and the input
-#             measured as the arithmetic says, nothing made while closed, Kodi's GL state put back), and in the
+#             measured as the arithmetic says, a picture drawn aside and its comparison, Kodi's own 8-bit planes,
+#             nothing made while closed, Kodi's GL state put back), and in the
 #             source what no host test runs (scopes/scopes_src.py: the expert setting off by default, closed one
 #             load of an atomic, the engine that never writes into the video, the dialog, its key and button, the
 #             strings); the picture profiles in a file (scopes/profilesio_test.cpp: HadesProfilesFile.h: export,

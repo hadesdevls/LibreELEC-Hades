@@ -15,6 +15,13 @@
 # (2.0) The question of an import with the names alone, the editor saying why a name with [ or ] is not taken,
 # frames late for more than a second said in the status line, and their strings #63100-#63101 (core) and
 # #57750-#57751 (Estuary).
+# (2.0) The points of measure added, each behind the same one load while it is closed: the pictures that the bridge
+# draws aside for it (Dolby Vision as composed, and as the settings saved map it where a picture profile changed
+# them: in the conversion, HDR10 adapted to a display and Low-Latency, never for 3D), Low-Latency's within the time
+# of the frame's extra work, its renderers let go with the engine and with the bridge; the settings saved asked of
+# the profiles (SETTINGS_SAVED: none of a profile's); the planes of Kodi's own renderer (its VAAPI one's too) measured
+# before they are drawn, a whole picture only, nothing of them changed; and their strings #63250-#63256 (core) and
+# #57840-#57846 (Estuary), each said by the dialog.
 # Prints FAIL lines and SCOPES-SRC PASSED or FAILED (n) last.
 import os
 import re
@@ -100,18 +107,25 @@ for fn, after in (('int CWinSystemGbmGLESContext::RenderPlainMapping(', '  if (!
     m = re.search(TAP_IN, b)
     need(m is not None and (after is None or b.find(after, m.end()) == m.end()),
          fn.split('::')[1] + ' measures its input' + (' right before its passes' if after else ''))
-for name, text in (('RenderManager.cpp', RM), ('WinSystemGbmGLESContext.cpp', WS)):
+ALLOWED = {
+    'RenderManager.cpp': {'IsActive', 'TapOutput'},
+    'WinSystemGbmGLESContext.cpp': {'IsActive', 'TapInput', 'TapAside', 'AsideAsk', 'AsidePicture', 'Compare',
+                                    'Signal', 'Transfer', 'Primaries'},
+    'LinuxRendererGLES.cpp': {'IsActive', 'TapKodiInput', 'InputSource'},
+}
+LR = read(VR + 'LinuxRendererGLES.cpp')
+for name, text in (('RenderManager.cpp', RM), ('WinSystemGbmGLESContext.cpp', WS), ('LinuxRendererGLES.cpp', LR)):
     used = set(re.findall(r'HADES_SCOPES::(\w+)', code(text)))
-    need(used <= {'IsActive', 'TapOutput', 'TapInput'},
-         name + ': nothing of the analyser but IsActive(), TapOutput() and TapInput() (' + ' '.join(sorted(used)) + ')')
+    need(used <= ALLOWED[name],
+         name + ': nothing of the analyser but ' + ', '.join(sorted(ALLOWED[name])) + ' (' + ' '.join(sorted(used)) + ')')
 others = []
 for top, _, files in os.walk(os.path.join(K, 'xbmc')):
     for f in files:
         if f.endswith(('.cpp', '.h')) and not f.startswith('HadesScopes'):
-            t = open(os.path.join(top, f), encoding='utf-8', errors='replace').read()
-            if re.search(r'HADES_SCOPES::Tap(Output|Input)\(', t) and f not in ('RenderManager.cpp',
-                                                                                 'WinSystemGbmGLESContext.cpp'):
-                others.append(f)
+            t = code(open(os.path.join(top, f), encoding='utf-8', errors='replace').read())
+            taps = set(re.findall(r'HADES_SCOPES::(Tap\w+)\(', t))
+            if taps and not taps <= ALLOWED.get(f, set()):
+                others.append(f + ' (' + ' '.join(sorted(taps)) + ')')
 need(not others, 'no other caller of the measures: ' + ' '.join(others))
 need(SERVICE.count('g_active = true;') == 1 and 'g_active = true;' in body(SERVICE, 'void Open(WaveMode mode)'),
      'the atomic set only where the dialog opens it')
@@ -119,11 +133,13 @@ tap = body(SERVICE, 'void TapOutput(CBaseRenderer& renderer)')
 need(SERVICE.count('std::make_unique<CEngine>()') == 1 and 'std::make_unique<CEngine>()' in tap and
      tap.find('if (!s.open)') < tap.find('std::make_unique<CEngine>()'),
      'the engine (its GL objects) made only by a frame while the analyser is open')
-need(re.search(r'  if \(!s\.open\)\n  \{\n(?:    //[^\n]*\n)*    if \(s\.engine\)\n      s\.engine->Release\(\);\n'
-               r'    s\.engine\.reset\(\);\n    s\.contexts\.clear\(\);\n    g_active = false;\n    return;\n  \}', tap)
-     is not None, 'closed: the next frame lets go of all of it, and the atomic goes back to false')
+need(re.search(r'  if \(!s\.open\)\n  \{\n(?:    //[^\n]*\n)*    LetGo\(s\);\n    return;\n  \}', tap) is not None and
+     re.search(r'void LetGo\(Service& s\)\n\{\n  if \(s\.engine\)\n    s\.engine->Release\(\);\n  s\.engine\.reset\(\);\n'
+               r'  s\.contexts\.clear\(\);\n  if \(s\.asideRelease\)\n  \{\n    s\.asideRelease\(\);\n'
+               r'    s\.asideRelease = nullptr;\n  \}\n  g_active = false;\n\}', SERVICE) is not None,
+     'closed: the next frame lets go of all of it (the pictures drawn aside too), and the atomic goes back to false')
 close = body(SERVICE, 'void Close()')
-need('s.drawer.Stop();' in close and 's.engine->Release();' in close,
+need('s.drawer.Stop();' in close and re.search(r'IsProcessThread\(\)\)\n    LetGo\(s\);', close) is not None,
      'Close(): its thread stopped, its GL objects let go on the render thread')
 need(SERVICE.count('std::thread(') == 1, 'one thread of its own')
 
@@ -285,6 +301,90 @@ need('s.late = m_late;\n    s.generation = m_shown.generation + 1;' in SERVICE a
 need(re.search(r'if \(shown\.late\)\n\s*status = CGUIUtils::GetHadesString\(63100, 57750\);\n\s*else\n', DLG) is not None,
      'the dialog says it in its status line')
 
+# ---- (2.0) the pictures drawn aside for the analyser: Dolby Vision as composed and as the settings saved map it, in
+# the conversion, HDR10 adapted to a display and Low-Latency; each behind IsActive(), never for 3D
+ASIDES = (
+    ('int CWinSystemGbmGLESContext::RenderDVConversion(',
+     r'  if \(HADES_SCOPES::IsActive\(\) && reconstructed && layer\.stereo == 0 &&\n'
+     r'      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE\)\n'
+     r'    ScopesAside\(\*m_dvConvertBridge, layer, enhancement, &metadata, nullptr, view, m_dvConvertMapping,\n'
+     r'                m_dvConvertWithout, false, false\);\n'),
+    ('int CWinSystemGbmGLESContext::RenderPlainMapping(',
+     r'  if \(HADES_SCOPES::IsActive\(\) && mapped && layer\.stereo == 0 &&\n'
+     r'      m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE\)\n'
+     r'    ScopesAside\(\*m_dvConvertBridge, layer, nullptr, nullptr, &plain, view, m_dvConvertMapping,\n'
+     r'                m_dvConvertWithout, false, true\);\n'),
+)
+for fn, rx in ASIDES:
+    b = body(WS, fn)
+    m = re.search(rx, b)
+    need(m is not None and (fn.endswith('RenderDVConversion(') or b.find('HADES_SCOPES::TapInput(') < m.start()),
+         fn.split('::')[1] + ' draws its picture aside behind IsActive(), never for 3D' +
+         ('' if fn.endswith('RenderDVConversion(') else ', after its input is measured'))
+dvb = body(WS, 'bool CWinSystemGbmGLESContext::RenderDVBridge(')
+ll = re.search(r'  if \(HADES_SCOPES::IsActive\(\) && m_dvBridge->LowLatency\(\) && layer\.stereo == 0\)\n  \{\n'
+               r'    const auto asideStart = std::chrono::steady_clock::now\(\);\n(.*?)\n  \}\n', dvb, re.S)
+need(ll is not None and
+     'if (ScopesAside(*m_dvBridge, layer, layerWithoutResidual ? nullptr : enhancement, &metadata, nullptr,\n'
+     '                    view, m_dvLowLatencyMapping, m_dvLowLatencyWithout, true, false))' in ll.group(1) and
+     re.search(r'extraMs \+= std::chrono::duration<double, std::milli>\(std::chrono::steady_clock::now\(\) -\s+'
+               r'asideStart\)', ll.group(1)) is not None and 'm_dvExtraWork = true;' in ll.group(1) and
+     ll.start() < dvb.find('  DVGpuTimerMark(true);\n'),
+     'Low-Latency draws its picture aside behind IsActive(), within the time of the frame\'s extra work (before '
+     'DVGpuTimerMark(true))')
+need(len(re.findall(r'\bScopesAside\(\*', WS)) == 3, 'the pictures drawn aside in those three places alone')
+aside = body(SERVICE, 'bool TapAside(')
+need(re.search(r'\)\n\{\n  if \(!IsActive\(\)\)\n    return false;\n  Service& s = Get\(\);\n'
+               r'  if \(!s\.open \|\| !s\.engine \|\| s\.failed\)\n    return false;\n', aside) is not None,
+     'TapAside(): nothing while it is closed, nor before its engine is made by a frame')
+sa = body(WS, 'bool CWinSystemGbmGLESContext::ScopesAside(')
+need('[this] { ScopesAsideRelease(); });' in sa and
+     re.search(r'void CWinSystemGbmGLESContext::ScopesAsideRelease\(\)\n\{\n  if \(m_dvConvertBridge\)\n'
+               r'    m_dvConvertBridge->DropAside\(\);\n  if \(m_dvBridge\)\n    m_dvBridge->DropAside\(\);\n\}', WS)
+     is not None, 'its renderers let go with the engine (LetGo())')
+DVBG = read(VR + 'DVBridgeGLES.cpp')
+need('  DropAside();\n  dvbridge_renderer_destroy(m_renderer);\n' in body(DVBG, 'CDVBridgeGLES::~CDVBridgeGLES()'),
+     '... and with the bridge, before the renderer whose LUT and upscaler they take')
+need(re.search(r'void CDVBridgeGLES::DropAside\(\)\n\{\n  for \(dvbridge_renderer\*& aside : m_aside\)\n', DVBG)
+     is not None and DVBG.count('dvbridge_renderer_create_hdr10(') >= 1 and
+     re.search(r'dvbridge_render_aside\(\n?\s*aside, m_renderer,', DVBG) is not None,
+     'the bridge draws aside with renderers of its own (dvbridge_render_aside(), from its renderer)')
+RH = read('tools/dvbridge/dvbridge_render.h')
+need('bool dvbridge_render_aside(struct dvbridge_renderer *aside, const struct dvbridge_renderer *main,' in RH and
+     '(struct dvbridge_renderer *)main' not in read('tools/dvbridge/dvbridge_render.c'),
+     'dvbridge_render_aside(): nothing of the main renderer written (const)')
+# the settings saved: none of a profile's; the mapping without the profile made only where the profile changed it
+need('constexpr unsigned int SETTINGS_SAVED = std::numeric_limits<unsigned int>::max();' in
+     read('xbmc/settings/HadesProfilesKodi.h') and
+     re.search(r'std::optional<int> Override\(const char\* setting, unsigned int video\)\n\{\n'
+               r'  if \(video == SETTINGS_SAVED\)\n    return std::nullopt;\n', HPK) is not None,
+     'the settings saved asked of the profiles: none of a profile\'s (SETTINGS_SAVED)')
+need('m_dvConvertWithout.mapping = profiled ? make(true, nullptr) : dvbridge_hdr10_mapping{};' in WS and
+     re.search(r'm_dvConvertWithout\.mapping =\n\s+profiled \? DVConversionMappingOf\(', WS) is not None and
+     'm_dvLowLatencyWithout.profiled = profiled && mapping.enabled;' in WS,
+     'the mapping without the profile made where the mapping is taken, and only where a profile changed it')
+# the planes of Kodi's own renderer, measured before they are drawn: one load while it is closed, a whole picture
+# (not a field), nothing of them changed
+rend = body(LR, 'bool CLinuxRendererGLES::Render(unsigned int flags, int index)')
+k = rend.find('    if (HADES_SCOPES::IsActive() && m_currentField == FIELD_FULL)\n      TapScopesInput(index);\n')
+need(k >= 0 and k < rend.find('    Lut3dTake();\n') and LR.count('TapScopesInput(index);') == 1,
+     'Kodi\'s renderer measures its planes behind IsActive(), a whole picture only, before it draws them')
+tsi = code(body(LR, 'void CLinuxRendererGLES::TapScopesInput(int index)'))
+need(tsi.count('HADES_SCOPES::TapKodiInput(') == 1 and re.search(r'\bgl[A-Z]\w*\(', tsi) is None and
+     code(LR).count('HADES_SCOPES::TapKodiInput(') == 1,
+     '... reading the names of its textures, no call of GL (nothing of them changed)')
+VAH, VAC = read(VR + 'HwDecRender/RendererVAAPIGLES.h'), read(VR + 'HwDecRender/RendererVAAPIGLES.cpp')
+vsp = code(body(VAC, 'bool CRendererVAAPIGLES::ScopesPlanes(HADES_SCOPES::InputSource& in) const'))
+need('virtual bool ScopesPlanes(HADES_SCOPES::InputSource& in) const;' in read(VR + 'LinuxRendererGLES.h') and
+     'bool ScopesPlanes(HADES_SCOPES::InputSource& in) const override;' in VAH and
+     all('case VA_FOURCC_%s:' % f in vsp for f in ('NV12', 'P010', 'P012', 'P016')) and
+     re.search(r'\bgl[A-Z]\w*\(', vsp) is None,
+     '... and the VAAPI renderer says how its textures hold the picture (4:2:0, no call of GL)')
+kin = body(SERVICE, 'void TapKodiInput(')
+need(re.search(r'\)\n\{\n  if \(!IsActive\(\)\)\n    return;\n  Service& s = Get\(\);\n'
+               r'  if \(!s\.open \|\| !s\.engine \|\| s\.failed \|\| s\.inputMeasured\)\n    return;\n', kin) is not None,
+     'TapKodiInput(): nothing while it is closed, before its engine is made, or where the bridge measured the input')
+
 # ---- the strings: #60750-#60799 in English (the core, Estuary) and in Spanish (Estuary), each one used
 po = {
     'core en_gb': read('addons/resource.language.en_gb/resources/strings.po'),
@@ -344,6 +444,26 @@ for core, est in LATE_IDS:
         good = e is not None and po[k].count('msgctxt "#%d"' % est) == 1 and c is not None and e.group(1) == c.group(1)
         good = good and (e.group(2) == '' if k == 'en_gb' else e.group(2) not in ('', e.group(1)))
         need(good, k + ': #%d as the core #%d, %s' % (est, core, 'in English' if k == 'en_gb' else 'translated'))
+
+# ---- (2.0) the strings of the points of measure added: #63250-#63256 in the core, #57840-#57846 in Estuary, in
+# English and Spanish (the same placeholders; "video" in Argentina and Mexico), each said by the dialog
+for i in range(7):
+    core, est = 63250 + i, 57840 + i
+    c = re.search(r'msgctxt "#%d"\nmsgid "([^"\n]+)"\nmsgstr ""\n' % core, po['core en_gb'])
+    need(c is not None and po['core en_gb'].count('msgctxt "#%d"' % core) == 1 and
+         '; translated in Estuary (#%d)' % est in po['core en_gb'], 'core en_gb: #%d, once, its Estuary number said' % core)
+    for k in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
+        e = re.search(r'msgctxt "#%d"\nmsgid "([^"\n]+)"\nmsgstr "([^"\n]*)"\n' % est, po[k])
+        good = e is not None and po[k].count('msgctxt "#%d"' % est) == 1 and c is not None and e.group(1) == c.group(1)
+        if good and k != 'en_gb':
+            es = e.group(2)
+            good = es not in ('', e.group(1)) and sorted(re.findall(r'\{\d\}', es)) == sorted(
+                re.findall(r'\{\d\}', e.group(1))) and (k == 'es_es' or not re.search(r'\bvídeos?\b', es, re.I))
+        elif good:
+            good = e.group(2) == ''
+        need(good, k + ': #%d as the core #%d, %s' % (est, core, 'in English' if k == 'en_gb' else 'translated'))
+    need(re.search(r'GetHadesString\(%d,\s*%d\)' % (core, est), DLG) is not None,
+         'the dialog says #%d (#%d)' % (core, est))
 
 print('SCOPES-SRC ' + ('PASSED' if not fails else 'FAILED (%d)' % len(fails)))
 sys.exit(1 if fails else 0)

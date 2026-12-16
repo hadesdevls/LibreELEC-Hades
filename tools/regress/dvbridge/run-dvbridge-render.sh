@@ -20,7 +20,7 @@
 # HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the player makes the
 # output picture (stage greyramp), the black lifted in the pixels of standard output (stage blacklift), brighter than
 # mastered in standard output, its pixels and its level 1 block (stage brighter), HDR10 mapped scene by scene and the
-# trades a viewer can ask for (stage dtm).
+# trades a viewer can ask for (stage dtm), the picture drawn aside for Kodi's video analyser (stage scopeaside).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -43,7 +43,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -2345,6 +2345,40 @@ stage_dtm() {
     rg_rm "$RG_W/mut/dtm-$name" "$RG_W/lp-dtm-$name"
   done 3<<< "$DTM_MUTS"
   rg_item dtm-mutants "$([ $ok = $n ] && [ $n = 7 ] && echo PASSED || echo FAILED)" "$ok of $n mutants caught by the check named (a gain where none is asked for; highlight detail where none is asked for; the highlight detail not applied; the specks never left out; the gain not applied after the curve; a scene at the static peak mapped from the peak converted again; the spline's knee at the scene's own average)"
+}
+
+# The picture that the bridge draws aside for Kodi's video analyser (scopeaside_test.c; dvbridge_render_aside(),
+# CDVBridgeGLES::DrawAside()): a profile 8.1 picture with the RPU of the inputs, aside from a renderer that maps it to
+# a display at the step-down level 3, with a mapping (HDR10 at 600 cd/m2, SDR) and with none, byte for byte the
+# picture of a renderer made for it alone; the main renderer the same bytes after it; its first row the top, one
+# texture; HDR10 adapted to a display the same; and Dolby Vision Low-Latency as the native renderer maps it against the
+# picture aside with its mapping, every pixel within one code (the pixels apart said). Two mutants, each caught by the
+# checks aside and no other: the step-down level of the main renderer not taken, the mapping given never set.
+stage_scopeaside() {
+  local K L F O v n o name edit
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/scopeaside; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/scopeaside_test.c" "$O/t" ||
+    { rg_item scopeaside FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  grep -q -i 'warning' "$O/t.build.log" && { echo "warnings building scopeaside_test:"; grep -i -A3 'warning' "$O/t.build.log" | head -n 20; }
+  rg_log "$O/scopeaside.log" gpu nice -n 19 timeout 2400 "$O/t" "$IN/profile8.meta"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/scopeaside.log" '^PASSED: 0 failed$')
+  rg_item scopeaside "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/scopeaside.log") checks; $(grep -a -m1 '^level 3 against 0:' "$O/scopeaside.log"); $(grep -a -m1 '^low-latency:' "$O/scopeaside.log" | cut -c14-230)"
+  for name in step mapping; do
+    edit=$TS/mut-scopeaside-$name.py
+    if mutant "scopeaside-$name" "$edit" dvbridge_render.c &&
+      rg_bridge "$RG_W/mut/scopeaside-$name" "$L" "$F" "$TS/scopeaside_test.c" "$O/m-$name"; then
+      rg_log "$O/m-$name.log" gpu nice -n 19 timeout 2400 "$O/m-$name" "$IN/profile8.meta"
+      n=$(grep -a '^FAIL:' "$O/m-$name.log" | grep -a -c '^FAIL: aside-')
+      o=$(grep -a '^FAIL:' "$O/m-$name.log" | grep -a -c -v '^FAIL: aside-')
+      if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then
+        rg_item "scopeaside-mutant-$name" PASSED "$(sed -n 3p "$edit" | sed 's/^# Mutant (stage scopeaside): //'): caught, $n checks aside fail and no other"
+      else rg_item "scopeaside-mutant-$name" FAILED "$n checks aside fail, $o others"; fi
+    else rg_item "scopeaside-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/scopeaside-$name" "$O/m-$name"
+  done
 }
 
 rg_main "$STAGES" "$@"

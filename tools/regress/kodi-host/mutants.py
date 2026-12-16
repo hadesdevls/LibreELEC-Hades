@@ -3788,9 +3788,8 @@ MUTANTS = [
         '        settings ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVCM40) : 0;\n')],
       {'profiles_src': 1}),
     m('profiles-brightness-as-saved', EGLES,
-      [('      KODI::SETTINGS::PROFILES::Override(CSettings::SETTING_VIDEOSCREEN_HADESHDR10BRIGHTNESS, video)\n'
-        '          .value_or(m_sceneBrightness.load(std::memory_order_relaxed));\n',
-        '      m_sceneBrightness.load(std::memory_order_relaxed);\n')], {'profiles_src': 1}),
+      [('  const int brightness = brightnessOf.value_or(m_sceneBrightness.load(std::memory_order_relaxed));\n',
+        '  const int brightness = m_sceneBrightness.load(std::memory_order_relaxed);\n')], {'profiles_src': 1}),
     m('profiles-specks-as-saved', EGLES,
       [('  const bool specks = profile ? *profile != 0 : m_sceneSpecks.load(std::memory_order_relaxed);\n',
         '  const bool specks = m_sceneSpecks.load(std::memory_order_relaxed);\n')], {'profiles_src': 1}),
@@ -3904,15 +3903,15 @@ MUTANTS = [
         '      "videoscreen.hadesdvhdr10curve",\n')], {'profiles': 2, 'profilesio': 1}),
     m('profiles-trimpasshdr-as-saved', EGLES,
       [('        ProfileBool(now, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASSHDR, video,\n'
-        '                    DVBRIDGE_TRIM_PASS_HDR_DEFAULT),\n',
+        '                    DVBRIDGE_TRIM_PASS_HDR_DEFAULT, profiled),\n',
         '        now->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASSHDR),\n')], {'profiles_src': 1}),
     m('profiles-brighter-as-saved', EGLES,
       [('  read.brighter = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTER, video, 0);\n',
         '  read.brighter = settings ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTER) : 0;\n')],
       {'profiles_src': 1}),
     m('profiles-sdrcurve-as-saved', EGLES,
-      [('        ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVSDRCURVE, ProfileVideoOf(picture),\n'
-        '                   DVBRIDGE_SDR_CURVE_SETTING_AUTO),\n',
+      [('        ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVSDRCURVE, video,\n'
+        '                   DVBRIDGE_SDR_CURVE_SETTING_AUTO, profiled),\n',
         '        settings ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRCURVE)\n'
         '                 : DVBRIDGE_SDR_CURVE_SETTING_AUTO,\n')], {'profiles_src': 1}),
     m('chosen-brighter-not-reread', EGLES,
@@ -4249,8 +4248,8 @@ MUTANTS = [
     m('scopes-src-disjoint-not-asked', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp',
       [('    if (lost)\n      s.engine->TimesLost();\n', '')], {'scopes_src': 1}),
     m('scopes-gl-times-kept-when-lost', SCOPES_GL,
-      [('  if (m_timer && !s.timesLost && (s.queried[0] || s.queried[1]))\n',
-        '  if (m_timer && (s.queried[0] || s.queried[1]))\n')], {'scopes_gl': '-'}),
+      [('  if (m_timer && !s.timesLost && (s.queried[0] || s.queried[1] || s.queried[2]))\n',
+        '  if (m_timer && (s.queried[0] || s.queried[1] || s.queried[2]))\n')], {'scopes_gl': '-'}),
     # ---- (2.0) the names of the profiles without [ or ] (profiles_test, chosen_test, profilesio_test: ValidName()), and
     # kodi.log saying why; frames late for more than a second said by the analyser (scopes_test: Cadence::Late()):
     # never, at once, or still after the frames are on time; in the source (scopes_src.py) the dialog not saying it, the
@@ -4290,6 +4289,31 @@ MUTANTS = [
     m('scopes-rename-brackets-unsaid', PROFILES_KODI,
       [('  return name.find_first_of("[]") != std::string::npos ? CGUIUtils::GetHadesString(63101, 57751)\n',
         '  return name.find_first_of("[]") != std::string::npos ? Text(60653)\n')], {'scopes_src': 1}),
+    # ---- (2.0) the points of measure added to the analyser: its engine (scopes/scopes_gl_test.cpp) reading a picture of
+    # RGB drawn aside as planes of Y'CbCr, Cr taken from the red of Kodi's 8-bit textures (not their alpha), the
+    # comparison written into the input's readback; in the source (scopes/scopes_src.py) a picture drawn aside or Kodi's
+    # planes measured without IsActive(), the renderers aside kept when the bridge goes, the settings saved taken as a
+    # profile's
+    m('scopes-gl-rgb-as-planes', SCOPES_GL,
+      [('glUniform1i(glGetUniformLocation(m_planes, "uRgb"), in.rgb ? 1 : 0);',
+        'glUniform1i(glGetUniformLocation(m_planes, "uRgb"), 0);')], {'scopes_gl': '-'}),
+    m('scopes-gl-cr-alpha-ignored', SCOPES_GL,
+      [('glUniform1i(glGetUniformLocation(m_planes, "uCrAlpha"), in.crAlpha ? 1 : 0);',
+        'glUniform1i(glGetUniformLocation(m_planes, "uCrAlpha"), 0);')], {'scopes_gl': '-'}),
+    m('scopes-gl-compare-into-input', SCOPES_GL,
+      [('  unsigned int& readback = compare ? s->compare : s->input;\n',
+        '  unsigned int& readback = s->input;\n')], {'scopes_gl': '-'}),
+    m('scopes-src-aside-unguarded', EGLES,
+      [('  if (HADES_SCOPES::IsActive() && reconstructed && layer.stereo == 0 &&\n',
+        '  if (reconstructed && layer.stereo == 0 &&\n')], {'scopes_src': 1}),
+    m('scopes-src-kodi-input-unguarded', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('    if (HADES_SCOPES::IsActive() && m_currentField == FIELD_FULL)\n',
+        '    if (m_currentField == FIELD_FULL)\n')], {'scopes_src': 1}),
+    m('scopes-src-aside-kept', 'xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp',
+      [('  DropAside();\n  dvbridge_renderer_destroy(m_renderer);\n', '  dvbridge_renderer_destroy(m_renderer);\n')],
+      {'scopes_src': 1}),
+    m('scopes-src-saved-as-profile', 'xbmc/settings/HadesProfilesKodi.cpp',
+      [('  if (video == SETTINGS_SAVED)\n    return std::nullopt;\n', '')], {'scopes_src': 1}),
     # ---- (2.0) the picture profiles in a file (scopes/profilesio_test.cpp: HadesProfilesFile.h): a link followed, a
     # file read whole whatever its size, CR LF refused, an export written over a file there, a question closed taken
     # for yes (import and undo), the copy of before replaced by a save that fails, no copy kept, a value that its
