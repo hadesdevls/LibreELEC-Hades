@@ -165,8 +165,12 @@ check(re.search(r'if \(PROJECTOR::GamutWanted\(\)\)\s*PROJECTOR::FeedGamut\(m_pR
       'SetGamutWanted(config.brand != Brand::NONE);' in tick,
       'the renderer feeds the gamut of its SDR picture while the control is on')
 gles = (tree / 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h').read_text(encoding='utf-8')
-check('return m_passthroughHDR || !m_sdrWide ? 0 : m_sdrWideMapped ? m_sdrContainer : 1;' in gles,
-      "Kodi's GLES renderer says the gamut it drew the SDR picture into (BT.2020 or the container of a mapping)")
+# (2.0: an SDR video drawn into the container that videoscreen.hadessdrgamut asks for says that container, as a
+# mapped one does: 1 BT.2020, 2 DCI-P3, which KindOf() of ProjectorPolicy.h takes)
+check(re.search(r'return m_passthroughHDR \|\| !m_sdrWide\s*\? 0\s*'
+                r': m_sdrWideMapped \|\| m_sdrWidePlain \? m_sdrContainer\s*: 1;', gles),
+      "Kodi's GLES renderer says the gamut it drew the SDR picture into (BT.2020, or the container of a mapping or "
+      "of an SDR video drawn into a wide one)")
 # the player controls and the subtitles inside a scope picture: told to the skin and the renderer at both ends of Tick()
 check(tick.count('FollowOsd(config, playing,') == 2 and
       'FollowOsd(config, playing, config.lens && ShowsScope(m_lens.Now()));' in tick,
@@ -177,7 +181,10 @@ check('SetSafeBand(band);' in follow and '"SetProperty(hades.osd.insetsteps,{},h
       'the band goes to the renderer and, on the thread of the interface, to the skin (hades.osd.insetsteps)')
 check(re.search(r'now - m_osdToldAt < OSD_RETELL_SECONDS', follow),
       'the skin is told again while there is a band (a skin loaded again has lost it)')
-check(len(re.findall(r'const bool band = SubtitleBand\(view\);\s*m_overlays\.SetVideoRect\(src, dst, view\);\s*'
+# (2.0: the crop of a Matroska file may be told to the overlays before the video rectangle, kodi-9706)
+check(len(re.findall(r'const bool band = SubtitleBand\(view\);\s*'
+                     r'(?:m_overlays\.SetContainerCrop\([^;\n]*\);[^\n]*\n\s*)?'
+                     r'm_overlays\.SetVideoRect\(src, dst, view\);\s*'
                      r'(?://[^\n]*\n\s*)?m_overlays\.SetBitmapsKeptInView\(m_pRenderer->ActiveAreaZoomed\(\) \|\| band\);',
                      rm)) == 2,
       'both places that place the subtitles narrow their view to the band, and keep bitmap subtitles inside it')
