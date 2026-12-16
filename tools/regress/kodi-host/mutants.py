@@ -2682,9 +2682,9 @@ MUTANTS = [
     # repeat taken again (the rule before), the rule that ignores what changed, a list not read by its selection
     m('held-sound-every-repeat-before', 'xbmc/input/InputManager.cpp',
       [('    if (gui && KODI::INPUT::HeldActionPlaysSound(bResult, before, GuiFocus(*gui)))',
-        '    if (bResult && gui)')], {'held_sound_src': 1}),
+        '    if (bResult && gui)')], {'held_sound_src': 2}),
     m('held-sound-whatever-changed', 'xbmc/input/HeldActionSound.h',
-      [('  return handled && !(before == after);', '  return handled;')], {'held_sound': 4}),
+      [('  return handled && !(before == after);', '  return handled;')], {'held_sound': 5}),
     m('held-sound-list-not-read', 'xbmc/input/InputManager.cpp',
       [('    state.item = list->GetSelectedItem();', '    state.item = -1;')], {'held_sound_src': 1}),
     # ---- (2.0, issue #55) a connector without HDR property: "not known" again (the rule before), what to do never
@@ -2692,7 +2692,7 @@ MUTANTS = [
     m('signal-noprop-not-known', G + 'WinSystemGbmGLESContext.cpp',
       [('      else if (!native)\n        info["hades.out.signal"] = "sdr";\n', '')], {'signal_src': 1}),
     m('verdict-hdrgmp-never', PI,
-      [('in.hdrNotSent == "noprop" && in.hdrGmpOffered ? "hdrgmp" : "hdr"', '"hdr"')], {'verdict': 1}),
+      [('in.hdrNotSent == "noprop" && in.hdrGmpOffered ? "hdrgmp" : "hdr"', '"hdr"')], {'verdict': 2}),
     m('signal-hdrgmp-not-read', G + 'WinSystemGbmGLESContext.cpp',
       [('    input.hdrGmpOffered = OffersBootOption(CSettings::SETTING_VIDEOSCREEN_HADESHDRGMP);\n', '')],
       {'signal_src': 1}),
@@ -2701,7 +2701,7 @@ MUTANTS = [
     # display told BT.2020; the shaders taking the source's exponent in again
     m('sdrgamut-gamma-before', 'xbmc/utils/SdrWide.h',
       [('? BT1886_GAMMA : sourceGamma;', '? sourceGamma : sourceGamma;')],
-      {'sdr_gamut': 3}),
+      {'sdr_gamut': 4}),
     m('sdrgamut-drawn-bt709', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
       [('if (m_sdrWide && (m_sdrWideMapped || m_sdrWidePlain) && !m_passthroughHDR)',
         'if (m_sdrWide && m_sdrWideMapped && !m_passthroughHDR)')],
@@ -2714,7 +2714,7 @@ MUTANTS = [
     m('subbars-picture-taken-as-bar', 'xbmc/cores/VideoPlayer/VideoRenderers/SubtitleBars.h',
       [('  return static_cast<int>(on ? Mode::IN_PICTURE : Mode::POSITION);',
         '  return static_cast<int>(on ? Mode::IN_BAR : Mode::POSITION);')],
-      {'subtitle_bars_mode': 2}),
+      {'subtitle_bars_mode': 3}),
     m('subbars-bitmap-by-vertical-margin', 'xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp',
       [('BarsPlace(g.rect.Height(), "picture", BarsPictureMargin());',
         'BarsPlace(g.rect.Height(), "picture", static_cast<float>(m_subtitleVerticalMargin));')],
