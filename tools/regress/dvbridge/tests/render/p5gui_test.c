@@ -386,7 +386,7 @@ static int Decode(const char* file, struct picture* pictures, unsigned wanted)
 // ---- Kodi's composite of its GUI (CWinSystemGbmGLESContext::CompositeGui() with native Dolby Vision)
 static GLuint g_kodiProgram, g_lutDegamma, g_lutTF;
 // (mode fold: the GUI white and tone curve of the composite's exact conversion, u_pqPeak and u_guiGamma, as Kodi sets
-// them; 0: not set, the shader's defaults, as the other modes take them)
+// them; a white of 0: that of the PQ table in use, as the other modes take it, KodiPeak())
 static float g_compositePeak, g_compositeGamma;
 static GLint g_kPos = -1, g_kTex = -1, g_kProj = -1, g_kOotf = -1, g_kSamp = -1, g_kLutD = -1, g_kLutT = -1;
 
@@ -465,6 +465,16 @@ static int SetUpKodi(const char* shaders)
          glGetError() == GL_NO_ERROR;
 }
 
+// the GUI white of the composite's exact conversion, in units of 10000 cd/m2, as Kodi gives it with the PQ table that
+// it makes (CGuiCompositeShaderGLES::CreateLUTs(): 203 cd/m2 times the GUI white): that of the table in use, or the
+// one that the mode fold sets
+static float KodiPeak(void)
+{
+  if (g_compositePeak > 0.0f)
+    return g_compositePeak;
+  return g_lutTFUsed == g_lutTF2 ? 609.0f / 10000.0f : 203.0f / 10000.0f;
+}
+
 static void KodiComposite(GLuint fb, GLuint gui, int w, int h)
 {
   glBindFramebuffer(GL_FRAMEBUFFER, fb);
@@ -494,11 +504,9 @@ static void KodiComposite(GLuint fb, GLuint gui, int w, int h)
   glUniform1i(g_kSamp, 0);
   glUniform1i(g_kLutD, 1);
   glUniform1i(g_kLutT, 2);
-  if (g_compositePeak > 0.0f)
-  {
-    glUniform1f(glGetUniformLocation(g_kodiProgram, "u_pqPeak"), g_compositePeak);
-    glUniform1f(glGetUniformLocation(g_kodiProgram, "u_guiGamma"), g_compositeGamma);
-  }
+  // (always, as CGuiCompositeShaderGLES::OnEnabled() sets them: a uniform not set is 0, a GUI white of 0 cd/m2)
+  glUniform1f(glGetUniformLocation(g_kodiProgram, "u_pqPeak"), KodiPeak());
+  glUniform1f(glGetUniformLocation(g_kodiProgram, "u_guiGamma"), g_compositeGamma);
   GLfloat vert[4][2] = {{0, 0}, {fw, 0}, {fw, fh}, {0, fh}};
   GLfloat tex[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
   GLubyte idx[4] = {0, 1, 3, 2};
