@@ -119,6 +119,23 @@ MUTANTS = [
       [('  if (done != Done::NONE)\n    ++m_GUIElementCount;\n', '')], {'addondraw_gl': 1}),
     m('addondraw-pass-not-told', G + 'WinSystemGbmGLESContext.cpp', [('  m_guiFboDrawing = true;\n', '')],
       {'addondraw_gl': 1}),
+    # ---- (2.0, issue #50) the video under a GUI that is not composited in a frame (VideoInGuiPass.h and its callers);
+    # the mutant -before puts back the rule before: the video in the GUI pass by a GUI layer only
+    m('osdgui-rule-before', 'xbmc/cores/VideoPlayer/VideoRenderers/VideoInGuiPass.h',
+      [('  return guiLayer || (underComposite && passUncomposited);', '  return guiLayer;')], {'osdgui_gl': 41}),
+    m('osdgui-pass-never-composited', G + 'WinSystemGbmGLESContext.cpp',
+      [('  m_guiPassUncomposited = false;\n  return true;\n}\n', '  return true;\n}\n')], {'osdgui_gl': 1}),
+    m('osdgui-native-window', G + 'WinSystemGbmGLESContext.cpp',
+      [('  if (m_outputHandover.HoldsOutput())\n    return false;\n#endif\n  return m_guiPassUncomposited;',
+        '#endif\n  return m_guiPassUncomposited;')], {'osdgui_gl': 1}),
+    m('osdgui-native-renderer', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('  if (m_dvRequested)\n    return false;\n#endif\n  return !IsGuiLayer();', '#endif\n  return !IsGuiLayer();')],
+      {'osdgui_gl': 1}),
+    m('osdgui-hdr-subtitles-before', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
+      [('  if (presented && !guiLayer)\n', '  if (presented && !gui)\n')], {'osdgui_gl': 1}),
+    m('osdgui-update-before', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
+      [('    if (!inGuiPass)\n      m_pRenderer->Update();', '    if (!m_pRenderer->IsGuiLayer())\n      m_pRenderer->Update();')],
+      {'osdgui_gl': 2}),
     m('stereo3d-repeat-other-eye', G + 'WinSystemGbmGLESContext.cpp',
       [('      (mapped || m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE) &&\n', '')], {'stereo3d': 1}),
     # (2.0: a picture of a 2D video where the window is split between the eyes, in the eye Kodi draws)

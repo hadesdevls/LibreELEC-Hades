@@ -182,7 +182,12 @@
 #             EyesProbe() every pixel of both eyes; CopyRowsFlipped() byte for byte against the copy before);
 #             1.2.2 (pc3d_test.cpp: the pixel ratio that libass is given in a 3D output, the glyphs of their shape
 #             side by side and top and bottom, the rule before failing; the Atmos badge; holding Start on a game
-#             controller; a 3D Dolby Vision video in the player information)
+#             controller; a 3D Dolby Vision video in the player information); 2.0, issue #50 (osdgui_gl_test.cpp:
+#             VideoInGuiPass.h, StereoViews.h, WholeBuffer.h and the bridge's copy, dvbridge_gl_copy_moved(), on the
+#             software GPU): the OSD over a 2D video at 1920x1200 and 1920x1080, in SDR, SDR in a wide container, HDR
+#             mapped to SDR, HDR passed through and upscaled, and with the composite of the GUI failing (no FBO, the
+#             composite off), every pixel of the last frame; the rule before, the video over the OSD, must fail; the
+#             callers)
 #   capture   the SDR copy of an HDR screenshot and the peak it is mapped from (Kodi's TestCaptureConvert with
 #             googletest: CaptureConvert.cpp with libswscale and libavutil of the FFmpeg of the recipe, built for the
 #             host as the bridge's is, rg_ff_bridge), and when the keys of the TV's remote and the commands of the TV
@@ -660,6 +665,14 @@ build() {
         gles=$(glesinc) && $CXX $([ $t = addondraw_gl ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -DHAS_GLES=3 \
           -DKODI_TREE="\"$K\"" -I $S/stereo/glstub -I $X -isystem $gles $S/stereo/addondraw_gl_test.cpp \
           /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
+      # (2.0, issue #50: the OSD over a 2D video, also in a frame whose GUI is not composited; -DOLD_RULE the video drawn
+      # in the GUI pass by a GUI layer only, as before, which must fail)
+      osdgui_gl|osdgui_gl-old-rule)
+        gles=$(glesinc) && gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -c -I "$gles" -I $K/tools/dvbridge \
+          $K/tools/dvbridge/dvbridge_gl_pack.c -o $D/pack.o && \
+          $CXX $([ $t = osdgui_gl ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -DHAS_GLES=3 -DKODI_TREE="\"$K\"" \
+          -I $S/stereo/glstub -I $X -I $K/tools/dvbridge -isystem $gles $S/stereo/osdgui_gl_test.cpp $D/pack.o \
+          /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm -o $D/t ;;
       guifbo_gl|guifbo_gl-old-rule)
         gles=$(glesinc) && $CXX $([ $t = guifbo_gl ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -pthread -DHAS_GLES=3 \
           -DKODI_TREE="\"$K\"" -I $S/stereo/glstub -I $X -isystem $gles $S/stereo/guifbo_gl_test.cpp \
@@ -1076,7 +1089,7 @@ pass_re() {
     permemory-src) echo '^PERMEMORY-SRC PASSED$' ;;
     devchange-src) echo '^DEVCHANGE-SRC PASSED$' ;;
     vpaudio-src) echo '^VPAUDIO-SRC PASSED$' ;;
-    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
+    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|osdgui_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
     fpown_src) echo '^FPOWN-SRC PASSED$' ;;
     bdimage*) echo '^BD-IMAGE PASSED' ;;
     bdpalette*) echo '^BD-PALETTE PASSED' ;;
@@ -1652,7 +1665,7 @@ stage_stereo() {
   inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
   GT=$(gtest) || rg_fail "googletest of the build folder"
   check offsets aus depth autodepth autodepth_gl hdr3d_gl hdrdepth_gl stereo3d fpown_gl fpown_src fpdumb_gl fpeyes_gl \
-    fpcommit guifbo_gl addondraw_gl fallback2d pc3d dirtyeyes r3d libasspar
+    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d libasspar
   must_fail autodepth-old-rule 3
   must_fail hdr3d_gl-old-rule 19
   # (2.0, issue #50: and a 2D picture placed as Kodi gives it in every eye, 5 more; and native output that steps
@@ -1662,6 +1675,9 @@ stage_stereo() {
   must_fail guifbo_gl-old-rule 9
   # (2.0, issue #53: projectM and screensaver.shadertoy black with the GUI composited)
   must_fail addondraw_gl-old-rule 8
+  # (2.0, issue #50: the video over the OSD and what the buffer held in the bars, in each case whose last frame is not
+  # composited: 8 cases, 1920x1200 2D and 3D shown in 2D 2 checks each, 1920x1080 1)
+  must_fail osdgui_gl-old-rule 40
   must_fail fallback2d-old-rule 1
   must_fail pc3d-old-rule 3
   # (Ryudoadema, 1.2.1: each call aged the regions; a right eye of an older frame left on the screen)
@@ -1669,7 +1685,7 @@ stage_stereo() {
   # (1.2.3: the kernel's rule with another alignment: Kodi would draw the right eye where nvidia-drm does not read it)
   must_fail fpeyes_gl-kernel-mutant 1
   mutants offsets aus depth autodepth autodepth_gl hdr3d_gl hdrdepth_gl stereo3d fpown_gl fpown_src fpdumb_gl fpeyes_gl \
-    fpcommit guifbo_gl addondraw_gl fallback2d pc3d dirtyeyes r3d libasspar
+    fpcommit guifbo_gl addondraw_gl osdgui_gl fallback2d pc3d dirtyeyes r3d libasspar
   mutants_clean
 }
 # (1.3) Blu-ray graphics, the 3D output (side by side as chosen, the colour of 3D, the
