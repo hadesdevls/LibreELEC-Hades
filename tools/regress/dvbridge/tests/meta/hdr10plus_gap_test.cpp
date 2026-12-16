@@ -5,7 +5,8 @@
 // graphics overlay flag (WithGraphicsOverlay()), in HDR10PlusVsif.h.
 //
 // The runner proves the checks with mutants of HDR10PlusVsif.h: a picture without metadata gets no InfoFrame
-// (none held), and PB27 as MakeVsif() leaves it.
+// (none held), PB27 as MakeVsif() leaves it, and the last InfoFrame held over a picture whose metadata it
+// cannot carry.
 
 #include "utils/HDR10PlusVsif.h"
 
@@ -32,6 +33,8 @@ struct Gap
 {
   CGap g;
   std::optional<Payload> Picture(const std::optional<Payload>& own) { return g.Picture(own); }
+  // a picture with metadata of its own that its InfoFrame cannot carry (MakeVsif() refused them)
+  std::optional<Payload> Refused() { return g.Picture(std::nullopt, "a refusal of the test"); }
   void Flush() { g.Flush(); }
   void Reset() { g.Reset(); }
   std::string Message() const { return g.Message(); }
@@ -162,6 +165,29 @@ int main()
     k.Flush();
     k.Picture(std::nullopt);
     Check(k.Picture(b) == b, "a flush starts the count of missing pictures again");
+  }
+  {
+    // a picture whose own metadata its InfoFrame cannot carry: the last one is not held over it (its curve is
+    // of another scene), nor over the pictures without metadata after it; HDR10+ goes on with the next one
+    Gap g;
+    g.Picture(a);
+    Check(g.Picture(std::nullopt) == a, "refused: before it, the gap holds the last InfoFrame");
+    Check(!g.Refused(), "a refused picture: no InfoFrame (the last one is not held over it)");
+    Check(!g.Message().empty(), "a refused picture: the log says why, once");
+    bool none = true;
+    for (int i = 0; i < 3; ++i)
+      none = none && !g.Picture(std::nullopt);
+    Check(none, "pictures without metadata after a refused one: no InfoFrame");
+    Check(g.Picture(b) == b, "the next picture whose InfoFrame can be made: its own at once");
+    Check(g.Picture(std::nullopt) == b, "... and the gap after it holds that one again");
+    Gap h;
+    h.Picture(a);
+    bool gone = true;
+    for (int i = 1; i < 12; ++i)
+      gone = gone && !h.Refused();
+    h.Refused();
+    Check(gone && !h.Message().empty(), "12 refused in a row: HDR10+ is left, and the log says it");
+    Check(PresentUntilBack(h, b) == 48, "12 refused in a row: back after 48 with metadata it can carry");
   }
   {
     // a new stream: everything as at first

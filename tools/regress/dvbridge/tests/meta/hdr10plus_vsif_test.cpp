@@ -233,10 +233,10 @@ int main()
         if (!told++)
           first = g.Message();
       }
-      // (fewer than 12 in a row keep the last InfoFrame: a picture whose metadata cannot be carried is a
-      // picture without)
+      // (a picture whose metadata cannot be carried counts as one without, but the last InfoFrame is not held
+      // over it: its own metadata are not those)
       if (i == 3)
-        Check(sent == a, "a picture whose metadata cannot be carried keeps the last InfoFrame, as one without");
+        Check(!sent, "a picture whose metadata cannot be carried: no InfoFrame, the last one is not held over it");
     }
     Check(told == 1 && first.find(why) != std::string::npos,
           "the log says once a stream that the metadata cannot be carried, and why: \"" + first + "\"");
