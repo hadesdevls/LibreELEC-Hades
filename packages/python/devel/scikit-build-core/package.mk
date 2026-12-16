@@ -2,8 +2,8 @@
 # Copyright (C) 2025-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="scikit-build-core"
-PKG_VERSION="1.1.2"
-PKG_SHA256="386a700bef4e768b4f1d3b806f9f2636a8b26addbee84d175fe3781454835db3"
+PKG_VERSION="1.2.0"
+PKG_SHA256="e22b9b971a798d02030ed4cf227bc80a9e05c4283431e8ddd8f9761217e28d0b"
 PKG_LICENSE="Apache-2.0"
 PKG_SITE="https://github.com/scikit-build/scikit-build-core"
 PKG_URL="https://github.com/scikit-build/scikit-build-core/archive/refs/tags/v${PKG_VERSION}.tar.gz"
