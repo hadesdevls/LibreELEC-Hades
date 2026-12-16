@@ -6,6 +6,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import time
 
@@ -16,6 +17,8 @@ BACKUP_DIR = "/storage/.restore"
 PURGE_DIRS = ["/storage/.kodi", "/storage/.cache", "/storage/.config"]
 SLEEP_SUCCESS = 5
 SLEEP_FAILURE = 30
+# Hades: where the settings add-on keeps its client of the updates, which makes the copy of the settings of now
+HADES_LIB = "/usr/share/kodi/addons/service.libreelec.settings/resources/lib"
 
 
 def remove_dir(path):
@@ -53,6 +56,28 @@ def extract_backup(file_path):
         return False
 
 
+def keep_settings_of_now(backup_file_path):
+    # Hades: before the settings of now are removed, a copy of them (hades_update.restore_copy: the folders of a backup,
+    # in /storage/.hades-update/backups, which no share of the network serves, the owner only), so that this restore can
+    # be undone (System > Backup > Undo the last restore). Without room for it, or when it cannot be made, the restore
+    # goes on, as it was asked for: the settings add-on said so before the restart when it could see it, and says at
+    # the next start that there is no copy.
+    try:
+        if HADES_LIB not in sys.path:
+            sys.path.insert(0, HADES_LIB)
+        import hades_update
+        what, detail = hades_update.restore_copy(backup_file_path)
+    except Exception as err:
+        print(f"No copy of the settings of now: {err!r}")
+        return
+    if what == hades_update.MADE:
+        print(f"The settings of now are kept in {detail}")
+    elif what == hades_update.SKIPPED:
+        print(f"No copy of the settings of now: the storage needs {detail} MB more free space for it")
+    else:
+        print(f"No copy of the settings of now: {detail}")
+
+
 def countdown_and_reboot(seconds):
     for i in range(seconds, 0, -1):
         print(f"\rRebooting in {i} seconds...", end="", flush=True)
@@ -73,6 +98,7 @@ def restore_backup():
     if backup_file_path and tarfile.is_tarfile(backup_file_path):
         print("RESTORE IN PROGRESS")
         print("Please do not reboot or turn off this device!")
+        keep_settings_of_now(backup_file_path)
         # delete where the tarball will be extracted so only restore file contents will be present
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
             delete_results = list(executor.map(remove_dir, PURGE_DIRS))

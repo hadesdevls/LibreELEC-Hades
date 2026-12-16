@@ -1,0 +1,636 @@
+From 29148b06e7cc45b4a996ef2d0965252a4e5d17c6 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 06:23:56 +0000
+Subject: [PATCH] system: a restore keeps the settings of now first, and can be
+ undone
+
+LibreELEC's restore (System > Backup > Restore, and the copies of the settings that Updates offers) removes the
+settings at the next start and puts those of the copy in their place. What was there was lost: a restore of the wrong
+copy could not be undone.
+
+hades_update.restore_copy, which backup-restore of the recipe calls at that start just before it removes them, keeps a
+copy of the settings of now: the folders of a backup, made as the copy before an update, with the state of the updates
+too (the restore removes it with the rest of /storage/.cache) and without the thumbnails; in
+/storage/.hades-update/backups, owner only, which no share of the network serves (a copy holds the passwords of the
+Wi-Fi networks, the keys of SSH and what the add-ons keep). It is made only when the storage keeps 256 MiB free
+besides the copy and what the restore unpacks, and the two newest are kept. Without room the restore goes on, as it
+was asked for: before the restart the add-on says that this restore could not be undone and asks, with no
+preselected (also for the copies that Updates puts in place); after it, Kodi says once whether a copy was kept.
+
+System > Backup > Undo the last restore puts the newest of those copies back the same way, after a question with no
+preselected, at the next start, which keeps the settings that it replaces in their turn.
+---
+ .../resource.language.en_gb/strings.po        |  28 +++
+ .../resource.language.es_ar/strings.po        |  28 +++
+ .../resource.language.es_es/strings.po        |  28 +++
+ .../resource.language.es_mx/strings.po        |  28 +++
+ resources/lib/hades_update.py                 | 175 +++++++++++++++---
+ resources/lib/modules/system.py               |  42 +++++
+ resources/lib/modules/updates.py              |  48 ++++-
+ 7 files changed, 349 insertions(+), 28 deletions(-)
+
+diff --git a/resources/language/resource.language.en_gb/strings.po b/resources/language/resource.language.en_gb/strings.po
+index d8e27e4..a0d6c9d 100644
+--- a/resources/language/resource.language.en_gb/strings.po
++++ b/resources/language/resource.language.en_gb/strings.po
+@@ -3508,6 +3508,10 @@ msgctxt "#31619"
+ msgid "every start without the seal is chosen in the settings"
+ msgstr ""
+ 
++msgctxt "#31620"
++msgid "There is no copy of the settings from before a restore"
++msgstr ""
++
+ msgctxt "#31621"
+ msgid "the kernel did not take the seal (its log says why)"
+ msgstr ""
+@@ -3544,6 +3548,10 @@ msgctxt "#31629"
+ msgid "From the next start, every start is sealed again"
+ msgstr ""
+ 
++msgctxt "#31630"
++msgid "Settings restored. A copy of the settings of before is kept: System > Backup > Undo the last restore puts them back"
++msgstr ""
++
+ msgctxt "#31631"
+ msgid "Asked for. At the next start, press the power button or Enter when the screen asks for it: the boot menus then start the entry that shows the internal disks, and LibreELEC Hades starts again by itself."
+ msgstr ""
+@@ -3560,6 +3568,26 @@ msgctxt "#31634"
+ msgid "The request was taken back"
+ msgstr ""
+ 
++msgctxt "#31635"
++msgid "Undo the last restore"
++msgstr ""
++
++msgctxt "#31636"
++msgid "Puts back the settings as they were just before the last restore, from the copy that the restore kept of them. The system restarts to do it, and keeps a copy of the settings of now in turn, so this can be undone too."
++msgstr ""
++
++msgctxt "#31637"
++msgid "Put back the settings as they were on %s, before the last restore? The system restarts to do it."
++msgstr ""
++
++msgctxt "#31638"
++msgid "There is no room in the storage for a copy of the settings of now (%s MB more free space is needed), so this restore could not be undone. Restore anyway?"
++msgstr ""
++
++msgctxt "#31639"
++msgid "Settings restored, without a copy of the settings of before: this restore cannot be undone"
++msgstr ""
++
+ msgctxt "#31640"
+ msgid "This start is without the seal, as asked"
+ msgstr ""
+diff --git a/resources/language/resource.language.es_ar/strings.po b/resources/language/resource.language.es_ar/strings.po
+index c52eb04..abe8d44 100644
+--- a/resources/language/resource.language.es_ar/strings.po
++++ b/resources/language/resource.language.es_ar/strings.po
+@@ -3518,6 +3518,10 @@ msgctxt "#31619"
+ msgid "every start without the seal is chosen in the settings"
+ msgstr "en los ajustes está elegido arrancar siempre sin el sellado"
+ 
++msgctxt "#31620"
++msgid "There is no copy of the settings from before a restore"
++msgstr "No hay ninguna copia de los ajustes de antes de una restauración"
++
+ msgctxt "#31621"
+ msgid "the kernel did not take the seal (its log says why)"
+ msgstr "el kernel no aceptó el sellado (su registro dice por qué)"
+@@ -3554,6 +3558,10 @@ msgctxt "#31629"
+ msgid "From the next start, every start is sealed again"
+ msgstr "Desde el próximo arranque, todos los arranques vuelven a estar sellados"
+ 
++msgctxt "#31630"
++msgid "Settings restored. A copy of the settings of before is kept: System > Backup > Undo the last restore puts them back"
++msgstr "Ajustes restaurados. Se guarda una copia de los ajustes de antes: System > Backup > Deshacer la última restauración los vuelve a poner"
++
+ msgctxt "#31631"
+ msgid "Asked for. At the next start, press the power button or Enter when the screen asks for it: the boot menus then start the entry that shows the internal disks, and LibreELEC Hades starts again by itself."
+ msgstr "Pedido. En el próximo arranque, presione el botón de encendido o Intro cuando la pantalla lo pida: los menús de arranque pasan a iniciar la entrada que muestra los discos internos, y LibreELEC Hades vuelve a arrancar solo."
+@@ -3570,6 +3578,26 @@ msgctxt "#31634"
+ msgid "The request was taken back"
+ msgstr "Se retiró la petición"
+ 
++msgctxt "#31635"
++msgid "Undo the last restore"
++msgstr "Deshacer la última restauración"
++
++msgctxt "#31636"
++msgid "Puts back the settings as they were just before the last restore, from the copy that the restore kept of them. The system restarts to do it, and keeps a copy of the settings of now in turn, so this can be undone too."
++msgstr "Vuelve a poner los ajustes como estaban justo antes de la última restauración, con la copia que la restauración guardó de ellos. El sistema se reinicia para hacerlo y guarda a su vez una copia de los ajustes de ahora, así que también se puede deshacer."
++
++msgctxt "#31637"
++msgid "Put back the settings as they were on %s, before the last restore? The system restarts to do it."
++msgstr "¿Volver a poner los ajustes como estaban el %s, antes de la última restauración? El sistema se reinicia para hacerlo."
++
++msgctxt "#31638"
++msgid "There is no room in the storage for a copy of the settings of now (%s MB more free space is needed), so this restore could not be undone. Restore anyway?"
++msgstr "En el almacenamiento no hay sitio para una copia de los ajustes de ahora (faltan %s MB de espacio libre), así que esta restauración no se podría deshacer. ¿Restaurar de todos modos?"
++
++msgctxt "#31639"
++msgid "Settings restored, without a copy of the settings of before: this restore cannot be undone"
++msgstr "Ajustes restaurados, sin una copia de los ajustes de antes: esta restauración no se puede deshacer"
++
+ msgctxt "#31640"
+ msgid "This start is without the seal, as asked"
+ msgstr "Este arranque es sin el sellado, como se pidió"
+diff --git a/resources/language/resource.language.es_es/strings.po b/resources/language/resource.language.es_es/strings.po
+index 74fd67f..379178b 100644
+--- a/resources/language/resource.language.es_es/strings.po
++++ b/resources/language/resource.language.es_es/strings.po
+@@ -3542,6 +3542,10 @@ msgctxt "#31619"
+ msgid "every start without the seal is chosen in the settings"
+ msgstr "en los ajustes está elegido arrancar siempre sin el sellado"
+ 
++msgctxt "#31620"
++msgid "There is no copy of the settings from before a restore"
++msgstr "No hay ninguna copia de los ajustes de antes de una restauración"
++
+ msgctxt "#31621"
+ msgid "the kernel did not take the seal (its log says why)"
+ msgstr "el kernel no aceptó el sellado (su registro dice por qué)"
+@@ -3578,6 +3582,10 @@ msgctxt "#31629"
+ msgid "From the next start, every start is sealed again"
+ msgstr "Desde el próximo arranque, todos los arranques vuelven a estar sellados"
+ 
++msgctxt "#31630"
++msgid "Settings restored. A copy of the settings of before is kept: System > Backup > Undo the last restore puts them back"
++msgstr "Ajustes restaurados. Se guarda una copia de los ajustes de antes: Sistema > Copia de seguridad > Deshacer la última restauración los vuelve a poner"
++
+ msgctxt "#31631"
+ msgid "Asked for. At the next start, press the power button or Enter when the screen asks for it: the boot menus then start the entry that shows the internal disks, and LibreELEC Hades starts again by itself."
+ msgstr "Pedido. En el próximo arranque, pulse el botón de encendido o Intro cuando la pantalla lo pida: los menús de arranque pasan a iniciar la entrada que muestra los discos internos, y LibreELEC Hades vuelve a arrancar solo."
+@@ -3594,6 +3602,26 @@ msgctxt "#31634"
+ msgid "The request was taken back"
+ msgstr "Se retiró la petición"
+ 
++msgctxt "#31635"
++msgid "Undo the last restore"
++msgstr "Deshacer la última restauración"
++
++msgctxt "#31636"
++msgid "Puts back the settings as they were just before the last restore, from the copy that the restore kept of them. The system restarts to do it, and keeps a copy of the settings of now in turn, so this can be undone too."
++msgstr "Vuelve a poner los ajustes como estaban justo antes de la última restauración, con la copia que la restauración guardó de ellos. El sistema se reinicia para hacerlo y guarda a su vez una copia de los ajustes de ahora, así que también se puede deshacer."
++
++msgctxt "#31637"
++msgid "Put back the settings as they were on %s, before the last restore? The system restarts to do it."
++msgstr "¿Volver a poner los ajustes como estaban el %s, antes de la última restauración? El sistema se reinicia para hacerlo."
++
++msgctxt "#31638"
++msgid "There is no room in the storage for a copy of the settings of now (%s MB more free space is needed), so this restore could not be undone. Restore anyway?"
++msgstr "En el almacenamiento no hay sitio para una copia de los ajustes de ahora (faltan %s MB de espacio libre), así que esta restauración no se podría deshacer. ¿Restaurar de todos modos?"
++
++msgctxt "#31639"
++msgid "Settings restored, without a copy of the settings of before: this restore cannot be undone"
++msgstr "Ajustes restaurados, sin una copia de los ajustes de antes: esta restauración no se puede deshacer"
++
+ msgctxt "#31640"
+ msgid "This start is without the seal, as asked"
+ msgstr "Este arranque es sin el sellado, como se pidió"
+diff --git a/resources/language/resource.language.es_mx/strings.po b/resources/language/resource.language.es_mx/strings.po
+index c19cc5f..38a4933 100644
+--- a/resources/language/resource.language.es_mx/strings.po
++++ b/resources/language/resource.language.es_mx/strings.po
+@@ -3526,6 +3526,10 @@ msgctxt "#31619"
+ msgid "every start without the seal is chosen in the settings"
+ msgstr "en los ajustes está elegido arrancar siempre sin el sellado"
+ 
++msgctxt "#31620"
++msgid "There is no copy of the settings from before a restore"
++msgstr "No hay ninguna copia de la configuración de antes de una restauración"
++
+ msgctxt "#31621"
+ msgid "the kernel did not take the seal (its log says why)"
+ msgstr "el kernel no aceptó el sellado (su registro dice por qué)"
+@@ -3562,6 +3566,10 @@ msgctxt "#31629"
+ msgid "From the next start, every start is sealed again"
+ msgstr "Desde el próximo arranque, todos los arranques vuelven a estar sellados"
+ 
++msgctxt "#31630"
++msgid "Settings restored. A copy of the settings of before is kept: System > Backup > Undo the last restore puts them back"
++msgstr "Configuración restaurada. Se guarda una copia de la configuración de antes: Sistema > Respaldar > Deshacer la última restauración la vuelve a poner"
++
+ msgctxt "#31631"
+ msgid "Asked for. At the next start, press the power button or Enter when the screen asks for it: the boot menus then start the entry that shows the internal disks, and LibreELEC Hades starts again by itself."
+ msgstr "Pedido. En el próximo arranque, presione el botón de encendido o Intro cuando la pantalla lo pida: los menús de arranque pasan a iniciar la entrada que muestra los discos internos, y LibreELEC Hades vuelve a arrancar solo."
+@@ -3578,6 +3586,26 @@ msgctxt "#31634"
+ msgid "The request was taken back"
+ msgstr "Se retiró la petición"
+ 
++msgctxt "#31635"
++msgid "Undo the last restore"
++msgstr "Deshacer la última restauración"
++
++msgctxt "#31636"
++msgid "Puts back the settings as they were just before the last restore, from the copy that the restore kept of them. The system restarts to do it, and keeps a copy of the settings of now in turn, so this can be undone too."
++msgstr "Vuelve a poner la configuración como estaba justo antes de la última restauración, con la copia que la restauración guardó de ella. El sistema se reinicia para hacerlo y guarda a su vez una copia de la configuración de ahora, así que también se puede deshacer."
++
++msgctxt "#31637"
++msgid "Put back the settings as they were on %s, before the last restore? The system restarts to do it."
++msgstr "¿Volver a poner la configuración como estaba el %s, antes de la última restauración? El sistema se reinicia para hacerlo."
++
++msgctxt "#31638"
++msgid "There is no room in the storage for a copy of the settings of now (%s MB more free space is needed), so this restore could not be undone. Restore anyway?"
++msgstr "En el almacenamiento no hay espacio para una copia de la configuración de ahora (faltan %s MB de espacio libre), así que esta restauración no se podría deshacer. ¿Restaurar de todos modos?"
++
++msgctxt "#31639"
++msgid "Settings restored, without a copy of the settings of before: this restore cannot be undone"
++msgstr "Configuración restaurada, sin una copia de la configuración de antes: esta restauración no se puede deshacer"
++
+ msgctxt "#31640"
+ msgid "This start is without the seal, as asked"
+ msgstr "Este arranque es sin el sellado, como se pidió"
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index 7c82272..bb9b3e3 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -280,6 +280,19 @@ BACKUP_CHOICE_NAME = 'backup-before-update'
+ BACKUP_NOTE_NAME = 'last-backup'
+ BACKUP_NOTE_FORMAT = 'hades-backup-1'
+ MADE, SKIPPED, FAILED = 'made', 'skipped', 'failed'
++# (the copy of the settings of now that LibreELEC's restore keeps just before it removes them for those of the copy that
++# it puts back (usr/lib/libreelec/backup-restore, at the start after a restore was asked for), so that a restore can be
++# undone: System > Backup > Undo the last restore puts it back as any copy is restored. Made as the copy before an
++# update, but with the state of the updates (the restore removes it with the rest of /storage/.cache, and the copy puts
++# back what was there); in the same folder, which no share of the network serves. Made only when the storage keeps
++# RESTORE_FLOOR free besides it and what the restore unpacks (restore_need); the RESTORE_KEEP newest are kept, no others.
++# What it came to is kept in TRUST_DIR, which the restore does not remove, for the settings add-on to say once
++# (RESTORE_NOTE_NAME, in the form of BACKUP_NOTE_NAME))
++RESTORE_COPY_NAME = re.compile(r'LibreELEC-Hades-([A-Za-z0-9._-]{1,64})-([0-9]{8}T[0-9]{6}Z)-before-restore\.tar\.zst')
++RESTORE_SKIP = BACKUP_SKIP - {STATE_DIR}
++RESTORE_KEEP = 2
++RESTORE_FLOOR = 256 * 1024 ** 2
++RESTORE_NOTE_NAME = 'last-restore-copy'
+ 
+ 
+ class ChannelError(Exception):
+@@ -1595,37 +1608,36 @@ def _backup_entries(dirs, skip=BACKUP_SKIP, skip_file=BACKUP_SKIP_FILE):
+     return paths, size + BACKUP_MARGIN
+ 
+ 
+-def _backup_note(state_dir, what, detail):
++def _backup_note(state_dir, what, detail, name=BACKUP_NOTE_NAME):
+     try:
+-        _write(os.path.join(state_dir, BACKUP_NOTE_NAME), f'{BACKUP_NOTE_FORMAT} {what} {detail}\n'.encode())
++        _write(os.path.join(state_dir, name), f'{BACKUP_NOTE_FORMAT} {what} {detail}\n'.encode())
+     except OSError:
+         pass
+ 
+ 
+-def backup(reserve=0, folder=None, version=None, dirs=BACKUP_DIRS, state_dir=STATE_DIR, now=None,
+-           os_release='/etc/os-release'):
+-    '''For the init, with Kodi stopped, just before it writes an update: a copy of the settings, as LibreELEC's backup
+-    makes it (System > Backup, which System > Backup > Restore puts back: the same folders, a tar.zst of level 3, GNU
+-    format, the paths without their first /), without the thumbnails nor the state of the updates (_backup_entries), in
+-    folder (BACKUP_FOLDER, which no share of the network serves), named after the version that runs and the time
+-    (BACKUP_NAME). Made only when the storage keeps reserve bytes free besides it (what the init needs next to write the
+-    update); then the copies of this kind beyond the BACKUP_KEEP newest are removed (no other file). Returns (MADE, its
+-    path), (SKIPPED, the MB missing) or (FAILED, why); what it came to is kept for the settings add-on (BACKUP_NOTE_NAME).'''
+-    folder = folder or BACKUP_FOLDER
++def _copy_name(version, now, os_release, kind):
++    '''The name of a copy of the settings: the version that runs (BUILDER_VERSION of os_release, unless version), the time
++    (UTC), and what it is kept before (kind: update or restore).'''
+     version = _name_version(version or builder_version(os_release) or 'unknown')
+     stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(time.time() if now is None else now))
+-    name = f'LibreELEC-Hades-{version}-{stamp}-before-update.tar.zst'
++    return f'LibreELEC-Hades-{version}-{stamp}-before-{kind}.tar.zst'
++
++
++def _keep_copy(folder, name, dirs, skip, need):
++    '''A copy of the settings, as LibreELEC's backup makes it (System > Backup, which System > Backup > Restore puts back:
++    the same folders, a tar.zst of level 3, GNU format, the paths without their first /), of dirs without skip
++    (_backup_entries), written beside folder/name (the owner only, in a folder of the owner only) and renamed into it.
++    Made only when the storage has need(the most that the copy takes) bytes free. Returns (MADE, its path),
++    (SKIPPED, the MB missing) or (FAILED, why).'''
+     path, part = os.path.join(folder, name), os.path.join(folder, f'.{name}.part')
+     try:
+         os.makedirs(folder, mode=0o700, exist_ok=True)
+         os.chmod(folder, 0o700)
+-        paths, size = _backup_entries(dirs)
++        paths, size = _backup_entries(dirs, skip)
+         st = os.statvfs(folder)
+         free = st.f_bavail * st.f_frsize
+-        if free < size + reserve:
+-            missing = mb(size + reserve - free)
+-            _backup_note(state_dir, SKIPPED, missing)
+-            return SKIPPED, missing
++        if free < need(size):
++            return SKIPPED, mb(need(size) - free)
+         import tarfile
+         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+         with os.fdopen(fd, 'wb') as out:
+@@ -1648,16 +1660,34 @@ def backup(reserve=0, folder=None, version=None, dirs=BACKUP_DIRS, state_dir=STA
+             os.remove(part)
+         except OSError:
+             pass
+-        _backup_note(state_dir, FAILED, str(e).replace('\n', ' ')[:200])
+         return FAILED, str(e)
+-    _prune_backups(folder, name)
+-    _backup_note(state_dir, MADE, name)
+     return MADE, path
+ 
+ 
+-def _prune_backups(folder, newest):
+-    '''Removes the copies of this kind in folder (BACKUP_NAME, regular files) beyond newest and the BACKUP_KEEP - 1 newest
+-    others (by the time in their names), and what a cut copy left (.<name>.part). Nothing else.'''
++def backup(reserve=0, folder=None, version=None, dirs=BACKUP_DIRS, state_dir=STATE_DIR, now=None,
++           os_release='/etc/os-release'):
++    '''For the init, with Kodi stopped, just before it writes an update: a copy of the settings, as LibreELEC's backup
++    makes it (_keep_copy), without the thumbnails nor the state of the updates (BACKUP_SKIP), in folder (BACKUP_FOLDER,
++    which no share of the network serves), named after the version that runs and the time (BACKUP_NAME). Made only when
++    the storage keeps reserve bytes free besides it (what the init needs next to write the update); then the copies of
++    this kind beyond the BACKUP_KEEP newest are removed (no other file). Returns (MADE, its path), (SKIPPED, the MB
++    missing) or (FAILED, why); what it came to is kept for the settings add-on (BACKUP_NOTE_NAME).'''
++    folder = folder or BACKUP_FOLDER
++    name = _copy_name(version, now, os_release, 'update')
++    what, detail = _keep_copy(folder, name, dirs, BACKUP_SKIP, lambda size: size + reserve)
++    if what == MADE:
++        _prune_backups(folder, name)
++        _backup_note(state_dir, MADE, name)
++    elif what == SKIPPED:
++        _backup_note(state_dir, SKIPPED, detail)
++    else:
++        _backup_note(state_dir, FAILED, detail.replace('\n', ' ')[:200])
++    return what, detail
++
++
++def _prune_backups(folder, newest, pattern=BACKUP_NAME, keep=BACKUP_KEEP):
++    '''Removes the copies of one kind in folder (pattern, regular files) beyond newest and the keep - 1 newest others (by
++    the time in their names), and what a cut copy of that kind left (.<name>.part). Nothing else.'''
+     try:
+         names = os.listdir(folder)
+     except OSError:
+@@ -1665,20 +1695,20 @@ def _prune_backups(folder, newest):
+     others = []
+     for n in names:
+         p = os.path.join(folder, n)
+-        if n.startswith('.') and n.endswith('.part') and BACKUP_NAME.fullmatch(n[1:-5]) and n[1:-5] != newest:
++        if n.startswith('.') and n.endswith('.part') and pattern.fullmatch(n[1:-5]) and n[1:-5] != newest:
+             try:
+                 os.remove(p)
+             except OSError:
+                 pass
+             continue
+-        m = BACKUP_NAME.fullmatch(n)
++        m = pattern.fullmatch(n)
+         if m and n != newest:
+             try:
+                 if stat.S_ISREG(os.lstat(p).st_mode):
+                     others.append((m[2], n))
+             except OSError:
+                 pass
+-    for _, n in sorted(others, reverse=True)[BACKUP_KEEP - 1:]:
++    for _, n in sorted(others, reverse=True)[keep - 1:]:
+         try:
+             os.remove(os.path.join(folder, n))
+         except OSError:
+@@ -1713,6 +1743,97 @@ def backup_for(version, folder=None):
+     return None
+ 
+ 
++def restore_size(path):
++    '''What LibreELEC's restore unpacks of the copy of the settings path, as the storage takes it (each entry in blocks
++    of 4 KiB), in bytes. Raises OSError, or ValueError when it is not a tar that Python reads.'''
++    import lzma
++    import tarfile
++    import zlib
++    errors = (tarfile.TarError, EOFError, zlib.error, lzma.LZMAError)
++    try:
++        from compression.zstd import ZstdError
++        errors += (ZstdError,)
++    except ImportError:
++        pass
++    n = 0
++    try:
++        with tarfile.open(path, 'r:*') as tar:
++            for m in tar:
++                n += 4096 + ((m.size + 4095) // 4096 * 4096 if m.isreg() else 0)
++    except errors as e:
++        raise ValueError(f'{os.path.basename(path)}: {e}') from None
++    return n
++
++
++def restore_need(size, unpacked):
++    '''The free space that the start of a restore needs to keep a copy of the settings of now first: the copy (at most
++    size), and then what the restore unpacks (unpacked) once it has removed the settings that the copy holds (as much
++    as the copy, or more), with RESTORE_FLOOR left over.'''
++    return max(size, unpacked) + RESTORE_FLOOR
++
++
++def _free(folder):
++    '''The free bytes of the file system of folder, or of the nearest folder above it that there is.'''
++    while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
++        folder = os.path.dirname(folder)
++    st = os.statvfs(folder)
++    return st.f_bavail * st.f_frsize
++
++
++def restore_copy_missing(restore_file, folder=None, dirs=BACKUP_DIRS):
++    '''For the settings add-on, before the restart that restores restore_file (already in the folder of the restore, as
++    at that start): how many MB the storage lacks for the copy of the settings of now that the restore keeps first
++    (restore_copy), or 0. Raises OSError or ValueError when restore_file cannot be read.'''
++    folder = folder or BACKUP_FOLDER
++    _, size = _backup_entries(dirs, RESTORE_SKIP)
++    need = restore_need(size, restore_size(restore_file))
++    free = _free(folder)
++    return mb(need - free) if free < need else 0
++
++
++def restore_copy(restore_file, folder=None, version=None, dirs=BACKUP_DIRS, note_dir=TRUST_DIR, now=None,
++                 os_release='/etc/os-release'):
++    '''For LibreELEC's restore (usr/lib/libreelec/backup-restore), at the start after a restore was asked for, just
++    before it removes the settings to put those of restore_file in their place: a copy of the settings of now, so that
++    the restore can be undone, made as backup() makes its copy but with the state of the updates (RESTORE_SKIP), named
++    after the version that runs and the time (RESTORE_COPY_NAME), in folder (BACKUP_FOLDER). Made only when the storage
++    keeps what restore_need says; then the copies of this kind beyond the RESTORE_KEEP newest are removed (no other
++    file). Returns (MADE, its path), (SKIPPED, the MB missing) or (FAILED, why); what it came to is kept in note_dir
++    (TRUST_DIR, which the restore does not remove) for the settings add-on (RESTORE_NOTE_NAME, read by last_backup).'''
++    folder = folder or BACKUP_FOLDER
++    name = _copy_name(version, now, os_release, 'restore')
++    try:
++        unpacked = restore_size(restore_file)
++    except (OSError, ValueError) as e:
++        what, detail = FAILED, f'the copy to restore cannot be read: {e}'
++    else:
++        what, detail = _keep_copy(folder, name, dirs, RESTORE_SKIP, lambda size: restore_need(size, unpacked))
++    if what == MADE:
++        _prune_backups(folder, name, RESTORE_COPY_NAME, RESTORE_KEEP)
++    _backup_note(note_dir, what, name if what == MADE else detail if what == SKIPPED else
++                 detail.replace('\n', ' ')[:200], RESTORE_NOTE_NAME)
++    return what, detail
++
++
++def restore_copies(folder=None):
++    '''The copies kept before restores (restore_copy), newest first: (path, time of the name).'''
++    folder = folder or BACKUP_FOLDER
++    out = []
++    try:
++        names = os.listdir(folder)
++    except OSError:
++        return out
++    for n in names:
++        m = RESTORE_COPY_NAME.fullmatch(n)
++        p = os.path.join(folder, n)
++        try:
++            if m and stat.S_ISREG(os.lstat(p).st_mode):
++                out.append((m[2], p))
++        except OSError:
++            continue
++    return [(p, t) for t, p in sorted(out, reverse=True)]
++
++
+ def last_backup(path):
+     '''What the last copy of the settings before an update came to (BACKUP_NOTE_NAME), as (MADE, SKIPPED or FAILED,
+     detail): taken once, as path is removed. None when there is none, or it is not one.'''
+diff --git a/resources/lib/modules/system.py b/resources/lib/modules/system.py
+index 627be70..d80ed2f 100644
+--- a/resources/lib/modules/system.py
++++ b/resources/lib/modules/system.py
+@@ -729,6 +729,15 @@ class system(modules.Module):
+                         'InfoText': 723,
+                         'order': 2,
+                         },
++                    # Hades: the settings of before the last restore, which it kept first, put back
++                    'undo_restore': {
++                        'name': 31635,
++                        'value': '0',
++                        'action': 'do_undo_restore',
++                        'type': 'button',
++                        'InfoText': 31636,
++                        'order': 3,
++                        },
+                     },
+                 },
+             'reset': {
+@@ -1443,6 +1452,13 @@ class system(modules.Module):
+             else:
+                 txt = oe.split_dialog_text(oe._(32379))
+                 answer = xbmcDialog.ok('Restore', f'{txt[0]}\n{txt[1]}\n{txt[2]}')
++            # Hades: whether the start that restores has room to keep a copy of the settings of now first, so that the
++            # restore can be undone (System > Backup > Undo the last restore); without it, only after a yes
++            updates = getattr(oe, 'dictModules', {}).get('updates')
++            if copy_success == 1 and updates is not None and \
++                    not updates.hades_undo_room(self.RESTORE_DIR + restore_file_name):
++                shutil.rmtree(self.RESTORE_DIR, ignore_errors=True)
++                return
+             if copy_success == 1:
+                 txt = oe.split_dialog_text(oe._(32380))
+                 answer = xbmcDialog.yesno('Restore', f'{txt[0]}\n{txt[1]}\n{txt[2]}')
+@@ -1456,6 +1472,32 @@ class system(modules.Module):
+                     if os.path.exists(self.RESTORE_DIR):
+                         shutil.rmtree(self.RESTORE_DIR)
+ 
++    @log.log_function()
++    def do_undo_restore(self, listItem=None):
++        '''Hades: puts back the settings as they were before the last restore, from the copy that the restore kept of them
++        first (hades_update.restore_copy), as System > Backup > Restore puts back a copy: at the next start, which keeps a
++        copy of the settings of now in its turn, so that this can be undone too.'''
++        import hades_update
++        updates = getattr(oe, 'dictModules', {}).get('updates')
++        if updates is None:
++            log.log('Undo the last restore: the updates module, which puts a copy in place, is not loaded', log.ERROR)
++            return
++        saved = hades_update.restore_copies(updates.hades_backup_folder())
++        if not saved:
++            xbmcDialog.ok(oe._(31635), oe._(31620))
++            return
++        path, s = saved[0]
++        when = f'{s[0:4]}-{s[4:6]}-{s[6:8]} {s[9:11]}:{s[11:13]} UTC'
++        if xbmcDialog.yesno(oe._(31635), oe._(31637) % when, defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) is not True:
++            return
++        if not updates.hades_put_restore(path):
++            return
++        log.log(f'Undo the last restore: {os.path.basename(path)} is restored at the next start', log.INFO)
++        if oe.reboot_counter(10, oe._(31635)) == 1:
++            oe.winOeMain.close()
++            oe.xbmcm.waitForAbort(1)
++            os_tools.execute('/usr/bin/systemctl --no-block reboot')
++
+     @log.log_function()
+     def do_send_system_logs(self, listItem=None):
+         self.do_send_logs('/usr/bin/pastekodi', 'system')
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 40f1990..65fd9b9 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -209,6 +209,8 @@ class updates(modules.Module):
+             # Hades: and the copy of the settings that it kept before it wrote one, and a yes to going back that no
+             # update in the update folder uses any more
+             self.hades_take_backup_note()
++            # Hades: and what the copy of the settings that the last restore kept first came to (System > Backup)
++            self.hades_take_restore_note()
+             if self.HADES_TRUST and self.LOCAL_UPDATE_DIR:
+                 placed = hades_update.placed(self.LOCAL_UPDATE_DIR)
+                 hades_update.forget_rollback(self.HADES_TRUST, os.path.basename(placed[0]) if len(placed) == 1 else None)
+@@ -881,12 +883,36 @@ class updates(modules.Module):
+         log.log(f'Update at the last start: no copy of the settings of before was kept ({what}: {detail})', log.WARNING)
+         self.hades_backup_note = note
+ 
++    @log.log_function()
++    def hades_take_restore_note(self):
++        '''Takes what the copy of the settings that the last restore kept before it came to (hades_update.restore_copy,
++        once), says it in the log, and keeps it for hades_tell_result.'''
++        if not self.HADES_TRUST:
++            return
++        note = hades_update.last_backup(os.path.join(self.HADES_TRUST, hades_update.RESTORE_NOTE_NAME))
++        if note is None:
++            return
++        what, detail = note
++        if what == hades_update.MADE:
++            log.log(f'Restore at the last start: the settings of before are kept ({detail})', log.INFO)
++        else:
++            log.log(f'Restore at the last start: no copy of the settings of before was kept ({what}: {detail})',
++                    log.WARNING)
++        self.hades_restore_note = note
++
+     @log.log_function()
+     def hades_tell_result(self):
+         '''Says on the screen, once, the result that hades_take_result kept, when no video plays, and then that no copy of
+-        the settings was kept before the last update, when none was (hades_take_backup_note). True when it said one.'''
++        the settings was kept before the last update, when none was (hades_take_backup_note), and what the copy of the settings that the last restore kept first came to
++        (hades_take_restore_note). True when it said one.'''
+         if xbmc.Player().isPlaying():
+             return False
++        note = getattr(self, 'hades_restore_note', None)
++        if note is not None:
++            self.hades_restore_note = None
++            text = oe._(31630) if note[0] == hades_update.MADE else oe._(31639)
++            xbmcgui.Dialog().notification('LibreELEC Hades', text, 'special://xbmc/media/icon256x256.png', 15000)
++            return True
+         note = getattr(self, 'hades_backup_note', None)
+         if note is not None and getattr(self, 'hades_result', None) is None:
+             self.hades_backup_note = None
+@@ -1207,9 +1233,29 @@ class updates(modules.Module):
+             shutil.rmtree(restore_dir, ignore_errors=True)
+             xbmcgui.Dialog().ok(oe._(32373), oe._(34025))
+             return False
++        # (and whether that start has room to keep a copy of the settings of now first, so that it can be undone)
++        if not self.hades_undo_room(os.path.join(restore_dir, os.path.basename(path))):
++            shutil.rmtree(restore_dir, ignore_errors=True)
++            return False
+         log.log(f'Copy of the settings: {os.path.basename(path)} is restored at the next start of the system', log.INFO)
+         return True
+ 
++    def hades_undo_room(self, path):
++        '''Whether the start that restores path (already in the folder of the restore) has room to keep a copy of the
++        settings of now first, so that the restore can be undone (hades_update.restore_copy_missing); without it, a
++        restore that could not be undone goes on only after a yes, with no preselected. True when it goes on.'''
++        try:
++            missing = hades_update.restore_copy_missing(path, self.hades_backup_folder())
++        except (OSError, ValueError) as e:
++            # (a copy that cannot be read: LibreELEC's restore does not restore it either, and says so at that start)
++            log.log(f'Copy of the settings before a restore: the room for it is not known ({e})', log.WARNING)
++            return True
++        if not missing:
++            return True
++        log.log(f'Copy of the settings before a restore: {missing} MB more free space are needed for it', log.WARNING)
++        return xbmcgui.Dialog().yesno(oe._(32373), oe._(31638) % missing,
++                                      defaultbutton=xbmcgui.DLG_YESNO_NO_BTN) is True
++
+     @log.log_function()
+     def hades_offer_newest(self, verdict):
+         '''The newest version of the manifest (hades_check): offered, or why not.'''
+-- 
+2.53.0
+
