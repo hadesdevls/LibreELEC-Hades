@@ -2,8 +2,8 @@
 # Copyright (C) 2023-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="libplacebo"
-PKG_VERSION="3e24c5082d54b364c895f8a79766b6b947603435"
-PKG_SHA256="fb572eff63f581ca0782a66b542a2275242904f1d84478118c6ed5a19ed753fe"
+PKG_VERSION="83d53bf2bdb61f3d73d19265a37b770ff2d0e7ec"
+PKG_SHA256="643a477ed30cf1263e244e33860952472e12dcb2b55592fbb84a63a4ae9b0a48"
 PKG_LICENSE="LGPL-2.1-or-later"
 PKG_SITE="https://code.videolan.org/videolan/libplacebo"
 PKG_URL="https://github.com/haasn/libplacebo/archive/${PKG_VERSION}.tar.gz"
