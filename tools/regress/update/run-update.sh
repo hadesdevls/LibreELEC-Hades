@@ -16,7 +16,8 @@
 #            9731), 9796 and 9797 (how the client fetches the policy and the list of releases, and keeps the list
 #            taken) and 9867 (the Spanish texts written again next to those of 9798)) it must fail, and without 9730
 #            alone too (9796 and 9797, made on top of it, leave with it), on a check of its own
-#            (9870 to 9872, made on the client as these leave it, leave with them)
+#            (9870 to 9873, made on the client as these leave it, leave with them; 9873, made on 9797, with 9730
+#            alone too)
 #   ui       Settings > LibreELEC > Updates (modules/updates.py) with ui_test.py, the same way; without 9200, 9201, 9610
 #            and 9612 (and 9613, 9730, 9731 and the patches made on top of them) it must fail
 #   init     what the init of the initramfs adds to an update (init_test.sh, with the busybox of the initramfs of the
@@ -113,8 +114,8 @@ must_fail() {
 # (9613 changes texts of the seal next to texts that 9612 changes: it applies only after 9612, and leaves with it;
 # 9730 changes the client of 9200, and 9731 texts of 9613; the patches made on top of these leave with them: 9720 (on
 # 9200), 9740, 9790, 9791, 9795 and 9798 (on 9731), 9796 and 9797 (on 9730), and 9867 (on 9798))
-# (and 9870 to 9872, on the client as these leave it)
-WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872"
+# (and 9870 to 9873, on the client as these leave it)
+WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796 9797 9798 9867 9870 9871 9872 9873"
 # (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
 # top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {
@@ -145,8 +146,9 @@ addon_stage() {
   fi
   rg_rm "$T"
 }
-# (9730: the folder of the trust read and written only as a folder of its own; 9796 and 9797 are made on top of it)
-stage_client() { addon_stage client client_test.py 9730 "9796 9797" 'trust folder: '; }
+# (9730: the folder of the trust read and written only as a folder of its own; 9796, 9797 and 9873 are made on top of
+# it)
+stage_client() { addon_stage client client_test.py 9730 "9796 9797 9873" 'trust folder: '; }
 stage_ui() { addon_stage ui ui_test.py; }
 
 stage_restore() {

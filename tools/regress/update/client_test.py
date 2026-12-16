@@ -830,6 +830,38 @@ check('serial: a restore that takes state.json back does not lower it', hu.taken
 hu.remember(SJ, 'stable', 9)
 check('serial: the higher of the two', hu.taken_serial(SJ, 'stable', TDS) == 9)
 
+
+# (keep_manifest: with its serial, the SHA-256 of the manifest taken; another manifest with that serial is refused)
+def keep_m(state, serial, data, td):
+    try:
+        hu.keep_manifest(state, 'stable', serial, data, td)
+        return 'taken'
+    except hu.Untrusted as e:
+        return f'refused: {e}'
+    except Exception as e:
+        return f'{type(e).__name__}: {e}'
+
+
+SJM, TDM = os.path.join(fresh('st-m'), 'state.json'), fresh('trust-m')
+got = [keep_m(SJM, 7, b'{"release": 1}', TDM), keep_m(SJM, 7, b'{"release": 1}', TDM)]
+check('serial: a manifest taken, and the same bytes again', got == ['taken', 'taken']
+      and hu.taken_serial(SJM, 'stable', TDM) == 7, got)
+got = keep_m(SJM, 7, b'{"release": 2}', TDM)
+check('serial: another manifest with the serial taken is refused', got.startswith('refused: ')
+      and 'its bytes differ' in got, got)
+got = keep_m(SJM, 8, b'{"release": 2}', TDM)
+check('serial: a newer serial is taken', got == 'taken' and hu.taken_serial(SJM, 'stable', TDM) == 8, got)
+if os.path.exists(SJM):
+    os.remove(SJM)
+got = keep_m(SJM, 8, b'{"release": 3}', TDM)
+check('serial: refused also when a restore took state.json back', got.startswith('refused: '), got)
+# (a serial kept by a client of before, without its SHA-256: it gets that of the next manifest taken)
+SJO, TDO = os.path.join(fresh('st-o'), 'state.json'), fresh('trust-o')
+hu.keep_serial(SJO, 'stable', 9, TDO)
+got = [keep_m(SJO, 9, b'{"release": 4}', TDO), keep_m(SJO, 9, b'{"release": 5}', TDO)]
+check('serial: one kept without its SHA-256 gets it from the next manifest', got[0] == 'taken'
+      and got[1].startswith('refused: '), got)
+
 # ---- the hold: automatic updates do not install the release left (or an older one) again by themselves
 TH = fresh('hold')
 check('hold: none, nothing held', not hu.held(2000199, TH))

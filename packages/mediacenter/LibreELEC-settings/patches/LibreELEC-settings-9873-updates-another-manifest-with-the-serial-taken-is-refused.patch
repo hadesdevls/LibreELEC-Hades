@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:03:41 +0000
+Subject: [PATCH] updates: another manifest with the serial taken is refused
+
+The manifest carries a serial, and the client takes no manifest with a
+lower serial than the newest it took. Another manifest signed with that
+same serial was taken all the same, so two manifests that differ (one
+of them without the release that the other offers, for example) could
+be served in turn under one serial.
+
+The client now keeps the SHA-256 of the newest manifest next to its
+serial, where no restore of a backup takes it back, and refuses another
+manifest with that serial; the same manifest, byte for byte, is taken
+again. A serial kept without its SHA-256, by a client of before, gets
+the SHA-256 of the next manifest taken. Where that cannot be written,
+the manifest is not used. A manifest renewed after it is published (a
+new expiry) therefore needs a new serial, as the publication gives it.
+---
+ resources/lib/hades_update.py    | 19 +++++++++++++++++++
+ resources/lib/modules/updates.py | 11 ++++++-----
+ 2 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index a995e2a..2d88e89 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -1151,6 +1151,25 @@ def keep_releases_list(path, channel_name, serial, digest):
+     _write(path, json.dumps({'channel': channel_name, 'serial': serial, 'sha256': digest}).encode())
+ 
+ 
++def keep_manifest(path, channel_name, serial, manifest, trust_dir=None):
++    '''Keeps serial, of a manifest that decide() took, as the highest manifest serial taken (in path and in TRUST_DIR,
++    as keep_serial), with the SHA-256 of the bytes of manifest next to it in TRUST_DIR, as the list of releases keeps
++    its own. Raises Untrusted when another manifest, with other bytes, was taken with that serial: two manifests that
++    differ under one serial (one of them without the release that the other offers, for example) cannot be served in
++    turn; the same manifest, byte for byte, is taken again. A serial kept without its SHA-256, by a client of before,
++    gets this one's. Raises OSError when it cannot be written: the manifest is not used then, as one that could not be
++    compared later would not be guarded either. A manifest renewed after it is published (a new expiry) therefore
++    needs a new serial, as it is given one.'''
++    digest = hashlib.sha256(manifest).hexdigest()
++    kept = os.path.join(_trust_dir(trust_dir), KEPT_MANIFEST_NAME)
++    taken, taken_digest = taken_releases_list(kept, channel_name)
++    if serial == taken and taken_digest not in (None, digest):
++        raise Untrusted(f'manifest {serial} is not the one taken before with that serial (its bytes differ)')
++    if serial > taken or taken_digest is None:
++        keep_releases_list(kept, channel_name, serial, digest)
++    remember(path, channel_name, serial)
++
++
+ def choices(catalog, channel, arch, trust):
+     '''The releases of catalog that this system may be given, newest first: of its architecture and not withdrawn, each
+     with what it is to this system: OFFER (newer, and it can be installed over it), REINSTALL (newer, and it cannot),
+diff --git a/resources/lib/modules/updates.py b/resources/lib/modules/updates.py
+index 65fd9b9..7aa3410 100644
+--- a/resources/lib/modules/updates.py
++++ b/resources/lib/modules/updates.py
+@@ -785,9 +785,10 @@ class updates(modules.Module):
+ 
+ 
+     # Hades: the signed update channel (hades_update.py). A version is offered only when the manifest is
+-    # signed by a key of the image, is not older than the newest taken before, has not expired (with the
+-    # clock set over the network), and names a release newer than this one; its file is taken only over
+-    # HTTPS and with the size and SHA-256 of the manifest. Anything else: nothing is downloaded.
++    # signed by a key of the image, is not older than the newest taken before (nor another with its serial),
++    # has not expired (with the clock set over the network), and names a release newer than this one; its
++    # file is taken only over HTTPS and with the size and SHA-256 of the manifest. Anything else: nothing is
++    # downloaded.
+     # (how soon the update thread looks again while the channel could not be asked yet)
+     HADES_RETRY = 600
+ 
+@@ -1003,7 +1004,7 @@ class updates(modules.Module):
+                                              hades_update.clock_set(),
+                                              hades_update.taken_serial(self.HADES_STATE, channel.name, self.HADES_TRUST),
+                                              trust=trust)
+-            hades_update.keep_serial(self.HADES_STATE, channel.name, m['serial'], self.HADES_TRUST)
++            hades_update.keep_manifest(self.HADES_STATE, channel.name, m['serial'], manifest, self.HADES_TRUST)
+             # (the bytes that were checked, kept next to the file when it is downloaded: hades_download)
+             self.hades_proof = (manifest, signature)
+         except (hades_update.NotYet, hades_update.Transient) as e:
+@@ -1516,7 +1517,7 @@ class updates(modules.Module):
+                                              hades_update.clock_set(),
+                                              hades_update.taken_serial(self.HADES_STATE, channel.name, self.HADES_TRUST),
+                                              trust=hades_update.trust(channel, self.HADES_TRUST))
+-            hades_update.keep_serial(self.HADES_STATE, channel.name, m['serial'], self.HADES_TRUST)
++            hades_update.keep_manifest(self.HADES_STATE, channel.name, m['serial'], manifest, self.HADES_TRUST)
+         except (hades_update.NotYet, hades_update.Transient) as e:
+             # (no network or no clock yet, or a cut or a busy server: asked again soon, for a while)
+             if seen['first_try'] is None:
