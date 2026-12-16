@@ -7,6 +7,7 @@
 #include "output-check.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 /* splitmix64: one well mixed 64-bit word from any other */
@@ -741,4 +742,209 @@ enum oc_form oc_form_search(bool has_low_latency, uint64_t edid_bit, oc_pass_fn 
 		return OC_FORM_NONE;
 	passes[OC_FORM_LOW_LATENCY] = pass(ctx, OC_FORM_LOW_LATENCY);
 	return passes[OC_FORM_LOW_LATENCY].taken ? OC_FORM_LOW_LATENCY : OC_FORM_NONE;
+}
+
+/* ---- the graphics input path of the tunnel on AMD DCE (output-check.h) ---- */
+const char *oc_dce_input_name(unsigned int i)
+{
+	static const char *const names[OC_DCE_INPUTS] = {"prescale-unity", "lut-identity", "prescale-8bit"};
+
+	return i < OC_DCE_INPUTS ? names[i] : NULL;
+}
+
+/* A name of the log (letters, digits, '-'), up to its end, into buf; false where it does not end with stop */
+static bool dce_word(const char *p, char stop, char *buf, size_t size)
+{
+	size_t n = strspn(p, "abcdefghijklmnopqrstuvwxyz0123456789-");
+
+	if (!n || n >= size || p[n] != stop)
+		return false;
+	memcpy(buf, p, n);
+	buf[n] = '\0';
+	return true;
+}
+
+void oc_dce_log_line(const char *line, uint32_t crtc_id, struct oc_dce_log *log)
+{
+	static const char *const refused[] = {"read back NOT as the tunnel needs",
+					      "stages up to the HDMI encoder NOT as the tunnel needs",
+					      "its pipe could not be read back", "no memory to read its pipe back"};
+	char crtc[32], held[32], asked[32];
+	const char *p, *q;
+	unsigned int i;
+
+	snprintf(crtc, sizeof(crtc), "[CRTC:%u:", crtc_id);
+	p = strstr(line, crtc);
+	if (!p)
+		return;
+	p = strstr(p + strlen(crtc), "] Dolby Vision tunnel, DCE ");
+	if (!p)
+		return;
+	p += strlen("] Dolby Vision tunnel, DCE ");
+	q = strstr(p, ": ");
+	if (!q)
+		return;
+	q += 2;
+	for (i = 0; i < sizeof(refused) / sizeof(refused[0]); i++)
+		if (!strncmp(q, refused[i], strlen(refused[i])))
+			log->not_as_needed = true;
+	if (strncmp(q, "input path ", strlen("input path ")))
+		return;
+	q += strlen("input path ");
+	if (!dce_word(q, ' ', held, sizeof(held)))
+		return;
+	q += strlen(held);
+	if (strncmp(q, " (asked for: ", strlen(" (asked for: ")))
+		return;
+	q += strlen(" (asked for: ");
+	if (!dce_word(q, ',', asked, sizeof(asked)))
+		return;
+	/* (the last such line counts: the tunnel made again logs it again) */
+	log->input_seen = true;
+	memcpy(log->held, held, sizeof(held));
+	memcpy(log->asked, asked, sizeof(asked));
+}
+
+bool oc_dce_log_holds(const struct oc_dce_log *log, const char *name)
+{
+	return name && log->input_seen && !log->not_as_needed && !strcmp(log->held, name) && !strcmp(log->asked, name);
+}
+
+int oc_dce_choose(const struct oc_dce_try *t, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		if (t[i].tried && t[i].set && t[i].verdict == OC_EXACT)
+			return (int)i;
+	return -1;
+}
+
+int oc_dce_head(const struct oc_dce_try *t, unsigned int n)
+{
+	int first = -1;
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		if (!t[i].tried)
+			continue;
+		if (t[i].set && t[i].verdict == OC_NOT_EXACT)
+			return (int)i;
+		if (first < 0)
+			first = (int)i;
+	}
+	return first;
+}
+
+/* The line of the report that starts with key, without it and without its end of line, into buf; false where none */
+static bool dce_report_line(const char *report, const char *key, char *buf, size_t size)
+{
+	const char *p = report;
+	size_t kl = strlen(key);
+
+	while (p && *p) {
+		const char *end = strchr(p, '\n');
+		size_t len = end ? (size_t)(end - p) : strlen(p);
+
+		if (len >= kl && !strncmp(p, key, kl)) {
+			len -= kl;
+			if (len >= size)
+				return false;
+			memcpy(buf, p + kl, len);
+			buf[len] = '\0';
+			return true;
+		}
+		p = end ? end + 1 : NULL;
+	}
+	return false;
+}
+
+/* The parameters of a "parameters:" text, but the input path, one space before each, into buf; the input path's value
+ * into input ("" where it is not named) */
+static void dce_params_but_input(const char *params, char *buf, size_t size, char *input, size_t isize)
+{
+	const char *p = params;
+	size_t len = 0;
+
+	buf[0] = '\0';
+	if (input && isize)
+		input[0] = '\0';
+	for (;;) {
+		size_t n;
+
+		p += strspn(p, " ");
+		n = strcspn(p, " ");
+		if (!n)
+			break;
+		if (n > strlen(OC_DCE_INPUT_PARAM) && !strncmp(p, OC_DCE_INPUT_PARAM "=", strlen(OC_DCE_INPUT_PARAM) + 1)) {
+			const size_t vl = n - strlen(OC_DCE_INPUT_PARAM) - 1;
+
+			if (input && vl < isize) {
+				memcpy(input, p + n - vl, vl);
+				input[vl] = '\0';
+			}
+		} else if (len + n + 2 <= size) {
+			buf[len++] = ' ';
+			memcpy(buf + len, p, n);
+			len += n;
+			buf[len] = '\0';
+		}
+		p += n;
+	}
+}
+
+enum oc_dce_held oc_dce_report(const char *report, const char *system, const char *cards, const char *params, char *input,
+			       size_t size)
+{
+	char result[64], rsystem[512], card[256], rparams[2048], rest[2048], now[2048], value[64];
+	const char *c;
+	bool card_now = false;
+	unsigned int i;
+
+	if (size)
+		input[0] = '\0';
+	if (!report || !dce_report_line(report, "result: ", result, sizeof(result)) ||
+	    !dce_report_line(report, "system: ", rsystem, sizeof(rsystem)) || strcmp(rsystem, system) ||
+	    !dce_report_line(report, "card: ", card, sizeof(card)) || !dce_report_line(report, "parameters:", rparams,
+										   sizeof(rparams)))
+		return OC_DCE_HELD_NONE;
+	/* the card: one of those of the driver now, by its line */
+	for (c = cards; c && *c && !card_now;) {
+		const char *end = strchr(c, '\n');
+		size_t len = end ? (size_t)(end - c) : strlen(c);
+
+		card_now = len == strlen(card) && !strncmp(c, card, len);
+		c = end ? end + 1 : NULL;
+	}
+	if (!card_now)
+		return OC_DCE_HELD_NONE;
+	dce_params_but_input(rparams, rest, sizeof(rest), value, sizeof(value));
+	dce_params_but_input(params, now, sizeof(now), NULL, 0);
+	if (strcmp(rest, now))
+		return OC_DCE_HELD_NONE;
+	if (!strcmp(result, "exact")) {
+		for (i = 0; i < OC_DCE_INPUTS; i++)
+			if (!strcmp(value, oc_dce_input_name(i)) && strlen(value) < size) {
+				memcpy(input, value, strlen(value) + 1);
+				return OC_DCE_HELD_EXACT;
+			}
+		/* (exact without an input path that the kernel knows: not a measure of one) */
+		return OC_DCE_HELD_NONE;
+	}
+	if (!strcmp(result, "not-exact") || !strcmp(result, "not-judged"))
+		return OC_DCE_HELD_MEASURED;
+	return OC_DCE_HELD_NONE;
+}
+
+void oc_dce_key(const char *system, const char *card, const char *params, char *key, size_t size)
+{
+	char rest[2048];
+
+	dce_params_but_input(params, rest, sizeof(rest), NULL, 0);
+	snprintf(key, size, "system: %s\ncard: %s\nparameters:%s\n", system, card, rest);
+}
+
+bool oc_dce_auto(enum oc_dce_held held, const char *key, const char *marker)
+{
+	return held == OC_DCE_HELD_NONE && strcmp(key, marker ? marker : "") != 0;
 }

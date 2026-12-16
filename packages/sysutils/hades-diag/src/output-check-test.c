@@ -1148,6 +1148,233 @@ static void test_form(void)
 	}
 }
 
+/*
+ * The graphics input path of the tunnel on AMD DCE (output-check.h, linux-9281): the names in the order tried, what the
+ * kernel log says of a CRTC, the path kept, the result the report gives, what a report holds at a start, and when the
+ * start makes the check by itself.
+ */
+static void test_dce(void)
+{
+	static const char *const want[] = {"prescale-unity", "lut-identity", "prescale-8bit"};
+	/* records of /dev/kmsg as linux-9281 and linux-9280 write them */
+	static const char in85[] =
+		"6,2331,81234567,-;amdgpu 0000:03:00.0: [drm] [CRTC:85:crtc-0] Dolby Vision tunnel, DCE 11.2: input path "
+		"lut-identity (asked for: lut-identity, amdgpu.dvbridge_dce_input): prescale bypass 1, scale 0x2020/0x2020/0x2020, "
+		"bias 0/0/0, select 0, signs 0; input gamma LUT mode 0, format 3/3/3\n SUBSYSTEM=pci\n DEVICE=+pci:0000:03:00.0\n";
+	static const char in8[] =
+		"6,2332,81234568,-;amdgpu 0000:03:00.0: [drm] [CRTC:8:crtc-1] Dolby Vision tunnel, DCE 12: input path "
+		"prescale-unity (asked for: prescale-unity, amdgpu.dvbridge_dce_input): prescale bypass 0\n";
+	static const char other[] =
+		"6,2333,81234569,-;amdgpu 0000:03:00.0: [drm] [CRTC:85:crtc-0] Dolby Vision tunnel, DCE 11.2: input path "
+		"prescale-8bit (asked for: lut-identity, amdgpu.dvbridge_dce_input): prescale bypass 0\n";
+	static const char good[] =
+		"6,2334,81234570,-;amdgpu 0000:03:00.0: [drm] [CRTC:85:crtc-0] Dolby Vision tunnel, DCE 11.2: read back as the "
+		"tunnel needs: prescale bypass 1\n";
+	static const char *const bad[] = {
+		"4,2335,1,-;amdgpu 0000:03:00.0: [drm] [CRTC:85:crtc-0] Dolby Vision tunnel, DCE 11.2: read back NOT as the "
+		"tunnel needs (prescale in bypass): x; every commit of the tunnel is refused from now on\n",
+		"4,2336,1,-;amdgpu 0000:03:00.0: [drm] [CRTC:85:crtc-0] Dolby Vision tunnel, DCE 11.2: stages up to the HDMI "
+		"encoder NOT as the tunnel needs (clamp): x\n",
+		"4,2337,1,-;amdgpu 0000:03:00.0: [drm] [CRTC:85:crtc-0] Dolby Vision tunnel, DCE 11.2: its pipe could not be "
+		"read back; every commit\n",
+		"4,2338,1,-;amdgpu 0000:03:00.0: [drm] [CRTC:85:crtc-0] Dolby Vision tunnel, DCE 11.2: no memory to read its pipe "
+		"back; every commit\n"};
+	static const char *const odd[] = {
+		"6,1,1,-;[CRTC:85:crtc-0] Dolby Vision tunnel, DCE 11.2: input path lut-identity asked for: lut-identity,\n",
+		"6,1,1,-;[CRTC:85:crtc-0] Dolby Vision tunnel, DCE 11.2: input path LUT (asked for: lut-identity, x\n",
+		"6,1,1,-;[CRTC:85:crtc-0] Dolby Vision tunnel, DCN 3.1: input path lut-identity (asked for: lut-identity, x\n",
+		"6,1,1,-;hades-output-check: input path lut-identity (asked for: lut-identity, x\n", ""};
+	struct oc_dce_log log;
+	struct oc_dce_try t[OC_DCE_INPUTS];
+	unsigned int i;
+	int before = failures;
+
+	for (i = 0; i < OC_DCE_INPUTS; i++)
+		CHECK(oc_dce_input_name(i) && !strcmp(oc_dce_input_name(i), want[i]), "dce: input path %u is %s", i,
+		      oc_dce_input_name(i) ? oc_dce_input_name(i) : "NULL");
+	CHECK(!oc_dce_input_name(OC_DCE_INPUTS) && !oc_dce_input_name(99), "dce: no input path beyond the three");
+
+	/* the log of one CRTC: its line of the input path, the last counting; another CRTC's never */
+	memset(&log, 0, sizeof(log));
+	oc_dce_log_line(in8, 85, &log);
+	CHECK(!log.input_seen, "dce log: the line of CRTC 8 taken for CRTC 85");
+	oc_dce_log_line(in85, 8, &log);
+	CHECK(!log.input_seen, "dce log: the line of CRTC 85 taken for CRTC 8");
+	oc_dce_log_line(in85, 85, &log);
+	CHECK(log.input_seen && !strcmp(log.held, "lut-identity") && !strcmp(log.asked, "lut-identity") &&
+		      !log.not_as_needed,
+	      "dce log: CRTC 85 holds lut-identity as asked (seen %d, held %s, asked %s)", log.input_seen, log.held,
+	      log.asked);
+	CHECK(oc_dce_log_holds(&log, "lut-identity") && !oc_dce_log_holds(&log, "prescale-unity") &&
+		      !oc_dce_log_holds(&log, NULL),
+	      "dce log: it holds lut-identity, and nothing else");
+	oc_dce_log_line(good, 85, &log);
+	CHECK(oc_dce_log_holds(&log, "lut-identity"), "dce log: a read back as the tunnel needs changes nothing");
+	for (i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
+		struct oc_dce_log l2 = log;
+
+		oc_dce_log_line(odd[i], 85, &l2);
+		CHECK(!memcmp(&l2, &log, sizeof(log)), "dce log: an odd record %u changed what was found", i);
+	}
+	oc_dce_log_line(other, 85, &log);
+	CHECK(log.input_seen && !strcmp(log.held, "prescale-8bit") && !strcmp(log.asked, "lut-identity") &&
+		      !oc_dce_log_holds(&log, "lut-identity") && !oc_dce_log_holds(&log, "prescale-8bit"),
+	      "dce log: the last line counts, and a path held that was not asked for holds for none");
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		memset(&log, 0, sizeof(log));
+		oc_dce_log_line(in85, 85, &log);
+		oc_dce_log_line(bad[i], 8, &log);
+		CHECK(!log.not_as_needed, "dce log: a refusal of CRTC 8 taken for CRTC 85 (%u)", i);
+		oc_dce_log_line(bad[i], 85, &log);
+		CHECK(log.not_as_needed && !oc_dce_log_holds(&log, "lut-identity"),
+		      "dce log: refusal %u not seen, or the path held all the same", i);
+	}
+
+	/* the path kept: the first that the kernel set and that measured exact */
+#define TRY(i, s, v) (t[i] = (struct oc_dce_try){.tried = true, .set = (s), .verdict = (v)})
+	memset(t, 0, sizeof(t));
+	CHECK(oc_dce_choose(t, OC_DCE_INPUTS) == -1 && oc_dce_head(t, OC_DCE_INPUTS) == -1, "dce: nothing tried");
+	TRY(0, true, OC_NOT_EXACT);
+	TRY(1, true, OC_EXACT);
+	CHECK(oc_dce_choose(t, OC_DCE_INPUTS) == 1, "dce: the exact one after a not-exact one: %d",
+	      oc_dce_choose(t, OC_DCE_INPUTS));
+	TRY(1, false, OC_EXACT);
+	CHECK(oc_dce_choose(t, OC_DCE_INPUTS) == -1, "dce: an exact measure of a path the kernel did not set kept: %d",
+	      oc_dce_choose(t, OC_DCE_INPUTS));
+	TRY(2, true, OC_EXACT);
+	CHECK(oc_dce_choose(t, OC_DCE_INPUTS) == 2, "dce: the exact one that the kernel set: %d",
+	      oc_dce_choose(t, OC_DCE_INPUTS));
+	TRY(0, true, OC_EXACT);
+	CHECK(oc_dce_choose(t, OC_DCE_INPUTS) == 0, "dce: the first exact one: %d", oc_dce_choose(t, OC_DCE_INPUTS));
+	memset(t, 0, sizeof(t));
+	TRY(0, true, OC_NOT_JUDGED);
+	TRY(1, true, OC_NOT_EXACT);
+	TRY(2, true, OC_NOT_EXACT);
+	CHECK(oc_dce_choose(t, OC_DCE_INPUTS) == -1, "dce: a not-exact or not-judged one kept: %d",
+	      oc_dce_choose(t, OC_DCE_INPUTS));
+	CHECK(oc_dce_head(t, OC_DCE_INPUTS) == 1, "dce: the result of the first not-exact one: %d",
+	      oc_dce_head(t, OC_DCE_INPUTS));
+	TRY(1, true, OC_NOT_JUDGED);
+	TRY(2, true, OC_NOT_JUDGED);
+	CHECK(oc_dce_head(t, OC_DCE_INPUTS) == 0, "dce: none not-exact, the first tried: %d",
+	      oc_dce_head(t, OC_DCE_INPUTS));
+	memset(t, 0, sizeof(t));
+	TRY(1, true, OC_NOT_JUDGED);
+	CHECK(oc_dce_head(t, OC_DCE_INPUTS) == 1 && oc_dce_choose(t, OC_DCE_INPUTS) == -1,
+	      "dce: only the second tried: head %d", oc_dce_head(t, OC_DCE_INPUTS));
+#undef TRY
+
+	/* what a report holds at a start */
+	{
+		static const char sys[] = "7.4.0-rc6 #1 SMP PREEMPT_DYNAMIC Thu Dec 10 00:00:00 UTC 2026";
+		static const char card[] = "1002:699f 1da2:e367 rev c7";
+		static const char cards[] = "1002:164e 1043:8877 rev c1\n1002:699f 1da2:e367 rev c7\n";
+		static const char params[] = " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 "
+					     "amdgpu.dvbridge_dce_input=none";
+		static const char head[] = "check: with the Dolby Vision tunnel, seed 0x4861646573, kernel lockdown integrity\n"
+					   "device: /dev/dri/card1, driver amdgpu, output HDMI-A-1, CRTC 85 (index 0), primary "
+					   "plane 49\n";
+		char rep[2048], input[32], key[1024], key2[1024];
+		const char *p;
+
+#define REPORT(result, s, c, pr)                                                                                       \
+	snprintf(rep, sizeof(rep), "result: %s\nreason: none\nsummary: s\nmeaning: m\n%ssystem: %s\ncard: %s\n%s\nparameters:%s\n", \
+		 result, head, s, c, "input path kept: x", pr)
+		REPORT("exact", sys, card,
+		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=lut-identity");
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_EXACT &&
+			      !strcmp(input, "lut-identity"),
+		      "dce report: an exact one of this kernel, card and parameters holds lut-identity (%s)", input);
+		/* (the input path now is whatever: the start writes it from the report) */
+		CHECK(oc_dce_report(rep, sys, cards,
+				    " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 "
+				    "amdgpu.dvbridge_dce_input=prescale-8bit",
+				    input, sizeof(input)) == OC_DCE_HELD_EXACT && !strcmp(input, "lut-identity"),
+		      "dce report: the input path now changed what an exact report holds");
+		CHECK(oc_dce_report(rep, "7.4.0-rc7 #1 SMP PREEMPT_DYNAMIC", cards, params, input, sizeof(input)) ==
+				      OC_DCE_HELD_NONE && !input[0],
+		      "dce report: another kernel's held");
+		CHECK(oc_dce_report(rep, sys, "1002:699f 1da2:e367 rev c8\n", params, input, sizeof(input)) ==
+			      OC_DCE_HELD_NONE,
+		      "dce report: another card's held");
+		CHECK(oc_dce_report(rep, sys, "", params, input, sizeof(input)) == OC_DCE_HELD_NONE,
+		      "dce report: held with no card now");
+		CHECK(oc_dce_report(rep, sys, cards,
+				    " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=0 "
+				    "amdgpu.dvbridge_dce_input=none",
+				    input, sizeof(input)) == OC_DCE_HELD_NONE,
+		      "dce report: held with another value of a parameter");
+		CHECK(oc_dce_report(rep, sys, cards, " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_input=none",
+				    input, sizeof(input)) == OC_DCE_HELD_NONE,
+		      "dce report: held with a parameter fewer");
+		CHECK(oc_dce_report(NULL, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_NONE &&
+			      oc_dce_report("", sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_NONE,
+		      "dce report: no report held");
+		REPORT("exact", sys, card,
+		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=none");
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_NONE && !input[0],
+		      "dce report: an exact one with no input path held one");
+		REPORT("exact", sys, card,
+		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=bypass");
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_NONE && !input[0],
+		      "dce report: an input path that the kernel does not know held");
+		REPORT("exact", sys, card, " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1");
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_NONE,
+		      "dce report: an exact one without the parameter held one");
+		REPORT("not-exact", sys, card,
+		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=none");
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_MEASURED && !input[0],
+		      "dce report: a not-exact one is not a measure that holds, or holds a path");
+		REPORT("not-judged", sys, card,
+		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=none");
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_MEASURED,
+		      "dce report: a not-judged one is not a measure that holds");
+		REPORT("not-exact", sys, card,
+		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=lut-identity");
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_MEASURED && !input[0],
+		      "dce report: a not-exact one held the path of its parameters");
+		REPORT("unavailable", sys, card,
+		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=lut-identity");
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_NONE,
+		      "dce report: an unavailable one held something");
+		/* a report of 1.3.2, before the card was said: nothing (the check is made by itself once) */
+		snprintf(rep, sizeof(rep),
+			 "result: exact\nreason: none\nsummary: s\nmeaning: m\nsystem: %s\nparameters: amdgpu.dvbridge=Y "
+			 "amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1\n",
+			 sys);
+		CHECK(oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_NONE,
+		      "dce report: a report without the card held");
+		/* "result:" only at the start of a line */
+		REPORT("exact", sys, card,
+		       " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=lut-identity");
+		p = strstr(rep, "result: exact");
+		memmove(rep + 1, rep, strlen(rep) + 1);
+		rep[0] = 'x';
+		CHECK(p && oc_dce_report(rep, sys, cards, params, input, sizeof(input)) == OC_DCE_HELD_NONE,
+		      "dce report: \"result:\" inside a line taken");
+#undef REPORT
+
+		/* when the start makes the check by itself: no report that holds, and not yet for this key */
+		oc_dce_key(sys, card, params, key, sizeof(key));
+		oc_dce_key(sys, card,
+			   " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=1 amdgpu.dvbridge_dce_input=lut-identity",
+			   key2, sizeof(key2));
+		CHECK(!strcmp(key, key2) && !strstr(key, "dvbridge_dce_input") && strstr(key, sys) && strstr(key, card) &&
+			      strstr(key, "amdgpu.dvbridge_dce_crc=1"),
+		      "dce key: not the kernel, card and parameters but the input path: %s", key);
+		oc_dce_key(sys, card, " amdgpu.dvbridge=Y amdgpu.dvbridge_dce=Y amdgpu.dvbridge_dce_crc=0", key2,
+			   sizeof(key2));
+		CHECK(strcmp(key, key2), "dce key: another parameter, the same key");
+		CHECK(oc_dce_auto(OC_DCE_HELD_NONE, key, "") && oc_dce_auto(OC_DCE_HELD_NONE, key, NULL) &&
+			      oc_dce_auto(OC_DCE_HELD_NONE, key, key2),
+		      "dce auto: not made with no report that holds and another marker");
+		CHECK(!oc_dce_auto(OC_DCE_HELD_NONE, key, key), "dce auto: made again for the same key");
+		CHECK(!oc_dce_auto(OC_DCE_HELD_EXACT, key, "") && !oc_dce_auto(OC_DCE_HELD_MEASURED, key, ""),
+		      "dce auto: made where a report holds");
+	}
+	printf("dce: %d failures\n", failures - before);
+}
+
 int main(void)
 {
 	struct options corrupt = {.corrupt_c0 = true}, skip = {.skip_bit = true}, retry = {.force_retry = true};
@@ -1158,6 +1385,7 @@ int main(void)
 	test_edges();
 	test_fn();
 	test_form();
+	test_dce();
 
 	/* One CRC-32 over the output */
 	judge("crc32 identity", C_CRC32, P_IDENTITY, NULL, OC_EXACT, 0, 0, NULL);

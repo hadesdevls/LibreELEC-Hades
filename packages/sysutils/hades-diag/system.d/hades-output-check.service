@@ -1,18 +1,23 @@
 [Unit]
 Description=Hades: the check of the output for Dolby Vision, asked for in the settings
-# (only when the settings asked for it: otherwise the unit is not started, and Kodi does not wait)
-ConditionPathExists=/storage/.cache/hades-output-check/request
+# (only when the settings asked for it, or where amdgpu has the input path of the Dolby Vision tunnel on DCE, which the
+# start writes as the last check holds it: otherwise the unit is not started, and Kodi does not wait)
+ConditionPathExists=|/storage/.cache/hades-output-check/request
+ConditionPathExists=|/sys/module/amdgpu/parameters/dvbridge_dce_input
 Before=kodi.service
 After=graphical.target hades-diag.service
 
 [Service]
 Type=oneshot
-# (it takes the display, which a picture of the start may hold until Kodi starts: hades-picture)
-ExecStartPre=-/usr/bin/hades-picture release
+# (the script releases the display, which a picture of the start may hold until Kodi starts, only for a check that it
+# makes: hades-picture)
 ExecStart=/bin/sh /usr/lib/hades-diag/output-check.sh
 # (the check stops itself after 90 s, and the function of each component that follows it where the output is not
-# exact, 180 s after that: about a minute at 24 Hz; Kodi starts after it in any case)
-TimeoutStartSec=300
+# exact, 180 s after that: about a minute at 24 Hz; on AMD DCE, 90 s for each of three input paths; Kodi starts after it
+# in any case)
+TimeoutStartSec=600
+# (AMD DCE: the input path of the tunnel as the report holds it, also where the check was stopped half way)
+ExecStopPost=-/bin/sh -c '[ -e /sys/module/amdgpu/parameters/dvbridge_dce_input ] && exec /usr/lib/hades-diag/hades-output-check --restore /storage/.cache/hades-output-check/result.txt; exit 0'
 # (it neither sends nor receives anything over IP; it takes the display and writes a report)
 IPAddressDeny=any
 RestrictRealtime=yes

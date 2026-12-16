@@ -108,6 +108,7 @@
 #define HADES_OUTPUT_CHECK_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* As DRM_MAX_CRC_NR: the most values that one CRC entry of debugfs carries */
@@ -393,5 +394,65 @@ typedef struct oc_pass (*oc_pass_fn)(void *ctx, enum oc_form form);
  * taken, or OC_FORM_NONE; passes[] has what each pass found (a form that was not tried: all zero). */
 enum oc_form oc_form_search(bool has_low_latency, uint64_t edid_bit, oc_pass_fn pass, void *ctx,
 			    struct oc_pass passes[OC_FORMS]);
+
+/*
+ * The graphics input path of the Dolby Vision tunnel on AMD DCE 11.2 and 12 (Radeon RX 400, RX 500 and Vega; linux-9281,
+ * issue #20). Its pipe has two blocks on its input, the prescale and the input gamma LUT, and the kernel knows three ways
+ * to set them so that each byte goes through as it is (the comment of dce_ipp_set_byte_passthrough()); which one does on
+ * a card is measured, not assumed: amdgpu.dvbridge_dce_input is "none" until a check of the output chooses one, and the
+ * kernel refuses the tunnel there while it is (Dolby Vision plays converted to HDR10). The check tries them in the order
+ * of oc_dce_input_name(), each with the tunnel made again, and keeps the first that the kernel set as asked (its log says
+ * which it set: oc_dce_log_line()) and that measures exact (oc_dce_choose()); otherwise none. The start of the system
+ * writes that one again while the report of the check holds for the running kernel, the card and the other parameters of
+ * the driver (oc_dce_report()), and makes the check by itself once where no report holds (oc_dce_auto()).
+ */
+#define OC_DCE_INPUTS 3u
+#define OC_DCE_INPUT_PARAM "amdgpu.dvbridge_dce_input"
+/* "prescale-unity", "lut-identity", "prescale-8bit" (as amdgpu names them); NULL beyond */
+const char *oc_dce_input_name(unsigned int i);
+
+/* What the kernel log said of the tunnel of one CRTC since its change of mode (linux-9281, linux-9280) */
+struct oc_dce_log {
+	bool input_seen;	/* "[CRTC:<id>:...] Dolby Vision tunnel, DCE <v>: input path <held> (asked for: <asked>, ..." */
+	char held[32], asked[32];
+	bool not_as_needed;	/* its pipe read back not as the tunnel needs, or not read back: the kernel refuses the
+				   tunnel from then on, until the driver is loaded again */
+};
+/* One record of the kernel log (as /dev/kmsg gives it) into log, where it is one of those of CRTC crtc_id */
+void oc_dce_log_line(const char *line, uint32_t crtc_id, struct oc_dce_log *log);
+/* Whether the log says that the pipe holds input path name, as asked, and read back as the tunnel needs */
+bool oc_dce_log_holds(const struct oc_dce_log *log, const char *name);
+
+/* One input path tried: whether the kernel set it (oc_dce_log_holds()), and the verdict of its measure */
+struct oc_dce_try {
+	bool tried;
+	bool set;
+	enum oc_verdict verdict;
+};
+/* The input path that the check keeps: the first tried that the kernel set and that measured exact; -1 where none did */
+int oc_dce_choose(const struct oc_dce_try *t, unsigned int n);
+/* Where none is kept, the try whose result the report gives: the first that measured not-exact, else the first tried;
+ * -1 where none was tried */
+int oc_dce_head(const struct oc_dce_try *t, unsigned int n);
+
+/* What a report of the check (its text) holds for the card as it is now */
+enum oc_dce_held {
+	OC_DCE_HELD_NONE,	/* nothing: no measure, or one with another kernel, card or parameter of the driver */
+	OC_DCE_HELD_EXACT,	/* "result: exact", with the input path that it measured exact */
+	OC_DCE_HELD_MEASURED,	/* a measure (not-exact, not-judged) that kept no input path */
+};
+/*
+ * system: the text of the line "system: " as the check writes it now; cards: the text of the line "card: " of each card of
+ * the driver now, one a line; params: the text after "parameters:" as the check writes it now. The report holds where its
+ * kernel is this one, its card one of these and each of its parameters, but OC_DCE_INPUT_PARAM, as now (in the same
+ * order); the input path that an exact one measured goes to input.
+ */
+enum oc_dce_held oc_dce_report(const char *report, const char *system, const char *cards, const char *params, char *input,
+			       size_t size);
+/* What a check made by itself at the start is made for: the kernel, the card and the parameters but the input path */
+void oc_dce_key(const char *system, const char *card, const char *params, char *key, size_t size);
+/* Whether the start makes the check by itself: no report holds for the card, and none was made by itself for this key
+ * (marker: the key of the last one, "" where there is none) */
+bool oc_dce_auto(enum oc_dce_held held, const char *key, const char *marker);
 
 #endif

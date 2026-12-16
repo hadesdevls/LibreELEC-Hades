@@ -14,9 +14,23 @@
  * output not exact, it goes on for about a minute to measure the function of each component (output-check.h), whose
  * every CRC goes to a table of its own.
  *
+ * On AMD DCE (Radeon RX 400, RX 500 and Vega, with amdgpu.dvbridge_dce=1) the kernel refuses the tunnel until a check has
+ * chosen the graphics input path of its pipe (amdgpu.dvbridge_dce_input, linux-9281; output-check.h): there the check
+ * tries each, the tunnel made again for each, and keeps the first that measures exact, or none (up to about two minutes
+ * more). hades-output-check.service also makes it by itself once, at a start with no report that holds for the kernel,
+ * the card and the parameters of the driver (--boot), and writes back at each start the path that the report holds
+ * (--restore).
+ *
  *   hades-output-check [--probe] [--out FILE] [--fn-out FILE]
  *     --probe  only say whether the check can be made here (no change of mode, no need of the display)
  *     --fn-out the table of the function of each component (without it, it follows the report)
+ *   hades-output-check --boot [--due] --out FILE --marker FILE [--fn-out FILE]
+ *     the check made by itself at the start, on AMD DCE only, where no report in FILE holds and the marker does not say
+ *     that it was made by itself for the same kernel, card and parameters; it writes the report (and the marker) only
+ *     once it changed the mode, and then exits with 10. --due: only whether it is due (0) or not (1), without taking
+ *     the display (output-check.sh releases the picture of the start only then)
+ *   hades-output-check --restore FILE
+ *     amdgpu.dvbridge_dce_input as the report in FILE holds it: the path that it measured exact, or none
  * For the tests, on a virtual display without the tunnel (vkms):
  *   --plain [--mode WxH] [--card /dev/dri/cardN] [--seed N] [--test-gamma identity|invert|curve|trunc1|limited]
  *   [--test-corrupt] [--function: the function measured also where the output is exact];
@@ -84,6 +98,28 @@ static void say(const char *fmt, ...)
 
 static const char *out_path;
 
+/*
+ * amdgpu DCE (output-check.h, linux-9281): this run wrote amdgpu.dvbridge_dce_input (dce_touched), and what it leaves
+ * there when the report is written or the program ends (dce_settle()): the path kept, or "none". The kernel reads it only
+ * when it makes the stream of a tunnel: the check asks for a path just before the change of mode that makes one, and
+ * writes "none" again just after it, so that a check stopped half way leaves no path that it did not measure.
+ */
+#define DCE_INPUT_PATH "/sys/module/amdgpu/parameters/dvbridge_dce_input"
+static bool dce_touched;
+static char dce_final[32] = "none";
+static void dce_settle(void);
+/* the driver whose parameters the report gives ("parameters:"), once, as they are when it is written */
+static char params_driver[64];
+static bool params_said;
+static void say_parameters(void);
+/* --boot: the check made by itself at the start; its report, and its marker (the key it was made for), are written only
+ * once it changed the mode (boot_reached): one that stops before (no display, no mode) is made at the next start again */
+static bool boot, boot_reached;
+/* --boot --due: only whether the check by itself is due (0) or not (1), without taking the display */
+static bool due_only;
+static const char *marker_path;
+static char boot_key[4096];
+
 /* A file made whole in a file beside it, then renamed */
 static int write_whole(const char *path, const char *buf, size_t len)
 {
@@ -102,14 +138,29 @@ static int write_whole(const char *path, const char *buf, size_t len)
 	return 0;
 }
 
-/* Write the report: to its file, or to stdout */
+/* Write the report: to its file, or to stdout. The input path of DCE settled first, the parameters said once (as they are
+ * then: Kodi compares them with those of its start) */
 static int flush_report(void)
 {
+	dce_settle();
+	say_parameters();
+	/* (a check made by itself that did not change the mode leaves the report that there was) */
+	if (boot && !boot_reached)
+		return 0;
 	if (!out_path) {
 		fwrite(report, 1, report_len, stdout);
 		return 0;
 	}
 	return write_whole(out_path, report, report_len);
+}
+
+/* The end of a run that wrote its report: 1 where it could not be written; --boot: 10 where it changed the mode (the
+ * start then tells the settings that there is a new report) */
+static int done(void)
+{
+	if (flush_report())
+		return 1;
+	return boot && boot_reached ? 10 : 0;
 }
 
 /* One line into the kernel log, so that a later diagnostic has the result too */
@@ -153,17 +204,25 @@ static void first_line(const char *path, char *buf, size_t size)
  * dvbridge, dv_ or enable_dv). Kodi takes a result as this card's only while both are the same as now: a
  * new kernel or another value of one of them asks for a new check.
  */
-static void say_system(const char *driver)
+static void system_text(char *buf, size_t size)
 {
-	char release[128], version[256], dir[128], path[384], value[64];
-	struct dirent **names = NULL;
-	int n, i;
+	char release[128], version[256];
 
 	first_line("/proc/sys/kernel/osrelease", release, sizeof(release));
 	first_line("/proc/sys/kernel/version", version, sizeof(version));
-	say("system: %s %s\n", release, version);
+	snprintf(buf, size, "%s %s", release, version);
+}
+
+/* The parameters, " driver.name=value" each, into buf */
+static void params_text(const char *driver, char *buf, size_t size)
+{
+	char dir[128], path[384], value[64];
+	struct dirent **names = NULL;
+	size_t len = 0;
+	int n, i;
+
+	buf[0] = '\0';
 	snprintf(dir, sizeof(dir), "/sys/module/%s/parameters", driver);
-	say("parameters:");
 	n = scandir(dir, &names, NULL, alphasort);
 	for (i = 0; i < n; i++) {
 		const char *p = names[i]->d_name;
@@ -171,12 +230,55 @@ static void say_system(const char *driver)
 		if (!strncmp(p, "dvbridge", 8) || !strncmp(p, "dv_", 3) || !strncmp(p, "enable_dv", 9)) {
 			snprintf(path, sizeof(path), "%s/%s", dir, p);
 			first_line(path, value, sizeof(value));
-			say(" %s.%s=%s", driver, p, value);
+			len += (size_t)snprintf(buf + len, size > len ? size - len : 0, " %s.%s=%s", driver, p, value);
 		}
 		free(names[i]);
 	}
 	free(names);
-	say("\n");
+	if (len >= size)
+		buf[0] = '\0';
+}
+
+static void say_parameters(void)
+{
+	char text[2048];
+
+	if (!params_driver[0] || params_said)
+		return;
+	params_said = true;
+	params_text(params_driver, text, sizeof(text));
+	say("parameters:%s\n", text);
+}
+
+/*
+ * The card of DRM minor `minor`, by the ids of its PCI device ("1002:67ff 1da2:e366 rev cf": vendor and device, those of
+ * the board, its revision), into buf; false where one cannot be read. A result holds for one model of card (output-check.h,
+ * oc_dce_report()): the input path of DCE is a property of its display hardware.
+ */
+static bool card_text(unsigned int minor, char *buf, size_t size)
+{
+	static const char *const f[] = {"vendor", "device", "subsystem_vendor", "subsystem_device", "revision"};
+	char v[5][32], path[128];
+	unsigned int i;
+
+	for (i = 0; i < 5; i++) {
+		snprintf(path, sizeof(path), "/sys/class/drm/card%u/device/%s", minor, f[i]);
+		first_line(path, v[i], sizeof(v[i]));
+		if (strncmp(v[i], "0x", 2) || !v[i][2])
+			return false;
+	}
+	snprintf(buf, size, "%s:%s %s:%s rev %s", v[0] + 2, v[1] + 2, v[2] + 2, v[3] + 2, v[4] + 2);
+	return true;
+}
+
+static void say_system(const char *driver, unsigned int minor)
+{
+	char text[512];
+
+	system_text(text, sizeof(text));
+	say("system: %s\n", text);
+	say("card: %s\n", card_text(minor, text, sizeof(text)) ? text : "unknown");
+	snprintf(params_driver, sizeof(params_driver), "%s", driver);
 }
 
 static void finish(const char *result, const char *reason, const char *summary, const char *meaning)
@@ -517,6 +619,139 @@ static bool amdgpu_dce_on(void)
 		v[0] = '\0';
 	fclose(f);
 	return v[0] == 'Y' || v[0] == '1';
+}
+
+/* ---- amdgpu DCE: the graphics input path of the tunnel (output-check.h, linux-9281) ---- */
+static bool dce_input_write(const char *name)
+{
+	int fd = open(DCE_INPUT_PATH, O_WRONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return false;
+	n = write(fd, name, strlen(name));
+	close(fd);
+	return n == (ssize_t)strlen(name);
+}
+
+static void dce_settle(void)
+{
+	if (dce_touched && dce_input_write(dce_final))
+		dce_touched = false;
+}
+
+/* Input path k asked for: the next stream of a tunnel takes it */
+static bool dce_ask(unsigned int k)
+{
+	static bool registered;
+
+	if (!registered && !atexit(dce_settle))
+		registered = true;
+	dce_touched = true;
+	return dce_input_write(oc_dce_input_name(k));
+}
+
+/* Whether the output is one of DCE's whose tunnel takes its input path from amdgpu.dvbridge_dce_input: amdgpu with
+ * the tunnel offered there (dvbridge_dce=1), the parameter, and the connector of a display core of DCE (the property
+ * HADES_BOOT_OPTION, which amdgpu puts on those only) */
+static bool dce_output(const struct output *o)
+{
+	return !strcmp(o->driver, "amdgpu") && exists(DCE_INPUT_PATH) && amdgpu_dce_on() &&
+	       prop_find(&o->cprops, "HADES_BOOT_OPTION") >= 0;
+}
+
+/* The kernel log from now on: /dev/kmsg opened at its end (-1 where it cannot be) */
+static int kmsg_mark(void)
+{
+	int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd >= 0 && lseek(fd, 0, SEEK_END) < 0) {
+		close(fd);
+		fd = -1;
+	}
+	return fd;
+}
+
+/* What the kernel logged of the tunnel of CRTC crtc_id since kmsg_mark() */
+static void kmsg_since(int fd, uint32_t crtc_id, struct oc_dce_log *log)
+{
+	char rec[2048];
+	ssize_t n;
+
+	memset(log, 0, sizeof(*log));
+	if (fd < 0)
+		return;
+	for (;;) {
+		n = read(fd, rec, sizeof(rec) - 1);
+		if (n < 0 && errno == EPIPE)
+			continue;	/* records overwritten while reading: go on with the next */
+		if (n <= 0)
+			break;		/* EAGAIN: the end of the log */
+		rec[n] = '\0';
+		oc_dce_log_line(rec, crtc_id, log);
+	}
+}
+
+/* A small text file, whole, into buf ("" where it cannot be read) */
+static void read_text(const char *path, char *buf, size_t size)
+{
+	FILE *f = path ? fopen(path, "r") : NULL;
+	size_t n = 0;
+
+	if (f) {
+		n = fread(buf, 1, size - 1, f);
+		fclose(f);
+	}
+	buf[n] = '\0';
+}
+
+/*
+ * --restore: amdgpu.dvbridge_dce_input as the report holds it for the running kernel, the cards of amdgpu and the other
+ * parameters of the driver (oc_dce_report()): the input path that it measured exact, else "none". Written only where it
+ * differs, and said in the kernel log then.
+ */
+static int dce_restore(const char *report_path)
+{
+	static char report[65536];
+	char system[512], params[2048], cards[1024] = "", card[256], path[128], link[256], input[32] = "", now[32];
+	enum oc_dce_held held;
+	const char *want, *base;
+	size_t cl = 0;
+	unsigned int i;
+
+	if (!exists(DCE_INPUT_PATH))
+		return 0;
+	system_text(system, sizeof(system));
+	params_text("amdgpu", params, sizeof(params));
+	for (i = 0; i < 16; i++) {
+		ssize_t n;
+
+		snprintf(path, sizeof(path), "/sys/class/drm/card%u/device/driver", i);
+		n = readlink(path, link, sizeof(link) - 1);
+		if (n <= 0)
+			continue;
+		link[n] = '\0';
+		base = strrchr(link, '/');
+		if (strcmp(base ? base + 1 : link, "amdgpu") || !card_text(i, card, sizeof(card)) ||
+		    cl + strlen(card) + 2 > sizeof(cards))
+			continue;
+		cl += (size_t)snprintf(cards + cl, sizeof(cards) - cl, "%s\n", card);
+	}
+	read_text(report_path, report, sizeof(report));
+	held = oc_dce_report(report, system, cards, params, input, sizeof(input));
+	want = held == OC_DCE_HELD_EXACT ? input : "none";
+	first_line(DCE_INPUT_PATH, now, sizeof(now));
+	if (!strcmp(now, want))
+		return 0;
+	if (!dce_input_write(want))
+		return 1;
+	kernel_log("amdgpu.dvbridge_dce_input=%s: %s\n", want,
+		   held == OC_DCE_HELD_EXACT
+			   ? "the input path that the last check of the output measured exact with this kernel, card and "
+			     "parameters"
+			   : "no check of the output measured an input path exact with this kernel, card and parameters; the "
+			     "Dolby Vision tunnel is refused on DCE");
+	return 0;
 }
 
 /* ---- the modes the tunnel takes (CTA 1080p and 2160p), in the order they are tried ---- */
@@ -873,6 +1108,62 @@ struct run {
 	struct entry last;
 	char fail[256];
 };
+
+/* The measure as before the first picture (another input path of DCE is measured from the start) */
+static void run_reset(struct run *r)
+{
+	memset(&r->m, 0, sizeof(r->m));
+	memset(&r->last, 0, sizeof(r->last));
+	r->offset = 0;
+	r->values = 0;
+	r->pictures = 0;
+	r->skipped = 0;
+	r->fn_pictures = 0;
+	r->fn_skipped = 0;
+	r->fail[0] = '\0';
+}
+
+/*
+ * amdgpu DCE: the tunnel made again with input path k (output-check.h), which the kernel reads only when it makes the
+ * stream: the CRTC off, the path asked for, the CRTC on again in the same mode showing Z, then "none" asked for again (the
+ * stream holds its path); the CRC closed before and opened again after (crc_data), the measure reset, and the kernel log
+ * of the change of mode from *kfd. 0, or <0.
+ */
+static int dce_again(struct run *r, unsigned int k, uint32_t mblob, uint32_t gblob, const char *crc_data, int *kfd)
+{
+	struct output *o = r->o;
+	struct oc_picture z = {.kind = OC_Z};
+	drmModeAtomicReqPtr req;
+	int n;
+
+	if (r->crc_fd >= 0)
+		close(r->crc_fd);
+	r->crc_fd = -1;
+	run_reset(r);
+	req = drmModeAtomicAlloc();
+	if (!req)
+		return -ENOMEM;
+	add(req, o->crtc_id, &o->crtcprops, "ACTIVE", 0);
+	n = drmModeAtomicCommit(o->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+	drmModeAtomicFree(req);
+	if (n)
+		return n;
+	if (!dce_ask(k))
+		return -EIO;
+	if (*kfd >= 0)
+		close(*kfd);
+	*kfd = kmsg_mark();
+	buffer_fill(&r->buf[0], o->mode.hdisplay, o->mode.vdisplay, &z);
+	r->next = 1;
+	req = mode_request(o, mblob, r->buf[0].fb, false, gblob);
+	n = req ? drmModeAtomicCommit(o->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL) : -ENOMEM;
+	drmModeAtomicFree(req);
+	dce_input_write("none");
+	if (n)
+		return n;
+	r->crc_fd = open(crc_data, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	return r->crc_fd < 0 ? -errno : 0;
+}
 
 /* The CRCs of a picture just flipped at sequence s: the first entry from frame s + offset on, and the next one,
  * which must be equal for the picture to hold (oc_hold() judges them). */
@@ -1334,7 +1625,21 @@ static void steps_text(const struct oc_result *res, unsigned int values)
 	kernel_log("%s", line);
 }
 
-static void verdict_text(const struct oc_result *res, const struct run *r)
+/* The four lines of a result (finish()), kept until the report says which counts */
+struct head {
+	const char *result, *summary;
+	char reason[256], meaning[1024];
+};
+
+static void head_set(struct head *h, const char *result, const char *reason, const char *summary, const char *meaning)
+{
+	h->result = result;
+	h->summary = summary;
+	snprintf(h->reason, sizeof(h->reason), "%s", reason);
+	snprintf(h->meaning, sizeof(h->meaning), "%s", meaning);
+}
+
+static void verdict_text(const struct oc_result *res, const struct run *r, struct head *h)
 {
 	char reason[256] = "", lost[512] = "";
 	size_t len = 0, ll = 0;
@@ -1388,7 +1693,7 @@ static void verdict_text(const struct oc_result *res, const struct run *r)
 
 	switch (res->verdict) {
 	case OC_EXACT:
-		finish("exact", reason,
+		head_set(h, "exact", reason,
 		       "the graphics card passed the bytes of the test pictures through its display pipe unchanged, "
 		       "as its own CRC of the output measured them",
 		       "what Hades draws for Dolby Vision leaves the display pipe of this card as it was drawn. It "
@@ -1396,7 +1701,7 @@ static void verdict_text(const struct oc_result *res, const struct run *r)
 		break;
 	case OC_NOT_EXACT:
 		if (res->reasons & (OC_R_UNSTABLE | OC_R_DRIFT))
-			finish("not-exact", reason,
+			head_set(h, "not-exact", reason,
 			       "the output of the card changed between frames of the same picture, also when it was "
 			       "shown again",
 			       "the display pipe does not pass the bytes through as they are (a dither in time, "
@@ -1404,7 +1709,7 @@ static void verdict_text(const struct oc_result *res, const struct run *r)
 			       "black or wrong colours.");
 		else if (res->fit == OC_FIT_WIDENING_12 && crc_point != OC_POINT_DCE_FORMATTER)
 			/* still "not-exact" for Kodi: Dolby Vision stays converted to HDR10 on this output */
-			finish("not-exact", reason,
+			head_set(h, "not-exact", reason,
 			       "the card's CRC saw the test pictures changed, in a way that fits only a widening of each "
 			       "component to 12 bits inside its display pipe",
 			       "the check cannot tell whether the bytes that leave the card change: a card that takes its "
@@ -1412,18 +1717,18 @@ static void verdict_text(const struct oc_result *res, const struct run *r)
 			       "inside the pipe, of which the formatter keeps the 8 that were drawn. Dolby Vision stays "
 			       "converted to HDR10 on this output.");
 		else if (res->reasons & OC_R_TRANSFORMED)
-			finish("not-exact", reason,
+			head_set(h, "not-exact", reason,
 			       "the card changed the bytes of the test pictures on their way out",
 			       "the display pipe converts them (a colour conversion, a curve, a range or a "
 			       "rounding): a Dolby Vision display cannot read its metadata from them, and shows "
 			       "black or wrong colours.");
 		else
-			finish("not-exact", reason, "some bits of the test pictures did not reach the output",
+			head_set(h, "not-exact", reason, "some bits of the test pictures did not reach the output",
 			       "the display pipe drops them (a truncation): a Dolby Vision display cannot read its "
 			       "metadata from what is left, and shows black or wrong colours.");
 		break;
 	case OC_NOT_JUDGED:
-		finish("not-judged", reason,
+		head_set(h, "not-judged", reason,
 		       res->reasons & OC_R_CONSTANT ? "the CRC of the card did not change with the picture"
 		       : res->reasons & OC_R_INCOMPLETE
 			       ? "not every test picture could be measured"
@@ -1716,8 +2021,11 @@ static struct oc_pass mode_pass(void *ctx, enum oc_form form)
 int main(int argc, char **argv)
 {
 	bool probe = false, plain = false, any_connected = false, any_nvidia = false, any_amdgpu = false,
-	     fn_always = false;
-	const char *card = NULL, *want_mode = NULL, *gamma = NULL;
+	     fn_always = false, dce = false;
+	const char *card = NULL, *want_mode = NULL, *gamma = NULL, *restore_path = NULL;
+	int kfd = -1;
+	/* (the blobs of the mode and of a test's GAMMA_LUT: the tunnel made again on DCE takes them too) */
+	uint32_t gblob = 0, mblob = 0;
 	int hold = 0;
 	struct output o;
 	struct run r;
@@ -1748,12 +2056,28 @@ int main(int argc, char **argv)
 			fn_out = argv[++i];
 		else if (!strcmp(argv[i], "--function"))
 			fn_always = true;
+		else if (!strcmp(argv[i], "--boot"))
+			boot = true;
+		else if (!strcmp(argv[i], "--due"))
+			due_only = true;
+		else if (!strcmp(argv[i], "--marker") && i + 1 < argc)
+			marker_path = argv[++i];
+		else if (!strcmp(argv[i], "--restore") && i + 1 < argc)
+			restore_path = argv[++i];
 		else {
-			fprintf(stderr, "usage: %s [--probe] [--out FILE] [--fn-out FILE] (tests: --plain [--mode WxH] "
-					"[--card NODE] [--seed N] [--test-gamma KIND] [--test-corrupt] [--function])\n",
+			fprintf(stderr, "usage: %s [--probe] [--out FILE] [--fn-out FILE] | --boot [--due] --out FILE --marker FILE "
+					"[--fn-out FILE] | --restore FILE (tests: --plain [--mode WxH] [--card NODE] [--seed N] "
+					"[--test-gamma KIND] [--test-corrupt] [--function])\n",
 				argv[0]);
 			return 2;
 		}
+	}
+	if (restore_path)
+		return dce_restore(restore_path);
+	if ((boot && (!out_path || !marker_path || plain || probe)) || (due_only && !boot)) {
+		fprintf(stderr, "%s: --boot needs --out and --marker, and no --plain or --probe; --due needs --boot\n",
+			argv[0]);
+		return 2;
 	}
 	if (hold > 0) {
 		/* a test of "busy": another program that holds the display */
@@ -1840,37 +2164,64 @@ next:
 			       "no connected output offers Hades' Dolby Vision output",
 			       "the display does not take Dolby Vision, or this graphics card does not offer it.");
 		say("drivers: %s\n", dl ? drivers : "none");
-		return flush_report() ? 1 : 0;
+		return done();
 	}
 	say("device: %s, driver %s, output %s, CRTC %d (index %d), primary plane %u\n", o.node, o.driver,
 	    o.connector_name, o.crtc_id, o.crtc_index, o.plane_id);
-	say_system(o.driver);
+	say_system(o.driver, o.minor);
+	dce = !plain && dce_output(&o);
+
+	/* --boot: only on DCE, where no report holds for this kernel, card and parameters and none was made by itself for
+	 * them (output-check.h, oc_dce_auto()) */
+	if (boot) {
+		static char report_now[65536], marker[4096];
+		char system[512], cardt[256], params[2048], input[32];
+
+		if (!dce)
+			return due_only ? 1 : 0;
+		system_text(system, sizeof(system));
+		if (!card_text(o.minor, cardt, sizeof(cardt)))
+			snprintf(cardt, sizeof(cardt), "unknown");
+		params_text(o.driver, params, sizeof(params));
+		oc_dce_key(system, cardt, params, boot_key, sizeof(boot_key));
+		read_text(out_path, report_now, sizeof(report_now));
+		read_text(marker_path, marker, sizeof(marker));
+		if (!oc_dce_auto(oc_dce_report(report_now, system, cardt, params, input, sizeof(input)), boot_key, marker))
+			return due_only ? 1 : 0;
+		if (due_only)
+			return 0;
+		say("started: by itself at the start of the system, as no check holds for this kernel, this card and these "
+		    "parameters of the driver (made once for them; \"Check the Dolby Vision output\" makes it again)\n");
+	}
 
 	crc_dir(&o, dir, sizeof(dir));
 	snprintf(path, sizeof(path), "%s/data", dir);
 	if (!exists("/sys/kernel/debug/dri")) {
 		finish("unavailable", "no-debugfs", "the kernel's debug file system is not mounted",
 		       "the CRC of the output is read there; without it this check cannot be made.");
-		return flush_report() ? 1 : 0;
+		return done();
 	}
 	if (!exists(path)) {
 		finish("unavailable", "no-crc", "this graphics driver does not offer the CRC of its output",
 		       "the output cannot be checked this way on this card.");
 		say("looked for: %s\n", path);
-		return flush_report() ? 1 : 0;
+		return done();
 	}
 	if (probe) {
 		finish("ready", "none", "the output can be checked",
-		       "the check takes about twenty seconds, and about a minute more where it finds the output not exact "
-		       "(it then measures what the card does to each value of each colour).");
-		return flush_report() ? 1 : 0;
+		       dce ? "the check takes about twenty seconds for each way the card can take the picture in, up to "
+			     "three on this Radeon, and about a minute more where none is exact (it then measures what the "
+			     "card does to each value of each colour)."
+			   : "the check takes about twenty seconds, and about a minute more where it finds the output not "
+			     "exact (it then measures what the card does to each value of each colour).");
+		return done();
 	}
 
 	/* the display for this program alone */
 	if (drmSetMaster(o.fd) && !drmIsMaster(o.fd)) {
 		finish("unavailable", "busy", "another program shows the picture on this card",
 		       "the check runs before Kodi starts; it could not take the display.");
-		return flush_report() ? 1 : 0;
+		return done();
 	}
 
 	/*
@@ -1921,7 +2272,6 @@ next:
 	/* the mode: one the driver accepts with the tunnel (or the one asked for, in a test) */
 	{
 		drmModeConnectorPtr c = drmModeGetConnectorCurrent(o.fd, o.connector_id);
-		uint32_t gblob = 0, mblob = 0;
 		bool ok = false;
 		unsigned int tried = 0;
 		unsigned int k;
@@ -1941,16 +2291,22 @@ next:
 		if (!c || !c->count_modes) {
 			finish("unavailable", "no-mode", "the output lists no modes", "the display may be off.");
 			drmModeFreeConnector(c);
-			return flush_report() ? 1 : 0;
+			return done();
 		}
 		if (gamma && gamma_blob(&o, gamma, &gblob)) {
 			finish("unavailable", "test", "the GAMMA_LUT of the test could not be made", "a test option.");
-			return flush_report() ? 1 : 0;
+			return done();
 		}
 		/* the form of the tunnel: Standard; Low-Latency where the driver refused that for the display's EDID in
 		 * every mode and has it (a display that offers Low-Latency only; the same scanout: oc_form_search()) */
 		if (!plain && prop_enum(&o.cprops, REFUSED_PROP, "edid", &bit) && bit < 64)
 			edid_bit = 1ULL << bit;
+		if (dce && !dce_ask(0)) {
+			finish("unavailable", "no-input-path", "the input path of the card could not be asked for",
+			       "amdgpu.dvbridge_dce_input could not be written.");
+			drmModeFreeConnector(c);
+			return done();
+		}
 		search = (struct mode_search){.o = &o, .c = c, .plain = plain, .want_mode = want_mode, .gblob = gblob};
 		form = oc_form_search(has_low_latency, edid_bit, mode_pass, &search, passes);
 		mblob = search.mblob;
@@ -1970,7 +2326,7 @@ next:
 				     : "the display lists none of the modes that Dolby Vision is sent in",
 			       "the CTA modes of 1080p and 2160p at 24 to 60 Hz are tried; the display offers none.");
 			drmModeFreeConnector(c);
-			return flush_report() ? 1 : 0;
+			return done();
 		}
 		if (!ok) {
 			/* (the reasons of every refusal of each form, by the names of the bits of DVBRIDGE_REFUSED) */
@@ -2001,7 +2357,7 @@ next:
 			if (ll_tried)
 				say("refused in the Low-Latency form: %s\n", why_ll[0] ? why_ll : "(no reason given)");
 			drmModeFreeConnector(c);
-			return flush_report() ? 1 : 0;
+			return done();
 		}
 		drmModeFreeConnector(c);
 
@@ -2009,7 +2365,7 @@ next:
 			if (!buffer_make(o.fd, o.mode.hdisplay, o.mode.vdisplay, &r.buf[k])) {
 				finish("unavailable", "memory", "the buffers of the test pictures could not be made",
 				       "the graphics card or the system has too little memory free.");
-				return flush_report() ? 1 : 0;
+				return done();
 			}
 		{
 			struct oc_picture z = {.kind = OC_Z};
@@ -2017,14 +2373,29 @@ next:
 
 			buffer_fill(&r.buf[0], o.mode.hdisplay, o.mode.vdisplay, &z);
 			r.next = 1;
+			/* (--boot: the marker written before the first change of mode, so that a check made by itself is
+			 * not made again at each start whatever stops it from here on, and the table of the last check
+			 * deleted: this one writes its own) */
+			if (boot) {
+				if (write_whole(marker_path, boot_key, strlen(boot_key)))
+					say("marker: %s could not be written\n", marker_path);
+				if (fn_out)
+					unlink(fn_out);
+			}
+			boot_reached = true;
+			if (dce)
+				kfd = kmsg_mark();
 			req = mode_request(&o, mblob, r.buf[0].fb, plain, gblob);
 			n = req ? drmModeAtomicCommit(o.fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL) : -ENOMEM;
 			drmModeAtomicFree(req);
+			/* (the stream holds its input path: none asked for again) */
+			if (dce)
+				dce_input_write("none");
 			if (n) {
 				finish("unavailable", "modeset", "the change of mode failed",
 				       "the driver took the mode in a test but not when it was set.");
 				say("error: %s\n", errname(n));
-				return flush_report() ? 1 : 0;
+				return done();
 			}
 		}
 	}
@@ -2037,80 +2408,199 @@ next:
 		       "the CRC of the output could not be opened",
 		       errno == EPERM ? "the kernel's lockdown refused it." : "the driver refused it.");
 		say("open %s: %s\n", path, strerror(errno));
-		return flush_report() ? 1 : 0;
+		return done();
 	}
-	n = start_measure(&r);
-	if (n < 0) {
-		close(r.crc_fd);
-		finish("not-judged", "incomplete", "the measure could not be made", r.fail[0] ? r.fail : errname(n));
-		return flush_report() ? 1 : 0;
-	}
-	n = all_pictures(&r);
 	{
-		struct oc_result res;
+		struct oc_dce_try t[OC_DCE_INPUTS];
+		static struct oc_result res[OC_DCE_INPUTS];
+		static struct head h[OC_DCE_INPUTS];
+		int pics[OC_DCE_INPUTS];
+		const unsigned int tries = dce ? OC_DCE_INPUTS : 1;
+		unsigned int k, last = 0;
+		int keep = -1, hk = 0;
 
-		say("crc: %u values an entry\n", r.values);
-		if (n)
-			say("measure stopped: %s after %u pictures\n", over_time() ? "time limit" : errname(n),
-			    r.pictures);
-		oc_analyse(&r.m, &res);
-		say_crc("Z", &r.m.z, r.values);
-		say_crc("A1", &r.m.a[0], r.values);
-		say_crc("B1", &r.m.b[0], r.values);
-		say_crc("C1", &r.m.c[0], r.values);
-		say_crc("D", &r.m.d, r.values);
-		say_crc("Z at the end", &r.m.z_end, r.values);
-		say_crc("Zs of k * 0x11", &r.m.step_z[OC_SET_0X11], r.values);
-		say_crc("Zs of k * 0x55", &r.m.step_z[OC_SET_0X55], r.values);
-		crc_point = crc_point_from_kernel_log();
-		verdict_text(&res, &r);
+		memset(t, 0, sizeof(t));
+		for (k = 0; k < tries; k++) {
+			const char *name = oc_dce_input_name(k);
+
+			t[k].tried = true;
+			t[k].set = !dce;
+			t[k].verdict = OC_NOT_JUDGED;
+			pics[k] = -1;
+			if (dce) {
+				struct oc_dce_log dl;
+
+				if (k > 0) {
+					last = k;
+					n = dce_again(&r, k, mblob, gblob, path, &kfd);
+					if (n) {
+						say("input path %u of %u: %s: the tunnel could not be made again with it (%s)\n",
+						    k + 1, tries, name, errname(n));
+						head_set(&h[k], "not-judged", "incomplete",
+							 "the tunnel could not be made again with another input path of the card",
+							 errname(n));
+						break;
+					}
+				}
+				kmsg_since(kfd, (uint32_t)o.crtc_id, &dl);
+				t[k].set = oc_dce_log_holds(&dl, name);
+				say("input path %u of %u: %s; the kernel log: %s%s%s%s%s\n", k + 1, tries, name,
+				    dl.input_seen ? "the pipe holds " : "it says nothing of the input path",
+				    dl.input_seen ? dl.held : "", dl.input_seen ? " (asked for: " : "",
+				    dl.input_seen ? dl.asked : "", dl.input_seen ? ")" : "");
+				if (dl.not_as_needed)
+					say("input path %s: the kernel read the pipe back not as the tunnel needs, and refuses "
+					    "the tunnel until the driver is loaded again (the next start)\n", name);
+				if (!t[k].set) {
+					head_set(&h[k], "not-judged", "incomplete",
+						 "the kernel did not set the input path of the card that the check asked for",
+						 dl.not_as_needed ? "it read the pipe back not as the tunnel needs."
+								  : "its log does not say that the pipe holds it.");
+					if (dl.not_as_needed)
+						break;
+					continue;
+				}
+				deadline = time(NULL) + LIMIT_S;
+			}
+			n = start_measure(&r);
+			if (n < 0) {
+				say("measure not made: %s\n", r.fail[0] ? r.fail : errname(n));
+				head_set(&h[k], "not-judged", "incomplete", "the measure could not be made",
+					 r.fail[0] ? r.fail : errname(n));
+				continue;
+			}
+			n = all_pictures(&r);
+			pics[k] = n;
+			say("crc: %u values an entry\n", r.values);
+			if (n)
+				say("measure stopped: %s after %u pictures\n", over_time() ? "time limit" : errname(n),
+				    r.pictures);
+			oc_analyse(&r.m, &res[k]);
+			say_crc("Z", &r.m.z, r.values);
+			say_crc("A1", &r.m.a[0], r.values);
+			say_crc("B1", &r.m.b[0], r.values);
+			say_crc("C1", &r.m.c[0], r.values);
+			say_crc("D", &r.m.d, r.values);
+			say_crc("Z at the end", &r.m.z_end, r.values);
+			say_crc("Zs of k * 0x11", &r.m.step_z[OC_SET_0X11], r.values);
+			say_crc("Zs of k * 0x55", &r.m.step_z[OC_SET_0X55], r.values);
+			crc_point = crc_point_from_kernel_log();
+			verdict_text(&res[k], &r, &h[k]);
+			t[k].verdict = res[k].verdict;
+			if (dce)
+				say("input path %s: %s (%s)\n", name, h[k].result, h[k].reason);
+			if (t[k].set && t[k].verdict == OC_EXACT)
+				break;
+		}
+		if (dce) {
+			char tried[256] = "";
+			size_t tl = 0;
+
+			keep = oc_dce_choose(t, tries);
+			hk = keep >= 0 ? keep : oc_dce_head(t, tries);
+			if (hk < 0)
+				hk = 0;
+			for (k = 0; k < tries; k++)
+				if (t[k].tried)
+					tl += (size_t)snprintf(tried + tl, sizeof(tried) > tl ? sizeof(tried) - tl : 0, "%s%s: %s",
+							       tl ? ", " : "", oc_dce_input_name(k),
+							       h[k].result ? h[k].result : "not-judged");
+			snprintf(dce_final, sizeof(dce_final), "%s", keep >= 0 ? oc_dce_input_name(keep) : "none");
+			dce_settle();
+			if (keep >= 0) {
+				say("input path kept: %s, which measured exact (tried: %s); amdgpu.dvbridge_dce_input is %s "
+				    "now, and at each start while this report holds for the kernel, the card and the other "
+				    "parameters of the driver\n",
+				    dce_final, tried, dce_final);
+				snprintf(h[hk].meaning + strlen(h[hk].meaning), sizeof(h[hk].meaning) - strlen(h[hk].meaning),
+					 " On this Radeon the check chose the way the card takes the picture in that it measured "
+					 "exact (%s), and Hades uses it from now on with this system.",
+					 dce_final);
+			} else {
+				say("input path kept: none (tried: %s); amdgpu.dvbridge_dce_input stays none, and the kernel "
+				    "refuses the Dolby Vision tunnel on this card\n",
+				    tried);
+				snprintf(h[hk].meaning + strlen(h[hk].meaning), sizeof(h[hk].meaning) - strlen(h[hk].meaning),
+					 " None of the ways the card can take the picture in passed the bytes unchanged (%s): "
+					 "Dolby Vision stays converted to HDR10 on this card.",
+					 tried);
+			}
+		}
+		if (!h[hk].result)
+			head_set(&h[hk], "not-judged", "incomplete", "the measure could not be made", "nothing was measured.");
+		finish(h[hk].result, h[hk].reason, h[hk].summary, h[hk].meaning);
 
 		/*
 		 * The function of each component (output-check.h), where the output is not exact and the CRC behaved as
 		 * one: held pictures repeated their CRC, Z came back, the calibration held, every picture was measured. The
-		 * result above is written first, so that it stands also if this part does not end.
+		 * result above is written first, so that it stands also if this part does not end. On DCE, of the input
+		 * path whose result the report gives, the tunnel made again with it where another was measured after it.
 		 */
-		if (!n && !(res.reasons & (OC_R_UNSTABLE | OC_R_DRIFT | OC_R_CRC_NOT_LINEAR | OC_R_CONSTANT |
-					   OC_R_INCOMPLETE)) &&
-		    (res.verdict == OC_NOT_EXACT || fn_always)) {
+		if (pics[hk] == 0 && !(res[hk].reasons & (OC_R_UNSTABLE | OC_R_DRIFT | OC_R_CRC_NOT_LINEAR | OC_R_CONSTANT |
+							  OC_R_INCOMPLETE)) &&
+		    (res[hk].verdict == OC_NOT_EXACT || fn_always)) {
 			static struct oc_fn_measure fm;
 			struct oc_fn_result fr;
+			bool ready = true;
 			time_t t0;
 			int fn;
 
-			if (out_path)
-				flush_report();
-			deadline = time(NULL) + FN_LIMIT_S;
-			t0 = time(NULL);
-			memset(&fm, 0, sizeof(fm));
-			fm.values = r.values;
-			fn_table_size = 65536;
-			fn_table = malloc(fn_table_size);
-			if (!fn_table || !half_map_make(o.mode.hdisplay, o.mode.vdisplay)) {
-				say("function of each component: not measured (no memory)\n");
-			} else {
-				fn = fn_all(&r, &fm);
-				/* (12 bits a component where DCE's CRTC takes the CRC, 8 after a formatter) */
-				oc_fn_analyse(&fm, crc_point == OC_POINT_DCE_CRTC ? 12 : 8, &fr);
-				fn_text(&fr, &res, &r, fn, (long)(time(NULL) - t0));
-				fn_table_text(&fm, &r);
-				if (fn_out) {
-					if (write_whole(fn_out, fn_table, fn_table_len))
-						say("function of each component: %s could not be written\n", fn_out);
-				} else {
-					say("%.*s", (int)fn_table_len, fn_table);
+			if (dce && (unsigned int)hk != last) {
+				struct oc_dce_log dl;
+
+				memset(&dl, 0, sizeof(dl));
+				n = dce_again(&r, (unsigned int)hk, mblob, gblob, path, &kfd);
+				if (!n) {
+					kmsg_since(kfd, (uint32_t)o.crtc_id, &dl);
+					deadline = time(NULL) + LIMIT_S;
 				}
+				ready = !n && oc_dce_log_holds(&dl, oc_dce_input_name((unsigned int)hk)) && !start_measure(&r);
+				dce_settle();
+				if (!ready)
+					say("function of each component: not measured (the tunnel could not be made again with "
+					    "input path %s)\n",
+					    oc_dce_input_name((unsigned int)hk));
 			}
-			free(fn_table);
-			fn_table = NULL;
-			free(half_map);
-			half_map = NULL;
+			if (ready) {
+				if (dce)
+					say("function of each component: of input path %s\n", oc_dce_input_name((unsigned int)hk));
+				if (out_path)
+					flush_report();
+				deadline = time(NULL) + FN_LIMIT_S;
+				t0 = time(NULL);
+				memset(&fm, 0, sizeof(fm));
+				fm.values = r.values;
+				fn_table_size = 65536;
+				fn_table = malloc(fn_table_size);
+				if (!fn_table || !half_map_make(o.mode.hdisplay, o.mode.vdisplay)) {
+					say("function of each component: not measured (no memory)\n");
+				} else {
+					fn = fn_all(&r, &fm);
+					/* (12 bits a component where DCE's CRTC takes the CRC, 8 after a formatter) */
+					oc_fn_analyse(&fm, crc_point == OC_POINT_DCE_CRTC ? 12 : 8, &fr);
+					fn_text(&fr, &res[hk], &r, fn, (long)(time(NULL) - t0));
+					fn_table_text(&fm, &r);
+					if (fn_out) {
+						if (write_whole(fn_out, fn_table, fn_table_len))
+							say("function of each component: %s could not be written\n", fn_out);
+					} else {
+						say("%.*s", (int)fn_table_len, fn_table);
+					}
+				}
+				free(fn_table);
+				fn_table = NULL;
+				free(half_map);
+				half_map = NULL;
+			}
 		}
 	}
-	close(r.crc_fd);
+	if (kfd >= 0)
+		close(kfd);
+	if (r.crc_fd >= 0)
+		close(r.crc_fd);
 	for (i = 0; i < BUFFERS; i++)
 		buffer_free(o.fd, &r.buf[i]);
 	/* closing the device gives the display back: the console takes it, without the tunnel */
 	close(o.fd);
-	return flush_report() ? 1 : 0;
+	return done();
 }
