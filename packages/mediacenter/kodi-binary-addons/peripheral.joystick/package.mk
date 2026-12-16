@@ -2,9 +2,9 @@
 # Copyright (C) 2018-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="peripheral.joystick"
-PKG_VERSION="22.1.0-Piers"
-PKG_SHA256="1e9a17b4fa4e5e5f1301b414140f31e256440c126577e4538cea3dfb0bb09997"
-PKG_REV="2"
+PKG_VERSION="22.1.1-Piers"
+PKG_SHA256="0e00893beba6b7369b54bea3253bd85f9a000451d56a0ab4f97a49ca21b6a07e"
+PKG_REV="1"
 PKG_ARCH="any"
 PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE="https://github.com/xbmc/peripheral.joystick"
