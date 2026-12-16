@@ -2056,6 +2056,18 @@ MUTANTS = [
       [('      if (rate == 0xF)\n      {\n        loseSync();\n        continue;\n      }',
         '      if (rate == 0xF)\n        continue;')],
       {'cefix-ae': 2}),
+    # ---- the receiver woken before the first frame of passthrough (2.0, audiooutput.hadeswakereceiver): each mutant
+    # breaks one link from the setting to the bursts; StartRaw (engine_seek_raw.cpp) fails, its one test said twice
+    m('audio-wake-ignored-by-the-sink', AAS,
+      [('m_packer->HasPackedAudio(), m_wakeReceiver);', 'm_packer->HasPackedAudio(), false);')],
+      {'audio-seek_raw': 2}),
+    m('audio-wake-not-sent-at-the-start', AAE,
+      [('  m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETWAKERECEIVER, &m_settings.wakeReceiver,\n'
+        '                                      sizeof(bool)); // (Hades)\n', '')],
+      {'audio-seek_raw': 2}),
+    m('audio-wake-always', 'xbmc/cores/AudioEngine/Utils/PassthroughPause.h',
+      [('  return (streaming || held) && (packedAudio || wakeAtStart);', '  return (streaming || held);')],
+      {'audio-seek_raw': 2}),
     # ---- what the engine counts of a passthrough packet against its IEC 61937 burst on the wire (1.2.3 av3)
     m('delay-eac3-counted-half', AEU + 'AEStreamInfo.cpp',
       [('      duration = 6144.0 / m_sampleRate / 4;', '      duration = 6144.0 / m_sampleRate / 2;')],

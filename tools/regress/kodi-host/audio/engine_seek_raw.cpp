@@ -202,3 +202,111 @@ TEST_F(SeekRaw, PauseBurstsBeforeTheNewPlaceWithTheDeviceNotKeptAlive)
   Use(0);
   SeekAndCheck(FORMATS[3]);
 }
+
+// The start of a passthrough stream on an output that was stopped (the first stream of the engine), started as the
+// player does it: before its first frame the receiver gets the sink's silence and the packets that the sync turns into
+// pauses while it measures. As Kodi has it, zeros: nothing was packed yet on that output. With the receiver woken
+// (audiooutput.hadeswakereceiver, off by default), pause bursts of the format in their place, and the first frame no
+// later.
+struct StartRaw : SeekRaw
+{
+  void Wake(bool on)
+  {
+    TearDown();
+    CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
+        CSettings::SETTING_AUDIOOUTPUT_HADESWAKERECEIVER, on);
+    SetUp();
+  }
+  void TearDown() override
+  {
+    SeekRaw::TearDown();
+    CServiceBroker::GetSettingsComponent()->GetSettings()->SetBool(
+        CSettings::SETTING_AUDIOOUTPUT_HADESWAKERECEIVER, false);
+  }
+
+  struct Before
+  {
+    double zerosMs = 0;
+    double burstsMs = 0;
+    double firstMs = -1; // when the first frame plays, from the clock's start
+    Kind last = Kind::OTHER; // what plays right before it
+  };
+  Before StartOf(const Format& f)
+  {
+    Before b;
+    FakeClock clock;
+    clock.Set(10000, false);
+    AEAudioFormat format;
+    format.m_dataFormat = AE_FMT_RAW;
+    format.m_sampleRate = 48000;
+    for (int i = 0; i < f.channels; ++i)
+      format.m_channelLayout += AE_CH_RAW;
+    format.m_streamInfo.m_type = f.type;
+    format.m_streamInfo.m_sampleRate = 48000;
+    format.m_streamInfo.m_channels = f.channels;
+    format.m_streamInfo.m_repeat = 1;
+    m_stream = m_ae->MakeStream(format, AESTREAM_PAUSED, &clock);
+    EXPECT_TRUE(m_stream);
+    if (!m_stream)
+      return b;
+
+    const double pts = Feed(f, 0x55, 10000, -1);
+    clock.Set(pts - m_stream->GetDelay() * 1000, true);
+    const double startedAt = NowMs();
+    m_stream->Resume();
+    Feed(f, 0x55, pts, 800);
+
+    auto pieces = Device::Get().Pieces();
+    std::sort(pieces.begin(), pieces.end(),
+              [](const Piece& a, const Piece& c) { return a.playsAt < c.playsAt; });
+    size_t first = pieces.size();
+    for (size_t i = 0; i < pieces.size(); ++i)
+    {
+      const Kind k = KindOf(pieces[i]);
+      if (k == Kind::OLD)
+      {
+        first = i;
+        break;
+      }
+      EXPECT_NE(Kind::OTHER, k) << "a piece that is neither a burst, pause bursts nor zeros";
+      if (k == Kind::PAUSE)
+        b.burstsMs += pieces[i].ms;
+      else if (k == Kind::ZEROS)
+        b.zerosMs += pieces[i].ms;
+    }
+    EXPECT_LT(first, pieces.size()) << "the stream was not heard";
+    if (first < pieces.size())
+    {
+      b.firstMs = pieces[first].playsAt - startedAt;
+      if (first > 0)
+        b.last = KindOf(pieces[first - 1]);
+    }
+    m_stream.reset();
+    return b;
+  }
+};
+
+TEST_F(StartRaw, PauseBurstsBeforeTheFirstFrameWithTheReceiverWoken)
+{
+  for (const Format& f : FORMATS)
+  {
+    SCOPED_TRACE(f.name);
+    Wake(false);
+    const Before kodi = StartOf(f);
+    Wake(true);
+    const Before woken = StartOf(f);
+    printf("STARTRAW %s: before the first frame on a stopped output, as Kodi %.1f ms of zeros and %.1f ms of pause "
+           "bursts (the frame at %.1f ms); with the receiver woken %.1f ms of zeros and %.1f ms of pause bursts (the "
+           "frame at %.1f ms)\n",
+           f.name, kodi.zerosMs, kodi.burstsMs, kodi.firstMs, woken.zerosMs, woken.burstsMs, woken.firstMs);
+    // as Kodi has it: zeros only
+    EXPECT_GT(kodi.zerosMs, 0.0);
+    EXPECT_EQ(0.0, kodi.burstsMs);
+    // woken: pause bursts and no zeros, right up to the frame, which comes no later
+    EXPECT_EQ(0.0, woken.zerosMs) << "zeros before the first frame with the receiver woken";
+    EXPECT_GT(woken.burstsMs, 0.0);
+    EXPECT_EQ(Kind::PAUSE, woken.last) << "the first frame comes after zeros";
+    EXPECT_GE(woken.firstMs, 0.0);
+    EXPECT_LT(woken.firstMs, kodi.firstMs + 50) << "the first frame comes later with the receiver woken";
+  }
+}
