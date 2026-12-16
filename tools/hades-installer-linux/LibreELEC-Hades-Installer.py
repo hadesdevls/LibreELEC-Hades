@@ -57,16 +57,19 @@ What it checks:
     that gets nothing there, and sees the other disks read only), and its system partition is marked as an EFI system
     partition in both copies of the GPT. A USB drive or a memory card is confirmed by its name typed. A disk whose
     sectors are not of 512 bytes (4Kn) is not written: the partition table of an image is where only those have it.
-    The drive is opened exclusively (the kernel refuses it when anything still uses it), the first MiB is written last
-    (a write cut short leaves no partition table), and everything written is read back and compared.
+    Once confirmed, the drive is listed again and has to be the same one (its sequence number, which the kernel since
+    Linux 5.15 gives each disk that appears; its identity, partition table and partitions), and so has the drive that
+    is opened. The drive is opened exclusively (the kernel refuses it when anything still uses it), the first MiB is
+    written last (a write cut short leaves no partition table), and everything written is read back and compared.
     Each drive gets identifiers of its own: the serial number of its boot partition, the UUID of its storage and the
     GUIDs of its partition table, put also where the boot menus name them, so that two drives written with the same
     image are never taken one for the other when the PC starts;
   - an update: the file is copied to the storage of LibreELEC Hades on the drive (.update), where the system
     installs it at its next start, as it does with one put there over the network. The proof that the system needs to
     install it by itself (the signed manifest or list of releases that names the file) is copied next to it; without
-    one, LibreELEC Hades asks on its screen before it installs it (and does not install it with Secure Boot). The file
-    is copied from where it was checked;
+    one, LibreELEC Hades asks on its screen before it installs it (and does not install it with Secure Boot). Once
+    confirmed, the drive has to be the same one, as for a write, with LibreELEC Hades in the same partitions and their
+    PARTUUIDs, and so has what is opened and mounted of it; the file is copied from where it was checked;
   - Secure Boot (--secure-boot), as the installer for Windows does it: write makes a key of this PC (RSA 2048, by
     openssl, to its output: never to a file) and keeps it only in the key slot of the storage of the drive, makes its
     certificate (HADES-SB.CER on the drive), signs GRUB and the kernel with it (Authenticode, the bytes that sbsign
@@ -1244,6 +1247,8 @@ class Disk:
         self.members = []       # [(device, file system)] of what on it is a part of something larger (MEMBER_TYPES)
         self.known = False      # udev has a record of it (what its partitions hold can be read)
         self.sector = 0         # the bytes of its logical sectors (0: not known)
+        self.seq = ''           # the sequence number of the disk (Linux 5.15 and later: a new one each time a disk appears)
+        self.ptuuid = ''        # the GUID of its partition table (udev)
 
     def title(self):
         bits = [self.path, human(self.size)]
@@ -1260,6 +1265,7 @@ class Part:
     def __init__(self, name, number, start, size, dev):
         self.name, self.path, self.number, self.start, self.size, self.dev = name, '/dev/' + name, number, start, size, dev
         self.label = self.fstype = ''
+        self.uuid = ''          # its PARTUUID (udev)
 
 
 def _read(path, default=''):
@@ -1513,6 +1519,8 @@ def list_disks(keep_paths=(), sys_root=SYS, mountinfo='/proc/self/mountinfo', sw
         d.dev = _read(os.path.join(base, 'dev'))
         sector = _read(os.path.join(base, 'queue', 'logical_block_size'))
         d.sector = int(sector) if sector.isdigit() else 0
+        seq = _read(os.path.join(base, 'diskseq'))
+        d.seq = seq if seq.isdigit() else ''
         d.removable = _read(os.path.join(base, 'removable')) == '1'
         d.readonly = _read(os.path.join(base, 'ro')) == '1'
         device = os.path.realpath(os.path.join(base, 'device')) if os.path.exists(os.path.join(base, 'device')) else ''
@@ -1537,6 +1545,7 @@ def list_disks(keep_paths=(), sys_root=SYS, mountinfo='/proc/self/mountinfo', sw
         d.serial = (info.get('ID_SERIAL_SHORT', '') or _read(os.path.join(base, 'device/serial')) or
                     _read(os.path.join(base, 'serial')))
         d.known = bool(info)
+        d.ptuuid = info.get('ID_PART_TABLE_UUID', '').lower()
         d.holders = [_holder(h, sys_root) for h in _list(os.path.join(base, 'holders'))]
         if is_member(info.get('ID_FS_TYPE', '')):
             d.members.append((d.path, info['ID_FS_TYPE']))
@@ -1550,6 +1559,7 @@ def list_disks(keep_paths=(), sys_root=SYS, mountinfo='/proc/self/mountinfo', sw
                 pinfo = _udev(p.dev, udev_root)
                 p.fstype = pinfo.get('ID_FS_TYPE', '')
                 p.label = pinfo.get('ID_FS_LABEL', '') or pinfo.get('ID_PART_ENTRY_NAME', '')
+                p.uuid = pinfo.get('ID_PART_ENTRY_UUID', '').lower()
                 d.partitions.append(p)
                 d.holders += [h for h in (_holder(x, sys_root) for x in _list(os.path.join(pbase, 'holders')))
                               if h not in d.holders]
@@ -1708,6 +1718,7 @@ BLKFLSBUF = 0x1261
 BLKRRPART = 0x125F
 BLKGETSIZE64 = 0x80081272
 BLKSSZGET = 0x1268
+BLKGETDISKSEQ = 0x80081280
 CHUNK = 4 * 1024 * 1024
 
 
@@ -1717,6 +1728,22 @@ def logical_sector(fd):
         return struct.unpack('i', fcntl.ioctl(fd, BLKSSZGET, b'\0' * 4))[0]
     except OSError:
         return None
+
+
+def device_seq(fd):
+    '''The sequence number that the kernel gave the disk open at fd (or the disk of the partition open there) when it
+    appeared: a disk that appears later, also in the same place under the same name, has another one (Linux 5.15 and
+    later: /sys/block/*/diskseq, BLKGETDISKSEQ). None where the kernel gives none.'''
+    try:
+        return struct.unpack('<Q', fcntl.ioctl(fd, BLKGETDISKSEQ, b'\0' * 8))[0]
+    except OSError:
+        return None
+
+
+def same_device(fd, d):
+    '''Whether what is open at fd is the disk d as it was listed (or a partition of it): its sequence number, where the
+    kernel gave one when it was listed (Disk.seq; without it, list_disks and same_disk are all that tell it apart).'''
+    return not d.seq or device_seq(fd) == int(d.seq)
 
 
 class Changed(Exception):
@@ -2514,7 +2541,13 @@ def unmount_all(d):
 
 
 def same_disk(a, b):
-    return (a.name, a.size, a.dev, a.model, a.serial, a.transport) == (b.name, b.size, b.dev, b.model, b.serial, b.transport)
+    '''Whether a and b, the disk as it was listed and as it is listed again, are one disk: its sequence number where the
+    kernel gives one (a drive plugged in again, or another one in its place, gets a new one), and what tells a disk apart
+    without it: its name, size, identity, partition table and partitions, with their PARTUUIDs.'''
+    def key(x):
+        return (x.name, x.size, x.dev, x.model, x.serial, x.transport, x.seq, x.ptuuid, x.sector,
+                [(p.number, p.start, p.size, p.dev, p.uuid) for p in x.partitions])
+    return key(a) == key(b)
 
 
 def need_root(text=None):
@@ -2708,12 +2741,15 @@ def command_write(args):
     if not confirm_erase(d):
         raise Stop(T('Cancelled. Nothing was written.'))
     unmount_all(d)
-    # (the drive is the same one that was shown, and nothing of this system came to use it in between)
+    # (the drive is the same one that was shown, and nothing of this system came to use it in between; what is open is
+    # that drive: its sequence number, where the kernel gives one, which another drive in its place never has)
     again = [x for x in list_disks((path, os.path.abspath(__file__))) if x.name == d.name]
     if not again or not same_disk(again[0], d) or writable_problem(again[0], image.size):
         raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
     fd = open_alone(d.path)
     try:
+        if not same_device(fd, d):
+            raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
         sector = logical_sector(fd)
         if sector not in (None, SECTOR):
             raise Stop(F('{0} cannot be written. {1}', d.path, sector_problem(sector)))
@@ -5079,25 +5115,23 @@ def sb_check_update(disk_read, system, storage, store_path):
     return key, cert
 
 
-def sb_update_drive(d, storage, store_part, efi):
+def sb_update_drive(d, storage, store_part, efi, partuuid):
     '''update --secure-boot, once the person said yes: the secret of this PC in the storage of the drive d (store_part,
-    opened for this program alone; storage: (first byte, size, number) on d), and its entry in HadesDrives. What does
-    not happen is said, and the update goes on.'''
+    opened for this program alone; storage: (first byte, size, number) on d; partuuid: its PARTUUID, as it was read
+    before the question), and its entry in HadesDrives. Raises Stop, and writes nothing, when what is open is not a
+    partition of d (update_drive_check); what else does not happen is said, and the update goes on.'''
     why = None
     if efi is None:
         why = 'no EFI variables'
     else:
-        fd, read = disk_reader(d.path)
-        try:
-            partuuid = gpt_partuuid(read, storage[2])
-        finally:
-            os.close(fd)
         try:
             fd = os.open(store_part.path, os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
         except OSError as e:
             fd, why = None, f'the storage cannot be opened for this program alone ({e.strerror})'
         if fd is not None:
             try:
+                if not same_device(fd, d):
+                    raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
                 if not partuuid:
                     raise DriveProblem('the storage has no PARTUUID')
                 k, entry, n, start, warning = drive_secret(fd, 0, storage[1], partuuid, efi)
@@ -5224,27 +5258,62 @@ def place_update(storage, tar, v, remove_others):
     return dest
 
 
-class Mounted:
-    '''A partition mounted for this program: the mount point that it has already (when it is mounted with those
-    options), or one of its own under a folder of its own, which it unmounts and removes again.'''
+def mount_entry(point, mountinfo='/proc/self/mountinfo'):
+    '''(device "major:minor", root, file system, options) of what is seen at the mount point point (the last mount there),
+    or None.'''
+    found = None
+    for line in _read(mountinfo).splitlines():
+        left, sep, right = line.partition(' - ')
+        a, b = left.split(), right.split()
+        if sep and len(a) >= 6 and len(b) >= 2 and _unescape(a[4]) == point:
+            found = (a[2], _unescape(a[3]), b[0], a[5])
+    return found
 
-    def __init__(self, device, dev, fstype, readonly):
-        self.device, self.dev, self.fstype, self.readonly = device, dev, fstype, readonly
+
+def mounted_whole(point, dev, fstype, mountinfo='/proc/self/mountinfo'):
+    '''Whether what is seen at point is the partition dev ("major:minor") mounted whole (from its root, not a folder of it)
+    as fstype.'''
+    e = mount_entry(point, mountinfo)
+    return e is not None and e[0] == dev and e[1] == '/' and e[2] == fstype
+
+
+def reusable_mount(dev, fstype, readonly, mountinfo='/proc/self/mountinfo'):
+    '''The mount point where the partition dev is mounted already, whole and seen there, as fstype, and read-write unless
+    readonly will do; None.'''
+    for d, source, point, kind, opts in mounts(mountinfo):
+        if (d == dev and kind == fstype and (readonly or 'rw' in opts.split(',')) and
+                mounted_whole(point, dev, fstype, mountinfo)):
+            return point
+    return None
+
+
+class Mounted:
+    '''A partition mounted for this program: the mount point that it has already (when it is mounted whole with those
+    options: reusable_mount), or one of its own under a folder of its own, which it unmounts and removes again.
+    check(point): called once it is mounted, raises Stop when it is not what it has to be (then a mount of its own is
+    taken away again).'''
+
+    def __init__(self, device, dev, fstype, readonly, check=None):
+        self.device, self.dev, self.fstype, self.readonly, self.check = device, dev, fstype, readonly, check
         self.point, self.own = None, False
 
     def __enter__(self):
-        for dev, source, point, fstype, opts in mounts():
-            if dev == self.dev and (self.readonly or 'rw' in opts.split(',')):
-                self.point = point
-                return self
-        self.point = tempfile.mkdtemp(prefix='hades-installer-')
-        opts = 'ro,nosuid,nodev,noexec' if self.readonly else 'nosuid,nodev,noexec'
-        r = subprocess.run(['mount', '-t', self.fstype, '-o', opts, self.device, self.point],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-        if r.returncode != 0:
-            os.rmdir(self.point)
-            raise Stop(F('{0} cannot be mounted: {1}', self.device, r.stdout.strip()))
-        self.own = True
+        self.point = reusable_mount(self.dev, self.fstype, self.readonly)
+        if self.point is None:
+            self.point = tempfile.mkdtemp(prefix='hades-installer-')
+            opts = 'ro,nosuid,nodev,noexec' if self.readonly else 'nosuid,nodev,noexec'
+            r = subprocess.run(['mount', '-t', self.fstype, '-o', opts, self.device, self.point],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            if r.returncode != 0:
+                os.rmdir(self.point)
+                raise Stop(F('{0} cannot be mounted: {1}', self.device, r.stdout.strip()))
+            self.own = True
+        if self.check:
+            try:
+                self.check(self.point)
+            except BaseException:
+                self.__exit__(None, None, None)
+                raise
         return self
 
     def __exit__(self, *exc):
@@ -5308,6 +5377,55 @@ def loop_released(path, wait=10.0):
         time.sleep(0.1)
 
 
+def hades_partuuids(read, found):
+    '''(PARTUUID of the system partition, PARTUUID of the storage) of LibreELEC Hades at found (find_hades) on the disk
+    that read(offset, length) reads.'''
+    return gpt_partuuid(read, found[0][2]), gpt_partuuid(read, found[1][2])
+
+
+def update_drive_check(d, found, partuuids, keep, lister=None):
+    '''Raises Stop unless the drive is still the disk d that the person confirmed, with LibreELEC Hades where it was:
+    listed again (lister(keep), else list_disks) the same disk (same_disk) and one that may be updated, open the same
+    disk (its sequence number), and on it LibreELEC Hades at found with the PARTUUIDs partuuids (another drive, also a
+    copy of this one, has others).'''
+    again = [x for x in (lister or list_disks)(keep) if x.name == d.name]
+    same = bool(again) and same_disk(again[0], d) and not update_problem(again[0])
+    if same:
+        try:
+            fd, read = disk_reader(d.path)
+            try:
+                same = same_device(fd, d) and find_hades(read) == found and hades_partuuids(read, found) == partuuids
+            finally:
+                os.close(fd)
+        except OSError:
+            same = False
+    if not same:
+        raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
+
+
+def part_is(part, d):
+    '''Whether the node of the partition part is, now, that partition of the disk d: its device number, and the sequence
+    number of its disk.'''
+    try:
+        fd = os.open(part.path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        return stat.S_ISBLK(st.st_mode) and _devnum(st.st_rdev) == part.dev and same_device(fd, d)
+    finally:
+        os.close(fd)
+
+
+def storage_check(d, part, mountinfo='/proc/self/mountinfo'):
+    '''check of Mounted for the storage part of the drive d: what is seen at the mount point is that partition, whole, as
+    ext4, and its node that partition of d (part_is). Raises Stop.'''
+    def check(point):
+        if not mounted_whole(point, part.dev, 'ext4', mountinfo) or not part_is(part, d):
+            raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
+    return check
+
+
 def command_update(args):
     tar_arg, to, secure = args.get('file'), args.get('to'), bool(args.get('secure_boot'))
     need_root()
@@ -5344,19 +5462,19 @@ def command_update(args):
             fd, read = disk_reader(d.path)
             try:
                 found = find_hades(read)
+                if found:
+                    hades[d.name] = found, hades_partuuids(read, found)
             finally:
                 os.close(fd)
         except OSError:
-            found = None
-        if found:
-            hades[d.name] = found
+            pass
 
     def problem(d):
         return update_problem(d) or (None if d.name in hades else T('It has no LibreELEC Hades.'))
 
     d = choose_disk(disks, problem, to,
                     lambda path, p: F('{0} cannot be updated. {1}', path, p))
-    system, storage = hades[d.name]
+    (system, storage), partuuids = hades[d.name]
     parts = {p.start: p for p in d.partitions}
     if system[0] not in parts or storage[0] not in parts:
         raise Stop(T('The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it '
@@ -5409,9 +5527,12 @@ def command_update(args):
     if not ask_word(F('Your settings and add-ons are kept. Type {0} to copy the update to the drive:', word),
                     ('UPDATE', word)):
         raise Stop(T('Cancelled. Nothing was copied.'))
+    # (the drive is still the one that was shown and confirmed, and what is written next goes to it: the storage opened
+    # for this program alone, or mounted, is checked against it too)
+    update_drive_check(d, (system, storage), partuuids, (tar, os.path.abspath(__file__)))
     if sb_key:
-        sb_update_drive(d, storage, store_part, efi_of_this_pc())
-    with Mounted(store_part.path, store_part.dev, 'ext4', False) as store:
+        sb_update_drive(d, storage, store_part, efi_of_this_pc(), partuuids[1])
+    with Mounted(store_part.path, store_part.dev, 'ext4', False, check=storage_check(d, store_part)) as store:
         st = os.statvfs(store.point)
         free = st.f_bavail * st.f_frsize
         folder = os.path.join(store.point, UPDATE_FOLDER)
@@ -7999,8 +8120,8 @@ def _changed(a, b):
 
 
 class _Dev:
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, seq=''):
+        self.path, self.seq = path, seq
 
 
 def _raises(f, *args):
@@ -8218,13 +8339,27 @@ def selftest_sb_write(t):
         except Stop:
             t.check('update --secure-boot refuses a key in the slot that is not the one of the certificate', True)
     _write(store, st)
-    sb_update_drive(_Dev(target), storage, _Dev(store), efi)
+    partuuid = gpt_partuuid(lambda o, n: made[o:o + n], storage[2])
+    # (what is open is not a partition of the drive that was confirmed: nothing is written, in the storage or the firmware)
+    saved, variables = globals()['device_seq'], _folder_bytes(efi.root)
+    globals()['device_seq'] = lambda fd: 8
+    try:
+        sb_update_drive(_Dev(target, '7'), storage, _Dev(store), efi, partuuid)
+        other = False
+    except Stop:
+        other = open(store, 'rb').read() == st and _folder_bytes(efi.root) == variables
+    finally:
+        globals()['device_seq'] = saved
+    t.check('update --secure-boot: when what is opened is not a partition of the drive that was confirmed, nothing is '
+            'written, neither in its storage nor in the variables of the PC', other)
+    sb_update_drive(_Dev(target), storage, _Dev(store), efi, partuuid)
     again = open(store, 'rb').read()
     listed = efi.get(DRIVES_NAME, HADES_GUID)[1]
     t.check('update --secure-boot: the drive gets a new secret of this PC, in its own place and entry',
             drives_count(listed) == 1 and drive_serial(listed, 0) == 2 and
             drive_entry(listed, 0)[:32] == drive_hash(again[mapped + 4096:mapped + 8192]) and
-            again[mapped + 4096:mapped + 8192] != st[mapped + 4096:mapped + 8192])
+            again[mapped + 4096:mapped + 8192] != st[mapped + 4096:mapped + 8192] and
+            uuid_is(drive_entry(listed, 0)[32:72], partuuid))
     # what cannot start with Secure Boot, said before anything is written
     for what, kw, words in (('a HADES-SB.CER there already', {'cer': True}, 'HADES-SB.CER'),
                             ('no room left in its system partition', {'full': True}, None)):
@@ -8531,6 +8666,12 @@ def selftest_inside(t):
         os.makedirs(q)
         for f, v in (('logical_block_size', logical), ('physical_block_size', physical)):
             _write(os.path.join(q, f), v + '\n')
+    # (the sequence number of a disk, and the GUIDs of its partition table and partitions)
+    _write(os.path.join(sysr, 'block', 'vdi', 'diskseq'), '17\n')
+    for dev, extra in ((devs['vdi'], 'E:ID_PART_TABLE_UUID=0A1B2C3D-0000-4000-8000-00000000000A\n'),
+                       (devs['vdi1'], 'E:ID_PART_ENTRY_UUID=0A1B2C3D-0000-4000-8000-000000000001\n')):
+        with open(os.path.join(udev, 'b' + dev), 'a') as f:
+            f.write(extra)
     os.symlink('../../vdb1', os.path.join(devr, 'disk', 'by-partuuid', '0000aaaa-01'))
     info = os.path.join(d, 'mountinfo')
     _write(info, f'22 1 {devs["vda2"]} / / rw shared:1 - ext4 {devr}/vda2 rw\n'
@@ -8579,6 +8720,11 @@ def selftest_inside(t):
             p['vdk'] == sector_problem(4096) and '4096' in p['vdk'] and update_problem(disks['vdk']) == p['vdk'] and
             p['vdl'] is None and update_problem(disks['vdl']) is None and vdi.sector == 512 and
             disks['vda'].sector == 0)
+    t.check('the sequence number of a disk, and the GUIDs of its partition table and of its partitions (lower case), are '
+            'read; where there are none, none',
+            vdi.seq == '17' and vdi.ptuuid == '0a1b2c3d-0000-4000-8000-00000000000a' and
+            [x.uuid for x in vdi.partitions] == ['0a1b2c3d-0000-4000-8000-000000000001', ''] and
+            disks['vda'].seq == '' and disks['vda'].ptuuid == '')
     with _Answers('ERASE 0042', 'vdi', 'ERASE 9042', 'ERASE', 'sde') as a:
         answers = [confirm_erase(vdi), confirm_erase(vdi), confirm_erase(vdi), confirm_erase(vdi),
                    confirm_erase(disks['sde'])]
@@ -8590,6 +8736,97 @@ def selftest_inside(t):
             {'/': 'UUID=A', '/boot/efi': '/dev/sda1'} and
             spec_paths('UUID=AB-CD', '/x') == ['/x/disk/by-uuid/AB-CD', '/x/disk/by-uuid/ab-cd'] and
             spec_paths('server:/share') == [] and spec_paths('PARTLABEL=a/b') == [])
+    shutil.rmtree(d)
+
+
+def selftest_same_drive(t):
+    '''A drive is written or updated only while it is the one that the person confirmed: listed again, open and mounted.'''
+    d = t.fresh('same-drive')
+    mib = 1024 * 1024
+    layout = [('ebd0a0a2-b9e5-4433-87c0-68b99b26c7c7', 4 * mib, 1024 * mib), (LINUX_TYPE, 1032 * mib, 32 * mib)]
+    path = os.path.join(d, 'sdz.img')
+
+    def disk(seq='', uuids=('', ''), ro=False):
+        x = Disk('sdz')
+        x.path, x.size, x.dev, x.model, x.transport, x.seq, x.sector, x.readonly = (
+            path, 1100 * mib, '8:208', 'Stick', 'usb', seq, 512, ro)
+        x.partitions = [Part('sdz1', 1, 4 * mib, 1024 * mib, '8:209'), Part('sdz2', 2, 1032 * mib, 32 * mib, '8:210')]
+        for p, u in zip(x.partitions, uuids):
+            p.uuid = u
+        return x
+
+    t.check('a drive listed again is the same disk; one with another sequence number (plugged in again, or another drive '
+            'in its place: the same model and size, no serial number) is not; without sequence numbers (a kernel before '
+            '5.15), neither is one whose partitions have other PARTUUIDs',
+            same_disk(disk('41', ('a', 'b')), disk('41', ('a', 'b'))) and not same_disk(disk('41'), disk('42')) and
+            not same_disk(disk(uuids=('a', 'b')), disk(uuids=('a', 'c'))))
+    _gpt_disk(path, 1100 * mib, layout)
+    fd, read = disk_reader(path)
+    try:
+        found = find_hades(read)
+        ids = hades_partuuids(read, found)
+        plain = device_seq(fd)
+    finally:
+        os.close(fd)
+    saved, seq = globals()['device_seq'], [41]
+    globals()['device_seq'] = lambda fd: seq[0]
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            opened = same_device(fd, disk('41')) and not same_device(fd, disk('40')) and same_device(fd, disk())
+            seq[0] = None
+            opened = opened and not same_device(fd, disk('41'))
+        finally:
+            os.close(fd)
+        t.check('what is open is the disk that was listed: its sequence number, where the kernel gave one when it was '
+                'listed; a file has none', opened and plain is None)
+
+        def stopped(confirmed, now, at_fd=41, other=False):
+            seq[0] = at_fd
+            if other:
+                _gpt_disk(path, 1100 * mib, layout)
+            try:
+                update_drive_check(confirmed, found, ids, (), lambda keep: now)
+                return False
+            except Stop as e:
+                return str(e) == T('The drive changed while it was being prepared. Nothing was written: start again.')
+
+        cases = [('the same drive', not stopped(disk('41'), [disk('41')])),
+                 ('another drive in its place, with another sequence number', stopped(disk('41'), [disk('42')])),
+                 ('the drive listed the same, and what is open another', stopped(disk('41'), [disk('41')], 42)),
+                 ('no drive by that name', stopped(disk('41'), [])),
+                 ('the drive read only now', stopped(disk('41'), [disk('41', ro=True)])),
+                 ('without sequence numbers, the same drive', not stopped(disk(), [disk()], None)),
+                 ('without sequence numbers, a drive with the same layout and other PARTUUIDs',
+                  stopped(disk(), [disk()], None, other=True))]
+        wrong = [what for what, ok in cases if not ok]
+        t.check('update, once the person said yes: the same drive goes on; another in its place, what is open another, '
+                'none, one that cannot be updated now, or one whose GPT has other PARTUUIDs (a copy of it) stop it, and '
+                'that is said' + (f' (wrong: {", ".join(wrong)})' if wrong else ''), not wrong)
+        # the storage that is mounted for an update
+        info = os.path.join(d, 'mountinfo')
+        _write(info, '30 1 8:210 /sub /media/me/bound rw - ext4 /dev/sdz2 rw\n'
+                     '31 1 8:210 / /media/me/under rw - ext4 /dev/sdz2 rw\n'
+                     '32 31 0:40 / /media/me/under rw - tmpfs tmpfs rw\n'
+                     '33 1 8:210 / /media/me/ro ro - ext4 /dev/sdz2 ro\n'
+                     '34 1 8:210 / /media/me/STORAGE\\040X rw,nosuid - ext4 /dev/sdz2 rw\n')
+        t.check('a storage mounted already is used only where it is mounted whole, as ext4, read-write and seen there: not '
+                'a folder of it, nor one with something mounted over it, nor read only',
+                reusable_mount('8:210', 'ext4', False, info) == '/media/me/STORAGE X' and
+                reusable_mount('8:210', 'vfat', False, info) is None and
+                mounted_whole('/media/me/STORAGE X', '8:210', 'ext4', info) and
+                not mounted_whole('/media/me/bound', '8:210', 'ext4', info) and
+                not mounted_whole('/media/me/under', '8:210', 'ext4', info) and
+                not mounted_whole('/media/me/STORAGE X', '8:211', 'ext4', info))
+        seq[0] = 41
+        missing = Part('sdz2', 2, 1032 * mib, 32 * mib, '8:210')
+        missing.path = os.path.join(d, 'no-such-node')
+        regular = Part('sdz2', 2, 1032 * mib, 32 * mib, '8:210')
+        regular.path = path
+        t.check('the node of the storage is that partition of the drive: not a node that is not there, nor a file',
+                not part_is(missing, disk('41')) and not part_is(regular, disk('41')))
+    finally:
+        globals()['device_seq'] = saved
     shutil.rmtree(d)
 
 
@@ -8902,7 +9139,7 @@ def selftest(folder):
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
                  selftest_source, selftest_download, selftest_diag, selftest_ids, selftest_log, selftest_language,
                  selftest_reasons, selftest_secure_boot, selftest_drive_secret, selftest_sb_write, selftest_inside,
-                 selftest_inside_write, selftest_forget, selftest_boot_next):
+                 selftest_same_drive, selftest_inside_write, selftest_forget, selftest_boot_next):
         try:
             part(t)
         except Exception as e:
