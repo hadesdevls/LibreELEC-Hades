@@ -15,8 +15,14 @@
 //           past it), and files spoilt at random (address sanitizer)
 //   policy  SignalOf(): PQ for a JPEG with a gain map, to a display of HDR10, with the decoder; NONE otherwise
 //   refuse  a JPEG without a gain map, a JPEG with a gain map cut in half, bytes that are no JPEG, nothing: no picture
-// Prints FAIL: lines; the last line is GAINMAP-TEST ALL PASSED or GAINMAP-TEST <n> FAILED.
-// usage: gainmap_test (tools/regress/kodi-host: the stage gainmap builds it)
+//   headroom  (with the argument headroom) the photo of BT.709 made for displays of 600, 203 and 10000 cd/m2
+//           (DecodeToPq() with their headroom, GAINMAPMATH::Headroom()): its codes against libultrahdr's own decode
+//           for that display's boost, to 1 code; the weight said against GAINMAPMATH::Weight() of the file's two
+//           headrooms; the whites of 203 and 1000 cd/m2 where the formula of ISO 21496-1 puts them at that weight
+// Prints FAIL: lines; the last line is GAINMAP-TEST ALL PASSED or GAINMAP-TEST <n> FAILED (GAINMAP-HEADROOM with the
+// argument headroom).
+// usage: gainmap_test [headroom] (tools/regress/kodi-host: the stage gainmap builds it)
+#include "pictures/GainMapMath.h"
 #include "pictures/HdrGainMap.h"
 
 #include <algorithm>
@@ -260,8 +266,31 @@ std::vector<uint8_t> MakePlainJpeg()
   return out;
 }
 
-// libultrahdr's own linear light of a file (the reference's input) and its primaries
-bool ReferenceLinear(const std::vector<uint8_t>& file, std::vector<uint16_t>& halves, uhdr_color_gamut_t& cg)
+// the metadata of a file's gain map, as libultrahdr reads them
+bool FileGainMap(const std::vector<uint8_t>& file, uhdr_gainmap_metadata_t& out)
+{
+  uhdr_codec_private_t* dec = uhdr_create_decoder();
+  uhdr_compressed_image_t in{};
+  in.data = const_cast<uint8_t*>(file.data());
+  in.data_sz = in.capacity = file.size();
+  in.cg = UHDR_CG_UNSPECIFIED;
+  in.ct = UHDR_CT_UNSPECIFIED;
+  in.range = UHDR_CR_UNSPECIFIED;
+  const uhdr_gainmap_metadata_t* m = nullptr;
+  if (uhdr_dec_set_image(dec, &in).error_code == UHDR_CODEC_OK && uhdr_dec_probe(dec).error_code == UHDR_CODEC_OK)
+    m = uhdr_dec_get_gainmap_metadata(dec);
+  if (m)
+    out = *m;
+  uhdr_release_decoder(dec);
+  return m != nullptr;
+}
+
+// libultrahdr's own linear light of a file (the reference's input) and its primaries; for a display of that boost
+// where it is above 0
+bool ReferenceLinear(const std::vector<uint8_t>& file,
+                     std::vector<uint16_t>& halves,
+                     uhdr_color_gamut_t& cg,
+                     float boost = 0.0f)
 {
   uhdr_codec_private_t* dec = uhdr_create_decoder();
   uhdr_compressed_image_t in{};
@@ -273,6 +302,7 @@ bool ReferenceLinear(const std::vector<uint8_t>& file, std::vector<uint16_t>& ha
   bool ok = uhdr_dec_set_image(dec, &in).error_code == UHDR_CODEC_OK &&
             uhdr_dec_set_out_img_format(dec, UHDR_IMG_FMT_64bppRGBAHalfFloat).error_code == UHDR_CODEC_OK &&
             uhdr_dec_set_out_color_transfer(dec, UHDR_CT_LINEAR).error_code == UHDR_CODEC_OK &&
+            (boost <= 0.0f || uhdr_dec_set_out_max_display_boost(dec, boost).error_code == UHDR_CODEC_OK) &&
             uhdr_decode(dec).error_code == UHDR_CODEC_OK;
   const uhdr_raw_image_t* r = ok ? uhdr_get_decoded_image(dec) : nullptr;
   ok = r && r->w == W && r->h == H;
@@ -304,7 +334,8 @@ bool HasMaxCll(const std::vector<uint8_t>& mkv, unsigned value)
   return false;
 }
 
-void BytesCase(const char* name, uhdr_color_gamut_t sdrGamut)
+// the photo made for a display of that peak (cd/m2; 0: not known, the whole gain map)
+void BytesCase(const char* name, uhdr_color_gamut_t sdrGamut, double peak = 0.0)
 {
   const std::string n = name;
   const std::vector<uint8_t> file = MakeUltraHdr(sdrGamut);
@@ -317,13 +348,27 @@ void BytesCase(const char* name, uhdr_color_gamut_t sdrGamut)
   Check(facts.jpeg && facts.complete && facts.gainMap && facts.orientation == 1,
         n + ": ScanJpeg does not see the gain map of a file of libultrahdr");
   std::string why;
-  std::unique_ptr<AVFrame, void (*)(AVFrame*)> f(HDRGAINMAP::DecodeToPq(file.data(), file.size(), why),
-                                                 [](AVFrame* p) { av_frame_free(&p); });
+  const double headroom = GAINMAPMATH::Headroom(peak);
+  double weight = -1.0;
+  std::unique_ptr<AVFrame, void (*)(AVFrame*)> f(
+      HDRGAINMAP::DecodeToPq(file.data(), file.size(), headroom, why, &weight),
+      [](AVFrame* p) { av_frame_free(&p); });
   if (!f)
   {
     Check(false, n + ": no picture: " + why);
     return;
   }
+  // the weight: 1 for a display not known, else that of ISO 21496-1 between the file's two headrooms
+  uhdr_gainmap_metadata_t gm{};
+  const bool metadata = FileGainMap(file, gm);
+  GAINMAPMATH::Params params;
+  params.baseHeadroom = metadata ? std::log2(static_cast<double>(gm.hdr_capacity_min)) : 0.0;
+  params.alternateHeadroom = metadata ? std::log2(static_cast<double>(gm.hdr_capacity_max)) : 0.0;
+  const double wantWeight = std::isinf(headroom) ? 1.0 : GAINMAPMATH::Weight(params, headroom);
+  printf("%s: the file's headrooms %.4f and %.4f; for a headroom of %.4f the weight %.6f (said %.6f)\n", name,
+         params.baseHeadroom, params.alternateHeadroom, headroom, wantWeight, weight);
+  Check(metadata && std::abs(weight - wantWeight) < 1e-4,
+        n + ": the weight said is " + std::to_string(weight) + ", not " + std::to_string(wantWeight));
   Check(f->format == AV_PIX_FMT_YUV444P16 && f->width == W && f->height == H,
         n + ": not yuv444p16 of its size");
   Check(f->color_range == AVCOL_RANGE_MPEG, n + ": not limited range");
@@ -333,7 +378,9 @@ void BytesCase(const char* name, uhdr_color_gamut_t sdrGamut)
 
   std::vector<uint16_t> halves;
   uhdr_color_gamut_t cg = UHDR_CG_UNSPECIFIED;
-  if (!ReferenceLinear(file, halves, cg))
+  const float boost =
+      std::isinf(headroom) ? 0.0f : static_cast<float>(std::exp2(std::clamp(headroom, 0.0, 100.0)));
+  if (!ReferenceLinear(file, halves, cg, boost))
   {
     Check(false, n + ": no linear light from libultrahdr");
     return;
@@ -387,7 +434,12 @@ void BytesCase(const char* name, uhdr_color_gamut_t sdrGamut)
   Check(cll && std::abs(static_cast<long>(cll->MaxCLL) - wantCll) <= 1, n + ": MaxCLL");
   Check(cll && std::abs(static_cast<long>(cll->MaxFALL) - wantFall) <= 1, n + ": MaxFALL");
 
-  // the light the picture was made with: the patches of 203 and 1000 cd/m2 (their middle 16x32 pixels)
+  // the light the picture was made with: the patches of 203 and 1000 cd/m2 (their middle 16x32 pixels), whose SDR
+  // picture is its white; at a weight w the formula of ISO 21496-1 puts a white of L cd/m2 at
+  // 203 ((1 + offset of the base) G^w - offset of the alternate), G its whole gain, (L / 203 + that offset) over
+  // (1 + the base's): L at w 1
+  const double os = metadata ? static_cast<double>(gm.offset_sdr[0]) : 0.0;
+  const double oh = metadata ? static_cast<double>(gm.offset_hdr[0]) : 0.0;
   for (const auto& [x0, nits] : {std::pair<int, double>{0, 203.0}, std::pair<int, double>{32, 1000.0}})
   {
     double sum = 0;
@@ -395,9 +447,11 @@ void BytesCase(const char* name, uhdr_color_gamut_t sdrGamut)
       for (int x = x0 + 8; x < x0 + 24; ++x)
         sum += (reinterpret_cast<const uint16_t*>(f->data[0] + y * f->linesize[0])[x] - 4096) / 56064.0;
     const double got = PqToNits(sum / (16 * 16));
-    printf("%s: the white of %.0f cd/m2 comes out at %.1f\n", name, nits, got);
-    Check(std::abs(got / nits - 1) < 0.03, n + ": the white of " + std::to_string(static_cast<int>(nits)) +
-                                               " cd/m2 comes out at " + std::to_string(got));
+    const double want = 203.0 * ((1 + os) * std::pow((nits / 203.0 + oh) / (1 + os), wantWeight) - oh);
+    printf("%s: the white of %.0f cd/m2 comes out at %.1f (%.1f at that weight)\n", name, nits, got, want);
+    Check(std::abs(got / want - 1) < 0.03, n + ": the white of " + std::to_string(static_cast<int>(nits)) +
+                                               " cd/m2 comes out at " + std::to_string(got) + ", not " +
+                                               std::to_string(want));
   }
 
   HDRSTILL::Options o;
@@ -574,7 +628,7 @@ void RefuseCases()
   const auto none = [&why](const std::vector<uint8_t>& f)
   {
     why.clear();
-    AVFrame* p = HDRGAINMAP::DecodeToPq(f.data(), f.size(), why);
+    AVFrame* p = HDRGAINMAP::DecodeToPq(f.data(), f.size(), INFINITY, why);
     const bool refused = p == nullptr && !why.empty();
     av_frame_free(&p);
     return refused;
@@ -611,8 +665,20 @@ void RefuseCases()
 }
 } // unnamed namespace
 
-int main()
+int main(int argc, char** argv)
 {
+  if (argc > 1 && std::strcmp(argv[1], "headroom") == 0)
+  {
+    // the display's peak: above the SDR white, at it (the SDR picture), above the file's alternate (the whole map)
+    BytesCase("bt709 for 600 cd/m2", UHDR_CG_BT_709, 600.0);
+    BytesCase("bt709 for 203 cd/m2", UHDR_CG_BT_709, 203.0);
+    BytesCase("bt709 for 10000 cd/m2", UHDR_CG_BT_709, 10000.0);
+    if (g_failed)
+      printf("GAINMAP-HEADROOM %d FAILED\n", g_failed);
+    else
+      printf("GAINMAP-HEADROOM ALL PASSED\n");
+    return g_failed ? 1 : 0;
+  }
   {
     // the reference's matrices made right: ITU-R BT.2087 gives BT.709 to BT.2020 to 4 decimals
     const double bt2087[3][3] = {{0.6274, 0.3293, 0.0433}, {0.0691, 0.9195, 0.0114}, {0.0164, 0.0880, 0.8956}};

@@ -289,9 +289,10 @@
 #             (uhdr_host), and the FFmpeg of the bridge (gainmap/gainmap_test.cpp: photos made by libultrahdr's
 #             encoder from a picture of known light, their codes against a reference computed apart, to 1 code; white
 #             at 203 and 1000 cd/m2, the light levels and the still; the segments before the first scan, every head
-#             of a file and spoilt files under the address sanitizer; the rule; the files refused), HdrPicture.cpp
-#             and the build in the source (gainmap/gainmap_src.py), the recipe of Kodi that brings libultrahdr and
-#             requires it, and their mutants
+#             of a file and spoilt files under the address sanitizer; the rule; the files refused), the photo made
+#             for displays of three peaks against libultrahdr's own decode for them, with the weight of ISO 21496-1
+#             (gainmaphr: gainmap_test.cpp headroom), HdrPicture.cpp and the build in the source
+#             (gainmap/gainmap_src.py), the recipe of Kodi that brings libultrahdr and requires it, and their mutants
 #   gainmapheif (2.0) an AVIF or a HEIF photo with a gain map of ISO 21496-1: HdrGainMapHeif.cpp and GainMapMath.h
 #             with the FFmpeg of the tree for them (ff_heif: the dav1d of its recipe, HEVC, the HEIF demuxer) and
 #             libultrahdr's arithmetic (gainmapheif/gainmapheif_test.cpp: the formula against libultrahdr's, its
@@ -571,7 +572,7 @@ build() {
       upscaler_choice) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/upscalers/upscaler_choice_test.cpp -o $D/t ;;
       # (2.0) a JPEG photo with a gain map: HdrGainMap.cpp with the libultrahdr of its recipe (uhdr_host), the FFmpeg
       # of the bridge and the libjpeg-turbo of the build folder's toolchain
-      gainmap) $CXX ${WERR:-} $SAN -DHAVE_LIBULTRAHDR -I $X -isystem $FFB/include -isystem $UHDR/include \
+      gainmap|gainmaphr) $CXX ${WERR:-} $SAN -DHAVE_LIBULTRAHDR -I $X -isystem $FFB/include -isystem $UHDR/include \
                  -isystem $REGRESS_LE_BUILD/toolchain/include $S/gainmap/gainmap_test.cpp $X/pictures/HdrGainMap.cpp \
                  $X/pictures/HdrStill.cpp $UHDR/lib/libuhdr.a $REGRESS_LE_BUILD/toolchain/lib/libjpeg.a \
                  $FFB/lib/libswscale.a $FFB/lib/libavutil.a -lm -pthread -o $D/t ;;
@@ -1065,6 +1066,7 @@ run() {
       return $e ;;
     dvahead) $D/t $IN/windows-hashed.tsv $IN/windows-new-hashed.tsv ;;
     gainmapheif) $D/t $GMH_IN ;;
+    gainmaphr) $D/t headroom ;;
     dualmode-table) $D/t > $D/out.log 2>&1; grep -a '^table:' $D/out.log > $D/table.txt
       diff $H/ref/dualmode-table.txt $D/table.txt | grep '^[<>]' | sed 's/^/FAIL: table line differs: /' | head -n 2000
       echo "table: $(wc -l < $D/table.txt) lines, ref/dualmode-table.txt $(wc -l < $H/ref/dualmode-table.txt)"
@@ -1270,6 +1272,7 @@ pass_re() {
     guiinfo_src) echo '^GUIINFO-SRC PASSED$' ;;
     upscaler_choice) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
+    gainmaphr) echo '^GAINMAP-HEADROOM ALL PASSED$' ;;
     gainmap_src) echo '^GAINMAP-SRC PASSED$' ;;
     gainmapheif) echo '^GAINMAPHEIF-TEST ALL PASSED$' ;;
     gainmapheif_src) echo '^GAINMAPHEIF-SRC PASSED$' ;;
@@ -2201,8 +2204,8 @@ stage_gainmap() {
   else
     rg_item gainmap-licences-mutant PASSED "the recipe without Adobe's notice is caught:$r"
   fi
-  check gainmap gainmap_src
-  mutants gainmap gainmap_src
+  check gainmap gainmaphr gainmap_src
+  mutants gainmap gainmaphr gainmap_src
   mutants_clean
 }
 STAGES="$STAGES gainmap"

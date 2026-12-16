@@ -5,7 +5,8 @@
 # gainmap_src.py <Kodi tree>: a JPEG photo with a gain map in the slideshow, where gainmap_test.cpp cannot run it
 # (HdrPicture.cpp, Kodi's build): .jpg and .jpeg are looked at only where HDR10 goes out (the display takes it, HDR is on
 # in the settings) and Kodi has libultrahdr, before anything of the file is read or kept; their segments read in steps
-# of 64 KB up to 512 KB; the still made from DecodeToPq() with the file's orientation, and a photo whose still cannot be
+# of 64 KB up to 512 KB; the still made from DecodeToPq() for the display's headroom (DisplayHeadroom(), as for an AVIF
+# or a HEIF) with the file's orientation, and a photo whose still cannot be
 # made drawn by the slideshow (MarkFailed()); libultrahdr an optional dependency of GBM found by pkg-config, with
 # HAVE_LIBULTRAHDR, and HdrGainMap built with the pictures.
 # Prints FAIL lines and GAINMAP-SRC PASSED or FAILED (n) last.
@@ -62,10 +63,12 @@ need('constexpr size_t JPEG_STEP_BYTES = 64 * 1024;' in hp and 'constexpr size_t
      'if (!facts.jpeg || facts.complete || got < JPEG_STEP_BYTES)\n      break;' in rf,
      'the head of a JPEG is read in steps of 64 KB, up to its first scan or 512 KB')
 mk = body(hp, 'std::string MakeStillFile(')
-need(re.search(r'rendition\.reset\(HDRGAINMAP::DecodeToPq\(data\.data\(\), data\.size\(\), why\)\);\s*'
+need(re.search(r'if \(jpeg\)\s*\{\s*std::string why;\s*const double headroom = DisplayHeadroom\(\);\s*'
+               r'double weight = 1\.0;\s*'
+               r'rendition\.reset\(HDRGAINMAP::DecodeToPq\(data\.data\(\), data\.size\(\), headroom, why, &weight\)\);\s*'
                r'if \(!rendition\)\s*\{\s*CLog::Log\([^;]*;\s*return "";\s*\}\s*frame = rendition\.get\(\);', mk)
      is not None,
-     'the still of a JPEG is its HDR rendition, and none where it cannot be made')
+     'the still of a JPEG is its HDR rendition for the headroom of the display, and none where it cannot be made')
 need('orientation = HDRGAINMAP::ScanJpeg(data.data(), data.size()).orientation;' in mk and
      'options.orientation = orientation >= 1 && orientation <= 8 ? orientation : 1;' in mk,
      'the still of a JPEG takes the orientation of its EXIF')
