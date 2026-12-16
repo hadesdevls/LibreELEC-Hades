@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:49:30 +0000
+Subject: [PATCH] [Bluray] Read a disc's streams once for each clip
+
+Backport of xbmc/xbmc commit be625eae5d10 by 78andyp, from
+xbmc/xbmc#30513, unchanged.
+
+The disc cache kept the streams read from a playlist's clip files by
+playlist, so each playlist that plays a clip already read read it
+again. A disc's extras often play parts of one clip: a play-all and
+each of its parts, or a set of deleted scenes. The streams are now kept
+by the clip files they are read from: the first angle clip of the
+longest play item, and a 3D playlist's stereo clip, which is all they
+depend on. Playback's listings of a disc go through the same code.
+
+For the viewer: a disc's list of titles is read with fewer reads, above
+all on a network share. Nothing else changes.
+
+Tested: compiled with the flags of the image's build (with
+TestBlurayDiscCache.cpp, which the build does not run: it has no test
+binary); in a virtual machine, with the image's Kodi and with this
+series, a Blu-ray disc image whose playlists' streams are read through
+bluray:// to choose the title, played twice: the same title.
+---
+ xbmc/filesystem/BlurayDirectory.cpp          |  7 ++-
+ xbmc/filesystem/BlurayDiscCache.cpp          | 16 ++---
+ xbmc/filesystem/BlurayDiscCache.h            | 17 +++---
+ xbmc/filesystem/bluray/PlaylistStructure.h   | 19 ++++++
+ xbmc/filesystem/test/TestBlurayDiscCache.cpp | 64 ++++++++++++++++++++
+ 5 files changed, 105 insertions(+), 18 deletions(-)
+
+diff --git a/xbmc/filesystem/BlurayDirectory.cpp b/xbmc/filesystem/BlurayDirectory.cpp
+index 90a6863e797b81537ee6f73f40d0aaf42b97081f..aa4e44102251b9ba90861f0872cbed8f81ab5bc5 100644
+--- a/xbmc/filesystem/BlurayDirectory.cpp
++++ b/xbmc/filesystem/BlurayDirectory.cpp
+@@ -155,15 +155,16 @@ bool GetPlaylistInfoFromDisc(const CURL& url,
+   {
+     const std::string path{GetCachePath(url, realPath)};
+ 
+-    // Check cache
+-    if (!CServiceBroker::GetBlurayDiscCache()->GetPlaylistStreamInfo(path, playlist, streams))
++    // Read once for each clip, as the playlists of a disc's extras often play parts of one
++    const std::string clipFiles{GetStreamClipFiles(bpi)};
++    if (!CServiceBroker::GetBlurayDiscCache()->GetClipStreamInfo(path, clipFiles, streams))
+     {
+       // Retrieve from disc
+       if (!CM2TSParser::GetStreams(url, bpi, streams))
+         return false;
+ 
+       // Cache and return
+-      CServiceBroker::GetBlurayDiscCache()->SetPlaylistStreamInfo(path, playlist, streams);
++      CServiceBroker::GetBlurayDiscCache()->SetClipStreamInfo(path, clipFiles, streams);
+     }
+   }
+ 
+diff --git a/xbmc/filesystem/BlurayDiscCache.cpp b/xbmc/filesystem/BlurayDiscCache.cpp
+index 382ba75b45ea98d667f75e0bee0f2873a5168b33..b0b3d4186cbd0388cc360825c647d2d501c5c0fb 100644
+--- a/xbmc/filesystem/BlurayDiscCache.cpp
++++ b/xbmc/filesystem/BlurayDiscCache.cpp
+@@ -99,13 +99,13 @@ void CBlurayDiscCache::SetMaps(const std::string& path,
+   disc.mapsSet = true;
+ }
+ 
+-void CBlurayDiscCache::SetPlaylistStreamInfo(const std::string& path,
+-                                             unsigned int playlist,
+-                                             const StreamMap& streams)
++void CBlurayDiscCache::SetClipStreamInfo(const std::string& path,
++                                         const std::string& clipFiles,
++                                         const StreamMap& streams)
+ {
+   std::unique_lock lock(m_cs);
+ 
+-  FindOrCreate(path).streamMap[playlist] = streams;
++  FindOrCreate(path).streamMap[clipFiles] = streams;
+ }
+ 
+ void CBlurayDiscCache::SetMenuSupport(const std::string& path, bool menuSupport)
+@@ -156,15 +156,15 @@ bool CBlurayDiscCache::GetMaps(const std::string& path,
+   return false;
+ }
+ 
+-bool CBlurayDiscCache::GetPlaylistStreamInfo(const std::string& path,
+-                                             unsigned int playlist,
+-                                             StreamMap& streams) const
++bool CBlurayDiscCache::GetClipStreamInfo(const std::string& path,
++                                         const std::string& clipFiles,
++                                         StreamMap& streams) const
+ {
+   std::unique_lock lock(m_cs);
+ 
+   if (const Disc * disc{Find(path)}; disc)
+   {
+-    if (const auto& it{disc->streamMap.find(playlist)}; it != disc->streamMap.end())
++    if (const auto& it{disc->streamMap.find(clipFiles)}; it != disc->streamMap.end())
+     {
+       streams = it->second;
+       return true;
+diff --git a/xbmc/filesystem/BlurayDiscCache.h b/xbmc/filesystem/BlurayDiscCache.h
+index 4b9dccc63ae8c07da129b7294b6c5748ae553068..f16041f89be328e2b0efa82417705094a25198a4 100644
+--- a/xbmc/filesystem/BlurayDiscCache.h
++++ b/xbmc/filesystem/BlurayDiscCache.h
+@@ -30,7 +30,8 @@ struct Disc
+   XFILE::ClipMap clipMap;
+   CFileItemList itemMap;
+ 
+-  std::map<unsigned int, XFILE::StreamMap, std::less<>> streamMap;
++  //! By the clip files the streams are read from \sa XFILE::GetStreamClipFiles
++  std::map<std::string, XFILE::StreamMap, std::less<>> streamMap;
+ 
+   std::optional<bool> menuSupport;
+   std::optional<int> mainPlaylist;
+@@ -70,9 +71,11 @@ public:
+                const PlaylistMap& playlistmap,
+                const ClipMap& clipmap,
+                const CFileItemList& itemmap);
+-  void SetPlaylistStreamInfo(const std::string& path,
+-                             unsigned int playlist,
+-                             const StreamMap& streams);
++  //! The streams read from a playlist's clip files, for each playlist playing the same files
++  //! \param clipFiles as GetStreamClipFiles() names them
++  void SetClipStreamInfo(const std::string& path,
++                         const std::string& clipFiles,
++                         const StreamMap& streams);
+   void SetMenuSupport(const std::string& path, bool menuSupport);
+   void SetProject(const std::string& path, const ProjectInformation& project);
+   void SetMainPlaylist(const std::string& path, int mainPlaylist);
+@@ -86,9 +89,9 @@ public:
+                PlaylistMap& playlistmap,
+                ClipMap& clipmap,
+                CFileItemList& itemmap) const;
+-  bool GetPlaylistStreamInfo(const std::string& path,
+-                             unsigned int playlist,
+-                             StreamMap& streams) const;
++  bool GetClipStreamInfo(const std::string& path,
++                         const std::string& clipFiles,
++                         StreamMap& streams) const;
+ 
+   /*!
+    \brief Get whether this disc supports menus, if already determined.
+diff --git a/xbmc/filesystem/bluray/PlaylistStructure.h b/xbmc/filesystem/bluray/PlaylistStructure.h
+index a10fea5d5b7e5d0bb18c484f6826c7e703da805c..c13027e4c93da1c07dadb798f941cd936a7e5a4d 100644
+--- a/xbmc/filesystem/bluray/PlaylistStructure.h
++++ b/xbmc/filesystem/bluray/PlaylistStructure.h
+@@ -71,4 +71,23 @@ inline const ClipInformation* GetLongestPlayItemClip(const BlurayPlaylistInforma
+ 
+   return &playItem->angleClips.front();
+ }
++
++// The clip files a playlist's streams are read from (CM2TSParser::GetStreams()): the first angle
++// clip of its longest play item and, where it has one, its first stereo clip. Playlists playing the
++// same files have the same streams. Empty if the playlist has no such clip.
++inline std::string GetStreamClipFiles(const BlurayPlaylistInformation& playlist)
++{
++  const ClipInformation* clip{GetLongestPlayItemClip(playlist)};
++  if (!clip)
++    return {};
++
++  std::string files{std::to_string(clip->clip) + "." + clip->codec};
++  if (!playlist.extensionSubPlayItems.empty() &&
++      !playlist.extensionSubPlayItems.front().clips.empty())
++  {
++    const ClipInformation& stereo{playlist.extensionSubPlayItems.front().clips.front()};
++    files += "+" + std::to_string(stereo.clip) + "." + stereo.codec;
++  }
++  return files;
++}
+ } // namespace XFILE
+diff --git a/xbmc/filesystem/test/TestBlurayDiscCache.cpp b/xbmc/filesystem/test/TestBlurayDiscCache.cpp
+index 3ff7742a5b6bb88836d28c9512cc31f5ee8a1889..1ec220cb408317710496fc7e290b68cb45a8b605 100644
+--- a/xbmc/filesystem/test/TestBlurayDiscCache.cpp
++++ b/xbmc/filesystem/test/TestBlurayDiscCache.cpp
+@@ -12,10 +12,16 @@
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "filesystem/bluray/M2TSParser.h"
++#include "filesystem/bluray/PlaylistStructure.h"
+ #include "utils/URIUtils.h"
+ 
++#include <chrono>
+ #include <memory>
++#include <optional>
+ #include <string>
++#include <utility>
++#include <vector>
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -31,8 +37,66 @@ void WriteIndex(const std::string& disc, const std::string& content)
+   ASSERT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(disc, "BDMV", "index.bdmv"), true));
+   ASSERT_EQ(file.Write(content.data(), content.size()), static_cast<ssize_t>(content.size()));
+ }
++
++//! A playlist playing each clip for as long as given, in turn, and a 3D one's stereo clip
++BlurayPlaylistInformation Playlist(
++    const std::vector<std::pair<unsigned int, std::chrono::milliseconds>>& clips,
++    std::optional<unsigned int> stereoClip = {})
++{
++  BlurayPlaylistInformation playlist;
++  std::chrono::milliseconds time{0};
++  for (const auto& [clip, duration] : clips)
++  {
++    PlayItemInformation playItem;
++    playItem.inTime = time;
++    playItem.outTime = time + duration;
++    time += duration;
++    playItem.angleClips.emplace_back(clip, "M2TS");
++    playlist.playItems.push_back(std::move(playItem));
++  }
++  if (stereoClip)
++  {
++    SubPlayItemInformation subPlayItem;
++    subPlayItem.clips.emplace_back(*stereoClip, "M2TS");
++    playlist.extensionSubPlayItems.push_back(std::move(subPlayItem));
++  }
++  return playlist;
++}
+ } // namespace
+ 
++using namespace std::chrono_literals;
++
++// A playlist's streams are named by the clip files they are read from: its longest clip, and a 3D
++// playlist's stereo clip too
++TEST(TestBlurayDiscCache, GetStreamClipFiles_NamesTheLongestClipAndAStereoClip)
++{
++  const std::string part{GetStreamClipFiles(Playlist({{848, 10min}}))};
++  EXPECT_EQ(part, GetStreamClipFiles(Playlist({{847, 1min}, {848, 30min}})));
++  EXPECT_NE(part, GetStreamClipFiles(Playlist({{848, 10min}}, 849)));
++  EXPECT_NE(part, GetStreamClipFiles(Playlist({{855, 10min}})));
++  EXPECT_EQ("", GetStreamClipFiles(BlurayPlaylistInformation{}));
++}
++
++// The streams read for one playlist serve each playlist playing the same clip files, as the
++// playlists of a disc's extras often play parts of one clip, and go with the disc
++TEST(TestBlurayDiscCache, ClipStreamInfo_ServesEachPlaylistPlayingTheSameFiles)
++{
++  CBlurayDiscCache cache;
++  StreamMap streams;
++  streams.emplace(0x1011, std::make_shared<TSVideoStreamInfo>());
++  cache.SetClipStreamInfo(DISC, GetStreamClipFiles(Playlist({{848, 10min}})), streams);
++
++  StreamMap found;
++  EXPECT_TRUE(cache.GetClipStreamInfo(
++      DISC, GetStreamClipFiles(Playlist({{847, 1min}, {848, 30min}})), found));
++  EXPECT_EQ(1U, found.size());
++  EXPECT_FALSE(
++      cache.GetClipStreamInfo(DISC, GetStreamClipFiles(Playlist({{848, 10min}}, 849)), found));
++
++  cache.ClearDisc(DISC);
++  EXPECT_FALSE(cache.GetClipStreamInfo(DISC, GetStreamClipFiles(Playlist({{848, 10min}})), found));
++}
++
+ // A disc in a drive is probed for its name before it is ever listed, so the probe records which
+ // disc its name came from too. Eg. a removable drive holding a disc folder, replaced by another
+ // under the same drive letter.

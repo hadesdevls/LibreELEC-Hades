@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:49:30 +0000
+Subject: [PATCH] [UDF] Mount an image without holding up the mounts of others
+
+Backport of xbmc/xbmc commit ea8e5c665f53 by 78andyp, from
+xbmc/xbmc#30513, adapted to this tree.
+
+Getting an image's volume held the lock on the shared mounts while it
+mounted the image, which reads the volume: over a network, about 135 ms
+for each disc. Any other thread opening a file or listing a folder of
+another image without a live mount waited for it, so a library scan
+reading one image held up the playback or browsing of another, and the
+other way round. The image is now mounted without the lock, which is
+taken again to record the mount. An image that another thread mounted
+meanwhile is shared, and the second mount let go of (outside the lock).
+
+Adapted: in this tree CUDFContext::Get() also takes back the volume
+kept for a minute after its last reader (an image that is not on a
+local disk). That stays in the first part under the lock, before the
+mount, as it was. TestUDFContext.cpp is added to the tests by itself:
+TestUDFBlockInput.cpp, of the read-ahead of xbmc/xbmc#29894, is not in
+this tree, which reads an image ahead in its own way.
+
+For the viewer: browsing or playing one disc image no longer waits for
+a scan that mounts another one.
+
+Tested: compiled with the flags of the image's build (TestUDFContext.cpp
+too, which the build does not run: it has no test binary); in a virtual
+machine, with the image's Kodi and with this series, a Blu-ray disc
+image (UDF) listed and played twice: the same folder and the same
+title. Two threads mounting one image at once were not seen there.
+---
+ xbmc/filesystem/UDFContext.cpp          | 61 +++++++++++++++----------
+ xbmc/filesystem/test/CMakeLists.txt     |  4 ++
+ xbmc/filesystem/test/TestUDFContext.cpp | 49 ++++++++++++++++++++
+ 3 files changed, 90 insertions(+), 24 deletions(-)
+ create mode 100644 xbmc/filesystem/test/TestUDFContext.cpp
+
+diff --git a/xbmc/filesystem/UDFContext.cpp b/xbmc/filesystem/UDFContext.cpp
+index 0cfa52eff905538db6e3eca871d92e3506388258..5e8456f3985f8d20af215d8b428bf1f7620aa96e 100644
+--- a/xbmc/filesystem/UDFContext.cpp
++++ b/xbmc/filesystem/UDFContext.cpp
+@@ -100,34 +100,37 @@ void CUDFContext::Release(CUDFContext* context)
+ 
+ std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
+ {
+-  std::unique_lock lock(g_mountLock);
+-
+-  if (const auto it{g_mounts.find(image)}; it != g_mounts.end())
+   {
+-    if (std::shared_ptr<CUDFContext> context{it->second.lock()}; context)
++    std::unique_lock lock(g_mountLock);
++    if (const auto it{g_mounts.find(image)}; it != g_mounts.end())
++    {
++      if (std::shared_ptr<CUDFContext> context{it->second.lock()}; context)
++        return context;
++
++      g_mounts.erase(it);
++    }
++
++    // Hades: the volume kept after its last reader, taken again (KEEP_IDLE); one that is too old,
++    // or of another image, goes
++    if (g_idle && std::chrono::steady_clock::now() - g_idleSince > KEEP_IDLE)
++      g_idle.reset();
++    if (g_idle && g_idleImage == image)
++    {
++      std::shared_ptr<CUDFContext> context{g_idle.release(), &CUDFContext::Release};
++      context->m_reuses++;
++      CLog::Log(LOGINFO,
++                "CUDFContext: the volume of the disc image {} was still mounted: taken again "
++                "without reading it from the image ({} time(s))",
++                URIUtils::IsInternetStream(image) ? CHttpSourceMemory::ShortForLog(image)
++                                                  : CURL::GetRedacted(image),
++                context->m_reuses);
++      g_mounts[image] = context;
+       return context;
+-
+-    g_mounts.erase(it);
+-  }
+-
+-  // Hades: the volume kept after its last reader, taken again (KEEP_IDLE); one that is too old,
+-  // or of another image, goes
+-  if (g_idle && std::chrono::steady_clock::now() - g_idleSince > KEEP_IDLE)
+-    g_idle.reset();
+-  if (g_idle && g_idleImage == image)
+-  {
+-    std::shared_ptr<CUDFContext> context{g_idle.release(), &CUDFContext::Release};
+-    context->m_reuses++;
+-    CLog::Log(LOGINFO,
+-              "CUDFContext: the volume of the disc image {} was still mounted: taken again "
+-              "without reading it from the image ({} time(s))",
+-              URIUtils::IsInternetStream(image) ? CHttpSourceMemory::ShortForLog(image)
+-                                                : CURL::GetRedacted(image),
+-              context->m_reuses);
+-    g_mounts[image] = context;
+-    return context;
++    }
+   }
+ 
++  // Mounting reads the volume, which over a network takes long enough to hold up the mounts of
++  // other images, so it is done without the lock.
+   // Cannot use make_shared as the constructor is private
+   std::unique_ptr<CUDFContext> mounted{new CUDFContext()};
+   if (!mounted->Mount(image))
+@@ -135,6 +138,16 @@ std::shared_ptr<CUDFContext> CUDFContext::Get(const std::string& image)
+   mounted->m_image = image;
+   mounted->m_keepIdle = !URIUtils::IsHD(image);
+ 
++  std::unique_lock lock(g_mountLock);
++
++  // One mounted meanwhile is shared, and this one let go of (after the lock, as it is declared
++  // before it)
++  if (const auto it{g_mounts.find(image)}; it != g_mounts.end())
++  {
++    if (std::shared_ptr<CUDFContext> other{it->second.lock()}; other)
++      return other;
++  }
++
+   // One line per mount, so a run of reads that is sharing one mount is distinguishable from one
+   // that is re-mounting for every file
+   CLog::LogF(LOGDEBUG, "Mounted UDF volume of {}", CURL::GetRedacted(image));
+diff --git a/xbmc/filesystem/test/CMakeLists.txt b/xbmc/filesystem/test/CMakeLists.txt
+index 6de7fba4b47484d30fac693e678b1f82203bf414..137704067e8b213f313598c47a20680f8e5e56d5 100644
+--- a/xbmc/filesystem/test/CMakeLists.txt
++++ b/xbmc/filesystem/test/CMakeLists.txt
+@@ -18,6 +18,10 @@ if(TARGET ${APP_NAME_LC}::Bluray)
+                       TestStreamParser.cpp)
+ endif()
+ 
++if(TARGET ${APP_NAME_LC}::Udfread)
++  list(APPEND SOURCES TestUDFContext.cpp)
++endif()
++
+ if(TARGET ${APP_NAME_LC}::MicroHttpd)
+   list(APPEND SOURCES TestHTTPDirectory.cpp
+                       TestCurlHttpClientNetwork.cpp)
+diff --git a/xbmc/filesystem/test/TestUDFContext.cpp b/xbmc/filesystem/test/TestUDFContext.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..26f3a328e1665121ff9e1dd8c861c021a53fb913
+--- /dev/null
++++ b/xbmc/filesystem/test/TestUDFContext.cpp
+@@ -0,0 +1,49 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "filesystem/UDFContext.h"
++#include "test/TestUtils.h"
++
++#include <future>
++#include <memory>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace XFILE;
++
++// An image is mounted without holding up the mounts of others, so threads asking for it at once may
++// each mount it, and still all get the one volume
++TEST(TestUDFContext, AnImageAskedForByThreadsAtOnceIsOneVolume)
++{
++  const std::string image{XBMC_REF_FILE_PATH(
++      "xbmc/video/test/testdata/moviestack_blurayiso/Movie_(2001)/Movie_(2001)_part1.iso")};
++  constexpr size_t count{8};
++  std::promise<void> go;
++  const std::shared_future<void> started{go.get_future().share()};
++  std::vector<std::shared_ptr<CUDFContext>> volumes(count);
++  std::vector<std::thread> threads;
++  for (size_t i = 0; i < count; ++i)
++  {
++    threads.emplace_back(
++        [&volumes, &image, started, i]
++        {
++          started.wait();
++          volumes[i] = CUDFContext::Get(image);
++        });
++  }
++  go.set_value();
++  for (std::thread& thread : threads)
++    thread.join();
++
++  ASSERT_NE(nullptr, volumes[0]);
++  for (const std::shared_ptr<CUDFContext>& volume : volumes)
++    EXPECT_EQ(volumes[0], volume);
++}

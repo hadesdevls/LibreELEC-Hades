@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:49:30 +0000
+Subject: [PATCH] [Bluray] Log no error for a folder a disc needn't have
+
+Backport of xbmc/xbmc commit 645b2f05bebf by 78andyp, from
+xbmc/xbmc#30513, adapted to this tree.
+
+libbluray looks in folders a disc needn't have, BDMV/META/DL and
+BDMV/META/TN, for the disc's names and thumbnails. Listing one that
+isn't there logged an error, after which the callback said, at debug
+level, that the folder was missing. The callback now looks for those two
+folders first, on the disc rather than in the directory cache, which can
+hold an older listing of BDMV/META, and opens a missing one as no
+folder, logged at debug level. Other folders are listed without looking,
+as looking can itself list a folder: a disc image's is listed to say
+that it is there. A folder in an archive is listed as it was, as a
+zip's folder doesn't say that it is there.
+
+Adapted: in this tree the callback first finds the folder inside the
+disc (InsideDisc(), which gives the path that is opened and refuses one
+that leaves the disc), so the look is made on that path, after it. A
+missing folder of a disc in a local folder already ends there. The
+tests of the callback are added to TestBlurayDirectory.cpp with the
+headers they need here.
+
+For the viewer: the log no longer carries an error for every disc
+without names or thumbnails. Nothing else changes.
+
+Tested: compiled with the flags of the image's build (with the tests,
+which the build does not run: it has no test binary); in a virtual
+machine, with the image's Kodi and with this series, a Blu-ray disc
+image without BDMV/META listed and played twice: the 6 errors for
+BDMV/META/DL and BDMV/META/TN (two folders, each time the disc is
+opened) are gone, and the folders are logged as missing at debug level.
+---
+ xbmc/filesystem/BlurayCallback.cpp           |  26 ++++-
+ xbmc/filesystem/test/TestBlurayDirectory.cpp | 113 +++++++++++++++++++
+ 2 files changed, 136 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/filesystem/BlurayCallback.cpp b/xbmc/filesystem/BlurayCallback.cpp
+index 1fc8d6b69d2e92428ca044f6c4b7ed5cf1131032..336c38987b6a134de8a7fe9baf89668a62b99b3a 100644
+--- a/xbmc/filesystem/BlurayCallback.cpp
++++ b/xbmc/filesystem/BlurayCallback.cpp
+@@ -15,11 +15,14 @@
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <cstdlib>
+ #include <memory>
++#include <string>
+ #include <string_view>
+ 
+ using namespace XFILE;
+@@ -32,6 +35,13 @@ struct SDirState
+ 
+ namespace
+ {
++//! Whether libbluray looks in the folder for what a disc needn't have: its names and thumbnails
++bool IsOptionalFolder(std::string relPath)
++{
++  std::ranges::replace(relPath, '\\', '/');
++  return StringUtils::StartsWithNoCase(relPath, "BDMV/META/");
++}
++
+ // Hades: the real path of a local file or folder, empty when it is not there or not local
+ std::string RealLocalPath(const std::string& path)
+ {
+@@ -119,12 +129,22 @@ BD_DIR_H* CBlurayCallback::dir_open(void *handle, const char* rel_path)
+   if (!InsideDisc(*strBasePath, strDirname, strOpen))
+     return nullptr;
+ 
++  // libbluray looks in folders a disc needn't have (BDMV/META/DL, BDMV/META/TN), so one missing is
++  // no error to log, as listing it would. Only those are looked for first, as looking can itself
++  // list a folder (a disc image's), and not in the directory cache, which can hold an older listing
++  // of BDMV/META. A folder in an archive is listed as it was, as it may not say that it is there:
++  // a zip's doesn't. (Hades: a missing one in a local folder already ends in InsideDisc().)
++  if (IsOptionalFolder(strRelPath) && !URIUtils::IsInArchive(strOpen) &&
++      !CDirectory::Exists(strOpen, false))
++  {
++    CLog::Log(LOGDEBUG, "CBlurayCallback - No dir {}", CURL::GetRedacted(strDirname));
++    return nullptr;
++  }
++
+   SDirState *st = new SDirState();
+   if (!CDirectory::GetDirectory(strOpen, st->list, "", DIR_FLAG_DEFAULTS))
+   {
+-    if (!CFile::Exists(strDirname))
+-      CLog::Log(LOGDEBUG, "CBlurayCallback - Error opening dir! ({})",
+-                CURL::GetRedacted(strDirname));
++    CLog::Log(LOGDEBUG, "CBlurayCallback - Error opening dir! ({})", CURL::GetRedacted(strDirname));
+     delete st;
+     return nullptr;
+   }
+diff --git a/xbmc/filesystem/test/TestBlurayDirectory.cpp b/xbmc/filesystem/test/TestBlurayDirectory.cpp
+index 836396bb849ab5804050888407fa7101ce8b2a28..5ae1e57e38613407f7ecb05f516862d33d471b23 100644
+--- a/xbmc/filesystem/test/TestBlurayDirectory.cpp
++++ b/xbmc/filesystem/test/TestBlurayDirectory.cpp
+@@ -10,12 +10,15 @@
+ #include "FileItemList.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "filesystem/BlurayCallback.h"
+ #include "filesystem/BlurayDirectory.h"
+ #include "filesystem/BlurayDiscCache.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/DirectoryCache.h"
+ #include "filesystem/DiscDirectoryHelper.h"
+ #include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "filesystem/ZipManager.h"
+ #include "test/TestUtils.h"
+ #include "utils/LanguageTag.h"
+ #include "utils/URIUtils.h"
+@@ -453,3 +456,113 @@ TEST_F(TestBlurayDirectory, GetPlaylists_IgnoresOtherFilesNamedAfterAPlaylist)
+   ASSERT_EQ(items.Size(), 1);
+   EXPECT_EQ(items[0]->GetProperty("bluray_playlist").asInteger(), 888);
+ }
++
++// libbluray looks in folders a disc needn't have: one missing is opened as no folder, and one there
++// is listed
++TEST(TestBlurayCallback, AFolderADiscDoesNotHaveIsNoFolder)
++{
++  const std::string disc{
++      CSpecialProtocol::TranslatePath("special://temp/TestBlurayCallback/Disc/")};
++  CDirectory::RemoveRecursive(disc);
++  const std::string library{URIUtils::AddFileToFolder(disc, "BDMV", "META", "DL")};
++  ASSERT_TRUE(CDirectory::Create(URIUtils::AddFileToFolder(disc, "BDMV")));
++  ASSERT_TRUE(CDirectory::Create(URIUtils::AddFileToFolder(disc, "BDMV", "META")));
++  ASSERT_TRUE(CDirectory::Create(library));
++  {
++    CFile file;
++    ASSERT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(library, "bdmt_eng.xml"), true));
++  }
++
++  std::string base{disc};
++  BD_DIR_H* const listed{CBlurayCallback::dir_open(&base, "BDMV/META/DL")};
++  BD_DIR_H* const missing{CBlurayCallback::dir_open(&base, "BDMV/META/TN")};
++  std::string name;
++  if (listed)
++  {
++    BD_DIRENT entry;
++    if (listed->read(listed, &entry) == 0)
++      name = entry.d_name;
++    listed->close(listed);
++  }
++  CDirectory::RemoveRecursive(disc);
++
++  ASSERT_NE(nullptr, listed);
++  EXPECT_EQ("bdmt_eng.xml", name);
++  EXPECT_EQ(nullptr, missing);
++}
++
++// A folder made after the directory cache took its parent's listing is looked for on the disc
++TEST(TestBlurayCallback, AFolderMadeAfterItsParentWasListedIsListed)
++{
++  const std::string disc{
++      CSpecialProtocol::TranslatePath("special://temp/TestBlurayCallback/Later/")};
++  CDirectory::RemoveRecursive(disc);
++  const std::string meta{URIUtils::AddFileToFolder(disc, "BDMV", "META")};
++  ASSERT_TRUE(CDirectory::Create(URIUtils::AddFileToFolder(disc, "BDMV")));
++  ASSERT_TRUE(CDirectory::Create(meta));
++  CFileItemList before;
++  ASSERT_TRUE(CDirectory::GetDirectory(meta, before, "", DIR_FLAG_DEFAULTS));
++  const std::string library{URIUtils::AddFileToFolder(meta, "DL")};
++  ASSERT_TRUE(CDirectory::Create(library));
++  {
++    CFile file;
++    ASSERT_TRUE(file.OpenForWrite(URIUtils::AddFileToFolder(library, "bdmt_eng.xml"), true));
++  }
++
++  std::string base{disc};
++  BD_DIR_H* const listed{CBlurayCallback::dir_open(&base, "BDMV/META/DL")};
++  std::string name;
++  if (listed)
++  {
++    BD_DIRENT entry;
++    if (listed->read(listed, &entry) == 0)
++      name = entry.d_name;
++    listed->close(listed);
++  }
++  CDirectory::RemoveRecursive(disc);
++  g_directoryCache.Clear();
++
++  ASSERT_NE(nullptr, listed);
++  EXPECT_EQ("bdmt_eng.xml", name);
++}
++
++// A folder in a zip says that it is there only once the directory cache holds its parent's listing,
++// so one a disc needn't have, in a zip, is listed without asking
++TEST(TestBlurayCallback, AFolderOfADiscInAZipIsListed)
++{
++  //! A zip holding a disc's BDMV/META/DL/bdmt_eng.xml, empty, stored
++  constexpr unsigned char DISC_ZIP[] = {
++      0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x5c, 0x00,
++      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00,
++      0x42, 0x44, 0x4d, 0x56, 0x2f, 0x4d, 0x45, 0x54, 0x41, 0x2f, 0x44, 0x4c, 0x2f, 0x62, 0x64,
++      0x6d, 0x74, 0x5f, 0x65, 0x6e, 0x67, 0x2e, 0x78, 0x6d, 0x6c, 0x50, 0x4b, 0x01, 0x02, 0x14,
++      0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x5c, 0x00, 0x00, 0x00, 0x00,
++      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++      0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x42, 0x44, 0x4d, 0x56,
++      0x2f, 0x4d, 0x45, 0x54, 0x41, 0x2f, 0x44, 0x4c, 0x2f, 0x62, 0x64, 0x6d, 0x74, 0x5f, 0x65,
++      0x6e, 0x67, 0x2e, 0x78, 0x6d, 0x6c, 0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0x01,
++      0x00, 0x01, 0x00, 0x47, 0x00, 0x00, 0x00, 0x37, 0x00, 0x00, 0x00, 0x00, 0x00};
++  const std::string zip{CSpecialProtocol::TranslatePath("special://temp/TestBlurayCallback.zip")};
++  {
++    CFile file;
++    ASSERT_TRUE(file.OpenForWrite(zip, true));
++    ASSERT_EQ(static_cast<ssize_t>(sizeof(DISC_ZIP)), file.Write(DISC_ZIP, sizeof(DISC_ZIP)));
++  }
++  std::string base{URIUtils::CreateArchivePath("zip", CURL{zip}).Get()};
++  g_directoryCache.Clear();
++
++  BD_DIR_H* const listed{CBlurayCallback::dir_open(&base, "BDMV/META/DL")};
++  std::string name;
++  if (listed)
++  {
++    BD_DIRENT entry;
++    if (listed->read(listed, &entry) == 0)
++      name = entry.d_name;
++    listed->close(listed);
++  }
++  g_ZipManager.release(base);
++  CFile::Delete(zip);
++
++  ASSERT_NE(nullptr, listed);
++  EXPECT_EQ("bdmt_eng.xml", name);
++}
