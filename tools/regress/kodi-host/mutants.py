@@ -29,6 +29,7 @@ STAY = '  return screen && chosen && SameTiming(*screen, *chosen);'
 VS = 'xbmc/windowing/VideoSizeMode.h'
 KODI_OFFERED = '  return choice != OutputChoice::KODI || !BaseLayerIsNoPicture(profile, compatibility);'
 CS = 'xbmc/cores/VideoPlayer/VideoRenderers/ChromaStepDown.h'
+GC = 'xbmc/guilib/guiinfo/GUIControlsGUIInfo.cpp'
 CD = 'tools/dvbridge/dvbridge_gl_pack.c'
 CF = 'system/shaders/GLES/2.0/gles_yuv2rgb_chroma.frag'
 CB = 'system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag'
@@ -3930,4 +3931,63 @@ MUTANTS = [
       [('  if (!S_ISREG(before.st_mode))\n    return refuse(Refusal::NOT_REGULAR, "not a regular file");\n', ''),
        ('  if (fstat(fd, &now) != 0 || !S_ISREG(now.st_mode) || now.st_dev != before.st_dev ||',
         '  if (fstat(fd, &now) != 0 || now.st_dev != before.st_dev ||')], {'profilesio': 3}),
+    # ---- (2.0) the infos read on other threads with the frame move guard held (guiinfo_src.py): an info of the
+    # controls not let through, a function of the controls without the guard, a read of the display, a focused item
+    # of a container and a Home window property read without it, a Python thread that keeps its interpreter lock
+    # while it waits for the guard, and the main thread that keeps the guard while it waits for a script to stop or
+    # for the writer of a setting
+    m('guiinfo-controls-info-not-listed', GC,
+      [('  switch (info)\n'
+        '  {\n'
+        '    case CONTAINER_FOLDERPATH:\n',
+        '  switch (info)\n'
+        '  {\n')],
+      {'guiinfo_src': 1}),
+    m('guiinfo-controls-bool-not-held', GC,
+      [('                                  const CGUIInfo& info) const\n'
+        '{\n'
+        '  // Hades: another thread reads only the infos of this provider, with the windows held\n'
+        '  // (CGUIInfoWindowsLock); any other it passes on at once, as the switch below does\n'
+        '  const bool otherThread = CGUIInfoWindowsLock::Needed();\n'
+        '  if (otherThread && !IsWindowsInfo(info.GetInfo()))\n'
+        '    return false;\n'
+        '  const CGUIInfoWindowsLock windowsLock(otherThread);\n',
+        '                                  const CGUIInfo& info) const\n'
+        '{\n'
+        '  // Hades: another thread reads only the infos of this provider, with the windows held\n'
+        '  // (CGUIInfoWindowsLock); any other it passes on at once, as the switch below does\n'
+        '  const bool otherThread = CGUIInfoWindowsLock::Needed();\n'
+        '  if (otherThread && !IsWindowsInfo(info.GetInfo()))\n'
+        '    return false;\n')],
+      {'guiinfo_src': 1}),
+    m('guiinfo-display-not-held', 'xbmc/guilib/guiinfo/SystemGUIInfo.cpp',
+      [('      const CGUIInfoWindowsLock windowsLock;\n'
+        '      value = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo().strMode;\n',
+        '      value = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo().strMode;\n')],
+      {'guiinfo_src': 1}),
+    m('guiinfo-container-item-not-held', 'xbmc/GUIInfoManager.cpp',
+      [('                windowsLock.emplace();\n',
+        '')],
+      {'guiinfo_src': 1}),
+    m('guiinfo-home-property-not-held', 'xbmc/guilib/guiinfo/PlayerGUIInfo.cpp',
+      [('std::string HadesProperty(const char* key)\n'
+        '{\n'
+        '  // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)\n'
+        '  const CGUIInfoWindowsLock windowsLock;\n',
+        'std::string HadesProperty(const char* key)\n'
+        '{\n')],
+      {'guiinfo_src': 1}),
+    m('guiinfo-python-keeps-its-lock', 'xbmc/application/Application.cpp',
+      [('  m_languageHook = XBMCAddon::LanguageHook::GetLanguageHook();\n',
+        '  m_languageHook = nullptr;\n')],
+      {'guiinfo_src': 1}),
+    m('guiinfo-stop-keeps-the-guard', 'xbmc/interfaces/python/PythonInvoker.cpp',
+      [('      const CFrameMoveGuardExit letOthersIn;\n'
+        '      return m_stoppedEvent.Wait(15ms);\n',
+        '      return m_stoppedEvent.Wait(15ms);\n')],
+      {'guiinfo_src': 1}),
+    m('guiinfo-writer-wait-keeps-the-guard', 'xbmc/settings/SettingsBase.cpp',
+      [('    const CFrameMoveGuardExit letOthersIn;\n',
+        '')],
+      {'guiinfo_src': 1}),
 ]

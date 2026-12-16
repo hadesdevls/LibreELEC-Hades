@@ -273,6 +273,13 @@
 #             polls of address 1 timing out, and a hot plug after which another device holds it. With every patch
 #             each one must end with libCEC on the kernel's address, every key of the TV given to the client and no
 #             message refused; without libcec-9017 the last two must fail and the first two pass
+#   guiinfo   (2.0) the infos read on other threads (an add-on, JSON-RPC, a job) with the frame move guard held
+#             where they read the windows, the controls, the focused item or the display, in the source
+#             (guiinfo/guiinfo_src.py: every info of the controls provider in IsWindowsInfo() and its three
+#             functions held from their start; every read of the interface in the other providers and in
+#             CGUIInfoManager after the guard; the interpreter lock of a Python thread let go while it waits for the
+#             guard; the main thread letting others in while it waits for a script or for the writer of a
+#             setting), with its mutants; tools/regress/conc/guiinfo.sh runs the reads with ThreadSanitizer
 #   upscalers (2.0) ArtCNN C4F16, the upscaler for animation made from the compute passes that ArtCNN publishes, in
 #             the source (upscalers/artcnn_src.py: the original of v1.6.2, the shader that the tool of
 #             tools/dvbridge/artcnn makes again from it byte for byte, the tool that stops on a line it does not
@@ -487,6 +494,7 @@ build() {
       artcnn_src) cp $S/upscalers/artcnn_src.py $D/t ;;
       upscaler_src) cp $S/upscalers/upscaler_src.py $D/t ;;
       upscaledv_src) cp $S/upscalers/upscaledv_src.py $D/t ;;
+      guiinfo_src) cp $S/guiinfo/guiinfo_src.py $D/t ;;
       upscaler_choice) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/upscalers/upscaler_choice_test.cpp -o $D/t ;;
       # (2.0) a JPEG photo with a gain map: HdrGainMap.cpp with the libultrahdr of its recipe (uhdr_host), the FFmpeg
       # of the bridge and the libjpeg-turbo of the build folder's toolchain
@@ -988,6 +996,7 @@ run() {
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src) $RG_PY $D/t $K ;;
     bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
+    guiinfo_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     scopes_gl) timeout 900 $D/t ;;
@@ -1117,6 +1126,7 @@ pass_re() {
     upscaler_src) echo '^UPSCALER-SRC PASSED$' ;;
     upscaledv_src) echo '^UPSCALEDV-SRC PASSED$' ;;
     declares_src) echo '^DECLARES-SRC PASSED$' ;;
+    guiinfo_src) echo '^GUIINFO-SRC PASSED$' ;;
     upscaler_choice) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
     gainmap_src) echo '^GAINMAP-SRC PASSED$' ;;
@@ -2050,5 +2060,13 @@ stage_converter() {
   mutants_clean
 }
 STAGES="$STAGES converter"
+
+# (2.0) the infos read on other threads with the frame move guard held, in the source (guiinfo/guiinfo_src.py)
+stage_guiinfo() {
+  check guiinfo_src
+  mutants guiinfo_src
+  mutants_clean
+}
+STAGES="$STAGES guiinfo"
 
 rg_main "$STAGES" "$@"
