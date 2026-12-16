@@ -96,7 +96,10 @@
 #             setting, the window system, the renderer, the shaders and the Signal row); (2.0, #40) subtitles in
 #             films with black bars, one setting for the two of 1.3.2, and its margin from the bars
 #             (subtitle_bars_mode_test.cpp: SubtitleBars.h and the take-over of the two booleans;
-#             subtitle_bars_src.py: the settings, the take-overs, the renderers, the reset and the strings)
+#             subtitle_bars_src.py: the settings, the take-overs, the renderers, the reset and the strings); (2.0)
+#             passthrough proposed from what the receiver or TV declares (passthrough_proposal_test.py,
+#             LibreELEC-settings-9252, with stand-ins for Kodi and a made-up /proc/asound; and the same with 9252
+#             reversed, which must fail)
 #   overlay   the GL matrix stacks: no function of Kodi pops a level that it did not push (overlay/matrix_balance.py)
 #   chroma    the chroma of the 4:2:0 pictures that Kodi's GLES renderer draws itself: the siting and the
 #             step-down of its filter (chroma_step_test.cpp: ChromaStepDown.h), and Kodi's YUV shaders of the tree
@@ -1344,6 +1347,24 @@ PY
       rg_item drivers-settings.without-9251 FAILED "it passes without 9251"
   else rg_item drivers-settings.without-9251 FAILED "9251 does not reverse"; fi
   rg_rm $S/without-9251
+  # (2.0) passthrough proposed from what the receiver or TV declares, never switched on by itself (hades_check.py,
+  # hades_check_ui.py and service.py of LibreELEC-settings-9252, with stand-ins for Kodi and a made-up /proc/asound:
+  # asked once for each device, only the chimes of what is proposed, only what was heard switched on), and the same
+  # with 9252 reversed, which must fail
+  L=$RG_W/logs/passthrough-proposal.log
+  rg_log "$L" $RG_PY $H/ux/passthrough_proposal_test.py $S/src
+  rg_item passthrough-proposal "$(rg_say "$(rg_pass "$L" '^ALL PASSED$')")" "$(rg_rest "$(rg_pass "$L" '^ALL PASSED$')") ($(grep -c '^ok:' $L) ok)"
+  rg_fresh $S/without-9252 && cp -a $S/src/. $S/without-9252/
+  L=$RG_W/logs/passthrough-proposal.without-9252.log
+  for later in $(settings_after 9252); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9252 < "$later" || rg_item passthrough-proposal.without-9252 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9252 < "$(ls $S/le/$P/patches/LibreELEC-settings-9252-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/passthrough_proposal_test.py $S/without-9252
+    [ "$(rg_exit $L)" != 0 ] && rg_item passthrough-proposal.without-9252 PASSED "it fails without 9252: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
+      rg_item passthrough-proposal.without-9252 FAILED "it passes without 9252"
+  else rg_item passthrough-proposal.without-9252 FAILED "9252 does not reverse"; fi
+  rg_rm $S/without-9252
 }
 # the GL matrix stacks (CMatrixGLStack): every C++ source of the tree, no function pops a level that it did not push
 # (a Pop() on a level pushed by a caller restores the caller's matrix in the middle of its drawing); and a copy of the
