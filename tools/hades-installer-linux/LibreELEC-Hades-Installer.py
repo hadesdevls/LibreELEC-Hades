@@ -5513,12 +5513,38 @@ def part_is(part, d):
         os.close(fd)
 
 
+def mounts_in(path, mountinfo='/proc/self/mountinfo'):
+    '''The mount points that are path or inside it (mountinfo).'''
+    out = []
+    for line in _read(mountinfo).splitlines():
+        a = line.partition(' - ')[0].split()
+        if len(a) >= 5:
+            point = _unescape(a[4])
+            if point == path or point.startswith(path.rstrip('/') + '/'):
+                out.append(point)
+    return out
+
+
 def storage_check(d, part, mountinfo='/proc/self/mountinfo'):
     '''check of Mounted for the storage part of the drive d: what is seen at the mount point is that partition, whole, as
-    ext4, and its node that partition of d (part_is). Raises Stop.'''
+    ext4, and its node that partition of d (part_is); and its folder of updates is in it: nothing mounted on it or inside
+    it (a folder of another drive, or another folder of this one, bound there), and, where it is there, on the file
+    system of the mount point. What is counted, removed and written there is then in that storage. Raises Stop.'''
     def check(point):
         if not mounted_whole(point, part.dev, 'ext4', mountinfo) or not part_is(part, d):
             raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
+        folder = os.path.join(point, UPDATE_FOLDER)
+        over = mounts_in(folder, mountinfo)
+        try:
+            other = os.stat(folder, follow_symlinks=False).st_dev != os.stat(point).st_dev
+        except FileNotFoundError:
+            other = False
+        if over or other:
+            log(f'update: {folder} is not in the storage: ' + (f'mounted there: {", ".join(over)}' if over else
+                                                                  'on another file system'))
+            # Translators: {0} is a folder (/media/me/STORAGE/.update)
+            raise Stop(F('{0}, the folder of updates of the drive, is not in its storage: something is mounted there. '
+                         'Unmount it first. Nothing was copied.', folder))
     return check
 
 
@@ -9012,6 +9038,31 @@ def selftest_same_drive(t):
                 not mounted_whole('/media/me/bound', '8:210', 'ext4', info) and
                 not mounted_whole('/media/me/under', '8:210', 'ext4', info) and
                 not mounted_whole('/media/me/STORAGE X', '8:211', 'ext4', info))
+        # (its folder of updates: nothing mounted on it or inside it, from another drive or from the same one)
+        point = os.path.join(d, 'STORAGE')
+        os.makedirs(os.path.join(point, UPDATE_FOLDER))
+        whole = f'34 1 8:210 / {point} rw - ext4 /dev/sdz2 rw\n'
+        part, saved_part = Part('sdz2', 2, 1032 * mib, 32 * mib, '8:210'), globals()['part_is']
+        globals()['part_is'] = lambda p, x: True
+
+        def refused(lines):
+            _write(info, whole + lines)
+            try:
+                storage_check(disk('41'), part, info)(point)
+                return False
+            except Stop:
+                return True
+        try:
+            cases = [('nothing over it', not refused('')),
+                     ('a folder of another drive', refused(f'35 34 8:33 /docs {point}/.update rw - ext4 /dev/sdc1 rw\n')),
+                     ('another folder of the same storage', refused(f'36 34 8:210 /other {point}/.update rw - ext4 /dev/sdz2 rw\n')),
+                     ('something inside it', refused(f'37 34 0:50 / {point}/.update/x rw - tmpfs tmpfs rw\n')),
+                     ('a folder next to it', not refused(f'38 34 0:51 / {point}/.updates rw - tmpfs tmpfs rw\n'))]
+        finally:
+            globals()['part_is'] = saved_part
+        wrong = [what for what, ok in cases if not ok]
+        t.check('an update goes only into the folder of updates of the storage: not where something is mounted on it or '
+                'inside it' + (f' (wrong: {", ".join(wrong)})' if wrong else ''), not wrong)
         seq[0] = 41
         missing = Part('sdz2', 2, 1032 * mib, 32 * mib, '8:210')
         missing.path = os.path.join(d, 'no-such-node')
@@ -9690,6 +9741,7 @@ TEXTS = {
         '{0} next to this file is not taken: it cannot be read, or it does not hold its signature of LibreELEC Hades.': '{0}, junto a este archivo, no se tiene en cuenta: no se puede leer, o no cuadra con su firma de LibreELEC Hades.',
         '{0} next to this file is signed by a root key of LibreELEC Hades: the keys of its policy {1} are used.': '{0}, junto a este archivo, está firmado por una clave raíz de LibreELEC Hades: se usan las claves de su política {1}.',
         '{0} TB': '{0} TB',
+        '{0}, the folder of updates of the drive, is not in its storage: something is mounted there. Unmount it first. Nothing was copied.': '{0}, la carpeta de actualizaciones de la unidad, no está en su almacenamiento: hay algo montado ahí. Desmóntalo antes. No se copió nada.',
         '{0}, {1}': '{0}, {1}',
         '{0}: {1}': '{0}: {1}',
     },
