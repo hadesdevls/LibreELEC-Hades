@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:51:50 +0000
+Subject: [PATCH] [Hades][GLES] Do not divide by a luminance with no
+ denominator
+
+The Reinhard tone mapping of the GLES shader takes its parameter from
+the peak of the mastering display where the picture has no MaxCLL, by
+max_luminance.num / max_luminance.den in integers. A container can give
+a luminance of denominator 0: the Matroska demuxer makes it with
+av_d2q() of a LuminanceMax above INT_MAX ({1, 0}). The division stopped
+the process with SIGFPE. A negative peak gave a parameter that is not a
+number, which the sanity check let through.
+
+Take the peak only where its denominator is above 0 (ToneMappers.cpp
+already checks it), and let the sanity check refuse a value that is not
+a number. Every other value gives the same parameter as before.
+---
+ .../VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp    | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+index fd1b82aaa7ec3796ebc264006cd575da54800a9d..12c34b04f49d00c2b480132d5aab5e1244b2573e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+@@ -228,14 +228,17 @@ bool BaseYUV2RGBGLSLShader::OnEnabled()
+       {
+         param = log10(100) / log10(m_lightMetadata.MaxCLL);
+       }
+-      else if (m_hasDisplayMetadata && m_displayMetadata.has_luminance)
++      // Hades: (a luminance of no denominator, which a container may give, is none: the
++      // division by it stopped the process)
++      else if (m_hasDisplayMetadata && m_displayMetadata.has_luminance &&
++               m_displayMetadata.max_luminance.den > 0)
+       {
+         param = log10(100) /
+                 log10(m_displayMetadata.max_luminance.num / m_displayMetadata.max_luminance.den);
+       }
+ 
+-      // Sanity check
+-      if (param < 0.1f || param > 5.0f)
++      // Sanity check (Hades: also of a value that is no number)
++      if (!(param >= 0.1f && param <= 5.0f))
+       {
+         param = 0.7f;
+       }
