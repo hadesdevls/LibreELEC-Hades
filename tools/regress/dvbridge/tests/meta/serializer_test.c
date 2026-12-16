@@ -37,7 +37,9 @@
 // With a bridge that can take a scene up, brighter than mastered (DVBRIDGE_BRIGHTER: dvbridge_set_brighter()), its
 // section checks the level 1 block sent against the curve written again from its definition, the trims left out,
 // level 3 sent with no offsets, the cases left as they are and why, and the curve that the pixels are given; it
-// prints no BYTES line.
+// prints no BYTES line. With the shape of that curve too (DVBRIDGE_BRIGHTER_SHAPE: dvbridge_set_brighter_shape(), where
+// it starts and how much of its rise it gives), section 17 checks the default shape byte for byte, every start and
+// share held back against the curve written again from its definition, and no curve above the default's.
 //
 // With a bridge that sends the first of two level 2 blocks for one target and leaves the other out
 // (DVBRIDGE_L2_REPEATED: such a frame was refused), its section checks the payload against that of the first block
@@ -1619,6 +1621,220 @@ static void BrighterTests(void)
 }
 #endif
 
+#if defined(DVBRIDGE_BRIGHTER) && defined(DVBRIDGE_BRIGHTER_SHAPE)
+// 17. (2.0) where brighter than mastered starts and how much of its rise it gives (dvbridge_set_brighter_shape(),
+// videoscreen.hadesdvbrighterstart and videoscreen.hadesdvbrighteramount), against the curve written again here from
+// its definition: the start L from 100 to 1000 cd/m2 in steps of 50 and the share h of the rise held back from 0 to
+// 100 % in steps of 5 (the nearest step, halfway the one above; past an end, that end), T = S + (1 - h) s (p - S) in
+// cd/m2, s the smoothstep of S from L to 4 L; a scene at most L, or one with all of its rise held back, not taken up.
+// In one direction, the shape at its default (never set, 0 0, 100 0, and values that are taken to those) gives the
+// payload of before, byte for byte; in the other, every start and share moves the curve as its definition says, and
+// none takes a scene above the curve of the default: not its top, not its level 1, not the code of any pixel.
+static int ShapeStep(int v, int lo, int hi, int step)
+{
+  if (v <= lo)
+    return lo;
+  if (v >= hi)
+    return hi;
+  return lo + ((v - lo) * 2 + step) / (2 * step) * step;
+}
+
+static int BrightExpectedShaped(unsigned mn, unsigned av, unsigned mx, unsigned p, int midtones, int start, int held,
+                                unsigned curve[3], unsigned l1[3])
+{
+  av = av < mn ? mn : av > mx ? mx : av;
+  const double from = ShapeStep(start, 100, 1000, 50), share = (100 - ShapeStep(held, 0, 100, 5)) / 100.0;
+  const double s = BrightNits(mx / 4095.0), peak = BrightNits(p / 4095.0);
+  if (!p || s >= peak - 0.01 || s <= from || share <= 0.0)
+    return 0;
+  double w = fmin((s - from) / (3.0 * from), 1.0);
+  w = w * w * (3.0 - 2.0 * w);
+  unsigned t = BrightCode(s + w * share * (peak - s));
+  t = t > p ? p : t;
+  if (t > 3696) // (the display it was mastered on, NewMetadata())
+  {
+    t = 3696;
+    if (t < mx + 2)
+      return 0;
+  }
+  const unsigned ten = BrightCode(10.0);
+  const unsigned a = av < ten ? ten : av > mx ? mx : av;
+  const unsigned k = midtones ? ten : a + (mx - a) / 2;
+  if (t < mx + 2 || mx < k + 2)
+    return 0;
+  curve[0] = k;
+  curve[1] = mx;
+  curve[2] = t;
+  l1[0] = dvbridge_brighter_code(mn, k, mx, t);
+  l1[1] = t;
+  l1[2] = dvbridge_brighter_code(av, k, mx, t);
+  return 1;
+}
+
+// a frame of a scene (level 1 62, av, mx; level 2 for 100 cd/m2; level 5) prepared on a display of peak p with the
+// shape start, held (none: never set), in mode
+static struct frame Shaped(unsigned av, unsigned mx, unsigned p, int mode, int shaped, int start, int held,
+                           struct dvbridge_reading* r, unsigned curve[3], int* has)
+{
+  struct md d = NewMetadata();
+  AddL1(&d, 62, av, mx);
+  AddL2(&d, 2081);
+  AddL5(&d, 0, 0, 0, 0);
+  struct dvbridge_context* x = dvbridge_create();
+  dvbridge_set_cm40(x, DVBRIDGE_CM40_AS_GIVEN, p);
+  if (shaped)
+    dvbridge_set_brighter_shape(x, start, held);
+  const struct frame f = Bright(x, &d, mode, r, curve, has);
+  dvbridge_destroy(x);
+  Free(&d);
+  return f;
+}
+
+static void BrighterShapeTests(void)
+{
+  char line[640];
+  static const unsigned peaks[2] = {3079, 3338};                                            // 1000, about 1500 cd/m2
+  static const unsigned maxes[] = {1900, 2081, 2200, 2400, 2600, 2750, 2900, 3000, 3070}; // 70 to 990 cd/m2
+  static const unsigned avgs[] = {1200, 1600};
+  static const int modes[2] = {DVBRIDGE_BRIGHTER_HIGHLIGHTS, DVBRIDGE_BRIGHTER_MIDTONES};
+  struct dvbridge_reading r;
+  unsigned curve[3], c0[3], want[3], l1[3], d1[3], dc[3];
+  int has, has0;
+
+  // ---- in one direction: the default shape, and values taken to it, byte for byte
+  {
+    static const int defaults[][2] = {{0, 0}, {100, 0}, {124, 2}, {50, -10}, {-5, 0}};
+    int same = 1, frames = 0, taken = 0;
+    for (size_t pk = 0; pk < 2; ++pk)
+      for (size_t m = 0; m < 2; ++m)
+        for (size_t i = 0; i < sizeof(maxes) / sizeof(*maxes); ++i)
+          for (size_t a = 0; a < 2; ++a)
+          {
+            const struct frame f0 = Shaped(avgs[a], maxes[i], peaks[pk], modes[m], 0, 0, 0, &r, c0, &has0);
+            taken += has0;
+            for (size_t k = 0; k < sizeof(defaults) / sizeof(*defaults); ++k)
+            {
+              const struct frame f = Shaped(avgs[a], maxes[i], peaks[pk], modes[m], 1, defaults[k][0],
+                                            defaults[k][1], &r, curve, &has);
+              same &= Full(&f0) && SamePayload(&f0, &f) && has == has0 && (!has || !memcmp(curve, c0, sizeof(c0)));
+              ++frames;
+            }
+          }
+    snprintf(line, sizeof line,
+             "shape at its default (never set; 0 0; 100 0; 124 2; 50 -10; -5 0): %d frames, the payload and the curve "
+             "of a shape never set, byte for byte (%d scenes of the 72 taken up)",
+             frames, taken);
+    Check(same && taken > 0, line);
+  }
+
+  // ---- in the other: every start and share as the definition says, never above the default's curve
+  {
+    static const int starts[] = {100, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 75, 5000, 175};
+    static const int helds[] = {0, 5, 25, 50, 75, 95, 100, 2, 3, 98, 150};
+    int cases = 0, taken = 0, lower = 0, wrong = 0, above = 0, unlike_off = 0;
+    char first[200] = "";
+    for (size_t pk = 0; pk < 2; ++pk)
+      for (size_t m = 0; m < 2; ++m)
+        for (size_t i = 0; i < sizeof(maxes) / sizeof(*maxes); ++i)
+        {
+          const unsigned av = 1600 < maxes[i] ? 1600 : maxes[i] - 300;
+          const struct frame off = Shaped(av, maxes[i], peaks[pk], DVBRIDGE_BRIGHTER_OFF, 0, 0, 0, &r, c0, &has0);
+          const int def = BrightExpectedShaped(62, av, maxes[i], peaks[pk], m, 0, 0, dc, d1);
+          for (size_t s = 0; s < sizeof(starts) / sizeof(*starts); ++s)
+            for (size_t h = 0; h < sizeof(helds) / sizeof(*helds); ++h)
+            {
+              ++cases;
+              const struct frame f = Shaped(av, maxes[i], peaks[pk], modes[m], 1, starts[s], helds[h], &r, curve, &has);
+              const int expected =
+                  BrightExpectedShaped(62, av, maxes[i], peaks[pk], m, starts[s], helds[h], want, l1);
+              const int ok = expected == has && (!has || (!memcmp(curve, want, sizeof(want)) && L1Is(&f, l1)));
+              if (!ok && !wrong++)
+                snprintf(first, sizeof first, "max %u peak %u %s start %d held %d: %s %u %u %u, expected %s %u %u %u",
+                         maxes[i], peaks[pk], m ? "mid-tones" : "highlights", starts[s], helds[h],
+                         has ? "taken" : "not", curve[0], curve[1], curve[2], expected ? "taken" : "not", want[0],
+                         want[1], want[2]);
+              if (!has)
+              {
+                unlike_off += !SamePayload(&off, &f);
+                continue;
+              }
+              ++taken;
+              lower += def && curve[2] < dc[2];
+              // never above the default: taken up only where it is, its top, its level 1 and every code of a pixel
+              int up = !def || curve[2] > dc[2] || curve[0] != dc[0];
+              const uint8_t* at;
+              up |= BlockOf(&f, 1, 0, &at) != 6 || Field(at, 0) > d1[0] || Field(at, 2) > d1[1] || Field(at, 4) > d1[2];
+              for (unsigned y = 0; y < 4096 && !up; ++y)
+              {
+                const unsigned v = dvbridge_brighter_code(y, curve[0], curve[1], curve[2]);
+                up |= v > dvbridge_brighter_code(y, dc[0], dc[1], dc[2]) || v < y;
+              }
+              above += up;
+            }
+        }
+    snprintf(line, sizeof line,
+             "shape, %d cases (13 starts, 11 shares held back, 9 scenes, 2 modes, 2 displays): %d taken up, every "
+             "curve and level 1 as its definition says (%d not%s%s)",
+             cases, taken, wrong, wrong ? ": " : "", first);
+    Check(cases == 13 * 11 * 9 * 2 * 2 && taken > 0 && !wrong, line);
+    snprintf(line, sizeof line,
+             "shape: none above the default's curve (taken up only where the default is, its top, its level 1 and "
+             "the code of every pixel at most the default's, never below the picture's): %d above, %d of %d lower",
+             above, lower, taken);
+    Check(!above && lower > 0, line);
+    snprintf(line, sizeof line, "shape: a scene that it does not take up goes as with the option off (%d not)",
+             unlike_off);
+    Check(!unlike_off, line);
+  }
+
+  // ---- each control moves what it says: a scene of 339 cd/m2 (average 1600) on a display of 1000
+  {
+    const double sn = BrightNits(2600 / 4095.0);
+    Shaped(1600, 2600, 3079, DVBRIDGE_BRIGHTER_HIGHLIGHTS, 0, 0, 0, &r, c0, &has0);
+    Shaped(1600, 2600, 3079, DVBRIDGE_BRIGHTER_HIGHLIGHTS, 1, 300, 0, &r, curve, &has);
+    snprintf(line, sizeof line,
+             "start 300 cd/m2: the scene of 339 taken up less (to %.0f cd/m2, %.0f by default), above its own",
+             has ? BrightNits(curve[2] / 4095.0) : 0.0, has0 ? BrightNits(c0[2] / 4095.0) : 0.0);
+    Check(has0 && has && curve[2] < c0[2] && curve[2] >= 2602, line);
+    Shaped(1600, 2600, 3079, DVBRIDGE_BRIGHTER_HIGHLIGHTS, 1, 350, 0, &r, curve, &has);
+    snprintf(line, sizeof line, "start 350 cd/m2: the scene of 339 not taken up (%s)",
+             r.bright_none ? r.bright_none : "(none said)");
+    Check(!has && r.bright_none && strstr(r.bright_none, "where more brightness starts"), line);
+    Shaped(1600, 2600, 3079, DVBRIDGE_BRIGHTER_HIGHLIGHTS, 1, 100, 50, &r, curve, &has);
+    const double half = sn + 0.5 * (BrightNits(c0[2] / 4095.0) - sn), got = has ? BrightNits(curve[2] / 4095.0) : 0.0;
+    const double code = BrightNits((curve[2] + 1) / 4095.0) - BrightNits((curve[2] - 1) / 4095.0);
+    snprintf(line, sizeof line,
+             "half of the rise: the scene of 339 taken to %.1f cd/m2, half way to the default's %.1f is %.1f (within "
+             "a code, %.1f)",
+             got, BrightNits(c0[2] / 4095.0), half, code);
+    Check(has && fabs(got - half) <= code, line);
+    Shaped(1600, 2600, 3079, DVBRIDGE_BRIGHTER_HIGHLIGHTS, 1, 100, 100, &r, curve, &has);
+    snprintf(line, sizeof line, "none of the rise: the scene of 339 not taken up (%s)",
+             r.bright_none ? r.bright_none : "(none said)");
+    Check(!has && r.bright_none && strstr(r.bright_none, "held back"), line);
+  }
+
+  // ---- kept through a reset, as the mode is
+  {
+    struct md d = NewMetadata();
+    AddL1(&d, 62, 1600, 2600);
+    AddL2(&d, 2081);
+    AddL5(&d, 0, 0, 0, 0);
+    struct dvbridge_context* x = dvbridge_create();
+    dvbridge_set_cm40(x, DVBRIDGE_CM40_AS_GIVEN, 3079);
+    dvbridge_set_brighter_shape(x, 100, 50);
+    Bright(x, &d, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, c0, &has0);
+    dvbridge_reset(x);
+    Bright(x, &d, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    BrightExpectedShaped(62, 1600, 2600, 3079, 0, 100, 50, want, l1);
+    Check(has0 && has && !memcmp(c0, curve, sizeof(c0)) && !memcmp(curve, want, sizeof(want)),
+          "shape: kept through a reset of the context, as the mode is");
+    dvbridge_destroy(x);
+    Free(&d);
+  }
+}
+#endif
+
 int main(void)
 {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2975,6 +3191,10 @@ int main(void)
 
 #ifdef DVBRIDGE_BRIGHTER
   BrighterTests();
+#endif
+
+#if defined(DVBRIDGE_BRIGHTER) && defined(DVBRIDGE_BRIGHTER_SHAPE)
+  BrighterShapeTests();
 #endif
 
 #ifdef DVBRIDGE_L2_REPEATED

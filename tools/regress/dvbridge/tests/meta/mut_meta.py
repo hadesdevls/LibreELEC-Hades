@@ -21,6 +21,12 @@ MUTANTS = [
        '            DV_REFUSE(!repeated, "two level 2 blocks of the same target display");\n')],
      'serializer', '6', 'the rule before: a frame with two level 2 blocks for one target is refused, and two seconds '
      'of them end native output for the video'),
+    # (where brighter than mastered starts and how much of its rise it gives: dvbridge_set_brighter_shape())
+    ('ser-brighter-shape-above', D + 'dvbridge_gl_pack.h',
+     [('    f *= (100 - (int)(held_step * DVBRIDGE_BRIGHTER_HELD_STEP)) / 100.0;\n',
+       '    f *= (100 + (int)(held_step * DVBRIDGE_BRIGHTER_HELD_STEP)) / 100.0;\n')],
+     'serializer', '5', 'the share of the rise given above the default where some of it is held back: a curve above '
+     'the one the option gives at its default'),
     ('ser-l2-repeat-sent', D + 'dvbridge_metadata.h',
      [('            if (repeated) {\n', '            if (false && repeated) {\n')],
      'serializer', '5', 'both level 2 blocks for one target are sent, which ETSI TS 103 572 does not allow'),
@@ -157,12 +163,12 @@ MUTANTS = [
     # (brighter than mastered in standard output, a choice that is not the most faithful: dvbridge_set_brighter())
     ('ser-bright-pixels-only', D + 'dvbridge_metadata.h',
      [('            if (raised)\n                memcpy(v, bright_l1, sizeof(bright_l1));\n', '')],
-     'serializer', '8', 'a scene taken up in its pixels goes with the level 1 block of the video as mastered: the display '
+     'serializer', '9', 'a scene taken up in its pixels goes with the level 1 block of the video as mastered: the display '
      'is told a brightest below that of the picture'),
     ('ser-bright-l1-only', D + 'dvbridge_core.c',
      [('    if (!candidate || candidate->state.bright[2] <= candidate->state.bright[1])',
        '    if (true)')],
-     'serializer', '9', 'the level 1 block of a scene is taken up and its pixels are not (no curve for them)'),
+     'serializer', '16', 'the level 1 block of a scene is taken up and its pixels are not (no curve for them)'),
     ('ser-bright-trims-kept', D + 'dvbridge_metadata.h',
      [('    const bool trims_out = d->no_trims || raised;', '    const bool trims_out = d->no_trims;')],
      'serializer', '5', 'the trims of the video, made for the scene as mastered, go with a scene taken up'),
@@ -173,8 +179,8 @@ MUTANTS = [
      [('    if (b3) {\n', '    if (false && b3) {\n')],
      'serializer', '9', "the scene's brightest taken from level 1 without the offsets of its level 3 block"),
     ('ser-bright-dark-taken', D + 'dvbridge_gl_pack.h',
-     [('    if (s_nits <= 100.0)\n        return', '    if (s_nits <= 0.0)\n        return')],
-     'serializer', '2', 'a night or a dark room, its brightest at most 100 cd/m2, is taken up'),
+     [('    if (s_nits <= from)\n        return', '    if (s_nits <= 0.0)\n        return')],
+     'serializer', '5', 'a night or a dark room, its brightest at most 100 cd/m2, is taken up'),
     ('ser-bright-menus', D + 'dvbridge_metadata.h',
      [('    if (d->brighter == DVBRIDGE_DV_BRIGHTER_OFF || d->cm40_menus)',
        '    if (d->brighter == DVBRIDGE_DV_BRIGHTER_OFF)')],

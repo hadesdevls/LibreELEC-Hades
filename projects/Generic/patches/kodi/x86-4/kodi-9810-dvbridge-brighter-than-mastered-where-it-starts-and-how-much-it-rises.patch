@@ -1,0 +1,1256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:13:21 +0000
+Subject: [PATCH] [Hades][DVBridge] Brighter than mastered: where it starts and
+ how much it rises
+
+"Brighter than mastered" takes a scene whose brightest part is below the
+display's peak up towards that peak, on one curve that three settings
+share: Dolby Vision mapped by Hades (Low-Latency, Dolby Vision as HDR10
+mapped to the display), standard Dolby Vision (the pixels and the level 1
+metadata sent) and SDR videos expanded to HDR under the menus. The curve
+leaves a scene of at most 100 cd/m2 as it is and takes one of 400 cd/m2
+or more all the way to the peak, and nothing of it could be changed.
+
+Two Expert settings, shown only while one of those three is on, now
+shape it:
+
+- "Brighter than mastered: where it starts"
+  (videoscreen.hadesdvbrighterstart, 100 to 1000 cd/m2 in steps of 50,
+  default 100): a scene at most this bright is left as mastered, and the
+  rise grows from there to the whole of it at four times that level.
+- "Brighter than mastered: how much it rises"
+  (videoscreen.hadesdvbrighteramount, 0 to 100 % in steps of 5, default
+  100): the share of the rise towards the peak that a scene is given.
+
+Both can only moderate the option. A later start gives every scene a
+smaller share of its rise, and a smaller amount lowers the rise itself,
+so no value takes a scene, a level 1 block or a pixel above what the
+option gives at the defaults, and each path keeps its own ceiling: the
+maximum of the mastering display in standard output, the display's peak
+where Hades maps the picture. At the defaults every path is bit for bit
+as before: the start is 100.0 (three times it 300.0) and the share 1.0,
+all exact, and the mapping keeps the very function it had, so
+libplacebo's table of the curve is the same.
+
+Where Hades maps the picture, each step of the two settings has a tone
+mapping function of its own, made the first time it is asked for:
+libplacebo makes the table of a curve again only where the function or
+its parameters change.
+
+The idea of choosing where it starts and how much comes from CroqueMr's
+build (CB1).
+---
+ .../resources/strings.po                      | 24 +++++
+ .../resource.language.en_gb/strings.po        | 24 +++++
+ .../resource.language.es_ar/strings.po        | 24 +++++
+ .../resource.language.es_es/strings.po        | 24 +++++
+ .../resource.language.es_mx/strings.po        | 24 +++++
+ system/settings/settings.xml                  | 59 +++++++++++++
+ tools/dvbridge/dvbridge_core.c                |  8 ++
+ tools/dvbridge/dvbridge_core.h                |  6 ++
+ tools/dvbridge/dvbridge_gl_pack.h             | 78 ++++++++++++++---
+ tools/dvbridge/dvbridge_graphics.c            |  9 +-
+ tools/dvbridge/dvbridge_graphics.h            |  6 ++
+ tools/dvbridge/dvbridge_metadata.h            | 28 +++---
+ tools/dvbridge/dvbridge_placebo.c             | 87 +++++++++++++------
+ tools/dvbridge/dvbridge_placebo.h             | 12 +++
+ tools/dvbridge/dvbridge_render.c              | 29 +++++--
+ tools/dvbridge/dvbridge_render.h              |  6 ++
+ .../VideoRenderers/DVBridgeGLES.cpp           | 22 +++--
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h | 12 ++-
+ xbmc/settings/DisplaySettings.cpp             |  2 +
+ xbmc/settings/Settings.h                      |  4 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |  4 +
+ xbmc/windowing/gbm/DVEngineSettings.h         | 15 +++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 69 ++++++++++++---
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  6 ++
+ 24 files changed, 507 insertions(+), 75 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 2c7f916a36661541e75d1c05116b4911779ea70a..5182d69c8eba7ee9c003c32c15c17f798f7aa670 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30261,6 +30261,30 @@ msgctxt "#63847"
+ msgid "sent as frame packing if the display takes it"
+ msgstr ""
+ 
++#. Hades (2.0): label of setting "videoscreen.hadesdvbrighterstart"; translated in Estuary (#57880)
++#: system/settings/settings.xml
++msgctxt "#63960"
++msgid "Brighter than mastered: where it starts"
++msgstr ""
++
++#. Hades (2.0): help of setting "videoscreen.hadesdvbrighterstart"; translated in Estuary (#57881)
++#: system/settings/settings.xml
++msgctxt "#63961"
++msgid "For experts. For the three settings that take a scene up towards your TV's peak: 'Brighter than mastered', 'Brighter than mastered, standard Dolby Vision' and 'SDR videos expanded to HDR'. A scene whose brightest part is at or below this level is left as it was mastered; brighter scenes are taken up more and more, and fully from four times this level. 100 cd/m2, the default and the lowest, is the curve as it has always been: from 100 to 400 cd/m2. Raise it to leave more scenes as they were mastered and to take the others up less; it never takes anything higher than the default does. Shown only while one of the three is on. Takes effect from the next video."
++msgstr ""
++
++#. Hades (2.0): label of setting "videoscreen.hadesdvbrighteramount"; translated in Estuary (#57882)
++#: system/settings/settings.xml
++msgctxt "#63962"
++msgid "Brighter than mastered: how much it rises"
++msgstr ""
++
++#. Hades (2.0): help of setting "videoscreen.hadesdvbrighteramount"; translated in Estuary (#57883)
++#: system/settings/settings.xml
++msgctxt "#63963"
++msgid "For experts. For the same three settings: how much of the rise towards your TV's peak a scene is given. 100 %, the default and the most, is the rise as it has always been; at 50 % every scene goes up half as far; at 0 % nothing is taken up. Black, the darkest tones and scenes brighter than your TV stay as they are, and nothing ever goes higher than at the default. Shown only while one of the three is on. Takes effect from the next video."
++msgstr ""
++
+ #. Hades: help of setting "videoscreen.hadesdvllcurve" (its label is #59844); translated in Estuary (#64200)
+ #: system/settings/settings.xml
+ msgctxt "#64100"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 073e91d3b9602cecdc9bec7860e5634ee6643c42..5f1c4c405c0c0f29bf1b8a38e02173ed9ad24135 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4129,6 +4129,30 @@ msgctxt "#57846"
+ msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label (core #63960)
++msgctxt "#57880"
++msgid "Brighter than mastered: where it starts"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help of #63960 (core #63961)
++msgctxt "#57881"
++msgid "For experts. For the three settings that take a scene up towards your TV's peak: 'Brighter than mastered', 'Brighter than mastered, standard Dolby Vision' and 'SDR videos expanded to HDR'. A scene whose brightest part is at or below this level is left as it was mastered; brighter scenes are taken up more and more, and fully from four times this level. 100 cd/m2, the default and the lowest, is the curve as it has always been: from 100 to 400 cd/m2. Raise it to leave more scenes as they were mastered and to take the others up less; it never takes anything higher than the default does. Shown only while one of the three is on. Takes effect from the next video."
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label (core #63962)
++msgctxt "#57882"
++msgid "Brighter than mastered: how much it rises"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help of #63962 (core #63963)
++msgctxt "#57883"
++msgid "For experts. For the same three settings: how much of the rise towards your TV's peak a scene is given. 100 %, the default and the most, is the rise as it has always been; at 50 % every scene goes up half as far; at 0 % nothing is taken up. Black, the darkest tones and scenes brighter than your TV stay as they are, and nothing ever goes higher than at the default. Shown only while one of the three is on. Takes effect from the next video."
++msgstr ""
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 70c94f248de9174ba455c9b3681ede2ff493fefe..9392424514177f390c6938eaf54dda318e39799a 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3882,6 +3882,30 @@ msgctxt "#57846"
+ msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
+ msgstr "Dolby Vision Low-Latency: se mide tal como se envía; Hades lo mapea a la pantalla"
+ 
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label (core #63960)
++msgctxt "#57880"
++msgid "Brighter than mastered: where it starts"
++msgstr "Más brillante que el máster: dónde empieza"
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help of #63960 (core #63961)
++msgctxt "#57881"
++msgid "For experts. For the three settings that take a scene up towards your TV's peak: 'Brighter than mastered', 'Brighter than mastered, standard Dolby Vision' and 'SDR videos expanded to HDR'. A scene whose brightest part is at or below this level is left as it was mastered; brighter scenes are taken up more and more, and fully from four times this level. 100 cd/m2, the default and the lowest, is the curve as it has always been: from 100 to 400 cd/m2. Raise it to leave more scenes as they were mastered and to take the others up less; it never takes anything higher than the default does. Shown only while one of the three is on. Takes effect from the next video."
++msgstr "Para expertos. Para los tres ajustes que suben una escena hacia el pico de tu tele: 'Más brillante que el máster', 'Más brillante que el máster, Dolby Vision estándar' y 'Videos SDR ampliados a HDR'. Una escena cuya parte más brillante no pasa de este nivel queda como se masterizó; las más brillantes se suben cada vez más, y del todo desde cuatro veces este nivel. 100 cd/m2, lo predeterminado y lo mínimo, es la curva de siempre: de 100 a 400 cd/m2. Subilo para dejar más escenas como se masterizaron y subir menos las demás; nunca sube nada más que lo predeterminado. Solo se ve con uno de los tres activado. Se aplica desde el siguiente video."
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label (core #63962)
++msgctxt "#57882"
++msgid "Brighter than mastered: how much it rises"
++msgstr "Más brillante que el máster: cuánto sube"
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help of #63962 (core #63963)
++msgctxt "#57883"
++msgid "For experts. For the same three settings: how much of the rise towards your TV's peak a scene is given. 100 %, the default and the most, is the rise as it has always been; at 50 % every scene goes up half as far; at 0 % nothing is taken up. Black, the darkest tones and scenes brighter than your TV stay as they are, and nothing ever goes higher than at the default. Shown only while one of the three is on. Takes effect from the next video."
++msgstr "Para expertos. Para los mismos tres ajustes: cuánto de la subida hacia el pico de tu tele recibe una escena. 100 %, lo predeterminado y lo máximo, es la subida de siempre; con 50 % cada escena sube la mitad; con 0 % no se sube nada. El negro, los tonos más oscuros y las escenas más brillantes que tu tele quedan como están, y nada sube nunca más que con lo predeterminado. Solo se ve con uno de los tres activado. Se aplica desde el siguiente video."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 668f2223157430a0e51f4e2bdb86da13615e99a6..7609c818f785dd58d50b385f5bea260a46fc705a 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3890,6 +3890,30 @@ msgctxt "#57846"
+ msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
+ msgstr "Dolby Vision Low-Latency: se mide tal como se envía; Hades lo mapea a la pantalla"
+ 
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label (core #63960)
++msgctxt "#57880"
++msgid "Brighter than mastered: where it starts"
++msgstr "Más brillante que el máster: dónde empieza"
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help of #63960 (core #63961)
++msgctxt "#57881"
++msgid "For experts. For the three settings that take a scene up towards your TV's peak: 'Brighter than mastered', 'Brighter than mastered, standard Dolby Vision' and 'SDR videos expanded to HDR'. A scene whose brightest part is at or below this level is left as it was mastered; brighter scenes are taken up more and more, and fully from four times this level. 100 cd/m2, the default and the lowest, is the curve as it has always been: from 100 to 400 cd/m2. Raise it to leave more scenes as they were mastered and to take the others up less; it never takes anything higher than the default does. Shown only while one of the three is on. Takes effect from the next video."
++msgstr "Para expertos. Para los tres ajustes que suben una escena hacia el pico de tu tele: 'Más brillante que el máster', 'Más brillante que el máster, Dolby Vision estándar' y 'Vídeos SDR ampliados a HDR'. Una escena cuya parte más brillante no pasa de este nivel queda como se masterizó; las más brillantes se suben cada vez más, y del todo desde cuatro veces este nivel. 100 cd/m2, lo predeterminado y lo mínimo, es la curva de siempre: de 100 a 400 cd/m2. Súbelo para dejar más escenas como se masterizaron y subir menos las demás; nunca sube nada más que lo predeterminado. Solo se ve con uno de los tres activado. Se aplica desde el siguiente vídeo."
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label (core #63962)
++msgctxt "#57882"
++msgid "Brighter than mastered: how much it rises"
++msgstr "Más brillante que el máster: cuánto sube"
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help of #63962 (core #63963)
++msgctxt "#57883"
++msgid "For experts. For the same three settings: how much of the rise towards your TV's peak a scene is given. 100 %, the default and the most, is the rise as it has always been; at 50 % every scene goes up half as far; at 0 % nothing is taken up. Black, the darkest tones and scenes brighter than your TV stay as they are, and nothing ever goes higher than at the default. Shown only while one of the three is on. Takes effect from the next video."
++msgstr "Para expertos. Para los mismos tres ajustes: cuánto de la subida hacia el pico de tu tele recibe una escena. 100 %, lo predeterminado y lo máximo, es la subida de siempre; con 50 % cada escena sube la mitad; con 0 % no se sube nada. El negro, los tonos más oscuros y las escenas más brillantes que tu tele quedan como están, y nada sube nunca más que con lo predeterminado. Solo se ve con uno de los tres activado. Se aplica desde el siguiente vídeo."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 7b6e360176c85567d52c8482015ca6dce9aac3d7..65b33fe43f9b4823168e51598159774b516e47c8 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3890,6 +3890,30 @@ msgctxt "#57846"
+ msgid "Dolby Vision Low-Latency: measured as it is sent; Hades maps it to the display"
+ msgstr "Dolby Vision Low-Latency: se mide tal como se envía; Hades lo mapea a la pantalla"
+ 
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label (core #63960)
++msgctxt "#57880"
++msgid "Brighter than mastered: where it starts"
++msgstr "Más brillante que el máster: dónde empieza"
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help of #63960 (core #63961)
++msgctxt "#57881"
++msgid "For experts. For the three settings that take a scene up towards your TV's peak: 'Brighter than mastered', 'Brighter than mastered, standard Dolby Vision' and 'SDR videos expanded to HDR'. A scene whose brightest part is at or below this level is left as it was mastered; brighter scenes are taken up more and more, and fully from four times this level. 100 cd/m2, the default and the lowest, is the curve as it has always been: from 100 to 400 cd/m2. Raise it to leave more scenes as they were mastered and to take the others up less; it never takes anything higher than the default does. Shown only while one of the three is on. Takes effect from the next video."
++msgstr "Para expertos. Para los tres ajustes que suben una escena hacia el pico de tu tele: 'Más brillante que el máster', 'Más brillante que el máster, Dolby Vision estándar' y 'Videos SDR ampliados a HDR'. Una escena cuya parte más brillante no pasa de este nivel queda como se masterizó; las más brillantes se suben cada vez más, y del todo desde cuatro veces este nivel. 100 cd/m2, lo predeterminado y lo mínimo, es la curva de siempre: de 100 a 400 cd/m2. Súbelo para dejar más escenas como se masterizaron y subir menos las demás; nunca sube nada más que lo predeterminado. Solo se ve con uno de los tres activado. Se aplica desde el siguiente video."
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting label (core #63962)
++msgctxt "#57882"
++msgid "Brighter than mastered: how much it rises"
++msgstr "Más brillante que el máster: cuánto sube"
++
++#: system/settings/settings.xml
++#. Hades (2.0): Setting help of #63962 (core #63963)
++msgctxt "#57883"
++msgid "For experts. For the same three settings: how much of the rise towards your TV's peak a scene is given. 100 %, the default and the most, is the rise as it has always been; at 50 % every scene goes up half as far; at 0 % nothing is taken up. Black, the darkest tones and scenes brighter than your TV stay as they are, and nothing ever goes higher than at the default. Shown only while one of the three is on. Takes effect from the next video."
++msgstr "Para expertos. Para los mismos tres ajustes: cuánto de la subida hacia el pico de tu tele recibe una escena. 100 %, lo predeterminado y lo máximo, es la subida de siempre; con 50 % cada escena sube la mitad; con 0 % no se sube nada. El negro, los tonos más oscuros y las escenas más brillantes que tu tele quedan como están, y nada sube nunca más que con lo predeterminado. Solo se ve con uno de los tres activado. Se aplica desde el siguiente video."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 08c6f42484c957d5943786240c7fa96d70d80094..6b535f9f53ff617f6090c7800b673c1ff92141a1 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4373,6 +4373,65 @@
+         </constraints>
+         <control type="spinner" format="string" />
+       </setting>
++      <!-- Hades: where brighter than mastered starts and how much of its rise it gives, for the three settings that
++           take a scene up on its curve (videoscreen.hadesdvexpand, videoscreen.hadesdvbrighter and
++           videoscreen.hadesdvsdrexpand; tools/dvbridge/dvbridge_gl_pack.h, dvbridge_brighter_curve_shaped();
++           dvbridge_placebo.c, expand_function()): Expert, seen only while one of them is on. At their defaults the
++           curve as before, the same bytes; no value takes a scene higher than the defaults do -->
++      <setting id="videoscreen.hadesdvbrighterstart" type="integer" label="63960" help="63961">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>100</default> <!-- DVBRIDGE_BRIGHTER_START_MIN, cd/m2 -->
++        <constraints>
++          <minimum>100</minimum>
++          <step>50</step> <!-- DVBRIDGE_BRIGHTER_START_STEP -->
++          <maximum>1000</maximum> <!-- DVBRIDGE_BRIGHTER_START_MAX -->
++        </constraints>
++        <dependencies>
++          <dependency type="visible">
++            <or>
++              <condition setting="videoscreen.hadesdvexpand" operator="!is">0</condition>
++              <condition setting="videoscreen.hadesdvbrighter" operator="!is">0</condition>
++              <condition setting="videoscreen.hadesdvsdrexpand" operator="!is">0</condition>
++            </or>
++          </dependency>
++        </dependencies>
++        <control type="spinner" format="string">
++          <formatlabel>59838</formatlabel>
++        </control>
++      </setting>
++      <setting id="videoscreen.hadesdvbrighteramount" type="integer" label="63962" help="63963">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>100</default> <!-- percent of the rise given: all of it -->
++        <constraints>
++          <minimum>0</minimum>
++          <step>5</step> <!-- DVBRIDGE_BRIGHTER_HELD_STEP -->
++          <maximum>100</maximum>
++        </constraints>
++        <dependencies>
++          <dependency type="visible">
++            <or>
++              <condition setting="videoscreen.hadesdvexpand" operator="!is">0</condition>
++              <condition setting="videoscreen.hadesdvbrighter" operator="!is">0</condition>
++              <condition setting="videoscreen.hadesdvsdrexpand" operator="!is">0</condition>
++            </or>
++          </dependency>
++        </dependencies>
++        <control type="spinner" format="string">
++          <formatlabel>14047</formatlabel>
++        </control>
++      </setting>
+       <!-- Hades: the content mapping v4.0 of native output: as the video has it by default (the master);
+            the others change what the TV does, and are the user's choice -->
+       <setting id="videoscreen.hadesdvcm40" type="integer" label="60960" help="60961">
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index e51354afecd4e30763c8d107cccdacc164f348c6..25a1fb80de1dd77094cacd5c872be6979d18e551 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -137,6 +137,14 @@ void dvbridge_set_brighter(struct dvbridge_context *context, int mode)
+                                       : DVBRIDGE_DV_BRIGHTER_OFF;
+ }
+ 
++void dvbridge_set_brighter_shape(struct dvbridge_context *context, int start, int held)
++{
++    if (context) {
++        context->state.brighter_start = start;
++        context->state.brighter_held = held;
++    }
++}
++
+ bool dvbridge_brighter_curve(const struct dvbridge_candidate *candidate, unsigned curve[3])
+ {
+     if (!curve)
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 51270727e17040ffa6801a073205b41f676d520d..3d454e580af47dc1b0f1d84bbf683a3055a12050 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -179,6 +179,12 @@ void dvbridge_set_black_step(struct dvbridge_context *context, int step);
+ #define DVBRIDGE_BRIGHTER_HIGHLIGHTS 1 /* from halfway between the scene's average and its brightest, in PQ */
+ #define DVBRIDGE_BRIGHTER_MIDTONES 2   /* from 10 cd/m2: the mid-tones too */
+ void dvbridge_set_brighter(struct dvbridge_context *context, int mode);
++/* Hades: where more brightness starts and how much of its rise it gives (videoscreen.hadesdvbrighterstart and
++ * videoscreen.hadesdvbrighteramount): start in cd/m2 and held, the percent of the rise held back, the shape of
++ * dvbridge_brighter_curve_shaped() of dvbridge_gl_pack.h, never a curve above the default's. 0, 0, the default: the
++ * curve as before, the metadata byte for byte. */
++#define DVBRIDGE_BRIGHTER_SHAPE 1
++void dvbridge_set_brighter_shape(struct dvbridge_context *context, int start, int held);
+ /* Hades: the curve that more brightness takes the scene of a prepared frame up by, as 12-bit PQ codes: the knee, the
+  * scene's brightest and the level 1 maximum sent in its place (dvbridge_brighter_code() of dvbridge_gl_pack.h takes
+  * the pixels by it); false, and 0 0 0, where the frame is not taken up */
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index 67a93932db1e85b30852b09a8a92fcc62b2be49e..5e877ee7caa395b9963aed797ca0fac0fc250d77 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -109,34 +109,78 @@ static inline unsigned dvbridge_dv_nits_code(double nits)
+     const double y = pow(nits < 0.0 ? 0.0 : nits > 10000.0 ? 1.0 : nits / 10000.0, m1);
+     return (unsigned)(4095.0 * pow((c1 + c2 * y) / (1.0 + c3 * y), m2) + 0.5);
+ }
++/* Hades: where more brightness starts and how much of its rise it gives: the shape of the curve below that the user
++ * can set (videoscreen.hadesdvbrighterstart and videoscreen.hadesdvbrighteramount, Expert), one for every path of
++ * it: dvbridge_brighter_curve_shaped() here and expand_inverse() of dvbridge_placebo.c. start: the brightest that a
++ * scene can have and be left as it is, in cd/m2, from DVBRIDGE_BRIGHTER_START_MIN (the default; 0 where nothing sets
++ * it) to _MAX in steps of _STEP, the rise growing from there to the whole of it at four times that (from 100 to
++ * 400 cd/m2 by default). held: the percent of the rise held back, from 0 (the default: all of it) to 100 (none of it)
++ * in steps of DVBRIDGE_BRIGHTER_HELD_STEP. A value between two steps is taken to the nearer one (halfway: the one
++ * above), one outside them to the nearer end. Neither takes a scene higher than the default does: a later start
++ * gives every scene a smaller share of its rise ((S - start) / (3 start) is smaller for every S), and what is held
++ * back lowers the rise itself; with both at their default the curve is the one before them, the most it gives. */
++#define DVBRIDGE_BRIGHTER_START_MIN 100
++#define DVBRIDGE_BRIGHTER_START_MAX 1000
++#define DVBRIDGE_BRIGHTER_START_STEP 50
++#define DVBRIDGE_BRIGHTER_START_STEPS 19 /* (_MAX - _MIN) / _STEP + 1 */
++#define DVBRIDGE_BRIGHTER_HELD_STEP 5
++#define DVBRIDGE_BRIGHTER_HELD_STEPS 21 /* 100 / _STEP + 1 */
++/* ... the step of a start, 0 (the default) to DVBRIDGE_BRIGHTER_START_STEPS - 1 */
++static inline unsigned dvbridge_brighter_start_step(int start)
++{
++    if (start <= DVBRIDGE_BRIGHTER_START_MIN)
++        return 0u;
++    if (start >= DVBRIDGE_BRIGHTER_START_MAX)
++        return DVBRIDGE_BRIGHTER_START_STEPS - 1u;
++    return (unsigned)(start - DVBRIDGE_BRIGHTER_START_MIN + DVBRIDGE_BRIGHTER_START_STEP / 2) /
++           DVBRIDGE_BRIGHTER_START_STEP;
++}
++/* ... and of a share held back, 0 (the default) to DVBRIDGE_BRIGHTER_HELD_STEPS - 1 (all of it) */
++static inline unsigned dvbridge_brighter_held_step(int held)
++{
++    if (held <= 0)
++        return 0u;
++    if (held >= 100)
++        return DVBRIDGE_BRIGHTER_HELD_STEPS - 1u;
++    return (unsigned)(held + DVBRIDGE_BRIGHTER_HELD_STEP / 2) / DVBRIDGE_BRIGHTER_HELD_STEP;
++}
+ /* Hades: the curve of more brightness of a scene, that of "Brighter than mastered" (expand_inverse() of
+  * dvbridge_placebo.c): one definition for a video in standard output (dvbridge_dv_brighter() of dvbridge_metadata.h)
+  * and for an SDR video expanded to HDR under the menus (dvbridge_graphics_range_expanded() of dvbridge_graphics.h).
+- * For a scene whose brightest is S and whose average is A (12-bit PQ codes) on a display whose peak is P (12-bit PQ):
+- *  - T = S + s (P - S) in cd/m2, s the smoothstep of S from 100 to 400 cd/m2: a scene whose brightest is at most
+- *    100 cd/m2, a night or a dark room, is left as it is, and one from 400 cd/m2 on goes to the peak; T at most P
+- *    and at most limit, the maximum of the display the scene was mastered on (what is above it is outside what the
+- *    metadata of the scene describe; 4095: none);
++ * For a scene whose brightest is S and whose average is A (12-bit PQ codes) on a display whose peak is P (12-bit PQ),
++ * with the shape start, held above (L the start in cd/m2, h the share held back):
++ *  - T = S + (1 - h) s (P - S) in cd/m2, s the smoothstep of S from L to 4 L (by default from 100 to 400 cd/m2): a
++ *    scene whose brightest is at most L, a night or a dark room, is left as it is, and one from 4 L on goes all the
++ *    way to the peak (with nothing held back); T at most P and at most limit, the maximum of the display the scene was
++ *    mastered on (what is above it is outside what the metadata of the scene describe; 4095: none);
+  *  - K halfway between A (10 cd/m2 at least, S at most) and S in codes, or 10 cd/m2 with midtones (the mid-tones
+  *    taken up too).
+  * NULL where the scene is taken up, its curve in *knee and *top (the codes of its pixels: dvbridge_brighter_code(y,
+- * K, S, T)); where it is not, why: the peak not known (0), S at the peak or above it, S at most 100 cd/m2, S at
+- * limit or above it (or less than 2 codes below it), or a curve that would move its codes by less than 2 (T less
+- * than 2 codes above S or S less than 2 above K; from 2, the codes of every transport move:
+- * dvbridge_brighter_code_of()). */
+-static inline const char *dvbridge_brighter_curve_of(bool midtones, unsigned s, unsigned a, unsigned peak,
+-                                                     unsigned limit, unsigned *knee, unsigned *top)
++ * K, S, T)); where it is not, why: the peak not known (0), S at the peak or above it, S at most L, all of the rise
++ * held back, S at limit or above it (or less than 2 codes below it), or a curve that would move its codes by less
++ * than 2 (T less than 2 codes above S or S less than 2 above K; from 2, the codes of every transport move:
++ * dvbridge_brighter_code_of()). With the shape at its default (0, 0) the codes and the reasons are those of the
++ * curve before the shape, bit for bit: L is 100.0, 3 L 300.0 and 1 - h 1.0, all exact. */
++static inline const char *dvbridge_brighter_curve_shaped(bool midtones, int start, int held, unsigned s, unsigned a,
++                                                         unsigned peak, unsigned limit, unsigned *knee, unsigned *top)
+ {
+     if (!peak)
+         return "the display's peak is not known";
+     const double s_nits = dvbridge_dv_pq_nits(s / 4095.0), p_nits = dvbridge_dv_pq_nits(peak / 4095.0);
+     if (s_nits >= p_nits - 0.01)
+         return "the scene's brightest is at the display's peak or above it";
+-    if (s_nits <= 100.0)
+-        return "the scene's brightest is at most 100 cd/m2 (a night or a dark room is left as it is)";
+-    double f = (s_nits - 100.0) / 300.0;
++    const unsigned from_step = dvbridge_brighter_start_step(start), held_step = dvbridge_brighter_held_step(held);
++    const double from = DVBRIDGE_BRIGHTER_START_MIN + (double)(from_step * DVBRIDGE_BRIGHTER_START_STEP);
++    if (s_nits <= from)
++        return from_step ? "the scene's brightest is at most where more brightness starts (a night or a dark room is "
++                           "left as it is)"
++                         : "the scene's brightest is at most 100 cd/m2 (a night or a dark room is left as it is)";
++    if (held_step == DVBRIDGE_BRIGHTER_HELD_STEPS - 1u)
++        return "all of the rise of more brightness is held back";
++    double f = (s_nits - from) / (3.0 * from);
+     f = f > 1.0 ? 1.0 : f;
+     f = f * f * (3.0 - 2.0 * f);
++    f *= (100 - (int)(held_step * DVBRIDGE_BRIGHTER_HELD_STEP)) / 100.0;
+     unsigned t = dvbridge_dv_nits_code(s_nits + f * (p_nits - s_nits));
+     if (t > peak)
+         t = peak;
+@@ -157,6 +201,12 @@ static inline const char *dvbridge_brighter_curve_of(bool midtones, unsigned s,
+     *top = t;
+     return NULL;
+ }
++/* ... with the shape at its default: the curve as it was before the shape */
++static inline const char *dvbridge_brighter_curve_of(bool midtones, unsigned s, unsigned a, unsigned peak,
++                                                     unsigned limit, unsigned *knee, unsigned *top)
++{
++    return dvbridge_brighter_curve_shaped(midtones, 0, 0, s, a, peak, limit, knee, top);
++}
+ /* Hades: the curve of more brightness of dvbridge_gl_pack() from now on: knee, s, t as luma codes
+  * (dvbridge_brighter_code(); NULL or t <= s: none, the default); never that of the packings without metadata
+  * (Low-Latency) */
+diff --git a/tools/dvbridge/dvbridge_graphics.c b/tools/dvbridge/dvbridge_graphics.c
+index f6f91ab1b881920987e213848177a83e35a1e888..429940e747cab1e68f872d60b26bc450671ebc07 100644
+--- a/tools/dvbridge/dvbridge_graphics.c
++++ b/tools/dvbridge/dvbridge_graphics.c
+@@ -68,6 +68,12 @@ unsigned dvbridge_graphics_pq_code(double nits)
+ 
+ bool dvbridge_graphics_range_expanded(double white_nits, bool midtones, unsigned peak_pq,
+                                       struct dvbridge_graphics_range *range, const char **why)
++{
++    return dvbridge_graphics_range_expanded_shaped(white_nits, midtones, 0, 0, peak_pq, range, why);
++}
++
++bool dvbridge_graphics_range_expanded_shaped(double white_nits, bool midtones, int start, int held, unsigned peak_pq,
++                                             struct dvbridge_graphics_range *range, const char **why)
+ {
+     if (why)
+         *why = NULL;
+@@ -75,7 +81,8 @@ bool dvbridge_graphics_range_expanded(double white_nits, bool midtones, unsigned
+         return false;
+     unsigned knee = 0, top = 0;
+     /* (the scene: the GUI's white its brightest; no display it was mastered on that limits it: 4095) */
+-    const char *no = dvbridge_brighter_curve_of(midtones, range->white, range->avg, peak_pq, 4095u, &knee, &top);
++    const char *no = dvbridge_brighter_curve_shaped(midtones, start, held, range->white, range->avg, peak_pq, 4095u,
++                                                    &knee, &top);
+     if (no) {
+         if (why)
+             *why = no;
+diff --git a/tools/dvbridge/dvbridge_graphics.h b/tools/dvbridge/dvbridge_graphics.h
+index 02371eaf3af2093d4a7f96bcb6161bac9e66b779..06aa30995885a0520d5b80188d8c21fa01fc939a 100644
+--- a/tools/dvbridge/dvbridge_graphics.h
++++ b/tools/dvbridge/dvbridge_graphics.h
+@@ -69,6 +69,12 @@ AVDOVIMetadata *dvbridge_graphics_metadata(double white_nits, bool scene_refresh
+  * range of dvbridge_graphics_range_of() (top 0) and why in *why (NULL where it does). */
+ bool dvbridge_graphics_range_expanded(double white_nits, bool midtones, unsigned peak_pq,
+                                       struct dvbridge_graphics_range *range, const char **why);
++/* Hades: the same, with the curve's shape: where it starts (start, cd/m2) and the percent of its rise held back
++ * (held), as dvbridge_brighter_curve_shaped() of dvbridge_gl_pack.h takes them; 0, 0: the range of
++ * dvbridge_graphics_range_expanded(), bit for bit */
++#define DVBRIDGE_GRAPHICS_RANGE_SHAPED 1
++bool dvbridge_graphics_range_expanded_shaped(double white_nits, bool midtones, int start, int held, unsigned peak_pq,
++                                             struct dvbridge_graphics_range *range, const char **why);
+ 
+ /* Hades: the 12-bit PQ code of a luminance (cd/m2, within 0 to 10000), as the codes of a range are made: the peak of
+  * the display that an SDR video under the GUI is expanded to in Dolby Vision Low-Latency (the peak of its target) */
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index a3286b53d2a924b2645f7599131a93ecacac94f6..6f91000b9e8bfac26aab208ce37b9e5146f0628d 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -312,8 +312,11 @@ struct dvbridge_dv {
+      * level 1 sent, goes with no offsets. Not in the frames of the menus (cm40_menus). Kept through
+      * dvbridge_dv_restart(): the user's. bright: the curve of the frame made last (12-bit PQ: the knee, the scene's
+      * brightest, the level 1 maximum sent in its place; 0 0 0 where it was not taken up). DVBRIDGE_DV_BRIGHTER_OFF: the
+-     * metadata as before, byte for byte. */
++     * metadata as before, byte for byte. brighter_start, brighter_held: where it starts and how much of its rise it
++     * gives (dvbridge_set_brighter_shape(), the shape of dvbridge_brighter_curve_shaped() of dvbridge_gl_pack.h), also
++     * kept through dvbridge_dv_restart(); 0, 0: the curve as before, byte for byte. */
+     unsigned brighter;
++    int brighter_start, brighter_held;
+     unsigned bright[3];
+ };
+ #define DVBRIDGE_DV_BRIGHTER_OFF 0
+@@ -707,8 +710,11 @@ static inline void dvbridge_dv_restart(struct dvbridge_dv *d)
+     const bool level_order = d->level_order, l254_zero = d->l254_zero, l3_neutral = d->l3_neutral;
+     const int black_step = d->black_step;
+     const unsigned brighter = d->brighter;
++    const int brighter_start = d->brighter_start, brighter_held = d->brighter_held;
+     memset(d, 0, sizeof(*d));
+     d->brighter = brighter;
++    d->brighter_start = brighter_start;
++    d->brighter_held = brighter_held;
+     d->l5_form = l5_form;
+     d->level_order = level_order;
+     d->l254_zero = l254_zero;
+@@ -980,14 +986,15 @@ static inline void dvbridge_dv_subtitles_let_go(struct dvbridge_dv *d, const cha
+  *    within the minimum and the maximum), with the offsets of its level 3 block added as SMPTE ST 2094-10:2021 6.1.6
+  *    to 6.1.9 define them (as dvbridge_level1_effective() reads them), or alone where the sums do not keep
+  *    0 <= min < avg < max <= 1;
+- *  - T and K as dvbridge_brighter_curve_of() of dvbridge_gl_pack.h has them (the same definition as an SDR video
+- *    expanded to HDR under the menus), the mid-tones taken up too with DVBRIDGE_DV_BRIGHTER_MIDTONES, and T at most
+- *    the maximum of the source display as the header sends it (source_max_PQ): the display is never told of a scene
+- *    brighter than the display it was mastered on.
++ *  - T and K as dvbridge_brighter_curve_shaped() of dvbridge_gl_pack.h has them with the shape of d->brighter_start
++ *    and d->brighter_held (the same definition as an SDR video expanded to HDR under the menus), the mid-tones taken
++ *    up too with DVBRIDGE_DV_BRIGHTER_MIDTONES, and T at most the maximum of the source display as the header sends
++ *    it (source_max_PQ): the display is never told of a scene brighter than the display it was mastered on.
+  * Only a frame of a video (not the menus, cm40_menus) with a level 1 block, with the display's peak known and the
+- * scene above 100 cd/m2 and below that peak and that maximum, and only where T is 2 codes or more above S and S 2 or
+- * more above K, so that the codes of every transport move (dvbridge_brighter_code_of() takes 2 codes of 12-bit PQ to
+- * at least one of any transport); d->reading.bright_none says why not. */
++ * scene above where the curve starts (100 cd/m2 by default) and below that peak and that maximum, and only where T is
++ * 2 codes or more above S and S 2 or more above K, so that the codes of every transport move
++ * (dvbridge_brighter_code_of() takes 2 codes of 12-bit PQ to at least one of any transport); d->reading.bright_none
++ * says why not. */
+ static inline bool dvbridge_dv_brighter(struct dvbridge_dv *d, const AVDOVIMetadata *m, const AVDOVIColorMetadata *c,
+                                         unsigned l1[3])
+ {
+@@ -1037,8 +1044,9 @@ static inline bool dvbridge_dv_brighter(struct dvbridge_dv *d, const AVDOVIMetad
+     if (av > mx)
+         av = mx;
+     unsigned knee = 0, top = 0;
+-    const char *why = dvbridge_brighter_curve_of(d->brighter == DVBRIDGE_DV_BRIGHTER_MIDTONES, mx, av,
+-                                                 d->cm40_auto_peak_pq, c->source_max_pq, &knee, &top);
++    const char *why = dvbridge_brighter_curve_shaped(d->brighter == DVBRIDGE_DV_BRIGHTER_MIDTONES, d->brighter_start,
++                                                     d->brighter_held, mx, av, d->cm40_auto_peak_pq, c->source_max_pq,
++                                                     &knee, &top);
+     if (why) {
+         d->reading.bright_none = why;
+         return false;
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 90c0c460a04e21f9813d43435717dc07b6e74884..8f1fc81fd5fb9c033b557631cf22515c05844d18 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -727,7 +727,10 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+  * scene's brightest S (level 1 with level 3, as the mapping reads it; libplacebo takes 100 cd/m2 at least) goes to
+  * T = S + s (P - S) in cd/m2, P the display's peak and s the smoothstep of S from 100 to 400 cd/m2 (expand_strength():
+  * a scene whose brightest is under 100 cd/m2, a night or a dark room, is left as it is, and one from 400 on goes to
+- * the peak). Below a knee K a value is left as it is; from K to S it goes to x + (T - S) ((x - K) / (S - K))^2, which
++ * the peak). The user can set where it starts and how much of the rise it gives (dvbridge_hdr10_mapping::expand_start
++ * and expand_held, the shape of dvbridge_brighter_curve_shaped() of dvbridge_gl_pack.h): s is then the smoothstep from
++ * the start L to 4 L, times the share of the rise given, never more than the default's. Below a knee K a value is
++ * left as it is; from K to S it goes to x + (T - S) ((x - K) / (S - K))^2, which
+  * joins the identity at K with its slope and reaches T at S; what is above S (beyond the scene's level 1 maximum)
+  * comes out at T, as libplacebo's table of the curve ends at S. K is halfway between the scene's average (10 cd/m2 at
+  * least, and that where it has none) and S for DVBRIDGE_EXPAND_HIGHLIGHTS, or 10 cd/m2 for DVBRIDGE_EXPAND_MIDTONES,
+@@ -739,13 +742,17 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+ struct expand_curve {
+     const struct pl_tone_map_function *under;
+     int mode;
++    float from;  /* where it starts, cd/m2 (L) */
++    float share; /* the share of the rise given (1 - h) */
+ };
+ 
+-static float expand_strength(float s_nits)
++/* (with the default shape, L 100.0f and 1 - h 1.0f: 3 L is 300.0f, and the strength that of the curve before the
++ * shape, bit for bit) */
++static float expand_strength(const struct expand_curve *c, float s_nits)
+ {
+-    float t = (s_nits - 100.0f) / 300.0f;
++    float t = (s_nits - c->from) / (3.0f * c->from);
+     t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+-    return t * t * (3.0f - 2.0f * t);
++    return c->share * (t * t * (3.0f - 2.0f * t));
+ }
+ 
+ static void expand_forward(float *lut, const struct pl_tone_map_params *params)
+@@ -761,7 +768,7 @@ static void expand_inverse(float *lut, const struct pl_tone_map_params *params)
+     const float s_nits = pl_hdr_rescale(sc, PL_HDR_NITS, params->input_max);
+     const float p_nits = pl_hdr_rescale(sc, PL_HDR_NITS, params->output_max);
+     const float s = pl_hdr_rescale(sc, PL_HDR_PQ, params->input_max);
+-    const float top = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, s_nits + expand_strength(s_nits) * (p_nits - s_nits));
++    const float top = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, s_nits + expand_strength(c, s_nits) * (p_nits - s_nits));
+     const float floor10 = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 10.0f);
+     float a = params->input_avg > 0.0f ? pl_hdr_rescale(sc, PL_HDR_PQ, params->input_avg) : floor10;
+     a = a < floor10 ? floor10 : a > s ? s : a;
+@@ -784,15 +791,15 @@ static void expand_inverse(float *lut, const struct pl_tone_map_params *params)
+         c->under->map(lut, &q);
+ }
+ 
+-#define EXPAND_FUNCTION(id, fun, scale, m)                         \
+-    static const struct expand_curve id##_curve = {&fun, m};       \
+-    static const struct pl_tone_map_function id = {                \
+-        .name = "hades-brighter-than-mastered",                    \
+-        .description = "Brighter than mastered (LibreELEC Hades)", \
+-        .scaling = scale,                                          \
+-        .map = expand_forward,                                     \
+-        .map_inverse = expand_inverse,                             \
+-        .priv = (void *)&id##_curve,                               \
++#define EXPAND_FUNCTION(id, fun, scale, m)                                 \
++    static const struct expand_curve id##_curve = {&fun, m, 100.0f, 1.0f}; \
++    static const struct pl_tone_map_function id = {                        \
++        .name = "hades-brighter-than-mastered",                            \
++        .description = "Brighter than mastered (LibreELEC Hades)",         \
++        .scaling = scale,                                                  \
++        .map = expand_forward,                                             \
++        .map_inverse = expand_inverse,                                     \
++        .priv = (void *)&id##_curve,                                       \
+     };
+ EXPAND_FUNCTION(expand_bt2390_h, pl_tone_map_bt2390, PL_HDR_PQ, DVBRIDGE_EXPAND_HIGHLIGHTS)
+ EXPAND_FUNCTION(expand_bt2390_m, pl_tone_map_bt2390, PL_HDR_PQ, DVBRIDGE_EXPAND_MIDTONES)
+@@ -802,16 +809,42 @@ EXPAND_FUNCTION(expand_spline_h, pl_tone_map_spline, PL_HDR_PQ, DVBRIDGE_EXPAND_
+ EXPAND_FUNCTION(expand_spline_m, pl_tone_map_spline, PL_HDR_PQ, DVBRIDGE_EXPAND_MIDTONES)
+ #undef EXPAND_FUNCTION
+ 
+-/* the function of brighter than mastered over the curve of a mapping (NULL: none, or one whose scaling is not that
+- * of its curve) */
+-static const struct pl_tone_map_function *expand_function(const struct pl_tone_map_function *under, int mode)
++#define EXPAND_FUNCTIONS 6
++static const struct pl_tone_map_function *const expand_all[EXPAND_FUNCTIONS] = {
++    &expand_bt2390_h, &expand_bt2390_m, &expand_st2094_h, &expand_st2094_m, &expand_spline_h, &expand_spline_m};
++
++/* the functions of the other shapes, one for each step of where it starts and of what is held back (as
++ * minimum_functions: libplacebo makes the curve's table again only where the function or its parameters change,
++ * pl_tone_map_params_equal(), so the shape is in which function it is), each made the first time it is asked for */
++static struct expand_shaped {
++    struct pl_tone_map_function function;
++    struct expand_curve curve;
++} expand_shaped[EXPAND_FUNCTIONS][DVBRIDGE_BRIGHTER_START_STEPS][DVBRIDGE_BRIGHTER_HELD_STEPS];
++static pthread_mutex_t expand_shaped_lock = PTHREAD_MUTEX_INITIALIZER;
++
++/* the function of brighter than mastered over the curve of a mapping, with the shape start, held (NULL: none, or one
++ * whose scaling is not that of its curve); the default shape's is the function of before the shape itself */
++static const struct pl_tone_map_function *expand_function(const struct pl_tone_map_function *under, int mode,
++                                                          int start, int held)
+ {
+-    static const struct pl_tone_map_function *const all[] = {&expand_bt2390_h, &expand_bt2390_m, &expand_st2094_h,
+-                                                             &expand_st2094_m, &expand_spline_h, &expand_spline_m};
+-    for (size_t i = 0; i < sizeof(all) / sizeof(*all); ++i) {
+-        const struct expand_curve *c = all[i]->priv;
+-        if (c->under == under && c->mode == mode && all[i]->scaling == under->scaling)
+-            return all[i];
++    for (size_t i = 0; i < EXPAND_FUNCTIONS; ++i) {
++        const struct expand_curve *c = expand_all[i]->priv;
++        if (c->under != under || c->mode != mode || expand_all[i]->scaling != under->scaling)
++            continue;
++        const unsigned from = dvbridge_brighter_start_step(start), kept = dvbridge_brighter_held_step(held);
++        if (!from && !kept)
++            return expand_all[i];
++        struct expand_shaped *e = &expand_shaped[i][from][kept];
++        pthread_mutex_lock(&expand_shaped_lock);
++        if (!e->function.map) {
++            e->curve = *c;
++            e->curve.from = (float)(DVBRIDGE_BRIGHTER_START_MIN + (int)from * DVBRIDGE_BRIGHTER_START_STEP);
++            e->curve.share = (float)(100 - (int)kept * DVBRIDGE_BRIGHTER_HELD_STEP) / 100.0f;
++            e->function = *expand_all[i];
++            e->function.priv = &e->curve;
++        }
++        pthread_mutex_unlock(&expand_shaped_lock);
++        return &e->function;
+     }
+     return NULL;
+ }
+@@ -1000,15 +1033,17 @@ void dvbridge_display_mapping(const struct dvbridge_hdr10_mapping *m, const int
+             params->tone_mapping_function = f;
+     }
+     /* Hades: brighter than mastered (expand_inverse()), for a scene that it takes up: its brightest (as libplacebo
+-     * reads it, 100 cd/m2 at least) below the display's peak and at more than 100 cd/m2 */
++     * reads it, 100 cd/m2 at least) below the display's peak and above where the curve starts (100 cd/m2 by default),
++     * and some of the rise given */
+     if ((m->expand == DVBRIDGE_EXPAND_HIGHLIGHTS || m->expand == DVBRIDGE_EXPAND_MIDTONES) && !sdr) {
+         float s_nits = 0.0f;
+         pl_color_space_nominal_luma_ex(pl_nominal_luma_params(.color = source, .metadata = params->metadata,
+                                                                .scaling = PL_HDR_NITS, .out_max = &s_nits));
+         const float least = m->peak < 100.0f ? m->peak : 100.0f;
+         s_nits = s_nits > least ? s_nits : least;
+-        const struct pl_tone_map_function *f = expand_function(params->tone_mapping_function, m->expand);
+-        if (f && s_nits < m->peak - 0.01f && expand_strength(s_nits) > 0.0f) {
++        const struct pl_tone_map_function *f =
++            expand_function(params->tone_mapping_function, m->expand, m->expand_start, m->expand_held);
++        if (f && s_nits < m->peak - 0.01f && expand_strength(f->priv, s_nits) > 0.0f) {
+             params->tone_mapping_function = f;
+             params->inverse_tone_mapping = true;
+         }
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index a2b73cae59f3cd3c756d881ac0fb8196fbc4919c..44878e46dcefbc65d7600033e1bdb92fb79dcdf6 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -16,6 +16,7 @@
+ #include <libplacebo/shaders/colorspace.h>
+ #include "dvbridge_core.h"
+ #include "dvbridge_trims.h"
++#include "dvbridge_gl_pack.h" /* (Hades: dvbridge_brighter_start_step(); no GL in it) */
+ 
+ struct dvbridge_color {
+     struct pl_color_space color;
+@@ -233,6 +234,12 @@ struct dvbridge_hdr10_mapping {
+      * brightest is below the display's peak is taken up towards it (dvbridge_display_mapping()), for an HDR10
+      * target. DVBRIDGE_EXPAND_OFF where nothing sets it: as before, bit for bit; another value counts as it. */
+     int expand;
++    /* Hades: ... where it starts and how much of its rise it gives (videoscreen.hadesdvbrighterstart and
++     * videoscreen.hadesdvbrighteramount): expand_start in cd/m2 and expand_held, the percent of the rise held back, the
++     * shape of dvbridge_brighter_curve_shaped() of dvbridge_gl_pack.h, never a curve above the default's. 0, 0 where
++     * nothing sets them: the curve as before, bit for bit. */
++    int expand_start;
++    int expand_held;
+     /* Hades: of a plain PQ picture (HDR10, HDR10+), a trade of its brightness that the user asked for, none of
+      * them the most faithful (DVBRIDGE_HDR10_BRIGHTNESS_*, map_trades() in dvbridge_render.c). 0, as mastered,
+      * where nothing sets it: as before, bit for bit. */
+@@ -290,6 +297,11 @@ static inline bool dvbridge_hdr10_mapping_same(const struct dvbridge_hdr10_mappi
+         a->trims_off != b->trims_off || a->expand != b->expand || a->brightness != b->brightness ||
+         a->highlight_detail != b->highlight_detail)
+         return false;
++    /* (the shape of brighter than mastered, by its steps, where it is on) */
++    if ((a->expand == DVBRIDGE_EXPAND_HIGHLIGHTS || a->expand == DVBRIDGE_EXPAND_MIDTONES) &&
++        (dvbridge_brighter_start_step(a->expand_start) != dvbridge_brighter_start_step(b->expand_start) ||
++         dvbridge_brighter_held_step(a->expand_held) != dvbridge_brighter_held_step(b->expand_held)))
++        return false;
+     for (int i = 0; i < 8; ++i)
+         if ((a->source_known && a->source_xy[i] != b->source_xy[i]) ||
+             (a->gamut == DVBRIDGE_HDR10_GAMUT_CUSTOM && a->target_xy[i] != b->target_xy[i]))
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index c72671156d58179d4733ad83e551e5708ff294db..df08855b58bf9ca8b1998ad44bbabc76e7a924a3 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -126,8 +126,9 @@ struct reuse_key {
+     uintptr_t upscaler;
+     /* Hades: the black lifted (dvbridge_render_set_black_lift()) */
+     unsigned black_lift;
+-    /* Hades: more brightness and the display's peak that its curve is made with (dvbridge_render_set_brighter()) */
+-    int brighter;
++    /* Hades: more brightness, its shape and the display's peak that its curve is made with
++     * (dvbridge_render_set_brighter(), dvbridge_render_set_brighter_shape()) */
++    int brighter, brighter_start, brighter_held;
+     unsigned display_peak;
+ };
+ 
+@@ -199,9 +200,9 @@ struct dvbridge_renderer {
+     bool tunnel, tunnel_frame;
+     /* Hades: the black lifted in the pixels of standard output (dvbridge_render_set_black_lift()) */
+     unsigned black_lift;
+-    /* Hades: more brightness (dvbridge_render_set_brighter()) and the display's peak (dvbridge_render_set_cm40()), the
+-     * serializer's, kept here for the reuse key */
+-    int brighter;
++    /* Hades: more brightness and its shape (dvbridge_render_set_brighter(), dvbridge_render_set_brighter_shape()) and
++     * the display's peak (dvbridge_render_set_cm40()), the serializer's, kept here for the reuse key */
++    int brighter, brighter_start, brighter_held;
+     unsigned display_peak;
+     struct dvbridge_context *context;
+     struct dvbridge_candidate *pending;
+@@ -1735,6 +1736,8 @@ static bool reuse_key_of(const struct dvbridge_renderer *r, const struct pl_fram
+     k->step = r->step;
+     k->black_lift = r->black_lift;
+     k->brighter = r->brighter;
++    k->brighter_start = r->brighter_start;
++    k->brighter_held = r->brighter_held;
+     k->display_peak = r->display_peak;
+     k->base_transfer = r->base_transfer;
+     k->gui_level = r->gui_level;
+@@ -4549,6 +4552,8 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
+     ref->upscale_uncomposed = main->upscale_uncomposed;
+     /* (Hades: and more brightness, whose curve comes with main's metadata, for the reuse key) */
+     ref->brighter = main->brighter;
++    ref->brighter_start = main->brighter_start;
++    ref->brighter_held = main->brighter_held;
+     ref->display_peak = main->display_peak;
+     dvbridge_gl_drain_errors();
+     struct dvbridge_gl_state state;
+@@ -4945,6 +4950,7 @@ void dvbridge_render_set_black_lift(struct dvbridge_renderer *r, int lift)
+ static void brighter_to_serializer(struct dvbridge_renderer *r)
+ {
+     dvbridge_set_brighter(r->context, r->low_latency ? DVBRIDGE_BRIGHTER_OFF : r->brighter);
++    dvbridge_set_brighter_shape(r->context, r->brighter_start, r->brighter_held);
+ }
+ 
+ void dvbridge_render_set_brighter(struct dvbridge_renderer *r, int mode)
+@@ -4956,6 +4962,19 @@ void dvbridge_render_set_brighter(struct dvbridge_renderer *r, int mode)
+     brighter_to_serializer(r);
+ }
+ 
++void dvbridge_render_set_brighter_shape(struct dvbridge_renderer *r, int start, int held)
++{
++    if (!r)
++        return;
++    /* (as steps, so that two values of one step are one key: dvbridge_brighter_start_step()) */
++    r->brighter_start = DVBRIDGE_BRIGHTER_START_MIN +
++                        (int)dvbridge_brighter_start_step(start) * DVBRIDGE_BRIGHTER_START_STEP;
++    r->brighter_held = (int)dvbridge_brighter_held_step(held) * DVBRIDGE_BRIGHTER_HELD_STEP;
++    if (r->brighter_start == DVBRIDGE_BRIGHTER_START_MIN)
++        r->brighter_start = 0;
++    brighter_to_serializer(r);
++}
++
+ void dvbridge_render_set_form(struct dvbridge_renderer *r, int l5, unsigned form)
+ {
+     if (r)
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 3ddbcaf120b53f5464e28dba019b8bf151e735a8..4381c068b2cdbcb653e7ac7dacefa0bec39e5373 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -797,6 +797,12 @@ void dvbridge_render_set_black_lift(struct dvbridge_renderer *renderer, int lift
+  * menus. From the next frame prepared; DVBRIDGE_BRIGHTER_OFF, the default: the same bytes as without it. */
+ #define DVBRIDGE_RENDER_BRIGHTER 1
+ void dvbridge_render_set_brighter(struct dvbridge_renderer *renderer, int mode);
++/* Hades: where more brightness starts and how much of its rise it gives (videoscreen.hadesdvbrighterstart and
++ * videoscreen.hadesdvbrighteramount; dvbridge_set_brighter_shape() of dvbridge_core.h: start in cd/m2, held the
++ * percent of the rise held back), from the next frame prepared; 0, 0, the default: the curve as before, the same
++ * bytes */
++#define DVBRIDGE_RENDER_BRIGHTER_SHAPE 1
++void dvbridge_render_set_brighter_shape(struct dvbridge_renderer *renderer, int start, int held);
+ /* Hades: whether a frame whose RPU has no content mapping v4.0 part is sent with dovi_tool's default one
+  * (dvbridge_set_cm40_default()); false by default */
+ void dvbridge_render_add_cm40_default(struct dvbridge_renderer *renderer, bool add);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 752f7f3de3caab84abb706943bd615546d3231c1..94171d37b1486a193268aec849df0c12643020cc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -703,8 +703,9 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
+   dvbridge_render_set_black_step(m_renderer, m_blackStep);
+   // ... and the black lifted in the pixels (SetBlackLift())
+   dvbridge_render_set_black_lift(m_renderer, m_blackLift);
+-  // ... and brighter than mastered in standard output (SetBrighter())
++  // ... and brighter than mastered in standard output (SetBrighter()), with its shape (SetBrighterShape())
+   dvbridge_render_set_brighter(m_renderer, m_brighter);
++  dvbridge_render_set_brighter_shape(m_renderer, m_brighterStart, m_brighterHeld);
+   pl_opengl_wrap_params output{};
+   output.width = 3840;
+   output.height = 2160;
+@@ -1955,7 +1956,8 @@ void CDVBridgeGLES::StartSignalPresented(bool presented)
+   m_direct = false;
+ }
+ 
+-bool CDVBridgeGLES::PrepareGraphics(int whitePercent, bool newScene, int expand)
++bool CDVBridgeGLES::PrepareGraphics(int whitePercent, bool newScene, int expand, int expandStart,
++                                    int expandHeld)
+ {
+   m_prepared = m_packed = false;
+   m_direct = false;
+@@ -1974,7 +1976,8 @@ bool CDVBridgeGLES::PrepareGraphics(int whitePercent, bool newScene, int expand)
+   // of a white starts a scene. Hades: with an SDR video under the GUI expanded to HDR, those of the expanded
+   // picture (dvbridge_graphics_range_expanded()), with the display's peak of UseContentMapping()
+   if (!m_graphicsMade || m_graphicsWhite != whitePercent || m_graphicsScene != newScene ||
+-      m_graphicsExpand != expand || m_graphicsPeak != peak || m_graphicsLowLatency != m_lowLatencyOn)
++      m_graphicsExpand != expand || m_graphicsStart != expandStart || m_graphicsHeld != expandHeld ||
++      m_graphicsPeak != peak || m_graphicsLowLatency != m_lowLatencyOn)
+   {
+     av_free(m_graphics);
+     m_graphics = nullptr;
+@@ -1982,8 +1985,8 @@ bool CDVBridgeGLES::PrepareGraphics(int whitePercent, bool newScene, int expand)
+     dvbridge_graphics_range range{};
+     m_graphicsWhy = nullptr;
+     const bool ranged =
+-        expand ? dvbridge_graphics_range_expanded(white, expand == DVBRIDGE_BRIGHTER_MIDTONES, peak, &range,
+-                                                  &m_graphicsWhy)
++        expand ? dvbridge_graphics_range_expanded_shaped(white, expand == DVBRIDGE_BRIGHTER_MIDTONES, expandStart,
++                                                         expandHeld, peak, &range, &m_graphicsWhy)
+                : dvbridge_graphics_range_of(white, &range);
+     if (ranged && !m_lowLatencyOn)
+       m_graphics = dvbridge_graphics_metadata_of(&range, white, newScene, &m_graphicsSize);
+@@ -1992,6 +1995,8 @@ bool CDVBridgeGLES::PrepareGraphics(int whitePercent, bool newScene, int expand)
+     m_graphicsWhite = m_graphicsMade ? whitePercent : 0;
+     m_graphicsScene = newScene;
+     m_graphicsExpand = expand;
++    m_graphicsStart = expandStart;
++    m_graphicsHeld = expandHeld;
+     m_graphicsPeak = peak;
+     m_graphicsLowLatency = m_lowLatencyOn;
+     if (!m_graphicsMade)
+@@ -2299,6 +2304,13 @@ void CDVBridgeGLES::SetBrighter(int mode)
+   dvbridge_render_set_brighter(m_renderer, mode);
+ }
+ 
++void CDVBridgeGLES::SetBrighterShape(int start, int held)
++{
++  m_brighterStart = start;
++  m_brighterHeld = held;
++  dvbridge_render_set_brighter_shape(m_renderer, start, held);
++}
++
+ unsigned int CDVBridgeGLES::TakeL1Changes()
+ {
+   const unsigned int changes = m_l1Changes;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 9efe1daf59e377468e08b9d334c8a7707dd27a70..076397a065f79698989e6e646b6f5b8d052e4215 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -108,13 +108,16 @@ public:
+    *        with the display's peak of UseContentMapping(), and the metadata describe that picture; 0 none.
+    *        GraphicsRangeInUse() says what was taken: the caller expands the video by that curve, and only where
+    *        its top is not 0.
++   * \param expandStart, expandHeld Hades: ... where that curve starts (cd/m2) and the percent of its rise held back
++   *        (videoscreen.hadesdvbrighterstart and videoscreen.hadesdvbrighteramount; 0, 0, the default: the curve as
++   *        before)
+    *
+    * Hades: with Low-Latency (SetLowLatency()), which sends no metadata, the frame is the GUI as it is drawn,
+    * packed as a picture of Low-Latency is (dvbridge_render_graphics() without metadata): the display shows it
+    * as it is sent. An SDR video under it is expanded to the peak of the display's Low-Latency target, the
+    * mapping's, instead of that of UseContentMapping(); the range says so the same way.
+    */
+-  bool PrepareGraphics(int whitePercent, bool newScene, int expand = 0);
++  bool PrepareGraphics(int whitePercent, bool newScene, int expand = 0, int expandStart = 0, int expandHeld = 0);
+   //! ... what the metadata of the last frame of graphics prepared say (for the log; the curve of an SDR video
+   //! expanded under the GUI: top 0 where none), and why an expansion asked for was not taken (nullptr: it was)
+   const dvbridge_graphics_range& GraphicsRangeInUse() const { return m_graphicsRange; }
+@@ -507,6 +510,9 @@ public:
+   //! sent, a choice that is not the most faithful (videoscreen.hadesdvbrighter,
+   //! dvbridge_render_set_brighter(): DVBRIDGE_BRIGHTER_*); off by default
+   void SetBrighter(int mode);
++  //! Hades: ... where it starts (cd/m2) and the percent of its rise held back (videoscreen.hadesdvbrighterstart and
++  //! videoscreen.hadesdvbrighteramount, dvbridge_render_set_brighter_shape()); 0, 0 by default: the curve as before
++  void SetBrighterShape(int start, int held);
+   //! The prepared frame goes out in the source transport
+   bool SourceTransport() const { return m_prepared && m_pendingDetail.transport == 0; }
+ 
+@@ -887,6 +893,8 @@ private:
+   int m_blackStep = 0; //!< Hades: see SetBlackStep()
+   int m_blackLift = 0; //!< Hades: see SetBlackLift()
+   int m_brighter = 0; //!< Hades: see SetBrighter()
++  int m_brighterStart = 0; //!< Hades: see SetBrighterShape()
++  int m_brighterHeld = 0;
+   int m_l5Form = 0; //!< Hades: see SetMetadataForm()
+   unsigned int m_formWanted = 0;
+   const char* m_sourceWhyLogged = nullptr; //!< why a frame went out converted, last logged
+@@ -958,6 +966,8 @@ private:
+   //! ... the expansion of an SDR video under the GUI that they were made for, with the display's peak, what they
+   //! say, and why an expansion asked for was not taken
+   int m_graphicsExpand = 0;
++  int m_graphicsStart = 0;
++  int m_graphicsHeld = 0;
+   unsigned int m_graphicsPeak = 0;
+   dvbridge_graphics_range m_graphicsRange{};
+   const char* m_graphicsWhy = nullptr;
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 1ff2deed608fc81d394b069554ae0e1bc6f47755..ed9f1791b091659dc481008a197e2fe9f7f52552 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -402,6 +402,8 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvblackstep",
+     "videoscreen.hadesdvblacklift",
+     "videoscreen.hadesdvbrighter",
++    "videoscreen.hadesdvbrighterstart",
++    "videoscreen.hadesdvbrighteramount",
+     // (the picture profiles are turned off; the profiles themselves are kept, below)
+     "videoscreen.hadesprofiles",
+     "videoscreen.hadesdvavibt2020",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index b5bfcd5e152061a4d20f41415184323ca49392a8..ef97df373fc53bec06215e59bc9140ed02100d77 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -657,6 +657,10 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBLACKLIFT = "videoscreen.hadesdvblacklift";
+   //! Hades: brighter than mastered in standard (TV-led) Dolby Vision output (dvbridge_metadata.h, brighter)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBRIGHTER = "videoscreen.hadesdvbrighter";
++  //! Hades: where brighter than mastered starts and how much of its rise it gives, for the three settings that take a
++  //! scene up on its curve (dvbridge_gl_pack.h, dvbridge_brighter_curve_shaped())
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVBRIGHTERSTART = "videoscreen.hadesdvbrighterstart";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVBRIGHTERAMOUNT = "videoscreen.hadesdvbrighteramount";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVAVIBT2020 = "videoscreen.hadesdvavibt2020";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVGAMUTFINE = "videoscreen.hadesdvgamutfine";
+   //! ... and whether a picture on the screen is kept there instead of being drawn again
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 7ba1c992e3718c5aa94d5bb1f3c8dca334d28428..65fa4878eb9f59e3a1f81f7f67b9191d0ce121cc 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -1089,6 +1089,10 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // passive DisplayPort adaptor (System > Display): label and help (Estuary: the core id less 5350)
+   if (labelId >= 63150 && labelId <= 63153)
+     return CGUIUtils::GetHadesString(labelId, labelId - 5350);
++  // Hades (2.0): where brighter than mastered starts and how much of its rise it gives (System > Dolby Vision): labels
++  // and help (Estuary: the core id less 6080)
++  if (labelId >= 63960 && labelId <= 63979)
++    return CGUIUtils::GetHadesString(labelId, labelId - 6080);
+   return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(labelId);
+ }
+ 
+diff --git a/xbmc/windowing/gbm/DVEngineSettings.h b/xbmc/windowing/gbm/DVEngineSettings.h
+index d898cafe3a6a088ece596b3c498477ea0996f82b..fc4cf20600c645435ee6e7654de1f890819e689e 100644
+--- a/xbmc/windowing/gbm/DVEngineSettings.h
++++ b/xbmc/windowing/gbm/DVEngineSettings.h
+@@ -10,6 +10,7 @@
+ 
+ #include "settings/SettingTakeOver.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <string>
+ 
+@@ -125,6 +126,10 @@ struct CDVEngineSettings
+     int blackLift = 0;
+     //! videoscreen.hadesdvbrighter
+     int brighter = 0;
++    //! videoscreen.hadesdvbrighterstart and videoscreen.hadesdvbrighteramount, as DVBrighterShape() reads them: where
++    //! it starts (cd/m2; 0 at the default) and the percent of its rise held back (0 at the default)
++    int brighterStart = 0;
++    int brighterHeld = 0;
+   };
+   //! What advancedsettings.xml says (its defaults: nothing)
+   struct Advanced
+@@ -170,6 +175,10 @@ struct CDVEngineSettings
+   //! brighter than mastered in standard output, in the pixels and the level 1 metadata, not the most faithful
+   //! (CDVBridgeGLES::SetBrighter(): DVBRIDGE_BRIGHTER_*)
+   int brighter = 0;
++  //! ... where it starts (cd/m2) and the percent of its rise held back (CDVBridgeGLES::SetBrighterShape()); 0, 0 at
++  //! their defaults, and where it is off
++  int brighterStart = 0;
++  int brighterHeld = 0;
+   // what advancedsettings.xml decided, for the log
+   bool aheadByAdvanced = false;
+   bool stepByAdvanced = false;
+@@ -219,6 +228,8 @@ struct CDVEngineSettings
+     s.blackStep = read.blackStep < -256 ? -256 : read.blackStep > 256 ? 256 : read.blackStep;
+     s.blackLift = read.blackLift < 0 ? 0 : read.blackLift > 256 ? 256 : read.blackLift;
+     s.brighter = read.brighter == 1 || read.brighter == 2 ? read.brighter : 0;
++    s.brighterStart = s.brighter && read.brighterStart > 100 ? std::min(read.brighterStart, 1000) : 0;
++    s.brighterHeld = s.brighter ? std::clamp(read.brighterHeld, 0, 100) : 0;
+     s.aviBt2020 = read.aviBt2020;
+     return s;
+   }
+@@ -292,7 +303,9 @@ struct CDVEngineSettings
+               " codes (not the most faithful)";
+     if (brighter)
+       text += std::string(", brighter than mastered in the pixels and the level 1 metadata, ") +
+-              (brighter == 2 ? "highlights and mid-tones" : "highlights") + " (not the most faithful)";
++              (brighter == 2 ? "highlights and mid-tones" : "highlights") + " (not the most faithful)" +
++              (brighterStart ? ", from " + std::to_string(brighterStart) + " cd/m2" : std::string()) +
++              (brighterHeld ? ", " + std::to_string(100 - brighterHeld) + " % of its rise" : std::string());
+     if (aviBt2020)
+       text += "; the AVI InfoFrame of the tunnel says BT.2020";
+     if (!PathKept() || !StepKept())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 7b81312443b91939b7d2dfe1f8a25c1706c20935..3cf16e3632d3ba43e8980b499a4206d393ad9a30 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4376,6 +4376,30 @@ bool ProfileBool(const std::shared_ptr<CSettings>& settings,
+   return BoolSetting(settings, id, absent);
+ }
+ 
++// Hades: where brighter than mastered starts and how much of its rise it gives (videoscreen.hadesdvbrighterstart and
++// videoscreen.hadesdvbrighteramount), for every setting that takes a scene up on its curve: start in cd/m2 (0 at the
++// default, 100) and held, the percent of the rise held back (0 at the default, all of it given), as
++// dvbridge_brighter_curve_shaped() of dvbridge_gl_pack.h takes them
++void DVBrighterShape(const std::shared_ptr<CSettings>& settings, unsigned int video, int& start, int& held)
++{
++  const int from = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTERSTART, video,
++                              DVBRIDGE_BRIGHTER_START_MIN);
++  const int amount = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTERAMOUNT, video, 100);
++  start = from > DVBRIDGE_BRIGHTER_START_MIN ? std::min(from, DVBRIDGE_BRIGHTER_START_MAX) : 0;
++  held = 100 - std::clamp(amount, 0, 100);
++}
++
++// ... for the log: where it starts and how much it gives, where they are not at their defaults
++std::string DVBrighterShapeText(int start, int held)
++{
++  std::string text;
++  if (start)
++    text += StringUtils::Format(", from {} cd/m2 (videoscreen.hadesdvbrighterstart)", start);
++  if (held)
++    text += StringUtils::Format(", {} % of its rise (videoscreen.hadesdvbrighteramount)", 100 - held);
++  return text;
++}
++
+ // Hades: what of the engine of native output the picture profile of the video of now gives (the trims
+ // sent, the black lifted, brighter than mastered in standard output): read when native output starts
+ // (DVEngineRead()), and again when a profile is chosen by hand for the video (DVProfileReread())
+@@ -4385,6 +4409,7 @@ void DVProfileEngineRead(const std::shared_ptr<CSettings>& settings, CDVEngineSe
+   read.trims = !ProfileBool(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, video, false);
+   read.blackLift = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKLIFT, video, 0);
+   read.brighter = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTER, video, 0);
++  DVBrighterShape(settings, video, read.brighterStart, read.brighterHeld);
+ }
+ 
+ // Hades: Dolby Vision rebuilt as HDR10 is sent as HDR10+ (videoscreen.hadesdvashdr10plus) only
+@@ -7801,6 +7826,8 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::DVConversionMappingOf(const Vid
+                                            video, DVBRIDGE_EXPAND_OFF, profiled),
+                                 static_cast<int>(DVBRIDGE_EXPAND_OFF),
+                                 static_cast<int>(DVBRIDGE_EXPAND_MIDTONES));
++    // ... where it starts and how much of its rise it gives (0, 0 at their defaults: the curve as before)
++    DVBrighterShape(settings, video, mapping.expand_start, mapping.expand_held);
+     // where the colours of the picture can be: the gamut of its mastering display, which the
+     // stream's HDR10 metadata gives (red, green, blue in that order, as FFmpeg gives them)
+     mapping.source_known = false;
+@@ -7934,11 +7961,12 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+       if (mapping.expand != DVBRIDGE_EXPAND_OFF && !plain)
+         CLog::Log(LOGINFO,
+                   "DVBridge: brighter than mastered (videoscreen.hadesdvexpand, not the most "
+-                  "faithful): a scene brighter than 100 cd/m2 and dimmer than the display's {} "
+-                  "cd/m2 is taken up towards that peak, {}",
+-                  mapping.peak,
++                  "faithful): a scene brighter than {} cd/m2 and dimmer than the display's {} "
++                  "cd/m2 is taken up towards that peak, {}{}",
++                  mapping.expand_start ? mapping.expand_start : DVBRIDGE_BRIGHTER_START_MIN, mapping.peak,
+                   mapping.expand == DVBRIDGE_EXPAND_MIDTONES ? "from 10 cd/m2 (the mid-tones too)"
+-                                                             : "its highlights");
++                                                             : "its highlights",
++                  DVBrighterShapeText(mapping.expand_start, mapping.expand_held));
+     }
+     else if (m_dvConvertMappingSet)
+       CLog::Log(LOGINFO, "DVBridge: Dolby Vision as HDR10 is sent as mastered, not mapped");
+@@ -7989,6 +8017,8 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::DVLowLatencyTarget(
+         ProfileInt(now, CSettings::SETTING_VIDEOSCREEN_HADESDVEXPAND, video, DVBRIDGE_EXPAND_OFF,
+                    profiled),
+         static_cast<int>(DVBRIDGE_EXPAND_OFF), static_cast<int>(DVBRIDGE_EXPAND_MIDTONES));
++    // ... where it starts and how much of its rise it gives (0, 0 at their defaults: the curve as before)
++    DVBrighterShape(now, video, mapping.expand_start, mapping.expand_held);
+     const double xy[8] = {dv.redX, dv.redY, dv.greenX, dv.greenY, dv.blueX, dv.blueY, 0.3127, 0.3290};
+     for (int i = 0; i < 8; ++i)
+       mapping.target_xy[i] = static_cast<float>(xy[i]);
+@@ -8188,11 +8218,12 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVLowLatencyMapping(
+       (!m_dvLowLatencyMappingSet || !dvbridge_hdr10_mapping_same(&mapping, &m_dvLowLatencyMapping)))
+     CLog::Log(LOGINFO,
+               "DVBridge: Low-Latency brighter than mastered (videoscreen.hadesdvexpand, not the most "
+-              "faithful): a scene brighter than 100 cd/m2 and dimmer than the display's {:.0f} cd/m2 is "
+-              "taken up towards that peak, {}",
+-              mapping.peak,
++              "faithful): a scene brighter than {} cd/m2 and dimmer than the display's {:.0f} cd/m2 is "
++              "taken up towards that peak, {}{}",
++              mapping.expand_start ? mapping.expand_start : DVBRIDGE_BRIGHTER_START_MIN, mapping.peak,
+               mapping.expand == DVBRIDGE_EXPAND_MIDTONES ? "from 10 cd/m2 (the mid-tones too)"
+-                                                         : "its highlights");
++                                                         : "its highlights",
++              DVBrighterShapeText(mapping.expand_start, mapping.expand_held));
+   // Hades: where Low-Latency is sent because the display offers no other form, the user is told, once, how
+   // the TV maps the picture itself (DVLowLatencyOnlyUsed() checks the display)
+   if (mapping.enabled)
+@@ -8757,20 +8788,24 @@ void CWinSystemGbmGLESContext::DVProfileReread()
+   m_dvEngine.trims = resolved.trims;
+   m_dvEngine.blackLift = resolved.blackLift;
+   m_dvEngine.brighter = resolved.brighter;
++  m_dvEngine.brighterStart = resolved.brighterStart;
++  m_dvEngine.brighterHeld = resolved.brighterHeld;
+   if (m_dvBridge)
+   {
+     m_dvBridge->SendTrims(m_dvEngine.trims);
+     m_dvBridge->SetBlackLift(m_dvEngine.blackLift);
+     m_dvBridge->SetBrighter(m_dvEngine.brighter);
++    m_dvBridge->SetBrighterShape(m_dvEngine.brighterStart, m_dvEngine.brighterHeld);
+   }
+   DVContentMappingRead();
+   CLog::Log(LOGINFO,
+             "DVBridge: a picture profile was chosen for this video: read again, the trims {}, the "
+-            "black lifted by {} and brighter than mastered {}{}",
++            "black lifted by {} and brighter than mastered {}{}{}",
+             m_dvEngine.trims ? "sent" : "not sent", m_dvEngine.blackLift,
+             m_dvEngine.brighter == 2   ? "on the highlights and mid-tones"
+             : m_dvEngine.brighter == 1 ? "on the highlights"
+                                        : "off",
++            DVBrighterShapeText(m_dvEngine.brighterStart, m_dvEngine.brighterHeld),
+             m_outputHandover.HeldLowLatency()
+                 ? "; the mapping of Low-Latency (its curve, trim pass and brighter than mastered) "
+                   "follows it from the next video"
+@@ -8927,6 +8962,7 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+     m_dvBridge->SetBlackStep(m_dvEngine.blackStep);
+     m_dvBridge->SetBlackLift(m_dvEngine.blackLift);
+     m_dvBridge->SetBrighter(m_dvEngine.brighter);
++    m_dvBridge->SetBrighterShape(m_dvEngine.brighterStart, m_dvEngine.brighterHeld);
+   }
+   // in the log the first time, and when they change
+   if (!m_dvEngineTold || !(m_dvEngine == m_dvEngineLogged))
+@@ -11363,8 +11399,12 @@ bool CWinSystemGbmGLESContext::DVMenusPrepare()
+       m_dvMenusSdr && m_dvMenusSdrDrawn == m_dvMenusSdrPass && m_dvMenusSdrFbo.IsValid();
+   const int expand =
+       sdrVideo && m_compositeShader->CanExpand() && m_compositeShader->IsPQ() ? m_dvMenusSdrExpand : 0;
+-  const bool newScene = white != m_dvMenusWhite || expand != m_dvMenusExpand;
+-  if (!m_dvBridge->PrepareGraphics(white, newScene, expand))
++  // ... where its curve starts and how much of its rise it gives (videoscreen.hadesdvbrighterstart and
++  // videoscreen.hadesdvbrighteramount, read with it)
++  const int start = expand ? m_dvMenusSdrStart : 0, held = expand ? m_dvMenusSdrHeld : 0;
++  const bool newScene = white != m_dvMenusWhite || expand != m_dvMenusExpand || start != m_dvMenusStart ||
++                        held != m_dvMenusHeld;
++  if (!m_dvBridge->PrepareGraphics(white, newScene, expand, start, held))
+   {
+     m_dvMenusPrepareFailed = true;
+     return false;
+@@ -11392,10 +11432,11 @@ bool CWinSystemGbmGLESContext::DVMenusPrepare()
+     if (expand && range.top)
+       CLog::Log(LOGINFO,
+                 "DVBridge: the SDR video under the menus is expanded to HDR (SDR videos expanded to HDR, "
+-                "{}, not the most faithful): its white, {:.1f} cd/m2, goes to {:.1f} cd/m2 and its luma "
++                "{}{}, not the most faithful): its white, {:.1f} cd/m2, goes to {:.1f} cd/m2 and its luma "
+                 "above {:.1f} cd/m2 goes up on the curve of brighter than mastered (12-bit PQ codes {}, {}, "
+                 "{}); the GUI over it is not; {}",
+                 expand == DVBRIDGE_BRIGHTER_MIDTONES ? "highlights and mid-tones" : "highlights",
++                DVBrighterShapeText(start, held),
+                 UTILS::PqLevelToNits(range.white), UTILS::PqLevelToNits(range.top),
+                 UTILS::PqLevelToNits(range.knee), range.knee, range.white, range.top,
+                 m_dvBridge->LowLatency()
+@@ -11411,6 +11452,8 @@ bool CWinSystemGbmGLESContext::DVMenusPrepare()
+   }
+   m_dvMenusWhite = white;
+   m_dvMenusExpand = expand;
++  m_dvMenusStart = start;
++  m_dvMenusHeld = held;
+   m_dvMenusSdrExpanded = sdrVideo && range.top != 0;
+   m_dvFrame = true;
+   // Hades: ... with the SDR video that goes out with them under the GUI, drawn in this pass
+@@ -11623,6 +11666,8 @@ void CWinSystemGbmGLESContext::DVMenusCarrySdr(const VideoPicture& picture)
+                          ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVSDREXPAND)
+                          : 0;
+     m_dvMenusSdrExpand = mode == DVBRIDGE_BRIGHTER_HIGHLIGHTS || mode == DVBRIDGE_BRIGHTER_MIDTONES ? mode : 0;
++    // ... where it starts and how much of its rise it gives (0, 0 at their defaults: the curve as before)
++    DVBrighterShape(settings, DVBRIDGE::VideoNumber(), m_dvMenusSdrStart, m_dvMenusSdrHeld);
+   }
+   // what Kodi asks of the output meanwhile (the renderer sets up the colorimetry and the HDR signalling of its
+   // SDR picture) goes back after the restoration that ends the menus, as after a native video
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 6f4974dabb285bad28d5bd5e88389638e9f2050a..73ff8eb49e6a80d00c0198143ebcbbe7151c91d9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1543,6 +1543,10 @@ private:
+   int m_dvMenusWhite = 0; //!< ... the GUI white (percent) of the metadata of the last frame, 0: none yet
+   //! ... the expansion of the SDR video under them asked for with that frame (videoscreen.hadesdvsdrexpand), 0 none
+   int m_dvMenusExpand = 0;
++  //! ... and where its curve starts and the percent of its rise held back (videoscreen.hadesdvbrighterstart and
++  //! videoscreen.hadesdvbrighteramount; 0, 0 at their defaults)
++  int m_dvMenusStart = 0;
++  int m_dvMenusHeld = 0;
+   bool m_dvMenusTarget = false; //!< ... the GUI of this frame is drawn into the GUI's FBO for them
+   bool m_dvMenusPrepareFailed = false; //!< ... the frame of this pass could not be prepared
+   std::chrono::steady_clock::time_point m_dvMenusAsked{}; //!< ... when CDVMenus::Start() was last asked
+@@ -1570,6 +1574,8 @@ private:
+   //! ... expanded to HDR (videoscreen.hadesdvsdrexpand, read when it is taken: 1 highlights, 2 and mid-tones, 0 not),
+   //! and whether the last frame of them expanded it (the player information, any thread)
+   int m_dvMenusSdrExpand = 0;
++  int m_dvMenusSdrStart = 0; //!< ... where its curve starts and the percent of its rise held back, read with it
++  int m_dvMenusSdrHeld = 0;
+   std::atomic<bool> m_dvMenusSdrExpanded{false};
+   void DVMenusCarrySdr(const VideoPicture& picture);
+   //! ... its picture converted into the frame of the menus, expanded by the curve of expand where not nullptr

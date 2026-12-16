@@ -16,7 +16,8 @@
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), the response of Dolby Vision mapped to SDR to the
 # scene's minimum (stage l1min), the HDR10 metadata told of Dolby Vision for each kind of level 6 block (stage
-# l6static), what the luma hook of an upscaler's shader sees in a
+# l6static), where brighter than mastered starts and how much of its rise it gives where Hades maps Dolby Vision to the
+# display (stage expandshape), what the luma hook of an upscaler's shader sees in a
 # picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the upscalers
 # with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), what the bridge says of an
 # HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the player makes the
@@ -45,7 +46,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l6static upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l6static expandshape upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1735,6 +1736,39 @@ stage_l6static() {
       else rg_item "l6static-mutant-$name" FAILED "$n checks of $want fail, $o others"; fi
     else rg_item "l6static-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
     rg_rm "$RG_W/mut/l6static-$name" "$O/m-$name"
+  done
+  rg_rm "$O/t"
+}
+
+# Where brighter than mastered starts and how much of its rise it gives (expandshape_test.c, 2.0:
+# dvbridge_hdr10_mapping::expand_start and expand_held, videoscreen.hadesdvbrighterstart and
+# videoscreen.hadesdvbrighteramount) where Hades maps Dolby Vision to the display (Low-Latency, Dolby Vision as HDR10
+# mapped to it), through libplacebo's own table of the tone curve: in one direction the shape at its default keeps the
+# function of before and its table bit for bit; in the other every start and share held back takes the scene's
+# brightest where its definition says, no table above the default's nor below the scene as mastered, one function a
+# step. A mutant gives more than the default's rise where some of it is held back: the checks of the definition and of
+# the ceiling must fail, and no other.
+stage_expandshape() {
+  local K L F O v n o m name want
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/expandshape; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/expandshape_test.c" "$O/t" ||
+    { rg_item expandshape FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/expandshape.log" nice -n 19 timeout 600 "$O/t"
+  v=$(rg_pass "$O/expandshape.log" '^PASSED: 0 failed$')
+  rg_item expandshape "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/expandshape.log") checks; $(grep -a -m1 '^ok:   definition: ' "$O/expandshape.log" | cut -c19-200)"
+  # <mutant>:<ERE of the ids of the checks that must fail, and of no other>
+  for m in 'above:(definition|ceiling)'; do
+    name=${m%%:*}; want=${m#*:}
+    if mutant "expandshape-$name" "$TS/mut-expandshape-$name.py" dvbridge_placebo.c &&
+      rg_bridge "$RG_W/mut/expandshape-$name" "$L" "$F" "$TS/expandshape_test.c" "$O/m-$name"; then
+      rg_log "$O/m-$name.log" nice -n 19 timeout 600 "$O/m-$name"
+      n=$(grep -a -c -E "^FAIL: $want" "$O/m-$name.log"); o=$(grep -a '^FAIL:' "$O/m-$name.log" | grep -a -c -v -E "^FAIL: $want")
+      if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then
+        rg_item "expandshape-mutant-$name" PASSED "caught: $n checks fail ($(grep -a '^FAIL:' "$O/m-$name.log" | sed 's/^FAIL: //; s/:.*//' | tr '\n' ' ' | sed 's/ $//')), no other"
+      else rg_item "expandshape-mutant-$name" FAILED "$n checks of $want fail, $o others"; fi
+    else rg_item "expandshape-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/expandshape-$name" "$O/m-$name"
   done
   rg_rm "$O/t"
 }

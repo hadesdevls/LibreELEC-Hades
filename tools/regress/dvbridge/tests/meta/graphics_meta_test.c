@@ -388,6 +388,47 @@ int main(void)
     CHECK(expanded_taken == expanded_asked,
           "%d of %d whites, peaks and modes of an expanded video: metadata the serializer takes, the source at the top",
           expanded_taken, expanded_asked);
+#ifdef DVBRIDGE_GRAPHICS_RANGE_SHAPED
+    /* Hades (2.0): ... with the shape of its curve (dvbridge_graphics_range_expanded_shaped(): where it starts, the
+     * share of its rise held back). In one direction, the default shape (0 0, 100 0) gives the range of
+     * dvbridge_graphics_range_expanded() byte for byte, for every white of the setting, display and mode; in the
+     * other, a start above the GUI's white leaves the video as it is, and half of the rise takes it half as far, its
+     * top at most the default's */
+    {
+        int same = 0, cases = 0, lower = 0, higher = 0;
+        for (int pct = 25; pct <= 300; pct += 5)
+            for (int pk = 0; pk < 4; pk++)
+                for (int mid = 0; mid <= 1; mid++) {
+                    static const unsigned peaks[4] = {2669, 3079, 3388, 3696};
+                    const double white = 203.0 * pct / 100.0;
+                    struct dvbridge_graphics_range r0, r1, r2, rh;
+                    const char *w0 = NULL, *w1 = NULL, *w2 = NULL, *wh = NULL;
+                    memset(&r0, 0, sizeof r0);
+                    memset(&r1, 0, sizeof r1);
+                    memset(&r2, 0, sizeof r2);
+                    memset(&rh, 0, sizeof rh);
+                    const bool b0 = dvbridge_graphics_range_expanded(white, mid, peaks[pk], &r0, &w0);
+                    const bool b1 = dvbridge_graphics_range_expanded_shaped(white, mid, 0, 0, peaks[pk], &r1, &w1);
+                    const bool b2 = dvbridge_graphics_range_expanded_shaped(white, mid, 100, 0, peaks[pk], &r2, &w2);
+                    dvbridge_graphics_range_expanded_shaped(white, mid, 100, 50, peaks[pk], &rh, &wh);
+                    cases++;
+                    same += b0 == b1 && b0 == b2 && !memcmp(&r0, &r1, sizeof r0) && !memcmp(&r0, &r2, sizeof r0) &&
+                            w0 == w1 && w0 == w2;
+                    lower += r0.top && rh.top && rh.top < r0.top && rh.top >= r0.white + 2;
+                    higher += rh.top > (r0.top ? r0.top : 0) || rh.max > r0.max || rh.avg > r0.avg;
+                }
+        CHECK(same == cases && lower > 0 && !higher,
+              "the shape of an expanded video: %d of %d at the default as without it, byte for byte; half of the rise "
+              "lower in %d, above the default in %d",
+              same, cases, lower, higher);
+        struct dvbridge_graphics_range r;
+        const char *why = NULL;
+        memset(&r, 0, sizeof r);
+        CHECK(dvbridge_graphics_range_expanded_shaped(203.0, false, 250, 0, 3079, &r, &why) && !r.top && why &&
+                  strstr(why, "where more brightness starts"),
+              "a start of 250 cd/m2 above the GUI's white of 203: the video not expanded (%s)", why ? why : "none said");
+    }
+#endif
     check_video_after_menus();
     /* Hades: the 12-bit PQ code of a display's peak (dvbridge_graphics_pq_code(): the peak of Low-Latency that an
      * SDR video under the menus is expanded to), as the exact PQ gives it */
