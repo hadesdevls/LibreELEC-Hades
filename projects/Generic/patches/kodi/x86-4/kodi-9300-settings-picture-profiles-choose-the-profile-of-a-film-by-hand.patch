@@ -38,9 +38,9 @@ the one that each picture takes.
  .../dialogs/GUIDialogSettingsBase.cpp         |   4 +
  xbmc/video/dialogs/GUIDialogVideoSettings.cpp |  69 ++++++++
  xbmc/video/dialogs/GUIDialogVideoSettings.h   |   9 +
- .../windowing/gbm/WinSystemGbmGLESContext.cpp |  89 ++++++++--
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  87 +++++++--
  xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  13 ++
- 10 files changed, 524 insertions(+), 28 deletions(-)
+ 10 files changed, 522 insertions(+), 28 deletions(-)
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
 index ee2be44b7d18ba875cb9e86acce2c36f3ee3b6bc..950948bbc9283ad29d6f082798b213506dcb824e 100644
@@ -292,19 +292,19 @@ index fd5742e98d12c13c6e3e828a1698de81761c2e31..e83affeb9312174383b620447f815d5a
 +
  } // namespace KODI::SETTINGS::PROFILES
 diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
-index e5edc93a7d32228d786c49648a272dad35ed9642..3c53b365915d7a07c920a1321236d522be82186c 100644
+index d4770285b50fe920928251b4a70ad42e56601d7d..65bdb47a0765b67d1255948280f77ad91b7b7ec0 100644
 --- a/xbmc/settings/HadesProfilesKodi.cpp
 +++ b/xbmc/settings/HadesProfilesKodi.cpp
-@@ -25,6 +25,8 @@
- #include "settings/SettingsComponent.h"
+@@ -30,6 +30,8 @@
  #include "settings/dialogs/GUIDialogSettingsBase.h"
  #include "settings/lib/Setting.h"
+ #include "storage/MediaManager.h"
 +#include "filesystem/File.h"
 +#include "utils/Digest.h"
  #include "utils/DisplayIdentity.h"
  #include "utils/StringUtils.h"
  #include "utils/Variant.h"
-@@ -48,9 +50,61 @@ struct Kept
+@@ -53,9 +55,61 @@ struct Kept
  {
    unsigned int video = 0;
    std::shared_ptr<const Decision> decision;
@@ -366,7 +366,7 @@ index e5edc93a7d32228d786c49648a272dad35ed9642..3c53b365915d7a07c920a1321236d522
  std::shared_ptr<CSettings> SettingsNow()
  {
    const auto component = CServiceBroker::GetSettingsComponent();
-@@ -103,20 +157,120 @@ void DecideFor(unsigned int video, const Facts& facts)
+@@ -108,20 +162,120 @@ void DecideFor(unsigned int video, const Facts& facts)
    const std::vector<Profile> profiles = Saved(*settings, &why);
    if (!why.empty())
      CLog::Log(LOGWARNING, "Picture profiles: the profiles saved are not read ({}): none is used", why);
@@ -538,10 +538,10 @@ index 1350c976a3353a296a34d3555204c347b8b605ca..5b1051e1242692e26ac41839d9ac9097
   * \brief Decides the profile of a video and says it in kodi.log (the video thread, with the first picture
   *        of the video, before its renderer is set up)
 diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
-index 01d4e12a6d922624fa7ffdae0397ee7444c22276..a80892042161ef0ab3ba48ff736e9f70299bcf47 100644
+index 9b501d454b0a81bd326e5832ca3a279d4c9452c1..f2ab8ecb5e3e257b71c664678afb355f672389f2 100644
 --- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
 +++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
-@@ -810,6 +810,10 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+@@ -814,6 +814,10 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
    // what discs with BD-Live keep, deleted (Player > Discs, Blu-ray): label, help
    if (labelId == 65700 || labelId == 65701)
      return CGUIUtils::GetHadesString(labelId, labelId);
@@ -686,10 +686,10 @@ index bdde5a25b73df0c240e18a780b4fa384d17a8916..bd5e6cb9de4954791c71bbba85b0091a
 +  std::vector<std::string> m_pictureProfileNames; //!< ... of these, as the list showed them
  };
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-index 907a9d740b0a2b8abee0888ce034fc5b3a8c6728..19bd41a36258aca7f572213086205373a7c1ff74 100644
+index ddd96826d9089b7dcbe922e32cdb3bf2b0e32301..aa8e1079d955991d00772cecdf2e6a31bd22059c 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
-@@ -3851,6 +3851,12 @@ unsigned int DVBRIDGE::VideoNumber()
+@@ -3886,6 +3886,12 @@ unsigned int DVBRIDGE::VideoNumber()
    return CDVBridgeGLES::ContentMappingVideo();
  }
  
@@ -702,7 +702,7 @@ index 907a9d740b0a2b8abee0888ce034fc5b3a8c6728..19bd41a36258aca7f572213086205373
  void DVBRIDGE::NewVideo()
  {
    // what the user chose for the video before is not for this one (Hades: a choice kept for the
-@@ -4300,6 +4306,16 @@ bool ProfileBool(const std::shared_ptr<CSettings>& settings,
+@@ -4346,6 +4352,16 @@ bool ProfileBool(const std::shared_ptr<CSettings>& settings,
    return BoolSetting(settings, id, absent);
  }
  
@@ -719,21 +719,18 @@ index 907a9d740b0a2b8abee0888ce034fc5b3a8c6728..19bd41a36258aca7f572213086205373
  // Hades: Dolby Vision rebuilt as HDR10 is sent as HDR10+ (videoscreen.hadesdvashdr10plus) only
  // while the setting it is under is on, as the settings window shows it (greyed out while "Dolby
  // Vision as HDR10 when needed" is off): with that off, a stream whose base layer is no picture by
-@@ -7857,7 +7873,13 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
-   if (m_outputHandover.HoldsOutput())
+@@ -8080,6 +8096,10 @@ bool CWinSystemGbmGLESContext::BeginDVBridge(bool hdr10Tunnel, int guiTransfer)
    {
-     if (m_dvBridge && m_guiCompositing && m_compositeShader)
-+    {
-+      // Hades: a picture profile chosen by hand for the video of now: what this output read of it
-+      // when it started is read again, with this frame
-+      if (m_dvProfileChanged.exchange(false))
-+        DVProfileReread();
-       return true;
-+    }
-     return DVBridgeBeginRejected("gui-compositing");
-   }
-   auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
-@@ -8266,11 +8288,56 @@ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
+     if (!m_dvBridge || !m_guiCompositing || !m_compositeShader)
+       return DVBridgeBeginRejected("gui-compositing");
++    // Hades: a picture profile chosen by hand for the video of now: what this output read of it
++    // when it started is read again, with this frame
++    if (m_dvProfileChanged.exchange(false))
++      DVProfileReread();
+     // Hades: Low-Latency that goes on from the video before or from the menus
+     // (CDVModeMove::HandsOver()): this video's pictures are mapped by its own mapping
+     // (TakeDVLowLatencyMapping(): the gamut of its mastering display, and the settings of
+@@ -8515,11 +8535,56 @@ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
    m_dvRepeatFlipPending = false;
    m_hdr10TunnelGuard.Reset();
    m_hdr10TunnelSlowTold = false;
@@ -792,7 +789,7 @@ index 907a9d740b0a2b8abee0888ce034fc5b3a8c6728..19bd41a36258aca7f572213086205373
    {
      const auto settings = SettingsNow();
      // (or as the picture profile of the video of now gives it)
-@@ -8304,16 +8371,6 @@ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
+@@ -8553,16 +8618,6 @@ void CWinSystemGbmGLESContext::DVNativeOutputBegins()
      }
      m_dvBridge->UseContentMapping(mode, peak, declaredPeak);
    }
@@ -809,7 +806,7 @@ index 907a9d740b0a2b8abee0888ce034fc5b3a8c6728..19bd41a36258aca7f572213086205373
  }
  
  void CWinSystemGbmGLESContext::DVNativeOutputEnds(bool restored)
-@@ -8386,10 +8443,9 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+@@ -8635,10 +8690,9 @@ void CWinSystemGbmGLESContext::DVEngineRead()
    read.keepRepeats = !settings ||
                       !settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVKEEPREPEATS) ||
                       settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVKEEPREPEATS);
@@ -823,19 +820,19 @@ index 907a9d740b0a2b8abee0888ce034fc5b3a8c6728..19bd41a36258aca7f572213086205373
    read.fineGamut = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVGAMUTFINE, false);
    // Hades: the form of the metadata sent (to compare with licensed players)
    read.l5Form = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVL5FORM);
-@@ -8397,7 +8453,6 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+@@ -8646,7 +8700,6 @@ void CWinSystemGbmGLESContext::DVEngineRead()
    read.l254Zero = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVL254ZERO, false);
    read.l3Neutral = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVL3NEUTRAL, false);
    read.blackStep = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKSTEP);
 -  read.blackLift = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKLIFT, video, 0);
+   read.brighter = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTER);
    read.aviBt2020 = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVAVIBT2020, false);
    CDVEngineSettings::Advanced fromFile;
-   if (advanced)
 diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-index 07cfd496cc46388079339eca198cd744cfe255e9..1c0c716ba285a2e3c9f8992bf20b1ee8eb7a09aa 100644
+index 9a0d06ea1137bd5e1a8d2a33ba375c7d959e3c47..ef0dfd9b41aa274cc80b5c6712b904ebc9db81c3 100644
 --- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
 +++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
-@@ -1475,6 +1475,19 @@ private:
+@@ -1560,6 +1560,19 @@ private:
    //! ends (EndDVBridge(), after its restoration; restored: the ordinary output came back): also where the output
    //! goes from the menus to a video, and from a video back to the menus, without the transport ending
    void DVNativeOutputBegins();
