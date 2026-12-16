@@ -8,8 +8,10 @@
 # HadesTakeOvers() of Settings.cpp, with DVBRIDGE::Hdr10PlusModeFromOld/ToOld: true in guisettings.xml becomes "Where the
 # display has no HDR10+", what it did); nothing but the take-over names the boolean; the decision reads the setting,
 # keeps what sent a video as Dolby Vision to a display that takes HDR10+ and gives it to the player information,
-# which has its sentence and what to do; the value has its Spanish in Estuary. Prints FAIL lines and HDR10PLUS-SRC
-# PASSED or FAILED (n) last.
+# which has its sentence and what to do; the value has its Spanish in Estuary. (2.0) A frame whose metadata cannot be
+# queued (the blob not made, or not added to the request) takes away those queued before, which the kernel keeps from
+# the last commit, as a frame without metadata does (SetHDR10Plus(), Step::SEND), and the log says what goes out.
+# Prints FAIL lines and HDR10PLUS-SRC PASSED or FAILED (n) last.
 import os
 import re
 import sys
@@ -122,6 +124,19 @@ need('Property(hades.sum.todo),hdr10plusmode)">$ADDON[skin.estuary 54970]' in v,
 # the value in Spanish (the settings show core strings, translated in Estuary)
 need('if(labelId==62877)returnCGUIUtils::GetHadesString(62877,54968);' in
      flat(read('xbmc/settings/dialogs/GUIDialogSettingsBase.cpp')), 'the value 62877 shown from Estuary\'s 54968')
+
+# (2.0) a frame whose metadata cannot be queued: those of the frame before do not go out with it
+w = read('xbmc/windowing/gbm/WinSystemGbm.cpp')
+plus = body(w, 'void CWinSystemGbm::SetHDR10Plus(')
+send = plus[plus.find('case CHDR10PlusOutput::Step::SEND:'):plus.find('case CHDR10PlusOutput::Step::CLEAR:')]
+failed = flat(body(send, 'if (!blob.IsValid() || !drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, blob.Get()))'))
+need('constboolbefore=m_hdr10Plus.Active()||connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY).value_or(0)!=0;'
+     in failed, 'a frame not queued: what was queued before, and what the kernel keeps, are looked at')
+need('constboolcleared=before&&drm->AddProperty(connector,CHDR10PlusOutput::PROPERTY,0);if(cleared)'
+     'm_hdr10Plus.Queued(0,std::nullopt);' in failed,
+     'a frame not queued takes them away, as a frame without metadata does (Step::CLEAR)')
+need('!before||cleared?"itgoesoutasHDR10"' in failed and failed.endswith('break;}'),
+     'kodi.log says HDR10 only where nothing of before goes out with the frame')
 
 if fails:
     print('FAILED (%d)' % len(fails))

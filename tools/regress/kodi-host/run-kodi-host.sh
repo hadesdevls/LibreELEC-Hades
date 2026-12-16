@@ -36,7 +36,8 @@
 #             HDR10+ of its own is sent with (dualhdr_test.cpp), the passes of the interface loop (VideoPasses.h),
 #             and the strings of the projector settings in Estuary; "Play HDR10+ videos as Dolby Vision", its three
 #             values and the boolean of earlier builds taken over (policy_test.cpp), and in the source the setting,
-#             its take-over and its readers (hdr10plus_src.py); (2.0) HDR over the tunnel in every mode
+#             its take-over and its readers, and (2.0) a frame whose metadata cannot be queued taking away those of
+#             the frame before (hdr10plus_src.py); (2.0) HDR over the tunnel in every mode
 #             (hdr10tunnel_test.cpp: HDR10Tunnel.h off as before and on against the rule written the other way
 #             round, in every combination, and in the source the setting, what the window feeds the rule with, the
 #             reset list and the strings)
@@ -243,7 +244,9 @@
 #   cefix     the fixes taken from CoreELEC's forks (CREDITS.md names them): Kodi's TestAEPackIEC61937,
 #             TestAEStreamParser and TestAEChannelLayout with googletest, built as a release build is (NDEBUG) with
 #             the sanitizers (the IEC 61937 packers, a DTS header without a channel arrangement, the top-back channels
-#             of a decoded layout), TestStereoEyeSize (one eye of a full frame of 3D), the 3D patterns of file names
+#             of a decoded layout; 2.0: an E-AC-3 frame with all its dependent frames), TestEAC3Burst (2.0: E-AC-3 of
+#             1, 2 or 3 blocks in bursts of six, the first one a set, no frame lost while it is sought, against a model
+#             of each rule before), TestStereoEyeSize (one eye of a full frame of 3D), the 3D patterns of file names
 #             (cefix/stereo_names.py), what the engine counts of a passthrough packet against its IEC 61937 burst on
 #             the wire for every type and a pause (cefix/delay_accounting_test.cpp, with Kodi's packers), the family
 #             names of font collections with a face that does not load or has no
@@ -354,7 +357,8 @@
 #             after a failure of each kind, and a disc image read again after its server failed once); and the
 #             credentials of an address sent to its own server only (credentials_test.cpp: CredentialOrigin.h with
 #             HttpSourceMemory.cpp: the server of an address, the options that carry credentials, what the address
-#             a redirect led to gets of the first one and what is kept for the first server;
+#             a redirect led to gets of the first one and what is kept for the first address, as CCurlFile asks for
+#             it, and for no other address of its server;
 #             credentials_src_check.py: CCurlFile, the stream factory and the probe of a disc image use them); and an
 #             address of HTTP as libcurl takes it (httpaddress_test.cpp: HttpAddress.h with HttpSourceMemory.cpp: its
 #             spaces and the letters of its path encoded, nothing else, and the memory of the addresses that finds it
@@ -389,7 +393,9 @@
 #             waits for it, what each look at the kernel's EDID gives, and sequences of looks (a receiver back after a
 #             second, a TV that stays off, another TV) (output/edidreturn_test.cpp: EdidReturn.h); and in the
 #             source (output/edidreturn_src.py) the wait in DVNewVideo(), without a probe, once per absence, and the
-#             look at what came back; with their mutants
+#             look at what came back; the EDID known read under the lock of the looks, which a move to another output
+#             takes too; every EDID read letting the next absence be waited for; and a look that reads nothing of
+#             the output blocking native output as an EDID not read; with their mutants
 #   dp420     (2.0) HDR in YCbCr where RGB would be 8 bits, also through a DisplayPort to HDMI converter
 #             (videoscreen.hadeshdr420 2, DVBRIDGE_HDR_YCBCR420 "converter"): the value that Kodi sets for each value
 #             of the setting and a chosen colour format, with a driver that offers "converter" and one that does not

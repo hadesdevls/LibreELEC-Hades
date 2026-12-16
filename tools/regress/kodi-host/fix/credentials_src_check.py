@@ -6,7 +6,9 @@
 # (ParseAndCorrectUrl()) and sends the cookie, the user and password, and the headers Authorization and Cookie only to
 # a request on that server: after a redirect, m_url is where it led, and a request that starts again there (a seek)
 # goes without them. Where the server a redirect led to refuses the address later, the request that asks the first
-# address again takes the credentials kept for its server, in Open() and at a seek (AfterRefusal()). The stream
+# address again takes the credentials kept for it (2.0: for that address, as ParseAndCorrectUrl() makes it with
+# CREDENTIALS::AddressAsAsked(), not for its server; first dropping the cookie and the credential headers the file
+# held), in Open() and at a seek (AfterRefusal()). The stream
 # factory and the probe of a disc image give the address a redirect led to the options of the first one through
 # CREDENTIALS::CarryOver(), not all of them as before. Prints FAIL lines and CREDENTIALS-SRC PASSED or FAILED (n)
 # last.
@@ -70,10 +72,17 @@ need(re.search(r'return false;\s*\}$', goes), 'CredentialsGoToUrl() does not end
 parse = body(curl, 'void CCurlFile::ParseAndCorrectUrl(')
 need(re.search(r'\n  m_credentialsOrigin = CREDENTIALS::OriginOf\(url2\);\n', parse),
      'ParseAndCorrectUrl() does not take the server of the address the credentials came with')
+need(parse.rstrip().endswith('  m_url = CREDENTIALS::AddressAsAsked(url2);\n}'),
+     'ParseAndCorrectUrl() does not ask for the address that the credentials of a redirect are kept for')
 
 take = body(curl, 'void CCurlFile::TakeCredentialsFor(')
-need('CHttpSourceMemory::FindCredentials(origin)' in take and 'm_credentialsOrigin = origin;' in take,
-     'TakeCredentialsFor() does not take the credentials kept for the server it asks')
+need('const auto kept = CHttpSourceMemory::FindCredentials(url);' in take and
+     'm_credentialsOrigin = CREDENTIALS::OriginOf(CURL(url));' in take,
+     'TakeCredentialsFor() does not take the credentials kept for the address it asks')
+need(re.search(r'if \(!kept\.has_value\(\)\)\s*return;.*m_cookie\.clear\(\);\s*std::erase_if\(m_requestheaders,\s*'
+               r'\[\]\(const auto& header\) \{ return CREDENTIALS::IsCredential\(header\.first\); \}\);'
+               r'.*from\.GetProtocolOptions\(options\);', take, re.S),
+     'TakeCredentialsFor() adds the credentials kept to those the file held (its cookie, its credential headers)')
 
 open_ = body(curl, 'bool CCurlFile::Open(const CURL& url)')
 need(re.search(r'm_url = from->origin;\s*m_origUrl = from->origin;\s*TakeCredentialsFor\(m_url\);', open_),

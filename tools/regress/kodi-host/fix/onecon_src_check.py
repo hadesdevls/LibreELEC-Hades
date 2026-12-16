@@ -7,7 +7,8 @@
 #   before: checked once the file is open, on the server of the effective address (where a redirect sent; the server
 #   a seek connects to again and the one AfterRefusal() remembers), not before, on the server of the address asked.
 # - CCurlFile::ParseAndCorrectUrl() gives libcurl the address through HTTP_ADDRESS::Encoded() (httpaddress_test.cpp
-#   runs its rules), and CHttpSourceMemory::Key() takes it the same way.
+#   runs its rules), and CHttpSourceMemory::Key() takes it the same way: (2.0) last, through
+#   CREDENTIALS::AddressAsAsked(), which the credentials kept for the address are found by too.
 # - The timeline scan of an internet source opens no connection of its own to a file of such a server.
 # Prints FAIL lines and ONECON-SRC PASSED or FAILED (n) last.
 import os
@@ -58,9 +59,9 @@ need(len(re.findall(r'AllowsOneConnection\(', opened)) == 1,
      'Open() checks the one connection in another place too (before the redirect: the server of the address asked)')
 
 parse = body(curl, 'void CCurlFile::ParseAndCorrectUrl(')
-last = parse.rfind('    m_url = url2.Get();\n')
-encoded = parse.find('  m_url = HTTP_ADDRESS::Encoded(m_url);\n')
-need(last > 0 and encoded > last,
+encoded = parse.find('  m_url = CREDENTIALS::AddressAsAsked(url2);\n')
+asked = body(read('xbmc/filesystem/CredentialOrigin.h'), 'inline std::string AddressAsAsked(CURL url)')
+need(encoded > 0 and parse.rfind('m_url = ') == encoded + 2 and 'return HTTP_ADDRESS::Encoded(' in asked,
      'ParseAndCorrectUrl() does not give libcurl the address with its spaces and letters encoded')
 memory = read('xbmc/filesystem/HttpSourceMemory.cpp')
 key = body(memory, 'std::string CHttpSourceMemory::Key(std::string_view url)')

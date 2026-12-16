@@ -2,8 +2,9 @@
 // Copyright (C) 2026 LibreELEC Hades
 //
 // CURL for the host test of the credentials of an address (credentials_test.cpp): what CredentialOrigin.h names of
-// it. An address is read as scheme://[user[:password]@]host[:port][/path][|options] and written back the same way;
-// the protocol is translated as Kodi's (dav to http, davs to https)
+// it. An address is read as scheme://[user[:password]@]host[:port][/path][|options] and written back the same way,
+// or without its user and password (GetWithoutUserDetails(), as Kodi's); the protocol is translated as Kodi's (dav
+// to http, davs to https)
 #pragma once
 
 #include <string>
@@ -66,6 +67,14 @@ public:
   const std::string& GetUserName() const { return m_user; }
   const std::string& GetPassWord() const { return m_password; }
   const std::string& GetProtocolOptions() const { return m_options; }
+  std::string GetWithoutUserDetails(bool /* redact */ = false) const
+  {
+    CURL url(*this);
+    url.m_user.clear();
+    url.m_password.clear();
+    return url.Get();
+  }
+  void SetProtocol(const std::string& protocol) { m_protocol = protocol; }
   void SetProtocolOptions(const std::string& options) { m_options = options; }
   void SetUserName(const std::string& user) { m_user = user; }
   void SetPassword(const std::string& password) { m_password = password; }

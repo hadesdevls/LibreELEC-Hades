@@ -667,14 +667,29 @@ MUTANTS = [
         '  return OpenImplementation(file, flags);\n')], {'fileopen': 7}),
     # (2.0) the credentials of an address to its own server only: CredentialOrigin.h (credentials) and its users
     # (credentials_src)
+    # (... and with nothing left out, nothing is kept for its address to take back)
     m('credentials-carried-to-any-server-before', 'xbmc/filesystem/CredentialOrigin.h',
-      [('  if (OriginOf(from) == OriginOf(to))\n', '  if (true)\n')], {'credentials': 2}),
+      [('  if (OriginOf(from) == OriginOf(to))\n', '  if (true)\n')], {'credentials': 4}),
     m('credentials-cookie-not-one', 'xbmc/filesystem/CredentialOrigin.h',
       [('  return is("authorization") || is("cookie");\n', '  return is("authorization");\n')], {'credentials': 3}),
     m('credentials-no-default-port', 'xbmc/filesystem/CredentialOrigin.h',
-      [('  if (port <= 0)\n    port = s == "http"', '  if (false)\n    port = s == "http"')], {'credentials': 2}),
+      [('  if (port <= 0)\n    port = s == "http"', '  if (false)\n    port = s == "http"')], {'credentials': 1}),
     m('credentials-not-kept', 'xbmc/filesystem/CredentialOrigin.h',
-      [('  CHttpSourceMemory::RememberCredentials(OriginOf(from), from.Get());\n', '')], {'credentials': 1}),
+      [('  CHttpSourceMemory::RememberCredentials(AddressAsAsked(from), from.Get());\n', '')], {'credentials': 3}),
+    # (2.0) kept for the address as CCurlFile asks for it (AddressAsAsked()), not for its server; that address
+    m('credentials-kept-for-the-server-before', 'xbmc/filesystem/CredentialOrigin.h',
+      [('  CHttpSourceMemory::RememberCredentials(AddressAsAsked(from), from.Get());\n',
+        '  CHttpSourceMemory::RememberCredentials(OriginOf(from), from.Get());\n')], {'credentials': 3}),
+    m('credentials-address-not-translated', 'xbmc/filesystem/CredentialOrigin.h',
+      [('  url.SetProtocol(url.GetTranslatedProtocol());\n', '')], {'credentials': 2}),
+    m('credentials-address-with-options', 'xbmc/filesystem/CredentialOrigin.h',
+      [('  url.SetProtocolOptions("");\n', '')], {'credentials': 1}),
+    m('credentials-address-with-user', 'xbmc/filesystem/CredentialOrigin.h',
+      [('  return HTTP_ADDRESS::Encoded(!url.GetUserName().empty() && !url.GetPassWord().empty()\n',
+        '  return HTTP_ADDRESS::Encoded(false\n')], {'credentials': 4}),
+    m('credentials-address-user-alone-left-out', 'xbmc/filesystem/CredentialOrigin.h',
+      [('  return HTTP_ADDRESS::Encoded(!url.GetUserName().empty() && !url.GetPassWord().empty()\n',
+        '  return HTTP_ADDRESS::Encoded(!url.GetUserName().empty()\n')], {'credentials': 1}),
     m('curl-cookie-to-any-server-before', 'xbmc/filesystem/CurlFile.cpp',
       [('  if (!m_cookie.empty() && credentials)\n', '  if (!m_cookie.empty())\n')], {'credentials_src': 1}),
     m('curl-user-to-any-server-before', 'xbmc/filesystem/CurlFile.cpp',
@@ -684,6 +699,21 @@ MUTANTS = [
       {'credentials_src': 1}),
     m('curl-credentials-server-not-taken', 'xbmc/filesystem/CurlFile.cpp',
       [('  m_credentialsOrigin = CREDENTIALS::OriginOf(url2);\n', '')], {'credentials_src': 1}),
+    # (2.0) the credentials kept for the address asked again, in place of those the file held
+    m('curl-credentials-taken-for-the-server-before', 'xbmc/filesystem/CurlFile.cpp',
+      [('  const auto kept = CHttpSourceMemory::FindCredentials(url);\n',
+        '  const auto kept = CHttpSourceMemory::FindCredentials(CREDENTIALS::OriginOf(CURL(url)));\n')],
+      {'credentials_src': 1}),
+    m('curl-credentials-cookie-kept', 'xbmc/filesystem/CurlFile.cpp',
+      [('  m_cookie.clear();\n  std::erase_if(m_requestheaders,\n', '  std::erase_if(m_requestheaders,\n')],
+      {'credentials_src': 1}),
+    m('curl-credentials-headers-kept', 'xbmc/filesystem/CurlFile.cpp',
+      [('  std::erase_if(m_requestheaders,\n'
+        '                [](const auto& header) { return CREDENTIALS::IsCredential(header.first); });\n', '')],
+      {'credentials_src': 1}),
+    m('curl-address-not-as-kept', 'xbmc/filesystem/CurlFile.cpp',
+      [('  m_url = CREDENTIALS::AddressAsAsked(url2);\n', '  m_url = HTTP_ADDRESS::Encoded(url2.Get());\n')],
+      {'credentials_src': 1, 'onecon_src': 1}),
     m('curl-asked-again-without-credentials', 'xbmc/filesystem/CurlFile.cpp',
       [('      m_origUrl = from->origin;\n      TakeCredentialsFor(m_url);\n', '      m_origUrl = from->origin;\n')],
       {'credentials_src': 1}),
@@ -703,8 +733,10 @@ MUTANTS = [
       [('  if (m_multisession && CHttpSourceMemory::AllowsOneConnection(HostOf(m_url)))\n',
         '  if (m_multisession && CHttpSourceMemory::AllowsOneConnection(url2.GetHostName()))\n')],
       {'onecon_src': 2}),
-    m('address-not-encoded', 'xbmc/filesystem/CurlFile.cpp',
-      [('  m_url = HTTP_ADDRESS::Encoded(m_url);\n', '')], {'onecon_src': 1}),
+    m('address-not-encoded', 'xbmc/filesystem/CredentialOrigin.h',
+      [('  return HTTP_ADDRESS::Encoded(!url.GetUserName().empty() && !url.GetPassWord().empty()\n',
+        '  return std::string(!url.GetUserName().empty() && !url.GetPassWord().empty()\n')],
+      {'onecon_src': 1, 'credentials': 1}),
     m('address-key-as-written', 'xbmc/filesystem/HttpSourceMemory.cpp',
       [('  return HTTP_ADDRESS::Encoded(bar == std::string_view::npos ? url : url.substr(0, bar));\n',
         '  return std::string(bar == std::string_view::npos ? url : url.substr(0, bar));\n')],
@@ -2563,6 +2595,29 @@ MUTANTS = [
       [('      if (rate == 0xF)\n      {\n        loseSync();\n        continue;\n      }',
         '      if (rate == 0xF)\n        continue;')],
       {'cefix-ae': 2}),
+    # (2.0) an E-AC-3 frame with all its dependent frames (CAEStreamParser::JoinMoreDependents()): the rule before
+    # (the first one only), not after an AC-3 core, of any substream, of other blocks, the rest of a cut frame not
+    # waited for, and the header after the last one waited for (a unit of one dependent frame would wait for the next)
+    m('eac3-dependents-one-before', AEU + 'AEStreamInfo.cpp',
+      [('      m_fsize += fsizeMain;\n      JoinMoreDependents(data, size, fsizeMain);\n', '      m_fsize += fsizeMain;\n'),
+       ('        m_fsize += fsizeMain;\n        JoinMoreDependents(data, size, fsizeMain);\n',
+        '        m_fsize += fsizeMain;\n')],
+      {'cefix-ae': '-'}),
+    m('eac3-dependents-not-after-core', AEU + 'AEStreamInfo.cpp',
+      [('      m_fsize += fsizeMain;\n      JoinMoreDependents(data, size, fsizeMain);\n', '      m_fsize += fsizeMain;\n')],
+      {'cefix-ae': '-'}),
+    m('eac3-dependents-any-substream', AEU + 'AEStreamInfo.cpp',
+      [('        nextSubstream <= substream || ', '        ')], {'cefix-ae': '-'}),
+    m('eac3-dependents-any-blocks', AEU + 'AEStreamInfo.cpp',
+      [(' || (next[4] & 0xf0) != (first[4] & 0xf0))\n', ')\n')], {'cefix-ae': '-'}),
+    m('eac3-dependents-cut-not-waited', AEU + 'AEStreamInfo.cpp',
+      [('      m_needBytes = m_fsize + bytes;\n      m_fsize = 0;\n      return;\n', '      break;\n')],
+      {'cefix-ae': '-'}),
+    m('eac3-dependents-next-header-waited', AEU + 'AEStreamInfo.cpp',
+      [('  while (m_fsize <= size && size - m_fsize >= 8)\n  {\n',
+        '  while (m_fsize <= size)\n  {\n    if (size - m_fsize < 8)\n    {\n      m_needBytes = m_fsize + 8;\n'
+        '      m_fsize = 0;\n      return;\n    }\n')],
+      {'cefix-ae': '-'}),
     # ---- the receiver woken before the first frame of passthrough (2.0, audiooutput.hadeswakereceiver): each mutant
     # breaks one link from the setting to the bursts; StartRaw (engine_seek_raw.cpp) fails, its one test said twice
     m('audio-wake-ignored-by-the-sink', AAS,
@@ -2631,13 +2686,38 @@ MUTANTS = [
       {'cefix-src': 1}),
     m('cefix-hls-again-any', DMX, [('!m_abortRequested && mayBeHls)', '!m_abortRequested)')], {'cefix-src': 1}),
     # (2.0) E-AC-3 of 1, 2 or 3 blocks: the first burst after a start, a seek or a change of the stream begins with
-    # the first frame of a set of six blocks: not sought; sought without bound; convsync or blkid not read; a frame
-    # whose CRC fails dropped for it; the codec that does not ask the frame, or sends one before the set
+    # the first frame of a set of six blocks: not sought; the frames kept while it is sought dropped where none
+    # comes (the rule before: up to a burst less one lost at every start and seek of a stream that marks no set), or
+    # sent with the set, or never sent; asked for the first frame only; convsync or blkid not read; a frame whose CRC
+    # fails dropped for it; the codec that does not ask the frame, or sends one before the set
     m('eac3-set-not-sought', 'xbmc/cores/AudioEngine/Utils/EAC3Burst.h',
-      [('      if (!beginsSet)\n      {\n        --m_seekLeft;', '      if (false)\n      {\n        --m_seekLeft;')],
+      [('    if (m_seeking && beginsSet)\n', '    if (false)\n')], {'eac3burst': '-'}),
+    m('eac3-set-dropped-before', 'xbmc/cores/AudioEngine/Utils/EAC3Burst.h',
+      [('    return perBurst > 1 && (perBurst != m_perBurst || m_seeking);\n',
+        '    return perBurst > 1 && (perBurst != m_perBurst || (m_frames == 0 && m_seekLeft > 0));\n'),
+       ('      m_seeking = perBurst > 1;\n', '      m_seekLeft = perBurst > 1 ? perBurst - 1 : 0;\n'),
+       ('    // the first frame of a set: the burst begins with it, and what was kept before it is not sent\n'
+        '    if (m_seeking && beginsSet)\n    {\n      m_seeking = false;\n      m_frames = 0;\n    }\n',
+        '    if (m_frames == 0 && m_seekLeft > 0)\n    {\n      if (!beginsSet)\n      {\n        --m_seekLeft;\n'
+        '        return Result::BEFORE_SET;\n      }\n      m_seekLeft = 0;\n    }\n'),
+       ('      return m_seeking ? Result::BEFORE_SET : Result::PART;\n'
+        '    // (none of the frames of the burst began a set: they are the burst, and the next one follows)\n'
+        '    m_seeking = false;\n', '      return Result::PART;\n'),
+       ('    m_seeking = false;\n    m_data.clear();\n', '    m_seekLeft = 0;\n    m_data.clear();\n'),
+       ('  bool m_seeking{false}; //!< the first frame of a set is sought: what is kept may be before it\n',
+        '  unsigned int m_seekLeft{0}; //!< frames that may still go before the first of a set\n')],
+      {'eac3burst': '-'}),
+    m('eac3-set-kept-sent', 'xbmc/cores/AudioEngine/Utils/EAC3Burst.h',
+      [('      m_seeking = false;\n      m_frames = 0;\n    }\n', '      m_seeking = false;\n    }\n')],
       {'eac3burst': '-'}),
     m('eac3-set-unbounded', 'xbmc/cores/AudioEngine/Utils/EAC3Burst.h',
-      [('      m_seekLeft = perBurst > 1 ? perBurst - 1 : 0;', '      m_seekLeft = perBurst > 1 ? 1000 : 0;')],
+      [('      return m_seeking ? Result::BEFORE_SET : Result::PART;\n',
+        '      return m_seeking ? Result::BEFORE_SET : Result::PART;\n'
+        '    if (m_seeking)\n    {\n      m_frames = 0;\n      return Result::BEFORE_SET;\n    }\n')],
+      {'eac3burst': '-'}),
+    m('eac3-set-asked-once', 'xbmc/cores/AudioEngine/Utils/EAC3Burst.h',
+      [('    return perBurst > 1 && (perBurst != m_perBurst || m_seeking);\n',
+        '    return perBurst > 1 && (perBurst != m_perBurst || (m_seeking && m_frames == 0));\n')],
       {'eac3burst': '-'}),
     m('eac3-set-convsync-not-read', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
       [('    first = bits.Flag(); // convsync', '    bits.Skip(1); // convsync')], {'eac3burst': '-'}),
@@ -3303,6 +3383,32 @@ MUTANTS = [
         '            <option label="20422">2</option> <!-- always -->\n',
         '            <option label="62877">1</option> <!-- where the display has no HDR10+ -->\n')],
       {'hdr10plus_src': 2}),
+    # (2.0) a frame whose HDR10+ metadata cannot be queued: those of the frame before, which the kernel keeps, taken
+    # away (the rule before: they went out with it, and the log said HDR10); not taken away; only where Kodi queued
+    # them (not what the kernel has)
+    m('hdr10plus-src-unqueued-stale-before', G + 'WinSystemGbm.cpp',
+      [('        // The kernel keeps the value of the last commit: the metadata queued before would go out\n'
+        '        // with this frame. They are taken away, as for a frame without metadata (Step::CLEAR), and\n'
+        '        // the next frame sends its own.\n'
+        '        const bool before =\n'
+        '            m_hdr10Plus.Active() ||\n'
+        '            connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY).value_or(0) != 0;\n'
+        '        const bool cleared = before && drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, 0);\n'
+        '        if (cleared)\n'
+        '          m_hdr10Plus.Queued(0, std::nullopt);\n'
+        '        CLog::Log(LOGWARNING, "HDR10+: the metadata of a frame could not be queued: {}",\n'
+        '                  !before || cleared ? "it goes out as HDR10"\n'
+        '                                     : "nor could those of the frame before be taken away, which "\n'
+        '                                       "go out with it");\n',
+        '        CLog::Log(LOGWARNING, "HDR10+: the metadata of a frame could not be queued: it goes out "\n'
+        '                              "as HDR10");\n')],
+      {'hdr10plus_src': 4}),
+    m('hdr10plus-src-unqueued-not-cleared', G + 'WinSystemGbm.cpp',
+      [('        if (cleared)\n          m_hdr10Plus.Queued(0, std::nullopt);\n', '')], {'hdr10plus_src': 2}),
+    m('hdr10plus-src-unqueued-kernel-ignored', G + 'WinSystemGbm.cpp',
+      [('            m_hdr10Plus.Active() ||\n'
+        '            connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY).value_or(0) != 0;\n',
+        '            m_hdr10Plus.Active();\n')], {'hdr10plus_src': 2}),
     m('picture-hdr10plus-always-not-counted', PD,
       [('      {"videoscreen.hadesdvfromhdr10plusmode", MADE_DV_HDR10PLUS, ANY_VALUE, 54443, "made Dolby Vision"},',
         '      {"videoscreen.hadesdvfromhdr10plusmode", MADE_DV_HDR10PLUS, 1, 54443, "made Dolby Vision"},')],
@@ -4758,6 +4864,33 @@ MUTANTS = [
     m('edidreturn-src-stop-ignored', G + 'WinSystemGbm.cpp',
       [('    const EDID_RETURN::Step step = g_application.IsStopping()\n',
         '    const EDID_RETURN::Step step = false\n')], {'edidreturn_src': 1}),
+    # (2.0) the EDID known read outside the lock of the looks (the rule before), and written by a move to another
+    # output outside it; a look or a move that read an EDID not letting the next absence be waited for
+    m('edidreturn-src-known-unlocked-before', G + 'WinSystemGbm.cpp',
+      [('!known.empty(), away,\n', '!m_displayEdid.empty(), away,\n'),
+       ('EDID_RETURN::Next(waited, connected, edid, known);\n', 'EDID_RETURN::Next(waited, connected, edid, m_displayEdid);\n')],
+      {'edidreturn_src': 3}),
+    m('edidreturn-src-move-unlocked', G + 'WinSystemGbm.cpp',
+      [('    std::unique_lock lookLock(m_displayLookLock);\n    m_displayEdid = edid;\n', '    m_displayEdid = edid;\n')],
+      {'edidreturn_src': 1}),
+    m('edidreturn-src-read-not-rearmed', G + 'WinSystemGbm.cpp',
+      [('    // (an EDID was read: the next absence may be waited for again)\n    m_edidWaitSpent = false;\n  }\n',
+        '  }\n')], {'edidreturn_src': 1}),
+    m('edidreturn-src-move-not-rearmed', G + 'WinSystemGbm.cpp',
+      [('    m_edidWaitSpent = false;\n    m_displayGone = false;\n', '    m_displayGone = false;\n')],
+      {'edidreturn_src': 1}),
+    # (2.0) a look that reads nothing of the output taken as one that found nothing changed (the rule before), or
+    # its hot-plug event taken as seen
+    m('edidreturn-src-unread-look-before', G + 'WinSystemGbm.cpp',
+      [('  if (!probed)\n  {\n    m_lookHotplugs = hotplugsBefore;\n    if (!m_dvEdidUnread.exchange(true))\n'
+        '      CLog::Log(LOGINFO,\n'
+        '                "DVBridge: the display\'s output could not be read ({}); native Dolby Vision "\n'
+        '                "output waits for a look that reads it",\n'
+        '                strerror(lookError));\n    return false;\n  }\n',
+        '  if (!probed)\n    return false;\n')],
+      {'edidreturn_src': 1}),
+    m('edidreturn-src-unread-hotplug-seen', G + 'WinSystemGbm.cpp',
+      [('    m_lookHotplugs = hotplugsBefore;\n', '')], {'edidreturn_src': 1}),
     m('dp420-converter-for-default', G + 'drm/DVBridgeLink.h',
       [('  return setting == 2 && converterOffered ? "converter" : "deep";\n',
         '  return setting != 1 && converterOffered ? "converter" : "deep";\n')], {'dp420_test': 5}),
@@ -4967,7 +5100,8 @@ MUTANTS = [
       [('  // (what skins are told of it may have changed: hades.tv.converter, hades.tv.converterdv)\n'
         '  m_displayDeclaresGen.fetch_add(1, std::memory_order_acq_rel);\n', '')], {'declares_src': 1}),
     m('declares-src-converter-display-not-edid', WSG,
-      [('    m_displayEdid = edid;\n    SetDVConverterDisplay(edid);\n', '    m_displayEdid = edid;\n')], {'declares_src': 1}),
+      [('#ifdef HAVE_DVBRIDGE\n    m_displayEdid = edid;\n    SetDVConverterDisplay(edid);\n',
+        '#ifdef HAVE_DVBRIDGE\n    m_displayEdid = edid;\n')], {'declares_src': 1}),
     m('declares-src-test-for-everyone', 'system/settings/settings.xml',
       [('help="60701">\n        <requirement>\n          <and>\n            <condition>HAVE_GBM</condition>\n'
         '            <condition>HAS_GLES</condition>\n          </and>\n        </requirement>\n        <level>3</level>\n',
