@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""restore_filter_test.py <backup-restore> <work folder> <system.py of LibreELEC>: the restore of a backup reads it
+"""restore_filter_test.py <backup-restore> <work folder> <system.py of LibreELEC> <add-on>: the restore of a backup reads it
 through before anything is changed (usr/lib/libreelec/backup-restore of LibreELEC-settings, 2.0).
 
 A backup of every kind of entry that LibreELEC's backup writes (tar_add_folder: files of any mode and owner, symbolic
@@ -21,6 +21,13 @@ within a folder and from one folder to another, a FIFO, a socket, the folders th
 and targets, names with spaces, a new line, characters of UTF-8 and a byte that is not, and .cache itself a symbolic
 link to a folder elsewhere), in the form of each release: a .tar ('w', GNU format), as LibreELEC 11 and 12 write it, and
 as do_backup of that system.py opens the archive (13: zstd).
+The backup of Hades (2.0): tar_add_folder and BACKUP_FILTER of <add-on> (the add-on of the recipe with its patches), over
+the same storage with the two stores of what Blu-ray discs keep (usr/lib/hades-bdj/hades-bdj-store, in .cache), holds
+the store of saved games and bookmarks, and neither the BD-Live store (a sparse file of 1 GiB) nor what is in the folders
+the stores are mounted on; the copies before an update and before a restore (BACKUP_SKIP of its hades_update.py) leave
+out all that BACKUP_FILTER leaves out; that backup, and one with the stores in it (LibreELEC's BACKUP_FILTER, as before
+2.0), are restored as always. The stage runs it again without LibreELEC-settings-9720 and with BACKUP_SKIP short of the
+BD-Live store: each must fail its check.
 Each of the 8 mutations of the script (MUTANTS) must fail a check. The last line: ALL PASSED, or N FAILED."""
 import ast
 import importlib.util
@@ -34,7 +41,7 @@ import textwrap
 from contextlib import redirect_stdout
 from importlib.machinery import SourceFileLoader
 
-SCRIPT, WORK, LE_SYSTEM = sys.argv[1], sys.argv[2], sys.argv[3]
+SCRIPT, WORK, LE_SYSTEM, ADDON = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 SOURCE = open(SCRIPT).read()
 # (each version of the script under a name of its own, and no bytecode kept: two mutations of one size written in the
 # same second would otherwise share a cached compile)
@@ -179,10 +186,10 @@ class DialogStub:
         pass
 
 
-def le_code():
+def le_code(system_py=LE_SYSTEM):
     """tar_add_folder of LibreELEC (a function of self, tar, folder) and the keywords with which its do_backup opens the
-    archive"""
-    src = open(LE_SYSTEM, encoding='utf-8').read()
+    archive (of <system_py>: that of the archive of the recipe, or of the add-on with its patches)"""
+    src = open(system_py, encoding='utf-8').read()
     tree = ast.parse(src)
     fns = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
     ns = {'os': os, 'log': LogStub}
@@ -252,12 +259,12 @@ def le_storage(root):
     os.symlink('../elsewhere/cache', os.path.join(st, '.cache'))
 
 
-def le_backup(root, path, fn, kw):
+def le_backup(root, path, fn, kw, filt=LE_FILTER, dirs=LE_DIRS):
     """the backup that LibreELEC's do_backup makes of the storage in root, with tarfile.open(path, **kw)"""
     class Self:
         backup_file = 'not-in-the-storage.tar'
         backup_dlg = DialogStub()
-        BACKUP_FILTER = LE_FILTER
+        BACKUP_FILTER = filt
         done_backup_size = 0
         total_backup_size = 1 << 40
 
@@ -268,7 +275,7 @@ def le_backup(root, path, fn, kw):
     os.chdir(root)
     try:
         with tarfile.open(path, **kw) as tar:
-            for d in LE_DIRS:
+            for d in dirs:
                 Self().tar_add_folder(tar, d)
     finally:
         os.chdir(here)
@@ -354,6 +361,71 @@ def tarfile_kind(m):
         m.type, repr(m.type))
 
 
+# (2.0) the stores of what Blu-ray discs keep, in /storage/.cache (usr/lib/hades-bdj/hades-bdj-store): the store of saved
+# games and bookmarks, and the BD-Live store (a sparse file of 1 GiB), each mounted on a folder of its own
+BD_KEPT = 'storage/.cache/hades-bdj/persistent.img'
+BD_LEFT_OUT = ('storage/.cache/hades-bdlive/buda.img', 'storage/.cache/hades-bdlive/buda', 'storage/.cache/hades-bdj/store')
+
+
+def addon_lists():
+    """BACKUP_DIRS and BACKUP_FILTER of defaults.py of <add-on> (with its own defaults, whatever the environment says),
+    and BACKUP_SKIP of its hades_update.py"""
+    for k in ('XBMC_USER_HOME', 'CONFIG_CACHE', 'USER_CONFIG'):
+        os.environ.pop(k, None)
+    ns, hu = {}, {}
+    path = os.path.join(ADDON, 'resources/lib/defaults.py')
+    exec(compile(open(path, encoding='utf-8').read(), path, 'exec'), ns)
+    path = os.path.join(ADDON, 'resources/lib/hades_update.py')
+    src = open(path, encoding='utf-8').read()
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.Assign) and [getattr(t, 'id', None) for t in node.targets] in (['STATE_DIR'], ['BACKUP_SKIP']):
+            exec(ast.get_source_segment(src, node), hu)
+    return ns['system']['BACKUP_DIRS'], ns['system']['BACKUP_FILTER'], hu.get('BACKUP_SKIP', frozenset())
+
+
+def hades_checks(mod, say):
+    """the backup of Hades with the stores of discs in the storage; say(ok, what) for each"""
+    dirs, filt, skip = addon_lists()
+    root = os.path.join(WORK, 'hades-root')
+    le_storage(root)
+    cache = os.path.join(root, 'elsewhere/cache')  # (storage/.cache is a symbolic link to it)
+    for rel, size in (('hades-bdlive/buda.img', 16 << 20), ('hades-bdj/persistent.img', 1 << 20)):
+        p = os.path.join(cache, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, 'wb') as f:
+            f.write(b'ext4')
+            f.truncate(size)  # (sparse, as the stores are)
+    for rel in ('hades-bdlive/buda/BUDA/extra.m2ts', 'hades-bdj/store/disc/game.sav'):
+        p = os.path.join(cache, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, 'wb').write(b'x\n')
+
+    def has(names, p):
+        return any(n == p or n.startswith(p + '/') for n in names)
+
+    fn, kw = le_code(os.path.join(ADDON, 'resources/lib/modules/system.py'))
+    hades = le_backup(root, os.path.join(WORK, 'hades.tar.zst'), fn, kw, [p.lstrip('/') for p in filt],
+                      [d.lstrip('/') for d in dirs])
+    names = {m.name for m in tarfile.open(hades, 'r:*').getmembers()}
+    there = [p for p in BD_LEFT_OUT if has(names, p)]
+    say(BD_KEPT in names and not there and 'storage/.cache/connman/settings' in names,
+        f'the backup of Hades: the store of saved games in, the BD-Live store and the folders of the stores out '
+        f'({len(names)} entries; of those left out, in it: {there})')
+    missing = sorted(p for p in filt if p not in skip)
+    say(bool(skip) and not missing, f'the copies before an update and a restore (BACKUP_SKIP) leave out all that '
+                                    f'BACKUP_FILTER leaves out (not in BACKUP_SKIP: {missing})')
+    fn13, kw13 = le_code()
+    before = le_backup(root, os.path.join(WORK, 'before.tar.zst'), fn13, kw13)
+    names = {m.name for m in tarfile.open(before, 'r:*').getmembers()}
+    say(all(has(names, p) for p in BD_LEFT_OUT + (BD_KEPT,)),
+        'a backup with LibreELEC\'s BACKUP_FILTER (as before 2.0) has both stores and what is in their folders')
+    for label, p in (('the backup of Hades', hades), ('a backup with the stores in it', before)):
+        say(mod.refused_entries(p) == {}, f'{label}: nothing refused')
+        f = Flow(mod, None, name=os.path.basename(p), raw=open(p, 'rb').read())
+        say(f.calls == ['copy', 'purge', 'purge', 'purge', 'extract', 'reboot 5'] and f.removed and f.kept is None,
+            f'{label}: restored as always: {f.calls}')
+
+
 failed = 0
 os.makedirs(WORK, exist_ok=True)
 
@@ -365,6 +437,7 @@ def say(ok, what):
 
 
 checks(load(SOURCE, 'backup_restore'), say)
+hades_checks(load(SOURCE, 'backup_restore_hades'), say)
 for name, (old, new) in MUTANTS.items():
     if SOURCE.count(old) != 1:
         say(False, f'mutation {name}: its text is {SOURCE.count(old)} times in the script (must be once)')

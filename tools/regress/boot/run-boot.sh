@@ -121,7 +121,10 @@
 #                backups that LibreELEC's own code makes (tar_add_folder of the archive of the recipe, checked against
 #                its PKG_SHA256, without the patches of Hades) of a storage of files, as LibreELEC 11 and 12 write them
 #                and as 13 does; one with entries that it never has is not restored and says them; each of its 8
-#                mutations must fail a check
+#                mutations must fail a check. The backup of Hades (the add-on of the recipe with its patches) leaves out
+#                the BD-Live store and the folders the stores of discs are mounted on (LibreELEC-settings-9720), and the
+#                copies before an update and a restore all that it leaves out: without 9720, and with BACKUP_SKIP short
+#                of the BD-Live store, each must fail its check
 #   confirm      (2.0) the yes of a person at the computer that the init asks for before the seal: hades-confirm
 #                (projects/Generic/filesystem/usr/lib/libreelec: the power button of the computer, or a code of 12
 #                arrows drawn for each attempt and shown only on the screen, 3 attempts, in the kernel's TER16x32
@@ -802,10 +805,10 @@ stage_targetgen() {
 }
 
 # (2.0) the restore of a backup reads it through before anything is changed (restore_filter_test.py), and each of its
-# 8 mutations
+# 8 mutations; the backup of Hades and the stores of discs (LibreELEC-settings-9720), and its 2 mutations
 stage_restorefilter() {
   local L v m T=$RG_W/le-restorefilter B=packages/mediacenter/LibreELEC-settings/scripts/backup-restore
-  local P=packages/mediacenter/LibreELEC-settings E=$RG_W/restore-filter-le ver sha tb
+  local P=packages/mediacenter/LibreELEC-settings E=$RG_W/restore-filter-le ver sha tb A=$RG_W/restore-filter-addon want
   rg_le_tree "$T" $B
   if [ ! -f "$T/$B" ]; then
     rg_item restore-filter FAILED "no backup-restore at $REGRESS_LE_REF"; return 1
@@ -818,16 +821,35 @@ stage_restorefilter() {
   fi
   rg_fresh "$E"
   tar -xzf "$tb" -C "$E" --strip-components=1 --wildcards '*/resources/lib/modules/system.py'
-  rg_fresh "$RG_W/restore-filter"
+  rg_fresh "$RG_W/restore-filter" "$A"
+  # (2.0: the add-on of the recipe with its patches, for the backup of Hades)
+  addon_of_recipe "$A" restore-filter || return 1
   L=$RG_W/logs/restore-filter.log
-  rg_log "$L" python3 -I "$HERE/restore_filter_test.py" "$T/$B" "$RG_W/restore-filter" "$E/resources/lib/modules/system.py"
+  rg_log "$L" python3 -I "$HERE/restore_filter_test.py" "$T/$B" "$RG_W/restore-filter" "$E/resources/lib/modules/system.py" "$A"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item restore-filter "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
   for m in M1 M2 M3 M4 M5 M6 M7 M8; do
     if grep -a -q "^ok: mutation $m " "$L"; then rg_item restore-filter.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
     else rg_item restore-filter.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
-  rg_rm "$RG_W/restore-filter" "$E"
+  # (2.0) the add-on without LibreELEC-settings-9720, and with BACKUP_SKIP of hades_update.py short of the BD-Live store
+  for m in without-9720 skip-short; do
+    case $m in
+      without-9720) want='^FAIL: the backup of Hades: '
+        addon_without "$A" 9720 "$A-$m" ;;
+      skip-short) want='^FAIL: the copies before an update and a restore '
+        rg_fresh "$A-$m" && cp -a "$A/." "$A-$m/" &&
+          grep -q "'/storage/.cache/hades-bdlive/buda.img', " "$A-$m/resources/lib/hades_update.py" &&
+          sed -i "s|'/storage/.cache/hades-bdlive/buda.img', ||" "$A-$m/resources/lib/hades_update.py" ;;
+    esac || { rg_item restore-filter.mut.$m FAILED "the add-on of the mutation could not be made"; continue; }
+    L=$RG_W/logs/restore-filter.$m.log
+    rg_fresh "$RG_W/restore-filter"
+    rg_log "$L" python3 -I "$HERE/restore_filter_test.py" "$T/$B" "$RG_W/restore-filter" "$E/resources/lib/modules/system.py" "$A-$m"
+    if [ "$(rg_exit $L)" != 0 ] && grep -a -q "$want" "$L"; then
+      rg_item restore-filter.mut.$m PASSED "it fails as it must: $(grep -a -m1 "$want" "$L" | cut -c1-150)"
+    else rg_item restore-filter.mut.$m FAILED "it does not fail its check: $(rg_last $L)"; fi
+  done
+  rg_rm "$RG_W/restore-filter" "$E" "$A" "$A.le" "$A-without-9720" "$A-skip-short"
 }
 
 # (2.0) the yes of a person at the computer before the seal: hades-confirm and its texts (confirm_test.py), what the init

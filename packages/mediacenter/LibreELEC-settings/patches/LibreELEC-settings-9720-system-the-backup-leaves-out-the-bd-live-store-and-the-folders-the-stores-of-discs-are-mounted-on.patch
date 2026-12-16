@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:14:23 +0000
+Subject: [PATCH] system: the backup leaves out the BD-Live store and the
+ folders the stores of discs are mounted on
+
+The Java menus of Blu-ray discs keep what they need from one time a disc is played to the next in two
+stores, each a file system in one file on /storage that usr/lib/hades-bdj/hades-bdj-store mounts while
+discs use it: /storage/.cache/hades-bdlive/buda.img (what BD-Live discs download, a sparse file of 1 GiB)
+on /storage/.cache/hades-bdlive/buda, and /storage/.cache/hades-bdj/persistent.img (the saved games and
+bookmarks of discs, 64 MiB) on /storage/.cache/hades-bdj/store. Both are in /storage/.cache, which the
+backup takes whole (BACKUP_DIRS).
+
+The BD-Live store is left out of the backup now (BACKUP_FILTER), and of the copies that are kept before
+an update and before a restore (BACKUP_SKIP of hades_update.py, which follows BACKUP_FILTER). Python's
+tarfile writes no sparse files: the backup counted the whole 1 GiB in the room it asks for on the
+destination (get_folder_size), read it whole, and a restore wrote it back to /storage as 1 GiB of real
+blocks. What it holds is what discs download, and they download it again; the player already deletes it
+as a whole ("Delete what BD-Live discs keep").
+
+The store of saved games and bookmarks stays in: it is small, and nothing else holds what it holds. A
+copy read while a disc writes to it is checked by e2fsck the next time the store is mounted, and one that
+cannot be repaired is replaced by an empty store, as if there had been no copy.
+
+The folders the stores are mounted on are left out as well. The backup adds a mount point alone, without
+what is mounted on it (tar_add_folder: os.path.ismount; measured with a store mounted: the folder alone
+is in the backup), so this only drops the entry of an empty folder, which a restore put back owned by
+the user of the BD-J services; hades-bdj-store empties and takes back that folder before it mounts.
+
+A restore takes every backup as before, those of LibreELEC 11 to 13 and those made before this change
+with the stores in them: the check of a backup before a restore does not read these lists.
+
+Checked with tools/regress (boot, restorefilter): a backup made by tar_add_folder and BACKUP_FILTER of the
+add-on with its patches, over a storage with both stores, holds the store of saved games and neither the
+BD-Live store nor what is in the two folders; BACKUP_SKIP holds every path of BACKUP_FILTER; such a
+backup, and one made with LibreELEC's own BACKUP_FILTER, are restored as always. Without this patch the
+check of what the backup holds fails, and with BACKUP_SKIP short of the BD-Live store the check of the copies
+fails.
+---
+ resources/lib/defaults.py     | 9 ++++++++-
+ resources/lib/hades_update.py | 3 ++-
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/resources/lib/defaults.py b/resources/lib/defaults.py
+index 78892f8..dbca92f 100644
+--- a/resources/lib/defaults.py
++++ b/resources/lib/defaults.py
+@@ -96,7 +96,14 @@ system = {
+     'BACKUP_FILTER' : [
+         f'{XBMC_USER_HOME}/addons/packages',
+         f'{XBMC_USER_HOME}/addons/temp',
+-        f'{XBMC_USER_HOME}/temp'
++        f'{XBMC_USER_HOME}/temp',
++        # Hades: what Blu-ray discs keep, two stores that hades-bdj-store mounts (usr/lib/hades-bdj). The BD-Live store,
++        # a sparse file of 1 GiB that tarfile reads whole and a restore writes whole, holds what discs download, which
++        # they download again; the store of saved games and bookmarks (hades-bdj/persistent.img) stays in. The folders
++        # they are mounted on hold nothing of their own
++        f'{CONFIG_CACHE}/hades-bdlive/buda.img',
++        f'{CONFIG_CACHE}/hades-bdlive/buda',
++        f'{CONFIG_CACHE}/hades-bdj/store',
+         ],
+     'BACKUP_DESTINATION': '/storage/backup/',
+     'RESTORE_DIR': '/storage/.restore/',
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index bb9b3e3..fb32fd9 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -267,7 +267,8 @@ CLIENT_FILES = ('usr/share/kodi/addons/service.libreelec.settings/resources/lib/
+ # write to when Samba is on), and the settings add-on offers it from there)
+ BACKUP_DIRS = ('/storage/.kodi', '/storage/.config', '/storage/.cache', '/storage/.ssh')
+ BACKUP_SKIP = frozenset(('/storage/.kodi/addons/packages', '/storage/.kodi/addons/temp', '/storage/.kodi/temp',
+-                         '/storage/.kodi/userdata/Thumbnails', STATE_DIR))
++                         '/storage/.cache/hades-bdlive/buda.img', '/storage/.cache/hades-bdlive/buda',
++                         '/storage/.cache/hades-bdj/store', '/storage/.kodi/userdata/Thumbnails', STATE_DIR))
+ BACKUP_SKIP_FILE = re.compile(r'/storage/\.kodi/userdata/Database/Textures[0-9]*\.db(-journal|-wal|-shm)?')
+ BACKUP_FOLDER = TRUST_DIR + '/backups'
+ BACKUP_NAME = re.compile(r'LibreELEC-Hades-([A-Za-z0-9._-]{1,64})-([0-9]{8}T[0-9]{6}Z)-before-update\.tar\.zst')
