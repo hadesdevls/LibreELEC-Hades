@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 05:02:16 +0000
+Subject: [PATCH] [Hades][GBM] Visualisations and screensavers show with the
+ GUI composited
+
+Where the GUI is composited over the video (HDR10 or HLG passed through,
+SDR in a wide gamut, the menus in Dolby Vision), Kodi draws the GUI into
+an FBO, clears the window's buffer after the GUI pass, draws the video
+and composites the FBO over it. projectM at its default render scale and
+screensaver.shadertoy bind the window's framebuffer to draw: what they
+drew was cleared, the rest of the GUI of that frame went there after
+them (they left it bound), and a frame in which only an add-on drew
+counted no element of the GUI, so the FBO was not composited at all.
+The screen stayed black.
+
+Around an add-on's draws in that GUI pass (CaptureStateBlock() and
+ApplyStateBlock()), the FBO under the add-on's viewport is now copied
+into the window's framebuffer first, so that an add-on that draws there
+draws over the GUI as it does without the FBO; after it, where it left
+the window's framebuffer bound, its viewport is copied back into the
+FBO, opaque, and the framebuffers and the viewport of the GUI pass are
+bound again. A frame in which an add-on drew counts as GUI drawn. An
+add-on that draws into what is bound gets what it got before, and
+nothing changes where the GUI is not composited. kodi.log says it once
+when an add-on's drawing is carried.
+
+Checked: a host test on the software GPU (an add-on that draws into the
+window's framebuffer with a viewport of its own and an alpha of 0, one
+that draws into what is bound, one outside the composite, one that
+leaves a framebuffer of its own bound, nested calls, the GL state that
+is left), which fails without the change. QEMU has no HDR display, so
+the composite is not reached there; not tried on hardware.
+---
+ xbmc/windowing/gbm/AddonDraw.h                | 181 ++++++++++++++++++
+ xbmc/windowing/gbm/CMakeLists.txt             |   1 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  29 +++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  10 +
+ 4 files changed, 221 insertions(+)
+ create mode 100644 xbmc/windowing/gbm/AddonDraw.h
+
+diff --git a/xbmc/windowing/gbm/AddonDraw.h b/xbmc/windowing/gbm/AddonDraw.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c47d1147ead58ea5f32dd1752d92c6cafe0b0ce9
+--- /dev/null
++++ b/xbmc/windowing/gbm/AddonDraw.h
+@@ -0,0 +1,181 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "system_gl.h"
++
++#include <algorithm>
++#include <vector>
++
++namespace KODI::WINDOWING::GBM
++{
++
++/*!
++ * \brief Hades: what an add-on draws (a visualisation, a screensaver, a game: what Kodi draws between
++ *        CaptureStateBlock() and ApplyStateBlock()) where the GUI is drawn into an FBO, to be composited
++ *        over the video (HDR10 or HLG passed through, SDR of a wide gamut, the menus in Dolby Vision:
++ *        CWinSystemGbmGLESContext::BeginGuiComposite())
++ *
++ * Kodi binds the FBO for the GUI pass, and an add-on is asked to draw into what is bound, at the
++ * viewport it is given. Some bind the window's framebuffer themselves: projectM at its default render
++ * scale (libprojectM's RenderFrame() binds framebuffer 0), screensaver.shadertoy (RenderTo(..., 0)).
++ * The window's buffer is cleared after the GUI pass (EndGuiComposite()) and the FBO composited over it
++ * (CompositeGui()), so what such an add-on drew was lost, and the rest of the GUI of that frame with it
++ * (drawn after it into the window's buffer, which the add-on left bound): the screen stayed black. And
++ * a frame in which only an add-on drew counted no element of the GUI (GetGUIElementCount() counts
++ * Kodi's textures, text and overlays), so its FBO was not composited at all.
++ *
++ * Begin(), before the add-on draws, where the GUI pass is drawing into the FBO: the framebuffers and the
++ * viewport bound now, and what the FBO holds in that viewport copied into the window's framebuffers, so
++ * that an add-on that draws there draws over the GUI as it would without the FBO. End(), after it:
++ * where it left a window's framebuffer bound, the viewport it was given is carried from there into the
++ * FBO, opaque (what the window shows of it where the GUI is not composited); the framebuffers and the
++ * viewport of before are bound again. An add-on that draws into what is bound changes nothing of this
++ * but the count; outside the GUI pass into the FBO nothing is done. Nested calls are kept apart; an
++ * End() without its Begin() does nothing.
++ */
++class CAddonDraw
++{
++public:
++  enum class Done
++  {
++    NONE, //!< not in the GUI pass into the FBO (or no Begin()): nothing done
++    DRAWN, //!< it drew into what was bound
++    RESTORED, //!< it left a framebuffer of its own bound: the ones of before bound again
++    CARRIED, //!< it drew into the window's framebuffer: carried into the FBO
++  };
++
++  /*!
++   * \param inPass the GUI pass is drawing into the FBO now
++   * \param window the framebuffer that stands for the window (OutputFramebuffer()); 0 is one as well
++   * \param width, height of the window's framebuffers and of the FBO
++   */
++  void Begin(bool inPass, GLuint window, GLint width, GLint height)
++  {
++    // (an add-on that never ends its draws: no more than a few kept)
++    if (m_states.size() >= 8)
++      m_states.erase(m_states.begin());
++    State s;
++    s.active = inPass && width > 0 && height > 0;
++    if (s.active)
++    {
++      glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &s.draw);
++      glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &s.read);
++      glGetIntegerv(GL_VIEWPORT, s.viewport);
++      // the FBO under the viewport into the window's framebuffers
++      GLint r[4];
++      if (Within(s.viewport, width, height, r) && s.draw != 0 && s.draw != static_cast<GLint>(window))
++      {
++        const State before = s;
++        Copy(static_cast<GLuint>(s.draw), 0, r);
++        if (window != 0)
++          Copy(static_cast<GLuint>(s.draw), window, r);
++        Bind(before);
++      }
++    }
++    m_states.push_back(s);
++  }
++
++  Done End(bool inPass, GLuint window, GLint width, GLint height)
++  {
++    if (m_states.empty())
++      return Done::NONE;
++    const State s = m_states.back();
++    m_states.pop_back();
++    if (!s.active || !inPass)
++      return Done::NONE;
++    GLint draw = 0;
++    GLint read = 0;
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
++    if (draw == s.draw && read == s.read)
++      return Done::DRAWN;
++    Done done = Done::RESTORED;
++    GLint r[4];
++    if (draw != s.draw && s.draw != 0 && s.draw != static_cast<GLint>(window) &&
++        (draw == 0 || draw == static_cast<GLint>(window)) && Within(s.viewport, width, height, r))
++    {
++      Copy(static_cast<GLuint>(draw), static_cast<GLuint>(s.draw), r);
++      Opaque(static_cast<GLuint>(s.draw), r);
++      done = Done::CARRIED;
++    }
++    Bind(s);
++    glViewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
++    return done;
++  }
++
++private:
++  struct State
++  {
++    bool active{false};
++    GLint draw{0};
++    GLint read{0};
++    GLint viewport[4]{};
++  };
++
++  //! the viewport cut to the framebuffers, as x0, y0, x1, y1; false where nothing is left
++  static bool Within(const GLint viewport[4], GLint width, GLint height, GLint out[4])
++  {
++    out[0] = std::clamp(viewport[0], 0, width);
++    out[1] = std::clamp(viewport[1], 0, height);
++    out[2] = std::clamp(viewport[0] + viewport[2], 0, width);
++    out[3] = std::clamp(viewport[1] + viewport[3], 0, height);
++    return out[2] > out[0] && out[3] > out[1];
++  }
++
++  static void Bind(const State& s)
++  {
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(s.draw));
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(s.read));
++  }
++
++  //! the rectangle from one framebuffer to the same place of another, all of its channels (no scissor
++  //! test, which cuts a blit, nor a colour mask an add-on left)
++  static void Copy(GLuint from, GLuint to, const GLint r[4])
++  {
++    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++    GLboolean mask[4];
++    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
++    glDisable(GL_SCISSOR_TEST);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
++    glBlitFramebuffer(r[0], r[1], r[2], r[3], r[0], r[1], r[2], r[3], GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    glColorMask(mask[0], mask[1], mask[2], mask[3]);
++    if (scissor)
++      glEnable(GL_SCISSOR_TEST);
++  }
++
++  //! the alpha of the rectangle 1 (the window shows what it holds, whatever the alpha an add-on wrote)
++  static void Opaque(GLuint fbo, const GLint r[4])
++  {
++    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++    GLint box[4];
++    GLboolean mask[4];
++    GLfloat clear[4];
++    glGetIntegerv(GL_SCISSOR_BOX, box);
++    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
++    glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
++    glEnable(GL_SCISSOR_TEST);
++    glScissor(r[0], r[1], r[2] - r[0], r[3] - r[1]);
++    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
++    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
++    glColorMask(mask[0], mask[1], mask[2], mask[3]);
++    glClearColor(clear[0], clear[1], clear[2], clear[3]);
++    glScissor(box[0], box[1], box[2], box[3]);
++    if (!scissor)
++      glDisable(GL_SCISSOR_TEST);
++  }
++
++  std::vector<State> m_states;
++};
++
++} // namespace KODI::WINDOWING::GBM
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index 0667d8c0bf5c2fa197f6481d71d6820a7fa56e6b..a03cfeab29f9da10f66421d4b1b029d32eeb9e18 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -29,6 +29,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+                       OwnScanout.cpp
+                       StereoRowInterleave.cpp)
+   list(APPEND HEADERS WinSystemGbmGLESContext.h
++                      AddonDraw.h
+                       OwnScanout.h
+                       StereoGap.h
+                       StereoRowInterleave.h
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index f6fbf2ca08839fa4c59a4c2a67fbddebcaa14d24..d8c0d8a01a8e3abb7e0f720d813acb3dd2fb741b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -3090,6 +3090,7 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+   DVMenusUpdate();
+ #endif
+   m_guiBackDrawn = false; // (Hades: EndGuiComposite())
++  m_guiFboDrawing = false; // (Hades: CaptureStateBlock())
+   // (Hades: the pass 7 mask of this frame is asked for by its picture, DVTilesUpdate(): what a
+   // frame before asked says nothing of this one, of HDR over the tunnel or of another video)
+   m_packerTried = false;
+@@ -3253,6 +3254,8 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+ 
+   if (!m_guiFbo.BeginRender())
+     return false;
++  // Hades: the GUI of this frame goes into the FBO from here (what an add-on draws: CaptureStateBlock())
++  m_guiFboDrawing = true;
+ 
+   // Clear only when the FBO holds stale content; idle frames are already clean.
+   // (Hades: all of it, whatever viewport and scissor box the frame before left: in a 3D output
+@@ -3270,8 +3273,34 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+   return true;
+ }
+ 
++void CWinSystemGbmGLESContext::CaptureStateBlock()
++{
++  CRenderSystemGLES::CaptureStateBlock();
++  // Hades: an add-on that draws while the GUI pass draws into the FBO of the composite: the FBO under its
++  // viewport put where it may draw instead (KODI::WINDOWING::GBM::CAddonDraw)
++  m_addonDraw.Begin(m_guiFboDrawing, KODI::RENDERING::OutputFramebuffer(), m_nWidth, m_nHeight);
++}
++
++void CWinSystemGbmGLESContext::ApplyStateBlock()
++{
++  // Hades: ... and what it drew into the window's framebuffer carried into the FBO, the framebuffers of
++  // the GUI pass bound again, before the scissor test is turned on again (it would cut the copy); and a
++  // frame in which an add-on drew has a GUI to composite, whatever else is drawn (CompositeGui())
++  using Done = KODI::WINDOWING::GBM::CAddonDraw::Done;
++  const Done done =
++      m_addonDraw.End(m_guiFboDrawing, KODI::RENDERING::OutputFramebuffer(), m_nWidth, m_nHeight);
++  if (done != Done::NONE)
++    ++m_GUIElementCount;
++  if (done == Done::CARRIED && !std::exchange(m_addonCarriedTold, true))
++    CLog::Log(LOGINFO, "CWinSystemGbmGLESContext: an add-on draws into the window's framebuffer while "
++                       "the GUI is composited (HDR, or the menus in Dolby Vision): what it draws is "
++                       "carried into the GUI");
++  CRenderSystemGLES::ApplyStateBlock();
++}
++
+ void CWinSystemGbmGLESContext::EndGuiComposite()
+ {
++  m_guiFboDrawing = false; // (Hades: CaptureStateBlock())
+   // Hades: what the GUI pass drew into the FBO, before RenderEx() draws onto the window's buffer
+   // (CompositeGui())
+   m_guiPassElements = m_guiWillRender ? GetGUIElementCount() : 0;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 06df49d168fad0b12dcee8e46a14d24f4403a9ac..eaabe11f420fb008bc109c5b742884e08a53b0bd 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "AddonDraw.h" // (Hades)
+ #include "FlipStallRecovery.h"
+ #include "HDR10TunnelGuard.h"
+ #include "HotplugRelink.h"
+@@ -144,6 +145,10 @@ public:
+   // (Hades: the composite into SDR of BT.2020 or DCI-P3 is none of HDR: IsGuiComposite(), IsSdrWide())
+   bool IsHdrComposite() const override { return m_guiCompositing && !m_compositeSdrWide; }
+   bool IsGuiComposite() const override { return m_guiCompositing; }
++  //! Hades: what an add-on draws (a visualisation, a screensaver) while the GUI is drawn into the FBO
++  //! of the composite reaches that FBO, and counts as GUI drawn (KODI::WINDOWING::GBM::CAddonDraw)
++  void CaptureStateBlock() override;
++  void ApplyStateBlock() override;
+   std::string SetSdrWide(const VideoPicture* picture,
+                          int container = 1,
+                          bool mapped = false) override;
+@@ -798,6 +803,11 @@ private:
+ 
+   bool m_guiCompositing{false};
+   CFrameBufferObject m_guiFbo;
++  //! Hades: the GUI pass is drawing into m_guiFbo (BeginGuiComposite() to EndGuiComposite()), and
++  //! what add-ons draw in it (CaptureStateBlock(), ApplyStateBlock())
++  bool m_guiFboDrawing{false};
++  KODI::WINDOWING::GBM::CAddonDraw m_addonDraw;
++  bool m_addonCarriedTold{false};
+   int m_guiFboWidth{0};
+   int m_guiFboHeight{0};
+   //! Whether the GUI FBO has a depth buffer (front-to-back rendering); a change makes it again

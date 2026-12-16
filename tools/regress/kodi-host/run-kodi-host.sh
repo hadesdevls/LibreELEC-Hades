@@ -129,8 +129,11 @@
 #             rule before, which must fail; 2D the same bytes; the caller) and a 3D video gone back to 2D and the
 #             bridge (issue #34; fallback2d_test.cpp: Stereo3DVideo.h's IsStereo() with Kodi's RenderFlags.cpp: the base
 #             view alone decided as the picture in 2D from the start, every reader of a picture's stereo mode on its
-#             way to the bridge; the rule before, which must fail); the driver's dumb buffers of a frame-packed mode
-#             of nvidia-drm after GBM's, and the copy of the processor into them (fpown_gl_test.cpp, fpown_src.py);
+#             way to the bridge; the rule before, which must fail); what an add-on draws while the GUI is drawn into
+#             the FBO of the composite (HDR, the menus in Dolby Vision), where projectM and screensaver.shadertoy draw
+#             into the window's framebuffer (2.0, issue #53; addondraw_gl_test.cpp: AddonDraw.h on the software GPU,
+#             and its callers in the tree; the rule before, which must fail); the driver's dumb buffers of a frame-packed
+#             mode of nvidia-drm after GBM's, and the copy of the processor into them (fpown_gl_test.cpp, fpown_src.py);
 #             1.2.3 (issue #33, Khazar321's RTX 5090): the driver's dumb buffers without GBM (fpdumb_gl_test.cpp, with
 #             stand-ins of the DRM device and of NVIDIA's GBM: a framebuffer of each dumb buffer, DRM_FORMAT_MOD_LINEAR
 #             said, a small buffer of GBM that holds it, the copy of the processor checked and byte for byte, nothing
@@ -460,6 +463,12 @@ build() {
                      $X/cores/VideoPlayer/VideoRenderers/StereoDepthMeter.cpp /usr/lib/x86_64-linux-gnu/libEGL.so.1 \
                      /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       # (issue #34: the GUI's FBO of the HDR composite over frames; -DOLD_RULE the clear before, which must fail)
+      # (2.0, issue #53: an add-on that draws into the window's framebuffer while the GUI goes into the FBO;
+      # -DOLD_RULE nothing done, as before, which must fail)
+      addondraw_gl|addondraw_gl-old-rule)
+        gles=$(glesinc) && $CXX $([ $t = addondraw_gl ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -DHAS_GLES=3 \
+          -DKODI_TREE="\"$K\"" -I $S/stereo/glstub -I $X -isystem $gles $S/stereo/addondraw_gl_test.cpp \
+          /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       guifbo_gl|guifbo_gl-old-rule)
         gles=$(glesinc) && $CXX $([ $t = guifbo_gl ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN -pthread -DHAS_GLES=3 \
           -DKODI_TREE="\"$K\"" -I $S/stereo/glstub -I $X -isystem $gles $S/stereo/guifbo_gl_test.cpp \
@@ -833,7 +842,7 @@ pass_re() {
     permemory-src) echo '^PERMEMORY-SRC PASSED$' ;;
     devchange-src) echo '^DEVCHANGE-SRC PASSED$' ;;
     vpaudio-src) echo '^VPAUDIO-SRC PASSED$' ;;
-    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
+    aus|depth|autodepth*|hdr3d_gl*|hdrdepth_gl|sdrcontainer_gl|stereo3d*|fpown_gl|fpdumb_gl|fpeyes_gl*|fpcommit|dirtyeyes*|guifbo_gl*|addondraw_gl*|fallback2d*|pc3d*|r3d|libasspar) echo '^0 failed$' ;;
     fpown_src) echo '^FPOWN-SRC PASSED$' ;;
     bdimage*) echo '^BD-IMAGE PASSED' ;;
     bdpalette*) echo '^BD-PALETTE PASSED' ;;
@@ -1300,13 +1309,15 @@ stage_stereo() {
   inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
   GT=$(gtest) || rg_fail "googletest of the build folder"
   check offsets aus depth autodepth autodepth_gl hdr3d_gl hdrdepth_gl stereo3d fpown_gl fpown_src fpdumb_gl fpeyes_gl \
-    fpcommit guifbo_gl fallback2d pc3d dirtyeyes r3d libasspar
+    fpcommit guifbo_gl addondraw_gl fallback2d pc3d dirtyeyes r3d libasspar
   must_fail autodepth-old-rule 3
   must_fail hdr3d_gl-old-rule 19
   # (2.0, issue #50: and a 2D picture placed as Kodi gives it in every eye, 5 more)
   must_fail stereo3d-old-rule 10
   # (issue #34: the right eye of each 3D layout, two frame sequences each; the base view alone taken for 3D)
   must_fail guifbo_gl-old-rule 9
+  # (2.0, issue #53: projectM and screensaver.shadertoy black with the GUI composited)
+  must_fail addondraw_gl-old-rule 8
   must_fail fallback2d-old-rule 1
   must_fail pc3d-old-rule 3
   # (Ryudoadema, 1.2.1: each call aged the regions; a right eye of an older frame left on the screen)
@@ -1314,7 +1325,7 @@ stage_stereo() {
   # (1.2.3: the kernel's rule with another alignment: Kodi would draw the right eye where nvidia-drm does not read it)
   must_fail fpeyes_gl-kernel-mutant 1
   mutants offsets aus depth autodepth autodepth_gl hdr3d_gl hdrdepth_gl stereo3d fpown_gl fpown_src fpdumb_gl fpeyes_gl \
-    fpcommit guifbo_gl fallback2d pc3d dirtyeyes r3d libasspar
+    fpcommit guifbo_gl addondraw_gl fallback2d pc3d dirtyeyes r3d libasspar
   mutants_clean
 }
 # (1.3) Blu-ray graphics, the 3D output (side by side as chosen, the colour of 3D, the

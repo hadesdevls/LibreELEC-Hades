@@ -50,6 +50,7 @@ def m(name, file, pairs, tests):
 
 
 ST3 = 'xbmc/utils/Stereo3DVideo.h'
+AD = 'xbmc/windowing/gbm/AddonDraw.h'
 AP = 'xbmc/utils/ActorProtocol.cpp'
 AE = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp'
 DC = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEDeviceChange.h'
@@ -92,6 +93,18 @@ MUTANTS = [
       [('  f.stereo = KODI::UTILS::STEREO3D::MixesEyes(\n      const_cast<CWinSystemGbmGLESContext*>(this)->GetGfxContext().GetStereoMode());',
         '  f.stereo = const_cast<CWinSystemGbmGLESContext*>(this)->GetGfxContext().GetStereoMode() !=\n'
         '             RenderStereoMode::OFF;')], {'stereo3d': 1}),
+    # ---- (2.0, issue #53) what an add-on draws while the GUI goes into the FBO of the composite (AddonDraw.h)
+    m('addondraw-not-carried', AD, [('      Copy(static_cast<GLuint>(draw), static_cast<GLuint>(s.draw), r);\n', '')],
+      {'addondraw_gl': 2}),
+    m('addondraw-not-opaque', AD, [('      Opaque(static_cast<GLuint>(s.draw), r);\n', '')], {'addondraw_gl': 2}),
+    m('addondraw-no-gui-under', AD, [('        Copy(static_cast<GLuint>(s.draw), 0, r);\n', '')], {'addondraw_gl': 1}),
+    m('addondraw-not-bound-again', AD, [('    Bind(s);\n    glViewport(', '    glViewport(')], {'addondraw_gl': 3}),
+    # (no mutant of the colour mask that Copy() sets before its blit: Mesa does not apply a colour mask to a blit, so
+    # case F passes without it; it stays for a driver that would)
+    m('addondraw-not-counted', G + 'WinSystemGbmGLESContext.cpp',
+      [('  if (done != Done::NONE)\n    ++m_GUIElementCount;\n', '')], {'addondraw_gl': 1}),
+    m('addondraw-pass-not-told', G + 'WinSystemGbmGLESContext.cpp', [('  m_guiFboDrawing = true;\n', '')],
+      {'addondraw_gl': 1}),
     m('stereo3d-repeat-other-eye', G + 'WinSystemGbmGLESContext.cpp',
       [('      (mapped || m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE) &&\n', '')], {'stereo3d': 1}),
     # (2.0: a picture of a 2D video where the window is split between the eyes, in the eye Kodi draws)
