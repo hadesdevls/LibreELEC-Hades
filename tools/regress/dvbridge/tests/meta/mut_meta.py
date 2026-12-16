@@ -210,6 +210,9 @@ MUTANTS = [
      [('  p[26] = static_cast<uint8_t>(overlay ? (p[26] | 0x80) : (p[26] & ~0x80));',
        '  (void)overlay;\n  p[26] = static_cast<uint8_t>(p[26] & ~0x80);')],
      'gap', '1', 'the graphics overlay flag (PB27) is never set'),
+    ('vsif-anchors-cut', V,
+     [('  if (w.tone_mapping_flag && w.num_bezier_curve_anchors > 9)\n', '  if (false)\n')],
+     'vsif', '3', 'a tone curve of more than nine anchors goes out cut to its first nine'),
     # ------------------------------------------------------------------ the level 1 block of HDR10+ (hdr10plus_l1_test.c)
     ('h10l1-max-from-maxscl', D + 'dvbridge_hdr10plus.c',
      [('    l1->max_measured = code12(es[k - 1]);\n', '    l1->max_measured = code12(pq_from_linear(peak));\n')],

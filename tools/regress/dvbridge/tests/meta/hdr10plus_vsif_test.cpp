@@ -190,6 +190,30 @@ int main()
     m.application_version = 2;
     Check(!Make(m, &why), "an application version above 1: no InfoFrame");
   }
+  {
+    // a tone curve of more Bezier curve anchors than the nine places of the InfoFrame (ST 2094-40 allows 15 in
+    // version 0): no InfoFrame, as the first nine are another curve
+    for (int anchors : {10, 15})
+    {
+      AVDynamicHDRPlus m = Fate();
+      m.application_version = 0;
+      m.params[0].num_bezier_curve_anchors = static_cast<uint8_t>(anchors);
+      for (int i = 9; i < anchors; ++i)
+        m.params[0].bezier_curve_anchors[i] = {1000, 1023};
+      const char* why = nullptr;
+      const auto p = Make(m, &why);
+      Check(!p && why && std::strstr(why, "Bezier curve anchors"),
+            std::to_string(anchors) + " anchors: no InfoFrame, and why: " + (why ? why : "(none)"));
+    }
+    AVDynamicHDRPlus m = Fate();
+    m.application_version = 0;
+    const auto nine = Make(m);
+    Check(nine && KODI::UTILS::HDR10PLUS::Describe(*nine).anchors == 9, "nine anchors: the InfoFrame, with nine");
+    m.params[0].tone_mapping_flag = 0;
+    m.params[0].num_bezier_curve_anchors = 12;
+    const auto flat = Make(m);
+    Check(flat && KODI::UTILS::HDR10PLUS::Describe(*flat).anchors == 0, "no tone curve (its anchors not used): the InfoFrame, with none");
+  }
 
   // ---------------------------------------------------------------- the log, once a stream
   {
