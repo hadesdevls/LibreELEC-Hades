@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:58:10 +0000
+Subject: [PATCH] init: with UEFI Secure Boot, the init and its initrd are the
+ kernel's own
+
+With Secure Boot, shim and GRUB check the kernel, but not the command line nor the initrd that GRUB hands to it:
+both come from files of the boot partition that nobody signs. With "rdinit=" or "init=" the command line would
+choose what runs first, with arguments and variables of its own; an initrd would put files over the initramfs
+that is built into the signed kernel, its init among them. When setup_arch() finds Secure Boot enabled
+(hades_efi_secure_boot):
+  - rdinit= and init= are not taken (said in the kernel log): the init of the built-in initramfs runs;
+  - no word of the command line is handed to the init as an argument or a variable (the init reads /proc/cmdline,
+    as it always has);
+  - of the initrd, only what an EDID made for the screen needs (getedid, create-edid-cpio) reaches the root file
+    system: the folders usr, usr/lib, usr/lib/firmware and usr/lib/firmware/edid, and regular files with one link in
+    the last one; no link, and nothing else (each left out is said in the kernel log).
+Without Secure Boot, nothing changes.
+---
+ arch/x86/kernel/setup.c |  3 +++
+ init/initramfs.c        | 46 +++++++++++++++++++++++++++++++++++++++++
+ init/main.c             | 31 +++++++++++++++++++++++++++
+ 3 files changed, 80 insertions(+)
+
+diff --git a/arch/x86/kernel/setup.c b/arch/x86/kernel/setup.c
+index a8e7090..47a063d 100644
+--- a/arch/x86/kernel/setup.c
++++ b/arch/x86/kernel/setup.c
+@@ -24,6 +24,7 @@
+ #include <linux/random.h>
+ #include <linux/root_dev.h>
+ #include <linux/security.h>
++#include <linux/hades_seal.h>
+ #include <linux/static_call.h>
+ #include <linux/sysfb.h>
+ #include <linux/swiotlb.h>
+@@ -1176,6 +1177,8 @@ void __init setup_arch(char **cmdline_p)
+ 			break;
+ 		case efi_secureboot_mode_enabled:
+ 			pr_info("Secure boot enabled\n");
++			/* Hades: init/main.c and init/initramfs.c look at it */
++			hades_efi_secure_boot = true;
+ #ifdef CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT
+ 			/* Hades: whatever the command line says */
+ 			lockdown_efi_secure_boot();
+diff --git a/init/initramfs.c b/init/initramfs.c
+index 11030cc..c38b048 100644
+--- a/init/initramfs.c
++++ b/init/initramfs.c
+@@ -188,6 +188,38 @@ static __initdata time64_t mtime;
+ /* cpio header parsing */
+ 
+ static __initdata unsigned long ino, major, minor, nlink;
++
++/*
++ * Hades: while the initrd of the boot loader is unpacked with UEFI Secure
++ * Boot, only an EDID made for the screen (getedid, create-edid-cpio) is taken
++ * from it: the folders that lead to it and the files in it, one link each.
++ * Nothing else of it reaches the root file system, so that it cannot put an
++ * init or anything else in place of the kernel's own.
++ */
++static __initdata bool hades_initrd_filter;
++
++static bool __init hades_initrd_keep(const char *name, umode_t mode)
++{
++	static const char * const dirs[] = {
++		"usr", "usr/lib", "usr/lib/firmware", "usr/lib/firmware/edid" };
++	static const char edid[] = "usr/lib/firmware/edid/";
++	int i;
++
++	while (name[0] == '.' && name[1] == '/')
++		name += 2;
++	while (name[0] == '/')
++		name++;
++	if (S_ISDIR(mode)) {
++		for (i = 0; i < ARRAY_SIZE(dirs); i++) {
++			if (!strcmp(name, dirs[i]))
++				return true;
++		}
++		return false;
++	}
++	return S_ISREG(mode) && nlink == 1 &&
++	       !strncmp(name, edid, sizeof(edid) - 1) &&
++	       name[sizeof(edid) - 1] && !strchr(name + sizeof(edid) - 1, '/');
++}
+ static __initdata umode_t mode;
+ static __initdata unsigned long body_len, name_len;
+ static __initdata uid_t uid;
+@@ -385,6 +417,11 @@ static int __init do_name(void)
+ 		free_hash();
+ 		return 0;
+ 	}
++	/* (before clean_path(), which would remove what is there) */
++	if (hades_initrd_filter && !hades_initrd_keep(collected, mode)) {
++		pr_notice("initrd: %s left out: UEFI Secure Boot\n", collected);
++		return 0;
++	}
+ 	clean_path(collected, mode);
+ 	if (S_ISREG(mode)) {
+ 		int ml = maybe_link();
+@@ -452,6 +489,12 @@ static int __init do_symlink(void)
+ 		return 1;
+ 	}
+ 	collected[N_ALIGN(name_len) + body_len] = '\0';
++	if (hades_initrd_filter) {
++		pr_notice("initrd: link %s left out: UEFI Secure Boot\n", collected);
++		state = SkipIt;
++		next_state = Reset;
++		return 0;
++	}
+ 	clean_path(collected, 0);
+ 	init_symlink(collected + N_ALIGN(name_len), collected);
+ 	init_chown(collected, uid, gid, AT_SYMLINK_NOFOLLOW);
+@@ -613,6 +656,7 @@ extern char __initramfs_start[];
+ extern unsigned long __initramfs_size;
+ #include <linux/initrd.h>
+ #include <linux/kexec.h>
++#include <linux/hades_seal.h>
+ 
+ static BIN_ATTR(initrd, 0440, sysfs_bin_attr_simple_read, NULL, 0);
+ 
+@@ -734,7 +778,9 @@ static void __init unpack_initramfs(async_cookie_t cookie)
+ 	else
+ 		printk(KERN_INFO "Unpacking initramfs...\n");
+ 
++	hades_initrd_filter = hades_efi_secure_boot;
+ 	err = unpack_to_rootfs((char *)initrd_start, initrd_end - initrd_start);
++	hades_initrd_filter = false;
+ 	if (err) {
+ #ifdef CONFIG_BLK_DEV_RAM
+ 		populate_initrd_image(err);
+diff --git a/init/main.c b/init/main.c
+index f147803..935258c 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -119,6 +119,7 @@
+ #include <trace/events/initcall.h>
+ 
+ #include <kunit/test.h>
++#include <linux/hades_seal.h>
+ 
+ static int kernel_init(void *);
+ 
+@@ -168,6 +169,15 @@ static char *execute_command;
+ static char *ramdisk_execute_command = "/init";
+ static bool __initdata ramdisk_execute_command_set;
+ 
++/*
++ * Hades: the kernel started with UEFI Secure Boot (set by setup_arch()).
++ * The command line comes from a file that the boot loader does not check,
++ * so then it does not choose what runs first: the init of the kernel's own
++ * initramfs runs, with no arguments and no variables from the command line
++ * (which it reads from /proc/cmdline as it always has).
++ */
++bool hades_efi_secure_boot __ro_after_init;
++
+ /*
+  * Used to generate warnings if static_key manipulation functions are used
+  * before jump_label_init is called.
+@@ -565,6 +575,10 @@ static int __init set_init_arg(char *param, char *val,
+ 
+ 	repair_env_string(param, val);
+ 
++	/* Hades: nothing from the command line is handed to the init with Secure Boot */
++	if (hades_efi_secure_boot)
++		return 0;
++
+ 	for (i = 0; argv_init[i]; i++) {
+ 		if (i == MAX_INIT_ARGS) {
+ 			panic_later = "init";
+@@ -614,6 +628,10 @@ static int __init unknown_bootoption(char *param, char *val,
+ 	if (panic_later)
+ 		return 0;
+ 
++	/* Hades: nothing from the command line is handed to the init with Secure Boot */
++	if (hades_efi_secure_boot)
++		return 0;
++
+ 	if (val) {
+ 		/* Environment option */
+ 		unsigned int i;
+@@ -644,6 +662,12 @@ static int __init init_setup(char *str)
+ {
+ 	unsigned int i;
+ 
++	/* Hades: with Secure Boot the init is the one of the kernel's own initramfs */
++	if (hades_efi_secure_boot) {
++		pr_notice("init=%s ignored: UEFI Secure Boot\n", str);
++		return 1;
++	}
++
+ 	execute_command = str;
+ 	/*
+ 	 * In case LILO is going to boot us with default command line,
+@@ -661,6 +685,13 @@ static int __init rdinit_setup(char *str)
+ {
+ 	unsigned int i;
+ 
++	/* Hades: with Secure Boot the init is the one of the kernel's own initramfs */
++	if (hades_efi_secure_boot) {
++		if (strcmp(str, "/init"))
++			pr_notice("rdinit=%s ignored: UEFI Secure Boot\n", str);
++		return 1;
++	}
++
+ 	ramdisk_execute_command = str;
+ 	ramdisk_execute_command_set = true;
+ 	/* See "auto" comment in init_setup */

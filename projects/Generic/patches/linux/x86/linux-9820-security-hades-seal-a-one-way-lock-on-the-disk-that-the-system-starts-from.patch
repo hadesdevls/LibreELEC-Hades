@@ -1,0 +1,1747 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:58:10 +0000
+Subject: [PATCH] security: hades_seal, a one-way lock on the disk that the
+ system starts from
+
+LibreELEC Hades runs Kodi and its add-ons as root. Root could write the boot partition (the kernel, the boot
+menus, the key of Secure Boot that the boot partition trusts), the partitions of the system disk under the
+mounted file systems, and the variables of the firmware, and so make every later start its own. The seal takes
+that away for the rest of the start: the init of the initramfs writes one line to
+/sys/kernel/security/hades/seal just before it hands over to systemd, and nothing but a restart takes it away.
+
+    flash=<path> storage=<path> [slot=<path>] [bootnext=XXXX[,YYYY]] others=allow|deny
+
+From then on, whatever runs:
+  - opens neither the disk of the system nor any of its partitions for writing (bdev_open, -EACCES): it is
+    written only through the file systems mounted already, the storage above all; a write, discard or zeroing that
+    reaches the disk goes only inside its partitions, never to the table of partitions or between them
+    (submit_bio_noacct); its partitions are not changed (BLKPG, BLKRRPART); a disk is opened for writing only once
+    its partitions were read after the seal, so one that comes back with the same PARTUUIDs is sealed again;
+  - changes nothing on the boot partition but its folder hades-diag and the switch of the diagnostics at its top
+    (the LSM hooks file_open for writing, file_truncate, and inode create, link, unlink, symlink, mkdir, rmdir,
+    mknod, rename, setattr, setxattr, removexattr, set_acl and remove_acl), whether it is mounted read-only or not;
+  - with a key in the slot of Secure Boot: the slot's file is not opened, and no I/O, read or write, reaches its
+    sectors through the block device; lockdown is at confidentiality (the init asks for it with the seal, and the
+    seal is refused without it);
+  - the other partitions of the disk: left as their own rules have them where the entry of the boot menu shows the
+    internal disks (others=allow), written to by nothing otherwise.
+The seal is refused (and the system starts unsealed, the init says so) unless lockdown is at integrity or more, and
+it is put only once. The rules themselves (which commands, which ranges, which variables) are pure functions in
+include/linux/hades_seal_rules.h, each marked "seal-check: NAME", so that a test on the host can take each one out
+and see that its check fails (tools/regress/linux/seal_rules.py).
+
+/sys/kernel/security/hades/seal (0600) says "unsealed", or "sealed" and what was sealed; refused (0444) counts what
+was refused, by kind. Each refusal is said in the kernel log (rate-limited). The LSM is the last one, always on
+(CONFIG_SECURITY_HADES_SEAL, which needs USB built in or out, not as a module: the hooks of usbcore call it).
+
+The hooks of the storage drivers (SCSI, ATA, NVMe, MMC), of usbcore and of the EFI runtime services come in the
+patches after this one.
+---
+ block/bdev.c                     |  12 +
+ block/blk-core.c                 |   9 +
+ block/genhd.c                    |   3 +
+ block/ioctl.c                    |   7 +
+ block/partitions/core.c          |   3 +
+ include/linux/hades_seal.h       | 119 ++++
+ include/linux/hades_seal_rules.h | 408 ++++++++++++++
+ include/linux/lsm_count.h        |   9 +-
+ security/Kconfig                 |   1 +
+ security/Makefile                |   1 +
+ security/hades/Kconfig           |  18 +
+ security/hades/Makefile          |   1 +
+ security/hades/seal.c            | 929 +++++++++++++++++++++++++++++++
+ 13 files changed, 1519 insertions(+), 1 deletion(-)
+ create mode 100644 include/linux/hades_seal.h
+ create mode 100644 include/linux/hades_seal_rules.h
+ create mode 100644 security/hades/Kconfig
+ create mode 100644 security/hades/Makefile
+ create mode 100644 security/hades/seal.c
+
+diff --git a/block/bdev.c b/block/bdev.c
+index c9a3d78..1ca1a38 100644
+--- a/block/bdev.c
++++ b/block/bdev.c
+@@ -29,6 +29,7 @@
+ #include <linux/stat.h>
+ #include "../fs/internal.h"
+ #include "blk.h"
++#include <linux/hades_seal.h>
+ 
+ /* Should we allow writing to mounted block devices? */
+ static bool bdev_allow_write_mounted = IS_ENABLED(CONFIG_BLK_DEV_WRITE_MOUNTED);
+@@ -1002,6 +1003,17 @@ int bdev_open(struct block_device *bdev, blk_mode_t mode, void *holder,
+ 		ret = blkdev_get_whole(bdev, mode);
+ 	if (ret)
+ 		goto put_module;
++	/* Hades: no new opening for writing of the disk of the system once sealed */
++	if (hades_sealed()) {
++		ret = hades_seal_bdev_open(bdev, mode);
++		if (ret) {
++			if (bdev_is_partition(bdev))
++				blkdev_put_part(bdev);
++			else
++				blkdev_put_whole(bdev);
++			goto put_module;
++		}
++	}
+ 	bdev_claim_write_access(bdev, mode);
+ 	if (holder) {
+ 		bd_finish_claiming(bdev, holder, hops);
+diff --git a/block/blk-core.c b/block/blk-core.c
+index 2ee079c..33af00b 100644
+--- a/block/blk-core.c
++++ b/block/blk-core.c
+@@ -52,6 +52,7 @@
+ #include "blk-throttle.h"
+ #include "blk-ioprio.h"
+ #include "error-injection.h"
++#include <linux/hades_seal.h>
+ 
+ struct dentry *blk_debugfs_root;
+ 
+@@ -846,6 +847,14 @@ void submit_bio_noacct(struct bio *bio)
+ 			goto end_io;
+ 	}
+ 
++	/*
++	 * Hades: once sealed, the disk of the system is written only inside its
++	 * partitions, and the sectors of the slot of the key are not touched
++	 * (the sector is absolute here, whatever the bio was sent to).
++	 */
++	if (hades_sealed() && unlikely(hades_seal_bio_refused(bio)))
++		goto end_io;
++
+ 	/*
+ 	 * Filter flush bio's early so that bio based drivers without flush
+ 	 * support don't have to worry about them.
+diff --git a/block/genhd.c b/block/genhd.c
+index 7c4bafd..93cc796 100644
+--- a/block/genhd.c
++++ b/block/genhd.c
+@@ -33,6 +33,7 @@
+ #include "blk-mq-sched.h"
+ #include "blk-rq-qos.h"
+ #include "blk-cgroup.h"
++#include <linux/hades_seal.h>
+ 
+ static struct kobject *block_depr;
+ 
+@@ -423,6 +424,8 @@ static void add_disk_final(struct gendisk *disk)
+ 	blk_apply_bdi_limits(disk->bdi, &disk->queue->limits);
+ 	disk_add_events(disk);
+ 	set_bit(GD_ADDED, &disk->state);
++	/* Hades: a disk with no partitions to read is checked now */
++	hades_seal_disk_added(disk);
+ }
+ 
+ static int __add_disk(struct device *parent, struct gendisk *disk,
+diff --git a/block/ioctl.c b/block/ioctl.c
+index 96da0c8..b2d8344 100644
+--- a/block/ioctl.c
++++ b/block/ioctl.c
+@@ -18,6 +18,7 @@
+ #include <uapi/linux/blkdev.h>
+ #include "blk.h"
+ #include "blk-crypto-internal.h"
++#include <linux/hades_seal.h>
+ 
+ static int blkpg_do_ioctl(struct block_device *bdev,
+ 			  struct blkpg_partition __user *upart, int op)
+@@ -28,6 +29,9 @@ static int blkpg_do_ioctl(struct block_device *bdev,
+ 
+ 	if (!capable(CAP_SYS_ADMIN))
+ 		return -EACCES;
++	/* Hades: the partitions of the sealed disk stay as they are */
++	if (hades_seal_blk_ioctl(bdev, "BLKPG"))
++		return -EACCES;
+ 	if (copy_from_user(&p, upart, sizeof(struct blkpg_partition)))
+ 		return -EFAULT;
+ 	if (bdev_is_partition(bdev))
+@@ -707,6 +711,9 @@ static int blkdev_common_ioctl(struct block_device *bdev, blk_mode_t mode,
+ 			return -EACCES;
+ 		if (bdev_is_partition(bdev))
+ 			return -EINVAL;
++		/* Hades: the partitions of the sealed disk stay as they are */
++		if (hades_seal_blk_ioctl(bdev, "BLKRRPART"))
++			return -EACCES;
+ 		return disk_scan_partitions(bdev->bd_disk,
+ 				mode | BLK_OPEN_STRICT_SCAN);
+ 	case BLKTRACESTART:
+diff --git a/block/partitions/core.c b/block/partitions/core.c
+index b5c59b7..1723ab4 100644
+--- a/block/partitions/core.c
++++ b/block/partitions/core.c
+@@ -13,6 +13,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/raid/detect.h>
+ #include "check.h"
++#include <linux/hades_seal.h>
+ 
+ static int (*const check_part[])(struct parsed_partitions *) = {
+ 	/*
+@@ -703,6 +704,8 @@ int bdev_disk_changed(struct gendisk *disk, bool invalidate)
+ 		kobject_uevent(&disk_to_dev(disk)->kobj, KOBJ_CHANGE);
+ 	}
+ 
++	/* Hades: what the partitions say this disk is, once sealed */
++	hades_seal_disk_scanned(disk, ret);
+ 	return ret;
+ }
+ /*
+diff --git a/include/linux/hades_seal.h b/include/linux/hades_seal.h
+new file mode 100644
+index 0000000..9cb7c5e
+--- /dev/null
++++ b/include/linux/hades_seal.h
+@@ -0,0 +1,119 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Hades seal: a one-way lock on the disk that LibreELEC Hades starts from.
++ *
++ * The init of the system sets it once, just before it hands over to systemd
++ * (/sys/kernel/security/hades/seal), and only a restart takes it away. From
++ * then on, whatever runs, root included:
++ *   - the disk of the system is written only through the file systems that
++ *     are mounted from it already: no new opening for writing of the disk or
++ *     of its partitions of /flash and /storage, no write outside its
++ *     partitions, no command that writes or reads its sectors through SCSI,
++ *     ATA, NVMe or MMC pass-through, no other driver for its USB device;
++ *   - nothing on /flash changes but the diagnostics (hades-diag);
++ *   - no EFI variable is written but BootNext, to this entry or to Windows;
++ *   - the key of the PC (its slot in /storage), when there is one, is not
++ *     opened, changed or read from the disk.
++ * A disk that appears after the seal is treated as the disk of the system
++ * until its partitions have been read; if one of them is /flash or
++ * /storage, it is.
++ */
++#ifndef _LINUX_HADES_SEAL_H
++#define _LINUX_HADES_SEAL_H
++
++#include <linux/types.h>
++#include <linux/jump_label.h>
++#include <linux/blk_types.h>
++#include <linux/efi.h>
++#include <linux/hades_seal_rules.h>
++
++struct gendisk;
++struct block_device;
++struct bio;
++struct device;
++struct scsi_device;
++struct usb_device;
++
++/* gendisk->state: the partitions were looked at after the seal (or at it) */
++#define GD_HADES_CHECKED	9
++/* gendisk->state: one of them is /flash or /storage */
++#define GD_HADES_SEALED		10
++
++/* the kernel started with UEFI Secure Boot (arch/x86/kernel/setup.c) */
++extern bool hades_efi_secure_boot;
++
++/* the gates, as the kernel log and /sys/kernel/security/hades/refused name them */
++enum hades_seal_gate {
++	HADES_SEAL_OPEN,	/* a new opening for writing of a block device */
++	HADES_SEAL_BIO,		/* a bio */
++	HADES_SEAL_IOCTL,	/* BLKPG, BLKRRPART */
++	HADES_SEAL_SCSI,	/* SCSI and ATA pass-through */
++	HADES_SEAL_NVME,	/* NVMe pass-through */
++	HADES_SEAL_MMC,		/* MMC_IOC_CMD */
++	HADES_SEAL_USB,		/* usbfs, and the drivers of a USB device */
++	HADES_SEAL_EFI,		/* SetVariable, UpdateCapsule */
++	HADES_SEAL_FLASH,	/* a change on /flash */
++	HADES_SEAL_SLOT,	/* the slot of the key */
++	HADES_SEAL_GATES
++};
++
++#ifdef CONFIG_SECURITY_HADES_SEAL
++
++DECLARE_STATIC_KEY_FALSE(hades_seal_on);
++
++static inline bool hades_sealed(void)
++{
++	return static_branch_unlikely(&hades_seal_on);
++}
++
++/* the gates; each says why it refused in the kernel log ("hades-seal: refused ...") */
++int hades_seal_bdev_open(struct block_device *bdev, blk_mode_t mode);
++bool hades_seal_bio_refused(struct bio *bio);
++int hades_seal_blk_ioctl(struct block_device *bdev, const char *what);
++bool hades_seal_disk_guarded(struct gendisk *disk);
++bool hades_seal_scsi_refused(struct scsi_device *sdev, const u8 *cdb,
++			     unsigned int len, bool data_out);
++bool hades_seal_nvme_refused(bool guarded, u8 opcode, bool admin);
++bool hades_seal_mmc_refused(struct gendisk *disk, u32 opcode, bool write_flag);
++efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
++					 u32 attr, unsigned long size, void *data,
++					 bool nonblocking);
++bool hades_seal_efi_capsule_refused(void);
++void hades_seal_refused(enum hades_seal_gate gate, const char *what);
++
++/* the partitions of a disk were read (again), or a disk was added */
++void hades_seal_disk_scanned(struct gendisk *disk, int ret);
++void hades_seal_disk_added(struct gendisk *disk);
++
++#if IS_BUILTIN(CONFIG_USB)
++/* drivers/usb/core/hades_seal.c */
++void hades_seal_usb_note(struct device *disk_dev);
++bool hades_seal_usb_guarded(struct usb_device *udev);
++#else
++static inline void hades_seal_usb_note(struct device *disk_dev) { }
++static inline bool hades_seal_usb_guarded(struct usb_device *udev) { return false; }
++#endif
++
++#else /* !CONFIG_SECURITY_HADES_SEAL */
++
++static inline bool hades_sealed(void) { return false; }
++static inline int hades_seal_bdev_open(struct block_device *bdev, blk_mode_t mode) { return 0; }
++static inline bool hades_seal_bio_refused(struct bio *bio) { return false; }
++static inline int hades_seal_blk_ioctl(struct block_device *bdev, const char *what) { return 0; }
++static inline bool hades_seal_disk_guarded(struct gendisk *disk) { return false; }
++static inline bool hades_seal_scsi_refused(struct scsi_device *sdev, const u8 *cdb,
++					   unsigned int len, bool data_out) { return false; }
++static inline bool hades_seal_nvme_refused(bool guarded, u8 opcode, bool admin) { return false; }
++static inline bool hades_seal_mmc_refused(struct gendisk *disk, u32 opcode, bool write_flag) { return false; }
++static inline efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
++						       u32 attr, unsigned long size, void *data,
++						       bool nonblocking) { return EFI_SUCCESS; }
++static inline bool hades_seal_efi_capsule_refused(void) { return false; }
++static inline void hades_seal_disk_scanned(struct gendisk *disk, int ret) { }
++static inline void hades_seal_disk_added(struct gendisk *disk) { }
++static inline bool hades_seal_usb_guarded(struct usb_device *udev) { return false; }
++static inline void hades_seal_refused(enum hades_seal_gate gate, const char *what) { }
++
++#endif /* CONFIG_SECURITY_HADES_SEAL */
++
++#endif /* _LINUX_HADES_SEAL_H */
+diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
+new file mode 100644
+index 0000000..c79b617
+--- /dev/null
++++ b/include/linux/hades_seal_rules.h
+@@ -0,0 +1,408 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Hades seal: the rules, as pure functions of their arguments.
++ *
++ * Every decision of the seal (security/hades/seal.c) that does not need the
++ * state of the kernel is here, so that the same code is built and tested on
++ * the build host as well (the stage sealrules of tools/regress/linux in
++ * LibreELEC Hades). Each check that keeps something out is marked
++ * "seal-check: <name>": the test on the host builds the rules once without
++ * each of them (a mutant), and each mutant must fail it.
++ *
++ * Everything is refused that is not let through here: the lists name what
++ * is let through, never what is kept out.
++ */
++#ifndef _LINUX_HADES_SEAL_RULES_H
++#define _LINUX_HADES_SEAL_RULES_H
++
++/* ---------------------------------------------------------------- SCSI and ATA */
++
++/*
++ * An ATA command in an ATA PASS-THROUGH CDB to a sealed disk: what reads what
++ * the disk says of itself (IDENTIFY, the power mode, SMART data and logs),
++ * and nothing that reads or changes the user data.
++ */
++static inline bool hades_seal_ata_ok(u8 command, u8 features, u8 protocol)
++{
++	/* non-data, PIO data-in, DMA, UDMA data-in */
++	if (protocol != 3 && protocol != 4 && protocol != 6 && protocol != 10) /* seal-check: ata-protocol */
++		return false;
++	switch (command) {
++	case 0xec:	/* IDENTIFY DEVICE */
++	case 0xa1:	/* IDENTIFY PACKET DEVICE */
++	case 0xe5:	/* CHECK POWER MODE */
++	case 0x2f:	/* READ LOG EXT */
++	case 0x47:	/* READ LOG DMA EXT */
++		return true;
++	case 0xb0:	/* SMART: READ DATA, READ THRESHOLDS, READ LOG, RETURN STATUS */
++		return features == 0xd0 || features == 0xd1 || features == 0xd5 ||
++		       features == 0xda;
++	}
++	return false; /* seal-check: ata-default */
++}
++
++/*
++ * A SCSI command to a sealed disk, whoever sends it (SG_IO, /dev/sg, bsg,
++ * SCSI_IOCTL_SEND_COMMAND, the HDIO ioctls of libata, the kernel itself):
++ * let through only if it is in this list and carries no data to the device.
++ * The list is what the kernel sends to a disk of its own accord and what
++ * tools read about a disk; READ commands are not in it (the sectors of the
++ * disk are read through the block layer, which keeps the slot's unread).
++ */
++static inline bool hades_seal_scsi_ok(const u8 *cdb, unsigned int len,
++				      bool data_out)
++{
++	if (len < 1)
++		return false;
++	if (data_out) /* seal-check: scsi-data-out */
++		return false;
++	switch (cdb[0]) {
++	case 0x00:	/* TEST UNIT READY */
++	case 0x03:	/* REQUEST SENSE */
++	case 0x12:	/* INQUIRY */
++	case 0x1a:	/* MODE SENSE(6) */
++	case 0x5a:	/* MODE SENSE(10) */
++	case 0x1b:	/* START STOP UNIT */
++	case 0x1e:	/* PREVENT ALLOW MEDIUM REMOVAL */
++	case 0x25:	/* READ CAPACITY(10) */
++	case 0x35:	/* SYNCHRONIZE CACHE(10) */
++	case 0x91:	/* SYNCHRONIZE CACHE(16) */
++	case 0x4a:	/* GET EVENT STATUS NOTIFICATION */
++	case 0x4d:	/* LOG SENSE */
++	case 0x5e:	/* PERSISTENT RESERVE IN */
++	case 0xa0:	/* REPORT LUNS */
++		return true;
++	case 0x9e:	/* SERVICE ACTION IN(16): READ CAPACITY(16), GET LBA STATUS */
++		return len >= 2 && ((cdb[1] & 0x1f) == 0x10 ||
++				    (cdb[1] & 0x1f) == 0x12);
++	case 0xa3:	/* MAINTENANCE IN: REPORT TARGET PORT GROUPS, SUPPORTED OPCODES, SUPPORTED TMFS */
++		return len >= 2 && ((cdb[1] & 0x1f) == 0x0a ||
++				    (cdb[1] & 0x1f) == 0x0c ||
++				    (cdb[1] & 0x1f) == 0x0d);
++	case 0x85:	/* ATA PASS-THROUGH(16) */
++		return len >= 16 &&
++		       hades_seal_ata_ok(cdb[14], cdb[4], (cdb[1] >> 1) & 0xf);
++	case 0xa1:	/* ATA PASS-THROUGH(12) */
++		return len >= 12 &&
++		       hades_seal_ata_ok(cdb[9], cdb[3], (cdb[1] >> 1) & 0xf);
++	}
++	return false; /* seal-check: scsi-default */
++}
++
++/* ---------------------------------------------------------------- NVMe */
++
++/*
++ * A command that a program sends to the controller of a sealed disk
++ * (NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_IO_CMD, NVME_IOCTL_SUBMIT_IO, io_uring):
++ * the admin commands that only read what the controller says of itself.
++ * No I/O command: the namespaces are read through the block layer.
++ */
++static inline bool hades_seal_nvme_ok(u8 opcode, bool admin)
++{
++	if (!admin) /* seal-check: nvme-io */
++		return false;
++	switch (opcode) {
++	case 0x02:	/* Get Log Page */
++	case 0x06:	/* Identify */
++	case 0x0a:	/* Get Features */
++		return true;
++	}
++	return false; /* seal-check: nvme-default */
++}
++
++/* ---------------------------------------------------------------- MMC */
++
++/* MMC_IOC_CMD and MMC_IOC_MULTI_CMD to a sealed card: reads of its registers */
++static inline bool hades_seal_mmc_ok(u32 opcode, bool write_flag)
++{
++	if (write_flag) /* seal-check: mmc-write */
++		return false;
++	switch (opcode) {
++	case 8:		/* SEND_EXT_CSD (MMC), SEND_IF_COND (SD) */
++	case 9:		/* SEND_CSD */
++	case 10:	/* SEND_CID */
++	case 13:	/* SEND_STATUS */
++		return true;
++	}
++	return false; /* seal-check: mmc-default */
++}
++
++/* ---------------------------------------------------------------- USB */
++
++/*
++ * A control transfer through usbfs to the USB device of a sealed disk: the
++ * standard requests that read (lsusb -v), nothing else.
++ */
++static inline bool hades_seal_usb_control_ok(u8 request_type, u8 request)
++{
++	if (!(request_type & 0x80)) /* seal-check: usb-control-in */
++		return false;
++	if ((request_type & 0x60) != 0) /* seal-check: usb-control-standard */
++		return false;
++	switch (request) {
++	case 0x00:	/* GET_STATUS */
++	case 0x06:	/* GET_DESCRIPTOR */
++	case 0x08:	/* GET_CONFIGURATION */
++	case 0x0a:	/* GET_INTERFACE */
++		return true;
++	}
++	return false; /* seal-check: usb-control-default */
++}
++
++/*
++ * The usbfs ioctls on the USB device of a sealed disk, by number (the ones
++ * that only say how the device is, and the control transfer, which is then
++ * looked at by hades_seal_usb_control_ok()). The numbers are given by the
++ * caller: _IOC_NR and _IOC_TYPE of the command, and its size ignored for
++ * USBDEVFS_CONNINFO_EX, whose size is the caller's.
++ */
++#define HADES_USBFS_CONTROL		0
++#define HADES_USBFS_CONNECTINFO		17
++#define HADES_USBFS_GETDRIVER		8
++#define HADES_USBFS_GET_CAPABILITIES	26
++#define HADES_USBFS_GET_SPEED		31
++#define HADES_USBFS_CONNINFO_EX		32
++
++static inline bool hades_seal_usbfs_ioctl_ok(unsigned int type, unsigned int nr)
++{
++	if (type != 'U') /* seal-check: usbfs-type */
++		return false;
++	switch (nr) {
++	case HADES_USBFS_CONTROL:
++	case HADES_USBFS_CONNECTINFO:
++	case HADES_USBFS_GETDRIVER:
++	case HADES_USBFS_GET_CAPABILITIES:
++	case HADES_USBFS_GET_SPEED:
++	case HADES_USBFS_CONNINFO_EX:
++		return true;
++	}
++	return false; /* seal-check: usbfs-default */
++}
++
++/* The drivers that may take an interface of the USB device of a sealed disk */
++static inline bool hades_seal_usb_driver_ok(const char *name)
++{
++	if (!name) /* seal-check: usb-driver-none */
++		return false;
++	if (!__builtin_strcmp(name, "usb-storage") || !__builtin_strcmp(name, "uas"))
++		return true;
++	/* the subdrivers of usb-storage: ums-realtek, ums-alauda, ... */
++	return name[0] == 'u' && name[1] == 'm' && name[2] == 's' && name[3] == '-'; /* seal-check: usb-driver-ums */
++}
++
++/* ---------------------------------------------------------------- EFI variables */
++
++enum hades_seal_efi_verdict {
++	HADES_SEAL_EFI_REFUSE,
++	HADES_SEAL_EFI_ALLOW,
++	/* let through if it is what the variable holds already (no change) */
++	HADES_SEAL_EFI_IF_SAME,
++};
++
++static inline bool hades_seal_ucs2_is(const u16 *name, const char *ascii)
++{
++	while (*ascii) {
++		if (*name++ != (u16)(u8)*ascii++)
++			return false;
++	}
++	return *name == 0;
++}
++
++static inline bool hades_seal_guid_is(const u8 *guid, const u8 *want)
++{
++	int i;
++
++	for (i = 0; i < 16; i++) {
++		if (guid[i] != want[i])
++			return false;
++	}
++	return true;
++}
++
++/*
++ * A write of an EFI variable after the seal (SetVariable, whatever calls it:
++ * efivarfs, a driver, the kernel). Let through:
++ *   - BootNext, non-volatile and seen by the firmware and the system (7),
++ *     with one of the entries that the init named when it sealed (this one
++ *     and the one of Windows), or deleted;
++ *   - the variable "DUMMY" with which the kernel makes the firmware collect
++ *     its garbage (arch/x86/platform/efi/quirks.c);
++ *   - anything else only if it holds exactly that already (a driver that
++ *     writes back what it read, as iwlwifi does to learn whether the firmware
++ *     refuses it), which the caller checks; never in the nonblocking path.
++ */
++static inline enum hades_seal_efi_verdict
++hades_seal_efi_rule(const u16 *name, const u8 *guid, u32 attr,
++		    unsigned long size, const void *data,
++		    const u16 *allowed, int nallowed, bool nonblocking)
++{
++	/* EFI_GLOBAL_VARIABLE_GUID, 8be4df61-93ca-11d2-aa0d-00e098032b8c, as it is in memory */
++	static const u8 hades_seal_guid_global[16] = {
++		0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
++		0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c };
++	/* EFI_DUMMY_GUID of arch/x86/platform/efi/quirks.c, 4424ac57-be4b-47dd-9e97-ed50f09f92a9 */
++	static const u8 hades_seal_guid_dummy[16] = {
++		0x57, 0xac, 0x24, 0x44, 0x4b, 0xbe, 0xdd, 0x47,
++		0x9e, 0x97, 0xed, 0x50, 0xf0, 0x9f, 0x92, 0xa9 };
++	int i;
++
++	if (hades_seal_ucs2_is(name, "DUMMY") &&
++	    hades_seal_guid_is(guid, hades_seal_guid_dummy))
++		return HADES_SEAL_EFI_ALLOW;
++	if (hades_seal_ucs2_is(name, "BootNext") &&
++	    hades_seal_guid_is(guid, hades_seal_guid_global)) {
++		if (size == 0)
++			return HADES_SEAL_EFI_ALLOW;
++		if (attr != 7) /* seal-check: efi-bootnext-attr */
++			return HADES_SEAL_EFI_REFUSE;
++		if (size != 2 || !data) /* seal-check: efi-bootnext-size */
++			return HADES_SEAL_EFI_REFUSE;
++		for (i = 0; i < nallowed; i++) {
++			const u8 *d = data;
++
++			if ((u16)(d[0] | d[1] << 8) == allowed[i])
++				return HADES_SEAL_EFI_ALLOW;
++		}
++		return HADES_SEAL_EFI_REFUSE; /* seal-check: efi-bootnext-value */
++	}
++	if (nonblocking) /* seal-check: efi-nonblocking */
++		return HADES_SEAL_EFI_REFUSE;
++	return HADES_SEAL_EFI_IF_SAME; /* seal-check: efi-default */
++}
++
++/* ---------------------------------------------------------------- the boot partition */
++
++/* ASCII, any letter case */
++static inline bool hades_seal_name_is(const char *name, const char *want)
++{
++	for (; *want; name++, want++) {
++		char c = *name;
++
++		if (c >= 'A' && c <= 'Z')
++			c += 'a' - 'A';
++		if (c != *want)
++			return false;
++	}
++	return *name == 0;
++}
++
++static inline bool hades_seal_name_starts(const char *name, const char *want)
++{
++	for (; *want; name++, want++) {
++		char c = *name;
++
++		if (c >= 'A' && c <= 'Z')
++			c += 'a' - 'A';
++		if (c != *want)
++			return false;
++	}
++	return true;
++}
++
++/* the switch of the diagnostics, at the top of the boot partition */
++static inline bool hades_seal_diag_switch(const char *name)
++{
++	return hades_seal_name_starts(name, "diag-on") ||
++	       hades_seal_name_is(name, "diag-off.txt");
++}
++
++/*
++ * A change on the boot partition (/flash) after the seal: a file or folder
++ * made, removed, opened for writing or changed in its attributes. @top is
++ * the name of the folder or file at the top of the partition that the object
++ * is in (or is), and @at_top says that the object is at the top itself.
++ * Let through: what is in hades-diag (and that folder), and the files of the
++ * switch of the diagnostics at the top.
++ */
++static inline bool hades_seal_flash_change_ok(const char *top, bool at_top)
++{
++	if (!top) /* seal-check: flash-root */
++		return false;
++	if (hades_seal_name_is(top, "hades-diag"))
++		return true;
++	if (at_top && hades_seal_diag_switch(top))
++		return true;
++	return false; /* seal-check: flash-default */
++}
++
++/* a rename on the boot partition: both sides in hades-diag, or both the switch */
++static inline bool hades_seal_flash_rename_ok(const char *old_top, bool old_at_top,
++					      const char *new_top, bool new_at_top)
++{
++	if (!old_top || !new_top) /* seal-check: flash-rename-root */
++		return false;
++	if (hades_seal_name_is(old_top, "hades-diag") &&
++	    hades_seal_name_is(new_top, "hades-diag"))
++		return true;
++	if (old_at_top && new_at_top && hades_seal_diag_switch(old_top) &&
++	    hades_seal_diag_switch(new_top))
++		return true;
++	return false; /* seal-check: flash-rename-default */
++}
++
++/* ---------------------------------------------------------------- the block layer */
++
++/* what the partition of a sealed disk is */
++enum hades_seal_part {
++	HADES_SEAL_PART_WHOLE,		/* the disk itself */
++	HADES_SEAL_PART_FLASH,		/* the partition of /flash */
++	HADES_SEAL_PART_STORAGE,	/* the partition of /storage */
++	HADES_SEAL_PART_OTHER,		/* another partition of that disk */
++};
++
++/*
++ * A new opening for writing of a block device after the seal. @checked: the
++ * disk's partitions were looked at since the seal (or at it); @sealed: one of
++ * them is /flash or /storage. @others: the partitions of the sealed disk that
++ * are neither may be written (the entries that show the internal disks).
++ */
++static inline bool hades_seal_open_write_ok(bool checked, bool sealed,
++					    enum hades_seal_part part, bool others)
++{
++	if (!checked) /* seal-check: open-unchecked */
++		return false;
++	if (!sealed)
++		return true;
++	if (part == HADES_SEAL_PART_OTHER && others)
++		return true;
++	return false; /* seal-check: open-sealed */
++}
++
++/*
++ * A bio to a sealed disk, its sectors absolute: @start, @len (512 bytes).
++ * A write goes only inside one of the partitions there are (never the table
++ * of partitions or what is between them); no bio, read or write, touches the
++ * sectors of the slot (@slot_start, @slot_len; none when @slot_len is 0).
++ */
++static inline bool hades_seal_range_inside(u64 start, u64 len, u64 rstart, u64 rlen)
++{
++	return start >= rstart && start + len <= rstart + rlen;
++}
++
++static inline bool hades_seal_range_overlaps(u64 start, u64 len, u64 rstart, u64 rlen)
++{
++	return rlen && start < rstart + rlen && rstart < start + len;
++}
++
++static inline bool hades_seal_bio_ok(bool write, u64 start, u64 len,
++				     bool inside_a_partition,
++				     u64 slot_start, u64 slot_len)
++{
++	if (!len)
++		return true;
++	if (hades_seal_range_overlaps(start, len, slot_start, slot_len)) /* seal-check: bio-slot */
++		return false;
++	if (write && !inside_a_partition) /* seal-check: bio-outside */
++		return false;
++	return true;
++}
++
++/* the identity of the partitions of Hades: their PARTUUID, any letter case */
++static inline bool hades_seal_uuid_is(const char *uuid, const char *want)
++{
++	if (!uuid || !want || !*want) /* seal-check: uuid-empty */
++		return false;
++	return hades_seal_name_is(uuid, want);
++}
++
++#endif /* _LINUX_HADES_SEAL_RULES_H */
+diff --git a/include/linux/lsm_count.h b/include/linux/lsm_count.h
+index 16eb497..2e66c71 100644
+--- a/include/linux/lsm_count.h
++++ b/include/linux/lsm_count.h
+@@ -102,6 +102,12 @@
+ #define IPE_ENABLED
+ #endif
+ 
++#if IS_ENABLED(CONFIG_SECURITY_HADES_SEAL)
++#define HADES_SEAL_ENABLED 1,
++#else
++#define HADES_SEAL_ENABLED
++#endif
++
+ /*
+  *  There is a trailing comma that we need to be accounted for. This is done by
+  *  using a skipped argument in __COUNT_LSMS
+@@ -124,7 +130,8 @@
+ 		LANDLOCK_ENABLED	\
+ 		IMA_ENABLED		\
+ 		EVM_ENABLED		\
+-		IPE_ENABLED)
++		IPE_ENABLED		\
++		HADES_SEAL_ENABLED)
+ 
+ #else
+ 
+diff --git a/security/Kconfig b/security/Kconfig
+index f7bf6cd..08011a3 100644
+--- a/security/Kconfig
++++ b/security/Kconfig
+@@ -226,6 +226,7 @@ source "security/loadpin/Kconfig"
+ source "security/yama/Kconfig"
+ source "security/safesetid/Kconfig"
+ source "security/lockdown/Kconfig"
++source "security/hades/Kconfig"
+ source "security/landlock/Kconfig"
+ source "security/ipe/Kconfig"
+ 
+diff --git a/security/Makefile b/security/Makefile
+index 4601230..f18c31a 100644
+--- a/security/Makefile
++++ b/security/Makefile
+@@ -22,6 +22,7 @@ obj-$(CONFIG_SECURITY_YAMA)		+= yama/
+ obj-$(CONFIG_SECURITY_LOADPIN)		+= loadpin/
+ obj-$(CONFIG_SECURITY_SAFESETID)       += safesetid/
+ obj-$(CONFIG_SECURITY_LOCKDOWN_LSM)	+= lockdown/
++obj-$(CONFIG_SECURITY_HADES_SEAL)	+= hades/
+ obj-$(CONFIG_CGROUPS)			+= device_cgroup.o
+ obj-$(CONFIG_BPF_LSM)			+= bpf/
+ obj-$(CONFIG_SECURITY_LANDLOCK)		+= landlock/
+diff --git a/security/hades/Kconfig b/security/hades/Kconfig
+new file mode 100644
+index 0000000..bc06fd6
+--- /dev/null
++++ b/security/hades/Kconfig
+@@ -0,0 +1,18 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config SECURITY_HADES_SEAL
++	bool "Hades seal: a one-way lock on the disk of the system"
++	depends on SECURITY && SECURITYFS && BLOCK && EFI && SECURITY_LOCKDOWN_LSM
++	depends on USB=y || USB=n
++	help
++	  The init of LibreELEC Hades sets it once, before it hands over to
++	  systemd (/sys/kernel/security/hades/seal), and only a restart takes
++	  it away. From then on nothing, root included, opens the disk of the
++	  system anew for writing, writes outside its partitions or at the
++	  slot of the key, sends it a pass-through command that is not on a
++	  list of those that only read what the disk says of itself, changes
++	  the boot partition but for the diagnostics, or writes an EFI
++	  variable but BootNext to this entry or to Windows. A disk that comes
++	  back after the seal is guarded until its partitions say what it is.
++	  The kernel must be locked down before it is set.
++
++	  If unsure, say N.
+diff --git a/security/hades/Makefile b/security/hades/Makefile
+new file mode 100644
+index 0000000..c14ffbe
+--- /dev/null
++++ b/security/hades/Makefile
+@@ -0,0 +1 @@
++obj-y := seal.o
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+new file mode 100644
+index 0000000..b18be5e
+--- /dev/null
++++ b/security/hades/seal.c
+@@ -0,0 +1,929 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Hades seal: a one-way lock on the disk that LibreELEC Hades starts from
++ * (what it does: include/linux/hades_seal.h; its rules, which are tested on
++ * the build host as well: include/linux/hades_seal_rules.h).
++ *
++ * The init seals by writing one line to /sys/kernel/security/hades/seal:
++ *   flash=<path> [storage=<path>] [slot=<path>] [bootnext=<hex>[,<hex>]]
++ *   [others=allow|deny]
++ * flash and storage are where the boot partition and the storage are
++ * mounted (their partitions are told by their PARTUUID from then on), slot
++ * the file of the key of the PC, bootnext the boot entries that BootNext may
++ * name (this one, and the one of Windows), others whether the other
++ * partitions of the sealed disks may still be opened for writing (the
++ * entries that show the internal disks). The kernel must be locked down
++ * (integrity; confidentiality with a slot) first. A second write is refused:
++ * only a restart takes the seal away.
++ *
++ * Copyright (C) 2026-present Hades
++ */
++#define pr_fmt(fmt) "hades-seal: " fmt
++
++#include <linux/blkdev.h>
++#include <linux/ctype.h>
++#include <linux/dcache.h>
++#include <linux/efi.h>
++#include <linux/fs.h>
++#include <linux/hades_seal.h>
++#include <linux/hades_seal_rules.h>
++#include <linux/lsm_hooks.h>
++#include <linux/mount.h>
++#include <linux/namei.h>
++#include <linux/pagemap.h>
++#include <linux/ratelimit.h>
++#include <linux/security.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/xarray.h>
++#include <scsi/scsi_device.h>
++#include <scsi/scsi_proto.h>
++
++DEFINE_STATIC_KEY_FALSE(hades_seal_on);
++EXPORT_SYMBOL_GPL(hades_seal_on);
++
++#define SLOT_RANGES	4
++
++/* what the init sealed: written once, before hades_seal_on is turned on, and never again */
++static struct {
++	char flash[PARTITION_META_INFO_UUIDLTH];
++	char storage[PARTITION_META_INFO_UUIDLTH];
++	bool others;
++	int nbootnext;
++	u16 bootnext[2];
++	bool slot;
++	unsigned long slot_ino;
++	u32 slot_gen;
++	int nslot;
++	/* in sectors, from the start of the partition of /storage */
++	u64 slot_rel[SLOT_RANGES], slot_len[SLOT_RANGES];
++} seal;
++
++static DEFINE_MUTEX(seal_mutex);
++
++static const char * const gate_names[HADES_SEAL_GATES] = {
++	[HADES_SEAL_OPEN] = "open",
++	[HADES_SEAL_BIO] = "bio",
++	[HADES_SEAL_IOCTL] = "ioctl",
++	[HADES_SEAL_SCSI] = "scsi",
++	[HADES_SEAL_NVME] = "nvme",
++	[HADES_SEAL_MMC] = "mmc",
++	[HADES_SEAL_USB] = "usb",
++	[HADES_SEAL_EFI] = "efi",
++	[HADES_SEAL_FLASH] = "flash",
++	[HADES_SEAL_SLOT] = "slot",
++};
++static atomic_long_t refused_count[HADES_SEAL_GATES];
++static DEFINE_RATELIMIT_STATE(refused_rs, 5 * HZ, 50);
++
++/* counted always; said in the kernel log, a few at a time */
++void hades_seal_refused(enum hades_seal_gate gate, const char *what)
++{
++	atomic_long_inc(&refused_count[gate]);
++	if (__ratelimit(&refused_rs))
++		pr_notice("refused (%s): %s (%s[%d])\n", gate_names[gate], what,
++			  current->comm, task_pid_nr(current));
++}
++EXPORT_SYMBOL_GPL(hades_seal_refused);
++
++static __printf(2, 3) void refuse(enum hades_seal_gate gate, const char *fmt, ...)
++{
++	char what[160];
++	va_list args;
++
++	va_start(args, fmt);
++	vsnprintf(what, sizeof(what), fmt, args);
++	va_end(args);
++	hades_seal_refused(gate, what);
++}
++
++/* ---------------------------------------------------------------- disks */
++
++static bool part_is(struct block_device *part, const char *uuid)
++{
++	struct partition_meta_info *info = READ_ONCE(part->bd_meta_info);
++
++	return info && hades_seal_uuid_is(info->uuid, uuid);
++}
++
++/* a partition of @disk is /flash or /storage */
++static bool disk_holds_hades(struct gendisk *disk)
++{
++	struct block_device *part;
++	unsigned long idx;
++	bool found = false;
++
++	rcu_read_lock();
++	xa_for_each_start(&disk->part_tbl, idx, part, 1) {
++		if (part_is(part, seal.flash) || part_is(part, seal.storage)) {
++			found = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++	return found;
++}
++
++static void classify(struct gendisk *disk)
++{
++	if (disk_holds_hades(disk)) {
++		if (!test_and_set_bit(GD_HADES_SEALED, &disk->state))
++			pr_info("%s holds /flash or /storage: sealed\n",
++				disk->disk_name);
++		hades_seal_usb_note(disk_to_dev(disk));
++	}
++	set_bit(GD_HADES_CHECKED, &disk->state);
++}
++
++/* bdev_disk_changed(): the partitions of @disk were read again (@ret: how that went) */
++void hades_seal_disk_scanned(struct gendisk *disk, int ret)
++{
++	if (!hades_sealed())
++		return;
++	/* (a table that could not be read leaves a new disk unchecked: guarded) */
++	if (!ret)
++		classify(disk);
++}
++
++/* add_disk(): a disk is there, its partitions read if it has any */
++void hades_seal_disk_added(struct gendisk *disk)
++{
++	if (!hades_sealed())
++		return;
++	/* one that has no partitions to read cannot hold /flash or /storage */
++	if (!disk_has_partscan(disk) || !get_capacity(disk))
++		classify(disk);
++}
++
++bool hades_seal_disk_guarded(struct gendisk *disk)
++{
++	return hades_sealed() &&
++	       (test_bit(GD_HADES_SEALED, &disk->state) ||
++		!test_bit(GD_HADES_CHECKED, &disk->state));
++}
++EXPORT_SYMBOL_GPL(hades_seal_disk_guarded);
++
++/* bdev_open(): a new opening of @bdev, already got; 0 or -EACCES */
++int hades_seal_bdev_open(struct block_device *bdev, blk_mode_t mode)
++{
++	struct gendisk *disk = bdev->bd_disk;
++	enum hades_seal_part part = HADES_SEAL_PART_WHOLE;
++
++	if (!(mode & BLK_OPEN_WRITE))
++		return 0;
++	if (bdev_is_partition(bdev)) {
++		if (part_is(bdev, seal.flash))
++			part = HADES_SEAL_PART_FLASH;
++		else if (part_is(bdev, seal.storage))
++			part = HADES_SEAL_PART_STORAGE;
++		else
++			part = HADES_SEAL_PART_OTHER;
++	}
++	if (hades_seal_open_write_ok(test_bit(GD_HADES_CHECKED, &disk->state),
++				     test_bit(GD_HADES_SEALED, &disk->state),
++				     part, seal.others))
++		return 0;
++	refuse(HADES_SEAL_OPEN, "%pg opened for writing%s", bdev,
++	       test_bit(GD_HADES_CHECKED, &disk->state) ? "" :
++	       " before its partitions were read");
++	return -EACCES;
++}
++
++/* submit_bio_noacct(), after a bio to a partition is made absolute */
++bool hades_seal_bio_refused(struct bio *bio)
++{
++	struct gendisk *disk = bio->bi_bdev->bd_disk;
++	bool write = op_is_write(bio_op(bio));
++	u64 start = bio->bi_iter.bi_sector, len = bio_sectors(bio);
++	u64 slot_start[SLOT_RANGES] = { 0 }, slot_len[SLOT_RANGES] = { 0 };
++	struct block_device *part;
++	unsigned long idx;
++	bool inside = false;
++	int i;
++
++	if (!len)
++		return false;
++	if (!test_bit(GD_HADES_CHECKED, &disk->state)) {
++		if (!write)
++			return false;
++		refuse(HADES_SEAL_BIO, "write to %s before its partitions were read",
++		       disk->disk_name);
++		return true;
++	}
++	if (!test_bit(GD_HADES_SEALED, &disk->state))
++		return false;
++
++	rcu_read_lock();
++	xa_for_each_start(&disk->part_tbl, idx, part, 1) {
++		u64 pstart = part->bd_start_sect, plen = bdev_nr_sectors(part);
++
++		if (hades_seal_range_inside(start, len, pstart, plen))
++			inside = true;
++		if (seal.nslot && part_is(part, seal.storage)) {
++			for (i = 0; i < seal.nslot; i++) {
++				slot_start[i] = pstart + seal.slot_rel[i];
++				slot_len[i] = seal.slot_len[i];
++			}
++		}
++	}
++	rcu_read_unlock();
++
++	for (i = 0; i < SLOT_RANGES; i++) {
++		if (!hades_seal_bio_ok(write, start, len, inside, slot_start[i],
++				       slot_len[i])) {
++			refuse(HADES_SEAL_BIO, "%s of sectors %llu+%llu of %s%s",
++			       write ? "write" : "read", start, len, disk->disk_name,
++			       hades_seal_range_overlaps(start, len, slot_start[i],
++							 slot_len[i]) ?
++			       " (the slot)" : " (outside its partitions)");
++			return true;
++		}
++	}
++	return false;
++}
++
++/* BLKPG, BLKRRPART: the partitions of a sealed disk stay as they are */
++int hades_seal_blk_ioctl(struct block_device *bdev, const char *what)
++{
++	if (!hades_seal_disk_guarded(bdev->bd_disk))
++		return 0;
++	refuse(HADES_SEAL_IOCTL, "%s on %pg", what, bdev);
++	return -EACCES;
++}
++
++/* ---------------------------------------------------------------- SCSI, MMC, NVMe */
++
++struct sdev_walk {
++	bool found, guarded;
++};
++
++static int sdev_child(struct device *dev, void *data)
++{
++	struct sdev_walk *w = data;
++
++	if (dev->class != &block_class || bdev_is_partition(dev_to_bdev(dev)))
++		return 0;
++	w->found = true;
++	if (hades_seal_disk_guarded(dev_to_disk(dev)))
++		w->guarded = true;
++	return 0;
++}
++
++/*
++ * A SCSI device is guarded when its disk is, and, being of a kind that a disk
++ * driver takes, while it has no disk yet (one that appears again is guarded
++ * from the start, until its partitions say what it is).
++ */
++static bool sdev_guarded(struct scsi_device *sdev)
++{
++	struct sdev_walk w = { };
++
++	device_for_each_child(&sdev->sdev_gendev, &w, sdev_child);
++	if (w.found)
++		return w.guarded;
++	switch (sdev->type) {
++	case TYPE_DISK:
++	case TYPE_MOD:
++	case TYPE_RBC:
++	case TYPE_ZBC:
++		return true;
++	}
++	return false;
++}
++
++bool hades_seal_scsi_refused(struct scsi_device *sdev, const u8 *cdb,
++			     unsigned int len, bool data_out)
++{
++	if (!hades_sealed() || !sdev_guarded(sdev))
++		return false;
++	if (hades_seal_scsi_ok(cdb, len, data_out))
++		return false;
++	refuse(HADES_SEAL_SCSI, "SCSI command %*phN%s to %s",
++	       (int)min(len, 16U), cdb, data_out ? " with data out" : "",
++	       dev_name(&sdev->sdev_gendev));
++	return true;
++}
++EXPORT_SYMBOL_GPL(hades_seal_scsi_refused);
++
++bool hades_seal_nvme_refused(bool guarded, u8 opcode, bool admin)
++{
++	if (!hades_sealed() || !guarded)
++		return false;
++	if (hades_seal_nvme_ok(opcode, admin))
++		return false;
++	refuse(HADES_SEAL_NVME, "NVMe %s command 0x%02x", admin ? "admin" : "I/O",
++	       opcode);
++	return true;
++}
++EXPORT_SYMBOL_GPL(hades_seal_nvme_refused);
++
++bool hades_seal_mmc_refused(struct gendisk *disk, u32 opcode, bool write_flag)
++{
++	if (!disk || !hades_seal_disk_guarded(disk))
++		return false;
++	if (hades_seal_mmc_ok(opcode, write_flag))
++		return false;
++	refuse(HADES_SEAL_MMC, "MMC command %u%s to %s", opcode,
++	       write_flag ? " with data out" : "", disk->disk_name);
++	return true;
++}
++EXPORT_SYMBOL_GPL(hades_seal_mmc_refused);
++
++/* ---------------------------------------------------------------- EFI */
++
++static void ucs2_to_ascii(char *buf, size_t size, const efi_char16_t *name)
++{
++	size_t i;
++
++	for (i = 0; i + 1 < size && name[i]; i++)
++		buf[i] = name[i] < 0x80 && isprint(name[i]) ? name[i] : '?';
++	buf[i] = 0;
++}
++
++/* the variable holds @attr and @data already */
++static bool efi_same(efi_char16_t *name, efi_guid_t *vendor, u32 attr,
++		     unsigned long size, void *data)
++{
++	unsigned long got_size = size;
++	u32 got_attr = 0;
++	efi_status_t status;
++	bool same;
++	void *buf;
++
++	if (!size || !data || size > SZ_64K || !efi.get_variable)
++		return false;
++	buf = kmalloc(size, GFP_KERNEL);
++	if (!buf)
++		return false;
++	status = efi.get_variable(name, vendor, &got_attr, &got_size, buf);
++	same = status == EFI_SUCCESS && got_size == size && got_attr == attr &&
++	       !memcmp(buf, data, size);
++	kfree(buf);
++	return same;
++}
++
++/*
++ * Before SetVariable, whatever calls it (efivarfs, a driver, the kernel):
++ * EFI_SUCCESS lets it through. A refusal is EFI_SECURITY_VIOLATION, which
++ * efi_status_to_err() makes EACCES; EFI_ACCESS_DENIED, for which it has no
++ * case, would reach the program as EINVAL, a request that is malformed.
++ */
++efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
++					 u32 attr, unsigned long size, void *data,
++					 bool nonblocking)
++{
++	enum hades_seal_efi_verdict verdict;
++	char ascii[64];
++
++	if (!hades_sealed())
++		return EFI_SUCCESS;
++	verdict = hades_seal_efi_rule(name, (const u8 *)vendor, attr, size, data,
++				      seal.bootnext, seal.nbootnext, nonblocking);
++	if (verdict == HADES_SEAL_EFI_ALLOW)
++		return EFI_SUCCESS;
++	if (verdict == HADES_SEAL_EFI_IF_SAME &&
++	    efi_same(name, vendor, attr, size, data))
++		return EFI_SUCCESS;
++	ucs2_to_ascii(ascii, sizeof(ascii), name);
++	refuse(HADES_SEAL_EFI, "EFI variable %s-%pUl written (%lu bytes, attributes 0x%x)",
++	       ascii, vendor, size, attr);
++	return EFI_SECURITY_VIOLATION;
++}
++
++/* UpdateCapsule: a new firmware, never after the seal */
++bool hades_seal_efi_capsule_refused(void)
++{
++	if (!hades_sealed())
++		return false;
++	refuse(HADES_SEAL_EFI, "EFI capsule update");
++	return true;
++}
++
++/* ---------------------------------------------------------------- the LSM: /flash and the slot */
++
++static bool on_sealed_part(const struct super_block *sb, const char *uuid)
++{
++	struct block_device *bdev = sb->s_bdev;
++
++	return bdev && test_bit(GD_HADES_SEALED, &bdev->bd_disk->state) &&
++	       bdev_is_partition(bdev) && part_is(bdev, uuid);
++}
++
++static bool on_flash(const struct super_block *sb)
++{
++	return hades_sealed() && on_sealed_part(sb, seal.flash);
++}
++
++static bool is_slot(const struct inode *inode)
++{
++	return hades_sealed() && seal.slot && inode &&
++	       inode->i_ino == seal.slot_ino &&
++	       inode->i_generation == seal.slot_gen &&
++	       on_sealed_part(inode->i_sb, seal.storage);
++}
++
++/*
++ * The name of the file or folder at the top of the file system that @dentry
++ * is in, or is (@at_top), into @buf; false for the top itself.
++ */
++static bool top_name(struct dentry *dentry, char *buf, size_t size, bool *at_top)
++{
++	struct name_snapshot name;
++	struct dentry *d = dentry, *p;
++
++	rcu_read_lock();
++	for (;;) {
++		p = READ_ONCE(d->d_parent);
++		if (p == d) {
++			rcu_read_unlock();
++			return false;
++		}
++		if (IS_ROOT(p))
++			break;
++		d = p;
++	}
++	*at_top = d == dentry;
++	take_dentry_name_snapshot(&name, d);
++	rcu_read_unlock();
++	strscpy(buf, (const char *)name.name.name, size);
++	release_dentry_name_snapshot(&name);
++	return true;
++}
++
++static int flash_change(struct dentry *dentry, const char *what)
++{
++	char top[NAME_MAX + 1];
++	bool at_top = false;
++	bool ok;
++
++	ok = top_name(dentry, top, sizeof(top), &at_top) &&
++	     hades_seal_flash_change_ok(top, at_top);
++	if (ok)
++		return 0;
++	refuse(HADES_SEAL_FLASH, "%s %pd on /flash", what, dentry);
++	return -EROFS;
++}
++
++static int slot_refused(const char *what)
++{
++	refuse(HADES_SEAL_SLOT, "%s the slot of the key", what);
++	return -EACCES;
++}
++
++static int seal_file_open(struct file *file)
++{
++	struct inode *inode = file_inode(file);
++
++	if (!hades_sealed())
++		return 0;
++	if (is_slot(inode))
++		return slot_refused("open of");
++	if ((file->f_mode & FMODE_WRITE) && on_flash(inode->i_sb))
++		return flash_change(file->f_path.dentry, "open for writing of");
++	return 0;
++}
++
++static int seal_file_truncate(struct file *file)
++{
++	if (is_slot(file_inode(file)))
++		return slot_refused("truncation of");
++	if (on_flash(file_inode(file)->i_sb))
++		return flash_change(file->f_path.dentry, "truncation of");
++	return 0;
++}
++
++static int seal_inode_create(const struct mnt_idmap *idmap, struct inode *dir,
++			     struct dentry *dentry, umode_t mode)
++{
++	return on_flash(dir->i_sb) ? flash_change(dentry, "creation of") : 0;
++}
++
++static int seal_inode_link(const struct mnt_idmap *idmap, struct dentry *old_dentry,
++			   struct inode *dir, struct dentry *new_dentry)
++{
++	if (is_slot(d_backing_inode(old_dentry)))
++		return slot_refused("link to");
++	return on_flash(dir->i_sb) ? flash_change(new_dentry, "link") : 0;
++}
++
++static int seal_inode_unlink(struct inode *dir, struct dentry *dentry)
++{
++	if (is_slot(d_backing_inode(dentry)))
++		return slot_refused("removal of");
++	return on_flash(dir->i_sb) ? flash_change(dentry, "removal of") : 0;
++}
++
++static int seal_inode_symlink(const struct mnt_idmap *idmap, struct inode *dir,
++			      struct dentry *dentry, const char *old_name)
++{
++	return on_flash(dir->i_sb) ? flash_change(dentry, "symlink") : 0;
++}
++
++static int seal_inode_mkdir(const struct mnt_idmap *idmap, struct inode *dir,
++			    struct dentry *dentry, umode_t mode)
++{
++	return on_flash(dir->i_sb) ? flash_change(dentry, "folder") : 0;
++}
++
++static int seal_inode_rmdir(struct inode *dir, struct dentry *dentry)
++{
++	return on_flash(dir->i_sb) ? flash_change(dentry, "removal of folder") : 0;
++}
++
++static int seal_inode_mknod(const struct mnt_idmap *idmap, struct inode *dir,
++			    struct dentry *dentry, umode_t mode, dev_t dev)
++{
++	return on_flash(dir->i_sb) ? flash_change(dentry, "node") : 0;
++}
++
++static int seal_inode_rename(struct inode *old_dir, struct dentry *old_dentry,
++			     struct inode *new_dir, struct dentry *new_dentry)
++{
++	char old_top[NAME_MAX + 1], new_top[NAME_MAX + 1];
++	bool old_at_top = false, new_at_top = false;
++	bool old_ok, new_ok;
++
++	if (is_slot(d_backing_inode(old_dentry)) ||
++	    is_slot(d_backing_inode(new_dentry)))
++		return slot_refused("rename of or over");
++	if (!on_flash(old_dir->i_sb) && !on_flash(new_dir->i_sb))
++		return 0;
++	old_ok = top_name(old_dentry, old_top, sizeof(old_top), &old_at_top);
++	new_ok = top_name(new_dentry, new_top, sizeof(new_top), &new_at_top);
++	if (old_ok && new_ok &&
++	    hades_seal_flash_rename_ok(old_top, old_at_top, new_top, new_at_top))
++		return 0;
++	refuse(HADES_SEAL_FLASH, "rename of %pd to %pd on /flash", old_dentry,
++	       new_dentry);
++	return -EROFS;
++}
++
++static int seal_inode_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,
++			      struct iattr *attr)
++{
++	if (is_slot(d_backing_inode(dentry)))
++		return slot_refused("change of");
++	return on_flash(dentry->d_sb) ? flash_change(dentry, "change of") : 0;
++}
++
++static int seal_inode_setxattr(const struct mnt_idmap *idmap, struct dentry *dentry,
++			       const char *name, const void *value, size_t size,
++			       int flags)
++{
++	if (is_slot(d_backing_inode(dentry)))
++		return slot_refused("attribute of");
++	return on_flash(dentry->d_sb) ? flash_change(dentry, "attribute of") : 0;
++}
++
++static int seal_inode_removexattr(const struct mnt_idmap *idmap,
++				  struct dentry *dentry, const char *name)
++{
++	return seal_inode_setxattr(idmap, dentry, name, NULL, 0, 0);
++}
++
++static int seal_inode_set_acl(const struct mnt_idmap *idmap, struct dentry *dentry,
++			      const char *acl_name, struct posix_acl *kacl)
++{
++	return seal_inode_setxattr(idmap, dentry, acl_name, NULL, 0, 0);
++}
++
++static int seal_inode_remove_acl(const struct mnt_idmap *idmap,
++				 struct dentry *dentry, const char *acl_name)
++{
++	return seal_inode_setxattr(idmap, dentry, acl_name, NULL, 0, 0);
++}
++
++/*
++ * (No file_ioctl hook: the one ioctl of vfat that changes the partition,
++ * FAT_IOCTL_SET_ATTRIBUTES, asks inode_setattr; vfat has no FS_IOC_SETFSLABEL.)
++ */
++static struct security_hook_list seal_hooks[] __ro_after_init = {
++	LSM_HOOK_INIT(file_open, seal_file_open),
++	LSM_HOOK_INIT(file_truncate, seal_file_truncate),
++	LSM_HOOK_INIT(inode_create, seal_inode_create),
++	LSM_HOOK_INIT(inode_link, seal_inode_link),
++	LSM_HOOK_INIT(inode_unlink, seal_inode_unlink),
++	LSM_HOOK_INIT(inode_symlink, seal_inode_symlink),
++	LSM_HOOK_INIT(inode_mkdir, seal_inode_mkdir),
++	LSM_HOOK_INIT(inode_rmdir, seal_inode_rmdir),
++	LSM_HOOK_INIT(inode_mknod, seal_inode_mknod),
++	LSM_HOOK_INIT(inode_rename, seal_inode_rename),
++	LSM_HOOK_INIT(inode_setattr, seal_inode_setattr),
++	LSM_HOOK_INIT(inode_setxattr, seal_inode_setxattr),
++	LSM_HOOK_INIT(inode_removexattr, seal_inode_removexattr),
++	LSM_HOOK_INIT(inode_set_acl, seal_inode_set_acl),
++	LSM_HOOK_INIT(inode_remove_acl, seal_inode_remove_acl),
++};
++
++/* ---------------------------------------------------------------- sealing */
++
++/* the partition that @path is mounted from, and its PARTUUID, lower case */
++static int mounted_part(const char *path, char *uuid, struct path *out)
++{
++	struct block_device *bdev;
++	struct path p;
++	int err, i;
++
++	err = kern_path(path, LOOKUP_FOLLOW, &p);
++	if (err)
++		return err;
++	bdev = p.mnt->mnt_sb->s_bdev;
++	if (!bdev || !bdev_is_partition(bdev) || !bdev->bd_meta_info ||
++	    !bdev->bd_meta_info->uuid[0]) {
++		path_put(&p);
++		return -ENODEV;
++	}
++	for (i = 0; i + 1 < PARTITION_META_INFO_UUIDLTH && bdev->bd_meta_info->uuid[i]; i++)
++		uuid[i] = tolower(bdev->bd_meta_info->uuid[i]);
++	uuid[i] = 0;
++	if (out)
++		*out = p;
++	else
++		path_put(&p);
++	return 0;
++}
++
++/* the sectors of the slot, from the start of its partition, and its page cache dropped */
++static int note_slot(const char *path, const struct path *storage)
++{
++	struct inode *inode;
++	unsigned int spb;
++	sector_t blocks, b;
++	struct path p;
++	int err = 0;
++
++	err = kern_path(path, 0, &p);
++	if (err)
++		return err;
++	inode = d_backing_inode(p.dentry);
++	if (!S_ISREG(inode->i_mode) || inode->i_sb != storage->mnt->mnt_sb ||
++	    !i_size_read(inode)) {
++		err = -EINVAL;
++		goto out;
++	}
++	spb = inode->i_sb->s_blocksize >> SECTOR_SHIFT;
++	blocks = DIV_ROUND_UP(i_size_read(inode), inode->i_sb->s_blocksize);
++	seal.nslot = 0;
++	for (b = 0; b < blocks; b++) {
++		sector_t phys = b;
++		u64 rel;
++
++		err = bmap(inode, &phys);
++		if (err || !phys) {
++			err = -EINVAL;
++			goto out;
++		}
++		rel = (u64)phys * spb;
++		if (seal.nslot &&
++		    seal.slot_rel[seal.nslot - 1] + seal.slot_len[seal.nslot - 1] == rel) {
++			seal.slot_len[seal.nslot - 1] += spb;
++			continue;
++		}
++		if (seal.nslot == SLOT_RANGES) {
++			err = -E2BIG;
++			goto out;
++		}
++		seal.slot_rel[seal.nslot] = rel;
++		seal.slot_len[seal.nslot++] = spb;
++	}
++	seal.slot = true;
++	seal.slot_ino = inode->i_ino;
++	seal.slot_gen = inode->i_generation;
++	/* what is cached of it, in the file and in the block device, goes */
++	invalidate_mapping_pages(inode->i_mapping, 0, -1);
++	invalidate_bdev(inode->i_sb->s_bdev);
++	invalidate_bdev(bdev_whole(inode->i_sb->s_bdev));
++out:
++	if (err)
++		seal.nslot = 0;
++	path_put(&p);
++	return err;
++}
++
++static int classify_dev(struct device *dev, void *data)
++{
++	if (!bdev_is_partition(dev_to_bdev(dev)))
++		classify(dev_to_disk(dev));
++	return 0;
++}
++
++static int do_seal(char *line)
++{
++	char *flash = NULL, *storage = NULL, *slot = NULL, *bootnext = NULL;
++	char *others = NULL, *tok, *val;
++	struct path storage_path;
++	bool have_storage = false;
++	int err;
++
++	while ((tok = strsep(&line, " \t\n")) != NULL) {
++		if (!*tok)
++			continue;
++		val = strchr(tok, '=');
++		if (!val)
++			return -EINVAL;
++		*val++ = 0;
++		if (!strcmp(tok, "flash"))
++			flash = val;
++		else if (!strcmp(tok, "storage"))
++			storage = val;
++		else if (!strcmp(tok, "slot"))
++			slot = val;
++		else if (!strcmp(tok, "bootnext"))
++			bootnext = val;
++		else if (!strcmp(tok, "others"))
++			others = val;
++		else
++			return -EINVAL;
++	}
++	if (!flash)
++		return -EINVAL;
++	if (others && strcmp(others, "allow") && strcmp(others, "deny"))
++		return -EINVAL;
++
++	/* what keeps root from undoing it: no module of its own, no memory of the kernel */
++	if (!security_locked_down(LOCKDOWN_INTEGRITY_MAX)) {
++		pr_err("not sealed: the kernel is not locked down\n");
++		return -EPERM;
++	}
++	/*
++	 * (a reason of the level of confidentiality: LOCKDOWN_CONFIDENTIALITY_MAX
++	 * is the end of the list, which lockdown takes as no reason at all: it
++	 * warns and answers "restricted" whatever the level)
++	 */
++	if (slot && !security_locked_down(LOCKDOWN_KCORE)) {
++		pr_err("not sealed: with a key, the kernel must be locked down to confidentiality\n");
++		return -EPERM;
++	}
++
++	err = mounted_part(flash, seal.flash, NULL);
++	if (err) {
++		pr_err("not sealed: %s is not mounted from a partition with a PARTUUID (%d)\n",
++		       flash, err);
++		return err;
++	}
++	if (storage) {
++		err = mounted_part(storage, seal.storage, &storage_path);
++		if (!err)
++			have_storage = true;
++		else if (err != -ENODEV)
++			return err;
++		/* (-ENODEV: the storage is not on a partition, as in live mode) */
++	}
++	seal.others = others && !strcmp(others, "allow");
++	seal.nbootnext = 0;
++	while (bootnext && (tok = strsep(&bootnext, ",")) != NULL) {
++		u16 n;
++
++		if (seal.nbootnext == ARRAY_SIZE(seal.bootnext) || kstrtou16(tok, 16, &n)) {
++			err = -EINVAL;
++			goto out;
++		}
++		seal.bootnext[seal.nbootnext++] = n;
++	}
++	if (slot) {
++		if (!have_storage) {
++			err = -EINVAL;
++			goto out;
++		}
++		err = note_slot(slot, &storage_path);
++		if (err) {
++			pr_err("not sealed: the sectors of %s cannot be told (%d)\n",
++			       slot, err);
++			goto out;
++		}
++	}
++
++	/*
++	 * The disks are looked at before the gates open, so that none of those
++	 * there are is ever unchecked, and again after, for one that came
++	 * in between (its own look was made while the gates were not there).
++	 */
++	class_for_each_device(&block_class, NULL, NULL, classify_dev);
++	static_branch_enable(&hades_seal_on);
++	class_for_each_device(&block_class, NULL, NULL, classify_dev);
++	pr_info("sealed: /flash %s, /storage %s, BootNext %d entr%s, the other partitions %s, %s\n",
++		seal.flash, have_storage ? seal.storage : "(not a partition)",
++		seal.nbootnext, seal.nbootnext == 1 ? "y" : "ies",
++		seal.others ? "writable" : "not writable",
++		seal.slot ? "the slot of the key closed" : "no key");
++	err = 0;
++out:
++	if (have_storage)
++		path_put(&storage_path);
++	return err;
++}
++
++static ssize_t seal_write(struct file *file, const char __user *buf, size_t n,
++			  loff_t *ppos)
++{
++	char *line;
++	int err;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (n > PAGE_SIZE)
++		return -E2BIG;
++	line = memdup_user_nul(buf, n);
++	if (IS_ERR(line))
++		return PTR_ERR(line);
++	mutex_lock(&seal_mutex);
++	if (hades_sealed())
++		err = -EPERM;
++	else
++		err = do_seal(line);
++	mutex_unlock(&seal_mutex);
++	kfree(line);
++	return err ? err : n;
++}
++
++static ssize_t seal_read(struct file *file, char __user *buf, size_t count,
++			 loff_t *ppos)
++{
++	char *text;
++	int len = 0, i;
++	ssize_t ret;
++
++	text = kzalloc(PAGE_SIZE, GFP_KERNEL);
++	if (!text)
++		return -ENOMEM;
++	if (!hades_sealed()) {
++		len = scnprintf(text, PAGE_SIZE, "unsealed\n");
++	} else {
++		len += scnprintf(text + len, PAGE_SIZE - len,
++				 "sealed\nflash=%s\nstorage=%s\nothers=%s\nbootnext=",
++				 seal.flash, seal.storage,
++				 seal.others ? "allow" : "deny");
++		for (i = 0; i < seal.nbootnext; i++)
++			len += scnprintf(text + len, PAGE_SIZE - len, "%s%04X",
++					 i ? "," : "", seal.bootnext[i]);
++		len += scnprintf(text + len, PAGE_SIZE - len, "\nslot=%s\n",
++				 seal.slot ? "closed" : "none");
++	}
++	ret = simple_read_from_buffer(buf, count, ppos, text, len);
++	kfree(text);
++	return ret;
++}
++
++static const struct file_operations seal_ops = {
++	.read = seal_read,
++	.write = seal_write,
++	.llseek = generic_file_llseek,
++};
++
++static ssize_t refused_read(struct file *file, char __user *buf, size_t count,
++			    loff_t *ppos)
++{
++	char text[256];
++	int len = 0, i;
++
++	for (i = 0; i < HADES_SEAL_GATES; i++)
++		len += scnprintf(text + len, sizeof(text) - len, "%s %ld\n",
++				 gate_names[i], atomic_long_read(&refused_count[i]));
++	return simple_read_from_buffer(buf, count, ppos, text, len);
++}
++
++static const struct file_operations refused_ops = {
++	.read = refused_read,
++	.llseek = generic_file_llseek,
++};
++
++static int __init seal_securityfs_init(void)
++{
++	struct dentry *dir, *f;
++
++	dir = securityfs_create_dir("hades", NULL);
++	if (IS_ERR(dir))
++		return PTR_ERR(dir);
++	f = securityfs_create_file("seal", 0600, dir, NULL, &seal_ops);
++	if (IS_ERR(f))
++		return PTR_ERR(f);
++	f = securityfs_create_file("refused", 0444, dir, NULL, &refused_ops);
++	return PTR_ERR_OR_ZERO(f);
++}
++
++/*
++ * Not in the list of include/uapi/linux/lsm.h: an LSM of this build only,
++ * numbered far above the ones upstream gives, so that none of them is it.
++ */
++#define LSM_ID_HADES_SEAL	900
++
++static const struct lsm_id seal_lsmid = {
++	.name = "hades_seal",
++	.id = LSM_ID_HADES_SEAL,
++};
++
++static int __init seal_lsm_init(void)
++{
++	security_add_hooks(seal_hooks, ARRAY_SIZE(seal_hooks), &seal_lsmid);
++	return 0;
++}
++
++/* LSM_ORDER_LAST: always there, whatever lsm= on the command line says */
++DEFINE_LSM(hades_seal) = {
++	.id = &seal_lsmid,
++	.order = LSM_ORDER_LAST,
++	.init = seal_lsm_init,
++	.initcall_fs = seal_securityfs_init,
++};

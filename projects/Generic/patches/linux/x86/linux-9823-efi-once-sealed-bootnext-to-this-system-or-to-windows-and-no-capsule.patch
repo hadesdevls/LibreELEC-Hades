@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:58:10 +0000
+Subject: [PATCH] efi: once sealed, BootNext to this system or to Windows, and
+ no capsule
+
+The variables of the firmware decide what the computer starts: Boot####, BootOrder, the databases of Secure Boot
+and of shim (db, dbx, MokList, MokNew...). Once sealed (security/hades), the runtime service SetVariable() changes
+only:
+  - BootNext, set to one of the entries named in the seal (the one that started this system, and the one of
+    Windows, which hades-bootnext uses for "Restart into Windows"), non-volatile with boot and runtime access, or
+    deleted;
+  - the variable DUMMY with which the kernel has the firmware collect its garbage (arch/x86/platform/efi/quirks.c).
+Any other write is let through only when the variable holds exactly that already, which changes nothing (a driver
+that writes back what it read, as iwlwifi does): looked at with GetVariable(), and never in the non-blocking path,
+where it is refused. A refusal is EFI_SECURITY_VIOLATION, which reaches a program as -EACCES (EFI_ACCESS_DENIED
+has no case in efi_status_to_err() and would reach it as -EINVAL), also through the thunk of mixed mode.
+UpdateCapsule() is refused the same way: no new firmware from a sealed system. Said in the kernel log and counted in
+/sys/kernel/security/hades/refused.
+---
+ arch/x86/platform/efi/efi_64.c          | 13 +++++++++++++
+ drivers/firmware/efi/runtime-wrappers.c | 17 +++++++++++++++++
+ 2 files changed, 30 insertions(+)
+
+diff --git a/arch/x86/platform/efi/efi_64.c b/arch/x86/platform/efi/efi_64.c
+index 5861008..72d2b5a 100644
+--- a/arch/x86/platform/efi/efi_64.c
++++ b/arch/x86/platform/efi/efi_64.c
+@@ -48,6 +48,7 @@
+ #include <asm/time.h>
+ #include <asm/pgalloc.h>
+ #include <asm/sev.h>
++#include <linux/hades_seal.h>
+ 
+ /*
+  * We allocate runtime services regions top-down, starting from -4G, i.e.
+@@ -635,6 +636,12 @@ efi_thunk_set_variable(efi_char16_t *name, efi_guid_t *vendor,
+ 	efi_status_t status;
+ 	unsigned long flags;
+ 
++	/* Hades: once sealed, BootNext to this entry or to Windows, and nothing else */
++	status = hades_seal_efi_set_variable(name, vendor, attr, data_size, data,
++					     false);
++	if (status != EFI_SUCCESS)
++		return status;
++
+ 	spin_lock_irqsave(&efi_runtime_lock, flags);
+ 
+ 	*vnd = *vendor;
+@@ -665,6 +672,12 @@ efi_thunk_set_variable_nonblocking(efi_char16_t *name, efi_guid_t *vendor,
+ 	efi_status_t status;
+ 	unsigned long flags;
+ 
++	/* Hades: as efi_thunk_set_variable(), without looking at what is there */
++	status = hades_seal_efi_set_variable(name, vendor, attr, data_size, data,
++					     true);
++	if (status != EFI_SUCCESS)
++		return status;
++
+ 	if (!spin_trylock_irqsave(&efi_runtime_lock, flags))
+ 		return EFI_NOT_READY;
+ 
+diff --git a/drivers/firmware/efi/runtime-wrappers.c b/drivers/firmware/efi/runtime-wrappers.c
+index eea4f32..f530350 100644
+--- a/drivers/firmware/efi/runtime-wrappers.c
++++ b/drivers/firmware/efi/runtime-wrappers.c
+@@ -34,6 +34,7 @@
+ #include <linux/completion.h>
+ 
+ #include <asm/efi.h>
++#include <linux/hades_seal.h>
+ 
+ /*
+  * Wrap around the new efi_call_virt_generic() macros so that the
+@@ -503,6 +504,12 @@ static efi_status_t virt_efi_set_variable(efi_char16_t *name,
+ {
+ 	efi_status_t status;
+ 
++	/* Hades: once sealed, BootNext to this entry or to Windows, and nothing else */
++	status = hades_seal_efi_set_variable(name, vendor, attr, data_size, data,
++					     false);
++	if (status != EFI_SUCCESS)
++		return status;
++
+ 	if (down_interruptible(&efi_runtime_lock))
+ 		return EFI_ABORTED;
+ 	status = efi_queue_work(SET_VARIABLE, name, vendor, attr, data_size,
+@@ -517,6 +524,12 @@ virt_efi_set_variable_nb(efi_char16_t *name, efi_guid_t *vendor, u32 attr,
+ {
+ 	efi_status_t status;
+ 
++	/* Hades: as virt_efi_set_variable(), without looking at what is there */
++	status = hades_seal_efi_set_variable(name, vendor, attr, data_size, data,
++					     true);
++	if (status != EFI_SUCCESS)
++		return status;
++
+ 	if (down_trylock(&efi_runtime_lock))
+ 		return EFI_NOT_READY;
+ 
+@@ -624,6 +637,10 @@ static efi_status_t virt_efi_update_capsule(efi_capsule_header_t **capsules,
+ 	if (efi.runtime_version < EFI_2_00_SYSTEM_TABLE_REVISION)
+ 		return EFI_UNSUPPORTED;
+ 
++	/* Hades: no new firmware once sealed (EACCES: hades_seal_efi_set_variable) */
++	if (hades_seal_efi_capsule_refused())
++		return EFI_SECURITY_VIOLATION;
++
+ 	if (down_interruptible(&efi_runtime_lock))
+ 		return EFI_ABORTED;
+ 	status = efi_queue_work(UPDATE_CAPSULE, capsules, count, sg_list);

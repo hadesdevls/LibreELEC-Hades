@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:58:10 +0000
+Subject: [PATCH] scsi, nvme, mmc: what a program sends past the block layer to
+ the sealed disk
+
+The commands that a program sends to a disk on its own (SG_IO, the sg and bsg devices, the passthrough of NVMe by
+ioctl and io_uring, the ioctls of MMC) do not go through submit_bio_noacct(), so the seal of the block layer does
+not see them. Once sealed (security/hades), to the disk of the system:
+  - SCSI (scsi_setup_scsi_cmnd(), where every command that does not come from the block layer is set up, and the
+    ioctls of scsi_ioctl, sg and bsg): no command that moves data to the device, and only the commands that read
+    nothing of the media: TEST UNIT READY, REQUEST SENSE, INQUIRY, MODE SENSE, START STOP UNIT, PREVENT ALLOW MEDIUM
+    REMOVAL, READ CAPACITY, SYNCHRONIZE CACHE, GET EVENT STATUS NOTIFICATION, LOG SENSE, PERSISTENT RESERVE IN,
+    REPORT LUNS, the service actions that report, and ATA PASS-THROUGH only for IDENTIFY, CHECK POWER MODE, READ LOG
+    and the SMART reads (with a protocol that moves no data out); any other opcode, a new one too, is refused;
+  - NVMe (nvme_cmd_allowed(), for a controller with a namespace that is sealed, or not looked at yet, or none yet):
+    no I/O command, and of the admin commands only Identify, Get Log Page and Get Features;
+  - MMC (MMC_IOC_CMD, MMC_IOC_MULTI_CMD): no command with the write flag, and only SEND_EXT_CSD, SEND_CSD, SEND_CID
+    and SEND_STATUS.
+So smartctl, hdparm -I, nvme id-ctrl and lsblk keep working; nothing that writes or reads the data of the disk does.
+A refusal is -EPERM for SCSI and MMC, and -EACCES for NVMe (nvme_cmd_allowed() answers false, as for any
+command that it does not allow); each is said in the kernel log and counted in
+/sys/kernel/security/hades/refused. The rules are the pure functions of include/linux/hades_seal_rules.h.
+---
+ drivers/mmc/core/block.c  | 10 ++++++++++
+ drivers/nvme/host/ioctl.c | 35 +++++++++++++++++++++++++++++++++++
+ drivers/scsi/scsi_bsg.c   |  7 ++++++-
+ drivers/scsi/scsi_ioctl.c |  7 +++++++
+ drivers/scsi/scsi_lib.c   | 11 +++++++++++
+ drivers/scsi/sg.c         |  7 +++++++
+ 6 files changed, 76 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mmc/core/block.c b/drivers/mmc/core/block.c
+index d8b45a2..4200e77 100644
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -62,6 +62,7 @@
+ #include "mmc_ops.h"
+ #include "quirks.h"
+ #include "sd_ops.h"
++#include <linux/hades_seal.h>
+ 
+ MODULE_ALIAS("mmc:block");
+ #ifdef MODULE_PARAM_PREFIX
+@@ -494,6 +495,15 @@ static int __mmc_blk_ioctl_cmd(struct mmc_card *card, struct mmc_blk_data *md,
+ 	if (!card || !md || !idata)
+ 		return -EINVAL;
+ 
++	/* Hades: each command of MMC_IOC_CMD and MMC_IOC_MULTI_CMD, on the card of the sealed disk */
++	if (hades_sealed()) {
++		struct mmc_blk_data *main_md = dev_get_drvdata(&card->dev);
++
++		if (hades_seal_mmc_refused(main_md ? main_md->disk : md->disk,
++					   idata->ic.opcode, idata->ic.write_flag))
++			return -EPERM;
++	}
++
+ 	if (idata->flags & MMC_BLK_IOC_DROP)
+ 		return 0;
+ 
+diff --git a/drivers/nvme/host/ioctl.c b/drivers/nvme/host/ioctl.c
+index a87c9ca..f1f2196 100644
+--- a/drivers/nvme/host/ioctl.c
++++ b/drivers/nvme/host/ioctl.c
+@@ -8,6 +8,7 @@
+ #include <linux/nvme_ioctl.h>
+ #include <linux/io_uring/cmd.h>
+ #include "nvme.h"
++#include <linux/hades_seal.h>
+ 
+ enum {
+ 	NVME_IOCTL_VEC		= (1 << 0),
+@@ -93,10 +94,44 @@ static bool nvme_ns_cmd_allowed(struct nvme_ns *ns, struct nvme_command *c,
+ 	return true;
+ }
+ 
++/*
++ * Hades: the controller has a namespace whose disk is sealed or not checked
++ * yet, or none at all yet (one that comes back is guarded from the start).
++ */
++static bool nvme_seal_guarded(struct nvme_ctrl *ctrl)
++{
++	struct nvme_ns *ns;
++	bool any = false, guarded = false;
++	int srcu_idx;
++
++	srcu_idx = srcu_read_lock(&ctrl->srcu);
++	list_for_each_entry_srcu(ns, &ctrl->namespaces, list,
++				 srcu_read_lock_held(&ctrl->srcu)) {
++		any = true;
++		if (ns->disk && hades_seal_disk_guarded(ns->disk))
++			guarded = true;
++#ifdef CONFIG_NVME_MULTIPATH
++		if (ns->head->disk && hades_seal_disk_guarded(ns->head->disk))
++			guarded = true;
++#endif
++	}
++	srcu_read_unlock(&ctrl->srcu, srcu_idx);
++	return guarded || !any;
++}
++
+ static bool nvme_cmd_allowed(struct nvme_ctrl *ctrl, struct nvme_ns *ns,
+ 			     struct nvme_command *c, unsigned int flags,
+ 			     bool open_for_write)
+ {
++	/*
++	 * Hades: every command that a program sends comes here first (ioctl and
++	 * io_uring, admin and I/O); to the controller of the sealed disk only
++	 * what the seal's list has.
++	 */
++	if (hades_sealed() &&
++	    hades_seal_nvme_refused(nvme_seal_guarded(ctrl), c->common.opcode, !ns))
++		return false;
++
+ 	/*
+ 	 * Do not allow unprivileged passthrough on partitions, as that
+ 	 * allows an escape from the containment of the partition.
+diff --git a/drivers/scsi/scsi_bsg.c b/drivers/scsi/scsi_bsg.c
+index 3cf1caa..d9f59ef 100644
+--- a/drivers/scsi/scsi_bsg.c
++++ b/drivers/scsi/scsi_bsg.c
+@@ -7,6 +7,7 @@
+ #include <scsi/scsi_device.h>
+ #include <scsi/sg.h>
+ #include "scsi_priv.h"
++#include <linux/hades_seal.h>
+ 
+ #define uptr64(val) ((void __user *)(uintptr_t)(val))
+ 
+@@ -163,7 +164,8 @@ static int scsi_bsg_uring_cmd(struct request_queue *q, struct io_uring_cmd *iouc
+ 		goto out_free_req;
+ 	}
+ 
+-	if (!scsi_cmd_allowed(scmd->cmnd, open_for_write)) {
++	if (!scsi_cmd_allowed(scmd->cmnd, open_for_write) ||
++	    hades_seal_scsi_refused(q->queuedata, scmd->cmnd, scmd->cmd_len, false)) {
+ 		ret = -EPERM;
+ 		goto out_free_req;
+ 	}
+@@ -236,6 +238,9 @@ static int scsi_bsg_sg_io_fn(struct request_queue *q, struct sg_io_v4 *hdr,
+ 	ret = -EPERM;
+ 	if (!scsi_cmd_allowed(scmd->cmnd, open_for_write))
+ 		goto out_put_request;
++	/* Hades: the seal's list, said to the caller as it is */
++	if (hades_seal_scsi_refused(q->queuedata, scmd->cmnd, scmd->cmd_len, false))
++		goto out_put_request;
+ 
+ 	ret = 0;
+ 	if (hdr->dout_xfer_len) {
+diff --git a/drivers/scsi/scsi_ioctl.c b/drivers/scsi/scsi_ioctl.c
+index 9152510..3ec8fe3 100644
+--- a/drivers/scsi/scsi_ioctl.c
++++ b/drivers/scsi/scsi_ioctl.c
+@@ -27,6 +27,7 @@
+ #include <scsi/scsi_dbg.h>
+ 
+ #include "scsi_logging.h"
++#include <linux/hades_seal.h>
+ 
+ #define NORMAL_RETRIES			5
+ #define IOCTL_NORMAL_TIMEOUT			(10 * HZ)
+@@ -395,6 +396,9 @@ static int scsi_fill_sghdr_rq(struct scsi_device *sdev, struct request *rq,
+ 		return -EFAULT;
+ 	if (!scsi_cmd_allowed(scmd->cmnd, open_for_write))
+ 		return -EPERM;
++	/* Hades: the seal's list, said to the caller as it is */
++	if (hades_seal_scsi_refused(sdev, scmd->cmnd, hdr->cmd_len, false))
++		return -EPERM;
+ 	scmd->cmd_len = hdr->cmd_len;
+ 
+ 	rq->timeout = msecs_to_jiffies(hdr->timeout);
+@@ -595,6 +599,9 @@ static int sg_scsi_ioctl(struct request_queue *q, bool open_for_write,
+ 	err = -EPERM;
+ 	if (!scsi_cmd_allowed(scmd->cmnd, open_for_write))
+ 		goto error;
++	/* Hades: the seal's list, said to the caller as it is */
++	if (hades_seal_scsi_refused(q->queuedata, scmd->cmnd, cmdlen, false))
++		goto error;
+ 
+ 	/* default.  possible overridden later */
+ 	scmd->allowed = 5;
+diff --git a/drivers/scsi/scsi_lib.c b/drivers/scsi/scsi_lib.c
+index ab39514..c427eb2 100644
+--- a/drivers/scsi/scsi_lib.c
++++ b/drivers/scsi/scsi_lib.c
+@@ -40,6 +40,7 @@
+ 
+ #include "scsi_debugfs.h"
+ #include "scsi_priv.h"
++#include <linux/hades_seal.h>
+ #include "scsi_logging.h"
+ 
+ /*
+@@ -1330,6 +1331,16 @@ static blk_status_t scsi_setup_scsi_cmnd(struct scsi_device *sdev,
+ {
+ 	struct scsi_cmnd *cmd = blk_mq_rq_to_pdu(req);
+ 
++	/*
++	 * Hades: every pass-through command to the sealed disk comes here,
++	 * whoever sent it; what is not on the seal's list does not go.
++	 */
++	if (hades_sealed() &&
++	    hades_seal_scsi_refused(sdev, cmd->cmnd, cmd->cmd_len,
++				    req_op(req) == REQ_OP_DRV_OUT &&
++				    blk_rq_bytes(req)))
++		return BLK_STS_TARGET;
++
+ 	/*
+ 	 * Passthrough requests may transfer data, in which case they must
+ 	 * a bio attached to them.  Or they might contain a SCSI command
+diff --git a/drivers/scsi/sg.c b/drivers/scsi/sg.c
+index 6551f12..f11015b 100644
+--- a/drivers/scsi/sg.c
++++ b/drivers/scsi/sg.c
+@@ -61,6 +61,7 @@ static int sg_version_num = 30536;	/* 2 digits for each component */
+ #include <scsi/sg.h>
+ 
+ #include "scsi_logging.h"
++#include <linux/hades_seal.h>
+ 
+ #ifdef CONFIG_SCSI_PROC_FS
+ #include <linux/proc_fs.h>
+@@ -795,6 +796,12 @@ sg_common_write(Sg_fd * sfp, Sg_request * srp,
+ 			"sg_common_write:  scsi opcode=0x%02x, cmd_size=%d\n",
+ 			(int) cmnd[0], (int) hp->cmd_len));
+ 
++	/* Hades: the seal's list, whatever the opening of /dev/sg allows */
++	if (hades_seal_scsi_refused(sdp->device, cmnd, hp->cmd_len, false)) {
++		sg_remove_request(sfp, srp);
++		return -EPERM;
++	}
++
+ 	if (hp->dxfer_len >= SZ_256M) {
+ 		sg_remove_request(sfp, srp);
+ 		return -EINVAL;

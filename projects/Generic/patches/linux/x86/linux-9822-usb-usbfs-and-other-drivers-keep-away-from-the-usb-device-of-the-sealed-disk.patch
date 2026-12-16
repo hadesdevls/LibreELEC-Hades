@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:58:10 +0000
+Subject: [PATCH] usb: usbfs and other drivers keep away from the USB device of
+ the sealed disk
+
+A program with usbfs can send its own transfers to a USB disk and so write it past the block layer, and a driver
+bound in place of usb-storage or uas can do the same. Once sealed (security/hades), on the USB device whose mass
+storage holds the disk of the system (drivers/usb/core/hades_seal.c keeps it, from the disk that the seal names, also
+for a device that comes back after the seal):
+  - usbfs takes only the ioctls that say how the device is (CONNECTINFO, GETDRIVER, GET_CAPABILITIES, GET_SPEED,
+    CONNINFO_EX) and control transfers that are standard requests that read (GET_STATUS, GET_DESCRIPTOR,
+    GET_CONFIGURATION, GET_INTERFACE), as lsusb -v needs: no bulk transfer, no claim, no reset, no driver change;
+  - the device keeps the generic driver of USB, and its interfaces bind to no driver but usb-storage, its subdrivers
+    (ums-*) and uas.
+A refusal is -EPERM, said in the kernel log and counted in /sys/kernel/security/hades/refused.
+---
+ drivers/usb/core/Makefile     |  1 +
+ drivers/usb/core/devio.c      | 14 ++++++
+ drivers/usb/core/driver.c     | 15 ++++++
+ drivers/usb/core/hades_seal.c | 91 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 121 insertions(+)
+ create mode 100644 drivers/usb/core/hades_seal.c
+
+diff --git a/drivers/usb/core/Makefile b/drivers/usb/core/Makefile
+index 60ea761..63302cf 100644
+--- a/drivers/usb/core/Makefile
++++ b/drivers/usb/core/Makefile
+@@ -10,6 +10,7 @@ usbcore-y := usb.o hub.o hcd.o urb.o message.o driver.o
+ usbcore-y += config.o file.o buffer.o sysfs.o endpoint.o
+ usbcore-y += devio.o notify.o generic.o quirks.o devices.o
+ usbcore-y += phy.o port.o trace.o
++usbcore-$(CONFIG_SECURITY_HADES_SEAL) += hades_seal.o
+ 
+ usbcore-$(CONFIG_OF)		+= of.o
+ usbcore-$(CONFIG_USB_XHCI_SIDEBAND)	+= offload.o
+diff --git a/drivers/usb/core/devio.c b/drivers/usb/core/devio.c
+index 101cb94..da78573 100644
+--- a/drivers/usb/core/devio.c
++++ b/drivers/usb/core/devio.c
+@@ -44,6 +44,7 @@
+ #include <linux/moduleparam.h>
+ 
+ #include "usb.h"
++#include <linux/hades_seal.h>
+ 
+ #ifdef CONFIG_PM
+ #define MAYBE_CAP_SUSPEND	USBDEVFS_CAP_SUSPEND
+@@ -1181,6 +1182,12 @@ static int do_proc_control(struct usb_dev_state *ps,
+ 			      ctrl->wIndex);
+ 	if (ret)
+ 		return ret;
++	/* Hades: to the USB device of the sealed disk, only the standard requests that read */
++	if (hades_sealed() && hades_seal_usb_guarded(dev) &&
++	    !hades_seal_usb_control_ok(ctrl->bRequestType, ctrl->bRequest)) {
++		hades_seal_refused(HADES_SEAL_USB, "control transfer to the USB device of the sealed disk");
++		return -EPERM;
++	}
+ 	wLength = ctrl->wLength;	/* To suppress 64k PAGE_SIZE warning */
+ 	if (wLength > PAGE_SIZE)
+ 		return -EINVAL;
+@@ -2610,6 +2617,13 @@ static long usbdev_do_ioctl(struct file *file, unsigned int cmd,
+ 	if (!(file->f_mode & FMODE_WRITE))
+ 		return -EPERM;
+ 
++	/* Hades: on the USB device of the sealed disk, only what says how it is */
++	if (hades_sealed() && hades_seal_usb_guarded(dev) &&
++	    !hades_seal_usbfs_ioctl_ok(_IOC_TYPE(cmd), _IOC_NR(cmd))) {
++		hades_seal_refused(HADES_SEAL_USB, "usbfs ioctl on the USB device of the sealed disk");
++		return -EPERM;
++	}
++
+ 	usb_lock_device(dev);
+ 
+ 	/* Reap operations are allowed even after disconnection */
+diff --git a/drivers/usb/core/driver.c b/drivers/usb/core/driver.c
+index d3a61eb..d9aa4f2 100644
+--- a/drivers/usb/core/driver.c
++++ b/drivers/usb/core/driver.c
+@@ -33,6 +33,7 @@
+ #include <linux/usb/hcd.h>
+ 
+ #include "usb.h"
++#include <linux/hades_seal.h>
+ 
+ 
+ /*
+@@ -253,6 +254,13 @@ static int usb_probe_device(struct device *dev)
+ 
+ 	dev_dbg(dev, "%s\n", __func__);
+ 
++	/* Hades: the USB device of the sealed disk keeps the generic driver of USB */
++	if (hades_sealed() && hades_seal_usb_guarded(udev) &&
++	    strcmp(udriver->driver.name, "usb")) {
++		hades_seal_refused(HADES_SEAL_USB, "another device driver for the USB device of the sealed disk");
++		return -EPERM;
++	}
++
+ 	/* TODO: Add real matching code */
+ 
+ 	/* The device should always appear to be in use
+@@ -349,6 +357,13 @@ static int usb_probe_interface(struct device *dev)
+ 	if (!id)
+ 		return error;
+ 
++	/* Hades: the USB device of the sealed disk is taken by USB storage only */
++	if (hades_sealed() && hades_seal_usb_guarded(udev) &&
++	    !hades_seal_usb_driver_ok(driver->name)) {
++		hades_seal_refused(HADES_SEAL_USB, "another driver for the USB device of the sealed disk");
++		return -EPERM;
++	}
++
+ 	dev_dbg(dev, "%s - got id\n", __func__);
+ 
+ 	error = usb_autoresume_device(udev);
+diff --git a/drivers/usb/core/hades_seal.c b/drivers/usb/core/hades_seal.c
+new file mode 100644
+index 0000000..abd74e6
+--- /dev/null
++++ b/drivers/usb/core/hades_seal.c
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Hades seal: the USB devices that hold a sealed disk (include/linux/hades_seal.h).
++ *
++ * Each is kept by what it says it is (vendor, product, release and serial
++ * number), not by where it is: one that goes and comes back (unbind and
++ * bind, "authorized", a reset, a port that is switched off and on, the
++ * controller taken by its driver again) is the same device, and is guarded
++ * from the moment it is there, before any driver takes it. A device with no
++ * serial number is kept by the other three, so that two of the same make
++ * are both guarded; that costs the other one nothing but usbfs and drivers
++ * other than those of USB storage.
++ *
++ * Copyright (C) 2026-present Hades
++ */
++#include <linux/hades_seal.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/usb.h>
++
++#include "usb.h"
++
++#define SEAL_USB_IDS	8
++
++struct seal_usb_id {
++	u16 vendor, product, release;
++	char serial[64];
++};
++
++static struct seal_usb_id seal_ids[SEAL_USB_IDS];
++static int seal_nids;
++static DEFINE_SPINLOCK(seal_ids_lock);
++
++static bool seal_usb_same(const struct seal_usb_id *id, struct usb_device *udev)
++{
++	if (id->vendor != le16_to_cpu(udev->descriptor.idVendor) ||
++	    id->product != le16_to_cpu(udev->descriptor.idProduct) ||
++	    id->release != le16_to_cpu(udev->descriptor.bcdDevice))
++		return false;
++	if (!id->serial[0])
++		return true;
++	return udev->serial && !strncmp(id->serial, udev->serial, sizeof(id->serial) - 1);
++}
++
++/* the disk @disk_dev is sealed: the USB device that it is on, if it is on one, is kept */
++void hades_seal_usb_note(struct device *disk_dev)
++{
++	struct device *dev = disk_dev;
++	struct usb_device *udev;
++	struct seal_usb_id *id;
++	int i;
++
++	while (dev && !is_usb_device(dev))
++		dev = dev->parent;
++	if (!dev)
++		return;
++	udev = to_usb_device(dev);
++
++	spin_lock(&seal_ids_lock);
++	for (i = 0; i < seal_nids; i++) {
++		if (seal_usb_same(&seal_ids[i], udev))
++			goto out;
++	}
++	if (seal_nids == SEAL_USB_IDS) {
++		pr_warn("hades-seal: no room to keep USB device %s\n", dev_name(dev));
++		goto out;
++	}
++	id = &seal_ids[seal_nids++];
++	id->vendor = le16_to_cpu(udev->descriptor.idVendor);
++	id->product = le16_to_cpu(udev->descriptor.idProduct);
++	id->release = le16_to_cpu(udev->descriptor.bcdDevice);
++	strscpy(id->serial, udev->serial ? udev->serial : "", sizeof(id->serial));
++	pr_info("hades-seal: USB device %s (%04x:%04x) holds a sealed disk: kept\n",
++		dev_name(dev), id->vendor, id->product);
++out:
++	spin_unlock(&seal_ids_lock);
++}
++
++bool hades_seal_usb_guarded(struct usb_device *udev)
++{
++	bool found = false;
++	int i;
++
++	if (!hades_sealed())
++		return false;
++	spin_lock(&seal_ids_lock);
++	for (i = 0; i < seal_nids && !found; i++)
++		found = seal_usb_same(&seal_ids[i], udev);
++	spin_unlock(&seal_ids_lock);
++	return found;
++}
