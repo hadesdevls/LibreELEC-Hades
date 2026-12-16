@@ -16,7 +16,8 @@
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), what the luma hook of an upscaler's shader sees in a
 # picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the
-# upscalers with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), the black
+# upscalers with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), what the bridge
+# says of an HDR10+ scene that the display holds (stage hdr10plusfits), the black
 # lifted in the pixels of standard output (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can
 # ask for (stage dtm).
 # Host test only.
@@ -41,7 +42,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc trims p5cover blacklift dtm"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits trims p5cover blacklift dtm"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1757,6 +1758,41 @@ stage_upscalesrc() {
     rg_rm "$O/m-$n" "$RG_W/mut/upscalesrc-$n"
   done
   rg_rm "$O/u"
+}
+
+# An HDR10+ picture sent as Dolby Vision Low-Latency with the tone curve of its HDR10+ metadata, whose scene the display
+# holds (hdr10plusfits_test.c, 2.0): libplacebo maps nothing (every band of the scene within one code of the picture as
+# mastered), and the render says that the curve mapped nothing (dvbridge_render_hdr10plus_fits(), read from the steps
+# of libplacebo's passes), as the note of the stream's first picture does, while it still says that the curve was
+# given; a scene brighter than the display is mapped and not said to fit; Standard, and statistics alone, say nothing
+# of it; picture after picture, each says its own. Three mutants must each fail their check: the passes never read as
+# mapping (a mapped scene said to fit), always read as mapping (nothing ever said to fit), what the render before read
+# kept (a scene that fits after one that was mapped).
+stage_hdr10plusfits() {
+  local K L F O v m n want
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/hdr10plusfits; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/hdr10plusfits_test.c" "$O/t" ||
+    { rg_item hdr10plusfits FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/hdr10plusfits.log" gpu nice -n 19 timeout 1800 "$O/t" "$IN/profile8.meta"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/hdr10plusfits.log" '^PASSED: 0 failed$')
+  rg_item hdr10plusfits "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/hdr10plusfits.log") checks; $(grep -a -m1 '^as mastered ll-fits:' "$O/hdr10plusfits.log" | cut -c13-120)"
+  for m in "never-mapped ll-maps: not said to fit" "always-mapped ll-fits: said to fit" \
+           "kept sequence: the third picture said to fit again"; do
+    n=${m%% *}; want=${m#* }
+    if mutant "hdr10plusfits-$n" "$TS/mut-hdr10plusfits-$n.py" dvbridge_render.c &&
+      rg_bridge "$RG_W/mut/hdr10plusfits-$n" "$L" "$F" "$TS/hdr10plusfits_test.c" "$O/m-$n"; then
+      rg_log "$O/m-$n.log" gpu nice -n 19 timeout 1800 "$O/m-$n" "$IN/profile8.meta"
+      if grep -a -q "^FAIL: $want" "$O/m-$n.log"; then
+        rg_item "hdr10plusfits-mutant-$n" PASSED "caught by \"$want\": $(grep -a -c '^FAIL:' "$O/m-$n.log") checks fail"
+      else
+        rg_item "hdr10plusfits-mutant-$n" FAILED "NOT CAUGHT by \"$want\": $(grep -a -c '^FAIL:' "$O/m-$n.log") checks fail"
+      fi
+    else rg_item "hdr10plusfits-mutant-$n" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/hdr10plusfits-$n" "$O/m-$n"
+  done
 }
 
 # Which trim block of the Dolby Vision metadata the trim pass takes for a display (trims_test.c, issue #54): a level 2

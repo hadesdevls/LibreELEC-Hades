@@ -705,22 +705,29 @@ MUTANTS = [
         '  m_fadeMatrix.depth = m_fadeDepth;\n', '  m_fadeDepth = m_cachedTransform.depth;\n')], {'fadelabel': 6}),
     # ---- the settings that change the picture from the film (PictureDefaults.h)
     # (2.0: 31 with the two checks of the trim pass for an HDR display that a setting at its default fails)
+    # (2.0: one more, the check that HDR10+ given a curve that maps nothing is made Dolby Vision: hdr10plusfits)
     m('picture-default-counts', PD, [('    if (!v || v->isDefault || (e.value != ANY_VALUE && v->value != e.value))',
                                       '    if (!v || (e.value != ANY_VALUE && v->value != e.value))')],
-      {'picture_defaults': 31}),
+      {'picture_defaults': 32}),
     m('picture-any-value', PD, [('    if (!v || v->isDefault || (e.value != ANY_VALUE && v->value != e.value))',
                                  '    if (!v || v->isDefault)')], {'picture_defaults': 5}),
     # (2.0: 25 with the trim pass for an HDR display named for HDR10)
+    # (2.0: one more, the check that HDR10+ given a curve that maps nothing is made Dolby Vision: hdr10plusfits)
     m('picture-scope-ignored', PD, [('    if (!(e.scope & scope))\n      continue;\n', '')],
-      {'picture_defaults': 25}),
+      {'picture_defaults': 26}),
     m('picture-choice-ignored', PD, [('      scope |= DV_NATIVE | (automatic ? MadeDolbyVisionBy(origin) : 0u);',
                                       '      scope |= DV_NATIVE | MadeDolbyVisionBy(origin);')],
       {'picture_defaults': 6}),
     m('picture-made-dv-always', PD, [('    if (signal == "dv")\n      scope |= DV_NATIVE | (automatic',
                                       '    scope |= MadeDolbyVisionBy("measured") | MadeDolbyVisionBy("hdr10plus") | '
                                       'MadeDolbyVisionBy("measuredhlg");\n    if (signal == "dv")\n      scope |= DV_NATIVE | (automatic')],
-      {'picture_defaults': 25}),
+      {'picture_defaults': 26}),  # (2.0: one more, hdr10plusfits)
     m('picture-sdr-kept', PD, [('  if (signal == "sdr")\n    return 0;\n', '')], {'picture_defaults': 4}),
+    # (2.0) HDR10+ given its tone curve, which maps nothing (the display holds the scene), not counted as made Dolby
+    # Vision by the setting
+    m('picture-fits-not-made-dv', PD,
+      [('  if (origin == "hdr10plus" || origin == "hdr10pluscurve" || origin == "hdr10plusfits")\n',
+        '  if (origin == "hdr10plus" || origin == "hdr10pluscurve")\n')], {'picture_defaults': 2}),
     m('picture-line-every-word', PD, [('constexpr size_t LINE_WORDS = 3;', 'constexpr size_t LINE_WORDS = 9;')],
       {'picture_defaults': 2}),
     # (2.0) the trim pass by output: the entry of before (the pass for every output, on), which names the pass for SDR
@@ -2715,7 +2722,7 @@ MUTANTS = [
     m('picture-hdr10plus-boolean-before', PD,
       [('      {"videoscreen.hadesdvfromhdr10plusmode", MADE_DV_HDR10PLUS, ANY_VALUE, 54443, "made Dolby Vision"},',
         '      {"videoscreen.hadesdvfromhdr10plus", MADE_DV_HDR10PLUS, 1, 54443, "made Dolby Vision"},')],
-      {'picture_defaults': 6}),
+      {'picture_defaults': 7}),  # (2.0: one more, hdr10plusfits)
     m('verdict-hdr10plus-always-not-said', PI,
       [('      in.hdr10PlusOver == "always")\n    note.push_back', '      false)\n    note.push_back')], {'verdict': 4}),
     m('verdict-hdr10plus-always-a-warning', PI,

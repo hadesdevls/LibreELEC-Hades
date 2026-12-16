@@ -1,0 +1,451 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 03:41:29 +0000
+Subject: [PATCH] [Hades][DVBridge] HDR10+ scene that the display holds: said
+ as mastered
+
+In Low-Latency, and for HDR10+ mapped to a display, the bridge gives
+libplacebo the tone curve of each picture's HDR10+ metadata (SMPTE ST
+2094-40). libplacebo maps nothing where the display holds the scene
+(pl_tone_map_params_noop(): the scene's brightest within the display's
+peak, and the same black), so the picture's brightness goes out as
+mastered; the player information and kodi.log said "curve" all the
+same.
+
+The bridge now reads from the steps of libplacebo's passes whether one
+mapped by the curve (its "st2094-40 tone map" step), libplacebo's own
+decision as it made it, and says so:
+
+- dvbridge_render_hdr10plus_fits(): the last render was given the curve
+  and the curve mapped nothing. Not said of a picture that a texture
+  held (drawn by an earlier render).
+- The row RPU of the Dolby Vision page of the player information says
+  "L1 from HDR10+, scene fits: as mastered" (also in Hades's own player
+  information), hades.dv.origin is "hdr10plusfits" (still made from
+  HDR10+ for the picture settings), and the line of the curve in
+  kodi.log says when the display holds the first picture's scene.
+
+How it was checked: tools/regress/dvbridge, stage hdr10plusfits
+(Dolby Vision Standard; Low-Latency to a display of 1000 cd/m2 with a
+scene of 4000 cd/m2 and one of 800 cd/m2; picture after picture on one
+renderer; three mutants), and tools/regress/kodi-host, the picture
+settings (one more check and one mutant) and the player information.
+---
+ .../resource.language.en_gb/strings.po        |  6 ++
+ .../resource.language.es_ar/strings.po        |  6 ++
+ .../resource.language.es_es/strings.po        |  6 ++
+ .../resource.language.es_mx/strings.po        |  6 ++
+ .../xml/DialogPlayerProcessInfo.xml           | 10 ++++
+ system/hades/DialogHadesPlayerInfo.xml        | 43 ++++++++++++++
+ tools/dvbridge/dvbridge_render.c              | 56 ++++++++++++++++++-
+ tools/dvbridge/dvbridge_render.h              | 12 +++-
+ .../VideoRenderers/DVBridgeGLES.cpp           | 15 ++++-
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  3 +
+ xbmc/settings/PictureDefaults.h               |  4 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  4 +-
+ 12 files changed, 162 insertions(+), 9 deletions(-)
+
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 69d73d44b7f0353078914ca4e04bb3573f1d97ac..c7b14a113a77134ec8cde9c05c9df123a7084dd2 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4051,6 +4051,12 @@ msgctxt "#60353"
+ msgid "How Dolby Vision converted to SDR fits its brightest parts into your display. Automatic (the default): BT.2390 with libplacebo's knee or with the ITU-R report's, by the white and the gamma of the display (\"HDR to SDR: the display it is made for\"), whichever came closer to studios' own SDR versions of their films on such a display: libplacebo's knee for Reference and Projector, the report's for Bright room. BT.2390: the curve of the ITU-R report, as before LibreELEC Hades 2.0: everything up to its knee stays as mastered, and only what is brighter is compressed. BT.2390, libplacebo's knee: the same curve with its knee much lower: the middle tones come out a little darker and the highlights keep more of their detail. Spline and SMPTE ST 2094-10: the curves of Dolby Vision adjusted to an HDR display; in SDR they came out further from the studios' versions. The tone mapping method of a video \"BT.2390, libplacebo's knee\" still decides for that video. HDR10, HDR10+ and HLG are not affected. Applies from the next video."
+ msgstr ""
+ 
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++#. Hades, the value of the row "RPU" on the Dolby Vision page of the player information, in Dolby Vision Low-Latency: as #53130 (the metadata made from the video's HDR10+ metadata, and the picture given the tone curve of its HDR10+ metadata), but the display holds the scene (its brightest within the display's peak), so the curve maps nothing and the picture's brightness goes out as mastered
++msgctxt "#60354"
++msgid "L1 from HDR10+, scene fits: as mastered"
++msgstr ""
++
+ #: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+ #. Hades: the button of the upscaler on the Video page of the player information, for a video of 1080p and above (core #62076)
+ msgctxt "#54076"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 49c64446feb6899035e010af4e83e403ae9b0518..0efda0c45dbe1961175209813db6f60b081aeebc 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3858,6 +3858,12 @@ msgctxt "#60353"
+ msgid "How Dolby Vision converted to SDR fits its brightest parts into your display. Automatic (the default): BT.2390 with libplacebo's knee or with the ITU-R report's, by the white and the gamma of the display (\"HDR to SDR: the display it is made for\"), whichever came closer to studios' own SDR versions of their films on such a display: libplacebo's knee for Reference and Projector, the report's for Bright room. BT.2390: the curve of the ITU-R report, as before LibreELEC Hades 2.0: everything up to its knee stays as mastered, and only what is brighter is compressed. BT.2390, libplacebo's knee: the same curve with its knee much lower: the middle tones come out a little darker and the highlights keep more of their detail. Spline and SMPTE ST 2094-10: the curves of Dolby Vision adjusted to an HDR display; in SDR they came out further from the studios' versions. The tone mapping method of a video \"BT.2390, libplacebo's knee\" still decides for that video. HDR10, HDR10+ and HLG are not affected. Applies from the next video."
+ msgstr "Cómo encaja Dolby Vision convertido a SDR sus partes más brillantes en tu pantalla. Automática (por defecto): BT.2390 con el codo de libplacebo o con el del informe de la UIT-R, según el blanco y la gamma de la pantalla («HDR a SDR: la pantalla para la que se hace»), la que más se acercó a las versiones SDR que los estudios hicieron de sus películas en una pantalla así: el codo de libplacebo para Referencia y Proyector, el del informe para Sala luminosa. BT.2390: la curva del informe de la UIT-R, como antes de LibreELEC Hades 2.0: todo lo que queda por debajo de su codo se mantiene como se masterizó, y solo se comprime lo más brillante. BT.2390, codo de libplacebo: la misma curva con el codo mucho más abajo: los tonos medios salen un poco más oscuros y las luces altas conservan más detalle. Spline y SMPTE ST 2094-10: las curvas de Dolby Vision adaptado a una pantalla HDR; en SDR quedaron más lejos de las versiones de los estudios. El método de mapeo de tonos de un video «BT.2390, codo de libplacebo» sigue decidiendo en ese video. No afecta a HDR10, HDR10+ ni HLG. Se aplica desde el siguiente video."
+ 
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++#. Hades, the value of the row "RPU" on the Dolby Vision page of the player information, in Dolby Vision Low-Latency: as #53130 (the metadata made from the video's HDR10+ metadata, and the picture given the tone curve of its HDR10+ metadata), but the display holds the scene (its brightest within the display's peak), so the curve maps nothing and the picture's brightness goes out as mastered
++msgctxt "#60354"
++msgid "L1 from HDR10+, scene fits: as mastered"
++msgstr "L1 de HDR10+, la escena cabe: tal cual"
++
+ #: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+ #. Hades: the button of the upscaler on the Video page of the player information, for a video of 1080p and above (core #62076)
+ msgctxt "#54076"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 14db8cc3fa04d7118af4308118bd1736444dc74e..7f11e9c360a32a4913f45a956eb68bc063d1c432 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3866,6 +3866,12 @@ msgctxt "#60353"
+ msgid "How Dolby Vision converted to SDR fits its brightest parts into your display. Automatic (the default): BT.2390 with libplacebo's knee or with the ITU-R report's, by the white and the gamma of the display (\"HDR to SDR: the display it is made for\"), whichever came closer to studios' own SDR versions of their films on such a display: libplacebo's knee for Reference and Projector, the report's for Bright room. BT.2390: the curve of the ITU-R report, as before LibreELEC Hades 2.0: everything up to its knee stays as mastered, and only what is brighter is compressed. BT.2390, libplacebo's knee: the same curve with its knee much lower: the middle tones come out a little darker and the highlights keep more of their detail. Spline and SMPTE ST 2094-10: the curves of Dolby Vision adjusted to an HDR display; in SDR they came out further from the studios' versions. The tone mapping method of a video \"BT.2390, libplacebo's knee\" still decides for that video. HDR10, HDR10+ and HLG are not affected. Applies from the next video."
+ msgstr "Cómo encaja Dolby Vision convertido a SDR sus partes más brillantes en tu pantalla. Automática (por defecto): BT.2390 con el codo de libplacebo o con el del informe de la UIT-R, según el blanco y la gamma de la pantalla («HDR a SDR: la pantalla para la que se hace»), la que más se acercó a las versiones SDR que los estudios hicieron de sus películas en una pantalla así: el codo de libplacebo para Referencia y Proyector, el del informe para Sala luminosa. BT.2390: la curva del informe de la UIT-R, como antes de LibreELEC Hades 2.0: todo lo que queda por debajo de su codo se mantiene como se masterizó, y solo se comprime lo más brillante. BT.2390, codo de libplacebo: la misma curva con el codo mucho más abajo: los tonos medios salen un poco más oscuros y las luces altas conservan más detalle. Spline y SMPTE ST 2094-10: las curvas de Dolby Vision adaptado a una pantalla HDR; en SDR quedaron más lejos de las versiones de los estudios. El método de mapeo de tonos de un vídeo «BT.2390, codo de libplacebo» sigue decidiendo en ese vídeo. No afecta a HDR10, HDR10+ ni HLG. Se aplica desde el siguiente vídeo."
+ 
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++#. Hades, the value of the row "RPU" on the Dolby Vision page of the player information, in Dolby Vision Low-Latency: as #53130 (the metadata made from the video's HDR10+ metadata, and the picture given the tone curve of its HDR10+ metadata), but the display holds the scene (its brightest within the display's peak), so the curve maps nothing and the picture's brightness goes out as mastered
++msgctxt "#60354"
++msgid "L1 from HDR10+, scene fits: as mastered"
++msgstr "L1 de HDR10+, la escena cabe: tal cual"
++
+ #: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+ #. Hades: the button of the upscaler on the Video page of the player information, for a video of 1080p and above (core #62076)
+ msgctxt "#54076"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index ffdc23f4db6238b8ee43f8e52fa93a0ed25c343b..ef981965c260a9da4a1677b414c48b9c7b2e5863 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3866,6 +3866,12 @@ msgctxt "#60353"
+ msgid "How Dolby Vision converted to SDR fits its brightest parts into your display. Automatic (the default): BT.2390 with libplacebo's knee or with the ITU-R report's, by the white and the gamma of the display (\"HDR to SDR: the display it is made for\"), whichever came closer to studios' own SDR versions of their films on such a display: libplacebo's knee for Reference and Projector, the report's for Bright room. BT.2390: the curve of the ITU-R report, as before LibreELEC Hades 2.0: everything up to its knee stays as mastered, and only what is brighter is compressed. BT.2390, libplacebo's knee: the same curve with its knee much lower: the middle tones come out a little darker and the highlights keep more of their detail. Spline and SMPTE ST 2094-10: the curves of Dolby Vision adjusted to an HDR display; in SDR they came out further from the studios' versions. The tone mapping method of a video \"BT.2390, libplacebo's knee\" still decides for that video. HDR10, HDR10+ and HLG are not affected. Applies from the next video."
+ msgstr "Cómo encaja Dolby Vision convertido a SDR sus partes más brillantes en tu pantalla. Automática (por defecto): BT.2390 con el codo de libplacebo o con el del informe de la UIT-R, según el blanco y la gamma de la pantalla («HDR a SDR: la pantalla para la que se hace»), la que más se acercó a las versiones SDR que los estudios hicieron de sus películas en una pantalla así: el codo de libplacebo para Referencia y Proyector, el del informe para Sala luminosa. BT.2390: la curva del informe de la UIT-R, como antes de LibreELEC Hades 2.0: todo lo que queda por debajo de su codo se mantiene como se masterizó, y solo se comprime lo más brillante. BT.2390, codo de libplacebo: la misma curva con el codo mucho más abajo: los tonos medios salen un poco más oscuros y las luces altas conservan más detalle. Spline y SMPTE ST 2094-10: las curvas de Dolby Vision adaptado a una pantalla HDR; en SDR quedaron más lejos de las versiones de los estudios. El método de mapeo de tonos de un video «BT.2390, codo de libplacebo» sigue decidiendo en ese video. No afecta a HDR10, HDR10+ ni HLG. Se aplica desde el siguiente video."
+ 
++#: addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++#. Hades, the value of the row "RPU" on the Dolby Vision page of the player information, in Dolby Vision Low-Latency: as #53130 (the metadata made from the video's HDR10+ metadata, and the picture given the tone curve of its HDR10+ metadata), but the display holds the scene (its brightest within the display's peak), so the curve maps nothing and the picture's brightness goes out as mastered
++msgctxt "#60354"
++msgid "L1 from HDR10+, scene fits: as mastered"
++msgstr "L1 de HDR10+, la escena cabe: tal cual"
++
+ #: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+ #. Hades: the button of the upscaler on the Video page of the player information, for a video of 1080p and above (core #62076)
+ msgctxt "#54076"
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index ee9a76d161346711fe205e69372294775daad780..ac91a750e87780304a30d261085b7684b0d8b5e9 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -2437,6 +2437,16 @@
+ 						<param name="height" value="30"/>
+ 						<param name="width" value="530"/>
+ 					</include>
++					<include content="HadesPanelRow">
++						<param name="name" value="RPU"/>
++						<param name="value" value="$ADDON[skin.estuary 60354]"/>
++						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.origin),hdr10plusfits)"/>
++						<param name="font" value="font10"/>
++						<param name="namewidth" value="60"/>
++						<param name="valuewidth" value="470"/>
++						<param name="height" value="30"/>
++						<param name="width" value="530"/>
++					</include>
+ 					<include content="HadesPanelRow">
+ 						<param name="name" value="RPU"/>
+ 						<param name="value" value="$ADDON[skin.estuary 52093]"/>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index c1cc4169bf3004afaa99c54ed15674c234c1613f..e705cb4ab8a11033abe099d909672bfa70ae07e2 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -8298,6 +8298,49 @@
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+ 					</control>
++					<control type="group">
++						<width>530</width>
++						<height>30</height>
++						<visible>String.IsEqual(Window(Home).Property(hades.dv.origin),hdr10plusfits)</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>60</width>
++							<height>30</height>
++							<aligny>center</aligny>
++							<font>font10</font>
++							<textcolor>FF8C93A1</textcolor>
++							<label>RPU</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="label">
++							<left>60</left>
++							<top>0</top>
++							<width>470</width>
++							<height>30</height>
++							<align>right</align>
++							<aligny>center</aligny>
++							<font>font10</font>
++							<textcolor>FFEEF1F6</textcolor>
++							<label>$ADDON[skin.estuary 60354]</label>
++							<scroll estuary="false">true</scroll>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<bottom>0</bottom>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++					</control>
+ 					<control type="group">
+ 						<width>530</width>
+ 						<height>30</height>
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index de63f17b1b2c1345084e7cec2524ed8a3a9fa32b..5131dfe74cd7ca53323abacf300bc6ca59a7173c 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -302,6 +302,11 @@ struct dvbridge_renderer {
+     bool ll_curve_tried, ll_curve_drawn, ll_curve_failed;
+     /* ... and the last render drew a picture without the curve it has, because of ll_curve_failed */
+     bool ll_curve_held;
++    /* Hades: an HDR10+ tone curve given to libplacebo (map_hdr10plus(), here and for HDR10): the render in hand gives
++     * it one (curve_given), and makes the stream's note of it (curve_noted); a pass of libplacebo's last render
++     * mapped by it (curve_mapped, pass_info(): libplacebo maps nothing that the display holds); the last render drew
++     * its picture with a curve that mapped nothing (curve_fits: dvbridge_render_hdr10plus_fits()) */
++    bool curve_given, curve_noted, curve_mapped, curve_fits;
+     /* Hades: the trim pass (dvbridge_trims.h): the render in hand has one (trim_tried); one could
+        not be drawn on
+      * this GPU, and pictures are mapped without it from here on (trim_failed; trim_retry()) */
+@@ -1454,7 +1459,26 @@ static bool source_planes(struct dvbridge_renderer *r, const struct pl_frame *so
+     return true;
+ }
+ 
+-/* Hades: libplacebo's times of a pass, after each of its runs (pl_render_params.info_callback) */
++/* Hades: whether a pass of libplacebo mapped the picture by the tone curve of HDR10+: one of its steps is the tone
++ * mapping by pl_tone_map_st2094_40 ("st2094-40 tone map (in -> out)"), which pl_shader_color_map_ex() describes only
++ * where it maps (not where pl_tone_map_params_noop() finds nothing to map: the source's brightest within the
++ * display's peak and the same black). It is libplacebo's own decision, read as it made it, not one made again here
++ * from its rules. */
++static bool curve_step(pl_shader_info shader)
++{
++    static const char what[] = " tone map";
++    const char *name = pl_tone_map_st2094_40.name;
++    const size_t n = strlen(name);
++    for (int i = 0; shader && i < shader->num_steps; ++i) {
++        const char *step = shader->steps[i];
++        if (step && !strncmp(step, name, n) && !strncmp(step + n, what, sizeof(what) - 1))
++            return true;
++    }
++    return false;
++}
++
++/* Hades: libplacebo's times of a pass, after each of its runs (pl_render_params.info_callback); and, where the render
++ * gives it an HDR10+ tone curve, whether the pass mapped by it (curve_step()) */
+ static void pass_info(void *priv, const struct pl_render_info *info)
+ {
+     struct dvbridge_renderer *r = priv;
+@@ -1462,12 +1486,16 @@ static void pass_info(void *priv, const struct pl_render_info *info)
+     if (r->passtime && d)
+         dvbridge_passtime_ring(r->passtime, d->signature, d->shader ? d->shader->description : NULL,
+                                d->samples, d->num_samples, d->num_total);
++    if (r->curve_given && d && !r->curve_mapped)
++        r->curve_mapped = curve_step(d->shader);
+ }
+ 
+-/* Hades: the passes of a render timed, while the passes are (nothing set otherwise) */
++/* Hades: the passes of a render timed, while the passes are; and read for the HDR10+ tone curve, where the render
++ * gives libplacebo one (pass_info()). Nothing set otherwise. Called just before each pl_render_image(). */
+ static void time_render(struct dvbridge_renderer *r, struct pl_render_params *params)
+ {
+-    if (r->passtime) {
++    r->curve_mapped = false;
++    if (r->passtime || r->curve_given) {
+         params->info_callback = pass_info;
+         params->info_priv = r;
+     }
+@@ -2098,6 +2126,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+     r->gui_drawn = 0;
+     r->ll_gui = 0; /* (Hades: set by dvbridge_render_rgb() for the picture it draws) */
+     r->ll_curve_drawn = r->ll_curve_held = false; /* (Hades: dvbridge_render_hdr10plus_curve()) */
++    r->curve_given = r->curve_noted = r->curve_fits = false; /* (Hades: dvbridge_render_hdr10plus_fits()) */
+     r->upscaled = r->upscale_tried = false; /* (Hades: dvbridge_render_upscaled()) */
+     dvbridge_candidate_destroy(r->pending);
+     r->pending = NULL;
+@@ -2417,6 +2446,11 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+     r->ready = r->ready && clean;
+     r->upscaled = r->upscale_tried && r->ready;
+     r->ll_curve_drawn = r->ready && mask.low_latency && r->ll_curve_tried;
++    /* Hades: ... with a curve that mapped nothing, because the display holds the scene (pass_info(); a picture drawn
++     * again the same way, reused, is as its render found it), as the note of the stream's first says too */
++    r->curve_fits = r->ready && r->curve_given && !r->curve_mapped;
++    if (r->curve_noted)
++        r->notes.hdr10plus_fits = r->curve_fits;
+     r->lut_applied = r->ready && mask.lut;
+     /* (Hades: a picture over HLG whose RPU declares PQ may be drawn by libplacebo's reshaping.) What
+      * the render composed, and why a base layer that is not in PQ was not composed, are of the render
+@@ -3073,6 +3107,8 @@ static void map_hdr10plus(struct dvbridge_renderer *r, const struct dvbridge_hdr
+     source->hdr.scene_avg = h->scene_avg;
+     params->metadata = PL_HDR_METADATA_HDR10PLUS;
+     const bool curve = h->curve && h->anchors >= 1 && h->anchors <= DVBRIDGE_HDR10PLUS_ANCHORS_MAX;
++    /* Hades: (whether libplacebo maps by it is read from its passes: pass_info()) */
++    r->curve_given = r->curve_given || curve;
+     if (curve) {
+         source->hdr.ootf = (struct pl_hdr_bezier){
+             .target_luma = h->target, .knee_x = h->knee_x, .knee_y = h->knee_y,
+@@ -3096,6 +3132,9 @@ static void map_hdr10plus(struct dvbridge_renderer *r, const struct dvbridge_hdr
+         r->notes.hdr10plus_peak = m->peak;
+         r->notes.hdr10plus_sdr = m->target == DVBRIDGE_HDR10_TARGET_SDR;
+         r->notes.hdr10plus_ll = low_latency;
++        /* (Hades: whether the curve mapped that picture: after its render, render() and render_hdr10()) */
++        r->notes.hdr10plus_fits = false;
++        r->curve_noted = curve;
+     }
+ }
+ 
+@@ -3250,6 +3289,11 @@ bool dvbridge_render_hdr10plus_curve(const struct dvbridge_renderer *r)
+     return r && r->ll_curve_drawn;
+ }
+ 
++bool dvbridge_render_hdr10plus_fits(const struct dvbridge_renderer *r)
++{
++    return r && r->curve_fits;
++}
++
+ /* Hades: the picture of the render in hand (Low-Latency) is to be mapped by the tone curve of its HDR10+ metadata
+  * (dvbridge_render_set_hdr10plus()): there is one that can be used, of a picture in PQ (not HLG sent as Dolby
+  * Vision). The test pattern takes the place of the picture: nothing to map. Where this GPU was found not to draw
+@@ -3636,6 +3680,7 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     /* Hades: (why nothing is drawn, for the log: dvbridge_render_refused(), dvbridge_render_not_drawn()) */
+     r->refused = NULL;
+     r->not_drawn = NULL;
++    r->curve_given = r->curve_noted = r->curve_fits = false; /* (Hades: dvbridge_render_hdr10plus_fits()) */
+     /* (Hades: it may draw into rgb: nothing of render() is taken after it; a picture over the tunnel takes
+      * what its render before left where it draws the same one, below) */
+     const int left = r->reuse_kind;
+@@ -3997,6 +4042,11 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+         r->not_drawn = WHY_PLACEBO_ERRORS;
+     ok = ok && clean;
+     r->lut_applied = ok && lut;
++    /* Hades: the HDR10+ tone curve it was given mapped nothing (render()); not known for a picture that a texture
++     * held (drawn by a render before, perhaps not the last one) */
++    r->curve_fits = ok && r->curve_given && !r->curve_mapped && kept < 0;
++    if (r->curve_noted)
++        r->notes.hdr10plus_fits = r->curve_fits;
+     r->base_refused = r->base_transfer && !plain && !ccm_composed && !ok ? r->base_transfer
+                                                                          : DVBRIDGE_BASE_PQ;
+     r->composed = !ok || plain   ? DVBRIDGE_COMPOSED_NONE
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index fb5733505df5dfe784c91fb29e03cf8e6ca48526..9592cb91dcf898124d2dc6b1a8f31a31fad31f62 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -122,6 +122,9 @@ struct dvbridge_render_notes {
+      * could not be drawn on this GPU, and the pictures of the rest of the stream are mapped from their level 1, as
+      * without it (none was lost) */
+     bool hdr10plus_ll, hdr10plus_ll_failed;
++    /* Hades: ... hdr10plus_fits, that picture was mapped by its tone curve (hdr10plus_curve), which mapped nothing in
++     * it: the display holds its scene (dvbridge_render_hdr10plus_fits()) */
++    bool hdr10plus_fits;
+ };
+ /* false when there is nothing new since the last call */
+ bool dvbridge_render_take_notes(struct dvbridge_renderer *renderer, struct dvbridge_render_notes *notes);
+@@ -391,11 +394,18 @@ bool dvbridge_render_low_latency(const struct dvbridge_renderer *renderer);
+  * hdr10plus_ll_failed); no picture is lost to it. The caller sets it for every picture, with that picture's own
+  * metadata (and what a picture without metadata of its own gets): it is kept until it is set again, and a reset
+  * takes it back to none. The reference renderer of a check of the bytes takes main's (it changes the picture on
+- * purpose). dvbridge_render_hdr10plus_curve(): the last render mapped its picture by the curve. */
++ * purpose). dvbridge_render_hdr10plus_curve(): the last render mapped its picture by the curve (gave it to
++ * libplacebo as the curve of its mapping). dvbridge_render_hdr10plus_fits(): the last render drew its picture with
++ * an HDR10+ tone curve that mapped nothing, because the display holds the scene: libplacebo maps nothing that fits
++ * (pl_tone_map_params_noop(): the scene's brightest within the display's peak, the same black), as the steps of its
++ * passes say, and the picture's brightness went out as mastered. In Low-Latency, and also of a picture of HDR10+
++ * mapped to a display (dvbridge_render_plain()); a picture that a texture held is not said to fit. */
+ #define DVBRIDGE_RENDER_HDR10PLUS_LL 1
++#define DVBRIDGE_RENDER_HDR10PLUS_FITS 1
+ void dvbridge_render_set_hdr10plus(struct dvbridge_renderer *renderer,
+                                    const struct dvbridge_plain_hdr10plus *hdr10plus);
+ bool dvbridge_render_hdr10plus_curve(const struct dvbridge_renderer *renderer);
++bool dvbridge_render_hdr10plus_fits(const struct dvbridge_renderer *renderer);
+ /* Hades: HDR over the tunnel (DVBRIDGE_HDR10_TUNNEL_LAB): an HDR10, HLG or HDR10+ picture (or a
+    Dolby Vision
+  * one reconstructed as HDR10) that is sent as YCbCr 4:2:2 at 12 bits packed in the RGB 8 bpc
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index e4859bb651f0cf3fc31db8588d784e6db5707937..6b0b6950567109fe58ff18a8f250d6bf64607bb1 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -920,6 +920,8 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+     m_pendingDetail.signalColorSpace = av_dovi_get_color(parsed)->signal_color_space;
+     m_pendingDetail.ipt = sourceTransport && dvbridge_render_ipt(m_renderer);
+     m_pendingDetail.hdr10PlusCurve = m_lowLatencyOn && dvbridge_render_hdr10plus_curve(m_renderer);
++    m_pendingDetail.hdr10PlusFits =
++        m_pendingDetail.hdr10PlusCurve && dvbridge_render_hdr10plus_fits(m_renderer);
+     if (!sourceTransport && m_sourceWanted && why && why != m_sourceWhyLogged)
+     {
+       CLog::Log(LOGINFO,
+@@ -1451,15 +1453,24 @@ void CDVBridgeGLES::LogNotes()
+                     "brighter display (a scene that fits is not mapped), towards a clip for a "
+                     "darker one",
+                     peak > target ? "higher" : "lower");
++      // (Hades: the first picture's scene held by the display: the curve maps nothing in it,
++      // dvbridge_render_hdr10plus_fits())
++      const std::string first =
++          notes.hdr10plus_fits
++              ? StringUtils::Format("; the display holds the first picture's scene ({:.0f} cd/m2 at "
++                                    "its brightest): the curve maps nothing in it, and its "
++                                    "brightness goes out as mastered",
++                                    brightest)
++              : std::string();
+       CLog::Log(LOGINFO,
+                 "DVBridge: this video's HDR10+ tone curve maps its pictures to {}: the curve of "
+                 "SMPTE ST 2094-40 8.7.4 for a display of {:.0f} cd/m2 (knee point {:.4f}, {:.4f}; "
+                 "{} Bezier curve anchors), on the maxRGB of each pixel over the brightest of its "
+                 "scene (the highest MaxSCL, {:.0f} cd/m2 in the first picture), by libplacebo's "
+-                "pl_tone_map_st2094_40; {}. Scene by scene, from each picture's own HDR10+ "
++                "pl_tone_map_st2094_40; {}{}. Scene by scene, from each picture's own HDR10+ "
+                 "metadata (the first picture that has them){}",
+                 to, target, static_cast<double>(h.knee_x), static_cast<double>(h.knee_y),
+-                h.anchors, brightest, fit,
++                h.anchors, brightest, fit, first,
+                 notes.hdr10plus_ll
+                     ? ". In Low-Latency Hades maps the picture and the display shows it as it comes: "
+                       "the studio's curve is applied without leaving Dolby Vision; a scene whose "
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index a32839d7eca17e1e382dae23de6e5944a15a81b0..3ec3a1fead5b25f8edbd60901fe50aceeaeaf033 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -311,6 +311,9 @@ public:
+     //! Hades: transport 3 (Low-Latency), a picture of HDR10+ sent as Dolby Vision mapped by the tone curve of its
+     //! HDR10+ metadata (dvbridge_render_hdr10plus_curve())
+     bool hdr10PlusCurve = false;
++    //! Hades: ... a curve that mapped nothing: the display holds the scene, whose brightness goes out as mastered
++    //! (dvbridge_render_hdr10plus_fits())
++    bool hdr10PlusFits = false;
+     LevelDetail levelDetail; //!< Hades: what all its extension blocks say
+   };
+   const PresentedDetail& GetPresentedDetail() const { return m_presentedDetail; }
+diff --git a/xbmc/settings/PictureDefaults.h b/xbmc/settings/PictureDefaults.h
+index 021bd1edfb49fa15a424f3556c4e466797680e3f..3dd5f3a800209f740747b5d6688cd3967b318af6 100644
+--- a/xbmc/settings/PictureDefaults.h
++++ b/xbmc/settings/PictureDefaults.h
+@@ -130,14 +130,14 @@ inline const std::vector<Entry>& Entries()
+  * \param origin what its Dolby Vision is made from (hades.dv.origin): measured (from an HDR10 picture,
+  *        by videoscreen.hadesdvfromhdr10 or the video's choice "measured"), measuredauto (measured
+  *        because the output cannot send HDR10: no setting made it so), measuredhlg, hdr10plus or
+- *        hdr10pluscurve (from its HDR10+ metadata), or empty
++ *        hdr10pluscurve or hdr10plusfits (from its HDR10+ metadata), or empty
+  * \return MADE_DV_HDR10, MADE_DV_HDR10PLUS, MADE_DV_HLG, or 0
+  */
+ inline unsigned MadeDolbyVisionBy(const std::string& origin)
+ {
+   if (origin == "measured")
+     return MADE_DV_HDR10;
+-  if (origin == "hdr10plus" || origin == "hdr10pluscurve")
++  if (origin == "hdr10plus" || origin == "hdr10pluscurve" || origin == "hdr10plusfits")
+     return MADE_DV_HDR10PLUS;
+   if (origin == "measuredhlg")
+     return MADE_DV_HLG;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 7b7c896b505ae4f89e34e563a48080d2c8d92896..03b74bea10fc602451c1890ef36e7b1e3d85d640 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -11568,10 +11568,12 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+                            ? 2
+                            : 0;
+     // (Hades: measured because this output cannot send HDR10: DVBRIDGE::Hdr10AsDolbyVision())
+-    // (Hades: made from HDR10+, and in Low-Latency mapped by the tone curve of the picture's HDR10+ metadata)
++    // (Hades: made from HDR10+, and in Low-Latency mapped by the tone curve of the picture's HDR10+ metadata;
++    // or given that curve, which maps nothing: the display holds the scene)
+     if (origin)
+       info["hades.dv.origin"] = origin == 3   ? "measuredhlg"
+                                 : origin == 2 ? (g_dvHdr10Needed ? "measuredauto" : "measured")
++                                : d.hdr10PlusFits  ? "hdr10plusfits"
+                                 : d.hdr10PlusCurve ? "hdr10pluscurve"
+                                                    : "hdr10plus";
+     if (d.l1[0] >= 0)

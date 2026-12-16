@@ -262,6 +262,9 @@ int main()
     expect(ids(ChangedFor(ScopeOf("hdr10plus", "native", "dv", "hdr10pluscurve", true), read(k))) ==
                "videoscreen.hadesdvfromhdr10plusmode",
            "... also mapped by its HDR10+ curve");
+    expect(ids(ChangedFor(ScopeOf("hdr10plus", "native", "dv", "hdr10plusfits", true), read(k))) ==
+               "videoscreen.hadesdvfromhdr10plusmode",
+           "... also given its HDR10+ curve, which maps nothing (2.0: the display holds the scene)");
     expect(ChangedFor(ScopeOf("hdr10plus", "native", "dv", "hdr10plus", false), read(k)).empty(),
            "HDR10+, the video's choice Dolby Vision: not the setting");
     expect(ChangedFor(ScopeOf("hdr10plus", "", "hdr10plus", "", true), read(k)).empty(),
