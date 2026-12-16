@@ -29,11 +29,13 @@ pre_configure_target() {
 }
 
 post_makeinstall_target() {
+  # Hades: -lm with -lz: png.o and pngrtran.o call floor, frexp, modf and pow of libm, and a library that takes the
+  # static libpng in without it is left with an unversioned floor, which the loader may bind before libm is relocated
   sed -e "s:\([\"'= ]\)/usr:\\1${SYSROOT_PREFIX}/usr:g" \
-      -e "s:libs=\"-lpng16\":libs=\"-lpng16 -lz\":g" \
+      -e "s:libs=\"-lpng16\":libs=\"-lpng16 -lz -lm\":g" \
       -i ${SYSROOT_PREFIX}/usr/bin/libpng*-config
 
-  sed -e 's|^Libs: -L${libdir} -lpng16|Libs: -L${libdir} -lpng16 -lz|g' \
+  sed -e 's|^Libs: -L${libdir} -lpng16|Libs: -L${libdir} -lpng16 -lz -lm|g' \
       -i ${SYSROOT_PREFIX}/usr/lib/pkgconfig/libpng*.pc
 
   rm -rf ${INSTALL}/usr/bin
