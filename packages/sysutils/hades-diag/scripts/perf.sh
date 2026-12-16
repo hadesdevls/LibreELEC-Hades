@@ -15,8 +15,10 @@
 # decoder and encoder, fan), stopped after 10 s; of an AMD card, its use, its current clocks, its performance level and
 # power profile; of an Intel one, its clocks and the time it slept (RC6); the power management of each graphics card
 # (runtime PM) and the policy of PCIe's link power management (ASPM).
-# Only reads; prints to its standard output. Run by collect.sh (each snapshot and the report made on demand) and by
-# watch-dv.sh (the capture during Dolby Vision); "sh /usr/lib/hades-diag/perf.sh 30" over SSH reads 30 seconds.
+# Only reads, but for one thing: the driver of the sensors of the board's Nuvoton chip, which does not load by itself,
+# is loaded once a boot (board_sensors() below). Prints to its standard output. Run by collect.sh (each snapshot and
+# the report made on demand) and by watch-dv.sh (the capture during Dolby Vision); "sh /usr/lib/hades-diag/perf.sh 30"
+# over SSH reads 30 seconds.
 S=${1:-10}
 case "$S" in ''|*[!0-9]*) S=10 ;; esac
 [ "$S" -ge 1 ] && [ "$S" -le 600 ] || S=10
@@ -147,7 +149,28 @@ awk -v el=$el 'NR == FNR { a[$1] = $2; next } ($1 in a) { d = $2 - a[$1]; if (d 
   $W/energy.a $W/energy.b
 [ -s $W/energy.b ] || echo "(no energy counters)"
 
+# the sensors of the board (its fans and temperatures): most boards of ASUS, MSI and ASRock have a Super-I/O chip of
+# Nuvoton, whose driver (nct6775) no device makes load by itself, as the ITE chips of Gigabyte do theirs (it87, by
+# DMI). It is loaded once a boot, and only on a desktop board of those makers: to find the chip the driver writes to
+# the configuration ports of the Super-I/O (0x2e, 0x4e), where a laptop or a mini PC may have its embedded
+# controller instead; on an ASUS board of its list it reads through ASUS' WMI. A board without such a chip lets the
+# driver go (no device): nothing else changes.
+board_sensors() {
+  local mark=/run/hades-diag-nct6775 vendor chassis
+  [ -e $mark ] && return
+  touch $mark 2>/dev/null || return
+  [ -d /sys/module/nct6775 ] && return
+  vendor=$(cat /sys/class/dmi/id/board_vendor 2>/dev/null)
+  chassis=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)
+  case "$chassis" in 3|4|5|6|7|15|16) ;; *) return ;; esac
+  case "$vendor" in
+    ASUSTeK*|"Micro-Star"*|ASRock*) modprobe -q nct6775 2>/dev/null ;;
+  esac
+}
+board_sensors
+
 echo "== sensors (hwmon): temperatures (C), fans (RPM), power (W)"
+[ -d /sys/module/nct6775 ] && echo "(the board's Nuvoton sensors: nct6775 is loaded)"
 for h in /sys/class/hwmon/hwmon*; do
   n=$(cat $h/name 2>/dev/null)
   for f in $h/temp*_input $h/fan*_input $h/power*_input $h/power*_average; do
