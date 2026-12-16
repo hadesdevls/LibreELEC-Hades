@@ -7,7 +7,8 @@
 # as the level it tells the player (m_maxForward), which IoControl() reads on another thread (an atomic); a cache on
 # disk (no bound) is left as it is. A place of a video read by turns that goes on a little past the data of its zone
 # (CDoubleCache::Seek(): CACHE_RC_WOULD_BLOCK) is waited for there, as at a read: up to 5 s, in slices of 100 ms
-# that the reader can abort, seeking again after each. Prints FAIL lines and FILECACHE-SRC PASSED or FAILED (n) last.
+# that the reader can abort, seeking again after each. A cache that is being stopped does not seek its source when
+# it finds the seek event that StopThread() sets. Prints FAIL lines and FILECACHE-SRC PASSED or FAILED (n) last.
 import os
 import re
 import sys
@@ -75,6 +76,9 @@ need(re.search(r'm_nSeekResult = m_pCache->Seek\(iTarget\);\s*(//[^\n]*\n\s*)*'
                r'm_nSeekResult = m_pCache->Seek\(iTarget\);\s*\}\s*\}', seek, re.S),
      'Seek() does not wait just past the data of the zone of a place read by turns (CACHE_RC_WOULD_BLOCK), up to 5 s '
      'in slices the reader can abort, seeking again after each')
+need(re.search(r'seekRequested = m_seekEvent\.Wait\(0ms\);\s*(//[^\n]*\n\s*)*'
+               r'if \(seekRequested && m_bStop\)\s*break;', process),
+     'Process() seeks its source when the seek event it finds is the one StopThread() sets')
 need(re.search(r'std::atomic<int64_t> m_maxForward\{0\};', h),
      'm_maxForward, written by the cache thread and read by IoControl(), is no atomic')
 

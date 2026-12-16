@@ -490,8 +490,8 @@ MUTANTS = [
     # longest ago; a zone that holds nothing given a place; the reader that never goes on into the zone ahead, nor
     # waits just past the data of its zone; a run behind not kept by the zone it runs into; no hold, a hold let go
     # where it is less than safe, a hold from the cursor (not from where its reader comes back to); CCircularCache's
-    # hold not kept, or kept after a Reset(); CFileCache not waiting at a seek just past the data of a zone, nor
-    # following the turns
+    # hold not kept, or kept after a Reset(); CFileCache not waiting at a seek just past the data of a zone, seeking
+    # its source when it is being stopped, nor following the turns
     m('cache-turns-before', CSTRAT,
       [('  return !m_turns && m_turnsAllowed && m_quickReturns >= QUICK_RETURNS &&\n',
         '  return false && m_turnsAllowed && m_quickReturns >= QUICK_RETURNS &&\n')], {'cacheturns': 42, 'netcache': '-'}),
@@ -582,6 +582,8 @@ MUTANTS = [
     m('filecache-seek-wait-not-followed', FCACHE,
       [('  if (m_nSeekResult == CACHE_RC_WOULD_BLOCK && !sourcePositionInvalid)\n',
         '  if (false)\n')], {'filecache_src': 1}),
+    m('filecache-seek-at-stop', FCACHE,
+      [('      if (seekRequested && m_bStop)\n        break; // while (!m_bStop)\n', '')], {'filecache_src': 1}),
     m('filecache-turns-not-followed', FCACHE,
       [('      byTurns = m_zones->InTurns();\n',
         '      byTurns = false;\n')], {'netcache': '-'}),
