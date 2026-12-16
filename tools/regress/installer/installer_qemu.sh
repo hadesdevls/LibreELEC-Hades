@@ -9,9 +9,12 @@
 #      holds the installer, the image and the update file, and an empty USB drive of 4 GiB (usb-storage on an EHCI
 #      controller: on qemu-xhci, the OVMF_CODE_4M of Ubuntu 26.04 answered "Not Found" for the same drive). The
 #      installer, in it: the list of the drives; a write refused to the disk of the system and to that of the image; one
-#      cancelled by a wrong name; the write to the USB drive, and what it holds read back by the shell against the
-#      image; an update of the drive that has never started (no room yet: refused, with why). Automount is off in this
-#      start, so that nothing but the installer touches the drive.
+#      cancelled by a wrong name; the write to the USB drive, what it holds read back by the shell (and the same as the
+#      file of the drive on this side); an update of the drive that has never started (no room yet: refused, with why).
+#      Automount is off in this start, so that nothing but the installer touches the drive. Then, on this side
+#      (ids_check.py): the drive has identifiers of its own (the GUIDs of its GPT, the serial number of its boot
+#      partition, the UUID of its storage, where the image has its own) and differs from the image in nothing else;
+#      e2fsck finds its storage clean. A copy of it is kept for D.
 #   B  the USB drive started alone, by the UEFI firmware (OVMF, its variables in the work folder): its first start
 #      makes the storage as large as the drive and restarts (QEMU ends there, -no-reboot). Then, on this side: the
 #      partition and the file system of the storage fill the drive.
@@ -21,6 +24,14 @@
 #      the mounted drive, in Spanish, with the diagnostics on (--diagnostics), and what that turned on read back by the
 #      shell: DIAG-ON.TXT in place of DIAG-OFF.TXT, and initcall_debug=1 log_buf_len=1M on the 8 entries of the two boot
 #      menus.
+#   D  two drives started from the firmware (OVMF, whose boot entry for a USB drive names no partition: the system cannot
+#      learn from it which partition it started from), each time the first one in the boot order:
+#        D1  two copies of the image as dd or Rufus write them: the start stops and says so (it turns the computer off
+#            when Enter is pressed), and neither drive is changed;
+#        D2  the drive of A and the drive of C, each written by the installer with identifiers of its own: the drive of A
+#            starts, its first start makes its storage as large as the drive and restarts, and the drive of C is
+#            untouched;
+#        D3  the same with the drive of C first: it starts, and the drive of A is untouched.
 # One VM at a time; refuses with less than 8 GB available. Writes only under $REGRESS_WORK/installer-qemu.
 # Settings: REGRESS_OVMF_CODE and REGRESS_OVMF_VARS (default /usr/share/OVMF/OVMF_CODE_4M.fd and OVMF_VARS_4M.fd).
 set -uo pipefail
@@ -76,7 +87,7 @@ printf 'CONTINUE\nvda\n' | $I --lang en write /storage/inst/$IMG --to vda
 printf 'CONTINUE\nvdb\n' | $I --lang en write /storage/inst/$IMG --to /dev/vdb
 printf 'CONTINUE\nsdx\n' | $I --lang en write /storage/inst/$IMG --to sda
 printf 'CONTINUE\nsda\n' | $I --lang en write /storage/inst/$IMG --to sda
-echo 3 > /proc/sys/vm/drop_caches; echo "drive \$(head -c $ISIZE /dev/sda | sha256sum)"; echo "image \$(gzip -dc /storage/inst/$IMG | sha256sum)"
+echo 3 > /proc/sys/vm/drop_caches; echo "drive \$(head -c $ISIZE /dev/sda | sha256sum)"
 sleep 3; grep -c ' sda[12]\$' /proc/partitions; grep -c '^/dev/sda' /proc/mounts
 printf 'UPDATE\n' | $I --lang en update /storage/inst/$TAR --to sda
 echo after-update; grep -c '^/dev/sda' /proc/mounts
@@ -120,15 +131,19 @@ truncate -s 4G usb.img
 cp "$VARS" vars.fd
 echo "image $IMG ($ISIZE bytes unpacked), boot=$bootuuid disk=$diskuuid"
 
-# vm <name> kernel|firmware [<more kernel parameters>]: one start, its serial ports and monitor in the work folder
+# vm <name> kernel|firmware [<more kernel parameters>]: one start, its serial ports and monitor in the work folder; its
+# USB drives the files of DRIVES (usb.img when it is not set), in that order, the first one first in the boot order
 vm() {
-  local name=$1 how=$2 more=${3:-} args
+  local name=$1 how=$2 more=${3:-} args i=0 f
   args=(-enable-kvm -machine q35 -m 3072 -smp 2 -cpu host -display none -nic none
         -serial "file:$R/$name-serial.log" -serial "file:$R/$name-sh.log"
-        -monitor "unix:$R/$name-qm.sock,server,nowait" -device ich9-usb-ehci1,id=ehci
-        -drive "if=none,id=usb,file=$R/usb.img,format=raw")
+        -monitor "unix:$R/$name-qm.sock,server,nowait" -device ich9-usb-ehci1,id=ehci)
+  for f in ${DRIVES:-usb.img}; do
+    args+=(-drive "if=none,id=usb$i,file=$R/$f,format=raw")
+    i=$((i + 1))
+  done
   if [ "$how" = kernel ]; then
-    args+=(-device usb-storage,bus=ehci.0,drive=usb)
+    args+=(-device usb-storage,bus=ehci.0,drive=usb0)
     # (a display, as the other tests that start Kodi have: kodi.service, which starts autostart.sh and so the commands, waits
     # for the graphical target, which needs one)
     args+=(-vga none -device virtio-vga -drive "if=none,id=d0,file=$R/vm.img,format=raw" -device virtio-blk-pci,drive=d0
@@ -136,7 +151,8 @@ vm() {
            -kernel "$B.kernel" -append "boot=UUID=$bootuuid disk=UUID=$diskuuid grub_portable quiet console=ttyS0,115200 $more")
   else
     # (the drive first: -kernel takes boot index 0 for itself, so only this start names one)
-    args+=(-device usb-storage,bus=ehci.0,drive=usb,bootindex=0)
+    args+=(-device usb-storage,bus=ehci.0,drive=usb0,bootindex=0)
+    for f in $(seq 1 $((i - 1))); do args+=(-device usb-storage,bus=ehci.0,drive=usb$f); done
     args+=(-vga std -no-reboot -drive "if=pflash,format=raw,unit=0,readonly=on,file=$CODE"
            -drive "if=pflash,format=raw,unit=1,file=$R/vars.fd")
   fi
@@ -170,37 +186,30 @@ PY
   for i in $(seq 1 30); do pgrep -f "$R/$1-qm.sock" > /dev/null || return 0; sleep 1; done
   pkill -f "$R/$1-qm.sock"
 }
-
-# ---- A
-echo "== A $(date -u +%T)"
-vm a kernel "hadestest=a systemd.mask=udevil-mount@.service"
-wait_vm a 1200
-L=a.log
-grep -q '^== done' $L; expect $? "A: every command ran ($(tail -n 1 $L))"
-out_of $L ' list' | grep -A3 '^/dev/sda' | grep -q 'can be written'; expect $? "A: the list offers the USB drive"
-out_of $L ' list' | grep -A3 '^/dev/vda' | grep -q 'not written: this Linux system uses it'; expect $? "A: the list does not offer the disk of the system, and says why"
-[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'cannot be written: this Linux system uses it'; expect $? "A: a write to the disk of the system is refused"
-[ "$(rc_of $L 'to /dev/vdb')" = 1 ] && has $L 'to /dev/vdb' 'cannot be written'; expect $? "A: a write to the disk of the image is refused"
-[ "$(rc_of $L "sdx")" = 1 ] && has $L "sdx" 'Cancelled. Nothing was written.'; expect $? "A: a write with the wrong name typed is cancelled"
-has $L "CONTINUE\nsda" 'Nothing signed by LibreELEC Hades vouches for it'; expect $? "A: the image of a build of one's own is said to be unsigned, and asked about"
-[ "$(rc_of $L "CONTINUE\nsda")" = 0 ] && has $L "CONTINUE\nsda" 'written and read back, identical'; expect $? "A: the image is written to the USB drive and read back by the installer"
-d=$(sed -n 's/^drive \([0-9a-f]*\) .*/\1/p' $L) i=$(sed -n 's/^image \([0-9a-f]*\) .*/\1/p' $L)
-[ -n "$d" ] && [ "$d" = "$i" ]; expect $? "A: what the drive holds, read by the shell with the caches dropped, is the image ($d)"
-out_of $L 'proc/partitions' | head -n 2 | tr '\n' ' ' | grep -q '^2 0 '; expect $? "A: the system sees the two partitions of the drive, and nothing mounts them"
-[ "$(rc_of $L 'update')" = 1 ] && has $L 'update' 'free, and the update needs'; expect $? "A: an update of a drive that has never started is refused for its room, with why"
-has $L 'update' 'LibreELEC Hades on it: ' && ! has $L 'update' 'its version cannot be read'; expect $? "A: the installer reads the version on the drive ($(out_of $L update | grep -o 'LibreELEC Hades on it: .*'))"
-[ "$(out_of $L after-update | tail -n 2 | head -n 1)" = 0 ]; expect $? "A: the installer leaves nothing of the drive mounted"
-
-# ---- B
-echo "== B $(date -u +%T)"
-p2before=$(field usb.img 2 size)
-vm b firmware
-t0=$(date +%s)
-while pgrep -f "$R/b-qm.sock" > /dev/null && [ $(( $(date +%s) - t0 )) -lt 400 ]; do sleep 5; done
-took=$(( $(date +%s) - t0 ))
-pgrep -f "$R/b-qm.sock" > /dev/null && { quit_vm b; fail "B: the drive did not restart within 400 s"; } || pass "B: the USB drive started from the firmware and restarted after ${took} s (its first start)"
-p2start=$(field usb.img 2 start) p2after=$(field usb.img 2 size)
-python3 -I - usb.img "$p2start" "$p2after" "$p2before" << 'PY' > b-check.log
+# mon <name> <command>: a command to the monitor of a VM
+mon() {
+  python3 -I - "$R/$1-qm.sock" "$2" << 'PY'
+import socket, sys, time
+try:
+    s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.settimeout(3); time.sleep(0.3)
+    try: s.recv(65536)
+    except Exception: pass
+    s.sendall(sys.argv[2].encode() + b'\n'); time.sleep(1)
+except Exception as e:
+    print('monitor:', e)
+PY
+}
+# wait_end <name> <s>: until the VM has ended by itself, at most <s> seconds; 0 when it did, with the seconds in TOOK
+wait_end() {
+  local t0
+  t0=$(date +%s)
+  while pgrep -f "$R/$1-qm.sock" > /dev/null && [ $(( $(date +%s) - t0 )) -lt "$2" ]; do sleep 5; done
+  TOOK=$(( $(date +%s) - t0 ))
+  ! pgrep -f "$R/$1-qm.sock" > /dev/null
+}
+# resized <drive> <size of its partition 2 before, in sectors> <log>: its storage partition and file system fill the drive
+resized() {
+  python3 -I - "$1" "$(field "$1" 2 start)" "$(field "$1" 2 size)" "$2" << 'PY' > "$3"
 import os, struct, sys
 path, start, size, before = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 with open(path, 'rb') as f:
@@ -218,7 +227,46 @@ ok = (magic == 0xEF53 and size > before and drive - (start + size) * 512 < 2 ** 
       and mounts > 0)
 print('RESIZED' if ok else 'NOT RESIZED')
 PY
-grep -q '^RESIZED' b-check.log; expect $? "B: the storage partition and its file system fill the drive: $(head -n 1 b-check.log)"
+  grep -q '^RESIZED' "$3"
+}
+
+# ---- A
+echo "== A $(date -u +%T)"
+vm a kernel "hadestest=a systemd.mask=udevil-mount@.service"
+wait_vm a 1200
+L=a.log
+grep -q '^== done' $L; expect $? "A: every command ran ($(tail -n 1 $L))"
+out_of $L ' list' | grep -A3 '^/dev/sda' | grep -q 'can be written'; expect $? "A: the list offers the USB drive"
+out_of $L ' list' | grep -A3 '^/dev/vda' | grep -q 'not written: this Linux system uses it'; expect $? "A: the list does not offer the disk of the system, and says why"
+[ "$(rc_of $L 'to vda')" = 1 ] && has $L 'to vda' 'cannot be written: this Linux system uses it'; expect $? "A: a write to the disk of the system is refused"
+[ "$(rc_of $L 'to /dev/vdb')" = 1 ] && has $L 'to /dev/vdb' 'cannot be written'; expect $? "A: a write to the disk of the image is refused"
+[ "$(rc_of $L "sdx")" = 1 ] && has $L "sdx" 'Cancelled. Nothing was written.'; expect $? "A: a write with the wrong name typed is cancelled"
+has $L "CONTINUE\nsda" 'Nothing signed by LibreELEC Hades vouches for it'; expect $? "A: the image of a build of one's own is said to be unsigned, and asked about"
+[ "$(rc_of $L "CONTINUE\nsda")" = 0 ] && has $L "CONTINUE\nsda" 'written and read back, identical'; expect $? "A: the image is written to the USB drive and read back by the installer"
+d=$(sed -n 's/^drive \([0-9a-f]*\) .*/\1/p' $L) f=$(head -c $ISIZE usb.img | sha256sum | cut -d' ' -f1)
+[ -n "$d" ] && [ "$d" = "$f" ]; expect $? "A: what the drive holds, read by the shell with the caches dropped, is what the file of the drive holds ($d)"
+out_of $L 'proc/partitions' | head -n 2 | tr '\n' ' ' | grep -q '^2 0 '; expect $? "A: the system sees the two partitions of the drive, and nothing mounts them"
+[ "$(rc_of $L 'update')" = 1 ] && has $L 'update' 'free, and the update needs'; expect $? "A: an update of a drive that has never started is refused for its room, with why"
+has $L 'update' 'LibreELEC Hades on it: ' && ! has $L 'update' 'its version cannot be read'; expect $? "A: the installer reads the version on the drive ($(out_of $L update | grep -o 'LibreELEC Hades on it: .*'))"
+[ "$(out_of $L after-update | tail -n 2 | head -n 1)" = 0 ]; expect $? "A: the installer leaves nothing of the drive mounted"
+gzip -dc "$B.img.gz" > img.raw
+python3 -I "$HERE/ids_check.py" img.raw usb.img > a-ids.log 2>&1
+grep -q '^ALL PASSED' a-ids.log; expect $? "A: the drive has identifiers of its own, and nothing else differs from the image (ids_check.py: $(grep -c '^PASS' a-ids.log) passed, $(grep -c '^FAIL' a-ids.log) failed; $(grep '^usb.img: disk' a-ids.log))"
+s2=$(field usb.img 2 start) n2=$(field usb.img 2 size)
+dd if=usb.img of=a-storage.img bs=512 skip="$s2" count="$n2" status=none
+/usr/sbin/e2fsck -fn a-storage.img > a-e2fsck.log 2>&1; expect $? "A: e2fsck finds the storage of the drive clean ($(tail -n 1 a-e2fsck.log))"
+rm -f a-storage.img
+cp --sparse=always usb.img usb-a.img
+
+# ---- B
+echo "== B $(date -u +%T)"
+p2before=$(field usb.img 2 size)
+vm b firmware
+t0=$(date +%s)
+while pgrep -f "$R/b-qm.sock" > /dev/null && [ $(( $(date +%s) - t0 )) -lt 400 ]; do sleep 5; done
+took=$(( $(date +%s) - t0 ))
+pgrep -f "$R/b-qm.sock" > /dev/null && { quit_vm b; fail "B: the drive did not restart within 400 s"; } || pass "B: the USB drive started from the firmware and restarted after ${took} s (its first start)"
+resized usb.img "$p2before" b-check.log; expect $? "B: the storage partition and its file system fill the drive: $(head -n 1 b-check.log)"
 
 # ---- C
 echo "== C $(date -u +%T)"
@@ -238,6 +286,37 @@ has $L 'lang es write' 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y 
 out_of $L 'diag-files' | grep -q -i -x 'diag-on.txt' && ! out_of $L 'diag-files' | grep -q -i 'diag-off'; expect $? "C: --diagnostics: the drive has DIAG-ON.TXT and no DIAG-OFF.TXT ($(out_of $L diag-files | grep -i '^diag' | tr '\n' ' '))"
 d=$(out_of $L 'diag-files' | grep -E '[0-9]+ (initcall_debug|log_buf_len)=' | tr -s ' ' | sed 's/^ //' | sort | tr '\n' ' ')
 [ "$d" = "8 initcall_debug=1 8 log_buf_len=1M " ]; expect $? "C: --diagnostics: the two boot menus say initcall_debug=1 log_buf_len=1M on their 8 entries, and nothing else ($d)"
+
+# ---- D
+echo "== D $(date -u +%T)"
+python3 -I "$HERE/ids_check.py" --ids img.raw usb-a.img usb.img > d-ids.log 2>&1
+grep -q '^ALL PASSED' d-ids.log; expect $? "D: the drives of A and of C have identifiers of their own, not the image's nor each other's"
+cp --sparse=always img.raw c1.img
+cp --sparse=always img.raw c2.img
+raw=$(sha256sum < img.raw)
+DRIVES="c1.img c2.img" vm d1 firmware
+sleep 150
+if pgrep -f "$R/d1-qm.sock" > /dev/null; then
+  mon d1 "screendump $R/d1.ppm"
+  mon d1 "sendkey ret"
+  wait_end d1 90; ended=$?
+  pgrep -f "$R/d1-qm.sock" > /dev/null && quit_vm d1
+  [ $ended = 0 ]; expect $? "D1: two copies of the image: the start stops (after 150 s it waits, and Enter turns the computer off: hades_stop; its screen in d1.ppm)"
+else
+  fail "D1: two copies of the image: the start went on, or ended, by itself within 150 s"
+fi
+[ "$(sha256sum < c1.img)" = "$raw" ] && [ "$(sha256sum < c2.img)" = "$raw" ]; expect $? "D1: neither copy was changed"
+rm -f c1.img c2.img
+pa=$(field usb-a.img 2 size) pc=$(field usb.img 2 size) sc=$(sha256sum < usb.img)
+DRIVES="usb-a.img usb.img" vm d2 firmware
+wait_end d2 400 || { quit_vm d2; fail "D2: the drive of A did not restart within 400 s"; }
+resized usb-a.img "$pa" d2-check.log; expect $? "D2: the drive of A started first (its first start, ${TOOK} s): its storage fills the drive: $(head -n 1 d2-check.log)"
+[ "$(sha256sum < usb.img)" = "$sc" ]; expect $? "D2: the drive of C was not touched"
+sa=$(sha256sum < usb-a.img)
+DRIVES="usb.img usb-a.img" vm d3 firmware
+wait_end d3 400 || { quit_vm d3; fail "D3: the drive of C did not restart within 400 s"; }
+resized usb.img "$pc" d3-check.log; expect $? "D3: the drive of C started first (its first start, ${TOOK} s): its storage fills the drive: $(head -n 1 d3-check.log)"
+[ "$(sha256sum < usb-a.img)" = "$sa" ]; expect $? "D3: the drive of A was not touched"
 echo "== end $(date -u +%T): $FAILS failed"
-rm -f vm.img usb.img data.img
+rm -f vm.img usb.img usb-a.img img.raw data.img
 [ $FAILS = 0 ] && echo "ALL PASSED" || echo "FAILED: $FAILS"
