@@ -137,7 +137,7 @@ LibreELEC Hades tells you when a new version is out ("New version: Settings > Li
 
 ## Safety and defaults
 
-LibreELEC is made for a box that does nothing else; a PC that also holds your other disks and your Windows needs more care. LibreELEC Hades removes nothing of LibreELEC, but it starts with safe values for what is unsafe by default, and each one can be turned back on: the internal disks are hidden when it runs from USB, file sharing is off until you turn it on and then has a password, SSH takes only keys while root has the default password, and updates come only from LibreELEC Hades, signed. Since 2.0 the system is sealed while it runs: until a restart, nothing on it can change how the computer starts, the system disk or the firmware of its devices, and what lowers the protection waits at the next start for a person at the computer. [Security and defaults](docs/security-and-defaults.md) lists each default with its reason; [SECURITY.md](SECURITY.md) says how to report a security problem.
+LibreELEC is made for a box that does nothing else; a PC that also holds your other disks and your Windows needs more care. LibreELEC Hades removes nothing of LibreELEC, but it starts with safe values for what is unsafe by default, and each one can be turned back on: the internal disks are hidden when it runs from USB, file sharing is off until you turn it on and then has a password (without one, only the media shares open), SSH takes only keys while root has the default password, and updates come only from LibreELEC Hades, signed. Since 2.0 the system is sealed while it runs: until a restart, nothing on it can change how the computer starts, the system disk or the firmware of its devices, and what lowers the protection waits at the next start for a person at the computer. [Security and defaults](docs/security-and-defaults.md) lists each default with its reason; [SECURITY.md](SECURITY.md) says how to report a security problem.
 
 ## Known limits
 
@@ -171,7 +171,7 @@ If the same problem happens with an official LibreELEC image, it belongs to Libr
 - [Building from source](docs/building.md).
 - [Changelog](CHANGELOG.md), [Credits](CREDITS.md), [Contributing](CONTRIBUTING.md) and [Security](SECURITY.md).
 
-Versions in 2.0: Linux 7.4-rc7 (a release candidate of Linux 7.4), Kodi 22 (the `Piers` branch, up to 3a61251bcf3c), FFmpeg 9.1, Mesa 26.3.2, libplacebo (83d53bf2bdb6), NVIDIA 620.85.02 and, for the GeForce GTX 900 and GTX 10 cards and the TITAN V, NVIDIA 580.196.11, and OpenJDK 27.0.1.1 for Blu-ray Java menus, on LibreELEC `master` (13.0 in development, up to 887b8169d290). LibreELEC 13.0 is not a final release yet.
+Versions in 2.0: Linux 7.4-rc7 (a release candidate of Linux 7.4), Kodi 22 (the `Piers` branch, up to 661e19e01cc9), FFmpeg 9.1, Mesa 26.3.2, libplacebo (83d53bf2bdb6), NVIDIA 620.85.02 and, for the GeForce GTX 900 and GTX 10 cards and the TITAN V, NVIDIA 580.196.11, and OpenJDK 27.0.1.1 for Blu-ray Java menus, on LibreELEC `master` (13.0 in development, up to 887b8169d290). LibreELEC 13.0 is not a final release yet.
 
 ## Why the screen says "LibreELEC Hades"
 
@@ -196,6 +196,7 @@ LibreELEC Hades is built on LibreELEC and Kodi, and on the work of many people. 
 - LibreELEC's build system is under the GNU General Public License, version 2; each patch has the license of the program it changes. Kodi is GPL-2.0-or-later, and so is the code that this build adds to it. As LibreELEC builds it, Kodi is linked with the Samba client (GPL-3.0-or-later), FFmpeg built under version 3 of the GPL and OpenSSL (Apache-2.0), so the Kodi built here is distributed under GPL-3.0-or-later. The upscalers are LGPL-3.0-or-later (RAVU, FSRCNNX), GPL-3.0 (AiUpscale) and MIT (ArtCNN, ACNet), with their license texts beside them.
 - The NVIDIA user-space libraries and firmware, and the closed core of the kernel module of driver 580, are proprietary and come under the NVIDIA Driver License Agreement. Some firmware files for other hardware have their own licenses.
 - The complete source of a build is this repository at the commit named in `BUILD_ID` in `/etc/os-release` of the running system, plus the source archives that its recipes name. [NOTICE.md](NOTICE.md) has the license of each part, the trademarks and how to obtain the source, and LibreELEC's own README is kept as [README.LibreELEC.md](README.LibreELEC.md).
+- The changes that LibreELEC Hades makes to Kodi are also published as a branch of Kodi, with one commit for each change and its reason: [hadesdevls/xbmc, branch `hades-2.0`](https://github.com/hadesdevls/xbmc/tree/hades-2.0).
 
 There is no warranty of any kind. You use this at your own risk.
 
