@@ -1,0 +1,1490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:50:31 +0000
+Subject: [PATCH] [Hades][windowing/gbm] Send the menus in HDR10, by choice
+
+An HDR10 video started from Kodi's menus switches the TV from SDR to
+HDR10, and back when it ends: on many TVs a moment of black and a change
+of picture mode, twice for every video. "HDR10 for the menus" (off by
+default, under "Use HDR display capabilities", next to "Play HDR videos
+as SDR") sends the menus in HDR10 while no video plays, so that an HDR10
+video starts and ends without the TV changing its mode.
+
+The GUI is composed into PQ in BT.2020 by the composite Kodi already uses
+over HDR video, at the white of "GUI and subtitle brightness in HDR" and
+with its tone curve, over black. The display is told HDR10 with static
+metadata that describe that picture and nothing measured: a mastering
+display with the primaries of BT.709 and D65, that white as its peak (at
+least 100 cd/m2) and 0.0001 cd/m2 as its black, and MaxCLL and MaxFALL
+at that white; they follow the white when it is changed
+(Hdr10Menus.h, MetadataOf()).
+
+A video that goes out in HDR10 (HDR10 or HDR10+; not sent as SDR, not
+3D, not through native Dolby Vision output) takes the output over from
+the menus where its output is set up: the display is told its metadata
+in place of theirs, with no change of EOTF. At its end the output is
+handed back the same way. Any other video ends the menus before its
+output is set up, exactly as without the setting, and they come back
+once nothing of that video is left on the output.
+
+With "Dolby Vision for the menus" on as well, Dolby Vision comes first.
+The menus go out in HDR10 only where they cannot go out in Dolby Vision
+for a reason that lasts (that setting off, the display, the signal, the
+mode, partial redraws, 3D, not kept, a third failure), never for one that
+passes by itself (a video, what it left, a hot-plug event, a first or
+second failure), so that the TV is not put in HDR10 for a moment before
+Dolby Vision. Where Dolby Vision can go out again, HDR10 ends first.
+Nothing else of Dolby Vision for the menus changes: what it counts as an
+output in use leaves out only the HDR10 menus' own signalling and
+composite.
+
+Fail closed. They start only where Kodi's HDR output is on, HDR10 is not
+sent as SDR, the connector takes HDR_OUTPUT_METADATA and the display
+declares static metadata and PQ, nothing of a video is left on the
+output, a look at the display's modes is not due, the display has had
+3 s to settle after a hot-plug event, and the GUI is drawn whole and in
+2D. They end where the display sleeps, the system wakes, a hot-plug
+event comes, a game plays, the window system ends, or Kodi moves to
+another output: a move asked for by the Monitor setting or by the
+display watch no longer waits for them. A start that fails leaves
+nothing of theirs on the output, and is tried again after 30 s, then
+after 5 minutes, then only once the setting is turned off and on.
+
+As for Dolby Vision for the menus, turning the setting on is kept only
+if the user answers Yes to a question shown once the menus are in HDR10;
+any other answer, or none in 15 s, turns it back off. The reset of the
+settings of Hades turns it off.
+
+The idea comes from CroqueMr.
+
+Checked with a host test of Hdr10Menus.h against tables written out in
+it (every combination of what a start and an end ask, the video that
+takes the output and the end that gives it back, how Dolby Vision for
+the menus gives way, alone and over sequences, the metadata for every
+white and their units as SetHDR() reads them, the waits after a
+failure), a check of the source (the setting, its reset, the order
+after Dolby Vision for the menus, the hooks where a video's output is
+set up and taken down, their end, the question and the strings), 28
+mutants, and a syntax check of every unit that the change reaches. Not
+tried on hardware.
+---
+ .../resources/strings.po                      |  18 +
+ .../resource.language.en_gb/strings.po        |  18 +
+ .../resource.language.es_ar/strings.po        |  18 +
+ .../resource.language.es_es/strings.po        |  18 +
+ .../resource.language.es_mx/strings.po        |  18 +
+ system/settings/settings.xml                  |  23 +
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   3 +
+ xbmc/windowing/gbm/CMakeLists.txt             |   1 +
+ xbmc/windowing/gbm/Hdr10Menus.h               | 336 ++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  21 +-
+ xbmc/windowing/gbm/WinSystemGbm.h             |  10 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 580 +++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  66 +-
+ 14 files changed, 1125 insertions(+), 6 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/Hdr10Menus.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 5968980fb447ae1075db474bfd4e70c1f87fa958..dbb2f621b007283aa80448dc450fe3ea38c5322f 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30273,6 +30273,24 @@ msgctxt "#63921"
+ msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
+ msgstr ""
+ 
++#. Hades: label of the setting "videoscreen.hadeshdr10menus", and title of the question to keep it; translated in Estuary (#57863)
++#: system/settings/settings.xml
++msgctxt "#63922"
++msgid "HDR10 for the menus"
++msgstr ""
++
++#. Hades: help of the setting "videoscreen.hadeshdr10menus"; translated in Estuary (#57864)
++#: system/settings/settings.xml
++msgctxt "#63923"
++msgid "Keeps the TV in HDR10 while the menus are on screen, so that an HDR10 or HDR10+ video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HLG, 3D, Dolby Vision that the TV receives as Dolby Vision, or HDR10 that you chose to play as SDR) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its HDR picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. If 'Dolby Vision for the menus' is on too, the menus go out in Dolby Vision wherever they can, and in HDR10 only where they cannot. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself. Shown for a display that takes HDR, and for any display at the Expert level. Off by default."
++msgstr ""
++
++#. Hades: the question to keep "HDR10 for the menus" once it was turned on ({0}: the seconds left); translated in Estuary (#57865)
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++msgctxt "#63924"
++msgid "HDR10 for the menus is on. If the picture is right, choose Yes to keep it. Otherwise it goes back to Off by itself in {0} seconds."
++msgstr ""
++
+ #. Hades: help of setting "videoscreen.hadesdvllcurve" (its label is #59844); translated in Estuary (#64200)
+ #: system/settings/settings.xml
+ msgctxt "#64100"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index e340515f1258a6dede44200fd1539ce631beee5b..05a26c8de35c9642cb1c8788d36a47e35781db70 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4147,6 +4147,24 @@ msgctxt "#57862"
+ msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadeshdr10menus", and title of the question to keep it; the core string #63922
++msgctxt "#57863"
++msgid "HDR10 for the menus"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadeshdr10menus"; the core string #63923
++msgctxt "#57864"
++msgid "Keeps the TV in HDR10 while the menus are on screen, so that an HDR10 or HDR10+ video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HLG, 3D, Dolby Vision that the TV receives as Dolby Vision, or HDR10 that you chose to play as SDR) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its HDR picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. If 'Dolby Vision for the menus' is on too, the menus go out in Dolby Vision wherever they can, and in HDR10 only where they cannot. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself. Shown for a display that takes HDR, and for any display at the Expert level. Off by default."
++msgstr ""
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades, the question to keep "HDR10 for the menus" ({0}: the seconds left); the core string #63924
++msgctxt "#57865"
++msgid "HDR10 for the menus is on. If the picture is right, choose Yes to keep it. Otherwise it goes back to Off by itself in {0} seconds."
++msgstr ""
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 755834cfb94ef29c25c61fee6d7db1f5f2d616a3..d51b467db7ae819bf386b720c9df14c5bb7973c3 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3900,6 +3900,24 @@ msgctxt "#57862"
+ msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
+ msgstr "Las gráficas NVIDIA no le dicen a la tele cómo va barrida la imagen, y una tele con el sobrebarrido en automático puede entonces cortar los bordes y agrandar el resto. Activado: toda imagen sale marcada como sin sobrebarrido, como la mandan las gráficas Intel y AMD, para que la tele la muestre entera. Con Dolby Vision se hace siempre. Desactivado por omisión: si ajustaste el sobrebarrido de Kodi para una tele que corta los bordes, verías un borde negro. Con esto activado, la pantalla se pone en negro un momento al iniciar Kodi y al cambiarlo."
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadeshdr10menus", and title of the question to keep it; the core string #63922
++msgctxt "#57863"
++msgid "HDR10 for the menus"
++msgstr "HDR10 para los menús"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadeshdr10menus"; the core string #63923
++msgctxt "#57864"
++msgid "Keeps the TV in HDR10 while the menus are on screen, so that an HDR10 or HDR10+ video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HLG, 3D, Dolby Vision that the TV receives as Dolby Vision, or HDR10 that you chose to play as SDR) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its HDR picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. If 'Dolby Vision for the menus' is on too, the menus go out in Dolby Vision wherever they can, and in HDR10 only where they cannot. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself. Shown for a display that takes HDR, and for any display at the Expert level. Off by default."
++msgstr "Mantiene la tele en HDR10 mientras se ven los menús, de modo que un video HDR10 o HDR10+ empieza, y vuelve a los menús, sin que la tele cambie su modo de imagen. Cualquier otro video (SDR, HLG, 3D, Dolby Vision que la tele recibe como Dolby Vision, o HDR10 que elegiste reproducir como SDR) hace que la tele cambie una vez más al empezar y otra al terminar. Los menús se envían con un brillo fijo (el blanco de 'Brillo de la interfaz y los subtítulos en HDR') y la tele los muestra en su modo de imagen HDR, que puede verse distinto del SDR. Mientras cambian los menús, el chip gráfico convierte cada fotograma. Si 'Dolby Vision para los menús' también está activado, los menús salen en Dolby Vision donde pueden, y en HDR10 solo donde no. Al activarlo, una pregunta te pide confirmar que la imagen se ve bien; si no respondés Sí en 15 segundos vuelve a desactivado por sí solo. Se muestra para una pantalla con HDR, y para cualquier pantalla en el nivel Experto. Viene desactivado."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades, the question to keep "HDR10 for the menus" ({0}: the seconds left); the core string #63924
++msgctxt "#57865"
++msgid "HDR10 for the menus is on. If the picture is right, choose Yes to keep it. Otherwise it goes back to Off by itself in {0} seconds."
++msgstr "HDR10 para los menús está activado. Si la imagen se ve bien, elegí Sí para mantenerlo. Si no, vuelve a desactivado por sí solo en {0} segundos."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index e57028ae846fb03066df12b8e448b623611a5c0a..80481f259b2b7b1bc478b9b14425c5071c50bbf2 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3908,6 +3908,24 @@ msgctxt "#57862"
+ msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
+ msgstr "Las gráficas NVIDIA no le dicen a la tele cómo va barrida la imagen, y una tele con el sobrebarrido en automático puede entonces cortar los bordes y agrandar el resto. Activado: toda imagen sale marcada como sin sobrebarrido, como la mandan las gráficas Intel y AMD, para que la tele la muestre entera. Con Dolby Vision se hace siempre. Desactivado por omisión: si ajustaste el sobrebarrido de Kodi para una tele que corta los bordes, verías un borde negro. Con esto activado, la pantalla se pone en negro un momento al iniciar Kodi y al cambiarlo."
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadeshdr10menus", and title of the question to keep it; the core string #63922
++msgctxt "#57863"
++msgid "HDR10 for the menus"
++msgstr "HDR10 para los menús"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadeshdr10menus"; the core string #63923
++msgctxt "#57864"
++msgid "Keeps the TV in HDR10 while the menus are on screen, so that an HDR10 or HDR10+ video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HLG, 3D, Dolby Vision that the TV receives as Dolby Vision, or HDR10 that you chose to play as SDR) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its HDR picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. If 'Dolby Vision for the menus' is on too, the menus go out in Dolby Vision wherever they can, and in HDR10 only where they cannot. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself. Shown for a display that takes HDR, and for any display at the Expert level. Off by default."
++msgstr "Mantiene la tele en HDR10 mientras se ven los menús, de modo que un vídeo HDR10 o HDR10+ empieza, y vuelve a los menús, sin que la tele cambie su modo de imagen. Cualquier otro vídeo (SDR, HLG, 3D, Dolby Vision que la tele recibe como Dolby Vision, o HDR10 que elegiste reproducir como SDR) hace que la tele cambie una vez más al empezar y otra al terminar. Los menús se envían con un brillo fijo (el blanco de 'Brillo de la interfaz y los subtítulos en HDR') y la tele los muestra en su modo de imagen HDR, que puede verse distinto del SDR. Mientras cambian los menús, el chip gráfico convierte cada fotograma. Si 'Dolby Vision para los menús' también está activado, los menús salen en Dolby Vision donde pueden, y en HDR10 solo donde no. Al activarlo, una pregunta te pide confirmar que la imagen se ve bien; si no respondes Sí en 15 segundos vuelve a desactivado por sí solo. Se muestra para una pantalla con HDR, y para cualquier pantalla en el nivel Experto. Viene desactivado."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades, the question to keep "HDR10 for the menus" ({0}: the seconds left); the core string #63924
++msgctxt "#57865"
++msgid "HDR10 for the menus is on. If the picture is right, choose Yes to keep it. Otherwise it goes back to Off by itself in {0} seconds."
++msgstr "HDR10 para los menús está activado. Si la imagen se ve bien, elige Sí para mantenerlo. Si no, vuelve a desactivado por sí solo en {0} segundos."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 7ff24ca5b49cc2daced5696a30ed72093c9fa7d9..5e61a158c7235ab1363dcc4d6d5ebb48332af658 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3908,6 +3908,24 @@ msgctxt "#57862"
+ msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
+ msgstr "Las gráficas NVIDIA no le dicen a la tele cómo va barrida la imagen, y una tele con el sobrebarrido en automático puede entonces cortar los bordes y agrandar el resto. Activado: toda imagen sale marcada como sin sobrebarrido, como la mandan las gráficas Intel y AMD, para que la tele la muestre entera. Con Dolby Vision se hace siempre. Desactivado por omisión: si ajustaste el sobrebarrido de Kodi para una tele que corta los bordes, verías un borde negro. Con esto activado, la pantalla se pone en negro un momento al iniciar Kodi y al cambiarlo."
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadeshdr10menus", and title of the question to keep it; the core string #63922
++msgctxt "#57863"
++msgid "HDR10 for the menus"
++msgstr "HDR10 para los menús"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadeshdr10menus"; the core string #63923
++msgctxt "#57864"
++msgid "Keeps the TV in HDR10 while the menus are on screen, so that an HDR10 or HDR10+ video starts, and goes back to the menus, without the TV switching its picture mode. Any other video (SDR, HLG, 3D, Dolby Vision that the TV receives as Dolby Vision, or HDR10 that you chose to play as SDR) makes the TV switch once more at its start and once more at its end. The menus are sent at a fixed brightness (the white of 'GUI and subtitle brightness in HDR') and the TV shows them in its HDR picture mode, which may look different from its SDR one. While the menus change, the graphics chip converts each frame. If 'Dolby Vision for the menus' is on too, the menus go out in Dolby Vision wherever they can, and in HDR10 only where they cannot. When you turn it on, a question asks you to confirm that the picture is right; unless you answer Yes within 15 seconds it goes back to Off by itself. Shown for a display that takes HDR, and for any display at the Expert level. Off by default."
++msgstr "Mantiene la tele en HDR10 mientras se ven los menús, de modo que un video HDR10 o HDR10+ empieza, y vuelve a los menús, sin que la tele cambie su modo de imagen. Cualquier otro video (SDR, HLG, 3D, Dolby Vision que la tele recibe como Dolby Vision, o HDR10 que elegiste reproducir como SDR) hace que la tele cambie una vez más al empezar y otra al terminar. Los menús se envían con un brillo fijo (el blanco de 'Brillo de la interfaz y los subtítulos en HDR') y la tele los muestra en su modo de imagen HDR, que puede verse distinto del SDR. Mientras cambian los menús, el chip gráfico convierte cada fotograma. Si 'Dolby Vision para los menús' también está activado, los menús salen en Dolby Vision donde pueden, y en HDR10 solo donde no. Al activarlo, una pregunta te pide confirmar que la imagen se ve bien; si no respondes Sí en 15 segundos vuelve a desactivado por sí solo. Se muestra para una pantalla con HDR, y para cualquier pantalla en el nivel Experto. Viene desactivado."
++
++#: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++#. Hades, the question to keep "HDR10 for the menus" ({0}: the seconds left); the core string #63924
++msgctxt "#57865"
++msgid "HDR10 for the menus is on. If the picture is right, choose Yes to keep it. Otherwise it goes back to Off by itself in {0} seconds."
++msgstr "HDR10 para los menús está activado. Si la imagen se ve bien, elige Sí para mantenerlo. Si no, vuelve a desactivado por sí solo en {0} segundos."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 275618a218908530d4930b54f3abf92f0da65305..3bd1442f09083f6d027424fb2ee28ccb1e82c3bb 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -5123,6 +5123,29 @@
+         </constraints>
+         <control type="spinner" format="string" />
+       </setting>
++      <!-- Hades: the menus sent in HDR10 while no video plays, so that an HDR10 video starts and ends without the TV
++           switching its picture mode (xbmc/windowing/gbm/Hdr10Menus.h); off by default, and kept only if the user
++           says yes once they show; greyed out while Kodi's HDR output is off -->
++      <setting id="videoscreen.hadeshdr10menus" parent="winsystem.ishdrdisplay" type="boolean" label="63922" help="63923">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <dependencies>
++          <dependency type="visible">
++            <or>
++              <condition on="property" name="ishdrdisplay" />
++              <condition on="property" name="hadesexpertlevel" />
++            </or>
++          </dependency>
++          <dependency type="enable" setting="winsystem.ishdrdisplay">true</dependency>
++        </dependencies>
++        <level>2</level>
++        <default>false</default>
++        <control type="toggle" />
++      </setting>
+       </group>
+       <!-- Hades (2.0): HDR10 and HDR10+ adapted to the display by Hades, from the category Dolby Vision, where they
+            were up to 1.3.2 (the peak and the black of the display are those of "Adapt Dolby Vision to my display"
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 1106e3c65d301316e6325a9872026135d8b6aebf..e01539400679c1f9aca5784d469e46ab9fc6b061 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -410,6 +410,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoplayer.hadesbrightnessgraph",
+     // System > HDR
+     "videoscreen.hadeshdrassdr",
++    "videoscreen.hadeshdr10menus",
+     "videoscreen.hadesdvsdrtarget",
+     "videoscreen.hadesdvsdrwhite",
+     "videoscreen.hadesdvsdrgamma",
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 7a252dd26bae1862cb7b17c3e66ee82ca9a493ac..bb26b95378a7c52df2d36ad3da45525b82770eac 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -977,6 +977,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // "underscanned" in the AVI InfoFrame of every picture (NVIDIA): label, help
+   if (labelId == 63920 || labelId == 63921)
+     return CGUIUtils::GetHadesString(labelId, 57861 + (labelId - 63920));
++  // HDR10 for the menus: label, help
++  if (labelId == 63922 || labelId == 63923)
++    return CGUIUtils::GetHadesString(labelId, 57863 + (labelId - 63922));
+   // native output, and Dolby Vision as HDR10 mapped to the display: labels, help, values
+   if (labelId >= 59830 && labelId <= 59847)
+     return CGUIUtils::GetHadesString(labelId, 51770 + (labelId - 59830));
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index f015437d74e14f446a80d72d5628b6ea2f51166a..1b29a6342560f8af901165518d40bdae3a947657 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -36,6 +36,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+                       WholeBuffer.h
+                       DeepColourLock.h
+                       AviUnderscan.h
++                      Hdr10Menus.h
+                       HdrMoreBits.h
+                       DVEngineSettings.h
+                       DVPathChoice.h)
+diff --git a/xbmc/windowing/gbm/Hdr10Menus.h b/xbmc/windowing/gbm/Hdr10Menus.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1a101c0aa213ea44557dc72c3b86345805719de
+--- /dev/null
++++ b/xbmc/windowing/gbm/Hdr10Menus.h
+@@ -0,0 +1,336 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "DVMenus.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <optional>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++
++/*!
++ * \brief Hades: HDR10 for the menus (videoscreen.hadeshdr10menus, off by default)
++ *
++ * While no video plays, Kodi's GUI goes out in HDR10: each frame is the GUI made PQ in BT.2020 at the white of
++ * "GUI and subtitle brightness in HDR", with its tone curve (the LUTs that compose it over HDR video), over black,
++ * and the display is told HDR10 with static metadata that describe that picture (MetadataOf()). A video that goes
++ * out in HDR10 (PQ with HDR signalling: HDR10 and HDR10+; not as SDR, not 3D, not through native Dolby Vision
++ * output) takes the output over from them (VideoTakes()): the display is told the video's metadata in place of
++ * theirs, and the TV keeps its picture mode; at the video's end the output comes back to them the same way
++ * (AfterVideo()). Any other video ends them before its output is set up, and they come back after it, once
++ * nothing is left of it on the output: two changes of the TV's picture mode more for such a video, as with Dolby
++ * Vision for the menus. That is why it is a setting.
++ *
++ * With Dolby Vision for the menus (videoscreen.hadesdvmenus) on as well, Dolby Vision comes first: the menus go
++ * out in HDR10 only where they cannot go out in Dolby Vision for a reason that lasts (GivesWay()), never for one
++ * that passes by itself, so that the TV does not go into HDR10 for a moment before it goes into Dolby Vision; and
++ * where they can go out in Dolby Vision again, HDR10 ends first. What Dolby Vision for the menus does is not
++ * changed by this setting.
++ *
++ * Turning the setting on is kept only if the user says so, as for Dolby Vision for the menus (CDVMenusKeep, with
++ * one signal); a setting that is on when Kodi starts is not asked about.
++ *
++ * This class decides only, with nothing of Kodi in it, so that it can be tested by itself. Fail closed: anything
++ * that is not known to be right keeps the ordinary output (SDR menus, as without the setting).
++ */
++class CHdr10Menus
++{
++public:
++  //! the setting (named here rather than in Settings.h: only the window system of GBM reads it)
++  static constexpr const char* SETTING = "videoscreen.hadeshdr10menus";
++
++  //! Why the menus do not go out in HDR10 (NONE: they can), in the order Start() asks
++  enum class Why
++  {
++    NONE,
++    SETTING, //!< the setting is off
++    HDR_OFF, //!< Kodi's HDR output is turned off ("Use HDR display capabilities")
++    AS_SDR, //!< HDR10 videos are sent as SDR ("Play HDR videos as SDR"): a video would switch the TV anyway
++    DOLBY_VISION, //!< the menus go out in Dolby Vision, or are to (GivesWay())
++    VIDEO, //!< a video or a game plays, or one opens
++    ASLEEP, //!< the display is put to sleep, or the system has just woke
++    LOOK, //!< a hot-plug event of the display came less than SETTLE_MS ago
++    BUSY, //!< the output carries more than the menus (what a video left, native output, a change of mode held...)
++    REGIONS, //!< advancedsettings.xml asks for partial redraws (algorithmdirtyregions 1 or 2)
++    STEREO, //!< the GUI is drawn in stereoscopic 3D
++    DISPLAY, //!< the display does not declare HDR10 (static metadata, PQ), or the output cannot tell it
++    FAILED, //!< they failed, and the wait before they are tried again is not over
++  };
++
++  struct State
++  {
++    bool setting = false;
++    bool hdrOn = false; //!< Kodi's HDR output is on
++    bool asSdr = false; //!< an HDR10 picture would be sent as SDR
++    bool dolbyVision = false; //!< Dolby Vision for the menus holds the output, or does not give way (GivesWay())
++    bool video = false;
++    bool busy = false;
++    bool asleep = false;
++    bool settled = true; //!< no hot-plug event of the display in the last SETTLE_MS
++    bool regions = false;
++    bool stereo = false;
++    //! the connector takes HDR_OUTPUT_METADATA, and the display declares static metadata of type 1 and PQ
++    bool display = false;
++  };
++
++  //! how long a display that sent a hot-plug event is left to settle before they start
++  static constexpr int64_t SETTLE_MS = 3000;
++
++  //! Whether they may start now (asked while they are off), and else the first reason
++  static Why Start(const State& s, bool waiting)
++  {
++    if (!s.setting)
++      return Why::SETTING;
++    if (!s.hdrOn)
++      return Why::HDR_OFF;
++    if (s.asSdr)
++      return Why::AS_SDR;
++    if (s.dolbyVision)
++      return Why::DOLBY_VISION;
++    if (s.video)
++      return Why::VIDEO;
++    if (s.asleep)
++      return Why::ASLEEP;
++    if (!s.settled)
++      return Why::LOOK;
++    if (s.busy)
++      return Why::BUSY;
++    if (s.regions)
++      return Why::REGIONS;
++    if (s.stereo)
++      return Why::STEREO;
++    if (!s.display)
++      return Why::DISPLAY;
++    if (waiting)
++      return Why::FAILED;
++    return Why::NONE;
++  }
++
++  /*!
++   * \brief What ends them while they go out (asked with every frame, cheaply): the setting, Kodi's HDR output
++   *        turned off, HDR10 sent as SDR, the display put to sleep, a hot-plug event (the display may be another
++   *        one: they start again once it has settled), a game, the GUI in 3D. A video's own output is handled
++   *        where it is set up (VideoTakes()), and Dolby Vision for the menus ends them itself where it can go out.
++   * \param hotplug a hot-plug event came since they started
++   * \param game a game plays (RetroPlayer draws it as GUI)
++   */
++  static Why Stays(const State& s, bool hotplug, bool game)
++  {
++    if (!s.setting)
++      return Why::SETTING;
++    if (!s.hdrOn)
++      return Why::HDR_OFF;
++    if (s.asSdr)
++      return Why::AS_SDR;
++    if (s.asleep)
++      return Why::ASLEEP;
++    if (hotplug)
++      return Why::LOOK;
++    if (game)
++      return Why::VIDEO;
++    if (s.stereo)
++      return Why::STEREO;
++    return Why::NONE;
++  }
++
++  /*!
++   * \brief Whether a video whose output is set up while they go out takes the output over from them, with
++   *        nothing restored and the TV in its picture mode (else they end first, and its output is set up from
++   *        SDR, as without the setting): a picture of PQ that goes out with HDR signalling, not as SDR, not 3D,
++   *        and not drawn for native Dolby Vision output (Dolby Vision, or HDR over its tunnel).
++   */
++  static bool VideoTakes(bool pq, bool asSdr, bool native, bool stereo)
++  {
++    return pq && !asSdr && !native && !stereo;
++  }
++
++  struct After
++  {
++    bool setting = false;
++    bool hdrOn = false;
++    bool asSdr = false;
++    bool dolbyVision = false; //!< as in State: Dolby Vision for the menus does not give way
++    bool signalled = false; //!< the video went out in HDR10: its picture of PQ was told to the display
++    bool composite = false; //!< the GUI is composed into PQ, which they keep
++    bool native = false; //!< native Dolby Vision output holds the output
++    bool asleep = false;
++    bool regions = false;
++    bool stereo = false;
++    bool hotplug = false; //!< a hot-plug event came during the video
++    bool display = false; //!< as in State
++  };
++
++  //! Whether a video that went out in HDR10 and ends hands the output back to them, instead of restoring SDR
++  static bool AfterVideo(const After& a, bool waiting)
++  {
++    return a.setting && a.hdrOn && !a.asSdr && !a.dolbyVision && a.signalled && a.composite && !a.native &&
++           !a.asleep && !a.regions && !a.stereo && !a.hotplug && a.display && !waiting;
++  }
++
++  /*!
++   * \brief Whether the reason why the menus do not go out in Dolby Vision (CDVMenus::Start(), asked by
++   *        Dolby Vision for the menus twice a second) lets them go out in HDR10: one that lasts does (its setting
++   *        is off, native output is turned off or disabled, the signal, the mode, the display, partial redraws,
++   *        the GUI in 3D, the user did not keep them in this signal, or they failed a third time); NONE (they go
++   *        out in Dolby Vision, or can now) does not. One that passes by itself (a video, what it left, the display
++   *        asleep or looked at again, the wait after a first or a second failure) says nothing new: the answer
++   *        before it stays.
++   */
++  static std::optional<bool> GivesWay(CDVMenus::Why why, unsigned int failures)
++  {
++    using DV = CDVMenus::Why;
++    switch (why)
++    {
++      case DV::NONE:
++        return false;
++      case DV::VIDEO:
++      case DV::BUSY:
++      case DV::ASLEEP:
++      case DV::LOOK:
++        return std::nullopt;
++      case DV::FAILED:
++        return failures >= 3 ? std::optional<bool>(true) : std::nullopt;
++      default:
++        return true;
++    }
++  }
++
++  /*!
++   * \brief The static metadata that the display is told with them (CTA-861.3 type 1, as Kodi tells a video's):
++   *        what the picture is, and nothing measured. Its colours are those of the GUI, sRGB drawn in BT.709 and
++   *        carried in BT.2020: the mastering display has the primaries of BT.709 and the white point D65. Its
++   *        white is the GUI's (whitePercent of 203 cd/m2, BT.2408), and nothing in it is brighter: MaxCLL is
++   *        that white, and so is MaxFALL (a frame of the GUI may be white all over). The peak of the mastering
++   *        display is that white, at least 100 cd/m2, and its black 0.0001 cd/m2: the source display of Dolby
++   *        Vision for the menus (dvbridge_graphics.h: PQ codes 2081 and 7).
++   * \param whitePercent "GUI and subtitle brightness in HDR" (25 to 300 %), as the composite uses it
++   */
++  struct Metadata
++  {
++    //! red, green, blue (x, y), in units of 0.00002
++    std::array<std::array<uint16_t, 2>, 3> primaries{};
++    std::array<uint16_t, 2> whitePoint{}; //!< (x, y), in units of 0.00002
++    uint16_t maxLuminance = 0; //!< cd/m2
++    uint16_t minLuminance = 0; //!< 0.0001 cd/m2
++    uint16_t maxCll = 0; //!< cd/m2
++    uint16_t maxFall = 0; //!< cd/m2
++  };
++  static constexpr int WHITE_MIN = 25;
++  static constexpr int WHITE_MAX = 300;
++  static Metadata MetadataOf(int whitePercent)
++  {
++    const int percent = std::clamp(whitePercent, WHITE_MIN, WHITE_MAX);
++    const auto white = static_cast<uint16_t>(std::lround(2.03 * percent));
++    Metadata m;
++    m.primaries = {{{32000, 16500}, {15000, 30000}, {7500, 3000}}};
++    m.whitePoint = {15635, 16450};
++    m.maxLuminance = std::max<uint16_t>(white, 100);
++    m.minLuminance = 1;
++    m.maxCll = white;
++    m.maxFall = white;
++    return m;
++  }
++
++  //! The wait after a failure: 30 s after the first, 5 minutes after the second; after the third, until the
++  //! setting is turned off and on again, or Kodi starts again (Forgive()), as for Dolby Vision for the menus
++  static constexpr int64_t FIRST_WAIT_MS = CDVMenus::FIRST_WAIT_MS;
++  static constexpr int64_t SECOND_WAIT_MS = CDVMenus::SECOND_WAIT_MS;
++  void Failed(int64_t nowMs)
++  {
++    m_failures++;
++    m_failedAt = nowMs;
++  }
++  bool Waiting(int64_t nowMs) const
++  {
++    if (m_failures == 0)
++      return false;
++    if (m_failures >= 3)
++      return true;
++    const int64_t wait = m_failures == 1 ? FIRST_WAIT_MS : SECOND_WAIT_MS;
++    return nowMs - m_failedAt < wait;
++  }
++  void Forgive() { m_failures = 0; }
++  unsigned int Failures() const { return m_failures; }
++
++  //! A reason is told in the log when it is another one than the last told (NONE included: it is told that they
++  //! start)
++  bool Tell(Why why)
++  {
++    if (m_told == why && m_toldOnce)
++      return false;
++    m_told = why;
++    m_toldOnce = true;
++    return true;
++  }
++  void TellAgain() { m_toldOnce = false; }
++
++  //! a reason that lasts is told as information; one that passes by itself, only for debugging
++  static bool Lasts(Why why)
++  {
++    return why != Why::NONE && why != Why::SETTING && why != Why::DOLBY_VISION && why != Why::VIDEO &&
++           why != Why::ASLEEP && why != Why::LOOK && why != Why::BUSY;
++  }
++
++  static const char* Text(Why why)
++  {
++    switch (why)
++    {
++      case Why::NONE:
++        return "they can";
++      case Why::SETTING:
++        return "the setting is off";
++      case Why::HDR_OFF:
++        return "Kodi's HDR output is turned off (\"Use HDR display capabilities\")";
++      case Why::AS_SDR:
++        return "HDR10 videos are sent as SDR (\"Play HDR videos as SDR\"), so a video would switch the TV anyway";
++      case Why::DOLBY_VISION:
++        return "the menus go out in Dolby Vision, or are about to (Dolby Vision for the menus comes first)";
++      case Why::VIDEO:
++        return "a video or a game plays, or one opens";
++      case Why::ASLEEP:
++        return "the display is put to sleep, or the system has just woken";
++      case Why::LOOK:
++        return "the display sent a hot-plug event: it is left to settle first";
++      case Why::BUSY:
++        return "the output still carries what a video left (HDR signalling, native output, a change of mode "
++               "that waits)";
++      case Why::REGIONS:
++        return "advancedsettings.xml asks for partial redraws of the GUI (algorithmdirtyregions 1 or 2), "
++               "which a composed GUI cannot take";
++      case Why::STEREO:
++        return "the GUI is drawn in stereoscopic 3D";
++      case Why::DISPLAY:
++        return "the display does not declare HDR10 (static metadata with PQ), or its connector cannot be told "
++               "HDR metadata";
++      case Why::FAILED:
++        return "they failed, and are tried again later (after 30 s, then after 5 minutes, then when the "
++               "setting is turned off and on or Kodi starts again)";
++    }
++    return "";
++  }
++
++private:
++  unsigned int m_failures = 0;
++  int64_t m_failedAt = 0;
++  Why m_told = Why::NONE;
++  bool m_toldOnce = false;
++};
++
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 055de4deb2d0980df24ca429faab819b235090ed..6d9d1b0158349c9e4ffc86c0903c1efdbad2b238 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -5031,7 +5031,8 @@ CWinSystemBase::ScreenChange CWinSystemGbm::ChangeScreen(const std::string& scre
+   }
+ 
+   // Never under something that plays, nor while the output carries more than the interface
+-  if (playing || OutputMoveBlocked())
++  // (Hades: HDR10 for the menus is the interface: it leaves the output first, OutputMoveBlockedForMove())
++  if (playing || OutputMoveBlockedForMove())
+     return refuse(playing);
+ 
+   CDRMConnector* const from = m_DRM->GetConnector();
+@@ -5170,7 +5171,8 @@ DRMLiveMove CWinSystemGbm::MoveForDisplayWatch(const std::string& output,
+     why = "a video plays";
+   else if (player && player->IsPlaying() && !asked)
+     why = "something plays, and nobody said to move";
+-  else if (OutputMoveBlocked())
++  // (Hades: HDR10 for the menus is the interface: it leaves the output first, OutputMoveBlockedForMove())
++  else if (OutputMoveBlockedForMove())
+     why = "the output carries more than the interface";
+   if (!why.empty())
+     return DRMLiveMove::NOT_NOW;
+@@ -5504,6 +5506,15 @@ bool CWinSystemGbm::OutputMoveBlocked() const
+   return NativeDVOutputInUse();
+ }
+ 
++bool CWinSystemGbm::OutputMoveBlockedForMove()
++{
++#ifdef HAVE_DVBRIDGE
++  if (OutputMoveBlocked())
++    Hdr10MenusLeave("Kodi moves to another output");
++#endif
++  return OutputMoveBlocked();
++}
++
+ void CWinSystemGbm::VideoSeen()
+ {
+   if (m_displayWatch)
+@@ -8753,6 +8764,12 @@ bool CWinSystemGbm::DVMenusDisplayLooked() const
+          !m_dvEdidUnread;
+ }
+ 
++bool CWinSystemGbm::ModesLookDue() const
++{
++  // (as LookAtModes() finds a look due; RefreshModes() takes the count of the events that it looked for)
++  return (m_displayWatch && m_displayWatch->Hotplugs() != m_modesHotplugs) || GoneLookDue();
++}
++
+ bool CWinSystemGbm::DVMenusLookAtDisplay(int64_t settleMs, bool& another)
+ {
+   another = false;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 3eb9bc5789e05a2990fa560c1d24ed4d2a3429b6..8ce9868f106e4896f8fa093a18ca8f3484d7bc6f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -859,6 +859,10 @@ protected:
+   //! signalling, a change of mode that waits, native Dolby Vision or what is left of it): Kodi does
+   //! not move to another output under it (ChangeScreen())
+   virtual bool OutputMoveBlocked() const;
++  //! \brief Hades: the same, for a move to another output that nothing playing stands in the way of
++  //! (ChangeScreen(), MoveForDisplayWatch(); on the thread that draws): HDR10 for the menus, which is the
++  //! interface, leaves the output first (Hdr10MenusLeave()), and comes back by itself where it may
++  bool OutputMoveBlockedForMove();
+   //! \brief Hades: Kodi moved to another output, and its display is another one
+   virtual void OnOutputMoved() {}
+   //! \brief Hades: the HDMI vendor InfoFrame that the driver has from here to tell the display
+@@ -942,6 +946,9 @@ protected:
+   //! Hades: Dolby Vision for the menus (CWinSystemGbmGLESContext, CDVMenus): ended before the output
+   //! changes under them (the display put to sleep, the system woke), on the render thread
+   virtual void DVMenusStop(const char* why) {}
++  //! Hades: HDR10 for the menus (CWinSystemGbmGLESContext, CHdr10Menus) leaves the output, for a move to another
++  //! one (OutputMoveBlockedForMove()), on the render thread
++  virtual void Hdr10MenusLeave(const char* why) {}
+   //! ... the display is asleep (Hide() until Show()), and when the system last woke
+   std::atomic<bool> m_displayAsleep{false};
+   std::chrono::steady_clock::time_point m_wokeAt{};
+@@ -952,6 +959,9 @@ protected:
+   //! ... looked at, once settleMs have passed since the last hot-plug event (CheckDisplayChange(), under
+   //! m_displayLookLock). Returns whether it was; another: it is connected again or has another EDID
+   bool DVMenusLookAtDisplay(int64_t settleMs, bool& another);
++  //! Hades: a look at the modes of the display is due (LookAtModes()): HDR10 for the menus, whose composite
++  //! stands in its way while they go out (OutputMoveBlocked()), waits for it before it starts
++  bool ModesLookDue() const;
+   //! The last look at the display found it disconnected.
+   bool DisplayDisconnected() const { return m_displayGone.load(); }
+   mutable std::mutex m_dvOutputStatusLock;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 1c139c5005d7544df5e87e929839c243b21cc699..9399bd851208843214da79639090ca4cc207ae39 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -622,6 +622,8 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   LookForAviUnderscan();
+ 
+ #ifdef HAVE_DVBRIDGE
++  // Hades: a frame of the menus in HDR10 is presented (the question to keep them waits for it: CDVMenusKeep)
++  Hdr10MenusPresented(rendered);
+   // Hades: the frame that the render manager chose for this pass, if it chose one (CPresentLag)
+   m_lagFrameNs = TakeChosenFrame();
+   // (Hades: ... and when its sound is played, and when by Kodi's display latency alone)
+@@ -2981,6 +2983,12 @@ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+   // and hands the output back to them turns it off (its teardown), and they keep it
+   if (m_dvMenus && colorTransfer == 0)
+     return m_guiCompositing;
++  // Hades: ... and so do the menus in HDR10 (CHdr10Menus): nothing turns it off while they go out but their
++  // end (Hdr10MenusEnd()); and the renderer of a video that went out in HDR10 and ends gives the output back to
++  // them where they may take it (Hdr10MenusAfterVideo(); its SetHDR() without a picture, which follows, sets
++  // theirs)
++  if (colorTransfer == 0 && (m_hdr10Menus || Hdr10MenusAfterVideo()))
++    return m_guiCompositing;
+ #endif
+   m_guiCompositing = (colorTransfer != 0);
+   // (Hades: told again below where the composite is set up into SDR of BT.2020)
+@@ -3245,6 +3253,8 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+ #ifdef HAVE_DVBRIDGE
+   // Hades: the menus in Dolby Vision start, go on or end, before the GUI of this frame is drawn
+   DVMenusUpdate();
++  // Hades: ... and then the menus in HDR10, which give way to them (CHdr10Menus)
++  Hdr10MenusUpdate();
+ #endif
+   m_guiBackDrawn = false; // (Hades: EndGuiComposite())
+   m_guiFboDrawing = false; // (Hades: CaptureStateBlock())
+@@ -9064,6 +9074,10 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+ {
+   CLog::Log(LOGDEBUG, "DVBridge: output transition picture={} dv_requested={} state_captured={}",
+             picture != nullptr, DVBridgeRequested(picture), m_outputHandover.HoldsOutput());
++  // Hades: the menus in HDR10 (CHdr10Menus): a video that goes out in HDR10 takes the output from them, and any
++  // other one ends them before its output is set up
++  if (picture)
++    Hdr10MenusVideoStarts(*picture);
+   // Hades: whether the output of a video is set up (CDVStartSignal)
+   m_videoOutputUp = picture != nullptr;
+   // Hades: ... and that one is (its first seconds are no steady playback: CLostFrames)
+@@ -10983,8 +10997,13 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)
+   // turned off; and the composition of the GUI over HDR, which the renderer of an HDR video has on)
+   // (and the output that the Dolby Vision signal set up for a video that has not taken it yet:
+   // CDVStartSignal)
+-  s.busy = CWinSystemGbm::OutputMoveBlocked() || m_dvEndDeferred || m_dvMovePending || m_dvHandOver ||
+-           m_dvStartWaits || m_flipOutputOff || m_guiCompositing;
++  // (Hades: not the HDR signalling and the composite of the menus in HDR10, which end before these start,
++  // DVMenusUpdate(); what else may be on the output is asked as without them)
++  const bool hdr10Menus = m_hdr10Menus;
++  s.busy = (hdr10Menus ? m_modeHold.Holding() != CModeChangeHold::Kind::NONE || NativeDVOutputInUse()
++                       : CWinSystemGbm::OutputMoveBlocked()) ||
++           m_dvEndDeferred || m_dvMovePending || m_dvHandOver || m_dvStartWaits || m_flipOutputOff ||
++           (m_guiCompositing && !hdr10Menus);
+   s.looked = DVMenusDisplayLooked();
+   s.window = m_nWidth == DVBRIDGE::TRANSPORT_WIDTH && m_nHeight == DVBRIDGE::TRANSPORT_HEIGHT &&
+              GetOutputBitDepth() == 8 && m_renderableType == EGL_OPENGL_ES3_BIT;
+@@ -11039,6 +11058,8 @@ void CWinSystemGbmGLESContext::DVMenusUpdate()
+     if (m_dvMenusPolicy.Failures())
+       m_dvMenusPolicy.Forgive();
+     m_dvMenusPolicy.TellAgain();
++    // (Hades: ... and the menus may go out in HDR10: CHdr10Menus::GivesWay())
++    m_dvMenusLetHdr10 = true;
+     return;
+   }
+   CDVMenus::State s = DVMenusState(true);
+@@ -11065,6 +11086,15 @@ void CWinSystemGbmGLESContext::DVMenusUpdate()
+     s.possible = SupportsNativeDVOutput();
+     why = CDVMenus::Start(s, waiting);
+   }
++  // Hades: the menus go out in HDR10 only where they cannot go out in Dolby Vision for a reason that lasts
++  // (CHdr10Menus::GivesWay()); where they can, HDR10 ends first, and they start with the next look
++  if (const auto way = CHdr10Menus::GivesWay(why, m_dvMenusPolicy.Failures()))
++    m_dvMenusLetHdr10 = *way;
++  if (why == CDVMenus::Why::NONE && m_hdr10Menus)
++  {
++    Hdr10MenusEnd("the menus can go out in Dolby Vision, which comes first", false);
++    return;
++  }
+   if (why == CDVMenus::Why::NONE)
+   {
+     if (!DVMenusBegin())
+@@ -11446,6 +11476,13 @@ void CWinSystemGbmGLESContext::DVMenusStop(const char* why)
+ {
+   if (m_dvMenus)
+     DVMenusEnd(why, false);
++  // Hades: ... and the menus in HDR10, the same way (CHdr10Menus)
++  Hdr10MenusEnd(why, false);
++}
++
++void CWinSystemGbmGLESContext::Hdr10MenusLeave(const char* why)
++{
++  Hdr10MenusEnd(why, false);
+ }
+ 
+ bool CWinSystemGbmGLESContext::DVMenusPrepare()
+@@ -11856,6 +11893,543 @@ void CWinSystemGbmGLESContext::DVMenusReleaseSdrFbo()
+   m_dvMenusSdrDrawn = 0;
+ }
+ 
++// Hades: HDR10 for the menus (videoscreen.hadeshdr10menus; CHdr10Menus): while no video plays, the GUI composed into
++// PQ over black, as over an HDR video, and the display told HDR10 with static metadata of their own; a video that goes
++// out in HDR10 takes the output from them, and gives it back at its end, with the TV in its picture mode
++namespace
++{
++bool Hdr10MenusSetting()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  return BoolSetting(settings, CHdr10Menus::SETTING, false);
++}
++
++// "Play HDR videos as SDR" as it is now, for an HDR10 picture (the window system reads it again with each video,
++// HdrAsSdr(): a video then decides by what it says)
++bool Hdr10MenusAsSdrSetting()
++{
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  const int setting = settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESHDRASSDR)
++                          ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESHDRASSDR)
++                          : static_cast<int>(DVBRIDGE::HdrAsSdr::NEVER);
++  return DVBRIDGE::HdrAsSdrFor(setting, false, true, false);
++}
++
++// the picture whose HDR signalling and colorimetry the display is told for them: PQ in BT.2020, with the static
++// metadata of CHdr10Menus::MetadataOf() (in the units that SetHDR() converts them from)
++void Hdr10MenusPicture(VideoPicture& picture, int whitePercent, int width, int height)
++{
++  const CHdr10Menus::Metadata m = CHdr10Menus::MetadataOf(whitePercent);
++  picture.color_transfer = AVCOL_TRC_SMPTE2084;
++  picture.color_primaries = AVCOL_PRI_BT2020;
++  picture.m_originalColorPrimaries = AVCOL_PRI_BT2020;
++  picture.color_space = AVCOL_SPC_BT2020_NCL;
++  picture.colorBits = 10;
++  picture.hdrType = StreamHdrType::HDR_TYPE_HDR10;
++  picture.iWidth = width;
++  picture.iHeight = height;
++  picture.hasDisplayMetadata = true;
++  picture.displayMetadata = {};
++  for (size_t i = 0; i < 3; ++i)
++  {
++    picture.displayMetadata.display_primaries[i][0] = av_make_q(m.primaries[i][0], 50000);
++    picture.displayMetadata.display_primaries[i][1] = av_make_q(m.primaries[i][1], 50000);
++  }
++  picture.displayMetadata.white_point[0] = av_make_q(m.whitePoint[0], 50000);
++  picture.displayMetadata.white_point[1] = av_make_q(m.whitePoint[1], 50000);
++  picture.displayMetadata.max_luminance = av_make_q(m.maxLuminance, 1);
++  picture.displayMetadata.min_luminance = av_make_q(m.minLuminance, 10000);
++  picture.displayMetadata.has_primaries = 1;
++  picture.displayMetadata.has_luminance = 1;
++  picture.hasLightMetadata = true;
++  picture.lightMetadata = {};
++  picture.lightMetadata.MaxCLL = m.maxCll;
++  picture.lightMetadata.MaxFALL = m.maxFall;
++}
++} // namespace
++
++CHdr10Menus::State CWinSystemGbmGLESContext::Hdr10MenusState(bool forStart)
++{
++  CHdr10Menus::State s;
++  s.setting = Hdr10MenusSetting();
++  s.hdrOn = IsHDRDisplaySettingEnabled();
++  s.asSdr = Hdr10MenusAsSdrSetting();
++  // (Dolby Vision for the menus comes first: it holds the output, it can go out, or it cannot for now only)
++  s.dolbyVision = m_dvMenus || !m_dvMenusLetHdr10;
++  const auto now = std::chrono::steady_clock::now();
++  s.asleep = m_displayAsleep ||
++             (m_wokeAt != std::chrono::steady_clock::time_point{} && now - m_wokeAt < DV_MENUS_AFTER_WAKE);
++  s.stereo = GetGfxContext().GetStereoMode() != RenderStereoMode::OFF;
++  s.regions = DVMenusPartialRedraws();
++  if (!forStart)
++    return s;
++  const auto& components = CServiceBroker::GetAppComponents();
++  const auto player = components.GetComponent<CApplicationPlayer>();
++  s.video = (player && (player->IsPlayingVideo() || player->IsPlayingGame())) || m_videoOutputUp ||
++            m_dvRendererNative || g_modeChangeOutput != 0;
++  // (what is left of a video on the output: HDR signalling, HDR10+, a change of mode held, native output, the
++  // composite of its GUI, an output that a flip which did not come turned off: OutputMoveBlocked(); and a look at
++  // the modes of the display that is due, which their composite would stand in the way of)
++  s.busy = OutputMoveBlocked() || m_outputHandover.HoldsOutput() || m_dvMenus || ModesLookDue();
++  s.settled = now - m_hdr10MenusHotplugAt >= std::chrono::milliseconds(CHdr10Menus::SETTLE_MS);
++  s.display = Hdr10MenusDisplay();
++  return s;
++}
++
++bool CWinSystemGbmGLESContext::Hdr10MenusDisplay()
++{
++  // (the connector takes HDR_OUTPUT_METADATA and the display declares static metadata of type 1, as Kodi's HDR
++  // output asks, IsHDRDisplay(); and PQ among its transfer functions)
++  const auto info = ShownDisplayInfo();
++  return IsHDRDisplay() && info && info->SupportsEOTF(KODI::UTILS::Eotf::PQ);
++}
++
++void CWinSystemGbmGLESContext::Hdr10MenusUpdate()
++{
++  // (what the renderer of a video that ended asked of them and did not finish, its SetHDR() without a picture:
++  // the composite that it turned off goes, and they start from SDR later)
++  if (std::exchange(m_hdr10MenusBackPending, false))
++  {
++    m_hdr10MenusVideoHdr = false;
++    CLog::Log(LOGINFO, "HDR output: the renderer of the video that ended did not take its HDR signalling away: "
++                       "the menus do not take the output back in HDR10, and the composite of the GUI ends");
++    SetGuiCompositing(0);
++  }
++  m_hdr10MenusBackColour = false;
++  Hdr10MenusKeepStep();
++  const auto now = std::chrono::steady_clock::now();
++  // (a hot-plug event of the device leaves the display to settle before they start)
++  const unsigned int hotplugs = DVMenusHotplugs();
++  if (hotplugs != m_hdr10MenusSeenHotplugs)
++  {
++    m_hdr10MenusSeenHotplugs = hotplugs;
++    m_hdr10MenusHotplugAt = now;
++  }
++  if (m_hdr10Menus)
++  {
++    const auto& components = CServiceBroker::GetAppComponents();
++    const auto player = components.GetComponent<CApplicationPlayer>();
++    const auto why = CHdr10Menus::Stays(Hdr10MenusState(false), hotplugs != m_hdr10MenusHotplugs,
++                                        player && player->IsPlayingGame());
++    if (why != CHdr10Menus::Why::NONE)
++      Hdr10MenusEnd(CHdr10Menus::Text(why), false);
++    // the white of the GUI changed ("GUI and subtitle brightness in HDR"): their metadata follow it, as the
++    // tables of the composite do (BeginGuiComposite())
++    else if (GuiWhiteForOutput() != m_hdr10MenusWhite && !Hdr10MenusSignal())
++      Hdr10MenusEnd("the display could not be told the HDR10 metadata of the new white of the GUI", true);
++    return;
++  }
++  // (while they are off, asked twice a second at most; nothing at all while the setting is off, which is the
++  // default, but that turning it off and on again forgives what failed)
++  if (now - m_hdr10MenusAsked < std::chrono::milliseconds(500))
++    return;
++  m_hdr10MenusAsked = now;
++  if (!Hdr10MenusSetting())
++  {
++    if (m_hdr10MenusPolicy.Failures())
++      m_hdr10MenusPolicy.Forgive();
++    m_hdr10MenusPolicy.TellAgain();
++    return;
++  }
++  const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
++  const auto why = CHdr10Menus::Start(Hdr10MenusState(true), m_hdr10MenusPolicy.Waiting(nowMs));
++  if (why == CHdr10Menus::Why::NONE)
++  {
++    if (!Hdr10MenusBegin())
++    {
++      m_hdr10MenusPolicy.Failed(nowMs);
++      m_hdr10MenusPolicy.TellAgain();
++      CLog::Log(LOGWARNING,
++                "HDR output: the menus could not go out in HDR10 (the display could not be told their HDR "
++                "signalling, or the GUI could not be composed into PQ: the line above says why); they stay as "
++                "they are, and are tried again later");
++    }
++    return;
++  }
++  if (m_hdr10MenusPolicy.Tell(why))
++    CLog::Log(CHdr10Menus::Lasts(why) ? LOGINFO : LOGDEBUG, "HDR output: the menus do not go out in HDR10: {}",
++              CHdr10Menus::Text(why));
++}
++
++bool CWinSystemGbmGLESContext::Hdr10MenusSignal()
++{
++  const int white = GuiWhiteForOutput();
++  VideoPicture picture{};
++  Hdr10MenusPicture(picture, white, m_nWidth, m_nHeight);
++  CWinSystemGbm::SetColorimetry(&picture);
++  // (whether HDR10 goes out as SDR is the setting's for them, CHdr10Menus::State::asSdr: HdrSentAsSdr())
++  m_hdr10MenusSignalling = true;
++  const bool sent = CWinSystemGbm::SetHDR(&picture);
++  m_hdr10MenusSignalling = false;
++  if (!sent)
++    return false;
++  if (white != m_hdr10MenusWhite)
++  {
++    const CHdr10Menus::Metadata m = CHdr10Menus::MetadataOf(white);
++    CLog::Log(LOGINFO,
++              "HDR output: the menus in HDR10 tell the display: mastering display of BT.709 primaries and D65, "
++              "{} cd/m2 at most and 0.0001 at least, MaxCLL {} and MaxFALL {} cd/m2 (the white of the GUI, {} % "
++              "of 203 cd/m2)",
++              m.maxLuminance, m.maxCll, m.maxFall, white);
++  }
++  m_hdr10MenusWhite = white;
++  return true;
++}
++
++bool CWinSystemGbmGLESContext::Hdr10MenusBegin()
++{
++  m_hdr10MenusWhite = 0;
++  if (!Hdr10MenusSignal())
++  {
++    // (nothing of theirs stays queued)
++    CWinSystemGbm::SetHDR(nullptr);
++    CWinSystemGbm::SetColorimetry(nullptr);
++    return false;
++  }
++  if (!SetGuiCompositing(AVCOL_TRC_SMPTE2084))
++  {
++    CWinSystemGbm::SetHDR(nullptr);
++    CWinSystemGbm::SetColorimetry(nullptr);
++    m_hdr10MenusWhite = 0;
++    return false;
++  }
++  m_hdr10Menus = true;
++  m_hdr10MenusShown = false;
++  m_hdr10MenusHotplugs = DVMenusHotplugs();
++  m_hdr10MenusPolicy.Tell(CHdr10Menus::Why::NONE);
++  // a whole frame now, composed
++  if (auto* gui = CServiceBroker::GetGUI())
++    gui->GetWindowManager().MarkDirty();
++  CLog::Log(LOGINFO, "HDR output: the menus go out in HDR10 from the next frame (HDR10 for the menus is on): the "
++                     "GUI composed into PQ in BT.2020, as over an HDR video");
++  return true;
++}
++
++void CWinSystemGbmGLESContext::Hdr10MenusEnd(const char* why, bool failed)
++{
++  if (!m_hdr10Menus)
++    return;
++  m_hdr10Menus = false;
++  m_hdr10MenusBackPending = false;
++  m_hdr10MenusBackColour = false;
++  m_hdr10MenusVideoHdr = false;
++  const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++                         std::chrono::steady_clock::now().time_since_epoch())
++                         .count();
++  if (failed)
++    m_hdr10MenusPolicy.Failed(nowMs);
++  m_hdr10MenusPolicy.TellAgain();
++  CLog::Log(failed ? LOGWARNING : LOGINFO, "HDR output: the menus leave HDR10: {}{}", why,
++            failed ? (m_hdr10MenusPolicy.Failures() >= 3
++                          ? "; not tried again until the setting is turned off and on, or Kodi starts again"
++                          : "; tried again later")
++                   : "");
++  // the ordinary output: the GUI as it is drawn, no HDR signalling, the colorimetry of the interface
++  SetGuiCompositing(0);
++  CWinSystemGbm::SetHDR(nullptr);
++  CWinSystemGbm::SetColorimetry(nullptr);
++  m_hdr10MenusWhite = 0;
++  if (auto* gui = CServiceBroker::GetGUI())
++    gui->GetWindowManager().MarkDirty();
++}
++
++void CWinSystemGbmGLESContext::Hdr10MenusVideoStarts(const VideoPicture& picture)
++{
++  if (!m_hdr10Menus)
++    return;
++  const bool pq = picture.color_transfer == AVCOL_TRC_SMPTE2084;
++  const bool asSdr = pq && HdrSentAsSdr(picture);
++  const bool stereo = KODI::UTILS::STEREO3D::IsStereo(picture.stereoMode);
++  if (CHdr10Menus::VideoTakes(pq, asSdr, m_dvRendererNative, stereo))
++  {
++    // (its renderer sets its own HDR signalling and composite up: SetHDR() tells the display its metadata in
++    // place of theirs, without a change of the EOTF)
++    m_hdr10Menus = false;
++    m_hdr10MenusBackColour = false;
++    m_hdr10MenusHanded = true;
++    CLog::Log(LOGINFO, "HDR output: an HDR10 video takes the output from the menus in HDR10: the display is told "
++                       "its metadata in their place, and the TV keeps its picture mode");
++    return;
++  }
++  Hdr10MenusEnd(!pq                  ? "a video that does not go out in HDR10 starts (SDR or HLG)"
++                : m_dvRendererNative ? "a video goes out through native Dolby Vision output"
++                : stereo             ? "a 3D video starts"
++                                     : "an HDR10 video that is sent as SDR starts",
++                false);
++}
++
++bool CWinSystemGbmGLESContext::Hdr10MenusAfterVideo()
++{
++  if (!m_hdr10MenusVideoHdr)
++    return false;
++  m_hdr10MenusVideoHdr = false;
++  const CHdr10Menus::State s = Hdr10MenusState(false);
++  CHdr10Menus::After a;
++  a.setting = s.setting;
++  a.hdrOn = s.hdrOn;
++  a.asSdr = s.asSdr;
++  a.dolbyVision = s.dolbyVision;
++  a.signalled = true;
++  a.composite = m_guiCompositing && m_compositeShader && !m_compositeSdrWide &&
++                m_compositeTransfer == AVCOL_TRC_SMPTE2084;
++  a.native = m_outputHandover.HoldsOutput();
++  a.asleep = s.asleep;
++  a.regions = s.regions;
++  a.stereo = s.stereo;
++  a.hotplug = DVMenusHotplugs() != m_hdr10MenusVideoHotplugs;
++  a.display = Hdr10MenusDisplay();
++  const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++                         std::chrono::steady_clock::now().time_since_epoch())
++                         .count();
++  if (!CHdr10Menus::AfterVideo(a, m_hdr10MenusPolicy.Waiting(nowMs)))
++    return false;
++  m_hdr10MenusBackPending = true;
++  return true;
++}
++
++void CWinSystemGbmGLESContext::Hdr10MenusPresented(bool rendered)
++{
++  if (!m_hdr10Menus || m_hdr10MenusShown || !rendered)
++    return;
++  m_hdr10MenusShown = true;
++  m_hdr10MenusShownAt = std::chrono::steady_clock::now();
++}
++
++bool CWinSystemGbmGLESContext::SetHDR(const VideoPicture* videoPicture)
++{
++  if (!videoPicture)
++  {
++    // Hades: the renderer of a video that went out in HDR10 ends, and gives the output back to the menus in
++    // HDR10 (Hdr10MenusAfterVideo(), from its SetGuiCompositing() just before): the display is told their
++    // metadata in place of the video's, and the TV keeps its picture mode
++    if (std::exchange(m_hdr10MenusBackPending, false))
++    {
++      m_hdr10Menus = true;
++      m_hdr10MenusShown = false;
++      m_hdr10MenusHotplugs = DVMenusHotplugs();
++      m_hdr10MenusWhite = 0;
++      if (Hdr10MenusSignal())
++      {
++        // (... and its SetColorimetry() without a picture, which follows, keeps theirs)
++        m_hdr10MenusBackColour = true;
++        m_hdr10MenusPolicy.Tell(CHdr10Menus::Why::NONE);
++        CLog::Log(LOGINFO, "HDR output: the video that went out in HDR10 ended: the menus take the output back in "
++                           "HDR10, and the TV keeps its picture mode");
++        if (auto* gui = CServiceBroker::GetGUI())
++          gui->GetWindowManager().MarkDirty();
++        return true;
++      }
++      Hdr10MenusEnd("the display could not be told their HDR10 metadata at the end of the video", true);
++      return false;
++    }
++    // ... anything else that takes the HDR signalling away while they go out (another display, another output):
++    // they end, and their composite with them
++    if (m_hdr10Menus)
++    {
++      Hdr10MenusEnd("the HDR signalling of the output is taken away (another display, or another output)", false);
++      return false;
++    }
++  }
++  else
++  {
++    // (a renderer that turned the composite off and asks for HDR again without having taken it away: the
++    // composite goes, and that renderer sets its own up)
++    if (std::exchange(m_hdr10MenusBackPending, false))
++      SetGuiCompositing(0);
++    Hdr10MenusVideoStarts(*videoPicture);
++  }
++  const bool sent = CWinSystemGbm::SetHDR(videoPicture);
++  // Hades: whether a video's picture of PQ is told to the display now, for the end of that video
++  // (Hdr10MenusAfterVideo()); not one drawn for native output (HDR over the tunnel), whose end is native output's,
++  // nor a 3D one
++  const bool hdr10 = videoPicture && sent && videoPicture->color_transfer == AVCOL_TRC_SMPTE2084;
++  m_hdr10MenusVideoHdr =
++      hdr10 && !m_dvRendererNative && !KODI::UTILS::STEREO3D::IsStereo(videoPicture->stereoMode);
++  if (m_hdr10MenusVideoHdr)
++    m_hdr10MenusVideoHotplugs = DVMenusHotplugs();
++  // ... and a video that took the output from them and does not go out in HDR10 after all: the composite of
++  // their GUI goes (its renderer turns its own on where its HDR is passed through)
++  if (std::exchange(m_hdr10MenusHanded, false) && !hdr10)
++  {
++    CLog::Log(LOGINFO, "HDR output: the video that took the output from the menus in HDR10 does not go out in "
++                       "HDR10: the composite of their GUI ends");
++    SetGuiCompositing(0);
++  }
++  return sent;
++}
++
++void CWinSystemGbmGLESContext::SetColorimetry(const VideoPicture* videoPicture)
++{
++  if (!videoPicture)
++  {
++    // Hades: the menus in HDR10 took the output back at the end of a video (SetHDR()): their colorimetry, set
++    // with their HDR signalling, stays
++    if (std::exchange(m_hdr10MenusBackColour, false) && m_hdr10Menus)
++      return;
++    // ... anything else that sets the colorimetry of the interface again while they go out (another display,
++    // another output): they end
++    if (m_hdr10Menus)
++    {
++      Hdr10MenusEnd("the colorimetry of the output is set again (another display, or another output)", false);
++      return;
++    }
++  }
++  else
++    Hdr10MenusVideoStarts(*videoPicture);
++  CWinSystemGbm::SetColorimetry(videoPicture);
++}
++
++// Hades: turning "HDR10 for the menus" on is kept only if the user says so (CDVMenusKeep, with one signal), as
++// for Dolby Vision for the menus: a display that takes HDR10 badly may show a picture that cannot be read, and the
++// setting that did it is in the menus. The question is asked once the menus have gone out in HDR10 and the display
++// had a moment to show them; it is put by the application thread, and anything but a yes turns the setting off,
++// which ends them by itself (CHdr10Menus::Stays()).
++void CWinSystemGbmGLESContext::Hdr10MenusKeepStep()
++{
++  if (m_hdr10MenusKeep.Asking())
++    return;
++  const auto now = std::chrono::steady_clock::now();
++  if (now - m_hdr10MenusKeepAt < std::chrono::milliseconds(250))
++    return;
++  m_hdr10MenusKeepAt = now;
++  const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
++  const bool setting = Hdr10MenusSetting();
++  const bool wasArmed = m_hdr10MenusKeep.Armed();
++  m_hdr10MenusKeep.Observe(setting, nowMs);
++  if (!wasArmed && m_hdr10MenusKeep.Armed())
++    CLog::Log(LOGINFO, "HDR output: HDR10 for the menus was turned on: once the menus go out in HDR10, the user is "
++                       "asked to keep it, and it goes back to off unless they say yes");
++  if (!m_hdr10MenusKeep.Armed())
++    return;
++
++  CDVMenusKeep::Input in;
++  in.setting = setting;
++  in.live = m_hdr10Menus && m_hdr10MenusShown;
++  in.liveForMs =
++      in.live ? std::chrono::duration_cast<std::chrono::milliseconds>(now - m_hdr10MenusShownAt).count() : 0;
++  in.nowMs = nowMs;
++  const auto gui = CServiceBroker::GetGUI();
++  const auto dialog =
++      gui ? gui->GetWindowManager().GetWindow<CGUIDialogYesNo>(WINDOW_DIALOG_YES_NO) : nullptr;
++  in.canShow = gui && gui->GetSkinInfo() && dialog && !dialog->IsDialogRunning() &&
++               !gui->GetWindowManager().HasModalDialog(true) && !g_application.IsStopping();
++  switch (m_hdr10MenusKeep.Next(in))
++  {
++    case CDVMenusKeep::Step::NOTHING:
++      return;
++    case CDVMenusKeep::Step::DROP_OFF:
++      CLog::Log(LOGINFO, "HDR output: HDR10 for the menus was turned off again: nobody is asked");
++      return;
++    case CDVMenusKeep::Step::DROP_LATE:
++      CLog::Log(LOGINFO,
++                "HDR output: HDR10 for the menus was turned on {} minutes ago and the menus did not go out in "
++                "HDR10 in that time (the lines above say why): nobody is asked, and the setting stays on",
++                CDVMenusKeep::ARMED_MAX_MS / 60000);
++      return;
++    case CDVMenusKeep::Step::REVERT_NOT_SHOWN:
++      CLog::Log(LOGWARNING,
++                "HDR output: HDR10 for the menus is not kept: the question could not be shown for {} s (another "
++                "dialog stayed open); the setting goes back to off",
++                CDVMenusKeep::NOT_SHOWN_MAX_MS / 1000);
++      if (const auto settings = CServiceBroker::GetSettingsComponent()
++                                    ? CServiceBroker::GetSettingsComponent()->GetSettings()
++                                    : nullptr)
++      {
++        settings->SetBool(CHdr10Menus::SETTING, false);
++        settings->Save();
++      }
++      return;
++    case CDVMenusKeep::Step::ASK:
++      break;
++  }
++
++  // (posted: the question blocks, and a frame is not the place; the application thread runs it between two
++  // frames, and the window system is the one of then)
++  const auto messenger = CServiceBroker::GetAppMessenger();
++  if (!messenger)
++  {
++    m_hdr10MenusKeep.Abandon();
++    return;
++  }
++  struct Call
++  {
++    KODI::MESSAGING::ThreadMessageCallback message;
++  };
++  auto* call = new Call{};
++  call->message.userptr = call;
++  // (freed if Kodi stops before it is run)
++  call->message.discard = [](void* data) { delete static_cast<Call*>(data); };
++  call->message.callback = [](void* data)
++  {
++    std::unique_ptr<Call> owned(static_cast<Call*>(data));
++    if (auto* gbm = dynamic_cast<CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
++      gbm->Hdr10MenusAskKeep();
++  };
++  messenger->PostMsg(TMSG_CALLBACK, -1, -1, &call->message);
++}
++
++void CWinSystemGbmGLESContext::Hdr10MenusAskKeep()
++{
++  namespace HELPERS = KODI::MESSAGING::HELPERS;
++  const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++                         std::chrono::steady_clock::now().time_since_epoch())
++                         .count();
++  if (g_application.IsStopping())
++  {
++    m_hdr10MenusKeep.Abandon();
++    return;
++  }
++  const auto gui = CServiceBroker::GetGUI();
++  const auto dialog =
++      gui ? gui->GetWindowManager().GetWindow<CGUIDialogYesNo>(WINDOW_DIALOG_YES_NO) : nullptr;
++  // (what was true when it was posted may not be now: another question is open, or the menus left HDR10)
++  if (!dialog || dialog->IsDialogRunning() || !(m_hdr10Menus && m_hdr10MenusShown))
++  {
++    m_hdr10MenusKeep.NotAsked(nowMs);
++    return;
++  }
++  std::string text = CGUIUtils::GetHadesString(63924, 57865);
++  StringUtils::Replace(text, "{0}", std::to_string(CDVMenusKeep::ASK_SECONDS));
++  CLog::Log(LOGINFO, "HDR output: the user is asked to keep HDR10 for the menus ({} s)", CDVMenusKeep::ASK_SECONDS);
++  // (the default button is "No": a dialog that something else closes answers no, and only a press of "Yes" keeps
++  // the setting)
++  const HELPERS::DialogResponse answer = HELPERS::ShowYesNoDialogText(
++      CVariant{CGUIUtils::GetHadesString(63922, 57863)}, CVariant{text}, CVariant{}, CVariant{},
++      CDVMenusKeep::ASK_SECONDS * 1000);
++  if (g_application.IsStopping())
++  {
++    m_hdr10MenusKeep.Abandon();
++    return;
++  }
++  const auto settings = CServiceBroker::GetSettingsComponent()
++                            ? CServiceBroker::GetSettingsComponent()->GetSettings()
++                            : nullptr;
++  const bool on = settings && Hdr10MenusSetting();
++  const bool yes = answer == HELPERS::DialogResponse::CHOICE_YES;
++  const bool off = m_hdr10MenusKeep.Answered(yes, on);
++  const char* what = yes ? "yes"
++                     : answer == HELPERS::DialogResponse::CHOICE_NO
++                         ? "no, Back, or the time ran out"
++                         : "no answer: the dialog was closed by something else";
++  if (yes)
++    CLog::Log(LOGINFO, "HDR output: HDR10 for the menus is kept: the user said yes");
++  else if (off)
++  {
++    CLog::Log(LOGWARNING,
++              "HDR output: HDR10 for the menus is not kept ({}): the setting goes back to off, and the menus "
++              "go out in SDR again",
++              what);
++    settings->SetBool(CHdr10Menus::SETTING, false);
++    if (!settings->Save())
++      CLog::Log(LOGWARNING, "HDR output: the settings could not be saved with HDR10 for the menus off");
++  }
++  else
++    CLog::Log(LOGINFO, "HDR output: HDR10 for the menus was turned off meanwhile ({}): nothing to revert",
++              what);
++}
++
+ bool CWinSystemGbmGLESContext::DVEndOfStreamWanted() const
+ {
+   const auto component = CServiceBroker::GetSettingsComponent();
+@@ -15080,6 +15654,8 @@ void CWinSystemGbmGLESContext::DVBridgeFrameShown(bool shown, double pts)
+ 
+ bool CWinSystemGbmGLESContext::DestroyWindowSystem()
+ {
++  // Hades: the menus in HDR10 end with the window system (CHdr10Menus)
++  Hdr10MenusEnd("Kodi's window system ends", false);
+   if (!EndDVBridge(false))
+     return false;
+   // (Hades: the measurement's GL objects, with the context they were made in)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 46dcf54bf20af47aad0a86c16b65c03fba57f77a..b175df23b1991604118a304178ff827977c395a1 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -47,6 +47,7 @@
+ #include "DVHdr10PlusFill.h"
+ #include "DVMenus.h"
+ #include "DVMenusKeep.h"
++#include "Hdr10Menus.h"
+ #include "DVModeMove.h"
+ #include "DVPathChoice.h"
+ #include "DVPlusClock.h"
+@@ -140,6 +141,13 @@ public:
+   void EndGuiComposite() override;
+   void CompositeGui() override;
+   bool GuiPassUncomposited() const override;
++#ifdef HAVE_DVBRIDGE
++  // (Hades: HDR10 for the menus, CHdr10Menus: the HDR signalling and the colorimetry of a video take the output
++  // from them, end them, or, at the video's end, give it back to them: Hdr10MenusVideoStarts(),
++  // Hdr10MenusAfterVideo())
++  bool SetHDR(const VideoPicture* videoPicture) override;
++  void SetColorimetry(const VideoPicture* videoPicture) override;
++#endif
+ #ifdef HAVE_DVBRIDGE
+   // (Hades: not while native Dolby Vision has the output)
+   bool VideoLayerInEachEye() const override { return !m_outputHandover.HoldsOutput(); }
+@@ -698,8 +706,12 @@ protected:
+   //! Hades: Dolby Vision sent as HDR10+ is on for the video (its first payload comes once its first
+   //! picture is measured: CHdmiVrrOff wants to know in the commit of the mode)
+   bool HDR10PlusExpected() const override { return m_dvPlusOn == 1; }
+-  //! Hades: HdrAsSdr(), for SetHDR()
+-  bool HdrSentAsSdr(const VideoPicture& picture) const override { return HdrAsSdr(picture); }
++  //! Hades: HdrAsSdr(), for SetHDR(); never for the picture of the menus in HDR10, whose setting decides that
++  //! (CHdr10Menus::State::asSdr, Hdr10MenusSignal())
++  bool HdrSentAsSdr(const VideoPicture& picture) const override
++  {
++    return !m_hdr10MenusSignalling && HdrAsSdr(picture);
++  }
+   //! Hades: the target that TakeDVLowLatencyMapping() maps Low-Latency to (DVLowLatencyTarget()) is
+   //! valid (dvbridge_hdr10_mapping_valid()). Decided once a video (the settings read with it) and a
+   //! Dolby Vision block of the display; where it is not, the warning says why, once.
+@@ -1610,10 +1622,60 @@ private:
+   bool DVMenusBegin();
+   void DVMenusEnd(const char* why, bool failed);
+   void DVMenusStop(const char* why) override;
++  void Hdr10MenusLeave(const char* why) override;
+   bool DVMenusPrepare();
+   void PresentDVMenus(bool rendered);
+   bool DVMenusAfterVideo();
+   void DVMenusHandToVideo();
++  /*!
++   * Hades: HDR10 for the menus (videoscreen.hadeshdr10menus, off by default; CHdr10Menus): while no video plays,
++   * the GUI composed into PQ over black (SetGuiCompositing(), the composite of HDR video), and the display told
++   * HDR10 with the static metadata of CHdr10Menus::MetadataOf() (Hdr10MenusSignal(): SetColorimetry() and
++   * SetHDR() of CWinSystemGbm with a picture of their own). A video that goes out in HDR10 takes the output from
++   * them (Hdr10MenusVideoStarts(), from SetVideoOutput(), SetColorimetry() and SetHDR()), and its renderer that
++   * ends gives it back to them (Hdr10MenusAfterVideo(), from SetGuiCompositing(); the SetHDR() and
++   * SetColorimetry() without a picture that follow set theirs); any other video, and anything that
++   * CHdr10Menus::Stays() names, ends them (Hdr10MenusEnd()). Dolby Vision for the menus comes first
++   * (m_dvMenusLetHdr10, DVMenusUpdate()).
++   */
++  bool m_hdr10Menus = false;
++  CHdr10Menus m_hdr10MenusPolicy;
++  bool m_hdr10MenusShown = false; //!< ... a frame of them was presented since they started
++  std::chrono::steady_clock::time_point m_hdr10MenusShownAt{};
++  unsigned int m_hdr10MenusHotplugs = 0; //!< ... the hot-plug events of the device when they started
++  //! ... the hot-plug events last seen, and when that count last changed (CHdr10Menus::State::settled)
++  unsigned int m_hdr10MenusSeenHotplugs = 0;
++  std::chrono::steady_clock::time_point m_hdr10MenusHotplugAt{};
++  int m_hdr10MenusWhite = 0; //!< ... the GUI white (percent) of the metadata told, 0: none
++  std::chrono::steady_clock::time_point m_hdr10MenusAsked{}; //!< ... when CHdr10Menus::Start() was last asked
++  //! ... their picture is being told to the display (Hdr10MenusSignal(): HdrSentAsSdr())
++  bool m_hdr10MenusSignalling = false;
++  //! ... a video took the output from them and has not set up its HDR signalling yet (SetHDR())
++  bool m_hdr10MenusHanded = false;
++  //! ... a video's picture of PQ is told to the display now (SetHDR()), and the hot-plug events then
++  bool m_hdr10MenusVideoHdr = false;
++  unsigned int m_hdr10MenusVideoHotplugs = 0;
++  //! ... the renderer of that video ends and gives the output back to them: its SetHDR() without a picture,
++  //! which follows its SetGuiCompositing(), sets theirs (dropped with the next frame); and its SetColorimetry()
++  //! without a picture keeps theirs
++  bool m_hdr10MenusBackPending = false;
++  bool m_hdr10MenusBackColour = false;
++  //! ... Dolby Vision for the menus gives way to them (CHdr10Menus::GivesWay(), DVMenusUpdate())
++  bool m_dvMenusLetHdr10 = false;
++  //! ... turning the setting on is kept only if the user says so (CDVMenusKeep, with one signal)
++  CDVMenusKeep m_hdr10MenusKeep;
++  std::chrono::steady_clock::time_point m_hdr10MenusKeepAt{};
++  void Hdr10MenusUpdate();
++  CHdr10Menus::State Hdr10MenusState(bool forStart);
++  bool Hdr10MenusDisplay();
++  bool Hdr10MenusBegin();
++  void Hdr10MenusEnd(const char* why, bool failed);
++  bool Hdr10MenusSignal();
++  void Hdr10MenusVideoStarts(const VideoPicture& picture);
++  bool Hdr10MenusAfterVideo();
++  void Hdr10MenusPresented(bool rendered);
++  void Hdr10MenusKeepStep();
++  void Hdr10MenusAskKeep();
+   //! Hades: what native output sets up for itself when it starts (BeginDVBridge()), and what it leaves when it
+   //! ends (EndDVBridge(), after its restoration; restored: the ordinary output came back): also where the output
+   //! goes from the menus to a video, and from a video back to the menus, without the transport ending
