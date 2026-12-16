@@ -114,6 +114,19 @@ int main()
   Need(!Reads("v1;A%41,dv,*,*,videoscreen.hadesdvcm40=1"), "a plain byte written as %XX is refused");
   Need(!Reads("v1;A%0A,dv,*,*,videoscreen.hadesdvcm40=1"), "a control character in a name is refused");
   Need(!Reads("v1;A%C3,dv,*,*,videoscreen.hadesdvcm40=1"), "a name that is not UTF-8 is refused");
+  // (2.0) [ and ], which Kodi reads in a label as its formatting: a name with them is refused, and the text with it
+  // is not read at all, the other profiles neither (as any text not read whole)
+  Need(!Reads("v1;%5BB%5DNight,dv,*,*,videoscreen.hadesdvcm40=1") && !Reads("v1;Night%5D,dv,*,*,videoscreen.hadesdvcm40=1"),
+       "a name with [ or ] is refused");
+  {
+    std::string why;
+    Need(!P::Parse("v1;Night,dv,*,*,videoscreen.hadesdvcm40=1;Room%5B2%5D,dv,*,*,videoscreen.hadesdvcm40=1", &why) &&
+             why == "profile 2: its name has [ or ], which Kodi reads as formatting",
+         "a text with a name with [ or ] is not read, and kodi.log says why (" + why + ")");
+  }
+  Need(P::ValidName("Night (room)") && !P::ValidName("[B]Night") && !P::ValidName("Night]") && !P::ValidName("") &&
+           !P::ValidName(std::string(P::MAX_NAME + 1, 'x')),
+       "the names that a profile may have: not empty, at most 40 bytes, without [ or ]");
   Need(!Reads("v1;A%E0%80%80,dv,*,*,videoscreen.hadesdvcm40=1"), "an overlong UTF-8 form is refused");
   Need(!Reads("v1;A/B,dv,*,*,videoscreen.hadesdvcm40=1"), "a byte that must be %XX written as itself is refused");
   Need(!Reads("v1;" + std::string(41, 'a') + ",dv,*,*,videoscreen.hadesdvcm40=1"),

@@ -3646,7 +3646,7 @@ MUTANTS = [
     m('chosen-duplicate-kept', HPR,
       [('      if (!ValidKey(key) || Find(key))\n', '      if (!ValidKey(key))\n')], {'chosen': 1}),
     m('chosen-name-unchecked', HPR,
-      [('        if (!name || name->empty() || name->size() > MAX_NAME)\n', '        if (!name)\n')], {'chosen': 1}),
+      [('        if (!name || !ValidName(*name))\n', '        if (!name)\n')], {'chosen': 2}),
     m('chosen-oldest-kept', HPR,
       [('    m_entries.insert(m_entries.begin(), {std::string(key), *chosen});\n    if (m_entries.size() > LIMIT)\n'
         '      m_entries.resize(LIMIT);\n', '    m_entries.insert(m_entries.begin(), {std::string(key), *chosen});\n')],
@@ -3991,9 +3991,9 @@ MUTANTS = [
       [('std::max(m_interval, paused ? PAUSED_US : BASE_US);', 'std::max(m_interval, paused ? BASE_US : BASE_US);')],
       {'scopes': '-'}),
     m('scopes-no-rest-after-late', SCOPES_H,
-      [('    if (m_lateAt >= 0 && now - m_lateAt < COOL_US)\n      return Count(Skip::LATE);\n', '')],
+      [('    if (m_lateAt >= 0 && now - m_lateAt < COOL_US)\n      return Count(Skip::LATE, now);\n', '')],
       {'scopes': '-'}),
-    m('scopes-pass-while-busy', SCOPES_H, [('    if (busy)\n      return Count(Skip::BUSY);\n', '')],
+    m('scopes-pass-while-busy', SCOPES_H, [('    if (busy)\n      return Count(Skip::BUSY, now);\n', '')],
       {'scopes': '-'}),
     m('scopes-costly-kept', SCOPES_H, [('    if (cost > 0.10 * periodUs)\n', '    if (cost > 1.0 * periodUs)\n')],
       {'scopes': '-'}),
@@ -4045,6 +4045,45 @@ MUTANTS = [
     m('scopes-gl-times-kept-when-lost', SCOPES_GL,
       [('  if (m_timer && !s.timesLost && (s.queried[0] || s.queried[1]))\n',
         '  if (m_timer && (s.queried[0] || s.queried[1]))\n')], {'scopes_gl': '-'}),
+    # ---- (2.0) the names of the profiles without [ or ] (profiles_test, chosen_test, profilesio_test: ValidName()), and
+    # kodi.log saying why; frames late for more than a second said by the analyser (scopes_test: Cadence::Late()):
+    # never, at once, or still after the frames are on time; in the source (scopes_src.py) the dialog not saying it, the
+    # service not telling it, a pass drawn after it losing it, its string not translated, the question of an import
+    # with what the editor lists of each profile, the editor saying nothing of [ or ]
+    m('profiles-name-brackets', HPR,
+      [('  return !name.empty() && name.size() <= MAX_NAME && name.find_first_of("[]") == std::string_view::npos;\n',
+        '  return !name.empty() && name.size() <= MAX_NAME;\n')], {'profiles': 3, 'chosen': 2, 'profilesio': 1}),
+    m('profiles-name-brackets-unsaid', HPR,
+      [('"its name has [ or ], which Kodi reads as formatting"', '"its name"')], {'profiles': 1}),
+    m('scopes-late-never', SCOPES_H,
+      [('  bool Late(int64_t now) const { return m_lateSince >= 0 && now - m_lateSince > LATE_SAID_US; }\n',
+        '  bool Late(int64_t now) const { return m_lateSince >= 0 && now < 0; }\n')], {'scopes': 2}),
+    m('scopes-late-at-once', SCOPES_H,
+      [('  bool Late(int64_t now) const { return m_lateSince >= 0 && now - m_lateSince > LATE_SAID_US; }\n',
+        '  bool Late(int64_t now) const { return m_lateSince >= 0 && now - m_lateSince >= 0; }\n')], {'scopes': 2}),
+    m('scopes-late-not-ended', SCOPES_H,
+      [('    if (why != Skip::LATE)\n      m_lateSince = -1;\n    else if (m_lateSince < 0)\n',
+        '    if (why == Skip::STOPPED)\n      m_lateSince = -1;\n    else if (m_lateSince < 0)\n')], {'scopes': '-'}),
+    m('scopes-late-unsaid', 'xbmc/dialogs/GUIDialogHadesScopes.cpp',
+      [('      if (shown.late)\n        status = CGUIUtils::GetHadesString(63100, 57750);\n',
+        '      if (false)\n        status = CGUIUtils::GetHadesString(63100, 57750);\n')], {'scopes_src': 1}),
+    m('scopes-late-not-told', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp',
+      [('  if (s.cadence.Late(now) != s.saidLate)\n  {\n    s.saidLate = !s.saidLate;\n    s.drawer.Late(s.saidLate);\n  }\n',
+        '')], {'scopes_src': 1}),
+    m('scopes-late-lost-by-pass', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp',
+      [('    s.late = m_late;\n    s.generation = m_shown.generation + 1;\n',
+        '    s.generation = m_shown.generation + 1;\n')], {'scopes_src': 1}),
+    m('scopes-late-untranslated', 'addons/skin.estuary/language/resource.language.es_ar/strings.po',
+      [('msgctxt "#57750"\nmsgid "Waiting: frames are late, so nothing is measured; what is shown is from before."\n'
+        'msgstr "Esperando: llegan fotogramas tarde, así que no se mide nada; lo que se ve es de antes."\n',
+        'msgctxt "#57750"\nmsgid "Waiting: frames are late, so nothing is measured; what is shown is from before."\n'
+        'msgstr ""\n')], {'scopes_src': 1}),
+    m('scopes-import-summaries', PROFILES_KODI,
+      [('          names += (names.empty() ? "" : ", ") + p.name;\n', '          names += "[CR]" + Summary(p);\n')],
+      {'scopes_src': 1}),
+    m('scopes-rename-brackets-unsaid', PROFILES_KODI,
+      [('  return name.find_first_of("[]") != std::string::npos ? CGUIUtils::GetHadesString(63101, 57751)\n',
+        '  return name.find_first_of("[]") != std::string::npos ? Text(60653)\n')], {'scopes_src': 1}),
     # ---- (2.0) the picture profiles in a file (scopes/profilesio_test.cpp: HadesProfilesFile.h): a link followed, a
     # file read whole whatever its size, CR LF refused, an export written over a file there, a question closed taken
     # for yes (import and undo), the copy of before replaced by a save that fails, no copy kept, a value that its

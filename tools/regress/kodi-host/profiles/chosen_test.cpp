@@ -128,6 +128,7 @@ int main()
              Read(Key(1) + " -x\n") == 0 && Read(Key(1) + " =Films%2\n") == 0,
          "a line that says neither \"none\" nor a name is left out");
     Need(Read(Key(1) + " =%41bc\n") == 0, "a name written another way than the profiles write it is left out");
+    Need(Read(Key(1) + " =Night%5B2%5D\n") == 0, "a name with [ or ], which no profile has, is left out");
     Need(Read(Key(1) + " =" + std::string(P::MAX_NAME + 1, 'x') + "\n") == 0 &&
              Read(Key(1) + " =" + std::string(P::MAX_NAME, 'x') + "\n") == 1,
          "a name longer than a profile's is left out");
@@ -157,6 +158,7 @@ int main()
              !memory.Keep(Key(1), std::nullopt),
          "\"automatic\": the film forgotten (and nothing to write once it is)");
     P::CChosenMemory fresh;
+    Need(!fresh.Keep(Key(3), Name("[B]A")), "a name with [ or ] is not kept");
     Need(!fresh.Keep("not-a-key", Name("A")) && !fresh.Keep(Key(3), Name(std::string(P::MAX_NAME + 1, 'x'))) &&
              !fresh.Keep(Key(3), Name("")) && fresh.Size() == 0,
          "a key or a name that could not be read back is not kept");

@@ -12,6 +12,9 @@
 # back); the dialog, modeless, only over a video that plays full screen with the setting on; its key, its button
 # in Estuary, its window; the profiles in a file chosen only in local places, asked with "no" unless "yes" is
 # chosen, kept before an import in the profile folder; and the strings #60750-#60799 in English and Spanish.
+# (2.0) The question of an import with the names alone, the editor saying why a name with [ or ] is not taken,
+# frames late for more than a second said in the status line, and their strings #63100-#63101 (core) and
+# #57750-#57751 (Estuary).
 # Prints FAIL lines and SCOPES-SRC PASSED or FAILED (n) last.
 import os
 import re
@@ -255,6 +258,33 @@ need(re.search(r'const bool undo = FILES::HasBackup\(BackupPath\(\)\);\n    if \
      re.search(r'else if \(undo\)\n      UndoImport\(', ed) is not None,
      'the editor offers undo only where there is a copy')
 
+# ---- (2.0) the question of an import names the profiles of the file and nothing else ("Night, Room"); the editor
+# takes no name with [ or ] (ValidName()) and says why
+q = re.search(r'\[before\]\(const std::vector<Profile>& read\)\n\s*\{\n(.*?)\n\s*\},', imp, re.S)
+need(q is not None and re.search(r'names \+= \(names\.empty\(\) \? "" : ", "\) \+ p\.name;', q.group(1)) is not None and
+     'Summary(' not in q.group(1) and 'FileText(60795), before, read.size(), names)' in q.group(1),
+     'the question of an import: the names of the profiles of the file, on one line')
+ren = body(HPK, 'std::string NameRefusal(')
+need('CGUIUtils::GetHadesString(63101, 57751)' in ren and 'find_first_of("[]")' in ren and
+     HPK.count('if (!ValidName(name) || !DETAIL::Decode(DETAIL::Encode(name)))\n          Tell(NameRefusal(name));') == 1 and
+     HPK.count('if (ValidName(name) && DETAIL::Decode(DETAIL::Encode(name)))\n      p.name = name;\n    else if (!name.empty())\n'
+               '      Tell(NameRefusal(name));') == 1 and 'name.size() > MAX_NAME' not in HPK and
+     'name.size() <= MAX_NAME' not in HPK,
+     'the editor: a name renamed or given to a new profile goes through ValidName(), and [ or ] is said')
+
+# ---- (2.0) frames late for more than a second: the dialog says that what it shows is from before them
+dec = body(SERVICE, 'bool Decide(Service& s)')
+need(re.search(r'if \(s\.cadence\.Late\(now\) != s\.saidLate\)\n\s*\{\n\s*s\.saidLate = !s\.saidLate;\n'
+               r'\s*s\.drawer\.Late\(s\.saidLate\);\n\s*\}', dec) is not None and
+     's.cadence.Frame(now, PeriodUs()' in dec and 's.saidLate = false;' in body(SERVICE, 'void Open(WaveMode mode)'),
+     'the service tells the drawer when frames are late for more than a second, and when no longer')
+need('s.late = m_late;\n    s.generation = m_shown.generation + 1;' in SERVICE and
+     re.search(r'void Late\(bool late\)\n\s*\{\n\s*std::unique_lock lock\(m_mutex\);\n\s*m_late = late;\n'
+               r'\s*if \(m_shown\.late == late\)\n\s*return;\n\s*m_shown\.late = late;\n\s*m_shown\.generation\+\+;', SERVICE)
+     is not None, 'the drawer keeps it in what it shows, also in a pass drawn after it')
+need(re.search(r'if \(shown\.late\)\n\s*status = CGUIUtils::GetHadesString\(63100, 57750\);\n\s*else\n', DLG) is not None,
+     'the dialog says it in its status line')
+
 # ---- the strings: #60750-#60799 in English (the core, Estuary) and in Spanish (Estuary), each one used
 po = {
     'core en_gb': read('addons/resource.language.en_gb/resources/strings.po'),
@@ -303,6 +333,17 @@ for text in (DLG, HPK, SERVICE, read('system/settings/settings.xml'), read('addo
              read('xbmc/settings/dialogs/GUIDialogSettingsBase.cpp')):
     used |= {int(x) for x in re.findall(r'\b(607[5-9]\d)\b', text)}
 need(sorted(set(RANGE) - used) == [], 'every string of #60750-#60799 used: not used ' + str(sorted(set(RANGE) - used)))
+
+# ---- (2.0) their strings: #63100-#63101 in the core, #57750-#57751 in Estuary, in English and Spanish
+LATE_IDS = [(63100, 57750), (63101, 57751)]
+for core, est in LATE_IDS:
+    c = re.search(r'msgctxt "#%d"\nmsgid "([^"\n]+)"\nmsgstr ""\n' % core, po['core en_gb'])
+    need(c is not None and po['core en_gb'].count('msgctxt "#%d"' % core) == 1, 'core en_gb: #%d, once' % core)
+    for k in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
+        e = re.search(r'msgctxt "#%d"\nmsgid "([^"\n]+)"\nmsgstr "([^"\n]*)"\n' % est, po[k])
+        good = e is not None and po[k].count('msgctxt "#%d"' % est) == 1 and c is not None and e.group(1) == c.group(1)
+        good = good and (e.group(2) == '' if k == 'en_gb' else e.group(2) not in ('', e.group(1)))
+        need(good, k + ': #%d as the core #%d, %s' % (est, core, 'in English' if k == 'en_gb' else 'translated'))
 
 print('SCOPES-SRC ' + ('PASSED' if not fails else 'FAILED (%d)' % len(fails)))
 sys.exit(1 if fails else 0)

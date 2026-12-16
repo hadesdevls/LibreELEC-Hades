@@ -359,6 +359,50 @@ static void TheCadence()
            "late frames that keep following the lightest, rarest passes stop them");
   }
   {
+    // (2.0) late frames that hold every pass off for more than a second are said (Late()); one late frame, which
+    // holds them off for less, never is; the first pass after them ends it
+    const auto frames = [&](Cadence& c, int64_t& t, int64_t until, int64_t lateEvery, bool& said)
+    {
+      int64_t lastLate = t;
+      while (t < until)
+      {
+        const bool late = lateEvery > 0 && t - lastLate >= lateEvery;
+        t += static_cast<int64_t>(late ? period * 2.0 : period);
+        if (late)
+          lastLate = t;
+        c.Frame(t, period, false, false, true);
+        said = said || c.Late(t);
+      }
+    };
+    Cadence one;
+    int64_t t = 0;
+    bool said = false;
+    frames(one, t, 2000000, 0, said);
+    t += static_cast<int64_t>(period * 2.0);
+    one.Frame(t, period, false, false, true);
+    frames(one, t, 6000000, 0, said);
+    expect(!said, "one late frame: not said");
+    Cadence many;
+    t = 0;
+    said = false;
+    frames(many, t, 1000000, 0, said);
+    const int64_t first = t;
+    bool early = false;
+    frames(many, t, first + 900000, 500000, early);
+    frames(many, t, first + 3000000, 500000, said);
+    expect(!early && said && many.Late(t), "late frames every half a second: said after more than a second, not before");
+    t += static_cast<int64_t>(period);
+    many.Frame(t, period, false, false, true);
+    const bool still = many.Late(t);
+    for (const int64_t end = t + 1100000; t < end;)
+    {
+      t += static_cast<int64_t>(period);
+      many.Frame(t, period, false, false, true);
+    }
+    expect(still && !many.Late(t), "said while the late frames hold the passes off; no longer once frames are on time "
+                                   "for a second");
+  }
+  {
     Cadence c;
     expect(c.Frame(0, 16667, false, true, true) == Cadence::Skip::BUSY, "busy: no pass");
     expect(c.Frame(16667, 16667, false, false, false) == Cadence::Skip::NOT_READY, "not ready: no pass");

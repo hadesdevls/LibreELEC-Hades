@@ -222,6 +222,9 @@ static void ReadRules()
 
   Put(In("bad.txt"), "v1;Night,dv7,*,*,videoscreen.hadesdvexpand=1,\n");
   Need(F::ReadLocal(In("bad.txt")).refusal == F::Refusal::NOT_PROFILES, "a text not read whole: refused");
+  Put(In("brackets.txt"), "v1;%5BCOLOR red%5DNight,dv7,*,*,videoscreen.hadesdvexpand=1\n");
+  Need(F::ReadLocal(In("brackets.txt")).refusal == F::Refusal::NOT_PROFILES,
+       "a file with a name with [ or ]: refused, as the saved text would be");
   Put(In("v2.txt"), "v2;Night,dv7,*,*,videoscreen.hadesdvexpand=1\n");
   Need(F::ReadLocal(In("v2.txt")).refusal == F::Refusal::NOT_PROFILES, "another version: refused");
   Put(In("binary.txt"), std::string("\x7f" "ELF\x02\x01\x01\0\0\0", 10));
@@ -274,7 +277,8 @@ static void ReadRules()
     Need(F::ReadLocal(In("bare.txt")).refusal == F::Refusal::UNREADABLE, "a file that cannot be read: refused");
 
   for (const char* name : {"lf.txt", "crlf.txt", "bare.txt", "two.txt", "bad.txt", "v2.txt", "binary.txt",
-                           "empty.txt", "none.txt", "v20.txt", "large.txt", "huge.txt", "link.txt", "fifo.txt"})
+                           "empty.txt", "none.txt", "v20.txt", "brackets.txt", "large.txt", "huge.txt", "link.txt",
+                           "fifo.txt"})
     unlink(In(name).c_str());
   rmdir(In("folder.txt").c_str());
 }
