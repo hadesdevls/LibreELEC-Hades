@@ -1,0 +1,178 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# hades-key-copies <slot>: the old copies of the key of Secure Boot in the free space of the storage, written over with
+# zeros. Run once by the init, before the seal, where the key slot holds a key (hades_key_copies).
+#
+# fs-resize of 1.2 to 1.3.2 carried the key slot into the file system that the first start makes over the partition of
+# the storage, but left the blocks of the slot of before where the storage of the image was: a file system does not
+# clear the blocks that it does not use, so the key stayed in them, readable from the partition. The installer for
+# Windows writes the key into the slot of the image before that first start, so those blocks hold the same bytes as the
+# slot.
+#
+# What is looked at: the first 256 MiB of the partition of the storage (the storage of the image was 32 MiB), in pieces
+# of 1024 bytes (a block of any ext4 starts at such a boundary). A piece is written over with zeros when the file system
+# does not use the block that holds it (its block bitmap) and it starts with the first line of a slot, or it is, byte for
+# byte, a piece of the slot that is not only line ends or zeros. The blocks of the slot itself (FIBMAP) are never
+# touched, and the slot is read back from the partition after. The last line says what was done.
+# Exit 0: done (with or without copies); 1: not done (said why); 2: usage.
+import fcntl
+import os
+import struct
+import sys
+
+MAGIC = b'hades-secureboot-slot 1\n'
+SLOT_SIZE = 4096
+PIECE = 1024
+LOOK = 256 * 1024 * 1024
+FIBMAP = 1
+FIGETBSZ = 2
+
+
+def fail(why):
+    print(f'old copies of the key not looked for: {why}')
+    return 1
+
+
+def device_of(path):
+    '''The block device that holds path (/dev/<name> of its major:minor), or None.'''
+    dev = os.stat(path).st_dev
+    sys_dev = f'/sys/dev/block/{os.major(dev)}:{os.minor(dev)}'
+    try:
+        name = os.path.basename(os.path.realpath(sys_dev))
+    except OSError:
+        return None
+    node = f'/dev/{name}'
+    try:
+        st = os.stat(node)
+    except OSError:
+        return None
+    if not (st.st_mode & 0o170000 == 0o060000 and st.st_rdev == dev):
+        return None
+    return node
+
+
+class Ext4:
+    '''What the block bitmaps of an ext4 file system say of its blocks.'''
+
+    def __init__(self, fd):
+        sb = os.pread(fd, 1024, 1024)
+        if len(sb) != 1024 or struct.unpack_from('<H', sb, 0x38)[0] != 0xEF53:
+            raise ValueError('the storage is not an ext4 file system')
+        self.fd = fd
+        self.bsz = 1024 << struct.unpack_from('<I', sb, 0x18)[0]
+        self.first = struct.unpack_from('<I', sb, 0x14)[0]
+        self.per_group = struct.unpack_from('<I', sb, 0x20)[0]
+        incompat = struct.unpack_from('<I', sb, 0x60)[0]
+        self.desc_size = struct.unpack_from('<H', sb, 0xFE)[0] if incompat & 0x80 else 32
+        if self.desc_size < 32 or self.per_group == 0 or self.bsz > 65536:
+            raise ValueError('the file system of the storage is not one that this reads')
+        blocks = struct.unpack_from('<I', sb, 0x04)[0]
+        if incompat & 0x80:
+            blocks |= struct.unpack_from('<I', sb, 0x150)[0] << 32
+        self.blocks = blocks
+        self.bitmaps = {}
+
+    def _bitmap(self, group):
+        if group not in self.bitmaps:
+            off = (self.first + 1) * self.bsz + group * self.desc_size
+            d = os.pread(self.fd, self.desc_size, off)
+            if len(d) != self.desc_size:
+                raise ValueError('a group descriptor cannot be read')
+            flags = struct.unpack_from('<H', d, 0x12)[0]
+            if flags & 0x2:
+                # (BLOCK_UNINIT: no block of the group is in use but its own metadata, which never holds a slot)
+                self.bitmaps[group] = None
+            else:
+                where = struct.unpack_from('<I', d, 0)[0]
+                if self.desc_size >= 64:
+                    where |= struct.unpack_from('<I', d, 0x20)[0] << 32
+                bm = os.pread(self.fd, self.bsz, where * self.bsz)
+                if len(bm) != self.bsz:
+                    raise ValueError('a block bitmap cannot be read')
+                self.bitmaps[group] = bm
+        return self.bitmaps[group]
+
+    def used(self, block):
+        if block < self.first or block >= self.blocks:
+            return True
+        group, index = divmod(block - self.first, self.per_group)
+        bm = self._bitmap(group)
+        if bm is None:
+            return False
+        return bool(bm[index // 8] & (1 << (index % 8)))
+
+
+def main(argv):
+    if len(argv) != 2:
+        print('usage: hades-key-copies <slot>')
+        return 2
+    slot = argv[1]
+    try:
+        st = os.lstat(slot)
+        if not (st.st_mode & 0o170000 == 0o100000) or st.st_size != SLOT_SIZE:
+            return fail('the slot is not one')
+        with open(slot, 'rb') as f:
+            content = f.read()
+        if not content.startswith(MAGIC) or b'-----BEGIN PRIVATE KEY-----' not in content:
+            return fail('the slot holds no key')
+        node = device_of(slot)
+        if node is None:
+            return fail('the partition of the storage is not found')
+        fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
+    except OSError as e:
+        return fail(str(e))
+    try:
+        os.sync()
+        fs = Ext4(fd)
+        # the blocks of the slot, where they are now
+        with open(slot, 'rb') as f:
+            bsz = struct.unpack('i', fcntl.ioctl(f.fileno(), FIGETBSZ, struct.pack('i', 0)))[0]
+            if bsz != fs.bsz:
+                return fail('the block size of the slot is not that of its file system')
+            own = set()
+            for i in range((SLOT_SIZE + bsz - 1) // bsz):
+                b = struct.unpack('i', fcntl.ioctl(f.fileno(), FIBMAP, struct.pack('i', i)))[0]
+                if b <= 0:
+                    return fail('where the slot is cannot be read')
+                own.add(b)
+        pieces = {content[i:i + PIECE] for i in range(0, SLOT_SIZE, PIECE)}
+        pieces = {p for p in pieces if p.strip(b'\n\0')}
+        size = os.lseek(fd, 0, os.SEEK_END)
+        end = min(size, LOOK, fs.blocks * fs.bsz)
+        found = 0
+        chunk = 1024 * 1024
+        for start in range(0, end, chunk):
+            data = os.pread(fd, min(chunk, end - start), start)
+            for i in range(0, len(data) - PIECE + 1, PIECE):
+                p = data[i:i + PIECE]
+                if not (p.startswith(MAGIC) or p in pieces):
+                    continue
+                off = start + i
+                block = off // fs.bsz
+                if block in own or fs.used(block):
+                    continue
+                os.pwrite(fd, b'\0' * PIECE, off)
+                found += 1
+        os.fsync(fd)
+        # the slot, as the partition holds it, is still the slot
+        with open(slot, 'rb') as f:
+            again = b''
+            for i in range((SLOT_SIZE + fs.bsz - 1) // fs.bsz):
+                b = struct.unpack('i', fcntl.ioctl(f.fileno(), FIBMAP, struct.pack('i', i)))[0]
+                again += os.pread(fd, fs.bsz, b * fs.bsz)
+        if again[:SLOT_SIZE] != content:
+            print('old copies of the key: the slot, read back from the partition, is not what it was')
+            return 1
+    except (OSError, ValueError) as e:
+        return fail(str(e))
+    finally:
+        os.close(fd)
+    print(f'old copies of the key: {found} piece(s) of 1024 bytes in the free space of the first {end // (1024 * 1024)} '
+          f'MiB of the storage written over with zeros; the slot is as it was')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

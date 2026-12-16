@@ -1,0 +1,149 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+
+"""Hades: a press of a key, by a person at the computer, as the yes to a change that lowers the protection of the
+system (the init, before the seal: hades_confirm). Only the power button, Enter (of the keyboard or of its keypad) and
+OK (of a remote that the kernel takes as a keyboard) count, pressed after the question was asked; a key that was held
+down already must be let go and pressed again. Only devices on a bus (USB, PS/2, the buttons of the ACPI firmware,
+Bluetooth, I2C...) count: never a virtual one (uinput), which a program could make. Nothing of the system runs while
+the init asks, so the press can only come from a person.
+
+usage: hades-confirm SECONDS [--console]
+  --console  the seconds left, on /dev/console, once a second
+
+Exit status: 0 a press; 1 none in time; 2 no device here can give one of those keys (said on the standard error).
+"""
+
+import fcntl
+import os
+import select
+import struct
+import sys
+import time
+
+EV_KEY = 0x01
+KEYS = {116: 'power button', 28: 'Enter', 96: 'Enter', 352: 'OK'}  # KEY_POWER, KEY_ENTER, KEY_KPENTER, KEY_OK
+BUS_VIRTUAL = 0x06
+KEY_MAX = 0x2ff
+EVENT = struct.Struct('llHHi')  # struct input_event of a 64-bit kernel: the time, type, code, value
+
+
+def ioc(direction, nr, size):
+    # _IOC of the kernel, with the type 'E' of evdev
+    return (direction << 30) | (size << 16) | (ord('E') << 8) | nr
+
+
+def bits(fd, nr, count):
+    buf = bytearray((count + 7) // 8)
+    fcntl.ioctl(fd, ioc(2, nr, len(buf)), buf, True)
+    return buf
+
+
+def has(buf, n):
+    return n // 8 < len(buf) and buf[n // 8] >> (n % 8) & 1
+
+
+def usable(path):
+    """An open evdev device that can give one of KEYS and is not virtual, and the keys that it holds down now; or
+    None"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        ident = bytearray(8)
+        fcntl.ioctl(fd, ioc(2, 0x02, 8), ident, True)  # EVIOCGID: bus, vendor, product, version
+        if struct.unpack('HHHH', ident)[0] == BUS_VIRTUAL:
+            raise OSError('virtual')
+        if not has(bits(fd, 0x20, 32), EV_KEY):  # EVIOCGBIT(0): the kinds of event
+            raise OSError('no keys')
+        caps = bits(fd, 0x20 + EV_KEY, KEY_MAX + 1)  # EVIOCGBIT(EV_KEY)
+        if not any(has(caps, k) for k in KEYS):
+            raise OSError('none of the keys')
+        down = bits(fd, 0x18, KEY_MAX + 1)  # EVIOCGKEY: what is held down now
+        return fd, {k for k in KEYS if has(down, k)}
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def scan(devices):
+    try:
+        names = sorted(n for n in os.listdir('/dev/input') if n.startswith('event'))
+    except OSError:
+        names = []
+    for n in names:
+        p = os.path.join('/dev/input', n)
+        if p not in devices:
+            got = usable(p)
+            devices[p] = got  # (None: looked at, not usable; not looked at again)
+
+
+def main():
+    if len(sys.argv) not in (2, 3) or not sys.argv[1].isdigit() or sys.argv[2:] not in ([], ['--console']):
+        sys.exit(__doc__)
+    seconds = int(sys.argv[1])
+    console = None
+    if sys.argv[2:] == ['--console']:
+        try:
+            console = open('/dev/console', 'w')
+        except OSError:
+            console = None
+    end = time.monotonic() + seconds
+    devices = {}
+    held = {}
+    shown = None
+    while True:
+        # (a keyboard that a USB hub brings later is taken as it comes)
+        scan(devices)
+        for p, got in devices.items():
+            if got and p not in held:
+                held[p] = set(got[1])
+        fds = {got[0]: p for p, got in devices.items() if got}
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        if console:
+            s = int(left + 0.999)
+            if s != shown:
+                shown = s
+                console.write('\r  %2d s ' % s)
+                console.flush()
+        if not fds:
+            if not any(devices.values()) and left < seconds - 5:
+                # (5 seconds for a USB keyboard to come)
+                sys.stderr.write('hades-confirm: no device here has a power button, Enter or OK\n')
+                if console:
+                    console.write('\n')
+                sys.exit(2)
+            time.sleep(0.2)
+            continue
+        ready, _, _ = select.select(list(fds), [], [], min(left, 0.5))
+        for fd in ready:
+            p = fds[fd]
+            try:
+                data = os.read(fd, EVENT.size * 64)
+            except OSError:
+                devices[p] = None
+                os.close(fd)
+                continue
+            for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                _, _, kind, code, value = EVENT.unpack_from(data, i)
+                if kind != EV_KEY or code not in KEYS:
+                    continue
+                if value == 0:
+                    held[p].discard(code)
+                elif value == 1 and code not in held[p]:
+                    if console:
+                        console.write('\n')
+                    print('hades-confirm: %s pressed (%s)' % (KEYS[code], os.path.basename(p)))
+                    sys.exit(0)
+    if console:
+        console.write('\n')
+    print('hades-confirm: no press in %d s' % seconds)
+    sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()

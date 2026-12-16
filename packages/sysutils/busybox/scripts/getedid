@@ -10,6 +10,7 @@
 # exit 5 = changes are already made either to extlinux.conf or syslinux.cfg
 # exit 6 = xorg.conf already exists in /storage/.config
 # exit 7 = more than a single device detected
+# exit 8 = (Hades) the system is sealed: the boot partition cannot be written in this start
 
 # Help message and usage explanation
 help() {
@@ -225,9 +226,23 @@ nvidia() {
 }
 
 # start script from here
+# Hades: while the system is sealed (/sys/kernel/security/hades/seal), the boot partition cannot be written: create
+# and delete say how to have a start without the seal, and change nothing (exit 8). Not on the way of NVIDIA, which
+# writes to the storage only (xorg.conf)
+sealed_say() {
+  local s=""
+  read -r s 2>/dev/null </sys/kernel/security/hades/seal
+  [ "$s" = sealed ] || return 0
+  echo "LibreELEC Hades is sealed: the boot partition cannot be written in this start."
+  echo "In Settings > LibreELEC > System > Seal, choose \"Start once without the seal\", restart, press the power"
+  echo "button or Enter when the screen asks, and run getedid $1 again."
+  exit 8
+}
+
 case "$1" in
   'create')
     check_gpu
+    [ "$gpu" = nvidia ] || sealed_say create
     run
     ;;
   'gpu')
@@ -236,6 +251,7 @@ case "$1" in
     ;;
   'delete')
     check_gpu
+    [ "$gpu" = nvidia ] || sealed_say delete
     del_edid
     ;;
   'help')

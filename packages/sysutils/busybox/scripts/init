@@ -1358,6 +1358,13 @@ hades_sb_proof() {
   StartProgress spinner "Checking the update for Secure Boot... "
   if hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" check-kept "$UPDATE_ROOT" "$UPDATE_TAR"; then
     StopProgress "done"
+    # (Hades: going back to an older release with a press, as in hades_update_gate)
+    if grep -q 'going back to an older release' "$log" &&
+       ! hades_confirm "go back to an older release: $(tail -n 1 "$log" | sed -e 's/^hades_update: //' -e 's/ is .*//')."; then
+      hades_update_used
+      hades_sb_fail "nobody pressed the power button or Enter to allow going back to an older release"
+      return 1
+    fi
     hades_sb_say "$(tail -n 1 "$log")"
     hades_update_used
     return 0
@@ -1366,6 +1373,44 @@ hades_sb_proof() {
   tail -n 1 "$log"
   hades_sb_fail "the update is not one that the update channel of this system signed ($(tail -n 1 "$log" | sed 's/^hades_update: //'))"
   return 1
+}
+
+# Hades: the trust of the update channel that the client keeps (the policy of its root keys, $HADES_UPDATE_TRUST/
+# policy.json) has a copy in the boot partition, which only the init writes, before the seal:
+# /flash/hades-update-anchor.json. Where the two differ, before any update is looked at, the client of the system that
+# runs decides ("hades_update.py anchor"): a policy kept that holds together from the root keys of the image and does
+# not go back from the copy becomes the copy; otherwise the copy is put back in the storage, and the update is checked
+# with it. So a program that writes the storage cannot have this system trust keys that the channel did not give it,
+# nor trust less than the channel last said. Said in the kernel log, on a line that starts with "hades-update:".
+HADES_UPDATE_ANCHOR=/flash/hades-update-anchor.json
+hades_update_anchor() {
+  local kept="$HADES_UPDATE_TRUST/policy.json" in="$HADES_UPDATE_TRUST/.anchor-in" out="$HADES_UPDATE_TRUST/.anchor-out"
+  local log=/tmp/hades-anchor.log
+  [ "$LIVE" = "yes" ] && return 0
+  [ -n "$disk" ] || return 0
+  [ -L "$HADES_UPDATE_TRUST" ] && return 0
+  [ -f "$kept" ] || [ -f "$HADES_UPDATE_ANCHOR" ] || return 0
+  [ -f "/sysroot$HADES_UPDATE_CLIENT" ] && [ -x /sysroot/usr/bin/python3 ] || return 0
+  if [ -f "$kept" ] && [ -f "$HADES_UPDATE_ANCHOR" ] && [ "$(md5sum <"$kept")" = "$(md5sum <"$HADES_UPDATE_ANCHOR")" ]; then
+    return 0
+  fi
+  ( umask 077 && mkdir -p "$HADES_UPDATE_TRUST" ) || return 0
+  rm -f "$in" "$out" "$log"
+  [ -f "$HADES_UPDATE_ANCHOR" ] && cp "$HADES_UPDATE_ANCHOR" "$in"
+  # (the storage is the same in the system that runs: the same paths)
+  hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" anchor "$in" "$out"
+  if [ -f "$out" ]; then
+    if mount -o remount,rw /flash; then
+      cp "$out" "$HADES_UPDATE_ANCHOR.new" && sync && mv -f "$HADES_UPDATE_ANCHOR.new" "$HADES_UPDATE_ANCHOR"
+      rm -f "$HADES_UPDATE_ANCHOR.new"
+      sync
+      mount -o remount,ro /flash
+    fi
+  fi
+  rm -f "$in" "$out"
+  hades_update_say "$(tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //')"
+  rm -f "$log"
+  return 0
 }
 
 # An update placed in the update folder by hand (over the network, with SSH, from Kodi's file manager) replaces the
@@ -1481,11 +1526,18 @@ hades_update_backup() {
 }
 
 hades_update_gate() {
-  local log=/tmp/hades-update-gate.log
+  local log=/tmp/hades-update-gate.log what
   hades_sb_installed && return 0
   if [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
-    hades_update_say "an update placed in the update folder is installed without a check: chosen in the settings (as in LibreELEC)"
-    return 0
+    # (Hades: with a press, as everything that lowers the protection: a program can choose "any" for itself. Without
+    # it, the choice goes back to asking, and the update waits in the folder as one that was not approved)
+    if hades_confirm "install the update placed in the update folder without a check (\"any\", chosen in the settings)."; then
+      hades_update_say "an update placed in the update folder is installed without a check: chosen in the settings (as in LibreELEC), and allowed with a press"
+      return 0
+    fi
+    rm -f "$HADES_UPDATE_STATE/manual-updates"
+    hades_update_fail other 0 "The update was not installed: nobody pressed the power button or Enter to allow it. Updates placed by hand are checked again; it is left in the update folder."
+    return 1
   fi
   if [ -f "$UPDATE_TAR" ]; then
     set -- "$UPDATE_TAR"
@@ -1502,6 +1554,22 @@ hades_update_gate() {
      hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" check-update "$UPDATE_ROOT" \
        "$HADES_UPDATE_STATE/approved-update.json" "$@"; then
     StopProgress "done"
+    # (Hades: an update that the channel did not sign, approved on the screen, and going back to an older release, each
+    # with a press: the approval and the yes to going back are files of the storage, which a program can write. Without
+    # the press they are used up, and the update waits in the folder)
+    what=""
+    if grep -q 'going back to an older release' "$log"; then
+      what="go back to an older release: $(tail -n 1 "$log" | sed -e 's/^hades_update: //' -e 's/ is .*//')."
+    elif grep -q '^hades_update: .* is the update approved on this system' "$log"; then
+      what="install the update approved on the screen, which the update channel did not sign: $(tail -n 1 "$log" | sed -e 's/^hades_update: //' -e 's/ is .*//')."
+    fi
+    if [ -n "$what" ]; then
+      if ! hades_confirm "$what"; then
+        hades_update_used
+        hades_update_fail other 0 "The update was not installed: nobody pressed the power button or Enter to allow it. It is left in the update folder."
+        return 1
+      fi
+    fi
     hades_update_say "$(tail -n 1 "$log" | sed 's/^hades_update: //')"
     # (an approval, and a yes to going back, is for one update: used now)
     hades_update_used
@@ -3280,6 +3348,358 @@ hades_iommu_report() {
   hades_iommu_log "DMA translation is on: $what"
 }
 
+# Hades: the seal (linux-9820 to 9824, security/hades/seal.c). Just before systemd starts, the init seals the disk that
+# this system starts from, and only a restart takes the seal away. From then on, whatever runs, root included:
+#   - the disk is written only through the storage that is mounted already: no new opening of it or of its partitions
+#     for writing, no write outside its partitions, no SCSI, ATA, NVMe or MMC command that writes or reads its sectors,
+#     no other driver and no usbfs for its USB device; a disk that comes back after the seal is sealed again;
+#   - nothing on the boot partition changes but the diagnostics (hades-diag, and the switch DIAG-ON/DIAG-OFF);
+#   - no EFI variable is written but BootNext, to this system or to Windows (usr/lib/libreelec/hades-bootnext);
+#   - with the key of Secure Boot in its slot, the slot is not opened and its sectors are not read;
+#   - the kernel is locked down: integrity, or confidentiality with a key in the slot.
+# What would change the boot partition is asked for in the storage (/storage/.hades-requests, which internal-disks
+# writes while the system is sealed) and done here, at the next start, before the seal (hades_requests): what lowers
+# the protection (the boot menus starting the entry that shows the internal disks, a start without the seal) only
+# with a press of the power button or of Enter within 30 seconds (hades_confirm), which no program can make: nothing
+# of the system runs while the init asks. The result of each request is left for the settings in
+# /storage/.hades-requests/result. Where the boot menus change here (a request, or the switch of the diagnostics), the
+# system starts again at once, so that the start is made by them, as it was before the seal. A start is not sealed:
+#   - in the entry Installer, at the first start (fs-resize makes the storage and restarts), and with a boot partition
+#     over the network;
+#   - for one start, or for every start (/flash/hades-unsealed, sealed itself), when a person asked for it in the
+#     settings and pressed the key here.
+# What a start did is in the kernel log, on lines that start with "hades-seal:", and in /dev/.hades_seal for the
+# settings: "sealed", or "not sealed: <why>".
+HADES_SEAL_SKIP=""
+HADES_SEAL_LINE=""
+HADES_SEAL_LOCK=""
+HADES_SYS_UP=""
+HADES_REQ=/sysroot/storage/.hades-requests
+HADES_UNSEALED=/sysroot/flash/hades-unsealed
+
+hades_seal_say() {
+  echo "hades-seal: $1" >/dev/kmsg 2>/dev/null
+}
+
+# The programs of the system that runs, with the /dev, /proc, /sys, /run and /tmp of this start (and the EFI variables,
+# read-only), once its /flash and /storage are in /sysroot (prepare_sysroot). Taken away again before the init hands
+# over (hades_system_down).
+hades_system_up() {
+  local m
+  HADES_SYS_UP=""
+  for m in dev proc sys run tmp; do
+    if ! mount --bind /$m /sysroot/$m; then
+      hades_system_down
+      return 1
+    fi
+    HADES_SYS_UP="$m $HADES_SYS_UP"
+  done
+  if [ -d /sys/firmware/efi/efivars ] &&
+     mount -t efivarfs -o ro,nosuid,nodev,noexec efivarfs /sysroot/sys/firmware/efi/efivars 2>/dev/null; then
+    HADES_SYS_UP="efivars $HADES_SYS_UP"
+  fi
+  return 0
+}
+
+hades_system_down() {
+  local m
+  for m in $HADES_SYS_UP; do
+    if [ "$m" = efivars ]; then
+      umount /sysroot/sys/firmware/efi/efivars 2>/dev/null
+    else
+      umount /sysroot/$m 2>/dev/null
+    fi
+  done
+  HADES_SYS_UP=""
+}
+
+hades_system() {
+  chroot /sysroot /usr/bin/env -i PATH=/usr/bin:/usr/sbin LC_ALL=C HOME=/storage "$@"
+}
+
+# A press of the power button or of Enter within 30 seconds (usr/lib/libreelec/hades-confirm), after the screen says
+# what it allows ($1, one sentence). 0: pressed.
+hades_confirm() {
+  local rc m bound=""
+  clear
+  echo ""
+  echo "LibreELEC Hades: $1"
+  echo ""
+  echo "To allow it, press the power button or Enter within 30 seconds."
+  echo "Otherwise nothing changes, and LibreELEC Hades starts as before."
+  echo ""
+  # (at an update, before hades_system_up: /dev and /proc for that one program)
+  if [ -z "$HADES_SYS_UP" ]; then
+    for m in dev proc; do
+      mount --bind /$m /sysroot/$m && bound="$m $bound"
+    done
+  fi
+  hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-confirm 30 --console >/tmp/hades-confirm.log 2>&1
+  rc=$?
+  for m in $bound; do
+    umount /sysroot/$m 2>/dev/null
+  done
+  hades_seal_say "asked: \"$1\"; $(tail -n 1 /tmp/hades-confirm.log 2>/dev/null)"
+  rm -f /tmp/hades-confirm.log
+  clear
+  return $rc
+}
+
+hades_request_result() {
+  echo "$1" >>"$HADES_REQ/result" 2>/dev/null
+  hades_seal_say "request: $1"
+}
+
+# The boot partition writable for one change, as the other steps of the init make it ($1: the command)
+hades_flash_rw() {
+  local rc
+  mount -o remount,rw /sysroot/flash || return 1
+  sh -c "$1"
+  rc=$?
+  sync
+  mount -o remount,ro /sysroot/flash
+  return $rc
+}
+
+# The requests that the system left in the storage while it was sealed, done before the seal of this start. A request
+# is a file of /storage/.hades-requests, a regular file of root, never a link; what it says is taken only when it is one
+# of the words below. Each is done once: it goes, whatever comes of it, and its result is left in "result".
+#   unseal   "once": this start without the seal; "always": every start (/flash/hades-unsealed). With a press.
+#   seal     "always": the starts are sealed again (/flash/hades-unsealed goes). No press: it raises the protection.
+#   menu     one line per change of the boot menus, as internal-disks takes it: "on" (with a press: the menus start
+#            the entry that shows the internal disks), "off", "wait N", "option NAME on|off"; in that order.
+hades_request_file() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -t "$1" 2>/dev/null | awk '{ print $5 }')" = 0 ]
+}
+
+hades_requests() {
+  local d=$HADES_REQ what line rc n=0 confirmed=""
+  [ -d "$d" ] && [ ! -L "$d" ] || return 0
+  # (the result of the requests of before stays until there are new ones: the settings read it, and take it away, when
+  # Kodi starts, and a start that the menus changed by them is made again at once, before Kodi)
+  [ -e "$d/unseal" ] || [ -L "$d/unseal" ] || [ -e "$d/seal" ] || [ -L "$d/seal" ] || [ -e "$d/menu" ] ||
+    [ -L "$d/menu" ] || return 0
+  rm -f "$d/result"
+  if [ -e "$d/unseal" ] || [ -L "$d/unseal" ]; then
+    what=""
+    hades_request_file "$d/unseal" && what=$(head -n 1 "$d/unseal" 2>/dev/null)
+    rm -f "$d/unseal"
+    case "$what" in
+      once)
+        if hades_confirm "this start without the seal (the boot partition, the disk of the system and the EFI variables can be changed until the next restart)."; then
+          HADES_SEAL_SKIP="asked for in the settings, for this start, and allowed with a press"
+          hades_request_result "unseal once: done"
+        else
+          hades_request_result "unseal once: not allowed (no press)"
+        fi
+        ;;
+      always)
+        if hades_confirm "every start without the seal, until it is turned on again in the settings (the boot partition, the disk of the system and the EFI variables can be changed)."; then
+          if hades_flash_rw "echo 'every start of LibreELEC Hades without the seal, allowed with a press' >$HADES_UNSEALED"; then
+            hades_request_result "unseal always: done"
+          else
+            hades_request_result "unseal always: failed (the boot partition could not be written)"
+          fi
+        else
+          hades_request_result "unseal always: not allowed (no press)"
+        fi
+        ;;
+      *)
+        hades_request_result "unseal: not a request (taken as nothing)"
+        ;;
+    esac
+  fi
+  if [ -e "$d/seal" ] || [ -L "$d/seal" ]; then
+    what=""
+    hades_request_file "$d/seal" && what=$(head -n 1 "$d/seal" 2>/dev/null)
+    rm -f "$d/seal"
+    if [ "$what" = always ]; then
+      if [ ! -e "$HADES_UNSEALED" ] || hades_flash_rw "rm -f $HADES_UNSEALED"; then
+        hades_request_result "seal always: done"
+      else
+        hades_request_result "seal always: failed (the boot partition could not be written)"
+      fi
+    else
+      hades_request_result "seal: not a request (taken as nothing)"
+    fi
+  fi
+  if [ -e "$d/menu" ] || [ -L "$d/menu" ]; then
+    if hades_request_file "$d/menu"; then
+      cp "$d/menu" /tmp/hades-menu-requests 2>/dev/null
+    else
+      rm -f /tmp/hades-menu-requests
+      hades_request_result "menu: not a request (taken as nothing)"
+    fi
+    rm -f "$d/menu"
+    if [ -f /tmp/hades-menu-requests ]; then
+      if grep -qx on /tmp/hades-menu-requests; then
+        if hades_confirm "the boot menus start the entry that shows the internal disks (Show the internal disks, in the settings)."; then
+          confirmed=yes
+        fi
+      fi
+      while read -r line; do
+        n=$((n + 1))
+        [ $n -le 32 ] || break
+        case "$line" in
+          on)
+            if [ "$confirmed" != yes ]; then
+              hades_request_result "menu on: not allowed (no press)"
+              continue
+            fi
+            ;;
+          off | "wait "[1-9] | "wait "[1-2][0-9] | "wait 30") ;;
+          "option i915.hdmi_hdr_gmp on" | "option i915.hdmi_hdr_gmp off" | \
+          "option amdgpu.dvbridge_dce on" | "option amdgpu.dvbridge_dce off" | \
+          "option i915.pcon_hd_audio on" | "option i915.pcon_hd_audio off" | \
+          "option initcall_debug on" | "option initcall_debug off") ;;
+          *)
+            hades_request_result "menu: a line that is not a request (taken as nothing)"
+            continue
+            ;;
+        esac
+        # (the words of the line, split by the shell: each one is checked above)
+        hades_system /usr/lib/libreelec/internal-disks $line </dev/null >/tmp/hades-menu-out 2>&1
+        rc=$?
+        if [ $rc = 0 ]; then
+          hades_request_result "menu $line: done"
+        else
+          hades_request_result "menu $line: failed (internal-disks: status $rc, $(tail -n 1 /tmp/hades-menu-out 2>/dev/null))"
+        fi
+      done </tmp/hades-menu-requests
+      rm -f /tmp/hades-menu-requests /tmp/hades-menu-out
+    fi
+  fi
+  return 0
+}
+
+# What the system did by itself at each start with the boot partition writable, done here while it is (the services
+# that did it find nothing left to do): the block of an update that starts the system at once goes from the menus
+# (hades-menu-once), and initcall_debug is set as the switch of the diagnostics says (kernel-line.sh). The menus are
+# summed in between (HADES_MENUS_BEFORE): what changes them from there on (kernel-line.sh and the requests) is for the
+# start that the menus make, so the system then starts again (hades_seal_prepare).
+HADES_MENUS_BEFORE=""
+HADES_REQ_RESTART=""
+hades_menus_sum() {
+  cat /sysroot/flash/syslinux.cfg /sysroot/flash/EFI/BOOT/grub.cfg 2>/dev/null | md5sum
+}
+
+hades_seal_chores() {
+  [ -f /sysroot/usr/lib/libreelec/hades-menu-once ] &&
+    hades_system /bin/sh /usr/lib/libreelec/hades-menu-once </dev/null >/dev/null 2>&1
+  HADES_MENUS_BEFORE=$(hades_menus_sum)
+  [ -f /sysroot/usr/lib/hades-diag/kernel-line.sh ] &&
+    hades_system /bin/sh /usr/lib/hades-diag/kernel-line.sh </dev/null >/dev/null 2>&1
+  return 0
+}
+
+# The key slot of Secure Boot that fs-resize of 1.2 to 1.3.2 carried into the storage it made left its old blocks where
+# the storage of the image was, with the key in them (the file system made over them does not clear what it does not
+# use). Looked for once, where a slot holds a key: in the first 256 MiB of the partition of the storage, the pieces of
+# 1024 bytes in blocks that its file system does not use that start with the first line of a slot or are a piece of
+# it, never the blocks of the slot itself, are written over with zeros (usr/lib/libreelec/hades-key-copies).
+# /storage/.hades-secureboot/old-copies says that it was done.
+hades_key_copies() {
+  local mark=/sysroot/storage/.hades-secureboot/old-copies
+  [ -e "$mark" ] && return 0
+  [ -f /sysroot/usr/lib/libreelec/hades-key-copies ] || return 0
+  if hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-key-copies /storage/.hades-secureboot/key \
+       >/tmp/hades-key-copies.log 2>&1; then
+    ( umask 077 && tail -n 1 /tmp/hades-key-copies.log >"$mark" )
+  fi
+  hades_sb_say "$(tail -n 1 /tmp/hades-key-copies.log 2>/dev/null)"
+  rm -f /tmp/hades-key-copies.log
+}
+
+# Whether this start is sealed, and the line of the seal (HADES_SEAL_LINE, HADES_SEAL_LOCK), made while the system can
+# still be read; hades_seal_now writes it at the last moment.
+hades_seal_prepare() {
+  local f=/sys/kernel/security st cur win list slot="" lock=integrity others=deny keep_slot keep_dir state
+  if [ "$HADES_INSTALLER" = yes ]; then
+    HADES_SEAL_SKIP="the entry Installer"
+  elif [ "$FLASH_NETBOOT" = yes ]; then
+    HADES_SEAL_SKIP="a boot partition over the network"
+  elif [ -e /sysroot/storage/.please_resize_me ]; then
+    if [ -d /sysroot/storage/.kodi ] || [ -d /sysroot/storage/.config ] || [ -d /sysroot/storage/.cache ]; then
+      # (fs-resize would only take the mark away and restart: done here, and the start goes on, sealed)
+      rm -f /sysroot/storage/.please_resize_me
+      hades_seal_say "a storage in use with the mark of a first start: the mark is taken away (fs-resize would not make the storage again)"
+    else
+      HADES_SEAL_SKIP="the first start (fs-resize makes the storage, and restarts)"
+    fi
+  fi
+  if [ -z "$HADES_SEAL_SKIP" ]; then
+    hades_system_up || HADES_SEAL_SKIP="the system could not be reached to prepare it"
+  fi
+  if [ -z "$HADES_SEAL_SKIP" ]; then
+    hades_seal_chores
+    hades_requests
+    # (a start without the seal that was allowed here is this one: the menus are for the next)
+    if [ -z "$HADES_SEAL_SKIP" ] && [ "$(hades_menus_sum)" != "$HADES_MENUS_BEFORE" ]; then
+      HADES_REQ_RESTART=yes
+    fi
+    if [ -z "$HADES_SEAL_SKIP" ] && [ -f "$HADES_UNSEALED" ]; then
+      HADES_SEAL_SKIP="chosen in the settings for every start, and allowed with a press ($HADES_UNSEALED)"
+    fi
+  fi
+  if [ -z "$HADES_SEAL_SKIP" ]; then
+    [ -e $f/lockdown ] || mount -t securityfs -o nosuid,nodev,noexec securityfs $f >/dev/null 2>&1
+    [ -e $f/hades/seal ] || HADES_SEAL_SKIP="this kernel has no seal"
+  fi
+  if [ -z "$HADES_SEAL_SKIP" ]; then
+    # BootNext: the entry of this start and the one of Windows, as hades-bootnext reads them
+    st=$(hades_system /bin/sh /usr/lib/libreelec/hades-bootnext status </dev/null 2>/dev/null)
+    cur=$(echo "$st" | sed -n 's/^current=\([0-9A-F][0-9A-F][0-9A-F][0-9A-F]\)$/\1/p')
+    win=$(echo "$st" | sed -n 's/^windows=\([0-9A-F][0-9A-F][0-9A-F][0-9A-F]\)$/\1/p')
+    list=$cur
+    [ -n "$win" ] && [ "$win" != "$cur" ] && list="${list:+$list,}$win"
+    # the key slot, where it is now
+    keep_slot=$HADES_SB_SLOT keep_dir=$HADES_SB_SLOT_DIR
+    HADES_SB_SLOT=/sysroot$keep_slot HADES_SB_SLOT_DIR=/sysroot$keep_dir
+    state=$(hades_sb_slot_state)
+    HADES_SB_SLOT=$keep_slot HADES_SB_SLOT_DIR=$keep_dir
+    if [ "$state" = key ]; then
+      slot=/sysroot$HADES_SB_SLOT
+      lock=confidentiality
+      hades_key_copies
+    fi
+    # the other partitions of this disk, in the entries that show the internal disks (their own rules decide)
+    [ "$HADES_ENTRY_HIDES" = no ] && others=allow
+    HADES_SEAL_LINE="flash=/sysroot/flash storage=/sysroot/storage${slot:+ slot=$slot}${list:+ bootnext=$list} others=$others"
+    HADES_SEAL_LOCK=$lock
+  fi
+  hades_system_down
+  if [ -n "$HADES_REQ_RESTART" ]; then
+    hades_seal_say "the boot menus were changed (as asked in the settings, or by the switch of the diagnostics): the system starts again, from them"
+    echo "The boot menus were changed as asked: LibreELEC Hades starts again."
+    sync
+    umount /sysroot/storage 2>/dev/null
+    umount /sysroot/flash 2>/dev/null
+    do_reboot
+  fi
+  if [ -n "$HADES_SEAL_SKIP" ]; then
+    hades_seal_say "this start is not sealed: $HADES_SEAL_SKIP"
+    echo "not sealed: $HADES_SEAL_SKIP" >/dev/.hades_seal 2>/dev/null
+  fi
+  return 0
+}
+
+# The seal, at the last moment (only builtins of the shell: /proc and /sys are in /sysroot already). Where the kernel
+# refuses it (it says why in its log), the system starts as it did before the seal, and says so.
+hades_seal_now() {
+  local f=/sysroot/sys/kernel/security s=""
+  [ -n "$HADES_SEAL_LINE" ] || return 0
+  echo "$HADES_SEAL_LOCK" >$f/lockdown 2>/dev/null
+  echo "$HADES_SEAL_LINE" >$f/hades/seal 2>/dev/null
+  read -r s <$f/hades/seal 2>/dev/null
+  if [ "$s" = sealed ]; then
+    echo "sealed" >/sysroot/dev/.hades_seal 2>/dev/null
+    echo "hades-seal: sealed ($HADES_SEAL_LINE; locked down: $HADES_SEAL_LOCK)" >/sysroot/dev/kmsg 2>/dev/null
+  else
+    echo "not sealed: the kernel refused it (its log says why)" >/sysroot/dev/.hades_seal 2>/dev/null
+    echo "hades-seal: not sealed: the kernel refused \"$HADES_SEAL_LINE\" (its lines before say why)" >/sysroot/dev/kmsg 2>/dev/null
+  fi
+}
+
 # Do init tasks to bring up system
 
 # hide kernel log messages on console
@@ -3429,6 +3849,7 @@ for BOOT_STEP in \
     hide_other_disks \
     hide_chosen_disks \
     hide_from_usb \
+    hades_update_anchor \
     check_update \
     hades_update_result_keep \
     prepare_sysroot; do
@@ -3462,6 +3883,8 @@ hide_chosen_disks_again
 hide_from_usb_again
 # Hades: what the IOMMU does with DMA in this start (see hades_iommu_report)
 hades_iommu_report
+# Hades: the requests left while the system was sealed, and whether and how this start is sealed (see hades_seal_prepare)
+hades_seal_prepare
 
 # move some special filesystems
 /usr/bin/busybox mount --move /dev /sysroot/dev
@@ -3529,6 +3952,9 @@ fi
 if [ "$STORAGE_NETBOOT" = "yes" ]; then
   echo "" > /sysroot/dev/.storage_netboot
 fi
+
+# Hades: the seal, at the last moment (see hades_seal_prepare)
+hades_seal_now
 
 # switch to new sysroot and start real init
 exec /usr/bin/busybox switch_root /sysroot /usr/lib/systemd/systemd $INIT_ARGS

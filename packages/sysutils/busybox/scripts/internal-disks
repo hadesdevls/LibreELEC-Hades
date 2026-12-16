@@ -1352,6 +1352,135 @@ option_change() {
   exit 20
 }
 
+# Hades: while the system is sealed (security/hades/seal.c: /sys/kernel/security/hades/seal says "sealed"), nothing
+# writes the boot partition. A change is asked for in the storage instead, in /storage/.hades-requests/menu, one line
+# per change as it is written here ("on", "off", "wait N", "option NAME on|off"), and the init makes it at the next
+# start, before the seal (hades_requests), then starts the system again so that the start is made by the new menus;
+# turning the setting on waits there for a press of the power button or of Enter. A change is looked at first as it
+# is when it is made (the menus known, "on" not in live mode: exit status 10 to 13, nothing asked for); where the menus
+# are as asked already, an earlier request of the same thing goes and nothing is asked for. Otherwise the request
+# takes the place of an earlier one of the same thing (the setting, the wait, an option), and what was asked for is
+# printed with the word "requested" on a second line, exit status 0. While a request waits, status, wait and option
+# NAME print what was asked for, and "requested" on a second line. What the init made of it is in
+# /storage/.hades-requests/result after the next start.
+SEAL=/sys/kernel/security/hades/seal
+REQUESTS=/storage/.hades-requests
+
+sealed() {
+  local s=""
+  # (2>/dev/null first: where the file is missing, as in the init before securityfs is mounted, the shell says so
+  # on the standard error of the redirection that fails, before a later 2>/dev/null applies)
+  read -r s 2>/dev/null <"$SEAL"
+  [ "$s" = sealed ]
+}
+
+# What a later request replaces: the setting, the wait, or "option NAME"
+request_key() {
+  case "$1" in
+    on|off) echo setting ;;
+    "wait "*) echo wait ;;
+    "option "*) echo "${1% *}" ;;
+  esac
+}
+
+# The requests, but the one of $1 (a key); then $2 (a line), if any
+request_put() {
+  local key=$1 line=$2 old
+  umask 077
+  if [ -L "$REQUESTS" ] || ! mkdir -p "$REQUESTS" || [ -L "$REQUESTS/menu" ]; then
+    say "the request could not be left in $REQUESTS"
+    exit 20
+  fi
+  rm -f "$REQUESTS/menu.new"
+  {
+    if [ -f "$REQUESTS/menu" ]; then
+      while read -r old; do
+        [ "$(request_key "$old")" = "$key" ] || echo "$old"
+      done <"$REQUESTS/menu"
+    fi
+    [ -z "$line" ] || echo "$line"
+  } >"$REQUESTS/menu.new" || { rm -f "$REQUESTS/menu.new"; say "the request could not be left in $REQUESTS"; exit 20; }
+  if [ -s "$REQUESTS/menu.new" ]; then
+    mv -f "$REQUESTS/menu.new" "$REQUESTS/menu"
+  else
+    rm -f "$REQUESTS/menu.new" "$REQUESTS/menu"
+  fi
+  sync
+}
+
+# The value asked for of a key (on, off, a number of seconds), or nothing
+request_of() {
+  local line
+  [ -f "$REQUESTS/menu" ] && [ ! -L "$REQUESTS/menu" ] || return 0
+  while read -r line; do
+    [ "$(request_key "$line")" = "$1" ] && echo "${line##* }"
+  done <"$REQUESTS/menu" | tail -n 1
+}
+
+if sealed; then
+  line=""
+  if [ $# -eq 1 ] && { [ "$1" = on ] || [ "$1" = off ]; }; then
+    line=$1
+  elif [ $# -eq 2 ] && [ "$1" = wait ]; then
+    case "$2" in [1-9]|[12][0-9]|30) line="wait $2" ;; esac
+  elif [ $# -eq 3 ] && [ "$1" = option ] && known_option "$2"; then
+    case "$3" in on|off) line="option $2 $3" ;; esac
+  fi
+  if [ -n "$line" ]; then
+    key=$(request_key "$line")
+    want=${line##* }
+    case "$1" in
+      on|off) now=$(do_status) ;;
+      wait) now=$(wait_status) ;;
+      option) now=$(option_status "$2") ;;
+    esac
+    st=$?
+    if [ $st != 0 ]; then
+      echo "$now"
+      exit $st
+    fi
+    if [ "$want" = on ] && [ "$now" = "off live" ]; then
+      say "started in live mode, which has no entry that shows the internal disks"
+      exit 13
+    fi
+    if [ "$now" = "$want" ] || { [ "$1" = off ] && [ "$now" = "off live" ]; } ||
+       { [ "$want" = on ] && [ "$now" = "on libreelec-menu" ]; }; then
+      request_put "$key" ""
+      echo "$want"
+      exit 0
+    fi
+    request_put "$key" "$line"
+    echo "$want"
+    echo requested
+    exit 0
+  fi
+  key=""
+  if [ $# -eq 1 ] && [ "$1" = status ]; then
+    key=setting
+  elif [ $# -eq 1 ] && [ "$1" = wait ]; then
+    key=wait
+  elif [ $# -eq 2 ] && [ "$1" = option ] && known_option "$2"; then
+    key="option $2"
+  fi
+  asked=""
+  [ -n "$key" ] && asked=$(request_of "$key")
+  if [ -n "$asked" ]; then
+    case "$1" in
+      status) now=$(do_status) ;;
+      wait) now=$(wait_status) ;;
+      option) now=$(option_status "$2") ;;
+    esac
+    st=$?
+    if [ $st = 0 ]; then
+      echo "$asked"
+      echo requested
+      exit 0
+    fi
+    echo "$now"
+    exit $st
+  fi
+fi
+
 if [ $# -eq 1 ]; then
   case "$1" in
     status) do_status ;;
