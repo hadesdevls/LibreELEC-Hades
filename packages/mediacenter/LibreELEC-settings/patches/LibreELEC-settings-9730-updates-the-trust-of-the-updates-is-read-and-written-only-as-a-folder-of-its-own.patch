@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:58:56 +0000
+Subject: [PATCH] updates: the trust of the updates is read and written only as
+ a folder of its own
+
+The client followed /storage/.hades-update where it was a link: O_NOFOLLOW
+was only on the last name of each file. A program that writes the storage
+while the system is sealed could put a link there to a folder with a policy
+of the root keys that was valid once (an older floor, no later
+revocation), and the client would check updates with it; the init did not
+compare a linked folder with its copy in the boot partition either.
+
+The folder is opened with O_DIRECTORY | O_NOFOLLOW before it is read or
+written: a link, or anything but a folder, in its place raises OSError, and
+nothing is read through it nor written. The init moves such a link aside at
+the next start and puts the policy back from the boot partition, before any
+update is looked at, so what the client of a sealed system checks is what
+an update is installed with.
+---
+ resources/lib/hades_update.py | 39 ++++++++++++++++++++++++++---------
+ 1 file changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index bb9b3e3..462dd86 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -645,11 +645,30 @@ def remember(path, channel_name, serial):
+     os.replace(part, path)
+ 
+ 
++def _trust_folder(trust_dir=None):
++    '''TRUST_DIR (or trust_dir), to be read: a folder of its own. A link in its place, or anything but a folder, raises
++    OSError: nothing is read through it, nor written (a program that writes the storage could have the client trust
++    another policy that way; the init moves such a link aside, and puts the policy back from its copy in the boot
++    partition, at the next start). A folder that is not there is left to what reads it, which finds nothing.'''
++    folder = trust_dir or TRUST_DIR
++    try:
++        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
++    except FileNotFoundError:
++        return folder
++    os.close(fd)
++    return folder
++
++
+ def _trust_dir(trust_dir=None):
+-    '''TRUST_DIR (or trust_dir), made when it is not there, for its owner only.'''
++    '''TRUST_DIR (or trust_dir), made when it is not there, for its owner only, to be written: a folder of its own, as
++    _trust_folder() says.'''
+     folder = trust_dir or TRUST_DIR
+     os.makedirs(folder, mode=0o700, exist_ok=True)
+-    os.chmod(folder, 0o700)
++    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
++    try:
++        os.fchmod(fd, 0o700)
++    finally:
++        os.close(fd)
+     return folder
+ 
+ 
+@@ -657,7 +676,7 @@ def taken_serial(path, channel_name, trust_dir=None):
+     '''The highest manifest serial taken from the channel: the higher of path (STATE_DIR's state.json) and TRUST_DIR's,
+     which no restore of a backup takes back. 0 when there is none.'''
+     return max(stored_serial(path, channel_name),
+-               stored_serial(os.path.join(trust_dir or TRUST_DIR, KEPT_MANIFEST_NAME), channel_name))
++               stored_serial(os.path.join(_trust_folder(trust_dir), KEPT_MANIFEST_NAME), channel_name))
+ 
+ 
+ def keep_serial(path, channel_name, serial, trust_dir=None):
+@@ -857,7 +876,7 @@ def stored_policy(trust_dir=None, roots=None):
+     '''The policy taken before (keep_policy), checked again from roots, the root keys of the image (chain_policy). None
+     when there is none. Raises ChannelError when there is one that does not hold together from them (damaged, or not
+     signed by the channel).'''
+-    path = os.path.join(trust_dir or TRUST_DIR, KEPT_POLICY_NAME)
++    path = os.path.join(_trust_folder(trust_dir), KEPT_POLICY_NAME)
+     try:
+         pairs = _read_kept(path)
+     except FileNotFoundError:
+@@ -919,7 +938,7 @@ def anchor(anchor_in, anchor_out, channel_dir=None, trust_dir=None):
+     channel = read_channel(channel_dir or CHANNEL_DIR)
+     if channel is None or not channel.roots:
+         return 'nothing to anchor: this system has no root keys of an update channel'
+-    kept_path = os.path.join(trust_dir or TRUST_DIR, KEPT_POLICY_NAME)
++    kept_path = os.path.join(_trust_folder(trust_dir), KEPT_POLICY_NAME)
+ 
+     def newest(path):
+         try:
+@@ -1087,7 +1106,7 @@ def fetch_releases(channel, trust, trust_dir=None, timeout=30, context=None):
+     signature = fetch(url + '.sig', SIGNATURE_MAX, timeout, context)
+     verify_releases(data, signature, trust.keys)
+     c = parse_releases(data, channel.name)
+-    path = os.path.join(trust_dir or TRUST_DIR, KEPT_RELEASES_NAME)
++    path = os.path.join(_trust_folder(trust_dir), KEPT_RELEASES_NAME)
+     taken = stored_serial(path, channel.name)
+     if c['serial'] < taken:
+         raise Untrusted(f'list of releases {c["serial"]} is older than list {taken}, taken before')
+@@ -1141,7 +1160,7 @@ def read_rollback(path):
+ def forget_rollback(trust_dir=None, unless=None):
+     '''Removes the consent to going back, unless it is for the file named unless (a link is removed, never what it points
+     to).'''
+-    path = os.path.join(trust_dir or TRUST_DIR, ROLLBACK_NAME)
++    path = os.path.join(_trust_folder(trust_dir), ROLLBACK_NAME)
+     if unless is not None:
+         try:
+             if read_rollback(path)['name'] == unless:
+@@ -1157,7 +1176,7 @@ def forget_rollback(trust_dir=None, unless=None):
+ def _held(trust_dir=None):
+     '''The release serial of the hold (hold()), or 0.'''
+     try:
+-        h = strict_json(_read_small(os.path.join(trust_dir or TRUST_DIR, HOLD_NAME), APPROVAL_MAX))
++        h = strict_json(_read_small(os.path.join(_trust_folder(trust_dir), HOLD_NAME), APPROVAL_MAX))
+         fields(h, frozenset(('format', 'serial')), what='the hold')
+         if h['format'] != HOLD_FORMAT or not whole(h['serial'], 1, 2 ** 53):
+             raise ValueError('not a hold of this format')
+@@ -1181,7 +1200,7 @@ def held(serial, trust_dir=None):
+ def forget_hold(trust_dir=None):
+     '''Removes the hold (a release chosen on the screen: automatic updates are as before).'''
+     try:
+-        os.remove(os.path.join(trust_dir or TRUST_DIR, HOLD_NAME))
++        os.remove(os.path.join(_trust_folder(trust_dir), HOLD_NAME))
+     except OSError:
+         pass
+ 
+@@ -1483,7 +1502,7 @@ def check_kept(folder, tar, channel_dir=None, os_release='/etc/os-release', same
+         raise ChannelError(f'release {r["version"]} ({serial}) has been withdrawn by the update channel (its floor is '
+                            f'{t.floor}, or it is revoked)')
+     if serial < running and how == RELEASES:
+-        if not _consented(os.path.join(trust_dir or TRUST_DIR, ROLLBACK_NAME), r):
++        if not _consented(os.path.join(_trust_folder(trust_dir), ROLLBACK_NAME), r):
+             raise ChannelError(f'release {r["version"]} ({serial}) is older than this system ({running}): going back '
+                                'needs the yes of the person at the screen, which was not given for this file')
+         if back is not None:

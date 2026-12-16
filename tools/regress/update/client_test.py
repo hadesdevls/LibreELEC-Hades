@@ -702,6 +702,30 @@ with open(os.path.join(TH, 'hold.json'), 'w') as f:
     f.write(json.dumps({'format': 'hades-update-hold-1', 'serial': 2000199, 'more': 1}))
 check('hold: a field more, not a hold', not hu.held(2000099, TH))
 
+# ---- the folder of the trust, a folder of its own (LibreELEC-settings-9730): a link in its place is neither read nor
+# written through (the init moves it aside at the next start, and puts the policy back from the boot partition)
+TDF = fresh('trust-real')
+PF = hu.parse_policy(*policy(1, 'c', 'b', floor=1030299))
+hu.keep_policy(PF, TDF)
+hu.keep_serial(os.path.join(T, 'none.json'), 'stable', 7, TDF)
+listing = sorted(os.listdir(TDF))
+TDL = os.path.join(T, 'trust-link')
+os.symlink(TDF, TDL)
+check('trust folder: a folder of its own is read', hu.stored_policy(TDF, ch.roots) is not None
+      and hu.taken_serial(os.path.join(T, 'none.json'), 'stable', TDF) == 7)
+raises('trust folder: a link in its place, the policy behind it not read', OSError, hu.stored_policy, TDL, ch.roots)
+raises('trust folder: a link in its place, no trust taken from it', OSError, hu.trust, ch, TDL)
+raises('trust folder: a link in its place, the serial behind it not read', OSError, hu.taken_serial,
+       os.path.join(T, 'none.json'), 'stable', TDL)
+raises('trust folder: a link in its place, nothing kept through it', OSError, hu.keep_policy, PF, TDL)
+raises('trust folder: a link in its place, no hold written through it', OSError, hu.hold, 2000199, TDL)
+check('trust folder: what the link points at as it was', sorted(os.listdir(TDF)) == listing, sorted(os.listdir(TDF)))
+TDN = os.path.join(T, 'trust-file')
+with open(TDN, 'w') as f:
+    f.write('not a folder')
+raises('trust folder: a file in its place is not read', OSError, hu.stored_policy, TDN, ch.roots)
+check('trust folder: one that is not there holds nothing', hu.stored_policy(os.path.join(T, 'trust-none'), ch.roots) is None)
+
 # ---- the command line of the init
 old_argv_out = io.StringIO()
 U = fresh('cli')
