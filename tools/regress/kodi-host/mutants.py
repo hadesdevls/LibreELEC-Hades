@@ -218,6 +218,9 @@ MUTANTS = [
     # counted as the picture's own, as any RPU as coded was before
     m('rpu-unread-own-before', P, [('  return rpu != nullptr && size >= 2 && rpu[0] == 25 && (rpu[1] >> 2) == 2;',
                                     '  return rpu != nullptr;')], {'dvconvert': 2}),
+    # Hades 2.0: after a seek, the first return of a stream to its RPUs waited the doubled count of before
+    m('rpu-back-after-seek-before', P, [('  return afterReset && first < back ? first : back;',
+                                         '  return afterReset && false ? first : back;')], {'dvconvert': 2}),
     m('p20-cpu-pictures-before', P, [('         (profile == 5 || profile == 8 || profile == 10 || profile == 20);',
                                       '         (profile == 5 || profile == 8 || profile == 10);')], {'dvconvert': 2}),
     m('conversion-layer-ignored', P, [('(setting == ConversionSetting::ALSO_ENHANCEMENT && profile == 7 && enhancementLayer)',

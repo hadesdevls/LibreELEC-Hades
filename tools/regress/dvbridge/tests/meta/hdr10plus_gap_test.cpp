@@ -5,8 +5,8 @@
 // graphics overlay flag (WithGraphicsOverlay()), in HDR10PlusVsif.h.
 //
 // The runner proves the checks with mutants of HDR10PlusVsif.h: a picture without metadata gets no InfoFrame
-// (none held), PB27 as MakeVsif() leaves it, and the last InfoFrame held over a picture whose metadata it
-// cannot carry.
+// (none held), PB27 as MakeVsif() leaves it, the last InfoFrame held over a picture whose metadata it cannot
+// carry, and the return after a seek that waits as long as the last return did.
 
 #include "utils/HDR10PlusVsif.h"
 
@@ -188,6 +188,35 @@ int main()
     h.Refused();
     Check(gone && !h.Message().empty(), "12 refused in a row: HDR10+ is left, and the log says it");
     Check(PresentUntilBack(h, b) == 48, "12 refused in a row: back after 48 with metadata it can carry");
+  }
+  {
+    // a seek while HDR10+ is left: the first return after it waits BACK pictures, as the first return of the
+    // stream; the count before the seek goes on, should it leave again
+    Gap g;
+    g.Picture(a);
+    bool held = false;
+    std::string got;
+    MissingUntilGone(g, a, &held);
+    got += std::to_string(PresentUntilBack(g, a)) + " ";
+    MissingUntilGone(g, a, &held); // (back would be 96)
+    g.Flush();
+    got += std::to_string(PresentUntilBack(g, a)) + " ";
+    MissingUntilGone(g, a, &held);
+    got += std::to_string(PresentUntilBack(g, a));
+    Check(got == "48 48 192", "left, back, left, a seek: back after 48, then 192 once it leaves again: " + got);
+    // a seek while HDR10+ is on changes nothing of the count
+    Gap h;
+    h.Picture(a);
+    MissingUntilGone(h, a, &held);
+    PresentUntilBack(h, a);
+    MissingUntilGone(h, a, &held);
+    PresentUntilBack(h, a); // (96)
+    h.Flush();
+    h.Picture(a);
+    MissingUntilGone(h, a, &held);
+    const unsigned int back = PresentUntilBack(h, a);
+    Check(back == 192, "a seek while HDR10+ is on: the next return waits as it would have (192): " +
+                           std::to_string(back));
   }
   {
     // a new stream: everything as at first

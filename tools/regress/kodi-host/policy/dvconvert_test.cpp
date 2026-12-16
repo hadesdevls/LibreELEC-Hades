@@ -125,6 +125,13 @@ int main()
               !DVBRIDGE::CodedRpuRead(type2, 1) && !DVBRIDGE::CodedRpuRead(nullptr, 4) &&
               DVBRIDGE::RpuRepeated(true, DVBRIDGE::CodedRpuRead(type3, sizeof type3)) &&
               !DVBRIDGE::RpuRepeated(true, DVBRIDGE::CodedRpuRead(type2, sizeof type2)));
+    // (2.0: after a seek, the first return of a stream that had left its RPUs waits no longer than its first return
+    // did, DV_RPU_BACK; the doubled count goes on should it leave again; a seek on its own RPUs changes nothing)
+    Check("the pictures in a row with their RPU to return: after a seek that found the stream without them, at most "
+          "those of a first return; otherwise its count",
+          DVBRIDGE::RpuBackNeeded(96, 48, true) == 48 && DVBRIDGE::RpuBackNeeded(1440, 48, true) == 48 &&
+              DVBRIDGE::RpuBackNeeded(48, 48, true) == 48 && DVBRIDGE::RpuBackNeeded(96, 48, false) == 96 &&
+              DVBRIDGE::RpuBackNeeded(1440, 48, false) == 1440);
   }
 
   // ---- where the picture goes: the rectangles are Kodi's (source part, place in the window; top left origin)
