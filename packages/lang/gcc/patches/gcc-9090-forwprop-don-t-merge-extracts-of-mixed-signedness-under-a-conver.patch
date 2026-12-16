@@ -1,0 +1,239 @@
+From d3a8d4f4d460135dc467d0be3e75ea2dabf350da Mon Sep 17 00:00:00 2001
+From: liuhongt <hongtao.liu@intel.com>
+Date: Thu, 3 Dec 2026 19:18:21 -0800
+Subject: [PATCH] forwprop: Don't merge extracts of mixed signedness under a
+ conversion [PR129248]
+
+simplify_vector_constructor accepts elements that were extracted with a
+type differing only in signedness from the source vector's element type
+(tree_nop_conversion_p), and records the extracted type of the first
+element of ORIG[0] in orig_elem_type[0].  When the elements are then
+converted, the permuted vector is converted with that one signedness.
+If other elements were extracted with the opposite signedness, as in
+
+  out[0] = a[0];
+  out[1] = ((signed char vector) a)[1];
+
+they get zero-extended instead of sign-extended (or vice versa).
+
+Track a single orig_elem_type for all extracted elements, note when a
+later extract differs from it in signedness, and give up in that case
+if there is a conversion.
+
+gcc/ChangeLog:
+
+	PR tree-optimization/129248
+	* tree-ssa-forwprop.cc (simplify_vector_constructor): Replace
+	orig_elem_type[2] with a single orig_elem_type.  Reject a
+	conversion when the extracted elements differ in signedness.
+
+gcc/testsuite/ChangeLog:
+
+	PR tree-optimization/129248
+	* gcc.dg/torture/pr129248.c: New test.
+	* gcc.target/i386/pr129248.c: New test.
+
+(cherry picked from commit 4ad4f797b143a03f472c9e8adca4156f5b4ffd94)
+(cherry picked from commit d3a8d4f4d460135dc467d0be3e75ea2dabf350da)
+---
+ gcc/testsuite/gcc.dg/torture/pr129248.c  | 46 +++++++++++++++++++
+ gcc/testsuite/gcc.target/i386/pr129248.c | 56 ++++++++++++++++++++++++
+ gcc/tree-ssa-forwprop.cc                 | 35 ++++++++++-----
+ 3 files changed, 126 insertions(+), 11 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/torture/pr129248.c
+ create mode 100644 gcc/testsuite/gcc.target/i386/pr129248.c
+
+diff --git a/gcc/testsuite/gcc.dg/torture/pr129248.c b/gcc/testsuite/gcc.dg/torture/pr129248.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/torture/pr129248.c
+@@ -0,0 +1,46 @@
++/* PR tree-optimization/129248 */
++/* { dg-do run } */
++/* { dg-additional-options "-Wno-psabi" } */
++
++typedef unsigned char U __attribute__((vector_size (16)));
++typedef signed char S __attribute__((vector_size (16)));
++
++__attribute__((noipa)) void
++f (U a, int *out)
++{
++  out[0] = a[0];
++  out[1] = ((S) a)[1];
++}
++
++__attribute__((noipa)) void
++g (U a, int *out)
++{
++  out[0] = ((S) a)[0];
++  out[1] = a[1];
++}
++
++__attribute__((noipa)) void
++h (U a, U b, int *out)
++{
++  out[0] = a[0];
++  out[1] = ((S) b)[1];
++}
++
++int
++main ()
++{
++  U a = { 200, 200 };
++  U b = { 200, 200 };
++  int out[2];
++
++  f (a, out);
++  if (out[0] != 200 || out[1] != -56)
++    __builtin_abort ();
++  g (a, out);
++  if (out[0] != -56 || out[1] != 200)
++    __builtin_abort ();
++  h (a, b, out);
++  if (out[0] != 200 || out[1] != -56)
++    __builtin_abort ();
++  return 0;
++}
+diff --git a/gcc/testsuite/gcc.target/i386/pr129248.c b/gcc/testsuite/gcc.target/i386/pr129248.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/pr129248.c
+@@ -0,0 +1,56 @@
++/* PR tree-optimization/129248 */
++/* { dg-do run } */
++/* { dg-options "-O2 -msse4.1" } */
++/* { dg-require-effective-target sse4 } */
++
++#ifndef CHECK_H
++#define CHECK_H "sse4_1-check.h"
++#endif
++
++#ifndef TEST
++#define TEST sse4_1_test
++#endif
++
++#include CHECK_H
++
++typedef unsigned char U __attribute__((vector_size (16)));
++typedef signed char S __attribute__((vector_size (16)));
++
++__attribute__((noipa)) void
++f (U a, int *out)
++{
++  out[0] = a[0];
++  out[1] = ((S) a)[1];
++}
++
++__attribute__((noipa)) void
++g (U a, int *out)
++{
++  out[0] = ((S) a)[0];
++  out[1] = a[1];
++}
++
++__attribute__((noipa)) void
++h (U a, U b, int *out)
++{
++  out[0] = a[0];
++  out[1] = ((S) b)[1];
++}
++
++static void
++TEST (void)
++{
++  U a = { 200, 200 };
++  U b = { 200, 200 };
++  int out[2];
++
++  f (a, out);
++  if (out[0] != 200 || out[1] != -56)
++    abort ();
++  g (a, out);
++  if (out[0] != -56 || out[1] != 200)
++    abort ();
++  h (a, b, out);
++  if (out[0] != 200 || out[1] != -56)
++    abort ();
++}
+diff --git a/gcc/tree-ssa-forwprop.cc b/gcc/tree-ssa-forwprop.cc
+--- a/gcc/tree-ssa-forwprop.cc
++++ b/gcc/tree-ssa-forwprop.cc
+@@ -3904,7 +3904,8 @@ simplify_vector_constructor (gimple_stmt_iterator *gsi)
+ 
+   orig[0] = NULL;
+   orig[1] = NULL;
+-  tree orig_elem_type[2] = {};
++  tree orig_elem_type = NULL_TREE;
++  bool elem_sign_mismatch = false;
+   conv_code = ERROR_MARK;
+   bool maybe_ident = true;
+   bool maybe_blend[2] = { true, true };
+@@ -3961,9 +3962,15 @@ simplify_vector_constructor (gimple_stmt_iterator *gsi)
+ 	      orig[j] = ref;
+ 	      /* Track what element type was actually extracted (which may
+ 		 differ in signedness from the vector's element type due to
+-		 tree_nop_conversion_p).  */
+-	      if (!orig_elem_type[j])
+-		orig_elem_type[j] = TREE_TYPE (op1);
++		 tree_nop_conversion_p).  The first extraction is always
++		 from ORIG[0]; remember whether a later one, from either
++		 vector, differs in signedness.  A vector type has the
++		 signedness of its element type.  */
++	      if (!orig_elem_type)
++		orig_elem_type = TREE_TYPE (op1);
++	      else if (TYPE_UNSIGNED (TREE_TYPE (op1))
++		       != TYPE_UNSIGNED (orig_elem_type))
++		elem_sign_mismatch = true;
+ 	      if (elem != i || j != 0)
+ 		maybe_ident = false;
+ 	      if (elem != i)
+@@ -4028,6 +4035,12 @@ simplify_vector_constructor (gimple_stmt_iterator *gsi)
+   if (! orig[0]
+       || ! VECTOR_TYPE_P (TREE_TYPE (orig[0])))
+     return false;
++
++  /* A conversion of the permuted vector converts every element with the
++     signedness of ORIG_ELEM_TYPE, which is wrong if the elements were
++     extracted with different signedness.  */
++  if (conv_code != ERROR_MARK && elem_sign_mismatch)
++    return false;
+   refnelts = TYPE_VECTOR_SUBPARTS (TREE_TYPE (orig[0])).to_constant ();
+   /* We currently do not handle larger destination vectors.  */
+   if (refnelts < nelts)
+@@ -4042,11 +4055,11 @@ simplify_vector_constructor (gimple_stmt_iterator *gsi)
+   tree perm_eltype = TREE_TYPE (TREE_TYPE (orig[0]));
+   bool sign_change_p = false;
+   if (conv_code != ERROR_MARK
+-      && orig_elem_type[0]
+-      && TYPE_SIGN (orig_elem_type[0]) != TYPE_SIGN (perm_eltype))
++      && orig_elem_type
++      && TYPE_SIGN (orig_elem_type) != TYPE_SIGN (perm_eltype))
+     {
+       perm_eltype = signed_or_unsigned_type_for
+-	(TYPE_UNSIGNED (orig_elem_type[0]), perm_eltype);
++	(TYPE_UNSIGNED (orig_elem_type), perm_eltype);
+       sign_change_p = true;
+     }
+   tree conv_src_type = build_vector_type (perm_eltype, nelts);
+@@ -4088,8 +4101,8 @@ simplify_vector_constructor (gimple_stmt_iterator *gsi)
+ 	  if (CONVERT_EXPR_CODE_P (conv_code)
+ 	      && (2 * TYPE_PRECISION (TREE_TYPE (TREE_TYPE (orig[0])))
+ 		  == TYPE_PRECISION (TREE_TYPE (type)))
+-	      && orig_elem_type[0]
+-	      && useless_type_conversion_p (orig_elem_type[0],
++	      && orig_elem_type
++	      && useless_type_conversion_p (orig_elem_type,
+ 					    TREE_TYPE (TREE_TYPE (orig[0])))
+ 	      && mode_for_vector (as_a <scalar_mode>
+ 				  (TYPE_MODE (TREE_TYPE (TREE_TYPE (orig[0])))),
+@@ -4130,8 +4143,8 @@ simplify_vector_constructor (gimple_stmt_iterator *gsi)
+ 	  else if (CONVERT_EXPR_CODE_P (conv_code)
+ 		   && (TYPE_PRECISION (TREE_TYPE (TREE_TYPE (orig[0])))
+ 		       == 2 * TYPE_PRECISION (TREE_TYPE (type)))
+-		   && orig_elem_type[0]
+-		   && useless_type_conversion_p (orig_elem_type[0],
++		   && orig_elem_type
++		   && useless_type_conversion_p (orig_elem_type,
+ 						 TREE_TYPE (TREE_TYPE (orig[0])))
+ 		   && mode_for_vector (as_a <scalar_mode>
+ 				         (TYPE_MODE

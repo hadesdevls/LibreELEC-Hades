@@ -1,0 +1,93 @@
+From 2ed77adcb3b51d17cc3d39a2815086add8684da0 Mon Sep 17 00:00:00 2001
+From: Jakub Jelinek <jakub@redhat.com>
+Date: Thu, 26 Nov 2026 09:30:24 +0100
+Subject: [PATCH] match.pd: Disable A ? B : B folding for C++ FE COND_EXPRs
+ with bit-fields [PR128970]
+
+The following testcase ICEs because match.pd folds a from GENERIC POV
+invalid COND_EXPR and then type verification fails.
+The C++ FE for COND_EXPRs with bit-fields in second and/or third operand
+uses TREE_TYPE on the COND_EXPR the promoted type, but on the second/third
+operand unpromoted, because COND_EXPRs can also appear on lhs and in that
+case promotion would be harmful.  Normally the C++ FE fixes this in
+cp_fold_r soon before gimplification.
+Now, on this testcase before we do so we call cp_fully_fold which in the end
+does fold on the COND_EXPR and cache that.  That already returns and
+caches invalid expression (without needed cast).  cp_fold_r then modifies
+the COND_EXPR in place (and I think doesn't invalidate the cache) and then
+we end up IL without necessary conversion and ICE on type verification.
+
+cp_fold actually already has code to fix it up, added for PR70285, PR81607.
+The reason why it doesn't work here is that the first operand of COND_EXPR
+(i.e. the condition) has side-effects, and then match.pd emitted code
+wraps it into a COMPOUND_EXPR with the side-effects evaluated in its
+first operand and the missing cast in the second operand.
+
+This patch fixes it by performing the promotion on the COND_EXPR before
+we pass it to middle-end for optimizations rather than trying to fix it
+afterwards.
+
+2026-11-26  Jakub Jelinek  <jakub@redhat.com>
+
+	PR c++/128970
+	* cp-gimplify.cc (cp_fold) <case COND_EXPR>: If op1 and/or op2
+	are bit-fields, promote them to TREE_TYPE (x) before folding instead
+	of trying to fix it after folding.
+
+	* g++.dg/opt/pr128970.C: New test.
+
+Reviewed-by: Jason Merrill <jason@redhat.com>
+(cherry picked from commit a38d46e1ddf4c735a82728701c987979dc30ce64)
+(cherry picked from commit 2ed77adcb3b51d17cc3d39a2815086add8684da0)
+---
+ gcc/cp/cp-gimplify.cc               | 17 ++++++++++-------
+ gcc/testsuite/g++.dg/opt/pr128970.C |  7 +++++++
+ 2 files changed, 17 insertions(+), 7 deletions(-)
+ create mode 100644 gcc/testsuite/g++.dg/opt/pr128970.C
+
+diff --git a/gcc/cp/cp-gimplify.cc b/gcc/cp/cp-gimplify.cc
+--- a/gcc/cp/cp-gimplify.cc
++++ b/gcc/cp/cp-gimplify.cc
+@@ -3735,6 +3735,16 @@ cp_fold (tree x, fold_flags_t flags)
+ 	    }
+ 	}
+ 
++      /* If either op1 or op2 or both are bit-fields, promote them now,
++	 as middle-end folding doesn't expect COND_EXPR with inconsistent
++	 types.  At this point we shouldn't care whether COND_EXPR or what
++	 it folds into is an lvalue or rvalue, after all middle-end
++	 folding doesn't differentiate that either.  */
++      if (op1 && is_bitfield_expr_with_lowered_type (op1))
++	op1 = fold_convert_loc (loc, TREE_TYPE (x), op1);
++      if (op2 && is_bitfield_expr_with_lowered_type (op2))
++	op2 = fold_convert_loc (loc, TREE_TYPE (x), op2);
++
+       if (op0 == error_mark_node
+ 	  || op1 == error_mark_node
+ 	  || op2 == error_mark_node)
+@@ -3746,13 +3756,6 @@ cp_fold (tree x, fold_flags_t flags)
+       else
+ 	x = fold (x);
+ 
+-      /* A COND_EXPR might have incompatible types in branches if one or both
+-	 arms are bitfields.  If folding exposed such a branch, fix it up.  */
+-      if (TREE_CODE (x) != code
+-	  && x != error_mark_node
+-	  && !useless_type_conversion_p (TREE_TYPE (org_x), TREE_TYPE (x)))
+-	x = fold_convert (TREE_TYPE (org_x), x);
+-
+       break;
+ 
+     case CALL_EXPR:
+diff --git a/gcc/testsuite/g++.dg/opt/pr128970.C b/gcc/testsuite/g++.dg/opt/pr128970.C
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/pr128970.C
+@@ -0,0 +1,7 @@
++// PR c++/128970
++// { dg-do compile }
++
++struct S { int b : 3; } s = {};
++int foo () { return 1; }
++int bar () { return (foo () ? s.b : s.b) > 0; }
++int main () { return bar (); }

@@ -1,0 +1,108 @@
+From e6c9813541736501006e0c02a9ebcde1004326cf Mon Sep 17 00:00:00 2001
+From: Jakub Jelinek <jakub@redhat.com>
+Date: Thu, 3 Dec 2026 11:22:14 +0100
+Subject: [PATCH] combine: Fix wrong-code due to force_int_to_mode [PR129193]
+
+The following testcase is miscompiled on x86_64-linux when trying
+to simplify
+(set (reg:DI 113)
+    (lshiftrt:DI (subreg:DI (not:TI (lshiftrt:TI (reg:TI 106 [ x ])
+                    (const_int 27 [0x1b]))) 0)
+        (const_int 63 [0x3f])))
+(note, the not vs. lshiftrt nesting is exchanged already earlier
+because in the end it doesn't make a difference when we use
+lowpart subreg).
+The problem is that force_int_to_mode like most of combine.cc
+performs everything on HOST_WIDE_INTs.
+force_int_to_mode is called recursively, on the NOT above with
+xmode TImode, mask of 0x8000000000000000 (we are testing the sign
+bit of the DImode subreg), and the NOT case (second hunk) actually
+verifies that floor_log2 of the mask (63) + the shift count (27)
+is smaller than precision of xmode (TImode, i.e. 128 bits).
+It is, great, but because we perform everything in HOST_WIDE_INTs,
+when the code does
+temp = gen_int_mode (mask << INTVAL (XEXP (XEXP (x, 0), 1)), xmode);
+it shits that HOST_WIDE_INT_UC (0x8000000000000000) left by 27
+and the only significant bit is shifted away, so the NOT is actually
+completely ignored because it is turned into XOR with 0.
+
+The code was already testing that the shift count must be smaller
+than HOST_BITS_PER_WIDE_INT, but as this shows, until we rewrite this
+to work on wide_ints, we need to make sure that the sum of
+the shift count and floor_log2 (mask) is smaller than xmode precision
+and also smaller than HOST_BITS_PER_WIDE_INT.
+
+The following patch checks that, and also similarly adjusts the IOR/XOR
+case earlier that the NOT case attempts to match.
+
+2026-12-03  Jakub Jelinek  <jakub@redhat.com>
+
+	PR rtl-optimization/129193
+	* combine.cc (force_int_to_mode) <case XOR>: Make sure
+	for non-HWI_COMPUTABLE_MODE_Ps we don't shift away significant bits.
+	<case NOT>: Likewise.
+
+	* gcc.dg/pr129193.c: New test.
+
+Reviewed-by: Richard Biener <rguenth@suse.de>
+(cherry picked from commit 40a9b7537cb93a7e5265c17597ca751cee182f5d)
+(cherry picked from commit e6c9813541736501006e0c02a9ebcde1004326cf)
+---
+ gcc/combine.cc                  |  6 ++----
+ gcc/testsuite/gcc.dg/pr129193.c | 22 ++++++++++++++++++++++
+ 2 files changed, 24 insertions(+), 4 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/pr129193.c
+
+diff --git a/gcc/combine.cc b/gcc/combine.cc
+--- a/gcc/combine.cc
++++ b/gcc/combine.cc
+@@ -8984,11 +8984,10 @@ force_int_to_mode (rtx x, scalar_int_mode mode, scalar_int_mode xmode,
+       if (GET_CODE (XEXP (x, 0)) == LSHIFTRT
+ 	  && CONST_INT_P (XEXP (XEXP (x, 0), 1))
+ 	  && INTVAL (XEXP (XEXP (x, 0), 1)) >= 0
+-	  && INTVAL (XEXP (XEXP (x, 0), 1)) < HOST_BITS_PER_WIDE_INT
+ 	  && CONST_INT_P (XEXP (x, 1))
+ 	  && ((INTVAL (XEXP (XEXP (x, 0), 1))
+ 	       + floor_log2 (INTVAL (XEXP (x, 1))))
+-	      < GET_MODE_PRECISION (xmode))
++	      < MIN (GET_MODE_PRECISION (xmode), HOST_BITS_PER_WIDE_INT))
+ 	  && (UINTVAL (XEXP (x, 1))
+ 	      & ~nonzero_bits (XEXP (x, 0), xmode)) == 0)
+ 	{
+@@ -9248,8 +9247,7 @@ force_int_to_mode (rtx x, scalar_int_mode mode, scalar_int_mode xmode,
+ 	  && CONST_INT_P (XEXP (XEXP (x, 0), 1))
+ 	  && INTVAL (XEXP (XEXP (x, 0), 1)) >= 0
+ 	  && (INTVAL (XEXP (XEXP (x, 0), 1)) + floor_log2 (mask)
+-	      < GET_MODE_PRECISION (xmode))
+-	  && INTVAL (XEXP (XEXP (x, 0), 1)) < HOST_BITS_PER_WIDE_INT)
++	      < MIN (GET_MODE_PRECISION (xmode), HOST_BITS_PER_WIDE_INT)))
+ 	{
+ 	  temp = gen_int_mode (mask << INTVAL (XEXP (XEXP (x, 0), 1)), xmode);
+ 	  temp = simplify_gen_binary (XOR, xmode, XEXP (XEXP (x, 0), 0), temp);
+diff --git a/gcc/testsuite/gcc.dg/pr129193.c b/gcc/testsuite/gcc.dg/pr129193.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/pr129193.c
+@@ -0,0 +1,22 @@
++/* PR rtl-optimization/129193 */
++/* { dg-do run { target int128 } } */
++/* { dg-options "-O2" } */
++
++[[gnu::noipa]] int
++foo (__int128 x)
++{
++  return (long) (~x >> 27) < 0;
++}
++
++int
++main ()
++{
++  if (foo (0) != 1)
++    __builtin_abort ();
++  if (foo (((__int128) 1) << (26 + __SIZEOF_LONG__ * __CHAR_BIT__)) != 0)
++    __builtin_abort ();
++  if (foo (~(((__int128) 1) << (26 + __SIZEOF_LONG__ * __CHAR_BIT__))) != 1)
++    __builtin_abort ();
++  if (foo (-1) != 0)
++    __builtin_abort ();
++}

@@ -1,0 +1,70 @@
+From 9673881e95458dd2711372148a53b943fa83aae3 Mon Sep 17 00:00:00 2001
+From: Jakub Jelinek <jakub@redhat.com>
+Date: Sat, 28 Nov 2026 10:15:18 +0100
+Subject: [PATCH] expmed: Avoid compiler UB [PR129091]
+
+This code computes a mask in two spots, but when thissize is 63
+where it should compute HOST_WIDE_INT_C (0x7fffffffffffffff) mask,
+it invokes UB (for pre-C++23 already maybe on the left shift, I forgot
+the C++20 and earlier rule, for C++23 and later on the subtraction,
+because 1L << 63 is LONG_MIN and subtracting one from it is overflows.
+
+Fixed by using HOST_WIDE_INT_1U instead, GEN_INT works fine with
+both HOST_WIDE_INT and unsigned HOST_WIDE_INT and in these cases
+as other & operand is unsigned HOST_WIDE_INT it doesn't change
+anything except remove UB.
+
+2026-11-28  Jakub Jelinek  <jakub@redhat.com>
+
+	PR middle-end/129091
+	* expmed.cc (store_split_bit_field): Use HOST_WIDE_INT_1U
+	instead of HOST_WIDE_INT_1 in 2 left shifts.
+
+	* gcc.dg/pr129091.c: New test.
+
+Reviewed-by: Andrea Pinski <andrew.pinski@oss.qualcomm.com>
+(cherry picked from commit b20d26da1d10536fd3e5448f6b467f62ecdb4e73)
+(cherry picked from commit 9673881e95458dd2711372148a53b943fa83aae3)
+---
+ gcc/expmed.cc                   |  4 ++--
+ gcc/testsuite/gcc.dg/pr129091.c | 11 +++++++++++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/pr129091.c
+
+diff --git a/gcc/expmed.cc b/gcc/expmed.cc
+--- a/gcc/expmed.cc
++++ b/gcc/expmed.cc
+@@ -1452,7 +1452,7 @@ store_split_bit_field (rtx op0, opt_scalar_int_mode op0_mode,
+ 	  if (CONST_INT_P (value))
+ 	    part = GEN_INT (((unsigned HOST_WIDE_INT) (INTVAL (value))
+ 			     >> (bitsize - bitsdone - thissize))
+-			    & ((HOST_WIDE_INT_1 << thissize) - 1));
++			    & ((HOST_WIDE_INT_1U << thissize) - 1));
+           /* Likewise, but the source is little-endian.  */
+           else if (reverse)
+ 	    part = extract_fixed_bit_field (word_mode, value, value_mode,
+@@ -1474,7 +1474,7 @@ store_split_bit_field (rtx op0, opt_scalar_int_mode op0_mode,
+ 	  if (CONST_INT_P (value))
+ 	    part = GEN_INT (((unsigned HOST_WIDE_INT) (INTVAL (value))
+ 			     >> bitsdone)
+-			    & ((HOST_WIDE_INT_1 << thissize) - 1));
++			    & ((HOST_WIDE_INT_1U << thissize) - 1));
+ 	  /* Likewise, but the source is big-endian.  */
+           else if (reverse)
+ 	    part = extract_fixed_bit_field (word_mode, value, value_mode,
+diff --git a/gcc/testsuite/gcc.dg/pr129091.c b/gcc/testsuite/gcc.dg/pr129091.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/pr129091.c
+@@ -0,0 +1,11 @@
++/* PR middle-end/129091 */
++/* { dg-do compile { target int128 } } */
++/* { dg-options "-O0" } */
++
++struct S { long long : 63; __int128 b : 64; };
++
++void
++foo (struct S *p)
++{
++  p->b = 0;
++}

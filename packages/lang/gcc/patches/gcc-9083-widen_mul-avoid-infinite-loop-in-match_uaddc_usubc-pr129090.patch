@@ -1,0 +1,78 @@
+From a82ece4d91c079b28e5648a0e85597526dbe7c68 Mon Sep 17 00:00:00 2001
+From: Jakub Jelinek <jakub@redhat.com>
+Date: Sun, 29 Nov 2026 18:43:07 +0100
+Subject: [PATCH] widen_mul: Avoid infinite loop in match_uaddc_usubc
+ [PR129090]
+
+The following testcase hangs in match_uaddc_usubc.  We expect two
+different .ADD_OVERFLOW calls or two different .SUB_OVERFLOW calls
+(and later even verify that, one has to be chained to the other
+through IMAGPART_EXPR to one of the arguments dependency).
+The problem is that we make the assumption that there are 2 different
+calls already during the checking, it goes like
+  for (int i = (ifn == IFN_ADD_OVERFLOW ? 1 : 0); i >= 0; --i)
+    for (gimple *ovf = ovf1; ovf; ovf = (ovf == ovf1 ? ovf2 : NULL))
+      {
+        tree arg = gimple_call_arg (ovf, i);
+...
+and the rest of the loop body has some code + one continue and one break.
+If we break, great, we found it, if we don't, for ovf1 != ovf2 this
+loops exactly twice per outer loop, first with ovf set to ovf1 and then
+with ovf set to ovf2.  If ovf1 == ovf2, this loops forever if it doesn't
+break (sure, it could be rewritten to do
+    for (int j = 0; j < 2; j++)
+      {
+        tree ovf = j ? ovf2 : ovf1;
+        tree arg = gimple_call_arg (ovf, i);
+...
+But the ovf1 == ovf2 case is never going to match, so the following
+patch rejects it earlier.
+
+2026-11-29  Jakub Jelinek  <jakub@redhat.com>
+
+	PR tree-optimization/129090
+	* tree-ssa-math-opts.cc (match_uaddc_usubc): Punt if ovf1 == ovf2.
+
+	* gcc.dg/pr129090.c: New test.
+
+Reviewed-by: Richard Biener <rguenth@suse.de>
+(cherry picked from commit 230b204d15b4b69bdf2741d6dbe5e8d80da5fa66)
+(cherry picked from commit a82ece4d91c079b28e5648a0e85597526dbe7c68)
+---
+ gcc/testsuite/gcc.dg/pr129090.c | 16 ++++++++++++++++
+ gcc/tree-ssa-math-opts.cc       |  1 +
+ 2 files changed, 17 insertions(+)
+ create mode 100644 gcc/testsuite/gcc.dg/pr129090.c
+
+diff --git a/gcc/testsuite/gcc.dg/pr129090.c b/gcc/testsuite/gcc.dg/pr129090.c
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/pr129090.c
+@@ -0,0 +1,16 @@
++/* PR tree-optimization/129090 */
++/* { dg-do compile } */
++/* { dg-options "-O2" } */
++
++unsigned long
++foo (unsigned long x, unsigned long y, unsigned long z, unsigned long w)
++{
++  for (int i = 0; i < 3; i++)
++    {
++      unsigned long o;
++      bool c = __builtin_sub_overflow (y, z, &o);
++      w += i;
++      x -= o + c + w;
++    }
++  return x;
++}
+diff --git a/gcc/tree-ssa-math-opts.cc b/gcc/tree-ssa-math-opts.cc
+--- a/gcc/tree-ssa-math-opts.cc
++++ b/gcc/tree-ssa-math-opts.cc
+@@ -5418,6 +5418,7 @@ match_uaddc_usubc (gimple_stmt_iterator *gsi, gimple *stmt, tree_code code)
+       || !gimple_call_internal_p (ovf1)
+       || ((ifn = gimple_call_internal_fn (ovf1)) != IFN_ADD_OVERFLOW
+ 	  && ifn != IFN_SUB_OVERFLOW)
++      || ovf1 == ovf2
+       || !gimple_call_internal_p (ovf2, ifn)
+       || optab_handler (ifn == IFN_ADD_OVERFLOW ? uaddc5_optab : usubc5_optab,
+ 			TYPE_MODE (type)) == CODE_FOR_nothing

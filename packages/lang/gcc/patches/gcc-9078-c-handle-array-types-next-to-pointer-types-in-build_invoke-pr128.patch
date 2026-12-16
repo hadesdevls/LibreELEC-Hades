@@ -1,0 +1,80 @@
+From eb68d044ba89b687f8171fe77ce353b5acdd3d08 Mon Sep 17 00:00:00 2001
+From: Jakub Jelinek <jakub@redhat.com>
+Date: Tue, 17 Nov 2026 22:41:58 +0100
+Subject: [PATCH] c++: Handle array types next to pointer types in build_invoke
+ [PR128508]
+
+With
+-D_GLIBCXX_DO_NOT_USE_BUILTIN_TRAITS \
+-D'__is_invocable(x,y...)=std::is_invocable_v<x,y>' -include type_traits
+the following test passes, but otherwise (when using the intrinsic
+__is_invocable trait) it fails.  The difference is due to array-to-pointer
+decay.
+The following patch treats arrays the same as pointers.
+
+2026-11-17  Jakub Jelinek  <jakub@redhat.com>
+
+	PR c++/128508
+	* method.cc (build_invoke): Handle ARRAY_TYPE like POINTER_TYPE
+	due to array to pointer decay.
+
+	* g++.dg/ext/is_invocable8.C: New test.
+
+Reviewed-by: Jason Merrill <jason@redhat.com>
+(cherry picked from commit 000807c8cac183782fa87ac96fe06fcc68cbd502)
+(cherry picked from commit eb68d044ba89b687f8171fe77ce353b5acdd3d08)
+---
+ gcc/cp/method.cc                         |  4 +++-
+ gcc/testsuite/g++.dg/ext/is_invocable8.C | 30 ++++++++++++++++++++++++
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+ create mode 100644 gcc/testsuite/g++.dg/ext/is_invocable8.C
+
+diff --git a/gcc/cp/method.cc b/gcc/cp/method.cc
+--- a/gcc/cp/method.cc
++++ b/gcc/cp/method.cc
+@@ -2020,7 +2020,9 @@ build_invoke (tree fn_type, const_tree arg_types, tsubst_flags_t complain)
+ 
+       /* datum must be a class type or a pointer to a class type.  */
+       if (!CLASS_TYPE_P (non_ref_datum_type)
+-	  && !(POINTER_TYPE_P (non_ref_datum_type)
++	  && !((POINTER_TYPE_P (non_ref_datum_type)
++		/* Arrays decay to pointers.  */
++		|| TREE_CODE (non_ref_datum_type) == ARRAY_TYPE)
+ 	       && CLASS_TYPE_P (TREE_TYPE (non_ref_datum_type))))
+ 	{
+ 	  if (complain & tf_error)
+diff --git a/gcc/testsuite/g++.dg/ext/is_invocable8.C b/gcc/testsuite/g++.dg/ext/is_invocable8.C
+new file mode 100644
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/ext/is_invocable8.C
+@@ -0,0 +1,30 @@
++// { dg-do compile { target c++11 } }
++
++#define SA(X) static_assert((X),#X)
++
++struct S { int s; int foo (int); };
++struct D : S {};
++SA (__is_invocable (int S::*, S(&)[1]));
++SA (__is_invocable (int S::*, S(&)[2]));
++SA (__is_invocable (int S::*, S(&)[]));
++SA (__is_invocable (int S::*, S[1]));
++SA (__is_invocable (int S::*, S[2]));
++SA (__is_invocable (int S::*, S[]));
++SA (__is_invocable (int S::*, D(&)[1]));
++SA (__is_invocable (int S::*, D(&)[2]));
++SA (__is_invocable (int S::*, D(&)[]));
++SA (__is_invocable (int S::*, D[1]));
++SA (__is_invocable (int S::*, D[2]));
++SA (__is_invocable (int S::*, D[]));
++SA (__is_invocable (int (S::*) (int), S(&)[1], int));
++SA (__is_invocable (int (S::*) (int), S(&)[2], int));
++SA (__is_invocable (int (S::*) (int), S(&)[], int));
++SA (__is_invocable (int (S::*) (int), S[1], int));
++SA (__is_invocable (int (S::*) (int), S[2], int));
++SA (__is_invocable (int (S::*) (int), S[], int));
++SA (__is_invocable (int (S::*) (int), D(&)[1], int));
++SA (__is_invocable (int (S::*) (int), D(&)[2], int));
++SA (__is_invocable (int (S::*) (int), D(&)[], int));
++SA (__is_invocable (int (S::*) (int), D[1], int));
++SA (__is_invocable (int (S::*) (int), D[2], int));
++SA (__is_invocable (int (S::*) (int), D[], int));
