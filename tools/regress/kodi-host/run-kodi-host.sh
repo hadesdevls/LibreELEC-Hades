@@ -762,6 +762,16 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
                   -DTARGET_POSIX -DTARGET_LINUX -DKODI_TREE="\"$K\"" -I $X -I $X/platform/posix \
                   $S/video/ptsoffset_test.cpp $X/cores/VideoPlayer/DVDDemuxers/BlurayOffsetMetadata.cpp \
                   $X/platform/posix/threads/RecursiveMutex.cpp -o $D/t ;;
+      # (2.0: 3D Blu-ray subtitles that go 2D: the offset sequence that each play item of a playlist names, followed
+      # into the pictures of that play item, CSequenceHistory of PtsOffsetHistory.h with the real offset store;
+      # -DOLD_RULE, the sequence of the play item the stream was opened in, as before, and -DNOW_RULE, the one of the
+      # play item read for every picture, must fail)
+      pgsequence|pgsequence-old-rule|pgsequence-now-rule)
+                  $CXX $([ $t = pgsequence ] && echo "${WERR:-}"; [ $t = pgsequence-old-rule ] && echo -DOLD_RULE
+                         [ $t = pgsequence-now-rule ] && echo -DNOW_RULE) $SAN \
+                  -DTARGET_POSIX -DTARGET_LINUX -DKODI_TREE="\"$K\"" -I $X -I $X/platform/posix \
+                  $S/video/pgsequence_test.cpp $X/cores/VideoPlayer/DVDDemuxers/BlurayOffsetMetadata.cpp \
+                  $X/platform/posix/threads/RecursiveMutex.cpp -o $D/t ;;
       # (2.0, issue #52: the lines of a subtitle file at the time of the title, on a Blu-ray played from its menus:
       # BlurayTitleTime.h and PtsOffsetHistory.h of the tree with a model of the player; -DOLD_RULE, the lines at the
       # player's time as before, must fail)
@@ -1109,6 +1119,7 @@ pass_re() {
     filebitrate*) echo '^FILE-BITRATE PASSED' ;;
     mvwork*) echo '^MV-WORK PASSED' ;;
     ptsoffset*) echo '^PTS-OFFSET PASSED' ;;
+    pgsequence*) echo '^PG-SEQUENCE PASSED' ;;
     titleshift*) echo '^TITLE-SHIFT PASSED' ;;
     crop*) echo '^CROP PASSED' ;;
     demuxorder_src) echo '^DEMUXORDER-SRC PASSED$' ;;
@@ -1702,21 +1713,23 @@ stage_stereo() {
 # list of the mode in use, interlaced and the Dolby Vision bridge into Kodi's own buffers (twopictures; 1.3.2, issue
 # #47: a playback that stops on them leaves the menus side by side, with its mutants); (2.0, issue #52) the lines
 # of a subtitle file at the time of the title on a Blu-ray played from its menus (titleshift); (2.0) the part of the
-# picture that a file says is shown, Matroska's PixelCrop (crop). Each rule
+# picture that a file says is shown, Matroska's PixelCrop (crop); (2.0) the subtitles of a 3D Blu-ray at the depth of
+# the offset sequence that the play item of each picture names (pgsequence, with its mutants). Each rule
 # before must fail ("exit": its test exits with an error)
 stage_video() {
   check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
     fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress timeline stereo64 interleave_gl \
     ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel fpprobe twopictures titleshift crop demuxorder \
-    demuxorder_src
+    demuxorder_src pgsequence
   local t
   for t in bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter queuelevel fpdeep fpdeep_gl \
     shiftkept bdjstill drainprogress stereo64 interleave_gl ptsoffset guidepth stereoinplace filebitrate mvwork \
-    stereolabel fpprobe twopictures titleshift crop demuxorder; do
+    stereolabel fpprobe twopictures titleshift crop demuxorder pgsequence; do
     must_fail $t-old-rule exit
   done
   must_fail bdjstill-no-rule2 exit
-  mutants fpdeep_src modechoice_src refclock stereolabel twopictures titleshift crop demuxorder demuxorder_src
+  must_fail pgsequence-now-rule exit
+  mutants fpdeep_src modechoice_src refclock stereolabel twopictures titleshift crop demuxorder demuxorder_src pgsequence
   mutants_clean
 }
 stage_chroma() {

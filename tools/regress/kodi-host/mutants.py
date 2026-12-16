@@ -3076,6 +3076,20 @@ MUTANTS = [
       {'titleshift': 8}),
     m('title-shift-forget-keeps', 'xbmc/cores/VideoPlayer/PtsOffsetHistory.h',
       [('    m_history.Reset(0.0);\n    m_known = false;\n', '    m_known = false;\n')], {'titleshift': 1}),
+    # (2.0, the stage video) 3D Blu-ray subtitles at the depth of the sequence that the play item of each picture
+    # names: the play item read not followed; the sequence of now asked; a flush that keeps the sequences of before;
+    # the history that keeps the latest sequence alone
+    m('pgseq-not-followed', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp',
+      [('  FollowSubtitleOffsetPlayItem(*pPacket);\n', '')], {'pgsequence': 1}),
+    m('pgseq-sequence-of-now', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp',
+      [('  const int sequence{m_sequenceRead.At(pts)};', '  const int sequence{m_subtitleOffsetSequence};')],
+      {'pgsequence': 1}),
+    m('pgseq-flush-keeps', 'xbmc/cores/VideoPlayer/VideoPlayer.cpp',
+      [('  m_sequenceRead.Reset(m_subtitleOffsetSequence);\n', '')], {'pgsequence': 1}),
+    m('pgseq-history-latest', 'xbmc/cores/VideoPlayer/PtsOffsetHistory.h',
+      [('  void Changed(double from, int sequence) { m_history.Changed(from, sequence); }',
+        '  void Changed(double from, int sequence) { (void)from; m_history.Reset(sequence); }')],
+      {'pgsequence': 6}),
     m('title-time-no-wrap', 'xbmc/cores/VideoPlayer/DVDInputStreams/BlurayTitleTime.h',
       [('  int64_t clipTime = (timestamp - inTime) & (wrap - 1);', '  int64_t clipTime = timestamp - inTime;')],
       {'titleshift': 1}),
