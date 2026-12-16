@@ -566,6 +566,13 @@ struct PausePcm : EngineTest
           // (it plays out what it holds, 200 ms, as before)
           EXPECT_LE(told - stopping, 200.0) << c.name;
       }
+      // and the sink waited for room itself, where a pause or a resume stops the wait: no write of
+      // it found the device short of room. A write that waits in the device holds a pause or a
+      // resume that comes meanwhile for what is left of the wait, up to a period (50 ms here): the
+      // measures of the sound above take it only where that is past the bound of the host's load
+      if (c.takeBack)
+        EXPECT_LE(Device::Get().roomWaitMaxMs.load(), 1.0)
+            << c.name << ": a write of the sink waited in the device for room";
     }
   }
 };

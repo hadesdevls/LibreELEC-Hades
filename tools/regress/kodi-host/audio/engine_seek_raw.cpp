@@ -442,10 +442,15 @@ struct StartRaw : SeekRaw
     Kind last = Kind::OTHER; // what plays right before it
     uint32_t firstPacket = UINT32_MAX; // its number
     double firstErrMs = 1e300; // where it plays against the clock (positive: the sound ahead)
+    std::vector<std::string> log; // what the engine said of the start
   };
   Before StartOf(const Format& f)
   {
     Before b;
+    {
+      std::lock_guard<std::mutex> l(TestLogLock());
+      TestLog().clear();
+    }
     FakeClock clock;
     clock.Set(10000, false);
     AEAudioFormat format;
@@ -468,6 +473,12 @@ struct StartRaw : SeekRaw
     const double startedAt = NowMs();
     m_stream->Resume();
     Feed(f, 0x55, pts, 800);
+    {
+      std::lock_guard<std::mutex> l(TestLogLock());
+      for (auto& [level, line] : TestLog())
+        if (line.find("SyncStream") != std::string::npos)
+          b.log.push_back(line);
+    }
 
     auto pieces = Device::Get().Pieces();
     std::sort(pieces.begin(), pieces.end(),
@@ -545,6 +556,10 @@ TEST_F(StartRaw, PauseBurstsBeforeTheFirstFrameWithTheReceiverWoken)
     {
       const char* which = b == &kodi ? "as Kodi has it" : "with the receiver woken";
       EXPECT_EQ(0u, b->firstPacket) << which << ": the beginning of the stream was not heard";
+      // (where it was not, what the engine said of the start: whether it left packets out as late)
+      if (b->firstPacket != 0u)
+        for (const std::string& line : b->log)
+          printf("STARTRAW %s, %s: %s\n", f.name, which, line.c_str());
       EXPECT_LT(std::fabs(b->firstErrMs), ON_TIME_MS) << which << ": the first frame is off its time";
     }
   }

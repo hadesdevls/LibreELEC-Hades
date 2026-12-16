@@ -71,6 +71,10 @@ struct Device
   // loaded host
   std::atomic<double> lateAfterFlushMs{0};
   std::atomic<bool> lateNext{false};
+  // the most room that a write found missing in it (ms), and so waited for in it: a sink that waits
+  // for room itself (PCM on an output that gives back, CActiveAESink::WaitForRoom()) leaves none
+  // missing
+  std::atomic<double> roomWaitMaxMs{0};
   // it gives back what it has not played (as ALSA), but the newest keepMs it holds
   std::atomic<bool> takeBack{true};
   std::atomic<double> keepMs{1.0};
@@ -187,6 +191,8 @@ public:
       {
         std::lock_guard<std::mutex> l(d.lock);
         wait = d.endsAt - NowMs() + ms - d.bufferMs;
+        if (wait > d.roomWaitMaxMs)
+          d.roomWaitMaxMs = wait;
       }
       if (wait <= 0)
         break;
@@ -375,6 +381,7 @@ protected:
     d.failWrites = 0;
     d.lateAfterFlushMs = 0;
     d.lateNext = false;
+    d.roomWaitMaxMs = 0;
     d.takeBack = true;
     d.keepMs = 1.0;
     d.hdmi = m_hdmi;
