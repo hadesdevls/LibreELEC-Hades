@@ -9,8 +9,9 @@
 #   was left (no gap).
 # - One reader (one-*): the turns never begin, the cache settled before each seek of the user, and the seeks and reads
 #   of the source are those of Kodi's double cache (GOLDEN: one place, the user's seeks, the probes of a demuxer; the
-#   cache read as before is the reference). The quick ones (one-*-quick: the next seek at once, wherever the cache
-#   thread is) depend on its timing: their numbers of LIMITS are those of the cache as before.
+#   cache read as before is the reference; where the first seek comes at the opening, with the read that races it
+#   on either side, as with the code before: OPENING_RACE). The quick ones (one-*-quick: the next seek at once,
+#   wherever the cache thread is) depend on its timing: their numbers of LIMITS are those of the cache as before.
 # - Several places (many-*): the numbers of LIMITS (the time to play 25 s, the waits, the requests or reads of the
 #   source and what it sent), each at most what the cache as before gave, and where it did worse by far, well under it.
 # - The *-ff ones read as FFmpeg's demuxer of an MP4 reads over a network protocol: its buffer is made twice the
@@ -75,6 +76,29 @@ GOLDEN = {
     ],
     'many-http-inter-256-ff': [(0, 1, 1496, 196048017)],
 }
+
+# The scenarios whose first seek of the source comes at the opening (a header at the end, the probes of a Matroska):
+# it comes just as the cache thread ends a read, and falls before or after its next one from run to run, with the
+# code before too (mkvopen: 3 runs in 12 of the code before with a read less, 1 in 12 of the code now; seeks-64:
+# one more). Such a run is the GOLDEN one with that read moved: one more or one less before the seek, and the
+# source back where that read ended, with one less or one more there; every other seek and read the same.
+OPENING_RACE = {'one-http-seeks-64', 'one-smb-seeks-64', 'one-http-seeks-256', 'one-http-seeks-64-ff',
+                'one-http-mkvopen'}
+CHUNK = 131072
+
+
+def same_reads(name, got, want):
+    """The seeks and reads of the source of a run, those of `want` (see OPENING_RACE)"""
+    if got == want:
+        return True
+    if name not in OPENING_RACE or len(got) != len(want) or len(want) < 3 or got[3:] != want[3:] or got[1] != want[1]:
+        return False
+    d = got[0][2] - want[0][2]
+    back = want[0][0] + want[0][3]
+    return (abs(d) == 1 and want[2][0] == back and got[0] == (want[0][0], want[0][1], want[0][2] + d,
+                                                             want[0][3] + d * CHUNK)
+            and got[2] == (back + d * CHUNK, want[2][1], want[2][2] - d, want[2][3] - d * CHUNK))
+
 
 # The most each may take (wall: seconds to play 25 s from the opening, and to settle where it ends settled; start:
 # seconds before playback; stalls; requests: HTTP requests or SMB reads; link: bytes the source sent; thrown: bytes it
@@ -223,8 +247,11 @@ def main():
             need(not turns, '%s: one reader, the turns never begin (%s)' % (name, turns[:1]))
             need(r.get('settled') == 1, '%s: the cache settled before each seek of the user' % name)
         if name in GOLDEN:
-            need(r['segments'] == GOLDEN[name], '%s: the seeks and reads of the source are those of Kodi\'s '
-                 'double cache (%d segments, %d expected)' % (name, len(r['segments']), len(GOLDEN[name])))
+            need(same_reads(name, r['segments'], GOLDEN[name]), '%s: the seeks and reads of the source are those '
+                 'of Kodi\'s double cache (%d segments, %d expected)' % (name, len(r['segments']), len(GOLDEN[name])))
+            if r['segments'] != GOLDEN[name] and same_reads(name, r['segments'], GOLDEN[name]):
+                print('  %s: the opening race, a read %s before the first seek' %
+                      (name, 'more' if r['segments'][0][2] > GOLDEN[name][0][2] else 'less'))
         for key, most in LIMITS.get(name, {}).items():
             need(r.get(key, 1e18) <= most, '%s: %s %.3f, at most %s' % (name, key, r.get(key, -1), most))
         if o is not None:
@@ -239,8 +266,11 @@ def main():
                     print('  %s: before %s' % (name, o['segments']))
                     print('  %s: now    %s' % (name, r['segments']))
             elif name.startswith('one-'):
-                need(r['segments'] == o['segments'], '%s: the seeks and reads of the source, the same as before '
-                     '(%d and %d segments)' % (name, len(r['segments']), len(o['segments'])))
+                # (each with the read of OPENING_RACE on its own side)
+                need(same_reads(name, r['segments'], o['segments']) or
+                     (name in GOLDEN and same_reads(name, r['segments'], GOLDEN[name]) and
+                      same_reads(name, o['segments'], GOLDEN[name])), '%s: the seeks and reads of the source, the '
+                     'same as before (%d and %d segments)' % (name, len(r['segments']), len(o['segments'])))
                 if r['segments'] != o['segments']:
                     for i, (a, b) in enumerate(zip(o['segments'], r['segments'])):
                         if a != b:
