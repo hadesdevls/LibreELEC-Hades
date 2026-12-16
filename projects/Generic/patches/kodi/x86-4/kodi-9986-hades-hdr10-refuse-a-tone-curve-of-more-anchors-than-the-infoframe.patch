@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:42:01 +0000
+Subject: [PATCH] [Hades][HDR10+] Refuse a tone curve of more anchors than the
+ InfoFrame
+
+SMPTE ST 2094-40 allows up to 15 Bezier curve anchors in application
+version 0, and FFmpeg reads them all; the HDR10+ vendor-specific
+InfoFrame has room for nine (PB18..PB26). MakeVsif() took the first
+nine of more, and the display drew a Bezier curve of another order from
+them: every point of a curve is weighted by the number of its anchors,
+so that was a different curve, presented as the stream's own.
+
+Such metadata is now refused with its reason, as the InfoFrame cannot
+carry it: the picture goes out as plain HDR10 (the display's own static
+tone mapping), and where the player maps the picture itself it still
+takes the whole curve (dvbridge_hdr10plus.c). HDR10+ made by Hades
+(Dolby Vision sent as HDR10+) has no tone curve and is not affected.
+---
+ xbmc/utils/HDR10PlusVsif.h | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/utils/HDR10PlusVsif.h b/xbmc/utils/HDR10PlusVsif.h
+index 29e1583d4a4e63b9b73f8cc63adc6636075afc20..853cd149413148ab66d886d663ea75a5d468211b 100644
+--- a/xbmc/utils/HDR10PlusVsif.h
++++ b/xbmc/utils/HDR10PlusVsif.h
+@@ -135,8 +135,12 @@ inline std::optional<std::array<unsigned int, 9>> DistributionFrom(
+  * Every field comes from the picture's own metadata of its first processing window; nothing is
+  * made up. Nothing when there is no window, for an application version above 1, or for a
+  * distribution of maxRGB that is not the one the InfoFrame carries (VSIF_PERCENTAGES): its
+- * values would go out in the places of others. why (may be nullptr): then why, a fixed text for
+- * the log; else nullptr.
++ * values would go out in the places of others. Nor for a tone curve of more than nine Bezier
++ * curve anchors (SMPTE ST 2094-40 allows 15 in application version 0), as PB18..PB26 hold nine:
++ * the first nine of more are the anchors of another curve, of a lower order, whose every point
++ * is weighted otherwise (the display gets plain HDR10 instead, and the player maps the whole
++ * curve itself where it maps the picture). why (may be nullptr): then why, a fixed text for the
++ * log; else nullptr.
+  */
+ inline std::optional<Payload> MakeVsif(const AVDynamicHDRPlus& m, const char** why = nullptr)
+ {
+@@ -164,6 +168,11 @@ inline std::optional<Payload> MakeVsif(const AVDynamicHDRPlus& m, const char** w
+            "percentiles at 1, 5, 10, 25, 50, 75, 90, 95 and 99 %, or ten with 98 % before 99 %)";
+     return std::nullopt;
+   }
++  if (w.tone_mapping_flag && w.num_bezier_curve_anchors > 9)
++  {
++    *why = "a tone curve of more Bezier curve anchors than the nine its InfoFrame carries";
++    return std::nullopt;
++  }
+   Payload p{};
+   p[0] = 0x8B;
+   p[1] = 0x84;
