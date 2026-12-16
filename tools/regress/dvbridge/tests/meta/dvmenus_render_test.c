@@ -12,6 +12,11 @@
 //     (the LUTs in half floats, sampled as GL samples them, and the packer's formula), and the codes of the exact
 //     conversion (sRGB, BT.709 to BT.2020, PQ at the GUI's white, BT.2020 YCbCr in limited range) are reported next to
 //     them: the difference is that of Kodi's LUTs, the same as for the GUI over any HDR video.
+// Hades: then in Dolby Vision Low-Latency (the menus in Low-Latency): a frame of graphics with metadata is refused;
+// one without is prepared, the GUI drawn into it as above and packed with no metadata: byte for byte the picture
+// packed by dvbridge_gl_pack_no_metadata(), every pixel that the GUI does not cover exactly the black of the
+// transport, the patches within 1 code of the exact conversion, committed with nothing to send; then back to
+// Standard, a frame with metadata again.
 // Usage: dvmenus_render_test <kodi tree>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -27,6 +32,7 @@
 #include "dvbridge_core.h"
 #include "dvbridge_gl_pack.h"
 #include "dvbridge_graphics.h"
+#include "dvbridge_placebo.h"
 #include "dvbridge_render.h"
 #include "pack_sources.h"
 
@@ -235,6 +241,63 @@ static void Decode(const uint8_t* out, int x, int row, int* y, int* c)
   *c = (p[0] << 4) | (p[2] >> 4);
 }
 
+// CompositeGui() with native output on: Kodi's GUI composite shader draws the GUI (guiTex) into the transport
+// picture pq, with the LUTs at the GUI's white (white x 203 cd/m2)
+struct composite
+{
+  GLuint prog, guiTex;
+  GLint uProj, aPos, aTex;
+};
+static void DrawGui(const struct composite* c, GLuint pq, GLuint lutD, GLuint lutT, float white)
+{
+  const GLuint prog = c->prog, guiTex = c->guiTex;
+  const GLint uProj = c->uProj, aPos = c->aPos, aTex = c->aTex;
+  GLuint fb;
+  glGenFramebuffers(1, &fb);
+  glBindFramebuffer(GL_FRAMEBUFFER, fb);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pq, 0);
+  Check(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "the transport picture as a target");
+  // CompositeGui(): the viewport of the raster, no scissor, the blending of native output, the flipped projection
+  glViewport(0, 0, W, H);
+  glDisable(GL_SCISSOR_TEST);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, lutD);
+  glActiveTexture(GL_TEXTURE2);
+  glBindTexture(GL_TEXTURE_2D, lutT);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, guiTex);
+  glEnable(GL_BLEND);
+  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  const float w = W, h = H;
+  GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
+  proj[5] = -proj[5];
+  proj[13] = -proj[13];
+  glUseProgram(prog);
+  glUniformMatrix4fv(uProj, 1, GL_FALSE, proj);
+  // (the uniforms of the exact conversion, where the shader has them: GuiCompositeShaderGLES::OnEnabled())
+  if (glGetUniformLocation(prog, "u_pqPeak") >= 0)
+    glUniform1f(glGetUniformLocation(prog, "u_pqPeak"), 203.0f * white / 10000.0f);
+  if (glGetUniformLocation(prog, "u_hlgWhite") >= 0)
+    glUniform1f(glGetUniformLocation(prog, "u_hlgWhite"), 1.0f);
+  GLfloat vert[4][2] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
+  GLfloat texc[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+  GLubyte idx[4] = {0, 1, 3, 2};
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glBindVertexArray(0);
+  glVertexAttribPointer(aPos, 2, GL_FLOAT, GL_FALSE, 0, vert);
+  glVertexAttribPointer(aTex, 2, GL_FLOAT, GL_FALSE, 0, texc);
+  glEnableVertexAttribArray(aPos);
+  glEnableVertexAttribArray(aTex);
+  glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
+  glDisableVertexAttribArray(aPos);
+  glDisableVertexAttribArray(aTex);
+  glUseProgram(0);
+  glDisable(GL_BLEND);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glDeleteFramebuffers(1, &fb);
+  Check(glGetError() == GL_NO_ERROR, "the GUI is composited without a GL error");
+}
+
 int main(int argc, char** argv)
 {
   if (argc != 2)
@@ -312,6 +375,7 @@ int main(int argc, char** argv)
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   free(gui);
+  const struct composite comp = {prog, guiTex, uProj, aPos, aTex};
 
   // the output: an RGBA8 framebuffer of the raster (the window's back buffer)
   GLuint outTex, outFbo;
@@ -349,51 +413,7 @@ int main(int argc, char** argv)
     Check(tex != NULL, "the transport picture is there to draw the GUI into");
     if (!prepared || !tex)
       return 1;
-    const GLuint pq = pl_opengl_unwrap(gl->gpu, tex, NULL, NULL, NULL);
-    GLuint fb;
-    glGenFramebuffers(1, &fb);
-    glBindFramebuffer(GL_FRAMEBUFFER, fb);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pq, 0);
-    Check(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "the transport picture as a target");
-    // CompositeGui(): the viewport of the raster, no scissor, the blending of native output, the flipped projection
-    glViewport(0, 0, W, H);
-    glDisable(GL_SCISSOR_TEST);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, lutD);
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, lutT);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, guiTex);
-    glEnable(GL_BLEND);
-    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    const float w = W, h = H;
-    GLfloat proj[16] = {2.0f / w, 0, 0, 0, 0, -2.0f / h, 0, 0, 0, 0, -1, 0, -1.0f, 1.0f, 0, 1};
-    proj[5] = -proj[5];
-    proj[13] = -proj[13];
-    glUseProgram(prog);
-    glUniformMatrix4fv(uProj, 1, GL_FALSE, proj);
-    // (the uniforms of the exact conversion, where the shader has them: GuiCompositeShaderGLES::OnEnabled())
-    if (glGetUniformLocation(prog, "u_pqPeak") >= 0)
-      glUniform1f(glGetUniformLocation(prog, "u_pqPeak"), 203.0f * white / 10000.0f);
-    if (glGetUniformLocation(prog, "u_hlgWhite") >= 0)
-      glUniform1f(glGetUniformLocation(prog, "u_hlgWhite"), 1.0f);
-    GLfloat vert[4][2] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
-    GLfloat texc[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
-    GLubyte idx[4] = {0, 1, 3, 2};
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindVertexArray(0);
-    glVertexAttribPointer(aPos, 2, GL_FLOAT, GL_FALSE, 0, vert);
-    glVertexAttribPointer(aTex, 2, GL_FLOAT, GL_FALSE, 0, texc);
-    glEnableVertexAttribArray(aPos);
-    glEnableVertexAttribArray(aTex);
-    glDrawElements(GL_TRIANGLE_STRIP, 4, GL_UNSIGNED_BYTE, idx);
-    glDisableVertexAttribArray(aPos);
-    glDisableVertexAttribArray(aTex);
-    glUseProgram(0);
-    glDisable(GL_BLEND);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDeleteFramebuffers(1, &fb);
-    Check(glGetError() == GL_NO_ERROR, "the GUI is composited without a GL error");
+    DrawGui(&comp, pl_opengl_unwrap(gl->gpu, tex, NULL, NULL, NULL), lutD, lutT, white);
     // CDVBridgeGLES::Pack(0, 3840, 2160, true): the window, first row at the bottom
     Check(dvbridge_render_pack(r, packer, outFbo, W, H, true, DVBRIDGE_COVER_NONE), "the frame is packed");
     glBindFramebuffer(GL_FRAMEBUFFER, outFbo);
@@ -484,7 +504,134 @@ int main(int argc, char** argv)
     glDeleteTextures(1, &lutD);
     glDeleteTextures(1, &lutT);
   }
-  // fail closed: no frame of graphics with Low-Latency, nor without metadata
+  // Hades: Dolby Vision Low-Latency (the menus in Low-Latency): no metadata, given or made; the frame is the GUI as
+  // it is drawn, packed as a picture of Low-Latency is (dvbridge_gl_pack_no_metadata(): no packet in the chroma),
+  // and committed with nothing to send. The GUI's white within the display's peak (CDVMenus::LowLatencyWhite():
+  // 100 % of 203 cd/m2 under a peak of 400 cd/m2).
+  {
+    struct dvbridge_hdr10_mapping ll;
+    memset(&ll, 0, sizeof(ll));
+    ll.enabled = true;
+    ll.target = DVBRIDGE_HDR10_TARGET_HDR10;
+    ll.curve = dvbridge_ll_curve_of_setting(DVBRIDGE_HDR10_CURVE_SETTING_AUTO);
+    ll.peak = 400.0f;
+    ll.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65;
+    dvbridge_hdr10_gamut_xy(ll.gamut, ll.target_xy);
+    Check(dvbridge_hdr10_mapping_valid(&ll) && dvbridge_render_set_low_latency(r, &ll) &&
+              dvbridge_render_low_latency(r),
+          "Low-Latency: set, to a display of 400 cd/m2");
+    size_t bytes = 0;
+    AVDOVIMetadata* meta = dvbridge_graphics_metadata(203.0, true, &bytes);
+    frame += 1000.0;
+    Check(meta && !dvbridge_render_graphics(r, meta, bytes, frame) && !dvbridge_render_texture(r),
+          "Low-Latency: a frame of graphics with metadata is refused, and nothing is prepared");
+    av_free(meta);
+    frame += 1000.0;
+    const int prepared = dvbridge_render_graphics(r, NULL, 0, frame);
+    pl_tex tex = prepared ? dvbridge_render_texture(r) : NULL;
+    Check(prepared && tex, "Low-Latency: a frame of graphics without metadata is prepared, with a picture to draw into");
+    if (!prepared || !tex)
+      return 1;
+    Check(dvbridge_render_candidate(r) == NULL, "Low-Latency: no metadata are made for it");
+    float deg[LUT_SIZE], tfl[LUT_SIZE], degS[LUT_SIZE], tfS[LUT_SIZE];
+    for (int i = 0; i < LUT_SIZE; i++)
+    {
+      deg[i] = SRGBToLinear((float)i / (LUT_SIZE - 1));
+      tfl[i] = ForwardPQ((float)i / (LUT_SIZE - 1) * (203.0f / 10000.0f));
+    }
+    GLuint lutD = LutTexture(deg, degS), lutT = LutTexture(tfl, tfS);
+    Check(lutD && lutT, "Low-Latency: the LUTs, in R16F");
+    const GLuint pq = pl_opengl_unwrap(gl->gpu, tex, NULL, NULL, NULL);
+    DrawGui(&comp, pq, lutD, lutT, 1.0f);
+    Check(dvbridge_render_pack(r, packer, outFbo, W, H, true, DVBRIDGE_COVER_NONE), "Low-Latency: the frame is packed");
+    glBindFramebuffer(GL_FRAMEBUFFER, outFbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    // the same picture packed by the packing of Low-Latency, into another framebuffer
+    GLuint refTex, refFbo;
+    glGenTextures(1, &refTex);
+    glBindTexture(GL_TEXTURE_2D, refTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+    glGenFramebuffers(1, &refFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, refFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, refTex, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    uint8_t* ref = malloc((size_t)W * H * 4);
+    Check(ref && dvbridge_gl_pack_no_metadata(packer, pq, refFbo, W, H, true),
+          "Low-Latency: the picture packed without metadata, for comparison");
+    glBindFramebuffer(GL_FRAMEBUFFER, refFbo);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, ref);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    Check(glGetError() == GL_NO_ERROR, "Low-Latency: both are read back");
+    Check(ref && memcmp(out, ref, (size_t)W * H * 4) == 0,
+          "Low-Latency: the frame is, byte for byte, the picture packed without metadata");
+    // every pixel that the GUI does not cover: the black of the transport, exactly (no bit of metadata in the chroma)
+    long black = 0, notBlack = 0;
+    for (long index = 0; index < (long)W * H; index++)
+    {
+      const int row = (int)(index / W), x = (int)(index % W);
+      int inPatch = 0;
+      for (unsigned i = 0; i < NPATCH && !inPatch; i++)
+        inPatch = x >= PX(i) && x < PX(i) + 128 && row >= PY(i) && row < PY(i) + 64;
+      if (inPatch)
+        continue;
+      int y, c;
+      Decode(out, x, row, &y, &c);
+      if (y == 256 && c == 2048)
+        black++;
+      else
+        notBlack++;
+    }
+    char what[256];
+    snprintf(what, sizeof(what), "Low-Latency: every pixel that the GUI does not cover is exactly black (%ld not)",
+             notBlack);
+    Check(notBlack == 0 && black > 0, what);
+    int mostExact = 0;
+    long differ = 0;
+    printf("Low-Latency, white 100 %% (203 cd/m2) under a peak of 400 cd/m2, no metadata:\n");
+    for (unsigned i = 0; i < NPATCH; i++)
+    {
+      const int x = PX(i) + 64, row = PY(i) + 32;
+      int y0, cb, y1, cr;
+      Decode(out, x, row, &y0, &cb);
+      Decode(out, x + 1, row, &y1, &cr);
+      const struct codes e = Exact(PATCHES[i].px, 203.0);
+      const int de = (int)fmax(fmax(abs(y0 - e.y0), abs(y1 - e.y1)), fmax(abs(cb - e.cb), abs(cr - e.cr)));
+      if (de > mostExact)
+        mostExact = de;
+      for (int yy = 0; yy < 64; yy++)
+        for (int xx = 0; xx < 128; xx += 2)
+        {
+          int a, b, c2, d;
+          Decode(out, PX(i) + xx, PY(i) + yy, &a, &b);
+          Decode(out, PX(i) + xx + 1, PY(i) + yy, &c2, &d);
+          differ += a != y0 || b != cb || c2 != y1 || d != cr;
+        }
+      printf("  %-24s Y %4d %4d Cb %4d Cr %4d | exact %4d %4d %4d\n", PATCHES[i].name, y0, y1, cb, cr, e.y0, e.cb,
+             e.cr);
+    }
+    snprintf(what, sizeof(what), "Low-Latency: the patches are one colour each (%ld pairs differ)", differ);
+    Check(!differ, what);
+    snprintf(what, sizeof(what), "Low-Latency: the codes are those of the exact conversion, within 1 code (%d)",
+             mostExact);
+    Check(mostExact <= 1, what);
+    Check(dvbridge_render_commit(r), "Low-Latency: the frame is committed, with nothing to send");
+    free(ref);
+    glDeleteFramebuffers(1, &refFbo);
+    glDeleteTextures(1, &refTex);
+    glDeleteTextures(1, &lutD);
+    glDeleteTextures(1, &lutT);
+    // back to Standard: a frame of graphics with metadata again, packed and committed
+    Check(dvbridge_render_set_low_latency(r, NULL) && !dvbridge_render_low_latency(r),
+          "back to Standard: Low-Latency off");
+    meta = dvbridge_graphics_metadata(203.0, true, &bytes);
+    frame += 1000.0;
+    Check(meta && dvbridge_render_graphics(r, meta, bytes, frame) && dvbridge_render_candidate(r) &&
+              dvbridge_render_pack(r, packer, outFbo, W, H, true, DVBRIDGE_COVER_NONE) && dvbridge_render_commit(r),
+          "back to Standard: a frame of graphics with metadata is prepared, packed and committed");
+    av_free(meta);
+  }
+  // fail closed: no frame of graphics without metadata in Standard (nor one with metadata in Low-Latency, above)
   {
     size_t bytes = 0;
     AVDOVIMetadata* meta = dvbridge_graphics_metadata(203.0, false, &bytes);

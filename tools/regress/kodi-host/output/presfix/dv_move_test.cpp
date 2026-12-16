@@ -97,7 +97,8 @@ struct Window
     bool handed = false;
 #if HAVE_FIX
     const bool waiting = deferred || handOver;
-    if (waiting && CDVModeMove::HandsOver(captured, true, rendererNative, true, waiting))
+    // (one signal in this model: the next video goes out in the one that the output is held in)
+    if (waiting && CDVModeMove::HandsOver(captured, true, rendererNative, true, waiting, false))
     {
       deferred = false;
       handOver = false;

@@ -389,6 +389,18 @@ int main(void)
           "%d of %d whites, peaks and modes of an expanded video: metadata the serializer takes, the source at the top",
           expanded_taken, expanded_asked);
     check_video_after_menus();
+    /* Hades: the 12-bit PQ code of a display's peak (dvbridge_graphics_pq_code(): the peak of Low-Latency that an
+     * SDR video under the menus is expanded to), as the exact PQ gives it */
+    {
+        static const double nits[] = {0, 40, 100, 203, 400, 609, 1000, 4000, 10000};
+        const int n = (int)(sizeof(nits) / sizeof(nits[0]));
+        int same = 0;
+        for (int i = 0; i < n; i++)
+            same += dvbridge_graphics_pq_code(nits[i]) == pq12(nits[i]);
+        CHECK(same == n && dvbridge_graphics_pq_code(NAN) == 0 && dvbridge_graphics_pq_code(20000) == 4095,
+              "the 12-bit PQ code of a peak: %d of %d as the exact PQ, 0 for no number, 4095 above 10000 cd/m2",
+              same, n);
+    }
     printf("%s: %d checks, %d failed\n", failures ? "FAILED" : "ALL PASSED", checks, failures);
     return failures ? 1 : 0;
 }
