@@ -6,12 +6,15 @@
 '''LibreELEC Hades installer for Linux: writes an image of LibreELEC Hades to a USB drive or a memory card, updates
 LibreELEC Hades on a drive with the update file of a release (.tar), keeping its settings, and downloads a release.
 
-  sudo python3 LibreELEC-Hades-Installer.py write  [IMAGE] [--to DEVICE] [--diagnostics]
-  sudo python3 LibreELEC-Hades-Installer.py update [FILE.tar] [--to DEVICE]
+  sudo python3 LibreELEC-Hades-Installer.py write  [IMAGE] [--to DEVICE] [--diagnostics] [--secure-boot]
+  sudo python3 LibreELEC-Hades-Installer.py update [FILE.tar] [--to DEVICE] [--secure-boot]
        python3 LibreELEC-Hades-Installer.py download [--version VERSION] [--update-file] [--folder FOLDER] [--list]
        python3 LibreELEC-Hades-Installer.py verify FILE
        python3 LibreELEC-Hades-Installer.py list
        python3 LibreELEC-Hades-Installer.py --selftest FOLDER
+       python3 LibreELEC-Hades-Installer.py --drive-secret DISK.img --efivars FOLDER   (tests: see command_drive_secret)
+       python3 LibreELEC-Hades-Installer.py write [IMAGE] --to-file DISK.img [--efivars FOLDER] [--secure-boot]
+                                                                                       (tests: see write_to_file)
 
 Every command takes --language LANGUAGE: en, es, de, fr, it, pt_br, pt_pt, nl, pl, ru, tr, zh_cn, zh_tw, ja or ko (a
 locale such as pt_BR.UTF-8 too). Without it the program speaks the language of the system, as gettext reads it
@@ -20,10 +23,12 @@ What it did is written to LibreELEC-Hades-Installer.log, next to the program (in
 write there): what it was asked, the file and the drive, and how it ended.
 
 Only Python 3.8 or newer and its standard library; the programs mount, umount and (for an update) the file systems
-ext4, vfat and squashfs of the kernel. Nothing runs in the background and nothing is installed: the program does what
-it is asked, says it, and ends. It goes to the network only for "download", and only to the release page of
-LibreELEC Hades on GitHub (over HTTPS, following redirects only to GitHub's hosts of the files of a release; through
-the HTTPS proxy that the environment names, https_proxy, when it names one).
+ext4, vfat and squashfs of the kernel; and, for --secure-boot of write, the program openssl of the system, which makes
+the key (without it, that option says so and nothing is written; everything else works). Nothing runs in the
+background and nothing is installed: the program does what it is asked, says it, and ends. It goes to the network
+only for "download", and only to the release page of LibreELEC Hades on GitHub (over HTTPS, following redirects only
+to GitHub's hosts of the files of a release; through the HTTPS proxy that the environment names, https_proxy, when it
+names one).
 
 What it checks:
   - an image or an update file against the signed list of its release (SHA256SUMS and SHA256SUMS.sig next to it, as
@@ -47,9 +52,21 @@ What it checks:
   - an update: the file is copied to the storage of LibreELEC Hades on the drive (.update), where the system
     installs it at its next start, as it does with one put there over the network. The proof that the system needs to
     install it by itself (the signed manifest or list of releases that names the file) is copied next to it; without
-    one, LibreELEC Hades asks on its screen before it installs it (and does not install it with Secure Boot).
+    one, LibreELEC Hades asks on its screen before it installs it (and does not install it with Secure Boot);
+  - Secure Boot (--secure-boot), as the installer for Windows does it: write makes a key of this PC (RSA 2048, by
+    openssl, to its output: never to a file) and keeps it only in the key slot of the storage of the drive, makes its
+    certificate (HADES-SB.CER on the drive), signs GRUB and the kernel with it (Authenticode, the bytes that sbsign
+    writes) and makes shim the boot loader, all as changes of what is written; once the drive is written and read back,
+    it asks shim to offer the key at the first start (MokNew, MokAuth and MokTimeout of shim, through efivarfs) and
+    gives the drive a secret of this PC (its place in /.hades-secureboot/drive, then its entry in HadesDrives), as the
+    kernel of LibreELEC Hades does. It writes no other EFI variable, and takes the immutable flag that efivarfs gives
+    them off those only, for the write, and puts it back. update --secure-boot checks that the key in the slot of the
+    drive is the one of its certificate, requires the signed proof, and gives the drive the secret of this PC; it does
+    not turn Secure Boot on (the installer for Windows does that by writing the system partition again; here only
+    write does).
 '''
 
+import array
 import base64
 import binascii
 import calendar
@@ -59,6 +76,7 @@ import gzip
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -1407,6 +1425,20 @@ def find_hades(read):
     return None
 
 
+def gpt_partuuid(read, number):
+    '''The PARTUUID (lower case) of the partition number of the GPT that read(offset, length) gives, or None.'''
+    head = read(SECTOR, SECTOR)
+    if len(head) != SECTOR or head[:8] != b'EFI PART':
+        return None
+    entries_lba, count, entry_size = struct.unpack_from('<QII', head, 72)
+    if not 128 <= entry_size <= 1024 or not 1 <= number <= min(count, 1024) or entries_lba < 2:
+        return None
+    e = read(entries_lba * SECTOR + (number - 1) * entry_size, entry_size)
+    if len(e) != entry_size or e[16:32] == bytes(16):
+        return None
+    return _guid(e[16:32])
+
+
 def disk_reader(path):
     fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
 
@@ -1784,15 +1816,16 @@ class ImageScan:
 
     def __init__(self):
         self.diag, self.ids = DiagPlan(), IdScan()
+        self.sb = None     # SbSystem, where Secure Boot was asked for
 
 
-def scan_image(image, progress=None):
+def scan_image(image, progress=None, secure=False):
     '''ImageScan of an image (Image), read through once, whole. Its system partition is the first partition of its GPT
     that has a Linux partition right after it (within 16 MiB), and its storage that one. The diagnostics where the system
     partition is a FAT with the label of LibreELEC Hades (is_hades_system()): the switch in the root directory, and the
     two words of the kernel line of the diagnostics. The identifiers: the boot sector, where the menus name the boot
     partition and the storage, the superblocks of the storage, the two copies of the GPT. Raises Stop for an image that
-    is not as long as it says.'''
+    is not as long as it says. secure: what Secure Boot needs is collected too (SbCollector: plan.sb).'''
     plan = ImageScan()
     diag, ids = plan.diag, plan.ids
     gpt = read_gpt(lambda o, n: image.head[o:o + n]) or []
@@ -1801,6 +1834,7 @@ def scan_image(image, progress=None):
     if pair is None:
         return plan
     ids.system, ids.storage = pair[0][1:], pair[1][1:]
+    collector = SbCollector(ids.system, ids.storage) if secure else None
     start, size = ids.system[0], ids.system[1]
     end = start + size
     boot, root = _Grab(start, SECTOR), None
@@ -1821,6 +1855,8 @@ def scan_image(image, progress=None):
                 root.take(piece, done)
             for g in ids.supers:
                 g.take(piece, done)
+            if collector:
+                collector.feed(piece, done)
             # (once the main superblock is whole: where its copies are, which come later in the image, or in this piece)
             if not backups and ids.supers[0].whole():
                 backups = True
@@ -1862,6 +1898,8 @@ def scan_image(image, progress=None):
     if root and root.length and root.whole():
         diag.switch, at = read_switch(root.data)
         diag.switch_at = root.at + at if diag.switch else -1
+    if collector:
+        plan.sb = collector.finish(image)
     return plan
 
 
@@ -2139,8 +2177,17 @@ def check_file(path, roots=None):
 
 
 def command_write(args):
-    image_arg, to = args.get('file'), args.get('to')
-    need_root()
+    image_arg, to, secure = args.get('file'), args.get('to'), bool(args.get('secure_boot'))
+    # (for the tests alone, test_place: a file of a disk, and a folder of EFI variables; never a drive, never this PC's)
+    to_file = test_place(args['to-file']) if args.get('to-file') else None
+    if args.get('efivars') and not to_file:
+        raise Stop('--efivars FOLDER: only with --to-file (the tests)')
+    test_efi = test_efivars(args['efivars']) if args.get('efivars') else None
+    if not to_file:
+        need_root()
+    if secure and not openssl_path():
+        raise Stop(T('Secure Boot needs the program openssl, which this system does not have: install it (the package '
+                     'openssl) and run this again, or write without --secure-boot. Nothing was written.'))
     path = find_file(image_arg, [r'LibreELEC-Hades-.*\.img\.gz', r'LibreELEC-Hades-.*\.img'],
                      T('No image was found here: give its path, or download one first ("download").'))
     try:
@@ -2153,7 +2200,7 @@ def command_write(args):
     v = check_file(path)
     log(f'write: image {path}, {image.size} bytes unpacked; ' +
         ('signed by LibreELEC Hades' if v.signed else 'nothing signed vouches for it (the person went on)'))
-    plan = scan_image(image, Progress())
+    plan = scan_image(image, Progress(), secure=secure)
     try:
         ids = DriveIds(plan.ids)
     except Stop as e:
@@ -2175,12 +2222,20 @@ def command_write(args):
                 F('With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it '
                   '({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.',
                   len(diag.line), len(diag.buffer)))
+    job = sb_prepare_write(plan, patches) if secure else None
+    if job:
+        patches = patches + job.build.system + job.build.storage
+    if to_file:
+        return write_to_file(to_file, test_efi, image, plan, ids, patches, diag_on, job)
     disks = list_disks((path, os.path.abspath(__file__)))
     d = choose_disk(disks, lambda d: writable_problem(d, image.size), to,
                     lambda path, p: F('{0} cannot be written. {1}', path, p))
     say()
     say(T('This drive will be ERASED, whole, and left for LibreELEC Hades alone:'))
     show_disk(d)
+    if job:
+        sb_say_plan(firmware_look(efi_of_this_pc()))
+        say()
     if not ask_word(F('Everything on it is lost. Type the name of the drive ({0}) to erase it and write the image:', d.name),
                     (d.name,)):
         raise Stop(T('Cancelled. Nothing was written.'))
@@ -2201,13 +2256,16 @@ def command_write(args):
         say(T('Writing. Do not unplug the drive until this says it is done.'))
         log(f'write: {d.path} ({d.size} bytes, {d.model or "no model"}, serial {d.serial or "none"}, '
             f'{d.transport or "no transport"}): {ids.summary(plan.ids)}' +
-            (f'; diagnostics on ({len(diag.line)} and {len(diag.buffer)} places of their kernel line)' if diag_on else ''))
+            (f'; diagnostics on ({len(diag.line)} and {len(diag.buffer)} places of their kernel line)' if diag_on else '') +
+            (f'; Secure Boot with the key {job.key.short()}' if job else ''))
         try:
             written, back, n = write_image(image, fd, capacity, Progress(), patches=patches)
         except (KeyboardInterrupt, Cancelled):
             raise Stop(T('Stopped. The drive is left without a valid system: write it again.'))
         except OSError as e:
             raise Stop(F('Writing failed: {0}. The drive is left without a valid system.', e))
+        if job and written == back:
+            sb_finish_write(fd, plan, job, efi_of_this_pc())
     finally:
         os.close(fd)
     log(f'write: {n} bytes written, SHA-256 {written}; read back {back}')
@@ -2215,11 +2273,46 @@ def command_write(args):
     if written != back:
         raise Stop(T('What was read back does NOT match the image: the drive may be failing. Do not use it; write it '
                      'again, or use another drive.'))
+    write_done(n, written, diag_on, job)
+    return 0
+
+
+def write_to_file(path, efi, image, plan, ids, patches, diag_on, job):
+    '''For the tests: write [IMAGE] --to-file DISK.img [--efivars FOLDER] [--secure-boot]. The image, as onto a drive,
+    into a file of a disk that is there already (path, from test_place; as large as the drive: it is not made larger),
+    and what Secure Boot writes in the firmware into a folder of EFI variables in the form of efivarfs (efi, from
+    test_efivars; None: nothing is written there); never a drive, never the EFI variables of this PC.'''
+    if job:
+        sb_say_plan(firmware_look(efi))
+        say()
+    fd = test_open(path)
+    try:
+        capacity = os.fstat(fd).st_size
+        log(f'write: into the file {path} ({capacity} bytes, for the tests): {ids.summary(plan.ids)}' +
+            (f'; Secure Boot with the key {job.key.short()}' if job else ''))
+        written, back, n = write_image(image, fd, capacity, Progress(), patches=patches)
+        if job and written == back:
+            sb_finish_write(fd, plan, job, efi)
+    finally:
+        os.close(fd)
+    log(f'write: {n} bytes written, SHA-256 {written}; read back {back}')
+    if written != back:
+        raise Stop(T('What was read back does NOT match the image: the drive may be failing. Do not use it; write it '
+                     'again, or use another drive.'))
+    write_done(n, written, diag_on, job)
+    return 0
+
+
+def write_done(n, written, diag_on, job):
+    '''What the person reads once the drive is written and read back.'''
     say(F('Done: {0} written and read back, identical (SHA-256 {1}...).', human(n), written[:16]))
     if diag_on:
         say(T('The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the '
               'drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there '
               'DIAG-OFF.TXT again.'))
+    if job:
+        sb_say_done(job)
+        say()
     say(T('Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the '
           'maker). The first start makes the storage as large as the drive.'))
     return 0
@@ -2236,6 +2329,2244 @@ def reread(path):
     except OSError as e:
         say(F('(The system did not read the new partitions of the drive yet ({0}): unplug it and plug it again '
               'to see them.)', e.strerror))
+
+
+# ------------------------------------------------------------------------------------------------- Secure Boot: DER
+# Secure Boot, as the installer for Windows does it (SecureBoot.cs, SecureJob.cs, Fat.cs, Ext4.cs): the key of the PC
+# (RSA 2048, made by the program openssl of this system and kept only in the key slot of the storage), its X.509
+# certificate, the Authenticode signature of GRUB and of the kernel (the bytes that sbsign 0.9.4 writes for the same
+# file, key, certificate and signing time), the request to shim to enrol the key (MokNew, MokAuth, MokTimeout), and the
+# secret of the drive. Everything but the making of the key is here, in Python.
+
+def der_len(n):
+    if n < 0x80:
+        return bytes((n,))
+    b = n.to_bytes((n.bit_length() + 7) // 8, 'big')
+    return bytes((0x80 | len(b),)) + b
+
+
+def tlv(tag, content):
+    return bytes((tag,)) + der_len(len(content)) + bytes(content)
+
+
+def der_seq(*parts):
+    return tlv(0x30, b''.join(parts))
+
+
+def der_set(*parts):
+    return tlv(0x31, b''.join(parts))
+
+
+DER_NULL = b'\x05\x00'
+
+
+def der_oid(dotted):
+    n = [int(x) for x in dotted.split('.')]
+    body = bytearray((40 * n[0] + n[1],))
+    for v in n[2:]:
+        chunk = [v & 0x7F]
+        v >>= 7
+        while v:
+            chunk.append(0x80 | (v & 0x7F))
+            v >>= 7
+        body += bytes(reversed(chunk))
+    return tlv(6, bytes(body))
+
+
+def der_int(v):
+    '''INTEGER of a number that is not negative.'''
+    b = v.to_bytes(max(1, (v.bit_length() + 7) // 8), 'big')
+    return tlv(2, (b'\0' + b) if b[0] & 0x80 else b)
+
+
+def der_read(buf, at, limit):
+    '''(tag, where the element starts, where its content starts, where it ends). Raises ValueError.'''
+    if at + 2 > limit:
+        raise ValueError('DER: truncated')
+    tag, n, first = buf[at], buf[at + 1], at
+    at += 2
+    if n & 0x80:
+        k = n & 0x7F
+        if k == 0 or k > 4 or at + k > limit:
+            raise ValueError('DER: bad length')
+        n = int.from_bytes(buf[at:at + k], 'big')
+        at += k
+    if at + n > limit:
+        raise ValueError('DER: element longer than its container')
+    return tag, first, at, at + n
+
+
+def der_kids(buf, node):
+    out, at = [], node[2]
+    while at < node[3]:
+        k = der_read(buf, at, node[3])
+        out.append(k)
+        at = k[3]
+    return out
+
+
+def der_whole(buf, node):
+    return bytes(buf[node[1]:node[3]])
+
+
+def der_content(buf, node):
+    return bytes(buf[node[2]:node[3]])
+
+
+def der_unsigned(buf, node):
+    if node[0] != 2:
+        raise ValueError('DER: not an INTEGER')
+    return int.from_bytes(der_content(buf, node), 'big')
+
+
+OID_RSA = '1.2.840.113549.1.1.1'
+OID_SHA256_RSA = '1.2.840.113549.1.1.11'
+OID_SHA256 = '2.16.840.1.101.3.4.2.1'
+SHA256_INFO = bytes.fromhex('3031300d060960864801650304020105000420')
+
+
+# ------------------------------------------------------------------------------------------------- Secure Boot: the key
+
+class SbError(Exception):
+    '''Secure Boot cannot be done: why (for the person where it was said with T, else in English for the log).'''
+
+
+def openssl_path():
+    '''The program openssl of this system, or None.'''
+    return shutil.which('openssl')
+
+
+class SbKey:
+    '''An RSA key of 2048 bits with the public exponent 65537 (SbKey of the installer for Windows). Its one lasting copy
+    is the PEM that goes into the key slot of the storage. Signatures are PKCS#1 v1.5 with SHA-256, made with blinding
+    and checked with the public key before they are given.'''
+
+    def __init__(self, n, e, d, p, q, dp, dq, qinv):
+        if p * q != n or n.bit_length() < 2048 or e != 65537:
+            raise ValueError('not an RSA key of 2048 bits or more with the exponent 65537')
+        if dp != d % (p - 1) or dq != d % (q - 1) or (qinv * q) % p != 1 or pow(pow(2, e, n), d, n) != 2:
+            raise ValueError('the numbers of the key do not go together')
+        self.n, self.e, self.d, self.p, self.q, self.dp, self.dq, self.qinv = n, e, d, p, q, dp, dq, qinv
+        self.size = (n.bit_length() + 7) // 8
+
+    @classmethod
+    def generate(cls):
+        '''A new key, made by openssl (genpkey, PKCS#8 to its output: never to a file). Raises SbError.'''
+        program = openssl_path()
+        if not program:
+            raise SbError('no openssl')
+        env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C'}
+        try:
+            r = subprocess.run([program, 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048',
+                                '-pkeyopt', 'rsa_keygen_pubexp:65537'], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=300)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise SbError(f'openssl could not be run: {e}')
+        if r.returncode != 0:
+            raise SbError('openssl did not make a key: ' + r.stderr.decode('utf-8', 'replace').strip()[:300])
+        try:
+            key = cls.from_pem(r.stdout.decode('ascii'))
+        except (ValueError, UnicodeDecodeError) as e:
+            raise SbError(f'openssl gave something that is not a key of 2048 bits: {e}')
+        if key.n.bit_length() != 2048:
+            raise SbError(f'openssl gave a key of {key.n.bit_length()} bits')
+        return key
+
+    @classmethod
+    def from_pem(cls, pem):
+        '''The key of a PKCS#8 PEM (the key slot). Raises ValueError.'''
+        head, tail = '-----BEGIN PRIVATE KEY-----', '-----END PRIVATE KEY-----'
+        a, b = pem.find(head), pem.find(tail)
+        if a < 0 or b < a:
+            raise ValueError('the key is not a PKCS#8 PEM')
+        try:
+            der = base64.b64decode(''.join(pem[a + len(head):b].split()), validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError('the key is not valid base64')
+        top = der_read(der, 0, len(der))
+        if top[0] != 0x30 or top[3] != len(der):
+            raise ValueError('the key is not a DER sequence')
+        k = der_kids(der, top)
+        if len(k) < 3 or k[0][0] != 2 or k[1][0] != 0x30 or k[2][0] != 4:
+            raise ValueError('the key is not a PrivateKeyInfo')
+        if der_whole(der, der_kids(der, k[1])[0]) != der_oid(OID_RSA):
+            raise ValueError('the key is not an RSA key')
+        inner = der_read(der, k[2][2], k[2][3])
+        f = der_kids(der, inner)
+        if inner[0] != 0x30 or len(f) < 9:
+            raise ValueError('the key is not an RSAPrivateKey')
+        return cls(*(der_unsigned(der, f[i]) for i in range(1, 9)))
+
+    def pkcs8(self):
+        rsa = der_seq(der_int(0), *(der_int(v) for v in (self.n, self.e, self.d, self.p, self.q, self.dp, self.dq,
+                                                          self.qinv)))
+        return der_seq(der_int(0), der_seq(der_oid(OID_RSA), DER_NULL), tlv(4, rsa))
+
+    def pem(self):
+        '''"-----BEGIN PRIVATE KEY-----", the base64 in lines of 64, "-----END PRIVATE KEY-----", each line ending in
+        LF.'''
+        b64 = base64.b64encode(self.pkcs8()).decode('ascii')
+        return ('-----BEGIN PRIVATE KEY-----\n' + ''.join(b64[i:i + 64] + '\n' for i in range(0, len(b64), 64)) +
+                '-----END PRIVATE KEY-----\n')
+
+    def spki(self):
+        return spki_of(self.n, self.e)
+
+    def short(self):
+        '''The first 4 bytes of the SHA-256 of its SubjectPublicKeyInfo, as 8 hex digits: what its certificate says in
+        its name.'''
+        return hashlib.sha256(self.spki()).hexdigest()[:8]
+
+    def sign(self, digest):
+        '''PKCS#1 v1.5 signature of a SHA-256 (32 bytes).'''
+        k = self.size
+        em = b'\x00\x01' + b'\xff' * (k - len(SHA256_INFO) - 32 - 3) + b'\x00' + SHA256_INFO + bytes(digest)
+        m = int.from_bytes(em, 'big')
+        # (blinding: what is raised to the private exponent is not the message, but the message times r^e)
+        while True:
+            r = int.from_bytes(os.urandom(k), 'big') % self.n
+            if r > 1 and math.gcd(r, self.n) == 1:
+                break
+        c = m * pow(r, self.e, self.n) % self.n
+        s1, s2 = pow(c % self.p, self.dp, self.p), pow(c % self.q, self.dq, self.q)
+        s = (s2 + self.q * ((self.qinv * (s1 - s2)) % self.p)) * pow(r, -1, self.n) % self.n
+        if pow(s, self.e, self.n) != m:
+            raise SbError('a signature that was made does not check')
+        return s.to_bytes(k, 'big')
+
+
+def spki_of(n, e):
+    '''SubjectPublicKeyInfo of an RSA public key.'''
+    return der_seq(der_seq(der_oid(OID_RSA), DER_NULL), tlv(3, b'\0' + der_seq(der_int(n), der_int(e))))
+
+
+def rsa_public(spki):
+    '''(n, e) of a SubjectPublicKeyInfo of RSA. Raises ValueError.'''
+    top = der_read(spki, 0, len(spki))
+    k = der_kids(spki, top)
+    if len(k) != 2 or der_whole(spki, der_kids(spki, k[0])[0]) != der_oid(OID_RSA) or k[1][0] != 3:
+        raise ValueError('not an RSA public key')
+    bits = der_content(spki, k[1])
+    if not bits or bits[0] != 0:
+        raise ValueError('not an RSA public key')
+    inner = der_read(bits, 1, len(bits))
+    f = der_kids(bits, inner)
+    if len(f) != 2:
+        raise ValueError('not an RSA public key')
+    return der_unsigned(bits, f[0]), der_unsigned(bits, f[1])
+
+
+def rsa_verify(n, e, digest, signature):
+    '''Whether signature is the PKCS#1 v1.5 signature with SHA-256 of digest, by the key (n, e).'''
+    k = (n.bit_length() + 7) // 8
+    if len(signature) != k:
+        return False
+    s = int.from_bytes(signature, 'big')
+    if s >= n:
+        return False
+    em = pow(s, e, n).to_bytes(k, 'big')
+    return em == b'\x00\x01' + b'\xff' * (k - len(SHA256_INFO) - 32 - 3) + b'\x00' + SHA256_INFO + bytes(digest)
+
+
+# ------------------------------------------------------------------------------------------------- Secure Boot: the certificate
+
+SB_NAME_START = 'LibreELEC Hades Secure Boot '
+# The mark of a key of LibreELEC Hades 2.0: an extension that is not critical, the last of the certificate, with the
+# OID 2.25.34302950247156877496004037119261977073 (the UUID 19ce8206-23bb-420c-8598-a7748366a9f1) and the INTEGER 2
+# (the installer for Windows writes the same 28 bytes)
+SB_KEY_MARK = bytes.fromhex('301a061369b3cec181c4bbda889985cca9eec89b9ad3710403020102')
+OID_CODE_SIGNING = '1.3.6.1.5.5.7.3.3'
+
+
+def _ext(oid, critical, value):
+    return der_seq(der_oid(oid), tlv(1, b'\xff'), tlv(4, value)) if critical else der_seq(der_oid(oid), tlv(4, value))
+
+
+def sb_cert_make(key, now, serial=None, mark=True):
+    '''A self-signed X.509 v3 certificate of the key (SbCert.Make): serial of 16 random bytes (not negative; serial: the
+    16 bytes, for the tests), SHA-256 with RSA, issuer and subject "CN=LibreELEC Hades Secure Boot <YYYY-MM-DD> <8
+    hex>", valid from now (UTCTime, now: a time.struct_time in UTC) to 9999-12-31 23:59:59 (GeneralizedTime);
+    basicConstraints CA:FALSE (critical), keyUsage digitalSignature (critical), extendedKeyUsage codeSigning,
+    subjectKeyIdentifier, and the mark of a key of 2.0 (every key that this program makes has it; mark=False: the
+    certificate of the installer for Windows for a key that it did not make, for the tests).'''
+    serial = bytearray(os.urandom(16) if serial is None else serial)
+    if len(serial) != 16:
+        raise ValueError('the serial is 16 bytes')
+    serial[0] = (serial[0] & 0x7F) | 0x40
+    cn = SB_NAME_START + time.strftime('%Y-%m-%d', now) + ' ' + key.short()
+    name = der_seq(der_set(der_seq(der_oid('2.5.4.3'), tlv(0x0C, cn.encode('utf-8')))))
+    alg = der_seq(der_oid(OID_SHA256_RSA), DER_NULL)
+    spki = key.spki()
+    bits = der_kids(spki, der_read(spki, 0, len(spki)))[1]
+    ski = hashlib.sha1(spki[bits[2] + 1:]).digest()
+    validity = der_seq(tlv(0x17, time.strftime('%y%m%d%H%M%SZ', now).encode('ascii')), tlv(0x18, b'99991231235959Z'))
+    extensions = der_seq(_ext('2.5.29.19', True, der_seq()),
+                         _ext('2.5.29.15', True, b'\x03\x02\x07\x80'),
+                         _ext('2.5.29.37', False, der_seq(der_oid(OID_CODE_SIGNING))),
+                         _ext('2.5.29.14', False, tlv(4, ski)),
+                         SB_KEY_MARK if mark else b'')
+    tbs = der_seq(tlv(0xA0, der_int(2)), tlv(2, bytes(serial)), alg, name, validity, name, spki, tlv(0xA3, extensions))
+    return der_seq(tbs, alg, tlv(3, b'\0' + key.sign(hashlib.sha256(tbs).digest())))
+
+
+def sb_cert_parts(cert):
+    '''{tbs, serial, issuer, subject, spki, algorithm, signature, validity, extensions}: the parts of a certificate
+    (each as its whole DER element; extensions: the elements of its list, or None). Raises ValueError.'''
+    top = der_read(cert, 0, len(cert))
+    if top[0] != 0x30 or top[3] != len(cert):
+        raise ValueError('not one X.509 certificate')
+    k = der_kids(cert, top)
+    if len(k) != 3 or k[0][0] != 0x30 or k[2][0] != 3:
+        raise ValueError('not an X.509 certificate')
+    t = der_kids(cert, k[0])
+    i = 1 if t and t[0][0] == 0xA0 else 0
+    if len(t) < i + 6:
+        raise ValueError('a certificate with too few fields')
+    bits = der_content(cert, k[2])
+    exts = None
+    for x in t[i + 6:]:
+        if x[0] == 0xA3:
+            inner = der_kids(cert, x)
+            if len(inner) != 1 or inner[0][0] != 0x30:
+                raise ValueError('a list of extensions that is not one')
+            exts = [der_whole(cert, e) for e in der_kids(cert, inner[0])]
+    return {'tbs': der_whole(cert, k[0]), 'version': der_whole(cert, t[0]) if i else None,
+            'serial': der_whole(cert, t[i]), 'issuer': der_whole(cert, t[i + 2]),
+            'validity': der_whole(cert, t[i + 3]), 'subject': der_whole(cert, t[i + 4]),
+            'spki': der_whole(cert, t[i + 5]), 'tbs_algorithm': der_whole(cert, t[i + 1]),
+            'algorithm': der_whole(cert, k[1]), 'signature': bits[1:] if bits[:1] == b'\0' else b'', 'extensions': exts}
+
+
+def sb_cert_check(cert, key, now=None):
+    '''None where the certificate is one that this program, or the installer for Windows, made for that key: its name,
+    its public key, its signature, its validity and its extensions (the mark of 2.0, or none: a key made before 2.0).
+    Else what is wrong.'''
+    try:
+        p = sb_cert_parts(cert)
+        if p['spki'] != key.spki():
+            return 'its public key is not the key\'s'
+        if p['issuer'] != p['subject']:
+            return 'it is not self-signed (issuer and subject differ)'
+        s = p['subject']
+        node = der_read(s, 0, len(s))
+        rdn = der_kids(s, node)
+        atv = der_kids(s, rdn[0]) if len(rdn) == 1 else []
+        pair = der_kids(s, atv[0]) if len(atv) == 1 else []
+        if len(pair) != 2 or der_whole(s, pair[0]) != der_oid('2.5.4.3') or pair[1][0] != 0x0C:
+            return 'its subject is not one common name'
+        cn = der_content(s, pair[1]).decode('utf-8', 'replace')
+        if not cn.startswith(SB_NAME_START) or not cn.endswith(' ' + key.short()):
+            return 'its subject is ' + cn
+        v = p['validity']
+        times = der_kids(v, der_read(v, 0, len(v)))
+        if len(times) != 2 or times[0][0] != 0x17 or times[1][0] != 0x18 or der_content(v, times[1])[:4] != b'9999':
+            return 'it does not last to the year 9999'
+        start = der_content(v, times[0]).decode('ascii', 'replace')
+        if not re.fullmatch(r'\d{12}Z', start):
+            return 'its start is not a UTCTime'
+        year = int(start[:2])
+        begins = calendar.timegm(time.strptime(('19' if year >= 50 else '20') + start[:12], '%Y%m%d%H%M%S'))
+        if begins > (time.time() if now is None else now) + 300:
+            return 'it starts in the future'
+        if len(p['serial']) != 2 + 16:
+            return 'its serial is not 16 bytes'
+        if p['algorithm'] != der_seq(der_oid(OID_SHA256_RSA), DER_NULL) or p['tbs_algorithm'] != p['algorithm']:
+            return 'its signature is not SHA-256 with RSA'
+        if p['version'] != tlv(0xA0, der_int(2)):
+            return 'it is not an X.509 v3 certificate'
+        spki = key.spki()
+        bits = der_kids(spki, der_read(spki, 0, len(spki)))[1]
+        meant = [_ext('2.5.29.19', True, der_seq()), _ext('2.5.29.15', True, b'\x03\x02\x07\x80'),
+                 _ext('2.5.29.37', False, der_seq(der_oid(OID_CODE_SIGNING))),
+                 _ext('2.5.29.14', False, tlv(4, hashlib.sha1(spki[bits[2] + 1:]).digest()))]
+        if p['extensions'] not in (meant, meant + [SB_KEY_MARK]):
+            return 'its extensions are not the ones that were meant'
+        if not rsa_verify(key.n, key.e, hashlib.sha256(p['tbs']).digest(), p['signature']):
+            return 'its signature does not verify'
+        return None
+    except (ValueError, IndexError) as e:
+        return str(e) or type(e).__name__
+
+
+def sb_cert_marked(cert):
+    '''Whether the certificate carries the mark of a key of 2.0.'''
+    try:
+        return SB_KEY_MARK in (sb_cert_parts(cert)['extensions'] or [])
+    except ValueError:
+        return False
+
+
+# ------------------------------------------------------------------------------------------------- Secure Boot: Authenticode
+
+class PeFile:
+    '''A PE file whose signature is made or read (sbsigntools, src/image.c: the same regions, the same padding, the
+    same "endjunk", the same checksum). data is not changed: a file whose regions end past its size is padded in a
+    copy.'''
+
+    def __init__(self, data):
+        self.buf = bytes(data)
+        self._parse()
+        self._regions()
+        # (an image whose regions end past its size, rounded to 8, is padded with zeros and read again, and the padding
+        # is hashed: sbsign's image_load(), "reparse")
+        if self.data_size > len(self.buf):
+            self.buf += bytes(self.data_size - len(self.buf))
+            self._parse()
+            self._regions()
+
+    def _parse(self):
+        b = self.buf
+        if len(b) < 64 or b[:2] != b'MZ':
+            raise ValueError('not a PE file (no MZ header)')
+        pe = _u32(b, 0x3C)
+        if pe + 24 > len(b) or b[pe:pe + 4] != b'PE\0\0':
+            raise ValueError('not a PE file (no PE header)')
+        machine, self.sections = _u16(b, pe + 4), _u16(b, pe + 6)
+        opt_size, opt = _u16(b, pe + 20), pe + 24
+        magic = _u16(b, opt)
+        if machine in (0x8664, 0xAA64):
+            if magic != 0x20B:
+                raise ValueError('invalid a.out machine type')
+            dd, least = opt + 112, 112
+        elif machine in (0x14C, 0x1C2):
+            if magic != 0x10B:
+                raise ValueError('invalid a.out machine type')
+            dd, least = opt + 96, 96
+        else:
+            raise ValueError('invalid PE header magic')
+        if opt_size < least + 8 * 5:
+            raise ValueError('PE optional header too small for the certificate table entry')
+        self.checksum_at = opt + 64
+        self.header_size = _u32(b, opt + 60)
+        self.sigdir_at = dd + 8 * 4
+        self.cert_addr, self.cert_size = _u32(b, self.sigdir_at), _u32(b, self.sigdir_at + 4)
+        self.scn_at = opt + opt_size
+        if self.scn_at + 40 * self.sections > len(b):
+            raise ValueError('section table past the end of the file')
+
+    def _regions(self):
+        b = self.buf
+        regions = [(0, self.checksum_at), (self.checksum_at + 4, self.sigdir_at - (self.checksum_at + 4)),
+                   (self.sigdir_at + 8, self.header_size - (self.sigdir_at + 8))]
+        nbytes = self.checksum_at + 4 + self.sigdir_at - (self.checksum_at + 4) + 8 + self.header_size - (self.sigdir_at + 8)
+        for i in range(self.sections):
+            s = self.scn_at + 40 * i
+            size, offset = _u32(b, s + 16), _u32(b, s + 20)
+            if size == 0:
+                continue
+            regions.append((offset, size))
+            nbytes += size
+        regions.sort(key=lambda r: r[0])
+        if nbytes + self.cert_size < len(b):
+            # (sbsign starts the region of what is left at the sum of the sizes, not at the end of the last region)
+            regions.append((nbytes, len(b) - nbytes - self.cert_size))
+        last = regions[-1]
+        self.regions = regions
+        self.data_size = (last[0] + last[1] + 7) & ~7
+        for at, n in regions:
+            if at < 0 or n < 0 or at + n > max(len(b), self.data_size):
+                raise ValueError('a region of the file is past its end')
+
+    def digest(self):
+        h, view = hashlib.sha256(), memoryview(self.buf)
+        for at, n in self.regions:
+            h.update(view[at:at + n])
+        return h.digest()
+
+    def signatures(self):
+        '''The PKCS#7 of each WIN_CERTIFICATE (revision 2.0, type 2) of the certificate table.'''
+        out = []
+        if self.cert_size == 0:
+            return out
+        at, end = self.cert_addr, self.cert_addr + self.cert_size
+        if end > len(self.buf):
+            raise ValueError('the certificate table is past the end of the file')
+        while at + 8 <= end:
+            length, revision, kind = _u32(self.buf, at), _u16(self.buf, at + 4), _u16(self.buf, at + 6)
+            if length < 8 or at + length > end:
+                break
+            if revision == 0x200 and kind == 2:
+                out.append(self.buf[at + 8:at + length])
+            at += (length + 7) & ~7
+        return out
+
+    def signed_bytes(self, pkcs7):
+        '''The file with the signature appended, as sbsign's image_add_signature() and image_write() do.'''
+        if self.cert_size:
+            raise ValueError('the file is signed already')
+        total = len(pkcs7) + 8
+        sig = struct.pack('<IHH', total, 0x200, 2) + pkcs7 + bytes(((total + 7) & ~7) - total)
+        data = self.data_size
+        out = bytearray(self.buf[:data] + sig)
+        struct.pack_into('<II', out, self.sigdir_at, data, len(sig))
+        c = _pe_sum(0, out, 0, self.checksum_at)
+        c = _pe_sum(c, out, self.checksum_at + 4, data - (self.checksum_at + 4))
+        c = _pe_sum(c, out, data, len(sig))
+        struct.pack_into('<I', out, self.checksum_at, (c + data + len(sig)) & 0xFFFFFFFF)
+        return bytes(out)
+
+
+def _pe_sum(csum, data, at, count):
+    '''The PE checksum over a piece of the file (image_pecoff_update_checksum()): 16-bit words, little endian, each
+    added with its carry folded back; an odd last byte alone. (The folded sum of all of them at once is the same
+    number: 0 only where everything is 0, else what the sum is modulo 0xFFFF, with 0xFFFF for 0.)'''
+    words = array.array('H', bytes(data[at:at + count - (count & 1)]))
+    if sys.byteorder != 'little':
+        words.byteswap()
+    total = csum + sum(words) + (data[at + count - 1] if count & 1 else 0)
+    return 0 if total == 0 else (total - 1) % 0xFFFF + 1
+
+
+OID_SIGNED_DATA, OID_CONTENT_TYPE = '1.2.840.113549.1.7.2', '1.2.840.113549.1.9.3'
+OID_MESSAGE_DIGEST, OID_SIGNING_TIME, OID_SMIME_CAPS = '1.2.840.113549.1.9.4', '1.2.840.113549.1.9.5', '1.2.840.113549.1.9.15'
+OID_SPC_INDIRECT, OID_SPC_PE_IMAGE = '1.3.6.1.4.1.311.2.1.4', '1.3.6.1.4.1.311.2.1.15'
+
+
+def _smime_caps():
+    '''The SMIMECapabilities that OpenSSL 3 puts in a signature made by PKCS7_sign_add_signer() without
+    PKCS7_NOSMIMECAP (what sbsign does): AES-256, -192 and -128 in CBC, 3DES, RC2 with 128, 64 and 40 bits, DES.'''
+    rc2 = der_oid('1.2.840.113549.3.2')
+    return der_seq(der_seq(der_oid('2.16.840.1.101.3.4.1.42')), der_seq(der_oid('2.16.840.1.101.3.4.1.22')),
+                   der_seq(der_oid('2.16.840.1.101.3.4.1.2')), der_seq(der_oid('1.2.840.113549.3.7')),
+                   der_seq(rc2, der_int(128)), der_seq(rc2, der_int(64)), der_seq(der_oid('1.3.14.3.2.7')),
+                   der_seq(rc2, der_int(40)))
+
+
+def _spc_indirect(pe_digest):
+    # ("<<<Obsolete>>>" in UTF-16BE, as sbsigntools writes it: idc.c, obsolete[])
+    image = der_seq(tlv(3, b'\0'), tlv(0xA0, tlv(0xA2, tlv(0x80, '<<<Obsolete>>>'.encode('utf-16-be')))))
+    return der_seq(der_seq(der_oid(OID_SPC_PE_IMAGE), image),
+                   der_seq(der_seq(der_oid(OID_SHA256), DER_NULL), tlv(4, pe_digest)))
+
+
+def _signed_attributes(idc, signing_time):
+    # (the messageDigest is the hash of the SEQUENCE without its tag and length: sbsign's idc.c writes buf+2, len-2)
+    content = der_content(idc, der_read(idc, 0, len(idc)))
+    attrs = [der_seq(der_oid(OID_CONTENT_TYPE), der_set(der_oid(OID_SPC_INDIRECT))),
+             der_seq(der_oid(OID_SIGNING_TIME), der_set(tlv(0x17, signing_time.encode('ascii')))),
+             der_seq(der_oid(OID_MESSAGE_DIGEST), der_set(tlv(4, hashlib.sha256(content).digest()))),
+             der_seq(der_oid(OID_SMIME_CAPS), der_set(_smime_caps()))]
+    # (DER: the elements of a SET OF in the order of their encodings)
+    return b''.join(sorted(attrs))
+
+
+def _pkcs7(pe_digest, cert, key, signing_time):
+    idc = _spc_indirect(pe_digest)
+    attrs = _signed_attributes(idc, signing_time)
+    sig = key.sign(hashlib.sha256(der_set(attrs)).digest())
+    parts = sb_cert_parts(cert)
+    sha = der_seq(der_oid(OID_SHA256), DER_NULL)
+    signer = der_seq(der_int(1), der_seq(parts['issuer'], parts['serial']), sha, tlv(0xA0, attrs),
+                     der_seq(der_oid(OID_RSA), DER_NULL), tlv(4, sig))
+    signed = der_seq(der_int(1), der_set(sha), der_seq(der_oid(OID_SPC_INDIRECT), tlv(0xA0, idc)), tlv(0xA0, cert),
+                     der_set(signer))
+    return der_seq(der_oid(OID_SIGNED_DATA), tlv(0xA0, signed))
+
+
+def authenticode_parse(p7):
+    '''(the hash of the image, the signed attributes as a SET, the signature, the certificate) of a signature. Raises
+    ValueError.'''
+    top = der_read(p7, 0, len(p7))
+    t = der_kids(p7, top)
+    if len(t) != 2 or der_whole(p7, t[0]) != der_oid(OID_SIGNED_DATA) or t[1][0] != 0xA0:
+        raise ValueError('not a PKCS#7 signedData')
+    sd = der_kids(p7, der_kids(p7, t[1])[0])
+    # (version, digest algorithms, content, [0] certificates, signer infos)
+    if len(sd) != 5 or sd[3][0] != 0xA0:
+        raise ValueError('a signedData with an unexpected shape')
+    ci = der_kids(p7, sd[2])
+    if der_whole(p7, ci[0]) != der_oid(OID_SPC_INDIRECT):
+        raise ValueError('not Authenticode content')
+    idc_node = der_kids(p7, ci[1])[0]
+    dig = der_kids(p7, der_kids(p7, idc_node)[1])
+    if der_whole(p7, der_kids(p7, dig[0])[0]) != der_oid(OID_SHA256):
+        raise ValueError('the image hash is not SHA-256')
+    pe_digest = der_content(p7, dig[1])
+    cert = der_whole(p7, der_kids(p7, sd[3])[0])
+    signers = der_kids(p7, sd[4])
+    if len(signers) != 1:
+        raise ValueError('not one signer')
+    si = der_kids(p7, signers[0])
+    if len(si) != 6 or si[3][0] != 0xA0 or si[5][0] != 4:
+        raise ValueError('a signer with an unexpected shape')
+    attributes = b'\x31' + der_len(si[3][3] - si[3][2]) + der_content(p7, si[3])
+    md = ctype = None
+    for a in der_kids(p7, si[3]):
+        parts = der_kids(p7, a)
+        name, value = der_whole(p7, parts[0]), der_kids(p7, parts[1])[0]
+        if name == der_oid(OID_MESSAGE_DIGEST):
+            md = der_content(p7, value)
+        if name == der_oid(OID_CONTENT_TYPE):
+            ctype = der_whole(p7, value)
+    if ctype != der_oid(OID_SPC_INDIRECT):
+        raise ValueError('the contentType attribute is not Authenticode')
+    if md != hashlib.sha256(der_content(p7, idc_node)).digest():
+        raise ValueError('the messageDigest attribute is not the hash of the content')
+    return pe_digest, attributes, der_content(p7, si[5]), cert
+
+
+def authenticode_verify(data, cert):
+    '''None where the file has exactly one signature, made with this certificate, over this very file; else what is
+    wrong.'''
+    try:
+        pe = PeFile(data)
+        sigs = pe.signatures()
+        if len(sigs) != 1:
+            return f'{len(sigs)} signatures, one expected'
+        pe_digest, attributes, signature, signer = authenticode_parse(sigs[0])
+        if pe_digest != pe.digest():
+            return 'the signature is not of this file'
+        if signer != cert:
+            return 'signed with another certificate'
+        n, e = rsa_public(sb_cert_parts(cert)['spki'])
+        if not rsa_verify(n, e, hashlib.sha256(attributes).digest(), signature):
+            return 'the signature does not verify with the certificate'
+        return None
+    except (ValueError, IndexError, struct.error) as e:
+        return str(e) or type(e).__name__
+
+
+def signing_time_now():
+    return time.strftime('%y%m%d%H%M%SZ', time.gmtime())
+
+
+def authenticode_sign(data, key, cert, signing_time):
+    '''The file, signed (Authenticode.Sign). It is not signed already; the signature is checked (its hash, and its RSA
+    signature with the public key of the certificate) before it is given. signing_time: YYMMDDHHMMSSZ.'''
+    if not re.fullmatch(r'\d{12}Z', signing_time or ''):
+        raise ValueError('signing time: YYMMDDHHMMSSZ')
+    pe = PeFile(data)
+    if pe.cert_size:
+        raise ValueError('the file is signed already')
+    signed = pe.signed_bytes(_pkcs7(pe.digest(), cert, key, signing_time))
+    wrong = authenticode_verify(signed, cert)
+    if wrong is not None:
+        raise ValueError('the signature that was made does not check: ' + wrong)
+    return signed
+
+
+# ------------------------------------------------------------------------------------------------- Secure Boot: shim's variables
+
+X509_GUID = 'a5c059a1-94e4-4aa7-87b5-ab155c2bf072'
+DB_GUID = 'd719b2cb-3d3a-4596-a3bc-dad00e67656f'
+GLOBAL_GUID = '8be4df61-93ca-11d2-aa0d-00e098032b8c'
+# (the SHA-256 of the certificates of Microsoft that shim is signed by: Microsoft Corporation UEFI CA 2011, Microsoft
+# UEFI CA 2023)
+MICROSOFT_THIRD_PARTY = ('48e99b991f57fc52f76149599bff0a58c47154229b9f8d603ac40d3500248507',
+                         'f6124e34125bee3fe6d79a574eaa7b91c0e7bd9d929c1a321178efd611dad901')
+
+
+def mok_new(cert):
+    '''An EFI_SIGNATURE_LIST of one X.509 certificate: the type, the sizes (28 + 16 + the certificate; no header; 16 +
+    the certificate), the owner of the signature (shim's GUID, as mokutil writes it) and the certificate.'''
+    size = 16 + len(cert)
+    return (uuid.UUID(X509_GUID).bytes_le + struct.pack('<III', 28 + size, 0, size) + uuid.UUID(SHIM_GUID).bytes_le +
+            bytes(cert))
+
+
+def mok_auth(new, code):
+    '''SHA-256 of MokNew and the password in UTF-16LE, with no terminator (MokManager: compute_pw_hash).'''
+    return hashlib.sha256(bytes(new) + code.encode('utf-16-le')).digest()
+
+
+def mok_timeout():
+    '''INT32 -1: MokManager goes to its menu with no countdown to lose.'''
+    return struct.pack('<i', -1)
+
+
+def mok_code():
+    '''A code of four digits, from the digits of the top row, which read the same with any layout of the keyboard of
+    the firmware.'''
+    while True:
+        v = _u32(os.urandom(4), 0)
+        if v < 4294960000:
+            return f'{v % 10000:04d}'
+
+
+def cert_hashes(database):
+    '''The SHA-256 of each certificate of each list of type X.509 of a signature database (db).'''
+    found, at = [], 0
+    while at + 28 <= len(database):
+        size, header, each = struct.unpack_from('<iii', database, at + 16)
+        if size < 28 or at + size > len(database) or header < 0 or each < 16 or 28 + header > size:
+            break
+        if bytes(database[at:at + 16]) == uuid.UUID(X509_GUID).bytes_le:
+            s = at + 28 + header
+            while s + each <= at + size:
+                found.append(hashlib.sha256(database[s + 16:s + each]).hexdigest())
+                s += each
+        at += size
+    return found
+
+
+def mok_pending(efi):
+    '''Whether a request of LibreELEC Hades to enrol a key is waiting in the firmware (its MokNew).'''
+    try:
+        v = efi.get('MokNew', SHIM_GUID)
+    except OSError:
+        return False
+    return v is not None and SB_NAME_START.encode() in v[1]
+
+
+def mok_request(efi, cert, code):
+    '''(written, what happened for the log, the steps): MokNew, MokAuth and MokTimeout written one after the other
+    and read back (Enroll.Write); if any of them fails, those that were written are deleted and nothing is left. A
+    MokNew that is there and is not LibreELEC Hades's (somebody else's pending request) is left alone.'''
+    steps = []
+    try:
+        pending = efi.get('MokNew', SHIM_GUID)
+    except OSError as e:
+        return False, f'MokNew cannot be read ({e})', steps
+    if pending is not None and SB_NAME_START.encode() not in pending[1]:
+        return False, f'a MokNew that is not LibreELEC Hades\'s is pending ({len(pending[1])} bytes): left as it is', steps
+    new = mok_new(cert)
+    values = (('MokNew', new), ('MokAuth', mok_auth(new, code)), ('MokTimeout', mok_timeout()))
+    written = []
+    try:
+        for name, value in values:
+            efi.set(name, SHIM_GUID, EFI_NV_BS_RT, value)
+            written.append(name)
+            back = efi.get(name, SHIM_GUID)
+            same = back is not None and back[1] == value and back[0] & EFI_NV_BS_RT == EFI_NV_BS_RT
+            steps.append(f'{name}: {len(value)} bytes, ' + ('read back the same' if same else 'NOT the same when read back'))
+            if not same:
+                raise OSError(errno.EIO, f'{name} is not what was written when it is read back')
+        return True, 'MokNew, MokAuth and MokTimeout written and read back', steps
+    except OSError as e:
+        for name in written:
+            try:
+                efi.delete(name, SHIM_GUID)
+                steps.append(f'{name}: deleted')
+            except OSError as again:
+                steps.append(f'{name}: could not be deleted ({again})')
+        return False, f'the request to enrol the key failed ({e})', steps
+
+
+# ------------------------------------------------------------------------------------------------- Secure Boot: the system partition
+# The changes that Secure Boot makes to the system partition of an image (a FAT16), as the installer for Windows makes
+# them (Fat.cs), on what the scan of the image collected, as patches: the boot loader becomes shim, GRUB and the kernel
+# go in signed with the key of the PC, and the certificate goes in beside them. Nothing is changed in place: the new
+# contents go into free clusters, the old chains are freed, and both FATs are written alike.
+SB_CERT_NAME = 'HADES-SB.CER'
+
+
+class Fat16:
+    '''A FAT16 file system, read through read(offset, length) of its partition (size bytes): its two FATs, its root
+    directory, the clusters that are asked for. Raises ValueError where it is not a FAT16 that this program knows.'''
+
+    def __init__(self, read, size):
+        self.read = read
+        boot = read(0, SECTOR)
+        if len(boot) < SECTOR or boot[510:512] != b'\x55\xaa':
+            raise ValueError('it has no boot sector')
+        per_sector, spc, self.reserved, self.fats = _u16(boot, 11), boot[13], _u16(boot, 14), boot[16]
+        self.root_entries, total, self.fat_sectors = _u16(boot, 17), _u16(boot, 19), _u16(boot, 22)
+        total = total or _u32(boot, 32)
+        if (per_sector != SECTOR or not 1 <= spc <= 128 or spc & (spc - 1) or self.reserved < 1 or
+                not 1 <= self.fats <= 2 or self.root_entries < 16 or self.root_entries % 16 or self.fat_sectors < 1 or
+                total * SECTOR > size):
+            raise ValueError('its file system is not a FAT that this program knows')
+        self.cluster_bytes = spc * SECTOR
+        self.fat_at = self.reserved * SECTOR
+        self.root_at = self.fat_at + self.fats * self.fat_sectors * SECTOR
+        self.data_at = self.root_at + self.root_entries * 32
+        clusters = (total * SECTOR - self.data_at) // self.cluster_bytes
+        # (the kinds of FAT are told apart by how many clusters they have, and by nothing else)
+        if not 4085 <= clusters < 65525:
+            raise ValueError('its file system is not FAT16')
+        self.clusters = clusters
+        if self.fat_sectors * SECTOR < 2 * (clusters + 2):
+            raise ValueError('its FAT is too small for its clusters')
+        fat = read(self.fat_at, self.fat_sectors * SECTOR)
+        self.table = list(struct.unpack_from(f'<{clusters + 2}H', fat))
+        self.same_fats = self.fats == 1 or read(self.fat_at + self.fat_sectors * SECTOR, self.fat_sectors * SECTOR) == fat
+        self.root = read(self.root_at, self.root_entries * 32)
+
+    def cluster_at(self, c):
+        return self.data_at + (c - 2) * self.cluster_bytes
+
+    def cluster(self, c):
+        return self.read(self.cluster_at(c), self.cluster_bytes)
+
+    def chain(self, first, most):
+        '''The clusters of a chain from first, when it is a whole one of at most most clusters; None where it is not
+        (it leaves the partition, reaches a free, reserved or bad cluster, comes back to itself, or is longer).'''
+        out, seen, c = [], set(), first
+        while True:
+            if c < 2 or c > self.clusters + 1 or len(out) >= most or c in seen:
+                return None
+            seen.add(c)
+            out.append(c)
+            nxt = self.table[c]
+            if nxt >= 0xFFF8:
+                return out
+            if nxt < 2 or nxt == 0xFFF7:
+                return None
+            c = nxt
+
+
+class DirEnt:
+    def __init__(self, offset, long_at, name, attr, first, size):
+        self.offset, self.long_at, self.name, self.attr, self.first, self.size = offset, long_at, name, attr, first, size
+
+    @property
+    def folder(self):
+        return bool(self.attr & 0x10)
+
+
+def dir_list(d):
+    '''The entries of a directory (its bytes), in its order, up to the first that is the end of it. ".", "..", the
+    label of the volume and deleted entries are left out. A long name counts only when it is whole and belongs to the
+    entry after it (SbDir.List).'''
+    out, long_name, nxt, chk, first_long = [], None, 0, 0, -1
+    for e in range(0, len(d) - 31, 32):
+        if d[e] == 0:
+            break
+        if d[e] == 0xE5:
+            long_name = None
+            continue
+        if d[e + 11] & 0x3F == 0x0F:
+            order = d[e] & 0x3F
+            if d[e] & 0x40:
+                long_name, nxt, chk, first_long = '', order, d[e + 13], e
+            if long_name is None or order < 1 or order != nxt or d[e + 13] != chk:
+                long_name = None
+                continue
+            long_name = _long_part(d, e) + long_name
+            nxt = order - 1
+            continue
+        whole = long_name is not None and nxt == 0 and chk == _short_sum(d, e)
+        spelled, start_long, long_name = (long_name if whole else None), (first_long if whole else -1), None
+        if d[e + 11] & 0x08:
+            continue
+        if d[e] == ord('.') and spelled is None:
+            continue
+        out.append(DirEnt(e, start_long, spelled if spelled is not None else _short_name(d, e), d[e + 11],
+                          _u16(d, e + 26), _u32(d, e + 28)))
+    return out
+
+
+def dir_find(entries, name):
+    return next((x for x in entries if x.name.lower() == name.lower()), None)
+
+
+def dir_free_slot(d, *taken):
+    '''The entry that a new file takes: the first that is free or deleted; -1: none.'''
+    return next((e for e in range(0, len(d) - 31, 32) if d[e] in (0, 0xE5) and e not in taken), -1)
+
+
+def dir_new_entry(name11, lower_case, times_of, first, size):
+    '''A short entry for a new file: the name as 11 bytes ("GRUBX64 EFI"), the flags that say its parts are lower case
+    (0x18: both), the times of another entry, its first cluster and its size.'''
+    e = bytearray(32)
+    e[0:11] = name11.encode('ascii')
+    e[11] = 0x20
+    e[12] = lower_case
+    # (creation time, its tenths and date, the last access date, [the high word of the cluster], the write time and date)
+    e[13:26] = times_of[13:26]
+    e[20] = e[21] = 0
+    struct.pack_into('<HI', e, 26, first, size)
+    return bytes(e)
+
+
+class SbSystem:
+    '''What the scan of an image collected of it for Secure Boot (SbCollector): the metadata of its system partition
+    (boot sector, FATs, root directory), /EFI/BOOT, bootx64.efi (GRUB), KERNEL, shimx64.efi and mmx64.efi of
+    /secureboot, and the storage partition whole (its key slot). known: everything was found as it has to be; why:
+    else, why not.'''
+
+    def __init__(self):
+        self.known, self.why = False, 'not read'
+        self.fat = self.kernel = self.grub = None
+        self.meta = b''
+        self.boot_dir, self.boot_dir_chain = b'', []
+        self.grub_bytes = self.kernel_bytes = self.shim_bytes = self.mm_bytes = b''
+        self.grub_chain = self.kernel_chain = []
+        self.storage = None
+        self.rereads = self.passes = 0
+
+
+class SbCollector:
+    '''Collects, as the scan of the image goes by (forward only: the image may be compressed), what the change needs:
+    the metadata of the system partition, the directories /secureboot, /EFI and /EFI/BOOT, the contents of bootx64.efi,
+    KERNEL and the two files of /secureboot, and the storage (at most 64 MiB). A cluster that came by before the entry
+    that names it was read is read again in a pass of its own, at the end (at most eight passes).'''
+
+    def __init__(self, system, storage):
+        self.sys_start, self.sys_size = system[0], system[1]
+        self.st_start, self.st_size = storage[0], storage[1]
+        self.s = SbSystem()
+        self.failed = False
+        self.meta, self.data_at = bytearray(), None
+        self.fat = None
+        self.have, self.missed = {}, set()
+        self.root_done = self.sec_done = self.efi_done = self.boot_done = False
+        self.sec_chain = self.efi_chain = self.boot_chain = self.shim_chain = self.mm_chain = None
+        self.shim = self.mm = None
+        self.storage = bytearray() if storage[1] <= 64 * 1024 * 1024 else None
+        self.cur = (0, b'')
+
+    def fail(self, why):
+        self.failed, self.s.known, self.s.why = True, False, why
+
+    def feed(self, piece, done):
+        '''A piece of the image, from its offset done.'''
+        if self.failed:
+            return
+        try:
+            a, b = done, done + len(piece)
+            lo, hi = max(a, self.sys_start), min(b, self.sys_start + self.sys_size)
+            if lo < hi:
+                self._feed_system(lo - self.sys_start, memoryview(piece)[lo - a:hi - a])
+            if self.storage is not None:
+                lo, hi = max(a, self.st_start), min(b, self.st_start + self.st_size)
+                # (the storage in one piece, from its start: what is missing is read again at the end)
+                if lo < hi and lo - self.st_start == len(self.storage):
+                    self.storage += piece[lo - a:hi - a]
+        except (ValueError, IndexError, struct.error) as e:
+            self.fail(str(e))
+
+    def _feed_system(self, at, view):
+        self.cur = (at, view)
+        if self.data_at is None or len(self.meta) < self.data_at:
+            if at <= len(self.meta) < at + len(view):
+                self.meta += view[len(self.meta) - at:min(len(view), 4 * 1024 * 1024 - at)]
+        if self.fat is not None:
+            cb = self.fat.cluster_bytes
+            first, last = max(at, self.fat.data_at), at + len(view)
+            if first < last:
+                for c in range((first - self.fat.data_at) // cb + 2, (last - 1 - self.fat.data_at) // cb + 3):
+                    if c in self.have and len(self.have[c]) < cb:
+                        self._copy(c)
+        self._advance()
+
+    def _copy(self, c):
+        '''What of the cluster c is in the piece that is being fed (in order: a cluster is taken from its start).'''
+        at, view = self.cur
+        cs = self.fat.cluster_at(c)
+        got = self.have[c]
+        lo, hi = cs + len(got), min(cs + self.fat.cluster_bytes, at + len(view))
+        if at <= lo < hi:
+            got += view[lo - at:hi - at]
+
+    def _want(self, c):
+        '''A cluster is wanted: where what the stream gave before this piece had part of it, it is read again.'''
+        cb = self.fat.cluster_bytes
+        if c in self.have and len(self.have[c]) >= cb:
+            return
+        if self.fat.cluster_at(c) < self.cur[0]:
+            self.missed.add(c)
+            return
+        self.have.setdefault(c, bytearray())
+        self._copy(c)
+
+    def _complete(self, chain):
+        cb = self.fat.cluster_bytes
+        return all(c in self.have and len(self.have[c]) >= cb for c in chain)
+
+    def _join(self, chain, size=None):
+        whole = b''.join(bytes(self.have[c]) for c in chain)
+        return whole if size is None else whole[:size]
+
+    def _chain_of(self, d, file):
+        '''The chain of a file or folder; None where it is not whole, or not as long as its size says (a folder: at most
+        64 clusters).'''
+        if d.first < 2:
+            return None
+        need = (d.size + self.fat.cluster_bytes - 1) // self.fat.cluster_bytes if file else 64
+        if file and (d.size == 0 or need > self.fat.clusters):
+            return None
+        chain = self.fat.chain(d.first, need)
+        return None if chain is None or (file and len(chain) != need) else chain
+
+    def _try_meta(self):
+        if self.data_at is None:
+            if len(self.meta) < SECTOR:
+                return False
+            m = self.meta
+            per_sector, spc, reserved, fats = _u16(m, 11), m[13], _u16(m, 14), m[16]
+            entries, fat_sectors = _u16(m, 17), _u16(m, 22)
+            if (m[510:512] != b'\x55\xaa' or per_sector != SECTOR or spc < 1 or spc & (spc - 1) or not 1 <= fats <= 2 or
+                    fat_sectors < 1 or reserved < 1 or entries < 16 or entries % 16):
+                self.fail('the system partition is not a FAT16 that this program knows')
+                return False
+            self.data_at = (reserved + fats * fat_sectors) * SECTOR + entries * 32
+            if self.data_at > 4 * 1024 * 1024:
+                self.fail('the metadata of its file system is larger than expected')
+                return False
+        if len(self.meta) < self.data_at:
+            return False
+        meta = bytes(self.meta[:self.data_at])
+        try:
+            f = Fat16(lambda o, n: meta[o:o + n], self.sys_size)
+        except ValueError as e:
+            self.fail(f'the system partition is not a FAT16 that this program knows ({e})')
+            return False
+        if not f.same_fats:
+            self.fail('the two FATs of the system partition differ')
+            return False
+        self.fat = self.s.fat = f
+        self.s.meta = meta
+        return True
+
+    def _advance(self):
+        if self.failed or (self.fat is None and not self._try_meta()):
+            return
+        progress = True
+        while progress and not self.failed:
+            progress = False
+            if not self.root_done:
+                self._root()
+                progress = True
+            elif self.sec_chain and not self.sec_done and self._complete(self.sec_chain):
+                self._secure()
+                progress = True
+            elif self.efi_chain and not self.efi_done and self._complete(self.efi_chain):
+                self._efi()
+                progress = True
+            elif self.boot_chain and not self.boot_done and self._complete(self.boot_chain):
+                self._boot()
+                progress = True
+
+    def _root(self):
+        self.root_done = True
+        root = dir_list(self.fat.root)
+        sec = dir_find(root, 'secureboot')
+        if sec is None or not sec.folder:
+            self.fail('the image has no /secureboot folder')
+            return
+        efi, kernel = dir_find(root, 'EFI'), dir_find(root, 'KERNEL')
+        if efi is None or not efi.folder:
+            return self.fail('the image has no /EFI folder')
+        if kernel is None or kernel.folder:
+            return self.fail('the image has no /KERNEL file')
+        if dir_find(root, SB_CERT_NAME) is not None:
+            return self.fail(f'the image has a {SB_CERT_NAME} already')
+        self.sec_chain, self.efi_chain = self._chain_of(sec, False), self._chain_of(efi, False)
+        self.s.kernel_chain = self._chain_of(kernel, True)
+        if not self.sec_chain or not self.efi_chain or not self.s.kernel_chain:
+            return self.fail('the chain of /secureboot, of /EFI or of /KERNEL is broken')
+        self.s.kernel = kernel
+        for c in self.sec_chain + self.efi_chain + self.s.kernel_chain:
+            self._want(c)
+
+    def _secure(self):
+        self.sec_done = True
+        entries = dir_list(self._join(self.sec_chain))
+        self.shim, self.mm = dir_find(entries, 'shimx64.efi'), dir_find(entries, 'mmx64.efi')
+        if any(x is None or x.folder or x.size < 4096 for x in (self.shim, self.mm)):
+            return self.fail('/secureboot does not have shimx64.efi and mmx64.efi')
+        self.shim_chain, self.mm_chain = self._chain_of(self.shim, True), self._chain_of(self.mm, True)
+        if not self.shim_chain or not self.mm_chain:
+            return self.fail('the chain of shimx64.efi or of mmx64.efi is broken')
+        for c in self.shim_chain + self.mm_chain:
+            self._want(c)
+
+    def _efi(self):
+        self.efi_done = True
+        boot = dir_find(dir_list(self._join(self.efi_chain)), 'BOOT')
+        if boot is None or not boot.folder:
+            return self.fail('the image has no /EFI/BOOT folder')
+        self.boot_chain = self._chain_of(boot, False)
+        if not self.boot_chain:
+            return self.fail('the chain of /EFI/BOOT is broken')
+        self.s.boot_dir_chain = self.boot_chain
+        for c in self.boot_chain:
+            self._want(c)
+
+    def _boot(self):
+        self.boot_done = True
+        self.s.boot_dir = self._join(self.boot_chain)
+        entries = dir_list(self.s.boot_dir)
+        grub = dir_find(entries, 'bootx64.efi')
+        if grub is None or grub.folder:
+            return self.fail('the image has no /EFI/BOOT/bootx64.efi')
+        for n in ('grubx64.efi', 'mmx64.efi', 'fbx64.efi'):
+            if dir_find(entries, n) is not None:
+                return self.fail(f'the image has /EFI/BOOT/{n} already')
+        self.s.grub, self.s.grub_chain = grub, self._chain_of(grub, True)
+        if not self.s.grub_chain:
+            return self.fail('the chain of bootx64.efi is broken')
+        for c in self.s.grub_chain:
+            self._want(c)
+
+    def finish(self, image):
+        '''At the end of the scan: what came by too soon is read again (the clusters in order, a pass at a time, for as
+        long as each pass finds something new, at most eight), the storage if it was not all collected, and the files
+        are put together.'''
+        if self.failed:
+            return self.s
+        try:
+            if self.fat is None:
+                self.fail('the system partition was not read to its metadata')
+                return self.s
+            rounds = 0
+            while self.missed and not self.failed and rounds < 8:
+                rounds += 1
+                self._read_again(image)
+            if self.failed:
+                return self.s
+            if self.storage is not None and len(self.storage) < self.st_size:
+                with image.open() as src:
+                    src.seek(self.st_start)
+                    self.storage = bytearray(src.read(self.st_size))
+            if not (self.root_done and self.sec_done and self.efi_done and self.boot_done):
+                self.fail('its folders could not be read')
+                return self.s
+            chains = (self.s.kernel_chain, self.s.grub_chain, self.shim_chain, self.mm_chain)
+            if any(not ch or not self._complete(ch) for ch in chains):
+                self.fail('a file of the image could not be read whole')
+                return self.s
+            self.s.grub_bytes = self._join(self.s.grub_chain, self.s.grub.size)
+            self.s.kernel_bytes = self._join(self.s.kernel_chain, self.s.kernel.size)
+            self.s.shim_bytes = self._join(self.shim_chain, self.shim.size)
+            self.s.mm_bytes = self._join(self.mm_chain, self.mm.size)
+            self.have.clear()
+            if self.storage is None or len(self.storage) != self.st_size:
+                self.fail('the storage partition of the image could not be read')
+                return self.s
+            self.s.storage = bytes(self.storage)
+            self.storage = None
+            self.s.known, self.s.why = True, None
+        except (OSError, EOFError, ValueError, struct.error) as e:
+            self.fail(str(e))
+        return self.s
+
+    def _read_again(self, image):
+        wanted = sorted(self.missed)
+        self.missed = set()
+        self.s.rereads += len(wanted)
+        self.s.passes += 1
+        cb = self.fat.cluster_bytes
+        for c in wanted:
+            self.have[c] = bytearray()
+        with image.open() as src:
+            for c in wanted:
+                at = self.sys_start + self.fat.cluster_at(c)
+                src.seek(at)
+                data = src.read(cb)
+                if len(data) != cb:
+                    raise EOFError('the image ended while a cluster was read again')
+                self._feed_system(self.fat.cluster_at(c), memoryview(data))
+                if self.failed:
+                    return
+        # (what this pass found wanting further on in the image is read in the next one: nothing feeds it now)
+        for c, got in self.have.items():
+            if len(got) < cb:
+                self.missed.add(c)
+
+
+def _take(table, clusters, n):
+    '''n clusters in a row, the first free run that is long enough; else the lowest free ones (a file in pieces); None:
+    no room. Marked as a chain in table.'''
+    out, run, start = [], 0, 0
+    for c in range(2, clusters + 2):
+        if table[c] == 0:
+            if run == 0:
+                start = c
+            run += 1
+            if run == n:
+                out = list(range(start, start + n))
+                break
+        else:
+            run = 0
+    if not out:
+        out = [c for c in range(2, clusters + 2) if table[c] == 0][:n]
+        if len(out) < n:
+            return None
+    for i, c in enumerate(out):
+        table[c] = out[i + 1] if i + 1 < len(out) else 0xFFFF
+    return out
+
+
+def _put(patches, s, start, chain, data):
+    '''The patches for a file that goes into those clusters: each run of clusters in a row is one patch.'''
+    cb = s.fat.cluster_bytes
+    padded = bytes(data) + bytes(len(chain) * cb - len(data))
+    i = 0
+    while i < len(chain):
+        j = i
+        while j + 1 < len(chain) and chain[j + 1] == chain[j] + 1:
+            j += 1
+        patches.append((start + s.fat.cluster_at(chain[i]), padded[i * cb:(j + 1) * cb]))
+        i = j + 1
+
+
+class SbBuild:
+    def __init__(self):
+        self.system, self.storage = [], []   # [(offset in the image, bytes)]
+        self.grub = self.kernel = self.cert = None
+        self.summary = ''
+
+
+def sb_build(system, storage, s, key, cert, write_slot, signing_time):
+    '''The patches that make an image start with Secure Boot (SecureBoot.Build): system and storage, (first byte, size)
+    of the two partitions in the image; s, the SbSystem of the scan; key and cert, those of the PC. write_slot: the key
+    goes into the key slot of the image's storage. Raises SbError (why, in the language of the person) or ValueError.'''
+    if s is None or not s.known:
+        raise SbError(F('This image cannot start with Secure Boot ({0}).', s.why) if s is not None and s.why else
+                      T('This image cannot start with Secure Boot.'))
+    wrong = sb_cert_check(cert, key)
+    if wrong is not None:
+        raise ValueError('the certificate is not the key\'s: ' + wrong)
+    fat, start = s.fat, system[0]
+    cb, clusters = fat.cluster_bytes, fat.clusters
+    b = SbBuild()
+    b.cert = cert
+    b.grub = authenticode_sign(s.grub_bytes, key, cert, signing_time)
+    b.kernel = authenticode_sign(s.kernel_bytes, key, cert, signing_time)
+    table = list(fat.table)
+    for c in s.grub_chain + s.kernel_chain:
+        table[c] = 0
+
+    def need(n):
+        return (n + cb - 1) // cb
+
+    to_grubx = _take(table, clusters, need(len(b.grub)))
+    to_mm = _take(table, clusters, need(len(s.mm_bytes))) if to_grubx else None
+    to_boot = _take(table, clusters, need(len(s.shim_bytes))) if to_mm else None
+    to_kernel = _take(table, clusters, need(len(b.kernel))) if to_boot else None
+    to_cert = _take(table, clusters, need(len(cert))) if to_kernel else None
+    if not to_cert:
+        raise SbError(T('There is not enough room in the system partition of the image for Secure Boot.'))
+    root, boot_dir = bytearray(fat.root), bytearray(s.boot_dir)
+    struct.pack_into('<HI', root, s.kernel.offset + 26, to_kernel[0], len(b.kernel))
+    struct.pack_into('<HI', boot_dir, s.grub.offset + 26, to_boot[0], len(s.shim_bytes))
+    times = s.boot_dir[s.grub.offset:s.grub.offset + 32]
+    slot_grub = dir_free_slot(boot_dir)
+    slot_mm, slot_cer = dir_free_slot(boot_dir, slot_grub), dir_free_slot(root)
+    if slot_grub < 0 or slot_mm < 0 or slot_cer < 0:
+        raise SbError(T('There is no room for three more entries in the folders of the image.'))
+    boot_dir[slot_grub:slot_grub + 32] = dir_new_entry('GRUBX64 EFI', 0x18, times, to_grubx[0], len(b.grub))
+    boot_dir[slot_mm:slot_mm + 32] = dir_new_entry('MMX64   EFI', 0x18, times, to_mm[0], len(s.mm_bytes))
+    root[slot_cer:slot_cer + 32] = dir_new_entry('HADES-SBCER', 0x00, times, to_cert[0], len(cert))
+    changed = [c for c in range(len(table)) if table[c] != fat.table[c]]
+    low, high = changed[0], changed[-1]
+    span = struct.pack(f'<{high - low + 1}H', *table[low:high + 1])
+    for copy in range(fat.fats):
+        b.system.append((start + fat.fat_at + copy * fat.fat_sectors * SECTOR + 2 * low, span))
+    for at in (s.kernel.offset, slot_cer):
+        b.system.append((start + fat.root_at + at, bytes(root[at:at + 32])))
+    for at in (s.grub.offset, slot_grub, slot_mm):
+        b.system.append((start + fat.cluster_at(s.boot_dir_chain[at // cb]) + at % cb, bytes(boot_dir[at:at + 32])))
+    _put(b.system, s, start, to_boot, s.shim_bytes)
+    _put(b.system, s, start, to_grubx, b.grub)
+    _put(b.system, s, start, to_mm, s.mm_bytes)
+    _put(b.system, s, start, to_kernel, b.kernel)
+    _put(b.system, s, start, to_cert, cert)
+    if write_slot:
+        try:
+            fs = Ext4(lambda o, n: s.storage[o:o + n], len(s.storage))
+            runs = fs.find(SLOT_PATH, SLOT_BYTES)
+            slot = slot_state(fs.read_runs(runs))
+        except ValueError as e:
+            raise SbError(F('The key slot of this image cannot be used ({0}).', str(e)))
+        if slot != '':
+            raise SbError(F('The key slot of this image cannot be used ({0}).', 'it is not empty'))
+        content, at = slot_fill(key.pem()), 0
+        for offset, length in runs:
+            b.storage.append((storage[0] + offset, content[at:at + length]))
+            at += length
+    bad = sb_build_check(system, b, s, table, (to_grubx, to_mm, to_boot, to_kernel, to_cert),
+                         (b.grub, s.mm_bytes, s.shim_bytes, b.kernel, cert))
+    if bad is not None:
+        raise ValueError('the changes for Secure Boot do not check: ' + bad)
+    b.summary = (f'bootx64.efi = shim ({len(s.shim_bytes)} bytes, clusters from {to_boot[0]}), grubx64.efi = GRUB signed '
+                 f'({len(b.grub)}, from {to_grubx[0]}), mmx64.efi ({len(s.mm_bytes)}, from {to_mm[0]}), KERNEL signed '
+                 f'({len(b.kernel)}, from {to_kernel[0]}), {SB_CERT_NAME} ({len(cert)}); {len(b.system)} patches in the '
+                 f'system partition, {len(b.storage)} in the storage; key {key.short()}')
+    return b
+
+
+def sb_build_check(system, b, s, table, chains, contents):
+    '''The partition as the patches make it, read back (SecureBoot.Check): the two FATs alike, no chain crossed or
+    broken, every file put in reads as what it has to be, the entries of the directories are the ones meant, and
+    nothing that was in use changed but the two files whose chains were replaced. None, or what is wrong.'''
+    fat, start, cb = s.fat, system[0], s.fat.cluster_bytes
+    after, data = bytearray(s.meta), {}
+    for offset, piece in b.system:
+        at = offset - start
+        if at + len(piece) <= fat.data_at:
+            after[at:at + len(piece)] = piece
+            continue
+        if at < fat.data_at:
+            return 'a patch crosses the end of the metadata'
+        k = (at - fat.data_at) // cb
+        while k * cb < at - fat.data_at + len(piece):
+            c = k + 2
+            cluster = data.setdefault(c, bytearray(cb))
+            lo, hi = max(at, fat.cluster_at(c)), min(at + len(piece), fat.cluster_at(c) + cb)
+            cluster[lo - fat.cluster_at(c):hi - fat.cluster_at(c)] = piece[lo - at:hi - at]
+            k += 1
+    made = bytes(after)
+    try:
+        f = Fat16(lambda o, n: made[o:o + n], system[1])
+    except ValueError as e:
+        return 'what the patches make is not a FAT16: ' + str(e)
+    if not f.same_fats:
+        return 'the two FATs differ in what the patches make'
+    if made[:SECTOR] != s.meta[:SECTOR]:
+        return 'the boot sector changes'
+    if any(f.table[c] != table[c] for c in range(2, len(table))):
+        return 'the FAT is not the one that was meant'
+    gone, came = set(s.grub_chain) | set(s.kernel_chain), set()
+    for ch in chains:
+        for c in ch:
+            if c in came:
+                return 'a cluster is given twice'
+            came.add(c)
+    for c in range(2, len(table)):
+        used = fat.table[c] != 0
+        if c in came and used and c not in gone:
+            return 'a cluster that was in use is taken'
+        if c not in came and c not in gone and f.table[c] != fat.table[c]:
+            return 'a cluster changes that was not meant to'
+        if c in gone and c not in came and f.table[c] != 0:
+            return 'a cluster that was freed is not free'
+    pointed = set()
+    for c in range(2, len(table)):
+        n = f.table[c]
+        if 2 <= n < 0xFFF0:
+            if n in pointed:
+                return f'cluster {n} is the next of two clusters'
+            pointed.add(n)
+    root = dir_list(f.root)
+    kernel, cer = dir_find(root, 'KERNEL'), dir_find(root, SB_CERT_NAME)
+    if kernel is None or cer is None:
+        return f'KERNEL or {SB_CERT_NAME} is not in the root directory'
+    if len(root) != len(dir_list(fat.root)) + 1:
+        return 'the root directory does not have one entry more'
+    boot_bytes = bytearray()
+    for i, c in enumerate(s.boot_dir_chain):
+        was = bytearray(s.boot_dir[i * cb:(i + 1) * cb])
+        for offset, piece in b.system:
+            at = offset - start - fat.cluster_at(c)
+            if 0 <= at and at + len(piece) <= cb and len(piece) == 32:
+                was[at:at + 32] = piece
+        boot_bytes += was
+    boot = dir_list(boot_bytes)
+    bx, gx, mx = dir_find(boot, 'bootx64.efi'), dir_find(boot, 'grubx64.efi'), dir_find(boot, 'mmx64.efi')
+    if bx is None or gx is None or mx is None:
+        return 'bootx64.efi, grubx64.efi or mmx64.efi is not in /EFI/BOOT'
+    if len(boot) != len(dir_list(s.boot_dir)) + 2:
+        return '/EFI/BOOT does not have two entries more'
+    for ent, ch, content in zip((gx, mx, bx, kernel, cer), chains, contents):
+        if ent.size != len(content):
+            return f'{ent.name} has a size that is not its content\'s'
+        got = f.chain(ent.first, (len(content) + cb - 1) // cb)
+        if got != list(ch):
+            return f'{ent.name}: its chain is not the one that was allocated'
+        if any(c not in data for c in got):
+            return f'{ent.name}: a cluster of it is not written'
+        read = b''.join(bytes(data[c]) for c in got)
+        if read[:len(content)] != content:
+            return f'{ent.name} does not read back as its content'
+        if any(read[len(content):]):
+            return f'{ent.name} has something after its end in its last cluster'
+
+    def moved(a, bb, but):
+        for x in a:
+            if x.name.lower() in but:
+                continue
+            y = dir_find(bb, x.name)
+            if y is None or (y.first, y.size, y.attr) != (x.first, x.size, x.attr):
+                return x.name
+        return None
+
+    m = moved(dir_list(fat.root), root, ('kernel',)) or moved(dir_list(s.boot_dir), boot, ('bootx64.efi',))
+    if m is not None:
+        return f'the entry {m} changes and was not meant to'
+    if authenticode_verify(b.grub, b.cert) is not None or authenticode_verify(b.kernel, b.cert) is not None:
+        return 'a signature does not verify'
+    return None
+
+
+def sb_disk_cert(read, size):
+    '''HADES-SB.CER of the root directory of a system partition of LibreELEC Hades (read(offset, length) of the
+    partition, size bytes), or None (it has none, or it is not one DER certificate) (SbDisk.Cert).'''
+    try:
+        f = Fat16(read, size)
+        e = dir_find(dir_list(f.root), SB_CERT_NAME)
+        if e is None or e.folder or not 100 <= e.size <= 16384:
+            return None
+        need = (e.size + f.cluster_bytes - 1) // f.cluster_bytes
+        chain = f.chain(e.first, need)
+        if chain is None or len(chain) != need:
+            return None
+        data = b''.join(f.cluster(c) for c in chain)[:e.size]
+        top = der_read(data, 0, len(data))
+        return data if top[0] == 0x30 and top[3] == len(data) else None
+    except (ValueError, struct.error, IndexError):
+        return None
+
+
+# ------------------------------------------------------------------------------------------------- Secure Boot: the key slot
+# The slot for the private key of Secure Boot, in the storage: /.hades-secureboot/key, 4096 bytes (SbSlot). Its first
+# line is "hades-secureboot-slot 1"; empty, the rest is LF; with a key, the key as PKCS#8 PEM and LF to fill it up.
+SLOT_PATH = '.hades-secureboot/key'
+SLOT_BYTES = 4096
+SLOT_FIRST = 'hades-secureboot-slot 1\n'
+
+
+def slot_state(content):
+    ''''' for an empty slot, the PEM of the key for one with a key. Raises ValueError for anything else.'''
+    if len(content) != SLOT_BYTES or any(c >= 0x80 for c in content):
+        raise ValueError('the slot has bytes that are not text')
+    text = content.decode('ascii')
+    if not text.startswith(SLOT_FIRST):
+        raise ValueError('the slot does not start with its first line')
+    body = text[len(SLOT_FIRST):].rstrip('\n')
+    if not body:
+        return ''
+    if not body.startswith('-----BEGIN PRIVATE KEY-----\n') or not body.endswith('-----END PRIVATE KEY-----'):
+        raise ValueError('the slot holds something that is not a PKCS#8 key and is not empty')
+    return body + '\n'
+
+
+def slot_fill(pem):
+    '''The 4096 bytes of a slot with this key.'''
+    text = (SLOT_FIRST + pem).encode('ascii')
+    if len(text) > SLOT_BYTES:
+        raise ValueError('the key does not fit in its slot')
+    return text + b'\n' * (SLOT_BYTES - len(text))
+
+
+# ------------------------------------------------------------------------------------------------- ext4, read only
+
+def _u16(b, at):
+    return struct.unpack_from('<H', b, at)[0]
+
+
+class Ext4:
+    '''A read-only look at an ext4 file system, the reader of the installer for Windows (Ext4.cs): enough to find one file
+    by its path and to say which stretches of the partition hold it. read(offset, length): bytes of the partition, size:
+    its size in bytes. Raises ValueError, with why, where it is not an ext4 that this reader knows.'''
+
+    def __init__(self, read, size):
+        self.read, self.size = read, size
+        if size < 8192:
+            raise ValueError('too small')
+        sb = read(1024, 1024)
+        if len(sb) != 1024 or _u16(sb, 0x38) != 0xEF53:
+            raise ValueError('no ext superblock')
+        log_block = _u32(sb, 0x18)
+        if log_block > 6:
+            raise ValueError('a block size that is not known')
+        self.block = 1024 << log_block
+        self.first_data_block = _u32(sb, 0x14)
+        self.inodes_per_group = _u32(sb, 0x28)
+        self.state = _u16(sb, 0x3A)
+        rev = _u32(sb, 0x4C)
+        self.inode_bytes = 128 if rev == 0 else _u16(sb, 0x58)
+        self.incompat = 0 if rev == 0 else _u32(sb, 0x60)
+        self.desc_bytes = _u16(sb, 0xFE) if self.incompat & 0x80 else 32
+        if (self.inodes_per_group <= 0 or not 128 <= self.inode_bytes <= self.block or
+                not 32 <= self.desc_bytes <= 1024 or self.incompat & 0x80 and self.desc_bytes < 64):
+            raise ValueError('a superblock with values that are not sane')
+        # (meta_bg puts the descriptors of the groups elsewhere: not read here)
+        if self.incompat & 0x10:
+            raise ValueError('descriptors of the groups in meta_bg')
+
+    @property
+    def clean(self):
+        '''Nothing to replay: unmounted cleanly, no errors, no journal to recover.'''
+        return bool(self.state & 1) and not self.state & 2 and not self.incompat & 0x4
+
+    def _block(self, number):
+        at = number * self.block
+        if number < 0 or at + self.block > self.size:
+            raise ValueError('a block past the end of the partition')
+        return self.read(at, self.block)
+
+    def _inode(self, number):
+        '''(mode, size, flags, the 60 bytes of i_block) of the inode number.'''
+        if number == 0:
+            raise ValueError('inode 0')
+        group, index = divmod(number - 1, self.inodes_per_group)
+        gd = self.read((self.first_data_block + 1) * self.block + group * self.desc_bytes, self.desc_bytes)
+        table = _u32(gd, 0x08) | (_u32(gd, 0x28) << 32 if self.desc_bytes >= 64 else 0)
+        raw = self.read(table * self.block + index * self.inode_bytes, self.inode_bytes)
+        if len(raw) < 128:
+            raise ValueError('an inode that cannot be read')
+        return _u16(raw, 0), _u32(raw, 4) | _u32(raw, 0x6C) << 32, _u32(raw, 0x20), raw[0x28:0x28 + 60]
+
+    def _extents(self, node):
+        '''[(logical block, first physical block, count)] of a file. One that is not initialized, or a file with no
+        extents (its data in the inode, or the old map of blocks), is refused.'''
+        if node[2] & 0x10000000:
+            raise ValueError('the data is in the inode')
+        if not node[2] & 0x80000:
+            raise ValueError('the file has no extents')
+        out = []
+        self._walk(node[3], 0, out)
+        return out
+
+    def _walk(self, node, depth_seen, out):
+        if depth_seen > 5:
+            raise ValueError('an extent tree that is too deep')
+        if _u16(node, 0) != 0xF30A:
+            raise ValueError('an extent node with no magic')
+        entries, depth = _u16(node, 2), _u16(node, 6)
+        if 12 + entries * 12 > len(node):
+            raise ValueError('an extent node with more entries than it can hold')
+        for i in range(entries):
+            e = 12 + 12 * i
+            if depth == 0:
+                first, count = _u32(node, e), _u16(node, e + 4)
+                if count > 32768:
+                    raise ValueError('an extent that is not initialized')
+                out.append((first, _u16(node, e + 6) << 32 | _u32(node, e + 8), count))
+            else:
+                self._walk(self._block(_u16(node, e + 8) << 32 | _u32(node, e + 4)), depth_seen + 1, out)
+
+    def _lookup(self, node, name):
+        '''The inode that the directory node gives to name, 0 where there is none. Its entries are read in a line: the
+        blocks of an index look like an empty entry (inode 0), and so does the tail of the checksum of a block.'''
+        if node[0] & 0xF000 != 0x4000:
+            raise ValueError('not a directory')
+        blocks = (node[1] + self.block - 1) // self.block
+        if blocks > 4096:
+            raise ValueError('a directory that is too big')
+        data = bytearray(blocks * self.block)
+        for first, start, count in self._extents(node):
+            for b in range(count):
+                if first + b < blocks:
+                    data[(first + b) * self.block:(first + b + 1) * self.block] = self._block(start + b)
+        want = name.encode()
+        for block in range(0, len(data), self.block):
+            at = block
+            while at + 8 <= block + self.block:
+                inode, rec, length = _u32(data, at), _u16(data, at + 4), data[at + 6]
+                if rec == 0 and self.block == 65536:
+                    rec = 65536
+                if rec < 8 or rec & 3 or at + rec > block + self.block or 8 + length > rec:
+                    raise ValueError('a directory entry that is not valid')
+                if inode and data[at + 8:at + 8 + length] == want:
+                    return inode
+                at += rec
+        return 0
+
+    def find(self, path, expected):
+        '''[[offset in the partition, length]] of the regular file path ("a/b") of exactly expected bytes, mapped whole
+        to blocks, in the order of the file (stretches that follow each other on the disk joined). Raises ValueError.'''
+        node = self._inode(2)
+        parts = path.split('/')
+        for i, part in enumerate(parts):
+            number = self._lookup(node, part)
+            if not number:
+                raise ValueError(f'{part} is not there')
+            node = self._inode(number)
+            last = i == len(parts) - 1
+            if not last and node[0] & 0xF000 != 0x4000:
+                raise ValueError(f'{part} is not a directory')
+            if last and node[0] & 0xF000 != 0x8000:
+                raise ValueError(f'{part} is not a regular file')
+        if node[1] != expected:
+            raise ValueError(f'it is {node[1]} bytes long, {expected} were expected')
+        extents = self._extents(node)
+        runs = []
+        for b in range((expected + self.block - 1) // self.block):
+            physical = None
+            for first, start, count in extents:
+                if first <= b < first + count:
+                    physical = start + (b - first)
+            if physical is None:
+                raise ValueError(f'block {b} of the file is not mapped')
+            # (block 0 is no block of a file: the kernel's bmap() says 0 for a hole)
+            if physical == 0:
+                raise ValueError(f'block {b} of the file is at block 0')
+            at = physical * self.block
+            if at + self.block > self.size:
+                raise ValueError('the file is past the end of the partition')
+            length = min(self.block, expected - b * self.block)
+            if runs and runs[-1][0] + runs[-1][1] == at:
+                runs[-1][1] += length
+            else:
+                runs.append([at, length])
+        return runs
+
+    def read_runs(self, runs):
+        return b''.join(self.read(at, length) for at, length in runs)
+
+
+# ------------------------------------------------------------------------------------------------- EFI variables
+
+EFIVARS = '/sys/firmware/efi/efivars'
+SHIM_GUID = '605dab50-e046-4300-abb6-3dd810dd8b23'
+HADES_GUID = '950551e4-7795-4444-a31d-91365264cad8'
+# (non-volatile, boot services, runtime: the attributes of every variable that this program writes)
+EFI_NV_BS_RT = 7
+FS_IOC_GETFLAGS, FS_IOC_SETFLAGS, FS_IMMUTABLE_FL = 0x80086601, 0x40086602, 0x10
+# (the only variables that this program writes, as the installer for Windows: the request of a key to shim, and the
+# list of the drives that this PC starts LibreELEC Hades from)
+EFI_WRITABLE = frozenset((('MokNew', SHIM_GUID), ('MokAuth', SHIM_GUID), ('MokTimeout', SHIM_GUID),
+                          ('HadesDrives', HADES_GUID)))
+
+
+class EfiVars:
+    '''The EFI variables through efivarfs (root: where it is mounted), or a folder of files in the same form for the
+    tests: a file <name>-<guid>, the 4 bytes of the attributes (little endian), then the data. efivarfs makes a
+    variable that it does not know immutable (chattr +i): it is taken off before a write or a delete, and put back
+    after, on those of EFI_WRITABLE only. warnings: what could not be put back.'''
+
+    def __init__(self, root=EFIVARS):
+        self.root = os.path.realpath(root)
+        self.efivarfs = any(point == self.root and fstype == 'efivarfs' for _, _, point, fstype, _ in mounts())
+        self.warnings = []
+
+    def usable(self):
+        return os.path.isdir(self.root) and os.access(self.root, os.W_OK)
+
+    def path(self, name, guid):
+        return os.path.join(self.root, f'{name}-{guid}')
+
+    def get(self, name, guid):
+        '''(attributes, data) of the variable, None where there is none.'''
+        try:
+            with open(self.path(name, guid), 'rb') as f:
+                raw = f.read(1024 * 1024 + 1)
+        except FileNotFoundError:
+            return None
+        if len(raw) < 4 or len(raw) > 1024 * 1024:
+            raise OSError(errno.EIO, f'{name}: {len(raw)} bytes')
+        return _u32(raw, 0), raw[4:]
+
+    def flags(self, path):
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            return _u32(fcntl.ioctl(fd, FS_IOC_GETFLAGS, bytes(8)), 0)
+        finally:
+            os.close(fd)
+
+    def set_flags(self, path, flags):
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            fcntl.ioctl(fd, FS_IOC_SETFLAGS, struct.pack('<Q', flags))
+        finally:
+            os.close(fd)
+
+    def _unlock(self, name, guid):
+        '''The flags of the file of the variable before its immutable flag was taken off; None where nothing was taken
+        off (no file, or not immutable).'''
+        if (name, guid) not in EFI_WRITABLE:
+            raise PermissionError(errno.EPERM, f'{name}-{guid} is not written by this program')
+        path = self.path(name, guid)
+        if not os.path.lexists(path):
+            return None
+        try:
+            old = self.flags(path)
+        except OSError as e:
+            if e.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL):
+                return None
+            raise
+        if not old & FS_IMMUTABLE_FL:
+            return None
+        self.set_flags(path, old & ~FS_IMMUTABLE_FL)
+        return old
+
+    def _relock(self, name, guid, old):
+        if old is None:
+            return
+        path = self.path(name, guid)
+        try:
+            if os.path.lexists(path):
+                self.set_flags(path, old)
+        except OSError as e:
+            self.warnings.append(f'{name}: the immutable flag could not be put back ({e.strerror})')
+
+    def _write(self, path, raw):
+        # (efivarfs replaces the variable with each write, and does not take O_TRUNC; a folder of the tests does)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW |
+                     (0 if self.efivarfs else os.O_TRUNC), 0o644)
+        try:
+            if os.write(fd, raw) != len(raw):
+                raise OSError(errno.EIO, f'{os.path.basename(path)}: a short write')
+        finally:
+            os.close(fd)
+
+    def _remove(self, path):
+        os.unlink(path)
+
+    def set(self, name, guid, attrs, data):
+        '''The variable written whole (efivarfs: one write, the attributes and the data). Raises OSError.'''
+        old = self._unlock(name, guid)
+        try:
+            self._write(self.path(name, guid), struct.pack('<I', attrs) + bytes(data))
+        finally:
+            self._relock(name, guid, old)
+
+    def delete(self, name, guid):
+        '''The variable taken away (nothing where there is none). Raises OSError.'''
+        old = self._unlock(name, guid)
+        try:
+            self._remove(self.path(name, guid))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            self._relock(name, guid, old)
+            raise
+
+
+# ------------------------------------------------------------------------------------------------- the secret of the drive
+
+# The secret of the drive (linux-9930): the storage of LibreELEC Hades holds /.hades-secureboot/drive, a map and a place
+# of 4096 bytes for each of up to 16 PCs that start the drive, and the EFI variable HadesDrives of each PC lists the
+# SHA-256 of the secret of each drive that it starts, the PARTUUID of its storage and where its place is. Its first
+# start with Secure Boot then proves the drive without asking. What the kernel does for "make" (drive_make), with its
+# rules (hades_seal_rules.h), in the same order: the secret in its place, read back; its entry in the list; the place
+# taken in the map.
+DRIVE_PATH = '.hades-secureboot/drive'
+DRIVE_PLACE = 4096
+DRIVE_PLACES = 16
+DRIVE_FILE = (DRIVE_PLACES + 1) * DRIVE_PLACE
+DRIVE_RUNS = 3
+DRIVE_SECTORS = 8
+DRIVE_LABEL = b'hades-drive 1'
+DRIVES_NAME = 'HadesDrives'
+DRIVES_HEAD, DRIVES_ENTRY, DRIVES_MAX = 16, 88, 16
+MAP_NUMBERS = 16
+
+
+def drives_count(data):
+    '''The number of entries of the list data (the bytes of HadesDrives), or -1 where it is not one
+    (hades_seal_drives_count).'''
+    if data is None or len(data) < DRIVES_HEAD or data[:8] != b'HadesDrv' or data[8] != 1:
+        return -1
+    n = data[9]
+    if n > DRIVES_MAX or len(data) != DRIVES_HEAD + n * DRIVES_ENTRY:
+        return -1
+    return n
+
+
+def drive_entry(data, i):
+    return data[DRIVES_HEAD + i * DRIVES_ENTRY:DRIVES_HEAD + (i + 1) * DRIVES_ENTRY]
+
+
+def drive_serial(data, i):
+    return _u32(drive_entry(data, i), 84)
+
+
+def uuid_is(field, want):
+    '''The PARTUUID field of an entry (zeros after it) names want (lower case), any letter case (hades_seal_uuid_is).'''
+    w = want.encode('ascii') if want else b''
+    return bool(w) and len(field) > len(w) and field[:len(w)].lower() == w and field[len(w)] == 0
+
+
+def drives_find(data, n, partuuid):
+    for i in range(n):
+        if uuid_is(drive_entry(data, i)[32:72], partuuid):
+            return i
+    return -1
+
+
+def drives_index(data, n, partuuid):
+    '''The entry that a new secret of the storage partuuid takes: its own, else a new one, else the one written first
+    (the lowest number) (hades_seal_drives_index).'''
+    i = drives_find(data, n, partuuid)
+    if i >= 0:
+        return i
+    if n < DRIVES_MAX:
+        return n
+    oldest = 0
+    for i in range(1, n):
+        if drive_serial(data, i) < drive_serial(data, oldest):
+            oldest = i
+    return oldest
+
+
+def drive_hash(secret):
+    '''SHA-256 of "hades-drive 1" and the 4096 bytes of the secret.'''
+    h = hashlib.sha256(DRIVE_LABEL)
+    h.update(secret)
+    return h.digest()
+
+
+def drives_with(data, n, partuuid, digest, start):
+    '''The list data (n entries; n = 0 where it is not one) with the entry of a new secret of the storage partuuid: its
+    hash digest, at the sector start of the partition, numbered after every other. (entry index, the new list)'''
+    at = drives_index(data, n, partuuid)
+    serial = max((drive_serial(data, i) for i in range(n)), default=0)
+    out = bytearray(data[:DRIVES_HEAD + n * DRIVES_ENTRY]) if n else bytearray(DRIVES_HEAD)
+    if at == n:
+        n += 1
+        out += bytes(DRIVES_ENTRY)
+    out[:DRIVES_HEAD] = b'HadesDrv' + bytes((1, n)) + bytes(6)
+    e = DRIVES_HEAD + at * DRIVES_ENTRY
+    name = partuuid.encode('ascii')
+    out[e:e + DRIVES_ENTRY] = (digest + name + bytes(40 - len(name)) +
+                               struct.pack('<QII', start, DRIVE_SECTORS, (serial + 1) & 0xFFFFFFFF))
+    return at, bytes(out)
+
+
+def map_number(m, k):
+    return _u32(m, MAP_NUMBERS + 4 * k)
+
+
+def map_ok(m):
+    '''The map m (4096 bytes) is one in which a place may be taken: its head, and a number left (hades_seal_map_ok).'''
+    return (len(m) == DRIVE_PLACE and m[:8] == b'HadesMap' and m[8] == 1 and
+            all(map_number(m, k) != 0xFFFFFFFF for k in range(DRIVE_PLACES)))
+
+
+def map_fresh():
+    m = bytearray(DRIVE_PLACE)
+    m[:9] = b'HadesMap\x01'
+    return m
+
+
+def map_pick(m, mine):
+    '''The place that a PC takes: mine (the one where its list says that its secret is; -1: none of this file), else
+    the one taken first, a free one before any (hades_seal_map_pick, hades_seal_map_oldest).'''
+    if 0 <= mine < DRIVE_PLACES:
+        return mine
+    oldest = 0
+    for k in range(1, DRIVE_PLACES):
+        if map_number(m, k) < map_number(m, oldest):
+            oldest = k
+    return oldest
+
+
+def map_take(m, k):
+    '''The place k of the map m taken: a number higher than those of the others (hades_seal_map_take).'''
+    top = max(map_number(m, i) for i in range(DRIVE_PLACES))
+    struct.pack_into('<I', m, MAP_NUMBERS + 4 * k, (top + 1) & 0xFFFFFFFF)
+
+
+def drive_place(runs, at):
+    '''Where the 4096 bytes at the offset at of the file are in its partition (bytes), or None where they are not
+    together in one stretch (drive_at).'''
+    done = 0
+    for offset, length in runs:
+        if done <= at and at + DRIVE_PLACE <= done + length:
+            return offset + (at - done)
+        done += length
+    return None
+
+
+def _uncached(fd):
+    '''What is read next from fd comes from the drive, not from memory (nothing where fd is a file).'''
+    try:
+        fcntl.ioctl(fd, BLKFLSBUF)
+    except OSError:
+        pass
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (OSError, AttributeError):
+        pass
+
+
+class DriveProblem(Exception):
+    '''The drive cannot get a secret: why, in English, for the log (nothing was written to the drive, or what was
+    written proves nothing).'''
+
+
+def drive_secret(fd, at, size, partuuid, efi, steps=None):
+    '''Gives the drive a secret of this PC, as the kernel's "make" does: fd, the disk (or a file of one) open to read
+    and write; at, size: where its storage is, in bytes; partuuid: the PARTUUID of the storage, lower case; efi:
+    EfiVars. The storage has to be an ext4 that is not mounted and is clean, with the file DRIVE_PATH as the kernel
+    can keep it (DRIVE_FILE bytes, no hole, DRIVE_RUNS stretches or fewer, each place in one). steps: a list that gets
+    the name of each step as it is done (the tests). Returns (place, entry, entries, sector of the place, a warning or
+    None). Raises DriveProblem.'''
+    steps = [] if steps is None else steps
+
+    def read(offset, length):
+        return os.pread(fd, length, at + offset)
+
+    try:
+        fs = Ext4(read, size)
+        if not fs.clean:
+            raise ValueError('its file system was not shut down cleanly')
+        if fs.block > DRIVE_PLACE:
+            raise ValueError(f'blocks of {fs.block} bytes')
+        runs = fs.find(DRIVE_PATH, DRIVE_FILE)
+    except ValueError as e:
+        raise DriveProblem(f'the file of the drive\'s secrets cannot be used: {e}')
+    if len(runs) > DRIVE_RUNS:
+        raise DriveProblem(f'the file of the drive\'s secrets is in {len(runs)} stretches, more than {DRIVE_RUNS}')
+    try:
+        var = efi.get(DRIVES_NAME, HADES_GUID)
+    except OSError as e:
+        raise DriveProblem(f'the list of drives cannot be read: {e}')
+    data, n = b'', 0
+    if var is not None:
+        n = drives_count(var[1]) if var[0] & EFI_NV_BS_RT == EFI_NV_BS_RT else -1
+        # (not a list: written again, with this one, as the kernel does)
+        data, n = (var[1], n) if n >= 0 else (b'', 0)
+    map_at = drive_place(runs, 0)
+    if map_at is None or map_at % SECTOR or not DRIVE_SECTORS <= map_at // SECTOR <= size // SECTOR - DRIVE_SECTORS:
+        raise DriveProblem('the map of the file of the drive\'s secrets is not in one stretch')
+    m = bytearray(read(map_at, DRIVE_PLACE))
+    if not map_ok(m):
+        m = map_fresh()
+    mine, had = -1, drives_find(data, n, partuuid)
+    if had >= 0:
+        mine_start = struct.unpack_from('<Q', drive_entry(data, had), 72)[0]
+        for k in range(DRIVE_PLACES):
+            p = drive_place(runs, (k + 1) * DRIVE_PLACE)
+            if p is not None and p == mine_start * SECTOR:
+                mine = k
+                break
+    k = map_pick(m, mine)
+    place = drive_place(runs, (k + 1) * DRIVE_PLACE)
+    if place is None or place % SECTOR:
+        raise DriveProblem(f'the place {k + 1} of the file of the drive\'s secrets is not in one stretch')
+    start = place // SECTOR
+    # (hades_seal_drive_read_ok: inside the partition, past its first 8 sectors)
+    if start < DRIVE_SECTORS or start + DRIVE_SECTORS > size // SECTOR:
+        raise DriveProblem(f'the place {k + 1} of the file of the drive\'s secrets is where the kernel reads none')
+    secret, back = bytearray(DRIVE_PLACE), bytearray(DRIVE_PLACE)
+    try:
+        with open('/dev/urandom', 'rb', buffering=0) as r:
+            if r.readinto(secret) != DRIVE_PLACE:
+                raise DriveProblem('no random numbers')
+        try:
+            if os.pwrite(fd, secret, at + place) != DRIVE_PLACE:
+                raise OSError(errno.EIO, 'a short write')
+            os.fsync(fd)
+            _uncached(fd)
+            if os.preadv(fd, [back], at + place) != DRIVE_PLACE or back != secret:
+                raise DriveProblem('the secret does not read back as it was written')
+        except OSError as e:
+            raise DriveProblem(f'the secret could not be written: {e}')
+        steps.append('secret')
+        digest = drive_hash(back)
+    finally:
+        for b in (secret, back):
+            b[:] = bytes(DRIVE_PLACE)
+        _uncached(fd)
+    entry, data = drives_with(data, n, partuuid, digest, start)
+    try:
+        efi.set(DRIVES_NAME, HADES_GUID, EFI_NV_BS_RT, data)
+        again = efi.get(DRIVES_NAME, HADES_GUID)
+    except OSError as e:
+        raise DriveProblem(f'the list of drives could not be written: {e}')
+    if again is None or again[1] != data:
+        raise DriveProblem('the list of drives does not read back as it was written')
+    steps.append('list')
+    # (the place taken in the map, last: where the list could not be written, the map is as it was)
+    map_take(m, k)
+    warning = None
+    try:
+        if os.pwrite(fd, m, at + map_at) != DRIVE_PLACE:
+            raise OSError(errno.EIO, 'a short write')
+        os.fsync(fd)
+        steps.append('map')
+    except OSError as e:
+        warning = f'the map of the places could not be written ({e}): another PC may take the place of this one'
+    _uncached(fd)
+    return k, entry, drives_count(data), start, warning
+
+
+# (the file systems of the kernel: never a file of a disk or a folder of EFI variables of the tests, wherever mounted)
+TEST_REFUSED_FS = frozenset(('sysfs', 'proc', 'devtmpfs', 'devpts', 'efivarfs', 'securityfs', 'debugfs', 'tracefs',
+                             'configfs', 'cgroup', 'cgroup2', 'bpf', 'pstore', 'fusectl', 'hugetlbfs', 'mqueue',
+                             'binfmt_misc'))
+
+
+def test_place(path, folder=False, mountinfo='/proc/self/mountinfo'):
+    '''The real path of a file of a disk (folder: of a folder of EFI variables) of the tests (--to-file, --drive-secret,
+    --efivars): a regular file (a folder), nothing under /dev, /proc or /sys, and on none of TEST_REFUSED_FS wherever it
+    is mounted. Raises Stop.'''
+    real = os.path.realpath(path)
+    point, fstype = '', ''
+    for _, _, p, f, _ in mounts(mountinfo):
+        if (real == p or real.startswith(p.rstrip('/') + '/')) and len(p) >= len(point):
+            point, fstype = p, f
+    if (any(real == top or real.startswith(top + '/') for top in ('/dev', '/proc', '/sys')) or
+            fstype in TEST_REFUSED_FS or not (os.path.isdir(real) if folder else os.path.isfile(real))):
+        raise Stop(f'{path}: not a folder for the tests (never the EFI variables of this PC)' if folder else
+                   f'{path}: not a file (only a file of a disk, for the tests)')
+    return real
+
+
+def test_efivars(folder):
+    '''EfiVars of a folder of the tests (--efivars): test_place. Raises Stop.'''
+    return EfiVars(test_place(folder, folder=True))
+
+
+def test_open(path):
+    '''The descriptor of a file of a disk of the tests (test_place gave path), opened for writing: a regular file still.'''
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise Stop(f'{path}: not a file (only a file of a disk, for the tests)')
+    return fd
+
+
+def command_drive_secret(args):
+    '''For the tests: --drive-secret DISK --efivars FOLDER. What write --secure-boot does for the drive once its image is
+    written (drive_secret), on a file of a disk and on a folder of EFI variables in the form of efivarfs; never on a
+    drive, and never on the EFI variables of this PC.'''
+    path, folder = args.get('drive-secret'), args.get('efivars')
+    if not path or not folder:
+        raise Stop('--drive-secret DISK --efivars FOLDER')
+    real = test_place(path)
+    efi = test_efivars(folder)
+    fd = test_open(real)
+    try:
+        def read(offset, length):
+            return os.pread(fd, length, offset)
+
+        found = find_hades(read)
+        if not found:
+            raise Stop(f'{path}: no LibreELEC Hades on it')
+        number = found[1][2]
+        partuuid = gpt_partuuid(read, number)
+        if not partuuid:
+            raise Stop(f'{path}: the storage has no PARTUUID')
+        try:
+            k, entry, n, start, warning = drive_secret(fd, found[1][0], found[1][1], partuuid, efi)
+        except DriveProblem as e:
+            raise Stop(f'{path}: {e}')
+    finally:
+        os.close(fd)
+    say(f'made {partuuid}: place {k + 1} of the file (sectors {start} to {start + DRIVE_SECTORS - 1} of the partition), '
+        f'entry {entry + 1} of {n} in {efi.path(DRIVES_NAME, HADES_GUID)}')
+    for w in [warning] + efi.warnings:
+        if w:
+            say('warning: ' + w)
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------- Secure Boot: write, update
+# write --secure-boot: a new key of this PC, its certificate, GRUB and the kernel signed with it and shim as the boot
+# loader (patches of what is written), the key in the slot of the storage; once the drive is written and read back,
+# the request to shim (MokNew, MokAuth, MokTimeout) and the secret of the drive, in the EFI variables of this PC.
+# update --secure-boot: the key of the drive (its slot) has to be the one of its certificate (HADES-SB.CER), the update
+# needs its signed proof (with Secure Boot, LibreELEC Hades installs nothing else by itself; it signs the new GRUB and
+# kernel with the key of its slot as it installs them), and the drive gets the secret of this PC. An update does not
+# turn Secure Boot on: the installer for Windows does it by writing the whole system partition again, which this
+# installer does only with write (it erases the drive); copying the update file is all that an update does here.
+
+def efi_of_this_pc():
+    '''The EFI variables of this PC (EfiVars), or None where it did not start by UEFI or efivarfs is not mounted.'''
+    if not os.path.isdir('/sys/firmware/efi'):
+        return None
+    efi = EfiVars(EFIVARS)
+    return efi if efi.efivarfs else None
+
+
+def firmware_look(efi):
+    '''(Secure Boot: 1 on, 0 off, -1 not known; Microsoft's CA for third parties in db: 1 yes, 0 no, -1 not known),
+    reading only.'''
+    state = ca = -1
+    if efi is None:
+        return state, ca
+    try:
+        v = efi.get('SecureBoot', GLOBAL_GUID)
+        if v is not None and v[1]:
+            state = 1 if v[1][0] == 1 else 0
+    except OSError:
+        pass
+    try:
+        v = efi.get('db', DB_GUID)
+        if v is not None:
+            ca = 1 if any(h in MICROSOFT_THIRD_PARTY for h in cert_hashes(v[1])) else 0
+    except OSError:
+        pass
+    return state, ca
+
+
+class SbWrite:
+    '''The Secure Boot of a write: the key, its certificate, the code of the blue screen, the patches (SbBuild), and
+    what came of the request and of the secret of the drive.'''
+
+    def __init__(self, key, cert, code, build):
+        self.key, self.cert, self.code, self.build = key, cert, code, build
+        self.enrolled, self.drive, self.drive_why = False, False, None
+
+
+def overlapping(a, b):
+    '''Whether a patch of a covers bytes of a patch of b.'''
+    return any(o1 < o2 + len(d2) and o2 < o1 + len(d1) for o1, d1 in a for o2, d2 in b)
+
+
+def sb_prepare_write(plan, others):
+    '''SbWrite for an image (ImageScan, scanned with secure): a new key, made here. others: the patches of the write
+    without Secure Boot (no patch of Secure Boot may cover one of them). Raises Stop, having written nothing.'''
+    s = plan.sb
+    if s is None or not s.known:
+        raise Stop(F('This image cannot start with Secure Boot ({0}).', s.why) if s is not None and s.why else
+                   T('This image cannot start with Secure Boot.'))
+    try:
+        key = SbKey.generate()
+    except SbError as e:
+        raise Stop(F('The key of Secure Boot could not be made ({0}). Nothing was written.', e))
+    cert = sb_cert_make(key, time.gmtime())
+    try:
+        build = sb_build(plan.ids.system, plan.ids.storage, s, key, cert, True, signing_time_now())
+    except SbError as e:
+        raise Stop(str(e))
+    except ValueError as e:
+        raise Stop(F('This image cannot start with Secure Boot ({0}).', e))
+    if overlapping(build.system + build.storage, others):
+        raise Stop(F('This image cannot start with Secure Boot ({0}).', 'another change of the write covers it'))
+    log(f'secure boot, new key {key.short()}: {build.summary}' +
+        (f'; {s.rereads} clusters read again in {s.passes} passes' if s.passes else ''))
+    return SbWrite(key, cert, mok_code(), build)
+
+
+def sb_say_plan(look):
+    '''What a write with Secure Boot does, before the drive is erased (the points of the installer for Windows).'''
+    state, ca = look
+    say()
+    say(T('Start with Secure Boot'))
+    if state == 0:
+        say('  ' + T('Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.'))
+    points = [T('The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.'),
+              T('What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot '
+                'program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the '
+                'list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first '
+                'start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot '
+                'order or the start of another system, and nothing of it stays running.'),
+              T('The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, '
+                '“Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is '
+                'done once; after that Hades starts with no questions.'),
+              T('When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the '
+                'firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If '
+                'this PC has another Linux with Secure Boot that has not been updated since then, update it first. '
+                'Windows is not affected.')]
+    if ca == 0:
+        points.append(T('The firmware of this PC does not have the Microsoft certificate that Linux boot programs use '
+                        '(“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look '
+                        'for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.'))
+    for i, p in enumerate(points, 1):
+        say(f'  {i}. {p}')
+
+
+def sb_finish_write(fd, plan, job, efi):
+    '''After the drive was written and read back: the request to shim and the secret of the drive, in the EFI
+    variables of this PC (efi: None where it has none to write). Never raises: what does not happen is said.'''
+    if efi is None:
+        log('secure boot: this PC did not start by UEFI, or its EFI variables are not mounted: nothing written in them')
+        job.drive_why = 'no EFI variables'
+        return
+    try:
+        job.enrolled, note, steps = mok_request(efi, job.cert, job.code)
+    except OSError as e:
+        job.enrolled, note, steps = False, f'the request to enrol the key could not be made ({e})', []
+    log(f'secure boot: {note}' + (f' ({"; ".join(steps)})' if steps else '') +
+        (f'; code {job.code}' if job.enrolled else ''))
+
+    def read(offset, length):
+        return os.pread(fd, length, offset)
+
+    storage = plan.ids.storage
+    partuuid = gpt_partuuid(read, storage[2])
+    try:
+        if not partuuid:
+            raise DriveProblem('the storage has no PARTUUID')
+        k, entry, n, start, warning = drive_secret(fd, storage[0], storage[1], partuuid, efi)
+        job.drive = True
+        log(f'secure boot: the drive has a secret of this PC: PARTUUID {partuuid}, place {k + 1} (sector {start}), '
+            f'entry {entry + 1} of {n} of HadesDrives' + (f'; {warning}' if warning else ''))
+    except DriveProblem as e:
+        job.drive_why = str(e)
+        log(f'secure boot: the drive was not given a secret of this PC: {e}')
+    for w in efi.warnings:
+        log('secure boot: ' + w)
+
+
+def sb_say_done(job):
+    '''What the person does at the first start, with the code; and whether this PC knows the drive.'''
+    say()
+    if job.enrolled:
+        say(T('Secure Boot: one step the first time'))
+        say('    ' + ' '.join(job.code))
+        say('  ' + T('The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type '
+                     'this code and choose “Reboot”. It is asked only once. Keep the code until then.'))
+    else:
+        say(T('Secure Boot: accept the key on the first start'))
+        say('  ' + T('This PC did not take the request that makes the blue screen offer the key by itself. On the first '
+                     'start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, '
+                     '“Yes” and “Reboot”. No code is asked for.'))
+    say('  ' + (T('This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.')
+                if job.drive else
+                T('This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer '
+                  'before it goes on.')))
+
+
+def sb_check_update(disk_read, system, storage, store_path):
+    '''For update --secure-boot, before anything is changed: (key, certificate) of the LibreELEC Hades of a drive,
+    read only (disk_read(offset, length) of the disk; system, storage: (first byte, size, number) of its partitions;
+    store_path: the device of its storage, which is not mounted). Raises Stop, having changed nothing.'''
+    cert = sb_disk_cert(lambda o, n: disk_read(system[0] + o, n), system[1])
+    if cert is None:
+        raise Stop(T('This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that '
+                     'needs its system partition written again). Write the image with --secure-boot (it erases the '
+                     'drive), or use the installer for Windows. Nothing was changed.'))
+    try:
+        fd = os.open(store_path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError as e:
+        raise Stop(F('{0} cannot be read: {1}', store_path, e.strerror))
+    try:
+        def read(offset, length):
+            return os.pread(fd, length, offset)
+
+        try:
+            fs = Ext4(read, storage[1])
+            pem = slot_state(fs.read_runs(fs.find(SLOT_PATH, SLOT_BYTES)))
+        except ValueError as e:
+            raise Stop(sentences(T('The storage of this Hades does not have its key slot yet. Start Hades once with this '
+                                   'version, shut it down, and come back to update with Secure Boot. Nothing was '
+                                   'changed.'), F('({0})', str(e))))
+        if not fs.clean:
+            raise Stop(T('The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update '
+                         'again. Nothing was changed.'))
+    finally:
+        os.close(fd)
+    if not pem:
+        raise Stop(T('The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its '
+                     'storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the '
+                     'drive), or use the installer for Windows, which can make it a new key. Nothing was changed.'))
+    try:
+        key = SbKey.from_pem(pem)
+        wrong = sb_cert_check(cert, key)
+    except ValueError as e:
+        wrong = str(e)
+    if wrong is not None:
+        raise Stop(F('The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was '
+                     'changed. Update it from inside LibreELEC Hades.', wrong))
+    log(f'secure boot, update: the key of the drive ({key.short()}) is the one of its certificate'
+        f'{" (a key of 2.0)" if sb_cert_marked(cert) else " (a key made before 2.0)"}')
+    return key, cert
+
+
+def sb_update_drive(d, storage, store_part, efi):
+    '''update --secure-boot, once the person said yes: the secret of this PC in the storage of the drive d (store_part,
+    opened for this program alone; storage: (first byte, size, number) on d), and its entry in HadesDrives. What does
+    not happen is said, and the update goes on.'''
+    why = None
+    if efi is None:
+        why = 'no EFI variables'
+    else:
+        fd, read = disk_reader(d.path)
+        try:
+            partuuid = gpt_partuuid(read, storage[2])
+        finally:
+            os.close(fd)
+        try:
+            fd = os.open(store_part.path, os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
+        except OSError as e:
+            fd, why = None, f'the storage cannot be opened for this program alone ({e.strerror})'
+        if fd is not None:
+            try:
+                if not partuuid:
+                    raise DriveProblem('the storage has no PARTUUID')
+                k, entry, n, start, warning = drive_secret(fd, 0, storage[1], partuuid, efi)
+                log(f'secure boot, update: the drive has a secret of this PC: PARTUUID {partuuid}, place {k + 1} '
+                    f'(sector {start}), entry {entry + 1} of {n} of HadesDrives' + (f'; {warning}' if warning else ''))
+            except DriveProblem as e:
+                why = str(e)
+            finally:
+                os.close(fd)
+        for w in efi.warnings:
+            log('secure boot, update: ' + w)
+    if why:
+        log(f'secure boot, update: the drive was not given a secret of this PC: {why}')
+    say(T('This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.') if not why
+        else T('This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer '
+               'before it goes on.'))
 
 
 # ------------------------------------------------------------------------------------------------------- update
@@ -2429,7 +4760,7 @@ def loop_released(path, wait=10.0):
 
 
 def command_update(args):
-    tar_arg, to = args.get('file'), args.get('to')
+    tar_arg, to, secure = args.get('file'), args.get('to'), bool(args.get('secure_boot'))
     need_root()
     tar = find_file(tar_arg, [r'LibreELEC-Hades-.*\.tar'],
                     T('No update file was found here: give its path, or download one first ("download").'))
@@ -2444,6 +4775,10 @@ def command_update(args):
     proof = v.proof_for_update()
     if v.withdrawn:
         raise Stop(T('It is not copied: LibreELEC Hades would not install a release that has been withdrawn.'))
+    if secure and not proof:
+        raise Stop(T('With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and '
+                     'its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs '
+                     'nothing else by itself. Nothing was copied.'))
     disks = list_disks((tar, os.path.abspath(__file__)))
     hades = {}
     for d in disks:
@@ -2471,6 +4806,23 @@ def command_update(args):
         raise Stop(T('The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it '
                      'again.'))
     sys_part, store_part = parts[system[0]], parts[storage[0]]
+    sb_key = None
+    if secure:
+        # (the storage is read and written as a partition: nothing may have it mounted)
+        for point, source in sorted(d.mounts, key=lambda m: -len(m[0])):
+            if source != store_part.path:
+                continue
+            if not point.startswith(REMOVABLE_MOUNTS):
+                raise Stop(F('{0} is mounted from it: unmount it first.', point))
+            r = subprocess.run(['umount', point], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            if r.returncode != 0:
+                raise Stop(F('{0} cannot be unmounted: {1}', point, r.stdout.strip()))
+            say(F('Unmounted {0}.', point))
+        fd, read = disk_reader(d.path)
+        try:
+            sb_key = sb_check_update(read, system, storage, store_part.path)
+        finally:
+            os.close(fd)
     version, serial, running = installed_release(sys_part.path, sys_part.dev)
     new = proof.entry if proof else None
     say()
@@ -2501,6 +4853,8 @@ def command_update(args):
     if not ask_word(F('Your settings and add-ons are kept. Type {0} to copy the update to the drive:', word),
                     ('UPDATE', word)):
         raise Stop(T('Cancelled. Nothing was copied.'))
+    if sb_key:
+        sb_update_drive(d, storage, store_part, efi_of_this_pc())
     with Mounted(store_part.path, store_part.dev, 'ext4', False) as store:
         st = os.statvfs(store.point)
         free = st.f_bavail * st.f_frsize
@@ -3761,9 +6115,9 @@ def selftest_language(t):
         for lang in LANGUAGES:
             LANGUAGE = lang
             # (the words typed to confirm: "at most 20 characters" for the translators)
-            for word in ('CONTINUE', 'UPDATE', 'REMOVE'):
-                if not 0 < len(T(word)) <= 20 or '\n' in T(word):
-                    long.append(f'{lang} {T(word)!r}')
+            for word in (T('CONTINUE'), T('UPDATE'), T('REMOVE')):
+                if not 0 < len(word) <= 20 or '\n' in word:
+                    long.append(f'{lang} {word!r}')
             if not T('yes') or any(c.isspace() for c in T('yes')):
                 long.append(f'{lang} yes {T("yes")!r}')
         t.check('language: the words that a person types to confirm have 1 to 20 characters in every language, and the word '
@@ -3779,8 +6133,12 @@ def selftest_language(t):
                 helped.append(f'{lang} ({type(e).__name__})')
         t.check('language: the help is whole in every language' + (': ' + ', '.join(helped) if helped else ''), not helped)
         LANGUAGE = 'de'
+        # (T and F by other names: texts.py takes the calls of T and F as texts of the catalogs, and these two have to be
+        # in none)
+        untranslated, formatted = T, F
         t.check('language: a text with no translation is said in English, with what goes into it',
-                T('A text that no catalog has') == 'A text that no catalog has' and F('{0} of {1}', 1, 2) == '1 of 2')
+                untranslated('A text that no catalog has') == 'A text that no catalog has' and
+                formatted('{0} of {1}', 1, 2) == '1 of 2')
     finally:
         for n, v in kept_env.items():
             if v is None:
@@ -3790,11 +6148,980 @@ def selftest_language(t):
         LANGUAGE = kept_language
 
 
+# ---- the vectors of the tests of Secure Boot: those of the installer for Windows (TestVectors.cs: its test key, the
+# certificate of that key, Microsoft's CA of 2011, its ext4 of blocks of 1 KiB, what sbsign 0.9.4 wrote for its two
+# made-up PE files, its MokNew and MokAuth, and the certificate of a PC that it and the system make of the test key on
+# 2026-11-18 with the serial 0), and two ext4 (mke2fs 1.47.2, 2 MiB, blocks of 1 KiB and of 4 KiB) of a folder with
+# the key slot and the file of the drive's secrets as scripts/mkimage makes them
+SB_TEST_KEY = ('-----BEGIN PRIVATE KEY-----\n'
+               'MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDD5YDqLu3WtEUb\n'
+               'A1dvbk8BeP0ecbgQbqkbbF+iV5TrsjNCIVgS+mJzcub4Ef8AN+8ntWqQmI3MWGH6\n'
+               'LHuB21Kzh3XxyjAqDR23QdcsxMvEk47ccqvK7CmecC0ceKn2tTz6MfmVVNb0/hmg\n'
+               'Eg3lbzniDS/vX0J3m4t8IvhqjnsCMthEgKE4/4UMNoohgnT3NF1QZg+bowBsGCbC\n'
+               'hIHJ6Mn0znWm5bJitEv4YaRR8+D0JNdQLSdO4t6A8ESwKDeEhP5wtB554WzGWcIQ\n'
+               'hBuomRwMDhwT90mamkO/2xH4gZXGtXgpX4GPE5pQfcxRwKfGqHILfC7RdWoSbMvT\n'
+               'VIgQi4xXAgMBAAECggEASSVuEIN7bXscfqytvj7rIzqhEPgXaZNYc5Pw1bZsNeHx\n'
+               'P9UhhNyXXFJgKerWU6ePFj2oT9uWvuGVnAt2BpP1enGvOZxshZcmLGJaTS4ihAEx\n'
+               'C+GJghjSpYVvYr0vgZ5E6Ys1jWwDY7Fpshprs+rnKyAPcQsZz312BOEt7uPKzJO1\n'
+               'Aij61/Z+gkCi/tSovMIxZznj1bgMvXF+3GYFZc2OqP9w5D/ummEo7H1xN5ryFJFG\n'
+               'IKPTcfBkplqKUjArZ0zVA86l0IZeB8oF/8EXCMtUbt2Nn5aZb7/UwlCWPjTppc6V\n'
+               'sT7jJ+1nV+eXgOAOl9jLBDnaasnKi0eVjV0ZE2pemQKBgQD/HeWr5T4CQq/DgsvL\n'
+               'gTLSz3xxa0FSjb28J2yXO6HqfGwGjTfKImzAGfN+60QMum17pEFvG9qSq6vOM/ib\n'
+               'q09ArKhtXuYH/kyCrcRXxYvRfY78V5Le0rhRiWwnAm8tLIQ1GhYeRNOIZ1n2A+Mk\n'
+               'HR7e+5lVkcqlKmH7pnu2KiWYxQKBgQDEkx8DFZ9RduwKDI0NGd+fpD978Uz+BLO7\n'
+               'e9YLDPQ2fhW7gLxt3EAa69PSuXdEiISaTf0a/QsCkHi11NyfgUpIulSh5Iy050SU\n'
+               'eGc2QyARJzDWI4Sd7uaTQNljQjKW2ty1P0xazB9Kq7uDHEsiT1CHs2i3SM7g2RTG\n'
+               'L2SJizkKawKBgGvY/rOpSIp6GIWFMJQKPSsDTa9A0S+N/gyhefWA3xUaniwy3MfV\n'
+               'v7WCAv6/hFgBI7FmIcdPthnU+t9D9zAPvoQvuU/rE0GDzmJcBSm5uD7KXnzspIkP\n'
+               '+Z12g8MF82vcatNsALexDt+WGWC4CfjFWryXDh4vcMRb42oX2iqLLLOlAoGAI6wj\n'
+               'I5cn60uueABhFHCOkVToJGDcvPgzeaF2bVjzdHQbE4TALRucEoabURFRIIG5tprS\n'
+               'hLRI7DU1gqHXS6bVyS7vLtXf5vBVFLBo4oL57cLz7NhTN6nj8/L/wDCCJ7gd91I+\n'
+               'U/fY8d8KTzeyNs636XhYV3KCAHHEgFaXYxJ9znMCgYAfw6gHy5/F6QL+DD4RjVD4\n'
+               'MkFtJ4yl3QOaEd1pjqI2qDq8Te2MEG2twYaZvSKczbZ+zpwEAUqVYtSbkEziB+dE\n'
+               'OCbHtqwmX0jbWEG/c4qlvn2PUIH6FsDH7kROw76OsUXgoOjHFOtoEKSIZGAm7+Q7\n'
+               'XESWWcnssueYRKwM9OPQBA==\n'
+               '-----END PRIVATE KEY-----\n')
+SB_TEST_CERT = ('MIIDFTCCAf2gAwIBAgIUEW7liN/zUrEgYss+8NVTVtuIBTswDQYJKoZIhvcNAQELBQAwGTEXMBUGA1UEAwwOSGFkZXMgdGVzdCBrZXkw'
+                'IBcNMjYxMTE4MDU0OTU4WhgPMjEyNjEwMjUwNTQ5NThaMBkxFzAVBgNVBAMMDkhhZGVzIHRlc3Qga2V5MIIBIjANBgkqhkiG9w0BAQEF'
+                'AAOCAQ8AMIIBCgKCAQEAw+WA6i7t1rRFGwNXb25PAXj9HnG4EG6pG2xfoleU67IzQiFYEvpic3Lm+BH/ADfvJ7VqkJiNzFhh+ix7gdtS'
+                's4d18cowKg0dt0HXLMTLxJOO3HKryuwpnnAtHHip9rU8+jH5lVTW9P4ZoBIN5W854g0v719Cd5uLfCL4ao57AjLYRIChOP+FDDaKIYJ0'
+                '9zRdUGYPm6MAbBgmwoSByejJ9M51puWyYrRL+GGkUfPg9CTXUC0nTuLegPBEsCg3hIT+cLQeeeFsxlnCEIQbqJkcDA4cE/dJmppDv9sR'
+                '+IGVxrV4KV+BjxOaUH3MUcCnxqhyC3wu0XVqEmzL01SIEIuMVwIDAQABo1MwUTAdBgNVHQ4EFgQUUp+XTozDN/wuodmcHHxk5EQlW3Yw'
+                'HwYDVR0jBBgwFoAUUp+XTozDN/wuodmcHHxk5EQlW3YwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAj1QpwhNL9H5Y'
+                'BXHW4rwVNb1YAoNkS1X8cFMt9bfoCLIsyiPhwqJl5SItXRarl35JJWvJBMzm7d2qCiYCD7Izo7erAmJOxdVOciy/kt97dwZD+bcIEwM7'
+                '1hmjSBxRKrbeIHol/UxE+Ye32Opcy21h6woQnVdY/N8touFQ22f9FTvrYGYD6hLRRRYY/FKDTNRcQRSXl9gszzN4ndB8iRSD5NwBysA+'
+                '7kPILPYTaGyo/T/hdtxDlWWF0/HGfJCh6DUuG9hMX0FY+EdbSOY4Kp/BxZS4yVJvqelvdvMrSZ0d9X/N6cDLuuykAQKiRLqACZUADdEP'
+                'y0kXrliYae4Uo6d6hA==')
+SB_TEST_MS_2011 = ('MIIGEDCCA/igAwIBAgIKYQjTxAAAAAAABDANBgkqhkiG9w0BAQsFADCBkTELMAkGA1UEBhMCVVMxEzARBgNVBAgTCldhc2hpbmd0b24x'
+                   'EDAOBgNVBAcTB1JlZG1vbmQxHjAcBgNVBAoTFU1pY3Jvc29mdCBDb3Jwb3JhdGlvbjE7MDkGA1UEAxMyTWljcm9zb2Z0IENvcnBvcmF0'
+                   'aW9uIFRoaXJkIFBhcnR5IE1hcmtldHBsYWNlIFJvb3QwHhcNMTEwNjI3MjEyMjQ1WhcNMjYwNjI3MjEzMjQ1WjCBgTELMAkGA1UEBhMC'
+                   'VVMxEzARBgNVBAgTCldhc2hpbmd0b24xEDAOBgNVBAcTB1JlZG1vbmQxHjAcBgNVBAoTFU1pY3Jvc29mdCBDb3Jwb3JhdGlvbjErMCkG'
+                   'A1UEAxMiTWljcm9zb2Z0IENvcnBvcmF0aW9uIFVFRkkgQ0EgMjAxMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAKUIbEzH'
+                   'RQlqSwykwId/BnUMQwFUZOAWfwftkn0LsnO/DArGSkVhoMUWLZbT9Sug+01Jm0GAkDy5VP3mvNGdxKQYin9BilxZg2gyu4xHye5xvCFP'
+                   'mop8/0Q/jY8ysiZIrnW17slMHkoZfuSCmh14d00MsL32D9MW07z6K6VROF31+7rbeALb/+wKG5bVg7gZE+m2wHtAe+EfKCfJ+u9WXhzm'
+                   'fpR+wPBEsnk55dqyYotNvzhw4mgkFMkzpAg31VhpXtN87cEEUwjnTrAqh2MIYW9jFVnqsit51wxhZ4pb/V6th3+6hmdPcVgSIgQiIs6L'
+                   '71RxAM5QNVh2lQjuarGiAdUCAwEAAaOCAXYwggFyMBIGCSsGAQQBgjcVAQQFAgMBAAEwIwYJKwYBBAGCNxUCBBYEFPjBa7d/d1NK8yU3'
+                   'HU6hJnsPIHCAMB0GA1UdDgQWBBQTrb9DCb2CcJyM1U8xbtUimIob1DAZBgkrBgEEAYI3FAIEDB4KAFMAdQBiAEMAQTALBgNVHQ8EBAMC'
+                   'AYYwDwYDVR0TAQH/BAUwAwEB/zAfBgNVHSMEGDAWgBRFZlJD4X5YEb/WTp4jVQg7OiJqqDBcBgNVHR8EVTBTMFGgT6BNhktodHRwOi8v'
+                   'Y3JsLm1pY3Jvc29mdC5jb20vcGtpL2NybC9wcm9kdWN0cy9NaWNDb3JUaGlQYXJNYXJSb29fMjAxMC0xMC0wNS5jcmwwYAYIKwYBBQUH'
+                   'AQEEVDBSMFAGCCsGAQUFBzAChkRodHRwOi8vd3d3Lm1pY3Jvc29mdC5jb20vcGtpL2NlcnRzL01pY0NvclRoaVBhck1hclJvb18yMDEw'
+                   'LTEwLTA1LmNydDANBgkqhkiG9w0BAQsFAAOCAgEANQhC/zDMzvd2DK0QaFg1KUYydid87xJBJ0IbSqptgThIWRNV8+lYNKYWC4KqXa2C'
+                   '2oCDQQaPtB3yA7nzGl0b8VCQ+bNVhEIoHCC9sq5RFMXArJeVIRyQ2w/8d56Vc5GIyr29UrkFUA3fV56gYe0N5W0l2UAPF0DIzqNKwk2v'
+                   'mhIdCFSPvce8uSs9SSsfMvxqIWlPm8h+QjT8NgYXi48gQMCzmiV1J83JA6P2XdHnNlR6uVC10xLRB7+7dN/cHo+A1e0Y9C8UFmsv3maM'
+                   'sCPlx4TY7erBM4KtVksYLfFolQfNz/By8K673YaFmCwhTDMr8A9K8GiHtZJVMnWhaoJqPKMlEaTtrdcErsvYQFmghNGVTGKRIhp0HYw9'
+                   'Rw5EpuSwmzQ1sfq2U6gsgeykBXHInbi66BtEZuRHVA6OVn+znxaYsobQaD6QI7UvXo9QhY3GjYJfQaH0Lg3gmdJsdeS2abUhhvoH0fbi'
+                   'TdHarSx3Ux4lMjfHbFJylYaw8TVhahn1sjuBUFamMi3+oon5QoYnGFWhgspam/gwmFQUpkeWJS/IJuRBlBpcAj/lluOFWzw+P7tHFnJV'
+                   '4iUisdl75wMGKqP3HpBGwwAN1hmJ4w41J2IDcRWm79AnoKBZN2D4OJS44Hhw+LpMhoeU9uCuAkXuZcK2o35pFnUHkpv1prxZg1g=')
+SB_TEST_EXT4_SMALL = ('H4sIAAAAAAACA+zdB5hWxdkw4HeXFVZApGOs2EFcYAEpioKixooaTOwKwkrRiAKKNfaCNaaqWGJPbLFgiZoEsUZj7yUmJvYao4kV/c8Z'
+                      '8I987rhz/Zv/IzD3nWvcd4GT8z7nnDnzPs/M2a1UgGy1L1r3SuWsqkplVLdK5bZ2lUrVV/+++/zWft63g0bMnVSpfPHFqHerwr+b9/08'
+                      'X27XZv43Q4tt5qxSqexdU6mM3GfmkFa3bDX+wiOf2+vuSZ0O2WzDjTcZVbf9JqO2/08GM+xrf1L7ldeX/L7jzMMOH9nyir4TO259R6uz'
+                      'qqqGV9rO/7uBRRyt329RqfnKv68u2rbzvy5dtFFF61C0d1tUKmNrYgfzq4eu+4LHcr6a4g+vql68LqONa9P+3d+e7zz4q9+31QMXmjP2'
+                      'WGPljYqv3ynanuX13e22di3m/91WV/1zxm3tnhkY23bVvQ9q6QgCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAsPr7g65Z2XZCFI6uL/7StVFX3Lr7Oe11d3bv4pk3xunOldfU+k6dO67XX5AP2HVepLFX82fKV'
+                      'DtW9J4wZ1zC1bmrD2AOmNOw5efK04s/XLlr7Sm3V1P3GjG2YUle/5YLf95u04Pf9Zyz4/YBfLvj9Ovcs+P3AVxb8ftASVQt8P3i1Bb8f'
+                      'MqKqfP9L/t/307fYfuPiz2pbLFE1edqEhinOPRlrW6m88OPjDl23zf/o/6+1mNf/gcW7//d+esBPytcftHA8ILf+v+3rL47W/0H/B/R/'
+                      'QP8H9H9A/wf0f0D/B/R/QP8HFr3+P3u9IWcW39bM+9OaL19WzW9fM3KfmUNa3bLV+AuPfG6vuyd1OiT27wCA/14eiXf+yZceAAAAAAAA'
+                      'AAAAAAAAAAAA/30Gjpg76cv2v7XPPtMWftxvb1gJP/Lo6/HXhN+HXKnUhv+2fr/qyx+SFJQ/9GhEM/d95fKVSvfK4Mf+53nI5Zp7tVve'
+                      'fW6pa/KOf8RJecd/xp0L/z0ceVTxn741NV+//1VVjmzm//eeNd/892+9Vt7/7tpkYd7/QvyV9pXG4p936//y/t9igft/OTZsO/9r+bNx'
+                      'RhWtQ9HebVGpjK1J2/caNWX8aw3M9f7f5tq8+/8z/wU/fWV2+fmnb2Off6ory3zD55+2Rdu4mfs+aHh5/R970ELv/0dWGu3/w78h/u5F'
+                      '+05t8/ZdE/5/Rm2xMOMP53/XSmVQsd8v25fnv2+4NX41/n//qM8Tav99Hyzb9Np58ZSvDytet5z/+qhvOEYDJpbxH3fgV/9s0P9y/Dce'
+                      '9e/9Lhj/l7F+GX+lUvOf3vfdZfx9bsg1/o8+K+M/56pc45+6Sxn/HdnGv/6YMv79sr3+3+1Txn/JObnGf0GXMv6ux+Ya/5bXlfEv/VCu'
+                      '8S9xYhn/bU/lGv9TYfyf+Hmu8Z8Vxv9nX8k1/hYzyvh3npBr/FtfX8b/+n65xn/+3DL+oTvlGv8j95Txn75hrvGvN7qM/2etc43/gJ3L'
+                      '+FfvmGv8l3Uu4//7ernG/3rvMv4Rq+Ya/7Uh/98m2/P/Rcj/P8v2/NeF/L9ntvf/sSH/Pzvb+/+MkP8fk+3nv3tC/t83289/XUL+/3K2'
+                      '+d8uIf//Xrb53+0h/38y2/rP6SH/b8i2/rNbyP+vybb+2ynk/y0Wav334iL+m9s0Hn/LBeJfcP6//JW505o5///hi2X8XSbnev5vCvn/'
+                      'r7Kd/2kI+f9h2c7/9gr5/0PZzv/+Ioz/P8w2/nfC+L9qttf/0DD+/yvb+9+UMP5vku36hzNHl/Hvmu3895Nh/H8328+/NWH8Xzfb/GeL'
+                      'MP7PyDb/fTjU/5fMtv5xXqj/35Jt/WurUP+fnG39szrU/5/Ptv79Wqj/35Xt/Melof5/YLbzX9NC/f+ibOc/1w31//bZzn/fuXYZ/62d'
+                      'co3/pK5l/LVtco1/xx3L+P+0Sq7xd92zjH/fdXON/7O7yvin759r/Nd9UcZ/58Rc4x99bRl/h+G5xt/75DL+C3fMNf5Zn5fxr/JkrvF/'
+                      'cmcZ/xkP5hp/j5PK+Dd+dWHG35z574ObOf/dfYcy/jP3zfX8n9KtjP+dWbnGP6eujH+3K3ONv/3YMv4Tj8s1/t13KuNf79xc438ijP/j'
+                      'so1/Zhj/n8r2+t88jP/V2d7/Wl1Txn9ttuPf22H8/+UXucZ/URj/l3s11/j3D+P/g9nmP8PC+H94tvnvJaH+Pzfb+sebof4/Mtv615BQ'
+                      '/5+Zbf1zeqj/98i2/n1uqP/XZzv/8Vio/x+d7fxXVaj/75Dt/Oc2of7/Urbz391C/v9atud/p5D/75Lt+T855P+nZXv/vyvk/+tne//v'
+                      'E/L/1bL9/Dcm5P8/z/bz3/Uh/98o2/xvbsj/38s2/xsf8v/9s63/9Az5/5yFWv9pzvz3D5o5//2jN8r4X1kh1/N/Q8j/L862/rtHyP9/'
+                      'm+38T4eQ/7fLdv7njpD/P5ft/O+pIf+fkO38b8sw/g/KNv7Nwvh/bLbX/9mh/r9dtve/x8P4/9dsx78Nwvj/abaff/YL4/9m2a5/uDCM'
+                      '/+dmO//9Vhj/e2eb/x4Y6v9XZ1v/GBzq/ytkW/96I9T/7822/nlxqP8fmm39e2So/++Z7fxHJdT/H8l2/uvRUP+vyXb+85xQ/78p2/nv'
+                      '3nPC7//cKNf4R39Uxv+XnXON/7oby/jXmZpr/J+dUsZ//N65xt+1Vxn/+d1zjX/HDmX8aw/ONf6T9ijj/7hDrvHf2VDGv8WSuca/e/sy'
+                      '/vtOWJjxh99/3r7x3/9du0D81V+b/z6mdt7X8khd/P8wFz4r/P7vA7Otf84ZV8Z/5Y25xn/K7mX8K12da/x7fVzG3/LlXOPvcUcZ/w1z'
+                      'c43/k1PL+Ec/nmv8s24q43/sj7nGPyyM/6dkG//+a5XxD8v2+r8ojP9vZHv/ezuM/ztlO/61CuP/8Gw//2wexv/3s/38OzOM/2ucn2v8'
+                      'T4Tx/6cn5Br/NqH+3yXb+kdVqP9fmm3967FQ/5+abf3z3FD/n9091/inh/r/M9nOfwwJ9f9J2c5/vRnq/7/Pdv7zklD/b5vt/PfckP9X'
+                      'sj3/14f8//psz/+YkP/vle39v0/I/5/I9v5/V8j//5jt57+TQ/5/RLaf/3YK+f/l2eZ/3UL+/62Fmv815/nvGc18/ntKWP9fOzPX839H'
+                      'yP/Xyrb+0yHk/19kW//dI+T/W2Vb/70h5P/fzXb+59OQ/7+S7fxPz5D/9892/nd8yP+PzHb+961Q//9ztvFfGMb/fbK9/vcL4/9vsr3/'
+                      'bRDG/9bZjn+Ph/G/U7aff84O4/8vsv38u1kY/w/INv9pGcb/u7Nd/3BOqP9vmu3896Oh/v/PbOtflVD/79491/hHhvr/j7Otf18c6v8n'
+                      'ZTv/8Uao/w/Jdv5rcKj/v5Xt/OeBof6/R7bz3yeOL+P/YEqu8d+9Wxn/tyflGn/nTmX8PxqRa/w79yzjX3mXXOO/5rQy/sHtc43/81ll'
+                      '/CfX5hr/2p+U8e++8sKMvznz36c1c/77ul+Fn/85Mtfz/9ENZfzfvynX+G88vYz/hV/nGv+428v42xyfa/xrfVrGf/N5ucY/e9cy/gue'
+                      'yDX+0/Yq4+/4QK7x79qjjP+el3KNv2PHMv5pn+Ua/1lh/O+VbfxPhfH/zGyv/yXC+L91tve/LcP4/3m2498FYfx/NdvPP++G8X/7bD//'
+                      'rh/G/6OyzX+mhvG/X7b57+uh/n/dkFzjvyzU/6tWzjX+A0L9//Fs65/rhfr/+Gzr34+E+v8Psp3/OD/U/x/Idv5r61D/Xybb+c8Ws8v4'
+                      'r8h2/nuXkP9flu357xLy/87Znv97Qv5/e7b3/xkh/5+S7f1/bMj/9872819dyP+fXqif/5oz//3jZs5///DpMv5dP871/F8b8v/fZZv/'
+                      '9Qr5/wbZ1n8aQv5/arb1n5tC/r9jtvXfj0P+/2a29d9OIf//R7bzP7uF/H/DbOd/Tg/5/0+ynf+9PeT/a2Y7/7tFGP8Pyjb+mjD+35/t'
+                      '9f9kGP9XzPb+d2YY/6/KdvybEsb/Wdl+/hkaxv9W2X7+fSeM/49mm//8Ioz/Y7LNf9cN9f8Xs61/TAv1/+9ku/7h0lD/PyHb+e/XQv1/'
+                      'QLb17+pQ/6/Ldv5jq1D/Py/b+a/zwvq/LbOd/3w41P8/ynb++5OVyviPfjHX+GetXsZfn+38V/mT/7tXXno41/h7bFfGv8O9ucY/519l'
+                      '/COPWZjxN2f+++fNnP9+9pIy/n2vyvX87350GX+P63KNv/3NZfwzL881/pMeKONfbrVc47/zwzL+Xw7NNf6uvynjP7xLrvHveEwZ/4NL'
+                      '5Rr/dauV8T+1aa7xf7ZiGf+43XONv/e2ZfzXTs81/tGTyvirJ+ca/5th/N8t2/gvCeP/O9le/9PD+L9etve/IWH8PzHb8e+xMP6fke3n'
+                      'n3PD+L9Ktp9/twnj/4fZ5j9VYfzfONv8d2ao/9+Zbf3jiVD/n55t/atVqP9fmO3vf9w81P87HJNr/BeF+n9ttvMfb/+xjP/WbOe/hoX6'
+                      '/77Zzn/uH+r/f8p2/rtnyP8fyfb8jw/5/57Znv8bQv5/U7b3/09D/l+zUO//zZn/PqeZ89+P3hXGv9m5nv89Qv5/dbaf/04N+f+h2eZ/'
+                      'd4T8/95s87+dQv6/Wbb1n24h//802/rPXSH/751t/ffkkP+fm239d0zI/4/Ndv6nT8j/B2U7/zM35P9/zXb+9/qQ/2+X7fzv4DD+t8s2'
+                      '/gPD+P/bbK//i8P4PyHb+98bYfx/LtvxrxLG/znZfv4ZGcb//bP9/HtOGP8vzjb/eTSM/92yzX83C/X/n2db/2gZ6v+rZVv/ejzU/9/L'
+                      'tv55dqj/b5Tt+of9wvq/XbKd/94g1P9fy3b+661Q/18/2/nPC0P9/7Rs5793vaWMf/VHco2/45Fl/D/7Q67xz36wjH/EXxZm/M2Z/76g'
+                      'mfPfby9Rxn/WrQs7/kr7xuOv/Yb4y9eXNDP+I1Yu49/0uYUZPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALC5aFK2maEsUrWXRWhWttmhLFq110doUrW3Rlipau6ItXbT2RetQtI5F'
+                      '61S0zkXrUrSuRetWtGWK9q2iLVu05Yq2fNFWKNqKRVupaN2LtnLRVinaqkVbrWirF22Noq1ZtB5F61m0tYrWq2hrF62uaL2L1qdofYtW'
+                      'X7R+RetftAFFW6doA4s2qGiDizakaOsWbb2iDS3a+kXboGjDija8aBs69QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACwSKq5r32b4a2rN3EkIM/+v8xm/W91JCDP/j9l0uFbOBKQZ/9fq8dWsxwJyLP/9z/z'
+                      '/esdCciz/+/97JytHQnIs/93vfyY7R0JyLP/j3ztussdCciz/++w41JXORKQZ/9fetmhoxwJyLP/NwyecqEjAXn2//UPGbGrIwF59v/V'
+                      '7vtsF0cC8uz/h534wCWOBOTZ/8/4ePo9jgTk2f//cOumQxwJyLP/P9zm4w0cCciz/5+4+b2zHQnIs///de/j6x0JyLP/39LzpoccCciz'
+                      '/190Vu29jgTk2f8/fW7IQEcC8uz/x19xUB9HAvLs/y+8vvkjjgTk2f/v2elfTzoSkGf/P3+5e3o4EpBn///nkBnPOBKQZ/+/6tCb13Qk'
+                      'IM/+P+v+Vt0dCciz/781Y+ALjgTk2f9H9jquoyMBefb/rhNnvbVU8bptpaq6d/G1umgftKiu7t173r+pqq1UDq10rVQVr3cePXep8u8/'
+                      '3+C4ZVoUX7fqesXqNcXXx6tGrb1E8fXisxr6tyy+vvKnX3+7VfF1+LCNvldsXpnda+zoJYuv00YMm9i6+Dpu5JoHtCm+vnTeyke0Lb52'
+                      '77/fyeV72OLN289qV3xdtmrCRUsXX48+5jfXtC++Dt2jw+87lG/mwWXvK29W+7y3+9Odiq/vvLzRnzsXX9d6fss3upT723H8x12dVkj2'
+                      'y0v7tB5YdO6hlQFVDftOm3Jw3fSJ0ybUjanbZ/K+4ydOnVC375jvN9TV962rH1x3UCM+KPtnpf83bDu4rn5Ao5tW3g7b9vvGbQc1vmnl'
+                      'xib3OzC632ub3O/AuiGR/Y5sctv+xf8a33bzJt9zv7p+kR2vUdXUtsU56tf4thumnN/Ijjs1ud8h0eO8WUq8jV9WlX2bPM4D6iK7rWyR'
+                      'sN/+fRvf+K5i29eauK5i52hRU4y9L6x62rY7tGjdYZmV1qgbsN5Gm2+7w+4N+0w95KgTT//ZuRdfcd1vZt/z4BPP/+2N9z76ouVSnZdb'
+                      'pWffQRtsstWoncdMmHzg4cee/KOzfnHZ1Tfcdsd9jzz951fe/uDT6iXbd1tx9bX7r7vhZtt8b7dxe085+MgTTvvpORddfu3Nv7/7gcef'
+                      '++vrf//w8yXadlp25R59Bq6/8Zbf2Wn0+H0POOyYk8448/xLr5p165w/PPzUCy+/9f4nVbVLd11htV79hgz/9sjv7jp20v4HHXH8qT+Z'
+                      'eeGvrrnpd3f98bFnX3zt3X/NrWnT8Vvd1+y9ztARW2y34x57fX/aoUfP+OHPz7vkyutvuf3eh57800tv/uPjSqt2XZZfda36wcM23Xr7'
+                      'XfacuN/0Hxx3yo/PvuCXv77xt3fe/+gzf3n1nX9+Jn7xi1/84he/+MUvfvEvCvH/p/KAllVN5VpFjhdJeYan5HiRXKtdwn5jqdayTe63'
+                      'vq4+koj/ocncclAsla7cl7BtLP//bpPvuX+ZiTe6cacm91tfZKaN73dYUv7feKXlmCbf84C6fus0vuMVE2oHsW1vSqnvRLZdPuXaiGz7'
+                      'eZP5/+C6fgMWn/z/0YmnfXhak9fWOnWRw1VZP6H/10eKeKsnnKfYsf51Qg0vVjvsnnJ9RG48f21y20GxrlQ5p8lt14nu99KEbWN1qVcT'
+                      '6qyx+/uwlPMb2e8yKcc5suOVU66NyL2yb1I9u/E7/L2h/3/z/b1+8ej+of9vfXzPE33+E7/4xS9+8Ytf/OIXv/jzqf8tn1KniRS1nkrI'
+                      'h+sjhamfpeTDkf1el1IfiuSHf09ZsxTZdq2UdTiReF9IqR1E4r01Jd5IHt4rIZeOrYeZk7DffpF4d0mpd0a2vSqhvhOrSfVMOUeRjYdW'
+                      'lfl/U7XSxaMAWOb/2/2u74zTE+p/sdryWSl9OLJxXZP77RettfwtpS9F1pb9M6X/R66P36f0h0gfbp+yli4S8JsJNbxYf5iWUMOP3e/O'
+                      'T6k7RiZLvp+whi82V9I5Yb4jVt/9V8r5jVyTlzRZ/18nel0tiv1/5MTPr/L5T/ziF7/4xS9+8Ytf/OLPp/53S0ptKZLzPJeSh0dyy64J'
+                      'OV5s/d/UhNwytu0hKflwJD+cEfKmFlV7Nxxc5IlN5+SxdYRrpqxvibyH9gnHLZZXH5wSe6SQsEdCPS92rl9KuU4iJ+ykhPpUrE60Ukpt'
+                      'O3Kcdy32+3xT9ctBi24toMz/d547aNmNU9bwRkqeP02p/0U6wdIp9bDI9dQjpcYbec9DktbDNn5FXZBSD4vs97KEbWN1+HWS1rQ1fjH+'
+                      'KKH/xO6VSyas0Y5Vw3+ccm1E4u2Wcm1ExqRfpJyjyA3yzIT6X+z+uCjW/x763f3XTBgzrmFq3dSGsQdMadhz8uRpdVP3mTyte31rAABg'
+                      '8bNeUj7ceMK0dEItKlYDq03ILWN1rDYJ28bWLJ2Q8kxrJCH+Vko9KZLT7pCyHi5ysCak1N4i7/mOlDVLkTpWVVXTa2li236Usg4nksOv'
+                      'lVIfjcTbLeW5w8g5OrbJ/H9AtF64KOb/cw87Y3jr99tWtv/Kn5c/43NK7byvZZtevK6Z//qw4nXL+a+PKl6XP9+z/Nmgxxcvlpz/+sTi'
+                      'dev5/+aU2rCf8PqM4nW7+f/mZ8Xrpef/+dnF6w7zX59fvC6fdS/396taP58R/n86+tNP5myQ8ox35D49O2VsiRSI+yWs/43dap9Oee4g'
+                      'Mi61SBnTImPLoKQ6fOMbr5Dy2SFyrH6TMkcbiffilHp4ZNtrEtbhx5bDfpEw/sd+/kefhGsj9tnwyJTPd5HPWVs1+fx//8Xq+f9zn730'
+                      'Oes/xC9+8Ytf/OIXv/jFL/581v9ulLL+L1bET8mlI0n84KR5h8YLtX9M+DmcsWVa66XUOyIbz03JaSOJ6fiUGn4kmW6bMN8RW4r6WEqt'
+                      'JHJ+b0up70Rq6R1S1vBF9vurhLpDLA9/P2XeIXKOjk+p/y9Gz/9uO/WDFcakXJeR83RDSl0qcqyvTjjHsfrf0Sk1nkgtrSbhnhVbh3th'
+                      'Si0tcu9ondCHY/esExPijb3nUxLW/8ZqaZMTnrOIvef6pFpp43sekFD/i3XDQ1OecYjcLPdpsv43IDqfvSj2/zYP/nANn//EL37xi1/8'
+                      '4he/+MUv/nzqf9sm/E7bWI63Wso6zUhy+XhKXSqy7eUJtYNYnjYrpWYR2Xi5lLWlkbpD15R6WCQv7ZeUSze+43UScunY879dUt5zpEjz'
+                      'p5Rn/iPH+dSEmkXsuePuKeusIse5d5P5f7/FKv+f1LDrKU+k9MPIwX4mZdtIoaZjwrMDsfvO2inP/0f2u1PKOvxIvAem1JYiF8jolDpr'
+                      'pKh9dsqz9JFr+pGUcxSpHT6QMM8Sq9Fen3KfjcT785R4I+fo4YT3HLvfrdhk/b9+kf6ZH1/7/V/DOrzn85/4xS9+8Ytf/OIXv/jFn0/9'
+                      '7ycpuVYkT/tLSo0nksS/l7JOK7Lf51P2G9m2Z0rNMlI7+F3KerhI/t8nqYbX+Js+LmW9UyQvXSph3VFsLc2eKTWLSI327oRjFVuz1Cul'
+                      'vhOJd9WU8xs5R9snPP83ZDGq/215wmMnuP+LX/ziF7/4xS9+8Ytf/Pnk/ycnrLWIrXkYmvIsXWSCeLeUefhIYrp/wnMpsWnaNVNyy0hO'
+                      '2y5hzULsubQNkp53bPxg/SOlVhI5SQelrFmIzKWvkZJLR+o7M1PqSpHzOyTluoqco71SahaRi+OhJvP/QXWDF6P8/6QDd5o6LuV4Rc7x'
+                      'qglrrWI1nsNSrsvIwX4yZU1L5D1/mNKXItdH55T1cJH97p5yv4sUl1ZPuWdFbjznpjyzGDlH9yespYmtw9sv4R4dWzt0RsKYFOuH/RPW'
+                      'O8bGhmWqmlr/MyR6jhbF/n/DzGfH+fwnfvGLX/ziF7/4xS9+8edT/+uRUuOJJEw3pzzjEUnyRqT83LFIjad/0lqaxhPxO1PW8ESSy4tS'
+                      'culIvPUJeWnseae+CdvG8vBBKbW0SO1g5ZRn6SLH6jsJz5XG8vBHU+o7kfe8Scp1FTnQXZqs/9UvVvW/W9sdeunYlPpf5OI6PKWGF6mX'
+                      'HJGypi1yjj9OqeFF9ntUyn4j950VUp7/jfT/81LuHZF4t0noS7H+PzHh/MZqtMul9P/IvEOrhHWHsXmldZPmShrfukPCHE3sWK3b5PN/'
+                      '/aJzJYti///zcut6/k/84he/+MUvfvGLX/ziz6j+5zcgQ74mjBnXMLVuasPYA6Y07Dl58rS6qftMnta93oEBAACAxchKKWtaIouepqes'
+                      '/4mspXmnyXUag6NrrV5OWB8WW9Oyd8JzabFneL+Vcqwii1reSog39jzcFQm/7yD2O/zqUp4djKyV+l7KM4uRg7VjyraRN71zyraRNXyD'
+                      'U9Y7Rs7RJ02u/xkcfVZyUVz/c8hlux/7RsJ1GVvy9OeUn8MX2fjFlG0jHWL9pPVhjV8gB6TcsyLX9A8TnkuNrWntnbRmufGL6/aUNcuR'
+                      '/vDblG0j8T6bsg43cu+oTvnd0JEb/LIp6w4j73mjlOMcGRw+S+n//Raf/t9mlb0v2y5hbWlsXOqY8jx85B7/YMKz5bG+tGnKGu/Im74y'
+                      'YSyN3e+mJHx2iH1m+XbKe44EPDzpftf4nhtS1ndHjtXAlLE0Mh5+mvK70iN9eOuEazLWDVdJuXdE7lnvNrn+f/Bi9fM/69rd326VlOd/'
+                      'IudpVMJ5ivWHDVP6Q2S/A5LG0sYv6h+krP+PXNOvF9veW/3N10f/xeT6YPFW9v/Oz9S85EgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAA8H/agwMSAAAAAEH/X/cjVAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                      'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAICzABKH9qkAAIAA')
+SB_TEST_EXT4_DRIVE_1K = ('H4sIAAAAAAACA+3dQWgcVRgA4DczW43ptklqQcVKo0UEtUsVi4QqpNKDSKtC7UWUkCYjjYluzSaKerBepKKI3npSCkIRRUXwXhQUi948'
+                         'eKrX9KAl1qMQ3+xu2qZZ20Jqd5P9Pvh33sxu5u3/dv6XOb0JAehaSYyeRvNAFsJ889B5g81YPHh8eCKEhYX9Z5PGofr+hVMV1jd3Homb'
+                         '7+4KYbIUQvXe2/d9sH/vJ59PP/rkyItvvv//JNO37EjPRe1Lv0OSDIdyuJBX77kslC76fNpMPW2eeVuMgRhn4zjVWvbfH5YO3eDSsWwq'
+                         'xYOza+wyeqZ0dZ97p/fUKUXXGX7/9tjOTXEbSzQ8WK//+bBYAXf/+srQfFj47b/+9qnPTnxpBAEAAAAAAAAAAAAAAAAAAODaWOhE2XVL'
+                         '/8gCdLFibZtySNJKaKxzUw5pWqk01vDZHHrTqWpt5r4XqrMvj4f6WjlbwkBaOTQ6nte21/Kx2en8YLU6Exrr43yRDSSVw1P5aC0fmc5r'
+                         'E2/kIy/lpljoOLGWT+95bO9D6y+p/7msUf/A2q7/P++/5+Gi/XdmPKDb6v/DO/76Xv2D+gfUP6D+AfUPqH9A/QPqH1D/gPoHVl/9n9w1'
+                         'dCzuNp/eXFpsJiG0fHR1q+d4J0YTAFaXhbeu8D6wZpkBAQAAAAAAAAAAAAAAAACgAx0fnjgf18nRj9qf9h+7Q2PJo2X5l+rPQw6hp/7a'
+                         'ey5ZXCSprlj06OaV5j8SwmA48PGy36FL7Bvt7pI78UN353/mn+7Of9c37f8OR96OLztKpeXzXxLnppWZvsL71YFi/ku3tnP+q+cf+kOr'
+                         '/BtT/+L8ny2Z/4v/DYPNbV+MbTFiOuFsFkLtKvuuvlec45Yt3Tr/H/+xu+u/9m77v8PJ4v5nR6v7nzTcepn7n3KMzSvs+7msuP7P7Gzn'
+                         '9X9y91y9sKd+unOyiMX+57L0ivd/B0sr6/u154v8J8fbO//F/PuTFvkn4ehl8t8TY2yF+T/xVZH/bb+0P//QMv+ey+RftE+sMP+n9xf5'
+                         'f11uZ/6fFvk3+700/7Ak/xBK17jvfKjIv9zW6x8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAALg6WYxSjHUxbohxY4yeGDfF6I2xPkY5xoYYG2P0xeiPMWDoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgA5QrkeSVuI2rbfTtBJ3NsR2f1iXjE9PvJrH9sYYP2dZMpm/btBg9df96We3hk2P'
+                         'j47ntX2jh5NrdN5eAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'ADrSodHxvLa9lo/NTucHq9WZ7bWp6szgAwYGAAAA1pAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAABAR/kXEAMO1gAAIAA=')
+SB_TEST_EXT4_DRIVE_4K = ('H4sIAAAAAAACA+3cT2hbdQAH8N9LImqamc71Igxai+BhNuBhKGNCJgjCcBcVT1qz9Wm7xmU2qU6H2F3Eg3oQPOhBGDj0sIsnh7BRPDnw'
+                         'JgxREfHUw1TqxJMQ30tSt8bMyTKXtvl8yu/lvV/+vHx/ye/192sfLwRgaEVJybRXv07WVzvVmbXqpU6JOnecLM+F0Gw+/mvUrmptX36p'
+                         '1Ehn48Hk5ovJEOZzITwznt/72sP73/mgct9DB6YPHx9E1O73EIVyKIQrc91YE8lP1KM+l1Q+vcW+RmP/8XGnvtuxV6fbGJ59e/QbrQAA'
+                         'wycd49+ZlMnW+H81ZEOuVf/++IUDq+GJ/NWeV3jgsw+1HgAAAGwOzWZz/M9mtp/nAwAAABtc+v//QogypdA+F6AQMplSqX0O71jIZ6q1'
+                         'emPXc7XFIzOhda7szrA9U5qtzMT1qXp8aHEhPlirNZL6YlJOF7dHpaPVuFKPpxfi+tyr8fQLsT+xAAAAwMAkc/kfLl4snhnpmv+vFNvz'
+                         'fwAAAGBrzP+nn7p1f7r+e1F7AAAAwFad/3/64st3mf8DAACA+T8AAACw+ef/hdD7+n/bkvXRcEs0szD3UnoNvzuS8lUxG83Hr2g8AAAA'
+                         '2ETz/z0/zkaPppfyf6xyNLpBr5sHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIANqPl6+FdNAAAAYNMLAAAAwJbnDAgA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAyOdnKzNxfaoeH1pciA/Wao2perXWmLhfwwAAAMAWEgAAAAAAAAAAAAAAAAAAAAAA'
+                         'AACAm+dkee7vcpM8cmrwsX/elyxGe+XPhdtat+1l/lKU1FwWJSXb5753NUKYCMfP/ONzGBJLTw53lzv823Dnv+fL4c7/xxsboA+eSBbL'
+                         '5R7Hv6hz5Lt+O7q2o67t3Gh6/Bs5NqzHv8nzw/39r14a7vznzg7+PSyn459yr/FPJumbVx//5DqlHxc+T/v/vW8Nsv8v71vJro3/qufv'
+                         'nl/b/0o2c83xX7/Hx49/SvOf2z3I/Esn0vxRj/xReHNd/sy6/LdfUdJHjF3Hvt/dk+Y//fzg84ee+a/1+e/sc9/fH0vz//LeIPN/lOYP'
+                         'vfOHdfn77+/dPtmW5v/27LD+/gcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+                         'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOD/8xeOQbqVAAAgAA==')
+SB_TEST_SIGNED = (('a48690f8fe850846d7e2161b57a8a03723e29a31235ff306e3fa3c73e632ce26', '261118064729Z',
+                   'e138cd120cfb1d9688dbe12268537eb4a5d6ef7888c5c0a2e685e2228896697d'),
+                  ('26f9286481cf753ec0678cd85e7cd85a3534b86dc4f87dee1f6f089a8c1989cc', '261118064729Z',
+                   '38fefab251a68d3e94988a1b95e9f36ca946ad6d8fbc534d20c1fd9cdb62289f'))
+SB_TEST_CERT_MARK = ('5031605e347524fd6f3a241cf7f5801142a81a8e8cd0e79655e76662fc850744', 884)
+SB_TEST_CERT_PLAIN = ('5d401e102c198b5b73c45121a182add79d431319888ae04373d37a290035e9bf', 856)
+SB_TEST_MOK_NEW = ('77da041027170564a553248fe5265026c6bff8d5b0c9d78513426d662ccfa667', 837)
+SB_TEST_MOK_AUTH = '9be0547bdea75ba85858f0075785d0da2437f55311cf73e83cfa9e8e0100b148'
+
+
+def _sb_test_pe(sections, tail, seed):
+    '''The made-up PE files of the tests of the installer for Windows (SbVectors): headers, sections of those sizes and
+    tail bytes after them, their bytes from a sequence of numbers that starts at seed.'''
+    b = bytearray(0x400 + sum(sections) + tail)
+    x = seed
+    for i in range(0x400, len(b)):
+        x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+        b[i] = x >> 24
+    b[0:2] = b'MZ'
+    struct.pack_into('<I', b, 0x3C, 0x80)
+    b[0x80:0x84] = b'PE\0\0'
+    struct.pack_into('<HH', b, 0x84, 0x8664, len(sections))
+    struct.pack_into('<H', b, 0x94, 0xF0)
+    struct.pack_into('<H', b, 0x98, 0x20B)
+    struct.pack_into('<I', b, 0x98 + 60, 0x400)
+    struct.pack_into('<I', b, 0x98 + 108, 16)
+    raw = 0x400
+    for i, n in enumerate(sections):
+        s = 0x98 + 0xF0 + 40 * i
+        b[s:s + 3] = ('.s%d' % i).encode()
+        struct.pack_into('<II', b, s + 16, n, raw)
+        raw += n
+    return bytes(b)
+
+
+def _sb_vectors():
+    '''(the test key, its certificate, Microsoft's CA of 2011): those of the installer for Windows.'''
+    return (SbKey.from_pem(SB_TEST_KEY), base64.b64decode(SB_TEST_CERT), base64.b64decode(SB_TEST_MS_2011))
+
+
+class _TestEfi(EfiVars):
+    '''A folder of EFI variables whose files have the flags that efivarfs gives them, kept here (the tests run without
+    root): a variable that this program makes is immutable, as efivarfs makes a variable whose name it does not know;
+    an immutable one cannot be written or deleted. fail: {name: the error that writing it raises}; cannot_relock: the
+    immutable flag cannot be put back; done: [(what, name, its flags then)].'''
+
+    def __init__(self, root):
+        EfiVars.__init__(self, root)
+        self.flag, self.fail, self.cannot_relock, self.done = {}, {}, False, []
+
+    def flags(self, path):
+        return self.flag.get(os.path.basename(path).split('-')[0], 0)
+
+    def set_flags(self, path, flags):
+        if self.cannot_relock and flags & FS_IMMUTABLE_FL:
+            raise OSError(errno.EPERM, 'Operation not permitted')
+        self.flag[os.path.basename(path).split('-')[0]] = flags
+
+    def _write(self, path, raw):
+        name = os.path.basename(path).split('-')[0]
+        if name in self.fail:
+            raise self.fail[name]
+        if self.flag.get(name, 0) & FS_IMMUTABLE_FL:
+            raise PermissionError(errno.EPERM, 'Operation not permitted')
+        new = not os.path.exists(path)
+        EfiVars._write(self, path, raw)
+        self.done.append(('write', name, self.flag.get(name, 0)))
+        if new:
+            self.flag[name] = FS_IMMUTABLE_FL
+
+    def _remove(self, path):
+        name = os.path.basename(path).split('-')[0]
+        if self.flag.get(name, 0) & FS_IMMUTABLE_FL:
+            raise PermissionError(errno.EPERM, 'Operation not permitted')
+        EfiVars._remove(self, path)
+        self.done.append(('delete', name, 0))
+        self.flag.pop(name, None)
+
+
+def selftest_secure_boot(t):
+    d = t.fresh('secure-boot')
+    t.check('DER: lengths, integers and object identifiers as X.509 writes them',
+            der_len(0x7F) == b'\x7f' and der_len(0x80) == b'\x81\x80' and der_len(0x1234) == b'\x82\x12\x34' and
+            der_int(0) == b'\x02\x01\x00' and der_int(128) == b'\x02\x02\x00\x80' and
+            der_oid('1.2.840.113549.1.1.11') == bytes.fromhex('06092a864886f70d01010b') and
+            der_oid('2.25.34302950247156877496004037119261977073') == SB_KEY_MARK[2:23])
+    key, cert, ms = _sb_vectors()
+    t.check('the test key of the installer for Windows is read from its PEM, written back the same, and its certificate '
+            'is of it', key.pem() == SB_TEST_KEY and key.spki() == sb_cert_parts(cert)['spki'])
+    # what sbsign 0.9.4 wrote for the made-up programs (the vectors of the installer for Windows)
+    pes = (_sb_test_pe([0x1000, 0x600, 0x100], 49, 11), _sb_test_pe([0x1000, 0x600, 0xFD], 0, 12))
+    signed = []
+    for pe, (unsigned, when, want) in zip(pes, SB_TEST_SIGNED):
+        s = authenticode_sign(pe, key, cert, when)
+        signed.append(s)
+        t.check(f'Authenticode: the signature of a PE of {len(pe)} bytes is the one that sbsign 0.9.4 writes, byte for '
+                f'byte (the regions, the padding, the signed attributes, the checksum)',
+                hashlib.sha256(pe).hexdigest() == unsigned and hashlib.sha256(s).hexdigest() == want)
+    t.check('Authenticode: a signed file verifies with its certificate',
+            all(authenticode_verify(s, cert) is None for s in signed))
+    bad = bytearray(signed[0])
+    bad[0x500] ^= 1
+    t.check('... and not where a byte of what it signs changed, nor with another certificate, nor when it is signed '
+            'twice', authenticode_verify(bytes(bad), cert) is not None and authenticode_verify(signed[0], ms) is not None
+            and authenticode_verify(pes[0], cert) is not None)
+    try:
+        authenticode_sign(signed[0], key, cert, SB_TEST_SIGNED[0][1])
+        t.check('a file that is signed already is not signed again', False)
+    except ValueError:
+        t.check('a file that is signed already is not signed again', True)
+    # the certificate of a PC (the vectors of the installer for Windows and of the system, 2026-11-18, serial 0)
+    now = calendar.timegm((2026, 11, 18, 0, 0, 0))
+    marked, plain = sb_cert_make(key, time.gmtime(now), bytes(16)), sb_cert_make(key, time.gmtime(now), bytes(16), mark=False)
+    t.check('the certificate of the key of a PC is the one that the installer for Windows and the system make, with the '
+            'mark of a key of 2.0 and without it', (hashlib.sha256(marked).hexdigest(), len(marked)) == SB_TEST_CERT_MARK
+            and (hashlib.sha256(plain).hexdigest(), len(plain)) == SB_TEST_CERT_PLAIN)
+    t.check('... both are taken as the certificate of the key; only the first is marked',
+            sb_cert_check(marked, key, now) is None and sb_cert_check(plain, key, now) is None and
+            sb_cert_marked(marked) and not sb_cert_marked(plain))
+    t.check('... and a certificate that is not of this form, or not of this key, is not',
+            sb_cert_check(cert, key, now) is not None and sb_cert_check(ms, key, now) is not None)
+    serials = [sb_cert_parts(sb_cert_make(key, time.gmtime(now)))['serial'] for _ in range(2)]
+    t.check('a new certificate has a random serial number of 16 bytes, positive, its first byte not 0',
+            serials[0] != serials[1] and all(s[:2] == b'\x02\x10' and s[2] & 0xC0 == 0x40 for s in serials))
+    if openssl_path():
+        new = SbKey.generate()
+        c = sb_cert_make(new, time.gmtime())
+        t.check('openssl makes a key of 2048 bits, and what is signed with it verifies (its certificate, a PE)',
+                new.n.bit_length() == 2048 and new.e == 65537 and sb_cert_check(c, new) is None and
+                authenticode_verify(authenticode_sign(pes[1], new, c, signing_time_now()), c) is None)
+    else:
+        say('(no openssl here: the making of a key is not tried)')
+    saved = os.environ.get('PATH')
+    os.environ['PATH'] = d
+    try:
+        t.check('without the program openssl, there is no key to make', openssl_path() is None)
+        try:
+            SbKey.generate()
+            t.check('... and making one says so', False)
+        except SbError:
+            t.check('... and making one says so', True)
+    finally:
+        if saved is None:
+            os.environ.pop('PATH', None)
+        else:
+            os.environ['PATH'] = saved
+    # the request to shim
+    new = mok_new(cert)
+    t.check('MokNew and MokAuth are those of the installer for Windows (code 4821), and MokTimeout is -1',
+            (hashlib.sha256(new).hexdigest(), len(new)) == SB_TEST_MOK_NEW and mok_auth(new, '4821').hex() ==
+            SB_TEST_MOK_AUTH and mok_timeout() == b'\xff\xff\xff\xff')
+    codes = [mok_code() for _ in range(400)]
+    t.check('the code is four digits, and 400 codes are not alike, their first digits take almost every value',
+            all(len(c) == 4 and c.isdigit() for c in codes) and len(set(codes)) > 300 and len({c[0] for c in codes}) >= 8)
+    t.check('the SHA-256 of Microsoft\'s CA of 2011 is the first that the look at the firmware looks for; a database '
+            'is read list by list', hashlib.sha256(ms).hexdigest() == MICROSOFT_THIRD_PARTY[0] and
+            sorted(cert_hashes(mok_new(cert) + mok_new(ms))) == sorted([hashlib.sha256(cert).hexdigest(),
+                                                                         MICROSOFT_THIRD_PARTY[0]]) and
+            cert_hashes(bytes(10)) == [])
+    v = os.path.join(d, 'vars')
+    os.makedirs(v)
+    efi = _TestEfi(v)
+    _write(efi.path('SecureBoot', GLOBAL_GUID), b'\x06\0\0\0\x01')
+    _write(efi.path('db', DB_GUID), struct.pack('<I', 39) + mok_new(cert) + mok_new(ms))
+    look = firmware_look(efi)
+    _write(efi.path('db', DB_GUID), struct.pack('<I', 39) + mok_new(cert))
+    _write(efi.path('SecureBoot', GLOBAL_GUID), b'\x06\0\0\0\x00')
+    t.check('the look at the firmware: Secure Boot on and Microsoft\'s CA in db; off and not in it; nothing known '
+            'without the variables', look == (1, 1) and firmware_look(efi) == (0, 0) and firmware_look(None) == (-1, -1))
+    try:
+        efi.set('SecureBoot', GLOBAL_GUID, 7, b'\x01')
+        t.check('a variable that this program does not write cannot be written', False)
+    except PermissionError:
+        t.check('a variable that this program does not write cannot be written',
+                open(efi.path('SecureBoot', GLOBAL_GUID), 'rb').read() == b'\x06\0\0\0\x00')
+    ok, note, steps = mok_request(efi, marked, '4821')
+    got = [efi.get(n, SHIM_GUID) for n in ('MokNew', 'MokAuth', 'MokTimeout')]
+    t.check('the request to shim: MokNew, MokAuth and MokTimeout written, non-volatile, and read back',
+            ok and got == [(7, mok_new(marked)), (7, mok_auth(mok_new(marked), '4821')), (7, mok_timeout())] and
+            mok_pending(efi) and len(steps) == 3)
+    # (efivarfs: the variables are immutable now; written again, each is taken off and put back, around its write alone)
+    efi.flag['MokNew'] = FS_IMMUTABLE_FL | 0x80000
+    efi.done = []
+    ok, note, steps = mok_request(efi, plain, '1234')
+    t.check('written again over immutable variables: the flag is off for the write alone and put back as it was',
+            ok and [x for x in efi.done if x[0] == 'write'] == [('write', 'MokNew', 0x80000), ('write', 'MokAuth', 0),
+                                                                 ('write', 'MokTimeout', 0)] and
+            efi.flag == {'MokNew': FS_IMMUTABLE_FL | 0x80000, 'MokAuth': FS_IMMUTABLE_FL,
+                         'MokTimeout': FS_IMMUTABLE_FL} and efi.get('MokNew', SHIM_GUID)[1] == mok_new(plain))
+    for n in ('MokNew', 'MokAuth', 'MokTimeout'):
+        efi.delete(n, SHIM_GUID)
+    efi.fail['MokTimeout'] = OSError(errno.ENOSPC, 'No space left on device')
+    ok, note, steps = mok_request(efi, marked, '4821')
+    t.check('where the third cannot be written, the two that were are deleted: nothing is left of the request',
+            not ok and not any(os.path.exists(efi.path(n, SHIM_GUID)) for n in ('MokNew', 'MokAuth', 'MokTimeout')) and
+            steps[-2:] == ['MokNew: deleted', 'MokAuth: deleted'])
+    efi.fail = {}
+    foreign = mok_new(ms)
+    _write(efi.path('MokNew', SHIM_GUID), struct.pack('<I', 7) + foreign)
+    ok, note, steps = mok_request(efi, marked, '4821')
+    t.check('a request of somebody else that waits in the firmware is left as it is, and nothing is written',
+            not ok and efi.get('MokNew', SHIM_GUID) == (7, foreign) and not mok_pending(efi) and
+            not os.path.exists(efi.path('MokAuth', SHIM_GUID)))
+    os.unlink(efi.path('MokNew', SHIM_GUID))
+    efi.cannot_relock = True
+    efi.set('MokAuth', SHIM_GUID, 7, b'x')
+    efi.flag['MokAuth'] = FS_IMMUTABLE_FL
+    efi.set('MokAuth', SHIM_GUID, 7, b'y')
+    t.check('an immutable flag that cannot be put back is said', efi.get('MokAuth', SHIM_GUID) == (7, b'y') and
+            len(efi.warnings) == 1 and 'immutable' in efi.warnings[0])
+    shutil.rmtree(d)
+
+
+def selftest_drive_secret(t):
+    d = t.fresh('drive-secret')
+    t.check('the hash of a secret: SHA-256 of "hades-drive 1" and its 4096 bytes (the vectors of the kernel)',
+            drive_hash(bytes(4096)).hex() == '17f5c7a106e817b62aace9e1355d2a7d37383c8af43d5b8e0117c7273b31900b' and
+            drive_hash(bytes(range(256)) * 16).hex() ==
+            '03717144c46fd3c1a4c9f6062fa032ab991b650239cd8d82a83ac9d43c592009')
+    # the list: entries of other drives, numbered; the oldest is replaced when it is full
+    pu = ['%08x-0000-4000-8000-%012x' % (i, i) for i in range(17)]
+    data, n = b'', 0
+    for i in range(16):
+        at, data = drives_with(data, n, pu[i], bytes([i]) * 32, 100 + i)
+        n = drives_count(data)
+    t.check('the list of drives: 16 entries of 88 bytes after its head, numbered 1 to 16, each with its PARTUUID',
+            n == 16 and len(data) == 16 + 16 * 88 and [drive_serial(data, i) for i in range(16)] == list(range(1, 17)) and
+            drives_find(data, n, pu[5].upper().lower()) == 5 and uuid_is(drive_entry(data, 5)[32:72], pu[5]))
+    at, again = drives_with(data, n, pu[3], b'\xaa' * 32, 7)
+    at2, full = drives_with(data, n, pu[16], b'\xbb' * 32, 9)
+    t.check('a drive that is in it keeps its entry with a new number; a new one, when it is full, takes the oldest',
+            at == 3 and drive_serial(again, 3) == 17 and drives_count(again) == 16 and drive_entry(again, 3)[:32] ==
+            b'\xaa' * 32 and at2 == 0 and drive_serial(full, 0) == 17 and uuid_is(drive_entry(full, 0)[32:72], pu[16]))
+    t.check('what is not a list is not one', drives_count(b'HadesDrv\x02' + bytes(7)) == -1 and
+            drives_count(data[:-1]) == -1 and drives_count(b'HadesDrv\x01\x11' + bytes(6)) == -1 and
+            drives_count(None) == -1)
+    m = map_fresh()
+    struct.pack_into('<16I', m, 16, 5, 0, 3, *([9] * 13))
+    t.check('the map: a PC takes its own place, else the oldest (a free one first); taking it numbers it after the '
+            'others; a map with a number at its end is not one', map_ok(m) and map_pick(m, 7) == 7 and
+            map_pick(m, -1) == 1 and (map_take(m, 1) or map_number(m, 1)) == 10 and
+            not map_ok(bytes(m[:16]) + b'\xff' * 4 + bytes(m[20:])))
+    efi = _TestEfi(t.fresh('drive-secret-vars'))
+    for name, block, drive, key in (('1 KiB', SB_TEST_EXT4_DRIVE_1K, [[1123 * 1024, 69632]], [[1191 * 1024, 4096]]),
+                                    ('4 KiB', SB_TEST_EXT4_DRIVE_4K, [[9 * 4096, 9 * 4096], [20 * 4096, 8 * 4096]],
+                                     [[28 * 4096, 4096]])):
+        fs = gzip.decompress(base64.b64decode(block))
+        e = Ext4(lambda o, n: fs[o:o + n], len(fs))
+        t.check(f'ext4 of blocks of {name}: the file of the drive\'s secrets and the key slot are found where debugfs '
+                f'puts them, in a file system that is clean', e.clean and e.find(DRIVE_PATH, DRIVE_FILE) == drive and
+                e.find(SLOT_PATH, SLOT_BYTES) == key and slot_state(e.read_runs(key)) == '')
+        disk = os.path.join(d, 'disk.img')
+        at = HEAD
+        _write(disk, bytes(at) + fs + bytes(HEAD))
+        for f in os.listdir(efi.root):
+            os.unlink(os.path.join(efi.root, f))
+        efi.flag = {}
+        steps = []
+        fd = os.open(disk, os.O_RDWR)
+        try:
+            first = drive_secret(fd, at, len(fs), pu[0], efi, steps)
+            after = open(disk, 'rb').read()
+            listed = efi.get(DRIVES_NAME, HADES_GUID)
+            second = drive_secret(fd, at, len(fs), pu[0], efi)
+        finally:
+            os.close(fd)
+        place, mapped = drive[0][0] + 4096, drive[0][0]
+        e0 = drive_entry(listed[1], 0)
+        changed = _changed(after[at:at + len(fs)], fs)
+        allowed = set(range(place, place + 4096)) | set(range(mapped + 16, mapped + 20))
+        t.check(f'... the secret of a PC: written in place 1, its hash in the list with the PARTUUID and the sector, the '
+                f'place taken in the map, in that order, and nothing else of the disk changed ({name})',
+                steps == ['secret', 'list', 'map'] and first[:4] == (0, 0, 1, place // SECTOR) and
+                listed[0] == 7 and e0[:32] == drive_hash(after[at + place:at + place + 4096]) and
+                uuid_is(e0[32:72], pu[0]) and struct.unpack('<QII', e0[72:88]) == (place // SECTOR, 8, 1) and
+                map_number(after[at + mapped:at + mapped + 4096], 0) == 1 and set(changed) <= allowed and
+                any(i >= place for i in changed))
+        listed = efi.get(DRIVES_NAME, HADES_GUID)[1]
+        t.check(f'... made again by the same PC: the same place and entry, numbered after ({name})',
+                second[:4] == (0, 0, 1, place // SECTOR) and drive_serial(listed, 0) == 2 and
+                map_number(open(disk, 'rb').read()[at + mapped:at + mapped + 4096], 0) == 2)
+    # the order of the kernel: where the list cannot be written, the map stays as it was (the secret proves nothing)
+    before = open(disk, 'rb').read()
+    efi.fail[DRIVES_NAME] = OSError(errno.ENOSPC, 'No space left on device')
+    steps = []
+    fd = os.open(disk, os.O_RDWR)
+    try:
+        drive_secret(fd, at, len(fs), pu[1], efi, steps)
+        t.check('where the list cannot be written, the map is not taken', False)
+    except DriveProblem:
+        got = open(disk, 'rb').read()
+        t.check('where the list cannot be written, the map is not taken: the secret was written first, the list not',
+                steps == ['secret'] and got[at + mapped:at + mapped + 4096] == before[at + mapped:at + mapped + 4096])
+    finally:
+        os.close(fd)
+    efi.fail = {}
+    # a list that is not one, or not non-volatile, is written again with this drive alone
+    _write(efi.path(DRIVES_NAME, HADES_GUID), struct.pack('<I', 6) + listed)
+    efi.flag = {}
+    fd = os.open(disk, os.O_RDWR)
+    try:
+        k, entry, n, start, warning = drive_secret(fd, at, len(fs), pu[2], efi)
+    finally:
+        os.close(fd)
+    t.check('a list that is not non-volatile is not kept: written again with this drive alone',
+            (entry, n) == (0, 1) and uuid_is(drive_entry(efi.get(DRIVES_NAME, HADES_GUID)[1], 0)[32:72], pu[2]))
+    # a storage that was not shut down cleanly: nothing is written
+    raw = bytearray(open(disk, 'rb').read())
+    struct.pack_into('<H', raw, at + 1024 + 0x3A, 0)
+    _write(disk, bytes(raw))
+    var = efi.get(DRIVES_NAME, HADES_GUID)
+    fd = os.open(disk, os.O_RDWR)
+    try:
+        drive_secret(fd, at, len(fs), pu[3], efi)
+        t.check('a storage that was not shut down cleanly gets no secret', False)
+    except DriveProblem as e:
+        t.check(f'a storage that was not shut down cleanly gets no secret, and nothing is written ({e})',
+                open(disk, 'rb').read() == bytes(raw) and efi.get(DRIVES_NAME, HADES_GUID) == var)
+    finally:
+        os.close(fd)
+    small = gzip.decompress(base64.b64decode(SB_TEST_EXT4_SMALL))
+    e = Ext4(lambda o, n: small[o:o + n], len(small))
+    t.check('ext4 of the installer for Windows (blocks of 1 KiB, a directory with an index, an extent tree of depth 1): '
+            'the key slot in the two stretches that debugfs gives', e.clean and
+            e.find(SLOT_PATH, SLOT_BYTES) == [[2179 * 1024, 3072], [2212 * 1024, 1024]] and
+            slot_state(e.read_runs(e.find(SLOT_PATH, SLOT_BYTES))) == '')
+    filled = slot_fill(SB_TEST_KEY)
+    t.check('the slot with a key: its first line, the PEM, and LF to 4096 bytes; read as that key; what is neither is '
+            'refused', len(filled) == 4096 and slot_state(filled) == SB_TEST_KEY and
+            filled.startswith((SLOT_FIRST + '-----BEGIN PRIVATE KEY-----\n').encode()) and
+            set(filled[len(SLOT_FIRST) + len(SB_TEST_KEY):]) == {10} and
+            all(_raises(slot_state, x) for x in (filled[:-1], b'x' * 4096, (SLOT_FIRST + 'key').encode().ljust(4096, b'\n'))))
+    rc = [main(['--drive-secret', disk, '--efivars', p]) for p in (EFIVARS, '/sys')] + \
+        [main(['--drive-secret', d, '--efivars', efi.root])]
+    t.check('--drive-secret refuses the EFI variables of this PC (anything under /sys) and what is not a file', rc == [1, 1, 1])
+    shutil.rmtree(d)
+    shutil.rmtree(efi.root)
+
+
+def _changed(a, b):
+    '''The offsets of the bytes in which a and b (as long as each other) differ.'''
+    out = []
+    for at in range(0, len(a), 4096):
+        if a[at:at + 4096] != b[at:at + 4096]:
+            out += [i for i in range(at, min(at + 4096, len(a))) if a[i] != b[i]]
+    return out
+
+
+class _Dev:
+    def __init__(self, path):
+        self.path = path
+
+
+def _raises(f, *args):
+    try:
+        f(*args)
+        return False
+    except ValueError:
+        return True
+
+
+def _sb_fat(order, cer=False, full=False):
+    '''A system partition of LibreELEC Hades in a FAT16 of 8 MiB (clusters of one sector): KERNEL, /EFI/BOOT/bootx64.efi
+    (two made-up PE), /EFI/BOOT/grub.cfg, /secureboot/shimx64.efi and mmx64.efi; order: the clusters of the folders and
+    files, given in that order from cluster 2 (a number: as many clusters left free), so that the stream of a scan
+    may meet a file before its folder. cer: a
+    HADES-SB.CER is there already; full: no free cluster is left. (its bytes, {path: bytes})'''
+    files = {'KERNEL': _sb_test_pe([0x1200, 0x800, 0x100], 7, 21), 'EFI/BOOT/bootx64.efi': _sb_test_pe([0x1000, 0x400], 3, 22),
+             'EFI/BOOT/grub.cfg': b'set timeout=0\n', 'secureboot/shimx64.efi': bytes(range(256)) * 20,
+             'secureboot/mmx64.efi': bytes(range(255, -1, -1)) * 18}
+    if cer:
+        files['HADES-SB.CER'] = b'0' * 900
+    names = {'EFI': b'EFI        ', 'EFI/BOOT': b'BOOT       ', 'secureboot': b'SECURE~1   ', 'KERNEL': b'KERNEL     ',
+             'EFI/BOOT/bootx64.efi': b'BOOTX64 EFI', 'EFI/BOOT/grub.cfg': b'GRUB    CFG',
+             'secureboot/shimx64.efi': b'SHIMX64 EFI', 'secureboot/mmx64.efi': b'MMX64   EFI',
+             'HADES-SB.CER': b'HADES-SBCER'}
+    size, fat_sectors, entries = 8 * 1024 * 1024, 64, 512
+    data_at = (1 + 2 * fat_sectors) * SECTOR + entries * 32
+    clusters = (size - data_at) // SECTOR
+    table = [0] * (clusters + 2)
+    table[0], table[1] = 0xFFF8, 0xFFFF
+    first, nxt = {}, 2
+    for p in order + (['HADES-SB.CER'] if cer else []):
+        if isinstance(p, int):
+            nxt += p
+            continue
+        n = max(1, (len(files[p]) + SECTOR - 1) // SECTOR) if p in files else 1
+        first[p] = nxt
+        for c in range(nxt, nxt + n):
+            table[c] = c + 1 if c + 1 < nxt + n else 0xFFFF
+        nxt += n
+    if full:
+        for c in range(nxt, clusters + 2):
+            table[c] = 0xFFF7
+    b = bytearray(size)
+    struct.pack_into('<HBHBHHBH', b, 11, SECTOR, 1, 1, 2, entries, size // SECTOR, 0xF8, fat_sectors)
+    b[71:82] = HADES_LABEL.ljust(11).encode()
+    b[510:512] = b'\x55\xaa'
+    fat = struct.pack(f'<{clusters + 2}H', *table)
+    for copy in range(2):
+        at = SECTOR + copy * fat_sectors * SECTOR
+        b[at:at + len(fat)] = fat
+
+    def entry(p, folder):
+        e = bytearray(_entry(names[p], 0x10 if folder else 0x20))
+        struct.pack_into('<HI', e, 26, first[p], 0 if folder else len(files[p]))
+        return bytes(e)
+
+    def folder(p, kids, parent):
+        out = bytearray(SECTOR)
+        for i, (n11, c) in enumerate(((b'.          ', first[p]), (b'..         ', first[parent] if parent else 0))):
+            e = bytearray(_entry(n11, 0x10))
+            struct.pack_into('<H', e, 26, c)
+            out[32 * i:32 * i + 32] = e
+        for i, k in enumerate(kids):
+            out[64 + 32 * i:96 + 32 * i] = entry(k, k not in files)
+        return bytes(out)
+
+    root = [_entry(b'LIBREELEC  ', 0x08), entry('EFI', True)] + _long_entries('secureboot', names['secureboot']) + \
+        [entry('secureboot', True), entry('KERNEL', False)] + ([entry('HADES-SB.CER', False)] if cer else [])
+    root_at = (1 + 2 * fat_sectors) * SECTOR
+    for i, e in enumerate(root):
+        b[root_at + 32 * i:root_at + 32 * i + 32] = e
+    content = dict(files)
+    content['EFI'] = folder('EFI', ['EFI/BOOT'], None)
+    content['EFI/BOOT'] = folder('EFI/BOOT', ['EFI/BOOT/bootx64.efi', 'EFI/BOOT/grub.cfg'], 'EFI')
+    content['secureboot'] = folder('secureboot', ['secureboot/shimx64.efi', 'secureboot/mmx64.efi'], None)
+    for p, c in first.items():
+        at = data_at + (c - 2) * SECTOR
+        b[at:at + len(content[p])] = content[p]
+    return bytes(b), files
+
+
+def _sb_image(order, cer=False, full=False):
+    '''An image of LibreELEC Hades as the scan of write knows it: a GPT, the system partition (_sb_fat) and the storage
+    (the ext4 of blocks of 1 KiB with the key slot and the file of the drive's secrets). (its bytes, files, system,
+    storage)'''
+    fat, files = _sb_fat(order, cer, full)
+    storage = gzip.decompress(base64.b64decode(SB_TEST_EXT4_DRIVE_1K))
+    system = (HEAD, len(fat), 1)
+    store = (HEAD + len(fat), len(storage), 2)
+    b = _gpt_image(HEAD + len(fat) + len(storage) + HEAD,
+                   [(ESP_TYPE_TEST, system[0], system[1]), (LINUX_TYPE, store[0], store[1])])
+    b[system[0]:system[0] + len(fat)] = fat
+    b[store[0]:store[0] + len(storage)] = storage
+    return bytes(b), files, system, store
+
+
+def _sb_files(raw, system):
+    '''{path: bytes} of what a system partition (raw: the image) has, read through its FAT.'''
+    f = Fat16(lambda o, n: raw[system[0] + o:system[0] + o + n], system[1])
+    out = {}
+
+    def walk(entries, prefix):
+        for e in entries:
+            if e.name.lower() in ('.', '..'):
+                continue
+            path = prefix + e.name
+            if e.folder:
+                walk(dir_list(b''.join(f.cluster(c) for c in f.chain(e.first, 64))), path + '/')
+            else:
+                need = (e.size + f.cluster_bytes - 1) // f.cluster_bytes
+                out[path.lower()] = b''.join(f.cluster(c) for c in f.chain(e.first, need))[:e.size]
+
+    walk(dir_list(f.root), '')
+    return out
+
+
+def selftest_sb_write(t):
+    d = t.fresh('sb-write')
+    key = _sb_vectors()[0]
+    cert = sb_cert_make(key, time.gmtime(calendar.timegm((2026, 11, 18, 0, 0, 0))), bytes(16))
+    when = SB_TEST_SIGNED[0][1]
+    plain = ['EFI', 'EFI/BOOT', 'secureboot', 'KERNEL', 'EFI/BOOT/bootx64.efi', 'EFI/BOOT/grub.cfg',
+             'secureboot/shimx64.efi', 'secureboot/mmx64.efi']
+    # (/EFI/BOOT, bootx64.efi and mmx64.efi in the first piece of the scan, /EFI and /secureboot that name them in the
+    # second: two passes read again what came by too soon, the second what the first found)
+    late = ['EFI/BOOT', 'EFI/BOOT/bootx64.efi', 'secureboot/mmx64.efi', 8000, 'EFI', 'secureboot', 'KERNEL',
+            'EFI/BOOT/grub.cfg', 'secureboot/shimx64.efi']
+    for name, order, passes, packed in (('in the order of its folders', plain, 0, False),
+                                        ('with files before the folders that name them, gzip', late, 2, True)):
+        raw, files, system, storage = _sb_image(order)
+        path = os.path.join(d, 'LibreELEC-Hades-sb.img' + ('.gz' if packed else ''))
+        if packed:
+            with gzip.open(path, 'wb') as f:
+                f.write(raw)
+        else:
+            _write(path, raw)
+        plan = scan_image(Image(path), secure=True)
+        s = plan.sb
+        t.check(f'the scan of an image {name} collects what Secure Boot needs ({s and s.why}; {s and s.passes} passes)',
+                s is not None and s.known and s.passes == passes and plan.ids.system == system and
+                plan.ids.storage == storage and s.grub_bytes == files['EFI/BOOT/bootx64.efi'] and
+                s.kernel_bytes == files['KERNEL'] and s.shim_bytes == files['secureboot/shimx64.efi'] and
+                s.mm_bytes == files['secureboot/mmx64.efi'] and s.storage == raw[storage[0]:storage[0] + storage[1]])
+    b = sb_build(system, storage, s, key, cert, True, when)
+    image = Image(path)
+    target = os.path.join(d, 'drive.img')
+    _write(target, bytes(len(raw) + HEAD))
+    efi = _TestEfi(t.fresh('sb-write-vars'))
+    job = SbWrite(key, cert, '4821', b)
+    fd = os.open(target, os.O_RDWR)
+    try:
+        written, back, n = write_image(image, fd, len(raw) + HEAD, patches=b.system + b.storage)
+        sb_finish_write(fd, plan, job, efi)
+    finally:
+        os.close(fd)
+    made = open(target, 'rb').read()[:len(raw)]
+    got = _sb_files(made, system)
+    t.check('written with Secure Boot: bootx64.efi is shim, mmx64.efi is MokManager, grubx64.efi is GRUB and KERNEL the '
+            'kernel, both signed with the key of the PC over what they were, and HADES-SB.CER is its certificate',
+            written == back and got['efi/boot/bootx64.efi'] == files['secureboot/shimx64.efi'] and
+            got['efi/boot/mmx64.efi'] == files['secureboot/mmx64.efi'] and got['hades-sb.cer'] == cert and
+            authenticode_verify(got['efi/boot/grubx64.efi'], cert) is None and
+            authenticode_verify(got['kernel'], cert) is None and
+            got['efi/boot/grubx64.efi'] == authenticode_sign(files['EFI/BOOT/bootx64.efi'], key, cert, when) and
+            got['kernel'] == authenticode_sign(files['KERNEL'], key, cert, when) and
+            got['efi/boot/grub.cfg'] == files['EFI/BOOT/grub.cfg'] and sb_disk_cert(
+                lambda o, n: made[system[0] + o:system[0] + o + n], system[1]) == cert)
+    st = made[storage[0]:storage[0] + storage[1]]
+    e = Ext4(lambda o, n: st[o:o + n], len(st))
+    was = raw[storage[0]:storage[0] + storage[1]]
+    key_runs = e.find(SLOT_PATH, SLOT_BYTES)
+    mapped = e.find(DRIVE_PATH, DRIVE_FILE)[0][0]
+    outside = [i for i in _changed(st, was) if not any(a <= i < a + n for a, n in key_runs) and
+               not mapped + 4096 <= i < mapped + 8192 and not mapped + 16 <= i < mapped + 20]
+    listed = efi.get(DRIVES_NAME, HADES_GUID)
+    t.check('... the key in the slot of the storage, the request to shim and the secret of the drive in the variables of '
+            'the PC, and nothing else of the storage changed', slot_state(e.read_runs(key_runs)) == key.pem() and
+            not outside and job.enrolled and job.drive and efi.get('MokNew', SHIM_GUID) == (7, mok_new(cert)) and
+            listed is not None and drive_entry(listed[1], 0)[:32] == drive_hash(st[mapped + 4096:mapped + 8192]) and
+            uuid_is(drive_entry(listed[1], 0)[32:72], str(uuid.uuid5(uuid.NAMESPACE_URL, 'part 1'))))
+    bad = SbBuild()
+    bad.system, bad.storage, bad.grub, bad.kernel, bad.cert = list(b.system), b.storage, b.grub, b.kernel, b.cert
+    bad.system[1] = (bad.system[1][0], bytes(len(bad.system[1][1])))
+    t.check('the check of the changes finds two FATs that differ',
+            sb_build_check(system, bad, s, list(s.fat.table), (), ()) == 'the two FATs differ in what the patches make')
+    # the update: the key of the drive (its slot) is the one of its certificate
+    store = os.path.join(d, 'storage.img')
+    _write(store, st)
+    found = sb_check_update(lambda o, n: made[o:o + n], system, storage, store)
+    t.check('update --secure-boot: the key in the slot of the drive is the one of its certificate',
+            found[0].pem() == key.pem() and found[1] == cert)
+    refused = []
+    for what, disk, part in (('a drive that does not start with Secure Boot', raw, st),
+                             ('a storage whose slot is empty', made, was),
+                             ('a storage that was not shut down cleanly',
+                              made, st[:1024 + 0x3A] + b'\0\0' + st[1024 + 0x3C:])):
+        _write(store, part)
+        try:
+            sb_check_update(lambda o, n, x=disk: x[o:o + n], system, storage, store)
+            refused.append(what)
+        except Stop:
+            pass
+    t.check('update --secure-boot refuses a drive that does not start with Secure Boot, a slot without its key and a '
+            f'storage that was not shut down cleanly ({refused or "all refused"})', not refused)
+    if openssl_path():
+        other = bytearray(st)
+        content = slot_fill(SbKey.generate().pem())
+        for a, n in key_runs:
+            other[a:a + n], content = content[:n], content[n:]
+        _write(store, bytes(other))
+        try:
+            sb_check_update(lambda o, n: made[o:o + n], system, storage, store)
+            t.check('update --secure-boot refuses a key in the slot that is not the one of the certificate', False)
+        except Stop:
+            t.check('update --secure-boot refuses a key in the slot that is not the one of the certificate', True)
+    _write(store, st)
+    sb_update_drive(_Dev(target), storage, _Dev(store), efi)
+    again = open(store, 'rb').read()
+    listed = efi.get(DRIVES_NAME, HADES_GUID)[1]
+    t.check('update --secure-boot: the drive gets a new secret of this PC, in its own place and entry',
+            drives_count(listed) == 1 and drive_serial(listed, 0) == 2 and
+            drive_entry(listed, 0)[:32] == drive_hash(again[mapped + 4096:mapped + 8192]) and
+            again[mapped + 4096:mapped + 8192] != st[mapped + 4096:mapped + 8192])
+    # what cannot start with Secure Boot, said before anything is written
+    for what, kw, words in (('a HADES-SB.CER there already', {'cer': True}, 'HADES-SB.CER'),
+                            ('no room left in its system partition', {'full': True}, None)):
+        raw2, _, system2, storage2 = _sb_image(plain, **kw)
+        p2 = os.path.join(d, 'other.img')
+        _write(p2, raw2)
+        s2 = scan_image(Image(p2), secure=True).sb
+        try:
+            sb_build(system2, storage2, s2, key, cert, True, when)
+            t.check(f'an image with {what} is refused', False)
+        except SbError as e:
+            t.check(f'an image with {what} is refused ({e})', words is None or words in str(e))
+    filled, content = bytearray(raw), slot_fill(SB_TEST_KEY)
+    for a, n in key_runs:
+        filled[storage[0] + a:storage[0] + a + n], content = content[:n], content[n:]
+    _write(p2, bytes(filled))
+    try:
+        sb_build(system, storage, scan_image(Image(p2), secure=True).sb, key, cert, True, when)
+        t.check('an image whose key slot is not empty is refused', False)
+    except SbError as e:
+        t.check(f'an image whose key slot is not empty is refused ({e})', True)
+    shutil.rmtree(d)
+    shutil.rmtree(efi.root)
+    # the file of a disk and the folder of EFI variables of the tests (--to-file, --drive-secret, --efivars), with
+    # mounts of their own: sysfs and efivarfs mounted in the folder of the test
+    p = os.path.realpath(t.fresh('sb-test-places'))
+    disk, folder, kernel_fs, vars_fs = (os.path.join(p, n) for n in ('disk.img', 'vars', 'sys', 'efivars'))
+    for x in (folder, kernel_fs, vars_fs):
+        os.mkdir(x)
+    for x in (disk, os.path.join(kernel_fs, 'power')):
+        _write(x, b'')
+    os.symlink('/dev/null', os.path.join(p, 'null.img'))
+
+    def esc(s):
+        return s.replace('\\', '\\134').replace(' ', '\\040').replace('\t', '\\011').replace('\n', '\\012')
+
+    info = os.path.join(p, 'mountinfo')
+    _write(info, (f'21 1 8:2 / / rw - ext4 /dev/sda2 rw\n30 21 0:30 / {esc(kernel_fs)} rw - sysfs sysfs rw\n'
+                  f'31 21 0:31 / {esc(vars_fs)} rw - efivarfs efivarfs rw\n').encode())
+
+    def taken(path, is_folder=False):
+        try:
+            return test_place(path, is_folder, info) == os.path.realpath(path)
+        except Stop:
+            return False
+
+    wrong = [x for x, is_folder in ((disk, True), (folder, False), ('/dev/null', False), ('/dev/sda', False), ('/dev', True),
+                                    ('/proc/self/status', False), ('/proc', True), ('/sys/power/state', False),
+                                    ('/sys/firmware/efi/efivars', True), (os.path.join(p, 'null.img'), False),
+                                    (os.path.join(kernel_fs, 'power'), False), (vars_fs, True))
+             if taken(x, is_folder)]
+    t.check('the file of a disk and the folder of EFI variables of the tests (--to-file, --drive-secret, --efivars) are '
+            'taken; under /dev, /proc or /sys, a link to /dev/null, on sysfs or efivarfs mounted elsewhere, a file for a '
+            'folder and a folder for a file are refused' + (f' (taken: {", ".join(wrong)})' if wrong else ''),
+            taken(disk) and taken(folder, True) and not wrong)
+    shutil.rmtree(p)
+
+
 def selftest(folder):
     os.makedirs(folder, exist_ok=True)
     t = SelfTest(os.path.abspath(folder))
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
-                 selftest_download, selftest_diag, selftest_ids, selftest_log, selftest_language):
+                 selftest_download, selftest_diag, selftest_ids, selftest_log, selftest_language, selftest_secure_boot,
+                 selftest_drive_secret, selftest_sb_write):
         try:
             part(t)
         except Exception as e:
@@ -3813,10 +7140,16 @@ def usage():
     # Translators: the name of a value in the help of the commands, in capitals where the language has them (one word)
     image, device, file, folder, version = (T('IMAGE'), T('DEVICE'), T('FILE'), T('FOLDER'), T('VERSION'))
     lines = [F('LibreELEC Hades installer for Linux {0}', PROGRAM_VERSION),
-             f'  sudo python3 {me} write [{image}] [--to {device}] [--diagnostics]',
+             f'  sudo python3 {me} write [{image}] [--to {device}] [--diagnostics] [--secure-boot]',
              '      ' + T('Writes an image to a USB drive or a memory card (it erases it); --diagnostics: with the diagnostics on.'),
-             f'  sudo python3 {me} update [{file}.tar] [--to {device}]',
+             '      ' + T('--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only '
+                          'in the storage of the drive (this needs the program openssl).'),
+             f'  sudo python3 {me} update [{file}.tar] [--to {device}] [--secure-boot]',
              '      ' + T('Updates LibreELEC Hades on a drive, keeping its settings.'),
+             '      ' + T('--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are '
+                          'checked, the signed proof of the update is required, and this PC is told about the drive. It '
+                          'does not turn Secure Boot on: that needs its system partition written again, which only write '
+                          'does here.'),
              f'       python3 {me} download [--version {version}] [--update-file] [--folder {folder}] [--list]',
              '      ' + T('Downloads a release from GitHub, checked against its signature.'),
              f'       python3 {me} verify {file}',
@@ -3832,9 +7165,10 @@ def parse_args(argv):
     args, rest = {}, []
     it = iter(argv)
     for a in it:
-        if a in ('--to', '--version', '--folder', '--language', '--lang', '--selftest'):
+        if a in ('--to', '--version', '--folder', '--language', '--lang', '--selftest', '--drive-secret', '--efivars',
+                 '--to-file'):
             args['language' if a == '--lang' else a[2:]] = next(it, None)
-        elif a in ('--list', '--update-file', '--keys', '--diagnostics'):
+        elif a in ('--list', '--update-file', '--keys', '--diagnostics', '--secure-boot'):
             args[a[2:].replace('-', '_')] = True
         elif a in ('-h', '--help'):
             args['help'] = True
@@ -3858,6 +7192,12 @@ def main(argv):
         return 2
     if args.get('selftest'):
         return selftest(args['selftest'])
+    if args.get('drive-secret'):
+        try:
+            return command_drive_secret(args)
+        except Stop as e:
+            say(str(e))
+            return 1
     if args.get('keys'):
         for text in RELEASE_KEYS:
             say(f'release {text}')
@@ -3899,7 +7239,11 @@ TEXTS = {
         '(The system did not read the new partitions of the drive yet ({0}): unplug it and plug it again to see them.)': '(El sistema aún no leyó las particiones nuevas de la unidad ({0}): desconéctala y vuelve a conectarla para verlas.)',
         '(update file only)': '(solo el archivo de actualización)',
         ('({0} withdrawn by LibreELEC Hades is not offered.)', '({0} withdrawn by LibreELEC Hades are not offered.)'): ('({0} retirada por LibreELEC Hades no se ofrece.)', '({0} retiradas por LibreELEC Hades no se ofrecen.)',),
+        '({0})': '({0})',
         '--language: one of {0}, not {1}': '--language: uno de {0}, no {1}',
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: para un LibreELEC Hades que arranca con Secure Boot: se comprueban su clave y su certificado, se exige la prueba firmada de la actualización y se le presenta la unidad a este PC. No activa Secure Boot: para eso hay que volver a escribir su partición del sistema, y aquí eso solo lo hace «write».',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: arranca con Secure Boot, con una clave de este PC que se crea aquí y se guarda solo en el almacenamiento de la unidad (hace falta el programa openssl).',
+        'A release that LibreELEC Hades has withdrawn: it is not written': 'Una versión que LibreELEC Hades ha retirado: no se escribe',
         'An update is the .tar file of a release.': 'Una actualización es el archivo .tar de una versión.',
         'Asking GitHub for the releases of LibreELEC Hades...': 'Pidiendo a GitHub las versiones de LibreELEC Hades...',
         'Cancelled.': 'Cancelado.',
@@ -3961,9 +7305,14 @@ TEXTS = {
         'Reading: {0}% ({1} / {2})': 'Leyendo: {0} % ({1} / {2})',
         'Releases (newest first):': 'Versiones (la más nueva primero):',
         'REMOVE': 'QUITAR',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot está desactivado ahora en este PC: actívalo en la BIOS para arrancar LibreELEC Hades con él.',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot necesita el programa openssl, que este sistema no tiene: instálalo (el paquete openssl) y vuelve a ejecutar esto, o escribe sin --secure-boot. No se escribió nada.',
+        'Secure Boot: accept the key on the first start': 'Secure Boot: acepta la llave en el primer arranque',
+        'Secure Boot: one step the first time': 'Secure Boot: un paso la primera vez',
         'serial {0}': 'serie {0}',
         'Signed by LibreELEC Hades: SHA256SUMS lists it as {0} (key {1}).': 'Firmado por LibreELEC Hades: SHA256SUMS lo incluye como {0} (clave {1}).',
         'Signed by LibreELEC Hades: {0} names it ({1}, {2}).': 'Firmado por LibreELEC Hades: {0} lo nombra ({1}, {2}).',
+        'Start with Secure Boot': 'Arrancar con Secure Boot',
         'Stopped.': 'Detenido.',
         'Stopped. The drive is left without a valid system: write it again.': 'Detenido. La unidad queda sin un sistema válido: vuelve a escribirla.',
         'Stopped. What came is kept: run the same download again to go on from there.': 'Detenido. Lo descargado se guarda: vuelve a ejecutar la misma descarga para seguir desde ahí.',
@@ -3974,23 +7323,41 @@ TEXTS = {
         'The drive gives another size than before. Nothing was written.': 'La unidad da otro tamaño que antes. No se escribió nada.',
         'The drives of this PC, and which can be written.': 'Las unidades de este PC, y cuáles se pueden escribir.',
         'The file changed while it was being copied. Nothing was left.': 'El archivo cambió mientras se copiaba. No se dejó nada.',
+        'The firmware of this PC does not have the Microsoft certificate that Linux boot programs use (“Microsoft 3rd Party UEFI CA”), so Hades will not start with Secure Boot on. In the BIOS look for “Allow Microsoft 3rd Party UEFI CA” or similar, and turn it on.': 'El firmware de este PC no tiene el certificado de Microsoft que usan los programas de arranque de Linux («Microsoft 3rd Party UEFI CA»), así que Hades no arrancará con Secure Boot activado. En la BIOS busca «Allow Microsoft 3rd Party UEFI CA» o parecido, y actívalo.',
+        'The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after that Hades starts with no questions.': 'La primera vez que arranque Hades sale una pantalla azul (es normal). Elige «Enroll MOK», «Continue», «Yes», escribe el código de 4 cifras que te mostrará este instalador al terminar, y elige «Reboot». Se hace una vez; después Hades arranca sin preguntas.',
+        'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'La primera vez que arranque Hades sale una pantalla azul. Elige «Enroll MOK», «Continue», «Yes», escribe este código y elige «Reboot». Solo se pide una vez. Guarda el código hasta entonces.',
         'The image does not fit on the drive.': 'La imagen no cabe en la unidad.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'La imagen terminó a los {0} bytes, no a los {1}: no está entera.',
         'The image is larger than it says, or than the drive.': 'La imagen es más grande de lo que declara, o que la unidad.',
+        'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'El instalador crea una llave que es solo de este PC. Se guarda en el almacenamiento de Hades y en ningún otro sitio.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'No se pudo crear la clave de Secure Boot ({0}). No se escribió nada.',
+        'The key slot of this image cannot be used ({0}).': 'El hueco de la clave de esta imagen no se puede usar ({0}).',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': 'La clave que guarda este LibreELEC Hades no es la de su certificado ({0}). No se ha cambiado nada. Actualízalo desde dentro de LibreELEC Hades.',
         'The language of the texts (else that of the system).': 'El idioma de los textos (si no, el del sistema).',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'El LibreELEC Hades de esta unidad tiene un certificado de Secure Boot, pero su clave ya no está en su almacenamiento y sus actualizaciones no se pueden firmar. Escribe la imagen con --secure-boot (borra la unidad), o usa el instalador para Windows, que puede crearle una clave nueva. No se ha cambiado nada.',
         'The list of releases is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'La lista de versiones NO está firmada por LibreELEC Hades, y no se descarga nada: {0}',
         'The manifest is NOT signed by LibreELEC Hades: {0}': 'El manifiesto NO está firmado por LibreELEC Hades: {0}',
         'The signature next to it does NOT hold: {0}. Download it again.': 'La firma que hay junto a él NO coincide: {0}. Vuelve a descargarlo.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'El almacenamiento de LibreELEC Hades de la unidad tiene {0} libres, y la actualización necesita {1} (el archivo y sitio para que el sistema lo desempaquete). Arranca LibreELEC Hades una vez desde esta unidad si nunca ha arrancado (su primer arranque hace el almacenamiento tan grande como la unidad), o libera espacio en él.',
+        'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'El almacenamiento de este Hades todavía no tiene su hueco para la clave. Arranca Hades una vez con esta versión, apágalo y vuelve a actualizar con Secure Boot. No se ha cambiado nada.',
+        'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'El almacenamiento de este Hades no se apagó limpiamente: arranca Hades, apágalo y vuelve a actualizar. No se ha cambiado nada.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'El sistema aún no muestra las particiones de LibreELEC Hades de esta unidad: desconéctala y vuelve a conectarla.',
         'There is no drive {0}.': 'No hay ninguna unidad {0}.',
         'There is no file {0}.': 'No existe el archivo {0}.',
+        'There is no room for three more entries in the folders of the image.': 'No hay sitio para tres entradas más en las carpetas de la imagen.',
+        'There is not enough room in the system partition of the image for Secure Boot.': 'No hay sitio suficiente en la partición de sistema de la imagen para Secure Boot.',
         'These other updates are in its folder of updates, and the system would install one of them in place of this one: {0}. Type {1} to remove them:': 'En su carpeta de actualizaciones hay estas otras, y el sistema instalaría una de ellas en lugar de esta: {0}. Escribe {1} para quitarlas:',
         'This drive will be ERASED, whole, and left for LibreELEC Hades alone:': 'Esta unidad se BORRARÁ entera y quedará solo para LibreELEC Hades:',
+        'This image cannot start with Secure Boot ({0}).': 'Esta imagen no puede arrancar con Secure Boot ({0}).',
+        'This image cannot start with Secure Boot.': 'Esta imagen no puede arrancar con Secure Boot.',
         'This image has its diagnostics on already: what is written from it has them on.': 'Esta imagen ya tiene el diagnóstico encendido: lo que se escriba con ella lo tendrá encendido.',
         'This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing was written.': 'Esta imagen de LibreELEC Hades no tiene diagnóstico que encender: hace falta una más reciente. No se escribió nada.',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Este LibreELEC Hades no arranca con Secure Boot, y una actualización no lo activa (para eso hay que volver a escribir su partición del sistema). Escribe la imagen con --secure-boot (borra la unidad), o usa el instalador para Windows. No se ha cambiado nada.',
         'This Linux system uses it ({0}).': 'Este sistema Linux la usa ({0}).',
         'This needs the rights of root to write to a drive: run it with sudo.': 'Para escribir en una unidad hacen falta permisos de root: ejecútalo con sudo.',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'No se pudo presentar la unidad a este PC: cuando arranque con Secure Boot, puede que pregunte en el equipo antes de seguir.',
+        'This PC did not take the request that makes the blue screen offer the key by itself. On the first start choose “Enroll key from disk”, the disk of Hades, the file HADES-SB.CER, then “Continue”, “Yes” and “Reboot”. No code is asked for.': 'Este PC no ha aceptado la petición que hace que la pantalla azul ofrezca la llave sola. En el primer arranque elige «Enroll key from disk», el disco de Hades, el archivo HADES-SB.CER, y después «Continue», «Yes» y «Reboot». No se pide código.',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Este PC conoce la unidad: cuando arranque con Secure Boot, comprobará que es esta unidad, sin preguntar.',
         'This program is for Linux.': 'Este programa es para Linux.',
         'Unmounted {0}.': 'Desmontado {0}.',
         'Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker). The first start makes the storage as large as the drive.': 'Desconecta la unidad y arranca el PC desde ella (el menú de arranque del PC: F8, F11, F12 o Esc, según el fabricante). El primer arranque hace el almacenamiento tan grande como la unidad.',
@@ -3999,8 +7366,11 @@ TEXTS = {
         'Use {0}? (yes/no)': '¿Usar {0}? (sí/no)',
         'VERSION': 'VERSIÓN',
         'What GitHub gave is NOT signed by LibreELEC Hades, and nothing is downloaded: {0}': 'Lo que dio GitHub NO está firmado por LibreELEC Hades, y no se descarga nada: {0}',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Lo que escribe en el firmware de este PC, una vez, al terminar: una petición de 1 KB más o menos para que el programa de arranque de Hades (shim) ofrezca esa clave al arrancar Hades la próxima vez, y la entrada de esta unidad en la lista de las unidades de Hades que arranca este PC (HadesDrives), para que la reconozca en su primer arranque. Nada más: no cambia las listas de Secure Boot del PC (db, KEK, PK, dbx), el orden de arranque ni el arranque de otro sistema, y no deja nada en marcha.',
         'What was read back does NOT match the image: the drive may be failing. Do not use it; write it again, or use another drive.': 'Lo que se leyó de vuelta NO coincide con la imagen: puede que la unidad esté fallando. No la uses; vuelve a escribirla o usa otra unidad.',
         'What was read back from the drive does NOT match the file: the drive may be failing. Nothing was left.': 'Lo que se leyó de vuelta de la unidad NO coincide con el archivo: puede que esté fallando. No se dejó nada.',
+        'When it starts with Secure Boot, the boot program of Hades (it comes from Debian 13) updates, in the firmware, a list that blocks old Linux boot loaders with known faults (from before February 2025). If this PC has another Linux with Secure Boot that has not been updated since then, update it first. Windows is not affected.': 'Al arrancar con Secure Boot, el arranque de Hades (que viene de Debian 13) actualiza en el firmware una lista que bloquea cargadores de Linux antiguos con fallos conocidos (de antes de febrero de 2025). Si este PC tiene otro Linux con Secure Boot sin actualizar desde entonces, actualízalo antes. A Windows no le afecta.',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': 'Con --secure-boot la actualización necesita a su lado la prueba firmada de su versión (SHA256SUMS y su firma, o lo que «download» guarda con ella): LibreELEC Hades con Secure Boot no instala nada más por sí solo. No se copió nada.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics as the image has it ({0} and {1} places, 8 of each expected): the system turns it on from the start after the first one.': 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y la línea del kernel del diagnóstico como la tiene la imagen ({0} y {1} sitios, 8 de cada uno esperados): el sistema la enciende desde el arranque siguiente al primero.',
         'With the diagnostics on: the file DIAG-ON.TXT, and the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very first start.': 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y la línea del kernel del diagnóstico en sus 8 entradas (initcall_debug=1 log_buf_len=1M), desde el primer arranque.',
         'Writes an image to a USB drive or a memory card (it erases it); --diagnostics: with the diagnostics on.': 'Escribe una imagen en una unidad USB o una tarjeta de memoria (la borra); --diagnostics: con el diagnóstico encendido.',
@@ -4014,6 +7384,7 @@ TEXTS = {
         '{0} cannot be mounted: {1}': 'No se puede montar {0}: {1}',
         '{0} cannot be opened for itself alone ({1}): something still uses it. Nothing was written.': 'No se puede abrir {0} en exclusiva ({1}): algo la sigue usando. No se escribió nada.',
         '{0} cannot be read as an image: {1}': '{0} no se puede leer como imagen: {1}',
+        '{0} cannot be read: {1}': 'No se puede leer {0}: {1}',
         '{0} cannot be unmounted: {1}': 'No se puede desmontar {0}: {1}',
         '{0} cannot be updated. {1}': 'No se puede actualizar {0}. {1}',
         '{0} cannot be written. {1}': 'No se puede escribir en {0}. {1}',
@@ -4036,30 +7407,199 @@ TEXTS = {
         '{0}: {1}': '{0}: {1}',
     },
     'de': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: für ein LibreELEC Hades, das mit Secure Boot startet: Sein Schlüssel und sein Zertifikat werden geprüft, der signierte Nachweis des Updates ist erforderlich, und dieser PC lernt das Laufwerk kennen. Secure Boot wird damit nicht eingeschaltet: Dafür muss seine Systempartition neu geschrieben werden, und das tut hier nur „write“.',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Es startet mit Secure Boot, mit einem Schlüssel dieses PCs, der hier erstellt und nur im Speicher des Laufwerks aufbewahrt wird (dafür wird das Programm openssl benötigt).',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot ist auf diesem PC gerade ausgeschaltet: Schalten Sie es im BIOS ein, um LibreELEC Hades damit zu starten.',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot benötigt das Programm openssl, das dieses System nicht hat: Installieren Sie es (das Paket openssl) und führen Sie dies erneut aus, oder schreiben Sie ohne --secure-boot. Es wurde nichts geschrieben.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Der Schlüssel für Secure Boot konnte nicht erstellt werden ({0}). Es wurde nichts geschrieben.',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': 'Der Schlüssel, den dieses LibreELEC Hades aufbewahrt, ist nicht der seines Zertifikats ({0}). Es wurde nichts geändert. Aktualisieren Sie es aus LibreELEC Hades heraus.',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'Das LibreELEC Hades auf diesem Laufwerk hat ein Secure-Boot-Zertifikat, aber sein Schlüssel ist nicht mehr in seinem Speicher, und seine Updates können nicht signiert werden. Schreiben Sie das Abbild mit --secure-boot (das Laufwerk wird gelöscht), oder verwenden Sie das Installationsprogramm für Windows, das ihm einen neuen Schlüssel erstellen kann. Es wurde nichts geändert.',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Dieses LibreELEC Hades startet nicht mit Secure Boot, und ein Update schaltet es nicht ein (dafür muss seine Systempartition neu geschrieben werden). Schreiben Sie das Abbild mit --secure-boot (das Laufwerk wird gelöscht), oder verwenden Sie das Installationsprogramm für Windows. Es wurde nichts geändert.',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Dieser PC konnte das Laufwerk nicht kennenlernen: Wenn es mit Secure Boot startet, fragt es möglicherweise am Computer nach, bevor es weitermacht.',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Dieser PC kennt das Laufwerk: Wenn es mit Secure Boot startet, weist es ohne Nachfrage nach, dass es dieses Laufwerk ist.',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Was es in die Firmware dieses PCs schreibt, einmalig, wenn es fertig ist: eine Anforderung von etwa 1 KB an das Boot-Programm von Hades (shim), diesen Schlüssel beim nächsten Start von Hades anzubieten, und den Eintrag dieses Laufwerks in der Liste der Hades-Laufwerke, die dieser PC startet (HadesDrives), damit er das Laufwerk bei seinem ersten Start erkennt. Sonst nichts: Es ändert weder die Secure-Boot-Listen des PCs (db, KEK, PK, dbx) noch die Startreihenfolge oder den Start eines anderen Systems, und nichts davon bleibt laufend.',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': 'Mit --secure-boot braucht das Update den signierten Nachweis seiner Version daneben (SHA256SUMS und seine Signatur, oder was „download“ damit aufbewahrt): LibreELEC Hades mit Secure Boot installiert sonst nichts von selbst. Es wurde nichts kopiert.',
+        '{0} cannot be read: {1}': '{0} kann nicht gelesen werden: {1}',
     },
     'fr': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': "--secure-boot : pour un LibreELEC Hades qui démarre avec Secure Boot : sa clé et son certificat sont vérifiés, la preuve signée de la mise à jour est exigée, et ce PC apprend à reconnaître le lecteur. Cela n'active pas Secure Boot : il faudrait réécrire sa partition système, ce que seul « write » fait ici.",
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot : il démarre avec Secure Boot, avec une clé de ce PC créée ici et conservée uniquement dans le stockage du lecteur (le programme openssl est nécessaire).',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': "Secure Boot est désactivé sur ce PC pour l'instant : activez-le dans le BIOS pour démarrer LibreELEC Hades avec lui.",
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': "Secure Boot nécessite le programme openssl, que ce système n'a pas : installez-le (le paquet openssl) et relancez ceci, ou écrivez sans --secure-boot. Rien n'a été écrit.",
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': "La clé de Secure Boot n'a pas pu être créée ({0}). Rien n'a été écrit.",
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': "La clé que conserve ce LibreELEC Hades n'est pas celle de son certificat ({0}). Rien n'a été modifié. Mettez-le à jour depuis LibreELEC Hades.",
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': "Le LibreELEC Hades de ce lecteur a un certificat Secure Boot, mais sa clé n'est plus dans son stockage, et ses mises à jour ne peuvent pas être signées. Écrivez l'image avec --secure-boot (cela efface le lecteur), ou utilisez le programme d'installation pour Windows, qui peut lui créer une nouvelle clé. Rien n'a été modifié.",
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': "Ce LibreELEC Hades ne démarre pas avec Secure Boot, et une mise à jour ne l'active pas (il faudrait réécrire sa partition système). Écrivez l'image avec --secure-boot (cela efface le lecteur), ou utilisez le programme d'installation pour Windows. Rien n'a été modifié.",
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': "Ce PC n'a pas pu apprendre à reconnaître le lecteur : quand il démarrera avec Secure Boot, il pourra poser une question sur l'ordinateur avant de continuer.",
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': "Ce PC connaît le lecteur : quand il démarrera avec Secure Boot, il prouvera que c'est bien ce lecteur, sans rien demander.",
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': "Ce qu'il écrit dans le microprogramme de ce PC, une seule fois, à la fin : une demande d'environ 1 Ko pour que le programme de démarrage de Hades (shim) propose cette clé au prochain démarrage de Hades, et l'entrée de ce lecteur dans la liste des lecteurs Hades que ce PC démarre (HadesDrives), pour qu'il reconnaisse le lecteur à son premier démarrage. Rien d'autre : il ne modifie pas les listes Secure Boot du PC (db, KEK, PK, dbx), l'ordre de démarrage ni le démarrage d'un autre système, et rien de lui ne reste en cours d'exécution.",
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': "Avec --secure-boot, la mise à jour a besoin de la preuve signée de sa version à côté d'elle (SHA256SUMS et sa signature, ou ce que « download » conserve avec elle) : LibreELEC Hades avec Secure Boot n'installe rien d'autre tout seul. Rien n'a été copié.",
+        '{0} cannot be read: {1}': '{0} ne peut pas être lu : {1}',
     },
     'it': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': "--secure-boot: per un LibreELEC Hades che si avvia con Secure Boot: vengono verificati la sua chiave e il suo certificato, è richiesta la prova firmata dell'aggiornamento e questo PC impara a riconoscere l'unità. Non attiva Secure Boot: per farlo bisogna riscrivere la sua partizione di sistema, cosa che qui fa solo «write».",
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': "--secure-boot: si avvia con Secure Boot, con una chiave di questo PC creata qui e conservata solo nell'archivio dell'unità (serve il programma openssl).",
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot è disattivato su questo PC al momento: attivalo nel BIOS per avviare LibreELEC Hades con esso.',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot richiede il programma openssl, che questo sistema non ha: installalo (il pacchetto openssl) ed esegui di nuovo questo comando, oppure scrivi senza --secure-boot. Non è stato scritto nulla.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Non è stato possibile creare la chiave di Secure Boot ({0}). Non è stato scritto nulla.',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': "La chiave che questo LibreELEC Hades conserva non è quella del suo certificato ({0}). Non è stato modificato nulla. Aggiornalo dall'interno di LibreELEC Hades.",
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': "Il LibreELEC Hades di questa unità ha un certificato di Secure Boot, ma la sua chiave non è più nel suo archivio e i suoi aggiornamenti non possono essere firmati. Scrivi l'immagine con --secure-boot (cancella l'unità), oppure usa il programma di installazione per Windows, che può creargli una nuova chiave. Non è stato modificato nulla.",
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': "Questo LibreELEC Hades non si avvia con Secure Boot, e un aggiornamento non lo attiva (per farlo bisogna riscrivere la sua partizione di sistema). Scrivi l'immagine con --secure-boot (cancella l'unità), oppure usa il programma di installazione per Windows. Non è stato modificato nulla.",
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': "Non è stato possibile far riconoscere l'unità a questo PC: quando si avvierà con Secure Boot, potrebbe fare una domanda sul computer prima di proseguire.",
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': "Questo PC conosce l'unità: quando si avvierà con Secure Boot, dimostrerà di essere questa unità, senza chiedere nulla.",
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': "Ciò che scrive nel firmware di questo PC, una volta, quando finisce: una richiesta di circa 1 KB perché il programma di avvio di Hades (shim) proponga quella chiave al prossimo avvio di Hades, e la voce di questa unità nell'elenco delle unità di Hades che questo PC avvia (HadesDrives), perché riconosca l'unità al suo primo avvio. Nient'altro: non modifica gli elenchi di Secure Boot del PC (db, KEK, PK, dbx), l'ordine di avvio né l'avvio di un altro sistema, e nulla di esso resta in esecuzione.",
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': "Con --secure-boot l'aggiornamento ha bisogno accanto a sé della prova firmata della sua versione (SHA256SUMS e la sua firma, o ciò che «download» conserva con esso): LibreELEC Hades con Secure Boot non installa nient'altro da solo. Non è stato copiato nulla.",
+        '{0} cannot be read: {1}': 'Impossibile leggere {0}: {1}',
     },
     'pt_br': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: para um LibreELEC Hades que inicia com o Secure Boot: a chave e o certificado dele são verificados, a prova assinada da atualização é exigida e este PC passa a conhecer a unidade. Isso não ativa o Secure Boot: para isso é preciso gravar de novo a partição do sistema dele, o que aqui só o "write" faz.',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: ele inicia com o Secure Boot, com uma chave deste PC que é criada aqui e guardada só no armazenamento da unidade (é preciso o programa openssl).',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'O Secure Boot está desativado neste PC agora: ative-o no BIOS para iniciar o LibreELEC Hades com ele.',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'O Secure Boot precisa do programa openssl, que este sistema não tem: instale-o (o pacote openssl) e execute isto de novo, ou grave sem --secure-boot. Nada foi gravado.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Não foi possível criar a chave do Secure Boot ({0}). Nada foi gravado.',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': 'A chave que este LibreELEC Hades guarda não é a do certificado dele ({0}). Nada foi alterado. Atualize-o de dentro do LibreELEC Hades.',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'O LibreELEC Hades desta unidade tem um certificado do Secure Boot, mas a chave dele não está mais no armazenamento, e as atualizações dele não podem ser assinadas. Grave a imagem com --secure-boot (isso apaga a unidade) ou use o instalador para Windows, que pode criar uma chave nova para ele. Nada foi alterado.',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Este LibreELEC Hades não inicia com o Secure Boot, e uma atualização não o ativa (para isso é preciso gravar de novo a partição do sistema dele). Grave a imagem com --secure-boot (isso apaga a unidade) ou use o instalador para Windows. Nada foi alterado.',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Não foi possível apresentar a unidade a este PC: quando ela iniciar com o Secure Boot, talvez faça uma pergunta no computador antes de continuar.',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Este PC conhece a unidade: quando ela iniciar com o Secure Boot, vai provar que é esta unidade, sem perguntar nada.',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'O que ele grava no firmware deste PC, uma vez, ao terminar: uma solicitação de cerca de 1 KB para o programa de inicialização do Hades (shim) oferecer essa chave na próxima inicialização do Hades, e a entrada desta unidade na lista das unidades do Hades que este PC inicia (HadesDrives), para que ele reconheça a unidade na primeira inicialização. Nada mais: ele não altera as listas do Secure Boot do PC (db, KEK, PK, dbx), a ordem de inicialização nem a inicialização de outro sistema, e nada dele continua em execução.',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': 'Com --secure-boot, a atualização precisa ter ao lado a prova assinada da versão dela (SHA256SUMS e a assinatura, ou o que o "download" guarda com ela): o LibreELEC Hades com o Secure Boot não instala mais nada sozinho. Nada foi copiado.',
+        '{0} cannot be read: {1}': 'Não é possível ler {0}: {1}',
     },
     'pt_pt': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: para um LibreELEC Hades que arranca com o Secure Boot: a chave e o certificado dele são verificados, a prova assinada da atualização é exigida e este PC fica a conhecer a unidade. Não ativa o Secure Boot: para isso é preciso voltar a gravar a partição do sistema dele, e aqui só o "write" o faz.',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: arranca com o Secure Boot, com uma chave deste PC que é criada aqui e guardada só no armazenamento da unidade (é preciso o programa openssl).',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'O Secure Boot está desativado neste PC neste momento: ative-o na BIOS para arrancar o LibreELEC Hades com ele.',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'O Secure Boot precisa do programa openssl, que este sistema não tem: instale-o (o pacote openssl) e volte a executar isto, ou grave sem --secure-boot. Não foi gravado nada.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Não foi possível criar a chave do Secure Boot ({0}). Não foi gravado nada.',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': 'A chave que este LibreELEC Hades guarda não é a do certificado dele ({0}). Não foi alterado nada. Atualize-o a partir de dentro do LibreELEC Hades.',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'O LibreELEC Hades desta unidade tem um certificado do Secure Boot, mas a chave dele já não está no armazenamento, e as atualizações dele não podem ser assinadas. Grave a imagem com --secure-boot (apaga a unidade) ou utilize o instalador para Windows, que lhe pode criar uma chave nova. Não foi alterado nada.',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Este LibreELEC Hades não arranca com o Secure Boot, e uma atualização não o ativa (para isso é preciso voltar a gravar a partição do sistema dele). Grave a imagem com --secure-boot (apaga a unidade) ou utilize o instalador para Windows. Não foi alterado nada.',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Não foi possível dar a conhecer a unidade a este PC: quando arrancar com o Secure Boot, pode fazer uma pergunta no computador antes de continuar.',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Este PC conhece a unidade: quando arrancar com o Secure Boot, prova que é esta unidade, sem perguntar nada.',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'O que escreve no firmware deste PC, uma vez, quando acaba: um pedido de cerca de 1 KB para o programa de arranque do Hades (shim) oferecer essa chave no próximo arranque do Hades, e a entrada desta unidade na lista das unidades do Hades que este PC arranca (HadesDrives), para que reconheça a unidade no primeiro arranque. Nada mais: não altera as listas do Secure Boot do PC (db, KEK, PK, dbx), a ordem de arranque nem o arranque de outro sistema, e nada dele fica em execução.',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': 'Com --secure-boot, a atualização precisa de ter ao lado a prova assinada da versão dela (SHA256SUMS e a assinatura, ou o que o "download" guarda com ela): o LibreELEC Hades com o Secure Boot não instala mais nada sozinho. Não foi copiado nada.',
+        '{0} cannot be read: {1}': 'Não é possível ler {0}: {1}',
     },
     'nl': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: voor een LibreELEC Hades dat met Secure Boot start: de sleutel en het certificaat worden gecontroleerd, het ondertekende bewijs van de update is vereist en deze pc leert het station kennen. Secure Boot wordt hiermee niet ingeschakeld: daarvoor moet de systeempartitie opnieuw worden geschreven, en dat doet hier alleen "write".',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: het start met Secure Boot, met een sleutel van deze pc die hier wordt gemaakt en alleen in de opslag van het station wordt bewaard (hiervoor is het programma openssl nodig).',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot staat op deze pc nu uit: schakel het in het BIOS in om LibreELEC Hades ermee te starten.',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot heeft het programma openssl nodig, dat dit systeem niet heeft: installeer het (het pakket openssl) en voer dit opnieuw uit, of schrijf zonder --secure-boot. Er is niets geschreven.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'De sleutel voor Secure Boot kon niet worden gemaakt ({0}). Er is niets geschreven.',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': 'De sleutel die deze LibreELEC Hades bewaart, is niet die van het certificaat ({0}). Er is niets gewijzigd. Werk het bij vanuit LibreELEC Hades zelf.',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'De LibreELEC Hades op dit station heeft een Secure Boot-certificaat, maar de sleutel staat niet meer in de opslag, en de updates kunnen niet worden ondertekend. Schrijf het image met --secure-boot (dit wist het station), of gebruik het installatieprogramma voor Windows, dat er een nieuwe sleutel voor kan maken. Er is niets gewijzigd.',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Deze LibreELEC Hades start niet met Secure Boot, en een update schakelt het niet in (daarvoor moet de systeempartitie opnieuw worden geschreven). Schrijf het image met --secure-boot (dit wist het station), of gebruik het installatieprogramma voor Windows. Er is niets gewijzigd.',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Deze pc kon het station niet leren kennen: als het met Secure Boot start, kan het op de computer iets vragen voordat het verdergaat.',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Deze pc kent het station: als het met Secure Boot start, bewijst het zonder te vragen dat het dit station is.',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Wat het in de firmware van deze pc schrijft, eenmalig, als het klaar is: een verzoek van ongeveer 1 KB voor het opstartprogramma van Hades (shim) om die sleutel bij de volgende start van Hades aan te bieden, en de vermelding van dit station in de lijst van Hades-stations die deze pc start (HadesDrives), zodat het station bij de eerste start wordt herkend. Verder niets: het wijzigt de Secure Boot-lijsten van de pc (db, KEK, PK, dbx), de opstartvolgorde of de start van een ander systeem niet, en er blijft niets van actief.',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': 'Met --secure-boot heeft de update het ondertekende bewijs van de release ernaast nodig (SHA256SUMS en de handtekening ervan, of wat "download" erbij bewaart): LibreELEC Hades met Secure Boot installeert verder niets uit zichzelf. Er is niets gekopieerd.',
+        '{0} cannot be read: {1}': '{0} kan niet worden gelezen: {1}',
     },
     'pl': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: dla LibreELEC Hades uruchamianego z Secure Boot: sprawdzany jest jego klucz i certyfikat, wymagany jest podpisany dowód aktualizacji, a ten komputer poznaje napęd. Nie włącza to Secure Boot: do tego trzeba ponownie zapisać jego partycję systemową, a tutaj robi to tylko „write”.',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: uruchamia się z Secure Boot, z kluczem tego komputera, który jest tworzony tutaj i przechowywany tylko w magazynie napędu (wymaga to programu openssl).',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot jest teraz wyłączony na tym komputerze: włącz go w BIOS, aby uruchomić z nim LibreELEC Hades.',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot wymaga programu openssl, którego ten system nie ma: zainstaluj go (pakiet openssl) i uruchom to ponownie albo zapisz bez --secure-boot. Nic nie zostało zapisane.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Nie udało się utworzyć klucza Secure Boot ({0}). Nic nie zostało zapisane.',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': 'Klucz, który przechowuje ten LibreELEC Hades, nie jest kluczem jego certyfikatu ({0}). Nic nie zostało zmienione. Zaktualizuj go z poziomu LibreELEC Hades.',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'LibreELEC Hades na tym napędzie ma certyfikat Secure Boot, ale jego klucza nie ma już w magazynie i jego aktualizacji nie można podpisać. Zapisz obraz z --secure-boot (wymaże to napęd) albo użyj instalatora dla Windows, który może utworzyć mu nowy klucz. Nic nie zostało zmienione.',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Ten LibreELEC Hades nie uruchamia się z Secure Boot, a aktualizacja go nie włącza (do tego trzeba ponownie zapisać jego partycję systemową). Zapisz obraz z --secure-boot (wymaże to napęd) albo użyj instalatora dla Windows. Nic nie zostało zmienione.',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Nie udało się przedstawić napędu temu komputerowi: gdy uruchomi się z Secure Boot, może zadać pytanie na komputerze, zanim przejdzie dalej.',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Ten komputer zna napęd: gdy uruchomi się z Secure Boot, udowodni, że to ten napęd, bez pytania.',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Co zapisuje w oprogramowaniu układowym tego komputera, jednorazowo, na końcu: żądanie o rozmiarze około 1 KB, aby program rozruchowy Hades (shim) zaoferował ten klucz przy następnym uruchomieniu Hades, oraz wpis tego napędu na liście napędów Hades, które uruchamia ten komputer (HadesDrives), aby rozpoznał napęd przy jego pierwszym uruchomieniu. Nic poza tym: nie zmienia list Secure Boot komputera (db, KEK, PK, dbx), kolejności rozruchu ani startu innego systemu, i nic z tego nie pozostaje uruchomione.',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': 'Z --secure-boot aktualizacja potrzebuje obok siebie podpisanego dowodu swojej wersji (SHA256SUMS i jego podpisu albo tego, co „download” przechowuje razem z nią): LibreELEC Hades z Secure Boot nie instaluje sam niczego innego. Nic nie zostało skopiowane.',
+        '{0} cannot be read: {1}': 'Nie można odczytać {0}: {1}',
     },
     'ru': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: для LibreELEC Hades, который запускается с Secure Boot: проверяются его ключ и сертификат, требуется подписанное подтверждение обновления, и этот компьютер узнаёт накопитель. Secure Boot это не включает: для этого нужно заново записать его системный раздел, а здесь это делает только «write».',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: он запускается с Secure Boot, с ключом этого компьютера, который создаётся здесь и хранится только в хранилище накопителя (для этого нужна программа openssl).',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'Secure Boot сейчас выключен на этом компьютере: включите его в BIOS, чтобы запускать LibreELEC Hades с ним.',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Для Secure Boot нужна программа openssl, которой нет в этой системе: установите её (пакет openssl) и запустите это снова или запишите без --secure-boot. Ничего не записано.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Не удалось создать ключ Secure Boot ({0}). Ничего не записано.',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': 'Ключ, который хранит этот LibreELEC Hades, — не ключ его сертификата ({0}). Ничего не изменено. Обновите его изнутри LibreELEC Hades.',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'У LibreELEC Hades на этом накопителе есть сертификат Secure Boot, но его ключа больше нет в хранилище, и его обновления нельзя подписать. Запишите образ с --secure-boot (это сотрёт накопитель) или воспользуйтесь установщиком для Windows, который может создать ему новый ключ. Ничего не изменено.',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Этот LibreELEC Hades не запускается с Secure Boot, и обновление его не включает (для этого нужно заново записать его системный раздел). Запишите образ с --secure-boot (это сотрёт накопитель) или воспользуйтесь установщиком для Windows. Ничего не изменено.',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Не удалось сообщить этому компьютеру о накопителе: при запуске с Secure Boot он может задать вопрос на компьютере, прежде чем продолжить.',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Этот компьютер знает накопитель: при запуске с Secure Boot он без вопросов докажет, что это именно этот накопитель.',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': 'Что он записывает в микропрограмму этого компьютера, один раз, по завершении: запрос размером около 1 КБ, чтобы загрузчик Hades (shim) предложил этот ключ при следующем запуске Hades, и запись об этом накопителе в списке накопителей Hades, которые запускает этот компьютер (HadesDrives), чтобы он узнал накопитель при первом запуске. Больше ничего: он не меняет списки Secure Boot компьютера (db, KEK, PK, dbx), порядок загрузки или запуск другой системы, и ничего из него не остаётся работать.',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': 'С --secure-boot обновлению нужно подписанное подтверждение его выпуска рядом с ним (SHA256SUMS и его подпись или то, что «download» хранит вместе с ним): LibreELEC Hades с Secure Boot больше ничего не устанавливает сам. Ничего не скопировано.',
+        '{0} cannot be read: {1}': 'Не удаётся прочитать {0}: {1}',
     },
     'tr': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: Secure Boot ile başlayan bir LibreELEC Hades için: anahtarı ve sertifikası denetlenir, güncellemenin imzalı kanıtı istenir ve bu bilgisayar sürücüyü tanır. Secure Boot\'u açmaz: bunun için sistem bölümünün yeniden yazılması gerekir ve bunu burada yalnızca "write" yapar.',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot ile, burada oluşturulan ve yalnızca sürücünün deposunda saklanan bu bilgisayara ait bir anahtarla başlar (openssl programı gerekir).',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': "Secure Boot şu anda bu bilgisayarda kapalı: LibreELEC Hades'i onunla başlatmak için BIOS'ta açın.",
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot için bu sistemde olmayan openssl programı gerekir: onu yükleyin (openssl paketi) ve bunu yeniden çalıştırın ya da --secure-boot olmadan yazın. Hiçbir şey yazılmadı.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Secure Boot anahtarı oluşturulamadı ({0}). Hiçbir şey yazılmadı.',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': "Bu LibreELEC Hades'in sakladığı anahtar, sertifikasının anahtarı değil ({0}). Hiçbir şey değiştirilmedi. Onu LibreELEC Hades'in içinden güncelleyin.",
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': "Bu sürücüdeki LibreELEC Hades'in bir Secure Boot sertifikası var, ancak anahtarı artık deposunda değil ve güncellemeleri imzalanamıyor. Görüntüyü --secure-boot ile yazın (sürücüyü siler) ya da ona yeni bir anahtar oluşturabilen Windows yükleyicisini kullanın. Hiçbir şey değiştirilmedi.",
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'Bu LibreELEC Hades Secure Boot ile başlamıyor ve bir güncelleme onu açmaz (bunun için sistem bölümünün yeniden yazılması gerekir). Görüntüyü --secure-boot ile yazın (sürücüyü siler) ya da Windows yükleyicisini kullanın. Hiçbir şey değiştirilmedi.',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'Sürücü bu bilgisayara tanıtılamadı: Secure Boot ile başladığında, devam etmeden önce bilgisayarda bir soru sorabilir.',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'Bu bilgisayar sürücüyü tanıyor: Secure Boot ile başladığında, sormadan bu sürücü olduğunu kanıtlar.',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': "Bitince bu bilgisayarın bellenimine bir kez yazdığı şey: Hades'in önyükleme programının (shim) bu anahtarı Hades'in bir sonraki başlatılışında sunması için yaklaşık 1 KB'lık bir istek ve bu sürücünün, bu bilgisayarın başlattığı Hades sürücüleri listesindeki kaydı (HadesDrives); böylece sürücüyü ilk başlatılışında tanır. Başka hiçbir şey: bilgisayarın Secure Boot listelerini (db, KEK, PK, dbx), önyükleme sırasını veya başka bir sistemin başlatılmasını değiştirmez ve hiçbir parçası çalışır durumda kalmaz.",
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': '--secure-boot ile güncellemenin yanında sürümünün imzalı kanıtı bulunmalıdır (SHA256SUMS ve imzası ya da "download" komutunun onunla birlikte sakladığı şey): Secure Boot ile LibreELEC Hades kendiliğinden başka hiçbir şey yüklemez. Hiçbir şey kopyalanmadı.',
+        '{0} cannot be read: {1}': '{0} okunamıyor: {1}',
     },
     'zh_cn': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot：用于以 Secure Boot 启动的 LibreELEC Hades：会检查它的密钥和证书，要求提供更新的已签名证明，并让这台电脑认识该驱动器。它不会开启 Secure Boot：那需要重新写入它的系统分区，而在这里只有“write”会这样做。',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot：以 Secure Boot 启动，使用这台电脑的密钥，该密钥在此生成，只保存在驱动器的存储中（需要 openssl 程序）。',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': '这台电脑目前已关闭 Secure Boot：请在 BIOS 中开启它，才能以它启动 LibreELEC Hades。',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot 需要 openssl 程序，而此系统没有：请安装它（openssl 软件包）后重新运行，或者不带 --secure-boot 写入。未写入任何内容。',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': '无法生成 Secure Boot 的密钥（{0}）。未写入任何内容。',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': '此 LibreELEC Hades 保存的密钥与其证书的密钥不一致（{0}）。未做任何更改。请从 LibreELEC Hades 内部更新它。',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': '此驱动器上的 LibreELEC Hades 有 Secure Boot 证书，但它的密钥已不在其存储中，因此无法为它的更新签名。请用 --secure-boot 写入镜像（会清除驱动器），或者使用 Windows 版安装程序，它可以为其生成新密钥。未做任何更改。',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': '此 LibreELEC Hades 不以 Secure Boot 启动，而更新不会开启它（那需要重新写入它的系统分区）。请用 --secure-boot 写入镜像（会清除驱动器），或者使用 Windows 版安装程序。未做任何更改。',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': '无法让这台电脑认识该驱动器：以 Secure Boot 启动时，它可能会先在电脑上询问，然后才继续。',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': '这台电脑认识该驱动器：以 Secure Boot 启动时，它会证明自己就是这个驱动器，无需询问。',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '它在完成时会向这台电脑的固件写入一次的内容：一个约 1 KB 的请求，要求 Hades 的引导程序（shim）在 Hades 下次启动时提供该密钥；以及此驱动器在这台电脑所启动的 Hades 驱动器列表（HadesDrives）中的条目，以便在首次启动时认出该驱动器。仅此而已：它不会更改电脑的 Secure Boot 列表（db、KEK、PK、dbx）、启动顺序或其他系统的启动，也不会有任何东西继续运行。',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': '使用 --secure-boot 时，更新旁边需要有其版本的已签名证明（SHA256SUMS 及其签名，或“download”随之保存的内容）：启用 Secure Boot 的 LibreELEC Hades 不会自行安装其他任何东西。未复制任何内容。',
+        '{0} cannot be read: {1}': '无法读取 {0}：{1}',
     },
     'zh_tw': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot：用於以 Secure Boot 啟動的 LibreELEC Hades：會檢查它的金鑰和憑證，要求提供更新的已簽署證明，並讓這台電腦認識該磁碟機。它不會開啟 Secure Boot：那需要重新寫入它的系統磁碟分割，而在這裡只有「write」會這樣做。',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot：以 Secure Boot 啟動，使用這台電腦的金鑰，該金鑰在此產生，只保存在磁碟機的儲存空間中（需要 openssl 程式）。',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': '這台電腦目前已關閉 Secure Boot：請在 BIOS 中開啟它，才能以它啟動 LibreELEC Hades。',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot 需要 openssl 程式，而此系統沒有：請安裝它（openssl 套件）後重新執行，或不加 --secure-boot 寫入。未寫入任何內容。',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': '無法產生 Secure Boot 的金鑰（{0}）。未寫入任何內容。',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': '此 LibreELEC Hades 保存的金鑰與其憑證的金鑰不一致（{0}）。未做任何變更。請從 LibreELEC Hades 內部更新它。',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': '此磁碟機上的 LibreELEC Hades 有 Secure Boot 憑證，但它的金鑰已不在其儲存空間中，因此無法為它的更新簽署。請用 --secure-boot 寫入映像檔（會清除磁碟機），或使用 Windows 版安裝程式，它可以為其產生新金鑰。未做任何變更。',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': '此 LibreELEC Hades 不以 Secure Boot 啟動，而更新不會開啟它（那需要重新寫入它的系統磁碟分割）。請用 --secure-boot 寫入映像檔（會清除磁碟機），或使用 Windows 版安裝程式。未做任何變更。',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': '無法讓這台電腦認識該磁碟機：以 Secure Boot 啟動時，它可能會先在電腦上詢問，然後才繼續。',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': '這台電腦認識該磁碟機：以 Secure Boot 啟動時，它會證明自己就是這個磁碟機，無需詢問。',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '它在完成時會向這台電腦的韌體寫入一次的內容：一個約 1 KB 的要求，請 Hades 的開機程式（shim）在 Hades 下次啟動時提供該金鑰；以及此磁碟機在這台電腦所啟動的 Hades 磁碟機清單（HadesDrives）中的項目，以便在第一次啟動時認出該磁碟機。僅此而已：它不會變更電腦的 Secure Boot 清單（db、KEK、PK、dbx）、開機順序或其他系統的啟動，也不會有任何東西繼續執行。',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': '使用 --secure-boot 時，更新旁邊需要有其版本的已簽署證明（SHA256SUMS 及其簽章，或「download」隨之保存的內容）：啟用 Secure Boot 的 LibreELEC Hades 不會自行安裝其他任何東西。未複製任何內容。',
+        '{0} cannot be read: {1}': '無法讀取 {0}：{1}',
     },
     'ja': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: Secure Boot で起動する LibreELEC Hades 用です。キーと証明書を確認し、更新の署名済みの証明を必須とし、この PC にドライブを認識させます。Secure Boot はオンになりません。それにはシステム パーティションを書き直す必要があり、ここでそれを行うのは「write」だけです。',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot で起動します。この PC のキーを使います。キーはここで作成され、ドライブのストレージにのみ保存されます（openssl プログラムが必要です）。',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': 'この PC では現在 Secure Boot がオフです。Secure Boot で LibreELEC Hades を起動するには、BIOS でオンにしてください。',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot には openssl プログラムが必要ですが、このシステムにはありません。インストール（openssl パッケージ）してからもう一度実行するか、--secure-boot なしで書き込んでください。何も書き込まれていません。',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Secure Boot のキーを作成できませんでした（{0}）。何も書き込まれていません。',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': 'この LibreELEC Hades が保持しているキーは、その証明書のキーではありません（{0}）。何も変更されていません。LibreELEC Hades の中から更新してください。',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': 'このドライブの LibreELEC Hades には Secure Boot の証明書がありますが、そのキーがストレージにもうないため、更新に署名できません。--secure-boot を付けてイメージを書き込む（ドライブは消去されます）か、新しいキーを作成できる Windows 用インストーラーを使ってください。何も変更されていません。',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': 'この LibreELEC Hades は Secure Boot で起動せず、更新でもオンになりません（それにはシステム パーティションを書き直す必要があります）。--secure-boot を付けてイメージを書き込む（ドライブは消去されます）か、Windows 用インストーラーを使ってください。何も変更されていません。',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': 'この PC にドライブを認識させることができませんでした。Secure Boot で起動したとき、続行する前にコンピューターで確認を求める場合があります。',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': 'この PC はドライブを認識しています。Secure Boot で起動したとき、確認なしでこのドライブであることを証明します。',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '完了時に、この PC のファームウェアに 1 回だけ書き込む内容: Hades の次回の起動時に、Hades のブートプログラム（shim）がそのキーを提示するようにする約 1 KB の依頼と、この PC が起動する Hades のドライブの一覧（HadesDrives）へのこのドライブの項目です。これにより、初回の起動時にドライブを認識します。それ以外は何もしません。PC の Secure Boot の一覧（db、KEK、PK、dbx）、起動順序、ほかのシステムの起動は変更せず、常駐するものもありません。',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': '--secure-boot を付けた場合、更新の隣にそのリリースの署名済みの証明（SHA256SUMS とその署名、または「download」が一緒に保存するもの）が必要です。Secure Boot の LibreELEC Hades は、それ以外のものを自動でインストールしません。何もコピーされていません。',
+        '{0} cannot be read: {1}': '{0} を読み取れません: {1}',
     },
     'ko': {
+        '--secure-boot: for a LibreELEC Hades that starts with Secure Boot: its key and its certificate are checked, the signed proof of the update is required, and this PC is told about the drive. It does not turn Secure Boot on: that needs its system partition written again, which only write does here.': '--secure-boot: Secure Boot로 시작하는 LibreELEC Hades용입니다. 키와 인증서를 확인하고, 업데이트의 서명된 증명을 요구하며, 이 PC가 드라이브를 알게 합니다. Secure Boot를 켜지는 않습니다. 그러려면 시스템 파티션을 다시 써야 하며, 여기서는 “write”만 그렇게 합니다.',
+        '--secure-boot: it starts with Secure Boot, with a key of this PC that is made here and kept only in the storage of the drive (this needs the program openssl).': '--secure-boot: Secure Boot로 시작하며, 여기서 만들어 드라이브의 저장소에만 보관하는 이 PC의 키를 사용합니다(openssl 프로그램이 필요합니다).',
+        'Secure Boot is off on this PC now: turn it on in the BIOS to start LibreELEC Hades with it.': '지금 이 PC에서 Secure Boot가 꺼져 있습니다. Secure Boot로 LibreELEC Hades를 시작하려면 BIOS에서 켜세요.',
+        'Secure Boot needs the program openssl, which this system does not have: install it (the package openssl) and run this again, or write without --secure-boot. Nothing was written.': 'Secure Boot에는 openssl 프로그램이 필요한데 이 시스템에는 없습니다. 설치(openssl 패키지)한 다음 다시 실행하거나, --secure-boot 없이 쓰세요. 아무것도 쓰지 않았습니다.',
+        'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Secure Boot 키를 만들 수 없었습니다({0}). 아무것도 쓰지 않았습니다.',
+        'The key that this LibreELEC Hades keeps is not the one of its certificate ({0}). Nothing was changed. Update it from inside LibreELEC Hades.': '이 LibreELEC Hades가 보관한 키가 해당 인증서의 키가 아닙니다({0}). 아무것도 변경하지 않았습니다. LibreELEC Hades 안에서 업데이트하세요.',
+        'The LibreELEC Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage, and its updates cannot be signed. Write the image with --secure-boot (it erases the drive), or use the installer for Windows, which can make it a new key. Nothing was changed.': '이 드라이브의 LibreELEC Hades에는 Secure Boot 인증서가 있지만, 그 키가 더 이상 저장소에 없어 업데이트에 서명할 수 없습니다. --secure-boot로 이미지를 쓰거나(드라이브가 지워집니다), 새 키를 만들어 줄 수 있는 Windows용 설치 프로그램을 사용하세요. 아무것도 변경하지 않았습니다.',
+        'This LibreELEC Hades does not start with Secure Boot, and an update does not turn it on (that needs its system partition written again). Write the image with --secure-boot (it erases the drive), or use the installer for Windows. Nothing was changed.': '이 LibreELEC Hades는 Secure Boot로 시작하지 않으며, 업데이트로는 켜지지 않습니다(그러려면 시스템 파티션을 다시 써야 합니다). --secure-boot로 이미지를 쓰거나(드라이브가 지워집니다), Windows용 설치 프로그램을 사용하세요. 아무것도 변경하지 않았습니다.',
+        'This PC could not be told about the drive: when it starts with Secure Boot, it may ask at the computer before it goes on.': '이 PC에 드라이브를 알릴 수 없었습니다. Secure Boot로 시작할 때 계속하기 전에 컴퓨터에서 물어볼 수 있습니다.',
+        'This PC knows the drive: when it starts with Secure Boot, it proves that it is this drive, without asking.': '이 PC는 드라이브를 알고 있습니다. Secure Boot로 시작할 때 묻지 않고 이 드라이브임을 증명합니다.',
+        'What it writes in the firmware of this PC, once, when it is done: a request of about 1 KB for the boot program of Hades (shim) to offer that key at the next start of Hades, and the entry of this drive in the list of the drives of Hades that this PC starts (HadesDrives), so that it knows the drive at its first start. Nothing else: it does not change the Secure Boot lists of the PC (db, KEK, PK, dbx), its boot order or the start of another system, and nothing of it stays running.': '완료될 때 이 PC의 펌웨어에 한 번 쓰는 내용: Hades의 다음 시작 때 Hades의 부팅 프로그램(shim)이 그 키를 제시하게 하는 약 1 KB의 요청과, 이 PC가 시작하는 Hades 드라이브 목록(HadesDrives)에 들어갈 이 드라이브의 항목입니다. 이 항목으로 첫 시작 때 드라이브를 알아봅니다. 그 외에는 아무것도 하지 않습니다. PC의 Secure Boot 목록(db, KEK, PK, dbx), 부팅 순서, 다른 시스템의 시작은 바꾸지 않으며, 계속 실행되는 것도 없습니다.',
+        'With --secure-boot the update needs the signed proof of its release next to it (SHA256SUMS and its signature, or what "download" keeps with it): LibreELEC Hades with Secure Boot installs nothing else by itself. Nothing was copied.': '--secure-boot를 쓰면 업데이트 옆에 해당 릴리스의 서명된 증명(SHA256SUMS와 그 서명, 또는 “download”가 함께 보관하는 것)이 있어야 합니다. Secure Boot를 쓰는 LibreELEC Hades는 그 밖의 것을 스스로 설치하지 않습니다. 아무것도 복사하지 않았습니다.',
+        '{0} cannot be read: {1}': '{0}을(를) 읽을 수 없습니다: {1}',
     },
 }
 # ---- end of TEXTS
