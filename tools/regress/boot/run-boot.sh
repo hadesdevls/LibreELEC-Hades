@@ -187,6 +187,18 @@
 #                where the init said the drive gets one (the file of the drive's secrets: a map and 16 places, all of
 #                it written over); the key slot of Secure Boot carried as before; each of its 9 mutations must fail a
 #                check
+#   sbrenew      (2.0) a new Secure Boot key for a computer whose key was made before 2.0: hades-sb-renew and the signer
+#                hades-sb-sign (packages/sysutils/hades-secureboot/scripts) with a stand-in for shim 16.1 and MokManager
+#                (sb_renew_test.py): enrolled, used, the old key deleted in each copy and each certificate of it; each
+#                refusal at the firmware, cancel, keep and retry; a power cut before each write and in the middle of a
+#                write of the slot; the files of a renewal gone, and put back from its record in the storage (never
+#                one that does not check with the key of the computer); the certificate byte for byte the installer's
+#                (tools/hades-installer/TestVectors.cs); each of its 27 mutations must fail a check. And what the init
+#                does with the key (sb_init_test.sh, with the busybox of the initramfs, in a user and mount namespace of
+#                its own): the signatures of an update made in a file system in memory, never in the storage, with the
+#                memory it needs or not at all; the request of the settings for a new key, read once, only in a start
+#                that is to be sealed, with the boot partition and the EFI variables writable only while it runs; each of
+#                its 20 mutations must fail a check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -197,7 +209,7 @@
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
-#                                                              fsresize
+#                                                              fsresize sbrenew
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1096,4 +1108,36 @@ stage_fsresize() {
   done
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize" "$@"
+# (2.0) a new Secure Boot key in place of one made before 2.0 (sb_renew_test.py) and what the init does with the key of
+# the computer (sb_init_test.sh), and their mutations
+stage_sbrenew() {
+  local bb L v m S=$RG_W/sbrenew T=$RG_W/le-sbrenew I=packages/sysutils/busybox/scripts/init
+  local P=packages/sysutils/hades-secureboot/scripts V=tools/hades-installer/TestVectors.cs
+  # (the busybox of the initramfs, which runs the init: it has fewer applets than the system's, and no rmdir)
+  bb=${REGRESS_LE_BUILD:-}/initramfs/usr/bin/busybox
+  rg_le_tree "$T" $P $V $I
+  if [ ! -x "$bb" ] || [ ! -f "$T/$P/hades-sb-renew" ] || [ ! -f "$T/$V" ] || [ ! -f "$T/$I" ]; then
+    rg_item sb-renew FAILED "no busybox of the initramfs, or no hades-sb-renew, TestVectors.cs or init at $REGRESS_LE_REF"
+    return 1
+  fi
+  rg_fresh $S
+  L=$RG_W/logs/sb-renew.log
+  rg_log "$L" python3 -I "$HERE/sb_renew_test.py" "$T/$P" "$T/$V" $S/renew
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item sb-renew "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in R1 R2 R3 R4 R5 R6 R7 R8 R9 R10 R11 R12 R13 R14 R15 R16 R17 R18 R19 R20 R21 R22 S1 S2 S3 S4 S5; do
+    if grep -a -q "^ok: mutation $m caught" "$L"; then rg_item sb-renew.mut.$m PASSED "it fails as it must"
+    else rg_item sb-renew.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+  L=$RG_W/logs/sb-init.log
+  rg_log "$L" bash "$HERE/sb_init_test.sh" "$bb" "$T/$I" "$T/$P/hades-sb-sign" $S/init
+  v=$(rg_pass "$L" '^sb-init: [1-9][0-9]* checks passed, 0 failed$' '^  FAIL |^MUTATION ')
+  rg_item sb-init "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(seq 1 20); do
+    if grep -a -q "^mutation I$m caught" "$L"; then rg_item sb-init.mut.I$m PASSED "$(grep -a -m1 "^mutation I$m caught" "$L" | cut -c1-150)"
+    else rg_item sb-init.mut.I$m FAILED "$(grep -a -m1 "MUTATION I$m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm $S "$T"
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew" "$@"
