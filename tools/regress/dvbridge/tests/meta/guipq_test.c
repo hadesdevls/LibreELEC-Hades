@@ -10,7 +10,14 @@
 // keep its bits. The shader with its exact conversion taken out (the LUTs alone, as the shader of 1.0 RC4 drew the
 // GUI; the runner makes it) is measured the same way and must be off by more than 2 codes, and mutations of the
 // shader of the tree must fail.
+// Also an SDR video expanded to HDR under the GUI (videoscreen.hadesdvsdrexpand, u_expand): the shader of the tree
+// with the curve of dvbridge_brighter_curve_of() (tools/dvbridge/dvbridge_gl_pack.h) for GUI whites of 100 and 300 %
+// on a display of 1000 cd/m2, both modes, against the exact conversion taken through the same curve in double
+// precision (the luma above the knee up by (T - S) u^2, the colour differences kept, never above T): within 0.5 codes,
+// the white at T, every grey up to the knee as without it, no component above T; and mutations of the curve fail.
 // Usage: guipq_test <the shader without its exact conversion> <shader of the tree> <vertex shader>
+#include "dvbridge_gl_pack.h"
+
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl32.h>
@@ -135,6 +142,22 @@ static double PQ(double L)
 }
 // the signal of an opaque GUI pixel: PQ at the white (10000 cd/m2 units), or HLG as the shader defines it (Kodi's
 // HLG GUI path: the white against 203 cd/m2 on the 1000 cd/m2 reference display, the inverse OOTF of gamma 1.2)
+// the curve of an SDR video expanded to HDR (u_expand: knee, white, top as PQ signals, the floats the shader is
+// given); top <= white: none, the GUI itself (the default of GuiCompositeShaderGLES)
+static float g_expand[3];
+static void Expand(double e[3])
+{
+  const double k = g_expand[0], s = g_expand[1], t = g_expand[2];
+  if (!(t > s))
+    return;
+  const double y = 0.2627 * e[0] + 0.6780 * e[1] + 0.0593 * e[2];
+  if (y <= k)
+    return;
+  const double u = fmin((y - k) / (s - k), 1.0), up = y >= s ? fmax(y, t) - y : (t - s) * u * u;
+  for (int c = 0; c < 3; c++)
+    e[c] = fmin(e[c] + up, t);
+}
+
 static void Exact(const uint8_t px[3], int hlg, double white, double out[3])
 {
   double lin[3], bt[3];
@@ -216,6 +239,7 @@ struct result
   double worstGot, worstExpected;
   long videoChanged;
   double grey[256]; // the 12-bit luma code of each grey, as the converted packer computes it
+  double mostComponent; // the largest component of an opaque GUI pixel
 };
 
 static int Run(struct gl* g, GLuint prog, int hlg, int whitePct, struct result* r)
@@ -245,6 +269,9 @@ static int Run(struct gl* g, GLuint prog, int hlg, int whitePct, struct result* 
     glUniform1f(peak, 203.0f * white / 10000.0f);
   if (hw >= 0)
     glUniform1f(hw, hlg ? white : 1.0f);
+  const GLint ex = glGetUniformLocation(prog, "u_expand");
+  if (ex >= 0)
+    glUniform3f(ex, g_expand[0], g_expand[1], g_expand[2]);
   glActiveTexture(GL_TEXTURE1);
   glBindTexture(GL_TEXTURE_2D, lutD);
   glActiveTexture(GL_TEXTURE2);
@@ -289,6 +316,8 @@ static int Run(struct gl* g, GLuint prog, int hlg, int whitePct, struct result* 
     }
     double e[3];
     Exact(t, hlg, white, e);
+    if (!hlg)
+      Expand(e);
     const double a = t[3] / 255.0, srcA = a * a;
     double most = 0;
     for (int c = 0; c < 3; c++)
@@ -310,6 +339,7 @@ static int Run(struct gl* g, GLuint prog, int hlg, int whitePct, struct result* 
           }
       }
       r->mostOpaque = fmax(r->mostOpaque, most);
+      r->mostComponent = fmax(r->mostComponent, fmax(o[0], fmax(o[1], o[2])));
       if (n < 256)
         r->grey[n] = 256.0 + 3504.0 * (0.2627 * o[0] + 0.6780 * o[1] + 0.0593 * o[2]);
     }
@@ -413,6 +443,112 @@ int main(int argc, char** argv)
                whites[w], before.mostOpaque);
       Check(before.mostOpaque > 2.0, what);
     }
+
+  // an SDR video expanded to HDR (u_expand): the curve of the bridge for the GUI's white on a display of 1000 cd/m2
+  // (PQ 3079), the average of the level 1 block of the GUI as dvbridge_graphics_range_of() has it
+  float expandCase[3] = {0, 0, 0};
+  for (int w = 1; w < 3; w++)
+    for (int mid = 0; mid <= 1; mid++)
+    {
+      const unsigned s = (unsigned)floor(PQ(203.0 * whites[w] / 100.0 / 10000.0) * 4095.0 + 0.5);
+      const unsigned smax = s > 2081 ? s : 2081;
+      unsigned avg = (7 + smax) / 2;
+      avg = avg < 819 ? 819 : avg > smax - 1 ? smax - 1 : avg;
+      unsigned k = 0, t = 0;
+      const char* why = dvbridge_brighter_curve_of(mid, s, avg, 3079, 4095, &k, &t);
+      char what[256];
+      snprintf(what, sizeof(what), "expanded, %d %%, %s: the bridge takes it up (%s)", whites[w],
+               mid ? "mid-tones" : "highlights", why ? why : "yes");
+      Check(why == NULL, what);
+      if (why)
+        continue;
+      struct result plain, r;
+      g_expand[0] = g_expand[1] = g_expand[2] = 0.0f;
+      const int ran0 = Run(&g, newP, 0, whites[w], &plain);
+      g_expand[0] = (float)k / 4095.0f;
+      g_expand[1] = (float)s / 4095.0f;
+      g_expand[2] = (float)t / 4095.0f;
+      // (the case of the mutations below: its white one code under the GUI's, so that the white of the GUI is past it
+      // and takes the branch "from S on, T" too)
+      if (w == 1 && mid)
+      {
+        memcpy(expandCase, g_expand, sizeof(expandCase));
+        expandCase[1] = (float)(s - 1) / 4095.0f;
+      }
+      const int ran = Run(&g, newP, 0, whites[w], &r);
+      Check(ran0 && ran, "drawn");
+      int same = 1;
+      for (int i = 0; i < 256; i++)
+        if (256.0 + 3504.0 * (k / 4095.0) - plain.grey[i] > 1.0)
+          same &= r.grey[i] == plain.grey[i];
+      const double whiteAt = 256.0 + 3504.0 * (t / 4095.0);
+      printf("expanded, PQ at %d %%, %-10s: knee %u, white %u, top %u: largest difference to the exact conversion "
+             "on the curve, opaque %.3f, coverage %.3f; white at luma %.2f (top %.2f); largest component %.2f codes; "
+             "picture pixels changed %ld\n",
+             whites[w], mid ? "mid-tones" : "highlights", k, s, t, r.mostOpaque, r.mostCoverage, r.grey[255], whiteAt,
+             r.mostComponent * 4095.0, r.videoChanged);
+      snprintf(what, sizeof(what),
+               "expanded, %d %%, %s: within 0.5 codes of the exact conversion on the curve (opaque %.3f, coverage "
+               "%.3f), no pixel of the picture without GUI changed",
+               whites[w], mid ? "mid-tones" : "highlights", r.mostOpaque, r.mostCoverage);
+      Check(r.mostOpaque <= 0.5 && r.mostCoverage <= 0.5 && r.videoChanged == 0, what);
+      snprintf(what, sizeof(what),
+               "expanded, %d %%, %s: the white at the top (luma %.2f, %.2f: at most 1.25 codes of 12-bit PQ below "
+               "it, its signal being up to half a code below the code of the GUI's white), every grey up to the knee "
+               "as without it, no component above the top (%.3f)",
+               whites[w], mid ? "mid-tones" : "highlights", r.grey[255], whiteAt, r.mostComponent * 4095.0);
+      Check(r.grey[255] <= whiteAt + 0.05 && r.grey[255] >= whiteAt - 1.25 * 3504.0 / 4095.0 && same &&
+                r.mostComponent * 4095.0 <= t + 1e-3 && r.grey[255] > plain.grey[255] + 2.0,
+            what);
+    }
+  // ... and mutations of its curve, with the mid-tones at 100 % and the white of the curve one code under the GUI's:
+  // the shader of the tree first, which must draw it as the curve does
+  {
+    struct result r;
+    memcpy(g_expand, expandCase, sizeof(g_expand));
+    const int ran = expandCase[2] > expandCase[1] && Run(&g, newP, 0, 100, &r);
+    char what[256];
+    snprintf(what, sizeof(what), "expanded, the case of the mutations (the white of the curve one code under the GUI's): "
+             "within 0.5 codes of the exact conversion on the curve (opaque %.3f, coverage %.3f), the white at luma %.2f",
+             ran ? r.mostOpaque : -1, ran ? r.mostCoverage : -1, ran ? r.grey[255] : -1);
+    printf("%s\n", what);
+    Check(ran && r.mostOpaque <= 0.5 && r.mostCoverage <= 0.5 && r.videoChanged == 0 &&
+              fabs(r.grey[255] - (256.0 + 3504.0 * expandCase[2])) <= 0.05,
+          what);
+  }
+  g_expand[0] = g_expand[1] = g_expand[2] = 0.0f;
+  struct
+  {
+    const char* name;
+    const char* from;
+    const char* to;
+  } emut[] = {
+      {"the expansion left out", "    if (u_expand.z > u_expand.y)\n", "    if (false)\n"},
+      {"the colour differences not kept (each channel scaled)",
+       "result = min(result + vec3(up), vec3(u_expand.z));", "result = min(result * (1.0 + up / y), vec3(u_expand.z));"},
+      {"the curve linear, not squared", "(u_expand.z - u_expand.y) * u * u;", "(u_expand.z - u_expand.y) * u;"},
+      {"the white not taken to the top", "max(y, u_expand.z) - y", "0.0"},
+  };
+  for (unsigned m = 0; m < sizeof(emut) / sizeof(emut[0]); m++)
+  {
+    char* fs = Edited(newFs, emut[m].from, emut[m].to);
+    char what[256];
+    snprintf(what, sizeof(what), "mutation of the expansion \"%s\" applies", emut[m].name);
+    Check(fs != NULL && expandCase[2] > expandCase[1], what);
+    if (!fs)
+      continue;
+    GLuint p = Program(vs, fs);
+    struct result r;
+    memcpy(g_expand, expandCase, sizeof(g_expand));
+    const int ran = p && Run(&g, p, 0, 100, &r);
+    g_expand[0] = g_expand[1] = g_expand[2] = 0.0f;
+    const int caught = !ran || r.mostOpaque > 0.5 || r.mostCoverage > 0.5 || r.videoChanged;
+    printf("mutation of the expansion %-44s caught: %s (opaque %.2f, coverage %.2f)\n", emut[m].name,
+           caught ? "yes" : "NO", ran ? r.mostOpaque : -1, ran ? r.mostCoverage : -1);
+    snprintf(what, sizeof(what), "mutation of the expansion \"%s\" is caught", emut[m].name);
+    Check(caught, what);
+    free(fs);
+  }
 
   // mutations of the new shader: each must make the measurement fail
   struct

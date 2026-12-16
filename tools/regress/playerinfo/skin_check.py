@@ -137,6 +137,9 @@ SAMPLES = {
     "hades.dv.l254": "0 / 2",
     "hades.dv.l255": "0 / 1",
     "hades.dv.source": "0.0050 / 10000",
+    # brighter than mastered took the scene up (videoscreen.hadesdvbrighter): "{:.0f} / {:.0f}", its brightest as
+    # mastered and the one sent in cd/m2 (T at most the display's peak, 10000 at the most; S below it)
+    "hades.dv.brighter": "9999 / 10000",
     "hades.dv.blocks": "L1 L2" + X + "5 L3 L4 L5 L6 L8" + X + "5 L9 L10" + X + "2 L11 L254",  # DescribeLevels()
     "hades.dv.sent": "L1 L2" + X + "5 L3 L4 L5 L8" + X + "5 L9 L10" + X + "2 L11 L254",
     "hades.dv.notsent": ["L6 L255", "none"],

@@ -21,7 +21,12 @@
 // sample of the layers, a 1920x1080 picture scaled to the raster), FB_FLOATS (default 0); FB_HDR10=1: only the
 // picture for output as HDR10 (<tag>-p<N>-hdr10.f32); FB_GUI=<drawing>: a GUI composited over the composed way
 // before it is packed (<tag>-p0-gui.rgba8; FB_TILES=0 without telling the bridge what it is drawn over); FB_LIFT=<codes>:
-// the black lifted in the transports (dvbridge_render_set_black_lift(), where the bridge has it).
+// the black lifted in the transports (dvbridge_render_set_black_lift(), where the bridge has it); FB_BRIGHT=<mode>
+// with FB_PEAK=<12-bit PQ>: brighter than mastered in the transports and their metadata, for a display of that peak
+// (dvbridge_render_set_brighter() and dvbridge_render_set_cm40() with the v4.0 part as given, where the bridge has
+// it; neither is called without FB_BRIGHT); with FB_LL=<1|2> as well, Dolby Vision Low-Latency, the picture mapped to a
+// display of that peak, set after brighter than mastered (1) or before it (2): what the serializer is told of brighter
+// than mastered is said for each picture ("picture <N> brighter: ...", on stdout only).
 // Usage: fidbench <data dir> <out dir> <tag> <picture> [<picture> ...]
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -315,6 +320,20 @@ static void Draw(struct gl* g, const struct fid_gl_layer* bl, const struct fid_g
   if (rgb)
   {
     const struct dvbridge_candidate* candidate = dvbridge_render_candidate(g->renderer);
+#ifdef DVBRIDGE_RENDER_BRIGHTER
+    // brighter than mastered as the serializer took it for this picture: the setting it was told, and the curve of
+    // the scene (knee, brightest, brightest sent; 0 0 0: not taken up). On stdout only: info.txt stays as it was.
+    {
+      struct dvbridge_reading reading;
+      memset(&reading, 0, sizeof reading);
+      if (dvbridge_candidate_reading(candidate, &reading))
+        printf("picture %u brighter: low-latency %d, the setting %d, scene %u %u %u\n", number,
+               dvbridge_render_low_latency(g->renderer) ? 1 : 0, reading.brighter, reading.bright[0],
+               reading.bright[1], reading.bright[2]);
+      else
+        printf("picture %u brighter: no reading\n", number);
+    }
+#endif
     dvbridge_packets(candidate, &count);
     dvbridge_active_area(candidate, margins);
 #ifdef DVBRIDGE_SOURCE_TAPS
@@ -439,6 +458,24 @@ static void Draw(struct gl* g, const struct fid_gl_layer* bl, const struct fid_g
   dvbridge_gl_frame_release(&b);
 }
 
+#ifdef DVBRIDGE_RENDER_BRIGHTER
+// FB_LL: Dolby Vision Low-Latency (dvbridge_render_set_low_latency()), the picture mapped to a display whose peak is
+// FB_PEAK (12-bit PQ), as Kodi maps it by default (DCI-P3 (D65), the curve of BT.2390, an HDR10 target)
+static int LowLatency(struct gl* g)
+{
+  struct dvbridge_hdr10_mapping m;
+  memset(&m, 0, sizeof m);
+  m.enabled = true;
+  m.peak = (float)dvbridge_dv_pq_nits(envi("FB_PEAK", 0) / 4095.0);
+  m.gamut = DVBRIDGE_HDR10_GAMUT_P3_D65;
+  m.curve = DVBRIDGE_HDR10_CURVE_BT2390;
+  m.target = DVBRIDGE_HDR10_TARGET_HDR10;
+  const int ok = dvbridge_render_set_low_latency(g->renderer, &m) && dvbridge_render_low_latency(g->renderer);
+  printf("settings: Low-Latency %s, to a display of %.0f cd/m2\n", ok ? "on" : "REFUSED", m.peak);
+  return ok;
+}
+#endif
+
 int main(int argc, char** argv)
 {
   if (argc < 5)
@@ -494,6 +531,23 @@ int main(int argc, char** argv)
 #ifdef DVBRIDGE_RENDER_BLACK_LIFT
   // FB_LIFT: the black lifted in the pixels of standard output (default 0: not), as videoscreen.hadesdvblacklift
   dvbridge_render_set_black_lift(g.renderer, envi("FB_LIFT", 0));
+#endif
+#ifdef DVBRIDGE_RENDER_BRIGHTER
+  // FB_BRIGHT: brighter than mastered in standard output (1 highlights, 2 highlights and mid-tones), as
+  // videoscreen.hadesdvbrighter, for a display whose peak is FB_PEAK (as its Dolby Vision block gives it, which
+  // CDVBridgeGLES hands over with the choice of the v4.0 part: here the part as given). Without FB_BRIGHT neither is
+  // set, so that the pictures stay those of the reference. FB_LL=2: Low-Latency set before it (as Kodi sets it).
+  if (envi("FB_LL", 0) == 2 && !LowLatency(&g))
+    return 1;
+  if (envi("FB_BRIGHT", 0))
+  {
+    dvbridge_render_set_cm40(g.renderer, DVBRIDGE_CM40_AS_GIVEN, (unsigned)envi("FB_PEAK", 0));
+    dvbridge_render_set_brighter(g.renderer, envi("FB_BRIGHT", 0));
+    printf("settings: brighter than mastered %d, the display's peak %d\n", envi("FB_BRIGHT", 0), envi("FB_PEAK", 0));
+  }
+  // FB_LL=1: Low-Latency set after it (a change of output while it is on)
+  if (envi("FB_LL", 0) == 1 && !LowLatency(&g))
+    return 1;
 #endif
   printf("settings: composer %s, source transport asked %d, step %d, half %d\n",
          dvbridge_render_ccm_composer(g.renderer) ? "ccm" : "reshaping", envi("FB_SOURCE", 1),

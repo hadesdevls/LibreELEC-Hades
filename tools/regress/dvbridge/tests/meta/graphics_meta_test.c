@@ -8,6 +8,7 @@
  * on, as 6.3.1 asks of changed metadata).
  * Usage: graphics_meta_test */
 #include "dvbridge_core.h"
+#include "dvbridge_gl_pack.h"
 #include "dvbridge_graphics.h"
 #include "dvbridge_hdr10plus.h"
 
@@ -173,6 +174,100 @@ static void check_white(double white)
            r.source_max, r.min, r.max, r.avg);
 }
 
+/* Hades: an SDR video expanded to HDR under the GUI (dvbridge_graphics_range_expanded()): the curve of a scene whose
+ * brightest is the GUI's white, written again here from its definition ("Brighter than mastered": T = S + s (P - S)
+ * in cd/m2, s the smoothstep of S from 100 to 400, at most P; K halfway between the average of the level 1 block of
+ * the GUI (10 cd/m2 at least) and S, or 10 cd/m2 for the mid-tones; taken up only where S is above 100 cd/m2 and
+ * below P - 0.01, T 2 codes or more above S and S 2 or more above K), and the metadata of that picture: the source
+ * display from black to T, level 1 7, T and the average on the curve, taken by the serializer field by field */
+static long double nits12(unsigned code)
+{
+    const long double m1 = 2610.0L / 16384, m2 = 2523.0L / 4096 * 128;
+    const long double c1 = 3424.0L / 4096, c2 = 2413.0L / 4096 * 32, c3 = 2392.0L / 4096 * 32;
+    const long double p = powl(code / 4095.0L, 1.0L / m2), n = p - c1 > 0 ? p - c1 : 0;
+    return 10000.0L * powl(n / (c2 - c3 * p), 1.0L / m1);
+}
+
+static int expanded_taken, expanded_asked;
+
+static void check_expanded(double white, unsigned peak, bool midtones, bool want_taken)
+{
+    struct dvbridge_graphics_range plain, r;
+    const char *why = "(not set)";
+    CHECK(dvbridge_graphics_range_of(white, &plain) &&
+              dvbridge_graphics_range_expanded(white, midtones, peak, &r, &why),
+          "white %.2f, peak %u: no range", white, peak);
+    const unsigned s = plain.white;
+    const long double sn = nits12(s), pn = peak ? nits12(peak) : 0;
+    unsigned k = 0, t = 0;
+    bool taken = peak && sn > 100.0L && sn < pn - 0.01L;
+    if (taken) {
+        long double w = (sn - 100.0L) / 300.0L;
+        w = w > 1 ? 1 : w;
+        w = w * w * (3 - 2 * w);
+        t = pq12(sn + w * (pn - sn));
+        t = t > peak ? peak : t;
+        const unsigned ten = pq12(10.0L);
+        unsigned a = plain.avg < ten ? ten : plain.avg;
+        a = a > s ? s : a;
+        k = midtones ? ten : a + (s - a) / 2;
+        taken = t >= s + 2 && s >= k + 2;
+    }
+    CHECK(taken == want_taken, "white %.2f, peak %u, %s: taken up %d, the case wants %d", white, peak,
+          midtones ? "mid-tones" : "highlights", taken, want_taken);
+    if (!taken) {
+        CHECK(!r.top && !r.knee && r.source_max == plain.source_max && r.max == plain.max && r.avg == plain.avg &&
+                  why != NULL,
+              "white %.2f, peak %u: not expanded, the range of the GUI alone and why (%s)", white, peak,
+              why ? why : "none said");
+        printf("white %7.2f cd/m2, peak %4u, %-10s: not expanded: %s\n", white, peak,
+               midtones ? "mid-tones" : "highlights", why ? why : "(none said)");
+        return;
+    }
+    const unsigned avg = dvbridge_brighter_code(plain.avg, k, s, t);
+    CHECK(why == NULL && r.white == s && r.knee == k && r.top == t,
+          "white %.2f, peak %u: curve %u %u %u, expected %u %u %u", white, peak, r.knee, r.white, r.top, k, s, t);
+    CHECK(r.source_min == 7 && r.source_max == t && r.min == 7 && r.max == t && r.avg == avg,
+          "white %.2f, peak %u: source %u..%u and level 1 %u %u %u, expected 7..%u and 7 %u %u", white, peak,
+          r.source_min, r.source_max, r.min, r.max, r.avg, t, t, avg);
+    /* the metadata of that picture, as the serializer sends them */
+    size_t size = 0;
+    AVDOVIMetadata *m = dvbridge_graphics_metadata_of(&r, white, true, &size);
+    CHECK(m != NULL, "white %.2f, peak %u: no metadata of the expanded picture", white, peak);
+    struct dvbridge_context *ctx = dvbridge_create();
+    struct dvbridge_candidate *c = m ? dvbridge_prepare(ctx, m, size, 1000.0, WHOLE, false) : NULL;
+    uint8_t pl[512];
+    unsigned id = 0, crc = 0;
+    const int n = c ? payload_of(c, pl, &id, &crc) : -1;
+    CHECK(n == 95 && u16(pl + 64) == 7 && u16(pl + 66) == t && pl[70] == 2 && pl[75] == 1 && u16(pl + 76) == 7 &&
+              u16(pl + 78) == t && u16(pl + 80) == avg && pl[86] == 5,
+          "white %.2f, peak %u: the payload (%d bytes) with source 7..%u and level 1 7 %u %u", white, peak, n, t, t,
+          avg);
+    /* ... and every other byte that of the GUI alone (the same header, scene refresh and level 5) */
+    size_t size0 = 0;
+    AVDOVIMetadata *m0 = dvbridge_graphics_metadata(white, true, &size0);
+    struct dvbridge_context *ctx0 = dvbridge_create();
+    struct dvbridge_candidate *c0 = m0 ? dvbridge_prepare(ctx0, m0, size0, 1000.0, WHOLE, false) : NULL;
+    uint8_t q[512];
+    unsigned id0 = 0, crc0 = 0;
+    const int n0 = c0 ? payload_of(c0, q, &id0, &crc0) : -1;
+    int others = n0 == n && n == 95;
+    for (int i = 0; others && i < n; i++)
+        if (!(i >= 66 && i <= 67) && !(i >= 76 && i <= 81))
+            others &= pl[i] == q[i];
+    CHECK(others, "white %.2f, peak %u: every byte but the source maximum and level 1 that of the GUI alone", white,
+          peak);
+    dvbridge_candidate_destroy(c0);
+    dvbridge_destroy(ctx0);
+    av_free(m0);
+    dvbridge_candidate_destroy(c);
+    dvbridge_destroy(ctx);
+    av_free(m);
+    printf("white %7.2f cd/m2, peak %4u, %-10s: knee %u (%.1f cd/m2), white %u -> top %u (%.1f cd/m2), "
+           "level 1 7 %u %u\n",
+           white, peak, midtones ? "mid-tones" : "highlights", k, (double)nits12(k), s, t, (double)nits12(t), t, avg);
+}
+
 /* a video frame: a profile 8.1 RPU with a level 1 and a level 5 block (letterbox), as dvbridge_hdr10plus.c makes one */
 static AVDOVIMetadata *video_rpu(unsigned avg, bool refresh, size_t *size)
 {
@@ -258,6 +353,41 @@ int main(void)
         av_free(m);
     }
     CHECK(taken == asked, "%u of %u whites of the setting taken by the serializer", taken, asked);
+    /* an SDR video expanded to HDR under the GUI: on displays of 1000 cd/m2 (PQ 3079) and 600 (2851), and the cases
+     * that are not taken up: the GUI's white at 100 cd/m2 or below, at the display's peak or above, the peak not
+     * known */
+    const double ewhites[] = {152.25, 203.0, 304.5, 406.0, 609.0};
+    for (unsigned i = 0; i < sizeof(ewhites) / sizeof(ewhites[0]); i++)
+        for (int mid = 0; mid <= 1; mid++) {
+            check_expanded(ewhites[i], 3079, mid, true);
+            check_expanded(ewhites[i], 2851, mid, ewhites[i] < 600.0);
+        }
+    check_expanded(101.5, 3079, false, false);
+    check_expanded(76.125, 3079, true, false);
+    check_expanded(203.0, 0, false, false);
+    check_expanded(203.0, pq12(203.0L), false, false);
+    /* every white of the setting, on displays from 400 to 4000 cd/m2, both modes: metadata that the serializer takes,
+     * the source display at the top */
+    for (int pct = 25; pct <= 300; pct += 5)
+        for (int pk = 0; pk < 4; pk++)
+            for (int mid = 0; mid <= 1; mid++) {
+                static const unsigned peaks[4] = {2669, 3079, 3388, 3696};
+                struct dvbridge_graphics_range r;
+                const char *why = NULL;
+                expanded_asked++;
+                if (!dvbridge_graphics_range_expanded(203.0 * pct / 100.0, mid, peaks[pk], &r, &why))
+                    continue;
+                AVDOVIMetadata *m = dvbridge_graphics_metadata_of(&r, 203.0 * pct / 100.0, true, &s);
+                struct dvbridge_context *ctx = dvbridge_create();
+                struct dvbridge_candidate *c = m ? dvbridge_prepare(ctx, m, s, 1000.0, WHOLE, false) : NULL;
+                expanded_taken += c && (!r.top || av_dovi_get_color(m)->source_max_pq == r.top);
+                dvbridge_candidate_destroy(c);
+                dvbridge_destroy(ctx);
+                av_free(m);
+            }
+    CHECK(expanded_taken == expanded_asked,
+          "%d of %d whites, peaks and modes of an expanded video: metadata the serializer takes, the source at the top",
+          expanded_taken, expanded_asked);
     check_video_after_menus();
     printf("%s: %d checks, %d failed\n", failures ? "FAILED" : "ALL PASSED", checks, failures);
     return failures ? 1 : 0;

@@ -34,6 +34,11 @@
 // With a bridge that has the form of the metadata (DVBRIDGE_FORM: dvbridge_set_form()), its last section checks that form
 // against what a licensed core sent, byte for byte, and each part of it alone; it prints no BYTES line.
 //
+// With a bridge that can take a scene up, brighter than mastered (DVBRIDGE_BRIGHTER: dvbridge_set_brighter()), its
+// section checks the level 1 block sent against the curve written again from its definition, the trims left out,
+// level 3 sent with no offsets, the cases left as they are and why, and the curve that the pixels are given; it
+// prints no BYTES line.
+//
 // Usage: serializer_test (exit 0 when every check passed)
 #include <libavutil/dovi_meta.h>
 #include <libavutil/mem.h>
@@ -1072,6 +1077,432 @@ static void BlackStepTests(void)
   Free(&a);
   Free(&b);
   Free(&c);
+}
+#endif
+
+#ifdef DVBRIDGE_BRIGHTER
+// 16. (2.0) brighter than mastered in standard output (dvbridge_set_brighter(), videoscreen.hadesdvbrighter): the level
+// 1 block of a scene taken up, the trims left out, level 3 sent with no offsets, and the curve that the pixels are
+// given (dvbridge_brighter_curve()), against the curve written again here from its definition: the one of "Brighter
+// than mastered" (expand_inverse() of dvbridge_placebo.c) in 12-bit PQ codes, with the display's peak p:
+//   S the scene's level 1 maximum with its level 3 offsets (SMPTE ST 2094-10:2021 6.1.6 to 6.1.9, or level 1 alone
+//   where the sums do not keep 0 <= min < avg < max <= 1); T = S + s (p - S) in cd/m2, s the smoothstep of S from 100
+//   to 400 cd/m2; K halfway between the average (10 cd/m2 at least, S at most) and S, or 10 cd/m2 with the mid-tones;
+//   only a scene above 100 cd/m2 and below p, with T 2 codes or more above S and S 2 or more above K.
+// (No BYTES line: the payloads of the reference stay those of the frames before.)
+static double BrightNits(double v)
+{
+  const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0, c1 = 3424.0 / 4096.0,
+               c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
+  const double p = pow(v, 1.0 / m2);
+  return 10000.0 * pow(fmax(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
+}
+
+static unsigned BrightCode(double nits)
+{
+  const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0, c1 = 3424.0 / 4096.0,
+               c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
+  const double y = pow(nits / 10000.0, m1);
+  return (unsigned)floor(4095.0 * pow((c1 + c2 * y) / (1.0 + c3 * y), m2) + 0.5);
+}
+
+// the curve (K, S, T) and the level 1 block sent (min, max, avg) for a scene of level 1 (mn, av, mx) and level 3
+// offsets o (2048: none; NULL: no level 3) on a display of peak p, mastered on a display of maximum src (T at most
+// that); 0 where the scene is not taken up
+static int BrightExpectedOf(unsigned mn, unsigned av, unsigned mx, const unsigned* o, unsigned p, unsigned src,
+                            int midtones, unsigned curve[3], unsigned l1[3])
+{
+  if (o)
+  {
+    const double a = mn / 4095.0 + ((int)o[0] - 2048) / 2048.0, b = mx / 4095.0 + ((int)o[1] - 2048) / 2048.0,
+                 v = av / 4095.0 + ((int)o[2] - 2048) / 2048.0;
+    if (0.0 <= a && a < v && v < b && b <= 1.0)
+    {
+      mn = (unsigned)floor(4095.0 * a + 0.5);
+      mx = (unsigned)floor(4095.0 * b + 0.5);
+      av = (unsigned)floor(4095.0 * v + 0.5);
+    }
+  }
+  av = av < mn ? mn : av > mx ? mx : av;
+  const double s = BrightNits(mx / 4095.0), peak = BrightNits(p / 4095.0);
+  if (!p || s <= 100.0 || s >= peak - 0.01)
+    return 0;
+  double w = fmin((s - 100.0) / 300.0, 1.0);
+  w = w * w * (3.0 - 2.0 * w);
+  unsigned t = BrightCode(s + w * (peak - s));
+  t = t > p ? p : t;
+  if (t > src)
+  {
+    t = src;
+    if (t < mx + 2)
+      return 0;
+  }
+  const unsigned ten = BrightCode(10.0);
+  const unsigned a = av < ten ? ten : av > mx ? mx : av;
+  const unsigned k = midtones ? ten : a + (mx - a) / 2;
+  if (t < mx + 2 || mx < k + 2)
+    return 0;
+  curve[0] = k;
+  curve[1] = mx;
+  curve[2] = t;
+  // (the values of the block on the curve: dvbridge_brighter_code(), whose rounding is checked below against the
+  // curve itself)
+  l1[0] = dvbridge_brighter_code(mn, k, mx, t);
+  l1[1] = t;
+  l1[2] = dvbridge_brighter_code(av, k, mx, t);
+  return 1;
+}
+
+// ... of a scene mastered on the display of NewMetadata() (4000 cd/m2)
+static int BrightExpected(unsigned mn, unsigned av, unsigned mx, const unsigned* o, unsigned p, int midtones,
+                          unsigned curve[3], unsigned l1[3])
+{
+  return BrightExpectedOf(mn, av, mx, o, p, 3696, midtones, curve, l1);
+}
+
+static void AddL3(struct md* d, unsigned mn, unsigned mx, unsigned av)
+{
+  const uint8_t b[5] = {(uint8_t)(mn >> 4), (uint8_t)((mn & 15) << 4 | mx >> 8), (uint8_t)(mx & 255), (uint8_t)(av >> 4),
+                        (uint8_t)((av & 15) << 4)};
+  AddRaw(d, 3, b, 5);
+  AVDOVIDmData* e = av_dovi_get_ext(d->m, d->m->num_ext_blocks - 1);
+  e->l3.min_pq_offset = mn;
+  e->l3.max_pq_offset = mx;
+  e->l3.avg_pq_offset = av;
+}
+
+// a frame of d prepared (not committed) with brighter in mode, its reading and its curve
+static struct frame Bright(struct dvbridge_context* ctx, const struct md* d, int mode, struct dvbridge_reading* r,
+                           unsigned curve[3], int* has)
+{
+  dvbridge_set_brighter(ctx, mode);
+  struct dvbridge_candidate* c = dvbridge_prepare(ctx, d->m, d->size, 0, RASTER, false);
+  memset(r, 0, sizeof(*r));
+  if (c)
+    dvbridge_candidate_reading(c, r);
+  *has = dvbridge_brighter_curve(c, curve);
+  struct frame f = Read(c);
+  dvbridge_candidate_destroy(c);
+  return f;
+}
+
+// the blocks of f, but for those of the levels left out (2, 8, 10), are those of g in their order, each with the same
+// bytes, but for levels 1 and 3
+static int SameOtherBlocks(const struct frame* f, const struct frame* g)
+{
+  unsigned seen[256] = {0};
+  unsigned j = 0;
+  for (unsigned i = 0; i < g->numBlocks; ++i)
+  {
+    const unsigned l = g->blocks[i];
+    const unsigned nth = seen[l]++;
+    if (l == 2 || l == 8 || l == 10)
+      continue;
+    if (j >= f->numBlocks || f->blocks[j++] != l)
+      return 0;
+    if (l == 1 || l == 3)
+      continue;
+    const uint8_t *a, *b;
+    const int la = BlockOf(f, l, nth, &a), lb = BlockOf(g, l, nth, &b);
+    if (la < 0 || la != lb || memcmp(a, b, (size_t)la))
+      return 0;
+  }
+  return j == f->numBlocks;
+}
+
+static int HasLevel(const struct frame* f, unsigned level)
+{
+  for (unsigned i = 0; i < f->numBlocks; ++i)
+    if (f->blocks[i] == level)
+      return 1;
+  return 0;
+}
+
+static int L1Is(const struct frame* f, const unsigned l1[3])
+{
+  const uint8_t* at;
+  return BlockOf(f, 1, 0, &at) == 6 && Field(at, 0) == l1[0] && Field(at, 2) == l1[1] && Field(at, 4) == l1[2];
+}
+
+static void BrighterTests(void)
+{
+  char line[512];
+  const unsigned P = 3079; // 1000 cd/m2
+  const unsigned o3[3] = {2048, 2148, 2048};
+  // a: levels 1 (339 cd/m2 with its level 3), 2 (two targets), 5, and the v4.0 part with 3, 8, 9, 10, 11, 254
+  struct md a = NewMetadata();
+  AddL1(&a, 62, 1600, 2400);
+  AddL2(&a, 2081);
+  AddL2(&a, 3079);
+  AddL5(&a, 0, 0, 0, 0);
+  AddL3(&a, o3[0], o3[1], o3[2]);
+  AddL8(&a, 1, 25);
+  AddRaw(&a, 9, L9_1, 1);
+  AddL10(&a, 1, 5);
+  AddRaw(&a, 11, L11, 4);
+  AddRaw(&a, 254, L254, 2);
+  // a0: a with a level 3 block of no offsets (what a taken up sends in its place)
+  struct md a0 = NewMetadata();
+  AddL1(&a0, 62, 1600, 2400);
+  AddL2(&a0, 2081);
+  AddL2(&a0, 3079);
+  AddL5(&a0, 0, 0, 0, 0);
+  AddL3(&a0, 2048, 2048, 2048);
+  AddL8(&a0, 1, 25);
+  AddRaw(&a0, 9, L9_1, 1);
+  AddL10(&a0, 1, 5);
+  AddRaw(&a0, 11, L11, 4);
+  AddRaw(&a0, 254, L254, 2);
+  // dark: a night, its brightest 85 cd/m2; over: brighter than the display; bad3: a level 3 that 6.1.9 does not take
+  // (its maximum past 1); nol1: no level 1 block
+  struct md dark = NewMetadata();
+  AddL1(&dark, 62, 900, 2000);
+  AddL2(&dark, 2081);
+  AddL5(&dark, 0, 0, 0, 0);
+  struct md over = NewMetadata();
+  AddL1(&over, 62, 1600, 3200);
+  AddL2(&over, 2081);
+  AddL5(&over, 0, 0, 0, 0);
+  struct md bad3 = NewMetadata();
+  AddL1(&bad3, 62, 1600, 2400);
+  AddL5(&bad3, 0, 0, 0, 0);
+  AddL3(&bad3, 2048, 4000, 2048);
+  struct md nol1 = NewMetadata();
+  AddL2(&nol1, 2081);
+  AddL5(&nol1, 0, 0, 0, 0);
+  const struct md* all[5] = {&a, &dark, &over, &bad3, &nol1};
+  struct dvbridge_reading r;
+  unsigned curve[3], want[3], l1[3];
+  int has;
+
+  // ---- off, the default: the payload of a context never set, for every one of them
+  {
+    int same = 1;
+    for (int k = 0; k < 5; ++k)
+    {
+      struct dvbridge_context* never = dvbridge_create();
+      struct dvbridge_context* off = dvbridge_create();
+      dvbridge_set_cm40(never, DVBRIDGE_CM40_AS_GIVEN, P);
+      dvbridge_set_cm40(off, DVBRIDGE_CM40_AS_GIVEN, P);
+      struct dvbridge_candidate* p = dvbridge_prepare(never, all[k]->m, all[k]->size, 0, RASTER, false);
+      const struct frame f0 = Read(p);
+      dvbridge_candidate_destroy(p);
+      const struct frame f1 = Bright(off, all[k], DVBRIDGE_BRIGHTER_OFF, &r, curve, &has);
+      same &= Full(&f0) && SamePayload(&f0, &f1) && !has && !r.bright_none && !r.bright_left_out && !r.bright_l3;
+      dvbridge_destroy(never);
+      dvbridge_destroy(off);
+    }
+    Check(same, "brighter than mastered off: the payload of a context never set, for five kinds of metadata, no curve");
+  }
+
+  struct dvbridge_context* ctx = dvbridge_create();
+  dvbridge_set_cm40(ctx, DVBRIDGE_CM40_AS_GIVEN, P);
+  const struct frame off = Bright(ctx, &a, DVBRIDGE_BRIGHTER_OFF, &r, curve, &has);
+  const struct frame off0 = Bright(ctx, &a0, DVBRIDGE_BRIGHTER_OFF, &r, curve, &has);
+
+  // ---- highlights: the scene taken up
+  {
+    const struct frame f = Bright(ctx, &a, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    const int expected = BrightExpected(62, 1600, 2400, o3, P, 0, want, l1);
+    const uint8_t *l3, *l3n;
+    const int n3 = BlockOf(&f, 3, 0, &l3), n3n = BlockOf(&off0, 3, 0, &l3n);
+    snprintf(line, sizeof(line),
+             "brighter, highlights: a scene of 339 cd/m2 on a display of 1000: curve %u %u %u (expected %u %u %u), the "
+             "level 1 sent on it, the trims left out (%u blocks), level 3 with no offsets, every other block as without",
+             curve[0], curve[1], curve[2], want[0], want[1], want[2], r.bright_left_out);
+    Check(expected && has && !memcmp(curve, want, sizeof(want)) && Full(&f) && L1Is(&f, l1) && !HasLevel(&f, 2) &&
+              !HasLevel(&f, 8) && !HasLevel(&f, 10) && n3 >= 0 && n3 == n3n && !memcmp(l3, l3n, (size_t)n3) &&
+              SameOtherBlocks(&f, &off) && r.brighter == DVBRIDGE_BRIGHTER_HIGHLIGHTS &&
+              !memcmp(r.bright, want, sizeof(want)) && r.bright_left_out == 4 && r.bright_l3 && !r.bright_none,
+          line);
+    // the level 1 sent is the scene's on the curve of its pixels: T, and the minimum and average where they are
+    Check(l1[1] == want[2] && l1[0] == 62 && l1[2] == 1600 && want[1] == 2600,
+          "brighter, highlights: the maximum sent is T, the minimum and the average below the knee stay");
+  }
+  // ---- mid-tones: from 10 cd/m2, the average taken up too
+  {
+    const struct frame f = Bright(ctx, &a, DVBRIDGE_BRIGHTER_MIDTONES, &r, curve, &has);
+    const int expected = BrightExpected(62, 1600, 2400, o3, P, 1, want, l1);
+    snprintf(line, sizeof(line), "brighter, mid-tones: knee %u (10 cd/m2: %u), the average sent %u (was 1600)",
+             curve[0], BrightCode(10.0), l1[2]);
+    Check(expected && has && !memcmp(curve, want, sizeof(want)) && want[0] == BrightCode(10.0) && L1Is(&f, l1) &&
+              l1[2] > 1600 && r.brighter == DVBRIDGE_BRIGHTER_MIDTONES && r.bright_left_out == 4,
+          line);
+  }
+  // ---- not taken up: the same payload as off, and why
+  {
+    struct
+    {
+      const struct md* d;
+      unsigned peak;
+      const char* why;
+      const char* what;
+    } cases[] = {
+        {&dark, P, "100 cd/m2", "a scene of 85 cd/m2"},
+        {&over, P, "peak", "a scene brighter than the display"},
+        {&a, 0, "not known", "the display's peak not known"},
+        {&nol1, P, "level 1", "no level 1 block"},
+    };
+    for (unsigned k = 0; k < sizeof(cases) / sizeof(*cases); ++k)
+    {
+      struct dvbridge_context* x = dvbridge_create();
+      dvbridge_set_cm40(x, DVBRIDGE_CM40_AS_GIVEN, cases[k].peak);
+      const struct frame f0 = Bright(x, cases[k].d, DVBRIDGE_BRIGHTER_OFF, &r, curve, &has);
+      const struct frame f = Bright(x, cases[k].d, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+      snprintf(line, sizeof(line), "brighter, not taken up: %s: as off, no curve, why: %s", cases[k].what,
+               r.bright_none ? r.bright_none : "(none said)");
+      Check(f0.ok && SamePayload(&f0, &f) && !has && r.bright_none && strstr(r.bright_none, cases[k].why) &&
+                !r.bright_left_out,
+            line);
+      dvbridge_destroy(x);
+    }
+    // the menus (Dolby Vision for the menus): never, and nothing said
+    struct dvbridge_context* x = dvbridge_create();
+    dvbridge_set_cm40(x, DVBRIDGE_CM40_AS_GIVEN, P);
+    dvbridge_set_cm40_video(x, 0, true, NULL);
+    const struct frame f0 = Bright(x, &a, DVBRIDGE_BRIGHTER_OFF, &r, curve, &has);
+    const struct frame f = Bright(x, &a, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    Check(f0.ok && SamePayload(&f0, &f) && !has && !r.bright_none,
+          "brighter, not taken up: a frame of the menus, as off, nothing said");
+    dvbridge_destroy(x);
+  }
+  // ---- the display it was mastered on: T at most its maximum (source_max_PQ, as the header sends it), and a scene
+  // at that maximum (or less than 2 codes below it) not taken up
+  {
+    struct md lo = NewMetadata(), at = NewMetadata();
+    AddL1(&lo, 62, 1600, 2400);
+    AddL2(&lo, 2081);
+    AddL5(&lo, 0, 0, 0, 0);
+    AddL3(&lo, o3[0], o3[1], o3[2]);
+    av_dovi_get_color(lo.m)->source_max_pq = 3000;
+    AddL1(&at, 62, 1600, 2400);
+    AddL2(&at, 2081);
+    AddL5(&at, 0, 0, 0, 0);
+    AddL3(&at, o3[0], o3[1], o3[2]);
+    av_dovi_get_color(at.m)->source_max_pq = 2601;
+    struct dvbridge_context* x = dvbridge_create();
+    dvbridge_set_cm40(x, DVBRIDGE_CM40_AS_GIVEN, P);
+    const struct frame f = Bright(x, &lo, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    const int expected = BrightExpectedOf(62, 1600, 2400, o3, P, 3000, 0, want, l1);
+    snprintf(line, sizeof(line),
+             "brighter: a scene of 339 cd/m2 mastered on a display of PQ 3000 (about 800 cd/m2), on one of 1000: curve "
+             "%u %u %u (expected %u %u %u), its top at the maximum of the display it was mastered on",
+             curve[0], curve[1], curve[2], want[0], want[1], want[2]);
+    Check(expected && has && !memcmp(curve, want, sizeof(want)) && want[2] == 3000 && Full(&f) && L1Is(&f, l1) &&
+              !r.bright_none,
+          line);
+    const struct frame g0 = Bright(x, &at, DVBRIDGE_BRIGHTER_OFF, &r, curve, &has);
+    const struct frame g = Bright(x, &at, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    snprintf(line, sizeof(line),
+             "brighter, not taken up: a scene 1 code below the maximum of the display it was mastered on: as off, no "
+             "curve, why: %s",
+             r.bright_none ? r.bright_none : "(none said)");
+    Check(g0.ok && SamePayload(&g0, &g) && !has && r.bright_none && strstr(r.bright_none, "mastered on") &&
+              !BrightExpectedOf(62, 1600, 2400, o3, P, 2601, 0, want, l1),
+          line);
+    dvbridge_destroy(x);
+    Free(&lo);
+    Free(&at);
+  }
+  // ---- a level 3 block that 6.1.9 does not take: level 1 alone
+  {
+    struct dvbridge_context* x = dvbridge_create();
+    dvbridge_set_cm40(x, DVBRIDGE_CM40_AS_GIVEN, P);
+    Bright(x, &bad3, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    const int expected = BrightExpected(62, 1600, 2400, NULL, P, 0, want, l1);
+    Check(expected && has && !memcmp(curve, want, sizeof(want)) && want[1] == 2400,
+          "brighter: a level 3 whose sums 6.1.9 does not take: the curve of level 1 alone");
+    dvbridge_destroy(x);
+  }
+  // ---- with the trims left out anyway, with the black step, for a display of display management 2, after a reset
+  {
+    struct dvbridge_context* x = dvbridge_create();
+    dvbridge_set_cm40(x, DVBRIDGE_CM40_AS_GIVEN, P);
+    BrightExpected(62, 1600, 2400, o3, P, 0, want, l1);
+    dvbridge_set_trims(x, false);
+    const struct frame f1 = Bright(x, &a, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    Check(has && L1Is(&f1, l1) && !HasLevel(&f1, 2) && !r.bright_left_out,
+          "brighter with the trims left out by their setting: none counted as left out by it");
+    dvbridge_set_trims(x, true);
+    dvbridge_set_black_step(x, 16);
+    const struct frame f2 = Bright(x, &a, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    const uint8_t* l2;
+    Check(has && L1Is(&f2, l1) && r.black_l2_added && BlockOf(&f2, 2, 0, &l2) == 14 && Field(l2, 0) == P &&
+              Field(l2, 4) == 2064 && BlockOf(&f2, 2, 1, &l2) < 0 && !HasLevel(&f2, 8),
+          "brighter with the black step: the video's trims out, the neutral level 2 block of the step for the display");
+    dvbridge_set_black_step(x, 0);
+    dvbridge_set_display_management(x, 2);
+    const struct frame f3 = Bright(x, &a, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    Check(has && L1Is(&f3, l1) && !HasLevel(&f3, 3) && !HasLevel(&f3, 2) && r.bright_left_out == 2 && !r.bright_l3,
+          "brighter for display management 2: the same level 1 (level 3 folded in), no v4.0 part, its two level 2 "
+          "blocks counted");
+    dvbridge_set_display_management(x, 4);
+    dvbridge_reset(x);
+    const struct frame f4 = Bright(x, &a, DVBRIDGE_BRIGHTER_HIGHLIGHTS, &r, curve, &has);
+    dvbridge_set_brighter(x, DVBRIDGE_BRIGHTER_HIGHLIGHTS);
+    dvbridge_reset(x);
+    struct dvbridge_candidate* p = dvbridge_prepare(x, a.m, a.size, 0, RASTER, false);
+    unsigned kept[3];
+    const int still = dvbridge_brighter_curve(p, kept);
+    dvbridge_candidate_destroy(p);
+    Check(has && L1Is(&f4, l1) && still && !memcmp(kept, want, sizeof(want)),
+          "brighter is kept through a new stream (dvbridge_reset()): the user's");
+    dvbridge_destroy(x);
+  }
+  // ---- the curve of the pixels: for the curves above and others, every 12-bit code
+  {
+    const unsigned curves[][3] = {{1913, 2600, 3060}, {1227, 2600, 3060}, {1227, 2082, 2200}, {2000, 2600, 4095},
+                                  {100, 102, 104}, {256, 3760, 3761}};
+    int ok = 1;
+    double worst = 0.0;
+    for (unsigned c = 0; c < sizeof(curves) / sizeof(*curves); ++c)
+    {
+      const unsigned k = curves[c][0], s = curves[c][1], t = curves[c][2];
+      unsigned prev = 0;
+      for (unsigned y = 0; y < 4096; ++y)
+      {
+        const unsigned v = dvbridge_brighter_code(y, k, s, t);
+        ok &= v >= y && v >= prev && v <= (y > t ? y : t);
+        if (y <= k)
+          ok &= v == y;
+        if (y >= s)
+          ok &= v == (y > t ? y : t);
+        if (y > k && y < s)
+        {
+          const double u = (double)(y - k) / (s - k), exact = y + (t - s) * u * u;
+          worst = fmax(worst, fabs(v - exact));
+        }
+        prev = v;
+      }
+      ok &= dvbridge_brighter_code(s, k, s, t) == t;
+    }
+    // t <= s or s <= k: nothing
+    for (unsigned y = 0; y < 4096; y += 7)
+      ok &= dvbridge_brighter_code(y, 1000, 2000, 2000) == y && dvbridge_brighter_code(y, 2000, 2000, 3000) == y;
+    snprintf(line, sizeof(line),
+             "the curve of the pixels (dvbridge_brighter_code()), every code of six curves: never lower, never "
+             "decreasing, at most T or the code itself, the code up to the knee, T at S, %.3f code from the curve at "
+             "most (0.5625 the bound of its rounding)",
+             worst);
+    Check(ok && worst < 0.5625, line);
+    // ... and as codes of the transports: 2 codes of 12-bit PQ move at least one code of each (dvbridge_brighter_code_of())
+    int moves = 1;
+    for (unsigned c = 0; c + 2 < 4096; ++c)
+      moves &= dvbridge_brighter_code_of(c + 2, 256, 3504.0) > dvbridge_brighter_code_of(c, 256, 3504.0) &&
+               dvbridge_brighter_code_of(c + 2, 256, 4096.0 / (9574 / 8192.0)) >
+                   dvbridge_brighter_code_of(c, 256, 4096.0 / (9574 / 8192.0)) &&
+               dvbridge_brighter_code_of(c + 2, 0, 4096.0) > dvbridge_brighter_code_of(c, 0, 4096.0);
+    Check(moves && dvbridge_brighter_code_of(4095, 256, 3504.0) == 3760 && dvbridge_brighter_code_of(0, 256, 3504.0) == 256,
+          "the curve as codes of a transport: black at black, PQ 1 at black + scale, two 12-bit PQ codes at least one "
+          "code of every transport");
+  }
+  dvbridge_destroy(ctx);
+  Free(&a);
+  Free(&a0);
+  Free(&dark);
+  Free(&over);
+  Free(&bad3);
+  Free(&nol1);
 }
 #endif
 
@@ -2425,6 +2856,10 @@ int main(void)
 
 #ifdef DVBRIDGE_FORM
   FormTests();
+#endif
+
+#ifdef DVBRIDGE_BRIGHTER
+  BrighterTests();
 #endif
 
   printf("%d checks, %d failed\n%s\n", g_checks, g_failures, g_failures ? "FAILED" : "ALL PASSED");

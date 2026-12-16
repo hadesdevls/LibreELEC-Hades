@@ -1,16 +1,50 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 # Mutants of the menus in Dolby Vision (stage menus of run-dvbridge-meta.sh): the metadata of a frame of graphics alone
-# (dvbridge_graphics.c), the decisions of the menus (DVMenus.h) and Kodi's GUI composite shader that draws them
-# (system/shaders/GLES/2.0/gles_gui_composite.frag). Expected: "-" (the test fails).
+# (dvbridge_graphics.c), the decisions of the menus (DVMenus.h) and of their move into another mode (DVModeMove.h),
+# also for an SDR video that goes out with them (videoscreen.hadesdvsdrvideo), and Kodi's GUI composite shader that
+# draws them (system/shaders/GLES/2.0/gles_gui_composite.frag). Expected: "-" (the test fails).
 DIRS = ['tools/dvbridge', 'xbmc/windowing/gbm', 'system/shaders/GLES/2.0']
 MUTANTS = [
     ('meta-avg-max', 'tools/dvbridge/dvbridge_graphics.c',
      [('    range->avg = (range->source_min + range->source_max) / 2;', '    range->avg = range->source_max;')],
      'meta', '-', 'the level 1 average of a frame of graphics alone at its maximum'),
+    ('meta-expand-source-white', 'tools/dvbridge/dvbridge_graphics.c',
+     [('    range->source_max = top;\n', '')],
+     'meta', '-', 'the metadata of an SDR video expanded to HDR keep the source display at the GUI white, below the top'),
+    ('meta-expand-max-white', 'tools/dvbridge/dvbridge_graphics.c',
+     [('    range->max = top;\n', '')],
+     'meta', '-', 'the level 1 maximum of an SDR video expanded to HDR left at the GUI white: the display is told less'),
+    ('meta-expand-no-peak', 'tools/dvbridge/dvbridge_graphics.c',
+     [('dvbridge_brighter_curve_of(midtones, range->white, range->avg, peak_pq, 4095u, &knee, &top)',
+       'dvbridge_brighter_curve_of(midtones, range->white, range->avg, 4095u, 4095u, &knee, &top)')],
+     'meta', '-', "an SDR video expanded to HDR towards PQ 1, not the display's peak"),
     ('unit-no-wait', 'xbmc/windowing/gbm/DVMenus.h',
      [('    if (waiting)\n      return Why::FAILED;', '    if (false && waiting)\n      return Why::FAILED;')],
      'unit', '-', 'no wait after the menus failed'),
+    ('unit-sdr-off-kept', 'xbmc/windowing/gbm/DVMenus.h',
+     [('    if (s.sdrVideo && !s.sdrSetting)\n      return Why::SDR_OFF;',
+       '    if (false && s.sdrVideo && !s.sdrSetting)\n      return Why::SDR_OFF;')],
+     'unit', '-', 'SDR videos in Dolby Vision turned off during such a video: the menus go on with it'),
+    ('unit-sdr-off-ends', 'xbmc/windowing/gbm/DVMenus.h',
+     [('    if (s.sdrVideo && !s.sdrSetting)\n      return Why::SDR_OFF;',
+       '    if (!s.sdrSetting)\n      return Why::SDR_OFF;')],
+     'unit', '-', 'SDR videos in Dolby Vision off (the default) ends the menus with no SDR video'),
+    ('unit-sdr-3d', 'xbmc/windowing/gbm/DVMenus.h',
+     [('v.primaries && v.mono && v.standard;', 'v.primaries && v.standard;')],
+     'unit', '-', 'a 3D SDR picture taken for the menus in Dolby Vision'),
+    ('unit-sdr-ll', 'xbmc/windowing/gbm/DVMenus.h',
+     [('v.primaries && v.mono && v.standard;', 'v.primaries && v.mono;')],
+     'unit', '-', 'an SDR video taken for the menus where it is set for Low-Latency or the HDMI 1.4b signalling'),
+    ('unit-sdr-surface', 'xbmc/windowing/gbm/DVMenus.h',
+     [('return SdrPicture(v) && v.drawn && v.surface;', 'return SdrPicture(v) && v.drawn;')],
+     'unit', '-', 'an SDR video carried by the menus in another surface than that of the transport'),
+    ('unit-move-no-sdr', 'xbmc/windowing/gbm/DVModeMove.h',
+     [('(s.nativeOpens || s.sdrOpens || !s.videoOpens)', '(s.nativeOpens || !s.videoOpens)')],
+     'unit', '-', 'the menus do not move into the mode of an SDR video that they carry'),
+    ('unit-move-any-video', 'xbmc/windowing/gbm/DVModeMove.h',
+     [('(s.nativeOpens || s.sdrOpens || !s.videoOpens)', '(s.nativeOpens || s.sdrOpens || s.videoOpens || !s.videoOpens)')],
+     'unit', '-', 'the menus move into the mode of any video that opens, also one that they do not carry'),
     ('render-matrix', 'system/shaders/GLES/2.0/gles_gui_composite.frag',
      [('  0.627403896, 0.069097289, 0.016391439,', '  0.627403896, 0.069097289, 0.026391439,')],
      'render', '-', 'the exact BT.709 to BT.2020 conversion of the GUI composite with a coefficient off'),

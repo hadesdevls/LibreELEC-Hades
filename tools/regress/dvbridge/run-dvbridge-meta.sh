@@ -653,7 +653,8 @@ stage_kernel() {
 # decisions of the menus and of the move of native output into another mode (dvmenus_test.cpp), a frame of the menus
 # drawn as Kodi draws it, with Kodi's GUI composite shader of the tree, and packed (dvmenus_render_test.c), and that
 # shader against the exact conversion in double precision (guipq_test.c: also the shader with its exact conversion
-# taken out, which must be off by more than 2 codes, and its own mutations of the shader).
+# taken out, which must be off by more than 2 codes, and its own mutations of the shader; with an SDR video expanded
+# to HDR, videoscreen.hadesdvsdrexpand, its curve and the mutations of that curve).
 mn_build() { # <test> <output> <tree root> [<mutant tree root>]
   local t=$1 out=$2 R=$3 M=${4:-} S CF f inc
   S=${M:-$R}/tools/dvbridge
@@ -673,7 +674,7 @@ mn_build() { # <test> <output> <tree root> [<mutant tree root>]
     render) bbridge "${M:-$R}" "$T/dvmenus_render_test.c" "$out" || return 1 ;;
     guipq)
       rg_fresh "$out.obj"
-      gcc -std=gnu11 -O1 -g -Wall -I"$GLINC" -c "$T/guipq_test.c" -o "$out.obj/t.o" && rg_shim "$out.obj" &&
+      gcc -std=gnu11 -O1 -g -Wall -I"$GLINC" -I"$S" -c "$T/guipq_test.c" -o "$out.obj/t.o" && rg_shim "$out.obj" &&
         gcc -o "$out" "$out.obj/t.o" "$out.obj/gles_shim.o" -lm "$EGL" || { echo "BUILD FAILED guipq"; return 1; }
       rg_rm "$out.obj" ;;
   esac

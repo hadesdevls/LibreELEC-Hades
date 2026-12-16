@@ -15,12 +15,12 @@
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), what the luma hook of an upscaler's shader sees in a
-# picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the
-# upscalers with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), what the bridge
-# says of an HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the
-# player makes the output picture (stage greyramp), the black
-# lifted in the pixels of standard output (stage blacklift), HDR10 mapped scene by scene and the trades a viewer can
-# ask for (stage dtm).
+# picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the upscalers
+# with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), what the bridge says of an
+# HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the player makes the
+# output picture (stage greyramp), the black lifted in the pixels of standard output (stage blacklift), brighter than
+# mastered in standard output, its pixels and its level 1 block (stage brighter), HDR10 mapped scene by scene and the
+# trades a viewer can ask for (stage dtm).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -43,7 +43,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits greyramp trims p5cover blacklift dtm"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits greyramp trims p5cover blacklift brighter dtm"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1973,6 +1973,126 @@ stage_blacklift() {
     else rg_item blacklift-mutant FAILED "not caught as it must be: $(grep -a -E '^(FAIL|PASSED)' "$O/mut-check.log" | head -n 3 | tr '\n' ' ' | cut -c1-240)"; fi
   else rg_item blacklift-mutant FAILED "the mutant no longer applies or does not build: bring tests/render/mut-blacklift-after-bit.py up to date"; fi
   rg_rm "$RG_W/mut/blacklift" "$O/fb-mut" "$O/mut" "$O/src0-0"
+}
+
+# Brighter than mastered in standard output (a choice that is not the most faithful, dvbridge_render_set_brighter(),
+# videoscreen.hadesdvbrighter), for a display whose peak is BR_PEAK (12-bit PQ, about 1530 cd/m2): the fidelity bench
+# draws the pictures of BL_PICS without it and with it, in the source transport (highlights), in the converted one
+# (highlights: its packer, and the direct way) and in the source transport with a GUI over the top of the picture
+# (highlights and mid-tones, which take that GUI up: the only pixels among those of the metadata that the curve
+# moves, so that its order with the metadata bit is tested there). Without it, every file as the reference sums have
+# it (the same bytes); with it, every block and every pixel against the curve of the scene, written again from its
+# definition and made from the metadata without it (brighter_check.py): the level 1 block sent and the pixels agree
+# with each other both ways. Three mutants of the bridge must fail that check, each in the transport it is about: the
+# curve after the metadata bit (the source transport with the GUI), the pixels taken up and the level 1 block as
+# mastered (the converted transport), the level 1 block taken up and the pixels as they were (the source transport).
+# Never in Low-Latency, whose picture is mapped to the display and sends no metadata: the same pictures in Low-Latency
+# (the converted transport), with brighter than mastered set after Low-Latency and before it, give the bytes of
+# Low-Latency with it off (FB_BRIGHT=3, no mode: the display's peak set, nothing taken up), and the serializer is told
+# nothing of it (no scene said to be taken up, which the player information would show), where standard output took
+# some of them up. Two mutants must fail that: the serializer told of it in Low-Latency (as before it was kept to
+# standard output), and Low-Latency set after it without telling the serializer again.
+BR_PEAK=3250
+# <name>:<spec>:<file of tools/dvbridge>:<tag>:<mode>:<bench settings>:<failure it must give>:<how many>:<failures in all>
+BR_MUTS="after-bit:mut-brighter-after-bit.py:dvbridge_source.c:gui:2:FB_SOURCE=1,FB_GUI=1:the metadata with it cannot be read:1:1
+pixels-only:mut-brighter-pixels-only.py:dvbridge_metadata.h:cnv0:1:FB_SOURCE=0:the blocks sent are:2:2
+l1-only:mut-brighter-l1-only.py:dvbridge_render.c:src0:1:FB_SOURCE=1,FB_STEP=0:lumas off the curve:2:4"
+# <name>:<spec>:<FB_LL>: the Low-Latency mutants (dvbridge_render.c), each run on picture 3 with brighter than mastered 2
+BR_LL_MUTS="ll-told:mut-brighter-ll-told.py:2
+ll-set-after:mut-brighter-ll-set-after.py:1"
+stage_brighter() {
+  local f K L F O c tag mode envs v p ok=1 detail="" args n m name spec file pat want total got all
+  f=$(bin fidbench) || { rg_item brighter FAILED "no fidbench (stage build)"; return 1; }
+  [ -f "$DATA/p3/meta.bin" ] || { rg_item brighter FAILED "no pictures (stage data)"; return 1; }
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/brighter; rg_fresh "$O"
+  for c in src0:1:FB_SOURCE=1,FB_STEP=0 cnv0:1:FB_SOURCE=0 gui:2:FB_SOURCE=1,FB_GUI=1; do
+    tag=${c%%:*}; mode=${c#*:}; envs=${mode#*:}; mode=${mode%%:*}
+    for v in 0 "$mode"; do
+      rg_fresh "$O/$tag-$v"
+      # shellcheck disable=SC2086
+      rg_log "$O/$tag-$v.log" gpu ${envs//,/ } FB_BRIGHT=$v FB_PEAK=$BR_PEAK nice -n 19 timeout 3000 "$f" "$DATA" "$O/$tag-$v" "$tag" $BL_PICS
+    done
+    # without it: the bytes of the reference
+    for p in "$O/$tag-0"/*info.txt; do [ -e "$p" ] && sed -i '/samples not on a whole code/d' "$p"; done
+    ( cd "$O/$tag-0" && sha256sum * ) > "$O/$tag-0.sums"
+    n=$(grep -c -x -F -f "$O/$tag-0.sums" "$REF/f-$tag.sums")
+    if grep -q "^FIDBENCH-OK: 2 of 2 pictures drawn, 0 failures" "$O/$tag-0.log" && [ "$n" = "$(wc -l < "$O/$tag-0.sums")" ]; then
+      detail="$detail $tag: without it $n files as the reference;"
+    else ok=0; detail="$detail $tag: without it $n of $(wc -l < "$O/$tag-0.sums") files as the reference, $(grep -a -m1 -E '^(FIDBENCH|FAIL)' "$O/$tag-0.log" | cut -c1-80);"; fi
+    # with it: every block and every pixel
+    args=""
+    for p in $BL_PICS; do
+      for v in direct composed; do args="$args $O/$tag-0/$tag-p$p-$v.rgba $O/$tag-$mode/$tag-p$p-$v.rgba"; done
+    done
+    # shellcheck disable=SC2046,SC2086
+    $RG_PY "$TS/brighter_check.py" $([ "$tag" = gui ] && echo --order) "$BR_PEAK" "$mode" $args > "$O/$tag-check.log" 2>&1
+    if grep -q "^FIDBENCH-OK: 2 of 2 pictures drawn, 0 failures" "$O/$tag-$mode.log" && grep -a -q '^PASSED: 0 failed$' "$O/$tag-check.log"; then
+      detail="$detail with it (mode $mode) $(grep -a -c ', 0 off the curve' "$O/$tag-check.log") transports and their level 1 on the curve, $(grep -a -m1 '^order:' "$O/$tag-check.log" | cut -d' ' -f2-4) with the order tested;"
+    else ok=0; detail="$detail with it: $(grep -a -m2 -E '^(FAIL|FIDBENCH)' "$O/$tag-check.log" "$O/$tag-$mode.log" | cut -c1-200 | tr '\n' ' ');"; fi
+    rg_rm "$O/$tag-$mode"
+  done
+  rg_item brighter "$([ $ok = 1 ] && echo PASSED || echo FAILED)" "pictures $BL_PICS, peak $BR_PEAK:$detail"
+  # Low-Latency: ll0 with it off (FB_BRIGHT=3), ll1 with it set before Low-Latency, ll2 after
+  local ll t up said same files okll=1 dll=""
+  for ll in ll0:1:3 ll1:1:2 ll2:2:2; do
+    t=${ll%%:*}; v=${ll#*:}; mode=${v#*:}; v=${v%%:*}
+    rg_fresh "$O/$t"
+    # shellcheck disable=SC2086
+    rg_log "$O/$t.log" gpu FB_SOURCE=0 FB_LL=$v FB_BRIGHT=$mode FB_PEAK=$BR_PEAK nice -n 19 timeout 3000 "$f" "$DATA" "$O/$t" cnv0 $BL_PICS
+    n=$(echo $BL_PICS | wc -w)
+    said=$(grep -a -c -E '^picture [0-9]+ brighter: low-latency 1, the setting 0, scene 0 0 0$' "$O/$t.log")
+    if grep -q "^FIDBENCH-OK: $n of $n pictures drawn, 0 failures" "$O/$t.log" && grep -a -q '^settings: Low-Latency on' "$O/$t.log" && [ "$said" = "$n" ]; then
+      dll="$dll $t: $said of $n pictures with nothing told or taken up;"
+    else okll=0; dll="$dll $t: $said of $n pictures with nothing told or taken up, $(grep -a -m2 -E '^(FIDBENCH|FAIL|settings: Low-Latency|picture [0-9]+ brighter)' "$O/$t.log" | grep -v 'scene 0 0 0$' | cut -c1-100 | tr '\n' ' ');"; fi
+  done
+  for t in ll1 ll2; do
+    files=$(cd "$O/ll0" && ls | wc -l); same=0
+    for p in "$O/ll0"/*; do cmp -s "$p" "$O/$t/$(basename "$p")" && same=$((same + 1)); done
+    if [ "$files" -gt 0 ] && [ "$same" = "$files" ] && [ "$(ls "$O/$t" | wc -l)" = "$files" ]; then dll="$dll $t: the same bytes as ll0, $same files;"
+    else okll=0; dll="$dll $t: $same of $files files as ll0 ($(ls "$O/$t" | wc -l) files);"; fi
+  done
+  # (standard output took some of the same pictures up: the check above is not empty)
+  up=$(awk '/^picture [0-9]+ brighter: low-latency 0, the setting 1, scene / && $NF > $(NF-1) {n++} END {print n+0}' "$O/cnv0-1.log")
+  [ "$up" -ge 1 ] || okll=0
+  rg_item brighter-ll "$([ $okll = 1 ] && echo PASSED || echo FAILED)" "Low-Latency, pictures $BL_PICS:$dll standard output took $up of them up"
+  rg_rm "$O/ll0" "$O/ll1" "$O/ll2"
+  # the other direction (the list read on its own descriptor: nothing in the loop takes it from stdin)
+  while IFS=: read -r -u 3 name spec file tag mode envs pat want total; do
+    m=$RG_W/mut/brighter-$name
+    if mutant "brighter-$name" "$TS/$spec" "$file" && rg_bridge "$m" "$L" "$F" "$SRC/fidbench.c" "$O/fb-$name" "$SRC"; then
+      rg_fresh "$O/mut-$name"
+      # shellcheck disable=SC2086
+      rg_log "$O/mut-$name.log" gpu ${envs//,/ } FB_BRIGHT=$mode FB_PEAK=$BR_PEAK nice -n 19 timeout 3000 "$O/fb-$name" "$DATA" "$O/mut-$name" "$tag" 3
+      args=""
+      for v in direct composed; do args="$args $O/$tag-0/$tag-p3-$v.rgba $O/mut-$name/$tag-p3-$v.rgba"; done
+      # shellcheck disable=SC2086
+      $RG_PY "$TS/brighter_check.py" "$BR_PEAK" "$mode" $args > "$O/mut-$name-check.log" 2>&1
+      got=$(grep -a -c "^FAIL: .*$pat" "$O/mut-$name-check.log"); all=$(grep -a -c '^FAIL:' "$O/mut-$name-check.log")
+      if grep -q "^FIDBENCH-OK: 1 of 1 pictures drawn, 0 failures" "$O/mut-$name.log" && [ "$got" = "$want" ] && [ "$all" = "$total" ]; then
+        rg_item "brighter-mutant-$name" PASSED "$(sed -n 's/^# mutant: //p' "$TS/$spec"): caught as it must be, $got checks ($pat), $all in all"
+      else
+        rg_item "brighter-mutant-$name" FAILED "not caught as it must be ($want of \"$pat\", $total in all): $got of them, $all in all; $(grep -a -m2 -E '^(FAIL|FIDBENCH)' "$O/mut-$name-check.log" "$O/mut-$name.log" | cut -c1-160 | tr '\n' ' ')"
+      fi
+    else rg_item "brighter-mutant-$name" FAILED "the mutant no longer applies or does not build: bring tests/render/$spec up to date"; fi
+    rg_rm "$m" "$O/fb-$name" "$O/mut-$name"
+  done 3<<< "$BR_MUTS"
+  # Low-Latency, the other direction: each mutant must give picture 3 said to be taken up in Low-Latency
+  while IFS=: read -r -u 3 name spec v; do
+    m=$RG_W/mut/brighter-$name
+    if mutant "brighter-$name" "$TS/$spec" dvbridge_render.c && rg_bridge "$m" "$L" "$F" "$SRC/fidbench.c" "$O/fb-$name" "$SRC"; then
+      rg_fresh "$O/mut-$name"
+      rg_log "$O/mut-$name.log" gpu FB_SOURCE=0 FB_LL=$v FB_BRIGHT=2 FB_PEAK=$BR_PEAK nice -n 19 timeout 3000 "$O/fb-$name" "$DATA" "$O/mut-$name" cnv0 3
+      got=$(awk '/^picture 3 brighter: low-latency 1, the setting 2, scene / && $NF > $(NF-1) {n++} END {print n+0}' "$O/mut-$name.log")
+      if grep -q "^FIDBENCH-OK: 1 of 1 pictures drawn, 0 failures" "$O/mut-$name.log" && grep -a -q '^settings: Low-Latency on' "$O/mut-$name.log" && [ "$got" = 1 ]; then
+        rg_item "brighter-mutant-$name" PASSED "$(sed -n 's/^# mutant: //p' "$TS/$spec"): caught as it must be, picture 3 said to be taken up in Low-Latency"
+      else
+        rg_item "brighter-mutant-$name" FAILED "not caught as it must be: $got pictures said to be taken up; $(grep -a -m3 -E '^(FAIL|FIDBENCH|settings: Low|picture 3 brighter)' "$O/mut-$name.log" | cut -c1-120 | tr '\n' ' ')"
+      fi
+    else rg_item "brighter-mutant-$name" FAILED "the mutant no longer applies or does not build: bring tests/render/$spec up to date"; fi
+    rg_rm "$m" "$O/fb-$name" "$O/mut-$name"
+  done 3<<< "$BR_LL_MUTS"
+  rg_rm "$O/src0-0" "$O/cnv0-0" "$O/gui-0"
 }
 
 stage_hlg8() {
