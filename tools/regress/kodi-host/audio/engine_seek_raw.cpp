@@ -418,6 +418,15 @@ TEST_F(JoinRaw, TheOutputGoesBackToTheInterfaceAtTheEnd)
 // As Kodi has it, zeros: nothing was packed yet on that output. With the receiver woken
 // (audiooutput.hadeswakereceiver, off by default), pause bursts of the format in their place. Either way the first
 // frame heard is the first packet the player gave, at its time against the clock.
+//
+// The clock is set once the output has filled the device with its silence, right after the sink started its next
+// write of it: a period of the stream before the one after. A write of silence that starts between the clock's start
+// and the engine's measure of the first packet (CActiveAE::StartError()) goes out before that packet and is in no
+// delay that the player read: the packet is late by it, and the engine rightly leaves it out, the receiver woken or
+// not. Set in the middle of the first fill (seen in the whole run of the audio tests with AddressSanitizer, DTS with
+// the receiver woken: the clock 0.1 ms before the sink's 14th write of silence, one every 0.16 ms), the start lost its
+// first packet, 10.67 ms; alone, the test had filled the device 5 to 8 ms before the clock, and passed. What the test
+// checks, what goes out before the frame and that waking the receiver does not move it, does not depend on that.
 struct StartRaw : SeekRaw
 {
   void Wake(bool on)
@@ -443,7 +452,37 @@ struct StartRaw : SeekRaw
     uint32_t firstPacket = UINT32_MAX; // its number
     double firstErrMs = 1e300; // where it plays against the clock (positive: the sound ahead)
     std::vector<std::string> log; // what the engine said of the start
+    std::string writes; // what the device took from 1 ms before the resume to the first frame
   };
+
+  // waits until the output has filled the device with its silence (the sink's next write waits for room) and the sink
+  // has just started its next write of it (the delay that the stream tells goes up by a period of the stream): true
+  // then, false if not within 2 s
+  bool AfterASinkWrite(const Format& f)
+  {
+    Device& d = Device::Get();
+    const double end = NowMs() + 2000;
+    for (bool full = false; !full;)
+    {
+      {
+        std::lock_guard<std::mutex> l(d.lock);
+        full = d.endsAt - NowMs() > d.bufferMs - f.ms;
+      }
+      if (!full && NowMs() > end)
+        return false;
+      if (!full)
+        std::this_thread::sleep_for(100us);
+    }
+    for (double last = m_stream->GetDelay() * 1000; NowMs() < end;)
+    {
+      std::this_thread::sleep_for(100us);
+      const double now = m_stream->GetDelay() * 1000;
+      if (now > last + f.ms / 2)
+        return true;
+      last = now;
+    }
+    return false;
+  }
   Before StartOf(const Format& f)
   {
     Before b;
@@ -469,6 +508,13 @@ struct StartRaw : SeekRaw
 
     m_next = 0;
     const double pts = Feed(f, 0x55, 10000, -1);
+    const bool settled = AfterASinkWrite(f);
+    EXPECT_TRUE(settled) << "the output did not fill the device with its silence, or wrote no more of it";
+    if (!settled)
+    {
+      m_stream.reset();
+      return b;
+    }
     clock.Set(pts - m_stream->GetDelay() * 1000, true);
     const double startedAt = NowMs();
     m_stream->Resume();
@@ -505,6 +551,15 @@ struct StartRaw : SeekRaw
       if (first > 0)
         b.last = KindOf(pieces[first - 1]);
     }
+    static const char* const KINDS[] = {"zeros", "pause", "frame", "frame", "other"};
+    for (size_t i = 0; i < pieces.size() && i <= first; ++i)
+      if (pieces[i].writtenAt >= startedAt - 1)
+      {
+        char one[48];
+        snprintf(one, sizeof(one), " %s %+.3f", KINDS[static_cast<int>(KindOf(pieces[i]))],
+                 pieces[i].writtenAt - startedAt);
+        b.writes += one;
+      }
     // the first packet heard, by its number, and where its burst plays against the clock (set once, before the
     // resume)
     for (const Piece& p : pieces)
@@ -558,8 +613,13 @@ TEST_F(StartRaw, PauseBurstsBeforeTheFirstFrameWithTheReceiverWoken)
       EXPECT_EQ(0u, b->firstPacket) << which << ": the beginning of the stream was not heard";
       // (where it was not, what the engine said of the start: whether it left packets out as late)
       if (b->firstPacket != 0u)
+      {
         for (const std::string& line : b->log)
           printf("STARTRAW %s, %s: %s\n", f.name, which, line.c_str());
+        printf("STARTRAW %s, %s: what the device took from 1 ms before the resume to the first frame (ms from the "
+               "resume):%s\n",
+               f.name, which, b->writes.c_str());
+      }
       EXPECT_LT(std::fabs(b->firstErrMs), ON_TIME_MS) << which << ": the first frame is off its time";
     }
   }
