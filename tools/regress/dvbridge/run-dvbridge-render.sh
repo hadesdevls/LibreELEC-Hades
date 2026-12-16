@@ -15,7 +15,8 @@
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
 # measurement and the choices around them (stage dvdefaults), the response of Dolby Vision mapped to SDR to the
-# scene's minimum (stage l1min), the HDR10 metadata told of Dolby Vision for each kind of level 6 block (stage
+# scene's minimum (stage l1min), the clip trim of level 8 in the mapping to a display (stage cliptrim), the HDR10
+# metadata told of Dolby Vision for each kind of level 6 block (stage
 # l6static), where brighter than mastered starts and how much of its rise it gives where Hades maps Dolby Vision to the
 # display (stage expandshape), what the luma hook of an upscaler's shader sees in a
 # picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the upscalers
@@ -47,7 +48,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min cliptrim l6static expandshape upscaledv upscalesrc acnet hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1708,6 +1709,61 @@ stage_l1min() {
   else rg_item l1min-mutant-phi-linear FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/l1min-phi-linear" "$O/mp"
   rg_rm "$O/t"
+}
+
+# The clip trim of level 8 in the mapping of Dolby Vision to a display (cliptrim_test.c, 2.0: dvbridge_level1_clip()
+# of dvbridge_placebo.c, what dvbridge_trims.h says is taken), against the rule computed apart: in one direction
+# nothing is taken (no clip trim, 2048, a code below 2048 also in one block of a blend, codes in both blocks of a
+# blend, the trims of the mapping off,
+# metadata without a level 254 block, the block for the target at 2048 among others, the nearest block below at 2048,
+# a block whose target is not known, two blocks of the nearest target, a source no brighter than the display or than
+# the block above, a scene at 4095) and the tone table is that without it, bit for bit; in the other, one code of
+# the scene's brightest for each code above 2048 from a block for the target, else the blend of the nearest block
+# below and the nearest above ((Tu - T) / (Tu - Tb) and (T - Tb) / (Tu - Tb), the other at 2048; the source's peak
+# as the top where none
+# is above; the block above whole where none is below), never past 4095, and the table is that of a scene whose
+# brightest is there. Fourteen mutants, each caught by its own checks and no other: codes below 2048 taken, twice the
+# scale, the block below taken whole, the trims' switch ignored, the mapping not given the clip, the last of two
+# blocks for the target taken, no ceiling, the shares of the blend swapped, the farthest block below or above looked
+# for, a block of a target not known passed over, the first of two blocks of one target taken, the source's peak not
+# compared, codes in both blocks of a blend taken.
+stage_cliptrim() {
+  local K L F O v n o m name ere what
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/cliptrim; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/cliptrim_test.c" "$O/t" ||
+    { rg_item cliptrim FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/cliptrim.log" nice -n 19 timeout 600 "$O/t"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/cliptrim.log" '^PASSED: 0 failed$')
+  rg_item cliptrim "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/cliptrim.log") checks, $(grep -a -c '^ok:   clip-' "$O/cliptrim.log") clips as the rule gives them, $(grep -a -c '^ok:   same-' "$O/cliptrim.log") cases with none"
+  local M=(
+    "sign;^FAIL: (table-)?same-hdr1000-none-(negative|negative-below|absent|blend-negative|blend-absent):;codes below 2048 (and 0) taken"
+    "scale;^FAIL: clip-;two codes for each code"
+    "whole;^FAIL: clip-(hdr1000|ll1202)-below;the block below the target taken whole"
+    "trims-off;^FAIL: (table-)?same-(hdr1000|sdr100)-trims-off-none-trims-off;taken with the trims off"
+    "unmapped;^FAIL: (map|table|moves)-(hdr1000|ll1202|sdr100)-;the mapping not given the clip"
+    "last-own;^FAIL: clip-hdr1000-own-first-of-two:;the last of two blocks for the target taken"
+    "ceiling;^FAIL: clip-hdr1000-own48-clamp:;no ceiling at 4095"
+    "blend-swap;^FAIL: clip-(hdr1000|ll1202)-blend-;the shares of the blend swapped"
+    "farthest-below;^FAIL: (clip|moves)-(hdr1000|ll1202)-below-nearest-;the farthest block below looked for"
+    "farthest-above;^FAIL: (clip|moves)-(hdr1000|sdr100)-above-nearest-;the farthest block above looked for"
+    "unknown-ignored;^FAIL: (table-)?same-hdr1000-none-unknown-with-known:;a block of a target not known passed over"
+    "tie-taken;^FAIL: (table-)?same-(hdr1000-none-tie-above|ll1202-none-tie-below):;the first of two blocks of one target taken"
+    "both-coded;^FAIL: (table-)?same-hdr1000-none-blend-both-coded:;codes in both blocks of a blend taken"
+    "source-ignored;^FAIL: (table-)?same-(hdr1000-none-(above-at-source|blend-above-source)|ll1202-none-source-1000):;the source's peak not compared"
+  )
+  for m in "${M[@]}"; do
+    IFS=';' read -r name ere what <<< "$m"
+    if mutant "cliptrim-$name" "$TS/mut-cliptrim-$name.py" dvbridge_placebo.c &&
+      rg_bridge "$RG_W/mut/cliptrim-$name" "$L" "$F" "$TS/cliptrim_test.c" "$O/m-$name"; then
+      rg_log "$O/m-$name.log" nice -n 19 timeout 600 "$O/m-$name" < /dev/null
+      n=$(grep -a -c -E "$ere" "$O/m-$name.log"); o=$(grep -a '^FAIL:' "$O/m-$name.log" | grep -a -c -v -E "$ere")
+      if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then rg_item "cliptrim-mutant-$name" PASSED "$what: caught, $n checks of it fail and no other"
+      else rg_item "cliptrim-mutant-$name" FAILED "$what: $n checks of it fail, $o others"; fi
+    else rg_item "cliptrim-mutant-$name" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/cliptrim-$name" "$O/m-$name"
+  done
 }
 
 # The HDR10 metadata an output is told of a picture of Dolby Vision (l6static_test.c, 2.0: dvbridge_hdr10_static()) for

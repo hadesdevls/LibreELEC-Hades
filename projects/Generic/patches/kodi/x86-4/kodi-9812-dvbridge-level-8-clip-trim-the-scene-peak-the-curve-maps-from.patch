@@ -1,0 +1,475 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:05:46 +0000
+Subject: [PATCH] [Hades][DVBridge] Level 8 clip trim: the scene peak the curve
+ maps from
+
+The clip trim of level 8 (content mapping v4.0) now moves the scene's
+brightest that the tone curve maps from, as a licensed decoder was
+measured to move it. From the first block for the display's target,
+the brightest goes up by one 12-bit PQ code for each code above 2048,
+and never past 4095. With no block for the target, the nearest block
+below the target (Tb) and the nearest above it (Tu) are blended in PQ:
+(Tu - T) / (Tu - Tb) of the code of the one below and (T - Tb) /
+(Tu - Tb) of the one above, T being the display's target. With no
+block above, the source's peak S (source_max_pq) is the top of that
+blend, with no clip of its own, so the block below gives
+(S - T) / (S - Tb). With no block below, the block above is taken
+whole. Farther blocks give nothing. Where the moved brightest is still
+at or below the display's peak, nothing is mapped, as for any such
+scene.
+
+Measured with blocks for 100, 600, 1000, 1202 and 2000 cd/m2, alone and
+two to four together, on scenes of 150 to 4000 cd/m2 with codes from 16
+to 256 above 2048:
+- one code for each code from a block for the target: 1.00 to 1.06 at
+  1000 and 1202 cd/m2;
+- a block of 100 cd/m2 alone, on a source of 4000 cd/m2: 0.375 to 0.40
+  of it at 1000 cd/m2 (the rule gives 0.382) and 0.31 to 0.35 at 1202
+  (0.331);
+- blends: 0.236 and 0.764 for 100 and 2000 cd/m2 at 1000 (measured
+  0.234 to 0.246 and 0.754 to 0.797); 0.575 and 0.425 for 600 and 2000
+  (0.570 to 0.598 and 0.422 to 0.445); 0.735 and 0.265 for 1000 and
+  2000 at 1202 (0.750 to 0.781 and 0.266 to 0.277); 0.730 for 600 with
+  none above (0.723 to 0.758); a block of 2000 alone at 1000: whole
+  (0.980 to 1.039);
+- from a source of 1000 cd/m2, nothing at 1000 or 1202.
+Each share of a blend was measured with the other block at 2048. A
+blend with codes in both blocks was not measured, and nothing is taken
+from it.
+
+With the rule, no scene left out of the fit came out further from the
+decoder's picture in HDR10 or Low-Latency. The scenes it moves came
+from 30 to 96 PQ codes (rms) away to 22 to 29, about what the spline's
+curve differs from the decoder's without any clip trim.
+
+Codes below 2048 moved the decoder's scene down by the same shares, but
+the bridge's curve, moved so, went further from the decoder's picture
+in 15 of 24 scenes, as the decoder's curve then comes nearer to the
+bridge's own. They are not taken. A block whose target is not known,
+two blocks of the nearest target, and a source no brighter than the
+display or the block above were not measured. Nothing is taken from
+those either.
+
+The clip trim goes with the trims of each mapping: on by default for an
+HDR display and Low-Latency, off by default for SDR. To SDR the
+decoder's curve is not the bridge's, and the rule of the block for the
+target took 5 of 10 scenes of two films further from the decoder's
+picture (by 0.5 to 2.5 codes), as the other trims do there. Without a
+clip trim, or with 2048, every picture is mapped as before, bit for
+bit. The first picture of a stream that takes one is noted in the log,
+with the one or two blocks and their shares.
+---
+ tools/dvbridge/dvbridge_core.h                |   6 +
+ tools/dvbridge/dvbridge_placebo.c             | 161 ++++++++++++++++--
+ tools/dvbridge/dvbridge_placebo.h             |   6 +
+ tools/dvbridge/dvbridge_render.c              |  23 ++-
+ tools/dvbridge/dvbridge_render.h              |   6 +
+ tools/dvbridge/dvbridge_trims.h               |  42 ++++-
+ .../VideoRenderers/DVBridgeGLES.cpp           |  17 ++
+ 7 files changed, 239 insertions(+), 22 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 3d454e580af47dc1b0f1d84bbf683a3055a12050..834a92afd430af7c20f61ee3b527aca6f10b4b36 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -371,6 +371,12 @@ struct dvbridge_level1 {
+     unsigned l1[3];      /* the level 1 block: min, max, avg (codes of 4095) */
+     int offset[3];       /* the level 3 block: the min, max and avg offsets in its codes, less 2048 */
+     float min, max, avg; /* PQ in [0, 1]: level 1 + level 3 where applied, else level 1 */
++    /* Hades: the clip trim of level 8 in the mapping to a display (dvbridge_level1_clip(), dvbridge_trims.h):
++     * clip_code, the codes of the one or two blocks taken (0 where none); clip_weight, the share of each that the
++     * display's target takes; clip, what they add to max (PQ), never past 1. 0 where none: the mapping reads max as
++     * before, bit for bit */
++    unsigned clip_code[2];
++    float clip_weight[2], clip;
+ };
+ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+                                 struct dvbridge_reading *reading);
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 8f1fc81fd5fb9c033b557631cf22515c05844d18..6f279081de5ba3132a0efaf960ec1387519e26f0 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -622,6 +622,21 @@ bool dvbridge_level1_effective(const void *metadata, size_t bytes, struct dvbrid
+     return true;
+ }
+ 
++/* Hades: the target of a level 8 block (12-bit PQ): that of the first level 10 block of its index in the same
++ * metadata, or else that of a predefined target display whose peak is published
++ * (dvbridge_trim_l8_preset_nits()); 0 where neither gives one */
++static unsigned l8_target(const AVDOVIMetadata *m, const AVDOVIDmData *e)
++{
++    for (int j = 0; j < m->num_ext_blocks; ++j) {
++        const AVDOVIDmData *t = av_dovi_get_ext(m, j);
++        if (t->level == 10 && t->l10.target_display_index == e->l8.target_display_index &&
++            t->l10.target_max_pq > t->l10.target_min_pq && t->l10.target_max_pq <= 4095)
++            return t->l10.target_max_pq;
++    }
++    const double preset = dvbridge_trim_l8_preset_nits(e->l8.target_display_index);
++    return preset > 0.0 ? dvbridge_trim_pq12(preset) : 0;
++}
++
+ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct dvbridge_trim *out)
+ {
+     if (!out || !metadata || (uintptr_t)metadata % _Alignof(AVDOVIMetadata) ||
+@@ -672,16 +687,7 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+         const AVDOVIDmData *e = av_dovi_get_ext(m, i);
+         if (e->level != 8)
+             continue;
+-        unsigned target = 0;
+-        for (int j = 0; j < m->num_ext_blocks && !target; ++j) {
+-            const AVDOVIDmData *t = av_dovi_get_ext(m, j);
+-            if (t->level == 10 && t->l10.target_display_index == e->l8.target_display_index &&
+-                t->l10.target_max_pq > t->l10.target_min_pq && t->l10.target_max_pq <= 4095)
+-                target = t->l10.target_max_pq;
+-        }
+-        const double preset = dvbridge_trim_l8_preset_nits(e->l8.target_display_index);
+-        if (!target && preset > 0.0)
+-            target = dvbridge_trim_pq12(preset);
++        const unsigned target = l8_target(m, e);
+         if (!target)
+             continue; /* a target that neither the metadata nor a published preset gives */
+         if (out->blocks < 8)
+@@ -721,6 +727,135 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+     return true;
+ }
+ 
++/* Hades: the level 8 blocks whose clip trims a display of the peak `peak` (cd/m2) takes, and the share of each that
++ * it takes, as dvbridge_trims.h says, in metadata of content mapping v4.0 (a level 254 block); targets are compared
++ * as 12-bit PQ codes, as the trims compare them, T the display's:
++ * - the first block for the display's target (to within one code), whole, and no other;
++ * - where none is, a blend of the nearest target below T (Tb) and the nearest above it (Tu):
++ *   (Tu - T) / (Tu - Tb) of the block below and (T - Tb) / (Tu - Tb) of the block above; with no block above, the
++ *   source's peak S (source_max_pq) is the top of the blend and has no clip of its own: (S - T) / (S - Tb) of the
++ *   block below; with no block below, the block above whole.
++ * None (0) where it was not measured: a level 8 block whose target is not known, two blocks of the nearest target
++ * on one side, a source no brighter than the display or than the block above. The blocks taken in block[], their
++ * shares in weight[]; returns how many (0 to 2), and the picture is mapped as without it where none. */
++static int clip_blocks(const AVDOVIMetadata *m, float peak, const AVDOVIDmData *block[2], double weight[2])
++{
++    bool cm40 = false;
++    for (int i = 0; i < m->num_ext_blocks && !cm40; ++i)
++        cm40 = av_dovi_get_ext(m, i)->level == 254;
++    if (!cm40)
++        return 0;
++    const unsigned want = dvbridge_trim_pq12(peak);
++    const AVDOVIDmData *own = NULL, *below = NULL, *above = NULL;
++    unsigned below_target = 0, above_target = 0;
++    bool unknown = false, below_twice = false, above_twice = false;
++    for (int i = 0; i < m->num_ext_blocks; ++i) {
++        const AVDOVIDmData *e = av_dovi_get_ext(m, i);
++        if (e->level != 8)
++            continue;
++        const unsigned target = l8_target(m, e);
++        if (!target) {
++            unknown = true;
++            continue;
++        }
++        const unsigned distance = target > want ? target - want : want - target;
++        if (distance <= 1) {
++            if (!own)
++                own = e;
++        } else if (target < want) {
++            if (!below || target > below_target + 1) {
++                below = e;
++                below_target = target;
++                below_twice = false;
++            } else if (target + 1 >= below_target) {
++                below_twice = true;
++            }
++        } else if (!above || target + 1 < above_target) {
++            above = e;
++            above_target = target;
++            above_twice = false;
++        } else if (target <= above_target + 1) {
++            above_twice = true;
++        }
++    }
++    if (own) {
++        block[0] = own;
++        weight[0] = 1.0;
++        return 1;
++    }
++    if (unknown || below_twice || above_twice)
++        return 0;
++    const double s = av_dovi_get_color(m)->source_max_pq / 4095.0;
++    const double t = want / 4095.0, b = below_target / 4095.0, u = above_target / 4095.0;
++    if (!(s <= 1.0))
++        return 0;
++    if (below && above) {
++        if (!(u < s))
++            return 0;
++        block[0] = below;
++        weight[0] = (u - t) / (u - b);
++        block[1] = above;
++        weight[1] = (t - b) / (u - b);
++        return 2;
++    }
++    if (below) {
++        if (!(t < s))
++            return 0;
++        block[0] = below;
++        weight[0] = (s - t) / (s - b);
++        return 1;
++    }
++    if (above) {
++        if (!(u < s))
++            return 0;
++        block[0] = above;
++        weight[0] = 1.0;
++        return 1;
++    }
++    return 0;
++}
++
++void dvbridge_level1_clip(const void *metadata, size_t bytes, const struct dvbridge_hdr10_mapping *m,
++                          struct dvbridge_level1 *level1)
++{
++    if (!level1)
++        return;
++    level1->clip_code[0] = level1->clip_code[1] = 0;
++    level1->clip_weight[0] = level1->clip_weight[1] = 0.0f;
++    level1->clip = 0.0f;
++    if (!m || !m->trims || !metadata || (uintptr_t)metadata % _Alignof(AVDOVIMetadata) ||
++        !dvbridge_dv_readable(metadata, bytes) || !(m->peak >= 1.0f) || m->peak > 10000.0f)
++        return;
++    const AVDOVIDmData *block[2] = {NULL, NULL};
++    double weight[2] = {0.0, 0.0};
++    const int n = clip_blocks(metadata, m->peak, block, weight);
++    /* one 12-bit PQ code of the scene's peak for each code of a clip trim, by its share */
++    double add = 0.0;
++    int coded = 0;
++    for (int i = 0; i < n; ++i) {
++        const unsigned code = block[i]->l8.clip_trim;
++        /* the one gate of the sign: codes from 2048 up, the side that took the mapping nearer to the decoder's
++         * (dvbridge_trims.h: below 2048 it went further); FFmpeg leaves 0 where a block is too short to carry one
++         * (fewer than 13 bytes) */
++        if (code < DVBRIDGE_TRIM_NEUTRAL || code > 4095)
++            return;
++        coded += code != DVBRIDGE_TRIM_NEUTRAL;
++        add += weight[i] * ((double)code - DVBRIDGE_TRIM_NEUTRAL) / 4095.0;
++    }
++    /* of a blend, the code of one block with the other at 2048, as measured; codes in both were not measured */
++    if (coded > 1)
++        return;
++    /* the peak never past 4095 (a scene already there: none) */
++    const double room = 1.0 - (double)level1->max;
++    if (add == 0.0 || !(room > 0.0))
++        return;
++    for (int i = 0; i < n; ++i) {
++        level1->clip_code[i] = block[i]->l8.clip_trim;
++        level1->clip_weight[i] = (float)weight[i];
++    }
++    level1->clip = (float)(add < room ? add : room);
++}
++
+ /* Hades: brighter than mastered (dvbridge_hdr10_mapping::expand), a choice that is not the most faithful, off by
+  * default. With the display brighter than the scene, the mapping shows the scene as mastered; this takes it up
+  * towards the display's peak instead, with libplacebo's inverse tone mapping and a curve of its own, in PQ: the
+@@ -952,6 +1087,12 @@ void dvbridge_display_mapping(const struct dvbridge_hdr10_mapping *m, const int
+         source->hdr.max_pq_y = level1->max;
+         source->hdr.avg_pq_y = level1->avg;
+     }
++    /* Hades: ... and that brightest moved by the clip trim of level 8 where it is taken (dvbridge_level1_clip()):
++     * the curve maps the scene as one whose brightest is there. None: as before, bit for bit. */
++    if (level1 && level1->clip != 0.0f) {
++        const float moved = level1->max + level1->clip;
++        source->hdr.max_pq_y = moved < 1.0f ? moved : 1.0f;
++    }
+     if (m->source_known)
+         source->hdr.prim = (struct pl_raw_primaries){
+             .red = {m->source_xy[0], m->source_xy[1]}, .green = {m->source_xy[2], m->source_xy[3]},
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index 44878e46dcefbc65d7600033e1bdb92fb79dcdf6..adba8a39157d9b849550cb4a39d68f9e1ca3fa30 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -471,6 +471,12 @@ bool dvbridge_level1_effective(const void *metadata, size_t bytes, struct dvbrid
+  * out->active
+  * whether it changes the picture (a block of all codes 2048 does not). */
+ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct dvbridge_trim *out);
++/* Hades: the clip trim of level 8 in the mapping m of a picture to a display, into level1 (the one that
++ * dvbridge_level1_effective() filled from the same metadata): clip_code, clip_weight and clip, where the trims of
++ * the mapping are on (m->trims) and the metadata are one of the cases that dvbridge_trims.h says are applied; else
++ * they are left 0, and the picture is mapped as before, bit for bit. */
++void dvbridge_level1_clip(const void *metadata, size_t bytes, const struct dvbridge_hdr10_mapping *m,
++                          struct dvbridge_level1 *level1);
+ /* Hades: the mapping of a picture to a display (to HDR10, to SDR, or Low-Latency) as libplacebo is asked for it:
+  * what the source says of itself (source), the target colour space and the parameters of the colour mapping, for the
+  * mapping m, with the sizes of its gamut mapping table (size: intensity, chroma, hue) and the level 1 of the picture
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index df08855b58bf9ca8b1998ad44bbabc76e7a924a3..312260ae177b328f9118f8fea9e4fe722cde0174 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -50,6 +50,7 @@ enum {
+     NOTE_L5_NONE = 262144,
+     NOTE_L1_NONE = 524288,
+     NOTE_L1_CAPPED = 1048576,
++    NOTE_CLIP = 2097152,
+ };
+ 
+ /* Hades: the bridge's own passes that are timed (dvbridge_render_time_passes()), each with a few
+@@ -902,7 +903,8 @@ static void map_hdr10plus(struct dvbridge_renderer *r, const struct dvbridge_hdr
+ static bool ll_curve_usable(struct dvbridge_renderer *r);
+ static bool ll_curve_retry(struct dvbridge_renderer *r, bool ok);
+ static void ll_curve_kept(struct dvbridge_renderer *r, bool ok);
+-static const struct dvbridge_level1 *level1_noted(struct dvbridge_renderer *r, const void *metadata,
++static const struct dvbridge_level1 *level1_noted(struct dvbridge_renderer *r,
++                                                  const struct dvbridge_hdr10_mapping *m, const void *metadata,
+                                                   size_t bytes, struct dvbridge_level1 *level1);
+ static bool trim_prepare(struct dvbridge_renderer *r, const struct dvbridge_hdr10_mapping *m,
+                          const void *metadata, size_t bytes, struct trim_pass *t);
+@@ -1051,6 +1053,7 @@ bool dvbridge_render_take_notes(struct dvbridge_renderer *r, struct dvbridge_ren
+     notes->l5_none = r->fresh & NOTE_L5_NONE;
+     notes->l1_none = r->fresh & NOTE_L1_NONE;
+     notes->l1_capped = r->fresh & NOTE_L1_CAPPED;
++    notes->clip_used = r->fresh & NOTE_CLIP;
+     notes->level_skipped = r->fresh & NOTE_LEVEL_SKIPPED;
+     notes->bl_depth = r->fresh & NOTE_BL_DEPTH;
+     notes->el_depth = r->fresh & NOTE_EL_DEPTH;
+@@ -2366,7 +2369,7 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+         map_to_display(r, &r->ll_mapping, &image.color, &target.color, &ll_color,
+                        r->base_transfer == DVBRIDGE_BASE_HLG_TO_PQ
+                            ? NULL
+-                           : level1_noted(r, metadata, bytes, &level1));
++                           : level1_noted(r, &r->ll_mapping, metadata, bytes, &level1));
+         /* Hades: HDR10+ sent as Dolby Vision: a picture whose HDR10+ metadata carry a tone curve that can be used
+          * is mapped by it, as an HDR10+ picture adapted to the display is (dvbridge_render_set_hdr10plus()); its
+          * level 1, made from the same metadata, is then not what the curve maps from. Anything else as before. */
+@@ -2970,10 +2973,13 @@ static const int *gamut_table_size(struct dvbridge_renderer *r)
+     return size;
+ }
+ 
+-/* Hades: level 1 with level 3 for the mapping of a picture to a display (dvbridge_level1_effective()),
++/* Hades: level 1 with level 3 for the mapping m of a picture to a display (dvbridge_level1_effective()),
+  * and the offsets noted for the log, once each in a stream: of the first picture whose offsets are
+- * added, and of the first whose offsets 6.1.9 refuses. NULL where the metadata have no level 1. */
+-static const struct dvbridge_level1 *level1_noted(struct dvbridge_renderer *r, const void *metadata,
++ * added, and of the first whose offsets 6.1.9 refuses. NULL where the metadata have no level 1.
++ * Hades: ... with the clip trim of level 8 that the mapping takes (dvbridge_level1_clip()), noted for the first
++ * picture that has one. */
++static const struct dvbridge_level1 *level1_noted(struct dvbridge_renderer *r,
++                                                  const struct dvbridge_hdr10_mapping *m, const void *metadata,
+                                                   size_t bytes, struct dvbridge_level1 *level1)
+ {
+     if (!dvbridge_level1_effective(metadata, bytes, level1))
+@@ -2982,6 +2988,11 @@ static const struct dvbridge_level1 *level1_noted(struct dvbridge_renderer *r, c
+         r->notes.level3 = *level1;
+     else if (level1->level3 && !level1->applied && note(r, NOTE_LEVEL3_REFUSED))
+         r->notes.level3_not_used = *level1;
++    dvbridge_level1_clip(metadata, bytes, m, level1);
++    if (level1->clip != 0.0f && note(r, NOTE_CLIP)) {
++        r->notes.clip = *level1;
++        r->notes.clip_peak = m->peak;
++    }
+     return level1;
+ }
+ 
+@@ -3951,7 +3962,7 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+     if (r->hdr10_mapping.enabled) {
+         struct dvbridge_level1 level1;
+         map_to_display(r, &r->hdr10_mapping, &image.color, &target.color, &mapping,
+-                       level1_noted(r, metadata, bytes, &level1));
++                       level1_noted(r, &r->hdr10_mapping, metadata, bytes, &level1));
+         /* Hades: a plain PQ picture with HDR10+ metadata: guided by them (dvbridge_hdr10plus_map.h) */
+         if (plain && !plain->hlg)
+             map_hdr10plus(r, &r->hdr10_mapping, &image.color, &mapping, &plain->hdr10plus, false);
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 36ea4fe2a36e22474df592a52a001a1c879b6931..9985149e2636d718c54c8cd85b827a8847838b48 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -107,6 +107,12 @@ struct dvbridge_render_notes {
+     int trim_off_why;
+     struct dvbridge_trim trim;
+     float trim_peak;
++    /* Hades: the first picture of the stream whose scene peak the clip trim of a level 8 block moved in the
++     * mapping to the display (dvbridge_level1_clip()): clip, its level 1 with the clip; clip_peak, the display's
++     * peak (cd/m2; for SDR, the white) */
++    bool clip_used;
++    struct dvbridge_level1 clip;
++    float clip_peak;
+     /* Hades: the first picture of the stream mapped by its HDR10+ metadata (dvbridge_plain::hdr10plus), once
+      * each: hdr10plus_curve, by its tone curve; hdr10plus_statistics, by the curve of the mapping from the
+      * scene's brightest of its statistics (a picture whose HDR10+ metadata carry no usable curve). hdr10plus:
+diff --git a/tools/dvbridge/dvbridge_trims.h b/tools/dvbridge/dvbridge_trims.h
+index 2f8c008c3973ae5d1f3c7639b6eb7f02829cb44b..aef8a3558b09f8868080e46981ee131e73217a57 100644
+--- a/tools/dvbridge/dvbridge_trims.h
++++ b/tools/dvbridge/dvbridge_trims.h
+@@ -101,14 +101,44 @@
+  * code. Its trim_chroma_weight and trim_saturation_gain are read as those of level 2 and drawn where those are (at
+  * 100 cd/m2 one of the decoder's chroma tables was the same for a level 8 saturation gain as for a level 2 one of
+  * the same code; at 1202 a neutral level 8 block itself changed two words of one, and the two did not agree; the
+- * chroma weight's agreed at neither: not verified). The other values of level 8 (ms_weight, target_mid_contrast,
+- * clip_trim and the six saturation and six hue vectors) are defined in none of the documents above and are not
+- * applied (the decoder, measured in 2.0 with one of them moved at a time in a block for its target: ms_weight 3072 and
+- * a saturation or a hue vector moved by 64 changed none of its tables, registers or composer at any of the three
++ * chroma weight's agreed at neither: not verified). The other values of level 8 (ms_weight, target_mid_contrast and
++ * the six saturation and six hue vectors) are defined in none of the documents above and are not applied (the
++ * decoder, measured in 2.0 with one of them moved at a time in a block for its target: ms_weight 3072 and a
++ * saturation or a hue vector moved by 64 changed none of its tables, registers or composer at any of the three
+  * targets; a target_mid_contrast moved its tone table about the scene's average in proportion to its code, to within
+  * 2 % at codes left out of the fit, but with a shape that five scene averages from 0.1 to 300 cd/m2 did not define,
+- * 62 % off at an average of 10 left out; a clip_trim moved it in the highlights, not in proportion to its code, and at
+- * 1000 and 1202 cd/m2 below 2048 only for scenes of 2000 cd/m2). Of several level 8 blocks for the display's peak (to
++ * 62 % off at an average of 10 left out). Hades: clip_trim, defined in none of them either, is taken as the decoder
++ * was measured to take it in 2.0 (blocks for 100, 1000 and 1202 cd/m2, and one of 100 cd/m2 for the others; scenes
++ * of 150 to 4000 cd/m2; codes from 16 to 256 above 2048): it moves the scene's brightest that the tone curve maps
++ * from (level 1's maximum, with level 3's offset) up by one 12-bit PQ code for each code above 2048 (1.00 to 1.06 at
++ * 1000 and 1202 cd/m2 for scenes of 1500 to 4000), never past 4095, and where that brightest is still at or below
++ * the display's peak nothing is mapped, as for any such scene. A block for a lower target than the display's moves
++ * it by the share (S - T) / (S - Tb) of its code in PQ, S the peak of the source (source_max_pq), T the display's
++ * and Tb the block's target (0.38 at 1000 cd/m2 and 0.33 at 1202 for a block of 100 cd/m2 and a source of 4000;
++ * measured 0.375 to 0.40 and 0.31 to 0.35), and not at all from a source no brighter than the display. With
++ * several blocks and none for the display's target, the decoder blended the nearest target below and the nearest
++ * above, in PQ (two to four blocks for 100, 600, 1000 and 2000 cd/m2, a source of 4000, at 1000 and 1202 cd/m2):
++ * (Tu - T) / (Tu - Tb) of the block below and (T - Tb) / (Tu - Tb) of the block above (0.236 and 0.764 for 100 and
++ * 2000 at 1000 cd/m2, measured 0.234 to 0.246 and 0.754 to 0.797; 0.575 and 0.425 for 600 and 2000, measured 0.570
++ * to 0.598 and 0.422 to 0.445; at 1202, 0.735 and 0.265 for 1000 and 2000, measured 0.750 to 0.781 and 0.266 to
++ * 0.277), the farther blocks nothing; with none above, the share (S - T) / (S - Tb) of the nearest below (0.730 for
++ * 600 at 1000 cd/m2, measured 0.723 to 0.758; 0.867 for 1000 at 1202, measured 0.883 to 0.922); with none below,
++ * the nearest above whole (2000 at 1000 cd/m2: 0.980 to 1.039; for SDR, of blocks for 600 and 1000, that of 600
++ * moved the table and that of 1000 nothing). Each share was measured with the other block at 2048; a blend with
++ * codes in both blocks was not measured, and nothing is taken from it. The bridge's
++ * curve, moved so, came nearer to the decoder's tables in each of these scenes (at 1000 and 1202 cd/m2 from 30 to
++ * 84 codes rms to the 25 to 28 that the two curves differ by without a clip; for SDR from 60 to 136 to 42 to 114)
++ * and further in none. A code below 2048 moved the decoder's scene down by the same shares (1.02 to 1.06 of it for
++ * the block of the target, 0.34 to 0.44 for one of 100 cd/m2), but the bridge's curve, moved so, went further from
++ * the decoder's tables in 15 of 24 scenes (codes of -32 to -256 at 1000 and 1202 cd/m2), as the decoder's curve
++ * then comes nearer to the bridge's own: it is not taken. dvbridge_level1_clip() takes it where
++ * the trims are drawn (on by default for an HDR display, off for SDR: the decoder's curve to SDR is not the
++ * bridge's, and the rule of the block for the target took 5 of 10 scenes of two films further from the decoder's
++ * picture there, by 0.5 to 2.5 codes), from the first block for the display's target, or else from the blend; a
++ * block whose target is not known, two blocks of the nearest target, a source no brighter than the display or than
++ * the block above, codes in both blocks of a blend, and a code below 2048 were not measured or went further, and
++ * nothing is taken. Of several level 8
++ * blocks for the display's peak (to
+  * within the one code), the first in the order of the metadata is taken, whatever primaries its level 10 block or
+  * its preset gives, and not the nearest to the peak: what the decoder took (measured in 2.0: of two blocks of one
+  * target, indices 20 and 21 with level 10 blocks of DCI-P3, BT.2020 or BT.709 primaries, or the presets 48 and 49 of
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 94171d37b1486a193268aec849df0c12643020cc..c642dc77ea418cbf6c2bb83045290cea82097fe6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1396,6 +1396,23 @@ void CDVBridgeGLES::LogNotes()
+               "level 1 alone (the first picture that has them)",
+               l.l1[0], l.l1[1], l.l1[2], l.offset[0], l.offset[1], l.offset[2]);
+   }
++  // Hades: the clip trim of level 8 in the mapping to the display (dvbridge_level1_clip())
++  if (notes.clip_used)
++  {
++    const dvbridge_level1& l = notes.clip;
++    const std::string second =
++        l.clip_code[1] ? StringUtils::Format(", and code {} ({:+}) by {:.3f}", l.clip_code[1],
++                                             static_cast<int>(l.clip_code[1]) - 2048,
++                                             static_cast<double>(l.clip_weight[1]))
++                       : std::string();
++    CLog::Log(LOGINFO,
++              "DVBridge: the clip trim of level 8 of this stream moves the scene's brightest that its "
++              "pictures are mapped from to a display of {:.0f} cd/m2: code {} ({:+}) by {:.3f}{}, the "
++              "brightest {:.1f} taken as {:.1f} (codes of 4095; the first picture that has it)",
++              static_cast<double>(notes.clip_peak), l.clip_code[0],
++              static_cast<int>(l.clip_code[0]) - 2048, static_cast<double>(l.clip_weight[0]), second,
++              static_cast<double>(l.max) * 4095.0, static_cast<double>(l.max + l.clip) * 4095.0);
++  }
+   // Hades: the trim pass (level 2, or level 8 where no level 2 block is for the display or the
+   // metadata are of content mapping v4.0) of the metadata in the mapping to the display
+   // (dvbridge_trims.h)
