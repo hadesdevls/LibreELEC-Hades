@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 18:51:40 +0000
+Subject: [PATCH] [Hades][HDR10+] Send a curve of more anchors as the closest
+ of nine
+
+SMPTE ST 2094-40 allows a tone curve of up to 15 Bezier curve anchors in
+application version 0, but the HDR10+ InfoFrame carries nine (PB18..PB26).
+The first nine anchors of a longer curve are the anchors of another curve
+(a Bezier curve of another degree weights every point differently), so
+such metadata got no InfoFrame at all and the display fell back to HDR10.
+
+FitNineAnchors() now fits the degree-10 curve with fixed ends that is
+closest to the metadata's curve (least squares over 1025 points of its
+range, normal equations solved by a Cholesky factor made once), and sends
+its nine anchors in 8 bits, each the nearest code. It is sent only when,
+in this order:
+ - every fitted anchor is a valid 10-bit value (0..1023);
+ - the curve that the sent codes make is nowhere further from the
+   metadata's curve than 3/1023, the most that the InfoFrame's own
+   coding moves a curve of nine (2/1023 per anchor from rounding to
+   8 bits, 3/1023 for an anchor of 1023 clipped to 1020; the Bernstein
+   weights sum to 1);
+ - that curve never goes down;
+ - the codes never go down from one anchor to the next.
+Otherwise the picture gets no InfoFrame, as before, with the reason in
+the log.
+
+A code halfway between two is rounded up within 1/10000 of a code, as
+the nine-anchor path rounds ((v + 2) >> 2): the solve is off by less than
+1/1000000 of a 10-bit step, and a curve of nine given as ten anchors then
+goes out in the same bytes as the nine.
+
+Curves of nine anchors or fewer, and metadata with no tone curve, take
+the same path as before and give the same bytes.
+---
+ xbmc/utils/HDR10PlusVsif.h | 220 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 209 insertions(+), 11 deletions(-)
+
+diff --git a/xbmc/utils/HDR10PlusVsif.h b/xbmc/utils/HDR10PlusVsif.h
+index ce544aedad9d872efca0cc20ed26d5edae1346a5..8ff30adb8885251bfc5134f185528d521e5ba87c 100644
+--- a/xbmc/utils/HDR10PlusVsif.h
++++ b/xbmc/utils/HDR10PlusVsif.h
+@@ -16,6 +16,7 @@ extern "C"
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -23,6 +24,7 @@ extern "C"
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <utility>
+ 
+ namespace KODI
+ {
+@@ -107,6 +109,196 @@ inline std::optional<std::array<unsigned int, 9>> DistributionFrom(
+   return from;
+ }
+ 
++/*!
++ * \brief Hades: the points of the range of a tone curve where FitNineAnchors() fits the curve of
++ *        nine anchors to it and checks it, and how far from it that curve may be
++ *
++ * FIT_MAX_ERROR is the most that the InfoFrame's own coding moves a curve of nine anchors that it
++ * carries: each anchor goes out in 8 of its 10 bits, rounded, so up to 2/1023 from its value, and
++ * 3/1023 for an anchor of 1023, which goes out as 1020; each point of the curve, a mean of the
++ * anchors weighted by the Bernstein polynomials (which sum to 1), moves by as much at most.
++ */
++constexpr unsigned int FIT_POINTS = 1025;
++constexpr double FIT_MAX_ERROR = 3.0 / 1023.0;
++
++namespace FIT
++{
++//! The Bezier curve of SMPTE ST 2094-40 (8.7) at t, 0..1: from 0 to 1 through count anchors
++//! (de Casteljau)
++inline double Curve(const double* anchors, unsigned int count, double t)
++{
++  double b[17];
++  b[0] = 0.0;
++  for (unsigned int k = 0; k < count; ++k)
++    b[k + 1] = anchors[k];
++  b[count + 1] = 1.0;
++  for (unsigned int r = count + 1; r > 0; --r)
++    for (unsigned int k = 0; k < r; ++k)
++      b[k] = (1.0 - t) * b[k] + t * b[k + 1];
++  return b[0];
++}
++
++//! The Bernstein polynomials of degree 10 at the FIT_POINTS points of 0..1, and the lower factor
++//! (Cholesky) of the normal equations of the nine anchors between 0 and 1: made once
++struct Table
++{
++  std::array<std::array<double, 11>, FIT_POINTS> basis{};
++  std::array<std::array<double, 9>, 9> lower{};
++};
++
++inline const Table& Tables()
++{
++  static const std::unique_ptr<const Table> table = []
++  {
++    auto f = std::make_unique<Table>();
++    constexpr double binomial[11] = {1, 10, 45, 120, 210, 252, 210, 120, 45, 10, 1};
++    for (unsigned int j = 0; j < FIT_POINTS; ++j)
++    {
++      const double t = static_cast<double>(j) / (FIT_POINTS - 1);
++      for (unsigned int k = 0; k <= 10; ++k)
++        f->basis[j][k] = binomial[k] * std::pow(t, k) * std::pow(1.0 - t, 10 - k);
++    }
++    std::array<std::array<double, 9>, 9> a{};
++    for (const auto& b : f->basis)
++      for (unsigned int i = 0; i < 9; ++i)
++        for (unsigned int k = 0; k < 9; ++k)
++          a[i][k] += b[i + 1] * b[k + 1];
++    for (unsigned int i = 0; i < 9; ++i)
++      for (unsigned int k = 0; k <= i; ++k)
++      {
++        double s = a[i][k];
++        for (unsigned int m = 0; m < k; ++m)
++          s -= f->lower[i][m] * f->lower[k][m];
++        f->lower[i][k] = i == k ? std::sqrt(s) : s / f->lower[k][k];
++      }
++    return std::unique_ptr<const Table>(std::move(f));
++  }();
++  return *table;
++}
++} // namespace FIT
++
++/*!
++ * \brief Hades: the nine anchors that the InfoFrame carries for a tone curve of more (SMPTE ST
++ *        2094-40 allows 15 in application version 0)
++ *
++ * Above its knee point, the curve of ST 2094-40 is a Bezier curve: the Bernstein polynomials of
++ * degree n, one more than its anchors, weighting 0, the anchors and 1. The InfoFrame has room for
++ * nine anchors, a curve of degree 10. The first nine of more are the anchors of no such curve (a
++ * curve of another degree weights each of its points otherwise), so the curve sent is the one of
++ * degree 10, from 0 to 1, closest to the curve of the metadata: least squares over the FIT_POINTS
++ * points of its range, its nine anchors solved from the normal equations. They are sent in 8 bits,
++ * each the code nearest to it (255 at most: the display reads 4 times the code, in 10 bits), and
++ * only when, checked in this order:
++ *  - each is the value of an anchor (0 to 1023 in 10 bits);
++ *  - the curve that they make is nowhere further from the curve of the metadata than
++ *    FIT_MAX_ERROR, at the FIT_POINTS points: as close as the InfoFrame brings any curve of nine;
++ *  - that curve never goes down;
++ *  - they never go down from one to the next (the shape of the curves of HDR10+ video, which a
++ *    display may take for granted; anchors that never go down make a curve that never goes down,
++ *    but anchors that go down may still make one that does not).
++ * \param why where the curve of nine is not sent: why, a fixed text for the log
++ * \return their codes, PB18..PB26; nothing where the curve of nine is not sent
++ */
++inline std::optional<std::array<uint8_t, 9>> FitNineAnchors(const AVHDRPlusColorTransformParams& w,
++                                                            const char** why)
++{
++  const unsigned int count = w.num_bezier_curve_anchors;
++  if (count > 15)
++  {
++    *why = "a tone curve of more Bezier curve anchors than SMPTE ST 2094-40 allows";
++    return std::nullopt;
++  }
++  double anchors[15];
++  for (unsigned int k = 0; k < count; ++k)
++    anchors[k] = static_cast<double>(Coded(w.bezier_curve_anchors[k], 1023)) / 1023.0;
++
++  const FIT::Table& f = FIT::Tables();
++  // (the curve of the metadata at each point, and the right-hand side of the normal equations)
++  std::array<double, FIT_POINTS> source;
++  double rhs[9] = {};
++  for (unsigned int j = 0; j < FIT_POINTS; ++j)
++  {
++    source[j] = FIT::Curve(anchors, count, static_cast<double>(j) / (FIT_POINTS - 1));
++    const double rest = source[j] - f.basis[j][10];
++    for (unsigned int i = 0; i < 9; ++i)
++      rhs[i] += f.basis[j][i + 1] * rest;
++  }
++  // (the nine anchors: L y = rhs, then L^T x = y)
++  double x[9];
++  for (unsigned int i = 0; i < 9; ++i)
++  {
++    double s = rhs[i];
++    for (unsigned int k = 0; k < i; ++k)
++      s -= f.lower[i][k] * x[k];
++    x[i] = s / f.lower[i][i];
++  }
++  for (unsigned int i = 9; i-- > 0;)
++  {
++    double s = x[i];
++    for (unsigned int k = i + 1; k < 9; ++k)
++      s -= f.lower[k][i] * x[k];
++    x[i] = s / f.lower[i][i];
++  }
++
++  // (each in range as a value of an anchor, 10 bits; sent in 8 bits, the code nearest to it, 255 at
++  // most, of which the display reads 4 times the code. Halfway between two codes it goes up, as a
++  // curve of nine does, (v + 2) >> 2, taken within 1/10000 of a code: the anchors solved for a curve
++  // of nine given as more are off by less than 1/1000000 of a 10-bit step, so that it goes out in the
++  // same bytes)
++  std::array<uint8_t, 9> codes{};
++  double sent[11];
++  sent[0] = 0.0;
++  sent[10] = 1.0;
++  for (unsigned int i = 0; i < 9; ++i)
++  {
++    const long long v = std::llround(x[i] * 1023.0);
++    if (v < 0 || v > 1023)
++    {
++      *why = "a tone curve of more Bezier curve anchors than the nine its InfoFrame carries, whose "
++             "closest curve of nine has an anchor out of range";
++      return std::nullopt;
++    }
++    codes[i] = static_cast<uint8_t>(
++        std::min<long long>(255, static_cast<long long>(std::floor(x[i] * 1023.0 / 4.0 + 0.5 + 1e-4))));
++    sent[i + 1] = codes[i] * 4.0 / 1023.0;
++  }
++  // (the curve sent at each point: how far from the curve of the metadata, and whether it goes down)
++  double before = 0.0;
++  double worst = 0.0;
++  bool down = false;
++  for (unsigned int j = 0; j < FIT_POINTS; ++j)
++  {
++    double y = 0.0;
++    for (unsigned int k = 0; k <= 10; ++k)
++      y += f.basis[j][k] * sent[k];
++    down = down || y < before - 1e-12;
++    before = y;
++    worst = std::max(worst, std::abs(y - source[j]));
++  }
++  if (worst > FIT_MAX_ERROR)
++  {
++    *why = "a tone curve of more Bezier curve anchors than the nine its InfoFrame carries, whose "
++           "closest curve of nine is further from it than the InfoFrame's own coding moves a curve";
++    return std::nullopt;
++  }
++  if (down)
++  {
++    *why = "a tone curve of more Bezier curve anchors than the nine its InfoFrame carries, whose "
++           "closest curve of nine goes down";
++    return std::nullopt;
++  }
++  for (unsigned int i = 1; i < 9; ++i)
++  {
++    if (codes[i] < codes[i - 1])
++    {
++      *why = "a tone curve of more Bezier curve anchors than the nine its InfoFrame carries, whose "
++             "closest curve of nine has anchors that go down";
++      return std::nullopt;
++    }
++  }
++  return codes;
++}
++
+ /*!
+  * \brief The payload of the HDR10+ vendor-specific InfoFrame of a picture, from its SMPTE ST
+  *        2094-40 (application 4) metadata as FFmpeg gives it (AV_FRAME_DATA_DYNAMIC_HDR_PLUS,
+@@ -135,12 +327,13 @@ inline std::optional<std::array<unsigned int, 9>> DistributionFrom(
+  * Every field comes from the picture's own metadata of its first processing window; nothing is
+  * made up. Nothing when there is no window, for an application version above 1, or for a
+  * distribution of maxRGB that is not the one the InfoFrame carries (VSIF_PERCENTAGES): its
+- * values would go out in the places of others. Nor for a tone curve of more than nine Bezier
+- * curve anchors (SMPTE ST 2094-40 allows 15 in application version 0), as PB18..PB26 hold nine:
+- * the first nine of more are the anchors of another curve, of a lower order, whose every point
+- * is weighted otherwise (the display gets plain HDR10 instead, and the player maps the whole
+- * curve itself where it maps the picture). why (may be nullptr): then why, a fixed text for the
+- * log; else nullptr.
++ * values would go out in the places of others. A tone curve of more than nine Bezier curve
++ * anchors (SMPTE ST 2094-40 allows 15 in application version 0), as PB18..PB26 hold nine, goes
++ * out as the curve of nine closest to it, where that one is as close to it as the InfoFrame
++ * brings any curve (FitNineAnchors()); otherwise nothing: the first nine of more are the anchors
++ * of another curve, of a lower order, whose every point is weighted otherwise (the display gets
++ * plain HDR10 instead, and the player maps the whole curve itself where it maps the picture).
++ * why (may be nullptr): then why, a fixed text for the log; else nullptr.
+  */
+ inline std::optional<Payload> MakeVsif(const AVDynamicHDRPlus& m, const char** why = nullptr)
+ {
+@@ -168,10 +361,13 @@ inline std::optional<Payload> MakeVsif(const AVDynamicHDRPlus& m, const char** w
+            "percentiles at 1, 5, 10, 25, 50, 75, 90, 95 and 99 %, or ten with 98 % before 99 %)";
+     return std::nullopt;
+   }
++  // Hades: a tone curve of more anchors goes out as the curve of nine closest to it, or not at all
++  std::optional<std::array<uint8_t, 9>> fitted;
+   if (w.tone_mapping_flag && w.num_bezier_curve_anchors > 9)
+   {
+-    *why = "a tone curve of more Bezier curve anchors than the nine its InfoFrame carries";
+-    return std::nullopt;
++    fitted = FitNineAnchors(w, why);
++    if (!fitted)
++      return std::nullopt;
+   }
+   Payload p{};
+   p[0] = 0x8B;
+@@ -202,8 +398,9 @@ inline std::optional<Payload> MakeVsif(const AVDynamicHDRPlus& m, const char** w
+     p[15] = static_cast<uint8_t>(((kneeX & 0x3F) << 2) | ((kneeY >> 8) & 0x3));
+     p[16] = static_cast<uint8_t>(kneeY & 0xFF);
+     for (unsigned int i = 0; i < anchors; ++i)
+-      p[17 + i] = static_cast<uint8_t>(
+-          std::min<int64_t>(255, (Coded(w.bezier_curve_anchors[i], 1023) + 2) >> 2));
++      p[17 + i] = fitted ? (*fitted)[i]
++                         : static_cast<uint8_t>(std::min<int64_t>(
++                               255, (Coded(w.bezier_curve_anchors[i], 1023) + 2) >> 2));
+   }
+ 
+   p[26] = 0x40;
+@@ -573,7 +770,8 @@ inline std::string CurveTold(const Curve& c, CurveWay way, const char* refused =
+                       "; it goes to the display in the HDR10+ InfoFrame of each picture, as the "
+                       "InfoFrame carries it: the knee point in 10 of its 12 bits, %s in 8 of their "
+                       "10 bits, the target in steps of 32 cd/m2 up to 976 and more",
+-                      c.anchors > 9 ? "the first 9 anchors of its curve" : "the anchors");
++                      c.anchors > 9 ? "the 9 anchors of the curve of nine closest to its curve"
++                                    : "the anchors");
+         text += carried;
+       }
+       else
