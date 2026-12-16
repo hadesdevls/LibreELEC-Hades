@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:08:04 +0000
+Subject: [PATCH] drm/i915/dp: Dolby Vision through a converter from display
+ version 9 on, and through one that does not declare itself
+
+The tunnel through a DisplayPort to HDMI converter (linux-9976 to 9978,
+9890) was offered from display version 11 on: the reach of the first
+board it was seen on (YBLOD's, of the 11th generation), not a limit of
+the hardware. What it uses is the AVI DIP and the gamut metadata DIP,
+which carries the HDR metadata SDP over DisplayPort from Haswell on, on
+every port but A before version 11 (intel_dp_has_gamut_metadata_dip()).
+The Dolby vendor InfoFrame SDP fits the 32 bytes that this DIP has
+before version 11, as it is sent on every version (its last payload
+byte, reserved and zero, is not carried). The tunnel of native HDMI is
+offered from version 9 on (intel_dv_lab_platform_supported()).
+
+Issue #56 (ameyap17): a NUC8i7BEH (UHD 6xx, display version 9), a USB-C
+to HDMI 2.1 cable on its Thunderbolt port, and a projector whose EDID
+offers Dolby Vision Standard. Its diagnostics show that the converter of
+the cable does not declare itself: the port's DPCD names no branch
+device (the connector's subconnector is Native), and the EDID behind it
+is an HDMI one. Neither was taken: the port was no candidate on version
+9, and the route needed a branch device of the HDMI type.
+
+So:
+- intel_dv_pcon_candidate() takes display versions 9 and 10 too, on
+  every port but A (port_a, a new argument);
+- the route to the HDMI sink, a boolean, is an enum
+  (intel_dv_pcon_route_of()): a branch device of the HDMI type that will
+  not go to FRL, as before, or, new, an HDMI sink (display_info.is_hdmi)
+  that takes Dolby Vision Standard (drm_dvbridge_sink_takes()) behind a
+  port whose DPCD declares no branch device: a converter that does not
+  say it is one. A DisplayPort display often has one EDID, with the HDMI
+  block, for all its inputs: without Dolby Vision Standard it is not
+  taken for a converter (no property value, no setting in Kodi, no log
+  line), and with it only the display can tell the two apart;
+- such a converter is on no list (intel_dv_pcon_listed(): what the DPCD
+  names there is the sink, not a converter), so its verdict is unlisted,
+  or forced with dv_pcon=1: Kodi uses it only with "Dolby Vision through
+  a display converter" set to On;
+- the kernel log line of the detect says the display version, whether
+  the DPCD identity it prints is a branch device's or the sink's, and
+  where the converter is.
+
+With the defaults nothing goes through a converter that is on no list,
+as before. Not tried on hardware. Whether the AVI DIP goes out as an SDP
+with the DDI in DisplayPort mode on display version 9 is not said by
+anything that could be read (where it does not, the converter makes an
+AVI InfoFrame of its own); what a converter that does not declare itself
+does with the InfoFrame SDPs is its own. Both are seen on the display,
+with Kodi's "Check the Dolby Vision output".
+
+Built with W=1, i915 and xe, with the toolchain and .config of the
+image: no warning. Host test: tools/regress/linux, stage pconpolicy.
+---
+ drivers/gpu/drm/i915/display/intel_dp.c       | 37 ++++++---
+ .../drm/i915/display/intel_dv_pcon_policy.h   | 81 +++++++++++++++----
+ 2 files changed, 93 insertions(+), 25 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index fa1242a..29de94c 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3689,6 +3689,10 @@ int intel_dp_compute_min_hblank(struct intel_crtc_state *crtc_state,
+  * hub or dock, as on a Chromebook): any DisplayPort port can have one, and which one is there is
+  * asked of the port's DPCD when a display is found, not of the VBT. The idea of Dolby Vision
+  * through a USB-C hub on a Chromebook is from Felix Oghină (PR #29 of LibreELEC Hades).
++ *
++ * Hades: from display version 9 on (the UHD 6xx of a NUC8 too), and through a converter whose
++ * DPCD does not declare it (a USB-C to HDMI cable that answers as the display itself): such a
++ * converter is on no list, so it is used only where the user asks for it (intel_dv_pcon_policy.h).
+  */
+ bool intel_dp_pcon_dv_candidate(const struct intel_digital_port *dig_port)
+ {
+@@ -3697,7 +3701,8 @@ bool intel_dp_pcon_dv_candidate(const struct intel_digital_port *dig_port)
+ 
+ 	return intel_dv_pcon_candidate(DISPLAY_VER(display), display->params.enable_dv_lab,
+ 				       display->params.dv_pcon, false,
+-				       intel_bios_encoder_is_lspcon(devdata));
++				       intel_bios_encoder_is_lspcon(devdata),
++				       dig_port->base.port == PORT_A);
+ }
+ 
+ /* Hades: the VBT says that this port is an HDMI one: its converter is on the board */
+@@ -3719,13 +3724,18 @@ static const struct intel_dv_pcon_converter *intel_dp_pcon_dv_converter(struct i
+ 
+ /*
+  * The sink is an HDMI sink behind a branch device of the HDMI type, and that device will not go
+- * to FRL (what the tunnel was seen through is TMDS): Kodi asks only where this is so.
++ * to FRL (what the tunnel was seen through is TMDS): Kodi asks only where this is so. Hades: or an
++ * HDMI sink that takes Dolby Vision Standard behind a port whose DPCD declares no branch device
++ * (intel_dv_pcon_route_of()).
+  */
+-static bool intel_dp_pcon_dv_route(struct intel_dp *intel_dp)
++static enum intel_dv_pcon_route intel_dp_pcon_dv_route(struct intel_dp *intel_dp)
+ {
+-	return drm_dp_is_branch(intel_dp->dpcd) &&
+-		(intel_dp->downstream_ports[0] & DP_DS_PORT_TYPE_MASK) == DP_DS_PORT_TYPE_HDMI &&
+-		intel_dp_has_hdmi_sink(intel_dp) && !intel_dp->dfp.pcon_max_frl_bw;
++	return intel_dv_pcon_route_of(drm_dp_is_branch(intel_dp->dpcd),
++				      (intel_dp->downstream_ports[0] & DP_DS_PORT_TYPE_MASK) ==
++				      DP_DS_PORT_TYPE_HDMI,
++				      intel_dp_has_hdmi_sink(intel_dp),
++				      drm_dvbridge_sink_takes(&intel_dp->attached_connector->dv_sink, false),
++				      intel_dp->dfp.pcon_max_frl_bw);
+ }
+ 
+ static const struct intel_dv_pcon_board *intel_dp_pcon_dv_board(void)
+@@ -3737,9 +3747,10 @@ static const struct intel_dv_pcon_board *intel_dp_pcon_dv_board(void)
+ static enum intel_dv_pcon_verdict intel_dp_pcon_dv_verdict(struct intel_dp *intel_dp)
+ {
+ 	struct intel_display *display = to_intel_display(intel_dp);
++	enum intel_dv_pcon_route route = intel_dp_pcon_dv_route(intel_dp);
+ 
+-	return intel_dv_pcon_verdict(display->params.dv_pcon, intel_dp_pcon_dv_route(intel_dp),
+-				     intel_dv_pcon_listed(intel_dp_pcon_dv_on_board(intel_dp),
++	return intel_dv_pcon_verdict(display->params.dv_pcon, route,
++				     intel_dv_pcon_listed(route, intel_dp_pcon_dv_on_board(intel_dp),
+ 							  !!intel_dp_pcon_dv_board(),
+ 							  !!intel_dp_pcon_dv_converter(intel_dp)));
+ }
+@@ -3759,6 +3770,7 @@ static void intel_dp_pcon_dv_update(struct intel_dp *intel_dp, bool connected)
+ 		connected ? intel_dp_pcon_dv_verdict(intel_dp) : INTEL_DV_PCON_NONE;
+ 	const struct intel_dv_pcon_converter *converter;
+ 	const struct intel_dv_pcon_board *board;
++	enum intel_dv_pcon_route route;
+ 	bool on_board;
+ 
+ 	if (!connector->dv_converter_property)
+@@ -3774,12 +3786,15 @@ static void intel_dp_pcon_dv_update(struct intel_dp *intel_dp, bool connected)
+ 		return;
+ 	connector->dv_converter_told = verdict;
+ 	connector->dv_converter_told_ident = *id;
++	route = intel_dp_pcon_dv_route(intel_dp);
+ 	on_board = intel_dp_pcon_dv_on_board(intel_dp);
+-	board = on_board ? intel_dp_pcon_dv_board() : NULL;
++	board = on_board && route == INTEL_DV_PCON_ROUTE_BRANCH ? intel_dp_pcon_dv_board() : NULL;
+ 	converter = intel_dp_pcon_dv_converter(intel_dp);
++	/* (Hades: and, for one that does not say it is one, what the DPCD says of the sink) */
+ 	drm_info(display->drm,
+-		 "[CONNECTOR:%d:%s] DVBRIDGE: a DisplayPort to HDMI converter is behind this port, %s (branch OUI %*phD, id \"%*pE\", hw %d.%d, sw %d.%d; DVBRIDGE_DV_CONVERTER %s): %s%s%s%s\n",
+-		 connector->base.base.id, connector->base.name, intel_dv_pcon_where(on_board),
++		 "[CONNECTOR:%d:%s] DVBRIDGE: a DisplayPort to HDMI converter is behind this port, %s (display version %d; %s OUI %*phD, id \"%*pE\", hw %d.%d, sw %d.%d; DVBRIDGE_DV_CONVERTER %s): %s%s%s%s\n",
++		 connector->base.base.id, connector->base.name, intel_dv_pcon_where(route, on_board),
++		 DISPLAY_VER(display), drm_dp_is_branch(intel_dp->dpcd) ? "branch" : "sink",
+ 		 (int)sizeof(id->oui), id->oui,
+ 		 (int)strnlen(id->device_id, sizeof(id->device_id)), id->device_id,
+ 		 id->hw_rev >> 4, id->hw_rev & 0xf, id->sw_major_rev, id->sw_minor_rev,
+diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+index 0cce1d6..c230843 100644
+--- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
++++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+@@ -151,44 +151,97 @@ intel_dv_pcon_converter_listed(const u8 *oui, const u8 *device_id, u8 hw_rev, u8
+  * can be on the board (the VBT says HDMI for the port: the socket of a NUC) or plugged into the
+  * port (an adapter, a USB-C hub; a Chromebook's VBT has no HDMI on its USB-C ports), and which one
+  * is there is asked of the port itself when a display is found: its DPCD says whether a branch
+- * device of the HDMI type is behind it (intel_dv_pcon_verdict()'s route). Where nothing such is
+- * behind it, the verdict is none and the kernel refuses the tunnel whatever user space asks, as
+- * before.
++ * device of the HDMI type is behind it (intel_dv_pcon_route_of()). Where nothing such is behind
++ * it, the verdict is none and the kernel refuses the tunnel whatever user space asks, as before.
++ *
++ * Hades: from display version 9 on, as the tunnel of native HDMI (intel_dv_lab_platform_supported()).
++ * Version 11 was the reach of the first board (YBLOD's, of the 11th generation), not a limit: what
++ * the tunnel uses through a converter is the gamut metadata DIP, which carries the HDR metadata
++ * SDP over DisplayPort from Haswell on, on every port but A before version 11
++ * (intel_dp_has_gamut_metadata_dip()), in the 32 bytes that the Dolby vendor InfoFrame SDP takes on
++ * every version (intel_dp_pcon_dv_sdp()), and the AVI DIP. port_a: the port is DDI A.
+  */
+ static inline bool intel_dv_pcon_candidate(unsigned int display_ver, bool dv_lab, int param,
+-					   bool edp, bool vbt_lspcon)
++					   bool edp, bool vbt_lspcon, bool port_a)
+ {
+ 	/* an LSPCON (a VBT flag, the NUC7 level-shifter and the like) has its own way: not this one */
+-	return dv_lab && display_ver >= 11 && param != 0 && !edp && !vbt_lspcon;
++	return dv_lab && display_ver >= 9 && (display_ver >= 11 || !port_a) && param != 0 && !edp &&
++	       !vbt_lspcon;
++}
++
++/*
++ * Hades: the way to the HDMI sink that the detect found behind a candidate port (none, where the
++ * tunnel is refused whatever user space asks)
++ */
++enum intel_dv_pcon_route {
++	/* no HDMI sink, or one behind a branch device of another type or one that may go to FRL */
++	INTEL_DV_PCON_ROUTE_NONE,
++	/* a branch device of the HDMI type that its DPCD declares: a converter on the board, an
++	 * adapter, a USB-C hub or dock */
++	INTEL_DV_PCON_ROUTE_BRANCH,
++	/* an HDMI sink (its EDID has the HDMI block) that takes Dolby Vision Standard, behind a port
++	 * whose DPCD declares no branch device: a converter that does not say it is one, as in some
++	 * USB-C to HDMI cables (or a DisplayPort display whose one EDID serves its HDMI inputs too:
++	 * only the display tells them apart) */
++	INTEL_DV_PCON_ROUTE_HIDDEN,
++};
++
++/*
++ * The route, from what the detect read: branch, the DPCD declares a branch device; ds_hdmi, its
++ * first downstream port is of the HDMI type; hdmi_sink, the EDID is an HDMI sink's; dv_standard,
++ * the EDID says the display takes Dolby Vision Standard (drm_dvbridge_sink_takes()); frl, the
++ * converter may go to FRL (what the tunnel was seen through is TMDS).
++ */
++static inline enum intel_dv_pcon_route intel_dv_pcon_route_of(bool branch, bool ds_hdmi,
++							      bool hdmi_sink, bool dv_standard,
++							      bool frl)
++{
++	if (!hdmi_sink)
++		return INTEL_DV_PCON_ROUTE_NONE;
++	/*
++	 * (one EDID with the HDMI block often serves every input of a DisplayPort display: such a
++	 * sink is taken for a converter only where it takes Dolby Vision Standard, the one case where
++	 * the route matters)
++	 */
++	if (!branch)
++		return dv_standard ? INTEL_DV_PCON_ROUTE_HIDDEN : INTEL_DV_PCON_ROUTE_NONE;
++	return ds_hdmi && !frl ? INTEL_DV_PCON_ROUTE_BRANCH : INTEL_DV_PCON_ROUTE_NONE;
+ }
+ 
+ /*
+  * Whether the converter behind a port is on a list of those seen carrying the tunnel: the board's
+  * list is about the converter of the board, so it counts only on the port that the VBT calls HDMI
+  * (on another port of the same board the converter is a plugged one); the list of converters counts
+- * on any port.
++ * on any port. Hades: a converter that does not say it is one is on no list (what the port's DPCD
++ * names is the sink, not a converter).
+  */
+-static inline bool intel_dv_pcon_listed(bool vbt_hdmi, bool board_listed, bool converter_listed)
++static inline bool intel_dv_pcon_listed(enum intel_dv_pcon_route route, bool vbt_hdmi,
++					bool board_listed, bool converter_listed)
+ {
++	if (route != INTEL_DV_PCON_ROUTE_BRANCH)
++		return false;
+ 	return (vbt_hdmi && board_listed) || converter_listed;
+ }
+ 
+ /* Where the converter that the detect found is, for the kernel log */
+-static inline const char *intel_dv_pcon_where(bool vbt_hdmi)
++static inline const char *intel_dv_pcon_where(enum intel_dv_pcon_route route, bool vbt_hdmi)
+ {
++	if (route == INTEL_DV_PCON_ROUTE_HIDDEN)
++		return "not declared by the port (its DPCD names no branch device, and the display's EDID is an HDMI one that takes Dolby Vision Standard: a converter that does not say it is one, as in some USB-C to HDMI cables, or a DisplayPort display with the EDID of its HDMI inputs)";
+ 	return vbt_hdmi ? "on the board (the VBT says this port is an HDMI one)" :
+ 			  "plugged into the port or not in the VBT (an adapter, a USB-C hub or dock; its branch device says it is an HDMI converter)";
+ }
+ 
+ /*
+- * What the connector says of the converter behind it, from what detect found. route: the sink is
+- * an HDMI sink behind a DisplayPort branch device of the HDMI type, and that converter cannot go
+- * to FRL (what the tunnel was seen through is TMDS). listed: the converter is on a list
+- * (intel_dv_pcon_listed()).
++ * What the connector says of the converter behind it, from what detect found. route: the way to
++ * the HDMI sink (intel_dv_pcon_route_of()). listed: the converter is on a list
++ * (intel_dv_pcon_listed(), false for a route that no list covers).
+  */
+-static inline enum intel_dv_pcon_verdict intel_dv_pcon_verdict(int param, bool route, bool listed)
++static inline enum intel_dv_pcon_verdict intel_dv_pcon_verdict(int param,
++							       enum intel_dv_pcon_route route,
++							       bool listed)
+ {
+-	if (!route || param == 0)
++	if (route == INTEL_DV_PCON_ROUTE_NONE || param == 0)
+ 		return INTEL_DV_PCON_NONE;
+ 	if (listed)
+ 		return INTEL_DV_PCON_LISTED;
+-- 
+2.53.0
+
