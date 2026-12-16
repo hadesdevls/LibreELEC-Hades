@@ -77,6 +77,25 @@ MUTANTS = [
        '')],
      'serializer', '5', 'a measurement of what is drawn does not let go of the edges supposed before it: the bars '
      'stay in the area 2 s after a subtitle inside the picture'),
+    # (issue #40, 2.0: subtitles over a bar after a seek)
+    ('ser-subtitles-not-rearmed', D + 'dvbridge_metadata.h',
+     [('                rearm |= 1u << j;\n', '                rearm |= 0u;\n')],
+     'serializer', '8', 'a seek lets the bar held for subtitles go and arms nothing: the first line after it is held '
+     'as anything drawn, the bar let go 2 s after it and taken out again with the next line'),
+    ('ser-subtitles-seek-guessed', D + 'dvbridge_metadata.h',
+     [('(back || (d->sub_seek && pts - d->last_pts >= DVBRIDGE_DV_SUBTITLE_JUMP))',
+       '(back || (pts - d->last_pts >= DVBRIDGE_DV_SUBTITLE_JUMP))')],
+     'serializer', '3', 'any jump of 1 s or more between the times of two frames is taken as a seek, told or not: '
+     'playback given in frames far apart arms the bar held for subtitles, and the first line after 30 s without one '
+     'holds it at once'),
+    ('ser-subtitles-seek-any-frame', D + 'dvbridge_metadata.h',
+     [('(back || (d->sub_seek && pts - d->last_pts >= DVBRIDGE_DV_SUBTITLE_JUMP))', '(back || d->sub_seek)')],
+     'serializer', '5', 'the first frame after a seek is told is its frame, even one chosen before the queue was '
+     'emptied (on by a frame): the seek is spent on it, and the first line after the real jump is a first one'),
+    ('ser-subtitles-seek-lost-at-commit', D + 'dvbridge_core.c',
+     [('    context->state.sub_seek = context->state.sub_seek || seek;\n', '    (void)seek;\n')],
+     'serializer', '3', 'a seek told while a frame is prepared is lost with the commit of that frame: the first line '
+     'after the real jump is a first one'),
     ('ser-cover-guess-held', D + 'dvbridge_metadata.h',
      [('            if (cover & DVBRIDGE_DV_COVER_GUESS)\n', '            if (false)\n')],
      'serializer', '5', 'supposed edges are held as measured ones (as a frame ahead did before)'),

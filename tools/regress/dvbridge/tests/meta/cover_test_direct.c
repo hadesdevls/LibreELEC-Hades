@@ -32,7 +32,7 @@
 //  subs:   subtitles over the bottom bar of a picture, frame by frame through the pack (dvbridge_render_set_subtitles(),
 //          dvbridge_render_pack()): the level 5 block read back from the bytes of each frame, one line and two, gaps,
 //          a pause, the subtitles turned off in a frame dropped after its pack, 30 s without a line, a video that goes
-//          back or starts again.
+//          back or starts again, a seek on told (dvbridge_render_seeked()) and the same jump not told.
 // usage: cover_test <file> <all|cover|time|frames|window|gui|fuse|guitime|subs> [pictures] [Kodi's shaders (for gui, fuse
 // and guitime)]
 #include <EGL/egl.h>
@@ -865,6 +865,39 @@ static void SubsPart(struct gl* g, struct picture* pictures)
   Check(let[1] == m, "held: 30 s without a line lets the bar go");
   Check(let[2] == m, "held: the video that goes back lets the bar go");
   Check(let[3] == m, "held: the video that starts again lets the bar go");
+#ifdef DVBRIDGE_RENDER_SEEKED
+  // (2.0) held, then a seek on past 30 s from the last line, told before the frame after it is drawn
+  // (dvbridge_render_seeked(), as Kodi tells it): let go at once, and armed again: the first line after it holds the
+  // bar; without the seek told, the same jump of the frames' times lets it go and the first line after it is a first
+  // one (nothing is drawn over these pictures: a first line takes nothing out)
+  int jump[2][3];
+  for (int k = 0; k < 2; ++k)
+  {
+    dvbridge_renderer_reset(g->renderer);
+    n = 0;
+    LINE(2, 1, 2);
+    LINE(2, 0, 2);
+    LINE(2, 1, 2);
+    const int was = at[4] == 0 && at[5] == 0;
+    if (k == 0)
+      dvbridge_render_seeked(g->renderer);
+    g_pts += 60e6;
+    jump[k][0] = SubsFrame(g, p, NULL, 2, 1, 1);
+    jump[k][1] = SubsFrame(g, p, box, 2, 1, 1);
+    g_pts += 3e6;
+    jump[k][2] = SubsFrame(g, p, NULL, 2, 1, 1);
+    if (!was)
+      jump[k][0] = jump[k][1] = jump[k][2] = -2;
+  }
+  printf("subs: held, then a seek on past 30 s, told: %d, a line %d, 3 s after it %d; the same jump, not told: %d, a "
+         "line %d, 3 s after it %d (-2: not held before)\n",
+         jump[0][0], jump[0][1], jump[0][2], jump[1][0], jump[1][1], jump[1][2]);
+  Check(jump[0][0] == m && jump[0][1] == 0 && jump[0][2] == 0,
+        "held, then a seek on past 30 s told: let go at once, and the first line after it holds the bar");
+  Check(jump[1][0] == m && jump[1][1] == m && jump[1][2] == m,
+        "held, then the same jump of the frames' times with no seek told: let go, and the first line after it is a "
+        "first one (it does not hold the bar)");
+#endif
 #undef LINE
 }
 

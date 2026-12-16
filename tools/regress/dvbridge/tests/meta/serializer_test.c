@@ -854,6 +854,27 @@ static int Covered14(struct dvbridge_context* ctx, const struct md* d, double pt
   tb[1] = f.l5[3];
   return ok;
 }
+#ifdef DVBRIDGE_SEEKED
+// ... the same, with the renderer's queue emptied (dvbridge_seeked()) told as Kodi may tell it: seek 1, before the
+// frame is prepared; 2, after it is prepared and before its commit; 0, not
+static int Covered14Seek(struct dvbridge_context* ctx, const struct md* d, double pts, unsigned cover, int seek,
+                         unsigned tb[2])
+{
+  if (seek == 1)
+    dvbridge_seeked(ctx);
+  const struct dvbridge_geometry scope = {3840, 1600, 0, 280, 3840, 1600};
+  struct dvbridge_candidate* c = dvbridge_prepare(ctx, d->m, d->size, pts, scope, false);
+  int ok = c && (!cover || dvbridge_candidate_cover(c, cover));
+  const struct frame f = Read(c);
+  if (seek == 2)
+    dvbridge_seeked(ctx);
+  ok = ok && Full(&f) && f.hasL5 && dvbridge_commit(ctx, c);
+  dvbridge_candidate_destroy(c);
+  tb[0] = f.l5[2];
+  tb[1] = f.l5[3];
+  return ok;
+}
+#endif
 #endif
 
 #ifdef DVBRIDGE_BLACK_STEP
@@ -2300,6 +2321,95 @@ int main(void)
     }
     Check(ok, "level 5 and subtitles over a bar: held while they keep coming, let go after 30 s without, when turned off "
               "or when the video goes back; the first line and the OSD as before; none inside the picture opens it");
+    Free(&d);
+    dvbridge_destroy(ctx);
+  }
+#endif
+
+#if defined(DVBRIDGE_DV_COVER_SUBTITLES) && defined(DVBRIDGE_SEEKED)
+  // 14e. (issue #40, 2.0) subtitles over a bar and seeks (a check from an outside report: the level 5 area sent must
+  // not change between the lines, nor just after a seek): a seek (the renderer's queue emptied, dvbridge_seeked())
+  // that lets a held bar go (back, or on past 30 s from the last line) arms it again, and the first line within 30 s
+  // of the seek holds it at once, as a second line does; a seek into a part without lines lets it go, and a line 30 s
+  // after the seek is a first one; a skip on within 30 s keeps it held; subtitles turned off arm nothing. The frame of
+  // the seek is the first after it that goes back or on by 1 s or more: a frame chosen before the queue was emptied
+  // (on by a frame) is not, and a seek told while a frame is prepared (before its commit) is left for the frames after
+  // it; frames far apart with no seek told are playback (14d). Forced lines of picture subtitles (Kodi draws them with
+  // the subtitles off, as the same box): a line over 30 s after the one before is a first one, a group is held.
+  {
+    struct dvbridge_context* ctx = dvbridge_create();
+    struct md d = NewMetadata();
+    AddL1(&d, 62, 1000, 3000);
+    AddL5(&d, 0, 0, 0, 0);
+    const unsigned M = DVBRIDGE_DV_COVER_MEASURED, S = DVBRIDGE_DV_COVER_SUBTITLES, GONE = DVBRIDGE_DV_SUBTITLES_GONE;
+    const double s = 1000000.0;
+    // (time in seconds, cover: 1 a subtitle over the bottom bar, 4 the subtitles turned off or changed; the seek told:
+    // 1 before the frame is prepared, 2 after it is prepared and before its commit; the top and bottom offsets that
+    // the display is to be sent)
+    static const struct
+    {
+      double t;
+      int what, seek;
+      unsigned top, bottom;
+      const char* say;
+    } steps[] = {
+        {0.00, 0, 0, 280, 280, "nothing drawn: the film's area"},
+        {1.00, 1, 0, 280, 0, "a first line: taken out"},
+        {4.00, 0, 0, 280, 280, "over 2 s after it: let go"},
+        {6.00, 1, 0, 280, 0, "a second line within 30 s: taken out"},
+        {9.00, 0, 0, 280, 0, "between the lines: held"},
+        {3.00, 0, 1, 280, 280, "a seek back: let go at once, as before"},
+        {4.00, 1, 0, 280, 0, "the first line after it: taken out"},
+        {4.04, 1, 0, 280, 0, "... while it is shown"},
+        {7.50, 0, 0, 280, 0, "3.5 s after it: still held, the subtitles are on (it was let go 2 s after it, and taken "
+                             "out again with the next line)"},
+        {9.00, 1, 0, 280, 0, "the next line: held"},
+        {12.00, 0, 0, 280, 0, "between the lines: held"},
+        {100.00, 0, 1, 280, 280, "a seek on, past 30 s from the last line: let go at once, as before"},
+        {101.00, 1, 0, 280, 0, "the first line after it: taken out"},
+        {105.00, 0, 0, 280, 0, "4 s after it: still held"},
+        {115.00, 0, 1, 280, 0, "a skip on of 10 s, within 30 s of the last line: still held, as before"},
+        {300.00, 0, 1, 280, 280, "a seek on into a part without lines: let go at once"},
+        {331.00, 1, 0, 280, 0, "a line 31 s after the seek: taken out, as a first one"},
+        {334.00, 0, 0, 280, 280, "... and let go 2 s after it, as a first one"},
+        {336.00, 1, 0, 280, 0, "another within 30 s: held"},
+        {338.50, 4, 0, 280, 280, "the subtitles turned off, past the 2 s of the line: let go at once"},
+        {339.50, 0, 0, 280, 280, "..."},
+        {200.00, 0, 1, 280, 280, "a seek back after that: nothing held, nothing armed"},
+        {201.00, 1, 0, 280, 0, "a line (subtitles on again): taken out, as a first one"},
+        {204.00, 0, 0, 280, 280, "... and let go 2 s after it"},
+        {240.00, 1, 0, 280, 0, "a forced line 39 s after the one before: a first one"},
+        {243.00, 0, 0, 280, 280, "... let go 2 s after it"},
+        {280.00, 1, 0, 280, 0, "another forced line 40 s later: a first one"},
+        {283.00, 0, 0, 280, 280, "... let go 2 s after it"},
+        {285.00, 1, 0, 280, 0, "a forced line 5 s after it (a group): held"},
+        {290.00, 0, 0, 280, 0, "... between the lines of the group"},
+        {290.04, 0, 1, 280, 0, "a seek told, and a frame chosen before it (on by a frame): not the frame of the seek, "
+                               "still held"},
+        {400.00, 0, 0, 280, 280, "the frame of the seek, past 30 s from the last line: let go at once"},
+        {401.00, 1, 0, 280, 0, "the first line after it: taken out"},
+        {405.00, 0, 0, 280, 0, "4 s after it: held, the seek was not taken by the frame before it"},
+        {405.04, 0, 2, 280, 0, "a seek told while a frame was prepared, before its commit: still held"},
+        {500.00, 0, 0, 280, 280, "the frame of that seek: let go at once"},
+        {501.00, 1, 0, 280, 0, "the first line after it: taken out"},
+        {505.00, 0, 0, 280, 0, "4 s after it: held, the seek was not lost with the commit of the frame before"},
+    };
+    int ok = 1;
+    char line[512];
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(*steps); ++i)
+    {
+      unsigned tb[2] = {9999, 9999};
+      const unsigned cover = steps[i].what == 1 ? M | 8 | 8 * S : steps[i].what == 4 ? GONE : 0;
+      const int done = Covered14Seek(ctx, &d, steps[i].t * s, cover, steps[i].seek, tb);
+      const int right = done && tb[0] == steps[i].top && tb[1] == steps[i].bottom;
+      snprintf(line, sizeof line, "level 5, subtitles over a bar and seeks, %.2f s: %s (top %u, bottom %u; want %u, %u)",
+               steps[i].t, steps[i].say, tb[0], tb[1], steps[i].top, steps[i].bottom);
+      Check(right, line);
+      ok &= right;
+    }
+    Check(ok, "level 5, subtitles over a bar and seeks: after a seek the first line holds the bar at once; a seek into a "
+              "part without lines lets it go; the frame of a seek is the first after it that jumps; forced lines as "
+              "subtitles");
     Free(&d);
     dvbridge_destroy(ctx);
   }

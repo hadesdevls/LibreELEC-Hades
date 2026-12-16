@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 03:41:29 +0000
+Subject: [PATCH] [Hades][DVBridge] Subtitle bars taken in again after a seek
+
+With subtitles drawn over a black bar of the picture, the active area
+that the Dolby Vision metadata send takes that bar in from their second
+line on, and keeps it until no line has come for 30 s, the subtitles are
+turned off or changed, or the video goes back. A seek that let such a
+bar go (back, or on past 30 s from the last line) started that again:
+its first line took the bar in as anything drawn does, for 2 s, and the
+next line took it in again, so the area sent changed twice more after
+each seek, and a display that lifts the shadows inside the area lifted
+the black of the bar each time (issue #40).
+
+Now such a bar is armed again from the frame of the seek while the
+subtitles stay on: the first line over it within 30 s of the seek keeps
+it in at once, as a second line does. A seek into a part without lines
+still lets it go at once.
+
+The frame of a seek is one that goes back, or the first frame after the
+renderer's queue was emptied (Kodi's CRenderManager::DiscardBuffer(): a
+seek, a chapter, another stream) that goes on by 1 s or more. The window
+tells the bridge where it already resets its step-down on a seek
+(CDVBridgeGLES::Seeked(), dvbridge_seeked()), before the frame after it
+is drawn; a frame prepared before that and committed after it leaves the
+seek for the next one. Playback with no seek told is never taken for
+one, however far apart the times of its frames are.
+
+How it was checked: tools/regress/dvbridge, the serializer's checks of
+the metadata and the stage cover-subs (a seek told, and the same jump
+not told), with four mutants (a seek guessed from the times alone, any
+frame after the queue was emptied taken for the seek, the seek lost at
+commit, the bar not armed again).
+---
+ tools/dvbridge/dvbridge_core.c                |  9 ++++
+ tools/dvbridge/dvbridge_core.h                |  7 ++++
+ tools/dvbridge/dvbridge_metadata.h            | 42 ++++++++++++++++++-
+ tools/dvbridge/dvbridge_render.c              |  8 ++++
+ tools/dvbridge/dvbridge_render.h              |  5 +++
+ .../VideoRenderers/DVBridgeGLES.cpp           |  5 +++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  4 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  3 ++
+ 8 files changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index 7ae73d3c72f8a8504d56ca7eaf66627de73fd5c6..814ca3f08526c25fb983de38a117a694dc3db1a0 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -273,6 +273,12 @@ void dvbridge_subtitles_gone(struct dvbridge_context *context)
+         dvbridge_dv_subtitles_let_go(&context->state, "the subtitles were turned off or changed");
+ }
+ 
++void dvbridge_seeked(struct dvbridge_context *context)
++{
++    if (context)
++        context->state.sub_seek = true;
++}
++
+ unsigned dvbridge_candidate_subtitle_held(const struct dvbridge_candidate *candidate, const char **why)
+ {
+     if (why)
+@@ -291,7 +297,10 @@ bool dvbridge_commit(struct dvbridge_context *context, const struct dvbridge_can
+ {
+     if (!context || !candidate || candidate->owner != context ||
+         candidate->revision != context->revision) return false;
++    /* Hades: a seek told after the candidate was prepared (dvbridge_seeked()) stays for the frames after it */
++    const bool seek = context->state.sub_seek && !candidate->before.sub_seek;
+     context->state = candidate->state;
++    context->state.sub_seek = context->state.sub_seek || seek;
+     ++context->revision;
+     return true;
+ }
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index cadf7d17f5346cd44c8c73267e4c94ab2a3d3516..d9a6a7ceb51f6bd6e84cb633db2957ea32d30a89 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -216,6 +216,13 @@ bool dvbridge_candidate_cover(struct dvbridge_candidate *candidate, unsigned cov
+  * go of every bar held for them at once, whether the frame that says so is shown (committed) or not, so
+  * that a frame dropped after its pack does not leave the bar held for 30 s. */
+ void dvbridge_subtitles_gone(struct dvbridge_context *context);
++/* Hades: the renderer's queue was emptied (a seek, a chapter, another stream: Kodi's
++ * CRenderManager::DiscardBuffer()), told before the frame of the seek is prepared: the first frame after it that goes
++ * back, or on by DVBRIDGE_DV_SUBTITLE_JUMP or more, is the frame of the seek, and a bar held for subtitles that the
++ * seek lets go is armed again from it while they stay on (dvbridge_metadata.h). A frame prepared before it was told
++ * and committed after it leaves it for the next one (dvbridge_commit()). */
++#define DVBRIDGE_SEEKED 1
++void dvbridge_seeked(struct dvbridge_context *context);
+ /* Hades: the edges (1 left, 2 right, 4 top, 8 bottom) that the candidate holds in the area sent for
+  * subtitles that keep coming over their bars; why (may be NULL): why one was last let go (a fixed
+  * text), NULL where none was */
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index 9051f62933c12c173102165e5885aa1db073b7bf..b97e31410cb238f69627b2d122974c14a580a403 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -124,11 +124,13 @@ struct dvbridge_dv {
+      * bottom): the last presentation time with subtitles drawn over the bar beyond it (sub_last;
+      * sub_seen: there was one since the video began or went back), and whether the frame before had
+      * them (sub_was); the edges held in the active area sent for subtitles that keep coming
+-     * (sub_held), and why one was last let go (sub_why, a fixed text; NULL: none was) */
++     * (sub_held), and why one was last let go (sub_why, a fixed text; NULL: none was); and whether the
++     * renderer's queue was emptied and the frame of that seek has not come yet (sub_seek, dvbridge_seeked()) */
+     double sub_last[4];
+     bool sub_seen[4], sub_was[4];
+     unsigned sub_held;
+     const char *sub_why;
++    bool sub_seek;
+     /* Hades: the display reads Dolby Vision display management 2 or 3 (its Dolby VSVDB says so):
+      * the frames carry the content mapping v2.9 part of their metadata, levels 1, 2, 4 and 5, and
+      * the v4.0 part, levels 3, 8 to 11 and 254, is left out. An RPU carries the two parts as two
+@@ -307,7 +309,10 @@ struct dvbridge_dv {
+  * after it) stays in the area sent until none has been drawn over it for that long, the subtitles are
+  * turned off or changed, or the video goes back or starts again: a display that lifts the shadows
+  * inside the area then lifts the black of that bar once, not with each line (it was: open with each
+- * line and closed DVBRIDGE_DV_COVER_HOLD after it). The first line is held as anything drawn is. What
++ * line and closed DVBRIDGE_DV_COVER_HOLD after it). The first line is held as anything drawn is; but after a
++ * seek that let a held bar go (the video went back, or, told by dvbridge_seeked(), on past
++ * DVBRIDGE_DV_SUBTITLE_HOLD from the last line), the subtitles are still on: the first line within
++ * DVBRIDGE_DV_SUBTITLE_HOLD of the seek holds the bar at once, as a second line does. What
+  * else is drawn (the OSD, the volume, a notice) comes when the user asks for it, not line after line:
+  * held as before, so that the bars are black again 2 s after it. */
+ #ifndef DVBRIDGE_DV_COVER_SUBTITLES
+@@ -315,6 +320,11 @@ struct dvbridge_dv {
+ #define DVBRIDGE_DV_SUBTITLES_GONE 1024u
+ #endif
+ #define DVBRIDGE_DV_SUBTITLE_HOLD (30.0 * DVBRIDGE_PTS_PER_SECOND)
++/* Hades: after the renderer's queue was emptied (dvbridge_seeked()), the first frame that goes on by this much or
++ * more from the one before is the frame of the seek (a frame chosen before the queue was emptied goes on by one
++ * frame, some tenths of a second where frames were dropped). Without a seek told, no gap between frames is one: the
++ * times of the frames given say nothing of how they were played. */
++#define DVBRIDGE_DV_SUBTITLE_JUMP (1.0 * DVBRIDGE_PTS_PER_SECOND)
+ /* A check that the enclosing function makes: it returns false when x does not hold. */
+ #define DV_REQUIRE(x) do { if (!(x)) return false; } while (0)
+ /* Hades: the same where a frame is refused, saying why in d->refused: a fixed text, which the
+@@ -958,9 +968,37 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     /* Hades: ... nor any held for subtitles (DVBRIDGE_DV_COVER_SUBTITLES), nor where the subtitles were
+      * turned off or changed */
+     const bool back = d->frames && pts < d->last_pts;
++    /* Hades: ... and a bar held for subtitles that a seek lets go (the video went back, or went on at once past
++     * DVBRIDGE_DV_SUBTITLE_HOLD from the last line over it) is armed again from the frame of the seek while the
++     * subtitles stay on: the first line over it within DVBRIDGE_DV_SUBTITLE_HOLD of the seek holds it at once,
++     * as a second line does (it was: held as anything drawn, let go 2 s after it, and taken out again with the
++     * next line: the area sent changed twice more after each seek). A seek into a part without lines lets the
++     * bar go at once, as before. The frame of a seek: one that goes back, or the first after the renderer's
++     * queue was emptied (dvbridge_seeked()) that goes on by DVBRIDGE_DV_SUBTITLE_JUMP or more; playback with no
++     * seek told is never one, however far apart the times of its frames are. */
++    const bool seek = d->frames && !repeat &&
++                      (back || (d->sub_seek && pts - d->last_pts >= DVBRIDGE_DV_SUBTITLE_JUMP));
++    if (seek)
++        d->sub_seek = false;
++    unsigned rearm = 0;
++    if (seek && !(cover & DVBRIDGE_DV_SUBTITLES_GONE))
++        for (int j = 0; j < 4; j++)
++            if ((d->sub_held >> j & 1) && (back || pts - d->sub_last[j] > DVBRIDGE_DV_SUBTITLE_HOLD))
++                rearm |= 1u << j;
+     if (back || (cover & DVBRIDGE_DV_SUBTITLES_GONE))
+         dvbridge_dv_subtitles_let_go(d, back ? "the video went back"
+                                               : "the subtitles were turned off or changed");
++    for (int j = 0; j < 4; j++)
++        if (rearm >> j & 1) {
++            /* (on past the hold: let go here, as the frames below would) */
++            if (d->sub_held >> j & 1) {
++                d->sub_held &= ~(1u << j);
++                d->sub_why = "the video went on past 30 s from the last subtitle";
++            }
++            d->sub_seen[j] = true;
++            d->sub_last[j] = pts;
++            d->sub_was[j] = false;
++        }
+     /* Hades: a measurement of what is drawn over the picture now replaces what was supposed of it
+      * (DVBRIDGE_DV_COVER_GUESS): the edges supposed while it was not known are let go at once, and
+      * not held for DVBRIDGE_DV_COVER_HOLD as if something had been seen there */
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 11d3a990fef746768c5eef5f0d51a62ae207eec0..de63f17b1b2c1345084e7cec2524ed8a3a9fa32b 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -5030,6 +5030,14 @@ static void subtitles_gone(struct dvbridge_renderer *r)
+     r->sub_gone = false;
+ }
+ 
++/* (to the state committed, which the next frame is prepared from; a renderer that serializes from another's state,
++ * for a reference, changes nothing of it) */
++void dvbridge_render_seeked(struct dvbridge_renderer *r)
++{
++    if (r && !r->serializer)
++        dvbridge_seeked(r->context);
++}
++
+ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer *packer,
+                           unsigned framebuffer, int width, int height, bool flip, int cover)
+ {
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 0c2964324d1a2ea004486bccdb3ab822d2297276..fb5733505df5dfe784c91fb29e03cf8e6ca48526 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -902,6 +902,11 @@ void dvbridge_render_set_cover_box(struct dvbridge_renderer *renderer, const int
+  * coming over stays in the level 5 area sent (DVBRIDGE_DV_COVER_SUBTITLES, issue #40). */
+ #define DVBRIDGE_RENDER_SUBTITLES 1
+ void dvbridge_render_set_subtitles(struct dvbridge_renderer *renderer, const int box[4], unsigned stream);
++/* Hades: the renderer's queue was emptied (a seek, a chapter, another stream), told before the frame after it is
++ * drawn: a bar held for subtitles that the seek lets go is armed again from the frame of the seek
++ * (dvbridge_seeked()). */
++#define DVBRIDGE_RENDER_SEEKED 1
++void dvbridge_render_seeked(struct dvbridge_renderer *renderer);
+ struct dvbridge_gl_packer;
+ bool dvbridge_render_pack(struct dvbridge_renderer *renderer, struct dvbridge_gl_packer *packer,
+                           unsigned framebuffer, int width, int height, bool flip_y, int cover);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 0c6b4a53ed3563ccae76c64047e69b533eee8deb..e4859bb651f0cf3fc31db8588d784e6db5707937 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -2066,6 +2066,11 @@ void CDVBridgeGLES::SetSubtitles(const int box[4], unsigned int stream)
+   dvbridge_render_set_subtitles(m_renderer, box, stream);
+ }
+ 
++void CDVBridgeGLES::Seeked()
++{
++  dvbridge_render_seeked(m_renderer);
++}
++
+ void CDVBridgeGLES::UseSourceTransport(bool use)
+ {
+   m_sourceWanted = use;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index a493a5ef83ecb921690f3a15e1dcb36e203ea643..a32839d7eca17e1e382dae23de6e5944a15a81b0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -353,6 +353,10 @@ public:
+   //! (nullptr: none), and which subtitles are on (0: none), so that a bar that they keep coming over
+   //! stays in the level 5 area sent (issue #40, dvbridge_render_set_subtitles())
+   void SetSubtitles(const int box[4], unsigned int stream);
++  //! Hades: the renderer's queue was emptied (a seek, a chapter, another stream), told before the frame
++  //! after it is drawn: a bar held for subtitles that the seek lets go is armed again from the frame of
++  //! the seek (dvbridge_render_seeked())
++  void Seeked();
+   bool Pack(unsigned int framebuffer, int width, int height, bool flipY, Cover cover = Cover::NONE);
+   //! Hades: a transport frame that marks the end of the signal (video/dveos): black, with the
+   //! packets of the last frame with EOS set (dvbridge_eos.h), into framebuffer as Pack() packs.
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index caf0f402857b700f51c002637a144d958d7a985a..7b7c896b505ae4f89e34e563a48080d2c8d92896 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -9209,6 +9209,9 @@ bool CWinSystemGbmGLESContext::RenderDVBridge(const CDVBridgeGLES::Layer& layer,
+       step.Seeked();
+     m_dvGuiLevel.Seeked();
+     m_dvGuiStep.Seeked();
++    // (and a bar held for subtitles: armed again from the frame of the seek while they stay on,
++    // told before this frame is drawn: issue #40, dvbridge_seeked())
++    m_dvBridge->Seeked();
+   }
+   // The fidelity step-down level of this frame, by its format and by the levels that change
+   // anything for it: the way of drawing it is chosen, and its time measured, with it
