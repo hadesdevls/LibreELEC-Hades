@@ -29,20 +29,27 @@ ls_dir_recursive() {
 usage() {
   [ -n "${1}" ] && echo "Unknown argument: ${1}"
   cat <<EOF
-Usage: $0 [-c] [-h]
+Usage: $0 [-c] [-u] [-h]
 
   -c   send output to stdout not via /usr/bin/pastebinit
+  -u   upload output as it is, not through the filter of the diagnostics
   -h   this help message
 EOF
   exit 1
 }
 
 OUTPUT="/usr/bin/pastebinit"
+# Hades: what is uploaded goes through the filter of the diagnostics first, as Settings > Submit Log does
+FILTER="/usr/lib/hades-diag/redact.sh"
+UNFILTERED=""
 
-while getopts ":hc" opt; do
+while getopts ":hcu" opt; do
   case ${opt} in
     c)
       OUTPUT="cat"
+      ;;
+    u)
+      UNFILTERED="yes"
       ;;
     ?)
       usage "${OPTARG}"
@@ -52,6 +59,33 @@ while getopts ":hc" opt; do
       ;;
   esac
 done
+
+# Hades: the output to pastebinit, through the filter of the diagnostics: what it prints waits in a file of /run (in
+# memory, readable by root only) and is uploaded only when all of it went through. A filter that is missing or fails
+# uploads nothing, and says so. With -c (what Submit Log reads, and puts through the filter itself) and with -u, the
+# output as it is.
+send() {
+  local f rc
+  if [ "${OUTPUT}" = "cat" ] || [ -n "${UNFILTERED}" ]; then
+    ${OUTPUT} 2>/dev/null
+    return
+  fi
+  if [ ! -f "${FILTER}" ]; then
+    cat >/dev/null
+    echo "The filter of the diagnostics (${FILTER}) is missing: nothing was uploaded. pastekodi -u uploads the log as it is." >&2
+    return 1
+  fi
+  f="$(mktemp /run/pastekodi.XXXXXX)" || { cat >/dev/null; echo "Nothing was uploaded: no room in /run." >&2; return 1; }
+  if sh "${FILTER}" >"${f}" 2>/dev/null && [ -s "${f}" ]; then
+    ${OUTPUT} <"${f}" 2>/dev/null
+    rc=$?
+  else
+    echo "The filter of the diagnostics failed: nothing was uploaded. pastekodi -u uploads the log as it is." >&2
+    rc=1
+  fi
+  rm -f "${f}"
+  return ${rc}
+}
 
 source /etc/os-release
 SYSTEM_ARCH="${DISTRO_ARCH#*.}"
@@ -135,4 +169,4 @@ fi
   else
     cat_file /run/libreelec/cacert.pem "/run/libreelec/cacert.pem (modified)"
   fi
-) | ${OUTPUT} 2>/dev/null
+) | send
