@@ -1,0 +1,33 @@
+From 81194b2c85436d20ed5aa553f4a7f3508d70cc4d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:19:04 +0000
+Subject: [PATCH] ply-image: link libm shared when libpng names it
+
+ply-image is linked with libpng and zlib static and with the C library
+and libm shared: the line puts what pkg-config gives for libpng after
+-Bstatic, and -lc -lm after -Bdynamic. When the pkg-config file of
+libpng names libm too, as png.o and pngrtran.o call floor, frexp, modf
+and pow, -lm comes after -Bstatic and the linker takes the static
+libm.a, whose functions need parts of the static C library
+(_dl_x86_cpu_features, __scalbn) that a program linked with the shared
+one does not have: ply-image does not link.
+
+Leave -lm out of what pkg-config gives for libpng here. The line names
+libm itself after -Bdynamic, so ply-image takes those functions from
+the shared libm, as it did when libpng did not name it.
+---
+ Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 93e70d0..56c6b6f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,6 +1,6 @@
+ 
+ ply-image: ply-image.c ply-frame-buffer.c Makefile
+-	$(CC) $(CFLAGS) -Wl,-Bstatic `pkg-config --cflags libpng`  ply-image.c ply-frame-buffer.c -o ply-image `pkg-config --libs libpng` -lz -Wl,-Bdynamic -lc -lm $(LDFLAGS)
++	$(CC) $(CFLAGS) -Wl,-Bstatic `pkg-config --cflags libpng`  ply-image.c ply-frame-buffer.c -o ply-image $(filter-out -lm,$(shell pkg-config --libs libpng)) -lz -Wl,-Bdynamic -lc -lm $(LDFLAGS)
+ 	
+ clean:
+ 	rm -f ply-image *~ gmon.out
