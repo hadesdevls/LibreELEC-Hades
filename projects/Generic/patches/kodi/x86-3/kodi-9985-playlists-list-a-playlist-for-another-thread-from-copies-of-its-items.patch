@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:19:53 +0000
+Subject: [PATCH] [playlists] List a playlist for another thread from copies of
+ its items
+
+The items of the two playlists are shared: the playlist player plays
+them, the playlist windows show and keep them, and a listing of
+playlistmusic:// or playlistvideo:// gave the same objects to whoever
+listed it, which then set two properties on each (playlistposition and
+playlisttype), and whose list, as it ended, freed what each item keeps
+for drawing (its layouts, CFileItemList::ClearItems()). A playlist
+window lists on a thread of its own after its first fetch, and the
+jobs that fill a list of a skin and Python add-ons (xbmcvfs.listdir())
+list on theirs, so those properties were written, and those layouts
+freed, on another thread while the main thread drew the same items and
+changed them. With the video playlist shown, an add-on that listed
+playlistvideo:// made Kodi crash: the main thread drew a layout that
+the add-on's thread had freed.
+
+- CFrameMoveGuardLock holds the frame move guard of the application on
+  a thread that is not the main thread, as the Python API does for the
+  controls (XBMCAddonUtils::GuiLock): the main thread holds that guard
+  while it reads and changes the data of the interface, and lets other
+  threads in between frames.
+- The playlist directory gives such a thread copies of the items, made
+  with the guard held, and sets the two properties on the copies. On
+  the main thread it gives the items themselves, as before.
+- A media window lists a playlist on the main thread, as its first
+  fetch does: its items stay the playlist's own. It is a list in
+  memory, so the interface does not wait for it.
+
+What changes for the user: an add-on or a list of the skin that lists
+a playlist no longer makes Kodi crash while a playlist window is shown.
+The playlist windows show and keep the playlist's items as before; the
+other lists of a playlist show the same entries. A listing on another
+thread waits up to one frame of the interface for the guard.
+
+Checked with a Kodi built with ThreadSanitizer, in a virtual machine,
+with the tests of tools/regress/conc in the LibreELEC Hades tree: the
+video playlist window shown while its playlist plays, moves on and
+changes, and an add-on that lists both playlists in a loop. Before the
+change Kodi crashed in one run and its main thread hung in another,
+with 38 and 99 reports of this race (two of them a heap use after free
+in the drawing of the window). After it, 1406 rounds of the add-on, each
+listing both playlists, gave no report and Kodi went on.
+---
+ xbmc/application/CMakeLists.txt       |  1 +
+ xbmc/application/FrameMoveGuardLock.h | 50 +++++++++++++++++++++++++++
+ xbmc/filesystem/PlaylistDirectory.cpp | 12 ++++++-
+ xbmc/playlists/PlayList.h             |  4 ++-
+ xbmc/windows/GUIMediaWindow.cpp       |  6 +++-
+ 5 files changed, 70 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/application/FrameMoveGuardLock.h
+
+diff --git a/xbmc/application/CMakeLists.txt b/xbmc/application/CMakeLists.txt
+index 39bdc5f4fc4ea2a2d36847bbc74bab47e376326d..57a6fda278ceb96a253a1d6d297b3f4078c69975 100644
+--- a/xbmc/application/CMakeLists.txt
++++ b/xbmc/application/CMakeLists.txt
+@@ -31,6 +31,7 @@ set(HEADERS AppEnvironment.h
+             ApplicationVolumeHandling.h
+             AppParamParser.h
+             AppParams.h
++            FrameMoveGuardLock.h
+             GUIStallWatch.h
+             MouseMotionMerge.h
+             VideoPasses.h)
+diff --git a/xbmc/application/FrameMoveGuardLock.h b/xbmc/application/FrameMoveGuardLock.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b8f2ecaab1860c5164319ad6e639aa3015c1065
+--- /dev/null
++++ b/xbmc/application/FrameMoveGuardLock.h
+@@ -0,0 +1,50 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "ServiceBroker.h"
++#include "application/Application.h"
++#include "messaging/ApplicationMessenger.h"
++
++/*!
++ \brief Hades: the frame move guard of the application, held for as long as the object lives by a
++ thread that is not the main thread; on the main thread it takes nothing.
++
++ The main thread holds that guard all the time but while it lets the calls of other threads in
++ (CApplication::FrameMove()), and it reads and changes the data of the interface with it held: the
++ items of the two playlists among them, which the playlist windows show and keep. Another thread
++ that holds the guard reads and changes that data while the main thread does not, as the Python API
++ does for the controls (XBMCAddonUtils::GuiLock). It waits up to a frame for it, so it is taken for
++ short work, and not by a thread that holds the graphics context or anything else the main thread
++ waits for.
++ */
++class CFrameMoveGuardLock
++{
++public:
++  CFrameMoveGuardLock() : m_held(!CServiceBroker::GetAppMessenger()->IsProcessThread())
++  {
++    if (m_held)
++      g_application.LockFrameMoveGuard();
++  }
++
++  ~CFrameMoveGuardLock()
++  {
++    if (m_held)
++      g_application.UnlockFrameMoveGuard();
++  }
++
++  CFrameMoveGuardLock(const CFrameMoveGuardLock&) = delete;
++  CFrameMoveGuardLock& operator=(const CFrameMoveGuardLock&) = delete;
++
++  //! Whether this object holds the guard: on a thread that is not the main thread
++  bool Held() const { return m_held; }
++
++private:
++  const bool m_held;
++};
+diff --git a/xbmc/filesystem/PlaylistDirectory.cpp b/xbmc/filesystem/PlaylistDirectory.cpp
+index f0e359fada066ae444fcc53260b7e0acc63f0959..c826376ccfbd11f984177eed95b42ce5012630de 100644
+--- a/xbmc/filesystem/PlaylistDirectory.cpp
++++ b/xbmc/filesystem/PlaylistDirectory.cpp
+@@ -13,8 +13,11 @@
+ #include "PlayListPlayer.h"
+ #include "ServiceBroker.h"
+ #include "URL.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "playlists/PlayList.h"
+ 
++#include <memory>
++
+ using namespace KODI;
+ using namespace XFILE;
+ 
+@@ -33,6 +36,13 @@ bool CPlaylistDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+   if (playlistId == PLAYLIST::Id::TYPE_NONE)
+     return false;
+ 
++  // Hades: the items are the playlist's, and the main thread reads and changes them (the playlist
++  // windows list them on that thread and keep them). Another thread (a job that fills a list of the
++  // skin, a Python add-on's listing) gets copies, made with the frame move guard held, and sets
++  // the properties below on those: it wrote them on the main thread's items while that thread read
++  // them, and its list, as it ended, freed what they keep for drawing (their layouts) while that
++  // thread drew them.
++  const CFrameMoveGuardLock guard;
+   const PLAYLIST::CPlayList& playlist = CServiceBroker::GetPlaylistPlayer().GetPlaylist(playlistId);
+   // the items as they are at one moment: the playlist can change on another thread meanwhile
+   const std::vector<CFileItemPtr> entries = playlist.GetItems();
+@@ -40,7 +50,7 @@ bool CPlaylistDirectory::GetDirectory(const CURL& url, CFileItemList &items)
+ 
+   for (int i = 0; i < static_cast<int>(entries.size()); ++i)
+   {
+-    const CFileItemPtr& item = entries[i];
++    const CFileItemPtr item = guard.Held() ? std::make_shared<CFileItem>(*entries[i]) : entries[i];
+     item->SetProperty("playlistposition", i);
+     item->SetProperty("playlisttype", static_cast<int>(playlistId));
+     //item->SetProgramCount(i); // the programCount is set as items are added!
+diff --git a/xbmc/playlists/PlayList.h b/xbmc/playlists/PlayList.h
+index 578cc747615a329a9751c2be635970d48ae5b842..a9db6f8a415de1ebc1f8c8427ee88cc6da902bab 100644
+--- a/xbmc/playlists/PlayList.h
++++ b/xbmc/playlists/PlayList.h
+@@ -31,7 +31,9 @@ namespace KODI::PLAYLIST
+  *
+  * A caller that reads more than one item, or an index it got before, does it with one call:
+  * GetItems() for all of them, Get() for one. Both keep the items alive after the playlist changes.
+- * The fields of an item are not guarded by this lock.
++ * The fields of an item are not guarded by this lock: the main thread reads and changes them with
++ * the frame move guard of the application held, and another thread reads or changes them with it
++ * held too (CFrameMoveGuardLock), or reads a copy made with it held.
+  *
+  * A format that loads or saves a playlist (CPlayListM3U...) does it on its own object, which no
+  * other thread sees, so it uses the members directly.
+diff --git a/xbmc/windows/GUIMediaWindow.cpp b/xbmc/windows/GUIMediaWindow.cpp
+index e6706fa5e6803dbcc7065b74823a2e2d67788933..6062855303afc3535ab5c631d61998894849fddf 100644
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -2300,7 +2300,11 @@ bool CGUIMediaWindow::ProcessRenderLoop(bool renderOnly)
+ 
+ bool CGUIMediaWindow::GetDirectoryItems(CURL &url, CFileItemList &items, bool useDir)
+ {
+-  if (m_backgroundLoad)
++  // Hades: a playlist (playlistmusic://, playlistvideo://) is listed here, on the main thread, as
++  // the first fetch of a window is: its items are the playlist's, which this thread reads and
++  // changes, and the window keeps them as they are. Listed on another thread, they are copies
++  // (CPlaylistDirectory). It is a list in memory: no wait.
++  if (m_backgroundLoad && !url.IsProtocol("playlistmusic") && !url.IsProtocol("playlistvideo"))
+   {
+     bool ret = true;
+     // Hades: for a server, a cancel (Back) does not wait for the listing to end

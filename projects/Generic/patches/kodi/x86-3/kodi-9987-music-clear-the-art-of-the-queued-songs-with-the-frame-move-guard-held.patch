@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:19:56 +0000
+Subject: [PATCH] [music] Clear the art of the queued songs with the frame move
+ guard held
+
+When the art of an album, an artist or a song is changed in its
+information dialog, a job writes it to the database, clears the art of
+the songs of the music playlist that show it, and loads again that of
+the song that plays (CApplication::UpdateCurrentPlayArt()). The job did
+all of it on its own thread, while the main thread read and changed
+the same items, and it read the id and the type of the changed item
+from the dialog's item while the dialog went on changing it.
+
+- The id and the type are read when the job is made, on the thread of
+  the dialog.
+- The songs and the song that plays are read from copies made with the
+  frame move guard of the application held (CFrameMoveGuardLock); the
+  database is asked without it.
+- The art of the songs whose art changed is cleared, and that of the
+  song that plays loaded again, with the guard held again.
+
+What changes for the user: nothing that shows: the new art shows in
+the playlist and for the song that plays as before.
+
+Checked with a Kodi built with ThreadSanitizer (tools/regress/conc in
+the LibreELEC Hades tree): an album of the music library queued and
+playing, its art changed twice from its information dialog while an
+add-on read the playlist. Before the change, 12 reports: the job's
+thread replaced the interface's item of the song that plays
+(CApplication::UpdateCurrentPlayArt(),
+CGUIInfoManager::SetCurrentItem()) while the main thread read it.
+After it, none.
+---
+ xbmc/music/MusicUtils.cpp | 72 +++++++++++++++++++++++++--------------
+ 1 file changed, 47 insertions(+), 25 deletions(-)
+
+diff --git a/xbmc/music/MusicUtils.cpp b/xbmc/music/MusicUtils.cpp
+index 2a734ea57739aaa02d05fb59f04add8141b19004..7ceceae2508784b1bc3ba4150fde00609363e7c4 100644
+--- a/xbmc/music/MusicUtils.cpp
++++ b/xbmc/music/MusicUtils.cpp
+@@ -18,6 +18,7 @@
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlay.h"
+ #include "application/ApplicationPlayer.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "dialogs/GUIDialogSelect.h"
+@@ -55,6 +56,8 @@
+ #include <atomic>
+ #include <chrono>
+ #include <memory>
++#include <utility>
++#include <vector>
+ 
+ using namespace KODI;
+ using namespace KODI::VIDEO;
+@@ -66,13 +69,18 @@ namespace MUSIC_UTILS
+ {
+ class CSetArtJob : public CJob
+ {
+-  CFileItemPtr pItem;
++  // Hades: read on the thread that adds the job (the item is the info dialog's)
++  int m_itemID;
++  std::string m_itemType;
+   std::string m_artType;
+   std::string m_newArt;
+ 
+ public:
+   CSetArtJob(const CFileItemPtr& item, const std::string& type, const std::string& newArt)
+-    : pItem(item), m_artType(type), m_newArt(newArt)
++    : m_itemID(item->GetMusicInfoTag()->GetDatabaseId()),
++      m_itemType(item->GetMusicInfoTag()->GetType()),
++      m_artType(type),
++      m_newArt(newArt)
+   {
+   }
+ 
+@@ -126,10 +134,10 @@ public:
+   // and songs queued in the current playlist
+   bool DoWork(void) override
+   {
+-    int itemID = pItem->GetMusicInfoTag()->GetDatabaseId();
++    const int itemID = m_itemID;
+     if (itemID <= 0)
+       return false;
+-    std::string type = pItem->GetMusicInfoTag()->GetType();
++    const std::string& type = m_itemType;
+     CMusicDatabase db;
+     if (!db.Open())
+       return false;
+@@ -146,37 +154,51 @@ public:
+       (as song or album artist) that has modified artwork. The new artwork gets
+       loaded when the playlist is shown.
+       */
+-    bool clearcache(false);
+-    const PLAYLIST::CPlayList& playlist =
+-        CServiceBroker::GetPlaylistPlayer().GetPlaylist(PLAYLIST::Id::TYPE_MUSIC);
++    // Hades: the songs of the playlist and the song that plays are the main thread's, which reads
++    // and changes them, and this job runs on its own thread. Their fields are read from copies, made
++    // with the frame move guard held; the database is asked without it; the art of those whose art
++    // changed is cleared, and that of the song that plays loaded again, with the guard held again.
++    std::vector<std::pair<CFileItemPtr, CFileItemPtr>> songs; // the playlist's item, its copy
++    CFileItemPtr playing;
++    {
++      const CFrameMoveGuardLock guard;
++      // the items as they are at one moment
++      for (const CFileItemPtr& songitem :
++           CServiceBroker::GetPlaylistPlayer().GetPlaylist(PLAYLIST::Id::TYPE_MUSIC).GetItems())
++        songs.emplace_back(songitem, std::make_shared<CFileItem>(*songitem));
++
++      const auto& components = CServiceBroker::GetAppComponents();
++      const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++      if (appPlayer->IsPlayingAudio() && g_application.CurrentFileItem().HasMusicInfoTag())
++        playing = std::make_shared<CFileItem>(g_application.CurrentFileItem());
++    }
+ 
+-    // this job runs on its own thread: the items as they are at one moment
+-    for (const CFileItemPtr& songitem : playlist.GetItems())
++    std::vector<CFileItemPtr> changed;
++    for (const auto& [songitem, copy] : songs)
+     {
+-      if (HasSongExtraArtChanged(songitem, type, itemID, db))
+-      {
++      if (HasSongExtraArtChanged(copy, type, itemID, db))
++        changed.emplace_back(songitem);
++    }
++    // Similarly update the art of the currently playing song so it shows on OSD
++    const bool playingChanged = playing && HasSongExtraArtChanged(playing, type, itemID, db);
++
++    db.Close();
++
++    if (!changed.empty() || playingChanged)
++    {
++      const CFrameMoveGuardLock guard;
++      for (const CFileItemPtr& songitem : changed)
+         songitem->ClearArt(); // Art gets reloaded when the current playlist is shown
+-        clearcache = true;
+-      }
++      if (playingChanged)
++        g_application.UpdateCurrentPlayArt();
+     }
+-    if (clearcache)
++    if (!changed.empty())
+     {
+       // Clear the music playlist from cache
+       CFileItemList items("playlistmusic://");
+       items.RemoveDiscCache(WINDOW_MUSIC_PLAYLIST);
+     }
+ 
+-    // Similarly update the art of the currently playing song so it shows on OSD
+-    const auto& components = CServiceBroker::GetAppComponents();
+-    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+-    if (appPlayer->IsPlayingAudio() && g_application.CurrentFileItem().HasMusicInfoTag())
+-    {
+-      CFileItemPtr songitem = std::make_shared<CFileItem>(g_application.CurrentFileItem());
+-      if (HasSongExtraArtChanged(songitem, type, itemID, db))
+-        g_application.UpdateCurrentPlayArt();
+-    }
+-
+-    db.Close();
+     return true;
+   }
+ };

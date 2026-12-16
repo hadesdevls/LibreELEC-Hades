@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:19:54 +0000
+Subject: [PATCH] [guiinfo] Read a playlist entry for another thread from a
+ copy
+
+The labels of a playlist entry (VideoPlayer.Offset(n).*,
+MusicPlayer.Position(n).* and the like) load the art and the tag of the
+playlist's item when they are asked for; that of a video item is looked
+up again on every evaluation while it has no thumbnail. A Python add-on
+asks for them with xbmc.getInfoLabel() or xbmc.getInfoImage() on its
+own thread, which takes no lock, so it wrote into the item while the
+main thread read and changed it.
+
+Asked on another thread, the label now comes from a copy of the item,
+made with the frame move guard of the application held
+(CFrameMoveGuardLock), and what is loaded for it stays in the copy. On
+the main thread nothing changes.
+
+What changes for the user: nothing that shows; an add-on gets the same
+labels. Such a call waits up to one frame of the interface for the
+guard, and loads again what the main thread has not loaded yet.
+
+Checked by reading the code, and with a Kodi built with ThreadSanitizer
+(tools/regress/conc in the LibreELEC Hades tree): an add-on asked for
+nine such labels and two images in a loop while the playlists played
+and changed. ThreadSanitizer did not report this race before the change
+either, so that test does not show it; after the change its 1406 rounds
+gave no report.
+---
+ xbmc/guilib/guiinfo/MusicGUIInfo.cpp | 17 +++++++++++++++--
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp | 16 ++++++++++++++--
+ 2 files changed, 29 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
+index 07e8ec6667f12ba725c130f5f03ed1e0406362ca..8ad47664ee2c1024b25194e71d4e31718cf926e2 100644
+--- a/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/MusicGUIInfo.cpp
+@@ -17,6 +17,7 @@
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "guilib/guiinfo/GUIInfo.h"
+ #include "guilib/guiinfo/GUIInfoHelper.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+@@ -34,6 +35,8 @@
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ 
++#include <memory>
++
+ using namespace KODI;
+ using namespace KODI::GUILIB;
+ using namespace KODI::GUILIB::GUIINFO;
+@@ -591,8 +594,18 @@ bool CMusicGUIInfo::GetPlaylistInfo(std::string& value, const CGUIInfo& info) co
+     index = CServiceBroker::GetPlaylistPlayer().GetNextItemIdx(index);
+   }
+ 
+-  // in one step: another thread can change the playlist after its size is read
+-  const CFileItemPtr playlistItem = playlist.Get(index);
++  // Hades: the item is the playlist's, which the main thread reads and changes. On another thread
++  // (xbmc.getInfoLabel() of a Python add-on) the label comes from a copy, made with the frame move
++  // guard held, and what is loaded for it (art, tag) stays in the copy: it was written into the
++  // item while the main thread read it.
++  CFileItemPtr playlistItem;
++  {
++    const CFrameMoveGuardLock guard;
++    // in one step: another thread can change the playlist after its size is read
++    playlistItem = playlist.Get(index);
++    if (playlistItem && guard.Held())
++      playlistItem = std::make_shared<CFileItem>(*playlistItem);
++  }
+   if (!playlistItem)
+     return false;
+ 
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index da5740593fc29b9c9fecbc4309bb4a0668090afa..a33d42e52bd22030e3efd5cc8f8a9cf8e034dc7b 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -16,6 +16,7 @@
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
+ #ifdef HAVE_DVBRIDGE
+@@ -49,6 +50,7 @@
+ #include "video/VideoThumbLoader.h"
+ 
+ #include <math.h>
++#include <memory>
+ 
+ using namespace KODI::GUILIB;
+ using namespace KODI::GUILIB::GUIINFO;
+@@ -813,8 +815,18 @@ bool CVideoGUIInfo::GetPlaylistInfo(std::string& value, const CGUIInfo& info) co
+     index = CServiceBroker::GetPlaylistPlayer().GetNextItemIdx(index);
+   }
+ 
+-  // in one step: another thread can change the playlist after its size is read
+-  const CFileItemPtr playlistItem = playlist.Get(index);
++  // Hades: the item is the playlist's, which the main thread reads and changes. On another thread
++  // (xbmc.getInfoLabel() of a Python add-on) the label comes from a copy, made with the frame move
++  // guard held, and what is loaded for it (art, tag) stays in the copy: it was written into the
++  // item while the main thread read it.
++  CFileItemPtr playlistItem;
++  {
++    const CFrameMoveGuardLock guard;
++    // in one step: another thread can change the playlist after its size is read
++    playlistItem = playlist.Get(index);
++    if (playlistItem && guard.Held())
++      playlistItem = std::make_shared<CFileItem>(*playlistItem);
++  }
+   if (!playlistItem)
+     return false;
+   // try to set a thumbnail
