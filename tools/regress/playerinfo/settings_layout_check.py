@@ -18,7 +18,10 @@
 #  - and so is every string of Hades (59000 to 65999; 1.3 added 63700 and up, 2.0 64000 and up) that a settings file
 #    of the tree uses as a label, a help, the label of an option or a format: a string without that mapping is shown
 #    in English in Spanish, as GetLocalizedString() takes it from the core strings alone (the options of the
-#    upscalers 62082 and 62083, 1.2).
+#    upscalers 62082 and 62083, 1.2);
+#  - every setting of Hades in a settings file is in one of the two lists of "Reset the settings of LibreELEC Hades"
+#    (HADES_RESET, HADES_RESET_KEPT in xbmc/settings/DisplaySettings.cpp), and in only one: a setting in neither
+#    keeps its value through the reset without a reason written down.
 # usage: settings_layout_check.py <Kodi tree> <ids of 1.1> [<override file>...]
 import pathlib
 import re
@@ -266,6 +269,24 @@ for i in hades:
             bad.append(f'#{i}->#{e} {l}')
 check(not bad, f'... with the same English in Estuary, translated in es_es, es_ar and es_mx'
                f'{": " + ", ".join(bad[:12]) if bad else ""}')
+# the reset of Hades: every setting of Hades in the settings files, in HADES_RESET or HADES_RESET_KEPT, in only one
+display = (tree / 'xbmc/settings/DisplaySettings.cpp').read_text(encoding='utf-8')
+
+
+def reset_list(name):
+    m = re.search(r'constexpr std::string_view %s\[\] = \{(.*?)\n\};' % name, display, re.S)
+    return re.findall(r'"([^"]+)"', re.sub(r'//[^\n]*', '', m.group(1))) if m else []
+
+
+reset, kept = reset_list('HADES_RESET'), reset_list('HADES_RESET_KEPT')
+xmls = ''.join(f.read_text(encoding='utf-8') for f in sorted((tree / 'system/settings').glob('*.xml')))
+ours = re.findall(r'<setting id="([^"]*\.hades[^"]*)"', xmls)
+neither = [i for i in ours if i not in reset and i not in kept]
+both = sorted(set(reset) & set(kept))
+check(reset and kept and not neither and not both,
+      f'every setting of Hades in the settings files ({len(ours)}) is in one list of the reset of Hades '
+      f'({len(reset)} reset, {len(kept)} kept){": in neither " + ", ".join(neither) if neither else ""}'
+      f'{": in both " + ", ".join(both) if both else ""}')
 ishdr = root.find(".//setting[@id='winsystem.ishdrdisplay']")
 check(ishdr is not None and ishdr.get('help') == '62502', 'Adjust display HDR mode has the help of Hades (#62502)')
 # no text of the settings says the old places of what moved
