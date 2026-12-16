@@ -22,8 +22,13 @@ PKG_TOOLCHAIN="autotools"
 PKG_BUILD_FLAGS="-parallel"
 
 unpack() {
+  local archive="${SOURCES}/samba/samba-${PKG_VERSION}.tar.gz"
+  # the archive that samba's recipe verified when it was downloaded, checked again here: it is read a second
+  # time, and what is built from it runs on the host
+  echo "$(get_pkg_variable samba PKG_SHA256)  ${archive}" | sha256sum -c --quiet - ||
+    die "heimdal: ${archive} is not the archive of samba ${PKG_VERSION}"
   mkdir -p ${PKG_BUILD}
-  tar --strip-components=3 -xf ${SOURCES}/samba/samba-${PKG_VERSION}.tar.gz -C ${PKG_BUILD} \
+  tar --strip-components=3 -xf "${archive}" -C ${PKG_BUILD} \
       samba-${PKG_VERSION}/third_party/heimdal
 }
 

@@ -13,8 +13,13 @@ PKG_PATCH_DIRS+=" $(get_pkg_directory libbluray)/patches"
 PKG_BUILD_FLAGS="-sysroot"
 
 unpack() {
+  local archive="${SOURCES}/${PKG_NAME:4}/${PKG_SOURCE_NAME_LIBBLURAY}"
+  # Hades: the archive that libbluray's recipe verified when it was downloaded, checked again here (its
+  # PKG_SHA256, from libbluray's recipe above), as libbluray-bdj does
+  echo "${PKG_SHA256}  ${archive}" | sha256sum -c --quiet - ||
+    die "jre-libbluray: ${archive} is not the archive of libbluray ${PKG_VERSION}"
   mkdir -p ${PKG_BUILD}
-  tar --strip-components=1 -xf ${SOURCES}/${PKG_NAME:4}/${PKG_SOURCE_NAME_LIBBLURAY} -C ${PKG_BUILD}
+  tar --strip-components=1 -xf "${archive}" -C ${PKG_BUILD}
 }
 
 pre_configure_target() {
