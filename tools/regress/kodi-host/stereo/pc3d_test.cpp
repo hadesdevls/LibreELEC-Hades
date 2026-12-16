@@ -319,13 +319,12 @@ void Exit3D()
 {
   const std::string gc = Read("xbmc/windowing/GraphicContext.cpp");
   const std::string full = Body(gc, "void CGraphicContext::SetFullScreenVideo(bool bOnOff)");
-  check(Has(full, "if (!appPlayer->IsPlayingVideo() && m_nextStereoMode != RenderStereoMode::OFF &&") &&
+  check(Has(full, "if (!appPlayer->IsPlayingVideo() && m_nextStereoMode != menus &&") &&
             Has(full, "CSettings::SETTING_VIDEOPLAYER_QUITSTEREOMODEONSTOP") &&
-            Has(full, "        m_stereoMode = RenderStereoMode::OFF;\n        m_nextStereoMode = "
-                      "RenderStereoMode::OFF;\n") &&
+            Has(full, "        m_stereoMode = menus;\n        m_nextStereoMode = menus;\n") &&
             // (1.2.3: forced, r3d_test.cpp: the menus' resolution is often the one the video played in)
             Has(full, "        SetVideoResolution(targetResolutionOnStop, true);\n        CServiceBroker::GetGUI()"),
-        "a 3D playback that stops: 3D off with the change of resolution of the menus, one mode set");
+        "a 3D playback that stops: the menus' stereo mode with the change of resolution of the menus, one mode set");
   const std::string sm = Read("xbmc/guilib/StereoscopicsManager.cpp");
   check(Has(sm, "  if (currentMode != mode)\n  {\n    CServiceBroker::GetWinSystem()->GetGfxContext().SetStereoMode(mode);"),
         "ApplyStereoMode(): nothing set where 3D is off already");

@@ -1164,7 +1164,7 @@ MUTANTS = [
     m('pc3d-3d-told-over-answer', G + 'WinSystemGbmGLESStereo.cpp', [('  if (key.empty() || memory.Of(key) || ', '  if (key.empty() || ')],
       {'pc3d': 1}),
     m('pc3d-stop-two-mode-sets', 'xbmc/windowing/GraphicContext.cpp',
-      [('        m_stereoMode = RenderStereoMode::OFF;\n        m_nextStereoMode = RenderStereoMode::OFF;\n', '')], {'pc3d': 1, 'r3d': 1}),
+      [('        m_stereoMode = menus;\n        m_nextStereoMode = menus;\n', '')], {'pc3d': 1, 'r3d': 1}),
     # (1.2.3, r3d_test.cpp: NTM-3D and Ryudoadema on 1.2.2)
     m('r3d-stop-not-forced-before', 'xbmc/windowing/GraphicContext.cpp',
       [('        SetVideoResolution(targetResolutionOnStop, true);', '        SetVideoResolution(targetResolutionOnStop, false);')],
