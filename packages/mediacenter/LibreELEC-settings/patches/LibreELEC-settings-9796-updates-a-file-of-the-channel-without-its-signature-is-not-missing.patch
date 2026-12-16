@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:22:35 +0000
+Subject: [PATCH] updates: a file of the channel without its signature is not
+ missing
+
+The policy of the root keys and the list of releases are each published
+with their signature in a file of its own. When only one of the two
+files could be fetched, the client said that the channel published
+none, as it says of a channel that has neither yet.
+
+A file without its signature, or a signature without its file, is a
+publication that is not whole: the client now refuses it as untrusted,
+and says which of the two is not there. Missing stays for a channel
+that has neither. What the client does is not changed: the trust kept
+stays as it is, and without a list of releases only the newest version
+is offered; the log says what is wrong with the channel.
+---
+ resources/lib/hades_update.py | 27 ++++++++++++++++++++++-----
+ 1 file changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index 6f6cb8d..e9441e2 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -1018,8 +1018,7 @@ def update_policy(channel, trust_dir=None, timeout=30, context=None):
+         return t, None
+     url = urllib.parse.urljoin(channel.url, POLICY_NAME)
+     try:
+-        data = fetch(url, POLICY_MAX, timeout, context)
+-        signature = fetch(url + '.sig', SIGNATURE_MAX, timeout, context)
++        data, signature = fetch_pair(url, POLICY_MAX, timeout, context)
+         p = accept_policy(data, signature, channel, t.policy)
+     except Missing:
+         return t, 'the channel has no policy of the root keys (none published)'
+@@ -1101,10 +1100,9 @@ def verify_releases(data, signature, keys):
+ def fetch_releases(channel, trust, trust_dir=None, timeout=30, context=None):
+     '''The list of releases of the channel, next to its manifest (RELEASES_NAME and its signature): signed by a key of
+     trust, of the channel, and not older than the newest taken before (its serial, kept in TRUST_DIR). Returns (the list,
+-    its bytes, its signature file). Raises ChannelError (Missing: none published).'''
++    its bytes, its signature file). Raises ChannelError (Missing: none published, neither the list nor its signature).'''
+     url = urllib.parse.urljoin(channel.url, RELEASES_NAME)
+-    data = fetch(url, RELEASES_MAX, timeout, context)
+-    signature = fetch(url + '.sig', SIGNATURE_MAX, timeout, context)
++    data, signature = fetch_pair(url, RELEASES_MAX, timeout, context)
+     verify_releases(data, signature, trust.keys)
+     c = parse_releases(data, channel.name)
+     path = os.path.join(_trust_folder(trust_dir), KEPT_RELEASES_NAME)
+@@ -1319,6 +1317,25 @@ def fetch(url, limit, timeout=30, context=None):
+     return bytes(data)
+ 
+ 
++def fetch_pair(url, limit, timeout=30, context=None):
++    '''The bytes at url, of at most limit, and those of its signature file (url.sig): (data, signature). Raises Missing
++    only when neither is there (none published); one without the other is a publication that is not whole, which
++    raises Untrusted and says which of the two is not there (the trust kept stays as it is either way).'''
++    try:
++        data = fetch(url, limit, timeout, context)
++    except Missing as e:
++        try:
++            fetch(url + '.sig', SIGNATURE_MAX, timeout, context)
++        except Missing:
++            raise e from None
++        raise Untrusted(f'{shown(url)} is not there, its signature is ({e})', e.detail) from None
++    try:
++        signature = fetch(url + '.sig', SIGNATURE_MAX, timeout, context)
++    except Missing as e:
++        raise Untrusted(f'{shown(url)} is there, its signature is not ({e})', e.detail) from None
++    return data, signature
++
++
+ def room_needed(size, flash=None):
+     '''The free space that a download of size bytes needs in the storage: the file; at the next start, what the init
+     unpacks from it next to it (its KERNEL and SYSTEM, as large as the file), and once the file is removed, the copy of

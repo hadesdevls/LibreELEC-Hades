@@ -12,8 +12,9 @@
 #            before a restore; 9613, which changes texts of the seal next to texts that 9612 changes, so it applies
 #            only after 9612; 9730, which changes how the client reads the folder of the trust; 9731, which changes
 #            texts of 9613; and the patches made on top of these, which leave with them: 9720 (what the copy of the
-#            settings before an update leaves out) and 9740, 9790, 9791 and 9795 (texts and settings made on those of
-#            9731)) it must fail, and without 9730 alone too
+#            settings before an update leaves out), 9740, 9790, 9791 and 9795 (texts and settings made on those of 9731)
+#            and 9796 (how the client fetches the policy and the list of releases)) it must fail, and without 9730 alone
+#            too (9796, made on top of it, leaves with it), on a check of its own
 #   ui       Settings > LibreELEC > Updates (modules/updates.py) with ui_test.py, the same way; without 9200, 9201, 9610
 #            and 9612 (and 9613, 9730, 9731 and the patches made on top of them) it must fail
 #   init     what the init of the initramfs adds to an update (init_test.sh, with the busybox of the initramfs of the
@@ -108,16 +109,17 @@ must_fail() {
 # the add-on of the tree, with and without the patches of the channel (WITHOUT), and <test> inside the system tree on each
 # (9613 changes texts of the seal next to texts that 9612 changes: it applies only after 9612, and leaves with it;
 # 9730 changes the client of 9200, and 9731 texts of 9613; the patches made on top of these leave with them: 9720 (on
-# 9200), 9740, 9790, 9791 and 9795 (on 9731))
-WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795"
-# (a third argument: one patch more, which must fail alone too: <name>.without-<patch>)
+# 9200), 9740, 9790, 9791 and 9795 (on 9731), 9796 (on 9730))
+WITHOUT="9200 9201 9610 9612 9613 9730 9731 9720 9740 9790 9791 9795 9796"
+# (a third argument: one patch more, which must fail alone too: <name>.without-<patch>; a fourth: the patches made on
+# top of it, which leave with it; a fifth: the start of the names of its own checks, one of which must fail then)
 addon_stage() {
-  local name=$1 test=$2 alone=${3:-} T=$RG_W/$1 kind L v why
+  local name=$1 test=$2 alone=${3:-} along=${4:-} own=${5:-} T=$RG_W/$1 kind L v why
   rg_fresh "$T"
   for kind in with without ${alone:+alone}; do
     mkdir -p "$T/$kind"
     if [ $kind = with ]; then why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF")
-    elif [ $kind = alone ]; then why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $alone)
+    elif [ $kind = alone ]; then why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $alone $along)
     else why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" $WITHOUT); fi ||
       { rg_item "$name" FAILED "$why"; rg_rm "$T"; return 1; }
     cp "$HERE/$test" "$T/$kind/"
@@ -131,12 +133,16 @@ addon_stage() {
   rg_item "$name.without" "$(rg_say "$v")" "without LibreELEC-settings-${WITHOUT// /, }: $(rg_rest "$v")"
   if [ -n "$alone" ]; then
     v=$(must_fail "$RG_W/logs/$name-alone.log")
-    rg_item "$name.without-$alone" "$(rg_say "$v")" "without LibreELEC-settings-$alone alone: $(rg_rest "$v")"
+    if [ -n "$own" ] && [ "${v%% *}" = PASSED ] && ! grep -a -q "^FAIL: $own" "$RG_W/logs/$name-alone.log"; then
+      v="FAILED it fails, but on no check of its own ($own): $(rg_last "$RG_W/logs/$name-alone.log")"
+    fi
+    rg_item "$name.without-$alone" "$(rg_say "$v")" \
+      "without LibreELEC-settings-$alone alone${along:+ (and ${along// /, }, made on top of it)}: $(rg_rest "$v")"
   fi
   rg_rm "$T"
 }
-# (9730: the folder of the trust read and written only as a folder of its own)
-stage_client() { addon_stage client client_test.py 9730; }
+# (9730: the folder of the trust read and written only as a folder of its own; 9796 is made on top of it)
+stage_client() { addon_stage client client_test.py 9730 "9796" 'trust folder: '; }
 stage_ui() { addon_stage ui ui_test.py; }
 
 stage_restore() {

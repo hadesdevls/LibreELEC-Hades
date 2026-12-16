@@ -282,6 +282,18 @@ check('update_policy: a lower floor is not taken, the one kept stays', t2c.polic
 SERVED[base + 'hades-policy.json'] = hu.Transient('cut')
 t2d, note = hu.update_policy(ch, TD2)
 check('update_policy: a cut leaves the trust as it was', t2d.policy.serial == 1 and 'not taken' in (note or ''), note)
+# (a policy published in part, one of the two files without the other: not "none published", and the trust as it was)
+SERVED[base + 'hades-policy.json'], pol_sig = policy(3, 'c', 'b', floor=1030299)
+SERVED.pop(base + 'hades-policy.json.sig')
+t2e, note = hu.update_policy(ch, TD2)
+check('update_policy: the policy without its signature: not taken, said so, the trust as it was',
+      t2e.policy.serial == 1 and 'its signature is not' in (note or '') and 'none published' not in (note or ''), note)
+SERVED.pop(base + 'hades-policy.json')
+SERVED[base + 'hades-policy.json.sig'] = pol_sig
+t2f, note = hu.update_policy(ch, TD2)
+check('update_policy: the signature without its policy: not taken, said so, the trust as it was',
+      t2f.policy.serial == 1 and 'is not there, its signature is' in (note or ''), note)
+SERVED.pop(base + 'hades-policy.json.sig')
 
 # ---- the policy kept holds together from the root keys of the image: a program that writes the storage cannot choose
 # what this system trusts; and its copy in the boot partition, for the init (anchor)
@@ -477,6 +489,16 @@ SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] =
 got = hu.fetch_releases(ch, t, TD3)
 check('list: fetched, its serial kept', got[0]['serial'] == 3 and hu.stored_serial(
     os.path.join(TD3, 'releases-serial.json'), 'stable') == 3)
+# (a list published in part: not "none published"; none of the two: none published)
+SERVED.pop(base + 'hades-releases.json.sig')
+raises('list: the list without its signature, not "none published"', hu.Untrusted, hu.fetch_releases, ch, t, TD3,
+       contains='its signature is not')
+SERVED.pop(base + 'hades-releases.json')
+SERVED[base + 'hades-releases.json.sig'] = rs
+raises('list: the signature without its list, not "none published"', hu.Untrusted, hu.fetch_releases, ch, t, TD3,
+       contains='is not there, its signature is')
+SERVED.pop(base + 'hades-releases.json.sig')
+raises('list: neither of the two, none published', hu.Missing, hu.fetch_releases, ch, t, TD3)
 SERVED[base + 'hades-releases.json'], SERVED[base + 'hades-releases.json.sig'] = releases(2, items, signer='b')
 raises('list: older than the one taken', hu.Untrusted, hu.fetch_releases, ch, t, TD3, contains='older')
 ch20 = hu.Channel(ch.url, ch.name, ch.keys, 2000099, ch.roots)
