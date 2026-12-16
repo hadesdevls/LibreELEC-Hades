@@ -39,19 +39,21 @@ namespace Hades.Installer
             if (args.Length >= 3 && (test == "--vhd-test" || test == "--prueba-vhd")) return VhdTest.Run(args[1], args[2]);
             if (args.Length >= 4 && (test == "--simulate-update" || test == "--simular-actualizar"))
             {
-                // after the three that are needed, in any order: "internal" (a disk inside the PC), "diagnostics", and
-                // "keep=<file>": the system partition that the update replaces, from which the folder hades-diag is
-                // kept. Any other word is a mistake: nothing is written for it.
+                // after the three that are needed, in any order: "internal" (a disk inside the PC), "diagnostics",
+                // "keep=<file>": the system partition that the update replaces, from which the folder hades-diag and the
+                // serial number of the boot partition are kept, and "serial=XXXX-XXXX": that serial number, without such a
+                // file (with neither, the image's). Any other word is a mistake: nothing is written for it.
                 bool inside = false, diagnostics = false;
-                string old = null;
+                string old = null, serial = null;
                 for (int i = 4; i < args.Length; ++i)
                 {
                     if (args[i] == "internal" || args[i] == "interno") inside = true;
                     else if (args[i] == "diagnostics" || args[i] == "diagnostico") diagnostics = true;
                     else if (args[i].StartsWith("keep=", StringComparison.Ordinal) && args[i].Length > 5) old = args[i].Substring(5);
+                    else if (args[i].StartsWith("serial=", StringComparison.Ordinal) && args[i].Length > 7) serial = args[i].Substring(7);
                     else return 2;
                 }
-                return SelfTest.SimulateUpdate(args[1], args[2], args[3], inside, diagnostics, old);
+                return SelfTest.SimulateUpdate(args[1], args[2], args[3], inside, diagnostics, old, serial);
             }
             if (args.Length >= 3 && test == "--simulate-secureboot")
             {
@@ -77,13 +79,10 @@ namespace Hades.Installer
             // In the program that is published, the words of the tests say where the tests are, and nothing is done.
             if (Array.IndexOf(TestWords, test) >= 0)
             {
-                MessageBox.Show(L.T("\"" + test + "\" is one of the tests of the installer, and the tests are not in this program: " +
+                MessageBox.Show(L.F("\"{0}\" is one of the tests of the installer, and the tests are not in this program: " +
                                     "they are in LibreELEC-Hades-Installer-tests.exe, which is built from the same source code " +
-                                    "(build.ps1, in the folder tools/hades-installer of the project). Nothing has been done.",
-                                    "\"" + test + "\" es una de las pruebas del instalador, y las pruebas no están en este programa: " +
-                                    "están en LibreELEC-Hades-Installer-tests.exe, que se compila del mismo código fuente " +
-                                    "(build.ps1, en la carpeta tools/hades-installer del proyecto). No se ha hecho nada."),
-                                L.T("LibreELEC Hades Installer", "Instalador de LibreELEC Hades"), MessageBoxButtons.OK,
+                                    "(build.ps1, in the folder tools/hades-installer of the project). Nothing has been done.", test),
+                                L.T("LibreELEC Hades Installer"), MessageBoxButtons.OK,
                                 MessageBoxIcon.Information);
                 return 2;
             }
@@ -101,10 +100,8 @@ namespace Hades.Installer
                 catch (Win32Exception)
                 {
                     MessageBox.Show(L.T("Writing to a disk needs the administrator permission that Windows has just asked for. " +
-                                        "Without it, nothing can be installed.",
-                                        "Para escribir en un disco hace falta el permiso de administrador que Windows acaba de " +
-                                        "pedir. Sin él no se puede instalar."),
-                                    L.T("LibreELEC Hades Installer", "Instalador de LibreELEC Hades"), MessageBoxButtons.OK,
+                                        "Without it, nothing can be installed."),
+                                    L.T("LibreELEC Hades Installer"), MessageBoxButtons.OK,
                                     MessageBoxIcon.Information);
                 }
                 return 0;

@@ -292,9 +292,7 @@ namespace Hades.Installer
             if (!known)
                 throw new InvalidDataException(L.T(
                     "The boot menus of this image are not the ones this installer knows (the lines of their wait and options). " +
-                    "It cannot be used to update.",
-                    "Los menús de arranque de esta imagen no son los que este instalador conoce (las líneas de su espera y de sus " +
-                    "opciones). No se puede actualizar con ella."));
+                    "It cannot be used to update."));
             if (choices.Wait > 0 && choices.Wait != plan.BootWait && !Resets(choices))
             {
                 patches.Add(Make(plan.WaitOffsets[0][0], (choices.Wait * 10).ToString("D3")));
@@ -434,32 +432,25 @@ namespace Hades.Installer
             if (!reset && !waitDiffers && Old.On.Count == 0) return "";
             if (!ImageKnows)
                 return L.T("This image writes its own boot menus: their wait and the options of Kodi's display that are kept in them are the " +
-                           "image's own, whatever the old ones said. Choose them again in the settings if you had changed them.",
-                           "Esta imagen escribe sus propios menús de arranque: su espera y las opciones de la pantalla de Kodi que se guardan en " +
-                           "ellos son las de la imagen, dijeran lo que dijeran los anteriores. Vuelve a elegirlas en los ajustes si las habías cambiado.");
-            var parts = new List<string>();
+                           "image's own, whatever the old ones said. Choose them again in the settings if you had changed them.");
+            // (a sentence of its own for each thing that was carried: a sentence is never made of pieces, so that it can be
+            // said in every language)
+            var kept = new List<string>();
             if (waitDiffers)
-                parts.Add(L.T("waits " + Old.Wait + (Old.Wait == 1 ? " second" : " seconds"),
-                              "espera " + Old.Wait + (Old.Wait == 1 ? " segundo" : " segundos")));
-            var options = new List<string>();
+                kept.Add(L.P(Old.Wait, "As before the update, the boot menu waits {0} second.", "As before the update, the boot menu waits {0} seconds."));
             foreach (string o in Old.On)
                 if (!Old.NotCarried.Contains(o))
-                    options.Add(o == BootMenus.Options[0] ? L.T("HDR over HDMI on the Intel graphics", "HDR por HDMI en la gráfica Intel")
-                              : o == BootMenus.Options[2] ? L.T("surround sound through the USB-C adapter", "sonido envolvente por el adaptador USB-C")
-                                                          : L.T("Dolby Vision on the Radeon", "Dolby Vision en la Radeon"));
-            if (options.Count > 0)
-                parts.Add(L.T("starts with " + string.Join(" and with ", options.ToArray()),
-                              "arranca con " + string.Join(" y con ", options.ToArray())));
-            string kept = parts.Count == 0 ? "" :
-                L.T("The boot menu " + string.Join(" and ", parts.ToArray()) + ", as before the update.",
-                    "El menú de arranque " + string.Join(" y ", parts.ToArray()) + ", como antes de la actualización.");
-            if (!reset) return kept;
-            string now = L.T("The boot menu now waits " + ImageWait + (ImageWait == 1 ? " second" : " seconds") + ", the new default (it waited " +
-                             Old.Wait + "). It can be changed in Settings > LibreELEC > System > Boot menu.",
-                             "El menú de arranque espera ahora " + ImageWait + (ImageWait == 1 ? " segundo" : " segundos") +
-                             ", el nuevo valor por defecto (esperaba " + Old.Wait + "). Se puede cambiar en Ajustes > LibreELEC > Sistema > " +
-                             "Menú de arranque.");
-            return kept.Length == 0 ? now : now + " " + kept;
+                    kept.Add(o == BootMenus.Options[0]
+                                 ? L.T("As before the update, the boot menu starts with HDR over HDMI on the Intel graphics.")
+                             : o == BootMenus.Options[2]
+                                 ? L.T("As before the update, the boot menu starts with surround sound through the USB-C adapter.")
+                                 : L.T("As before the update, the boot menu starts with Dolby Vision on the Radeon."));
+            if (reset)
+                kept.Insert(0, L.P(ImageWait, "The boot menu now waits {0} second, the new default (it waited {1}). It can be changed in " +
+                                   "Settings > LibreELEC > System > Boot menu.",
+                                   "The boot menu now waits {0} seconds, the new default (it waited {1}). It can be changed in " +
+                                   "Settings > LibreELEC > System > Boot menu.", Old.Wait));
+            return string.Join(" ", kept.ToArray());
         }
     }
 }

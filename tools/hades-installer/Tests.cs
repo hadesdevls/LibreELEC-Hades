@@ -7,10 +7,12 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 namespace Hades.Installer
@@ -264,6 +266,123 @@ namespace Hades.Installer
             return m;
         }
 
+        // Whether text is what the format template (a text with markers {0}, {1}..., as L.T gives it) makes with some values
+        static bool Matches(string text, string template)
+        {
+            string pattern = Regex.Replace(Regex.Escape(template.Replace("{{", "\u0001").Replace("}}", "\u0002")), @"\\\{\d+[^}]*}", "(.*)");
+            pattern = pattern.Replace("\u0001", "\\{").Replace("\u0002", "}");
+            return text != null && Regex.IsMatch(text, "^" + pattern + "$", RegexOptions.Singleline);
+        }
+
+        // The languages: each catalog that the program carries is read whole and has every text of the others, with the
+        // markers of its English in each translation (texts.py checks the same in the sources: this is what the program
+        // carries); the plural forms of each language; the language of a culture of Windows; that a missing or broken
+        // translation is said in English; and what a person may type to confirm.
+        static void Languages()
+        {
+            string before = L.Language;
+            int texts = L.Catalog("es").Count;
+            foreach (string code in L.Codes)
+            {
+                if (code == "en") continue;
+                Dictionary<string, string[]> c = L.Catalog(code);
+                int bad = 0, translated = 0;
+                foreach (KeyValuePair<string, string[]> e in c)
+                {
+                    string[] keys = e.Key.Split('\0');
+                    if (e.Value.Length != (keys.Length == 2 ? L.Plurals(code) : 1)) { ++bad; continue; }
+                    bool all = true;
+                    for (int i = 0; i < e.Value.Length; ++i)
+                    {
+                        string english = keys.Length == 2 ? keys[L.Plurals(code) == 1 ? 1 : Math.Min(i, 1)] : keys[0];
+                        if (e.Value[i].Length == 0) all = false;
+                        else if (Markers(e.Value[i]) != Markers(english)) ++bad;
+                    }
+                    if (all) ++translated;
+                }
+                Check(code + ": its catalog is read whole (" + c.Count + " texts, " + translated + " translated), and each " +
+                      "translation has the markers of its English", c.Count == texts && texts > 500 && bad == 0);
+            }
+            long[] numbers = { 0, 1, 2, 4, 5, 11, 12, 14, 21, 22, 25, 101, 111, 112, 1000 };
+            string[] forms = { "101111111111111", "101111111111111", "101111111111111", "001111111111111", "101111111111111",
+                               "001111111111111", "101111111111111", "101111111111111", "201122222122222", "201122220120222",
+                               "101111111111111", "000000000000000", "000000000000000", "000000000000000", "000000000000000" };
+            bool plurals = true;
+            for (int i = 0; i < L.Codes.Length; ++i)
+            {
+                var sb = new StringBuilder();
+                foreach (long n in numbers) sb.Append(L.Plural(L.Codes[i], n));
+                plurals &= sb.ToString() == forms[i] && L.Plurals(L.Codes[i]) == (forms[i].Contains("2") ? 3 : forms[i].Contains("1") ? 2 : 1);
+            }
+            Check("the plural form that each number takes in each language (those of the Plural-Forms of the catalogs)", plurals);
+            string[,] cultures = { { "en-US", "en" }, { "es-MX", "es" }, { "de-AT", "de" }, { "fr-CA", "fr" }, { "pt-BR", "pt_br" },
+                                   { "pt-PT", "pt_pt" }, { "pt-AO", "pt_pt" }, { "zh-CN", "zh_cn" }, { "zh-SG", "zh_cn" },
+                                   { "zh-TW", "zh_tw" }, { "zh-HK", "zh_tw" }, { "zh-Hant", "zh_tw" }, { "ja-JP", "ja" },
+                                   { "ko-KR", "ko" }, { "ar-SA", "en" }, { "sv-SE", "en" }, { "", "en" } };
+            bool of = true;
+            for (int i = 0; i < cultures.GetLength(0); ++i)
+                of &= L.Of(CultureInfo.GetCultureInfo(cultures[i, 0])) == cultures[i, 1];
+            Check("the language of a culture of Windows: Portuguese of Brazil or of Portugal, Chinese simplified or traditional, " +
+                  "English for one that the installer does not have", of && Throws(delegate { L.Language = "xx"; }));
+            // (made-up texts, put into the catalog of Spanish for this alone, and taken out again; they are not written in
+            // the calls, so that texts.py does not take them for texts of the program)
+            L.Language = "es";
+            Dictionary<string, string[]> es = L.Catalog("es");
+            string broken = "A made-up text {0}", none = "A text that no catalog has", one = "{0} made-up text", other = "{0} made-up texts";
+            es[broken] = new[] { "Un texto inventado {1}" };
+            es[one + "\0" + other] = new[] { "{0} texto inventado", "" };
+            bool fallback = L.F(broken, 7) == "A made-up text 7" && L.T(none) == none && L.P(1, one, other) == "1 texto inventado" &&
+                            L.P(3, one, other) == "3 made-up texts";
+            es.Remove(broken);
+            es.Remove(one + "\0" + other);
+            Check("a translation whose markers do not fit, or that is empty, gives way to the English, and a text without one is " +
+                  "said in English", fallback);
+            string unsigned = L.T("UNSIGNED"), erase = L.T("ERASE");
+            Check("what is typed to confirm: the word of the language or its English, without case, accents or extra spaces " +
+                  "(\"" + unsigned + "\")",
+                  unsigned != "UNSIGNED" && L.Typed(" " + unsigned.ToLowerInvariant().Replace(" ", "  ") + " ", unsigned) &&
+                      L.Typed("unsigned", unsigned) && L.Typed(erase.ToLowerInvariant(), erase) &&
+                      L.Typed(erase.Normalize(NormalizationForm.FormD).Replace("\u0301", ""), erase) && !L.Typed("", erase) &&
+                      !L.Typed(erase.Substring(1), erase) && !L.Typed("ERASE?", erase));
+            L.Language = "zh_cn";
+            bool together = L.Sentences("一。", "", "二。") == "一。二。";
+            L.Language = "de";
+            Check("sentences: a space between them, none in Chinese and Japanese, and an empty one left out",
+                  together && L.Sentences("Eins.", "", "Zwei.") == "Eins. Zwei." && L.Paragraphs("a", "", "b") == "a\r\n\r\nb");
+            L.Language = before;
+        }
+
+        static string Markers(string text)
+        {
+            var found = new List<string>();
+            foreach (Match m in Regex.Matches(text, @"\{\{|\}\}|\{[^{}]*\}")) found.Add(m.Value);
+            found.Sort(StringComparer.Ordinal);
+            string rest = Regex.Replace(text, @"\{\{|\}\}|\{[^{}]*\}", "");
+            return string.Join("|", found.ToArray()) + (rest.IndexOf('{') >= 0 || rest.IndexOf('}') >= 0 ? "|stray" : "");
+        }
+
+        // The rule of fit.txt (Fits), on made-up overflows: one where English fits fails; one as in English passes, and one
+        // cut less than in English too; one that needs more lines than English in the same box fails.
+        static void FitRule(string directory)
+        {
+            string root = Path.Combine(directory, "fit-rule");
+            Directory.CreateDirectory(root);
+            Func<string, string> capture = folder => Path.Combine(Path.Combine(root, folder), "a.png");
+            overflows.Clear();
+            overflows[capture("en")] = new List<string> { "A in 100x20 (Segoe UI 13): needs 101x21: x",
+                                                          "B in 100x20 (Segoe UI 13): needs 300x18: y" };
+            overflows[capture("es")] = new List<string> { "A in 100x20 (Segoe UI 13): needs 99x21: x",
+                                                          "B in 100x20 (Segoe UI 13): needs 250x18: y",
+                                                          "C in 100x20 (Segoe UI 13): needs 101x21: z" };
+            overflows[capture("de")] = new List<string> { "A in 100x20 (Segoe UI 13): needs 99x42: x" };
+            int bad = Fits(root);
+            string[] fit = File.ReadAllLines(Path.Combine(root, "fit.txt"));
+            Check("fit.txt: a text where English fits, and one with more lines than English, fail; the others pass",
+                  bad == 2 && Array.IndexOf(fit, "FAIL: es/a.png: C in 100x20 (Segoe UI 13): needs 101x21: z") >= 0 &&
+                  Array.IndexOf(fit, "FAIL: de/a.png: A in 100x20 (Segoe UI 13): needs 99x42: x") >= 0);
+            overflows.Clear();
+        }
+
         static bool Throws(Action action)
         {
             try { action(); return false; }
@@ -273,7 +392,7 @@ namespace Hades.Installer
         public static int Run(string directory, string realImage)
         {
             Directory.CreateDirectory(directory);
-            L.Spanish = false;
+            L.Language = "en";
             output = new StreamWriter(Path.Combine(directory, "selftest.txt"), false, new UTF8Encoding(false));
             try
             {
@@ -285,6 +404,8 @@ namespace Hades.Installer
                     output.Close();
                     return failures;
                 }
+                Languages();
+                FitRule(directory);
                 long[] hideAt;
                 byte[] img = MakeImage(4, true, out hideAt);
                 string raw = Path.Combine(directory, "synthetic.img"), packed = raw + ".gz";
@@ -417,6 +538,7 @@ namespace Hades.Installer
                 BootPatches(directory);
                 DiagLine(directory);
                 FirmwareBootChecks();
+                IdentityChecks(directory);
                 File.WriteAllBytes(raw, MakeImage(3, false, out unused));
                 ImagePlan odd = Engine.Plan(raw, true, null, null);
                 Check("an image whose menus are not the known ones (3 entries that hide disks) is not installed on an internal disk, " +
@@ -1150,7 +1272,7 @@ namespace Hades.Installer
                 p.Number = 2; p.Offset = 16L << 20; p.Size = d.Size - (32L << 20); p.Letter = letter; p.GptType = Disks.BasicType;
                 d.Partitions.Add(p);
                 var v = new VolumeInfo();
-                v.Letter = letter; v.Label = L.T("Data", "Datos"); v.FileSystem = "NTFS"; v.Ready = true; v.Size = p.Size; v.Used = p.Size / 3;
+                v.Letter = letter; v.Label = L.T("Data"); v.FileSystem = "NTFS"; v.Ready = true; v.Size = p.Size; v.Used = p.Size / 3;
                 d.Volumes.Add(v);
             }
             return d;
@@ -1300,7 +1422,7 @@ namespace Hades.Installer
             DiskInfo elsewhere = Make(14, "... and whose volume is not known by that letter", 17, 1863, 'M');
             Keep windowsThere = Keeps('C', 'D');
             windowsThere.WindowsDisks.Add(14);
-            string onIt = L.T("Windows is on it", "en él está Windows");
+            string onIt = L.T("Windows is on it.");
             Check("the disk that Windows is on is not used in any way, even if Windows does not say that it starts from it: it is " +
                   "known by the letter of the folder of Windows, and by where that folder is",
                   Disks.Refusal(unflagged, Place.Internal, image, keep, guarded, false) == onIt &&
@@ -1425,8 +1547,8 @@ namespace Hades.Installer
             Check("... and the place that Windows gives for a path is that of the partition with its letter: disk, start and length",
                   compared > 0 && samePlace);
             // an empty list: the PC is said to have no other disk only when it has none
-            bool spanish = L.Spanish;
-            L.Spanish = false;
+            string language = L.Language;
+            L.Language = "en";
             var onlyWindows = new List<DiskInfo>(new[] { windows, stick });
             var leftOut = new List<DiskInfo>(new[] { windows, program, guardedDisk, stick });
             Check("no disk offered: a PC with nothing but the Windows disk is told that it has no other, and one whose two other " +
@@ -1439,7 +1561,7 @@ namespace Hades.Installer
                   Disks.NothingToOffer(new List<DiskInfo>(new[] { windows, program }), Place.Usb).Contains("Plug in") &&
                       Disks.NothingToOffer(new List<DiskInfo>(new[] { windows, tiny }), Place.Usb).Contains("plugged in cannot be used") &&
                       Disks.NothingToOffer(new List<DiskInfo>(new[] { tiny, locked }), Place.Usb).Contains("None of the 2 USB drives"));
-            L.Spanish = spanish;
+            L.Language = language;
         }
 
         // A real image: what the installer finds in it, and what it would write for an internal disk, left
@@ -1464,8 +1586,9 @@ namespace Hades.Installer
                 ++notRun;
             }
             bool diagnose = plan.SwitchOffset >= 0;
-            List<Patch> patches = Engine.ForInternalDisk(plan);
-            patches.AddRange(Engine.SystemAsEfi(plan));
+            // (with identifiers of its own, as Operations.InstallWhole writes it)
+            Ids wholeIds = Identity.New(plan, true);
+            List<Patch> patches = Engine.Patches(plan, true, true, null, false, null, null, wholeIds);
             // the whole disk with the diagnostics on, the two partitions next to the data without them: a virtual machine
             // starts both
             if (diagnose) patches.Add(Engine.DiagnosticsOn(plan));
@@ -1481,6 +1604,17 @@ namespace Hades.Installer
             ImagePlan again = Engine.Plan(whole, true, null, null);
             Check("... its partition table is valid, the system partition is an EFI one and the menus do not hide the internal disks",
                   again.System.Type == Engine.EfiSystem && again.HideOffsets.Count == 0 && !Throws(delegate { Engine.SystemAsEfi(again); }));
+            RealIds(plan, again, wholeIds, "real image, whole internal disk");
+            // the same image as a USB drive is written, with identifiers of its own: two drives that a virtual machine starts together
+            string usb = Path.Combine(directory, "real-usb.img");
+            Ids usbIds = Identity.New(plan, true);
+            using (var f = new FileStream(usb, FileMode.Create, FileAccess.ReadWrite))
+            {
+                f.SetLength(plan.Size);
+                Check("real image, USB drive: written to a file and read back the same",
+                      Engine.WriteWhole(plan, f, plan.Size, Engine.Patches(plan, false, true, null, false, null, null, usbIds), null, null).Verified);
+            }
+            RealIds(plan, Engine.Plan(usb, true, null, null), usbIds, "real image, USB drive");
             if (plan.HidesOtherDisks || diagnose)
             {
                 // what was written, read again: the start of the system partition, where the menus of syslinux and the
@@ -1536,6 +1670,28 @@ namespace Hades.Installer
             BootReal(directory, plan, sys);
         }
 
+        // What was written from a real image (again) has the identifiers that it was given (ids), none of the image's (plan)
+        static void RealIds(ImagePlan plan, ImagePlan again, Ids ids, string what)
+        {
+            Guid disk, imageDisk;
+            List<Guid> parts = Identity.TableIds(again.Head, out disk), imageParts = Identity.TableIds(plan.Head, out imageDisk);
+            Say("      " + ids.Summary(plan));
+            if (!Identity.KnowsSerial(plan) || !Identity.KnowsStorage(plan))
+            {
+                Say("NOT RUN: this image does not name its partitions as this installer knows (boot partition " + Identity.KnowsSerial(plan) +
+                    ", storage " + Identity.KnowsStorage(plan) + "): they keep its identifiers");
+                ++notRun;
+            }
+            Check(what + ": the disk and its partitions have GUIDs of their own, the boot partition its serial number in its boot sector " +
+                  "and in its 12 places of the menus, and the storage its UUID in each superblock (their checksums right) and in its 4 entries",
+                  parts != null && imageParts != null && disk == ids.Disk && disk != imageDisk && parts.Count == 2 && parts[0] == ids.System &&
+                      parts[1] == ids.Storage && parts[0] != imageParts[0] && parts[1] != imageParts[1] && !Throws(delegate { Engine.Table(again, false, null); }) &&
+                      (!Identity.KnowsSerial(plan) || (Identity.KnowsSerial(again) && again.Id.SerialText == Identity.SerialText(ids.Serial) &&
+                                                       again.Id.Values.Count == plan.Id.Values.Count && again.Id.SerialText != plan.Id.SerialText)) &&
+                      (!Identity.KnowsStorage(plan) || (Identity.KnowsStorage(again) && again.StorageUuidInFs == ids.StorageFs &&
+                                                        again.StorageUuid == ids.StorageFs && again.Id.Supers.Count == plan.Id.Supers.Count)));
+        }
+
         // An image like the ones that the self-test makes, with what a current image has (it says that it hides the other
         // disks by itself, and has the switch of the diagnostics), in a file with its .sha256: for the screenshots.
         public static int MakeTestImage(string file)
@@ -1550,11 +1706,27 @@ namespace Hades.Installer
         // The system partition as an update would write it for a storage of the given UUID, to a file: for
         // a virtual machine to start a disk that was updated. old: the system partition that the update replaces,
         // in a file, from which the folder hades-diag is kept as Operations.Update keeps it (null: none).
-        public static int SimulateUpdate(string directory, string image, string existing, bool inside, bool diagnostics, string old = null)
+        // serial: the serial number of the boot partition that the disk has (XXXX-XXXX); with old, the one of that partition; with
+        // neither, the image's (a disk written before the installer gave each its own)
+        public static int SimulateUpdate(string directory, string image, string existing, bool inside, bool diagnostics, string old = null,
+                                         string serial = null)
         {
             Directory.CreateDirectory(directory);
             ImagePlan plan = Engine.Plan(image, true, null, null);
-            List<Patch> patches = Engine.Patches(plan, inside, false, existing, diagnostics);
+            uint has = plan.Id.ImageSerial;
+            if (old != null)
+            {
+                var bootSector = new byte[512];
+                using (var o = new FileStream(old, FileMode.Open, FileAccess.Read, FileShare.Read)) ReadAll(o, bootSector);
+                if (!Identity.SerialOf(bootSector, out has)) return 1;
+            }
+            else if (serial != null)
+            {
+                if (serial.Length != Identity.SerialLength || serial[4] != '-') return 2;
+                has = Convert.ToUInt32(serial.Substring(0, 4) + serial.Substring(5), 16);
+            }
+            Ids ids = Identity.Keep(has);
+            List<Patch> patches = Engine.Patches(plan, inside, false, existing, diagnostics, null, null, ids);
             DiagKeep kept = null;
             BootChoices boot = null;
             if (old != null)
@@ -1562,7 +1734,7 @@ namespace Hades.Installer
                 {
                     // (and the choices of its boot menus, as Operations.Update carries them)
                     boot = BootMenus.Read(DiagFolder.Reader(o, o.Length), o.Length);
-                    patches = Engine.Patches(plan, inside, false, existing, diagnostics, boot);
+                    patches = Engine.Patches(plan, inside, false, existing, diagnostics, boot, null, ids);
                     kept = DiagFolder.Prepare(plan, o, o.Length, patches);
                 }
             var all = new List<Patch>(patches);
@@ -1575,6 +1747,7 @@ namespace Hades.Installer
                 if (kept != null && part.Result.Verified) DiagFolder.Confirm(kept, DiagFolder.Reader(f, plan.System.Size), plan.System.Size);
                 File.WriteAllText(Path.Combine(directory, "sistema-actualizado.txt"),
                                   "image " + Path.GetFileName(image) + " names " + plan.StorageUuid + "; written for " + existing +
+                                  ", boot partition " + Identity.SerialText(has) + " (the image's: " + plan.Id.SerialText + ")" +
                                   (inside ? "; for a disk inside the PC" : "") + (diagnostics ? "; diagnostics on" : "") +
                                   "; verified " + part.Result.Verified + "; " + part.Result.Written +
                                   (kept != null ? "\r\nhades-diag: " + kept.Summary() : "") +
@@ -1588,6 +1761,13 @@ namespace Hades.Installer
         // Outside Application.Run, Windows Forms takes its synchronization context away each time
         // DoEvents returns, and a BackgroundWorker started then reports from another thread, while the
         // test goes on. The tests keep one of their own; the program itself runs inside Application.Run.
+        static void ReadAll(Stream s, byte[] buffer)
+        {
+            int got = 0, n;
+            while (got < buffer.Length && (n = s.Read(buffer, got, buffer.Length - got)) > 0) got += n;
+            if (got != buffer.Length) throw new EndOfStreamException();
+        }
+
         static void KeepUiContext()
         {
             WindowsFormsSynchronizationContext.AutoInstall = false;
@@ -1606,11 +1786,101 @@ namespace Hades.Installer
         static void Save(Control what, string path)
         {
             Application.DoEvents();
-            using (var bmp = new Bitmap(what.Width, what.Height))
+            Ui.Overflows = new List<string>();
+            try
             {
-                what.DrawToBitmap(bmp, new Rectangle(0, 0, what.Width, what.Height));
-                bmp.Save(path, ImageFormat.Png);
+                FitLabels(what, what.Name.Length > 0 ? what.Name : what.GetType().Name);
+                using (var bmp = new Bitmap(what.Width, what.Height))
+                {
+                    what.DrawToBitmap(bmp, new Rectangle(0, 0, what.Width, what.Height));
+                    bmp.Save(path, ImageFormat.Png);
+                }
+                overflows[Path.GetFullPath(path)] = Ui.Overflows;
             }
+            finally { Ui.Overflows = null; }
+        }
+
+        // The texts of the window that do not fit where they are drawn, by the file of each capture
+        static readonly Dictionary<string, List<string>> overflows = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+
+        // The labels that Windows draws itself (the others go through Ui.Draw): one of a fixed size has to hold its text,
+        // wrapped as the label wraps it, and one that sizes itself has to stay inside what holds it.
+        static void FitLabels(Control c, string where)
+        {
+            for (int i = 0; i < c.Controls.Count; ++i)
+            {
+                Control k = c.Controls[i];
+                if (!k.Visible) continue;
+                string here = where + "/" + (k.Name.Length > 0 ? k.Name : k.GetType().Name + i);
+                var label = k as Label;
+                if (label != null && label.Text.Length > 0)
+                {
+                    TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl |
+                                            (label.UseMnemonic ? 0 : TextFormatFlags.NoPrefix);
+                    if (label.AutoSize)
+                    {
+                        if (k.Right > c.ClientSize.Width)
+                            Ui.Overflows.Add(here + " ends at " + k.Right + ", past the " + c.ClientSize.Width + " of what holds it: " +
+                                             label.Text.Replace("\r\n", " / "));
+                    }
+                    else
+                        Ui.Fit(null, label.Text, label.Font, new Size(label.ClientSize.Width - label.Padding.Horizontal,
+                               label.ClientSize.Height - label.Padding.Vertical), flags, here);
+                }
+                FitLabels(k, here);
+            }
+        }
+
+        // What the captures of each language have that does not fit, and English, in the same capture, has not, or that
+        // needs more than English there (more lines in the same box, a wider line where English is cut already): a text
+        // made too long by its translation. Written to fit.txt; each one is a failure of the captures.
+        static readonly Regex overflowSize = new Regex(@"^(.* in (\d+)x(\d+) \([^()]*\)): needs (\d+)x(\d+): ");
+
+        static int Fits(string directory)
+        {
+            var lines = new List<string>();
+            int bad = 0;
+            foreach (KeyValuePair<string, List<string>> c in overflows)
+            {
+                string folder = Path.GetFileName(Path.GetDirectoryName(c.Key)), file = Path.GetFileName(c.Key);
+                int dash = folder.IndexOf('-');
+                string language = dash < 0 ? folder : folder.Substring(0, dash), set = dash < 0 ? "" : folder.Substring(dash);
+                if (Array.IndexOf(L.Codes, language) < 0) continue;
+                List<string> english;
+                overflows.TryGetValue(Path.Combine(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(c.Key)), "en" + set), file), out english);
+                // where English does not fit, with the most that it needs there
+                var known = new Dictionary<string, Size>();
+                if (english != null)
+                    foreach (string o in english)
+                    {
+                        Match m = overflowSize.Match(o);
+                        string key = m.Success ? m.Groups[1].Value : o;
+                        Size need = m.Success ? new Size(int.Parse(m.Groups[4].Value), int.Parse(m.Groups[5].Value)) : Size.Empty, had;
+                        known[key] = known.TryGetValue(key, out had) ? new Size(Math.Max(had.Width, need.Width), Math.Max(had.Height, need.Height)) : need;
+                    }
+                foreach (string o in c.Value)
+                {
+                    Match m = overflowSize.Match(o);
+                    Size english1;
+                    bool fails = false;
+                    if (language != "en")
+                    {
+                        if (!known.TryGetValue(m.Success ? m.Groups[1].Value : o, out english1)) fails = true;
+                        else if (m.Success)
+                        {
+                            int roomW = int.Parse(m.Groups[2].Value), roomH = int.Parse(m.Groups[3].Value);
+                            int needW = int.Parse(m.Groups[4].Value), needH = int.Parse(m.Groups[5].Value);
+                            fails = (needW > roomW && needW > english1.Width) || (needH > roomH && needH > english1.Height);
+                        }
+                    }
+                    if (fails) ++bad;
+                    lines.Add((fails ? "FAIL: " : language == "en" ? "en:   " : "same: ") + folder + "/" + file + ": " + o);
+                }
+            }
+            lines.Sort(StringComparer.Ordinal);
+            lines.Add(bad == 0 ? "every text fits as it does in English" : "FAILED: " + bad + " texts that do not fit");
+            File.WriteAllLines(Path.Combine(directory, "fit.txt"), lines.ToArray(), new UTF8Encoding(false));
+            return bad;
         }
 
         // The window with made-up disks, drawn to files: once in each language, in the folders "en" and "es".
@@ -1631,13 +1901,14 @@ namespace Hades.Installer
             {
                 Ui.Scale = set.Scale;
                 Ui.Dark = set.Dark;
-                foreach (bool spanish in new[] { false, true })
+                foreach (string language in L.Codes)
                 {
-                    L.Spanish = spanish;
-                    CaptureIn(Path.Combine(directory, (spanish ? "es" : "en") + set.Name), image);
+                    L.Language = language;
+                    CaptureIn(Path.Combine(directory, language + set.Name), image);
                 }
             }
             foreach (string f in new[] { captureSecureImage.Path, captureSecureImage.Path + ".sha256" }) File.Delete(f);
+            captureFailures += Fits(directory);
             return captureFailures;
         }
 
@@ -1653,13 +1924,13 @@ namespace Hades.Installer
             stick.Volumes[0].Label = "USB";
             stick.Volumes[0].FileSystem = "FAT32";
             DiskInfo external = Make(4, "Samsung T7", 7, 931, 'Y');
-            external.Volumes[0].Label = L.T("Backups", "Copias");
+            external.Volumes[0].Label = L.Language == "es" ? "Copias" : "Backups"; // (a label that a person gave the volume)
             DiskInfo second = Make(1, "WD Blue SN580 1TB", 17, 931, 'Z');
             // an internal disk that this program is on (made up, as the disks are: where the program really is
             // does not count here)
             const char ownLetter = 'K';
             DiskInfo own = Make(2, "Kingston KC3000 2TB", 17, 1863, ownLetter);
-            own.Volumes[0].Label = L.T("Games", "Juegos");
+            own.Volumes[0].Label = L.Language == "es" ? "Juegos" : "Games";
             data.Keep.Windows = 'C';
             data.Keep.Letters.Add('C');
             data.Keep.Letters.Add(ownLetter);
@@ -1805,7 +2076,7 @@ namespace Hades.Installer
                     bool before = form.DiagnosticsTicked;
                     form.ClickDiagnostics();
                     always = form.SwitchAlways && !form.SwitchKnown && before && form.DiagnosticsTicked && !form.DiagnosticsCanBeSet &&
-                             form.DiagnosticsText.Contains(L.T("always", "siempre"));
+                             form.DiagnosticsText == L.T("Save diagnostics there (this image always does)");
                     Save(form, Path.Combine(directory, "12-image-always-on.png"));
                 }
                 File.Delete(on);
@@ -1868,7 +2139,7 @@ namespace Hades.Installer
                 Save(form, Path.Combine(directory, "17-updating.png"));
                 bool restartOffWorking = !form.RestartOffered;
                 form.EndWorking();
-                using (ConfirmForm confirm = MainForm.AskUpdate(has, Path.GetFileName(image ?? L.T("image", "imagen"))))
+                using (ConfirmForm confirm = MainForm.AskUpdate(has, Path.GetFileName(image ?? "LibreELEC-Generic.x86_64-2.0.img.gz")))
                 {
                     confirm.Show();
                     Save(confirm, Path.Combine(directory, "7-confirm-update.png"));

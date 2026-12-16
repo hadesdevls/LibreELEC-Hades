@@ -32,7 +32,7 @@ namespace Hades.Installer
                 form.SelectDisk(stick);
                 Pump(delegate { return true; }, 1);
                 offWithout = !form.SecureKnown && !form.SecureTicked && !form.SecureCanBeSet;
-                texted = form.SecureText.Contains(L.T("this image cannot", "esta imagen no sabe"));
+                texted = form.SecureText == L.T("Start with Secure Boot (this image cannot: a more recent one is needed)");
                 Save(form, Path.Combine(directory, "20-secure-image-cannot.png"));
             }
             File.Delete(without);
@@ -49,7 +49,8 @@ namespace Hades.Installer
                 Pump(delegate { return true; }, 1);
                 // offered, and off to begin with (a drive that has no Hades); the notice says what Secure Boot has to be
                 offered = form.SecureKnown && form.SecureCanBeSet && !form.SecureTicked;
-                noticeOff = Pc.SecureBoot != 1 || form.NoticeText.Contains(L.T("Without the Secure Boot option", "Sin la opción de Secure Boot"));
+                noticeOff = Pc.SecureBoot != 1 || form.NoticeText == L.T("This PC has Secure Boot turned on. Without the Secure Boot option below Hades does not start. Tick that option " +
+                    "(recommended if you use Secure Boot), or, only if you want, turn Secure Boot off in the BIOS and back on afterwards.");
                 Save(form, Path.Combine(directory, "21-secure-off.png"));
                 // the disk that has Hades with its certificate: the box starts ticked there (nothing was set yet), and off again on the other
                 form.SelectDisk(has);
@@ -69,7 +70,8 @@ namespace Hades.Installer
                 Pump(delegate { return !form.Scanning; }, 180);
                 Pump(delegate { return true; }, 1);
                 ticksWithYes = form.SecureTicked && asked == 2;
-                noticeOn = Pc.SecureBoot != 1 || form.NoticeText.Contains(L.T("Hades will start with it", "Hades arrancará con él"));
+                noticeOn = Pc.SecureBoot != 1 || form.NoticeText == L.T("This PC has Secure Boot turned on. Hades will start with it, using a key of its own: the first time, a blue " +
+                    "screen asks you to accept that key (this installer tells you how when it is done).");
                 Save(form, Path.Combine(directory, "22-secure-on.png"));
                 // unticked by the user (no question for that), it stays unticked on the disk that has Hades with its certificate
                 form.ClickSecure();
@@ -82,15 +84,13 @@ namespace Hades.Installer
                 MainForm.SecureAnswer = null;
                 askedOnce = asked == 2;
                 // the questions before writing say what Secure Boot does
-                using (ConfirmForm c = MainForm.AskErase(stick, L.T("Secure Boot: the installer makes a key for this PC and, when it is done, shows you a 4-digit code to type on the blue screen of the first start.",
-                                                                    "Secure Boot: el instalador crea una clave para este PC y, al terminar, te muestra un código de 4 cifras para escribir en la pantalla azul del primer arranque.")))
+                using (ConfirmForm c = MainForm.AskErase(stick, L.T("Secure Boot: the installer makes a key for this PC and, when it is done, shows you a 4-digit code to type on the blue screen of the first start.")))
                 {
                     c.Show();
                     Save(c, Path.Combine(directory, "24-secure-confirm-erase.png"));
                     wording &= c.Said.Contains("4-digit") || c.Said.Contains("4 cifras");
                 }
-                using (ConfirmForm c = MainForm.AskUpdate(has, "image.img.gz", false, L.T("Secure Boot is turned off for this update: the boot of Hades goes back to the one without Secure Boot, and the PC needs Secure Boot turned off in the BIOS until you update with the option ticked again.",
-                                                                                          "Secure Boot está desmarcado en esta actualización: el arranque de Hades vuelve a ser el de sin Secure Boot, y el PC necesita Secure Boot desactivado en la BIOS hasta que actualices con la opción marcada otra vez.")))
+                using (ConfirmForm c = MainForm.AskUpdate(has, "image.img.gz", false, L.T("Secure Boot is turned off for this update: the boot of Hades goes back to the one without Secure Boot, and the PC needs Secure Boot turned off in the BIOS until you update with the option ticked again.")))
                 {
                     c.Show();
                     Save(c, Path.Combine(directory, "25-secure-confirm-update-off.png"));

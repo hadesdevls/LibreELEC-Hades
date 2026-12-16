@@ -1024,7 +1024,7 @@ namespace Hades.Installer
             ShowIcon = false;
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.None;
-            Text = L.T("Download", "Descargar");
+            Text = L.T("Download");
             const int width = 600, inner = width - 48;
             ClientSize = new Size(Ui.S(width), Ui.S(544));
             top.SetBounds(0, 0, Ui.S(width), Ui.S(56));
@@ -1090,7 +1090,7 @@ namespace Hades.Installer
             Graphics g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             Ui.DrawMark(g, Ui.Sf(36), top.Height / 2f, Ui.Sf(11), Ui.Disc, true, false);
-            TextRenderer.DrawText(g, L.T("Download LibreELEC Hades", "Descargar LibreELEC Hades"), Ui.F(17f, "semi"),
+            Ui.Draw(g, L.T("Download LibreELEC Hades"), Ui.F(17f, "semi"),
                                   new Rectangle(Ui.S(64), 0, top.Width - Ui.S(80), top.Height), Color.White,
                                   TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
@@ -1103,17 +1103,17 @@ namespace Hades.Installer
         // The window as what is known now says
         void ShowState()
         {
-            folderLabel.Text = L.T("Save in", "Guardar en");
+            folderLabel.Text = L.T("Save in");
             folderPath.Text = Fit(folder, folderPath.Font, folderPath.Width);
-            folderButton.Text = L.T("Change...", "Cambiar...");
-            page.Text = L.T("Open the page of the releases on GitHub", "Abrir la página de las versiones en GitHub");
+            folderButton.Text = L.T("Change...");
+            page.Text = L.T("Open the page of the releases on GitHub");
             bool ready = offer != null && offer.Releases.Count > 0;
             ReleaseEntry r = Selected;
-            go.Text = downloading ? L.T("Downloading...", "Descargando...")
-                    : offer == null && work == null ? L.T("Try again", "Reintentar")
-                    : r != null ? L.T("Download", "Descargar") + " (" + Words.Size(r.Image.Size) + ")" : L.T("Download", "Descargar");
+            go.Text = downloading ? L.T("Downloading...")
+                    : offer == null && work == null ? L.T("Try again")
+                    : r != null ? L.F("Download ({0})", Words.Size(r.Image.Size)) : L.T("Download");
             go.Enabled = !downloading && (work == null || !work.IsBusy) && (ready ? r != null : offer == null && work == null);
-            cancel.Text = downloading ? L.T("Stop", "Detener") : L.T("Close", "Cerrar");
+            cancel.Text = downloading ? L.T("Stop") : L.T("Close");
             cancel.Enabled = !(downloading && stop);
             list.Enabled = folderButton.Enabled = !downloading;
             frame.Visible = ready;
@@ -1125,17 +1125,13 @@ namespace Hades.Installer
             note.Bar = Ui.CalloutBar;
             if (r != null && offer.Releases.IndexOf(r) > 0)
             {
-                text = L.T(r.Version + " is not the newest release (" + offer.Releases[0].Version + "). Going back on a drive that has a " +
-                           "newer one may lose settings that only the newer one knows.",
-                           r.Version + " no es la versión más nueva (" + offer.Releases[0].Version + "). Volver atrás en una unidad que " +
-                           "tiene una más nueva puede perder ajustes que solo conoce la más nueva.");
+                text = L.F("{0} is not the newest release ({1}). Going back on a drive that has a newer one may lose settings that only " +
+                           "the newer one knows.", r.Version, offer.Releases[0].Version);
                 note.Bar = Ui.Warn;
             }
             else if (ready && offer.Withdrawn > 0)
-                text = L.T(offer.Withdrawn + (offer.Withdrawn == 1 ? " release" : " releases") + " of the list, withdrawn by LibreELEC Hades " +
-                           "(for its security, most likely), " + (offer.Withdrawn == 1 ? "is" : "are") + " not offered.",
-                           offer.Withdrawn + (offer.Withdrawn == 1 ? " versión de la lista, retirada" : " versiones de la lista, retiradas") +
-                           " por LibreELEC Hades (lo más probable, por su seguridad), no se " + (offer.Withdrawn == 1 ? "ofrece." : "ofrecen."));
+                text = L.P(offer.Withdrawn, "{0} release of the list, withdrawn by LibreELEC Hades (for its security, most likely), is not offered.",
+                           "{0} releases of the list, withdrawn by LibreELEC Hades (for its security, most likely), are not offered.");
             note.Text = text;
             note.Visible = text.Length > 0 && !page.Visible;
         }
@@ -1145,7 +1141,7 @@ namespace Hades.Installer
             asked = true;
             offer = null;
             list.Items.Clear();
-            say.Text = L.T("Asking GitHub for the releases of LibreELEC Hades...", "Pidiendo a GitHub las versiones de LibreELEC Hades...");
+            say.Text = L.T("Asking GitHub for the releases of LibreELEC Hades...");
             say.ForeColor = Ui.Text;
             status.Text = "";
             work = new BackgroundWorker();
@@ -1162,10 +1158,8 @@ namespace Hades.Installer
                 {
                     Log.Line("download: the releases were not offered: " + e.Error.Message);
                     say.Text = e.Error is Untrusted
-                        ? L.T("What GitHub gave is NOT signed by LibreELEC Hades, so nothing is offered: ",
-                              "Lo que dio GitHub NO está firmado por LibreELEC Hades, así que no se ofrece nada: ") + e.Error.Message
-                        : L.T("GitHub could not be reached. Check the connection and try again. (", "No se pudo llegar a GitHub. Comprueba la " +
-                              "conexión y vuelve a intentarlo. (") + e.Error.Message + ")";
+                        ? L.F("What GitHub gave is NOT signed by LibreELEC Hades, so nothing is offered: {0}", e.Error.Message)
+                        : L.F("GitHub could not be reached. Check the connection and try again. ({0})", e.Error.Message);
                     say.ForeColor = Ui.Danger;
                     ShowState();
                     return;
@@ -1175,18 +1169,13 @@ namespace Hades.Installer
                          offer.Withdrawn + " withdrawn"));
                 if (offer.NoList)
                     say.Text = L.T("GitHub has no list of the releases of LibreELEC Hades yet (it comes with 2.0). Download the image " +
-                                   "(.img.gz) from the page of the releases, with SHA256SUMS and SHA256SUMS.sig, and choose it.",
-                                   "GitHub aún no tiene la lista de las versiones de LibreELEC Hades (llega con la 2.0). Descarga la imagen " +
-                                   "(.img.gz) de la página de las versiones, con SHA256SUMS y SHA256SUMS.sig, y elígela.");
+                                   "(.img.gz) from the page of the releases, with SHA256SUMS and SHA256SUMS.sig, and choose it.");
                 else if (offer.Releases.Count == 0)
-                    say.Text = L.T("Every release of the list has been withdrawn by LibreELEC Hades.",
-                                   "LibreELEC Hades ha retirado todas las versiones de la lista.");
+                    say.Text = L.T("Every release of the list has been withdrawn by LibreELEC Hades.");
                 else
                 {
                     say.Text = L.T("Releases signed by LibreELEC Hades, newest first. The image is checked against that signed list " +
-                                   "before it is used.",
-                                   "Versiones firmadas por LibreELEC Hades, la más nueva primero. La imagen se comprueba con esa lista " +
-                                   "firmada antes de usarla.");
+                                   "before it is used.");
                     foreach (ReleaseEntry r in offer.Releases) list.Items.Add(r);
                     list.SelectedIndex = 0;
                 }
@@ -1214,9 +1203,9 @@ namespace Hades.Installer
             string name = "LibreELEC Hades " + r.Version;
             int w = TextRenderer.MeasureText(g, name, big, b.Size, TextFormatFlags.NoPadding).Width;
             var flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis;
-            TextRenderer.DrawText(g, name, big, new Rectangle(b.Left + Ui.S(18), b.Top, b.Width - Ui.S(36), b.Height), main, flags);
-            string more = Words.Size(r.Image.Size) + (e.Index == 0 ? L.T("  ·  the newest", "  ·  la más nueva") : "");
-            TextRenderer.DrawText(g, more, Ui.F(12.5f), new Rectangle(b.Left + Ui.S(18) + w + Ui.S(14), b.Top, b.Width - w - Ui.S(50), b.Height),
+            Ui.Draw(g, name, big, new Rectangle(b.Left + Ui.S(18), b.Top, b.Width - Ui.S(36), b.Height), main, flags);
+            string more = Words.Size(r.Image.Size) + (e.Index == 0 ? "  ·  " + L.T("the newest") : "");
+            Ui.Draw(g, more, Ui.F(12.5f), new Rectangle(b.Left + Ui.S(18) + w + Ui.S(14), b.Top, b.Width - w - Ui.S(50), b.Height),
                                   e.Index == 0 && !selected ? Ui.Ok : soft, flags);
         }
 
@@ -1230,7 +1219,7 @@ namespace Hades.Installer
         {
             using (var dialog = new FolderBrowserDialog())
             {
-                dialog.Description = L.T("Where to keep the image of LibreELEC Hades", "Dónde guardar la imagen de LibreELEC Hades");
+                dialog.Description = L.T("Where to keep the image of LibreELEC Hades");
                 dialog.SelectedPath = folder;
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 folder = dialog.SelectedPath;
@@ -1264,7 +1253,7 @@ namespace Hades.Installer
             stop = false;
             part = dest + ".part";
             status.ForeColor = Ui.Text;
-            status.Text = L.T("Starting...", "Empezando...");
+            status.Text = L.T("Starting...");
             bar.Value = 0;
             Log.Line("download: " + r.Version + " (" + f.Name + ", " + f.Size + " bytes, " + f.Sha256 + ") into " + folder);
             work = new BackgroundWorker();
@@ -1310,7 +1299,7 @@ namespace Hades.Installer
                     RemovePart();
                     Log.Line("download: stopped");
                     if (closeAfterStop || IsDisposed) { if (!IsDisposed) Close(); return; }
-                    status.Text = L.T("Stopped. Nothing was kept.", "Detenido. No se ha guardado nada.");
+                    status.Text = L.T("Stopped. Nothing was kept.");
                     bar.Value = 0;
                     ShowState();
                     return;
@@ -1320,15 +1309,12 @@ namespace Hades.Installer
                     Log.Line("download: failed: " + e.Error.Message);
                     status.ForeColor = Ui.Danger;
                     status.Text = e.Error is ThereAlready
-                        ? L.T("There is a file named " + f.Name + " in that folder already, and it is not that release. Move it away, or choose another folder.",
-                              "Ya hay un archivo " + f.Name + " en esa carpeta, y no es esa versión. Muévelo, o elige otra carpeta.")
+                        ? L.F("There is a file named {0} in that folder already, and it is not that release. Move it away, or choose another folder.", f.Name)
                         : e.Error is Untrusted
-                        ? L.T("What came is NOT the image of the signed list, and it was not kept: ", "Lo descargado NO es la imagen de la lista " +
-                              "firmada, y no se ha guardado: ") + e.Error.Message
+                        ? L.F("What came is NOT the image of the signed list, and it was not kept: {0}", e.Error.Message)
                         : e.Error is NetFailure
-                        ? L.T("The download failed (" + e.Error.Message + "). Download again to go on from where it stopped.",
-                              "La descarga falló (" + e.Error.Message + "). Vuelve a descargar para seguir desde donde se quedó.")
-                        : L.T("The image could not be kept in that folder: ", "No se pudo guardar la imagen en esa carpeta: ") + e.Error.Message;
+                        ? L.F("The download failed ({0}). Download again to go on from where it stopped.", e.Error.Message)
+                        : L.F("The image could not be kept in that folder: {0}", e.Error.Message);
                     // (a part that has the size of the image and did not match is no use: it goes; else it is continued by "Download")
                     if (e.Error is Untrusted) RemovePart();
                     bar.Value = 0;
@@ -1349,8 +1335,8 @@ namespace Hades.Installer
         {
             bar.Value = total > 0 ? (int)Math.Max(0, Math.Min(1000, done * 1000 / total)) : 0;
             status.Text = stage == Channel.Downloading
-                ? L.T("Downloading: ", "Descargando: ") + Words.Size(done) + L.T(" of ", " de ") + Words.Size(total)
-                : L.T("Checking what came...", "Comprobando lo descargado...");
+                ? L.F("Downloading: {0} of {1}", Words.Size(done), Words.Size(total))
+                : L.T("Checking what came...");
         }
 
         // A path that fits in width: its start and its end, with "..." between them
@@ -1389,7 +1375,7 @@ namespace Hades.Installer
         {
             if (!downloading) { DialogResult = DialogResult.Cancel; return; }
             stop = true;
-            status.Text = L.T("Stopping...", "Deteniendo...");
+            status.Text = L.T("Stopping...");
             Channel.Answer a = current;
             if (a != null) a.Dispose();
             ShowState();

@@ -1,5 +1,5 @@
-// LibreELEC Hades installer for Windows: what it knows of the disks of the PC, the two languages of its
-// texts, and small helpers.
+// LibreELEC Hades installer for Windows: what it knows of the disks of the PC, and small helpers. (The languages of its
+// texts are in Texts.cs.)
 // Built with the C# compiler of the .NET Framework that Windows brings (build.ps1): C# 5 only.
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System;
@@ -10,21 +10,6 @@ using System.Text;
 
 namespace Hades.Installer
 {
-    // The language of every text that a user sees: English, or Spanish where Windows is in Spanish. The
-    // window can change it while it runs, but not while a disk is being worked on. A text is worded when
-    // it is made: one that is kept and shown later is made again when the language changes
-    // (MainForm.SwitchLanguage). Nothing but texts depends on it. Log lines are in English; an error that
-    // they quote is in the language that was in use.
-    static class L
-    {
-        public static bool Spanish = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "es";
-
-        public static string T(string english, string spanish)
-        {
-            return Spanish ? spanish : english;
-        }
-    }
-
     sealed class VolumeInfo
     {
         public char Letter;
@@ -97,14 +82,14 @@ namespace Hades.Installer
                 switch (BusType)
                 {
                     case 7: return "USB";
-                    case 12: return L.T("SD card", "tarjeta SD");
-                    case 13: return L.T("MMC card", "tarjeta MMC");
+                    case 12: return L.T("SD card");
+                    case 13: return L.T("MMC card");
                     case 17: return "NVMe";
                     case 11: return "SATA";
                     case 3: return "ATA";
                     case 8: return "RAID";
                     case 10: return "SAS";
-                    case 15: return L.T("virtual disk", "disco virtual");
+                    case 15: return L.T("virtual disk");
                     default: return "bus " + BusType;
                 }
             }
@@ -120,7 +105,7 @@ namespace Hades.Installer
         }
 
         // The name to show: a disk that Windows gives no name is called by its number
-        public string ShownName { get { return Name.Length > 0 ? Name : L.T("Drive ", "Unidad ") + Number; } }
+        public string ShownName { get { return Name.Length > 0 ? Name : L.F("Drive {0}", Number); } }
 
         public string Title { get { return ShownName + " (" + Words.Size(Size) + ")"; } }
 
@@ -128,34 +113,33 @@ namespace Hades.Installer
         {
             get
             {
-                var sb = new StringBuilder(BusName);
-                if (HasHades) sb.Append(L.T(", has LibreELEC Hades", ", tiene LibreELEC Hades"));
+                // (a list of what is known of it, each item whole)
+                var items = new List<string> { BusName };
+                if (HasHades) items.Add(L.T("has LibreELEC Hades"));
                 if (Volumes.Count == 0)
-                    sb.Append(Partitions.Count == 0 ? L.T(", empty (no partitions)", ", vacío (sin particiones)")
-                                                    : L.T(", no drive letter in Windows", ", sin letra de unidad en Windows"));
+                    items.Add(Partitions.Count == 0 ? L.T("empty (no partitions)")
+                                                    : L.T("no drive letter in Windows"));
                 foreach (VolumeInfo v in Volumes)
-                {
-                    sb.Append(", ").Append(v.Letter).Append(':');
-                    if (v.Label.Length > 0) sb.Append(L.T(" \"", " «")).Append(v.Label).Append(L.T("\"", "»"));
-                    if (v.Ready) sb.Append(' ').Append(Words.Size(v.Used)).Append(L.T(" used", " ocupados"));
-                }
-                return sb.ToString();
+                    items.Add(v.Label.Length > 0
+                                  ? v.Ready ? L.F("{0}: \"{1}\" {2} used", v.Letter, v.Label, Words.Size(v.Used))
+                                            : L.F("{0}: \"{1}\"", v.Letter, v.Label)
+                                  : v.Ready ? L.F("{0}: {1} used", v.Letter, Words.Size(v.Used))
+                                            : v.Letter + ":");
+                return L.List(items.ToArray());
             }
         }
     }
 
     static class Words
     {
-        static readonly CultureInfo Comma = CultureInfo.GetCultureInfo("es-ES");
-
-        // "29 GB", "1.0 GB", "512 MB"; in Spanish with a decimal comma
+        // "29 GB", "1.0 GB", "512 MB"; with the decimal comma of the languages that write one, and their own units
         public static string Size(long bytes)
         {
-            CultureInfo numbers = L.Spanish ? Comma : CultureInfo.InvariantCulture;
+            CultureInfo numbers = L.Numbers;
             double gb = bytes / 1073741824.0;
-            if (gb >= 10) return Math.Round(gb).ToString("0", numbers) + " GB";
-            if (gb >= 1) return gb.ToString("0.0", numbers) + " GB";
-            return Math.Round(bytes / 1048576.0).ToString("0", numbers) + " MB";
+            if (gb >= 10) return L.F("{0} GB", Math.Round(gb).ToString("0", numbers));
+            if (gb >= 1) return L.F("{0} GB", gb.ToString("0.0", numbers));
+            return L.F("{0} MB", Math.Round(bytes / 1048576.0).ToString("0", numbers));
         }
 
         public static string Hex(byte[] hash)

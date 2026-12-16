@@ -279,21 +279,21 @@ namespace Hades.Installer
                 List<Patch> beforePatches = beforeTaken ? BootMenus.Keep(before, audioOn) : null;
                 var said = new BootKept();
                 said.Old = audioOn; said.ImageKnows = true; said.ImageWait = 5; said.Patches = 0;
-                bool spanish3 = L.Spanish;
-                L.Spanish = false;
+                string language3 = L.Language;
+                L.Language = "en";
                 string nothingSaid = said.Text();
                 List<Patch> again = BootMenus.Keep(withAudio, audioOn);
                 string saidEn = said.Text();
-                L.Spanish = true;
+                L.Language = "es";
                 string saidEs = said.Text();
-                L.Spanish = spanish3;
+                L.Language = language3;
                 Check("the option of the sound: an image with its word has six of them and an update from menus with it on writes " +
                       "the six 1s; an image of 1.0 without the word is still updated, the option is not carried and the last panel " +
                       "does not say it; with the image that carries it, the panel says it (\"" + saidEn + "\")",
                       withAudio.OptionOffsets[2].Count == 6 && before.OptionOffsets[2].Count == 0 && sixOnes && beforeTaken &&
                           beforePatches.Count == 0 && audioOn.NotCarried.Count == 0 && nothingSaid == "" && again.Count == 6 &&
-                          saidEn == "The boot menu starts with surround sound through the USB-C adapter, as before the update." &&
-                          saidEs == "El menú de arranque arranca con sonido envolvente por el adaptador USB-C, como antes de la actualización.");
+                          saidEn == "As before the update, the boot menu starts with surround sound through the USB-C adapter." &&
+                          saidEs == "Como antes de la actualización, el menú de arranque arranca con sonido envolvente por el adaptador USB-C.");
                 BootMenus.Keep(before, audioOn);
                 Check("the option of the sound, not carried into an image without its word, is said so for the log",
                       audioOn.NotCarried.Count == 1 && audioOn.NotCarried[0] == "i915.pcon_hd_audio");
@@ -313,8 +313,8 @@ namespace Hades.Installer
                       Throws(delegate { BootMenus.Keep(twoTimeouts, choices); }) && !older.HasBootChoices &&
                       BootMenus.Keep(older, choices).Count == 0 && older.BootWait == 5 && twoTimeouts.BootWait == 0);
             // the words of the panel
-            bool spanish = L.Spanish;
-            L.Spanish = false;
+            string language = L.Language;
+            L.Language = "en";
             var k = new BootKept();
             k.Old = choices; k.ImageKnows = true; k.ImageWait = 5; k.Patches = 15;
             string carried = k.Text();
@@ -334,23 +334,24 @@ namespace Hades.Installer
             k.Old = BootMenus.FromText(Unmarked(Syslinux("TIMEOUT 100\n", BootMenus.Words(10))), Unmarked(Grub("set timeout=\"10\"\n")));
             string olderImage = k.Text();
             k.ImageWait = 5;
-            L.Spanish = true;
+            L.Language = "es";
             k.Old = choices; k.ImageKnows = true;
             string carriedEs = k.Text();
             k.Old = BootMenus.FromText(Unmarked(Syslinux("TIMEOUT 100\n", BootMenus.Words(10))), Unmarked(Grub("set timeout=\"10\"\n")));
             string resetEs = k.Text();
-            L.Spanish = spanish;
+            L.Language = language;
             Check("the last panel of an update: what was carried, what an older image does instead, and nothing where the old menus " +
                   "were as the image (\"" + carried + "\")",
-                  carried == "The boot menu waits 3 seconds and starts with HDR over HDMI on the Intel graphics and with Dolby Vision on the Radeon, as before the update." &&
+                  carried == "As before the update, the boot menu waits 3 seconds. As before the update, the boot menu starts with HDR over HDMI on " +
+                                 "the Intel graphics. As before the update, the boot menu starts with Dolby Vision on the Radeon." &&
                       notCarried.StartsWith("This image writes its own boot menus") && nothing == "" &&
-                      carriedEs.StartsWith("El menú de arranque espera 3 segundos y arranca con HDR"));
+                      carriedEs.StartsWith("Como antes de la actualización, el menú de arranque espera 3 segundos. Como antes"));
             Check("the last panel, menus of 1.0 RC8 at 10 s: the new wait and where it is changed, with the options that were carried after it; " +
                   "nothing for 10 s chosen in 1.0, nor for an image that waits 10 s by itself (\"" + reset + "\")",
                   reset == "The boot menu now waits 5 seconds, the new default (it waited 10). It can be changed in Settings > LibreELEC > System > Boot menu." &&
-                      resetOn == reset + " The boot menu starts with HDR over HDMI on the Intel graphics, as before the update." &&
+                      resetOn == reset + " As before the update, the boot menu starts with HDR over HDMI on the Intel graphics." &&
                       resetEs == "El menú de arranque espera ahora 5 segundos, el nuevo valor por defecto (esperaba 10). Se puede cambiar en Ajustes > LibreELEC > Sistema > Menú de arranque." &&
-                      chosen10.StartsWith("The boot menu waits 10 seconds, as before") && olderImage == "" &&
+                      chosen10 == "As before the update, the boot menu waits 10 seconds." && olderImage == "" &&
                       resetLog.Contains("the old wait, 10 s by itself before 1.0, is not carried: the image's 5 s stay"));
             File.Delete(raw);
             File.Delete(packed);
@@ -492,10 +493,10 @@ namespace Hades.Installer
             kept.Old = rc8; kept.ImageKnows = plan.HasBootChoices; kept.ImageWait = plan.BootWait;
             kept.Patches = BootMenus.Keep(plan, rc8).Count;
             Say("      " + kept.Summary());
-            bool spanish = L.Spanish;
-            L.Spanish = false;
+            string language = L.Language;
+            L.Language = "en";
             string panel = kept.Text();
-            L.Spanish = spanish;
+            L.Language = language;
             Check("real image, update from menus of before 1.0 at 10 s: the new menus wait the image's " + plan.BootWait + " s and say " +
                   "boot-choices, the same bytes as an update without choices, and the panel says so (\"" + panel + "\")",
                   verified2 && after2.Read && after2.Wait == plan.BootWait && after2.Marked && differ2 == 0 && kept.Patches == 0 &&

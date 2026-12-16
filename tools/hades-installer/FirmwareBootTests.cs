@@ -167,9 +167,9 @@ namespace Hades.Installer
 
             // the texts and the window
             bool texts = true;
-            foreach (bool spanish in new[] { false, true })
+            foreach (string language in L.Codes)
             {
-                L.Spanish = spanish;
+                L.Language = language;
                 FirmwareBoot.Decide(true, asus, hades, out chosen, out all);
                 string ready = FirmwareBoot.Text(FirmwareBoot.Outcome.Ready, chosen, all, "F8", null, false);
                 texts &= ready.Contains("UEFI: HIKSEMI, Partition 1") && ready.Contains("Disk 5") && !ready.Contains("More than one");
@@ -186,8 +186,8 @@ namespace Hades.Installer
                              form.Said == ready && !form.Shortcut && form.ShortcutTicked == made && form.ShortcutCanBeSet == !made &&
                              ticked.Shortcut == !made && ticked.ShortcutTicked && !info.Shortcut;
             }
-            L.Spanish = false;
-            Check("restart into Hades: in both languages the question names the entry and the drive, Enter does not restart, the shortcut " +
+            L.Language = "en";
+            Check("restart into Hades: in every language the question names the entry and the drive, Enter does not restart, the shortcut " +
                   "is offered only from the window, its box is off unless it was ticked in the window, and every text that cannot restart " +
                   "says the key of the boot menu", texts);
             AfterwardsChecks(windows, hiksemi, cd, removable, network, hadesGuid);
@@ -274,9 +274,9 @@ namespace Hades.Installer
                   J(a, boot, now, null, before) == FirmwareBoot.After.Passed);
 
             bool texts = true;
-            foreach (bool spanish in new[] { false, true })
+            foreach (string language in L.Codes)
             {
-                L.Spanish = spanish;
+                L.Language = language;
                 string gone = FirmwareBoot.AfterText(FirmwareBoot.After.Gone, a, "F8", false);
                 string passed = FirmwareBoot.AfterText(FirmwareBoot.After.Passed, a, "F8", true);
                 string pending = FirmwareBoot.AfterText(FirmwareBoot.After.Pending, a, null, false);
@@ -287,8 +287,8 @@ namespace Hades.Installer
                                                          FirmwareBoot.After.NotFound, FirmwareBoot.After.Unknown })
                     texts &= FirmwareBoot.AfterText(k, a, "F8", true) == null;
             }
-            L.Spanish = false;
-            Check("restart into Hades: in both languages a restart that did not come to Hades names the drive and its entry and says the " +
+            L.Language = "en";
+            Check("restart into Hades: in every language a restart that did not come to Hades names the drive and its entry and says the " +
                   "key of the boot menu (and Secure Boot when it is on and the firmware went on to Windows); the others say nothing", texts);
         }
 
@@ -300,15 +300,15 @@ namespace Hades.Installer
             DiskInfo stick = Make(7, "DataTraveler 3.0", 7, 29, '\0');
             stick.HasHades = true;
             bool asked = true;
-            foreach (bool spanish in new[] { false, true })
+            foreach (string language in L.Codes)
             {
-                L.Spanish = spanish;
+                L.Language = language;
                 using (ConfirmForm usb = MainForm.AskRemove(stick, true))
                 using (ConfirmForm inside = MainForm.AskRemove(stick))
                     asked &= !usb.ActionReady && usb.EnterActs && usb.Said.Contains("exFAT") && usb.Said.Contains(stick.Title) &&
                              !inside.Said.Contains("exFAT") && !inside.ActionReady;
             }
-            L.Spanish = false;
+            L.Language = "en";
             var keep = new Keep();
             keep.Letters.Add('H');
             DiskInfo holding = Make(8, "USB stick with the program", 7, 29, 'H');
@@ -322,7 +322,7 @@ namespace Hades.Installer
                       !Operations.RemovalMbr(Place.Internal, 29L << 30) && !Operations.RemovalMbr(Place.Usb, 0));
         }
 
-        // Drawn for the guide: the question and what is said when the PC does not list the drive, in both languages
+        // Drawn for the guide: the question and what is said when the PC does not list the drive, in every language
         public static int CaptureRestart(string directory)
         {
             Ui.FixedScale = true;
@@ -336,10 +336,10 @@ namespace Hades.Installer
             FirmwareBoot.Firmware asus = Fw(3, new[] { 0, 3 }, 0, windows, 3, hiksemi);
             var disk = Hd(5, hadesGuid);
             disk.Name = "HIKSEMI HS-USB-SYNC C PRO";
-            foreach (bool spanish in new[] { false, true })
+            foreach (string language in L.Codes)
             {
-                L.Spanish = spanish;
-                string dir = Path.Combine(directory, spanish ? "es" : "en");
+                L.Language = language;
+                string dir = Path.Combine(directory, language);
                 Directory.CreateDirectory(dir);
                 FirmwareBoot.Found chosen;
                 List<FirmwareBoot.Found> all;
@@ -366,7 +366,7 @@ namespace Hades.Installer
                         form.Close();
                     }
             }
-            L.Spanish = false;
+            L.Language = "en";
             return 0;
         }
     }

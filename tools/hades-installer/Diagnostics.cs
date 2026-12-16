@@ -155,26 +155,25 @@ namespace Hades.Installer
             return s;
         }
 
+        // Why the folder could not be kept, as a sentence of its own
         string CauseText()
         {
             switch (Why)
             {
                 case Cause.Unreadable:
-                    return L.T("the old system partition cannot be read the way the installer reads it",
-                               "la partición de sistema anterior no se puede leer como la lee el instalador");
+                    return L.T("The old system partition cannot be read the way the installer reads it.");
                 case Cause.Damaged:
-                    return L.T("the folder is damaged on the old partition", "la carpeta está dañada en la partición anterior");
+                    return L.T("The folder is damaged on the old partition.");
                 case Cause.TooLarge:
-                    return L.T("it holds more than the 256 MB that the installer keeps", "ocupa más de los 256 MB que conserva el instalador");
+                    return L.T("The folder holds more than the 256 MB that the installer keeps.");
                 case Cause.NoRoom:
-                    return L.T("there is no room for it in the new partition", "no cabe en la partición nueva");
+                    return L.T("There is no room for the folder in the new partition.");
                 case Cause.NameTaken:
-                    return L.T("the new system already has something with that name", "el sistema nuevo ya tiene algo con ese nombre");
+                    return L.T("The new system already has something with the name of the folder.");
                 case Cause.ImageUnknown:
-                    return L.T("the system partition of the image is not one that the installer knows how to add it to",
-                               "la partición de sistema de la imagen no es una a la que el instalador sepa añadirla");
+                    return L.T("The system partition of the image is not one that the installer knows how to add the folder to.");
                 default:
-                    return L.T("of an error (" + Detail + ")", "de un error (" + Detail + ")");
+                    return L.F("An error stopped it ({0}).", Detail);
             }
         }
 
@@ -187,34 +186,27 @@ namespace Hades.Installer
                     if (!Verified)
                         return L.T("What its diagnostics had saved (the folder hades-diag) was written to the new system partition, but " +
                                    "reading it back did not give the same files: do not trust that copy. The update itself is complete " +
-                                   "and was checked.",
-                                   "Lo que había guardado su diagnóstico (la carpeta hades-diag) se escribió en la nueva partición de " +
-                                   "sistema, pero al releerla no salieron los mismos archivos: no te fíes de esa copia. La actualización " +
-                                   "en sí está completa y comprobada.");
-                    string kept = L.T("What its diagnostics had saved (the folder hades-diag, " + Files + (Files == 1 ? " file" : " files") +
-                                      ") is in the new system partition, checked file by file.",
-                                      "Lo que había guardado su diagnóstico (la carpeta hades-diag, " + Files +
-                                      (Files == 1 ? " archivo" : " archivos") + ") está en la nueva partición de sistema, comprobado " +
-                                      "archivo por archivo.");
+                                   "and was checked.");
+                    var kept = new List<string>();
+                    kept.Add(L.P(Files, "What its diagnostics had saved (the folder hades-diag, {0} file) is in the new system partition, " +
+                                 "checked file by file.",
+                                 "What its diagnostics had saved (the folder hades-diag, {0} files) is in the new system partition, " +
+                                 "checked file by file."));
                     if (LeftOut.Count > 0)
-                        kept += L.T(" There was no room for its oldest starts, which are lost: ", " No cupieron sus arranques más antiguos, que " +
-                                    "se pierden: ") + string.Join(", ", LeftOut.ToArray()) + ".";
+                        kept.Add(L.F("There was no room for its oldest starts, which are lost: {0}.", string.Join(", ", LeftOut.ToArray())));
                     if (Damaged > 0)
-                        kept += L.T(" " + Damaged + (Damaged == 1 ? " file or folder" : " files or folders") + " could not be read on " +
-                                    "the old partition, and " + (Damaged == 1 ? "is" : "are") + " lost.",
-                                    " " + Damaged + (Damaged == 1 ? " archivo o carpeta no se pudo" : " archivos o carpetas no se " +
-                                    "pudieron") + " leer en la partición anterior, y " + (Damaged == 1 ? "se pierde." : "se pierden."));
-                    return kept;
+                        kept.Add(L.P(Damaged, "{0} file or folder could not be read on the old partition, and is lost.",
+                                     "{0} files or folders could not be read on the old partition, and are lost."));
+                    return L.Sentences(kept.ToArray());
                 case Outcome.NotKept:
-                    return L.T("What its diagnostics had saved (the folder hades-diag) could not be kept, because " + CauseText() +
-                               ": it is lost. The update itself is complete and was checked.",
-                               "Lo que había guardado su diagnóstico (la carpeta hades-diag) no se pudo conservar porque " + CauseText() +
-                               ": se pierde. La actualización en sí está completa y comprobada.");
+                    return L.Sentences(L.T("What its diagnostics had saved (the folder hades-diag) could not be kept, and it is lost."),
+                                       CauseText(),
+                                       L.T("The update itself is complete and was checked."));
                 case Outcome.Unknown:
-                    return L.T("Whether its diagnostics had saved anything (the folder hades-diag) could not be told, because " +
-                               CauseText() + ": if they had, it is lost. The update itself is complete and was checked.",
-                               "No se pudo saber si su diagnóstico había guardado algo (la carpeta hades-diag) porque " + CauseText() +
-                               ": si lo había, se pierde. La actualización en sí está completa y comprobada.");
+                    return L.Sentences(L.T("Whether its diagnostics had saved anything (the folder hades-diag) could not be told: if they had, " +
+                                           "it is lost."),
+                                       CauseText(),
+                                       L.T("The update itself is complete and was checked."));
                 default:
                     return "";
             }

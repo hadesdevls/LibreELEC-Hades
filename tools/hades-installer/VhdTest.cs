@@ -427,6 +427,51 @@ namespace Hades.Installer
             }
         }
 
+        // What the two partitions hold when they are written from the image with the menus for an internal disk and these
+        // identifiers (Identity), as SHA-256: written to files by the same code that writes a disk
+        static void Expected(string directory, ImagePlan plan, Ids ids, out string system, out string storage)
+        {
+            string sysFile = Path.Combine(directory, "esperado-sistema.bin"), stoFile = Path.Combine(directory, "esperado-almacenamiento.bin");
+            try
+            {
+                using (var a = new FileStream(sysFile, FileMode.Create, FileAccess.ReadWrite))
+                using (var b = new FileStream(stoFile, FileMode.Create, FileAccess.ReadWrite))
+                {
+                    var parts = new Engine.Target[2];
+                    parts[0] = new Engine.Target();
+                    parts[0].Stream = a; parts[0].Capacity = plan.System.Size; parts[0].From = plan.System.Start; parts[0].Length = plan.System.Size;
+                    parts[1] = new Engine.Target();
+                    parts[1].Stream = b; parts[1].Capacity = plan.Storage.Size; parts[1].From = plan.Storage.Start; parts[1].Length = plan.Storage.Size;
+                    Engine.Write(plan, parts, Engine.Patches(plan, true, false, null, false, null, null, ids), null, null);
+                    system = parts[0].Result.Written;
+                    storage = parts[1].Result.Written;
+                }
+            }
+            finally
+            {
+                File.Delete(sysFile);
+                File.Delete(stoFile);
+            }
+        }
+
+        // The identifiers that a Hades on the disk has, as an update keeps them: the serial number of its boot partition and the
+        // UUID of its storage (null when they cannot be read)
+        static Ids IdsOn(int disk, PartitionInfo system, PartitionInfo storage)
+        {
+            uint serial;
+            string uuid = Disks.StorageUuid(disk, storage);
+            if (!Disks.BootSerial(disk, system, out serial) || uuid == null) return null;
+            Ids ids = Identity.Keep(serial);
+            ids.StorageFs = uuid;
+            return ids;
+        }
+
+        // Those identifiers are the disk's own, not the image's (Identity.New)
+        static bool OwnIds(ImagePlan plan, Ids ids)
+        {
+            return ids != null && ids.HasSerial && ids.Serial != plan.Id.ImageSerial && ids.StorageFs != plan.StorageUuid;
+        }
+
         const string SameSystem = "... and the system partition is the same as in the other install, but for what Windows puts in a FAT " +
                                   "partition that it mounts (a folder " + SystemVolumeInformation + ", and the bits of a volume in use)";
 
@@ -434,7 +479,8 @@ namespace Hades.Installer
         // same by the install itself). Windows may have mounted it meanwhile (it is a FAT partition, and the test reads it
         // through its volume) and put in it what it puts in every FAT that it mounts (WindowsOnly): that, and nothing
         // else, may differ. The blocks of each kind are said; anything else fails, and is shown (Differences).
-        static void WholeSystem(string directory, ImagePlan plan, int disk, PartitionInfo p, Action<string, bool> check, Action<string> say)
+        static void WholeSystem(string directory, ImagePlan plan, Ids ids, int disk, PartitionInfo p, Action<string, bool> check,
+                                Action<string> say)
         {
             string expected = Path.Combine(directory, "esperado-entero.bin");
             try
@@ -443,7 +489,7 @@ namespace Hades.Installer
                 {
                     var part = new Engine.Target();
                     part.Stream = e; part.Capacity = plan.System.Size; part.From = plan.System.Start; part.Length = plan.System.Size;
-                    Engine.Write(plan, new[] { part }, Engine.ForInternalDisk(plan), null, null);
+                    Engine.Write(plan, new[] { part }, Engine.Patches(plan, true, false, null, false, null, null, ids), null, null);
                 }
                 int windows, other;
                 string why;
@@ -617,7 +663,8 @@ namespace Hades.Installer
                 var part = new Engine.Target();
                 part.Stream = a; part.Capacity = plan.System.Size; part.From = plan.System.Start; part.Length = plan.System.Size;
                 Engine.Write(plan, new[] { part },
-                             Engine.Patches(plan, true, false, Disks.StorageUuid(withLetter.Number, w2), withSwitch), null, null);
+                             Engine.Patches(plan, true, false, Disks.StorageUuid(withLetter.Number, w2), withSwitch, null, null,
+                                            IdsOn(withLetter.Number, w1, w2)), null, null);
             }
             FileStream junk = null;
             Pest pest = null;
@@ -720,7 +767,7 @@ namespace Hades.Installer
         public static int Run(string directory, string image)
         {
             Directory.CreateDirectory(directory);
-            L.Spanish = false; // what the operations say goes into the report, which is in English
+            L.Language = "en"; // what the operations say goes into the report, which is in English
             string report = Path.Combine(directory, "prueba-vhd.txt");
             int failures = 0, notRun = 0, found = 0;
             using (var w = new StreamWriter(report, false, new UTF8Encoding(false)))
@@ -768,24 +815,12 @@ namespace Hades.Installer
 
                     ImagePlan plan = Engine.Plan(image, true, null, null);
                     say("image: " + Path.GetFileName(image) + ", " + plan.Size + " bytes, storage anywhere: " + plan.StorageAnywhere);
-                    List<Patch> patches = Engine.ForInternalDisk(plan);
-                    // what the two partitions have to hold, written to files by the same code
-                    string expectSystem, expectStorage;
-                    string sysFile = Path.Combine(directory, "esperado-sistema.bin"), stoFile = Path.Combine(directory, "esperado-almacenamiento.bin");
-                    using (var a = new FileStream(sysFile, FileMode.Create, FileAccess.ReadWrite))
-                    using (var b = new FileStream(stoFile, FileMode.Create, FileAccess.ReadWrite))
-                    {
-                        var parts = new Engine.Target[2];
-                        parts[0] = new Engine.Target();
-                        parts[0].Stream = a; parts[0].Capacity = plan.System.Size; parts[0].From = plan.System.Start; parts[0].Length = plan.System.Size;
-                        parts[1] = new Engine.Target();
-                        parts[1].Stream = b; parts[1].Capacity = plan.Storage.Size; parts[1].From = plan.Storage.Start; parts[1].Length = plan.Storage.Size;
-                        Engine.Write(plan, parts, patches, null, null);
-                        expectSystem = parts[0].Result.Written;
-                        expectStorage = parts[1].Result.Written;
-                    }
-                    File.Delete(sysFile);
-                    File.Delete(stoFile);
+                    // what the two partitions have to hold: written to files by the same code, with the identifiers that each install
+                    // gave the disk, read from it (Expected)
+                    string expectSystem = null, expectStorage = null;
+                    Ids besideIds = null;
+                    say("identifiers of the image: boot partition " + (plan.Id.SerialText ?? "?") + ", storage " + plan.StorageUuidInFs +
+                        "; it can give a disk its own: boot partition " + Identity.KnowsSerial(plan) + ", storage " + Identity.KnowsStorage(plan));
 
                     if (plan.StorageAnywhere)
                     {
@@ -800,6 +835,11 @@ namespace Hades.Installer
                               now.Partitions.Count == partitionsBefore + 2 && system.Offset >= Lettered(now).End);
                         if (has)
                         {
+                            Ids ids = IdsOn(now.Number, system, store);
+                            check("... the boot partition and the storage have identifiers of their own, not the image's (" +
+                                  (ids != null ? Identity.SerialText(ids.Serial) + ", " + ids.StorageFs : "not read") + ")", OwnIds(plan, ids));
+                            if (ids != null) Expected(directory, plan, ids, out expectSystem, out expectStorage);
+                            besideIds = ids;
                             say("   system #" + system.Number + " at " + system.Offset + " size " + system.Size + " type " + system.GptType +
                                 "; storage #" + store.Number + " at " + store.Offset + " size " + store.Size + " type " + store.GptType);
                             check("... the system one is an EFI partition of the size of the one in the image, and the storage one is a " +
@@ -820,8 +860,8 @@ namespace Hades.Installer
                             string storageBefore;
                             using (FileStream f = Native.OpenPartition(now.Number, store.Number, store.Offset, store.Size))
                                 storageBefore = Engine.ReadHash(f, plan.Storage.Size, null, null);
-                            check("... the installer reads the identifier of the storage that is on the disk",
-                                  Disks.StorageUuid(now.Number, store) == plan.StorageUuid);
+                            check("... the installer reads the identifiers that are on the disk",
+                                  IdsOn(now.Number, system, store) != null && Disks.StorageUuid(now.Number, store) != plan.StorageUuid);
                             Find();
                             Operations.Update(now, plan, Place.Internal, false, Quiet);
                             string systemAfter, storageAfter;
@@ -829,8 +869,9 @@ namespace Hades.Installer
                                 systemAfter = Engine.ReadHash(f, plan.System.Size, null, null);
                             using (FileStream f = Native.OpenPartition(now.Number, store.Number, store.Offset, store.Size))
                                 storageAfter = Engine.ReadHash(f, plan.Storage.Size, null, null);
-                            check("update: the system partition is left as the one of the image, and the storage partition and the " +
-                                  "files of the volume do not change", systemAfter == expectSystem && storageAfter == storageBefore && FilesHash(files) == before);
+                            check("update: the system partition is left as the one of the image, with the serial number that the disk had, and " +
+                                  "the storage partition and the files of the volume do not change",
+                                  systemAfter == expectSystem && storageAfter == storageBefore && FilesHash(files) == before);
                             // the switch of the diagnostics: an update turns it on, and the next one, without it, off again
                             if (plan.SwitchOffset >= 0)
                             {
@@ -915,6 +956,13 @@ namespace Hades.Installer
                                   FilesHash(files) == before && Engine.FileHash(imageHere, null, null) == imageHash);
                         if (hasHere)
                         {
+                            // (an install of its own: identifiers of its own, other than those of the first one)
+                            Ids idsHere = IdsOn(nowHere.Number, systemHere, storeHere);
+                            check("... with identifiers of its own, not the image's nor those of the install before (" +
+                                  (idsHere != null ? Identity.SerialText(idsHere.Serial) + ", " + idsHere.StorageFs : "not read") + ")",
+                                  OwnIds(planHere, idsHere) && besideIds != null && idsHere.Serial != besideIds.Serial &&
+                                      idsHere.StorageFs != besideIds.StorageFs);
+                            if (idsHere != null) Expected(directory, planHere, idsHere, out expectSystem, out expectStorage);
                             string systemGot, storageGot;
                             using (FileStream f = Native.OpenPartition(nowHere.Number, systemHere.Number, systemHere.Offset, systemHere.Size))
                                 systemGot = Engine.ReadHash(f, planHere.System.Size, null, null);
@@ -991,6 +1039,22 @@ namespace Hades.Installer
                     DiskInfo whole = Find();
                     PartitionInfo s1, s2;
                     bool hades = Disks.FindHades(whole, out s1, out s2);
+                    Ids wholeIds = null;
+                    if (hades)
+                    {
+                        wholeIds = IdsOn(whole.Number, s1, s2);
+                        // the partition table as the disk has it (its first copy, read from the disk itself), against the image's
+                        var head = new byte[34 * 512];
+                        using (FileStream f = Native.OpenDisk(whole.Number, false)) ReadFull(f, head, head.Length);
+                        Guid diskGuid, imageDisk;
+                        List<Guid> parts = Identity.TableIds(head, out diskGuid), imageParts = Identity.TableIds(plan.Head, out imageDisk);
+                        say("   the disk: GUID " + diskGuid + ", partitions " + (parts != null ? string.Join(" ", parts) : "-") + "; the image: " +
+                            imageDisk + ", " + (imageParts != null ? string.Join(" ", imageParts) : "-"));
+                        check("whole disk: the disk and its two partitions have GUIDs of their own, not the image's, and the boot partition " +
+                              "and the storage identifiers of their own",
+                              parts != null && imageParts != null && parts.Count == 2 && imageParts.Count == 2 && diskGuid != imageDisk &&
+                                  parts[0] != imageParts[0] && parts[1] != imageParts[1] && parts[0] != parts[1] && OwnIds(plan, wholeIds));
+                    }
                     check("whole disk: the partition table that was written is the one that Windows reads, with the system partition " +
                           "as an EFI partition and the storage partition after it",
                           hades && whole.Partitions.Count == 2 && s1.GptType == Disks.EfiType && s1.Offset == plan.System.Start &&
@@ -1002,8 +1066,10 @@ namespace Hades.Installer
                             got = Engine.ReadHash(f, plan.System.Size, null, null);
                         // (what the install wrote was read back the same by the install itself: what is not the same now
                         // came after it. Windows may have mounted the partition meanwhile, and that alone is allowed)
-                        if (got == expectSystem) check(SameSystem, true);
-                        else WholeSystem(directory, plan, whole.Number, s1, check, say);
+                        string want = null, wantStorage;
+                        if (wholeIds != null) Expected(directory, plan, wholeIds, out want, out wantStorage);
+                        if (got == want) check(SameSystem, true);
+                        else WholeSystem(directory, plan, wholeIds, whole.Number, s1, check, say);
                     }
 
                     Find();

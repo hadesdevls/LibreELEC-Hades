@@ -135,11 +135,10 @@ namespace Hades.Installer
         {
             writeSlot = false;
             if (slot == null || !slot.Valid)
-                throw new SecureKeyException(2, L.T(
+                throw new SecureKeyException(2, L.Sentences(L.T(
                     "The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update " +
-                    "with Secure Boot. Nothing was changed.",
-                    "El almacenamiento de este Hades todavía no tiene su hueco para la clave. Arranca Hades una vez con esta versión, apágalo y vuelve a " +
-                    "actualizar con Secure Boot. No se ha cambiado nada.") + (slot != null && slot.Why != null ? " (" + slot.Why + ")" : ""));
+                    "with Secure Boot. Nothing was changed."),
+                    slot != null && slot.Why != null ? L.F("({0})", slot.Why) : ""));
             if (oldCert != null && slot.KeyPem != null)
             {
                 SbKey old = SbKey.FromPem(slot.KeyPem);
@@ -147,11 +146,9 @@ namespace Hades.Installer
                 if (bad != null)
                 {
                     old.Dispose();
-                    throw new SecureKeyException(2, L.T(
-                        "The key that this Hades keeps is not the one of its certificate (" + bad + "). Nothing was changed. Untick Secure Boot to update " +
-                        "without it, or update from inside Hades.",
-                        "La clave que guarda este Hades no es la de su certificado (" + bad + "). No se ha cambiado nada. Desmarca Secure Boot para " +
-                        "actualizar sin él, o actualiza desde dentro de Hades."));
+                    throw new SecureKeyException(2, L.F(
+                        "The key that this Hades keeps is not the one of its certificate ({0}). Nothing was changed. Untick Secure Boot to update " +
+                        "without it, or update from inside Hades.", bad));
                 }
                 Key = old;
                 Cert = oldCert;
@@ -172,13 +169,10 @@ namespace Hades.Installer
                 if (oldCert != null && !AllowNewKey)
                     throw new SecureKeyException(1, L.T(
                         "The Hades on this drive has a Secure Boot certificate, but its key is no longer in its storage. A new key can be made for it, " +
-                        "which has to be enrolled again on the blue screen.",
-                        "El Hades de esta unidad tiene un certificado de Secure Boot, pero su clave ya no está en su almacenamiento. Se puede hacer una " +
-                        "clave nueva, que hay que volver a inscribir en la pantalla azul."));
+                        "which has to be enrolled again on the blue screen."));
                 if (!slot.Clean)
                     throw new SecureKeyException(2, L.T(
-                        "The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.",
-                        "El almacenamiento de este Hades no se apagó limpiamente: arranca Hades, apágalo y vuelve a actualizar. No se ha cambiado nada."));
+                        "The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed."));
                 Key = SbKey.Generate();
                 if (!Key.Ephemeral) throw new InvalidOperationException("the key of this PC is kept by a name: it is not used");
                 Cert = SbCert.Make(Key, DateTime.UtcNow, null);

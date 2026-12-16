@@ -16,21 +16,27 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) { throw "The C# compiler of Windows was not found: $csc" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $product = 'AssemblyInfo.cs', 'Model.cs', 'Image.cs', 'BootMenus.cs', 'Diagnostics.cs', 'Disks.cs', 'SecureBoot.cs', 'Ext4.cs', 'Fat.cs',
-           'SecureJob.cs', 'Operations.cs', 'Ui.cs', 'Signature.cs', 'Download.cs', 'Window.cs', 'FirmwareBoot.cs', 'Program.cs'
+           'SecureJob.cs', 'Operations.cs', 'Ui.cs', 'Signature.cs', 'Download.cs', 'Window.cs', 'FirmwareBoot.cs', 'Program.cs',
+           'Texts.cs', 'Ids.cs'
 $tests = 'TestVectors.cs', 'SecureBootTests.cs', 'SecureBootCapture.cs', 'SecureBootVhd.cs', 'Tests.cs', 'BootTests.cs', 'VhdTest.cs',
-         'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs'
+         'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs', 'IdsTests.cs'
 # The sources are UTF-8 without a byte order mark: /codepage says so, or the accents and quotes of the texts
 # would depend on what the compiler guesses.
 # There is no /deterministic: the compiler that Windows brings is the one of C# 5 (.NET Framework 4), which does
 # not have that option (nor /pathmap: they came with the Roslyn compiler), and an option that it does not know
 # stops the build. Two builds of the same sources can therefore differ in their bytes.
+# The catalogs of the texts (texts/<language>.po, which texts.py makes and checks) go into the program as resources, one for
+# each language but English (the language of the sources): the installer is still one file.
+$catalogs = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'texts') -File | Where-Object { $_.Extension -eq '.po' } |
+              Sort-Object Name | ForEach-Object { "/resource:$($_.FullName),Hades.Installer.texts.$($_.Name)" })
+if ($catalogs.Count -ne 14) { throw "texts has $($catalogs.Count) catalogs, not the 14 of the languages of the installer other than English" }
 function Build-Installer([string]$name, [string[]]$files, [string[]]$extra)
 {
   $exe = Join-Path $Out $name
   $sources = $files | ForEach-Object { Join-Path $PSScriptRoot $_ }
   & $csc /nologo /target:winexe /platform:anycpu /optimize+ /warn:4 /warnaserror+ /codepage:65001 @extra `
     "/win32manifest:$(Join-Path $PSScriptRoot 'app.manifest')" "/win32icon:$(Join-Path $PSScriptRoot 'app.ico')" `
-    "/resource:$(Join-Path $PSScriptRoot 'app.ico'),Hades.Installer.app.ico" "/out:$exe" `
+    "/resource:$(Join-Path $PSScriptRoot 'app.ico'),Hades.Installer.app.ico" @catalogs "/out:$exe" `
     /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Numerics.dll $sources | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "The build of $name failed ($LASTEXITCODE)" }
   $exe

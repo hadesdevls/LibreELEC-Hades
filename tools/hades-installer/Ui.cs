@@ -125,6 +125,46 @@ namespace Hades.Installer
             return f;
         }
 
+        // Where the tests of the window (--capture) gather the texts that do not fit where they are drawn; null otherwise.
+        // A text that does not fit in some language is one that its translation made too long (or a font of that
+        // language too tall): the tests compare each language with English, where every text fits or is meant not to.
+        public static List<string> Overflows = null;
+
+        // A text drawn in a rectangle (TextRenderer.DrawText), and, for the tests, whether it fits there
+        public static void Draw(IDeviceContext g, string text, Font font, Rectangle r, Color color, TextFormatFlags flags)
+        {
+            TextRenderer.DrawText(g, text, font, r, color, flags);
+            if (Overflows != null) Fit(g, text, font, r.Size, flags, "drawn at " + r.X + "," + r.Y);
+        }
+
+        public static void Fit(IDeviceContext g, string text, Font font, Size room, TextFormatFlags flags, string where)
+        {
+            if (string.IsNullOrEmpty(text) || room.Width <= 0 || room.Height <= 0) return;
+            bool wrap = (flags & TextFormatFlags.WordBreak) != 0;
+            flags &= ~(TextFormatFlags.EndEllipsis | TextFormatFlags.PathEllipsis | TextFormatFlags.WordEllipsis | TextFormatFlags.ModifyString);
+            Size s = g != null ? TextRenderer.MeasureText(g, text, font, new Size(wrap ? room.Width : int.MaxValue, int.MaxValue), flags)
+                               : TextRenderer.MeasureText(text, font, new Size(wrap ? room.Width : int.MaxValue, int.MaxValue), flags);
+            if (s.Width > room.Width || s.Height > room.Height)
+                Overflows.Add(where + " in " + room.Width + "x" + room.Height + " (" + font.Name + " " + font.Size + "): needs " +
+                              s.Width + "x" + s.Height + ": " + text.Replace("\r\n", " / "));
+        }
+
+        // The height that a label needs for its text, wrapped at its width as Windows wraps it in a label, with its padding
+        public static int TextHeight(Label label)
+        {
+            TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl |
+                                    (label.UseMnemonic ? TextFormatFlags.Default : TextFormatFlags.NoPrefix);
+            return TextRenderer.MeasureText(label.Text, label.Font, new Size(label.ClientSize.Width - label.Padding.Horizontal, int.MaxValue),
+                                            flags).Height + label.Padding.Vertical;
+        }
+
+        // The height (unscaled) of a label set at h that grows with a longer text, a translation, up to most
+        public static int Grown(Label label, int h, int most)
+        {
+            if (string.IsNullOrEmpty(label.Text)) return h;
+            return Math.Max(h, Math.Min(most, (int)Math.Ceiling(TextHeight(label) / Scale)));
+        }
+
         public static Color Blend(Color a, Color b, float t)
         {
             return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
@@ -282,6 +322,21 @@ namespace Hades.Installer
             }
             catch (Exception) { }
         }
+
+        // The colours of a menu (the list of the languages), from those of the mode that is on
+        public sealed class MenuColors : ProfessionalColorTable
+        {
+            public override Color ToolStripDropDownBackground { get { return Surface; } }
+            public override Color MenuBorder { get { return Hair; } }
+            public override Color MenuItemBorder { get { return Hair; } }
+            public override Color MenuItemSelected { get { return Blend(Surface, Text, 0.10f); } }
+            public override Color CheckBackground { get { return Surface; } }
+            public override Color CheckSelectedBackground { get { return Blend(Surface, Text, 0.10f); } }
+            public override Color CheckPressedBackground { get { return Blend(Surface, Text, 0.10f); } }
+            public override Color ImageMarginGradientBegin { get { return Surface; } }
+            public override Color ImageMarginGradientMiddle { get { return Surface; } }
+            public override Color ImageMarginGradientEnd { get { return Surface; } }
+        }
     }
 
     // A numbered heading of a step: a circle with its number (or a tick, once the step is done) and its name.
@@ -336,7 +391,7 @@ namespace Hades.Installer
                 }
                 x = d + Ui.Sf(10);
             }
-            TextRenderer.DrawText(g, Text, Ui.F(15f, "semi"), new Rectangle((int)x, 0, Width - (int)x, Height), Ui.Text,
+            Ui.Draw(g, Text, Ui.F(15f, "semi"), new Rectangle((int)x, 0, Width - (int)x, Height), Ui.Text,
                                   TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
         }
     }
@@ -375,7 +430,7 @@ namespace Hades.Installer
                 g.FillPath(b, p);
                 if (Outline) using (var pen = new Pen(Ui.Hair)) g.DrawPath(pen, p);
             }
-            TextRenderer.DrawText(g, Text, Font, new Rectangle(Ui.S(10), 0, Width - Ui.S(20), Height), Enabled ? ForeColor : Ui.DisabledText,
+            Ui.Draw(g, Text, Font, new Rectangle(Ui.S(10), 0, Width - Ui.S(20), Height), Enabled ? ForeColor : Ui.DisabledText,
                                   TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
             if (Focused && ShowFocusCues)
                 using (GraphicsPath p = Ui.Round(new RectangleF(Ui.Sf(3), Ui.Sf(3), Width - Ui.Sf(7), Height - Ui.Sf(7)), Ui.Sf(6)))
@@ -505,9 +560,9 @@ namespace Hades.Installer
             using (var b = new SolidBrush(Ui.Primary)) g.FillEllipse(b, box);
             TextRenderer.DrawText(g, Number.ToString(), Ui.F(14f, "semi"), Rectangle.Round(box), Ui.PrimaryText,
                                   TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, Title, Ui.F(13.5f, "semi"), new Rectangle(Ui.S(50), Ui.S(14), Width - Ui.S(54), Ui.S(28)), Ui.Text,
+            Ui.Draw(g, Title, Ui.F(13.5f, "semi"), new Rectangle(Ui.S(50), Ui.S(14), Width - Ui.S(54), Ui.S(28)), Ui.Text,
                                   TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, Body, Ui.F(12.5f), new Rectangle(Ui.S(14), Ui.S(52), Width - Ui.S(28), Height - Ui.S(58)), Ui.Soft,
+            Ui.Draw(g, Body, Ui.F(12.5f), new Rectangle(Ui.S(14), Ui.S(52), Width - Ui.S(28), Height - Ui.S(58)), Ui.Soft,
                                   TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
         }
     }
@@ -552,11 +607,11 @@ namespace Hades.Installer
                     using (var b = new SolidBrush(Ui.FirstLight)) g.FillEllipse(b, box.Left + d * 0.36f, box.Top + d * 0.36f, d * 0.28f, d * 0.28f);
                 }
                 else using (var pen = new Pen(Ui.Faint, Math.Max(1f, Ui.Sf(1.4f)))) g.DrawEllipse(pen, box);
-                TextRenderer.DrawText(g, Stages[i], Ui.F(14f, i == now && !done ? "semi" : ""), new Rectangle(Ui.S(48), (int)(cy - Ui.Sf(12)), Width - Ui.S(56), Ui.S(24)),
+                Ui.Draw(g, Stages[i], Ui.F(14f, i == now && !done ? "semi" : ""), new Rectangle(Ui.S(48), (int)(cy - Ui.Sf(12)), Width - Ui.S(56), Ui.S(24)),
                                       done || i == now ? Ui.Text : Ui.Faint,
                                       TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
             }
-            TextRenderer.DrawText(g, Warning, Ui.F(13f, "semi"), new Rectangle(Ui.S(8), Stages.Length * row + Ui.S(10), Width - Ui.S(16), Ui.S(24)), Ui.Warn,
+            Ui.Draw(g, Warning, Ui.F(13f, "semi"), new Rectangle(Ui.S(8), Stages.Length * row + Ui.S(10), Width - Ui.S(16), Ui.S(24)), Ui.Warn,
                                   TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
         }
     }
@@ -592,7 +647,7 @@ namespace Hades.Installer
                         g.DrawLines(pen, new[] { new PointF(x + d * 0.24f, y + d * 0.52f), new PointF(x + d * 0.43f, y + d * 0.71f), new PointF(x + d * 0.77f, y + d * 0.30f) });
             }
             var text = new Rectangle((int)(d + Ui.Sf(9)), 0, c.Width - (int)(d + Ui.Sf(9)), c.Height);
-            TextRenderer.DrawText(g, c.Text, c.Font, text, on ? Ui.Text : Ui.TextOff,
+            Ui.Draw(g, c.Text, c.Font, text, on ? Ui.Text : Ui.TextOff,
                                   TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
             if (c.Focused && ((c is RadioButton && ((RadioButton)c).Checked) || c is CheckBox))
             {

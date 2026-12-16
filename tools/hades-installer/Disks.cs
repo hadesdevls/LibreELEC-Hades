@@ -198,13 +198,12 @@ namespace Hades.Installer
             return found;
         }
 
-        // (goes after "because")
+        // (a sentence of its own, as every reason why a disk is not offered)
         public static string KeptReason(string where)
         {
-            return L.T("it holds Windows, your user files, this program or the Hades image",
-                       "en él están Windows, tus archivos de usuario, este programa o la imagen de Hades") +
-                   (where.Length > 0 ? " (" + where + ")"
-                                     : L.T(", on a volume without a drive letter", ", en un volumen sin letra de unidad"));
+            return where.Length > 0
+                ? L.F("It holds Windows, your user files, this program or the Hades image ({0}).", where)
+                : L.T("It holds Windows, your user files, this program or the Hades image, on a volume without a drive letter.");
         }
 
         // Whether Windows itself is on the disk: by the letter of its folder, and by where that folder is.
@@ -217,30 +216,29 @@ namespace Hades.Installer
             return false;
         }
 
-        // Why a disk is not offered as a destination, or null. The reason goes after "because". An internal
+        // Why a disk is not offered as a destination, or null: a sentence of its own. An internal
         // disk that is offered may still be one that cannot be used whole: see Refusal().
         public static string Classify(DiskInfo d, Place place, long imageSize, Keep keep, ICollection<string> guarded)
         {
-            if (d.IsBoot || d.IsSystem) return L.T("it is the disk that Windows starts from", "es el disco desde el que arranca Windows");
+            if (d.IsBoot || d.IsSystem) return L.T("It is the disk that Windows starts from.");
             // (... should Windows not say so of the disk that it is on)
-            if (HoldsWindows(d, keep)) return L.T("Windows is on it", "en él está Windows");
+            if (HoldsWindows(d, keep)) return L.T("Windows is on it.");
             // a USB drive can only be used whole
             string kept = Kept(d, keep);
             if (place == Place.Usb && kept != null) return KeptReason(kept);
             if (guarded != null && d.Serial.Length > 0 && guarded.Contains(d.Serial.ToUpperInvariant()))
-                return L.T("it is on the list of protected disks of this PC", "está en la lista de discos protegidos de este PC");
+                return L.T("It is on the list of protected disks of this PC.");
             if (place == Place.Usb)
             {
-                if (!d.Removable) return L.T("it is not connected by USB (", "no está conectado por USB (") + d.BusName + ")";
+                if (!d.Removable) return L.F("It is not connected by USB ({0}).", d.BusName);
             }
             else if (!(d.Fixed || (AllowVirtual && d.Virtual)))
-                return d.Removable ? L.T("it is connected by USB: choose \"On a USB drive\"", "está conectado por USB: elige «Unidad USB»")
-                                   : L.T("it is not an internal disk of a kind that this program knows (",
-                                         "no es un disco interno que este programa conozca (") + d.BusName + ")";
-            if (d.IsReadOnly) return L.T("it is write-protected", "está protegido contra escritura");
-            if (d.IsOffline) return L.T("it is offline in Windows", "está sin conexión en Windows");
+                return d.Removable ? L.T("It is connected by USB: choose \"On a USB drive\".")
+                                   : L.F("It is not an internal disk of a kind that this program knows ({0}).", d.BusName);
+            if (d.IsReadOnly) return L.T("It is write-protected.");
+            if (d.IsOffline) return L.T("It is offline in Windows.");
             if (imageSize > 0 && d.Size < imageSize)
-                return L.T("it is smaller than the image (", "es más pequeño que la imagen (") + Words.Size(imageSize) + ")";
+                return L.F("It is smaller than the image ({0}).", Words.Size(imageSize));
             return null;
         }
 
@@ -268,22 +266,16 @@ namespace Hades.Installer
             if (place == Place.Usb)
             {
                 if (there == 0)
-                    return L.T("Plug in a USB stick or a USB disk. The list updates by itself.",
-                               "Conecta una memoria o un disco USB. La lista se actualiza sola.");
+                    return L.T("Plug in a USB stick or a USB disk. The list updates by itself.");
                 return there == 1
-                    ? L.T("The USB drive that is plugged in cannot be used here: \"Don't see your drive?\" says why.",
-                          "La unidad USB conectada no se puede usar aquí: «¿No aparece tu unidad?» dice por qué.")
-                    : L.T("None of the " + there + " USB drives plugged in can be used here: \"Don't see your drive?\" says why.",
-                          "Ninguna de las " + there + " unidades USB conectadas se puede usar aquí: «¿No aparece tu unidad?» dice por qué.");
+                    ? L.T("The USB drive that is plugged in cannot be used here: \"Don't see your drive?\" says why.")
+                    : L.F("None of the {0} USB drives plugged in can be used here: \"Don't see your drive?\" says why.", there);
             }
             if (there == 0)
-                return L.T("This PC has no internal disk other than the Windows one.",
-                           "Este PC no tiene ningún disco interno que no sea el de Windows.");
+                return L.T("This PC has no internal disk other than the Windows one.");
             return there == 1
-                ? L.T("This PC has one more internal disk, but it is not offered: \"Don't see your disk?\" says why.",
-                      "Este PC tiene otro disco interno, pero no se ofrece: «¿No aparece tu disco?» dice por qué.")
-                : L.T("This PC has " + there + " more internal disks, but none of them is offered: \"Don't see your disk?\" says why.",
-                      "Este PC tiene otros " + there + " discos internos, pero ninguno se ofrece: «¿No aparece tu disco?» dice por qué.");
+                ? L.T("This PC has one more internal disk, but it is not offered: \"Don't see your disk?\" says why.")
+                : L.F("This PC has {0} more internal disks, but none of them is offered: \"Don't see your disk?\" says why.", there);
         }
 
         // ---- changes (administrator)
@@ -292,7 +284,7 @@ namespace Hades.Installer
         {
             using (var search = new ManagementObjectSearcher(Scope, "SELECT * FROM MSFT_Disk WHERE Number = " + number))
                 foreach (ManagementObject d in search.Get()) return d;
-            throw new InvalidOperationException(L.T("The disk is no longer connected.", "El disco ya no está conectado."));
+            throw new InvalidOperationException(L.T("The disk is no longer connected."));
         }
 
         static ManagementObject FindPartition(int disk, int number)
@@ -300,11 +292,11 @@ namespace Hades.Installer
             using (var search = new ManagementObjectSearcher(Scope, "SELECT * FROM MSFT_Partition WHERE DiskNumber = " + disk +
                                                                     " AND PartitionNumber = " + number))
                 foreach (ManagementObject p in search.Get()) return p;
-            throw new InvalidOperationException(L.T("The partition no longer exists.", "La partición ya no existe."));
+            throw new InvalidOperationException(L.T("The partition no longer exists."));
         }
 
-        // what: what Windows was asked to do, to go after "Windows could not"
-        static void Check(ManagementBaseObject result, string what)
+        // failed: the sentence that says what Windows could not do (the code and what Windows said of it go after it)
+        static void Check(ManagementBaseObject result, string failed)
         {
             uint code = Convert.ToUInt32(result["ReturnValue"]);
             if (code == 0) return;
@@ -312,11 +304,10 @@ namespace Hades.Installer
             try
             {
                 var status = result["ExtendedStatus"] as ManagementBaseObject;
-                if (status != null && status["Message"] != null) detail = " " + status["Message"];
+                if (status != null && status["Message"] != null) detail = status["Message"].ToString();
             }
             catch (Exception) { }
-            throw new InvalidOperationException(L.T("Windows could not ", "Windows no pudo ") + what +
-                                                L.T(" (code ", " (código ") + code + ")." + detail);
+            throw new InvalidOperationException(L.Sentences(failed, L.F("Error code: {0}.", code), detail));
         }
 
         // Removes every partition (what Clear-Disk -RemoveData -RemoveOEM does).
@@ -329,7 +320,7 @@ namespace Hades.Installer
                 p["RemoveData"] = true;
                 p["RemoveOEM"] = true;
                 p["ZeroOutEntireDisk"] = false;
-                Check(d.InvokeMethod("Clear", p, null), L.T("delete the partitions of the disk", "borrar las particiones del disco"));
+                Check(d.InvokeMethod("Clear", p, null), L.T("Windows could not delete the partitions of the disk."));
             }
         }
 
@@ -350,7 +341,7 @@ namespace Hades.Installer
             {
                 ManagementBaseObject p = d.GetMethodParameters("Initialize");
                 p["PartitionStyle"] = style;
-                Check(d.InvokeMethod("Initialize", p, null), L.T("prepare the disk", "preparar el disco"));
+                Check(d.InvokeMethod("Initialize", p, null), L.T("Windows could not prepare the disk."));
             }
         }
 
@@ -360,7 +351,7 @@ namespace Hades.Installer
             using (ManagementObject p = FindPartition(disk, partition))
             {
                 ManagementBaseObject r = p.InvokeMethod("GetSupportedSize", null, null);
-                Check(r, L.T("work out how much the partition can be shrunk", "calcular cuánto se puede encoger la partición"));
+                Check(r, L.T("Windows could not work out how much the partition can be shrunk."));
                 least = Convert.ToInt64(r["SizeMin"]);
                 most = Convert.ToInt64(r["SizeMax"]);
             }
@@ -372,7 +363,7 @@ namespace Hades.Installer
             {
                 ManagementBaseObject a = p.GetMethodParameters("Resize");
                 a["Size"] = (ulong)size;
-                Check(p.InvokeMethod("Resize", a, null), L.T("resize the partition", "cambiar el tamaño de la partición"));
+                Check(p.InvokeMethod("Resize", a, null), L.T("Windows could not resize the partition."));
             }
         }
 
@@ -386,7 +377,7 @@ namespace Hades.Installer
                 a["Offset"] = (ulong)offset;
                 a["AssignDriveLetter"] = false;
                 a["GptType"] = gptType;
-                Check(d.InvokeMethod("CreatePartition", a, null), L.T("create a partition", "crear una partición"));
+                Check(d.InvokeMethod("CreatePartition", a, null), L.T("Windows could not create a partition."));
             }
             foreach (DiskInfo d in List())
             {
@@ -394,8 +385,7 @@ namespace Hades.Installer
                 foreach (PartitionInfo p in d.Partitions)
                     if (p.Offset == offset) return p;
             }
-            throw new InvalidOperationException(L.T("The new partition is not where it was asked for.",
-                                                    "La partición creada no aparece donde se pidió."));
+            throw new InvalidOperationException(L.T("The new partition is not where it was asked for."));
         }
 
         // A partition is deleted by its number, and only when the one of that number starts where the one
@@ -406,11 +396,9 @@ namespace Hades.Installer
             {
                 long at = Convert.ToInt64(p["Offset"] ?? -1);
                 if (at != offset)
-                    throw new InvalidOperationException(L.T(
-                        "The partition to delete is not where it was (it starts at " + at + ", not at " + offset + "). It was not deleted.",
-                        "La partición que había que borrar no está donde estaba (empieza en " + at + ", no en " + offset +
-                        "). No se ha borrado."));
-                Check(p.InvokeMethod("DeleteObject", null, null), L.T("delete the partition", "borrar la partición"));
+                    throw new InvalidOperationException(L.F(
+                        "The partition to delete is not where it was (it starts at {0}, not at {1}). It was not deleted.", at, offset));
+                Check(p.InvokeMethod("DeleteObject", null, null), L.T("Windows could not delete the partition."));
             }
         }
 
@@ -426,7 +414,7 @@ namespace Hades.Installer
                 a["AssignDriveLetter"] = true;
                 if (mbr) a["MbrType"] = (ushort)7;
                 else a["GptType"] = BasicType;
-                Check(d.InvokeMethod("CreatePartition", a, null), L.T("create the data partition", "crear la partición de datos"));
+                Check(d.InvokeMethod("CreatePartition", a, null), L.T("Windows could not create the data partition."));
             }
             System.Threading.Thread.Sleep(1500);
             foreach (DiskInfo d in List())
@@ -444,14 +432,13 @@ namespace Hades.Installer
                             f["FileSystemLabel"] = label;
                             f["Full"] = false;
                             f["Force"] = true;
-                            Check(volume.InvokeMethod("Format", f, null), L.T("format the data partition", "formatear la partición de datos"));
+                            Check(volume.InvokeMethod("Format", f, null), L.T("Windows could not format the data partition."));
                             return p.Letter;
                         }
                     }
                 }
             }
-            throw new InvalidOperationException(L.T("The data partition that was just created was not found.",
-                                                    "No se encontró la partición de datos recién creada."));
+            throw new InvalidOperationException(L.T("The data partition that was just created was not found."));
         }
 
         // 0: not encrypted, 1: encrypted or being encrypted, -1: not known
@@ -505,6 +492,23 @@ namespace Hades.Installer
                 return Engine.Ext4Uuid(start);
             }
             catch (Exception) { return null; }
+        }
+
+        // The serial number of the FAT of the system partition of Hades on a disk (Identity.SerialOf), or false.
+        public static bool BootSerial(int disk, PartitionInfo system, out uint serial)
+        {
+            serial = 0;
+            try
+            {
+                var boot = new byte[512];
+                using (FileStream f = Native.OpenDisk(disk, false))
+                {
+                    f.Seek(system.Offset, SeekOrigin.Begin);
+                    if (f.Read(boot, 0, boot.Length) != boot.Length) return false;
+                }
+                return Identity.SerialOf(boot, out serial);
+            }
+            catch (Exception) { return false; }
         }
 
         // Whether the Hades of a disk has its diagnostics turned on: the switch on its system partition
@@ -574,7 +578,7 @@ namespace Hades.Installer
             {
                 ManagementBaseObject a = p.GetMethodParameters("AddAccessPath");
                 a["AccessPath"] = letter + ":";
-                Check(p.InvokeMethod("AddAccessPath", a, null), "give the partition a drive letter");
+                Check(p.InvokeMethod("AddAccessPath", a, null), "Windows could not give the partition a drive letter.");
             }
         }
 #endif
@@ -584,7 +588,7 @@ namespace Hades.Installer
         // as if it had been chosen in the window (it is not opened).
         public static int ListToFile(string file, string image)
         {
-            L.Spanish = false;
+            L.Language = "en";
             using (var w = new StreamWriter(file, false, new UTF8Encoding(false)))
             {
                 Keep keep = Keeping(image);
@@ -780,11 +784,9 @@ namespace Hades.Installer
                 if (!asked || start != offset || size != length)
                 {
                     f.Dispose();
-                    throw new InvalidOperationException(L.T(
-                        "Partition " + partition + " is not where it was expected (it starts at " + start + " and is " + size +
-                        " long; " + offset + " and " + length + " were expected). Nothing was written to it.",
-                        "La partición " + partition + " no está donde se esperaba (empieza en " + start + " y mide " + size +
-                        "; se esperaba " + offset + " y " + length + "). No se ha escrito nada en ella."));
+                    throw new InvalidOperationException(L.F(
+                        "Partition {0} is not where it was expected (it starts at {1} and is {2} long; {3} and {4} were expected). Nothing " +
+                        "was written to it.", partition, start, size, offset, length));
                 }
             }
             finally { Marshal.FreeHGlobal(info); }
@@ -810,11 +812,9 @@ namespace Hades.Installer
             {
                 Log.Line("partition " + disk + "/" + partition + ": not locked (" + lockError + "), left alone");
                 f.Dispose();
-                throw new InvalidOperationException(L.T(
-                    "Windows did not give the installer the Hades system partition of that drive (error " + lockError +
-                    "). Nothing was written. Unplug the drive and plug it in again, or restart the PC, and try again.",
-                    "Windows no ha dado al instalador la partición de sistema de Hades de esa unidad (error " + lockError +
-                    "). No se ha escrito nada. Desconecta la unidad y vuelve a conectarla, o reinicia el PC, y vuelve a intentarlo."));
+                throw new InvalidOperationException(L.F(
+                    "Windows did not give the installer the Hades system partition of that drive (error {0}). Nothing was written. " +
+                    "Unplug the drive and plug it in again, or restart the PC, and try again.", lockError));
             }
             // a partition that Windows is using (a window or a program has it open) is not written over,
             // and its file system is left mounted, unless it was asked to take it
@@ -824,10 +824,7 @@ namespace Hades.Installer
                 f.Dispose();
                 throw new PartitionInUseException(L.T(
                     "Windows is using the Hades system partition of that drive. Close the File Explorer windows and the programs " +
-                    "that have it open (if you have just plugged it in, wait half a minute) and try again. Nothing was written.",
-                    "Windows tiene en uso la partición de sistema de Hades de esa unidad. Cierra las ventanas del Explorador y los " +
-                    "programas que la tengan abierta (si acabas de conectarla, espera medio minuto) y vuelve a intentarlo. No se ha " +
-                    "escrito nada."));
+                    "that have it open (if you have just plugged it in, wait half a minute) and try again. Nothing was written."));
             }
             bool dismounted = DeviceIoControl(f.SafeFileHandle, FsctlDismountVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero);
             int dismountError = Marshal.GetLastWin32Error();
@@ -839,13 +836,10 @@ namespace Hades.Installer
             if (mustLock && !locked && !dismounted)
             {
                 f.Dispose();
-                throw new InvalidOperationException(L.T(
-                    "Windows did not let the installer take the Hades system partition of that drive (error " + dismountError +
-                    "). Nothing was written. Close the programs that use that drive, or restart the PC, and update before opening " +
-                    "anything else.",
-                    "Windows no ha dejado que el instalador tome la partición de sistema de Hades de esa unidad (error " +
-                    dismountError + "). No se ha escrito nada. Cierra los programas que usen esa unidad, o reinicia el PC, y " +
-                    "actualiza antes de abrir nada más."));
+                throw new InvalidOperationException(L.F(
+                    "Windows did not let the installer take the Hades system partition of that drive (error {0}). Nothing was written. " +
+                    "Close the programs that use that drive, or restart the PC, and update before opening anything else.",
+                    dismountError));
             }
             return f;
         }
@@ -876,8 +870,7 @@ namespace Hades.Installer
                 {
                     bool asked = DeviceIoControl(f.SafeFileHandle, IoctlDiskGetPartitionInfoEx, IntPtr.Zero, 0, info, 256, out returned, IntPtr.Zero);
                     if (!asked || Marshal.ReadInt64(info, 8) != p.Offset || Marshal.ReadInt64(info, 16) != p.Size)
-                        throw new InvalidOperationException(L.T("The disk has changed since you chose it. Nothing was written: choose it again.",
-                                                                "El disco ha cambiado desde que lo elegiste. No se ha escrito nada: vuelve a elegirlo."));
+                        throw new InvalidOperationException(L.T("The disk has changed since you chose it. Nothing was written: choose it again."));
                 }
                 finally { Marshal.FreeHGlobal(info); }
                 bool flushed = true;
@@ -903,11 +896,9 @@ namespace Hades.Installer
 
         static InvalidOperationException NotDismounted(PartitionInfo p, int error)
         {
-            return new InvalidOperationException(L.T(
-                "Windows did not let the installer close partition " + p.Letter + ": of that disk before erasing it (error " + error +
-                "). Nothing was written. Close the programs that use that drive, or restart the PC, and try again.",
-                "Windows no ha dejado que el instalador cierre la partición " + p.Letter + ": de ese disco antes de borrarlo (error " +
-                error + "). No se ha escrito nada. Cierra los programas que usen esa unidad, o reinicia el PC, y vuelve a intentarlo."));
+            return new InvalidOperationException(L.F(
+                "Windows did not let the installer close partition {0}: of that disk before erasing it (error {1}). Nothing was " +
+                "written. Close the programs that use that drive, or restart the PC, and try again.", p.Letter, error));
         }
 
         // Whether this PC was started by UEFI (the other way is the BIOS of older PCs)

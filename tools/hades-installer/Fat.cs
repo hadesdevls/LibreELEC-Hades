@@ -531,8 +531,9 @@ namespace Hades.Installer
         {
             SbSystem s = plan.Sb;
             if (s == null || !s.Known)
-                throw new InvalidDataException(L.T("This image cannot start with Secure Boot", "Esta imagen no puede arrancar con Secure Boot") +
-                                               (s != null && s.Why != null ? " (" + s.Why + ")." : "."));
+                throw new InvalidDataException(s != null && s.Why != null
+                    ? L.F("This image cannot start with Secure Boot ({0}).", s.Why)
+                    : L.T("This image cannot start with Secure Boot."));
             string wrong = SbCert.Check(cert, key);
             if (wrong != null) throw new InvalidDataException("the certificate is not the key's: " + wrong);
             var build = new SbBuild();
@@ -558,8 +559,7 @@ namespace Hades.Installer
             List<int> toKernel = Take(table, clusters, need(kernel.Length));
             List<int> toCert = Take(table, clusters, need(cert.Length));
             if (toGrubx == null || toMm == null || toBoot == null || toKernel == null || toCert == null)
-                throw new InvalidDataException(L.T("There is not enough room in the system partition of the image for Secure Boot.",
-                                                   "No hay sitio suficiente en la partición de sistema de la imagen para Secure Boot."));
+                throw new InvalidDataException(L.T("There is not enough room in the system partition of the image for Secure Boot."));
 
             // the directories
             byte[] root = (byte[])s.Root.Clone(), bootDir = (byte[])s.BootDir.Clone();
@@ -570,8 +570,7 @@ namespace Hades.Installer
             byte[] times = Der.Slice(s.BootDir, s.Grub.Offset, s.Grub.Offset + 32);
             int slotGrub = SbDir.FreeSlot(bootDir), slotMm = SbDir.FreeSlot(bootDir, slotGrub), slotCer = SbDir.FreeSlot(root);
             if (slotGrub < 0 || slotMm < 0 || slotCer < 0)
-                throw new InvalidDataException(L.T("There is no room for three more entries in the folders of the image.",
-                                                   "No hay sitio para tres entradas más en las carpetas de la imagen."));
+                throw new InvalidDataException(L.T("There is no room for three more entries in the folders of the image."));
             PutAt(bootDir, slotGrub, SbDir.NewEntry("GRUBX64 EFI", 0x18, times, toGrubx[0], grub.Length));
             PutAt(bootDir, slotMm, SbDir.NewEntry("MMX64   EFI", 0x18, times, toMm[0], s.MmBytes.Length));
             PutAt(root, slotCer, SbDir.NewEntry("HADES-SBCER", 0x00, times, toCert[0], cert.Length));
@@ -603,8 +602,9 @@ namespace Hades.Installer
             {
                 SbSlot slot = SbSlot.Read(DiagFolder.Reader(s.Storage), s.Storage.Length);
                 if (!slot.Valid || !slot.Empty)
-                    throw new InvalidDataException(L.T("The key slot of this image cannot be used", "El hueco de la clave de esta imagen no se puede usar") +
-                                                   (slot.Why != null ? " (" + slot.Why + ")." : "."));
+                    throw new InvalidDataException(slot.Why != null
+                        ? L.F("The key slot of this image cannot be used ({0}).", slot.Why)
+                        : L.T("The key slot of this image cannot be used."));
                 build.Storage.AddRange(slot.Patches(SbSlot.Fill(key.Pem()), plan.Storage.Start));
             }
 

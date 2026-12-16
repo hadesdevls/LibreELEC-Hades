@@ -621,7 +621,7 @@ namespace Hades.Installer
                     Save(form, Path.Combine(directory, "37-download-earlier.png"));
                     form.Pick(0);
                     form.Start();
-                    Pump(delegate { return form.StatusText.Contains(L.T("Downloading:", "Descargando:")); }, 30);
+                    Pump(delegate { return Matches(form.StatusText, L.T("Downloading: {0} of {1}")); }, 30);
                     // (the picture shows a download well under way: the bytes of a gigabyte are not sent here)
                     form.ShowProgress(Channel.Downloading, 431L << 20, 1112539136);
                     Pump(delegate { return true; }, 1);

@@ -464,19 +464,15 @@ namespace Hades.Installer
         static string KeyText(string key)
         {
             string keys = L.T("Common keys: ASUS F8 (laptops Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, Acer F12, " +
-                              "Intel NUC F10. The manual of the PC says it for sure.",
-                              "Teclas habituales: ASUS F8 (portátiles Esc), MSI F11, Gigabyte F12, ASRock F11, Dell F12, HP F9, Lenovo F12, " +
-                              "Acer F12, Intel NUC F10. El manual del PC lo dice con seguridad.");
+                              "Intel NUC F10. The manual of the PC says it for sure.");
             if (key == null)
-                return L.T("Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive " +
-                           "with LibreELEC Hades. ", "Reinicia el PC y, en cuanto salga su logotipo, pulsa la tecla de su menú de " +
-                           "arranque; después elige la unidad con LibreELEC Hades. ") + keys;
-            return L.T("Restart the PC and, as soon as its logo shows, press " + key + " (the key of the boot menu of this PC); then " +
-                       "choose the drive with LibreELEC Hades. ", "Reinicia el PC y, en cuanto salga su logotipo, pulsa " + key +
-                       " (la tecla del menú de arranque de este PC); después elige la unidad con LibreELEC Hades. ") + keys;
+                return L.Sentences(L.T("Restart the PC and, as soon as its logo shows, press the key of its boot menu; then choose the drive " +
+                                       "with LibreELEC Hades."), keys);
+            return L.Sentences(L.F("Restart the PC and, as soon as its logo shows, press {0} (the key of the boot menu of this PC); then " +
+                                   "choose the drive with LibreELEC Hades.", key), keys);
         }
 
-        public static string Title { get { return L.T("Restart into LibreELEC Hades", "Reiniciar en LibreELEC Hades"); } }
+        public static string Title { get { return L.T("Restart into LibreELEC Hades"); } }
 
         // What the window says for an outcome. why: what Windows said, for CannotRead.
         public static string Text(Outcome outcome, Found chosen, List<Found> all, string key, string why, bool shortcutRun)
@@ -486,50 +482,36 @@ namespace Hades.Installer
                 case Outcome.Ready:
                     {
                         var sb = new StringBuilder();
-                        sb.Append(L.T("The PC restarts and starts LibreELEC Hades from:\r\n", "El PC se reinicia y arranca LibreELEC Hades desde:\r\n"));
-                        sb.Append("    ").Append(chosen.Hades.Shown).Append("\r\n");
-                        sb.Append(L.T("    entry “", "    entrada «")).Append(chosen.Entry.Description).Append(L.T("” of the boot menu of the PC\r\n\r\n",
-                                                                                                                   "» del menú de arranque del PC\r\n\r\n"));
+                        sb.Append(L.T("The PC restarts and starts LibreELEC Hades from:"));
+                        sb.Append("\r\n    ").Append(chosen.Hades.Shown).Append("\r\n    ");
+                        sb.Append(L.F("entry “{0}” of the boot menu of the PC",
+                                      chosen.Entry.Description)).Append("\r\n\r\n");
                         if (all != null && all.Count > 1)
                             sb.Append(L.T("More than one drive has LibreELEC Hades: the one that comes first in the boot order of the PC is " +
-                                          "used. Unplug the other one to use that one instead.\r\n\r\n",
-                                          "Hay más de una unidad con LibreELEC Hades: se usa la primera en el orden de arranque del PC. " +
-                                          "Desconecta la otra para usar esa.\r\n\r\n"));
+                                          "used. Unplug the other one to use that one instead.")).Append("\r\n\r\n");
                         sb.Append(L.T("Only for that start: the next time the PC starts, Windows starts as always. Nothing else of the PC is " +
-                                      "changed.\r\n\r\n", "Solo para ese arranque: la próxima vez que el PC arranque, arrancará Windows como " +
-                                      "siempre. No se cambia nada más del PC.\r\n\r\n"));
+                                      "changed.")).Append("\r\n\r\n");
                         sb.Append(L.T("Save your work first: Windows closes your programs to restart. If it does not restart, nothing is " +
-                                      "left set.", "Guarda antes tu trabajo: Windows cierra tus programas para reiniciar. Si no se reinicia, " +
-                                      "no queda nada cambiado."));
+                                      "left set."));
                         return sb.ToString();
                     }
                 case Outcome.NotUefi:
-                    return L.T("This PC starts Windows in the old way (BIOS, not UEFI), so Windows cannot choose what it starts next.\r\n\r\n",
-                               "Este PC arranca Windows a la manera antigua (BIOS, no UEFI), así que Windows no puede elegir qué arranca " +
-                               "la próxima vez.\r\n\r\n") + KeyText(key);
+                    return L.Paragraphs(L.T("This PC starts Windows in the old way (BIOS, not UEFI), so Windows cannot choose what it starts next."), KeyText(key));
                 case Outcome.CannotRead:
-                    return L.T("Windows did not let this program read the boot settings of the PC" + (why != null ? " (" + why + ")" : "") +
-                               ". Nothing was changed.\r\n\r\n", "Windows no ha dejado que este programa lea la configuración de " +
-                               "arranque del PC" + (why != null ? " (" + why + ")" : "") + ". No se ha cambiado nada.\r\n\r\n") + KeyText(key);
+                    return L.Paragraphs(why != null
+                                            ? L.F("Windows did not let this program read the boot settings of the PC ({0}). Nothing was changed.", why)
+                                            : L.T("Windows did not let this program read the boot settings of the PC. Nothing was changed."), KeyText(key));
                 case Outcome.NoHades:
                     return L.T("No drive with LibreELEC Hades is connected to this PC. Plug in the drive with LibreELEC Hades and try " +
-                               "again.", "No hay ninguna unidad con LibreELEC Hades conectada a este PC. Conecta la unidad con LibreELEC " +
-                               "Hades y vuelve a intentarlo.");
+                               "again.");
                 case Outcome.TurnedOff:
-                    return L.T("The boot menu of the PC has the drive with LibreELEC Hades (" + chosen.Hades.Shown + ", entry “" +
-                               chosen.Entry.Description + "”), but it is turned off in the settings of the PC (its BIOS). Nothing was " +
-                               "changed: this program does not change those settings.\r\n\r\n",
-                               "El menú de arranque del PC tiene la unidad con LibreELEC Hades (" + chosen.Hades.Shown + ", entrada «" +
-                               chosen.Entry.Description + "»), pero está desactivada en la configuración del PC (su BIOS). No se ha " +
-                               "cambiado nada: este programa no cambia esa configuración.\r\n\r\n") + KeyText(key);
+                    return L.Paragraphs(L.F("The boot menu of the PC has the drive with LibreELEC Hades ({0}, entry “{1}”), but it is turned " +
+                                            "off in the settings of the PC (its BIOS). Nothing was changed: this program does not change those " +
+                                            "settings.", chosen.Hades.Shown, chosen.Entry.Description), KeyText(key));
                 default:
-                    return L.T("The PC does not list the drive with LibreELEC Hades in its boot menu right now. Many PCs list a USB " +
-                               "drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: " +
-                               "leave the drive plugged in, restart Windows once, and try again from here. Nothing was changed.\r\n\r\n",
-                               "El PC no tiene ahora la unidad con LibreELEC Hades en su menú de arranque. Muchos PC solo incluyen una " +
-                               "unidad USB si estaba conectada cuando arrancaron, y una actualización de la BIOS puede vaciar la lista: " +
-                               "deja la unidad conectada, reinicia Windows una vez y vuelve a intentarlo desde aquí. No se ha cambiado " +
-                               "nada.\r\n\r\n") + KeyText(key);
+                    return L.Paragraphs(L.T("The PC does not list the drive with LibreELEC Hades in its boot menu right now. Many PCs list a USB " +
+                                            "drive only if it was plugged in when the PC started, and an update of the BIOS can clear the list: " +
+                                            "leave the drive plugged in, restart Windows once, and try again from here. Nothing was changed."), KeyText(key));
             }
         }
 
@@ -686,36 +668,22 @@ namespace Hades.Installer
         {
             if (after != After.Gone && after != After.Passed && after != After.Pending) return null;
             string when = a.Utc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
-            var sb = new StringBuilder();
-            sb.Append(L.T("The last time the PC was restarted into LibreELEC Hades from here (" + when + "), it started Windows again: " +
-                          "LibreELEC Hades did not start from " + a.Drive + ".\r\n\r\n",
-                          "La última vez que el PC se reinició en LibreELEC Hades desde aquí (" + when + "), volvió a arrancar Windows: " +
-                          "LibreELEC Hades no arrancó desde " + a.Drive + ".\r\n\r\n"));
+            string first = L.F("The last time the PC was restarted into LibreELEC Hades from here ({0}), it started Windows again: " +
+                               "LibreELEC Hades did not start from {1}.", when, a.Drive);
+            string then;
             if (after == After.Gone)
-                sb.Append(L.T("When the PC started, it did not find that drive: its boot menu no longer lists it (entry “" + a.Description +
-                              "”). Some USB drives are not ready in time when the PC starts. Restart into LibreELEC Hades from here again; " +
-                              "if it happens again, use the boot menu of the PC.\r\n\r\n",
-                              "Cuando el PC arrancó, no encontró esa unidad: su menú de arranque ya no la incluye (entrada «" + a.Description +
-                              "»). Algunas unidades USB no están listas a tiempo cuando el PC arranca. Vuelve a reiniciar en LibreELEC Hades " +
-                              "desde aquí; si vuelve a pasar, usa el menú de arranque del PC.\r\n\r\n"));
+                then = L.F("When the PC started, it did not find that drive: its boot menu no longer lists it (entry “{0}”). Some USB " +
+                           "drives are not ready in time when the PC starts. Restart into LibreELEC Hades from here again; if it happens " +
+                           "again, use the boot menu of the PC.", a.Description);
             else if (after == After.Pending)
-                sb.Append(L.T("The PC did not use what was set: it still has LibreELEC Hades (entry “" + a.Description + "”) for its next " +
-                              "start, so the next restart may start it.\r\n\r\n",
-                              "El PC no usó lo que se le indicó: sigue teniendo LibreELEC Hades (entrada «" + a.Description + "») para su " +
-                              "próximo arranque, así que el próximo reinicio puede arrancarlo.\r\n\r\n"));
+                then = L.F("The PC did not use what was set: it still has LibreELEC Hades (entry “{0}”) for its next start, so the next " +
+                           "restart may start it.", a.Description);
             else
-            {
-                sb.Append(L.T("The PC still lists the drive (entry “" + a.Description + "”), but it went on to Windows: it could not start " +
-                              "the drive, or LibreELEC Hades stopped before it had started.",
-                              "El PC sigue teniendo la unidad (entrada «" + a.Description + "»), pero siguió con Windows: no pudo arrancar " +
-                              "la unidad, o LibreELEC Hades se detuvo antes de llegar a arrancar."));
-                if (secureBoot)
-                    sb.Append(L.T(" Secure Boot is on in this PC: the PC starts LibreELEC Hades with it only when it was installed with " +
-                                  "Secure Boot for this PC.", " Secure Boot está activado en este PC: el PC solo arranca LibreELEC Hades " +
-                                  "con él cuando se instaló con Secure Boot para este PC."));
-                sb.Append("\r\n\r\n");
-            }
-            return sb.ToString() + KeyText(key);
+                then = L.Sentences(L.F("The PC still lists the drive (entry “{0}”), but it went on to Windows: it could not start the drive, " +
+                                       "or LibreELEC Hades stopped before it had started.", a.Description),
+                                   secureBoot ? L.T("Secure Boot is on in this PC: the PC starts LibreELEC Hades with it only when it was " +
+                                                    "installed with Secure Boot for this PC.") : "");
+            return L.Paragraphs(first, then, KeyText(key));
         }
 
         [DllImport("kernel32.dll")]
@@ -805,7 +773,7 @@ namespace Hades.Installer
             get
             {
                 return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-                                    L.T("Restart into LibreELEC Hades.lnk", "Reiniciar en LibreELEC Hades.lnk"));
+                                    L.T("Restart into LibreELEC Hades.lnk"));
             }
         }
 
@@ -815,8 +783,8 @@ namespace Hades.Installer
         // What a box for the shortcut says, in the window and in the question
         public static string ShortcutText(bool made)
         {
-            return made ? L.T("The desktop has a shortcut for this already", "El escritorio ya tiene un acceso directo para esto")
-                        : L.T("Also put a shortcut for this on the desktop", "Poner también un acceso directo en el escritorio");
+            return made ? L.T("The desktop has a shortcut for this already")
+                        : L.T("Also put a shortcut for this on the desktop");
         }
 
         [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
@@ -855,8 +823,7 @@ namespace Hades.Installer
                 link.SetPath(program);
                 link.SetArguments(Switch);
                 link.SetWorkingDirectory(Path.GetDirectoryName(program));
-                link.SetDescription(L.T("Restarts the PC into LibreELEC Hades, once (asks for administrator rights)",
-                                        "Reinicia el PC en LibreELEC Hades, una vez (pide permiso de administrador)"));
+                link.SetDescription(L.T("Restarts the PC into LibreELEC Hades, once (asks for administrator rights)"));
                 link.SetIconLocation(program, 0);
                 ((IPersistFile)link).Save(path, true);
                 Marshal.ReleaseComObject(link);
@@ -920,9 +887,8 @@ namespace Hades.Installer
                 if (!SetNext(chosen.Entry.Number, out notSet))
                 {
                     Log.Line("restart into Hades: BootNext=" + chosen.Entry.Number.ToString("X4") + " not set: " + notSet);
-                    Say(owner, L.T("The PC did not take it (" + notSet + "). Nothing was changed, and the PC is not restarted.\r\n\r\n",
-                                   "El PC no lo ha aceptado (" + notSet + "). No se ha cambiado nada, y el PC no se reinicia.\r\n\r\n") +
-                               KeyText(key));
+                    Say(owner, L.Paragraphs(L.F("The PC did not take it ({0}). Nothing was changed, and the PC is not restarted.", notSet),
+                                            KeyText(key)));
                     return shortcutWanted;
                 }
                 Log.Line("restart into Hades: BootNext=" + chosen.Entry.Number.ToString("X4") + " set and read back; restarting");
@@ -935,9 +901,8 @@ namespace Hades.Installer
                     string noted = AttemptPath();
                     if (noted != null && File.Exists(noted)) ForgetAttempt(noted);
                     Log.Line("restart into Hades: Windows did not restart: " + notRestarted);
-                    Say(owner, L.T("Windows did not restart (" + notRestarted + "). Nothing is left set: restart from here again when " +
-                                   "you want.", "Windows no se ha reiniciado (" + notRestarted + "). No queda nada cambiado: vuelve a " +
-                                   "reiniciar desde aquí cuando quieras."));
+                    Say(owner, L.F("Windows did not restart ({0}). Nothing is left set: restart from here again when you want.",
+                                   notRestarted));
                 }
             }
             return shortcutWanted;
@@ -989,8 +954,7 @@ namespace Hades.Installer
                 }
                 catch (Win32Exception)
                 {
-                    MessageBox.Show(L.T("Restarting into LibreELEC Hades needs the administrator permission that Windows has just asked for.",
-                                        "Para reiniciar en LibreELEC Hades hace falta el permiso de administrador que Windows acaba de pedir."),
+                    MessageBox.Show(L.T("Restarting into LibreELEC Hades needs the administrator permission that Windows has just asked for."),
                                     Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
                 return 0;
@@ -1081,8 +1045,7 @@ namespace Hades.Installer
                 shortcut.Enabled = !made;
                 shortcut.SetBounds(Ui.S(22), y + Ui.S(12), Ui.S(inner), Ui.S(26));
                 y += Ui.S(12 + 26);
-                where.Text = L.T("It opens this program from " + folder + ": keep that folder where it is.",
-                                 "Abre este programa desde " + folder + ": deja esa carpeta donde está.");
+                where.Text = L.F("It opens this program from {0}: keep that folder where it is.", folder);
                 where.Font = Ui.F(12f);
                 where.ForeColor = Ui.Soft;
                 int tall = TextRenderer.MeasureText(where.Text, where.Font, new Size(Ui.S(inner - 30), 0), TextFormatFlags.WordBreak).Height;
@@ -1092,12 +1055,12 @@ namespace Hades.Installer
             where.Visible = offerShortcut;
             y += Ui.S(18);
             ClientSize = new Size(Ui.S(width), y + Ui.S(40 + 22));
-            ok.Text = ready ? L.T("Restart now", "Reiniciar ahora") : L.T("OK", "Aceptar");
+            ok.Text = ready ? L.T("Restart now") : L.T("OK");
             ok.DialogResult = DialogResult.OK;
             ok.Font = Ui.F(14f, "semi");
             ok.BackColor = Ui.Primary;
             ok.ForeColor = Ui.PrimaryText;
-            cancel.Text = L.T("Cancel", "Cancelar");
+            cancel.Text = L.T("Cancel");
             cancel.DialogResult = DialogResult.Cancel;
             cancel.Font = Ui.F(14f);
             cancel.Outline = true;
@@ -1132,7 +1095,7 @@ namespace Hades.Installer
             Graphics g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             Ui.DrawMark(g, Ui.Sf(36), top.Height / 2f, Ui.Sf(11), Ui.Disc, true, false);
-            TextRenderer.DrawText(g, FirmwareBoot.Title, Ui.F(17f, "semi"), new Rectangle(Ui.S(64), 0, top.Width - Ui.S(80), top.Height), Color.White,
+            Ui.Draw(g, FirmwareBoot.Title, Ui.F(17f, "semi"), new Rectangle(Ui.S(64), 0, top.Width - Ui.S(80), top.Height), Color.White,
                                   TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
 

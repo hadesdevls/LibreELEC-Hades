@@ -64,6 +64,8 @@ namespace Hades.Installer
         // is read through, everything that the change needs (Sb; Sb.Known says whether it is all there and as it has to be).
         public int SecureState;
         public SbSystem Sb;
+        // The identifiers of the image that a disk gets its own of (Identity): what the scan found of them
+        public IdScan Id = new IdScan();
     }
 
     sealed class WriteResult
@@ -151,7 +153,7 @@ namespace Hades.Installer
             using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 if (!IsGzip(path)) return f.Length;
-                if (f.Length < 18) throw new InvalidDataException(L.T("The image file is incomplete.", "El archivo de imagen está incompleto."));
+                if (f.Length < 18) throw new InvalidDataException(L.T("The image file is incomplete."));
                 var tail = new byte[4];
                 f.Seek(-4, SeekOrigin.End);
                 f.Read(tail, 0, 4);
@@ -257,30 +259,26 @@ namespace Hades.Installer
         static Gpt ReadGpt(byte[] buffer, int headerAt)
         {
             if (Encoding.ASCII.GetString(buffer, headerAt, 8) != "EFI PART")
-                throw new InvalidDataException(L.T("The image does not have the partition table of a Hades image.",
-                                                   "La imagen no tiene la tabla de particiones de una imagen de Hades."));
+                throw new InvalidDataException(L.T("The image does not have the partition table of a Hades image."));
             var g = new Gpt();
             g.Header = new byte[Sector];
             Buffer.BlockCopy(buffer, headerAt, g.Header, 0, Sector);
             int size = BitConverter.ToInt32(buffer, headerAt + 12);
             if (size < 92 || size > Sector)
-                throw new InvalidDataException(L.T("The partition table of the image is not valid.",
-                                                   "La tabla de particiones de la imagen no es válida."));
+                throw new InvalidDataException(L.T("The partition table of the image is not valid."));
             var check = new byte[size];
             Buffer.BlockCopy(buffer, headerAt, check, 0, size);
             uint stored = BitConverter.ToUInt32(check, 16);
             check[16] = check[17] = check[18] = check[19] = 0;
             if (Crc32.Of(check, 0, size) != stored)
-                throw new InvalidDataException(L.T("The partition table of the image is damaged.",
-                                                   "La tabla de particiones de la imagen está dañada."));
+                throw new InvalidDataException(L.T("The partition table of the image is damaged."));
             g.MyLba = BitConverter.ToInt64(buffer, headerAt + 24);
             g.AlternateLba = BitConverter.ToInt64(buffer, headerAt + 32);
             g.EntriesLba = BitConverter.ToInt64(buffer, headerAt + 72);
             g.Count = BitConverter.ToInt32(buffer, headerAt + 80);
             g.EntrySize = BitConverter.ToInt32(buffer, headerAt + 84);
             if (g.Count < 2 || g.Count > 256 || g.EntrySize != 128)
-                throw new InvalidDataException(L.T("The partition table of the image is not that of a Hades image.",
-                                                   "La tabla de particiones de la imagen no es la de una imagen de Hades."));
+                throw new InvalidDataException(L.T("The partition table of the image is not that of a Hades image."));
             return g;
         }
 
@@ -314,29 +312,25 @@ namespace Hades.Installer
             plan.Path = path;
             plan.Size = ImageSize(path);
             if (plan.Size <= 2 * Head)
-                throw new InvalidDataException(L.T("The image is too small to be a Hades image.",
-                                                   "La imagen es demasiado pequeña para ser una imagen de Hades."));
+                throw new InvalidDataException(L.T("The image is too small to be a Hades image."));
             if (plan.Size % Sector != 0)
-                throw new InvalidDataException(L.T("The size of the image is not a multiple of 512 bytes.",
-                                                   "El tamaño de la imagen no es múltiplo de 512 bytes."));
+                throw new InvalidDataException(L.T("The size of the image is not a multiple of 512 bytes."));
             using (Stream source = Open(path))
             {
                 plan.Head = new byte[Head];
                 if (Fill(source, plan.Head, Head) != Head)
-                    throw new InvalidDataException(L.T("The image is incomplete.", "La imagen está incompleta."));
+                    throw new InvalidDataException(L.T("The image is incomplete."));
                 Gpt gpt = ReadGpt(plan.Head, Sector);
                 long entriesAt = gpt.EntriesLba * Sector;
                 if (entriesAt + gpt.Count * 128 > Head)
-                    throw new InvalidDataException(L.T("The partition table of the image does not fit where it is expected.",
-                                                       "La tabla de particiones de la imagen no cabe donde se espera."));
+                    throw new InvalidDataException(L.T("The partition table of the image does not fit where it is expected."));
                 var entries = new byte[gpt.Count * 128];
                 Buffer.BlockCopy(plan.Head, (int)entriesAt, entries, 0, entries.Length);
                 plan.System = Part(entries, 0);
                 plan.Storage = Part(entries, 1);
                 if (plan.System.Start < Head || plan.System.Size < 64L * Head || plan.Storage.Start < plan.System.End ||
                     plan.Storage.Size < Head || plan.Storage.End > plan.Size || plan.Storage.Type != LinuxData)
-                    throw new InvalidDataException(L.T("The partitions of the image are not those of a Hades image.",
-                                                       "Las particiones de la imagen no son las de una imagen de Hades."));
+                    throw new InvalidDataException(L.T("The partitions of the image are not those of a Hades image."));
                 plan.SwitchOffset = FindSwitch(path, plan.System, out plan.SwitchOn);
                 if (!scan) return plan;
 
@@ -345,12 +339,13 @@ namespace Hades.Installer
                 byte[] names = Encoding.ASCII.GetBytes(DiskUuid);
                 byte[] choices = Encoding.ASCII.GetBytes(BootMenus.Feature);
                 // (what is carried over to the next chunk: the longest string looked for, with what is read after it)
-                int keep = Math.Max(Math.Max(Math.Max(hide.Length, others.Length), names.Length + UuidLength),
+                int keep = Math.Max(Math.Max(Math.Max(hide.Length, others.Length), Math.Max(names.Length + UuidLength, Identity.Longest)),
                                     Math.Max(choices.Length, BootMenus.SayLine.Length + BootMenus.SayWords + 1)) - 1;
                 var buffer = new byte[keep + Chunk];
                 var secure = new SbCollector(plan, false);
                 var super = new byte[2048]; // the start of the storage partition
                 plan.Tail = new byte[TailSize];
+                Identity.StartScan(plan);
                 int carried = 0;
                 long done = Head; // offset in the image of buffer[carried]
                 int read;
@@ -379,6 +374,7 @@ namespace Hades.Installer
                             if (bufferStart + at >= plan.System.Start && bufferStart + at < plan.System.End)
                                 plan.HasBootChoices = true;
                         BootMenus.Scan(plan, buffer, have, bufferStart);
+                        Identity.Find(plan, buffer, have, bufferStart);
                         foreach (int at in Find(buffer, have, names))
                         {
                             int uuidAt = at + names.Length;
@@ -401,6 +397,7 @@ namespace Hades.Installer
                             Buffer.BlockCopy(buffer, carried + (int)(from - done), super, (int)(from - plan.Storage.Start), (int)(to - from));
                     }
                     secure.Feed(done, buffer, carried, read);
+                    Identity.Take(plan, done, buffer, carried, read);
                     done += read;
                     // the last bytes of the image, whatever the chunks were: only what is new in this buffer
                     if (read >= TailSize) Buffer.BlockCopy(buffer, have - TailSize, plan.Tail, 0, TailSize);
@@ -423,6 +420,7 @@ namespace Hades.Installer
                     plan.WaitValues[0][0] == plan.WaitValues[1][0] && plan.WaitValues[1][0] == plan.WaitValues[2][0])
                     plan.BootWait = plan.WaitValues[0][0];
                 plan.StorageUuidInFs = Ext4Uuid(super);
+                Identity.EndScan(plan);
                 secure.Finish();
                 plan.Sb = secure.S;
                 plan.SecureState = secure.S.Known || secure.S.HasSecureDir ? 1 : 2;
@@ -433,8 +431,7 @@ namespace Hades.Installer
 
         static string Incomplete(long has, long declared)
         {
-            return L.T("The image is incomplete: it has " + has + " of " + declared + " bytes.",
-                       "La imagen está incompleta: tiene " + has + " bytes de " + declared + ".");
+            return L.F("The image is incomplete: it has {0} of {1} bytes.", has, declared);
         }
 
         static int Fill(Stream source, byte[] buffer, int offset, int count)
@@ -500,15 +497,12 @@ namespace Hades.Installer
         {
             if (!plan.Scanned) throw new InvalidOperationException("The image was not scanned.");
             if (!IsUuid(existing))
-                throw new InvalidOperationException(L.T("The Hades storage on that disk is not recognized.",
-                                                        "El almacenamiento de Hades de ese disco no se reconoce."));
+                throw new InvalidOperationException(L.T("The Hades storage on that disk is not recognized."));
             // two menus, two entries each that use the storage
             if (plan.StorageUuidOffsets.Count != 4 || !IsUuid(plan.StorageUuid) || plan.StorageUuid != plan.StorageUuidInFs)
-                throw new InvalidDataException(L.T(
-                    "The boot menus of this image are not the ones this installer knows (" + plan.StorageUuidOffsets.Count +
-                    " entries that name the storage, 4 were expected). It cannot be used to update.",
-                    "Los menús de arranque de esta imagen no son los que este instalador conoce (" + plan.StorageUuidOffsets.Count +
-                    " entradas que nombran el almacenamiento, se esperaban 4). No se puede actualizar con ella."));
+                throw new InvalidDataException(L.F(
+                    "The boot menus of this image are not the ones this installer knows ({0} entries that name the storage, 4 were " +
+                    "expected). It cannot be used to update.", plan.StorageUuidOffsets.Count));
             var patches = new List<Patch>();
             foreach (long at in plan.StorageUuidOffsets) patches.Add(Make(at, Encoding.ASCII.GetBytes(existing)));
             return patches;
@@ -652,7 +646,7 @@ namespace Hades.Installer
             {
                 Skip(source, plan.System.Start);
                 var bytes = new byte[count];
-                if (Fill(source, bytes, count) != count) throw new InvalidDataException(L.T("The image is incomplete.", "La imagen está incompleta."));
+                if (Fill(source, bytes, count) != count) throw new InvalidDataException(L.T("The image is incomplete."));
                 return bytes;
             }
         }
@@ -663,9 +657,8 @@ namespace Hades.Installer
         {
             if (plan.SwitchOffset < 0)
                 throw new InvalidDataException(plan.SwitchOn
-                    ? L.T("This Hades image has its diagnostics on already.", "Esta imagen de Hades ya tiene el diagnóstico encendido.")
-                    : L.T("This Hades image has no diagnostics to turn on. A more recent one is needed.",
-                          "Esta imagen de Hades no tiene diagnóstico que encender. Hace falta una más reciente."));
+                    ? L.T("This Hades image has its diagnostics on already.")
+                    : L.T("This Hades image has no diagnostics to turn on. A more recent one is needed."));
             return Make(plan.SwitchOffset, Encoding.ASCII.GetBytes(SwitchOn));
         }
 
@@ -708,13 +701,21 @@ namespace Hades.Installer
         // secure: the change for Secure Boot (SecureBoot.Build): shim, GRUB and the kernel signed, and the key slot. It writes the entries of KERNEL
         // and of the certificate in the root directory, and the switch of the diagnostics another one: they do not cover the same bytes, but if they
         // ever did the later patch wins, and the switch is the one that goes later.
+        // ids: the identifiers that the disk gets (Identity): the GUIDs of its partition table (table), the serial number of its boot partition
+        // and, with no storage that the disk has already, the UUID of its storage; null: those of the image.
         public static List<Patch> Patches(ImagePlan plan, bool inside, bool table, string storage, bool diagnostics,
-                                          BootChoices boot = null, SbBuild secure = null)
+                                          BootChoices boot = null, SbBuild secure = null, Ids ids = null)
         {
             var patches = new List<Patch>();
             if (storage != null) patches.AddRange(KeepStorage(plan, storage));
+            else if (ids != null && ids.StorageFs != null)
+            {
+                patches.AddRange(KeepStorage(plan, ids.StorageFs));
+                patches.AddRange(Identity.StoragePatches(plan, ids.StorageFs));
+            }
+            if (ids != null && ids.HasSerial) patches.AddRange(Identity.SerialPatches(plan, ids.Serial));
             if (inside) patches.AddRange(ForInternalDisk(plan));
-            if (inside && table) patches.AddRange(SystemAsEfi(plan));
+            if (table && (inside || (ids != null && ids.Disk != Guid.Empty))) patches.AddRange(Table(plan, inside, ids));
             if (secure != null)
             {
                 patches.AddRange(secure.System);
@@ -741,11 +742,9 @@ namespace Hades.Installer
             if (!plan.Scanned) throw new InvalidOperationException("The image was not scanned.");
             // two menus (GRUB and syslinux), two entries each
             if (plan.HideOffsets.Count != 4)
-                throw new InvalidDataException(L.T(
-                    "The boot menus of this image are not the ones this installer knows (" + plan.HideOffsets.Count +
-                    " entries that hide the internal disks, 4 were expected). It cannot be used to install on an internal disk.",
-                    "Los menús de arranque de esta imagen no son los que este instalador conoce (" + plan.HideOffsets.Count +
-                    " entradas que ocultan los discos internos, se esperaban 4). No se puede instalar en un disco interno con ella."));
+                throw new InvalidDataException(L.F(
+                    "The boot menus of this image are not the ones this installer knows ({0} entries that hide the internal disks, 4 " +
+                    "were expected). It cannot be used to install on an internal disk.", plan.HideOffsets.Count));
             var patches = new List<Patch>();
             string put = (plan.HidesOtherDisks ? HideOthers : "").PadRight(HideInternal.Length);
             foreach (long at in plan.HideOffsets) patches.Add(Make(at, Encoding.ASCII.GetBytes(put)));
@@ -754,25 +753,34 @@ namespace Hades.Installer
 
         // The system partition marked as an EFI system partition, in both copies of the partition table:
         // the firmware of a PC looks for its boot loader there on a fixed disk.
-        public static List<Patch> SystemAsEfi(ImagePlan plan)
+        public static List<Patch> SystemAsEfi(ImagePlan plan) { return Table(plan, true, null); }
+
+        // The partition table of the image with what changes on the disk, in both of its copies, their checksums made again: the
+        // system partition as an EFI system partition (efi), and the GUIDs of the disk and of the two partitions (ids, where it has them)
+        public static List<Patch> Table(ImagePlan plan, bool efi, Ids ids)
         {
             if (!plan.Scanned) throw new InvalidOperationException("The image was not scanned.");
             Gpt primary = ReadGpt(plan.Head, Sector);
             long tailStart = plan.Size - TailSize;
             long backupAt = primary.AlternateLba * Sector - tailStart;
             if (backupAt < 0 || backupAt + Sector > TailSize)
-                throw new InvalidDataException(L.T("The backup copy of the partition table is not at the end of the image.",
-                                                   "La copia de la tabla de particiones no está al final de la imagen."));
+                throw new InvalidDataException(L.T("The backup copy of the partition table is not at the end of the image."));
             Gpt backup = ReadGpt(plan.Tail, (int)backupAt);
             var entries = new byte[primary.Count * 128];
             Buffer.BlockCopy(plan.Head, (int)(primary.EntriesLba * Sector), entries, 0, entries.Length);
-            Buffer.BlockCopy(EfiSystem.ToByteArray(), 0, entries, 0, 16);
+            if (efi) Buffer.BlockCopy(EfiSystem.ToByteArray(), 0, entries, 0, 16);
+            if (ids != null && ids.Disk != Guid.Empty)
+            {
+                Buffer.BlockCopy(ids.Disk.ToByteArray(), 0, primary.Header, 56, 16);
+                Buffer.BlockCopy(ids.Disk.ToByteArray(), 0, backup.Header, 56, 16);
+                Buffer.BlockCopy(ids.System.ToByteArray(), 0, entries, plan.System.Index * 128 + 16, 16);
+                Buffer.BlockCopy(ids.Storage.ToByteArray(), 0, entries, plan.Storage.Index * 128 + 16, 16);
+            }
             SetHeaderCrcs(primary.Header, entries);
             SetHeaderCrcs(backup.Header, entries);
             long backupEntries = backup.EntriesLba * Sector;
             if (backupEntries < tailStart || backupEntries + entries.Length > plan.Size)
-                throw new InvalidDataException(L.T("The backup copy of the partition table is not where it is expected.",
-                                                   "La copia de la tabla de particiones no está donde se espera."));
+                throw new InvalidDataException(L.T("The backup copy of the partition table is not where it is expected."));
             var patches = new List<Patch>();
             patches.Add(Make(primary.EntriesLba * Sector, entries));
             patches.Add(Make(Sector, primary.Header));
@@ -834,7 +842,7 @@ namespace Hades.Installer
                 if (t.Length < Head || t.Length % Sector != 0 || t.From % Sector != 0 || t.From < 0 || t.From + t.Length > plan.Size)
                     throw new InvalidOperationException("The part of the image to write is not valid.");
                 if (t.Length > t.Capacity)
-                    throw new InvalidOperationException(L.T("The image does not fit on the destination.", "La imagen no cabe en el destino."));
+                    throw new InvalidOperationException(L.T("The image does not fit on the destination."));
                 t.First = new byte[Head];
                 total += t.Length;
             }
@@ -848,8 +856,7 @@ namespace Hades.Installer
                 {
                     if (cancelled != null && cancelled()) throw new OperationCanceledException();
                     if (read % Sector != 0 || offset + read > plan.Size)
-                        throw new InvalidDataException(L.T("The image is not the size that it says it is.",
-                                                           "La imagen no tiene el tamaño que declara."));
+                        throw new InvalidDataException(L.T("The image is not the size that it says it is."));
                     Apply(patches, buffer, offset, read);
                     foreach (Target t in targets)
                     {
@@ -914,7 +921,7 @@ namespace Hades.Installer
                     int want = (int)Math.Min(buffer.Length, left);
                     int read = Fill(target, buffer, want);
                     if (read != want)
-                        throw new IOException(L.T("Not everything that was written could be read back.", "No se pudo releer todo lo escrito."));
+                        throw new IOException(L.T("Not everything that was written could be read back."));
                     sha.TransformBlock(buffer, 0, read, null, 0);
                     left -= read;
                     if (progress != null) progress(Verifying, length - left, length);
