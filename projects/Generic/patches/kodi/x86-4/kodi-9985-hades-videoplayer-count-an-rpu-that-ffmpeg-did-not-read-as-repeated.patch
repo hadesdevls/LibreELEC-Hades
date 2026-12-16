@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:39:40 +0000
+Subject: [PATCH] [Hades][VideoPlayer] Count an RPU that FFmpeg did not read as
+ repeated
+
+FFmpeg's RPU parser reads only RPUs of type 2, the only type Dolby
+Vision defines. An RPU of another type is passed over with a warning
+and no error (ff_dovi_rpu_parse()), and the HEVC decoder then attaches
+it as coded (AV_FRAME_DATA_DOVI_RPU_BUFFER) together with the metadata
+of the last RPU it did read. Kodi took the coded RPU as proof that the
+metadata were the picture's own: a stream of such RPUs reset the count
+of pictures without their RPU at every picture, and native output and
+the reconstruction kept the metadata of an earlier scene without end.
+
+DVBRIDGE::CodedRpuRead() tells the two apart from the first two bytes
+of the coded RPU (the prefix 25 and the 6-bit type, which hold no
+emulation prevention byte), and such a picture counts as one whose
+access unit carried no RPU (RpuRepeated()), as the enhancement-layer
+module already reads it (dvbridge_rpu_nlq_read(): DVBRIDGE_RPU_NONE).
+It is not kept as the picture's coded RPU either, so the layer's ring
+of base RPUs never maps those bytes to stale metadata, and an
+enhancement picture that comes with one does not hand its metadata to
+the base picture (UseLayerDVMetadata()). Profile 5, whose base layer is
+no picture by itself, still draws such a picture with the metadata
+before, as with any repeated RPU.
+---
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   | 15 +++++++++--
+ .../DVDCodecs/Video/DVPlaybackPolicy.h        | 26 +++++++++++++++++--
+ 2 files changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index b1bcc59ffba5af6255d148e292e848fcf09e8ad6..69f90b4977d5b83fab15b77f21c0cf5debcaadbc 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -1862,8 +1862,15 @@ void CDVDVideoCodecFFmpeg::UseLayerDVMetadata(VideoPicture& base,
+     ++m_dvPaired;
+   const AVFrameSideData* coded = nullptr;
+   const AVFrameSideData* parsed = nullptr;
+-  const bool take = dvbridge_fel_layer_metadata(enhancement, base.doviRpu.Data(),
+-                                                base.doviRpu.Size(), &coded, &parsed);
++  bool take = dvbridge_fel_layer_metadata(enhancement, base.doviRpu.Data(), base.doviRpu.Size(),
++                                          &coded, &parsed);
++  // (Hades: an RPU that FFmpeg did not read is none of the picture's own: its decoder attached the
++  // metadata of the last one it read, DVBRIDGE::CodedRpuRead())
++  if (coded && !DVBRIDGE::CodedRpuRead(coded->data, coded->size))
++  {
++    coded = parsed = nullptr;
++    take = false;
++  }
+   // Once: the base pictures bring RPUs and, after two seconds of film, no enhancement picture
+   // has brought one. FFmpeg's decoder never takes the first unit of a packet as an RPU, and an
+   // RPU that comes before the enhancement units is the first unit of what the layer gets.
+@@ -3226,6 +3233,10 @@ bool CDVDVideoCodecFFmpeg::GetPictureCommon(VideoPicture* pVideoPicture)
+       // buffer, and its metadata is always its own (DVBRIDGE::RpuRepeated()).
+       const AVFrameSideData* coded =
+           av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
++      // (Hades: one that FFmpeg did not read came with the metadata of the last one it read:
++      // DVBRIDGE::CodedRpuRead())
++      if (coded && !DVBRIDGE::CodedRpuRead(coded->data, coded->size))
++        coded = nullptr;
+       pVideoPicture->doviRpuRepeated = DVBRIDGE::RpuRepeated(
+           m_pCodecContext->codec_id == AV_CODEC_ID_HEVC, coded != nullptr);
+       if (coded && m_dvFel && !m_dvSoftware)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+index 950948bbc9283ad29d6f082798b213506dcb824e..0e28c2527bd3c5e3e498a94ff36132c19e7fe3ff 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVPlaybackPolicy.h
+@@ -3,6 +3,8 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstddef>
++#include <cstdint>
+ #include <cstdio>
+ #include <initializer_list>
+ #include <string>
+@@ -54,20 +56,40 @@ constexpr bool SourceFitsRaster(int width, int height)
+  * \brief Hades: whether the Dolby Vision metadata that FFmpeg attached to a picture may be that
+  *        of an earlier picture, because the access unit of this one carried none
+  * \param hevc the stream is HEVC
+- * \param codedRpu the picture also came with its RPU as coded (AV_FRAME_DATA_DOVI_RPU_BUFFER)
++ * \param codedRpu the picture also came with its RPU as coded (AV_FRAME_DATA_DOVI_RPU_BUFFER),
++ *        one that FFmpeg read (CodedRpuRead())
+  *
+  * FFmpeg's HEVC decoder attaches the last RPU it parsed to every picture, and the RPU as coded
+  * only to the picture whose access unit carried one. Its AV1 decoders attach what they parsed
+  * from the metadata OBU of the picture's own temporal unit and nothing to a picture without
+  * one, and no decoder but the HEVC one attaches the RPU as coded: there the metadata of a
+  * picture is its own. (But for a payload of a kind that FFmpeg does not parse: either decoder
+- * then attaches what it has from before, the HEVC one with the RPU as coded.)
++ * then attaches what it has from before, the HEVC one with the RPU as coded, which
++ * CodedRpuRead() tells apart.)
+  */
+ constexpr bool RpuRepeated(bool hevc, bool codedRpu)
+ {
+   return hevc && !codedRpu;
+ }
+ 
++/*!
++ * \brief Hades: whether FFmpeg read the RPU that came with a picture as coded
++ *        (AV_FRAME_DATA_DOVI_RPU_BUFFER: the RPU of an HEVC access unit, after its NAL header)
++ *
++ * Its parser reads an RPU of type 2 after the prefix 25 of an RPU in a NAL unit, the only type
++ * that Dolby Vision defines (ff_dovi_rpu_parse()). An RPU of another type it passes over with a
++ * warning and no error, so the HEVC decoder attaches it as coded with the metadata of the last
++ * RPU it read: those are not the picture's own, as for an access unit without an RPU, and the
++ * picture counts as one without (RpuRepeated()). Otherwise new bytes went with old metadata, and
++ * a stream of such RPUs kept the metadata of one scene on native output without end. The module
++ * of the enhancement layer reads it so too (dvbridge_rpu_nlq_read(): DVBRIDGE_RPU_NONE). The two
++ * bytes read here hold no emulation prevention byte: the one before them is not 0.
++ */
++constexpr bool CodedRpuRead(const uint8_t* rpu, size_t size)
++{
++  return rpu != nullptr && size >= 2 && rpu[0] == 25 && (rpu[1] >> 2) == 2;
++}
++
+ /*!
+  * \brief Hades: whether the pictures of a Dolby Vision stream that the processor decodes (VAAPI
+  *        does not: a graphics card without hardware decoding of the codec, such as AV1 on RTX 20
