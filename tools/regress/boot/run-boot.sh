@@ -100,6 +100,10 @@
 #                fail a check. And the setting of the LibreELEC settings add-on (LibreELEC-settings-9442, with
 #                stand-ins for Kodi: wifi_power_save_settings_test.py) on the add-on of the recipe, and the same with
 #                9442 reversed, which must fail
+#   internalwrite (2.0) write access to an internal partition in the LibreELEC settings add-on
+#                (LibreELEC-settings-9540, with stand-ins for Kodi: internal_write_settings_test.py, which also reads
+#                where /usr/lib/udevil/internal-mount of the tree leaves why a partition is read-only) on the add-on of
+#                the recipe, and the same with 9540 reversed, which must fail
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -107,7 +111,7 @@
 # usage: run-boot.sh all | verdict [<log>] | <stage>...       stages: menus today olderlook oldertext notice themeupdate installer picture
 #                                                              scripts netwait notreturned afternvidia nvidiasleep
 #                                                              sleepreport wake wakesettings logfilter netaccess
-#                                                              servicessettings flash clockzone wifips
+#                                                              servicessettings flash clockzone wifips internalwrite
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -675,4 +679,27 @@ stage_wifips() {
   rg_rm $S/without
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips" "$@"
+# (2.0) write access to an internal partition in the settings add-on (internal_write_settings_test.py, with stand-ins
+# for Kodi, and internal-mount of the tree for where it leaves why a partition is read-only), and the same without 9540
+stage_internalwrite() {
+  local L v T=$RG_W/le-internalwrite S=$RG_W/internalwrite IM=packages/sysutils/udevil/scripts/internal-mount
+  rg_le_tree "$T" $IM
+  rg_fresh $S/src
+  if [ ! -f "$T/$IM" ]; then
+    rg_item internal-write-settings FAILED "no internal-mount at $REGRESS_LE_REF"; return 1
+  fi
+  addon_of_recipe $S/src internal-write-settings || return 1
+  L=$RG_W/logs/internal-write-settings.log
+  rg_log "$L" python3 -I "$HERE/internal_write_settings_test.py" $S/src "$T/$IM"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item internal-write-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9540 $S/without; then
+    L=$RG_W/logs/internal-write-settings.without-9540.log
+    rg_log "$L" python3 -I "$HERE/internal_write_settings_test.py" $S/without "$T/$IM"
+    [ "$(rg_exit $L)" != 0 ] && rg_item internal-write-settings.without-9540 PASSED "it fails without 9540: $(rg_last $L | cut -c1-120)" ||
+      rg_item internal-write-settings.without-9540 FAILED "it passes without 9540"
+  else rg_item internal-write-settings.without-9540 FAILED "it does not reverse"; fi
+  rg_rm $S/without
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite" "$@"
