@@ -1,0 +1,36 @@
+From e568ab9e278137313b12bcdb0703ca0978124d2e Mon Sep 17 00:00:00 2001
+From: Muiz Yusuff <muiz@google.com>
+Date: Thu, 20 Aug 2026 21:31:46 +0000
+Subject: [PATCH] avcodec/siren: set a default sample rate
+
+Default to a sample rate of 16000 Hz, which is what the fixed frame
+size of the decoder corresponds to, if the caller did not provide one.
+Restrict this fallback to AV_CODEC_ID_SIREN: the MSN Siren path uses
+avctx->sample_rate / 50 as its coded frame size in bits, so defaulting
+it to 16000 Hz would split larger MSN Siren packets into multiple
+frames instead of rejecting them.
+
+As the decoder has the AV_CODEC_CAP_CHANNEL_CONF capability, the generic
+check for a missing sample rate in avcodec_open2() is skipped, so it
+could be opened without one and would then output frames with a sample
+rate of 0, which makes the frame validation fail with AVERROR_BUG.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit 2c40b074ad2561497043b24d0251d28032c76184)
+---
+ libavcodec/siren.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/libavcodec/siren.c b/libavcodec/siren.c
+index e76f21bc7e330f6d175e9f101616996479daf42a..5db1c4e99aa9381a9bf6d8f1286eafff74e0df76 100644
+--- a/libavcodec/siren.c
++++ b/libavcodec/siren.c
+@@ -402,6 +402,8 @@ static av_cold int siren_init(AVCodecContext *avctx)
+     av_channel_layout_uninit(&avctx->ch_layout);
+     avctx->ch_layout      = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
+     avctx->sample_fmt     = AV_SAMPLE_FMT_FLT;
++    if (!avctx->sample_rate && avctx->codec_id == AV_CODEC_ID_SIREN)
++        avctx->sample_rate = 16000;
+ 
+     s->rate_control_possibilities = 16;
+     s->esf_adjustment = 7;

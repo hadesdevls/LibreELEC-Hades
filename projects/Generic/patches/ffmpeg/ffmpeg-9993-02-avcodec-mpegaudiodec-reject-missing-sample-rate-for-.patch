@@ -1,0 +1,36 @@
+From 6f7b7d1dd6501686917a4313385e8a157144182a Mon Sep 17 00:00:00 2001
+From: Aolin Feng <aolinf@google.com>
+Date: Tue, 15 Sep 2026 20:25:46 +0000
+Subject: [PATCH] avcodec/mpegaudiodec: reject missing sample rate for AHX
+
+Unlike the other MPEG audio decoders, the AHX decoder does not read the
+sample rate from the bitstream and relies on the caller to set it. As
+the decoder has the AV_CODEC_CAP_CHANNEL_CONF capability, the generic
+check for a missing sample rate in avcodec_open2() is skipped, so it
+could be opened without one and would then output frames with a sample
+rate of 0, which makes the frame validation fail with AVERROR_BUG.
+
+Reject a missing sample rate when the decoder is initialized instead.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit 2640b230201071f8c59f586b2ba8f9a9e1a293a7)
+---
+ libavcodec/mpegaudiodec_template.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/libavcodec/mpegaudiodec_template.c b/libavcodec/mpegaudiodec_template.c
+index b146307dd961e4d484b4d777120e72288009edb8..b7e5a70c04c46379672b7bfa3abb298ec68c4c75 100644
+--- a/libavcodec/mpegaudiodec_template.c
++++ b/libavcodec/mpegaudiodec_template.c
+@@ -285,6 +285,11 @@ static av_cold int decode_ctx_init(AVCodecContext *avctx, MPADecodeContext *s)
+ {
+     static AVOnce init_static_once = AV_ONCE_INIT;
+ 
++    if (avctx->codec_id == AV_CODEC_ID_AHX && avctx->sample_rate <= 0) {
++        av_log(avctx, AV_LOG_ERROR, "Sample rate must be set for AHX\n");
++        return AVERROR(EINVAL);
++    }
++
+     s->avctx = avctx;
+ 
+ #if USE_FLOATS

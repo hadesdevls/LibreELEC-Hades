@@ -1,0 +1,33 @@
+From 7cf881d70dd7d6d99f6d70951aa7d3fe6b095069 Mon Sep 17 00:00:00 2001
+From: Marvin Scholz <epirat07@gmail.com>
+Date: Wed, 9 Dec 2026 14:31:59 +0000
+Subject: [PATCH] avformat/cafdec: respect empty data chunks in read_packet
+
+A data chunk of size 4 contains only the edit count and zero audio
+bytes (caf->data_size == 0); only -1 indicates an unknown size.
+read_header() already treats caf->data_size >= 0 as a known size, so
+checking caf->data_size > 0 in read_packet() skipped the end-of-chunk
+boundary check for empty data chunks and could read following chunks
+(such as free or pakt) as audio.
+
+Check caf->data_size >= 0 so empty data chunks return AVERROR_EOF.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit 01c9eb88a4416dd4deebb815e814ac8f094463ef)
+---
+ libavformat/cafdec.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/libavformat/cafdec.c b/libavformat/cafdec.c
+index 9bf98d0c8f857b3acfef982fbd38f5bb86e386f8..b4a0be5db1bddb3444c2aeafd556bb8e1324d19f 100644
+--- a/libavformat/cafdec.c
++++ b/libavformat/cafdec.c
+@@ -499,7 +499,7 @@ static int read_packet(AVFormatContext *s, AVPacket *pkt)
+         return AVERROR_EOF;
+ 
+     /* don't read past end of data chunk */
+-    if (caf->data_size > 0) {
++    if (caf->data_size >= 0) {
+         left = (caf->data_start + caf->data_size) - avio_tell(pb);
+         if (!left)
+             return AVERROR_EOF;

@@ -1,0 +1,53 @@
+From 0cad0744d7b8346c4100412f72cf338f814862d9 Mon Sep 17 00:00:00 2001
+From: Marvin Scholz <epirat07@gmail.com>
+Date: Tue, 8 Dec 2026 23:13:24 +0000
+Subject: [PATCH] fate/caf: add looped IMA4 remux test
+
+Stream-copying ima4.caf with -stream_loop 1 causes the CAF muxer to
+accumulate the end trim from both passes into a remainder of 126
+frames, which exceeds the 64-frame packet size. Verify that cafdec
+ignores the oversized remainder and reads through all 302 packets
+without emitting a negative duration or invalid skip-samples side data
+on the final packet.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit 525455e4a48e84dae823d40cedfcd110d43f4ac6)
+---
+ tests/fate/caf.mak                 |  6 ++++++
+ tests/ref/fate/caf-ima4-loop-remux | 10 ++++++++++
+ 2 files changed, 16 insertions(+)
+ create mode 100644 tests/ref/fate/caf-ima4-loop-remux
+
+diff --git a/tests/fate/caf.mak b/tests/fate/caf.mak
+index b6e700726f9f72cfcbd1b434548683c34b6b8881..aee182340a117d2b04eacaba4303e9b9bfcf0b6d 100644
+--- a/tests/fate/caf.mak
++++ b/tests/fate/caf.mak
+@@ -15,6 +15,12 @@ FATE_CAF_FFMPEG-$(call DEMMUX, CAF, FRAMECRC, PIPE_PROTOCOL) += fate-caf-ilbc-pi
+ fate-caf-ilbc-pipe: CMD = cat $(SAMPLES)/caf/ilbc.caf | framecrc -i pipe: -c copy
+ fate-caf-ilbc-pipe: REF = $(SRC_PATH)/tests/ref/fate/caf-ilbc-demux
+ 
++# Looped IMA4 stream copy writes a remainder exceeding one packet; the demuxer
++# must ignore the invalid remainder and read through the last packet.
++FATE_CAF_FFMPEG_FFPROBE-$(call REMUX, CAF) += fate-caf-ima4-loop-remux
++fate-caf-ima4-loop-remux: CMD = stream_remux caf $(TARGET_SAMPLES)/caf/ima4.caf "-stream_loop 1" caf "" \
++    "-ss 0.4" "-c copy" "-count_packets -show_entries stream=duration_ts,nb_read_packets -of compact"
++
+ FATE_CAF_FFMPEG_FFPROBE-$(call REMUX, CAF, MOV_DEMUXER) += fate-caf-alac-remux
+ fate-caf-alac-remux: CMD = transcode m4a $(TARGET_SAMPLES)/lossless-audio/inside.m4a caf "-map 0:a -c copy -metadata major_brand= " "-c copy -t 0.2" "-show_entries format_tags"
+ 
+diff --git a/tests/ref/fate/caf-ima4-loop-remux b/tests/ref/fate/caf-ima4-loop-remux
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0c5428e761225ca282de454f8f0d6e0ae2d557e
+--- /dev/null
++++ b/tests/ref/fate/caf-ima4-loop-remux
+@@ -0,0 +1,10 @@
++0758a5e5546e7bef81f675ad9cfe1dc4 *tests/data/fate/caf-ima4-loop-remux.caf
++20737 tests/data/fate/caf-ima4-loop-remux.caf
++#tb 0: 1/48000
++#media_type 0: audio
++#codec_id 0: adpcm_ima_qt
++#sample_rate 0: 48000
++#channel_layout_name 0: stereo
++0,          0,          0,       64,       68, 0xfaca22fa
++0,         64,         64,       64,       68, 0x00340ca0
++stream|duration_ts=19328|nb_read_packets=302

@@ -1,0 +1,36 @@
+From f7002ae29224581be3dbb05f05a55ee96609d459 Mon Sep 17 00:00:00 2001
+From: Aolin Feng <aolinf@google.com>
+Date: Tue, 11 Aug 2026 03:55:09 +0000
+Subject: [PATCH] avcodec/imc: reject missing sample rate
+
+The IMC decoder does not read the sample rate from the bitstream
+and relies on the caller to set it. As the decoder has the
+AV_CODEC_CAP_CHANNEL_CONF capability, the generic check for a missing
+sample rate in avcodec_open2() is skipped, so it could be opened
+without one and would then output frames with a sample rate of 0,
+which makes the frame validation fail with AVERROR_BUG.
+
+Reject a missing sample rate when the decoder is initialized instead.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit fa2ac9956210ff97dd844f1dc4f45ab5d1ecc2ab)
+---
+ libavcodec/imc.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/libavcodec/imc.c b/libavcodec/imc.c
+index 014f9bbfaa721a88133fcae30121d30c48b497f2..cda72d2be9e859fbb58639fca3de2746d4fdcf67 100644
+--- a/libavcodec/imc.c
++++ b/libavcodec/imc.c
+@@ -192,6 +192,11 @@ static av_cold int imc_decode_init(AVCodecContext *avctx)
+     static AVOnce init_static_once = AV_ONCE_INIT;
+     float scale = 1.0f / (16384);
+ 
++    if (avctx->sample_rate <= 0) {
++        av_log(avctx, AV_LOG_ERROR, "Invalid sample rate %d\n", avctx->sample_rate);
++        return AVERROR(EINVAL);
++    }
++
+     if (avctx->codec_id == AV_CODEC_ID_IAC && avctx->sample_rate > 96000) {
+         av_log(avctx, AV_LOG_ERROR,
+                "Strange sample rate of %i, file likely corrupt or "

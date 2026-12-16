@@ -1,0 +1,36 @@
+From 4b283214c3247317a8520d7658b48a896111e2aa Mon Sep 17 00:00:00 2001
+From: Marvin Scholz <epirat07@gmail.com>
+Date: Sat, 28 Nov 2026 13:28:24 +0000
+Subject: [PATCH] avcodec/vima: reject missing sample rate
+
+The VIMA decoder does not read the sample rate from the bitstream
+and relies on the caller to set it. As the decoder has the
+AV_CODEC_CAP_CHANNEL_CONF capability, the generic check for a missing
+sample rate in avcodec_open2() is skipped, so it could be opened
+without one and would then output frames with a sample rate of 0,
+which makes the frame validation fail with AVERROR_BUG.
+
+Reject a missing sample rate when the decoder is initialized instead.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit 4e6c1ff4f93927491f47212082353957f65b104a)
+---
+ libavcodec/vima.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/libavcodec/vima.c b/libavcodec/vima.c
+index bde7033c2cb42d01baf4f3d5f04ae4accc2be3bc..b1149cf4c0dc606ccec886a90aba0b8b948cb008 100644
+--- a/libavcodec/vima.c
++++ b/libavcodec/vima.c
+@@ -111,6 +111,11 @@ static av_cold int decode_init(AVCodecContext *avctx)
+ {
+     static AVOnce init_static_once = AV_ONCE_INIT;
+ 
++    if (avctx->sample_rate <= 0) {
++        av_log(avctx, AV_LOG_ERROR, "Invalid sample rate: %d\n", avctx->sample_rate);
++        return AVERROR(EINVAL);
++    }
++
+     avctx->sample_fmt = AV_SAMPLE_FMT_S16;
+ 
+     ff_thread_once(&init_static_once, predict_table_init);

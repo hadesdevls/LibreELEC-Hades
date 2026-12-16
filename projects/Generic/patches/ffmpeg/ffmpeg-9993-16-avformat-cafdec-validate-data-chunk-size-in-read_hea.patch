@@ -1,0 +1,30 @@
+From a93877155378af38261f9e97e9aa869f7be50d7c Mon Sep 17 00:00:00 2001
+From: Marvin Scholz <epirat07@gmail.com>
+Date: Tue, 3 Nov 2026 00:15:52 +0000
+Subject: [PATCH] avformat/cafdec: validate data chunk size in read_header
+
+The CAF data chunk begins with a 4-byte mEditCount field, so its chunk
+size must be at least 4 bytes (or -1 to indicate an unknown size that
+extends to the end of the file). When size is between 0 and 3, size - 4
+becomes negative and is mistakenly treated downstream as an unknown
+chunk size while skipping past the chunk boundary.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit 58da42b2ba26b8adf4228de325c6ea32cb702c4d)
+---
+ libavformat/cafdec.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/libavformat/cafdec.c b/libavformat/cafdec.c
+index e2205565368030cca9eb839deb8cc4b0efb5228c..d7dc855fc8b862dd328d859c0a2361244a7b7dcd 100644
+--- a/libavformat/cafdec.c
++++ b/libavformat/cafdec.c
+@@ -403,6 +403,8 @@ static int read_header(AVFormatContext *s)
+ 
+         switch (tag) {
+         case MKBETAG('d','a','t','a'):
++            if (size < 4 && size != -1)
++                return AVERROR_INVALIDDATA;
+             avio_skip(pb, 4); /* edit count */
+             caf->data_start = avio_tell(pb);
+             caf->data_size  = size < 0 ? -1 : size - 4;

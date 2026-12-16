@@ -1,0 +1,36 @@
+From eee991761308dad2f505cc706438e66f0d0d7729 Mon Sep 17 00:00:00 2001
+From: Thierry Foucu <tfoucu@gmail.com>
+Date: Mon, 28 Sep 2026 11:57:54 -0700
+Subject: [PATCH] avcodec/ws-snd1: reject missing sample rate
+
+The Westwood SND1 decoder does not read the sample rate from the
+bitstream and relies on the caller to set it. As the decoder has the
+AV_CODEC_CAP_CHANNEL_CONF capability, the generic check for a missing
+sample rate in avcodec_open2() is skipped, so it could be opened
+without one and would then output frames with a sample rate of 0,
+which makes the frame validation fail with AVERROR_BUG.
+
+Reject a missing sample rate when the decoder is initialized instead.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit 31d2890534180ced9a45427778625b672962c651)
+---
+ libavcodec/ws-snd1.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/libavcodec/ws-snd1.c b/libavcodec/ws-snd1.c
+index 0e97ef21659f4ecce3e1b5ec9ae6f5d8c04c3e17..2c117b4e6eb56074011d345d68832f3d34cbf796 100644
+--- a/libavcodec/ws-snd1.c
++++ b/libavcodec/ws-snd1.c
+@@ -44,6 +44,11 @@ static const int8_t ws_adpcm_4bit[] = {
+ 
+ static av_cold int ws_snd_decode_init(AVCodecContext *avctx)
+ {
++    if (avctx->sample_rate <= 0) {
++        av_log(avctx, AV_LOG_ERROR, "Invalid sample rate: %d\n", avctx->sample_rate);
++        return AVERROR(EINVAL);
++    }
++
+     av_channel_layout_uninit(&avctx->ch_layout);
+     avctx->ch_layout      = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
+     avctx->sample_fmt     = AV_SAMPLE_FMT_U8;

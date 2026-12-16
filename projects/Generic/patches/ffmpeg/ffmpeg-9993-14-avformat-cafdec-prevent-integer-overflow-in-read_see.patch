@@ -1,0 +1,49 @@
+From 5d9f0a29b0d2aca5b3c8b67fdcde14256850db7f Mon Sep 17 00:00:00 2001
+From: Marvin Scholz <epirat07@gmail.com>
+Date: Tue, 8 Dec 2026 22:27:35 +0000
+Subject: [PATCH] avformat/cafdec: prevent integer overflow in read_seek
+
+Check for overflow before computing the byte position from timestamp
+and before adding caf->data_start. When caf->data_size is known, use
+it as the upper bound before multiplying so oversized timestamps clamp
+to the end of the data chunk instead of failing.
+
+Signed-off-by: Marvin Scholz <epirat07@gmail.com>
+(cherry picked from commit c99c4941ce0be8aa691b9781af556630afbea416)
+---
+ libavformat/cafdec.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/libavformat/cafdec.c b/libavformat/cafdec.c
+index b4a0be5db1bddb3444c2aeafd556bb8e1324d19f..4aaa64560c34c59e0d6b2fe33b5b2853d86a02ee 100644
+--- a/libavformat/cafdec.c
++++ b/libavformat/cafdec.c
+@@ -574,9 +574,16 @@ static int read_seek(AVFormatContext *s, int stream_index,
+ 
+     if (caf->frames_per_packet > 0 && caf->bytes_per_packet > 0) {
+         /* calculate new byte position based on target frame position */
+-        pos = caf->bytes_per_packet * (timestamp / caf->frames_per_packet);
+-        if (caf->data_size > 0)
+-            pos = FFMIN(pos, caf->data_size);
++        int64_t limit = caf->data_size >= 0 ? caf->data_size : INT64_MAX;
++
++        packet_cnt = timestamp / caf->frames_per_packet;
++        if (packet_cnt > limit / caf->bytes_per_packet) {
++            if (caf->data_size < 0)
++                return -1;
++            pos = limit;
++        } else {
++            pos = packet_cnt * caf->bytes_per_packet;
++        }
+         packet_cnt = pos / caf->bytes_per_packet;
+         frame_cnt  = caf->frames_per_packet * packet_cnt - st->codecpar->initial_padding;
+     } else if (sti->nb_index_entries) {
+@@ -589,6 +596,8 @@ static int read_seek(AVFormatContext *s, int stream_index,
+         return -1;
+     }
+ 
++    if (pos > INT64_MAX - caf->data_start)
++        return -1;
+     if (avio_seek(s->pb, pos + caf->data_start, SEEK_SET) < 0)
+         return -1;
+ 
