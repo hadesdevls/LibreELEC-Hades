@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 04:01:52 +0000
+Subject: [PATCH] [Hades][windowing/gbm] Link status: native output that the
+ driver no longer takes ends at once
+
+A commit of link-status Good is the output as it is. Where the driver
+refuses it while native output (Dolby Vision, or HDR over its tunnel)
+has the output, the driver no longer takes what native output asked of
+it, and the display would stay without a picture until the video ends:
+the retries of the link make the same request again.
+
+So it is on i915 where the LSPCON of the board, a MegaChips MCDP2800,
+carries Dolby Vision in its level-shifter mode (linux-9835) and the chip
+did not settle in that mode: the driver puts it back in its protocol
+converter mode, marks the link Bad, and refuses the tunnel on the
+DisplayPort output that follows (DVBRIDGE_REFUSED "converter").
+
+LookAtLinkStatus() now ends native output at the first such refusal
+(LINK_STATUS::EndsNativeOutput()), with what the driver said of it
+(CDRMAtomic::KeepDVRefused(), now public), and PresentRender() gives
+the output back to the ordinary one (EndDVBridge()), as it does for
+frames whose flips do not come. A later look sets the link Good on the
+ordinary output, and native output is tried again with a later video,
+as after any other failure. Nothing changes where the driver takes the
+commit, or where native output does not have the output.
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp           | 22 +++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbm.h             |  5 ++++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  7 ++++--
+ xbmc/windowing/gbm/drm/DRMAtomic.h            |  5 +++--
+ xbmc/windowing/gbm/drm/LinkStatus.h           | 15 +++++++++++++
+ 5 files changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index b78e6ea02ec2b9f01aa821a5af1b2c888e35fabd..86c2f9183b3166bc20a766e3b1ef1c5530ad45b3 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -4102,13 +4102,13 @@ void CWinSystemGbm::LookAtModes()
+   PostModesLook();
+ }
+ 
+-void CWinSystemGbm::LookAtLinkStatus()
++bool CWinSystemGbm::LookAtLinkStatus()
+ {
+   using namespace LINK_STATUS;
+   const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
+   CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
+   if (!connector)
+-    return;
++    return false;
+   // What the connector's property is, once for each connector Kodi drives: where it has none, or
+   // not with Good and Bad, nothing more is ever done here
+   const uint32_t id = connector->GetId();
+@@ -4124,7 +4124,7 @@ void CWinSystemGbm::LookAtLinkStatus()
+     m_linkModesetLook.reset();
+   }
+   if (!m_linkValues || !m_linkProperty)
+-    return;
++    return false;
+ 
+   // (a count and a time compared for each frame while nothing is due)
+   const auto now = std::chrono::steady_clock::now();
+@@ -4143,7 +4143,7 @@ void CWinSystemGbm::LookAtLinkStatus()
+   const bool event = hotplugs != m_linkHotplugs;
+   const bool afterModeset = m_linkModesetLook && now >= *m_linkModesetLook;
+   if (!m_linkRetrain.Due(nowMs, event, afterModeset))
+-    return;
++    return false;
+   m_linkHotplugs = hotplugs;
+   if (afterModeset)
+     m_linkModesetLook.reset();
+@@ -4188,6 +4188,19 @@ void CWinSystemGbm::LookAtLinkStatus()
+                          : "",
+           mode ? mode->hdisplay : 0, mode ? mode->vdisplay : 0, mode ? mode->vrefresh : 0,
+           look.attempt, ATTEMPTS, result);
++      // Refused while native output has the output: that output is what the driver no longer
++      // takes (i915: the level-shifter mode of an MCDP2800 that did not settle, after which the
++      // output is DisplayPort, where it refuses the tunnel). Kept, the display would stay without
++      // a picture until the video ends: native output ends now, with what the driver said of it,
++      // and the caller gives the output back to the ordinary one; a later look sets the link Good
++      // on that one (one is due BACKOFF_MS[0] after a refused commit)
++      if (EndsNativeOutput(look, NativeDVOutputInUse()))
++      {
++        drm->KeepDVRefused();
++        DisableNativeDVOutput("the driver refused to set up its output again after it marked the "
++                              "link Bad (link-status)");
++        return true;
++      }
+       break;
+     }
+     case Verdict::GOOD_AGAIN:
+@@ -4224,6 +4237,7 @@ void CWinSystemGbm::LookAtLinkStatus()
+     default:
+       break;
+   }
++  return false;
+ }
+ 
+ void CWinSystemGbm::RefreshModes()
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 73706bc23eaa425dad0aebf2aa2fa8a44724ad0b..38b35135b3e3266186c41f3b02d1d8947809fb3b 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -121,8 +121,11 @@ public:
+    *        frame by the thread that draws, which makes Kodi's commits; the link is read only after a
+    *        hot-plug event of the device, once after each change of mode of Kodi's, and when a look
+    *        that this asked for is due. Nothing at all otherwise.
++   * \return true where the driver refused that commit while native output has the output: native
++   *         output is disabled (DisableNativeDVOutput(), with what the driver said of it), and the
++   *         caller gives the output back to the ordinary one now (LINK_STATUS::EndsNativeOutput())
+    */
+-  void LookAtLinkStatus();
++  bool LookAtLinkStatus();
+   //! Hades: a commit of the ordinary output that is due and waits for a frame (CDRMAtomic::CommitDue():
+   //! a change of mode that the driver refused, asked for again; the outputs that Kodi does not use
+   //! turned off): where this pass draws none (frameComes false), the interface is marked dirty, so
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 2c3347eebc26f4ba8d05c49bfbdc9cdcb0e39fd5..13b1c8b0e0faf113e702354605fb0452ac8f6cc9 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -596,8 +596,11 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   LookForWake();
+   // Hades: the modes of the display, where a hot-plug event of the device came (nothing otherwise)
+   LookAtModes();
+-  // Hades: ... and its link, where the kernel marks it Bad (link-status; nothing otherwise)
+-  LookAtLinkStatus();
++  // Hades: ... and its link, where the kernel marks it Bad (link-status; nothing otherwise); where
++  // the driver refused to set up native output again, the ordinary output now, as for frames whose
++  // flips do not come (DVPresentStalled())
++  if (LookAtLinkStatus() && m_outputHandover.HoldsOutput())
++    EndDVBridge();
+   // Hades: ... and a frame for a commit that is due, where this pass draws none (a change of mode
+   // that the driver refused, the outputs that Kodi does not use turned off)
+   AskFrameForCommit(rendered || videoLayer);
+diff --git a/xbmc/windowing/gbm/drm/DRMAtomic.h b/xbmc/windowing/gbm/drm/DRMAtomic.h
+index 6d07f32695c1198dc6db2f002a803c18613d481a..dd103406fe0e0782fe4131b983d8652efadbcb7b 100644
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -187,6 +187,9 @@ public:
+     std::unique_lock lock(m_dvRefusedLock);
+     m_dvRefused.clear();
+   }
++  //! A transport commit was refused: what the driver said of it is kept for DVRefused() (Hades:
++  //! also a commit of the output as it is that native output had, CWinSystemGbm::LookAtLinkStatus())
++  void KeepDVRefused();
+   enum class PropertyTest
+   {
+     ACCEPTED,
+@@ -303,8 +306,6 @@ private:
+   //! Hades: says what became of the outputs the user keeps on, when it is not what it said last
+   void LogKeptOutputs(const OtherOutputsOff& done, KEEP_OUTPUTS::KeepMode mode, int refusedError);
+   void LogDVFailure(const char* stage, int error);
+-  //! A transport commit was refused: what the driver said of it is kept for DVRefused()
+-  void KeepDVRefused();
+   DVBRIDGE::DiagnosticFailures m_dvFailures;
+   bool m_dvCommitReported{false};
+   mutable std::mutex m_dvRefusedLock;
+diff --git a/xbmc/windowing/gbm/drm/LinkStatus.h b/xbmc/windowing/gbm/drm/LinkStatus.h
+index f6891a2b70047d4a139b5cffdc8900550adaca5b..1888f878bca7aa2718b8630660dfc0cafdd69386 100644
+--- a/xbmc/windowing/gbm/drm/LinkStatus.h
++++ b/xbmc/windowing/gbm/drm/LinkStatus.h
+@@ -74,6 +74,14 @@ namespace GBM
+  *    itself (CarriesGood()).
+  *  - Never a commit where the link is Good or the connector has no such property, and none where
+  *    it cannot be read (the connector is gone).
++ *  - A commit that the driver refuses while native output (Dolby Vision, or HDR over its tunnel)
++ *    has the output ends native output at once, and the ordinary output comes back
++ *    (EndsNativeOutput()): that commit is the output as it is, so the driver no longer takes what
++ *    native output asked of it, and kept, the display would stay without a picture until the
++ *    video ends. So it is on i915 where the LSPCON of the board, a MegaChips MCDP2800, carries
++ *    Dolby Vision in its level-shifter mode and the chip did not settle in that mode: the driver
++ *    puts it back in its protocol converter mode and marks the link Bad, and the output that
++ *    follows is DisplayPort, on which it refuses the tunnel (DVBRIDGE_REFUSED "converter").
+  */
+ namespace LINK_STATUS
+ {
+@@ -313,6 +321,13 @@ struct Look
+   unsigned int attempt{0}; //!< the number of that commit (1 to ATTEMPTS)
+ };
+ 
++//! Whether native output ends after a look: the driver refused the commit of the output as it is
++//! (only a commit has an error) while native output has the output (nativeOutput)
++inline bool EndsNativeOutput(const Look& look, bool nativeOutput)
++{
++  return nativeOutput && look.error != 0;
++}
++
+ /*!
+  * \brief Reads the link of the connector and does what Decide() says: a commit of link-status Good
+  *        alone where it says COMMIT (the caller has made sure that Due())
