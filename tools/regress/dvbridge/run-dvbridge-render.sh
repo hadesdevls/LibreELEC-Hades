@@ -43,7 +43,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits greyramp trims p5cover blacklift brighter dtm"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1839,6 +1839,49 @@ stage_greyramp() {
     else rg_item "greyramp-mutant-$n" FAILED "the mutant no longer applies or does not build"; fi
     rg_rm "$RG_W/mut/greyramp-$n" "$O/m-$n"
   done
+}
+
+# HDR10+ sent as Dolby Vision Low-Latency, mapped by the tone curve of its metadata (llhdr10plus_test.c): HDR10+
+# metadata made as FFmpeg gives them and taken by the bridge's own readers (what the mapping takes,
+# dvbridge_hdr10plus_plain(); the profile 8.1 metadata made from them, dvbridge_hdr10plus_metadata()), over the grey
+# ramp of llnits, against the curve of SMPTE ST 2094-40 8.7.4 computed apart in double precision: a scene of
+# 4000 cd/m2 with a curve for 1000 cd/m2 on displays of 1000 (the curve as the studio made it), 600 and 2000 (adapted as
+# libplacebo adapts it), a curve without a knee point, and a scene that the display holds (as mastered): every sample
+# within one 12-bit code, the curve said and noted. Fail closed, byte for byte: statistics without a curve, and a curve
+# that goes down, draw as without HDR10+; Dolby Vision Standard draws the same with HDR10+ given, also on the renderer
+# that has just drawn Low-Latency with the curve, and says no curve. Two mutants: the curve never tried (checks of the
+# cases with a curve fail, and no other), and the curve applied outside Low-Latency (checks of the cases of Dolby
+# Vision Standard fail, and no other).
+stage_llhdr10plus() {
+  local K L F O v n o
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/llhdr10plus; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/llhdr10plus_test.c" "$O/t" ||
+    { rg_item llhdr10plus FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/llhdr10plus.log" gpu nice -n 19 timeout 1800 "$O/t"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/llhdr10plus.log" '^PASSED: 0 failed$')
+  rg_item llhdr10plus "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/llhdr10plus.log") checks; the most a sample is off, by case: $(grep -a '^summary curve-' "$O/llhdr10plus.log" | sed 's/^summary curve-//; s/: .* most \([0-9]*\) .*/ \1/' | tr '\n' ';' | sed 's/;$//')"
+  if mutant llhdr10plus-untried "$TS/mut-llhdr10plus-untried.py" dvbridge_render.c &&
+    rg_bridge "$RG_W/mut/llhdr10plus-untried" "$L" "$F" "$TS/llhdr10plus_test.c" "$O/m"; then
+    rg_log "$O/m.log" gpu nice -n 19 timeout 1800 "$O/m"
+    n=$(grep -a '^FAIL:' "$O/m.log" | grep -a -c '^FAIL: curve-')
+    o=$(grep -a '^FAIL:' "$O/m.log" | grep -a -c -v '^FAIL: curve-')
+    if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then
+      rg_item llhdr10plus-mutant-untried PASSED "the curve never tried: caught, $n checks of the cases with a curve fail and no other"
+    else rg_item llhdr10plus-mutant-untried FAILED "the curve never tried: $n checks of the cases with a curve fail, $o others"; fi
+  else rg_item llhdr10plus-mutant-untried FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/llhdr10plus-untried" "$O/m"
+  if mutant llhdr10plus-outside "$TS/mut-llhdr10plus-outside.py" dvbridge_render.c &&
+    rg_bridge "$RG_W/mut/llhdr10plus-outside" "$L" "$F" "$TS/llhdr10plus_test.c" "$O/mo"; then
+    rg_log "$O/mo.log" gpu nice -n 19 timeout 1800 "$O/mo"
+    n=$(grep -a '^FAIL:' "$O/mo.log" | grep -a -c '^FAIL: native-')
+    o=$(grep -a '^FAIL:' "$O/mo.log" | grep -a -c -v '^FAIL: native-')
+    if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then
+      rg_item llhdr10plus-mutant-outside PASSED "the curve applied outside Low-Latency: caught, $n checks of the cases of Dolby Vision Standard fail ($(grep -a '^FAIL: native-' "$O/mo.log" | sed 's/^FAIL: //; s/ (.*//' | tr '\n' ';' | sed 's/;$//')) and no other"
+    else rg_item llhdr10plus-mutant-outside FAILED "the curve applied outside Low-Latency: $n checks of the cases of Dolby Vision Standard fail, $o others"; fi
+  else rg_item llhdr10plus-mutant-outside FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/llhdr10plus-outside" "$O/mo"
 }
 
 # Which trim block of the Dolby Vision metadata the trim pass takes for a display (trims_test.c, issue #54): a level 2
