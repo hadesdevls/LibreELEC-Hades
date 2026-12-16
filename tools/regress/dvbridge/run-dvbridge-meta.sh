@@ -911,9 +911,10 @@ stage_synth81() {
 # measure/*.txt, with the static metadata of mastering displays of 4000 and 1000 cd/m2): never mapped from above the
 # mastering peak, a scene at the peak mapped from the peak itself, never down within a scene, the brightest of the
 # scene up to each picture measured ahead as reckoned apart, a rise only to the brightest of the scene so far or the
-# step toward a light measured ahead, no picture measured in time brighter than what it is mapped from, and with
-# BT.2390 no picture further from the master than by the static metadata; the pictures measured 2 pictures ahead, and
-# a picture late. Each mutant of tests/meta/mut_scenes.py takes out one of those rules and must make it fail (on the
+# step toward a light measured ahead, no picture measured in time brighter than what it is mapped from, the average
+# of a scene that ends within the pictures measured ahead not taken (that of the scene before kept) and a cut among
+# them told as the measurement tells it, and with BT.2390 no picture further from the master than by the static
+# metadata; the pictures measured 2 pictures ahead, and a picture late. Each mutant of tests/meta/mut_scenes.py takes out one of those rules and must make it fail (on the
 # two streams measured ahead).
 SC_CASES="hdr10-a:2:4000 hdr10-b:2:1000 hdr10-a:-1:4000 hdr10-b:-1:1000"
 sc_build() { # <output> <tree root>

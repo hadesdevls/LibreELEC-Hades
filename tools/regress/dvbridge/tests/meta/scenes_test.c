@@ -21,6 +21,14 @@
  *             largest of those; never all of a light before it is there, never short of the one that came;
  *   clip      where the picture was measured in time, its own brightest (up to the mastering peak) is never above
  *             what it is mapped from: no light is brought to the display's peak;
+ *   average   the average of the scene (which a dynamic target reads) is that of the first picture of the scene,
+ *             held within it and below its brightest; where dvbridge_measured tells, on that first picture, a cut
+ *             among the pictures measured after it, the average of the scene before is kept instead;
+ *   cut ahead where the picture was measured in time, a cut is told among the pictures measured after it exactly
+ *             where they are not all told as of its scene: told, fewer of them are than were measured; not told, as
+ *             many are as have content in the scene up to them (a cut told is one as the pictures known then show
+ *             it: the one after it, measured later, can tell a flash instead; printed: how many of those told are
+ *             followed by a picture that starts a scene when its own turn comes);
  *   nearer    with BT.2390 as the bridge sets it (knee offset 0.5), on displays of 100, 203 and 600 cd/m2, the
  *             picture is mapped at least as near to the master as by the static metadata: the mean |PQ out - PQ in|
  *             over the cells of its grid that the display can show (Delta E ITP on neutral values: 720 times it)
@@ -51,6 +59,8 @@ struct frame {
 };
 static struct frame g_f[MAXF];
 static int g_n, g_bw, g_bh;
+/* per picture: a scene refresh, a cut told ahead, measured in time */
+static unsigned char g_refresh[MAXF], g_cut_ahead[MAXF], g_in_time[MAXF];
 
 static unsigned code(double v)
 {
@@ -232,7 +242,8 @@ int main(int argc, char **argv)
     struct dvbridge_scene_map s;
     dvbridge_scene_map_reset(&s);
     struct count c_bound = {0}, c_peak = {0}, c_fall = {0}, c_ahead = {0}, c_rise = {0}, c_clip = {0},
-                 c_near[3] = {{0}};
+                 c_near[3] = {{0}}, c_avg = {0}, c_cut_ahead = {0};
+    unsigned want_avg = 0, kept = 0, told = 0, told_then = 0;
     unsigned mapped = 0, in_time = 0, rises = 0, ramped = 0, at_peak = 0, nearer[3] = {0}, judged[3] = {0};
     unsigned steps05[3] = {0}, steps1[3] = {0};
     double sum_new[3] = {0}, sum_stat[3] = {0};
@@ -267,8 +278,26 @@ int main(int argc, char **argv)
         now.ahead_n = l1.ahead_n < DVBRIDGE_SCENE_MAP_AHEAD_MAX ? l1.ahead_n : DVBRIDGE_SCENE_MAP_AHEAD_MAX;
         for (unsigned k = 0; k < now.ahead_n; ++k)
             now.ahead_max_pq[k] = l1.ahead_max_pq[k];
+        now.avg_pq = l1.avg_pq;
+        now.ahead_cut = l1.ahead_cut;
+        g_refresh[i] = l1.refresh;
+        g_cut_ahead[i] = l1.ahead_cut;
+        g_in_time[i] = measured;
+        const bool was = s.present;
         float mx = 0;
         const bool present = dvbridge_scene_map_next(&s, &now, &mx);
+        /* the average: on the first picture of a scene, its own, or the one before where a cut is told among the
+         * pictures measured after it; below the brightest; held within the scene */
+        if (l1.measured && (l1.refresh || !was)) {
+            if (was && l1.ahead_cut)
+                ++kept;
+            else
+                want_avg = l1.avg_pq;
+            const unsigned top = s.max ? s.max - 1 : 0;
+            want_avg = want_avg > top ? top : want_avg;
+        }
+        if (present && s.avg != want_avg)
+            note(&c_avg, i);
         /* (the code it is mapped from: the peak itself held at the code under it) */
         const unsigned cur = present ? (unsigned)floorf(mx * 4095.0f + 1e-3f) : 0;
         /* the brightest of the scene up to this picture, as dvbridge_measured holds a scene (codes, floored at
@@ -279,6 +308,21 @@ int main(int argc, char **argv)
             so_far = 0;
         if (own > so_far)
             so_far = own;
+        /* the cut told ahead, against what dvbridge_measured tells of the pictures measured after it then: of its
+         * scene, all of them that have content in the scene up to them (at most its count); else fewer than were
+         * measured */
+        if (measured && ahead > 0) {
+            const int after = i + ahead < g_n ? ahead : g_n - 1 - i;
+            unsigned acc = so_far, can = 0;
+            for (int j = i + 1; j <= i + after; ++j) {
+                const unsigned o = own_of(&g_f[j]);
+                acc = o > acc ? o : acc;
+                can += acc > 0;
+            }
+            can = can > DVBRIDGE_MEASURED_AHEAD_MAX ? DVBRIDGE_MEASURED_AHEAD_MAX : can;
+            if (l1.ahead_cut ? l1.ahead_n >= (unsigned)after : l1.ahead_n != can)
+                note(&c_cut_ahead, i);
+        }
         own = own > bound ? bound : own;
         if (!present) {
             have_prev = have_before = false;
@@ -363,10 +407,26 @@ int main(int argc, char **argv)
         have_prev = true;
     }
     dvbridge_measured_destroy(m);
+    /* (the cuts told ahead of a picture measured in time, and how many of them a picture measured after it then
+     * confirms, starting a scene when its own turn comes) */
+    for (int i = 0; ahead > 0 && i < g_n; ++i) {
+        if (!g_in_time[i] || !g_cut_ahead[i])
+            continue;
+        bool later = false;
+        for (int j = i + 1; j <= i + ahead && j < g_n; ++j)
+            later = later || g_refresh[j];
+        ++told;
+        told_then += later;
+    }
+    if (s.kept != kept)
+        note(&c_avg, -1);
     printf("%d pictures, %u mapped by their scene (%u measured in time), %u scenes, %u rises within a scene (%u of "
            "them toward a light measured ahead; the map counts %u rises on a light, %u steps toward one); mastering "
-           "peak %.0f cd/m2 = %u codes, %u pictures measured above it, %u mapped from it\n",
-           g_n, mapped, in_time, s.scenes, rises, ramped, s.rises, s.ramps, stat_peak, bound, s.bounded, at_peak);
+           "peak %.0f cd/m2 = %u codes, %u pictures measured above it, %u mapped from it; %u pictures told a cut "
+           "ahead (%u of them followed by a picture that starts a scene), %u scenes kept the average of the one "
+           "before (the map counts %u)\n",
+           g_n, mapped, in_time, s.scenes, rises, ramped, s.rises, s.ramps, stat_peak, bound, s.bounded, at_peak,
+           told, told_then, kept, s.kept);
     for (int p = 0; p < 3; ++p)
         printf("changes of the curve within a scene at %.0f cd/m2: %u above 0.5 Delta E ITP, %u above 1\n", peaks[p],
                steps05[p], steps1[p]);
@@ -385,6 +445,14 @@ int main(int argc, char **argv)
         "light measured ahead");
     say("clip: a picture measured in time brighter than what it is mapped from", &c_clip,
         "clip: no picture measured in time brighter than what it is mapped from");
+    say("average: not the one of the first picture of the scene, or not the one before kept where a cut is told "
+        "ahead of that picture (-1: the count of scenes that kept it)", &c_avg,
+        "average: that of the first picture of each scene, held within it, the one before kept where a cut is told "
+        "among the pictures measured after that picture");
+    if (ahead > 0)
+        say("cut ahead: told with all the pictures measured after it told as of its scene, or not told with fewer",
+            &c_cut_ahead, "cut ahead: told exactly where fewer of the pictures measured after it are told as of its "
+            "scene than were measured");
     for (int p = 0; p < 3; ++p) {
         char what[160], ok[200];
         snprintf(what, sizeof(what), "nearer: %.0f cd/m2, mapped further from the master than by the static metadata",
