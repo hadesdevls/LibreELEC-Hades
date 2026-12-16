@@ -83,6 +83,7 @@ namespace Hades.Installer
             FirmwareParts();
             Ext4Parts(directory);
             FatParts(directory);
+            DriveParts(directory);
             if (realImage != null) SecureBootReal(directory, realImage);
         }
 
@@ -1085,6 +1086,7 @@ namespace Hades.Installer
                       ReadFatFile(sys, "EFI/BOOT/bootx64.efi").SequenceEqual(plan.Sb.ShimBytes) && ReadFatFile(sys, "EFI/BOOT/mmx64.efi").SequenceEqual(plan.Sb.MmBytes));
                 SbSlot after = SbSlot.Read(DiagFolder.Reader(sto), sto.Length);
                 Check("... and the slot of its storage holds the key that signed", after.Valid && after.KeyPem == key.Pem());
+                DriveReal(sto);
                 File.WriteAllBytes(Path.Combine(directory, "real-sb-system.bin"), sys);
                 File.WriteAllBytes(Path.Combine(directory, "real-sb-storage.bin"), sto);
                 File.WriteAllBytes(Path.Combine(directory, "real-sb-cert.der"), cert);

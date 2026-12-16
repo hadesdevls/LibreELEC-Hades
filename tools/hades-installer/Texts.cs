@@ -81,6 +81,21 @@ namespace Hades.Installer
             return Back(english, forms[0]);
         }
 
+        // A text in English and in every language of the installer, each once: the names that something named in some language may
+        // have (the shortcut on the desktop is named in the language that was in use when it was made)
+        public static List<string> InEvery(string english)
+        {
+            var all = new List<string> { english };
+            foreach (string code in Codes)
+            {
+                string[] forms;
+                if (code == "en" || !Catalog(code).TryGetValue(Key(english), out forms) || forms.Length != 1 || forms[0].Length == 0) continue;
+                string text = Back(english, forms[0]);
+                if (!all.Contains(text)) all.Add(text);
+            }
+            return all;
+        }
+
         // A text with what goes into it by its markers ({0}, {1}...). A translation whose markers do not fit (which the checks of
         // the catalogs do not let through) gives way to the English.
         public static string F(string english, params object[] args)

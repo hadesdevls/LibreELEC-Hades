@@ -379,8 +379,9 @@ namespace Hades.Installer
             return found;
         }
 
-        // The GUID that the partition table gives the partition that starts there (Windows reads it from the disk)
-        static Guid PartitionGuid(int disk, long offset)
+        // The GUID that the partition table gives the partition that starts there (Windows reads it from the disk); also the PARTUUID of
+        // the storage, for its secret (Operations)
+        internal static Guid PartitionGuid(int disk, long offset)
         {
             try
             {
@@ -777,8 +778,27 @@ namespace Hades.Installer
             }
         }
 
-        // whether the desktop has that shortcut already (it is only looked for: then no box offers to make it again)
-        public static bool ShortcutMade { get { return File.Exists(ShortcutPath); } }
+        // whether the desktop has that shortcut already, by its name in any language of the installer: it was named in the language that
+        // was in use when it was made, which may not be the one in use now (it is only looked for: then no box offers to make it again)
+        public static bool ShortcutMade
+        {
+            get { return ShortcutIn(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)) != null; }
+        }
+
+        // The shortcut in that folder, by its name in English or in any catalog of the installer; null: there is none
+        internal static string ShortcutIn(string folder)
+        {
+            foreach (string name in L.InEvery("Restart into LibreELEC Hades.lnk"))
+            {
+                try
+                {
+                    string path = Path.Combine(folder, name);
+                    if (File.Exists(path)) return path;
+                }
+                catch (ArgumentException) { } // (a name that is not one that Windows takes)
+            }
+            return null;
+        }
 
         // What a box for the shortcut says, in the window and in the question
         public static string ShortcutText(bool made)

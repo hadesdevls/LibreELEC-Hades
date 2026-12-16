@@ -109,9 +109,40 @@ namespace Hades.Installer
             Log.Line("whole " + place + (diagnostics ? ", diagnostics on (" + Engine.DiagnosticsKernelLineSummary(plan) + ")" : "") + ": " +
                      result.Bytes + " bytes, written " + result.Written + ", read back " + result.ReadBack + "; " + ids.Summary(plan));
             if (!result.Verified) throw new IOException(Mismatch);
-            // (only now, with everything written and read back: the request to the firmware)
-            if (secure != null) secure.Finish();
+            // (only now, with everything written and read back: the request to the firmware, and the secret of the drive in its storage,
+            // whose PARTUUID is the one that the partition table was given, as Windows reads it from the disk)
+            if (secure != null)
+            {
+                secure.Finish();
+                DiskInfo written = null;
+                foreach (DiskInfo d in Disks.List()) if (d.Number == disk.Number) written = d;
+                PartitionInfo system, storage;
+                if (written != null && Disks.FindHades(written, out system, out storage))
+                {
+                    Guid seen = FirmwareBoot.PartitionGuid(disk.Number, storage.Offset);
+                    if (seen != Guid.Empty && ids.Disk != Guid.Empty && seen != ids.Storage)
+                        secure.NoDrive("Windows reads the storage as " + seen.ToString("D") + ", and the partition table was given " + ids.Storage.ToString("D"));
+                    else ProveDrive(secure, disk.Number, storage, seen != Guid.Empty ? seen : ids.Storage);
+                }
+                else secure.NoDrive("the storage of the disk that was written was not found");
+            }
             return result;
+        }
+
+        // The secret of the drive (SbJob.ProveDrive) in the storage of a disk that was just written: through a handle of the partition,
+        // read back through a handle of the whole disk. Never throws.
+        static void ProveDrive(SbJob secure, int disk, PartitionInfo storage, Guid partUuid)
+        {
+            try
+            {
+                using (FileStream s = Native.OpenPartition(disk, storage.Number, storage.Offset, storage.Size))
+                    secure.ProveDrive(s, storage.Size, DriveSecret.Uuid(partUuid), delegate(long at, int count)
+                    {
+                        using (FileStream raw = Native.OpenDisk(disk, false))
+                            return DriveSecret.Exact(new DiskSlice(raw, storage.Offset, storage.Size), storage.Size)(at, count);
+                    });
+            }
+            catch (Exception e) { secure.NoDrive("the storage could not be opened (" + e.Message + ")"); }
         }
 
         public static string Mismatch
@@ -285,7 +316,12 @@ namespace Hades.Installer
                          "; storage written " + parts[1].Result.Written + ", read back " + parts[1].Result.ReadBack);
                 if (!parts[0].Result.Verified || !parts[1].Result.Verified) throw new IOException(Mismatch);
                 Disks.Refresh(disk.Number);
-                if (secure != null) secure.Finish();
+                if (secure != null)
+                {
+                    secure.Finish();
+                    // (the PARTUUID of the storage is the one that Windows gave it)
+                    ProveDrive(secure, disk.Number, storage, FirmwareBoot.PartitionGuid(disk.Number, storage.Offset));
+                }
             }
             catch (Exception e)
             {
@@ -415,7 +451,13 @@ namespace Hades.Installer
                 if (part.Result.Verified) DiagFolder.Confirm(kept, DiagFolder.Reader(stream, system.Size), system.Size);
             }
             Disks.Refresh(now.Number);
-            if (secure != null && part.Result.Verified) secure.Finish();
+            if (secure != null && part.Result.Verified)
+            {
+                secure.Finish();
+                // the secret of the drive, where its storage has the file for it (one that has started with 2.0); its place is its own,
+                // or the oldest of the map, as the kernel takes it
+                ProveDrive(secure, now.Number, storage, FirmwareBoot.PartitionGuid(now.Number, storage.Offset));
+            }
             Log.Line("update: written " + part.Result.Written + ", read back " + part.Result.ReadBack);
             Log.Line("update: hades-diag: " + kept.Summary());
             if (!part.Result.Verified)
@@ -440,7 +482,9 @@ namespace Hades.Installer
         // volume, NTFS (exFAT on a USB drive, which TVs and other computers read too). imagePath: the image that is chosen
         // in the window, if any, which is kept too. A USB drive that holds this program, the image or files of the user is
         // not offered at all (Disks.Classify), as for an install.
-        public static string Uninstall(DiskInfo disk, string imagePath, Report report, Place place = Place.Internal)
+        // firmware: for the tests, a firmware in memory; null: the one of this PC, where writing it is allowed (WindowsFirmware.Allowed).
+        // Once the partitions are gone, the entry of the storage goes from HadesDrives of this PC (ForgetDrive).
+        public static string Uninstall(DiskInfo disk, string imagePath, Report report, Place place = Place.Internal, IFirmware firmware = null)
         {
             Keep keep = Disks.Keeping(imagePath);
             DiskInfo now = Current(disk, place, 0, keep, false);
@@ -450,6 +494,48 @@ namespace Hades.Installer
             PartitionInfo held, before;
             Removal how = HowToRemove(now, system, storage, keep, out held, out before);
             if (how == Removal.Refused) throw OnHades(held);
+            // (the PARTUUID of the storage, read before it goes)
+            Guid storageGuid = FirmwareBoot.PartitionGuid(disk.Number, storage.Offset);
+            try { return UninstallCore(disk, place, now, system, storage, how, before, report); }
+            finally { ForgetDrive(firmware, storageGuid, HadesGone(disk.Number)); }
+        }
+
+        // the disk of that number has no Hades on it now (false where it cannot be told)
+        static bool HadesGone(int disk)
+        {
+            try
+            {
+                foreach (DiskInfo d in Disks.List())
+                {
+                    PartitionInfo system, storage;
+                    if (d.Number == disk) return !Disks.FindHades(d, out system, out storage);
+                }
+            }
+            catch (Exception e) { Log.Line("uninstall: the disk could not be looked at again (" + e.Message + ")"); }
+            return false;
+        }
+
+        // The entry of the storage that went, out of HadesDrives of this PC (DriveSecret.Forget); only when the partitions of Hades are
+        // gone from the disk (gone), never with the firmware of this PC from the tests. Never throws.
+        static void ForgetDrive(IFirmware fw, Guid storageGuid, bool gone)
+        {
+            try
+            {
+                if (!gone) { Log.Line("uninstall: Hades is still on the disk: HadesDrives is left as it is"); return; }
+                if (fw == null)
+                {
+                    if (!Native.Uefi) { Log.Line("uninstall: this PC does not start by UEFI: no HadesDrives"); return; }
+                    if (!WindowsFirmware.Allowed) { Log.Line("uninstall: HadesDrives is not written from here"); return; }
+                    fw = new WindowsFirmware();
+                }
+                Log.Line("uninstall: " + DriveSecret.Forget(fw, DriveSecret.Uuid(storageGuid)));
+            }
+            catch (Exception e) { Log.Line("uninstall: HadesDrives not looked at (" + e.Message + ")"); }
+        }
+
+        static string UninstallCore(DiskInfo disk, Place place, DiskInfo now, PartitionInfo system, PartitionInfo storage, Removal how,
+                                    PartitionInfo before, Report report)
+        {
             // (never a disk with anything else on it, nor one that holds what must be kept)
             if (how == Removal.WholeDisk)
             {

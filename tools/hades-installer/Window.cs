@@ -1575,9 +1575,10 @@ namespace Hades.Installer
             }
             sb.AppendLine(next() + L.T("The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else."));
             sb.AppendLine();
-            sb.AppendLine(next() + L.T("What it writes in the firmware of this PC, once, when it finishes: a request of about 1 KB for the boot program " +
-                                       "of Hades (shim) to offer that key at the next start of Hades. Nothing else: it does not change the Secure Boot " +
-                                       "lists of the PC (db, KEK, PK, dbx), the boot order or the start of Windows, and nothing of it stays running."));
+            sb.AppendLine(next() + L.T("What it writes in the firmware of this PC when it finishes: a request of about 1 KB for the boot program of " +
+                                       "Hades (shim) to offer that key at the next start of Hades, and a short list with which Hades recognizes its " +
+                                       "drive when it starts (about 100 bytes for each drive). Nothing else: it does not change the Secure Boot lists " +
+                                       "of the PC (db, KEK, PK, dbx), the boot order or the start of Windows, and nothing of it stays running."));
             sb.AppendLine();
             sb.AppendLine(next() + L.T("The first time Hades starts, a blue screen appears (it is normal). Choose “Enroll MOK”, “Continue”, “Yes”, type " +
                                        "the 4-digit code that this installer shows you when it is done, and choose “Reboot”. It is done once; after " +
@@ -1924,6 +1925,16 @@ namespace Hades.Installer
                     Label steps = text(how3, 12.5f, "", Ui.Soft);
                     int h = TextRenderer.MeasureText(how3, steps.Font, new Size(Ui.S(W), 0), TextFormatFlags.WordBreak).Height;
                     steps.SetBounds(Ui.S(x), Ui.S(y), Ui.S(W), h + Ui.S(2));
+                    y += (int)Math.Ceiling(h / Ui.Scale) + 6;
+                }
+                // the secret of the drive could not be written, and this PC lists other drives: the first start asks (DriveSecret.Result)
+                if (doneSecure.Drive != null && doneSecure.Drive.WillAsk)
+                {
+                    string asks = L.T("The first time Hades starts with Secure Boot, it may ask whether this drive is yours. If it is, press Enter " +
+                                      "(or the power button once).");
+                    Label ask = text(asks, 12.5f, "", Ui.Soft);
+                    int h = TextRenderer.MeasureText(asks, ask.Font, new Size(Ui.S(W), 0), TextFormatFlags.WordBreak).Height;
+                    ask.SetBounds(Ui.S(x), Ui.S(y), Ui.S(W), h + Ui.S(2));
                     y += (int)Math.Ceiling(h / Ui.Scale) + 6;
                 }
             }

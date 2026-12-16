@@ -17,9 +17,9 @@ if (-not (Test-Path -LiteralPath $csc)) { throw "The C# compiler of Windows was 
 New-Item -ItemType Directory -Force $Out | Out-Null
 $product = 'AssemblyInfo.cs', 'Model.cs', 'Image.cs', 'BootMenus.cs', 'Diagnostics.cs', 'Disks.cs', 'SecureBoot.cs', 'Ext4.cs', 'Fat.cs',
            'SecureJob.cs', 'Operations.cs', 'Ui.cs', 'Signature.cs', 'Download.cs', 'Window.cs', 'FirmwareBoot.cs', 'Program.cs',
-           'Texts.cs', 'Ids.cs'
+           'Texts.cs', 'Ids.cs', 'DriveSecret.cs'
 $tests = 'TestVectors.cs', 'SecureBootTests.cs', 'SecureBootCapture.cs', 'SecureBootVhd.cs', 'Tests.cs', 'BootTests.cs', 'VhdTest.cs',
-         'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs', 'IdsTests.cs'
+         'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs', 'IdsTests.cs', 'DriveVectors.cs', 'DriveTests.cs'
 # The sources are UTF-8 without a byte order mark: /codepage says so, or the accents and quotes of the texts
 # would depend on what the compiler guesses.
 # There is no /deterministic: the compiler that Windows brings is the one of C# 5 (.NET Framework 4), which does
@@ -43,8 +43,8 @@ function Build-Installer([string]$name, [string[]]$files, [string[]]$extra)
 }
 $published = Build-Installer 'LibreELEC-Hades-Installer.exe' $product @()
 $withTests = Build-Installer 'LibreELEC-Hades-Installer-tests.exe' ($product + $tests) @('/define:HADES_TESTS')
-# The published program must carry nothing of the tests: no piece of the data of TestVectors.cs (40 characters of each
-# of its values: the test key, the certificates, the two packed images, the hashes), no PEM key (the header followed by
+# The published program must carry nothing of the tests: no piece of the data of TestVectors.cs and DriveVectors.cs (40
+# characters of each of their values: the test key, the certificates, the packed images, the hashes), no PEM key (the header followed by
 # its body; the installer itself writes and reads the PEM of the key that it makes for a PC, so the header alone is
 # its own), no packed image (gzip in base64 starts "H4sI"), and no class of the tests. Strings of a .NET program are
 # UTF-16 and its names UTF-8, so both are looked for.
@@ -52,10 +52,15 @@ $bytes = [System.IO.File]::ReadAllBytes($published)
 $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
 $wide = [System.Text.Encoding]::Unicode.GetString($bytes, 0, $bytes.Length - ($bytes.Length % 2)) +
         [System.Text.Encoding]::Unicode.GetString($bytes, 1, ($bytes.Length - 1) - (($bytes.Length - 1) % 2))
-$words = @("PRIVATE KEY-----`nMII", 'H4sI', 'SbVectors', 'SelfTest', 'VhdTest', 'FakeFirmware', 'TestKeyPem', 'Ext4Small', 'Ext4Big', 'SignatureVectors')
-$vectors = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'TestVectors.cs'))
-foreach ($m in [regex]::Matches($vectors, '"([^"]{64,})"')) { $words += [regex]::Match($m.Groups[1].Value, '(?<!\\)[A-Za-z0-9+/=]{40}').Value }
-if ($words.Count -lt 19) { throw "TestVectors.cs gave $($words.Count - 10) values to look for, not the 9 or more that it has" }
+$words = @("PRIVATE KEY-----`nMII", 'H4sI', 'SbVectors', 'SelfTest', 'VhdTest', 'FakeFirmware', 'TestKeyPem', 'Ext4Small', 'Ext4Big', 'SignatureVectors',
+           'DriveVectors', 'Ext4Drive4k', 'Ext4Drive1k')
+foreach ($file in @(@('TestVectors.cs', 9), @('DriveVectors.cs', 2)))
+{
+  $before = $words.Count
+  $vectors = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot $file[0]))
+  foreach ($m in [regex]::Matches($vectors, '"([^"]{64,})"')) { $words += [regex]::Match($m.Groups[1].Value, '(?<!\\)[A-Za-z0-9+/=]{40}').Value }
+  if ($words.Count - $before -lt $file[1]) { throw "$($file[0]) gave $($words.Count - $before) values to look for, not the $($file[1]) or more that it has" }
+}
 foreach ($word in $words)
 {
   if ($word.Length -eq 0 -or $text.Contains($word) -or $wide.Contains($word)) { throw "The published program carries '$word', which belongs to the tests" }

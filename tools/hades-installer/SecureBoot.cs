@@ -459,11 +459,23 @@ namespace Hades.Installer
         const string OidSha256Rsa = "1.2.840.113549.1.1.11";
         public const string NameStart = "LibreELEC Hades Secure Boot ";
 
+        // The mark of a key that this installer made itself, from LibreELEC Hades 2.0 on: an extension of Hades's own, not critical,
+        // whose OID is 2.25.34302950247156877496004037119261977073 (the UUID 19ce8206-23bb-420c-8598-a7748366a9f1) and whose value is
+        // INTEGER 2. Hades offers a new key only to a PC whose certificate does not have it (a key of before, which its versions
+        // before 2.0 may have left copies of). Kept as its bytes: Der.Oid takes each arc as a long, and this one is of 128 bits.
+        public const string Mark2Oid = "2.25.34302950247156877496004037119261977073";
+        public static readonly byte[] Mark2 =
+        {
+            0x30, 0x1a, 0x06, 0x13, 0x69, 0xb3, 0xce, 0xc1, 0x81, 0xc4, 0xbb, 0xda, 0x88, 0x99, 0x85, 0xcc, 0xa9, 0xee, 0xc8, 0x9b,
+            0x9a, 0xd3, 0x71, 0x04, 0x03, 0x02, 0x01, 0x02
+        };
+
         // A self-signed X.509 v3 certificate of the key: serial of 16 random bytes (not negative), SHA-256 with RSA, the same
         // issuer and subject "CN=LibreELEC Hades Secure Boot <YYYY-MM-DD> <8 hex>", valid from now (UTCTime) to 9999-12-31
         // 23:59:59 (GeneralizedTime); basicConstraints CA:FALSE (critical), keyUsage digitalSignature (critical),
-        // extendedKeyUsage codeSigning, subjectKeyIdentifier. serial: for the tests, the bytes of it; null: random.
-        public static byte[] Make(SbKey key, DateTime utcNow, byte[] serial)
+        // extendedKeyUsage codeSigning, subjectKeyIdentifier, and, for a key that this program has just made (madeHere), the mark
+        // Mark2, last. serial: for the tests, the bytes of it; null: random.
+        public static byte[] Make(SbKey key, DateTime utcNow, byte[] serial, bool madeHere = true)
         {
             if (serial == null)
             {
@@ -491,7 +503,8 @@ namespace Hades.Installer
                 ext("2.5.29.19", true, Der.Seq()),                                                       // basicConstraints: CA false
                 ext("2.5.29.15", true, new byte[] { 0x03, 0x02, 0x07, 0x80 }),                           // keyUsage: digitalSignature
                 ext("2.5.29.37", false, Der.Seq(Der.Oid("1.3.6.1.5.5.7.3.3"))),                          // extendedKeyUsage: codeSigning
-                ext("2.5.29.14", false, Der.Octets(ski)));                                               // subjectKeyIdentifier
+                ext("2.5.29.14", false, Der.Octets(ski)),                                                // subjectKeyIdentifier
+                madeHere ? Mark2 : new byte[0]);                                                         // the mark of a key of 2.0
             byte[] tbs = Der.Seq(Der.Tlv(0xA0, Der.Int(2)), Der.Tlv(2, serial), alg, name, validity, name, spki,
                                  Der.Tlv(0xA3, extensions));
             byte[] sig = key.Sign(Hash(tbs));
@@ -790,7 +803,7 @@ namespace Hades.Installer
         }
     }
 
-    // ---- the firmware: what is read, and the three variables that may be written
+    // ---- the firmware: what is read, and the four variables that may be written
 
     interface IFirmware
     {
@@ -801,7 +814,8 @@ namespace Hades.Installer
     }
 
     // The firmware of this PC, through the calls of Windows. It writes (and deletes) nothing but MokNew, MokAuth and MokTimeout
-    // in shim's GUID, and only once the window has said that writing is allowed (Allowed): the tests never do.
+    // in shim's GUID and HadesDrives in Hades's (DriveRules), and only once the window has said that writing is allowed (Allowed):
+    // the tests never do.
     sealed class WindowsFirmware : IFirmware
     {
         public static bool Allowed;
@@ -862,11 +876,18 @@ namespace Hades.Installer
             return null;
         }
 
+        // shim's three variables in shim's GUID, and Hades's list of its drives in Hades's GUID: nothing else, in no other GUID
+        internal static bool Writable(string name, Guid guid)
+        {
+            if (guid == Mok.ShimGuid) return name == Mok.New || name == Mok.Auth || name == Mok.Timeout;
+            return guid == DriveRules.Guid && name == DriveRules.Name;
+        }
+
         static void Allow(string name, Guid guid)
         {
             if (!Allowed) throw new InvalidOperationException("firmware variables are not written from here");
-            if (guid != Mok.ShimGuid || (name != Mok.New && name != Mok.Auth && name != Mok.Timeout))
-                throw new InvalidOperationException("only MokNew, MokAuth and MokTimeout of shim are written");
+            if (!Writable(name, guid))
+                throw new InvalidOperationException("only MokNew, MokAuth and MokTimeout of shim, and HadesDrives of Hades, are written");
             if (!Privilege()) throw new InvalidOperationException("Windows did not give the privilege to write firmware variables");
         }
 

@@ -166,7 +166,10 @@ Secure Boot (optional)
     with the file HADES-SB.CER, then "Delete MOK" on the blue screen of the next start.)
   - The installer never changes the keys of Secure Boot (PK, KEK, db, dbx) or the boot entries of the PC.
     The only things it can write in the firmware are the three variables with which shim is asked to offer
-    the key at the next start (MokNew, MokAuth and MokTimeout), and only when this box is ticked.
+    the key at the next start (MokNew, MokAuth and MokTimeout) and the short list with which Hades
+    recognizes its drive when it starts (HadesDrives), and only when this box is ticked; removing Hades
+    takes its drive off that list again. The list keeps no secret: for each drive, the SHA-256 of a random
+    secret that only the Hades storage of that drive holds.
 
 Removing it
   - From a USB drive: open the installer, choose "On a USB drive", the drive, and "Remove LibreELEC Hades
@@ -184,7 +187,8 @@ What the installer never does
     whole disk".
   - It does not touch the boot of Windows or its boot partition.
   - It does not change the keys of Secure Boot or the boot entries of the PC (only, with the Secure Boot box
-    ticked, the three variables that ask shim to offer the key of Hades, and it can delete them again).
+    ticked, the three variables that ask shim to offer the key of Hades, which it can delete again, and the
+    list with which Hades recognizes its drive, from which removing Hades takes the drive off again).
   - It sends nothing anywhere. It uses the network only when you click "Download...", and then only to
     fetch from GitHub the signed list of the releases and the image that you choose.
   What it does is written to LibreELEC-Hades-Installer.log, next to the program. That file names the

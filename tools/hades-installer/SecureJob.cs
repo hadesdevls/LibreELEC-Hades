@@ -113,6 +113,7 @@ namespace Hades.Installer
         public bool Manual;                // they could not be written: the key is enrolled from the disk, from the blue screen
         public string Note = "";           // for the log
         public SbKey Key;
+        public DriveSecret.Result Drive;   // the secret of the drive (null: not tried)
 
         string signingTime { get { return SigningTime ?? Authenticode.Now(); } }
 
@@ -158,8 +159,9 @@ namespace Hades.Installer
             else if (slot.KeyPem != null)
             {
                 // a key that an earlier try put in the slot, with no certificate on the system partition: it is used, with a certificate of its own
+                // (without the mark of a key of 2.0: that try may have been one of an installer before it, and its key is offered to be renewed)
                 Key = SbKey.FromPem(slot.KeyPem);
-                Cert = SbCert.Make(Key, DateTime.UtcNow, null);
+                Cert = SbCert.Make(Key, DateTime.UtcNow, null, false);
                 NewKey = true;
                 Code = Mok.NewCode();
                 Log.Line("secure boot, update: the key of the slot (" + Key.Short() + ") has no certificate on the disk: a new one is made and enrolled");
@@ -214,6 +216,55 @@ namespace Hades.Installer
                 Note = "the request to enrol the key could not be made (" + e.Message + ")";
                 Log.Line("secure boot: " + Note);
             }
+        }
+
+        // After everything was written and read back: the secret of the drive in its storage and its entry in HadesDrives of this PC
+        // (DriveSecret), so that the first start with Secure Boot proves the drive and asks nothing. partition: the storage, read and
+        // written from its start; uuid: its PARTUUID; readBack: a reader of it from the disk, through a handle of its own. It never
+        // throws: where it cannot be done, nothing is written, and it says why (the first start then asks only where this PC lists other
+        // drives and none of them is this one: DriveSecret.Result.WillAsk).
+        public void ProveDrive(Stream partition, long size, string uuid, Func<long, int, byte[]> readBack)
+        {
+            try
+            {
+                IFirmware fw = Firmware;
+                if (fw == null)
+                {
+                    if (!Native.Uefi)
+                    {
+                        Drive = new DriveSecret.Result();
+                        Drive.Note = "this PC does not start by UEFI: no list of drives";
+                        Log.Line("secure boot, the secret of the drive: " + Drive.Note);
+                        return;
+                    }
+                    fw = new WindowsFirmware();
+                }
+                Drive = DriveSecret.Make(fw, partition, size, uuid, readBack);
+            }
+            catch (Exception e)
+            {
+                Drive = new DriveSecret.Result();
+                Drive.Note = "it could not be made (" + e.Message + ")";
+            }
+            Log.Line("secure boot, the secret of the drive" + (Drive.Uuid != null ? " (storage " + Drive.Uuid + ")" : "") + ": " +
+                     (Drive.Written ? "" : "NOT written: ") + Drive.Note +
+                     (Drive.Steps.Count > 0 ? " (" + string.Join("; ", Drive.Steps.ToArray()) + ")" : "") +
+                     (Drive.WillAsk ? "; the first start with Secure Boot will ask whether the drive is the user's" : ""));
+        }
+
+        // The secret of the drive could not even be tried: why, for the log; and whether the first start may ask (this PC lists drives)
+        public void NoDrive(string why)
+        {
+            Drive = new DriveSecret.Result();
+            Drive.Note = why;
+            try
+            {
+                IFirmware fw = Firmware ?? (Native.Uefi ? new WindowsFirmware() : null);
+                Drive.ListHadEntries = fw != null && DriveRules.Count(fw.Get(DriveRules.Name, DriveRules.Guid)) > 0;
+            }
+            catch (Exception) { }
+            Log.Line("secure boot, the secret of the drive: NOT written: " + why +
+                     (Drive.WillAsk ? "; the first start with Secure Boot may ask whether the drive is the user's" : ""));
         }
 
         public void Dispose()
