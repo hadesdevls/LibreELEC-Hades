@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:03:41 +0000
+Subject: [PATCH] updates: a copy of the settings is made whole or not at all
+
+Before an update, and before a restore, the client keeps a copy of the
+settings and then removes the older copies beyond the newest ones. A
+folder that could not be listed, or a file whose kind could not be
+told, was left out without a word: the copy was said to be made, and
+two such copies could push out the whole ones before them. The folder
+of the copies was also made, and its mode set, through a link in its
+place.
+
+A copy that would leave out part of the settings is now not made, and
+the copies before it are kept; what is said names the folder of the
+settings that could not be read (/storage/.kodi, for example), not the
+files in it. What is gone by the time it is looked at is still not
+there to copy. The folder of the copies, and the folder that holds it,
+are opened without following a link, and the copy is written and
+renamed inside that folder only: a link in either place fails the copy.
+---
+ resources/lib/hades_update.py | 103 +++++++++++++++++++++++++---------
+ 1 file changed, 76 insertions(+), 27 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index 2f440a3..a995e2a 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -1643,17 +1643,27 @@ def builder_version(os_release='/etc/os-release'):
+     return None
+ 
+ 
+-def _backup_entries(dirs, skip=BACKUP_SKIP, skip_file=BACKUP_SKIP_FILE):
++def _backup_entries(dirs, skip=BACKUP_SKIP, skip_file=BACKUP_SKIP_FILE, complete=False):
+     '''What LibreELEC's backup (system.py, tar_add_folder) adds of dirs, in its order: each link (not what it points to),
+     mount point (alone), empty folder and file, but not BACKUP_SKIP nor the files that BACKUP_SKIP_FILE matches.
+-    Returns (paths, the bytes that the tar of them takes, at most).'''
++    Returns (paths, the bytes that the tar of them takes, at most). What is gone by the time it is looked at is not
++    there to copy; what is there but cannot be read (a folder that cannot be listed, a file whose kind cannot be told)
++    is left out, unless complete: then it raises OSError, which names the folder of dirs that it is in and why, but no
++    name below it (those of the files of the settings are the person's).'''
+     paths, size = [], 0
+ 
+-    def add(folder):
++    def missed(top, e):
++        if complete:
++            raise OSError(e.errno, f'the copy would leave out part of {top}, which could not be read ({e.strerror})')
++
++    def add(folder, top):
+         nonlocal size
+         try:
+             items = sorted(os.listdir(folder))
+-        except OSError:
++        except FileNotFoundError:
++            return
++        except OSError as e:
++            missed(top, e)
+             return
+         for item in items:
+             path = os.path.join(folder, item)
+@@ -1661,7 +1671,10 @@ def _backup_entries(dirs, skip=BACKUP_SKIP, skip_file=BACKUP_SKIP_FILE):
+                 continue
+             try:
+                 st = os.lstat(path)
+-            except OSError:
++            except FileNotFoundError:
++                continue
++            except OSError as e:
++                missed(top, e)
+                 continue
+             if stat.S_ISLNK(st.st_mode) or os.path.ismount(path):
+                 paths.append(path)
+@@ -1669,20 +1682,23 @@ def _backup_entries(dirs, skip=BACKUP_SKIP, skip_file=BACKUP_SKIP_FILE):
+             elif stat.S_ISDIR(st.st_mode):
+                 try:
+                     empty = not os.listdir(path)
+-                except OSError:
++                except FileNotFoundError:
++                    continue
++                except OSError as e:
++                    missed(top, e)
+                     continue
+                 if empty:
+                     paths.append(path)
+                     size += 512
+                 else:
+-                    add(path)
++                    add(path, top)
+             elif not skip_file.fullmatch(path):
+                 paths.append(path)
+                 size += 512 + (st.st_size + 511) // 512 * 512
+ 
+     for d in dirs:
+         if os.path.isdir(d) and not os.path.islink(d):
+-            add(d)
++            add(d, d)
+     return paths, size + BACKUP_MARGIN
+ 
+ 
+@@ -1701,44 +1717,77 @@ def _copy_name(version, now, os_release, kind):
+     return f'LibreELEC-Hades-{version}-{stamp}-before-{kind}.tar.zst'
+ 
+ 
++def _copy_folder(folder):
++    '''folder, of the copies of the settings, made when it is not there, for its owner only: a descriptor of it, opened
++    without following a link in its place nor in that of the folder that holds it (TRUST_DIR). A link in either place,
++    or anything but a folder, raises OSError: no copy of the settings, which holds passwords and keys, is written
++    through it into another folder (one that a share of the network serves, say), nor is the mode of another folder
++    changed.'''
++    parent, base = os.path.split(os.path.normpath(folder))
++    os.makedirs(parent, mode=0o700, exist_ok=True)
++    try:
++        pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
++        try:
++            try:
++                os.mkdir(base, 0o700, dir_fd=pfd)
++            except FileExistsError:
++                pass
++            fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=pfd)
++        finally:
++            os.close(pfd)
++    except OSError as e:
++        if e.errno in (errno.ELOOP, errno.ENOTDIR):
++            raise OSError(e.errno, f'{folder}, or the folder that holds it, is not a folder of its own (a link, or a '
++                                   'file, is in its place): no copy of the settings is written through it') from e
++        raise
++    try:
++        os.fchmod(fd, 0o700)
++    except OSError:
++        os.close(fd)
++        raise
++    return fd
++
++
+ def _keep_copy(folder, name, dirs, skip, need):
+     '''A copy of the settings, as LibreELEC's backup makes it (System > Backup, which System > Backup > Restore puts back:
+     the same folders, a tar.zst of level 3, GNU format, the paths without their first /), of dirs without skip
+-    (_backup_entries), written beside folder/name (the owner only, in a folder of the owner only) and renamed into it.
+-    Made only when the storage has need(the most that the copy takes) bytes free. Returns (MADE, its path),
+-    (SKIPPED, the MB missing) or (FAILED, why).'''
+-    path, part = os.path.join(folder, name), os.path.join(folder, f'.{name}.part')
+-    try:
+-        os.makedirs(folder, mode=0o700, exist_ok=True)
+-        os.chmod(folder, 0o700)
+-        paths, size = _backup_entries(dirs, skip)
++    (_backup_entries), written beside folder/name (the owner only, in a folder of the owner only, _copy_folder) and
++    renamed into it. Made only when the storage has need(the most that the copy takes) bytes free, and only whole: a
++    copy that would leave out part of the settings (a folder that cannot be read) is not made, and the copies before it
++    are kept. Returns (MADE, its path), (SKIPPED, the MB missing) or (FAILED, why).'''
++    path, part = os.path.join(folder, name), f'.{name}.part'
++    dfd = None
++    try:
++        dfd = _copy_folder(folder)
++        paths, size = _backup_entries(dirs, skip, complete=True)
+         st = os.statvfs(folder)
+         free = st.f_bavail * st.f_frsize
+         if free < need(size):
+             return SKIPPED, mb(need(size) - free)
+         import tarfile
+-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
++        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+         with os.fdopen(fd, 'wb') as out:
+             with tarfile.open(fileobj=out, mode='w:zst', level=3, format=tarfile.GNU_FORMAT) as tar:
+                 for p in paths:
+                     try:
+                         tar.add(p, recursive=False)
+                     except FileNotFoundError:
++                        # (gone since it was listed: not there to copy)
+                         continue
+             out.flush()
+             os.fsync(out.fileno())
+-        os.replace(part, path)
+-        dfd = os.open(folder, os.O_RDONLY)
+-        try:
+-            os.fsync(dfd)
+-        finally:
+-            os.close(dfd)
++        os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
++        os.fsync(dfd)
+     except (OSError, ValueError, ImportError) as e:
+-        try:
+-            os.remove(part)
+-        except OSError:
+-            pass
++        if dfd is not None:
++            try:
++                os.remove(part, dir_fd=dfd)
++            except OSError:
++                pass
+         return FAILED, str(e)
++    finally:
++        if dfd is not None:
++            os.close(dfd)
+     return MADE, path
+ 
+ 

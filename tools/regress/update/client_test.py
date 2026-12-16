@@ -765,6 +765,55 @@ check('backup: the copy kept when 1.3.2 was left', hu.backup_for('1.3.2', BF) ==
       os.path.join(BF, 'LibreELEC-Hades-1.3.2-20261203T000000Z-before-update.tar.zst'))
 check('backup: none for a version never left', hu.backup_for('1.3.1', BF) is None)
 check('backup: a version with a space, as a name holds it', hu._name_version('1.0 RC2') == '1.0-RC2')
+# (a copy that would leave out part of the settings is not made, and the copies before it are kept; it says which
+# folder, not which files)
+real_listdir, real_lstat = os.listdir, os.lstat
+
+
+def cannot_list(p='.'):
+    if p == os.path.join(S, '.kodi/userdata/addon_data'):
+        raise OSError(5, 'Input/output error')
+    return real_listdir(p)
+
+
+def cannot_stat(p, *args, **kw):
+    if p == os.path.join(S, '.config/autostart.sh'):
+        raise OSError(5, 'Input/output error')
+    return real_lstat(p, *args, **kw)
+
+
+before = sorted(real_listdir(BF))
+for fake, top, stamp in ((cannot_list, '/storage/.kodi', '2026-12-23T10:00:00Z'),
+                         (cannot_stat, '/storage/.config', '2026-12-24T10:00:00Z')):
+    if fake is cannot_list:
+        os.listdir = fake
+    else:
+        os.lstat = fake
+    try:
+        got = hu.backup(0, BF, '2.0', state_dir=SD, now=hu.parse_time(stamp), os_release=OSR)
+    finally:
+        os.listdir, os.lstat = real_listdir, real_lstat
+    check(f'backup: one that would leave out part of {top} is not made, and says so (not its files)',
+          got[0] == hu.FAILED and f'part of {top},' in got[1] and 'addon_data' not in got[1]
+          and 'autostart' not in got[1], got)
+    check(f'backup: ... and the copies before it are kept ({top})', sorted(real_listdir(BF)) == before,
+          sorted(real_listdir(BF)))
+check('backup: failed, said', (hu.last_backup(os.path.join(SD, 'last-backup')) or ('',))[0] == 'failed')
+# (nor written through a link in the place of its folder, or of the folder that holds it)
+BT = fresh('backups-elsewhere')
+os.chmod(BT, 0o755)
+BL = os.path.join(fresh('backups-link'), 'backups')
+os.symlink(BT, BL)
+got = hu.backup(0, BL, '2.0', state_dir=SD, now=hu.parse_time('2026-12-25T10:00:00Z'), os_release=OSR)
+check('backup: not through a link in the place of its folder, nor that folder\'s mode changed', got[0] == hu.FAILED
+      and 'not a folder of its own' in got[1] and real_listdir(BT) == [] and (os.stat(BT).st_mode & 0o777) == 0o755,
+      (got, real_listdir(BT)))
+PL = os.path.join(T, 'copies-parent-link')
+os.symlink(BT, PL)
+got = hu.backup(0, os.path.join(PL, 'backups'), '2.0', state_dir=SD, now=hu.parse_time('2026-12-25T10:00:00Z'),
+                os_release=OSR)
+check('backup: nor through a link in the place of the folder that holds it', got[0] == hu.FAILED
+      and 'not a folder of its own' in got[1] and real_listdir(BT) == [], (got, real_listdir(BT)))
 # restore: what LibreELEC's restore does with it (backup-restore: extractall into /, filter fully_trusted) gives back the
 # same files
 R = fresh('restore')
