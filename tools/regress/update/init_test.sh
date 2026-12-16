@@ -29,15 +29,20 @@
 #     asked of the client, the update left in the folder, what is missing said); all three, or none, as before;
 #   - hades_update_incoming: a folder for the check that cannot be made stops the update (never a check skipped);
 #   - hades_update_folder: an update folder that is a link is refused, and nothing is removed through it, before
-#     anything else of check_update (its do_cleanup removes every name of the folder);
+#     anything else of check_update (its do_cleanup removes the updates and what they leave there);
 #   - hades_update_take: only what the archive brings is taken (KERNEL, SYSTEM and their .md5 of before removed first),
-#     and a removal or a move that fails stops the update;
+#     and a removal or a move that fails stops the update; the names it brings are kept for do_cleanup
+#     (hades_update_taken), none with a line break (it would be read as two names);
+#   - do_cleanup (hades_update_leftovers): after an attempt, what the update left in its folder is removed (every update
+#     that check_update takes, KERNEL and SYSTEM with their .md5 and .check.md5 files, also by the name of the kernel of
+#     an image, the names that the archive brought, the proofs of the channel and their .part files, .tmp, .nocheck and
+#     .nocompat), and nothing else of the folder (LibreELEC removed every name that starts with a letter or a digit);
 #   - where check_update calls them: after check_is_compatible and before the signing for Secure Boot, and just before
 #     the boot partition is written; hades_update_used after the gate and after the proof of Secure Boot.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths
 # (/update, /sysroot, /tmp, "/flash/) moved under a folder of the test; hades_in_sysroot, StartProgress, StopProgress,
 # hades_update_say, hades_update_result, hades_update_fail, hades_sb_installed, hades_sb_say, hades_sb_fail,
-# hades_confirm and mount are stand-ins.
+# hades_confirm, mount and sync are stand-ins.
 # Usage: init_test.sh <busybox> <init>
 # Then each of its mutations (a copy of the init with one rule taken out) must fail at least one check: "mutation Mn
 # caught". Exit 0 when every check passes and every mutation is caught, 1 otherwise, 2 when the test could not run.
@@ -52,7 +57,8 @@ R=$T/root
 CLIENT=/usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_update.pyc
 TARN=LibreELEC-Hades-2.0.1-Generic.x86_64.tar
 FNS="hades_update_used hades_update_incoming hades_update_backup hades_update_gate hades_sb_proof hades_update_anchor
-     hades_drop_cache hades_md5_of hades_sb_missing hades_update_folder hades_update_take"
+     hades_drop_cache hades_md5_of hades_sb_missing hades_update_folder hades_update_take hades_update_taken
+     hades_update_leftovers hades_sb_drop do_cleanup"
 
 # the functions of the init under test ($1) into $2, their absolute paths under $R; 1 when one is missing or a path of the
 # computer is left
@@ -100,6 +106,7 @@ hades_sb_say() { echo "\$1" >> \$R/kmsg; }
 hades_sb_fail() { echo "sb-fail: \$1" >> \$R/result; }
 hades_confirm() { echo "\$1|\$2" >> \$R/asked; return \$(cat \$R/press); }
 mount() { echo "mount \$*" >> \$R/mounts; }
+sync() { :; }
 hades_in_sysroot() {
   local out=\$1
   shift
@@ -362,6 +369,31 @@ checks() { # the checks, on the init $1
   harness hades_update_take
   ok $(has out 'returned 1' && [ ! -e "$U/KERNEL" ] && [ ! -e "$U/SYSTEM" ]; echo $?) \
     'take: a move that fails stops the update, and no KERNEL or SYSTEM of before is left to be taken for it'
+  # --- do_cleanup: what the update left in its folder, and nothing else of it
+  local n gone=0
+  local LEFT="other.tar x.img.gz y.img KERNEL KERNEL.md5 SYSTEM SYSTEM.md5 KERNEL.check.md5 SYSTEM.check.md5
+              @KERNEL_NAME@ @KERNEL_NAME@.md5 @KERNEL_NAME@.check.md5 hades-manifest.json hades-manifest.json.sig
+              hades-releases.json hades-releases.json.sig hades-manifest.json.part hades-manifest.json.sig.part
+              hades-releases.json.part hades-releases.json.sig.part .nocheck .nocompat"
+  setup; mkdir -p "$U/fotos"; : > "$U/fotos/a.jpg"; echo mine > "$U/notes.txt"; : > "$U/$TARN.sha256"
+  : > "$U/SYSTEM.old"; : > "$U/.hidden"; : > "$U/.tmp/x"
+  for n in $LEFT; do : > "$U/$n"; done
+  harness do_cleanup
+  for n in $LEFT $TARN .tmp; do [ -e "$U/$n" ] && gone=1; done
+  ok $(has out 'returned 0' && [ $gone = 0 ]; echo $?) \
+    'cleanup: every update, KERNEL and SYSTEM with their md5 files, the proofs of the channel, .tmp, .nocheck and .nocompat removed'
+  ok $([ "$(cd "$U" && ls -A | tr '\n' ' ')" = ".hidden $TARN.sha256 SYSTEM.old fotos notes.txt " ] &&
+       [ -f "$U/fotos/a.jpg" ] && has storage/.update/notes.txt '^mine$'; echo $?) \
+    'cleanup: nothing else of the update folder removed'
+  setup; mkdir -p "$X/more"; echo new-k > "$X/KERNEL"; echo new-s > "$X/SYSTEM"; : > "$X/KERNEL.md5"; : > "$X/SYSTEM.md5"
+  : > "$X/extra.bin"; : > "$X/more/f"; : > "$X/$(printf 'odd\nnotes.txt')"; echo mine > "$U/notes.txt"
+  harness hades_update_take
+  ok $(has out 'returned 0' && [ -f "$U/extra.bin" ] && has storage/.update/.tmp/taken '^extra.bin$' &&
+       has storage/.update/.tmp/taken '^more$' && ! has storage/.update/.tmp/taken 'notes.txt'; echo $?) \
+    'take: the names that the archive brings kept for the cleanup, and none with a line break'
+  harness do_cleanup
+  ok $([ ! -e "$U/extra.bin" ] && [ ! -e "$U/more" ] && has storage/.update/notes.txt '^mine$'; echo $?) \
+    'cleanup: what the archive brought removed; a name of the folder within a name of it with a line break kept'
   ok $(awk '/^for BOOT_STEP in/ {on = 1} on && /^    hide_from_usb \\$/ {h = NR} on && /^    hades_update_anchor \\$/ {a = NR}
             on && /^    check_update \\$/ {c = NR} END {exit !(h && a && c && h < a && a < c)}' "$1"; echo $?) \
     'anchor: a boot step once the disks are hidden, before check_update'
@@ -445,6 +477,13 @@ M33|s/^  if ! hades_update_folder; then$/  if false; then/
 M34|/^hades_update_folder() {$/,/^}$/s/^  \[ -L "\$UPDATE_ROOT" \] || return 0$/  return 0/
 M35|/^hades_update_take() {$/,/^}$/s/^  rm -f /  : rm -f /
 M36|/^hades_update_take() {$/,/^}$/s/^    mv \(.*\) >\/dev\/null 2>&1$/    { mv \1 >\/dev\/null 2>\&1; true; }/
+M37|s/^  hades_update_leftovers$/  rm -rf $UPDATE_ROOT\/.tmp $UPDATE_ROOT\/[0-9a-zA-Z]* $UPDATE_ROOT\/.nocheck $UPDATE_ROOT\/.nocompat/
+M38|/^    hades_update_taken \&\&$/d
+M39|s/^      \*"\$nl"\*) continue ;;$/      *"$nl"*) ;;/
+M40|s/^  if \[ -f "\$UPDATE_ROOT\/.tmp\/taken" \]; then$/  if false; then/
+M41|s/ "\$UPDATE_ROOT"\/\*\.img\.gz//
+M42|s/ "\$UPDATE_SYSTEM" "@KERNEL_NAME@"; do$/ "$UPDATE_SYSTEM"; do/
+M43|s/^    rm -f "\$UPDATE_ROOT\/\$n" "\$UPDATE_ROOT\/\$n\.part" 2>\/dev\/null$/    :/
 MUT
 echo "$CAUGHT of $N mutations caught"
 [ $rc = 0 ] && [ $CAUGHT = $N ] && exit 0
