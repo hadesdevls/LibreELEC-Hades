@@ -165,6 +165,11 @@
 #                against its PKG_SHA256): the theme made again and its fonts compared byte for byte, both ways
 #                (boot_fonts_test.py); a byte of a font changed on either side, a font less and a font more must each
 #                be seen. Needs Pillow and NumPy in the Python of the host
+#   factoryreset (2.0) the partition that a reset makes anew (packages/mediacenter/LibreELEC-settings/scripts/factory-reset,
+#                get_target; factory_reset_test.sh, with the busybox of the image): with disk=UUID= or LABEL=, the storage
+#                mounted at /storage, which the start chose, also where blkid gives first another partition with the same
+#                identifier (a second drive written with dd); a factory-reset that takes the first one blkid gives, as
+#                before 2.0, must fail its 2 checks
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -174,7 +179,7 @@
 #                                                              sleepreport wake wakesettings logfilter netaccess
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
-#                                                              keycopies confirm sealinit bootfonts
+#                                                              keycopies confirm sealinit bootfonts factoryreset
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1009,4 +1014,24 @@ stage_bootfonts() {
   rg_rm "$O" "$T"
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts" "$@"
+stage_factoryreset() {
+  local bb L v F=packages/mediacenter/LibreELEC-settings/scripts/factory-reset
+  bb=$(busybox_of_image)
+  rg_le_tree "$RG_W/le-reset" "$F"
+  if [ -z "$bb" ] || [ ! -f "$RG_W/le-reset/$F" ]; then
+    rg_item factory-reset FAILED "no busybox of the image, or no factory-reset at $REGRESS_LE_REF"
+    rg_item factory-reset.first-found FAILED "no busybox of the image"; return 1
+  fi
+  L=$RG_W/logs/factory-reset.log
+  rg_log "$L" bash "$HERE/factory_reset_test.sh" "$bb" "$RG_W/le-reset/$F" "$RG_W/factory-reset"
+  v=$(rg_pass "$L" '^factory-reset: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
+  rg_item factory-reset "$(rg_say "$v")" "$(rg_rest "$v")"
+  # (the choice of before: the first partition that blkid gives for the identifier)
+  sed 's|target="$(mounted_storage)"|target="$(blkid -U x)"|' "$RG_W/le-reset/$F" > "$RG_W/factory-reset-first-found"
+  L=$RG_W/logs/factory-reset-first-found.log
+  rg_log "$L" bash "$HERE/factory_reset_test.sh" "$bb" "$RG_W/factory-reset-first-found" "$RG_W/factory-reset"
+  v=$(rg_fails "$L" 2 '^FAIL ')
+  rg_item factory-reset.first-found "$(rg_say "$v")" "$(rg_rest "$v")"
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset" "$@"
