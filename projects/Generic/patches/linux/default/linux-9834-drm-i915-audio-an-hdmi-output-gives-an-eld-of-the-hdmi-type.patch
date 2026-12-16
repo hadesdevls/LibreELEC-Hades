@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 03:40:14 +0000
+Subject: [PATCH 1/2] drm/i915/audio: an HDMI output gives an ELD of the HDMI
+ type
+
+The ELD that the audio driver gets with an output is a copy of the
+connector's, whose connection type follows the connector: DisplayPort
+for a DisplayPort connector. The audio driver of HDA sends the audio
+InfoFrame of the type that the ELD says: an HDMI one, or the audio SDP
+of DisplayPort (hdmi_setup_audio_infoframe()).
+
+The HDMI output of an LSPCON port (the Dolby Vision tunnel through the
+level-shifter mode of a MegaChips MCDP2800, the next patch) leaves
+through a DisplayPort connector while the port sends TMDS itself: its
+audio is HDMI audio. So the ELD of an HDMI output says HDMI, whatever
+the connector; on an HDMI connector it said so already, and nothing
+changes there.
+
+Not tried on hardware.
+---
+ drivers/gpu/drm/i915/display/intel_audio.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_audio.c b/drivers/gpu/drm/i915/display/intel_audio.c
+index 32f8c5e..79c4a06 100644
+--- a/drivers/gpu/drm/i915/display/intel_audio.c
++++ b/drivers/gpu/drm/i915/display/intel_audio.c
+@@ -875,8 +875,17 @@ bool intel_audio_compute_config(struct intel_encoder *encoder,
+ 	BUILD_BUG_ON(sizeof(crtc_state->eld) != sizeof(connector->eld));
+ 	memcpy(crtc_state->eld, connector->eld, sizeof(crtc_state->eld));
+ 
+-	if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI))
++	if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI)) {
+ 		intel_audio_hdmi_eld_compute_config(crtc_state);
++		/*
++		 * Hades: an HDMI output carries HDMI audio, also from a DisplayPort connector, whose
++		 * ELD says DisplayPort: the HDMI output of an LSPCON port in its level-shifter mode.
++		 * The audio driver sends the audio InfoFrame of the type that the ELD says.
++		 */
++		crtc_state->eld[DRM_ELD_SAD_COUNT_CONN_TYPE] =
++			(crtc_state->eld[DRM_ELD_SAD_COUNT_CONN_TYPE] & ~DRM_ELD_CONN_TYPE_MASK) |
++			DRM_ELD_CONN_TYPE_HDMI;
++	}
+ 
+ 	crtc_state->eld[6] = drm_av_sync_delay(connector, adjusted_mode) / 2;
+ 	mutex_unlock(&connector->eld_mutex);

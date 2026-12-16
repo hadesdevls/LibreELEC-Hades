@@ -1,0 +1,1383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 03:40:14 +0000
+Subject: [PATCH 2/2] drm/i915/lspcon: Dolby Vision through the level-shifter
+ mode of an MCDP2800
+
+The HDMI socket of many boards of display version 9 and 10 (NUC7, NUC8)
+is an LSPCON, a DisplayPort to HDMI converter on the board, driven
+through a DisplayPort connector. Hades offers the Dolby Vision tunnel
+through it as through any converter: the Dolby vendor InfoFrame as an
+InfoFrame SDP in the gamut metadata DIP, which the LSPCON makes an HDMI
+InfoFrame of in its protocol converter mode (PCON).
+
+A MegaChips MCDP2800 drops the Dolby vendor InfoFrame in its PCON mode,
+from either DIP, and passes Dolby Vision in its level-shifter mode (LS,
+the DP++ mode of the DP Dual-Mode Standard), where the port sends TMDS
+itself, with its own DIPs, as a native HDMI port does: measured on a
+NUC7i7BN (MCDP2800 hardware 2.2, firmware 1.77) with an LG C3 in the
+NUC Display Lab of dangerouslaser (reports 13, 15 and 17).
+
+So the route of the tunnel through an MCDP2800 is its LS mode, never
+its PCON mode:
+
+- A request of the tunnel through it (DVBRIDGE_DV_STANDARD_LAB; the
+  converter is "unlisted" as before, so only where user space asks for
+  it) is an HDMI output of the port (intel_ddi_compute_output_type()),
+  checked by intel_hdmi_compute_config() as one of native HDMI, with
+  every guard of native HDMI, at the TMDS clock of the LS mode: what
+  the chip declares in its DP++ register (165 MHz where it declares
+  nothing), at most 340 MHz, never scrambled. With the 300 MHz of
+  display version 9 that is 2160p up to 30 Hz.
+- Every other output of the port, the menus at 2160p60 too, stays a
+  DisplayPort one through the PCON mode, as before.
+- The set up of that output switches the chip to LS before the port
+  sends anything, and reads it back: the chip's mode register, the
+  display's HPD, and the display's EDID through the chip, which must be
+  that of the detection the request was checked against (its CRC is
+  kept in the state at the atomic check). The end of the output
+  switches the chip back to PCON, read back with its mode register and
+  its native AUX. A change of mode within the tunnel keeps LS.
+- Whatever a switch or a detection finds wrong puts the chip back in
+  PCON, refuses the route with why (DVBRIDGE_REFUSED and the kernel
+  log), and asks user space for a new output (link-status Bad), which
+  is then a DisplayPort one where the tunnel is refused: HDR10 and SDR
+  as before, and no black screen that stays. A refusal about the
+  display ends with the next detection that reads it; one about the
+  chip, with another display or the next start of the driver.
+- In LS the chip answers no native AUX. Detection takes the display's
+  HPD, held through a drop as on a native HDMI port (i915.hpd_hold_ms),
+  and its EDID through the chip; a TV turned off past the hold, or
+  another display, ends LS as above. Short pulses (no IRQ_HPD on HDMI),
+  the DPCD read of long ones, a forced detection and
+  intel_lspcon_resume() keep away; the checks of the DisplayPort link
+  do nothing, as no DisplayPort link is active. Suspend and shutdown
+  end the output, which puts the chip back in PCON; resume sets it up
+  again, read back the same way.
+- The readout and the state checker take an HDMI transcoder on the
+  DisplayPort connector of an LSPCON port, and the InfoFrames of that
+  output are written to and read from the port's DIPs.
+
+Other LSPCONs (Parade PS175, other MegaChips chips) keep the PCON route
+as before: nothing says what their LS mode does with the tunnel.
+
+Not tried on hardware.
+---
+ drivers/gpu/drm/i915/display/intel_ddi.c      |  49 ++-
+ .../drm/i915/display/intel_display_types.h    |  17 +
+ drivers/gpu/drm/i915/display/intel_dp.c       |  80 +++-
+ drivers/gpu/drm/i915/display/intel_dp.h       |   1 +
+ .../drm/i915/display/intel_dv_pcon_policy.h   | 268 +++++++++--
+ drivers/gpu/drm/i915/display/intel_hdmi.c     |  43 +-
+ drivers/gpu/drm/i915/display/intel_hdmi.h     |  10 +
+ drivers/gpu/drm/i915/display/intel_lspcon.c   | 415 +++++++++++++++++-
+ drivers/gpu/drm/i915/display/intel_lspcon.h   |  19 +
+ 9 files changed, 861 insertions(+), 41 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index 1b6b1bf..64076d9 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -781,7 +781,13 @@ bool intel_ddi_connector_get_hw_state(struct intel_connector *intel_connector)
+ 
+ 	if (ddi_mode == TRANS_DDI_MODE_SELECT_HDMI ||
+ 	    ddi_mode == TRANS_DDI_MODE_SELECT_DVI) {
+-		ret = type == DRM_MODE_CONNECTOR_HDMIA;
++		/*
++		 * Hades: and the DisplayPort connector of an LSPCON port, whose HDMI output is the
++		 * tunnel through the level-shifter mode of an MCDP2800 (intel_lspcon_ls_enter())
++		 */
++		ret = type == DRM_MODE_CONNECTOR_HDMIA ||
++			(type == DRM_MODE_CONNECTOR_DisplayPort &&
++			 intel_bios_encoder_is_lspcon(encoder->devdata));
+ 	} else if (ddi_mode == TRANS_DDI_MODE_SELECT_FDI_OR_128B132B && !HAS_DP20(display)) {
+ 		ret = type == DRM_MODE_CONNECTOR_VGA;
+ 	} else if (ddi_mode == TRANS_DDI_MODE_SELECT_DP_SST) {
+@@ -3013,6 +3019,14 @@ static void intel_ddi_pre_enable_hdmi(struct intel_atomic_state *state,
+ 	struct intel_digital_port *dig_port = enc_to_dig_port(encoder);
+ 	struct intel_hdmi *intel_hdmi = &dig_port->hdmi;
+ 
++	/*
++	 * Hades: the HDMI output of an LSPCON port is the tunnel through the level-shifter mode of
++	 * an MCDP2800: the chip is switched to it, and that is read back, before the port sends
++	 * anything (intel_lspcon_ls_enter())
++	 */
++	if (intel_bios_encoder_is_lspcon(encoder->devdata))
++		intel_lspcon_ls_enter(encoder, crtc_state);
++
+ 	intel_dp_dual_mode_set_tmds_output(intel_hdmi, true);
+ 	intel_ddi_enable_clock(encoder, crtc_state);
+ 
+@@ -3245,6 +3259,13 @@ static void intel_ddi_post_disable_hdmi(struct intel_atomic_state *state,
+ 
+ 	intel_dp_dual_mode_set_tmds_output(intel_hdmi, false);
+ 
++	/*
++	 * Hades: the LSPCON back in its protocol converter mode, read back, once the port is off
++	 * (intel_lspcon_ls_leave())
++	 */
++	if (intel_bios_encoder_is_lspcon(encoder->devdata))
++		intel_lspcon_ls_leave(state, encoder, old_crtc_state, old_conn_state);
++
+ 	/* Hades: when the port went off, for i915.hdmi_relink_off_ms (intel_hdmi_scdc_settle.h) */
+ 	if (old_conn_state->connector) {
+ 		struct intel_connector *connector = to_intel_connector(old_conn_state->connector);
+@@ -4643,6 +4664,12 @@ intel_ddi_compute_output_type(struct intel_encoder *encoder,
+ 	case DRM_MODE_CONNECTOR_eDP:
+ 		return INTEL_OUTPUT_EDP;
+ 	case DRM_MODE_CONNECTOR_DisplayPort:
++		/*
++		 * Hades: the tunnel through the level-shifter mode of the LSPCON of the port, an
++		 * MCDP2800, is an HDMI output: the port sends TMDS itself (intel_dp_pcon_dv_ls())
++		 */
++		if (intel_dp_pcon_dv_ls(enc_to_intel_dp(encoder), conn_state))
++			return INTEL_OUTPUT_HDMI;
+ 		return INTEL_OUTPUT_DP;
+ 	default:
+ 		MISSING_CASE(conn_state->connector->connector_type);
+@@ -4668,6 +4695,13 @@ static int intel_ddi_compute_config(struct intel_atomic_state *state,
+ 			intel_hdmi_compute_has_hdmi_sink(encoder, pipe_config, conn_state);
+ 
+ 		ret = intel_hdmi_compute_config(encoder, pipe_config, conn_state);
++		/*
++		 * Hades: the EDID that the tunnel through the level-shifter mode of the LSPCON is
++		 * checked against, which the switch reads back (intel_lspcon_ls_enter())
++		 */
++		if (intel_bios_encoder_is_lspcon(encoder->devdata))
++			pipe_config->dv_ls_edid_crc = intel_lspcon_edid_crc(
++				to_intel_connector(conn_state->connector)->detect_edid);
+ 	} else {
+ 		ret = intel_dp_compute_config(state, encoder, pipe_config, conn_state);
+ 	}
+@@ -5644,7 +5678,8 @@ void intel_ddi_init(struct intel_display *display,
+ 		 * Hades: the HDMI output of such a port is a DisplayPort connector, which the
+ 		 * Dolby Vision tunnel of native HDMI does not reach: said once, so that the kernel
+ 		 * log of such a machine tells why. The tunnel goes through the LSPCON only as through
+-		 * a converter that nobody has seen carry it (intel_dv_pcon_policy.h)
++		 * a converter that nobody has seen carry it (intel_dv_pcon_policy.h): through the
++		 * level-shifter mode of an MCDP2800, through the protocol converter mode of another
+ 		 */
+ 		if (display->params.enable_dv_lab &&
+ 		    intel_dv_lab_platform_supported(DISPLAY_VER(display)))
+@@ -5652,7 +5687,7 @@ void intel_ddi_init(struct intel_display *display,
+ 				 "DVBRIDGE: port %c sends HDMI through an LSPCON (a DisplayPort to HDMI converter): its display is on a DisplayPort connector, without native Dolby Vision; %s\n",
+ 				 port_name(port),
+ 				 display->params.dv_pcon ?
+-				 "Dolby Vision through it is offered as through a converter that nobody has seen carry it (DVBRIDGE_DV_CONVERTER), where the LSPCON says it sends HDR InfoFrames" :
++				 "Dolby Vision through it is offered as through a converter that nobody has seen carry it (DVBRIDGE_DV_CONVERTER): through the level-shifter mode of a MegaChips MCDP2800, up to 2160p30, or where another LSPCON says it sends HDR InfoFrames" :
+ 				 "not through it either (dv_pcon=0)");
+ 	}
+ 
+@@ -5909,6 +5944,14 @@ void intel_ddi_init(struct intel_display *display,
+ 
+ 		if (dig_port->dp.mso_link_count)
+ 			encoder->pipe_mask = intel_ddi_splitter_pipe_mask(display);
++
++		/*
++		 * Hades: the HDMI output of an LSPCON port (the tunnel through the level-shifter
++		 * mode of an MCDP2800, intel_dp_pcon_dv_ls()) is that of its DisplayPort connector:
++		 * the HDMI code takes the sink, its limits and its DDC from it
++		 */
++		if (intel_bios_encoder_is_lspcon(devdata))
++			dig_port->hdmi.attached_connector = dig_port->dp.attached_connector;
+ 	}
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index b6ebb4c..1d10648 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -1311,6 +1311,13 @@ struct intel_crtc_state {
+ 	 * out and not compared (a change of it is a change of the connector state, which is a modeset).
+ 	 */
+ 	bool dv_lab_hdr10t;
++	/*
++	 * Hades: an HDMI state of the port of an LSPCON (the level-shifter mode of the tunnel,
++	 * intel_lspcon.c): the CRC of the EDID that its check read (intel_lspcon_edid_crc()), which
++	 * the switch to that mode reads back through the chip. Computed by intel_ddi_compute_config(),
++	 * not read out and not compared.
++	 */
++	u32 dv_ls_edid_crc;
+ 	/*
+ 	 * Hades: i915.hdmi_empty_vsif (intel_hdmi_vsif.h): intel_hdmi_compute_hdmi_infoframe()
+ 	 * decided the vendor DIP of this state (not the Dolby VSIF of the tunnel, nor HDR over the
+@@ -2193,6 +2200,16 @@ struct intel_lspcon {
+ 	bool hdr_supported;
+ 	enum drm_lspcon_mode mode;
+ 	enum lspcon_vendor vendor;
++	/*
++	 * Hades: the level-shifter mode of an MCDP2800 for the Dolby Vision tunnel (intel_lspcon.c,
++	 * intel_dv_pcon_policy.h). ls_dv: the chip is in it for an output, read back (written by
++	 * the commit, read by detection and the HPD handler). ls_fail: why the route is refused now
++	 * (enum intel_dv_lspcon_ls_fail, 0 when it is not), and ls_fail_edid_crc the CRC of the EDID
++	 * of the display it happened with (intel_lspcon_edid_crc()).
++	 */
++	bool ls_dv;
++	u8 ls_fail;
++	u32 ls_fail_edid_crc;
+ };
+ 
+ struct intel_digital_port {
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 082b71f..ddc4ecd 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3745,7 +3745,8 @@ static bool intel_dp_pcon_dv_trains_frl(struct intel_dp *intel_dp)
+  * to FRL (what the tunnel was seen through is TMDS): Kodi asks only where this is so. (Hades: that
+  * i915 does not train to FRL, intel_dp_pcon_dv_trains_frl().) Hades: or an
+  * HDMI sink that takes Dolby Vision Standard behind a port whose DPCD declares no branch device,
+- * or an HDMI sink behind the LSPCON of the board (intel_dv_pcon_route_of()).
++ * or an HDMI sink behind the LSPCON of the board (intel_dv_pcon_route_of()), in its level-shifter
++ * mode where it is an MCDP2800.
+  */
+ static enum intel_dv_pcon_route intel_dp_pcon_dv_route(struct intel_dp *intel_dp)
+ {
+@@ -3753,6 +3754,7 @@ static enum intel_dv_pcon_route intel_dp_pcon_dv_route(struct intel_dp *intel_dp
+ 
+ 	return intel_dv_pcon_route_of(intel_bios_encoder_is_lspcon(dig_port->base.devdata),
+ 				      intel_lspcon_active(dig_port) && dig_port->lspcon.hdr_supported,
++				      intel_lspcon_ls_capable(dig_port),
+ 				      drm_dp_is_branch(intel_dp->dpcd),
+ 				      (intel_dp->downstream_ports[0] & DP_DS_PORT_TYPE_MASK) ==
+ 				      DP_DS_PORT_TYPE_HDMI,
+@@ -3778,6 +3780,29 @@ static enum intel_dv_pcon_verdict intel_dp_pcon_dv_verdict(struct intel_dp *inte
+ 							  !!intel_dp_pcon_dv_converter(intel_dp)));
+ }
+ 
++/*
++ * Hades: a request of the tunnel goes out through the level-shifter mode of the LSPCON, an
++ * MCDP2800 (intel_dv_lspcon_ls_takes()): intel_ddi_compute_output_type() makes that output an
++ * HDMI one, which intel_hdmi_compute_config() checks as a native HDMI one, at the limits of that
++ * mode, and which intel_lspcon_ls_enter() and intel_lspcon_ls_leave() switch the chip for. Every
++ * other output of the port, the tunnel refused too, is a DisplayPort one through the PCON mode.
++ */
++bool intel_dp_pcon_dv_ls(struct intel_dp *intel_dp, const struct drm_connector_state *conn_state)
++{
++	struct intel_digital_port *dig_port = dp_to_dig_port(intel_dp);
++	const struct intel_digital_connector_state *dcs =
++		to_intel_digital_connector_state(conn_state);
++
++	if (!dcs->dv_lab_standard || !intel_bios_encoder_is_lspcon(dig_port->base.devdata) ||
++	    !intel_dp_pcon_dv_candidate(dig_port))
++		return false;
++	return intel_dv_lspcon_ls_takes(intel_dp_pcon_dv_route(intel_dp),
++					intel_dp_pcon_dv_verdict(intel_dp),
++					intel_lspcon_ls_fail(dig_port),
++					intel_dv_pcon_signalling_ok(dcs->dv_lab_low_latency,
++								    dcs->dv_lab_hdmi14b));
++}
++
+ /*
+  * Hades: DVBRIDGE_DV_CONVERTER_ID, the identity of the converter behind the port as every driver
+  * gives it (drm_dvbridge_pcon.h): where it is, the port's DPCD revision, and what the device that
+@@ -3805,6 +3830,7 @@ static void intel_dp_pcon_dv_update_id(struct intel_dp *intel_dp,
+ 			id.where = DRM_DVBRIDGE_PCON_WHERE_HIDDEN;
+ 			break;
+ 		case INTEL_DV_PCON_ROUTE_LSPCON:
++		case INTEL_DV_PCON_ROUTE_LSPCON_LS:
+ 			id.where = DRM_DVBRIDGE_PCON_WHERE_LSPCON;
+ 			break;
+ 		default:
+@@ -3969,6 +3995,25 @@ static int intel_dp_pcon_dv_compute_config(struct intel_dp *intel_dp,
+ 
+ 	drm_modeset_lock_assert_held(&display->drm->mode_config.connection_mutex);
+ 	verdict = intel_dp_pcon_dv_verdict(intel_dp);
++	/*
++	 * Hades: an MCDP2800 carries the tunnel in its level-shifter mode only, as an HDMI output
++	 * (intel_dp_pcon_dv_ls(), intel_hdmi_compute_config()); a request that comes here was not
++	 * taken by that mode, and its protocol converter mode is never offered for it
++	 */
++	if (intel_dp_pcon_dv_route(intel_dp) == INTEL_DV_PCON_ROUTE_LSPCON_LS) {
++		struct intel_digital_port *dig_port = dp_to_dig_port(intel_dp);
++
++		scnprintf(detail, sizeof(detail),
++			  "the LSPCON, a MegaChips MCDP2800, carries the tunnel in its level-shifter mode only (its protocol converter mode drops the Dolby vendor InfoFrame), and that mode does not take it now: %s; DVBRIDGE_DV_CONVERTER %s",
++			  !intel_dv_pcon_takes(verdict) ? intel_dv_pcon_verdict_why(verdict) :
++			  intel_lspcon_ls_fail(dig_port) != INTEL_DV_LSPCON_LS_OK ?
++			  intel_lspcon_ls_why(dig_port) :
++			  !intel_dv_pcon_signalling_ok(dcs->dv_lab_low_latency, dcs->dv_lab_hdmi14b) ?
++			  "Low-Latency and the HDMI 1.4b signal were not seen through it" :
++			  "unknown", intel_dv_pcon_verdict_name(verdict));
++		intel_dp_pcon_dv_refused(connector, BIT_ULL(DRM_DVBRIDGE_REFUSED_CONVERTER), detail);
++		return -EINVAL;
++	}
+ 	link = (struct intel_dv_lab_link) {
+ 		.requested = true,
+ 		.lab_enabled = display->params.enable_dv_lab &&
+@@ -6848,6 +6893,12 @@ intel_dp_set_edid(struct intel_dp *intel_dp)
+ 	intel_dp_unset_edid_keep_cec(intel_dp);
+ 	drm_edid = intel_dp_get_edid(intel_dp);
+ 	connector->detect_edid = drm_edid;
++	/*
++	 * Hades: a refusal of the level-shifter mode of the LSPCON for the tunnel ends with the
++	 * EDID that this detection read in its PCON mode (intel_dv_lspcon_ls_unblock())
++	 */
++	if (intel_bios_encoder_is_lspcon(dp_to_dig_port(intel_dp)->base.devdata))
++		intel_lspcon_ls_unblock(dp_to_dig_port(intel_dp), drm_edid);
+ 
+ 	/* Below we depend on display info having been updated */
+ 	drm_edid_connector_update(&connector->base, drm_edid);
+@@ -7026,6 +7077,15 @@ intel_dp_detect(struct drm_connector *_connector,
+ 
+ 	intel_pps_vdd_on(intel_dp);
+ 
++	/*
++	 * Hades: the LSPCON in its level-shifter mode for the tunnel answers no native AUX: the
++	 * display's HPD and its EDID through the chip, and nothing of the DPCD
++	 * (intel_lspcon_ls_detect(), which puts the chip back in its PCON mode where they are not
++	 * those of the display, and the usual detection follows)
++	 */
++	if (intel_lspcon_ls_detect(dig_port, connector, &status))
++		goto out_vdd_off;
++
+ 	/* Can't disconnect eDP */
+ 	if (intel_dp_is_edp(intel_dp))
+ 		status = edp_detect(intel_dp);
+@@ -7166,6 +7226,13 @@ intel_dp_force(struct drm_connector *_connector)
+ 	if (!intel_display_driver_check_access(display))
+ 		return;
+ 
++	/*
++	 * Hades: the LSPCON in its level-shifter mode for the tunnel answers no native AUX: the EDID
++	 * of the detection that the tunnel was checked against stays (intel_lspcon_ls_detect())
++	 */
++	if (intel_lspcon_ls_dv(dp_to_dig_port(intel_dp)))
++		return;
++
+ 	intel_dp_unset_edid(intel_dp);
+ 
+ 	if (connector->base.status != connector_status_connected)
+@@ -7543,6 +7610,17 @@ intel_dp_hpd_pulse(struct intel_digital_port *dig_port, bool long_hpd)
+ 		    dig_port->base.base.name,
+ 		    long_hpd ? "long" : "short");
+ 
++	/*
++	 * Hades: the LSPCON in its level-shifter mode for the tunnel answers no native AUX, and an
++	 * HDMI display gives no IRQ_HPD: a short pulse is let be, a long one goes to the detection
++	 * (intel_lspcon_ls_detect())
++	 */
++	if (!intel_dv_lspcon_native_aux_ok(intel_lspcon_ls_dv(dig_port))) {
++		if (long_hpd)
++			intel_dp_invalidate_source_oui(intel_dp);
++		return long_hpd ? IRQ_NONE : IRQ_HANDLED;
++	}
++
+ 	/*
+ 	 * TBT DP tunnels require the GFX driver to read out the DPRX caps in
+ 	 * response to long HPD pulses. The DP hotplug handler does that,
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.h b/drivers/gpu/drm/i915/display/intel_dp.h
+index 314c74b..9d445c2 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.h
++++ b/drivers/gpu/drm/i915/display/intel_dp.h
+@@ -90,6 +90,7 @@ void intel_dp_audio_compute_config(struct intel_encoder *encoder,
+ 				   struct drm_connector_state *conn_state);
+ bool intel_dp_has_hdmi_sink(struct intel_dp *intel_dp);
+ bool intel_dp_pcon_dv_candidate(const struct intel_digital_port *dig_port);
++bool intel_dp_pcon_dv_ls(struct intel_dp *intel_dp, const struct drm_connector_state *conn_state);
+ bool intel_dp_is_edp(struct intel_dp *intel_dp);
+ bool intel_dp_is_uhbr(const struct intel_crtc_state *crtc_state);
+ bool intel_dp_has_dsc(const struct intel_connector *connector);
+diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+index c27b3e4..db8d2fe 100644
+--- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
++++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+@@ -61,8 +61,10 @@ static inline const char *intel_dv_pcon_verdict_name(enum intel_dv_pcon_verdict
+ 
+ /*
+  * The boards where the tunnel through the converter was seen working with a display. Matched on
+- * the DMI board vendor (a substring) and the DMI board name (exact). To add one: a line here with
+- * where it was seen (the board, the display, the modes), and the same in the Hades documents.
++ * the DMI board vendor (a substring) and the DMI board name (exact). To add one: a line in the list
++ * of intel_dv_pcon_board_listed() with where it was seen (the board, the display, the modes), and
++ * the same in the Hades documents. (Hades: the lists are inside the functions that read them, so
++ * that a file that includes this header for the rest of it has no unused list.)
+  */
+ struct intel_dv_pcon_board {
+ 	const char *vendor;
+@@ -70,19 +72,18 @@ struct intel_dv_pcon_board {
+ 	const char *seen;
+ };
+ 
+-static const struct intel_dv_pcon_board intel_dv_pcon_boards[] = {
+-	{
+-		.vendor = "Intel Corporation",
+-		.board = "CM11EBV58W",
+-		.seen = "INUSUAL INUC 11i5FL (Tiger Lake), Sony Bravia 7, 4K23.976 and 4K59.94 (YBLOD 0.3.4)",
+-	},
+-	{ NULL, NULL, NULL },
+-};
+-
+ /* The entry of the list for this board, NULL when it is not on it (either string may be NULL) */
+ static inline const struct intel_dv_pcon_board *intel_dv_pcon_board_listed(const char *vendor,
+ 									  const char *board)
+ {
++	static const struct intel_dv_pcon_board intel_dv_pcon_boards[] = {
++		{
++			.vendor = "Intel Corporation",
++			.board = "CM11EBV58W",
++			.seen = "INUSUAL INUC 11i5FL (Tiger Lake), Sony Bravia 7, 4K23.976 and 4K59.94 (YBLOD 0.3.4)",
++		},
++		{ NULL, NULL, NULL },
++	};
+ 	const struct intel_dv_pcon_board *b;
+ 
+ 	if (!vendor || !board)
+@@ -99,9 +100,9 @@ static inline const struct intel_dv_pcon_board *intel_dv_pcon_board_listed(const
+  * 0x50b): the IEEE OUI of its maker, its device identification string, and the revisions of its
+  * hardware and firmware. A converter on this list was seen carrying the tunnel; every field must be
+  * the same, the firmware too, since what a converter does with the InfoFrames is its firmware's.
+- * To add one: a line here with where it was seen (the converter, the display, the modes), from the
+- * kernel log line of the detect ("a DisplayPort to HDMI converter is behind this port"), and the
+- * same in the Hades documents. None yet.
++ * To add one: a line in the list of intel_dv_pcon_converter_listed() with where it was seen (the
++ * converter, the display, the modes), from the kernel log line of the detect ("a DisplayPort to
++ * HDMI converter is behind this port"), and the same in the Hades documents. None yet.
+  */
+ struct intel_dv_pcon_converter {
+ 	u8 oui[3];
+@@ -110,10 +111,6 @@ struct intel_dv_pcon_converter {
+ 	const char *seen;
+ };
+ 
+-static const struct intel_dv_pcon_converter intel_dv_pcon_converters[] = {
+-	{ .seen = NULL },
+-};
+-
+ /*
+  * The entry of a list of converters (the one above: intel_dv_pcon_converter_listed()) for what a
+  * branch device says of itself, NULL when it is not on it. A branch device that gives no maker (an
+@@ -138,6 +135,10 @@ static inline const struct intel_dv_pcon_converter *
+ intel_dv_pcon_converter_listed(const u8 *oui, const u8 *device_id, u8 hw_rev, u8 sw_major_rev,
+ 			       u8 sw_minor_rev)
+ {
++	static const struct intel_dv_pcon_converter intel_dv_pcon_converters[] = {
++		{ .seen = NULL },
++	};
++
+ 	return intel_dv_pcon_converter_in(intel_dv_pcon_converters, oui, device_id, hw_rev,
+ 					  sw_major_rev, sw_minor_rev);
+ }
+@@ -163,7 +164,7 @@ intel_dv_pcon_converter_listed(const u8 *oui, const u8 *device_id, u8 hw_rev, u8
+  *
+  * Hades: the port of an LSPCON (the VBT's flag: the HDMI socket of NUC7 and NUC8 boards and many
+  * desktops of display version 9) is one too; what is behind it is its own route
+- * (INTEL_DV_PCON_ROUTE_LSPCON).
++ * (INTEL_DV_PCON_ROUTE_LSPCON, and INTEL_DV_PCON_ROUTE_LSPCON_LS for an MCDP2800).
+  */
+ static inline bool intel_dv_pcon_candidate(unsigned int display_ver, bool dv_lab, int param,
+ 					   bool edp, bool port_a)
+@@ -186,28 +187,57 @@ enum intel_dv_pcon_route {
+ 	 * USB-C to HDMI cables (or a DisplayPort display whose one EDID serves its HDMI inputs too:
+ 	 * only the display tells them apart) */
+ 	INTEL_DV_PCON_ROUTE_HIDDEN,
+-	/* an HDMI sink behind the LSPCON of the board (MegaChips MCDP2800, Parade PS175), in its
+-	 * protocol converter mode and saying that it sends HDR InfoFrames: it makes the HDMI ones of
+-	 * the InfoFrame SDPs of the gamut metadata DIP, which is how the Dolby one would go */
++	/* an HDMI sink behind the LSPCON of the board (Parade PS175, a MegaChips one other than the
++	 * MCDP2800), in its protocol converter mode and saying that it sends HDR InfoFrames: it makes
++	 * the HDMI ones of the InfoFrame SDPs of the gamut metadata DIP, which is how the Dolby one
++	 * would go */
+ 	INTEL_DV_PCON_ROUTE_LSPCON,
++	/*
++	 * Hades: an HDMI sink behind the LSPCON of the board that is a MegaChips MCDP2800, put in its
++	 * level-shifter mode (LS, the DP++ mode of the DP Dual-Mode Standard) for the tunnel only: the
++	 * port sends the HDMI signal itself, TMDS with the AVI and the Dolby vendor InfoFrames in its
++	 * own DIPs, as a native HDMI port does, and the chip shifts its levels. In its protocol
++	 * converter mode an MCDP2800 drops the Dolby vendor InfoFrame from either DIP that could carry
++	 * it, and passes Dolby Vision in its level-shifter mode: measured on a NUC7i7BN (MCDP2800
++	 * hardware 2.2, firmware 1.77) with an LG C3, in the NUC Display Lab of dangerouslaser
++	 * (github.com/dangerouslaser, reports 13, 15 and 17). The switch, its read back and what
++	 * happens while the chip is in that mode are Hades' own (intel_lspcon.c).
++	 */
++	INTEL_DV_PCON_ROUTE_LSPCON_LS,
+ };
+ 
++/*
++ * Hades: the LSPCON is a MegaChips MCDP2800, by what its DPCD says of itself (0x500 to 0x508, read
++ * when it is set up: lspcon_detect_vendor()): the IEEE OUI 00-60-ad and the device identification
++ * "MC2800". Any hardware and firmware revision: the level-shifter mode is the DP++ function of the
++ * chip, not the firmware's conversion of InfoFrames, and the revisions are in the kernel log.
++ */
++static inline bool intel_dv_lspcon_is_mcdp2800(const u8 *oui, const u8 *device_id)
++{
++	return oui && device_id && oui[0] == 0x00 && oui[1] == 0x60 && oui[2] == 0xad &&
++	       !memcmp(device_id, "MC2800", 6);
++}
++
+ /*
+  * The route, from what the detect read: lspcon, the VBT says the port has an LSPCON; lspcon_ready,
+  * it is up in its protocol converter mode and says that it sends HDR InfoFrames (its vendor's
+- * capability register); branch, the DPCD declares a branch device; ds_hdmi, its first downstream
++ * capability register); lspcon_ls, it is up and is an MCDP2800 (intel_dv_lspcon_is_mcdp2800(): its
++ * level-shifter mode is the route, whatever it says of HDR InfoFrames, and never its protocol
++ * converter mode); branch, the DPCD declares a branch device; ds_hdmi, its first downstream
+  * port is of the HDMI type; hdmi_sink, the EDID is an HDMI sink's; dv_standard, the EDID says the
+  * display takes Dolby Vision Standard (drm_dvbridge_sink_takes()); frl, i915 trains the converter
+  * to FRL (what the tunnel was seen through is TMDS; Hades: one that can go to FRL and is left in its
+  * autonomous mode chooses its link by itself, as every converter behind amdgpu does).
+  */
+ static inline enum intel_dv_pcon_route intel_dv_pcon_route_of(bool lspcon, bool lspcon_ready,
+-							      bool branch, bool ds_hdmi,
+-							      bool hdmi_sink, bool dv_standard,
+-							      bool frl)
++							      bool lspcon_ls, bool branch,
++							      bool ds_hdmi, bool hdmi_sink,
++							      bool dv_standard, bool frl)
+ {
+ 	if (!hdmi_sink)
+ 		return INTEL_DV_PCON_ROUTE_NONE;
++	if (lspcon && lspcon_ls)
++		return INTEL_DV_PCON_ROUTE_LSPCON_LS;
+ 	/* (an LSPCON declares itself a branch device of the HDMI type: only its own route is taken) */
+ 	if (lspcon)
+ 		return lspcon_ready ? INTEL_DV_PCON_ROUTE_LSPCON : INTEL_DV_PCON_ROUTE_NONE;
+@@ -227,12 +257,12 @@ static inline enum intel_dv_pcon_route intel_dv_pcon_route_of(bool lspcon, bool
+  * (on another port of the same board the converter is a plugged one); the list of converters counts
+  * on any port. Hades: a converter that does not say it is one is on no list (what the port's DPCD
+  * names is the sink, not a converter); an LSPCON is on the list of converters only (by its
+- * identity and firmware, as any branch device), not on the board's.
++ * identity and firmware, as any branch device), not on the board's, in either of its modes.
+  */
+ static inline bool intel_dv_pcon_listed(enum intel_dv_pcon_route route, bool vbt_hdmi,
+ 					bool board_listed, bool converter_listed)
+ {
+-	if (route == INTEL_DV_PCON_ROUTE_LSPCON)
++	if (route == INTEL_DV_PCON_ROUTE_LSPCON || route == INTEL_DV_PCON_ROUTE_LSPCON_LS)
+ 		return converter_listed;
+ 	if (route != INTEL_DV_PCON_ROUTE_BRANCH)
+ 		return false;
+@@ -242,6 +272,8 @@ static inline bool intel_dv_pcon_listed(enum intel_dv_pcon_route route, bool vbt
+ /* Where the converter that the detect found is, for the kernel log */
+ static inline const char *intel_dv_pcon_where(enum intel_dv_pcon_route route, bool vbt_hdmi)
+ {
++	if (route == INTEL_DV_PCON_ROUTE_LSPCON_LS)
++		return "the LSPCON of the board, a MegaChips MCDP2800 (the VBT says so): Dolby Vision goes through it in its level-shifter mode, where the port sends the HDMI signal itself, with the Dolby vendor InfoFrame, as a native HDMI port does (in its protocol converter mode it drops that InfoFrame), TMDS up to 340 MHz";
+ 	if (route == INTEL_DV_PCON_ROUTE_LSPCON)
+ 		return "the LSPCON of the board (the VBT says so; it says it sends HDR InfoFrames, and nobody has seen it carry the Dolby one)";
+ 	if (route == INTEL_DV_PCON_ROUTE_HIDDEN)
+@@ -299,4 +331,184 @@ static inline bool intel_dv_pcon_signalling_ok(bool low_latency, bool hdmi14b)
+ 	return !low_latency && !hdmi14b;
+ }
+ 
++/*
++ * Hades: the level-shifter mode of an MCDP2800 for the tunnel (INTEL_DV_PCON_ROUTE_LSPCON_LS,
++ * intel_lspcon.c). The set up of an output that carries the tunnel switches the chip to it, and the
++ * end of that output switches it back to its protocol converter mode (PCON), where the menus and
++ * every other output stay; each switch is read back. In the level-shifter mode the chip does not
++ * answer native AUX (the DPCD), only I2C over AUX: its own mode register and the display's DDC
++ * (EDID, SCDC). Whatever a switch or a detection finds wrong puts the chip back in its PCON mode,
++ * and the route is refused, with why (DVBRIDGE_REFUSED), until what went wrong is gone
++ * (intel_dv_lspcon_ls_unblock()).
++ */
++enum intel_dv_lspcon_ls_fail {
++	INTEL_DV_LSPCON_LS_OK,
++	/* the chip did not say that it was in the level-shifter mode after the switch */
++	INTEL_DV_LSPCON_LS_MODE,
++	/* the display gave no HPD after the switch */
++	INTEL_DV_LSPCON_LS_HPD,
++	/* the display's EDID could not be read through the chip in the level-shifter mode */
++	INTEL_DV_LSPCON_LS_DDC,
++	/* the EDID read through it is not that of the display that the request was checked against */
++	INTEL_DV_LSPCON_LS_DISPLAY,
++	/* in the level-shifter mode, a detection found HPD and could not read the EDID */
++	INTEL_DV_LSPCON_LS_EDID,
++	/* in the level-shifter mode, HPD stayed low past the hold of a drop (i915.hpd_hold_ms) */
++	INTEL_DV_LSPCON_LS_GONE,
++	/* the chip did not come back to its PCON mode, or did not answer native AUX there */
++	INTEL_DV_LSPCON_LS_PCON,
++	INTEL_DV_LSPCON_LS_COUNT
++};
++
++/* Why, for the kernel log and DVBRIDGE_REFUSED's detail */
++static inline const char *intel_dv_lspcon_ls_why(enum intel_dv_lspcon_ls_fail fail)
++{
++	switch (fail) {
++	case INTEL_DV_LSPCON_LS_OK:
++		return "nothing refuses it";
++	case INTEL_DV_LSPCON_LS_MODE:
++		return "the LSPCON did not say that it was in its level-shifter mode after the switch";
++	case INTEL_DV_LSPCON_LS_HPD:
++		return "the display gave no HPD after the LSPCON switched to its level-shifter mode";
++	case INTEL_DV_LSPCON_LS_DDC:
++		return "the display's EDID could not be read through the LSPCON in its level-shifter mode (I2C over AUX), so neither the display nor its SCDC could be reached there";
++	case INTEL_DV_LSPCON_LS_DISPLAY:
++		return "the EDID read through the LSPCON in its level-shifter mode is not that of the display that was detected";
++	case INTEL_DV_LSPCON_LS_EDID:
++		return "in the level-shifter mode the display gave HPD and an EDID that could not be read";
++	case INTEL_DV_LSPCON_LS_GONE:
++		return "in the level-shifter mode the display's HPD stayed low past the hold of a drop (i915.hpd_hold_ms)";
++	case INTEL_DV_LSPCON_LS_PCON:
++		return "the LSPCON did not come back to its protocol converter mode, or did not answer native AUX there";
++	default:
++		return "unknown";
++	}
++}
++
++/*
++ * A refusal about the chip, not about the display: it does not end with the next detection of the
++ * same display (intel_dv_lspcon_ls_unblock())
++ */
++static inline bool intel_dv_lspcon_ls_chip(enum intel_dv_lspcon_ls_fail fail)
++{
++	return fail == INTEL_DV_LSPCON_LS_MODE || fail == INTEL_DV_LSPCON_LS_DDC ||
++	       fail == INTEL_DV_LSPCON_LS_PCON;
++}
++
++/*
++ * The switch to the level-shifter mode, read back before the port sends anything: mode_ls, the
++ * chip's mode register says LS; hpd, the display's HPD is there; edid_read, its EDID was read
++ * through the chip (I2C over AUX: the way to its DDC, SCDC too, in that mode); edid_same, byte for
++ * byte the EDID of the detection that the request was checked against. OK only with all four.
++ */
++static inline enum intel_dv_lspcon_ls_fail intel_dv_lspcon_ls_entered(bool mode_ls, bool hpd,
++								     bool edid_read,
++								     bool edid_same)
++{
++	if (!mode_ls)
++		return INTEL_DV_LSPCON_LS_MODE;
++	if (!hpd)
++		return INTEL_DV_LSPCON_LS_HPD;
++	if (!edid_read)
++		return INTEL_DV_LSPCON_LS_DDC;
++	if (!edid_same)
++		return INTEL_DV_LSPCON_LS_DISPLAY;
++	return INTEL_DV_LSPCON_LS_OK;
++}
++
++/*
++ * The switch back to the PCON mode, read back: mode_pcon, the chip's mode register says PCON;
++ * native_aux, its DPCD answers again (what the DisplayPort link of the next output needs)
++ */
++static inline enum intel_dv_lspcon_ls_fail intel_dv_lspcon_pcon_back(bool mode_pcon,
++								    bool native_aux)
++{
++	return mode_pcon && native_aux ? INTEL_DV_LSPCON_LS_OK : INTEL_DV_LSPCON_LS_PCON;
++}
++
++/*
++ * A detection while the chip is in the level-shifter mode for the tunnel, where the DPCD cannot be
++ * read: hpd, the display's HPD; held, a drop of HPD is still within the hold of i915.hpd_hold_ms
++ * (a TV that drops it for a moment as its picture mode changes, as at the start of Dolby Vision:
++ * connected, as on a native HDMI port); edid_read and edid_same, as for the switch. OK: the same
++ * display, connected, nothing changes; any other answer puts the chip back in its PCON mode, and
++ * the usual detection follows.
++ */
++static inline enum intel_dv_lspcon_ls_fail intel_dv_lspcon_ls_detect(bool hpd, bool held,
++								    bool edid_read,
++								    bool edid_same)
++{
++	if (!hpd)
++		return held ? INTEL_DV_LSPCON_LS_OK : INTEL_DV_LSPCON_LS_GONE;
++	if (!edid_read)
++		return INTEL_DV_LSPCON_LS_EDID;
++	return edid_same ? INTEL_DV_LSPCON_LS_OK : INTEL_DV_LSPCON_LS_DISPLAY;
++}
++
++/*
++ * What a detection in the PCON mode that read an EDID (display_read) does to a refusal: one about
++ * the display ends with it; one about the chip ends only with another display (other_display: an
++ * EDID other than that of the display it happened with) or the next start of the driver, so that a
++ * chip that does not switch does not blank the start of every video.
++ */
++static inline enum intel_dv_lspcon_ls_fail
++intel_dv_lspcon_ls_unblock(enum intel_dv_lspcon_ls_fail fail, bool display_read,
++			   bool other_display)
++{
++	if (fail == INTEL_DV_LSPCON_LS_OK || !display_read)
++		return fail;
++	if (intel_dv_lspcon_ls_chip(fail) && !other_display)
++		return fail;
++	return INTEL_DV_LSPCON_LS_OK;
++}
++
++/*
++ * A request of the tunnel goes out through the level-shifter mode: the route is that one, the
++ * verdict takes it (dv_pcon, and user space that asks: Kodi's setting, as for any converter),
++ * nothing refuses the mode now, and the request is of Standard Dolby Vision (signalling_ok:
++ * intel_dv_pcon_signalling_ok()). Otherwise the output stays a DisplayPort one through the PCON
++ * mode, which refuses the tunnel.
++ */
++static inline bool intel_dv_lspcon_ls_takes(enum intel_dv_pcon_route route,
++					    enum intel_dv_pcon_verdict verdict,
++					    enum intel_dv_lspcon_ls_fail fail, bool signalling_ok)
++{
++	return route == INTEL_DV_PCON_ROUTE_LSPCON_LS && intel_dv_pcon_takes(verdict) &&
++	       fail == INTEL_DV_LSPCON_LS_OK && signalling_ok;
++}
++
++/*
++ * The TMDS clock (kHz) of the level-shifter mode: what the chip declares in its DP++ register
++ * (drm_dp_dual_mode_max_tmds_clock(), which gives 165000 where it declares nothing), at most
++ * 340000, the TMDS of HDMI 1.4 that a level shifter passes (no scrambling). With the port's own
++ * limit, 300 MHz on display version 9: 2160p up to 30 Hz.
++ */
++static inline int intel_dv_lspcon_ls_max_tmds(int declared)
++{
++	if (declared <= 0)
++		return 165000;
++	return declared < 340000 ? declared : 340000;
++}
++
++/*
++ * Whether the paths that use the chip's native AUX may run: intel_lspcon_resume(), which puts the
++ * chip in its PCON mode; the IRQ_HPD of a short pulse; the check of a DisplayPort link. Not while
++ * the level-shifter mode carries the tunnel (ls): the chip does not answer it there, and the port
++ * sends no DisplayPort link.
++ */
++static inline bool intel_dv_lspcon_native_aux_ok(bool ls)
++{
++	return !ls;
++}
++
++/*
++ * The end of an output through the level-shifter mode puts the chip back in its PCON mode, unless
++ * the new state of the same commit sends HDMI through it again (next_ls: a change of mode while
++ * the tunnel goes on, which keeps the chip in that mode and reads it back again)
++ */
++static inline bool intel_dv_lspcon_back_to_pcon(bool next_ls)
++{
++	return !next_ls;
++}
++
+ #endif
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
+index a7abc31..78a5550 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.c
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
+@@ -594,8 +594,8 @@ void hsw_read_infoframe(struct intel_encoder *encoder,
+ 					hsw_dip_data_reg(display, cpu_transcoder, type, i >> 2));
+ }
+ 
+-static u32 hsw_infoframes_enabled(struct intel_encoder *encoder,
+-				  const struct intel_crtc_state *pipe_config)
++u32 hsw_infoframes_enabled(struct intel_encoder *encoder,
++			   const struct intel_crtc_state *pipe_config)
+ {
+ 	struct intel_display *display = to_intel_display(encoder);
+ 	u32 val = intel_de_read(display,
+@@ -1915,10 +1915,10 @@ void intel_hdmi_fastset_infoframes(struct intel_encoder *encoder,
+ 	intel_hdmi_write_drm_infoframe(encoder, crtc_state);
+ }
+ 
+-static void hsw_set_infoframes(struct intel_encoder *encoder,
+-			       bool enable,
+-			       const struct intel_crtc_state *crtc_state,
+-			       const struct drm_connector_state *conn_state)
++void hsw_set_infoframes(struct intel_encoder *encoder,
++			bool enable,
++			const struct intel_crtc_state *crtc_state,
++			const struct drm_connector_state *conn_state)
+ {
+ 	struct intel_display *display = to_intel_display(encoder);
+ 	intel_reg_t reg = HSW_TVIDEO_DIP_CTL(display,
+@@ -3243,6 +3243,9 @@ static size_t intel_hdmi_dvbridge_link_detail(struct intel_encoder *encoder,
+ 			       mode->hdisplay, mode->vdisplay, drm_mode_vrefresh(mode), bpc,
+ 			       intel_hdmi_tmds_clock(clock, bpc, INTEL_OUTPUT_FORMAT_RGB),
+ 			       intel_hdmi_source_max_tmds_clock(encoder),
++			       /* (Hades: the level-shifter mode of an LSPCON, intel_lspcon.c) */
++			       intel_bios_encoder_is_lspcon(encoder->devdata) ?
++			       "the LSPCON in its level-shifter mode" :
+ 			       drm_dp_get_dual_mode_type_name(hdmi->dp_dual_mode.type),
+ 			       hdmi->dp_dual_mode.max_tmds_clock, info->max_tmds_clock,
+ 			       drm_mode_is_420_only(info, mode) ?
+@@ -3285,7 +3288,13 @@ static void intel_hdmi_dvbridge_tunnel_detail(struct intel_encoder *encoder,
+ 	 * (Hades: on a dual-mode port, an adaptor that identifies itself as an HDMI one carries the
+ 	 * tunnel; this is any other: intel_dv_lab_native_hdmi())
+ 	 */
+-	if (bits & BIT_ULL(DRM_DVBRIDGE_REFUSED_CONVERTER))
++	if ((bits & BIT_ULL(DRM_DVBRIDGE_REFUSED_CONVERTER)) &&
++	    intel_bios_encoder_is_lspcon(encoder->devdata))
++		/* Hades: the level-shifter mode of an MCDP2800 (intel_lspcon.c) */
++		len += scnprintf(buf + len, size - len,
++				 "%sthe level-shifter mode of the LSPCON does not take it now: %s",
++				 len ? "; " : "", intel_lspcon_ls_why(enc_to_dig_port(encoder)));
++	else if (bits & BIT_ULL(DRM_DVBRIDGE_REFUSED_CONVERTER))
+ 		len += scnprintf(buf + len, size - len,
+ 				 "%sDisplayPort dual-mode adaptor: %s (one that identifies itself as an HDMI adaptor carries the tunnel), the VBT says the port is dual-mode: %s, LSPCON: %s",
+ 				 len ? "; " : "",
+@@ -3530,6 +3539,13 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 				enc_to_dig_port(encoder)->lspcon.active,
+ 				enc_to_intel_hdmi(encoder)->dp_dual_mode.type,
+ 				intel_bios_encoder_supports_dp_dual_mode(encoder->devdata)),
++			/*
++			 * Hades: the port of an LSPCON sends HDMI only for the tunnel through the
++			 * level-shifter mode of an MCDP2800, which is asked again here
++			 * (intel_dv_pcon_policy.h)
++			 */
++			.converter = intel_bios_encoder_is_lspcon(encoder->devdata) &&
++				intel_dp_pcon_dv_ls(&enc_to_dig_port(encoder)->dp, conn_state),
+ 			.rgb = pipe_config->output_format == INTEL_OUTPUT_FORMAT_RGB &&
+ 				pipe_config->sink_format == INTEL_OUTPUT_FORMAT_RGB,
+ 			.limited_range = pipe_config->limited_color_range,
+@@ -3594,6 +3610,16 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 
+ 		pipe_config->hdmi_scrambling |= link.scrambling;
+ 		pipe_config->hdmi_high_tmds_clock_ratio |= link.high_tmds_clock_ratio;
++		/*
++		 * Hades: through the level-shifter mode of an LSPCON, which takes 340 MHz at most
++		 * (intel_dv_lspcon_ls_max_tmds()), the link is never scrambled, as HDMI 1.4: the
++		 * scrambling that a sink takes below 340 MHz (on display version 10 and later) is not
++		 * asked of a level shifter that was not seen to pass it
++		 */
++		if (intel_bios_encoder_is_lspcon(encoder->devdata)) {
++			pipe_config->hdmi_scrambling = false;
++			pipe_config->hdmi_high_tmds_clock_ratio = false;
++		}
+ 		if (hdmi_by_clock || (link.high_tmds_clock_ratio && !scdc->scrambling.supported))
+ 			drm_info(display->drm,
+ 				 "[CONNECTOR:%d:%s] TMDS clock %d kHz: %s, which the sink's EDID does not say (%s)\n",
+@@ -3893,7 +3919,8 @@ MODULE_PARM_DESC(hpd_hold_ms,
+ 	"HDMI: ms an HPD drop of a sink with an active output is reported as still "
+ 	"connected (big-fella; default 3000, 0 off)");
+ 
+-static bool intel_hdmi_hpd_hold(struct intel_connector *connector)
++/* (Hades: also the DisplayPort connector of an LSPCON in its level-shifter mode, intel_lspcon.c) */
++bool intel_hdmi_hpd_hold(struct intel_connector *connector)
+ {
+ 	struct intel_display *display = to_intel_display(connector);
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.h b/drivers/gpu/drm/i915/display/intel_hdmi.h
+index 5b643f8..5c6433d 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.h
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.h
+@@ -84,6 +84,16 @@ bool hsw_pcon_dv_gmp_is_vendor(struct intel_encoder *encoder,
+ void hsw_pcon_dv_read_infoframe(struct intel_encoder *encoder,
+ 				const struct intel_crtc_state *crtc_state,
+ 				unsigned int type, void *frame, ssize_t len);
++/*
++ * Hades: the DIPs of an HDMI port, and the hold of an HPD drop, for the level-shifter mode of an
++ * LSPCON (intel_lspcon.c)
++ */
++void hsw_set_infoframes(struct intel_encoder *encoder, bool enable,
++			const struct intel_crtc_state *crtc_state,
++			const struct drm_connector_state *conn_state);
++u32 hsw_infoframes_enabled(struct intel_encoder *encoder,
++			   const struct intel_crtc_state *pipe_config);
++bool intel_hdmi_hpd_hold(struct intel_connector *connector);
+ void intel_hdmi_poll_for_scrambling_enable(const struct intel_crtc_state *crtc_state,
+ 					   struct drm_connector *_connector);
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_lspcon.c b/drivers/gpu/drm/i915/display/intel_lspcon.c
+index 2b428c4..29dab86 100644
+--- a/drivers/gpu/drm/i915/display/intel_lspcon.c
++++ b/drivers/gpu/drm/i915/display/intel_lspcon.c
+@@ -23,6 +23,8 @@
+  *
+  */
+ 
++#include <linux/crc32.h>
++#include <linux/i2c.h>
+ #include <linux/iopoll.h>
+ 
+ #include <drm/display/drm_dp_dual_mode_helper.h>
+@@ -31,11 +33,13 @@
+ #include <drm/drm_edid.h>
+ #include <drm/drm_print.h>
+ 
++#include "intel_connector.h"
+ #include "intel_de.h"
+ #include "intel_display_regs.h"
+ #include "intel_display_types.h"
+ #include "intel_display_utils.h"
+ #include "intel_dp.h"
++#include "intel_dv_pcon_policy.h"
+ #include "intel_hdmi.h"
+ #include "intel_lspcon.h"
+ 
+@@ -504,6 +508,15 @@ void lspcon_write_infoframe(struct intel_encoder *encoder,
+ 	struct intel_lspcon *lspcon = enc_to_intel_lspcon(encoder);
+ 	bool ret = true;
+ 
++	/*
++	 * Hades: an HDMI state is the level-shifter mode of the tunnel (intel_lspcon_ls_enter()): the
++	 * port's own DIPs, as on a native HDMI port
++	 */
++	if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI)) {
++		hsw_write_infoframe(encoder, crtc_state, type, frame, len);
++		return;
++	}
++
+ 	switch (type) {
+ 	case HDMI_INFOFRAME_TYPE_AVI:
+ 		if (lspcon->vendor == LSPCON_VENDOR_MCA)
+@@ -533,8 +546,11 @@ void lspcon_read_infoframe(struct intel_encoder *encoder,
+ 			   unsigned int type,
+ 			   void *frame, ssize_t len)
+ {
++	/* Hades: the level-shifter mode of the tunnel, as lspcon_write_infoframe() */
++	if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI))
++		hsw_read_infoframe(encoder, crtc_state, type, frame, len);
+ 	/* FIXME implement for AVI Infoframe as well */
+-	if (type == HDMI_PACKET_TYPE_GAMUT_METADATA)
++	else if (type == HDMI_PACKET_TYPE_GAMUT_METADATA)
+ 		hsw_read_infoframe(encoder, crtc_state, type,
+ 				   frame, len);
+ 	/*
+@@ -564,6 +580,15 @@ void lspcon_set_infoframes(struct intel_encoder *encoder,
+ 		return;
+ 	}
+ 
++	/*
++	 * Hades: the level-shifter mode of the tunnel, as lspcon_write_infoframe(): the DIPs of an
++	 * HDMI port, turned off with enable false (the PCON mode below does not use it)
++	 */
++	if (intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI)) {
++		hsw_set_infoframes(encoder, enable, crtc_state, conn_state);
++		return;
++	}
++
+ 	/*
+ 	 * Hades: with the Dolby Vision tunnel (the vendor InfoFrame bit, which only
+ 	 * intel_dp_pcon_dv_compute_config() sets on a DisplayPort port), the AVI InfoFrame that it
+@@ -678,6 +703,16 @@ u32 lspcon_infoframes_enabled(struct intel_encoder *encoder,
+ 	u32 val = 0;
+ 	u32 mask, tmp;
+ 
++	/*
++	 * Hades: a transcoder in HDMI mode on this port is the level-shifter mode of the tunnel: the
++	 * DIPs of an HDMI port, as they are (the caller, intel_hdmi_infoframes_enabled(), maps them).
++	 * Read from the transcoder, which the readout calls this before it knows the type of.
++	 */
++	tmp = intel_de_read(display, TRANS_DDI_FUNC_CTL(display, pipe_config->cpu_transcoder)) &
++		TRANS_DDI_MODE_SELECT_MASK;
++	if (tmp == TRANS_DDI_MODE_SELECT_HDMI || tmp == TRANS_DDI_MODE_SELECT_DVI)
++		return hsw_infoframes_enabled(encoder, pipe_config);
++
+ 	if (lspcon->vendor == LSPCON_VENDOR_MCA)
+ 		infoframes_enabled = _lspcon_read_avi_infoframe_enabled_mca(&intel_dp->aux);
+ 	else
+@@ -739,7 +774,29 @@ bool intel_lspcon_init(struct intel_digital_port *dig_port)
+ 
+ 	connector->ycbcr_420_allowed = true;
+ 	lspcon->active = true;
++	/* Hades: lspcon_probe() has put it in its PCON mode */
++	WRITE_ONCE(lspcon->ls_dv, false);
+ 	drm_dbg_kms(display->drm, "Success: LSPCON init\n");
++
++	/*
++	 * Hades: an MCDP2800 carries the Dolby Vision tunnel in its level-shifter mode
++	 * (intel_dv_pcon_policy.h): the TMDS clock it takes there, for the HDMI output of the port.
++	 * The port's dual-mode type stays none, so that the HDMI code writes nothing else to the
++	 * chip (intel_dp_dual_mode_set_tmds_output()).
++	 */
++	if (intel_lspcon_ls_capable(dig_port)) {
++		const struct drm_dp_dpcd_ident *id = &intel_dp->desc.ident;
++		int declared = drm_dp_dual_mode_max_tmds_clock(display->drm, DRM_DP_DUAL_MODE_LSPCON,
++							       &intel_dp->aux.ddc);
++
++		dig_port->hdmi.dp_dual_mode.max_tmds_clock = intel_dv_lspcon_ls_max_tmds(declared);
++		if (display->params.enable_dv_lab)
++			drm_info(display->drm,
++				 "DVBRIDGE: port %c: the LSPCON is a MegaChips MCDP2800 (hardware %d.%d, firmware %d.%d): Dolby Vision goes through it in its level-shifter mode only, at TMDS up to %d kHz (its DP++ register: %d kHz, 165000 where it says nothing), where Dolby Vision through a display converter is asked for\n",
++				 port_name(dig_port->base.port), id->hw_rev >> 4, id->hw_rev & 0xf,
++				 id->sw_major_rev, id->sw_minor_rev,
++				 dig_port->hdmi.dp_dual_mode.max_tmds_clock, declared);
++	}
+ 	return true;
+ }
+ 
+@@ -767,6 +824,13 @@ void intel_lspcon_resume(struct intel_digital_port *dig_port)
+ 	if (!intel_bios_encoder_is_lspcon(dig_port->base.devdata))
+ 		return;
+ 
++	/*
++	 * Hades: not while its level-shifter mode carries the tunnel, which it would end under the
++	 * output (intel_lspcon_ls_leave() puts it back in its PCON mode)
++	 */
++	if (!intel_dv_lspcon_native_aux_ok(READ_ONCE(lspcon->ls_dv)))
++		return;
++
+ 	if (!lspcon->active) {
+ 		if (!intel_lspcon_init(dig_port)) {
+ 			drm_err(display->drm, "LSPCON init failed on port %c\n",
+@@ -790,3 +854,352 @@ void intel_lspcon_resume(struct intel_digital_port *dig_port)
+ 	else
+ 		drm_dbg_kms(display->drm, "LSPCON resume success\n");
+ }
++
++/*
++ * Hades: Dolby Vision through the level-shifter mode of an MCDP2800 (intel_dv_pcon_policy.h,
++ * INTEL_DV_PCON_ROUTE_LSPCON_LS). The output that carries the tunnel is an HDMI one of the port
++ * (intel_ddi_compute_output_type()): its set up switches the chip to the level-shifter mode and
++ * reads that back, with the display's HPD and its EDID through the chip, before the port sends
++ * anything (intel_lspcon_ls_enter()); its end switches the chip back to the PCON mode and reads
++ * that back, with the chip's native AUX (intel_lspcon_ls_leave()). In between the chip answers no
++ * native AUX: detection is its own (intel_lspcon_ls_detect()), and the IRQ_HPD, the link checks and
++ * intel_lspcon_resume() keep away (intel_dv_lspcon_native_aux_ok()). Whatever is found wrong puts
++ * the chip back in its PCON mode, refuses the route with why (lspcon_ls_refuse()), and asks user
++ * space for a new output (link-status Bad), which is then a DisplayPort one through the PCON mode
++ * that refuses the tunnel: never a black screen that stays.
++ */
++
++/* The LSPCON is up and is an MCDP2800: its level-shifter mode is the route of the tunnel */
++bool intel_lspcon_ls_capable(struct intel_digital_port *dig_port)
++{
++	const struct intel_lspcon *lspcon = &dig_port->lspcon;
++	const struct drm_dp_dpcd_ident *id = &dig_port->dp.desc.ident;
++
++	return lspcon->active && lspcon->vendor == LSPCON_VENDOR_MCA &&
++	       intel_dv_lspcon_is_mcdp2800(id->oui, (const u8 *)id->device_id);
++}
++
++/* The chip is in its level-shifter mode for the tunnel, read back */
++bool intel_lspcon_ls_dv(struct intel_digital_port *dig_port)
++{
++	return READ_ONCE(dig_port->lspcon.ls_dv);
++}
++
++/* Why the route is refused now (enum intel_dv_lspcon_ls_fail), 0 when it is not */
++int intel_lspcon_ls_fail(struct intel_digital_port *dig_port)
++{
++	return READ_ONCE(dig_port->lspcon.ls_fail);
++}
++
++const char *intel_lspcon_ls_why(struct intel_digital_port *dig_port)
++{
++	return intel_dv_lspcon_ls_why(intel_lspcon_ls_fail(dig_port));
++}
++
++/*
++ * What the level-shifter mode compares of an EDID: its first two blocks at most (the base block,
++ * with its count of extensions, and the first extension, the CTA one with the Dolby block), as a
++ * CRC. edid holds at least as many blocks as its count says.
++ */
++static u32 lspcon_edid_bytes_crc(const u8 *edid)
++{
++	return crc32_le(~0, edid, min(1 + edid[0x7e], 2) * EDID_LENGTH);
++}
++
++/* The CRC of an EDID that detection read, 0 where there is none */
++u32 intel_lspcon_edid_crc(const struct drm_edid *drm_edid)
++{
++	const struct edid *edid = drm_edid_raw(drm_edid);
++
++	return edid ? lspcon_edid_bytes_crc((const u8 *)edid) : 0;
++}
++
++#define LSPCON_DDC_EDID_ADDR 0x50
++
++/* One of the first two blocks of the display's EDID, through the chip (I2C over AUX) */
++static int lspcon_ddc_edid_block(struct i2c_adapter *ddc, u8 block, u8 *buf)
++{
++	u8 offset = block * EDID_LENGTH;
++	struct i2c_msg msgs[] = {
++		{ .addr = LSPCON_DDC_EDID_ADDR, .flags = 0, .len = 1, .buf = &offset, },
++		{ .addr = LSPCON_DDC_EDID_ADDR, .flags = I2C_M_RD, .len = EDID_LENGTH, .buf = buf, },
++	};
++
++	return i2c_transfer(ddc, msgs, ARRAY_SIZE(msgs)) == ARRAY_SIZE(msgs) ? 0 : -EIO;
++}
++
++/*
++ * The display's EDID read through the chip, its CRC as intel_lspcon_edid_crc() makes it: false
++ * where it could not be read (three tries, 20 ms apart: the chip may take a moment after a switch)
++ */
++static bool lspcon_ls_edid_crc(struct intel_dp *intel_dp, u32 *crc)
++{
++	struct i2c_adapter *ddc = &intel_dp->aux.ddc;
++	bool read = false;
++	int tries;
++	u8 *buf;
++
++	buf = kmalloc(2 * EDID_LENGTH, GFP_KERNEL);
++	if (!buf)
++		return false;
++	for (tries = 0; tries < 3 && !read; tries++) {
++		if (tries)
++			msleep(20);
++		read = !lspcon_ddc_edid_block(ddc, 0, buf) && drm_edid_header_is_valid(buf) == 8 &&
++		       (!buf[0x7e] || !lspcon_ddc_edid_block(ddc, 1, buf + EDID_LENGTH));
++	}
++	if (read)
++		*crc = lspcon_edid_bytes_crc(buf);
++	kfree(buf);
++	return read;
++}
++
++/*
++ * The display's HPD, waited for 500 ms at most: the switch of the chip, or a TV between two
++ * signals, may drop it a moment
++ */
++static bool lspcon_ls_hpd(struct intel_digital_port *dig_port)
++{
++	int i;
++
++	for (i = 0; i < 25; i++) {
++		if (i)
++			msleep(20);
++		if (intel_digital_port_connected(&dig_port->base))
++			return true;
++	}
++	return false;
++}
++
++/* The chip's native AUX, which its PCON mode answers, 3 tries 20 ms apart */
++static bool lspcon_ls_native_aux(struct intel_lspcon *lspcon)
++{
++	int i;
++
++	for (i = 0; i < 3; i++) {
++		if (i)
++			msleep(20);
++		if (lspcon_wake_native_aux_ch(lspcon))
++			return true;
++	}
++	return false;
++}
++
++/*
++ * The chip back in its PCON mode, read back: its mode register and its native AUX. The DisplayPort
++ * link of the next output is read and trained from the start.
++ */
++static enum intel_dv_lspcon_ls_fail lspcon_ls_back_to_pcon(struct intel_lspcon *lspcon)
++{
++	struct intel_dp *intel_dp = lspcon_to_intel_dp(lspcon);
++	enum drm_lspcon_mode mode;
++	int ret;
++
++	ret = lspcon_change_mode(lspcon, DRM_LSPCON_MODE_PCON);
++	mode = lspcon_get_current_mode(lspcon);
++	WRITE_ONCE(lspcon->ls_dv, false);
++	intel_dp->reset_link_params = true;
++	return intel_dv_lspcon_pcon_back(!ret && mode == DRM_LSPCON_MODE_PCON,
++					 mode == DRM_LSPCON_MODE_PCON &&
++					 lspcon_ls_native_aux(lspcon));
++}
++
++/*
++ * The route refused from now on, with why, for DVBRIDGE_REFUSED and the kernel log; edid_crc: the
++ * display it happened with (intel_dv_lspcon_ls_unblock())
++ */
++static void lspcon_ls_refuse(struct intel_digital_port *dig_port,
++			     enum intel_dv_lspcon_ls_fail fail, u32 edid_crc)
++{
++	struct intel_display *display = to_intel_display(dig_port);
++	struct intel_connector *connector = dig_port->dp.attached_connector;
++	struct intel_lspcon *lspcon = &dig_port->lspcon;
++
++	WRITE_ONCE(lspcon->ls_fail, fail);
++	lspcon->ls_fail_edid_crc = edid_crc;
++	drm_warn(display->drm,
++		 "[CONNECTOR:%d:%s] DVBRIDGE: Dolby Vision through the level-shifter mode of the LSPCON is refused from now on: %s; the chip is put back in its protocol converter mode, and the tunnel is refused (DVBRIDGE_REFUSED) until %s\n",
++		 connector->base.base.id, connector->base.name, intel_dv_lspcon_ls_why(fail),
++		 intel_dv_lspcon_ls_chip(fail) ?
++		 "another display is connected, or the driver starts again" :
++		 "the next detection that reads the display");
++}
++
++/*
++ * The set up of an HDMI output of the port (intel_ddi_pre_enable_hdmi()), before the port sends
++ * anything: the chip to its level-shifter mode, read back with the display's HPD and its EDID
++ * through the chip, which must be the one that the state was checked against. Otherwise the chip
++ * goes back to its PCON mode, the route is refused, and user space is asked for a new output
++ * (link-status Bad and a hot-plug event), which this refusal makes a DisplayPort one.
++ */
++void intel_lspcon_ls_enter(struct intel_encoder *encoder,
++			   const struct intel_crtc_state *crtc_state)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_digital_port *dig_port = enc_to_dig_port(encoder);
++	struct intel_lspcon *lspcon = &dig_port->lspcon;
++	struct intel_dp *intel_dp = &dig_port->dp;
++	struct intel_connector *connector = intel_dp->attached_connector;
++	const struct drm_dp_dpcd_ident *id = &intel_dp->desc.ident;
++	enum intel_dv_lspcon_ls_fail fail, back;
++	enum drm_lspcon_mode mode;
++	bool hpd = false, read = false;
++	u32 crc = 0;
++	int ret;
++
++	ret = lspcon_change_mode(lspcon, DRM_LSPCON_MODE_LS);
++	mode = lspcon_get_current_mode(lspcon);
++	if (!ret && mode == DRM_LSPCON_MODE_LS) {
++		hpd = lspcon_ls_hpd(dig_port);
++		if (hpd)
++			read = lspcon_ls_edid_crc(intel_dp, &crc);
++	}
++	fail = intel_dv_lspcon_ls_entered(!ret && mode == DRM_LSPCON_MODE_LS, hpd, read,
++					  crc == crtc_state->dv_ls_edid_crc);
++	if (fail == INTEL_DV_LSPCON_LS_OK) {
++		/*
++		 * The TMDS output of a DP++ adaptor on, as an HDMI connector turns it on for an
++		 * LSPCON in this mode; never turned off here, which its PCON mode might keep
++		 */
++		ret = drm_dp_dual_mode_set_tmds_output(display->drm, DRM_DP_DUAL_MODE_LSPCON,
++						       &intel_dp->aux.ddc, true);
++		WRITE_ONCE(lspcon->ls_dv, true);
++		drm_info(display->drm,
++			 "[CONNECTOR:%d:%s] DVBRIDGE: the LSPCON (MegaChips MCDP2800, firmware %d.%d) is in its level-shifter mode, read back with the display's HPD and EDID: the port sends HDMI itself, TMDS %d kHz, with the Dolby vendor InfoFrame in its own DIP%s\n",
++			 connector->base.base.id, connector->base.name, id->sw_major_rev,
++			 id->sw_minor_rev, crtc_state->port_clock,
++			 ret ? " (its TMDS output enable register did not take the write)" : "");
++		return;
++	}
++
++	back = lspcon_ls_back_to_pcon(lspcon);
++	lspcon_ls_refuse(dig_port, fail, crtc_state->dv_ls_edid_crc);
++	if (back != INTEL_DV_LSPCON_LS_OK)
++		lspcon_ls_refuse(dig_port, back, crtc_state->dv_ls_edid_crc);
++	intel_connector_queue_modeset_retry_work(connector);
++}
++
++/*
++ * The new state of the commit sends HDMI through the chip again, from this encoder: a change of
++ * mode while the tunnel goes on
++ */
++static bool lspcon_ls_next(struct intel_atomic_state *state, struct intel_encoder *encoder,
++			   struct drm_connector *connector)
++{
++	const struct drm_connector_state *conn_state;
++	const struct intel_crtc_state *crtc_state;
++
++	if (!state || !connector)
++		return false;
++	conn_state = drm_atomic_get_new_connector_state(&state->base, connector);
++	if (!conn_state || !conn_state->crtc || conn_state->best_encoder != &encoder->base)
++		return false;
++	crtc_state = intel_atomic_get_new_crtc_state(state, to_intel_crtc(conn_state->crtc));
++	return crtc_state && crtc_state->hw.active &&
++	       intel_crtc_has_type(crtc_state, INTEL_OUTPUT_HDMI);
++}
++
++/*
++ * The end of an HDMI output of the port (intel_ddi_post_disable_hdmi()), once the port is off: the
++ * chip back in its PCON mode, read back, unless the new state sends HDMI through it again
++ */
++void intel_lspcon_ls_leave(struct intel_atomic_state *state, struct intel_encoder *encoder,
++			   const struct intel_crtc_state *old_crtc_state,
++			   const struct drm_connector_state *old_conn_state)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	struct intel_digital_port *dig_port = enc_to_dig_port(encoder);
++	struct intel_lspcon *lspcon = &dig_port->lspcon;
++	struct intel_connector *connector = dig_port->dp.attached_connector;
++	enum intel_dv_lspcon_ls_fail back;
++	bool was;
++
++	/* (not set up yet: its probe puts it in its PCON mode) */
++	if (!lspcon->active)
++		return;
++	if (!intel_dv_lspcon_back_to_pcon(lspcon_ls_next(state, encoder,
++							 old_conn_state->connector))) {
++		drm_dbg_kms(display->drm,
++			    "[CONNECTOR:%d:%s] DVBRIDGE: the LSPCON stays in its level-shifter mode for the new state\n",
++			    connector->base.base.id, connector->base.name);
++		return;
++	}
++	was = READ_ONCE(lspcon->ls_dv);
++	back = lspcon_ls_back_to_pcon(lspcon);
++	if (back != INTEL_DV_LSPCON_LS_OK)
++		lspcon_ls_refuse(dig_port, back, old_crtc_state->dv_ls_edid_crc);
++	else if (was)
++		drm_info(display->drm,
++			 "[CONNECTOR:%d:%s] DVBRIDGE: the LSPCON is back in its protocol converter mode, read back with its native AUX\n",
++			 connector->base.base.id, connector->base.name);
++}
++
++/*
++ * Detection (intel_dp_detect()) while the chip is in its level-shifter mode for the tunnel, where
++ * the DPCD cannot be read: the display's HPD, held through a drop as on a native HDMI port
++ * (intel_hdmi_hpd_hold()), and its EDID through the chip, which must be the one detected. True with
++ * *status where it is answered so; false where the chip was not in that mode, or was put back in
++ * its PCON mode (the route refused, and user space asked for a new output): the usual detection
++ * follows.
++ */
++bool intel_lspcon_ls_detect(struct intel_digital_port *dig_port, struct intel_connector *connector,
++			    enum drm_connector_status *status)
++{
++	struct intel_display *display = to_intel_display(dig_port);
++	struct intel_lspcon *lspcon = &dig_port->lspcon;
++	enum intel_dv_lspcon_ls_fail fail, back;
++	bool hpd, held = false, read = false;
++	u32 crc = 0, known;
++
++	if (!READ_ONCE(lspcon->ls_dv))
++		return false;
++	known = intel_lspcon_edid_crc(connector->detect_edid);
++	hpd = intel_digital_port_connected(&dig_port->base);
++	if (!hpd) {
++		held = intel_hdmi_hpd_hold(connector);
++	} else {
++		if (connector->hpd_held)
++			drm_info(display->drm, "[CONNECTOR:%d:%s] HPD back after %u ms\n",
++				 connector->base.base.id, connector->base.name,
++				 jiffies_to_msecs(jiffies - connector->hpd_low_since));
++		connector->hpd_held = false;
++		read = lspcon_ls_edid_crc(&dig_port->dp, &crc);
++	}
++	fail = intel_dv_lspcon_ls_detect(hpd, held, read, crc == known);
++	if (fail == INTEL_DV_LSPCON_LS_OK) {
++		*status = connector_status_connected;
++		return true;
++	}
++
++	back = lspcon_ls_back_to_pcon(lspcon);
++	lspcon_ls_refuse(dig_port, fail, known);
++	if (back != INTEL_DV_LSPCON_LS_OK)
++		lspcon_ls_refuse(dig_port, back, known);
++	intel_connector_queue_modeset_retry_work(connector);
++	return false;
++}
++
++/*
++ * A detection in the PCON mode read the display's EDID (drm_edid, NULL where it read none): a
++ * refusal of the route ends as intel_dv_lspcon_ls_unblock() says
++ */
++void intel_lspcon_ls_unblock(struct intel_digital_port *dig_port, const struct drm_edid *drm_edid)
++{
++	struct intel_display *display = to_intel_display(dig_port);
++	struct intel_connector *connector = dig_port->dp.attached_connector;
++	struct intel_lspcon *lspcon = &dig_port->lspcon;
++	enum intel_dv_lspcon_ls_fail fail = READ_ONCE(lspcon->ls_fail), now;
++
++	if (fail == INTEL_DV_LSPCON_LS_OK)
++		return;
++	now = intel_dv_lspcon_ls_unblock(fail, drm_edid != NULL,
++					 intel_lspcon_edid_crc(drm_edid) != lspcon->ls_fail_edid_crc);
++	if (now == fail)
++		return;
++	WRITE_ONCE(lspcon->ls_fail, now);
++	drm_info(display->drm,
++		 "[CONNECTOR:%d:%s] DVBRIDGE: Dolby Vision through the level-shifter mode of the LSPCON is offered again: %s\n",
++		 connector->base.base.id, connector->base.name,
++		 intel_dv_lspcon_ls_chip(fail) ? "another display is connected" :
++		 "the display was detected again");
++}
+diff --git a/drivers/gpu/drm/i915/display/intel_lspcon.h b/drivers/gpu/drm/i915/display/intel_lspcon.h
+index 41d142a..2f82eb9 100644
+--- a/drivers/gpu/drm/i915/display/intel_lspcon.h
++++ b/drivers/gpu/drm/i915/display/intel_lspcon.h
+@@ -8,7 +8,11 @@
+ 
+ #include <linux/types.h>
+ 
++enum drm_connector_status;
+ struct drm_connector_state;
++struct drm_edid;
++struct intel_atomic_state;
++struct intel_connector;
+ struct intel_crtc_state;
+ struct intel_digital_port;
+ struct intel_encoder;
+@@ -21,6 +25,21 @@ void intel_lspcon_wait_pcon_mode(struct intel_digital_port *dig_port);
+ u32 intel_lspcon_infoframes_enabled(struct intel_encoder *encoder,
+ 				    const struct intel_crtc_state *pipe_config);
+ 
++/* Hades: Dolby Vision through the level-shifter mode of an MCDP2800 (intel_lspcon.c) */
++bool intel_lspcon_ls_capable(struct intel_digital_port *dig_port);
++bool intel_lspcon_ls_dv(struct intel_digital_port *dig_port);
++int intel_lspcon_ls_fail(struct intel_digital_port *dig_port);
++const char *intel_lspcon_ls_why(struct intel_digital_port *dig_port);
++u32 intel_lspcon_edid_crc(const struct drm_edid *drm_edid);
++void intel_lspcon_ls_enter(struct intel_encoder *encoder,
++			   const struct intel_crtc_state *crtc_state);
++void intel_lspcon_ls_leave(struct intel_atomic_state *state, struct intel_encoder *encoder,
++			   const struct intel_crtc_state *old_crtc_state,
++			   const struct drm_connector_state *old_conn_state);
++bool intel_lspcon_ls_detect(struct intel_digital_port *dig_port, struct intel_connector *connector,
++			    enum drm_connector_status *status);
++void intel_lspcon_ls_unblock(struct intel_digital_port *dig_port, const struct drm_edid *drm_edid);
++
+ /* digital port infoframes hooks */
+ void lspcon_write_infoframe(struct intel_encoder *encoder,
+ 			    const struct intel_crtc_state *crtc_state,
