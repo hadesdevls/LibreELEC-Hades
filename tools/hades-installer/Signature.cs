@@ -282,24 +282,38 @@ namespace Hades.Installer
         // copies were there too.
         //
         // The signed list of releases next to the image (hades-releases.json, which "Download..." keeps there:
-        // Channel.CheckCatalog) verifies it as well, with the keys of the policy next to it when a root key signs that.
-        // What it says counts when SHA256SUMS does not verify the image, and always when it says that the policy has withdrawn
-        // that release: such an image is not written.
+        // Channel.CheckCatalog) verifies it as well. What it says counts when SHA256SUMS does not verify the image, and always
+        // when it says that the policy has withdrawn that release: such an image is not written.
+        //
+        // Both are checked with the same keys, worked out once (Channel.TrustNextTo): those of the policy next to the image when a
+        // root key signs it, which can have withdrawn a key written in this program (the keys of the policy replace those of
+        // the program for all that a release signs), else keys. A key that the policy withdrew verifies neither of them. An
+        // image with no policy next to it (a release of before the policy, kept with its SHA256SUMS) is checked as before, with
+        // keys.
         public static OriginCheck Check(string imagePath, string imageHash, byte[][] keys)
         {
-            OriginCheck sums = CheckSums(imagePath, imageHash, keys);
-            if (imageHash == null) return sums;
-            OriginCheck listed = Channel.CheckCatalog(imagePath, imageHash, keys);
-            if (listed == null) return sums;
+            string note;
+            Trust trust = Channel.TrustNextTo(imagePath, keys, out note);
+            OriginCheck sums = CheckSums(imagePath, imageHash, Channel.KeysOf(trust, keys));
+            if (imageHash == null) return Noted(sums, note);
+            OriginCheck listed = Channel.CheckCatalog(imagePath, imageHash, trust, note);
+            if (listed == null) return Noted(sums, note);
             if (listed.What == Found.Withdrawn || (sums.Result != Origin.Verified && listed.Result == Origin.Verified))
             {
                 listed.Why += "; " + SumsName + ": " + sums.Why;
                 return listed;
             }
             // (neither verifies it: what does not hold counts first, as for SHA256SUMS alone)
-            if (sums.Result == Origin.Verified || sums.Result == Origin.NoMatch || listed.Result != Origin.NoMatch) return sums;
+            if (sums.Result == Origin.Verified || sums.Result == Origin.NoMatch || listed.Result != Origin.NoMatch) return Noted(sums, note);
             listed.Why += "; " + SumsName + ": " + sums.Why;
             return listed;
+        }
+
+        // (which keys checked it, when they are not only those of this program: the list of releases says so itself)
+        static OriginCheck Noted(OriginCheck c, string note)
+        {
+            if (note.Length > 0) c.Why += " (" + note + ")";
+            return c;
         }
 
         static OriginCheck CheckSums(string imagePath, string imageHash, byte[][] keys)

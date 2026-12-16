@@ -550,6 +550,40 @@ namespace Hades.Installer
                     File.WriteAllBytes(Path.Combine(dir, "hades-policy.json.sig"), PolicySignature(policy, RootSeed));
                     c = with(listed, CatalogSignature(RelSeed, listed));
                     Check("... but a withdrawal by the policy next to it counts even then", c.Result == Origin.NoMatch && c.What == Found.Withdrawn);
+
+                    // (a policy next to it that no longer names the key written in the program, RelSeed, and names a new one,
+                    // OtherSeed: one trust for SHA256SUMS and for the list of releases)
+                    policy = PolicyData(5, new[] { RootSeed }, new[] { OtherSeed }, 0, "[]");
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json"), policy);
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json.sig"), PolicySignature(policy, RootSeed));
+                    File.Delete(Path.Combine(dir, "hades-releases.json"));
+                    File.Delete(Path.Combine(dir, "hades-releases.json.sig"));
+                    c = Release.Check(path, hash, Release.PublisherKeys());
+                    Check("... SHA256SUMS signed by a key that the policy next to it no longer names does not verify it",
+                          c.Result == Origin.NoMatch && c.What == Found.OtherKey && c.Why.Contains("policy 5"));
+                    c = with(notThere, CatalogSignature(OtherSeed, notThere));
+                    Check("... nor with a list of releases there, signed by the new key, that does not name it", c.Result != Origin.Verified);
+                    File.WriteAllText(Path.Combine(dir, Release.SignatureName), SignatureFile(Ed25519.PublicKey(OtherSeed),
+                                      Ed25519.Sign(OtherSeed, Concat(Utf8(Release.Label), sums))), new UTF8Encoding(false));
+                    File.Delete(Path.Combine(dir, "hades-releases.json"));
+                    File.Delete(Path.Combine(dir, "hades-releases.json.sig"));
+                    c = Release.Check(path, hash, Release.PublisherKeys());
+                    Check("... SHA256SUMS signed by the key that it names verifies it", c.Result == Origin.Verified && !c.Catalog);
+                    policy = PolicyData(5, new[] { RootSeed }, new[] { OtherSeed }, 0, "[2000099]");
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json"), policy);
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json.sig"), PolicySignature(policy, RootSeed));
+                    c = with(listed, CatalogSignature(OtherSeed, listed));
+                    Check("... and a release that it has revoked is withdrawn, signed by that key too", c.Result == Origin.NoMatch &&
+                          c.What == Found.Withdrawn);
+                    File.Delete(Path.Combine(dir, "hades-policy.json"));
+                    File.Delete(Path.Combine(dir, "hades-policy.json.sig"));
+                    File.Delete(Path.Combine(dir, "hades-releases.json"));
+                    File.Delete(Path.Combine(dir, "hades-releases.json.sig"));
+                    File.WriteAllText(Path.Combine(dir, Release.SignatureName), SignatureFile(Ed25519.PublicKey(RelSeed),
+                                      Ed25519.Sign(RelSeed, Concat(Utf8(Release.Label), sums))), new UTF8Encoding(false));
+                    c = Release.Check(path, hash, Release.PublisherKeys());
+                    Check("... with no policy next to it (an older release kept offline), the keys written in the program, as before",
+                          c.Result == Origin.Verified && !c.Catalog && !c.Why.Contains("policy"));
                 }
 
                 // ---- the window: asked, chosen, downloaded, checked

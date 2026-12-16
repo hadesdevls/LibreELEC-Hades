@@ -616,6 +616,36 @@ namespace Hades.Installer
             }
         }
 
+        // The trust for an image (Release.Check), worked out once for all that vouches for it: that of the policy next to it when a
+        // root key signs it (LocalTrust), else the keys written in this program. Never throws.
+        public static Trust TrustNextTo(string imagePath, byte[][] keys, out string note)
+        {
+            try { return LocalTrust(Path.GetDirectoryName(Path.GetFullPath(imagePath)), keys, out note); }
+            catch (Exception e)
+            {
+                note = "the policy next to it was not taken: " + e.Message;
+                return Pinned(keys);
+            }
+        }
+
+        // The keys of a trust in a fixed order: those of keys (written in this program) that it keeps, in their order, and then
+        // the others by their identifier. With no policy, keys as they are.
+        public static byte[][] KeysOf(Trust trust, byte[][] keys)
+        {
+            var list = new List<byte[]>();
+            var taken = new HashSet<string>(StringComparer.Ordinal);
+            foreach (byte[] k in keys)
+            {
+                string id = Release.KeyId(k);
+                if (trust.Keys.ContainsKey(id) && taken.Add(id)) list.Add(trust.Keys[id]);
+            }
+            var rest = new List<string>();
+            foreach (string id in trust.Keys.Keys) if (!taken.Contains(id)) rest.Add(id);
+            rest.Sort(StringComparer.Ordinal);
+            foreach (string id in rest) list.Add(trust.Keys[id]);
+            return list.ToArray();
+        }
+
         // Whether there is a signed list of releases next to the image (so that its SHA-256 has to be worked out)
         public static bool Present(string dir)
         {
@@ -623,10 +653,10 @@ namespace Hades.Installer
         }
 
         // The image against the signed list of releases next to it (hades-releases.json and its .sig, which "Download a
-        // release..." keeps there), with the keys of the policy next to it when a root key signs it, else keys: null when
-        // there is no such list there. A list that names the image (its SHA-256 and its size) verifies it, unless the policy
-        // has withdrawn that release. Never throws.
-        public static OriginCheck CheckCatalog(string imagePath, string imageHash, byte[][] keys)
+        // release..." keeps there), with the keys of trust (TrustNextTo; note: what it says of it): null when there is no such
+        // list there. A list that names the image (its SHA-256 and its size) verifies it, unless the policy has withdrawn that
+        // release. Never throws.
+        public static OriginCheck CheckCatalog(string imagePath, string imageHash, Trust trust, string note)
         {
             OriginCheck c;
             try
@@ -634,7 +664,7 @@ namespace Hades.Installer
                 string dir = Path.GetDirectoryName(Path.GetFullPath(imagePath));
                 string dataPath = Path.Combine(dir, ReleasesName), sigPath = dataPath + ".sig";
                 if (!File.Exists(sigPath)) return null;
-                c = CheckCatalogIn(imagePath, imageHash, keys, dir, dataPath, sigPath);
+                c = CheckCatalogIn(imagePath, imageHash, trust, note, dataPath, sigPath);
             }
             catch (Untrusted e)
             {
@@ -648,12 +678,10 @@ namespace Hades.Installer
             return c;
         }
 
-        static OriginCheck CheckCatalogIn(string imagePath, string imageHash, byte[][] keys, string dir, string dataPath, string sigPath)
+        static OriginCheck CheckCatalogIn(string imagePath, string imageHash, Trust trust, string note, string dataPath, string sigPath)
         {
             if (!File.Exists(dataPath))
                 return OriginCheck.Of(Origin.NotSigned, Found.NoList, "there is " + ReleasesName + ".sig but no " + ReleasesName + " next to the image");
-            string note;
-            Trust trust = LocalTrust(dir, keys, out note);
             note = note.Length > 0 ? " (" + note + ")" : "";
             byte[] data = ReadAtMost(dataPath, ReleasesMax), sig = ReadAtMost(sigPath, SignatureMax);
             if (data == null || sig == null) throw new Untrusted("larger than any list of releases that the channel sends");
