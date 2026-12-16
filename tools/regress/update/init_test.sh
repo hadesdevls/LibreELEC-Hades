@@ -25,6 +25,8 @@
 #   - hades_update_anchor: a policy kept that is a link to a copy with the bytes of the boot partition's is not taken
 #     for it (the client does not read a link): the client is asked, as where they differ; nor are two that cannot be
 #     read taken for the same;
+#   - hades_sb_missing and the gate: a boot partition with only some of the files of Secure Boot gets no update (nothing
+#     asked of the client, the update left in the folder, what is missing said); all three, or none, as before;
 #   - hades_update_folder: an update folder that is a link is refused, and nothing is removed through it, before
 #     anything else of check_update (its do_cleanup removes every name of the folder);
 #   - hades_update_take: only what the archive brings is taken (KERNEL, SYSTEM and their .md5 of before removed first),
@@ -32,7 +34,7 @@
 #   - where check_update calls them: after check_is_compatible and before the signing for Secure Boot, and just before
 #     the boot partition is written; hades_update_used after the gate and after the proof of Secure Boot.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths
-# (/update, /sysroot, /tmp) moved under a folder of the test; hades_in_sysroot, StartProgress, StopProgress,
+# (/update, /sysroot, /tmp, "/flash/) moved under a folder of the test; hades_in_sysroot, StartProgress, StopProgress,
 # hades_update_say, hades_update_result, hades_update_fail, hades_sb_installed, hades_sb_say, hades_sb_fail,
 # hades_confirm and mount are stand-ins.
 # Usage: init_test.sh <busybox> <init>
@@ -49,7 +51,7 @@ R=$T/root
 CLIENT=/usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_update.pyc
 TARN=LibreELEC-Hades-2.0.1-Generic.x86_64.tar
 FNS="hades_update_used hades_update_incoming hades_update_backup hades_update_gate hades_sb_proof hades_update_anchor
-     hades_drop_cache hades_md5_of hades_update_folder hades_update_take"
+     hades_drop_cache hades_md5_of hades_sb_missing hades_update_folder hades_update_take"
 
 # the functions of the init under test ($1) into $2, their absolute paths under $R; 1 when one is missing or a path of the
 # computer is left
@@ -58,11 +60,12 @@ extract() {
   for fn in $FNS; do
     awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
   done | sed -e 's|\${f#/update}|${f#$R/update}|g' -e 's|/update/|$R/update/|g' -e 's|"/update\$|"$R/update$|g' \
-             -e 's|/sysroot/|$R/sysroot/|g' -e 's|"/sysroot\$|"$R/sysroot$|g' -e 's|/tmp/|$R/tmp/|g' > "$2"
+             -e 's|/sysroot/|$R/sysroot/|g' -e 's|"/sysroot\$|"$R/sysroot$|g' -e 's|/tmp/|$R/tmp/|g' \
+             -e 's|"/flash/|"$R/flash/|g' > "$2"
   for fn in $FNS; do
     grep -q "^$fn() {\$" "$2" || return 1
   done
-  ! grep -E '(^|[^R])/(update|sysroot|tmp)[/$"]' "$2" | grep -v '^ *#' | grep -q .
+  ! grep -E '(^|[^R])/(update|sysroot|tmp|flash)[/$"]' "$2" | grep -v '^ *#' | grep -q .
 }
 
 FN=$T/functions.sh
@@ -247,6 +250,19 @@ checks() { # the checks, on the init $1
   setup; : > "$R/sb"; echo "the trust of the updates is a link that cannot be moved aside" > "$R/unsure"; harness hades_update_gate
   ok $(has out 'returned 1' && has result '^other 0 The update was not installed: the trust'; echo $?) \
     'gate: the same with Secure Boot'
+  # (a boot partition with only some of the files of Secure Boot: no update, whatever it is)
+  setup; mkdir -p "$R/flash/EFI/BOOT"; : > "$R/flash/HADES-SB.CER"; : > "$R/flash/EFI/BOOT/grubx64.efi"
+  echo "$signed" > "$R/answer"; harness hades_update_gate
+  ok $(has out 'returned 1' && [ ! -f "$R/calls" ] && [ ! -f "$R/asked" ] && [ -f "$R/storage/.update/$TARN" ] &&
+       has result '^other 0 The update was not installed: the boot partition has only some of the files of Secure Boot (EFI/BOOT/mmx64.efi missing)'
+       echo $?) 'gate: only some of the files of Secure Boot: not installed, nothing asked, left in the folder, the file missing said'
+  setup; mkdir -p "$R/flash/EFI/BOOT"; : > "$R/flash/EFI/BOOT/mmx64.efi"; echo "$signed" > "$R/answer"; harness hades_update_gate
+  ok $(has out 'returned 1' && [ ! -f "$R/calls" ] &&
+       has result '(HADES-SB.CER, EFI/BOOT/grubx64.efi missing)'; echo $?) 'gate: MokManager alone: the same, both missing said'
+  setup; mkdir -p "$R/flash/EFI/BOOT"; : > "$R/flash/HADES-SB.CER"; : > "$R/flash/EFI/BOOT/mmx64.efi"
+  : > "$R/flash/EFI/BOOT/grubx64.efi"; : > "$R/sb"; harness hades_update_gate
+  ok $(has out 'returned 0' && [ ! -f "$R/calls" ] && [ ! -f "$R/result" ]; echo $?) \
+    'gate: all three files of Secure Boot: as before (the proof of Secure Boot decides)'
   # --- hades_sb_proof: going back, with Secure Boot too
   setup; : > "$R/sb"; echo "$back" > "$R/answer"; echo '{}' > "$R/storage/.hades-update/rollback.json"; echo 1 > "$R/press"
   harness hades_sb_proof
@@ -416,6 +432,8 @@ M26|/^hades_update_gate() {$/,/^}$/s/^  if \[ -n "\$HADES_UPDATE_UNSURE" \]; the
 M27|s/^      HADES_UPDATE_UNSURE="the trust of the updates is a link that cannot be moved aside"$/      :/
 M28|s/^  if \[ -f "\$kept" \] \&\& \[ ! -L "\$kept" \] \&\& /  if [ -f "$kept" ] \&\& /
 M29|s/ \&\& sum=\$(md5sum <"\$kept" 2>\/dev\/null) \&\&$/ \&\& { sum=$(md5sum <"$kept" 2>\/dev\/null); true; } \&\&/
+M30|s/^  if \[ -n "\$what" \]; then$/  if false; then/
+M31|/^hades_sb_missing() {$/,/^}$/s/^  \[ -n "\$have" \] \&\& echo "\$missing"$/  :/
 M33|s/^  if ! hades_update_folder; then$/  if false; then/
 M34|/^hades_update_folder() {$/,/^}$/s/^  \[ -L "\$UPDATE_ROOT" \] || return 0$/  return 0/
 M35|/^hades_update_take() {$/,/^}$/s/^  rm -f /  : rm -f /

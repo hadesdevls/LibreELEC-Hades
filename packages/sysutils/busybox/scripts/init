@@ -2203,6 +2203,19 @@ hades_sb_installed() {
   [ -f /flash/HADES-SB.CER ] && [ -f /flash/EFI/BOOT/mmx64.efi ] && [ -f /flash/EFI/BOOT/grubx64.efi ]
 }
 
+# A boot partition that has some of those three files but not all: neither one that starts with Secure Boot nor one
+# that starts without it, as the installers write them (a file lost to damage, or a copy cut short). Prints the ones
+# that are missing, or nothing (all three, or none). An update is not applied to it (hades_update_gate): written as one
+# without Secure Boot, its kernel would go unsigned and shim would give way to GRUB, which a firmware with Secure Boot
+# on does not start.
+hades_sb_missing() {
+  local f have="" missing=""
+  for f in HADES-SB.CER EFI/BOOT/mmx64.efi EFI/BOOT/grubx64.efi; do
+    if [ -f "/flash/$f" ]; then have=yes; else missing="${missing:+$missing, }$f"; fi
+  done
+  [ -n "$have" ] && echo "$missing"
+}
+
 # What the key slot is: "key", "empty", or "" when it is no slot (missing, a link, another file)
 hades_sb_slot_state() {
   [ -f "$HADES_SB_SLOT" ] && [ ! -L "$HADES_SB_SLOT" ] && [ ! -L "$HADES_SB_SLOT_DIR" ] || return 0
@@ -2239,6 +2252,8 @@ hades_secureboot_start() {
   fi
   if hades_sb_installed; then
     hades_sb_say "the boot partition starts with Secure Boot (shim, and GRUB and the kernel signed for this computer); the key slot $state"
+  elif [ -n "$(hades_sb_missing)" ]; then
+    hades_sb_say "the boot partition has only some of the files of Secure Boot ($(hades_sb_missing) missing): no update is applied to it until it is repaired; the key slot $state"
   else
     hades_sb_say "the boot partition starts without Secure Boot; the key slot $state"
   fi
@@ -2498,6 +2513,13 @@ hades_update_gate() {
   # Secure Boot)
   if [ -n "$HADES_UPDATE_UNSURE" ]; then
     hades_update_fail other 0 "The update was not installed: $HADES_UPDATE_UNSURE. It is left in the update folder."
+    return 1
+  fi
+  # (Hades: nor to a boot partition that has only some of the files of Secure Boot (hades_sb_missing): whether it starts
+  # with Secure Boot cannot be told, and nothing of it, its kernel or its EFI programs, is written until it is repaired)
+  what=$(hades_sb_missing)
+  if [ -n "$what" ]; then
+    hades_update_fail other 0 "The update was not installed: the boot partition has only some of the files of Secure Boot ($what missing). Nothing was written; repair it with the installer for Windows. The update is left in the update folder."
     return 1
   fi
   hades_sb_installed && return 0
