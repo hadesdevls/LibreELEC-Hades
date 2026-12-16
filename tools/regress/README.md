@@ -37,7 +37,8 @@ The runners of `dvbridge`, `playerinfo`, `kodi-host`, `fel`, `ffmpeg`, `boot`, `
 
 - `run-<group>.sh all` runs every stage in order into `$REGRESS_WORK/<group>/logs/run.log`; each check prints one line
   `REGRESS-ITEM <group>/<name>: PASSED|FAILED|NOT-RUN | <detail>`, and `lib/regress_verdict.py` counts them line by line
-  (a malformed line, a name given twice or a stage that did not end is a failure). The runner exits 0 only when every
+  (a malformed line, a name given twice or a stage that did not end is a failure; so is a stage that started twice, ran
+  out of order or ended without an item of its own, and an item outside the stages). The runner exits 0 only when every
   item passed. `run-<group>.sh <stage>...` runs some stages; `run-<group>.sh verdict` reads a log again.
 - **Both directions.** Every check has a mutant: a copy of the tree under test (or of libplacebo or FFmpeg) with one exact
   edit that takes out what the check protects, which must make it fail, with the number of failed checks measured when
