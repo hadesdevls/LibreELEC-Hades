@@ -10,20 +10,24 @@
 #            written whole, T(variable), in the file named in it) must fail it, with the number of problems written in it
 #   host     its self-test (--selftest) with the Python of the host: Ed25519 (RFC 8032), the signed SHA256SUMS with the
 #            vectors of the installer for Windows, the policy of the root keys and the list of releases, the update file
-#            placed in the storage of a drive, the disks that may be written, the write itself into a file, the download;
+#            placed in the storage of a drive, the disks that may be written (a disk inside the PC: what this system
+#            uses of it, its serial number, its confirmation, and what is written to it as the installer for Windows
+#            writes it), the write itself into a file, the download; forget and boot-next on a folder of EFI variables;
 #            Secure Boot with the vectors of the installer for Windows and of sbsign 0.9.4 (the key, its certificate, the
 #            Authenticode signature, the request to shim, the immutable EFI variables, the system partition and the key
 #            slot of a write, read in passes; the check of an update) and the secret of the drive in the kernel's order
 #            (the two hashes of the kernel's tests, the list of drives, the map, the ext4 of the storage); what is said
-#            of a file, of an image that cannot start with Secure Boot and of a disk, never with a reason in English, in
-#            any language
+#            of a file, of an image that cannot start with Secure Boot, of a disk, and by forget and boot-next, never
+#            with a reason in English, in any language
 #   image    the same self-test with the Python of the image (the system tree of REGRESS_LE_BUILD), in a namespace of
 #            its own; NOT-RUN without REGRESS_LE_BUILD
 #   outside  installer_test.py: OpenSSL both ways, its keys against those of the tree and of the installer for Windows,
 #            and Python 3.8 (its grammar, and no call of the standard library that is newer)
 #   mutants  each mutant of mutants/ (a check taken out of the installer) must fail the self-test, with the number of
 #            failed checks written in it (sb-*: the signature as sbsign writes it, the order of the secret of the drive,
-#            the form of MokNew, the immutable flag put back; reason-*: a reason in English put back into what is said)
+#            the form of MokNew, the immutable flag put back; inside-*: a check of a disk inside the PC, or of what is
+#            written to it; forget-*, boot-*: the list of the drives of the PC, and the entry that it starts next;
+#            reason-*: a reason in English put back into what is said)
 # The installer writes nothing outside the folder of its self-test, and the tests no drive. In QEMU against an image
 # (installer_qemu.sh, not a stage): it writes a USB drive that is then started, and updates it.
 # usage: run-installer.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)

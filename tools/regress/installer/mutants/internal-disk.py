@@ -1,3 +1,4 @@
-# a disk inside the PC may be written (and so it is not said why not, with its bus: selftest_reasons)
-# fails: 2
-PAIRS = [("if d.transport not in ('usb', 'mmc') or", "if d.transport not in ('usb', 'mmc', 'nvme', 'sata', 'virtio', 'other', '') or")]
+# a disk inside the PC is confirmed by its name, as a USB drive is (not by the word and the end of its serial number)
+# fails: 1
+PAIRS = [("    if not inside(d):\n        return ask_word(F('Everything on it is lost.",
+          "    if True:\n        return ask_word(F('Everything on it is lost.")]

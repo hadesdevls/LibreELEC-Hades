@@ -3,11 +3,14 @@ LibreELEC Hades installer for Linux
 
 One Python program (Python 3.8 or newer, nothing else to install) that:
 
-  - writes LibreELEC Hades to a USB drive or a memory card (the whole drive is erased);
+  - writes LibreELEC Hades to a USB drive, a memory card or a disk inside the PC that your Linux does not use (the
+    whole drive is erased);
   - updates LibreELEC Hades on a drive with the update file of a release (.tar), keeping your settings and add-ons;
-  - downloads a release from GitHub, checked against its signature before it is kept.
+  - downloads a release from GitHub, checked against its signature before it is kept;
+  - takes a drive out of the list of drives that this PC starts with Secure Boot without asking (forget);
+  - restarts the PC once into LibreELEC Hades (boot-next).
 
-Writing and updating need the rights of root (sudo). Downloading and checking do not.
+Writing, updating, forget and boot-next need the rights of root (sudo). Downloading and checking do not.
 
 
 Write a USB drive
@@ -28,6 +31,34 @@ Write a USB drive
   3. Start the PC from the drive (the boot menu of the PC: F8, F11, F12 or Esc, depending on the maker).
 
 
+Install on a disk inside the PC
+-------------------------------
+
+The same command writes a disk inside the PC (NVMe, SATA), whole, as the installer for Windows does when you give
+LibreELEC Hades the whole disk. The program offers such a disk only when your Linux does not use it: not the disk it
+starts from (its root, /boot or the EFI system partition), and not a disk with anything mounted, a swap, something
+built on it (LVM, RAID, an encrypted volume), or a serial number that cannot be read. It shows the model, the serial
+number, the size and the partitions of the disk, and to confirm you type ERASE, a space and the last 4 characters of
+its serial number. Installed there, LibreELEC Hades does not see the other NVMe and SATA disks of the PC (an entry of
+its boot menu shows them, read only).
+
+
+Forget a drive, or restart into LibreELEC Hades
+-----------------------------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py forget --to <drive>       (or --all)
+
+takes the drive out of the list that this PC keeps in its firmware of the drives of LibreELEC Hades that start with
+Secure Boot without asking. Nothing else of the PC is changed, and the drive keeps LibreELEC Hades and everything on
+it: to use it for something else, format it with the tools of your system.
+
+  sudo python3 LibreELEC-Hades-Installer.py boot-next
+
+asks before it restarts the PC once into LibreELEC Hades, through the entry of the boot menu of the PC that names its
+partition. It makes no entry and changes no boot order; the start after that one is as always. When the boot menu has
+no such entry, it says so and changes nothing.
+
+
 Update LibreELEC Hades on a drive
 ---------------------------------
 
@@ -45,9 +76,9 @@ What it never does
 
   - It never writes the disk that your Linux runs from, nor any disk that your system uses (a mounted file system, a
     swap), nor the drive that holds the image or this program.
-  - It never writes a disk inside the PC. An image written as it is to an internal disk would hide that disk from
-    itself when it starts. To install on an internal disk, use the installer for Windows, or the entry "Installer" in
-    the boot menu of a USB drive of LibreELEC Hades.
+  - It never writes a disk inside the PC without the serial number of that disk typed, and never one that your
+    system uses in any way.
+  - It never makes or changes an entry of the boot menu of the PC, nor its boot order.
   - Nothing runs in the background and nothing is installed. It goes to the network only for "download", and only to
     the release page of LibreELEC Hades on GitHub (through the HTTPS proxy that https_proxy names, when it names one).
 
@@ -78,6 +109,7 @@ says it is done.
   python3 LibreELEC-Hades-Installer.py verify <file>     says what vouches for a file
   python3 LibreELEC-Hades-Installer.py list              the drives of this PC, and which can be written
 
-The language follows the system (English or Spanish); --lang en or --lang es chooses it.
+It speaks 15 languages and takes the one of the system, as gettext reads it (English where a text has no translation);
+--language chooses one: en, es, de, fr, it, pt_br, pt_pt, nl, pl, ru, tr, zh_cn, zh_tw, ja or ko.
 
 License: GPL-2.0-or-later.
