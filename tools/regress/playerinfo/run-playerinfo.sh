@@ -8,9 +8,10 @@
 #   pocheck     settings.xml parses; each strings.po is well formed, without a duplicate id, every entry apart from the
 #               next as Kodi reads them; the ids of Hades in Estuary's files in order (po_check.py)
 #   picheck     make-playerinfo.py --check (system/hades is what it makes of Estuary's files); validate_skin.py (the
-#               strings in four languages, $VAR/$MAP/includes, the properties read and published, tabs and pages, and
-#               no text of the pages that says TV-led in native Dolby Vision Low-Latency) with
-#               its broken copies (validate_skin_mutants.py); validate_hades_dialog.py (the generated pages)
+#               strings in four languages, $VAR/$MAP/includes, the properties read and published, tabs and pages,
+#               no text of the pages that says TV-led in native Dolby Vision Low-Latency, and the row Live bitrate
+#               without its video part with music) with its broken copies (validate_skin_mutants.py);
+#               validate_hades_dialog.py (the generated pages)
 #   skinpasses  the row of the GPU time of the passes (hades.dv.passes) in the generated dialog and in Estuary's file,
 #               and every text of the panel fits its label as Kodi measures it, in en_gb, es_es, es_ar and es_mx
 #               (skin_check.py: FreeType through ctypes, the fonts of the tree)

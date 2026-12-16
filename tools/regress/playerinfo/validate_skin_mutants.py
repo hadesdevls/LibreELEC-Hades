@@ -71,6 +71,10 @@ mutants = [
     ('the Output row without its line of Low-Latency', lambda: edit(V, '<value condition="String.IsEqual(Window(Home).Property(hades.dv.state),native) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">$ADDON[skin.estuary 52860]</value>', ''), 'Low-Latency $VAR[HadesOvDVOutVar] says'),
     ('the Signal row without its line of Low-Latency', lambda: edit(V, '<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),dv) + String.IsEqual(Window(Home).Property(hades.dv.transport),lowlatency)">$ADDON[skin.estuary 52861]</value>', ''), 'Low-Latency $VAR[HadesOvSignalVar] says'),
     ('the Output row of Low-Latency given the text of Standard', lambda: edit(V, 'lowlatency)">$ADDON[skin.estuary 52860]</value>', 'lowlatency)">$ADDON[skin.estuary 52780]</value>'), 'Low-Latency $VAR[HadesOvDVOutVar] says'),
+    # (issue #53: with music, the row Live bitrate said "Video 0.0 Mb/s")
+    ('the video part of Live bitrate with music too', lambda: edit(D, '<param name="value" value="$VAR[HadesLiveBitrateVar]"/>', '<param name="value" value="$INFO[Player.Process(videolivebitrate),$LOCALIZE[291] ]$INFO[Player.Process(audiolivebitrate),  $LOCALIZE[292] ]"/>'), 'the row Live bitrate with music'),
+    ('the video line of Live bitrate without its condition', lambda: edit(V, '<value condition="Player.HasVideo">$INFO[Player.Process(videolivebitrate)', '<value>$INFO[Player.Process(videolivebitrate)'), 'the row Live bitrate with music'),
+    ('the row Live bitrate hidden with music', lambda: edit(D, ' | [!Player.HasVideo + !String.IsEmpty(Player.Process(audiolivebitrate))]"/>', '"/>'), 'the row Live bitrate with music: not shown'),
     ('the Output row of Standard without TV-led', lambda: edit(V, '<value condition="String.IsEqual(Window(Home).Property(hades.dv.state),native)">$ADDON[skin.estuary 52780]</value>', '<value condition="String.IsEqual(Window(Home).Property(hades.dv.state),native)">$ADDON[skin.estuary 52781]</value>'), 'the check of Low-Latency sees nothing'),
 ]
 # (a mutant may name a text that its failure must have: it fails for that reason, not for another)

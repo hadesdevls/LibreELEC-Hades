@@ -242,7 +242,8 @@ def cond_true(cond, state):
         m = re.match(r'String\.IsEmpty\((.*)\)$', t)
         if m:
             return state.get(m.group(1).strip(), '') == ''
-        return False
+        # (a boolean of the state, such as Player.HasVideo)
+        return state.get(t) is True
 
     def unary():
         t = toks[pos[0]]
@@ -325,6 +326,53 @@ if os.path.exists(gen_inc) and os.path.exists(gen_dlg):
         g_defs = {v.get('name'): v for v in g_inc.iter('variable')}
         n_ll = check_low_latency('system/hades', g_defs, alltext(g_dlg) + ' ' + alltext(g_inc))
         notes.append('Low-Latency in system/hades: %d variables that its pages show, none says %s' % (n_ll, TV_LED))
+
+# 8. the row Live bitrate (#51676): its video part only while a video plays (issue #53: with music it said "Video 0.0
+# Mb/s", as Player.Process(videolivebitrate) is never empty there), the audio part with music, both with a video; in
+# Estuary's panel and in the pages made for every skin
+VB, AB = 'Player.Process(videolivebitrate)', 'Player.Process(audiolivebitrate)'
+RATE_STATES = (('music', {'Player.HasVideo': False, VB: '0.0 Mb/s', AB: '82 Kb/s'}, False),
+               ('a video', {'Player.HasVideo': True, VB: '24.1 Mb/s', AB: '640 Kb/s'}, True))
+
+
+def expand(defs, text, state, depth=0):
+    """text with each $VAR the value its conditions give in state; the $INFO kept"""
+    def one(m):
+        v = defs.get(m.group(1))
+        if v is None or depth > 8:
+            return ''
+        for value in v.findall('value'):
+            c = value.get('condition')
+            if c is None or cond_true(c, state):
+                return expand(defs, value.text or '', state, depth + 1)
+        return ''
+    return re.sub(r'\$VAR\[([A-Za-z0-9_]+)\]', one, text)
+
+
+def check_bitrate(where, defs, visible, value):
+    if visible is None or value is None:
+        fail('%s: no row of #51676 (Live bitrate) with a value and a condition' % where)
+        return
+    for label, state, video in RATE_STATES:
+        shown, text = cond_true(visible, state), expand(defs, value, state)
+        if not shown or (VB in text) != video or AB not in text:
+            fail('%s: the row Live bitrate with %s: %s, the video part %s, the audio part %s (must be shown, %s and '
+                 'there)' % (where, label, 'shown' if shown else 'not shown', 'there' if VB in text else 'not there',
+                            'there' if AB in text else 'not there', 'there' if video else 'not there'))
+
+
+row = [e for e in dialog.iter('include') if e.get('content', '').startswith('HadesPanelRow') and
+       any(p.get('name') == 'name' and p.get('value') == '$ADDON[skin.estuary 51676]' for p in e.findall('param'))]
+params = {p.get('name'): p.get('value') for p in row[0].findall('param')} if len(row) == 1 else {}
+check_bitrate('Estuary', own_vars, params.get('visible'), params.get('value'))
+if os.path.exists(gen_inc) and os.path.exists(gen_dlg) and g_inc is not None and g_dlg is not None:
+    groups = [e for e in g_dlg.iter() if e.find('visible') is not None and
+              any(lab.text == '$ADDON[skin.estuary 51676]' for lab in e.iter('label'))]
+    g = min(groups, key=lambda e: sum(1 for _ in e.iter()), default=None)
+    box = g.find('.//control[@type="textbox"]/label') if g is not None else None
+    check_bitrate('system/hades', g_defs, g.find('visible').text if g is not None else None,
+                  box.text if box is not None else None)
+notes.append('Live bitrate: the video part only while a video plays, in Estuary and in system/hades')
 
 print('\n'.join('note: ' + n for n in notes))
 if fails:
