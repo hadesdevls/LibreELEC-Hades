@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:29:20 +0000
+Subject: [PATCH] [guiinfo] Let the info providers be registered and walked on
+ any thread
+
+CGUIInfoProviders keeps the list of the info providers that GetLabel(),
+GetInt(), GetBool(), InitCurrentItem() and UpdateAVInfo() walk. Values are
+asked for on other threads too (an add-on's xbmc.getInfoLabel(), JSON-RPC's
+XBMC.GetInfoLabels and GetInfoBooleans, the condition of an add-on setting
+or of a library node in a job), and the list changes while Kodi runs:
+CPVRGUIInfo registers itself when its thread starts and unregisters itself
+when the thread ends, as the PVR manager starts and stops and as the system
+sleeps and wakes. Its thread changed the std::vector while other threads
+walked it, and the graphics context that RegisterInfoProvider() held kept
+none of them out, as the main thread and the other threads walk the list
+without it. A walk could also call the PVR provider after it had been
+unregistered and destroyed (CPVRManager::ResetProperties() makes a new one).
+
+A list is now never changed once published: a change copies the list,
+changes the copy and publishes it, one change at a time under a mutex of
+its own. A thread other than the main one (CGUIInfoThread) holds a counted
+reference to the published list for its walk (an atomic std::shared_ptr).
+The main thread, which walks the list many times a frame, keeps its own
+reference and takes the new list when the count of published lists has
+changed, and only between walks: a provider may ask for another value while
+the list is walked, and so walk it again inside the outer walk, which goes
+on with its own list. A provider registered as a std::shared_ptr (the
+overload for providers that are unregistered while Kodi runs) is owned by
+the lists that hold it, so that it lives until no walk can call it any more.
+CPVRManager now holds its CPVRGUIInfo in a std::shared_ptr, as it holds its
+other parts, and the provider registers shared_from_this(). The providers
+that CGUIInfoProviders holds as members are registered as before.
+
+Registering and unregistering wait for nothing. The main thread waits for
+the PVR info thread to end while it holds the frame move guard (the PVR
+manager's OnSleep() from CPowerManager::OnSleep(), its Stop() from
+CProfileManager), and a provider walked on another thread may wait for the
+guard (CGUIInfoWindowsLock): a change that took the guard, or that waited
+for the walks under way to end, could wait for the main thread while the
+main thread waited for it. RegisterInfoProvider() and
+UnregisterInfoProvider() no longer hold the graphics context, and no longer
+depend on the window system: an unregister after it was gone did nothing,
+and left the provider in the list.
+
+For each walk the main thread pays a test of the thread, a counter and the
+load of the count; another thread, the atomic load of a std::shared_ptr and
+its reference count. An unregistered provider is destroyed on the thread
+that lets go of the last list that holds it, which may be the main thread
+at its next walk.
+---
+ xbmc/GUIInfoManager.cpp                  |  16 +--
+ xbmc/GUIInfoManager.h                    |  11 +-
+ xbmc/guilib/guiinfo/GUIInfoProviders.cpp | 130 +++++++++++++++++++----
+ xbmc/guilib/guiinfo/GUIInfoProviders.h   |  45 +++++++-
+ xbmc/pvr/PVRManager.cpp                  |   4 +-
+ xbmc/pvr/PVRManager.h                    |   2 +-
+ xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp   |   2 +-
+ xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h     |   3 +-
+ 8 files changed, 169 insertions(+), 44 deletions(-)
+
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index 3aaad16333efca6abdce012b5394865e4208b91e..3178b48b4228a75e36b718b7e22455c2e7cdd303 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -13358,22 +13358,12 @@ void CGUIInfoManager::OnApplicationMessage(KODI::MESSAGING::ThreadMessage* pMsg)
+   }
+ }
+ 
+-void CGUIInfoManager::RegisterInfoProvider(IGUIInfoProvider* provider)
++void CGUIInfoManager::RegisterInfoProvider(std::shared_ptr<IGUIInfoProvider> provider)
+ {
+-  if (!CServiceBroker::GetWinSystem())
+-    return;
+-
+-  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+-
+-  m_infoProviders.RegisterProvider(provider, false);
++  m_infoProviders.RegisterProvider(std::move(provider), false);
+ }
+ 
+-void CGUIInfoManager::UnregisterInfoProvider(IGUIInfoProvider* provider)
++void CGUIInfoManager::UnregisterInfoProvider(const IGUIInfoProvider* provider)
+ {
+-  if (!CServiceBroker::GetWinSystem())
+-    return;
+-
+-  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+-
+   m_infoProviders.UnregisterProvider(provider);
+ }
+diff --git a/xbmc/GUIInfoManager.h b/xbmc/GUIInfoManager.h
+index 82a28f808b7add1b99ab4b012de76b4b09ffef9b..624fa73f8b0a561e8c1efe0ae1589bb9225e77bf 100644
+--- a/xbmc/GUIInfoManager.h
++++ b/xbmc/GUIInfoManager.h
+@@ -158,15 +158,16 @@ public:
+   int RegisterSkinVariableString(const INFO::CSkinVariableString* info);
+   int TranslateSkinVariableString(const std::string& name, int context);
+ 
+-  /*! \brief register a guiinfo provider
+-   \param the guiinfo provider to register
++  /*! \brief register a guiinfo provider, on any thread
++   \param the guiinfo provider to register, owned with the list of providers: a thread that is still
++   calling it once it is unregistered keeps it alive until it is done
+    */
+-  void RegisterInfoProvider(KODI::GUILIB::GUIINFO::IGUIInfoProvider* provider);
++  void RegisterInfoProvider(std::shared_ptr<KODI::GUILIB::GUIINFO::IGUIInfoProvider> provider);
+ 
+-  /*! \brief unregister a guiinfo provider
++  /*! \brief unregister a guiinfo provider, on any thread
+    \param the guiinfo provider to unregister
+    */
+-  void UnregisterInfoProvider(KODI::GUILIB::GUIINFO::IGUIInfoProvider* provider);
++  void UnregisterInfoProvider(const KODI::GUILIB::GUIINFO::IGUIInfoProvider* provider);
+ 
+   /*! \brief get access to the registered guiinfo providers
+    \return the guiinfo providers
+diff --git a/xbmc/guilib/guiinfo/GUIInfoProviders.cpp b/xbmc/guilib/guiinfo/GUIInfoProviders.cpp
+index 6502f7b7909e433a5ed23ea6137e7b8c9c798765..c2b7a7e3272ac05d78db72264d2db5d8dcaa018e 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoProviders.cpp
++++ b/xbmc/guilib/guiinfo/GUIInfoProviders.cpp
+@@ -8,13 +8,61 @@
+ 
+ #include "guilib/guiinfo/GUIInfoProviders.h"
+ 
++#include "guilib/guiinfo/GUIInfoValue.h"
+ #include "guilib/guiinfo/IGUIInfoProvider.h"
+ 
+ #include <algorithm>
++#include <utility>
+ 
+ using namespace KODI::GUILIB::GUIINFO;
+ 
++/*!
++ * The providers for one walk of the list on the calling thread. The application's thread walks
++ * its own reference to the list with nothing else to do, and takes the new list after a change
++ * only when it walks none: a provider may ask for another value during a walk, and so walk the
++ * list again, while the outer walk goes on with its list. Any other thread holds a reference to
++ * the list for the walk.
++ */
++class CGUIInfoProviders::CWalk
++{
++public:
++  explicit CWalk(const CGUIInfoProviders& owner) : m_owner(owner)
++  {
++    if (CGUIInfoThread::IsCurrent()) [[likely]]
++    {
++      m_own = true;
++      if (owner.m_ownWalks++ == 0 &&
++          owner.m_ownCount != owner.m_publishedCount.load(std::memory_order_acquire)) [[unlikely]]
++        owner.TakePublished();
++      m_list = owner.m_own.get();
++    }
++    else
++    {
++      m_hold = owner.m_published.load(std::memory_order_acquire);
++      m_list = m_hold.get();
++    }
++  }
++
++  ~CWalk()
++  {
++    if (m_own)
++      --m_owner.m_ownWalks;
++  }
++
++  CWalk(const CWalk&) = delete;
++  CWalk& operator=(const CWalk&) = delete;
++
++  const std::vector<IGUIInfoProvider*>& Providers() const { return m_list->providers; }
++
++private:
++  const CGUIInfoProviders& m_owner;
++  std::shared_ptr<const CProviderList> m_hold;
++  const CProviderList* m_list{nullptr};
++  bool m_own{false};
++};
++
+ CGUIInfoProviders::CGUIInfoProviders()
++  : m_published(std::make_shared<const CProviderList>()), m_own(m_published.load())
+ {
+   RegisterProvider(&m_guiControlsGUIInfo);
+   RegisterProvider(
+@@ -51,28 +99,70 @@ CGUIInfoProviders::~CGUIInfoProviders()
+ 
+ void CGUIInfoProviders::RegisterProvider(IGUIInfoProvider* provider, bool bAppend /* = true */)
+ {
+-  auto it = std::ranges::find(m_providers, provider);
+-  if (it == m_providers.end())
+-  {
+-    if (bAppend)
+-      m_providers.emplace_back(provider);
+-    else
+-      m_providers.insert(m_providers.begin(), provider);
+-  }
++  Register(provider, nullptr, bAppend);
++}
++
++void CGUIInfoProviders::RegisterProvider(std::shared_ptr<IGUIInfoProvider> provider,
++                                         bool bAppend /* = true */)
++{
++  IGUIInfoProvider* const registered = provider.get();
++  Register(registered, std::move(provider), bAppend);
++}
++
++void CGUIInfoProviders::Register(IGUIInfoProvider* provider,
++                                 std::shared_ptr<IGUIInfoProvider> owner,
++                                 bool bAppend)
++{
++  std::shared_ptr<const CProviderList> previous; // let go of after the lock
++  std::unique_lock lock(m_changeMutex);
++  previous = m_published.load(std::memory_order_relaxed);
++  if (std::ranges::find(previous->providers, provider) != previous->providers.end())
++    return;
++
++  auto list = std::make_shared<CProviderList>(*previous);
++  if (bAppend)
++    list->providers.emplace_back(provider);
++  else
++    list->providers.insert(list->providers.begin(), provider);
++  if (owner)
++    list->owners.emplace_back(std::move(owner));
++  Publish(std::move(list));
++}
++
++void CGUIInfoProviders::UnregisterProvider(const IGUIInfoProvider* provider)
++{
++  std::shared_ptr<const CProviderList> previous; // let go of after the lock
++  std::unique_lock lock(m_changeMutex);
++  previous = m_published.load(std::memory_order_relaxed);
++  const auto it = std::ranges::find(previous->providers, provider);
++  if (it == previous->providers.end())
++    return;
++
++  auto list = std::make_shared<CProviderList>(*previous);
++  list->providers.erase(list->providers.begin() + (it - previous->providers.begin()));
++  std::erase_if(list->owners, [provider](const auto& owner) { return owner.get() == provider; });
++  Publish(std::move(list));
++}
++
++void CGUIInfoProviders::Publish(std::shared_ptr<const CProviderList> list)
++{
++  m_published.store(std::move(list), std::memory_order_release);
++  // after the list: the application's thread that reads this count takes this list or a newer one
++  m_publishedCount.fetch_add(1, std::memory_order_release);
+ }
+ 
+-void CGUIInfoProviders::UnregisterProvider(IGUIInfoProvider* provider)
++void CGUIInfoProviders::TakePublished() const
+ {
+-  auto it = std::ranges::find(m_providers, provider);
+-  if (it != m_providers.end())
+-    m_providers.erase(it);
++  m_ownCount = m_publishedCount.load(std::memory_order_acquire);
++  m_own = m_published.load(std::memory_order_acquire);
+ }
+ 
+ bool CGUIInfoProviders::InitCurrentItem(CFileItem* item) const
+ {
+   bool bReturn = false;
+ 
+-  for (const auto& provider : m_providers)
++  const CWalk walk(*this);
++  for (const auto& provider : walk.Providers())
+   {
+     bReturn = provider->InitCurrentItem(item);
+   }
+@@ -85,12 +175,13 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
+                                  const CGUIInfo& info,
+                                  std::string* fallback) const
+ {
+-  for (const auto& provider : m_providers)
++  const CWalk walk(*this);
++  for (const auto& provider : walk.Providers())
+   {
+     if (provider->GetLabel(value, item, contextWindow, info, fallback))
+       return true;
+   }
+-  for (const auto& provider : m_providers)
++  for (const auto& provider : walk.Providers())
+   {
+     if (provider->GetFallbackLabel(value, item, contextWindow, info, fallback))
+       return true;
+@@ -103,7 +194,8 @@ bool CGUIInfoProviders::GetInt(int& value,
+                                int contextWindow,
+                                const CGUIInfo& info) const
+ {
+-  for (const auto& provider : m_providers)
++  const CWalk walk(*this);
++  for (const auto& provider : walk.Providers())
+   {
+     if (provider->GetInt(value, item, contextWindow, info))
+       return true;
+@@ -116,7 +208,8 @@ bool CGUIInfoProviders::GetBool(bool& value,
+                                 int contextWindow,
+                                 const CGUIInfo& info) const
+ {
+-  for (const auto& provider : m_providers)
++  const CWalk walk(*this);
++  for (const auto& provider : walk.Providers())
+   {
+     if (provider->GetBool(value, item, contextWindow, info))
+       return true;
+@@ -128,7 +221,8 @@ void CGUIInfoProviders::UpdateAVInfo(const AudioStreamInfo& audioInfo,
+                                      const VideoStreamInfo& videoInfo,
+                                      const SubtitleStreamInfo& subtitleInfo) const
+ {
+-  for (const auto& provider : m_providers)
++  const CWalk walk(*this);
++  for (const auto& provider : walk.Providers())
+   {
+     provider->UpdateAVInfo(audioInfo, videoInfo, subtitleInfo);
+   }
+diff --git a/xbmc/guilib/guiinfo/GUIInfoProviders.h b/xbmc/guilib/guiinfo/GUIInfoProviders.h
+index 936958c3a569b07fd817280cc1c314d521243e95..2fa29d61b2d9da82ef742afd825f75446a81de30 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoProviders.h
++++ b/xbmc/guilib/guiinfo/GUIInfoProviders.h
+@@ -21,6 +21,9 @@
+ #include "guilib/guiinfo/VisualisationGUIInfo.h"
+ #include "guilib/guiinfo/WeatherGUIInfo.h"
+ 
++#include <atomic>
++#include <memory>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -43,17 +46,28 @@ public:
+   virtual ~CGUIInfoProviders();
+ 
+   /*!
+-   * @brief Register a guiinfo provider.
++   * @brief Register a guiinfo provider that lives as long as this object (one of its own).
+    * @param provider The provider to register.
+    * @param bAppend True to append to the list of providers, false to insert before the first provider
+    */
+   void RegisterProvider(IGUIInfoProvider* provider, bool bAppend = true);
+ 
++  /*!
++   * @brief Register a guiinfo provider that can be unregistered and destroyed while Kodi runs.
++   * Providers are registered and unregistered on any thread, while any thread gets values from
++   * them: a thread that took the list of providers before one was unregistered may still call it.
++   * The list shares the ownership of the provider, so that the provider lives until the last such
++   * call has returned.
++   * @param provider The provider to register.
++   * @param bAppend True to append to the list of providers, false to insert before the first provider
++   */
++  void RegisterProvider(std::shared_ptr<IGUIInfoProvider> provider, bool bAppend = true);
++
+   /*!
+    * @brief Unregister a guiinfo provider.
+    * @param provider The provider to unregister.
+    */
+-  void UnregisterProvider(IGUIInfoProvider* provider);
++  void UnregisterProvider(const IGUIInfoProvider* provider);
+ 
+   /*!
+    * @brief Init a new current guiinfo manager item. Gets called whenever the active guiinfo manager item changes.
+@@ -141,7 +155,32 @@ public:
+   CLibraryGUIInfo& GetLibraryInfoProvider() { return m_libraryGUIInfo; }
+ 
+ private:
+-  std::vector<IGUIInfoProvider*> m_providers;
++  //! The providers registered, in order. A list is never changed once published: a change
++  //! publishes a new one.
++  struct CProviderList
++  {
++    std::vector<IGUIInfoProvider*> providers;
++    //! The ownership of the providers registered with it (see RegisterProvider())
++    std::vector<std::shared_ptr<IGUIInfoProvider>> owners;
++  };
++
++  class CWalk;
++
++  void Register(IGUIInfoProvider* provider, std::shared_ptr<IGUIInfoProvider> owner, bool bAppend);
++  void Publish(std::shared_ptr<const CProviderList> list);
++  void TakePublished() const;
++
++  //! The list for the threads other than the application's: each holds it while it calls them
++  std::atomic<std::shared_ptr<const CProviderList>> m_published;
++  //! How many lists were published: the application's thread takes the new one when it changes
++  std::atomic<unsigned int> m_publishedCount{0};
++  //! Held while a list is made and published: changes are made one at a time
++  std::mutex m_changeMutex;
++  //! The application's thread's own list, the count it was published at, and how many walks of
++  //! it are under way; that thread alone uses them (see CWalk)
++  mutable std::shared_ptr<const CProviderList> m_own;
++  mutable unsigned int m_ownCount{0};
++  mutable unsigned int m_ownWalks{0};
+ 
+   CAddonsGUIInfo m_addonsGUIInfo;
+   CGamesGUIInfo m_gamesGUIInfo;
+diff --git a/xbmc/pvr/PVRManager.cpp b/xbmc/pvr/PVRManager.cpp
+index abd29f5096969706927d68d2753f85a91213024a..bd587bb82838d1f9d9f71c974abdff2f607f8756 100644
+--- a/xbmc/pvr/PVRManager.cpp
++++ b/xbmc/pvr/PVRManager.cpp
+@@ -192,7 +192,7 @@ CPVRManager::CPVRManager()
+     m_recordings(std::make_shared<CPVRRecordings>()),
+     m_timers(std::make_shared<CPVRTimers>()),
+     m_addons(std::make_shared<CPVRClients>()),
+-    m_guiInfo(std::make_unique<CPVRGUIInfo>()),
++    m_guiInfo(std::make_shared<CPVRGUIInfo>()),
+     m_components(std::make_shared<CPVRComponentRegistration>()),
+     m_epgContainer(std::make_unique<CPVREpgContainer>(m_events)),
+     m_pendingUpdates(std::make_unique<CPVRManagerJobQueue>()),
+@@ -349,7 +349,7 @@ void CPVRManager::ResetProperties()
+   m_channelGroups = std::make_shared<CPVRChannelGroupsContainer>();
+   m_recordings = std::make_shared<CPVRRecordings>();
+   m_timers = std::make_shared<CPVRTimers>();
+-  m_guiInfo = std::make_unique<CPVRGUIInfo>();
++  m_guiInfo = std::make_shared<CPVRGUIInfo>();
+   m_parentalTimer = std::make_unique<CStopWatch>();
+   m_knownClients.clear();
+ }
+diff --git a/xbmc/pvr/PVRManager.h b/xbmc/pvr/PVRManager.h
+index a3ee3157882c209bde9a418533a4b0aa2a7a9219..7731ad16a1ea509c2ae709e4fa6e269785a60f9c 100644
+--- a/xbmc/pvr/PVRManager.h
++++ b/xbmc/pvr/PVRManager.h
+@@ -436,7 +436,7 @@ private:
+   std::shared_ptr<CPVRRecordings> m_recordings; /*!< pointer to the recordings container */
+   std::shared_ptr<CPVRTimers> m_timers; /*!< pointer to the timers container */
+   std::shared_ptr<CPVRClients> m_addons; /*!< pointer to the pvr addon container */
+-  std::unique_ptr<CPVRGUIInfo> m_guiInfo; /*!< pointer to the guiinfo data */
++  std::shared_ptr<CPVRGUIInfo> m_guiInfo; /*!< pointer to the guiinfo data */
+   std::shared_ptr<CPVRComponentRegistration> m_components; /*!< pointer to the PVR components */
+   std::unique_ptr<CPVREpgContainer> m_epgContainer; /*!< the epg container */
+   //@}
+diff --git a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+index 9ae8a78fb93fa1c5175660542b775a0a93fc3a0c..d18622b9b5897447e7af53c17d583e5f16d541bf 100644
+--- a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
++++ b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+@@ -193,7 +193,7 @@ void CPVRGUIInfo::Process()
+ 
+   CGUIComponent* gui{CServiceBroker::GetGUI()};
+   if (gui)
+-    gui->GetInfoManager().RegisterInfoProvider(this);
++    gui->GetInfoManager().RegisterInfoProvider(shared_from_this());
+ 
+   while (!g_application.m_bStop && !m_bStop)
+   {
+diff --git a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h
+index 96460ee4348253218966c19f544f72f20696caa6..ee9a880d075c31cbed3dca3067c1e864d86b3180 100644
+--- a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h
++++ b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.h
+@@ -39,7 +39,8 @@ class CPVREpgInfoTag;
+ 
+ class CPVRGUIInfo : public KODI::GUILIB::GUIINFO::CGUIInfoProvider,
+                     private CThread,
+-                    public CPowerState
++                    public CPowerState,
++                    public std::enable_shared_from_this<CPVRGUIInfo>
+ {
+ public:
+   CPVRGUIInfo();

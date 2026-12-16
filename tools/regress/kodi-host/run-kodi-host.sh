@@ -273,13 +273,6 @@
 #             polls of address 1 timing out, and a hot plug after which another device holds it. With every patch
 #             each one must end with libCEC on the kernel's address, every key of the TV given to the client and no
 #             message refused; without libcec-9017 the last two must fail and the first two pass
-#   guiinfo   (2.0) the infos read on other threads (an add-on, JSON-RPC, a job) with the frame move guard held
-#             where they read the windows, the controls, the focused item or the display, in the source
-#             (guiinfo/guiinfo_src.py: every info of the controls provider in IsWindowsInfo() and its three
-#             functions held from their start; every read of the interface in the other providers and in
-#             CGUIInfoManager after the guard; the interpreter lock of a Python thread let go while it waits for the
-#             guard; the main thread letting others in while it waits for a script or for the writer of a
-#             setting), with its mutants; tools/regress/conc/guiinfo.sh runs the reads with ThreadSanitizer
 #   upscalers (2.0) ArtCNN C4F16, the upscaler for animation made from the compute passes that ArtCNN publishes, in
 #             the source (upscalers/artcnn_src.py: the original of v1.6.2, the shader that the tool of
 #             tools/dvbridge/artcnn makes again from it byte for byte, the tool that stops on a line it does not
@@ -334,6 +327,13 @@
 #             output/dvconverter_test.cpp; and in the source (output/declares_src.py), what the display declares
 #             for every skin (hades.tv.*, from Kodi's start and again after each hot-plug event) and the test's
 #             setting, action, question and strings; with their mutants
+#   guiinfo   (2.0) the infos read on other threads (an add-on, JSON-RPC, a job) with the frame move guard held
+#             where they read the windows, the controls, the focused item or the display, in the source
+#             (guiinfo/guiinfo_src.py: every info of the controls provider in IsWindowsInfo() and its three
+#             functions held from their start; every read of the interface in the other providers and in
+#             CGUIInfoManager after the guard; the interpreter lock of a Python thread let go while it waits for the
+#             guard; the main thread letting others in while it waits for a script or for the writer of a
+#             setting), with its mutants; tools/regress/conc/guiinfo.sh runs the reads with ThreadSanitizer
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).

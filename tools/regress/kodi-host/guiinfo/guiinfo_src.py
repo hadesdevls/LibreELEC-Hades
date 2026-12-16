@@ -77,18 +77,9 @@ files += ['xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp', 'xbmc/GUIInfoManager.cpp']
 # (the files with reads of the interface: a read that the pattern no longer finds is not taken for no read)
 reading = {'PicturesGUIInfo.cpp', 'PlayerGUIInfo.cpp', 'SystemGUIInfo.cpp', 'VideoGUIInfo.cpp',
            'VisualisationGUIInfo.cpp', 'PVRGUIInfo.cpp', 'GUIInfoManager.cpp'}
-# (no info runs these: they change the list of the providers, with the graphics context held, on the thread that
-# registers one)
-NOT_INFOS = {'xbmc/GUIInfoManager.cpp': ('void CGUIInfoManager::RegisterInfoProvider(',
-                                         'void CGUIInfoManager::UnregisterInfoProvider(')}
 total = 0
 for f in files:
-    text = read(f)
-    for head in NOT_INFOS.get(f, ()):
-        b = body(text, head)
-        need(b != '', '%s: %s...) is there' % (f, head))
-        text = text.replace(b, '\n' * b.count('\n'), 1) if b else text
-    lines = text.split('\n')
+    lines = read(f).split('\n')
     reads, bare = 0, []
     for i, line in enumerate(lines):
         if not READ.search(line) or line.lstrip().startswith('//'):

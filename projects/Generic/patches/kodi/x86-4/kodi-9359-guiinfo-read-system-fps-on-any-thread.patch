@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:29:20 +0000
+Subject: [PATCH] [guiinfo] Read System.FPS on any thread
+
+CSystemGUIInfo::m_fps is set by the main thread about once a second
+(UpdateFPS(), called by CApplication::Render() for each frame shown) and
+read for System.FPS on the thread that asks for it, such as an add-on's
+xbmc.getInfoLabel() or JSON-RPC's XBMC.GetInfoLabels, and by GetFPS(). A
+plain float written on one thread and read on another is a data race.
+
+It is now a std::atomic<float>, stored and loaded relaxed: the value is the
+only thing shared, and a reader needs no other write of the main thread to
+be seen with it. On the usual processors such an access is the same plain
+load or store as before, so neither thread pays anything.
+---
+ xbmc/guilib/guiinfo/SystemGUIInfo.cpp | 4 ++--
+ xbmc/guilib/guiinfo/SystemGUIInfo.h   | 7 +++++--
+ 2 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/guilib/guiinfo/SystemGUIInfo.cpp b/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
+index 440685305a9c38216297544bf298a398063bdba0..38a877d31a97b5c60d09cc30a8e4a1fe972f2885 100644
+--- a/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
+@@ -171,7 +171,7 @@ void CSystemGUIInfo::UpdateFPS()
+   if (fTimeSpan >= 1000.0f)
+   {
+     fTimeSpan /= 1000.0f;
+-    m_fps = m_frameCounter / fTimeSpan;
++    m_fps.store(m_frameCounter / fTimeSpan, std::memory_order_relaxed);
+     m_lastFPSTime = curTime;
+     m_frameCounter = 0;
+   }
+@@ -325,7 +325,7 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
+       return true;
+     }
+     case SYSTEM_FPS:
+-      value = StringUtils::Format("{:02.2f}", m_fps);
++      value = StringUtils::Format("{:02.2f}", m_fps.load(std::memory_order_relaxed));
+       return true;
+ #ifdef HAS_OPTICAL_DRIVE
+     case SYSTEM_DVD_LABEL:
+diff --git a/xbmc/guilib/guiinfo/SystemGUIInfo.h b/xbmc/guilib/guiinfo/SystemGUIInfo.h
+index 7ba5266a45439ea88cae60b444d70d37e1051b01..9dd584cdfa74697d799e1d4015561037d11c6559 100644
+--- a/xbmc/guilib/guiinfo/SystemGUIInfo.h
++++ b/xbmc/guilib/guiinfo/SystemGUIInfo.h
+@@ -12,6 +12,8 @@
+ #include "utils/BackgroundReading.h"
+ #include "utils/Temperature.h"
+ 
++#include <atomic>
++
+ namespace KODI::GUILIB::GUIINFO
+ {
+ 
+@@ -39,7 +41,7 @@ public:
+                int contextWindow,
+                const CGUIInfo& info) const override;
+ 
+-  float GetFPS() const { return m_fps; }
++  float GetFPS() const { return m_fps.load(std::memory_order_relaxed); }
+   void UpdateFPS();
+ 
+ private:
+@@ -53,7 +55,8 @@ private:
+   mutable KODI::UTILS::CBackgroundReading<CTemperature> m_cpuTemp;
+   mutable KODI::UTILS::CBackgroundReading<CTemperature> m_gpuTemp;
+   int m_fanSpeed = 0;
+-  float m_fps = 0.0;
++  //! Set by the application's thread once a second (UpdateFPS()), read on any thread (System.FPS)
++  std::atomic<float> m_fps{0.0f};
+   unsigned int m_frameCounter = 0;
+   unsigned int m_lastFPSTime = 0;
+ };

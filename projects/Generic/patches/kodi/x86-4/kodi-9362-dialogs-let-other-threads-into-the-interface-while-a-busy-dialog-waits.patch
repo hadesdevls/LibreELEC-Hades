@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:29:20 +0000
+Subject: [PATCH] [dialogs] Let other threads into the interface while a busy
+ dialog waits
+
+CGUIDialogBusy::WaitOnEvent() waits on the calling thread for an event that
+another thread sets: first up to displaytime (100 ms by default), and then
+with the busy dialog shown, running its frames, which let other threads
+into the interface (CGUIWindowManager::ProcessRenderLoop()). On the main
+thread the first wait kept the frame move guard: a thread that needed the
+interface before it could set the event, such as a script reading a window
+property or a label, or an info read with CGUIInfoWindowsLock, waited for
+the main thread while the main thread waited for it, until the dialog
+showed. Each such wait cost the whole displaytime, with the interface
+frozen.
+
+The first wait now lets the guard and the graphics context go while it
+lasts (CFrameMoveGuardExit), as the other waits of the main thread for
+another thread do, and takes them back before the dialog shows or the
+result is returned. Other threads see the interface as the main thread
+left it when it began to wait, as they do once the dialog shows. The main
+thread pays a release and a take of both locks for each wait; on another
+thread, or when the main thread holds nothing, nothing changes.
+---
+ xbmc/dialogs/GUIDialogBusy.cpp | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/dialogs/GUIDialogBusy.cpp b/xbmc/dialogs/GUIDialogBusy.cpp
+index ae4d510aa0b907ce648cbd1b892bc8599069dfdd..807cb3f436cf9d6ff593a4a7939ddc4456f12b89 100644
+--- a/xbmc/dialogs/GUIDialogBusy.cpp
++++ b/xbmc/dialogs/GUIDialogBusy.cpp
+@@ -9,6 +9,7 @@
+ #include "GUIDialogBusy.h"
+ 
+ #include "ServiceBroker.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "settings/AdvancedSettings.h"
+@@ -86,7 +87,15 @@ bool CGUIDialogBusy::Wait(IRunnable *runnable, unsigned int displaytime, bool al
+ bool CGUIDialogBusy::WaitOnEvent(CEvent &event, unsigned int displaytime /* = 100 */, bool allowCancel /* = true */)
+ {
+   bool cancelled = false;
+-  if (!event.Wait(std::chrono::milliseconds(displaytime)))
++  bool done;
++  {
++    // Until the dialog shows, the application's thread lets the other threads into the interface
++    // while it waits, as its frames do once it shows (ProcessRenderLoop()): the event may be set
++    // by a thread that needs the interface first, such as a script that reads a window's label.
++    const CFrameMoveGuardExit letOthersIn;
++    done = event.Wait(std::chrono::milliseconds(displaytime));
++  }
++  if (!done)
+   {
+     auto* dialog = static_cast<CGUIDialogBusy*>(
+         CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_DIALOG_BUSY));

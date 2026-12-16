@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:29:20 +0000
+Subject: [PATCH] [guilib] Get the skin on any thread while it is replaced
+
+CGUIComponent::m_skinInfo is replaced by the main thread when a skin loads
+(SetSkinInfo()) or unloads (UnloadSkin(), Deinit()), and GetSkinInfo()
+copies it on whichever thread calls it: a script's xbmc.getSkinDir() and
+the other skin functions of the Python API, a Skin.* info asked for on
+another thread (CSkinGUIInfo), the DRM display watcher. A std::shared_ptr
+copied on one thread while another assigns it is a data race on the
+pointer and on its control block: the copy could take a reference to a
+skin that the assignment had just let go of.
+
+It is now a std::atomic<std::shared_ptr>, stored with release and loaded
+with acquire, so that a thread gets the old skin or the new one, whole and
+counted. Each GetSkinInfo() now takes the atomic's lock bit for the copy,
+on the main thread too; it is called as windows, includes, fonts and
+colours load and by a few Skin.* infos, not for each control of a frame.
+---
+ xbmc/guilib/GUIComponent.cpp | 8 ++++----
+ xbmc/guilib/GUIComponent.h   | 4 +++-
+ 2 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/guilib/GUIComponent.cpp b/xbmc/guilib/GUIComponent.cpp
+index 1579cdc21510c13d9c0b9a16f916efe83752f68e..e44a4d4c8f618dc4b9462972a9bdf32e47147139 100644
+--- a/xbmc/guilib/GUIComponent.cpp
++++ b/xbmc/guilib/GUIComponent.cpp
+@@ -63,7 +63,7 @@ void CGUIComponent::Deinit()
+   CServiceBroker::UnregisterGUI();
+ 
+   // Now safe to release skin - all windows deinitialized
+-  m_skinInfo.reset();
++  m_skinInfo.store(nullptr, std::memory_order_release);
+ }
+ 
+ CGUIWindowManager& CGUIComponent::GetWindowManager()
+@@ -113,17 +113,17 @@ CGUIAudioManager &CGUIComponent::GetAudioManager()
+ 
+ std::shared_ptr<ADDON::CSkinInfo> CGUIComponent::GetSkinInfo()
+ {
+-  return m_skinInfo;
++  return m_skinInfo.load(std::memory_order_acquire);
+ }
+ 
+ void CGUIComponent::SetSkinInfo(std::shared_ptr<ADDON::CSkinInfo> skin)
+ {
+-  m_skinInfo = std::move(skin);
++  m_skinInfo.store(std::move(skin), std::memory_order_release);
+ }
+ 
+ void CGUIComponent::UnloadSkin()
+ {
+-  m_skinInfo.reset();
++  m_skinInfo.store(nullptr, std::memory_order_release);
+ }
+ 
+ bool CGUIComponent::ConfirmDelete(const std::string& path)
+diff --git a/xbmc/guilib/GUIComponent.h b/xbmc/guilib/GUIComponent.h
+index 58cbb5fb0a7798cf4d087fd30b0fa8e8d371fe4d..974fb3fefd0c3706e39f3202796a71c5ee131e5e 100644
+--- a/xbmc/guilib/GUIComponent.h
++++ b/xbmc/guilib/GUIComponent.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <memory>
+ #include <string>
+ 
+@@ -62,5 +63,6 @@ protected:
+   std::unique_ptr<CGUIColorManager> m_guiColorManager;
+   std::unique_ptr<CGUIAudioManager> m_guiAudioManager;
+   std::unique_ptr<CGUIAnnouncementHandlerContainer> m_announcementHandlerContainer;
+-  std::shared_ptr<ADDON::CSkinInfo> m_skinInfo;
++  //! Replaced by the application's thread as a skin loads and unloads, read on any thread
++  std::atomic<std::shared_ptr<ADDON::CSkinInfo>> m_skinInfo;
+ };

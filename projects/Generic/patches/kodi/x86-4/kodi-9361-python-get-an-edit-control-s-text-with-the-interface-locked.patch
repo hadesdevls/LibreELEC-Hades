@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 05:29:20 +0000
+Subject: [PATCH] [python] Get an edit control's text with the interface locked
+
+ControlEdit::getText() sends GUI_MSG_ITEM_SELECTED to the control's window
+from the script's thread, and the control copies its text into the message
+(CGUIEditControl::OnMessage()), with nothing held: the main thread may
+change the text (a key, the virtual keyboard, the message of a setText())
+or the window at the same time.
+
+It now takes XBMCAddonUtils::GuiLock for the message, as the getters of the
+other controls do while they read their control (ControlButton::getLabel(),
+ControlTextBox::getText(), ControlList::getSelectedPosition()...). The
+script waits for the main thread to let it in, at most until the next
+frame. ControlEdit's setters need nothing: they queue their message for the
+main thread (SendThreadMessage()).
+---
+ xbmc/interfaces/legacy/Control.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/xbmc/interfaces/legacy/Control.cpp b/xbmc/interfaces/legacy/Control.cpp
+index 21c6ebf8d4a55418f48b8e4325ddd901120ed741..70642874b81ec92745bb7a3ce0aafe1318ff876e 100644
+--- a/xbmc/interfaces/legacy/Control.cpp
++++ b/xbmc/interfaces/legacy/Control.cpp
+@@ -1163,6 +1163,7 @@ namespace XBMCAddon
+     String ControlEdit::getText()
+     {
+       CGUIMessage msg(GUI_MSG_ITEM_SELECTED, iParentId, iControlId);
++      XBMCAddonUtils::GuiLock lock(languageHook, false);
+       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg, iParentId);
+ 
+       return msg.GetLabel();
