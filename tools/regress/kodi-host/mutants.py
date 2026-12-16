@@ -45,6 +45,7 @@ EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
 LS, WSG, EGLES = G + 'drm/LinkStatus.h', G + 'WinSystemGbm.cpp', G + 'WinSystemGbmGLESContext.cpp'
 FPO_GATE = '  return framePackedByOffsets && gles && window == Asked::REFUSED;'
 VF, OS = 'xbmc/rendering/capture/VideoFrameCapture.h', 'xbmc/rendering/capture/CaptureOwnSize.cpp'
+HPR, VPV = 'xbmc/settings/HadesProfiles.h', 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp'
 
 
 def m(name, file, pairs, tests):
@@ -3214,4 +3215,102 @@ MUTANTS = [
     m('deeprgb-dv-signalling-not-read', EGLES,
       [('  facts.dv = NativeDVOutputInUse() || m_dvSignalling;', '  facts.dv = NativeDVOutputInUse();')],
       {'deeprgb': 1}),
+    # ---- (2.0) the picture profiles (profiles/profiles_test.cpp: HadesProfiles.h): the last profile that matches taken
+    # for the first, the peak "up to" taken short of its bound and "more than" with it, a video whose peak is not
+    # known taken by a profile of a peak, a Dolby Vision of another profile left out of "Dolby Vision", "any HDR"
+    # taken by SDR, a display told by its maker alone, a value that the setting does not offer applied, the profiles
+    # applied with their switch off, a name written two ways, a setting that a profile may not set taken, the same
+    # setting twice, the peak of the metadata rounded alone (a film of 1000 cd/m2 "more than 1000"), a seventeenth
+    # profile, a profile chosen by hand not taken
+    m('profiles-last-match', HPR,
+      [('    for (size_t i = 0; i < profiles.size() && d.profile < 0; ++i)\n',
+        '    for (size_t i = 0; i < profiles.size(); ++i)\n')], {'profiles': 7}),
+    m('profiles-up-to-short', HPR,
+      [('  return peak > range.above && (range.upTo == 0 || peak <= range.upTo);\n',
+        '  return peak > range.above && (range.upTo == 0 || peak < range.upTo);\n')], {'profiles': 2}),
+    m('profiles-more-than-with-bound', HPR,
+      [('  return peak > range.above && (range.upTo == 0 || peak <= range.upTo);\n',
+        '  return peak >= range.above && (range.upTo == 0 || peak <= range.upTo);\n')], {'profiles': 1}),
+    m('profiles-unknown-peak-taken', HPR,
+      [('  if (peak <= 0)\n    return false;\n', '  if (peak <= 0)\n    return true;\n')], {'profiles': 1}),
+    m('profiles-dv-other-left-out', HPR,
+      [('      return kind == Kind::DV5 || kind == Kind::DV7 || kind == Kind::DV8 || kind == Kind::DV_OTHER;\n',
+        '      return kind == Kind::DV5 || kind == Kind::DV7 || kind == Kind::DV8;\n')], {'profiles': 1}),
+    m('profiles-any-takes-sdr', HPR,
+      [('      return kind != Kind::SDR;\n', '      return true;\n')], {'profiles': 1}),
+    m('profiles-display-by-maker', HPR,
+      [('wanted.maker != now.maker || wanted.product != now.product)', 'wanted.maker != now.maker)')],
+      {'profiles': 1}),
+    m('profiles-any-value-applied', HPR,
+      [('    else if (!valid || !valid(s.setting, s.value))\n', '    else if (!valid)\n')], {'profiles': 3}),
+    m('profiles-applied-when-off', HPR, [('  if (!on)\n    return d;\n', '')], {'profiles': 1}),
+    m('profiles-name-two-ways', HPR, [('      if (Plain(c))\n        return std::nullopt;\n', '')], {'profiles': 1}),
+    m('profiles-any-setting', HPR,
+      [('      if (!IsProfileSetting(id))\n', '      if (id.empty())\n')], {'profiles': 1}),
+    m('profiles-setting-twice', HPR,
+      [('        if (other.setting == id)\n', '        if (other.setting == id + "!")\n')], {'profiles': 1}),
+    m('profiles-peak-rounded-alone', HPR,
+      [('  const double nits = DETAIL::NitsOfPq(pq12 / 4095.0);\n',
+        '  const double nits = DETAIL::NitsOfPq(pq12 / 4095.0);\n'
+        '  return std::clamp(static_cast<int>(std::lround(nits)), 1, MAX_PEAK);\n')], {'profiles': 3}),
+    m('profiles-seventeen', HPR,
+      [('  if (fields.size() - 1 > MAX_PROFILES)\n', '  if (fields.size() - 1 > MAX_PROFILES + 1)\n')],
+      {'profiles': 1}),
+    m('profiles-forced-not-taken', HPR,
+      [('  if (forced >= 0 && static_cast<size_t>(forced) < profiles.size())\n', '  if (forced < -1)\n')],
+      {'profiles': 1}),
+    # ---- (2.0) the picture profiles in the source (profiles/profiles_src.py): a reader of the window system that reads
+    # the setting as saved, a scene trade that takes the saved value, a picture read by the video of now and not its
+    # own, the profile not decided or decided once for the player, the peak of the Dolby Vision metadata read without
+    # its bound, the line of the player information with the saved values and its button with those of the profile,
+    # kodi.log with the saved values, any text taken, the switch kept by the reset of Hades, the switch on by default,
+    # a string of Estuary not translated, the question of the button without the profile
+    m('profiles-cm40-as-saved', EGLES,
+      [('        ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVCM40, DVBRIDGE::VideoNumber(), 0);\n',
+        '        settings ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVCM40) : 0;\n')],
+      {'profiles_src': 1}),
+    m('profiles-brightness-as-saved', EGLES,
+      [('      KODI::SETTINGS::PROFILES::Override(CSettings::SETTING_VIDEOSCREEN_HADESHDR10BRIGHTNESS, video)\n'
+        '          .value_or(m_sceneBrightness.load(std::memory_order_relaxed));\n',
+        '      m_sceneBrightness.load(std::memory_order_relaxed);\n')], {'profiles_src': 1}),
+    m('profiles-specks-as-saved', EGLES,
+      [('  const bool specks = profile ? *profile != 0 : m_sceneSpecks.load(std::memory_order_relaxed);\n',
+        '  const bool specks = m_sceneSpecks.load(std::memory_order_relaxed);\n')], {'profiles_src': 1}),
+    m('profiles-picture-of-now', EGLES,
+      [('  return picture.doviVideo ? picture.doviVideo : DVBRIDGE::VideoNumber();\n',
+        '  return DVBRIDGE::VideoNumber();\n')], {'profiles_src': 1}),
+    m('profiles-not-decided', VPV,
+      [('      KODI::SETTINGS::PROFILES::DecideFor(video, ProfileFactsOf(*pPicture, m_hints));\n', '')],
+      {'profiles_src': 1}),
+    m('profiles-decided-once', VPV,
+      [('    if (!m_profilesDecided || video != m_profilesVideo)\n', '    if (!m_profilesDecided)\n')],
+      {'profiles_src': 1}),
+    m('profiles-rpu-unbounded', VPV,
+      [('      if (size >= sizeof(AVDOVIColorMetadata) &&\n'
+        '          metadata->color_offset <= size - sizeof(AVDOVIColorMetadata))\n',
+        '      if (size >= sizeof(AVDOVIColorMetadata))\n')], {'profiles_src': 1}),
+    m('profiles-line-as-saved', EGLES,
+      [('      const std::vector<PIC::Changed> changed = changedFor(true);\n',
+        '      const std::vector<PIC::Changed> changed = changedFor(false);\n')], {'profiles_src': 1}),
+    m('profiles-button-of-profile', EGLES,
+      [('      for (const PIC::Changed& c : changedFor(false))\n', '      for (const PIC::Changed& c : changedFor(true))\n')],
+      {'profiles_src': 1}),
+    m('profiles-log-as-saved', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('                        return KODI::SETTINGS::PROFILES::EffectiveValueOf(*s, video);\n',
+        '                        return PIC::ValueOf(*s);\n')], {'profiles_src': 1}),
+    m('profiles-any-text', 'xbmc/settings/HadesProfilesKodi.cpp',
+      [('                        "before are kept", why);\n  return false;\n',
+        '                        "before are kept", why);\n  return true;\n')], {'profiles_src': 1}),
+    m('profiles-reset-keeps-switch', 'xbmc/settings/DisplaySettings.cpp',
+      [('    "videoscreen.hadesprofiles",\n', '')], {'profiles_src': 1}),
+    m('profiles-on-by-default', 'system/settings/settings.xml',
+      [('          <default>false</default>\n          <control type="toggle" />\n        </setting>\n'
+        '        <setting id="videoscreen.hadesprofilesedit"',
+        '          <default>true</default>\n          <control type="toggle" />\n        </setting>\n'
+        '        <setting id="videoscreen.hadesprofilesedit"')], {'profiles_src': 1}),
+    m('profiles-string-untranslated', 'addons/skin.estuary/language/resource.language.es_ar/strings.po',
+      [('msgctxt "#52570"\nmsgid "Picture profiles"\nmsgstr "Perfiles de imagen"\n',
+        'msgctxt "#52570"\nmsgid "Picture profiles"\nmsgstr ""\n')], {'profiles_src': 1}),
+    m('profiles-question-silent', 'xbmc/video/dialogs/GUIDialogVideoSettings.cpp',
+      [('    text += "[CR][CR]" + profileNote;\n', '    ;\n')], {'profiles_src': 1}),
 ]

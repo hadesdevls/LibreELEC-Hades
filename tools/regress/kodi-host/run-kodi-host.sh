@@ -280,6 +280,11 @@
 #             and AB48 apart from the half floats, buffers of 16-bit components that give the 12-bit codes back,
 #             written, read and flipped, buffers of 10 and of 8 bits refused, with the reason, and one of red
 #             alone refused by the comparison of the codes (deeprgb/deeprgb_gl_test.cpp); and their mutants
+#   profiles  (2.0) the picture profiles: their text read and written, the profile of a video and what it sets
+#             (profiles/profiles_test.cpp: HadesProfiles.h), and in the source what no host test runs
+#             (profiles/profiles_src.py: the settings, the decision of each video with its first picture, every
+#             reader of the settings that a profile sets, the player information, kodi.log, the text refused, the
+#             reset of Hades, the question of the button, the strings), with their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -454,6 +459,8 @@ build() {
                   $S/deeprgb/deeprgb_gl_test.cpp $X/windowing/gbm/OwnScanout.cpp /usr/lib/x86_64-linux-gnu/libgbm.so.1 \
                   /usr/lib/x86_64-linux-gnu/libdrm.so.2 \
                   /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
+      profiles) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/profiles_test.cpp -o $D/t ;;
+      profiles_src) cp $S/profiles/profiles_src.py $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
       linkdepth) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/linkdepth/linkdepth_test.cpp -o $D/t ;;
       src_check) cp $S/linkdepth/src_check.py $D/t ;;
@@ -903,7 +910,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     *) $D/t ;;
@@ -1029,6 +1036,8 @@ pass_re() {
     gainmap_src) echo '^GAINMAP-SRC PASSED$' ;;
     deeprgb) echo '^DEEPRGB-TEST PASSED$' ;;
     deeprgb_gl) echo '^0 failed$' ;;
+    profiles) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    profiles_src) echo '^PROFILES-SRC PASSED$' ;;
     *) echo '^ALL PASSED' ;;
   esac
 }
@@ -1896,5 +1905,14 @@ stage_deeprgb() {
   mutants_clean
 }
 STAGES="$STAGES deeprgb"
+
+# (2.0) the picture profiles: their rules (profiles/profiles_test.cpp), the source (profiles/profiles_src.py), and
+# their mutants
+stage_profiles() {
+  check profiles profiles_src
+  mutants profiles profiles_src
+  mutants_clean
+}
+STAGES="$STAGES profiles"
 
 rg_main "$STAGES" "$@"

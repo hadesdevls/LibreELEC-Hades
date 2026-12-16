@@ -95,6 +95,10 @@ L = {
                         ('videoscreen.hadesdvhdr10peak', 3), ('videoscreen.hadesdvhdr10gamut', 3),
                         ('videoscreen.hadesdvhdr10curve', 3), ('videoscreen.hadesdvhdr10black', 3)]),
         ('4', '59964', [('videoscreen.hadesdvpathmode', 3), ('videoscreen.hadesdvtransport', 3), ('videoscreen.hadesdvgamutfine', 3)]),
+        # (2.0: the picture profiles, settings/HadesProfiles.h: the switch, its editor, and the profiles as their text,
+        # out of sight)
+        ('5', '60570', [('videoscreen.hadesprofiles', 3), ('videoscreen.hadesprofilesedit', 3),
+                        ('videoscreen.hadesprofilestext', 4)]),
     ],
     ('system', 'hdr'): [
         # (2.0: in groups of their own: HDR, HDR10 and HDR10+ adapted to the display (from Dolby Vision), SDR output,

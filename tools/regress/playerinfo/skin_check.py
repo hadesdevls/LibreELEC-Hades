@@ -274,6 +274,8 @@ SAMPLES = {
     "hades.pic.changed": [D.join("$ADDON[skin.estuary %d]" % n for n in four) + " +20"
                           for four in itertools.combinations((54430, 54431, 54435, 54432, 54424, 54429, 54441, 54439), 3)],
     "hades.pic.count": ["1", "23"],
+    # (2.0) the name of the picture profile of the video (settings/HadesProfiles.h: at most 40 bytes, MAX_NAME)
+    "hades.pic.profile": "W" * 40,
     # H ColourText(), in the words of the interface (W ColourWordsOf(): Estuary #51834, #52007-#52010)
     "hades.video.color": ["BT.601 (NTSC) ($ADDON[skin.estuary 52007])" + D + "BT.709/BT.1886" + D +
                           "$ADDON[skin.estuary 52009]",
