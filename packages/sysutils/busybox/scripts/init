@@ -1089,6 +1089,7 @@ HADES_FLASH_WAIT=15
 HADES_FLASH_FAULT_WAIT=5
 HADES_BOOT_SYS=/sys
 HADES_BOOT_PROC=/proc
+HADES_BOOT_DEV=/dev
 HADES_BOOT_KMSG=/dev/kmsg
 HADES_USB_PT=""
 HADES_USB_PT_LEFT=""
@@ -1383,8 +1384,9 @@ hades_flash_report() {
 # Hades: /flash and /storage are named by the identifier of their file system (boot=UUID=... disk=UUID=..., or LABEL=),
 # which any disk can carry: one that root can write in a sealed start could be given the same and be taken for them at
 # the next start, before the seal, with its own post-flash.sh and SYSTEM. So they are looked for once the USB disks that
-# are there have appeared (every USB mass storage interface that a driver took has its disk, hades_usb_disks_settled;
-# HADES_SETTLE_WAIT seconds at most), and only one partition may carry each identifier. Where more do, /flash is the one
+# are there have appeared (every USB mass storage interface that a driver took has its disk, with the partitions that
+# the kernel read in it, hades_usb_disks_settled; HADES_SETTLE_WAIT seconds at most), and only one partition may carry
+# each identifier. Where more do, /flash is the one
 # that the PC started from (/sys/kernel/security/hades/bootpart: the partition of the firmware's BootCurrent entry, where
 # it names one) and /storage the one on the disk of /flash; otherwise the start stops and says so (hades_stop). Both are
 # then mounted, and checked by fsck, by their device (boot= and disk= become HADES_FLASH_DEV and HADES_STORAGE_DEV). A
@@ -1404,6 +1406,7 @@ HADES_SETTLE_WAIT=10
 HADES_FIND_WHY=""
 HADES_FIND_TICK=100000
 HADES_FIND_TICKS=10
+HADES_USB_SEEN=""
 
 # the devices whose file system carries $1 (UUID=... or LABEL=..., letters of either case), as blkid sees them
 hades_devs_with() {
@@ -1431,15 +1434,33 @@ hades_disk_of_part() {
   echo "$p"
 }
 
-# Every USB mass storage interface that a driver took (usb-storage, uas) has its disk: the USB disks that are there have
-# appeared (an interface that no driver takes never gets one, and is not waited for)
+# Every USB mass storage interface that a driver took (usb-storage, uas) has its disk, the kernel has read the partition
+# table of each disk that has a medium, and none of that changed since the look before: the USB disks that are there
+# have appeared, with their partitions. (An interface that no driver takes never gets a disk, and is not waited for;
+# nor is a disk without a medium, a card reader's, which has no partition table to read.)
+# A disk is in /sys before its partitions are: the kernel adds the disk, then reads its partition table and adds them.
+# Taken for there before that read, a second disk with a copy of the boot partition went unseen and the start went on
+# from the first. An open of the disk fails until the kernel can open it, then waits for that read, or makes it; the
+# moment between the two that the open does not cover (the disk can be opened, the kernel has not begun the read yet)
+# is covered by the look after, which then sees its partitions come.
 hades_usb_disks_settled() {
-  local i
+  local i b p seen="" rc=0
   for i in "$HADES_BOOT_SYS"/bus/usb/devices/*:*; do
     [ "$(cat "$i/bInterfaceClass" 2>/dev/null)" = 08 ] && [ -e "$i/driver" ] || continue
-    ls -d "$i"/host*/target*/*/block/* >/dev/null 2>&1 || return 1
+    seen="$seen ${i##*/}"
+    ls -d "$i"/host*/target*/*/block/* >/dev/null 2>&1 || rc=1
+    for b in "$i"/host*/target*/*/block/*; do
+      [ -d "$b" ] || continue
+      [ "$(cat "$b/size" 2>/dev/null)" = 0 ] || (: <"$HADES_BOOT_DEV/${b##*/}") 2>/dev/null || rc=1
+      seen="$seen ${b##*/}"
+      for p in "$b/${b##*/}"*; do
+        [ -e "$p/partition" ] && seen="$seen ${p##*/}"
+      done
+    done
   done
-  return 0
+  [ "$seen" = "$HADES_USB_SEEN" ] || rc=1
+  HADES_USB_SEEN=$seen
+  return $rc
 }
 
 # /flash among the partitions that carry $1: HADES_FLASH_DEV. 1: none yet; 2: more than one, and the PC did not say

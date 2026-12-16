@@ -7,9 +7,14 @@
 # partition is not there (after the wait, or after a shorter one when the kernel log has a fault of the IOMMU for one of
 # them), what is left translated and why, and what the screen says when it is not found at all, or found and not mounted
 # (hades_flash_report). And which partition is /flash and which /storage when more than one carries their identifier
-# (boot=UUID=, disk=UUID=): looked for once every USB mass storage interface with a driver has its disk, /flash the one
-# that the PC started from (/sys/kernel/security/hades/bootpart), /storage the one on its disk; otherwise the start
-# stops. The functions are taken from the init (from its comment "# Hades: the boot partition (mount_flash)" to the end
+# (boot=UUID=, disk=UUID=): looked for once every USB mass storage interface with a driver has its disk, with the
+# partitions that the kernel read in it, and nothing of that changed since the look before, /flash the one that the PC
+# started from (/sys/kernel/security/hades/bootpart), /storage the one on its disk; otherwise the start stops. A disk of
+# a case is a file of its /dev once the kernel could open it (an open fails before; in the kernel it then waits for the
+# read of the partition table): a second disk with a copy that is there, its partition table still being read, or one
+# that can be opened a moment before that read begins, stops the start too (case 20b); a disk without a medium is not
+# waited for (case 21b). The start takes the USB disks at the look after the one that finds them all there (a tenth
+# of a second later): the times of the cases with a USB disk count that look. The functions are taken from the init (from its comment "# Hades: the boot partition (mount_flash)" to the end
 # of mount_flash, and sys_path) and run by the busybox of an initramfs on a /sys and a /proc of files like those of a
 # laptop with an Intel Core Ultra (issue 35): the xHCI of the chipset (00:14.0) in a group with its shared memory and its
 # Wi-Fi, the xHCI of the Type-C ports (00:0d.0) in a group of its own, the graphics outside the IOMMU. blkid, mount,
@@ -78,7 +83,7 @@ group() { echo "$2" > "$R/sys/kernel/iommu_groups/$1/type"; }
 # the computer of issue 35, as far as this needs it; $1: the kind of domain of the groups (DMA-FQ for Run, identity for
 # the entry "Run (internal disks read-only)")
 laptop() {
-  rm -rf -- "$R"; mkdir -p "$R/sys/bus/pci/devices" "$R/sys/block" "$R/sys/bus/usb/devices" "$R/proc/sys/kernel"
+  rm -rf -- "$R"; mkdir -p "$R/sys/bus/pci/devices" "$R/sys/block" "$R/sys/bus/usb/devices" "$R/proc/sys/kernel" "$R/dev"
   pcidev 0000:00:14.0 0x0c0330 0x8086 0x7e7d xhci_pch 7
   pcidev 0000:00:14.2 0x050000 0x8086 0x7e7f "" 7
   pcidev 0000:00:14.3 0x028000 0x8086 0x7e40 "" 7
@@ -102,6 +107,7 @@ stick() {
   mkdir -p "$R/sys/devices/pci0000:00/0000:00:14.0/usb3/3-1/3-1:1.0/host0/target0:0:0/0:0:0:0/block/sda"
   ln -s "../devices/pci0000:00/0000:00:14.0/usb3/3-1/3-1:1.0/host0/target0:0:0/0:0:0:0/block/sda" "$R/sys/block/sda"
   echo 60751872 > "$R/sys/block/sda/size"
+  : > "$R/dev/sda"
   local u=$R/sys/devices/pci0000:00/0000:00:14.0/usb3/3-1
   echo 0951 > "$u/idVendor"; echo 1666 > "$u/idProduct"; echo DataTraveler 3.0 > "$u/product"; echo 5000 > "$u/speed"
   echo 60A44C413B1AF2B0 > "$u/serial"
@@ -145,7 +151,9 @@ key() {
   printf "\\x10\\x27\\x00\\x00\\x00\\x00\\x00\\x00\\x40\\xe2\\x01\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x$(printf %02x "$2")\\x00\\x$(printf %02x "$3")\\x00\\x00\\x00" >> "$R/input/$1"
 }
 # a second USB disk (sdb, on 3-2) with a copy of the stick: its partitions carry the same identifiers, their PARTUUIDs
-# their own; $1: "late" when its disk is not there yet (the interface has its driver)
+# their own; $1: "late" when its disk is not there yet (the interface has its driver); "unread" when its disk is there
+# and the kernel reads its partition table until $2 microseconds of sleep (it cannot be opened until then, and has no
+# partitions); "unscanned" when the disk can be opened at once, its partitions there only at $2
 second() {
   local u=$R/sys/devices/pci0000:00/0000:00:14.0/usb3/3-2
   mkdir -p "$u/3-2:1.0"
@@ -157,18 +165,34 @@ second() {
 mkdir -p "$u/3-2:1.0/host1/target1:0:0/1:0:0:0/block/sdb"
 ln -s "../devices/pci0000:00/0000:00:14.0/usb3/3-2/3-2:1.0/host1/target1:0:0/1:0:0:0/block/sdb" "$R/sys/block/sdb"
 echo 60751872 > "$R/sys/block/sdb/size"
+EOF
+  cat > "$R/second-read" << EOF
+: > "$R/dev/sdb"
 printf '%s\n' '/dev/sdb1: LABEL="LIBREELEC" UUID="2611-1611" TYPE="vfat"' '/dev/sdb2: LABEL="STORAGE" UUID="x" TYPE="ext4"' >> "$R/blkid"
 EOF
-  if [ "${1:-}" = late ]; then
-    cp "$R/second-disk" "$R/on-sleep"
-  else
-    . "$R/second-disk"
-  fi
+  case "${1:-}" in
+    late) cat "$R/second-disk" "$R/second-read" > "$R/on-sleep" ;;
+    unread | unscanned)
+      . "$R/second-disk"
+      [ $1 = unscanned ] && : > "$R/dev/sdb"
+      # (the partitions come with the read: written here as partition writes them)
+      { cat "$R/second-read"
+        for n in 1 2; do
+          echo "mkdir -p \"$R/sys/block/sdb/sdb$n\" \"$R/sys/class/block/sdb$n\""
+          echo "echo $n > \"$R/sys/block/sdb/sdb$n/partition\"; echo $n > \"$R/sys/class/block/sdb$n/partition\""
+          echo "printf 'MAJOR=8\\nPARTN=$n\\nPARTUUID=1a2b3c4d-000$n-4000-8000-00000000bb0$n\\n' > \"$R/sys/class/block/sdb$n/uevent\""
+          echo "echo 8:9$n > \"$R/sys/class/block/sdb$n/dev\""
+        done; } > "$R/at-hook"
+      echo "$2" > "$R/at-us"
+      return ;;
+    *) . "$R/second-disk"; . "$R/second-read" ;;
+  esac
   partition sdb 1 1a2b3c4d-0001-4000-8000-00000000bb01
   partition sdb 2 1a2b3c4d-0002-4000-8000-00000000bb02
 }
 # a USB disk of films (sdd, on 3-3; its own files): $1 "now", "never" (the interface has its driver, its disk does not
-# come), or "at" with $2 microseconds of sleep after which its disk comes
+# come), "at" with $2 microseconds of sleep after which its disk comes, or "empty": a card reader without a card (its
+# disk there, without a medium: its size 0, and it cannot be opened)
 films() {
   local u=$R/sys/devices/pci0000:00/0000:00:14.0/usb3/3-3
   mkdir -p "$u/3-3:1.0"
@@ -180,6 +204,12 @@ films() {
   cat > "$R/films-disk" << EOF
 mkdir -p "$u/3-3:1.0/host3/target3:0:0/3:0:0:0/block/sdd"
 ln -s "../devices/pci0000:00/0000:00:14.0/usb3/3-3/3-3:1.0/host3/target3:0:0/3:0:0:0/block/sdd" "$R/sys/block/sdd"
+EOF
+  case "$1" in
+    empty) . "$R/films-disk"; echo 0 > "$R/sys/block/sdd/size"; return ;;
+  esac
+  cat >> "$R/films-disk" << EOF
+: > "$R/dev/sdd"
 echo '/dev/sdd1: LABEL="Films" UUID="5A1E7C2B1E7C0A41" TYPE="ntfs"' >> "$R/blkid"
 EOF
   case "$1" in
@@ -217,6 +247,7 @@ harness() {
 . "$T/fn.sh"
 HADES_BOOT_SYS=$R/sys
 HADES_BOOT_PROC=$R/proc
+HADES_BOOT_DEV=$R/dev
 HADES_BOOT_KMSG=$R/kmsg
 HADES_FLASH_WAIT=3
 HADES_FLASH_FAULT_WAIT=2
@@ -303,11 +334,11 @@ bound() { cat "$R/sys/bus/pci/drivers/$1/bind"; }
 cases() {
   extract "$1" "$T/fn.sh" || { echo "  FAIL the functions are not in the init"; FAILS=$((FAILS + 1)); return; }
 
-  echo "1. Run, the stick there at once: found at the first look, its two partitions, mounted by its device, nothing else"
-  echo "   done or said"
+  echo "1. Run, the stick there at once: found at the first look and taken at the next, its two partitions, mounted by"
+  echo "   its device, nothing else done or said"
   laptop DMA-FQ; stick; echo now > "$R/when"
   run 'boot=UUID=2611-1611; disk=UUID=x; RUN_FSCK_DISKS=" $boot $disk"; hades_find_disks && mount_flash'
-  has "returned 0" && [ "$(sleeps)" = 0 ] && [ ! -s "$R/kmsg" ] && [ "$(cat "$R/sys/kernel/iommu_groups/7/type")" = DMA-FQ ] &&
+  has "returned 0" && [ "$(sleeps)" = 0.1 ] && [ ! -s "$R/kmsg" ] && [ "$(cat "$R/sys/kernel/iommu_groups/7/type")" = DMA-FQ ] &&
     [ -z "$(unbound xhci_pch)$(unbound xhci_tcss)" ] && grep -q -x "mount -o ro,noatime /dev/sda1 /flash" "$R/calls" &&
     has "boot=/dev/sda1 disk=/dev/sda2 fsck=/dev/sda1 /dev/sda2" &&
     grep -q -x "the boot partition: /dev/sda1 (UUID=2611-1611, PARTUUID 1a2b3c4d-0001-4000-8000-00000000aa01)" "$R/said"
@@ -360,7 +391,7 @@ cases() {
   laptop DMA-FQ; stick; echo second > "$R/when"
   echo "<3>[    2.500000] DMAR: [DMA Read NO_PASID] Request device [00:14.0] fault addr 0x7a3f1000 [fault reason 0x06] PTE Read access is not set" > "$R/dmesg"
   run 'boot=UUID=2611-1611; disk=; hades_find_disks'
-  has "returned 0" && [ "$(sleeps)" = 0.1 ] && [ ! -s "$R/kmsg" ] && [ "$(cat "$R/sys/kernel/iommu_groups/7/type")" = DMA-FQ ] &&
+  has "returned 0" && [ "$(sleeps)" = 0.2 ] && [ ! -s "$R/kmsg" ] && [ "$(cat "$R/sys/kernel/iommu_groups/7/type")" = DMA-FQ ] &&
     [ -z "$(unbound xhci_pch)$(unbound xhci_tcss)" ]
   check "4b a fault, the drive slow: translation kept" $?
 
@@ -430,7 +461,7 @@ cases() {
     has "Kernel log: 1 fault(s) of the IOMMU, 0 error(s) of USB" &&
     has "First fault: DMAR: [DMA Read NO_PASID] Request device [00:14.0] fault addr 0x7a3f1000" &&
     has "mount said: mount: mounting /dev/sda1 on /flash failed: Invalid argument" &&
-    has "*** Error in mount_flash: mount_common: Could not mount /dev/sda1 (UUID=2611-1611) ***" && [ "$(sleeps)" = 2 ]
+    has "*** Error in mount_flash: mount_common: Could not mount /dev/sda1 (UUID=2611-1611) ***" && [ "$(sleeps)" = 2.1 ]
   check "11 report of what is seen" $?
 
   echo "12. UUID= and LABEL= are looked for by their file system, in either letter case, and mounted by their device; a"
@@ -626,7 +657,7 @@ cases() {
   echo "    (the start stops); one that never gets its disk is waited for $((2)) s, said, and the start goes on"
   laptop DMA-FQ; stick; second late; echo now > "$R/when"
   run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
-  has "stopped: 2 partitions carry the boot partition's UUID=2611-1611 (/dev/sda1 /dev/sdb1)" && [ "$(sleeps)" = 0.1 ]
+  has "stopped: 2 partitions carry the boot partition's UUID=2611-1611 (/dev/sda1 /dev/sdb1)" && [ "$(sleeps)" = 0.2 ]
   r1=$?
   laptop DMA-FQ; stick; second late; echo now > "$R/when"; rm -f "$R/on-sleep"
   run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
@@ -636,15 +667,39 @@ cases() {
   [ $r1 = 0 ] && [ $r2 = 0 ]
   check "20 the USB disks waited for ($r1 $r2)" $?
 
+  echo "20b. The same copy, its disk there when the stick is found and its partition table still being read by the"
+  echo "     kernel (0.2 s; it cannot be opened until then): looked for again once its partitions are there, and the"
+  echo "     start stops; the same with a disk that can be opened before the kernel has begun that read"
+  laptop DMA-FQ; stick; second unread 200000; echo now > "$R/when"
+  run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
+  has "stopped: 2 partitions carry the boot partition's UUID=2611-1611 (/dev/sda1 /dev/sdb1)" && ! has "returned" &&
+    [ "$(sleeps)" = 0.3 ]
+  r1=$?; t1=$(sleeps)
+  laptop DMA-FQ; stick; second unscanned 100000; echo now > "$R/when"
+  run 'boot=UUID=2611-1611; disk=UUID=x; hades_find_disks && mount_flash'
+  has "stopped: 2 partitions carry the boot partition's UUID=2611-1611 (/dev/sda1 /dev/sdb1)" && ! has "returned" &&
+    [ "$(sleeps)" = 0.2 ]
+  r2=$?; t2=$(sleeps)
+  [ $r1 = 0 ] && [ $r2 = 0 ]
+  check "20b a copy whose partitions the kernel has not read yet ($r1 $t1 s, $r2 $t2 s)" $?
+
   F='boot=UUID=2611-1611; disk=UUID=x; RUN_FSCK_DISKS=" $boot $disk"; hades_find_disks && mount_flash'
-  echo "21. A USB disk of films whose disk comes 0.3 s after the stick is found: the start goes on then, not a whole"
-  echo "    second later"
+  echo "21. A USB disk of films whose disk comes 0.3 s after the stick is found: the start goes on at the look after,"
+  echo "    not a whole second later"
   laptop DMA-FQ; stick; films at 300000; echo now > "$R/when"
   run "$F"
-  has "returned 0" && has "boot=/dev/sda1 disk=/dev/sda2 " && [ "$(sleeps)" = 0.3 ] && [ ! -s "$R/kmsg" ]
+  has "returned 0" && has "boot=/dev/sda1 disk=/dev/sda2 " && [ "$(sleeps)" = 0.4 ] && [ ! -s "$R/kmsg" ]
   got=$?
   took=$(sleeps)
   check "21 the USB disks looked at every tenth of a second ($took s)" $got
+
+  echo "21b. A card reader without a card (its disk there, without a medium): not waited for"
+  laptop DMA-FQ; stick; films empty; echo now > "$R/when"
+  run "$F"
+  has "returned 0" && has "boot=/dev/sda1 disk=/dev/sda2 " && [ "$(sleeps)" = 0.1 ] && [ ! -s "$R/kmsg" ]
+  got=$?
+  took=$(sleeps)
+  check "21b a disk without a medium ($took s)" $got
 
   echo "22. Installed on an NVMe that the firmware names, a USB disk of films still without its disk: nothing waited"
   echo "    for, /flash and /storage of the NVMe"
@@ -776,7 +831,7 @@ cases() {
   run "$G"
   has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (its storage /dev/sda2 does not prove it" &&
     has "If it is your LibreELEC Hades, start again and press Enter or the power button when asked; if it is not, unplug it and start again" &&
-    ! has "returned" && ! grep -q /flash "$R/calls" && [ "$(sleeps)" = 3 ]
+    ! has "returned" && ! grep -q /flash "$R/calls" && [ "$(sleeps)" = 3.1 ]
   r3=$?
   laptop DMA-FQ; stick; drive 1; sb; key event3 116 1; echo now > "$R/when"
   run "$G"
@@ -902,6 +957,9 @@ mutation 47 "a boot partition on another disk than its storage taken as proven" 
 mutation 48 "Secure Boot not asked about" 's/^  if \[ "\$HADES_DRIVE_SB" != yes \] || \[ "\$HADES_DRIVE_N" = 0 \]; then$/  if true; then/'
 mutation 49 "a list without entries taken as one with entries" 's/^  if \[ "\$HADES_DRIVE_SB" != yes \] || \[ "\$HADES_DRIVE_N" = 0 \]; then$/  if [ "$HADES_DRIVE_SB" != yes ]; then/'
 mutation 50 "the kernel asked about whole disks too" 's/^    \[ -e "\$d\/partition" \] || continue$/    [ -e "$d\/dev" ] || continue/'
+mutation 51 "a USB disk taken for there before the kernel has read its partitions" 's/^      \[ "\$(cat "\$b\/size" 2>\/dev\/null)" = 0 \] || (: <"\$HADES_BOOT_DEV\/\${b##\*\/}") 2>\/dev\/null || rc=1$/      :/'
+mutation 52 "no look after the one that finds them all" 's/^  \[ "\$seen" = "\$HADES_USB_SEEN" \] || rc=1$/  :/'
+mutation 53 "a disk without a medium waited for" 's/^      \[ "\$(cat "\$b\/size" 2>\/dev\/null)" = 0 \] || /      [ "$(cat "$b\/size" 2>\/dev\/null)" = none ] || /'
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }
 echo "FLASH FAILED: $TREE_FAILS check(s) of the init failed, $MUT_MISSED mutation(s) not caught"

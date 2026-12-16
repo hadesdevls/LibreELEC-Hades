@@ -93,7 +93,7 @@
 #                when the PC started from a partition on a disk of its own (an NVMe, or a SATA disk neither on USB nor
 #                removable) and the storage is on that disk, on a /sys of files like the laptop of issue 35
 #                (flash_test.sh, with the busybox of the initramfs), and kernel.iommu_group_type_locked set once it is
-#                mounted, before /flash/post-flash.sh; each of its 40 mutations must fail a check
+#                mounted, before /flash/post-flash.sh; each of its 53 mutations must fail a check
 #   clockzone    (2.0) the time zone left at UTC on a computer whose clock keeps local time: zone_hint() of clock-measure
 #                (packages/sysutils/busybox/scripts) with the busybox of the image and time zones as POSIX TZ strings
 #                (clock_zone_test.sh: UTC with the clock 1 h ahead is said, 7 min or 0 is not, a zone with an offset
@@ -719,7 +719,7 @@ stage_wakesettings() {
 # the boot partition in the init (flash_test.sh, with the busybox of the initramfs): the wait, the USB controllers taken
 # out of DMA translation when it is not there (after a shorter wait on a fault of the IOMMU), what the screen says when it
 # is not found (with the tables of ACPI that did not load), which partitions are /flash and /storage and when the USB
-# disks are waited for, and the switch of the IOMMU before /flash/post-flash.sh; each of its 40 mutations must fail a
+# disks are waited for, and the switch of the IOMMU before /flash/post-flash.sh; each of its 53 mutations must fail a
 # check
 stage_flash() {
   local bb L v m T=$RG_W/le-flash I=packages/sysutils/busybox/scripts/init
@@ -732,7 +732,7 @@ stage_flash() {
   rg_log "$L" bash "$HERE/flash_test.sh" "$bb" "$T/$I"
   v=$(rg_pass "$L" '^FLASH PASSED$' '^  FAIL ')
   rg_item flash "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 50); do
+  for m in $(seq 1 53); do
     m=M$m
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item flash.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item flash.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
