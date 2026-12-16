@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stephan Sundermann <stephansundermann@gmail.com>
+Date: Tue, 10 Nov 2026 19:02:55 +0000
+Subject: [PATCH] [VideoPlayer] Keep the subtitle position when applying video
+ settings
+
+Since #29150 the overlay renderer establishes the subtitle position on
+every frame. When a file is opened in place (e.g. PlayerControl(Next)),
+the renderer flush resets the position and it is recomputed right away,
+but the asynchronously loaded video settings of the new file arrive
+afterwards and overwrite it with the default of 0. The renderer does
+not recompute it, so subtitles stay at the top of the screen until
+playback is restarted.
+
+The subtitle position is not stored per file, so the loaded settings
+must not replace the position the renderer established.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4ce45b6c6b5e2ec578f795e258635bc433040879)
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 0410cf20e160012ec80683d8b1d2ed4ba5a7f1c2..3b72907576057925016e7189b4eba324fc418a60 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -8786,13 +8786,18 @@ CVideoSettings CVideoPlayer::GetVideoSettings() const
+ 
+ void CVideoPlayer::SetVideoSettings(CVideoSettings& settings)
+ {
+-  m_processInfo->SetVideoSettings(settings);
+-  m_renderManager.SetVideoSettings(settings);
+-  m_renderManager.SetDelay(static_cast<int>(settings.m_AudioDelay * 1000.0f));
+-  m_renderManager.SetSubtitleVerticalPosition(settings.m_subtitleVerticalPosition,
+-                                              settings.m_subtitleVerticalPositionSave);
+-  m_VideoPlayerVideo->EnableSubtitle(settings.m_SubtitleOn);
+-  m_VideoPlayerVideo->SetSubtitleDelay(static_cast<int>(-settings.m_SubtitleDelay * DVD_TIME_BASE));
++  // The subtitle position is established by the overlay renderer and is not stored per file,
++  // so settings loaded for a newly opened file must not overwrite it.
++  CVideoSettings vs{settings};
++  const CVideoSettings current{m_processInfo->GetVideoSettings()};
++  vs.m_subtitleVerticalPosition = current.m_subtitleVerticalPosition;
++  vs.m_subtitleVerticalPositionSave = current.m_subtitleVerticalPositionSave;
++
++  m_processInfo->SetVideoSettings(vs);
++  m_renderManager.SetVideoSettings(vs);
++  m_renderManager.SetDelay(static_cast<int>(vs.m_AudioDelay * 1000.0f));
++  m_VideoPlayerVideo->EnableSubtitle(vs.m_SubtitleOn);
++  m_VideoPlayerVideo->SetSubtitleDelay(static_cast<int>(-vs.m_SubtitleDelay * DVD_TIME_BASE));
+ }
+ 
+ namespace
