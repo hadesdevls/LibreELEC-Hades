@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Sorts a run of guiinfo_bench (guiinfo.sh race): the reports of ThreadSanitizer by the race they show, read from
-# the functions of the bench in the stacks of their two accesses (not in where the memory was allocated or a thread
-# created), and the BENCH lines. One verdict line per check:
+# Sorts a run of guiinfo_bench (guiinfo.sh race or windows): the reports of ThreadSanitizer by the race they show,
+# read from the functions of the bench in the stacks of their two accesses (not in where the memory was allocated or
+# a thread created), and the BENCH lines. One verdict line per check:
 #   REGRESS-ITEM conc/guiinfo-<check>: PASSED|FAILED|NOT-RUN | <detail>
 # and the last line REGRESS-GUIINFO PASSED|FAILED.
 #   guiinfo-sort.py <run dir>
@@ -10,10 +10,19 @@ import glob, os, re, sys
 R = sys.argv[1]
 bench = open(os.path.join(R, 'bench.log'), errors='replace').read()
 
+# the mode of the run: the playing item (race) or the interface (windows)
+WINDOWS = re.search(r'^BENCH mode windows$', bench, re.M) is not None
+
 # what each function of the bench does (guiinfo_bench.cpp)
 ITEM_WRITERS = ('GuiChangeItem', 'GuiProcessMessages', 'OtherThreadChangeItem')
 APPLICATION = ('GuiChangeItem', 'GuiChangeStreams', 'GuiChangeSlide', 'GuiReadLabels', 'GuiProcessMessages')
 BENCH_FUNCS = APPLICATION + ('OtherThreadChangeItem', 'AddonReadLabels', 'RpcCopyTags', 'JobIsPlaying')
+# the windows mode: the application's changes, and each reader with the race it shows
+WIN_APPLICATION = ('GuiChangeItem', 'GuiChangeWindows', 'GuiEvaluateCondition', 'GuiProcessMessages')
+WIN_READERS = (('AddonReadWindows', 'windows'), ('JobControlVisible', 'control'), ('RpcReadListItem', 'listitem'),
+               ('JobCondition', 'infobool'))
+if WINDOWS:
+    BENCH_FUNCS = WIN_APPLICATION + tuple(f for f, _ in WIN_READERS) + ('PythonReadWindow',)
 
 ACCESS = re.compile(r'^  (Atomic )?(Read|Write|Previous (atomic )?(read|write))\b.* by (main thread|thread T\d+)')
 
@@ -33,6 +42,11 @@ def sides(report):
 
 
 def race_of(s):
+    if WINDOWS:
+        for reader, race in WIN_READERS:
+            if reader in s and s & set(WIN_APPLICATION):
+                return race
+        return 'other'
     if 'AddonReadLabels' in s:
         if 'GuiChangeStreams' in s:
             return 'streams'
@@ -71,8 +85,12 @@ for rep in reports:
     details.setdefault(race, []).append(summary)
     print('REPORT %s | %s | %s | %s' % (race, kind, ','.join(sorted(s)) or '-', summary))
 
-m = re.search(r'^BENCH rounds gui=(\d+) addon=(\d+) rpc=(\d+) other=(\d+) job=(\d+)$', bench, re.M)
-rounds = dict(zip(('gui', 'addon', 'rpc', 'other', 'job'), map(int, m.groups()))) if m else {}
+if WINDOWS:
+    m = re.search(r'^BENCH rounds win=(\d+) addon=(\d+) control=(\d+) listitem=(\d+) condition=(\d+)$', bench, re.M)
+    rounds = dict(zip(('win', 'addon', 'control', 'listitem', 'condition'), map(int, m.groups()))) if m else {}
+else:
+    m = re.search(r'^BENCH rounds gui=(\d+) addon=(\d+) rpc=(\d+) other=(\d+) job=(\d+)$', bench, re.M)
+    rounds = dict(zip(('gui', 'addon', 'rpc', 'other', 'job'), map(int, m.groups()))) if m else {}
 ended = re.search(r'^BENCH end$', bench, re.M) is not None
 status = re.search(r'^EXIT (\d+)$', open(os.path.join(R, 'exit.txt')).read(), re.M) \
     if os.path.exists(os.path.join(R, 'exit.txt')) else None
@@ -80,7 +98,9 @@ lives = ended and status is not None and status.group(1) == '0'
 if lives:
     why = 'the bench ended, exit 0'
 else:
-    why = 'the bench did not end: %s, exit %s' % ('; '.join(deadly) or 'no BENCH end line',
+    hang = re.search(r'^BENCH hang \| (.*)$', bench, re.M)
+    why = 'the bench did not end: %s, exit %s' % ('; '.join(deadly + ([hang.group(1)] if hang else []))
+                                                   or 'no BENCH end line',
                                                    status.group(1) if status else 'not recorded')
     if deadly:
         why += " (ThreadSanitizer's, as TSAN_OPTIONS asks: exitcode=0)"
@@ -104,6 +124,13 @@ RACES = [
     ('streams', ('addon', 'gui'), "an add-on's stream labels while the streams change"),
     ('slide', ('addon', 'gui'), "an add-on's slide show labels while the slide changes"),
 ]
+if WINDOWS:
+    RACES = [
+        ('windows', ('addon', 'win'), "an add-on's window labels while the windows change and one is deleted"),
+        ('control', ('control', 'win'), "a control's visibility read on a job's thread while it changes"),
+        ('listitem', ('listitem', 'win'), 'the focused list item read for JSON-RPC while it changes'),
+        ('infobool', ('condition', 'win'), "a condition evaluated on a job's thread while the application does"),
+    ]
 for name, needs, what in RACES:
     n = counts.get(name, 0)
     if not lives:
@@ -119,17 +146,27 @@ n = counts.get('other', 0)
 item('other', 'FAILED' if n or not lives else 'PASSED',
      'reports of no race of this bench: %d%s' % (n, (', e.g. ' + details['other'][0]) if n else ''))
 
-m = re.search(r'^BENCH values titles=(\d+) invalid=(\d+)$', bench, re.M)
-if not m:
-    item('values', 'FAILED', 'no BENCH values line')
-elif int(m.group(1)) == 0:
-    item('values', 'NOT-RUN', 'the add-on read no title')
+if WINDOWS:
+    m = re.search(r'^BENCH winvalues reads=(\d+) invalid=(\d+)$', bench, re.M)
+    if not m:
+        item('winvalues', 'FAILED', 'no BENCH winvalues line')
+    elif int(m.group(1)) == 0:
+        item('winvalues', 'NOT-RUN', 'no window label read')
+    else:
+        item('winvalues', 'PASSED' if m.group(2) == '0' else 'FAILED',
+             'window labels and list items read: %s, not a value set (nor empty): %s' % m.groups())
 else:
-    item('values', 'PASSED' if m.group(2) == '0' else 'FAILED',
-         'titles read by the add-on: %s, not one of the titles set: %s' % m.groups())
+    m = re.search(r'^BENCH values titles=(\d+) invalid=(\d+)$', bench, re.M)
+    if not m:
+        item('values', 'FAILED', 'no BENCH values line')
+    elif int(m.group(1)) == 0:
+        item('values', 'NOT-RUN', 'the add-on read no title')
+    else:
+        item('values', 'PASSED' if m.group(2) == '0' else 'FAILED',
+             'titles read by the add-on: %s, not one of the titles set: %s' % m.groups())
 
-for name in ('applied', 'order'):
-    m = re.search(r'^BENCH %s (PASSED|FAILED) \| (.*)$' % name, bench, re.M)
+for name in (('gil', 'exit') if WINDOWS else ('applied', 'order')):
+    m = re.search(r'^BENCH %s (PASSED|FAILED|NOT-RUN) \| (.*)$' % name, bench, re.M)
     if m:
         item(name, m.group(1), m.group(2))
     else:

@@ -117,7 +117,7 @@ another tree (to measure two trees in turns). A header new in the tree has no li
 dependencies: the objects that read it are compiled again only through a changed header of the build folder that
 includes it (`tsan-kodi.sh` says so: `NEW HEADER`).
 
-Results of 2.0 (the Kodi of int3, then with the four changes of `x86-4/kodi-9350` to `9353`; ThreadSanitizer's
+Results of 2.0 (its Kodi before them, then with the four changes of `x86-4/kodi-9350` to `9353`; ThreadSanitizer's
 reports, 3000 ms):
 
 | Check | Before | After |
@@ -152,7 +152,7 @@ Both directions of each part of the change, built from the tree with the change 
   PASSED.
 
 Cost: the same bench, `measure`, built with `TSAN_KODI_PLAIN=1` (-O3 without LTO), held to one processor; the least
-time per call of 6 runs of 7 x 2,000,000 calls each, the Kodi of int3 and the four changes taken in turns:
+time per call of 6 runs of 7 x 2,000,000 calls each, Kodi before and after the four changes in turns:
 
 | Call | Main thread, before | after | Another thread, before | after |
 | --- | ---: | ---: | ---: | ---: |
@@ -171,6 +171,75 @@ On the main thread a read is the test of a `thread_local` flag and what it read 
 slower there (the test, and the function that reads the copy set up before it). On another thread a read takes a
 counted reference: a few ns more.
 
+## The interface read by other threads (`guiinfo.sh windows`)
+
+The same bench, with the interface: a Home window, a window with a group of controls and a focused list item, and a
+window that the application's thread adds and deletes. The application's thread changes the windows' properties, the
+group's visibility and the focused item, evaluates a condition and processes the application's messages, and lets
+other threads into the interface once a round as `CApplication::FrameMove()` does (the frame move guard); others read
+as a Python add-on (`Window(Home).Property()` and the property of the window that comes and goes), a job
+(`Control.IsVisible()`), JSON-RPC (`ListItem.Label` of the focused item) and the job of a condition (an OR of three
+`String.Contains(VideoPlayer.Title,…)`, whose parts the evaluation reorders as the title changes, evaluated as the
+condition of a setting or of a library node is) do. The job of the condition starts half way: where conditions are not safe on two threads, what the two threads
+reorder at once breaks the application's thread, and the other checks have had their half by then. A watchdog says
+`BENCH hang` when the application's thread or a reader does not come back within 60 s of the end of the rounds.
+Then two waits, each with a thread of its own:
+
+- the interpreter lock: a Python thread that holds its interpreter lock (a timed mutex here) reads a window while the
+  application's thread holds the guard, and the application's thread then takes the interpreter lock, as it does to
+  stop a script (`XBPython::RunWithGil()`). The read must wait for the guard with the interpreter lock let go, or the
+  two threads wait for each other for good (the bench gives up after 2 s);
+- the wait of the application's thread: holding the guard, it waits for a thread as `CPythonInvoker::stop()` waits
+  for a script, 15 ms at a time with the guard let go meanwhile (`CFrameMoveGuardExit`, when the tree has it): the
+  thread gets in during the wait, and the guard is held again after it.
+
+| Check (`REGRESS-ITEM conc/guiinfo-…`) | The race, or what is checked |
+| --- | --- |
+| `windows` | an add-on's window labels while the windows change and one is deleted |
+| `control` | a control's visibility read on a job's thread while it changes |
+| `listitem` | the focused list item read for JSON-RPC while it changes |
+| `infobool` | a condition evaluated on a job's thread while the application's thread evaluates it |
+| `other` | any report with none of the bench's functions in its stacks |
+| `winvalues` | every window label and list item read is one of those set, or empty (a torn read gives another) |
+| `gil` | the read waited for the guard, let go of the interpreter lock meanwhile, and the application's thread took it |
+| `exit` | the thread got into the interface while the application's thread waited, and the guard was held again after |
+| `lives` | the bench ended by itself |
+
+```
+guiinfo.sh windows <work>/kt <new run dir> [ms]           # 3000 ms; the verdicts, and <run dir>/sort.txt
+```
+
+Results of 2.0 (its Kodi with `x86-4/kodi-9350` to `9353`, then with `kodi-9354` to `9357` too;
+ThreadSanitizer's reports, 3000 ms):
+
+| Check | Before | After |
+| --- | --- | --- |
+| `windows` | FAILED, 5 (a window read while it is deleted) | PASSED, 0 (1260 rounds of the add-on, 1072 of the application) |
+| `control` | FAILED, 1 | PASSED, 0 (2520 rounds) |
+| `listitem` | FAILED, 3 | PASSED, 0 (2520 rounds) |
+| `infobool` | FAILED, 14, then a crash: two threads reordered the lists of a condition at once | PASSED, 0 (102901 rounds) |
+| `other` | FAILED, 1 (a use after free in the condition) | PASSED, 0 |
+| `winvalues` | FAILED (the bench crashed) | PASSED: 5040 reads, all of them values set |
+| `gil` | FAILED (the bench crashed; the tree let go of no interpreter lock) | PASSED |
+| `exit` | FAILED (the bench crashed; the tree has no `CFrameMoveGuardExit`) | PASSED: in after 15 ms |
+| `lives` | FAILED: the crash | PASSED |
+
+Each change taken out of the tree after (the one object built again): the guard not taken for a read (`windows`,
+`control` and `listitem` fail again, 5, 1 and 3 reports; `winvalues` with a value that was never set; `gil`, the
+read did not wait; `exit`, the guard not held again); the interpreter lock kept while waiting (only `gil`: the
+application's thread could not take it); the guard kept by the application's thread while it waits (only `exit`:
+the thread got in after 1509 ms, when the wait was over); a condition evaluated on another thread that reorders what
+it keeps (only `infobool`, 1 report) or writes the value it keeps (only `infobool`, 4 reports). The race mode on the
+tree after: every check of the playing item passes as before.
+
+In the build without the sanitizer, 12 runs, before and after in turns (the least of each run's least, in ns): on
+the application's thread nothing moves (the code that the change does not touch moves by 2 ns between the two
+builds); on another thread, a read of the interface takes the guard, 22 ns more when no one holds it
+(`Window(Home).Property()`, `Control.IsVisible()`; the focused list item, 36 ns more of 1450), and a condition is
+evaluated each time rather than read from what the application's thread keeps of it, 165 ns in place of 1. A read
+of the interface on another thread also waits for the guard, up to a frame of the application's thread, as
+`xbmc.getCondVisibility()` always has; the measure runs with no one holding it.
+
 ## Cost (2.0, build host of 32 threads shared with other work)
 
 - `tsan-kodi.sh`, full (1704 objects, 4 jobs, 6 GB scope): 15 min 40 s; then only the objects that read a changed
@@ -180,4 +249,5 @@ counted reference: a few ns more.
   alone: 6 min; `videoplaylist` alone: 2 min 30 s. The virtual machine runs in its own 6 GB scope and needs 8 GB available.
 - `guiinfo.sh` (only the 81 objects that read the changed files, 5 jobs): with the sanitizer, 1 min 12 s; without
   it (`TSAN_KODI_PLAIN=1`), 1 min 27 s; `race`, 3000 ms of bench and the sorting of its reports, 11 s; `measure`,
-  11 s a run.
+  11 s a run. With the changes of `kodi-9354` to `9357` (475 objects read a changed file, 5 jobs): with the
+  sanitizer, 4 min 52 s; `windows`, 3000 ms of bench, the two waits and the sorting, 5 s; `measure`, 25 s a run.

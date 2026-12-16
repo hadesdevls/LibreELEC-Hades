@@ -6,6 +6,8 @@
 #                                                  with the objects of <kt dir> in its place: <kt dir>/guiinfo_bench
 #   guiinfo.sh race <kt dir> <run dir> [ms]        every thread at once, under ThreadSanitizer (3000 ms), and the
 #                                                  order of the changes; the reports sorted into <run dir>/sort.txt
+#   guiinfo.sh windows <kt dir> <run dir> [ms]     the same with the interface (windows, a control, a list item, a
+#                                                  condition), then the interpreter-lock and wait tests
 #   guiinfo.sh measure <kt dir> <run dir> [calls]  the time of the reads (<kt dir> built with TSAN_KODI_PLAIN=1),
 #                                                  into <run dir>/measure.txt
 #
@@ -16,7 +18,7 @@
 # before <kt dir> was built again from another tree, to measure two trees in turns.
 set -euo pipefail
 trap 'echo "STOPPED at line $LINENO"' ERR
-CMD=${1:?build, race or measure} KT=${2:?kt dir}
+CMD=${1:?build, race, windows or measure} KT=${2:?kt dir}
 BF=${REGRESS_LE_BUILD:?REGRESS_LE_BUILD: the build folder}
 HERE=$(cd "$(dirname "$0")" && pwd)
 SYSROOT=$BF/toolchain/x86_64-libreelec-linux-gnu/sysroot
@@ -58,6 +60,9 @@ for i, t in enumerate(a):
     out.append(t)
 if mode != 'plain':
     out[1:1] = ['-O1', '-g1', '-fno-omit-frame-pointer', '-fsanitize=thread']
+# the wait test needs CFrameMoveGuardExit, which an older tree does not have
+if 'class CFrameMoveGuardExit' in open(os.path.join(src, 'xbmc/application/FrameMoveGuardLock.h')).read():
+    out[1:1] = ['-DGUIINFO_HAS_EXIT=1']
 i = out.index('-o')
 out[i + 1] = os.path.join(kt, 'guiinfo_bench.o')
 assert out[-2] == '-c'
@@ -82,14 +87,14 @@ PY
   ls -l "$KT/guiinfo_bench"
   echo "GUIINFO-BUILT $MODE $(sha256sum < "$KT/guiinfo_bench" | cut -d' ' -f1)"
   ;;
-race | measure)
+race | windows | measure)
   R=${3:?run dir}
   case "$R" in /?*/?*) ;; *) echo "refuse run dir $R (an absolute path below a folder)"; exit 1 ;; esac
   [ ! -e "$R" ] || { echo "$R exists: give a new run dir"; exit 1; }
   BENCH=${GUIINFO_BENCH:-$KT/guiinfo_bench}
   [ -x "$BENCH" ] || { echo "no bench $BENCH: guiinfo.sh build $KT"; exit 1; }
-  if [ "$CMD" = race ]; then
-    [ "$MODE" != plain ] || { echo "race needs a build with ThreadSanitizer"; exit 1; }
+  if [ "$CMD" != measure ]; then
+    [ "$MODE" != plain ] || { echo "$CMD needs a build with ThreadSanitizer"; exit 1; }
     ARG=${4:-3000}
   else
     [ "$MODE" = plain ] || { echo "measure needs a build without the sanitizer (TSAN_KODI_PLAIN=1)"; exit 1; }
@@ -132,14 +137,14 @@ race | measure)
   echo "EXIT $rc" > "$R/exit.txt"
   grep '^BENCH\|^MEASURE' "$R/bench.log" || true
   echo "exit $rc"
-  if [ "$CMD" = race ]; then
+  if [ "$CMD" != measure ]; then
     python3 -I "$HERE/guiinfo-sort.py" "$R" | tee "$R/sort.txt" | grep -v '^REPORT'
   else
     grep '^MEASURE' "$R/bench.log" > "$R/measure.txt" || true
   fi
   ;;
 *)
-  echo "build, race or measure"
+  echo "build, race, windows or measure"
   exit 1
   ;;
 esac
