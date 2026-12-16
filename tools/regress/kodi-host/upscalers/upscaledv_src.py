@@ -6,12 +6,15 @@
 # source, what the bridge's test (upscaledv_test.c of tools/regress/dvbridge) cannot run: the renderer asks the bridge
 # for the upscaler of such a video (not Kodi's own way of drawing it), only with the composer of ETSI GS CCM 001 (with
 # libplacebo's reshaping its shaders would read the luma of the base layer) and only with the upscalers that the
-# bridge takes for Dolby Vision (dvbridge_upscale_for_dolby_vision()), and asks again when that changes; the window
+# bridge takes for Dolby Vision (dvbridge_upscale_for_dolby_vision()), for a video that counts as animation only with
+# those that it takes for Dolby Vision animation (dvbridge_upscale_for_dolby_vision_animation(): FSRCNNX x2 16-0-4-1
+# alone, as measured on animation), and asks again when that changes; the window
 # hands the bridge the upscaler of the video for each such picture, turns it off for the rest of the video where a
 # picture was not composed by that composer or its shaders failed, keeps the step-down of the conversion from lowering
 # the fidelity while it draws (its pictures are timed as the upscaler's) and begins the step-down again once it is off.
 # (2.0, V11) And for native Dolby Vision (upscalesrc_test.c of tools/regress/dvbridge for the bridge): the renderer
-# asks for the upscaler of the video only where the bridge takes it for Dolby Vision, never for HDR sent over the
+# asks for the upscaler of the video only where the bridge takes it for Dolby Vision (for animation, for Dolby Vision
+# animation), never for HDR sent over the
 # tunnel of Dolby Vision nor for 3D, and says that it is native; the window hands the native bridge that upscaler for
 # each picture and draws with it only a picture drawn larger than it is (the part of it that is shown); a picture that
 # the composer did not compose, or shaders that failed, turn it off for the video; while it draws, the frames are
@@ -58,6 +61,12 @@ need(re.search(r'else if \(WantsDVConversion\(picture\) && !window->ConversionCo
      is not None, 'the bridge is not asked for it where libplacebo\'s reshaping composes the picture')
 need(re.search(r'else if \(WantsDVConversion\(picture\) && !dvbridge_upscale_for_dolby_vision\(method\)\)\n\s*no = "',
                wm) is not None, 'nor with an upscaler that the bridge does not take for Dolby Vision')
+need(re.search(r'else if \(WantsDVConversion\(picture\) &&\n\s*KODI::UPSCALER::PlayingAnimation\(\)\.load\(std::memory_order_relaxed\) &&\n'
+               r'\s*!dvbridge_upscale_for_dolby_vision_animation\(method\)\)\n\s*no = "', wm) is not None,
+     'nor, for a video that counts as animation, with one that the bridge does not take for Dolby Vision animation')
+need(re.search(r'static inline bool dvbridge_upscale_for_dolby_vision_animation\(int method\)\n\{\n'
+               r'\s*return method == DVBRIDGE_UPSCALE_FSRCNNX16;\n\}', read('tools/dvbridge/dvbridge_upscale.h'))
+     is not None, 'the upscalers for Dolby Vision animation: FSRCNNX x2 16-0-4-1 alone, as measured on animation')
 cf = body(lr, 'bool CLinuxRendererGLES::Configure(')
 need('const bool mappedUp = (plain || convert) && WantsMappedUpscale(picture, &upscaleWhy);' in cf and
      re.search(r'dvWindow->TakeUpscaler\([^;]*upscaleWhy, convert\);', cf, re.S) is not None,
@@ -94,6 +103,9 @@ need(re.search(r'bool UpscalerUncomposed\(\) const\n\s*\{\n\s*return m_renderer 
 wn = body(lr, 'bool CLinuxRendererGLES::WantsNativeUpscale(')
 need(re.search(r'else if \(!dvbridge_upscale_for_dolby_vision\(method\)\)\n\s*no = "', wn) is not None,
      'native: only an upscaler that the bridge takes for Dolby Vision')
+need(re.search(r'else if \(KODI::UPSCALER::PlayingAnimation\(\)\.load\(std::memory_order_relaxed\) &&\n'
+               r'\s*!dvbridge_upscale_for_dolby_vision_animation\(method\)\)\n\s*no = "', wn) is not None,
+     'native: for a video that counts as animation, only one that the bridge takes for Dolby Vision animation')
 need(re.search(r'if \(!window \|\| !window->UpscalerUsable\(\)\)\n\s*no = "', wn) is not None and
      re.search(r'else if \(m_hdr10Tunnel\)\n\s*no = "', wn) is not None and
      re.search(r'else if \(!picture\.stereoMode\.empty\(\) && picture\.stereoMode != "mono"\)\n\s*no = "', wn)
