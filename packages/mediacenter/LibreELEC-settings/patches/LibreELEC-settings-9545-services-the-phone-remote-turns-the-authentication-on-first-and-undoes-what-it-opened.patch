@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:51:54 +0000
+Subject: [PATCH] services: the phone remote turns the authentication on first and
+ undoes what it opened
+
+Services > Control from a phone app turned Kodi's web server on before its authentication. On a system whose
+authentication had been turned off, Kodi started the web server without a user and a password and kept it so until
+the next setting was written; an error in between left it so. The authentication is now turned on first, so that the
+web server starts with it and with the password made just before.
+
+A run that did not finish (a confirmation of Kodi answered no, a setting that Kodi refuses or leaves off) left on what
+it had turned on so far, and said that it was not turned on. What such a run turned on that lets others in (the web
+server, the control from applications on other devices) is now turned off again, the last first, and Kodi's log says
+it; the authentication stays on. What was on before the run is left as it was.
+---
+ resources/lib/modules/services.py | 31 ++++++++++++++++++++++++++-----
+ 1 file changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/resources/lib/modules/services.py b/resources/lib/modules/services.py
+index 2215767..fb09e1a 100644
+--- a/resources/lib/modules/services.py
++++ b/resources/lib/modules/services.py
+@@ -784,7 +784,9 @@ class services(modules.Module):
+     # Hades: what the remote control apps for phones (Kore, Yatse...) need, set through Kodi's own settings:
+     # its web server with a user and a password, and control from applications on other devices. Kodi asks
+     # for its own confirmations; what it refuses stays as it was. A password that there is already is kept.
+-    PHONE_SETTINGS = ('services.webserver', 'services.webserverauthentication', 'services.esenabled',
++    # The authentication comes before the web server, so that the server never starts without it; what lets
++    # others in and was turned on by a run that does not finish is turned off again (phone_remote_undo()).
++    PHONE_SETTINGS = ('services.webserverauthentication', 'services.webserver', 'services.esenabled',
+                       'services.esallinterfaces')
+ 
+     @staticmethod
+@@ -802,6 +804,17 @@ class services(modules.Module):
+         return (all(self.kodi_setting(s) is True for s in self.PHONE_SETTINGS)
+                 and self.kodi_setting('services.webserverpassword') != '')
+ 
++    def phone_remote_undo(self, turned_on):
++        # what this run turned on, the last first; the authentication of the web server stays on (it lets no one in)
++        for setting in reversed(turned_on):
++            if setting == 'services.webserverauthentication':
++                continue
++            try:
++                self.kodi_jsonrpc('Settings.SetSettingValue', setting=setting, value=False)
++                log.log(f'Phone remote control: {setting} turned off again', log.INFO)
++            except (RuntimeError, ValueError, KeyError, TypeError) as e:
++                log.log(f'Phone remote control: {setting} could not be turned off again: {e}', log.ERROR)
++
+     @staticmethod
+     def phone_addresses():
+         try:
+@@ -831,11 +844,19 @@ class services(modules.Module):
+                     chars = string.ascii_letters + string.digits
+                     self.kodi_jsonrpc('Settings.SetSettingValue', setting='services.webserverpassword',
+                                       value=''.join(secrets.choice(chars) for _ in range(12)))
+-                for setting in self.PHONE_SETTINGS:
+-                    if self.kodi_setting(setting) is not True:
+-                        self.kodi_jsonrpc('Settings.SetSettingValue', setting=setting, value=True)
+-                if not self.phone_remote_on():
++                turned_on = []
++                try:
++                    for setting in self.PHONE_SETTINGS:
++                        if self.kodi_setting(setting) is not True:
++                            self.kodi_jsonrpc('Settings.SetSettingValue', setting=setting, value=True)
++                            turned_on.append(setting)
++                    done = self.phone_remote_on()
++                except (RuntimeError, ValueError, KeyError, TypeError) as e:
++                    log.log(f'Phone remote control: {e}', log.ERROR)
++                    done = False
++                if not done:
+                     log.log('Phone remote control: Kodi did not turn on its web server or remote control', log.INFO)
++                    self.phone_remote_undo(turned_on)
+                     xbmcDialog.ok(title, oe._(32994))
+                     return
+                 log.log('Phone remote control: turned on', log.INFO)

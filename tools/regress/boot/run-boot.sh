@@ -79,9 +79,10 @@
 #                diagnostic report that says the network access in effect (sshd_password_test.sh, with the busybox
 #                of the image); each of its 5 mutations must fail a check
 #   servicessettings Services of the LibreELEC settings add-on: Samba's How to connect and the question before sharing
-#                without a password, the button of the SSH password, Network access and its page of the wizard
-#                (LibreELEC-settings-9095 and 9096, with stand-ins for Kodi: services_settings_test.py); the same with
-#                9096 reversed, and with 9095 reversed, must fail, and so must each of its 5 mutations of the add-on
+#                without a password, the button of the SSH password, Network access and its page of the wizard, the
+#                control from a phone app (LibreELEC-settings-9095, 9096 and 9545, with stand-ins for Kodi:
+#                services_settings_test.py); the same with 9545 reversed, with 9096 reversed, and with 9095 reversed,
+#                must fail, and so must each of its 8 mutations of the add-on
 #   flash        how the init finds and mounts the boot partition and the storage (hades_find_disks and mount_flash of
 #                packages/sysutils/busybox/scripts/init): the wait, the USB controllers taken out of DMA translation for
 #                that start when it is not there (after the wait, or after a shorter one on a fault of the IOMMU for one
@@ -640,8 +641,8 @@ addon_without() {
   done
 }
 
-# Services of the LibreELEC settings add-on (9095, 9096): the add-on of the recipe, the same without 9096 and without
-# 9095, and mutations of the patched add-on
+# Services of the LibreELEC settings add-on (9095, 9096, 9545): the add-on of the recipe, the same without 9545, without
+# 9096 and without 9095, and mutations of the patched add-on
 stage_servicessettings() {
   local S=$RG_W/servicessettings L n v m
   rg_fresh $S/src
@@ -650,7 +651,7 @@ stage_servicessettings() {
   rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/src
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item services-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for n in 9096 9095; do
+  for n in 9545 9096 9095; do
     addon_without $S/src $n $S/without || { rg_item services-settings.without-$n FAILED "it does not reverse"; continue; }
     L=$RG_W/logs/services-settings.without-$n.log
     rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/without
@@ -673,6 +674,9 @@ M2|modules/services.py|s/        if xbmcDialog.yesno(oe._(34129), oe._(34130), d
 M3|hades_netaccess.py|s/        return {'samba': 'open', 'ssh': 'accepts', 'firewall': 'none', 'airplay': True}/        return {'samba': 'open', 'ssh': 'accepts', 'firewall': 'home', 'airplay': True}/
 M4|modules/services.py|s/                if samba\['samba_password'\]\['value'\] in ('', 'libreelec'):/                if samba['samba_password']['value'] in ('',):/
 M5|modules/services.py|s/            state = 34143/            state = 34121/
+M6|modules/services.py|s/    PHONE_SETTINGS = ('services.webserverauthentication', 'services.webserver', 'services.esenabled',/    PHONE_SETTINGS = ('services.webserver', 'services.webserverauthentication', 'services.esenabled',/
+M7|modules/services.py|s/                    self.phone_remote_undo(turned_on)/                    pass/
+M8|modules/services.py|s/            if setting == 'services.webserverauthentication':/            if False:/
 MUT
   rg_rm $S/without $S/mut
 }

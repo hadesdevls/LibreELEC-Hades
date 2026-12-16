@@ -4,7 +4,9 @@
 # Hades: Services of the LibreELEC settings add-on, where the safe defaults are met (LibreELEC-settings-9095 and 9096):
 # Samba's "How to connect" and the question before sharing without a password, the button of the SSH password that
 # says why SSH takes only keys, and Network access (Recommended or As in LibreELEC: what holds, what a choice changes,
-# that As in LibreELEC asks first, the log of Kodi, the page of the wizard). modules/services.py and modules/netaccess.py
+# that As in LibreELEC asks first, the log of Kodi, the page of the wizard), and the control from a phone app
+# (LibreELEC-settings-9017 and 9545: the web server starts only with its authentication and a password, and what a run
+# that does not finish turned on is turned off again). modules/services.py and modules/netaccess.py
 # of the add-on are imported with stand-ins for Kodi (xbmc with the JSON-RPC of AirPlay, xbmcgui, oe with the service
 # files of LibreELEC in a folder of the test, log); systemctl and sshd-default-password are stand-ins too.
 # usage: services_settings_test.py <the add-on: its folder with resources/>
@@ -95,7 +97,7 @@ class Dialog:
         return self._answer('input')
 
 
-KODI = {'services.airplay': False, 'refuse': False}
+KODI = {'services.airplay': False, 'refuse': False, 'refuse_only': None, 'ignore_only': None, 'started': []}
 
 
 def jsonrpc(text):
@@ -104,8 +106,14 @@ def jsonrpc(text):
     s = q['params'].get('setting')
     if q['method'] == 'Settings.GetSettingValue':
         return json.dumps({'result': {'value': KODI.get(s)}})
-    if KODI['refuse']:
+    # (refuse_only: a confirmation of Kodi answered no; ignore_only: Kodi answers yes and leaves it as it was)
+    if KODI['refuse'] or s == KODI['refuse_only']:
         return json.dumps({'error': {'code': -32602, 'message': 'Invalid params.'}})
+    if s == KODI['ignore_only']:
+        return json.dumps({'result': True})
+    if s == 'services.webserver' and q['params']['value'] is True and KODI.get(s) is not True:
+        # what the web server starts with (NetworkServices::StartWebserver())
+        KODI['started'].append((KODI.get('services.webserverauthentication'), KODI.get('services.webserverpassword')))
     KODI[s] = q['params']['value']
     return json.dumps({'result': True})
 
@@ -169,7 +177,8 @@ class Win:
     def build_menu(self, struct): Win.built = True
 
 
-oe = types.SimpleNamespace(_=lambda n: f's{n}' + (' %s' if n in (34126, 34163) else '') +
+oe = types.SimpleNamespace(_=lambda n: f's{n}' + (' %s' if n in (34126, 34163, 32990) else '') +
+                           (' %s %s' if n == 32995 else '') + (' %s %s %s %s' if n == 32992 else '') +
                            (' {host} {windows}' if n == 34128 else '') +
                            (' {windows} {host} {user} {password}' if n == 33176 else ''),
                            get_service_option=get_service_option, get_service_state=get_service_state,
@@ -343,6 +352,49 @@ try:
     Dialog.shown.clear(); Dialog.script = [False]
     w.wizard_libreelec()
     check(s.net_state() == 'recommended' and Win.radio[1][2] is True, 'the wizard: As in LibreELEC answered no')
+
+    # ---- 9017 and 9545: the control from a phone app
+    PHONE = ('services.webserverauthentication', 'services.webserver', 'services.esenabled', 'services.esallinterfaces')
+
+    def phone(before, refuse=None, ignore=None):
+        """a run of the assistant answered yes, from Kodi's settings before (the others off, no password)"""
+        for k in PHONE:
+            KODI[k] = False
+        KODI.update({'services.webserverusername': 'kodi', 'services.webserverpassword': '',
+                     'services.webserverport': 8080, 'refuse': False, 'refuse_only': refuse, 'ignore_only': ignore,
+                     'started': []})
+        KODI.update(before)
+        Dialog.shown.clear(); Dialog.script = [True]; LOG.clear()
+        s.do_phone_remote()
+        KODI['refuse_only'] = KODI['ignore_only'] = None
+        return {k: KODI[k] for k in PHONE}
+
+    # a profile whose authentication was turned off: the server starts with it, and with a password
+    now = phone({})
+    check(KODI['started'] and all(auth is True and pw for auth, pw in KODI['started']) and
+          all(now.values()) and ('textviewer', 's32987', 's32992 192.168.1.20 8080 kodi ' + KODI['services.webserverpassword'])
+          in Dialog.shown, 'phone: the web server starts with its authentication and a password, then all on, and said')
+    # a confirmation of Kodi answered no at the last step: what this run turned on is off again, the
+    # authentication stays on, and it is said
+    now = phone({}, refuse='services.esallinterfaces')
+    check(now == {'services.webserverauthentication': True, 'services.webserver': False, 'services.esenabled': False,
+                  'services.esallinterfaces': False} and ('ok', 's32987', 's32994') in Dialog.shown and
+          any('services.webserver turned off again' in m for l, m in LOG),
+          f'phone: refused at the last step: the web server and the remote control off again ({now})')
+    # the web server refused: nothing that lets anyone in is on
+    now = phone({}, refuse='services.webserver')
+    check(not now['services.webserver'] and not now['services.esenabled'] and not now['services.esallinterfaces'] and
+          ('ok', 's32987', 's32994') in Dialog.shown, f'phone: the web server refused: nothing on ({now})')
+    # what was on before stays on: only what this run turned on is turned off
+    now = phone({'services.webserver': True, 'services.webserverauthentication': True,
+                 'services.webserverpassword': 'Kept1234'}, refuse='services.esallinterfaces')
+    check(now == {'services.webserverauthentication': True, 'services.webserver': True, 'services.esenabled': False,
+                  'services.esallinterfaces': False} and KODI['services.webserverpassword'] == 'Kept1234',
+          f'phone: refused: the web server that was on before stays on, with its password ({now})')
+    # Kodi answers yes and leaves a setting off: the run does not finish, and the same is undone
+    now = phone({}, ignore='services.esallinterfaces')
+    check(not now['services.webserver'] and not now['services.esenabled'] and now['services.webserverauthentication'] and
+          ('ok', 's32987', 's32994') in Dialog.shown, f'phone: a setting left off by Kodi: undone ({now})')
 finally:
     shutil.rmtree(work, ignore_errors=True)
 
