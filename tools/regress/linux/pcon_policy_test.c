@@ -131,6 +131,22 @@ int main(void)
   CHECK(intel_dv_pcon_board_listed(NULL, "CM11EBV58W") == NULL);
   CHECK(intel_dv_pcon_converter_listed(mc2800_oui, mc2800_id, 0x22, 1, 78) == NULL);
   CHECK(intel_dv_pcon_converter_listed(zero_oui, mc2800_id, 0x22, 1, 78) == NULL);
+  {
+    // an OUI of all ones, as a DPCD that nobody filled in reads, names no maker either (linux-9880);
+    // one that is not all ones still matches
+    static const struct intel_dv_pcon_converter ones_list[] = {
+      {.oui = {0xff, 0xff, 0xff}, .device_id = {'M', 'C', '2', '8', '0', '0'}, .hw_rev = 0x22,
+       .sw_major_rev = 1, .sw_minor_rev = 78, .seen = "all ones"},
+      {.oui = {0xff, 0xff, 0xfe}, .device_id = {'M', 'C', '2', '8', '0', '0'}, .hw_rev = 0x22,
+       .sw_major_rev = 1, .sw_minor_rev = 78, .seen = "not all ones"},
+      {.seen = NULL},
+    };
+    static const u8 ones_oui[3] = {0xff, 0xff, 0xff};
+    static const u8 almost_oui[3] = {0xff, 0xff, 0xfe};
+
+    CHECK(intel_dv_pcon_converter_in(ones_list, ones_oui, mc2800_id, 0x22, 1, 78) == NULL);
+    CHECK(intel_dv_pcon_converter_in(ones_list, almost_oui, mc2800_id, 0x22, 1, 78) == &ones_list[1]);
+  }
 
   // the level-shifter mode of an MCDP2800 (INTEL_DV_PCON_ROUTE_LSPCON_LS). The chip, by its DPCD:
   // the OUI of MegaChips and the id "MC2800", any revision

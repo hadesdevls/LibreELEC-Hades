@@ -97,6 +97,11 @@ MUTANTS = (
 )
 
 # The same for drm_dvbridge_pcon.h: the route, the verdict, the list, the identity, the refusals and the SDP.
+MUTANTS = MUTANTS + (
+    ('listones', 'a branch device whose OUI is all ones (an unfilled DPCD) matched',
+     '(oui[0] & oui[1] & oui[2]) == 0xff)', '(oui[0] & oui[1] & oui[2]) == 0xfe)'),
+)
+
 MUTANTS_COMMON = (
     ('uhbr', 'a port that can go to 128b/132b taken', 'if (!sink_hdmi || uhbr)', 'if ((void)uhbr, !sink_hdmi)'),
     ('sinkhdmi', 'a DVI sink taken', 'if (!sink_hdmi || uhbr)', 'if ((void)sink_hdmi, uhbr)'),
@@ -122,6 +127,8 @@ MUTANTS_COMMON = (
      'if (!id || id->where != DRM_DVBRIDGE_PCON_WHERE_BRANCH ||', 'if (!id ||'),
     ('listzero', 'a device that gives no maker matched',
      '!(id->oui[0] | id->oui[1] | id->oui[2])', 'id->oui[0] > 0xfe'),
+    ('listones', 'a device whose OUI is all ones (an unfilled DPCD) matched',
+     '(id->oui[0] & id->oui[1] & id->oui[2]) == 0xff)', '(id->oui[0] & id->oui[1] & id->oui[2]) == 0xfe)'),
     ('listhw', 'another hardware revision taken for the one on the list',
      'list->hw_rev == id->hw_rev &&', '(list->hw_rev >> 4) == (id->hw_rev >> 4) &&'),
     ('listsw', 'another firmware taken for the one on the list',

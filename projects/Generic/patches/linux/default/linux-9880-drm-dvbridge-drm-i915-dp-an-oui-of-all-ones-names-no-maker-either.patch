@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 16:34:48 +0000
+Subject: [PATCH] drm/dvbridge, drm/i915/dp: an OUI of all ones names no maker
+ either
+
+The lists of the DisplayPort to HDMI converters that the Dolby Vision
+tunnel was seen through match a converter by what its DPCD says of
+itself: the IEEE OUI of its maker, its device identification string and
+its revisions. A device that gives no maker is on no list: many leave
+those bytes unfilled, and two such devices would be one. An unfilled
+DPCD reads as zeros on some devices and as 0xff on others, and only the
+zeros were taken as no maker. An OUI of ff:ff:ff is now no maker as
+well, in the common list (drm_dvbridge_pcon_converter_in(), which
+amdgpu uses) and in that of i915 (intel_dv_pcon_converter_in()).
+
+Both lists are empty, so nothing changes today: an identity that names
+no maker can never be added to one.
+
+The idea comes from mephis.
+
+Checked with the host tests of the two headers: a list whose entry has
+the OUI ff:ff:ff does not match a device that gives the same, one whose
+entry is ff:ff:fe still matches, and a mutant of each check is caught.
+---
+ drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h | 8 +++++---
+ include/drm/drm_dvbridge_pcon.h                     | 6 ++++--
+ 2 files changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+index db8d2fe8740e3359461a2971ddd24c75906ed3da..28bb1229a8f1ac87578f7c9813b2ec8b863116c6 100644
+--- a/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
++++ b/drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h
+@@ -113,14 +113,16 @@ struct intel_dv_pcon_converter {
+ 
+ /*
+  * The entry of a list of converters (the one above: intel_dv_pcon_converter_listed()) for what a
+- * branch device says of itself, NULL when it is not on it. A branch device that gives no maker (an
+- * OUI of zero, which many do not fill in) is on no list.
++ * branch device says of itself, NULL when it is not on it. A branch device that gives no maker is on
++ * no list: an OUI of zero or of all ones, as a DPCD that nobody filled in reads (many do not fill
++ * it in).
+  */
+ static inline const struct intel_dv_pcon_converter *
+ intel_dv_pcon_converter_in(const struct intel_dv_pcon_converter *list, const u8 *oui,
+ 			   const u8 *device_id, u8 hw_rev, u8 sw_major_rev, u8 sw_minor_rev)
+ {
+-	if (!oui || !device_id || !(oui[0] | oui[1] | oui[2]))
++	if (!oui || !device_id || !(oui[0] | oui[1] | oui[2]) ||
++	    (oui[0] & oui[1] & oui[2]) == 0xff)
+ 		return NULL;
+ 	for (; list->seen; list++)
+ 		if (!memcmp(list->oui, oui, sizeof(list->oui)) &&
+diff --git a/include/drm/drm_dvbridge_pcon.h b/include/drm/drm_dvbridge_pcon.h
+index 919892e5cdfc75d1be8c6af8917172cfbbb595ae..fa69b7a774424e1bfc8611ee3706cf7e098a9ffc 100644
+--- a/include/drm/drm_dvbridge_pcon.h
++++ b/include/drm/drm_dvbridge_pcon.h
+@@ -162,7 +162,8 @@ static inline enum drm_dvbridge_pcon_where drm_dvbridge_pcon_route(bool branch,
+  * The converters seen carrying the tunnel, by what their DPCD says of them; every field must be
+  * the same, the firmware too. To add one: a line here with where it was seen (the converter, the
+  * display, the modes), from the kernel log line of the detect, and the same in the Hades documents.
+- * None yet. A device that gives no maker (an OUI of zero, which many do not fill in) is on no list.
++ * None yet. A device that gives no maker is on no list: an OUI of zero or of all ones, as a DPCD
++ * that nobody filled in reads (many do not fill it in).
+  */
+ struct drm_dvbridge_pcon_converter {
+ 	u8 oui[3];
+@@ -176,7 +177,8 @@ drm_dvbridge_pcon_converter_in(const struct drm_dvbridge_pcon_converter *list,
+ 			       const struct drm_dvbridge_pcon_id *id)
+ {
+ 	if (!id || id->where != DRM_DVBRIDGE_PCON_WHERE_BRANCH ||
+-	    !(id->oui[0] | id->oui[1] | id->oui[2]))
++	    !(id->oui[0] | id->oui[1] | id->oui[2]) ||
++	    (id->oui[0] & id->oui[1] & id->oui[2]) == 0xff)
+ 		return NULL;
+ 	for (; list->seen; list++)
+ 		if (!memcmp(list->oui, id->oui, sizeof(list->oui)) &&

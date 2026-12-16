@@ -115,6 +115,23 @@ int main(void)
 
     CHECK(drm_dvbridge_pcon_converter_in(zero_list, &id) == NULL);
   }
+  {
+    // an OUI of all ones, as a DPCD that nobody filled in reads, names no maker either (linux-9880);
+    // one that is not all ones still matches
+    static const struct drm_dvbridge_pcon_converter ones_list[] = {
+      {.oui = {0xff, 0xff, 0xff}, .device_id = {'1', '7', '5', 'I', 'X', 0}, .hw_rev = 0x10,
+       .sw_major_rev = 7, .sw_minor_rev = 3, .seen = "all ones"},
+      {.oui = {0xff, 0xff, 0xfe}, .device_id = {'1', '7', '5', 'I', 'X', 0}, .hw_rev = 0x10,
+       .sw_major_rev = 7, .sw_minor_rev = 3, .seen = "not all ones"},
+      {.seen = NULL},
+    };
+    struct drm_dvbridge_pcon_id id = listed_id();
+
+    id.oui[0] = id.oui[1] = id.oui[2] = 0xff;
+    CHECK(drm_dvbridge_pcon_converter_in(ones_list, &id) == NULL);
+    id.oui[2] = 0xfe;
+    CHECK(drm_dvbridge_pcon_converter_in(ones_list, &id) == &ones_list[1]);
+  }
 
   // DVBRIDGE_DV_CONVERTER_ID: 16 bytes in the order of the header
   {
