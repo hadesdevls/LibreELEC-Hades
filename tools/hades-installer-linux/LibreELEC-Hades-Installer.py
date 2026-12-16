@@ -99,6 +99,7 @@ import errno
 import fcntl
 import gzip
 import hashlib
+import hmac
 import http.client
 import io
 import json
@@ -259,6 +260,54 @@ LOG_NAME = 'LibreELEC-Hades-Installer.log'
 _LOG = []
 _LOG_PATH = []
 
+# What identifies a drive is not written to the log as it is (a log is what a person passes on to report a problem): each
+# UUID (a PARTUUID, the UUID of a file system or of a partition table), each serial number of a FAT volume (XXXX-XXXX)
+# and each serial number of a drive that was listed becomes a name of its own for this run of the program,
+# kind~xxxxxxxx: HMAC-SHA-256 under a key that this run makes and never writes, the same name in every line of the run.
+# The log still tells which drive and which partition each line is about, and the same one from line to line, and says
+# nothing that identifies the drives of this PC to whoever reads it, nor lets a known serial number be found in it. The
+# well-known UUIDs (the types of partitions, the vendors of EFI variables) stay as they are. (The installer for Windows
+# does the same: Model.cs, Log.)
+_LOG_KEY = os.urandom(32)
+_LOG_WORDS = {}
+_UUID = re.compile(r'(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'
+                   r'(?![0-9A-Fa-f])')
+_VOLUME_SERIAL = re.compile(r'(?<![0-9A-Fa-f-])[0-9A-F]{4}-[0-9A-F]{4}(?![0-9A-Fa-f-])')
+KNOWN_UUIDS = frozenset((
+    'c12a7328-f81f-11d2-ba4b-00a0c93ec93b',  # the type of an EFI system partition
+    '0fc63daf-8483-4772-8e79-3d69d8477de4',  # the type of a Linux partition
+    'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7',  # the type of a partition of data of Windows
+    'e3c9e316-0b5c-4db8-817d-f92df00215ae',  # the type of the reserved partition of Windows
+    '8be4df61-93ca-11d2-aa0d-00e098032b8c',  # the vendor of the global EFI variables
+    'd719b2cb-3d3a-4596-a3bc-dad00e67656f',  # the vendor of db and dbx
+    '605dab50-e046-4300-abb6-3dd810dd8b23',  # the vendor of the variables of shim
+    '950551e4-7795-4444-a31d-91365264cad8',  # the vendor of HadesDrives
+    'a5c059a1-94e4-4aa7-87b5-ab155c2bf072',  # the type of an X.509 certificate in an EFI signature list
+    '19ce8206-23bb-420c-8598-a7748366a9f1',  # the extension of the certificates of Hades
+    '53f56307-b6bf-11d0-94f2-00a0c91efb8b'))  # the class of the disks of Windows
+
+
+def log_name(kind, value):
+    '''The name in the log of the identifier value, of a kind (uuid, serial, volume): the same for this run.'''
+    return kind + '~' + hmac.new(_LOG_KEY, f'{kind}:{value}'.encode('utf-8', 'replace'), hashlib.sha256).hexdigest()[:8]
+
+
+def log_drive(serial):
+    '''The serial number of a drive that was listed: wherever a line of the log has it (also inside the name of a link of
+    /dev/disk/by-id; not inside a longer word or number), its name of this run is written instead.'''
+    if serial and len(serial.strip()) >= 4:
+        _LOG_WORDS.setdefault(serial.strip(), log_name('serial', serial.strip()))
+
+
+def log_private(text):
+    '''text with what identifies a drive in it replaced by its name of this run (log_name).'''
+    for word in sorted(_LOG_WORDS, key=len, reverse=True):
+        text = re.sub(r'(?<![0-9A-Za-z])' + re.escape(word) + r'(?![0-9A-Za-z])', _LOG_WORDS[word], text,
+                      flags=re.IGNORECASE)
+    text = _UUID.sub(lambda m: m.group(0) if m.group(0).lower() in KNOWN_UUIDS else log_name('uuid', m.group(0).lower()),
+                     text)
+    return _VOLUME_SERIAL.sub(lambda m: log_name('volume', m.group(0)), text)
+
 
 def log_open(folders=None):
     '''Opens the log in the first of folders (None: the folder of this program, then the current one) where it can be:
@@ -296,7 +345,8 @@ def log(text):
     '''A line in the log, with the time (nothing where no log is open).'''
     if _LOG:
         try:
-            os.write(_LOG[0], (time.strftime('%Y-%m-%d %H:%M:%S') + '  ' + text + '\n').encode('utf-8', 'replace'))
+            os.write(_LOG[0], (time.strftime('%Y-%m-%d %H:%M:%S') + '  ' + log_private(text) + '\n').encode('utf-8',
+                                                                                                         'replace'))
         except OSError:
             pass
 
@@ -1617,6 +1667,7 @@ def list_disks(keep_paths=(), sys_root=SYS, mountinfo='/proc/self/mountinfo', sw
         # (a virtio disk has its serial number in the folder of the disk, not of its device)
         d.serial = (info.get('ID_SERIAL_SHORT', '') or _read(os.path.join(base, 'device/serial')) or
                     _read(os.path.join(base, 'serial')))
+        log_drive(d.serial)
         d.known = bool(info)
         d.ptuuid = info.get('ID_PART_TABLE_UUID', '').lower()
         d.holders = [_holder(h, sys_root) for h in _list(os.path.join(base, 'holders'))]
@@ -7763,6 +7814,31 @@ def selftest_log(t):
         log_open([old])
         t.check('the log is for its owner alone: a new one, and one made before that others could read',
                 made_mode == 0o600 and stat.S_IMODE(os.stat(os.path.join(old, LOG_NAME)).st_mode) == 0o600)
+        # what identifies a drive: a name of this run in its place, the same in every line (whatever its case and its
+        # braces), another for another; the well-known UUIDs as they are
+        part, fs, other_part = ('0b9d2c1e-3f4a-4b5c-8d6e-7f8091a2b3c4', 'c4b3a291-8f7e-4d6c-9b5a-4e3d2c1b0a9f',
+                                '0b9d2c1e-3f4a-4b5c-8d6e-7f8091a2b3c5')
+        log_drive('A1B2C3D4E5F6')
+        log_drive('1000')
+        log(f'write: serial A1B2C3D4E5F6, PARTUUID {part}, storage {fs}; type {LINUX_TYPE}; boot partition 1A2B-3C4D; '
+            f'10000 bytes')
+        log(f'secure boot: PARTUUID {part.upper()} ({{{part}}}), /dev/disk/by-id/usb-Generic_Flash_Disk_a1b2c3d4e5f6-0:0, '
+            f'{other_part}, boot partition 1A2B-3C4D, HadesDrives-950551e4-7795-4444-a31d-91365264cad8')
+        text = open(os.path.join(old, LOG_NAME), encoding='utf-8').read()
+        lines = text.splitlines()
+        names = [re.findall(r'(?:uuid|serial|volume)~[0-9a-f]{8}', x) for x in lines]
+        t.check('the log names a drive, its partitions and file systems by names of this run (kind~...): no serial number, '
+                'UUID nor FAT serial in it, the same name for the same one in every line and in any case, another for '
+                'another; the types of partitions and the vendors of EFI variables as they are',
+                len(lines) == 2 and 'a1b2c3d4e5f6' not in text.lower() and part not in text.lower() and fs not in text and
+                other_part not in text and '1A2B-3C4D' not in text and LINUX_TYPE in text and '10000 bytes' in text and
+                'HadesDrives-950551e4-7795-4444-a31d-91365264cad8' in text and
+                names[0] == [log_name('serial', 'A1B2C3D4E5F6'), log_name('uuid', part), log_name('uuid', fs),
+                             log_name('volume', '1A2B-3C4D')] and
+                names[1] == [log_name('uuid', part), log_name('uuid', part), log_name('serial', 'A1B2C3D4E5F6'),
+                             log_name('uuid', other_part), log_name('volume', '1A2B-3C4D')] and
+                len(set(names[1])) == 4 and
+                log_name('uuid', part) != 'uuid~' + hashlib.sha256(f'uuid:{part}'.encode()).hexdigest()[:8])
     finally:
         for fd in _LOG:
             os.close(fd)
@@ -9793,7 +9869,8 @@ def main(argv):
         return 2
     if command in (command_write, command_update, command_download, command_verify, command_forget, command_boot_next):
         log_open()
-        log(f'started: {args["command"]}; {PROGRAM_VERSION}, Python {sys.version.split()[0]}, language {LANGUAGE}')
+        log(f'started: {args["command"]}; {PROGRAM_VERSION}, Python {sys.version.split()[0]}, language {LANGUAGE}; what '
+            f'identifies a drive is written as a name of this run (kind~...)')
     try:
         rc = command(args)
         log(f'{args["command"]}: done')

@@ -63,6 +63,7 @@ namespace Hades.Installer
                     disk.Name = Clean(d["FriendlyName"]);
                     if (disk.Name.Length == 0) disk.Name = Clean(d["Model"]); // (with neither, DiskInfo.ShownName)
                     disk.Serial = Clean(d["SerialNumber"]);
+                    Log.Drive(disk.Serial);
                     disk.UniqueId = Clean(d["UniqueId"]);
                     disk.Location = Clean(d["Location"]);
                     disk.Size = Convert.ToInt64(d["Size"] ?? 0);
@@ -1181,7 +1182,9 @@ namespace Hades.Installer
                 string table = Native.TableId(h);
                 if (now.TableId.Length > 0 && table != now.TableId)
                 {
-                    Log.Line("disk " + now.Number + ": its partition table is " + (table ?? "not read") + ", it was listed with " + now.TableId);
+                    // (an MBR signature is named as the log names a GUID: Log.Private)
+                    Log.Line("disk " + now.Number + ": its partition table is " + (table == null ? "not read" : Log.Id("table", table)) +
+                             ", it was listed with " + Log.Id("table", now.TableId));
                     throw pin.Changed();
                 }
                 // (what Windows listed when the disk does not say it)

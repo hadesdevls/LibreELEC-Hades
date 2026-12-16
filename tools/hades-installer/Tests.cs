@@ -611,6 +611,7 @@ namespace Hades.Installer
                 Classification(realImage);
                 DiskPins(directory);
                 HeldImage(directory);
+                LogNames(directory);
                 if (realImage != null) Real(directory, realImage);
                 SecureBootParts(directory, realImage);
                 foreach (string f in new[] { raw, packed, raw + ".sha256", Path.Combine(directory, "internal.img") })
@@ -1466,6 +1467,52 @@ namespace Hades.Installer
             Check("... and the disk itself, asked before anything is written, is refused with a sentence that says that nothing was written",
                   !Disks.SectorsFit(4096) && !Disks.SectorsFit(520) && Disks.SectorsFit(512) && Disks.SectorsFit(0) &&
                       Disks.SectorsRefusal(4096).Contains("4096") && Disks.SectorsRefusal(4096).Contains("Nothing was written"));
+        }
+
+        // The log names the disks, their partitions and file systems by names of this run (Log.Private): no serial number, GUID,
+        // UUID nor serial number of a FAT volume as it is, the same name for the same one in every line, another for another.
+        static void LogNames(string directory)
+        {
+            string folder = Path.Combine(directory, "log");
+            Directory.CreateDirectory(folder);
+            string file = Path.Combine(folder, Log.Name);
+            if (File.Exists(file)) File.Delete(file);
+            const string part = "0b9d2c1e-3f4a-4b5c-8d6e-7f8091a2b3c4", fs = "c4b3a291-8f7e-4d6c-9b5a-4e3d2c1b0a9f",
+                         other = "0b9d2c1e-3f4a-4b5c-8d6e-7f8091a2b3c5";
+            string text;
+            try
+            {
+                Log.Open(folder);
+                Log.Drive("A1B2C3D4E5F6");
+                Log.Drive("1000");
+                Log.Line("update: system #2; the storage is " + fs + " (the image names " + part + "); the boot partition is 1A2B-3C4D; " +
+                         "type " + Disks.LinuxType + "; serial A1B2C3D4E5F6; 10000 bytes");
+                Log.Line("disk 3: Windows gives that number to \\\\?\\usbstor#disk&ven_generic&prod_flash_disk&rev_1.00#a1b2c3d4e5f6&0#" +
+                         "{53f56307-b6bf-11d0-94f2-00a0c91efb8b} now; " + part.ToUpperInvariant() + " {" + part + "} " + other +
+                         " 1A2B-3C4D HadesDrives-950551e4-7795-4444-a31d-91365264cad8");
+            }
+            finally { Log.Close(); }
+            text = File.ReadAllText(file);
+            string[] lines = text.Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries);
+            var names = new List<List<string>>();
+            foreach (string line in lines)
+            {
+                var found = new List<string>();
+                foreach (Match m in Regex.Matches(line, "(?:uuid|serial|volume)~[0-9a-f]{8}")) found.Add(m.Value);
+                names.Add(found);
+            }
+            string s = Log.Id("serial", "A1B2C3D4E5F6"), p = Log.Id("uuid", part), f = Log.Id("uuid", fs), o = Log.Id("uuid", other),
+                   v = Log.Id("volume", "1A2B-3C4D");
+            bool ok = lines.Length == 2 && text.IndexOf("a1b2c3d4e5f6", StringComparison.OrdinalIgnoreCase) < 0 &&
+                      text.IndexOf(part, StringComparison.OrdinalIgnoreCase) < 0 && !text.Contains(fs) && !text.Contains(other) &&
+                      !text.Contains("1A2B-3C4D") && text.Contains(Disks.LinuxType.Trim('{', '}')) && text.Contains("10000 bytes") &&
+                      text.Contains("{53f56307-b6bf-11d0-94f2-00a0c91efb8b}") && text.Contains("HadesDrives-950551e4-7795-4444-a31d-91365264cad8") &&
+                      string.Join(" ", names[0]) == string.Join(" ", new[] { f, p, v, s }) &&
+                      string.Join(" ", names[1]) == string.Join(" ", new[] { s, p, p, o, v }) &&
+                      p != o && p != "uuid~" + Sha(Encoding.UTF8.GetBytes("uuid:" + part), 0, ("uuid:" + part).Length).Substring(0, 8);
+            Check("the log names a disk, its partitions and file systems by names of this run (kind~...): no serial number, GUID, " +
+                  "UUID nor FAT serial in it, also inside a path of Windows, the same name for the same one in every line and in any " +
+                  "case, another for another; the types of partitions and the vendors of EFI variables as they are", ok);
         }
 
         // The image that the person chose is held from then on (ImageFile): no program can write it, rename it or delete it,

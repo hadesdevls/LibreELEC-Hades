@@ -215,14 +215,100 @@ namespace Hades.Installer
             }
         }
 
+#if HADES_TESTS
+        // Tests only: the log closed again (Line writes nothing until it is opened again)
+        public static void Close()
+        {
+            lock (gate)
+            {
+                if (file != null) file.Dispose();
+                file = null;
+                path = null;
+            }
+        }
+#endif
+
         // the folder of the log, once it is open (null before): notes of this program go next to it
         public static string Folder { get { return path == null ? null : Path.GetDirectoryName(path); } }
 
         // the log itself, once it is open (null before), for a sentence that says that the log says why
         public static string Where { get { return path; } }
 
+        // What identifies a disk is not written to the log as it is (a log is what a person passes on to report a problem): each
+        // GUID or UUID (of a partition, of a partition table, of a file system), each serial number of a FAT volume (XXXX-XXXX)
+        // and each serial number of a disk that was listed (Drive) becomes a name of its own for this run of the program,
+        // kind~xxxxxxxx: HMAC-SHA-256 under a key that this run makes and never writes, the same name in every line of the run.
+        // The log still tells which disk and which partition each line is about, and the same one from line to line, and says
+        // nothing that identifies the disks of this PC to whoever reads it, nor lets a known serial number be found in it. The
+        // well-known GUIDs (the types of partitions, the vendors of EFI variables) stay as they are. (The installer for Linux
+        // does the same: log_private.)
+        static readonly byte[] key = NewKey();
+        static readonly Dictionary<string, string> drives = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        static readonly System.Text.RegularExpressions.Regex uuid = new System.Text.RegularExpressions.Regex(
+            "(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![0-9A-Fa-f])");
+        static readonly System.Text.RegularExpressions.Regex volumeSerial = new System.Text.RegularExpressions.Regex(
+            "(?<![0-9A-Fa-f-])[0-9A-F]{4}-[0-9A-F]{4}(?![0-9A-Fa-f-])");
+        public static readonly string[] Known = {
+            "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", // the type of an EFI system partition
+            "0fc63daf-8483-4772-8e79-3d69d8477de4", // the type of a Linux partition
+            "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", // the type of a partition of data of Windows
+            "e3c9e316-0b5c-4db8-817d-f92df00215ae", // the type of the reserved partition of Windows
+            "8be4df61-93ca-11d2-aa0d-00e098032b8c", // the vendor of the global EFI variables
+            "d719b2cb-3d3a-4596-a3bc-dad00e67656f", // the vendor of db and dbx
+            "605dab50-e046-4300-abb6-3dd810dd8b23", // the vendor of the variables of shim
+            "950551e4-7795-4444-a31d-91365264cad8", // the vendor of HadesDrives
+            "a5c059a1-94e4-4aa7-87b5-ab155c2bf072", // the type of an X.509 certificate in an EFI signature list
+            "19ce8206-23bb-420c-8598-a7748366a9f1", // the extension of the certificates of Hades
+            "53f56307-b6bf-11d0-94f2-00a0c91efb8b"  // the class of the disks of Windows
+        };
+
+        static byte[] NewKey()
+        {
+            var k = new byte[32];
+            using (var random = System.Security.Cryptography.RandomNumberGenerator.Create()) random.GetBytes(k);
+            return k;
+        }
+
+        // The name in the log of the identifier value, of a kind ("uuid", "serial", "volume", "table"): the same for this run.
+        public static string Id(string kind, string value)
+        {
+            if (string.IsNullOrEmpty(value)) return value;
+            using (var h = new System.Security.Cryptography.HMACSHA256(key))
+                return kind + "~" + Words.Hex(h.ComputeHash(Encoding.UTF8.GetBytes(kind + ":" + value))).Substring(0, 8);
+        }
+
+        // The serial number of a disk that was listed: wherever a line of the log has it (also inside a path of Windows that
+        // names the disk; not inside a longer word or number), its name of this run is written instead.
+        public static void Drive(string serial)
+        {
+            serial = (serial ?? "").Trim();
+            if (serial.Length < 4) return;
+            lock (gate)
+                if (!drives.ContainsKey(serial)) drives[serial] = Id("serial", serial);
+        }
+
+        // text with what identifies a disk in it replaced by its name of this run (Id)
+        public static string Private(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            var words = new List<KeyValuePair<string, string>>();
+            lock (gate) words.AddRange(drives);
+            words.Sort(delegate(KeyValuePair<string, string> a, KeyValuePair<string, string> b) { return b.Key.Length.CompareTo(a.Key.Length); });
+            foreach (KeyValuePair<string, string> w in words)
+                text = System.Text.RegularExpressions.Regex.Replace(
+                    text, "(?<![0-9A-Za-z])" + System.Text.RegularExpressions.Regex.Escape(w.Key) + "(?![0-9A-Za-z])",
+                    w.Value.Replace("$", "$$"), System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            text = uuid.Replace(text, delegate(System.Text.RegularExpressions.Match m)
+            {
+                string lower = m.Value.ToLowerInvariant();
+                return Array.IndexOf(Known, lower) >= 0 ? m.Value : Id("uuid", lower);
+            });
+            return volumeSerial.Replace(text, delegate(System.Text.RegularExpressions.Match m) { return Id("volume", m.Value); });
+        }
+
         public static void Line(string text)
         {
+            text = Private(text);
             lock (gate)
             {
                 if (file == null) return;
