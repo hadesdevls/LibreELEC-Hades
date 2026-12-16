@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:49:52 +0000
+Subject: [PATCH] [Hades][dvbridge] Compare far-apart picture times without an
+ overflow
+
+dvbridge_fel_take() pairs a base picture with the enhancement pictures
+that wait for it by their times: it skipped a candidate whose time was
+later by more than the slack with "candidate->pts - pts > slack", and
+paired one with "pts - candidate->pts <= slack". Both differences are
+int64_t; for times far apart, which only a crafted stream gives (e.g.
+one near INT64_MAX and one near INT64_MIN), they overflow, which is
+undefined behaviour and, in a build with the undefined-behaviour
+sanitizer that does not recover, an abort.
+
+Take the distance as same_time() does, in uint64_t, as the rest of the
+module already does. For every pair of times whose difference fits in
+an int64_t the result is the same; for the others a later candidate is
+skipped and an earlier one is not paired.
+---
+ tools/dvbridge/dvbridge_fel.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_fel.c b/tools/dvbridge/dvbridge_fel.c
+index 92568ecc1776bc8bed9b2caaeef5a580a4037f34..0a2ddcc5b1f20b7569c2f185cdebd0704bf79239 100644
+--- a/tools/dvbridge/dvbridge_fel.c
++++ b/tools/dvbridge/dvbridge_fel.c
+@@ -1981,11 +1981,13 @@ int dvbridge_fel_take(struct dvbridge_fel *f, int64_t pts, AVFrame **frame)
+     }
+     for (unsigned i = 0; i < f->num_frames;) {
+         AVFrame *candidate = f->frames[i];
+-        if (candidate->pts > pts && candidate->pts - pts > slack) {
++        /* Hades: (the distance of two times as same_time() takes it: a difference of times of a
++         * stream is no int64_t where they are far apart) */
++        if (candidate->pts > pts && !same_time(candidate->pts, pts, slack)) {
+             ++i;
+             continue;
+         }
+-        const bool pair = !ambiguous && (candidate->pts >= pts || pts - candidate->pts <= slack);
++        const bool pair = !ambiguous && (candidate->pts >= pts || same_time(candidate->pts, pts, slack));
+         /* Hades: (its RPU comes with its enhancement picture: own_metadata()) */
+         const int own = pair ? own_find(f, pts, slack) : -1;
+         if (own >= 0 && own_rpu_pending(f, candidate, own))
