@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:59:04 +0000
+Subject: [PATCH] [Hades][FileCache] A cache that is being stopped does not
+ seek its source
+
+StopThread() sets m_bStop and then the seek event, so that a cache
+thread that waits for a seek wakes up. A cache thread that has just
+checked m_bStop at the top of its loop then finds the seek event set
+and seeks its source as for the last seek of the reader: over HTTP, a
+new request, which is closed at once. It happens on a close that falls
+between those two steps, typically while the cache is full and its
+thread goes round the loop every few milliseconds.
+
+The cache thread now leaves its loop when the seek event it finds is
+the one StopThread() sets. No reader waits for that seek: a reader in
+Seek() is released by OnExit(), as before.
+---
+ xbmc/filesystem/FileCache.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index 476331ce6d3bf9591d11d5651d6cd157ea57f67e..a0c7c23c9a9c2d52b68c571a196a918149ee5572 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -395,6 +395,11 @@ void CFileCache::Process()
+     {
+       m_fileSize = m_source->GetLength();
+       seekRequested = m_seekEvent.Wait(0ms);
++      // Hades: StopThread() sets the seek event too, and it may come after the check of m_bStop
++      // above: a cache that is being stopped does not seek its source (over HTTP, a new request
++      // to where the reader last sought, on every close that falls there)
++      if (seekRequested && m_bStop)
++        break; // while (!m_bStop)
+     }
+     else
+     {
