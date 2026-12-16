@@ -7,8 +7,9 @@
 # for the upscaler of such a video (not Kodi's own way of drawing it), only with the composer of ETSI GS CCM 001 (with
 # libplacebo's reshaping its shaders would read the luma of the base layer) and only with the upscalers that the
 # bridge takes for Dolby Vision (dvbridge_upscale_for_dolby_vision()), for a video that counts as animation only with
-# those that it takes for Dolby Vision animation (dvbridge_upscale_for_dolby_vision_animation(): none, as measured on
-# Dolby Vision animation, Sol Levante), and asks again when that changes; the window
+# those that it takes for Dolby Vision animation (dvbridge_upscale_for_dolby_vision_animation(): FSRCNNX x2 16-0-4-1
+# alone, where it is chosen, as measured on Dolby Vision animation, Sol Levante), and asks again when that changes;
+# the window
 # hands the bridge the upscaler of the video for each such picture, turns it off for the rest of the video where a
 # picture was not composed by that composer or its shaders failed, keeps the step-down of the conversion from lowering
 # the fidelity while it draws (its pictures are timed as the upscaler's) and begins the step-down again once it is off.
@@ -77,8 +78,9 @@ need(re.search(r'else if \(WantsDVConversion\(picture\) &&\n\s*KODI::UPSCALER::P
                r'\s*!dvbridge_upscale_for_dolby_vision_animation\(method\)\)\n\s*no = "', wm) is not None,
      'nor, for a video that counts as animation, with one that the bridge does not take for Dolby Vision animation')
 need(re.search(r'static inline bool dvbridge_upscale_for_dolby_vision_animation\(int method\)\n\{\n'
-               r'\s*\(void\)method;\n\s*return false;\n\}', read('tools/dvbridge/dvbridge_upscale.h'))
-     is not None, 'the upscalers for Dolby Vision animation: none, as measured on Dolby Vision animation')
+               r'\s*return method == DVBRIDGE_UPSCALE_FSRCNNX16;\n\}', read('tools/dvbridge/dvbridge_upscale.h'))
+     is not None, 'the upscalers for Dolby Vision animation: FSRCNNX x2 16-0-4-1 alone (where it is chosen), as '
+     'measured on Dolby Vision animation')
 cf = body(lr, 'bool CLinuxRendererGLES::Configure(')
 need('const bool mappedUp = (plain || convert) && WantsMappedUpscale(picture, &upscaleWhy);' in cf and
      re.search(r'dvWindow->TakeUpscaler\([^;]*upscaleWhy, convert\);', cf, re.S) is not None,
