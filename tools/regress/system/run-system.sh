@@ -1,0 +1,125 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# run-system.sh: the making of an image and two services of the system, on the build host, and the judges of the
+# harness itself:
+#   harness    regress_verdict.py --selftest, and rg_fails and rg_none on logs made for them: a mutant held to its own
+#              checks fails on another check, a signal or a sanitizer report, and "passed: 0" is a run of nothing
+#   mkimage    scripts/mkimage (mkimage_test.sh): an image made from stand-ins with the tools of REGRESS_LE_BUILD is whole
+#              and what it says, and a run where a step fails ends with an error and leaves nothing made under the
+#              image's name; the mkimage of REGRESS_SYSTEM_BEFORE must fail exactly the 8 checks of a step that fails
+#   firewall   the firewall of the image (firewall_test.sh): iptables_helper inside the system tree, each mode, a family
+#              whose rules are missing or refused, nothing that loads, and iptables.service before connman.service; the
+#              helper and the unit of REGRESS_SYSTEM_BEFORE must fail exactly those 6 checks
+#   autoshare  the shares that samba-config writes for the drives under /media (../samba/autoshare_test.sh), with the
+#              samba-config of REGRESS_SYSTEM_BEFORE as the reference (the smb.conf of ordinary names the same byte for
+#              byte); and two mutants of the tree's samba-config that must not pass: one that writes nothing, and one
+#              that ends with an error
+# What is tested comes from the tree (REGRESS_LE_REF, by git archive); the tools, from REGRESS_LE_BUILD and the system
+# tree REGRESS_LE_SYSTEM (default: image/system of REGRESS_LE_BUILD), read only. Every mutant's failure is its own: each
+# failed check is one that it takes out (rg_fails with an identity).
+# usage: run-system.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
+# Writes only under $REGRESS_WORK/system.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/../lib/regress.sh"
+rg_init system
+BEFORE=${REGRESS_SYSTEM_BEFORE:-7ec96f132b}
+SYS=${REGRESS_LE_SYSTEM:-${REGRESS_LE_BUILD:-}/image/system}
+
+# before <dest> <path>...: those files of REGRESS_SYSTEM_BEFORE
+before() {
+  local d=$1
+  shift
+  rg_fresh "$d"
+  git -C "$REGRESS_LE_GIT" archive "$BEFORE" "$@" | tar -x -C "$d"
+}
+
+stage_harness() {
+  local L=$RG_W/logs/verdict-selftest.log D=$RG_W/harness v c want got l
+  rg_log "$L" $RG_PY "$RG_LIB/regress_verdict.py" --selftest
+  v=$(rg_pass "$L" '^regress_verdict selftest: [0-9]+ cases, 0 wrong$' '^selftest case')
+  rg_item verdict-selftest "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_fresh "$D"
+  printf '  FAIL 2a its own\n== exit 1 after 0 s\n' > "$D/own.log"
+  printf '  FAIL 1a another\n== exit 1 after 0 s\n' > "$D/other.log"
+  printf '  FAIL 2a its own\n== exit 134 after 0 s\n' > "$D/signal.log"
+  printf '  FAIL 2a its own\nx.c:1:1: runtime error: index out of bounds\n== exit 1 after 0 s\n' > "$D/sanitizer.log"
+  for c in own:PASSED other:FAILED signal:FAILED sanitizer:FAILED; do
+    want=${c#*:} c=${c%%:*}
+    got=$(rg_fails "$D/$c.log" 1 '^  FAIL ' '^  FAIL 2[a-h] ')
+    if [ "$(rg_say "$got")" = "$want" ]; then rg_item rg_fails.$c PASSED "$got"; else rg_item rg_fails.$c FAILED "not $want: $got"; fi
+  done
+  for l in 'none:passed: 0, failed: 0, not run: 0' 'none:0 checks passed' 'ran:passed: 12, failed: 0, not run: 0' \
+           'ran:MKIMAGE: 15 checks passed, 0 failed'; do
+    want=${l%%:*} l=${l#*:}
+    if rg_none "$l"; then got=none; else got=ran; fi
+    c=$(echo "$l" | tr -c 'A-Za-z0-9\n' '-' | cut -c1-24)
+    if [ "$got" = "$want" ]; then rg_item rg_none.$c PASSED "'$l': $got"; else rg_item rg_none.$c FAILED "'$l': $got, not $want"; fi
+  done
+  rg_rm "$D"
+}
+
+stage_mkimage() {
+  local T=$RG_W/mkimage/tree P=$RG_W/mkimage/before L v
+  [ -d "${REGRESS_LE_BUILD:-}/toolchain/bin" ] || { rg_item mkimage FAILED "no build folder (REGRESS_LE_BUILD)"; return 1; }
+  rg_le_tree "$T" scripts/mkimage projects/Generic/config/ovf.template
+  L=$RG_W/logs/mkimage.log
+  rg_log "$L" bash "$HERE/mkimage_test.sh" "$REGRESS_LE_BUILD" "$T/scripts/mkimage" "$T"
+  v=$(rg_pass "$L" '^MKIMAGE: [0-9]+ checks passed, 0 failed$' '^  FAIL ')
+  rg_item mkimage "$(rg_say "$v")" "$(rg_rest "$v")"
+  before "$P" scripts/mkimage || { rg_item mkimage.before FAILED "no scripts/mkimage at $BEFORE"; return 1; }
+  L=$RG_W/logs/mkimage.before.log
+  rg_log "$L" bash "$HERE/mkimage_test.sh" "$REGRESS_LE_BUILD" "$P/scripts/mkimage" "$T"
+  v=$(rg_fails "$L" 8 '^  FAIL ' '^  FAIL 2[a-h] ')
+  rg_item mkimage.before "$(rg_say "$v")" "$(rg_rest "$v") (the mkimage of $BEFORE)"
+  rg_rm "$RG_W/mkimage"
+}
+
+stage_firewall() {
+  local T=$RG_W/firewall/tree P=$RG_W/firewall/before L v I=packages/network/iptables
+  [ -x "$SYS/usr/sbin/xtables-nft-multi" ] || { rg_item firewall FAILED "no iptables in the system tree $SYS"; return 1; }
+  rg_le_tree "$T" $I/scripts/iptables_helper $I/system.d/iptables.service
+  L=$RG_W/logs/firewall.log
+  rg_log "$L" bash "$HERE/firewall_test.sh" "$SYS" "$T/$I/scripts/iptables_helper" "$T/$I/system.d/iptables.service"
+  v=$(rg_pass "$L" '^FIREWALL: [0-9]+ checks passed, 0 failed$' '^  FAIL ')
+  rg_item firewall "$(rg_say "$v")" "$(rg_rest "$v")"
+  before "$P" $I/scripts/iptables_helper $I/system.d/iptables.service ||
+    { rg_item firewall.before FAILED "no iptables_helper at $BEFORE"; return 1; }
+  L=$RG_W/logs/firewall.before.log
+  rg_log "$L" bash "$HERE/firewall_test.sh" "$SYS" "$P/$I/scripts/iptables_helper" "$P/$I/system.d/iptables.service"
+  v=$(rg_fails "$L" 6 '^  FAIL ' '^  FAIL ((custom-v4-only|custom-v6-refused|custom-both-refused|nothing-loads): |the journal says why|iptables\.service is ordered)')
+  rg_item firewall.before "$(rg_say "$v")" "$(rg_rest "$v") (the helper and the unit of $BEFORE)"
+  rg_rm "$RG_W/firewall"
+}
+
+stage_autoshare() {
+  local D=$RG_W/autoshare T=$RG_W/autoshare/tree P=$RG_W/autoshare/before L v S=packages/network/samba/scripts/samba-config
+  local AT=$HERE/../samba/autoshare_test.sh
+  [ -x "$SYS/usr/bin/testparm" ] || { rg_item autoshare FAILED "no testparm in the system tree $SYS"; return 1; }
+  rg_le_tree "$T" $S
+  before "$P" $S || { rg_item autoshare FAILED "no samba-config at $BEFORE"; return 1; }
+  L=$RG_W/logs/autoshare.log
+  rg_log "$L" env WORK="$D/w" bash "$AT" "$SYS" "$T/$S" "$P/$S"
+  v=$(rg_pass "$L" '^VERDICT: PASS$' '^VERDICT: FAIL')
+  rg_item autoshare "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^  ok ' "$L") passes, the reference the samba-config of $BEFORE"
+  # the mutants: one that writes nothing, one that ends with an error after writing all
+  printf '#!/bin/sh\nexit 0\n' > "$D/nothing"
+  sed 's/^exit 0$/exit 1/' "$T/$S" > "$D/fails"
+  if cmp -s "$T/$S" "$D/fails"; then
+    rg_item autoshare.mut.fails FAILED "samba-config has no 'exit 0' line to change"
+  else
+    L=$RG_W/logs/autoshare.mut.fails.log
+    rg_log "$L" env WORK="$D/w" bash "$AT" "$SYS" "$D/fails"
+    v=$(rg_fails "$L" 3 '^  FAIL ' '^  FAIL (plain|names|break): samba-config ended with status 1$')
+    rg_item autoshare.mut.fails "$(rg_say "$v")" "$(rg_rest "$v")"
+  fi
+  L=$RG_W/logs/autoshare.mut.nothing.log
+  rg_log "$L" env WORK="$D/w" bash "$AT" "$SYS" "$D/nothing"
+  v=$(rg_fails "$L" 3 '^  FAIL ' '^  FAIL (plain|names|break): no test-(plain|names|break)\.conf$')
+  rg_item autoshare.mut.nothing "$(rg_say "$v")" "$(rg_rest "$v")"
+  rg_rm "$D"
+}
+
+rg_main "harness mkimage firewall autoshare" "$@"
