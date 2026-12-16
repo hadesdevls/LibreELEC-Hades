@@ -16,8 +16,9 @@ the clock and the console:
   - the code goes only to the console: never an arrow on the standard output or error, nor on what the init keeps;
   - the name of a release is shown without what would act on the screen;
   - the texts: the English of the screen is that of the add-on's en_gb strings.po (#31660 to #31674, #31770 to
-    #31779), and es_es, es_ar and es_mx have each once, with the English as msgid and the same % as the English; every
-    character of each can be shown by the console's font (code page 437); the screen takes the language of Kodi,
+    #31779), and es_es, es_ar, es_mx and every other language that has any of them have each once, with the English
+    as msgid and the same % as the English; every character of each can be shown by the console's font (code page
+    437); the screen takes the language of Kodi,
     English where the language has no text or a text with a wrong %, and never a folder that a crafted language would
     name; the settings that send a person to that screen (#31611, #31623, #31625, #31627, #31631) say what it asks:
     the power button, or the code with the arrows and then OK or Enter, within the seconds that the init gives;
@@ -623,7 +624,13 @@ def strings_and_init(say):
     for n in IDS:
         if len(en.get(n, [])) == 1 and en[n][0][0] != mod.TEXTS[n]:
             print(f'  #{n}: {en[n][0][0]!r}\n   screen: {mod.TEXTS[n]!r}')
-    for lang in SPANISH:
+    # (Spanish always; every other language that has any text of the screen, all of them as Spanish)
+    langs = list(SPANISH) + sorted(
+        d[len('resource.language.'):] for d in os.listdir(LANGUAGES)
+        if d.startswith('resource.language.') and d[len('resource.language.'):] not in SPANISH + ('en_gb',)
+        and set(po(os.path.join(LANGUAGES, d, 'strings.po'))) & set(IDS))
+    print(f'the languages with the texts of the screen: {" ".join(langs)}')
+    for lang in langs:
         tr = po(os.path.join(LANGUAGES, f'resource.language.{lang}', 'strings.po'))
         ok = all(len(tr.get(n, [])) == 1 for n in IDS)
         say(ok, f'{lang}: #31660 to #31674 and #31770 to #31779 once each')

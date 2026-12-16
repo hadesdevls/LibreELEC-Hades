@@ -6,7 +6,8 @@
 # generated pages for other skins in system/hades) and the language files, without Kodi, each check with its other
 # direction (a broken copy of the files must fail it):
 #   pocheck     settings.xml parses; each strings.po is well formed, without a duplicate id, every entry apart from the
-#               next as Kodi reads them; the ids of Hades in Estuary's files in order (po_check.py)
+#               next as Kodi reads them; the ids of Hades in Estuary's files in order; the strings of Hades of every
+#               language with the msgid of en_gb (po_check.py)
 #   picheck     make-playerinfo.py --check (system/hades is what it makes of Estuary's files); validate_skin.py (the
 #               strings in four languages, $VAR/$MAP/includes, the properties read and published, tabs and pages,
 #               no text of the pages that says TV-led in native Dolby Vision Low-Latency, and the row Live bitrate
@@ -49,7 +50,8 @@ PY
 # --------------------------------------------------------------------------------------------------- pocheck
 PO_FILES="system/settings/settings.xml addons/resource.language.en_gb/resources/strings.po
   addons/skin.estuary/language/resource.language.en_gb/strings.po addons/skin.estuary/language/resource.language.es_es/strings.po
-  addons/skin.estuary/language/resource.language.es_ar/strings.po addons/skin.estuary/language/resource.language.es_mx/strings.po"
+  addons/skin.estuary/language/resource.language.es_ar/strings.po addons/skin.estuary/language/resource.language.es_mx/strings.po
+  addons/skin.estuary/language/resource.language.de_de/strings.po"
 # po_mutant <name> <file> <python: the text t of the file changed>: a copy with one fault; po_check.py must fail it
 po_mutant() {
   local d=$RG_W/po-$1 f=$2 r
@@ -82,6 +84,12 @@ stage_pocheck() {
   po_mutant joined addons/skin.estuary/language/resource.language.es_mx/strings.po \
     "j = t.index('msgctxt \"#', t.index('msgctxt \"#') + 1); k = t.rindex('\n\n', 0, j); t = t[:k] + t[k + 1:]" \
     "two entries of es_mx with no empty line between them (Kodi reads them as one)"
+  po_mutant otherlang addons/skin.estuary/language/resource.language.de_de/strings.po \
+    "import re; i = re.search(r'^msgctxt \"#5[0-9]{4}\"\nmsgid \"', t, re.M).end(); t = t[:i] + 'X' + t[i:]" \
+    "a string of Hades in de_de with another msgid than en_gb"
+  po_mutant notinen addons/skin.estuary/language/resource.language.de_de/strings.po \
+    "t = t.rstrip('\\n') + '\\n\\nmsgctxt \"#99999\"\\nmsgid \"Gone\"\\nmsgstr \"Fort\"\\n'" \
+    "a string of Hades in de_de that en_gb does not have"
 }
 
 # --------------------------------------------------------------------------------------------------- picheck
