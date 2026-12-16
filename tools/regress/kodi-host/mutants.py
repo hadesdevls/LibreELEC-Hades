@@ -704,13 +704,15 @@ MUTANTS = [
       [('  m_fadeDepth = m_cachedTransform.depth;\n  // the matrix that Render() draws with was made in Process(), before the depths of this pass\n'
         '  m_fadeMatrix.depth = m_fadeDepth;\n', '  m_fadeDepth = m_cachedTransform.depth;\n')], {'fadelabel': 6}),
     # ---- the settings that change the picture from the film (PictureDefaults.h)
+    # (2.0: 31 with the two checks of the trim pass for an HDR display that a setting at its default fails)
     m('picture-default-counts', PD, [('    if (!v || v->isDefault || (e.value != ANY_VALUE && v->value != e.value))',
                                       '    if (!v || (e.value != ANY_VALUE && v->value != e.value))')],
-      {'picture_defaults': 29}),
+      {'picture_defaults': 31}),
     m('picture-any-value', PD, [('    if (!v || v->isDefault || (e.value != ANY_VALUE && v->value != e.value))',
                                  '    if (!v || v->isDefault)')], {'picture_defaults': 5}),
+    # (2.0: 25 with the trim pass for an HDR display named for HDR10)
     m('picture-scope-ignored', PD, [('    if (!(e.scope & scope))\n      continue;\n', '')],
-      {'picture_defaults': 24}),
+      {'picture_defaults': 25}),
     m('picture-choice-ignored', PD, [('      scope |= DV_NATIVE | (automatic ? MadeDolbyVisionBy(origin) : 0u);',
                                       '      scope |= DV_NATIVE | MadeDolbyVisionBy(origin);')],
       {'picture_defaults': 6}),
@@ -720,6 +722,17 @@ MUTANTS = [
       {'picture_defaults': 25}),
     m('picture-sdr-kept', PD, [('  if (signal == "sdr")\n    return 0;\n', '')], {'picture_defaults': 4}),
     m('picture-line-every-word', PD, [('constexpr size_t LINE_WORDS = 3;', 'constexpr size_t LINE_WORDS = 9;')],
+      {'picture_defaults': 2}),
+    # (2.0) the trim pass by output: the entry of before (the pass for every output, on), which names the pass for SDR
+    # and not the pass for an HDR display turned off; and the pass for an HDR display not named for native Dolby Vision
+    # (Low-Latency, which Hades maps)
+    m('picture-trimpass-before', PD,
+      [('      {"videoscreen.hadesdvtrimpasshdr", DV_NATIVE | DV_HDR10, 0, 54439, "no trims in the mapping"},',
+        '      {"videoscreen.hadesdvtrimpass", DV_HDR10, 1, 54439, "trims in the mapping"},')],
+      {'picture_defaults': 4}),
+    m('picture-trimpasshdr-not-native', PD,
+      [('      {"videoscreen.hadesdvtrimpasshdr", DV_NATIVE | DV_HDR10, 0, 54439, "no trims in the mapping"},',
+        '      {"videoscreen.hadesdvtrimpasshdr", DV_HDR10, 0, 54439, "no trims in the mapping"},')],
       {'picture_defaults': 2}),
     # ---- the pictures left out before the first one of a video is shown (StartSkips.h, 1.2.3)
     m('startskips-counted-as-skipped', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',

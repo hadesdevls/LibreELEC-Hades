@@ -47,6 +47,8 @@ static Kodi Defaults()
          {"videoscreen.hadesdvllblackedid", {1, 1}}, {"videoscreen.hadeshdrdepth", {0, 0}},
          {"videoscreen.hadesmaxbpc", {0, 0}},        {"videoscreen.hadeshdr420", {0, 0}},
          {"videoscreen.hadesdvhdr10map", {0, 0}},    {"videoscreen.hadesdvtrimpass", {0, 0}},
+         // (2.0: the trim pass for an HDR display, on by default; the boolean before it is the pass for SDR)
+         {"videoscreen.hadesdvtrimpasshdr", {1, 1}},
          {"videoscreen.hadeshdr10adapt", {0, 0}},    {"videoscreen.hadeshdr10scenes", {1, 1}},
          {"videoscreen.hadeshdr10brightness", {0, 0}}, {"videoscreen.hadeshdr10highlights", {0, 0}},
          {"videoscreen.hadeshdr10specks", {0, 0}},
@@ -198,6 +200,22 @@ int main()
     k = Defaults();
     k.s["videoscreen.hadeshdr10brightness"].first = 1;
     expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "brightness changed", "highlights first: the brightness changed");
+  }
+
+  // (2.0) the trim pass where Hades maps Dolby Vision to an HDR display, on by default: turned off, it is named for
+  // Dolby Vision as HDR10 and for native Dolby Vision (Low-Latency, which Hades maps), never for HDR10 or HLG; the pass
+  // for SDR is not one of these settings (those of SDR output are not)
+  {
+    Kodi k = Defaults();
+    k.s["videoscreen.hadesdvtrimpass"].first = 1;
+    expect(ChangedFor(ANY_HDR, read(k)).empty(), "the trim pass for SDR on: not named");
+    k = Defaults();
+    k.s["videoscreen.hadesdvtrimpasshdr"].first = 0;
+    expect(Line(ChangedFor(DV_HDR10, read(k)), nullptr) == "no trims in the mapping",
+           "the trim pass for an HDR display off: named for Dolby Vision as HDR10");
+    expect(Line(ChangedFor(DV_NATIVE, read(k)), nullptr) == "no trims in the mapping",
+           "... and for native Dolby Vision (Low-Latency)");
+    expect(ChangedFor(HDR10 | HLG, read(k)).empty(), "... not for HDR10 or HLG");
   }
 
   // the video's own choice of its output ("HDR output (this video)") overrides the settings: a setting
