@@ -8,7 +8,8 @@
 # Refused: a key that is missing, malformed or without a proof that holds; the same key twice; a key of
 # <test keys> (keys whose private half anyone can make: the tests use them).
 # With <pinned> (the two key lines that the publisher pinned when the keys came in, kept outside the tree), the two
-# keys have to be exactly those, in their order: a change of the keys in the tree alone stops the build.
+# keys have to be exactly those, in their order: a change of the keys in the tree alone stops the build. (Its lines
+# "root ed25519 <key>" are the root keys, which check-roots.sh compares.)
 # Usage: check-keys.sh <keys> <test keys> [<pinned>]   (OPENSSL: the openssl that checks the proofs, 3.0 or newer)
 set -u
 K=${1:-}
@@ -58,7 +59,7 @@ for n in 1 2; do
 done
 if [ -n "$PIN" ]; then
   [ -f "$PIN" ] || fail "no pinned keys ($PIN)"
-  [ "$(printf '%s' "$lines_found")" = "$(grep -v -E '^[[:space:]]*(#|$)' "$PIN")" ] ||
+  [ "$(printf '%s' "$lines_found")" = "$(grep -v -E '^[[:space:]]*(#|$)' "$PIN" | grep -v -E '^root[[:space:]]')" ] ||
     fail "the keys of the tree are not the pinned ones of $PIN (both, in their order): a key changed in the tree alone is never trusted"
   echo "check-keys: the two keys are the pinned ones"
 fi
