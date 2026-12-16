@@ -19,6 +19,9 @@
 #             asked for never given: DisplayLutLoader.h, with address and undefined, and with thread sanitizers), and
 #             in the source what no host test runs (lut_src_check.py: no file read on the render thread, the bridges
 #             let go first, Kodi's renderer putting the table on the GPU a part a frame with no copy, "loading"),
+#             mmr_table_choice_test.cpp (where the composer of native Dolby Vision maps the chroma by MMR with a
+#             table: as advancedsettings.xml says, else where the GPU's compiler makes that program the lighter one,
+#             DVMmrTableChoice.h, and in the source),
 #             exact_rate_test.cpp (a mode at the video's rate at another size of the display, without a whitelist
 #             of the user: ExactRateElsewhere.h), video_size_test.cpp ("Adjust display resolution": the mode of the
 #             video's size at the refresh rate Kodi chose, VideoSizeMode.h), content_type_test.cpp (the content
@@ -1013,6 +1016,8 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|content_type) $CXX ${WERR:-} -Wshadow $SAN -I $X $H/${t}_test.cpp -o $D/t ;;
       display_lut_loader) $CXX ${WERR:-} -Wshadow $SAN -pthread -I $X $H/display_lut_loader_test.cpp -o $D/t ;;
       display_lut_loader-tsan) $CXX ${WERR:-} -Wshadow -fsanitize=thread -pthread -I $X $H/display_lut_loader_test.cpp -o $D/t ;;
+      # (2.0: the MMR table of the composer where the GPU's compiler makes its program the lighter one; with the source)
+      mmr_table_choice) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $H/mmr_table_choice_test.cpp -o $D/t ;;
       lut_src) cp $H/lut_src_check.py $D/t ;;
       content_type-old-rule) $CXX $SAN -DOLD_RULE -I $X $H/content_type_test.cpp -o $D/t ;;
       # (1.3: the primaries and the matrix of PQ or HLG that does not say them, utils/HdrColour.h; the rule before must
@@ -1358,7 +1363,7 @@ pass_re() {
     settings_resize*) echo '^[1-9][0-9]* checks, 0 failed' ;;
     resinplace) echo '^RES-IN-PLACE PASSED$' ;;
     vrr|vrr_gui|vrr_video|display_modes|display_lut|exact_rate|video_size|picture_timing|content_type|hdr_colour|buffer_wait|live_bitrate|disp_loss_order) echo '^PASSED$' ;;
-    display_lut_loader|display_lut_loader-tsan) echo '^PASSED$' ;;
+    display_lut_loader|display_lut_loader-tsan|mmr_table_choice) echo '^PASSED$' ;;
     lut_src) echo '^LUT-SRC PASSED$' ;;
     info_refresh_src) echo '^INFO-REFRESH-SRC PASSED$' ;;
     keymap_check) echo '^KEYMAP-CHECK PASSED$' ;;
@@ -1520,7 +1525,8 @@ echo "Kodi tree: $KT ($(rg_kodi_commit 2> /dev/null | cut -c1-12))"
 
 stage_existing() {
   check settings_resize vrr settings_resize-tsan vrr_gui vrr_video vrr_pacer display_modes display_lut exact_rate video_size     picture_timing \
-    content_type display_lut_loader display_lut_loader-tsan lut_src hdr_colour buffer_wait live_bitrate disp_loss_order
+    content_type display_lut_loader display_lut_loader-tsan mmr_table_choice lut_src hdr_colour buffer_wait live_bitrate \
+    disp_loss_order
   must_fail settings_resize-DOLD_RULE 11
   must_fail settings_resize-DIS_PLAYING_RULE 3
   must_fail settings_resize-DNO_SIGNAL 11
@@ -1535,7 +1541,7 @@ stage_existing() {
   # (the rule before: the window never started again; 3 of its 7 checks and the verdict line)
   must_fail live_bitrate-old-rule 4
   mutants settings_resize vrr vrr_gui vrr_video display_modes display_lut exact_rate video_size picture_timing content_type \
-    display_lut_loader lut_src
+    display_lut_loader mmr_table_choice lut_src
   mutants_clean
 }
 stage_policy() {
