@@ -30,18 +30,76 @@ LibreELEC Hades is a build of [LibreELEC](https://libreelec.tv) for 64-bit PCs. 
   <br><sub>The player information (press O): Kodi's own rendering of the page, in a virtual machine, with the values of a Dolby Vision profile 7 film with Dolby TrueHD Atmos on an LG C5 filled in.</sub>
 </p>
 
+**Seen on video:** [Lon.TV tried LibreELEC Hades](https://www.youtube.com/watch?v=l3ZxRpUobhc) on two PCs, with Dolby Vision FEL, Dolby TrueHD Atmos and DTS:X.
+
 ## What it does
 
-- **Native Dolby Vision over HDMI.** Each picture is rebuilt as the Dolby Vision specification defines it, the full enhancement layer of profile 7 included, and sent with the metadata of every frame; the TV does its own Dolby Vision processing, as with a certified player. Profiles 5, 7 and 8.1, on NVIDIA, AMD and Intel graphics, also through a passive DisplayPort adapter and through DisplayPort to HDMI converters that leave the picture untouched. Where Dolby Vision cannot go out natively, it plays as HDR10, as Low-Latency for a TV input in game mode, or as SDR, and the player information says why in one sentence.
-- **HDR as it should be sent.** HDR10+ with the metadata of each frame, HLG, and HDR at 10 or 12 bits where an HDMI 2.0 link would carry RGB at 8. For projectors and displays that map HDR poorly, HDR10, HDR10+ and Dolby Vision can be mapped to the display by LibreELEC Hades; a display without HDR gets HDR mapped to SDR with the reference method of ITU-R BT.2390.
-- **The picture.** Truer color edges and smooth gradients in what Kodi draws, upscalers for videos smaller than the screen (RAVU, FSRCNNX, AiUpscale, and ArtCNN and ACNet for animation), a 3D LUT for each display, test patterns, picture profiles and a video analyzer for experts, and the frame of a film saved alone.
-- **Sound.** Dolby TrueHD and Dolby Digital Plus with Atmos, and DTS-HD, passed to your receiver untouched; a plan of the speakers that get sound; and Bluetooth headphones in aptX, aptX HD or LDAC.
-- **3D.** Blu-ray 3D (MVC) and MV-HEVC in frame packing, side by side or top and bottom, with subtitles and menus placed in front of the picture, on 3D TVs, passive 3D TVs and AR glasses.
-- **A home cinema.** Filmmaker Mode by itself, a projector whose lens memory and picture mode follow the film, the refresh rate of each video, and subtitles kept out of the picture of a wide film.
-- **Made for a PC that also runs Windows.** Safe defaults: the internal disks hidden, file sharing with a password, updates signed by LibreELEC Hades only, and, since 2.0, a system sealed while it runs, so that nothing on it, root and add-ons included, can change how the computer starts. Secure Boot if you want it.
-- **Easy to set up and to check.** *Your display* asks at the first start only what your display cannot say of itself, *Check this setup* plays test pictures and sounds and says what reached the TV, and one button makes a diagnostic report.
+LibreELEC Hades keeps everything LibreELEC does and adds what a home cinema asks of a PC. This is an overview; **[Extras of Hades](docs/features.md) explains every feature, one by one, with the setting that controls it.**
 
-[Extras of Hades](docs/features.md) explains each of these in plain words, with the setting that controls it, and the [changelog](CHANGELOG.md) says what each version brought.
+### Dolby Vision
+
+- **Native Dolby Vision over HDMI.** Each picture is rebuilt as the Dolby Vision specification defines it, the full enhancement layer of profile 7 included, and sent with the metadata of every frame; the TV does its own Dolby Vision processing, as with a certified player. Profiles 5, 7 and 8.1, on NVIDIA, AMD and Intel graphics, also through a passive DisplayPort adapter and through DisplayPort to HDMI converters that leave the picture untouched.
+- **For every kind of TV input:** Low-Latency Dolby Vision for an input in game mode, the older signaling that some TVs of 2016 ask for, and Dolby Vision for the menus, so the TV does not switch its picture mode when a film starts or ends.
+- **Where Dolby Vision cannot go out natively,** it plays as HDR10 rebuilt from the Dolby Vision data, or as SDR, and the player information says why in one sentence.
+- **HDR10, HDR10+ and HLG as Dolby Vision,** if you choose, for a TV without HDR10+ or whose Dolby Vision picture you prefer.
+- **The light of a whole film** drawn as a graph, and **picture profiles** that give some films settings of their own.
+
+### HDR and the picture
+
+- **HDR as it should be sent:** HDR10+ with the metadata of each frame, HLG, and HDR at 10 or 12 bits where an HDMI 2.0 link would carry RGB at 8.
+- **For projectors and displays that map HDR poorly,** LibreELEC Hades maps HDR10, HDR10+ and Dolby Vision to the peak, the colors and the black of your display, Dolby Vision with the studio's trims. A display without HDR gets HDR mapped to SDR with the reference method of ITU-R BT.2390.
+- **Upscalers** for videos smaller than the screen: RAVU, FSRCNNX and AiUpscale, and ArtCNN and ACNet for animation.
+- **Sharper color edges and smooth gradients** in what Kodi draws: the color of the video is put where the video places it, and fades show no steps.
+- **Calibration:** a 3D LUT for each display (from Calman, ColourSpace, DisplayCAL or madVR), test patterns in SDR, HDR10 and Dolby Vision that play the way your films do, and a video analyzer with a histogram, waveforms and the colors on the CIE chart.
+- **The frame of a film saved alone,** without menus or subtitles, and **HDR photos** shown in HDR.
+
+### Motion and timing
+
+- **The refresh rate of each video:** progressive video at its exact rate (25 fps at 25 Hz, 29.97 fps at 29.97 Hz), and Dolby Vision never changes it. On a display with variable refresh rate (VRR), an SDR or HDR10 video can play at its own rate without a change of mode.
+- **Picture in step with its sound:** each frame is measured as it reaches the screen and shown with its sound.
+- **Filmmaker Mode by itself:** the TV is told that a film is a film, so a TV with an automatic Filmmaker Mode switches to it.
+- **DVDs and films stored as interlaced video** play at the rate of the film, each picture once.
+
+### Sound
+
+- **Dolby TrueHD and Dolby Digital Plus with Atmos, and DTS-HD, passed to your receiver untouched,** and kept through a pause and a seek.
+- **A plan of your speakers** in the player information: which ones get sound, and what your receiver declares.
+- **Passthrough, proposed:** LibreELEC Hades asks once whether to play test chimes in the formats that your receiver declares, and switches on only those you hear.
+- **Bluetooth headphones and speakers in aptX, aptX HD or LDAC.**
+- **Surround on a TV that takes only stereo PCM,** encoded to Dolby Digital Plus 5.1 where the TV takes Dolby Digital.
+
+### 3D
+
+- **Blu-ray 3D (MVC) and MV-HEVC,** the spatial videos of an iPhone or a Vision Pro and Dolby Vision 3D films (profile 20) included, in frame packing, side by side or top and bottom, on 3D TVs and projectors, passive 3D TVs and AR glasses, with subtitles and menus placed in front of the picture.
+
+### Subtitles, discs and streams
+
+- **Subtitles out of the picture:** in the black bar under a wide film, kept where you move them, and matched to the speech when a subtitle file was made for another release.
+- **Picture subtitles** (PGS, VobSub) dimmed where they are too bright, made for HDR or SDR as the film is, resized, and placed where text subtitles go.
+- **Blu-ray Java menus** with nothing to install, in a service apart from Kodi, and BD-Live with a space of its own.
+- **Streams:** a network that stops for a while no longer ends the film; the settings of a film (its tracks, delays and zoom) come back when it plays from another source; and the variety of a language that you prefer plays first (Spanish of Spain or of Latin America, and the same for Portuguese, French and Chinese).
+
+### A home cinema
+
+- **A projector on your network** (JVC, Sony or Epson): its lens memory follows the shape of the picture, its picture mode follows the kind of signal, and the player controls stay inside the picture of a scope film.
+
+### Safe on a PC that also runs Windows
+
+- **Safe defaults:** the internal disks hidden when it runs from USB, file sharing off until you turn it on and then with a password, SSH that takes only keys while root has its default password, and updates only from LibreELEC Hades, signed. Each one can be turned back on.
+- **Sealed while it runs:** until a restart, nothing on the system, root and add-ons included, can change how the computer starts, the system disk or the firmware of its devices.
+- **Installers for Windows and for Linux** that list only the drives they may write, ask you to type a confirmation, and read back what they wrote. Secure Boot if you want it.
+- **Windows keeps its clock:** LibreELEC Hades never writes the clock of the PC.
+- **Kodi starts on the TV,** on a PC with several graphics chips or a laptop.
+
+### Easy to set up and to check
+
+- **Your display** asks at the first start only what your display cannot say of itself.
+- **The player information** (press O) says in one sentence whether the video plays as intended and, if not, why and what to do.
+- **Check this setup** plays test pictures and sounds, asks what you saw or heard, and switches on the sound formats that you heard.
+- **One button makes a diagnostic report,** filtered of what is private, and *Share my results* makes one line to paste in the forum.
+- **For skins and add-ons:** what a video is and what goes out to the display is published for skins, and the Dolby Vision and HDR data of the picture for add-ons.
+
+> **See everything it does:** [Extras of Hades](docs/features.md) explains each feature in plain words, with the setting that controls it, and the [changelog](CHANGELOG.md) says what each version brought.
 
 ## What you need
 

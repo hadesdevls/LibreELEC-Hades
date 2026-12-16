@@ -147,7 +147,7 @@ Nothing here replaces anything that LibreELEC does. Without a Dolby Vision TV, m
 
 **Where.** All at Expert level. The [settings guide](settings.md#for-projectors-and-displays-that-map-hdr-poorly) has a short section for projectors.
 
-**Trims.** Where Hades maps the picture to the display, *Dolby Vision: apply the trims when adjusting to your display* (Expert, off) applies the colorist's trims made for your display's peak, in the only way the standards publish. Measured against a studio's own version of a film for a 1000-nit display, that way made the shadows much darker than the studio did, so it is off. Native Dolby Vision is not affected: the TV applies the trims itself.
+**Trims.** Where Hades maps Dolby Vision to an HDR display itself (shown as HDR10 adjusted to the display, or in Low-Latency), it applies the colorist's trims made for your display's peak, the way a licensed Dolby Vision player applies them, as measured on one: compared with a studio's own HDR10 version of a film, they brought the picture closer (*Dolby Vision: apply the trims when adjusting to an HDR display*, Expert, on by default). Where Hades converts Dolby Vision to SDR, the trims for SDR are off by default, because there they took the darkest parts further away from the studios' own SDR versions (*Dolby Vision: apply the trims when converting to SDR*, Expert). Neither applies while *Dolby Vision: ignore the studio's fine-tuning (trims)* is on. Native Dolby Vision is not affected: the TV applies the trims itself.
 
 ### Projector control over the network
 
