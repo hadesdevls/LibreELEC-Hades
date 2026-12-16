@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2025-present Team LibreELEC (https://libreelec.tv)
@@ -6,6 +6,7 @@
 import lzma
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -13,6 +14,10 @@ import time
 import zlib
 
 from concurrent.futures import ThreadPoolExecutor
+
+# Hades: the Python of the system, isolated (-I, on the first line): no PYTHON* variable, no folder of the user (root's
+# is in /storage, which programs of the system write) and not the folder of this script on its path; the settings
+# add-on's library is put on it by name (keep_settings_of_now)
 
 
 BACKUP_DIR = "/storage/.restore"
@@ -24,6 +29,7 @@ HADES_LIB = "/usr/share/kodi/addons/service.libreelec.settings/resources/lib"
 # Hades: what a backup is restored into, where the list of what a backup has that the restore does not write is kept
 # (the folder of the backups, which System > Backup > Restore shows), and how much of that list the screen shows
 STORAGE = "/storage"
+ROOT = "/"
 REFUSED_DIR = "/storage/backup"
 REFUSED_SHOWN = 20
 # Hades: what reading or unpacking a backup can end in (tarfile, the decompressors, the file system)
@@ -82,6 +88,37 @@ def through_link(path, links):
     return False
 
 
+def link_on_storage(path, whole, purged=()):
+    # Hades: the first name of path below /storage (path itself too, when whole) that is a symbolic link on the storage
+    # now, which writing path would go through: anything that a program put there could lead the restore to write
+    # where the backup does not say, in the storage or out of it. None when there is none; names below one that is not
+    # there are not looked at (nothing is there to go through), and neither are the folders of purged, which the
+    # restore removes, with what is in them, before it writes anything.
+    if any(path == folder or path.startswith(folder + "/") for folder in purged):
+        return None
+    names = path[len(STORAGE) + 1:].split("/") if path.startswith(STORAGE + "/") else []
+    at = STORAGE
+    for name in names if whole else names[:-1]:
+        at = f"{at}/{name}"
+        try:
+            if stat.S_ISLNK(os.lstat(os.path.join(ROOT, at.lstrip("/"))).st_mode):
+                return at
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+    return None
+
+
+def storage_link(member, purged=()):
+    # Hades: the symbolic link of the storage that extracting member would go through (link_on_storage), or None: the
+    # folders above its name; its name too, but for a symbolic link (which the extraction puts in the place of what is
+    # there); and for a hard link, its target as well, which os.link follows.
+    path = archive_path(member.name)
+    found = link_on_storage(path, not member.issym(), purged)
+    if found is None and member.islnk():
+        found = link_on_storage(archive_path(member.linkname), True, purged)
+    return found
+
+
 def refused_entries(file_path):
     # Hades: the backup read through before anything is changed, and what of it the restore does not write, as
     # {name: why}; None when it cannot be read through. LibreELEC's backup (System > Backup: tar_add_folder, which adds
@@ -91,6 +128,10 @@ def refused_entries(file_path):
     # links and what they point at, special files, modes and owners. What another backup could hold is not written:
     # an entry outside /storage (a name with "..", or a path of the system), one below a symbolic link of the backup
     # itself (which could lead anywhere), and a hard link to a file outside /storage or through such a link.
+    # Hades: and what would be written through a symbolic link: an entry other than a symbolic link at the name of a
+    # symbolic link of the backup, and an entry that a symbolic link of the storage of now would lead elsewhere
+    # (storage_link: the folders that the restore removes first are not looked at), so that the restore writes only
+    # where the backup says.
     try:
         with tarfile.open(file_path, "r:*") as tarball:
             members = tarball.getmembers()
@@ -112,6 +153,10 @@ def refused_entries(file_path):
             why = f"a hard link to {member.linkname!r}, outside /storage"
         elif member.islnk() and (target in links or through_link(target, links)):
             why = f"a hard link to {member.linkname!r}, through a symbolic link of the backup"
+        elif not member.issym() and path in links:
+            why = "at the name of a symbolic link of the backup"
+        elif storage_link(member, PURGE_DIRS) is not None:
+            why = f"through the symbolic link {storage_link(member, PURGE_DIRS)!r} of the storage"
         else:
             continue
         refused[member.name] = why
@@ -121,7 +166,8 @@ def refused_entries(file_path):
 def report_refused(file_path, refused):
     # Hades: said on the screen of the restore, and kept in the folder of the backups (names as Python writes them, so
     # that no character of a name acts on the screen)
-    print("This backup has entries that a backup of LibreELEC never has, and is not restored:")
+    print("This backup is not restored: it has entries that a backup of LibreELEC never has, or that would be written "
+          "through a symbolic link:")
     for name, why in list(refused.items())[:REFUSED_SHOWN]:
         print(f"  {name!r}: {why}")
     if len(refused) > REFUSED_SHOWN:
@@ -131,7 +177,7 @@ def report_refused(file_path, refused):
         os.makedirs(REFUSED_DIR, exist_ok=True)
         with open(report, "w") as out:
             out.write(f"{os.path.basename(file_path)} was not restored, and nothing was changed: it has entries that a "
-                      "backup of LibreELEC never has.\n")
+                      "backup of LibreELEC never has, or that would be written through a symbolic link.\n")
             for name, why in refused.items():
                 out.write(f"{name!r}: {why}\n")
         print(f"The list: {report}")
@@ -139,11 +185,29 @@ def report_refused(file_path, refused):
         print(f"Error: Unable to keep the list in {REFUSED_DIR}: {err}")
 
 
+class StorageLink(tarfile.FilterError):
+    pass
+
+
+def as_restored(member, dest_path):
+    # Hades: each entry as the restore always wrote it (fully_trusted: modes, owners, special files, links that point
+    # anywhere), below ROOT under its name as archive_path gives it, and checked again just before it is written: an
+    # entry that a symbolic link of the storage would now lead elsewhere ends the extraction (refused_entries said
+    # there was none before anything was changed)
+    found = storage_link(member)
+    if found is not None:
+        raise StorageLink(f"{member.name!r} would be written through the symbolic link {found!r}")
+    changes = {"name": archive_path(member.name).lstrip("/")}
+    if member.islnk():
+        changes["linkname"] = archive_path(member.linkname).lstrip("/")
+    return tarfile.fully_trusted_filter(member.replace(**changes, deep=False), dest_path)
+
+
 def extract_backup(file_path):
     try:
         print(f"Extracting file: {file_path}")
         with tarfile.open(file_path, "r:*") as tarball:
-            tarball.extractall(filter="fully_trusted")
+            tarball.extractall(path=ROOT, filter=as_restored)
         print("Extraction successful.")
         return True
     except tarfile.ReadError:
