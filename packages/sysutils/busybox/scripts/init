@@ -2283,10 +2283,15 @@ hades_sb_proof() {
 # not go back from the copy becomes the copy; otherwise the copy is put back in the storage, and the update is checked
 # with it. So a program that writes the storage cannot have this system trust keys that the channel did not give it,
 # nor trust less than the channel last said. Said in the kernel log, on a line that starts with "hades-update:".
+# What the client reads and gives (the copy of the anchor, a new one) is in memory, its /tmp for that call: nothing
+# that a program left in the storage stands in for them. A new anchor is said to be in the boot partition only once it
+# is read back from there. Where the two cannot be made to agree in this start (a copy that cannot be read, a client
+# that fails, as where the policy cannot be put back), HADES_UPDATE_UNSURE says why, and no update is installed in this
+# start (hades_update_gate): it waits in the update folder.
 HADES_UPDATE_ANCHOR=/flash/hades-update-anchor.json
+HADES_UPDATE_UNSURE=""
 hades_update_anchor() {
-  local kept="$HADES_UPDATE_TRUST/policy.json" in="$HADES_UPDATE_TRUST/.anchor-in" out="$HADES_UPDATE_TRUST/.anchor-out"
-  local log=/tmp/hades-anchor.log q
+  local kept="$HADES_UPDATE_TRUST/policy.json" dir=/tmp/hades-anchor log=/tmp/hades-anchor.log q w sum said
   [ "$LIVE" = "yes" ] && return 0
   [ -n "$disk" ] || return 0
   # (a link in the place of the folder would have the client read another policy: moved aside, and the policy put back
@@ -2296,7 +2301,8 @@ hades_update_anchor() {
     if mv "$HADES_UPDATE_TRUST" "$q"; then
       hades_update_say "the trust of the updates ($HADES_UPDATE_TRUST) was a link: moved aside to $q; the policy is taken from the boot partition"
     else
-      hades_update_say "the trust of the updates ($HADES_UPDATE_TRUST) is a link that cannot be moved aside: the updates are not checked against it"
+      HADES_UPDATE_UNSURE="the trust of the updates is a link that cannot be moved aside"
+      hades_update_say "the trust of the updates ($HADES_UPDATE_TRUST) is a link that cannot be moved aside: no update is installed while it is"
       return 0
     fi
   fi
@@ -2305,22 +2311,40 @@ hades_update_anchor() {
   if [ -f "$kept" ] && [ -f "$HADES_UPDATE_ANCHOR" ] && [ "$(md5sum <"$kept")" = "$(md5sum <"$HADES_UPDATE_ANCHOR")" ]; then
     return 0
   fi
-  ( umask 077 && mkdir -p "$HADES_UPDATE_TRUST" ) || return 0
-  rm -f "$in" "$out" "$log"
-  [ -f "$HADES_UPDATE_ANCHOR" ] && cp "$HADES_UPDATE_ANCHOR" "$in"
-  # (the storage is the same in the system that runs: the same paths)
-  hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" anchor "$in" "$out"
-  if [ -f "$out" ]; then
+  rm -rf "$dir"
+  rm -f "$log"
+  if ! ( umask 077 && mkdir -p "$HADES_UPDATE_TRUST" ) || ! mkdir -m 0700 "$dir"; then
+    HADES_UPDATE_UNSURE="the trust of the updates could not be checked against its copy in the boot partition (a folder could not be made)"
+  elif [ -f "$HADES_UPDATE_ANCHOR" ] &&
+       ! { cp "$HADES_UPDATE_ANCHOR" "$dir/anchor-in" && [ "$(md5sum <"$dir/anchor-in")" = "$(md5sum <"$HADES_UPDATE_ANCHOR")" ]; }; then
+    HADES_UPDATE_UNSURE="the copy of the trust of the updates in the boot partition could not be read"
+  else
+    # (the storage is the same in the system that runs: the same paths)
+    w=$HADES_SB_WORK
+    HADES_SB_WORK=$dir
+    hades_in_sysroot "$log" /usr/bin/python3 -I "$HADES_UPDATE_CLIENT" anchor /tmp/anchor-in /tmp/anchor-out ||
+      HADES_UPDATE_UNSURE="the trust of the updates could not be checked against its copy in the boot partition"
+    HADES_SB_WORK=$w
+  fi
+  said=$(tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //')
+  if [ -z "$HADES_UPDATE_UNSURE" ] && [ -f "$dir/anchor-out" ]; then
+    sum=$(md5sum <"$dir/anchor-out" | awk '{ print $1 }')
     if mount -o remount,rw /flash; then
-      cp "$out" "$HADES_UPDATE_ANCHOR.new" && sync && mv -f "$HADES_UPDATE_ANCHOR.new" "$HADES_UPDATE_ANCHOR"
+      cp "$dir/anchor-out" "$HADES_UPDATE_ANCHOR.new" && sync && mv -f "$HADES_UPDATE_ANCHOR.new" "$HADES_UPDATE_ANCHOR"
       rm -f "$HADES_UPDATE_ANCHOR.new"
       sync
       mount -o remount,ro /flash
     fi
+    [ "$(hades_md5_of "$HADES_UPDATE_ANCHOR")" = "$sum" ] ||
+      said="the policy kept could not be written to the boot partition, whose copy stays as it was: tried again at the next start"
   fi
-  rm -f "$in" "$out"
-  hades_update_say "$(tail -n 1 "$log" 2>/dev/null | sed 's/^hades_update: //')"
+  rm -rf "$dir"
   rm -f "$log"
+  if [ -n "$HADES_UPDATE_UNSURE" ]; then
+    hades_update_say "$HADES_UPDATE_UNSURE: no update is installed in this start${said:+ ($said)}"
+  else
+    hades_update_say "$said"
+  fi
   return 0
 }
 
@@ -2438,6 +2462,13 @@ hades_update_backup() {
 
 hades_update_gate() {
   local log=/tmp/hades-update-gate.log what
+  # (Hades: nothing while the trust of the update channel could not be settled in this start, hades_update_anchor: no
+  # update is installed under rules older than those the channel last gave; it waits in the folder, with or without
+  # Secure Boot)
+  if [ -n "$HADES_UPDATE_UNSURE" ]; then
+    hades_update_fail other 0 "The update was not installed: $HADES_UPDATE_UNSURE. It is left in the update folder."
+    return 1
+  fi
   hades_sb_installed && return 0
   if [ "$(cat "$HADES_UPDATE_STATE/manual-updates" 2>/dev/null)" = any ]; then
     # (Hades: with a yes at the computer, as everything that lowers the protection: a program can choose "any" for

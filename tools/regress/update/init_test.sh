@@ -15,10 +15,13 @@
 #   - hades_update_gate and hades_sb_proof: what lowers the protection waits for a yes at the computer (hades_confirm):
 #     "any", an update approved on the screen and going back to an older release (each asked by its name, with the
 #     release); without the yes, not installed, "any" goes back to asking and the approval and the yes are used; a
-#     signed update asks nothing;
+#     signed update asks nothing; and while the trust of the channel is not settled in this start (HADES_UPDATE_UNSURE),
+#     nothing is installed, with or without Secure Boot, and the update waits in the folder;
 #   - hades_update_anchor: the policy of the root keys kept in the storage and its copy in the boot partition; where they
-#     differ, the client of the system decides, and only a new copy that it gives is written to the boot partition
-#     (writable for that alone); never through a link, not in a Live start; a boot step before check_update;
+#     differ, the client of the system decides, from a folder in memory (what is left in the storage in the place of its
+#     files is not used), and only a new copy that it gives is written to the boot partition (writable for that alone),
+#     said once it is read back from there; a copy that cannot be read, or a client that fails, leaves the trust not
+#     settled; never through a link, not in a Live start; a boot step before check_update;
 #   - where check_update calls them: after check_is_compatible and before the signing for Secure Boot, and just before
 #     the boot partition is written; hades_update_used after the gate and after the proof of Secure Boot.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths
@@ -38,7 +41,8 @@ for a in $("$BBI" --list); do ln -s "$BBI" "$T/bb/$a"; done
 R=$T/root
 CLIENT=/usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_update.pyc
 TARN=LibreELEC-Hades-2.0.1-Generic.x86_64.tar
-FNS="hades_update_used hades_update_incoming hades_update_backup hades_update_gate hades_sb_proof hades_update_anchor"
+FNS="hades_update_used hades_update_incoming hades_update_backup hades_update_gate hades_sb_proof hades_update_anchor
+     hades_drop_cache hades_md5_of"
 
 # the functions of the init under test ($1) into $2, their absolute paths under $R; 1 when one is missing or a path of the
 # computer is left
@@ -71,6 +75,7 @@ UPDATE_KERNEL=KERNEL
 UPDATE_SYSTEM=SYSTEM
 HADES_UPDATE_ANCHOR=\$R/flash/hades-update-anchor.json
 LIVE=\$(cat \$R/live 2>/dev/null)
+HADES_UPDATE_UNSURE=\$(cat \$R/unsure 2>/dev/null)
 disk=LABEL=STORAGE
 OLD_KERNEL=1000
 OLD_SYSTEM=2000
@@ -93,8 +98,12 @@ hades_in_sysroot() {
     /usr/bin/wc -c < "\$UPDATE_ROOT/.tmp/incoming/usr/share/hades/update/release-serial" > \$R/serial-size 2>/dev/null
   fi
   if [ "\$4" = anchor ]; then
-    cat "\$5" > \$R/seen-in 2>/dev/null
-    [ -f \$R/anchor-new ] && cp \$R/anchor-new "\$6"
+    # (HADES_SB_WORK is the /tmp of the client: what it names there is in that folder)
+    local i=\$5 o=\$6
+    [ -n "\$HADES_SB_WORK" ] && i=\$HADES_SB_WORK/\${5#\$R/tmp/} o=\$HADES_SB_WORK/\${6#\$R/tmp/}
+    echo "\$HADES_SB_WORK" > \$R/work-seen
+    cat "\$i" > \$R/seen-in 2>/dev/null
+    [ -f \$R/anchor-new ] && cp \$R/anchor-new "\$o"
   fi
   cat \$R/answer >> "\$out"
   return \$(cat \$R/rc)
@@ -102,6 +111,7 @@ hades_in_sysroot() {
 . $FN
 $1
 echo "returned \$?"
+echo "unsure: \$HADES_UPDATE_UNSURE"
 EOF
   ( cd "$T" && PATH=$T/bb "$T/bb/sh" "$T/run.sh" ) > "$R/out" 2>&1
 }
@@ -222,6 +232,14 @@ checks() { # the checks, on the init $1
   ok $(has asked "^older|$TARN\$" && has out 'returned 1' &&
        [ ! -e "$R/storage/.hades-update/rollback.json" ]; echo $?) \
     'gate: going back asks for a yes, with the release; without it, not installed and the yes used'
+  setup; echo "the copy of the trust of the updates in the boot partition could not be read" > "$R/unsure"
+  echo "$signed" > "$R/answer"; harness hades_update_gate
+  ok $(has out 'returned 1' && [ ! -f "$R/calls" ] && [ -f "$R/storage/.update/$TARN" ] &&
+       has result '^other 0 The update was not installed: the copy of the trust'; echo $?) \
+    'gate: the trust not settled in this start: not installed, left in the folder, nothing asked'
+  setup; : > "$R/sb"; echo "the trust of the updates is a link that cannot be moved aside" > "$R/unsure"; harness hades_update_gate
+  ok $(has out 'returned 1' && has result '^other 0 The update was not installed: the trust'; echo $?) \
+    'gate: the same with Secure Boot'
   # --- hades_sb_proof: going back, with Secure Boot too
   setup; : > "$R/sb"; echo "$back" > "$R/answer"; echo '{}' > "$R/storage/.hades-update/rollback.json"; echo 1 > "$R/press"
   harness hades_sb_proof
@@ -236,12 +254,12 @@ checks() { # the checks, on the init $1
   ok $([ ! -f "$R/calls" ] && [ ! -f "$R/mounts" ]; echo $?) 'anchor: the two the same, nothing asked and nothing written'
   setup; echo P2 > "$P"; echo P1 > "$A"; echo P2 > "$R/anchor-new"
   echo 'hades_update: policy 2 anchored in the boot partition' > "$R/answer"; harness hades_update_anchor
-  ok $(has calls "anchor $R/storage/.hades-update/.anchor-in $R/storage/.hades-update/.anchor-out\$" && has seen-in '^P1$'
-       echo $?) 'anchor: they differ: the client of the system asked, with what the boot partition holds'
+  ok $(has calls "anchor $R/tmp/anchor-in $R/tmp/anchor-out\$" && has work-seen "^$R/tmp/hades-anchor\$" && has seen-in '^P1$'
+       echo $?) 'anchor: they differ: the client of the system asked, with what the boot partition holds, in a folder in memory'
   ok $(has flash/hades-update-anchor.json '^P2$' && has mounts 'remount,rw' && has mounts 'remount,ro' &&
        has kmsg 'policy 2 anchored'; echo $?) 'anchor: the new copy written to the boot partition, writable for that alone, and said'
-  ok $([ ! -e "$R/storage/.hades-update/.anchor-in" ] && [ ! -e "$R/storage/.hades-update/.anchor-out" ] &&
-       [ ! -e "$A.new" ]; echo $?) 'anchor: nothing left behind'
+  ok $([ ! -e "$R/tmp/hades-anchor" ] && [ ! -e "$R/tmp/hades-anchor.log" ] && [ ! -e "$A.new" ] && has out '^unsure: $'
+       echo $?) 'anchor: nothing left behind, nothing unsure'
   setup; echo P0 > "$P"; echo P1 > "$A"
   echo 'hades_update: the policy kept was not taken (policy 0 is older than policy 1): policy 1 put back from the boot partition' > "$R/answer"
   harness hades_update_anchor
@@ -253,14 +271,35 @@ checks() { # the checks, on the init $1
   echo 'hades_update: policy 1 put back from the boot partition' > "$R/answer"; harness hades_update_anchor
   ok $([ -d "$R/storage/.hades-update" ] && [ ! -L "$R/storage/.hades-update" ] &&
        [ "$(ls -d "$R"/storage/.hades-update.link-* 2>/dev/null | wc -l)" = 1 ] && [ -L "$(ls -d "$R"/storage/.hades-update.link-*)" ] &&
-       has kmsg 'was a link: moved aside to' && has calls "anchor $R/storage/.hades-update/.anchor-in" && has seen-in '^P1$'
+       has kmsg 'was a link: moved aside to' && has calls "anchor $R/tmp/anchor-in" && has seen-in '^P1$'
        echo $?) 'anchor: a link in the place of the folder moved aside, and the policy put back from the boot partition'
   ok $([ -z "$(ls -A "$R/tmp")" ]; echo $?) 'anchor: never through a link'
   setup; rm -rf "$R/storage/.hades-update"; ln -s "$R/tmp" "$R/storage/.hades-update"; echo P1 > "$A"; chmod 555 "$R/storage"
   harness hades_update_anchor
   chmod 755 "$R/storage"
   ok $([ ! -f "$R/calls" ] && [ -L "$R/storage/.hades-update" ] && [ -z "$(ls -A "$R/tmp")" ] &&
-       has kmsg 'is a link that cannot be moved aside'; echo $?) 'anchor: a link that cannot be moved aside: nothing asked, nothing written'
+       has kmsg 'is a link that cannot be moved aside' && has out '^unsure: the trust of the updates is a link'; echo $?) \
+    'anchor: a link that cannot be moved aside: nothing asked, nothing written, no update installed in this start'
+  # (what a program of the storage leaves in the place of the files of before is not read nor written: a policy kept
+  # that goes back, the copy of the boot partition put back, and the copy of the boot partition as it was)
+  setup; echo P1 > "$P"; echo P2 > "$A"; mkdir -p "$R/storage/.hades-update/.anchor-in"; echo P1 > "$R/storage/.hades-update/.anchor-out"
+  echo 'hades_update: the policy kept was not taken (policy 1 is older than policy 2): policy 2 put back from the boot partition' > "$R/answer"
+  harness hades_update_anchor
+  ok $(has seen-in '^P2$' && has flash/hades-update-anchor.json '^P2$' && [ ! -f "$R/mounts" ] && has out '^unsure: $'
+       echo $?) 'anchor: what is left in the storage in the place of the files of before is not used'
+  setup; echo P2 > "$P"; echo P1 > "$A"; chmod 000 "$A"; harness hades_update_anchor; chmod 644 "$A"
+  ok $([ ! -f "$R/calls" ] && has out '^unsure: the copy of the trust of the updates in the boot partition could not be read' &&
+       has kmsg 'no update is installed in this start'; echo $?) 'anchor: a copy that cannot be read: the client not asked, no update in this start'
+  setup; echo P1 > "$P"; echo P2 > "$A"; echo 1 > "$R/rc"
+  echo 'hades_update: the policy could not be anchored: [Errno 28] No space left on device' > "$R/answer"
+  harness hades_update_anchor
+  ok $(has out '^unsure: the trust of the updates could not be checked' && has kmsg 'No space left on device' &&
+       has flash/hades-update-anchor.json '^P2$' && [ ! -f "$R/mounts" ]; echo $?) \
+    'anchor: the client fails (the policy not put back): said, no update in this start, the boot partition not written'
+  setup; echo P2 > "$P"; echo P1 > "$A"; echo P2 > "$R/anchor-new"; chmod 555 "$R/flash"
+  echo 'hades_update: policy 2 anchored in the boot partition' > "$R/answer"; harness hades_update_anchor; chmod 755 "$R/flash"
+  ok $(has flash/hades-update-anchor.json '^P1$' && has kmsg 'could not be written to the boot partition' && ! has kmsg 'anchored' &&
+       has out '^unsure: $'; echo $?) 'anchor: the boot partition not written: said so, never said anchored'
   setup; echo yes > "$R/live"; echo P2 > "$P"; echo P1 > "$A"; harness hades_update_anchor
   ok $([ ! -f "$R/calls" ]; echo $?) 'anchor: not in a Live start'
   ok $(awk '/^for BOOT_STEP in/ {on = 1} on && /^    hide_from_usb \\$/ {h = NR} on && /^    hades_update_anchor \\$/ {a = NR}
@@ -323,6 +362,12 @@ M18|/^    hades_update_anchor \\$/d
 M19|s/^  if \[ -f "\$kept" \] \&\& \[ -f "\$HADES_UPDATE_ANCHOR" \] \&\& \[ "\$(md5sum/  if false \&\& [ "$(md5sum/
 M20|/^hades_update_anchor() {$/,/^}$/s/^  \[ "\$LIVE" = "yes" \] \&\& return 0$/  :/
 M21|/^hades_update_anchor() {$/,/^}$/s/^  if \[ -L "\$HADES_UPDATE_TRUST" \]; then$/  if false; then/
+M22|/^hades_update_anchor() {$/,/^}$/s/^    HADES_SB_WORK=\$dir$/    :/
+M23|s/^  elif \[ -f "\$HADES_UPDATE_ANCHOR" \] \&\&$/  elif false \&\&/
+M24|s/ anchor \/tmp\/anchor-in \/tmp\/anchor-out ||$/ anchor \/tmp\/anchor-in \/tmp\/anchor-out || true ||/
+M25|s/^    \[ "\$(hades_md5_of "\$HADES_UPDATE_ANCHOR")" = "\$sum" \] ||$/    true ||/
+M26|/^hades_update_gate() {$/,/^}$/s/^  if \[ -n "\$HADES_UPDATE_UNSURE" \]; then$/  if false; then/
+M27|s/^      HADES_UPDATE_UNSURE="the trust of the updates is a link that cannot be moved aside"$/      :/
 MUT
 echo "$CAUGHT of $N mutations caught"
 [ $rc = 0 ] && [ $CAUGHT = $N ] && exit 0
