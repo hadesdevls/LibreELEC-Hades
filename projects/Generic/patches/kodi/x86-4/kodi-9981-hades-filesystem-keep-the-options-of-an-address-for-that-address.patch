@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:45:47 +0000
+Subject: [PATCH] [Hades][filesystem] Keep the options of an address for that
+ address
+
+The options after the '|' of an address became state of the CCurlFile
+for good. A file that its user keeps and gives another address
+(CCurlHttpClient, the scrapers, a directory over HTTP) sent the headers
+of the first address to the next one, whatever its server: an
+Authorization or the API key of an add-on went to another origin with
+no redirect involved. verifypeer=false and sslcipherlist stayed as
+well, so a later address that asked for nothing was fetched without
+checking the certificate of its server.
+
+The headers that the options set are now recorded (COptionHeaders)
+with the value the file held under the same name before, and put back
+as they were when ParseAndCorrectUrl() is given the next address. The
+cookie of the options, the cipher list and the certificate check are
+reset there too. A header that the user of the file sets with
+SetRequestHeader() is its own and stays for every address, as before;
+ClearRequestHeaders() clears both.
+
+A seek, a retry or a redirect within a request does not go through
+ParseAndCorrectUrl(), and an address opened again sets its options
+again: what one address asks for is unchanged.
+---
+ xbmc/filesystem/CMakeLists.txt  |  1 +
+ xbmc/filesystem/CurlFile.cpp    | 49 +++++++++++++++--------
+ xbmc/filesystem/CurlFile.h      |  4 ++
+ xbmc/filesystem/OptionHeaders.h | 70 +++++++++++++++++++++++++++++++++
+ 4 files changed, 108 insertions(+), 16 deletions(-)
+ create mode 100644 xbmc/filesystem/OptionHeaders.h
+
+diff --git a/xbmc/filesystem/CMakeLists.txt b/xbmc/filesystem/CMakeLists.txt
+index c15e47c88f11397285e7d046012031f8f0d855b5..2b34cac45a0088abb26d1a6735a7068c9a11caed 100644
+--- a/xbmc/filesystem/CMakeLists.txt
++++ b/xbmc/filesystem/CMakeLists.txt
+@@ -110,6 +110,7 @@ set(HEADERS AddonsDirectory.h
+             MusicDatabaseFile.h
+             MusicFileDirectory.h
+             MusicSearchDirectory.h
++            OptionHeaders.h
+             OverrideDirectory.h
+             OverrideFile.h
+             PVRDirectory.h
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index fea862005bfb8fbedaca66b3ecf49fbeeadb46ed..0047af169d96373466962b81d0012e8c5b621f4e 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -881,9 +881,12 @@ void CCurlFile::TakeCredentialsFor(const std::string& url)
+     if (!CREDENTIALS::IsCredential(name))
+       continue;
+     if (StringUtils::EqualsNoCase(name, "cookie"))
++    {
+       SetCookie(value);
++      m_cookieOfOptions = true;
++    }
+     else
+-      SetRequestHeader(name.front() == '!' ? name.substr(1) : name, value);
++      m_optionHeaders.Set(m_requestheaders, name.front() == '!' ? name.substr(1) : name, value);
+   }
+   m_credentialsOrigin = CREDENTIALS::OriginOf(CURL(url));
+ }
+@@ -952,6 +955,19 @@ void CCurlFile::SetCorrectHeaders(CReadState* state)
+ 
+ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+ {
++  // Hades: what the options of the address given before set is that address's (a file asks for
++  // many where its user keeps it: CCurlHttpClient, the scrapers): its headers (COptionHeaders), its
++  // cookie, its ciphers and its choice not to verify the certificate of its server are undone, so
++  // that a request for this address goes with its own options only
++  m_optionHeaders.Undo(m_requestheaders);
++  if (m_cookieOfOptions)
++  {
++    m_cookie.clear();
++    m_cookieOfOptions = false;
++  }
++  m_verifyPeer = true;
++  m_cipherlist.clear();
++
+   std::string strProtocol = url2.GetTranslatedProtocol();
+   url2.SetProtocol(strProtocol);
+ 
+@@ -1107,7 +1123,10 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+         else if (name == "user-agent")
+           SetUserAgent(value);
+         else if (name == "cookie")
++        {
+           SetCookie(value);
++          m_cookieOfOptions = true;
++        }
+         else if (name == "acceptencoding" || name == "encoding")
+           SetAcceptEncoding(value);
+         else if (name == "noshout" && value == "true")
+@@ -1131,7 +1150,7 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+         }
+         else if (name == "active-remote")// needed for DACP!
+         {
+-          SetRequestHeader(it.first, value);
++          m_optionHeaders.Set(m_requestheaders, it.first, value);
+         }
+         else if (name == "customrequest")
+         {
+@@ -1144,22 +1163,16 @@ void CCurlFile::ParseAndCorrectUrl(CURL &url2)
+         }
+         else
+         {
+-          if (!name.empty() && name[0] == '!')
+-          {
+-            SetRequestHeader(it.first.substr(1), value);
++          // Hades: a header of this address only (COptionHeaders)
++          const std::string header =
++              !name.empty() && name[0] == '!' ? it.first.substr(1) : it.first;
++          m_optionHeaders.Set(m_requestheaders, header, value);
++          if (header != it.first || name == "authorization")
+             CLog::LogFC(LOGDEBUG, LOGCURL, "<{}> Adding custom header option '{}: ***********'",
+-                        url2.GetRedacted(), it.first.substr(1));
+-          }
++                        url2.GetRedacted(), header);
+           else
+-          {
+-            SetRequestHeader(it.first, value);
+-            if (name == "authorization")
+-              CLog::LogFC(LOGDEBUG, LOGCURL, "<{}> Adding custom header option '{}: ***********'",
+-                          url2.GetRedacted(), it.first);
+-            else
+-              CLog::LogFC(LOGDEBUG, LOGCURL, "<{}> Adding custom header option '{}: {}'",
+-                          url2.GetRedacted(), it.first, value);
+-          }
++            CLog::LogFC(LOGDEBUG, LOGCURL, "<{}> Adding custom header option '{}: {}'",
++                        url2.GetRedacted(), header, value);
+         }
+       }
+     }
+@@ -2531,16 +2544,20 @@ void CCurlFile::CReadState::SetReadBuffer(const void* lpBuf, int64_t uiBufSize)
+ void CCurlFile::ClearRequestHeaders()
+ {
+   m_requestheaders.clear();
++  m_optionHeaders.Clear();
+ }
+ 
+ void CCurlFile::SetRequestHeader(const std::string& header, const std::string& value)
+ {
+   m_requestheaders[header] = value;
++  // Hades: the user's own header, for every address (COptionHeaders)
++  m_optionHeaders.Forget(header);
+ }
+ 
+ void CCurlFile::SetRequestHeader(const std::string& header, long value)
+ {
+   m_requestheaders[header] = std::to_string(value);
++  m_optionHeaders.Forget(header);
+ }
+ 
+ std::string CCurlFile::GetRedirectURL()
+diff --git a/xbmc/filesystem/CurlFile.h b/xbmc/filesystem/CurlFile.h
+index b04aed37fc08a18c882a4a4fe787de532888c3ab..08a78ec098d604f79b54466f14c5fb584158162a 100644
+--- a/xbmc/filesystem/CurlFile.h
++++ b/xbmc/filesystem/CurlFile.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "IFile.h"
++#include "OptionHeaders.h"
+ #include "utils/HttpHeader.h"
+ #include "utils/RingBuffer.h"
+ 
+@@ -201,6 +202,9 @@ namespace XFILE
+       //! Hades: the address a redirect came from, to ask again when the one it sent to is refused
+       std::string m_origUrl;
+       std::string m_credentialsOrigin; //!< Hades: CredentialsGoToUrl()
++      //! Hades: the headers that the options of the address set, undone at the next address
++      COptionHeaders m_optionHeaders;
++      bool m_cookieOfOptions{false}; //!< Hades: m_cookie is that of the options of the address
+       bool m_credentialsHeldLogged{false};
+       bool m_knownRedirectOff{false}; //!< Hades: TakeKnownRedirect() takes none (the address asked)
+       std::string m_userAgent;
+diff --git a/xbmc/filesystem/OptionHeaders.h b/xbmc/filesystem/OptionHeaders.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd3a706296bea72347ec3a1f3b1ccece96569fd6
+--- /dev/null
++++ b/xbmc/filesystem/OptionHeaders.h
+@@ -0,0 +1,70 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <map>
++#include <optional>
++#include <string>
++
++namespace XFILE
++{
++/*!
++ * \brief The headers that the options of an address set in a CCurlFile, undone when the file is
++ * given another address
++ *
++ * The options after the '|' of an address (Authorization, the API key of an add-on, any header)
++ * became headers of the file for good: a CCurlFile that then asked for another address sent them
++ * there too, to whatever server it was on. One file asks for many addresses where its user keeps it
++ * (CCurlHttpClient, the scrapers, a directory over HTTP). The headers of the options are now those
++ * of their address: each one is noted with what the file held under its name before (a header that
++ * its user set), and put back as it was when the file is given the next address
++ * (CCurlFile::ParseAndCorrectUrl()). A header that the user of the file sets itself
++ * (CCurlFile::SetRequestHeader()) stays for every address, as before.
++ */
++class COptionHeaders
++{
++public:
++  using Headers = std::map<std::string, std::string>;
++
++  //! A header of the options of the address: set, with what the file held under its name before
++  //! noted the first time
++  void Set(Headers& headers, const std::string& name, const std::string& value)
++  {
++    if (!m_before.contains(name))
++    {
++      const auto held = headers.find(name);
++      m_before.emplace(name, held != headers.end() ? std::optional<std::string>{held->second}
++                                                   : std::nullopt);
++    }
++    headers[name] = value;
++  }
++
++  //! What the options of the address set, undone: each header as the file held it before them
++  void Undo(Headers& headers)
++  {
++    for (const auto& [name, before] : m_before)
++    {
++      if (before.has_value())
++        headers[name] = *before;
++      else
++        headers.erase(name);
++    }
++    m_before.clear();
++  }
++
++  //! A header that the user of the file sets itself: its own from now on, kept for every address
++  void Forget(const std::string& name) { m_before.erase(name); }
++
++  //! The headers of the file cleared by its user: nothing of the options to undo
++  void Clear() { m_before.clear(); }
++
++private:
++  std::map<std::string, std::optional<std::string>> m_before;
++};
++} // namespace XFILE
