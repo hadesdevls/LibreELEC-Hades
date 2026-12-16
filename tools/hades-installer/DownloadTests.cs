@@ -1,0 +1,652 @@
+// LibreELEC Hades installer for Windows: the tests of the download of a release (Download.cs). Only in
+// LibreELEC-Hades-Installer-tests.exe (build.ps1, /define:HADES_TESTS). None of them uses the network: the channel is served
+// from memory, with throw-away keys (the same seeds as the tests of the installer for Linux).
+// SPDX-License-Identifier: GPL-2.0-or-later
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+
+namespace Hades.Installer
+{
+    static partial class SelfTest
+    {
+        static byte[] Seed(byte b)
+        {
+            var s = new byte[32];
+            for (int i = 0; i < s.Length; ++i) s[i] = b;
+            return s;
+        }
+
+        static readonly byte[] RootSeed = Seed(0x11), OtherRootSeed = Seed(0x22), RelSeed = Seed(0x33), OtherSeed = Seed(0x44);
+        const string Base = "https://github.com/hadesdevls/LibreELEC-Hades/releases/latest/download/";
+        const string Issued = "2026-12-09T00:00:00Z";
+
+        static string Pub(byte[] seed) { return Convert.ToBase64String(Ed25519.PublicKey(seed)); }
+        static string Id(byte[] seed) { return Release.KeyId(Ed25519.PublicKey(seed)); }
+        static byte[] Utf8(string s) { return new UTF8Encoding(false).GetBytes(s); }
+
+        static string Keys(params byte[][] seeds)
+        {
+            var parts = new List<string>();
+            foreach (byte[] s in seeds) parts.Add("\"" + Pub(s) + "\"");
+            return "[" + string.Join(", ", parts) + "]";
+        }
+
+        static byte[] PolicyData(long serial, byte[][] roots, byte[][] releases, long floor, string revoked, string extra = "")
+        {
+            return Utf8("{\"format\": \"hades-update-policy-1\", \"serial\": " + serial + ", \"issued\": \"" + Issued + "\", \"root_keys\": " +
+                        Keys(roots) + ", \"release_keys\": " + Keys(releases) + ", \"floor\": " + floor + ", \"revoked\": " + revoked + extra + "}\n");
+        }
+
+        static byte[] PolicySignature(byte[] data, params byte[][] seeds)
+        {
+            var parts = new List<string>();
+            foreach (byte[] s in seeds)
+                parts.Add("{\"key\": \"" + Id(s) + "\", \"signature\": \"" +
+                          Convert.ToBase64String(Ed25519.Sign(s, Concat(Utf8("hades-update-policy-1\n"), data))) + "\"}");
+            return Utf8("{\"format\": \"hades-update-policy-signature-1\", \"signatures\": [" + string.Join(", ", parts) + "]}\n");
+        }
+
+        static string FileEntry(string name, byte[] content)
+        {
+            return "{\"name\": \"" + name + "\", \"url\": \"https://github.com/hadesdevls/LibreELEC-Hades/releases/download/v" +
+                   name + "\", \"size\": " + content.Length + ", \"sha256\": \"" + Sha(content, 0, content.Length) + "\"}";
+        }
+
+        static string Entry(string version, long serial, byte[] image, string arch = "Generic.x86_64", long minSerial = 1, string more = "")
+        {
+            return "{\"version\": \"" + version + "\", \"serial\": " + serial + ", \"min_serial\": " + minSerial + ", \"arch\": \"" + arch +
+                   "\", \"notes\": \"https://github.com/hadesdevls/LibreELEC-Hades/releases/tag/v" + version + "\", \"file\": " +
+                   FileEntry("LibreELEC-Hades-" + version + "-" + arch + ".tar", Utf8("tar " + version)) + ", \"image\": " +
+                   FileEntry("LibreELEC-Hades-" + version + "-" + arch + ".img.gz", image) + more + "}";
+        }
+
+        static byte[] Catalog(params string[] entries)
+        {
+            return Utf8("{\"format\": \"hades-update-releases-1\", \"channel\": \"stable\", \"serial\": 7, \"issued\": \"" + Issued +
+                        "\", \"releases\": [" + string.Join(", ", entries) + "]}\n");
+        }
+
+        static byte[] OneSignature(byte[] seed, string prefix, byte[] data, string format)
+        {
+            return Utf8("{\"format\": \"" + format + "\", \"key\": \"" + Id(seed) + "\", \"signature\": \"" +
+                        Convert.ToBase64String(Ed25519.Sign(seed, Concat(Utf8(prefix), data))) + "\"}\n");
+        }
+
+        static byte[] CatalogSignature(byte[] seed, byte[] data)
+        {
+            return OneSignature(seed, "hades-update-releases-1\n", data, "hades-update-releases-signature-1");
+        }
+
+        static Dictionary<string, byte[]> Roots(params byte[][] seeds)
+        {
+            var keys = new byte[seeds.Length][];
+            for (int i = 0; i < seeds.Length; ++i) keys[i] = Ed25519.PublicKey(seeds[i]);
+            return Channel.KeyMap(keys);
+        }
+
+        static bool PolicyRefused(byte[] data, byte[] sig, Dictionary<string, byte[]> roots)
+        {
+            try
+            {
+                Channel.AcceptPolicy(data, sig, roots);
+                return false;
+            }
+            catch (Untrusted)
+            {
+                return true;
+            }
+        }
+
+        static bool CatalogRefused(byte[] data)
+        {
+            try
+            {
+                Channel.ParseReleases(data);
+                return false;
+            }
+            catch (Untrusted)
+            {
+                return true;
+            }
+        }
+
+        // A body that ends with an error after so many bytes (a connection that is lost)
+        sealed class CutStream : Stream
+        {
+            readonly byte[] data;
+            int at;
+            readonly int cut;
+
+            public CutStream(byte[] data, int from, int cut) { this.data = data; at = from; this.cut = cut; }
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return false; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (at >= cut && cut < data.Length) throw new IOException("the connection was lost (made up by the test)");
+                int n = Math.Min(count, Math.Min(cut, data.Length) - at);
+                if (n <= 0) return 0;
+                Buffer.BlockCopy(data, at, buffer, offset, n);
+                at += n;
+                return n;
+            }
+        }
+
+        // A channel served from memory: its files by address; each request is written down ("<from> <url>")
+        sealed class Server
+        {
+            public readonly Dictionary<string, byte[]> Files = new Dictionary<string, byte[]>();
+            public readonly List<string> Asked = new List<string>();
+            public int CutAt = -1;          // the first answer with a body ends with an error after this many bytes
+            public bool NoRanges;           // the server answers a Range with the whole file
+            public bool Broken;             // every request fails (not a 404)
+
+            public Channel.Answer Open(string url, long from)
+            {
+                Asked.Add(from + " " + url);
+                if (Broken) throw new NetFailure(url + ": HTTP 503 (made up by the test)");
+                byte[] data;
+                if (!Files.TryGetValue(url, out data)) throw new NetFailure(url + ": HTTP 404", true);
+                var a = new Channel.Answer();
+                a.Ranged = from == 0 || !NoRanges;
+                int start = a.Ranged ? (int)from : 0;
+                int cut = CutAt >= 0 ? start + CutAt : data.Length;
+                CutAt = -1;
+                a.Body = new CutStream(data, start, cut);
+                return a;
+            }
+        }
+
+        static Server Channel3(out byte[][] images)
+        {
+            // three releases: 1.4 (serial 1040099), 2.0 (2000099) and 1.3.2 (1030299), which the policy puts below its floor
+            images = new[] { Utf8(new string('a', 3000)), Utf8(new string('b', 5000)), Utf8(new string('c', 4000)) };
+            byte[] catalog = Catalog(Entry("1.4", 1040099, images[0]), Entry("2.0", 2000099, images[1]), Entry("1.3.2", 1030299, images[2]),
+                                     Entry("2.0", 2000099, Utf8("arm"), "Generic.aarch64"));
+            byte[] policy = PolicyData(3, new[] { RootSeed }, new[] { RelSeed }, 1040000, "[]");
+            var s = new Server();
+            s.Files[Base + "hades-policy.json"] = policy;
+            s.Files[Base + "hades-policy.json.sig"] = PolicySignature(policy, RootSeed);
+            s.Files[Base + "hades-releases.json"] = catalog;
+            s.Files[Base + "hades-releases.json.sig"] = CatalogSignature(RelSeed, catalog);
+            string[] versions = { "1.4", "2.0", "1.3.2" };
+            for (int i = 0; i < 3; ++i)
+                s.Files["https://github.com/hadesdevls/LibreELEC-Hades/releases/download/vLibreELEC-Hades-" + versions[i] +
+                        "-Generic.x86_64.img.gz"] = images[i];
+            return s;
+        }
+
+        // The download of a release: the strict JSON of the channel, the policy of the root keys, the signed list of releases,
+        // the redirects that are followed, what is offered, the download itself (pieces, a server without ranges, a file
+        // that does not match), and what the signed list next to an image says of it (Release.Check)
+        static void Downloads(string directory)
+        {
+            // ---- JSON
+            {
+                var o = Json.Parse(Utf8("{\"a\": [1, -0, 2.5, 1e3, true, false, null], \"b\": \"\\u00e9\\ud83d\\ude00\\n\\\"\", \"c\": {}}")) as Dictionary<string, object>;
+                var a = o == null ? null : o["a"] as List<object>;
+                Check("JSON: an object with its values is read (whole numbers as such, others not)",
+                      a != null && a.Count == 7 && a[0] is long && (long)a[0] == 1 && a[1] is long && a[2] is double && a[3] is double &&
+                      (bool)a[4] && !(bool)a[5] && a[6] == null && (string)o["b"] == "\u00e9\ud83d\ude00\n\"" && o["c"] is Dictionary<string, object>);
+                string deep = new string('[', 40) + new string(']', 40);
+                string[] bad = { "{\"a\": 1, \"a\": 2}", "{\"a\": NaN}", "{\"a\": Infinity}", "{\"a\": 1} x", "\ufeff{\"a\": 1}", "{\"a\": 01}",
+                                 "{\"a\": \"x\ty\"}", deep, "{'a': 1}", "{\"a\": 1,}", "[1, 2", "{\"a\": \"\\x41\"}", "{\"a\\u0000\": 1, \"a\\u0000\": 2}" };
+                bool refused = true;
+                foreach (string b in bad)
+                    refused &= Throws(delegate { Json.Parse(Utf8(b)); });
+                refused &= Throws(delegate { Json.Parse(new byte[] { (byte)'"', 0xC3, 0x28, (byte)'"' }); });
+                Check("... and what the client of the system refuses is refused (a field twice, NaN, something after, a byte order mark, " +
+                      "a leading zero, a control character, too deep, not UTF-8...)", refused);
+                Check("... a text that can be shown, and one that cannot", Json.Printable("2.0 rc1") && !Json.Printable("2.0\u200e") &&
+                      !Json.Printable("a\u00a0b") && !Json.Printable("\ud800"));
+            }
+
+            // ---- the policy of the root keys
+            {
+                Dictionary<string, byte[]> roots = Roots(RootSeed);
+                byte[] p = PolicyData(5, new[] { RootSeed }, new[] { RelSeed, OtherSeed }, 1030000, "[1040099, 1050099]");
+                Trust t = null;
+                try { t = Channel.AcceptPolicy(p, PolicySignature(p, RootSeed), roots); }
+                catch (Untrusted e) { Say("      " + e.Message); }
+                Check("policy: one signed by the root key is taken, with its keys, floor and revoked releases",
+                      t != null && t.Policy == 5 && t.Keys.Count == 2 && t.Keys.ContainsKey(Id(OtherSeed)) && t.Floor == 1030000 &&
+                      t.Withdrawn(1029999) && !t.Withdrawn(1030000) && t.Withdrawn(1040099) && !t.Withdrawn(2000099));
+                byte[] theirs = PolicyData(5, new[] { OtherRootSeed }, new[] { OtherSeed }, 0, "[]");
+                Check("... not when another key signs it, even one that the policy names as its own root key",
+                      PolicyRefused(p, PolicySignature(p, OtherRootSeed), roots) && PolicyRefused(theirs, PolicySignature(theirs, OtherRootSeed), roots));
+                byte[] moved = PolicyData(6, new[] { OtherRootSeed }, new[] { RelSeed }, 0, "[]");
+                Check("... a new root key: taken only when it signs too (the root key written in the program and one of its own)",
+                      PolicyRefused(moved, PolicySignature(moved, RootSeed), roots) &&
+                      !PolicyRefused(moved, PolicySignature(moved, RootSeed, OtherRootSeed), roots));
+                var bad = new List<byte[]>
+                {
+                    PolicyData(5, new[] { RootSeed }, new[] { RootSeed }, 0, "[]"),
+                    PolicyData(5, new[] { RootSeed }, new[] { RelSeed }, 0, "[]", ", \"more\": 1"),
+                    Utf8(Encoding.UTF8.GetString(PolicyData(5, new[] { RootSeed }, new[] { RelSeed }, 0, "[]")).Replace(", \"floor\": 0", "")),
+                    PolicyData(5, new[] { RootSeed }, new[] { RelSeed }, 0, "[7, 7]"),
+                    PolicyData(0, new[] { RootSeed }, new[] { RelSeed }, 0, "[]"),
+                    PolicyData(5, new[] { RootSeed }, new[] { RelSeed }, -1, "[]"),
+                    PolicyData(5, new[] { RootSeed }, new[] { RelSeed }, 0, "[0]"),
+                    PolicyData(5, new[] { RootSeed }, new[] { RelSeed }, 0, "[1.5]"),
+                    Utf8(Encoding.UTF8.GetString(PolicyData(5, new[] { RootSeed }, new[] { RelSeed }, 0, "[]")).Replace(Issued, "2026-12-09 00:00:00")),
+                    Utf8(Encoding.UTF8.GetString(PolicyData(5, new[] { RootSeed }, new[] { RelSeed }, 0, "[]")).Replace("\"" + Pub(RelSeed) + "\"",
+                                                 "\"" + Pub(RelSeed).Substring(0, 40) + " AA=\"")),
+                    Utf8(Encoding.UTF8.GetString(PolicyData(5, new[] { RootSeed }, new[] { RelSeed }, 0, "[]")).Replace("hades-update-policy-1", "hades-update-policy-2")),
+                };
+                bool allBad = true;
+                foreach (byte[] b in bad) allBad &= PolicyRefused(b, PolicySignature(b, RootSeed), roots);
+                Check("... one with a root key among the release keys, a field more or less, a release revoked twice, a serial, floor or " +
+                      "revoked release that is not one, a time that is not one, a key that is not base64, another format: refused", allBad);
+                var nine = new List<byte[]>();
+                for (int i = 0; i < 9; ++i) nine.Add(RootSeed);
+                byte[] changed = (byte[])p.Clone();
+                changed[changed.Length - 3] ^= 1;
+                Check("... a signature file of more than 8 signatures, and a policy changed after it was signed: refused",
+                      PolicyRefused(p, PolicySignature(p, nine.ToArray()), roots) && PolicyRefused(changed, PolicySignature(p, RootSeed), roots));
+            }
+
+            // ---- the signed list of releases
+            {
+                byte[] img = Utf8("image");
+                byte[] ok = Catalog(Entry("1.4", 1040099, img), Entry("2.0", 2000099, img, "Generic.x86_64", 1040000));
+                List<ReleaseEntry> all = null;
+                try { all = Channel.ParseReleases(ok); }
+                catch (Untrusted e) { Say("      " + e.Message); }
+                Check("releases: a list is read, each release with its file and image", all != null && all.Count == 2 &&
+                      all[1].Version == "2.0" && all[1].MinSerial == 1040000 && all[1].Image.Name == "LibreELEC-Hades-2.0-Generic.x86_64.img.gz" &&
+                      all[1].Image.Size == 5 && all[0].File.Name.EndsWith(".tar"));
+                string bigger = "";
+                for (int i = 0; i < 201; ++i) bigger += (i > 0 ? ", " : "") + Entry("9." + i, 9000000 + i, img);
+                string[] badEntries =
+                {
+                    Entry("1.4", 1040099, img, "Generic.x86_64", 1040100),
+                    Entry("1.4", 1040099, img).Replace(".img.gz\", \"url\"", ".img\", \"url\""),
+                    Entry("1.4", 1040099, img).Replace("\"name\": \"LibreELEC-Hades-1.4-Generic.x86_64.tar\"", "\"name\": \"../x.tar\""),
+                    Entry("1.4", 1040099, img).Replace("\"url\": \"https://github.com/hadesdevls/LibreELEC-Hades/releases/download/vLibreELEC-Hades-1.4-Generic.x86_64.tar\"",
+                                                       "\"url\": \"http://github.com/x.tar\""),
+                    Entry("1.4", 1040099, img).Replace("\"size\": 5", "\"size\": 0"),
+                    Entry("1.4", 1040099, img).Replace("\"notes\": \"https:", "\"notes\": \"http:"),
+                    Entry("", 1040099, img),
+                    Entry("1.4\u0007", 1040099, img),
+                    Entry("1.4", 1040099, img, "Generic.x86_64", 1, ", \"more\": 1"),
+                    Entry("1.4", 1040099, img) + ", " + Entry("1.4", 1040099, img),
+                    bigger,
+                };
+                bool allBad = true;
+                foreach (string b in badEntries) allBad &= CatalogRefused(Catalog(b));
+                allBad &= CatalogRefused(Utf8(Encoding.UTF8.GetString(ok).Replace("\"stable\"", "\"testing\"")));
+                allBad &= CatalogRefused(Catalog());
+                allBad &= CatalogRefused(Catalog(Entry("1.4", 1040099, img, "Generic.x86_64", 1, ", \"x\": \"" + new string('x', 262144) + "\"")));
+                Check("... a min_serial above the serial, a name that is not one, an address that is not HTTPS, a size of 0, notes " +
+                      "not over HTTPS, a version empty or with a control character, a field more, a release twice, more than 200, " +
+                      "another channel, none, more than 256 KiB: refused", allBad);
+                var trust = new Trust();
+                trust.Floor = 1040000;
+                trust.Revoked.Add(2000099);
+                var choices = Channel.Choices(Channel.ParseReleases(Catalog(Entry("1.3.2", 1030299, img), Entry("1.4", 1040099, img),
+                    Entry("2.0", 2000099, img), Entry("2.1", 2010099, img), Entry("2.1", 2010099, Utf8("arm"), "Generic.aarch64"))), trust);
+                Check("... what may be installed: newest first, none below the floor, none revoked, none of another arch",
+                      choices.Count == 2 && choices[0].Version == "2.1" && choices[0].Arch == "Generic.x86_64" && choices[1].Version == "1.4");
+            }
+
+            // ---- redirects
+            {
+                var from = new Uri("https://github.com/hadesdevls/LibreELEC-Hades/releases/latest/download/hades-releases.json");
+                Check("redirects: to GitHub itself and to its hosts of the files of a release, over HTTPS on its port",
+                      Channel.RedirectAllowed(from, new Uri("https://github.com/hadesdevls/LibreELEC-Hades/releases/download/v2.0/x")) &&
+                      Channel.RedirectAllowed(from, new Uri("https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=x")) &&
+                      Channel.RedirectAllowed(from, new Uri("https://objects.githubusercontent.com/x")));
+                Check("... never to HTTP, another host, another port, or an address that names a user",
+                      !Channel.RedirectAllowed(from, new Uri("http://github.com/x")) &&
+                      !Channel.RedirectAllowed(from, new Uri("https://example.com/x")) &&
+                      !Channel.RedirectAllowed(from, new Uri("https://objects.githubusercontent.com:8443/x")) &&
+                      !Channel.RedirectAllowed(from, new Uri("https://github.com:444/x")) &&
+                      !Channel.RedirectAllowed(from, new Uri("https://user@github.com/x")) &&
+                      !Channel.RedirectAllowed(from, new Uri("https://githubusercontent.com.example.com/x")));
+                Check("... and what is shown of an address keeps no token", Channel.Shown("https://u:p@objects.githubusercontent.com/a/b?sig=SECRET#x") ==
+                      "https://objects.githubusercontent.com/a/b");
+            }
+
+            Release.TestKeys = new[] { Ed25519.PublicKey(RelSeed) };
+            Channel.TestRoots = new[] { Ed25519.PublicKey(RootSeed) };
+            string dir = Path.Combine(directory, "download");
+            try
+            {
+                // ---- what the channel offers
+                {
+                    byte[][] images;
+                    Server s = Channel3(out images);
+                    Channel.Offer o = Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys());
+                    Check("offer: with the policy, the releases that it lets be installed, newest first, and how many it withdrew",
+                          !o.NoList && o.Releases.Count == 2 && o.Releases[0].Version == "2.0" && o.Releases[1].Version == "1.4" &&
+                          o.Withdrawn == 1 && o.Trust.Policy == 3 && o.Keep.Count == 4);
+                    s.Files.Remove(Base + "hades-policy.json");
+                    o = Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys());
+                    Check("... with no policy published, the keys written in the program: nothing withdrawn, the list kept without a policy",
+                          o.Releases.Count == 3 && o.Withdrawn == 0 && o.Trust.Policy == 0 && o.Keep.Count == 2);
+                    s.Files.Remove(Base + "hades-releases.json");
+                    o = Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys());
+                    Check("... with no list of releases (before 2.0), nothing to offer, and it says so", o.NoList && o.Releases.Count == 0);
+                    s = Channel3(out images);
+                    s.Files[Base + "hades-releases.json.sig"] = CatalogSignature(OtherSeed, s.Files[Base + "hades-releases.json"]);
+                    bool otherKey = Throws(delegate { Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys()); });
+                    s = Channel3(out images);
+                    // (a policy of someone else, with its own root key and no floor)
+                    byte[] p = PolicyData(9, new[] { OtherRootSeed }, new[] { RelSeed }, 0, "[]");
+                    s.Files[Base + "hades-policy.json"] = p;
+                    s.Files[Base + "hades-policy.json.sig"] = PolicySignature(p, OtherRootSeed);
+                    bool otherRoot = false;
+                    try { Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys()); }
+                    catch (Untrusted) { otherRoot = true; }
+                    s = Channel3(out images);
+                    s.Files[Base + "hades-releases.json.sig"] = OneSignature(RelSeed, "hades-update-manifest-1\n", s.Files[Base + "hades-releases.json"],
+                                                                             "hades-update-releases-signature-1");
+                    bool asManifest = Throws(delegate { Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys()); });
+                    s = Channel3(out images);
+                    s.Files[Base + "hades-releases.json"] = Concat(s.Files[Base + "hades-releases.json"], new byte[Channel.ReleasesMax]);
+                    bool tooBig = false;
+                    try { Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys()); }
+                    catch (Untrusted) { tooBig = true; }
+                    s.Broken = true;
+                    bool broken = false;
+                    try { Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys()); }
+                    catch (NetFailure e) { broken = !e.Missing; }
+                    Check("... nothing offered from a list signed by a key the policy does not name, a policy of another root key, a list " +
+                          "signed as a manifest, one larger than the channel sends, or a server that fails",
+                          otherKey && otherRoot && asManifest && tooBig && broken);
+                }
+
+                // ---- the download
+                {
+                    if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                    Directory.CreateDirectory(dir);
+                    byte[][] images;
+                    Server s = Channel3(out images);
+                    ReleaseEntry r = Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys()).Releases[0];
+                    string dest = Path.Combine(dir, r.Image.Name);
+                    Action<int, Func<bool>> noWait = delegate { };
+                    Channel.DownloadFile(s.Open, r.Image, dest, null, null, 5, noWait);
+                    Check("download: the image, whole, under its name, and no part left",
+                          File.Exists(dest) && Sha(File.ReadAllBytes(dest), 0, (int)new FileInfo(dest).Length) == r.Image.Sha256 && !File.Exists(dest + ".part"));
+                    File.Delete(dest);
+                    s.Asked.Clear();
+                    s.CutAt = 1500;
+                    Channel.DownloadFile(s.Open, r.Image, dest, null, null, 5, noWait);
+                    Check("... a connection lost after 1500 bytes goes on from there (a Range), and the image is whole",
+                          s.Asked.Count == 2 && s.Asked[1].StartsWith("1500 ") && Sha(File.ReadAllBytes(dest), 0, (int)new FileInfo(dest).Length) == r.Image.Sha256);
+                    File.Delete(dest);
+                    s.Asked.Clear();
+                    s.CutAt = 1500;
+                    s.NoRanges = true;
+                    Channel.DownloadFile(s.Open, r.Image, dest, null, null, 5, noWait);
+                    Check("... and from the start when the server does not take a Range",
+                          s.Asked.Count == 2 && Sha(File.ReadAllBytes(dest), 0, (int)new FileInfo(dest).Length) == r.Image.Sha256);
+                    File.Delete(dest);
+                    s.NoRanges = false;
+                    byte[] good = s.Files[r.Image.Url];
+                    s.Files[r.Image.Url] = Utf8(new string('x', good.Length));
+                    s.Asked.Clear();
+                    bool wrong = false;
+                    try { Channel.DownloadFile(s.Open, r.Image, dest, null, null, 3, noWait); }
+                    catch (Untrusted) { wrong = true; }
+                    Check("... what does not have the SHA-256 of the list is refused, after trying again from the start, and nothing is left",
+                          wrong && s.Asked.Count == 3 && !File.Exists(dest) && !File.Exists(dest + ".part"));
+                    s.Files[r.Image.Url] = Concat(good, new byte[] { 1 });
+                    bool more = false;
+                    try { Channel.DownloadFile(s.Open, r.Image, dest, null, null, 3, noWait); }
+                    catch (Untrusted) { more = true; }
+                    Check("... and so is a file larger than the list says", more && !File.Exists(dest) && !File.Exists(dest + ".part"));
+                    s.Files[r.Image.Url] = good;
+                    s.Files.Remove(r.Image.Url);
+                    s.Asked.Clear();
+                    bool missing = false;
+                    try { Channel.DownloadFile(s.Open, r.Image, dest, null, null, 5, noWait); }
+                    catch (NetFailure e) { missing = e.Missing; }
+                    Check("... a file that is not there is said at once, not asked for again", missing && s.Asked.Count == 1);
+                    s.Files[r.Image.Url] = good;
+                    bool stopped = Throws(delegate { Channel.DownloadFile(s.Open, r.Image, dest, null, delegate { return true; }, 5, noWait); });
+                    Check("... and a download that is stopped stops", stopped && !File.Exists(dest));
+                    if (File.Exists(dest + ".part")) File.Delete(dest + ".part");
+                }
+
+                // ---- what the signed list next to an image says of it
+                {
+                    if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                    Directory.CreateDirectory(dir);
+                    byte[] image = Utf8(new string('h', 6000));
+                    string path = Path.Combine(dir, "LibreELEC-Hades-2.0-Generic.x86_64.img.gz");
+                    File.WriteAllBytes(path, image);
+                    string hash = Sha(image, 0, image.Length);
+                    Func<byte[], byte[], OriginCheck> with = delegate(byte[] catalog, byte[] sig)
+                    {
+                        File.WriteAllBytes(Path.Combine(dir, "hades-releases.json"), catalog);
+                        File.WriteAllBytes(Path.Combine(dir, "hades-releases.json.sig"), sig);
+                        return Release.Check(path, hash, Release.PublisherKeys());
+                    };
+                    byte[] listed = Catalog(Entry("1.4", 1040099, Utf8("old")), Entry("2.0", 2000099, image));
+                    bool before = Release.Present(path);
+                    OriginCheck c = with(listed, CatalogSignature(RelSeed, listed));
+                    Check("next to an image: hades-releases.json.sig is a signature to check (its SHA-256 is worked out)", !before && Release.Present(path));
+                    Check("... the signed list of releases that names it (SHA-256 and size) verifies it, with its release",
+                          c.Result == Origin.Verified && c.Catalog && c.Version == "2.0" && c.Line == Path.GetFileName(path));
+                    byte[] policy = PolicyData(4, new[] { RootSeed }, new[] { RelSeed }, 2000100, "[]");
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json"), policy);
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json.sig"), PolicySignature(policy, RootSeed));
+                    c = with(listed, CatalogSignature(RelSeed, listed));
+                    Check("... unless the policy next to it puts that release below its floor: then it is not written", c.Result == Origin.NoMatch &&
+                          c.What == Found.Withdrawn && c.Version == "2.0" && !MainForm.OriginText(c).Contains("SHA256SUMS"));
+                    policy = PolicyData(4, new[] { RootSeed }, new[] { RelSeed }, 0, "[2000099]");
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json"), policy);
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json.sig"), PolicySignature(policy, RootSeed));
+                    c = with(listed, CatalogSignature(RelSeed, listed));
+                    Check("... or has revoked it", c.Result == Origin.NoMatch && c.What == Found.Withdrawn);
+                    policy = PolicyData(4, new[] { RootSeed }, new[] { OtherSeed }, 0, "[]");
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json"), policy);
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json.sig"), PolicySignature(policy, RootSeed));
+                    c = with(listed, CatalogSignature(OtherSeed, listed));
+                    OriginCheck old = with(listed, CatalogSignature(RelSeed, listed));
+                    Check("... the release keys are those of that policy (a new key signs; the old one, which it no longer names, does not)",
+                          c.Result == Origin.Verified && old.Result == Origin.NoMatch && old.What == Found.OtherKey);
+                    // (a policy of someone else, with its own root key and release key)
+                    policy = PolicyData(4, new[] { OtherRootSeed }, new[] { OtherSeed }, 0, "[]");
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json"), policy);
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json.sig"), PolicySignature(policy, OtherRootSeed));
+                    c = with(listed, CatalogSignature(RelSeed, listed));
+                    Check("... a policy there that no root key signs is not taken: the keys written in the program", c.Result == Origin.Verified &&
+                          c.Why.Contains("not taken"));
+                    File.Delete(Path.Combine(dir, "hades-policy.json"));
+                    File.Delete(Path.Combine(dir, "hades-policy.json.sig"));
+                    byte[] other = Catalog(Entry("2.0", 2000099, Utf8(new string('h', 5999) + "i")));
+                    c = with(other, CatalogSignature(RelSeed, other));
+                    Check("... a signed list that gives its name another SHA-256: not written", c.Result == Origin.NoMatch && c.What == Found.OtherHash &&
+                          c.Catalog);
+                    c = with(listed, CatalogSignature(OtherSeed, listed));
+                    Check("... a list signed by a key that is not of LibreELEC Hades: not written", c.Result == Origin.NoMatch && c.What == Found.OtherKey);
+                    byte[] changed = (byte[])listed.Clone();
+                    changed[changed.Length - 4] ^= 1;
+                    c = with(changed, CatalogSignature(RelSeed, listed));
+                    Check("... a list changed after it was signed: not written", c.Result == Origin.NoMatch && c.What == Found.Changed);
+                    byte[] notThere = Catalog(Entry("1.4", 1040099, Utf8("old")));
+                    c = with(notThere, CatalogSignature(RelSeed, notThere));
+                    Check("... a signed list that does not name it, and no SHA256SUMS: not signed (the question before writing it)",
+                          c.Result == Origin.NotSigned);
+                    byte[] sums = Utf8(hash + "  " + Path.GetFileName(path) + "\n");
+                    File.WriteAllBytes(Path.Combine(dir, Release.SumsName), sums);
+                    File.WriteAllText(Path.Combine(dir, Release.SignatureName), SignatureFile(Ed25519.PublicKey(RelSeed),
+                                      Ed25519.Sign(RelSeed, Concat(Utf8(Release.Label), sums))), new UTF8Encoding(false));
+                    c = with(listed, CatalogSignature(OtherSeed, listed));
+                    Check("... SHA256SUMS signed verifies it all the same, whatever a list of releases next to it says (but a withdrawal)",
+                          c.Result == Origin.Verified && !c.Catalog);
+                    policy = PolicyData(4, new[] { RootSeed }, new[] { RelSeed }, 2000100, "[]");
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json"), policy);
+                    File.WriteAllBytes(Path.Combine(dir, "hades-policy.json.sig"), PolicySignature(policy, RootSeed));
+                    c = with(listed, CatalogSignature(RelSeed, listed));
+                    Check("... but a withdrawal by the policy next to it counts even then", c.Result == Origin.NoMatch && c.What == Found.Withdrawn);
+                }
+
+                // ---- the window: asked, chosen, downloaded, checked
+                {
+                    if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                    Directory.CreateDirectory(dir);
+                    byte[][] images;
+                    Server s = Channel3(out images);
+                    using (var form = new DownloadForm(s.Open, Base, dir))
+                    {
+                        form.Show();
+                        Pump(delegate { return form.Answered; }, 60);
+                        Check("window: it offers the two releases that may be installed", form.Offered == 2 && form.Noted.Contains("1 release"));
+                        form.Pick(1);
+                        Pump(delegate { return true; }, 1);
+                        Check("... an earlier one is said to be one", form.Noted.Contains("1.4 is not the newest release (2.0)"));
+                        form.Pick(0);
+                        form.Start();
+                        Pump(delegate { return !form.Downloading; }, 60);
+                        string got = form.ImagePath;
+                        Check("... the newest is downloaded into the folder, with the signed list and the policy next to it",
+                              form.DialogResult == System.Windows.Forms.DialogResult.OK && got == Path.Combine(dir, "LibreELEC-Hades-2.0-Generic.x86_64.img.gz") &&
+                              File.Exists(got) && File.Exists(Path.Combine(dir, "hades-releases.json.sig")) && File.Exists(Path.Combine(dir, "hades-policy.json")));
+                        OriginCheck c = got == null ? null : Release.Check(got, Engine.FileHash(got, null, null), Release.PublisherKeys());
+                        Check("... and the installer takes it as signed by LibreELEC Hades", c != null && c.Result == Origin.Verified && c.Catalog && c.Version == "2.0");
+                    }
+                    using (var form = new DownloadForm(s.Open, Base, dir))
+                    {
+                        form.Show();
+                        Pump(delegate { return form.Answered; }, 60);
+                        form.Pick(1);
+                        string there = Path.Combine(dir, "LibreELEC-Hades-1.4-Generic.x86_64.img.gz");
+                        File.WriteAllBytes(there, Utf8("not that one"));
+                        form.Start();
+                        Pump(delegate { return !form.Downloading; }, 60);
+                        Check("... a file of that name there already that is not the release is left as it is, and it says so",
+                              form.DialogResult != System.Windows.Forms.DialogResult.OK && File.ReadAllText(there) == "not that one" &&
+                              form.StatusText.Contains("Move it away"));
+                        File.Delete(there);
+                    }
+                    s.Broken = true;
+                    using (var form = new DownloadForm(s.Open, Base, dir))
+                    {
+                        form.Show();
+                        Pump(delegate { return form.Answered; }, 60);
+                        Check("... GitHub out of reach: nothing offered, and it says so", form.Offered == 0 && form.Said.Contains("could not be reached"));
+                    }
+                }
+            }
+            finally
+            {
+                Release.TestKeys = null;
+                Channel.TestRoots = null;
+                if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            }
+        }
+
+        // A body that waits, after so many bytes, until the answer is dropped (a download caught half way, for a picture)
+        sealed class HoldStream : Stream
+        {
+            readonly byte[] data;
+            int at;
+            readonly int hold;
+            public readonly System.Threading.ManualResetEvent Dropped = new System.Threading.ManualResetEvent(false);
+
+            public HoldStream(byte[] data, int hold) { this.data = data; this.hold = hold; }
+            public override bool CanRead { get { return true; } }
+            public override bool CanSeek { get { return false; } }
+            public override bool CanWrite { get { return false; } }
+            public override long Length { get { throw new NotSupportedException(); } }
+            public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+            public override void SetLength(long value) { throw new NotSupportedException(); }
+            public override void Write(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (at >= hold)
+                {
+                    Dropped.WaitOne(60000);
+                    throw new IOException("dropped");
+                }
+                int n = Math.Min(count, hold - at);
+                Buffer.BlockCopy(data, at, buffer, offset, n);
+                at += n;
+                return n;
+            }
+        }
+
+        // The window of "Download...": "36-download-offer" (the releases offered), "37-download-earlier" (an earlier one chosen),
+        // "38-download-progress" (half way), "39-download-no-list" (a channel of before 2.0)
+        static void CaptureDownload(string directory)
+        {
+            string dir = Path.Combine(directory, "download");
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+            Release.TestKeys = new[] { Ed25519.PublicKey(RelSeed) };
+            Channel.TestRoots = new[] { Ed25519.PublicKey(RootSeed) };
+            try
+            {
+                byte[][] images;
+                Server s = Channel3(out images);
+                // (the sizes of real images, for the picture: the bytes of the list are not downloaded here, but for the third)
+                string text = Encoding.UTF8.GetString(s.Files[Base + "hades-releases.json"]).Replace("\"size\": 5000,", "\"size\": 1112539136,")
+                                                                                            .Replace("\"size\": 3000,", "\"size\": 1089470464,");
+                s.Files[Base + "hades-releases.json"] = Utf8(text);
+                s.Files[Base + "hades-releases.json.sig"] = CatalogSignature(RelSeed, s.Files[Base + "hades-releases.json"]);
+                HoldStream held = null;
+                Channel.Opener open = delegate(string url, long from)
+                {
+                    if (!url.EndsWith(".img.gz")) return s.Open(url, from);
+                    var a = new Channel.Answer();
+                    a.Ranged = true;
+                    held = new HoldStream(new byte[1112539136 / 1024], 1112539136 / 1024 / 3);
+                    a.Body = held;
+                    HoldStream h = held;
+                    a.Abort = delegate { h.Dropped.Set(); };
+                    return a;
+                };
+                using (var form = new DownloadForm(open, Base, dir))
+                {
+                    form.Show();
+                    Pump(delegate { return form.Answered; }, 60);
+                    Save(form, Path.Combine(directory, "36-download-offer.png"));
+                    form.Pick(1);
+                    Pump(delegate { return true; }, 1);
+                    Save(form, Path.Combine(directory, "37-download-earlier.png"));
+                    form.Pick(0);
+                    form.Start();
+                    Pump(delegate { return form.StatusText.Contains(L.T("Downloading:", "Descargando:")); }, 30);
+                    // (the picture shows a download well under way: the bytes of a gigabyte are not sent here)
+                    form.ShowProgress(Channel.Downloading, 431L << 20, 1112539136);
+                    Pump(delegate { return true; }, 1);
+                    Save(form, Path.Combine(directory, "38-download-progress.png"));
+                    form.ClickCancel();
+                    Pump(delegate { return !form.Downloading; }, 60);
+                    bool ok = !form.Downloading && !File.Exists(Path.Combine(dir, "LibreELEC-Hades-2.0-Generic.x86_64.img.gz.part"));
+                    if (!ok) ++captureFailures;
+                    File.WriteAllText(Path.Combine(directory, "38-state.txt"), (ok ? "ok:   " : "FAIL: ") +
+                                      "the download caught half way stops at Stop, and leaves no part behind\r\n");
+                }
+                s.Files.Remove(Base + "hades-releases.json");
+                using (var form = new DownloadForm(s.Open, Base, dir))
+                {
+                    form.Show();
+                    Pump(delegate { return form.Answered; }, 60);
+                    Save(form, Path.Combine(directory, "39-download-no-list.png"));
+                }
+            }
+            finally
+            {
+                Release.TestKeys = null;
+                Channel.TestRoots = null;
+                Directory.Delete(dir, true);
+            }
+        }
+    }
+}

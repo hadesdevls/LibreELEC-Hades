@@ -16,9 +16,9 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) { throw "The C# compiler of Windows was not found: $csc" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $product = 'AssemblyInfo.cs', 'Model.cs', 'Image.cs', 'BootMenus.cs', 'Diagnostics.cs', 'Disks.cs', 'SecureBoot.cs', 'Ext4.cs', 'Fat.cs',
-           'SecureJob.cs', 'Operations.cs', 'Ui.cs', 'Signature.cs', 'Window.cs', 'FirmwareBoot.cs', 'Program.cs'
+           'SecureJob.cs', 'Operations.cs', 'Ui.cs', 'Signature.cs', 'Download.cs', 'Window.cs', 'FirmwareBoot.cs', 'Program.cs'
 $tests = 'TestVectors.cs', 'SecureBootTests.cs', 'SecureBootCapture.cs', 'SecureBootVhd.cs', 'Tests.cs', 'BootTests.cs', 'VhdTest.cs',
-         'FirmwareBootTests.cs', 'SignatureTests.cs'
+         'FirmwareBootTests.cs', 'SignatureTests.cs', 'DownloadTests.cs'
 # The sources are UTF-8 without a byte order mark: /codepage says so, or the accents and quotes of the texts
 # would depend on what the compiler guesses.
 # There is no /deterministic: the compiler that Windows brings is the one of C# 5 (.NET Framework 4), which does

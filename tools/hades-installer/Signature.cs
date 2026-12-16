@@ -151,6 +151,7 @@ namespace Hades.Installer
         Changed,           // NoMatch: the signature does not hold for SHA256SUMS
         OtherHash,         // NoMatch: the signed list names the image with another SHA-256
         Unreadable,        // NoMatch: the files of the signature could not be read, or the list is too large
+        Withdrawn,         // NoMatch: the signed list of releases names the image, and the policy next to it has withdrawn that release
     }
 
     sealed class OriginCheck
@@ -164,6 +165,10 @@ namespace Hades.Installer
         public string Files = "";
         // Not verified, and there are copies of a second download next to the image too, none of them of this image
         public bool OtherCopies;
+        // What was found is of the signed list of releases next to the image (hades-releases.json: Channel.CheckCatalog), not of
+        // SHA256SUMS; Version: the release that it names the image as, when it names it
+        public bool Catalog;
+        public string Version = "";
 
         public static OriginCheck Of(Origin result, Found what, string why)
         {
@@ -210,12 +215,12 @@ namespace Hades.Installer
             using (SHA256 sha = SHA256.Create()) return Words.Hex(sha.ComputeHash(key)).Substring(0, 16);
         }
 
-        // Whether there is a signature next to the image (also a copy of a second download, CopyNames()), so that its SHA-256
-        // has to be worked out to check it
+        // Whether there is a signature next to the image (also a copy of a second download, CopyNames(), or the signed list of
+        // releases that "Download..." keeps), so that its SHA-256 has to be worked out to check it
         public static bool Present(string imagePath)
         {
             string dir = Path.GetDirectoryName(Path.GetFullPath(imagePath));
-            if (File.Exists(Path.Combine(dir, SignatureName))) return true;
+            if (File.Exists(Path.Combine(dir, SignatureName)) || Channel.Present(dir)) return true;
             try
             {
                 return CopyNames(dir, SignatureName, OtherSignature).Length > 0;
@@ -275,7 +280,29 @@ namespace Hades.Installer
         // of the keys and whose list has the SHA-256 of this image verifies it, exactly as the two under their plain names
         // would. Nothing else is taken from them. Else what the plain names gave is what was found, and OtherCopies says that
         // copies were there too.
+        //
+        // The signed list of releases next to the image (hades-releases.json, which "Download..." keeps there:
+        // Channel.CheckCatalog) verifies it as well, with the keys of the policy next to it when a root key signs that.
+        // What it says counts when SHA256SUMS does not verify the image, and always when it says that the policy has withdrawn
+        // that release: such an image is not written.
         public static OriginCheck Check(string imagePath, string imageHash, byte[][] keys)
+        {
+            OriginCheck sums = CheckSums(imagePath, imageHash, keys);
+            if (imageHash == null) return sums;
+            OriginCheck listed = Channel.CheckCatalog(imagePath, imageHash, keys);
+            if (listed == null) return sums;
+            if (listed.What == Found.Withdrawn || (sums.Result != Origin.Verified && listed.Result == Origin.Verified))
+            {
+                listed.Why += "; " + SumsName + ": " + sums.Why;
+                return listed;
+            }
+            // (neither verifies it: what does not hold counts first, as for SHA256SUMS alone)
+            if (sums.Result == Origin.Verified || sums.Result == Origin.NoMatch || listed.Result != Origin.NoMatch) return sums;
+            listed.Why += "; " + SumsName + ": " + sums.Why;
+            return listed;
+        }
+
+        static OriginCheck CheckSums(string imagePath, string imageHash, byte[][] keys)
         {
             string dir;
             try

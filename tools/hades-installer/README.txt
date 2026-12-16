@@ -13,6 +13,10 @@ In this folder
   SHA256SUMS, SHA256SUMS.sig     the list of the files of the release and its signature: with them the
                                  installer checks that the image is the one LibreELEC Hades published
   LEEME.txt                      this same text, in Spanish
+  If you only have the installer, its link "Download..." (next to "Choose another...") gets the image
+  from the releases of LibreELEC Hades on GitHub: the newest, or an earlier one that has not been
+  withdrawn. It keeps it in your Downloads folder (or another one that you choose), with the signed list
+  of the releases next to it, and only once it matches that list.
 
 What you need
   - Windows 10 or 11.
@@ -74,7 +78,7 @@ Starting Hades from Windows, without the key
 
 Updating to a new version
   1. Put the new image (.img.gz and its .sha256, with SHA256SUMS and SHA256SUMS.sig of its release) in
-     this folder, or pick it with "Choose another...".
+     this folder, or pick it with "Choose another...", or get it with "Download...".
   2. Open the installer and choose the drive or the disk that already has Hades (it says so under its
      name: "has LibreELEC Hades"). The green button "Update LibreELEC Hades" appears.
   3. Updating replaces only the system. Your settings, your add-ons and whatever you have saved stay as
@@ -181,7 +185,8 @@ What the installer never does
   - It does not touch the boot of Windows or its boot partition.
   - It does not change the keys of Secure Boot or the boot entries of the PC (only, with the Secure Boot box
     ticked, the three variables that ask shim to offer the key of Hades, and it can delete them again).
-  - It sends nothing anywhere: it does not use the network.
+  - It sends nothing anywhere. It uses the network only when you click "Download...", and then only to
+    fetch from GitHub the signed list of the releases and the image that you choose.
   What it does is written to LibreELEC-Hades-Installer.log, next to the program. That file names the
   disks of your PC: delete it before you pass this folder on to someone else.
 

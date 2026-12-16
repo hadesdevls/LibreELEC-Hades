@@ -442,6 +442,8 @@ namespace Hades.Installer
                       match && Engine.FileHash(raw, null, null) != Engine.ExpectedHash(raw) && Engine.ExpectedHash(packed) == null);
                 // whether an image is the one that LibreELEC Hades published: SHA256SUMS signed (SignatureTests.cs)
                 Signatures(directory);
+                // the releases that LibreELEC Hades publishes, downloaded when the user asks (DownloadTests.cs)
+                Downloads(directory);
 
                 // A partition that a program does not let go of. The program that serves the files of Windows
                 // to WSL is told from the others that Windows starts in the same way; and the question that is
@@ -1812,6 +1814,7 @@ namespace Hades.Installer
             // an image with its signed list: verified (with the key of the tests trusted), and the same list with the keys of
             // the publisher (it does not match); and the question before an image that is not signed
             CaptureSignatures(directory, stick);
+            CaptureDownload(directory);
             using (var form = new MainForm(image))
             {
                 form.Show();

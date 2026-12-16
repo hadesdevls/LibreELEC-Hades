@@ -195,6 +195,7 @@ namespace Hades.Installer
         readonly Panel line1 = new Panel();
         readonly Label imageLabel = new Label();
         readonly PillButton imageButton = new PillButton();
+        readonly LinkLabel download = new LinkLabel();   // "Download...": DownloadForm, the only use of the network
         readonly RadioButton usb = new ThemedRadio();
         readonly RadioButton inside = new ThemedRadio();
         readonly Panel listFrame = new Panel();
@@ -290,6 +291,7 @@ namespace Hades.Installer
             one.Number = 1;
             two.Number = 2;
             imageButton.Click += delegate { ChooseImage(); };
+            download.LinkClicked += delegate { ChooseDownload(); };
             imageButton.Outline = true;
             refresh.Outline = true;
 
@@ -339,7 +341,7 @@ namespace Hades.Installer
             donePanel.Controls.Add(doneRestart);
             donePanel.Controls.Add(doneShortcut);
 
-            Controls.AddRange(new Control[] { donePanel, header, one, line1, imageLabel, imageButton, two, usb, inside, listFrame, missing,
+            Controls.AddRange(new Control[] { donePanel, header, one, line1, imageLabel, imageButton, download, two, usb, inside, listFrame, missing,
                                               refresh, options, stages, secureBox, diagnostics, bar, status, go, update });
             // the header is the last stop of the Tab key: the keyboard starts where it did, not at the language link
             header.TabIndex = Controls.Count;
@@ -388,9 +390,13 @@ namespace Hades.Installer
             B(one, 24, T, 560, 28);
             one.Font = two.Font = Ui.F(15f, "semi");
             imageLabel.Font = Ui.F(13f);
-            B(imageLabel, 24, T + 30, 580, 38);
+            B(imageLabel, 24, T + 30, 564, 38);
             B(imageButton, 596, T - 2, 140, 32);
             imageButton.Font = Ui.F(13f);
+            B(download, 596, T + 36, 140, 22);
+            download.TextAlign = ContentAlignment.MiddleCenter;
+            download.LinkColor = download.VisitedLinkColor = Ui.Dark ? Ui.WarmText : Color.FromArgb(40, 80, 170);
+            download.ActiveLinkColor = Ui.Text;
             line1.BackColor = Ui.Hair;
             B(line1, 24, T + 72, 712, 1);
             B(two, 24, T + 82, 560, 28);
@@ -551,6 +557,7 @@ namespace Hades.Installer
             restartButton.Text = doneRestart.Text = FirmwareBoot.Title;
             one.Text = L.T("LibreELEC Hades image", "Imagen de LibreELEC Hades");
             imageButton.Text = L.T("Choose another...", "Elegir otra...");
+            download.Text = L.T("Download...", "Descargar...");
             two.Text = L.T("Where do you want it?", "¿Dónde lo quieres?");
             usb.Text = L.T("On a USB drive (recommended)", "En una unidad USB (recomendado)");
             inside.Text = Native.Uefi ? L.T("On a secondary internal disk", "En un disco interno secundario")
@@ -675,6 +682,18 @@ namespace Hades.Installer
                 if (best != null) break;
             }
             return best;
+        }
+
+        // An image downloaded from the releases of LibreELEC Hades (DownloadForm), with the signed list that vouches for it next to it
+        void ChooseDownload()
+        {
+            if (busy) return;
+            using (var form = new DownloadForm())
+            {
+                if (form.ShowDialog(this) != DialogResult.OK || form.ImagePath == null) return;
+                SetImage(form.ImagePath);
+                LoadDisks();
+            }
         }
 
         void ChooseImage()
@@ -1036,8 +1055,9 @@ namespace Hades.Installer
             bool noMatch = origin != null && origin.Result == Origin.NoMatch && (imageState == "ok" || imageState == "unchecked");
             if (noMatch)
             {
-                imageLabel.Text = name + L.T("Not the image that LibreELEC Hades signed: it is not written",
-                                             "No es la imagen que firmó LibreELEC Hades: no se escribe");
+                imageLabel.Text = name + (origin.What == Found.Withdrawn
+                    ? L.T("A release that LibreELEC Hades has withdrawn: it is not written", "Una versión que LibreELEC Hades ha retirado: no se escribe")
+                    : L.T("Not the image that LibreELEC Hades signed: it is not written", "No es la imagen que firmó LibreELEC Hades: no se escribe"));
                 color = Ui.Danger;
             }
             else switch (imageState)
@@ -1185,6 +1205,7 @@ namespace Hades.Installer
             language.LinkColor = language.VisitedLinkColor = busy ? Ui.TextOffOnInk : Ui.InkSoft;
             restart.LinkColor = restart.VisitedLinkColor = language.LinkColor;
             remove.LinkColor = remove.VisitedLinkColor = busy ? Ui.TextOff : (Ui.Dark ? Ui.WarmText : Color.FromArgb(40, 80, 170));
+            download.LinkColor = download.VisitedLinkColor = remove.LinkColor;
             // The box of the diagnostics. An image from before them has no switch to turn on: the box is off
             // and says why. One that has them on already writes them on whatever is asked: the box is on,
             // cannot be changed, and says so. Else it is what the user set it to, and until then what the
@@ -1276,8 +1297,8 @@ namespace Hades.Installer
             switch (imageState)
             {
                 case "none":
-                    return L.T("There is no Hades image (.img.gz) next to this program. Choose one.",
-                               "No hay ninguna imagen de Hades (.img.gz) junto a este programa. Elige una.");
+                    return L.T("There is no Hades image (.img.gz) next to this program. Choose one, or download it.",
+                               "No hay ninguna imagen de Hades (.img.gz) junto a este programa. Elige una, o descárgala.");
                 case "damaged":
                     return L.T("The image is damaged or incomplete (its checksum does not match). Copy it again.",
                                "La imagen está dañada o incompleta (su huella no coincide). Vuelve a copiarla.");
@@ -1792,6 +1813,31 @@ namespace Hades.Installer
 
         static string OriginWhat(OriginCheck found)
         {
+            // (what the signed list of releases that "Download..." keeps next to the image says: Channel.CheckCatalog)
+            if (found.Catalog)
+                switch (found.What)
+                {
+                    case Found.Withdrawn:
+                        return L.T("LibreELEC Hades has withdrawn this release (" + found.Version + "), most likely for its security: " +
+                                   "its policy no longer lets it be installed. Download a newer one.",
+                                   "LibreELEC Hades ha retirado esta versión (" + found.Version + "), lo más probable por su seguridad: " +
+                                   "su política ya no deja instalarla. Descarga una más nueva.");
+                    case Found.OtherHash:
+                        return L.T("The signed list of releases next to it (hades-releases.json) gives this image another checksum: it " +
+                                   "was changed. Download it again.",
+                                   "La lista firmada de versiones que hay junto a ella (hades-releases.json) da otra huella para esta " +
+                                   "imagen: se cambió. Vuelve a descargarla.");
+                    case Found.NotListed:
+                    case Found.NotHashed:
+                    case Found.NoList:
+                        return L.T("The signed list of releases next to it (hades-releases.json) does not list this image.",
+                                   "La lista firmada de versiones que hay junto a ella (hades-releases.json) no incluye esta imagen.");
+                    default:
+                        return L.T("The list of releases next to it (hades-releases.json) does not hold its signature of LibreELEC " +
+                                   "Hades. Download the image again.",
+                                   "La lista de versiones que hay junto a ella (hades-releases.json) no cuadra con su firma de " +
+                                   "LibreELEC Hades. Vuelve a descargar la imagen.");
+                }
             switch (found.What)
             {
                 case Found.NoSignature:
@@ -1834,13 +1880,15 @@ namespace Hades.Installer
                 "and this installer checks it with the keys of LibreELEC Hades. This image has no such signature, so nothing " +
                 "says who made it.\r\n\r\n" +
                 "If you downloaded it from the release page of LibreELEC Hades, cancel, put SHA256SUMS and SHA256SUMS.sig of the " +
-                "same release next to it, and choose it again. Releases before 1.2.3 have no signature.\r\n\r\n" +
+                "same release next to it, and choose it again, or download it with \"Download...\" in this window. Releases " +
+                "before 1.2.3 have no signature.\r\n\r\n" +
                 "Write it anyway only if you trust where it comes from, such as an image you built yourself.",
                 "LibreELEC Hades firma la lista de los archivos de cada versión (SHA256SUMS, con su firma SHA256SUMS.sig), y " +
                 "este instalador la comprueba con las claves de LibreELEC Hades. Esta imagen no tiene esa firma, así que nada " +
                 "dice quién la hizo.\r\n\r\n" +
                 "Si la descargaste de la página de la versión de LibreELEC Hades, cancela, pon junto a ella SHA256SUMS y " +
-                "SHA256SUMS.sig de esa misma versión, y vuelve a elegirla. Las versiones anteriores a 1.2.3 no tienen firma.\r\n\r\n" +
+                "SHA256SUMS.sig de esa misma versión, y vuelve a elegirla, o descárgala con «Descargar...» en esta ventana. " +
+                "Las versiones anteriores a 1.2.3 no tienen firma.\r\n\r\n" +
                 "Escríbela de todos modos solo si te fías de su origen, como una imagen que compilaste tú.");
             if (secure)
                 details += L.T("\r\n\r\nSecure Boot is ticked: this PC's own key will sign the start of this image, so the PC will trust it.",
