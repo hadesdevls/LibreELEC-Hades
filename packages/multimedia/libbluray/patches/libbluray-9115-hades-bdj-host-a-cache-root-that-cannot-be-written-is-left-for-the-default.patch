@@ -1,0 +1,53 @@
+From 839e89a00486765bc724f7ff19ce0211c955d016 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:45:32 +0000
+Subject: [PATCH] hades-bdj-host: a cache root that cannot be written is left
+ for the default
+
+The BD-J service with BD-Live is given --cache-root, the folder in which a
+disc keeps what it downloads (its binding unit data area) from one time it
+is played to the next: a file system of its own that the system mounts
+there. Where that folder is not there or cannot be written (it could not be
+mounted), the server takes the default, a folder in the instance's own
+memory that ends with it, as the service without BD-Live does, and says so
+in its log. The disc then keeps nothing and plays as before, instead of
+being given a binding unit root it cannot write to.
+
+A folder that is given and can be written is used as it is.
+---
+ src/tools/hades_bdj_host.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/tools/hades_bdj_host.c b/src/tools/hades_bdj_host.c
+index 233dc85..7a50da9 100644
+--- a/src/tools/hades_bdj_host.c
++++ b/src/tools/hades_bdj_host.c
+@@ -26,6 +26,10 @@
+  *
+  *   hades-bdj-host [--fd N] [--java-home DIR] [--persistent-root DIR] [--cache-root DIR]
+  *
++ * --cache-root is where a disc keeps what it downloads with BD-Live (its binding unit data area):
++ * the service with BD-Live gives a folder that lasts (hades-bdj-net@.service). The default, and a
++ * folder given that cannot be written, is one in the instance's own memory, which ends with it.
++ *
+  * Builds for tests (-Dhades_bdj_test=true, never in an image) also take --no-sandbox.
+  */
+ 
+@@ -236,6 +240,14 @@ int main(int argc, char **argv)
+         cfg.persistent_root = NULL;
+     }
+ 
++    /* without a writable folder for what the disc downloads, the default: nothing is kept */
++    if (strcmp(cfg.cache_root, DEFAULT_CACHE_ROOT) &&
++        (stat(cfg.cache_root, &st) != 0 || !S_ISDIR(st.st_mode) || access(cfg.cache_root, W_OK) != 0)) {
++        fprintf(stderr, "hades-bdj-host: %s cannot be written: what the disc downloads is not kept\n",
++                cfg.cache_root);
++        cfg.cache_root = DEFAULT_CACHE_ROOT;
++    }
++
+     rc = bd_bdj_host_run(fd, &cfg);
+ 
+     /* the JVM's threads are not waited for: the process ends with the disc */
+-- 
+2.53.0
+
