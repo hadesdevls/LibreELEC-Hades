@@ -31,8 +31,8 @@ PKG_CMAKE_OPTS_TARGET="-DBUILD_SHARED_LIBS=OFF \
                        -DUHDR_ENABLE_LOGS=OFF \
                        -DUHDR_ENABLE_INSTALL=OFF"
 
-# (its install targets are off when cross compiling: the library, its header and a pkg-config file by hand; the library
-# is static, so its .pc names libjpeg, which it needs at the link)
+# (its install targets are off when cross compiling: the library, its header and a pkg-config file by hand, into the
+# sysroot; the library is static, so its .pc names libjpeg, which it needs at the link)
 makeinstall_target() {
   mkdir -p ${SYSROOT_PREFIX}/usr/lib/pkgconfig ${SYSROOT_PREFIX}/usr/include
   cp -a libuhdr.a ${SYSROOT_PREFIX}/usr/lib/
@@ -50,4 +50,19 @@ Requires: libjpeg
 Libs: -L\${libdir} -luhdr
 Cflags: -I\${includedir}
 EOF
+
+  # into the image only its licences, whose notices go with the binary that links it (kodi.bin), each with its
+  # copyright line: its own MIT text (the one of its two licences taken), the Apache-2.0 text of image_io, the BSD text
+  # of modp_b64 (compiled into image_io), and Adobe's notice for the gain map, which its licence asks to go with it
+  local f
+  for f in LICENSE-MIT third_party/image_io/LICENSE third_party/image_io/src/modp_b64/LICENSE \
+    adobe-hdr-gain-map-license/NOTICE; do
+    [ -f ${PKG_BUILD}/${f} ] || die "libultrahdr: no ${f}"
+  done
+  mkdir -p ${INSTALL}/usr/share/licenses/${PKG_NAME}
+    cp -p ${PKG_BUILD}/LICENSE-MIT ${INSTALL}/usr/share/licenses/${PKG_NAME}/LICENSE-MIT
+    cp -p ${PKG_BUILD}/third_party/image_io/LICENSE ${INSTALL}/usr/share/licenses/${PKG_NAME}/image_io-LICENSE
+    cp -p ${PKG_BUILD}/third_party/image_io/src/modp_b64/LICENSE \
+      ${INSTALL}/usr/share/licenses/${PKG_NAME}/modp_b64-LICENSE
+    cp -p ${PKG_BUILD}/adobe-hdr-gain-map-license/NOTICE ${INSTALL}/usr/share/licenses/${PKG_NAME}/NOTICE-Adobe-gain-map
 }

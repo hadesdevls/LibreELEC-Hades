@@ -2016,11 +2016,37 @@ uhdr_host() {
   ' _ "$d" "$arch" "$tc" "$RG_JOBS" "$nonet" || { tail -n 20 "$d/cmake.log" "$d/build.log" >&2; return 1; }
   echo "$d/prefix"
 }
+# (2.0) the licences of libultrahdr in the image: the makeinstall_target of the recipe <text> run on the files of its
+# archive <archive> (a stand-in for the library; a sandbox for the sysroot and for the image), and what it leaves in
+# the image's /usr/share/licenses/libultrahdr read by the copyright lines of the three texts and Adobe's notice;
+# exit 0 when all four are there, else the missing ones on stdout
+uhdr_licences() {
+  local arch=$1 recipe=$2 d L miss=""
+  d=$(mktemp -d) || return 1
+  mkdir -p "$d/src" "$d/build" "$d/sysroot" "$d/install" && tar -xzf "$arch" -C "$d/src" --strip-components=1 &&
+    : > "$d/build/libuhdr.a" || { rg_rm "$d"; return 1; }
+  (
+    cd "$d/build" || exit 1
+    PKG_BUILD=$d/src SYSROOT_PREFIX=$d/sysroot INSTALL=$d/install
+    die() { echo "die: $*"; exit 1; }
+    eval "$recipe" && makeinstall_target
+  ) > "$d/install.log" 2>&1 || miss="the recipe's makeinstall_target failed: $(tail -n 1 "$d/install.log");"
+  L=$d/install/usr/share/licenses/libultrahdr
+  [ -f "$d/sysroot/usr/lib/libuhdr.a" ] || miss="$miss the library not in the sysroot;"
+  grep -rqF 'Copyright (c) 2022 The Android Open Source Project' "$L" 2> /dev/null || miss="$miss its MIT text;"
+  grep -rqF 'Apache License' "$L" 2> /dev/null || miss="$miss the Apache-2.0 text of image_io;"
+  grep -rqF 'Copyright (c) 2005, 2006  Nick Galbreath' "$L" 2> /dev/null || miss="$miss the BSD text of modp_b64;"
+  grep -rqxF 'This product includes Gain Map technology under license by Adobe.' "$L" 2> /dev/null ||
+    miss="$miss Adobe's notice;"
+  rg_rm "$d"
+  [ -z "$miss" ] || { echo "$miss"; return 1; }
+}
 # (2.0) a JPEG photo with a gain map shown in HDR: HdrGainMap.cpp with the libultrahdr of its recipe
 # (gainmap/gainmap_test.cpp), HdrPicture.cpp and the build in the source (gainmap/gainmap_src.py), the recipe of Kodi
-# that brings libultrahdr and requires it, and their mutants
+# that brings libultrahdr and requires it, the licences that its recipe puts in the image (uhdr_licences, and its
+# mutant: the recipe without Adobe's notice), and their mutants
 stage_gainmap() {
-  local km
+  local km um arch r
   FFB=$(rg_ff_bridge) || rg_fail "the FFmpeg of the bridge"
   UHDR=$(uhdr_host) || rg_fail "libultrahdr of its recipe"
   km=$(git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:packages/mediacenter/kodi/package.mk")
@@ -2029,6 +2055,20 @@ stage_gainmap() {
     rg_item gainmap-recipe PASSED "Kodi for GBM brings libultrahdr $(rg_pkgvar packages/graphics/libultrahdr PKG_VERSION) and requires it"
   else
     rg_item gainmap-recipe FAILED "the recipe of Kodi does not bring libultrahdr, or does not require it"
+  fi
+  um=$(git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:packages/graphics/libultrahdr/package.mk")
+  arch=$(rg_source libultrahdr "libultrahdr-$(rg_pkgvar packages/graphics/libultrahdr PKG_VERSION).tar.gz")
+  if [ -z "$arch" ]; then
+    rg_item gainmap-licences FAILED "no archive of libultrahdr in REGRESS_SOURCES"
+  elif r=$(uhdr_licences "$arch" "$um"); then
+    rg_item gainmap-licences PASSED "libultrahdr's recipe puts in the image its MIT text, those of image_io and modp_b64 and Adobe's notice"
+  else
+    rg_item gainmap-licences FAILED "libultrahdr's recipe leaves out of the image:$r"
+  fi
+  if r=$(uhdr_licences "$arch" "$(sed '/NOTICE-Adobe-gain-map/d' <<< "$um")"); then
+    rg_item gainmap-licences-mutant FAILED "the recipe without Adobe's notice was not caught"
+  else
+    rg_item gainmap-licences-mutant PASSED "the recipe without Adobe's notice is caught:$r"
   fi
   check gainmap gainmap_src
   mutants gainmap gainmap_src
