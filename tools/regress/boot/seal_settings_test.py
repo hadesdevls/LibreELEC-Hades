@@ -15,6 +15,9 @@
 # same disks, by their name from the kernel log and their maker, model and size, and in the log of Kodi at every start;
 # nothing where there is none; the contract with the kernel (linux-9930 of the tree): copies= in
 # /sys/kernel/security/hades/seal and the words of the line of the log. Every check of that part starts "copies:".
+# A factory reset that could not be made (LibreELEC-settings-9791): the line "reset: failed (...)" that the init (its hard
+# reset of an ext4 storage) and factory-reset leave in the results is told with a string of its own, once, and not as a
+# request that could not be made. Every check of that part starts "reset:".
 # modules/system.py of the add-on is imported with stand-ins for Kodi (xbmc, xbmcgui, oe, log, hostname, timezone,
 # os_tools).
 # usage: seal_settings_test.py <the add-on: its folder with resources/> <the init of the tree>
@@ -444,6 +447,36 @@ try:
         s.KERNEL_LOG = os.path.join(work, 'no-kmsg')
         said = told()
         check(said == [('ok', english.get(31784, '') % 3)], f'copies: a log that cannot be read: said with the count ({said})')
+
+    # ---- a factory reset that could not be made (9791)
+    RS = 31785
+    for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
+        p = os.path.join(ADDON, 'resources', 'language', f'resource.language.{lang}', 'strings.po')
+        e = po_entries(p)
+        ok = len(e.get(RS, [])) == 1
+        if ok and lang == 'en_gb':
+            english[RS] = unescape(e[RS][0][0])
+            ok = e[RS][0][1] == ''
+        elif ok:
+            ok = unescape(e[RS][0][0]) == english.get(RS) and bool(e[RS][0][1])
+        check(ok, f'reset: {lang}: its string (31785), once, translated')
+    check('HADES_RESET_RESULT="reset: failed ($why)"' in init and
+          '[ -n "$HADES_RESET_RESULT" ] && hades_request_result "$HADES_RESET_RESULT"' in init,
+          'reset: the init leaves "reset: failed (...)" in the results where its hard reset could not be made')
+    os.makedirs(R, exist_ok=True)
+    put(s.SEAL_START, 'sealed\n')
+    put(os.path.join(R, 'result'), 'reset: failed (mke2fs failed: mke2fs: the device is busy)\n')
+    NOTIFY.clear()
+    Dialog.calls.clear()
+    s.tell_seal()
+    check(NOTIFY == [text(RS)] and not Dialog.calls and not os.path.exists(os.path.join(R, 'result')),
+          f'reset: alone: a notice of its own, then the line goes ({NOTIFY})')
+    put(os.path.join(R, 'result'), 'unseal once: not allowed (no press)\nreset: failed (not all of the settings could be removed)\n')
+    NOTIFY.clear()
+    s.tell_seal()
+    got = Dialog.calls[0][1] if Dialog.calls and Dialog.calls[0][0] == 'ok' else ''
+    check(text(31641) in got and text(RS) in got and text(31649) not in got and not NOTIFY,
+          f'reset: with another result: together, and not as a request that could not be made ({got!r})')
 finally:
     shutil.rmtree(work, ignore_errors=True)
 finish()

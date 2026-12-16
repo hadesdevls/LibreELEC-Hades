@@ -39,6 +39,16 @@
 #             whether fs-resize gives the drive a secret in the storage that it makes (/dev/.hades_drive_how: proven,
 #             taken as before or allowed at the computer; not a start that cannot be proven, nor one without a list,
 #             nor Live), nothing of an earlier start left.
+#   reset     hades_hard_reset: the hard reset that the settings ask for (/storage/.cache/reset_hard), made before the
+#             seal with an ext4 storage on a partition: the key slot of Secure Boot kept in memory and written over,
+#             the file of the drive's secrets written over with zeros, every place, before mke2fs (with the UUID and the
+#             label of before; tried twice), then the key written back, in the new file system or, where mke2fs failed,
+#             in the one of before; a storage that cannot be mounted again is an error of the start; the mark goes
+#             whatever comes of it, and what failed is told when Kodi starts (HADES_RESET_RESULT). Never in Live nor
+#             in the first start, nor with a storage of another file system or not on a partition (the factory-reset of
+#             the system has those). Where the reset was made, the internal disks are hidden again after the requests
+#             (hades_reset_hide), and the step comes right after hades_first_start. umount, mount, blkid and mke2fs
+#             (hades_in_sysroot) are stand-ins.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone), with their variables; their
 # absolute paths are moved under a folder of the case. mount, sync, hades_system (blkid), hades_confirm, hades_flash_rw
 # and hades_seal_say are stand-ins. Then each mutation of the init (below) must fail a check: "mutation Mn caught", or
@@ -64,30 +74,31 @@ mkdir -p "$W/bin" || exit 1
 for a in $("$BB" --list); do ln -s "$BB" "$W/bin/$a"; done
 R=$W/root
 FN=$W/functions.sh
-FNS="hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first"
+FNS="hades_menu_lines hades_line_check hades_first_start hades_writable_partitions hades_shell_allowed hades_drive_wipe hades_drive_keep hades_drive_first hades_sb_slot_state hades_hard_reset hades_reset_hide"
 
 # the functions of the init $1 into $FN, their absolute paths under $R; 1 when one is missing or a path is left
 extract() {
   local fn
   {
-    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_WRITABLE|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE)=' "$1"
+    grep -E '^(HADES_KERNEL_LINE|HADES_FIRST_MARK|HADES_FIRST_START|HADES_WRITABLE|HADES_PARTS_LIST|HADES_DRIVE_REL|HADES_DRIVE_SIZE|HADES_DRIVE_FILE|HADES_DRIVE_HOW_FILE|HADES_SB_SLOT_DIR|HADES_SB_SLOT|HADES_SB_MAGIC|HADES_RESET_MARK|HADES_RESET_DONE|HADES_RESET_RESULT)=' "$1"
     for fn in $FNS; do
       awk -v f="$fn" '$0 == f "() {" {on = 1} on {print} on && /^}$/ {exit}' "$1"
     done
-  } | sed -e 's|/proc/cmdline|$R/proc/cmdline|g' -e 's|/sys/class/block/|$R/sys/class/block/|g' \
+  } | sed -e 's|/proc/cmdline|$R/proc/cmdline|g' -e 's|/proc/mounts|$R/proc/mounts|g' -e 's|/sys/class/block/|$R/sys/class/block/|g' \
+          -e 's|\([ ="]\)/tmp/|\1$R/tmp/|g' -e 's|>/dev/kmsg|>>$R/kmsg|g' \
           -e 's|/sysroot/|$R/sysroot/|g' -e 's|\([ ="]\)/flash|\1$R/flash|g' -e 's|\([ ="]\)/storage|\1$R/storage|g' \
           -e 's|>/dev/console|>$R/console|g' -e 's|=/dev/\.hades_drive_how$|=$R/dev/.hades_drive_how|' > "$FN"
   for fn in $FNS; do
     grep -q "^$fn() {\$" "$FN" || return 1
   done
-  ! grep -v '^ *#' "$FN" | sed 's|\$R/[^ "]*||g' | grep -E '(^|[^A-Za-z_])/(proc|sys|sysroot|flash|storage|dev/console|dev/\.hades)([/ "_]|$)' |
+  ! grep -v '^ *#' "$FN" | sed 's|\$R/[^ "]*||g' | grep -E '(^|[^A-Za-z_])/(proc|sys|sysroot|flash|storage|tmp|dev/console|dev/kmsg|dev/\.hades)([/ "_]|$)' |
     grep -q .
 }
 
 setup() {
   rm -rf -- "$R"
   mkdir -p "$R/proc" "$R/flash/EFI/BOOT" "$R/storage" "$R/sysroot/flash" "$R/sysroot/storage/.config" \
-    "$R/sysroot/usr/bin" "$R/sysroot/usr/lib/libreelec" "$R/sys/class/block" "$R/dev"
+    "$R/sysroot/usr/bin" "$R/sysroot/usr/lib/libreelec" "$R/sys/class/block" "$R/dev" "$R/tmp"
 }
 # one start: the stand-ins, the functions, then $1
 start() {
@@ -429,6 +440,120 @@ checks() { # the checks, on the init $1
   check "drive 16 Live: nothing to fs-resize" none "$(first chosen yes)"
   check "drive 17 hades_seal_prepare tells fs-resize in the first start, after its mark" yes \
     "$(echo "$x" | grep -A1 '^    echo yes >/dev/.hades_first_start$' | tail -n 1 | grep -qx '    hades_drive_first' && echo yes)"
+
+  # reset: the hard reset, before the seal (hades_hard_reset)
+  K=$R/storage/.hades-secureboot
+  rcase() { # <file system> [a partition: yes|no]: a storage of the case, mounted from /dev/sdc2, with the mark
+    setup
+    mkdir -p "$R/sys/class/block/sdc2" "$R/storage/.cache"
+    [ "${2:-yes}" = yes ] && : > "$R/sys/class/block/sdc2/partition"
+    echo "/dev/sdc2 $R/storage $1 rw,noatime 0 0" > "$R/proc/mounts"
+    echo "/dev/sdc2: LABEL=\"STORAGE\" UUID=\"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d\" TYPE=\"$1\"" > "$R/blkid"
+    : > "$R/storage/.cache/reset_hard"
+    rm -f "$R/events"
+  }
+  key_slot() { # a key slot of Secure Boot with a key, 4096 bytes; its sum in $KEY_SUM
+    mkdir -p "$K"
+    { echo "hades-secureboot-slot 1"; echo "-----BEGIN PRIVATE KEY-----"; head -c 4044 /dev/zero | tr '\000' K; } > "$K/key"
+    KEY_SUM=$(md5sum < "$K/key")
+  }
+  reset() { # <LIVE> <first start>: one start; what came of it in $R/out, the events in $R/events
+    rm -f "$R/kmsg"
+    cat > "$R/run.sh" << EOF
+R=$R
+LIVE=$1
+umount() {
+  echo "umount \$*" >> \$R/events
+  [ -e \$R/umount-fails ] && return 1
+  mv \$R/storage \$R/oldfs && mkdir \$R/storage
+}
+mount() {
+  echo "mount \$*" >> \$R/events
+  [ -e \$R/mount-fails ] && return 1
+  rmdir \$R/storage
+  if [ -d \$R/newfs ]; then mv \$R/newfs \$R/storage; else mv \$R/oldfs \$R/storage; fi
+}
+blkid() { cat \$R/blkid 2>/dev/null; }
+hades_in_sysroot() {
+  local out=\$1 f=\$R/oldfs/.hades-secureboot
+  shift
+  echo "mke2fs \$*" >> \$R/events
+  if [ -s \$R/mke2fs-fails ]; then
+    sed -i 1d \$R/mke2fs-fails
+    echo "mke2fs: the device is busy" >> \$out
+    return 1
+  fi
+  # (what is left of the key slot and of the file of the secrets in the blocks that the new file system does not use)
+  { if [ ! -f \$f/key ]; then echo key-none; elif [ -z "\$(tr -d '\\000' < \$f/key)" ]; then echo key-zeros; else echo key-not; fi
+    if [ -e \$f/drive ]; then echo drive-there; else echo drive-gone; fi; } | tr '\n' ' ' > \$R/at-mke2fs
+  rm -rf \$R/newfs
+  mkdir \$R/newfs
+}
+error() { echo "error \$1" >> \$R/events; return 1; }
+sync() { :; }
+hades_seal_say() { echo "\$1" >> \$R/kmsg; }
+hades_sb_say() { echo "\$1" >> \$R/kmsg; }
+. $FN
+HADES_FIRST_START=$2
+hades_hard_reset
+echo "done=\$HADES_RESET_DONE result=\$HADES_RESET_RESULT"
+EOF
+    ( cd "$R" && PATH=$W/bin "$W/bin/sh" "$R/run.sh" ) > "$R/out" 2>&1
+  }
+  events() { if [ -f "$R/events" ]; then awk '{ print $1 }' "$R/events" | tr '\n' '|' | sed 's/|$//'; else echo none; fi; }
+  mark() { [ -e "$R/storage/.cache/reset_hard" ] && echo mark || echo no-mark; }
+  said() { grep -c -F "$1" "$R/kmsg" 2>/dev/null || echo 0; }
+
+  rcase ext4; key_slot; mkdir -p "$K"; file_of "$K/drive" s; ln "$K/drive" "$R/held"; reset no no
+  check "reset 1 an ext4 storage on a partition: unmounted, made again, mounted" "umount|mke2fs|mount" "$(events)"
+  check "reset 1 mke2fs with the UUID and the label of before, on that partition" \
+    "mke2fs /usr/sbin/mke2fs -F -q -t ext4 -m 0 -L STORAGE -U 0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d /dev/sdc2" "$(grep '^mke2fs ' "$R/events")"
+  check "reset 1 before mke2fs: the key slot written over, the file of the secrets gone, all of it written over first" \
+    "key-zeros drive-gone zeros" "$(cat "$R/at-mke2fs")$(zeros "$R/held")"
+  check "reset 1 the new storage: the key slot of before, root's only; no file of the secrets, no mark, no copy in memory" \
+    "yes 700 600 none no-mark none" \
+    "$([ "$(md5sum < "$K/key" 2>/dev/null)" = "$KEY_SUM" ] && echo yes) $(stat -c %a "$K" "$K/key" 2>/dev/null | tr '\n' ' ')$([ -e "$K/drive" ] && echo there || echo none) $(mark) $(ls -A "$R/tmp" | tr '\n' ' ')none"
+  check "reset 1 made, nothing to tell Kodi; said" "done=yes result= 1 1" \
+    "$(out done=) $(said "the hard reset is made: a new file system in /dev/sdc2") $(said "the key slot is kept across the hard reset")"
+  rcase ext4; reset no no
+  check "reset 2 no key slot, no file of the secrets: made, no key slot made" "umount|mke2fs|mount done=yes result= none" \
+    "$(events) $(out done=) $([ -e "$K/key" ] && echo there || echo none)"
+  rcase ext4; key_slot; printf '1\n1\n' > "$R/mke2fs-fails"; reset no no
+  check "reset 3 mke2fs fails twice: the storage of before mounted again, the key back in its slot, the mark gone" \
+    "umount|mke2fs|mke2fs|mount yes no-mark" "$(events) $([ "$(md5sum < "$K/key" 2>/dev/null)" = "$KEY_SUM" ] && echo yes) $(mark)"
+  check "reset 3 told when Kodi starts" "done= result=reset: failed (mke2fs failed: mke2fs: the device is busy)" "$(out done=)"
+  rcase ext4; key_slot; echo 1 > "$R/mke2fs-fails"; reset no no
+  check "reset 4 mke2fs fails once: made the second time" "umount|mke2fs|mke2fs|mount done=yes result= yes" \
+    "$(events) $(out done=) $([ "$(md5sum < "$K/key" 2>/dev/null)" = "$KEY_SUM" ] && echo yes)"
+  rcase vfat; reset no no
+  y="$(events) $(mark) $(out done=)"
+  rcase ext4 no; reset no no
+  check "reset 5 a storage of another file system, 6 not on a partition: left to the factory-reset of the system" \
+    "none mark done= result= none mark done= result=" "$y $(events) $(mark) $(out done=)"
+  rcase ext4; reset yes no
+  y="$(events) $(mark)"
+  rcase ext4; reset no yes
+  check "reset 7 Live, and the first start: nothing, the mark left" "none mark none mark" "$y $(events) $(mark)"
+  rcase ext4; rm "$R/storage/.cache/reset_hard"; reset no no
+  check "reset 8 no mark: nothing" "none done= result=" "$(events) $(out done=)"
+  rcase ext4; key_slot; : > "$R/blkid"; reset no no
+  check "reset 9 the UUID cannot be read: nothing made, the key slot as it was, the mark gone, told" \
+    "none yes no-mark done= result=reset: failed (the UUID of its file system could not be read)" \
+    "$(events) $([ "$(md5sum < "$K/key")" = "$KEY_SUM" ] && echo yes) $(mark) $(out done=)"
+  rcase ext4; key_slot; : > "$R/umount-fails"; reset no no
+  check "reset 10 the storage cannot be unmounted: the key slot written back, told" \
+    "umount yes done= result=reset: failed (the storage could not be unmounted)" \
+    "$(events) $([ "$(md5sum < "$K/key")" = "$KEY_SUM" ] && echo yes) $(out done=)"
+  rcase ext4; : > "$R/mount-fails"; reset no no
+  check "reset 11 the storage cannot be mounted again: an error of the start" "umount|mke2fs|mount|error" "$(events)"
+  check "reset 12 the step right after hades_first_start" yes \
+    "$(grep -A1 '^    hades_first_start \\$' "$init" | tail -n 1 | grep -qx '    hades_hard_reset \\' && echo yes)"
+  check "reset 12 hades_seal_prepare: the disks hidden after the requests, what failed told after them" "yes yes" \
+    "$(echo "$x" | grep -A1 '^    hades_requests$' | tail -n 1 | grep -qx '    \[ "$HADES_RESET_DONE" = yes \] && hades_reset_hide' && echo yes) $(echo "$x" | grep -qx '  \[ -n "$HADES_RESET_RESULT" \] && hades_request_result "$HADES_RESET_RESULT"' && echo yes)"
+  setup; : > "$R/sysroot/usr/lib/libreelec/internal-disks"
+  start "hades_reset_hide"
+  check "reset 13 the internal disks hidden again by internal-disks, said" "/usr/lib/libreelec/internal-disks off 1" \
+    "$(cat "$R/system.log") $(said "the hard reset: the internal disks are hidden")"
 }
 
 checks "$INIT"
@@ -496,6 +621,20 @@ M47|s/^      if \[ "\$LIVE" != yes \]; then$/      if true; then/
 M48|s/^    \[ "\$a" = "unusable file" \] \&\& \[ \$try = 1 \] || break$/    break/
 M49|s/of="\$f.new" bs=4096 count=17 conv=fsync/of="$f.new" bs=4096 count=1 conv=fsync/
 M50|s/^  \[ -n "\$ok" \] \&\& \[ -f "\$f" \] \&\& \[ ! -L "\$f" \] \&\& HADES_DRIVE_FILE=\$f$/  [ -f "$f" ] \&\& [ ! -L "$f" ] \&\& HADES_DRIVE_FILE=$f/
+M51|/^hades_hard_reset() {$/,/^}$/s/^  \[ "\$LIVE" = yes \] \&\& return 0$/  :/
+M52|/^hades_hard_reset() {$/,/^}$/s/^  \[ "\$HADES_FIRST_START" = yes \] \&\& return 0$/  :/
+M53|s/^  \[ "\$type" = ext4 \] \&\& \[ -e /  [ -e /
+M54|s/^  \[ "\$type" = ext4 \] \&\& \[ -e "\/sys\/class\/block\/\${part#\/dev\/}\/partition" \] || return 0$/  [ "$type" = ext4 ] || return 0/
+M55|s/^    \[ -f "\$key" \] \&\& dd if=\/dev\/zero of="\$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null$/    :/
+M56|s/^      hades_drive_wipe "\$f"$/      :/
+M57|s/^    for try in 1 2; do$/    for try in 1; do/
+M58|/^hades_hard_reset() {$/,/^}$/s/^        why=""$/        :/
+M59|s/^    if ( umask 077 \&\& mkdir -p "\$HADES_SB_SLOT_DIR" \&\& cp "\$key" "\$HADES_SB_SLOT.new" ) \&\& sync \&\&$/    if false \&\&/
+M60|/^hades_hard_reset() {$/,/^}$/s/^    rm -f "\$key"$/    :/
+M61|/^hades_hard_reset() {$/,/^}$/s/^  rm -f "\$m"$/  :/
+M62|s/^    hades_hard_reset \\$/    true \\/
+M63|s/^    \[ "\$HADES_RESET_DONE" = yes \] \&\& hades_reset_hide$/    :/
+M64|s/^  \[ -n "\$HADES_RESET_RESULT" \] \&\& hades_request_result "\$HADES_RESET_RESULT"$/  :/
 MUT
 echo "seal-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]

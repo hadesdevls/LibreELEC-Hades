@@ -1836,6 +1836,105 @@ hades_first_start() {
   return 0
 }
 
+# Hades: the hard reset ("Reset to factory defaults" in the settings of LibreELEC: /storage/.cache/reset_hard), made here
+# before the seal: once sealed, /storage is never opened for writing (linux-9828), and the factory-reset of the system
+# could not make its file system again (it said "done!" all the same). Only the mark is looked at: nothing of the
+# storage is run or read. Root may write the mark in a sealed start, but it can remove all that is in /storage then as
+# well, so nothing is asked at the computer. As the factory-reset of LibreELEC made it, with an ext4 storage on a
+# partition: a new file system, with the UUID and the label of the one before, by the mke2fs of the system that starts;
+# anything else (a storage of another file system) is left to the factory-reset of the system, which removes what is in
+# it. The key slot of Secure Boot is carried across as fs-resize carries it, and the file of the drive's secrets is
+# written over with zeros before, all its places (mke2fs does not clear the blocks that it does not use, and root would
+# read them in a later sealed start): the drive gets a new secret before the seal (hades_drive_keep), and the other PCs
+# that start it ask for it, or give it one, at their next start. The internal disks are hidden again, as the
+# factory-reset did, once the system is up (hades_reset_hide). What came of it is in the kernel log, and a reset that
+# could not be made is told when Kodi starts (HADES_RESET_RESULT, with the results of the requests).
+HADES_RESET_MARK=/storage/.cache/reset_hard
+HADES_RESET_DONE=""
+HADES_RESET_RESULT=""
+hades_hard_reset() {
+  local m=$HADES_RESET_MARK part type uuid label key=/tmp/hades-reset-key log=/tmp/hades-reset.log
+  local f=/storage$HADES_DRIVE_REL r=/storage/.hades-requests why="" try
+  [ -f "$m" ] || [ -L "$m" ] || return 0
+  [ "$LIVE" = yes ] && return 0
+  [ "$HADES_FIRST_START" = yes ] && return 0
+  set -- $(awk -v s=/storage '$2 == s { print $1, $3; exit }' /proc/mounts)
+  part=${1:-} type=${2:-}
+  [ "$type" = ext4 ] && [ -e "/sys/class/block/${part#/dev/}/partition" ] || return 0
+  rm -f "$m"
+  hades_seal_say "a hard reset was asked for in the settings: the storage $part is made again"
+  echo "Resetting to factory defaults: the storage is made again..."
+  uuid=$(blkid "$part" 2>/dev/null | sed -n 's/.* UUID="\([^"]*\)".*/\1/p')
+  label=$(blkid "$part" 2>/dev/null | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p')
+  [ -n "$uuid" ] || why="the UUID of its file system could not be read"
+  rm -f "$key" "$log"
+  if [ -z "$why" ] && [ -n "$(hades_sb_slot_state)" ]; then
+    ( umask 077 && cp "$HADES_SB_SLOT" "$key" ) &&
+      [ "$(md5sum <"$key")" = "$(md5sum <"$HADES_SB_SLOT")" ] || why="the key slot of Secure Boot could not be kept in memory"
+  fi
+  if [ -z "$why" ]; then
+    [ -f "$key" ] && dd if=/dev/zero of="$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null
+    if [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] &&
+       [ "$(stat -t "$f" 2>/dev/null | awk '{ print $2 }')" = $HADES_DRIVE_SIZE ]; then
+      hades_drive_wipe "$f"
+    fi
+    sync
+    umount /storage || why="the storage could not be unmounted"
+  fi
+  if [ -z "$why" ]; then
+    for try in 1 2; do
+      if hades_in_sysroot "$log" /usr/sbin/mke2fs -F -q -t ext4 -m 0 -L "$label" -U "$uuid" "$part"; then
+        why=""
+        break
+      fi
+      why="mke2fs failed: $(tail -n 1 "$log" 2>/dev/null)"
+    done
+    if ! mount -t ext4 -o rw,noatime "$part" /storage; then
+      error "hades_hard_reset" "the storage $part could not be mounted after it was made again (${why:-mke2fs did not say why})"
+    fi
+  fi
+  # (the key back in its slot: in the new file system, or in the one of before where it could not be made)
+  if [ -f "$key" ]; then
+    if ( umask 077 && mkdir -p "$HADES_SB_SLOT_DIR" && cp "$key" "$HADES_SB_SLOT.new" ) && sync &&
+       [ "$(md5sum <"$HADES_SB_SLOT.new")" = "$(md5sum <"$key")" ] && mv -f "$HADES_SB_SLOT.new" "$HADES_SB_SLOT" && sync; then
+      hades_sb_say "the key slot is kept across the hard reset"
+    else
+      rm -f "$HADES_SB_SLOT.new"
+      hades_sb_say "the key slot could not be kept across the hard reset"
+      why="${why:+$why; }the key slot of Secure Boot could not be written back"
+    fi
+    dd if=/dev/zero of="$key" bs=4096 count=1 conv=notrunc 2>/dev/null
+    rm -f "$key"
+  fi
+  rm -f "$log"
+  ( umask 077 && mkdir -p "$r" )
+  if [ -z "$why" ]; then
+    HADES_RESET_DONE=yes
+    hades_seal_say "the hard reset is made: a new file system in $part"
+  else
+    HADES_RESET_RESULT="reset: failed ($why)"
+    echo "hades: the hard reset could not be made: $why" >/dev/kmsg 2>/dev/null
+    echo "The reset to factory defaults could not be made: $why"
+  fi
+  return 0
+}
+
+# After a hard reset (hades_hard_reset), the internal disks hidden again, as the factory-reset of the system hid them: by
+# internal-disks, run as hades_requests runs it, which does nothing where they are hidden already; a start whose menus
+# it changed is made again at once (hades_seal_prepare)
+hades_reset_hide() {
+  local out rc
+  [ -f /sysroot/usr/lib/libreelec/internal-disks ] || return 0
+  out=$(hades_system /usr/lib/libreelec/internal-disks off </dev/null 2>&1)
+  rc=$?
+  if [ $rc = 0 ]; then
+    hades_seal_say "the hard reset: the internal disks are hidden ($(echo "$out" | tail -n 1))"
+  else
+    hades_seal_say "the hard reset: the internal disks could not be hidden again (internal-disks: status $rc, $(echo "$out" | tail -n 1))"
+  fi
+  return 0
+}
+
 # Hades: a start with UEFI Secure Boot (packages/sysutils/hades-secureboot), which the installer for Windows sets up when
 # its box "Start with Secure Boot" is ticked: shim (bootx64.efi) and MokManager (mmx64.efi) of Debian 13 in EFI/BOOT, GRUB
 # as EFI/BOOT/grubx64.efi and KERNEL, both signed with the key of this computer, and the certificate of that key at the
@@ -4582,6 +4681,7 @@ hades_seal_prepare() {
     hades_system_up || hades_stop "the system could not be made ready for the seal (its folders could not be bound)"
     hades_seal_chores
     hades_requests
+    [ "$HADES_RESET_DONE" = yes ] && hades_reset_hide
     # (a start without the seal that was allowed here is this one: the menus are for the next)
     if [ -z "$HADES_SEAL_SKIP" ] && [ "$(hades_menus_sum)" != "$HADES_MENUS_BEFORE" ]; then
       HADES_REQ_RESTART=yes
@@ -4591,6 +4691,8 @@ hades_seal_prepare() {
       HADES_SEAL_SKIP="chosen in the settings for every start, and allowed at the computer ($HADES_UNSEALED)"
     fi
   fi
+  # (a hard reset that could not be made in this start: told when Kodi starts, with the results of the requests)
+  [ -n "$HADES_RESET_RESULT" ] && hades_request_result "$HADES_RESET_RESULT"
   if [ -z "$HADES_SEAL_SKIP" ] && [ -z "$HADES_REQ_RESTART" ]; then
     [ -e $f/lockdown ] || mount -t securityfs -o nosuid,nodev,noexec securityfs $f >/dev/null 2>&1
     [ -e $f/hades/seal ] || hades_stop "this kernel has no seal"
@@ -4836,6 +4938,7 @@ for BOOT_STEP in \
     mount_sysroot \
     mount_storage \
     hades_first_start \
+    hades_hard_reset \
     hades_diag_early_log \
     hades_secureboot_start \
     hide_other_disks \

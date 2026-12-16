@@ -17,7 +17,7 @@ uuid=""
 # and -L give the first partition that carries it: with a second drive that carries the same one plugged in (a copy
 # written with dd), a hard reset would make the file system of that drive anew, and leave this one as it was.
 mounted_storage() {
-  awk '$2 == "/storage" { print $1; exit }' /proc/mounts
+  awk -v s=/storage '$2 == s { print $1; exit }' /proc/mounts
 }
 
 get_target() {
@@ -71,6 +71,28 @@ hide_internal_disks() {
   esac
 }
 
+# Hades: what could not be done goes to the journal (and to the screen), never "done!" in its place, and Kodi tells it
+# when it starts: a line "reset: failed (...)" with the results of what the settings asked the init for
+# (/storage/.hades-requests/result, as the init writes it: hades_request_result)
+ERR=/run/factory-reset.err
+FAILED=""
+failed() {
+  FAILED=yes
+  logger -t factory-reset -p user.err "$1"
+  [ -s "$ERR" ] && logger -t factory-reset -p user.err <"$ERR"
+  ( umask 077 && mkdir -p /storage/.hades-requests && echo "reset: failed ($1)" >>/storage/.hades-requests/result )
+}
+# Hades: removes what is in the folders given, and says whether all of it went. The find of busybox says what it could
+# not remove, but its status stays 0: what is left is looked at
+remove_all_in() {
+  find "$@" -mindepth 1 -delete 2>"$ERR"
+  [ -z "$(find "$@" -mindepth 1 2>/dev/null | head -n 1)" ]
+}
+
+# Hades: the hard reset of an ext4 storage is made by the init, before the seal (hades_hard_reset), where its partition
+# can still be written: once sealed, the partition of /storage is never opened for writing, and mke2fs here could not
+# make it. The mark reaches this script only where the init left it: another file system (a storage over the network),
+# whose files are removed here as before.
 if [ -f /storage/.cache/reset_hard ]; then
   # hard reset
   rm -f /storage/.cache/reset_hard
@@ -80,19 +102,16 @@ if [ -f /storage/.cache/reset_hard ]; then
     hide_internal_disks
 
     StartProgress spinner "Performing hard reset... "
-    if [ -b "${target}" -a $(blkid -o value -s TYPE "${target}") = "ext4" ]; then
-      umount /storage/
-      mke2fs -t ext4 -m 0 "${target}" &>/dev/null
-      if [ -n "${label}" ]; then
-        tune2fs -U random -L "${label}" "${target}" &>/dev/null
-      fi
-      if [ -n "${uuid}" ]; then
-        tune2fs -U "${uuid}" "${target}" &>/dev/null
-      fi
-    else
-      find /storage/ -mindepth 1 -delete
+    if [ -b "${target}" -a "$(blkid -o value -s TYPE "${target}")" = "ext4" ]; then
+      failed "the hard reset of an ext4 storage is made by the init when the system starts, and it did not make it"
+    elif ! remove_all_in /storage/; then
+      failed "not all of the storage could be removed"
     fi
-    StopProgress "done!"
+    if [ -n "$FAILED" ]; then
+      StopProgress "FAILED (the journal says why)"
+    else
+      StopProgress "done!"
+    fi
 
     echo
     StartProgress countdown "Rebooting in 5s... " 5 "NOW"
@@ -106,8 +125,17 @@ elif [ -f /storage/.cache/reset_soft ]; then
     hide_internal_disks
 
     StartProgress spinner "Performing soft reset... "
-      find /storage/.cache/ /storage/.config/ /storage/.kodi/ -mindepth 1 -delete
-    StopProgress "done!"
+    # (Hades: of the three, those that are there: one that is not is no error, and not a line in the journal)
+    set --
+    for d in /storage/.cache/ /storage/.config/ /storage/.kodi/; do
+      [ -d "$d" ] && set -- "$@" "$d"
+    done
+    if [ $# -gt 0 ] && ! remove_all_in "$@"; then
+      failed "not all of the settings could be removed"
+      StopProgress "FAILED (the journal says why)"
+    else
+      StopProgress "done!"
+    fi
 
     echo
     StartProgress countdown "Rebooting in 5s... " 5 "NOW"

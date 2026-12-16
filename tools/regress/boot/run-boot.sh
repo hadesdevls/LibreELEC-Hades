@@ -161,7 +161,9 @@
 #                both marks and a new storage; the partitions of the internal disks that may be made writable; a
 #                console of root before the seal only where allowed; the secret of the drive (linux-9930) made where the
 #                start gives the drive one, a file that the seal cannot keep never given to it, and what of it goes to
-#                fs-resize in a first start; each of its 50 mutations must fail a check
+#                fs-resize in a first start; the hard reset made before the seal (the key slot carried across, the file
+#                of the drive's secrets written over before mke2fs, what failed told to Kodi); each of its 64 mutations
+#                must fail a check
 #   bootfonts    (2.0) the fonts of the theme of GRUB (packages/tools/grub/theme/hades/fonts) are what
 #                make-boot-theme.py makes of Jost and of Liberation Mono (the archive of liberation-fonts-ttf, checked
 #                against its PKG_SHA256): the theme made again and its fonts compared byte for byte, both ways
@@ -171,7 +173,10 @@
 #                get_target; factory_reset_test.sh, with the busybox of the image): with disk=UUID= or LABEL=, the storage
 #                mounted at /storage, which the start chose, also where blkid gives first another partition with the same
 #                identifier (a second drive written with dd); a factory-reset that takes the first one blkid gives, as
-#                before 2.0, must fail its 2 checks
+#                before 2.0, must fail its 2 checks. And the whole script: what it could not do goes to the journal and
+#                to Kodi, never "done!" in its place (what is left after a removal, as the find of busybox ends with 0
+#                all the same), and the hard reset of an ext4 storage is the init's (nothing here writes the partition,
+#                which the seal keeps from it); each of its 8 mutations must fail a check
 #   fsresize     (2.0) the secret of the drive (linux-9930) when the first start makes the storage again
 #                (packages/sysutils/busybox/scripts/fs-resize; fs_resize_test.sh, with the busybox of the image and
 #                stand-ins for the tools that make the file system and for the kernel's file of the drive): the secret
@@ -796,8 +801,9 @@ stage_internalwrite() {
 
 # (2.0) the seal in the settings add-on (seal_settings_test.py, with stand-ins for Kodi, the init of the tree for the
 # requests it takes and the results it leaves, and its patches of Linux for the words of a refused firmware and of a
-# copy of the drive), the same without 9790 (only the checks of the copies fail), without 9740 (only those of the
-# firmware and of the copies, which 9790 adds after it), and without 9611
+# copy of the drive), the same without 9791 (only the checks of a reset that could not be made fail), without 9790
+# (only those of the copies, and of the reset, which 9791 adds after it), without 9740 (only those of the firmware and
+# of the patches after it) and without 9611
 stage_sealsettings() {
   local L v n f T=$RG_W/le-sealsettings S=$RG_W/sealsettings I=packages/sysutils/busybox/scripts/init
   local K=projects/Generic/patches/linux/x86
@@ -811,22 +817,31 @@ stage_sealsettings() {
   rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/src "$T/$I" "$T/$K"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item seal-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9791 $S/without; then
+    L=$RG_W/logs/seal-settings.without-9791.log
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c '^FAIL: reset: ' $L)
+    [ "$(rg_exit $L)" != 0 ] && [ "$n" -gt 0 ] && [ "$f" = "$n" ] &&
+      rg_item seal-settings.without-9791 PASSED "it fails without 9791, in the checks of the reset only: $n" ||
+      rg_item seal-settings.without-9791 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the reset"
+  else rg_item seal-settings.without-9791 FAILED "it does not reverse"; fi
+  rg_rm $S/without
   if addon_without $S/src 9790 $S/without; then
     L=$RG_W/logs/seal-settings.without-9790.log
     rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
-    n=$(grep -c '^FAIL: ' $L); f=$(grep -c '^FAIL: copies: ' $L)
-    [ "$(rg_exit $L)" != 0 ] && [ "$n" -gt 0 ] && [ "$f" = "$n" ] &&
-      rg_item seal-settings.without-9790 PASSED "it fails without 9790, in the checks of the copies only: $n" ||
-      rg_item seal-settings.without-9790 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the copies"
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (copies|reset): ' $L); v=$(grep -c '^FAIL: copies: ' $L)
+    [ "$(rg_exit $L)" != 0 ] && [ "$v" -gt 0 ] && [ "$f" = "$n" ] &&
+      rg_item seal-settings.without-9790 PASSED "it fails without 9790, in the checks of the copies ($v) and of the reset only: $n" ||
+      rg_item seal-settings.without-9790 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the copies or the reset, $v of the copies"
   else rg_item seal-settings.without-9790 FAILED "it does not reverse"; fi
   rg_rm $S/without
   if addon_without $S/src 9740 $S/without; then
     L=$RG_W/logs/seal-settings.without-9740.log
     rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
-    n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (firmware|copies): ' $L); v=$(grep -c '^FAIL: firmware: ' $L)
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c -E '^FAIL: (firmware|copies|reset): ' $L); v=$(grep -c '^FAIL: firmware: ' $L)
     [ "$(rg_exit $L)" != 0 ] && [ "$v" -gt 0 ] && [ "$f" = "$n" ] &&
-      rg_item seal-settings.without-9740 PASSED "it fails without 9740, in the checks of the firmware ($v) and of the copies only: $n" ||
-      rg_item seal-settings.without-9740 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the firmware or the copies, $v of the firmware"
+      rg_item seal-settings.without-9740 PASSED "it fails without 9740, in the checks of the firmware ($v) and of the copies and the reset only: $n" ||
+      rg_item seal-settings.without-9740 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the firmware, the copies or the reset, $v of the firmware"
   else rg_item seal-settings.without-9740 FAILED "it does not reverse"; fi
   rg_rm $S/without
   if addon_without $S/src 9611 $S/without; then
@@ -1006,7 +1021,7 @@ stage_sealinit() {
     $S/menus/menus-older-text
   v=$(rg_pass "$L" '^seal-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item sealinit "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 50); do
+  for m in $(seq 1 64); do
     if grep -a -q "^mutation M$m caught" "$L"; then rg_item sealinit.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
     else rg_item sealinit.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
   done
@@ -1044,8 +1059,12 @@ stage_factoryreset() {
   fi
   L=$RG_W/logs/factory-reset.log
   rg_log "$L" bash "$HERE/factory_reset_test.sh" "$bb" "$RG_W/le-reset/$F" "$RG_W/factory-reset"
-  v=$(rg_pass "$L" '^factory-reset: [1-9][0-9]* checks passed, 0 failed$' '^FAIL ')
+  v=$(rg_pass "$L" '^factory-reset: [1-9][0-9]* checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item factory-reset "$(rg_say "$v")" "$(rg_rest "$v")"
+  for m in $(seq 1 8); do
+    if grep -a -q "^mutation R$m caught" "$L"; then rg_item factory-reset.mut.R$m PASSED "$(grep -a -m1 "^mutation R$m caught" "$L" | cut -c1-150)"
+    else rg_item factory-reset.mut.R$m FAILED "$(grep -a -m1 "MUTATION R$m " "$L" || echo 'no line of it')"; fi
+  done
   # (the choice of before: the first partition that blkid gives for the identifier)
   sed 's|target="$(mounted_storage)"|target="$(blkid -U x)"|' "$RG_W/le-reset/$F" > "$RG_W/factory-reset-first-found"
   L=$RG_W/logs/factory-reset-first-found.log
