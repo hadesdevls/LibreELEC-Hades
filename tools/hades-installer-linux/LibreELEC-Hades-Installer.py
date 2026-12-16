@@ -1167,6 +1167,17 @@ def _write_all(fd, data):
         view = view[n:]
 
 
+def _pwrite_all(fd, data, offset):
+    '''Every byte of data written to fd at offset (pwrite until it is all written; one that writes nothing is an error,
+    never a loop without end).'''
+    view = memoryview(data)
+    while view:
+        n = os.pwrite(fd, view, offset)
+        if n <= 0:
+            raise OSError(errno.EIO, f'a write at byte {offset} wrote nothing')
+        view, offset = view[n:], offset + n
+
+
 def _part_at(dir_fd, name):
     '''The stat of name in the folder open at dir_fd, the name itself and not what a link leads to; None where there is
     no such name.'''
@@ -2510,18 +2521,22 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
     written out to the drive; then everything read back and compared. patches: [(offset, bytes)] changed in what is
     written (write --diagnostics); what is read back is compared with what was written. A bound image (Image.bind) is
     written only from the file that was checked: nothing is written when the file changed (its size or time), and the
-    write stops before its first MiB when what it read of the file is not that file, byte for byte. Returns (SHA-256
-    written, SHA-256 read back, bytes). Raises OSError, Stop or Cancelled.'''
+    write stops before its first MiB when what it read of the file is not that file, byte for byte. Every write is made
+    whole or is an error. Returns (SHA-256 written, SHA-256 read back, bytes); what is read back is not a SHA-256 where
+    it is short, or where the last MiB of the drive, past the image, is not erased. Raises OSError, Stop or
+    Cancelled.'''
     if image.size > capacity:
         raise Stop(T('The image does not fit on the drive.'))
     if image.sha256 and image.changed():
         raise Stop(T('The image file changed after it was checked. Nothing was written: run this again.'))
     zeros = bytes(HEAD)
-    os.pwrite(fd, zeros, 0)
+    # (each write whole, or an error: a write that is cut short is never taken for one that was made)
+    _pwrite_all(fd, zeros, 0)
+    tail = None
     if capacity >= 2 * HEAD:
         tail = capacity - HEAD
         tail -= tail % SECTOR
-        os.pwrite(fd, zeros[:capacity - tail], tail)
+        _pwrite_all(fd, zeros[:capacity - tail], tail)
     os.fsync(fd)
     digest, done, first = hashlib.sha256(), 0, None
     try:
@@ -2542,11 +2557,7 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
                     first = (first or b'') + piece[:keep]
                     at = keep
                 if at < len(piece):
-                    view = memoryview(piece)[at:]
-                    offset = done + at
-                    while view:
-                        n = os.pwrite(fd, view, offset)
-                        view, offset = view[n:], offset + n
+                    _pwrite_all(fd, memoryview(piece)[at:], done + at)
                 done += len(piece)
                 if progress:
                     progress(T('Writing: {0}% ({1} / {2})'), done, image.size)
@@ -2556,7 +2567,7 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
     if done != image.size:
         raise Stop(F('The image ended after {0} bytes, not {1}: it is not whole.', done, image.size))
     os.fsync(fd)
-    os.pwrite(fd, first, 0)
+    _pwrite_all(fd, first, 0)
     os.fsync(fd)
     written = digest.hexdigest()
     # (what the drive gives back, not what is still in memory: the buffers of the drive are written out and dropped)
@@ -2577,7 +2588,14 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
         n += len(piece)
         if progress:
             progress(T('Checking: {0}% ({1} / {2})'), n, image.size)
-    return written, back.hexdigest() if n == image.size else 'short', done
+    if n != image.size:
+        return written, 'short', done
+    # (and the end of the drive past the image erased: no copy of a partition table of before is left there)
+    if tail is not None and tail >= image.size:
+        erased = zeros[:capacity - tail]
+        if os.pread(fd, len(erased), tail) != erased:
+            return written, 'the end of the drive is not erased', done
+    return written, back.hexdigest(), done
 
 
 class Progress:
@@ -6937,6 +6955,32 @@ def selftest_write(t):
             n == len(raw) and got[:len(raw)] == raw)
     t.check('the last MiB of the drive (where an old copy of a partition table is) is erased',
             got[capacity - HEAD:] == bytes(HEAD) and got[len(raw):capacity - HEAD] == b'\xaa' * (capacity - HEAD - len(raw)))
+    # writes that a drive cuts short: each one is made whole, and one that writes nothing is an error, never a loop; a
+    # last MiB that a drive does not erase (it says it wrote it) is not taken for an erased one
+    real = os.pwrite
+
+    def short(fd, data, offset):
+        return real(fd, bytes(data)[:1000], offset)
+
+    def silent(fd, data, offset):
+        return len(data) if offset == capacity - HEAD else real(fd, data, offset)
+
+    outcome = []
+    for name, fake in (('short', short), ('none', lambda fd, data, offset: 0), ('silent', silent)):
+        _write(target, b'\xaa' * capacity)
+        fd = os.open(target, os.O_RDWR)
+        os.pwrite = fake
+        try:
+            w, b, _ = write_image(image, fd, capacity)
+            outcome.append((name, w == b, open(target, 'rb').read()[:len(raw)] == raw))
+        except OSError:
+            outcome.append((name, 'error'))
+        finally:
+            os.pwrite = real
+            os.close(fd)
+    t.check(f'writes cut short are made whole; a write of nothing is an error; a last MiB that is not erased does not '
+            f'read back as the image ({outcome})',
+            outcome == [('short', True, True), ('none', 'error'), ('silent', False, True)])
     _write(target, b'\xaa' * capacity)
     fd = os.open(target, os.O_RDWR)
     calls = []
