@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:35:51 +0000
+Subject: [PATCH] [Hades][DVBridge] Keep MaxCLL and MaxFALL of a partial level
+ 6 block
+
+A level 6 block of light levels alone, {0, 0, MaxCLL, MaxFALL}, was
+left out whole: the HDR10 output got the range of the source as its
+mastering display and no light levels. A licensed decoder, measured on
+the same metadata, sends the range of the source with the light levels
+of the block. The output now does the same. No block, a block of all
+four 0, a whole block, and one that cannot be a mastering display give
+what they gave before.
+
+The case comes from CroqueMr's build (CB1).
+
+Tested with the new regress stage l6static: each kind of block against
+what the decoder sent, and two mutants.
+---
+ tools/dvbridge/dvbridge_placebo.c | 29 ++++++++++++++++++++---------
+ tools/dvbridge/dvbridge_placebo.h |  5 +++--
+ 2 files changed, 23 insertions(+), 11 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 4ce7f28c65c12110548e6443110e8c1df4f9ac1d..90c0c460a04e21f9813d43435717dc07b6e74884 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -18,6 +18,18 @@
+ #include <pthread.h>
+ #include <stdlib.h>
+ 
++/* The light levels of a level 6 block as the block has them, like those of an HDR10 stream: the content may be
++ * brighter than the mastering display says. Only what cannot be a light level is left out: more than the signal can
++ * carry, or a frame average above the brightest pixel. Either may be 0, not known, with the other one given. */
++static void level6_light(struct dvbridge_hdr10_static *out, const AVDOVIDmData *l6)
++{
++    if (l6->l6.max_cll <= 10000) {
++        out->max_cll = l6->l6.max_cll;
++        if (l6->l6.max_fall <= (l6->l6.max_cll ? l6->l6.max_cll : 10000))
++            out->max_fall = l6->l6.max_fall;
++    }
++}
++
+ bool dvbridge_hdr10_static(struct dvbridge_hdr10_static *out, const void *metadata, size_t bytes)
+ {
+     if (!out || !metadata || (uintptr_t)metadata % _Alignof(AVDOVIMetadata) ||
+@@ -31,15 +43,7 @@ bool dvbridge_hdr10_static(struct dvbridge_hdr10_static *out, const void *metada
+         out->level6 = true;
+         out->max_luminance = l6->l6.max_luminance;
+         out->min_luminance = l6->l6.min_luminance; /* 16 bits in the block */
+-        /* The light levels as the block has them, like those of an HDR10 stream: the content may
+-         * be brighter than the mastering display says. Only what cannot be a light level is left
+-         * out: more than the signal can carry, or a frame average above the brightest pixel.
+-         * Either may be 0, not known, with the other one given. */
+-        if (l6->l6.max_cll <= 10000) {
+-            out->max_cll = l6->l6.max_cll;
+-            if (l6->l6.max_fall <= (l6->l6.max_cll ? l6->l6.max_cll : 10000))
+-                out->max_fall = l6->l6.max_fall;
+-        }
++        level6_light(out, l6);
+         return true;
+     }
+     const AVDOVIColorMetadata *color = av_dovi_get_color(m);
+@@ -53,6 +57,13 @@ bool dvbridge_hdr10_static(struct dvbridge_hdr10_static *out, const void *metada
+     out->max_luminance = (unsigned)(max + 0.5f);
+     /* a black level above what the field holds (6.5535 cd/m2) is not one a mastering display has */
+     out->min_luminance = min * 10000 + 0.5f < 65535 ? (unsigned)(min * 10000 + 0.5f) : 65535;
++    /* Hades: a level 6 block of light levels alone, {0, 0, MaxCLL, MaxFALL}: they go with the range of the source,
++     * as a licensed decoder sends them in HDR10 (measured in 2.0: the range of the source as the mastering display and
++     * the light levels of the block; without the block, or with one of all four 0, none; the HDR10 metadata of the
++     * container and of the base layer left out). A block whose mastering display is there and cannot be one is left
++     * out whole, as before (not measured). */
++    if (l6 && l6->l6.max_luminance == 0 && l6->l6.min_luminance == 0)
++        level6_light(out, l6);
+     return true;
+ }
+ 
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index 36112d3c068b8dd450e77b101d371a29528075f5..a2b73cae59f3cd3c756d881ac0fb8196fbc4919c 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -25,10 +25,11 @@ struct dvbridge_color {
+ 
+ /* Hades: what an HDR10 output says of a picture reconstructed with this metadata, which is the
+  * picture as it was mastered. From the level 6 block when the metadata has one. Without it, the
+- * luminance range of the source as the metadata gives it, and the light levels not known.
++ * luminance range of the source as the metadata gives it, and the light levels not known; with
++ * one of light levels alone ({0, 0, MaxCLL, MaxFALL}), that range and those light levels.
+  * Every value fits the 16 bits it has in the HDMI infoframe. */
+ struct dvbridge_hdr10_static {
+-    bool level6;            /* taken from a level 6 block */
++    bool level6;            /* the mastering display taken from a level 6 block */
+     unsigned max_luminance; /* of the mastering display, cd/m2: 1 to 10000 */
+     unsigned min_luminance; /* ... in 0.0001 cd/m2: at most 65535 */
+     unsigned max_cll;       /* cd/m2, at most 10000; 0: not known */

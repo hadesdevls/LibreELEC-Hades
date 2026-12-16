@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:48:21 +0000
+Subject: [PATCH] [Hades][windowing/gbm] Intel: turn off an output whose
+ display went
+
+i915 and xe hold a USB-C port in its DisplayPort mode while a picture
+goes out of it. When the display goes, the kernel puts the port in its
+Thunderbolt mode two seconds later (intel_tc_port_link_reset()) and
+keeps it there while the output stays on: a display connected again in
+DisplayPort mode is not seen, since intel_tc_port_connected() looks only
+at the mode the port is held in, and no hot-plug event comes. A desktop
+turns such an output off when its display goes. Kodi kept it on.
+
+AR glasses go and come back as another display when they are switched to
+3D or back to 2D. On an Intel laptop, Kodi moved to the glasses in 2D,
+the glasses were switched to 3D, and nothing showed after that, neither
+on the glasses nor on the laptop's panel, which Kodi had turned off for
+them; switching back to 2D or unplugging them changed nothing either.
+
+On a DisplayPort connector of i915 or xe, the look that follows a
+hot-plug event now turns the output off when it finds the display gone,
+as Kodi does when it puts its display to sleep, and looks at it again
+after 0.5 s, 1 s and then every 2 s for about a minute, besides each
+hot-plug event. The probe of each look runs the kernel's detect, which
+connects the port in the mode of what is behind it. Once the display is
+there with an EDID, the output is turned on again: in the display's new
+modes where it has others (the 3840x1200 of the glasses in 3D), else as
+it was. Other drivers and connectors are left as they were: amdgpu, for
+one, finds the glasses again while the output stays on.
+
+Checked with the host test of the mode list (which drivers and
+connectors it is for, when the display is looked at again, and when the
+output is turned on again, each failing under a mutant) and a check of
+the source for where the window system calls them. The path itself needs
+i915 or xe with a USB-C display; not tried on hardware.
+---
+ xbmc/windowing/gbm/ModeListRefresh.h | 44 ++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp  | 76 +++++++++++++++++++++++++++-
+ xbmc/windowing/gbm/WinSystemGbm.h    | 12 +++++
+ 3 files changed, 130 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/ModeListRefresh.h b/xbmc/windowing/gbm/ModeListRefresh.h
+index 0e85473595123414a5a0a2c362016c553b1c86df..7eddc777a49b586683c01f73e2b87fb260b19007 100644
+--- a/xbmc/windowing/gbm/ModeListRefresh.h
++++ b/xbmc/windowing/gbm/ModeListRefresh.h
+@@ -12,6 +12,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <string_view>
+ #include <vector>
+ 
+ namespace KODI
+@@ -179,6 +180,49 @@ inline Found Of(bool connected, bool edidRead, bool sameEdid, bool sameModes)
+   return sameModes ? Found::SAME_MODES : Found::OTHER_MODES;
+ }
+ 
++/*!
++ * \brief Whether the driver holds the port of an output whose display went, while the output is
++ *        on: i915 and xe, on a DisplayPort connector (their USB-C ports are such connectors)
++ *
++ * i915 and xe hold a USB-C port in its DisplayPort mode while a picture goes out of it. When the
++ * display goes, the kernel puts the port in its Thunderbolt mode 2 s later
++ * (intel_tc_port_link_reset(): "TypeC DP-alt sink disconnected, resetting link") and holds it
++ * there while the output stays on: a display connected to it again in DisplayPort mode is not seen
++ * (intel_tc_port_connected() looks only at the mode the port is held in), and no hot-plug event
++ * comes. A desktop turns such an output off when its display goes; Kodi kept it on. AR glasses
++ * switched to 3D, or back to 2D, go and come back as another display: they stayed dark, and so did
++ * the panel of the laptop, which Kodi had turned off for them, until the PC was switched off.
++ *
++ * On such an output, Kodi turns the output off as it does when it puts its display to sleep, once
++ * a look finds the display gone (Found::NOT_CONNECTED), and looks at it again (LookAgainMs()): the
++ * probe of a look runs the kernel's detect, which takes the port in the mode of what is behind it.
++ * Once the display is there with an EDID, the output is turned on again (TakesBack()), in the
++ * display's new modes where it has others.
++ */
++inline bool HoldsGonePort(std::string_view driver, bool displayPort)
++{
++  return displayPort && (driver == "i915" || driver == "xe");
++}
++
++//! After the output was turned off for a display that went, how long until the next look, with
++//! that many looks taken since: 0.5 s, 1 s, then every 2 s for about a minute; -1 after that, when
++//! only a hot-plug event brings a look
++inline int64_t LookAgainMs(unsigned int looks)
++{
++  if (looks == 0)
++    return 500;
++  if (looks == 1)
++    return 1000;
++  return looks < 32 ? 2000 : -1;
++}
++
++//! Whether the output that was turned off for a display that went is turned on again after a look
++//! that found this
++inline bool TakesBack(bool released, Found found)
++{
++  return released && found != Found::NOT_CONNECTED && found != Found::NO_EDID;
++}
++
+ //! Two modes are one where they are the same timing (what the output sends)
+ template<typename Mode>
+ bool SameTiming(const Mode& a, const Mode& b)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index bd20211f175cbbd011259c0d69c3d5b728b0b8a8..62d646d07f6233093e098f41e89ec48fc0f92100 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -4066,7 +4066,9 @@ void CWinSystemGbm::LookAtModes()
+   if (!m_displayWatch)
+     return;
+   const unsigned int hotplugs = m_displayWatch->Hotplugs();
+-  if (hotplugs == m_modesHotplugs)
++  // (Hades: or a display that went is looked at again, its output turned off for it:
++  // MODELIST::LookAgainMs())
++  if (hotplugs == m_modesHotplugs && !GoneLookDue())
+     return;
+   // (an output that is not set by atomic modesetting is not looked at: its events are let go)
+   if (!std::dynamic_pointer_cast<CDRMAtomic>(m_DRM))
+@@ -4247,7 +4249,7 @@ void CWinSystemGbm::RefreshModes()
+     return;
+   const unsigned int hotplugs = m_displayWatch->Hotplugs();
+   // (what came between the post and now is looked at again by a later frame)
+-  if (hotplugs == m_modesHotplugs || ModesInTheWay())
++  if ((hotplugs == m_modesHotplugs && !GoneLookDue()) || ModesInTheWay())
+     return;
+   m_modesHotplugs = hotplugs;
+ 
+@@ -4268,6 +4270,16 @@ void CWinSystemGbm::RefreshModes()
+       drmModeGetConnector(drm->GetFileDescriptor(), *connector->GetConnectorId());
+   // (the probe ran the detect of the kernel, which writes what it finds behind the port)
+   CDetectedProperty::DisplayLooked();
++  // Hades: a display that went, whose output was turned off for it, is looked at again later (the
++  // look after this one, MODELIST::LookAgainMs())
++  if (m_goneLookAt)
++  {
++    const int64_t next = MODELIST::LookAgainMs(++m_goneLooks);
++    if (next < 0)
++      m_goneLookAt.reset();
++    else
++      m_goneLookAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(next);
++  }
+   if (!probed)
+   {
+     CLog::Log(LOGWARNING,
+@@ -4299,6 +4311,21 @@ void CWinSystemGbm::RefreshModes()
+   const MODELIST::Found found =
+       MODELIST::Of(connected, !edid.empty(), sameEdid,
+                    connected && !edid.empty() && MODELIST::SameList(before, now));
++  // Hades: the output that was turned off for a display that went is turned on again once the
++  // display is back, after what this look does with its modes, on every way out of it
++  // (MODELIST::TakesBack())
++  struct OutputBack
++  {
++    CWinSystemGbm* self;
++    const std::string& output;
++    bool due;
++    void Now()
++    {
++      if (std::exchange(due, false))
++        self->TakeOutputBack(output);
++    }
++    ~OutputBack() { Now(); }
++  } back{this, output, MODELIST::TakesBack(m_goneReleased, found)};
+   if (found != MODELIST::Found::OTHER_MODES)
+   {
+     drmModeFreeConnector(probed);
+@@ -4307,6 +4334,15 @@ void CWinSystemGbm::RefreshModes()
+       // (a TV that is turned off or wakes up: debug only, as for the same EDID. Where nothing
+       // changes in a session, nothing is written)
+       case MODELIST::Found::NOT_CONNECTED:
++        // Hades: ... but on a USB-C port of i915 or xe, the output is turned off, so that the
++        // display is found again (MODELIST::HoldsGonePort())
++        if (MODELIST::HoldsGonePort(drm->DriverName(),
++                                    connector->GetType() == "DP") &&
++            drm->IsActive())
++        {
++          ReleaseGoneOutput(output);
++          break;
++        }
+         CLog::Log(LOGDEBUG,
+                   "Modes: after a hot-plug event nothing is connected to {}: the resolutions stay",
+                   output);
+@@ -4436,6 +4472,8 @@ void CWinSystemGbm::RefreshModes()
+             output, before.size(), now.size(), sameEdidNote, ModeText(currentNow), chosenAs,
+             ModeText(screenInfo), ModeText(desktopNow));
+   GetGfxContext().SetVideoResolution(current, true);
++  // (Hades: the output turned off for a display that went, on again in that resolution)
++  back.Now();
+   if (drm->LastCommitRefused())
+   {
+     CLog::Log(LOGWARNING,
+@@ -4455,6 +4493,40 @@ void CWinSystemGbm::RefreshModes()
+       CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(14220), text);
+ }
+ 
++bool CWinSystemGbm::GoneLookDue() const
++{
++  return m_goneLookAt && std::chrono::steady_clock::now() >= *m_goneLookAt;
++}
++
++void CWinSystemGbm::ReleaseGoneOutput(const std::string& output)
++{
++  CLog::Log(LOGINFO,
++            "Modes: the display of {} has gone: its output is turned off, as when the display is "
++            "put to sleep, so that the driver lets the port go and finds the display when it comes "
++            "back (i915 and xe hold a USB-C port while a picture goes out of it, and see nothing "
++            "connected to it until then); it is looked at again in a moment, and after each "
++            "hot-plug event",
++            output);
++  Hide();
++  m_goneReleased = true;
++  m_goneLooks = 0;
++  m_goneLookAt =
++      std::chrono::steady_clock::now() + std::chrono::milliseconds(MODELIST::LookAgainMs(0));
++}
++
++void CWinSystemGbm::TakeOutputBack(const std::string& output)
++{
++  m_goneReleased = false;
++  m_goneLookAt.reset();
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  // (on already: Kodi's display was woken meanwhile)
++  if (!drm || drm->IsActive())
++    return;
++  CLog::Log(LOGINFO, "Modes: the display of {} is there again: its output is turned on again",
++            output);
++  Show(true);
++}
++
+ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+ {
+   // Hades: what the commits before this one did with a change of the HDR signalling
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 9b652b9e8b9879422e926baaf701add0711fcded..8046f521ae1b18802da6eefc9265eac3013355e2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -1302,6 +1302,18 @@ private:
+   std::chrono::steady_clock::time_point m_modesNext;
+   //! Hades: what a due look waited for, as written last
+   std::string m_modesWaitTold;
++  //! Hades: whether a look at the display that went is due (MODELIST::LookAgainMs())
++  bool GoneLookDue() const;
++  //! Hades: the output of a display that went turned off, on a driver that holds its port
++  //! (MODELIST::HoldsGonePort()), and the display looked at again
++  void ReleaseGoneOutput(const std::string& output);
++  //! Hades: ... and on again once a look finds it back (MODELIST::TakesBack())
++  void TakeOutputBack(const std::string& output);
++  //! Hades: the output is off for a display that went (ReleaseGoneOutput()), the looks taken
++  //! since, and when the next one is due (none: only after a hot-plug event)
++  bool m_goneReleased{false};
++  unsigned int m_goneLooks{0};
++  std::optional<std::chrono::steady_clock::time_point> m_goneLookAt;
+   //! Hades: LookAtLinkStatus(): the commits made for the link, the connector they are for, its
+   //! property and the values of Good and Bad (none: it has no such property, nothing is done)
+   LINK_STATUS::CRetrain m_linkRetrain;

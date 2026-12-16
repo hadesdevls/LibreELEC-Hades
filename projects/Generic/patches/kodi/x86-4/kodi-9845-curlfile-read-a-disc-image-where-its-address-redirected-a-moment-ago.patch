@@ -7,23 +7,24 @@ Subject: [PATCH] [CurlFile] Read a disc image where its address redirected a
 Kodi reads the volume of a disc image (ISO, UDF) through the image, and
 closes the image while nothing reads the volume: each read after a pause
 opens it again, with a HEAD (Stat() or Exists()) and a GET (Open()). The
-address of the image of a streaming add-on is usually its resolver, which
-answers each request with a redirect to its CDN and a new token: starting
-such an image asked the resolver seven times in half a second, and a
-resolver may look the file up again on its service each time.
+address of the image of a streaming add-on is usually its resolver,
+which answers each request with a redirect to its CDN and a new token:
+starting such an image asked the resolver seven times in half a second,
+and a resolver may look the file up again on its service each time.
 
-Open(), Stat() and Exists() of a disc image of HTTP or HTTPS now ask, for
-30 s after the address redirected, the address it led to, as the
-player's stream factory does for a stream (CCurlFile::TakeKnownRedirect(),
+Open(), Stat() and Exists() of a disc image of HTTP or HTTPS now ask,
+for 30 s after the address redirected, the address it led to, as the
+player's stream factory does for a stream
+(CCurlFile::TakeKnownRedirect(),
 CHttpSourceMemory::FindRecentRedirect()). Asking it there does not make
-the redirect newer: after 30 s the address itself is asked again, and the
-token it gives is new. Where the address it led to does not give the file
-(its token ran out, its server failed, a refusal of any kind), the
+the redirect newer: after 30 s the address itself is asked again, and
+the token it gives is new. Where the address it led to does not give the
+file (its token ran out, its server failed, a refusal of any kind), the
 address itself is asked, and the rest goes as before: Open() keeps it as
 the address a refusal of the file goes back to, and Stat() and Exists()
-ask it again without the shortcut. The credentials of the address
-(user, password, Authorization and Cookie) stay with its own server, as
-when libcurl follows the redirect. Any other file, and a disc image whose
+ask it again without the shortcut. The credentials of the address (user,
+password, Authorization and Cookie) stay with its own server, as when
+libcurl follows the redirect. Any other file, and a disc image whose
 address did not redirect, is asked as before.
 ---
  xbmc/filesystem/CurlFile.cpp         | 97 ++++++++++++++++++++++++++--
@@ -33,7 +34,7 @@ address did not redirect, is asked as before.
  4 files changed, 117 insertions(+), 6 deletions(-)
 
 diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
-index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1b056b1a2 100644
+index 92c8e4b87225746257794cffad323a1f0a236901..ab12bf666d62199b1cebc7b683f6a681619f2d00 100644
 --- a/xbmc/filesystem/CurlFile.cpp
 +++ b/xbmc/filesystem/CurlFile.cpp
 @@ -88,6 +88,13 @@ bool RefusesAnotherConnection(long httpCode)
@@ -50,7 +51,7 @@ index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1
  std::string HostOf(const std::string& url)
  {
    return CURL(url).GetHostName();
-@@ -871,6 +878,22 @@ void CCurlFile::TakeCredentialsFor(const std::string& url)
+@@ -877,6 +884,22 @@ void CCurlFile::TakeCredentialsFor(const std::string& url)
    m_credentialsOrigin = origin;
  }
  
@@ -73,7 +74,7 @@ index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1
  void CCurlFile::SetRequestHeaders(CReadState* state)
  {
    if(state->m_curlHeaderList)
-@@ -1276,9 +1299,13 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1282,9 +1305,13 @@ bool CCurlFile::Open(const CURL& url)
  
    CURL url2(url);
    ParseAndCorrectUrl(url2);
@@ -89,7 +90,7 @@ index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1
  
    std::string redactPath = CURL::GetRedacted(m_url);
    CLog::Log(LOGDEBUG, "CurlFile::{} - <{}>", __FUNCTION__, redactPath);
-@@ -1299,6 +1326,28 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1305,6 +1332,28 @@ bool CCurlFile::Open(const CURL& url)
  
    m_httpresponse = m_state->Connect(m_bufferSize);
  
@@ -118,7 +119,7 @@ index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1
    // Hades: an address that a redirect sent another file of Kodi to (the player opens the address
    // its stream factory resolved; an add-on's resolver sends to its CDN with a token), refused
    // as a CDN refuses it once the token ran out or was used: the address it came from is asked
-@@ -1413,7 +1462,10 @@ bool CCurlFile::Open(const CURL& url)
+@@ -1419,7 +1468,10 @@ bool CCurlFile::Open(const CURL& url)
        // Hades: kept, for a refusal of the address it sent to (Seek()), and for the other files
        if (m_origUrl.empty())
          m_origUrl = m_url;
@@ -130,7 +131,7 @@ index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1
      }
      m_url = efurl;
    }
-@@ -1708,6 +1760,9 @@ bool CCurlFile::Exists(const CURL& url)
+@@ -1714,6 +1766,9 @@ bool CCurlFile::Exists(const CURL& url)
  
    CURL url2(url);
    ParseAndCorrectUrl(url2);
@@ -140,7 +141,7 @@ index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1
  
    assert(m_state->m_easyHandle == NULL);
    g_curlInterface.easy_acquire(url2.GetProtocol().c_str(),
-@@ -1732,6 +1787,20 @@ bool CCurlFile::Exists(const CURL& url)
+@@ -1738,6 +1793,20 @@ bool CCurlFile::Exists(const CURL& url)
  
    CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
  
@@ -161,7 +162,7 @@ index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1
    if (result == CURLE_WRITE_ERROR || result == CURLE_OK)
    {
      g_curlInterface.easy_release(&m_state->m_easyHandle, NULL);
-@@ -1931,6 +2000,9 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
+@@ -1937,6 +2006,9 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
  
    CURL url2(url);
    ParseAndCorrectUrl(url2);
@@ -171,7 +172,7 @@ index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1
  
    assert(m_state->m_easyHandle == NULL);
    g_curlInterface.easy_acquire(url2.GetProtocol().c_str(),
-@@ -1954,6 +2026,20 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
+@@ -1960,6 +2032,20 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
  
    CURLcode result = PerformWithTransientRetries(m_state->m_easyHandle, url, __FUNCTION__);
  
@@ -192,7 +193,7 @@ index b8abceb00633b93c8f4e8cf2c4535b8aa40a45be..faf17cb307103199f19be8c246a608b1
    if(result == CURLE_HTTP_RETURNED_ERROR)
    {
      long code;
-@@ -2021,8 +2107,9 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
+@@ -2027,8 +2113,9 @@ int CCurlFile::Stat(const CURL& url, struct __stat64* buffer)
  
    // Hades: where the address led, for the stream factory of the player, which would otherwise
    // open the address once more to find it (CHttpSourceMemory); and that it led nowhere else, which

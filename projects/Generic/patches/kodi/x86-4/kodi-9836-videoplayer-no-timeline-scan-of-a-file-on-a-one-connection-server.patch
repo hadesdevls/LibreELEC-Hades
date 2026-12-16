@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:07:46 +0000
+Subject: [PATCH] [VideoPlayer] No timeline scan of a file on a one-connection
+ server
+
+The scan of the times of an internet file (a jump in its timestamps)
+reads it in the background over a connection of its own while the
+player reads it over another. A server that refused a second connection
+to a file before (a CDN that allows one connection to a file, behind an
+add-on's or a library's resolver) refused this one too, at each file:
+measured, one refusal (HTTP 403) from the CDN, then, as a refusal of an
+address that ran out, one more request to the resolver for a new
+address and one more refusal.
+
+Where CHttpSourceMemory says the server of the file allows one
+connection, the scan does not open the file again and ends as when it
+cannot open it: no jump, the length the file declares. The search of
+the subtitles after a seek already keeps off such a server the same
+way.
+---
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp     | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index dedc8d4bba260ecfa824b68003fc5e0ea0fd3409..fe50d7cebe8495ae1998132ba98e5a1013884843 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -35,6 +35,7 @@
+ #include "filesystem/CurlFile.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/File.h"
++#include "filesystem/HttpSourceMemory.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -3854,6 +3855,19 @@ void CDVDDemuxFFmpeg::ScanTimeline()
+   }
+ 
+   // an internet source: a thread with a file of its own, so that neither the opening nor the playback waits
++  // (Hades: not from a server that refused a second connection to a file, XFILE::CHttpSourceMemory:
++  // it refuses this one while the player reads, and its refusal is taken for an address that ran
++  // out, asked again of the resolver that sent to it. As when the file cannot be opened again.)
++  if (XFILE::CHttpSourceMemory::AllowsOneConnectionFor(m_pInput->GetFileName()))
++  {
++    CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::ScanTimeline - not opened again: the server of the file "
++                        "allows one connection to it, which the player has");
++    TimelineScanOutcome outcome;
++    if (job.duration > 0 && job.duration != AV_NOPTS_VALUE)
++      outcome.span = static_cast<double>(job.duration) * DVD_TIME_BASE / AV_TIME_BASE;
++    ApplyTimelineScan(outcome, started, false);
++    return;
++  }
+   job.limits.samples = 8;
+   job.limits.maxReads = 40;
+   m_timelineAbort = false;

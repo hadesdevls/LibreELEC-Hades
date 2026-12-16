@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:56:39 +0000
+Subject: [PATCH] [Hades][windowing/gbm] Native Dolby Vision after an EDID
+ briefly away
+
+A TV or an AV receiver that switches on, wakes or changes its input may
+drop its hot-plug line for about a second. A video started in that
+moment found no EDID, or nothing connected, and played without native
+Dolby Vision output until the next video (the display information stays
+as it was, so HDR10 was never lost to it). The kernel of Hades holds
+such a drop on i915 from display version 11 and on amdgpu; not on NVIDIA
+or older Intel graphics.
+
+Where a display with Dolby Vision was known, a video that starts while
+its EDID is away now waits for it, 2 s at most, looking at what the
+kernel has every 100 ms without a probe (nothing is asked of the display
+meanwhile). The same EDID back: native output goes on with this video.
+Another one: it is taken as another display, and everything is checked
+again as for any new display. Nothing in time, or Kodi stopping: the
+video goes on as before, without native output. One wait per absence:
+once a wait ran out, no video waits again until an EDID has been read,
+so a TV that stays off costs one wait, not one per video. The display
+put to sleep by Kodi is not waited for. The log says when it waits, and
+what came back after how long.
+
+The wait runs in VideoPlayer's thread, as the video opens, before its
+streams; the look at what came back is CheckDisplayChange(), under the
+lock that the menus' own look takes, as for any video.
+
+The idea comes from CroqueMr.
+
+Checked with a host test of EdidReturn.h (every combination of which
+video waits; every look at the kernel's EDID from 0 to 3 s, connected
+or not, none, the same, another, longer or shorter; sequences of looks:
+a receiver back after 1.1 s, a TV that stays off, another TV, back on
+the last look and one look too late), a check of the source (where it
+waits, without a probe, once per absence, and the look under its lock),
+13 mutants, and a syntax check of every unit that the change reaches.
+Not tried on hardware.
+---
+ xbmc/windowing/gbm/CMakeLists.txt   |  1 +
+ xbmc/windowing/gbm/EdidReturn.h     | 76 ++++++++++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 83 +++++++++++++++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbm.h   |  7 +++
+ 4 files changed, 167 insertions(+)
+ create mode 100644 xbmc/windowing/gbm/EdidReturn.h
+
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index 1b29a6342560f8af901165518d40bdae3a947657..0047d3553559a88b63ac4036c2a1898bf273c7ea 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -37,6 +37,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+                       DeepColourLock.h
+                       AviUnderscan.h
+                       Hdr10Menus.h
++                      EdidReturn.h
+                       HdrMoreBits.h
+                       DVEngineSettings.h
+                       DVPathChoice.h)
+diff --git a/xbmc/windowing/gbm/EdidReturn.h b/xbmc/windowing/gbm/EdidReturn.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..38eb03543ee535a695ab755c0912c58c15d9fe9c
+--- /dev/null
++++ b/xbmc/windowing/gbm/EdidReturn.h
+@@ -0,0 +1,76 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++namespace EDID_RETURN
++{
++
++/*!
++ * \brief Hades: a display with Dolby Vision whose EDID is away for a moment as a video starts
++ *        (CWinSystemGbm::DVNewVideo()).
++ *
++ * A TV or a receiver that switches on, wakes or changes its input may drop its hot-plug line for about a second,
++ * and the kernel then has no EDID for it, or sees nothing connected. A video that starts in that moment found no
++ * EDID, and played without native Dolby Vision output until the next video (CDisplayLook: the display information
++ * stays as it was, so HDR10 is never lost to it). Where a display with Dolby Vision was known, the video now waits
++ * for the EDID, as long as MAX_MS at most, looking at what the kernel has every POLL_MS without asking the display
++ * anything: the same EDID back, and native output goes on with this video; another one, and it is taken as another
++ * display, with everything checked again; none in time, and the video goes on as before. One wait per absence: once
++ * a wait ran out, no video waits again until an EDID has been read. This decides only, with nothing of Kodi in it,
++ * so that it can be tested by itself.
++ */
++
++//! the longest a video waits for the EDID (an AV receiver that changes its input drops its hot-plug line ~1 s)
++constexpr int64_t MAX_MS = 2000;
++//! how often what the kernel has is looked at meanwhile
++constexpr int64_t POLL_MS = 100;
++
++//! Whether a video that starts waits for the EDID: a display with Dolby Vision was known (with its EDID), its
++//! EDID is away now (none, one that cannot be read, or nothing connected), Kodi's display does not sleep, and no
++//! wait has run out since an EDID was last read
++inline bool Waits(bool knownDolbyVision, bool knownEdid, bool away, bool asleep, bool spent)
++{
++  return knownDolbyVision && knownEdid && away && !asleep && !spent;
++}
++
++enum class Step
++{
++  WAIT, //!< nothing yet: looked at again after POLL_MS
++  SAME, //!< the EDID known is back: native output goes on with this video
++  OTHER, //!< another EDID: it is taken as another display (CheckDisplayChange())
++  OUT, //!< MAX_MS ran out: the video goes on as before, without native output
++};
++
++//! What a look at the kernel's EDID, waitedMs after the wait started, gives
++//! \param connected the kernel sees a display connected
++//! \param now the EDID that the kernel has now (empty: none)
++//! \param known the EDID of the display known before it went away
++inline Step Next(int64_t waitedMs,
++                 bool connected,
++                 const std::vector<uint8_t>& now,
++                 const std::vector<uint8_t>& known)
++{
++  if (connected && !now.empty())
++    return now == known ? Step::SAME : Step::OTHER;
++  return waitedMs >= MAX_MS ? Step::OUT : Step::WAIT;
++}
++
++} // namespace EDID_RETURN
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 6d9d1b0158349c9e4ffc86c0903c1efdbad2b238..526470d14c5efee58d353779df07e6a0f285dde0 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -9,6 +9,7 @@
+ #include "WinSystemGbm.h"
+ 
+ #include "AviUnderscan.h" // (Hades)
++#include "EdidReturn.h" // (Hades)
+ #include "HdrMoreBits.h" // (Hades)
+ 
+ #include "GBMDPMSSupport.h"
+@@ -3035,6 +3036,12 @@ bool CWinSystemGbm::DVNewVideo()
+     std::unique_lock lookLock(m_displayLookLock);
+     changed = CheckDisplayChange(another);
+   }
++  // Hades: ... and a display with Dolby Vision whose EDID is away for a moment is waited for
++  // (EDID_RETURN)
++  bool anotherAfterWait = false;
++  if (AwaitEdidBack(anotherAfterWait))
++    changed = true;
++  another = another || anotherAfterWait;
+   if (!changed)
+     return another;
+   // Hades: and a tunnel for HDR that failed on the display before is tried again with the new one,
+@@ -3128,6 +3135,82 @@ void CWinSystemGbm::DVLowLatencyOnlyUsed()
+                                         CGUIUtils::GetHadesString(63401, 55401));
+ }
+ 
++bool CWinSystemGbm::AwaitEdidBack(bool& another)
++{
++  another = false;
++  const bool away = m_dvEdidUnread || m_displayGone;
++  // (an EDID was read: the next absence may be waited for again)
++  if (!away)
++  {
++    m_edidWaitSpent = false;
++    return false;
++  }
++  const auto info = DVDisplayInfo();
++  auto* connector = m_DRM ? m_DRM->GetConnector() : nullptr;
++  if (!connector || !EDID_RETURN::Waits(info && info->SupportsDolbyVision(), !m_displayEdid.empty(), away,
++                                        m_displayAsleep, m_edidWaitSpent))
++    return false;
++  CLog::Log(LOGINFO,
++            "DVBridge: the EDID of the display, which takes Dolby Vision, is away as this video starts "
++            "({}): it is waited for, {} ms at most (a TV or a receiver that switches on, wakes or changes "
++            "its input drops its hot-plug line for a moment)",
++            m_displayGone ? "nothing is connected" : "the kernel has none that can be read",
++            EDID_RETURN::MAX_MS);
++  const auto start = std::chrono::steady_clock::now();
++  const uint32_t edidProperty = connector->GetPropertyId("EDID");
++  while (true)
++  {
++    std::this_thread::sleep_for(std::chrono::milliseconds(EDID_RETURN::POLL_MS));
++    const int64_t waited = std::chrono::duration_cast<std::chrono::milliseconds>(
++                               std::chrono::steady_clock::now() - start)
++                               .count();
++    // what the kernel has now, without a probe (nothing is asked of the display)
++    bool connected = false;
++    std::vector<uint8_t> edid;
++    if (drmModeConnector* now =
++            drmModeGetConnectorCurrent(m_DRM->GetFileDescriptor(), *connector->GetConnectorId()))
++    {
++      connected = now->connection != DRM_MODE_DISCONNECTED;
++      uint64_t blob = 0;
++      for (int i = 0; edidProperty && i < now->count_props; ++i)
++        if (now->props[i] == edidProperty)
++          blob = now->prop_values[i];
++      drmModeFreeConnector(now);
++      if (blob)
++      {
++        if (drmModePropertyBlobPtr data = drmModeGetPropertyBlob(m_DRM->GetFileDescriptor(), blob))
++        {
++          const auto* bytes = static_cast<const uint8_t*>(data->data);
++          edid.assign(bytes, bytes + data->length);
++          drmModeFreePropertyBlob(data);
++        }
++      }
++    }
++    const EDID_RETURN::Step step = g_application.IsStopping()
++                                       ? EDID_RETURN::Step::OUT
++                                       : EDID_RETURN::Next(waited, connected, edid, m_displayEdid);
++    if (step == EDID_RETURN::Step::WAIT)
++      continue;
++    if (step == EDID_RETURN::Step::OUT)
++    {
++      m_edidWaitSpent = true;
++      CLog::Log(LOGINFO,
++                "DVBridge: the EDID of the display did not come back in {} ms: this video goes on "
++                "without native Dolby Vision output, as before; no video waits for it again until an "
++                "EDID has been read",
++                waited);
++      return false;
++    }
++    CLog::Log(LOGINFO, "DVBridge: the EDID of the display came back after {} ms: {}", waited,
++              step == EDID_RETURN::Step::SAME
++                  ? "the same one: native Dolby Vision output goes on with this video"
++                  : "another one: it is taken as another display, and everything is checked again");
++    // (looked at as any video looks at it, which takes what came back)
++    std::unique_lock lookLock(m_displayLookLock);
++    return CheckDisplayChange(another);
++  }
++}
++
+ bool CWinSystemGbm::CheckDisplayChange(bool& another)
+ {
+   another = false;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 8ce9868f106e4896f8fa093a18ca8f3484d7bc6f..80a91e30ec231804a91c89ada50c46e3d270afe2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -914,6 +914,13 @@ protected:
+   //! \param[out] another the display is connected again or has another EDID, whatever changed
+   //!             in it
+   bool CheckDisplayChange(bool& another);
++  //! Hades: a display with Dolby Vision whose EDID is away (none that can be read, or nothing connected) as a
++  //! video starts: what the kernel has is looked at again, without a probe, until the EDID comes back or
++  //! EDID_RETURN::MAX_MS runs out, once per absence (EdidReturn.h; DVNewVideo(), VideoPlayer). Where it comes
++  //! back, the display is looked at as by CheckDisplayChange(), under m_displayLookLock, and its result returned
++  bool AwaitEdidBack(bool& another);
++  //! ... a wait ran out, and no EDID was read since
++  std::atomic<bool> m_edidWaitSpent{false};
+   //! Hades: held around CheckDisplayChange(): by DVNewVideo() (VideoPlayer) and by the menus' own look
+   //! (DVMenusLookAtDisplay(), render thread); and by the look after a hot-plug event
+   //! (AdoptDisplayAfterHotplug())

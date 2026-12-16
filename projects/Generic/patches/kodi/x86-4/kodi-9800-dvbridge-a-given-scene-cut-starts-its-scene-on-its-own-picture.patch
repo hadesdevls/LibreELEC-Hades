@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:40:47 +0000
+Subject: [PATCH] [Hades][DVBridge] A given scene cut starts its scene on its
+ own picture
+
+HDR10+ sent as Dolby Vision tells the measurement of the picture where
+its own metadata cut a scene (dvbridge_measured_take_cut()), and a scene
+starts there whatever the measurement says. The cut was kept as a flag
+for the next picture that went into a scene. The pictures are measured
+on the GPU, and a measurement can come back after its picture was
+presented: on a GPU that falls behind, the picture before the cut could
+come back after the cut was given, and the cut then fell on it, one
+picture early. The level 1 sent for the new scene then held that
+picture's light (the last picture of the shot before), and two cuts
+given before their pictures came back made one scene of two.
+
+A cut is now kept with its time, up to eight waiting at once. It starts
+its scene on the picture of that time when that picture goes into a
+scene, measured late or not, or on the first picture after it where
+that one never comes back; a picture before it that comes back late
+goes into the scene before. A seek drops the cuts waiting, as before.
+Nothing changes where the pictures are measured in time.
+
+Checked on the host with the regression tests of the LibreELEC tree
+(cuts_test.c, built with AddressSanitizer and UBSan): a picture before
+the cut that comes back late, a cut whose picture never comes back, a
+cut in time, two cuts waiting at once and a seek. Two mutants, the cut
+on the next picture whatever its time (as before) and one cut kept at
+a time, make it fail. The tests of the scenes over two measured streams
+pass as before.
+
+The idea comes from mephis (flhs0606/LibreELEC-Hades, acef3262240b).
+---
+ tools/dvbridge/dvbridge_measured.c | 41 ++++++++++++++++++++++++------
+ tools/dvbridge/dvbridge_measured.h |  6 +++--
+ 2 files changed, 37 insertions(+), 10 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_measured.c b/tools/dvbridge/dvbridge_measured.c
+index 3c8f08fa61f69a962436952f2dee67e85474ef51..e04f09a6ef21155490bc13d8387a7005e1527522 100644
+--- a/tools/dvbridge/dvbridge_measured.c
++++ b/tools/dvbridge/dvbridge_measured.c
+@@ -19,6 +19,7 @@
+ #include <string.h>
+ 
+ #define KEPT 32 /* pictures given and not yet taken, at most */
++#define GIVEN 8 /* cuts given whose picture has not gone into a scene yet, at most */
+ 
+ const struct dvbridge_measured_params dvbridge_measured_default_params = {
+     .cut = 0.05f, .motion = 2.5f, .step = 0.7f, .avg_step = 24, .max_step = 16, .min_step = 4, .avg_window = 192,
+@@ -48,7 +49,10 @@ struct dvbridge_measured {
+     struct scene scene;
+     struct dvbridge_measured_l1 sent;
+     bool late_cut; /* a cut among pictures not taken: the next picture taken refreshes the scene */
+-    bool given_cut; /* the next picture that goes into a scene starts one (dvbridge_measured_take_cut()) */
++    /* Hades: the times of the cuts given (dvbridge_measured_take_cut()) whose picture has not gone into a scene
++     * yet, oldest first: each starts a scene at the first picture at or after its time that goes into one */
++    double given[GIVEN];
++    unsigned given_n;
+     /* the grid differences of the last pictures (not of flashes), for the median that tells motion */
+     float changes[12];
+     unsigned changes_n, changes_at;
+@@ -336,9 +340,15 @@ static bool step(struct dvbridge_measured *m, unsigned i)
+ {
+     const struct dvbridge_measured_picture *p = &m->kept[i];
+     const struct dvbridge_measured_picture *next = i + 1 < m->count ? &m->kept[i + 1] : NULL;
+-    /* (a cut given by the caller: the picture before may be of long ago, so its difference is no motion) */
+-    const bool given = m->given_cut;
+-    m->given_cut = false;
++    /* (a cut given by the caller, for this picture or for one before it that never went into a scene: the
++     * picture before may be of long ago, so its difference is no motion. A picture before the time of a cut
++     * given, measured late, goes in without it.) */
++    bool given = false;
++    while (m->given_n && m->given[0] <= p->pts + 1e-6 * fabs(p->pts) + 1e-9) {
++        given = true;
++        --m->given_n;
++        memmove(&m->given[0], &m->given[1], m->given_n * sizeof(m->given[0]));
++    }
+     bool cut = !m->started || given, flash = false;
+     float d = 0;
+     if (!cut) {
+@@ -444,10 +454,25 @@ bool dvbridge_measured_take_cut(struct dvbridge_measured *m, double pts, struct
+ {
+     if (!m || !l1)
+         return false;
+-    /* (the pictures before it go into the scene before, as dvbridge_measured_take() would put them) */
+-    while (m->count && m->kept[0].pts < pts - 1e-6 * fabs(pts) - 1e-9)
+-        m->late_cut = step(m, 0) || m->late_cut;
+-    m->given_cut = true;
++    /* (Hades: kept with its time, so that a picture before it that is measured late goes into the scene before;
++     * a time that is not finite: the next picture that goes into a scene. With more cuts waiting than are kept,
++     * the measurement is far behind: the oldest goes.) */
++    const double at = isfinite(pts) ? pts : -(double)INFINITY;
++    unsigned i = 0;
++    while (i < m->given_n && m->given[i] < at)
++        ++i;
++    if (i == m->given_n || m->given[i] != at) {
++        if (m->given_n == GIVEN) {
++            memmove(&m->given[0], &m->given[1], (GIVEN - 1) * sizeof(m->given[0]));
++            --m->given_n;
++            if (i)
++                --i;
++        }
++        memmove(&m->given[i + 1], &m->given[i], (m->given_n - i) * sizeof(m->given[0]));
++        m->given[i] = at;
++        ++m->given_n;
++    }
++    /* (the pictures before it go into the scene before, without the cut: dvbridge_measured_take()) */
+     return dvbridge_measured_take(m, pts, l1);
+ }
+ 
+diff --git a/tools/dvbridge/dvbridge_measured.h b/tools/dvbridge/dvbridge_measured.h
+index e8bc5e082910e90b2fc857f3ff6d5997b3b6b659..a336518fc7048701f296df3aa0c2fdcdafa2091d 100644
+--- a/tools/dvbridge/dvbridge_measured.h
++++ b/tools/dvbridge/dvbridge_measured.h
+@@ -134,8 +134,10 @@ void dvbridge_measured_add(struct dvbridge_measured *m, const struct dvbridge_me
+ bool dvbridge_measured_take(struct dvbridge_measured *m, double pts, struct dvbridge_measured_l1 *l1);
+ /* The same where the caller knows that the picture of pts starts a scene (HDR10+ sent as Dolby Vision, at a cut of
+  * its HDR10+ metadata or where the measurement takes over from them: CDVHdr10PlusFill): it starts one, whatever the
+- * measurement says, and the pictures given before it and not taken go into the scene before. Where it was not
+- * measured in time, the cut is the next picture's that goes into a scene (it, measured late, or the next one). */
++ * measurement says, and the pictures given before it and not taken go into the scene before. Hades: the cut is
++ * kept with its time: where that picture was not measured in time, it starts the scene when it goes into one
++ * (measured late), or the first picture after it does where it never does; a picture before it that is measured
++ * late goes into the scene before, without the cut (also where it comes after this call). */
+ bool dvbridge_measured_take_cut(struct dvbridge_measured *m, double pts, struct dvbridge_measured_l1 *l1);
+ /* The block columns that the next measurements are to be made over: those of the active area known now, all
+  * of them before any is known */

@@ -4,36 +4,37 @@ Date: Tue, 15 Dec 2026 20:12:15 +0000
 Subject: [PATCH] [Hades][Fonts] Wrapping measures a right-to-left line as it
  is drawn
 
-A line of text is drawn after the bidi algorithm (BidiTransform), which puts
-right-to-left text in visual order and gives Arabic letters their joined
-forms; WrapText measured the letters as stored. The two widths differ, in
-either direction, so a line of Arabic or Persian could be cut where it did
-not need to be, or be wider than the label and lose its first word at the
-edge (seen in Persian with Arial: the first word of a line was clipped).
+A line of text is drawn after the bidi algorithm (BidiTransform), which
+puts right-to-left text in visual order and gives Arabic letters their
+joined forms; WrapText measured the letters as stored. The two widths
+differ, in either direction, so a line of Arabic or Persian could be cut
+where it did not need to be, or be wider than the label and lose its
+first word at the edge (seen in Persian with Arial: the first word of a
+line was clipped).
 
-A line with a letter of a right-to-left script (Hebrew to Arabic Extended-A
-and their presentation forms) or a right-to-left mark (RLM, RLE, RLO, RLI) is
-now measured as it is drawn: the width of a piece of it is the width of that
-piece after the bidi algorithm, and a word too long for a line is cut after
-the most letters that fit, found by halving. Every other line is measured as
-before, with no extra cost.
+A line with a letter of a right-to-left script (Hebrew to Arabic
+Extended-A and their presentation forms) or a right-to-left mark (RLM,
+RLE, RLO, RLI) is now measured as it is drawn: the width of a piece of
+it is the width of that piece after the bidi algorithm, and a word too
+long for a line is cut after the most letters that fit, found by
+halving. Every other line is measured as before, with no extra cost.
 
-The bidi step of one line is now a function of its own (VisualText), which
-BidiTransform and the wrapping both use.
+The bidi step of one line is now a function of its own (VisualText),
+which BidiTransform and the wrapping both use.
 
 Checked in a virtual machine on screenshots of the settings: Arabic and
-Persian lines fit their labels, the first word of a Persian line is whole,
-and English and Spanish are the same, pixel for pixel, as before.
+Persian lines fit their labels, the first word of a Persian line is
+whole, and English and Spanish are the same, pixel for pixel, as before.
 ---
  xbmc/guilib/GUITextLayout.cpp | 120 ++++++++++++++++++++++++----------
  xbmc/guilib/GUITextLayout.h   |  13 +++-
  2 files changed, 97 insertions(+), 36 deletions(-)
 
 diff --git a/xbmc/guilib/GUITextLayout.cpp b/xbmc/guilib/GUITextLayout.cpp
-index 409e77ed569f465bd1a8388724aac4afdd0ca2a4..0c4c5bc259e4fd53554ca7500222d9c0e128d483 100644
+index 573605cec06c61f3087584538bb4b1bbb9ffca0d..fdabecd217005a62915e1fdaf7ea8b6c63910d69 100644
 --- a/xbmc/guilib/GUITextLayout.cpp
 +++ b/xbmc/guilib/GUITextLayout.cpp
-@@ -277,7 +277,7 @@ void CGUITextLayout::UpdateStyled(const vecText& text,
+@@ -278,7 +278,7 @@ void CGUITextLayout::UpdateStyled(const vecText& text,
  
    // if we need to wrap the text, then do so
    if (m_wrap)
@@ -42,7 +43,7 @@ index 409e77ed569f465bd1a8388724aac4afdd0ca2a4..0c4c5bc259e4fd53554ca7500222d9c0
    else
      LineBreakText(text, m_lines);
  
-@@ -297,48 +297,72 @@ void CGUITextLayout::BidiTransform(std::vector<CGUIString>& lines, bool forceLTR
+@@ -298,48 +298,72 @@ void CGUITextLayout::BidiTransform(std::vector<CGUIString>& lines, bool forceLTR
    for (unsigned int i = 0; i < lines.size(); i++)
    {
      CGUIString& line = lines[i];
@@ -146,7 +147,7 @@ index 409e77ed569f465bd1a8388724aac4afdd0ca2a4..0c4c5bc259e4fd53554ca7500222d9c0
  }
  
  std::wstring CGUITextLayout::BidiFlip(const std::wstring& text,
-@@ -605,7 +629,7 @@ void CGUITextLayout::SetMaxHeight(float fHeight)
+@@ -606,7 +630,7 @@ void CGUITextLayout::SetMaxHeight(float fHeight)
    m_maxHeight = fHeight;
  }
  
@@ -155,7 +156,7 @@ index 409e77ed569f465bd1a8388724aac4afdd0ca2a4..0c4c5bc259e4fd53554ca7500222d9c0
  {
    if (!m_font)
      return;
-@@ -647,14 +671,41 @@ void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
+@@ -648,14 +672,41 @@ void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
        continue;
      }
  
@@ -208,7 +209,7 @@ index 409e77ed569f465bd1a8388724aac4afdd0ca2a4..0c4c5bc259e4fd53554ca7500222d9c0
        const auto cut = current + static_cast<ptrdiff_t>(bestCount);
        m_lines.emplace_back(current, cut, false);
 diff --git a/xbmc/guilib/GUITextLayout.h b/xbmc/guilib/GUITextLayout.h
-index 9046c3c12f1f5d594ff867e2c46ce9670e8a1482..3e39bc1935a625e9ec71a96d0901c0a97551a495 100644
+index d2d6ed33a75eaa5affeca9a7072162103aa4764d..62763149aaa57dabd37c9f9bc5f39ec9b4ff619d 100644
 --- a/xbmc/guilib/GUITextLayout.h
 +++ b/xbmc/guilib/GUITextLayout.h
 @@ -10,6 +10,7 @@

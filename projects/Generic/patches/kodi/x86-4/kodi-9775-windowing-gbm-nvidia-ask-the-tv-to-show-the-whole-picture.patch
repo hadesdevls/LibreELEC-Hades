@@ -1,0 +1,617 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:02:25 +0000
+Subject: [PATCH] [Hades][windowing/gbm] NVIDIA: ask the TV to show the whole
+ picture
+
+NVIDIA's driver tells the display nothing of how the picture is scanned
+(S1S0 = 0 in the AVI InfoFrame), and a TV whose overscan is automatic
+may then crop about 1 % from each side and scale the rest up. Intel and
+AMD say "underscanned". With Dolby Vision nvidia-modeset now says it in
+any case (nvidia-open-kernel-modules-9088, nvidia-legacy-open-9102); for
+SDR, HDR10 and HLG it says it where its parameter hades_avi_underscan
+asks.
+
+"Ask the TV to show the whole picture" (System > Display, expert level,
+off by default) sets that parameter, and is shown only where
+nvidia-modeset has it. The module starts with it off at each boot, so
+Kodi writes it one second after its first frame, and one second after
+the first frame after each change of the setting (AviUnderscan.h,
+LookForAviUnderscan() from PresentRender()). The parameter counts from
+the next mode set of the head: where the output is on, drives an HDMI
+display and no Dolby Vision goes out, the output is turned off and on so
+that the AVI InfoFrame goes out now, as the check of the HDR lock does;
+with Dolby Vision nothing on the screen changes, and its end sends the
+AVI InfoFrame again. It is off by default because someone who set Kodi's
+own overscan for a TV that crops would otherwise get a black border;
+with it on, the screen goes black for a moment when Kodi starts and when
+it changes, which its help says. The reset of the settings of Hades
+turns it off.
+
+The setting's name lives in AviUnderscan.h rather than in Settings.h:
+only the window system of GBM reads it.
+
+The idea comes from CroqueMr, who measured the crop on an LG G5.
+
+Checked with a host test of AviUnderscan.h (every case of the parameter,
+the setting, the output, HDMI and Dolby Vision against a table written
+out; a rule that sets the output again wherever the value changes
+differs in 14 cases), a check of the source (the setting, where it is
+shown, its reset, its look from PresentRender() and its strings), their
+mutants, and a syntax check of every unit that the change reaches. Not
+tried on hardware.
+---
+ .../resources/strings.po                      |  12 ++
+ .../resource.language.en_gb/strings.po        |  12 ++
+ .../resource.language.es_ar/strings.po        |  12 ++
+ .../resource.language.es_es/strings.po        |  12 ++
+ .../resource.language.es_mx/strings.po        |  12 ++
+ system/settings/settings.xml                  |  18 +++
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/SettingConditions.cpp           |  11 ++
+ .../dialogs/GUIDialogSettingsBase.cpp         |   3 +
+ xbmc/windowing/WinSystem.h                    |   3 +
+ xbmc/windowing/gbm/AviUnderscan.h             | 105 ++++++++++++++++++
+ xbmc/windowing/gbm/CMakeLists.txt             |   1 +
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |  19 +++-
+ xbmc/windowing/gbm/WinSystemGbm.h             |   5 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 101 +++++++++++++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   6 +
+ 16 files changed, 331 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/AviUnderscan.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 2c7f916a36661541e75d1c05116b4911779ea70a..5968980fb447ae1075db474bfd4e70c1f87fa958 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -30261,6 +30261,18 @@ msgctxt "#63847"
+ msgid "sent as frame packing if the display takes it"
+ msgstr ""
+ 
++#. Hades: label of the setting "videoscreen.hadesaviunderscan" (NVIDIA); translated in Estuary (#57861)
++#: system/settings/settings.xml
++msgctxt "#63920"
++msgid "Ask the TV to show the whole picture"
++msgstr ""
++
++#. Hades: help of the setting "videoscreen.hadesaviunderscan" (NVIDIA); translated in Estuary (#57862)
++#: system/settings/settings.xml
++msgctxt "#63921"
++msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
++msgstr ""
++
+ #. Hades: help of setting "videoscreen.hadesdvllcurve" (its label is #59844); translated in Estuary (#64200)
+ #: system/settings/settings.xml
+ msgctxt "#64100"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 681ff65c3bdefd4452d70ce49d8a4d31e76336e4..e340515f1258a6dede44200fd1539ce631beee5b 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4135,6 +4135,18 @@ msgctxt "#57860"
+ msgid "DV Low-Latency and HDMI 1.4b do not go through a display converter"
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadesaviunderscan" (NVIDIA); the core string #63920
++msgctxt "#57861"
++msgid "Ask the TV to show the whole picture"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadesaviunderscan" (NVIDIA); the core string #63921
++msgctxt "#57862"
++msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
++msgstr ""
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index be8fead355b330b7761a3dcd576c653dadf65431..755834cfb94ef29c25c61fee6d7db1f5f2d616a3 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3888,6 +3888,18 @@ msgctxt "#57860"
+ msgid "DV Low-Latency and HDMI 1.4b do not go through a display converter"
+ msgstr "DV Low-Latency y HDMI 1.4b no pasan por un conversor de pantalla"
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadesaviunderscan" (NVIDIA); the core string #63920
++msgctxt "#57861"
++msgid "Ask the TV to show the whole picture"
++msgstr "Pedir a la tele que muestre la imagen entera"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadesaviunderscan" (NVIDIA); the core string #63921
++msgctxt "#57862"
++msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
++msgstr "Las gráficas NVIDIA no le dicen a la tele cómo va barrida la imagen, y una tele con el sobrebarrido en automático puede entonces cortar los bordes y agrandar el resto. Activado: toda imagen sale marcada como sin sobrebarrido, como la mandan las gráficas Intel y AMD, para que la tele la muestre entera. Con Dolby Vision se hace siempre. Desactivado por omisión: si ajustaste el sobrebarrido de Kodi para una tele que corta los bordes, verías un borde negro. Con esto activado, la pantalla se pone en negro un momento al iniciar Kodi y al cambiarlo."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index e09923aa0b13ad72c135914868a114b711f5e6b3..e57028ae846fb03066df12b8e448b623611a5c0a 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3896,6 +3896,18 @@ msgctxt "#57860"
+ msgid "DV Low-Latency and HDMI 1.4b do not go through a display converter"
+ msgstr "DV Low-Latency y HDMI 1.4b no pasan por un conversor de pantalla"
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadesaviunderscan" (NVIDIA); the core string #63920
++msgctxt "#57861"
++msgid "Ask the TV to show the whole picture"
++msgstr "Pedir a la tele que muestre la imagen entera"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadesaviunderscan" (NVIDIA); the core string #63921
++msgctxt "#57862"
++msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
++msgstr "Las gráficas NVIDIA no le dicen a la tele cómo va barrida la imagen, y una tele con el sobrebarrido en automático puede entonces cortar los bordes y agrandar el resto. Activado: toda imagen sale marcada como sin sobrebarrido, como la mandan las gráficas Intel y AMD, para que la tele la muestre entera. Con Dolby Vision se hace siempre. Desactivado por omisión: si ajustaste el sobrebarrido de Kodi para una tele que corta los bordes, verías un borde negro. Con esto activado, la pantalla se pone en negro un momento al iniciar Kodi y al cambiarlo."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 7708578b1a20a7135ddf8f1fd4554550fb142c93..7ff24ca5b49cc2daced5696a30ed72093c9fa7d9 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3896,6 +3896,18 @@ msgctxt "#57860"
+ msgid "DV Low-Latency and HDMI 1.4b do not go through a display converter"
+ msgstr "DV Low-Latency y HDMI 1.4b no pasan por un conversor de pantalla"
+ 
++#: system/settings/settings.xml
++#. Hades, label of setting "videoscreen.hadesaviunderscan" (NVIDIA); the core string #63920
++msgctxt "#57861"
++msgid "Ask the TV to show the whole picture"
++msgstr "Pedir a la tele que muestre la imagen entera"
++
++#: system/settings/settings.xml
++#. Hades, help of setting "videoscreen.hadesaviunderscan" (NVIDIA); the core string #63921
++msgctxt "#57862"
++msgid "NVIDIA graphics do not tell the TV how the picture is scanned, and a TV whose overscan is automatic may then cut off the edges and enlarge the rest. On: every picture is sent as underscanned, as Intel and AMD graphics send it, so that the TV shows it whole. With Dolby Vision this is always done. Off by default: if you set Kodi's overscan for a TV that cuts the edges, you would see a black border. With this on, the screen goes black for a moment when Kodi starts and when you change it."
++msgstr "Las gráficas NVIDIA no le dicen a la tele cómo va barrida la imagen, y una tele con el sobrebarrido en automático puede entonces cortar los bordes y agrandar el resto. Activado: toda imagen sale marcada como sin sobrebarrido, como la mandan las gráficas Intel y AMD, para que la tele la muestre entera. Con Dolby Vision se hace siempre. Desactivado por omisión: si ajustaste el sobrebarrido de Kodi para una tele que corta los bordes, verías un borde negro. Con esto activado, la pantalla se pone en negro un momento al iniciar Kodi y al cambiarlo."
++
+ #: addons/skin.estuary/xml/Variables.xml
+ #. Reason on the Dolby Vision page of the player information (converteroff)
+ msgctxt "#52905"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 9651d99568414c38c96d65ef4ec672c630c11337..275618a218908530d4930b54f3abf92f0da65305 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -5810,6 +5810,24 @@
+         <default>false</default>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: "underscanned" in the AVI InfoFrame of every picture on NVIDIA graphics
++           (AviUnderscan.h, nvidia-modeset.hades_avi_underscan): the driver says nothing of the scan,
++           and a TV whose overscan is automatic may crop; with Dolby Vision it says underscanned in
++           any case. Off by default: an overscan set in Kodi for a TV that crops would leave a border -->
++      <setting id="videoscreen.hadesaviunderscan" type="boolean" label="63920" help="63921">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <dependencies>
++          <dependency type="visible" on="property" name="supportsaviunderscan"/>
++        </dependencies>
++        <level>3</level>
++        <default>false</default>
++        <control type="toggle" />
++      </setting>
+       <!-- Hades: HDR over the HDMI port of Intel graphics of display version 9 (i915.hdmi_hdr_gmp),
+            a kernel option that the boot menus keep (windowing/gbm/BootOptions.h): shown where the
+            connector names it; its value is the one of the boot menus, from the next start -->
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 1ff2deed608fc81d394b069554ae0e1bc6f47755..1106e3c65d301316e6325a9872026135d8b6aebf 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -430,6 +430,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeshdrdepth",
+     "videoscreen.hadeshdrmorebits",
+     "videoscreen.hadeshdrdeepcolour",
++    "videoscreen.hadesaviunderscan",
+     "videoscreen.hadeshdrgmp",
+     // System > Projector: the lens memories and picture modes (not the connection: below)
+     "videoscreen.hadesprojectorlens",
+diff --git a/xbmc/settings/SettingConditions.cpp b/xbmc/settings/SettingConditions.cpp
+index b63513de65f2e7346c0881112a0ca98cd4ab9140..b35745aafbd56e6882b5e73a9211a8debb703e39 100644
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -340,6 +340,16 @@ bool SupportsHDRDeepColour(const std::string& /*condition*/,
+   return winSystem && winSystem->SupportsHDRDeepColour();
+ }
+ 
++// Hades: "underscanned" in the AVI InfoFrame of every picture, where the driver has it
++// (windowing/gbm/AviUnderscan.h)
++bool SupportsAviUnderscan(const std::string& /*condition*/,
++                          const std::string& /*value*/,
++                          const SettingConstPtr& /*setting*/)
++{
++  const auto* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->SupportsAviUnderscan();
++}
++
+ // Hades: an NVIDIA graphics card that the driver "nvidia" runs, for "Keep the graphics card at full
+ // speed while HD audio plays through" (GpuClockHold.h)
+ bool SupportsGpuClockHold(const std::string& /*condition*/,
+@@ -685,6 +695,7 @@ void CSettingConditions::Initialize()
+   m_complexConditions.try_emplace("supportshdrdepthchoice", SupportsHDRDepthChoice);
+   m_complexConditions.try_emplace("supportshdrmorebits", SupportsHDRMoreBits);
+   m_complexConditions.try_emplace("supportshdrdeepcolour", SupportsHDRDeepColour);
++  m_complexConditions.try_emplace("supportsaviunderscan", SupportsAviUnderscan);
+   m_complexConditions.try_emplace("supportsgpuclockhold", SupportsGpuClockHold);
+   m_complexConditions.try_emplace("supportsdvhdmi14b", SupportsDVHdmi14bChoice);
+   m_complexConditions.try_emplace("supportsdvconverter", SupportsDVConverterChoice);
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 7ba1c992e3718c5aa94d5bb1f3c8dca334d28428..7a252dd26bae1862cb7b17c3e66ee82ca9a493ac 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -974,6 +974,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // labels, help
+   if (labelId >= 61011 && labelId <= 61014)
+     return CGUIUtils::GetHadesString(labelId, 52510 + (labelId - 61011));
++  // "underscanned" in the AVI InfoFrame of every picture (NVIDIA): label, help
++  if (labelId == 63920 || labelId == 63921)
++    return CGUIUtils::GetHadesString(labelId, 57861 + (labelId - 63920));
+   // native output, and Dolby Vision as HDR10 mapped to the display: labels, help, values
+   if (labelId >= 59830 && labelId <= 59847)
+     return CGUIUtils::GetHadesString(labelId, 51770 + (labelId - 59830));
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 265b827123257c7bf0a5c7787e5b37bef7e190e9..b5a6ed3dca111c3f6b2bf39574a88371757d7213 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -185,6 +185,9 @@ public:
+   virtual bool SupportsHDRMoreBits() const { return false; }
+   //! Hades: ... and RGB at 12 bits first, where the driver has it (NVIDIA driver 620)
+   virtual bool SupportsHDRDeepColour() const { return false; }
++  //! Hades: "underscanned" in the AVI InfoFrame of every picture can be asked of the driver
++  //! (nvidia-modeset.hades_avi_underscan)
++  virtual bool SupportsAviUnderscan() const { return false; }
+   //! \brief Hades: the display asks for the older Dolby Vision signalling, the HDMI 1.4b vendor
+   //! InfoFrame, which native output sends only where the user turns it on: the setting for it is
+   //! shown.
+diff --git a/xbmc/windowing/gbm/AviUnderscan.h b/xbmc/windowing/gbm/AviUnderscan.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..eac0bc6df67491eb568735ba1e2b3cadf07683cc
+--- /dev/null
++++ b/xbmc/windowing/gbm/AviUnderscan.h
+@@ -0,0 +1,105 @@
++/*
++ *  Copyright (C) 2026-present Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: "underscanned" in the AVI InfoFrame of every picture on NVIDIA graphics
++// (videoscreen.hadesaviunderscan, off by default). The AVI InfoFrame tells the display how the
++// picture is scanned. NVIDIA's driver says nothing (S1S0 0, "no data"), and a TV whose overscan is
++// automatic may then crop about 1 % from each side and scale the rest up; Linux says
++// "underscanned" on Intel and AMD. With Dolby Vision nvidia-modeset says it in any case
++// (nvidia-open-kernel-modules-9088, nvidia-legacy-open-9102). For SDR, HDR10 and HLG it says it
++// where its parameter hades_avi_underscan asks, which this writes a moment after Kodi's start (the
++// module starts with it off at each boot) and after each change of the setting. The parameter
++// counts from the next mode set of the head, or the next change of its HDR or vendor InfoFrame: where
++// the output is on, drives an HDMI display and no Dolby Vision goes out, the output is turned off
++// and on so that it goes out now; Dolby Vision says underscanned either way, and its end sends the
++// AVI InfoFrame again. Off by default: someone who set Kodi's own overscan for a TV that crops would
++// get a black border.
++//
++// The decision is pure: a test runs it on the host.
++
++#include <fstream>
++#include <optional>
++#include <string>
++#include <string_view>
++
++#include <unistd.h>
++
++namespace KODI::WINDOWING::GBM::AVI_UNDERSCAN
++{
++inline constexpr const char* PARAMETER = "/sys/module/nvidia_modeset/parameters/hades_avi_underscan";
++//! The setting (here, not in Settings.h: only the window system of GBM reads it)
++inline constexpr const char* SETTING = "videoscreen.hadesaviunderscan";
++
++//! How long after Kodi's first frame, or the first frame after a change of the setting, the
++//! parameter is looked at: the start of the output has settled
++inline constexpr int LOOK_AFTER_MS = 1000;
++
++//! The value of a boolean parameter as the kernel prints it ("Y" or "N"); nothing for any other text
++constexpr std::optional<bool> ValueOf(std::string_view text)
++{
++  if (text == "Y")
++    return true;
++  if (text == "N")
++    return false;
++  return std::nullopt;
++}
++
++enum class Act
++{
++  NOTHING, //!< the parameter is as the setting wants it, or the driver in use has none
++  WRITE, //!< written; it goes out with the next mode set or the next end of Dolby Vision
++  WRITE_AND_SET_AGAIN, //!< written, and the output turned off and on so that it goes out now
++};
++
++/*!
++ * \param parameter the parameter now; nothing where the driver in use has none, or it says another
++ *        value
++ * \param wanted the setting
++ * \param outputOn the output is on (its CRTC active)
++ * \param hdmi the card drives the display as HDMI (an HDMI connector, or a DisplayPort one with a
++ *        passive dual-mode adaptor): only there is there an AVI InfoFrame to send again
++ * \param dolbyVision Dolby Vision goes out (native output, or the menus in Dolby Vision): the AVI
++ *        InfoFrame says underscanned already
++ */
++constexpr Act Decide(std::optional<bool> parameter, bool wanted, bool outputOn, bool hdmi,
++                     bool dolbyVision)
++{
++  if (!parameter || *parameter == wanted)
++    return Act::NOTHING;
++  if (!outputOn || !hdmi || dolbyVision)
++    return Act::WRITE;
++  return Act::WRITE_AND_SET_AGAIN;
++}
++
++//! Whether the driver in use has the parameter, writable (the setting is shown)
++inline bool Supported()
++{
++  return access(PARAMETER, W_OK) == 0;
++}
++
++//! The parameter now: nothing where the driver in use has none
++inline std::optional<bool> Read()
++{
++  if (!Supported())
++    return std::nullopt;
++  std::ifstream in(PARAMETER);
++  std::string text;
++  in >> text;
++  return ValueOf(text);
++}
++
++inline bool Write(bool on)
++{
++  std::ofstream out(PARAMETER);
++  out << (on ? "Y" : "N");
++  out.close();
++  return static_cast<bool>(out);
++}
++} // namespace KODI::WINDOWING::GBM::AVI_UNDERSCAN
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index a03cfeab29f9da10f66421d4b1b029d32eeb9e18..f015437d74e14f446a80d72d5628b6ea2f51166a 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -35,6 +35,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+                       StereoRowInterleave.h
+                       WholeBuffer.h
+                       DeepColourLock.h
++                      AviUnderscan.h
+                       HdrMoreBits.h
+                       DVEngineSettings.h
+                       DVPathChoice.h)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index d19e8cec1fc33c7d25c3bb79f5e7cb758c4f209c..055de4deb2d0980df24ca429faab819b235090ed 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "WinSystemGbm.h"
+ 
++#include "AviUnderscan.h" // (Hades)
+ #include "HdrMoreBits.h" // (Hades)
+ 
+ #include "GBMDPMSSupport.h"
+@@ -180,10 +181,12 @@ CWinSystemGbm::CWinSystemGbm()
+ 
+   // registered for the lifetime of the object: applying the setting cycles the window system,
+   // which would otherwise unregister the callback that is doing the applying
+-  // Hades: and the 3D LUTs of the display in use (DisplayLut.h)
++  // Hades: and the 3D LUTs of the display in use (DisplayLut.h), and underscanned in the AVI
++  // InfoFrame of every picture (AviUnderscan.h)
+   CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->RegisterCallback(
+       this, {SETTING_VIDEOSCREEN_LIMITGUISIZE, CSettings::SETTING_VIDEOSCREEN_HADESLUT3DSDR,
+-             CSettings::SETTING_VIDEOSCREEN_HADESLUT3DHDR});
++             CSettings::SETTING_VIDEOSCREEN_HADESLUT3DHDR,
++             AVI_UNDERSCAN::SETTING});
+ }
+ 
+ CWinSystemGbm::~CWinSystemGbm()
+@@ -569,6 +572,13 @@ const char* CWinSystemGbm::StereoAdaptorReason() const
+ 
+ void CWinSystemGbm::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
+ {
++  // Hades: underscanned in the AVI InfoFrame of every picture, as the setting now says: written to
++  // nvidia-modeset and sent from a frame a moment later (CWinSystemGbmGLESContext::LookForAviUnderscan())
++  if (setting && setting->GetId() == AVI_UNDERSCAN::SETTING)
++  {
++    m_aviUnderscanLook = true;
++    return;
++  }
+   // Hades: a 3D LUT chosen in the settings is that of the display in use (DisplayLut.h); not while the settings are
+   // set to the LUTs of another display (ShowDisplayLuts())
+   if (setting && (setting->GetId() == CSettings::SETTING_VIDEOSCREEN_HADESLUT3DSDR ||
+@@ -8330,6 +8340,11 @@ bool CWinSystemGbm::SupportsHDRDeepColour() const
+   return HDR_MORE_BITS::DeepColourSupported();
+ }
+ 
++bool CWinSystemGbm::SupportsAviUnderscan() const
++{
++  return AVI_UNDERSCAN::Supported();
++}
++
+ void CWinSystemGbm::ApplyHdrMoreBits()
+ {
+   using namespace HDR_MORE_BITS;
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 8046f521ae1b18802da6eefc9265eac3013355e2..3eb9bc5789e05a2990fa560c1d24ed4d2a3429b6 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -386,6 +386,7 @@ public:
+   int VrrVideoMultiple() const { return m_vrrMultipleNow.load(); }
+   bool SupportsHDRMoreBits() const override; // (Hades: HdrMoreBits.h)
+   bool SupportsHDRDeepColour() const override; // (Hades: HdrMoreBits.h)
++  bool SupportsAviUnderscan() const override; // (Hades: AviUnderscan.h)
+   //! Hades: what is known with certainty of the depth of the link with HDR10 on in the mode of
+   //! this resolution, on this display, with the settings as they are now (WholeMultiple.h): for
+   //! the whole-number multiples of the frame rate in the whitelist. Any thread.
+@@ -630,6 +631,10 @@ protected:
+   HDR_MORE_BITS::Level m_hdrMoreBitsAsked = HDR_MORE_BITS::Level::RGB8;
+   //! ... the level for the mode being set, from the settings and that most, written to nvidia-modeset
+   void ApplyHdrMoreBits();
++  //! Hades: "underscanned" in the AVI InfoFrame of every picture (AviUnderscan.h): to be looked at
++  //! from PresentRender(), at Kodi's start and after each change of the setting (OnSettingChanged(),
++  //! which can run on another thread)
++  std::atomic<bool> m_aviUnderscanLook{true};
+   bool m_hdmiVrrOffWanted = false;
+   std::optional<uint64_t> m_hdmiVrrOffStaged;
+   //! ... and, in every mode set that Kodi makes, while "HDMI variable refresh rate (VRR)" is off
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 7b81312443b91939b7d2dfe1f8a25c1706c20935..1c139c5005d7544df5e87e929839c243b21cc699 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "WinSystemGbmGLESContext.h"
+ 
++#include "AviUnderscan.h"
+ #include "DVPeak.h"
+ #include "DeepRgb.h"
+ #include "GPUPowerProfile.h"
+@@ -616,6 +617,9 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+   LookForHdrLock();
+   // Hades: ... and onto deep colour above 340 MHz on i915 or xe (DeepColourLock.h)
+   LookForDeepLock();
++  // Hades: ... and underscanned in the AVI InfoFrame of every picture, as the setting says
++  // (AviUnderscan.h)
++  LookForAviUnderscan();
+ 
+ #ifdef HAVE_DVBRIDGE
+   // Hades: the frame that the render manager chose for this pass, if it chose one (CPresentLag)
+@@ -2873,6 +2877,103 @@ void CWinSystemGbmGLESContext::LookForHdrLock()
+   }
+ }
+ 
++// Hades: underscanned in the AVI InfoFrame of every picture, as videoscreen.hadesaviunderscan says
++// (AviUnderscan.h): nvidia-modeset.hades_avi_underscan written LOOK_AFTER_MS after the first frame
++// of Kodi's start (the module starts with it off at each boot) and after the first frame after each
++// change of the setting. It counts from the next mode set of the head: where the output is on,
++// drives an HDMI display and no Dolby Vision goes out, the output is turned off and on so that it
++// goes out now, as LookForHdrLock() does; Dolby Vision says underscanned either way.
++void CWinSystemGbmGLESContext::LookForAviUnderscan()
++{
++  if (!m_aviUnderscanLook.load())
++    return;
++  const auto now = std::chrono::steady_clock::now();
++  if (!m_aviUnderscanSince)
++  {
++    m_aviUnderscanSince = now;
++    return;
++  }
++  if (now - *m_aviUnderscanSince < std::chrono::milliseconds(AVI_UNDERSCAN::LOOK_AFTER_MS))
++    return;
++  m_aviUnderscanSince.reset();
++  m_aviUnderscanLook = false;
++  const std::optional<bool> parameter = AVI_UNDERSCAN::Read();
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (!parameter || !settings)
++    return; // (no such parameter: not NVIDIA's driver with the modules of Hades)
++  const bool wanted = settings->GetBool(AVI_UNDERSCAN::SETTING);
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  CDRMConnector* connector = drm ? drm->GetConnector() : nullptr;
++  const auto active = [&drm]
++  { return drm->GetCrtc() && drm->GetCrtc()->ReadPropertyValue("ACTIVE").value_or(0) != 0; };
++  const bool outputOn = connector && drm->IsActive() && active();
++  const bool hdmi =
++      connector && NVIDIA_DUAL_MODE::DrivenAsHdmi(
++                       connector->GetType(),
++                       connector->SupportsProperty(NVIDIA_DUAL_MODE::PROPERTY)
++                           ? connector->ReadPropertyValue(NVIDIA_DUAL_MODE::PROPERTY)
++                           : std::nullopt);
++  bool dolbyVision = false;
++#ifdef HAVE_DVBRIDGE
++  dolbyVision = m_outputHandover.HoldsOutput() || m_dvMenus;
++#endif
++  const char* with = wanted ? "with every picture" : "with Dolby Vision only";
++  const AVI_UNDERSCAN::Act act =
++      AVI_UNDERSCAN::Decide(parameter, wanted, outputOn, hdmi, dolbyVision);
++  if (act == AVI_UNDERSCAN::Act::NOTHING)
++  {
++    CLog::Log(LOGINFO,
++              "Output: the AVI InfoFrame says underscanned {} (videoscreen.hadesaviunderscan, "
++              "{})",
++              with, AVI_UNDERSCAN::PARAMETER);
++    return;
++  }
++  if (!AVI_UNDERSCAN::Write(wanted))
++  {
++    CLog::Log(LOGWARNING, "Output: {} could not be set to {}: the AVI InfoFrame stays as it was",
++              AVI_UNDERSCAN::PARAMETER, wanted ? "Y" : "N");
++    return;
++  }
++  if (act == AVI_UNDERSCAN::Act::WRITE)
++  {
++    CLog::Log(LOGINFO,
++              "Output: the AVI InfoFrame says underscanned {} (videoscreen.hadesaviunderscan): {} set "
++              "to {}; {}",
++              with, AVI_UNDERSCAN::PARAMETER, wanted ? "Y" : "N",
++              !outputOn ? "it goes out when the output is on again"
++              : !hdmi   ? "the output drives no HDMI display now"
++                        : "Dolby Vision says underscanned either way, and its end sends it");
++    return;
++  }
++  // Act::WRITE_AND_SET_AGAIN, as LookForHdrLock() does: the display's answer to it is taken as an
++  // echo of it
++  CLog::Log(LOGINFO,
++            "Output: the AVI InfoFrame says underscanned {} (videoscreen.hadesaviunderscan): {} set "
++            "to {}, and the output is turned off and on so that the driver sends it now",
++            with, AVI_UNDERSCAN::PARAMETER, wanted ? "Y" : "N");
++  m_relinkDone = true;
++  m_relinkAt = now;
++  Hide();
++  const bool off = !drm->LastCommitRefused() && !active();
++  Show(true);
++  // (what goes out now is looked at again)
++  ResetOutputDepth();
++  if (!off)
++  {
++    CLog::Log(LOGWARNING, "Output: turning the output off was refused: the AVI InfoFrame goes out "
++                          "with the next change of mode");
++    return;
++  }
++  if (!active())
++  {
++    CLog::Log(LOGERROR, "Output: the output could not be turned on again: it is asked to again, "
++                        "after 1 s and then less often");
++    drm->AllowModeset();
++    OutputLeftOff();
++  }
++}
++
+ bool CWinSystemGbmGLESContext::SetGuiCompositing(int colorTransfer)
+ {
+ #ifdef HAVE_DVBRIDGE
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 6f4974dabb285bad28d5bd5e88389638e9f2050a..46dcf54bf20af47aad0a86c16b65c03fba57f77a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -827,6 +827,12 @@ private:
+   void LookForHdrLock();
+   //! Hades: whether the display locked onto deep colour above 340 MHz (DeepColourLock.h)
+   void LookForDeepLock();
++  //! Hades: underscanned in the AVI InfoFrame of every picture, as the setting says
++  //! (AviUnderscan.h): nvidia-modeset.hades_avi_underscan written LOOK_AFTER_MS after the first
++  //! frame of Kodi's start and after each change of the setting (m_aviUnderscanLook), and the output
++  //! turned off and on where it has to go out now; the time of that first frame
++  void LookForAviUnderscan();
++  std::optional<std::chrono::steady_clock::time_point> m_aviUnderscanSince;
+   //! Hades: the plan of the speakers of the player information (SpeakerPlan.h): what the stream
+   //! uses (streamLit, as Speakers() gives it), what Hades sends, what the display or receiver
+   //! declares, the objects that it renders and what a downmix folds

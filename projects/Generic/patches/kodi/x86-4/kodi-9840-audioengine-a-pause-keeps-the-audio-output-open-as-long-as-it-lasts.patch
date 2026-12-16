@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:53:42 +0000
+Subject: [PATCH] [AudioEngine] A pause keeps the audio output open as long as
+ it lasts
+
+A paused stream told the sink that it no longer streamed, the same as a
+stopped one. The sink then kept the output open only for the time set in
+"Keep audio device alive" (one minute by default) and closed it after
+that: a pause of a little over a minute ended with the receiver losing
+the stream, and on the resume it had to find it again, so the sound came
+back seconds after the picture. The pause that keeps its packets, with
+its pause bursts for a passthrough stream, did not change that, since
+the bursts are the silence that the timer ends.
+
+The engine now tells the sink that its only stream is paused, a new
+message, STREAMPAUSED, and the sink keeps the output open for as long as
+the pause lasts, unless the setting is "Off", which still lets the
+output go at once as before. A stream that streams again, stops or is
+reconfigured ends the pause in the sink. Two places made sure of it:
+
+- A reconfiguration of the engine in a pause (a change of the settings
+  that needs a new output) told the sink that the stream streamed, which
+  held the output for good whatever the setting said. The only stream,
+  paused once it had started, is now told as paused again.
+- The sink took a new time of "Keep audio device alive" only at the next
+  change of state. Set to "Off" in a pause, the output stayed open until
+  the resume; it now takes the time at once in a pause.
+
+The idea comes from Corentin Barreau (CorentinB, in CroqueMr/xbmc#174).
+---
+ .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 19 +++++++--
+ .../Engines/ActiveAE/ActiveAESink.cpp         | 41 ++++++++++++++++---
+ .../Engines/ActiveAE/ActiveAESink.h           | 10 ++++-
+ 3 files changed, 58 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 299f6cbfc67d3b058962b3ffb677c0fb154abf25..27dd513841c14986f60e5ecdff68b48adc9173f7 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -1764,8 +1764,18 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+   // resample buffers for streams
+   else
+   {
+-    bool streaming = true;
+-    m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMING, &streaming, sizeof(bool));
++    // Hades: the only stream, paused once it had started (PauseWithOutput()), is still paused: the
++    // sink is told so again (STREAMPAUSED), not that it streams, which held the output for good,
++    // whatever "Keep audio device alive" says, and ended the pause bursts of a pause that keeps its
++    // packets
++    if (m_streams.size() == 1 && m_streams.front()->m_paused && m_streams.front()->m_started)
++      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMPAUSED);
++    else
++    {
++      bool streaming = true;
++      m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMING, &streaming,
++                                          sizeof(bool));
++    }
+ 
+     AEAudioFormat outputFormat;
+     if (m_mode == MODE_RAW)
+@@ -2142,8 +2152,9 @@ void CActiveAE::PauseWithOutput(CActiveAEStream* stream)
+                                                    type == CAEStreamInfo::STREAM_TYPE_DTSHD));
+       FlushEngine(discard);
+     }
+-    bool streaming = false;
+-    m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMING, &streaming, sizeof(bool));
++    // Hades: paused, not stopped: the sink keeps the output open for as long as the pause lasts
++    // (CActiveAESink::SetSilenceTimer())
++    m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMPAUSED);
+     // Hades: a passthrough stream paused right after its flush is a seek (the player flushes the
+     // stream and pauses it until it is fed at its new place, CVideoPlayerAudio, GENERAL_FLUSH): it
+     // waits for its new place, and the silence that keeps the device alive meanwhile goes out as
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 6c8d9d77ac1768747fe8a6bc72505fe721e95359..a2b11f2ab972756a49a006e2b567d9595a722dc6 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -351,6 +351,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           m_extError = false;
+           m_extSilenceTimer.Set(0ms);
+           m_extStreaming = false;
++          m_extPaused = false; // (Hades)
+           m_extHeldPause = false; // (Hades)
+           m_extPlaceWait = false; // (Hades)
+           m_resumeGap.reset();
+@@ -387,6 +388,7 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           return;
+ 
+         case CSinkControlProtocol::UNCONFIGURE:
++          m_extPaused = false; // (Hades)
+           m_extHeldPause = false; // (Hades)
+           m_extPlaceWait = false; // (Hades)
+           m_resumeGap.reset();
+@@ -496,12 +498,26 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         }
+ 
+         case CSinkControlProtocol::STREAMING:
+-          SetStreaming(*(bool*)msg->data); // (Hades)
++        case CSinkControlProtocol::STREAMPAUSED: // (Hades)
++          SetStreaming(signal == CSinkControlProtocol::STREAMING && *reinterpret_cast<bool*>(msg->data),
++                       signal == CSinkControlProtocol::STREAMPAUSED); // (Hades)
+           return;
+ 
+         case CSinkControlProtocol::SETSILENCETIMEOUT:
+-          m_silenceTimeOut = std::chrono::minutes(*reinterpret_cast<int*>(msg->data));
++        {
++          const std::chrono::minutes timeout{*reinterpret_cast<int*>(msg->data)};
++          const bool changed{timeout != m_silenceTimeOut};
++          m_silenceTimeOut = timeout;
++          // Hades: "Keep audio device alive" changed in a pause, which held the output for as long as
++          // it lasts: held no more once it is off (the output is let go, as at a pause with it off)
++          if (changed && m_extPaused &&
++              (m_state == S_TOP_CONFIGURED_PLAY || m_state == S_TOP_CONFIGURED_SILENCE))
++          {
++            SetSilenceTimer();
++            m_extTimeout = 0ms;
++          }
+           return;
++        }
+ 
+         // Hades: the receiver woken before the first frame (AsBursts())
+         case CSinkControlProtocol::SETWAKERECEIVER:
+@@ -572,7 +588,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         switch (signal)
+         {
+         case CSinkControlProtocol::STREAMING:
+-          SetStreaming(*(bool*)msg->data); // (Hades)
++        case CSinkControlProtocol::STREAMPAUSED: // (Hades)
++          SetStreaming(signal == CSinkControlProtocol::STREAMING && *reinterpret_cast<bool*>(msg->data),
++                       signal == CSinkControlProtocol::STREAMPAUSED); // (Hades)
+           SetSilenceTimer();
+           if (!m_extSilenceTimer.IsTimePast())
+           {
+@@ -658,7 +676,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         switch (signal)
+         {
+         case CSinkControlProtocol::STREAMING:
+-          SetStreaming(*(bool*)msg->data); // (Hades)
++        case CSinkControlProtocol::STREAMPAUSED: // (Hades)
++          SetStreaming(signal == CSinkControlProtocol::STREAMING && *reinterpret_cast<bool*>(msg->data),
++                       signal == CSinkControlProtocol::STREAMPAUSED); // (Hades)
+           SetSilenceTimer();
+           m_extTimeout = 0ms;
+           return;
+@@ -1707,9 +1727,10 @@ void CActiveAESink::ReturnBuffers(bool unwritten)
+   }
+ }
+ 
+-void CActiveAESink::SetStreaming(bool streaming)
++void CActiveAESink::SetStreaming(bool streaming, bool paused)
+ {
+   m_extStreaming = streaming;
++  m_extPaused = paused;
+   // (Hades: a stream that waited for its new place after a seek waits no more, PLACEWAIT)
+   m_extPlaceWait = false;
+   // (Hades: a pause that kept its sound ends when the stream streams again)
+@@ -2266,7 +2287,15 @@ void CActiveAESink::SetSilenceTimer()
+         (m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA ||
+          m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD);
+ 
+-    m_extSilenceTimeout = (noSilenceOnPause) ? 0ms : m_silenceTimeOut;
++    if (noSilenceOnPause)
++      m_extSilenceTimeout = 0ms;
++    // Hades: a pause keeps the output open for as long as it lasts, unless it is kept alive for no
++    // time at all ("Off"): a receiver would otherwise have to find the stream again on the resume,
++    // and the sound would come back seconds after the picture
++    else if (m_extPaused && m_silenceTimeOut > std::chrono::minutes::zero())
++      m_extSilenceTimeout = XbmcThreads::EndTime<decltype(m_extSilenceTimeout)>::Max();
++    else
++      m_extSilenceTimeout = m_silenceTimeOut;
+   }
+   else
+   {
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 1af89ae223649c46291fb440ef170954a9cca6b8..222f27c063e93eefc228e098af50885ca27ee06f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -88,6 +88,7 @@ public:
+     CONFIGURE,
+     UNCONFIGURE,
+     STREAMING,
++    STREAMPAUSED, //!< Hades: the only stream is paused, not stopped (m_extPaused)
+     APPFOCUSED,
+     RESERVE,
+     VOLUME,
+@@ -239,8 +240,9 @@ protected:
+   void ReturnBuffers(bool unwritten = false);
+   //! Hades: how long a packet would take to play
+   std::chrono::milliseconds PacketDuration(const CSoundPacket& packet) const;
+-  //! Hades: m_extStreaming, which ends a pause that keeps its packets (m_extHeldPause)
+-  void SetStreaming(bool streaming);
++  //! Hades: m_extStreaming, which ends a pause that keeps its packets (m_extHeldPause), and
++  //! m_extPaused (STREAMPAUSED: not streaming, and paused)
++  void SetStreaming(bool streaming, bool paused = false);
+   //! Hades: the pause that goes before the first packet after a resume (m_resumeGap)
+   void OutputResumeGap();
+   //! Hades: tells the engine, as the state changes, when the output stops and what the sink puts
+@@ -282,6 +284,10 @@ protected:
+   std::chrono::milliseconds m_extSilenceTimeout;
+   bool m_extAppFocused;
+   bool m_extStreaming;
++  //! Hades: the only stream is paused, not stopped (STREAMPAUSED): the silence keeps the output open
++  //! for as long as the pause lasts, unless "Keep audio device alive" is off (SetSilenceTimer()), so
++  //! that a receiver does not have to find the stream again when it resumes
++  bool m_extPaused{false};
+   //! Hades: a passthrough stream is paused with its packets kept (HOLD): the silence that keeps the
+   //! device alive goes out as pause bursts, which keep the receiver on the stream, until it streams
+   //! again (PassthroughPause.h, AsBursts())
