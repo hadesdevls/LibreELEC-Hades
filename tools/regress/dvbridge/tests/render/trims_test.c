@@ -15,7 +15,8 @@
 // 3. The reference of the pass (dvbridge_trim_apply(), what the GLSL is tested against in trims_gpu_test.c) against
 // what a licensed decoder made of the same blocks (trims_core_points.h): its tone table with one trim, at the inputs
 // of its table without, for targets of 100, 1000 and 1202 cd/m2; level 8 with the decoder's black as the bottom of
-// its range (the bridge maps black to 0).
+// its range (the bridge maps black to 0). trims_core_points.h is not in the tree: it is a private input found by its
+// SHA256 (inputs-dvbridge-trims.tsv), linked by run-dvbridge-render.sh.
 // Prints "case", "decode" and "core" lines, "ok:"/"FAIL:" lines and "PASSED|FAILED".
 // Usage: trims_test
 #include <libavutil/dovi_meta.h>

@@ -22,6 +22,7 @@
 # Inputs (inputs-dvbridge-render.tsv, by SHA256): the FEL stream the pictures are taken from, an HDR10 stream, the
 # profile 5 and PQ/HLG charts, an SDR clip of H.264. The pictures of the fidelity bench are decoded again from the
 # stream by ref_dump (src/ref_dump.c) and checked against ref/render/fidelity-data.sha256 before anything draws them.
+# Stage trims reads one more, private: the tables of a licensed decoder (inputs-dvbridge-trims.tsv).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1605,12 +1606,15 @@ stage_llcurve() {
 # linear light) must each fail some check. Then the GLSL of the pass drawn by libplacebo on zink (trims_gpu_test.c)
 # against that reference, HDR10, Low-Latency and SDR, levels 2 and 8; two mutants of the GLSL (the range of level 8
 # left out, chroma weight and saturation gain on an HDR10 output) and one of its variables (chroma weight and
-# saturation gain not on a Low-Latency output) must fail it.
+# saturation gain not on a Low-Latency output) must fail it. The decoder's tables are a private input found by their
+# SHA256 (inputs-dvbridge-trims.tsv): missing or different, the stage fails before it builds anything.
 stage_trims() {
   local K L F O v m n name file test g
   K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
   O=$RG_W/trims; rg_fresh "$O"
-  rg_bridge "$K" "$L" "$F" "$TS/trims_test.c" "$O/t" "$TS" ||
+  rg_inputs "$HERE/inputs-dvbridge-trims.tsv" "$O/in" > "$O/inputs.log" ||
+    { rg_item trims FAILED "inputs: $(tr '\n' ' ' < "$O/inputs.log" | cut -c1-200)"; return 1; }
+  rg_bridge "$K" "$L" "$F" "$TS/trims_test.c" "$O/t" "$TS:$O/in" ||
     { rg_item trims FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
   rg_log "$O/trims.log" nice -n 19 timeout 600 "$O/t"
   rg_rm "$O/t"
@@ -1630,7 +1634,7 @@ stage_trims() {
     g=""; [ "$test" = g ] && g=gpu
     if mutant "trims-$name" "$TS/mut-trims-$name.py" "$file" &&
       rg_bridge "$RG_W/mut/trims-$name" "$L" "$F" "$TS/$([ "$test" = g ] && echo trims_gpu_test.c || echo trims_test.c)" \
-        "$O/m-$name" "$TS"; then
+        "$O/m-$name" "$TS:$O/in"; then
       rg_log "$O/m-$name.log" $g nice -n 19 timeout 600 "$O/m-$name"
       n=$(grep -a -c '^FAIL:' "$O/m-$name.log")
       if [ "$n" -gt 0 ]; then
