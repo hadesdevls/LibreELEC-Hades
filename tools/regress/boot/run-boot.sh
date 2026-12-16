@@ -206,6 +206,14 @@
 #                lists with nothing preselected, its requests, what came of them and the notice at the start of Kodi, on
 #                the add-on of the recipe; each of its 7 mutations must fail a check, and the same with 9795 reversed
 #                must fail
+#   flashclear   (2.0) the free clusters of the boot partition written over with zeros before the seal, with Secure
+#                Boot (usr/lib/libreelec/hades-flash-clear: flash_clear_test.py, on FAT12, FAT16 and FAT32 file systems
+#                that the mkfs.fat and the mtools of the toolchain of the build folder make over random bytes, one as
+#                scripts/mkimage makes the boot partition): every free cluster zero and every other byte as it was,
+#                fsck.fat -n clean before and after; nothing written when the copies of the FAT differ, the volume is
+#                marked dirty, the boot sector does not hold together, a chain is broken, loops, leaves the volume or is
+#                shared, a file is longer than its chain, a folder is marked free, or the partition is mounted writable;
+#                each of its 14 mutations must fail a check
 # Not a stage (it needs an image and KVM): picture_race_qemu.sh, Kodi's "hades-picture release" that comes while a
 # picture of the start is being drawn, in QEMU (its head says what it checks).
 # Host test only: it writes under $REGRESS_WORK/boot and reads the tree at $REGRESS_LE_REF and the busybox of the build
@@ -216,7 +224,7 @@
 #                                                              servicessettings flash clockzone wifips internalwrite
 #                                                              sealsettings menulabel targetgen restorefilter
 #                                                              keycopies confirm sealinit bootfonts factoryreset
-#                                                              fsresize sbrenew sbkeysettings
+#                                                              fsresize sbrenew sbkeysettings flashclear
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -1175,4 +1183,23 @@ stage_sbkeysettings() {
   rg_rm $S "$T"
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings" "$@"
+# (2.0) the free clusters of the boot partition written over with zeros (flash_clear_test.py), and its mutations
+stage_flashclear() {
+  local L v m T=$RG_W/le-flashclear K=projects/Generic/filesystem/usr/lib/libreelec/hades-flash-clear
+  rg_le_tree "$T" $K
+  if [ ! -f "$T/$K" ] || [ ! -x "${REGRESS_LE_BUILD:-}/toolchain/sbin/mkfs.fat" ]; then
+    rg_item flash-clear FAILED "no hades-flash-clear at $REGRESS_LE_REF, or no dosfstools in the toolchain of the build folder"
+    return 1
+  fi
+  L=$RG_W/logs/flash-clear.log
+  rg_log "$L" python3 -I "$HERE/flash_clear_test.py" "$T/$K" "$REGRESS_LE_BUILD/toolchain" "$RG_W/flash-clear"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item flash-clear "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  for m in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14; do
+    if grep -a -q "^ok: mutation $m " "$L"; then rg_item flash-clear.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
+    else rg_item flash-clear.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
+  done
+  rg_rm "$RG_W/flash-clear" "$T"
+}
+
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear" "$@"

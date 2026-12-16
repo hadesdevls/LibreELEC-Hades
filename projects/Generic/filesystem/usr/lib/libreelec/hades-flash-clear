@@ -1,0 +1,402 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# hades-flash-clear <device>: the free clusters of the boot partition (a FAT) that are not zero, written over with
+# zeros. Run by the init before the seal, with Secure Boot, at the first start after the files of the boot partition
+# changed (hades_flash_clear): an update, the installer, a new signature.
+#
+# Why: an update writes the new kernel next to the old one and renames it over it (KERNEL.new), and the update of the
+# boot loader replaces GRUB. The file system frees the clusters of the old files and does not clear them. Those were
+# signed with the Secure Boot key of this computer: read from the partition, an older kernel signed for this computer
+# could be given to shim in place of the one of today. Once the old files are gone, what the free clusters still hold
+# is cleared.
+#
+# What is cleared, and what never is:
+#   - only a cluster that every copy of the FAT says is free (0), that no chain of a directory entry reaches, and whose
+#     number is one of the volume (2 to the last); a cluster that any copy says is used, bad or reserved is not
+#     touched, nor is one of a directory (the chain of the root of a FAT32 too). A free cluster that is zero already
+#     is read and left as it is;
+#   - nothing before the data area is written (the boot sector, its backup, FSInfo, the FATs, the root directory of a
+#     FAT12/16): it is read before and after and has to be the same bytes, and so do the clusters of the directories;
+#   - nothing at all when the boot sector or its BPB do not hold together, when the copies of the FAT differ, when the
+#     volume is marked dirty (the state byte of the boot sector, or the bits of FAT[1] of a FAT16/32 that say it was
+#     not unmounted cleanly or had an error), when a chain is broken, out of range, looped, shared or not as long as
+#     its file, or when the partition is mounted writable (in /proc/self/mounts): a cluster whose state is a guess is
+#     not written.
+# Reads and writes go past the page cache (O_DIRECT) where the device takes it, so that what is read is what the disk
+# holds once the partition is read-only, and what is written is read back from the disk; elsewhere the cache of the
+# ranges is dropped after a sync (posix_fadvise).
+# The last line says what was done. Exit 0: done (whatever there was to clear); 1: not done, and why; 2: usage.
+import mmap
+import os
+import stat
+import struct
+import sys
+import time
+
+DIRTY_STATE = 0x01  # the state byte of the boot sector, as Linux sets it while it has the volume writable
+RUN = 4 * 1024 * 1024
+BAD = {12: 0xFF7, 16: 0xFFF7, 32: 0x0FFFFFF7}
+# FAT[1] of a FAT16 and a FAT32: the volume was unmounted cleanly, and no disk error was met (cleared when not so)
+CLEAN = {16: (0x8000, 0x4000), 32: (0x08000000, 0x04000000)}
+ATTR_DIR = 0x10
+ATTR_VOLUME = 0x08
+ATTR_LFN = 0x0F
+
+
+class NotSwept(Exception):
+    pass
+
+
+def u16(b, o):
+    return struct.unpack_from('<H', b, o)[0]
+
+
+def u32(b, o):
+    return struct.unpack_from('<I', b, o)[0]
+
+
+class Volume:
+    '''The geometry of a FAT volume from its boot sector, every field checked against the others and the partition.'''
+
+    def __init__(self, bs, size):
+        if len(bs) < 512 or bs[510:512] != b'\x55\xaa':
+            raise NotSwept('the boot sector does not end in 55 AA')
+        if bs[0] not in (0xEB, 0xE9):
+            raise NotSwept('the boot sector does not start with a jump')
+        self.bps = u16(bs, 11)
+        if self.bps not in (512, 1024, 2048, 4096):
+            raise NotSwept(f'bytes per sector {self.bps}')
+        self.spc = bs[13]
+        if self.spc == 0 or self.spc & (self.spc - 1):
+            raise NotSwept(f'sectors per cluster {self.spc}')
+        self.clus = self.bps * self.spc
+        if self.clus > 65536:
+            raise NotSwept(f'clusters of {self.clus} bytes')
+        self.rsvd = u16(bs, 14)
+        if self.rsvd == 0:
+            raise NotSwept('no reserved sectors')
+        self.nfats = bs[16]
+        if not 1 <= self.nfats <= 4:
+            raise NotSwept(f'{self.nfats} copies of the FAT')
+        self.root_ent = u16(bs, 17)
+        tot16, tot32 = u16(bs, 19), u32(bs, 32)
+        self.total = tot16 if tot16 else tot32
+        if self.total == 0 or (tot16 and tot32 and tot16 != tot32):
+            raise NotSwept(f'the number of sectors ({tot16}, {tot32})')
+        media = bs[21]
+        if media != 0xF0 and media < 0xF8:
+            raise NotSwept(f'media byte {media:#x}')
+        fsz16, fsz32 = u16(bs, 22), u32(bs, 36)
+        self.fatsz = fsz16 if fsz16 else fsz32
+        if self.fatsz == 0:
+            raise NotSwept('a FAT of no sectors')
+        self.root_secs = (self.root_ent * 32 + self.bps - 1) // self.bps
+        self.root_start = self.rsvd + self.nfats * self.fatsz
+        self.first_data = self.root_start + self.root_secs
+        if self.first_data >= self.total:
+            raise NotSwept('no data area')
+        if self.total * self.bps > size:
+            raise NotSwept(f'the boot sector says {self.total * self.bps} bytes, the partition has {size}')
+        self.count = (self.total - self.first_data) // self.spc
+        self.last = self.count + 1
+        self.type = 12 if self.count < 4085 else 16 if self.count < 65525 else 32
+        if self.type == 32:
+            if fsz16 or self.root_ent:
+                raise NotSwept('a FAT32 by its number of clusters with the fields of a FAT12/16')
+            self.root_clus = u32(bs, 44)
+            if not 2 <= self.root_clus <= self.last:
+                raise NotSwept(f'root cluster {self.root_clus}')
+            state = bs[0x41]
+        else:
+            if not fsz16 or not self.root_ent:
+                raise NotSwept(f'a FAT{self.type} by its number of clusters with the fields of a FAT32')
+            self.root_clus = 0
+            state = bs[0x25]
+        if state & DIRTY_STATE:
+            raise NotSwept('the volume is marked dirty (the state byte of its boot sector)')
+        need = {12: ((self.last + 1) * 3 + 1) // 2, 16: (self.last + 1) * 2, 32: (self.last + 1) * 4}[self.type]
+        if need > self.fatsz * self.bps:
+            raise NotSwept('the FAT is smaller than its clusters need')
+        self.bad = BAD[self.type]
+
+    def offset(self, c):
+        '''The byte offset of cluster c, which has to be one of the volume.'''
+        if not 2 <= c <= self.last:
+            raise NotSwept(f'cluster {c} is not one of the volume (2 to {self.last})')
+        return (self.first_data + (c - 2) * self.spc) * self.bps
+
+    def entries(self, fat):
+        '''The entries of a copy of the FAT, 0 to the last cluster.'''
+        n = self.last + 1
+        if self.type == 32:
+            return [v & 0x0FFFFFFF for v in struct.unpack_from(f'<{n}I', fat, 0)]
+        if self.type == 16:
+            return list(struct.unpack_from(f'<{n}H', fat, 0))
+        out = []
+        for c in range(n):
+            v = u16(fat, c * 3 // 2)
+            out.append(v >> 4 if c & 1 else v & 0xFFF)
+        return out
+
+
+def free_clusters(vol, fats):
+    '''The clusters that every copy of the FAT says are free: one that any copy says is used, bad or reserved is not.'''
+    tables = [vol.entries(f) for f in fats]
+    return {c for c in range(2, vol.last + 1) if all(t[c] == 0 for t in tables)}
+
+
+def check_fats(vol, fats):
+    if any(f != fats[0] for f in fats[1:]):
+        raise NotSwept('the copies of the FAT differ')
+    t = vol.entries(fats[0])
+    if vol.type in CLEAN:
+        clean, noerr = CLEAN[vol.type]
+        if not t[1] & clean:
+            raise NotSwept('the volume is marked dirty (FAT[1])')
+        if not t[1] & noerr:
+            raise NotSwept('the volume is marked as having had a disk error (FAT[1])')
+    return t
+
+
+def chain(vol, table, first, what):
+    '''The clusters of a chain, from its first one to its end; every step checked.'''
+    out, c = [], first
+    seen = set()
+    while True:
+        if not 2 <= c <= vol.last:
+            raise NotSwept(f'{what}: cluster {c} is not one of the volume')
+        if c in seen:
+            raise NotSwept(f'{what}: its chain loops at cluster {c}')
+        seen.add(c)
+        out.append(c)
+        v = table[c]
+        if v == 0:
+            raise NotSwept(f'{what}: its chain reaches the free cluster {c}')
+        if v == vol.bad:
+            raise NotSwept(f'{what}: its chain reaches the bad cluster {c}')
+        if v > vol.bad:
+            return out
+        if v == 1 or v > vol.last:
+            raise NotSwept(f'{what}: cluster {c} points to {v:#x}')
+        c = v
+
+
+class Device:
+    def __init__(self, path):
+        self.path = path
+        self.fd = os.open(path, os.O_RDONLY)
+        st = os.fstat(self.fd)
+        self.size = os.lseek(self.fd, 0, os.SEEK_END)
+        self.block = 512
+        if stat.S_ISBLK(st.st_mode):
+            import fcntl
+            self.block = struct.unpack('I', fcntl.ioctl(self.fd, 0x1268, b'\0' * 4))[0]  # BLKSSZGET
+        self.buf = mmap.mmap(-1, RUN)
+        # past the page cache where the device takes it (a read of its first block tells)
+        try:
+            self.direct = os.open(path, os.O_RDONLY | os.O_DIRECT)
+            os.preadv(self.direct, [memoryview(self.buf)[:self.block]], 0)
+        except OSError:
+            self.direct = None
+
+    def read(self, off, n):
+        '''n bytes at off, as the disk holds them.'''
+        out = bytearray()
+        while n:
+            k = min(n, RUN)
+            if self.direct is not None and off % self.block == 0 and k % self.block == 0:
+                got = os.preadv(self.direct, [memoryview(self.buf)[:k]], off)
+                data = self.buf[:got]
+            else:
+                os.fsync(self.fd)
+                os.posix_fadvise(self.fd, off, k, os.POSIX_FADV_DONTNEED)
+                data = os.pread(self.fd, k, off)
+                got = len(data)
+            if got != k:
+                raise OSError(f'a short read at {off}')
+            out += data
+            off += k
+            n -= k
+        return bytes(out)
+
+
+MOUNTS = '/proc/self/mounts'
+
+
+def mounted_writable(path):
+    '''Whether the device at path is mounted writable anywhere (MOUNTS: a device by its number, a file as itself).'''
+    want = os.stat(path)
+    try:
+        lines = open(MOUNTS).read().splitlines()
+    except OSError:
+        raise NotSwept(f'{MOUNTS} cannot be read')
+    for line in lines:
+        f = line.split()
+        if len(f) < 4 or not f[0].startswith('/'):
+            continue
+        try:
+            st = os.stat(f[0])
+        except OSError:
+            continue
+        if stat.S_ISBLK(want.st_mode):
+            same = stat.S_ISBLK(st.st_mode) and st.st_rdev == want.st_rdev
+        else:
+            same = os.path.samestat(st, want)
+        if same and 'rw' in f[3].split(','):
+            return True
+    return False
+
+
+def runs(clusters):
+    '''Sorted clusters as runs of (first, count).'''
+    out = []
+    for c in sorted(clusters):
+        if out and out[-1][0] + out[-1][1] == c:
+            out[-1][1] += 1
+        else:
+            out.append([c, 1])
+    return out
+
+
+def scan(dev, vol):
+    '''The metadata as read, the clusters of the directories, and the clusters that can be cleared.'''
+    meta = dev.read(0, vol.first_data * vol.bps)
+    fats = [meta[(vol.rsvd + i * vol.fatsz) * vol.bps:(vol.rsvd + (i + 1) * vol.fatsz) * vol.bps]
+            for i in range(vol.nfats)]
+    table = check_fats(vol, fats)
+    used = {}
+    dirs = []
+
+    def claim(cs, what):
+        for c in cs:
+            if c in used:
+                raise NotSwept(f'{what} and {used[c]} share cluster {c}')
+            used[c] = what
+
+    def entries_of(data, where):
+        for i in range(0, len(data) - 31, 32):
+            e = data[i:i + 32]
+            if e[0] == 0:
+                return
+            if e[0] == 0xE5 or e[11] & 0x3F == ATTR_LFN or e[11] & ATTR_VOLUME:
+                continue
+            if e[0:11] in (b'.          ', b'..         '):
+                continue
+            name = e[0:11].decode('ascii', 'replace').rstrip()
+            first = u16(e, 26) | (u16(e, 20) << 16 if vol.type == 32 else 0)
+            size = u32(e, 28)
+            yield f'{where}/{name}', e[11], first, size
+
+    todo = []
+    if vol.type == 32:
+        cs = chain(vol, table, vol.root_clus, 'the root directory')
+        claim(cs, 'the root directory')
+        dirs += cs
+        todo.append(('', cs))
+    else:
+        root = meta[vol.root_start * vol.bps:vol.first_data * vol.bps]
+        todo.append(('', None))
+    while todo:
+        where, cs = todo.pop()
+        data = root if cs is None else b''.join(dev.read(vol.offset(c), vol.clus) for c in cs)
+        for path, attr, first, size in entries_of(data, where):
+            if attr & ATTR_DIR:
+                if first == 0:
+                    raise NotSwept(f'{path}: a directory without clusters')
+                sub = chain(vol, table, first, path)
+                claim(sub, path)
+                dirs += sub
+                todo.append((path, sub))
+            elif first == 0:
+                if size:
+                    raise NotSwept(f'{path}: {size} bytes and no cluster')
+            else:
+                fc = chain(vol, table, first, path)
+                if len(fc) != (size + vol.clus - 1) // vol.clus:
+                    raise NotSwept(f'{path}: {len(fc)} clusters for {size} bytes')
+                claim(fc, path)
+    clear = free_clusters(vol, fats) - set(used)
+    return meta, sorted(dirs), clear
+
+
+def sweep(path):
+    t0 = time.monotonic()
+    if mounted_writable(path):
+        raise NotSwept(f'{path} is mounted writable')
+    dev = Device(path)
+    vol = Volume(dev.read(0, 4096 if dev.size >= 4096 else 512), dev.size)
+    if vol.bps < dev.block:
+        raise NotSwept(f'sectors of {vol.bps} bytes on a device of {dev.block}')
+    meta, dirs, clear = scan(dev, vol)
+    dir_bytes = b''.join(dev.read(vol.offset(c), vol.clus) for c in dirs)
+    # the free clusters that are not zero
+    zero = bytes(vol.clus)
+    dirty = []
+    looked = 0
+    for first, n in runs(clear):
+        off = vol.offset(first)
+        left, c = n, first
+        while left:
+            k = min(left, max(1, RUN // vol.clus))
+            data = dev.read(off, k * vol.clus)
+            for i in range(k):
+                if data[i * vol.clus:(i + 1) * vol.clus] != zero:
+                    dirty.append(c + i)
+            looked += k
+            off += k * vol.clus
+            c += k
+            left -= k
+    if dirty:
+        # nothing changed in between: still read-only, the same metadata and directories
+        if mounted_writable(path):
+            raise NotSwept(f'{path} became writable')
+        if dev.read(0, len(meta)) != meta:
+            raise NotSwept('the metadata changed while the free clusters were read')
+        w = os.open(path, os.O_WRONLY | (os.O_DIRECT if dev.direct is not None else 0))
+        try:
+            zbuf = mmap.mmap(-1, RUN)
+            for first, n in runs(dirty):
+                off, left = vol.offset(first), n * vol.clus
+                last_end = vol.offset(first + n - 1) + vol.clus
+                if off < vol.first_data * vol.bps or last_end > vol.total * vol.bps:
+                    raise NotSwept(f'clusters {first} to {first + n - 1} are outside the data area')
+                while left:
+                    k = min(left, RUN)
+                    if os.pwritev(w, [memoryview(zbuf)[:k]], off) != k:
+                        raise OSError(f'a short write at {off}')
+                    off += k
+                    left -= k
+            os.fsync(w)
+        finally:
+            os.close(w)
+        for first, n in runs(dirty):
+            if dev.read(vol.offset(first), n * vol.clus) != bytes(n * vol.clus):
+                raise OSError(f'clusters {first} to {first + n - 1} do not read back as zeros')
+    if dev.read(0, len(meta)) != meta:
+        raise OSError('the metadata does not read back as it was')
+    if b''.join(dev.read(vol.offset(c), vol.clus) for c in dirs) != dir_bytes:
+        raise OSError('the directories do not read back as they were')
+    mb = 1024 * 1024
+    return (f'free clusters of the boot partition cleared: FAT{vol.type}, {len(clear)} free of {vol.count} '
+            f'({looked * vol.clus / mb:.1f} MiB read), {len(dirty)} were not zero ({len(dirty) * vol.clus / mb:.1f} MiB '
+            f'written), in {time.monotonic() - t0:.2f} s')
+
+
+def main(argv):
+    if len(argv) != 2:
+        print('usage: hades-flash-clear <device of the boot partition>')
+        return 2
+    try:
+        print(sweep(argv[1]))
+        return 0
+    except NotSwept as e:
+        print(f'free clusters of the boot partition not cleared: {e}')
+    except OSError as e:
+        print(f'free clusters of the boot partition not cleared: {e}')
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

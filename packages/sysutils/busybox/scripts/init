@@ -4580,6 +4580,47 @@ hades_seal_chores() {
   HADES_MENUS_BEFORE=$(hades_menus_sum)
   [ -f /sysroot/usr/lib/hades-diag/kernel-line.sh ] &&
     hades_system /bin/sh /usr/lib/hades-diag/kernel-line.sh </dev/null >/dev/null 2>&1
+  # (after the two above, which may have made the boot partition writable for a moment: see hades_flash_clear)
+  hades_flash_clear
+  return 0
+}
+
+# With Secure Boot, the free clusters of the boot partition that are not zero are written over with zeros
+# (/usr/lib/libreelec/hades-flash-clear) at the first start after its files changed. An update writes the new kernel
+# next to the old one and renames it over it, and replaces GRUB; the installer and a new signature write them anew: the
+# file system frees the clusters of the old ones and does not clear them, and those were signed for this computer.
+# Read from the partition after the seal, an older kernel signed for this computer could be given to shim. Done here,
+# before the seal, with the boot partition read-only (the steps of the init that write it remount it read-only after
+# them, and nothing else runs) and mounted once, as /proc/mounts says just before; the program reads the FAT from the
+# disk after that, and writes only clusters that every copy of the FAT says are free and no directory reaches. Once it
+# was done, that is kept on the boot partition, which the seal keeps (hades-flash-clear: "1 " and the MD5 of the size
+# and the time of each boot file and of the BUILD_ID of the system): a start whose files are as they were then does
+# nothing, and one that could not be done is tried again at the next start. What came of it is in the kernel log, on
+# lines that start with "hades-flash-clear:"; nothing of it stops the start. Without Secure Boot nothing is done: a
+# kernel there is signed for nothing.
+HADES_FLASH_CLEAR_MARK=hades-flash-clear
+hades_flash_clear() {
+  local f=/sysroot/flash dev n id x rc log=/tmp/hades-flash-clear.log
+  [ -f $f/HADES-SB.CER ] && [ -f $f/EFI/BOOT/mmx64.efi ] && [ -f $f/EFI/BOOT/grubx64.efi ] || return 0
+  [ -f /sysroot/usr/lib/libreelec/hades-flash-clear ] || return 0
+  id=$( { for x in $IMAGE_KERNEL $IMAGE_SYSTEM EFI/BOOT/bootx64.efi EFI/BOOT/grubx64.efi EFI/BOOT/mmx64.efi; do
+            echo "$x $(stat -t $f/$x 2>/dev/null | awk '{ print $2, $13 }')"
+          done
+          grep '^BUILD_ID=' /sysroot/etc/os-release 2>/dev/null; } | md5sum | awk '{ print $1 }')
+  [ "$(cat $f/$HADES_FLASH_CLEAR_MARK 2>/dev/null)" = "1 $id" ] && return 0
+  n=$(awk '$2 == "/sysroot/flash" { n++ } END { print n + 0 }' /proc/mounts)
+  dev=$(awk '$2 == "/sysroot/flash" && $3 == "vfat" && $4 ~ /^ro(,|$)/ { print $1 }' /proc/mounts)
+  if [ "$n" != 1 ] || [ -z "$dev" ]; then
+    echo "hades-flash-clear: not done: the boot partition is not one FAT mounted read-only" >/dev/kmsg
+    return 0
+  fi
+  hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-flash-clear "$dev" >$log 2>&1
+  rc=$?
+  echo "hades-flash-clear: $(tail -n 1 $log 2>/dev/null)" >/dev/kmsg
+  rm -f $log
+  if [ $rc = 0 ] && ! hades_flash_rw "echo '1 $id' >$f/$HADES_FLASH_CLEAR_MARK"; then
+    echo "hades-flash-clear: that it was done could not be kept on the boot partition" >/dev/kmsg
+  fi
   return 0
 }
 
