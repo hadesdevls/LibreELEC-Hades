@@ -48,24 +48,42 @@ flush() {
   check_tether
 }
 
+# Hades: the rules of one family: those of the chosen mode and, where they cannot be loaded (a file of the custom mode
+# that is not there, one that iptables-restore refuses), the rules of a home network, as a new installation has them,
+# with a line in the journal that says why. Before, a family whose file was missing (IPv6, where the custom mode had
+# only rules.v4) or refused kept what it had, which at the start of the system is no filter at all, and the service
+# said that it had started. Where the rules of a home network cannot be loaded either, the family gets a filter that
+# needs no file: what comes in is dropped unless it answers its own traffic or comes from the loopback. "failed" is
+# set where the rules of the chosen mode could not be loaded: the service ends with an error then (a missing file of
+# the custom mode is no error: that family gets the rules of a home network).
+load_family() { # <command> <rules of the mode> <rules of a home network> <4 or 6>
+  local cmd="$1" rules="$2" home="$3" ipv="$4"
+  if [ -e "$rules" ]; then
+    "$cmd-restore" "$rules" && return 0
+    echo "iptables_helper: $rules could not be loaded: IPv$ipv gets the rules of a home network" >&2
+    failed=1
+  else
+    echo "iptables_helper: there is no $rules: IPv$ipv gets the rules of a home network" >&2
+  fi
+  [ "$rules" != "$home" ] && "$cmd-restore" "$home" && return 0
+  echo "iptables_helper: the rules of a home network could not be loaded for IPv$ipv: it drops what comes in, but the answers to its own traffic" >&2
+  failed=1
+  $cmd -F
+  $cmd -X
+  $cmd -P INPUT DROP
+  $cmd -P FORWARD DROP
+  $cmd -P OUTPUT ACCEPT
+  $cmd -A INPUT -i lo -j ACCEPT
+  $cmd -A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+}
+
 enable() {
-  for cmd in $IPTABLES_CMDS; do
-    case "$cmd" in
-      *6*)
-        rules="$RULES6"
-        ipv="6"
-        ;;
-      *)
-        rules="$RULES4"
-        ipv="4"
-        ;;
-    esac
-    if [ -e "$rules" ]; then
-      "$cmd-restore" "$rules"
-    fi
-  done
+  failed=0
+  load_family "$IPTABLES4" "$RULES4" "${HOME_RULES}4" 4
+  load_family "$IPTABLES6" "$RULES6" "${HOME_RULES}6" 6
   check_docker
   check_tether
+  return $failed
 }
 
 if [ "$1" = "enable" ]; then
@@ -75,6 +93,7 @@ if [ "$1" = "enable" ]; then
   case "${RULES}" in
     "none")
       flush
+      exit 0
       ;;
     "public")
       RULES4="${PUBLIC_RULES}4"
@@ -97,7 +116,7 @@ if [ "$1" = "enable" ]; then
       RULES6="${HOME_RULES}6"
       ;;
   esac
-  enable
+  enable || exit 1
 elif [ "$1" = "disable" ]; then
   flush
 else
