@@ -5312,6 +5312,16 @@ def other_updates(folder, keep):
                   and (n.endswith(('.tar', '.img', '.img.gz')) or n in ('KERNEL', 'SYSTEM')))
 
 
+def freed_by_removing(path):
+    '''The bytes that removing path gives back to its file system: the blocks of a plain file with no other name (a
+    sparse file gives back only what it holds, a link or a file with another name nothing).'''
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return 0
+    return st.st_blocks * 512 if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 else 0
+
+
 def room_needed(size, running):
     '''The free space that an update of size bytes needs in the storage (as the client of the system counts it): the
     file; at the next start what the system unpacks from it next to it; once the file is gone, the copy of the system
@@ -5326,24 +5336,32 @@ def _copy_checked(src, dest, size, sha256):
     if os.path.lexists(part):
         os.remove(part)
     digest = hashlib.sha256()
-    with (io.BufferedReader(_FileAt(src), CHUNK) if isinstance(src, int) else open(src, 'rb')) as f, \
-            open(part, 'xb') as out:
-        for piece in iter(lambda: f.read(CHUNK), b''):
-            digest.update(piece)
-            out.write(piece)
-        out.flush()
-        os.fsync(out.fileno())
-    if digest.hexdigest() != sha256:
-        os.remove(part)
-        raise Stop(T('The file changed while it was being copied. Nothing was left.'))
-    fd = os.open(part, os.O_RDONLY)
     try:
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    except (OSError, AttributeError):
-        pass
-    finally:
-        os.close(fd)
-    got, n = sha256_file(part)
+        with (io.BufferedReader(_FileAt(src), CHUNK) if isinstance(src, int) else open(src, 'rb')) as f, \
+                open(part, 'xb') as out:
+            for piece in iter(lambda: f.read(CHUNK), b''):
+                digest.update(piece)
+                out.write(piece)
+            out.flush()
+            os.fsync(out.fileno())
+        if digest.hexdigest() != sha256:
+            os.remove(part)
+            raise Stop(T('The file changed while it was being copied. Nothing was left.'))
+        fd = os.open(part, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except (OSError, AttributeError):
+            pass
+        finally:
+            os.close(fd)
+        got, n = sha256_file(part)
+    except OSError as e:
+        # (no room left, or the drive failing: what was begun goes, and the person is told why)
+        log(f'update: the copy into {part} failed: {e}')
+        if os.path.lexists(part):
+            os.remove(part)
+        # Translators: {0} is what the system said ("No space left on device")
+        raise Stop(F('The update could not be copied to the drive: {0}. Nothing of it was left.', e.strerror or str(e)))
     if n != size or got != sha256:
         os.remove(part)
         raise Stop(T('What was read back from the drive does NOT match the file: the drive may be failing. Nothing was '
@@ -5384,7 +5402,9 @@ def place_update(storage, tar, v, remove_others):
                 raise Stop(F('{0} is a folder: remove it by hand.', p))
             os.remove(p)
     dest = os.path.join(folder, name)
-    _copy_checked(tar if v.fd is None else v.fd, dest, v.size, v.hash)
+    # (the proof first, then the file: once the file is there under its name, what proves it is next to it already, and
+    # no proof of another file; a copy cut short leaves a proof that proves nothing under that name, and nothing is
+    # installed by itself)
     kinds = ((MANIFEST_NAME, MANIFEST_NAME + '.sig'), (RELEASES_NAME, RELEASES_NAME + '.sig'))
     for names in kinds:
         if proof is None or names != proof.names:
@@ -5394,6 +5414,7 @@ def place_update(storage, tar, v, remove_others):
     if proof is not None:
         for n, data in zip(proof.names, proof.pair):
             _write_small(os.path.join(folder, n), data)
+    _copy_checked(tar if v.fd is None else v.fd, dest, v.size, v.hash)
     fd = os.open(folder, os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -5723,7 +5744,7 @@ def command_update(args):
         st = os.statvfs(store.point)
         free = st.f_bavail * st.f_frsize
         folder = os.path.join(store.point, UPDATE_FOLDER)
-        already = sum(os.path.getsize(os.path.join(folder, n)) for n in other_updates(folder, ''))
+        already = sum(freed_by_removing(os.path.join(folder, n)) for n in other_updates(folder, ''))
         need = room_needed(v.size, running if running else v.size)
         if free + already < need:
             raise Stop(F('The storage of LibreELEC Hades on the drive has {0} free, and the update needs '
@@ -6813,6 +6834,39 @@ def selftest_proofs(t):
                 v.signed and dest is not None and open(dest, 'rb').read() == tar_bytes)
     finally:
         os.close(fd)
+    # a copy that the drive cannot finish (no room left, a drive failing; here what is read cannot be): it is said, and
+    # nothing of it is left; and the proof goes in before the file, so that no proof of another file stays next to it
+    for n in (MANIFEST_NAME, MANIFEST_NAME + '.sig'):
+        _write(os.path.join(up, n), b'the proof of another file')
+    unreadable = os.open(d, os.O_RDONLY)
+    v.fd = unreadable
+    try:
+        place_update(storage, tar, v, lambda names: True)
+        cut = 'copied'
+    except Stop as e:
+        cut = str(e)
+    except OSError as e:
+        cut = f'not said: {e}'
+    finally:
+        v.fd = None
+        os.close(unreadable)
+    left = sorted(os.listdir(up))
+    t.check(f'a copy that the drive cannot finish is said, nothing of it is left, and no proof of another file stays '
+            f'({cut}; {", ".join(left)})',
+            cut == F('The update could not be copied to the drive: {0}. Nothing of it was left.', os.strerror(errno.EISDIR))
+            and not any(n.endswith('.part') for n in left) and MANIFEST_NAME not in left and
+            open(os.path.join(up, RELEASES_NAME), 'rb').read() == data)
+    sparse, linked, alone = (os.path.join(d, n) for n in ('sparse.tar', 'linked.tar', 'alone.tar'))
+    with open(sparse, 'wb') as f:
+        f.truncate(1024 ** 3)
+    _write(linked, b'x' * 65536)
+    _write(alone, b'x' * 65536)
+    os.link(linked, linked + '.2')
+    os.symlink(alone, os.path.join(d, 'link.tar'))
+    t.check('room: removing an update gives back what it holds on the drive: not the size that a sparse file says, '
+            'nothing for a link or a file with another name',
+            freed_by_removing(sparse) < 1024 ** 2 and freed_by_removing(linked) == 0 and
+            freed_by_removing(os.path.join(d, 'link.tar')) == 0 and freed_by_removing(alone) >= 65536)
     # update --secure-boot without the proof that the system reads
     bare = os.path.join(d, 'bare')
     os.makedirs(bare)
@@ -9770,6 +9824,7 @@ TEXTS = {
         'The storage of this Hades does not have its key slot yet. Start Hades once with this version, shut it down, and come back to update with Secure Boot. Nothing was changed.': 'El almacenamiento de este Hades todavía no tiene su hueco para la clave. Arranca Hades una vez con esta versión, apágalo y vuelve a actualizar con Secure Boot. No se ha cambiado nada.',
         'The storage of this Hades was not shut down cleanly: start Hades, shut it down, and update again. Nothing was changed.': 'El almacenamiento de este Hades no se apagó limpiamente: arranca Hades, apágalo y vuelve a actualizar. No se ha cambiado nada.',
         'The system does not show the partitions of LibreELEC Hades on this drive yet: unplug it and plug it again.': 'El sistema aún no muestra las particiones de LibreELEC Hades de esta unidad: desconéctala y vuelve a conectarla.',
+        'The update could not be copied to the drive: {0}. Nothing of it was left.': 'No se pudo copiar la actualización a la unidad: {0}. No se dejó nada de ella.',
         'There is a SHA256SUMS.sig next to this file, but no SHA256SUMS.': 'Hay un SHA256SUMS.sig junto a este archivo, pero ningún SHA256SUMS.',
         'There is no drive {0}.': 'No hay ninguna unidad {0}.',
         'There is no file {0}.': 'No existe el archivo {0}.',
