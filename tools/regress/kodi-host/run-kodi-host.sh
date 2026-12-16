@@ -1022,7 +1022,8 @@ pass_re() {
     pieces) echo '^PIECES PASSED' ;;
     aesink-same) echo 'SAME DONE' ;;
     aesink-race) echo '^race \(address\): 0 ThreadSanitizer reports, 0 AddressSanitizer errors' ;;
-    audio-*) echo '^\[  PASSED  \] [0-9]+ tests' ;;
+    # (googletest says "1 test." for one)
+    audio-*) echo '^\[  PASSED  \] [0-9]+ tests?\.' ;;
     seek) echo '^PASSED: [0-9]+ passed, 0 failed' ;;
     speakers) echo '^SPEAKERS-TEST PASSED$' ;;
     speakerplan) echo '^SPEAKER-PLAN PASSED$' ;;
