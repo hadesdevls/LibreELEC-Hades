@@ -1302,15 +1302,25 @@ function edid(n, force,   i, o, b, d) {
 			for (i = 0; i < 13; i++) { d += E[o + 5 + i]; E[o + 5 + i] = (i < 8) ? RED[i + 1] : (i == 8 ? 10 : 32); d -= E[o + 5 + i] }
 	if (n >= 128) E[127] = ((E[127] + d) % 256 + 256) % 256
 	for (b = 128; b + 127 < n; b += 128) if (E[b] == 112) displayid(b)
+	# (Hades: a DisplayID block cut short, the last one: where its serial number is cannot be told for sure, so all of it
+	# but its tag is made 0. Its length stays; it has no checksum)
+	if (b < n && E[b] == 112) for (i = b + 1; i < n; i++) E[i] = 0
 	return 1
 }
+# Hades: what cannot be read for sure is made 0, as far as it may go: a section longer than its block (all of the block
+# but its tag and its checksum, which moves by what they moved, so that the block sums as it did), and a data block
+# longer than what is left of the section (from it to the end of the section)
 function displayid(b,   end, p, plen, tag, i, d) {
 	end = b + 5 + E[b + 2]
-	if (end > b + 126) return
 	d = 0
+	if (end > b + 126) {
+		for (i = b + 1; i <= b + 126; i++) { d += E[i]; E[i] = 0 }
+		E[b + 127] = ((E[b + 127] + d) % 256 + 256) % 256
+		return
+	}
 	for (p = b + 5; p + 3 <= end; p += 3 + plen) {
 		tag = E[p]; plen = E[p + 2]
-		if (p + 3 + plen > end) break
+		if (p + 3 + plen > end) { for (i = p; i < end; i++) { d += E[i]; E[i] = 0 }; break }
 		if ((tag == 0 || tag == 32) && plen >= 9) for (i = p + 8; i <= p + 11; i++) { d += E[i]; E[i] = 0 }
 	}
 	# (the checksum of the section moves by what the serial number moved; the sum of the block is then
