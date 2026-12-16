@@ -24,7 +24,14 @@
 #   slkeep    ffmpeg-9977 (the hardware decoder kept when the SPS of the base layer comes again changed only in its
 #             scaling lists): FFmpeg with VA-API, with and without the patch, on a VA-API driver that decodes nothing
 #             and writes what each picture is given (tools/fakeva.c, tools/slkeep.c), and the mutants of the patch
+#   httpcred  ffmpeg-9994 (the Authorization and Cookie fields of the custom headers only to the origin they were
+#             given for, as libcurl does, and what the HLS and DASH demuxers open under it): tools/httpcred.py,
+#             with servers of its own on the loopback of a network namespace without network, on FFmpeg built
+#             with AddressSanitizer, with all the patches and without ffmpeg-9994 (where the scenarios that
+#             leave the origin must fail); the requests that get the credentials, byte for byte against those
+#             without it; and the mutants of the patches
 # usage: run-ffmpeg.sh all | verdict [<log>] | <stage>...       stages: inputs build fate hls playback mvcmkv slkeep
+#                                                                       httpcred
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -673,4 +680,125 @@ stage_slkeep() {
   done < <(printf '%s\n' "$SL_MUTANTS")
 }
 
-rg_main "inputs build fate hls playback mvcmkv slkeep" "$@"
+# ffmpeg-9994 (the Authorization and Cookie fields of the custom headers only to the origin they were given for, and
+# what the HLS and DASH demuxers open under it): tools/httpcred.py in a network namespace of its own (unshare -rn:
+# servers on its loopback, no other network) with FFmpeg built with AddressSanitizer, with all the patches and without
+# ffmpeg-9994, where the scenarios that leave the origin must fail (HC_FAILS_WITHOUT); the requests that get the
+# credentials, byte for byte against those without it; and the mutants of the patches (HC_MUTANTS,
+# mutants/httpcred-*.py), each built in the tree of the build with the patches, with the scenarios that must fail.
+HC=$RG_W/httpcred
+HC_FF="--disable-everything --enable-avdevice --enable-avfilter --enable-swscale --enable-indev=lavfi
+  --enable-filter=testsrc,scale,format,null,buffer,buffersink --enable-encoder=mpeg2video --enable-decoder=mpeg2video,wrapped_avframe
+  --enable-parser=mpegvideo --enable-demuxer=hls,dash,mpegts --enable-muxer=mpegts --enable-network
+  --enable-protocol=file,pipe,http,https,tcp,tls,crypto --enable-openssl --enable-libxml2 --enable-ffmpeg
+  --enable-ffprobe"
+# the files of the patches that the mutants edit
+HC_FILES="libavformat/http.c libavformat/aviobuf.c libavformat/hls.c libavformat/dashdec.c"
+# the scenarios that fail without ffmpeg-9994 (measured when it was written: those where a server of another origin
+# gets the credentials)
+HC_FAILS_WITHOUT=12
+# mutant : the scenarios that fail on it (measured) : what it breaks
+HC_MUTANTS="port:1:the port left out of the origin
+scheme:1:the scheme left out of the origin
+hostcase:1:the host of the origin compared with its case
+defport:3:no default port in the origin
+names:11:the names of the fields compared with their case
+fold:1:the lines that continue a field taken as fields of their own
+export:5:the origin not exported when a request leaves it
+always:3:the origin exported also by a request that does not leave it
+reset:1:the exported origin kept for the next request of a kept-alive connection
+aviobuf:1:the origin not among the options a demuxer copies from its input
+hlsload:4:the origin not read when an HLS playlist is loaded
+hlsseg:4:the HLS segments opened without the origin of their playlist
+hlskey:1:the HLS keys opened without the origin of their playlist
+dashload:1:the origin not read when a DASH manifest is loaded
+dashseg:1:the DASH segments opened without the origin of their manifest"
+# hc_ff <dest> <ERE of patch names left out>: that FFmpeg (HC_FF, with the OpenSSL and libxml2 of the build folder's
+# toolchain) built with AddressSanitizer into <dest>/prefix; the tree of the build with every patch ("-") is kept in
+# <dest>/src for the mutants, with the files that they edit as built in <dest>/pristine
+hc_ff() {
+  local D=$1 skip=$2 TC rc
+  TC=${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}/toolchain
+  rg_ff_source "$D" "$skip" "httpcred $HC_FF"
+  rc=$?
+  if [ $rc = 2 ] && [ "$skip" = - ] && [ ! -x "$D/src/ffprobe" ]; then
+    rg_rm "$D/built"
+    rg_ff_source "$D" "$skip" "httpcred $HC_FF"
+    rc=$?
+  fi
+  [ $rc = 2 ] && { echo "FF: $D already built from the same archive, patches and options"; return 0; }
+  [ $rc = 0 ] || return 1
+  # shellcheck disable=SC2086
+  ( cd "$D/src" && PKG_CONFIG_PATH=$TC/lib/pkgconfig nice -n 19 ./configure --prefix="$D/prefix" --disable-doc \
+      --disable-x86asm --enable-static --disable-shared --disable-autodetect $HC_FF \
+      --extra-cflags="-fsanitize=address -I$TC/include" --extra-ldflags="-fsanitize=address -L$TC/lib -Wl,-rpath,$TC/lib" \
+      > "$D/configure.log" 2>&1 < /dev/null &&
+    nice -n 19 make -j"$RG_JOBS" > "$D/make.log" 2>&1 < /dev/null && make install > "$D/install.log" 2>&1 < /dev/null ) \
+    || { tail -n 30 "$D/configure.log" "$D/make.log" 2> /dev/null; echo "FF: BUILD FAILED $D"; return 1; }
+  if [ "$skip" = - ]; then
+    rg_fresh "$D/pristine"
+    for f in $HC_FILES; do cp "$D/src/$f" "$D/pristine/"; done
+  else
+    rg_rm "$D/src"
+  fi
+  : > "$D/built"
+  echo "FF: built in $D"
+}
+# hc_mutant <name>: ffprobe of the tree with every patch, with the edit of mutants/httpcred-<name>.py, into
+# $HC/mutant-<name> (the files that the mutants edit are put back as built before and after)
+hc_mutant() {
+  local S=$HC/after/src M=$HC/mutant-$1 spec=$HERE/mutants/httpcred-$1.py f p
+  f=$($RG_PY -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["FILE"])' "$spec") || { echo "FF: no FILE in $spec"; return 1; }
+  [ -x "$S/ffprobe" ] && [ -d "$HC/after/pristine" ] || { echo "FF: no tree of the build with the patches in $S"; return 1; }
+  rg_fresh "$M"
+  for p in $HC_FILES; do cp "$HC/after/pristine/${p##*/}" "$S/$p"; done
+  rg_edit "$S/$f" "$spec" || { echo "FF: EDIT NOT APPLIED $spec"; return 1; }
+  ( cd "$S" && nice -n 19 make -j"$RG_JOBS" ffprobe > "$M/make.log" 2>&1 < /dev/null ) \
+    || { tail -n 20 "$M/make.log"; echo "FF: BUILD FAILED $M"; return 1; }
+  cp "$S/ffprobe" "$M/ffprobe"
+  for p in $HC_FILES; do cp "$HC/after/pristine/${p##*/}" "$S/$p"; done
+  echo "FF: built in $M"
+}
+# hc_run <ffprobe> <run> [<requests.tsv of the run without the patches>]: tools/httpcred.py in a network namespace of
+# its own, with the loopback up, into $HC/runs/<run>
+hc_run() {
+  # shellcheck disable=SC2086
+  unshare -rn sh -c 'ip link set lo up && exec "$@"' sh $RG_PY "$HERE/tools/httpcred.py" "$1" \
+    "$HC/after/prefix/bin/ffmpeg" "$HC/runs/$2" ${3:+"$3"}
+}
+
+stage_httpcred() {
+  local L=$RG_W/logs b v m n what
+  export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0}
+  for b in after before; do
+    if [ $b = before ]; then rg_log "$L/build-httpcred-$b.log" hc_ff "$HC/$b" '^ffmpeg-9994-'
+    else rg_log "$L/build-httpcred-$b.log" hc_ff "$HC/$b" -; fi
+    v=$(rg_pass "$L/build-httpcred-$b.log" '^FF: (built in|.*already built)' '^FF: (PATCH FAILED|BUILD FAILED|sha256|no )')
+    rg_item "build-httpcred-$b" "$(rg_say "$v")" "$(rg_rest "$v")$(grep -a -m1 '^FFSRC' "$L/build-httpcred-$b.log" | sed 's/^FFSRC/;/')"
+  done
+  if [ -x "$HC/before/prefix/bin/ffprobe" ] && [ -x "$HC/after/prefix/bin/ffmpeg" ]; then
+    rg_log "$L/httpcred-before.log" hc_run "$HC/before/prefix/bin/ffprobe" before
+    v=$(rg_fails "$L/httpcred-before.log" "$HC_FAILS_WITHOUT" '^FAIL')
+    rg_item httpcred.without-9994 "$(rg_say "$v")" "$(rg_rest "$v")"
+  else rg_item httpcred.without-9994 FAILED "no FFmpeg built without ffmpeg-9994"; fi
+  if [ -x "$HC/after/prefix/bin/ffprobe" ] && [ -f "$HC/runs/before/requests.tsv" ]; then
+    rg_log "$L/httpcred.log" hc_run "$HC/after/prefix/bin/ffprobe" after "$HC/runs/before/requests.tsv"
+    v=$(rg_pass "$L/httpcred.log" '^ALL PASSED$' '^FAIL')
+    rg_item httpcred "$(rg_say "$v")" "ffmpeg-9994: $(grep -c '^ok:' "$L/httpcred.log") ok; $(rg_rest "$v")"
+  else rg_item httpcred FAILED "no FFmpeg built with ffmpeg-9994, or no requests of the run without it"; fi
+  while IFS=: read -r m n what; do
+    [ -n "$m" ] || continue
+    rg_log "$L/build-httpcred-mutant-$m.log" hc_mutant "$m"
+    if [ -x "$HC/mutant-$m/ffprobe" ]; then
+      rg_log "$L/httpcred-mutant-$m.log" hc_run "$HC/mutant-$m/ffprobe" "mutant-$m"
+      v=$(rg_fails "$L/httpcred-mutant-$m.log" "$n" '^FAIL')
+      rg_item "httpcred.mutant-$m" "$(rg_say "$v")" "$what: $(rg_rest "$v")"
+    else
+      rg_item "httpcred.mutant-$m" FAILED "the mutant does not build or its edit is no longer in the patch: $(grep -a -m1 -E '^FF: |EDIT NOT' "$L/build-httpcred-mutant-$m.log")"
+    fi
+    rg_rm "$HC/mutant-$m" "$HC/runs/mutant-$m"
+  done < <(printf '%s\n' "$HC_MUTANTS")
+  rg_rm "$HC/after/src" "$HC/after/pristine"
+}
+
+rg_main "inputs build fate hls playback mvcmkv slkeep httpcred" "$@"
