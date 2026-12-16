@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2025-present Team LibreELEC (https://libreelec.tv)
 
+import lzma
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
 import time
+import zlib
 
 from concurrent.futures import ThreadPoolExecutor
 
@@ -19,6 +21,19 @@ SLEEP_SUCCESS = 5
 SLEEP_FAILURE = 30
 # Hades: where the settings add-on keeps its client of the updates, which makes the copy of the settings of now
 HADES_LIB = "/usr/share/kodi/addons/service.libreelec.settings/resources/lib"
+# Hades: what a backup is restored into, where the list of what a backup has that the restore does not write is kept
+# (the folder of the backups, which System > Backup > Restore shows), and how much of that list the screen shows
+STORAGE = "/storage"
+REFUSED_DIR = "/storage/backup"
+REFUSED_SHOWN = 20
+# Hades: what reading or unpacking a backup can end in (tarfile, the decompressors, the file system)
+READ_ERRORS = (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError)
+try:
+    from compression.zstd import ZstdError
+
+    READ_ERRORS += (ZstdError,)
+except ImportError:
+    pass
 
 
 def remove_dir(path):
@@ -44,6 +59,86 @@ def find_backup_file():
     return None
 
 
+def archive_path(name):
+    # Hades: where the restore writes an entry of a backup (from /: LibreELEC's backup names each file by its path
+    # without the first /), or None for a name with "..", which that backup never writes
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        return None
+    return "/" + "/".join(parts)
+
+
+def below_storage(path):
+    return path is not None and (path == STORAGE or path.startswith(STORAGE + "/"))
+
+
+def through_link(path, links):
+    # Hades: whether a folder above path is a symbolic link of the backup itself
+    parent = path.rpartition("/")[0]
+    while parent:
+        if parent in links:
+            return True
+        parent = parent.rpartition("/")[0]
+    return False
+
+
+def refused_entries(file_path):
+    # Hades: the backup read through before anything is changed, and what of it the restore does not write, as
+    # {name: why}; None when it cannot be read through. LibreELEC's backup (System > Backup: tar_add_folder, which adds
+    # the paths below the folders of BACKUP_DIRS in /storage) and the copies of the settings of Hades have every entry
+    # below /storage; each symbolic link stands alone there (nothing is added below it, whatever it points at), and
+    # each hard link points at a file of the backup. Such a backup passes, and is restored as it always was: folders,
+    # links and what they point at, special files, modes and owners. What another backup could hold is not written:
+    # an entry outside /storage (a name with "..", or a path of the system), one below a symbolic link of the backup
+    # itself (which could lead anywhere), and a hard link to a file outside /storage or through such a link.
+    try:
+        with tarfile.open(file_path, "r:*") as tarball:
+            members = tarball.getmembers()
+    except READ_ERRORS as err:
+        print(f"Error: Unable to read the backup: {err}")
+        return None
+    links = {archive_path(member.name) for member in members if member.issym()}
+    refused = {}
+    for member in members:
+        path = archive_path(member.name)
+        target = archive_path(member.linkname) if member.islnk() else None
+        if not below_storage(path):
+            why = "outside /storage"
+        elif path == STORAGE and not member.isdir():
+            why = "in the place of /storage"
+        elif through_link(path, links):
+            why = "below a symbolic link of the backup"
+        elif member.islnk() and not below_storage(target):
+            why = f"a hard link to {member.linkname!r}, outside /storage"
+        elif member.islnk() and (target in links or through_link(target, links)):
+            why = f"a hard link to {member.linkname!r}, through a symbolic link of the backup"
+        else:
+            continue
+        refused[member.name] = why
+    return refused
+
+
+def report_refused(file_path, refused):
+    # Hades: said on the screen of the restore, and kept in the folder of the backups (names as Python writes them, so
+    # that no character of a name acts on the screen)
+    print("This backup has entries that a backup of LibreELEC never has, and is not restored:")
+    for name, why in list(refused.items())[:REFUSED_SHOWN]:
+        print(f"  {name!r}: {why}")
+    if len(refused) > REFUSED_SHOWN:
+        print(f"  and {len(refused) - REFUSED_SHOWN} more")
+    report = os.path.join(REFUSED_DIR, f"{os.path.basename(file_path)}.not-restored.txt")
+    try:
+        os.makedirs(REFUSED_DIR, exist_ok=True)
+        with open(report, "w") as out:
+            out.write(f"{os.path.basename(file_path)} was not restored, and nothing was changed: it has entries that a "
+                      "backup of LibreELEC never has.\n")
+            for name, why in refused.items():
+                out.write(f"{name!r}: {why}\n")
+        print(f"The list: {report}")
+    except OSError as err:
+        print(f"Error: Unable to keep the list in {REFUSED_DIR}: {err}")
+
+
 def extract_backup(file_path):
     try:
         print(f"Extracting file: {file_path}")
@@ -53,6 +148,11 @@ def extract_backup(file_path):
         return True
     except tarfile.ReadError:
         print("Error: Unable to extract file.")
+        return False
+    # Hades: any other error of the extraction (no room left, a file that cannot be written) ends the restore as the one
+    # above does, not in a traceback that leaves the backup in place, to be restored again at every start
+    except READ_ERRORS as err:
+        print(f"Error: Unable to extract file: {err}")
         return False
 
 
@@ -98,6 +198,15 @@ def restore_backup():
     if backup_file_path and tarfile.is_tarfile(backup_file_path):
         print("RESTORE IN PROGRESS")
         print("Please do not reboot or turn off this device!")
+        # Hades: a backup that cannot be read through, or that has entries that a backup of LibreELEC never has, stops
+        # the restore before anything is changed
+        refused = refused_entries(backup_file_path)
+        if refused is None or refused:
+            if refused:
+                report_refused(backup_file_path, refused)
+            print("RESTORE ABORTED: nothing was changed.")
+            restore_end(backup_file_path, SLEEP_FAILURE)
+            return
         keep_settings_of_now(backup_file_path)
         # delete where the tarball will be extracted so only restore file contents will be present
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
@@ -115,6 +224,10 @@ def restore_backup():
         print("RESTORE ABORTED")
         sleep_timer = SLEEP_FAILURE
 
+    restore_end(backup_file_path, sleep_timer)
+
+
+def restore_end(backup_file_path, sleep_timer):
     print("Removing backup file to allow normal startup...")
     if backup_file_path and os.path.exists(backup_file_path):
         os.remove(backup_file_path)
