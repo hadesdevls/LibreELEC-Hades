@@ -768,8 +768,7 @@ int main(void)
   CHECK(!hades_seal_slot_move_ok(true, false));
   CHECK(!hades_seal_slot_move_ok(false, true));
   CHECK(!hades_seal_slot_move_ok(true, true));
-  // the lockdown of the seal: integrity; confidentiality with a key in the slot or with Secure Boot
-  // integrity and confidentiality, in every sealed start
+  // the lockdown of the seal: integrity and confidentiality, in every sealed start
   CHECK(hades_seal_lockdown_ok(true, true));
   CHECK(!hades_seal_lockdown_ok(true, false));
   CHECK(!hades_seal_lockdown_ok(false, true));
