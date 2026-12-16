@@ -2723,4 +2723,54 @@ stage_repeat() {
 }
 STAGES="$STAGES repeat"
 
+# (2.0) The frame rate that Kodi takes for interlaced video, and the refresh rate it then asks for, from real files
+# read as CDVDDemuxFFmpeg reads them, with an FFmpeg of the LibreELEC tree that has every decoder, demuxer, parser and
+# filter of bitstreams, as the image's: each file played with the rule of the rate before interlaced H.264 and MPEG-2
+# of a transport stream were looked at and with the tree's, and the rules of BlurayVc1Rate.h for each codec, container
+# and field order (m9/m9rate_test.cpp: the rates it must give in m9/m9_expect.h); its inputs, kept apart, in
+# inputs-m9.tsv; the steps of the tree that the test follows, in the source (m9/m9_src.py); and their mutants
+RG_FF_M9="--disable-programs --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample
+  --disable-encoders --disable-muxers --enable-muxer=matroska,mpegts --disable-hwaccels --disable-devices --disable-protocols
+  --enable-protocol=file --enable-gpl --enable-version3"
+ff_m9() { # echoes the prefix
+  # shellcheck disable=SC2086
+  rg_locked ff-m9 rg_ffmpeg "$RG_SHARED/ff-m9" $RG_FF_M9 > "$RG_SHARED/ff-m9.log" 2>&1 \
+    || { cat "$RG_SHARED/ff-m9.log" >&2; return 1; }
+  echo "$RG_SHARED/ff-m9/prefix"
+}
+inputs_m9() {
+  rg_inputs "$H/inputs-m9.tsv" "$IN/m9" > "$RG_W/logs/inputs-m9.log" 2>&1
+  local e=$?
+  cat "$RG_W/logs/inputs-m9.log"
+  return $e
+}
+eval "build_before_m9() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    m9rate) mkdir -p "$3" && { $RG_PY $H/m9/m9_kodi.py "$2" "$3/m9_kodi.h" &&
+              $CXX ${WERR:-} -Wshadow $SAN -I "$3" -I $H/m9 -I "$2/xbmc" -isystem "$FFM9/include" $H/m9/m9rate_test.cpp \
+                "$FFM9/lib/libavformat.a" "$FFM9/lib/libavcodec.a" "$FFM9/lib/libavutil.a" -lm -pthread -o "$3/t"; } \
+              > "$3/build.log" 2>&1 < /dev/null ;;
+    m9_src) mkdir -p "$3" && cp $H/m9/m9_src.py "$3/t" ;;
+    *) build_before_m9 "$@" ;;
+  esac
+}
+eval "run_before_m9() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    m9rate) rg_fresh "$3/made" && timeout 900 "$3/t" "$IN/m9" "$3/made" $(awk -F'\t' '$1 !~ /^#/ && NF >= 3 {print $3}' $H/inputs-m9.tsv) ;;
+    m9_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_m9 "$@" ;;
+  esac
+}
+stage_m9() {
+  inputs_m9 || rg_fail "an input of inputs-m9.tsv is missing"
+  FFM9=$(ff_m9) || rg_fail "the FFmpeg of m9rate_test not built"
+  check m9rate m9_src
+  grep -a -e '^FILE ' -e '^  before: ' -e '^  now: ' $RG_W/logs/m9rate.log || true
+  mutants m9rate m9_src
+  mutants_clean
+}
+STAGES="$STAGES m9"
+
 rg_main "$STAGES" "$@"

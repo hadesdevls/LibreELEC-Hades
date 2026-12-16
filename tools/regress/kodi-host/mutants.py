@@ -5886,3 +5886,79 @@ MUTANTS += [
     # the copy not deleted with the renderer's GL objects
     m('repeat-uninit-keeps', REPEAT_R, [('  m_repeatCopy.Release();\n', '')], {'repeat_src': 2}),
 ]
+
+# (2.0) The frame rate of interlaced H.264 and MPEG-2 of a transport stream: the rules of BlurayVc1Rate.h
+# (m9/m9rate_test.cpp: one FAIL line for each codec whose rule the mutant breaks, and for each file whose rates or
+# stream it changes: the first choice of a mode, the display and whether the rule changes the stream; the renderer is
+# configured as before either way) and where Kodi takes it, with the steps of the tree that the test follows, in the
+# source (m9/m9_src.py)
+M9H = 'xbmc/cores/VideoPlayer/DVDDemuxers/BlurayVc1Rate.h'
+M9RM = 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp'
+MUTANTS += [
+    # the rule before: VC-1 only (the two rules of H.264 and MPEG-2; the transport streams of both at twice the rate
+    # again, 100 and 119.88 Hz)
+    m('m9-vc1-only-before', M9H,
+      [('  if (codec == Codec::H264 || codec == Codec::MPEG2)\n    return !disc && transportStream && interlaced;\n', ''),
+       ('  return codec != Codec::OTHER;\n', '  return codec == Codec::VC1;\n')],
+      {'m9rate': 10}),
+    # a progressive stream looked at (no file here has a progressive stream at its field rate: the rules)
+    m('m9-progressive-looked', M9H,
+      [('    return !disc && transportStream && interlaced;\n', '    return !disc && transportStream;\n')],
+      {'m9rate': 2}),
+    # a disc's stream looked at
+    m('m9-disc-looked', M9H,
+      [('    return !disc && transportStream && interlaced;\n', '    return transportStream && interlaced;\n')],
+      {'m9rate': 2}),
+    # MPEG-2 not looked at (its rule; its transport stream at 119.88 Hz)
+    m('m9-mpeg2-not-looked', M9H,
+      [('  if (codec == Codec::H264 || codec == Codec::MPEG2)\n', '  if (codec == Codec::H264)\n')],
+      {'m9rate': 4}),
+    # the declared rate of H.264 and MPEG-2 not put back (their rules; both transport streams at twice the rate)
+    m('m9-declared-rate-not-kept', M9H,
+      [('  return codec != Codec::OTHER;\n', '  return codec == Codec::VC1;\n')],
+      {'m9rate': 8}),
+    # the declared rate of any codec put back
+    m('m9-any-declared-rate-kept', M9H, [('  return codec != Codec::OTHER;\n', '  return true;\n')], {'m9rate': 1}),
+    # VC-1 of a disc not looked at any more
+    m('m9-vc1-of-a-disc-not-looked', M9H,
+      [('    return disc || transportStream;\n', '    return transportStream;\n')],
+      {'m9rate': 1}),
+    # the second opening puts back the declared rate of VC-1 only (the rule before)
+    m('m9-declared-rate-put-back-for-vc1-before', DMX,
+      [('      if (KODI::BLURAYVC1::DeclaredRateKept(FieldRateCodecOf(cur->codec_id)) &&\n'
+        '          (cur->framerate.num == 0 || cur->framerate.den == 0))\n',
+        '      if (cur->codec_id == AV_CODEC_ID_VC1 && (cur->framerate.num == 0 || cur->framerate.den == 0))\n')],
+      {'m9_src': 2}),
+    # AddStream() looks at VC-1 only (the rule before)
+    m('m9-addstream-vc1-only-before', DMX,
+      [('        if (KODI::BLURAYVC1::Looked(fieldRateCodec, disc, transportStream,\n',
+        '        if (fieldRateCodec == KODI::BLURAYVC1::Codec::VC1 &&\n'
+        '            KODI::BLURAYVC1::Looked(fieldRateCodec, disc, transportStream,\n')],
+      {'m9_src': 2}),
+    # AddStream() tells Looked() that every stream is interlaced
+    m('m9-addstream-field-order-not-told', DMX,
+      [('                                    fieldOrder == AV_FIELD_TT || fieldOrder == AV_FIELD_BB ||\n'
+        '                                        fieldOrder == AV_FIELD_TB || fieldOrder == AV_FIELD_BT))\n',
+        '                                    true))\n')],
+      {'m9_src': 2}),
+    # MPEG-2 video not given its codec
+    m('m9-mpeg2-codec-not-given', DMX,
+      [('    case AV_CODEC_ID_MPEG2VIDEO:\n      return KODI::BLURAYVC1::Codec::MPEG2;\n', '')],
+      {'m9_src': 2}),
+    # the steps that the test follows: the second opening without the parameters of the analysis, the soft telecine
+    # looked for in a transport stream, the rate of an interlaced stream not doubled for the mode, 29.97 not
+    # configured as 59.94, a mode at the configured rate kept instead of one at twice it
+    m('m9-second-opening-not-put-back', DMX, [('  RestoreProbedStreamParameters();\n', '')], {'m9_src': 2}),
+    m('m9-soft-telecine-in-a-transport-stream', DMX,
+      [('m_pInput->IsRealtime() || m_checkTransportStream || !m_prefetched.empty())',
+        'm_pInput->IsRealtime() || !m_prefetched.empty())')],
+      {'m9_src': 2}),
+    m('m9-player-does-not-double', VPL,
+      [('(hint.fpsrate * (hint.interlaced ? 2 : 1)));', 'hint.fpsrate);')], {'m9_src': 2}),
+    m('m9-renderer-not-configured-for-59.94', VPV,
+      [('    else if (MathUtils::FloatEquals(config_framerate, 29.97, 0.02))\n      config_framerate = 59.94;\n', '')],
+      {'m9_src': 2}),
+    m('m9-mode-at-the-rate-kept', M9RM,
+      [('MathUtils::FloatEquals(now.fRefreshRate, fps * 2, 0.01f))', 'MathUtils::FloatEquals(now.fRefreshRate, fps, 0.01f))')],
+      {'m9_src': 2}),
+]
