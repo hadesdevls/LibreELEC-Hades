@@ -19,7 +19,7 @@ LABEL="harddisk"
 # Hades: a disk that goes has both services stopped (the one that is not running, at no cost), without asking
 # what kind of disk it was: by then the place it hung from may be gone as well (a dock taken away together
 # with its USB controller), and a disk on USB would be taken for an internal one.
-ACTION=="remove", RUN+="/usr/bin/systemctl stop udevil-mount@/dev/%k.service", RUN+="/usr/bin/systemctl stop udevil-mount-ro@/dev/%k.service", GOTO="exit"
+ACTION=="remove", RUN+="/usr/bin/systemctl stop udevil-mount@/dev/%k.service", RUN+="/usr/bin/systemctl stop udevil-mount-ro@/dev/%k.service", RUN+="/usr/bin/systemctl stop udevil-mount-write@/dev/%k.service", GOTO="exit"
 # Hades: internal disks (NVMe, SATA/SCSI that are neither on USB nor removable, eMMC) are
 # mounted read-only
 KERNEL=="nvme*", ENV{HADES_INTERNAL}="1"
@@ -44,12 +44,19 @@ LABEL="internal"
 TEST=="/dev/.hades_other_disks_hidden", GOTO="exit"
 # Hades: the partitions that the user keeps hidden while the internal disks are shown (LibreELEC settings >
 # System > Internal disks) are not mounted. /usr/lib/libreelec/internal-partitions answers "mount" only for a
-# partition that is to be shown; any other answer, and a program that fails, leaves it unmounted. It is asked
-# here and nowhere else: never for a disk on USB or a removable one, nor where the mark above has been left.
+# partition that is to be shown, and "write" for one that the user gave write access there, at a start made
+# by that setting; any other answer, and a program that fails, leaves it unmounted. It is asked here and
+# nowhere else: never for a disk on USB or a removable one, nor where the mark above has been left.
 ACTION=="add", PROGRAM="/usr/lib/libreelec/internal-partitions decide", RESULT=="mount", GOTO="internal_shown"
+ACTION=="add", RESULT=="write", GOTO="internal_write"
 GOTO="exit"
 LABEL="internal_shown"
 ACTION=="add", PROGRAM="/usr/bin/sh -c '/usr/bin/grep -E ^/dev/%k\  /proc/mounts || true'", RESULT=="", RUN+="/usr/bin/systemctl restart udevil-mount-ro@/dev/%k.service"
+GOTO="exit"
+# Hades: with write access, after the checks of /usr/lib/udevil/internal-mount, which mounts it read-only
+# where they fail
+LABEL="internal_write"
+ACTION=="add", PROGRAM="/usr/bin/sh -c '/usr/bin/grep -E ^/dev/%k\  /proc/mounts || true'", RESULT=="", RUN+="/usr/bin/systemctl restart udevil-mount-write@/dev/%k.service"
 GOTO="exit"
 
 # mount or umount for opticals

@@ -59,6 +59,28 @@ set_service_option() {
   fi
 }
 
+# Hades: whether a folder under /media is the mount of a partition of an internal disk (a device that
+# 95-udevil-mount.rules marked HADES_INTERNAL), or of a device that udev cannot tell about. Without a
+# password (SAMBA_SECURE="false": anyone on the network, as root) such a share is read-only: write access
+# to an internal partition (LibreELEC settings > System > Internal disks) is shared only where Samba asks
+# for a password. A folder that is not the mount of a block device (a network share, a folder of its own)
+# is not one. The device is told by the number that the folder's file system has, not by its name: the
+# number in hex that "stat -t" prints ninth from the end (busybox has no "stat -c" here, and the name of
+# the folder, which comes first, may have spaces).
+internal_drive() {
+  local dev maj min props
+  dev=$(stat -L -t -- "$1" 2>/dev/null | awk 'END { if (NF >= 15) print $(NF - 8) }')
+  case "${dev}" in
+    ''|*[!0-9a-f]*) return 0 ;;
+  esac
+  dev=$((0x${dev}))
+  maj=$(( (dev >> 8) & 0xfff ))
+  min=$(( (dev & 0xff) | ((dev >> 12) & 0xfff00) ))
+  [ -e "/sys/dev/block/${maj}:${min}" ] || return 1
+  props=$(udevadm info --query=property --path="/sys/dev/block/${maj}:${min}" 2>/dev/null) || return 0
+  printf '%s\n' "${props}" | grep -qx 'HADES_INTERNAL=1'
+}
+
 # Hades: Samba stays off until the user enables it
 if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; then
 
@@ -123,8 +145,12 @@ if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; th
             path="${SMB_DIR}/media/${share}"
             ;;
         esac
-        printf '[%s]\n  path = %s\n  available = yes\n  browseable = yes\n  public = yes\n  writeable = yes\n\n' \
-          "${share}" "${path}" >> ${SMB_TMP}
+        writeable=yes
+        if [ "${SAMBA_SECURE}" = "false" ] && internal_drive "${dir}"; then
+          writeable=no
+        fi
+        printf '[%s]\n  path = %s\n  available = yes\n  browseable = yes\n  public = yes\n  writeable = %s\n\n' \
+          "${share}" "${path}" "${writeable}" >> ${SMB_TMP}
       fi
     done
   fi

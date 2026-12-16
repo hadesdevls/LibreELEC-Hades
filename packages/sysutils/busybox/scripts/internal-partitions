@@ -3,47 +3,68 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026-present Hades
 
-# Hades: which internal partitions are shown while the internal disks are shown.
+# Hades: which internal partitions are shown while the internal disks are shown, and which of them with write
+# access.
 #
 # With the setting "show the internal disks (read-only)" on (internal-disks), 95-udevil-mount.rules mounts
 # every partition of an internal disk that has a file system, read-only. With this, some of them can be kept
-# out of that: before the rule mounts one it runs "decide", and it mounts it only when the answer is "mount".
-# What goes for each partition is in $LIST, which the settings add-on writes with "save":
+# out of that, and some given write access: before the rule mounts one it runs "decide", and it mounts it
+# read-only when the answer is "mount", with write access when it is "write", and not at all otherwise. What
+# goes for each partition is in $LIST, which the settings add-on writes with "save":
 #
-#   others shown|hidden                        for a partition that is not on the list
-#   shown|hidden wwn=W serial=S part=P desc=D  one partition. W and S are the WWN and the serial number of its
-#                                              disk as udev gives them (ID_WWN, ID_SERIAL; one of the two may
-#                                              be empty), P is its identifier in the partition table
-#                                              (ID_PART_ENTRY_UUID, of GPT or of MBR), or "whole" for a file
-#                                              system on a whole disk, and D is what the settings show of it
+#   others shown|hidden                                 for a partition that is not on the list
+#   shown|hidden|writable wwn=W serial=S part=P desc=D  one partition. W and S are the WWN and the serial
+#                                              number of its disk as udev gives them (ID_WWN, ID_SERIAL; one
+#                                              of the two may be empty), P is its identifier in the partition
+#                                              table (ID_PART_ENTRY_UUID, of GPT or of MBR), or "whole" for a
+#                                              file system on a whole disk, and D is what the settings show of
+#                                              it. "writable": shown, with write access
 #
 # Every value is written with the bytes other than letters, digits and . _ : - as %XX (an NVMe disk has spaces
 # in its ID_SERIAL). A partition is told by the three together, never by the name of its device (sda1), which
 # can change from one start to the next. One whose disk has neither a WWN nor a serial number, or that has no
-# identifier, cannot be told apart from others: it goes by "others". Two lines for one partition that do not
-# say the same keep it hidden.
+# identifier, cannot be told apart from others: it goes by "others", which is never given write access. Two
+# lines for one partition that do not say the same go by the one that allows less: hidden, then shown.
 #
-# All this can do is take a partition away from what the rule mounts: it never mounts anything, it is never
-# asked about a disk on USB or a removable one, and with the setting off it is not asked at all (the boot
-# menus and the kernel keep the internal disks away: internal-disks, the init). Wherever it cannot answer
-# "mount" for certain (the list damaged or unreadable, this script missing or failing) the rule mounts
-# nothing internal, and the kernel log says why. It does not hide a disk: a partition that is not mounted is
-# still there, and a program that runs with full rights can read it.
+# Write access is given only to a partition named on the list as "writable", only where its file system is
+# one that can be checked before it is mounted (NTFS, exFAT, FAT, ext2, ext3, ext4: WRITE_KINDS) and it is
+# not a partition that the firmware or Windows keep for themselves (the EFI system partition, Windows
+# recovery, Microsoft reserved), and only at a start that the setting made: one whose boot menus start the
+# entry that shows the internal disks by themselves ("internal-disks status" says "on"). Choosing that entry in
+# the menu, with the setting off, mounts no partition with write access, as its name says. Anywhere else
+# "decide" answers "mount" for it. The rule hands a partition that is to be written to to
+# /usr/lib/udevil/internal-mount, which asks "decide" again and checks the file system before it mounts it.
+# A version of this script from before "writable" takes a list with it for damaged, and mounts nothing
+# internal.
+#
+# All this can do is take a partition away from what the rule mounts, or let the rule mount one with write
+# access: it never mounts anything, it is never asked about a disk on USB or a removable one, and with the
+# setting off it is not asked at all (the boot menus and the kernel keep the internal disks away:
+# internal-disks, the init). Wherever it cannot answer "mount" for certain (the list damaged or unreadable,
+# this script missing or failing) the rule mounts nothing internal, and the kernel log says why. It does not
+# hide a disk: a partition that is not mounted is still there, and a program that runs with full rights can
+# read it.
 #
 # Usage:
 #   internal-partitions decide  for udev: what goes for the device of the event, from its environment
-#                               (DEVNAME, DEVTYPE, ID_WWN, ID_SERIAL, ID_PART_ENTRY_UUID). Prints "mount" or
-#                               "keep"; a partition that is kept is told in the kernel log ("hades-disks: ...")
+#                               (DEVNAME, DEVTYPE, ID_WWN, ID_SERIAL, ID_PART_ENTRY_UUID, ID_FS_TYPE,
+#                               ID_PART_ENTRY_TYPE). Prints "mount", "write" or "keep"; a partition that is
+#                               kept, or shown read-only although the list gives it write access, is told in
+#                               the kernel log ("hades-disks: ...")
 #   internal-partitions list    for the settings: "start shows|hides" (whether this start shows the internal
 #                               disks), "list none|ok|damaged N" (N: the first line that cannot be read),
 #                               "others shown|hidden" (what goes for them now), then "here STATE id=yes|no
-#                               wwn= serial= part= dev= size= type= label= model= short= number=" for each
-#                               internal partition of this start that the rule would mount, and "gone STATE
-#                               wwn= serial= part= desc=" for each one of the list that is not here (values
-#                               written as in the list; label is udev's ID_FS_LABEL_ENC, size is in bytes)
+#                               wwn= serial= part= dev= size= type= label= model= short= number= write=yes|no"
+#                               for each internal partition of this start that the rule would mount (write:
+#                               whether it can be given write access), and "gone STATE wwn= serial= part=
+#                               desc=" for each one of the list that is not here (values written as in the
+#                               list; label is udev's ID_FS_LABEL_ENC, size is in bytes)
+#   internal-partitions writable  for the settings: "yes" when the list can be read and gives a partition write
+#                               access, else "no"
 #   internal-partitions save    for the settings: the new list on standard input ("others" and the lines of
 #                               the partitions, nothing else), checked and written whole. Where it hides
-#                               nothing, the list is taken away: that is what a system without one does
+#                               nothing and gives nothing write access, the list is taken away: that is what a
+#                               system without one does
 # Exit status: 0 done; 1 wrong usage; 2 (save) what came in is not a list that this reads, and nothing was
 # written; 3 (save) the list could not be written, and it is as it was, or it could not be told for certain
 # that it is as asked ("list" tells); 4 (list) what udev knows of the devices could not be read
@@ -69,6 +90,7 @@ MARK=/dev/.hades_other_disks_hidden
 STATE=/dev/.hades_internal_disks
 SYSBLOCK=/sys/class/block
 UDEVADM=/usr/bin/udevadm
+INTERNAL_DISKS=/usr/lib/libreelec/internal-disks
 RUNDIR=/run
 # (how many partitions a list may name, how long a line of it may be, and how much "save" reads)
 MAX=512
@@ -77,12 +99,27 @@ INMAX=1048576
 
 # One program for the four uses (MODE), so that the list is read and a device is told by the same lines:
 #   check   the file given: prints "ok", or "damaged N" for the first line N that is not of a known kind
-#           (INPUT=1: it is the input of "save", which has no comments or empty lines)
-#   decide  the list given, for the device of the event (its values from ENVIRON): "mount", "keep hidden",
-#           "keep others" (and "unknown" when it cannot be told apart), or "damaged N"
+#           (INPUT=1: it is the input of "save", which has no comments or empty lines); WRITABLE=1: "ok
+#           writable" where it gives a partition write access
+#   decide  the list given, for the device of the event (its values from ENVIRON): "mount", "write", "mount
+#           kind" (write access for a file system or a partition that cannot have it), "keep hidden", "keep
+#           others" (and "unknown" when it cannot be told apart), or "damaged N"
 #   list    the list (when HASLIST=1) and then udev's database: the lines "here" and "gone" of "list"
 PROG='
-BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i }
+BEGIN {
+  for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
+  # (of two lines for one partition, the one that allows less goes)
+  rank["hidden"] = 3; rank["shown"] = 2; rank["writable"] = 1
+}
+# whether a file system can be given write access: one of WRITE_KINDS, and not on a partition that the
+# firmware or Windows keep for themselves, by its GPT type (EFI system, Windows recovery, Microsoft reserved)
+# or its MBR type (EFI system, hidden recovery)
+function writable_kind(fstype, ptype) {
+  if (fstype !~ /^(ntfs|exfat|vfat|ext2|ext3|ext4)$/) return 0
+  ptype = tolower(ptype)
+  if (ptype ~ /^(c12a7328-f81f-11d2-ba4b-00a0c93ec93b|de94bba4-06d1-4d40-a16a-bfd50179d6ac|e3c9e316-0b5c-4db8-817d-f92df00215ae|0xef|0x27)$/) return 0
+  return 1
+}
 # a value as the list has it: the bytes other than letters, digits and . _ : - as %XX
 function enc(v,    o, i, c) {
   o = ""
@@ -108,12 +145,14 @@ function keyof(wwn, serial, type, part) {
   tellable = (kp != "" && (kw != "" || ks != ""))
   return kw " " ks " " kp
 }
-# what goes for a key: shown or hidden (FORCE: what goes for all, in "list" without a list that can be read)
+# what goes for a key: shown, writable or hidden (FORCE: what goes for all, in "list" without a list that can
+# be read)
 function verdict(k, t) {
   if (FORCE != "") return FORCE
   if (damaged) return "hidden"
   if (t && (k in hid)) return "hidden"
   if (t && (k in sho)) return "shown"
+  if (t && (k in wri)) return "writable"
   return others
 }
 # a line of a list
@@ -125,14 +164,14 @@ function listline() {
     else others = $2
     return
   }
-  if ($1 == "shown" || $1 == "hidden") {
+  if ($1 == "shown" || $1 == "hidden" || $1 == "writable") {
     w = field($2, "wwn"); s = field($3, "serial"); p = field($4, "part"); d = field($5, "desc")
     if (NF != 5 || w == "\001" || s == "\001" || p == "\001" || d == "\001" || (w == "" && s == "") || p == "") { bad(); return }
     if (++n > MAX) { bad(); return }
     k = w " " s " " p
-    if ($1 == "hidden") hid[k] = 1; else sho[k] = 1
-    if (!(k in seen)) { seen[k] = 1; order[++norder] = k }
-    if (!(k in line) || $1 == "hidden") line[k] = $0
+    if ($1 == "hidden") hid[k] = 1; else if ($1 == "shown") sho[k] = 1; else { wri[k] = 1; nwri++ }
+    if (!(k in seen)) { seen[k] = 1; order[++norder] = k; state[k] = $1; line[k] = $0 }
+    else if (rank[$1] > rank[state[k]]) { state[k] = $1; line[k] = $0 }
     return
   }
   bad()
@@ -151,9 +190,10 @@ function device(    k, sz, l) {
     sz = 0
     if ((getline l < (SYSBLOCK "/" name "/size")) > 0 && l ~ /^[0-9]+$/) sz = l * 512
     close(SYSBLOCK "/" name "/size")
-    printf "here %s id=%s wwn=%s serial=%s part=%s dev=%s size=%.0f type=%s label=%s model=%s short=%s number=%s\n",
+    printf "here %s id=%s wwn=%s serial=%s part=%s dev=%s size=%.0f type=%s label=%s model=%s short=%s number=%s write=%s\n",
       verdict(k, tellable), tellable ? "yes" : "no", kw, ks, kp, enc(name), sz, enc(e["ID_FS_TYPE"]),
-      enc(e["ID_FS_LABEL_ENC"]), enc(e["ID_MODEL"]), enc(e["ID_SERIAL_SHORT"]), enc(e["ID_PART_ENTRY_NUMBER"])
+      enc(e["ID_FS_LABEL_ENC"]), enc(e["ID_MODEL"]), enc(e["ID_SERIAL_SHORT"]), enc(e["ID_PART_ENTRY_NUMBER"]),
+      (tellable && writable_kind(e["ID_FS_TYPE"], e["ID_PART_ENTRY_TYPE"])) ? "yes" : "no"
   }
   name = ""
   split("", e)
@@ -171,13 +211,14 @@ MODE == "list" && FILENAME == DB {
 END {
   if (MODE == "check") {
     endlist()
-    print damaged ? "damaged " damaged : "ok"
+    print damaged ? "damaged " damaged : (WRITABLE && nwri ? "ok writable" : "ok")
   } else if (MODE == "decide") {
     endlist()
     if (damaged) { print "damaged " damaged; exit }
     k = keyof(ENVIRON["ID_WWN"], ENVIRON["ID_SERIAL"], ENVIRON["DEVTYPE"], ENVIRON["ID_PART_ENTRY_UUID"])
     v = verdict(k, tellable)
-    if (v == "shown") print "mount"
+    if (v == "writable") print (writable_kind(ENVIRON["ID_FS_TYPE"], ENVIRON["ID_PART_ENTRY_TYPE"]) ? "write" : "mount kind")
+    else if (v == "shown") print "mount"
     else if (tellable && (k in hid)) print "keep hidden"
     else print "keep others" (tellable ? "" : " unknown")
   } else if (MODE == "list") {
@@ -215,6 +256,15 @@ has_list() {
   [ -e "$LIST" ] || [ -L "$LIST" ]
 }
 
+# Whether this start was made by the setting that shows the internal disks: the boot menus start the entry
+# that shows them by themselves ("on", also "on libreelec-menu"). Anything else, or no answer, is "no"
+setting_on() {
+  local s
+  [ -x "$INTERNAL_DISKS" ] || return 1
+  s=$("$INTERNAL_DISKS" status 2>/dev/null) || return 1
+  [ "${s%% *}" = on ]
+}
+
 # Whether the list is a file that can be read at all: a file of its own (not a link, not a folder or a device)
 # of at most what "save" takes
 list_readable() {
@@ -242,6 +292,20 @@ do_decide() {
   fi
   case "$r" in
     mount)
+      echo mount
+      exit 0
+      ;;
+    write)
+      if setting_on; then
+        echo write
+      else
+        log_kmsg "$dev is mounted read-only: $LIST gives it write access, but this start was not made by the setting that shows the internal disks (its entry was chosen in the boot menu, or the two boot menus do not both start it)"
+        echo mount
+      fi
+      exit 0
+      ;;
+    "mount kind")
+      log_kmsg "$dev is mounted read-only: $LIST gives it write access, but it is not one of the file systems that can have it (NTFS, exFAT, FAT, ext2, ext3, ext4) or it is a partition that the firmware or Windows keep for themselves"
       echo mount
       exit 0
       ;;
@@ -304,6 +368,15 @@ do_list() {
   exit 0
 }
 
+do_writable() {
+  local r=""
+  if has_list && list_readable; then
+    r=$(awk -v MODE=check -v WRITABLE=1 -v LINE=$LINE -v MAX=$MAX -v INPUT=0 "$PROG" "$LIST" 2>/dev/null)
+  fi
+  if [ "$r" = "ok writable" ]; then echo yes; else echo no; fi
+  exit 0
+}
+
 # Whether two files have the same content
 same() {
   local a b
@@ -327,8 +400,8 @@ do_save() {
     sleep 1
   done
   trap 'rmdir "$RUNDIR/internal-partitions.lock" 2>/dev/null; leave' EXIT
-  # (a list that hides nothing says what no list says: it is taken away)
-  if grep -qx 'others shown' "$W/in" && ! grep -q '^hidden ' "$W/in"; then
+  # (a list that hides nothing and gives nothing write access says what no list says: it is taken away)
+  if grep -qx 'others shown' "$W/in" && ! grep -q -e '^hidden ' -e '^writable ' "$W/in"; then
     has_list || exit 0
     rm -f "$LIST" 2>/dev/null
     sync "$dir" 2>/dev/null
@@ -336,9 +409,10 @@ do_save() {
     exit 0
   fi
   {
-    echo "# The internal partitions that are shown while the internal disks are shown (LibreELEC settings > System"
-    echo "# > Internal disks). Written by /usr/lib/libreelec/internal-partitions, which reads it before each"
-    echo "# internal partition is mounted; a line that it cannot read keeps them all unmounted."
+    echo "# The internal partitions that are shown while the internal disks are shown, and the ones with write"
+    echo "# access (LibreELEC settings > System > Internal disks). Written by /usr/lib/libreelec/internal-partitions,"
+    echo "# which reads it before each internal partition is mounted; a line that it cannot read keeps them all"
+    echo "# unmounted."
     cat "$W/in"
   } > "$W/list" || exit 3
   mkdir -p "$dir" 2>/dev/null
@@ -357,8 +431,9 @@ if [ $# -eq 1 ]; then
   case "$1" in
     decide) do_decide ;;
     list) do_list ;;
+    writable) do_writable ;;
     save) do_save ;;
   esac
 fi
-echo "usage: internal-partitions decide|list|save" >&2
+echo "usage: internal-partitions decide|list|writable|save" >&2
 exit 1

@@ -5,7 +5,9 @@
 
 # Hades: mounts a partition of an internal disk for 95-udevil-mount.rules, through udevil, as its services ask.
 #
-#   internal-mount ro /dev/NAME   read-only, and nothing is written to the partition (udevil-mount-ro@)
+#   internal-mount ro /dev/NAME      read-only, and nothing is written to the partition (udevil-mount-ro@)
+#   internal-mount write /dev/NAME   with write access, if the checks below allow it, else read-only as above
+#                                    (udevil-mount-write@)
 #
 # Read-only is meant for the partition, not only for the file system: a file system mounted "ro" can still be
 # written to by its own driver. ext3 and ext4 replay their journal when it is not empty ("write access will be
@@ -21,6 +23,32 @@
 # made read-only keeps from writing as well (a file system that needs its journal replayed is then not
 # mounted).
 #
+# Write access is for a partition that /usr/lib/libreelec/internal-partitions gives it (the user chose it in
+# LibreELEC settings > System > Internal disks): it is asked again here, with what udev knows of the device.
+# Then the file system is read, without writing, for what says that the system it belongs to did not close it
+# or that it has errors, and with any of them it is mounted read-only:
+#   NTFS   $Volume marked dirty, modified by chkdsk or with a flag that the kernel's driver does not write with
+#          (VOLUME_MUST_MOUNT_RO_MASK); a $LogFile whose restart page is not of version 1.1, or that has a log
+#          client in use without the flag that says that the volume is clean (Windows lost power or crashed:
+#          the journal holds changes that Windows has yet to apply, which a mount with write access would throw
+#          away). A hibernated Windows (also a shut-down with Fast Startup) is left to the driver, which
+#          always mounts it read-only
+#   exFAT  VolumeFlags: VolumeDirty or MediaFailure
+#   FAT    the dirty bit of the boot sector, and on FAT16 and FAT32 the bits of the second entry of the FAT that
+#          say that it was not shut down cleanly or that it had an error
+#   ext2, ext3, ext4  errors recorded (EXT4_ERROR_FS), or a file system without a journal that was not
+#          unmounted cleanly; and a swap partition of any disk with the signature of a hibernated Linux, whose
+#          file systems this cannot tell apart from the others (a journal that is only to be replayed is
+#          replayed by the mount, as on any Linux)
+# Only then is the partition made writable again (in case an earlier mount made it read-only) and mounted with
+# "rw,errors=remount-ro", so that an error that its driver finds later makes it read-only instead of going on.
+# The driver may still mount it read-only (a hibernated Windows, the dirty flag of NTFS), and that is read back
+# from the kernel. A partition that ends up read-only is told in the kernel log and in $MARKS, where the settings
+# add-on finds it to tell the user why: windows (NTFS that Windows did not close), errors (not closed or has
+# errors), linux (a hibernated Linux) or other (it could not be read, udevil or its driver refused, see the
+# kernel log). Nothing here ever writes to a partition: what it reads it reads through the device, opened
+# read-only.
+#
 # Run by systemd, as root. Exit status: that of udevil, or 1 when nothing was mounted for another reason (the
 # kernel log says why: "hades-disks: ..."), or 2 for a wrong usage.
 
@@ -34,7 +62,11 @@ import sys
 
 UDEVIL = '/usr/bin/udevil'
 UDEVADM = '/usr/bin/udevadm'
+INTERNAL_PARTITIONS = '/usr/lib/libreelec/internal-partitions'
 KMSG = '/dev/kmsg'
+MOUNTINFO = '/proc/self/mountinfo'
+SYSBLOCK = '/sys/class/block'
+MARKS = '/run/hades/internal-read-only'
 ENV = {'PATH': '/usr/bin:/usr/sbin', 'LC_ALL': 'C'}
 
 # The devices that 95-udevil-mount.rules mounts as internal: a partition of a disk, or a disk, of these kinds
@@ -51,6 +83,16 @@ NO_REPLAY = {
     'xfs': ['norecovery'],
     'btrfs': ['rescue=nologreplay'],
 }
+
+# The file systems that can be given write access: the ones checked below (internal-partitions has the same)
+WRITE_KINDS = ('ntfs', 'exfat', 'vfat', 'ext2', 'ext3', 'ext4')
+
+# What udev passes to internal-partitions decide
+DECIDE_KEYS = ('DEVNAME', 'DEVTYPE', 'ID_WWN', 'ID_SERIAL', 'ID_PART_ENTRY_UUID', 'ID_FS_TYPE', 'ID_PART_ENTRY_TYPE')
+
+
+class Unreadable(Exception):
+    pass
 
 
 def kmsg(text):
@@ -126,9 +168,396 @@ def mount_read_only(dev, fstype):
     return status
 
 
+# --- reading a file system without writing to it -------------------------------------------------------------
+
+def read_at(fd, offset, size):
+    data = os.pread(fd, size, offset)
+    if len(data) != size:
+        raise Unreadable(f'{size} bytes at {offset} could not be read')
+    return data
+
+
+def u16(b, o):
+    return struct.unpack_from('<H', b, o)[0]
+
+
+def u32(b, o):
+    return struct.unpack_from('<I', b, o)[0]
+
+
+def u64(b, o):
+    return struct.unpack_from('<Q', b, o)[0]
+
+
+def power_of_two(n, low, high):
+    return low <= n <= high and n & (n - 1) == 0
+
+
+def mst_fixup(raw, magic):
+    '''A record protected by an update sequence array (NTFS), checked and with its protected bytes put back.'''
+    if raw[:4] not in magic:
+        raise Unreadable(f'a record is not {b"/".join(magic).decode()}')
+    usa_ofs, usa_count = u16(raw, 4), u16(raw, 6)
+    if usa_count != 1 + len(raw) // 512 or usa_ofs < 8 or usa_ofs + 2 * usa_count > 510:
+        raise Unreadable('a record has an update sequence array that does not fit it')
+    fixed = bytearray(raw)
+    usn = raw[usa_ofs:usa_ofs + 2]
+    for i in range(1, usa_count):
+        end = i * 512
+        if raw[end - 2:end] != usn:
+            raise Unreadable('a record was not written whole (its update sequence does not match)')
+        fixed[end - 2:end] = raw[usa_ofs + 2 * i:usa_ofs + 2 * i + 2]
+    return bytes(fixed)
+
+
+def ntfs_attributes(rec):
+    '''The attributes of a FILE record: (type, bytes of the attribute).'''
+    p, used = u16(rec, 0x14), min(u32(rec, 0x18), len(rec))
+    while p + 8 <= used:
+        kind = u32(rec, p)
+        if kind == 0xFFFFFFFF:
+            return
+        size = u32(rec, p + 4)
+        if size < 0x18 or size % 8 or p + size > used:
+            raise Unreadable('a record has an attribute that does not fit it')
+        yield kind, rec[p:p + size]
+        p += size
+    raise Unreadable('a record has no end of its attributes')
+
+
+def ntfs_runs(attr):
+    '''The runs of a non-resident attribute: (first cluster in it, cluster on the volume or None, count).'''
+    p, vcn, lcn, runs = u16(attr, 0x20), 0, 0, []
+    while p < len(attr) and attr[p]:
+        head = attr[p]
+        ls, os_ = head & 0x0F, head >> 4
+        p += 1
+        if not 1 <= ls <= 8 or os_ > 8 or p + ls + os_ > len(attr):
+            raise Unreadable('a run list cannot be read')
+        count = int.from_bytes(attr[p:p + ls], 'little')
+        p += ls
+        if os_:
+            lcn += int.from_bytes(attr[p:p + os_], 'little', signed=True)
+            if lcn < 0:
+                raise Unreadable('a run list points before the volume')
+            runs.append((vcn, lcn, count))
+        else:
+            runs.append((vcn, None, count))
+        p += os_
+        vcn += count
+    return runs
+
+
+def ntfs_data(rec):
+    '''The runs and the size of the unnamed $DATA of a record, which must start in it.'''
+    for kind, attr in ntfs_attributes(rec):
+        if kind == 0x80 and attr[9] == 0:
+            if attr[8] != 1 or u64(attr, 0x10) != 0:
+                raise Unreadable('a $DATA that is not non-resident from its start')
+            return ntfs_runs(attr), u64(attr, 0x30)
+    raise Unreadable('a record has no $DATA')
+
+
+def mapped_read(fd, runs, cluster, offset, size):
+    '''size bytes from offset of the data that the runs map.'''
+    out = b''
+    while size > 0:
+        for vcn, lcn, count in runs:
+            start, end = vcn * cluster, (vcn + count) * cluster
+            if start <= offset < end:
+                n = min(size, end - offset)
+                out += bytes(n) if lcn is None else read_at(fd, lcn * cluster + offset - start, n)
+                offset += n
+                size -= n
+                break
+        else:
+            raise Unreadable('a read goes past the data that a run list maps')
+    return out
+
+
+def ntfs_restart_page(read, pos, size):
+    '''A restart page of $LogFile at pos: None where it cannot be one, else (LSN, clean, version).'''
+    head = read(pos, 0x1E)
+    if head[:4] not in (b'RSTR', b'CHKD'):
+        return None
+    sps, lps = u32(head, 0x10), u32(head, 0x14)
+    minor, major = struct.unpack_from('<hh', head, 0x1A)
+    if not power_of_two(sps, 512, 65536) or not power_of_two(lps, 512, 65536) or (pos and pos != sps) or \
+            pos + sps > size:
+        return None
+    if (major, minor) != (1, 1):
+        return (0, False, f'{major}.{minor}')
+    page = read(pos, sps)
+    if page[:4] == b'RSTR' or u16(page, 6):
+        try:
+            page = mst_fixup(page, (b'RSTR', b'CHKD'))
+        except Unreadable:
+            return None
+    ra = u16(page, 0x18)
+    if ra % 8 or ra + 0x30 > sps:
+        return None
+    lsn = u64(page, ra) if page[:4] == b'RSTR' else u64(page, 8)
+    in_use, flags = u16(page, ra + 0x0C), u16(page, ra + 0x0E)
+    return (lsn, in_use == 0xFFFF or bool(flags & 0x0002), '1.1')
+
+
+def check_ntfs(fd):
+    boot = read_at(fd, 0, 512)
+    if boot[3:11] != b'NTFS    ':
+        raise Unreadable('no NTFS boot sector')
+    sector = u16(boot, 0x0B)
+    spc = boot[0x0D] if boot[0x0D] <= 0x80 else 1 << (256 - boot[0x0D])
+    cluster = sector * spc
+    per_record = struct.unpack_from('<b', boot, 0x40)[0]
+    record = per_record * cluster if per_record > 0 else 1 << -per_record
+    if not power_of_two(sector, 256, 4096) or not power_of_two(cluster, 512, 1 << 21) or \
+            not power_of_two(record, 512, 65536):
+        raise Unreadable('an NTFS boot sector with sizes that do not hold together')
+    mft = mst_fixup(read_at(fd, u64(boot, 0x30) * cluster, record), (b'FILE',))
+    mft_runs, _ = ntfs_data(mft)
+
+    def mft_record(n):
+        return mst_fixup(mapped_read(fd, mft_runs, cluster, n * record, record), (b'FILE',))
+
+    for kind, attr in ntfs_attributes(mft_record(3)):
+        if kind == 0x70:
+            if attr[8] != 0 or u32(attr, 0x10) < 12:
+                raise Unreadable('$Volume has no volume information')
+            flags = u16(attr, u16(attr, 0x14) + 0x0A)
+            break
+    else:
+        raise Unreadable('$Volume has no volume information')
+    if flags & 0x0001:
+        return 'windows', 'the volume is marked dirty'
+    if flags & 0x8000:
+        return 'windows', 'the volume was modified by chkdsk'
+    if flags & 0xC027 or flags & ~0xC03F:
+        return 'windows', f'the volume has flags 0x{flags:04x}'
+
+    log_runs, log_size = ntfs_data(mft_record(2))
+
+    def log_read(offset, size):
+        return mapped_read(fd, log_runs, cluster, offset, size)
+
+    # (the restart pages are looked for where the kernel looks for them: at 0, then at each power of two from
+    # 512, while what is there is not a log record page and the log has not ended)
+    pages, empty, pos = [], True, 0
+    while pos < log_size:
+        magic = log_read(pos, 4)
+        if magic != b'\xff\xff\xff\xff':
+            empty = False
+        elif not empty:
+            break
+        if magic == b'RCRD':
+            break
+        page = ntfs_restart_page(log_read, pos, log_size)
+        if page is not None:
+            if page[2] != '1.1':
+                return 'windows', f'its $LogFile is of version {page[2]}'
+            pages.append(page)
+            if pos:
+                break
+        pos = pos * 2 if pos else 512
+    if empty:
+        return None
+    if not pages:
+        return 'windows', 'its $LogFile has no restart page that can be read'
+    lsn, clean, _ = max(pages, key=lambda page: page[0])
+    if not clean:
+        return 'windows', 'its $LogFile was not closed cleanly'
+    return None
+
+
+def check_exfat(fd):
+    boot = read_at(fd, 0, 512)
+    if boot[3:11] != b'EXFAT   ':
+        raise Unreadable('no exFAT boot sector')
+    flags = u16(boot, 106)
+    if flags & 0x0002:
+        return 'errors', 'it is marked dirty'
+    if flags & 0x0004:
+        return 'errors', 'it is marked as having had a media failure'
+    return None
+
+
+def check_fat(fd):
+    boot = read_at(fd, 0, 512)
+    sector, spc, reserved, fats = u16(boot, 0x0B), boot[0x0D], u16(boot, 0x0E), boot[0x10]
+    root_entries, fat_size, total = u16(boot, 0x11), u16(boot, 0x16) or u32(boot, 0x24), u16(boot, 0x13) or u32(boot, 0x20)
+    if not power_of_two(sector, 512, 4096) or not power_of_two(spc, 1, 128) or not reserved or not fats or \
+            not fat_size or not total:
+        raise Unreadable('a FAT boot sector with sizes that do not hold together')
+    data = total - (reserved + fats * fat_size + (root_entries * 32 + sector - 1) // sector)
+    if data <= 0:
+        raise Unreadable('a FAT boot sector with sizes that do not hold together')
+    clusters = data // spc
+    fat = reserved * sector
+    if clusters < 4085:
+        state, clean, sound = boot[0x25], True, True
+    elif clusters < 65525:
+        entry = u16(read_at(fd, fat, 4), 2)
+        state, clean, sound = boot[0x25], bool(entry & 0x8000), bool(entry & 0x4000)
+    else:
+        entry = u32(read_at(fd, fat, 8), 4)
+        state, clean, sound = boot[0x41], bool(entry & 0x08000000), bool(entry & 0x04000000)
+    if state & 0x01 or not clean:
+        return 'errors', 'it was not unmounted cleanly'
+    if not sound:
+        return 'errors', 'it is marked as having had an error'
+    return None
+
+
+def hibernated_linux():
+    '''The name of a device with the signature of a hibernated Linux in its swap header, or None.'''
+    for name in sorted(os.listdir(SYSBLOCK)):
+        if not re.fullmatch(r'(sd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)((p)?[0-9]+)?', name):
+            continue
+        try:
+            fd = os.open(f'/dev/{name}', os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            head = os.pread(fd, 4096, 0)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+        if len(head) == 4096 and (head[4086:4095] in (b'S1SUSPEND', b'S2SUSPEND', b'ULSUSPEND') or
+                                  head[4086:4096] == b'LINHIB0001'):
+            return name
+    return None
+
+
+def check_ext(fd):
+    sb = read_at(fd, 1024, 1024)
+    if u16(sb, 0x38) != 0xEF53:
+        raise Unreadable('no ext2/3/4 superblock')
+    state, journal = u16(sb, 0x3A), u32(sb, 0x5C) & 0x0004
+    if state & 0x0002:
+        return 'errors', 'it has errors recorded'
+    if not journal and not state & 0x0001:
+        return 'errors', 'it was not unmounted cleanly'
+    other = hibernated_linux()
+    if other:
+        return 'linux', f'{other} holds a hibernated Linux'
+    return None
+
+
+CHECKS = {'ntfs': check_ntfs, 'exfat': check_exfat, 'vfat': check_fat, 'ext2': check_ext, 'ext3': check_ext,
+          'ext4': check_ext}
+
+
+def check(dev, fstype):
+    '''Why the file system is not to be written to: (reason, what was found), or None.'''
+    if fstype not in WRITE_KINDS:
+        return 'other', f'{fstype or "an unknown file system"} is not one that can have write access'
+    try:
+        fd = os.open(dev, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError as e:
+        return 'other', f'it could not be opened to check it ({e.strerror})'
+    try:
+        return CHECKS[fstype](fd)
+    except (OSError, Unreadable, struct.error, IndexError, ValueError) as e:
+        return 'other', f'its state could not be read ({e})'
+    finally:
+        os.close(fd)
+
+
+# --- with write access -------------------------------------------------------------------------------------
+
+def decide(props):
+    '''What internal-partitions says of the device now, from what udev knows of it.'''
+    env = dict(ENV)
+    env.update({k: props[k] for k in DECIDE_KEYS if k in props})
+    try:
+        r = subprocess.run([INTERNAL_PARTITIONS, 'decide'], stdin=subprocess.DEVNULL, capture_output=True, env=env,
+                           timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    return r.stdout.decode(errors='replace').strip() if r.returncode == 0 else ''
+
+
+def mounted_read_only(dev):
+    '''Whether the file system of the device is mounted read-only (True), with write access (False), or not
+    mounted (None), as the kernel has it (the mount and its super block).'''
+    rdev = os.stat(dev).st_rdev
+    here = f'{os.major(rdev)}:{os.minor(rdev)}'
+    with open(MOUNTINFO, errors='replace') as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) > 6 and fields[2] == here and ' - ' in line:
+                sup = line.split(' - ', 1)[1].split()
+                return 'ro' in fields[5].split(',') or (len(sup) > 2 and 'ro' in sup[2].split(','))
+    return None
+
+
+def mark(name, reason, label):
+    '''Leaves why the partition is read-only for the settings add-on: a file named after the device with the
+    reason and the label, in a folder of this start.'''
+    try:
+        os.makedirs(MARKS, mode=0o755, exist_ok=True)
+        new = f'{MARKS}/.{name}.new'
+        with open(new, 'w') as f:
+            f.write(f'{reason}\n{label}\n')
+        os.replace(new, f'{MARKS}/{name}')
+    except OSError as e:
+        kmsg(f'/dev/{name}: why it is read-only could not be kept for the settings: {e.strerror}')
+
+
+def unmark(name):
+    try:
+        os.unlink(f'{MARKS}/{name}')
+    except OSError:
+        pass
+
+
+def mount_write(dev, props):
+    name = dev[len('/dev/'):]
+    fstype = props.get('ID_FS_TYPE', '')
+    label = props.get('ID_FS_LABEL', '') or name
+    unmark(name)
+    answer = decide(props)
+    if answer == 'mount':
+        # (the list or the setting changed after udev asked; internal-partitions said why)
+        kmsg(f'{dev} is mounted read-only: write access is no longer given to it')
+        return mount_read_only(dev, fstype)
+    if answer != 'write':
+        kmsg(f'{dev} is not mounted: it is no longer to be shown ({answer or "no answer"})')
+        return 1
+    found = check(dev, fstype)
+    if found:
+        reason, what = found
+        kmsg(f'{dev} is mounted read-only although it has write access: {what}')
+        mark(name, reason, label)
+        return mount_read_only(dev, fstype)
+    if not set_read_only(dev, False):
+        mark(name, 'other', label)
+        return mount_read_only(dev, fstype)
+    status = udevil_mount(dev, ['rw', 'errors=remount-ro'])
+    if status:
+        kmsg(f'{dev} is mounted read-only although it has write access: udevil could not mount it with it (exit '
+             f'status {status}{", an option that udevil.conf does not allow" if status == 2 else ""})')
+        mark(name, 'other', label)
+        return mount_read_only(dev, fstype)
+    try:
+        read_only = mounted_read_only(dev)
+    except OSError:
+        read_only = None
+    if read_only is None:
+        kmsg(f'{dev}: udevil mounted it, but the kernel does not show it mounted')
+        mark(name, 'other', label)
+    elif read_only:
+        kmsg(f'{dev} is mounted read-only although it has write access: its {fstype} driver mounted it so (the '
+             'kernel log above says why)')
+        mark(name, 'windows' if fstype == 'ntfs' else 'other', label)
+    else:
+        kmsg(f'{dev} is mounted with write access')
+    return 0
+
+
 def main(argv):
-    if len(argv) != 3 or argv[1] != 'ro' or not DEVICE.fullmatch(argv[2]):
-        print('usage: internal-mount ro /dev/NAME', file=sys.stderr)
+    if len(argv) != 3 or argv[1] not in ('ro', 'write') or not DEVICE.fullmatch(argv[2]):
+        print('usage: internal-mount ro|write /dev/NAME', file=sys.stderr)
         return 2
     dev = argv[2]
     try:
@@ -137,7 +566,10 @@ def main(argv):
     except OSError as e:
         kmsg(f'{dev} is not mounted: {e}')
         return 1
-    return mount_read_only(dev, udev_properties(dev).get('ID_FS_TYPE', ''))
+    props = udev_properties(dev)
+    if argv[1] == 'ro':
+        return mount_read_only(dev, props.get('ID_FS_TYPE', ''))
+    return mount_write(dev, props)
 
 
 if __name__ == '__main__':
