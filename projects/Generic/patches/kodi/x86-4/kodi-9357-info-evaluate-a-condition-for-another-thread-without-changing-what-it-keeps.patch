@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 03:15:17 +0000
+Subject: [PATCH] [info] Evaluate a condition for another thread without
+ changing what it keeps
+
+An InfoBool keeps the last value of its condition (m_value) and the frame
+it was worked out in (m_refreshCounter), and Get() works it out again on
+the thread that asks once CGUIInfoManager::ResetCache() has made it old.
+Conditions are asked for on other threads too: the condition of an add-on
+setting (AddonSettings.cpp) or of a library node (LibraryDirectory.cpp) in
+a job, an add-on's xbmc.getCondVisibility(), a skin variable reached from
+xbmc.getInfoLabel(), JSON-RPC's XBMC.GetInfoBooleans. Such a thread wrote
+m_value and m_refreshCounter while the main thread wrote and read them, and
+read the info manager's refresh counter while the main thread changed it.
+An expression also reorders the parts of each AND or OR group as it
+evaluates them, moving the part that decided to the front of a std::list
+(InfoAssociativeGroup::Evaluate()), so two threads could change that list
+at once.
+
+Get() now gives a thread other than the main one (CGUIInfoThread) the value
+of Evaluate(), which works the condition out and changes nothing: an
+InfoSingle asks the info manager, as Update() does (Update() now stores
+what Evaluate() gives), and an InfoExpression evaluates its tree in the
+order of the parse, kept in a vector of each group that is filled once the
+expression is parsed (Seal()), before CGUIInfoManager::Register() gives it
+to any thread, and never changed after. The main thread keeps its cached
+value and its reordering. Before the main thread is marked (in
+CGUIInfoManager::Initialize()), every thread takes the main thread's path,
+as before.
+
+A condition asked for on another thread is worked out every time instead
+of reusing a value of the main thread's frame; the main thread pays one
+test of the thread for each Get().
+---
+ xbmc/interfaces/info/InfoBool.h         | 13 ++++++++
+ xbmc/interfaces/info/InfoExpression.cpp | 43 ++++++++++++++++++++++++-
+ xbmc/interfaces/info/InfoExpression.h   | 12 +++++++
+ 3 files changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/interfaces/info/InfoBool.h b/xbmc/interfaces/info/InfoBool.h
+index a4bf0b4a84fe3d826e1f88a20bef0c77e1928b42..935cdfa5b6b159149eef1b5c7b292daf21663618 100644
+--- a/xbmc/interfaces/info/InfoBool.h
++++ b/xbmc/interfaces/info/InfoBool.h
+@@ -8,6 +8,8 @@
+ 
+ #pragma once
+ 
++#include "guilib/guiinfo/GUIInfoValue.h"
++
+ #include <memory>
+ #include <string>
+ 
+@@ -35,6 +37,11 @@ public:
+    */
+   inline bool Get(int contextWindow, const CGUIListItem* item = nullptr)
+   {
++    // Hades: the value kept here is the application's thread's, refreshed once a frame
++    // (CGUIInfoManager::ResetCache()); another thread (a job, an add-on, JSON-RPC) wrote it at the
++    // same time, so it evaluates the condition without it (Evaluate())
++    if (!KODI::GUILIB::GUIINFO::CGUIInfoThread::MayChange()) [[unlikely]]
++      return Evaluate(contextWindow, item);
+     if (item && m_listItemDependent)
+       Update(contextWindow, item);
+     else if (m_refreshCounter != m_parentRefreshCounter || m_refreshCounter == 0)
+@@ -66,6 +73,12 @@ public:
+    */
+   virtual void Update(int contextWindow, const CGUIListItem* item) {}
+ 
++  /*! \brief Hades: the value of the condition now, worked out without changing anything that this
++   object keeps (its value, the order of an expression's parts): what Get() gives a thread other
++   than the application's (CGUIInfoThread)
++   */
++  virtual bool Evaluate(int contextWindow, const CGUIListItem* item) const { return m_value; }
++
+   const std::string &GetExpression() const { return m_expression; }
+   bool ListItemDependent() const { return m_listItemDependent; }
+ protected:
+diff --git a/xbmc/interfaces/info/InfoExpression.cpp b/xbmc/interfaces/info/InfoExpression.cpp
+index b99794f4b64968501724c57db1c86ba0545fcf9d..91be66ce6257fe6eccaa0c156de349c406fcb07e 100644
+--- a/xbmc/interfaces/info/InfoExpression.cpp
++++ b/xbmc/interfaces/info/InfoExpression.cpp
+@@ -24,11 +24,16 @@ void InfoSingle::Initialize(CGUIInfoManager* infoMgr)
+ }
+ 
+ void InfoSingle::Update(int contextWindow, const CGUIListItem* item)
++{
++  m_value = InfoSingle::Evaluate(contextWindow, item);
++}
++
++bool InfoSingle::Evaluate(int contextWindow, const CGUIListItem* item) const
+ {
+   // use propagated context in case this info has the default context (i.e. if not tied to a specific window)
+   // its value might depend on the context in which the evaluation was called
+   int context = m_context == DEFAULT_CONTEXT ? contextWindow : m_context;
+-  m_value = m_infoMgr->GetBool(m_condition, context, item);
++  return m_infoMgr->GetBool(m_condition, context, item);
+ }
+ 
+ void InfoExpression::Initialize(CGUIInfoManager* infoMgr)
+@@ -49,6 +54,13 @@ void InfoExpression::Update(int contextWindow, const CGUIListItem* item)
+   m_value = m_expression_tree->Evaluate(context, item);
+ }
+ 
++bool InfoExpression::Evaluate(int contextWindow, const CGUIListItem* item) const
++{
++  // Hades: for another thread: the tree as parsed, which the application's thread does not reorder
++  int context = m_context == DEFAULT_CONTEXT ? contextWindow : m_context;
++  return m_expression_tree->EvaluateAsParsed(context, item);
++}
++
+ /* Expressions are rewritten at parse time into a form which favours the
+  * formation of groups of associative nodes. These groups are then reordered at
+  * evaluation time such that nodes whose value renders the evaluation of the
+@@ -72,6 +84,12 @@ bool InfoExpression::InfoLeaf::Evaluate(int contextWindow, const CGUIListItem* i
+   return m_invert ^ m_info->Get(contextWindow, item);
+ }
+ 
++bool InfoExpression::InfoLeaf::EvaluateAsParsed(int contextWindow, const CGUIListItem* item) const
++{
++  // (on another thread, Get() changes nothing: it evaluates)
++  return m_invert ^ m_info->Get(contextWindow, item);
++}
++
+ InfoExpression::InfoAssociativeGroup::InfoAssociativeGroup(
+     node_type_t type,
+     const InfoSubexpressionPtr &left,
+@@ -115,6 +133,26 @@ bool InfoExpression::InfoAssociativeGroup::Evaluate(int contextWindow, const CGU
+   return use_and ^ result;
+ }
+ 
++bool InfoExpression::InfoAssociativeGroup::EvaluateAsParsed(int contextWindow,
++                                                            const CGUIListItem* item) const
++{
++  // as Evaluate(), without moving the child that decides to the front
++  const bool use_and = (m_type == NODE_AND);
++  for (const auto& child : m_parsed)
++  {
++    if (use_and ^ child->EvaluateAsParsed(contextWindow, item))
++      return !use_and;
++  }
++  return use_and;
++}
++
++void InfoExpression::InfoAssociativeGroup::Seal()
++{
++  m_parsed.assign(m_children.begin(), m_children.end());
++  for (const auto& child : m_parsed)
++    child->Seal();
++}
++
+ /* Expressions are parsed using the shunting-yard algorithm. Binary operators
+  * (AND/OR) are treated as right-associative so that we don't need to make a
+  * special case for the unary NOT operator. This has no effect upon the answers
+@@ -304,5 +342,8 @@ bool InfoExpression::Parse(const std::string &expression)
+     OperatorPop(operator_stack, invert, nodes);
+ 
+   m_expression_tree = nodes.top();
++  // Hades: the order that another thread evaluates it in; CGUIInfoManager::Register() parses it
++  // before it gives it to any thread
++  m_expression_tree->Seal();
+   return true;
+ }
+diff --git a/xbmc/interfaces/info/InfoExpression.h b/xbmc/interfaces/info/InfoExpression.h
+index 20503d150a9e08c8b636c2a0272cc2b0dbc35c98..3d8be2ed5c695b7d4980d563ea08b3dc8db03688 100644
+--- a/xbmc/interfaces/info/InfoExpression.h
++++ b/xbmc/interfaces/info/InfoExpression.h
+@@ -31,6 +31,7 @@ public:
+   void Initialize(CGUIInfoManager* infoMgr) override;
+ 
+   void Update(int contextWindow, const CGUIListItem* item) override;
++  bool Evaluate(int contextWindow, const CGUIListItem* item) const override;
+ 
+ private:
+   int m_condition;             ///< actual condition this represents
+@@ -50,6 +51,7 @@ public:
+   void Initialize(CGUIInfoManager* infoMgr) override;
+ 
+   void Update(int contextWindow, const CGUIListItem* item) override;
++  bool Evaluate(int contextWindow, const CGUIListItem* item) const override;
+ 
+ private:
+   typedef enum
+@@ -75,6 +77,10 @@ private:
+   public:
+     virtual ~InfoSubexpression(void) = default; // so we can destruct derived classes using a pointer to their base class
+     virtual bool Evaluate(int contextWindow, const CGUIListItem* item) = 0;
++    //! Hades: the value in the order of the parse, changing nothing (for another thread)
++    virtual bool EvaluateAsParsed(int contextWindow, const CGUIListItem* item) const = 0;
++    //! Hades: called once the expression is parsed, before another thread can see it
++    virtual void Seal() {}
+     virtual node_type_t Type() const=0;
+   };
+ 
+@@ -86,6 +92,7 @@ private:
+   public:
+     InfoLeaf(InfoPtr info, bool invert) : m_info(std::move(info)), m_invert(invert) {}
+     bool Evaluate(int contextWindow, const CGUIListItem* item) override;
++    bool EvaluateAsParsed(int contextWindow, const CGUIListItem* item) const override;
+     node_type_t Type() const override { return NODE_LEAF; }
+ 
+   private:
+@@ -101,11 +108,16 @@ private:
+     void AddChild(const InfoSubexpressionPtr &child);
+     void Merge(const std::shared_ptr<InfoAssociativeGroup>& other);
+     bool Evaluate(int contextWindow, const CGUIListItem* item) override;
++    bool EvaluateAsParsed(int contextWindow, const CGUIListItem* item) const override;
++    void Seal() override;
+     node_type_t Type() const override { return m_type; }
+ 
+   private:
+     node_type_t m_type;
++    //! in the order the application's thread evaluates them, which it changes (Evaluate())
+     std::list<InfoSubexpressionPtr> m_children;
++    //! Hades: the same, in the order of the parse, never changed once sealed (EvaluateAsParsed())
++    std::vector<InfoSubexpressionPtr> m_parsed;
+   };
+ 
+   static operator_t GetOperator(char ch);

@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:39:15 +0000
+Subject: [PATCH] [application] Let go of a Python thread's interpreter lock
+ while it waits for the frame move guard
+
+CFrameMoveGuardLock holds the application's frame move guard for a thread
+that is not the main thread. The main thread holds that guard while it
+works, and it takes the Python interpreter lock with the guard held: to
+stop a script, CPythonInvoker::stop() runs XBPython::RunWithGil(), which
+waits for the interpreter lock. A Python thread that waited for the guard
+with the interpreter lock held would wait for the main thread while the
+main thread waited for it.
+
+XBMCAddonUtils::GuiLock, which the Python API takes for the controls, lets
+go of the interpreter lock first, through the thread's language hook
+(DelayedCallOpen()). The guard lock now does the same. It is taken deep in
+what an add-on asks for (an entry of a playlist, and the label of a window
+once the info providers take it), and not every entry point of the Python
+API lets go of the interpreter lock before it gets there (xbmcaddon.Settings
+does not).
+
+The release nests: PyGILLock counts it, so a call that has already let go
+(the DelayedCallGuard of xbmc.getInfoLabel(), or GuiLock) only counts once
+more. The guard is let go before the interpreter lock is taken again, in
+the order of GuiLock. A thread without a language hook (JSON-RPC, a job)
+waits as before. Lock() and Unlock() are out of line, in Application.cpp,
+so that the header does not need the language hook.
+---
+ xbmc/application/Application.cpp      | 24 +++++++++++++++++++
+ xbmc/application/FrameMoveGuardLock.h | 33 +++++++++++++++++++++++----
+ 2 files changed, 52 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index e8d3440108e958d48a39b8943d72e8208a51761a..b77fc6d8a4010eb303284f41368692809f81cd64 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -47,6 +47,7 @@
+ #include "application/ApplicationSkinHandling.h"
+ #include "application/ApplicationStackHelper.h"
+ #include "application/ApplicationVolumeHandling.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "application/GUIStallWatch.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/FFmpeg.h"
+@@ -97,6 +98,7 @@
+ #include "interfaces/builtins/Builtins.h"
+ #include "interfaces/generic/ScriptInvocationManager.h"
+ #include "interfaces/json-rpc/JSONRPC.h"
++#include "interfaces/legacy/LanguageHook.h"
+ #ifdef HAS_PYTHON
+ #include "interfaces/python/XBPython.h"
+ #endif
+@@ -1619,6 +1621,28 @@ void CApplication::UnlockFrameMoveGuard()
+   m_frameMoveGuard.unlock();
+ }
+ 
++void CFrameMoveGuardLock::Lock()
++{
++  if (CServiceBroker::GetAppMessenger()->IsProcessThread())
++    return;
++  // Hades: in the order of XBMCAddonUtils::GuiLock: the interpreter lock let go, then the guard
++  m_languageHook = XBMCAddon::LanguageHook::GetLanguageHook();
++  if (m_languageHook)
++    m_languageHook->DelayedCallOpen();
++  g_application.LockFrameMoveGuard();
++  m_held = true;
++}
++
++void CFrameMoveGuardLock::Unlock()
++{
++  // Hades: the guard let go before the interpreter lock is taken again
++  g_application.UnlockFrameMoveGuard();
++  m_held = false;
++  if (m_languageHook)
++    m_languageHook->DelayedCallClose();
++  m_languageHook = nullptr;
++}
++
+ void CApplication::FrameMove(bool processEvents, bool processGUI)
+ {
+   const auto appPlayer = GetComponent<CApplicationPlayer>();
+diff --git a/xbmc/application/FrameMoveGuardLock.h b/xbmc/application/FrameMoveGuardLock.h
+index 9b8f2ecaab1860c5164319ad6e639aa3015c1065..00a40d16090bf4e266920e7921d0f495304e2596 100644
+--- a/xbmc/application/FrameMoveGuardLock.h
++++ b/xbmc/application/FrameMoveGuardLock.h
+@@ -12,6 +12,11 @@
+ #include "application/Application.h"
+ #include "messaging/ApplicationMessenger.h"
+ 
++namespace XBMCAddon
++{
++class LanguageHook;
++}
++
+ /*!
+  \brief Hades: the frame move guard of the application, held for as long as the object lives by a
+  thread that is not the main thread; on the main thread it takes nothing.
+@@ -23,20 +28,33 @@
+  does for the controls (XBMCAddonUtils::GuiLock). It waits up to a frame for it, so it is taken for
+  short work, and not by a thread that holds the graphics context or anything else the main thread
+  waits for.
++
++ A Python thread lets go of its interpreter lock while it waits for the guard and holds it, as
++ XBMCAddonUtils::GuiLock does: the main thread takes that lock with the guard held (to stop a
++ script, CPythonInvoker::stop() through XBPython::RunWithGil()), so a thread that held the two in
++ the other order would stop both threads for good. It is let go here rather than left to the entry
++ points of the Python API: the guard is taken deep in what an add-on asks for (the label of a
++ window, an entry of a playlist), and not every entry point lets go of the interpreter lock first
++ (xbmcaddon.Settings does not).
+  */
+ class CFrameMoveGuardLock
+ {
+ public:
+-  CFrameMoveGuardLock() : m_held(!CServiceBroker::GetAppMessenger()->IsProcessThread())
++  CFrameMoveGuardLock() : CFrameMoveGuardLock(!CServiceBroker::GetAppMessenger()->IsProcessThread())
+   {
+-    if (m_held)
+-      g_application.LockFrameMoveGuard();
++  }
++
++  //! Holds the guard if \p take, on a thread that is not the main thread
++  explicit CFrameMoveGuardLock(bool take)
++  {
++    if (take)
++      Lock();
+   }
+ 
+   ~CFrameMoveGuardLock()
+   {
+     if (m_held)
+-      g_application.UnlockFrameMoveGuard();
++      Unlock();
+   }
+ 
+   CFrameMoveGuardLock(const CFrameMoveGuardLock&) = delete;
+@@ -46,5 +64,10 @@ public:
+   bool Held() const { return m_held; }
+ 
+ private:
+-  const bool m_held;
++  void Lock();
++  void Unlock();
++
++  bool m_held{false};
++  //! the hook of the Python thread that let go of its interpreter lock, if any
++  XBMCAddon::LanguageHook* m_languageHook{nullptr};
+ };
