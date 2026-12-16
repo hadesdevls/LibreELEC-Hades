@@ -142,8 +142,9 @@ configure_package() {
   # commits that Kodi's branch has now) and kodi-9023 to kodi-9984 in x86. The series goes on there
   # from kodi-9001 again, as x86 did after the patches of the Intel fork in the first versions.
   # x86-2 is full at kodi-9992 (1.3.1); the series goes on in x86-3 from kodi-9001, applied after it.
+  # x86-3 is full at kodi-9999 (2.0); the series goes on in x86-4 from kodi-9001, applied after it.
   if [ "${TARGET_ARCH}" = "x86_64" ]; then
-    PKG_PATCH_DIRS+=" x86-2 x86-3"
+    PKG_PATCH_DIRS+=" x86-2 x86-3 x86-4"
   fi
 
   if [ "${KODI_OPTICAL_SUPPORT}" = yes ]; then
