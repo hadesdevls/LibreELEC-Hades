@@ -1060,7 +1060,7 @@ stage_sealinit() {
     $S/menus/menus-older-text
   v=$(rg_pass "$L" '^seal-init: [0-9]+ checks passed, 0 failed$' '^FAIL |^MUTATION ')
   rg_item sealinit "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 64); do
+  for m in $(seq 1 69); do
     if grep -a -q "^mutation M$m caught" "$L"; then rg_item sealinit.mut.M$m PASSED "$(grep -a -m1 "^mutation M$m caught" "$L" | cut -c1-150)"
     else rg_item sealinit.mut.M$m FAILED "$(grep -a -m1 "MUTATION M$m " "$L" || echo 'no line of it')"; fi
   done

@@ -2061,7 +2061,8 @@ hades_first_start() {
 # anything else (a storage of another file system) is left to the factory-reset of the system, which removes what is in
 # it. The key slot of Secure Boot is carried across as fs-resize carries it, and the file of the drive's secrets is
 # written over with zeros before, all its places (mke2fs does not clear the blocks that it does not use, and root would
-# read them in a later sealed start): the drive gets a new secret before the seal (hades_drive_keep), and the other PCs
+# read them in a later sealed start; where the slot or the file could not be written over, nothing is made again, and
+# the reset is told as not made): the drive gets a new secret before the seal (hades_drive_keep), and the other PCs
 # that start it ask for it, or give it one, at their next start. The internal disks are hidden again, as the
 # factory-reset did, once the system is up (hades_reset_hide). What came of it is in the kernel log, and a reset that
 # could not be made is told when Kodi starts (HADES_RESET_RESULT, with the results of the requests).
@@ -2089,13 +2090,18 @@ hades_hard_reset() {
       [ "$(md5sum <"$key")" = "$(md5sum <"$HADES_SB_SLOT")" ] || why="the key slot of Secure Boot could not be kept in memory"
   fi
   if [ -z "$why" ]; then
-    [ -f "$key" ] && dd if=/dev/zero of="$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null
-    if [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] &&
+    # (nothing is made again where what is secret could not be written over: mke2fs would leave it in blocks that it
+    # does not use. What a flash drive keeps of blocks it moved elsewhere is beyond the reach of any write)
+    if [ -f "$key" ]; then
+      dd if=/dev/zero of="$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null ||
+        why="the key slot of Secure Boot could not be written over"
+    fi
+    if [ -z "$why" ] && [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] &&
        [ "$(stat -t "$f" 2>/dev/null | awk '{ print $2 }')" = $HADES_DRIVE_SIZE ]; then
-      hades_drive_wipe "$f"
+      hades_drive_wipe "$f" || why="the file of the drive's secrets could not be written over"
     fi
     sync
-    umount /storage || why="the storage could not be unmounted"
+    [ -n "$why" ] || umount /storage || why="the storage could not be unmounted"
   fi
   if [ -z "$why" ]; then
     for try in 1 2; do
@@ -4930,9 +4936,10 @@ hades_key_copies() {
 HADES_DRIVE_REL=/.hades-secureboot/drive
 HADES_DRIVE_SIZE=69632
 HADES_DRIVE_FILE=""
-# (the file $1 written over with zeros where it is, as large as the file of the secrets, then taken away)
+# (the file $1 written over with zeros where it is, as large as the file of the secrets, then taken away; 1, the file
+# left where it is, when it could not be written over: taken away, its blocks would be free with the secrets in them)
 hades_drive_wipe() {
-  dd if=/dev/zero of="$1" bs=4096 count=17 conv=notrunc,fsync 2>/dev/null
+  dd if=/dev/zero of="$1" bs=4096 count=17 conv=notrunc,fsync 2>/dev/null || return 1
   rm -f "$1"
   sync
 }
@@ -4946,8 +4953,11 @@ hades_drive_keep() {
     if [ "$(hades_drive_order "usable $f")" = "unusable file" ]; then
       ok=""
       if [ "$LIVE" != yes ]; then
-        hades_drive_wipe "$f"
-        hades_seal_say "the file of the drive's secrets is not one that the seal can keep (with holes, or in too many runs of sectors): written over with zeros and taken away"
+        if hades_drive_wipe "$f"; then
+          hades_seal_say "the file of the drive's secrets is not one that the seal can keep (with holes, or in too many runs of sectors): written over with zeros and taken away"
+        else
+          hades_seal_say "the file of the drive's secrets is not one that the seal can keep (with holes, or in too many runs of sectors), and it could not be written over with zeros: left where it is"
+        fi
       fi
     fi
   fi

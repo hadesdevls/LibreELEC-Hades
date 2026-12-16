@@ -42,8 +42,9 @@
 #   reset     hades_hard_reset: the hard reset that the settings ask for (/storage/.cache/reset_hard), made before the
 #             seal with an ext4 storage on a partition: the key slot of Secure Boot kept in memory and written over,
 #             the file of the drive's secrets written over with zeros, every place, before mke2fs (with the UUID and the
-#             label of before; tried twice), then the key written back, in the new file system or, where mke2fs failed,
-#             in the one of before; a storage that cannot be mounted again is an error of the start; the mark goes
+#             label of before; tried twice; where either cannot be written over, nothing is made again, the file of the
+#             secrets is left where it is, and it is told), then the key written back, in the new file system or,
+#             where mke2fs failed, in the one of before; a storage that cannot be mounted again is an error of the start; the mark goes
 #             whatever comes of it, and what failed is told when Kodi starts (HADES_RESET_RESULT). Never in Live nor
 #             in the first start, nor with a storage of another file system or not on a partition (the factory-reset of
 #             the system has those). Where the reset was made, the internal disks are hidden again after the requests
@@ -414,6 +415,10 @@ checks() { # the checks, on the init $1
   setup; mkdir -p "$D"; file_of "$D/drive" s; ln "$D/drive" "$R/held"; echo "unusable file" > "$R/answer-usable"
   check "drive 20 the same in Live: not given to the seal, left as it is" "file= orders=usable $D/drive" "$(keep chosen yes)"
   check "drive 20 the file as it was" "not there" "$(zeros "$R/held") $([ -e "$D/drive" ] && echo there || echo none)"
+  setup; mkdir -p "$D"; file_of "$D/drive" s; chmod 444 "$D/drive"; echo "unusable file" > "$R/answer-usable"
+  check "drive 24 a file that the seal cannot keep and that cannot be written over, no list: left where it is, and said so" \
+    "file= orders=usable $D/drive there 1 0" \
+    "$(keep "") $([ -e "$D/drive" ] && echo there || echo none) $(grep -c -F 'it could not be written over with zeros: left where it is' "$R/kmsg") $(grep -c -F 'written over with zeros and taken away' "$R/kmsg")"
   setup; mkdir -p "$D"; head -c 4096 /dev/zero | tr '\000' s > "$D/drive"
   check "drive 21 a file of another size, no list: not given to the seal, not asked about" "file= orders=" "$(keep "")"
   check "drive 21 the same, the drive proven: a file of the secrets made in its place" "file=$D/drive orders=make $D/drive 69632" \
@@ -559,6 +564,16 @@ EOF
   start "hades_reset_hide"
   check "reset 13 the internal disks hidden again by internal-disks, said" "/usr/lib/libreelec/internal-disks off 1" \
     "$(cat "$R/system.log") $(said "the hard reset: the internal disks are hidden")"
+  # (what is secret that cannot be written over: nothing made again, nothing freed, told; a file that cannot be written
+  # stands in for a write that fails)
+  rcase ext4; key_slot; chmod 444 "$K/key"; reset no no
+  check "reset 14 the key slot cannot be written over: nothing made again, the key as it was, the mark gone, told" \
+    "none yes no-mark done= result=reset: failed (the key slot of Secure Boot could not be written over)" \
+    "$(events) $([ "$(md5sum < "$K/key")" = "$KEY_SUM" ] && echo yes) $(mark) $(out done=)"
+  rcase ext4; key_slot; mkdir -p "$K"; file_of "$K/drive" s; chmod 444 "$K/drive"; reset no no
+  check "reset 15 the file of the drive's secrets cannot be written over: nothing made again, the file left, the key back, told" \
+    "none there yes done= result=reset: failed (the file of the drive's secrets could not be written over)" \
+    "$(events) $([ -f "$K/drive" ] && echo there || echo none) $([ "$(md5sum < "$K/key")" = "$KEY_SUM" ] && echo yes) $(out done=)"
 }
 
 checks "$INIT"
@@ -645,8 +660,8 @@ M41|s/^  rm -f "\$HADES_DRIVE_HOW_FILE"$/  :/
 M42|/^hades_drive_first() {$/,/^}$/s/^  \[ "\$LIVE" = yes \] \&\& return 0$/  :/
 M43|s/^    hades_drive_first$/    :/
 M44|s/^    if \[ "\$(hades_drive_order "usable \$f")" = "unusable file" \]; then$/    if false; then/
-M45|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null$/  :/
-M46|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null$/  dd if=\/dev\/zero of="$1" bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null/
+M45|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null || return 1$/  :/
+M46|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null || return 1$/  dd if=\/dev\/zero of="$1" bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null || return 1/
 M47|s/^      if \[ "\$LIVE" != yes \]; then$/      if true; then/
 M48|s/^    \[ "\$a" = "unusable file" \] \&\& \[ \$try = 1 \] || break$/    break/
 M49|s/of="\$f.new" bs=4096 count=17 conv=fsync/of="$f.new" bs=4096 count=1 conv=fsync/
@@ -655,8 +670,8 @@ M51|/^hades_hard_reset() {$/,/^}$/s/^  \[ "\$LIVE" = yes \] \&\& return 0$/  :/
 M52|/^hades_hard_reset() {$/,/^}$/s/^  \[ "\$HADES_FIRST_START" = yes \] \&\& return 0$/  :/
 M53|s/^  \[ "\$type" = ext4 \] \&\& \[ -e /  [ -e /
 M54|s/^  \[ "\$type" = ext4 \] \&\& \[ -e "\/sys\/class\/block\/\${part#\/dev\/}\/partition" \] || return 0$/  [ "$type" = ext4 ] || return 0/
-M55|s/^    \[ -f "\$key" \] \&\& dd if=\/dev\/zero of="\$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null$/    :/
-M56|s/^      hades_drive_wipe "\$f"$/      :/
+M55|s/^      dd if=\/dev\/zero of="\$HADES_SB_SLOT" bs=4096 count=1 conv=notrunc,fsync 2>\/dev\/null ||$/      true ||/
+M56|s/^      hades_drive_wipe "\$f" || why=/      true || why=/
 M57|s/^    for try in 1 2; do$/    for try in 1; do/
 M58|/^hades_hard_reset() {$/,/^}$/s/^        why=""$/        :/
 M59|s/^    if ( umask 077 \&\& mkdir -p "\$HADES_SB_SLOT_DIR" \&\& cp "\$key" "\$HADES_SB_SLOT.new" ) \&\& sync \&\&$/    if false \&\&/
@@ -665,6 +680,11 @@ M61|/^hades_hard_reset() {$/,/^}$/s/^  rm -f "\$m"$/  :/
 M62|s/^    hades_hard_reset \\$/    true \\/
 M63|s/^    \[ "\$HADES_RESET_DONE" = yes \] \&\& hades_reset_hide$/    :/
 M64|s/^  \[ -n "\$HADES_RESET_RESULT" \] \&\& hades_request_result "\$HADES_RESET_RESULT"$/  :/
+M65|/^hades_hard_reset() {$/,/^}$/s/^        why="the key slot of Secure Boot could not be written over"$/        :/
+M66|s/^      hades_drive_wipe "\$f" || why="the file of the drive's secrets could not be written over"$/      hades_drive_wipe "$f" || :/
+M67|s/^  dd if=\/dev\/zero of="\$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null || return 1$/  dd if=\/dev\/zero of="$1" bs=4096 count=17 conv=notrunc,fsync 2>\/dev\/null/
+M68|s/^    \[ -n "\$why" \] || umount \/storage || why=/    umount \/storage || why=/
+M69|s/^        if hades_drive_wipe "\$f"; then$/        if hades_drive_wipe "$f" || true; then/
 MUT
 echo "seal-init: $TOTAL_PASS checks passed, $TOTAL_FAILS failed"
 [ $TOTAL_FAILS = 0 ]
