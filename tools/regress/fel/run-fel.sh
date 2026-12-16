@@ -181,7 +181,7 @@ mel-midgop|$B/mel|MEL_OUT=$R/mel-midgop.out|$I/BL_EL.mkv midgop|1|0
 mel-aligned2|$B/mel|MEL_OUT=$R/mel-aligned2.out|$I/BL_EL.mkv aligned2|1|0
 mel-seek|$B/mel|MEL_OUT=$R/mel-seek.out|$I/BL_EL.mkv mel seek=600:1500|1|0
 mel-ts|$B/mel|MEL_OUT=$R/mel-ts.out|$I/FEL_test_for_AVS.m2ts mel tracks|1|0
-merge|$B/merge|UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1|$I/FEL_test_for_AVS.m2ts $I/BL_EL.mkv $I/FEL_test_as_disc.m2ts $I|162|0
+merge|$B/merge|UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1|$I/FEL_test_for_AVS.m2ts $I/BL_EL.mkv $I/FEL_test_as_disc.m2ts $I|183|0
 EOF
 }
 
@@ -237,12 +237,13 @@ stage_mutants() {
   rg_fresh "$M"
   mkdir -p "$R"
   E="FEL_TRUTH=$T/truth-mkv.txt FEL_WHOLE=$T/whole.pics FEL_HOLD=8"
-  local ok_nowait=0 ok_nopeak=0 ok_rev=0 ok_discnum=0 ok_discver=0
+  local ok_nowait=0 ok_nopeak=0 ok_rev=0 ok_discnum=0 ok_discver=0 ok_content=0
   mutated fel-nowait rpu "$B/m-nowait" && ok_nowait=1
   mutated fel-nopeak rpu "$B/m-nopeak" && ok_nopeak=1
   mutated merge-reversed merge "$B/m-reversed" && ok_rev=1
   mutated merge-disc-numbers merge "$B/m-discnum" && ok_discnum=1
   mutated merge-disc-verified merge "$B/m-discver" && ok_discver=1
+  mutated merge-layer-content merge "$B/m-content" && ok_content=1
   : > "$RG_W/logs/mutant-jobs.txt"
   [ $ok_nowait = 1 ] && {
     echo "m-nowait-enough|$B/m-nowait|ASAN_OPTIONS=detect_leaks=0 $E FEL_POOL=12 FEL_EXPECT=enough|$I/BL_EL.mkv kodi"
@@ -252,6 +253,7 @@ stage_mutants() {
   [ $ok_rev = 1 ] && echo "m-reversed|$B/m-reversed|ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1|$I/FEL_test_for_AVS.m2ts $I/BL_EL.mkv $I/FEL_test_as_disc.m2ts $I" >> "$RG_W/logs/mutant-jobs.txt"
   [ $ok_discnum = 1 ] && echo "m-discnum|$B/m-discnum|ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1|$I/FEL_test_for_AVS.m2ts $I/BL_EL.mkv $I/FEL_test_as_disc.m2ts $I" >> "$RG_W/logs/mutant-jobs.txt"
   [ $ok_discver = 1 ] && echo "m-discver|$B/m-discver|ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1|$I/FEL_test_for_AVS.m2ts $I/BL_EL.mkv $I/FEL_test_as_disc.m2ts $I" >> "$RG_W/logs/mutant-jobs.txt"
+  [ $ok_content = 1 ] && echo "m-content|$B/m-content|ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1|$I/FEL_test_for_AVS.m2ts $I/BL_EL.mkv $I/FEL_test_as_disc.m2ts $I" >> "$RG_W/logs/mutant-jobs.txt"
   runs "$RG_W/logs/mutant-jobs.txt"
   local v
   if [ $ok_nowait = 1 ]; then
@@ -289,6 +291,14 @@ stage_mutants() {
     # joined before their packets show it: found verified, not pending, and so the tracks made here
     v=$(rg_fails "$R/m-discver.log" 3 '^FAIL:')
     rg_item mutant-merge-disc-verified "$(rg_say "$v")" "$(rg_rest "$v") (two tracks of a transport stream at the numbers of a disc joined before their packets show it)"
+  fi
+  if [ $ok_content = 1 ]; then
+    # every RPU of the second track taken for one of an enhancement layer whose residual is used, as before the rule:
+    # the five pairs made here whose RPUs are for a base of another bit depth, or use no enhancement layer over a base
+    # in the colour of HDR10, are joined with the layer; the ones the rule joins as before pass (the real files are
+    # pairs either way)
+    v=$(rg_fails "$R/m-content.log" 5 '^FAIL:')
+    rg_item mutant-merge-layer-content "$(rg_say "$v")" "$(rg_rest "$v") (the RPUs of an unverified pair not held to the bit depth of its base)"
   fi
 }
 

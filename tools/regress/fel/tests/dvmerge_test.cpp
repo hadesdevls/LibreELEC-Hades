@@ -17,7 +17,8 @@
 // 12. Append() with units that have a length before them; 13. the times made from presentation times
 //    (Matroska); 14. an enhancement track in another time base; 16. Matroska tracks that libavformat does not group,
 //    and the tracks of a transport stream at the stream numbers of a disc outside a Blu-ray program, a pair only
-//    when their packets show it; 17. the probe of an RPU and the record made of it.
+//    when their packets show it; 17. the probe of an RPU and the record made of it; 18. such a pair made here, whose
+//    RPUs must be made for the bit depth of its first track, and RPUs that use no enhancement layer, joined alone.
 // Usage: dvmerge_test <two-track .m2ts> <one-track .mkv> <two-track .m2ts signalled as a disc> [<samples>]
 // <samples>: the folder of the files of sections 8 to 17, which also holds BL_EL.mkv and FEL_test_for_AVS.m2ts
 #include "DVLayerMerge.h"
@@ -676,7 +677,9 @@ static void Probes(const std::string& dir)
       par->color_trc = static_cast<AVColorTransferCharacteristic>(c.trc);
       AVDOVIDecoderConfigurationRecord r{};
       const bool made = CDVLayerMerge::RecordFromRpu(probe, par, AVRational{24000, 1001}, r);
-      const bool right = probe.rpu == c.rpu && (!c.rpu || (probe.profile == c.profile && probe.layer == c.layer)) &&
+      const bool right = probe.rpu == c.rpu &&
+                         (!c.rpu || (probe.profile == c.profile && probe.layer == c.layer &&
+                                     probe.bl_bit_depth == c.h.bl)) &&
                          made == (c.record != 0) &&
                          (!made || (r.dv_profile == c.record && r.dv_bl_signal_compatibility_id == c.compat &&
                                     r.rpu_present_flag && r.bl_present_flag && r.el_present_flag == (c.record == 7) &&
@@ -819,7 +822,7 @@ static void Probes(const std::string& dir)
                 same += p.rpu && h->vdr_rpu_profile == p.rpu_profile && h->vdr_bit_depth == p.vdr_bit_depth &&
                         h->bl_video_full_range_flag == p.bl_full_range &&
                         h->el_spatial_resampling_filter_flag == p.el_resampling &&
-                        h->disable_residual_flag == p.residual_disabled;
+                        h->disable_residual_flag == p.residual_disabled && h->bl_bit_depth == p.bl_bit_depth;
               }
               av_frame_unref(frame);
             }
@@ -938,6 +941,14 @@ static void Unverified(const std::string& dir, const Joins& felDeclared)
           opened && groups == (c.reversed ? 100u : 0u) && !l.verified && placed && SameRecord(l.record));
     if (!opened || !s.Joined())
       continue;
+    // what its RPUs are held to (section 18): every one of these files has a 10-bit base in the colour of HDR10
+    const auto& r = l.rpuRecord;
+    Check("  its RPUs held to a base of " + std::to_string(l.baseDepth) +
+              " bits, RPUs alone allowed (the colour of HDR10), as profile 8.1 of the same level",
+          l.baseDepth == 10 && l.rpuJoin && r.dv_profile == 8 && r.dv_level == l.record.dv_level &&
+              r.rpu_present_flag == 1 &&
+              r.el_present_flag == 0 && r.bl_present_flag == 1 && r.dv_bl_signal_compatibility_id == 1 &&
+              r.dv_md_compression == AV_DOVI_COMPRESSION_NONE);
     {
       CDVLayerMerge merge;
       merge.Configure(l);
@@ -2519,6 +2530,173 @@ int main(int argc, char** argv)
           "stream refused; no RPU or no record, nothing; transport streams as before; a Matroska group the wrong way "
           "round found as without a group, an MP4 one refused (" + got + " )",
           ok);
+  }
+
+  // ---- 18. an unverified pair whose second track has RPUs (Verify()): RPUs made for a base of another bit depth
+  // than the first track has (Layers::baseDepth) make no pair, the bridge draws no frame of them; RPUs that use no
+  // enhancement layer (the residual disabled: profile 8) are joined alone, and the first track becomes profile 8.1,
+  // where its colour is that of HDR10 or is not said (Layers::rpuJoin); every other pair is joined with its layer, as
+  // profile 7, as it was before these checks
+  {
+    using V = CDVLayerMerge::Verification;
+    const RpuHeader fel{}; // the RPU of a FEL or a MEL: a layer resampled to the size of the base, its residual used
+    RpuHeader p8 = fel; // the RPU of profile 8: no resampling, the residual disabled
+    p8.elResampling = 0;
+    p8.disabled = 1;
+    RpuHeader same = fel; // the RPU of an enhancement layer of the size of the base
+    same.elResampling = 0;
+    RpuHeader el8 = fel; // the RPU of an 8-bit enhancement layer
+    el8.el = 8;
+    RpuHeader bl8 = fel; // the RPU of an enhancement layer for an 8-bit base
+    bl8.bl = 8;
+    struct Outcome
+    {
+      V verification = V::PENDING;
+      bool rpuOnly = false;
+      int profile = 0;
+      uint64_t joined = 0;
+      size_t packets = 0, fromBase = 0, units = 0, wrapped = 0, rpus = 0, timed = 0;
+      std::string refusal;
+    };
+    // eight access units in each track at the same decoding times, `ahead` packets of the second track first; the RPU
+    // of each packet of the second track from rpus (the last one for the rest)
+    const auto run = [](int baseDepth, bool hdr10, const std::vector<RpuHeader>& rpus, int ahead = 0) {
+      CDVLayerMerge::Layers l;
+      l.result = CDVLayerMerge::Layers::Result::JOINED;
+      l.container = CDVLayerMerge::Container::TRANSPORT_STREAM;
+      l.verified = false;
+      l.decodingTimes = true;
+      l.baseLengthSize = 4;
+      l.enhancementLengthSize = 4;
+      l.record.dv_profile = 7;
+      l.record.el_present_flag = 1;
+      l.record.dv_bl_signal_compatibility_id = 6;
+      l.rpuRecord.dv_profile = 8;
+      l.rpuRecord.dv_bl_signal_compatibility_id = 1;
+      l.baseDepth = baseDepth;
+      l.rpuJoin = hdr10;
+      CDVLayerMerge m;
+      m.Configure(l);
+      m.SetTimeBases(AVRational{1, 90000}, AVRational{1, 90000});
+      const Unit base = {0x02, 0x01, 0xaa};
+      const std::vector<uint8_t> bl = {0, 0, 0, 3, 0x02, 0x01, 0xaa};
+      Outcome o;
+      AVPacket* out = av_packet_alloc();
+      const auto drain = [&](bool end) {
+        while (m.Pop(out, end))
+        {
+          std::vector<Unit> units;
+          ++o.packets;
+          if (UnitsLength(out->data, static_cast<size_t>(out->size), 4, units) && !units.empty())
+          {
+            o.fromBase += units[0] == base;
+            o.units += units.size();
+            for (const Unit& u : units)
+            {
+              o.wrapped += Type(u) == 63;
+              o.rpus += Type(u) == 62;
+            }
+          }
+          int64_t difference = 0;
+          AVRational timeBase{0, 1};
+          o.timed += LayerTime(out, difference, timeBase);
+          av_packet_unref(out);
+        }
+      };
+      for (int i = 0; i < 8 + ahead; ++i)
+      {
+        AVPacket* p;
+        if (i < 8)
+        {
+          p = Packet(10 * i, RpuPacket(rpus[std::min(static_cast<size_t>(i), rpus.size() - 1)]), 10);
+          m.PushEnhancement(p);
+          av_packet_free(&p);
+        }
+        if (i >= ahead)
+        {
+          p = Packet(10 * (i - ahead), bl, 10);
+          m.PushBase(p);
+          av_packet_free(&p);
+        }
+        drain(false);
+      }
+      drain(true);
+      o.verification = m.GetVerification();
+      o.rpuOnly = m.RpuOnly();
+      o.profile = m.Record().dv_profile;
+      o.joined = m.GetCounts().joined;
+      o.refusal = m.Refusal();
+      av_packet_free(&out);
+      return o;
+    };
+    const auto said = [](const Outcome& o) {
+      return std::string(" (") +
+             (o.verification == V::VERIFIED  ? "a pair"
+              : o.verification == V::REFUSED ? "refused: " + o.refusal
+                                             : std::string("pending")) +
+             "; " + std::to_string(o.packets) + " packets out, " + std::to_string(o.joined) + " joined, " +
+             std::to_string(o.wrapped) + " wrapped units, " + std::to_string(o.rpus) + " RPUs, profile " +
+             std::to_string(o.profile) + ")";
+    };
+    // joined with the RPUs alone: each base packet with the RPU of its access unit and nothing else of the second
+    // track, no time of an enhancement picture, the record of profile 8.1
+    const auto rpusAlone = [](const Outcome& o) {
+      return o.verification == V::VERIFIED && o.rpuOnly && o.profile == 8 && o.joined == 8 && o.packets == 8 &&
+             o.fromBase == 8 && o.units == 16 && o.wrapped == 0 && o.rpus == 8 && o.timed == 0;
+    };
+    // joined with the layer: each base packet with the wrapped unit and the RPU of its access unit, profile 7
+    const auto withLayer = [](const Outcome& o) {
+      return o.verification == V::VERIFIED && !o.rpuOnly && o.profile == 7 && o.joined == 8 && o.packets == 8 &&
+             o.fromBase == 8 && o.units == 24 && o.wrapped == 8 && o.rpus == 8 && o.timed == 8;
+    };
+    // no pair: every packet of both tracks out as it came, nothing joined, and why
+    const auto refused = [](const Outcome& o) {
+      return o.verification == V::REFUSED && !o.rpuOnly && o.joined == 0 && o.packets == 16 && o.fromBase == 8 &&
+             o.wrapped == 0 && !o.refusal.empty();
+    };
+    // the case of profile 8.1, as it was: RPUs of profile 8 over a base in the colour of HDR10
+    Outcome o = run(10, true, {p8});
+    Check("RPUs of profile 8 (the residual disabled) on a second track, over a base in the colour of HDR10: its "
+          "RPUs alone are joined, none of its pictures, and the first track is profile 8.1" + said(o),
+          rpusAlone(o));
+    // (a) the same over a base in HLG, SDR or another colour: joined with the layer as profile 7, as before
+    o = run(10, false, {p8});
+    Check("  the same over a base in another colour than that of HDR10 (HLG, SDR): the pair with its layer, profile "
+          "7, as before" + said(o),
+          withLayer(o));
+    // (c) RPUs made for a base of another bit depth: no pair (the bridge draws no frame of it)
+    o = run(8, true, {p8});
+    Check("  the same with RPUs for a 10-bit base and a first track of 8 bits: no pair" + said(o), refused(o));
+    o = run(10, true, {fel});
+    Check("the RPUs of an enhancement layer: the pair with its layer, profile 7" + said(o), withLayer(o));
+    // (b) what the RPUs say of the layer, its size or its bit depth: the pair with its layer, as before
+    o = run(10, true, {same});
+    Check("  the RPUs of an enhancement layer of the size of the base: the pair with its layer, as before" + said(o),
+          withLayer(o));
+    o = run(10, true, {el8});
+    Check("  the RPUs of an 8-bit enhancement layer: the pair with its layer, as before" + said(o), withLayer(o));
+    // (c)
+    o = run(8, true, {fel});
+    Check("the RPUs of an enhancement layer for a 10-bit base, on a first track of 8 bits: no pair" + said(o),
+          refused(o));
+    o = run(8, true, {bl8});
+    Check("  the RPUs of an enhancement layer for an 8-bit base, on a first track of 8 bits: the pair with its layer" +
+              said(o),
+          withLayer(o));
+    o = run(10, true, {bl8});
+    Check("  the same RPUs on a first track of 10 bits: no pair" + said(o), refused(o));
+    o = run(0, true, {fel});
+    Check("a bit depth that the first track does not say does not speak against the pair" + said(o), withLayer(o));
+    o = run(10, true, {p8, fel}, 2);
+    Check("RPUs of profile 8 and RPUs of an enhancement layer, both before the first base packet: the pair with its "
+          "layer (no residual left out)" + said(o),
+          withLayer(o));
+    // (the case that this rule leaves as it is: what the first base packet finds decides, and a stream whose first
+    // RPUs disable the residual is joined with its RPUs alone, a residual in later ones not used)
+    o = run(10, true, {p8, fel});
+    Check("RPUs of profile 8 before the first base packet and of an enhancement layer after it: decided at the first "
+          "base packet, its RPUs alone" + said(o),
+          o.verification == V::VERIFIED && o.rpuOnly && o.joined == 8 && o.wrapped == 0 && o.rpus == 8);
   }
 
   if (argc == 5)
