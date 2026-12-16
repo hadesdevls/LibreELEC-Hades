@@ -109,6 +109,10 @@
 #                fail a check. And the setting of the LibreELEC settings add-on (LibreELEC-settings-9442, with
 #                stand-ins for Kodi: wifi_power_save_settings_test.py) on the add-on of the recipe, and the same with
 #                9442 reversed, which must fail
+#   firewallsettings (2.0) the firewall of the LibreELEC settings add-on when its service failed
+#                (LibreELEC-settings-9881, with stand-ins for Kodi: firewall_settings_test.py): said in its name and
+#                its help in every language, as before where it started well or is off; on the add-on of the
+#                recipe, and the same with 9881 reversed, which must fail
 #   internalwrite (2.0) write access to an internal partition in the LibreELEC settings add-on
 #                (LibreELEC-settings-9540, with stand-ins for Kodi: internal_write_settings_test.py, which also reads
 #                where /usr/lib/udevil/internal-mount of the tree leaves why a partition is read-only) on the add-on of
@@ -819,6 +823,25 @@ stage_wifips() {
   rg_rm $S/without
 }
 
+# (2.0) the firewall of the settings add-on when its service failed (firewall_settings_test.py, with stand-ins for
+# Kodi), and the same without 9881
+stage_firewallsettings() {
+  local L v S=$RG_W/firewallsettings
+  rg_fresh $S/src
+  addon_of_recipe $S/src firewall-settings || return 1
+  L=$RG_W/logs/firewall-settings.log
+  rg_log "$L" python3 -I "$HERE/firewall_settings_test.py" $S/src
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item firewall-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9881 $S/without; then
+    L=$RG_W/logs/firewall-settings.without-9881.log
+    rg_log "$L" python3 -I "$HERE/firewall_settings_test.py" $S/without
+    [ "$(rg_exit $L)" != 0 ] && rg_item firewall-settings.without-9881 PASSED "it fails without 9881: $(rg_last $L | cut -c1-120)" ||
+      rg_item firewall-settings.without-9881 FAILED "it passes without 9881"
+  else rg_item firewall-settings.without-9881 FAILED "it does not reverse"; fi
+  rg_rm $S/without
+}
+
 # (2.0) write access to an internal partition in the settings add-on (internal_write_settings_test.py, with stand-ins
 # for Kodi, and internal-mount of the tree for where it leaves why a partition is read-only), and the same without 9540
 stage_internalwrite() {
@@ -1243,4 +1266,4 @@ stage_sbroll() {
   rg_rm "$RG_W/sb-roll" "$T"
 }
 
-rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll" "$@"
+rg_main "menus today olderlook oldertext notice themeupdate installer picture termfont scripts netwait notreturned afternvidia nvidiasleep sleepreport wake wakesettings logfilter netaccess servicessettings flash clockzone wifips firewallsettings internalwrite sealsettings menulabel targetgen restorefilter keycopies confirm sealinit bootfonts factoryreset fsresize sbrenew sbkeysettings flashclear sbroll" "$@"
