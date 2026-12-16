@@ -84,18 +84,21 @@ namespace Hades.Installer
                 Pump(delegate { return true; }, 1);
                 MainForm.SecureAnswer = null;
                 askedOnce = asked == 2;
-                // the questions before writing say what Secure Boot does
-                using (ConfirmForm c = MainForm.AskErase(stick, L.T("Secure Boot: the installer makes a key for this PC and, when it is done, shows you a 4-digit code to type on the blue screen of the first start.")))
+                // the questions before writing say what Secure Boot does: the whole sentence, in the language of the window (and the one
+                // of the erase names the 4 digits of the code)
+                string eraseNote = L.T("Secure Boot: the installer makes a key for this PC and, when it is done, shows you a 4-digit code to type on the blue screen of the first start.");
+                using (ConfirmForm c = MainForm.AskErase(stick, eraseNote))
                 {
                     c.Show();
                     Save(c, Path.Combine(directory, "24-secure-confirm-erase.png"));
-                    wording &= c.Said.Contains("4-digit") || c.Said.Contains("4 cifras");
+                    wording &= c.Said.Contains(eraseNote) && eraseNote.Contains("4");
                 }
-                using (ConfirmForm c = MainForm.AskUpdate(has, "image.img.gz", false, L.T("Secure Boot is turned off for this update: the boot of Hades goes back to the one without Secure Boot, and the PC needs Secure Boot turned off in the BIOS until you update with the option ticked again.")))
+                string updateNote = L.T("Secure Boot is turned off for this update: the boot of Hades goes back to the one without Secure Boot, and the PC needs Secure Boot turned off in the BIOS until you update with the option ticked again.");
+                using (ConfirmForm c = MainForm.AskUpdate(has, "image.img.gz", false, updateNote))
                 {
                     c.Show();
                     Save(c, Path.Combine(directory, "25-secure-confirm-update-off.png"));
-                    wording &= c.Said.Contains("Secure Boot");
+                    wording &= c.Said.Contains(updateNote);
                 }
                 // the explanation itself: with every paragraph, and the plain one
                 var all = new Enroll.Look();

@@ -2249,8 +2249,9 @@ namespace Hades.Installer
                 Pump(delegate { return true; }, 1);
                 // (without an image nothing can be installed anywhere and the window says only that the image is
                 // missing: all that can be looked at then is that the disk is listed and its button is off)
-                bool ok = offered && !wholeReady &&
-                          (image == null || (wholeStatus.Contains("(" + ownLetter + ":)") && roomReady && otherWholeReady));
+                // (the status names the letter as the language brackets it: "(K:)", or "（K:）" in Chinese and Japanese)
+                bool named = wholeStatus.Contains("(" + ownLetter + ":)") || wholeStatus.Contains("（" + ownLetter + ":）");
+                bool ok = offered && !wholeReady && (image == null || (named && roomReady && otherWholeReady));
                 if (!ok) ++captureFailures;
                 File.WriteAllText(Path.Combine(directory, "9-state.txt"),
                                   (ok ? "ok:   " : "FAIL: ") + (image == null ? "(no image: only what does not need one) " : "") +
