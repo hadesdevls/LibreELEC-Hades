@@ -1,0 +1,109 @@
+From 918444b930d1a89176b21e131d013d26c53748c9 Mon Sep 17 00:00:00 2001
+From: alvarorichard <alvaro10048@protonmail.com>
+Date: Mon, 16 Nov 2026 01:06:03 -0300
+Subject: [PATCH] avutil/eval: apply the sign to root, taylor, while, random
+ and randomi
+
+These five cases in eval_expr() returned their result without
+multiplying it by e->value, so a leading minus was dropped and
+"A - f(x)" was evaluated as "A + f(x)".
+
+Fixes #26061.
+
+Reported-by: yutong
+
+Signed-off-by: alvarorichard <alvaro10048@protonmail.com>
+(cherry picked from commit 337b943273411be9714373da951f0eba8d551e0c)
+---
+ libavutil/eval.c       | 10 +++++-----
+ libavutil/tests/eval.c |  5 +++++
+ tests/ref/fate/eval    | 15 +++++++++++++++
+ 3 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/libavutil/eval.c b/libavutil/eval.c
+index 9b5ad218495c45daff99ca57640b4a1ae080d1a2..a62b9c50ced04543debe311e33e8863e92e9899a 100644
+--- a/libavutil/eval.c
++++ b/libavutil/eval.c
+@@ -256,19 +256,19 @@ static double eval_expr(Parser *p, AVExpr *e)
+ 
+         case e_random: {
+             COMPUTE_NEXT_RANDOM();
+-            return r * (1.0/UINT64_MAX);
++            return e->value * r * (1.0/UINT64_MAX);
+         }
+         case e_randomi: {
+             double min = eval_expr(p, e->param[1]);
+             double max = eval_expr(p, e->param[2]);
+             COMPUTE_NEXT_RANDOM();
+-            return min + (max - min) * r / UINT64_MAX;
++            return e->value * (min + (max - min) * r / UINT64_MAX);
+         }
+         case e_while: {
+             double d = NAN;
+             while (eval_expr(p, e->param[0]))
+                 d=eval_expr(p, e->param[1]);
+-            return d;
++            return e->value * d;
+         }
+         case e_taylor: {
+             double t = 1, d = 0, v;
+@@ -286,7 +286,7 @@ static double eval_expr(Parser *p, AVExpr *e)
+                 t *= x / (i+1);
+             }
+             p->var[id] = var0;
+-            return d;
++            return e->value * d;
+         }
+         case e_root: {
+             int i, j;
+@@ -328,7 +328,7 @@ static double eval_expr(Parser *p, AVExpr *e)
+                 }
+             }
+             p->var[0] = var0;
+-            return -low_v<high_v ? low : high;
++            return e->value * (-low_v<high_v ? low : high);
+         }
+         default: {
+             double d = eval_expr(p, e->param[0]);
+diff --git a/libavutil/tests/eval.c b/libavutil/tests/eval.c
+index c81aeb9ee707879c56028f3e1605c8615a05a61e..0da4dcbb55ab1f5dc0c13b202fb119affd37cc27 100644
+--- a/libavutil/tests/eval.c
++++ b/libavutil/tests/eval.c
+@@ -125,6 +125,11 @@ int main(int argc, char **argv)
+         "root(sin(ld(0))-1, 2)",
+         "root(sin(ld(0))+6+sin(ld(0)/12)-log(ld(0)), 100)",
+         "7000000B*random(0)",
++        "-taylor(1, 1)",
++        "100-root(ld(0)-3, 10)",
++        "st(0, 0); 100-while(lt(ld(0), 3), st(0, ld(0)+1)*2)",
++        "st(0, 42); st(1, random(0)); st(0, 42); ld(1)-random(0)",
++        "st(0, 42); 100-randomi(0, 10, 20)",
+         "squish(2)",
+         "-squish(2)",
+         "gauss(0.1)",
+diff --git a/tests/ref/fate/eval b/tests/ref/fate/eval
+index 196c1b5c86e59fa7595eff8021d2eb2dcc00032b..d07cc6ed007ce726376b08b2c526efa159110818 100644
+--- a/tests/ref/fate/eval
++++ b/tests/ref/fate/eval
+@@ -259,6 +259,21 @@ Evaluating 'root(sin(ld(0))+6+sin(ld(0)/12)-log(ld(0)), 100)'
+ Evaluating '7000000B*random(0)'
+ '7000000B*random(0)' -> 12864914.486611
+ 
++Evaluating '-taylor(1, 1)'
++'-taylor(1, 1)' -> -2.718282
++
++Evaluating '100-root(ld(0)-3, 10)'
++'100-root(ld(0)-3, 10)' -> 97.000000
++
++Evaluating 'st(0, 0); 100-while(lt(ld(0), 3), st(0, ld(0)+1)*2)'
++'st(0, 0); 100-while(lt(ld(0), 3), st(0, ld(0)+1)*2)' -> 94.000000
++
++Evaluating 'st(0, 42); st(1, random(0)); st(0, 42); ld(1)-random(0)'
++'st(0, 42); st(1, random(0)); st(0, 42); ld(1)-random(0)' -> 0.000000
++
++Evaluating 'st(0, 42); 100-randomi(0, 10, 20)'
++'st(0, 42); 100-randomi(0, 10, 20)' -> 84.799209
++
+ Evaluating 'squish(2)'
+ 'squish(2)' -> 0.000335
+ 

@@ -1,0 +1,55 @@
+From c9c017082f31ce6b85dbeee3e50ec48ade976962 Mon Sep 17 00:00:00 2001
+From: "Ronald S. Bultje" <rsbultje@gmail.com>
+Date: Sat, 5 Dec 2026 09:09:44 -0500
+Subject: [PATCH] avformat/av1dec: reset the Annex B demuxer state after
+ seeking
+
+annexb_read_packet() did not handle io_repositioned, so after a seek it kept
+the remaining temporal and frame unit sizes and the partial temporal unit in
+the av1_frame_merge filter from the old position, and no frame could be
+decoded afterwards, not even after seeking back to the start of the file.
+
+Flush the filter, reset the unit sizes and take the packet position from the
+new position, like obu_read_packet() does.
+
+Also set AVFMT_NO_BYTE_SEEK, like the obu demuxer: after a byte seek, the
+demuxer would read a temporal_unit_size from the middle of a unit.
+
+(cherry picked from commit c2ed39efdfc0b71ae5620c996409b0ad11aed319)
+---
+ libavformat/av1dec.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/av1dec.c b/libavformat/av1dec.c
+index 0a81db4ef04caca68e2eb24607f4c8ba3e050f05..3da55419142d779d8ccaec161034082120af2bcf 100644
+--- a/libavformat/av1dec.c
++++ b/libavformat/av1dec.c
+@@ -225,9 +225,18 @@ static int annexb_read_packet(AVFormatContext *s, AVPacket *pkt)
+ {
+     AV1DemuxContext *const c = s->priv_data;
+     uint32_t obu_unit_size;
+-    int64_t pos = c->pos;
++    int64_t pos;
+     int ret, len;
+ 
++    if (s->io_repositioned) {
++        av_bsf_flush(c->bsf);
++        c->temporal_unit_size = 0;
++        c->frame_unit_size = 0;
++        c->pos = avio_tell(s->pb);
++        s->io_repositioned = 0;
++    }
++    pos = c->pos;
++
+ retry:
+     if (avio_feof(s->pb)) {
+         if (c->temporal_unit_size || c->frame_unit_size)
+@@ -293,7 +302,7 @@ const FFInputFormat ff_av1_demuxer = {
+     .p.name         = "av1",
+     .p.long_name    = NULL_IF_CONFIG_SMALL("AV1 Annex B"),
+     .p.extensions   = "obu",
+-    .p.flags        = AVFMT_GENERIC_INDEX | AVFMT_NOTIMESTAMPS,
++    .p.flags        = AVFMT_GENERIC_INDEX | AVFMT_NO_BYTE_SEEK | AVFMT_NOTIMESTAMPS,
+     .p.priv_class   = &av1_demuxer_class,
+     .priv_data_size = sizeof(AV1DemuxContext),
+     .flags_internal = FF_INFMT_FLAG_INIT_CLEANUP,
