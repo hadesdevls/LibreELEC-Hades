@@ -75,6 +75,24 @@ check "the menus are as they were but for the block of one start (grub.cfg, sysl
 update
 check "a second update writes nothing and says nothing of the theme" "$(said "theme of the boot menu")/$(tail -1 "$CASE/update.out")/$(as_theme "$NEW")" "0/exit 0/same"
 
+# (2.0, D5) menus whose entry that shows the internal disks says that some partitions are writable, as internal-disks
+# label writes it (menu_label_test.sh): the update leaves them as they are but for the block of one start, so they
+# still say it (the class of grub.cfg, the three lines of syslinux.cfg)
+setup writable "$OLD" "$NEW" yes
+sed -i 's/^menuentry "Run (internal disks read-only)" --class hades-internal {$/menuentry "Run (internal disks read-only)" --class hades-internal-write {/' \
+  "$CASE/boot/EFI/BOOT/grub.cfg"
+sed -i -e 's/^  MENU LABEL Run (internal disks read-only)$/  MENU LABEL Run (internal disks, some writable)/' \
+  -e 's/^                Like Run, and shows the internal disks, mounted read-only\.$/                Like Run; the partitions chosen in the settings are writable./' \
+  -e 's/^SAY internal:  like run, and shows the internal disks, mounted read-only$/SAY internal:  like run; the partitions chosen in the settings are writable/' \
+  "$CASE/boot/syslinux.cfg"
+cp "$CASE/boot/EFI/BOOT/grub.cfg" "$CASE/grub.before"; cp "$CASE/boot/syslinux.cfg" "$CASE/syslinux.before"
+d5() { echo "$(grep -c -- '--class hades-internal-write {$' "$1") $(grep -c -e 'some writable)$' -e 'settings are writable\.$' -e 'settings are writable$' "$2")"; }
+before=$(d5 "$CASE/grub.before" "$CASE/syslinux.before")
+update
+check "menus that say writable ($before) say it after the update, as they were but for the block of one start" \
+  "$(d5 "$CASE/boot/EFI/BOOT/grub.cfg" "$CASE/boot/syslinux.cfg")/$(tail -1 "$CASE/update.out")/$(noonce "$CASE/boot/EFI/BOOT/grub.cfg" | cmp -s - "$CASE/grub.before" && noonce "$CASE/boot/syslinux.cfg" | cmp -s - "$CASE/syslinux.before" && echo same)" \
+  "1 3/exit 0/same"
+
 setup nosystheme "$OLD" none yes; update
 check "an update to a system without the theme leaves the theme of before and says nothing of it" \
   "$(said "theme of the boot menu")/$(tail -1 "$CASE/update.out")/$(as_theme "$OLD")" "0/exit 0/same"

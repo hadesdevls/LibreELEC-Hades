@@ -16,7 +16,8 @@
 #   themeupdate  the theme of the boot menu in an update in place (update.sh, theme_update) through the busybox of
 #                the initramfs, the menus of today and the theme of REGRESS_LE_OLD (default v1.0) as the one updated
 #                from (theme_update_test.sh); the update.sh of REGRESS_LE_OLD, which has no theme_update, must fail
-#                its 7 checks
+#                its 7 checks; (2.0, D5) menus that say the entry that shows the internal disks writes still say it
+#                after the update, and an update.sh that gives that entry its read-only class back must fail 1 check
 #   installer    what the init of the initramfs leaves for modprobe in a start of the boot entry "Installer"
 #                (installer_modprobe_test.sh): no driver of NVIDIA or of Bluetooth loads by its alias, with the
 #                busybox of the initramfs and the modules of the build folder; the init of REGRESS_LE_OLD (default
@@ -262,6 +263,17 @@ stage_themeupdate() {
   rg_log "$L" bash "$HERE/theme_update_test.sh" "$bb" "$O/$U" "$T/$TH" "$O/$TH" "$G" "$SY"
   v=$(rg_fails "$L" 7 '^FAIL ')
   rg_item theme-update.old "$(rg_say "$v")" "$(rg_rest "$v") (update.sh of $old)"
+  # (2.0, D5) an update.sh that gives the entry that shows the internal disks its read-only class back, at its end
+  rg_fresh "$RG_W/le-theme-d5"
+  sed 's|^once_update$|once_update\nsed -i "s/ --class hades-internal-write {/ --class hades-internal {/" "$MENU"|' "$T/$U" \
+    > "$RG_W/le-theme-d5/update.sh"
+  L=$RG_W/logs/theme-update-d5.log
+  if grep -q 'class hades-internal {/" "$MENU"$' "$RG_W/le-theme-d5/update.sh"; then
+    rg_log "$L" bash "$HERE/theme_update_test.sh" "$bb" "$RG_W/le-theme-d5/update.sh" "$T/$TH" "$O/$TH" "$G" "$SY"
+    v=$(rg_fails "$L" 1 '^FAIL ')
+    rg_item theme-update.mut.d5 "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -m1 '^FAIL ' "$L" | cut -c6-120)"
+  else rg_item theme-update.mut.d5 FAILED "the mutation does not apply to update.sh"; fi
+  rg_rm "$RG_W/le-theme-d5"
 }
 
 stage_installer() {
