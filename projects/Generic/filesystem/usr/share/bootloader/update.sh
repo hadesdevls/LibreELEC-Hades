@@ -204,14 +204,16 @@ efi_update() {
 # which put it in HADES_SB_DIR) and the new KERNEL. Here GRUB takes the place of the one of before, and shim and
 # MokManager become the ones of the new system, each one written as efi_update writes a file: next to its place, written
 # through and read back, then renamed over it, so that a power cut leaves the one of before or the new one, each of
-# them signed. GRUB goes first: a new GRUB with the shim of before starts, and so does the GRUB of before with a new
-# shim. Without a signed GRUB (an init of before Secure Boot signs nothing), GRUB is left as it is, signed for this
-# computer, and that is said. Nothing else on the partition is touched; fbx64.efi is never written.
+# them signed. GRUB goes first, and shim and MokManager only once it is in place: a new GRUB with the shim of before
+# starts (a power cut between the two), and where the new GRUB cannot be written the shim of before stays with the
+# GRUB of before, the pair that started this system. Without a signed GRUB (an init of before Secure Boot signs
+# nothing), GRUB is left as it is, signed for this computer, and that is said. Nothing else on the partition is
+# touched; fbx64.efi is never written.
 sb_installed() {
   [ -f "$BOOT_ROOT/HADES-SB.CER" ] && [ -f "$BOOT_ROOT/EFI/BOOT/mmx64.efi" ] && [ -f "$BOOT_ROOT/EFI/BOOT/grubx64.efi" ]
 }
 
-# sb_put <from> <name in EFI/BOOT> <what it is, for the log>
+# sb_put <from> <name in EFI/BOOT> <what it is, for the log>. 1: it could not be replaced (it is the one of before)
 sb_put() {
   local to="$BOOT_ROOT/EFI/BOOT/$2"
   if [ ! -f "$1" ]; then
@@ -227,11 +229,13 @@ sb_put() {
   else
     rm -f "$to.new"
     say "Secure Boot: EFI/BOOT/$2 could not be replaced: it is $3 of before"
+    return 1
   fi
+  return 0
 }
 
 sb_update() {
-  local was
+  local was grub=yes
   sb_installed || return 0
   was=$(flash_is)
   if [ "$was" = ro ] && ! mount -o remount,rw "$BOOT_ROOT"; then
@@ -239,12 +243,19 @@ sb_update() {
     return 0
   fi
   if [ -n "$HADES_SB_DIR" ] && [ -f "$HADES_SB_DIR/grubx64.efi.signed" ]; then
-    sb_put "$HADES_SB_DIR/grubx64.efi.signed" grubx64.efi "GRUB, signed for this computer,"
+    sb_put "$HADES_SB_DIR/grubx64.efi.signed" grubx64.efi "GRUB, signed for this computer," || grub=no
   else
     say "Secure Boot: GRUB is left as it is, signed for this computer: this update did not sign a new one"
   fi
-  sb_put "$SYSTEM_ROOT/usr/share/hades-secureboot/mmx64.efi" mmx64.efi "MokManager"
-  sb_put "$SYSTEM_ROOT/usr/share/hades-secureboot/shimx64.efi" bootx64.efi "shim"
+  # (a new GRUB that could not be put in place: shim and MokManager stay the ones of before too. The shim of before
+  # started the GRUB of before in this very start, and that GRUB starts the new kernel, which is signed with the same
+  # key; a new shim has never been tried with the GRUB of before, and a newer shim may refuse an older GRUB)
+  if [ $grub = yes ]; then
+    sb_put "$SYSTEM_ROOT/usr/share/hades-secureboot/mmx64.efi" mmx64.efi "MokManager"
+    sb_put "$SYSTEM_ROOT/usr/share/hades-secureboot/shimx64.efi" bootx64.efi "shim"
+  else
+    say "Secure Boot: shim and MokManager are left as they are, with the GRUB of before"
+  fi
   sync
   if [ "$was" = ro ] && ! mount -o remount,ro "$BOOT_ROOT"; then
     say "the boot partition could not be made read-only again"

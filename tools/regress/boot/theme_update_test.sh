@@ -11,8 +11,10 @@
 #   <busybox>          the busybox of an initramfs (build.*/initramfs/usr/bin/busybox)
 #   <theme ...>        folders as packages/tools/grub/theme/hades (of the tree, and of the version updated from)
 #   <grub.cfg>, <syslinux.cfg>  the menus of an image (scripts/mkimage writes them; mcopy them from its first partition)
-# With the update.sh of before 1.0 + 1 (no theme_update) 7 checks fail. Exit 0 when every check passes, 1 when one
-# fails, 2 when the test could not run.
+# With Secure Boot (sb_update): GRUB signed for the computer first, then shim and MokManager; where the new GRUB cannot be
+# put in place, shim and MokManager stay the ones of before (the pair that started the system).
+# With the update.sh of before 1.0 + 1 (no theme_update, no sb_update) 9 checks fail. Exit 0 when every check passes, 1
+# when one fails, 2 when the test could not run.
 set -u
 export LC_ALL=C
 BBI=${1:-}; UPD=${2:-}; NEW=${3:-}; OLD=${4:-}; GRUBCFG=${5:-}; SYSCFG=${6:-}
@@ -46,7 +48,7 @@ update() { # [free KiB that df says]
       -e "s#^KMSG=/dev/kmsg#KMSG=$CASE/kmsg#" -e "s#^WORK=/tmp/hades-update-menu#WORK=$CASE/work/u#" -e "1a . $T/shim.sh" \
       -e 's/ >\$KMSG / >>$KMSG /' "$UPD" > "$CASE/update.sh"
   timeout 120 env -i PATH="$T/bb" HT="$CASE" HT_DF="${1:-}" BOOT_ROOT="$CASE/boot" SYSTEM_ROOT="$CASE/sys" \
-    "$T/bb/sh" "$CASE/update.sh" > "$CASE/update.out" 2>&1
+    HADES_SB_DIR="${SBDIR:-}" "$T/bb/sh" "$CASE/update.sh" > "$CASE/update.out" 2>&1
   echo "exit $?" >> "$CASE/update.out"
 }
 said() { grep -c "$1" "$CASE/update.out"; }
@@ -113,6 +115,26 @@ check "a file that cannot be written keeps the theme.cfg of before, and that is 
   "$(said "keeps its theme.cfg of before")/$(tail -1 "$CASE/update.out")/$(cmp -s "$OLD/theme.cfg" "$CASE/boot/EFI/BOOT/hades/theme.cfg" && echo old)/$(leftovers)" "1/exit 0/old/0"
 chmod u+w "$CASE/boot/EFI/BOOT/hades/1920x1080"; update
 check "the next update writes what was missing" "$(said "is now the one of this system")/$(as_theme "$NEW")" "1/same"
+
+# (Secure Boot) a boot partition that starts with Secure Boot (shim as bootx64.efi, MokManager, GRUB signed for the
+# computer, its certificate) and the GRUB that the init signed (HADES_SB_DIR): GRUB first, then shim and MokManager
+sbsetup() {
+  setup "$1" "$OLD" "$NEW" yes
+  echo cert > "$CASE/boot/HADES-SB.CER"; echo old-shim > "$CASE/boot/EFI/BOOT/bootx64.efi"
+  echo old-mm > "$CASE/boot/EFI/BOOT/mmx64.efi"; echo old-grub > "$CASE/boot/EFI/BOOT/grubx64.efi"
+  mkdir -p "$CASE/sys/usr/share/hades-secureboot" "$CASE/sb"
+  echo new-shim > "$CASE/sys/usr/share/hades-secureboot/shimx64.efi"; echo new-mm > "$CASE/sys/usr/share/hades-secureboot/mmx64.efi"
+  echo new-grub > "$CASE/sb/grubx64.efi.signed"; SBDIR=$CASE/sb
+}
+efi() { echo "$(cat "$CASE/boot/EFI/BOOT/grubx64.efi") $(cat "$CASE/boot/EFI/BOOT/bootx64.efi") $(cat "$CASE/boot/EFI/BOOT/mmx64.efi")"; }
+sbsetup sb; update
+check "Secure Boot: the signed GRUB, shim and MokManager of the update are put in place" \
+  "$(efi)/$(tail -1 "$CASE/update.out")" "new-grub new-shim new-mm/exit 0"
+# (the new GRUB cannot be put in place: a folder where it is written first)
+sbsetup sbgrub; mkdir -p "$CASE/boot/EFI/BOOT/grubx64.efi.new/x"; update
+check "Secure Boot: a new GRUB that cannot be put in place leaves shim and MokManager as they were, and that is said" \
+  "$(efi)/$(said "shim and MokManager are left as they are")/$(tail -1 "$CASE/update.out")" "old-grub old-shim old-mm/1/exit 0"
+SBDIR=""
 
 echo "theme-update: $ok checks passed, $bad failed"
 [ $bad = 0 ]

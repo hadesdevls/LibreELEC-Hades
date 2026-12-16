@@ -15,8 +15,8 @@
 #                the image (failed_notice_test.sh); a script that does nothing must fail its 7 checks
 #   themeupdate  the theme of the boot menu in an update in place (update.sh, theme_update) through the busybox of
 #                the initramfs, the menus of today and the theme of REGRESS_LE_OLD (default v1.0) as the one updated
-#                from (theme_update_test.sh); the update.sh of REGRESS_LE_OLD, which has no theme_update, must fail
-#                its 7 checks; (2.0, D5) menus that say the entry that shows the internal disks writes still say it
+#                from (theme_update_test.sh), and with Secure Boot (sb_update) GRUB first, shim and MokManager only
+#                once it is in place; the update.sh of REGRESS_LE_OLD, which has neither, must fail its 9 checks; (2.0, D5) menus that say the entry that shows the internal disks writes still say it
 #                after the update, and an update.sh that gives that entry its read-only class back must fail 1 check
 #   installer    what the init of the initramfs leaves for modprobe in a start of the boot entry "Installer"
 #                (installer_modprobe_test.sh): no driver of NVIDIA or of Bluetooth loads by its alias, with the
@@ -345,7 +345,7 @@ stage_themeupdate() {
   rg_item theme-update "$(rg_say "$v")" "$(rg_rest "$v")"
   L=$RG_W/logs/theme-update-old.log
   rg_log "$L" bash "$HERE/theme_update_test.sh" "$bb" "$O/$U" "$T/$TH" "$O/$TH" "$G" "$SY"
-  v=$(rg_fails "$L" 7 '^FAIL ')
+  v=$(rg_fails "$L" 9 '^FAIL ')
   rg_item theme-update.old "$(rg_say "$v")" "$(rg_rest "$v") (update.sh of $old)"
   # (2.0, D5) an update.sh that gives the entry that shows the internal disks its read-only class back, at its end
   rg_fresh "$RG_W/le-theme-d5"
