@@ -10,6 +10,14 @@ PKG_URL="https://gstreamer.freedesktop.org/src/gst-plugins-bad/${PKG_NAME}-${PKG
 PKG_DEPENDS_TARGET="toolchain gst-plugins-base"
 PKG_LONGDESC="GStreamer Bad Plug-ins is a set of plug-ins that aren't up to par compared to the rest."
 
+if [ "${BLUETOOTH_SUPPORT}" = "yes" ]; then
+  # Hades: the aptX (and aptX HD) and LDAC codecs that PulseAudio's codecs of Bluetooth use
+  PKG_DEPENDS_TARGET+=" ldacBT libfreeaptx"
+  PKG_GST_PLUGINS_BAD_BT_CODECS="-Dldac=enabled -Dopenaptx=enabled"
+else
+  PKG_GST_PLUGINS_BAD_BT_CODECS="-Dldac=disabled -Dopenaptx=disabled"
+fi
+
 pre_configure_target() {
   PKG_MESON_OPTS_TARGET="-Dgst_play_tests=false \
                          -Daccurip=disabled \
@@ -85,6 +93,7 @@ pre_configure_target() {
                          -Dapplemedia=disabled \
                          -Dassrender=disabled \
                          -Dbluez=disabled \
+                         ${PKG_GST_PLUGINS_BAD_BT_CODECS} \
                          -Dbs2b=disabled \
                          -Dbz2=disabled \
                          -Dchromaprint=disabled \

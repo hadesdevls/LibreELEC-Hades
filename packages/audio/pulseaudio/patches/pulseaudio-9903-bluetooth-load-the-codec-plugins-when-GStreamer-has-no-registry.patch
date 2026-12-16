@@ -1,0 +1,99 @@
+From b9eea9bfd5468519fdf521c92158b849e568b13e Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:29:41 +0000
+Subject: [PATCH] bluetooth: load the codec plugins when GStreamer has no
+ registry
+
+GStreamer can be built without its plugin registry (-Dregistry=false,
+GST_DISABLE_REGISTRY in gstconfig.h). gst_init() then never scans the
+plugin directory, and gst_element_factory_find() finds no element of a
+plugin that was not loaded by hand: the aptX, aptX HD and LDAC codecs
+of bluez5-gstreamer report their elements (openaptxenc, openaptxdec,
+ldacenc) as missing and are never offered to BlueZ, even with the
+plugins installed.
+
+When GStreamer has no registry, load the plugins that the codecs use by
+path, right after gst_init(): coreelements (capsfilter), app (appsink),
+openaptx and ldac, from the plugin directory that gstreamer-1.0.pc
+names. A plugin that cannot be loaded is logged and leaves its codec
+unavailable, as it is without the plugin; nothing changes with a
+GStreamer that has a registry.
+---
+ meson.build                             |  1 +
+ src/modules/bluetooth/a2dp-codec-util.c | 44 +++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+)
+
+diff --git a/meson.build b/meson.build
+index ba3d01d..fe34a5f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -828,6 +828,7 @@ if get_option('daemon')
+     have_bluez5_gstreamer = true
+     cdata.set('HAVE_GSTLDAC', 1)
+     cdata.set('HAVE_GSTAPTX', 1)
++    cdata.set_quoted('PA_GST_PLUGINS_DIR', bluez5_gst_dep.get_variable(pkgconfig : 'pluginsdir'))
+   endif
+ endif
+ 
+diff --git a/src/modules/bluetooth/a2dp-codec-util.c b/src/modules/bluetooth/a2dp-codec-util.c
+index 43cf34b..beba9f6 100644
+--- a/src/modules/bluetooth/a2dp-codec-util.c
++++ b/src/modules/bluetooth/a2dp-codec-util.c
+@@ -73,6 +73,46 @@ static const pa_a2dp_endpoint_conf *pa_a2dp_endpoint_configurations[] = {
+     &pa_a2dp_endpoint_conf_faststream,
+ };
+ 
++#if (defined(HAVE_GSTAPTX) || defined(HAVE_GSTLDAC)) && defined(GST_DISABLE_REGISTRY)
++/* A GStreamer built without a plugin registry never scans its plugin
++ * directory, so none of the elements the codecs use would be found. Load
++ * those plugins by path instead: coreelements (capsfilter), app (appsink)
++ * and the codecs themselves. A plugin that is missing only leaves its codec
++ * unavailable, as it would be without the plugin installed. */
++static const char * const gst_codec_plugins[] = {
++    "libgstcoreelements.so",
++    "libgstapp.so",
++#ifdef HAVE_GSTAPTX
++    "libgstopenaptx.so",
++#endif
++#ifdef HAVE_GSTLDAC
++    "libgstldac.so",
++#endif
++};
++
++static void load_gst_codec_plugins(void) {
++    unsigned int i;
++
++    for (i = 0; i < PA_ELEMENTSOF(gst_codec_plugins); i++) {
++        char *path = pa_sprintf_malloc("%s" PA_PATH_SEP "%s", PA_GST_PLUGINS_DIR, gst_codec_plugins[i]);
++        GError *error = NULL;
++        GstPlugin *plugin;
++
++        plugin = gst_plugin_load_file(path, &error);
++        if (plugin) {
++            pa_log_info("Loaded GStreamer plugin %s", path);
++            gst_object_unref(plugin);
++        } else {
++            pa_log_info("Could not load GStreamer plugin %s: %s", path, error ? error->message : "unknown error");
++            if (error)
++                g_error_free(error);
++        }
++
++        pa_xfree(path);
++    }
++}
++#endif
++
+ unsigned int pa_bluetooth_a2dp_endpoint_conf_count(void) {
+     return PA_ELEMENTSOF(pa_a2dp_endpoint_configurations);
+ }
+@@ -124,6 +164,10 @@ void pa_bluetooth_a2dp_codec_gst_init(void) {
+         return;
+     }
+     pa_log_info("GStreamer initialisation done");
++
++#ifdef GST_DISABLE_REGISTRY
++    load_gst_codec_plugins();
++#endif
+ #endif
+ }
+ 
