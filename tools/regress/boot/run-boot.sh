@@ -247,13 +247,14 @@ busybox_of_image() {
 }
 
 # the menus that scripts/mkimage writes for the Generic image: the variables of the boot entries (from
-# HIDE_INTERNAL_DISKS to BOOT_OPTIONS) and the two here-documents of syslinux.cfg and grub.cfg, run with identifiers made
-# here; status 1 when they are not where they were
+# HIDE_INTERNAL_DISKS to BOOT_OPTIONS) and the two here-documents of syslinux.cfg and grub.cfg (their first line with or
+# without the "|| die ..." that mkimage writes after it), run with identifiers made here; status 1 when they are not
+# where they were
 menus_of_mkimage() {
   local out=$1 mk=$LT/scripts/mkimage
   rg_fresh "$out"
   awk '/^HIDE_INTERNAL_DISKS=/, /^BOOT_OPTIONS=/ { print }
-       /^  cat <<EOF >"\$\{IMG_TMP\}\/(syslinux|grub)\.cfg"$/, /^EOF$/ { print }' "$mk" > "$out/menus.sh"
+       /^  cat <<EOF >"\$\{IMG_TMP\}\/(syslinux|grub)\.cfg"( \|\| die "[^"]*")?$/, /^EOF$/ { print }' "$mk" > "$out/menus.sh"
   [ "$(grep -c '^  cat <<EOF >' "$out/menus.sh")" = 2 ] && grep -q '^BOOT_OPTIONS=' "$out/menus.sh" ||
     { echo "the boot entries are not where they were in scripts/mkimage"; return 1; }
   ( IMG_TMP=$out UUID_SYSTEM=0A1B-2C3D UUID_STORAGE=0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d KERNEL_NAME=KERNEL
