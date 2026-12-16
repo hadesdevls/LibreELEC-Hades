@@ -24,9 +24,15 @@
 #           (pcon_common_test.c) of the route to the HDMI sink, the verdict, the list of converters, the 16 bytes of
 #           DVBRIDGE_DV_CONVERTER_ID, the refusals through a converter and the InfoFrame SDP. And the other way: each
 #           mutant of MUTANTS_COMMON in pcon_policy.py, caught by a check.
+#   lspconls  Dolby Vision through the level-shifter mode of the LSPCON of the board, an MCDP2800, on i915 (linux-9834,
+#           9835): the five files of i915 that it changes, unpacked from the archive of the recipe with what every
+#           patch of the recipe changes in them (in the order of scripts/unpack, with -F0), and the rules of
+#           lspcon_ls_src.py on them: where the driver switches the chip and reads each switch back, what it does when
+#           a switch or a detection finds something wrong, and what keeps away from the chip's native AUX while it is
+#           in that mode. And the other way: each mutant of lspcon_ls_src.py made in them, caught by a rule.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus; pconpolicy and pconcommon need only the recipe and a C
-# compiler. Writes only under $REGRESS_WORK/linux.
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus and lspconls; pconpolicy and pconcommon need
+# only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -152,4 +158,52 @@ stage_pconcommon() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus pconpolicy pconcommon" "$@"
+stage_lspconls() {
+  local T=$RG_W/le-ls S=$RG_W/src-ls L ver sha name tb f n x total=0 made=0 caught=0 missed=
+  local files="intel_audio intel_ddi intel_dp intel_hdmi intel_lspcon" globs=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item lspconls FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  read -r ver sha name < <($RG_PY "$HERE/dcn_packets.py" recipe "$T/packages/linux/package.mk")
+  [ -n "$ver" ] && [ ${#sha} = 64 ] && [ -n "$name" ] || { rg_item lspconls FAILED "no version or hash of linux at $REGRESS_LE_REF"; return 1; }
+  tb=$(rg_source linux "$name") || { rg_item lspconls FAILED "no $name in REGRESS_SOURCES"; return 1; }
+  [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { rg_item lspconls FAILED "sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
+  rg_fresh "$S"
+  for f in $files; do globs="$globs */drivers/gpu/drm/i915/display/$f.c"; done
+  # (the patterns are for tar, not for the shell)
+  set -f
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards $globs
+  x=$?
+  set +f
+  [ $x = 0 ] || { rg_item lspconls FAILED "unpack $tb"; return 1; }
+  L=$RG_W/logs/lspconls.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/lspcon_ls_src.py" patch "$S"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/lspconls-check.log && rg_log "$L" $RG_PY "$HERE/lspcon_ls_src.py" check "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^lspcon ls source: [0-9]* rules, 0 failed$' "$L"; then
+    rg_item lspconls PASSED "$(grep -a -m1 '^patches:' "$RG_W/logs/lspconls.log"); $(grep -a -m1 '^lspcon ls source:' "$L")"
+  else
+    rg_item lspconls FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant made in the patched files, and caught by a rule (status 1 with a FAILED line; 2: not made)
+  L=$RG_W/logs/lspconls-mutants.log
+  : > "$L"
+  for n in $($RG_PY "$HERE/lspcon_ls_src.py" mutants); do
+    total=$((total + 1))
+    $RG_PY "$HERE/lspcon_ls_src.py" check "$S" "$n" > "$RG_W/tmp/lspconls-$n.log" 2>&1
+    x=$?
+    [ $x != 2 ] && made=$((made + 1))
+    if [ $x = 1 ] && grep -a -q '^FAILED ' "$RG_W/tmp/lspconls-$n.log"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$RG_W/tmp/lspconls-$n.log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n (exit $x): $(grep -a -m1 '^MUTANT' "$RG_W/tmp/lspconls-$n.log") $(tail -n 1 "$RG_W/tmp/lspconls-$n.log")" >> "$L"
+    fi
+  done
+  if [ "$total" -ge 20 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+    rg_item lspconls.mutants PASSED "$caught of $total mutants caught by a rule: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item lspconls.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$S"
+}
+
+rg_main "dcnhdr10plus pconpolicy pconcommon lspconls" "$@"

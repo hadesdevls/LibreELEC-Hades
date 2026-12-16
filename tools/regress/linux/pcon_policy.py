@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""The policy of Dolby Vision through a DisplayPort to HDMI converter on i915 (intel_dv_pcon_policy.h), and what every
-driver says of it in the same way (drm_dvbridge_pcon.h); see run-linux.sh.
+"""The policy of Dolby Vision through a DisplayPort to HDMI converter on i915 (intel_dv_pcon_policy.h, with the
+level-shifter mode of an MCDP2800), and what every driver says of it in the same way (drm_dvbridge_pcon.h); see
+run-linux.sh.
 
 pcon_policy.py header <out>          the header as the patches of the recipe in $RG_TREE make it (it is not in Linux): every
                                      part of them for it, in the order of scripts/unpack, with -F0, into an empty folder
@@ -46,10 +47,53 @@ MUTANTS = (
      'return ds_hdmi && !frl ? INTEL_DV_PCON_ROUTE_BRANCH', 'return ds_hdmi && !frl && dv_standard ? INTEL_DV_PCON_ROUTE_BRANCH'),
     ('hiddenlisted', 'a converter that does not declare itself taken as listed by the lists of a branch device',
      '\tif (route != INTEL_DV_PCON_ROUTE_BRANCH)\n\t\treturn false;\n', ''),
-    ('lspconunlisted', 'an LSPCON on no list, the list of converters either',
-     '\tif (route == INTEL_DV_PCON_ROUTE_LSPCON)\n\t\treturn converter_listed;\n', ''),
+    ('lspconunlisted', 'an LSPCON on no list in either of its modes, the list of converters either',
+     '\tif (route == INTEL_DV_PCON_ROUTE_LSPCON || route == INTEL_DV_PCON_ROUTE_LSPCON_LS)\n\t\treturn converter_listed;\n',
+     ''),
     ('noroute', 'a verdict without a route',
      'if (route == INTEL_DV_PCON_ROUTE_NONE || param == 0)', 'if ((void)route, param == 0)'),
+    # the level-shifter mode of an MCDP2800 (linux-9835)
+    ('pconmc2800', 'the PCON route left on for an MCDP2800, which drops the Dolby vendor InfoFrame there',
+     '\tif (lspcon && lspcon_ls)\n\t\treturn INTEL_DV_PCON_ROUTE_LSPCON_LS;\n', '\t(void)lspcon_ls;\n'),
+    ('lsanylspcon', 'the level-shifter route for an MCDP2800 that the VBT does not name as the LSPCON of the board',
+     '\tif (lspcon && lspcon_ls)\n', '\tif (lspcon_ls)\n'),
+    ('ps175ls', 'the level-shifter route for another maker (a Parade PS175) whose id reads MC2800',
+     'oui[0] == 0x00 && oui[1] == 0x60 && oui[2] == 0xad &&', ''),
+    ('anymegachips', 'the level-shifter route for any chip of MegaChips',
+     '!memcmp(device_id, "MC2800", 6)', "device_id[0] == 'M'"),
+    ('noswitchback', 'the chip left in its level-shifter mode at the end of the tunnel',
+     'return !next_ls;', 'return (void)next_ls, false;'),
+    ('noreadback', 'the switch to the level-shifter mode not read back from its mode register',
+     '\tif (!mode_ls)\n\t\treturn INTEL_DV_LSPCON_LS_MODE;\n', '\t(void)mode_ls;\n'),
+    ('nohpdcheck', 'the switch taken without the display\'s HPD', '\tif (!hpd)\n\t\treturn INTEL_DV_LSPCON_LS_HPD;\n',
+     '\t(void)hpd;\n'),
+    ('enteredsame', 'the switch taken with the EDID of another display',
+     '\tif (!edid_same)\n\t\treturn INTEL_DV_LSPCON_LS_DISPLAY;\n', '\t(void)edid_same;\n'),
+    ('pconnoaux', 'the PCON mode taken back without its native AUX',
+     'return mode_pcon && native_aux ?', 'return (void)native_aux, mode_pcon ?'),
+    ('abovelimit', 'the tunnel let past the 340 MHz of the level-shifter mode',
+     'return declared < 340000 ? declared : 340000;', 'return declared;'),
+    ('nolimitunknown', 'no limit where the chip declares none', '\tif (declared <= 0)\n\t\treturn 165000;\n', ''),
+    ('resumels', 'resume, IRQ_HPD and the link checks let use native AUX in the level-shifter mode',
+     'return !ls;', 'return (void)ls, true;'),
+    ('holdforever', 'a display gone past the hold taken as still there',
+     'return held ? INTEL_DV_LSPCON_LS_OK : INTEL_DV_LSPCON_LS_GONE;', 'return (void)held, INTEL_DV_LSPCON_LS_OK;'),
+    ('detectedid', 'another display in the level-shifter mode taken as the same one',
+     'return edid_same ? INTEL_DV_LSPCON_LS_OK : INTEL_DV_LSPCON_LS_DISPLAY;',
+     'return (void)edid_same, INTEL_DV_LSPCON_LS_OK;'),
+    ('unblockchip', 'a refusal about the chip ended by a detection of the same display',
+     '\tif (intel_dv_lspcon_ls_chip(fail) && !other_display)\n\t\treturn fail;\n', '\t(void)other_display;\n'),
+    ('unblocknoread', 'a refusal ended by a detection that read no EDID',
+     'if (fail == INTEL_DV_LSPCON_LS_OK || !display_read)', 'if ((void)display_read, fail == INTEL_DV_LSPCON_LS_OK)'),
+    ('chipdisplay', 'a display gone taken for a refusal about the chip, never ended by the display coming back',
+     'fail == INTEL_DV_LSPCON_LS_PCON;', 'fail == INTEL_DV_LSPCON_LS_PCON || fail == INTEL_DV_LSPCON_LS_GONE;'),
+    ('takesblocked', 'the level-shifter mode taken while it is refused',
+     'fail == INTEL_DV_LSPCON_LS_OK && signalling_ok;', 'fail != INTEL_DV_LSPCON_LS_COUNT && signalling_ok;'),
+    ('lssignalling', 'Low-Latency or the HDMI 1.4b signal through the level-shifter mode',
+     'fail == INTEL_DV_LSPCON_LS_OK && signalling_ok;', '((void)signalling_ok, fail == INTEL_DV_LSPCON_LS_OK);'),
+    ('lsroute', 'the level-shifter mode taken for the PCON route of another LSPCON',
+     'return route == INTEL_DV_PCON_ROUTE_LSPCON_LS && intel_dv_pcon_takes(verdict) &&',
+     'return (route == INTEL_DV_PCON_ROUTE_LSPCON_LS || route == INTEL_DV_PCON_ROUTE_LSPCON) &&\n\t       intel_dv_pcon_takes(verdict) &&'),
 )
 
 # The same for drm_dvbridge_pcon.h: the route, the verdict, the list, the identity, the refusals and the SDP.
