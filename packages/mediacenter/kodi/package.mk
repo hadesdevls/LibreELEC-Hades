@@ -12,6 +12,8 @@ PKG_DEPENDS_TARGET="toolchain plymouth-lite hades-picture libplacebo JsonSchemaB
 PKG_DEPENDS_HOST="toolchain"
 # Hades: the test patterns of System > Picture calibration (settings: videoscreen.hadespatterns)
 PKG_DEPENDS_TARGET+=" hades-patterns"
+# Hades: the fonts for the letters that the fonts of Kodi have no glyph for (media/Fonts/fallback)
+PKG_DEPENDS_TARGET+=" hades-fonts"
 PKG_LONGDESC="A free and open source cross-platform media player."
 PKG_BUILD_FLAGS="+speed"
 
