@@ -1,0 +1,703 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 05:30:39 +0000
+Subject: [PATCH] [VideoPlayer] SDR videos: gamut of the output, BT.2020 for
+ one picture mode
+
+A projector or a TV set to take SDR in BT.2020 switched its picture mode
+between HDR videos mapped to SDR in BT.2020 ("HDR to SDR: gamut of the
+output") and ordinary SDR videos, which always went out in BT.709 (two
+users with projectors asked for SDR videos in BT.2020 too).
+
+System > HDR > SDR output gets "SDR videos: gamut of the output"
+(videoscreen.hadessdrgamut, Expert level): BT.709, the default, as Kodi
+sends SDR, or BT.2020. At BT.2020 an SDR video goes out the way an HDR
+picture mapped to SDR goes out in BT.2020: Kodi's shaders draw it into
+BT.2020, the GUI and the subtitles are composited over it converted to
+BT.2020, and the display is told BT.2020. Its colours are placed as they
+are inside BT.2020: the same picture, another signal. It is refused, and
+kodi.log says why, where the EDID does not declare BT.2020, the driver
+cannot tell it, native Dolby Vision holds the output, or a 3D mode puts
+both eyes into one picture. "Keep the wide colours of SDR videos" is
+greyed out then: such a video goes out as it is anyway.
+
+The shaders convert the primaries of an SDR picture into a wide
+container with the reference EOTF of BT.1886 on both sides (ITU-R
+BT.2087 case #1), the conversion the GUI over it is made with
+(SDRWIDE::ConversionAloneGamma()). With the 2.2 that CConvertMatrix gives
+a BT.709 source, a colour of the video landed up to 3.2 % of full scale
+away from the same colour of a subtitle. Other conversions keep their
+exponent.
+
+The Signal row of the player information says SDR (BT.2020) or SDR
+(P3-D65) where the display is told so, and the help of the projector's
+picture mode for SDR in BT.2020 names the new setting. Strings 64554 and
+64555, mirrored in Estuary and translated into es_es, es_ar and es_mx.
+
+Tested on the build host: sdr_gamut_test builds SdrWide.h with Kodi's
+ConversionMatrix.cpp (Kodi's matrix against BT.2087's within 1.1e-7,
+each colour of the video where the GUI's lands within 1e-7 of full
+scale, every grey the code it was; 0.032 with the exponent of before)
+and sdr_gamut_src checks the setting, the window system, the renderer,
+the shaders and the player information in the source; three mutants
+make them fail. Not tried on a display yet.
+---
+ .../resources/strings.po                      | 14 +++-
+ .../resource.language.en_gb/strings.po        | 14 +++-
+ .../resource.language.es_ar/strings.po        | 16 +++-
+ .../resource.language.es_es/strings.po        | 16 +++-
+ .../resource.language.es_mx/strings.po        | 16 +++-
+ addons/skin.estuary/xml/Variables.xml         |  5 ++
+ system/hades/HadesIncludes.xml                |  2 +
+ system/settings/settings.xml                  | 25 +++++++
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 74 +++++++++++++++----
+ .../VideoRenderers/LinuxRendererGLES.h        | 17 +++--
+ .../VideoShaders/YUV2RGBShaderGLES.cpp        | 15 +++-
+ .../VideoShaders/YUV2RGBShaderGLES.h          |  2 +
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/Settings.h                      |  2 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |  6 +-
+ xbmc/utils/SdrWide.h                          | 34 +++++++++
+ xbmc/windowing/WinSystem.h                    |  7 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 23 ++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  1 +
+ 19 files changed, 257 insertions(+), 33 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 9014bc2e311eb36fda8dbdb2c1433476504837aa..d114a1b9955b92e2a9fc4b7af87b3354eae8fbf8 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -28588,7 +28588,7 @@ msgstr ""
+ #: xbmc/network/ProjectorControl.cpp
+ #. Hades: the projector control: help of videoscreen.hadesprojectormodesdr2020; translated in Estuary (#54744)
+ msgctxt "#62744"
+-msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), and an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"). For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
++msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"), and every SDR video with \"SDR videos: gamut of the output\" at BT.2020. For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
+ msgstr ""
+ 
+ #: xbmc/network/ProjectorControl.cpp
+@@ -29456,3 +29456,15 @@ msgstr ""
+ msgctxt "#64553"
+ msgid "HDR10 and HDR10+ for your display"
+ msgstr ""
++
++#. Hades (2.0): Setting label: the gamut of the SDR output of an SDR video (videoscreen.hadessdrgamut); translated in Estuary (#64554)
++#: system/settings/settings.xml
++msgctxt "#64554"
++msgid "SDR videos: gamut of the output"
++msgstr ""
++
++#. Hades (2.0): Setting help: videoscreen.hadessdrgamut; translated in Estuary (#64555)
++#: system/settings/settings.xml
++msgctxt "#64555"
++msgid "For a projector or a TV set to take SDR in BT.2020, so that it keeps one picture mode for SDR videos and for HDR videos converted to SDR in BT.2020 (\"HDR to SDR: gamut of the output\"). BT.709 (the default): SDR videos go out as Kodi sends them. BT.2020: they go out in BT.2020 and the display is told so; their colours are placed as they are inside it, so the picture is the same and only the signal changes, and the menus and subtitles over the video are converted to match. Videos made in BT.2020 keep their colours. With 8 bits per colour on the cable, a smooth gradient of a strong colour can show a little more banding than in BT.709. Only on a display whose EDID says it takes BT.2020, where the graphics driver can tell it; elsewhere, while Dolby Vision is sent, and in a 3D mode that puts both eyes into one picture (anaglyph, interlaced or checkerboard), they go out in BT.709, and kodi.log says why. The menus without a video stay in BT.709. Applies from the next video."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 6e419717ea5e27114eeb33263b4bc51054492af8..0673bf7d2e43ac8edc073a500fdafad7dff4d24c 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -6108,7 +6108,7 @@ msgstr ""
+ #: xbmc/network/ProjectorControl.cpp
+ #. Hades, the projector control: help of videoscreen.hadesprojectormodesdr2020 (core #62744)
+ msgctxt "#54744"
+-msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), and an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"). For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
++msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"), and every SDR video with \"SDR videos: gamut of the output\" at BT.2020. For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
+ msgstr ""
+ 
+ #: xbmc/network/ProjectorControl.cpp
+@@ -7332,3 +7332,15 @@ msgstr ""
+ msgctxt "#64553"
+ msgid "HDR10 and HDR10+ for your display"
+ msgstr ""
++
++#. Hades (2.0): Setting label: the gamut of the SDR output of an SDR video (videoscreen.hadessdrgamut) (core #64554)
++#: system/settings/settings.xml
++msgctxt "#64554"
++msgid "SDR videos: gamut of the output"
++msgstr ""
++
++#. Hades (2.0): Setting help: videoscreen.hadessdrgamut (core #64555)
++#: system/settings/settings.xml
++msgctxt "#64555"
++msgid "For a projector or a TV set to take SDR in BT.2020, so that it keeps one picture mode for SDR videos and for HDR videos converted to SDR in BT.2020 (\"HDR to SDR: gamut of the output\"). BT.709 (the default): SDR videos go out as Kodi sends them. BT.2020: they go out in BT.2020 and the display is told so; their colours are placed as they are inside it, so the picture is the same and only the signal changes, and the menus and subtitles over the video are converted to match. Videos made in BT.2020 keep their colours. With 8 bits per colour on the cable, a smooth gradient of a strong colour can show a little more banding than in BT.709. Only on a display whose EDID says it takes BT.2020, where the graphics driver can tell it; elsewhere, while Dolby Vision is sent, and in a 3D mode that puts both eyes into one picture (anaglyph, interlaced or checkerboard), they go out in BT.709, and kodi.log says why. The menus without a video stay in BT.709. Applies from the next video."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 15e1fd0a051cd8a3bda4d7fd57e0e13be43d2891..cc6e13fd67f9d720728e1cb29a5a735b1697baaf 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -5914,8 +5914,8 @@ msgstr "Modo de imagen para SDR en BT.2020"
+ #: xbmc/network/ProjectorControl.cpp
+ #. Hades, the projector control: help of videoscreen.hadesprojectormodesdr2020 (core #62744)
+ msgctxt "#54744"
+-msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), and an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"). For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
+-msgstr "El modo de imagen para un video que sale como SDR en BT.2020: el HDR que Hades mapea a SDR en BT.2020 (\"HDR a SDR: gama de la salida\" en BT.2020), y un video SDR de BT.2020 enviado tal cual (\"Mantener los colores amplios de los videos SDR (BT.2020)\"). Por ejemplo un modo de usuario con el perfil de color BT.2020. Como para video SDR: el modo para video SDR (lo predeterminado). Dejar como está: Hades no lo toca. Un modelo rechaza un modo que no tiene, y kodi.log lo dice."
++msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"), and every SDR video with \"SDR videos: gamut of the output\" at BT.2020. For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
++msgstr "El modo de imagen para un video que sale como SDR en BT.2020: el HDR que Hades mapea a SDR en BT.2020 (\"HDR a SDR: gama de la salida\" en BT.2020), un video SDR de BT.2020 enviado tal cual (\"Mantener los colores amplios de los videos SDR (BT.2020)\") y todo video SDR con \"Videos SDR: gama de la salida\" en BT.2020. Por ejemplo un modo de usuario con el perfil de color BT.2020. Como para video SDR: el modo para video SDR (lo predeterminado). Dejar como está: Hades no lo toca. Un modelo rechaza un modo que no tiene, y kodi.log lo dice."
+ 
+ #: xbmc/network/ProjectorControl.cpp
+ #. Hades, the projector control: value of the picture modes of the menus and of SDR in a wide gamut: the mode for SDR video (core #62745)
+@@ -7136,3 +7136,15 @@ msgstr "Menús y subtítulos en HDR"
+ msgctxt "#64553"
+ msgid "HDR10 and HDR10+ for your display"
+ msgstr "HDR10 y HDR10+ para tu pantalla"
++
++#. Hades (2.0): Setting label: the gamut of the SDR output of an SDR video (videoscreen.hadessdrgamut) (core #64554)
++#: system/settings/settings.xml
++msgctxt "#64554"
++msgid "SDR videos: gamut of the output"
++msgstr "Videos SDR: gama de la salida"
++
++#. Hades (2.0): Setting help: videoscreen.hadessdrgamut (core #64555)
++#: system/settings/settings.xml
++msgctxt "#64555"
++msgid "For a projector or a TV set to take SDR in BT.2020, so that it keeps one picture mode for SDR videos and for HDR videos converted to SDR in BT.2020 (\"HDR to SDR: gamut of the output\"). BT.709 (the default): SDR videos go out as Kodi sends them. BT.2020: they go out in BT.2020 and the display is told so; their colours are placed as they are inside it, so the picture is the same and only the signal changes, and the menus and subtitles over the video are converted to match. Videos made in BT.2020 keep their colours. With 8 bits per colour on the cable, a smooth gradient of a strong colour can show a little more banding than in BT.709. Only on a display whose EDID says it takes BT.2020, where the graphics driver can tell it; elsewhere, while Dolby Vision is sent, and in a 3D mode that puts both eyes into one picture (anaglyph, interlaced or checkerboard), they go out in BT.709, and kodi.log says why. The menus without a video stay in BT.709. Applies from the next video."
++msgstr "Para un proyector o una tele configurados para recibir SDR en BT.2020, de modo que mantengan un solo modo de imagen para los videos SDR y para los videos HDR convertidos a SDR en BT.2020 (\"HDR a SDR: gama de la salida\"). BT.709 (lo predeterminado): los videos SDR salen como los envía Kodi. BT.2020: salen en BT.2020 y se le avisa a la pantalla; sus colores se ubican tal cual dentro de esa gama, así que la imagen es la misma y solo cambia la señal, y los menús y subtítulos sobre el video se convierten para que coincidan. Los videos hechos en BT.2020 conservan sus colores. Con 8 bits por color en el cable, un degradado suave de un color intenso puede mostrar algo más de bandas que en BT.709. Solo en una pantalla cuyo EDID dice que admite BT.2020 y donde el controlador gráfico puede indicarlo; si no, mientras se envía Dolby Vision y en un modo 3D que junta los dos ojos en una imagen (anaglifo, entrelazado o tablero de ajedrez), salen en BT.709, y kodi.log dice por qué. Los menús sin video siguen en BT.709. Se aplica desde el siguiente video."
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index fc0d2d9c70aebd417dab9feb72acf8ace6c2c0ed..df785c049136e193ad6c77e7504df875b73d9749 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -5922,8 +5922,8 @@ msgstr "Modo de imagen para SDR en BT.2020"
+ #: xbmc/network/ProjectorControl.cpp
+ #. Hades, the projector control: help of videoscreen.hadesprojectormodesdr2020 (core #62744)
+ msgctxt "#54744"
+-msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), and an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"). For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
+-msgstr "El modo de imagen para un vídeo que sale como SDR en BT.2020: el HDR que Hades mapea a SDR en BT.2020 (\"HDR a SDR: gama de la salida\" en BT.2020), y un vídeo SDR de BT.2020 enviado tal cual (\"Mantener los colores amplios de los vídeos SDR (BT.2020)\"). Por ejemplo un modo de usuario con el perfil de color BT.2020. Como para vídeo SDR: el modo para vídeo SDR (lo predeterminado). Dejar como está: Hades no lo toca. Un modelo rechaza un modo que no tiene, y kodi.log lo dice."
++msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"), and every SDR video with \"SDR videos: gamut of the output\" at BT.2020. For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
++msgstr "El modo de imagen para un vídeo que sale como SDR en BT.2020: el HDR que Hades mapea a SDR en BT.2020 (\"HDR a SDR: gama de la salida\" en BT.2020), un vídeo SDR de BT.2020 enviado tal cual (\"Mantener los colores amplios de los vídeos SDR (BT.2020)\") y todo vídeo SDR con \"Vídeos SDR: gama de la salida\" en BT.2020. Por ejemplo un modo de usuario con el perfil de color BT.2020. Como para vídeo SDR: el modo para vídeo SDR (lo predeterminado). Dejar como está: Hades no lo toca. Un modelo rechaza un modo que no tiene, y kodi.log lo dice."
+ 
+ #: xbmc/network/ProjectorControl.cpp
+ #. Hades, the projector control: value of the picture modes of the menus and of SDR in a wide gamut: the mode for SDR video (core #62745)
+@@ -7144,3 +7144,15 @@ msgstr "Menús y subtítulos en HDR"
+ msgctxt "#64553"
+ msgid "HDR10 and HDR10+ for your display"
+ msgstr "HDR10 y HDR10+ para tu pantalla"
++
++#. Hades (2.0): Setting label: the gamut of the SDR output of an SDR video (videoscreen.hadessdrgamut) (core #64554)
++#: system/settings/settings.xml
++msgctxt "#64554"
++msgid "SDR videos: gamut of the output"
++msgstr "Vídeos SDR: gama de la salida"
++
++#. Hades (2.0): Setting help: videoscreen.hadessdrgamut (core #64555)
++#: system/settings/settings.xml
++msgctxt "#64555"
++msgid "For a projector or a TV set to take SDR in BT.2020, so that it keeps one picture mode for SDR videos and for HDR videos converted to SDR in BT.2020 (\"HDR to SDR: gamut of the output\"). BT.709 (the default): SDR videos go out as Kodi sends them. BT.2020: they go out in BT.2020 and the display is told so; their colours are placed as they are inside it, so the picture is the same and only the signal changes, and the menus and subtitles over the video are converted to match. Videos made in BT.2020 keep their colours. With 8 bits per colour on the cable, a smooth gradient of a strong colour can show a little more banding than in BT.709. Only on a display whose EDID says it takes BT.2020, where the graphics driver can tell it; elsewhere, while Dolby Vision is sent, and in a 3D mode that puts both eyes into one picture (anaglyph, interlaced or checkerboard), they go out in BT.709, and kodi.log says why. The menus without a video stay in BT.709. Applies from the next video."
++msgstr "Para un proyector o una tele configurados para recibir SDR en BT.2020, de modo que mantengan un solo modo de imagen para los vídeos SDR y para los vídeos HDR convertidos a SDR en BT.2020 (\"HDR a SDR: gama de la salida\"). BT.709 (lo predeterminado): los vídeos SDR salen como los envía Kodi. BT.2020: salen en BT.2020 y se le dice a la pantalla; sus colores se colocan tal cual dentro de esa gama, así que la imagen es la misma y solo cambia la señal, y los menús y subtítulos sobre el vídeo se convierten para que coincidan. Los vídeos hechos en BT.2020 conservan sus colores. Con 8 bits por color en el cable, un degradado suave de un color intenso puede mostrar algo más de bandas que en BT.709. Solo en una pantalla cuyo EDID dice que admite BT.2020 y donde el controlador gráfico puede indicarlo; en otro caso, mientras se envía Dolby Vision y en un modo 3D que junta los dos ojos en una imagen (anaglifo, entrelazado o tablero de ajedrez), salen en BT.709, y kodi.log dice por qué. Los menús sin vídeo siguen en BT.709. Se aplica desde el siguiente vídeo."
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 5721065a724d773faed628e2a4725cfeaa9a6431..05da770783992dd406936171ae29205e690a3f69 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -5922,8 +5922,8 @@ msgstr "Modo de imagen para SDR en BT.2020"
+ #: xbmc/network/ProjectorControl.cpp
+ #. Hades, the projector control: help of videoscreen.hadesprojectormodesdr2020 (core #62744)
+ msgctxt "#54744"
+-msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), and an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"). For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
+-msgstr "El modo de imagen para un video que sale como SDR en BT.2020: el HDR que Hades mapea a SDR en BT.2020 (\"HDR a SDR: gama de la salida\" en BT.2020), y un video SDR de BT.2020 enviado tal cual (\"Mantener los colores amplios de los videos SDR (BT.2020)\"). Por ejemplo un modo de usuario con el perfil de color BT.2020. Como para video SDR: el modo para video SDR (lo predeterminado). Dejar como está: Hades no lo toca. Un modelo rechaza un modo que no tiene, y kodi.log lo dice."
++msgid "The picture mode for a video that goes out as SDR in BT.2020: HDR that Hades maps to SDR in BT.2020 (\"HDR to SDR: gamut of the output\" at BT.2020), an SDR video of BT.2020 sent as it is (\"Keep the wide colours of SDR videos (BT.2020)\"), and every SDR video with \"SDR videos: gamut of the output\" at BT.2020. For example a user mode with the BT.2020 colour profile. As for SDR video: the mode for SDR video (the default). Leave it as it is: Hades does not touch it. A model refuses a mode it does not have, and kodi.log says so."
++msgstr "El modo de imagen para un video que sale como SDR en BT.2020: el HDR que Hades mapea a SDR en BT.2020 (\"HDR a SDR: gama de la salida\" en BT.2020), un video SDR de BT.2020 enviado tal cual (\"Mantener los colores amplios de los videos SDR (BT.2020)\") y todo video SDR con \"Videos SDR: gama de la salida\" en BT.2020. Por ejemplo un modo de usuario con el perfil de color BT.2020. Como para video SDR: el modo para video SDR (lo predeterminado). Dejar como está: Hades no lo toca. Un modelo rechaza un modo que no tiene, y kodi.log lo dice."
+ 
+ #: xbmc/network/ProjectorControl.cpp
+ #. Hades, the projector control: value of the picture modes of the menus and of SDR in a wide gamut: the mode for SDR video (core #62745)
+@@ -7144,3 +7144,15 @@ msgstr "Menús y subtítulos en HDR"
+ msgctxt "#64553"
+ msgid "HDR10 and HDR10+ for your display"
+ msgstr "HDR10 y HDR10+ para tu pantalla"
++
++#. Hades (2.0): Setting label: the gamut of the SDR output of an SDR video (videoscreen.hadessdrgamut) (core #64554)
++#: system/settings/settings.xml
++msgctxt "#64554"
++msgid "SDR videos: gamut of the output"
++msgstr "Videos SDR: gama de la salida"
++
++#. Hades (2.0): Setting help: videoscreen.hadessdrgamut (core #64555)
++#: system/settings/settings.xml
++msgctxt "#64555"
++msgid "For a projector or a TV set to take SDR in BT.2020, so that it keeps one picture mode for SDR videos and for HDR videos converted to SDR in BT.2020 (\"HDR to SDR: gamut of the output\"). BT.709 (the default): SDR videos go out as Kodi sends them. BT.2020: they go out in BT.2020 and the display is told so; their colours are placed as they are inside it, so the picture is the same and only the signal changes, and the menus and subtitles over the video are converted to match. Videos made in BT.2020 keep their colours. With 8 bits per colour on the cable, a smooth gradient of a strong colour can show a little more banding than in BT.709. Only on a display whose EDID says it takes BT.2020, where the graphics driver can tell it; elsewhere, while Dolby Vision is sent, and in a 3D mode that puts both eyes into one picture (anaglyph, interlaced or checkerboard), they go out in BT.709, and kodi.log says why. The menus without a video stay in BT.709. Applies from the next video."
++msgstr "Para un proyector o una tele configurados para recibir SDR en BT.2020, de modo que mantengan un solo modo de imagen para los videos SDR y para los videos HDR convertidos a SDR en BT.2020 (\"HDR a SDR: gama de la salida\"). BT.709 (lo predeterminado): los videos SDR salen como los envía Kodi. BT.2020: salen en BT.2020 y se le indica a la pantalla; sus colores se colocan tal cual dentro de esa gama, así que la imagen es la misma y solo cambia la señal, y los menús y subtítulos sobre el video se convierten para que coincidan. Los videos hechos en BT.2020 conservan sus colores. Con 8 bits por color en el cable, un degradado suave de un color intenso puede mostrar algo más de bandas que en BT.709. Solo en una pantalla cuyo EDID dice que admite BT.2020 y donde el controlador gráfico puede indicarlo; en otro caso, mientras se envía Dolby Vision y en un modo 3D que junta los dos ojos en una imagen (anaglifo, entrelazado o tablero de ajedrez), salen en BT.709, y kodi.log dice por qué. Los menús sin video siguen en BT.709. Se aplica desde el siguiente video."
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index 7ac99be2c330a57a8bdacbb878b465795b5b5bf7..636f7e33f41951d10d41f595b3a7f3153f2098fe 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -912,6 +912,9 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),pq)">HDR10 (PQ)</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),hlg)">HLG</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),hdrgamma)">HDR (gamma)</value>
++		<!-- (Hades, 2.0: SDR in a wide container, as the connector tells the display) -->
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),sdr) + [String.IsEqual(Window(Home).Property(hades.out.colorspace),BT2020_RGB) | String.IsEqual(Window(Home).Property(hades.out.colorspace),BT2020_YCC)]">SDR (BT.2020)</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),sdr) + String.IsEqual(Window(Home).Property(hades.out.colorspace),DCI-P3_RGB_D65)">SDR (P3-D65)</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),sdr)">SDR</value>
+ 		<value>$ADDON[skin.estuary 51853]</value>
+ 	</variable>
+@@ -1447,6 +1450,8 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),pq)">$ADDON[skin.estuary 52786]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),hlg)">$ADDON[skin.estuary 52788]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),hdrgamma)">$ADDON[skin.estuary 52790]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),sdr) + [String.IsEqual(Window(Home).Property(hades.out.colorspace),BT2020_RGB) | String.IsEqual(Window(Home).Property(hades.out.colorspace),BT2020_YCC)]">$ADDON[skin.estuary 52789] (BT.2020)</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),sdr) + String.IsEqual(Window(Home).Property(hades.out.colorspace),DCI-P3_RGB_D65)">$ADDON[skin.estuary 52789] (P3-D65)</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),sdr)">$ADDON[skin.estuary 52789]</value>
+ 		<value>$ADDON[skin.estuary 51853]</value>
+ 	</variable>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index 645ed8660e5a868d0fa919631f6c2e4d5b8b387a..8e2c608055e4401f6d42d572da435cdf0063fabe 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -362,6 +362,8 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),pq)">$ADDON[skin.estuary 52786]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),hlg)">$ADDON[skin.estuary 52788]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),hdrgamma)">$ADDON[skin.estuary 52790]</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),sdr) + [String.IsEqual(Window(Home).Property(hades.out.colorspace),BT2020_RGB) | String.IsEqual(Window(Home).Property(hades.out.colorspace),BT2020_YCC)]">$ADDON[skin.estuary 52789] (BT.2020)</value>
++		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),sdr) + String.IsEqual(Window(Home).Property(hades.out.colorspace),DCI-P3_RGB_D65)">$ADDON[skin.estuary 52789] (P3-D65)</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.signal),sdr)">$ADDON[skin.estuary 52789]</value>
+ 		<value>$ADDON[skin.estuary 51853]</value>
+ 	</variable>
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 017970241aaed730d6d0a2a17c245ee3ea9a35a1..d874e263947ca92eb2af67b708fee5103f4cf5ab 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4962,6 +4962,27 @@
+           </options>
+         </constraints>
+         <control type="spinner" format="string" />
++      </setting>
++      <!-- Hades (2.0): the gamut of the SDR output of an SDR video (KODI::UTILS::SDRWIDE, PlainCandidate()): BT.709 by
++           default, as Kodi sends SDR; BT.2020 for a display set to take SDR in it, which its EDID says it takes: the
++           colours of the video placed as they are inside it (ITU-R BT.2087), the display told BT.2020, and the GUI and
++           the subtitles converted over it. The same picture, in another signal -->
++      <setting id="videoscreen.hadessdrgamut" type="integer" label="64554" help="64555">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>0</default>
++        <constraints>
++          <options>
++            <option label="59843">0</option> <!-- BT.709 -->
++            <option label="59841">1</option> <!-- BT.2020 -->
++          </options>
++        </constraints>
++        <control type="spinner" format="string" />
+       </setting>
+         <!-- Hades: SDR videos of BT.2020 primaries sent in BT.2020 as they are, the GUI and the
+              subtitles converted over them, where the display declares BT.2020 (KODI::UTILS::SDRWIDE):
+@@ -4973,6 +4994,10 @@
+               <condition>HAS_GLES</condition>
+             </and>
+           </requirement>
++          <!-- (2.0: with every SDR video in BT.2020, videoscreen.hadessdrgamut, such a video goes out as it is anyway) -->
++          <dependencies>
++            <dependency type="enable" setting="videoscreen.hadessdrgamut" operator="is">0</dependency>
++          </dependencies>
+           <level>2</level>
+           <default>false</default>
+           <control type="toggle" />
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index c480ffd5cb353c74fcbe3a62674feb65bb9466e9..533e6da7464acb4adf6601c2116ad241430da4e3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -350,6 +350,11 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+                 &sdrMappedWhy, KODI::UTILS::STEREO3D::PackingOf(picture.stereoMode) !=
+                                    KODI::UTILS::STEREO3D::Packing::NONE)
+           : 0;
++  // Hades: ... and that of an SDR video (videoscreen.hadessdrgamut), where it is asked for and taken
++  std::string sdrPlainWhy;
++  const int sdrPlain = KODI::UTILS::SDRWIDE::PlainCandidate(picture.color_transfer)
++                           ? CServiceBroker::GetWinSystem()->SdrVideoContainer(&sdrPlainWhy)
++                           : 0;
+ #ifdef HAVE_DVBRIDGE
+   // Decided before the output transition: SetVideoOutput() chooses the 8-bit transport format
+   // only for a picture that this renderer draws natively.
+@@ -665,8 +670,12 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+               "SDR output gamut: this HDR video ({}x{}) mapped to SDR goes out in BT.709, as Kodi "
+               "sends SDR: {}",
+               picture.iWidth, picture.iHeight, sdrMappedWhy);
++  if (!sdrPlainWhy.empty() && ordinaryOutput && !m_passthroughHDR && !m_hdrFboActive)
++    CLog::Log(LOGINFO,
++              "SDR output gamut: this SDR video ({}x{}) goes out in BT.709, as Kodi sends SDR: {}",
++              picture.iWidth, picture.iHeight, sdrPlainWhy);
+   if (!SdrWideConfigure(picture, ordinaryOutput && !m_passthroughHDR && !m_hdrFboActive, sdrWideWas,
+-                        mappedSdr, sdrMapped))
++                        mappedSdr, sdrMapped, sdrPlain))
+   {
+ #ifdef HAVE_DVBRIDGE
+     // (the bridge mapped into the container that could not be set up: into BT.709 again, as Kodi sends SDR)
+@@ -811,20 +820,26 @@ void CLinuxRendererGLES::LogPictureSettings(const VideoPicture& picture,
+ 
+ AVColorPrimaries CLinuxRendererGLES::DrawnPrimaries() const
+ {
+-  // (Hades: an HDR picture mapped to SDR in a wide container: drawn in that container)
+-  if (m_sdrWide && m_sdrWideMapped && !m_passthroughHDR)
++  // (Hades: an HDR picture mapped to SDR in a wide container, or an SDR video in the one asked for: drawn in that
++  // container)
++  if (m_sdrWide && (m_sdrWideMapped || m_sdrWidePlain) && !m_passthroughHDR)
+     return KODI::UTILS::SDRWIDE::Primaries(
+         static_cast<KODI::UTILS::SDRWIDE::Container>(m_sdrContainer));
+   return m_passthroughHDR || m_sdrWide ? m_srcPrimaries : AVColorPrimaries::AVCOL_PRI_BT709;
+ }
+ 
+-bool CLinuxRendererGLES::SdrWideConfigure(
+-    const VideoPicture& picture, bool ordinary, bool wasOn, bool mapped, int mappedContainer)
++bool CLinuxRendererGLES::SdrWideConfigure(const VideoPicture& picture,
++                                          bool ordinary,
++                                          bool wasOn,
++                                          bool mapped,
++                                          int mappedContainer,
++                                          int plainContainer)
+ {
+   namespace SDRWIDE = KODI::UTILS::SDRWIDE;
+   bool setUp = true;
+   m_sdrWide = false;
+   m_sdrWideMapped = false;
++  m_sdrWidePlain = false;
+   m_sdrContainer = 0;
+   if (mapped && mappedContainer != 0)
+   {
+@@ -852,6 +867,35 @@ bool CLinuxRendererGLES::SdrWideConfigure(
+           "sends SDR, not in {}: {}",
+           picture.iWidth, picture.iHeight, SDRWIDE::ContainerName(container), why);
+   }
++  else if (ordinary && plainContainer != 0 && SDRWIDE::PlainCandidate(picture.color_transfer))
++  {
++    // Hades: an SDR video, in the container asked for (videoscreen.hadessdrgamut): drawn into it by Kodi's shaders
++    // (DrawnPrimaries()), its colours as they are; one of BT.2020 primaries as it is, whatever
++    // videoscreen.hadessdrbt2020 says
++    const auto container = static_cast<SDRWIDE::Container>(plainContainer);
++    const std::string why =
++        CServiceBroker::GetWinSystem()->SetSdrWide(&picture, plainContainer, true);
++    m_sdrWide = why.empty();
++    if (m_sdrWide)
++    {
++      m_sdrWidePlain = true;
++      m_sdrContainer = plainContainer;
++      CLog::Log(LOGINFO,
++                "SDR output gamut: this SDR video ({}x{}, primaries {}) goes out in {}: its colours "
++                "placed as they are inside it (ITU-R BT.2087), the display told {}, and the GUI and "
++                "the subtitles converted to {} over it (videoscreen.hadessdrgamut)",
++                picture.iWidth, picture.iHeight, av_color_primaries_name(picture.color_primaries)
++                                                     ? av_color_primaries_name(picture.color_primaries)
++                                                     : "unknown",
++                SDRWIDE::ContainerName(container), SDRWIDE::ContainerName(container),
++                SDRWIDE::ContainerName(container));
++    }
++    else
++      CLog::Log(LOGINFO,
++                "SDR output gamut: this SDR video ({}x{}) goes out in BT.709, as Kodi sends SDR, "
++                "not in {}: {}",
++                picture.iWidth, picture.iHeight, SDRWIDE::ContainerName(container), why);
++  }
+   else if (ordinary && SDRWIDE::Candidate(picture.color_primaries, picture.color_transfer))
+   {
+     const std::string why = CServiceBroker::GetWinSystem()->SetSdrWide(&picture);
+@@ -878,11 +922,13 @@ void CLinuxRendererGLES::SdrWideEnd(const char* why, AVColorSpace colSpace)
+ {
+   // (Hades: the container it was in: BT.2020, or that of an HDR picture mapped to SDR)
+   const char* const container =
+-      m_sdrWideMapped ? KODI::UTILS::SDRWIDE::ContainerName(
+-                            static_cast<KODI::UTILS::SDRWIDE::Container>(m_sdrContainer))
+-                      : "BT.2020";
++      m_sdrWideMapped || m_sdrWidePlain
++          ? KODI::UTILS::SDRWIDE::ContainerName(
++                static_cast<KODI::UTILS::SDRWIDE::Container>(m_sdrContainer))
++          : "BT.2020";
+   m_sdrWide = false;
+   m_sdrWideMapped = false;
++  m_sdrWidePlain = false;
+   m_sdrContainer = 0;
+   m_reloadShaders = true;
+   CServiceBroker::GetWinSystem()->SetSdrWide(nullptr);
+@@ -1554,6 +1600,7 @@ void CLinuxRendererGLES::UpscaleColourOf(int idx, dvbridge_plain& plain) const
+   // Hades: SDR of BT.2020 sent in BT.2020 (SdrWideConfigure(): the display is told BT.2020): the bridge draws it in
+   // that container, as Kodi's shaders do then; it drew BT.709 for a display told BT.2020 (the colours taken into
+   // BT.709 and shown as BT.2020: too saturated). (An HDR picture mapped to SDR in a container is not drawn here.)
++  // (2.0: and so an SDR video in the container that videoscreen.hadessdrgamut asks for, BT.2020 only)
+   if (m_sdrWide && !m_sdrWideMapped)
+     plain.sdr_container = DVBRIDGE_PLAIN_PRIM_BT2020;
+ }
+@@ -4274,10 +4321,11 @@ void CLinuxRendererGLES::CheckVideoParameters(int index)
+   // the composite of the GUI into BT.2020 is not on any more (fail closed: as Kodi draws it)
+   if (m_sdrWide)
+   {
+-    // (Hades: an HDR picture mapped to SDR in a wide container: while it is HDR)
+-    if (m_sdrWideMapped
+-            ? !KODI::UTILS::SDRWIDE::MappedCandidate(buf.m_srcColTransfer)
+-            : !KODI::UTILS::SDRWIDE::Candidate(buf.m_srcPrimaries, buf.m_srcColTransfer))
++    // (Hades: an HDR picture mapped to SDR in a wide container: while it is HDR; an SDR video in the container asked
++    // for: while it is SDR)
++    if (m_sdrWidePlain    ? !KODI::UTILS::SDRWIDE::PlainCandidate(buf.m_srcColTransfer)
++        : m_sdrWideMapped ? !KODI::UTILS::SDRWIDE::MappedCandidate(buf.m_srcColTransfer)
++                          : !KODI::UTILS::SDRWIDE::Candidate(buf.m_srcPrimaries, buf.m_srcColTransfer))
+       SdrWideEnd("the primaries or the transfer of the video changed", buf.m_srcColSpace);
+     else if (!CServiceBroker::GetWinSystem()->IsSdrWide())
+       SdrWideEnd("the GUI composite into the wide container is not on any more", buf.m_srcColSpace);
+@@ -4641,7 +4689,7 @@ void CLinuxRendererGLES::TellStereoVideo(const VideoPicture& picture, int transf
+   // what it goes out as: HDR as the output was told (PQ or HLG), else SDR in the container it was drawn into
+   const char* signal = m_passthroughHDR ? (transfer == AVCOL_TRC_ARIB_STD_B67 ? "hlg" : "hdr10")
+                        : !m_sdrWide     ? "sdr709"
+-                       : m_sdrWideMapped && m_sdrContainer == 2 ? "sdrp3"
++                       : (m_sdrWideMapped || m_sdrWidePlain) && m_sdrContainer == 2 ? "sdrp3"
+                                                                 : "sdr2020";
+   const bool hdrVideo = picture.color_transfer == AVCOL_TRC_SMPTE2084 ||
+                         picture.color_transfer == AVCOL_TRC_ARIB_STD_B67 ||
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index 3e3af84a5754df7b67faa215cbc954c9198a81e9..a62ccf63e66f4981843d38f3064c8bab8935a32b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -111,10 +111,13 @@ public:
+                            std::string& how) override;
+ 
+   // Hades: the gamut of its SDR picture, where it is drawn into a wide one (SdrWideConfigure()): an
+-  // SDR video of BT.2020 in BT.2020, an HDR one mapped to SDR in the container asked for
++  // SDR video of BT.2020 in BT.2020, an HDR one mapped to SDR in the container asked for (and an SDR
++  // video in the one that videoscreen.hadessdrgamut asks for)
+   int SdrGamutOut() const override
+   {
+-    return m_passthroughHDR || !m_sdrWide ? 0 : m_sdrWideMapped ? m_sdrContainer : 1;
++    return m_passthroughHDR || !m_sdrWide            ? 0
++           : m_sdrWideMapped || m_sdrWidePlain ? m_sdrContainer
++                                                     : 1;
+   }
+ 
+ protected:
+@@ -602,20 +605,24 @@ protected:
+   //! Hades: ... or an HDR picture mapped to SDR (by the bridge or by Kodi's tone mapping) sent in a wider container
+   //! (videoscreen.hadessdrhdrgamut), which m_sdrContainer is (KODI::UTILS::SDRWIDE::Container)
+   bool m_sdrWideMapped{false};
++  //! Hades: ... or an SDR video drawn into the container that videoscreen.hadessdrgamut asks for (m_sdrContainer)
++  bool m_sdrWidePlain{false};
+   int m_sdrContainer{0};
+   //! Hades: the primaries that the shaders draw the picture in: its own where its HDR is passed
+   //! through or it goes out in BT.2020 as it is, the container where an HDR picture mapped to SDR goes out in one,
+-  //! BT.709 elsewhere (LoadShaders())
++  //! or an SDR video in the one asked for, BT.709 elsewhere (LoadShaders())
+   AVColorPrimaries DrawnPrimaries() const;
+   //! Hades: SDR in BT.2020 for the picture of a configuration whose output is the ordinary one
+   //! (Configure(); wasOn: it was on before): set up, or not with the reason in the log, or ended.
+   //! Hades: or, for an HDR picture mapped to SDR (mapped: by the bridge, or by Kodi's tone mapping), the container
+-  //! that SdrMappedContainer() gave (mappedContainer, 0: none); false where that container could not be set up
++  //! that SdrMappedContainer() gave (mappedContainer, 0: none); false where that container could not be set up.
++  //! Hades: and, for an SDR video, the container that SdrVideoContainer() gave (plainContainer, 0: none)
+   bool SdrWideConfigure(const VideoPicture& picture,
+                         bool ordinary,
+                         bool wasOn,
+                         bool mapped = false,
+-                        int mappedContainer = 0);
++                        int mappedContainer = 0,
++                        int plainContainer = 0);
+   //! Hades: ... ended during the video, with why: drawn in BT.709 from the next frame
+   void SdrWideEnd(const char* why, AVColorSpace colSpace);
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+index 05e1047181488584930fe896d5b2d21b4ad905fa..45ec2a890091cc74a0a4fcd4efc168895e75b9be 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+@@ -18,6 +18,8 @@
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+ 
++#include "utils/SdrWide.h"
++
+ #include <sstream>
+ #include <string>
+ 
+@@ -83,6 +85,9 @@ BaseYUV2RGBGLSLShader::BaseYUV2RGBGLSLShader(EShaderFormat format,
+     {
+       m_conversionAlone = true;
+       m_defines += "#define KODI_RANGE_AFTER_CONVERSION\n";
++      // ... into BT.2020 or DCI-P3, the wide container of an SDR output, by BT.1886's EOTF (2.40), as the GUI
++      // over it (KODI::UTILS::SDRWIDE::ConversionAloneGamma())
++      m_dstPrimaries = dstPrimaries;
+     }
+   }
+ 
+@@ -199,12 +204,14 @@ bool BaseYUV2RGBGLSLShader::OnEnabled()
+   {
+     Matrix3 primMat = m_convMatrix.GetPrimMat();
+     glUniformMatrix3fv(m_hPrimMat, 1, GL_FALSE, primMat.ToRaw());
+-    glUniform1f(m_hGammaSrc, m_convMatrix.GetGammaSrc());
+     // Hades: the conversion alone with the same EOTF on both sides (ITU-R BT.2087 case #1: 2.40 for
+     // BT.2020, which the display applies to the signal either way): grey stays grey. Kodi's 2.2 out
+-    // of a BT.2020 source at 2.4 made a grey of 128 one of 122
+-    glUniform1f(m_hGammaDstInv,
+-                1 / (m_conversionAlone ? m_convMatrix.GetGammaSrc() : m_convMatrix.GetGammaDst()));
++    // of a BT.2020 source at 2.4 made a grey of 128 one of 122. Into a wide container of an SDR output,
++    // BT.1886's 2.40 on both sides, whatever the source (ConversionAloneGamma())
++    const float alone = static_cast<float>(KODI::UTILS::SDRWIDE::ConversionAloneGamma(
++        m_dstPrimaries, m_convMatrix.GetGammaSrc()));
++    glUniform1f(m_hGammaSrc, m_conversionAlone ? alone : m_convMatrix.GetGammaSrc());
++    glUniform1f(m_hGammaDstInv, 1 / (m_conversionAlone ? alone : m_convMatrix.GetGammaDst()));
+     // ... and the range of the output after it, as CConvertMatrix::GetYuvMat() applies it
+     if (m_hRangeAfter >= 0)
+       glUniform2f(m_hRangeAfter, limitedAfter ? (940.0f - 64.0f) / 1023.0f : 1.0f,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
+index f7eb50a42e25bfd36cb56e89ea10d135d4be5a15..d94a21c20dac3a3c0d42983c34a882d2b4f98f86 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
+@@ -105,6 +105,8 @@ class BaseYUV2RGBGLSLShader : public CGLSLShaderProgram
+     //! in BT.709) made as ITU-R BT.2087 case #1 asks: the same EOTF on both sides, on the signal in
+     //! full range, and the limited range of the output applied after it (KODI_RANGE_AFTER_CONVERSION)
+     bool m_conversionAlone{false};
++    //! Hades: ... its destination (KODI::UTILS::SDRWIDE::ConversionAloneGamma()); AVCOL_PRI_UNSPECIFIED: none
++    int m_dstPrimaries{AVCOL_PRI_UNSPECIFIED};
+     GLint m_hRangeAfter{-1};
+ 
+     //! Hades: the chroma (AddChromaDefines(), SetChroma())
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index d4edf013f32d2a64f8ebaf8c2ecf3e5a5dfe9001..282291f883dd80a7147a4b61d919e669a99aca44 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -388,6 +388,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvsdrwhite",
+     "videoscreen.hadesdvsdrgamma",
+     "videoscreen.hadessdrhdrgamut",
++    "videoscreen.hadessdrgamut",
+     "videoscreen.hadessdrbt2020",
+     "videoscreen.hadesguiwhite",
+     "videoscreen.hadesguicurve",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index fbb560f3ec125c7b2c2f52787d5d39a509a38d42..ac585a6ad6075c8886514895c3eb50e2ab3b27b7 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -459,6 +459,8 @@ public:
+   //! Hades: the container of the SDR output of HDR mapped to SDR: 0 BT.709 (the default, as Kodi), 1 BT.2020,
+   //! 2 DCI-P3 (D65) (KODI::UTILS::SDRWIDE::Container)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESSDRHDRGAMUT = "videoscreen.hadessdrhdrgamut";
++  // Hades: the gamut of the SDR output of an SDR video (KODI::UTILS::SDRWIDE): BT.709 by default
++  static constexpr auto SETTING_VIDEOSCREEN_HADESSDRGAMUT = "videoscreen.hadessdrgamut";
+   // Hades: the 3D LUT of a display (windowing/gbm/DisplayLut.h)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESLUT3D = "videoscreen.hadeslut3d";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESLUT3DSDR = "videoscreen.hadeslut3dsdr";
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 8c1df3933ee165bbde2b45ba09282b69a348bfe3..56cec00357a9adde20d40baf5cd724f7c60f5b3e 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -878,9 +878,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+     return CGUIUtils::GetHadesString(labelId, 54120 + (labelId - 62120));
+   // Hades: the gamut of the SDR output of HDR mapped to SDR (System > Display): label, help (Estuary: the core id
+   // less 8000)
+-  // (2.0) the groups of System > HDR (SDR output, menus and subtitles in HDR, HDR10 and HDR10+ for your display): the
+-  // same numbers in Estuary
+-  if (labelId >= 64551 && labelId <= 64553)
++  // (2.0) the groups of System > HDR (SDR output, menus and subtitles in HDR, HDR10 and HDR10+ for your display) and the
++  // gamut of the SDR output of an SDR video: the same numbers in Estuary
++  if (labelId >= 64551 && labelId <= 64555)
+     return CGUIUtils::GetHadesString(labelId, labelId);
+   if (labelId == 62470 || labelId == 62471)
+     return CGUIUtils::GetHadesString(labelId, labelId - 8000);
+diff --git a/xbmc/utils/SdrWide.h b/xbmc/utils/SdrWide.h
+index bb84349394676d56f9315863bb884e3fa4e1767a..d24055e05a110ba7bc41dc2427001fdd1e98761f 100644
+--- a/xbmc/utils/SdrWide.h
++++ b/xbmc/utils/SdrWide.h
+@@ -57,6 +57,13 @@ namespace SDRWIDE
+  * the CIE xy of SMPTE EG 432-1 and BT.709 as BT.2087's is from BT.709 and BT.2020); and the display is told it
+  * (BT2020_RGB, or DCI-P3_RGB_D65: DCI-P3 RGB (D65) of CTA-861, which the CTA colorimetry data block declares by its
+  * bit of SMPTE ST 2113 RGB, "DCI-P3" before CTA-861-H).
++ *
++ * Hades: and any SDR video, in the container that videoscreen.hadessdrgamut asks for (BT.2020; off, BT.709, by
++ * default), for a projector or a TV set to take SDR in BT.2020 that would otherwise switch its picture mode between an
++ * SDR video and HDR mapped to SDR in BT.2020. Kodi's shaders draw the video into that container (CConvertMatrix's
++ * destination): its colours placed as they are inside it, by the same conversion as the GUI's (ITU-R BT.2087 case
++ * #1, ConversionAloneGamma()), so that the display shows the same picture; the GUI is converted over it and the display
++ * told BT.2020, as above. Only the signal changes: no colour is made more saturated.
+  */
+ 
+ //! Hades: the container of an SDR signal: BT.709 as Kodi sends every SDR picture, or a wider one
+@@ -183,6 +190,33 @@ constexpr bool MappedCandidate(int transfer)
+   return transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67;
+ }
+ 
++//! Hades: whether the setting of SDR videos (videoscreen.hadessdrgamut) is about a picture: an SDR one, whatever its
++//! primaries (neither PQ nor HLG)
++constexpr bool PlainCandidate(int transfer)
++{
++  return !MappedCandidate(transfer);
++}
++
++//! Hades: the container that a value of videoscreen.hadessdrgamut asks for: BT.2020 (1), or BT.709 (any other value)
++constexpr Container PlainContainerOfSetting(int value)
++{
++  return value == 1 ? Container::BT2020 : Container::BT709;
++}
++
++/*!
++ * \brief Hades: the exponent that Kodi's shaders take the signal to linear light with, and back, where they convert
++ *        the primaries of an SDR picture without tone mapping (YUV2RGBShaderGLES: its conversion alone)
++ *
++ * Into BT.2020 or DCI-P3 (D65), a wide container of an SDR output: the reference EOTF of BT.1886 on both sides
++ * (BT1886_GAMMA, ITU-R BT.2087 case #1), the conversion that the GUI composited over the picture is made by
++ * (ToContainer()), so that the video and the GUI keep the colours that a BT.709 display shows. Anything else: the
++ * exponent that CConvertMatrix gives the source, as before (2.2 for BT.709 and BT.601, 2.4 for BT.2020).
++ */
++constexpr double ConversionAloneGamma(int dstPrimaries, double sourceGamma)
++{
++  return dstPrimaries == AVCOL_PRI_BT2020 || dstPrimaries == AVCOL_PRI_SMPTE432 ? BT1886_GAMMA : sourceGamma;
++}
++
+ //! Why such a picture is drawn in BT.709, as without the setting
+ enum class Why
+ {
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index 31da75e1bea88ead0bcd60d657ec3e0e9c08da3f..430094d6613296b178d301ba4e108d26e0e52949 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -590,6 +590,13 @@ public:
+     (void)stereo;
+     return 0;
+   }
++  // Hades: ... and the container an SDR video would go out in now (videoscreen.hadessdrgamut): 1 BT.2020, or 0, BT.709
++  // as Kodi, with *why where the setting asks for BT.2020 and the display, the driver or the output does not take it
++  virtual int SdrVideoContainer(std::string* why) const
++  {
++    (void)why;
++    return 0;
++  }
+   // Hades: whether a Dolby Vision 3D film whose base layer is no picture by itself (profile 20 with
+   // compatibility 0) can be rebuilt in 3D here, a view at a time by the bridge (KODI::UTILS::STEREO3D):
+   // both of its views are decoded then; else its base view alone, in 2D (KODI::MULTIVIEW::KeptToOneView())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 31f5c1bfa53351879cd45f1009f84eccad05a628..bae7d9fb7a3c41784f570607c5bb6e7f27d3ce70 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -3009,6 +3009,29 @@ int CWinSystemGbmGLESContext::SdrMappedContainer(std::string* why, bool stereo)
+   return 0;
+ }
+ 
++int CWinSystemGbmGLESContext::SdrVideoContainer(std::string* why) const
++{
++  // Hades: an SDR video in the container that videoscreen.hadessdrgamut asks for (KODI::UTILS::SDRWIDE): checked as
++  // that of an HDR picture mapped to SDR is, with the same facts (the display, the driver, native Dolby Vision, a 3D
++  // mode that puts both eyes into one picture)
++  namespace SDRWIDE = KODI::UTILS::SDRWIDE;
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  const SDRWIDE::Container asked = SDRWIDE::PlainContainerOfSetting(
++      settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESSDRGAMUT)
++          ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESSDRGAMUT)
++          : 0);
++  if (asked == SDRWIDE::Container::BT709)
++    return 0;
++  const SDRWIDE::Why w = SDRWIDE::Check(SdrWideFacts(true, static_cast<int>(asked)));
++  if (w == SDRWIDE::Why::NONE)
++    return static_cast<int>(asked);
++  if (why)
++    *why = StringUtils::Format("{} was asked for (videoscreen.hadessdrgamut), and {}",
++                               SDRWIDE::ContainerName(asked), SDRWIDE::Text(w, true));
++  return 0;
++}
++
+ std::string CWinSystemGbmGLESContext::SetSdrWide(const VideoPicture* picture,
+                                                  int container,
+                                                  bool mapped)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 23d254e89f940d7d4f6ce1cd93eb6008b46508fd..992a79682396ae26d71ee17572376ea6643943f1 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -148,6 +148,7 @@ public:
+                          int container = 1,
+                          bool mapped = false) override;
+   int SdrMappedContainer(std::string* why, bool stereo = false) const override;
++  int SdrVideoContainer(std::string* why) const override;
+   //! Hades: the choice for 3D video (videoscreen.hades3dcolour) as it was when the video started
+   //! (KODI::UTILS::STEREO3D), and the setting now (Stereo3DChoiceSetting())
+   KODI::UTILS::STEREO3D::Choice Stereo3DChoice() const;

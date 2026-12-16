@@ -2696,4 +2696,18 @@ MUTANTS = [
     m('signal-hdrgmp-not-read', G + 'WinSystemGbmGLESContext.cpp',
       [('    input.hdrGmpOffered = OffersBootOption(CSettings::SETTING_VIDEOSCREEN_HADESHDRGMP);\n', '')],
       {'signal_src': 1}),
+    # (2.0) an SDR video in the gamut asked for: the source's exponent into the wide container, as a conversion alone
+    # had before (the video no longer lands where the GUI over it does); the renderer drawing it in BT.709 for a
+    # display told BT.2020; the shaders taking the source's exponent in again
+    m('sdrgamut-gamma-before', 'xbmc/utils/SdrWide.h',
+      [('? BT1886_GAMMA : sourceGamma;', '? sourceGamma : sourceGamma;')],
+      {'sdr_gamut': 3}),
+    m('sdrgamut-drawn-bt709', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
+      [('if (m_sdrWide && (m_sdrWideMapped || m_sdrWidePlain) && !m_passthroughHDR)',
+        'if (m_sdrWide && m_sdrWideMapped && !m_passthroughHDR)')],
+      {'sdr_gamut_src': 1}),
+    m('sdrgamut-shader-source', 'xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp',
+      [('glUniform1f(m_hGammaSrc, m_conversionAlone ? alone : m_convMatrix.GetGammaSrc());',
+        'glUniform1f(m_hGammaSrc, m_convMatrix.GetGammaSrc());')],
+      {'sdr_gamut_src': 1}),
 ]

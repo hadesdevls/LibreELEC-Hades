@@ -90,7 +90,10 @@
 #             HDR property tells the display SDR, and what to do names the Intel setting that gives it one
 #             (verdict_test.cpp; signal_src.py: where the player information says it); (2.0, #14) the drivers
 #             that do not start, of the LibreELEC settings add-on (drivers_settings_test.py, LibreELEC-settings-9251,
-#             with stand-ins for Kodi and a made-up computer; and the same with 9251 reversed, which must fail)
+#             with stand-ins for Kodi and a made-up computer; and the same with 9251 reversed, which must fail);
+#             (2.0) an SDR video in the gamut that "SDR videos: gamut of the output" asks for (sdr_gamut_test.cpp:
+#             SdrWide.h with Kodi's ConversionMatrix.cpp, the video converted as the GUI over it; sdr_gamut_src.py: the
+#             setting, the window system, the renderer, the shaders and the Signal row)
 #   overlay   the GL matrix stacks: no function of Kodi pops a level that it did not push (overlay/matrix_balance.py)
 #   chroma    the chroma of the 4:2:0 pictures that Kodi's GLES renderer draws itself: the siting and the
 #             step-down of its filter (chroma_step_test.cpp: ChromaStepDown.h), and Kodi's YUV shaders of the tree
@@ -643,6 +646,10 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (2.0, issue #49: a repeat of a held key clicks only when it changed what one sees, input/HeldActionSound.h;
       # and in the source, where CInputManager takes it)
       held_sound) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/held_sound_test.cpp -o $D/t ;;
+      # (Kodi's ConversionMatrix.cpp as it is, without -Wshadow: three of its locals shadow one, upstream)
+      sdr_gamut) ff=$(ffinc) && $CXX $SAN -isystem $ff -c $X/cores/VideoPlayer/VideoRenderers/VideoShaders/ConversionMatrix.cpp \
+                   -o $D/cm.o && $CXX ${WERR:-} -Wshadow $SAN -I $X -isystem $ff $S/ux/sdr_gamut_test.cpp $D/cm.o -o $D/t ;;
+      sdr_gamut_src) cp $S/ux/sdr_gamut_src.py $D/t ;;
       held_sound_src) cp $S/ux/held_sound_src.py $D/t ;;
       signal_src) cp $S/ux/signal_src.py $D/t ;;
       # (Hades 1.2.3: where a correction of the sync of a passthrough stream lands, ActiveAESyncLanding.h)
@@ -807,7 +814,7 @@ run() {
     settle_src) $RG_PY $D/t $K ;;
     projector_link) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K ;;
-    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src) $RG_PY $D/t $K ;;
+    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
@@ -903,8 +910,9 @@ pass_re() {
     dvpage_src) echo '^DVPAGE-SRC PASSED$' ;;
     held_sound_src) echo '^HELD-SOUND-SRC PASSED$' ;;
     signal_src) echo '^SIGNAL-SRC PASSED$' ;;
+    sdr_gamut_src) echo '^SDR-GAMUT-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
-    picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound) echo '^PASSED$' ;;
+    picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
     vrr_pacer) echo '^interval against the one asked for: ' ;;
     chroma_step) echo '^CHROMA-STEP PASSED$' ;;
@@ -1127,9 +1135,9 @@ stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
   check fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src signal_src
+    verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src
   mutants fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src dv_black_hold held_sound held_sound_src signal_src
+    verdict lost_frames_src dv_black_hold held_sound held_sound_src signal_src sdr_gamut sdr_gamut_src
   mutants_clean
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed

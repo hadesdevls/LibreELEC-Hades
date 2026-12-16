@@ -101,7 +101,7 @@ L = {
                         ('videoscreen.hadeshdr10limiton', 3), ('videoscreen.hadeshdr10limit', 3)]),
         ('3', '64551', [('videoscreen.hadesdvsdrtarget', 2), ('videoscreen.hadesdvsdrwhite', 3),
                         ('videoscreen.hadesdvsdrgamma', 3), ('videoscreen.hadessdrhdrgamut', 3),
-                        ('videoscreen.hadessdrbt2020', 2)]),
+                        ('videoscreen.hadessdrgamut', 3), ('videoscreen.hadessdrbt2020', 2)]),
         ('4', '64552', [('videoscreen.hadesguiwhite', 2), ('videoscreen.hadesguicurve', 3)]),
         ('2', '61105', [('videoscreen.hadeshdr10tunnel', 2), ('videoscreen.hadeshdr420', 3), ('videoscreen.hadescolorformat', 3),
                         ('videoscreen.hadesmaxbpc', 3), ('videoscreen.hadesfloatoutput', 3), ('videoscreen.hadeshdrdepth', 3),
