@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:41:11 +0000
+Subject: [PATCH] updates: the policy kept holds together from the root keys of
+ the image, and its copy in the boot partition
+
+The policy of the root keys that the client keeps in /storage/.hades-update/policy.json was taken again at each read
+when it was signed by one of its own root keys: a program that can write the storage could write a policy of its own,
+with root and release keys of its own, and this system would then trust it. Now the policy kept is a chain
+(hades-update-kept-2): from the newest policy that a root key of the image signs, each policy after it taken as
+accept_policy takes a newer one (signed by a root key of the one before and by one of its own, a higher serial, neither
+a lower floor nor a revocation taken back). stored_policy() and trust() check it from the root keys of the image, and a
+chain that does not hold together is not taken: the image's keys are trusted, and the note says why. keep_policy()
+keeps only the policies that the next one needs (one whose next policy would be taken straight from the one before it
+is left out), so the chain grows when the root keys change, not with each policy; at most 16. A policy kept by the
+client before (hades-update-kept-1) is read as a chain of one.
+
+hades_update.py anchor <copy> <new copy>, for the init: the policy kept has a copy in the boot partition
+(/flash/hades-update-anchor.json), which only the init writes, before the seal. Where the two differ, the policy kept
+counts only when it holds together from the root keys of the image and does not go back from the copy (an older
+serial, another policy with the serial of the copy, a lower floor or a revocation taken back); otherwise the copy is
+put back in the storage, byte for byte, so a program that writes the storage cannot make this system trust less than
+the channel last said. When the policy kept counts, the init gets it as the new copy.
+
+check-kept and check-update end their last line with "; going back to an older release, with the yes of the person at
+the screen" when the release is older than the one that runs: the init then asks for a press of the power button or
+of Enter before it installs it, as the yes given in the settings is a file of the storage.
+---
+ resources/lib/hades_update.py | 215 +++++++++++++++++++++++++++++-----
+ 1 file changed, 185 insertions(+), 30 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index 7dd4b0a..7c82272 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -231,6 +231,11 @@ REVOKED_MAX = 1000
+ # written, for a system that goes back to a release of before 2.0); the highest serial of the list of releases taken)
+ KEPT_FORMAT = 'hades-update-kept-1'
+ KEPT_FIELDS = frozenset(('format', 'data', 'signature'))
++# (since 2.0: the policies taken, oldest first, from the newest one that a root key of the image signs: chain_policy)
++KEPT_CHAIN_FORMAT = 'hades-update-kept-2'
++KEPT_CHAIN_FIELDS = frozenset(('format', 'chain'))
++LINK_FIELDS = frozenset(('data', 'signature'))
++CHAIN_MAX = 16
+ KEPT_POLICY_NAME = 'policy.json'
+ KEPT_MANIFEST_NAME = 'manifest-serial.json'
+ KEPT_RELEASES_NAME = 'releases-serial.json'
+@@ -772,35 +777,169 @@ def accept_policy(data, signature, channel, stored=None):
+     return p
+ 
+ 
+-def stored_policy(trust_dir=None):
+-    '''The policy taken before (keep_policy), checked again: of its format, and signed by one of its own root keys. None
+-    when there is none. Raises ChannelError when there is one that is not that (damaged).'''
+-    path = os.path.join(trust_dir or TRUST_DIR, KEPT_POLICY_NAME)
++def _read_kept(path):
++    '''The policies kept in path, oldest first, as pairs (data, signature): a chain (KEPT_CHAIN_FORMAT), or the one
++    policy that a client before 2.0 kept (KEPT_FORMAT). Raises FileNotFoundError, or ChannelError when it is not that.'''
+     try:
+-        kept = strict_json(_read_small(path, 2 * (POLICY_MAX + SIGNATURE_MAX)))
+-        fields(kept, KEPT_FIELDS, what='the policy kept')
+-        if kept['format'] != KEPT_FORMAT or not isinstance(kept['data'], str) or not isinstance(kept['signature'], str):
++        kept = strict_json(_read_small(path, 2 * CHAIN_MAX * (POLICY_MAX + SIGNATURE_MAX)))
++        if not isinstance(kept, dict):
++            raise ValueError('not a policy kept by this client')
++        if kept.get('format') == KEPT_FORMAT:
++            fields(kept, KEPT_FIELDS, what='the policy kept')
++            links = [{'data': kept['data'], 'signature': kept['signature']}]
++        elif kept.get('format') == KEPT_CHAIN_FORMAT:
++            fields(kept, KEPT_CHAIN_FIELDS, what='the policies kept')
++            links = kept['chain']
++            if not isinstance(links, list) or not 1 <= len(links) <= CHAIN_MAX:
++                raise ValueError(f'from 1 to {CHAIN_MAX} policies')
++        else:
+             raise ValueError('not a policy kept by this client')
+-        data = base64.b64decode(kept['data'], validate=True)
+-        signature = base64.b64decode(kept['signature'], validate=True)
++        pairs = []
++        for link in links:
++            fields(link, LINK_FIELDS, what='a policy kept')
++            if not isinstance(link['data'], str) or not isinstance(link['signature'], str):
++                raise ValueError('not a policy kept by this client')
++            pairs.append((base64.b64decode(link['data'], validate=True),
++                          base64.b64decode(link['signature'], validate=True)))
+     except FileNotFoundError:
+-        return None
+-    except (OSError, ValueError, UnicodeDecodeError) as e:
++        raise
++    except (OSError, ValueError, TypeError, UnicodeDecodeError) as e:
+         raise ChannelError(f'the policy kept in {path} cannot be read: {e}') from None
++    return pairs
++
++
++class _Roots:
++    '''The root keys of the image, where accept_policy reads those of a channel.'''
++
++    def __init__(self, roots):
++        self.roots = roots
++
++
++def chain_policy(pairs, roots):
++    '''(the newest Policy of pairs, the index of the first pair that it was taken from): pairs (data, signature),
++    oldest first, have to hold together from roots, the root keys of the image. The chain starts at the newest one
++    that a key of roots signs, and each one after it is taken as accept_policy takes a newer policy: signed by a root
++    key of the one before it and by one of its own, with a higher serial, and with neither a lower floor nor a
++    revocation taken back. So a policy that a program wrote into the storage counts only when the channel signed it, and
++    the trust of this system always comes from the keys that its image brings. Raises Untrusted.'''
++    if not roots:
++        raise Untrusted('this system trusts no root key: no policy can be taken')
++    start = None
++    for i in range(len(pairs) - 1, -1, -1):
++        try:
++            if policy_signers(pairs[i][0], pairs[i][1], roots):
++                start = i
++                break
++        except Untrusted:
++            continue
++    if start is None:
++        raise Untrusted('no policy kept is signed by a root key of this image')
++    p = None
++    for data, signature in pairs[start:]:
++        p = accept_policy(data, signature, _Roots(roots), p)
++    return p, start
++
++
++def stored_policy(trust_dir=None, roots=None):
++    '''The policy taken before (keep_policy), checked again from roots, the root keys of the image (chain_policy). None
++    when there is none. Raises ChannelError when there is one that does not hold together from them (damaged, or not
++    signed by the channel).'''
++    path = os.path.join(trust_dir or TRUST_DIR, KEPT_POLICY_NAME)
++    try:
++        pairs = _read_kept(path)
++    except FileNotFoundError:
++        return None
+     try:
+-        p = parse_policy(data, signature)
+-        if not policy_signers(data, signature, p.roots):
+-            raise Untrusted('it is not signed by one of its own root keys')
++        p, _ = chain_policy(pairs, roots)
+     except Untrusted as e:
+         raise ChannelError(f'the policy kept in {path} is not one: {e}') from None
+     return p
+ 
+ 
+-def keep_policy(policy, trust_dir=None):
+-    '''Keeps policy (its bytes and its signature file, as they were checked) as the policy taken, in TRUST_DIR.'''
++def _shorter(pairs, roots):
++    '''pairs, a chain from roots (chain_policy, from its start), without the policies that it does not need: one whose
++    next policy this system would take straight from the one before it (signed by a root key of that one, and going
++    forward from it) is left out. So the chain grows only when the root keys change, and not with each policy.'''
++    links = []
++    for data, signature in pairs:
++        while len(links) >= 2:
++            try:
++                accept_policy(data, signature, _Roots(roots), links[-2][1])
++            except Untrusted:
++                break
++            links.pop()
++        links.append(((data, signature), accept_policy(data, signature, _Roots(roots), links[-1][1] if links else None)))
++    return [x for x, _ in links]
++
++
++def keep_policy(policy, trust_dir=None, roots=None):
++    '''Keeps policy (its bytes and its signature file, as they were checked) as the newest policy taken, in TRUST_DIR,
++    after the ones before it that it needs to hold together from roots, the root keys of the image (chain_policy): from
++    the newest one that a root key of the image signs, and only those that the next one needs (_shorter). Where the
++    policies kept before do not hold together, policy is kept alone.'''
+     path = os.path.join(_trust_dir(trust_dir), KEPT_POLICY_NAME)
+-    _write(path, json.dumps({'format': KEPT_FORMAT, 'data': base64.b64encode(policy.data).decode(),
+-                             'signature': base64.b64encode(policy.signature).decode()}).encode())
++    pairs = []
++    try:
++        pairs = _read_kept(path)
++        chain_policy(pairs, roots)
++    except (FileNotFoundError, ChannelError):
++        pairs = []
++    pairs = [x for x in pairs if x != (policy.data, policy.signature)] + [(policy.data, policy.signature)]
++    try:
++        _, start = chain_policy(pairs, roots)
++        pairs = _shorter(pairs[start:], roots)
++    except Untrusted:
++        pairs = pairs[-1:]
++    pairs = pairs[-CHAIN_MAX:]
++    _write(path, json.dumps({'format': KEPT_CHAIN_FORMAT, 'chain': [
++        {'data': base64.b64encode(d).decode(), 'signature': base64.b64encode(g).decode()} for d, g in pairs]}).encode())
++
++
++def anchor(anchor_in, anchor_out, channel_dir=None, trust_dir=None):
++    '''For the init, at every start whose policy kept differs from its copy in the boot partition, which only the init
++    writes, before the seal (/flash/hades-update-anchor.json; anchor_in: what the init copied of it, anchor_out: where a
++    new copy for the boot partition goes). The policy kept counts only when it holds together from the root keys of the
++    image (chain_policy) and does not go back from the copy: not an older serial, another policy with its serial, a
++    lower floor or a revocation taken back. Otherwise the copy is put back in its place, byte for byte, and a program
++    that wrote the storage cannot make this system trust less than the channel last said. Returns what was done, for
++    the kernel log. Raises OSError when a file cannot be written.'''
++    channel = read_channel(channel_dir or CHANNEL_DIR)
++    if channel is None or not channel.roots:
++        return 'nothing to anchor: this system has no root keys of an update channel'
++    kept_path = os.path.join(trust_dir or TRUST_DIR, KEPT_POLICY_NAME)
++
++    def newest(path):
++        try:
++            return chain_policy(_read_kept(path), channel.roots)[0], None
++        except FileNotFoundError:
++            return None, None
++        except ChannelError as e:
++            return None, str(e)
++
++    a, a_why = newest(anchor_in)
++    k, k_why = newest(kept_path)
++    if a is not None:
++        back = None
++        if k is None:
++            back = k_why or 'there is none'
++        elif k.serial < a.serial:
++            back = f'policy {k.serial} is older than policy {a.serial}'
++        elif k.serial == a.serial and k.data != a.data:
++            back = f'another policy with the serial {a.serial}'
++        elif k.floor < a.floor:
++            back = f'it lowers the floor ({a.floor} to {k.floor})'
++        elif not a.revoked <= k.revoked:
++            back = f'it takes back revoked releases {sorted(a.revoked - k.revoked)}'
++        if back is not None:
++            with open(anchor_in, 'rb') as f:
++                _write(kept_path, f.read())
++            return f'the policy kept was not taken ({back}): policy {a.serial} put back from the boot partition'
++    if k is None:
++        return 'nothing to anchor: ' + (k_why or 'no policy kept')
++    with open(kept_path, 'rb') as f:
++        data = f.read()
++    _write(anchor_out, data)
++    return f'policy {k.serial} anchored in the boot partition' + (f' (the copy there was not one: {a_why})' if a_why else '')
+ 
+ 
+ class Trust:
+@@ -823,7 +962,7 @@ def trust(channel, trust_dir=None):
+     if not channel.roots:
+         return Trust(channel.keys)
+     try:
+-        p = stored_policy(trust_dir)
++        p = stored_policy(trust_dir, channel.roots)
+     except ChannelError as e:
+         return Trust(channel.keys, note=str(e))
+     if p is None:
+@@ -856,7 +995,7 @@ def update_policy(channel, trust_dir=None, timeout=30, context=None):
+     if p is t.policy:
+         return t, None
+     try:
+-        keep_policy(p, trust_dir)
++        keep_policy(p, trust_dir, channel.roots)
+     except OSError as e:
+         return t, f'policy {p.serial} of the root keys cannot be kept: {e}'
+     new = trust(channel, trust_dir)
+@@ -1306,7 +1445,7 @@ def proven(folder, name, channel, arch, trust):
+     raise ChannelError('; '.join(why))
+ 
+ 
+-def check_kept(folder, tar, channel_dir=None, os_release='/etc/os-release', same=False, trust_dir=None):
++def check_kept(folder, tar, channel_dir=None, os_release='/etc/os-release', same=False, trust_dir=None, back=None):
+     '''For the init of a system that starts with Secure Boot, before anything of an update is read or run and before
+     it is signed with the key of the computer: returns the version of the release when tar is the file of a release
+     that the update channel of THIS system offers to it, as the signed proof kept next to it in folder says (proven():
+@@ -1315,7 +1454,8 @@ def check_kept(folder, tar, channel_dir=None, os_release='/etc/os-release', same
+     it, and the name, size and SHA-256 of tar. An older release only from the list of releases, and only with the
+     consent of the person at the screen (TRUST_DIR/ROLLBACK_NAME, for that file). Raises ChannelError otherwise. The
+     expiry and the newest manifest taken are not looked at: the init has no clock set over the network, and the client
+-    looked at both when it downloaded the file. same: the release that runs is taken too (check_update).'''
++    looked at both when it downloaded the file. same: the release that runs is taken too (check_update). back: a list
++    that gets the version when it is going back to an older release (the init asks for a press then).'''
+     channel_dir = channel_dir or CHANNEL_DIR
+     channel = read_channel(channel_dir)
+     if channel is None:
+@@ -1333,6 +1473,8 @@ def check_kept(folder, tar, channel_dir=None, os_release='/etc/os-release', same
+         if not _consented(os.path.join(trust_dir or TRUST_DIR, ROLLBACK_NAME), r):
+             raise ChannelError(f'release {r["version"]} ({serial}) is older than this system ({running}): going back '
+                                'needs the yes of the person at the screen, which was not given for this file')
++        if back is not None:
++            back.append(r['version'])
+     elif serial < running or (serial == running and not same):
+         raise ChannelError(f'release {r["version"]} ({serial}) is not newer than this system ({running})')
+     elif serial > running and running < r['min_serial']:
+@@ -1751,7 +1893,7 @@ def secure_boot(flash='/flash'):
+     return all(os.path.isfile(os.path.join(flash, f)) for f in SECURE_BOOT_FILES)
+ 
+ 
+-def check_update(folder, paths, approval, channel_dir=None, os_release='/etc/os-release', trust_dir=None):
++def check_update(folder, paths, approval, channel_dir=None, os_release='/etc/os-release', trust_dir=None, back=None):
+     '''For the init of a system without Secure Boot, before anything of an update is read or run: (SIGNED, its version)
+     when paths is the .tar of a release that the update channel of this system offers to it, with its signed manifest
+     next to it (check_kept), or of the release that runs (the same signed bytes put back to repair it are no step back:
+@@ -1762,7 +1904,8 @@ def check_update(folder, paths, approval, channel_dir=None, os_release='/etc/os-
+         raise ChannelError('no update')
+     if len(paths) == 1 and paths[0].endswith('.tar'):
+         try:
+-            return SIGNED, check_kept(folder, paths[0], channel_dir, os_release, same=True, trust_dir=trust_dir)
++            return SIGNED, check_kept(folder, paths[0], channel_dir, os_release, same=True, trust_dir=trust_dir,
++                                      back=back)
+         except ChannelError as e:
+             why = str(e)
+     else:
+@@ -2066,7 +2209,18 @@ def main(argv):
+       hades_update.py check-update <update folder> <approval> <file>...: check_update (a system without it);
+       hades_update.py check-incoming <new root> <update folder> <name>: check_incoming (exit 1: refused; each problem
+         of an update that is installed anyway is a line "hades_update: warning: ...");
+-      hades_update.py backup <reserve bytes>: backup() (exit 0: made, 2: skipped, no room; 1: failed).'''
++      hades_update.py backup <reserve bytes>: backup() (exit 0: made, 2: skipped, no room; 1: failed);
++      hades_update.py anchor <copy of the anchor> <new anchor>: anchor() (exit 1: a file could not be written).
++    A release older than this one (going back) is said at the end of the last line of check-kept and check-update.'''
++    back = []
++    going_back = '; going back to an older release, with the yes of the person at the screen'
++    if len(argv) == 4 and argv[1] == 'anchor':
++        try:
++            print(f'hades_update: {anchor(argv[2], argv[3])}')
++        except OSError as e:
++            print(f'hades_update: the policy could not be anchored: {e}')
++            return 1
++        return 0
+     if len(argv) == 5 and argv[1] == 'check-incoming':
+         refuse, signed, problems = check_incoming(argv[2], argv[3], argv[4])
+         for p in problems:
+@@ -2089,29 +2243,30 @@ def main(argv):
+         return 1
+     if len(argv) >= 5 and argv[1] == 'check-update':
+         try:
+-            how, version = check_update(argv[2], argv[4:], argv[3])
++            how, version = check_update(argv[2], argv[4:], argv[3], back=back)
+         except ChannelError as e:
+             print(f'hades_update: not installed: {e}')
+             return 1
+         names = ', '.join(os.path.basename(p) for p in argv[4:])
+         if how == SIGNED:
+             print(f'hades_update: {names} is release {version} of the update channel of this system, as its signed '
+-                  'manifest says')
++                  f'manifest says{going_back if back else ""}')
+         else:
+             print(f'hades_update: {names} is the update approved on this system (not signed by its update channel)')
+         return 0
+     if len(argv) != 4 or argv[1] != 'check-kept':
+         print('usage: hades_update.py check-kept <update folder> <.tar> | '
+               'check-update <update folder> <approval> <file>... | '
+-              'check-incoming <new root> <update folder> <name> | backup <reserve bytes>')
++              'check-incoming <new root> <update folder> <name> | backup <reserve bytes> | '
++              'anchor <copy of the anchor> <new anchor>')
+         return 2
+     try:
+-        version = check_kept(argv[2], argv[3])
++        version = check_kept(argv[2], argv[3], back=back)
+     except ChannelError as e:
+         print(f'hades_update: not proven: {e}')
+         return 1
+     print(f'hades_update: {os.path.basename(argv[3])} is release {version} of the update channel of this system, as '
+-          'its signed manifest says')
++          f'its signed manifest says{going_back if back else ""}')
+     return 0
+ 
+ 
