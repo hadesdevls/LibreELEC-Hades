@@ -2841,4 +2841,52 @@ stage_mode48() {
 }
 STAGES="$STAGES mode48"
 
+# (2.0) what the debug log writes of a request, and the options of an address kept for that address: utils/LogPrivacy.h
+# and filesystem/OptionHeaders.h (netprivacy/netprivacy_test.cpp); where CCurlFile, CDVDDemuxFFmpeg and CWebServer take
+# them, in the source (netprivacy/netprivacy_src.py); and their mutants
+eval "build_before_netprivacy() $(declare -f build | tail -n +2)"
+build() {
+  case $1 in
+    netprivacy) mkdir -p "$3" && $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I "$2/xbmc" \
+                  $H/netprivacy/netprivacy_test.cpp -o "$3/t" > "$3/build.log" 2>&1 < /dev/null ;;
+    netprivacy_src) mkdir -p "$3" && cp $H/netprivacy/netprivacy_src.py "$3/t" ;;
+    ptroom_src) mkdir -p "$3" && cp $H/audio/ptroom_src_check.py "$3/t" ;;
+    *) build_before_netprivacy "$@" ;;
+  esac
+}
+eval "run_before_netprivacy() $(declare -f run | tail -n +2)"
+run() {
+  case $1 in
+    netprivacy) "$3/t" ;;
+    netprivacy_src|ptroom_src) $RG_PY "$3/t" "$2" ;;
+    *) run_before_netprivacy "$@" ;;
+  esac
+}
+eval "pass_re_before_netprivacy() $(declare -f pass_re | tail -n +2)"
+pass_re() {
+  case $1 in
+    netprivacy) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
+    netprivacy_src) echo '^NETPRIVACY-SRC PASSED$' ;;
+    ptroom_src) echo '^PTROOM-SRC PASSED$' ;;
+    *) pass_re_before_netprivacy "$@" ;;
+  esac
+}
+eval "fail_re_before_netprivacy() $(declare -f fail_re | tail -n +2)"
+fail_re() { case $1 in netprivacy) echo '^FAIL: ' ;; *) fail_re_before_netprivacy "$@" ;; esac; }
+stage_netprivacy() {
+  check netprivacy netprivacy_src
+  mutants netprivacy netprivacy_src
+  mutants_clean
+}
+STAGES="$STAGES netprivacy"
+
+# (2.0) the passthrough audio codec copies only where its buffer has room, in the source (audio/ptroom_src_check.py),
+# with its mutants
+stage_ptroom() {
+  check ptroom_src
+  mutants ptroom_src
+  mutants_clean
+}
+STAGES="$STAGES ptroom"
+
 rg_main "$STAGES" "$@"

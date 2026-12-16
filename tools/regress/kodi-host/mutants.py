@@ -6352,3 +6352,104 @@ MUTANTS += [
       [('esperá 15 segundos o presioná Atrás', 'espera 15 segundos o pulsa Atrás')], {'mode48_src': 2}),
     m('mode48-not-built', 'xbmc/windowing/CMakeLists.txt', [('            Mode48Trial.cpp\n', '')], {'mode48_src': 2}),
 ]
+
+# ---- (2.0) what the debug log writes of a request (utils/LogPrivacy.h) and the headers that the options of an address
+# set in a CCurlFile (filesystem/OptionHeaders.h), in netprivacy/netprivacy_test.cpp; where CCurlFile, CDVDDemuxFFmpeg and
+# CWebServer take them, in netprivacy/netprivacy_src.py
+LPV, OPH = 'xbmc/utils/LogPrivacy.h', 'xbmc/filesystem/OptionHeaders.h'
+CURLF, WSRV = 'xbmc/filesystem/CurlFile.cpp', 'xbmc/network/WebServer.cpp'
+MUTANTS += [
+    m('privacy-authorization-written', LPV,
+      [('    "accept",          "accept-charset",', '    "accept", "authorization", "accept-charset",')],
+      {'netprivacy': 4}),
+    m('privacy-header-names-by-case', LPV,
+      [('std::ranges::equal(known, header, {}, {}, lower)', 'std::ranges::equal(known, header)')], {'netprivacy': 11}),
+    m('privacy-query-written-before', LPV,
+      [('  const std::size_t at = uri.find_first_of("?#");', '  const std::size_t at = std::string_view::npos;')],
+      {'netprivacy': 2}),
+    m('options-never-undone-before', OPH,
+      [('  void Undo(Headers& headers)\n  {\n', '  void Undo(Headers& headers)\n  {\n    return;\n')], {'netprivacy': 6}),
+    m('options-last-value-noted', OPH,
+      [('    if (!m_before.contains(name))\n', '    if (true)\n'),
+       ('      m_before.emplace(name, ', '      m_before.insert_or_assign(name, ')], {'netprivacy': 2}),
+    m('options-user-header-not-its-own', OPH,
+      [('  void Forget(const std::string& name) { m_before.erase(name); }',
+        '  void Forget(const std::string& name) { (void)name; }')], {'netprivacy': 1}),
+    m('options-cleared-come-back', OPH, [('  void Clear() { m_before.clear(); }', '  void Clear() {}')],
+      {'netprivacy': 1}),
+    m('curl-option-headers-kept-before', CURLF, [('  m_optionHeaders.Undo(m_requestheaders);\n', '')],
+      {'netprivacy_src': 1}),
+    m('curl-verifypeer-kept-before', CURLF,
+      [('  m_verifyPeer = true;\n  m_cipherlist.clear();\n', '  m_cipherlist.clear();\n')], {'netprivacy_src': 1}),
+    m('curl-ciphers-kept', CURLF,
+      [('  m_verifyPeer = true;\n  m_cipherlist.clear();\n', '  m_verifyPeer = true;\n')], {'netprivacy_src': 1}),
+    m('curl-cookie-of-options-kept', CURLF,
+      [('  if (m_cookieOfOptions)\n  {\n    m_cookie.clear();\n    m_cookieOfOptions = false;\n  }\n', '')],
+      {'netprivacy_src': 1}),
+    m('curl-option-header-for-good-before', CURLF,
+      [('          m_optionHeaders.Set(m_requestheaders, header, value);', '          SetRequestHeader(header, value);')],
+      {'netprivacy_src': 1}),
+    m('curl-credentials-header-for-good-before', CURLF,
+      [("      m_optionHeaders.Set(m_requestheaders, name.front() == '!' ? name.substr(1) : name, value);",
+        "      SetRequestHeader(name.front() == '!' ? name.substr(1) : name, value);")], {'netprivacy_src': 1}),
+    m('curl-user-header-undone', CURLF, [('  m_optionHeaders.Forget(header);\n', '', 2)], {'netprivacy_src': 1}),
+    m('curl-option-value-logged-before', CURLF,
+      [('                      KODI::UTILS::LOG_PRIVACY::ValueForLog(it.first, value));', '                      value);')],
+      {'netprivacy_src': 1}),
+    m('demux-cookies-logged-before', DMX,
+      [('                  KODI::UTILS::LOG_PRIVACY::ValueForLog(name, value));\n        hasCookies = true;',
+        '                  value);\n        hasCookies = true;')], {'netprivacy_src': 1}),
+    m('webserver-arguments-logged-before', WSRV,
+      [('get.first + " = " + std::string{KODI::UTILS::LOG_PRIVACY::HIDDEN}', 'get.first + " = " + get.second')],
+      {'netprivacy_src': 1}),
+    m('webserver-request-headers-logged-before', WSRV,
+      [('    m_logger->debug(" [IN] {}: {}", header.first,\n'
+        '                    KODI::UTILS::LOG_PRIVACY::ValueForLog(header.first, header.second));',
+        '    m_logger->debug(" [IN] {}: {}", header.first, header.second);')], {'netprivacy_src': 1}),
+    m('webserver-uri-logged-before', WSRV,
+      [('  m_logger->debug("request received for {}", KODI::UTILS::LOG_PRIVACY::WithoutQuery(uri));',
+        '  m_logger->debug("request received for {}", uri);')], {'netprivacy_src': 1}),
+    m('webserver-path-logged-before', WSRV,
+      [('                  KODI::UTILS::LOG_PRIVACY::WithoutQuery(request.pathUrlFull));\n\n  if (!getValues.empty())',
+        '                  request.pathUrlFull);\n\n  if (!getValues.empty())')], {'netprivacy_src': 1}),
+    m('webserver-request-headers-as-the-answer-before', WSRV,
+      [('  m_logger->debug("[OUT] {} {} {}", request.version, responseStatus,',
+        '  HTTPRequestHandlerUtils::GetRequestHeaderValues(request.connection, MHD_HEADER_KIND, headerValues);\n'
+        '  m_logger->debug("[OUT] {} {} {}", request.version, responseStatus,')], {'netprivacy_src': 1}),
+    m('webserver-answer-headers-logged-before', WSRV,
+      [('m_logger->debug("[OUT] {}: {}", name, KODI::UTILS::LOG_PRIVACY::ValueForLog(name, value));',
+        'm_logger->debug("[OUT] {}: {}", name, value);')], {'netprivacy_src': 1}),
+]
+
+# ---- (2.0) the passthrough audio codec copies only where its buffer has room (audio/ptroom_src_check.py)
+PTC = 'xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp'
+MUTANTS += [
+    m('pt-realloc-unchecked-before', PTC, [('  if (!buffer)\n  {', '  if (false)\n  {')], {'ptroom_src': 1}),
+    m('pt-backlog-size-uncounted', PTC, [('grown <= std::numeric_limits<unsigned int>::max()', 'true')],
+      {'ptroom_src': 1}),
+    m('pt-backlog-copied-without-room-before', PTC,
+      [('    if (used != iSize && ReserveBacklog(static_cast<std::size_t>(iSize - used)))', '    if (used != iSize)')],
+      {'ptroom_src': 1}),
+    m('pt-raw-truehd-unbounded-before', PTC,
+      [('  if (m_dataSize > m_trueHDBuffer.size() - m_trueHDoffset)', '  if (false)')], {'ptroom_src': 1}),
+]
+
+# (2.0) the lines of HTTP of libcurl's debug callback and of FFmpeg's HTTP protocol (netprivacy)
+FFC = 'xbmc/cores/FFmpeg.cpp'
+MUTANTS += [
+    m('privacy-request-line-with-query', LPV,
+      [('           WithoutQuery(line.substr(space + 1, last - space - 1)) + std::string{line.substr(last)};',
+        '           std::string{line.substr(space + 1, last - space - 1)} + std::string{line.substr(last)};')],
+      {'netprivacy': 1}),
+    m('privacy-http-header-written', LPV,
+      [('    return std::string{name} + ": " + std::string{ValueForLog(name, value)};',
+        '    return std::string{name} + ": " + std::string{value};')], {'netprivacy': 7}),
+    m('curl-debug-headers-written-before', CURLF,
+      [('                KODI::UTILS::LOG_PRIVACY::HttpLineForLog(*it));', '                (*it));')],
+      {'netprivacy_src': 1}),
+    m('ffmpeg-http-reply-headers-written-before', FFC,
+      [(' || message.starts_with("HTTP reply header: ") ||', ' ||')], {'netprivacy_src': 1}),
+    m('ffmpeg-http-lines-written-before', FFC,
+      [('  const bool headers = HttpHeaders(item, message); // Hades', '  const bool headers = false; // Hades')],
+      {'netprivacy_src': 1}),
+]
