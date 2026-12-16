@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:18:30 +0000
+Subject: [PATCH] [Hades][windowing/gbm] HDR10+: a frame not queued sends no
+ stale data
+
+The HDR10+ metadata of each frame go in the commit of that frame, as a
+blob in HDR10PLUS_VSIF. Where the blob could not be made, or the
+property not added to the request, the log said that the frame goes
+out as HDR10; but the kernel keeps the value of the last commit, so
+the metadata of the frame before went out with it: those of another
+scene, until a frame could be queued again.
+
+The property is now set to 0 in that request, as for a frame without
+metadata, wherever metadata were queued before or the kernel has a
+value; the next frame sends its own. Where even that cannot be added,
+the log says that the metadata before go out with the frame. Nothing
+changes where the frame is queued.
+
+Fixes: 686f6318263f ("windowing/gbm: HDR10+, the metadata of each frame in the commit of that frame")
+---
+ xbmc/windowing/gbm/WinSystemGbm.cpp | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 000edbcd3a903980242e65e0e941b1308bd2d055..96b805315503db3892900e2dc841bc1c623b5d53 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -7614,8 +7614,19 @@ void CWinSystemGbm::SetHDR10Plus(const std::optional<std::array<uint8_t, 27>>& o
+       m_hdr10PlusNextBlob = (m_hdr10PlusNextBlob + 1) % m_hdr10PlusBlobs.size();
+       if (!blob.IsValid() || !drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, blob.Get()))
+       {
+-        CLog::Log(LOGWARNING, "HDR10+: the metadata of a frame could not be queued: it goes out "
+-                              "as HDR10");
++        // The kernel keeps the value of the last commit: the metadata queued before would go out
++        // with this frame. They are taken away, as for a frame without metadata (Step::CLEAR), and
++        // the next frame sends its own.
++        const bool before =
++            m_hdr10Plus.Active() ||
++            connector->GetPropertyValue(CHDR10PlusOutput::PROPERTY).value_or(0) != 0;
++        const bool cleared = before && drm->AddProperty(connector, CHDR10PlusOutput::PROPERTY, 0);
++        if (cleared)
++          m_hdr10Plus.Queued(0, std::nullopt);
++        CLog::Log(LOGWARNING, "HDR10+: the metadata of a frame could not be queued: {}",
++                  !before || cleared ? "it goes out as HDR10"
++                                     : "nor could those of the frame before be taken away, which "
++                                       "go out with it");
+         break;
+       }
+       m_hdr10Plus.Queued(blob.Get(), payload);
