@@ -12,6 +12,8 @@
 #include "engine.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 
 namespace
 {
@@ -27,6 +29,9 @@ const Format FORMATS[] = {{"AC-3", CAEStreamInfo::STREAM_TYPE_AC3, 2, 2560, 32},
                           {"E-AC-3", CAEStreamInfo::STREAM_TYPE_EAC3, 2, 1792, 32},
                           {"DTS", CAEStreamInfo::STREAM_TYPE_DTS_512, 2, 2012, 512 / 48.0},
                           {"TrueHD", CAEStreamInfo::STREAM_TYPE_TRUEHD, 8, 61440, 20}};
+// how far off the clock the first frame of a start may play (as a landed stream in engine_sync_raw.cpp, whose
+// starts land at their time)
+constexpr double ON_TIME_MS = 5.0;
 
 enum class Kind
 {
@@ -71,10 +76,14 @@ struct SeekRaw : EngineTest
   }
 
   // gives the stream packets of `fill` from pts on, for ms, or (ms < 0) until it holds three quarters of its cache;
-  // returns the pts after the last one
+  // returns the pts after the last one. Each packet carries its number (m_next on) after its first two bytes of
+  // payload.
   double Feed(const Format& f, uint8_t fill, double pts, double ms)
   {
     std::vector<uint8_t> packet(f.size, fill);
+    // (each byte of the number twice: the payload goes out in 16-bit words of the other byte order; a MAT frame
+    // of TrueHD comes with the room for the header of its burst, 8 bytes)
+    const size_t at = f.type == CAEStreamInfo::STREAM_TYPE_TRUEHD ? 8 : 0;
     const double end = NowMs() + (ms < 0 ? 3000 : ms);
     while (NowMs() < end)
     {
@@ -85,6 +94,8 @@ struct SeekRaw : EngineTest
         std::this_thread::sleep_for(1ms);
         continue;
       }
+      for (int b = 0; b < 3; ++b)
+        packet[at + 2 + 2 * b] = packet[at + 3 + 2 * b] = static_cast<uint8_t>(m_next >> (8 * b));
       const uint8_t* planes[1] = {packet.data()};
       IAEStream::ExtData ext;
       ext.pts = pts;
@@ -97,6 +108,7 @@ struct SeekRaw : EngineTest
           std::this_thread::sleep_for(1ms);
       }
       pts += f.ms;
+      ++m_next;
     }
     return pts;
   }
@@ -184,6 +196,8 @@ struct SeekRaw : EngineTest
         << "the frame of the new place comes after zeros";
     m_stream.reset();
   }
+
+  uint32_t m_next = 0; // the number of the next packet Feed() gives
 };
 
 // the device kept alive, as Kodi has it by default
@@ -204,10 +218,10 @@ TEST_F(SeekRaw, PauseBurstsBeforeTheNewPlaceWithTheDeviceNotKeptAlive)
 }
 
 // The start of a passthrough stream on an output that was stopped (the first stream of the engine), started as the
-// player does it: before its first frame the receiver gets the sink's silence and the packets that the sync turns into
-// pauses while it measures. As Kodi has it, zeros: nothing was packed yet on that output. With the receiver woken
-// (audiooutput.hadeswakereceiver, off by default), pause bursts of the format in their place, and the first frame no
-// later.
+// player does it: before its first frame the receiver gets what the sink sends while the stream waits for its time.
+// As Kodi has it, zeros: nothing was packed yet on that output. With the receiver woken
+// (audiooutput.hadeswakereceiver, off by default), pause bursts of the format in their place. Either way the first
+// frame heard is the first packet the player gave, at its time against the clock.
 struct StartRaw : SeekRaw
 {
   void Wake(bool on)
@@ -230,6 +244,8 @@ struct StartRaw : SeekRaw
     double burstsMs = 0;
     double firstMs = -1; // when the first frame plays, from the clock's start
     Kind last = Kind::OTHER; // what plays right before it
+    uint32_t firstPacket = UINT32_MAX; // its number
+    double firstErrMs = 1e300; // where it plays against the clock (positive: the sound ahead)
   };
   Before StartOf(const Format& f)
   {
@@ -250,6 +266,7 @@ struct StartRaw : SeekRaw
     if (!m_stream)
       return b;
 
+    m_next = 0;
     const double pts = Feed(f, 0x55, 10000, -1);
     clock.Set(pts - m_stream->GetDelay() * 1000, true);
     const double startedAt = NowMs();
@@ -281,6 +298,21 @@ struct StartRaw : SeekRaw
       if (first > 0)
         b.last = KindOf(pieces[first - 1]);
     }
+    // the first packet heard, by its number, and where its burst plays against the clock (set once, before the
+    // resume)
+    for (const Piece& p : pieces)
+    {
+      for (size_t i = 0; i + 16 <= p.data.size() && b.firstPacket == UINT32_MAX; i += 2)
+        if (p.data[i] == 0x72 && p.data[i + 1] == 0xF8 && p.data[i + 2] == 0x1F && p.data[i + 3] == 0x4E &&
+            (p.data[i + 4] & 0x1F) != 3 && p.data[i + 8] == 0x55 && p.data[i + 9] == 0x55)
+        {
+          b.firstPacket = p.data[i + 10] | p.data[i + 12] << 8 | p.data[i + 14] << 16;
+          const double at = p.playsAt + static_cast<double>(i / p.frameSize) * 1000 / p.rate;
+          b.firstErrMs = 10000 + b.firstPacket * f.ms - clock.At(at);
+        }
+      if (b.firstPacket != UINT32_MAX)
+        break;
+    }
     m_stream.reset();
     return b;
   }
@@ -296,9 +328,11 @@ TEST_F(StartRaw, PauseBurstsBeforeTheFirstFrameWithTheReceiverWoken)
     Wake(true);
     const Before woken = StartOf(f);
     printf("STARTRAW %s: before the first frame on a stopped output, as Kodi %.1f ms of zeros and %.1f ms of pause "
-           "bursts (the frame at %.1f ms); with the receiver woken %.1f ms of zeros and %.1f ms of pause bursts (the "
-           "frame at %.1f ms)\n",
-           f.name, kodi.zerosMs, kodi.burstsMs, kodi.firstMs, woken.zerosMs, woken.burstsMs, woken.firstMs);
+           "bursts (the frame, packet %u, %.1f ms after the resume, %+.2f ms against the clock); with the receiver "
+           "woken %.1f ms of zeros and %.1f ms of pause bursts (packet %u, %.1f ms after the resume, %+.2f ms "
+           "against the clock)\n",
+           f.name, kodi.zerosMs, kodi.burstsMs, kodi.firstPacket, kodi.firstMs, kodi.firstErrMs, woken.zerosMs,
+           woken.burstsMs, woken.firstPacket, woken.firstMs, woken.firstErrMs);
     // as Kodi has it: zeros only
     EXPECT_GT(kodi.zerosMs, 0.0);
     EXPECT_EQ(0.0, kodi.burstsMs);
@@ -307,6 +341,15 @@ TEST_F(StartRaw, PauseBurstsBeforeTheFirstFrameWithTheReceiverWoken)
     EXPECT_GT(woken.burstsMs, 0.0);
     EXPECT_EQ(Kind::PAUSE, woken.last) << "the first frame comes after zeros";
     EXPECT_GE(woken.firstMs, 0.0);
-    EXPECT_LT(woken.firstMs, kodi.firstMs + 50) << "the first frame comes later with the receiver woken";
+    // and either way the first frame is the first packet the player gave, at its time against the clock: waking
+    // the receiver changes what goes out before it, not when it plays. (How long after the resume that is depends
+    // on how much silence the device holds when the first packet comes, which the load of the machine moves: the
+    // clock was set from that delay, so it is the measure.)
+    for (const Before* b : {&kodi, &woken})
+    {
+      const char* which = b == &kodi ? "as Kodi has it" : "with the receiver woken";
+      EXPECT_EQ(0u, b->firstPacket) << which << ": the beginning of the stream was not heard";
+      EXPECT_LT(std::fabs(b->firstErrMs), ON_TIME_MS) << which << ": the first frame is off its time";
+    }
   }
 }

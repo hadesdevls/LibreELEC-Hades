@@ -2543,7 +2543,7 @@ MUTANTS = [
     m('audio-passthrough-not-placed', AAE,
       [('  if (m_mode != MODE_RAW)\n    return false;\n  // Passthrough always (1.3.1).',
         '  if (m_mode != MODE_RAW || !m_settings.placeStart)\n    return false;\n  // Passthrough always (1.3.1).')],
-      {'audio-sync_raw': '-'}),
+      {'audio-sync_raw': '-', 'audio-seek_raw': '-'}),
     # (1.3.1: a passthrough stream that waits for its new place after a seek has its silence sent as pause bursts;
     # taken out, the receiver gets zeros right before the first packet, which is placed at once)
     m('audio-place-wait-as-zeros', AAE,
