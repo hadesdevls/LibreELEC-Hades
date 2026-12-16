@@ -2147,14 +2147,23 @@ namespace Hades.Installer
             var sets = new[] { new { Name = "", Scale = 1f, Dark = false }, new { Name = "-125", Scale = 1.25f, Dark = false },
                                new { Name = "-150", Scale = 1.5f, Dark = false }, new { Name = "-200", Scale = 2f, Dark = false },
                                new { Name = "-dark", Scale = 1f, Dark = true } };
+            // (HADES_CAPTURE_ONLY=de,fr-125,...: only those folders, and those of English that fit.txt compares them with; to look
+            // again at some languages while their layout is worked on. The captures that count are the whole ones.)
+            string only = Environment.GetEnvironmentVariable("HADES_CAPTURE_ONLY");
+            var wanted = string.IsNullOrEmpty(only) ? null : new List<string>(only.Split(','));
             foreach (var set in sets)
             {
                 Ui.Scale = set.Scale;
                 Ui.Dark = set.Dark;
                 foreach (string language in L.Codes)
                 {
+                    string folder = language + set.Name;
+                    if (wanted != null && !wanted.Contains(folder) &&
+                        (language != "en" || !wanted.Exists(w => w.Length > 0 && w.EndsWith(set.Name, StringComparison.Ordinal) &&
+                                                                 Array.IndexOf(L.Codes, w.Substring(0, w.Length - set.Name.Length)) >= 0)))
+                        continue;
                     L.Language = language;
-                    CaptureIn(Path.Combine(directory, language + set.Name), image);
+                    CaptureIn(Path.Combine(directory, folder), image);
                 }
             }
             ImageFile.Release(); // a window may still hold the last image it was given

@@ -141,12 +141,110 @@ namespace Hades.Installer
         {
             if (string.IsNullOrEmpty(text) || room.Width <= 0 || room.Height <= 0) return;
             bool wrap = (flags & TextFormatFlags.WordBreak) != 0;
-            flags &= ~(TextFormatFlags.EndEllipsis | TextFormatFlags.PathEllipsis | TextFormatFlags.WordEllipsis | TextFormatFlags.ModifyString);
-            Size s = g != null ? TextRenderer.MeasureText(g, text, font, new Size(wrap ? room.Width : int.MaxValue, int.MaxValue), flags)
-                               : TextRenderer.MeasureText(text, font, new Size(wrap ? room.Width : int.MaxValue, int.MaxValue), flags);
+            Size s = Measure(g, text, font, wrap ? room.Width : int.MaxValue, flags);
             if (s.Width > room.Width || s.Height > room.Height)
                 Overflows.Add(where + " in " + room.Width + "x" + room.Height + " (" + font.Name + " " + font.Size + "): needs " +
                               s.Width + "x" + s.Height + ": " + text.Replace("\r\n", " / "));
+        }
+
+        // What a text takes drawn with these flags in that width (int.MaxValue: on one line), as Fit measures it: without what
+        // would cut it (an ellipsis). g: where it is drawn; null: the display.
+        static Size Measure(IDeviceContext g, string text, Font font, int width, TextFormatFlags flags)
+        {
+            flags &= ~(TextFormatFlags.EndEllipsis | TextFormatFlags.PathEllipsis | TextFormatFlags.WordEllipsis | TextFormatFlags.ModifyString);
+            var room = new Size(width, int.MaxValue);
+            return g != null ? TextRenderer.MeasureText(g, text, font, room, flags) : TextRenderer.MeasureText(text, font, room, flags);
+        }
+
+        // The width of a text on one line, drawn with these flags
+        public static int OneLine(IDeviceContext g, string text, Font font, TextFormatFlags flags)
+        {
+            return string.IsNullOrEmpty(text) ? 0 : Measure(g, text, font, int.MaxValue, flags & ~TextFormatFlags.WordBreak).Width;
+        }
+
+        // A text that is meant to be on one line (a button, an option, a heading), when a translation does not fit there: it is
+        // broken first where it has two spaces, the place where such a text is meant to break ("Update LibreELEC Hades  (keeps
+        // your settings)"), and then where Windows breaks lines.
+        public static string Folded(string text)
+        {
+            int at = text.IndexOf("  ", StringComparison.Ordinal);
+            return at < 0 ? text : text.Substring(0, at) + "\r\n" + text.Substring(at + 2).TrimStart(' ');
+        }
+
+        // Whether a text meant for one line in r (drawn with flags) is drawn on more lines instead: it does not fit on one, and
+        // its box is tall enough for it on more (Folded). shown, at and lines are then what is drawn: centred in the box as the
+        // one line was, or at its top.
+        public static bool Folds(IDeviceContext g, string text, Font font, Rectangle r, TextFormatFlags flags,
+                                 out string shown, out Rectangle at, out TextFormatFlags lines)
+        {
+            shown = text;
+            at = r;
+            lines = flags;
+            if (string.IsNullOrEmpty(text) || r.Width <= 0 || OneLine(g, text, font, flags) <= r.Width) return false;
+            TextFormatFlags many = (flags & ~(TextFormatFlags.VerticalCenter | TextFormatFlags.Bottom | TextFormatFlags.SingleLine)) |
+                                   TextFormatFlags.WordBreak;
+            string folded = Folded(text);
+            int h = Measure(g, folded, font, r.Width, many).Height;
+            if (h > r.Height) return false;
+            shown = folded;
+            lines = many;
+            at = new Rectangle(r.X, (flags & TextFormatFlags.VerticalCenter) != 0 ? r.Y + (r.Height - h) / 2 : r.Y, r.Width, h);
+            return true;
+        }
+
+        // A text meant for one line, as Draw; where a translation does not fit on that line, on more lines if its box has the
+        // height for them (Folds). Where the text fits, exactly what Draw does.
+        public static void DrawFolded(IDeviceContext g, string text, Font font, Rectangle r, Color color, TextFormatFlags flags)
+        {
+            string shown;
+            Rectangle at;
+            TextFormatFlags lines;
+            if (Folds(g, text, font, r, flags, out shown, out at, out lines)) Draw(g, shown, font, at, color, lines);
+            else Draw(g, text, font, r, color, flags);
+        }
+
+        // The height that a text meant for one line takes at that width: its line where it fits, its lines (Folded) where not
+        public static int LinesHeight(IDeviceContext g, string text, Font font, int width, TextFormatFlags flags)
+        {
+            if (string.IsNullOrEmpty(text)) return 0;
+            if (OneLine(g, text, font, flags) <= width) return Measure(g, text, font, int.MaxValue, flags & ~TextFormatFlags.WordBreak).Height;
+            return Measure(g, Folded(text), font, width, (flags & ~(TextFormatFlags.VerticalCenter | TextFormatFlags.Bottom |
+                                                                      TextFormatFlags.SingleLine)) | TextFormatFlags.WordBreak).Height;
+        }
+
+        // How wide (pixels) a PillButton has to be for its text on one line
+        public static int ButtonWidth(PillButton b)
+        {
+            return OneLine(null, b.Text, b.Font, PillButton.TextFlags) + S(20);
+        }
+
+        // How wide (pixels) a radio button or a check box (Toggle) has to be for its text on one line, and how tall (unscaled) one
+        // set at h has to be for its text at its width: h where it fits on one line, the height of its lines where not
+        public static int ToggleWidth(Control c)
+        {
+            return Toggle.TextLeft + OneLine(null, c.Text, c.Font, Toggle.TextFlags);
+        }
+
+        public static int ToggleHeight(Control c, int h)
+        {
+            int room = c.Width - Toggle.TextLeft;
+            if (string.IsNullOrEmpty(c.Text) || room <= 0 || OneLine(null, c.Text, c.Font, Toggle.TextFlags) <= room) return h;
+            return Math.Max(h, (int)Math.Ceiling(LinesHeight(null, c.Text, c.Font, room, Toggle.TextFlags) / Scale));
+        }
+
+        // How wide (pixels) a label has to be for its text on one line, as Windows draws it in a label
+        public static int LabelWidth(Label label)
+        {
+            if (string.IsNullOrEmpty(label.Text)) return 0;
+            TextFormatFlags flags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl |
+                                    (label.UseMnemonic ? TextFormatFlags.Default : TextFormatFlags.NoPrefix);
+            return Measure(null, label.Text, label.Font, int.MaxValue, flags).Width + label.Padding.Horizontal;
+        }
+
+        // A width (pixels) set at now, made as wide as need where that is wider, but not past most; never narrower than now
+        public static int Wider(int now, int need, int most)
+        {
+            return need <= now ? now : Math.Max(now, Math.Min(need, most));
         }
 
         // The height that a label needs for its text, wrapped at its width as Windows wraps it in a label, with its padding
@@ -401,6 +499,8 @@ namespace Hades.Installer
     {
         bool hover, down;
         public bool Outline;    // a quiet button: its colour is the surface, with a hairline
+        public const TextFormatFlags TextFlags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                                                 TextFormatFlags.NoPadding;
 
         public PillButton()
         {
@@ -430,8 +530,8 @@ namespace Hades.Installer
                 g.FillPath(b, p);
                 if (Outline) using (var pen = new Pen(Ui.Hair)) g.DrawPath(pen, p);
             }
-            Ui.Draw(g, Text, Font, new Rectangle(Ui.S(10), 0, Width - Ui.S(20), Height), Enabled ? ForeColor : Ui.DisabledText,
-                                  TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            // (on one line; a translation that does not fit there goes on two where the button is tall enough: Ui.Folds)
+            Ui.DrawFolded(g, Text, Font, new Rectangle(Ui.S(10), 0, Width - Ui.S(20), Height), Enabled ? ForeColor : Ui.DisabledText, TextFlags);
             if (Focused && ShowFocusCues)
                 using (GraphicsPath p = Ui.Round(new RectangleF(Ui.Sf(3), Ui.Sf(3), Width - Ui.Sf(7), Height - Ui.Sf(7)), Ui.Sf(6)))
                 using (var pen = new Pen(Color.FromArgb(150, ForeColor)) { DashStyle = DashStyle.Dot })
@@ -541,9 +641,29 @@ namespace Hades.Installer
         public int Number;
         public string Title = "", Body = "";
 
+        const TextFormatFlags TitleFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                                           TextFormatFlags.NoPadding;
+        const TextFormatFlags BodyFlags = TextFormatFlags.WordBreak | TextFormatFlags.NoPadding;
+
         public StepCard()
         {
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+
+        // How much taller (pixels) than the line next to the number the title is: nothing where it fits on that line; where a
+        // translation does not, the height of its other lines (it is centred on the number, and the text under it goes down)
+        int TitleMore(IDeviceContext g)
+        {
+            return Math.Max(0, Ui.LinesHeight(g, Title, Ui.F(13.5f, "semi"), Width - Ui.S(54), TitleFlags) - Ui.S(28));
+        }
+
+        // How tall (unscaled) the card has to be, at its width, for its title and its text: at least h
+        public int Needed(int h)
+        {
+            int more = TitleMore(null);
+            int body = string.IsNullOrEmpty(Body) ? 0
+                     : TextRenderer.MeasureText(Body, Ui.F(12.5f), new Size(Width - Ui.S(28), int.MaxValue), BodyFlags).Height;
+            return Math.Max(h, (int)Math.Ceiling((Ui.S(58) + more - more / 2 + body) / Ui.Scale));
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -560,10 +680,11 @@ namespace Hades.Installer
             using (var b = new SolidBrush(Ui.Primary)) g.FillEllipse(b, box);
             TextRenderer.DrawText(g, Number.ToString(), Ui.F(14f, "semi"), Rectangle.Round(box), Ui.PrimaryText,
                                   TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            Ui.Draw(g, Title, Ui.F(13.5f, "semi"), new Rectangle(Ui.S(50), Ui.S(14), Width - Ui.S(54), Ui.S(28)), Ui.Text,
-                                  TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-            Ui.Draw(g, Body, Ui.F(12.5f), new Rectangle(Ui.S(14), Ui.S(52), Width - Ui.S(28), Height - Ui.S(58)), Ui.Soft,
-                                  TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+            int more = TitleMore(g), up = more / 2;
+            Ui.DrawFolded(g, Title, Ui.F(13.5f, "semi"), new Rectangle(Ui.S(50), Ui.S(14) - up, Width - Ui.S(54), Ui.S(28) + more), Ui.Text,
+                          TitleFlags);
+            Ui.Draw(g, Body, Ui.F(12.5f), new Rectangle(Ui.S(14), Ui.S(52) + more - up, Width - Ui.S(28), Height - Ui.S(58) - (more - up)),
+                    Ui.Soft, BodyFlags);
         }
     }
 
@@ -620,6 +741,11 @@ namespace Hades.Installer
     // (Windows draws them in its grey, which nearly disappears on a dark ground).
     static class Toggle
     {
+        public const TextFormatFlags TextFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
+                                                 TextFormatFlags.EndEllipsis;
+        // where the text starts (pixels): after the box and a gap
+        public static int TextLeft { get { return (int)(Ui.Sf(16) + Ui.Sf(9)); } }
+
         public static void Paint(Graphics g, Control c, bool radio, bool isChecked)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -646,13 +772,23 @@ namespace Hades.Installer
                     using (var pen = new Pen(Ui.PrimaryText, Math.Max(1.5f, Ui.Sf(2f))) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
                         g.DrawLines(pen, new[] { new PointF(x + d * 0.24f, y + d * 0.52f), new PointF(x + d * 0.43f, y + d * 0.71f), new PointF(x + d * 0.77f, y + d * 0.30f) });
             }
-            var text = new Rectangle((int)(d + Ui.Sf(9)), 0, c.Width - (int)(d + Ui.Sf(9)), c.Height);
-            Ui.Draw(g, c.Text, c.Font, text, on ? Ui.Text : Ui.TextOff,
-                                  TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+            var text = new Rectangle(TextLeft, 0, c.Width - TextLeft, c.Height);
+            // (on one line; a translation that does not fit there goes on more where the window made the control tall enough:
+            // Ui.ToggleHeight)
+            string shown;
+            Rectangle at;
+            TextFormatFlags lines;
+            bool folded = Ui.Folds(g, c.Text, c.Font, text, TextFlags, out shown, out at, out lines);
+            if (folded) Ui.Draw(g, shown, c.Font, at, on ? Ui.Text : Ui.TextOff, lines);
+            else Ui.Draw(g, c.Text, c.Font, text, on ? Ui.Text : Ui.TextOff, TextFlags);
             if (c.Focused && ((c is RadioButton && ((RadioButton)c).Checked) || c is CheckBox))
             {
-                Size s = TextRenderer.MeasureText(g, c.Text, c.Font, new Size(text.Width, c.Height), TextFormatFlags.NoPadding);
-                if (c.Focused) ControlPaint.DrawFocusRectangle(g, new Rectangle(text.Left - 2, (c.Height - s.Height) / 2 - 1, Math.Min(s.Width, text.Width) + 4, s.Height + 2));
+                if (folded) ControlPaint.DrawFocusRectangle(g, new Rectangle(at.Left - 2, at.Top - 1, at.Width + 4, at.Height + 2));
+                else
+                {
+                    Size s = TextRenderer.MeasureText(g, c.Text, c.Font, new Size(text.Width, c.Height), TextFormatFlags.NoPadding);
+                    ControlPaint.DrawFocusRectangle(g, new Rectangle(text.Left - 2, (c.Height - s.Height) / 2 - 1, Math.Min(s.Width, text.Width) + 4, s.Height + 2));
+                }
             }
         }
     }

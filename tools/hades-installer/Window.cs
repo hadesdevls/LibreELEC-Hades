@@ -42,10 +42,15 @@ namespace Hades.Installer
             // as tall as what it has to say
             int say = TextRenderer.MeasureText(details, Font, new Size(Ui.S(inner), 0), TextFormatFlags.WordBreak).Height;
             say = Math.Max(Ui.S(60), say + Ui.S(6));
-            int y = Ui.S(56 + 18);
+            // the banner: its words on one line, or on two where a translation does not fit on one (PaintBanner), and taller where
+            // even those do not fit in it
+            int head = Ui.S(56), words = Ui.S(width) - Ui.S(80);
+            if (Ui.OneLine(null, banner, Ui.F(17f, "semi"), BannerFlags) > words)
+                head = Math.Max(head, Ui.LinesHeight(null, banner, Ui.F(17f, "semi"), words, BannerFlags) + Ui.S(12));
+            int y = Ui.S(56 + 18) + head - Ui.S(56);
             ClientSize = new Size(Ui.S(width), y + say + (typed ? Ui.S(14 + 24 + 4 + 30) : 0) + Ui.S(18 + 40 + 22));
 
-            top.SetBounds(0, 0, Ui.S(width), Ui.S(56));
+            top.SetBounds(0, 0, Ui.S(width), head);
             top.BackColor = danger ? Color.FromArgb(150, 28, 30) : Ui.Ink;
             top.Paint += PaintBanner;
 
@@ -81,6 +86,12 @@ namespace Hades.Installer
             cancel.Outline = true;
             cancel.ForeColor = Ui.Text;
             cancel.SetBounds(Ui.S(width - 24 - 108), y, Ui.S(108), Ui.S(40));
+            // each button as wide as its text, towards the left, up to the margin (past it the text of the action goes on two lines)
+            int gap = cancel.Left - ok.Right;
+            int grow = Math.Max(0, Ui.ButtonWidth(cancel) - cancel.Width);
+            if (grow > 0) cancel.SetBounds(cancel.Left - grow, y, cancel.Width + grow, cancel.Height);
+            int right = cancel.Left - gap, left = Math.Max(Ui.S(24), right - Math.Max(ok.Width, Ui.ButtonWidth(ok)));
+            if (left != ok.Left || right != ok.Right) ok.SetBounds(left, y, right - left, ok.Height);
             AcceptButton = typed ? ok : cancel;
             CancelButton = cancel;
             Controls.AddRange(new Control[] { what, ask, box, ok, cancel, top });
@@ -109,9 +120,11 @@ namespace Hades.Installer
                 }
                 using (var b = new SolidBrush(Color.White)) g.FillEllipse(b, cx - Ui.Sf(1.3f), cy + s * 0.5f, Ui.Sf(2.6f), Ui.Sf(2.6f));
             }
-            Ui.Draw(g, banner, Ui.F(17f, "semi"), new Rectangle(Ui.S(64), 0, top.Width - Ui.S(80), top.Height), Color.White,
-                                  TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            Ui.DrawFolded(g, banner, Ui.F(17f, "semi"), new Rectangle(Ui.S(64), 0, top.Width - Ui.S(80), top.Height), Color.White, BannerFlags);
         }
+
+        const TextFormatFlags BannerFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                                            TextFormatFlags.NoPadding;
 
         // (for the tests) whether the button of the action can be pressed without typing anything, whether
         // the Enter key presses it, and what the question says
@@ -320,6 +333,8 @@ namespace Hades.Installer
             secureBox.Click += delegate { SecureClicked(); };
 
             bar.Maximum = 1000;
+            // (a status that takes more lines moves the buttons down: Flow)
+            status.TextChanged += delegate { Flow(); };
             go.Click += delegate { Start(); };
             update.Visible = false;
             update.Click += delegate { StartUpdate(); };
@@ -350,6 +365,9 @@ namespace Hades.Installer
         int X0 { get { return 216; } }   // the bar at the side
         int Top0 { get { return 36; } }   // the top of the first step
         const int WindowHeight = 718;
+        // How tall the window is: WindowHeight, or more where a translation needs it (Flow, BuildDone). It stays so for the language
+        // and the scale (LayoutAll and SetTexts start it again), so that the window does not jump as the choices change.
+        int windowHigh = WindowHeight;
 
         // a control of the content, x and y from the left of the content
         void B(Control c, int x, int y, int w, int h) { c.SetBounds(Ui.S(X0 + x), Ui.S(y), Ui.S(w), Ui.S(h)); }
@@ -359,21 +377,22 @@ namespace Hades.Installer
         void LayoutAll()
         {
             int T = Top0;
+            windowHigh = WindowHeight;
             SuspendLayout();
             Font = Ui.F(13f);
-            ClientSize = new Size(Ui.S(X0 + 760), Ui.S(WindowHeight));
+            ClientSize = new Size(Ui.S(X0 + 760), Ui.S(windowHigh));
             header.BackColor = Ui.Ink;
-            header.SetBounds(0, 0, Ui.S(216), Ui.S(WindowHeight));
+            header.SetBounds(0, 0, Ui.S(216), Ui.S(windowHigh));
             language.Font = Ui.F(13f);
             language.LinkColor = language.VisitedLinkColor = Ui.InkSoft;
             language.ActiveLinkColor = Color.White;
             language.DisabledLinkColor = Color.FromArgb(128, 134, 150);
-            R(language, 24, WindowHeight - 44, 168, 22);
+            R(language, 24, windowHigh - 44, 168, 22);
             language.TextAlign = ContentAlignment.MiddleLeft;
             restart.Font = Ui.F(12.5f);
             restart.LinkColor = restart.VisitedLinkColor = Ui.InkSoft;
             restart.ActiveLinkColor = Color.White;
-            R(restart, 24, WindowHeight - 92, 180, 42);
+            R(restart, 24, windowHigh - 92, 180, 42);
 
             one.Numbered = two.Numbered = false; // the steps are numbered in the bar at the side
             B(one, 24, T, 560, 28);
@@ -455,7 +474,7 @@ namespace Hades.Installer
             B(update, 24, T + 604, 372, 46);
             B(go, 24, T + 604, 712, 46); // (UpdateState sets where it is)
 
-            donePanel.SetBounds(Ui.S(X0), 0, Ui.S(760), Ui.S(WindowHeight));
+            donePanel.SetBounds(Ui.S(X0), 0, Ui.S(760), Ui.S(windowHigh));
             donePanel.BackColor = Ui.Back;
             if (donePanel.Visible) BuildDone();
             close.Font = Ui.F(13f);
@@ -541,6 +560,7 @@ namespace Hades.Installer
         // The texts that do not depend on what is chosen, in the language of now. (UpdateState sets the rest.)
         void SetTexts()
         {
+            windowHigh = WindowHeight; // (as tall as the texts of this language make it: Flow, BuildDone)
             Text = L.T("LibreELEC Hades Installer");
             language.Text = L.Names[Array.IndexOf(L.Codes, L.Language)] + "  ▾"; // (in its own language, as in the list that it opens)
             restart.Text = L.T("Restart into LibreELEC Hades...");
@@ -1118,9 +1138,7 @@ namespace Hades.Installer
             remove.Text = internalPlace ? L.T("Remove LibreELEC Hades from an internal disk...")
                                         : L.T("Remove LibreELEC Hades from this drive...");
             explain.Text = beside.Checked ? BesideText(plan) : WholeText(plan);
-            // (a translation longer than the English takes the room under it, when no row is there: the one of the partition
-            // to shrink, or the one of the restart for a disk with Hades)
-            explain.Height = Ui.S(Ui.Grown(explain, 102, disk != null && (disk.HasHades || besideMode) ? 102 : 136));
+            // (as tall as its text: Flow)
             missing.Text = internalPlace ? L.T("Don't see your disk?")
                                          : L.T("Don't see your drive?");
 
@@ -1184,7 +1202,7 @@ namespace Hades.Installer
             update.Visible = has;
             update.Enabled = !busy && has && usable && plan != null && plan.Scanned;
             update.BackColor = Ui.Green;
-            B(go, has ? 404 : 24, Top0 + 604, has ? 332 : 712, 46);
+            // (where the two buttons go: Flow)
             go.Text = has ? (!internalPlace ? L.T("Install from scratch  (erases the drive)")
                              : besideMode ? L.T("Make room and install")
                              : L.T("Erase the disk and install from scratch"))
@@ -1226,6 +1244,7 @@ namespace Hades.Installer
                 : L.T("Start with Secure Boot (this image cannot: a more recent one is needed)");
             inside.Enabled = !busy && Native.Uefi;
             beside.Enabled = whole.Enabled = volumeBox.Enabled = sizeBox.Enabled = !busy;
+            Flow();
 
             // where the user is in the three steps: the headings and the bar at the side say it
             bool ready = usable && disk != null && problem == null;
@@ -1250,19 +1269,148 @@ namespace Hades.Installer
         {
             restartRow.Visible = show;
             bool inNotice = show && !internalPlace;
-            R(notice, 0, 0, 712, inNotice ? 104 : 60);
+            // (the notice keeps the room of the row under its text; where the row goes, and how tall the notice is: Flow)
             notice.Padding = new Padding(Ui.S(16), Ui.S(8), Ui.S(10), Ui.S(inNotice ? 8 + 46 : 8));
             if (!show) return;
             // (inside the notice, as a control of it: it is drawn over the notice, never under it)
             Control parent = inNotice ? (Control)notice : options;
             if (restartRow.Parent != parent) restartRow.Parent = parent;
             int width = inNotice ? 712 - 16 - 10 : 712;
-            R(restartRow, inNotice ? 16 : 0, inNotice ? 58 : 134, width, 36);
             restartRow.BackColor = inNotice ? notice.BackColor : Ui.Back;
             R(restartButton, 0, 0, 262, 36);
             R(restartShortcut, 278, 6, width - 278, 24);
             restartButton.Enabled = !busy;
             SetShortcutBox(restartShortcut);
+        }
+
+        // Where the options, the boxes under them, the status and the buttons go, and how tall the window is. Each of them goes where
+        // LayoutAll put it, or lower where what is above it is taller than it was laid out (a translation longer than the English
+        // takes more lines: every text is read whole, in every language), with the same gap to it. A text meant for one line
+        // that does not fit there takes the room on its side where there is some, and more lines where not. The boxes, the
+        // status and the buttons stay at the foot of the window. The window grows only when it cannot hold it all, and then stays
+        // that tall (windowHigh). With the texts of English, all of it is where LayoutAll put it.
+        void Flow()
+        {
+            int T = Top0;
+            var disk = list.SelectedItem as DiskInfo;
+            bool internalPlace = Where == Place.Internal, has = disk != null && disk.HasHades;
+            bool volumes = internalPlace && beside.Checked && disk != null && !has;
+
+            // "Choose another..." as wide as its text, towards the left, with "Download..." under it; the name of the image gives up that room
+            B(imageLabel, 24, T + 30, 564, 38);
+            B(imageButton, 596, T - 2, 140, 32);
+            B(download, 596, T + 36, 140, 22);
+            int wide = Ui.ButtonWidth(imageButton);
+            if (wide > imageButton.Width)
+            {
+                int right = imageButton.Right;
+                imageButton.SetBounds(right - wide, imageButton.Top, wide, imageButton.Height);
+                download.SetBounds(right - wide, download.Top, wide, download.Height);
+                imageLabel.Width = Math.Min(imageLabel.Width, imageButton.Left - Ui.S(8) - imageLabel.Left);
+            }
+
+            // the options (unscaled, from their top); y: the foot of what is placed so far
+            int y;
+            if (internalPlace)
+            {
+                // the two ways side by side, each as wide as its text up to the next one or the edge, and on more lines past that
+                R(beside, 2, 0, 330, 24);
+                R(whole, 338, 0, 330, 24);
+                beside.Width = Ui.Wider(beside.Width, Ui.ToggleWidth(beside), whole.Left - Ui.S(6) - beside.Left);
+                whole.Width = Ui.Wider(whole.Width, Ui.ToggleWidth(whole), Ui.S(712) - whole.Left);
+                int row = Math.Max(Ui.ToggleHeight(beside, 24), Ui.ToggleHeight(whole, 24));
+                beside.Height = whole.Height = Ui.S(row);
+                int top = Math.Max(28, row + 4);
+                R(explain, 0, top, 712, 102);
+                int tall = Ui.Grown(explain, 102, 2000);
+                explain.Height = Ui.S(tall);
+                y = top + tall;
+                if (volumes)
+                {
+                    int at = Math.Max(138, y + 8);
+                    R(volumeLabel, 0, at + 4, 176, 22);
+                    R(volumeBox, 178, at, 250, 26);
+                    R(sizeLabel, 446, at + 4, 132, 22);
+                    R(sizeBox, 580, at + 1, 72, 26);
+                    R(sizeUnit, 656, at + 4, 50, 22);
+                    // "Space for Hades:" longer than its place goes further left, as far as the list of the partitions lets it,
+                    // and on more lines past that (and with it the row)
+                    int need = Ui.LabelWidth(sizeLabel);
+                    if (need > sizeLabel.Width)
+                    {
+                        int left = Math.Max(volumeBox.Right + Ui.S(8), sizeLabel.Right - need);
+                        sizeLabel.SetBounds(left, sizeLabel.Top, sizeLabel.Right - left, sizeLabel.Height);
+                    }
+                    int label = Math.Max(Ui.Grown(volumeLabel, 22, 2000), Ui.Grown(sizeLabel, 22, 2000));
+                    volumeLabel.Height = sizeLabel.Height = Ui.S(label);
+                    y = at + Math.Max(26, 4 + label);
+                }
+                if (has)
+                {
+                    int at = Math.Max(134, y + 4);
+                    R(restartRow, 0, at, 712, 36);
+                    y = at + 36;
+                }
+            }
+            else
+            {
+                // the notice, as tall as its text, with the row of the restart under the text where the drive has Hades
+                int tall = has ? 104 : 60;
+                R(notice, 0, 0, 712, tall);
+                tall = Ui.Grown(notice, tall, 2000);
+                notice.Height = Ui.S(tall);
+                if (has) R(restartRow, 16, tall - 46, 712 - 16 - 10, 36);
+                y = tall;
+            }
+            if (internalPlace || has)
+            {
+                int at = Math.Max(172, y + (internalPlace && has ? 2 : 8));
+                R(remove, 0, at, 400, 22);
+                y = at + 22;
+            }
+            int panel = Math.Max(194, y);
+            B(options, 24, T + 318, 712, panel);
+
+            // The boxes, the status and the buttons: as laid out, foot = 138 above a margin of 32. A status that takes more lines
+            // moves the buttons down into that margin, down to 20; past that the boxes go up, where the options leave room.
+            // (the stages take the place of the options while a disk is worked on: then only they count)
+            int content = busy && showSteps ? T + 320 + 150 : Math.Max(T + 318 + panel, T + 320 + 150);
+            int secure = Ui.ToggleHeight(secureBox, 22), diagnose = Ui.ToggleHeight(diagnostics, 22), says = Ui.Grown(status, 22, 2000);
+            int foot = secure + diagnose + 4 + 16 + 2 + says + 4 + 46, more = foot - 138;
+            int margin = 32 - Math.Min(12, more);
+            // Options that take more room move the boxes down the same way, into the margin down to 20; past that the window grows,
+            // with the margin as laid out.
+            int boxes = Math.Max(content, windowHigh - 170 - Math.Max(0, more - 12));
+            if (boxes + foot + 20 > windowHigh) windowHigh = boxes + foot + margin;
+            B(secureBox, 26, boxes, 710, secure);
+            B(diagnostics, 26, boxes + secure, 710, diagnose);
+            B(bar, 24, boxes + secure + diagnose + 4, 712, 16);
+            B(status, 24, boxes + secure + diagnose + 22, 712, says);
+            int buttons = boxes + secure + diagnose + 22 + says + 4;
+            B(update, 24, buttons, 372, 46);
+            B(go, has ? 404 : 24, buttons, has ? 332 : 712, 46);
+            Stand();
+        }
+
+        // The window at its height (windowHigh), with what goes with it: the bar at the side and its links, and the panel of "done". A
+        // window that grew past the foot of its display goes up.
+        void Stand()
+        {
+            var size = new Size(Ui.S(X0 + 760), Ui.S(windowHigh));
+            if (ClientSize != size) ClientSize = size;
+            if (header.Height != Ui.S(windowHigh))
+            {
+                header.SetBounds(0, 0, Ui.S(216), Ui.S(windowHigh));
+                header.Invalidate(); // (its colour runs from top to foot)
+            }
+            R(language, 24, windowHigh - 44, 168, 22);
+            R(restart, 24, windowHigh - 92, 180, 42);
+            donePanel.SetBounds(Ui.S(X0), 0, Ui.S(760), Ui.S(windowHigh));
+            if (!Ui.FixedScale && IsHandleCreated && Visible)
+            {
+                Rectangle area = Screen.FromControl(this).WorkingArea;
+                if (Bottom > area.Bottom) Top = Math.Max(area.Top, area.Bottom - Height);
+            }
         }
 
         // A box for the shortcut on the desktop: as the user set it (off until then); ticked, and fixed, when the desktop has that
@@ -1970,6 +2118,9 @@ namespace Hades.Installer
                 place == Place.Usb ? L.T("The entry that says UEFI.")
                                    : L.F("{0}, not \"Windows Boot Manager\".", name)
             };
+            // (a title or a text that a translation makes longer makes its card taller, and the three stay as tall as each other)
+            var cards = new StepCard[3];
+            int cardHigh = 116;
             for (int i = 0; i < 3; ++i)
             {
                 var card = new StepCard();
@@ -1978,8 +2129,11 @@ namespace Hades.Installer
                 card.Body = bodies[i];
                 R(card, x + i * (cw + 12), y, cw, 116);
                 donePanel.Controls.Add(card);
+                cards[i] = card;
+                cardHigh = card.Needed(cardHigh);
             }
-            y += 116 + 10;
+            foreach (StepCard card in cards) card.Height = Ui.S(cardHigh);
+            y += cardHigh + 10;
             var chips = new Chips();
             chips.Items = new[] { "ASUS  F8", "MSI  F11", "Gigabyte  F12", "ASRock  F11", L.T("Laptops  F12 / Esc") };
             chips.BackColor = Ui.Back;
@@ -2049,9 +2203,13 @@ namespace Hades.Installer
             }
             Label notes = text(sb.ToString().TrimEnd(), 12.5f, "", Ui.Soft);
             R(notes, x, y, W, 100);
-            notes.Height = Ui.S(Ui.Grown(notes, 100, Math.Max(100, WindowHeight - 16 - y)));
+            int noteHigh = Ui.Grown(notes, 1, 2000); // (the height of its text)
+            notes.Height = Ui.S(Math.Max(100, noteHigh));
             R(close, 598, 30, 130, 38);
             close.BringToFront();
+            // (the window grows where a translation makes all of this taller than the window: Stand)
+            windowHigh = Math.Max(windowHigh, y + noteHigh + 16);
+            Stand();
         }
 
         // diag: what became of the folder hades-diag in an update
