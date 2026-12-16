@@ -49,7 +49,21 @@ What it never does
     itself when it starts. To install on an internal disk, use the installer for Windows, or the entry "Installer" in
     the boot menu of a USB drive of LibreELEC Hades.
   - Nothing runs in the background and nothing is installed. It goes to the network only for "download", and only to
-    the release page of LibreELEC Hades on GitHub.
+    the release page of LibreELEC Hades on GitHub (through the HTTPS proxy that https_proxy names, when it names one).
+
+
+If something does not work: diagnostics
+---------------------------------------
+
+  sudo python3 LibreELEC-Hades-Installer.py write LibreELEC-Hades-<version>-Generic.x86_64.img.gz --diagnostics
+
+writes the drive with the diagnostics of LibreELEC Hades on, from its very first start. LibreELEC Hades then keeps
+what is needed to find out why something does not work: which graphics cards and displays the PC has, the logs of the
+system with passwords, keys, network addresses and the names of your files replaced by markers, and what is sent to
+the TV during Dolby Vision. It sends nothing anywhere: it all stays on the drive, in the folder hades-diag of the part
+named LIBREELEC. To get it out: Settings > LibreELEC > System, "Copy the diagnostics to a USB drive". To turn the
+diagnostics off, or on by hand on a drive already written: on LIBREELEC, the file DIAG-OFF.TXT is the switch; name it
+DIAG-ON.TXT to turn them on, and back to DIAG-OFF.TXT to turn them off.
 
 
 How it checks what it writes

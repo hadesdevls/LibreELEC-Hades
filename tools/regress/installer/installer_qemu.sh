@@ -18,7 +18,9 @@
 #   C  LibreELEC Hades from the virtual disk again, with the USB drive mounted by LibreELEC as any drive plugged in: an
 #      update refused to the disk of the system; the update of the USB drive (the file in its folder of updates, read
 #      back, and seen as the update by the client of the system, hades_update.placed()); the image written again over
-#      the mounted drive, in Spanish.
+#      the mounted drive, in Spanish, with the diagnostics on (--diagnostics), and what that turned on read back by the
+#      shell: DIAG-ON.TXT in place of DIAG-OFF.TXT, and initcall_debug=1 log_buf_len=1M on the 8 entries of the two boot
+#      menus.
 # One VM at a time; refuses with less than 8 GB available. Writes only under $REGRESS_WORK/installer-qemu.
 # Settings: REGRESS_OVMF_CODE and REGRESS_OVMF_VARS (default /usr/share/OVMF/OVMF_CODE_4M.fd and OVMF_VARS_4M.fd).
 set -uo pipefail
@@ -84,7 +86,8 @@ mkdir -p /storage/inst && mount -o ro /dev/vdb /storage/inst && sleep 5 && grep 
 printf 'UPDATE\n' | $I --lang en update /storage/inst/$TAR --to vda
 printf 'UPDATE\n' | $I --lang en update /storage/inst/$TAR --to sda
 P=\$(grep '^/dev/sda2 ' /proc/mounts | cut -d' ' -f2); [ -n "\$P" ] || { mkdir -p /tmp/s && mount -o ro /dev/sda2 /tmp/s && P=/tmp/s; }; ls -a "\$P/.update"; sha256sum "\$P/.update/$TAR"; python3 -I -c "import sys; sys.path.insert(0, '/usr/share/kodi/addons/service.libreelec.settings/resources/lib'); import hades_update as h; print('placed', h.placed(sys.argv[1]))" "\$P/.update"
-printf 'CONTINUAR\nsda\n' | $I --lang es write /storage/inst/$IMG --to sda
+printf 'CONTINUAR\nsda\n' | $I --lang es write /storage/inst/$IMG --to sda --diagnostics
+sleep 5; P=\$(grep '^/dev/sda1 ' /proc/mounts | cut -d' ' -f2); [ -n "\$P" ] || { mkdir -p /tmp/f && mount -o ro /dev/sda1 /tmp/f && P=/tmp/f; }; echo diag-files; ls "\$P" | grep -i '^diag'; cat "\$P/syslinux.cfg" "\$P/EFI/BOOT/grub.cfg" | grep -o -E 'initcall_debug=[0-9]+|log_buf_len=[0-9]+M' | sort | uniq -c
 EOF
 cat > run.sh << 'EOF'
 while IFS= read -r line; do
@@ -231,6 +234,10 @@ sum=$(cut -d' ' -f1 "$B.tar.sha256")
 out_of $L 'sha256sum' | grep -q "^$sum "; expect $? "C: the file in the folder of updates is the update file ($sum)"
 out_of $L 'sha256sum' | grep -q "^placed \[.*/.update/$TAR'\]"; expect $? "C: the client of the system takes it as the update of its next start (hades_update.placed)"
 [ "$(rc_of $L 'lang es write')" = 0 ] && has $L 'lang es write' 'Desmontado /var/media/' && has $L 'lang es write' 'idénticos'; expect $? "C: the image is written again over the mounted drive (unmounted first), in Spanish"
+has $L 'lang es write' 'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y la línea del kernel del diagnóstico en sus 8 entradas' && has $L 'lang es write' 'El diagnóstico está encendido'; expect $? "C: --diagnostics: the installer says what it turns on (the switch and the kernel line on the 8 entries), and that it is on"
+out_of $L 'diag-files' | grep -q -i -x 'diag-on.txt' && ! out_of $L 'diag-files' | grep -q -i 'diag-off'; expect $? "C: --diagnostics: the drive has DIAG-ON.TXT and no DIAG-OFF.TXT ($(out_of $L diag-files | grep -i '^diag' | tr '\n' ' '))"
+d=$(out_of $L 'diag-files' | grep -E '[0-9]+ (initcall_debug|log_buf_len)=' | tr -s ' ' | sed 's/^ //' | sort | tr '\n' ' ')
+[ "$d" = "8 initcall_debug=1 8 log_buf_len=1M " ]; expect $? "C: --diagnostics: the two boot menus say initcall_debug=1 log_buf_len=1M on their 8 entries, and nothing else ($d)"
 echo "== end $(date -u +%T): $FAILS failed"
 rm -f vm.img usb.img data.img
 [ $FAILS = 0 ] && echo "ALL PASSED" || echo "FAILED: $FAILS"

@@ -6,7 +6,7 @@
 '''LibreELEC Hades installer for Linux: writes an image of LibreELEC Hades to a USB drive or a memory card, updates
 LibreELEC Hades on a drive with the update file of a release (.tar), keeping its settings, and downloads a release.
 
-  sudo python3 LibreELEC-Hades-Installer.py write  [IMAGE] [--to DEVICE]
+  sudo python3 LibreELEC-Hades-Installer.py write  [IMAGE] [--to DEVICE] [--diagnostics]
   sudo python3 LibreELEC-Hades-Installer.py update [FILE.tar] [--to DEVICE]
        python3 LibreELEC-Hades-Installer.py download [--version VERSION] [--update-file] [--folder FOLDER] [--list]
        python3 LibreELEC-Hades-Installer.py verify FILE
@@ -16,7 +16,8 @@ LibreELEC Hades on a drive with the update file of a release (.tar), keeping its
 Only Python 3.8 or newer and its standard library; the programs mount, umount and (for an update) the file systems
 ext4, vfat and squashfs of the kernel. Nothing runs in the background and nothing is installed: the program does what
 it is asked, says it, and ends. It goes to the network only for "download", and only to the release page of
-LibreELEC Hades on GitHub (over HTTPS, following redirects only to GitHub's hosts of the files of a release).
+LibreELEC Hades on GitHub (over HTTPS, following redirects only to GitHub's hosts of the files of a release; through
+the HTTPS proxy that the environment names, https_proxy, when it names one).
 
 What it checks:
   - an image or an update file against the signed list of its release (SHA256SUMS and SHA256SUMS.sig next to it, as
@@ -820,16 +821,30 @@ def shown(url):
         return '(an address that cannot be read)'
 
 
+def https_proxy():
+    '''{'https': address} of the HTTPS proxy that the environment names (https_proxy or HTTPS_PROXY, as curl, wget and
+    pip take it; no_proxy is honoured by urllib), else {}. Only for HTTPS: nothing goes out in plain HTTP. Through the
+    proxy the connection is a tunnel (CONNECT): TLS is checked against GitHub itself, end to end, and what comes is
+    checked by signature, size and SHA-256 anyway.'''
+    address = urllib.request.getproxies().get('https')
+    return {'https': address} if address else {}
+
+
+def opener():
+    '''The opener of every GET: the HTTPS proxy of the environment (https_proxy()), redirects only as redirect_allowed()
+    says, and TLS checked with the certificates of the system.'''
+    return urllib.request.build_opener(urllib.request.ProxyHandler(https_proxy()), _Redirects(),
+                                       urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+
 def http_open(url, headers=None, timeout=30):
-    '''A GET of url over HTTPS, with a fixed user agent and nothing else of this PC, no proxy of the environment, and
-    redirects only as redirect_allowed() says. Raises Missing (404) or NetError.'''
+    '''A GET of url over HTTPS, with a fixed user agent and nothing else of this PC, through opener(). Raises Missing
+    (404) or NetError.'''
     if not https_url(url):
         raise NetError(f'not an HTTPS address: {shown(url)}')
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Redirects(),
-                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     try:
-        return opener.open(urllib.request.Request(url, headers={'User-Agent': USER_AGENT, **(headers or {})}),
-                           timeout=timeout)
+        return opener().open(urllib.request.Request(url, headers={'User-Agent': USER_AGENT, **(headers or {})}),
+                             timeout=timeout)
     except NetError:
         raise
     except urllib.error.HTTPError as e:
@@ -1280,16 +1295,197 @@ class Image:
         return None
 
 
+# ------------------------------------------------------------- the switch of the diagnostics (write --diagnostics)
+# As the installer for Windows does it (Image.cs: ReadSwitch, DiagnosticsOn, DiagnosticsKernelLine; BootMenus.cs:
+# DiagWords). The switch is the name of a file at the top of the system partition, which an image carries as
+# DIAG-OFF.TXT (packages/sysutils/hades-diag); on is any file whose name starts with DIAG-ON, as LibreELEC Hades itself
+# takes it. The names as the directory of a FAT keeps them: eight characters and three, upper case, no dot.
+SWITCH_OFF, SWITCH_ON, SWITCH_START = b'DIAG-OFFTXT', b'DIAG-ON TXT', 'DIAG-ON'
+# The kernel line of the diagnostics (scripts/mkimage, DIAG_KERNEL_LINE): on each of the four entries of the two boot
+# menus, the installer's too, initcall_debug=0|1 and log_buf_len=0M|1M, each a word of its own, its value one byte;
+# with the diagnostics on, both 1, so that the very first start has the kernel note each driver as it starts it, with
+# room in its log for that (the system sets them itself only from the start after the switch was turned by hand)
+DIAG_WORDS = ((b' initcall_debug=', b''), (b' log_buf_len=', b'M'))
+DIAG_ENTRIES = 8
+# (a word that the end of a piece cuts comes whole with the next one: what is kept of the piece before)
+DIAG_OVERLAP = 64
+
+
+def _short_name(root, e):
+    name = bytes(root[e:e + 8]).decode('ascii', 'replace').rstrip(' ')
+    ending = bytes(root[e + 8:e + 11]).decode('ascii', 'replace').rstrip(' ')
+    return name + '.' + ending if ending else name
+
+
+def _short_sum(root, e):
+    '''What the entries of a long name carry of the short name that they belong to.'''
+    s = 0
+    for i in range(11):
+        s = (((s & 1) << 7) + (s >> 1) + root[e + i]) & 0xFF
+    return s
+
+
+def _long_part(root, e):
+    '''The (up to 13) letters that one entry of a long name holds.'''
+    out = []
+    for at in (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30):
+        c = struct.unpack_from('<H', root, e + at)[0]
+        if c == 0:
+            break
+        if c != 0xFFFF:
+            out.append(chr(c))
+    return ''.join(out)
+
+
+def fat_root(boot, size):
+    '''(where the root directory starts in a partition of size bytes whose first sector is boot, its length), for a FAT
+    with a root directory of a fixed size (FAT12 and FAT16, which is what the images have); None for anything else.'''
+    if size < SECTOR or len(boot) < SECTOR or boot[510:512] != b'\x55\xaa':
+        return None
+    per_sector, reserved = struct.unpack_from('<HH', boot, 11)[0], struct.unpack_from('<H', boot, 14)[0]
+    fats, entries, fat_sectors = boot[16], struct.unpack_from('<H', boot, 17)[0], struct.unpack_from('<H', boot, 22)[0]
+    if (per_sector != SECTOR or reserved < 1 or not 1 <= fats <= 2 or fat_sectors < 1 or not 16 <= entries <= 4096 or
+            entries % 16):
+        return None
+    at = (reserved + fats * fat_sectors) * SECTOR
+    return (at, entries * 32) if at + entries * 32 <= size else None
+
+
+def read_switch(root):
+    '''('off' | 'on' | None, where its entry is in root): the switch in a root directory (its bytes). Off is the file
+    as an image has it, by its whole short name and with no long name of its own: that is what gets changed. On is any
+    file whose name starts with DIAG-ON; the name of a file is its long name when it has one, as Linux shows it (the
+    short name of DIAG-ON.TXT.TXT is DIAG-O~1.TXT). A long name that is not whole, or not of the entry after it, is
+    nobody's.'''
+    found, at = None, -1
+    long_name, nxt, chk = None, 0, 0
+    for e in range(0, len(root) - 31, 32):
+        if root[e] == 0:
+            break
+        if root[e] == 0xE5:
+            long_name = None
+            continue
+        if root[e + 11] & 0x3F == 0x0F:
+            order = root[e] & 0x3F
+            if root[e] & 0x40:
+                long_name, nxt, chk = '', order, root[e + 13]
+            if long_name is None or order < 1 or order != nxt or root[e + 13] != chk:
+                long_name = None
+                continue
+            long_name = _long_part(root, e) + long_name
+            nxt = order - 1
+            continue
+        spelled = long_name if long_name is not None and nxt == 0 and chk == _short_sum(root, e) else None
+        long_name = None
+        if root[e + 11] & 0x18:
+            continue
+        on = (spelled if spelled is not None else _short_name(root, e)).upper().startswith(SWITCH_START)
+        if on or (found is None and spelled is None and bytes(root[e:e + 11]) == SWITCH_OFF):
+            found, at = ('on' if on else 'off'), e
+            if on:
+                break
+    return found, at
+
+
+class DiagPlan:
+    '''What an image has of the diagnostics: the switch ('off', 'on' or None, and where its name is in the image) and
+    where the values (0 or 1) of the kernel line of the diagnostics are, in its system partition.'''
+
+    def __init__(self):
+        self.switch, self.switch_at, self.line, self.buffer = None, -1, set(), set()
+
+    def kernel_line(self):
+        '''Whether the kernel line is changed too: only where the image has both words on its eight entries, each once
+        (an image from before them has none; menus that have them elsewhere are left as they are).'''
+        return len(self.line) == DIAG_ENTRIES and len(self.buffer) == DIAG_ENTRIES
+
+    def patches(self):
+        '''[(offset in the image, bytes)]: the diagnostics on in what is written (DIAG-OFF.TXT is DIAG-ON.TXT on the
+        drive), and their kernel line with them where kernel_line().'''
+        if self.switch != 'off':
+            return []
+        out = [(self.switch_at, SWITCH_ON)]
+        if self.kernel_line():
+            out += [(at, b'1') for at in sorted(self.line | self.buffer)]
+        return out
+
+
+def diag_plan(image, progress=None):
+    '''DiagPlan of an image (Image), read through once: its system partition is the first partition of its GPT that has
+    a Linux partition right after it (within 16 MiB) and is a FAT with the label of LibreELEC Hades (is_hades_system());
+    in it, the switch in the root directory, and the two words of the kernel line of the diagnostics.'''
+    plan = DiagPlan()
+    gpt = read_gpt(lambda o, n: image.head[o:o + n]) or []
+    system = next((a for a, b in zip(gpt, gpt[1:]) if b[0] == LINUX_TYPE and b[1] >= a[1] + a[2] and
+                   b[1] - (a[1] + a[2]) <= 16 * 1024 * 1024), None)
+    if system is None:
+        return plan
+    start, size = system[1], system[2]
+    end = start + size
+    boot, root, where_root = bytearray(), bytearray(), None
+    keep, done = b'', 0
+
+    def take(into, first, length, piece, at):
+        lo, hi = max(first + len(into), at), min(first + length, at + len(piece))
+        if lo < hi:
+            into += piece[lo - at:hi - at]
+
+    with image.open() as src:
+        while True:
+            piece = src.read(CHUNK)
+            if not piece:
+                break
+            take(boot, start, SECTOR, piece, done)
+            if where_root is None and len(boot) == SECTOR and is_hades_system(boot, size):
+                r = fat_root(boot, size)
+                where_root = (start + r[0], r[1]) if r else (0, 0)
+            if where_root:
+                take(root, where_root[0], where_root[1], piece, done)
+            buf, buf_at = keep + piece, done - len(keep)
+            for (word, unit), into in zip(DIAG_WORDS, (plan.line, plan.buffer)):
+                i = buf.find(word)
+                while i >= 0:
+                    value = i + len(word)
+                    where = buf_at + value
+                    if (value + len(unit) + 2 <= len(buf) and start <= where < end and buf[value] in b'01' and
+                            buf[value + 1:value + 1 + len(unit)] == unit and buf[value + 1 + len(unit)] in b' \n'):
+                        into.add(where)
+                    i = buf.find(word, i + 1)
+            keep = buf[-DIAG_OVERLAP:]
+            done += len(piece)
+            if progress:
+                progress(T('Reading', 'Leyendo'), done, image.size)
+            if done >= end and (where_root is None or len(root) == where_root[1]):
+                break
+    if where_root and where_root[1] and len(root) == where_root[1]:
+        plan.switch, at = read_switch(root)
+        plan.switch_at = where_root[0] + at if plan.switch else -1
+    return plan
+
+
+def patched(piece, at, patches):
+    '''piece (bytes at offset at of the image) with the patches [(offset, bytes)] that fall in it applied.'''
+    out = None
+    for offset, data in patches:
+        lo, hi = max(offset, at), min(offset + len(data), at + len(piece))
+        if lo < hi:
+            if out is None:
+                out = bytearray(piece)
+            out[lo - at:hi - at] = data[lo - offset:hi - offset]
+    return bytes(out) if out is not None else piece
+
+
 class Cancelled(Exception):
     pass
 
 
-def write_image(image, fd, capacity, progress=None, cancelled=None):
+def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
     '''image (Image) onto the drive open at fd (capacity bytes): the first MiB and the last MiB of the drive erased
     first (no partition table of before is left, also not the copy at its end), then the image from its second MiB on,
     then its first MiB (a write cut short leaves a drive without a partition table, which nothing mounts), each
-    written out to the drive; then everything read back and compared. Returns (SHA-256 written, SHA-256 read back,
-    bytes). Raises OSError, Stop or Cancelled.'''
+    written out to the drive; then everything read back and compared. patches: [(offset, bytes)] changed in what is
+    written (write --diagnostics); what is read back is compared with what was written. Returns (SHA-256 written,
+    SHA-256 read back, bytes). Raises OSError, Stop or Cancelled.'''
     if image.size > capacity:
         raise Stop(T('The image does not fit on the drive.', 'La imagen no cabe en la unidad.'))
     zeros = bytes(HEAD)
@@ -1310,6 +1506,7 @@ def write_image(image, fd, capacity, progress=None, cancelled=None):
             if done + len(piece) > capacity or done + len(piece) > image.size:
                 raise Stop(T('The image is larger than it says, or than the drive.',
                              'La imagen es más grande de lo que declara, o que la unidad.'))
+            piece = patched(piece, done, patches)
             digest.update(piece)
             at = 0
             if done < HEAD:
@@ -1487,6 +1684,28 @@ def command_write(args):
     if p:
         raise Stop(T(f'{path}: {p}.', f'{path}: {p}.'))
     check_file(path)
+    patches = []
+    if args.get('diagnostics'):
+        diag = diag_plan(image, Progress())
+        if diag.switch is None:
+            raise Stop(T('This image of LibreELEC Hades has no diagnostics to turn on: a more recent one is needed. Nothing '
+                         'was written.', 'Esta imagen de LibreELEC Hades no tiene diagnóstico que encender: hace falta una '
+                         'más reciente. No se escribió nada.'))
+        if diag.switch == 'on':
+            say(T('This image has its diagnostics on already: what is written from it has them on.',
+                  'Esta imagen ya tiene el diagnóstico encendido: lo que se escriba con ella lo tendrá encendido.'))
+        else:
+            patches = diag.patches()
+            say(T('With the diagnostics on: the file DIAG-ON.TXT, and ' +
+                  ('the kernel line of the diagnostics on its 8 entries (initcall_debug=1 log_buf_len=1M), from the very '
+                   'first start.' if diag.kernel_line() else
+                   f'the kernel line of the diagnostics as the image has it ({len(diag.line)} and {len(diag.buffer)} '
+                   'places, 8 of each expected): the system turns it on from the start after the first one.'),
+                  'Con el diagnóstico encendido: el archivo DIAG-ON.TXT y ' +
+                  ('la línea del kernel del diagnóstico en sus 8 entradas (initcall_debug=1 log_buf_len=1M), desde el '
+                   'primer arranque.' if diag.kernel_line() else
+                   f'la línea del kernel del diagnóstico como la tiene la imagen ({len(diag.line)} y {len(diag.buffer)} '
+                   'sitios, 8 de cada uno esperados): el sistema la enciende desde el arranque siguiente al primero.')))
     disks = list_disks((path, os.path.abspath(__file__)))
     d = choose_disk(disks, lambda d: writable_problem(d, image.size), to, T('written', 'escrita'))
     say()
@@ -1516,7 +1735,7 @@ def command_write(args):
         say(T('Writing. Do not unplug the drive until this says it is done.',
               'Escribiendo. No desconectes la unidad hasta que esto diga que ha terminado.'))
         try:
-            written, back, n = write_image(image, fd, capacity, Progress())
+            written, back, n = write_image(image, fd, capacity, Progress(), patches=patches)
         except (KeyboardInterrupt, Cancelled):
             raise Stop(T('Stopped. The drive is left without a valid system: write it again.',
                          'Detenido. La unidad queda sin un sistema válido: vuelve a escribirla.'))
@@ -1532,6 +1751,12 @@ def command_write(args):
                      'unidad esté fallando. No la uses; vuelve a escribirla o usa otra unidad.'))
     say(T(f'Done: {human(n)} written and read back, identical (SHA-256 {written[:16]}...).',
           f'Hecho: {human(n)} escritos y leídos de vuelta, idénticos (SHA-256 {written[:16]}...).'))
+    if patches:
+        say(T('The diagnostics are on: LibreELEC Hades keeps what it finds in the folder hades-diag, on the part of the '
+              'drive named LIBREELEC, and sends nothing anywhere. To turn them off, name the file DIAG-ON.TXT there '
+              'DIAG-OFF.TXT again.', 'El diagnóstico está encendido: LibreELEC Hades guarda lo que encuentra en la '
+              'carpeta hades-diag, en la parte de la unidad llamada LIBREELEC, y no envía nada a ningún sitio. Para '
+              'apagarlo, vuelve a llamar DIAG-OFF.TXT al archivo DIAG-ON.TXT de ahí.'))
     say(T('Unplug the drive and start the PC from it (the boot menu of the PC: F8, F11, F12 or Esc, depending on the '
           'maker). The first start makes the storage as large as the drive.',
           'Desconecta la unidad y arranca el PC desde ella (el menú de arranque del PC: F8, F11, F12 o Esc, según el '
@@ -2666,11 +2891,161 @@ def selftest_download(t):
     shutil.rmtree(d)
 
 
+def _fat_image(size, root_entries, menus, start=HEAD, sys_size=600 * 1024 * 1024):
+    """An image of size bytes: a GPT with a system partition at start (sys_size bytes, a FAT16 boot sector with the label
+    of Hades, its root directory at 4 MiB less one sector: across the end of a piece of the write) and a Linux partition
+    right after it; root_entries (32 bytes each) in the root directory; menus [(offset, bytes)] written where they
+    say. Returns (the image, where its root directory is)."""
+    b = bytearray(size)
+    b[510:512] = b'\x55\xaa'
+    head = bytearray(SECTOR)
+    head[:8] = b'EFI PART'
+    struct.pack_into('<QII', head, 72, 2, 128, 128)
+    b[SECTOR:2 * SECTOR] = head
+    parts = ((ESP_TYPE_TEST, start, sys_size), (LINUX_TYPE, start + sys_size, 64 * 1024 * 1024))
+    for i, (kind, first, length) in enumerate(parts):
+        e = struct.pack('<16s16sQQ', uuid.UUID(kind).bytes_le, bytes(16), first // SECTOR, (first + length) // SECTOR - 1)
+        b[2 * SECTOR + i * 128:2 * SECTOR + i * 128 + len(e)] = e
+    boot = bytearray(SECTOR)
+    root_at = 4 * 1024 * 1024 - SECTOR - start
+    reserved = 1
+    fat_sectors = (root_at // SECTOR - reserved) // 2
+    pad = root_at - (reserved + 2 * fat_sectors) * SECTOR
+    reserved += pad // SECTOR
+    struct.pack_into('<HBHBHHBH', boot, 11, SECTOR, 4, reserved, 2, 512, 0, 0xF8, fat_sectors)
+    boot[71:82] = HADES_LABEL.ljust(11).encode()
+    boot[510:512] = b'\x55\xaa'
+    b[start:start + SECTOR] = boot
+    at = start + (reserved + 2 * fat_sectors) * SECTOR
+    for i, entry in enumerate(root_entries):
+        b[at + 32 * i:at + 32 * i + 32] = entry
+    for offset, text in menus:
+        b[offset:offset + len(text)] = text
+    return bytes(b), at
+
+
+ESP_TYPE_TEST = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+
+
+def _entry(name11, attr=0x20):
+    e = bytearray(32)
+    e[:11] = name11
+    e[11] = attr
+    return bytes(e)
+
+
+def _long_entries(name, short11):
+    """The entries of a long name (last part first) for the short name short11."""
+    s = 0
+    for c in short11:
+        s = (((s & 1) << 7) + (s >> 1) + c) & 0xFF
+    units = [ord(c) for c in name] + [0]
+    units += [0xFFFF] * (-len(units) % 13)
+    parts = [units[i:i + 13] for i in range(0, len(units), 13)]
+    out = []
+    for n in range(len(parts), 0, -1):
+        e = bytearray(32)
+        e[0] = n | (0x40 if n == len(parts) else 0)
+        e[11], e[13] = 0x0F, s
+        for at, u in zip((1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30), parts[n - 1]):
+            struct.pack_into('<H', e, at, u)
+        out.append(bytes(e))
+    return out
+
+
+def selftest_diag(t):
+    d = t.fresh('diag')
+    size = 12 * 1024 * 1024
+    line = b' initcall_debug=0 log_buf_len=0M\n'
+    # eight entries: one in the first piece, one whose second word is cut by the end of the second piece of a write
+    # (8 MiB), the rest in between; and words that are not the kernel line's: values that are not 0 or 1, words that go
+    # on, and an entry before the system partition
+    places = [HEAD + 4096] + [5 * 1024 * 1024 + 4096 * i for i in range(6)] + [8 * 1024 * 1024 - 20]
+    menus = [(p, line) for p in places] + [(6 * 1024 * 1024, b' initcall_debug=2 x\n'),
+                                         (6 * 1024 * 1024 + 4096, b' initcall_debug=0x\n'),
+                                         (6 * 1024 * 1024 + 8192, b' log_buf_len=0MB\n'),
+                                         (6 * 1024 * 1024 + 12288, b' log_buf_len=1K\n'),
+                                         (512 * 1024, line)]
+    plain = [_entry(b'LIBREELEC  ', 0x08), _entry(b'KERNEL     '), b'\xe5' + _entry(b'OLD     TXT')[1:],
+             _entry(SWITCH_OFF), _entry(b'SYSTEM     ')]
+    raw, root = _fat_image(size, plain, menus)
+    gz = os.path.join(d, 'LibreELEC-Hades-test.img.gz')
+    with gzip.open(gz, 'wb') as f:
+        f.write(raw)
+    image = Image(gz)
+    plan = diag_plan(image)
+    t.check('the switch of the diagnostics is found off in the root directory of the system partition (DIAG-OFF.TXT)',
+            plan.switch == 'off' and plan.switch_at == root + 3 * 32)
+    t.check('the kernel line of the diagnostics: its two words found on the 8 entries, one of them cut by the end of a '
+            'piece, and nothing else (a value that is not 0 or 1, a word that goes on, one outside the system partition)',
+            plan.kernel_line() and sorted(plan.line) == [p + 16 for p in places] and
+            sorted(plan.buffer) == [p + 30 for p in places])
+    capacity = 16 * 1024 * 1024
+    target = os.path.join(d, 'drive.bin')
+    _write(target, b'\xaa' * capacity)
+    fd = os.open(target, os.O_RDWR)
+    try:
+        written, back, n = write_image(image, fd, capacity, patches=plan.patches())
+    finally:
+        os.close(fd)
+    got = open(target, 'rb').read()[:size]
+    want = bytearray(raw)
+    want[root + 96:root + 107] = SWITCH_ON
+    for p in places:
+        want[p + 16:p + 17] = b'1'
+        want[p + 30:p + 31] = b'1'
+    t.check('written with the diagnostics on: DIAG-ON.TXT and initcall_debug=1 log_buf_len=1M on the 8 entries, nothing '
+            'else changed, and read back the same as written', got == bytes(want) and written == back ==
+            hashlib.sha256(bytes(want)).hexdigest() and n == size)
+    seven = [m for m in menus if m[0] != places[-1]]
+    raw7, _ = _fat_image(size, plain, seven)
+    img7 = os.path.join(d, 'seven.img')
+    _write(img7, raw7)
+    p7 = diag_plan(Image(img7))
+    t.check('with 7 entries, not 8: only the switch is turned on, the kernel line is left as the image has it',
+            p7.switch == 'off' and not p7.kernel_line() and p7.patches() == [(p7.switch_at, SWITCH_ON)])
+    on = plain[:3] + _long_entries('DIAG-ON.TXT.TXT', b'DIAG-O~1TXT') + [_entry(b'DIAG-O~1TXT')]
+    raw_on, _ = _fat_image(size, on, menus)
+    img_on = os.path.join(d, 'on.img')
+    _write(img_on, raw_on)
+    t.check('a file named DIAG-ON.TXT.TXT (by its long name) is the switch on, and nothing is changed',
+            diag_plan(Image(img_on)).switch == 'on' and diag_plan(Image(img_on)).patches() == [])
+    own = plain[:3] + _long_entries('diag-off.txt', SWITCH_OFF) + [_entry(SWITCH_OFF)]
+    raw_own, _ = _fat_image(size, own, menus)
+    img_own = os.path.join(d, 'own.img')
+    _write(img_own, raw_own)
+    t.check('a DIAG-OFF.TXT with a long name of its own is not the switch of an image: nothing to turn on',
+            diag_plan(Image(img_own)).switch is None)
+    raw_no, _ = _fat_image(size, plain[:3], menus)
+    img_no = os.path.join(d, 'none.img')
+    _write(img_no, raw_no)
+    t.check('an image without the switch has no diagnostics to turn on', diag_plan(Image(img_no)).switch is None)
+    t.check('a patch cut by the end of a piece is applied on both sides of it',
+            patched(b'abcd', 6, [(8, b'XYZ')]) == b'abXY' and patched(b'abcd', 10, [(8, b'XYZ'), (13, b'Q')]) == b'ZbcQ'
+            and patched(b'efgh', 14, [(8, b'XYZ')]) == b'efgh')
+    saved = {k: os.environ.pop(k) for k in ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY', 'no_proxy',
+                                            'NO_PROXY', 'all_proxy', 'ALL_PROXY') if k in os.environ}
+    try:
+        t.check('no proxy in the environment: none', https_proxy() == {})
+        os.environ['http_proxy'] = 'http://plain.invalid:3128'
+        t.check('a proxy only for plain HTTP is not used', https_proxy() == {})
+        os.environ['https_proxy'] = 'http://proxy.invalid:3128'
+        handlers = [h for h in opener().handlers if isinstance(h, urllib.request.ProxyHandler)]
+        t.check('the HTTPS proxy of the environment is the one of every GET, and only for HTTPS',
+                https_proxy() == {'https': 'http://proxy.invalid:3128'} and len(handlers) == 1 and
+                handlers[0].proxies == {'https': 'http://proxy.invalid:3128'})
+    finally:
+        for k in ('https_proxy', 'http_proxy'):
+            os.environ.pop(k, None)
+        os.environ.update(saved)
+    shutil.rmtree(d)
+
+
 def selftest(folder):
     os.makedirs(folder, exist_ok=True)
     t = SelfTest(os.path.abspath(folder))
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
-                 selftest_download):
+                 selftest_download, selftest_diag):
         try:
             part(t)
         except Exception as e:
@@ -2683,7 +3058,9 @@ def selftest(folder):
 # ------------------------------------------------------------------------------------------------------- main
 
 USAGE = '''LibreELEC Hades installer for Linux {v}
-  sudo python3 {me} write  [IMAGE] [--to DEVICE]      write an image to a USB drive or a memory card (it erases it)
+  sudo python3 {me} write  [IMAGE] [--to DEVICE] [--diagnostics]
+                                                       write an image to a USB drive or a memory card (it erases
+                                                       it); --diagnostics: with the diagnostics on
   sudo python3 {me} update [FILE.tar] [--to DEVICE]   update LibreELEC Hades on a drive, keeping its settings
        python3 {me} download [--version V] [--update-file] [--folder F] [--list]
                                                        download a release from GitHub, checked against its signature
@@ -2692,7 +3069,9 @@ USAGE = '''LibreELEC Hades installer for Linux {v}
   --lang en|es: the language (else that of the system)'''
 
 USAGE_ES = '''Instalador de LibreELEC Hades para Linux {v}
-  sudo python3 {me} write  [IMAGEN] [--to DISPOSITIVO]   escribe una imagen en una unidad USB o una tarjeta de memoria (la borra)
+  sudo python3 {me} write  [IMAGEN] [--to DISPOSITIVO] [--diagnostics]
+                                                       escribe una imagen en una unidad USB o una tarjeta de memoria
+                                                       (la borra); --diagnostics: con el diagnóstico encendido
   sudo python3 {me} update [ARCHIVO.tar] [--to DISPOSITIVO]   actualiza LibreELEC Hades en una unidad, conservando sus ajustes
        python3 {me} download [--version V] [--update-file] [--folder CARPETA] [--list]
                                                        descarga una versión de GitHub, comprobada con su firma
@@ -2707,7 +3086,7 @@ def parse_args(argv):
     for a in it:
         if a in ('--to', '--version', '--folder', '--lang', '--selftest'):
             args[a[2:]] = next(it, None)
-        elif a in ('--list', '--update-file', '--keys'):
+        elif a in ('--list', '--update-file', '--keys', '--diagnostics'):
             args[a[2:].replace('-', '_')] = True
         elif a in ('-h', '--help'):
             args['help'] = True
