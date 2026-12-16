@@ -4415,4 +4415,58 @@ MUTANTS = [
       [('    const CFrameMoveGuardExit letOthersIn;\n',
         '')],
       {'guiinfo_src': 1}),
+    # (2.0) the images of the GUI that are not cached, fetched by jobs of their own (jobs/: Kodi's TestJobManager.cpp
+    # as jobmanager, and largetexture_test.cpp)
+    m('jobs-fetch-counted-as-busy', 'xbmc/jobs/JobManager.cpp',
+      [('  return GetBusyCount() - pausable - fetching < GetMaxWorkers(priority);\n',
+        '  return GetBusyCount() - pausable < GetMaxWorkers(priority);\n')],
+      {'jobmanager': '-'}),
+    m('jobs-fetch-shares-allowance', 'xbmc/jobs/JobManager.cpp',
+      [('    return fetching < GetMaxWorkers(priority);\n',
+        '    return GetBusyCount() - pausable < GetMaxWorkers(priority);\n')],
+      {'jobmanager': '-'}),
+    m('jobs-fetch-unbounded', 'xbmc/jobs/JobManager.cpp',
+      [('  if (priority == CJob::PRIORITY_FETCH)\n'
+        '    return fetching < GetMaxWorkers(priority);\n',
+        '')],
+      {'jobmanager': '-', 'largetexture': '-'}),
+    m('jobs-fetch-five-at-once', 'xbmc/jobs/JobManager.cpp',
+      [('  return GetMaxWorkers(CJob::PRIORITY_NORMAL);\n',
+        '  return GetMaxWorkers(CJob::PRIORITY_NORMAL) + 1;\n')],
+      {'jobmanager': '-', 'largetexture': '-'}),
+    m('jobs-fetch-paused', 'xbmc/jobs/JobManager.cpp',
+      [("    // Check whether we're pausing pausable jobs\n"
+        '    if (priority == CJob::PRIORITY_LOW_PAUSABLE && m_pauseJobs)\n',
+        "    // Check whether we're pausing pausable jobs\n"
+        '    if (priority <= CJob::PRIORITY_FETCH && m_pauseJobs)\n')],
+      {'jobmanager': '-', 'largetexture': '-'}),
+    m('loader-fetch-inline-before', 'xbmc/GUILargeTextureManager.cpp',
+      [('  if (!m_fetch)\n'
+        '  {\n'
+        '    m_cachedFailed = !loadPath.empty();\n'
+        '    m_needsFetch = true;\n'
+        '    return false;\n'
+        '  }\n',
+        '')],
+      {'largetexture': '-'}),
+    m('loader-fetch-at-normal', 'xbmc/GUILargeTextureManager.cpp',
+      [('            loader->FetchJob().release(), this, CJob::PRIORITY_FETCH);\n',
+        '            loader->FetchJob().release(), this, CJob::PRIORITY_NORMAL);\n')],
+      {'largetexture': '-'}),
+    m('loader-fetch-id-not-kept', 'xbmc/GUILargeTextureManager.cpp',
+      [('          it->first = fetchID;\n',
+        '')],
+      {'largetexture': '-'}),
+    m('loader-cached-failed-lost', 'xbmc/GUILargeTextureManager.cpp',
+      [('  job->m_cachedFailed = m_cachedFailed;\n',
+        '')],
+      {'largetexture': '-'}),
+    m('loader-remote-uncached-at-once', 'xbmc/GUILargeTextureManager.cpp',
+      [('    if (!m_fetch && URIUtils::IsRemote(texturePath))\n'
+        '    {\n'
+        '      m_needsFetch = true;\n'
+        '      return false;\n'
+        '    }\n',
+        '')],
+      {'largetexture': '-'}),
 ]

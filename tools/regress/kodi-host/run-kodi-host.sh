@@ -356,6 +356,14 @@
 #             CGUIInfoManager after the guard; the interpreter lock of a Python thread let go while it waits for the
 #             guard; the main thread letting others in while it waits for a script or for the writer of a
 #             setting), with its mutants; tools/regress/conc/guiinfo.sh runs the reads with ThreadSanitizer
+#   jobs      (2.0) the images of the GUI that are not cached, fetched by jobs of their own: Kodi's own
+#             TestJobManager.cpp with its tests of PRIORITY_FETCH (an allowance of its own, as many at once as
+#             PRIORITY_NORMAL, never paused, neither taking from the other levels nor taken from), and
+#             jobs/largetexture_test.cpp (GUILargeTextureManager.cpp over the job manager, with a texture cache of
+#             the test whose fetches wait as on a slow server: the cached images shown while the fetches wait, no
+#             more fetches at once than before, each image fetched once, a release cancelling its fetch, a cached
+#             copy that does not load fetched as before), each with address and undefined and with thread
+#             sanitizers (jobs/jobs_build.sh), with their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -993,6 +1001,9 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       gbm_surface) dr=$(drminc) && fp=$(fpinc) && flag=$($RG_PY $S/surface/surface_src.py $K $D) &&
                    $CXX ${WERR:-} -Wshadow $SAN -DHAS_GBM_MODIFIERS $flag -I $S/surface/stub -I $D -I $X -I $fp \
                      -I $dr -I $dr/libdrm $S/surface/gbm_surface_test.cpp $X/windowing/gbm/GBMUtils.cpp -o $D/t ;;
+      # (2.0: the job manager of the tree and the loader of the GUI's large images, jobs/jobs_build.sh)
+      jobmanager|jobmanager-tsan|largetexture|largetexture-tsan)
+        GTO=$RG_SHARED/gtest bash $S/jobs/jobs_build.sh "$K" $t "$D" ;;
       *) echo "no test $t"; false ;;
     esac
   } > "$D/build.log" 2>&1 < /dev/null
@@ -1069,6 +1080,8 @@ run() {
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     scopes_gl) timeout 900 $D/t ;;
+    jobmanager-tsan|largetexture-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 600 $D/t ;;
+    jobmanager|largetexture) timeout 600 $D/t ;;
     # (its files in a folder of its own under the test's)
     profilesio) TMPDIR=$D timeout 120 $D/t ;;
     *) $D/t ;;
@@ -1216,6 +1229,8 @@ pass_re() {
     chosen_src) echo '^CHOSEN-SRC PASSED$' ;;
     summary) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     summary_src) echo '^SUMMARY-SRC PASSED$' ;;
+    jobmanager|jobmanager-tsan) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
+    largetexture|largetexture-tsan) echo '^PASSED$' ;;
     *) echo '^ALL PASSED' ;;
   esac
 }
@@ -1223,6 +1238,8 @@ fail_re() {
   case $1 in
     audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     audio-*) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
+    jobmanager|jobmanager-tsan) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
+    largetexture|largetexture-tsan) echo '^FAIL: ' ;;
     widths) echo 'OVER' ;;
     reachable*) echo '^WRONG' ;;
     *) echo '^FAIL' ;;
@@ -2266,5 +2283,21 @@ stage_cache() {
   mutants_clean
 }
 STAGES="$STAGES cache"
+
+# (2.0) the images of the GUI that are not cached, fetched by jobs of their own: Kodi's own TestJobManager.cpp and
+# jobs/largetexture_test.cpp, each with address and undefined and with thread sanitizers, and their mutants (their
+# threads wait for each other: one at a time, as the heavy ones)
+eval "heavy_before_jobs() $(declare -f heavy | tail -n +2)"
+heavy() { case $1 in jobmanager*|largetexture*) return 0 ;; *) heavy_before_jobs "$1" ;; esac; }
+stage_jobs() {
+  GT=$(gtest) || rg_fail "googletest of the build folder"
+  FMT=$(ls -d "$REGRESS_LE_BUILD"/build/libfmt-*/include 2> /dev/null | sort | tail -n 1)
+  [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
+  export GT FMT
+  check jobmanager jobmanager-tsan largetexture largetexture-tsan
+  mutants jobmanager largetexture
+  mutants_clean
+}
+STAGES="$STAGES jobs"
 
 rg_main "$STAGES" "$@"
