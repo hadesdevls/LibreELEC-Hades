@@ -101,7 +101,8 @@ check $? 'check-keys: the release keys of the tree, with a pinned file that has 
 
 # ---- makeinstall_target of package.mk
 mkdir -p "$W/tc/bin"; ln -s "$(command -v openssl)" "$W/tc/bin/openssl"
-pkgcopy() { rm -rf -- "$W/pkg-$1"; cp -a "$PKG" "$W/pkg-$1"; }
+# (each copy starts without root keys, whether the tree has its own or not: each check puts the ones it needs)
+pkgcopy() { rm -rf -- "$W/pkg-$1"; cp -a "$PKG" "$W/pkg-$1"; rm -rf -- "$W/pkg-$1/roots"; }
 pkg_install() { # <package copy> <environment>...: makeinstall_target into $W/inst; its output in $W/out
   rm -rf -- "$W/inst"; mkdir -p "$W/inst"
   ( PKG_DIR=$W/pkg-$1; shift
@@ -133,6 +134,14 @@ pkgcopy testroot; roots tr hades-root-1=te; cp -a "$W/tr" "$W/pkg-testroot/roots
 pkg_install testroot; rc=$?
 [ $rc != 0 ] && grep -q 'is a TEST key' "$W/out" && grep -q '^DIE: ' "$W/out"
 check $? 'package: a test key as the root key, the build stops' "$(cat "$W/out")"
+# the root keys of the tree itself, once the root key of LibreELEC Hades is in it
+if [ -d "$PKG/roots" ]; then
+  pkgcopy tree; cp -a "$PKG/roots" "$W/pkg-tree/roots"
+  pkg_install tree; rc=$?
+  [ $rc = 0 ] && grep -q '^check-roots: OK' "$W/out" &&
+    [ "$(cd "$U/roots" && ls)" = "$(cd "$PKG/roots" && ls -- *.pub)" ] && [ -z "$(cd "$U/roots" && ls -- *.proof 2> /dev/null)" ]
+  check $? "package: the tree's own root keys, checked and installed (not their proofs)" "$(cat "$W/out"; ls -l "$U/roots" 2>&1)"
+fi
 pkg_install plain HADES_UPDATE_CHANNEL=no; rc=$?
 [ $rc = 0 ] && [ ! -e "$U" ]; check $? 'package: HADES_UPDATE_CHANNEL=no, no channel (as before)' "$(cat "$W/out")"
 
