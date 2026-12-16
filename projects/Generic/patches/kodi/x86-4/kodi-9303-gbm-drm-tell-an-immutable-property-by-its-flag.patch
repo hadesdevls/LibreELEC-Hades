@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:37:13 +0000
+Subject: [PATCH] [GBM] DRM: tell an immutable property by its flag
+
+CDRMObject::IsPropertyImmutable() asked drm_property_type_is(prop,
+DRM_MODE_PROP_IMMUTABLE). Immutable is a flag of a property, not a type,
+and drm_property_type_is() compares the type alone (the legacy and the
+extended type bits of the flags): it was never true. An immutable zpos
+(every plane of i915, the primary and cursor planes of amdgpu) was taken
+as one that Kodi may set, and CDRMPlane::MoveOnTopOf() found no way to
+put the video plane under the GUI plane where it could go under it.
+
+The flag is read itself. The branch of MoveOnTopOf() that moves a plane
+down under an immutable one, which can now be taken, takes the plane as
+moved only where it did go down, as the branch that moves a plane up;
+and a property that the kernel does not set is said in kodi.log with
+what the kernel said. The same fix is proposed upstream in
+xbmc/xbmc#30963.
+---
+ xbmc/windowing/gbm/drm/DRMObject.cpp | 10 +++++++++-
+ xbmc/windowing/gbm/drm/DRMPlane.cpp  | 13 +++++++++----
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/drm/DRMObject.cpp b/xbmc/windowing/gbm/drm/DRMObject.cpp
+index 995f5f9cc64f2be53231bf6d8b2e7e0d52eb382a..bd4cfb3772be3f0c94bd3cd58a71d90b8aff6251 100644
+--- a/xbmc/windowing/gbm/drm/DRMObject.cpp
++++ b/xbmc/windowing/gbm/drm/DRMObject.cpp
+@@ -195,7 +195,12 @@ bool CDRMObject::SetProperty(std::string_view name, uint64_t value)
+   if (property != m_propsInfo.end())
+   {
+     if (drmModeObjectSetProperty(m_fd, m_id, m_type, property->get()->prop_id, value))
++    {
++      // (Hades: said, with what the kernel said)
++      CLog::LogF(LOGWARNING, "the {} {} could not set its property {} to {}: {}", GetTypeName(),
++                 m_id, name, value, strerror(errno));
+       return false;
++    }
+     return CachePropertyValue(property->get()->prop_id, value);
+   }
+ 
+@@ -277,7 +282,10 @@ std::optional<bool> CDRMObject::IsPropertyImmutable(std::string_view name) const
+   if (property == m_propsInfo.end())
+     return {};
+ 
+-  return static_cast<bool>(drm_property_type_is(property->get(), DRM_MODE_PROP_IMMUTABLE));
++  // Hades: immutable is a flag of a property, not a type: drm_property_type_is() compares the type
++  // alone (the legacy and extended type bits of its flags) and was never true for it. An immutable
++  // zpos (i915's planes, amdgpu's primary and cursor planes) was taken as one that Kodi may set.
++  return (property->get()->flags & DRM_MODE_PROP_IMMUTABLE) != 0;
+ }
+ 
+ bool CDRMObject::SupportsProperty(std::string_view name)
+diff --git a/xbmc/windowing/gbm/drm/DRMPlane.cpp b/xbmc/windowing/gbm/drm/DRMPlane.cpp
+index b2eb5eb32afea6653fd8d9d669a6365385858d23..60d65ceef924c276af99397a0f1f7bad29d936d7 100644
+--- a/xbmc/windowing/gbm/drm/DRMPlane.cpp
++++ b/xbmc/windowing/gbm/drm/DRMPlane.cpp
+@@ -184,10 +184,15 @@ bool CDRMPlane::MoveOnTopOf(CDRMPlane* other)
+ 
+   if (!other_zpos_immutable && zpos_immutable && zpos > other_zpos_min)
+   {
+-    other->SetProperty("zpos", other_zpos_min);
+-    CLog::LogF(LOGDEBUG, "moving down plane {}, zpos [{}->{}] under plane {} zpos {}",
+-               other->GetId(), other_zpos, other_zpos_min, GetId(), zpos);
+-    return true;
++    // Hades: only where the other plane did go down (this branch is taken since an immutable zpos
++    // is told as one: CDRMObject::IsPropertyImmutable()), as the one that moves this plane up
++    if (other->SetProperty("zpos", other_zpos_min))
++    {
++      CLog::LogF(LOGDEBUG, "moving down plane {}, zpos [{}->{}] under plane {} zpos {}",
++                 other->GetId(), other_zpos, other_zpos_min, GetId(), zpos);
++      return true;
++    }
++    return false;
+   }
+ 
+   if (other_zpos_immutable && !zpos_immutable && zpos_max > other_zpos)
