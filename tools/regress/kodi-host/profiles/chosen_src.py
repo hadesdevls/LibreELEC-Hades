@@ -103,8 +103,10 @@ need('const int forced = on ? ForcedOf(chosen, profiles, &gone) : -1;' in dec an
 
 # ---- native Dolby Vision output: what it read when it started, read again
 ws = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
-need(re.search(r'if \(m_dvBridge && m_guiCompositing && m_compositeShader\)\n\s*\{\n(?:\s*//.*\n)*'
-               r'\s*if \(m_dvProfileChanged\.exchange\(false\)\)\n\s*DVProfileReread\(\);\n\s*return true;', ws) is not None and
+need(re.search(r'if \(m_outputHandover\.HoldsOutput\(\)\)\n\s*\{\n'
+               r'\s*if \(!m_dvBridge \|\| !m_guiCompositing \|\| !m_compositeShader\)\n'
+               r'\s*return DVBridgeBeginRejected\("gui-compositing"\);\n(?:\s*//.*\n)*'
+               r'\s*if \(m_dvProfileChanged\.exchange\(false\)\)\n\s*DVProfileReread\(\);\n', ws) is not None and
      re.search(r'm_dvProfileChanged = false;\n  DVEngineRead\(\);',
                body(ws, 'void CWinSystemGbmGLESContext::DVNativeOutputBegins(')) is not None,
      'native output reads the profile again in its render thread, with its next frame (and not for a choice made '

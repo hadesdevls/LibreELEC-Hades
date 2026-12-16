@@ -83,7 +83,8 @@ need('f.peak = P::PeakOfPq(pq);' in facts and 'av_dovi_get_color(metadata)->sour
 # ---- every reader of the thirteen settings goes through the profile of its video
 ws = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
 READS = {
-    'HADESDVCM40': ('ProfileInt', 1), 'HADESDVNOTRIMS': ('ProfileBool', 3), 'HADESDVTRIMPASS': ('ProfileBool', 2),
+    # (the trim pass of SDR: an HDR display has its own, HADESDVTRIMPASSHDR, read twice below)
+    'HADESDVCM40': ('ProfileInt', 1), 'HADESDVNOTRIMS': ('ProfileBool', 3), 'HADESDVTRIMPASS': ('ProfileBool', 1),
     'HADESDVBLACKLIFT': ('ProfileInt', 1), 'HADESDVEXPAND': ('ProfileInt', 2), 'HADESDVLLCURVE': ('ProfileInt', 1),
     'HADESDVHDR10CURVE': ('ProfileInt', 2),
     # (2.0)

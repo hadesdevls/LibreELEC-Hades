@@ -158,7 +158,8 @@ int main()
              !memory.Keep(Key(1), std::nullopt),
          "\"automatic\": the film forgotten (and nothing to write once it is)");
     P::CChosenMemory fresh;
-    Need(!fresh.Keep(Key(3), Name("[B]A")), "a name with [ or ] is not kept");
+    P::CChosenMemory brackets;
+    Need(!brackets.Keep(Key(3), Name("[B]A")) && brackets.Size() == 0, "a name with [ or ] is not kept");
     Need(!fresh.Keep("not-a-key", Name("A")) && !fresh.Keep(Key(3), Name(std::string(P::MAX_NAME + 1, 'x'))) &&
              !fresh.Keep(Key(3), Name("")) && fresh.Size() == 0,
          "a key or a name that could not be read back is not kept");
