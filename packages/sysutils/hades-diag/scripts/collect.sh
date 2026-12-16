@@ -605,6 +605,15 @@ snapshot() {
   echo "driver chosen at boot: $(cat /run/nvidia/driver 2>&1)"
   echo "nvidia_drm modeset=$(cat /sys/module/nvidia_drm/parameters/modeset 2>&1) fbdev=$(cat /sys/module/nvidia_drm/parameters/fbdev 2>&1)"
   echo "amdgpu dvbridge=$(cat /sys/module/amdgpu/parameters/dvbridge 2>&1)"
+  # Hades: a DisplayPort to HDMI converter behind a port (issue 57): the parameters that take every converter as
+  # verified, and each converter as the kernel says it when it looks at the display (i915, xe and amdgpu: where it is,
+  # its maker's OUI, its name, its hardware and firmware revisions, DVBRIDGE_DV_CONVERTER and why); the connector's
+  # DVBRIDGE_DV_CONVERTER_ID, the same identity in 16 bytes, is in modetest-connectors.txt
+  echo "== DisplayPort to HDMI converters: i915.dv_pcon=$(cat /sys/module/i915/parameters/dv_pcon 2>&1)" \
+    "xe.dv_pcon=$(cat /sys/module/xe/parameters/dv_pcon 2>&1)" \
+    "amdgpu.dvbridge_pcon=$(cat /sys/module/amdgpu/parameters/dvbridge_pcon 2>&1)"
+  dmesg | grep -E 'DVBRIDGE: (a DisplayPort to HDMI converter is behind this port|the tunnel goes through a DisplayPort to HDMI converter|port . sends HDMI through an LSPCON)' |
+    tail -16
   # Hades: sleep (issue 32): the kinds the kernel can use on this firmware (the one in brackets is used; "deep" only where
   # the firmware offers S3), how the last ones went, what woke the PC, what may wake it, and what the NVIDIA driver keeps
   echo "== sleep: the kinds the kernel can use ([the one used]), how the last ones went, what may wake the PC"
