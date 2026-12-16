@@ -14,7 +14,8 @@
 # again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
 # display, what its codes mean, the pass against a licensed decoder's tables and its GLSL (stage trims), the curve
 # that Low-Latency takes from its setting (stage llcurve), the defaults of the mappings of Dolby Vision decided by
-# measurement and the choices around them (stage dvdefaults), what the luma hook of an upscaler's shader sees in a
+# measurement and the choices around them (stage dvdefaults), the response of Dolby Vision mapped to SDR to the
+# scene's minimum (stage l1min), what the luma hook of an upscaler's shader sees in a
 # picture of Dolby Vision and the upscalers with Dolby Vision rebuilt as HDR10 or SDR (stage upscaledv), the upscalers
 # with Dolby Vision that goes out natively, in the source transport (stage upscalesrc), what the bridge says of an
 # HDR10+ scene that the display holds (stage hdr10plusfits), neutral grey out of every way that the player makes the
@@ -43,7 +44,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits llcurve dvdefaults l1min upscaledv upscalesrc hdr10plusfits greyramp llhdr10plus trims p5cover blacklift brighter dtm scopeaside"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1659,6 +1660,50 @@ stage_dvdefaults() {
       rg_item "dvdefaults-mutant-$name" PASSED "caught by $want: $n checks fail ($(grep -a '^FAIL:' "$O/m-$name.log" | sed 's/^FAIL: //; s/:.*//' | sort | uniq -c | awk '{print $2 " " $1}' | tr '\n' ';' | sed 's/;$//'))"
     else rg_item "dvdefaults-mutant-$name" FAILED "NOT CAUGHT by $want: $n checks fail"; fi
   done
+  rg_rm "$O/t"
+}
+
+# The response of Dolby Vision mapped to SDR to the scene's minimum (l1min_test.c, 2.0: minimum_map() of
+# dvbridge_placebo.c), on libplacebo's own table of the tone curve: in one direction a minimum of 0, no level 1, and
+# every mapping but BT.2390 to SDR keep libplacebo's function and its table bit for bit (and BT.2390's values from the
+# scene's average up); in the other, the tables of BT.2390 to SDR with a minimum, both knees and the automatic curve
+# at 203 cd/m2, against the response computed apart in double precision (l1min_ref.py). Two mutants: the response
+# given to every curve to SDR (the test must fail it in the spline's and ST 2094-10's checks and no other), and the
+# input read along a line instead of a square between the minimum and the average (the reference must fail it in the
+# tables with a response, the test pass).
+stage_l1min() {
+  local K L F O v r n o
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/l1min; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/l1min_test.c" "$O/t" ||
+    { rg_item l1min FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/l1min.log" nice -n 19 timeout 600 "$O/t"
+  rg_log "$O/ref.log" $RG_PY "$TS/l1min_ref.py" "$O/l1min.log"
+  v=$(rg_pass "$O/l1min.log" '^PASSED: 0 failed$')
+  r=$(rg_pass "$O/ref.log" '^PASSED: 0 failed$')
+  if [ "$(rg_say "$v")" = PASSED ] && [ "$(rg_say "$r")" = PASSED ]; then
+    rg_item l1min PASSED "$(grep -a -c '^ok:' "$O/l1min.log") checks of the bridge ($(grep -a -c '^ok:   zero-' "$O/l1min.log") with minimum 0, $(grep -a -c '^ok:   same-' "$O/l1min.log") of the other mappings, $(grep -a -c '^ok:   responds-' "$O/l1min.log") of BT.2390 to SDR); reference: $(grep -a -m1 '^ok:   cases:' "$O/ref.log" | cut -c14-); $(grep -a -m1 '^REF ' "$O/ref.log" | cut -c5-)"
+  else rg_item l1min FAILED "bridge: $(rg_rest "$v"); reference: $(rg_rest "$r")"; fi
+  # the response given to every curve to SDR: the spline's and ST 2094-10's checks, and no other
+  if mutant l1min-any-curve "$TS/mut-l1min-any-curve.py" dvbridge_placebo.c &&
+    rg_bridge "$RG_W/mut/l1min-any-curve" "$L" "$F" "$TS/l1min_test.c" "$O/ma"; then
+    rg_log "$O/ma.log" nice -n 19 timeout 600 "$O/ma"
+    n=$(grep -a -c -E '^FAIL: same-sdr100-(spline|st2094)-' "$O/ma.log"); o=$(grep -a '^FAIL:' "$O/ma.log" | grep -a -c -v -E '^FAIL: same-sdr100-(spline|st2094)-')
+    if [ "$n" -gt 0 ] && [ "$o" = 0 ]; then rg_item l1min-mutant-any-curve PASSED "the response on every curve to SDR: caught, $n checks of the spline and ST 2094-10 fail and no other"
+    else rg_item l1min-mutant-any-curve FAILED "the response on every curve to SDR: $n checks of the spline and ST 2094-10 fail, $o others"; fi
+  else rg_item l1min-mutant-any-curve FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/l1min-any-curve" "$O/ma"
+  # the input read along a line: the test passes, the reference fails the tables with a response
+  if mutant l1min-phi-linear "$TS/mut-l1min-phi-linear.py" dvbridge_placebo.c &&
+    rg_bridge "$RG_W/mut/l1min-phi-linear" "$L" "$F" "$TS/l1min_test.c" "$O/mp"; then
+    rg_log "$O/mp.log" nice -n 19 timeout 600 "$O/mp"
+    rg_log "$O/mp-ref.log" $RG_PY "$TS/l1min_ref.py" "$O/mp.log"
+    n=$(grep -a -c '^FAIL: sdr' "$O/mp-ref.log")
+    if grep -a -q '^PASSED: 0 failed$' "$O/mp.log" && [ "$n" -gt 0 ]; then
+      rg_item l1min-mutant-phi-linear PASSED "the input read along a line: caught by the reference in $n tables ($(grep -a -c '^ok:   sdr' "$O/mp-ref.log") as they were: no response there), the test of the bridge passes"
+    else rg_item l1min-mutant-phi-linear FAILED "the input read along a line: $n tables fail the reference; the test: $(grep -a -m1 -E '^(PASSED|FAILED)' "$O/mp.log")"; fi
+  else rg_item l1min-mutant-phi-linear FAILED "the mutant no longer applies or does not build"; fi
+  rg_rm "$RG_W/mut/l1min-phi-linear" "$O/mp"
   rg_rm "$O/t"
 }
 

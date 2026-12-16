@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:16:37 +0000
+Subject: [PATCH] [Hades][DVBridge] Dolby Vision to SDR follows the scene's
+ minimum
+
+libplacebo does not read the minimum of a scene's level 1 metadata; a
+licensed decoder's tone table follows it. Measured on scenes with minima
+of 7 to 1023 and the same maximum and average, it moved their shadows by
+1.3 to 52 12-bit PQ codes from the same scenes at minimum 0.
+
+Dolby Vision mapped to SDR by BT.2390 now takes the structure of that
+response on its own curve: the minimum (level 1 with level 3) is read as
+the black, the input from it to the scene's average is read along a
+square that keeps the average where it was, with its slope, and below
+the minimum a line keeps the black's slope. Measured at the decoder's SDR
+display (100 cd/m2) on 19 scenes held out of the fit, the mapping came
+nearer the decoder's table in 15 of them and went further in none with
+libplacebo's knee, the automatic curve's at that white and at the
+reference's 203 cd/m2, and in 3 with the report's knee, the others as
+they were. With the spline and SMPTE ST 2094-10, and on HDR and
+Low-Latency displays, the result was mixed (most of the decoder's change
+there undoes the black that it lifts, which Hades does not): those
+mappings do not take it.
+
+A minimum of 0, and a picture without level 1, keep libplacebo's own
+function and its table, bit for bit; so does every mapping that does not
+take it. Each 12-bit code of the minimum has its own function, so that
+libplacebo makes the curve's table again when the minimum changes.
+
+Checked with a host test on libplacebo's table of the curve: the tables
+that must not change, bit for bit, and those of BT.2390 to SDR against
+the response computed apart in double precision, with two mutants.
+---
+ tools/dvbridge/dvbridge_core.h    |  3 +-
+ tools/dvbridge/dvbridge_placebo.c | 91 ++++++++++++++++++++++++++++++-
+ 2 files changed, 92 insertions(+), 2 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index 63953400660ce30669e25270e7e7c9c03835fc02..9d41cf11e56442f1413f695482eb29535158ad68 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -349,7 +349,8 @@ struct dvbridge_reading {
+  * bit, mapping to 100, 1000 and 1202 cd/m2; the min offset alone left it as without level 3; where a minimum of 62
+  * stayed above 0 with an offset of -16, the offset moved the decoder's shadows). Until 2.0 the whole block was refused
+  * there.
+- * The minimum is not read by the mapping (dvbridge_display_mapping()): only whether the block is taken depends on it.
++ * The minimum is read by a mapping to SDR alone (by BT.2390: minimum_map() of dvbridge_placebo.c); for the others
++ * (dvbridge_display_mapping()) only whether the block is taken depends on it.
+  * Only the mapping of a picture to a display reads this (dvbridge_level1_effective());
+  * the metadata sent to a display are the RPU's, untouched. */
+ struct dvbridge_level1 {
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 8845e435818f74977ccb9b405394b98314e9aca6..1ffda108c4dd32223f96e86b6f8e1e402e5f4360 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -15,6 +15,7 @@
+ #include <libplacebo/tone_mapping.h>
+ #include <libplacebo/utils/libav.h>
+ #include <math.h>
++#include <pthread.h>
+ #include <stdlib.h>
+ 
+ bool dvbridge_hdr10_static(struct dvbridge_hdr10_static *out, const void *metadata, size_t bytes)
+@@ -802,6 +803,87 @@ static const struct pl_tone_map_function *expand_function(const struct pl_tone_m
+     return NULL;
+ }
+ 
++/* Hades: the response of a mapping to SDR to the scene's minimum (level 1 with level 3, struct dvbridge_level1),
++ * which libplacebo does not read. A licensed decoder's tone table follows the minimum: measured (2.0) on scenes with
++ * minima of 7 to 1023 against the same scenes at minimum 0, it moved their shadows by 1.3 to 52 12-bit PQ codes. The
++ * structure of that response, put on Hades' own curve, was measured at the decoder's SDR display (100 cd/m2) on 19
++ * scenes held out of its fit: with BT.2390 and libplacebo's knee (the automatic curve there, and at the reference's
++ * 203 cd/m2) 15 came nearer the decoder's table and none went further; with the report's knee 3 came nearer and the
++ * others stayed as they were. On libplacebo's spline and on SMPTE ST 2094-10 it was mixed (10 nearer, 9 further),
++ * and so it was on a display of HDR or Low-Latency (further in 3 to 8), where most of the decoder's change undoes the
++ * black that it lifts and Hades does not: those mappings do not take it. On the curve e of the mapping, for a scene
++ * whose average is A (the input's, PQ):
++ *  - the minimum S is the scene's, but at most A - (e(A) - e(0)): where it is larger, the curve would climb more
++ *    steeply than 1 between them;
++ *  - from S to A an input x is read at phi(x) = x - S (1 - t)^2, t = (x - S) / (A - S): S is read as the black,
++ *    and A as itself, with its slope;
++ *  - under S, the line through (S, e(0)) whose slope is that of e at the black (over 8 codes) times phi'(S),
++ *    1 + 2 S / (A - S), and nothing below 0;
++ *  - from A up, e itself.
++ * One function per 12-bit code of the minimum (minimum_functions[code], the code its index): libplacebo makes the
++ * curve's table again only where the function or its parameters change (pl_tone_map_params_equal()), so the
++ * minimum is in which function it is. A minimum of 0, and a scene without level 1, keep libplacebo's function
++ * itself: the same table, bit for bit; a scene without an average, or whose S comes to 0 or less, is mapped by e
++ * itself. */
++#define MINIMUM_CODES 4096
++static struct pl_tone_map_function minimum_functions[MINIMUM_CODES];
++static pthread_once_t minimum_once = PTHREAD_ONCE_INIT;
++
++static void minimum_map(float *lut, const struct pl_tone_map_params *params)
++{
++    const struct pl_tone_map_function *under = &pl_tone_map_bt2390;
++    const float smin = (float)(params->function - minimum_functions) / 4095.0f;
++    const float a = params->input_avg, lo = params->input_min;
++    /* (one value at a time, with the same parameters: libplacebo's curves map each value of a table alone) */
++    struct pl_tone_map_params one = *params;
++    one.lut_size = 1;
++    float e0 = lo, e8 = lo + 8.0f / 4095.0f, ea = a;
++    under->map(&e0, &one);
++    under->map(&e8, &one);
++    under->map(&ea, &one);
++    const float s = fminf(smin, a - (ea - e0));
++    if (!(a > lo) || !(s > lo) || !(s < a)) {
++        under->map(lut, params);
++        return;
++    }
++    const float slope = (e8 - e0) / (8.0f / 4095.0f) * (1.0f + 2.0f * s / (a - s));
++    for (size_t i = 0; i < params->lut_size; ++i) {
++        float x = lut[i];
++        if (x < s) {
++            lut[i] = fmaxf(e0 + (x - s) * slope, 0.0f);
++            continue;
++        }
++        if (x < a) {
++            const float u = 1.0f - (x - s) / (a - s);
++            x = fmaxf(x - s * u * u, lo);
++        }
++        under->map(&x, &one);
++        lut[i] = x;
++    }
++}
++
++static void minimum_fill(void)
++{
++    for (size_t i = 0; i < MINIMUM_CODES; ++i)
++        minimum_functions[i] = (struct pl_tone_map_function){
++            .name = "hades-level1-minimum",
++            .description = "BT.2390 with the scene's minimum (LibreELEC Hades)",
++            .scaling = PL_HDR_PQ,
++            .map = minimum_map,
++        };
++}
++
++/* the function of a scene's minimum over BT.2390 (either knee: the knee is in the curve's constants), for a
++ * minimum of a code above 0; NULL for 0 */
++static const struct pl_tone_map_function *minimum_function(float min)
++{
++    const float c = min * 4095.0f + 0.5f;
++    if (!(c >= 1.0f))
++        return NULL;
++    pthread_once(&minimum_once, minimum_fill);
++    return &minimum_functions[c >= 4095.0f ? 4095 : (int)c];
++}
++
+ /* Hades: map_to_display() of dvbridge_render.c without the renderer (moved here from there
+  * unchanged, for dvbridge_sdr_tone_new()): the sizes of its gamut mapping table given (size).
+  * gamut_ahead_start() takes the same, so that the table it makes ahead is the one the mapping
+@@ -812,7 +894,8 @@ void dvbridge_display_mapping(const struct dvbridge_hdr10_mapping *m, const int
+                               const struct dvbridge_level1 *level1)
+ {
+     /* Hades: the brightest and the average of the scene that libplacebo maps by
+-     * (PL_HDR_METADATA_CIE_Y: max_pq_y, avg_pq_y; it does not read the minimum) are those of level 1
++     * (PL_HDR_METADATA_CIE_Y: max_pq_y, avg_pq_y; it does not read the minimum, which only a mapping to SDR
++     * follows: minimum_map()) are those of level 1
+      * with the offsets of level 3 where the metadata have them and ST 2094-10 6.1.9 allows them
+      * (dvbridge_level1_effective()); without level 3 they stay as dvbridge_map_color() set them, so
+      * that such a picture is mapped as before, bit for bit. Measured on the software bridge (1.0 RC5): with
+@@ -897,6 +980,12 @@ void dvbridge_display_mapping(const struct dvbridge_hdr10_mapping *m, const int
+     params->lut3d_size[0] = size[0];
+     params->lut3d_size[1] = size[1];
+     params->lut3d_size[2] = size[2];
++    /* Hades: the response to the scene's minimum (minimum_map()), mapped to SDR by BT.2390 */
++    if (sdr && level1 && params->tone_mapping_function == &pl_tone_map_bt2390) {
++        const struct pl_tone_map_function *f = minimum_function(level1->min);
++        if (f)
++            params->tone_mapping_function = f;
++    }
+     /* Hades: brighter than mastered (expand_inverse()), for a scene that it takes up: its brightest (as libplacebo
+      * reads it, 100 cd/m2 at least) below the display's peak and at more than 100 cd/m2 */
+     if ((m->expand == DVBRIDGE_EXPAND_HIGHLIGHTS || m->expand == DVBRIDGE_EXPAND_MIDTONES) && !sdr) {
