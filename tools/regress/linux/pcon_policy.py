@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""The policy of Dolby Vision through a DisplayPort to HDMI converter on i915 (intel_dv_pcon_policy.h); see run-linux.sh.
+"""The policy of Dolby Vision through a DisplayPort to HDMI converter on i915 (intel_dv_pcon_policy.h), and what every
+driver says of it in the same way (drm_dvbridge_pcon.h); see run-linux.sh.
 
 pcon_policy.py header <out>          the header as the patches of the recipe in $RG_TREE make it (it is not in Linux): every
                                      part of them for it, in the order of scripts/unpack, with -F0, into an empty folder
 pcon_policy.py mutants <header> <dir> one copy of the header for each mutant below, each made by one replacement that must
                                      match exactly once; status 1 if one does not
+pcon_policy.py header-common <out>, mutants-common <header> <dir>: the same for drm_dvbridge_pcon.h
 """
 import glob
 import os
@@ -16,6 +18,8 @@ import sys
 import tempfile
 
 HEADER = 'drivers/gpu/drm/i915/display/intel_dv_pcon_policy.h'
+# (the common one: linux-9830 and the patches after it)
+HEADER_COMMON = 'include/drm/drm_dvbridge_pcon.h'
 # (those that scripts/unpack takes for Generic: the recipe's, PATCH_ARCH, its PKG_PATCH_DIRS, and the project's; as dcn_packets.py)
 DIRS = ('packages/linux/patches', 'packages/linux/patches/x86', 'packages/linux/patches/default',
         'projects/Generic/patches/linux', 'projects/Generic/patches/linux/x86', 'projects/Generic/patches/linux/default')
@@ -48,8 +52,61 @@ MUTANTS = (
      'if (route == INTEL_DV_PCON_ROUTE_NONE || param == 0)', 'if ((void)route, param == 0)'),
 )
 
+# The same for drm_dvbridge_pcon.h: the route, the verdict, the list, the identity, the refusals and the SDP.
+MUTANTS_COMMON = (
+    ('uhbr', 'a port that can go to 128b/132b taken', 'if (!sink_hdmi || uhbr)', 'if ((void)uhbr, !sink_hdmi)'),
+    ('sinkhdmi', 'a DVI sink taken', 'if (!sink_hdmi || uhbr)', 'if ((void)sink_hdmi, uhbr)'),
+    ('frl', 'a converter that the driver trains to FRL taken',
+     'return ds_hdmi && !frl ? DRM_DVBRIDGE_PCON_WHERE_BRANCH :',
+     'return (void)frl, ds_hdmi ? DRM_DVBRIDGE_PCON_WHERE_BRANCH :'),
+    ('dshdmi', 'a branch device of another type taken (VGA, DVI)',
+     'return ds_hdmi && !frl ? DRM_DVBRIDGE_PCON_WHERE_BRANCH :',
+     'return (void)ds_hdmi, !frl ? DRM_DVBRIDGE_PCON_WHERE_BRANCH :'),
+    ('hiddennodv', 'a DisplayPort monitor with the EDID of its HDMI inputs taken for a converter',
+     'return dv_standard ? DRM_DVBRIDGE_PCON_WHERE_HIDDEN : DRM_DVBRIDGE_PCON_WHERE_NONE;',
+     'return (void)dv_standard, DRM_DVBRIDGE_PCON_WHERE_HIDDEN;'),
+    ('param0', 'the parameter at 0 not obeyed',
+     'if (where == DRM_DVBRIDGE_PCON_WHERE_NONE || param == 0)', 'if (where == DRM_DVBRIDGE_PCON_WHERE_NONE)'),
+    ('noroute', 'a verdict without a route',
+     'if (where == DRM_DVBRIDGE_PCON_WHERE_NONE || param == 0)', 'if ((void)where, param == 0)'),
+    ('notforced', 'the parameter at 1 not taken as every converter verified',
+     'return param > 0 ? DRM_DVBRIDGE_PCON_FORCED : DRM_DVBRIDGE_PCON_UNLISTED;',
+     'return (void)param, DRM_DVBRIDGE_PCON_UNLISTED;'),
+    ('nolisted', 'a converter on the list not said to be',
+     '\tif (listed)\n\t\treturn DRM_DVBRIDGE_PCON_LISTED;\n', '\tif (listed && param < -1)\n\t\treturn DRM_DVBRIDGE_PCON_LISTED;\n'),
+    ('listsink', 'the identity of a sink matched on the list of converters',
+     'if (!id || id->where != DRM_DVBRIDGE_PCON_WHERE_BRANCH ||', 'if (!id ||'),
+    ('listzero', 'a device that gives no maker matched',
+     '!(id->oui[0] | id->oui[1] | id->oui[2])', 'id->oui[0] > 0xfe'),
+    ('listhw', 'another hardware revision taken for the one on the list',
+     'list->hw_rev == id->hw_rev &&', '(list->hw_rev >> 4) == (id->hw_rev >> 4) &&'),
+    ('listsw', 'another firmware taken for the one on the list',
+     'list->sw_minor_rev == id->sw_minor_rev)', '(list->sw_minor_rev >> 4) == (id->sw_minor_rev >> 4))'),
+    ('idformat', 'the format byte of the identity not given', 'out[0] = DRM_DVBRIDGE_PCON_ID_FORMAT;', 'out[0] = 0;'),
+    ('iddpcd', 'the DPCD revision left out of the identity', 'out[2] = id->dpcd_rev;', 'out[2] = 0;'),
+    ('idflags', 'flags that are not defined given', 'out[15] = id->flags & DRM_DVBRIDGE_PCON_ID_ON_BOARD;',
+     'out[15] = id->flags;'),
+    ('refmst', 'an MST hub not refused', '\tif (r->mst)\n\t\treturn "the stream goes through an MST hub";\n', ''),
+    ('refpackets', 'a stream encoder without the packets not refused',
+     '\tif (r->no_packets)\n\t\treturn "the stream encoder of this display core has no packet for the InfoFrame SDPs of the tunnel";\n',
+     ''),
+    ('refconverts', 'a converter set to convert not refused',
+     '\tif (r->converts)\n\t\treturn "the converter is set to convert or compress the picture (its protocol converter control registers)";\n',
+     ''),
+    ('refdsc', 'DSC not refused', '\tif (r->dsc)\n\t\treturn "the stream is compressed (DSC)";\n', ''),
+    ('ref14b', 'the HDMI 1.4b signal not refused', 'if (r->low_latency || r->hdmi14b)', 'if (r->low_latency)'),
+    ('refhdr10plus', 'HDR10+ not refused', 'if (r->hdr10t || r->hdr10plus)', 'if (r->hdr10t)'),
+    ('sdplast', 'a payload byte past the room dropped without being zero',
+     'if (hdmi[4 + i])', 'if (hdmi[4 + i] && i > 255)'),
+    ('sdpshort', 'an InfoFrame shorter than its length taken', ' || len - 4 < hdmi[2])', ')'),
+    ('sdptype', 'HB1 not the InfoFrame type', 'header[1] = hdmi[0];', 'header[1] = hdmi[0] & 0x7f;'),
+    ('sdphb2', 'another HB2 than the HDR metadata SDP has', 'header[2] = 0x1d;', 'header[2] = 0x1b;'),
+    ('sdpchecksum', 'the checksum carried in the payload', 'memcpy(&data[2], &hdmi[4], n);',
+     'memcpy(&data[2], &hdmi[3], n);'),
+)
 
-def header(out):
+
+def header(out, wanted=HEADER):
     tree = os.environ['RG_TREE']
     files = parts = 0
     names = []
@@ -59,7 +116,7 @@ def header(out):
                 files += 1
                 text = open(p, 'rb').read().decode('utf-8', 'surrogateescape')
                 found = [x for x in re.split(r'^(?=diff --git )', text, flags=re.M)[1:]
-                         if x.split('\n', 1)[0].split(' b/', 1)[-1] == HEADER]
+                         if x.split('\n', 1)[0].split(' b/', 1)[-1] == wanted]
                 for x in found:
                     r = subprocess.run(['patch', '-d', src, '-p1', '-F0', '-s', '--no-backup-if-mismatch'],
                                        input=x.encode('utf-8', 'surrogateescape'), stdout=subprocess.PIPE,
@@ -68,17 +125,17 @@ def header(out):
                         sys.exit('PATCH FAILED %s: %s' % (os.path.basename(p), r.stdout.decode(errors='replace')[:300]))
                     parts += 1
                     names.append(os.path.basename(p).split('-')[1])
-        made = os.path.join(src, HEADER)
+        made = os.path.join(src, wanted)
         if not os.path.exists(made):
-            sys.exit('no patch of the recipe makes %s (%d patches read)' % (HEADER, files))
+            sys.exit('no patch of the recipe makes %s (%d patches read)' % (wanted, files))
         open(out, 'wb').write(open(made, 'rb').read())
     print('header: %d parts of %d patches (linux-%s), with -F0' % (parts, files, ', '.join(names)))
 
 
-def mutants(path, outdir):
+def mutants(path, outdir, table=MUTANTS):
     text = open(path, encoding='utf-8').read()
     bad = 0
-    for name, why, old, new in MUTANTS:
+    for name, why, old, new in table:
         n = text.count(old)
         if n != 1:
             print('MUTANT %s: the text to replace is there %d times, not once' % (name, n))
@@ -94,5 +151,9 @@ if __name__ == '__main__':
         header(sys.argv[2])
     elif len(sys.argv) == 4 and sys.argv[1] == 'mutants':
         mutants(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 3 and sys.argv[1] == 'header-common':
+        header(sys.argv[2], HEADER_COMMON)
+    elif len(sys.argv) == 4 and sys.argv[1] == 'mutants-common':
+        mutants(sys.argv[2], sys.argv[3], MUTANTS_COMMON)
     else:
         sys.exit(__doc__)

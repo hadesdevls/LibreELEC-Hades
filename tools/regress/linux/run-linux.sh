@@ -19,8 +19,13 @@
 #           the HDMI type, a converter that does not declare itself, the LSPCON of the board that says it sends HDR
 #           InfoFrames), the lists and the verdict. And the other way: each mutant of pcon_policy.py (a rule taken
 #           out or turned around) built in place of the header, and the test must fail on every one.
+#   pconcommon  what every driver says in the same way of Dolby Vision through a DisplayPort to HDMI converter
+#           (drm_dvbridge_pcon.h: linux-9830 and after), made as pconpolicy makes its header and built with a test
+#           (pcon_common_test.c) of the route to the HDMI sink, the verdict, the list of converters, the 16 bytes of
+#           DVBRIDGE_DV_CONVERTER_ID, the refusals through a converter and the InfoFrame SDP. And the other way: each
+#           mutant of MUTANTS_COMMON in pcon_policy.py, caught by a check.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus; pconpolicy needs only the recipe and a C
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus; pconpolicy and pconcommon need only the recipe and a C
 # compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -64,13 +69,14 @@ stage_dcnhdr10plus() {
   rg_rm "$T" "$S" "$M"
 }
 
-# pcon_run <header> <exe>: the test of the policy built against a header (shims of linux/types.h and linux/string.h), and run
+# pcon_run <header> <exe> [<test>]: the test of the policy (or <test>) built against a header (shims of linux/types.h and
+# linux/string.h, next to <exe>), and run
 pcon_run() {
-  local inc=$RG_W/pcon/inc
+  local inc=${2%/*}/inc
   mkdir -p "$inc/linux" || return 1
   printf '#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\ntypedef uint8_t u8;\ntypedef uint16_t u16;\ntypedef uint32_t u32;\ntypedef uint64_t u64;\n' > "$inc/linux/types.h"
   printf '#include <string.h>\n' > "$inc/linux/string.h"
-  gcc -std=gnu11 -O1 -Wall -Wextra -Werror -I"$inc" "-DPOLICY_H=\"$1\"" -o "$2" "$HERE/pcon_policy_test.c" && "$2"
+  gcc -std=gnu11 -O1 -Wall -Wextra -Werror -I"$inc" "-DPOLICY_H=\"$1\"" -o "$2" "$HERE/${3:-pcon_policy_test.c}" && "$2"
 }
 
 stage_pconpolicy() {
@@ -109,4 +115,41 @@ stage_pconpolicy() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus pconpolicy" "$@"
+stage_pconcommon() {
+  local T=$RG_W/le-common D=$RG_W/pcon-common L m n made total=0 caught=0 missed=
+  local H=$D/drm_dvbridge_pcon.h C=pcon_common_test.c
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item pconcommon FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  rg_fresh "$D" "$D/mutants"
+  L=$RG_W/logs/pconcommon.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/pcon_policy.py" header-common "$H"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/pconcommon-test.log && rg_log "$L" pcon_run "$H" "$D/test" $C
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^pcon common: [0-9]* checks, 0 failed$' "$L"; then
+    rg_item pconcommon PASSED "$(grep -a -m1 '^header:' "$RG_W/logs/pconcommon.log"); $(grep -a -m1 '^pcon common:' "$L")"
+  else
+    rg_item pconcommon FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED|no patch)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant of the header made, and caught by a check of the test (not by its build)
+  L=$RG_W/logs/pconcommon-mutants.log
+  rg_log "$L" $RG_PY "$HERE/pcon_policy.py" mutants-common "$H" "$D/mutants"
+  made=$(grep -a -c '^mutant ' "$L")
+  for m in "$D"/mutants/*.h; do
+    [ -e "$m" ] || continue
+    n=$(basename "$m" .h)
+    total=$((total + 1))
+    if ! pcon_run "$m" "$D/mutants/$n" $C > "$D/mutants/$n.log" 2>&1 && grep -a -q '^FAILED line' "$D/mutants/$n.log"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED line' "$D/mutants/$n.log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n: $(tail -n 1 "$D/mutants/$n.log")" >> "$L"
+    fi
+  done
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$made" -ge 27 ] && [ "$total" = "$made" ] && [ "$caught" = "$total" ]; then
+    rg_item pconcommon.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item pconcommon.mutants FAILED "exit $(rg_exit "$L"); made $made, built $total, caught $caught; not caught:${missed:- none}; $(grep -a '^MUTANT' "$L" | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$D"
+}
+
+rg_main "dcnhdr10plus pconpolicy pconcommon" "$@"

@@ -50,10 +50,10 @@ int main(void)
   CHECK(!intel_dv_pcon_candidate(12, true, 1, true, false)); // eDP
 
   // the route: (LSPCON in the VBT, it is up and says it sends HDR InfoFrames, branch device,
-  // downstream port of the HDMI type, HDMI sink, FRL)
+  // downstream port of the HDMI type, HDMI sink, i915 trains it to FRL)
   CHECK(intel_dv_pcon_route_of(false, false, true, true, true, true, false) == R_BRANCH);
   CHECK(intel_dv_pcon_route_of(false, false, true, false, true, true, false) == R_NONE); // a DP-to-VGA one
-  CHECK(intel_dv_pcon_route_of(false, false, true, true, true, true, true) == R_NONE); // may go to FRL
+  CHECK(intel_dv_pcon_route_of(false, false, true, true, true, true, true) == R_NONE); // i915 trains it to FRL
   CHECK(intel_dv_pcon_route_of(false, false, false, false, true, true, false) == R_HIDDEN); // the cable
   // a DisplayPort display whose one EDID, with the HDMI block, serves its HDMI inputs too: no
   // converter for it without Dolby Vision Standard
