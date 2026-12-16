@@ -10,7 +10,9 @@
 - RefreshOtherOutputs() probes each output other than Kodi's own (CDRMConnector::Refresh(): drmModeGetConnector() by
   the master), compares the reads with OutputsChangedSince(), and marks the decision of the sound to be made again;
 - CDRMUtils::SoundOutputsChanged() takes that mark (DecideSoundAgain()), and DecideSoundOutputs() clears it;
-- the look of CDRMDisplayWatch is owed again where LookAgain() was called.
+- the look of CDRMDisplayWatch is owed again where LookAgain() was called;
+- (issue #61) CDRMUtils::FindCrtc() takes the mode that the console left only where the display lists it
+  (MODELIST::StartsInConsoleMode(), with the comparison of MakeResolutions(), MODELIST::SameResolution()).
 Prints HOTPLUG-SRC PASSED, or a line FAIL: for each thing that is not so.
 """
 import os
@@ -77,6 +79,18 @@ need(re.search(r'if \(m_lookAgain\.exchange\(false[^)]*\)\)\s*pending = true;', 
      'CDRMDisplayWatch does not look at the outputs again after LookAgain()')
 header = read('drm/DRMDisplayWatch.h')
 need(re.search(r'void LookAgain\(\) \{ m_lookAgain\.store\(true', header), 'CDRMDisplayWatch::LookAgain() not found')
+
+# (issue #61) a start in a mode that the display lists
+crtc = body(utils, 'bool CDRMUtils::FindCrtc()')
+listed = crtc.find('!ConsoleModeListed(*m_orig_crtc->GetMode())')
+taken = crtc.find('m_mode = m_orig_crtc->GetMode();')
+need(listed >= 0 and taken > listed, 'FindCrtc() takes the mode the console left without asking whether the display lists it')
+cml = body(utils, 'bool CDRMUtils::ConsoleModeListed(')
+need('MODELIST::StartsInConsoleMode(console, modes,' in cml and 'GetResolutionInfo(&mode)' in cml,
+     'ConsoleModeListed() does not ask MODELIST::StartsInConsoleMode() with the resolutions of the modes')
+mres = body(wsg, 'void CWinSystemGbm::MakeResolutions(')
+need('MODELIST::SameResolution(current, res)' in mres,
+     'MakeResolutions() does not find the desktop resolution by MODELIST::SameResolution()')
 
 for f in fails:
     print('FAIL: ' + f)

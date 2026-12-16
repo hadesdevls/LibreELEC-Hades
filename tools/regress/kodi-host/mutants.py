@@ -282,6 +282,13 @@ MUTANTS = [
     m('modes-screenstays-size', M, [(STAY, '  return screen && chosen && screen->hdisplay == chosen->hdisplay && '
                                            'screen->vdisplay == chosen->vdisplay && screen->vrefresh == chosen->vrefresh;')],
       {'modelist': 683}),
+    # (issue #61) a start in a mode that the display lists (MODELIST::StartsInConsoleMode())
+    m('modes-console-mode-before', M, [('        SameResolution(resolutionOf(listed), consoleResolution))',
+                                           '        (SameResolution(resolutionOf(listed), consoleResolution) || true))')],
+      {'modelist': 7}),
+    m('modes-console-3d-taken', M, [('  if ((console.flags & FLAG_3D_MASK) != 0)\n    return false;', '  if (false)\n    return false;')],
+      {'modelist': 2}),
+    m('modes-sameresolution-no-rate', M, [(' && a.fRefreshRate == b.fRefreshRate &&', ' &&')], {'modelist': 4}),
     m('reslist-retired-dropped', 'xbmc/settings/ResolutionListReplace.h',
       [('  retired.emplace_back(std::move(next));', '  (void)retired;')],
       {'reslist-address': 'exit', 'reslist-thread': 'exit'}),
@@ -2799,6 +2806,10 @@ MUTANTS = [
     m('hotplug-src-sound-not-again', 'xbmc/windowing/gbm/drm/DRMUtils.cpp', [('m_soundGeneration, m_ownOutputsChanged);', 'm_soundGeneration, false);')],
       {'hotplug_src': 1}),
     m('hotplug-src-no-look-again', 'xbmc/windowing/gbm/drm/DRMDisplayWatch.cpp', [('    if (m_lookAgain.exchange(false, std::memory_order_acq_rel))\n      pending = true;\n', '')],
+      {'hotplug_src': 1}),
+    # (issue #61)
+    m('hotplug-src-console-unchecked', 'xbmc/windowing/gbm/drm/DRMUtils.cpp',
+      [('    else if (m_orig_crtc->GetModeValid() && !ConsoleModeListed(*m_orig_crtc->GetMode()))', '    else if (false)')],
       {'hotplug_src': 1}),
     m('kept-hotplug-other-display-same', 'xbmc/windowing/gbm/drm/DRMSoundOutputs.h', [('(read.connected && was->edid != read.edid)', 'false')],
       {'audio-kept': 2}),

@@ -11,6 +11,8 @@
  *    without a 3D layout, from RES_CUSTOM (17) on, its strId the place of its mode; RES_DESKTOP
  *    (16) a copy of the last one whose size, rate and flags are those of the desktop mode;
  *  - CDRMUtils::FindPreferredMode(), at a start without a mode left by the console;
+ *  - CDRMUtils::FindCrtc(): a start in the mode that the console left, only where that mode is
+ *    one of the resolutions (MODELIST::StartsInConsoleMode(), TestStartMode());
  *  - CDisplaySettings::GetStringFromResolution(), GetResolutionFromString() and
  *    FindBestMatchingResolution() (square_error(), the first best from RES_DESKTOP on), and the
  *    choice of CApplication::CreateGUI();
@@ -778,6 +780,98 @@ void TestRandom(int runs)
         "random: KEEP, BY_INDEX and IDENTITY are wrong in some cases");
 }
 
+// ---- the mode a start takes where the console left the output in one (issue #61)
+
+// The fields of RESOLUTION_INFO that MODELIST::SameResolution() compares, as
+// CDRMUtils::GetResolutionInfo() fills them where the size of the interface is not limited
+struct Res
+{
+  int iScreenWidth = 0, iScreenHeight = 0, iWidth = 0, iHeight = 0;
+  float fRefreshRate = 0;
+  unsigned dwFlags = 0;
+};
+
+Res ResOf(const Mode& m)
+{
+  const Info i = InfoOf(m, -1);
+  Res r;
+  r.iScreenWidth = r.iWidth = i.w;
+  r.iScreenHeight = r.iHeight = i.h;
+  r.fRefreshRate = i.refresh;
+  r.dwFlags = i.flags;
+  return r;
+}
+
+// A start of Kodi on an output that the console left on in a mode: FindCrtc() takes that mode where
+// MODELIST::StartsInConsoleMode() says so, else FindPreferredMode() takes the one the display prefers;
+// UpdateResolutions() makes the desktop resolution of the mode taken (Make()). desktopSet: one of the
+// resolutions is the desktop one (else RES_DESKTOP keeps what it holds before any is made: no mode)
+struct Started
+{
+  bool consoleMode = false;
+  int place = -1; // the place of the mode taken where it is FindPreferredMode()'s
+  Info desktop;
+  bool desktopSet = false;
+};
+
+Started StartFrom(const Mode& console, const std::vector<Mode>& modes)
+{
+  Started s;
+  Info current;
+  if (MODELIST::StartsInConsoleMode(console, modes, ResOf))
+  {
+    s.consoleMode = true;
+    current = InfoOf(console, -1);
+  }
+  else
+  {
+    s.place = FindPreferredModeTranscribed(modes);
+    if (s.place >= 0)
+      current = InfoOf(modes[s.place], s.place);
+  }
+  const std::vector<Info> list = Make(modes, current);
+  s.desktop = list[RES_DESKTOP];
+  s.desktopSet = s.desktop.place >= 0;
+  return s;
+}
+
+void TestStartMode()
+{
+  // AR glasses switched to 3D before the PC started (issue #61, Xreal Air 1 on Intel): one mode,
+  // 3840x1200 at 60 Hz (its timing is a model: the reports do not carry that EDID); the console lit
+  // them in 640x480 at 60 Hz (25175 kHz), which they do not list
+  const Mode glasses3D = Pref(M("3840x1200 60 Hz", 296400, 3840, 3888, 3920, 4000, 1200, 1203, 1209, 1235, 60));
+  const Mode vga = M("640x480 60 Hz", 25175, 640, 656, 752, 800, 480, 490, 492, 525, 60, 0);
+  const std::vector<Mode> glasses = {glasses3D};
+  Check(!MODELIST::StartsInConsoleMode(vga, glasses, ResOf),
+        "start: 640x480, which the glasses do not list, is not the mode Kodi starts in");
+  const Started g = StartFrom(vga, glasses);
+  Check(!g.consoleMode && g.place == 0, "start: the glasses, Kodi starts in the mode they prefer");
+  Check(g.desktopSet && g.desktop.w == 3840 && g.desktop.h == 1200,
+        "start: the glasses, the desktop resolution is 3840x1200, one of the resolutions");
+
+  // A TV that the console lit in one of its modes: Kodi starts in it, as before
+  const std::vector<Mode> tv = {Pref(UHD60), UHD5994, UHD50, UHD24, FHD60, FHD5994, FHD50, FHD24, FHD24FP, HD60};
+  Check(MODELIST::StartsInConsoleMode(FHD60, tv, ResOf), "start: 1080p60 of the TV, Kodi starts in it");
+  const Started t = StartFrom(FHD60, tv);
+  Check(t.consoleMode && t.desktopSet && t.desktop.w == 1920 && t.desktop.refresh == InfoOf(FHD60, 4).refresh,
+        "start: 1080p60 of the TV is the desktop resolution");
+  Check(MODELIST::StartsInConsoleMode(FHD24, tv, ResOf),
+        "start: 1080p24 of the TV, listed with its frame packing too, Kodi starts in it");
+  // ... a mode with a 3D layout (a Kodi that ended in 3D) is none of the resolutions
+  Check(!MODELIST::StartsInConsoleMode(FHD24FP, tv, ResOf),
+        "start: 1080p24 frame packing, Kodi starts in the mode the TV prefers");
+  // ... nor a mode of another refresh rate or timing of the same size
+  const std::vector<Mode> sixty = {Pref(UHD60), FHD60, HD60};
+  Check(!MODELIST::StartsInConsoleMode(FHD5994, sixty, ResOf),
+        "start: 1080p59.94 that the display does not list, Kodi starts in the mode it prefers");
+  Check(!MODELIST::StartsInConsoleMode(FHD60RB, sixty, ResOf),
+        "start: 1080p60 of reduced blanking that the display does not list, Kodi starts in the mode it prefers");
+  const Started r = StartFrom(FHD60RB, sixty);
+  Check(!r.consoleMode && r.desktopSet && r.desktop.w == 3840, "start: ... the desktop resolution is the one it prefers");
+  Check(!MODELIST::StartsInConsoleMode(FHD60, std::vector<Mode>(), ResOf), "start: a display with no mode, no console mode");
+}
+
 int main(int argc, char** argv)
 {
   const int runs = argc > 1 ? std::atoi(argv[1]) : 20000;
@@ -786,6 +880,7 @@ int main(int argc, char** argv)
   TestOf();
   TestLinkAssessedAgain();
   TestParts();
+  TestStartMode();
 
   const auto count = [](Policy policy, const char* label)
   {
