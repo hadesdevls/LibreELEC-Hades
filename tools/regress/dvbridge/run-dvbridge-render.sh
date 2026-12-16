@@ -12,7 +12,8 @@
 # stereo3d) and the refreshes that show it again, which draw each view once a picture (stage stereo3drepeat), an
 # 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
 # again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
-# display (stage trims), the black lifted in the pixels of standard output (stage blacklift).
+# display (stage trims), the black lifted in the pixels of standard output (stage blacklift), HDR10 mapped scene by
+# scene and the trades a viewer can ask for (stage dtm).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -34,7 +35,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits trims p5cover blacklift"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits trims p5cover blacklift dtm"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1814,6 +1815,67 @@ stage_reuse() {
     rg_rm "$RG_W/mut/reuse-tunnel" "$O/hs-m"
   else rg_item reuse-tunnel FAILED "the edit or the build: $(tail -n 2 "$O/hs-edit.log" | tr '\n' ' ')"; fi
   rg_rm "$O"
+}
+
+# HDR10 mapped scene by scene, and the trades a viewer can ask for (dtm_test.c; videoscreen.hadeshdr10scenes,
+# hadeshdr10brightness, hadeshdr10highlights, hadeshdr10specks): the PQ chart and the base layer of the profile 8.1
+# picture, each drawn as it is and mapped to SDR at 100 and 203 cd/m2 and to HDR10 at 150 cd/m2 with the static
+# metadata, by its own scene (the scene map of the tree) and with each trade, every pixel against the picture as it is
+# in Delta E ITP; the tone curves of every gain (libplacebo-9100); the brightest of a picture with the specks left out
+# (dvbridge_measured.c). Five mutants, each caught by the check named: a gain where none is asked for, highlight detail
+# where none is asked for, the highlight detail not applied (dvbridge_render.c), the specks never left out
+# (dvbridge_measured.c), the gain not applied after the curve (libplacebo).
+DTM_MUTS="gain-leak:render:mut-dtm-gain-leak.py:with no trade, the pixels well within
+detail-leak:render:mut-dtm-detail-leak.py:detail-low: the picture changed
+detail-ignored:render:mut-dtm-detail-ignored.py:detail-high: the picture changed
+specks-ignored:measured:mut-dtm-specks-ignored.py:specks: the specks left out
+gain-no-exposure:lp:lp-mut-dtm-gain-exposure.py:brighter-1/3: brighter than the one before"
+stage_dtm() {
+  local K L F O v t lp rc ok=0 n=0 name kind edit want tree log pics detail
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  rg_inputs "$LIST" "$IN" > /dev/null || rg_fail "inputs"
+  O=$RG_W/dtm; rg_fresh "$O"
+  # dt <tree> <libplacebo prefix> <tag> <pictures: chart, bl>: built, the curves and the specks, then each picture
+  dt() {
+    local p
+    rg_bridge "$1" "$2" "$F" "$TS/dtm_test.c" "$O/t-$3" || { echo "$3: BUILD FAILED"; tail -n 5 "$O/t-$3.build.log"; return 1; }
+    rg_log "$O/$3-curves.log" nice -n 19 timeout 600 "$O/t-$3" luts
+    rg_log "$O/$3-specks.log" nice -n 19 timeout 600 "$O/t-$3" specks
+    for p in $4; do
+      case $p in
+        chart) rg_log "$O/$3-chart.log" gpu nice -n 19 timeout 2400 "$O/t-$3" "$IN/chart-pq.yuv" 1 4000 0.005 4000 400 p3 ;;
+        bl) rg_log "$O/$3-bl.log" gpu nice -n 19 timeout 2400 "$O/t-$3" "$IN/hdr10bl-96.yuv" 1 1000 0.005 1000 400 p3 ;;
+      esac
+    done
+    rg_rm "$O/t-$3"
+  }
+  dt "$K" "$L" tree "chart bl" > "$O/tree.build" 2>&1
+  for t in curves specks chart bl; do
+    v=$(rg_pass "$O/tree-$t.log" '^PASSED: 0 failed$')
+    case $t in
+      curves) detail=$(grep -a -m1 '^curves:' "$O/tree-$t.log" | cut -c1-200) ;;
+      specks) detail="$(grep -a -c '^ok:' "$O/tree-$t.log") checks" ;;
+      *) detail="$(grep -a -c '^ok:' "$O/tree-$t.log") checks; $(grep -a -E '^R .* (sdr100|hdr150) scene-vs-static' "$O/tree-$t.log" | sed 's/^R [^ ]* //' | cut -c1-120 | tr '\n' ';')" ;;
+    esac
+    rg_item "dtm-$t" "$(rg_say "$v")" "$(rg_rest "$v"): $detail"
+  done
+  while IFS=: read -r -u 3 name kind edit want; do
+    n=$((n + 1)); tree=$K; lp=$L; log=$O/m-$name-bl.log; pics=bl
+    case $kind in
+      render|measured)
+        if ! mutant "dtm-$name" "$TS/$edit" "dvbridge_$kind.c"; then echo "mutant $name: no longer applies"; continue; fi
+        tree=$RG_W/mut/dtm-$name ;;
+      lp)
+        lp=$(lpvar "dtm-$name" "$TS/$edit"); rc=$?
+        [ $rc = 0 ] || { echo "mutant $name: $([ $rc = 3 ] && echo "the edit no longer applies" || echo "libplacebo did not build")"; continue; } ;;
+    esac
+    [ "$kind" = measured ] && { log=$O/m-$name-specks.log; pics=; }
+    dt "$tree" "$lp" "m-$name" "$pics" > "$O/m-$name.build" 2>&1 || { echo "mutant $name: does not build"; continue; }
+    if grep -a -q -F "FAIL: " "$log" && grep -a -F "FAIL: " "$log" | grep -a -q -F "$want"; then ok=$((ok + 1))
+    else echo "mutant $name: not caught by \"$want\" ($(grep -a -c '^FAIL' "$log") failed checks)"; fi
+    rg_rm "$RG_W/mut/dtm-$name" "$RG_W/lp-dtm-$name"
+  done 3<<< "$DTM_MUTS"
+  rg_item dtm-mutants "$([ $ok = $n ] && [ $n = 5 ] && echo PASSED || echo FAILED)" "$ok of $n mutants caught by the check named (a gain where none is asked for; highlight detail where none is asked for; the highlight detail not applied; the specks never left out; the gain not applied after the curve)"
 }
 
 rg_main "$STAGES" "$@"
