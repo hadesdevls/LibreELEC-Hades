@@ -333,6 +333,10 @@
 #             strings); the picture profiles in a file (scopes/profilesio_test.cpp: HadesProfilesFile.h: export,
 #             import with its question and its copy, undo, and the files refused), with their mutants
 #   summary   (2.0) the playback summary for skins: when it is published and emptied, and its keys
+#             (summary/summary_test.cpp: PlaybackSummary.h, with what one look costs), and in the source where it
+#             is looked at (twice a second at most, from memory) and how it is published (the values before their
+#             state, the keys kept when the page closes, the source said only while a video plays)
+#             (summary/summary_src.py), with their mutants
 #   cache     (2.0) the cache of a video read over the network in several places (issue #51): in three places or
 #             more, its memory shared among four zones where two drop at each jump what is asked next
 #             (filecache_test.cpp: CacheStrategy.cpp and CircularCache.cpp driven as CFileCache drives them;
@@ -362,10 +366,6 @@
 #   discimage (2.0) a disc image that an address of the internet led to, opened by the stream factory as one on a
 #             disk: the factory once more with where the address leads, whose own branch of a disc image takes it
 #             (fix/discimage_src_check.py), with its mutants
-#             (summary/summary_test.cpp: PlaybackSummary.h, with what one look costs), and in the source where it
-#             is looked at (twice a second at most, from memory) and how it is published (the values before their
-#             state, the keys kept when the page closes, the source said only while a video plays)
-#             (summary/summary_src.py), with their mutants
 #   converter (2.0) Dolby Vision through a DisplayPort to HDMI converter or a passive dual-mode adaptor (issue #57):
 #             what Automatic, On and Off offer for each verdict of the kernel and each result of the user's test, what
 #             the log and the skins are told, who the converter is (DVBRIDGE_DV_CONVERTER_ID of linux-9830), the tests
