@@ -421,6 +421,8 @@ struct PausePcm : EngineTest
       m_stream->SetResampleMode(1);
     return m_stream.get();
   }
+  // a seek while paused, the sink's first write after the flush that late (ms)
+  void Seeks(const Case& c, double sinkLateMs = 0);
   // pauses of these lengths (ms), each after `between` ms of sound; every one checked
   void Pauses(const Case& c, const std::vector<int>& pauses, int between = 1500)
   {
@@ -655,8 +657,24 @@ TEST_F(PausePcm, LongerThanKeepAlive)
 // seek has it, where the picture is
 TEST_F(PausePcm, SeekWhilePaused)
 {
-  const Case c{"PCM 48 kHz, seek while paused", 48000, 1};
+  Seeks({"PCM 48 kHz, seek while paused", 48000, 1});
+}
+
+// and when the sink's first write after the flush lands 250 ms late (its thread switched out on a
+// loaded host): the sound starts that much later, and the picture follows it. The engine took the
+// output to run from the flush on, as the write began: every reading of the first average took the
+// sound to start at once, the start was handed to the player's clock as in time, and the new place
+// played 216 ms behind the picture (with ThreadSanitizer on a loaded host, 212 ms in a run of the
+// test above).
+TEST_F(PausePcm, SeekWhilePausedWithTheSinkLate)
+{
+  Seeks({"PCM 48 kHz, seek while paused, the sink 250 ms late", 48000, 1}, 250);
+}
+
+void PausePcm::Seeks(const Case& c, double sinkLateMs)
+{
   Fresh(c);
+  Device::Get().lateAfterFlushMs = sinkLateMs;
   HistClock& clock = NewClock();
   clock.Set(10000, false);
   IAEStream* stream = Make(c, clock);
@@ -689,9 +707,39 @@ TEST_F(PausePcm, SeekWhilePaused)
   printf("PCMPAUSE %s: heard with the picture stopped %.2f ms, of the old place after the seek "
          "%.2f ms; the new place starts %.2f ms after the seek, %+.3f ms against the picture\n",
          c.name, heard, oldAfter, firstNew->at - tSeek, err);
+  if (sinkLateMs > 0)
+    EXPECT_GE(firstNew->at - tSeek, sinkLateMs) << "the sink was not late";
   EXPECT_LE(heard, HEARD_MAX_MS);
   EXPECT_EQ(oldAfter, 0.0);
   EXPECT_LE(std::fabs(err), 1.0);
+}
+
+// The figures of the engine around a flush that the sink told (CEngineStats::SinkFlushed()): the
+// device is empty and the output counts as stopped until the device takes a write; the silence that
+// the sink starts to write before the engine resets its own figures stays in the delay; and the
+// output starts when the device holds the write, not when it began.
+TEST(EngineStats, AFlushStopsTheOutputUntilTheDeviceTakesAWrite)
+{
+  ActiveAE::CEngineStats stats;
+  stats.Reset(48000, true);
+  AEDelayStatus device;
+  device.SetDelay(0.2);
+  stats.UpdateSinkDelay(device, 0);
+  std::chrono::steady_clock::time_point startedAt;
+  ASSERT_TRUE(stats.SinkRunning(startedAt));
+  stats.SinkFlushed();
+  EXPECT_FALSE(stats.SinkRunning(startedAt)) << "a flushed device counts as playing";
+  stats.SinkWrites(0.05);
+  stats.Reset(48000, true, true);
+  AEDelayStatus delay;
+  stats.GetDelay(delay);
+  EXPECT_NEAR(delay.GetDelay(), 0.05, 1e-9) << "the silence that the sink writes after the flush";
+  EXPECT_FALSE(stats.SinkRunning(startedAt)) << "the output started as the write began";
+  const auto before = std::chrono::steady_clock::now();
+  device.SetDelay(0.05);
+  stats.UpdateSinkDelay(device, 0);
+  EXPECT_TRUE(stats.SinkRunning(startedAt)) << "the device holds the write";
+  EXPECT_TRUE(startedAt >= before) << "started before the write landed";
 }
 
 // a stop while paused: what was kept is let go, and nothing of it plays

@@ -69,7 +69,9 @@ struct SeekRaw : EngineTest
     CServiceBroker::GetSettingsComponent()->GetSettings()->SetInt(
         CSettings::SETTING_AUDIOOUTPUT_STREAMSILENCE, keepAliveMinutes);
     SetUp();
+    m_keepAlive = keepAliveMinutes;
   }
+  int m_keepAlive = 0;
   void TearDown() override
   {
     EngineTest::TearDown();
@@ -140,10 +142,37 @@ struct SeekRaw : EngineTest
     pts = Feed(f, 0x55, pts, 1000);
 
     // the seek
+    Device& d = Device::Get();
+    int flushes;
+    {
+      std::lock_guard<std::mutex> l(d.lock);
+      flushes = d.flushes;
+    }
     const double seekAt = NowMs();
     clock.Run(false);
     m_stream->Flush();
     m_stream->Pause();
+    // With the device kept alive, the demuxer takes at least as long as the sink takes to write once after the
+    // flush (a period, 50 ms here; a seek of the demuxer takes longer), so that what the sink sends while the
+    // stream waits is in what the receiver gets whatever the load of the host. Fed at once, on a loaded host the
+    // sink had written nothing before the new place came: no pause burst between the two places, the new one
+    // right after the old one, as it may be.
+    if (m_keepAlive > 0)
+    {
+      bool wrote = false;
+      for (const double end = NowMs() + 2000; !wrote && NowMs() < end;)
+      {
+        {
+          std::lock_guard<std::mutex> l(d.lock);
+          wrote = d.flushes > flushes &&
+                  std::any_of(d.pieces.begin(), d.pieces.end(),
+                              [&](const Piece& p) { return p.writtenAt >= d.flushedAt; });
+        }
+        if (!wrote)
+          std::this_thread::sleep_for(1ms);
+      }
+      ASSERT_TRUE(wrote) << "the sink wrote nothing after the seek, with the device kept alive";
+    }
     std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(refillMs));
     const uint32_t firstOfPlace = m_next;
     pts = Feed(f, 0x66, 60000, -1);
@@ -173,8 +202,24 @@ struct SeekRaw : EngineTest
     EXPECT_LT(pieces[firstNew].playsAt - seekAt, 1500) << "the new place is heard too late";
 
     // from the end of the sound before the seek to the first frame after it: once there are pause bursts (the
-    // stream streams again), nothing but pause bursts, and pause bursts right before the frame
-    double zerosMs = 0, zerosAfterBurstsMs = 0, burstsMs = 0;
+    // stream streams again), nothing but pause bursts, and pause bursts right before the frame. A pause shorter
+    // than one repetition period of IEC 61937 goes out as that many frames of zeros, which the standard allows
+    // between bursts (CAEPackIEC61937::PackPause()): no gap that a receiver takes for the end of the stream, and
+    // counted apart (seen once in 12 runs on the simulated device: 2 frames of TrueHD, 10 us, right before the
+    // first frame of the new place).
+    const size_t period = f.type == CAEStreamInfo::STREAM_TYPE_TRUEHD || f.type == CAEStreamInfo::STREAM_TYPE_EAC3 ? 4 : 3;
+    const auto isBurst = [&](size_t i)
+    {
+      const Kind k = KindOf(pieces[i]);
+      return k == Kind::PAUSE || k == Kind::OLD || k == Kind::NEW;
+    };
+    const auto isStuffing = [&](size_t i)
+    {
+      return KindOf(pieces[i]) == Kind::ZEROS && pieces[i].frameSize > 0 &&
+             pieces[i].data.size() / pieces[i].frameSize < period && i > 0 && i + 1 < pieces.size() &&
+             isBurst(i - 1) && isBurst(i + 1);
+    };
+    double zerosMs = 0, zerosAfterBurstsMs = 0, burstsMs = 0, stuffingMs = 0;
     for (size_t i = 0; i < firstNew; ++i)
     {
       if (pieces[i].playsAt + pieces[i].ms <= oldEnd)
@@ -182,6 +227,8 @@ struct SeekRaw : EngineTest
       const Kind k = KindOf(pieces[i]);
       if (k == Kind::PAUSE)
         burstsMs += pieces[i].ms;
+      else if (isStuffing(i))
+        stuffingMs += pieces[i].ms;
       else if (k == Kind::ZEROS)
       {
         zerosMs += pieces[i].ms;
@@ -207,12 +254,16 @@ struct SeekRaw : EngineTest
            "%.1f ms after the seek, from its packet %u, %+.2f ms against the clock\n",
            f.name, refillMs, zerosMs, burstsMs, zerosAfterBurstsMs, pieces[firstNew].playsAt - seekAt, firstHeard,
            firstErrMs);
+    if (stuffingMs > 0)
+      printf("SEEKRAW %s: %.4f ms of zeros shorter than a period of IEC 61937 between bursts\n", f.name, stuffingMs);
     EXPECT_GT(burstsMs, 0.0) << "no pause burst before the sound of the new place";
     EXPECT_EQ(0.0, zerosMs) << "zeros between the sound before the seek and the sound after it";
     EXPECT_EQ(0.0, zerosAfterBurstsMs) << "zeros after the pause bursts of the stream";
     ASSERT_GT(firstNew, 0u);
-    EXPECT_EQ(Kind::PAUSE, KindOf(pieces[firstNew - 1]))
-        << "the frame of the new place comes after zeros";
+    size_t before = firstNew - 1;
+    while (before > 0 && isStuffing(before))
+      --before;
+    EXPECT_EQ(Kind::PAUSE, KindOf(pieces[before])) << "the frame of the new place comes after zeros";
     m_stream.reset();
   }
 

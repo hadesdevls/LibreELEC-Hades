@@ -2613,6 +2613,23 @@ MUTANTS = [
     m('audio-pcm-waits-in-the-write', AAS,
       [('    if (keeps && !WaitForRoom(maxFrames, own))', '    if (false)')],
       {'audio-pause_pcm': '-'}),
+    # (2.0: a device that the sink emptied at a flush counts as stopped until it takes a write, and an output starts
+    # when the device takes the write, not when the sink starts it, CEngineStats::SinkFlushed(); each mutant puts
+    # back one part: the flush no stop, the start at the write, the engine's reset dropping the silence that the sink
+    # began to write after its flush, the sink not telling the flush. PausePcm.SeekWhilePausedWithTheSinkLate (the
+    # sound 216 ms behind the picture) and EngineStats.AFlushStopsTheOutputUntilTheDeviceTakesAWrite)
+    m('audio-flush-not-a-stop', AAE,
+      [('  m_sinkStopped = true;\n  m_sinkPrimes = 0.0;\n}\n\nvoid CEngineStats::SinkStarts()',
+        '  m_sinkPrimes = 0.0;\n}\n\nvoid CEngineStats::SinkStarts()')],
+      {'audio-pause_pcm': '-'}),
+    m('audio-output-starts-as-the-sink-writes', AAE,
+      [('  // (a stopped output starts when the device takes the write, SinkStarts(); the silence that it\n'
+        '  // was to put first is this write)\n  m_sinkPrimes = 0.0;', '  SinkStarts();')],
+      {'audio-pause_pcm': '-'}),
+    m('audio-flush-reset-drops-the-sink-write', AAE, [('  if (!sinkFlushed)\n  {', '  {')],
+      {'audio-pause_pcm': '-'}),
+    m('audio-flush-not-told-by-the-sink', AAS, [('            if (m_stats)\n              m_stats->SinkFlushed();\n', '')],
+      {'audio-pause_pcm': '-'}),
     # (CoreELEC M4: while the stream is paused for the speed, a timeout of the audio thread outputs nothing;
     # put back, the thread waits in AddPackets() up to its delay and 2 s more, deaf to the resume)
     m('vpaudio-output-while-paused-before', 'xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp',

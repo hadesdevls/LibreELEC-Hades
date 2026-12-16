@@ -67,6 +67,10 @@ struct Device
   std::atomic<double> stepMs{0}; // the position it reports moves in steps of this
   std::atomic<double> hiddenMs{0}; // and it plays this much later than it says
   std::atomic<int> failWrites{0};
+  // its first write after a flush lands this much later (ms): the sink's thread switched out on a
+  // loaded host
+  std::atomic<double> lateAfterFlushMs{0};
+  std::atomic<bool> lateNext{false};
   // it gives back what it has not played (as ALSA), but the newest keepMs it holds
   std::atomic<bool> takeBack{true};
   std::atomic<double> keepMs{1.0};
@@ -81,6 +85,7 @@ struct Device
   std::string device; // the name it was last opened with
   std::vector<std::string> asked; // the name of each open that succeeded
   double endsAt = 0; // when what it was given has played
+  double flushedAt = 0; // when it was last flushed
   std::vector<Piece> pieces;
 
   static Device& Get()
@@ -171,6 +176,8 @@ public:
       return 0;
     }
     const double ms = frames * 1000.0 / m_format.m_sampleRate;
+    if (d.lateNext.exchange(false))
+      std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(d.lateAfterFlushMs.load()));
     // waits for room
     for (;;)
     {
@@ -256,7 +263,9 @@ public:
     Device& d = Device::Get();
     std::lock_guard<std::mutex> l(d.lock);
     d.flushes++;
+    d.lateNext = d.lateAfterFlushMs > 0;
     const double now = NowMs();
+    d.flushedAt = now;
     // what had not played never plays
     while (!d.pieces.empty() && d.pieces.back().playsAt >= now)
       d.pieces.pop_back();
@@ -349,6 +358,7 @@ protected:
       d.pieces.clear();
       d.opens = d.tries = d.flushes = d.takenBack = 0;
       d.endsAt = 0;
+      d.flushedAt = 0;
       d.asked.clear();
     }
     d.renames = false;
@@ -360,6 +370,8 @@ protected:
     d.stepMs = 0;
     d.hiddenMs = 0;
     d.failWrites = 0;
+    d.lateAfterFlushMs = 0;
+    d.lateNext = false;
     d.takeBack = true;
     d.keepMs = 1.0;
     d.hdmi = m_hdmi;
