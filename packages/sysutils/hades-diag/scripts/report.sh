@@ -44,8 +44,9 @@ CREATELOG=/usr/bin/createlog
 ZIP=/usr/bin/simple_zip.py
 # (what a report takes of the folders of the starts that the diagnostics saved, in KiB, the newest first)
 SAVED_MAX=16384
-# (the filter that a folder of a start went through: FILTERED of folder.sh)
-FILTERED=4
+# (the filter that a folder of a start went through: FILTERED, read from folder.sh, where it is set once for every
+# script that writes those folders or reads them)
+. $L/folder.sh
 UNIT=hades-share-log.service
 NOTE=filtered-log-in-progress.txt
 KODI_TEMP=/storage/.kodi/temp

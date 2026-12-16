@@ -26,8 +26,9 @@
 # is read back from the drive is not what was written; 14 it cannot be written; 15 the boot partition, or the
 # drive, was busy for too long; 16 not enough free memory; 2 not a command of this script.
 D=/flash/hades-diag
-# (the filter that a folder went through, as its file .filtered says it: the FILTERED of folder.sh)
-FILTERED=5
+# (the filter that a folder went through, as its file .filtered says it: FILTERED, read from folder.sh, where it is set
+# once for every script that writes those folders or reads them)
+. /usr/lib/hades-diag/folder.sh
 MOUNTS=/proc/mounts
 LOGS=/storage/logfiles
 BLOCK=/sys/class/block

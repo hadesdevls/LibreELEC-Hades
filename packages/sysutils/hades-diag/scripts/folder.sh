@@ -3,8 +3,8 @@
 # Copyright (C) 2026-present Hades
 #
 # Hades diagnostics: the folders of the starts, hades-diag/start-N on the boot partition: how they are numbered
-# and whose they are. Read by start.sh, collect.sh, watch-dv.sh and shutdown.sh (D is /flash/hades-diag in all of
-# them, and installer.sh). Nothing of it runs by itself.
+# and whose they are. Read by start.sh, collect.sh, watch-dv.sh, shutdown.sh, output-check.sh, report.sh and to-usb.sh
+# (D is /flash/hades-diag in all of them, and installer.sh). Nothing of it runs by itself.
 # The number of a start goes on from the start before it, also where the folders of the starts are gone: an update
 # of the system that did not keep them, a new image written to the drive, folders deleted by hand. The last number
 # is kept in /storage/.cache/hades-diag/last-start, which an update keeps, and a start is one more than it or than
@@ -26,8 +26,9 @@ FM=/run/hades-diag-mark
 # nodename, and as a word anywhere where it is a name of its own; 5: with the credentials in the files that go through
 # the identifiers only (a password on the kernel's command line), the share of a drive in the configuration of Samba
 # by where its path leads, and the parts of a DisplayID block that cannot be read for sure. An empty file, or an
-# earlier number, is of a filter before them: collect.sh puts such a folder through the filter again, and to-usb.sh
-# leaves it out until then (it has FILTERED of its own: it does not read this file).
+# earlier number, is of a filter before them: collect.sh puts such a folder through the filter again, and report.sh and
+# to-usb.sh leave it out until then. It is set here only: the scripts that write the folders and the two that read
+# them (report.sh, to-usb.sh) all read it from this file.
 FILTERED=5
 
 # The folders of the starts that are here, "<number> <name>" a line, by their numbers (start-07 is start 7)
