@@ -299,6 +299,9 @@ stage_settings() {
     "a copy where the category Projector comes before HDR"
   st_mutant unmapped-category xbmc/settings/dialogs/GUIDialogSettingsBase.cpp "t = t.replace('if ((labelId >= 63700 && labelId <= 63707) ||', 'if ((labelId >= 63700 && labelId <= 63699) ||', 1)" \
     "a copy where the names and help of the categories Dolby Vision, HDR, Projector and Picture calibration are not mapped to Estuary"
+  # (2.0: the strings of Hades from 64000 on; those of Dolby Vision mapped to a display, 64100 to 64199)
+  st_mutant unmapped-2.0 xbmc/settings/dialogs/GUIDialogSettingsBase.cpp "t = t.replace('if (labelId >= 64100 && labelId <= 64199)', 'if (labelId >= 64100 && labelId <= 64099)', 1)" \
+    "a copy where the strings of the curve, the black lift and brighter than mastered of Dolby Vision are not mapped to Estuary"
   cat > "$RG_W/override-old-place.xml" <<'XML'
 <?xml version="1.0" encoding="utf-8" ?>
 <settings version="1">

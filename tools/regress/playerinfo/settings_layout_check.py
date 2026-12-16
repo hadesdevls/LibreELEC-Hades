@@ -15,7 +15,8 @@
 #    is in the section, category and group that the file names, which is where Kodi looks for it;
 #  - the heading and help strings of the layout are in the core strings, mirrored in Estuary's en_gb, translated in
 #    es_es, es_ar and es_mx, and mapped to Estuary by GUIDialogSettingsBase::GetLocalizedString();
-#  - and so is every string of Hades (59000 to 63999; 1.3 added 63700 and up) that a settings file of the tree uses as a
+#  - and so is every string of Hades (59000 to 64999; 1.3 added 63700 and up, 2.0 64000 and up) that a settings file
+#    of the tree uses as a
 #    label, a help, the
 #    label of an option or a format: a string without that mapping is shown in English in Spanish, as
 #    GetLocalizedString() takes it from the core strings alone (the options of the upscalers 62082 and 62083, 1.2).
@@ -247,7 +248,7 @@ for f in sorted((tree / 'system/settings').glob('*.xml')):
     t = f.read_text(encoding='utf-8')
     used.update(int(x) for x in re.findall(r'(?:label|help)="(\d+)"', t))
     used.update(int(x) for x in re.findall(r'<formatlabel>(\d+)</formatlabel>', t))
-hades = sorted(i for i in used if 59000 <= i < 64000)
+hades = sorted(i for i in used if 59000 <= i < 65000)
 unmapped = [i for i in hades if i not in mapped]
 check(not unmapped, f'every string of Hades that a settings file uses is mapped to Estuary by GetLocalizedString() '
                     f'({len(hades)} strings){": not #" + ", #".join(map(str, unmapped)) if unmapped else ""}')
