@@ -2952,7 +2952,7 @@ MUTANTS = [
       [('  const bool measured = overlayFree && !still && !upscaling;\n',
         '  const bool measured = overlayFree && !still;\n')], {'upscaledv_src': 1}),
     # (2.0) Dolby Vision that counts as animation: every upscaler taken for Dolby Vision taken for it too, converted
-    # and native; the upscalers for Dolby Vision animation those for Dolby Vision
+    # and native; the upscalers for Dolby Vision animation (none) those for Dolby Vision
     m('upscaledv-animation-any', 'xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp',
       [('  else if (WantsDVConversion(picture) &&\n           KODI::UPSCALER::PlayingAnimation()',
         '  else if (WantsDVConversion(picture) && false &&\n           KODI::UPSCALER::PlayingAnimation()')],
@@ -2962,7 +2962,7 @@ MUTANTS = [
         '  else if (false && KODI::UPSCALER::PlayingAnimation().load(std::memory_order_relaxed) &&\n')],
       {'upscaledv_src': 1}),
     m('upscaledv-animation-set', 'tools/dvbridge/dvbridge_upscale.h',
-      [('    return method == DVBRIDGE_UPSCALE_FSRCNNX16;\n', '    return dvbridge_upscale_for_dolby_vision(method);\n')],
+      [('    (void)method;\n    return false;\n', '    return dvbridge_upscale_for_dolby_vision(method);\n')],
       {'upscaledv_src': 1}),
     # (2.0) a change of the upscaler settings while a video goes out natively: the renderer configured again for it
     # (the native output ended and begun again), never handed over, not kept from Configure(), compared with the
