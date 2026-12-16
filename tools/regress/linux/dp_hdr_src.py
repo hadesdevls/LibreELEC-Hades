@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
-"""HDR over DisplayPort SST on i915 and amdgpu: the HDR10 depth guard there (linux-9881, 9882); see run-linux.sh.
-The guard itself, and its answer, are those of HDMI (drm_dvbridge_hdr.h, drm_dvbridge_refused.h); this is where the
-drivers run it over DisplayPort, what it refuses, what it answers and where it is attached.
+"""HDR over DisplayPort SST on i915 and amdgpu: the HDR10 depth guard there (linux-9881, 9882), and the colour of
+YCbCr over DisplayPort on i915 (the colorimetry of the VSC SDP and the matrix, linux-9883); see run-linux.sh. The
+guard and its answer are those of HDMI (drm_dvbridge_hdr.h, drm_dvbridge_refused.h); this is where the drivers run
+them over DisplayPort, what they look at, what they refuse, and on which connectors.
 
 dp_hdr_src.py patch <source>              what the patches of the recipe in $RG_TREE change in the files below, in the
                                           order of scripts/unpack, with -F0
@@ -20,14 +21,15 @@ import sys
 
 I915 = 'drivers/gpu/drm/i915/display/'
 AMD = 'drivers/gpu/drm/amd/display/amdgpu_dm/'
-FILES = (I915 + 'intel_dp.c', AMD + 'amdgpu_dm_dvbridge_refused.c', AMD + 'amdgpu_dm_connector.c',
-         AMD + 'amdgpu_dm.c')
+FILES = (I915 + 'intel_dp.c', I915 + 'intel_color.c', AMD + 'amdgpu_dm_dvbridge_refused.c',
+         AMD + 'amdgpu_dm_connector.c', AMD + 'amdgpu_dm.c')
 # (those that scripts/unpack takes for Generic, as dcn_packets.py)
 DIRS = ('packages/linux/patches', 'packages/linux/patches/x86', 'packages/linux/patches/default',
         'projects/Generic/patches/linux', 'projects/Generic/patches/linux/x86', 'projects/Generic/patches/linux/default')
 
 DP = I915 + 'intel_dp.c'
-REF = AMD + 'amdgpu_dm_dvbridge_refused.c'
+COL = I915 + 'intel_color.c'
+REF =AMD + 'amdgpu_dm_dvbridge_refused.c'
 CON = AMD + 'amdgpu_dm_connector.c'
 DM = AMD + 'amdgpu_dm.c'
 
@@ -109,6 +111,17 @@ RULES = (
       r'if \(link->dpcd_caps\.dongle_type == DISPLAY_DONGLE_DP_HDMI_CONVERTER && len < size\)')),
     ('amd-runs', DM, 'amdgpu_dm_atomic_check',
      (r'ret = amdgpu_dm_hdr10_guard_check\(state\);',)),
+    # i915 (linux-9883): the colour of YCbCr over DisplayPort, BT.2020 Y'C'bC'r told for BT2020_RGB, and made with
+    # that matrix
+    ('i915-vsc-ycc', DP, 'intel_dp_compute_vsc_colorimetry',
+     (r'case DRM_MODE_COLORIMETRY_BT2020_RGB:\s*vsc->colorimetry = crtc_state->output_format == '
+      r'INTEL_OUTPUT_FORMAT_RGB \?\s*DP_COLORIMETRY_BT2020_RGB : DP_COLORIMETRY_BT2020_YCC;\s*break;',)),
+    ('i915-csc-2020', COL, 'intel_csc_rgb_to_ycbcr',
+     (r'avi->extended_colorimetry == HDMI_EXTENDED_COLORIMETRY_BT2020\)\s*return &ilk_csc_matrix_rgb_to_ycbcr_bt2020;',
+      r'if \(crtc_state->infoframes\.enable & intel_hdmi_infoframe_enable\(DP_SDP_VSC\) &&\s*'
+      r'vsc->pixelformat != DP_PIXELFORMAT_RGB &&\s*vsc->colorimetry == DP_COLORIMETRY_BT2020_YCC\)\s*'
+      r'return &ilk_csc_matrix_rgb_to_ycbcr_bt2020;',
+      r'return &ilk_csc_matrix_rgb_to_ycbcr;')),
 )
 
 # Each one the drivers as they must not be (one regular expression that must match exactly once in its file, and what
@@ -160,6 +173,13 @@ MUTANTS = (
      r'if \(dc_is_dp_signal\(stream->signal\)\) \{\n(\t+)len = dvbridge_dp_link_detail\(',
      r'if (0) {\n\1len = dvbridge_dp_link_detail('),
     ('amddetail8', REF, r'deep\.display_color_depth = COLOR_DEPTH_101010;', 'deep.display_color_depth = COLOR_DEPTH_888;'),
+    # the colour of YCbCr over DisplayPort on i915 (linux-9883)
+    ('vsccl', DP, r'DP_COLORIMETRY_BT2020_RGB : DP_COLORIMETRY_BT2020_YCC;',
+     'DP_COLORIMETRY_BT2020_RGB : DP_COLORIMETRY_BT2020_RGB;'),
+    ('csc709', COL,
+     r'\tif \(crtc_state->infoframes\.enable & intel_hdmi_infoframe_enable\(DP_SDP_VSC\) &&\n[^\n]*\n[^\n]*\n'
+     r'\t\treturn &ilk_csc_matrix_rgb_to_ycbcr_bt2020;\n', ''),
+    ('cscrgb', COL, r'vsc->pixelformat != DP_PIXELFORMAT_RGB &&\n\t+ *', ''),
 )
 
 

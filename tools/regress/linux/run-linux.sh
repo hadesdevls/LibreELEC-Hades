@@ -30,12 +30,13 @@
 #           lspcon_ls_src.py on them: where the driver switches the chip and reads each switch back, what it does when
 #           a switch or a detection finds something wrong, and what keeps away from the chip's native AUX while it is
 #           in that mode. And the other way: each mutant of lspcon_ls_src.py made in them, caught by a rule.
-#   dphdr   HDR over DisplayPort SST on i915 and amdgpu (linux-9881, 9882): the files of the drivers that run the HDR10
-#           depth guard over DisplayPort, unpacked from the archive of the recipe with what every patch of the recipe
-#           changes in them (in the order of scripts/unpack, with -F0), and the rules of dp_hdr_src.py on them: where
-#           the guard runs on the configuration as computed, what it refuses (fewer than 10 bits per component with
-#           HDR10 metadata, nothing else), what it answers in DVBRIDGE_LINK_FORMAT, and on which connectors it is
-#           attached, once. And the other way: each mutant of dp_hdr_src.py made in them, caught by a rule.
+#   dphdr   HDR over DisplayPort SST on i915 and amdgpu (linux-9881 to 9883): the files of the drivers that run the HDR10
+#           depth guard over DisplayPort and make YCbCr there, unpacked from the archive of the recipe with what every
+#           patch of the recipe changes in them (in the order of scripts/unpack, with -F0), and the rules of
+#           dp_hdr_src.py on them: where the guard runs on the configuration as computed, what it refuses (fewer than
+#           10 bits per component with HDR10 metadata, nothing else), what it answers in DVBRIDGE_LINK_FORMAT, and on
+#           which connectors it is attached, once; and the colorimetry and the matrix of BT.2020 YCbCr over
+#           DisplayPort on i915. And the other way: each mutant of dp_hdr_src.py made in them, caught by a rule.
 #   dcetunnel  Dolby Vision on AMD DCE 11.2 and 12 (the byte tunnel of linux-9969, 9970, 9888, 9889, 9280 and 9281): the
 #           display core of the source, with what every patch of the recipe changes in drivers/gpu/drm/amd and
 #           include/linux/hdmi.h (in the order of scripts/unpack and with -F0), built on the host over a fake register
@@ -246,7 +247,8 @@ stage_dphdr() {
   # (the patterns are for tar, not for the shell; amdgpu_dm_dvbridge_refused.c is made by the patches)
   set -f
   tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_dp.c' \
-    '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c' '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c'
+    '*/drivers/gpu/drm/i915/display/intel_color.c' '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c' \
+    '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c'
   x=$?
   set +f
   [ $x = 0 ] || { rg_item dphdr FAILED "unpack $tb"; return 1; }
@@ -274,7 +276,7 @@ stage_dphdr() {
       echo "NOT CAUGHT $n (exit $x): $(grep -a -m1 '^MUTANT' "$RG_W/tmp/dphdr-$n.log") $(tail -n 1 "$RG_W/tmp/dphdr-$n.log")" >> "$L"
     fi
   done
-  if [ "$total" -ge 21 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+  if [ "$total" -ge 24 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
     rg_item dphdr.mutants PASSED "$caught of $total mutants caught by a rule: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item dphdr.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"

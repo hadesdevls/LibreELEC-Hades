@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:01:01 +0000
+Subject: [PATCH] drm/i915/dp: BT.2020 YCbCr over DisplayPort, in the VSC SDP
+ and the pipe
+
+With the Colorspace BT2020_RGB and a YCbCr output over DisplayPort (a
+mode that the sink takes in YCbCr 4:2:0 only, or HDR in 4:2:0 through a
+converter, linux-9885), i915 told the sink BT.2020 RGB in the VSC SDP,
+and made the YCbCr with the BT.709 matrix: the pipe used the BT.2020 one
+only where the HDMI AVI InfoFrame says BT.2020. With a YCbCr pixel
+encoding, the value of BT.2020 RGB says BT.2020 constant luminance
+(DP 1.4a, Table 2-120), which nothing sends.
+
+- The VSC SDP says BT.2020 Y'C'bC'r for a YCbCr output with BT2020_RGB,
+  and BT.2020 RGB for an RGB one, as before.
+- The pipe makes YCbCr with the BT.2020 matrix where the VSC SDP says
+  BT.2020 Y'C'bC'r for a YCbCr pixel encoding, as it does over HDMI.
+
+An RGB output does not change. Built with W=1, no warnings. Checked in
+the source, with a mutant for each of the two.
+---
+ drivers/gpu/drm/i915/display/intel_color.c | 8 +++++++-
+ drivers/gpu/drm/i915/display/intel_dp.c    | 9 ++++++++-
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_color.c b/drivers/gpu/drm/i915/display/intel_color.c
+index 1c6ca3f..44b8cb7 100644
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -211,17 +211,23 @@ static const struct intel_csc_matrix ilk_csc_matrix_rgb_to_ycbcr_bt2020 = {
+  * CRTC tells the sink BT.2020 (Y'CbCr, the colorimetry of the Colorspace property BT2020_RGB and
+  * BT2020_YCC), so that the sink decodes it with the matrix it was made with; BT.709 otherwise, as
+  * before (the default colorimetry of an HD mode). Called from the colour check, after the
+- * encoder has computed the InfoFrame.
++ * encoder has computed the InfoFrame. (Hades: and over DisplayPort, where the VSC SDP tells the
++ * sink BT.2020 Y'C'bC'r for a YCbCr pixel encoding: intel_dp_compute_vsc_colorimetry().)
+  */
+ static const struct intel_csc_matrix *
+ intel_csc_rgb_to_ycbcr(const struct intel_crtc_state *crtc_state)
+ {
+ 	const struct hdmi_avi_infoframe *avi = &crtc_state->infoframes.avi.avi;
++	const struct drm_dp_vsc_sdp *vsc = &crtc_state->infoframes.vsc;
+ 
+ 	if (crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(HDMI_INFOFRAME_TYPE_AVI) &&
+ 	    avi->colorimetry == HDMI_COLORIMETRY_EXTENDED &&
+ 	    avi->extended_colorimetry == HDMI_EXTENDED_COLORIMETRY_BT2020)
+ 		return &ilk_csc_matrix_rgb_to_ycbcr_bt2020;
++	if (crtc_state->infoframes.enable & intel_hdmi_infoframe_enable(DP_SDP_VSC) &&
++	    vsc->pixelformat != DP_PIXELFORMAT_RGB &&
++	    vsc->colorimetry == DP_COLORIMETRY_BT2020_YCC)
++		return &ilk_csc_matrix_rgb_to_ycbcr_bt2020;
+ 	return &ilk_csc_matrix_rgb_to_ycbcr;
+ }
+ 
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 6fe6357..3196c76 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3068,7 +3068,14 @@ static void intel_dp_compute_vsc_colorimetry(const struct intel_crtc_state *crtc
+ 		vsc->colorimetry = DP_COLORIMETRY_BT2020_CYCC;
+ 		break;
+ 	case DRM_MODE_COLORIMETRY_BT2020_RGB:
+-		vsc->colorimetry = DP_COLORIMETRY_BT2020_RGB;
++		/*
++		 * Hades: BT.2020 Y'C'bC'r where the output is YCbCr, which the pipe makes from
++		 * BT.2020 RGB with the BT.2020 matrix (intel_csc_rgb_to_ycbcr()): with a YCbCr
++		 * pixel encoding, the value of BT.2020 RGB says constant luminance (DP 1.4a,
++		 * Table 2-120)
++		 */
++		vsc->colorimetry = crtc_state->output_format == INTEL_OUTPUT_FORMAT_RGB ?
++				   DP_COLORIMETRY_BT2020_RGB : DP_COLORIMETRY_BT2020_YCC;
+ 		break;
+ 	case DRM_MODE_COLORIMETRY_BT2020_YCC:
+ 		vsc->colorimetry = DP_COLORIMETRY_BT2020_YCC;
