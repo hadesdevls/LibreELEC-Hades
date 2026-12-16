@@ -2157,6 +2157,7 @@ namespace Hades.Installer
                     CaptureIn(Path.Combine(directory, language + set.Name), image);
                 }
             }
+            ImageFile.Release(); // a window may still hold the last image it was given
             foreach (string f in new[] { captureSecureImage.Path, captureSecureImage.Path + ".sha256" }) File.Delete(f);
             captureFailures += Fits(directory);
             return captureFailures;
@@ -2329,6 +2330,7 @@ namespace Hades.Installer
                              form.DiagnosticsText == L.T("Save diagnostics there (this image always does)");
                     Save(form, Path.Combine(directory, "12-image-always-on.png"));
                 }
+                ImageFile.Release(); // the window held the image it was given (ImageFile)
                 File.Delete(on);
                 File.Delete(on + ".sha256");
             }

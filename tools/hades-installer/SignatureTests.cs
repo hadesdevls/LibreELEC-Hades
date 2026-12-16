@@ -340,6 +340,7 @@ namespace Hades.Installer
             finally
             {
                 Release.TestKeys = null;
+                ImageFile.Release(); // the window held the image it was given (ImageFile)
                 Directory.Delete(dir, true);
             }
             using (ConfirmForm ask = MainForm.AskUnsigned("LibreELEC-Hades-my-build.img.gz", OriginCheck.Of(Origin.NotSigned, Found.NoSignature, ""), false))

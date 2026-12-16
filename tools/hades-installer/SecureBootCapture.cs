@@ -35,6 +35,7 @@ namespace Hades.Installer
                 texted = form.SecureText == L.T("Start with Secure Boot (this image cannot: a more recent one is needed)");
                 Save(form, Path.Combine(directory, "20-secure-image-cannot.png"));
             }
+            ImageFile.Release(); // the window held the image it was given (ImageFile)
             File.Delete(without);
             File.Delete(without + ".sha256");
             string path = captureSecureImage.Path;
