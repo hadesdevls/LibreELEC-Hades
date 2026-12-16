@@ -2912,6 +2912,16 @@ hades_update_folder() {
   return 1
 }
 
+# Hades: KERNEL and SYSTEM, with their .md5 files, taken from the archive that was just unpacked into the update folder,
+# where the next steps read them: the ones there from before are removed first, and a move that fails stops the update,
+# so that only what this archive brought is checked, signed for Secure Boot and written (a file left there before, kept
+# by a move that failed, is not from the archive that was proven or approved). 1: not taken.
+hades_update_take() {
+  rm -f "$UPDATE_DIR/$UPDATE_KERNEL" "$UPDATE_DIR/$UPDATE_KERNEL.md5" "$UPDATE_DIR/$UPDATE_SYSTEM" \
+    "$UPDATE_DIR/$UPDATE_SYSTEM.md5" >/dev/null 2>&1 &&
+    mv $UPDATE_DIR/.tmp/*/target/* $UPDATE_DIR >/dev/null 2>&1
+}
+
 check_update() {
   progress "Checking for updates"
   UPDATE_TAR=$(ls -1 "$UPDATE_DIR"/*.tar 2>/dev/null | head -n 1)
@@ -2989,8 +2999,15 @@ check_update() {
     StartProgress spinner "Extracting contents of archive... "
       tar -xf "$UPDATE_TAR" -C $UPDATE_DIR/.tmp 1>/dev/null 2>/tmp/tarresult.txt || TARRESULT="1"
 
-    if [ "${TARRESULT}" -eq "0" ]; then
-      mv $UPDATE_DIR/.tmp/*/target/* $UPDATE_DIR &>/dev/null
+    if [ "${TARRESULT}" -eq "0" ] && ! hades_update_take; then
+      # Hades: its files could not be taken from what was unpacked (hades_update_take)
+      StopProgress "FAILED"
+      echo "Failed to take KERNEL and SYSTEM from the unpacked archive!"
+      hades_update_result damaged 0 "Failed to take KERNEL and SYSTEM from the unpacked archive"
+      do_cleanup
+      StartProgress countdown "Normal startup in 30s... " 30 "NOW"
+      return 0
+    elif [ "${TARRESULT}" -eq "0" ]; then
       # Hades: the archive is not read again: its room is for the copy of the system of before (hades_update_flash)
       rm -f "$UPDATE_TAR"
       sync

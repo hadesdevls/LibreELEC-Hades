@@ -27,6 +27,8 @@
 #     read taken for the same;
 #   - hades_update_folder: an update folder that is a link is refused, and nothing is removed through it, before
 #     anything else of check_update (its do_cleanup removes every name of the folder);
+#   - hades_update_take: only what the archive brings is taken (KERNEL, SYSTEM and their .md5 of before removed first),
+#     and a removal or a move that fails stops the update;
 #   - where check_update calls them: after check_is_compatible and before the signing for Secure Boot, and just before
 #     the boot partition is written; hades_update_used after the gate and after the proof of Secure Boot.
 # The functions are taken from the init (each from "<name>() {" to its first "}" alone) with their absolute paths
@@ -47,7 +49,7 @@ R=$T/root
 CLIENT=/usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_update.pyc
 TARN=LibreELEC-Hades-2.0.1-Generic.x86_64.tar
 FNS="hades_update_used hades_update_incoming hades_update_backup hades_update_gate hades_sb_proof hades_update_anchor
-     hades_drop_cache hades_md5_of hades_update_folder"
+     hades_drop_cache hades_md5_of hades_update_folder hades_update_take"
 
 # the functions of the init under test ($1) into $2, their absolute paths under $R; 1 when one is missing or a path of the
 # computer is left
@@ -325,6 +327,19 @@ checks() { # the checks, on the init $1
     'folder: a link in the place of the update folder: refused, nothing removed through it, said'
   setup; harness hades_update_folder
   ok $(has out 'returned 0' && [ ! -f "$R/result" ]; echo $?) 'folder: a folder of its own: as before'
+  # --- hades_update_take: only what the archive brings
+  local U=$R/storage/.update X=$R/storage/.update/.tmp/LibreELEC-Hades-2.0.1-Generic.x86_64/target
+  setup; mkdir -p "$X"; echo new-k > "$X/KERNEL"; echo new-k5 > "$X/KERNEL.md5"; echo new-s > "$X/SYSTEM"
+  echo old-k > "$U/KERNEL"; echo old-s > "$U/SYSTEM"; echo old-s5 > "$U/SYSTEM.md5"; harness hades_update_take
+  ok $(has out 'returned 0' && has storage/.update/KERNEL '^new-k$' && has storage/.update/KERNEL.md5 '^new-k5$' &&
+       has storage/.update/SYSTEM '^new-s$' && [ ! -e "$U/SYSTEM.md5" ]; echo $?) \
+    'take: KERNEL and SYSTEM of the archive, and no .md5 of before that it does not bring'
+  setup; mkdir -p "$X" "$U/SYSTEM/x"; echo new-k > "$X/KERNEL"; echo new-s > "$X/SYSTEM"; harness hades_update_take
+  ok $(has out 'returned 1'; echo $?) 'take: a SYSTEM of before that cannot be removed stops the update'
+  setup; mkdir -p "$U/.tmp/LibreELEC-Hades-2.0.1-Generic.x86_64/other"; echo old-k > "$U/KERNEL"; echo old-s > "$U/SYSTEM"
+  harness hades_update_take
+  ok $(has out 'returned 1' && [ ! -e "$U/KERNEL" ] && [ ! -e "$U/SYSTEM" ]; echo $?) \
+    'take: a move that fails stops the update, and no KERNEL or SYSTEM of before is left to be taken for it'
   ok $(awk '/^for BOOT_STEP in/ {on = 1} on && /^    hide_from_usb \\$/ {h = NR} on && /^    hades_update_anchor \\$/ {a = NR}
             on && /^    check_update \\$/ {c = NR} END {exit !(h && a && c && h < a && a < c)}' "$1"; echo $?) \
     'anchor: a boot step once the disks are hidden, before check_update'
@@ -341,11 +356,14 @@ checks() { # the checks, on the init $1
     'check_update: the system of the update checked after check_is_compatible, before the signing for Secure Boot'
   ok $([ -n "$bk" ] && [ -n "$all" ] && [ "$sb" -lt "$bk" ] && [ "$bk" -lt "$all" ]; echo $?) \
     'check_update: the copy of the settings just before the boot partition is written'
-  local fo dc
+  local fo dc tk
   fo=$(echo "$body" | grep -m1 '^[0-9]*:   if ! hades_update_folder; then$' | cut -d: -f1)
   dc=$(echo "$body" | grep -m1 'do_cleanup' | cut -d: -f1)
   ok $([ -n "$fo" ] && [ -n "$dc" ] && [ "$fo" -lt "$dc" ]; echo $?) \
     'check_update: an update folder that is a link refused before anything is removed from it'
+  tk=$(echo "$body" | grep -m1 '^[0-9]*:     if \[ "\${TARRESULT}" -eq "0" \] && ! hades_update_take; then$' | cut -d: -f1)
+  ok $([ -n "$tk" ] && ! echo "$body" | grep -q 'mv \$UPDATE_DIR/\.tmp/\*/target/\*'; echo $?) \
+    'check_update: KERNEL and SYSTEM taken from the archive only by hades_update_take, whose failure stops the update'
   ok $(awk '/^hades_update_gate\(\) \{$/ {on = 1} on && /^    hades_update_used$/ {f = 1} on && /^}$/ {exit} END {exit !f}' "$1"
        echo $?) 'gate: the approval and the yes used once it lets the update through'
   ok $(awk '/^hades_sb_proof\(\) \{$/ {on = 1} on && /^    hades_update_used$/ {f = 1} on && /^}$/ {exit} END {exit !f}' "$1"
@@ -400,6 +418,8 @@ M28|s/^  if \[ -f "\$kept" \] \&\& \[ ! -L "\$kept" \] \&\& /  if [ -f "$kept" ]
 M29|s/ \&\& sum=\$(md5sum <"\$kept" 2>\/dev\/null) \&\&$/ \&\& { sum=$(md5sum <"$kept" 2>\/dev\/null); true; } \&\&/
 M33|s/^  if ! hades_update_folder; then$/  if false; then/
 M34|/^hades_update_folder() {$/,/^}$/s/^  \[ -L "\$UPDATE_ROOT" \] || return 0$/  return 0/
+M35|/^hades_update_take() {$/,/^}$/s/^  rm -f /  : rm -f /
+M36|/^hades_update_take() {$/,/^}$/s/^    mv \(.*\) >\/dev\/null 2>&1$/    { mv \1 >\/dev\/null 2>\&1; true; }/
 MUT
 echo "$CAUGHT of $N mutations caught"
 [ $rc = 0 ] && [ $CAUGHT = $N ] && exit 0
