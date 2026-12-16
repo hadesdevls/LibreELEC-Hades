@@ -37,6 +37,7 @@ C31 = 'system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag'
 AEU = 'xbmc/cores/AudioEngine/Utils/'
 PAP = 'xbmc/cores/paplayer/PAPlayer.cpp'
 DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
+DRO = 'xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h'
 VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
 FM = 'xbmc/cores/VideoPlayer/FilmMemory.cpp'
@@ -3148,6 +3149,21 @@ MUTANTS = [
       {'scene_ahead': 6}),
     m('sceneahead-above-32', SAH, [(' || surfaces > SURFACES_MAX - MORE)', ')')], {'scene_ahead': 3}),
     # (2.0) the part of the picture that a file says is shown (ContainerCrop.h, crop_test.cpp)
+    # (2.0) the order in which CDemuxMultiSource reads its demuxers (DemuxReadOrder.h, demuxorder_test.cpp and
+    # demuxorder_src.py): a packet with data and no time made to wait as an empty one; a read with no data kept in its
+    # place; a read that gives nothing at the first demuxer that has nothing; a seek that puts each demuxer at -1
+    m('demuxorder-untimed-data-waits', DRO,
+      [('        else if (packet->iSize > 0)\n          Place(i, m_entries[i].last);\n        else\n          Wait(i);',
+        '        else\n          Wait(i);')], {'demuxorder': 2}),
+    m('demuxorder-nothing-keeps-place', DRO,
+      [('    if (next != NONE && m_entries[next].time > m_entries[i].time)\n      m_entries[i].time = m_entries[next].time;\n',
+        '')], {'demuxorder': 1}),
+    m('demuxorder-one-try', DRO,
+      [('      else\n        Wait(i);\n    }\n    return {};', '      else\n        Wait(i);\n      return {};\n    }\n    return {};')],
+      {'demuxorder': 5}),
+    m('demuxorder-seek-at-minus-one', 'xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp',
+      [('      m_readOrder.Add(iter.second, *startpts);', '      m_readOrder.Add(iter.second, -1.0);')],
+      {'demuxorder_src': 1}),
     m('crop-left-for-top', CROP, [('  const uint32_t top{le32(0)};', '  const uint32_t top{le32(8)};'),
                                   ('  const uint32_t left{le32(8)};', '  const uint32_t left{le32(0)};')],
       {'crop': 5}),

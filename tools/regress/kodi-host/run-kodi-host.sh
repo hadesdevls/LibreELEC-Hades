@@ -757,6 +757,10 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # (2.0: the part of the picture that a file says is shown, ContainerCrop.h; -DOLD_RULE none read, as before)
       crop|crop-old-rule) $CXX $([ $t = crop ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN \
                   -DKODI_TREE="\"$K\"" -I $X $S/video/crop_test.cpp -o $D/t ;;
+      # (2.0: the order in which the demuxers of a video and of the audio files beside it are read, DemuxReadOrder.h;
+      # -DOLD_RULE, Kodi's priority queue before, must fail; demuxorder_src.py: CDemuxMultiSource reads only through it)
+      demuxorder|demuxorder-old-rule) $CXX $([ $t = demuxorder ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow \
+                  $SAN -I $X $S/video/demuxorder_test.cpp -o $D/t ;;
       guidepth|guidepth-old-rule) $CXX $([ $t = guidepth ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
                   -DKODI_TREE="\"$K\"" -I $X $S/video/guidepth_test.cpp -o $D/t ;;
       fpdeep|fpdeep-old-rule) fp=$(fpinc) && $CXX $([ $t = fpdeep ] && echo "${WERR:-}" || echo -DOLD_RULE) $SAN \
@@ -768,7 +772,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
             $S/video/fpdeep_gl_test.cpp $X/windowing/gbm/OwnScanout.cpp /usr/lib/x86_64-linux-gnu/libgbm.so.1 \
             /usr/lib/x86_64-linux-gnu/libdrm.so.2 \
             /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
-      fpdeep_src|modechoice_src) cp $S/video/$t.py $D/t ;;
+      fpdeep_src|modechoice_src|demuxorder_src) cp $S/video/$t.py $D/t ;;
       refclock) mkdir -p $D/inc && for h in ServiceBroker.h settings/Settings.h settings/SettingsComponent.h \
                     utils/MathUtils.h utils/TimeUtils.h utils/log.h windowing/GraphicContext.h windowing/VideoSync.h \
                     windowing/WinSystem.h threads/CriticalSection.h threads/Event.h threads/Thread.h; do
@@ -968,7 +972,7 @@ run() {
       cmp -s $H/ref/dualmode-table.txt $D/table.txt ;;
     strings) $RG_PY $D/t $K ;;
     src_check) $RG_PY $D/t $K ;;
-    fpdeep_src|modechoice_src) $RG_PY $D/t $K ;;
+    fpdeep_src|modechoice_src|demuxorder_src) $RG_PY $D/t $K ;;
     eos) env $RG_GPU_ENV LP_NUM_THREADS=${LP_NUM_THREADS:-4} timeout 900 $D/t ;;
     render_refused) env $RG_GPU_ENV LP_NUM_THREADS=${LP_NUM_THREADS:-4} timeout 1200 $D/t $IN/BL_EL.mkv ;;
     drmconnector-*) ( cd $D && ./conn ${t#drmconnector-} ) ;;
@@ -1094,6 +1098,8 @@ pass_re() {
     ptsoffset*) echo '^PTS-OFFSET PASSED' ;;
     titleshift*) echo '^TITLE-SHIFT PASSED' ;;
     crop*) echo '^CROP PASSED' ;;
+    demuxorder_src) echo '^DEMUXORDER-SRC PASSED$' ;;
+    demuxorder*) echo '^DEMUX-ORDER PASSED' ;;
     guidepth*) echo '^GUI-DEPTH PASSED' ;;
     interleave_gl*) echo '^0 failed$' ;;
     fpdeep_src) echo '^FPDEEP-SRC PASSED$' ;;
@@ -1685,15 +1691,16 @@ stage_stereo() {
 stage_video() {
   check bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter chapter-tsan queuelevel fpdeep \
     fpdeep_gl fpdeep_src shiftkept modechoice_src refclock bdjstill drainprogress timeline stereo64 interleave_gl \
-    ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel fpprobe twopictures titleshift crop
+    ptsoffset guidepth stereoinplace filebitrate mvwork stereolabel fpprobe twopictures titleshift crop demuxorder \
+    demuxorder_src
   local t
   for t in bdimage bdpalette stereoout choice3d hdr10refused videohole fpexit chapter queuelevel fpdeep fpdeep_gl \
     shiftkept bdjstill drainprogress stereo64 interleave_gl ptsoffset guidepth stereoinplace filebitrate mvwork \
-    stereolabel fpprobe twopictures titleshift crop; do
+    stereolabel fpprobe twopictures titleshift crop demuxorder; do
     must_fail $t-old-rule exit
   done
   must_fail bdjstill-no-rule2 exit
-  mutants fpdeep_src modechoice_src refclock stereolabel twopictures titleshift crop
+  mutants fpdeep_src modechoice_src refclock stereolabel twopictures titleshift crop demuxorder demuxorder_src
   mutants_clean
 }
 stage_chroma() {
