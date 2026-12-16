@@ -114,6 +114,9 @@ EOF
 
 pre_configure_host() {
   unset CPP
+  # Hades: gcc links the libraries it builds for the target (libgcc_s, libstdc++) with LDFLAGS_FOR_TARGET, which
+  # configure takes from here, not with the flags of the build: the flag that binds every symbol at load
+  export LDFLAGS_FOR_TARGET="${LDFLAGS_OPTIM_BINDNOW}"
 }
 
 post_make_host() {
