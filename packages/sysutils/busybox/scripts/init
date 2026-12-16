@@ -67,6 +67,13 @@ debug_msg() {
 }
 
 debug_shell() {
+  # Hades: a console of root before the seal could undo it (read the key of the PC, start without the seal): only where a
+  # person at the computer allows it (hades_shell_allowed; $1: error, at an error). Without it a break goes on, and an
+  # error stops the start (error).
+  if ! hades_shell_allowed "$1"; then
+    echo "### No debugging shell for boot step $BOOT_STEP: it needs a yes at the computer ###"
+    return 1
+  fi
   echo "### Starting debugging shell for boot step: $BOOT_STEP... type  exit  to quit ###"
 
   showcursor
@@ -89,8 +96,22 @@ error() {
   # Return exitcode=1 so that called may detect when an error has occurred
   hades_version_line >&2
   echo "*** Error in $BOOT_STEP: $1: $2 ***" >&2
-  debug_shell >&2
+  debug_shell error >&2 || hades_stop "$1: $2"
   return 1
+}
+
+# Hades: a start that cannot go on safely stops: it says why on the screen and in the kernel log, and turns the computer
+# off when Enter is pressed, or by itself after ten minutes; never a console of root nor a start without the seal in
+# its place. (/usr/bin/busybox: also once /proc and /sys are in /sysroot, where the applets are not found by name.)
+hades_stop() {
+  hades_version_line >&2
+  echo "*** LibreELEC Hades stops here: $1 ***" >&2
+  echo "Press Enter to turn the computer off (it turns off by itself in ten minutes)." >&2
+  { echo "hades: stopped in $BOOT_STEP: $1" >/dev/kmsg || echo "hades: stopped in $BOOT_STEP: $1" >/sysroot/dev/kmsg; } 2>/dev/null
+  read -t 600 HADES_STOP_KEY
+  /usr/bin/busybox sync
+  /usr/bin/busybox poweroff -f
+  while :; do /usr/bin/busybox sleep 60; done
 }
 
 break_after() {
@@ -1143,14 +1164,136 @@ hades_flash_report() {
   hades_boot_say "Try: restart, choose \"Run (internal disks read-only)\", or another USB port. A photo of this screen is a report."
 }
 
-# Mounts the boot partition $1 (UUID=... or LABEL=...) on /flash, as mount_common did, with the step of the USB
-# controllers and the report above
-hades_mount_flash() {
-  local t0 n=0 out why
-  progress "mount filesystem $1 ..."
+# Hades: /flash and /storage are named by the identifier of their file system (boot=UUID=... disk=UUID=..., or LABEL=),
+# which any disk can carry: one that root can write in a sealed start could be given the same and be taken for them at
+# the next start, before the seal, with its own post-flash.sh and SYSTEM. So they are looked for once the USB disks that
+# are there have appeared (every USB mass storage interface that a driver took has its disk, hades_usb_disks_settled;
+# HADES_SETTLE_WAIT seconds at most), and only one partition may carry each identifier. Where more do, /flash is the one
+# that the PC started from (/sys/kernel/security/hades/bootpart: the partition of the firmware's BootCurrent entry, where
+# it names one) and /storage the one on the disk of /flash; otherwise the start stops and says so (hades_stop). Both are
+# then mounted, and checked by fsck, by their device (boot= and disk= become HADES_FLASH_DEV and HADES_STORAGE_DEV). A
+# start whose boot= names a device, a file or the network is as before. The wait for the boot partition says on the
+# screen what the kernel sees when it is not there, and in a start with DMA translation gives the USB controllers
+# passthrough if none appears (hades_usb_passthrough); so does a boot partition found that does not mount
+# (hades_mount_found), with what mount said.
+HADES_FLASH_DEV=""
+HADES_FLASH_ID=""
+HADES_FIND_T0=0
+HADES_STORAGE_DEV=""
+HADES_SETTLE_WAIT=10
+HADES_FIND_WHY=""
+
+# the devices whose file system carries $1 (UUID=... or LABEL=..., letters of either case), as blkid sees them
+hades_devs_with() {
+  local key=${1%%=*} want
+  want=$(echo "${1#*=}" | tr 'A-Z' 'a-z')
+  blkid 2>/dev/null | awk -v key="$key" -v want="$want" '{
+    dev = $1; sub(/:$/, "", dev)
+    if (match($0, " " key "=\"[^\"]*\"") && tolower(substr($0, RSTART + length(key) + 3, RLENGTH - length(key) - 4)) == want)
+      print dev
+  }'
+}
+
+# the PARTUUID of the partition $1 (/dev/...), lower case, as the kernel tells it
+hades_partuuid() {
+  sed -n 's/^PARTUUID=//p' "$HADES_BOOT_SYS/class/block/${1#/dev/}/uevent" 2>/dev/null | tr 'A-Z' 'a-z'
+}
+
+# the disk that the partition $1 (/dev/...) is on (itself, for a file system on a whole disk). (Not hades_disk_of, which
+# is of a mount point)
+hades_disk_of_part() {
+  local p=${1#/dev/} d
+  for d in "$HADES_BOOT_SYS"/block/*; do
+    [ -e "$d/$p/partition" ] && { echo "${d##*/}"; return 0; }
+  done
+  echo "$p"
+}
+
+# Every USB mass storage interface that a driver took (usb-storage, uas) has its disk: the USB disks that are there have
+# appeared (an interface that no driver takes never gets one, and is not waited for)
+hades_usb_disks_settled() {
+  local i
+  for i in "$HADES_BOOT_SYS"/bus/usb/devices/*:*; do
+    [ "$(cat "$i/bInterfaceClass" 2>/dev/null)" = 08 ] && [ -e "$i/driver" ] || continue
+    ls -d "$i"/host*/target*/*/block/* >/dev/null 2>&1 || return 1
+  done
+  return 0
+}
+
+# /flash among the partitions that carry $1: HADES_FLASH_DEV. 1: none yet; 2: more than one, and the PC did not say
+# which it started from (HADES_FIND_WHY)
+hades_flash_choose() {
+  local id=$1 devs d bp="" pick="" k=0 n
+  devs=$(hades_devs_with "$id")
+  set -- $devs
+  n=$#
+  [ $n -gt 0 ] || return 1
+  if [ $n -gt 1 ]; then
+    [ -e "$HADES_BOOT_SYS/kernel/security/hades" ] ||
+      mount -t securityfs -o nosuid,nodev,noexec securityfs "$HADES_BOOT_SYS/kernel/security" 2>/dev/null
+    bp=$(cat "$HADES_BOOT_SYS/kernel/security/hades/bootpart" 2>/dev/null | tr 'A-Z' 'a-z')
+    for d in $devs; do
+      [ -n "$bp" ] && [ "$(hades_partuuid "$d")" = "$bp" ] && { pick=$d; k=$((k + 1)); }
+    done
+    if [ $k != 1 ]; then
+      HADES_FIND_WHY="$n partitions carry the boot partition's $id ($(echo $devs)), and the PC does not say which of them it started from${bp:+ (it names $bp)}"
+      return 2
+    fi
+    devs=$pick
+  fi
+  HADES_FLASH_DEV=$devs
+  return 0
+}
+
+# /storage among the partitions that carry $1: HADES_STORAGE_DEV, the only one, or the one on the disk of /flash. 1: none
+# yet; 2: more than one, and not one on the disk of /flash (HADES_FIND_WHY)
+hades_storage_choose() {
+  local id=$1 devs d fd on="" k=0 n
+  devs=$(hades_devs_with "$id")
+  set -- $devs
+  n=$#
+  [ $n -gt 0 ] || return 1
+  if [ $n = 1 ]; then
+    HADES_STORAGE_DEV=$1
+    return 0
+  fi
+  fd=$(hades_disk_of_part "$HADES_FLASH_DEV")
+  for d in $devs; do
+    [ "$(hades_disk_of_part "$d")" = "$fd" ] && { on=$d; k=$((k + 1)); }
+  done
+  if [ $k = 1 ]; then
+    HADES_STORAGE_DEV=$on
+    return 0
+  fi
+  HADES_FIND_WHY="$n partitions carry the storage's $id ($(echo $devs)), $k of them on the disk of the boot partition"
+  return 2
+}
+
+hades_find_disks() {
+  local id t0 n=0 s=0 rc why sid
+  case "$boot" in
+    UUID=* | LABEL=*) ;;
+    *) return 0 ;;
+  esac
+  id=${boot//@UID@/$MACHINE_UID}
+  progress "find the boot partition $id ..."
   t0=$(hades_boot_now)
+  HADES_FLASH_ID=$id
+  HADES_FIND_T0=$t0
   while :; do
-    out=$(mount -o ro,noatime "$1" /flash 2>&1) && break
+    hades_flash_choose "$id"
+    rc=$?
+    if [ $rc != 1 ]; then
+      # (found: looked for again once every USB disk is there)
+      hades_usb_disks_settled && break
+      if [ $s -ge $HADES_SETTLE_WAIT ]; then
+        hades_boot_say "LibreELEC Hades: not every USB mass storage device has its disk after $s s: the partitions that are there decide which is the boot partition"
+        break
+      fi
+      s=$((s + 1))
+      usleep 1000000
+      continue
+    fi
     n=$((n + 1))
     if [ -z "$HADES_USB_PT_TRIED" ] && [ -n "$(hades_usb_translated)" ]; then
       why=""
@@ -1172,15 +1315,40 @@ hades_mount_flash() {
       fi
     fi
     if [ $n -ge $HADES_FLASH_WAIT ]; then
-      hades_flash_report "$1" "$t0" "$out"
-      error "mount_common" "Could not mount $1"
+      hades_flash_report "$id" "$t0" "no partition carries $id"
+      error "mount_common" "Could not mount $id"
       return 1
     fi
     usleep 1000000
   done
+  hades_flash_choose "$id"
+  rc=$?
+  [ $rc = 0 ] || hades_stop "$HADES_FIND_WHY. Unplug the disks that are not this system, and start again"
   [ -n "$HADES_USB_PT" ] &&
     hades_boot_say "the boot partition was found with the USB controllers in passthrough, $(($(hades_boot_now) - t0)) s after the wait began"
-  return 0
+  RUN_FSCK_DISKS=$(echo " $RUN_FSCK_DISKS " | sed "s# $boot # $HADES_FLASH_DEV #")
+  hades_seal_say "the boot partition: $HADES_FLASH_DEV ($id, PARTUUID $(hades_partuuid "$HADES_FLASH_DEV"))"
+  boot=$HADES_FLASH_DEV
+  case "$disk" in
+    UUID=* | LABEL=*) ;;
+    *) return 0 ;;
+  esac
+  sid=${disk//@UID@/$MACHINE_UID}
+  # (on a disk of its own, the storage may come a little after the boot partition)
+  n=0
+  while :; do
+    hades_storage_choose "$sid"
+    rc=$?
+    [ $rc = 1 ] && [ $n -lt $HADES_FLASH_WAIT ] || break
+    n=$((n + 1))
+    usleep 1000000
+  done
+  [ $rc = 2 ] && hades_stop "$HADES_FIND_WHY. Unplug the disks that are not this system, and start again"
+  # (none: mount_storage says so, as before)
+  [ $rc = 0 ] || return 0
+  RUN_FSCK_DISKS=$(echo " $RUN_FSCK_DISKS " | sed "s# $disk # $HADES_STORAGE_DEV #")
+  hades_seal_say "the storage: $HADES_STORAGE_DEV ($sid, PARTUUID $(hades_partuuid "$HADES_STORAGE_DEV"))"
+  disk=$HADES_STORAGE_DEV
 }
 
 # Once the boot partition is mounted, in a start with DMA translation, no group of the IOMMU changes its domain any more
@@ -1196,17 +1364,36 @@ hades_iommu_lock() {
   echo "hades-iommu: this kernel cannot keep the domains of the IOMMU as they are (kernel.iommu_group_type_locked): a program that runs as root can take a device out of DMA translation" 2>/dev/null >>"$HADES_BOOT_KMSG"
 }
 
+# The boot partition that hades_find_disks found, mounted by its device as mount_common would; when it does not mount,
+# the report of hades_flash_report with what mount said, then the error
+hades_mount_found() {
+  local n=0 out
+  progress "mount filesystem $HADES_FLASH_DEV ($HADES_FLASH_ID) ..."
+  while ! out=$(mount -o ro,noatime "$HADES_FLASH_DEV" /flash 2>&1); do
+    n=$((n + 1))
+    if [ $n -ge $HADES_FLASH_WAIT ]; then
+      hades_flash_report "$HADES_FLASH_ID" "$HADES_FIND_T0" "$out"
+      error "mount_common" "Could not mount $HADES_FLASH_DEV ($HADES_FLASH_ID)"
+      return 1
+    fi
+    usleep 1000000
+  done
+  return 0
+}
+
 mount_flash() {
   progress "Mounting flash"
 
   wakeonlan
 
-  # Hades: a boot partition named by its file system is waited for by hades_mount_flash, which says on the screen what
-  # the kernel sees when it is not there; the others as before
-  case "$boot" in
-    UUID=* | LABEL=*) hades_mount_flash "${boot//@UID@/$MACHINE_UID}" ;;
-    *) mount_part "$boot" "/flash" "ro,noatime" ;;
-  esac
+  # Hades: a boot partition named by its file system was found by hades_find_disks, and boot= names its device now
+  if [ -n "$HADES_FLASH_DEV" ]; then
+    hades_mount_found
+  else
+    mount_part "$boot" "/flash" "ro,noatime"
+  fi
+  # Hades: whether the kernel line is one of these menus, as they are before anything changes them (hades_line_check)
+  hades_line_check
 
   # Hades: from here on no group of the IOMMU changes its domain (hades_iommu_lock), also not by the hook below
   hades_iommu_lock
@@ -1270,6 +1457,44 @@ mount_storage() {
   fi
 }
 
+# Hades: the first start of a new installation, the one that only makes the storage as large as its partition (fs-resize,
+# without the seal). The image and the installers mark it on the boot partition (FIRSTRUN.TXT, which nothing writes
+# there while the system is sealed, and which fs-resize removes) and in the storage (.please_resize_me, a file of its
+# own), and that storage has nothing in it yet. Anything else is no first start, and a mark left on either side goes:
+# what the storage alone says, which root writes while the system is sealed, never makes a start without the seal. The
+# generator of systemd's target takes fs-resize only from what this decided (/dev/.hades_first_start, written by
+# hades_seal_prepare). A start of Live or of the installer leaves the marks for the first start that uses the storage.
+HADES_FIRST_MARK=/flash/FIRSTRUN.TXT
+HADES_FIRST_START=no
+hades_first_start() {
+  local s=/storage/.please_resize_me
+  [ "$LIVE" = yes ] && return 0
+  [ "$HADES_INSTALLER" = yes ] && return 0
+  [ -n "$disk" ] || return 0
+  if [ -f "$HADES_FIRST_MARK" ] && [ -f "$s" ] && [ ! -L "$s" ] &&
+     [ ! -e /storage/.kodi ] && [ ! -e /storage/.config ] && [ ! -e /storage/.cache ]; then
+    HADES_FIRST_START=yes
+    return 0
+  fi
+  if [ -e "$s" ] || [ -L "$s" ]; then
+    rm -f "$s" 2>/dev/null
+    hades_seal_say "a mark of a first start in the storage, and this is no first start (the boot partition does not say so, or the storage is in use): taken away"
+  fi
+  if [ -f "$HADES_FIRST_MARK" ]; then
+    if mount -o remount,rw /flash; then
+      rm -f "$HADES_FIRST_MARK"
+      sync
+      mount -o remount,ro /flash
+    fi
+    if [ -e "$HADES_FIRST_MARK" ]; then
+      hades_seal_say "the mark of a first start on the boot partition, with a storage that is not new: it could not be taken away (this start is no first start all the same)"
+    else
+      hades_seal_say "the mark of a first start on the boot partition, with a storage that is not new: taken away"
+    fi
+  fi
+  return 0
+}
+
 # Hades: a start with UEFI Secure Boot (packages/sysutils/hades-secureboot), which the installer for Windows sets up when
 # its box "Start with Secure Boot" is ticked: shim (bootx64.efi) and MokManager (mmx64.efi) of Debian 13 in EFI/BOOT, GRUB
 # as EFI/BOOT/grubx64.efi and KERNEL, both signed with the key of this computer, and the certificate of that key at the
@@ -1312,7 +1537,7 @@ hades_secureboot_start() {
   [ "$LIVE" = "yes" ] && return 0
   [ -n "$disk" ] || return 0
   # (the first start remakes the storage, and fs-resize carries the slot of the image into it)
-  [ -e /storage/.please_resize_me ] && return 0
+  [ "$HADES_FIRST_START" = yes ] && return 0
   state=$(hades_sb_slot_state)
   if [ -z "$state" ] && [ ! -e "$HADES_SB_SLOT" ] && [ ! -L "$HADES_SB_SLOT" ] && [ ! -L "$HADES_SB_SLOT_DIR" ]; then
     rm -f "$HADES_SB_SLOT.new"
@@ -1401,10 +1626,20 @@ hades_sb_proof() {
 HADES_UPDATE_ANCHOR=/flash/hades-update-anchor.json
 hades_update_anchor() {
   local kept="$HADES_UPDATE_TRUST/policy.json" in="$HADES_UPDATE_TRUST/.anchor-in" out="$HADES_UPDATE_TRUST/.anchor-out"
-  local log=/tmp/hades-anchor.log
+  local log=/tmp/hades-anchor.log q
   [ "$LIVE" = "yes" ] && return 0
   [ -n "$disk" ] || return 0
-  [ -L "$HADES_UPDATE_TRUST" ] && return 0
+  # (a link in the place of the folder would have the client read another policy: moved aside, and the policy put back
+  # from the copy of the boot partition below)
+  if [ -L "$HADES_UPDATE_TRUST" ]; then
+    q="$HADES_UPDATE_TRUST.link-$(tr -d '-' </proc/sys/kernel/random/boot_id 2>/dev/null)"
+    if mv "$HADES_UPDATE_TRUST" "$q"; then
+      hades_update_say "the trust of the updates ($HADES_UPDATE_TRUST) was a link: moved aside to $q; the policy is taken from the boot partition"
+    else
+      hades_update_say "the trust of the updates ($HADES_UPDATE_TRUST) is a link that cannot be moved aside: the updates are not checked against it"
+      return 0
+    fi
+  fi
   [ -f "$kept" ] || [ -f "$HADES_UPDATE_ANCHOR" ] || return 0
   [ -f "/sysroot$HADES_UPDATE_CLIENT" ] && [ -x /sysroot/usr/bin/python3 ] || return 0
   if [ -f "$kept" ] && [ -f "$HADES_UPDATE_ANCHOR" ] && [ "$(md5sum <"$kept")" = "$(md5sum <"$HADES_UPDATE_ANCHOR")" ]; then
@@ -2327,7 +2562,7 @@ hades_diag_journal() {
     fi
     return 0
   fi
-  if [ -e /sysroot/storage/.please_resize_me ]; then
+  if [ "$HADES_FIRST_START" = yes ]; then
     ls /sysroot/flash 2>/dev/null | grep -qi '^diag-on' &&
       echo "hades-diag: this start makes the storage as large as its partition: nothing is written there, and the journal is kept from the next start on" >/dev/kmsg
     return 0
@@ -2440,7 +2675,7 @@ hades_diag_early_log() {
     fi
     return 0
   fi
-  [ -e /storage/.please_resize_me ] && return 0
+  [ "$HADES_FIRST_START" = yes ] && return 0
   HADES_EARLY_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
   if [ -z "$HADES_EARLY_ID" ] || ! mkdir -p $HADES_EARLY_DIR; then
     echo "hades-diag: early-log: the kernel log of this start cannot be copied to the storage" >/dev/kmsg
@@ -3438,10 +3673,164 @@ hades_system() {
   chroot /sysroot /usr/bin/env -i PATH=/usr/bin:/usr/sbin LC_ALL=C HOME=/storage "$@"
 }
 
+# Hades: whether the kernel line of this start is one of the boot menus of /flash as they were when it started (before
+# update_bootmenu or a request changes them: mount_flash), and whether it is the line of the entry that they start by
+# themselves. A line edited at the boot menu (installer, debugging, break=, init=, systemd.debug_shell, another disk),
+# or an entry that shows the internal disks chosen at the menu when the menus do not start it by themselves, is asked
+# for at the computer before the seal (hades_seal_prepare): the menu itself asks for no code. The words of the
+# kernel's own line (its CONFIG_CMDLINE, which comes first: HADES_KERNEL_LINE) and BOOT_IMAGE=, which the loaders add,
+# are not the menu's.
+HADES_KERNEL_LINE="root=/dev/ram0 rdinit=/init usbcore.autosuspend=-1"
+HADES_LINE=""
+HADES_LINE_DEFAULT=""
+HADES_LINE_WORDS=""
+
+# the kernel lines of the boot menus of /flash, each with its words one space apart ($1: all; default: only the line of
+# the entry that the menu starts by itself)
+hades_menu_lines() {
+  local f
+  for f in /flash/syslinux.cfg /flash/EFI/BOOT/syslinux.cfg; do
+    [ -f "$f" ] && awk -v want="$1" '{ sub(/\r$/, ""); k = tolower($1) }
+      k == "default" { d = tolower($2) }
+      k == "label" { l = tolower($2) }
+      k == "append" { a = $0; sub(/^[ \t]*[^ \t]+[ \t]*/, "", a); gsub(/[ \t]+/, " ", a); sub(/ $/, "", a)
+        if (want == "all") print a; else line[l] = a }
+      END { if (want != "all" && (d in line)) print line[d] }' "$f"
+  done
+  for f in /flash/EFI/BOOT/grub.cfg /flash/grub.cfg; do
+    [ -f "$f" ] && awk -v want="$1" '{ sub(/\r$/, "") }
+      /^[ \t]*(set[ \t]+)?default=/ { d = $0; sub(/^[^=]*=/, "", d); gsub(/["\047 \t]/, "", d) }
+      /^[ \t]*menuentry[ \t]/ { e = $0; sub(/^[^"\047]*["\047]/, "", e); sub(/["\047].*/, "", e); gsub(/[ \t]/, "", e) }
+      $1 == "linux" { a = $0; sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]*/, "", a); gsub(/[ \t]+/, " ", a); sub(/ $/, "", a)
+        if (want == "all") print a; else line[e] = a }
+      END { if (want != "all" && (d in line)) print line[d] }' "$f"
+  done
+}
+
+hades_line_check() {
+  local menus def
+  HADES_LINE_WORDS=$(awk -v b="$HADES_KERNEL_LINE" '{ s = $0; gsub(/[ \t]+/, " ", s); sub(/^ /, "", s); sub(/ $/, "", s)
+    if (index(s " ", b " ") == 1) s = substr(s, length(b) + 2)
+    n = split(s, w, " "); out = ""
+    for (i = 1; i <= n; i++) if (w[i] !~ /^BOOT_IMAGE=/) out = out (out == "" ? "" : " ") w[i]
+    print out }' /proc/cmdline)
+  menus=$(hades_menu_lines all)
+  def=$(hades_menu_lines default)
+  HADES_LINE=not_in_menus
+  [ -n "$menus" ] && echo "$menus" | grep -qxF -- "$HADES_LINE_WORDS" && HADES_LINE=in_menus
+  HADES_LINE_DEFAULT=no
+  [ -n "$def" ] && echo "$def" | grep -qxF -- "$HADES_LINE_WORDS" && HADES_LINE_DEFAULT=yes
+  hades_seal_say "the kernel line: ${HADES_LINE//_/ }${HADES_LINE_DEFAULT:+, the entry that the menus start by themselves: $HADES_LINE_DEFAULT}"
+}
+
+# Whether this start may give a console of root before the seal (debug_shell): where a person at the computer allowed
+# starts without the seal (the entry Installer, or every start, chosen in the settings: hades-unsealed), or says yes now
+# (hades_confirm shell, or rescue at an error; asked once in a start). Before the system image is mounted nothing can
+# ask: no console then.
+HADES_SHELL_OK=""
+hades_shell_allowed() {
+  local rc
+  case "$HADES_SHELL_OK" in
+    yes) return 0 ;;
+    no) return 1 ;;
+  esac
+  if [ -f /flash/hades-unsealed ] || [ -f /sysroot/flash/hades-unsealed ]; then
+    HADES_SHELL_OK=yes
+    return 0
+  fi
+  [ -x /sysroot/usr/bin/python3 ] && [ -f /sysroot/usr/lib/libreelec/hades-confirm ] || return 1
+  if [ "$1" = error ]; then
+    hades_confirm rescue "$BOOT_STEP"
+  else
+    hades_confirm shell "$BOOT_STEP"
+  fi
+  rc=$?
+  if [ $rc = 0 ]; then
+    HADES_SHELL_OK=yes
+    return 0
+  fi
+  HADES_SHELL_OK=no
+  return 1
+}
+
+# Live: the storage of this system stays where it is, unused; its key of Secure Boot is kept from being read all the
+# same. The partition of the disk of /flash that holds a key slot is mounted read-only, without its journal, only for
+# the seal to note the slot (hades_seal_now takes it away again).
+HADES_LIVE_STORAGE=/hades-live-storage
+hades_live_storage() {
+  local d p
+  [ -n "$HADES_FLASH_DEV" ] || return 1
+  d=$(hades_disk_of_part "$HADES_FLASH_DEV")
+  mkdir -p $HADES_LIVE_STORAGE || return 1
+  for p in /sys/block/$d/$d*; do
+    [ -e "$p/partition" ] || continue
+    p=/dev/${p##*/}
+    [ "$p" = "$HADES_FLASH_DEV" ] && continue
+    mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$p" $HADES_LIVE_STORAGE 2>/dev/null || continue
+    [ -f "$HADES_LIVE_STORAGE${HADES_SB_SLOT#/storage}" ] && return 0
+    umount $HADES_LIVE_STORAGE
+  done
+  return 1
+}
+
+# The partitions of the internal disks that the person made writable (internal-partitions: "writable" lines of the
+# list in the storage), as the seal may let them be written (writable=, comma separated): only in a start by the entry
+# that shows the internal disks that the menus start by themselves, only one that is there and alone with its PARTUUID,
+# with a file system that can be checked and not the EFI system partition, a recovery or a Microsoft reserved one (as
+# internal-partitions says), and only once a person at the computer allowed it: what was allowed is kept on the boot
+# partition (hades-writable), which nothing writes while the system is sealed; a partition that the list no longer
+# names goes from it without a question.
+HADES_WRITABLE=/sysroot/flash/hades-writable
+HADES_PARTS_LIST=/sysroot/storage/.config/hades-internal-partitions.conf
+hades_writable_partitions() {
+  local want u d p t pt n ok="" new="" kept="" before=""
+  [ -f $HADES_WRITABLE ] && before=$(cat $HADES_WRITABLE 2>/dev/null)
+  if [ -f "$HADES_PARTS_LIST" ] && [ ! -L "$HADES_PARTS_LIST" ]; then
+    # (each once; the busybox of the initramfs has no sort)
+    want=$(awk '$1 == "writable" { for (i = 2; i <= NF; i++) if ($i ~ /^part=[0-9A-Fa-f-]+$/) {
+        u = tolower(substr($i, 6)); if (!(u in seen)) { seen[u] = 1; print u } } }' "$HADES_PARTS_LIST" 2>/dev/null)
+  fi
+  for u in $want; do
+    n=0
+    for d in /sys/class/block/*; do
+      [ "$(sed -n 's/^PARTUUID=//p' "$d/uevent" 2>/dev/null | tr 'A-Z' 'a-z')" = "$u" ] && { n=$((n + 1)); p=/dev/${d##*/}; }
+    done
+    [ $n = 1 ] || continue
+    t=$(hades_system blkid -p -o value -s TYPE "$p" </dev/null 2>/dev/null)
+    pt=$(hades_system blkid -p -o value -s PART_ENTRY_TYPE "$p" </dev/null 2>/dev/null | tr 'A-Z' 'a-z')
+    case "$t" in
+      ntfs | ntfs3 | exfat | vfat | ext2 | ext3 | ext4) ;;
+      *) continue ;;
+    esac
+    case "$pt" in
+      c12a7328-f81f-11d2-ba4b-00a0c93ec93b | de94bba4-06d1-4d40-a16a-bfd50179d6ac | e3c9e316-0b5c-4db8-817d-f92df00215ae | 0xef | 0x27) continue ;;
+    esac
+    ok="$ok $u"
+    echo "$before" | grep -qxF "$u" || new="$new $u"
+  done
+  kept=$ok
+  # (its question draws on the console: not into what this function says)
+  if [ -n "$new" ] && ! hades_confirm writable "$(echo $new)" >/dev/console 2>&1; then
+    kept=""
+    for u in $ok; do
+      echo "$before" | grep -qxF "$u" && kept="$kept $u"
+    done
+    hades_seal_say "partitions made writable in the settings, not allowed at the computer: they stay read-only:$new"
+  fi
+  if [ "$(echo $kept)" != "$(echo $before)" ]; then
+    if [ -n "$kept" ]; then
+      hades_flash_rw "echo '$(echo $kept | tr ' ' '\n')' >$HADES_WRITABLE"
+    else
+      hades_flash_rw "rm -f $HADES_WRITABLE"
+    fi
+  fi
+  echo $kept | tr ' ' ','
+}
+
 # The yes of a person at the computer (usr/lib/libreelec/hades-confirm) to what $1 names (once, always, menu, any,
-# approved, older; $2: the release that it is about), on the screen and in the language of Kodi, for 60 seconds: the
-# power button of the computer, or a code of arrows drawn for it and shown only on the screen, typed with a keyboard or
-# a remote and then OK. A wrong code takes an attempt: 3 in a start, and 10 since a person last said yes here, counted
+# approved, older, installer, line, nokey, sealfail, writable, shell, rescue, internal; $2: what it is about), on the
+# screen and in the language of Kodi, for 60 seconds: the power button of the computer, or a code of arrows drawn for
+# it and shown only on the screen, typed with a keyboard or a remote and then OK. A wrong code takes an attempt: 3 in a start, and 10 since a person last said yes here, counted
 # on the boot partition (hades-confirm-wrong) before the question is asked, so that a start cut off while it asks keeps
 # them taken; a yes sets them back to 0. Without an attempt left, or where they cannot be counted, only the power
 # button. 0: allowed.
@@ -3726,43 +4115,50 @@ hades_menu_label() {
 
 # The key slot of Secure Boot that fs-resize of 1.2 to 1.3.2 carried into the storage it made left its old blocks where
 # the storage of the image was, with the key in them (the file system made over them does not clear what it does not
-# use). Looked for once, where a slot holds a key: in the first 256 MiB of the partition of the storage, the pieces of
-# 1024 bytes in blocks that its file system does not use that start with the first line of a slot or are a piece of
-# it, never the blocks of the slot itself, are written over with zeros (usr/lib/libreelec/hades-key-copies).
-# /storage/.hades-secureboot/old-copies says that it was done.
+# use). Looked for once, where a slot holds a key: in the first 256 MiB of the partition of the storage, where no file
+# reads them (free blocks, and blocks that files hold unwritten), the 4096 bytes from the first line of a slot on and
+# the pieces of 1024 bytes of a PEM private key, never the blocks of the slot itself, are written over with zeros
+# (usr/lib/libreelec/hades-key-copies). /storage/.hades-secureboot/old-copies says that it was done, by this version of
+# the search ("2 ", first): one that an earlier one made is looked for again.
 hades_key_copies() {
   local mark=/sysroot/storage/.hades-secureboot/old-copies
-  [ -e "$mark" ] && return 0
+  grep -q '^2 ' "$mark" 2>/dev/null && return 0
   [ -f /sysroot/usr/lib/libreelec/hades-key-copies ] || return 0
   if hades_system /usr/bin/python3 -I /usr/lib/libreelec/hades-key-copies /storage/.hades-secureboot/key \
        >/tmp/hades-key-copies.log 2>&1; then
-    ( umask 077 && tail -n 1 /tmp/hades-key-copies.log >"$mark" )
+    # (a link in the place of the mark goes, and is not written through)
+    rm -f "$mark"
+    ( umask 077 && echo "2 $(tail -n 1 /tmp/hades-key-copies.log)" >"$mark" )
   fi
   hades_sb_say "$(tail -n 1 /tmp/hades-key-copies.log 2>/dev/null)"
   rm -f /tmp/hades-key-copies.log
 }
 
 # Whether this start is sealed, and the line of the seal (HADES_SEAL_LINE, HADES_SEAL_LOCK), made while the system can
-# still be read; hades_seal_now writes it at the last moment.
+# still be read and the computer asked; hades_seal_now writes it at the last moment. A start goes without the seal only
+# as a person at the computer allowed it (the entry Installer, every start without it, a refusal of the kernel), or
+# for the first start and a boot partition over the network; whatever else keeps the seal from being put stops the
+# start (hades_stop), never a start without the seal that nobody asked for.
 hades_seal_prepare() {
-  local f=/sys/kernel/security st cur win list slot="" lock=integrity others=deny keep_slot keep_dir state
+  local f=/sys/kernel/security st cur win list slot="" lock=integrity writable="" keep_slot keep_dir state why
+  local storage=/sysroot/storage rec=/sysroot/flash/hades-sb-key fp=""
   if [ "$HADES_INSTALLER" = yes ]; then
-    HADES_SEAL_SKIP="the entry Installer"
+    # (the installer writes any disk of this computer, and its line gives a console of root: allowed at the computer,
+    # or the computer turns off)
+    if [ -f "$HADES_UNSEALED" ] || hades_confirm installer; then
+      HADES_SEAL_SKIP="the entry Installer, allowed at the computer"
+      HADES_SHELL_OK=yes
+    else
+      hades_stop "the entry Installer was not allowed at the computer"
+    fi
   elif [ "$FLASH_NETBOOT" = yes ]; then
     HADES_SEAL_SKIP="a boot partition over the network"
-  elif [ -e /sysroot/storage/.please_resize_me ]; then
-    if [ -d /sysroot/storage/.kodi ] || [ -d /sysroot/storage/.config ] || [ -d /sysroot/storage/.cache ]; then
-      # (fs-resize would only take the mark away and restart: done here, and the start goes on, sealed)
-      rm -f /sysroot/storage/.please_resize_me
-      hades_seal_say "a storage in use with the mark of a first start: the mark is taken away (fs-resize would not make the storage again)"
-    else
-      HADES_SEAL_SKIP="the first start (fs-resize makes the storage, and restarts)"
-    fi
+  elif [ "$HADES_FIRST_START" = yes ]; then
+    HADES_SEAL_SKIP="the first start (fs-resize makes the storage, and restarts)"
+    echo yes >/dev/.hades_first_start
   fi
   if [ -z "$HADES_SEAL_SKIP" ]; then
-    hades_system_up || HADES_SEAL_SKIP="the system could not be reached to prepare it"
-  fi
-  if [ -z "$HADES_SEAL_SKIP" ]; then
+    hades_system_up || hades_stop "the system could not be made ready for the seal (its folders could not be bound)"
     hades_seal_chores
     hades_requests
     # (a start without the seal that was allowed here is this one: the menus are for the next)
@@ -3774,37 +4170,73 @@ hades_seal_prepare() {
       HADES_SEAL_SKIP="chosen in the settings for every start, and allowed at the computer ($HADES_UNSEALED)"
     fi
   fi
-  if [ -z "$HADES_SEAL_SKIP" ]; then
+  if [ -z "$HADES_SEAL_SKIP" ] && [ -z "$HADES_REQ_RESTART" ]; then
     [ -e $f/lockdown ] || mount -t securityfs -o nosuid,nodev,noexec securityfs $f >/dev/null 2>&1
-    [ -e $f/hades/seal ] || HADES_SEAL_SKIP="this kernel has no seal"
-  fi
-  if [ -z "$HADES_SEAL_SKIP" ]; then
+    [ -e $f/hades/seal ] || hades_stop "this kernel has no seal"
+    # (a line edited at the boot menu, or the entry that shows the internal disks chosen there)
+    if [ "$HADES_LINE" != in_menus ]; then
+      hades_confirm line "$HADES_LINE_WORDS" ||
+        hades_stop "the kernel line of this start is in none of the boot menus, and it was not allowed at the computer"
+    elif [ "$HADES_ENTRY_HIDES" = no ] && [ "$HADES_LINE_DEFAULT" != yes ]; then
+      hades_confirm internal ||
+        hades_stop "the entry that shows the internal disks, chosen at the boot menu, was not allowed at the computer"
+    fi
     # BootNext: the entry of this start and the one of Windows, as hades-bootnext reads them
     st=$(hades_system /bin/sh /usr/lib/libreelec/hades-bootnext status </dev/null 2>/dev/null)
     cur=$(echo "$st" | sed -n 's/^current=\([0-9A-F][0-9A-F][0-9A-F][0-9A-F]\)$/\1/p')
     win=$(echo "$st" | sed -n 's/^windows=\([0-9A-F][0-9A-F][0-9A-F][0-9A-F]\)$/\1/p')
     list=$cur
     [ -n "$win" ] && [ "$win" != "$cur" ] && list="${list:+$list,}$win"
-    # the key slot, where it is now
+    # the key slot, where it is now (in Live, in the storage of the disk of /flash: hades_live_storage)
+    [ "$LIVE" = yes ] && hades_live_storage && storage=$HADES_LIVE_STORAGE
     keep_slot=$HADES_SB_SLOT keep_dir=$HADES_SB_SLOT_DIR
-    HADES_SB_SLOT=/sysroot$keep_slot HADES_SB_SLOT_DIR=/sysroot$keep_dir
+    HADES_SB_SLOT=$storage${keep_slot#/storage} HADES_SB_SLOT_DIR=$storage${keep_dir#/storage}
     state=$(hades_sb_slot_state)
     HADES_SB_SLOT=$keep_slot HADES_SB_SLOT_DIR=$keep_dir
+    [ -f /sysroot/flash/HADES-SB.CER ] && fp=$(md5sum </sysroot/flash/HADES-SB.CER | awk '{ print $1 }')
     if [ "$state" = key ]; then
-      slot=/sysroot$HADES_SB_SLOT
+      slot=$storage${HADES_SB_SLOT#/storage}
       lock=confidentiality
-      hades_key_copies
+      [ "$LIVE" = yes ] || hades_key_copies
+      # (this computer has a key: said on the boot partition, which the seal keeps, so that a start that does not find
+      # it in its slot asks before it goes on without it)
+      if [ -n "$fp" ] && [ "$(cat $rec 2>/dev/null)" != "$fp" ] && hades_flash_rw "echo $fp >$rec"; then
+        hades_sb_say "the key of this computer is in its slot: said on the boot partition (hades-sb-key)"
+      fi
+    elif [ -n "$fp" ] && [ "$(cat $rec 2>/dev/null)" = "$fp" ]; then
+      if hades_confirm nokey; then
+        # (in Live the storage may only not have been found: the boot partition keeps saying it)
+        [ "$LIVE" = yes ] || hades_flash_rw "rm -f $rec"
+        hades_sb_say "the key of this computer is not in its slot ($state): the start without it was allowed at the computer, and the boot partition no longer says that there is one"
+      else
+        hades_stop "the Secure Boot key of this computer is not in its slot in the storage"
+      fi
     fi
-    # the other partitions of this disk, in the entries that show the internal disks (their own rules decide)
-    [ "$HADES_ENTRY_HIDES" = no ] && others=allow
-    HADES_SEAL_LINE="flash=/sysroot/flash firmware=/sysroot/usr/lib/kernel-overlays/base/lib/firmware storage=/sysroot/storage${slot:+ slot=$slot}${list:+ bootnext=$list} others=$others"
+    # (with Secure Boot, nothing reads the memory of the kernel either, as the seal asks)
+    [ "$(sed -n 's/^secureboot=//p' $f/hades/seal 2>/dev/null)" = yes ] && lock=confidentiality
+    # the partitions made writable, in the entry that shows the internal disks that the menus start by themselves
+    [ "$HADES_ENTRY_HIDES" = no ] && [ "$HADES_LINE_DEFAULT" = yes ] && writable=$(hades_writable_partitions)
+    HADES_SEAL_LINE="flash=/sysroot/flash firmware=/sysroot/usr/lib/kernel-overlays/base/lib/firmware storage=$storage${slot:+ slot=$slot}${list:+ bootnext=$list}${writable:+ writable=$writable}"
     HADES_SEAL_LOCK=$lock
+    # locked down from here on: kernel-overlays-setup and the rest of the init run nothing of the storage before it
+    echo "$lock" >$f/lockdown 2>/dev/null
+    # every check of the seal now, while the computer can still be asked
+    if ! echo "check $HADES_SEAL_LINE" >$f/hades/seal 2>/dev/null; then
+      why=$(dmesg 2>/dev/null | sed -n 's/.*hades-seal: not sealed: //p' | tail -n 1)
+      if hades_confirm sealfail "${why:-its log says why}"; then
+        HADES_SEAL_SKIP="the kernel refused it (${why:-its log says why}), and the start without it was allowed at the computer"
+        HADES_SEAL_LINE=""
+      else
+        hades_stop "the kernel refused the seal: ${why:-its log says why}"
+      fi
+    fi
   fi
   hades_system_down
   if [ -n "$HADES_REQ_RESTART" ]; then
     hades_seal_say "the boot menus were changed (as asked in the settings, or by the switch of the diagnostics): the system starts again, from them"
     echo "The boot menus were changed as asked: LibreELEC Hades starts again."
     sync
+    umount $HADES_LIVE_STORAGE 2>/dev/null
     umount /sysroot/storage 2>/dev/null
     umount /sysroot/flash 2>/dev/null
     do_reboot
@@ -3816,20 +4248,22 @@ hades_seal_prepare() {
   return 0
 }
 
-# The seal, at the last moment (only builtins of the shell: /proc and /sys are in /sysroot already). Where the kernel
-# refuses it (it says why in its log), the system starts as it did before the seal, and says so.
+# The seal, at the last moment (only builtins of the shell and /usr/bin/busybox: /proc and /sys are in /sysroot
+# already). The kernel took this line in its check (hades_seal_prepare): where it refuses it now, the start stops.
 hades_seal_now() {
   local f=/sysroot/sys/kernel/security s=""
   [ -n "$HADES_SEAL_LINE" ] || return 0
   echo "$HADES_SEAL_LOCK" >$f/lockdown 2>/dev/null
   echo "$HADES_SEAL_LINE" >$f/hades/seal 2>/dev/null
   read -r s <$f/hades/seal 2>/dev/null
+  /usr/bin/busybox umount $HADES_LIVE_STORAGE 2>/dev/null
   if [ "$s" = sealed ]; then
     echo "sealed" >/sysroot/dev/.hades_seal 2>/dev/null
     echo "hades-seal: sealed ($HADES_SEAL_LINE; locked down: $HADES_SEAL_LOCK)" >/sysroot/dev/kmsg 2>/dev/null
   else
     echo "not sealed: the kernel refused it (its log says why)" >/sysroot/dev/.hades_seal 2>/dev/null
     echo "hades-seal: not sealed: the kernel refused \"$HADES_SEAL_LINE\" (its lines before say why)" >/sysroot/dev/kmsg 2>/dev/null
+    hades_stop "the kernel refused the seal at the last moment, though it had taken it in its check (its log says why)"
   fi
 }
 
@@ -3969,6 +4403,7 @@ debug_msg "Unique identifier for this client: ${MACHINE_UID:-NOT AVAILABLE}"
 
 # main boot sequence
 for BOOT_STEP in \
+    hades_find_disks \
     check_disks \
     mount_flash \
     hades_update_recover \
@@ -3977,6 +4412,7 @@ for BOOT_STEP in \
     load_splash \
     mount_sysroot \
     mount_storage \
+    hades_first_start \
     hades_diag_early_log \
     hades_secureboot_start \
     hide_other_disks \

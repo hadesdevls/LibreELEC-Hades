@@ -28,8 +28,11 @@ wide, where the font is shorter and the screen holds the question in it; after i
 it was. Where any of that fails, the question is shown in the font that is there.
 
 usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--lang LANG] [--tries N] [--locked WHY]
-  WHAT    what is asked: once, always, menu, any, approved, older
-  TEXT    the release that it is about (approved, older)
+  WHAT    what is asked: once, always, menu, any, approved, older, installer, line, nokey, sealfail, writable, shell,
+          rescue, internal. Where the init turns the computer off at a "no" (installer, line, nokey, sealfail, rescue,
+          internal), the screen says so instead of "nothing changes"
+  TEXT    what it is about: the release (approved, older), the kernel line (line), why the seal was refused
+          (sealfail), the partitions (writable), the step of the init (shell, rescue)
   LANG    the language of Kodi (es_es...)
   N       the attempts that this question may take (3 when not given; 0: only the power button)
   WHY     what ends them, said on the screen once there are none: start (the 3 of a start, when not given), all (the
@@ -65,7 +68,14 @@ KEY_MAX = 0x2ff
 EVENT = struct.Struct('llHHi')  # struct input_event of a 64-bit kernel: the time, type, code, value
 CODE_LENGTH = 12
 TRIES = 3
-WHAT = {'once': 31661, 'always': 31662, 'menu': 31663, 'any': 31664, 'approved': 31665, 'older': 31666}
+WHAT = {'once': 31661, 'always': 31662, 'menu': 31663, 'any': 31664, 'approved': 31665, 'older': 31666,
+        'installer': 31770, 'line': 31771, 'nokey': 31772, 'sealfail': 31773, 'writable': 31774, 'shell': 31775,
+        'rescue': 31776, 'internal': 31777}
+DETAILED = {'approved', 'older', 'line', 'sealfail', 'writable', 'shell', 'rescue'}  # (their text says --detail)
+LONG = {'line', 'sealfail', 'writable'}  # (a kernel line, the kernel's reason, PARTUUIDs: up to 300 characters; else 100)
+# what the init does not let start at a "no": the computer turns off, and the end of the question says so
+TURNS_OFF = {'installer', 'line', 'nokey', 'sealfail', 'rescue', 'internal'}
+ENDS = {False: (31668, 31673), True: (31778, 31779)}  # (the code, the power button only)
 LOCKED = {'start': 31670, 'all': 31671, 'count': 31672}
 LANGUAGES = '/usr/share/kodi/addons/service.libreelec.settings/resources/language'
 WIDTH = 76
@@ -86,7 +96,8 @@ TEXTS = {
            'partition, the disk of the system and the variables of the firmware.',
     31662: 'Every start without the seal, until it is turned off again in the settings. What runs on this system can '
            'then change the boot partition, the disk of the system and the variables of the firmware.',
-    31663: 'The boot menus start the entry that shows the internal disks (Show the internal disks, in the settings).',
+    31663: 'The boot menus start the entry that shows the internal disks, read-only (Show the internal disks, in the '
+           'settings).',
     31664: 'Installing the update placed in the update folder without a check ("any", chosen in the settings).',
     31665: 'Installing the update approved on the screen, which the update channel did not sign: %s',
     31666: 'Going back to an older release: %s',
@@ -104,6 +115,19 @@ TEXTS = {
     31673: 'To allow it, press the power button of the computer within %d seconds. Otherwise nothing changes, and '
            'LibreELEC Hades starts as before.',
     31674: 'Typed:',
+    31770: 'The entry Installer: this start without the seal, with a console of root and the installer of LibreELEC, '
+           'which can erase any disk of this computer.',
+    31771: 'A start whose kernel line is in none of the boot menus of this system (it was edited at the boot menu): %s',
+    31772: 'A start without the Secure Boot key of this computer: it is no longer in its place in the storage, where '
+           'nothing would keep it from being read. Allowed, the system starts and no longer expects the key.',
+    31773: 'This start without the seal, which the kernel refused: %s',
+    31774: 'Writing, from this start on, to these partitions of the internal disks, made writable in the settings: %s',
+    31775: 'A console of root before the seal, at the step %s (break= or debugging on the kernel line).',
+    31776: 'A console of root before the seal, after an error at the step %s.',
+    31777: 'This start shows the internal disks (read-only), as chosen at the boot menu.',
+    31778: 'The remote of the TV does not reach this screen; a keyboard does, and so does a remote with its own USB '
+           'receiver. Back, Backspace or Esc clears what was typed. Otherwise the computer turns off.',
+    31779: 'To allow it, press the power button of the computer within %d seconds. Otherwise the computer turns off.',
 }
 
 
@@ -214,10 +238,15 @@ class Screen:
 
     def __init__(self, console, texts, what, detail, locked):
         self.console, self.t, self.locked = console, texts, locked
-        self.asked = texts(WHAT[what], clean(detail) or '?') if what in ('approved', 'older') else texts(WHAT[what])
+        self.asked = (texts(WHAT[what], clean(detail, 300 if what in LONG else 100) or '?') if what in DETAILED else
+                      texts(WHAT[what]))
+        self.ends = ENDS[what in TURNS_OFF]
 
     def para(self, text, indent='  '):
-        return '\n'.join(textwrap.fill(p, WIDTH, initial_indent=indent, subsequent_indent=indent) if p else ''
+        # (a word is not broken at its hyphens: a PARTUUID, a step of the init or a word of a kernel line is shown whole
+        # where it fits)
+        return '\n'.join(textwrap.fill(p, WIDTH, initial_indent=indent, subsequent_indent=indent, break_on_hyphens=False)
+                         if p else ''
                          for p in text.split('\n')) + '\n\n'
 
     def rows(self, seconds):
@@ -225,8 +254,8 @@ class Screen:
         with the line of what was typed"""
         t = self.t
         top = '\n' + self.para(t(31660)) + self.para(self.asked)
-        code = self.para(t(31669, TRIES)) + self.para(t(31667, seconds)) + '\n\n' + self.para(t(31668))
-        locked = self.para(t(LOCKED[self.locked])) + self.para(t(31673, seconds))
+        code = self.para(t(31669, TRIES)) + self.para(t(31667, seconds)) + '\n\n' + self.para(t(self.ends[0]))
+        locked = self.para(t(LOCKED[self.locked])) + self.para(t(self.ends[1], seconds))
         return top.count('\n') + max(code.count('\n'), locked.count('\n')) + 1
 
     def show(self, q, first, left):
@@ -237,10 +266,10 @@ class Screen:
                 out += self.para(t(31669, q.left))
             out += self.para(t(31667, left))
             out += '      ' + grouped(q.code) + '\n\n'
-            out += self.para(t(31668))
+            out += self.para(t(self.ends[0]))
         else:
             out += self.para(t(LOCKED[self.locked]))
-            out += self.para(t(31673, left))
+            out += self.para(t(self.ends[1], left))
         self.console.write(out)
         self.console.flush()
 
