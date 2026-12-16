@@ -81,6 +81,73 @@ internal_drive() {
   printf '%s\n' "${props}" | grep -qx 'HADES_INTERNAL=1'
 }
 
+# Hades: whether the path of a share leads to a folder of media: a media folder of /storage (videos, music, tvshows,
+# recordings, downloads, pictures, emulators, screenshots, picons) or a folder in one, or a drive under /var/media
+# (/media and the links in /run/samba/media lead there). Where the path leads is what counts: a link named like a media
+# folder that leads elsewhere is none. A path with a macro of Samba (%) is none: it is only known when a client
+# connects.
+media_path() {
+  local p
+  case "$1" in
+    ''|*%*) return 1 ;;
+  esac
+  p=$(readlink -f -- "$1" 2>/dev/null) || return 1
+  case "${p}" in
+    /storage/videos|/storage/videos/*|/storage/music|/storage/music/*|/storage/tvshows|/storage/tvshows/*|\
+    /storage/recordings|/storage/recordings/*|/storage/downloads|/storage/downloads/*|\
+    /storage/pictures|/storage/pictures/*|/storage/emulators|/storage/emulators/*|\
+    /storage/screenshots|/storage/screenshots/*|/storage/picons|/storage/picons/*|/var/media/?*)
+      return 0 ;;
+  esac
+  return 1
+}
+
+# Hades: without a password, a guest reaches the media shares only, unless the user chose every share
+# (SAMBA_GUEST_ALL="true", as in LibreELEC). Every other share (Configfiles, Userdata, Update, Backup, Logfiles,
+# Kodi-Failed, and a share of the user's own configuration outside the media folders) asks for the user and the
+# password. The shares are read as Samba reads the file (testparm: its includes, the other names of a parameter, what a
+# share takes from [global]), and each one that is not of media and lets a guest in is closed by a section of its name
+# at the end of the file, which Samba merges into it. Returns 1 where testparm cannot read the file.
+close_system_shares() {
+  local tp="${SMB_DIR}/testparm.$$" gok gonly path name closed=0
+  if ! testparm -s -l -v "$1" > "${tp}" 2>/dev/null; then
+    rm -f "${tp}"
+    return 1
+  fi
+  # four lines for each share: guest ok, guest only, path, name (what a share does not set, it takes from [global])
+  awk '
+    function share() {
+      if (name != "" && tolower(name) != "global" && tolower(name) != "ipc$")
+        printf "%s\n%s\n%s\n%s\n", gok, gonly, path, name
+    }
+    /^\[.*\]$/ {
+      share()
+      name = substr($0, 2, length($0) - 2); gok = g_ok; gonly = g_only; path = g_path
+      next
+    }
+    /^\t[^=]+ = / {
+      k = substr($0, 2); v = k
+      sub(/ = .*/, "", k); sub(/^[^=]* = /, "", v)
+      if (tolower(name) == "global") {
+        if (k == "guest ok") g_ok = v; else if (k == "guest only") g_only = v; else if (k == "path") g_path = v
+      } else {
+        if (k == "guest ok") gok = v; else if (k == "guest only") gonly = v; else if (k == "path") path = v
+      }
+    }
+    END { share() }' "${tp}" > "${tp}.shares"
+  rm -f "${tp}"
+  while IFS= read -r gok && IFS= read -r gonly && IFS= read -r path && IFS= read -r name; do
+    [ "${gok}" = Yes ] || [ "${gonly}" = Yes ] || continue
+    media_path "${path}" && continue
+    [ ${closed} -gt 0 ] || printf '# Hades: without a password, the media shares only (SAMBA_GUEST_ALL="false")\n' >> "$1"
+    printf '[%s]\n  guest ok = no\n  guest only = no\n\n' "${name}" >> "$1"
+    closed=$((closed + 1))
+  done < "${tp}.shares"
+  rm -f "${tp}.shares"
+  echo "Samba: without a password, the media shares only; ${closed} other shares ask for the user and the password"
+  return 0
+}
+
 # Hades: Samba stays off until the user enables it
 if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; then
 
@@ -90,13 +157,31 @@ if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; th
   SAMBA_WORKGROUP=WORKGROUP
   SAMBA_MINPROTOCOL=SMB2
   SAMBA_MAXPROTOCOL=SMB3
+  SAMBA_GUEST_ALL=
 
   . ${SMB_SERVICECONF}
 
   # Hades: password protection unless the user explicitly chose SAMBA_SECURE="false". A missing
   # username or password never falls back to guest access: generate and keep them instead.
+  # Without a password, the media shares only open to a guest unless the user also chose every share
+  # (SAMBA_GUEST_ALL="true"): the others still ask for the user and the password, which are generated as well.
   if [ "${SAMBA_SECURE}" != "false" ]; then
     SAMBA_SECURE=true
+  fi
+  # SAMBA_GUEST_ALL is new in LibreELEC Hades 2.0. Where the password is off and it is not set yet, it is set once:
+  # "true" where Network access is As in LibreELEC (/storage/.cache/hades-network says "libreelec"), a choice shown as
+  # every share without a password, which updates do not change; "false", the media shares only, otherwise.
+  if [ -z "${SAMBA_GUEST_ALL}" ]; then
+    SAMBA_GUEST_ALL=false
+    if [ "${SAMBA_SECURE}" = "false" ]; then
+      profile=
+      [ -f /storage/.cache/hades-network ] && read -r profile < /storage/.cache/hades-network
+      [ "${profile}" = libreelec ] && SAMBA_GUEST_ALL=true
+      set_service_option SAMBA_GUEST_ALL "${SAMBA_GUEST_ALL}"
+    fi
+  fi
+  [ "${SAMBA_GUEST_ALL}" = "true" ] || SAMBA_GUEST_ALL=false
+  if [ "${SAMBA_SECURE}" = "true" -o "${SAMBA_GUEST_ALL}" = "false" ]; then
     if [ -z "${SAMBA_USERNAME}" ]; then
       SAMBA_USERNAME=libreelec
       set_service_option SAMBA_USERNAME "${SAMBA_USERNAME}"
@@ -175,23 +260,37 @@ if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; th
   # Add extra config after [global], escaping spaces so that all are retained by sed
   sed -e "/\[global\]/ a ${ADD_CONFIG// /\\ }" -i ${SMB_TMP}
 
-  if [ "${SAMBA_SECURE}" = "false" ] ; then
-    # guest access only when the user explicitly disabled password protection
+  if [ "${SAMBA_SECURE}" = "false" -a "${SAMBA_GUEST_ALL}" = "true" ] ; then
+    # guest access to every share only when the user explicitly chose it (Hades: as in LibreELEC)
     sed -e 's|^.[ \t]*.public.=.*|  public = yes |' \
         -e 's|^.[ \t]*.username map.=.*||' \
         -e 's|^.[ \t]*.security.=.*|  security = user|' \
         -e 's|^.[ \t]*.map.to.guest.=.*|  map to guest = Bad User|' \
         -i ${SMB_TMP}
   else
-    # username map: first line makes sure plain root does not work all the time
-    # processing continues, so if user chooses root as username, second line overrides the first
-    # this is done always in case user uses passwords in userconf.
-    # many thanks to viljoviitanen for this
-    sed -e 's|^.[ \t]*.public.=.*|  public = no |' \
-        -e 's|^.[ \t]*.username map.=.*||' \
-        -e 's|^.[ \t]*.security.=.*|  security = user\n  username map = /run/samba/samba.map|' \
-        -e 's|^.[ \t]*.map.to.guest.=.*|  map to guest = Never|' \
-        -i ${SMB_TMP}
+    if [ "${SAMBA_SECURE}" = "false" ] ; then
+      # Hades: guest access to the media shares, the user and the password for the others (close_system_shares)
+      sed -e 's|^.[ \t]*.public.=.*|  public = yes |' \
+          -e 's|^.[ \t]*.username map.=.*||' \
+          -e 's|^.[ \t]*.security.=.*|  security = user\n  username map = /run/samba/samba.map|' \
+          -e 's|^.[ \t]*.map.to.guest.=.*|  map to guest = Bad User|' \
+          -i ${SMB_TMP}
+      if ! close_system_shares ${SMB_TMP}; then
+        echo "WARNING: testparm cannot read the configuration of Samba; every share asks for the user and the password"
+        SAMBA_SECURE=true
+      fi
+    fi
+    if [ "${SAMBA_SECURE}" = "true" ] ; then
+      # username map: first line makes sure plain root does not work all the time
+      # processing continues, so if user chooses root as username, second line overrides the first
+      # this is done always in case user uses passwords in userconf.
+      # many thanks to viljoviitanen for this
+      sed -e 's|^.[ \t]*.public.=.*|  public = no |' \
+          -e 's|^.[ \t]*.username map.=.*||' \
+          -e 's|^.[ \t]*.security.=.*|  security = user\n  username map = /run/samba/samba.map|' \
+          -e 's|^.[ \t]*.map.to.guest.=.*|  map to guest = Never|' \
+          -i ${SMB_TMP}
+    fi
 
     if [ -n "${SAMBA_USERNAME}" -a -n "${SAMBA_PASSWORD}" ] ; then
       printf "%s\n%s" "${SAMBA_PASSWORD}" "${SAMBA_PASSWORD}" | smbpasswd -c ${SMB_TMP} -s -a root
