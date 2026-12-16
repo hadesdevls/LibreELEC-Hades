@@ -12,7 +12,7 @@
 # stereo3d) and the refreshes that show it again, which draw each view once a picture (stage stereo3drepeat), an
 # 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
 # again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
-# display (stage trims).
+# display (stage trims), the black lifted in the pixels of standard output (stage blacklift).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -34,7 +34,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits trims p5cover"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits trims p5cover blacklift"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1584,6 +1584,62 @@ stage_p5cover() {
     else rg_item p5cover-rows-mutant FAILED "not caught"; fi
   else rg_item p5cover-rows-mutant FAILED "the mutant no longer applies or does not build"; fi
   rg_rm "$RG_W/mut/p5cover" "$O/p" "$O/p-mut"
+}
+
+# The black lifted in the pixels of standard output (issue #37; a choice that is not the most faithful,
+# dvbridge_render_set_black_lift()): the fidelity bench draws two pictures in the source transport, in the converted
+# one (its packer, and the direct way with the bars written first) and in the source transport with a GUI over the
+# picture, without the lift and with a lift of 32 codes (one that changes the parity of the luma of black). Without
+# it, every file as the reference sums have it (the same bytes); with it, every luma on the curve of
+# dvbridge_black_lift_code(), the chroma as it was and the metadata bits read as without it (blacklift_check.py). The
+# lift made after the metadata bit (mutant) must fail that check.
+BL_PICS="3 960"
+stage_blacklift() {
+  local f K L F O c tag envs v p ok=1 detail="" args n
+  f=$(bin fidbench) || { rg_item blacklift FAILED "no fidbench (stage build)"; return 1; }
+  [ -f "$DATA/p3/meta.bin" ] || { rg_item blacklift FAILED "no pictures (stage data)"; return 1; }
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/blacklift; rg_fresh "$O"
+  for c in src0:FB_SOURCE=1,FB_STEP=0 cnv0:FB_SOURCE=0 gui:FB_SOURCE=1,FB_GUI=1; do
+    tag=${c%%:*}; envs=${c#*:}
+    for v in 0 32; do
+      rg_fresh "$O/$tag-$v"
+      # shellcheck disable=SC2086
+      rg_log "$O/$tag-$v.log" gpu ${envs//,/ } FB_LIFT=$v nice -n 19 timeout 3000 "$f" "$DATA" "$O/$tag-$v" "$tag" $BL_PICS
+    done
+    # without the lift: the bytes of the reference
+    for p in "$O/$tag-0"/*info.txt; do [ -e "$p" ] && sed -i '/samples not on a whole code/d' "$p"; done
+    ( cd "$O/$tag-0" && sha256sum * ) > "$O/$tag-0.sums"
+    n=$(grep -c -x -F -f "$O/$tag-0.sums" "$REF/f-$tag.sums")
+    if grep -q "^FIDBENCH-OK: 2 of 2 pictures drawn, 0 failures" "$O/$tag-0.log" && [ "$n" = "$(wc -l < "$O/$tag-0.sums")" ]; then
+      detail="$detail $tag: without the lift $n files as the reference;"
+    else ok=0; detail="$detail $tag: without the lift $n of $(wc -l < "$O/$tag-0.sums") files as the reference, $(grep -a -m1 -E '^(FIDBENCH|FAIL)' "$O/$tag-0.log" | cut -c1-80);"; fi
+    # with it: the check of every pixel
+    args=""
+    for p in $BL_PICS; do
+      for v in direct composed; do args="$args $O/$tag-0/$tag-p$p-$v.rgba $O/$tag-32/$tag-p$p-$v.rgba"; done
+    done
+    # shellcheck disable=SC2086
+    $RG_PY "$TS/blacklift_check.py" 32 256 $args > "$O/$tag-check.log" 2>&1
+    if grep -q "^FIDBENCH-OK: 2 of 2 pictures drawn, 0 failures" "$O/$tag-32.log" && grep -a -q '^PASSED: 0 failed$' "$O/$tag-check.log"; then
+      detail="$detail with it $(grep -a -c ' with the luma lifted' "$O/$tag-check.log") transports on the curve, metadata as without;"
+    else ok=0; detail="$detail with it: $(grep -a -m2 -E '^(FAIL|FIDBENCH)' "$O/$tag-check.log" "$O/$tag-32.log" | cut -c1-160 | tr '\n' ' ');"; fi
+    [ "$tag" = src0 ] || rg_rm "$O/$tag-0"
+    rg_rm "$O/$tag-32"
+  done
+  rg_item blacklift "$([ $ok = 1 ] && echo PASSED || echo FAILED)" "pictures $BL_PICS, lift 32:$detail"
+  # the other direction: the lift after the metadata bit (mutant of dvbridge_source.c)
+  if mutant blacklift "$TS/mut-blacklift-after-bit.py" dvbridge_source.c && rg_bridge "$RG_W/mut/blacklift" "$L" "$F" "$SRC/fidbench.c" "$O/fb-mut" "$SRC"; then
+    rg_fresh "$O/mut"
+    rg_log "$O/mut.log" gpu FB_SOURCE=1 FB_STEP=0 FB_LIFT=32 nice -n 19 timeout 3000 "$O/fb-mut" "$DATA" "$O/mut" src0 3
+    $RG_PY "$TS/blacklift_check.py" 32 256 "$O/src0-0/src0-p3-direct.rgba" "$O/mut/src0-p3-direct.rgba" \
+      "$O/src0-0/src0-p3-composed.rgba" "$O/mut/src0-p3-composed.rgba" > "$O/mut-check.log" 2>&1
+    n=$(grep -a -c '^FAIL: .*no end of whole packets' "$O/mut-check.log")
+    if [ "$n" = 2 ] && grep -a -q '^FAILED' "$O/mut-check.log" && [ "$(grep -a -c '^FAIL:' "$O/mut-check.log")" = 2 ]; then
+      rg_item blacklift-mutant PASSED "the lift after the metadata bit: caught in both transports (metadata bits not those without the lift), no other check failed"
+    else rg_item blacklift-mutant FAILED "not caught as it must be: $(grep -a -E '^(FAIL|PASSED)' "$O/mut-check.log" | head -n 3 | tr '\n' ' ' | cut -c1-240)"; fi
+  else rg_item blacklift-mutant FAILED "the mutant no longer applies or does not build: bring tests/render/mut-blacklift-after-bit.py up to date"; fi
+  rg_rm "$RG_W/mut/blacklift" "$O/fb-mut" "$O/mut" "$O/src0-0"
 }
 
 stage_hlg8() {

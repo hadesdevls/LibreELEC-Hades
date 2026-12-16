@@ -20,7 +20,8 @@
 // source transport), FB_STEP (default 0: the fidelity step-down level), FB_HALF (default 0; 1: every second
 // sample of the layers, a 1920x1080 picture scaled to the raster), FB_FLOATS (default 0); FB_HDR10=1: only the
 // picture for output as HDR10 (<tag>-p<N>-hdr10.f32); FB_GUI=<drawing>: a GUI composited over the composed way
-// before it is packed (<tag>-p0-gui.rgba8; FB_TILES=0 without telling the bridge what it is drawn over).
+// before it is packed (<tag>-p0-gui.rgba8; FB_TILES=0 without telling the bridge what it is drawn over); FB_LIFT=<codes>:
+// the black lifted in the transports (dvbridge_render_set_black_lift(), where the bridge has it).
 // Usage: fidbench <data dir> <out dir> <tag> <picture> [<picture> ...]
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -490,6 +491,10 @@ int main(int argc, char** argv)
   dvbridge_render_use_source_transport(g.renderer, envi("FB_SOURCE", 1) != 0);
 #endif
   dvbridge_render_set_step(g.renderer, envi("FB_STEP", 0));
+#ifdef DVBRIDGE_RENDER_BLACK_LIFT
+  // FB_LIFT: the black lifted in the pixels of standard output (default 0: not), as videoscreen.hadesdvblacklift
+  dvbridge_render_set_black_lift(g.renderer, envi("FB_LIFT", 0));
+#endif
   printf("settings: composer %s, source transport asked %d, step %d, half %d\n",
          dvbridge_render_ccm_composer(g.renderer) ? "ccm" : "reshaping", envi("FB_SOURCE", 1),
          dvbridge_render_step(g.renderer), half);
