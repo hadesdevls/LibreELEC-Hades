@@ -38,6 +38,7 @@ AEU = 'xbmc/cores/AudioEngine/Utils/'
 PAP = 'xbmc/cores/paplayer/PAPlayer.cpp'
 DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
 DRO = 'xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h'
+AAZ = 'xbmc/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp'
 VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
 FM = 'xbmc/cores/VideoPlayer/FilmMemory.cpp'
@@ -4881,4 +4882,30 @@ MUTANTS = [
         '    }\n',
         '')],
       {'largetexture': '-'}),
+    # ---- the zoom to the active area of a Dolby Vision video (issue #63; stage activearea): Kodi's
+    # TestActiveAreaZoom.cpp and video/activearea3d_test.cpp, googletest (a failed test is said twice: its line and
+    # the summary)
+    # (a cut the RPU marks not taken: ACutMarkedByTheRpuIsTakenWithItsPicture)
+    m('aaz-cut-not-taken', AAZ, [('  if (cut)\n  {\n    Take(candidate, why, CUT);', '  if (cut && false)\n  {\n    Take(candidate, why, CUT);')],
+      {'activearea': 2}),
+    # (an RPU that marks every picture taken as a cut each time: MarksOnEveryPictureAreNoCuts)
+    m('aaz-every-mark-a-cut', AAZ, [('      cut = picture.seconds - m_markSeconds >= CUT_SPACING_SECONDS;', '      cut = true;')],
+      {'activearea': 2}),
+    # (more of the picture taken with its first picture: OnePictureWithMoreActiveMovesNothing,
+    # MoreActiveForTwoPicturesIsTaken, AlternatingMoreActiveIsTakenAndHolds, MoreActiveTakesTheUnionOfWhatCame)
+    m('aaz-more-at-once', AAZ, [('    if (m_growCount >= GROW_PICTURES)', '    if (m_growCount >= 1)')],
+      {'activearea': 8}),
+    # (less of the picture taken at once: AlternatingMoreActiveIsTakenAndHolds, LessActiveIsTakenAfterASecond,
+    # MarksOnEveryPictureAreNoCuts, FluctuatingLessActiveIsNeverTaken, WithoutTimesByPictures,
+    # TimeGoingBackRestartsTheWait)
+    m('aaz-less-at-once', AAZ, [('  if (held)\n    Take(m_shrinkArea, m_shrinkWhy, SHRUNK);', '  if (true)\n    Take(m_shrinkArea, m_shrinkWhy, SHRUNK);')],
+      {'activearea': 12}),
+    # (a picture of two views zoomed: AnyStereoFlagTurnsTheZoomOff)
+    m('aaz-3d-zoomed', 'xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp',
+      [('  else if (stereoMode != 0 || m_renderOrientation != 0)\n', '  else if (m_renderOrientation != 0)\n')],
+      {'activearea': 2}),
+    # (a frame of MVC or MV-HEVC packed side by side given as a picture in 2D: APackedFrameOfTwoViewsHasStereoFlags)
+    m('aaz-packed-as-mono', 'xbmc/cores/VideoPlayer/MultiviewChoice.h',
+      [('PACKED_STEREO_MODE = "left_right";', 'PACKED_STEREO_MODE = "mono";')],
+      {'activearea': 2}),
 ]

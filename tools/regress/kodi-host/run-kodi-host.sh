@@ -398,6 +398,14 @@
 #             only then (curl 8.24.0 no longer takes the name from the common name of a certificate); on x86, the
 #             DRM PRIME settings kept in the settings, at the expert level while the decoder is off (Kodi
 #             214b6bd hid them), with their mutants
+#   activearea (2.0) the zoom to the active area of a Dolby Vision video (issue #63): Kodi's own
+#             TestActiveAreaZoom.cpp (ActiveAreaZoom.cpp: the area zoomed to picture by picture, a cut the RPU marks
+#             taken with its picture and marks on every picture taken as none, more of the picture taken at its second
+#             picture of four, less of it after a second, the place of the whole picture, the subtitles kept in view,
+#             the player information; with the bridge's reading of the level 5 block, dvbridge_l5area.c and
+#             dvbridge_l5check.h, and the FFmpeg of the bridge) and video/activearea3d_test.cpp (no zoom on a picture of
+#             two views: a frame of MVC or MV-HEVC packed side by side has stereo flags, its base view alone in 2D has
+#             none, and any stereo flag keeps Kodi's own place, in the source), with their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -697,6 +705,15 @@ build() {
       # (Hades: the frame of the video at its own size; Kodi's own capture files as they are: not with -Werror)
       video-frame) $CXX $SAN -pthread -I $X -I $GT $X/rendering/capture/test/TestVideoFrameCapture.cpp \
                      $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
+      # (2.0, issue #63: the zoom to the active area, Kodi's TestActiveAreaZoom.cpp with the bridge's reading of the
+      # level 5 block, and no zoom on a picture of two views)
+      activearea) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} $SAN -I $K/tools/dvbridge -isystem $FFB/include \
+                    -c $K/tools/dvbridge/dvbridge_l5area.c -o $D/l5area.o &&
+                  $CXX ${WERR:-} $SAN -pthread -DHAVE_DVBRIDGE -DKODI_TREE="\"$K\"" -I $X -I $K/tools/dvbridge \
+                    -isystem $GT -isystem $FFB/include $X/cores/VideoPlayer/test/TestActiveAreaZoom.cpp \
+                    $S/video/activearea3d_test.cpp $X/cores/VideoPlayer/VideoRenderers/ActiveAreaZoom.cpp \
+                    $X/cores/VideoPlayer/VideoRenderers/RenderFlags.cpp $D/l5area.o \
+                    $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
       videoframe_gl) gles=$(glesinc) && $CXX $SAN -pthread -DHAS_GLES=3 -I $S/capture/stub -I $S/stereo/glstub -I $X \
                        -isystem $gles -isystem $FFB/include $S/capture/videoframe_gl_test.cpp \
                        $X/rendering/capture/CaptureOwnSize.cpp $X/rendering/capture/CaptureReadback.cpp \
@@ -1174,7 +1191,7 @@ pass_re() {
     dvpathprior*) echo '^DVPATHPRIOR-TEST PASSED$' ;;
     swig) echo "^lines with Hades text: $SWIG_HADES_LINES\$" ;;
     fadelabel) echo '^PASSED: 0 of [1-9][0-9]* passes' ;;
-    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
+    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea) echo '^\[  PASSED  \] [1-9][0-9]* tests?\.' ;;
     videoframe_gl) echo '^PASSED$' ;;
     videoframe_src) echo '^VIDEOFRAME-SRC PASSED$' ;;
     pngmeta*) echo '^PNGMETA-TEST ALL PASSED$' ;;
@@ -1294,7 +1311,7 @@ pass_re() {
 }
 fail_re() {
   case $1 in
-    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
+    audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange|activearea) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     audio-*) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     jobmanager|jobmanager-tsan) echo '^\[  FAILED  \] [A-Za-z0-9_]+\.[A-Za-z0-9_]+' ;;
     largetexture|largetexture-tsan) echo '^FAIL: ' ;;
@@ -2411,5 +2428,17 @@ stage_kept() {
   mutants_clean
 }
 STAGES="$STAGES kept"
+
+# (2.0, issue #63) the zoom to the active area of a Dolby Vision video: Kodi's TestActiveAreaZoom.cpp with the bridge's
+# reading of the level 5 block, and video/activearea3d_test.cpp, and their mutants
+stage_activearea() {
+  GT=$(gtest) || rg_fail "googletest of the build folder"
+  FFB=$(rg_ff_bridge) || rg_fail "the FFmpeg of the bridge"
+  export GT FFB
+  check activearea
+  mutants activearea
+  mutants_clean
+}
+STAGES="$STAGES activearea"
 
 rg_main "$STAGES" "$@"
