@@ -523,7 +523,7 @@ check('backup: skipped, said', (hu.last_backup(os.path.join(SD, 'last-backup')) 
 check('backup: the copy kept when 1.3.2 was left', hu.backup_for('1.3.2', BF) ==
       os.path.join(BF, 'LibreELEC-Hades-1.3.2-20261203T000000Z-before-update.tar.zst'))
 check('backup: none for a version never left', hu.backup_for('1.3.1', BF) is None)
-check('backup: a version with a space, as a name holds it', hu._name_version('1.4 RC1') == '1.4-RC1')
+check('backup: a version with a space, as a name holds it', hu._name_version('1.0 RC2') == '1.0-RC2')
 # restore: what LibreELEC's restore does with it (backup-restore: extractall into /, filter fully_trusted) gives back the
 # same files
 R = fresh('restore')
