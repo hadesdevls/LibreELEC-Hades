@@ -108,6 +108,8 @@ namespace Hades.Installer
             }
             // (only here, in the window: the tests never get to write a variable of the firmware)
             WindowsFirmware.Allowed = true;
+            // (and what is written to a disk is the image file that the window holds: ImageFile)
+            ImageFile.Required = true;
             Log.Open(here);
             Log.Line("started; Secure Boot " + Pc.SecureBoot + ", UEFI " + Native.Uefi);
             // a restart into Hades from here that came back to Windows without Hades is said once, before the window

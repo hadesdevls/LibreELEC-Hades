@@ -595,6 +595,7 @@ namespace Hades.Installer
                 Diag();
                 WindowsMount();
                 Classification(realImage);
+                HeldImage(directory);
                 if (realImage != null) Real(directory, realImage);
                 SecureBootParts(directory, realImage);
                 foreach (string f in new[] { raw, packed, raw + ".sha256", Path.Combine(directory, "internal.img") })
@@ -1333,6 +1334,122 @@ namespace Hades.Installer
 
         // realImage: the image that the tests were given, if any (here only where it is counts: on a PC with
         // more than one disk, an image on another disk than Windows makes the last check tell disks apart).
+        // The image that the person chose is held from then on (ImageFile): no program can write it, rename it or delete it,
+        // and what is planned, checked and written is read from that file, whatever its name comes to be.
+        static void HeldImage(string directory)
+        {
+            long[] unused;
+            byte[] img = MakeImage(4, true, out unused);
+            string folder = Path.Combine(directory, "held");
+            if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            string first = Path.Combine(folder, "first"), second = Path.Combine(folder, "second"), link = Path.Combine(folder, "link");
+            Directory.CreateDirectory(first);
+            Directory.CreateDirectory(second);
+            string path = Path.Combine(first, "chosen.img");
+            File.WriteAllBytes(path, img);
+            byte[] otherImg = (byte[])img.Clone();
+            otherImg[otherImg.Length / 2] ^= 1;
+            File.WriteAllBytes(Path.Combine(second, "chosen.img"), otherImg);
+            string whole = Sha(img, 0, img.Length), otherHash = Sha(otherImg, 0, otherImg.Length);
+            try
+            {
+                ImageFile.Hold(path);
+                ImagePlan plan = Engine.Plan(path, true, null, null);
+                bool write = Throws(delegate { File.WriteAllBytes(path, otherImg); });
+                bool open = Throws(delegate { using (new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) { } });
+                bool rename = Throws(delegate { File.Move(path, path + ".old"); });
+                bool delete = Throws(delegate { File.Delete(path); });
+                Check("the image that was chosen is held: while it is, no program can write it, open it to write, rename it or delete it",
+                      write && open && rename && delete && File.Exists(path) && !File.Exists(path + ".old") &&
+                          Engine.FileHash(path, null, null) == whole && plan.Size == img.Length);
+                ImageFile.Release();
+
+                // chosen through a junction, which is then made to point to another folder with another file of that name
+                string through = Path.Combine(link, "chosen.img");
+                if (!Junction(link, first))
+                {
+                    Say("NOT RUN: a junction could not be made here (mklink /J), so the image chosen through one is not tried.");
+                    ++notRun;
+                }
+                else
+                {
+                    ImageFile.Hold(through);
+                    bool moved = Directory.Exists(link) && Unjunction(link) && Junction(link, second);
+                    string now = Engine.FileHash(through, null, null);
+                    ImagePlan again = Engine.Plan(through, true, null, null);
+                    bool confirmed = !Throws(delegate { ImageFile.Confirm(through); });
+                    bool byName;
+                    using (var f = new FileStream(through, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        byName = f.Length == otherImg.Length && Sha(ReadWhole(f), 0, otherImg.Length) == otherHash;
+                    Check("... and what is read of it, for the plan, the hash and the writing, is that file, even when its name now " +
+                          "leads to another one", moved && byName && now == whole && again.Size == img.Length && confirmed);
+                    ImageFile.Release();
+                    Unjunction(link);
+                }
+
+                // open to write by another program when it is chosen (a download that has not finished)
+                string message = null;
+                using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                {
+                    try { ImageFile.Hold(path); message = "held"; }
+                    catch (IOException e) { message = e.Message; }
+                }
+                Check("an image that another program has open to write is not taken, and it says so", message != null &&
+                      message.Contains("open for writing in another program"));
+
+                // what Operations writes in the window is the image that is held, and no other
+                bool before = ImageFile.Required;
+                ImageFile.Required = true;
+                bool refused = Throws(delegate { ImageFile.Confirm(path); });
+                ImageFile.Hold(path);
+                bool taken = !Throws(delegate { ImageFile.Confirm(path); });
+                bool otherRefused = Throws(delegate { ImageFile.Confirm(Path.Combine(second, "chosen.img")); });
+                ImageFile.Required = before;
+                Check("... in the window, an image that is not the one held is not written", refused && taken && otherRefused);
+                ImageFile.Release();
+                bool free = !Throws(delegate { File.WriteAllBytes(path, otherImg); }) && Engine.FileHash(path, null, null) == otherHash;
+                Check("... and once another image is chosen, or none, the file is free again", free);
+            }
+            finally
+            {
+                ImageFile.Release();
+                if (Directory.Exists(link)) Unjunction(link);
+                if (Directory.Exists(folder)) Directory.Delete(folder, true);
+            }
+        }
+
+        static byte[] ReadWhole(Stream s)
+        {
+            var b = new byte[s.Length];
+            ReadAll(s, b);
+            return b;
+        }
+
+        // A junction (mklink /J: no administrator needed) and its removal, which leaves the folder that it points to as it is
+        static bool Junction(string link, string target)
+        {
+            var info = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c mklink /J \"" + link + "\" \"" + target + "\"");
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardOutput = true;
+            using (var p = System.Diagnostics.Process.Start(info))
+            {
+                p.StandardOutput.ReadToEnd();
+                p.WaitForExit();
+                return p.ExitCode == 0 && Directory.Exists(link);
+            }
+        }
+
+        static bool Unjunction(string link)
+        {
+            try
+            {
+                Directory.Delete(link, false);
+                return !Directory.Exists(link);
+            }
+            catch (IOException) { return false; }
+        }
+
         static void Classification(string realImage)
         {
             Keep keep = Keeps('C', 'D');

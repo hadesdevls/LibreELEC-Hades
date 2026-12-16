@@ -90,6 +90,7 @@ namespace Hades.Installer
             SbBuild build = secure != null ? secure.PrepareInstall(plan) : null;
             Ids ids = Identity.New(plan, true);
             List<Patch> patches = Engine.Patches(plan, place == Place.Internal, true, null, diagnostics, null, build, ids);
+            ImageFile.Confirm(plan.Path);
             DiskInfo now = Current(disk, place, plan.Size, Disks.Keeping(plan.Path), true);
             // Each volume of the disk written out and dismounted first, taken from the programs that have it open: Windows
             // erases a disk whose volume is in use all the same, and what that volume still had to write must not land on
@@ -234,6 +235,7 @@ namespace Hades.Installer
             Ids ids = Identity.New(plan, false);
             List<Patch> patches = Engine.Patches(plan, true, false, null, diagnostics, null, build, ids);
             // (nothing is erased: the disk may be the one that this program or the image is on)
+            ImageFile.Confirm(plan.Path);
             Keep keep = Disks.Keeping(plan.Path);
             DiskInfo now = Current(disk, Place.Internal, plan.Size, keep, false);
             if (now.PartitionStyle != 2)
@@ -371,6 +373,7 @@ namespace Hades.Installer
         {
             report(0, L.T("Preparing the update..."));
             // (only the system partition of Hades is written, through a handle that cannot write outside it)
+            ImageFile.Confirm(plan.Path);
             Keep keep = Disks.Keeping(plan.Path);
             DiskInfo now = Current(disk, place, 0, keep, false);
             PartitionInfo system, storage;

@@ -736,13 +736,20 @@ namespace Hades.Installer
             imageState = "";
             imageDetail = null;
             origin = null;
+            // the file that was chosen before is let go; this one is held from now on, so that what is checked of it is what is
+            // written (ImageFile)
+            ImageFile.Release();
             if (path == null)
             {
                 imageState = "none";
                 UpdateState();
                 return;
             }
-            try { plan = Engine.Plan(path, false, null, null); }
+            try
+            {
+                ImageFile.Hold(path);
+                plan = Engine.Plan(path, false, null, null);
+            }
             catch (Exception e) { imageState = "unusable"; imageDetail = e.Message; UpdateState(); return; }
             // whether the image can start with Secure Boot (shim and MokManager in /secureboot): it takes the reading of the image up to
             // that folder, so it is done meanwhile, and the box of Secure Boot waits for it

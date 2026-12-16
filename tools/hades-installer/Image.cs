@@ -5,8 +5,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Hades.Installer
 {
@@ -111,6 +113,125 @@ namespace Hades.Installer
         public bool Layered;
     }
 
+    // The image file that is chosen in the window, held open from the moment that it is chosen until another one is, or the
+    // program ends. Its handle shares reading only: while it is open, Windows lets no program write to the file, rename it or
+    // delete it (and a file that a program has open for writing, a download that has not finished, cannot be held: Hold says
+    // so). Every reading of it (its plan, its SHA-256, what Secure Boot takes from it, the write to a disk) opens that same
+    // file again from that handle (ReOpenFile), not by its name: what was checked against what vouches for it is what is
+    // written, byte for byte, whatever happens meanwhile to its name or to the folders of its path. On a file system that
+    // cannot open a file again from a handle it is opened by its name, and used only when that is still the file that is held
+    // (the same volume, the same number of the file in it).
+    static class ImageFile
+    {
+        const uint GenericRead = 0x80000000, ShareRead = 1;
+        const int SharingViolation = 32, LockViolation = 33;
+        static readonly object gate = new object();
+        static string held; // its full path
+        static FileStream file;
+
+        // The window says so (Program): what Operations writes is an image that is held, and none other
+        public static bool Required;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, uint share, uint flags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(SafeFileHandle file, byte[] info);
+
+        static string Changed
+        {
+            get { return L.T("The image file changed after it was checked. Nothing was written: choose it again."); }
+        }
+
+        public static void Hold(string path)
+        {
+            string full = Path.GetFullPath(path);
+            FileStream f;
+            try { f = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read, 4096); }
+            catch (IOException e)
+            {
+                int code = Marshal.GetHRForException(e) & 0xFFFF;
+                if (code != SharingViolation && code != LockViolation) throw;
+                throw new IOException(L.T("The image file is open for writing in another program (a download that has not " +
+                                          "finished?). Choose it again once that program is done with it."), e);
+            }
+            lock (gate)
+            {
+                Drop();
+                held = full;
+                file = f;
+            }
+            Log.Line("image " + full + ": held, nothing can change it while it is chosen");
+        }
+
+        public static void Release()
+        {
+            lock (gate) Drop();
+        }
+
+        static void Drop()
+        {
+            if (file != null) file.Dispose();
+            file = null;
+            held = null;
+        }
+
+        static bool IsHeld(string path)
+        {
+            return file != null && string.Equals(held, Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase);
+        }
+
+        // The image at path, to read from its start: the file that is held when it is that one, else by its name
+        public static FileStream Open(string path, int buffer)
+        {
+            lock (gate)
+                if (IsHeld(path)) return Again(buffer);
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, buffer);
+        }
+
+        // Before a disk is changed for an image: in the window, it is the file that is held, and it can still be read as that
+        public static void Confirm(string path)
+        {
+            lock (gate)
+            {
+                if (!IsHeld(path))
+                {
+                    if (!Required) return;
+                    Log.Line("image " + path + ": it is not the one that is held (" + (held ?? "none") + ")");
+                    throw new InvalidOperationException(Changed);
+                }
+                using (Again(4096)) { }
+            }
+        }
+
+        static FileStream Again(int buffer)
+        {
+            SafeFileHandle h = ReOpenFile(file.SafeFileHandle, GenericRead, ShareRead, 0);
+            if (!h.IsInvalid) return new FileStream(h, FileAccess.Read, buffer, false);
+            int error = Marshal.GetLastWin32Error();
+            h.Dispose();
+            var f = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.Read, buffer);
+            if (SameFile(f.SafeFileHandle, file.SafeFileHandle))
+            {
+                Log.Line("image: opened again by its name (" + error + "), and it is the file that is held");
+                return f;
+            }
+            f.Dispose();
+            Log.Line("image " + held + ": its name is not the file that is held any more");
+            throw new IOException(Changed);
+        }
+
+        // Two handles of the same file: the serial number of their volume and the number of the file in it
+        // (BY_HANDLE_FILE_INFORMATION, from byte 28: the serial, the size, the links, the number)
+        static bool SameFile(SafeFileHandle a, SafeFileHandle b)
+        {
+            byte[] x = new byte[52], y = new byte[52];
+            if (!GetFileInformationByHandle(a, x) || !GetFileInformationByHandle(b, y)) return false;
+            return BitConverter.ToUInt32(x, 28) == BitConverter.ToUInt32(y, 28) && BitConverter.ToUInt32(x, 44) == BitConverter.ToUInt32(y, 44) &&
+                   BitConverter.ToUInt32(x, 48) == BitConverter.ToUInt32(y, 48);
+        }
+    }
+
     static class Engine
     {
         public const int Chunk = 4 * 1024 * 1024;
@@ -150,7 +271,7 @@ namespace Hades.Installer
         // The size of the image as it will be written. For a .gz, what its trailer says (modulo 4 GiB).
         public static long ImageSize(string path)
         {
-            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (FileStream f = ImageFile.Open(path, 4096))
             {
                 if (!IsGzip(path)) return f.Length;
                 if (f.Length < 18) throw new InvalidDataException(L.T("The image file is incomplete."));
@@ -194,14 +315,14 @@ namespace Hades.Installer
 
         static Stream Open(string path)
         {
-            var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+            FileStream file = ImageFile.Open(path, 1 << 20);
             return IsGzip(path) ? (Stream)new GZipStream(file, CompressionMode.Decompress) : file;
         }
 
         public static string FileHash(string path, Progress progress, Func<bool> cancelled)
         {
             using (var sha = SHA256.Create())
-            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
+            using (FileStream f = ImageFile.Open(path, 1 << 20))
             {
                 var buffer = new byte[Chunk];
                 long done = 0;
