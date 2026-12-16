@@ -17,8 +17,11 @@
 //   FAKECEC_HPD_AT   ms after the first claim of a device type: the display goes away and comes back (the
 //                    adapter is unconfigured and claims again from the address it held)
 //   FAKECEC_HPD_TAKEN  an address that another device takes while the display is away
-//   FAKECEC_KEYS_AT  ms after the first claim, separated by commas: the TV sends <User Control Pressed> "up" and
-//                    <User Control Released> to the address the adapter holds then
+//   FAKECEC_KEYS_AT  ms after the first claim, separated by commas: the TV sends <User Control Pressed> "up" to
+//                    the address the adapter holds then, and <User Control Released> to it 70 ms later, the
+//                    soonest a CEC line carries it (the signal free time of a new frame of the same initiator,
+//                    7 bit periods of 2.4 ms, then a start bit of 4.5 ms and two blocks of 24 ms, 69.3 ms; libCEC
+//                    gives a release the time since its press, and one in the same millisecond, none, as a press)
 // The TV answers <Give Device Power Status> (on), <Give Physical Address>, <Give OSD Name>, <Get CEC Version> and
 // <Get Menu Language>, and refuses <Give Device Vendor ID> (<Feature Abort>).
 #define _GNU_SOURCE
@@ -47,6 +50,7 @@
 #define EVQ 32
 #define RXQ 64
 #define PA_VALID 0x1000
+#define KEY_RELEASE_MS 70
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static bool fake[MAXFD];
@@ -62,7 +66,9 @@ static bool configured;
 static bool taken[16], unclear[16];
 static long hpd_at = -1, keys_at[8];
 static int nkeys, hpd_taken = -1;
-static bool hpd_done, keys_done[8];
+static bool hpd_done, keys_done[8], keys_released[8];
+static long keys_release_at[8];
+static int keys_to[8];
 static long first_claim = -1;
 static FILE *lg;
 static bool ready;
@@ -275,17 +281,26 @@ static void tick(void)
   }
   for (int k = 0; k < nkeys; k++)
   {
+    if (keys_done[k] && !keys_released[k] && t >= keys_release_at[k])
+    {
+      uint8_t release[] = {CEC_MSG_USER_CONTROL_RELEASED};
+      keys_released[k] = true;
+      rx(0, (uint8_t)keys_to[k], release, 1);
+      say("KEY released -> %X", keys_to[k]);
+    }
     if (keys_done[k] || t < keys_at[k])
       continue;
     keys_done[k] = true;
     if (!configured || las.log_addr[0] >= 15)
     {
+      keys_released[k] = true;
       say("KEY none: no address held");
       continue;
     }
-    uint8_t press[] = {CEC_MSG_USER_CONTROL_PRESSED, 0x01}, release[] = {CEC_MSG_USER_CONTROL_RELEASED};
+    uint8_t press[] = {CEC_MSG_USER_CONTROL_PRESSED, 0x01};
     rx(0, las.log_addr[0], press, 2);
-    rx(0, las.log_addr[0], release, 1);
+    keys_to[k] = las.log_addr[0];
+    keys_release_at[k] = t + KEY_RELEASE_MS;
     say("KEY up -> %X", las.log_addr[0]);
   }
 }
