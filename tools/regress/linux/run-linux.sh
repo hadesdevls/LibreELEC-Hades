@@ -30,9 +30,17 @@
 #           lspcon_ls_src.py on them: where the driver switches the chip and reads each switch back, what it does when
 #           a switch or a detection finds something wrong, and what keeps away from the chip's native AUX while it is
 #           in that mode. And the other way: each mutant of lspcon_ls_src.py made in them, caught by a rule.
+#   dcetunnel  Dolby Vision on AMD DCE 11.2 and 12 (the byte tunnel of linux-9969, 9970, 9888, 9889, 9280 and 9281): the
+#           display core of the source, with what every patch of the recipe changes in drivers/gpu/drm/amd and
+#           include/linux/hdmi.h (in the order of scripts/unpack and with -F0), built on the host over a fake register
+#           file (dce/t_main.c, dce/build.sh): without the tunnel, the same register writes, in the same order and from
+#           the same functions, as the same source without linux-9281 (found by its content); with it, the registers of
+#           the tunnel through each input path of amdgpu.dvbridge_dce_input, the way out, the InfoFrames, the read back,
+#           the CRC and the checks of amdgpu_dm. And the other way: each mutation of dce/mutate.py, on a copy of the
+#           source, caught by the ordinary scenarios or by the checks of the tunnel.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus and lspconls; pconpolicy and pconcommon need
-# only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, lspconls and dcetunnel; pconpolicy
+# and pconcommon need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/../lib/regress.sh"
@@ -44,13 +52,21 @@ packets() {
   RG_TREE=$RG_W/le $RG_PY "$HERE/dcn_packets.py" patch "$@" && $RG_PY "$HERE/dcn_packets.py" sweep "$1"
 }
 
+# kernel_archive <LibreELEC tree>: the archive of the kernel of Generic in REGRESS_SOURCES, checked against its
+# PKG_SHA256; or, with status 1, why not
+kernel_archive() {
+  local ver sha name tb
+  read -r ver sha name < <($RG_PY "$HERE/dcn_packets.py" recipe "$1/packages/linux/package.mk")
+  [ -n "$ver" ] && [ ${#sha} = 64 ] && [ -n "$name" ] || { echo "no version or hash of linux at $REGRESS_LE_REF"; return 1; }
+  tb=$(rg_source linux "$name") || { echo "no $name in REGRESS_SOURCES"; return 1; }
+  [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { echo "sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
+  echo "$tb"
+}
+
 stage_dcnhdr10plus() {
-  local T=$RG_W/le S=$RG_W/src M=$RG_W/mutant ver sha name tb L n
+  local T=$RG_W/le S=$RG_W/src M=$RG_W/mutant tb L n
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item dcnhdr10plus FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
-  read -r ver sha name < <($RG_PY "$HERE/dcn_packets.py" recipe "$T/packages/linux/package.mk")
-  [ -n "$ver" ] && [ ${#sha} = 64 ] && [ -n "$name" ] || { rg_item dcnhdr10plus FAILED "no version or hash of linux at $REGRESS_LE_REF"; return 1; }
-  tb=$(rg_source linux "$name") || { rg_item dcnhdr10plus FAILED "no $name in REGRESS_SOURCES"; return 1; }
-  [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { rg_item dcnhdr10plus FAILED "sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item dcnhdr10plus FAILED "$tb"; return 1; }
   rg_fresh "$S" "$M"
   tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/amd/display/dc/dio/*' \
     '*/drivers/gpu/drm/amd/display/dc/hpo/*' || { rg_item dcnhdr10plus FAILED "unpack $tb"; return 1; }
@@ -206,4 +222,87 @@ stage_lspconls() {
   rg_rm "$T" "$S"
 }
 
-rg_main "dcnhdr10plus pconpolicy pconcommon lspconls" "$@"
+stage_dcetunnel() {
+  local T=$RG_W/le D=$RG_W/dce X=$HERE/dce tb L n m by rb rn rt total=0 caught=0 missed=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item dcetunnel FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item dcetunnel FAILED "$tb"; return 1; }
+  rg_fresh "$D"
+  mkdir -p "$D/new" "$D/base" "$D/shim/include/linux" || return 1
+  tar -xf "$tb" --strip-components=1 -C "$D/new" --wildcards '*/drivers/gpu/drm/amd/display/*' \
+    '*/drivers/gpu/drm/amd/include/*' '*/include/linux/hdmi.h' || { rg_item dcetunnel FAILED "unpack $tb"; return 1; }
+  cp -a "$D/new/." "$D/base"
+  L=$RG_W/logs/dcetunnel-patch.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$X/patch.py" "$D/new"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/dcetunnel-patch-base.log &&
+    rg_log "$L" env RG_TREE="$T" $RG_PY "$X/patch.py" "$D/base" without
+  [ "$(rg_exit "$L")" = 0 ] || { rg_item dcetunnel FAILED "exit $(rg_exit "$L"); $(rg_last "$L")"; rg_rm "$T" "$D"; return 1; }
+  # the shim: its own headers, the part of linux/hdmi.h that the display core uses, and os_types.h of the display core
+  cp -a "$X/shim/." "$D/shim" &&
+    $RG_PY "$X/gen-hdmi.py" "$D/new/include/linux/hdmi.h" > "$D/shim/include/linux/hdmi.h" &&
+    cp "$X/shim/os_types.h" "$D/new/drivers/gpu/drm/amd/display/dc/os_types.h" &&
+    cp "$X/shim/os_types.h" "$D/base/drivers/gpu/drm/amd/display/dc/os_types.h" || { rg_item dcetunnel FAILED "shim"; return 1; }
+  L=$RG_W/logs/dcetunnel-build.log
+  rg_log "$L" sh -c 'bash "$1/build.sh" "$2/base" "$2/out-base" base "$2/shim" && bash "$1/build.sh" "$2/new" "$2/out-new" new "$2/shim"' \
+    sh "$X" "$D"
+  if [ "$(rg_exit "$L")" != 0 ]; then
+    rg_item dcetunnel.normal FAILED "build: $(grep -a -E '^(COMPILE-FAILED|PATCH|no )' "$L" | head -n 3 | tr '\n' ';') $(rg_last "$L")"
+    rg_item dcetunnel FAILED "not built"
+    rg_item dcetunnel.mutants NOT-RUN "not built"
+    rg_rm "$T" "$D"
+    return 1
+  fi
+  # without the tunnel, the tree without linux-9281 and the tree with it write the same registers, in the same order,
+  # from the same functions of the display core
+  ASAN_OPTIONS=detect_leaks=0 "$D/out-base/t" normal "$D/out-base/normal.log" > "$RG_W/logs/dcetunnel-base-normal.txt" 2>&1
+  rb=$?
+  ASAN_OPTIONS=detect_leaks=0 "$D/out-new/t" normal "$D/out-new/normal.log" > "$RG_W/logs/dcetunnel-new-normal.txt" 2>&1
+  rn=$?
+  ASAN_OPTIONS=detect_leaks=0 "$D/out-new/t" tunnel > "$RG_W/logs/dcetunnel-new-tunnel.txt" 2>&1
+  rt=$?
+  n=$(grep -a -c -v '^==' "$D/out-new/normal.log" 2> /dev/null)
+  if [ $rb = 0 ] && [ $rn = 0 ] && cmp -s "$D/out-base/normal.log" "$D/out-new/normal.log" && [ "${n:-0}" -ge 1000 ] &&
+     [ "$(rg_san "$RG_W/logs/dcetunnel-base-normal.txt")" = 0 ] && [ "$(rg_san "$RG_W/logs/dcetunnel-new-normal.txt")" = 0 ]; then
+    rg_item dcetunnel.normal PASSED "ordinary scenarios on DCE 11.2 and 12, without and with linux-9281: the same $n register writes, in the same order, from the same functions; $(grep -a -m1 '^left out' "$RG_W/logs/dcetunnel-patch-base.log"); $(tail -n 1 "$D/out-new/normal.log")"
+  else
+    rg_item dcetunnel.normal FAILED "exit $rb (without linux-9281), $rn (with it); $(cmp "$D/out-base/normal.log" "$D/out-new/normal.log" 2>&1 | head -n 1); $(rg_last "$RG_W/logs/dcetunnel-new-normal.txt")"
+  fi
+  L=$RG_W/logs/dcetunnel-new-tunnel.txt
+  if [ $rt = 0 ] && grep -a -q '^tunnel: [0-9]* checks, 0 failures$' "$L" && ! grep -a -q '^FAIL' "$L" && [ "$(rg_san "$L")" = 0 ]; then
+    rg_item dcetunnel PASSED "the tunnel on DCE 11.2 and 12, through each input path: $(grep -a '^tunnel: ' "$L" | tail -n 1)"
+  else
+    rg_item dcetunnel FAILED "$(grep -a -m3 '^FAIL' "$L" | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: each mutation of mutate.py, on a copy of the tree with linux-9281, is caught by the ordinary
+  # scenarios (a run that fails or writes other registers) or by the checks of the tunnel
+  L=$RG_W/logs/dcetunnel-mutants.log
+  : > "$L"
+  for m in $($RG_PY "$X/mutate.py" --list); do
+    total=$((total + 1))
+    rg_rm "$D/mut" "$D/out-mut"
+    cp -a "$D/new" "$D/mut"
+    if ! $RG_PY "$X/mutate.py" "$D/mut" "$m" > /dev/null 2>> "$L"; then
+      echo "NOT APPLIED $m" >> "$L"; missed="$missed $m"; continue
+    fi
+    if ! bash "$X/build.sh" "$D/mut" "$D/out-mut" new "$D/shim" > "$D/build-mut.txt" 2>&1; then
+      echo "NOT BUILT $m: $(tail -n 1 "$D/build-mut.txt")" >> "$L"; missed="$missed $m"; continue
+    fi
+    by=""
+    ASAN_OPTIONS=detect_leaks=0 "$D/out-mut/t" normal "$D/out-mut/normal.log" > /dev/null 2>&1 || by="$by normal-run"
+    cmp -s "$D/out-base/normal.log" "$D/out-mut/normal.log" || by="$by normal-writes"
+    ASAN_OPTIONS=detect_leaks=0 "$D/out-mut/t" tunnel > "$D/tunnel-mut.txt" 2>&1 ||
+      by="$by tunnel($(grep -a -c '^FAIL' "$D/tunnel-mut.txt") failures)"
+    if [ -n "$by" ]; then
+      caught=$((caught + 1)); echo "caught $m:$by" >> "$L"
+    else
+      missed="$missed $m"; echo "NOT CAUGHT $m" >> "$L"
+    fi
+  done
+  if [ "$total" -ge 99 ] && [ "$caught" = "$total" ]; then
+    rg_item dcetunnel.mutants PASSED "$caught of $total mutations caught"
+  else
+    rg_item dcetunnel.mutants FAILED "$caught of $total mutations caught; not caught:${missed:- none}"
+  fi
+  rg_rm "$T" "$D"
+}
+
+rg_main "dcnhdr10plus pconpolicy pconcommon lspconls dcetunnel" "$@"
