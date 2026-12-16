@@ -658,6 +658,20 @@ MUTANTS = [
     m('bdanalysis-format-read-unlocked', BDI,
       [('  // Hades: (m_clip is what ProcessEvent() changes)\n  std::unique_lock lock(m_eventLock);\n', '')],
       {'bluray_analysis_src': 1}),
+    # ---- (2.0) what an update took away and Hades keeps (fix/kept_src.py): curl's name check off with
+    # verifypeer=false, and only then; the DRM PRIME settings on x86
+    m('kept-curl-name-checked-without-peer', 'xbmc/filesystem/CurlFile.cpp',
+      [('    g_curlInterface.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0);\n', '')], {'kept_src': 2}),
+    m('kept-curl-name-never-checked', 'xbmc/filesystem/CurlFile.cpp',
+      [('    g_curlInterface.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0);\n  }\n',
+        '  }\n  g_curlInterface.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0);\n')], {'kept_src': 2}),
+    m('kept-prime-decoder-hidden-again', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp',
+      [('USEPRIMEDECODER);\n  setting->SetVisible(true);', 'USEPRIMEDECODER);\n  setting->SetVisible(!expertOnly);')],
+      {'kept_src': 1}),
+    m('kept-prime-decoder-expert-always', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp',
+      [('GetBuildTargetCpuFamily() == "x86" &&', 'GetBuildTargetCpuFamily() == "x86" ||')], {'kept_src': 1}),
+    m('kept-prime-renderer-hidden-again', 'xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp',
+      [('    setting->SetVisible(true);\n', '    setting->SetVisible(false);\n')], {'kept_src': 1}),
     m('cecline-nack-dead', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  if (status & (TX_OK | TX_NACK))', '  if (status & TX_OK)')], {'cecline': 1}),
     m('cecline-one-is-enough', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  return deadInRow >= DEAD_IN_ROW;', '  return deadInRow >= 1;')], {'cecline': 5}),
     # (Hades 1.2) one poll a look, as before: libCEC was asked to open the line between two polls without a result

@@ -364,6 +364,11 @@
 #             more fetches at once than before, each image fetched once, a release cancelling its fetch, a cached
 #             copy that does not load fetched as before), each with address and undefined and with thread
 #             sanitizers (jobs/jobs_build.sh), with their mutants
+#   kept      (2.0) in the source, what an update took away and Hades keeps (fix/kept_src.py): with the
+#             protocol option verifypeer=false, curl's host name check off together with the peer check, and
+#             only then (curl 8.24.0 no longer takes the name from the common name of a certificate); on x86, the
+#             DRM PRIME settings kept in the settings, at the expert level while the decoder is off (Kodi
+#             214b6bd hid them), with their mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -607,6 +612,7 @@ build() {
                          $S/fix/bluray_analysis_test.cpp $FFB/lib/libavformat.a $FFB/lib/libavcodec.a \
                          $FFB/lib/libavutil.a -lm -pthread -o $D/t ;;
       bluray_analysis_src) cp $S/fix/bluray_analysis_src_check.py $D/t ;;
+      kept_src) cp $S/fix/kept_src.py $D/t ;;
       pieces) $RG_PY $S/fix/pieces_gen.py $K $D/gen && $CXX $SAN -fno-sanitize-recover=all -I $D/gen -I $S/fix/stubs \
                 -I $K/$GB/drm -I $X -isystem $DRM -isystem $DRM/libdrm $K/$GB/drm/DRMConnector.cpp $K/$GB/drm/DRMObject.cpp \
                 $S/fix/pieces_test.cpp -o $D/t ;;
@@ -1071,7 +1077,7 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|gainmapheif_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src|kept_src) $RG_PY $D/t $K ;;
     bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
     guiinfo_src) $RG_PY $D/t $K ;;
     # (in real time, six scenarios at a time: a few minutes)
@@ -1188,6 +1194,7 @@ pass_re() {
     power_src) echo '^POWER-SRC PASSED$' ;;
     filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
     bluray_analysis_src) echo '^BLURAY-ANALYSIS-SRC PASSED$' ;;
+    kept_src) echo '^KEPT-SRC PASSED$' ;;
     bluray_analysis) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     filecache|cacheturns) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     netcache) echo '^NETCACHE PASSED: [0-9]+ of [0-9]+$' ;;
@@ -2299,5 +2306,13 @@ stage_jobs() {
   mutants_clean
 }
 STAGES="$STAGES jobs"
+
+# (2.0) what an update took away and Hades keeps, in the source (fix/kept_src.py), with its mutants
+stage_kept() {
+  check kept_src
+  mutants kept_src
+  mutants_clean
+}
+STAGES="$STAGES kept"
 
 rg_main "$STAGES" "$@"
