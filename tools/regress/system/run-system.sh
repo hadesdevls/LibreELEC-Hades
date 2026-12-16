@@ -16,6 +16,10 @@
 #              samba-config of REGRESS_SYSTEM_BEFORE as the reference (the smb.conf of ordinary names the same byte for
 #              byte); and two mutants of the tree's samba-config that must not pass: one that writes nothing, and one
 #              that ends with an error
+#   diagfilter the filter of the diagnostics and pastekodi (diag_filter_test.sh): a password on the kernel's command
+#              line in the files that are not logs, the shares of drives that Samba renamed, a DisplayID block cut
+#              short or longer than its section, and what pastekodi uploads; those of REGRESS_SYSTEM_BEFORE must fail
+#              exactly those 9 checks
 # What is tested comes from the tree (REGRESS_LE_REF, by git archive); the tools, from REGRESS_LE_BUILD and the system
 # tree REGRESS_LE_SYSTEM (default: image/system of REGRESS_LE_BUILD), read only. Every mutant's failure is its own: each
 # failed check is one that it takes out (rg_fails with an identity).
@@ -122,4 +126,20 @@ stage_autoshare() {
   rg_rm "$D"
 }
 
-rg_main "harness mkimage firewall autoshare" "$@"
+stage_diagfilter() {
+  local T=$RG_W/diagfilter/tree P=$RG_W/diagfilter/before L v SD=packages/sysutils/hades-diag/scripts PK=packages/mediacenter/kodi/scripts/pastekodi
+  [ -x "$SYS/usr/bin/busybox" ] || { rg_item diagfilter FAILED "no busybox in the system tree $SYS"; return 1; }
+  rg_le_tree "$T" $SD $PK
+  L=$RG_W/logs/diagfilter.log
+  rg_log "$L" bash "$HERE/diag_filter_test.sh" "$SYS" "$T/$SD" "$T/$PK"
+  v=$(rg_pass "$L" '^DIAGFILTER: [0-9]+ checks passed, 0 failed$' '^  FAIL ')
+  rg_item diagfilter "$(rg_say "$v")" "$(rg_rest "$v")"
+  before "$P" $SD $PK || { rg_item diagfilter.before FAILED "no hades-diag or pastekodi at $BEFORE"; return 1; }
+  L=$RG_W/logs/diagfilter.before.log
+  rg_log "$L" bash "$HERE/diag_filter_test.sh" "$SYS" "$P/$SD" "$P/$PK"
+  v=$(rg_fails "$L" 9 '^  FAIL ' '^  FAIL (1a|1b|2a|2b|3b|3c|4a|4b|4d) ')
+  rg_item diagfilter.before "$(rg_say "$v")" "$(rg_rest "$v") (the filter and pastekodi of $BEFORE)"
+  rg_rm "$RG_W/diagfilter"
+}
+
+rg_main "harness mkimage firewall autoshare diagfilter" "$@"
