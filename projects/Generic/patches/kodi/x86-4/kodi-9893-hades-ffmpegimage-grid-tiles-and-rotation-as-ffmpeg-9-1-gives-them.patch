@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:41:55 +0000
+Subject: [PATCH] [Hades][FFmpegImage] Grid tiles and rotation as FFmpeg 9.1
+ gives them
+
+FFmpeg 9.1 (libavformat 63.10) gives a stream group its entries
+(streams or child groups) and side data of its own, and deprecates
+AVStreamGroup.streams and nb_streams and
+AVStreamGroupTileGrid.coded_side_data and nb_coded_side_data, which
+CFFmpegImage read for a picture's grid (HEIF, AVIF): 15 warnings when
+FFmpegImage.cpp is built. The tiles are now read through
+KODI::STREAMGROUP (StreamGroupStreams.h), as the demuxer already reads
+the streams of a group, so an entry that is a child group is no tile
+and an index out of range is refused as before; and with 9.1 the
+grid's rotation (irot, imir) is read from the group's side data, where
+9.1 puts it (its demuxer copies it to the grid's deprecated field only
+for compatibility, the same bytes). Before 9.1 both are read as before.
+---
+ xbmc/guilib/FFmpegImage.cpp | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/guilib/FFmpegImage.cpp b/xbmc/guilib/FFmpegImage.cpp
+index ba3f7bde0dcb516f832ab862c3d6c55c2ae0b2e2..7dd3893656dbcf36d68c5542fd62489fea24aa93 100644
+--- a/xbmc/guilib/FFmpegImage.cpp
++++ b/xbmc/guilib/FFmpegImage.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "ServiceBroker.h"
+ #include "cores/FFmpeg.h"
++#include "cores/VideoPlayer/DVDDemuxers/StreamGroupStreams.h"
+ #include "guilib/ImageHdrMetadata.h"
+ #include "guilib/Texture.h"
+ #include "pictures/HdrGainMapHeif.h"
+@@ -675,12 +676,14 @@ AVFrame* CFFmpegImage::ExtractTileGridFrame()
+   }
+ 
+   // FFmpeg 7.x gives a tile's number here, not its stream's, so a tile used twice runs past them
++  // (Hades: the group's streams read from its entries, as FFmpeg 9.1 lists them: an entry that is a
++  // group of its own is no tile)
+   for (unsigned int i = 0; i < grid->nb_tiles; ++i)
+   {
+-    if (grid->offsets[i].idx >= m_tileGrid->nb_streams)
++    if (!KODI::STREAMGROUP::Stream(m_tileGrid, grid->offsets[i].idx))
+     {
+       CLog::LogF(LOGERROR, "Tile {} refers to stream {} of {}", i, grid->offsets[i].idx,
+-                 m_tileGrid->nb_streams);
++                 KODI::STREAMGROUP::Size(m_tileGrid));
+       return nullptr;
+     }
+   }
+@@ -697,7 +700,7 @@ AVFrame* CFFmpegImage::ExtractTileGridFrame()
+     // a tile may be placed more than once
+     for (unsigned int i = 0; !failed && i < grid->nb_tiles; ++i)
+     {
+-      const AVStream* stream = m_tileGrid->streams[grid->offsets[i].idx];
++      const AVStream* stream = KODI::STREAMGROUP::Stream(m_tileGrid, grid->offsets[i].idx);
+       if (stream->index != pkt->stream_index)
+         continue;
+ 
+@@ -739,9 +742,15 @@ AVFrame* CFFmpegImage::ExtractTileGridFrame()
+   }
+ 
+ #if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(61, 9, 100)
+-  // irot/imir of a grid apply to the grid, not its tiles
++  // irot/imir of a grid apply to the grid, not its tiles (Hades: FFmpeg 9.1 gives them to the
++  // group, and to the grid only as a deprecated copy)
++#if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(63, 10, 100)
++  const AVPacketSideData* sideData{av_packet_side_data_get(
++      m_tileGrid->coded_side_data, m_tileGrid->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)};
++#else
+   const AVPacketSideData* sideData{av_packet_side_data_get(
+       grid->coded_side_data, grid->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX)};
++#endif
+   AVFrameSideData* matrix{
+       sideData ? av_frame_new_side_data(canvas, AV_FRAME_DATA_DISPLAYMATRIX, sideData->size)
+                : nullptr};
