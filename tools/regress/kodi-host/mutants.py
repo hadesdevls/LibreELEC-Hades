@@ -38,6 +38,7 @@ DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
 VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
 FM = 'xbmc/cores/VideoPlayer/FilmMemory.cpp'
+SAH = 'xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h'
 FPO, OWN = G + 'FramePackedOwn.h', G + 'OwnScanout.cpp'
 EGLC, ATOM = G + 'WinSystemGbmEGLContext.cpp', G + 'drm/DRMAtomic.cpp'
 LS, WSG, EGLES = G + 'drm/LinkStatus.h', G + 'WinSystemGbm.cpp', G + 'WinSystemGbmGLESContext.cpp'
@@ -2734,4 +2735,18 @@ MUTANTS = [
       [('return CVariant{help.empty() ? said : said + "[CR]" + help};',
         'return CVariant{help.empty() ? said : help + "[CR][CR]" + said};')],
       {'settings_default_src': 1}),
+    # (2.0, the stage sceneahead) HDR10 mapped by its own scene, measured further ahead (SceneAhead.h): the queue
+    # longer where the video is not mapped by its scene; above the renderer's buffers; surfaces more for dual-layer
+    # Dolby Vision, for a stream not PQ, above the 32 made at a time; the render pictures not kept for them
+    m('sceneahead-not-mapped', SAH, [('  const int more = sceneMapped && lookAhead > 0 ? lookAhead : 0;',
+                                      '  const int more = lookAhead > 0 ? lookAhead : 0;')], {'scene_ahead': 3}),
+    m('sceneahead-above-buffers', SAH, [('  return std::min(allowed + more, renderBuffers);',
+                                         '  return allowed + more;')], {'scene_ahead': 6}),
+    m('sceneahead-dual-layer', SAH, [('!wanted || !pq || dualLayer || surfaces', '!wanted || !pq || surfaces')],
+      {'scene_ahead': 6}),
+    m('sceneahead-not-pq', SAH, [('!wanted || !pq || dualLayer || surfaces', '!wanted || dualLayer || surfaces')],
+      {'scene_ahead': 6}),
+    m('sceneahead-above-32', SAH, [(' || surfaces > SURFACES_MAX - MORE)', ')')], {'scene_ahead': 3}),
+    m('sceneahead-no-render-pictures', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp',
+      [('      m_vaapiOutput.ReserveRenderPictures(NUM_RENDER_PICS + m_sceneAheadMore);\n', '')], {'scene_ahead': 2}),
 ]

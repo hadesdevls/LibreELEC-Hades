@@ -205,6 +205,11 @@
 #             the test that destroy every buffer with the EGL surface as Mesa and NVIDIA's egl-gbm do): the old
 #             surface freed, nothing given back to a buffer that is gone, and the framebuffer on the screen closed,
 #             not removed, so that the plane keeps it (surface_src.py: CreateOutputSurface() marks it first)
+#   sceneahead 2.0: HDR10 mapped by its own scene, measured further ahead (SceneAhead.h; video/scene_ahead_test.cpp):
+#             the render queue as before wherever the setting is off or the video is not mapped by its scene, 2
+#             pictures more with VA-API where it is, never above the renderer's buffers; 2 more surfaces of a VA-API
+#             decoder only for a PQ stream with the setting on, none for dual-layer Dolby Vision, never above 32; and
+#             in the source, the render manager, the player, the decoder and the renderer taking it as written
 #   cefix     the fixes taken from CoreELEC's forks (CREDITS.md names them): Kodi's TestAEPackIEC61937,
 #             TestAEStreamParser and TestAEChannelLayout with googletest, built as a release build is (NDEBUG) with
 #             the sanitizers (the IEC 61937 packers, a DTS header without a channel arrangement, the top-back channels
@@ -662,6 +667,9 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       settings_default_src) cp $S/ux/settings_default_src.py $D/t ;;
       held_sound_src) cp $S/ux/held_sound_src.py $D/t ;;
       signal_src) cp $S/ux/signal_src.py $D/t ;;
+      # (Hades 2.0: HDR10 mapped by its own scene, measured further ahead, SceneAhead.h; with the source of the render
+      # manager, the player, VA-API and the renderer read where they take it)
+      scene_ahead) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/video/scene_ahead_test.cpp -o $D/t ;;
       # (Hades 1.2.3: where a correction of the sync of a passthrough stream lands, ActiveAESyncLanding.h)
       sync_landing) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/sync_landing_test.cpp -o $D/t ;;
       # (Hades 1.2.3, av3: the display latency measured elsewhere, taken until a mode is measured, and taken at a seek,
@@ -924,7 +932,7 @@ pass_re() {
     subtitle_bars_src) echo '^SUBTITLE-BARS-SRC PASSED$' ;;
     settings_default_src) echo '^SETTINGS-DEFAULT-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
-    picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode) echo '^PASSED$' ;;
+    picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
     vrr_pacer) echo '^interval against the one asked for: ' ;;
     chroma_step) echo '^CHROMA-STEP PASSED$' ;;
@@ -1571,6 +1579,14 @@ STAGES="$STAGES surface"
 stage_surface() {
   check gbm_surface
   mutants gbm_surface
+  mutants_clean
+}
+
+# 2.0: HDR10 mapped by its own scene, measured further ahead (SceneAhead.h)
+STAGES="$STAGES sceneahead"
+stage_sceneahead() {
+  check scene_ahead
+  mutants scene_ahead
   mutants_clean
 }
 
