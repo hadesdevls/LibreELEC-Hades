@@ -149,13 +149,18 @@ namespace Hades.Installer
             public int CutAt = -1;          // the first answer with a body ends with an error after this many bytes
             public bool NoRanges;           // the server answers a Range with the whole file
             public bool Broken;             // every request fails (not a 404)
+            public Action<string> Missing;  // called with each url that is answered with a 404 (a file that goes up meanwhile)
 
             public Channel.Answer Open(string url, long from)
             {
                 Asked.Add(from + " " + url);
                 if (Broken) throw new NetFailure(url + ": HTTP 503 (made up by the test)");
                 byte[] data;
-                if (!Files.TryGetValue(url, out data)) throw new NetFailure(url + ": HTTP 404", true);
+                if (!Files.TryGetValue(url, out data))
+                {
+                    if (Missing != null) Missing(url);
+                    throw new NetFailure(url + ": HTTP 404", true);
+                }
                 var a = new Channel.Answer();
                 a.Ranged = from == 0 || !NoRanges;
                 int start = a.Ranged ? (int)from : 0;
@@ -318,6 +323,7 @@ namespace Hades.Installer
 
             Release.TestKeys = new[] { Ed25519.PublicKey(RelSeed) };
             Channel.TestRoots = new[] { Ed25519.PublicKey(RootSeed) };
+            Channel.PairPause = 0;
             string dir = Path.Combine(directory, "download");
             try
             {
@@ -330,12 +336,65 @@ namespace Hades.Installer
                           !o.NoList && o.Releases.Count == 2 && o.Releases[0].Version == "2.0" && o.Releases[1].Version == "1.4" &&
                           o.Withdrawn == 1 && o.Trust.Policy == 3 && o.Keep.Count == 4);
                     s.Files.Remove(Base + "hades-policy.json");
+                    s.Files.Remove(Base + "hades-policy.json.sig");
                     o = Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys());
-                    Check("... with no policy published, the keys written in the program: nothing withdrawn, the list kept without a policy",
-                          o.Releases.Count == 3 && o.Withdrawn == 0 && o.Trust.Policy == 0 && o.Keep.Count == 2);
+                    Check("... with no policy published (neither the file nor its signature), the keys written in the program: nothing " +
+                          "withdrawn, the list kept without a policy", o.Releases.Count == 3 && o.Withdrawn == 0 && o.Trust.Policy == 0 && o.Keep.Count == 2);
                     s.Files.Remove(Base + "hades-releases.json");
+                    s.Files.Remove(Base + "hades-releases.json.sig");
                     o = Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys());
-                    Check("... with no list of releases (before 2.0), nothing to offer, and it says so", o.NoList && o.Releases.Count == 0);
+                    Check("... with no list of releases (before 2.0: neither the file nor its signature), nothing to offer, and it says so",
+                          o.NoList && o.Releases.Count == 0);
+
+                    // (only one half of a pair: a channel that is being published, or was published wrong. The policy here names only a
+                    // new key and withdraws 1.4; the list is signed by the key written in the program, which the policy no longer names)
+                    Func<string, bool, string> half = delegate(string gone, bool policyHalf)
+                    {
+                        Server h = Channel3(out images);
+                        byte[] q = PolicyData(5, new[] { RootSeed }, new[] { OtherSeed }, 1040100, "[]");
+                        h.Files[Base + "hades-policy.json"] = q;
+                        h.Files[Base + "hades-policy.json.sig"] = PolicySignature(q, RootSeed);
+                        if (!policyHalf)
+                            h.Files[Base + "hades-releases.json.sig"] = CatalogSignature(OtherSeed, h.Files[Base + "hades-releases.json"]);
+                        h.Files.Remove(Base + gone);
+                        try
+                        {
+                            Channel.Offer got = Channel.Ask(h.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys());
+                            return "offered " + got.Releases.Count + (got.NoList ? ", no list" : "");
+                        }
+                        catch (Incomplete e)
+                        {
+                            int times = h.Asked.FindAll(delegate(string a) { return a.EndsWith(Base + gone); }).Count;
+                            return (e.Policy ? "policy" : "list") + " half, asked " + times;
+                        }
+                        catch (Exception e) { return e.GetType().Name; }
+                    };
+                    string noPolicySig = half("hades-policy.json.sig", true), noPolicy = half("hades-policy.json", true);
+                    string noListSig = half("hades-releases.json.sig", false), noList = half("hades-releases.json", false);
+                    Check("... a policy without its signature, or a signature without its policy: nothing offered (not the keys written " +
+                          "in the program), after asking once more", noPolicySig == "policy half, asked 2" && noPolicy == "policy half, asked 2");
+                    Check("... and the same for the list of releases", noListSig == "list half, asked 2" && noList == "list half, asked 2");
+                    s = Channel3(out images);
+                    byte[] late = s.Files[Base + "hades-policy.json.sig"];
+                    s.Files.Remove(Base + "hades-policy.json.sig");
+                    s.Missing = delegate(string url) { if (url == Base + "hades-policy.json.sig") s.Files[url] = late; };
+                    o = Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys());
+                    Check("... a half that goes up while it waits makes the pair whole, and it is taken as such",
+                          o.Trust.Policy == 3 && o.Releases.Count == 2 && o.Withdrawn == 1);
+                    s = Channel3(out images);
+                    s.Files[Base + "hades-policy.json.sig"] = Utf8("not a signature\n");
+                    bool unreadable = false;
+                    try { Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys()); }
+                    catch (Untrusted) { unreadable = true; }
+                    s = Channel3(out images);
+                    byte[] retired = PolicyData(5, new[] { RootSeed }, new[] { OtherSeed }, 0, "[]");
+                    s.Files[Base + "hades-policy.json"] = retired;
+                    s.Files[Base + "hades-policy.json.sig"] = PolicySignature(retired, RootSeed);
+                    bool olderKey = false;
+                    try { Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys()); }
+                    catch (Untrusted) { olderKey = true; }
+                    Check("... both halves there: a signature that cannot be read stops everything, and so does a list signed by a key " +
+                          "written in the program that the policy no longer names", unreadable && olderKey);
                     s = Channel3(out images);
                     s.Files[Base + "hades-releases.json.sig"] = CatalogSignature(OtherSeed, s.Files[Base + "hades-releases.json"]);
                     bool otherKey = Throws(delegate { Channel.Ask(s.Open, Base, Channel.KeyMap(Channel.RootKeys()), Release.PublisherKeys()); });
@@ -538,6 +597,15 @@ namespace Hades.Installer
                         Pump(delegate { return form.Answered; }, 60);
                         Check("... GitHub out of reach: nothing offered, and it says so", form.Offered == 0 && form.Said.Contains("could not be reached"));
                     }
+                    s.Broken = false;
+                    s.Files.Remove(Base + "hades-policy.json.sig");
+                    using (var form = new DownloadForm(s.Open, Base, dir))
+                    {
+                        form.Show();
+                        Pump(delegate { return form.Answered; }, 60);
+                        Check("... only half of the policy there: nothing offered, and it says to try again in a few minutes",
+                              form.Offered == 0 && form.Said.Contains("Only half of the policy") && form.Said.Contains("few minutes"));
+                    }
                 }
             }
             finally
@@ -634,6 +702,7 @@ namespace Hades.Installer
                                       "the download caught half way stops at Stop, and leaves no part behind\r\n");
                 }
                 s.Files.Remove(Base + "hades-releases.json");
+                s.Files.Remove(Base + "hades-releases.json.sig");
                 using (var form = new DownloadForm(s.Open, Base, dir))
                 {
                     form.Show();

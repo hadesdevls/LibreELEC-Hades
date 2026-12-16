@@ -31,6 +31,14 @@ namespace Hades.Installer
         public Untrusted(string why, Found what = Found.Unreadable) : base(why) { What = what; }
     }
 
+    // A file of the channel without its signature, or the signature without the file (Channel.Pair): the channel is being
+    // published, or was published wrong. Policy: it is the policy of the root keys; else the list of releases.
+    sealed class Incomplete : Exception
+    {
+        public readonly bool Policy;
+        public Incomplete(string why, bool policy) : base(why) { Policy = policy; }
+    }
+
     // A request that failed (in English); Missing: the server says that the address is not there (HTTP 404)
     sealed class NetFailure : Exception
     {
@@ -799,23 +807,47 @@ namespace Hades.Installer
             public List<KeyValuePair<string, byte[]>> Keep = new List<KeyValuePair<string, byte[]>>();
         }
 
-        // What the channel at baseUrl offers: its policy when one is published and one of roots signs it, else the keys
-        // written in this program (pinned); and its signed list of releases. A policy or list that is there and does not
-        // hold stops everything (Untrusted). Throws NetFailure or Untrusted.
-        public static Offer Ask(Opener open, string baseUrl, Dictionary<string, byte[]> roots, byte[][] pinned)
+        // How long Ask waits before it asks once more for a pair of which only one half was there (the tests: 0)
+        internal static int PairPause = 3000;
+
+        // A file of the channel and its signature (url and url + ".sig"): both, or null when the server says of both that they are
+        // not there (a channel of before the policy, or before the list). One without the other is a channel that is being
+        // published (the files of a release go up one after another), or was published wrong: it is asked for once more after a
+        // moment, and then nothing is offered (Incomplete). It never counts as a pair that is not published, which would drop
+        // what the policy says.
+        static byte[][] Pair(Opener open, string url, int max, bool policy)
         {
-            var o = new Offer();
-            byte[] policy = null, policySig = null;
-            try
+            for (int attempt = 0; ; ++attempt)
             {
-                policy = Fetch(open, baseUrl + PolicyName, PolicyMax);
-                policySig = Fetch(open, baseUrl + PolicyName + ".sig", SignatureMax);
+                byte[] data = Half(open, url, max), sig = Half(open, url + ".sig", SignatureMax);
+                if ((data == null) == (sig == null)) return data == null ? null : new[] { data, sig };
+                string why = Shown(url) + (data == null ? " is not there, and its signature is" : " is there, and its signature is not");
+                if (attempt > 0) throw new Incomplete(why, policy);
+                Log.Line("download: " + why + ": asked again in a moment");
+                Thread.Sleep(PairPause);
             }
+        }
+
+        // The bytes at url, or null when the server says that it is not there (HTTP 404)
+        static byte[] Half(Opener open, string url, int max)
+        {
+            try { return Fetch(open, url, max); }
             catch (NetFailure e)
             {
                 if (!e.Missing) throw;
-                policy = null;
+                return null;
             }
+        }
+
+        // What the channel at baseUrl offers: its policy when one is published and one of roots signs it, else the keys
+        // written in this program (pinned); and its signed list of releases. A policy or list that is there and does not
+        // hold stops everything (Untrusted), and so does one that is there without its signature or the other way round
+        // (Incomplete). Throws NetFailure, Untrusted or Incomplete.
+        public static Offer Ask(Opener open, string baseUrl, Dictionary<string, byte[]> roots, byte[][] pinned)
+        {
+            var o = new Offer();
+            byte[][] policyPair = Pair(open, baseUrl + PolicyName, PolicyMax, true);
+            byte[] policy = policyPair != null ? policyPair[0] : null, policySig = policyPair != null ? policyPair[1] : null;
             if (policy != null)
             {
                 o.Trust = AcceptPolicy(policy, policySig, roots);
@@ -827,18 +859,13 @@ namespace Hades.Installer
                 o.Trust = Pinned(pinned);
                 o.TrustNote = "no policy of the root keys published yet: the keys written in this program";
             }
-            byte[] list, listSig;
-            try
+            byte[][] listPair = Pair(open, baseUrl + ReleasesName, ReleasesMax, false);
+            if (listPair == null)
             {
-                list = Fetch(open, baseUrl + ReleasesName, ReleasesMax);
-                listSig = Fetch(open, baseUrl + ReleasesName + ".sig", SignatureMax);
-            }
-            catch (NetFailure e)
-            {
-                if (!e.Missing) throw;
                 o.NoList = true;
                 return o;
             }
+            byte[] list = listPair[0], listSig = listPair[1];
             VerifyOne(list, listSig, o.Trust.Keys, ReleasesPrefix, ReleasesSignatureFormat, ReleasesMax, "list of releases");
             List<ReleaseEntry> all = ParseReleases(list);
             o.Releases = Choices(all, o.Trust);
@@ -1157,7 +1184,14 @@ namespace Hades.Installer
                 if (e.Error != null)
                 {
                     Log.Line("download: the releases were not offered: " + e.Error.Message);
-                    say.Text = e.Error is Untrusted
+                    var half = e.Error as Incomplete;
+                    say.Text = half != null
+                        ? half.Policy
+                            ? L.T("Only half of the policy of LibreELEC Hades was found (the file or its signature is missing): it may be " +
+                                  "being published right now. Nothing was downloaded: try again in a few minutes.")
+                            : L.T("Only half of the list of releases of LibreELEC Hades was found (the file or its signature is missing): it " +
+                                  "may be being published right now. Nothing was downloaded: try again in a few minutes.")
+                        : e.Error is Untrusted
                         ? L.F("What GitHub gave is NOT signed by LibreELEC Hades, so nothing is offered: {0}", e.Error.Message)
                         : L.F("GitHub could not be reached. Check the connection and try again. ({0})", e.Error.Message);
                     say.ForeColor = Ui.Danger;
