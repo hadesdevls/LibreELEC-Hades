@@ -16,9 +16,16 @@
 // takes that lock, and a thread reads a window while the application's thread waits for it
 // (CFrameMoveGuardExit, built with GUIINFO_HAS_EXIT).
 //
+// The shared mode: the application's thread sets System.FPS, replaces the skin, changes an edit
+// control's text and walks the info providers; other threads register and unregister a provider
+// (which is then destroyed) and walk them, read System.FPS and the skin, and get the edit control's
+// text as a script does (xbmcgui.ControlEdit.getText()). Then the application's thread waits with
+// the busy dialog for a job that reads a window first (CGUIDialogBusy::WaitOnEvent()).
+//
 //   guiinfo_bench race <milliseconds>   every thread at once (for ThreadSanitizer), then the order
 //                                       of the changes asked by another thread; BENCH lines
 //   guiinfo_bench windows <milliseconds>  the windows mode (for ThreadSanitizer); BENCH lines
+//   guiinfo_bench shared <milliseconds>   the shared mode (for ThreadSanitizer); BENCH lines
 //   guiinfo_bench measure <calls>       the time of the reads on the application's thread and on
 //                                       another one (a kodi.bin built without the sanitizer);
 //                                       MEASURE lines
@@ -29,20 +36,31 @@
 #include "application/AppEnvironment.h"
 #include "application/AppParams.h"
 #include "application/Application.h"
+#include "addons/Skin.h"
+#include "addons/addoninfo/AddonInfo.h"
+#include "addons/addoninfo/AddonType.h"
 #include "application/FrameMoveGuardLock.h"
 #include "cores/VideoPlayer/Interface/StreamInfo.h"
+#include "dialogs/GUIDialogBusy.h"
 #include "filesystem/SpecialProtocol.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIControlGroup.h"
+#include "guilib/GUIEditControl.h"
+#include "guilib/GUILabel.h"
 #include "guilib/GUIListItem.h"
+#include "guilib/GUITexture.h"
 #include "guilib/GUIWindow.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/WindowIDs.h"
+#include "guilib/guiinfo/GUIInfo.h"
+#include "guilib/guiinfo/GUIInfoLabels.h"
+#include "guilib/guiinfo/GUIInfoProvider.h"
 #include "guilib/guiinfo/GUIInfoProviders.h"
 #include "guilib/guiinfo/PicturesGUIInfo.h"
 #include "interfaces/AnnouncementManager.h"
 #include "interfaces/info/Info.h"
 #include "interfaces/info/InfoBool.h"
+#include "interfaces/legacy/Control.h"
 #include "interfaces/legacy/LanguageHook.h"
 #include "interfaces/legacy/ModuleXbmc.h"
 #include "messaging/ApplicationMessenger.h"
@@ -50,6 +68,8 @@
 #include "profiles/Profile.h"
 #include "profiles/ProfileManager.h"
 #include "settings/SettingsComponent.h"
+#include "threads/Event.h"
+#include "utils/TimeUtils.h"
 #include "utils/log.h"
 #include "video/VideoInfoTag.h"
 #include "windowing/GraphicContext.h"
@@ -819,6 +839,345 @@ int Windows(int milliseconds)
   return 0;
 }
 
+// The state that the interface shares with other threads (shared mode). Each scenario reads with a
+// thread of its own and only through what it checks, so that one race does not order the
+// accesses of another (a walk of the list of providers on one thread, and a change of that list on
+// the application's thread, would order what each thread did before them).
+
+// A provider that comes and goes while Kodi runs, as PVR's does (CPVRGUIInfo: registered as its
+// thread starts, unregistered as it stops, then destroyed). It answers nothing, and reads its own
+// state for each value it is asked for, as a provider does.
+class CBenchProvider : public KODI::GUILIB::GUIINFO::CGUIInfoProvider
+{
+public:
+  bool InitCurrentItem(CFileItem*) override { return false; }
+  bool GetLabel(std::string&,
+                const CFileItem*,
+                int,
+                const KODI::GUILIB::GUIINFO::CGUIInfo&,
+                std::string*) const override
+  {
+    return m_name.empty();
+  }
+  bool GetInt(int&, const CGUIListItem*, int, const KODI::GUILIB::GUIINFO::CGUIInfo&) const override
+  {
+    return m_name.empty();
+  }
+  bool GetBool(bool&, const CGUIListItem*, int, const KODI::GUILIB::GUIINFO::CGUIInfo&) const override
+  {
+    return m_name.empty();
+  }
+
+private:
+  const std::string m_name = "a provider of the bench, with a name long enough for the heap";
+};
+
+// A texture that draws nothing, for the controls that make theirs (the bench renders nothing)
+class CBenchTexture : public CGUITexture
+{
+public:
+  CBenchTexture(float x, float y, float width, float height, const CTextureInfo& texture)
+    : CGUITexture(x, y, width, height, texture)
+  {
+  }
+  CGUITexture* Clone() const override { return new CBenchTexture(*this); }
+  void Begin(KODI::UTILS::COLOR::Color) override {}
+  void Draw(float*, float*, float*, const CRect&, const CRect&, int) override {}
+  void End() override {}
+};
+
+constexpr int CONTROL_EDIT = 9002;
+CGUIEditControl* g_edit = nullptr;
+XBMCAddon::xbmcgui::ControlEdit* g_pythonEdit = nullptr;
+std::atomic<long> g_roundsShared{0};
+std::atomic<long> g_roundsProviderChanges{0};
+std::atomic<long> g_roundsProviderWalks{0};
+std::atomic<long> g_roundsFps{0};
+std::atomic<long> g_roundsSkin{0};
+std::atomic<long> g_roundsEdit{0};
+std::atomic<long> g_editInvalid{0};
+
+// Each skin that the shared mode sets, kept until its threads have ended
+std::vector<std::shared_ptr<ADDON::CSkinInfo>> g_skinsSet;
+
+std::shared_ptr<ADDON::CSkinInfo> MakeSkin()
+{
+  const auto info = std::make_shared<ADDON::CAddonInfo>("skin.bench", ADDON::AddonType::SKIN);
+  return std::make_shared<ADDON::CSkinInfo>(info, RESOLUTION_INFO());
+}
+
+// The edit control of a window and the script's object for it (xbmcgui.ControlEdit), and a skin
+void SetUpShared()
+{
+  CGUITexture::Register(
+      [](float x, float y, float width, float height, const CTextureInfo& texture) -> CGUITexture*
+      { return new CBenchTexture(x, y, width, height, texture); },
+      [](const CRect&, KODI::UTILS::COLOR::Color, CTexture*, const CRect*, const float, const bool)
+      {});
+  g_edit = new CGUIEditControl(WINDOW_LIST, CONTROL_EDIT, 0, 0, 100, 30,
+                               CTextureInfo("bench-focus.png"), CTextureInfo("bench-nofocus.png"),
+                               CLabelInfo(), "");
+  g_edit->SetLabel2(TITLES[0]);
+  g_list->AddControl(g_edit);
+  g_pythonEdit = new XBMCAddon::xbmcgui::ControlEdit(0, 0, 100, 30, "", nullptr, nullptr, nullptr,
+                                                     0, "bench-focus.png", "bench-nofocus.png");
+  g_pythonEdit->iParentId = WINDOW_LIST;
+  g_pythonEdit->iControlId = CONTROL_EDIT;
+  g_skinsSet.push_back(MakeSkin());
+  g_gui->SetSkinInfo(g_skinsSet.back());
+}
+
+// RegisterInfoProvider() of both trees: the provider shared with the list where the tree does that
+// (it then lives until the last thread that called it lets go of it), its pointer where not (it is
+// destroyed when its owner lets go of it)
+template<typename IM>
+void RegisterBenchProvider(IM& im, const std::shared_ptr<CBenchProvider>& provider)
+{
+  if constexpr (requires { im.RegisterInfoProvider(provider); })
+    im.RegisterInfoProvider(provider);
+  else
+    im.RegisterInfoProvider(provider.get());
+}
+
+__attribute__((noinline)) void ProvidersWriter(CGUIInfoManager& im)
+{
+  auto provider = std::make_shared<CBenchProvider>();
+  RegisterBenchProvider(im, provider);
+  std::this_thread::sleep_for(std::chrono::microseconds(500));
+  im.UnregisterInfoProvider(provider.get());
+  // as CPVRManager::Clear() destroys PVR's provider once its thread has stopped
+  provider.reset();
+}
+
+// A label and a condition that walk the list of providers (answered by the system's provider,
+// after most of the others)
+__attribute__((noinline)) long ProvidersRead(CGUIInfoManager& im, int label, int condition)
+{
+  long n = static_cast<long>(im.GetLabel(label, INFO::DEFAULT_CONTEXT).size());
+  n += im.GetBool(condition, INFO::DEFAULT_CONTEXT) ? 1 : 0;
+  return n;
+}
+
+__attribute__((noinline)) long GuiReadShared(CGUIInfoManager& im, int label, int condition)
+{
+  long n = static_cast<long>(im.GetLabel(label, INFO::DEFAULT_CONTEXT).size());
+  n += im.GetBool(condition, INFO::DEFAULT_CONTEXT) ? 1 : 0;
+  return n;
+}
+
+__attribute__((noinline)) void GuiUpdateFps(CGUIInfoManager& im)
+{
+  // as CApplication::Render() does for each frame
+  CTimeUtils::UpdateFrameTime(true);
+  im.GetInfoProviders().GetSystemInfoProvider().UpdateFPS();
+}
+
+__attribute__((noinline)) long FpsRead(CGUIInfoManager& im)
+{
+  // System.FPS, from the system's provider itself (CSystemGUIInfo::GetLabel())
+  std::string value;
+  im.GetInfoProviders().GetSystemInfoProvider().GetLabel(
+      value, nullptr, 0, KODI::GUILIB::GUIINFO::CGUIInfo(SYSTEM_FPS), nullptr);
+  return static_cast<long>(value.size());
+}
+
+__attribute__((noinline)) void GuiChangeSkin()
+{
+  // as CApplicationSkinHandling::LoadSkin() replaces it (a reload, another skin). The skin replaced
+  // stays alive (g_skinsSet): where the tree copies it with the race, the torn copy is reported,
+  // rather than end the bench with a reference to a skin that the replacement destroyed
+  g_skinsSet.push_back(MakeSkin());
+  g_gui->SetSkinInfo(g_skinsSet.back());
+}
+
+__attribute__((noinline)) long SkinRead()
+{
+  // as CSkinGUIInfo reads Skin.AspectRatio (SkinGUIInfo.cpp)
+  const auto skin = g_gui->GetSkinInfo();
+  return skin ? static_cast<long>(skin->GetCurrentAspect().size()) : 0L;
+}
+
+__attribute__((noinline)) void GuiTypeEdit(int n)
+{
+  // the text of an edit control changes as the user types it, or as a setting sets it
+  g_edit->SetLabel2(TITLES[static_cast<size_t>(n) % TITLES.size()]);
+}
+
+__attribute__((noinline)) long EditGetText()
+{
+  // a script's xbmcgui.ControlEdit.getText()
+  const std::string text = g_pythonEdit->getText();
+  if (!IsTitleOrEmpty(text))
+    ++g_editInvalid;
+  return static_cast<long>(text.size());
+}
+
+long Milliseconds(Clock::time_point start)
+{
+  return static_cast<long>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+}
+
+// A job sets an event that the application's thread waits for with the busy dialog
+// (CGUIDialogBusy::WaitOnEvent(), 100 ms before the dialog shows), and reads a window's label first,
+// as a script that the application's thread runs and waits for does (CScriptRunner). It must get
+// into the interface during those 100 ms, and the guard is held again after the wait.
+void BusyTest(CGUIInfoManager& im)
+{
+  const std::string expected = "the value read before the busy dialog shows";
+  g_home->SetProperty("busy", expected);
+  const int label = im.TranslateString("Window(Home).Property(busy)");
+  CEvent done;
+  std::atomic<long> doneAt{-1};
+  std::string value;
+  const auto start = Clock::now();
+  std::thread job(
+      [&]
+      {
+        value = PythonReadWindow(im, label);
+        doneAt = Milliseconds(start);
+        done.Set();
+      });
+  CGUIDialogBusy::WaitOnEvent(done, 100, false);
+  const long waited = Milliseconds(start);
+  const long setAt = doneAt;
+  const bool gotIn = setAt >= 0;
+  std::atomic<bool> second{false};
+  std::thread again(
+      [&]
+      {
+        PythonReadWindow(im, label);
+        second = true;
+      });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const bool heldAgain = !second;
+  LetGoGuard();
+  job.join();
+  again.join();
+  HoldGuard();
+  const bool passed = gotIn && waited < 50 && heldAgain && value == expected;
+  std::printf("BENCH busy %s | the job got into the interface while the application's thread "
+              "waited: %s (the event set at %ld ms, the wait over at %ld ms); the guard held again "
+              "after the wait: %s; read '%s'\n",
+              passed ? "PASSED" : "FAILED", YesNo(gotIn), setAt, waited, YesNo(heldAgain),
+              value.c_str());
+}
+
+int Shared(int milliseconds)
+{
+  CGUIInfoManager& im = g_gui->GetInfoManager();
+  const int walkLabel = im.TranslateString("System.BuildVersion");
+  const int walkCondition = im.TranslateString("System.Platform.Linux");
+  std::printf("BENCH mode shared\n");
+  HoldGuard();
+
+  std::thread writer(
+      [&im]
+      {
+        while (!g_stop)
+        {
+          ProvidersWriter(im);
+          ++g_roundsProviderChanges;
+        }
+      });
+  std::thread walker(
+      [&im, walkLabel, walkCondition]
+      {
+        while (!g_stop)
+        {
+          g_sink += ProvidersRead(im, walkLabel, walkCondition);
+          ++g_roundsProviderWalks;
+        }
+      });
+  std::thread fps(
+      [&im]
+      {
+        while (!g_stop)
+        {
+          g_sink += FpsRead(im);
+          ++g_roundsFps;
+        }
+      });
+  std::thread skin(
+      []
+      {
+        while (!g_stop)
+        {
+          g_sink += SkinRead();
+          ++g_roundsSkin;
+        }
+      });
+  std::thread edit(
+      []
+      {
+        while (!g_stop)
+        {
+          g_sink += EditGetText();
+          ++g_roundsEdit;
+        }
+      });
+  const auto end = Clock::now() + std::chrono::milliseconds(milliseconds);
+  std::mutex doneMutex;
+  std::condition_variable doneChanged;
+  bool done = false;
+  std::thread watchdog(
+      [&, milliseconds]
+      {
+        std::unique_lock<std::mutex> lock(doneMutex);
+        if (!doneChanged.wait_for(lock,
+                                  std::chrono::milliseconds(milliseconds) + std::chrono::seconds(60),
+                                  [&done] { return done; }))
+        {
+          std::printf("BENCH hang | the application's thread or a reader did not come back within "
+                      "60 s of the end of the rounds (shared=%ld)\n",
+                      g_roundsShared.load());
+          std::fflush(stdout);
+          std::_Exit(3);
+        }
+      });
+  for (int n = 0; Clock::now() < end; ++n)
+  {
+    GuiUpdateFps(im);
+    GuiTypeEdit(n);
+    if (n % 20 == 0)
+      GuiChangeSkin();
+    g_sink += GuiReadShared(im, walkLabel, walkCondition);
+    GuiProcessMessages();
+    ++g_roundsShared;
+    // the door of CApplication::FrameMove()
+    LetGoGuard();
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+    HoldGuard();
+  }
+  g_stop = true;
+  // the readers that wait for the guard get in and see the stop
+  LetGoGuard();
+  writer.join();
+  walker.join();
+  fps.join();
+  skin.join();
+  edit.join();
+  HoldGuard();
+  {
+    const std::lock_guard<std::mutex> lock(doneMutex);
+    done = true;
+  }
+  doneChanged.notify_one();
+  watchdog.join();
+  ProcessMessages();
+  g_skinsSet.clear();
+
+  std::printf("BENCH rounds shared=%ld changes=%ld walks=%ld fps=%ld skin=%ld edit=%ld\n",
+              g_roundsShared.load(), g_roundsProviderChanges.load(), g_roundsProviderWalks.load(),
+              g_roundsFps.load(), g_roundsSkin.load(), g_roundsEdit.load());
+  std::printf("BENCH editvalues reads=%ld invalid=%ld\n", g_roundsEdit.load(),
+              g_editInvalid.load());
+  BusyTest(im);
+  LetGoGuard();
+  std::printf("BENCH end\n");
+  return 0;
+}
+
 // The time of one call, in ns: the least and the median of 7 runs of `calls` calls
 template<typename F>
 void Time(const char* thread, const char* what, long calls, F&& call)
@@ -878,6 +1237,25 @@ void MeasureOn(const char* thread, CGUIInfoManager& im, long calls)
            im.ResetCache();
            return condition->Get(WINDOW_LIST) ? 1L : 0L;
          });
+  // the state shared with other threads (shared mode)
+  const int fpsLabel = im.TranslateString("System.FPS");
+  Time(thread, "System.FPS", calls / 4, [&im, fpsLabel]
+       { return static_cast<long>(im.GetLabel(fpsLabel, INFO::DEFAULT_CONTEXT).size()); });
+  const int aspectLabel = im.TranslateString("Skin.AspectRatio");
+  Time(thread, "Skin.AspectRatio", calls / 4, [&im, aspectLabel]
+       { return static_cast<long>(im.GetLabel(aspectLabel, INFO::DEFAULT_CONTEXT).size()); });
+  Time(thread, "GetSkinInfo()", calls, [] { return g_gui->GetSkinInfo() ? 1L : 0L; });
+  const int buildLabel = im.TranslateString("System.BuildVersion");
+  Time(thread, "System.BuildVersion (a walk of the providers)", calls / 4, [&im, buildLabel]
+       { return static_cast<long>(im.GetLabel(buildLabel, INFO::DEFAULT_CONTEXT).size()); });
+  Time(thread, "ControlEdit::getText()", calls / 4,
+       [] { return static_cast<long>(g_pythonEdit->getText().size()); });
+  if (CServiceBroker::GetAppMessenger()->IsProcessThread())
+  {
+    CEvent set(true, true);
+    Time(thread, "WaitOnEvent(an event set)", calls / 4,
+         [&set] { return CGUIDialogBusy::WaitOnEvent(set, 100, false) ? 1L : 0L; });
+  }
   // code that the change does not touch: what the layout of each build does to the same code
   Time(thread, "control: TranslateString(VideoPlayer.Title)", calls / 4,
        [&im] { return static_cast<long>(im.TranslateString("VideoPlayer.Title")); });
@@ -887,6 +1265,7 @@ int Measure(long calls)
 {
   CGUIInfoManager& im = g_gui->GetInfoManager();
   SetUpWindows();
+  SetUpShared();
   g_home->SetProperty("bench", TITLES[1]);
   im.SetCurrentItem(MakeVideo(1));
   GuiChangeStreams(im, 1);
@@ -903,12 +1282,12 @@ int main(int argc, char* argv[])
 {
   if (argc != 3)
   {
-    std::fprintf(stderr, "usage: %s race|windows <milliseconds> | measure <calls>\n", argv[0]);
+    std::fprintf(stderr, "usage: %s race|windows|shared <milliseconds> | measure <calls>\n", argv[0]);
     return 2;
   }
   const std::string mode = argv[1];
   const long n = std::atol(argv[2]);
-  if ((mode != "race" && mode != "windows" && mode != "measure") || n <= 0)
+  if ((mode != "race" && mode != "windows" && mode != "shared" && mode != "measure") || n <= 0)
     return 2;
   if (!SetUp())
   {
@@ -923,6 +1302,12 @@ int main(int argc, char* argv[])
   {
     SetUpWindows();
     result = Windows(static_cast<int>(n));
+  }
+  else if (mode == "shared")
+  {
+    SetUpWindows();
+    SetUpShared();
+    result = Shared(static_cast<int>(n));
   }
   else
     result = Measure(n);

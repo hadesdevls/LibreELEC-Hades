@@ -240,6 +240,72 @@ evaluated each time rather than read from what the application's thread keeps of
 of the interface on another thread also waits for the guard, up to a frame of the application's thread, as
 `xbmc.getCondVisibility()` always has; the measure runs with no one holding it.
 
+## What the interface shares with other threads (`guiinfo.sh shared`)
+
+The same bench, with what the interface shares with every thread outside the windows. The application's thread, once
+a round: sets `System.FPS` (`CSystemGUIInfo::UpdateFPS()`, as `CApplication::Render()` does for each frame shown),
+changes the text of an edit control (`CGUIEditControl::SetLabel2()`, as a key or the virtual keyboard does), replaces
+the skin every 20 rounds (`CGUIComponent::SetSkinInfo()`, as a skin loaded again does), walks the info providers
+(`System.BuildVersion` and `System.Platform.Linux`), processes the application's messages, and lets other threads into
+the interface as `CApplication::FrameMove()` does. Other threads, each in a loop: one registers a provider, waits
+500 µs, unregisters it and lets it go, as PVR's info thread does when it starts and stops (`CPVRGUIInfo`); one walks
+the providers as an add-on's `xbmc.getInfoLabel()` does; one reads `System.FPS`, one copies the skin as a `Skin.*`
+info and `xbmc.getSkinDir()` do, and one gets the edit control's text as a script does
+(`xbmcgui.ControlEdit.getText()`). A watchdog says `BENCH hang` as in the windows mode. Then the busy wait: holding
+the guard, the application's thread waits with the busy dialog for a job (`CGUIDialogBusy::WaitOnEvent()`, 100 ms
+before the dialog shows) that reads a window's property first, as a script that the application's thread runs and
+waits for does.
+
+| Check (`REGRESS-ITEM conc/guiinfo-…`) | The race, or what is checked |
+| --- | --- |
+| `providers` | the info providers walked by another thread and by the application's while a provider is registered, unregistered and destroyed |
+| `fps` | `System.FPS` read on another thread while the application's thread sets it |
+| `skin` | the skin copied on another thread while the application's thread replaces it |
+| `edit` | an edit control's text got by a script while the application's thread changes it; also every text got is one of those set (a torn read gives another) |
+| `other` | any report with none of the bench's functions in its stacks |
+| `busy` | the job got into the interface while the application's thread waited (before 50 ms), read what was set, and the guard was held again after the wait |
+| `lives` | the bench ended by itself |
+
+```
+guiinfo.sh shared <work>/kt <new run dir> [ms]            # 3000 ms; the verdicts, and <run dir>/sort.txt
+```
+
+Results of 2.0 (its Kodi with `x86-4/kodi-9354` to `9357`, then with `kodi-9358` to `9362` too; ThreadSanitizer's
+reports, 3000 ms):
+
+| Check | Before | After |
+| --- | --- | --- |
+| `providers` | FAILED, 19 (2 of them a provider called while its owner destroyed it), then the bench ended: "pure virtual method called", a walk called the provider destroyed | PASSED, 0 (5038 changes of the list, 631133 walks of another thread, 9749 rounds of the application's) |
+| `fps` | FAILED, 1 | PASSED, 0 (6847778 reads) |
+| `skin` | FAILED, 4 | PASSED, 0 (6991665 copies) |
+| `edit` | FAILED, 7 | PASSED, 0 (768242 texts got, every one of them set) |
+| `other` | FAILED: 0 reports, but the bench did not end | PASSED, 0 |
+| `busy` | FAILED: no line, the bench ended first (the mutant below shows it) | PASSED: the job got in at once, during the wait |
+| `lives` | FAILED: the end above (exit 134) | PASSED |
+
+Each change taken out of the tree after, one at a time (the objects that read it built again), fails its own check
+and no other: the list changed in place, as before (only `providers`, 25 reports); `System.FPS` stored and loaded
+as a plain `float` (only `fps`, 1); the skin a plain `std::shared_ptr` again (only `skin`, 5); `getText()` without
+the GUI lock (only `edit`, 8 reports and 960 texts got that were never set); the busy wait keeping the guard (only
+`busy`: the job got in once the 100 ms were over). In a first version, the bench let each replaced skin go: the
+skin mutant and the tree before then ended in a SEGV, a copy having taken a reference to a skin that its
+replacement destroyed. It now keeps every skin it sets until its threads end, so that the race is reported and the
+other checks run. `guiinfo-sort.py` also reads the stacks of a report's atomic accesses (`Atomic read`, `Atomic
+write`), which it skipped: such a report had only the other side's functions. Sorted again with it, the runs of the
+windows mode of 2.0 give the same verdicts and counts. The race and windows modes on the tree after: every check
+passes as before (11 and 9).
+
+In the build without the sanitizer, 12 runs, before and after in turns (the least of each run's least, in ns): on
+the application's thread a walk of the providers takes what it took (`System.BuildVersion`, 89.3), `GetSkinInfo()`
+takes 1.7 ns more (8.1 to 9.8: the lock bit of the atomic), and the busy wait 14 ns more when its event is already set
+(35 to 49: the guard and the graphics context let go and taken again); `System.FPS` moves by -2.1. The label of the
+focused list item, which makes a walk too, moves by 17 ns of 1450, where the walk alone moves by nothing: the place
+of the code in this build, not verified further. On another thread a walk takes a counted reference to the list: a
+label 1.1 to 5.4 ns more (more for those that walk it more than once), a condition of three parts 9.4 more;
+`ControlEdit::getText()` takes the GUI lock, 17 ns more when no one holds it, and waits for the application's
+thread to let it in, up to a frame, as the getters of the other controls do. The code that the changes do not touch
+(`TranslateString()`) moves by 2.3 ns between the two builds.
+
 ## Cost (2.0, build host of 32 threads shared with other work)
 
 - `tsan-kodi.sh`, full (1704 objects, 4 jobs, 6 GB scope): 15 min 40 s; then only the objects that read a changed
@@ -251,3 +317,5 @@ of the interface on another thread also waits for the guard, up to a frame of th
   it (`TSAN_KODI_PLAIN=1`), 1 min 27 s; `race`, 3000 ms of bench and the sorting of its reports, 11 s; `measure`,
   11 s a run. With the changes of `kodi-9354` to `9357` (475 objects read a changed file, 5 jobs): with the
   sanitizer, 4 min 52 s; `windows`, 3000 ms of bench, the two waits and the sorting, 5 s; `measure`, 25 s a run.
+  With those of `kodi-9358` to `9362` (425 objects, 5 jobs): with the sanitizer, 4 min 43 s; without it, 4 min
+  56 s; `shared`, 3000 ms of bench, the busy wait and the sorting, 4 s; `measure`, 28 s a run.

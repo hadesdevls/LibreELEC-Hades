@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Sorts a run of guiinfo_bench (guiinfo.sh race or windows): the reports of ThreadSanitizer by the race they show,
+# Sorts a run of guiinfo_bench (guiinfo.sh race, windows or shared): the reports of ThreadSanitizer by the race they show,
 # read from the functions of the bench in the stacks of their two accesses (not in where the memory was allocated or
 # a thread created), and the BENCH lines. One verdict line per check:
 #   REGRESS-ITEM conc/guiinfo-<check>: PASSED|FAILED|NOT-RUN | <detail>
@@ -10,8 +10,9 @@ import glob, os, re, sys
 R = sys.argv[1]
 bench = open(os.path.join(R, 'bench.log'), errors='replace').read()
 
-# the mode of the run: the playing item (race) or the interface (windows)
+# the mode of the run: the playing item (race), the interface (windows) or the state it shares (shared)
 WINDOWS = re.search(r'^BENCH mode windows$', bench, re.M) is not None
+SHARED = re.search(r'^BENCH mode shared$', bench, re.M) is not None
 
 # what each function of the bench does (guiinfo_bench.cpp)
 ITEM_WRITERS = ('GuiChangeItem', 'GuiProcessMessages', 'OtherThreadChangeItem')
@@ -23,8 +24,13 @@ WIN_READERS = (('AddonReadWindows', 'windows'), ('JobControlVisible', 'control')
                ('JobCondition', 'infobool'))
 if WINDOWS:
     BENCH_FUNCS = WIN_APPLICATION + tuple(f for f, _ in WIN_READERS) + ('PythonReadWindow',)
+# the shared mode: the application's changes and walk, and the other threads
+SHARED_APPLICATION = ('GuiUpdateFps', 'GuiTypeEdit', 'GuiChangeSkin', 'GuiReadShared', 'GuiProcessMessages')
+if SHARED:
+    BENCH_FUNCS = SHARED_APPLICATION + ('ProvidersWriter', 'ProvidersRead', 'FpsRead', 'SkinRead', 'EditGetText',
+                                        'PythonReadWindow')
 
-ACCESS = re.compile(r'^  (Atomic )?(Read|Write|Previous (atomic )?(read|write))\b.* by (main thread|thread T\d+)')
+ACCESS = re.compile(r'^  (Atomic (read|write)|Read|Write|Previous (atomic )?(read|write))\b.* by (main thread|thread T\d+)')
 
 
 def sides(report):
@@ -42,6 +48,18 @@ def sides(report):
 
 
 def race_of(s):
+    if SHARED:
+        # the list of providers: changed by the writer, or taken again by the application's thread, while
+        # another thread walks it (or calls a provider of it that its owner has destroyed)
+        if 'ProvidersWriter' in s or ('ProvidersRead' in s and 'GuiReadShared' in s):
+            return 'providers'
+        if 'FpsRead' in s and 'GuiUpdateFps' in s:
+            return 'fps'
+        if 'SkinRead' in s and 'GuiChangeSkin' in s:
+            return 'skin'
+        if 'EditGetText' in s and 'GuiTypeEdit' in s:
+            return 'edit'
+        return 'other'
     if WINDOWS:
         for reader, race in WIN_READERS:
             if reader in s and s & set(WIN_APPLICATION):
@@ -85,7 +103,10 @@ for rep in reports:
     details.setdefault(race, []).append(summary)
     print('REPORT %s | %s | %s | %s' % (race, kind, ','.join(sorted(s)) or '-', summary))
 
-if WINDOWS:
+if SHARED:
+    m = re.search(r'^BENCH rounds shared=(\d+) changes=(\d+) walks=(\d+) fps=(\d+) skin=(\d+) edit=(\d+)$', bench, re.M)
+    rounds = dict(zip(('shared', 'changes', 'walks', 'fps', 'skin', 'edit'), map(int, m.groups()))) if m else {}
+elif WINDOWS:
     m = re.search(r'^BENCH rounds win=(\d+) addon=(\d+) control=(\d+) listitem=(\d+) condition=(\d+)$', bench, re.M)
     rounds = dict(zip(('win', 'addon', 'control', 'listitem', 'condition'), map(int, m.groups()))) if m else {}
 else:
@@ -131,10 +152,26 @@ if WINDOWS:
         ('listitem', ('listitem', 'win'), 'the focused list item read for JSON-RPC while it changes'),
         ('infobool', ('condition', 'win'), "a condition evaluated on a job's thread while the application does"),
     ]
+if SHARED:
+    RACES = [
+        ('providers', ('changes', 'walks', 'shared'),
+         "the info providers walked by another thread and the application's while a provider is registered, "
+         "unregistered and destroyed"),
+        ('fps', ('fps', 'shared'), "System.FPS read on another thread while the application's thread sets it"),
+        ('skin', ('skin', 'shared'), "the skin copied on another thread while the application's thread replaces it"),
+        ('edit', ('edit', 'shared'), "an edit control's text got by a script while the application's thread changes it"),
+    ]
+# the text of the edit control: every one a script got is one of those set, or empty (a torn read gives another)
+edit_invalid = None
+if SHARED:
+    m = re.search(r'^BENCH editvalues reads=(\d+) invalid=(\d+)$', bench, re.M)
+    edit_invalid = int(m.group(2)) if m else None
 for name, needs, what in RACES:
     n = counts.get(name, 0)
     if not lives:
         item(name, 'FAILED', '%s; %d reports' % (why, n))
+    elif name == 'edit' and edit_invalid:
+        item(name, 'FAILED', '%s: %d reports, %d texts that were never set' % (what, n, edit_invalid))
     elif n:
         item(name, 'FAILED', '%s: %d reports, e.g. %s' % (what, n, details[name][0]))
     elif not rounds or min(rounds.get(k, 0) for k in needs) == 0:
@@ -146,7 +183,9 @@ n = counts.get('other', 0)
 item('other', 'FAILED' if n or not lives else 'PASSED',
      'reports of no race of this bench: %d%s' % (n, (', e.g. ' + details['other'][0]) if n else ''))
 
-if WINDOWS:
+if SHARED:
+    pass
+elif WINDOWS:
     m = re.search(r'^BENCH winvalues reads=(\d+) invalid=(\d+)$', bench, re.M)
     if not m:
         item('winvalues', 'FAILED', 'no BENCH winvalues line')
@@ -165,7 +204,7 @@ else:
         item('values', 'PASSED' if m.group(2) == '0' else 'FAILED',
              'titles read by the add-on: %s, not one of the titles set: %s' % m.groups())
 
-for name in (('gil', 'exit') if WINDOWS else ('applied', 'order')):
+for name in (('busy',) if SHARED else ('gil', 'exit') if WINDOWS else ('applied', 'order')):
     m = re.search(r'^BENCH %s (PASSED|FAILED|NOT-RUN) \| (.*)$' % name, bench, re.M)
     if m:
         item(name, m.group(1), m.group(2))

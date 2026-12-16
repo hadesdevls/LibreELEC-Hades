@@ -8,6 +8,8 @@
 #                                                  order of the changes; the reports sorted into <run dir>/sort.txt
 #   guiinfo.sh windows <kt dir> <run dir> [ms]     the same with the interface (windows, a control, a list item, a
 #                                                  condition), then the interpreter-lock and wait tests
+#   guiinfo.sh shared <kt dir> <run dir> [ms]      what the interface shares with other threads (the info providers,
+#                                                  System.FPS, the skin, an edit control's text), then the busy wait
 #   guiinfo.sh measure <kt dir> <run dir> [calls]  the time of the reads (<kt dir> built with TSAN_KODI_PLAIN=1),
 #                                                  into <run dir>/measure.txt
 #
@@ -18,7 +20,7 @@
 # before <kt dir> was built again from another tree, to measure two trees in turns.
 set -euo pipefail
 trap 'echo "STOPPED at line $LINENO"' ERR
-CMD=${1:?build, race, windows or measure} KT=${2:?kt dir}
+CMD=${1:?build, race, windows, shared or measure} KT=${2:?kt dir}
 BF=${REGRESS_LE_BUILD:?REGRESS_LE_BUILD: the build folder}
 HERE=$(cd "$(dirname "$0")" && pwd)
 SYSROOT=$BF/toolchain/x86_64-libreelec-linux-gnu/sysroot
@@ -87,7 +89,7 @@ PY
   ls -l "$KT/guiinfo_bench"
   echo "GUIINFO-BUILT $MODE $(sha256sum < "$KT/guiinfo_bench" | cut -d' ' -f1)"
   ;;
-race | windows | measure)
+race | windows | shared | measure)
   R=${3:?run dir}
   case "$R" in /?*/?*) ;; *) echo "refuse run dir $R (an absolute path below a folder)"; exit 1 ;; esac
   [ ! -e "$R" ] || { echo "$R exists: give a new run dir"; exit 1; }
@@ -144,7 +146,7 @@ race | windows | measure)
   fi
   ;;
 *)
-  echo "build, race, windows or measure"
+  echo "build, race, windows, shared or measure"
   exit 1
   ;;
 esac
