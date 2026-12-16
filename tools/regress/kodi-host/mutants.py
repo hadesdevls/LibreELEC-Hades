@@ -47,6 +47,8 @@ FPO_GATE = '  return framePackedByOffsets && gles && window == Asked::REFUSED;'
 VF, OS = 'xbmc/rendering/capture/VideoFrameCapture.h', 'xbmc/rendering/capture/CaptureOwnSize.cpp'
 HPR, VPV = 'xbmc/settings/HadesProfiles.h', 'xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp'
 SUMH = 'xbmc/utils/PlaybackSummary.h'
+SCOPES_H, SCOPES_GL = 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopes.h', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp'
+PROFILES_FILE, PROFILES_KODI = 'xbmc/settings/HadesProfilesFile.h', 'xbmc/settings/HadesProfilesKodi.cpp'
 
 
 def m(name, file, pairs, tests):
@@ -3580,4 +3582,120 @@ MUTANTS = [
     m('declares-src-mexico-untranslated', 'addons/skin.estuary/language/resource.language.es_mx/strings.po',
       [('msgid "Test Dolby Vision through this converter"\nmsgstr "Probar Dolby Vision a través de este conversor"\n',
         'msgid "Test Dolby Vision through this converter"\nmsgstr ""\n')], {'declares_src': 1}),
+    # ---- (2.0) the video analyser: its arithmetic (scopes/scopes_test.cpp: HadesScopes.h) with PQ's curve wrong, the
+    # peak of the display left out of the highlights at the limit, the weights of BT.709 for every signal, a pause
+    # measured as often as play, no rest after a late frame, a pass while the one before is out, a costly pass not
+    # made lighter, never stopped; its engine (scopes/scopes_gl_test.cpp: HadesScopesGL.cpp) with the rows of the
+    # output turned over and Kodi's framebuffer not put back; in the source (scopes/scopes_src.py) a measure not
+    # behind IsActive(), the setting on by default or for advanced users, left out of the reset of Hades, the dialog
+    # modal, a texture of the video changed, the engine that waits for the GPU, the question of a file that takes a
+    # dialog closed for yes, a file chosen on the network
+    m('scopes-pq-curve', SCOPES_H,
+      [('/ (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);', '/ (PQ_C2 + PQ_C3 * p), 1.0 / PQ_M1);')], {'scopes': '-'}),
+    m('scopes-limit-ignored', SCOPES_H,
+      [('  if (s.transfer == Transfer::PQ && limitNits > 0.0 && limitNits < 10000.0)\n'
+        '    p.highCode = std::min(p.highCode, CodeOfNits(s, limitNits));\n', '')], {'scopes': '-'}),
+    m('scopes-weights-709', SCOPES_H,
+      [('  p.weights = LuminanceWeights(s.primaries);\n', '  p.weights = LuminanceWeights(Primaries::BT709);\n')],
+      {'scopes': '-'}),
+    m('scopes-pause-as-play', SCOPES_H,
+      [('std::max(m_interval, paused ? PAUSED_US : BASE_US);', 'std::max(m_interval, paused ? BASE_US : BASE_US);')],
+      {'scopes': '-'}),
+    m('scopes-no-rest-after-late', SCOPES_H,
+      [('    if (m_lateAt >= 0 && now - m_lateAt < COOL_US)\n      return Count(Skip::LATE);\n', '')],
+      {'scopes': '-'}),
+    m('scopes-pass-while-busy', SCOPES_H, [('    if (busy)\n      return Count(Skip::BUSY);\n', '')],
+      {'scopes': '-'}),
+    m('scopes-costly-kept', SCOPES_H, [('    if (cost > 0.10 * periodUs)\n', '    if (cost > 1.0 * periodUs)\n')],
+      {'scopes': '-'}),
+    m('scopes-never-stopped', SCOPES_H, [('          m_stopped = true;\n', '          m_stopped = false;\n')],
+      {'scopes': '-'}),
+    m('scopes-gl-rows-turned', SCOPES_GL, [('  if (out.topFirst)\n    glBlitFramebuffer(', '  if (!out.topFirst)\n    glBlitFramebuffer(')],
+      {'scopes_gl': '-'}),
+    m('scopes-gl-draw-not-put-back', SCOPES_GL,
+      [('    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(m_draw));\n', '')],
+      {'scopes_gl': '-', 'scopes_src': 1}),
+    m('scopes-src-output-unguarded', 'xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp',
+      [('  if (presented && HADES_SCOPES::IsActive())\n', '  if (presented)\n')], {'scopes_src': 1}),
+    m('scopes-src-input-unguarded', EGLES,
+      [('  if (HADES_SCOPES::IsActive() && layer.stereo == 0 &&\n', '  if (layer.stereo == 0 &&\n', 3)],
+      {'scopes_src': 4}),
+    m('scopes-src-on-by-default', 'system/settings/settings.xml',
+      [('<setting id="videoplayer.hadesscopes" type="boolean" label="60750" help="60751">\n'
+        '        <requirement>\n          <and>\n            <condition>HAVE_GBM</condition>\n'
+        '            <condition>HAS_GLES</condition>\n          </and>\n        </requirement>\n'
+        '        <level>3</level>\n        <default>false</default>\n',
+        '<setting id="videoplayer.hadesscopes" type="boolean" label="60750" help="60751">\n'
+        '        <requirement>\n          <and>\n            <condition>HAVE_GBM</condition>\n'
+        '            <condition>HAS_GLES</condition>\n          </and>\n        </requirement>\n'
+        '        <level>2</level>\n        <default>true</default>\n')], {'scopes_src': 2}),
+    m('scopes-src-not-reset', 'xbmc/settings/DisplaySettings.cpp', [('    "videoplayer.hadesscopes",\n', '')],
+      {'scopes_src': 1}),
+    m('scopes-src-modal', 'xbmc/dialogs/GUIDialogHadesScopes.cpp',
+      [('DialogModalityType::MODELESS', 'DialogModalityType::MODAL')], {'scopes_src': 1}),
+    # a word the dialog sets that the window does not show
+    m('scopes-src-word-not-shown', 'system/hades/scopes/DialogHadesScopes.xml',
+      [('\t\t\t\t<label>$INFO[Window.Property(hades.scopes.profile)]</label>\n', '')], {'scopes_src': 1}),
+    m('scopes-src-video-texture-changed', SCOPES_GL,
+      [('    glBindTexture(GL_TEXTURE_2D, in.textures[i] ? in.textures[i] : in.textures[0]);\n',
+        '    glBindTexture(GL_TEXTURE_2D, in.textures[i] ? in.textures[i] : in.textures[0]);\n'
+        '    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);\n')], {'scopes_src': 1}),
+    m('scopes-src-waits-for-gpu', SCOPES_GL,
+      [('glClientWaitSync(static_cast<GLsync>(s.fence), 0, 0)',
+        'glClientWaitSync(static_cast<GLsync>(s.fence), GL_SYNC_FLUSH_COMMANDS_BIT, 1000000)')], {'scopes_src': 1}),
+    m('scopes-src-closed-is-yes', PROFILES_KODI,
+      [('CVariant{text}) ==\n                 HELPERS::DialogResponse::CHOICE_YES\n',
+        'CVariant{text}) !=\n                 HELPERS::DialogResponse::CHOICE_NO\n')], {'scopes_src': 1}),
+    m('scopes-src-network-offered', PROFILES_KODI,
+      [('  CServiceBroker::GetMediaManager().GetRemovableDrives(shares);\n',
+        '  CServiceBroker::GetMediaManager().GetRemovableDrives(shares);\n'
+        '  CServiceBroker::GetMediaManager().GetNetworkLocations(shares);\n')], {'scopes_src': 1}),
+    # (its GPU times: a disjoint period of the window system not asked about, or its notice not heeded)
+    m('scopes-src-disjoint-not-asked', 'xbmc/cores/VideoPlayer/VideoRenderers/HadesScopesService.cpp',
+      [('    if (lost)\n      s.engine->TimesLost();\n', '')], {'scopes_src': 1}),
+    m('scopes-gl-times-kept-when-lost', SCOPES_GL,
+      [('  if (m_timer && !s.timesLost && (s.queried[0] || s.queried[1]))\n',
+        '  if (m_timer && (s.queried[0] || s.queried[1]))\n')], {'scopes_gl': '-'}),
+    # ---- (2.0) the picture profiles in a file (scopes/profilesio_test.cpp: HadesProfilesFile.h): a link followed, a
+    # file read whole whatever its size, CR LF refused, an export written over a file there, a question closed taken
+    # for yes (import and undo), the copy of before replaced by a save that fails, no copy kept, a value that its
+    # setting does not offer imported, a pipe, a folder or a device opened
+    m('profilesio-links-followed', PROFILES_FILE,
+      [('  if (lstat(path.c_str(), &before) != 0)\n', '  if (stat(path.c_str(), &before) != 0)\n'),
+       ('O_RDONLY | O_NOFOLLOW | O_NONBLOCK', 'O_RDONLY | O_NONBLOCK')], {'profilesio': 4}),
+    m('profilesio-any-size', PROFILES_FILE,
+      [('  if (before.st_size > static_cast<off_t>(MAX_TEXT + 2))\n'
+        '    return refuse(Refusal::TOO_LARGE, "larger than " + std::to_string(MAX_TEXT) + " bytes");\n', ''),
+       ('    if (bytes.size() > MAX_TEXT + 2)\n    {\n      close(fd);\n'
+        '      return refuse(Refusal::TOO_LARGE, "larger than " + std::to_string(MAX_TEXT) + " bytes");\n    }\n', '')],
+      {'profilesio': 2}),
+    m('profilesio-crlf-refused', PROFILES_FILE,
+      [('  if (text.ends_with("\\r\\n"))\n    text.remove_suffix(2);\n  else if (text.ends_with("\\n"))\n',
+        '  if (text.ends_with("\\n"))\n')], {'profilesio': 1}),
+    m('profilesio-export-writes-over', PROFILES_FILE,
+      [('O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW', 'O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW')],
+      {'profilesio': 3}),
+    m('profilesio-import-closed-is-yes', PROFILES_FILE,
+      [('  if (ask(result.read.profiles) != Answer::YES)\n  {\n    result.outcome = Outcome::DECLINED;\n'
+        '    return result;\n  }\n  // the profiles there are',
+        '  if (ask(result.read.profiles) == Answer::NO)\n  {\n    result.outcome = Outcome::DECLINED;\n'
+        '    return result;\n  }\n  // the profiles there are')], {'profilesio': 3}),
+    m('profilesio-undo-closed-is-yes', PROFILES_FILE,
+      [('  if (ask(result.read.profiles) != Answer::YES)\n  {\n    result.outcome = Outcome::DECLINED;\n'
+        '    return result;\n  }\n  if (!save(',
+        '  if (ask(result.read.profiles) == Answer::NO)\n  {\n    result.outcome = Outcome::DECLINED;\n'
+        '    return result;\n  }\n  if (!save(')], {'profilesio': 4}),
+    m('profilesio-copy-replaced-by-failed-save', PROFILES_FILE,
+      [('  if (!save(result.read.profiles))\n  {\n    unlink(next.c_str());\n',
+        '  if (!save(result.read.profiles))\n  {\n    rename(next.c_str(), backup.c_str());\n')], {'profilesio': 1}),
+    m('profilesio-no-copy-kept', PROFILES_FILE,
+      [('  if (rename(next.c_str(), backup.c_str()) != 0)\n    unlink(next.c_str());\n', '  unlink(next.c_str());\n')],
+      {'profilesio': 13}),
+    m('profilesio-values-unchecked', PROFILES_FILE,
+      [('  result.read = ReadLocal(path);\n  CheckValues(result.read, valid);\n', '  result.read = ReadLocal(path);\n')],
+      {'profilesio': 2}),
+    m('profilesio-any-file-opened', PROFILES_FILE,
+      [('  if (!S_ISREG(before.st_mode))\n    return refuse(Refusal::NOT_REGULAR, "not a regular file");\n', ''),
+       ('  if (fstat(fd, &now) != 0 || !S_ISREG(now.st_mode) || now.st_dev != before.st_dev ||',
+        '  if (fstat(fd, &now) != 0 || now.st_dev != before.st_dev ||')], {'profilesio': 3}),
 ]

@@ -286,6 +286,14 @@
 #             (profiles/profiles_src.py: the settings, the decision of each video with its first picture, every
 #             reader of the settings that a profile sets, the player information, kodi.log, the text refused, the
 #             reset of Hades, the question of the button, the strings), with their mutants
+#   scopes    (2.0) the video analyser: its arithmetic with pictures made here (scopes/scopes_test.cpp:
+#             HadesScopes.h: the curves, the histogram, the waveform, the CIE chart, the clip marks, the cadence),
+#             its engine run on llvmpipe (scopes/scopes_gl_test.cpp: HadesScopesGL.cpp: the output and the input
+#             measured as the arithmetic says, nothing made while closed, Kodi's GL state put back), and in the
+#             source what no host test runs (scopes/scopes_src.py: the expert setting off by default, closed one
+#             load of an atomic, the engine that never writes into the video, the dialog, its key and button, the
+#             strings); the picture profiles in a file (scopes/profilesio_test.cpp: HadesProfilesFile.h: export,
+#             import with its question and its copy, undo, and the files refused), with their mutants
 #   summary   (2.0) the playback summary for skins: when it is published and emptied, and its keys
 #             (summary/summary_test.cpp: PlaybackSummary.h, with what one look costs), and in the source where it
 #             is looked at (twice a second at most, from memory) and how it is published (the values before their
@@ -477,6 +485,14 @@ build() {
                   /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -o $D/t ;;
       profiles) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/profiles/profiles_test.cpp -o $D/t ;;
       profiles_src) cp $S/profiles/profiles_src.py $D/t ;;
+      # (2.0) the video analyser: its arithmetic, its engine (Kodi's file with the GLES headers of the build folder,
+      # on llvmpipe), its source; the picture profiles in a file
+      scopes) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/scopes/scopes_test.cpp -o $D/t ;;
+      scopes_gl) $CXX ${WERR:-} -Wshadow $SAN -I "$GLINC" -I $X $X/cores/VideoPlayer/VideoRenderers/HadesScopesGL.cpp \
+                   $S/scopes/scopes_gl_test.cpp -o $D/t \
+                   /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 ;;
+      scopes_src) cp $S/scopes/scopes_src.py $D/t ;;
+      profilesio) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/scopes/profilesio_test.cpp -o $D/t ;;
       summary) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/summary/summary_test.cpp -o $D/t ;;
       summary_src) cp $S/summary/summary_src.py $D/t ;;
       *_test) $CXX ${WERR:-} -Wshadow $SAN -I $X -I $K/$GB -I $S/output/presfix $S/output/presfix/$t.cpp -o $D/t ;;
@@ -928,9 +944,12 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
+    scopes_gl) timeout 900 $D/t ;;
+    # (its files in a folder of its own under the test's)
+    profilesio) TMPDIR=$D timeout 120 $D/t ;;
     *) $D/t ;;
   esac
 }
@@ -1057,6 +1076,9 @@ pass_re() {
     deeprgb_gl) echo '^0 failed$' ;;
     profiles) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     profiles_src) echo '^PROFILES-SRC PASSED$' ;;
+    scopes|scopes_gl) echo '^PASSED$' ;;
+    scopes_src) echo '^SCOPES-SRC PASSED$' ;;
+    profilesio) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     summary) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     summary_src) echo '^SUMMARY-SRC PASSED$' ;;
     *) echo '^ALL PASSED' ;;
@@ -1072,7 +1094,7 @@ fail_re() {
   esac
 }
 # the tests that run with the GPU or a minute's wait, one at a time
-heavy() { case $1 in eos|render_refused|chroma_shader|drmconnector-bounded|pieces|aesink-race|reslist-*) return 0 ;; *) return 1 ;; esac; }
+heavy() { case $1 in eos|render_refused|scopes_gl|chroma_shader|drmconnector-bounded|pieces|aesink-race|reslist-*) return 0 ;; *) return 1 ;; esac; }
 
 # check <test>...: each test against the tree as it is: built (WERR=-Werror where its flags take it), run, judged
 check() {
@@ -1935,6 +1957,16 @@ stage_profiles() {
   mutants_clean
 }
 STAGES="$STAGES profiles"
+
+# (2.0) the video analyser: its arithmetic (scopes/scopes_test.cpp), its engine on llvmpipe (scopes/scopes_gl_test.cpp),
+# the source (scopes/scopes_src.py); the picture profiles in a file (scopes/profilesio_test.cpp); and their mutants
+stage_scopes() {
+  GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
+  check scopes scopes_gl scopes_src profilesio
+  mutants scopes scopes_gl scopes_src profilesio
+  mutants_clean
+}
+STAGES="$STAGES scopes"
 
 # (2.0) the playback summary for skins: when it is published and emptied (summary/summary_test.cpp), the source
 # (summary/summary_src.py), and their mutants
