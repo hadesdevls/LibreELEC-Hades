@@ -5,9 +5,11 @@
 // (xbmc/windowing/gbm/DisplayLutLoader.h of the Kodi tree), with loads of the test's own that take a set time and count
 // the tables alive: the render thread never waits for a read (LOADING at once, READY with the table once it is read,
 // or with none and why); one file is read at a time; a file asked for anew lets go of the table of before before it is
-// read; a read whose file is no longer asked for (another one, or Clear()) is never given; at most a table of each kind
-// and one being read are alive; the loader ends while a read runs. Built with the sanitizers (address and undefined,
-// and thread in a second build). Prints a line per failed check and PASSED or FAILED (n) last.
+// read, also a table that takes a while to let go (a table of 256^3 points is 200 MB), whether the loader's thread
+// starts for the new file or ends a read of the other kind while that table goes; a read whose file is no longer asked
+// for (another one, or Clear()) is never given; at most a table of each kind and one being read are alive; the loader
+// ends while a read runs. Built with the sanitizers (address and undefined, and thread in a second build). Prints a
+// line per failed check and PASSED or FAILED (n) last.
 #include "windowing/gbm/DisplayLutLoader.h"
 
 #include <algorithm>
@@ -38,6 +40,7 @@ std::atomic<int> g_reading{0}; // reads in progress
 std::atomic<int> g_maxReading{0};
 std::atomic<int> g_reads{0};
 std::atomic<int> g_liveAtRead{-1}; // tables alive as the last read began
+std::atomic<bool> g_gate{false}; // a read of "gate*" ends when a table of "big*" begins to be let go
 
 struct Table
 {
@@ -50,10 +53,20 @@ struct Table
     while (now > was && !g_maxLive.compare_exchange_weak(was, now))
       ;
   }
-  ~Table() { --g_live; }
+  // a table of "big*" takes 30 ms to let go (it opens the gate first)
+  ~Table()
+  {
+    if (path.rfind("big", 0) == 0)
+    {
+      g_gate = true;
+      std::this_thread::sleep_for(30ms);
+    }
+    --g_live;
+  }
 };
 
-// a read: "slow*" takes 300 ms, "bad*" fails, anything else 50 ms
+// a read: "slow*" takes 300 ms, "bad*" fails, "gate*" fails once a table of "big*" begins to be let go (5 s at most:
+// longer than Until() asks), anything else 50 ms
 CLutLoader<Table>::Ptr Read(const std::string& path, int range, std::string& why)
 {
   g_liveAtRead = g_live.load();
@@ -62,9 +75,16 @@ CLutLoader<Table>::Ptr Read(const std::string& path, int range, std::string& why
   while (now > was && !g_maxReading.compare_exchange_weak(was, now))
     ;
   ++g_reads;
-  std::this_thread::sleep_for(path.rfind("slow", 0) == 0 ? 300ms : 50ms);
+  const bool gate = path.rfind("gate", 0) == 0;
+  if (gate)
+  {
+    for (int i = 0; i < 5000 && !g_gate; ++i)
+      std::this_thread::sleep_for(1ms);
+  }
+  else
+    std::this_thread::sleep_for(path.rfind("slow", 0) == 0 ? 300ms : 50ms);
   --g_reading;
-  if (path.rfind("bad", 0) == 0)
+  if (gate || path.rfind("bad", 0) == 0)
   {
     why = "the file could not be read";
     return nullptr;
@@ -134,6 +154,38 @@ int main()
     got = {};
   }
   expect(g_live == 0, "every table let go with the loader (" + std::to_string(g_live.load()) + ")");
+  {
+    // a table that takes a while to let go: the new file of its kind is read once it is gone, not while the render
+    // thread lets it go (the loader's thread starts for it)
+    Loader l(Read);
+    Loader::Got got = Until(l, 0, "big-a.cube", 0);
+    expect(got.table && got.table->path == "big-a.cube", "a table slow to let go, read");
+    got = {};
+    g_liveAtRead = -1;
+    got = Until(l, 0, "c.cube", 0);
+    expect(got.table && got.table->path == "c.cube", "the next file of its kind");
+    expect(g_liveAtRead == 0, "a table slow to let go was gone before the next file was read, the thread started for "
+                              "it (" + std::to_string(g_liveAtRead.load()) + " alive)");
+    got = {};
+  }
+  {
+    // the same while the loader's thread reads a file of the other kind, and that read ends while the table goes: the
+    // thread does not take the new file then
+    g_gate = false;
+    Loader l(Read);
+    Loader::Got got = Until(l, 0, "big-b.cube", 0);
+    expect(got.table && got.table->path == "big-b.cube", "another table slow to let go, read");
+    got = {};
+    l.Want(1, "gate-h.cube", 0);
+    std::this_thread::sleep_for(20ms);
+    expect(l.Busy(), "a read of the other kind runs");
+    g_liveAtRead = -1;
+    got = Until(l, 0, "d.cube", 0);
+    expect(got.table && got.table->path == "d.cube", "the next file of its kind, the read of the other kind ended");
+    expect(g_liveAtRead == 0, "a table slow to let go was gone before the next file was read, the thread ending a read "
+                              "of the other kind meanwhile (" + std::to_string(g_liveAtRead.load()) + " alive)");
+    got = {};
+  }
   {
     // both kinds asked at once: one file read at a time
     g_maxReading = 0;

@@ -2277,17 +2277,25 @@ MUTANTS = [
     m('cec-standby-early', 'xbmc/peripherals/devices/PeripheralCecKeys.h',
       [('  return tvReady || (connected && IsRemoteCommand(opcode));', '  return tvReady || connected;')], {'cec-keys': 2}),
     # ---- Hades: the LUT files of the display read off the render thread (DisplayLutLoader.h, lut_src_check.py)
-    m('lut-loader-never-ready', G + 'DisplayLutLoader.h', [('          s.done = true;\n', '')], {'display_lut_loader': 12}),
+    m('lut-loader-never-ready', G + 'DisplayLutLoader.h', [('          s.done = true;\n', '')], {'display_lut_loader': 18}),
     m('lut-loader-stale-given', G + 'DisplayLutLoader.h',
       [('        if (s.asked && !s.done && s.path == path && s.range == range)', '        if (s.asked && !s.done)')],
       {'display_lut_loader': 3}),
     m('lut-loader-old-kept', G + 'DisplayLutLoader.h',
-      [('        gone = std::move(s.table);\n        s = Slot();\n',
-        '        gone = std::move(s.table);\n        s = Slot();\n        s.table = gone;\n')], {'display_lut_loader': 2}),
+      [('      Ptr gone = std::move(s.table);\n      s = Slot();\n',
+        '      Ptr gone = std::move(s.table);\n      s = Slot();\n      s.table = gone;\n')], {'display_lut_loader': 5}),
     m('lut-loader-waits-before', G + 'DisplayLutLoader.h',
-      [('      StartLocked();\n    }\n    return got;',
-        '      StartLocked();\n    }\n    m_thread.join();\n    return Want(kind, path, range);')],
+      [('    StartLocked();\n    return got;\n  }',
+        '    StartLocked();\n    lock.unlock();\n    m_thread.join();\n    return Want(kind, path, range);\n  }')],
       {'display_lut_loader': 6}),
+    # (before: the new file asked for before the table of before was let go, so that a read of the other kind that ended
+    # meanwhile took it while that table was alive)
+    m('lut-loader-asked-before-freed', G + 'DisplayLutLoader.h',
+      [('      if (gone)\n      {\n        lock.unlock();\n        gone.reset();\n        lock.lock();\n      }\n'
+        '      s.asked = true;\n      s.path = path;\n      s.range = range;\n',
+        '      s.asked = true;\n      s.path = path;\n      s.range = range;\n'
+        '      if (gone)\n      {\n        lock.unlock();\n        gone.reset();\n        lock.lock();\n      }\n')],
+      {'display_lut_loader': 2}),
     m('lut-read-on-render-thread-before', G + 'WinSystemGbmGLESContext.cpp',
       [('    const auto got = m_lutLoader->Want(kind, d.path, range);',
         '    std::string readWhy;\n    const auto read = ReadLutFile(d.path, range, readWhy);\n'

@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:05:53 +0000
+Subject: [PATCH] [Hades][GLES] 3D LUT: the table of before let go before the
+ next file is read
+
+The 3D LUT files of the display are read and converted on a thread of
+the loader's own (CLutLoader, DisplayLutLoader.h). Asking for another
+file or range of a kind is meant to let go of the table of before
+first, so that a madVR table of 200 MB and the next one being read are
+never in memory at once.
+
+Want() took the table of before out of its slot under the lock, but let
+it go only as it returned: after the new file had been asked for and
+StartLocked() had started the loader's thread for it. The thread,
+starting, or ending a read of the other kind, could begin reading the
+next file while the table of before was still alive: two tables, about
+400 MB, for a moment. ThreadSanitizer builds of the host test saw it
+now and then.
+
+The table of before now goes first, still on the render thread and
+without the lock, while its slot asks for nothing; only then is the new
+file asked for and the thread started.
+
+Checked with the host test of the loader (display_lut_loader_test.cpp
+of LibreELEC Hades): a table that takes 30 ms to let go, and the next
+file asked for while the thread starts, and while it ends a read of the
+other kind. Before, the next file was read with the table of before
+alive in both cases; now with none, built with the address and
+undefined behaviour sanitizers and with ThreadSanitizer.
+
+Fixes: e1001dc8209e ("[Hades][GLES] The 3D LUT read off the render thread and put on the GPU a part a frame")
+---
+ xbmc/windowing/gbm/DisplayLutLoader.h | 66 +++++++++++++++------------
+ 1 file changed, 36 insertions(+), 30 deletions(-)
+
+diff --git a/xbmc/windowing/gbm/DisplayLutLoader.h b/xbmc/windowing/gbm/DisplayLutLoader.h
+index b352ad62bb9574d2e9ed1031d0eaa5ff8263e23b..e464b9685333322127361d09e3bf03a546d91e13 100644
+--- a/xbmc/windowing/gbm/DisplayLutLoader.h
++++ b/xbmc/windowing/gbm/DisplayLutLoader.h
+@@ -32,10 +32,11 @@ namespace KODI::WINDOWING::GBM::DISPLAY_LUT
+  * made: only the table is kept), and the render thread asks for the table of a kind (Want()) without ever waiting:
+  * LOADING while it is read (the picture is drawn without it, and the player information says so), READY with the table
+  * (or with none and why, where the file could not be read) once it is. The memory is bounded: one table of each kind,
+- * and one file being read at a time. Asking for another file or range of a kind lets go of the table of before at once,
+- * before the new one is read; a read whose file is no longer asked for (another file, or the setting turned off:
+- * Clear()) is let go of when it ends, and the next one asked is read after it. The loader's thread runs only while there
+- * is something to read; the destructor waits for a read in progress to end (the files are bounded: DVBRIDGE_LUT_MAX_BYTES).
++ * and one file being read at a time. Asking for another file or range of a kind lets go of the table of before at once
++ * (on the render thread, without the loader's lock), before the new one is asked for and read; a read whose file is no
++ * longer asked for (another file, or the setting turned off: Clear()) is let go of when it ends, and the next one asked
++ * is read after it. The loader's thread runs only while there is something to read; the destructor waits for a read in
++ * progress to end (the files are bounded: DVBRIDGE_LUT_MAX_BYTES).
+  *
+  * Table is the converted table (dvbridge_lut); only the render thread calls Want() and Clear(). Pure logic: a host test
+  * runs it with loads of its own (tools/regress of LibreELEC, kodi-host: display_lut_loader_test.cpp).
+@@ -80,36 +81,41 @@ public:
+   Got Want(int kind, const std::string& path, int range)
+   {
+     Got got;
+-    Ptr gone;
++    std::unique_lock lock(m_lock);
++    if (kind < 0 || kind >= static_cast<int>(m_slots.size()))
+     {
+-      std::unique_lock lock(m_lock);
+-      if (kind < 0 || kind >= static_cast<int>(m_slots.size()))
+-      {
+-        got.state = State::READY;
+-        got.why = "no such kind of LUT";
+-        return got;
+-      }
+-      Slot& s = m_slots[kind];
+-      if (!s.asked || s.path != path || s.range != range)
+-      {
+-        // another file of the kind: the table of before goes now (below, without the lock), before the new one is read
+-        gone = std::move(s.table);
+-        s = Slot();
+-        s.asked = true;
+-        s.path = path;
+-        s.range = range;
+-      }
+-      if (s.done)
++      got.state = State::READY;
++      got.why = "no such kind of LUT";
++      return got;
++    }
++    Slot& s = m_slots[kind];
++    if (!s.asked || s.path != path || s.range != range)
++    {
++      // another file of the kind: the table of before goes first, without the lock and while the slot asks for
++      // nothing, and only then is the new file asked for. So the loader's thread, whether it starts now or ends a read
++      // of the other kind meanwhile, never reads the new file while that table is alive.
++      Ptr gone = std::move(s.table);
++      s = Slot();
++      if (gone)
+       {
+-        got.state = State::READY;
+-        got.table = s.table;
+-        got.why = s.why;
+-        got.ms = s.ms;
+-        got.fresh = !std::exchange(s.told, true);
+-        return got;
++        lock.unlock();
++        gone.reset();
++        lock.lock();
+       }
+-      StartLocked();
++      s.asked = true;
++      s.path = path;
++      s.range = range;
++    }
++    if (s.done)
++    {
++      got.state = State::READY;
++      got.table = s.table;
++      got.why = s.why;
++      got.ms = s.ms;
++      got.fresh = !std::exchange(s.told, true);
++      return got;
+     }
++    StartLocked();
+     return got;
+   }
+ 
