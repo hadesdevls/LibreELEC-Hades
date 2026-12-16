@@ -3,7 +3,7 @@
 import re, sys
 src = open(sys.argv[1]).read()
 out = ["#pragma once", "#include <map>", "#include <mutex>", "#include <string>", "#include <memory>", "class CSettings", "{", "public:"]
-for m in re.finditer(r'static constexpr auto (SETTING_AUDIOOUTPUT\w+|SETTING_VIDEO\w+)\s*=\s*\n?\s*("[^"]*")\s*;', src):
+for m in re.finditer(r'static constexpr auto (SETTING_AUDIOOUTPUT\w+|SETTING_VIDEO\w+|SETTING_MUSICPLAYER\w+)\s*=\s*\n?\s*("[^"]*")\s*;', src):
     out.append("  static constexpr auto %s = %s;" % m.groups())
 out += ["""  int GetInt(const std::string& id) const { std::lock_guard<std::mutex> l(lock); auto i = ints.find(id); return i == ints.end() ? 0 : i->second; }
   bool GetBool(const std::string& id) const { return GetInt(id) != 0; }

@@ -260,7 +260,8 @@
 #   audio     the audio engine of the tree (CActiveAE, its sink, streams, buffers and threads) on a simulated device
 #             (audio/engine.h): the tests of the audio fronts of 1.3 and Kodi's own tests of the engine that no other
 #             stage runs, with address and undefined, and with thread sanitizers (audio/engine_build.sh, with FFmpeg of
-#             the recipe built for the host with each), the player's side (AudioSinkAE.cpp, DVDClock.cpp), and the
+#             the recipe built for the host with each), the player's side (AudioSinkAE.cpp, DVDClock.cpp), the music
+#             player of the tree on that engine (PAPlayer.cpp: its pause, audio/engine_paplayer.cpp), and the
 #             mutants of the engine's fixes (mutants.py), each caught by its file of tests; and in the source, the
 #             audio thread of the video player while its stream is paused for the speed, and the player that closes
 #             its audio for another stream (audio/vpaudio_src_check.py)
@@ -886,6 +887,11 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       audio-units) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
                     cores/AudioEngine/Engines/ActiveAE/test/TestActiveAEBufferTimes.cpp \
                     cores/AudioEngine/Utils/test/TestAEBitstreamPacker.cpp ;;
+      # (2.0: the music player of the tree, PAPlayer.cpp, on that engine; its decoder is the test's, and the services
+      # that it asks for and that are not under test are in audio/pstubs)
+      audio-paplayer) GTO=$RG_SHARED/gtest bash $S/audio/engine_build.sh "$K" "$D" asan "$(ff_audio asan)" "$GT" \
+                    -I$S/audio/pstubs engine_paplayer.cpp cores/paplayer/PAPlayer.cpp cores/VideoSettings.cpp \
+                    utils/RingBuffer.cpp ;;
       edidpath) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/setup/edidpath_test.cpp -o $D/t ;;
       cachedefaults|cachedefaults-old-rule)
         $CXX $([ $t = cachedefaults ] && echo "${WERR:-}" || echo -DOLD_RULE) -Wshadow $SAN -I $X \
@@ -1860,9 +1866,9 @@ stage_audio() {
   [ -f "$FMT/fmt/format.h" ] || rg_fail "no fmt headers in $REGRESS_LE_BUILD"
   export FMT
   ff_audio asan > /dev/null && ff_audio tsan > /dev/null || rg_fail "the FFmpeg of the audio tests"
-  check audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan vpaudio-src
+  check audio-asan audio-tsan audio-sinkae-asan audio-sinkae-tsan audio-paplayer vpaudio-src
   mutants audio-sync audio-races audio-remap audio-sink audio-seek_raw audio-pause_pcm audio-sync_raw audio-units \
-    audio-tsan vpaudio-src
+    audio-tsan audio-paplayer vpaudio-src
   mutants_clean
 }
 

@@ -5,7 +5,8 @@
 # engine_build.sh <Kodi tree> <dir> <asan|tsan> <FFmpeg prefix> <googletest dir> <test>...: the audio engine of the
 # tree (CActiveAE with its sink, its streams, their buffers and threads) on the simulated device of engine.h, linked
 # with the tests given, into <dir>/t; FFmpeg built with the same sanitizer. A <test> is a file of this folder
-# (engine_*.cpp) or one of the tree under xbmc/ (Kodi's own tests of the engine), or -D<macro>. Objects and the log in
+# (engine_*.cpp) or one of the tree under xbmc/ (Kodi's own tests of the engine), -D<macro>, or -I<folder>, searched
+# before the others for the headers of every source (the stubs of a test). Objects and the log in
 # <dir> (build.log); the googletest objects are the shared ones of run-kodi-host.sh (main.o, gtest-all.o in
 # $RG_SHARED/gtest, given as GTO), and the headers of fmt of the build folder (FMT).
 set -u
@@ -24,6 +25,7 @@ mkdir -p "$D/o" "$D/gen/settings"
 # the settings the engine reads, with the names of the tree
 python3 -I -B "$A/gensettings.py" "$X/settings/Settings.h" "$D/gen/settings/Settings.h" || exit 1
 defs=""
+incs=""
 list=$D/o/list
 : > "$list"
 AE=$X/cores/AudioEngine
@@ -43,12 +45,13 @@ echo "$A/engine_services.cpp" >> "$list"
 for t in "$@"; do
   case $t in
     -D*) defs="$defs $t" ;;
+    -I*) incs="$incs $t" ;;
     engine_*.cpp) echo "$A/$t" >> "$list" ;;
     *) echo "$X/$t" >> "$list" ;;
   esac
 done
 while read -r f; do [ -f "$f" ] || { echo "engine_build.sh: no $f"; exit 1; }; done < "$list"
-I="-I$D/gen -I$A/estubs -I$A/stubs -I$A -I$X -I$X/platform/linux -I$X/platform/posix -I$X/cores/VideoPlayer -isystem $FF/include -isystem $FMT -isystem $GT"
+I="$incs -I$D/gen -I$A/estubs -I$A/stubs -I$A -I$X -I$X/platform/linux -I$X/platform/posix -I$X/cores/VideoPlayer -isystem $FF/include -isystem $FMT -isystem $GT"
 # (each object named by its place in the list: two sources may share a name)
 cat > "$D/o/one.sh" << EOF
 #!/bin/bash

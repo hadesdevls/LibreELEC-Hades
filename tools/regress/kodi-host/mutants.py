@@ -34,6 +34,7 @@ CF = 'system/shaders/GLES/2.0/gles_yuv2rgb_chroma.frag'
 CB = 'system/shaders/GLES/2.0/gles_yuv2rgb_basic.frag'
 C31 = 'system/shaders/GLES/3.1/gles310_yuv2rgb_filter.frag'
 AEU = 'xbmc/cores/AudioEngine/Utils/'
+PAP = 'xbmc/cores/paplayer/PAPlayer.cpp'
 DMX = 'xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp'
 VPL = 'xbmc/cores/VideoPlayer/VideoPlayer.cpp'
 PRL, PRP, PRF = 'xbmc/network/ProjectorLink.cpp', 'xbmc/network/ProjectorPolicy.h', 'xbmc/network/ProjectorFeed.cpp'
@@ -2687,6 +2688,15 @@ MUTANTS = [
     m('audio-music-pause-flushes-before', AAE,
       [(' && !HoldPcmStream(stream) && !PlaysOutPcmStream(stream))', ' && !HoldPcmStream(stream))')],
       {'audio-pause_pcm': '-'}),
+    # (the music player's pause, PAPlayer::SetSpeed(): the thread feeds the streams until they are paused, so that
+    # their fade has the sound that it fades. -before: nothing fed at speed 0, the fade cut short where the stream held
+    # less than it, the pause after the fail-safe of a second, the stream flushed; -seeks: what is fed meanwhile moves
+    # as fast forward and rewind do, which at speed 0 goes back a second)
+    m('audio-music-pause-starves-its-fade-before', PAP,
+      [('  if (!m_playbackSpeed && !fadingToPause)\n', '  if (!m_playbackSpeed)\n')], {'audio-paplayer': '-'}),
+    m('audio-music-fade-feed-seeks', PAP,
+      [('  if (!fadingToPause && !si->m_playNextTriggered && ', '  if (!si->m_playNextTriggered && ')],
+      {'audio-paplayer': '-'}),
     m('audio-pcm-device-not-taken-back', AAS,
       [('    held.tookBack = wanted > 0 ? m_sink->TakeBack(wanted) : 0;', '    held.tookBack = 0;')],
       {'audio-pause_pcm': '-'}),
