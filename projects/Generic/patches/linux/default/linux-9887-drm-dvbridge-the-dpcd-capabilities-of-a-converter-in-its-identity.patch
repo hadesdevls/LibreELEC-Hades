@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 22:53:23 +0000
+Subject: [PATCH] drm/dvbridge: the DPCD capabilities of a converter in its
+ identity
+
+DVBRIDGE_DV_CONVERTER_ID names the DisplayPort to HDMI converter behind
+a port by where it is, the DPCD revision of the port and what the device
+that the DPCD names says of itself: the IEEE OUI of its maker, its
+device identification string and its hardware and firmware revisions.
+User space keeps by those bytes what its user found of a converter with
+a display. Many converters fill in none of them (an OUI of zero or of
+all ones, no name, revisions of zero), and two such converters were one
+identity: what was found of one was taken for the other.
+
+The identity now carries the capabilities that the DPCD of the port
+declares, as the driver keeps them from its detect:
+
+- the receiver capabilities, DPCD 0x000-0x00E (the extended ones of
+  0x2200-0x220E where the DPCD says that they are there);
+- the capabilities of the downstream ports, DPCD 0x080-0x08F, as far as
+  the receiver capabilities declare them, as
+  drm_dp_read_downstream_info() reads them: a branch device past DPCD
+  1.0, one byte a port, four with detailed capabilities, 16 at most; the
+  rest zero (drm_dvbridge_pcon_id_caps()). A driver that reads all 16
+  bytes gives what one that reads only those gives.
+
+Two converters whose chips or firmware differ declare other link rates,
+lane counts, port types, TMDS clocks, FRL rates or colour conversions,
+and give other bytes; the same converter with the same firmware gives
+the same bytes at each detect. Two converters that declare the very same
+things are still one identity.
+
+The blob grows from 16 to 47 bytes and its format byte becomes 2: user
+space that knows only the first format takes no identity from it, and
+keeps nothing by it.
+
+i915 takes intel_dp->dpcd and intel_dp->downstream_ports, which
+intel_dp_get_dpcd() reads at each detect (for an LSPCON, the DPCD that
+intel_lspcon_init() read; its downstream ports are not read, and stay
+zero). amdgpu does not keep the bytes that it reads: retrieve_link_cap()
+and get_active_converter_info() now copy them into struct dpcd_caps
+(raw_receiver_caps, raw_dfp_caps) as they read them. Nothing more is
+read from the converter.
+
+i915 does not take extended capabilities whose revision is below that
+of 0x000, amdgpu does: a device that gave such, which the DisplayPort
+specification does not allow, would give other bytes in each driver.
+
+Checked with the host test of the header (the layout of the 47 bytes,
+the format, and what the downstream ports keep for a sink, a branch
+device of DPCD 1.0, one or two ports with and without detailed
+capabilities, more ports than fit, and bytes past those declared), with
+rules on the sources of both drivers, a mutant of each caught, and with
+W=1 builds of the changed objects.
+---
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   |  3 ++
+ drivers/gpu/drm/amd/display/dc/dc_dp_types.h  |  8 +++
+ .../dc/link/protocols/link_dp_capability.c    |  8 +++
+ drivers/gpu/drm/i915/display/intel_dp.c       | 12 +++--
+ include/drm/drm_dvbridge_pcon.h               | 51 +++++++++++++++++--
+ 5 files changed, 75 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index a99e9cdaa2b279c7e8f85d2794d0dfd61a5b2bdb..7550c237825f35115000a7597dadc8818c79102f 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -1313,6 +1313,9 @@ static void amdgpu_dm_update_pcon(struct amdgpu_dm_connector *aconnector)
+ 					   link->dpcd_caps.sink_fw_revision[0];
+ 		id.sw_minor_rev = branch ? link->dpcd_caps.branch_fw_revision[1] :
+ 					   link->dpcd_caps.sink_fw_revision[1];
++		/* and the capabilities that its DPCD declares, as the detect read them */
++		drm_dvbridge_pcon_id_caps(&id, link->dpcd_caps.raw_receiver_caps,
++					  link->dpcd_caps.raw_dfp_caps);
+ 		if (branch && id.dpcd_rev >= DP_DPCD_REV_13) {
+ 			unread = drm_dp_dpcd_read_data(&aconnector->dm_dp_aux.aux,
+ 						       DP_PROTOCOL_CONVERTER_CONTROL_0, control,
+diff --git a/drivers/gpu/drm/amd/display/dc/dc_dp_types.h b/drivers/gpu/drm/amd/display/dc/dc_dp_types.h
+index b0e91b321f4325b08b847c59650eee187d015ea0..0802433527879d332758ca7069edeb45ee14a16e 100644
+--- a/drivers/gpu/drm/amd/display/dc/dc_dp_types.h
++++ b/drivers/gpu/drm/amd/display/dc/dc_dp_types.h
+@@ -1320,6 +1320,14 @@ struct dpcd_caps {
+ 	uint8_t mso_cap_sst_links_supported;
+ 	uint8_t dp_edp_general_cap_2;
+ 	uint16_t drr_granularity;
++	/*
++	 * Hades: DPCD 0x000-0x00F as retrieve_link_cap() last read it (the extended receiver
++	 * capabilities where they are there), and 0x080-0x08F as get_active_converter_info() last
++	 * read it (zero where it read nothing): the identity of a DisplayPort to HDMI converter
++	 * (drm_dvbridge_pcon.h), from what these functions read anyway
++	 */
++	uint8_t raw_receiver_caps[16];
++	uint8_t raw_dfp_caps[16];
+ };
+ 
+ union dpcd_sink_ext_caps {
+diff --git a/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c b/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c
+index c487c5b87dfd7a837ff7bf3b7d16ee66708c4afb..89e9314bcc5e453a22a3ceda7a7f8fdd1ee8cd17 100644
+--- a/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c
++++ b/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c
+@@ -1172,6 +1172,8 @@ static void get_active_converter_info(
+ {
+ 	union dp_downstream_port_present ds_port = { .byte = data };
+ 	memset(&link->dpcd_caps.dongle_caps, 0, sizeof(link->dpcd_caps.dongle_caps));
++	/* Hades: the downstream ports as read below, for the identity of a converter */
++	memset(link->dpcd_caps.raw_dfp_caps, 0, sizeof(link->dpcd_caps.raw_dfp_caps));
+ 
+ 	/* decode converter info*/
+ 	if (!ds_port.fields.PORT_PRESENT) {
+@@ -1205,6 +1207,8 @@ static void get_active_converter_info(
+ 			(union dwnstream_port_caps_byte0 *)det_caps;
+ 		if (core_link_read_dpcd(link, DP_DOWNSTREAM_PORT_0,
+ 				det_caps, sizeof(det_caps)) == DC_OK) {
++			memcpy(link->dpcd_caps.raw_dfp_caps, det_caps,
++			       sizeof(link->dpcd_caps.raw_dfp_caps));
+ 
+ 			switch (port_caps->bits.DWN_STRM_PORTX_TYPE) {
+ 			/*Handle DP case as DONGLE_NONE*/
+@@ -1769,6 +1773,8 @@ static bool retrieve_link_cap(struct dc_link *link)
+ 	bool is_dsc_passthrough_supported = false;
+ 
+ 	memset(dpcd_data, '\0', sizeof(dpcd_data));
++	/* Hades: the receiver capabilities as read below, for the identity of a converter */
++	memset(link->dpcd_caps.raw_receiver_caps, 0, sizeof(link->dpcd_caps.raw_receiver_caps));
+ 	memset(&down_strm_port_count,
+ 		'\0', sizeof(union down_stream_port_count));
+ 	memset(&edp_config_cap, '\0',
+@@ -1924,6 +1930,8 @@ static bool retrieve_link_cap(struct dc_link *link)
+ 	get_active_converter_info(ds_port.byte, link);
+ 
+ 	dp_wa_power_up_0010FA(link, dpcd_data, sizeof(dpcd_data));
++	memcpy(link->dpcd_caps.raw_receiver_caps, dpcd_data,
++	       sizeof(link->dpcd_caps.raw_receiver_caps));
+ 
+ 	down_strm_port_count.raw = dpcd_data[DP_DOWN_STREAM_PORT_COUNT -
+ 				 DP_DPCD_REV];
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 9c9082b51ea8f97d3ee939f3e98e8aa4b5138f05..dd10ac3109d6b8dd63c02c5a28c998f333360c66 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -3919,10 +3919,11 @@ bool intel_dp_pcon_dv_ls(struct intel_dp *intel_dp, const struct drm_connector_s
+ 
+ /*
+  * Hades: DVBRIDGE_DV_CONVERTER_ID, the identity of the converter behind the port as every driver
+- * gives it (drm_dvbridge_pcon.h): where it is, the port's DPCD revision, and what the device that
+- * the DPCD names says of itself (the branch device; the sink, for a converter that does not declare
+- * itself). User space keeps by it what its user found of a converter, and says it in its log; no
+- * blob where the verdict is none.
++ * gives it (drm_dvbridge_pcon.h): where it is, the port's DPCD revision, what the device that the
++ * DPCD names says of itself (the branch device; the sink, for a converter that does not declare
++ * itself), and the capabilities that the DPCD declares, as this detect read them (intel_dp->dpcd,
++ * intel_dp->downstream_ports). User space keeps by it what its user found of a converter, and says
++ * it in its log; no blob where the verdict is none.
+  */
+ static void intel_dp_pcon_dv_update_id(struct intel_dp *intel_dp,
+ 				       enum intel_dv_pcon_verdict verdict)
+@@ -3966,6 +3967,9 @@ static void intel_dp_pcon_dv_update_id(struct intel_dp *intel_dp,
+ 	id.hw_rev = ident->hw_rev;
+ 	id.sw_major_rev = ident->sw_major_rev;
+ 	id.sw_minor_rev = ident->sw_minor_rev;
++	BUILD_BUG_ON(sizeof(intel_dp->dpcd) != DRM_DVBRIDGE_PCON_CAPS_SIZE);
++	BUILD_BUG_ON(sizeof(intel_dp->downstream_ports) != DRM_DVBRIDGE_PCON_PORTS_SIZE);
++	drm_dvbridge_pcon_id_caps(&id, intel_dp->dpcd, intel_dp->downstream_ports);
+ 	if (intel_dp_pcon_dv_on_board(intel_dp))
+ 		id.flags |= DRM_DVBRIDGE_PCON_ID_ON_BOARD;
+ 	drm_dvbridge_pcon_id_pack(&id, bytes);
+diff --git a/include/drm/drm_dvbridge_pcon.h b/include/drm/drm_dvbridge_pcon.h
+index fa69b7a774424e1bfc8611ee3706cf7e098a9ffc..038109cc8a4a65521f0608b90dbc92fc58d649fc 100644
+--- a/include/drm/drm_dvbridge_pcon.h
++++ b/include/drm/drm_dvbridge_pcon.h
+@@ -95,14 +95,26 @@ static inline const char *drm_dvbridge_pcon_where_name(enum drm_dvbridge_pcon_wh
+  *   13-14  its firmware revision, major and minor (0x50A-0x50B or 0x40A-0x40B)
+  *   15     flags: bit 0, the converter is on the board (the firmware's tables say that the port
+  *          is an HDMI one); the other bits are zero
++ *   16-30  the receiver capabilities of the port (DPCD 0x000-0x00E, or the extended ones of
++ *          0x2200-0x220E where the DPCD says that they are there), as the driver keeps them
++ *   31-46  the capabilities of its downstream ports (DPCD 0x080-0x08F), as far as the receiver
++ *          capabilities declare them; the rest zero (drm_dvbridge_pcon_id_caps())
+  *
+  * The same converter gives the same bytes in every driver. User space keeps what its user found of
+  * a converter by them (with the display's EDID), and says them in its log: a new firmware is
+- * another converter, since what a converter does with the InfoFrames is its firmware's.
++ * another converter, since what a converter does with the InfoFrames is its firmware's. The
++ * capabilities tell apart two converters that give the same identity (many give none: an OUI of
++ * zero or of all ones, and no name), and the same converter with the same firmware gives them
++ * again. The drivers read them at each detect anyway: nothing more is read for them. (i915 does not
++ * take extended capabilities whose revision is below that of 0x000, amdgpu does: a device that
++ * gives such would give other bytes in each; the DisplayPort specification does not allow it.)
+  */
+-#define DRM_DVBRIDGE_PCON_ID_SIZE 16
+-#define DRM_DVBRIDGE_PCON_ID_FORMAT 1
++#define DRM_DVBRIDGE_PCON_ID_SIZE 47
++#define DRM_DVBRIDGE_PCON_ID_FORMAT 2
+ #define DRM_DVBRIDGE_PCON_ID_ON_BOARD 0x01
++/* the receiver capabilities (DP_RECEIVER_CAP_SIZE) and the downstream ports (DP_MAX_DOWNSTREAM_PORTS) */
++#define DRM_DVBRIDGE_PCON_CAPS_SIZE 15
++#define DRM_DVBRIDGE_PCON_PORTS_SIZE 16
+ 
+ struct drm_dvbridge_pcon_id {
+ 	u8 where;
+@@ -113,6 +125,8 @@ struct drm_dvbridge_pcon_id {
+ 	u8 sw_major_rev;
+ 	u8 sw_minor_rev;
+ 	u8 flags;
++	u8 caps[DRM_DVBRIDGE_PCON_CAPS_SIZE];
++	u8 ports[DRM_DVBRIDGE_PCON_PORTS_SIZE];
+ };
+ 
+ static inline void drm_dvbridge_pcon_id_pack(const struct drm_dvbridge_pcon_id *id,
+@@ -127,6 +141,37 @@ static inline void drm_dvbridge_pcon_id_pack(const struct drm_dvbridge_pcon_id *
+ 	out[13] = id->sw_major_rev;
+ 	out[14] = id->sw_minor_rev;
+ 	out[15] = id->flags & DRM_DVBRIDGE_PCON_ID_ON_BOARD;
++	memcpy(&out[16], id->caps, DRM_DVBRIDGE_PCON_CAPS_SIZE);
++	memcpy(&out[16 + DRM_DVBRIDGE_PCON_CAPS_SIZE], id->ports, DRM_DVBRIDGE_PCON_PORTS_SIZE);
++}
++
++/*
++ * The capabilities of the converter in its identity, from what the driver keeps of the port's DPCD:
++ * the receiver capabilities as they are, and of the downstream ports what the receiver capabilities
++ * declare, as drm_dp_read_downstream_info() reads it (a branch device past DPCD 1.0: one byte a
++ * port, four with detailed capabilities, 16 at most), the rest zero. A driver that reads all 16
++ * bytes gives what one that reads only those gives. (The offsets and bits are those of drm_dp.h,
++ * written out: this header is built on its own by the tests of the recipe.)
++ */
++static inline void drm_dvbridge_pcon_id_caps(struct drm_dvbridge_pcon_id *id,
++					     const u8 caps[DRM_DVBRIDGE_PCON_CAPS_SIZE],
++					     const u8 ports[DRM_DVBRIDGE_PCON_PORTS_SIZE])
++{
++	/* DP_DOWNSTREAMPORT_PRESENT: DP_DWN_STRM_PORT_PRESENT, DP_DETAILED_CAP_INFO_AVAILABLE */
++	const bool branch = caps[0x005] & 0x01, detailed = caps[0x005] & 0x10;
++	/* DP_DOWN_STREAM_PORT_COUNT: DP_PORT_COUNT_MASK */
++	unsigned int len = caps[0x007] & 0x0f;
++
++	memcpy(id->caps, caps, DRM_DVBRIDGE_PCON_CAPS_SIZE);
++	memset(id->ports, 0, DRM_DVBRIDGE_PCON_PORTS_SIZE);
++	/* DP_DPCD_REV below DP_DPCD_REV_11 */
++	if (!branch || caps[0x000] < 0x11)
++		return;
++	if (detailed)
++		len *= 4;
++	if (len > DRM_DVBRIDGE_PCON_PORTS_SIZE)
++		len = DRM_DVBRIDGE_PCON_PORTS_SIZE;
++	memcpy(id->ports, ports, len);
+ }
+ 
+ /*

@@ -608,7 +608,8 @@ snapshot() {
   # Hades: a DisplayPort to HDMI converter behind a port (issue 57): the parameters that take every converter as
   # verified, and each converter as the kernel says it when it looks at the display (i915, xe and amdgpu: where it is,
   # its maker's OUI, its name, its hardware and firmware revisions, DVBRIDGE_DV_CONVERTER and why); the connector's
-  # DVBRIDGE_DV_CONVERTER_ID, the same identity in 16 bytes, is in modetest-connectors.txt
+  # DVBRIDGE_DV_CONVERTER_ID, the same identity in 47 bytes with the capabilities that the port's DPCD declares, is in
+  # modetest-connectors.txt
   echo "== DisplayPort to HDMI converters: i915.dv_pcon=$(cat /sys/module/i915/parameters/dv_pcon 2>&1)" \
     "xe.dv_pcon=$(cat /sys/module/xe/parameters/dv_pcon 2>&1)" \
     "amdgpu.dvbridge_pcon=$(cat /sys/module/amdgpu/parameters/dvbridge_pcon 2>&1)"

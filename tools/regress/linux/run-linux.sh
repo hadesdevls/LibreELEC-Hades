@@ -21,9 +21,15 @@
 #           out or turned around) built in place of the header, and the test must fail on every one.
 #   pconcommon  what every driver says in the same way of Dolby Vision through a DisplayPort to HDMI converter
 #           (drm_dvbridge_pcon.h: linux-9830 and after), made as pconpolicy makes its header and built with a test
-#           (pcon_common_test.c) of the route to the HDMI sink, the verdict, the list of converters, the 16 bytes of
-#           DVBRIDGE_DV_CONVERTER_ID, the refusals through a converter and the InfoFrame SDP. And the other way: each
-#           mutant of MUTANTS_COMMON in pcon_policy.py, caught by a check.
+#           (pcon_common_test.c) of the route to the HDMI sink, the verdict, the list of converters, the 47 bytes of
+#           DVBRIDGE_DV_CONVERTER_ID and the capabilities of the DPCD that they carry (linux-9887: what is kept of the
+#           downstream ports for what the receiver capabilities declare), the refusals through a converter and the
+#           InfoFrame SDP. And the other way: each mutant of MUTANTS_COMMON in pcon_policy.py, caught by a check.
+#   pconid  the capabilities of the DPCD in the identity of a converter (linux-9887) on i915 and amdgpu: the three files
+#           of the drivers that give them, unpacked from the archive of the recipe with what every patch of the recipe
+#           changes in them (in the order of scripts/unpack, with -F0), and the rules of pcon_id_src.py on them: where
+#           each driver gives the bytes that its detect read before the identity is packed, and where amdgpu keeps them,
+#           cleared first. And the other way: each mutant of pcon_id_src.py made in them, caught by a rule.
 #   lspconls  Dolby Vision through the level-shifter mode of the LSPCON of the board, an MCDP2800, on i915 (linux-9834,
 #           9835): the five files of i915 that it changes, unpacked from the archive of the recipe with what every
 #           patch of the recipe changes in them (in the order of scripts/unpack, with -F0), and the rules of
@@ -58,7 +64,7 @@
 #           what is let through is checked as well as what is kept out. And the other way: one mutant for each check
 #           marked "seal-check:" in the header (seal_rules.py), built in place of it, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
-# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, lspconls, dphdr and dcetunnel; pconpolicy,
+# Needs REGRESS_SOURCES (linux/linux-default-<version>.tar.gz) for dcnhdr10plus, pconid, lspconls, dphdr and dcetunnel; pconpolicy,
 # pconcommon and sealrules need only the recipe and a C compiler. Writes only under $REGRESS_WORK/linux.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -185,12 +191,57 @@ stage_pconcommon() {
       echo "NOT CAUGHT $n: $(tail -n 1 "$D/mutants/$n.log")" >> "$L"
     fi
   done
-  if [ "$(rg_exit "$L")" = 0 ] && [ "$made" -ge 27 ] && [ "$total" = "$made" ] && [ "$caught" = "$total" ]; then
+  if [ "$(rg_exit "$L")" = 0 ] && [ "$made" -ge 41 ] && [ "$total" = "$made" ] && [ "$caught" = "$total" ]; then
     rg_item pconcommon.mutants PASSED "$caught of $total mutants caught by a check: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
   else
     rg_item pconcommon.mutants FAILED "exit $(rg_exit "$L"); made $made, built $total, caught $caught; not caught:${missed:- none}; $(grep -a '^MUTANT' "$L" | tr '\n' ';')"
   fi
   rg_rm "$T" "$D"
+}
+
+stage_pconid() {
+  local T=$RG_W/le-pconid S=$RG_W/src-pconid L tb x n total=0 made=0 caught=0 missed=
+  rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item pconid FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
+  tb=$(kernel_archive "$T") || { rg_item pconid FAILED "$tb"; return 1; }
+  rg_fresh "$S"
+  # (the patterns are for tar, not for the shell)
+  set -f
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/i915/display/intel_dp.c' \
+    '*/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c' \
+    '*/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c'
+  x=$?
+  set +f
+  [ $x = 0 ] || { rg_item pconid FAILED "unpack $tb"; return 1; }
+  L=$RG_W/logs/pconid.log
+  rg_log "$L" env RG_TREE="$T" $RG_PY "$HERE/pcon_id_src.py" patch "$S"
+  [ "$(rg_exit "$L")" = 0 ] && L=$RG_W/logs/pconid-check.log && rg_log "$L" $RG_PY "$HERE/pcon_id_src.py" check "$S"
+  if [ "$(rg_exit "$L")" = 0 ] && grep -a -q '^pcon id source: [1-9][0-9]* rules, 0 failed$' "$L"; then
+    rg_item pconid PASSED "$(grep -a -m1 '^patches:' "$RG_W/logs/pconid.log"); $(grep -a -m1 '^pcon id source:' "$L")"
+  else
+    rg_item pconid FAILED "exit $(rg_exit "$L"); $(grep -a -E '^(FAILED|PATCH FAILED)' "$L" | head -n 5 | tr '\n' ';') $(rg_last "$L")"
+  fi
+  # the other way: every mutant made in the patched files, and caught by a rule (status 1 with a FAILED line; 2: not made)
+  L=$RG_W/logs/pconid-mutants.log
+  : > "$L"
+  for n in $($RG_PY "$HERE/pcon_id_src.py" mutants); do
+    total=$((total + 1))
+    $RG_PY "$HERE/pcon_id_src.py" check "$S" "$n" > "$RG_W/tmp/pconid-$n.log" 2>&1
+    x=$?
+    [ $x != 2 ] && made=$((made + 1))
+    if [ $x = 1 ] && grep -a -q '^FAILED ' "$RG_W/tmp/pconid-$n.log"; then
+      caught=$((caught + 1))
+      echo "caught $n: $(grep -a -m1 '^FAILED ' "$RG_W/tmp/pconid-$n.log")" >> "$L"
+    else
+      missed="$missed $n"
+      echo "NOT CAUGHT $n (exit $x): $(grep -a -m1 '^MUTANT' "$RG_W/tmp/pconid-$n.log") $(tail -n 1 "$RG_W/tmp/pconid-$n.log")" >> "$L"
+    fi
+  done
+  if [ "$total" -ge 13 ] && [ "$made" = "$total" ] && [ "$caught" = "$total" ]; then
+    rg_item pconid.mutants PASSED "$caught of $total mutants caught by a rule: $(grep -a '^caught ' "$L" | cut -d' ' -f2 | tr -d ':' | tr '\n' ' ')"
+  else
+    rg_item pconid.mutants FAILED "made $made of $total, caught $caught; not caught:${missed:- none}; $(grep -a '^NOT CAUGHT' "$L" | head -n 3 | tr '\n' ';')"
+  fi
+  rg_rm "$T" "$S"
 }
 
 stage_lspconls() {
@@ -415,4 +466,4 @@ stage_sealrules() {
   rg_rm "$T" "$D"
 }
 
-rg_main "dcnhdr10plus pconpolicy pconcommon lspconls dphdr dcetunnel sealrules" "$@"
+rg_main "dcnhdr10plus pconpolicy pconcommon pconid lspconls dphdr dcetunnel sealrules" "$@"

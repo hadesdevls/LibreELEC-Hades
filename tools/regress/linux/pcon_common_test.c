@@ -4,8 +4,9 @@
 // pcon_common_test.c: what every driver says in the same way of Dolby Vision through a DisplayPort
 // to HDMI converter (drm_dvbridge_pcon.h, as the patches of the recipe make it), on the host: the
 // route to the HDMI sink from the port's DPCD and the sink's EDID, the verdict, the list of
-// converters, the 16 bytes of DVBRIDGE_DV_CONVERTER_ID, why a request is refused through a
-// converter, and the InfoFrame SDP that carries an HDMI InfoFrame to it. Built by run-linux.sh
+// converters, the 47 bytes of DVBRIDGE_DV_CONVERTER_ID with the capabilities that the DPCD declares,
+// why a request is refused through a converter, and the InfoFrame SDP that carries an HDMI
+// InfoFrame to it. Built by run-linux.sh
 // against the header (POLICY_H) with shims of linux/types.h and linux/string.h; prints one line per
 // failed check and a summary; status 1 if one failed.
 #include <stdio.h>
@@ -133,21 +134,120 @@ int main(void)
     CHECK(drm_dvbridge_pcon_converter_in(ones_list, &id) == &ones_list[1]);
   }
 
-  // DVBRIDGE_DV_CONVERTER_ID: 16 bytes in the order of the header
+  // DVBRIDGE_DV_CONVERTER_ID: 47 bytes in the order of the header, in its second format
   {
     struct drm_dvbridge_pcon_id id = listed_id();
-    u8 b[DRM_DVBRIDGE_PCON_ID_SIZE];
-    static const u8 want[16] = {1, 1, 0x14, 0x00, 0x1c, 0xf8, '1', '7', '5', 'I', 'X', 0,
+    u8 b[DRM_DVBRIDGE_PCON_ID_SIZE + 1];
+    static const u8 want[16] = {2, 1, 0x14, 0x00, 0x1c, 0xf8, '1', '7', '5', 'I', 'X', 0,
                                 0x10, 7, 3, 1};
+    int i;
 
-    CHECK(DRM_DVBRIDGE_PCON_ID_SIZE == 16);
+    CHECK(DRM_DVBRIDGE_PCON_ID_SIZE == 47);
+    CHECK(DRM_DVBRIDGE_PCON_ID_FORMAT == 2);
+    CHECK(DRM_DVBRIDGE_PCON_CAPS_SIZE == 15 && DRM_DVBRIDGE_PCON_PORTS_SIZE == 16);
     id.flags = DRM_DVBRIDGE_PCON_ID_ON_BOARD | 0x80; // a bit that is not defined is not given
+    for (i = 0; i < DRM_DVBRIDGE_PCON_CAPS_SIZE; i++)
+      id.caps[i] = 0x40 + i;
+    for (i = 0; i < DRM_DVBRIDGE_PCON_PORTS_SIZE; i++)
+      id.ports[i] = 0x80 + i;
     memset(b, 0xee, sizeof(b));
     drm_dvbridge_pcon_id_pack(&id, b);
     CHECK(!memcmp(b, want, sizeof(want)));
     CHECK(b[0] == DRM_DVBRIDGE_PCON_ID_FORMAT);
     CHECK(b[1] == W_BRANCH);
     CHECK(b[15] == DRM_DVBRIDGE_PCON_ID_ON_BOARD);
+    CHECK(b[16] == 0x40 && b[30] == 0x4e && !memcmp(&b[16], id.caps, 15));  // DPCD 0x000-0x00E
+    CHECK(b[31] == 0x80 && b[46] == 0x8f && !memcmp(&b[31], id.ports, 16)); // DPCD 0x080-0x08F
+    CHECK(b[47] == 0xee); // nothing past them
+  }
+
+  // the capabilities in the identity (drm_dvbridge_pcon_id_caps()): the receiver capabilities as
+  // they are; of the downstream ports what the receiver capabilities declare, as
+  // drm_dp_read_downstream_info() reads it, and the rest zero, whatever the driver read past it
+  {
+    static const u8 zero[DRM_DVBRIDGE_PCON_PORTS_SIZE];
+    // DPCD 1.4, HBR3, four lanes; 0x005: a downstream port; 0x007: one port, and the OUI
+    u8 caps[DRM_DVBRIDGE_PCON_CAPS_SIZE] = {0x14, 0x1e, 0xc4, 0x81, 0x01, 0x01, 0x01, 0x81};
+    u8 ports[DRM_DVBRIDGE_PCON_PORTS_SIZE];
+    struct drm_dvbridge_pcon_id id, other;
+    u8 a[DRM_DVBRIDGE_PCON_ID_SIZE], b[DRM_DVBRIDGE_PCON_ID_SIZE];
+    int i;
+
+    for (i = 0; i < DRM_DVBRIDGE_PCON_PORTS_SIZE; i++)
+      ports[i] = 0xa0 + i;
+    // a branch device of DPCD 1.4, one port without detailed capabilities: one byte
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(!memcmp(id.caps, caps, sizeof(caps)));
+    CHECK(id.ports[0] == 0xa0 && !memcmp(&id.ports[1], zero, 15));
+    // two ports: two bytes
+    caps[7] = 0x82;
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(id.ports[0] == 0xa0 && id.ports[1] == 0xa1 && !memcmp(&id.ports[2], zero, 14));
+    // one port with detailed capabilities: four bytes
+    caps[5] = 0x11;
+    caps[7] = 0x81;
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(!memcmp(id.ports, ports, 4) && !memcmp(&id.ports[4], zero, 12));
+    // four ports with detailed capabilities: all 16; five: still 16
+    caps[7] = 0x84;
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(!memcmp(id.ports, ports, 16));
+    caps[7] = 0x85;
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(!memcmp(id.ports, ports, 16));
+    // fifteen ports without detailed capabilities: fifteen bytes
+    caps[5] = 0x01;
+    caps[7] = 0x8f;
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(!memcmp(id.ports, ports, 15) && id.ports[15] == 0);
+    // a downstream port declared, but no port counted: nothing
+    caps[7] = 0x80;
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(!memcmp(id.ports, zero, 16));
+    // no branch device: nothing of the ports, the receiver capabilities as they are
+    caps[5] = 0x00;
+    caps[7] = 0x81;
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(!memcmp(id.ports, zero, 16) && !memcmp(id.caps, caps, sizeof(caps)));
+    // a branch device of DPCD 1.0: nothing of the ports; of DPCD 1.1: its port
+    caps[5] = 0x01;
+    caps[0] = 0x10;
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(!memcmp(id.ports, zero, 16));
+    caps[0] = 0x11;
+    memset(&id, 0xee, sizeof(id));
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    CHECK(id.ports[0] == 0xa0 && !memcmp(&id.ports[1], zero, 15));
+
+    // the same converter twice, the same bytes; what a driver read past the declared ports changes
+    // nothing; the same identity with other capabilities, other bytes
+    caps[0] = 0x14;
+    id = listed_id();
+    other = listed_id();
+    drm_dvbridge_pcon_id_caps(&id, caps, ports);
+    ports[5] = 0x55;
+    drm_dvbridge_pcon_id_caps(&other, caps, ports);
+    drm_dvbridge_pcon_id_pack(&id, a);
+    drm_dvbridge_pcon_id_pack(&other, b);
+    CHECK(!memcmp(a, b, sizeof(a)));
+    caps[1] = 0x14; // HBR2
+    drm_dvbridge_pcon_id_caps(&other, caps, ports);
+    drm_dvbridge_pcon_id_pack(&other, b);
+    CHECK(memcmp(a, b, sizeof(a)) != 0 && !memcmp(a, b, 16));
+    caps[1] = 0x1e;
+    ports[0] = 0x0b; // another type of the one port
+    drm_dvbridge_pcon_id_caps(&other, caps, ports);
+    drm_dvbridge_pcon_id_pack(&other, b);
+    CHECK(memcmp(a, b, sizeof(a)) != 0 && !memcmp(a, b, 31));
   }
 
   // why a request is refused through a converter
