@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Thu, 10 Dec 2026 17:20:19 +0000
+Date: Thu, 10 Dec 2026 18:19:10 +0000
 Subject: [PATCH] firmware_loader: once sealed, firmware for a device only from
  the system image
 
@@ -11,13 +11,16 @@ change: /storage/.config/firmware (linked into /run/kernel-overlays/firmware by 
 of driver add-ons, the folder of firmware_class.path. The lockdown does not look at firmware.
 
 Once sealed, the firmware loader shows the file that it opened to the seal before it reads it: fw_read_file_initns()
-is kernel_read_file_from_path_initns() with that check between the open and the read. A file of the system image (on
-the file system of the folder that the new word firmware= of the seal names, which must be read-only: the squashfs of
-SYSTEM, which nothing changes while the system is sealed) is read as before. Another one is refused, and the image's
-own file of that name, looked for below that folder, is read in its place: a newer firmware that a person put in the
-storage gives way to the image's for that start, and a device whose firmware the image does not have gets none, as
-when there is no file. Each refusal is said in the kernel log and counted (gate "firmware" in
-/sys/kernel/security/hades/refused). A start without the seal loads them as before.
+is kernel_read_file_from_path_initns() with that check between the open and the read. The system image's own file of
+the name asked for (the file that the name gives below the folder that the new word firmware= of the seal names, the
+image's links followed; that folder must be on a read-only file system: the squashfs of SYSTEM, which nothing changes
+while the system is sealed) is read as before. Another file is refused: one from outside the image, and another file
+of the image under that name, which a link in /run/kernel-overlays/firmware (a tmpfs) or a folder of
+firmware_class.path inside the image would give (an older firmware of the image for a device, say). The image's own
+file of that name is read in its place: a newer firmware that a person put in the storage gives way to the image's
+for that start, and a device whose firmware the image does not have gets none, as when there is no file. Each refusal
+is said in the kernel log and counted (gate "firmware" in /sys/kernel/security/hades/refused). A start without the
+seal loads them as before.
 
 Data that the kernel reads for itself is not firmware for a device: hades_request_firmware_data() (FW_OPT_HADES_DATA;
 not shared with, nor cached for, a request of firmware of the same name) is let through from wherever it is found. It
@@ -27,16 +30,16 @@ pins of HDA codecs (snd-hda-intel patch=).
 The seal line gets firmware=<folder>, which it needs; /sys/kernel/security/hades/seal says it on a line of its own
 (firmware=, the path as the reader sees it).
 ---
- drivers/base/firmware_loader/firmware.h |  4 +
- drivers/base/firmware_loader/main.c     | 63 +++++++++++++++-
- drivers/gpu/drm/drm_edid_load.c         |  6 +-
- include/linux/firmware.h                |  9 +++
- include/linux/hades_seal.h              | 10 ++-
- include/linux/hades_seal_rules.h        | 20 +++++
- security/hades/Kconfig                  |  3 +-
- security/hades/seal.c                   | 99 ++++++++++++++++++++++---
- sound/hda/controllers/intel.c           |  7 +-
- 9 files changed, 204 insertions(+), 17 deletions(-)
+ drivers/base/firmware_loader/firmware.h |   4 +
+ drivers/base/firmware_loader/main.c     |  65 +++++++++++++-
+ drivers/gpu/drm/drm_edid_load.c         |   6 +-
+ include/linux/firmware.h                |   9 ++
+ include/linux/hades_seal.h              |  11 ++-
+ include/linux/hades_seal_rules.h        |  27 ++++++
+ security/hades/Kconfig                  |   3 +-
+ security/hades/seal.c                   | 115 ++++++++++++++++++++++--
+ sound/hda/controllers/intel.c           |   7 +-
+ 9 files changed, 230 insertions(+), 17 deletions(-)
 
 diff --git a/drivers/base/firmware_loader/firmware.h b/drivers/base/firmware_loader/firmware.h
 index e891742..b94e591 100644
@@ -61,7 +64,7 @@ index e891742..b94e591 100644
  
  enum fw_status {
 diff --git a/drivers/base/firmware_loader/main.c b/drivers/base/firmware_loader/main.c
-index 24213a0..4aaf7b6 100644
+index 24213a0..d1aa6ae 100644
 --- a/drivers/base/firmware_loader/main.c
 +++ b/drivers/base/firmware_loader/main.c
 @@ -35,6 +35,8 @@
@@ -73,15 +76,17 @@ index 24213a0..4aaf7b6 100644
  #include <linux/zstd.h>
  #include <linux/xz.h>
  
-@@ -485,6 +487,34 @@ static const char * const fw_path[] = {
+@@ -485,6 +487,36 @@ static const char * const fw_path[] = {
  module_param_string(path, fw_path_para, sizeof(fw_path_para), 0644);
  MODULE_PARM_DESC(path, "customized firmware image search path with a higher priority than default path");
  
 +/*
 + * Hades: kernel_read_file_from_path_initns(), with the file that was opened
 + * shown to the seal (security/hades/seal.c) before it is read. Once sealed, a
-+ * device gets firmware only from the system image: another file is refused,
-+ * and the image's own file of that name is read in its place, if it has one.
++ * device gets only the system image's own file of the name asked for: another
++ * file (from outside the image, or another file of the image under that name)
++ * is refused, and the image's own file of that name is read in its place, if
++ * it has one.
 + * Data that the kernel reads for itself (FW_OPT_HADES_DATA) is let through.
 + */
 +static ssize_t fw_read_file_initns(struct fw_priv *fw_priv, const char *path,
@@ -108,7 +113,7 @@ index 24213a0..4aaf7b6 100644
  static int
  fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
  			   const char *suffix,
-@@ -546,10 +576,8 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
+@@ -546,10 +578,8 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
  			file_size_ptr = &file_size;
  
  		/* load firmware files from the mount namespace of init */
@@ -121,7 +126,7 @@ index 24213a0..4aaf7b6 100644
  		if (rc < 0) {
  			if (!(fw_priv->opt_flags & FW_OPT_NO_WARN)) {
  				if (rc != -ENOENT)
-@@ -952,6 +980,33 @@ request_firmware(const struct firmware **firmware_p, const char *name,
+@@ -952,6 +982,33 @@ request_firmware(const struct firmware **firmware_p, const char *name,
  }
  EXPORT_SYMBOL(request_firmware);
  
@@ -200,21 +205,22 @@ index 0fa3b02..990d983 100644
  	struct module *module, const char *name,
  	struct device *device, gfp_t gfp, void *context,
 diff --git a/include/linux/hades_seal.h b/include/linux/hades_seal.h
-index 9cb7c5e..df5f293 100644
+index 9cb7c5e..12fd05e 100644
 --- a/include/linux/hades_seal.h
 +++ b/include/linux/hades_seal.h
-@@ -13,7 +13,9 @@
+@@ -13,7 +13,10 @@
   *   - nothing on /flash changes but the diagnostics (hades-diag);
   *   - no EFI variable is written but BootNext, to this entry or to Windows;
   *   - the key of the PC (its slot in /storage), when there is one, is not
 - *     opened, changed or read from the disk.
 + *     opened, changed or read from the disk;
-+ *   - a device gets firmware only from the system image (data that the
-+ *     kernel reads for itself, as an EDID, from anywhere).
++ *   - a device gets firmware only from the system image, the image's own
++ *     file of the name asked for (data that the kernel reads for itself, as
++ *     an EDID, from anywhere).
   * A disk that appears after the seal is treated as the disk of the system
   * until its partitions have been read; if one of them is /flash or
   * /storage, it is.
-@@ -33,6 +35,7 @@ struct bio;
+@@ -33,6 +36,7 @@ struct bio;
  struct device;
  struct scsi_device;
  struct usb_device;
@@ -222,15 +228,15 @@ index 9cb7c5e..df5f293 100644
  
  /* gendisk->state: the partitions were looked at after the seal (or at it) */
  #define GD_HADES_CHECKED	9
-@@ -54,6 +57,7 @@ enum hades_seal_gate {
+@@ -54,6 +58,7 @@ enum hades_seal_gate {
  	HADES_SEAL_EFI,		/* SetVariable, UpdateCapsule */
  	HADES_SEAL_FLASH,	/* a change on /flash */
  	HADES_SEAL_SLOT,	/* the slot of the key */
-+	HADES_SEAL_FIRMWARE,	/* firmware from outside the system image */
++	HADES_SEAL_FIRMWARE,	/* firmware not the system image's of its name */
  	HADES_SEAL_GATES
  };
  
-@@ -80,6 +84,8 @@ efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
+@@ -80,6 +85,8 @@ efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
  					 bool nonblocking);
  bool hades_seal_efi_capsule_refused(void);
  void hades_seal_refused(enum hades_seal_gate gate, const char *what);
@@ -239,7 +245,7 @@ index 9cb7c5e..df5f293 100644
  
  /* the partitions of a disk were read (again), or a disk was added */
  void hades_seal_disk_scanned(struct gendisk *disk, int ret);
-@@ -113,6 +119,8 @@ static inline void hades_seal_disk_scanned(struct gendisk *disk, int ret) { }
+@@ -113,6 +120,8 @@ static inline void hades_seal_disk_scanned(struct gendisk *disk, int ret) { }
  static inline void hades_seal_disk_added(struct gendisk *disk) { }
  static inline bool hades_seal_usb_guarded(struct usb_device *udev) { return false; }
  static inline void hades_seal_refused(enum hades_seal_gate gate, const char *what) { }
@@ -249,10 +255,10 @@ index 9cb7c5e..df5f293 100644
  #endif /* CONFIG_SECURITY_HADES_SEAL */
  
 diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
-index c79b617..963e720 100644
+index c79b617..d5362d8 100644
 --- a/include/linux/hades_seal_rules.h
 +++ b/include/linux/hades_seal_rules.h
-@@ -397,6 +397,26 @@ static inline bool hades_seal_bio_ok(bool write, u64 start, u64 len,
+@@ -397,6 +397,33 @@ static inline bool hades_seal_bio_ok(bool write, u64 start, u64 len,
  	return true;
  }
  
@@ -261,17 +267,24 @@ index c79b617..963e720 100644
 +/*
 + * A file that the firmware loader found for a device, once sealed: only one
 + * of the system image (@from_system), whose files nothing changes while the
-+ * system runs. Firmware is code that the device runs, and a device reaches
-+ * the memory of the PC by itself (DMA): where no IOMMU translates what it
-+ * reaches, with firmware of root's it could undo the seal. Data that the
-+ * kernel reads for itself (@data: the EDID of a display, the patch of an
-+ * HDA codec's pins) is not run by a device: from anywhere.
++ * system runs, and only the image's own file of the name asked for (@own: the
++ * file that the name gives below the image's folder of firmware, its links
++ * followed; not another file of the image under that name, as a link of
++ * root's in /run/kernel-overlays/firmware or a folder of firmware_class.path
++ * inside the image would give: an older firmware of the image, say). Firmware
++ * is code that the device runs, and a device reaches the memory of the PC by
++ * itself (DMA): where no IOMMU translates what it reaches, with firmware of
++ * root's it could undo the seal. Data that the kernel reads for itself
++ * (@data: the EDID of a display, the patch of an HDA codec's pins) is not run
++ * by a device: from anywhere.
 + */
-+static inline bool hades_seal_firmware_ok(bool from_system, bool data)
++static inline bool hades_seal_firmware_ok(bool from_system, bool own, bool data)
 +{
 +	if (data)
 +		return true;
 +	if (!from_system) /* seal-check: firmware-origin */
++		return false;
++	if (!own) /* seal-check: firmware-name */
 +		return false;
 +	return true;
 +}
@@ -294,7 +307,7 @@ index bc06fd6..b37e326 100644
  	  The kernel must be locked down before it is set.
  
 diff --git a/security/hades/seal.c b/security/hades/seal.c
-index b18be5e..f7e33e6 100644
+index b18be5e..177e997 100644
 --- a/security/hades/seal.c
 +++ b/security/hades/seal.c
 @@ -5,10 +5,13 @@
@@ -339,7 +352,7 @@ index b18be5e..f7e33e6 100644
  };
  static atomic_long_t refused_count[HADES_SEAL_GATES];
  static DEFINE_RATELIMIT_STATE(refused_rs, 5 * HZ, 50);
-@@ -401,6 +408,49 @@ bool hades_seal_efi_capsule_refused(void)
+@@ -401,6 +408,65 @@ bool hades_seal_efi_capsule_refused(void)
  	return true;
  }
  
@@ -355,31 +368,47 @@ index b18be5e..f7e33e6 100644
 +
 +/*
 + * The firmware loader opened @file for @name (with @suffix): once sealed, a
-+ * device gets firmware only from the system image (hades_seal_firmware_ok).
-+ * Another file is refused, and the image's own file of that name is read in
-+ * its place (the firmware of the image for a device for which a person put
-+ * another in /storage/.config/firmware, or a driver add-on brought one). The
-+ * file to read is returned (@file, or the image's), or an error, @file put.
++ * device gets only the system image's own file of that name
++ * (hades_seal_firmware_ok). Another file is refused, and the image's own file
++ * of that name is read in its place: the firmware of the image for a device
++ * for which a person put another in /storage/.config/firmware, a driver add-on
++ * brought one, or a link or a folder of root's gave another file of the image
++ * under that name. The file to read is returned (@file, or the image's), or an
++ * error, @file put.
 + */
 +struct file *hades_seal_firmware(struct file *file, const char *name,
 +				 const char *suffix, bool data)
 +{
 +	struct file *own;
++	bool system;
 +	char *rel;
 +
-+	if (!hades_sealed() || hades_seal_firmware_ok(from_system(file), data))
++	if (!hades_sealed())
 +		return file;
-+	fput(file);
 +	rel = kasprintf(GFP_KERNEL, "%s%s", name, suffix ? suffix : "");
-+	if (!rel)
++	if (!rel) {
++		fput(file);
 +		return ERR_PTR(-ENOMEM);
-+	/* (looked for below the folder of the image only: "/" and ".." stay in it) */
++	}
++	/* the image's own file of that name: looked for below the folder of the
++	 * image only ("/" and ".." stay in it), the image's links followed */
 +	own = file_open_root(&seal.firmware, rel, O_RDONLY, 0);
 +	if (!IS_ERR(own) && !from_system(own)) {
 +		fput(own);
 +		own = ERR_PTR(-EACCES);
 +	}
-+	refuse(HADES_SEAL_FIRMWARE, "firmware %s from outside the system image: %s", rel,
++	system = from_system(file);
++	if (hades_seal_firmware_ok(system, !IS_ERR(own) && file_inode(own) == file_inode(file),
++				   data)) {
++		if (!IS_ERR(own))
++			fput(own);
++		kfree(rel);
++		return file;
++	}
++	fput(file);
++	refuse(HADES_SEAL_FIRMWARE, "firmware %s%s: %s", rel,
++	       system ? ": another file of the system image under that name" :
++			" from outside the system image",
 +	       IS_ERR(own) ? "the image has none of that name" : "the image's own is used");
 +	kfree(rel);
 +	return IS_ERR(own) ? ERR_PTR(-EACCES) : own;
@@ -389,7 +418,7 @@ index b18be5e..f7e33e6 100644
  /* ---------------------------------------------------------------- the LSM: /flash and the slot */
  
  static bool on_sealed_part(const struct super_block *sb, const char *uuid)
-@@ -702,6 +752,27 @@ static int note_slot(const char *path, const struct path *storage)
+@@ -702,6 +768,27 @@ static int note_slot(const char *path, const struct path *storage)
  	return err;
  }
  
@@ -417,7 +446,7 @@ index b18be5e..f7e33e6 100644
  static int classify_dev(struct device *dev, void *data)
  {
  	if (!bdev_is_partition(dev_to_bdev(dev)))
-@@ -712,7 +783,7 @@ static int classify_dev(struct device *dev, void *data)
+@@ -712,7 +799,7 @@ static int classify_dev(struct device *dev, void *data)
  static int do_seal(char *line)
  {
  	char *flash = NULL, *storage = NULL, *slot = NULL, *bootnext = NULL;
@@ -426,7 +455,7 @@ index b18be5e..f7e33e6 100644
  	struct path storage_path;
  	bool have_storage = false;
  	int err;
-@@ -734,10 +805,12 @@ static int do_seal(char *line)
+@@ -734,10 +821,12 @@ static int do_seal(char *line)
  			bootnext = val;
  		else if (!strcmp(tok, "others"))
  			others = val;
@@ -440,7 +469,7 @@ index b18be5e..f7e33e6 100644
  		return -EINVAL;
  	if (others && strcmp(others, "allow") && strcmp(others, "deny"))
  		return -EINVAL;
-@@ -794,6 +867,10 @@ static int do_seal(char *line)
+@@ -794,6 +883,10 @@ static int do_seal(char *line)
  			goto out;
  		}
  	}
@@ -451,7 +480,7 @@ index b18be5e..f7e33e6 100644
  
  	/*
  	 * The disks are looked at before the gates open, so that none of those
-@@ -803,11 +880,11 @@ static int do_seal(char *line)
+@@ -803,11 +896,11 @@ static int do_seal(char *line)
  	class_for_each_device(&block_class, NULL, NULL, classify_dev);
  	static_branch_enable(&hades_seal_on);
  	class_for_each_device(&block_class, NULL, NULL, classify_dev);
@@ -465,7 +494,7 @@ index b18be5e..f7e33e6 100644
  	err = 0;
  out:
  	if (have_storage)
-@@ -841,7 +918,7 @@ static ssize_t seal_write(struct file *file, const char __user *buf, size_t n,
+@@ -841,7 +934,7 @@ static ssize_t seal_write(struct file *file, const char __user *buf, size_t n,
  static ssize_t seal_read(struct file *file, char __user *buf, size_t count,
  			 loff_t *ppos)
  {
@@ -474,7 +503,7 @@ index b18be5e..f7e33e6 100644
  	int len = 0, i;
  	ssize_t ret;
  
-@@ -860,6 +937,10 @@ static ssize_t seal_read(struct file *file, char __user *buf, size_t count,
+@@ -860,6 +953,10 @@ static ssize_t seal_read(struct file *file, char __user *buf, size_t count,
  					 i ? "," : "", seal.bootnext[i]);
  		len += scnprintf(text + len, PAGE_SIZE - len, "\nslot=%s\n",
  				 seal.slot ? "closed" : "none");
@@ -485,7 +514,7 @@ index b18be5e..f7e33e6 100644
  	}
  	ret = simple_read_from_buffer(buf, count, ppos, text, len);
  	kfree(text);
-@@ -875,7 +956,7 @@ static const struct file_operations seal_ops = {
+@@ -875,7 +972,7 @@ static const struct file_operations seal_ops = {
  static ssize_t refused_read(struct file *file, char __user *buf, size_t count,
  			    loff_t *ppos)
  {

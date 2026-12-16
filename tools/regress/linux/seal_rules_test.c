@@ -339,11 +339,14 @@ int main(void)
   CHECK(!hades_seal_range_inside(2040, 16, 2048, 100));
   CHECK(!hades_seal_range_inside(2140, 16, 2048, 100));
 
-  // firmware for a device: only from the system image; data for the kernel (an EDID) from anywhere
-  CHECK(hades_seal_firmware_ok(true, false));
-  CHECK(!hades_seal_firmware_ok(false, false));
-  CHECK(hades_seal_firmware_ok(false, true));
-  CHECK(hades_seal_firmware_ok(true, true));
+  // firmware for a device: only the system image's own file of the name asked for; data for the kernel (an EDID)
+  // from anywhere
+  CHECK(hades_seal_firmware_ok(true, true, false));
+  CHECK(!hades_seal_firmware_ok(true, false, false));  // another file of the image under that name
+  CHECK(!hades_seal_firmware_ok(false, true, false));  // not on the image
+  CHECK(!hades_seal_firmware_ok(false, false, false));
+  CHECK(hades_seal_firmware_ok(false, false, true));
+  CHECK(hades_seal_firmware_ok(true, false, true));
 
   // the identity of the partitions of the system
   CHECK(hades_seal_uuid_is("1A2B3C4D-0001-4E5F-8A9B-0C1D2E3F4A5B", "1a2b3c4d-0001-4e5f-8a9b-0c1d2e3f4a5b"));

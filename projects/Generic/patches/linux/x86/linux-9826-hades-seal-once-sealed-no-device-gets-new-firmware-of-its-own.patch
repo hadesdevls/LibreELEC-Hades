@@ -182,30 +182,30 @@ index d22d8db..38cc63d 100644
  
  	if (!mutex_trylock(&sw->tb->lock)) {
 diff --git a/include/linux/hades_seal.h b/include/linux/hades_seal.h
-index df5f293..0216491 100644
+index 12fd05e..8259e13 100644
 --- a/include/linux/hades_seal.h
 +++ b/include/linux/hades_seal.h
-@@ -15,7 +15,10 @@
-  *   - the key of the PC (its slot in /storage), when there is one, is not
+@@ -16,7 +16,10 @@
   *     opened, changed or read from the disk;
-  *   - a device gets firmware only from the system image (data that the
-- *     kernel reads for itself, as an EDID, from anywhere).
-+ *     kernel reads for itself, as an EDID, from anywhere);
+  *   - a device gets firmware only from the system image, the image's own
+  *     file of the name asked for (data that the kernel reads for itself, as
+- *     an EDID, from anywhere).
++ *     an EDID, from anywhere);
 + *   - no device is sent new firmware of its own (its flash, its NVM), and
 + *     an NVMe controller is not told to use memory of the PC that the
 + *     kernel did not give it.
   * A disk that appears after the seal is treated as the disk of the system
   * until its partitions have been read; if one of them is /flash or
   * /storage, it is.
-@@ -58,6 +61,7 @@ enum hades_seal_gate {
+@@ -59,6 +62,7 @@ enum hades_seal_gate {
  	HADES_SEAL_FLASH,	/* a change on /flash */
  	HADES_SEAL_SLOT,	/* the slot of the key */
- 	HADES_SEAL_FIRMWARE,	/* firmware from outside the system image */
+ 	HADES_SEAL_FIRMWARE,	/* firmware not the system image's of its name */
 +	HADES_SEAL_DEVICE,	/* new firmware for a device, its own access to memory */
  	HADES_SEAL_GATES
  };
  
-@@ -77,7 +81,7 @@ int hades_seal_blk_ioctl(struct block_device *bdev, const char *what);
+@@ -78,7 +82,7 @@ int hades_seal_blk_ioctl(struct block_device *bdev, const char *what);
  bool hades_seal_disk_guarded(struct gendisk *disk);
  bool hades_seal_scsi_refused(struct scsi_device *sdev, const u8 *cdb,
  			     unsigned int len, bool data_out);
@@ -214,7 +214,7 @@ index df5f293..0216491 100644
  bool hades_seal_mmc_refused(struct gendisk *disk, u32 opcode, bool write_flag);
  efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
  					 u32 attr, unsigned long size, void *data,
-@@ -86,6 +90,7 @@ bool hades_seal_efi_capsule_refused(void);
+@@ -87,6 +91,7 @@ bool hades_seal_efi_capsule_refused(void);
  void hades_seal_refused(enum hades_seal_gate gate, const char *what);
  struct file *hades_seal_firmware(struct file *file, const char *name,
  				 const char *suffix, bool data);
@@ -222,7 +222,7 @@ index df5f293..0216491 100644
  
  /* the partitions of a disk were read (again), or a disk was added */
  void hades_seal_disk_scanned(struct gendisk *disk, int ret);
-@@ -109,7 +114,8 @@ static inline int hades_seal_blk_ioctl(struct block_device *bdev, const char *wh
+@@ -110,7 +115,8 @@ static inline int hades_seal_blk_ioctl(struct block_device *bdev, const char *wh
  static inline bool hades_seal_disk_guarded(struct gendisk *disk) { return false; }
  static inline bool hades_seal_scsi_refused(struct scsi_device *sdev, const u8 *cdb,
  					   unsigned int len, bool data_out) { return false; }
@@ -232,7 +232,7 @@ index df5f293..0216491 100644
  static inline bool hades_seal_mmc_refused(struct gendisk *disk, u32 opcode, bool write_flag) { return false; }
  static inline efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
  						       u32 attr, unsigned long size, void *data,
-@@ -121,6 +127,7 @@ static inline bool hades_seal_usb_guarded(struct usb_device *udev) { return fals
+@@ -122,6 +128,7 @@ static inline bool hades_seal_usb_guarded(struct usb_device *udev) { return fals
  static inline void hades_seal_refused(enum hades_seal_gate gate, const char *what) { }
  static inline struct file *hades_seal_firmware(struct file *file, const char *name,
  					       const char *suffix, bool data) { return file; }
@@ -241,7 +241,7 @@ index df5f293..0216491 100644
  #endif /* CONFIG_SECURITY_HADES_SEAL */
  
 diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
-index 963e720..acb2d19 100644
+index d5362d8..21fae10 100644
 --- a/include/linux/hades_seal_rules.h
 +++ b/include/linux/hades_seal_rules.h
 @@ -89,6 +89,53 @@ static inline bool hades_seal_scsi_ok(const u8 *cdb, unsigned int len,
@@ -447,7 +447,7 @@ index b37e326..2a04f8a 100644
  	  The kernel must be locked down before it is set.
  
 diff --git a/security/hades/seal.c b/security/hades/seal.c
-index f7e33e6..6259722 100644
+index 177e997..cf69b46 100644
 --- a/security/hades/seal.c
 +++ b/security/hades/seal.c
 @@ -81,6 +81,7 @@ static const char * const gate_names[HADES_SEAL_GATES] = {
@@ -496,7 +496,7 @@ index f7e33e6..6259722 100644
  	if (hades_seal_nvme_ok(opcode, admin))
  		return false;
  	refuse(HADES_SEAL_NVME, "NVMe %s command 0x%02x", admin ? "admin" : "I/O",
-@@ -451,6 +467,22 @@ struct file *hades_seal_firmware(struct file *file, const char *name,
+@@ -467,6 +483,22 @@ struct file *hades_seal_firmware(struct file *file, const char *name,
  }
  EXPORT_SYMBOL_GPL(hades_seal_firmware);
  
