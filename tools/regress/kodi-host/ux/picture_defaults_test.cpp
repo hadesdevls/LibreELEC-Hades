@@ -48,6 +48,8 @@ static Kodi Defaults()
          {"videoscreen.hadesmaxbpc", {0, 0}},        {"videoscreen.hadeshdr420", {0, 0}},
          {"videoscreen.hadesdvhdr10map", {0, 0}},    {"videoscreen.hadesdvtrimpass", {0, 0}},
          {"videoscreen.hadeshdr10adapt", {0, 0}},    {"videoscreen.hadeshdr10scenes", {1, 1}},
+         {"videoscreen.hadeshdr10brightness", {0, 0}}, {"videoscreen.hadeshdr10highlights", {0, 0}},
+         {"videoscreen.hadeshdr10specks", {0, 0}},
          {"videoscreen.hadeshdr10limiton", {0, 0}},  {"videoscreen.hadesdvfromhdr10", {0, 0}},
          {"videoscreen.hadesdvfromhdr10plusmode", {0, 0}}, {"videoscreen.hadeshlgasdv", {0, 0}},
          // (1.2.3: the boolean that videoscreen.hadesdvfromhdr10plusmode took over, kept hidden for earlier builds)
@@ -184,6 +186,18 @@ int main()
     k = Defaults();
     k.s["videoscreen.hadeshdr10scenes"].first = 0;
     expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "not scene by scene", "HDR10 scene by scene off, its default on");
+    // (2.0: the trades of HDR10 mapped that a user can ask for, each named: the brightness and the highlight detail
+    // at any value but their default, the specks left out when on; none of them of native Dolby Vision)
+    k = Defaults();
+    k.s["videoscreen.hadeshdr10brightness"].first = 3;
+    k.s["videoscreen.hadeshdr10highlights"].first = 1;
+    k.s["videoscreen.hadeshdr10specks"].first = 1;
+    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "brightness changed, highlight detail added, specks left out",
+           "the three trades of HDR10 mapped, named");
+    expect(ChangedFor(DV_NATIVE, read(k)).empty(), "the trades of HDR10 mapped: not of native Dolby Vision");
+    k = Defaults();
+    k.s["videoscreen.hadeshdr10brightness"].first = 1;
+    expect(Line(ChangedFor(HDR10, read(k)), nullptr) == "brightness changed", "highlights first: the brightness changed");
   }
 
   // the video's own choice of its output ("HDR output (this video)") overrides the settings: a setting

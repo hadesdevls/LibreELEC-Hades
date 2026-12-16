@@ -1,0 +1,1143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 07:04:44 +0000
+Subject: [PATCH] [Hades][DVBridge] HDR10 mapped: trades a viewer can ask for,
+ off by default
+
+What changes: three settings for experts, where Hades maps an HDR10
+video itself (to SDR, or adapted to the display), each off by default
+and labelled as not the most faithful:
+- "HDR10 mapped: brightness" (videoscreen.hadeshdr10brightness): "As
+  mastered" by default; "Highlights first", libplacebo's dynamic target
+  from the average of the scene (with "HDR10 mapped scene by scene", or
+  HDR10+), which lowers the whole picture a little in scenes as bright
+  as the display or brighter so that the highlights keep more detail;
+  "Brighter" by a third of a stop, two thirds or a stop, through
+  libplacebo's target_gain (libplacebo-9100 in LibreELEC): the curve
+  maps into the display's peak divided by the gain and the result is
+  raised by it, nothing above the peak, black kept.
+- "HDR10 mapped: highlight detail" (videoscreen.hadeshdr10highlights):
+  libplacebo's contrast recovery at 0.15, 0.30 or 0.60, for the detail
+  that compressing the highlights flattens.
+- "HDR10 scenes: leave out tiny specks" (videoscreen.hadeshdr10specks):
+  with scene by scene, the brightest 0.1 % of the places measured in a
+  picture (17 of 17,280 at 3840x2160) do not count toward its brightest,
+  so that a single speck of light does not decide how the whole scene is
+  mapped; those specks are clipped.
+The scene map keeps the average of a scene for the dynamic target. The
+overview of the player information names each one that is not at its
+default, and kodi.log lists those that are on when a video starts. The
+settings apply from the next video. Texts in en_gb, and es_es, es_ar
+and es_mx in Estuary.
+
+Why: on a dim display (a projector, an SDR television) some viewers
+prefer a brighter picture, or more detail in the highlights, to the
+light of the master. These are the trades that other players offer as
+dynamic tone mapping; here they are options, and the mapping by
+default stays the most faithful one.
+
+How it was checked, on a software GPU (zink on lavapipe) with this
+bridge and libplacebo with libplacebo-9100: a PQ chart, the base layer
+of a profile 8.1 picture and five frames of a 1000 cd/m2 HDR10 short,
+each drawn as it is and mapped to SDR at 100 and 203 cd/m2 and to HDR10
+at 150 cd/m2 with each trade, every pixel compared with the master in
+Delta E ITP (ITU-R BT.2124). Each brighter choice is brighter than the
+one before; every value is finite and within the display's range; no
+hue turns by more than 90 degrees; each trade changes the picture, and
+drawn again without it the picture is the same bytes as before. The
+tone curves of every gain never fall and stay within their output
+(112,840 curves). The changed sources compile with the flags of the
+build (syntax check).
+---
+ .../resources/strings.po                      |  90 +++++++++++++++
+ .../resource.language.en_gb/strings.po        | 108 ++++++++++++++++++
+ .../resource.language.es_ar/strings.po        | 108 ++++++++++++++++++
+ .../resource.language.es_es/strings.po        | 108 ++++++++++++++++++
+ .../resource.language.es_mx/strings.po        | 108 ++++++++++++++++++
+ system/settings/settings.xml                  |  55 +++++++++
+ tools/dvbridge/dvbridge_measured.c            |  29 +++++
+ tools/dvbridge/dvbridge_measured.h            |  10 ++
+ tools/dvbridge/dvbridge_placebo.c             |   4 +
+ tools/dvbridge/dvbridge_placebo.h             |  26 ++++-
+ tools/dvbridge/dvbridge_render.c              |  31 +++++
+ tools/dvbridge/dvbridge_render.h              |   6 +-
+ tools/dvbridge/dvbridge_scene_map.c           |   1 +
+ tools/dvbridge/dvbridge_scene_map.h           |   3 +
+ xbmc/settings/DisplaySettings.cpp             |   3 +
+ xbmc/settings/PictureDefaults.h               |   3 +
+ xbmc/settings/Settings.h                      |   5 +
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  60 +++++++++-
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  11 ++
+ 19 files changed, 764 insertions(+), 5 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index f2d3dd0f354ffe31f0a31889e7a9b35950488489..612c0ef34edb7adcf24736c3fb3330eb48fbad7e 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29438,3 +29438,93 @@ msgstr ""
+ msgctxt "#63847"
+ msgid "sent as frame packing if the display takes it"
+ msgstr ""
++
++#. Hades: label of setting "videoscreen.hadeshdr10brightness"; translated in Estuary (#56850)
++#: system/settings/settings.xml
++msgctxt "#64850"
++msgid "HDR10 mapped: brightness"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadeshdr10brightness"; translated in Estuary (#56851)
++#: system/settings/settings.xml
++msgctxt "#64851"
++msgid "For experts. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), a trade that some prefer on a dim display. None of these choices is the most faithful: the most faithful is \"As mastered\", the default. \"Highlights first\": in scenes nearly as bright as the display or brighter, the whole picture is lowered a little so that the highlights keep more of their detail (needs \"HDR10 mapped scene by scene\", or HDR10+). \"Brighter\": the whole picture is raised by a third of a stop, two thirds or a whole stop, with less room left for the highlights; nothing goes above the display's peak and black stays black. Applies from the next video."
++msgstr ""
++
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": as mastered; translated in Estuary (#56852)
++#: system/settings/settings.xml
++msgctxt "#64852"
++msgid "As mastered (most faithful)"
++msgstr ""
++
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": the dynamic target; translated in Estuary (#56853)
++#: system/settings/settings.xml
++msgctxt "#64853"
++msgid "Highlights first"
++msgstr ""
++
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a third of a stop brighter; translated in Estuary (#56854)
++#: system/settings/settings.xml
++msgctxt "#64854"
++msgid "Brighter: +1/3 stop"
++msgstr ""
++
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": two thirds of a stop brighter; translated in Estuary (#56855)
++#: system/settings/settings.xml
++msgctxt "#64855"
++msgid "Brighter: +2/3 stop"
++msgstr ""
++
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a stop brighter; translated in Estuary (#56856)
++#: system/settings/settings.xml
++msgctxt "#64856"
++msgid "Brighter: +1 stop"
++msgstr ""
++
++#. Hades: label of setting "videoscreen.hadeshdr10highlights"; translated in Estuary (#56857)
++#: system/settings/settings.xml
++msgctxt "#64857"
++msgid "HDR10 mapped: highlight detail"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadeshdr10highlights"; translated in Estuary (#56858)
++#: system/settings/settings.xml
++msgctxt "#64858"
++msgid "For experts. Where Hades maps an HDR10 video itself and has to compress its highlights into the display's peak, it gives back some of the fine detail that the compression flattens (libplacebo's contrast recovery). Not the most faithful: it sharpens what the master does not, and can leave halos around bright edges. Off by default, the most faithful. Applies from the next video."
++msgstr ""
++
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": off; translated in Estuary (#56859)
++#: system/settings/settings.xml
++msgctxt "#64859"
++msgid "Off (most faithful)"
++msgstr ""
++
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": low; translated in Estuary (#56860)
++#: system/settings/settings.xml
++msgctxt "#64860"
++msgid "Low"
++msgstr ""
++
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": medium; translated in Estuary (#56861)
++#: system/settings/settings.xml
++msgctxt "#64861"
++msgid "Medium"
++msgstr ""
++
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": high; translated in Estuary (#56862)
++#: system/settings/settings.xml
++msgctxt "#64862"
++msgid "High"
++msgstr ""
++
++#. Hades: label of setting "videoscreen.hadeshdr10specks"; translated in Estuary (#56863)
++#: system/settings/settings.xml
++msgctxt "#64863"
++msgid "HDR10 scenes: leave out tiny specks"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadeshdr10specks"; translated in Estuary (#56864)
++#: system/settings/settings.xml
++msgctxt "#64864"
++msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 9a1b7b7c2892bae9c4af993e95c4555820ca42d5..02798bab5aa533e8facfb0d28ea054b8a18ece0c 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7307,3 +7307,111 @@ msgstr ""
+ msgctxt "#55847"
+ msgid "sent as frame packing if the display takes it"
+ msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10brightness" (core #64850)
++msgctxt "#56850"
++msgid "HDR10 mapped: brightness"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10brightness" (core #64851)
++msgctxt "#56851"
++msgid "For experts. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), a trade that some prefer on a dim display. None of these choices is the most faithful: the most faithful is \"As mastered\", the default. \"Highlights first\": in scenes nearly as bright as the display or brighter, the whole picture is lowered a little so that the highlights keep more of their detail (needs \"HDR10 mapped scene by scene\", or HDR10+). \"Brighter\": the whole picture is raised by a third of a stop, two thirds or a whole stop, with less room left for the highlights; nothing goes above the display's peak and black stays black. Applies from the next video."
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": as mastered (core #64852)
++msgctxt "#56852"
++msgid "As mastered (most faithful)"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": the dynamic target (core #64853)
++msgctxt "#56853"
++msgid "Highlights first"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a third of a stop brighter (core #64854)
++msgctxt "#56854"
++msgid "Brighter: +1/3 stop"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": two thirds of a stop brighter (core #64855)
++msgctxt "#56855"
++msgid "Brighter: +2/3 stop"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a stop brighter (core #64856)
++msgctxt "#56856"
++msgid "Brighter: +1 stop"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10highlights" (core #64857)
++msgctxt "#56857"
++msgid "HDR10 mapped: highlight detail"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10highlights" (core #64858)
++msgctxt "#56858"
++msgid "For experts. Where Hades maps an HDR10 video itself and has to compress its highlights into the display's peak, it gives back some of the fine detail that the compression flattens (libplacebo's contrast recovery). Not the most faithful: it sharpens what the master does not, and can leave halos around bright edges. Off by default, the most faithful. Applies from the next video."
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": off (core #64859)
++msgctxt "#56859"
++msgid "Off (most faithful)"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": low (core #64860)
++msgctxt "#56860"
++msgid "Low"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": medium (core #64861)
++msgctxt "#56861"
++msgid "Medium"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": high (core #64862)
++msgctxt "#56862"
++msgid "High"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10specks" (core #64863)
++msgctxt "#56863"
++msgid "HDR10 scenes: leave out tiny specks"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10specks" (core #64864)
++msgctxt "#56864"
++msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
++msgstr ""
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10brightness set to anything but as mastered
++msgctxt "#56880"
++msgid "brightness changed"
++msgstr ""
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10highlights on
++msgctxt "#56881"
++msgid "highlight detail added"
++msgstr ""
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10specks on
++msgctxt "#56882"
++msgid "specks left out"
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index df7efccab03f6f8a8c1096971691e992048e6193..f0d6cd075bafe6c1a5da52089ced3c912accc335 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -7111,3 +7111,111 @@ msgstr "se envía a la pantalla como frame packing"
+ msgctxt "#55847"
+ msgid "sent as frame packing if the display takes it"
+ msgstr "se envía como frame packing si la pantalla lo admite"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10brightness" (core #64850)
++msgctxt "#56850"
++msgid "HDR10 mapped: brightness"
++msgstr "HDR10 adaptado: brillo"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10brightness" (core #64851)
++msgctxt "#56851"
++msgid "For experts. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), a trade that some prefer on a dim display. None of these choices is the most faithful: the most faithful is \"As mastered\", the default. \"Highlights first\": in scenes nearly as bright as the display or brighter, the whole picture is lowered a little so that the highlights keep more of their detail (needs \"HDR10 mapped scene by scene\", or HDR10+). \"Brighter\": the whole picture is raised by a third of a stop, two thirds or a whole stop, with less room left for the highlights; nothing goes above the display's peak and black stays black. Applies from the next video."
++msgstr "Para expertos. Donde Hades adapta él mismo un video HDR10 (a SDR, o con \"HDR10 y HDR10+ adaptados a la pantalla\"), un intercambio que algunos prefieren en una pantalla poco luminosa. Ninguna de estas opciones es la más fiel: la más fiel es \"Como se masterizó\", la opción por defecto. \"Primero las altas luces\": en las escenas casi tan brillantes como la pantalla o más, toda la imagen baja un poco para que las altas luces conserven más detalle (necesita \"HDR10 adaptado escena a escena\", o HDR10+). \"Más brillante\": toda la imagen sube un tercio de paso, dos tercios o un paso entero, con menos margen para las altas luces; nada pasa del pico de la pantalla y el negro sigue siendo negro. Se aplica desde el siguiente video."
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": as mastered (core #64852)
++msgctxt "#56852"
++msgid "As mastered (most faithful)"
++msgstr "Como se masterizó (lo más fiel)"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": the dynamic target (core #64853)
++msgctxt "#56853"
++msgid "Highlights first"
++msgstr "Primero las altas luces"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a third of a stop brighter (core #64854)
++msgctxt "#56854"
++msgid "Brighter: +1/3 stop"
++msgstr "Más brillante: +1/3 de paso"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": two thirds of a stop brighter (core #64855)
++msgctxt "#56855"
++msgid "Brighter: +2/3 stop"
++msgstr "Más brillante: +2/3 de paso"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a stop brighter (core #64856)
++msgctxt "#56856"
++msgid "Brighter: +1 stop"
++msgstr "Más brillante: +1 paso"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10highlights" (core #64857)
++msgctxt "#56857"
++msgid "HDR10 mapped: highlight detail"
++msgstr "HDR10 adaptado: detalle de las altas luces"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10highlights" (core #64858)
++msgctxt "#56858"
++msgid "For experts. Where Hades maps an HDR10 video itself and has to compress its highlights into the display's peak, it gives back some of the fine detail that the compression flattens (libplacebo's contrast recovery). Not the most faithful: it sharpens what the master does not, and can leave halos around bright edges. Off by default, the most faithful. Applies from the next video."
++msgstr "Para expertos. Donde Hades adapta él mismo un video HDR10 y tiene que comprimir sus altas luces en el pico de la pantalla, devuelve parte del detalle fino que la compresión aplana (la recuperación de contraste de libplacebo). No es lo más fiel: realza lo que el máster no realza y puede dejar halos alrededor de los bordes brillantes. Desactivado por defecto, lo más fiel. Se aplica desde el siguiente video."
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": off (core #64859)
++msgctxt "#56859"
++msgid "Off (most faithful)"
++msgstr "Desactivado (lo más fiel)"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": low (core #64860)
++msgctxt "#56860"
++msgid "Low"
++msgstr "Bajo"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": medium (core #64861)
++msgctxt "#56861"
++msgid "Medium"
++msgstr "Medio"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": high (core #64862)
++msgctxt "#56862"
++msgid "High"
++msgstr "Alto"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10specks" (core #64863)
++msgctxt "#56863"
++msgid "HDR10 scenes: leave out tiny specks"
++msgstr "Escenas HDR10: dejar fuera los puntos diminutos"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10specks" (core #64864)
++msgctxt "#56864"
++msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
++msgstr "Para expertos, con \"HDR10 adaptado escena a escena\". La luz más brillante de una escena se mide en toda la imagen, así que un solo punto brillante diminuto (una estrella, un reflejo) decide cómo se adapta toda la escena. Activado: los pocos puntos más brillantes de cada imagen quedan fuera de la medida, así que el resto de la escena se comprime menos; esos puntos se recortan entonces en el pico de la pantalla. No es lo más fiel. Desactivado por defecto. Se aplica desde el siguiente video."
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10brightness set to anything but as mastered
++msgctxt "#56880"
++msgid "brightness changed"
++msgstr "brillo cambiado"
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10highlights on
++msgctxt "#56881"
++msgid "highlight detail added"
++msgstr "detalle de altas luces añadido"
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10specks on
++msgctxt "#56882"
++msgid "specks left out"
++msgstr "puntos diminutos fuera"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 6678e9d6fec463ec3e983f98f9430da809097ce3..6ceb9867d518ba89bc879aa1e9aca895c5d8033c 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -7119,3 +7119,111 @@ msgstr "se envía a la pantalla como frame packing"
+ msgctxt "#55847"
+ msgid "sent as frame packing if the display takes it"
+ msgstr "se envía como frame packing si la pantalla lo admite"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10brightness" (core #64850)
++msgctxt "#56850"
++msgid "HDR10 mapped: brightness"
++msgstr "HDR10 adaptado: brillo"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10brightness" (core #64851)
++msgctxt "#56851"
++msgid "For experts. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), a trade that some prefer on a dim display. None of these choices is the most faithful: the most faithful is \"As mastered\", the default. \"Highlights first\": in scenes nearly as bright as the display or brighter, the whole picture is lowered a little so that the highlights keep more of their detail (needs \"HDR10 mapped scene by scene\", or HDR10+). \"Brighter\": the whole picture is raised by a third of a stop, two thirds or a whole stop, with less room left for the highlights; nothing goes above the display's peak and black stays black. Applies from the next video."
++msgstr "Para expertos. Donde Hades adapta él mismo un vídeo HDR10 (a SDR, o con \"HDR10 y HDR10+ adaptados a la pantalla\"), un intercambio que algunos prefieren en una pantalla poco luminosa. Ninguna de estas opciones es la más fiel: la más fiel es \"Como se masterizó\", la opción por defecto. \"Primero las altas luces\": en las escenas casi tan brillantes como la pantalla o más, toda la imagen baja un poco para que las altas luces conserven más detalle (necesita \"HDR10 adaptado escena a escena\", o HDR10+). \"Más brillante\": toda la imagen sube un tercio de paso, dos tercios o un paso entero, con menos margen para las altas luces; nada pasa del pico de la pantalla y el negro sigue siendo negro. Se aplica desde el siguiente vídeo."
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": as mastered (core #64852)
++msgctxt "#56852"
++msgid "As mastered (most faithful)"
++msgstr "Como se masterizó (lo más fiel)"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": the dynamic target (core #64853)
++msgctxt "#56853"
++msgid "Highlights first"
++msgstr "Primero las altas luces"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a third of a stop brighter (core #64854)
++msgctxt "#56854"
++msgid "Brighter: +1/3 stop"
++msgstr "Más brillante: +1/3 de paso"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": two thirds of a stop brighter (core #64855)
++msgctxt "#56855"
++msgid "Brighter: +2/3 stop"
++msgstr "Más brillante: +2/3 de paso"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a stop brighter (core #64856)
++msgctxt "#56856"
++msgid "Brighter: +1 stop"
++msgstr "Más brillante: +1 paso"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10highlights" (core #64857)
++msgctxt "#56857"
++msgid "HDR10 mapped: highlight detail"
++msgstr "HDR10 adaptado: detalle de las altas luces"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10highlights" (core #64858)
++msgctxt "#56858"
++msgid "For experts. Where Hades maps an HDR10 video itself and has to compress its highlights into the display's peak, it gives back some of the fine detail that the compression flattens (libplacebo's contrast recovery). Not the most faithful: it sharpens what the master does not, and can leave halos around bright edges. Off by default, the most faithful. Applies from the next video."
++msgstr "Para expertos. Donde Hades adapta él mismo un vídeo HDR10 y tiene que comprimir sus altas luces en el pico de la pantalla, devuelve parte del detalle fino que la compresión aplana (la recuperación de contraste de libplacebo). No es lo más fiel: realza lo que el máster no realza y puede dejar halos alrededor de los bordes brillantes. Desactivado por defecto, lo más fiel. Se aplica desde el siguiente vídeo."
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": off (core #64859)
++msgctxt "#56859"
++msgid "Off (most faithful)"
++msgstr "Desactivado (lo más fiel)"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": low (core #64860)
++msgctxt "#56860"
++msgid "Low"
++msgstr "Bajo"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": medium (core #64861)
++msgctxt "#56861"
++msgid "Medium"
++msgstr "Medio"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": high (core #64862)
++msgctxt "#56862"
++msgid "High"
++msgstr "Alto"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10specks" (core #64863)
++msgctxt "#56863"
++msgid "HDR10 scenes: leave out tiny specks"
++msgstr "Escenas HDR10: dejar fuera los puntos diminutos"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10specks" (core #64864)
++msgctxt "#56864"
++msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
++msgstr "Para expertos, con \"HDR10 adaptado escena a escena\". La luz más brillante de una escena se mide en toda la imagen, así que un solo punto brillante diminuto (una estrella, un reflejo) decide cómo se adapta toda la escena. Activado: los pocos puntos más brillantes de cada imagen quedan fuera de la medida, así que el resto de la escena se comprime menos; esos puntos se recortan entonces en el pico de la pantalla. No es lo más fiel. Desactivado por defecto. Se aplica desde el siguiente vídeo."
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10brightness set to anything but as mastered
++msgctxt "#56880"
++msgid "brightness changed"
++msgstr "brillo cambiado"
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10highlights on
++msgctxt "#56881"
++msgid "highlight detail added"
++msgstr "detalle de altas luces añadido"
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10specks on
++msgctxt "#56882"
++msgid "specks left out"
++msgstr "puntos diminutos fuera"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index fe2cb96090c6e3c6069ef4bebf9a0103f7873800..6e744f792efc8e5ade4731309ac31d566662c454 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -7119,3 +7119,111 @@ msgstr "se envía a la pantalla como frame packing"
+ msgctxt "#55847"
+ msgid "sent as frame packing if the display takes it"
+ msgstr "se envía como frame packing si la pantalla lo admite"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10brightness" (core #64850)
++msgctxt "#56850"
++msgid "HDR10 mapped: brightness"
++msgstr "HDR10 adaptado: brillo"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10brightness" (core #64851)
++msgctxt "#56851"
++msgid "For experts. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), a trade that some prefer on a dim display. None of these choices is the most faithful: the most faithful is \"As mastered\", the default. \"Highlights first\": in scenes nearly as bright as the display or brighter, the whole picture is lowered a little so that the highlights keep more of their detail (needs \"HDR10 mapped scene by scene\", or HDR10+). \"Brighter\": the whole picture is raised by a third of a stop, two thirds or a whole stop, with less room left for the highlights; nothing goes above the display's peak and black stays black. Applies from the next video."
++msgstr "Para expertos. Donde Hades adapta él mismo un video HDR10 (a SDR, o con \"HDR10 y HDR10+ adaptados a la pantalla\"), un intercambio que algunos prefieren en una pantalla poco luminosa. Ninguna de estas opciones es la más fiel: la más fiel es \"Como se masterizó\", la opción por defecto. \"Primero las altas luces\": en las escenas casi tan brillantes como la pantalla o más, toda la imagen baja un poco para que las altas luces conserven más detalle (necesita \"HDR10 adaptado escena a escena\", o HDR10+). \"Más brillante\": toda la imagen sube un tercio de paso, dos tercios o un paso entero, con menos margen para las altas luces; nada pasa del pico de la pantalla y el negro sigue siendo negro. Se aplica desde el siguiente video."
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": as mastered (core #64852)
++msgctxt "#56852"
++msgid "As mastered (most faithful)"
++msgstr "Como se masterizó (lo más fiel)"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": the dynamic target (core #64853)
++msgctxt "#56853"
++msgid "Highlights first"
++msgstr "Primero las altas luces"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a third of a stop brighter (core #64854)
++msgctxt "#56854"
++msgid "Brighter: +1/3 stop"
++msgstr "Más brillante: +1/3 de paso"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": two thirds of a stop brighter (core #64855)
++msgctxt "#56855"
++msgid "Brighter: +2/3 stop"
++msgstr "Más brillante: +2/3 de paso"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10brightness": a stop brighter (core #64856)
++msgctxt "#56856"
++msgid "Brighter: +1 stop"
++msgstr "Más brillante: +1 paso"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10highlights" (core #64857)
++msgctxt "#56857"
++msgid "HDR10 mapped: highlight detail"
++msgstr "HDR10 adaptado: detalle de las altas luces"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10highlights" (core #64858)
++msgctxt "#56858"
++msgid "For experts. Where Hades maps an HDR10 video itself and has to compress its highlights into the display's peak, it gives back some of the fine detail that the compression flattens (libplacebo's contrast recovery). Not the most faithful: it sharpens what the master does not, and can leave halos around bright edges. Off by default, the most faithful. Applies from the next video."
++msgstr "Para expertos. Donde Hades adapta él mismo un video HDR10 y tiene que comprimir sus altas luces en el pico de la pantalla, devuelve parte del detalle fino que la compresión aplana (la recuperación de contraste de libplacebo). No es lo más fiel: realza lo que el máster no realza y puede dejar halos alrededor de los bordes brillantes. Desactivado por defecto, lo más fiel. Se aplica desde el siguiente video."
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": off (core #64859)
++msgctxt "#56859"
++msgid "Off (most faithful)"
++msgstr "Desactivado (lo más fiel)"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": low (core #64860)
++msgctxt "#56860"
++msgid "Low"
++msgstr "Bajo"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": medium (core #64861)
++msgctxt "#56861"
++msgid "Medium"
++msgstr "Medio"
++
++#: system/settings/settings.xml
++#. Hades: value of setting "videoscreen.hadeshdr10highlights": high (core #64862)
++msgctxt "#56862"
++msgid "High"
++msgstr "Alto"
++
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10specks" (core #64863)
++msgctxt "#56863"
++msgid "HDR10 scenes: leave out tiny specks"
++msgstr "Escenas HDR10: dejar fuera los puntos diminutos"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10specks" (core #64864)
++msgctxt "#56864"
++msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
++msgstr "Para expertos, con \"HDR10 adaptado escena a escena\". La luz más brillante de una escena se mide en toda la imagen, así que un solo punto brillante diminuto (una estrella, un reflejo) decide cómo se adapta toda la escena. Activado: los pocos puntos más brillantes de cada imagen quedan fuera de la medida, así que el resto de la escena se comprime menos; esos puntos se recortan entonces en el pico de la pantalla. No es lo más fiel. Desactivado por defecto. Se aplica desde el siguiente video."
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10brightness set to anything but as mastered
++msgctxt "#56880"
++msgid "brightness changed"
++msgstr "brillo cambiado"
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10highlights on
++msgctxt "#56881"
++msgid "highlight detail added"
++msgstr "detalle de altas luces añadido"
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10specks on
++msgctxt "#56882"
++msgid "specks left out"
++msgstr "puntos diminutos fuera"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index be8146feecb25ea41e181710b6eabe9db680b7fd..23286e4765ddd0756a19639611c7a594af388c12 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4563,6 +4563,61 @@
+         <default>true</default>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: trades of the mapping of HDR10 by Hades that the user can ask for, none of them the most
++           faithful: the most faithful by default -->
++      <setting id="videoscreen.hadeshdr10brightness" type="integer" label="64850" help="64851">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>0</default> <!-- as mastered -->
++        <constraints>
++          <options>
++            <option label="64852">0</option> <!-- as mastered -->
++            <option label="64853">1</option> <!-- highlights first (dynamic target) -->
++            <option label="64854">2</option> <!-- +1/3 stop -->
++            <option label="64855">3</option> <!-- +2/3 stop -->
++            <option label="64856">4</option> <!-- +1 stop -->
++          </options>
++        </constraints>
++        <control type="list" format="string" />
++      </setting>
++      <setting id="videoscreen.hadeshdr10highlights" type="integer" label="64857" help="64858">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>0</default> <!-- off -->
++        <constraints>
++          <options>
++            <option label="64859">0</option> <!-- off -->
++            <option label="64860">1</option> <!-- low -->
++            <option label="64861">2</option> <!-- medium -->
++            <option label="64862">3</option> <!-- high -->
++          </options>
++        </constraints>
++        <control type="list" format="string" />
++      </setting>
++      <setting id="videoscreen.hadeshdr10specks" type="boolean" label="64863" help="64864">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <dependencies>
++          <dependency type="enable" setting="videoscreen.hadeshdr10scenes">true</dependency>
++        </dependencies>
++        <level>3</level>
++        <default>false</default>
++        <control type="toggle" />
++      </setting>
+       <!-- Hades: the luminance that the HDR10 InfoFrame tells the display, limited (a projector that maps less
+            with smaller values): off by default; the picture is not changed -->
+       <setting id="videoscreen.hadeshdr10limiton" type="boolean" label="60974" help="60975">
+diff --git a/tools/dvbridge/dvbridge_measured.c b/tools/dvbridge/dvbridge_measured.c
+index f0ef7a3eb48e4730d753fdb54ecd749385d92295..5cdf8cfd7b6173352fd79359c7f218bcd6d07a65 100644
+--- a/tools/dvbridge/dvbridge_measured.c
++++ b/tools/dvbridge/dvbridge_measured.c
+@@ -52,6 +52,8 @@ struct dvbridge_measured {
+     /* the grid differences of the last pictures (not of flashes), for the median that tells motion */
+     float changes[12];
+     unsigned changes_n, changes_at;
++    /* Hades: the places of a picture by the code of their brightest, for params.leave_out */
++    unsigned places[4096];
+ };
+ 
+ struct dvbridge_measured *dvbridge_measured_create(const struct dvbridge_measured_params *params)
+@@ -61,6 +63,10 @@ struct dvbridge_measured *dvbridge_measured_create(const struct dvbridge_measure
+         m->p = params ? *params : dvbridge_measured_default_params;
+         if (m->p.avg_window > DVBRIDGE_MEASURED_AVG_WINDOW_MAX)
+             m->p.avg_window = DVBRIDGE_MEASURED_AVG_WINDOW_MAX;
++        if (!(m->p.leave_out > 0.0f))
++            m->p.leave_out = 0.0f;
++        else if (m->p.leave_out > DVBRIDGE_MEASURED_LEAVE_OUT_MAX)
++            m->p.leave_out = DVBRIDGE_MEASURED_LEAVE_OUT_MAX;
+     }
+     return m;
+ }
+@@ -189,6 +195,29 @@ bool dvbridge_measured_reduce(struct dvbridge_measured *m, const struct dvbridge
+     }
+     if (!count)
+         return false;
++    /* Hades: the brightest without the share of the brightest places that params.leave_out leaves out (the k
++     * brightest of the n places of the rows and bands measured): the brightest of the others */
++    if (m->p.leave_out > 0.0f) {
++        memset(m->places, 0, sizeof(m->places));
++        unsigned n = 0;
++        for (int r = ry0; r < ry1; ++r)
++            for (int b = 0; b < DVBRIDGE_MEASURED_BANDS; ++b)
++                if (per_band[b]) {
++                    const float v = raw->rows[(r * DVBRIDGE_MEASURED_BANDS + b) * 4];
++                    const float c = floorf(fminf(fmaxf(v, 0.0f), 1.0f) * 4095.0f + 0.5f);
++                    m->places[(unsigned)c]++;
++                    ++n;
++                }
++        const unsigned k = (unsigned)((double)n * (double)m->p.leave_out);
++        unsigned above = 0;
++        for (int c = 4095; c >= 0; --c) {
++            above += m->places[c];
++            if (above > k) {
++                mx = fminf(mx, (float)c / 4095.0f);
++                break;
++            }
++        }
++    }
+     out->max = mx;
+     out->min = mn > 1 ? 0 : mn;
+     out->avg = (float)(sum / count);
+diff --git a/tools/dvbridge/dvbridge_measured.h b/tools/dvbridge/dvbridge_measured.h
+index 578f5b31c47becd4a0c40150acb3fc1d49daa561..eed65ce5c93af2bf2e3523d2931e3d63a27f0bde 100644
+--- a/tools/dvbridge/dvbridge_measured.h
++++ b/tools/dvbridge/dvbridge_measured.h
+@@ -78,8 +78,18 @@ struct dvbridge_measured_params {
+      * (296.5 to 169.0 codes from it on average, picture by picture) and in the shots of another (182.6 to
+      * 173.8), but not picture by picture in that other one (210.8 to 218.8). */
+     unsigned avg_floor;
++    /* Hades: the brightest of a picture leaves out this share of its brightest places (the maxima of maxRGB of the
++     * rows of 2x2 blocks in each band of the measurement: 16 a row), so that the few brightest points of light do
++     * not count (videoscreen.hadeshdr10specks, for a mapping that compresses less for them and clips them); 0, none
++     * (the default): the brightest is the maximum of the picture, as level 1 defines it. At most
++     * DVBRIDGE_MEASURED_LEAVE_OUT_MAX. */
++    float leave_out;
+ };
+ #define DVBRIDGE_MEASURED_AVG_FLOOR 819
++#define DVBRIDGE_MEASURED_LEAVE_OUT_MAX 0.01f
++/* Hades: the share left out where the user asks for it (videoscreen.hadeshdr10specks): 0.1 %, at 3840x2160 the 17
++ * brightest of the 17280 places (1080 rows of blocks, 16 bands), at 1920x1080 the 8 brightest of 8640 */
++#define DVBRIDGE_MEASURED_SPECKS 0.001f
+ 
+ /* What a picture is sent with */
+ struct dvbridge_measured_l1 {
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index 7e908581c51a8bd329e1900af4d4d5116d80c7a4..9de5487a6e5abbc4fdadd7822a7b261ab5f3a400 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -372,6 +372,10 @@ bool dvbridge_hdr10_mapping_valid(const struct dvbridge_hdr10_mapping *m)
+     if (m->target != DVBRIDGE_HDR10_TARGET_HDR10 &&
+         (m->target != DVBRIDGE_HDR10_TARGET_SDR || dvbridge_sdr_primaries(m) == PL_COLOR_PRIM_UNKNOWN))
+         return false;
++    /* Hades: a trade of a plain PQ picture's mapping, one that there is (map_trades() in dvbridge_render.c) */
++    if (m->brightness < DVBRIDGE_HDR10_BRIGHTNESS_MASTERED || m->brightness > DVBRIDGE_HDR10_BRIGHTNESS_STOP ||
++        !(m->highlight_detail >= 0.0f && m->highlight_detail <= DVBRIDGE_HDR10_DETAIL_MAX))
++        return false;
+     if (m->source_known) {
+         for (int i = 0; i < 8; ++i)
+             if (!(m->source_xy[i] > 0.0f && m->source_xy[i] < 1.0f))
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index cc9e1e9ea25a67a7a24763822025bf938ebd4df9..428b5137987c1db3c9acfa05286fa3cbb4a0e4bd 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -46,7 +46,8 @@ bool dvbridge_hdr10_static(struct dvbridge_hdr10_static *out, const void *metada
+  * that is set (dvbridge_hdr10_mapping::black). How the tones below the peak change depends on the
+  * curve (BT.2390 with the report's knee: not at all below the knee); libplacebo's lowering of a
+  * whole shot whose brightest is above the peak (a virtual target between the two) is not asked for
+- * (pl_color_map_params::dynamic_target, libplacebo-9943). The creative trims of the metadata:
++ * (pl_color_map_params::dynamic_target, libplacebo-9943), but where the user trades for it on a plain HDR10
++ * picture (dvbridge_hdr10_mapping::brightness). The creative trims of the metadata:
+  * level 2 is applied as SMPTE ST 2094-10 and ETSI TS 103 572 publish it, for a display of the
+  * target that a level 2 block is for (dvbridge_hdr10_mapping::trims, dvbridge_trims.h); level 8
+  * is not: no public document defines what it does. */
+@@ -184,6 +185,14 @@ struct dvbridge_hdr10_mapping {
+      * value of the picture. DVBRIDGE_TRIMS_OFF_UNSAID where nothing sets it: nothing looked for,
+      * nothing said, as before, bit for bit. */
+     int trims_off;
++    /* Hades: of a plain PQ picture (HDR10, HDR10+), a trade of its brightness that the user asked for, none of
++     * them the most faithful (DVBRIDGE_HDR10_BRIGHTNESS_*, map_trades() in dvbridge_render.c). 0, as mastered,
++     * where nothing sets it: as before, bit for bit. */
++    int brightness;
++    /* Hades: ... and the strength of libplacebo's contrast recovery, which gives back some of the fine detail
++     * of the highlights that the curve compresses, 0 to DVBRIDGE_HDR10_DETAIL_MAX. 0 where nothing sets it: none,
++     * as before, bit for bit. */
++    float highlight_detail;
+ };
+ /* Hades: why the trim pass of a mapping is not drawn (dvbridge_hdr10_mapping::trims_off) */
+ enum {
+@@ -192,6 +201,18 @@ enum {
+     DVBRIDGE_TRIMS_OFF_LEFT_OUT = 2, /* the trims are left out (of native output too) */
+ };
+ #define DVBRIDGE_HDR10_BLACK_MAX 1.0f
++/* Hades: the brightness of a plain PQ picture's mapping (dvbridge_hdr10_mapping::brightness): as mastered, the most
++ * faithful, or a trade, none of them the most faithful (map_trades() in dvbridge_render.c) */
++enum {
++    DVBRIDGE_HDR10_BRIGHTNESS_MASTERED = 0,   /* as before, bit for bit */
++    DVBRIDGE_HDR10_BRIGHTNESS_HIGHLIGHTS = 1, /* libplacebo's dynamic target by the scene's average (libplacebo-9943):
++                                               * a bright scene lowered a little, for room for its highlights */
++    DVBRIDGE_HDR10_BRIGHTNESS_THIRD = 2,      /* the whole picture raised by a third of a stop (libplacebo-9100) */
++    DVBRIDGE_HDR10_BRIGHTNESS_TWO_THIRDS = 3, /* ... by two thirds */
++    DVBRIDGE_HDR10_BRIGHTNESS_STOP = 4,       /* ... by a stop */
++};
++/* Hades: the most contrast recovery of a plain PQ picture's mapping (dvbridge_hdr10_mapping::highlight_detail) */
++#define DVBRIDGE_HDR10_DETAIL_MAX 1.0f
+ /* A mapping that dvbridge_render_hdr10_mapping() takes: off, or on with values it can use (an SDR
+  * one in the gamut BT.709 only; Hades: or in the container BT.2020 or DCI-P3 (D65); one of
+  * DVBRIDGE_HDR10_GAMUT_CUSTOM to HDR10 only, with a target_xy that is a gamut inside BT.2020). */
+@@ -211,7 +232,8 @@ static inline bool dvbridge_hdr10_mapping_same(const struct dvbridge_hdr10_mappi
+     if (a->peak != b->peak || a->gamut != b->gamut || a->curve != b->curve ||
+         a->target != b->target || a->source_known != b->source_known || a->black != b->black ||
+         a->gamma22 != b->gamma22 || a->gamma != b->gamma || a->trims != b->trims ||
+-        a->trims_off != b->trims_off)
++        a->trims_off != b->trims_off || a->brightness != b->brightness ||
++        a->highlight_detail != b->highlight_detail)
+         return false;
+     for (int i = 0; i < 8; ++i)
+         if ((a->source_known && a->source_xy[i] != b->source_xy[i]) ||
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 5ac1adf2fe3a464c91add55be73fc5d6d2714339..50ec8d009b7aab7f7728d61143506d87f1981f74 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -2875,6 +2875,34 @@ static void map_scene(struct pl_color_space *source, const struct dvbridge_plain
+     source->hdr.avg_pq_y = knee * p->scene.max_pq;
+ }
+ 
++/* Hades: the trades of a plain PQ picture's mapping that the user asked for (dvbridge_hdr10_mapping::brightness and
++ * highlight_detail), none of them the most faithful; where nothing sets them, nothing is changed (as before, bit for
++ * bit):
++ * - DVBRIDGE_HDR10_BRIGHTNESS_HIGHLIGHTS: libplacebo's dynamic target (libplacebo-9943), which lowers the whole of a
++ *   scene whose average comes near the display's peak, for room for its highlights, by the average of the scene:
++ *   that of HDR10+ (map_hdr10plus()), or that of the scene measured (dvbridge_plain::scene). A picture with neither
++ *   is mapped as without it (libplacebo would take the CIE Y average of map_scene(), which is a knee, not an
++ *   average);
++ * - the brighter ones: the whole picture raised by a gain of a third, two thirds or a whole stop, the curve into
++ *   the display's peak divided by it (libplacebo-9100), nothing above that peak and the black kept;
++ * - highlight_detail: libplacebo's contrast recovery at that strength, which it applies only where the curve
++ *   compresses the picture. */
++static void map_trades(const struct dvbridge_hdr10_mapping *m, const struct dvbridge_plain *p,
++                       struct pl_color_space *source, struct pl_color_map_params *params)
++{
++    static const float gains[] = {1.0f, 1.0f, 1.2599210f, 1.5874011f, 2.0f};
++    if (m->brightness == DVBRIDGE_HDR10_BRIGHTNESS_HIGHLIGHTS) {
++        if (!(source->hdr.scene_avg > 0.0f) && p->scene.present && value_within(p->scene.avg_pq, 0.0f, 1.0f) &&
++            p->scene.avg_pq > 0.0f)
++            source->hdr.scene_avg = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, p->scene.avg_pq);
++        params->dynamic_target = source->hdr.scene_avg > 0.0f;
++    } else if (m->brightness > DVBRIDGE_HDR10_BRIGHTNESS_HIGHLIGHTS && m->brightness <= DVBRIDGE_HDR10_BRIGHTNESS_STOP) {
++        params->target_gain = gains[m->brightness];
++    }
++    if (m->highlight_detail > 0.0f && m->highlight_detail <= DVBRIDGE_HDR10_DETAIL_MAX)
++        params->contrast_recovery = m->highlight_detail;
++}
++
+ void dvbridge_render_set_upscaler(struct dvbridge_renderer *r, const struct dvbridge_upscaler *u)
+ {
+     if (!r)
+@@ -3544,6 +3572,9 @@ static bool render_hdr10(struct dvbridge_renderer *r, const struct pl_frame *sou
+          * picture is by its level 1 */
+         if (plain && !plain->hlg && !plain->hdr10plus.present)
+             map_scene(&image.color, plain, &mapping);
++        /* Hades: ... and with the trades of its mapping that the user asked for (map_trades()) */
++        if (plain && !plain->hlg)
++            map_trades(&r->hdr10_mapping, plain, &image.color, &mapping);
+         params.color_map_params = &mapping;
+         if (!plain)
+             trim_prepare(r, &r->hdr10_mapping, metadata, bytes, &trim);
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index e68f5605bd6e135051b82e8f59edbad7069130a2..37a6a5806710997b54d3b01a9e4aa2eb4fa2f48c 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -184,11 +184,13 @@ struct dvbridge_plain {
+      * of its scene, PQ in (0, 1], that its mapping to a display maps from (as from the level 1 of a Dolby Vision
+      * picture: PL_HDR_METADATA_CIE_Y) instead of the static HDR10 metadata. Only for a PQ picture that is mapped and
+      * has no HDR10+ statistics (the studio's own come first). present false: none, and the picture is mapped as
+-     * before, bit for bit. */
+-#define DVBRIDGE_RENDER_PLAIN_SCENE 2
++     * before, bit for bit. avg_pq: the average of the scene (of maxRGB, PQ in (0, 1)) as its first pictures have
++     * it, for a mapping that asks for libplacebo's dynamic target (dvbridge_hdr10_mapping::brightness); 0: none. */
++#define DVBRIDGE_RENDER_PLAIN_SCENE 3
+     struct {
+         bool present;
+         float max_pq;
++        float avg_pq;
+     } scene;
+     /* Hades: an SDR picture drawn as it is, for an upscaler (dvbridge_render_set_upscaler()): its matrix
+      * (DVBRIDGE_PLAIN_SDR_*) and its primaries (DVBRIDGE_PLAIN_PRIM_*), the BT.1886 transfer; it goes out in
+diff --git a/tools/dvbridge/dvbridge_scene_map.c b/tools/dvbridge/dvbridge_scene_map.c
+index 6899bf66e007184d9fddd0d6fb2b194a32301138..2cedc410f96467c41103f9925c70374444cf3129 100644
+--- a/tools/dvbridge/dvbridge_scene_map.c
++++ b/tools/dvbridge/dvbridge_scene_map.c
+@@ -59,6 +59,7 @@ bool dvbridge_scene_map_next(struct dvbridge_scene_map *s, const struct dvbridge
+         /* a new scene (or the first one measured): taken as it is */
+         s->present = true;
+         s->max = max_pq;
++        s->avg = picture->avg_pq < s->max ? picture->avg_pq : s->max ? s->max - 1 : 0;
+         s->scenes++;
+     } else if (picture->measured && s->present) {
+         /* within the scene, never down: the brightest up to this picture, where it is above what the mapping has;
+diff --git a/tools/dvbridge/dvbridge_scene_map.h b/tools/dvbridge/dvbridge_scene_map.h
+index 4f440aa536f8e438bd4eb6ff997bd67510618e7a..8fda56576e5331f14fc7bcb35404ebd56e971926 100644
+--- a/tools/dvbridge/dvbridge_scene_map.h
++++ b/tools/dvbridge/dvbridge_scene_map.h
+@@ -57,11 +57,14 @@ struct dvbridge_scene_map_picture {
+      * (dvbridge_measured_l1::ahead_n, ahead_max_pq); 0: none (no rise is shared out) */
+     unsigned ahead_n;
+     unsigned ahead_max_pq[DVBRIDGE_SCENE_MAP_AHEAD_MAX];
++    unsigned avg_pq;       /* the average of its scene as measured (dvbridge_measured_l1::avg_pq, codes) */
+ };
+ 
+ struct dvbridge_scene_map {
+     bool present;      /* a scene is being mapped by */
+     unsigned max;      /* the brightest the mapping was given last (codes) */
++    unsigned avg;      /* the average of the scene as measured on its first picture, held for the scene (codes): for
++                        * a dynamic target (videoscreen.hadeshdr10brightness), which the average moves */
+     unsigned scenes;   /* counts since the last reset, for the log: scenes begun, */
+     unsigned rises;    /* pictures whose brightest rose within a scene with a light on them, */
+     unsigned ramps;    /* pictures whose brightest rose toward a light measured ahead, */
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index d4edf013f32d2a64f8ebaf8c2ecf3e5a5dfe9001..7a08839998f0e2129bf08cf441b5e750a3330ba6 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -367,6 +367,9 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvhdr10black",
+     "videoscreen.hadeshdr10adapt",
+     "videoscreen.hadeshdr10scenes",
++    "videoscreen.hadeshdr10brightness",
++    "videoscreen.hadeshdr10highlights",
++    "videoscreen.hadeshdr10specks",
+     "videoscreen.hadeshdr10limiton",
+     "videoscreen.hadeshdr10limit",
+     "videoscreen.hadesdvpathmode",
+diff --git a/xbmc/settings/PictureDefaults.h b/xbmc/settings/PictureDefaults.h
+index 23ac5936b56301ad7675247c7a8669e58c27c58d..a27ac1317afe24689cf0a40699e18e4d1d1959bf 100644
+--- a/xbmc/settings/PictureDefaults.h
++++ b/xbmc/settings/PictureDefaults.h
+@@ -112,6 +112,9 @@ inline const std::vector<Entry>& Entries()
+       {"videoscreen.hadesdvtrimpass", DV_HDR10, 1, 54439, "trims in the mapping"},
+       {"videoscreen.hadeshdr10adapt", HDR10, ANY_VALUE, 54440, "adapted to your TV"},
+       {"videoscreen.hadeshdr10scenes", HDR10, 0, 54441, "not scene by scene"},
++      {"videoscreen.hadeshdr10brightness", HDR10, ANY_VALUE, 56880, "brightness changed"},
++      {"videoscreen.hadeshdr10highlights", HDR10, ANY_VALUE, 56881, "highlight detail added"},
++      {"videoscreen.hadeshdr10specks", HDR10, 1, 56882, "specks left out"},
+       {"videoscreen.hadeshdr10limiton", HDR10, 1, 54442, "peak told limited"},
+       {"videoscreen.hadesdvfromhdr10", MADE_DV_HDR10, 1, 54443, "made Dolby Vision"},
+       {"videoscreen.hadesdvfromhdr10plusmode", MADE_DV_HDR10PLUS, ANY_VALUE, 54443, "made Dolby Vision"},
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index fbb560f3ec125c7b2c2f52787d5d39a509a38d42..3f9bdfaa8199fc1579335a67a8df581a9bce8c70 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -454,6 +454,11 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10ADAPT = "videoscreen.hadeshdr10adapt";
+   //! Hades: HDR10 mapped by its own scene, measured (dvbridge_scene_map.h)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10SCENES = "videoscreen.hadeshdr10scenes";
++  //! Hades: trades of the mapping of HDR10 by Hades, none of them the most faithful (dvbridge_hdr10_mapping)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10BRIGHTNESS = "videoscreen.hadeshdr10brightness";
++  static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10HIGHLIGHTS = "videoscreen.hadeshdr10highlights";
++  //! Hades: ... and the brightest specks of each picture left out of the measurement of its scene
++  static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10SPECKS = "videoscreen.hadeshdr10specks";
+   //! Hades: SDR video of BT.2020 primaries sent in BT.2020 as it is (KODI::UTILS::SDRWIDE)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESSDRBT2020 = "videoscreen.hadessdrbt2020";
+   //! Hades: the container of the SDR output of HDR mapped to SDR: 0 BT.709 (the default, as Kodi), 1 BT.2020,
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 2272a5d4d2003915ce55abef78755e6274035103..cebf89eb91d9c0e7ffb08c359247550331b9bcfc 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -4888,6 +4888,8 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeHdr10AdaptMapping(const Vid
+       std::fill(std::begin(mapping.source_xy), std::end(mapping.source_xy), 0.0f);
+     }
+   }
++  // Hades: and the trades of its mapping that the user asked for, none of them the most faithful
++  SceneTrades(mapping);
+   if (!dvbridge_hdr10_mapping_valid(&mapping))
+     mapping = dvbridge_hdr10_mapping{};
+   static const char* const gamuts[] = {"BT.2020", "DCI-P3 (D65)", "BT.709"};
+@@ -5072,6 +5074,29 @@ void CWinSystemGbmGLESContext::DVConversionNewVideo()
+     m_sceneWanted = settings &&
+                     settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESHDR10SCENES) &&
+                     settings->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESHDR10SCENES);
++    // ... and the trades of its mapping that the user asked for, none of them the most faithful (SceneTrades())
++    const auto intOf = [&settings](const char* id)
++    { return settings && settings->GetSetting(id) ? settings->GetInt(id) : 0; };
++    const int brightness = intOf(CSettings::SETTING_VIDEOSCREEN_HADESHDR10BRIGHTNESS);
++    const int highlights = intOf(CSettings::SETTING_VIDEOSCREEN_HADESHDR10HIGHLIGHTS);
++    const bool specks = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESHDR10SPECKS, false);
++    m_sceneBrightness = brightness;
++    m_sceneHighlights = highlights;
++    m_sceneSpecks = specks;
++    if (brightness != 0 || highlights != 0 || specks)
++    {
++      static const char* const brightnessNames[] = {"as mastered", "highlights first", "+1/3 stop",
++                                                    "+2/3 stop", "+1 stop"};
++      static const char* const highlightNames[] = {"off", "low", "medium", "high"};
++      CLog::Log(LOGINFO,
++                "DVBridge: HDR10 mapped by Hades with trades the user asked for, none of them the most "
++                "faithful: brightness {} (videoscreen.hadeshdr10brightness), highlight detail {} "
++                "(videoscreen.hadeshdr10highlights), the brightest specks of each picture {} "
++                "(videoscreen.hadeshdr10specks)",
++                brightness >= 0 && brightness < 5 ? brightnessNames[brightness] : "as mastered",
++                highlights >= 0 && highlights < 4 ? highlightNames[highlights] : "off",
++                specks ? "left out of the scene's brightest" : "counted");
++    }
+     m_sceneRestart = true;
+   }
+   // Hades: the depth of the output is asked again in each video
+@@ -7022,6 +7047,26 @@ double PqToNits(double pq)
+ }
+ } // namespace
+ 
++float CWinSystemGbmGLESContext::SceneLeaveOut() const
++{
++  return m_sceneSpecks.load(std::memory_order_relaxed) ? DVBRIDGE_MEASURED_SPECKS : 0.0f;
++}
++
++void CWinSystemGbmGLESContext::SceneTrades(dvbridge_hdr10_mapping& mapping) const
++{
++  // the strengths of libplacebo's contrast recovery of videoscreen.hadeshdr10highlights: off, low,
++  // medium (libplacebo's own in its high quality preset), high
++  static constexpr float detail[] = {0.0f, 0.15f, 0.30f, 0.60f};
++  const int brightness = m_sceneBrightness.load(std::memory_order_relaxed);
++  const int highlights = m_sceneHighlights.load(std::memory_order_relaxed);
++  mapping.brightness = brightness >= DVBRIDGE_HDR10_BRIGHTNESS_MASTERED &&
++                               brightness <= DVBRIDGE_HDR10_BRIGHTNESS_STOP
++                           ? brightness
++                           : DVBRIDGE_HDR10_BRIGHTNESS_MASTERED;
++  mapping.highlight_detail =
++      highlights > 0 && highlights < static_cast<int>(std::size(detail)) ? detail[highlights] : 0.0f;
++}
++
+ bool CWinSystemGbmGLESContext::SceneMeasureReady()
+ {
+   if (m_sceneRestart.exchange(false))
+@@ -7043,6 +7088,9 @@ bool CWinSystemGbmGLESContext::SceneMeasureReady()
+     if (m_sceneMeasured)
+       dvbridge_measured_reset(m_sceneMeasured.get(), false);
+     dvbridge_scene_map_reset(&m_sceneMap);
++    // (made again where the share of specks it leaves out changed: videoscreen.hadeshdr10specks)
++    if (m_sceneMeasured && m_sceneMeasuredLeaveOut != SceneLeaveOut())
++      m_sceneMeasured.reset();
+   }
+   if (!m_sceneMeasured)
+   {
+@@ -7051,6 +7099,9 @@ bool CWinSystemGbmGLESContext::SceneMeasureReady()
+     // are mapped as they are)
+     dvbridge_measured_params params = dvbridge_measured_default_params;
+     params.avg_floor = 0;
++    // (and, where the user asked for it, the brightest specks of each picture left out)
++    params.leave_out = SceneLeaveOut();
++    m_sceneMeasuredLeaveOut = params.leave_out;
+     m_sceneMeasured.reset(dvbridge_measured_create(&params));
+     dvbridge_scene_map_reset(&m_sceneMap);
+   }
+@@ -7126,14 +7177,18 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+   now.max_pq = l1.max_pq;
+   now.shown_max_pq = l1.shown_max_pq;
+   // (the brightest of the scene up to each picture measured after this one, nearest first, for a
+-  // rise that starts on the pictures before a brighter light)
++  // rise that starts on the pictures before a brighter light; and its average, for the dynamic
++  // target where the user asked for it: SceneTrades())
+   now.ahead_n = std::min<unsigned>(l1.ahead_n, DVBRIDGE_SCENE_MAP_AHEAD_MAX);
+   for (unsigned k = 0; k < now.ahead_n; ++k)
+     now.ahead_max_pq[k] = l1.ahead_max_pq[k];
++  now.avg_pq = l1.avg_pq;
+   now.static_peak = plain.max_luma > 0.0f ? plain.max_luma : plain.max_cll;
+   float max = 0.0f;
+   plain.scene.present = dvbridge_scene_map_next(&m_sceneMap, &now, &max);
+   plain.scene.max_pq = max;
++  plain.scene.avg_pq =
++      plain.scene.present && m_sceneMap.avg > 0 ? static_cast<float>(m_sceneMap.avg) / 4095.0f : 0.0f;
+   ++m_sceneFrames;
+   m_sceneLate += measured ? 0 : 1;
+   if (plain.scene.present && !m_sceneTold)
+@@ -7274,6 +7329,9 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+     dvbridge_hdr10_mapping_set_trims(
+         &mapping, BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASS, false),
+         BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVNOTRIMS, false));
++  // Hades: and, of a plain HDR10 picture, the trades of its mapping that the user asked for
++  if (mapping.enabled && plain)
++    SceneTrades(mapping);
+   // (Hades: told where it changed: dvbridge_hdr10_mapping_same(), every value of it)
+   if (!m_dvConvertMappingSet || !dvbridge_hdr10_mapping_same(&mapping, &m_dvConvertMapping) ||
+       plain != m_dvConvertMappingPlain)
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 23d254e89f940d7d4f6ce1cd93eb6008b46508fd..d1b492ea4f37c8ea147b47c47c2abdfa75abd6ae 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -460,6 +460,13 @@ public:
+   //! Hades: HDR10 mapped by its own scene, measured (videoscreen.hadeshdr10scenes,
+   //! dvbridge_scene_map.h), as the setting was when the video started (any thread)
+   bool SceneMappingWanted() const { return m_sceneWanted.load(std::memory_order_relaxed); }
++  //! Hades: the trades of the mapping of a plain HDR10 picture that the user asked for, none of them the most
++  //! faithful (videoscreen.hadeshdr10brightness, videoscreen.hadeshdr10highlights), as the settings were when the
++  //! video started, into a mapping (any thread)
++  void SceneTrades(dvbridge_hdr10_mapping& mapping) const;
++  //! Hades: ... and the share of the brightest places of each picture that its measurement leaves out
++  //! (videoscreen.hadeshdr10specks; 0: none)
++  float SceneLeaveOut() const;
+   //! Hades: ... a picture queued for presentation measured ahead of it (render thread)
+   void SceneMeasurePicture(const CDVBridgeGLES::Layer& layer);
+   //! Hades: ... and, as it is presented, its scene into plain.scene (render thread): nothing where
+@@ -1192,6 +1199,10 @@ private:
+   // the pictures queued since, and for the log
+   std::atomic<bool> m_sceneWanted{false};
+   std::atomic<bool> m_sceneRestart{false};
++  std::atomic<int> m_sceneBrightness{0}; //!< Hades: DVBRIDGE_HDR10_BRIGHTNESS_*
++  std::atomic<int> m_sceneHighlights{0}; //!< Hades: 0 off, 1 low, 2 medium, 3 high
++  std::atomic<bool> m_sceneSpecks{false};
++  float m_sceneMeasuredLeaveOut = 0.0f; //!< Hades: the share m_sceneMeasured was made to leave out
+   std::unique_ptr<dvbridge_measure, DVMeasureFree> m_sceneMeasure;
+   std::unique_ptr<dvbridge_measured, DVMeasuredFree> m_sceneMeasured;
+   bool m_sceneMeasureFailed = false;
