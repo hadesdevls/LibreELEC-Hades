@@ -106,8 +106,8 @@ need('ditherActive = ditherActive || lutDithered;' in rd and
      'Kodi\'s automatic dither is not on where its pass applies the LUT')
 need(re.search(r'lutDither = redBits == 8 && LutDitherTexture\(\);', take) and
      re.search(r'\|\| lutDither != m_lutDither\)', take) and
-     'useDither = m_useDithering || (m_lutDither && lut3d);' in rd and
-     'const bool useDither = m_useDithering || (m_lutDither && lutDithered);' in rd,
+     'useDither = m_useDithering || (m_lutDither && lut3d) || m_linkDither;' in rd and
+     'const bool useDither = m_useDithering || (m_lutDither && lutDithered) || linkDithered;' in rd,
      'the pictures of the LUT are not dithered into an 8-bit window where Kodi\'s dither is off')
 st =read('system/settings/settings.xml')
 need(st.count('<masking>.cube|.3dl|.3dlut|.cal</masking>') == 2, 'the settings of the LUTs do not offer .cal')

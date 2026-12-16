@@ -473,8 +473,8 @@ void Source()
         "source: the Dolby Vision bridge draws into the framebuffer that goes out, in its three ways");
   const std::string gles = Read("xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp");
   check(!Has(gles, "target != 0)") && !Has(gles, "target == 0)") &&
-            Count(gles, "static_cast<GLint>(KODI::RENDERING::OutputFramebuffer())") == 2,
-        "source: the renderer takes that framebuffer as the window (3D LUT, HDR10+)");
+            Count(gles, "static_cast<GLint>(KODI::RENDERING::OutputFramebuffer())") == 3,
+        "source: the renderer takes that framebuffer as the window (3D LUT, HDR10+, the dither into an Intel link)");
 }
 } // namespace
 

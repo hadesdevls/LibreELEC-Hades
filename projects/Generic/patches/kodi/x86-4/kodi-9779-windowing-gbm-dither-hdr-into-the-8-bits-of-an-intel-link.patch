@@ -1,0 +1,625 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:43:32 +0000
+Subject: [PATCH] [Hades][windowing/gbm] Dither HDR into the 8 bits of an Intel
+ link
+
+Where the link to the display carries HDR (PQ or HLG) as RGB at 8 bits
+(DisplayPort at a link rate and lane count that 10 bits do not fit, a
+converter that takes no more, HDMI where 8-bit RGB is chosen for HDR),
+i915 and xe drop the 2 lower bits of Kodi's 10-bit window: their pipe
+dithers at 6 bits per component only. A slow gradient then goes out in
+bands of a whole 8-bit code.
+
+The window system now decides with each frame, from what the kernel
+last said the link carries (DVBRIDGE_LINK_FORMAT), whether Kodi dithers
+HDR into those 8 bits (LinkDither.h), and the GLES renderer follows it
+with Kodi's own dither (dither.h) at 8 bits, in the scale of the pipe:
+floor(rgb * 1023/4 + dither) / (1023/4) puts exactly 4c in the window
+for the code c, which the pipe sends as c whether it truncates or
+rounds the bits it drops. Only the pass that writes the picture to the
+window dithers. Both GLES shaders take the quantiser; Kodi's own dither
+keeps (1 << depth) - 1.
+
+Never with native Dolby Vision (Standard or Low-Latency), HDR over the
+tunnel or a frame-packed mode, nor where the link carries YCbCr, other
+than 8 bits or was not described, the window is not of 10 bits, Kodi
+maps the picture to SDR, or the user chose a depth for Kodi's own
+dither.
+
+Measured on the host against the 10-bit picture, the error low-passed
+over 4 pixels after a global gain and offset (what is left shows as
+bands): PQ gradients 0.16 to 0.27 of an 8-bit code truncated, 0.004 to
+0.007 dithered; frames of film, animation and text 0.03 to 0.25
+truncated, 0.006 to 0.023 dithered. A model of the pipe's own dither
+(its pattern is not documented) measured no closer.
+
+The case, HDR at 8 bits over DisplayPort on Intel, comes from CroqueMr
+(CB1 4dac7e9ee, f79c5dc59). Not tried on hardware.
+---
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  91 +++++++++--
+ .../VideoRenderers/LinuxRendererGLES.h        |   6 +
+ .../VideoShaders/VideoFilterShaderGLES.cpp    |   6 +-
+ .../VideoShaders/VideoFilterShaderGLES.h      |   6 +-
+ .../VideoShaders/YUV2RGBShaderGLES.cpp        |   6 +-
+ .../VideoShaders/YUV2RGBShaderGLES.h          |   6 +-
+ xbmc/windowing/gbm/LinkDither.h               | 149 ++++++++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  40 +++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   9 ++
+ 9 files changed, 297 insertions(+), 22 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/LinkDither.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index ce26a5785f07ecdf5c7cf08569dec8d7adf8b751..588ae3f8d6d5f7ee8c33d890a38f3c219bfd3bbb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -49,6 +49,7 @@
+ #include "dvbridge_upscale.h"
+ #include "utils/HDR10PlusVsif.h"
+ #include "windowing/gbm/DisplayLut.h"
++#include "windowing/gbm/LinkDither.h"
+ #include "windowing/gbm/WinSystemGbmGLESContext.h"
+ 
+ #include <algorithm>
+@@ -2027,6 +2028,33 @@ void CLinuxRendererGLES::Lut3dDrawn()
+   window->LutDrawn(true, applied, failed, m_lut3dPending);
+ }
+ 
++void CLinuxRendererGLES::LinkDitherTake()
++{
++  namespace LD = KODI::WINDOWING::GBM::LINK_DITHER;
++  // a picture drawn elsewhere than into the window (a capture) changes nothing (Lut3dTake())
++  GLint target = 0;
++  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &target);
++  if (target != static_cast<GLint>(KODI::RENDERING::OutputFramebuffer()))
++    return;
++  auto* window =
++      dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem());
++  const bool says = window && window->LinkDitherTo8();
++  // (the depth of the window asked only where the rest holds)
++  GLint redBits = 0;
++  if (says && m_passthroughHDR)
++    glGetIntegerv(GL_RED_BITS, &redBits);
++  const bool want = LD::Renderer(says, m_passthroughHDR, redBits, m_useDithering, m_ditherDepth) &&
++                    LutDitherTexture();
++  if (want == m_linkDither)
++    return;
++  m_linkDither = want;
++  // the shaders made again with it or without it, the scaler of a second pass too (as for the LUT)
++  m_reloadShaders = true;
++  m_scalingMethodGui = VS_SCALINGMETHOD_MAX;
++  CLog::Log(LOGINFO, "GLES: the shaders are made again {} Kodi's dither into the 8 bits of the link",
++            want ? "with" : "without");
++}
++
+ bool CLinuxRendererGLES::LutDitherTexture()
+ {
+   // the texture of Kodi's dither, as the constructor makes it where videoscreen.dither is on
+@@ -2467,6 +2495,8 @@ void CLinuxRendererGLES::RenderUpdate(int index, int index2, bool clear, unsigne
+   }
+ 
+ #ifdef HAVE_DVBRIDGE
++  // Hades (2.0): Kodi's dither into the 8 bits that an Intel link carries of HDR (LinkDither.h)
++  LinkDitherTake();
+   // Hades: an SDR picture that goes out in Dolby Vision with the menus: into the framebuffer under their GUI
+   const CDVMenusSdrTarget sdrTarget(m_sdrInMenus && IsGuiLayer());
+ #endif
+@@ -2779,15 +2809,17 @@ void CLinuxRendererGLES::UpdateVideoFilter()
+     // (Lut3dTake()); made again without it where the GPU does not make it with it
+     const CLut3dGLES* lut3d = Lut3dShaders();
+     // (and dithered into an 8-bit window where Kodi's own dither is off: m_lutDither, Lut3dTake())
+-    useDither = m_useDithering || (m_lutDither && lut3d);
++    // (and into the 8 bits of an Intel link: m_linkDither, LinkDitherTake())
++    useDither = m_useDithering || (m_lutDither && lut3d) || m_linkDither;
+     m_pVideoFilterShader = new ConvolutionFilterShader(m_scalingMethod, useDither, lut3d);
+     bool filterMade = m_pVideoFilterShader->CompileAndLink();
+     if (!filterMade && lut3d)
+     {
+       delete m_pVideoFilterShader;
+-      m_pVideoFilterShader = new ConvolutionFilterShader(m_scalingMethod, m_useDithering);
++      m_pVideoFilterShader =
++          new ConvolutionFilterShader(m_scalingMethod, m_useDithering || m_linkDither);
+       filterMade = m_pVideoFilterShader->CompileAndLink();
+-      useDither = m_useDithering;
++      useDither = m_useDithering || m_linkDither;
+       // (where it is made without the LUT, the LUT was why)
+       if (filterMade)
+         Lut3dShaderFailed("the scaler of the second pass");
+@@ -2831,8 +2863,19 @@ void CLinuxRendererGLES::UpdateVideoFilter()
+         ditherActive = ditherActive || m_pVideoFilterShader->HasLut3d();
+ #endif
+       }
++      float ditherQuant = 0.0f;
++#ifdef HAVE_DVBRIDGE
++      // Hades (2.0): into the 8 bits of an Intel link, in the scale of its pipe (LinkDither.h)
++      if (m_linkDither)
++      {
++        ditherActive = true;
++        effectiveDitherDepth = 8;
++        ditherQuant = KODI::WINDOWING::GBM::LINK_DITHER::Quant();
++      }
++#endif
+       static_cast<ConvolutionFilterShader*>(m_pVideoFilterShader)
+-          ->SetDitherUniforms(ditherActive, m_ditherTex, effectiveDitherDepth, dither_size);
++          ->SetDitherUniforms(ditherActive, m_ditherTex, effectiveDitherDepth, dither_size,
++                              ditherQuant);
+     }
+ 
+     CLog::Log(LOGINFO, "GLES: FBO intermediate format {:#x}",
+@@ -2901,10 +2944,14 @@ void CLinuxRendererGLES::LoadShaders(int field)
+           // Hades: the 3D LUT of the display where this pass applies it (UpdateVideoFilter() for a second pass), and
+           // its dither into an 8-bit window where Kodi's own dither is off (m_lutDither, Lut3dTake())
+           bool lutDithered = false;
++          // Hades (2.0): ... and Kodi's dither into the 8 bits of an Intel link where this pass writes the picture to
++          // the window (m_linkDither, LinkDitherTake(); a second pass has it in its own shader: UpdateVideoFilter())
++          bool linkDithered = false;
+ #ifdef HAVE_DVBRIDGE
+           lutDithered = m_renderQuality != RQ_MULTIPASS && Lut3dShaders() != nullptr;
++          linkDithered = m_linkDither && m_renderQuality != RQ_MULTIPASS;
+ #endif
+-          const bool useDither = m_useDithering || (m_lutDither && lutDithered);
++          const bool useDither = m_useDithering || (m_lutDither && lutDithered) || linkDithered;
+           if (!m_useDithering)
+             effectiveDitherDepth = 8;
+           else if (m_ditherDepth == 0 && m_ditherTex)
+@@ -2929,6 +2976,16 @@ void CLinuxRendererGLES::LoadShaders(int field)
+                       ditherActive ? "on" : "off", effectiveDitherDepth, m_srcColorBits,
+                       m_srcFullRange != m_fullRange, m_toneMap, downscaling, lutDithered);
+           }
++          float ditherQuant = 0.0f;
++#ifdef HAVE_DVBRIDGE
++          // Hades (2.0): into the 8 bits of an Intel link, in the scale of its pipe (LinkDither.h)
++          if (linkDithered)
++          {
++            ditherActive = true;
++            effectiveDitherDepth = 8;
++            ditherQuant = KODI::WINDOWING::GBM::LINK_DITHER::Quant();
++          }
++#endif
+ 
+           EShaderFormat shaderFormat = GetShaderFormat();
+           m_toneMapMethod = m_videoSettings.m_ToneMapMethod;
+@@ -2963,9 +3020,9 @@ void CLinuxRendererGLES::LoadShaders(int field)
+             if (!filterMade && lut3d)
+             {
+               delete m_pYUVProgShader;
+-              m_pYUVProgShader =
+-                  new YUV2RGBFilterShader(shaderFormat, DrawnPrimaries(), m_srcPrimaries, m_toneMap,
+-                                          m_toneMapMethod, m_scalingMethod, m_useDithering, chroma);
++              m_pYUVProgShader = new YUV2RGBFilterShader(
++                  shaderFormat, DrawnPrimaries(), m_srcPrimaries, m_toneMap, m_toneMapMethod,
++                  m_scalingMethod, m_useDithering || linkDithered, chroma);
+               m_pYUVProgShader->SetConvertFullColorRange(m_fullRange);
+               filterMade = m_pYUVProgShader->CompileAndLink();
+               if (filterMade)
+@@ -2977,9 +3034,9 @@ void CLinuxRendererGLES::LoadShaders(int field)
+ #endif
+             if (filterMade)
+             {
+-              if ((m_useDithering || (useDither && lut3d)) && m_ditherTex)
++              if ((m_useDithering || (useDither && lut3d) || linkDithered) && m_ditherTex)
+                 m_pYUVProgShader->SetDitherUniforms(ditherActive, m_ditherTex, effectiveDitherDepth,
+-                                                    dither_size);
++                                                    dither_size, ditherQuant);
+               TellChroma(m_pYUVProgShader->ChromaFilter());
+               m_renderMethod = RENDER_GLSL;
+               UpdateVideoFilter();
+@@ -3007,7 +3064,8 @@ void CLinuxRendererGLES::LoadShaders(int field)
+             delete m_pYUVProgShader;
+             m_pYUVProgShader =
+                 new YUV2RGBProgressiveShader(shaderFormat, DrawnPrimaries(), m_srcPrimaries,
+-                                             m_toneMap, m_toneMapMethod, m_useDithering, chroma);
++                                             m_toneMap, m_toneMapMethod,
++                                             m_useDithering || linkDithered, chroma);
+             m_pYUVProgShader->SetConvertFullColorRange(m_fullRange);
+             progressiveMade = m_pYUVProgShader->CompileAndLink();
+             if (progressiveMade)
+@@ -3054,8 +3112,9 @@ void CLinuxRendererGLES::LoadShaders(int field)
+           if (progressiveMade && !bobMade && lut3d)
+           {
+             delete m_pYUVBobShader;
+-            m_pYUVBobShader = new YUV2RGBBobShader(shaderFormat, DrawnPrimaries(), m_srcPrimaries,
+-                                                   m_toneMap, m_toneMapMethod, m_useDithering);
++            m_pYUVBobShader =
++                new YUV2RGBBobShader(shaderFormat, DrawnPrimaries(), m_srcPrimaries, m_toneMap,
++                                     m_toneMapMethod, m_useDithering || linkDithered);
+             m_pYUVBobShader->SetConvertFullColorRange(m_fullRange);
+             bobMade = m_pYUVBobShader->CompileAndLink();
+             if (bobMade)
+@@ -3066,12 +3125,12 @@ void CLinuxRendererGLES::LoadShaders(int field)
+           if (bobMade)
+           {
+             // (Hades: the dither of the LUT alone only in shaders that have the LUT; a shader made without it has none)
+-            if ((m_useDithering || (useDither && lut3d)) && m_ditherTex)
++            if ((m_useDithering || (useDither && lut3d) || linkDithered) && m_ditherTex)
+             {
+               m_pYUVProgShader->SetDitherUniforms(ditherActive, m_ditherTex, effectiveDitherDepth,
+-                                                  dither_size);
++                                                  dither_size, ditherQuant);
+               m_pYUVBobShader->SetDitherUniforms(ditherActive, m_ditherTex, effectiveDitherDepth,
+-                                                 dither_size);
++                                                 dither_size, ditherQuant);
+             }
+             m_renderMethod = RENDER_GLSL;
+             UpdateVideoFilter();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index da70a435074b37c9a0c9a4fd1c557ef158e670b3..3848eec7e2281da8f5f98652850dffce6e7e4448 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -387,6 +387,9 @@ protected:
+   //! goes out as (none for HDR passed through to the display), its table on the GPU, and the shaders made again where
+   //! the LUT comes or goes. A picture drawn elsewhere than into the window (a capture) takes none and says nothing.
+   void Lut3dTake();
++  //! Hades (2.0): before a picture is drawn into the window, whether Kodi dithers it into the 8 bits that an Intel
++  //! link carries of HDR (windowing/gbm/LinkDither.h): the shaders made again where that comes or goes
++  void LinkDitherTake();
+   //! Hades: the planes of a picture that these shaders draw, to the video analyser while it is open
+   void TapScopesInput(int index);
+   //! Hades: how the textures that UploadTexture() filled hold the picture, for the video analyser (its
+@@ -416,6 +419,9 @@ protected:
+   bool m_lut3dCurveShaders = false;
+   //! Hades: those shaders dither into the 8-bit window where Kodi's own dither is off (LutDitherTexture())
+   bool m_lutDither = false;
++  //! Hades (2.0): ... and into the 8 bits that an Intel link carries of HDR from the 10-bit window, in the scale of
++  //! its pipe (LinkDitherTake())
++  bool m_linkDither = false;
+   //! the picture in hand is drawn into the window (Lut3dTake() asked the window system), and the LUT it gave was
+   //! refused by this GPU
+   bool m_lut3dTaken = false;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.cpp
+index efd81414eb4eee070cfeb5d429fbf7260f7cf174..75ab405ea2aa18c8969825c5d70fc882310793c3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.cpp
+@@ -207,11 +207,13 @@ void ConvolutionFilterShader::OnCompiledAndLinked()
+ void ConvolutionFilterShader::SetDitherUniforms(bool enabled,
+                                                 GLuint ditherTex,
+                                                 unsigned int ditherDepth,
+-                                                int ditherSize)
++                                                int ditherSize,
++                                                float ditherQuant)
+ {
+   m_ditherEnabled = enabled;
+   m_ditherTex = ditherTex;
+   m_ditherDepth = ditherDepth;
++  m_ditherQuant = ditherQuant;
+   m_ditherSize = ditherSize;
+ }
+ 
+@@ -236,7 +238,7 @@ bool ConvolutionFilterShader::OnEnabled()
+     glActiveTexture(GL_TEXTURE3);
+     glBindTexture(GL_TEXTURE_2D, m_ditherTex);
+     glActiveTexture(GL_TEXTURE0);
+-    glUniform1f(m_hDitherQuant, (1 << m_ditherDepth) - 1.0f);
++    glUniform1f(m_hDitherQuant, m_ditherQuant > 0.0f ? m_ditherQuant : (1 << m_ditherDepth) - 1.0f);
+     glUniform2f(m_hDitherSize, static_cast<float>(m_ditherSize), static_cast<float>(m_ditherSize));
+     VerifyGLState();
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.h
+index 2ac5c0c27a91689e8fc981819c869b220cb8cc76..63f1dd8d4d15d1f2f02841875f404a923ae6a002 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/VideoFilterShaderGLES.h
+@@ -85,10 +85,13 @@ protected:
+     bool GetTextureFilter(GLint& filter) override { filter = GL_NEAREST; return true; }
+     bool HasLut3d() const override { return m_lut3d != nullptr; }
+ 
++    //! (Hades, 2.0: ditherQuant, where not 0, quantises in place of (1 << ditherDepth) - 1: the
++    //! codes of 8 bits in the scale of a pipe that drops bits, windowing/gbm/LinkDither.h)
+     void SetDitherUniforms(bool enabled,
+                            GLuint ditherTex,
+                            unsigned int ditherDepth,
+-                           int ditherSize);
++                           int ditherSize,
++                           float ditherQuant = 0.0f);
+ 
+   protected:
+     // kernel textures
+@@ -110,6 +113,7 @@ protected:
+     GLint m_hDitherSize = -1;
+     GLuint m_ditherTex = 0;
+     unsigned int m_ditherDepth = 0;
++    float m_ditherQuant = 0.0f;
+     int m_ditherSize = 0;
+ 
+     //! Hades: the 3D LUT of the display (the renderer's, kept while this shader is), nullptr: none
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+index 45ec2a890091cc74a0a4fcd4efc168895e75b9be..fd1b82aaa7ec3796ebc264006cd575da54800a9d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.cpp
+@@ -270,7 +270,7 @@ bool BaseYUV2RGBGLSLShader::OnEnabled()
+     glActiveTexture(GL_TEXTURE4);
+     glBindTexture(GL_TEXTURE_2D, m_ditherTex);
+     glActiveTexture(GL_TEXTURE0);
+-    glUniform1f(m_hDitherQuant, (1 << m_ditherDepth) - 1.0f);
++    glUniform1f(m_hDitherQuant, m_ditherQuant > 0.0f ? m_ditherQuant : (1 << m_ditherDepth) - 1.0f);
+     glUniform2f(m_hDitherSize, static_cast<float>(m_ditherSize), static_cast<float>(m_ditherSize));
+   }
+   // Hades: the 3D LUT of the display: its table and its values
+@@ -285,11 +285,13 @@ bool BaseYUV2RGBGLSLShader::OnEnabled()
+ void BaseYUV2RGBGLSLShader::SetDitherUniforms(bool enabled,
+                                               GLuint ditherTex,
+                                               unsigned int ditherDepth,
+-                                              int ditherSize)
++                                              int ditherSize,
++                                              float ditherQuant)
+ {
+   m_ditherEnabled = enabled;
+   m_ditherTex = ditherTex;
+   m_ditherDepth = ditherDepth;
++  m_ditherQuant = ditherQuant;
+   m_ditherSize = ditherSize;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
+index d94a21c20dac3a3c0d42983c34a882d2b4f98f86..8d29d521df1762803b6e0c34c31e5a63e900c2c7 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoShaders/YUV2RGBShaderGLES.h
+@@ -44,10 +44,13 @@ class BaseYUV2RGBGLSLShader : public CGLSLShaderProgram
+     void SetBlack(float black) { m_black = black; }
+     void SetContrast(float contrast) { m_contrast = contrast; }
+     void SetConvertFullColorRange(bool convertFullRange) { m_convertFullRange = convertFullRange; }
++    //! (Hades, 2.0: ditherQuant, where not 0, quantises in place of (1 << ditherDepth) - 1: the
++    //! codes of 8 bits in the scale of a pipe that drops bits, windowing/gbm/LinkDither.h)
+     void SetDitherUniforms(bool enabled,
+                            GLuint ditherTex,
+                            unsigned int ditherDepth,
+-                           int ditherSize);
++                           int ditherSize,
++                           float ditherQuant = 0.0f);
+     void SetDisplayMetadata(bool hasDisplayMetadata,
+                             const AVMasteringDisplayMetadata& displayMetadata,
+                             bool hasLightMetadata,
+@@ -164,6 +167,7 @@ class BaseYUV2RGBGLSLShader : public CGLSLShaderProgram
+     GLint m_hDitherSize{-1};
+     GLuint m_ditherTex{0};
+     unsigned int m_ditherDepth{0};
++    float m_ditherQuant{0.0f};
+     int m_ditherSize{0};
+   };
+ 
+diff --git a/xbmc/windowing/gbm/LinkDither.h b/xbmc/windowing/gbm/LinkDither.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..746259389a9b7abb59b33d65fa3eb7f1c60c0aa4
+--- /dev/null
++++ b/xbmc/windowing/gbm/LinkDither.h
+@@ -0,0 +1,149 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string_view>
++
++namespace KODI::WINDOWING::GBM::LINK_DITHER
++{
++
++/*!
++ * \brief Hades (2.0): HDR that leaves an Intel display pipe at 8 bits, dithered by Kodi into
++ *        those 8 bits
++ *
++ * Kodi draws HDR into a window of 10 bits. Where the link carries it at 8 bits (DisplayPort at a
++ * link rate and lane count that 10 bits do not fit, a converter that takes no more, HDMI where
++ * 8-bit RGB is chosen for HDR), i915 and xe drop the 2 lower bits of each component: their pipe
++ * dithers at 6 bits per component only (intel_display.c, intel_modeset_pipe_config(): "Dithering
++ * seems to not pass-through bits correctly when it should"). A slow gradient then goes out in
++ * bands of a whole 8-bit code, each pixel up to 3/4 of a code below the window. amdgpu dithers an
++ * 8-bit stream itself (DITHER_OPTION_SPATIAL8, LinkDepth.h).
++ *
++ * Here Kodi's own dither (dither.h, gles_dither_body.frag) writes the codes of the link into the
++ * window, in the scale of the pipe: floor(rgb * 1023/4 + dither) / (1023/4) puts exactly 4c in
++ * the window for the code c, which the pipe sends as c whether it truncates the 2 bits it drops
++ * or rounds them (Kodi's usual quantiser of 255 would put 4c + 2 and 4c + 3 there from c = 128
++ * on, sent as c + 1 by a pipe that rounds). Measured on the host against the 10-bit picture, the
++ * error low-passed over 4 pixels after a global gain and offset (what is left is what can be seen
++ * as bands): PQ gradients 0.16 to 0.27 of an 8-bit code truncated, 0.004 to 0.007 dithered; frames
++ * of film, animation and text 0.03 to 0.25 truncated, 0.006 to 0.023 dithered. The pattern of the
++ * pipe's own dither (PIPE_MISC_DITHER_TYPE_SP) is not documented: modelled, it measured no closer.
++ *
++ * Never where the output carries what was drawn bit for bit, nor where the link is not as said:
++ * native Dolby Vision (Standard or Low-Latency: its transport holds the output, or its signalling
++ * is on), HDR over the tunnel, a frame-packed mode (buffers of its own), YCbCr on the link (the
++ * pipe converts after the window: the codes Kodi dithers would not be those of the link), a link
++ * of other than 8 bits or one that the kernel did not describe, a window of other than 10 bits,
++ * an output that Kodi maps to SDR, nor where the user chose a depth for Kodi's own dither
++ * (videoscreen.dither with a depth other than automatic).
++ *
++ * Nothing of DRM or GL is here: a test runs it on the host.
++ */
++
++//! What the window system looks at, with each frame on the thread that presents
++struct Facts
++{
++  std::string_view driver; //!< "i915", "xe", "amdgpu", "nvidia-drm"...
++  bool hdr = false; //!< PQ or HLG signalling on the ordinary output
++  bool dv = false; //!< native Dolby Vision (Standard or Low-Latency): its transport or signalling
++  bool tunnel = false; //!< HDR goes over the tunnel (YCbCr 4:2:2 in RGB at 8 bits, bit for bit)
++  bool framePacked = false; //!< a frame-packed (3D) mode, which has buffers of its own
++  std::string_view linkFormat; //!< DVBRIDGE_LINK_FORMAT: "rgb", "ycbcr422"... (empty: not said)
++  unsigned int linkBpc = 0; //!< ... and its bits per component (0: not said)
++};
++
++//! The answer, and why not
++enum class Why
++{
++  USE, //!< Kodi dithers HDR into the 8 bits of the link
++  DOLBY_VISION, //!< native Dolby Vision
++  TUNNEL, //!< HDR over the tunnel
++  NOT_HDR, //!< no HDR signalling
++  DRIVER, //!< neither i915 nor xe
++  FRAME_PACKED, //!< a frame-packed mode
++  LINK_UNKNOWN, //!< the kernel did not say what the link carries
++  LINK_NOT_RGB, //!< the link carries YCbCr
++  LINK_NOT_8, //!< the link carries other than 8 bits per component
++};
++
++//! Checked in this order (the outputs carried bit for bit first): the first that fails is why not
++constexpr Why Decide(const Facts& f)
++{
++  if (f.dv)
++    return Why::DOLBY_VISION;
++  if (f.tunnel)
++    return Why::TUNNEL;
++  if (!f.hdr)
++    return Why::NOT_HDR;
++  if (f.driver != "i915" && f.driver != "xe")
++    return Why::DRIVER;
++  if (f.framePacked)
++    return Why::FRAME_PACKED;
++  if (f.linkFormat.empty() || f.linkBpc == 0)
++    return Why::LINK_UNKNOWN;
++  if (f.linkFormat != "rgb")
++    return Why::LINK_NOT_RGB;
++  if (f.linkBpc != 8)
++    return Why::LINK_NOT_8;
++  return Why::USE;
++}
++
++//! For the log line where it starts, or stops
++constexpr const char* WhyText(Why why)
++{
++  switch (why)
++  {
++    case Why::USE:
++      return "HDR leaves this Intel pipe as RGB at 8 bits: Kodi dithers it into them";
++    case Why::DOLBY_VISION:
++      return "native Dolby Vision goes out as it is drawn";
++    case Why::TUNNEL:
++      return "HDR over the tunnel goes out as it is drawn";
++    case Why::NOT_HDR:
++      return "the output has no HDR signalling";
++    case Why::DRIVER:
++      return "the graphics driver is neither i915 nor xe";
++    case Why::FRAME_PACKED:
++      return "the mode is frame-packed 3D";
++    case Why::LINK_UNKNOWN:
++      return "the kernel did not say what the link carries";
++    case Why::LINK_NOT_RGB:
++      return "the link carries YCbCr, not RGB";
++    case Why::LINK_NOT_8:
++      return "the link carries other than 8 bits per component";
++  }
++  return "";
++}
++
++//! The depth of the window in which it holds (GL_RED_BITS): Kodi's window for HDR
++constexpr int WINDOW_BITS = 10;
++
++/*!
++ * \brief The renderer's part, with each picture: the window system says so (Decide()), the
++ *        picture goes out as HDR (passed through, not mapped to SDR by Kodi), into a window of
++ *        10 bits, and Kodi's own dither is off or at its automatic depth
++ */
++constexpr bool Renderer(bool windowSays,
++                        bool passthroughHdr,
++                        int windowBits,
++                        bool userDither,
++                        unsigned int userDepth)
++{
++  return windowSays && passthroughHdr && windowBits == WINDOW_BITS &&
++         (!userDither || userDepth == 0);
++}
++
++//! The quantiser of the dither: the codes of 8 bits in the scale of a pipe that drops the 2 lower
++//! bits of the window (1023 / 4)
++constexpr float Quant()
++{
++  return static_cast<float>((1 << WINDOW_BITS) - 1) / static_cast<float>(1 << (WINDOW_BITS - 8));
++}
++
++} // namespace KODI::WINDOWING::GBM::LINK_DITHER
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 3fd30de50e12a50d77021cea7ce7f52e021546a6..c3d73c37f888dbabff54e9b4960539a965988c58 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -15,6 +15,7 @@
+ #include "GPUSensors.h"
+ #include "HDR10Tunnel.h"
+ #include "LangInfo.h"
++#include "LinkDither.h"
+ #include "OptionalsReg.h"
+ #include "OutputCheckVerdict.h"
+ #include "ServiceBroker.h"
+@@ -1374,6 +1375,9 @@ void CWinSystemGbmGLESContext::PresentRender(bool rendered, bool videoLayer)
+     // Hades (2.0): ... given up where HDR is not what goes out (asked again with the next answer)
+     if (!hdrOut)
+       DeepRgbFollow(false, "no HDR goes out");
++    // Hades (2.0): ... and Kodi's dither into the 8 bits of an Intel link, for the renderer's
++    // next picture (LinkDither.h)
++    LinkDitherDecide(hdrOut);
+ #endif
+   }
+   else
+@@ -5466,6 +5470,42 @@ void CWinSystemGbmGLESContext::DeepRgbAsk()
+   DeepRgbFollow(false, DR::WhyText(why));
+ }
+ 
++void CWinSystemGbmGLESContext::LinkDitherDecide(bool hdrOut)
++{
++  namespace LD = KODI::WINDOWING::GBM::LINK_DITHER;
++  LD::Facts facts;
++  const std::string driver = m_DRM ? m_DRM->DriverName() : std::string();
++  facts.driver = driver;
++  facts.hdr = hdrOut;
++  // (the outputs that carry what was drawn bit for bit: native Dolby Vision, Standard or
++  // Low-Latency, and HDR over the tunnel)
++  facts.dv = NativeDVOutputInUse() || m_dvSignalling;
++  facts.tunnel = Hdr10TunnelOwnsOutput();
++  const auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  const drmModeModeInfo* mode = drm ? drm->GetSelectedMode() : nullptr;
++  facts.framePacked = m_ownFramePacked || (mode && (mode->flags & DRM_MODE_FLAG_3D_MASK) ==
++                                                       DRM_MODE_FLAG_3D_FRAME_PACKING);
++  // (what the kernel said the link carries, with the last answer: nothing once the output changed,
++  // ResetOutputDepth())
++  std::string linkFormat;
++  {
++    std::unique_lock lock(m_outLinkLock);
++    linkFormat = m_outLink.format;
++    facts.linkBpc = m_outLink.bpc;
++  }
++  facts.linkFormat = linkFormat;
++  const LD::Why why = LD::Decide(facts);
++  m_linkDither = why == LD::Why::USE;
++  // a line where it starts, and where it stops
++  const int was = std::exchange(m_linkDitherWhy, static_cast<int>(why));
++  if (was == static_cast<int>(why))
++    return;
++  if (why == LD::Why::USE)
++    CLog::Log(LOGINFO, "HDR output: {} (LinkDither.h)", LD::WhyText(why));
++  else if (was == static_cast<int>(LD::Why::USE))
++    CLog::Log(LOGINFO, "HDR output: Kodi no longer dithers HDR into 8 bits: {}", LD::WhyText(why));
++}
++
+ void CWinSystemGbmGLESContext::ResetOutputDepth()
+ {
+   m_deepRgbAsked = false;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index b175df23b1991604118a304178ff827977c395a1..c5e4bf0a9803c8a94b3750b8e9e4326da086fd08 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -232,6 +232,9 @@ public:
+   //! verdict is told in the log when it changes.
+   bool Hdr10TunnelWanted(const VideoPicture& picture);
+   bool Hdr10TunnelOwnsOutput() const override;
++  //! Hades (2.0): HDR is dithered by Kodi into the 8 bits that an Intel link carries of it
++  //! (LinkDither.h), as decided with the last frame; the renderer asks it with each picture
++  bool LinkDitherTo8() const { return m_linkDither; }
+   //! Hades: draw a picture of HDR as it is into the tunnel (1 drawn, -1 not: Kodi shows nothing of
+   //! it)
+   int RenderHdr10Tunnel(const CDVBridgeGLES::Layer& layer,
+@@ -1471,6 +1474,12 @@ private:
+   //! Hades (2.0): RGB at 12 bits from buffers of 16-bit components (DeepRgb.h), asked once the depth
+   //! question has its answer
+   void DeepRgbAsk();
++  //! Hades (2.0): whether Kodi dithers HDR into the 8 bits of an Intel link (LinkDither.h), with
++  //! each frame on the thread that presents; hdrOut: PQ or HLG leaves on the ordinary output
++  void LinkDitherDecide(bool hdrOut);
++  std::atomic<bool> m_linkDither{false};
++  //! ... and the answer last said in the log (a LINK_DITHER::Why; -1: none yet)
++  int m_linkDitherWhy = -1;
+   //! Hades: one more transport frame, black, that marks the end of the signal (video/dveos;
+   //! DVBRIDGE::EndOfStreamFrame()), in a commit that waits for its flip; said in the log
+   void PresentDVEndOfStream();

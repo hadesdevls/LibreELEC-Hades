@@ -371,6 +371,12 @@
 #             (output/dp420_test.cpp: drm/DVBridgeLink.h); and in the source (output/dp420_src.py) both places that
 #             set it, the "deep" of the HDR10 tunnel on HDMI only, the value in the settings, its strings and what the
 #             player information says of it; with their mutants
+#   linkdither (2.0) HDR that leaves an Intel pipe as RGB at 8 bits, dithered by Kodi into those 8 bits in the scale
+#             of the pipe (output/linkdither_test.cpp: LinkDither.h, every combination of its facts, the renderer's
+#             part, and the quantiser run as the shader runs it: 4c in the window for every code c, sent as c by a pipe
+#             that truncates and by one that rounds); and in the source (output/linkdither_src.py) where the window
+#             system decides it, from which facts, where the renderer takes it, which pass dithers, the quantiser in
+#             every dither of the renderer and in both shaders; with their mutants
 #   guiinfo   (2.0) the infos read on other threads (an add-on, JSON-RPC, a job) with the frame move guard held
 #             where they read the windows, the controls, the focused item or the display, in the source
 #             (guiinfo/guiinfo_src.py: every info of the controls provider in IsWindowsInfo() and its three
@@ -546,6 +552,8 @@ build() {
       edidreturn_src) cp $S/output/edidreturn_src.py $D/t ;;
       dp420_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/dp420_test.cpp -o $D/t ;;
       dp420_src) cp $S/output/dp420_src.py $D/t ;;
+      linkdither_test) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/linkdither_test.cpp -o $D/t ;;
+      linkdither_src) cp $S/output/linkdither_src.py $D/t ;;
       dvframetest|drmwake) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/${t}_test.cpp -o $D/t ;;
       dvframetest-old-rule|presentlag-old-rule) $CXX $SAN -DOLD_RULE $S/output/${t%-old-rule}_test.cpp -o $D/t ;;
       # (Hades: a 3D video and the bridge, Stereo3DVideo.h; -DOLD_RULE the rules before, which must fail)
@@ -1114,6 +1122,7 @@ run() {
     hdr10menus_src) $RG_PY $D/t $K ;;
     edidreturn_src) $RG_PY $D/t $K ;;
     dp420_src) $RG_PY $D/t $K ;;
+    linkdither_src) $RG_PY $D/t $K ;;
     # (in real time, six scenarios at a time: a few minutes)
     netcache) ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=16 timeout 1500 \
                 $RG_PY $D/check.py $D/t --jobs 6 --out $D/out ;;
@@ -1257,6 +1266,7 @@ pass_re() {
     hdr10menus_src) echo '^HDR10MENUS-SRC PASSED$' ;;
     edidreturn_src) echo '^EDIDRETURN-SRC PASSED$' ;;
     dp420_src) echo '^DP420-SRC PASSED$' ;;
+    linkdither_src) echo '^LINKDITHER-SRC PASSED$' ;;
     guiinfo_src) echo '^GUIINFO-SRC PASSED$' ;;
     upscaler_choice) echo '^ALL PASSED: [1-9][0-9]* of [1-9][0-9]*$' ;;
     gainmap) echo '^GAINMAP-TEST ALL PASSED$' ;;
@@ -2346,6 +2356,15 @@ stage_dp420() {
   mutants_clean
 }
 STAGES="$STAGES dp420"
+
+# (2.0) HDR at 8 bits on an Intel link, dithered by Kodi: LinkDither.h (output/linkdither_test.cpp); where the window
+# system decides it and the renderer follows it, in the source (output/linkdither_src.py); and their mutants
+stage_linkdither() {
+  check linkdither_test linkdither_src
+  mutants linkdither_test linkdither_src
+  mutants_clean
+}
+STAGES="$STAGES linkdither"
 
 # (2.0) the infos read on other threads with the frame move guard held, in the source (guiinfo/guiinfo_src.py)
 stage_guiinfo() {
