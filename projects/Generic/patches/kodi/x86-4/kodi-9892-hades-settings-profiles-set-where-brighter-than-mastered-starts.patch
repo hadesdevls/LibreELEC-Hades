@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 01:41:54 +0000
+Subject: [PATCH] [Hades][Settings] Profiles set where brighter than mastered
+ starts
+
+A picture profile set brighter than mastered of Dolby Vision, but not
+the two settings that shape it: where the curve that takes a scene up
+starts (videoscreen.hadesdvbrighterstart, 100 to 1000 cd/m2 in steps
+of 50) and how much of its rise it gives
+(videoscreen.hadesdvbrighteramount, 0 to 100 % in steps of 5), which
+the window system already reads through the profile of the video
+(DVBrighterShape()). Both are now settings of a profile, 15 in all.
+
+The profile editor offers a number on a step of more than one, where
+it has no more than 32 values, as a list of those values, as the
+settings window steps through them; a value is said as the settings
+window says it, with the unit of its spinner ("400 cd/m2", "60 %").
+A profile takes only a value on the setting's step, whether chosen,
+typed or read from a file. (One include of the file that was out of
+order is put in its place, as clang-format sorts them.)
+---
+ xbmc/settings/HadesProfiles.h       |  8 +++--
+ xbmc/settings/HadesProfilesKodi.cpp | 51 ++++++++++++++++++++++++-----
+ 2 files changed, 47 insertions(+), 12 deletions(-)
+
+diff --git a/xbmc/settings/HadesProfiles.h b/xbmc/settings/HadesProfiles.h
+index 722b024bdcf2ad4ac8488e1b10d581584e6bd348..a366fe23d3b5b53a40989cc109adf0cf636795bd 100644
+--- a/xbmc/settings/HadesProfiles.h
++++ b/xbmc/settings/HadesProfiles.h
+@@ -43,7 +43,7 @@ namespace KODI::SETTINGS::PROFILES
+ constexpr std::string_view VERSION = "v1";
+ //! At most this many profiles, settings in a profile, bytes of a name and bytes of the text
+ constexpr size_t MAX_PROFILES = 16;
+-constexpr size_t MAX_SETTINGS = 13; // (every one of Settings(), once)
++constexpr size_t MAX_SETTINGS = 15; // (every one of Settings(), once)
+ constexpr size_t MAX_NAME = 40;
+ constexpr size_t MAX_TEXT = 16384;
+ //! Decide(): no profile for the video, chosen for it by hand ("None" in the video settings of the
+@@ -56,7 +56,8 @@ constexpr int NO_PROFILE = -2;
+  *
+  * Content mapping v4.0, the studio's trims (sent, and applied where Hades maps the picture: to SDR and,
+  * 2.0, to an HDR display), the black lifted and "Brighter than mastered" of Dolby Vision (2.0: also of
+- * standard Dolby Vision, which the TV maps); the curves of Low-Latency, of Dolby Vision as HDR10 (also
++ * standard Dolby Vision, which the TV maps), with (2.0) where the curve that takes a scene up starts
++ * and how much of its rise it gives; the curves of Low-Latency, of Dolby Vision as HDR10 (also
+  * of HDR10 adapted to the display) and (2.0) of Dolby Vision as SDR; and the three trades of HDR10
+  * adapted to the display, none of them the most faithful. What carries the picture is not of a profile
+  * (the transport of HDR, its depth, the menus and SDR videos in Dolby Vision): it changes how a video
+@@ -68,7 +69,8 @@ inline const std::vector<std::string>& Settings()
+       "videoscreen.hadesdvcm40",           "videoscreen.hadesdvnotrims",
+       "videoscreen.hadesdvtrimpass",       "videoscreen.hadesdvtrimpasshdr",
+       "videoscreen.hadesdvblacklift",      "videoscreen.hadesdvbrighter",
+-      "videoscreen.hadesdvexpand",         "videoscreen.hadesdvllcurve",
++      "videoscreen.hadesdvexpand",         "videoscreen.hadesdvbrighterstart",
++      "videoscreen.hadesdvbrighteramount", "videoscreen.hadesdvllcurve",
+       "videoscreen.hadesdvhdr10curve",     "videoscreen.hadesdvsdrcurve",
+       "videoscreen.hadeshdr10brightness",  "videoscreen.hadeshdr10highlights",
+       "videoscreen.hadeshdr10specks",
+diff --git a/xbmc/settings/HadesProfilesKodi.cpp b/xbmc/settings/HadesProfilesKodi.cpp
+index 1a6b2a8cba832e8e3b96002ba409e730136f8ff1..19b8547a57a5acc1d0195873ca700f8a7332a63d 100644
+--- a/xbmc/settings/HadesProfilesKodi.cpp
++++ b/xbmc/settings/HadesProfilesKodi.cpp
+@@ -13,6 +13,7 @@
+ #include "dialogs/GUIDialogFileBrowser.h"
+ #include "dialogs/GUIDialogNumeric.h"
+ #include "dialogs/GUIDialogSelect.h"
++#include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIKeyboardFactory.h"
+@@ -25,18 +26,19 @@
+ #include "resources/ResourcesComponent.h"
+ #include "settings/HadesProfilesFile.h"
+ #include "settings/PictureDefaultsSetting.h"
++#include "settings/SettingControl.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "settings/dialogs/GUIDialogSettingsBase.h"
+ #include "settings/lib/Setting.h"
+ #include "storage/MediaManager.h"
+-#include "filesystem/File.h"
+ #include "utils/Digest.h"
+ #include "utils/DisplayIdentity.h"
+ #include "utils/StringUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <mutex>
+ #include <string>
+ #include <utility>
+@@ -129,8 +131,8 @@ std::optional<int> CurrentOf(const CSettings& settings, const std::string& id)
+   return std::nullopt;
+ }
+ 
+-//! Whether a value is one that the setting offers: its options, or its minimum and maximum; a boolean
+-//! takes 0 and 1
++//! Whether a value is one that the setting offers: its options, or its minimum and maximum on its step
++//! (as the settings window steps through them); a boolean takes 0 and 1
+ bool ValidFor(const CSettings& settings, const std::string& id, int value)
+ {
+   const std::shared_ptr<CSetting> s = settings.GetSetting(id);
+@@ -138,9 +140,13 @@ bool ValidFor(const CSettings& settings, const std::string& id, int value)
+     return false;
+   if (s->GetType() == SettingType::Boolean)
+     return value == 0 || value == 1;
+-  if (s->GetType() == SettingType::Integer)
+-    return std::static_pointer_cast<CSettingInt>(s)->CheckValidity(value);
+-  return false;
++  if (s->GetType() != SettingType::Integer)
++    return false;
++  const auto si = std::static_pointer_cast<CSettingInt>(s);
++  if (!si->CheckValidity(value))
++    return false;
++  return !si->GetTranslatableOptions().empty() || si->GetStep() <= 1 ||
++         (value - si->GetMinimum()) % si->GetStep() == 0;
+ }
+ 
+ //! The profiles saved; none where the text is not read (and why)
+@@ -382,17 +388,23 @@ std::string DisplayName(const Display& display)
+   return StringUtils::Format(Text(60649), name);
+ }
+ 
+-//! A value of a setting as the settings window says it
++//! A value of a setting as the settings window says it: the label of its option, or the number with
++//! the unit of its spinner ("400 cd/m2", "60 %")
+ std::string ValueName(const CSettings& settings, const std::string& id, int value)
+ {
+   const std::shared_ptr<CSetting> s = settings.GetSetting(id);
+   if (s && s->GetType() == SettingType::Boolean)
+     return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(value ? 16041 : 351);
+   if (s && s->GetType() == SettingType::Integer)
++  {
+     for (const TranslatableIntegerSettingOption& o :
+          std::static_pointer_cast<CSettingInt>(s)->GetTranslatableOptions())
+       if (o.value == value)
+         return Label(o.label);
++    const auto spinner = std::dynamic_pointer_cast<const CSettingControlSpinner>(s->GetControl());
++    if (spinner && spinner->GetFormatLabel() > -1)
++      return StringUtils::Format(Label(spinner->GetFormatLabel()), value);
++  }
+   return std::to_string(value);
+ }
+ 
+@@ -546,6 +558,9 @@ bool ChooseDisplay(Display& display)
+   return true;
+ }
+ 
++//! At most this many values of a number on a step are offered as a list (ChooseValue())
++constexpr int STEPPED_LIST = 32;
++
+ //! A value for a setting from those it offers; nothing where none was chosen
+ std::optional<int> ChooseValue(const CSettings& settings, const std::string& id, int now)
+ {
+@@ -575,11 +590,29 @@ std::optional<int> ChooseValue(const CSettings& settings, const std::string& id,
+     const int chosen = Choose(SettingName(settings, id), items, selected);
+     return chosen < 0 ? std::nullopt : std::optional<int>(options[static_cast<size_t>(chosen)].value);
+   }
+-  // (a number from its minimum to its maximum, of its step: the black lifted)
++  // (a number from its minimum to its maximum, on its step: a list where it has a few of them, as the
++  // settings window steps through them, such as where brighter than mastered starts and how much of
++  // its rise it gives; else typed, such as the black lifted)
++  const int step = std::max(si->GetStep(), 1);
++  const int count = (si->GetMaximum() - si->GetMinimum()) / step + 1;
++  if (step > 1 && count >= 2 && count <= STEPPED_LIST)
++  {
++    std::vector<std::string> items;
++    int selected = 0;
++    for (int i = 0; i < count; ++i)
++    {
++      const int v = si->GetMinimum() + i * step;
++      items.push_back(ValueName(settings, id, v));
++      if (v == now)
++        selected = i;
++    }
++    const int chosen = Choose(SettingName(settings, id), items, selected);
++    return chosen < 0 ? std::nullopt : std::optional<int>(si->GetMinimum() + chosen * step);
++  }
+   const auto value = AskNumber(StringUtils::Format("{} ({}-{})", SettingName(settings, id), si->GetMinimum(),
+                                                    si->GetMaximum()),
+                                si->GetMinimum(), si->GetMaximum(), now);
+-  if (!value || !si->CheckValidity(*value))
++  if (!value || !ValidFor(settings, id, *value))
+   {
+     if (value)
+       Tell(Text(60653));

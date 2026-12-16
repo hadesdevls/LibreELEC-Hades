@@ -5,10 +5,12 @@
 # profiles_src.py <Kodi tree>: the picture profiles (xbmc/settings/HadesProfiles.h) in the source, what
 # profiles_test.cpp cannot run: their settings (the last group of Dolby Vision, at the expert level, off by default,
 # the text out of sight), the decision of each video in the video thread before its renderer is set up, every reader
-# of the thirteen settings that a profile sets going through the profile of its video, the player information (the line
+# of the fifteen settings that a profile sets going through the profile of its video, the player information (the line
 # with the values of the profile, the profile named, the button that puts back only what is saved) and kodi.log, the
 # text refused where it is not read whole, the reset of Hades (the switch reset, the profiles kept), the question of
-# the button, the overview page, and the strings of the editor in English and Spanish.
+# the button, the overview page, the strings of the editor in English and Spanish, and (2.0) a number of a setting
+# taken only on its step, offered as a list of a few steps and said with its unit, and where brighter than mastered
+# starts and how much it gives sent to the bridge right after it.
 # Prints FAIL lines and PROFILES-SRC PASSED or FAILED (n) last.
 import os
 import re
@@ -80,7 +82,7 @@ need('f.peak = P::PeakOfPq(pq);' in facts and 'av_dovi_get_color(metadata)->sour
      'the peak of Dolby Vision is its source display, read within its metadata; else the mastering display; '
      'the display is the one driven')
 
-# ---- every reader of the thirteen settings goes through the profile of its video
+# ---- every reader of the fifteen settings goes through the profile of its video
 ws = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
 READS = {
     # (the trim pass of SDR: an HDR display has its own, HADESDVTRIMPASSHDR, read twice below)
@@ -89,6 +91,8 @@ READS = {
     'HADESDVHDR10CURVE': ('ProfileInt', 2),
     # (2.0)
     'HADESDVTRIMPASSHDR': ('ProfileBool', 2), 'HADESDVBRIGHTER': ('ProfileInt', 1), 'HADESDVSDRCURVE': ('ProfileInt', 1),
+    # (2.0, where brighter than mastered starts and how much of its rise it gives: DVBrighterShape())
+    'HADESDVBRIGHTERSTART': ('ProfileInt', 1), 'HADESDVBRIGHTERAMOUNT': ('ProfileInt', 1),
 }
 for name, (how, n) in READS.items():
     const = 'CSettings::SETTING_VIDEOSCREEN_' + name
@@ -121,9 +125,16 @@ for top, _, files in os.walk(os.path.join(K, 'xbmc')):
             if re.search(r'(?:GetInt|GetBool)\(CSettings::SETTING_VIDEOSCREEN_(?:HADESDVCM40|HADESDVNOTRIMS|HADESDVTRIMPASS|'
                          r'HADESDVBLACKLIFT|HADESDVEXPAND|HADESDVLLCURVE|HADESDVHDR10CURVE|HADESHDR10BRIGHTNESS|'
                          r'HADESHDR10HIGHLIGHTS|HADESHDR10SPECKS|HADESDVTRIMPASSHDR|HADESDVBRIGHTER|'
-                         r'HADESDVSDRCURVE)\)', t):
+                         r'HADESDVSDRCURVE|HADESDVBRIGHTERSTART|HADESDVBRIGHTERAMOUNT)\)', t):
                 others.append(f)
 need(not others, f'no other source reads them as saved{": " + ", ".join(others) if others else ""}')
+# (2.0) where brighter than mastered starts and how much of its rise it gives go to the bridge right after it, at
+# each place that sends it
+pairs = len(re.findall(r'->SetBrighter\(m_dvEngine\.brighter\);\n\s*m_dvBridge->SetBrighterShape\('
+                       r'm_dvEngine\.brighterStart, m_dvEngine\.brighterHeld\);', ws))
+need(pairs == ws.count('->SetBrighter(') == 2,
+     f'where brighter than mastered starts and how much it gives go to the bridge right after it, at each of its '
+     f'{ws.count("->SetBrighter(")} places (found {pairs})')
 
 # ---- the player information and kodi.log
 need(re.search(r'const std::vector<PIC::Changed> changed = changedFor\(true\);\n\s*info\["hades\.pic\.changed"\] = PIC::Line\(changed',
@@ -142,6 +153,19 @@ need('return KODI::SETTINGS::PROFILES::EffectiveValueOf(*s, video);' in body(lr,
 
 # ---- the text, the callback, the reset
 pk = read('xbmc/settings/HadesProfilesKodi.cpp')
+# (2.0) a number of a setting: taken only on its step, as the settings window offers it; offered as a list where it
+# has a few steps (where brighter than mastered starts, how much of its rise it gives), typed only on its step
+# else; said with the unit of its spinner
+need(re.search(r'return !si->GetTranslatableOptions\(\)\.empty\(\) \|\| si->GetStep\(\) <= 1 \|\|\n'
+               r'\s*\(value - si->GetMinimum\(\)\) % si->GetStep\(\) == 0;', body(pk, 'bool ValidFor(')) is not None,
+     'a profile takes a number of a setting only on the step of the setting')
+cv = body(pk, 'std::optional<int> ChooseValue(')
+need('if (step > 1 && count >= 2 && count <= STEPPED_LIST)' in cv and
+     'return chosen < 0 ? std::nullopt : std::optional<int>(si->GetMinimum() + chosen * step);' in cv and
+     'if (!value || !ValidFor(settings, id, *value))' in cv,
+     'the editor offers a number of a few steps as a list of them, and takes a number typed only on its step')
+need('return StringUtils::Format(Label(spinner->GetFormatLabel()), value);' in body(pk, 'std::string ValueName('),
+     'a number is said with the unit of its spinner, as the settings window says it')
 ch = body(pk, 'bool CProfilesSettings::OnSettingChanging(')
 need(re.search(r'if \(Parse\(std::static_pointer_cast<const CSettingString>\(setting\)->GetValue\(\), &why\)\)\n\s*return true;', ch)
      is not None and ch.rstrip().endswith('return false;'),

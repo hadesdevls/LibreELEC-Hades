@@ -47,7 +47,8 @@ static std::map<std::string, int> g_now{
     {"videoscreen.hadeshdr10highlights", 0},
     // (2.0)
     {"videoscreen.hadesdvtrimpasshdr", 1},   {"videoscreen.hadesdvbrighter", 0},
-    {"videoscreen.hadesdvsdrcurve", 3},
+    {"videoscreen.hadesdvsdrcurve", 3},      {"videoscreen.hadesdvbrighterstart", 100},
+    {"videoscreen.hadesdvbrighteramount", 100},
 };
 static bool Valid(const std::string& id, int value)
 {
@@ -60,6 +61,11 @@ static bool Valid(const std::string& id, int value)
     return value >= 0 && value <= 2;
   if (id == "videoscreen.hadesdvblacklift")
     return value >= 0 && value <= 256;
+  // (2.0, on the steps of their settings)
+  if (id == "videoscreen.hadesdvbrighterstart")
+    return value >= 100 && value <= 1000 && value % 50 == 0;
+  if (id == "videoscreen.hadesdvbrighteramount")
+    return value >= 0 && value <= 100 && value % 5 == 0;
   return value >= 0 && value <= 4;
 }
 static std::optional<int> Now(const std::string& id)
@@ -150,6 +156,8 @@ int main()
        "the trim pass where Hades maps Dolby Vision to an HDR display is of a profile");
   Need(Reads("v1;A,dv,*,*,videoscreen.hadesdvbrighter=1"),
        "brighter than mastered in standard Dolby Vision is of a profile");
+  Need(Reads("v1;A,dv,*,*,videoscreen.hadesdvbrighterstart=400+videoscreen.hadesdvbrighteramount=60"),
+       "where brighter than mastered starts and how much of its rise it gives are of a profile");
   Need(Reads("v1;A,dv,*,*,videoscreen.hadesdvsdrcurve=2"), "the curve of Dolby Vision as SDR is of a profile");
   Need(!Reads("v1;A,any,*,*,videoscreen.hadeshdr10tunnelall=1") && !Reads("v1;A,any,*,*,videoscreen.hadeshdrrgb12=1") &&
            !Reads("v1;A,any,*,*,videoscreen.hadesdvsdrvideo=1") &&
@@ -173,8 +181,8 @@ int main()
     for (size_t i = 0; i < P::Settings().size(); ++i)
       all += (i ? "+" : "") + P::Settings()[i] + "=1";
     Need(Reads(all), "a profile of every setting that a profile sets is read");
-    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 13,
-         "a profile sets each of the 13 settings at most once (MAX_SETTINGS)");
+    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 15,
+         "a profile sets each of the 15 settings at most once (MAX_SETTINGS)");
     Need(!Reads(std::string(P::MAX_TEXT + 1, 'v')), "a text longer than the limit is refused");
   }
 
@@ -247,6 +255,29 @@ int main()
     Need(P::LogLine(f, P::Decide(Video(P::Kind::SDR, 0), list, true, Valid, Now))
                  .find("no profile applies (1 profile)") != std::string::npos,
          "a video that no profile is for is said");
+  }
+  // (2.0) where brighter than mastered starts and how much of its rise it gives: given with it, and only on the
+  // steps of their settings
+  {
+    const auto lifted = P::Parse("v1;Lifted,dv,*,*,videoscreen.hadesdvbrighter=1+"
+                                 "videoscreen.hadesdvbrighterstart=400+videoscreen.hadesdvbrighteramount=60");
+    const auto offStep = P::Parse("v1;Off step,dv,*,*,videoscreen.hadesdvbrighterstart=420+"
+                                  "videoscreen.hadesdvbrighteramount=62");
+    Need(lifted && offStep, "profiles with where brighter than mastered starts and how much it gives: read");
+    if (lifted && offStep)
+    {
+      const P::Facts film = Video(P::Kind::DV8, 1000);
+      const P::Decision given = P::Decide(film, *lifted, true, Valid, Now);
+      Need(given.profile == 0 && given.applied.size() == 3 && P::ValueFor(given, "videoscreen.hadesdvbrighter") == 1 &&
+               P::ValueFor(given, "videoscreen.hadesdvbrighterstart") == 400 &&
+               P::ValueFor(given, "videoscreen.hadesdvbrighteramount") == 60,
+           "brighter than mastered is given with where it starts and how much of its rise it gives");
+      const P::Decision notGiven = P::Decide(film, *offStep, true, Valid, Now);
+      Need(notGiven.profile == 0 && notGiven.applied.empty() && notGiven.notApplied.size() == 2 &&
+               !P::ValueFor(notGiven, "videoscreen.hadesdvbrighterstart") &&
+               !P::ValueFor(notGiven, "videoscreen.hadesdvbrighteramount"),
+           "a start or a share off the steps of their settings is not given");
+    }
   }
 
   // ---- the peak of a mastering display of Dolby Vision, from its 12-bit PQ level (source_max_pq)

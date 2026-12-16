@@ -4243,7 +4243,7 @@ MUTANTS = [
       [('wanted.maker != now.maker || wanted.product != now.product)', 'wanted.maker != now.maker)')],
       {'profiles': 1}),
     m('profiles-any-value-applied', HPR,
-      [('    else if (!valid || !valid(s.setting, s.value))\n', '    else if (!valid)\n')], {'profiles': 3}),
+      [('    else if (!valid || !valid(s.setting, s.value))\n', '    else if (!valid)\n')], {'profiles': 4}),
     m('profiles-applied-when-off', HPR, [('  if (!on)\n    return d;\n', '')], {'profiles': 1}),
     m('profiles-name-two-ways', HPR, [('      if (Plain(c))\n        return std::nullopt;\n', '')], {'profiles': 1}),
     m('profiles-any-setting', HPR,
@@ -4380,7 +4380,43 @@ MUTANTS = [
         '      "videoscreen.hadesdvtrimpass",\n')], {'profiles': 2, 'profilesio': 1}),
     m('profiles-no-brighter', HPR,
       [('      "videoscreen.hadesdvblacklift",      "videoscreen.hadesdvbrighter",\n',
-        '      "videoscreen.hadesdvblacklift",\n')], {'profiles': 2, 'profilesio': 1}),
+        '      "videoscreen.hadesdvblacklift",\n')], {'profiles': 3, 'profilesio': 1}),
+    # (where brighter than mastered starts and how much of its rise it gives, each left out of a profile; each read as
+    # saved; a number off the step of its setting taken, typed where a list of its steps is offered, typed off its
+    # step as before, said without its unit; the start and the share not sent where brighter than mastered is)
+    m('profiles-no-brighterstart', HPR,
+      [('      "videoscreen.hadesdvexpand",         "videoscreen.hadesdvbrighterstart",\n',
+        '      "videoscreen.hadesdvexpand",\n')], {'profiles': 3, 'profilesio': 1}),
+    m('profiles-no-brighteramount', HPR,
+      [('      "videoscreen.hadesdvbrighteramount", "videoscreen.hadesdvllcurve",\n',
+        '      "videoscreen.hadesdvllcurve",\n')], {'profiles': 3, 'profilesio': 1}),
+    m('profiles-brighterstart-as-saved', EGLES,
+      [('  const int from = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTERSTART, video,\n'
+        '                              DVBRIDGE_BRIGHTER_START_MIN);\n',
+        '  const int from = settings ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTERSTART)\n'
+        '                            : DVBRIDGE_BRIGHTER_START_MIN;\n')], {'profiles_src': 1}),
+    m('profiles-brighteramount-as-saved', EGLES,
+      [('  const int amount = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTERAMOUNT, video, 100);\n',
+        '  const int amount = settings ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTERAMOUNT) : 100;\n')],
+      {'profiles_src': 1}),
+    m('profiles-off-step-taken', PROFILES_KODI,
+      [('  return !si->GetTranslatableOptions().empty() || si->GetStep() <= 1 ||\n'
+        '         (value - si->GetMinimum()) % si->GetStep() == 0;\n', '  return true;\n')], {'profiles_src': 1}),
+    m('profiles-stepped-typed', PROFILES_KODI,
+      [('  if (step > 1 && count >= 2 && count <= STEPPED_LIST)\n', '  if (step > 1 && count < 2)\n')],
+      {'profiles_src': 1}),
+    m('profiles-typed-off-step-before', PROFILES_KODI,
+      [('  if (!value || !ValidFor(settings, id, *value))\n', '  if (!value || !si->CheckValidity(*value))\n')],
+      {'profiles_src': 1}),
+    m('profiles-value-without-unit', PROFILES_KODI,
+      [('    if (spinner && spinner->GetFormatLabel() > -1)\n'
+        '      return StringUtils::Format(Label(spinner->GetFormatLabel()), value);\n', '')], {'profiles_src': 1}),
+    m('profiles-shape-not-sent', EGLES,
+      [('    m_dvBridge->SetBlackStep(m_dvEngine.blackStep);\n    m_dvBridge->SetBlackLift(m_dvEngine.blackLift);\n'
+        '    m_dvBridge->SetBrighter(m_dvEngine.brighter);\n'
+        '    m_dvBridge->SetBrighterShape(m_dvEngine.brighterStart, m_dvEngine.brighterHeld);\n',
+        '    m_dvBridge->SetBlackStep(m_dvEngine.blackStep);\n    m_dvBridge->SetBlackLift(m_dvEngine.blackLift);\n'
+        '    m_dvBridge->SetBrighter(m_dvEngine.brighter);\n')], {'profiles_src': 1}),
     m('profiles-no-sdrcurve', HPR,
       [('      "videoscreen.hadesdvhdr10curve",     "videoscreen.hadesdvsdrcurve",\n',
         '      "videoscreen.hadesdvhdr10curve",\n')], {'profiles': 2, 'profilesio': 1}),
@@ -5147,7 +5183,7 @@ MUTANTS = [
       {'profilesio': 13}),
     m('profilesio-values-unchecked', PROFILES_FILE,
       [('  result.read = ReadLocal(path);\n  CheckValues(result.read, valid);\n', '  result.read = ReadLocal(path);\n')],
-      {'profilesio': 2}),
+      {'profilesio': 4}),
     m('profilesio-any-file-opened', PROFILES_FILE,
       [('  if (!S_ISREG(before.st_mode))\n    return refuse(Refusal::NOT_REGULAR, "not a regular file");\n', ''),
        ('  if (fstat(fd, &now) != 0 || !S_ISREG(now.st_mode) || now.st_dev != before.st_dev ||',

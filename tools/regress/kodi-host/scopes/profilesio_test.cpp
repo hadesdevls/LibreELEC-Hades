@@ -53,6 +53,11 @@ static bool Valid(const std::string& id, int value)
     return value >= 0 && value <= 2;
   if (id == "videoscreen.hadesdvblacklift")
     return value >= 0 && value <= 256;
+  // (2.0, on the steps of their settings)
+  if (id == "videoscreen.hadesdvbrighterstart")
+    return value >= 100 && value <= 1000 && value % 50 == 0;
+  if (id == "videoscreen.hadesdvbrighteramount")
+    return value >= 0 && value <= 100 && value % 5 == 0;
   return value >= 0 && value <= 4;
 }
 
@@ -235,12 +240,14 @@ static void ReadRules()
   Need(F::ReadLocal(In("none.txt")).refusal == F::Refusal::EMPTY, "v1 alone: no profiles to import");
   Need(F::ReadLocal(In("none.txt"), true).refusal == F::Refusal::NONE, "v1 alone: read as a copy of none");
   // the settings that a profile sets since 2.0: the trims where Dolby Vision is mapped to an HDR display, the
-  // curve of Dolby Vision as SDR and brighter than mastered
+  // curve of Dolby Vision as SDR and brighter than mastered, with where it starts and how much of its rise it gives
   Put(In("v20.txt"), "v1;Grade,dv,*,*,videoscreen.hadesdvtrimpasshdr=0+videoscreen.hadesdvbrighter=1+"
-                     "videoscreen.hadesdvsdrcurve=2\n");
+                     "videoscreen.hadesdvsdrcurve=2+videoscreen.hadesdvbrighterstart=400+"
+                     "videoscreen.hadesdvbrighteramount=60\n");
   const F::Read v20 = F::ReadLocal(In("v20.txt"));
-  Need(v20.refusal == F::Refusal::NONE && v20.profiles.size() == 1 && v20.profiles[0].sets.size() == 3,
-       "a file with the trims for an HDR display, brighter and the curve as SDR: read");
+  Need(v20.refusal == F::Refusal::NONE && v20.profiles.size() == 1 && v20.profiles[0].sets.size() == 5,
+       "a file with the trims for an HDR display, brighter with its start and its share, and the curve as "
+       "SDR: read");
 
   // the size: the file is looked at before it is read, and never more than MAX_TEXT bytes and a newline held
   Put(In("large.txt"), std::string(P::MAX_TEXT + 3, 'x'));
@@ -309,8 +316,11 @@ static void Imported()
   Put(In("bad-setting.txt"), "v1;Night,dv7,*,*,videoplayer.hadesscopes=1\n");
   Put(In("bad-text.txt"), "v1;Night,dv7\n");
   Put(In("none.txt"), "v1\n");
+  // (2.0) a start of brighter than mastered off the step of its setting
+  Put(In("bad-step.txt"), "v1;Night,dv7,*,*,videoscreen.hadesdvbrighterstart=420\n");
   Need(symlink(In("theirs.txt").c_str(), In("theirs-link.txt").c_str()) == 0, "a link made");
-  for (const char* name : {"bad-value.txt", "bad-setting.txt", "bad-text.txt", "theirs-link.txt", "none.txt"})
+  for (const char* name :
+       {"bad-value.txt", "bad-setting.txt", "bad-text.txt", "theirs-link.txt", "none.txt", "bad-step.txt"})
   {
     Asker ask{F::Answer::YES};
     Store store;
@@ -385,7 +395,7 @@ static void Imported()
   }
 
   for (const char* name : {"theirs.txt", "mine.txt", "bad-value.txt", "bad-setting.txt", "bad-text.txt",
-                           "theirs-link.txt", "none.txt"})
+                           "theirs-link.txt", "none.txt", "bad-step.txt"})
     unlink(In(name).c_str());
   unlink(backup.c_str());
 }
