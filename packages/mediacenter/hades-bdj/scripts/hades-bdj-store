@@ -1,0 +1,198 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+#
+# hades-bdj-store buda|persistent start|stop|clear: what the Java (BD-J) menus of discs keep from one
+# time they are played to the next, each store a file system of its own in one file on /storage,
+# mounted for the BD-J services and owned by their user:
+#   buda        what discs with BD-Live keep (their binding unit data area, the BUDA: downloaded extras
+#               and the files a disc writes for itself), 1 GiB at most, for hades-bdj-net@.service:
+#               /storage/.cache/hades-bdlive/buda.img on /storage/.cache/hades-bdlive/buda
+#   persistent  the persistent storage of every BD-J disc (saved games, bookmarks of a disc), 64 MiB, for
+#               hades-bdj@.service and hades-bdj-net@.service: /storage/.cache/hades-bdj/persistent.img
+#               on /storage/.cache/hades-bdj/store
+# For both:
+# - a disc cannot fill /storage: the file system is full at its size, and it is mounted only while
+#   /storage has room for it to grow to that and 1 GiB more;
+# - nothing in it can be run: it is mounted noexec, nosuid and nodev, the services add NoExecPaths=,
+#   and the server's own seccomp filter refuses execve() anyway;
+# - deleting it is deleting one file. The file is sparse: it takes on /storage about what was written.
+# Unmounted, the folder it mounts on is root's and empty (start empties it: files there are copies, as
+# from a backup made while it was mounted), and the services cannot write there. The server then gives
+# the disc libbluray's own fallback instead: a folder in the instance's /tmp, a tmpfs of its own
+# (PrivateTmp=disconnected: a tenth of the memory at most, and within the instance's MemoryMax=),
+# gone when the disc closes. Nothing is kept.
+#   start  (hades-bdj-buda.service, hades-bdj-persistent.service, before the first disc that needs it)
+#          makes the file if it is not there, checks it, and mounts it; a file that cannot be repaired
+#          is replaced by an empty one. With too little room on /storage it mounts nothing (exit 1).
+#          persistent: the folder that the persistent storage was before (/storage/.cache/hades-bdj/
+#          persistent, without a limit) is moved into the file system the first time, which is made
+#          large enough for it (16 MiB more, 1 GiB at most); what does not fit stays where it was,
+#          where no service sees it, and is said
+#   stop   unmounts it
+#   clear  refused while a disc that uses it is open (exit 2); else unmounts and deletes it (and, for
+#          persistent, the folder of before if it is still there) (exit 0). The next disc starts an
+#          empty one. The player's "Delete what BD-Live discs keep" is clear of buda
+#          (/usr/lib/hades-bdj/hades-bdj-buda clear)
+
+STORE=$1
+ACTION=$2
+case "$STORE" in
+  buda)
+    DIR=/storage/.cache/hades-bdlive
+    IMG=$DIR/buda.img
+    MNT=$DIR/buda
+    SIZE_KIB=1048576
+    LABEL=hades-bdlive
+    UNITS='hades-bdj-net@*.service'
+    ;;
+  persistent)
+    DIR=/storage/.cache/hades-bdj
+    IMG=$DIR/persistent.img
+    MNT=$DIR/store
+    OLD=$DIR/persistent
+    SIZE_KIB=65536
+    LABEL=hades-bdj
+    UNITS='hades-bdj@*.service hades-bdj-net@*.service'
+    ;;
+  *)
+    echo "usage: $0 buda|persistent start | stop | clear" >&2
+    exit 64
+    ;;
+esac
+# the room on /storage that is left for the rest of the system, and the most a store grows to (KiB)
+MARGIN_KIB=1048576
+MAX_KIB=1048576
+# the user and group of the BD-J services (hadesbdj, packages/mediacenter/hades-bdj/package.mk)
+OWNER=975:975
+LOCK=/run/hades-bdj-$STORE.lock
+
+say() {
+  echo "hades-bdj-store $STORE: $*" >&2
+}
+
+# a disc that uses the store is open: an instance of its services is there
+in_use() {
+  # shellcheck disable=SC2086
+  systemctl list-units --no-legend --plain --state=activating,active,deactivating,reloading \
+    $UNITS 2>/dev/null | grep -q .
+}
+
+# persistent: what the folder of before holds (KiB), 0 if it is not there or empty
+old_kib() {
+  [ -n "$OLD" ] && [ -d "$OLD" ] && [ -n "$(ls -A "$OLD" 2>/dev/null)" ] || { echo 0; return; }
+  du -sk "$OLD" | cut -f1
+}
+
+start() {
+  mountpoint -q "$MNT" && return 0
+  # the folder is root's alone: the services see only $MNT, through their own bind mount; unmounted,
+  # $MNT is root's and cannot be written by them
+  mkdir -p "$MNT" || return 1
+  chown root:root "$DIR" "$MNT" && chmod 0700 "$DIR" && chmod 0755 "$MNT" || return 1
+  # and empty: what is in it with nothing mounted (a backup of /storage/.cache made while it was
+  # mounted, restored) would be the services' to write without the limit if the file system could
+  # not be mounted. $IMG holds what discs keep; these are copies
+  for f in "$MNT"/* "$MNT"/.[!.]* "$MNT"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    say "$f is in $MNT with nothing mounted on it (a backup restored?): removed, $IMG holds what discs keep"
+    rm -rf "$f" || return 1
+  done
+  if [ -f "$IMG" ]; then
+    # 0: clean, 1 and 2: repaired; 4 and above: not repaired, or not a file system
+    e2fsck -p "$IMG" >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" -ge 4 ]; then
+      say "$IMG could not be repaired (e2fsck: $rc): an empty one replaces it"
+      rm -f "$IMG" || return 1
+    fi
+  fi
+  size=$SIZE_KIB
+  old=$(old_kib)
+  if [ ! -f "$IMG" ] && [ "$old" -gt 0 ]; then
+    # large enough for what the folder of before holds, and 16 MiB more, in whole MiB
+    want=$(( (old + 16384 + 1023) / 1024 * 1024 ))
+    [ "$want" -gt "$size" ] && size=$want
+    [ "$size" -gt "$MAX_KIB" ] && size=$MAX_KIB
+  fi
+  # room on /storage for what it can still grow (the file is sparse) and the margin
+  used=0
+  if [ -f "$IMG" ]; then
+    used=$(du -k "$IMG" | cut -f1)
+    # its size (busybox has no stat -c here: stat -t prints the size second)
+    bytes=$(stat -t "$IMG" 2>/dev/null | awk '{ print $2 }')
+    case "$bytes" in
+      '' | *[!0-9]*)
+        say "the size of $IMG could not be read: nothing is kept this time"
+        return 1
+        ;;
+    esac
+    size=$((bytes / 1024))
+  fi
+  room=$(df -Pk "$DIR" | awk 'NR == 2 { print $4 }')
+  if [ -z "$room" ] || [ "$room" -lt $((size - ${used:-0} + MARGIN_KIB)) ]; then
+    say "${room:-?} KiB free on /storage, less than what discs may still keep and 1 GiB more: nothing is kept this time"
+    return 1
+  fi
+  if [ ! -f "$IMG" ]; then
+    # small: 8192 files, a 4 MiB journal, nothing reserved for root
+    mke2fs -q -F -t ext4 -m 0 -N 8192 -J size=4 -L "$LABEL" -E root_owner=$OWNER "$IMG" "${size}k" >/dev/null ||
+      { say "$IMG could not be made"; rm -f "$IMG"; return 1; }
+    chmod 0600 "$IMG"
+  fi
+  mount -t ext4 -o loop,nosuid,nodev,noexec,noatime,errors=remount-ro "$IMG" "$MNT" ||
+    { say "$IMG could not be mounted"; return 1; }
+  chown $OWNER "$MNT" && chmod 0700 "$MNT" || return 1
+  [ "$old" -gt 0 ] && move_old "$old"
+  return 0
+}
+
+# persistent: the folder of before moved into the file system, if it fits
+move_old() {
+  free=$(df -Pk "$MNT" | awk 'NR == 2 { print $4 }')
+  if [ -z "$free" ] || [ "$1" -ge "$free" ]; then
+    say "the persistent storage of before ($OLD, $1 KiB) does not fit in $IMG (${free:-?} KiB free): it stays there, unused"
+    return 0
+  fi
+  if cp -a "$OLD/." "$MNT/" && rm -rf "$OLD"; then
+    say "the persistent storage of before ($1 KiB) moved from $OLD into $IMG"
+  else
+    say "the persistent storage of before could not be moved from $OLD: it stays there, unused"
+  fi
+  return 0
+}
+
+stop() {
+  if mountpoint -q "$MNT"; then
+    umount "$MNT" || { say "$MNT could not be unmounted"; return 1; }
+  fi
+  return 0
+}
+
+case "$ACTION" in
+  start | stop)
+    exec 9>"$LOCK" && flock 9 || exit 1
+    "$ACTION"
+    ;;
+  clear)
+    if in_use; then
+      say "a disc that uses it is open: nothing deleted"
+      exit 2
+    fi
+    systemctl stop "hades-bdj-$STORE.service"
+    exec 9>"$LOCK" && flock 9 || exit 1
+    # a disc opened in between: its start of the store's service waits for this lock, or it is open
+    if in_use; then
+      say "a disc that uses it is open: nothing deleted"
+      exit 2
+    fi
+    stop || exit 1
+    rm -f "$IMG" || exit 1
+    [ -n "$OLD" ] && { rm -rf "$OLD" || exit 1; }
+    say "deleted what discs kept"
+    ;;
+  *)
+    echo "usage: $0 buda|persistent start | stop | clear" >&2
+    exit 64
+    ;;
+esac

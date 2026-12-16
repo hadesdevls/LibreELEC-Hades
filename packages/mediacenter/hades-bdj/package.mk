@@ -3,7 +3,7 @@
 
 # The isolated service for the Java (BD-J) menus of Blu-ray discs: the Java code of a disc runs in
 # hades-bdj@.service, one instance per disc, never in Kodi's process (Kodi runs as root, and Java
-# 24 and later have no security manager). The service's user, its socket, and the folder of the
+# 24 and later have no security manager). The service's user, its socket, and the file system of the
 # discs' persistent storage. The server itself (/usr/lib/hades-bdj/hades-bdj-host) is built with
 # libbluray, the Java runtime (/usr/lib/hades-bdj/jre) by openjdk, the jar by libbluray-bdj.
 #
@@ -16,8 +16,11 @@
 #
 # With BD-Live, what a disc downloads is kept from one time it is played to the next in a file system
 # of its own, 1 GiB at most, that nothing can run from: /storage/.cache/hades-bdlive/buda.img,
-# mounted by hades-bdj-buda.service (as root, before the first disc with BD-Live) with
-# scripts/hades-bdj-buda, which also deletes it for the player's "Delete what BD-Live discs keep".
+# mounted by hades-bdj-buda.service (as root, before the first disc with BD-Live). The persistent
+# storage of every disc (saved games, bookmarks) is one too, of 64 MiB:
+# /storage/.cache/hades-bdj/persistent.img, mounted by hades-bdj-persistent.service, which moves into
+# it the folder it was before. Both with scripts/hades-bdj-store; scripts/hades-bdj-buda is the name by
+# which the player deletes the first ("Delete what BD-Live discs keep").
 
 PKG_NAME="hades-bdj"
 PKG_VERSION="1.0"
@@ -52,7 +55,8 @@ makeinstall_target() {
   # system.d/ and tmpfiles.d/ of this package are installed by the build system
   mkdir -p ${INSTALL}/usr/lib/hades-bdj
     cp -p ${PKG_BUILD}/bdlive/hades-bdlive.jar ${INSTALL}/usr/lib/hades-bdj/
-    install -m 0755 ${PKG_DIR}/scripts/hades-bdj-buda ${INSTALL}/usr/lib/hades-bdj/
+    install -m 0755 ${PKG_DIR}/scripts/hades-bdj-store ${PKG_DIR}/scripts/hades-bdj-buda \
+      ${INSTALL}/usr/lib/hades-bdj/
 }
 
 post_install() {

@@ -15,10 +15,19 @@
 # nothing here: the server applies a seccomp filter of its own before it opens the disc
 # (hades_bdj_sandbox_enter() in libbluray's src/tools), and refuses to run a JVM unless the
 # kernel shows it isolated (bdj_sandbox_check()).
+#
+# The discs' persistent storage (saved games, bookmarks of a disc) is a file system of its own,
+# 64 MiB, that hades-bdj-persistent.service mounts (noexec, nosuid, nodev) before the first instance
+# (/usr/lib/hades-bdj/hades-bdj-store): a disc cannot fill /storage. Where it is not mounted, nothing
+# is kept: the server finds the folder not writable, and libbluray gives the disc a folder in this
+# instance's /tmp instead (PrivateTmp=disconnected: a tmpfs of its own, a tenth of the memory at most
+# and within MemoryMax=), gone when the disc closes.
 
 [Unit]
 Description=Blu-ray Java menus of one disc, isolated
 CollectMode=inactive-or-failed
+Wants=hades-bdj-persistent.service
+After=hades-bdj-persistent.service
 
 [Service]
 ExecStart=/usr/lib/hades-bdj/hades-bdj-host
@@ -69,7 +78,8 @@ TemporaryFileSystem=/storage:ro /flash:ro /var:ro /run:ro /media:ro
 # of /run, systemd's notification socket alone, for READY=1 (the server opens it before its own
 # filter, which then refuses any datagram socket of AF_UNIX, and closes it once ready)
 BindReadOnlyPaths=/run/systemd/notify
-BindPaths=/storage/.cache/hades-bdj/persistent:/var/lib/hades-bdj/persistent
+# the discs' persistent storage, where hades-bdj-persistent.service could mount it (above)
+BindPaths=-/storage/.cache/hades-bdj/store:/var/lib/hades-bdj/persistent
 InaccessiblePaths=-/sys/firmware
 NoExecPaths=/ /tmp -/var/tmp -/dev/shm /var/lib/hades-bdj/persistent
 ExecPaths=/usr
