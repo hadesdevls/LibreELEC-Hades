@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:26:01 +0000
+Subject: [PATCH] [Hades][PlayerInfo] Live bitrate gives the video's only while
+ a video plays
+
+With music, the row Live bitrate of the player information said "Video 0.0 Mb/s  Audio 82 Kb/s": it was
+shown whenever Player.Process(videolivebitrate) was not empty, and it never is, as a bitrate of 0 is
+written "0.0 Mb/s". The row now gives the video's part only with Player.HasVideo (HadesLiveBitrateVar),
+and with music only the audio's; with a video, it shows as before.
+
+Estuary's panel and the pages made from it for every skin (system/hades, made again by
+tools/hades-playerinfo/make-playerinfo.py).
+
+Fixes: 7d7c4f8f61e1 ("estuary: live bitrates and demux queue levels in the player information")
+---
+ addons/skin.estuary/xml/DialogPlayerProcessInfo.xml | 4 ++--
+ addons/skin.estuary/xml/Variables.xml               | 6 ++++++
+ system/hades/DialogHadesPlayerInfo.xml              | 4 ++--
+ system/hades/HadesIncludes.xml                      | 4 ++++
+ 4 files changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index b99c7e8d3d1d3bd11ab194c89309fc7138b51fa8..bf6413e6b59bd4829d70d20baa5db0e2c32a56ca 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -2775,8 +2775,8 @@
+ 					</include>
+ 					<include content="HadesPanelRowWide">
+ 						<param name="name" value="$ADDON[skin.estuary 51676]"/>
+-						<param name="value" value="$INFO[Player.Process(videolivebitrate),$LOCALIZE[291] ]$INFO[Player.Process(audiolivebitrate),  $LOCALIZE[292] ]"/>
+-						<param name="visible" value="!String.IsEmpty(Player.Process(videolivebitrate))"/>
++						<param name="value" value="$VAR[HadesLiveBitrateVar]"/>
++						<param name="visible" value="[Player.HasVideo + !String.IsEmpty(Player.Process(videolivebitrate))] | [!Player.HasVideo + !String.IsEmpty(Player.Process(audiolivebitrate))]"/>
+ 						<param name="font" value="font10"/>
+ 						<param name="width" value="530"/>
+ 						<param name="namewidth" value="240"/>
+diff --git a/addons/skin.estuary/xml/Variables.xml b/addons/skin.estuary/xml/Variables.xml
+index a889682340a17ce620b94055fe2d60c34ebec467..36bc8785465044c449c3ac51ba69229ce57a10c9 100644
+--- a/addons/skin.estuary/xml/Variables.xml
++++ b/addons/skin.estuary/xml/Variables.xml
+@@ -902,6 +902,12 @@
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.video.colorkind),iptpqc2)">$ADDON[skin.estuary 52754]</value>
+ 		<value>$INFO[Window(Home).Property(hades.video.color)]</value>
+ 	</variable>
++	<!-- (Hades: the bitrate read live, the video's only while a video plays: with music the player still
++	     says a video bitrate, of 0) -->
++	<variable name="HadesLiveBitrateVar">
++		<value condition="Player.HasVideo">$INFO[Player.Process(videolivebitrate),$LOCALIZE[291] ]$INFO[Player.Process(audiolivebitrate),  $LOCALIZE[292] ]</value>
++		<value>$INFO[Player.Process(audiolivebitrate),$LOCALIZE[292] ]</value>
++	</variable>
+ 	<!-- (Hades: HDR10 adapted to the display, hades.out.adapt, and the two peaks, hades.out.adaptpeaks) -->
+ 	<variable name="HadesOutAdaptVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.adapt),brighter)">$ADDON[skin.estuary 52282]$INFO[Window(Home).Property(hades.out.adaptpeaks), (, nits)]</value>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index 6700f970600c6ae47b4ef1c9501125794cf53b9c..f3f6b45ba42929096fd71889ab57125acf3a3e9f 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -9473,7 +9473,7 @@
+ 						<orientation>vertical</orientation>
+ 						<itemgap>0</itemgap>
+ 						<usecontrolcoords>true</usecontrolcoords>
+-						<visible>!String.IsEmpty(Player.Process(videolivebitrate))</visible>
++						<visible>[Player.HasVideo + !String.IsEmpty(Player.Process(videolivebitrate))] | [!Player.HasVideo + !String.IsEmpty(Player.Process(audiolivebitrate))]</visible>
+ 						<control type="group">
+ 							<left>0</left>
+ 							<top>0</top>
+@@ -9503,7 +9503,7 @@
+ 							<align>right</align>
+ 							<font>font10</font>
+ 							<textcolor>FFEEF1F6</textcolor>
+-							<label>$INFO[Player.Process(videolivebitrate),$LOCALIZE[291] ]$INFO[Player.Process(audiolivebitrate),  $LOCALIZE[292] ]</label>
++							<label>$VAR[HadesLiveBitrateVar]</label>
+ 						</control>
+ 						<control type="image">
+ 							<left>0</left>
+diff --git a/system/hades/HadesIncludes.xml b/system/hades/HadesIncludes.xml
+index c2827f408437f39fcc52d3f9515d8428aa8f9955..c00732014603f202040a4f4b3a053a7b564831ad 100644
+--- a/system/hades/HadesIncludes.xml
++++ b/system/hades/HadesIncludes.xml
+@@ -221,6 +221,10 @@
+ 		<value condition="!String.IsEmpty(Window(Home).Property(hades.audio.srcbits))">$INFO[Window(Home).Property(hades.audio.srcbits),, bits]$INFO[Window(Home).Property(hades.audio.srcrate),$COMMA , kHz]</value>
+ 		<value>$INFO[Window(Home).Property(hades.audio.srcrate),, kHz]</value>
+ 	</variable>
++	<variable name="HadesLiveBitrateVar">
++		<value condition="Player.HasVideo">$INFO[Player.Process(videolivebitrate),$LOCALIZE[291] ]$INFO[Player.Process(audiolivebitrate),  $LOCALIZE[292] ]</value>
++		<value>$INFO[Player.Process(audiolivebitrate),$LOCALIZE[292] ]</value>
++	</variable>
+ 	<variable name="HadesOutAdaptVar">
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.adapt),brighter)">$ADDON[skin.estuary 52282]$INFO[Window(Home).Property(hades.out.adaptpeaks), (, nits)]</value>
+ 		<value condition="String.IsEqual(Window(Home).Property(hades.out.adapt),always)">$ADDON[skin.estuary 52283]$INFO[Window(Home).Property(hades.out.adaptpeaks), (, nits)]</value>
