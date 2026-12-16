@@ -1,0 +1,54 @@
+From b44e7f04fa21e92e86715fa6e336015ca87b8a3c Mon Sep 17 00:00:00 2001
+From: Andrew Hamilton <adhamilt@gmail.com>
+Date: Sat, 31 Oct 2026 21:51:49 -0500
+Subject: [PATCH] kern/misc: Do not read past n bytes in grub_strndup()
+
+grub_strndup() called grub_strlen() on the whole source string and only
+then limited the length to n. Callers pass buffers that need not be
+NUL-terminated within n bytes, such as fixed-size on-disk labels, PE
+section names and length-delimited DHCP options, so the grub_strlen()
+call could read past the end of the buffer, e.g.:
+
+    READ of size 1 ... in grub_strlen grub-core/kern/misc.c
+        #1 ... in grub_strndup grub-core/kern/misc.c
+        #2 ... in grub_net_configure_by_dhcp_ack grub-core/net/bootp.c
+
+Look for the terminator with grub_memchr() within the first n bytes
+instead, matching POSIX strndup(). The result is unchanged for every
+input, min(strlen(s), n) bytes, so no caller is affected other than no
+longer reading beyond n bytes. This also avoids scanning the rest of a
+long string when only a short prefix is copied.
+
+Assisted-by: Claude:Opus-5.5
+
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Leo Sandoval <lsandova@redhat.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/345>
+(cherry picked from commit b44e7f04fa21e92e86715fa6e336015ca87b8a3c)
+---
+ grub-core/kern/misc.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/grub-core/kern/misc.c b/grub-core/kern/misc.c
+--- a/grub-core/kern/misc.c
++++ b/grub-core/kern/misc.c
+@@ -668,12 +668,16 @@ grub_strdup (const char *s)
+ char *
+ grub_strndup (const char *s, grub_size_t n)
+ {
++  const char *end;
+   grub_size_t len;
+   char *p;
+ 
+-  len = grub_strlen (s);
+-  if (len > n)
+-    len = n;
++  /*
++   * Do not read beyond n bytes: s need not be NUL-terminated within them,
++   * e.g. a fixed-size on-disk label or a length-delimited protocol field.
++   */
++  end = grub_memchr (s, '\0', n);
++  len = end ? (grub_size_t) (end - s) : n;
+   p = (char *) grub_malloc (len + 1);
+   if (! p)
+     return 0;

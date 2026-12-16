@@ -1,0 +1,73 @@
+From d68203a5fd4742ef11231f452cee8e4925b92121 Mon Sep 17 00:00:00 2001
+From: Fabrice Derepas <fabrice.derepas@canonical.com>
+Date: Mon, 10 Aug 2026 21:29:36 +0000
+Subject: [PATCH] fs/ext2: Clamp the extent-index walk in grub_ext4_find_leaf()
+
+grub_ext4_find_leaf() walks the extent-tree index array using
+ext_block->entries directly as the loop bound.  That field is the raw
+on-disk eh_entries value (0-65535) and nothing relates it to the size of
+the buffer index[] points into, so a crafted ext4 filesystem drives the
+loop past the end of the allocation.
+
+Two buffers reach the loop: the inline in-inode header, which holds four
+index entries after the 12-byte header, and an external extent block of
+EXT2_BLOCK_SIZE bytes, which holds 84 at the 1024-byte minimum.
+
+The sibling extent-leaf walk in grub_ext2_read_block() already clamps the
+same on-disk count via max_inline_ext / max_external_ext, added in
+7e2f750f0a ("fs/ext2: Fix out-of-bounds read for inline extents").  The
+index walk was left unclamped.  Apply the equivalent grub_min() clamp,
+selecting the inline or external capacity on the same basis.
+
+For a well-formed extent tree entries never exceeds the capacity, so the
+clamp is a no-op and behaviour is unchanged.  Reproduced the read with an
+AddressSanitizer build of grub-fstest against a crafted image; the clamp
+stops it, and reads of valid ext2/3/4 images are byte-for-byte identical
+before and after.
+
+Signed-off-by: Fabrice Derepas <fabrice.derepas@canonical.com>
+[AH: Addressed review comments: converted some tabs to spaces]
+Signed-off-by: Andrew Hamilton <adhamilt@gmail.com>
+Reviewed-by: Khalid Ali <khaliidcaliy@gmail.com>
+Reviewed-by: Sudhakar Kuppusamy <sudhakar@linux.ibm.com>
+Part-of: <https://gitlab.freedesktop.org/gnu-grub/grub/-/merge_requests/386>
+(cherry picked from commit d68203a5fd4742ef11231f452cee8e4925b92121)
+---
+ grub-core/fs/ext2.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/grub-core/fs/ext2.c b/grub-core/fs/ext2.c
+--- a/grub-core/fs/ext2.c
++++ b/grub-core/fs/ext2.c
+@@ -435,6 +435,7 @@ grub_ext4_find_leaf (struct grub_ext2_data *data,
+     {
+       int i;
+       grub_disk_addr_t block;
++      grub_uint16_t nidx;
+ 
+       index = (struct grub_ext4_extent_idx *) (ext_block + 1);
+ 
+@@ -447,7 +448,22 @@ grub_ext4_find_leaf (struct grub_ext2_data *data,
+           return GRUB_ERR_NONE;
+         }
+ 
+-      for (i = 0; i < grub_le_to_cpu16 (ext_block->entries); i++)
++      /*
++       * Clamp the on-disk entry count to the number of extent-index entries
++       * that actually fit in the buffer index[] points into, mirroring the
++       * leaf-array clamp in grub_ext2_read_block().  The first iteration
++       * walks the inline extent area inside the inode (buf == NULL); later
++       * iterations walk an external extent block of EXT2_BLOCK_SIZE bytes.
++       * Without this, the attacker-controlled ext_block->entries drives the
++       * loop past the buffer (out-of-bounds read).
++       */
++      if (buf == NULL)
++        nidx = sizeof (((struct grub_ext2_inode *) 0)->blocks) / sizeof (*index) - 1;
++      else
++        nidx = EXT2_BLOCK_SIZE (data) / sizeof (*index) - 1;
++      nidx = grub_min (grub_le_to_cpu16 (ext_block->entries), nidx);
++
++      for (i = 0; i < nidx; i++)
+         {
+           if (fileblock < grub_le_to_cpu32(index[i].block))
+             break;
