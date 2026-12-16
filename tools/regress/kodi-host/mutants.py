@@ -707,8 +707,8 @@ MUTANTS = [
     # ---- the fixes of 1.0 RC4: the render, the connector, the lists kept, the audio outputs
     # (before: what the render composed was read before its errors made it a failed one)
     m('render-reason-before-errors-before', 'tools/dvbridge/dvbridge_render.c',
-      [('    r->ready = r->ready && clean;\n    r->ll_curve_drawn = r->ready && mask.low_latency && r->ll_curve_tried;\n',
-        '    const bool errors_clean = clean;\n    r->ll_curve_drawn = r->ready && mask.low_latency && r->ll_curve_tried;\n'),
+      [('    r->ready = r->ready && clean;\n    r->upscaled = r->upscale_tried && r->ready;\n',
+        '    const bool errors_clean = clean;\n    r->upscaled = r->upscale_tried && r->ready;\n'),
        ('                                 : DVBRIDGE_COMPOSED_RESHAPING;\n    r->early_mask = mask.early_mask;',
         '                                 : DVBRIDGE_COMPOSED_RESHAPING;\n    r->ready = r->ready && errors_clean;\n'
         '    r->early_mask = mask.early_mask;')], {'render_refused': 5}),
