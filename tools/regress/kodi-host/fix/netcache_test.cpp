@@ -24,9 +24,9 @@
  *   to that. It reads up to 8 s ahead of the clock of playback, starts and
  *   goes on after a stall once every track is 3 s ahead, and gives the cache the rate of the file plus 10 %
  *   (CACHE_SETRATE), its abort flag (READ_ABORT) and its wait (READ_WAIT), and asks it for its status every 100 ms.
- * - The scenarios of one reader (one place, the user's seeks, the probes of a demuxer) end with the cache settled
- *   (the player paused and the source silent for 300 ms) before each seek of the user and at the end: their reads
- *   and seeks of the source are then the same from run to run.
+ * - The scenarios of one reader (one place, the user's seeks, the probes of a demuxer), and many-http-inter-256, end
+ *   with the cache settled (the player paused and the source silent for 300 ms) before each seek of the user and at
+ *   the end: their reads and seeks of the source are then the same from run to run.
  * Prints the scenario's numbers, the seeks of the source with the reads after each and when (SEGMENT), the lines of the log of
  * LOGINFO and above, and DATA ok or bad. netcache_check.py runs them and judges them.
  */
@@ -1057,7 +1057,10 @@ std::vector<Scenario> Scenarios()
   s.push_back({"one-http-mkvopen-quick", true, 64, true, Tracks(inter, false), 60, false, mkvopen(true), 240});
   s.push_back({"one-http-tsseek-quick", true, 64, true, Tracks(inter, false), 60, false, tsseek(true), 240});
   // several places read by turns
-  s.push_back({"many-http-inter-256", true, 256, true, Tracks(inter, false), 60, false, play25, 150});
+  // (two tracks read together in one place: the turns never begin, and its reads are compared with GOLDEN, so it
+  // ends settled, as the scenarios of one reader; closed while it plays, the last read of the cache thread falls on
+  // either side of the close, from run to run)
+  s.push_back({"many-http-inter-256", true, 256, true, Tracks(inter, false), 60, false, {play(25), settle}, 150});
   s.push_back({"many-http-lag5-256", true, 256, true, Tracks(lag5, false), 60, false, play25, 150});
   s.push_back({"many-http-lag5-64", true, 64, true, Tracks(lag5, false), 60, false, play25, 150});
   s.push_back({"many-http-3reg-256", true, 256, true, Tracks(reg3lags, true), 60, false, play25, 150});

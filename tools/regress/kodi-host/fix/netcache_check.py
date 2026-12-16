@@ -60,7 +60,7 @@ GOLDEN = {
         (0, 1, 546, 71565312), (187659409, 1, 64, 8388608), (71565312, 0, 0, 0), (71565312, 0, 0, 0),
         (71565312, 0, 0, 0), (71565312, 0, 0, 0), (98127443, 1, 494, 64749568),
     ],
-    'many-http-inter-256': [(0, 1, 1479, 193855488)],
+    'many-http-inter-256': [(0, 1, 1496, 196048017)],
     'one-http-linear-ff': [(0, 1, 749, 98127443)],
     'one-smb-linear-ff': [(0, 1, 749, 98127443)],
     'one-http-seeks-64-ff': [
@@ -76,13 +76,14 @@ GOLDEN = {
     'many-http-inter-256-ff': [(0, 1, 1496, 196048017)],
 }
 
-# The most each may take (wall: seconds to play 25 s from the opening; start: seconds before playback; stalls;
-# requests: HTTP requests or SMB reads; link: bytes the source sent; thrown: bytes it sent that were never read, on a
-# request left; seeks: seeks of the source). The cache as before gave (wall, start, stalls, requests, link, thrown):
-# inter-256 25.86, 0.839, 0, 1, 194.8 MB, 0.9 MB; lag5-256 26.89, 1.872, 0, 15, 240.7 MB, 1.0 MB; lag5-64 26.89,
-# 1.872, 0, 17, 248.5 MB, 2.1 MB; 3reg-256 39.49, 8.205, 1, 524, 455.1 MB, 170.0 MB; smb-3reg-256 45.90, 7.301, 3,
-# 1492, 195.4 MB; 3reg-64 33.26, 8.236, 0, 560, 415.5 MB, 181.7 MB; 3reg-2048 41.23, 8.226, 1, 668, 515.2 MB,
-# 216.4 MB; regions-256 29.23, 4.211, 0, 88, 238.1 MB, 29.2 MB; smb-regions-256 39.86, 5.910, 2, 1294, 169.4 MB.
+# The most each may take (wall: seconds to play 25 s from the opening, and to settle where it ends settled; start:
+# seconds before playback; stalls; requests: HTTP requests or SMB reads; link: bytes the source sent; thrown: bytes it
+# sent that were never read, on a request left; seeks: seeks of the source). The cache as before gave (wall, start,
+# stalls, requests, link, thrown): inter-256 27.03, 0.839, 0, 1, 196.0 MB, 0 (it ends settled, and its wall with it);
+# lag5-256 26.89, 1.872, 0, 15, 240.7 MB, 1.0 MB; lag5-64 26.89, 1.872, 0, 17, 248.5 MB, 2.1 MB; 3reg-256 39.49, 8.205,
+# 1, 524, 455.1 MB, 170.0 MB; smb-3reg-256 45.90, 7.301, 3, 1492, 195.4 MB; 3reg-64 33.26, 8.236, 0, 560, 415.5 MB,
+# 181.7 MB; 3reg-2048 41.23, 8.226, 1, 668, 515.2 MB, 216.4 MB; regions-256 29.23, 4.211, 0, 88, 238.1 MB, 29.2 MB;
+# smb-regions-256 39.86, 5.910, 2, 1294, 169.4 MB.
 # With FFmpeg's buffer (-ff): inter-256 25.86, 0.835, 0, 1, 196.0 MB, 0; lag5-256 26.87, 1.843, 0, 15, 238.1 MB,
 # 1.0 MB; 3reg-256 27.17, 2.137, 0, 15, 292.5 MB, 1.0 MB; smb-3reg-256 40.29, 6.163, 2, 1309, 171.4 MB; 3reg-64
 # 27.22, 2.158, 0, 245, 335.7 MB, 78.1 MB. The turns that follow such a reader as one that uses all it takes
@@ -102,7 +103,7 @@ LIMITS = {
     'one-http-mkvopen-quick': {'requests': 4, 'seeks': 6, 'link': 73.8 * MB + 2 * 131072},
     'one-http-tsseek-quick': {'requests': 3, 'seeks': 6, 'link': 146.6 * MB + 2 * 131072},
     'one-http-pingpong-quick-ff': {'requests': 4, 'seeks': 8, 'link': 140.65 * MB + 2 * 131072},
-    'many-http-inter-256': {'wall': 26.0, 'start': 0.9, 'stalls': 0, 'requests': 1, 'link': 194.8 * MB},
+    'many-http-inter-256': {'wall': 27.15, 'start': 0.9, 'stalls': 0, 'requests': 1, 'link': 196.1 * MB},
     'many-http-lag5-256': {'wall': 26.95, 'start': 1.9, 'stalls': 0, 'requests': 5, 'link': 215 * MB,
                            'thrown': 1.1 * MB},
     'many-http-lag5-64': {'wall': 26.95, 'start': 1.9, 'stalls': 0, 'requests': 6, 'link': 200 * MB,
