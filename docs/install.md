@@ -74,7 +74,7 @@ If your PC keeps Secure Boot on, as many Windows 11 PCs do, tick **Start with Se
 - On the first start the PC shows a blue screen once: choose **Enroll MOK**, **Continue**, **Yes**, type the 4-digit code that the installer showed, and **Reboot**. Updates do not ask for it again.
 - From then on LibreELEC Hades starts with Secure Boot on, and the kernel loads only signed drivers. An update made inside LibreELEC Hades is signed in memory on the PC itself.
 - It starts through shim and MokManager of Debian 13, signed by Microsoft. It never changes the Secure Boot keys of your PC, its boot order or Windows.
-- A drive that this PC cannot tell is its own (one it has not started before, one whose storage was made again, or a copy) starts only after Enter or the power button at the computer, within 30 seconds, once the screen has said which disk it is.
+- A drive that this PC cannot tell is its own (one it has not started before, one whose storage was made again, or a copy) starts only after Enter or the power button at the computer, within 30 seconds, once the screen has said which disk it is. A PC whose firmware keeps no list yet takes the first drive that it starts as its own, without the question.
 - On a PC whose key was made by a LibreELEC Hades before 2.0, *Settings > LibreELEC > System > Seal > Secure Boot key* offers to replace it ([Extras](features.md#a-new-secure-boot-key)).
 
 Good to know before you choose it:
