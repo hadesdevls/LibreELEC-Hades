@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:32:43 +0000
+Subject: [PATCH] [Hades][DVBridge] Frames of graphics alone in Dolby Vision
+ Low-Latency
+
+A frame of graphics alone (the menus in Dolby Vision) was made only for
+the Standard mode, where the TV maps the picture: the bridge refused it
+with Low-Latency (dvbridge_render_graphics(), and
+CDVBridgeGLES::PrepareGraphics() before it).
+
+With Low-Latency the display maps nothing and shows the picture as it is
+sent, with no metadata. Now:
+
+- dvbridge_render_graphics() makes such a frame without metadata: the
+  transport picture is made black for the GUI to be drawn into, as in
+  Standard, and metadata given for it are refused (fail closed).
+- dvbridge_render_pack() packs it as a picture of Low-Latency is, through
+  the same packing without metadata (dvbridge_gl_pack_no_metadata()), and
+  dvbridge_render_commit() takes it as shown with nothing to commit, as a
+  frame of HDR over the tunnel.
+- CDVBridgeGLES::PrepareGraphics() makes no metadata in Low-Latency. An
+  SDR video under the GUI expanded to HDR (videoscreen.hadesdvsdrexpand)
+  goes up to the peak of the display's Low-Latency target, the mapping's
+  (dvbridge_graphics_pq_code()), instead of the peak of its Standard
+  block; the curve never goes past it.
+
+The GUI of such a frame is, byte for byte, the GUI over a video in
+Low-Latency: the same composite and the same packing.
+
+What changes for users: nothing by itself; the menus use it in
+Low-Latency (next change). Frames in Standard are made as before, byte for
+byte.
+
+How it was checked: tools/regress/dvbridge, stage menus
+(dvmenus_render_test.c: a frame of the menus in Low-Latency, drawn with
+Kodi's composite shader of the tree and packed, is the picture alone, byte
+for byte what the packing without metadata makes of it, with every patch
+within one code of the exact conversion, committed, and metadata given for
+it refused; the frame in Standard as before; with mutants that must fail);
+every changed unit and every unit that includes a changed header compiles
+with the flags of the build.
+---
+ tools/dvbridge/dvbridge_graphics.c            |  5 +++
+ tools/dvbridge/dvbridge_graphics.h            |  4 +++
+ tools/dvbridge/dvbridge_render.c              | 18 +++++++---
+ tools/dvbridge/dvbridge_render.h              |  8 +++--
+ .../VideoRenderers/DVBridgeGLES.cpp           | 33 ++++++++++++-------
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  9 ++++-
+ 6 files changed, 57 insertions(+), 20 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_graphics.c b/tools/dvbridge/dvbridge_graphics.c
+index 7f7501e64d74777a32efb435ca0b3b6a51134b4f..f6f91ab1b881920987e213848177a83e35a1e888 100644
+--- a/tools/dvbridge/dvbridge_graphics.c
++++ b/tools/dvbridge/dvbridge_graphics.c
+@@ -61,6 +61,11 @@ bool dvbridge_graphics_range_of(double white_nits, struct dvbridge_graphics_rang
+     return true;
+ }
+ 
++unsigned dvbridge_graphics_pq_code(double nits)
++{
++    return code12(pq_from_linear((isfinite(nits) ? nits : 0) / 10000));
++}
++
+ bool dvbridge_graphics_range_expanded(double white_nits, bool midtones, unsigned peak_pq,
+                                       struct dvbridge_graphics_range *range, const char **why)
+ {
+diff --git a/tools/dvbridge/dvbridge_graphics.h b/tools/dvbridge/dvbridge_graphics.h
+index 5494ba9ef6952ee117bfecf25c5dec50f8371a70..02371eaf3af2093d4a7f96bcb6161bac9e66b779 100644
+--- a/tools/dvbridge/dvbridge_graphics.h
++++ b/tools/dvbridge/dvbridge_graphics.h
+@@ -70,6 +70,10 @@ AVDOVIMetadata *dvbridge_graphics_metadata(double white_nits, bool scene_refresh
+ bool dvbridge_graphics_range_expanded(double white_nits, bool midtones, unsigned peak_pq,
+                                       struct dvbridge_graphics_range *range, const char **why);
+ 
++/* Hades: the 12-bit PQ code of a luminance (cd/m2, within 0 to 10000), as the codes of a range are made: the peak of
++ * the display that an SDR video under the GUI is expanded to in Dolby Vision Low-Latency (the peak of its target) */
++unsigned dvbridge_graphics_pq_code(double nits);
++
+ /* ... the metadata of a range of dvbridge_graphics_range_of() or dvbridge_graphics_range_expanded() for that white
+  * (dvbridge_graphics_metadata() is this with the range of dvbridge_graphics_range_of()) */
+ AVDOVIMetadata *dvbridge_graphics_metadata_of(const struct dvbridge_graphics_range *range, double white_nits,
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 1382e0cae87318a7078972560effe3fea5d3c453..59edd5d880673fe1b7243c68784044eb3594279c 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -3993,6 +3993,10 @@ bool dvbridge_render_commit(struct dvbridge_renderer *r)
+     /* Hades: a frame of HDR over the tunnel has no metadata to commit: it is shown or not */
+     if (r && r->tunnel_frame)
+         return r->ready;
++    /* ... nor a frame of graphics alone in Low-Latency (dvbridge_render_graphics()): the one frame of
++     * Low-Latency that no metadata are behind */
++    if (r && r->low_latency && !r->pending)
++        return r->ready;
+     return r && r->ready && r->pending && dvbridge_commit(r->context, r->pending);
+ }
+ 
+@@ -4886,7 +4890,8 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+         const unsigned picture = pl_opengl_unwrap(r->gpu, r->rgb, NULL, NULL, NULL);
+         return picture && dvbridge_gl_pack_no_metadata(packer, picture, framebuffer, width, height, flip);
+     }
+-    if (!r || !r->ready || r->packed || !r->pending)
++    /* (Hades: a frame of graphics alone in Low-Latency has no metadata, dvbridge_render_graphics()) */
++    if (!r || !r->ready || r->packed || (!r->pending && !r->low_latency))
+         return false;
+     const unsigned rgb = pl_opengl_unwrap(r->gpu, r->rgb, NULL, NULL, NULL);
+     if (!rgb)
+@@ -4987,14 +4992,17 @@ bool dvbridge_render_graphics(struct dvbridge_renderer *r, const void *metadata,
+     r->source_why = NULL;
+     r->composed = DVBRIDGE_COMPOSED_NONE;
+     r->base_refused = DVBRIDGE_BASE_PQ;
+-    if (!r->rgb || r->low_latency || !metadata || !bytes || !isfinite(pts))
++    /* Hades: with Low-Latency, no metadata: the frame is the picture alone, packed as a picture of
++     * Low-Latency is (dvbridge_render_pack()); metadata given for it are refused (fail closed) */
++    if (!r->rgb || !isfinite(pts) || (r->low_latency ? metadata || bytes : !metadata || !bytes))
+         return false;
+     const struct dvbridge_geometry whole = {.source_width = 3840, .source_height = 2160,
+                                             .width = 3840, .height = 2160};
+     r->geometry = whole;
+-    r->pending = dvbridge_prepare_why(r->serializer ? r->serializer : r->context, metadata, bytes, pts,
+-                                      whole, false, false, &r->refused);
+-    if (!r->pending)
++    r->pending = r->low_latency ? NULL
++                                : dvbridge_prepare_why(r->serializer ? r->serializer : r->context, metadata,
++                                                       bytes, pts, whole, false, false, &r->refused);
++    if (!r->pending && !r->low_latency)
+         return false;
+     dvbridge_gl_drain_errors();
+     struct dvbridge_gl_state state;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index ebe75b8f8de0a481044333070e32171e04b812bc..b6b5b98aa2cfcf9d5ec3cd31e43edb80b76b14b9 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -912,9 +912,11 @@ bool dvbridge_render_pack(struct dvbridge_renderer *renderer, struct dvbridge_gl
+  * over) for the caller to draw the GUI into (dvbridge_render_texture()), and the frame is made with metadata,
+  * dvbridge_graphics_metadata()'s, over the whole raster, in the converted transport (BT.2020 YCbCr): then
+  * dvbridge_render_pack(), and dvbridge_render_commit() once it is shown, as for a picture. pts: its time in the
+- * units of the pictures' (a frame that follows on from the one before keeps the scene). Not with Low-Latency,
+- * which sends no metadata and a picture mapped to the display. false: nothing is prepared (why, where the
+- * metadata could not be made: dvbridge_render_refused()). The GL state is put back. */
++ * units of the pictures' (a frame that follows on from the one before keeps the scene). Hades: with Low-Latency,
++ * which sends no metadata and a picture that the display shows as it is sent, no metadata are given (NULL, 0;
++ * any given are refused): the frame is the picture alone, packed as a picture of Low-Latency is, with no
++ * metadata in the chroma, and committed once shown with nothing to commit. false: nothing is prepared (why,
++ * where the metadata could not be made: dvbridge_render_refused()). The GL state is put back. */
+ #define DVBRIDGE_RENDER_GRAPHICS 1
+ bool dvbridge_render_graphics(struct dvbridge_renderer *renderer, const void *metadata, size_t bytes,
+                               double pts);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 815d9272942213b5607a923323c9ea52e8231c6e..73eecca7df5a76f8ca32ae77574ab51dcce6af74 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1939,38 +1939,49 @@ bool CDVBridgeGLES::PrepareGraphics(int whitePercent, bool newScene, int expand)
+   m_direct = false;
+   m_pendingInfo = 0;
+   m_pendingDetail = {};
+-  if (!m_renderer || m_lowLatencyOn)
++  if (!m_renderer)
+     return Fail("graphics-unavailable");
+   SamplePasses();
+   Cm40Video(0, true);
++  // Hades: with Low-Latency, no metadata: the GUI as it is drawn, which the display shows as it is sent; an SDR
++  // video under it expanded to HDR goes up to the peak of the display's Low-Latency target (the mapping's), not to
++  // that of UseContentMapping()
++  const unsigned int peak =
++      m_lowLatencyOn ? dvbridge_graphics_pq_code(m_lowLatency.peak) : m_cm40PeakPq;
+   // the metadata of this white (dvbridge_graphics_metadata()), made again only when it changes; the first frame
+   // of a white starts a scene. Hades: with an SDR video under the GUI expanded to HDR, those of the expanded
+   // picture (dvbridge_graphics_range_expanded()), with the display's peak of UseContentMapping()
+-  if (!m_graphics || m_graphicsWhite != whitePercent || m_graphicsScene != newScene ||
+-      m_graphicsExpand != expand || m_graphicsPeak != m_cm40PeakPq)
++  if (!m_graphicsMade || m_graphicsWhite != whitePercent || m_graphicsScene != newScene ||
++      m_graphicsExpand != expand || m_graphicsPeak != peak || m_graphicsLowLatency != m_lowLatencyOn)
+   {
+     av_free(m_graphics);
+     m_graphics = nullptr;
+     const double white = 203.0 * whitePercent / 100.0;
+     dvbridge_graphics_range range{};
+     m_graphicsWhy = nullptr;
+-    if (expand ? dvbridge_graphics_range_expanded(white, expand == DVBRIDGE_BRIGHTER_MIDTONES, m_cm40PeakPq,
+-                                                  &range, &m_graphicsWhy)
+-               : dvbridge_graphics_range_of(white, &range))
++    const bool ranged =
++        expand ? dvbridge_graphics_range_expanded(white, expand == DVBRIDGE_BRIGHTER_MIDTONES, peak, &range,
++                                                  &m_graphicsWhy)
++               : dvbridge_graphics_range_of(white, &range);
++    if (ranged && !m_lowLatencyOn)
+       m_graphics = dvbridge_graphics_metadata_of(&range, white, newScene, &m_graphicsSize);
+-    m_graphicsRange = m_graphics ? range : dvbridge_graphics_range{};
+-    m_graphicsWhite = m_graphics ? whitePercent : 0;
++    m_graphicsMade = ranged && (m_lowLatencyOn || m_graphics);
++    m_graphicsRange = m_graphicsMade ? range : dvbridge_graphics_range{};
++    m_graphicsWhite = m_graphicsMade ? whitePercent : 0;
+     m_graphicsScene = newScene;
+     m_graphicsExpand = expand;
+-    m_graphicsPeak = m_cm40PeakPq;
+-    if (!m_graphics)
++    m_graphicsPeak = peak;
++    m_graphicsLowLatency = m_lowLatencyOn;
++    if (!m_graphicsMade)
+       return Fail("graphics-metadata");
+   }
+   // The frames of the menus follow on from one another (a millisecond apart: the scene goes on, with the same
+   // metadata id); their times are their own, and a video's that follow are another stream's.
+   m_graphicsPts += 1000.0;
+   dvbridge_render_set_frame_period(m_renderer, 0);
+-  m_prepared = dvbridge_render_graphics(m_renderer, m_graphics, m_graphicsSize, m_graphicsPts);
++  m_prepared = m_lowLatencyOn
++                   ? dvbridge_render_graphics(m_renderer, nullptr, 0, m_graphicsPts)
++                   : dvbridge_render_graphics(m_renderer, m_graphics, m_graphicsSize, m_graphicsPts);
+   if (!m_prepared)
+   {
+     if (const char* why = dvbridge_render_refused(m_renderer))
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 29340b0d2a5edeb8bf5c52aec4ab3d4bffe2a81f..a8721a02f4b561d6953b5e3be64486ff4cbdba5c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -108,6 +108,11 @@ public:
+    *        with the display's peak of UseContentMapping(), and the metadata describe that picture; 0 none.
+    *        GraphicsRangeInUse() says what was taken: the caller expands the video by that curve, and only where
+    *        its top is not 0.
++   *
++   * Hades: with Low-Latency (SetLowLatency()), which sends no metadata, the frame is the GUI as it is drawn,
++   * packed as a picture of Low-Latency is (dvbridge_render_graphics() without metadata): the display shows it
++   * as it is sent. An SDR video under it is expanded to the peak of the display's Low-Latency target, the
++   * mapping's, instead of that of UseContentMapping(); the range says so the same way.
+    */
+   bool PrepareGraphics(int whitePercent, bool newScene, int expand = 0);
+   //! ... what the metadata of the last frame of graphics prepared say (for the log; the curve of an SDR video
+@@ -897,9 +902,11 @@ private:
+   unsigned int m_plainMapped = 0; //!< Hades: pictures not reconstructed, mapped (PreparePlain())
+   unsigned int m_plainFailed = 0; //!< ... that could not be
+   //! Hades: the metadata of the frames of graphics (PrepareGraphics()): their white, whether they start a
+-  //! scene, and the time of the last frame
++  //! scene, and the time of the last frame; whether they are made, and for Low-Latency (no metadata then)
+   AVDOVIMetadata* m_graphics = nullptr;
+   size_t m_graphicsSize = 0;
++  bool m_graphicsMade = false;
++  bool m_graphicsLowLatency = false;
+   int m_graphicsWhite = 0;
+   bool m_graphicsScene = false;
+   //! ... the expansion of an SDR video under the GUI that they were made for, with the display's peak, what they
