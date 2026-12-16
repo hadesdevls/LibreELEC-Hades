@@ -8,11 +8,13 @@
 #       every dynamic executable is position-independent (PIE: ET_DYN with an interpreter), and every dynamic executable
 #       and shared library binds its symbols at load with its relocated data read-only (full RELRO: DT_BIND_NOW,
 #       DF_BIND_NOW or DF_1_NOW, and PT_GNU_RELRO)
-#   harden_check.py loader <system tree> <res-d> <res-r> <exceptions.tsv> [<mutant executable>...]
+#   harden_check.py loader <system tree> <res-d> <res-r> <exceptions.tsv> [<traced path>=<ELF file>...]
 #       what the image's loader said of each file (run-harden.sh: "undefined symbol" lines binding data only, as ldd -d,
 #       and binding everything at load, as ldd -r): no executable leaves a symbol unresolved or a library unfound when
 #       everything is bound at load; a module may leave symbols to the program that loads it only where some ELF of the
-#       tree defines them. The mutant executables (not in the tree) must be found doing so.
+#       tree defines them: those it leaves only when everything is bound, or, for one bound at load by its own flag
+#       (which the loader binds at load in both traces), every one it leaves. The mutants (not in the tree, each read
+#       from its own file for what it is) must be found doing so.
 #   harden_check.py census <system tree>
 #       what each dynamic ELF is: path, kind, pie, now, relro
 #
@@ -172,23 +174,30 @@ def read_res(path):
 
 def cmd_loader(root, res_d, res_r, exc_file, mutants):
     exc = load_exceptions(exc_file)
-    kinds, defined = {}, set()
+    kinds, nows, defined = {}, {}, set()
     for rel, e in walk(root, True):
         kinds['/' + rel] = e['kind']
+        nows['/' + rel] = e['now']
         defined |= e['defs']
+    n_exe = sum(1 for k in kinds.values() if k == 'executable')
+    found = {}
+    for m in mutants:
+        path, sep, f = m.partition('=')
+        e = read_elf(f) if sep and os.path.isfile(f) else None
+        if not e:
+            raise SystemExit('FAIL mutant %s: not <traced path>=<ELF file>' % m)
+        kinds[path], nows[path], found[path] = e['kind'], e['now'], False
     und_d, _ = read_res(res_d)
     und_r, nf_r = read_res(res_r)
     fails = 0
-    found = {m: False for m in mutants}
-    n_exe = sum(1 for k in kinds.values() if k == 'executable')
     hosted = ex = 0
     for path in sorted(set(und_r) | set(nf_r)):
-        kind = 'executable' if path in mutants else kinds.get(path)
-        only_now = und_r.get(path, set()) - und_d.get(path, set())
+        kind = kinds.get(path)
         if kind == 'executable':
             if und_r.get(path) or nf_r.get(path):
-                if path in mutants:
+                if path in found:
                     found[path] = True
+                    print('mutant %s: found (executable, bound at load: %d undefined)' % (path, len(und_r.get(path, ()))))
                     continue
                 if exempt(exc, path.lstrip('/'), 'loader'):
                     ex += 1
@@ -200,10 +209,20 @@ def cmd_loader(root, res_d, res_r, exc_file, mutants):
         elif kind == 'library':
             # (a library that another one finds only by the path of the program that loads it, as the JRE's find
             # libjvm.so, is "not found" traced alone, bound at load or not: that is not looked at here)
-            nowhere = sorted(s for s in only_now if s not in defined)
+            # One bound at load by its own flag is bound at load binding data only too: all it leaves counts.
+            if nows.get(path):
+                left = und_r.get(path, set())
+            else:
+                left = und_r.get(path, set()) - und_d.get(path, set())
+            nowhere = sorted(s for s in left if s not in defined)
             if not nowhere:
-                if only_now:
+                if left:
                     hosted += 1
+                continue
+            if path in found:
+                found[path] = True
+                print('mutant %s: found (library%s: %d symbols defined by no ELF of the tree: %s)'
+                      % (path, ', bound at load by its own flag' if nows[path] else '', len(nowhere), ' '.join(nowhere[:3])))
                 continue
             if exempt(exc, path.lstrip('/'), 'loader'):
                 ex += 1
@@ -232,7 +251,8 @@ def main():
         return cmd_elf(a[1], a[2])
     if len(a) >= 5 and a[0] == 'loader':
         return cmd_loader(a[1], a[2], a[3], a[4], a[5:])
-    print('usage: harden_check.py elf <tree> <exceptions> | loader <tree> <res-d> <res-r> <exceptions> [<mutant>...] '
+    print('usage: harden_check.py elf <tree> <exceptions> | loader <tree> <res-d> <res-r> <exceptions> '
+          '[<traced path>=<ELF file>...] '
           '| census <tree>')
     return 2
 

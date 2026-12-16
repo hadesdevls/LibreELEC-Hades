@@ -13,7 +13,8 @@
 #           executable may leave a symbol unresolved or a library unfound bound at load, and a module only symbols that
 #           some ELF of the tree defines (the program that loads it). And the other way: a program built here with the
 #           toolchain of the build folder whose library calls a function that nothing defines, which binding lazily
-#           never notices, must be found.
+#           never notices, must be found; and so must a library built here bound at load by its own flag (-z now)
+#           that calls one, which the loader leaves unresolved binding data only too.
 # The images before 2.0 are not PIE: elf fails on them, as it must.
 # usage: run-harden.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Writes only under $REGRESS_WORK/harden.
@@ -95,8 +96,15 @@ stage_loader() {
     CCACHE_DISABLE=1 "$TB" -O2 -Wl,-z,lazy -Wl,--allow-shlib-undefined -o "$W/mut/hmut" "$W/mut/hmut.c" \
       -L"$W/mut" -lhmut -Wl,-rpath,/storage/mut > "$RG_W/logs/loader-mutant-build.log" 2>&1 ||
     { rg_item loader FAILED "the mutant does not build: $(tail -n 1 "$RG_W/logs/loader-mutant-build.log" | cut -c1-160)"; return 1; }
+  # the second: a library bound at load by its own flag that calls a function that nothing defines
+  printf 'extern void hades_regress_absent_now(void);\nvoid hmutnow_call(void) { hades_regress_absent_now(); }\n' \
+    > "$W/mut/libhmutnow.c"
+  CCACHE_DISABLE=1 "$TB" -O2 -fPIC -shared -Wl,-z,now -o "$W/mut/libhmutnow.so" "$W/mut/libhmutnow.c" \
+    >> "$RG_W/logs/loader-mutant-build.log" 2>&1 ||
+    { rg_item loader FAILED "the mutant bound at load does not build: $(tail -n 1 "$RG_W/logs/loader-mutant-build.log" | cut -c1-160)"; return 1; }
   rm -f "$W/mut/"*.c
-  { $RG_PY "$HERE/harden_check.py" census "$SYS" | cut -f1 | sed 's|^|/|'; echo /storage/mut/hmut; } > "$W/list.txt"
+  { $RG_PY "$HERE/harden_check.py" census "$SYS" | cut -f1 | sed 's|^|/|'; echo /storage/mut/hmut; echo /storage/mut/libhmutnow.so; } \
+    > "$W/list.txt"
   cat > "$W/run.sh" << 'EOF'
 LD=/usr/lib/ld-linux-x86-64.so.2
 : > /storage/res-d.txt; : > /storage/res-r.txt
@@ -121,7 +129,8 @@ EOF
   rmdir "$ROOT" 2> /dev/null
   [ "$rc" = 0 ] || { rg_item loader FAILED "the trace in the tree did not end well: $(rg_last "$L")"; return 1; }
   L=$RG_W/logs/loader.log
-  rg_log "$L" $RG_PY "$HERE/harden_check.py" loader "$SYS" "$W/res-d.txt" "$W/res-r.txt" "$HERE/exceptions.tsv" /storage/mut/hmut
+  rg_log "$L" $RG_PY "$HERE/harden_check.py" loader "$SYS" "$W/res-d.txt" "$W/res-r.txt" "$HERE/exceptions.tsv" \
+    "/storage/mut/hmut=$W/mut/hmut" "/storage/mut/libhmutnow.so=$W/mut/libhmutnow.so"
   if [ "$(rg_exit "$L")" = 0 ]; then
     rg_item loader PASSED "$(grep -a -m1 '^executables' "$L")"
   else
@@ -131,6 +140,12 @@ EOF
     rg_item loader.mutant PASSED "a program whose library calls a function defined nowhere: unnoticed binding lazily, found binding at load"
   else
     rg_item loader.mutant FAILED "the mutant: $(grep -a -c -F '/storage/mut/hmut' "$W/res-d.txt") lines binding data only, $(grep -a -c -F '/storage/mut/hmut' "$W/res-r.txt") binding at load"
+  fi
+  if grep -a -q -F '/storage/mut/libhmutnow.so	' "$W/res-d.txt" && grep -a -q -F '/storage/mut/libhmutnow.so	' "$W/res-r.txt" &&
+    grep -a -q -F 'mutant /storage/mut/libhmutnow.so: found (library, bound at load by its own flag:' "$L"; then
+    rg_item loader.mutant.now PASSED "a library bound at load by its own flag that calls a function defined nowhere: unresolved in both traces, found"
+  else
+    rg_item loader.mutant.now FAILED "the mutant bound at load: $(grep -a -c -F '/storage/mut/libhmutnow.so' "$W/res-d.txt") lines binding data only, $(grep -a -c -F '/storage/mut/libhmutnow.so' "$W/res-r.txt") binding at load, $(grep -a -c -F 'mutant /storage/mut/libhmutnow.so: found' "$L") found"
   fi
   rg_rm "$W"
 }
