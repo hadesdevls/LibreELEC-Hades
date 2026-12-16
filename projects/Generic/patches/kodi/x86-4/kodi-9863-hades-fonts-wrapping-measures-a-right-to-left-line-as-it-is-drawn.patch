@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:12:15 +0000
+Subject: [PATCH] [Hades][Fonts] Wrapping measures a right-to-left line as it
+ is drawn
+
+A line of text is drawn after the bidi algorithm (BidiTransform), which puts
+right-to-left text in visual order and gives Arabic letters their joined
+forms; WrapText measured the letters as stored. The two widths differ, in
+either direction, so a line of Arabic or Persian could be cut where it did
+not need to be, or be wider than the label and lose its first word at the
+edge (seen in Persian with Arial: the first word of a line was clipped).
+
+A line with a letter of a right-to-left script (Hebrew to Arabic Extended-A
+and their presentation forms) or a right-to-left mark (RLM, RLE, RLO, RLI) is
+now measured as it is drawn: the width of a piece of it is the width of that
+piece after the bidi algorithm, and a word too long for a line is cut after
+the most letters that fit, found by halving. Every other line is measured as
+before, with no extra cost.
+
+The bidi step of one line is now a function of its own (VisualText), which
+BidiTransform and the wrapping both use.
+
+Checked in a virtual machine on screenshots of the settings: Arabic and
+Persian lines fit their labels, the first word of a Persian line is whole,
+and English and Spanish are the same, pixel for pixel, as before.
+---
+ xbmc/guilib/GUITextLayout.cpp | 120 ++++++++++++++++++++++++----------
+ xbmc/guilib/GUITextLayout.h   |  13 +++-
+ 2 files changed, 97 insertions(+), 36 deletions(-)
+
+diff --git a/xbmc/guilib/GUITextLayout.cpp b/xbmc/guilib/GUITextLayout.cpp
+index 409e77ed569f465bd1a8388724aac4afdd0ca2a4..0c4c5bc259e4fd53554ca7500222d9c0e128d483 100644
+--- a/xbmc/guilib/GUITextLayout.cpp
++++ b/xbmc/guilib/GUITextLayout.cpp
+@@ -277,7 +277,7 @@ void CGUITextLayout::UpdateStyled(const vecText& text,
+ 
+   // if we need to wrap the text, then do so
+   if (m_wrap)
+-    WrapText(text, maxWidth);
++    WrapText(text, maxWidth, forceLTRReadingOrder);
+   else
+     LineBreakText(text, m_lines);
+ 
+@@ -297,48 +297,72 @@ void CGUITextLayout::BidiTransform(std::vector<CGUIString>& lines, bool forceLTR
+   for (unsigned int i = 0; i < lines.size(); i++)
+   {
+     CGUIString& line = lines[i];
+-    unsigned int lineLength = line.m_text.size();
+-    std::wstring logicalText;
+-    vecText style;
++    const vecText styledVisualText = VisualText(line.m_text, forceLTRReadingOrder);
+ 
+-    logicalText.reserve(lineLength);
+-    style.reserve(lineLength);
++    // replace the original line with the processed one
++    lines[i] = CGUIString(styledVisualText.begin(), styledVisualText.end(), line.m_carriageReturn);
++  }
++}
+ 
+-    // Separate the text and style for the input styled text
+-    for (const auto& it : line.m_text)
+-    {
+-      logicalText.push_back((wchar_t)(it & 0xffff));
+-      style.push_back(it & 0xffff0000);
+-    }
++vecText CGUITextLayout::VisualText(std::span<const character_t> text, bool forceLTRReadingOrder)
++{
++  const size_t lineLength = text.size();
++  std::wstring logicalText;
++  vecText style;
+ 
+-    // Allocate memory for visual to logical map and call bidi
+-    int* visualToLogicalMap = new (std::nothrow) int[lineLength + 1]();
+-    std::wstring visualText = BidiFlip(logicalText, forceLTRReadingOrder, visualToLogicalMap);
++  logicalText.reserve(lineLength);
++  style.reserve(lineLength);
+ 
+-    vecText styledVisualText;
+-    styledVisualText.reserve(lineLength);
++  // Separate the text and style for the input styled text
++  for (const auto& it : text)
++  {
++    logicalText.push_back((wchar_t)(it & 0xffff));
++    style.push_back(it & 0xffff0000);
++  }
+ 
+-    // If memory allocation failed, fallback to text with no styling
+-    if (!visualToLogicalMap)
++  // Allocate memory for visual to logical map and call bidi
++  int* visualToLogicalMap = new (std::nothrow) int[lineLength + 1]();
++  std::wstring visualText = BidiFlip(logicalText, forceLTRReadingOrder, visualToLogicalMap);
++
++  vecText styledVisualText;
++  styledVisualText.reserve(lineLength);
++
++  // If memory allocation failed, fallback to text with no styling
++  if (!visualToLogicalMap)
++  {
++    for (unsigned int j = 0; j < visualText.size(); j++)
+     {
+-      for (unsigned int j = 0; j < visualText.size(); j++)
+-      {
+-        styledVisualText.push_back(visualText[j]);
+-      }
++      styledVisualText.push_back(visualText[j]);
+     }
+-    else
++  }
++  else
++  {
++    for (unsigned int j = 0; j < visualText.size(); j++)
+     {
+-      for (unsigned int j = 0; j < visualText.size(); j++)
+-      {
+-        styledVisualText.push_back(style[visualToLogicalMap[j]] | visualText[j]);
+-      }
++      styledVisualText.push_back(style[visualToLogicalMap[j]] | visualText[j]);
+     }
++  }
+ 
+-    delete[] visualToLogicalMap;
++  delete[] visualToLogicalMap;
++  return styledVisualText;
++}
+ 
+-    // replace the original line with the processed one
+-    lines[i] = CGUIString(styledVisualText.begin(), styledVisualText.end(), line.m_carriageReturn);
+-  }
++bool CGUITextLayout::HasRightToLeft(std::span<const character_t> text)
++{
++  // A letter is the low 16 bits of a character (the style and the colour are above it), so the
++  // basic plane is all there is to look at: the blocks of the scripts written from right to left
++  // (Hebrew to Arabic Extended-A, and their presentation forms) and the marks that start a
++  // right-to-left run (RLM, RLE, RLO, RLI).
++  return std::ranges::any_of(text,
++                             [](character_t c)
++                             {
++                               const unsigned int letter = c & 0xffff;
++                               return (letter >= 0x0590 && letter <= 0x08FF) ||
++                                      (letter >= 0xFB1D && letter <= 0xFDFF) ||
++                                      (letter >= 0xFE70 && letter <= 0xFEFE) ||
++                                      letter == 0x200F || letter == 0x202B ||
++                                      letter == 0x202E || letter == 0x2067;
++                             });
+ }
+ 
+ std::wstring CGUITextLayout::BidiFlip(const std::wstring& text,
+@@ -605,7 +629,7 @@ void CGUITextLayout::SetMaxHeight(float fHeight)
+   m_maxHeight = fHeight;
+ }
+ 
+-void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
++void CGUITextLayout::WrapText(const vecText& text, float maxWidth, bool forceLTRReadingOrder)
+ {
+   if (!m_font)
+     return;
+@@ -647,14 +671,41 @@ void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
+       continue;
+     }
+ 
++    // A line is drawn after the bidi algorithm (BidiTransform), which puts a right-to-left text in
++    // visual order and gives Arabic letters their joined forms: the width that counts is the width
++    // of that text, wider or narrower than the stored letters shaped as they come. Only a line with
++    // such text pays for it.
++    const bool measureDrawn = HasRightToLeft(line.m_text);
++
+     auto widthOf = [&](const std::vector<character_t>::const_iterator start,
+                        const std::vector<character_t>::const_iterator end)
+     {
+       if (start == end)
+         return 0.0f;
++      if (measureDrawn)
++        return m_font->GetTextWidth(VisualText({start, end}, forceLTRReadingOrder));
+       return m_font->GetTextWidth({start, end});
+     };
+ 
++    // The most letters from the start of a word that fit in a line, at least one
++    auto fittingLength = [&](const std::vector<character_t>::const_iterator start,
++                             const std::vector<character_t>::const_iterator end)
++    {
++      if (!measureDrawn)
++        return std::max<size_t>(m_font->GetFittingLength({start, end}, maxWidth), 1);
++      size_t low = 1;
++      size_t high = static_cast<size_t>(end - start);
++      while (low < high)
++      {
++        const size_t middle = (low + high + 1) / 2;
++        if (widthOf(start, start + static_cast<ptrdiff_t>(middle)) <= maxWidth)
++          low = middle;
++        else
++          high = middle - 1;
++      }
++      return low;
++    };
++
+     auto skipLeadingSpaces = [&](vecText::const_iterator& it)
+     {
+       it = std::find_if_not(it, line.m_text.end(),
+@@ -726,8 +777,7 @@ void CGUITextLayout::WrapText(const vecText &text, float maxWidth)
+ 
+       // current line is empty and word is too long: split it after the last character that fits,
+       // but take at least one to ensure progress
+-      const size_t bestCount =
+-          std::max<size_t>(m_font->GetFittingLength({current, wordEnd}, maxWidth), 1);
++      const size_t bestCount = fittingLength(current, wordEnd);
+ 
+       const auto cut = current + static_cast<ptrdiff_t>(bestCount);
+       m_lines.emplace_back(current, cut, false);
+diff --git a/xbmc/guilib/GUITextLayout.h b/xbmc/guilib/GUITextLayout.h
+index 9046c3c12f1f5d594ff867e2c46ce9670e8a1482..3e39bc1935a625e9ec71a96d0901c0a97551a495 100644
+--- a/xbmc/guilib/GUITextLayout.h
++++ b/xbmc/guilib/GUITextLayout.h
+@@ -10,6 +10,7 @@
+ 
+ #include "utils/ColorUtils.h"
+ 
++#include <span>
+ #include <stdint.h>
+ #include <string>
+ #include <vector>
+@@ -146,8 +147,18 @@ public:
+ 
+ protected:
+   void LineBreakText(const vecText &text, std::vector<CGUIString> &lines);
+-  void WrapText(const vecText &text, float maxWidth);
++  void WrapText(const vecText& text, float maxWidth, bool forceLTRReadingOrder = false);
+   static void BidiTransform(std::vector<CGUIString> &lines, bool forceLTRReadingOrder);
++  /*! \brief The text in the order and the letter forms in which it is drawn, with its styles
++   \param text the text as stored, in logical order
++   \param forceLTRReadingOrder whether the reading order is left to right
++   \return the text after the bidi algorithm
++   */
++  static vecText VisualText(std::span<const character_t> text, bool forceLTRReadingOrder);
++  /*! \brief Whether the bidi algorithm draws the text other than stored: it has a letter of a
++   script written from right to left (Hebrew, Arabic and the like) or a right-to-left mark
++   */
++  static bool HasRightToLeft(std::span<const character_t> text);
+   static std::wstring BidiFlip(const std::wstring& text,
+                                bool forceLTRReadingOrder,
+                                int* visualToLogicalMap = nullptr);

@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:30:36 +0000
+Subject: [PATCH] [Hades][Language] Translations that come with the build,
+ where the language add-on has none
+
+Kodi takes the translations of its core strings from the language add-on of
+its repository (resource.language.xx_yy), and for many languages that add-on
+leaves a large part of the strings in English.
+
+A build can now bring translations of its own:
+system/language-overlay/<language add-on>/strings.po for the core strings,
+and <language add-on>/<add-on id>.po for the strings of an add-on (Estuary,
+for one). They fill what the add-on leaves untranslated, and nothing else:
+
+- a string that the add-on translates from the English of this build keeps
+  the add-on's translation;
+- a string that the add-on lacks, leaves empty, or translates from an English
+  text that has changed since takes the build's translation;
+- the build's translation is taken only while its msgid is the English text
+  of this build, byte for byte, so a translation made from an English text
+  that has changed since is never shown (the English is, as Kodi already does
+  with the add-on's own translations);
+- English takes nothing from there.
+
+The files are read when a language is loaded, together with the English
+strings, and the log says how many of their translations were used. Without
+such a file the strings load exactly as before. The folder is installed with
+the other files of system/, and its README.txt describes the format.
+
+The idea of a translation file that travels with the image and is used only
+where its msgid matches comes from mephis (flhs0606/LibreELEC-Hades, commit
+60712b8d01). The code is written anew.
+
+Checked on the host with Kodi's own LocalizeStrings.cpp and POUtils.cpp on
+files written by the test (LibreELEC Hades, tools/regress, stage "lang" of
+kodi-host): every rule above has a check that fails on the code before or on
+a mutant of that rule.
+---
+ cmake/installdata/common/common.txt |  1 +
+ system/language-overlay/README.txt  | 15 ++++++
+ xbmc/resources/LocalizeStrings.cpp  | 81 ++++++++++++++++++++++++++---
+ xbmc/resources/LocalizeStrings.h    |  4 ++
+ 4 files changed, 93 insertions(+), 8 deletions(-)
+ create mode 100644 system/language-overlay/README.txt
+
+diff --git a/cmake/installdata/common/common.txt b/cmake/installdata/common/common.txt
+index 27f15bc485f5caaf0745dda3e58c2d124862d92a..4aba221f0d1e7152a569438a3f7688e0d951ccaa 100644
+--- a/cmake/installdata/common/common.txt
++++ b/cmake/installdata/common/common.txt
+@@ -6,6 +6,7 @@ system/dialogcolors.xml
+ system/hades/*
+ system/keyboardlayouts/*
+ system/keymaps/*
++system/language-overlay/*
+ system/language-subtag-registry.txt
+ system/library/*
+ system/peripherals.xml
+diff --git a/system/language-overlay/README.txt b/system/language-overlay/README.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b9de03c54ea8250a291dfb3dc63ce7948291efe
+--- /dev/null
++++ b/system/language-overlay/README.txt
+@@ -0,0 +1,15 @@
++The translations that come with this build, for the strings of Kodi that a language add-on leaves untranslated
++
++Kodi takes the translations of its core strings from a language add-on of its repository
++(resource.language.xx_yy), and many of those are not complete. A file here fills what the add-on
++leaves untranslated, never what it translates:
++
++  <language add-on id>/strings.po       the core strings
++  <language add-on id>/<add-on id>.po   the strings of that add-on (skin.estuary.po, for one)
++
++Each entry has the numeric id of its string (msgctxt "#nnnnn"), the English text it was made from
++(msgid) and the translation (msgstr), and ends with an empty line, as in strings.po. When the
++language is loaded (CLocalizeStrings), an entry is used only where the add-on has no translation
++made from the English text of this build, and only while its msgid is that English text, byte for
++byte: the translation of a text whose English has changed since is left out, and the English text
++is shown. English (resource.language.en_gb) takes nothing from here.
+diff --git a/xbmc/resources/LocalizeStrings.cpp b/xbmc/resources/LocalizeStrings.cpp
+index d169f20bfc6a62e8ad29c53897d29b59d6dc0525..ea639320aae8db4307882f48ebe5fe75ee8368e9 100644
+--- a/xbmc/resources/LocalizeStrings.cpp
++++ b/xbmc/resources/LocalizeStrings.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "addons/LanguageResource.h"
+ #include "filesystem/Directory.h"
++#include "filesystem/File.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "threads/SharedSection.h"
+ #include "utils/POUtils.h"
+@@ -28,19 +29,24 @@
+  \param encoding Encoding of the strings. For PO files we only use utf-8.
+  \param offset An offset value to place strings from the id value.
+  \param bSourceLanguage If we are loading the source English strings.po.
++ \param overlay With the source strings: the translations that the build brings for this language
++ (LoadOverlay()), each taken where `strings` has no current translation and its msgid is this
++ English string, byte for byte.
+  \return false if no strings.po file was loaded.
+  */
+ static bool LoadPO(const std::string& filename,
+                    std::unordered_map<uint32_t, LocStr>& strings,
+                    std::string& encoding,
+                    uint32_t offset = 0,
+-                   bool bSourceLanguage = false)
++                   bool bSourceLanguage = false,
++                   const std::unordered_map<uint32_t, LocStr>* overlay = nullptr)
+ {
+   CPODocument PODoc;
+   if (!PODoc.LoadFile(filename))
+     return false;
+ 
+   int counter = 0;
++  size_t overlaid = 0;
+ 
+   while ((PODoc.GetNextEntry()))
+   {
+@@ -55,7 +61,26 @@ static bool LoadPO(const std::string& filename,
+         if (bStrInMem && (strings[id + offset].strOriginal.empty() ||
+                           PODoc.GetMsgid() == strings[id + offset].strOriginal))
+           continue;
+-        else if (bStrInMem)
++        // Hades: what the language add-on does not translate (or translates from an English
++        // text that has changed since), the build's translations may: only one made from this
++        // very English text
++        if (overlay)
++        {
++          if (const auto taken = overlay->find(id + offset); taken != overlay->end())
++          {
++            if (taken->second.strOriginal == PODoc.GetMsgid())
++            {
++              strings[id + offset] = taken->second;
++              overlaid++;
++              continue;
++            }
++            CLog::Log(LOGDEBUG,
++                      "POParser: id:{} of the translations of the build was made from another "
++                      "English text. Using the English string instead",
++                      id);
++          }
++        }
++        if (bStrInMem)
+           CLog::Log(
+               LOGDEBUG,
+               "POParser: id:{} was recently re-used in the English string file, which is not yet "
+@@ -87,22 +112,53 @@ static bool LoadPO(const std::string& filename,
+   }
+ 
+   CLog::Log(LOGDEBUG, "LocalizeStrings: loaded {} strings from file {}", counter, filename);
++  if (overlay)
++    CLog::Log(LOGINFO,
++              "LocalizeStrings: {} of the {} translations of the build were used with {} (the "
++              "others are translated by the language add-on, or were made from another English "
++              "text)",
++              overlaid, overlay->size(), filename);
+   return true;
+ }
+ 
++/*! \brief Hades: the translations that the build brings, which fill what the language add-on of
++ Kodi's repository leaves untranslated: special://xbmc/system/language-overlay/<language>/ holds
++ strings.po for the core strings and <add-on id>.po for the strings of an add-on (a skin, for
++ one). Only entries with a numeric id and a msgstr count, each with the English text it was made
++ from as its msgid (LoadPO() takes it only while that is the English of this build).
++ \param language The language add-on, resource.language.xx_yy.
++ \param part "strings" for the core, or the id of the add-on.
++ \param overlay [out] The translations, with their English texts.
++ \return false if there is no such file.
++ */
++static bool LoadOverlay(const std::string& language,
++                        const std::string& part,
++                        std::unordered_map<uint32_t, LocStr>& overlay)
++{
++  const std::string file = CSpecialProtocol::TranslatePath(URIUtils::AddFileToFolder(
++      LANGUAGE_OVERLAY_FOLDER, StringUtils::ToLower(language), part + ".po"));
++  if (!XFILE::CFile::Exists(file))
++    return false;
++
++  std::string encoding;
++  return LoadPO(file, overlay, encoding);
++}
++
+ /*! \brief Loads language ids and strings to memory map `strings`.
+  \param pathname The directory name, where we look for the strings file.
+  \param language We load the strings for this language. Fallback language is always English.
+  \param strings [out] The resulting strings map.
+  \param encoding Encoding of the strings. For PO files we only use utf-8.
+  \param offset An offset value to place strings from the id value.
++ \param overlay With the English strings: the translations that the build brings (LoadPO()).
+  \return false if no strings.po file was loaded.
+  */
+ static bool LoadStr2Mem(const std::string& pathname_in,
+                         const std::string& language,
+                         std::unordered_map<uint32_t, LocStr>& strings,
+                         std::string& encoding,
+-                        uint32_t offset = 0)
++                        uint32_t offset = 0,
++                        const std::unordered_map<uint32_t, LocStr>* overlay = nullptr)
+ {
+   std::string pathname = CSpecialProtocol::TranslatePathConvertCase(pathname_in + language);
+   if (!XFILE::CDirectory::Exists(pathname))
+@@ -124,12 +180,17 @@ static bool LoadStr2Mem(const std::string& pathname_in,
+                        StringUtils::EqualsNoCase(language, LANGUAGE_OLD_DEFAULT);
+ 
+   return LoadPO(URIUtils::AddFileToFolder(pathname, "strings.po"), strings, encoding, offset,
+-                useSourceLang);
++                useSourceLang, useSourceLang ? overlay : nullptr);
+ }
+ 
++/*!
++ \param part Hades: what the strings are of, for the translations that the build brings
++ (LoadOverlay()): "strings" for the core, or the id of an add-on.
++ */
+ static bool LoadWithFallback(const std::string& path,
+                              const std::string& language,
+-                             std::unordered_map<uint32_t, LocStr>& strings)
++                             std::unordered_map<uint32_t, LocStr>& strings,
++                             const std::string& part)
+ {
+   std::string encoding;
+   if (!LoadStr2Mem(path, language, strings, encoding))
+@@ -140,7 +201,11 @@ static bool LoadWithFallback(const std::string& path,
+ 
+   // load the fallback
+   if (!StringUtils::EqualsNoCase(language, LANGUAGE_DEFAULT))
+-    LoadStr2Mem(path, LANGUAGE_DEFAULT, strings, encoding);
++  {
++    std::unordered_map<uint32_t, LocStr> overlay;
++    const bool withOverlay = LoadOverlay(language, part, overlay);
++    LoadStr2Mem(path, LANGUAGE_DEFAULT, strings, encoding, 0, withOverlay ? &overlay : nullptr);
++  }
+ 
+   return true;
+ }
+@@ -152,7 +217,7 @@ CLocalizeStrings::~CLocalizeStrings(void) = default;
+ bool CLocalizeStrings::Load(const std::string& strPathName, const std::string& strLanguage)
+ {
+   std::unordered_map<uint32_t, LocStr> strings;
+-  if (!LoadWithFallback(strPathName, strLanguage, strings))
++  if (!LoadWithFallback(strPathName, strLanguage, strings, "strings"))
+     return false;
+ 
+   // fill in the constant strings
+@@ -216,7 +281,7 @@ bool CLocalizeStrings::LoadAddonStrings(const std::string& path,
+                                         const std::string& addonId)
+ {
+   std::unordered_map<uint32_t, LocStr> strings;
+-  if (!LoadWithFallback(path, language, strings))
++  if (!LoadWithFallback(path, language, strings, addonId))
+     return false;
+ 
+   std::unique_lock<CSharedSection> lock(m_addonStringsMutex);
+diff --git a/xbmc/resources/LocalizeStrings.h b/xbmc/resources/LocalizeStrings.h
+index 1a1fcabdb8a50b1f5c0f893cf195a0540786c764..fda7927705748fe65f2d89a54c1fad60c2766f20 100644
+--- a/xbmc/resources/LocalizeStrings.h
++++ b/xbmc/resources/LocalizeStrings.h
+@@ -35,6 +35,10 @@ struct LocStr
+ inline const std::string LANGUAGE_DEFAULT = "resource.language.en_gb";
+ inline const std::string LANGUAGE_OLD_DEFAULT = "English";
+ 
++// Hades: the translations that the build brings, which fill what a language add-on leaves
++// untranslated (system/language-overlay/README.txt)
++inline const std::string LANGUAGE_OVERLAY_FOLDER = "special://xbmc/system/language-overlay/";
++
+ class CLocalizeStrings : public ILocalizer
+ {
+ public:

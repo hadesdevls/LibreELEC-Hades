@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:30:36 +0000
+Subject: [PATCH] [Hades] Estuary's translations of the strings of Hades in
+ every skin
+
+The strings of Hades are English in the core and translated in Estuary.
+CGUIUtils::GetHadesString() read Estuary's translation only while Estuary
+was the skin, so with any other skin every dialog, notification and setting
+of Hades that goes through it was in English, in every language.
+
+Since fb9e9e5ceb5a ("skins: with another skin, Estuary's strings are loaded
+too"), Estuary's strings are loaded under its own id whichever skin is in
+use, so GetHadesString() now reads them by that id: the translation is there
+in every skin, and another skin's string with the same number is still never
+read.
+
+Checked on the host with Kodi's own GUIUtils.cpp and LocalizeStrings.cpp
+(LibreELEC Hades, tools/regress, stage "lang" of kodi-host): with Estuary,
+with another skin and before the GUI exists, the string of Hades is
+Estuary's translation; the rule before fails those checks.
+---
+ xbmc/guilib/GUIUtils.cpp | 20 ++++++--------------
+ xbmc/guilib/GUIUtils.h   |  6 +++---
+ 2 files changed, 9 insertions(+), 17 deletions(-)
+
+diff --git a/xbmc/guilib/GUIUtils.cpp b/xbmc/guilib/GUIUtils.cpp
+index 4df7dca26ae6141e4b166289b9da614f3a54942d..504b7d66c0cf5e9c2c977fb9d067f43fb71a1f67 100644
+--- a/xbmc/guilib/GUIUtils.cpp
++++ b/xbmc/guilib/GUIUtils.cpp
+@@ -32,18 +32,10 @@ std::string CGUIUtils::GetLocalizedString(uint32_t id)
+ 
+ std::string CGUIUtils::GetHadesString(uint32_t coreId, uint32_t estuaryId)
+ {
+-  auto gui = CServiceBroker::GetGUI();
+-  if (gui)
+-  {
+-    auto skin = gui->GetSkinInfo();
+-    if (skin && skin->ID() == "skin.estuary")
+-    {
+-      std::string text =
+-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().GetAddonString(skin->ID(),
+-                                                                                    estuaryId);
+-      if (!text.empty())
+-        return text;
+-    }
+-  }
+-  return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(coreId);
++  // Estuary's strings are loaded under its own id whichever skin is in use
++  // (CApplicationSkinHandling::LoadSkin()), so its translation is read by that id: another skin's
++  // number never stands for it
++  const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  std::string text = strings.GetAddonString("skin.estuary", estuaryId);
++  return text.empty() ? strings.Get(coreId) : text;
+ }
+diff --git a/xbmc/guilib/GUIUtils.h b/xbmc/guilib/GUIUtils.h
+index 47a3a9e0ed789db0e39ee50f43b68484eadd3b8b..f2e7a830885d04fa071f2a61f579ce8eb91ac3d3 100644
+--- a/xbmc/guilib/GUIUtils.h
++++ b/xbmc/guilib/GUIUtils.h
+@@ -33,10 +33,10 @@ public:
+    * \brief Get a string of Hades: its English core string, or its translation in Estuary
+    * \param coreId The core string (English)
+    * \param estuaryId The Estuary string that carries the translations (31000-31999)
+-   * \return The Estuary string when Estuary is the skin and has it, the core string otherwise
++   * \return The Estuary string when Estuary has it, in every skin; the core string otherwise
+    *
+-   * Hades cannot add to Kodi's core translations (language add-ons downloaded from Kodi's
+-   * repository), so they live in Estuary; another skin may give that number another meaning.
++   * The translations of the strings of Hades live in Estuary, which is loaded in every skin
++   * under its own id (another skin may give that number another meaning: it is never read).
+    */
+   static std::string GetHadesString(uint32_t coreId, uint32_t estuaryId);
+ };
