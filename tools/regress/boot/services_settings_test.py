@@ -6,10 +6,12 @@
 # says why SSH takes only keys, and Network access (Recommended or As in LibreELEC: what holds, what a choice changes,
 # that As in LibreELEC asks first, the log of Kodi, the page of the wizard), and the control from a phone app
 # (LibreELEC-settings-9017 and 9545: the web server starts only with its authentication and a password, and what a run
-# that does not finish turned on is turned off again). modules/services.py and modules/netaccess.py
+# that does not finish turned on is turned off again; 9880: the text before it says, in every language, that the web
+# server asks for the password and ports 9090 and 9777 for none). modules/services.py and modules/netaccess.py
 # of the add-on are imported with stand-ins for Kodi (xbmc with the JSON-RPC of AirPlay, xbmcgui, oe with the service
 # files of LibreELEC in a folder of the test, log); systemctl and sshd-default-password are stand-ins too.
 # usage: services_settings_test.py <the add-on: its folder with resources/>
+import glob
 import os
 import re
 import shutil
@@ -67,6 +69,26 @@ check(english and 'Windows 11' in english.get(34130, '') and 'root' in english.g
 check(english and all(w in english.get(34141, '') for w in ('Recommended', 'As in LibreELEC', 'firewall', 'AirPlay',
                                                              'Updates never change it', 'internal disks')),
       'en_gb: the help of Network access says both choices, that updates keep it, and the internal disks')
+
+
+# (2.0) the text before the phone remote is set up (#32990 of 9017, said again by 9880), in every language of the add-on:
+# the web server asks for the password; ports 9090 and 9777 ask for none, as in any Kodi; so a home network you trust.
+# Nothing of add-ons that "can do anything on the system"; the English msgid, one %s (the port), the same [CR] breaks
+said = {}
+for p in sorted(glob.glob(os.path.join(ADDON, 'resources', 'language', 'resource.language.*', 'strings.po'))):
+    e = po_entries(p).get(32990)
+    if e:
+        said[os.path.basename(os.path.dirname(p))[len('resource.language.'):]] = e
+en = said.get('en_gb', [('', '')])[0][0]
+check(all(w in en for w in ('The web server asks for that password', 'Ports 9090 and 9777', 'ask for none',
+                            'as in any Kodi', 'home network you trust')) and 'anything on the system' not in en,
+      'en_gb #32990: the web server asks for the password, ports 9090 and 9777 for none, as in any Kodi, a home '
+      f'network you trust ({en[180:260]}...)')
+bad = [lang for lang, e in sorted(said.items()) if lang != 'en_gb' and not (
+    len(e) == 1 and e[0][0] == en and e[0][1].count('%') == 1 and '%s' in e[0][1] and '9090' in e[0][1] and
+    '9777' in e[0][1] and e[0][1].count('[CR]') == en.count('[CR]'))]
+check(len(said) >= 72 and not bad,
+      f'#32990 in {len(said)} languages: the English msgid, one %s, ports 9090 and 9777, the same breaks (not so: {bad[:8]})')
 
 
 # ---- stand-ins for Kodi
