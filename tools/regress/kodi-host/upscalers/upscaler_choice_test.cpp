@@ -6,12 +6,14 @@
  *  video (animation first, then above 30 frames per second, then by size), the folder of animation (whole folders,
  *  with case), whether the shaders of each upscaler run at a size (their //!WHEN lines), and the genres of animation;
  *  (2.0) a change of the settings while a video goes out natively (ChangedForVideo()): handed over only where a
- *  setting changed and gives the video another upscaler than it was given.
+ *  setting changed and gives the video another upscaler than it was given; the size a video is drawn at for the
+ *  choice where it is drawn at two sizes in a frame (CDrawnSize).
  *  Built against the Kodi tree under test (-I <tree>/xbmc). Prints FAIL lines and "ALL PASSED: n of n" last.
  */
 
 #include "cores/VideoPlayer/VideoRenderers/UpscalerChoice.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -214,6 +216,33 @@ int main()
                   static_cast<double>(r.h), static_cast<double>(r.dw), static_cast<double>(r.dh),
                   r.runs ? "true" : "false");
     Need(U::ShadersRun(r.method, r.w, r.h, r.dw, r.dh) == r.runs, line);
+  }
+
+  // (2.0) the size drawn, for the choice: two sizes in each frame hold the larger, whichever is drawn last; a larger
+  // one no longer drawn gives way after HOLD_MS; a larger one is taken at once
+  {
+    U::CDrawnSize p, e;
+    for (int64_t t = 1000; t < 3000; t += 17)
+    {
+      p.Drawn(3840, 2160, t);
+      p.Drawn(640, 360, t + 1);
+      e.Drawn(640, 360, t);
+      e.Drawn(3840, 2160, t + 1);
+    }
+    Need(p.Width() == 3840 && p.Height() == 2160, "two sizes in each frame, the smaller drawn last: the larger holds");
+    Need(e.Width() == 3840 && e.Height() == 2160, "two sizes in each frame, the larger drawn last: the larger holds");
+    Need(U::ShadersRun(U::RAVU, 1920, 1080, p.Width(), p.Height()),
+         "a 1080p video in full screen at 2160p with a window of 360p drawn too: RAVU runs");
+    U::CDrawnSize f;
+    f.Drawn(3840, 2160, 1000);
+    f.Drawn(640, 360, 1000 + U::CDrawnSize::HOLD_MS);
+    Need(f.Width() == 3840, "a smaller size within HOLD_MS of the larger: the larger holds");
+    f.Drawn(640, 360, 1001 + U::CDrawnSize::HOLD_MS);
+    Need(f.Width() == 640 && f.Height() == 360, "the larger not drawn for more than HOLD_MS: the smaller");
+    U::CDrawnSize g;
+    g.Drawn(640, 360, 1000);
+    g.Drawn(1920, 1080, 1001);
+    Need(g.Width() == 1920 && g.Height() == 1080, "a larger size is taken at once");
   }
 
   // the genres of animation

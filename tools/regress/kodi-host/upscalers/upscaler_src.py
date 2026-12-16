@@ -8,7 +8,10 @@
 # UpscaleSettings() and UpscaleFps() give them, also to a change of the settings while it plays; the
 # player information: the one of the data cache), and the player information knows which setting it is; the player
 # reads the folder of animation when a file opens and takes a video in it as animation, also with no genre; both
-# settings are in the settings, at the expert level, in the list of the reset that puts them back to their defaults.
+# settings are in the settings, at the expert level, in the list of the reset that puts them back to their defaults;
+# (2.0) the size the choice takes is the largest drawn lately (CDrawnSize), a picture still interlaced is not upscaled,
+# and an interlaced video of 25 or 29.97 frames counts as 50 or 59.94 whatever its deinterlacing (at half rate it takes
+# the setting above 30 fps: no picture is lost, and only where that setting is not the same as the others).
 # Prints FAIL lines and UPSCALER-SRC PASSED or FAILED (n) last.
 import os
 import re
@@ -49,6 +52,24 @@ need('s.fast = settings->GetInt(CSettings::SETTING_VIDEOPLAYER_HADESUPSCALERFAST
      re.search(r'U::Choose\(UpscaleSettings\(\),[^;]*PlayingAnimation\(\)\.load\([^)]*\), UpscaleFps\(\), from\);', um,
                re.S) is not None,
      'the renderer reads the setting for videos above 30 fps and gives the choice the rate')
+ma = body(lr, 'void CLinuxRendererGLES::ManageRenderArea(')
+need(re.search(r'm_upscaleDrawn\.Drawn\(m_destRect\.Width\(\), m_destRect\.Height\(\),\s*std::chrono::duration_cast<std::chrono::milliseconds>\(\s*'
+               r'std::chrono::steady_clock::now\(\)\.time_since_epoch\(\)\)\s*\.count\(\)\);\s*'
+               r'm_upscaleDestWidth = m_upscaleDrawn\.Width\(\);\s*m_upscaleDestHeight = m_upscaleDrawn\.Height\(\);', ma)
+     is not None,
+     'the choice takes the largest size drawn lately (CDrawnSize), not the size of the last draw')
+wu = body(lr, 'bool CLinuxRendererGLES::WantsUpscale(')
+need(re.search(r'else if \(picture\.iFlags & DVP_FLAG_INTERLACED\)\s*no = "the picture is interlaced";', wu) is not None,
+     'a picture still interlaced (deinterlaced by the renderer, or not at all) is not upscaled')
+pv = read('xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp')
+need(re.search(r'double config_framerate = m_bFpsInvalid \? 0\.0 : m_fFrameRate;\s*(//[^\n]*\n\s*)*'
+               r'if \(m_processInfo\.GetVideoInterlaced\(\) && !m_filmCadence\)\s*\{\s*'
+               r'if \(MathUtils::FloatEquals\(config_framerate, 25\.0, 0\.02\)\)\s*config_framerate = 50\.0;\s*'
+               r'else if \(MathUtils::FloatEquals\(config_framerate, 29\.97, 0\.02\)\)\s*config_framerate = 59\.94;', pv)
+     is not None and
+     re.search(r'm_renderManager\.Configure\(\*pPicture, static_cast<float>\(config_framerate\)', pv) is not None,
+     'an interlaced video of 25 or 29.97 frames counts as 50 or 59.94, whatever its deinterlacing: deinterlaced at half '
+     'rate it takes the setting above 30 fps, the side where no picture is lost')
 cf = body(lr, 'bool CLinuxRendererGLES::Configure(')
 need('m_upscaleConfigFps.store(fps, std::memory_order_relaxed);' in cf,
      'Configure() keeps the rate it is given for the choice')
