@@ -1,0 +1,144 @@
+#!/usr/bin/python3 -I
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026-present Hades
+
+# Hades: mounts a partition of an internal disk for 95-udevil-mount.rules, through udevil, as its services ask.
+#
+#   internal-mount ro /dev/NAME   read-only, and nothing is written to the partition (udevil-mount-ro@)
+#
+# Read-only is meant for the partition, not only for the file system: a file system mounted "ro" can still be
+# written to by its own driver. ext3 and ext4 replay their journal when it is not empty ("write access will be
+# enabled during recovery"), and ext4 cleans up its orphan inodes on a read-only mount as well, also with
+# noload; XFS replays its log and Btrfs its tree log. So the partition is first made read-only in the kernel
+# (BLKROSET, what blockdev --setro does), and the kernel refuses any write to it from then on, whatever asks
+# for it, until it is made writable again or the disk goes. Then the options that let those file systems
+# mount without the replay are given (ext3 and ext4: noload; XFS: norecovery; Btrfs: rescue=nologreplay), so
+# that one left with its journal not empty is shown as it was left instead of not being mounted at all. Its
+# last changes, the ones that the journal holds, are not shown: the system that wrote them applies them at its
+# next start. The options are in the allowed_options of udevil.conf; a udevil.conf of the user's own
+# (/storage/.config/udevil.conf) that does not allow them gets the mount without them, which the partition
+# made read-only keeps from writing as well (a file system that needs its journal replayed is then not
+# mounted).
+#
+# Run by systemd, as root. Exit status: that of udevil, or 1 when nothing was mounted for another reason (the
+# kernel log says why: "hades-disks: ..."), or 2 for a wrong usage.
+
+import fcntl
+import os
+import re
+import stat
+import struct
+import subprocess
+import sys
+
+UDEVIL = '/usr/bin/udevil'
+UDEVADM = '/usr/bin/udevadm'
+KMSG = '/dev/kmsg'
+ENV = {'PATH': '/usr/bin:/usr/sbin', 'LC_ALL': 'C'}
+
+# The devices that 95-udevil-mount.rules mounts as internal: a partition of a disk, or a disk, of these kinds
+DEVICE = re.compile(r'/dev/(sd[a-z]+[0-9]*|nvme[0-9]+n[0-9]+(p[0-9]+)?|mmcblk[0-9]+(p[0-9]+)?)')
+
+# linux/fs.h: _IO(0x12, 93) and _IO(0x12, 94)
+BLKROSET = 0x125D
+BLKROGET = 0x125E
+
+# What lets a file system whose journal is not empty mount without replaying it, read-only
+NO_REPLAY = {
+    'ext3': ['noload'],
+    'ext4': ['noload'],
+    'xfs': ['norecovery'],
+    'btrfs': ['rescue=nologreplay'],
+}
+
+
+def kmsg(text):
+    try:
+        with open(KMSG, 'w') as f:
+            f.write(f'hades-disks: {text}\n')
+    except OSError:
+        pass
+    print(text, flush=True)
+
+
+def udev_properties(dev):
+    '''What udev knows of the device, as a dict; empty when it cannot be read.'''
+    try:
+        out = subprocess.run([UDEVADM, 'info', '--query=property', f'--name={dev}'], stdin=subprocess.DEVNULL,
+                             capture_output=True, env=ENV, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    props = {}
+    for line in out.decode(errors='replace').splitlines():
+        key, eq, value = line.partition('=')
+        if eq:
+            props[key] = value
+    return props
+
+
+def set_read_only(dev, read_only):
+    '''Makes the device read-only in the kernel, or writable again; True when it is so afterwards.'''
+    try:
+        fd = os.open(dev, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError as e:
+        kmsg(f'{dev}: cannot be opened to make it {"read-only" if read_only else "writable"}: {e.strerror}')
+        return False
+    try:
+        fcntl.ioctl(fd, BLKROSET, struct.pack('i', 1 if read_only else 0))
+        now = struct.unpack('i', fcntl.ioctl(fd, BLKROGET, struct.pack('i', 0)))[0]
+    except OSError as e:
+        kmsg(f'{dev}: cannot be made {"read-only" if read_only else "writable"}: {e.strerror}')
+        return False
+    finally:
+        os.close(fd)
+    if bool(now) != read_only:
+        kmsg(f'{dev}: is still {"writable" if read_only else "read-only"} after it was made '
+             f'{"read-only" if read_only else "writable"}')
+        return False
+    return True
+
+
+def udevil_mount(dev, options):
+    '''udevil --mount with these options; its exit status (2: an option or the device is not allowed).'''
+    try:
+        r = subprocess.run([UDEVIL, '--mount', '-o', ','.join(options), dev], stdin=subprocess.DEVNULL, env=ENV,
+                           timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        kmsg(f'{dev}: udevil could not be run: {e}')
+        return 1
+    return r.returncode
+
+
+def mount_read_only(dev, fstype):
+    '''The partition made read-only, then mounted read-only without a replay of its journal.'''
+    if not set_read_only(dev, True):
+        kmsg(f'{dev} is not mounted: it could not be made read-only')
+        return 1
+    extra = NO_REPLAY.get(fstype, [])
+    status = udevil_mount(dev, ['ro'] + extra)
+    if status == 2 and extra:
+        # (udevil.conf does not allow the option: a udevil.conf of the user's own. The partition is read-only,
+        # so nothing is written either way)
+        kmsg(f'{dev}: udevil does not allow {",".join(extra)}, so it is mounted without it (a {fstype} whose '
+             'journal is not empty is then not mounted)')
+        status = udevil_mount(dev, ['ro'])
+    return status
+
+
+def main(argv):
+    if len(argv) != 3 or argv[1] != 'ro' or not DEVICE.fullmatch(argv[2]):
+        print('usage: internal-mount ro /dev/NAME', file=sys.stderr)
+        return 2
+    dev = argv[2]
+    try:
+        if not stat.S_ISBLK(os.stat(dev).st_mode):
+            raise OSError('not a block device')
+    except OSError as e:
+        kmsg(f'{dev} is not mounted: {e}')
+        return 1
+    return mount_read_only(dev, udev_properties(dev).get('ID_FS_TYPE', ''))
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
