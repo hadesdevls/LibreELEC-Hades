@@ -16,15 +16,15 @@ PKG_PATCH_DIRS="${LINUX}"
 
 case "${LINUX}" in
   amlogic)
-    PKG_VERSION="292ac9b693fa0ccb541abb54c60a8507507ce364" # 7.4-rc6
-    PKG_SHA256="4b2e091fcdad03f9dacd75578aa4d9ba848c0d31cff4e8c1e805eca9398408bd"
+    PKG_VERSION="0c2bc7e77f8a46125d6da37a048612fe7dd4be24" # 7.4-rc7
+    PKG_SHA256="17bd7796a28fb4e09ff5bd6bb879488801470f21cf386c9ca6efc2548c70c6f2"
     PKG_URL="https://github.com/torvalds/linux/archive/${PKG_VERSION}.tar.gz"
     PKG_SOURCE_NAME="linux-${LINUX}-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="default dvb"
     ;;
   raspberrypi)
-    PKG_VERSION="c9052a63bb0e133439573d6eb78cfa98c36f19bf" # 6.18.66
-    PKG_SHA256="309a8ef6e3ba54b970bf9df0687536ff0b035a65fc705a250d08ccf8eabef0a8"
+    PKG_VERSION="18d057d3b1e6acb317a46c2500ed17eae2edb478" # 6.18.68
+    PKG_SHA256="7c48b3a4b9aab33e78ff19e2fbde0cfc9a363649dab5988fa38bb543c1879b7f"
     PKG_URL="https://github.com/raspberrypi/linux/archive/${PKG_VERSION}.tar.gz"
     PKG_SOURCE_NAME="linux-${LINUX}-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="raspberrypi"
@@ -37,11 +37,11 @@ case "${LINUX}" in
     PKG_PATCH_DIRS="default rockchip"
     ;;
   *)
-    # Hades: Linux 7.4-rc6 from git.kernel.org's snapshot of Linus Torvalds' signed tag v7.4-rc6 (commit
-    # 292ac9b693fa0ccb541abb54c60a8507507ce364); the archive is, entry by entry, the tree of that tag (checked when
+    # Hades: Linux 7.4-rc7 from git.kernel.org's snapshot of Linus Torvalds' signed tag v7.4-rc7 (commit
+    # 0c2bc7e77f8a46125d6da37a048612fe7dd4be24); the archive is, entry by entry, the tree of that tag (checked when
     # it was taken).
-    PKG_VERSION="7.4-rc6"
-    PKG_SHA256="82992140f2ad30987797e29b35a68e84dcbd6a51d4e66815ebb26952429eb825"
+    PKG_VERSION="7.4-rc7"
+    PKG_SHA256="cd2dcf0b09e287d82d400897db820882f87e7a3b4824d8ea58513e0d41a0f0e4"
     PKG_URL="https://git.kernel.org/torvalds/t/linux-${PKG_VERSION}.tar.gz"
     PKG_PATCH_DIRS="default"
     case ${DEVICE} in
