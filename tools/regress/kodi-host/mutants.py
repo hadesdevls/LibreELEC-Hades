@@ -74,7 +74,7 @@ MUTANTS = [
     m('stereo3d-view-not-own-pixels', ST3, [('    const float origin = view ? seam : 0.0f;',
                                              '    const float origin = 0.0f;')], {'stereo3d': 3}),
     m('stereo3d-eye-not-moved', ST3, [('  dest.x1 += originX;\n  dest.x2 += originX;\n', '')], {'stereo3d': 2}),
-    m('stereo3d-eye-not-cut', ST3, [('  if (dest.x2 > eyeWidth)\n', '  if (false)\n')], {'stereo3d': 1}),
+    m('stereo3d-eye-not-cut', ST3, [('  if (dest.x2 > eyeWidth)\n', '  if (false)\n')], {'stereo3d': 2}),
     m('stereo3d-right-eye-drawn-mixed', ST3,
       [('  if (MixesEyes(mode) && view == RenderStereoView::RIGHT)\n    return Role::SKIPPED;\n', '')],
       {'stereo3d': 1}),
@@ -94,6 +94,22 @@ MUTANTS = [
         '             RenderStereoMode::OFF;')], {'stereo3d': 1}),
     m('stereo3d-repeat-other-eye', G + 'WinSystemGbmGLESContext.cpp',
       [('      (mapped || m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE) &&\n', '')], {'stereo3d': 1}),
+    # (2.0: a picture of a 2D video where the window is split between the eyes, in the eye Kodi draws)
+    m('stereo3d-2d-not-moved', ST3, [('  shiftX = originX;\n  shiftY = originY;\n', '')], {'stereo3d': 4}),
+    m('stereo3d-2d-not-cut', ST3,
+      [('  if (!EyePlace(source, dest, eyeWidth, eyeHeight, 0.0f, 0.0f))\n    return false;\n', '')],
+      {'stereo3d': 2}),
+    m('stereo3d-2d-every-mode', ST3,
+      [('  if (!SplitsEyes(mode) || view == RenderStereoView::OFF)\n    return true;\n', '')], {'stereo3d': 1}),
+    m('stereo3d-2d-upscaled-not-in-eye', G + 'WinSystemGbmGLESContext.cpp',
+      [('  if (!PlainPictureEye(from, to, shiftX, shiftY))\n    return -1;\n', '')], {'stereo3d': 1}),
+    m('stereo3d-2d-mapped-copy-not-moved', G + 'WinSystemGbmGLESContext.cpp',
+      [('      m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,\n'
+        '                                        m_nHeight, UseLimitedColor(), &area, shiftX, shiftY);\n'
+        '  if (adapted)',
+        '      m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,\n'
+        '                                        m_nHeight, UseLimitedColor(), &area);\n'
+        '  if (adapted)')], {'stereo3d': 1}),
     # ---- the choice of output of a Dolby Vision video (DVPlaybackPolicy.h)
     m('policy-kodi-always', P, [(KODI_OFFERED, '  return true;')], {'policy': 6}),
     m('policy-kodi-never', P, [(KODI_OFFERED, '  return choice != OutputChoice::KODI;')], {'policy': 14}),
@@ -1916,6 +1932,11 @@ MUTANTS = [
     m('dither-at-10-bits', CD, [('    const bool dither = held == 255 && c->noise;', '    const bool dither = held > 0 && c->noise;')],
       {'copy_dither': 1}),
     m('dither-never', CD, [('    const bool dither = held == 255 && c->noise;', '    const bool dither = false;')], {'copy_dither': 3}),
+    # (2.0: the copy moved to the other eye of a split window)
+    m('copy-moved-texel-wrong-way', CD, [('    "    p -= shift;\\n"\n', '    "    p += shift;\\n"\n')], {'copy_moved': 4}),
+    m('copy-moved-cut-unmoved', CD, [('    const struct dvbridge_gl_rect *picture = &moved;', '    const struct dvbridge_gl_rect *picture = from;')],
+      {'copy_moved': 5}),
+    m('copy-moved-shift-not-set', CD, [('        glUniform2i(c->shift, dx, dy);\n', '')], {'copy_moved': 4}),
     m('dither-ranks-halved', CD, [('        out[i] = ((float)rank[i] + 0.5f) / (float)N;', '        out[i] = ((float)(rank[i] / 2) + 0.5f) / (float)N;')],
       {'copy_dither': 4}),
     # ---- the strings of the projector settings (Estuary and the core)

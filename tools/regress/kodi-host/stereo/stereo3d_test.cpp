@@ -5,9 +5,11 @@
 // 3D video goes out (videoscreen.hades3dcolour), which 3D pictures the bridge draws (where the eyes are split, every
 // picture, as the same picture in 2D, so that the rules of 2D decide how it is mapped), the views of a packed picture cut at the seam and placed in the eye Kodi draws, the timing
 // of the views of a frame, the gamut of SDR in 3D (SdrWide.h: only a 3D mode that puts both eyes into one picture
-// keeps BT.709), Dolby Vision profile 20 in 3D (MultiviewChoice.h: KeptToOneView()), and the callers in the tree.
-// -DOLD_RULE: the rules before (no 3D picture drawn by the bridge, profile 20 always one view, every 3D mode BT.709),
-// which must fail.
+// keeps BT.709), Dolby Vision profile 20 in 3D (MultiviewChoice.h: KeptToOneView()), a picture of a 2D video where
+// the window is split between the eyes (the GUI side by side or top and bottom, as for AR glasses: PlainEyePlace(),
+// placed in the eye and moved to the eye Kodi draws), and the callers in the tree.
+// -DOLD_RULE: the rules before (no 3D picture drawn by the bridge, profile 20 always one view, every 3D mode BT.709,
+// a 2D picture placed as Kodi gives it in every eye), which must fail.
 //
 // Prints "ok:"/"FAIL:" lines and "<n> failed".
 #include "cores/VideoPlayer/MultiviewChoice.h"
@@ -52,6 +54,11 @@ static bool StereoRefused(M mode)
 {
   return mode != M::OFF;
 }
+static bool Plain(M, V, S::Rect&, S::Rect&, float, float, float, float, float& shiftX, float& shiftY)
+{
+  shiftX = shiftY = 0.0f;
+  return true;
+}
 #else
 static bool Takes(bool noPicture, S::Choice, int, M mode)
 {
@@ -65,6 +72,19 @@ static bool Kept(int profile, int compatibility, bool rebuilt)
 static bool StereoRefused(M mode)
 {
   return S::MixesEyes(mode);
+}
+static bool Plain(M mode,
+                  V view,
+                  S::Rect& source,
+                  S::Rect& dest,
+                  float eyeWidth,
+                  float eyeHeight,
+                  float originX,
+                  float originY,
+                  float& shiftX,
+                  float& shiftY)
+{
+  return S::PlainEyePlace(mode, view, source, dest, eyeWidth, eyeHeight, originX, originY, shiftX, shiftY);
 }
 #endif
 
@@ -205,6 +225,53 @@ int main()
     Check(!S::EyePlace(src4, dst4, 1920, 2160, 0, 0), "nothing of it within the eye: nothing to draw");
   }
 
+  // --- a picture of a 2D video where the window is split between the eyes (the GUI side by side or top and bottom,
+  // as for AR glasses): Kodi gives the same place for both eyes, in the eye's coordinates; the bridge places it in
+  // the eye and moves its copy to the eye Kodi draws
+  {
+    float sx = -1.0f, sy = -1.0f;
+    S::Rect src{0, 0, 3840, 2160}, dst{0, 0, 1920, 1080};
+    Check(Plain(M::SPLIT_VERTICAL, V::RIGHT, src, dst, 1920, 1080, 1920, 0, sx, sy) && Near(dst.x1, 0) &&
+              Near(dst.x2, 1920) && Near(src.x2, 3840) && Near(sx, 1920) && Near(sy, 0),
+          "2D, the window side by side, the right eye: placed as in the left eye, its copy moved 1920 to the right");
+    S::Rect src2{0, 0, 3840, 2160}, dst2{0, 0, 1920, 1080};
+    Check(Plain(M::SPLIT_VERTICAL, V::LEFT, src2, dst2, 1920, 1080, 0, 0, sx, sy) && Near(dst2.x2, 1920) &&
+              Near(sx, 0) && Near(sy, 0),
+          "... the left eye: where Kodi places it, not moved");
+    S::Rect src3{0, 0, 1920, 1080}, dst3{0, 0, 1920, 1080};
+    Check(Plain(M::SPLIT_HORIZONTAL, V::RIGHT, src3, dst3, 1920, 1080, 0, 1125, sx, sy) && Near(dst3.y2, 1080) &&
+              Near(sx, 0) && Near(sy, 1125),
+          "2D in frame packing, the right eye: moved below the 45 lines between the eyes");
+    S::Rect src4{0, 0, 1920, 1080}, dst4{0, 0, 1920, 540};
+    Check(Plain(M::INTERLACED, V::RIGHT, src4, dst4, 1920, 540, 0, 540, sx, sy) && Near(dst4.y2, 540) &&
+              Near(sy, 540),
+          "2D in interlaced 3D drawn top and bottom, the right eye: moved to the bottom half");
+    S::Rect src5{0, 0, 3840, 2160}, dst5{-480, 0, 2400, 1080};
+    Check(Plain(M::SPLIT_VERTICAL, V::RIGHT, src5, dst5, 1920, 1080, 1920, 0, sx, sy) && Near(dst5.x1, 0) &&
+              Near(dst5.x2, 1920) && Near(src5.x1, 640) && Near(src5.x2, 3200) && Near(sx, 1920),
+          "a zoomed 2D picture in the right eye: cut at the eye's edges, the source by the same part, then moved");
+    S::Rect src6{0, 0, 100, 100}, dst6{2000, 0, 2100, 100};
+    Check(!Plain(M::SPLIT_VERTICAL, V::RIGHT, src6, dst6, 1920, 1080, 1920, 0, sx, sy),
+          "nothing of a 2D picture within the eye: nothing to draw");
+    bool same = true;
+    for (const M mode : MODES)
+    {
+      if (S::SplitsEyes(mode))
+        continue;
+      for (const V view : {V::OFF, V::LEFT, V::RIGHT})
+      {
+        S::Rect s{0, 0, 3840, 2160}, d{-480, 0, 4320, 2160};
+        same = same && Plain(mode, view, s, d, 1920, 1080, 1920, 1125, sx, sy) && Near(d.x1, -480) &&
+               Near(d.x2, 4320) && Near(s.x1, 0) && Near(s.x2, 3840) && Near(sx, 0) && Near(sy, 0);
+      }
+    }
+    S::Rect s7{0, 0, 3840, 2160}, d7{-480, 0, 4320, 2160};
+    same = same && Plain(M::SPLIT_VERTICAL, V::OFF, s7, d7, 1920, 1080, 1920, 0, sx, sy) && Near(d7.x2, 4320) &&
+           Near(sx, 0) && Near(sy, 0);
+    Check(same, "a 2D picture where the window is not split, or the eyes are mixed, or no eye is drawn: placed as "
+                "before, not moved");
+  }
+
   // --- the timing of the views of a frame
   Check(S::RoleOf(M::SPLIT_VERTICAL, V::LEFT, 0, 1) == S::Role::FIRST &&
             S::RoleOf(M::SPLIT_VERTICAL, V::RIGHT, 0, 1) == S::Role::LAST &&
@@ -302,6 +369,23 @@ int main()
               ctx.find("if (reconstructed && m_convDrawnNow)") != std::string::npos,
           "PrepareConversion() and PreparePlain() name the picture by its serial, and a picture shown again is not "
           "timed as a new one");
+  }
+  {
+    // a picture of a 2D video in the eye Kodi draws: the three ways the bridge draws one, each copied there
+    const std::string dvb = Read("xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp");
+    int eyes = 0, moved = 0;
+    for (size_t at = ctx.find("!PlainPictureEye(from, to, shiftX, shiftY)"); at != std::string::npos;
+         at = ctx.find("!PlainPictureEye(from, to, shiftX, shiftY)", at + 1))
+      ++eyes;
+    for (size_t at = ctx.find("UseLimitedColor(), &area, shiftX, shiftY)"); at != std::string::npos;
+         at = ctx.find("UseLimitedColor(), &area, shiftX, shiftY)", at + 1))
+      ++moved;
+    Check(eyes == 3 && moved == 3 &&
+              ster.find("S::PlainEyePlace(gfx.GetStereoMode(), gfx.GetStereoView(), from, to,") != std::string::npos &&
+              dvb.find("dvbridge_gl_copy_moved(m_copier, texture, framebuffer, width, height, &place,") !=
+                  std::string::npos,
+          "RenderDVConversion(), RenderPlainMapping() and RenderUpscaled(): a 2D picture placed in the eye Kodi draws "
+          "and its copy moved there");
   }
   Check(ren.find("layer.stereo = StereoPacking();") != std::string::npos &&
             vaapi.find("layer.stereo = StereoPacking();") != std::string::npos,

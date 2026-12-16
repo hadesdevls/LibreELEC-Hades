@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 05:02:16 +0000
+Subject: [PATCH] [Hades][3D] A 2D video in a window split between the eyes is
+ drawn in both eyes
+
+On AR glasses switched to 3D, Kodi keeps its menus and 2D videos side
+by side, full width, and draws a 2D video once for each eye. A 2D video
+that the Dolby Vision bridge draws (Dolby Vision rebuilt, HDR mapped to
+SDR or adapted, or the upscaler) was shown in the left eye only: the
+bridge places a picture in the window's pixels, and Kodi gives the same
+destination for both eyes, in the coordinates of the eye, moving the
+right one through the viewport, which the bridge does not draw through.
+The right eye's pass drew the video into the left eye again, over the
+on-screen display that the left pass had drawn there, and the right eye
+kept the menus alone.
+
+Where the window is split between the eyes (side by side, top and
+bottom, and interlaced drawn top and bottom), the picture is now placed
+in the eye, cut to it as the views of a 3D picture are, and its copy is
+moved to the eye that Kodi draws (dvbridge_gl_copy_moved(): the copier
+reads each pixel from where it was moved). The right eye asks the bridge
+for the same picture at the same place, so the picture is still drawn
+once a frame and only copied again. Nothing changes where the window is
+not split or the eyes are mixed, and a copy that is not moved writes the
+same values as before.
+
+Checked: host tests of the placement (side by side, frame packing,
+interlaced drawn top and bottom, a zoom past the eye, every mode that is
+not split) and of the copier on the software GPU (not moved: the same
+bytes as before; moved right and down: each pixel the texel it was moved
+from, black around it, nothing outside its area written), both failing
+without the change. The bridge does not run in QEMU (no VA-API there),
+so these paths are not reached there. Not tried on the glasses.
+
+Fixes: 6b8fe50eb6e6 ("[Hades][guilib] 3D: side by side by itself on AR glasses switched to 3D")
+---
+ tools/dvbridge/dvbridge_gl_pack.c             | 26 ++++++++-
+ tools/dvbridge/dvbridge_gl_pack.h             | 12 ++++
+ .../VideoRenderers/DVBridgeGLES.cpp           | 15 +++--
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |  7 ++-
+ xbmc/utils/Stereo3DVideo.h                    | 38 +++++++++++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 55 ++++++++++++++-----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  6 ++
+ xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp | 26 +++++++++
+ 8 files changed, 165 insertions(+), 20 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
+index 6e97fa0c19608e79ded413d5c8f9c501edb48b78..3b9f1a0c678c0ce54cc647b7eb7bfca9a03d613e 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.c
++++ b/tools/dvbridge/dvbridge_gl_pack.c
+@@ -234,6 +234,8 @@ bool dvbridge_gl_packer_gui(const struct dvbridge_gl_packer *p)
+ struct dvbridge_gl_copier {
+     GLuint program, vao, sampler;
+     GLint picture, flip_height, levels, limited;
++    /* Hades: where the picture is moved to (dvbridge_gl_copy_moved()) */
++    GLint shift;
+     /* Hades: the thresholds of the dither into 255 levels (dvbridge_gl_blue_noise()); 0: none, rounded */
+     GLuint noise;
+     GLint noise_unit, dither;
+@@ -340,12 +342,14 @@ static const char COPY_FRAGMENT[] =
+     "uniform int limited;\n"
+     "uniform highp sampler2D noise;\n"
+     "uniform int dither;\n"
++    "uniform ivec2 shift;\n"
+     "out vec4 color;\n"
+     "void main()\n"
+     "{\n"
+     "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+     "    if (flip_height > 0)\n"
+     "        p.y = flip_height - 1 - p.y;\n"
++    "    p -= shift;\n"
+     "    vec3 c = clamp(texelFetch(picture, p, 0).rgb, 0.0, 1.0);\n"
+     "    float step8 = (levels + 1.0) / 256.0;\n"
+     "    if (limited != 0 && levels > 0.0 && levels != 1023.0)\n"
+@@ -385,8 +389,9 @@ struct dvbridge_gl_copier *dvbridge_gl_copier_create(void)
+     c->limited = glGetUniformLocation(c->program, "limited");
+     c->noise_unit = glGetUniformLocation(c->program, "noise");
+     c->dither = glGetUniformLocation(c->program, "dither");
++    c->shift = glGetUniformLocation(c->program, "shift");
+     if (!linked || c->picture < 0 || c->flip_height < 0 || c->levels < 0 || c->limited < 0 ||
+-        c->noise_unit < 0 || c->dither < 0 || !make_objects(&c->vao, &c->sampler)) {
++        c->noise_unit < 0 || c->dither < 0 || c->shift < 0 || !make_objects(&c->vao, &c->sampler)) {
+         dvbridge_gl_copier_destroy(c);
+         return NULL;
+     }
+@@ -556,9 +561,23 @@ bool dvbridge_gl_copy_area(struct dvbridge_gl_copier *c, unsigned texture, unsig
+                           int width, int height, const struct dvbridge_gl_rect *picture,
+                           const struct dvbridge_gl_rect *area, bool flip, bool limited)
+ {
+-    if (!c || !texture || width < 1 || height < 1 || !rect_within(picture, width, height) ||
++    return dvbridge_gl_copy_moved(c, texture, framebuffer, width, height, picture, area, 0, 0, flip,
++                                  limited);
++}
++
++bool dvbridge_gl_copy_moved(struct dvbridge_gl_copier *c, unsigned texture, unsigned framebuffer,
++                           int width, int height, const struct dvbridge_gl_rect *from,
++                           const struct dvbridge_gl_rect *area, int dx, int dy, bool flip,
++                           bool limited)
++{
++    if (!c || !texture || width < 1 || height < 1 || !rect_within(from, width, height) ||
+         !rect_within(area, width, height))
+         return false;
++    /* Hades: where the picture goes, moved (dx, dy) from its place in the texture */
++    const struct dvbridge_gl_rect moved = {from->x + dx, from->y + dy, from->width, from->height};
++    const struct dvbridge_gl_rect *picture = &moved;
++    if (!rect_within(picture, width, height))
++        return false;
+     /* the part of the picture within the area, and the bands of the area around it (above and
+      * below it across the area, then left and right of it) */
+     const int x0 = picture->x > area->x ? picture->x : area->x;
+@@ -623,6 +642,9 @@ bool dvbridge_gl_copy_area(struct dvbridge_gl_copier *c, unsigned texture, unsig
+         glUniform1i(c->flip_height, flip ? height : 0);
+         glUniform1f(c->levels, levels);
+         glUniform1i(c->limited, limited);
++        /* Hades: the texel of each pixel, from where the picture was moved (from the top left: down
++         * is up in a flipped framebuffer, as the picture's rows are read there) */
++        glUniform2i(c->shift, dx, dy);
+         /* Hades: the dither into 255 levels, with the thresholds on unit 1 (read with texelFetch) */
+         const bool dither = held == 255 && c->noise;
+         glUniform1i(c->dither, dither);
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index 463b69df2a9b0ff025ff4097991592b1f40f430e..77245a720db64bbbebc6d29fcd57c13ef3622665 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -118,6 +118,18 @@ bool dvbridge_gl_copy_area(struct dvbridge_gl_copier *copier, unsigned texture,
+                           unsigned framebuffer, int width, int height,
+                           const struct dvbridge_gl_rect *picture,
+                           const struct dvbridge_gl_rect *area, bool flip_y, bool limited);
++/* Hades: as dvbridge_gl_copy_area(), with the picture moved by dx and dy from its place in the
++ * texture, from (in the coordinates of the rectangles: from the top left where flip_y, so dy > 0 is
++ * down): the pixel at (x, y) of the framebuffer takes the texel at (x - dx, y - dy). The picture, moved, is cut to the area as one at its own place is; both
++ * its places must be within the framebuffer. 0, 0: the same copy as dvbridge_gl_copy_area(), the same
++ * values. For the right eye of a window split between the eyes, where the picture was placed in the
++ * left one (Kodi's GUI side by side or top and bottom, as for AR glasses). */
++#define DVBRIDGE_GL_COPY_MOVED 1
++bool dvbridge_gl_copy_moved(struct dvbridge_gl_copier *copier, unsigned texture,
++                           unsigned framebuffer, int width, int height,
++                           const struct dvbridge_gl_rect *from,
++                           const struct dvbridge_gl_rect *area, int dx, int dy, bool flip_y,
++                           bool limited);
+ /* Hades: the GL state that a caller goes on drawing with when a picture is reconstructed in the
+  * middle of its frame, as it is for output as HDR10: Kodi draws its GUI over the video
+  * afterwards, with client-side vertex arrays and the viewport of the window. libplacebo leaves
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index defbb0d168b6a3ebb5984dbb82f42c8cb95a8ce5..2544e39216dd5cf09cbe2b8a5a64e23925ce749e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -3049,8 +3049,13 @@ void CDVBridgeGLES::ConversionNotShown()
+   CDVPlaybackInfo::presented.store(0);
+ }
+ 
+-bool CDVBridgeGLES::CopyConversion(
+-    unsigned int framebuffer, int width, int height, bool limited, const dvbridge_gl_rect* area)
++bool CDVBridgeGLES::CopyConversion(unsigned int framebuffer,
++                                   int width,
++                                   int height,
++                                   bool limited,
++                                   const dvbridge_gl_rect* area,
++                                   int shiftX,
++                                   int shiftY)
+ {
+   // The picture just reconstructed, or the one before it when this one was not: the engine keeps
+   // the last whole one, at its place (Hades: also when the draw of this one failed halfway; none
+@@ -3060,10 +3065,12 @@ bool CDVBridgeGLES::CopyConversion(
+     return false;
+   const unsigned int texture = pl_opengl_unwrap(m_gl->gpu, picture, nullptr, nullptr, nullptr);
+   // Hades: within the pixels of the video in this frame, and what of them it does not cover black
++  // (Hades: moved by the shift, where it is given: the right eye of a split window)
+   const dvbridge_gl_rect place{m_convertView.dst_x, m_convertView.dst_y, m_convertView.dst_width,
+                                m_convertView.dst_height};
+-  if (!texture || !dvbridge_gl_copy_area(m_copier, texture, framebuffer, width, height, &place,
+-                                         area ? area : &place, true, limited))
++  const dvbridge_gl_rect moved{place.x + shiftX, place.y + shiftY, place.width, place.height};
++  if (!texture || !dvbridge_gl_copy_moved(m_copier, texture, framebuffer, width, height, &place,
++                                          area ? area : &moved, shiftX, shiftY, true, limited))
+     return false;
+   // the picture is in the frame that goes out next
+   CDVPlaybackInfo::presented.store(m_convertInfo);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 24edba46d0654827c32c62640c9b67174ff48278..9d62e7d936f3360b346eae29babfff1ee6d41a41 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -593,6 +593,9 @@ public:
+   //!        its own place is within them, and the rest of them is made black. They differ only for
+   //!        a picture kept from another place (shown again for one that could not be
+   //!        reconstructed). nullptr: the place of the picture.
++  //! \param shiftX, shiftY Hades: the picture is copied this many pixels to the right and down from
++  //!        its place (the right eye of a window split between the eyes, where it was placed in the
++  //!        left one: CWinSystemGbmGLESContext::PlainPictureEye()); area is where it goes, moved
+   //! Hades: the stage of the last thing it could not do (Fail()), for the line of kodi.log where
+   //! the reconstruction of a video is given up (CWinSystemGbmGLESContext::DVConversionWhy())
+   const std::string& LastFailure() const { return m_lastFailure; }
+@@ -600,7 +603,9 @@ public:
+                       int width,
+                       int height,
+                       bool limited,
+-                      const dvbridge_gl_rect* area = nullptr);
++                      const dvbridge_gl_rect* area = nullptr,
++                      int shiftX = 0,
++                      int shiftY = 0);
+   //! What was reconstructed with this bridge, for the log
+   void LogConversion() const;
+   //! Hades: the framebuffer that CopyConversion() copies the pictures that follow to, and the range
+diff --git a/xbmc/utils/Stereo3DVideo.h b/xbmc/utils/Stereo3DVideo.h
+index 8ed1afc70a05fba1b9ebfd8602402ebdeaa39ee3..307207254b4bb04173b1acf8dcbc0f72a053d4fb 100644
+--- a/xbmc/utils/Stereo3DVideo.h
++++ b/xbmc/utils/Stereo3DVideo.h
+@@ -409,6 +409,44 @@ inline bool EyePlace(
+   return true;
+ }
+ 
++/*!
++ * \brief The place of a picture of a 2D video where Kodi splits the window between the eyes
++ *        (SplitsEyes(): the GUI side by side or top and bottom, as for AR glasses) and draws the
++ *        picture once for each eye: cut to that eye in the eye's own coordinates (EyePlace() with
++ *        no origin), and the shift that takes it to where that eye lies in the window (originX,
++ *        originY: CGraphicContext::StereoCorrection() of the eye's corner)
++ * \return false where nothing of it is within the eye; true, with nothing changed and no shift,
++ *         where the window is not split or no eye is being drawn
++ *
++ * The bridge places a picture in the window's pixels (DVBRIDGE::PlaceConversion()) and copies it
++ * where it was placed. Kodi gives the same destination for both eyes, in the coordinates of the
++ * eye, and moves the right one through its viewport, which the bridge does not draw through: placed
++ * as given, the right eye's picture went into the left eye again and the right eye stayed black.
++ * Placed in the eye's coordinates and moved as it is copied, the picture is drawn once (the right
++ * eye asks for the same place again) and shown in both.
++ */
++inline bool PlainEyePlace(RenderStereoMode mode,
++                          RenderStereoView view,
++                          Rect& source,
++                          Rect& dest,
++                          float eyeWidth,
++                          float eyeHeight,
++                          float originX,
++                          float originY,
++                          float& shiftX,
++                          float& shiftY)
++{
++  shiftX = 0.0f;
++  shiftY = 0.0f;
++  if (!SplitsEyes(mode) || view == RenderStereoView::OFF)
++    return true;
++  if (!EyePlace(source, dest, eyeWidth, eyeHeight, 0.0f, 0.0f))
++    return false;
++  shiftX = originX;
++  shiftY = originY;
++  return true;
++}
++
+ //! What one draw of the bridge is of a frame, for the GPU timer of a picture rebuilt from Dolby
+ //! Vision (CDVConvertStep): a picture of a 3D video is drawn in two or more draws (an eye each),
+ //! and the frame's time is that of all of them
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 5d02577907a6c30fee2145c1775c0f4904966753..f6fbf2ca08839fa4c59a4c2a67fbddebcaa14d24 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -6088,10 +6088,19 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+         });
+   if (layer.stereo == 0 && m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
+     StereoPartsLetGo();
++  // Hades: a picture of a 2D video in a window split between the eyes, in the eye that Kodi draws
++  // now (PlainPictureEye()); a view of a 3D picture is already in its eye (RenderStereoParts())
++  CRect from = source;
++  CRect to = dest;
++  int shiftX = 0;
++  int shiftY = 0;
++  if (m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE &&
++      !PlainPictureEye(from, to, shiftX, shiftY))
++    return DVBRIDGE::CONVERSION_NOT_ASKED;
+   // Where the picture goes: the part of the source that Kodi shows, at the place Kodi gives it.
+   const DVBRIDGE::ConversionPlace place =
+-      DVBRIDGE::PlaceConversion(source.x1, source.y1, source.x2, source.y2, dest.x1, dest.y1,
+-                                dest.x2, dest.y2, layer.width, layer.height, m_nWidth, m_nHeight);
++      DVBRIDGE::PlaceConversion(from.x1, from.y1, from.x2, from.y2, to.x1, to.y1, to.x2, to.y2,
++                                layer.width, layer.height, m_nWidth, m_nHeight);
+   // (Hades: no part of the picture in the window: nothing failed, DVBRIDGE::CONVERSION_NOT_ASKED)
+   if (!place.valid)
+     return DVBRIDGE::CONVERSION_NOT_ASKED;
+@@ -6165,13 +6174,15 @@ int CWinSystemGbmGLESContext::RenderDVConversion(const CDVBridgeGLES::Layer& lay
+   // may be of another place (the view changed in between): it is cut to this one, and what of this
+   // one it does not cover is made black. It was copied at its own place: over the bars where that
+   // place was the larger, and with what the buffer held before around it where it was the smaller.
+-  const dvbridge_gl_rect area{place.dstX, place.dstY, place.dstWidth, place.dstHeight};
++  // (Hades: in the eye that Kodi draws now, the picture moved there: PlainPictureEye())
++  const dvbridge_gl_rect area{place.dstX + shiftX, place.dstY + shiftY, place.dstWidth,
++                              place.dstHeight};
+   // (Hades: never for a view of a 3D picture: the picture before may be of the other eye)
+   if ((!reconstructed &&
+        (m_stereoRole != KODI::UTILS::STEREO3D::Role::NONE ||
+         !DVBRIDGE::ConversionRepeats(m_dvConvertBridge->ConvertedEpoch() == epoch, showsBase))) ||
+       !m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
+-                                         m_nHeight, UseLimitedColor(), &area))
++                                         m_nHeight, UseLimitedColor(), &area, shiftX, shiftY))
+   {
+     if (KODI::UTILS::STEREO3D::TimerEnds(m_stereoRole))
+       ConvTimerMark(false);
+@@ -6270,10 +6281,18 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   if (layer.stereo == 0 && m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE)
+     StereoPartsLetGo();
+   // As a reconstructed picture is drawn (RenderDVConversion()): the part of the source that Kodi
+-  // shows, at the place Kodi gives it, into the window alone
++  // shows, at the place Kodi gives it, into the window alone (Hades: in the eye that Kodi draws
++  // now where the window is split between the eyes, PlainPictureEye())
++  CRect from = source;
++  CRect to = dest;
++  int shiftX = 0;
++  int shiftY = 0;
++  if (m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE &&
++      !PlainPictureEye(from, to, shiftX, shiftY))
++    return -1;
+   const DVBRIDGE::ConversionPlace place =
+-      DVBRIDGE::PlaceConversion(source.x1, source.y1, source.x2, source.y2, dest.x1, dest.y1,
+-                                dest.x2, dest.y2, layer.width, layer.height, m_nWidth, m_nHeight);
++      DVBRIDGE::PlaceConversion(from.x1, from.y1, from.x2, from.y2, to.x1, to.y1, to.x2, to.y2,
++                                layer.width, layer.height, m_nWidth, m_nHeight);
+   if (!place.valid)
+     return -1;
+   dvbridge_view view{};
+@@ -6331,11 +6350,12 @@ int CWinSystemGbmGLESContext::RenderPlainMapping(const CDVBridgeGLES::Layer& lay
+   LutDrawn(mapped, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+   // ... or the picture before it, mapped whole, where this one could not be (none: Kodi draws it)
+   // (Hades: never the one before for a view of a 3D picture: it may be of the other eye)
+-  const dvbridge_gl_rect area{place.dstX, place.dstY, place.dstWidth, place.dstHeight};
++  const dvbridge_gl_rect area{place.dstX + shiftX, place.dstY + shiftY, place.dstWidth,
++                              place.dstHeight};
+   const bool copied =
+       (mapped || m_stereoRole == KODI::UTILS::STEREO3D::Role::NONE) &&
+       m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
+-                                        m_nHeight, UseLimitedColor(), &area);
++                                        m_nHeight, UseLimitedColor(), &area, shiftX, shiftY);
+   if (adapted)
+   {
+     Hdr10AdaptTimerMark(false);
+@@ -6471,9 +6491,17 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+   // upscaler of the video
+   if (!UpscalerUsable() || m_upscaleMethod.load(std::memory_order_relaxed) == 0)
+     return -1;
++  // (Hades: in the eye that Kodi draws now where the window is split between the eyes:
++  // PlainPictureEye())
++  CRect from = source;
++  CRect to = dest;
++  int shiftX = 0;
++  int shiftY = 0;
++  if (!PlainPictureEye(from, to, shiftX, shiftY))
++    return -1;
+   const DVBRIDGE::ConversionPlace place =
+-      DVBRIDGE::PlaceConversion(source.x1, source.y1, source.x2, source.y2, dest.x1, dest.y1,
+-                                dest.x2, dest.y2, layer.width, layer.height, m_nWidth, m_nHeight);
++      DVBRIDGE::PlaceConversion(from.x1, from.y1, from.x2, from.y2, to.x1, to.y1, to.x2, to.y2,
++                                layer.width, layer.height, m_nWidth, m_nHeight);
+   if (!place.valid)
+     return -1;
+   dvbridge_view view{};
+@@ -6512,10 +6540,11 @@ int CWinSystemGbmGLESContext::RenderUpscaled(const CDVBridgeGLES::Layer& layer,
+       m_dvConvertBridge->PreparePlain(layer, plain, view, m_nWidth, m_nHeight, serial);
+   LutDrawn(drawn, m_dvConvertBridge->LutApplied(), m_dvConvertBridge->LutFailed());
+   // ... or the picture before it, drawn whole, where this one could not be (none: Kodi draws it)
+-  const dvbridge_gl_rect area{place.dstX, place.dstY, place.dstWidth, place.dstHeight};
++  const dvbridge_gl_rect area{place.dstX + shiftX, place.dstY + shiftY, place.dstWidth,
++                              place.dstHeight};
+   const bool copied =
+       m_dvConvertBridge->CopyConversion(KODI::RENDERING::OutputFramebuffer(), m_nWidth,
+-                                        m_nHeight, UseLimitedColor(), &area);
++                                        m_nHeight, UseLimitedColor(), &area, shiftX, shiftY);
+   Hdr10AdaptTimerMark(false);
+   ++(!copied ? m_upscaleStats.notMapped : drawn ? m_upscaleStats.mapped : m_upscaleStats.kept);
+   // its shaders failed on this GPU: the bridge drew the picture without them; the renderer goes on in
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 23d254e89f940d7d4f6ce1cd93eb6008b46508fd..06df49d168fad0b12dcee8e46a14d24f4403a9ac 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1071,6 +1071,12 @@ private:
+       const std::function<int(const CDVBridgeGLES::Layer&, const CRect&, const CRect&)>& draw);
+   bool PartCopyAvailable() const;
+   void StereoPartsLetGo();
++  //! Hades: a picture of a 2D video in a window split between the eyes (the GUI side by side or top
++  //! and bottom, as for AR glasses): its source and destination cut to the eye that Kodi draws now,
++  //! in that eye's coordinates, and the shift of its copy to where that eye lies in the window
++  //! (KODI::UTILS::STEREO3D::PlainEyePlace()); nothing changed where the window is not split.
++  //! \return false where nothing of the picture is within the eye
++  bool PlainPictureEye(CRect& source, CRect& dest, int& shiftX, int& shiftY);
+   dvbridge_gl_part m_stereoParts[2]{};
+   bool m_stereoPartsHeld{false};
+   bool m_stereoPartFailTold{false};
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+index fa659e8ced1cd18e2574a5346fb39f585fab86e2..82d292115af9ed2761d15f9638060fe40f9f11e2 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESStereo.cpp
+@@ -23,6 +23,7 @@
+ #include "windowing/GraphicContext.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <memory>
+ #include <string>
+ 
+@@ -226,6 +227,31 @@ void CWinSystemGbmGLESContext::StereoPartsLetGo()
+   m_stereoPartsHeld = false;
+ }
+ 
++bool CWinSystemGbmGLESContext::PlainPictureEye(CRect& source, CRect& dest, int& shiftX, int& shiftY)
++{
++  shiftX = 0;
++  shiftY = 0;
++  auto& gfx = GetGfxContext();
++  // the eye that Kodi draws now: its size, and where it lies in the window, as for the views of a
++  // 3D picture (RenderStereoParts())
++  const RESOLUTION_INFO eye = gfx.GetResInfo();
++  const CPoint origin = gfx.StereoCorrection(CPoint(0.0f, 0.0f));
++  S::Rect from{source.x1, source.y1, source.x2, source.y2};
++  S::Rect to{dest.x1, dest.y1, dest.x2, dest.y2};
++  float x = 0.0f;
++  float y = 0.0f;
++  if (!S::PlainEyePlace(gfx.GetStereoMode(), gfx.GetStereoView(), from, to,
++                        static_cast<float>(eye.iWidth), static_cast<float>(eye.iHeight), origin.x,
++                        origin.y, x, y))
++    return false;
++  source = CRect(from.x1, from.y1, from.x2, from.y2);
++  dest = CRect(to.x1, to.y1, to.x2, to.y2);
++  // (whole pixels: the width or height of an eye and the gap between the eyes)
++  shiftX = static_cast<int>(std::lround(x));
++  shiftY = static_cast<int>(std::lround(y));
++  return true;
++}
++
+ int CWinSystemGbmGLESContext::RenderStereoParts(
+     const CDVBridgeGLES::Layer& layer,
+     const CRect& source,

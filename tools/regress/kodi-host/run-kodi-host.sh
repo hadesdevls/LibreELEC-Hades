@@ -91,6 +91,8 @@
 #             on the software GPU against a model of each way of taking the chroma, in the four layouts of the
 #             renderer, with the basic and the filter shader (chroma_shader_test.c); and the dither of the bridge's
 #             copy into an 8-bit window (copy_dither_test.c: tools/dvbridge/dvbridge_gl_pack.c on the software GPU);
+#             the bridge's copy moved to the other eye of a window split between the eyes, for a 2D video in Kodi's
+#             GUI side by side or top and bottom (copy_moved_test.c: dvbridge_gl_copy_moved() on the software GPU);
 #             the step-down by missed refreshes where the GPU has no usable timer, the flips of the commits that tell
 #             them (chroma_step_test.cpp: CFlipChain), and in the source the bits of the GPU's timestamps, the choice
 #             of the measure, the pictures told and what kodi.log says (chroma_src_check.py); and GL_GPU_DISJOINT_EXT
@@ -704,6 +706,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       precision_src) cp $S/chroma/precision_src_check.py $D/t ;;
       chroma_shader) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" $S/chroma/chroma_shader_test.c -o $D/t                        /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm ;;
       copy_dither) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" -I $K/tools/dvbridge $S/chroma/copy_dither_test.c                      $K/tools/dvbridge/dvbridge_gl_pack.c -o $D/t                      /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm ;;
+      copy_moved) gcc -std=gnu11 -O1 -g -Wall -Wextra ${WERR:-} -I "$GLINC" -I $K/tools/dvbridge $S/chroma/copy_moved_test.c                      $K/tools/dvbridge/dvbridge_gl_pack.c -o $D/t                      /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm ;;
       projector_policy) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/projector/projector_policy_test.cpp \
                           $X/network/ProjectorFeed.cpp $X/network/ProjectorLink.cpp -o $D/t ;;
       projector_link) $CXX ${WERR:-} -Wshadow $SAN -I $X/network $S/projector/projector_cli.cpp \
@@ -765,6 +768,7 @@ run() {
     vrr_pacer) timeout 60 $D/t 10 ;;
     chroma_shader) env $RG_GPU_ENV timeout 600 $D/t $K ;;
     copy_dither) env $RG_GPU_ENV timeout 600 $D/t ;;
+    copy_moved) env $RG_GPU_ENV timeout 600 $D/t ;;
     stereo-names|cefix-src|permemory-src|devchange-src|vpaudio-src) $RG_PY $D/t $K ;;
     edidpath) $D/t $IN/edid/lg-c5-direct.bin $IN/edid/lg-c5-sound-bar.bin $IN/edid/receiver-denon.bin \
                 $IN/edid/receiver-onkyo.bin $IN/edid/receiver-pioneer.bin -- $IN/edid/tv-lg-1.bin $IN/edid/tv-lg-2.bin \
@@ -882,6 +886,7 @@ pass_re() {
     precision_src) echo '^PRECISION-SRC PASSED$' ;;
     chroma_shader) echo '^CHROMA-SHADER PASSED$' ;;
     copy_dither) echo '^COPY-DITHER PASSED$' ;;
+    copy_moved) echo '^COPY-MOVED PASSED$' ;;
     projector_policy) echo '^PROJECTOR-POLICY PASSED$' ;;
     projector_link) echo '^PROJECTOR-LINK PASSED$' ;;
     projector_src) echo '^PROJECTOR-SRC PASSED$' ;;
@@ -1298,7 +1303,8 @@ stage_stereo() {
     fpcommit guifbo_gl fallback2d pc3d dirtyeyes r3d libasspar
   must_fail autodepth-old-rule 3
   must_fail hdr3d_gl-old-rule 19
-  must_fail stereo3d-old-rule 5
+  # (2.0, issue #50: and a 2D picture placed as Kodi gives it in every eye, 5 more)
+  must_fail stereo3d-old-rule 10
   # (issue #34: the right eye of each 3D layout, two frame sequences each; the base view alone taken for 3D)
   must_fail guifbo_gl-old-rule 9
   must_fail fallback2d-old-rule 1
@@ -1341,8 +1347,8 @@ stage_video() {
 }
 stage_chroma() {
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
-  check chroma_step chroma_src chroma_shader copy_dither gpu_disjoint disjoint_src precision_src
-  mutants chroma_step chroma_src chroma_shader copy_dither gpu_disjoint disjoint_src precision_src
+  check chroma_step chroma_src chroma_shader copy_dither copy_moved gpu_disjoint disjoint_src precision_src
+  mutants chroma_step chroma_src chroma_shader copy_dither copy_moved gpu_disjoint disjoint_src precision_src
   mutants_clean
 }
 
