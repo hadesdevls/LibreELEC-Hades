@@ -35,6 +35,11 @@ pre_build_target() {
 pre_make_target() {
   cd ${PKG_BUILD}/.${TARGET_NAME}
   sed -e "s,ln -s (lib.*),ln -snf \$${1}; ln -snf libbz2.so.${PKG_VERSION} libbz2.so,g" -i Makefile-libbz2_so
+  # Hades: Makefile-libbz2_so links the library without LDFLAGS: the flag that binds every symbol at load goes on
+  # its line
+  sed -e "s|\$(CC) -shared -Wl,-soname|\$(CC) -shared ${LDFLAGS_OPTIM_BINDNOW} -Wl,-soname|" -i Makefile-libbz2_so
+  [ "$(grep -c -F -- "\$(CC) -shared ${LDFLAGS_OPTIM_BINDNOW} -Wl,-soname" Makefile-libbz2_so)" = 1 ] ||
+    die "bzip2: Makefile-libbz2_so: the line that links the library is not the one expected"
 }
 
 make_target() {
