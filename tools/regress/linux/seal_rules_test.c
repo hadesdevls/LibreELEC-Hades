@@ -5,7 +5,8 @@
 // make it), on the host: the SCSI, ATA, NVMe and MMC commands that may go to a sealed disk, the usbfs ioctls, control
 // transfers and drivers of its USB device, the EFI variables that may be written, the changes on the boot partition,
 // the new openings for writing of a block device, the bios of a sealed disk and the identity of the partitions of the
-// system. Each check that keeps something out has a check here that fails without it (seal_rules.py mutants); the checks
+// system; and, for every device, where its firmware may come from and the commands that would give an NVMe controller
+// or a disk that is not sealed new firmware, or have the controller use memory of the PC at an address of its own. Each check that keeps something out has a check here that fails without it (seal_rules.py mutants); the checks
 // that let something through are here as well, so that a rule that keeps out too much is seen too. Built by run-linux.sh
 // against the header (RULES_H) with a shim of linux/types.h; prints one line per failed check and a summary; status 1 if
 // one failed. A check that crashes (a mutant without a test for a missing name) counts as failed, on its line.
@@ -70,6 +71,30 @@ static const u8 *ata12(u8 command, u8 features, u8 protocol)
   c[1] = (u8)(protocol << 1);
   c[3] = features;
   c[9] = command;
+  return c;
+}
+
+// ATA PASS-THROUGH(32) (variable length, service action 0x1ff0) with an ATA command
+static const u8 *ata32(u8 command)
+{
+  static u8 c[32];
+  memset(c, 0, sizeof(c));
+  c[0] = 0x7f;
+  c[7] = 0x18;
+  c[8] = 0x1f;
+  c[9] = 0xf0;
+  c[25] = command;
+  return c;
+}
+
+// another command of variable length: READ(32), service action 0x0009
+static const u8 *read32(void)
+{
+  static u8 c[32];
+  memset(c, 0, sizeof(c));
+  c[0] = 0x7f;
+  c[7] = 0x18;
+  c[9] = 0x09;
   return c;
 }
 
@@ -155,6 +180,58 @@ int main(void)
   CHECK(!hades_seal_nvme_ok(0x11, true));  // Firmware Image Download
   CHECK(!hades_seal_nvme_ok(0x09, true));  // Set Features
   CHECK(!hades_seal_nvme_ok(0x19, true));  // Security Send
+
+  // NVMe, to a controller with no sealed disk: everything for the user's disks, but its firmware and what has it use
+  // memory of the PC at an address of the command from then on
+  CHECK(hades_seal_nvme_other_ok(0x06, true, 0));          // Identify
+  CHECK(hades_seal_nvme_other_ok(0x02, true, 0));          // Get Log Page
+  CHECK(hades_seal_nvme_other_ok(0x80, true, 0));          // Format NVM
+  CHECK(hades_seal_nvme_other_ok(0x84, true, 0));          // Sanitize
+  CHECK(hades_seal_nvme_other_ok(0x81, true, 0));          // Security Send
+  CHECK(hades_seal_nvme_other_ok(0x0d, true, 0));          // Namespace Management
+  CHECK(hades_seal_nvme_other_ok(0x14, true, 0));          // Device Self-test
+  CHECK(hades_seal_nvme_other_ok(0x09, true, 0x06));       // Set Features: Volatile Write Cache
+  CHECK(hades_seal_nvme_other_ok(0x09, true, 0x80000002)); // Set Features: Power Management, saved
+  CHECK(hades_seal_nvme_other_ok(0x01, false, 0));         // I/O Write
+  CHECK(hades_seal_nvme_other_ok(0x02, false, 0));         // I/O Read
+  CHECK(hades_seal_nvme_other_ok(0x7d, false, 0));         // I/O Zone Append
+  CHECK(!hades_seal_nvme_other_ok(0x11, true, 0));         // Firmware Image Download
+  CHECK(!hades_seal_nvme_other_ok(0x10, true, 0));         // Firmware Commit
+  CHECK(!hades_seal_nvme_other_ok(0x00, true, 0));         // Delete I/O Submission Queue
+  CHECK(!hades_seal_nvme_other_ok(0x01, true, 0));         // Create I/O Submission Queue
+  CHECK(!hades_seal_nvme_other_ok(0x04, true, 0));         // Delete I/O Completion Queue
+  CHECK(!hades_seal_nvme_other_ok(0x05, true, 0));         // Create I/O Completion Queue
+  CHECK(!hades_seal_nvme_other_ok(0x7c, true, 0));         // Doorbell Buffer Config
+  CHECK(!hades_seal_nvme_other_ok(0x1d, true, 0));         // NVMe-MI Send
+  CHECK(!hades_seal_nvme_other_ok(0x0c, true, 0));         // Asynchronous Event Request (the kernel's)
+  CHECK(!hades_seal_nvme_other_ok(0x45, true, 0));         // Controller Data Queue
+  CHECK(!hades_seal_nvme_other_ok(0xc0, true, 0));         // its maker's own
+  CHECK(!hades_seal_nvme_other_ok(0xff, true, 0));
+  CHECK(!hades_seal_nvme_other_ok(0x09, true, 0x0d));       // Set Features: Host Memory Buffer
+  CHECK(!hades_seal_nvme_other_ok(0x09, true, 0x8000000d)); // the same, saved
+  CHECK(!hades_seal_nvme_other_ok(0x09, true, 0xc1));       // a feature of its maker's
+  CHECK(!hades_seal_nvme_other_ok(0x80, false, 0));         // I/O of its maker's
+  CHECK(!hades_seal_nvme_other_ok(0xff, false, 0));
+
+  // SCSI, to a device with no sealed disk: everything, but the standard ways to give it new firmware
+  CHECK(hades_seal_scsi_other_ok(cdb(0x28, 0), 10));        // READ(10)
+  CHECK(hades_seal_scsi_other_ok(cdb(0x2a, 0), 10));        // WRITE(10): the user's disk
+  CHECK(hades_seal_scsi_other_ok(cdb(0x12, 0), 6));         // INQUIRY
+  CHECK(hades_seal_scsi_other_ok(cdb(0, 0), 0));            // nothing to say
+  CHECK(!hades_seal_scsi_other_ok(cdb(0x3b, 0x05), 10));    // WRITE BUFFER: download microcode and save
+  CHECK(!hades_seal_scsi_other_ok(cdb(0x3b, 0x02), 10));    // WRITE BUFFER: data
+  CHECK(hades_seal_scsi_other_ok(ata16(0xec, 0, 4), 16));   // IDENTIFY DEVICE
+  CHECK(hades_seal_scsi_other_ok(ata16(0x35, 0, 6), 16));   // WRITE DMA EXT: the user's disk
+  CHECK(!hades_seal_scsi_other_ok(ata16(0x92, 0x03, 5), 16)); // DOWNLOAD MICROCODE
+  CHECK(!hades_seal_scsi_other_ok(ata16(0x93, 0x03, 6), 16)); // DOWNLOAD MICROCODE DMA
+  CHECK(!hades_seal_scsi_other_ok(ata16(0xec, 0, 4), 15));  // too short to say its command
+  CHECK(hades_seal_scsi_other_ok(ata12(0xec, 0, 4), 12));
+  CHECK(!hades_seal_scsi_other_ok(ata12(0x92, 0x03, 5), 12));
+  CHECK(!hades_seal_scsi_other_ok(ata12(0xec, 0, 4), 11));
+  CHECK(hades_seal_scsi_other_ok(ata32(0xec), 32));
+  CHECK(!hades_seal_scsi_other_ok(ata32(0x93), 32));
+  CHECK(!hades_seal_scsi_other_ok(ata32(0xec), 31));
+  CHECK(hades_seal_scsi_other_ok(read32(), 32));            // READ(32)
 
   // MMC: reads of the registers of the card
   CHECK(hades_seal_mmc_ok(8, false));
@@ -261,6 +338,12 @@ int main(void)
   CHECK(hades_seal_range_inside(2048, 8, 2048, 100));
   CHECK(!hades_seal_range_inside(2040, 16, 2048, 100));
   CHECK(!hades_seal_range_inside(2140, 16, 2048, 100));
+
+  // firmware for a device: only from the system image; data for the kernel (an EDID) from anywhere
+  CHECK(hades_seal_firmware_ok(true, false));
+  CHECK(!hades_seal_firmware_ok(false, false));
+  CHECK(hades_seal_firmware_ok(false, true));
+  CHECK(hades_seal_firmware_ok(true, true));
 
   // the identity of the partitions of the system
   CHECK(hades_seal_uuid_is("1A2B3C4D-0001-4E5F-8A9B-0C1D2E3F4A5B", "1a2b3c4d-0001-4e5f-8a9b-0c1d2e3f4a5b"));

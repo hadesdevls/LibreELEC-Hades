@@ -3231,8 +3231,9 @@ hide_from_usb_again() {
 # the kernel log that starts with "hades-iommu:", which the diagnostics keep. The entries that hide the internal
 # disks and lock the kernel down (Run and Live) ask for DMA translation (scripts/mkimage): with it a device
 # reaches only the memory that the kernel maps for its transfers, so that one whose firmware is not what its
-# maker made (the kernel loads firmware from files that root can put there, and the lockdown does not look at
-# them) cannot write to the memory of the kernel and undo what hides the disks. The integrated graphics stay as
+# maker made (in a start that is not sealed, the kernel loads firmware from files that root can put there, and
+# the lockdown does not look at them; a sealed one only from the system image) cannot write to the memory of the
+# kernel and undo what hides the disks. The integrated graphics stay as
 # they were: the AMD IOMMU driver keeps in passthrough a device that can share the address space of a program
 # (PASID), and on Intel igfx_off leaves the unit of the integrated graphics off. The other entries start as
 # LibreELEC does, every device in passthrough. What this start has is read from the kernel (sysfs), whatever
@@ -3348,7 +3349,7 @@ hades_iommu_report() {
   hades_iommu_log "DMA translation is on: $what"
 }
 
-# Hades: the seal (linux-9820 to 9824, security/hades/seal.c). Just before systemd starts, the init seals the disk that
+# Hades: the seal (linux-9820 to 9826, security/hades/seal.c). Just before systemd starts, the init seals the disk that
 # this system starts from, and only a restart takes the seal away. From then on, whatever runs, root included:
 #   - the disk is written only through the storage that is mounted already: no new opening of it or of its partitions
 #     for writing, no write outside its partitions, no SCSI, ATA, NVMe or MMC command that writes or reads its sectors,
@@ -3356,6 +3357,8 @@ hades_iommu_report() {
 #   - nothing on the boot partition changes but the diagnostics (hades-diag, and the switch DIAG-ON/DIAG-OFF);
 #   - no EFI variable is written but BootNext, to this system or to Windows (usr/lib/libreelec/hades-bootnext);
 #   - with the key of Secure Boot in its slot, the slot is not opened and its sectors are not read;
+#   - a device gets firmware only from the system image (firmware=: the image's own file in place of one that a person
+#     or a driver add-on put in the storage; an EDID from anywhere), and no device is sent new firmware of its own;
 #   - the kernel is locked down: integrity, or confidentiality with a key in the slot.
 # What would change the boot partition is asked for in the storage (/storage/.hades-requests, which internal-disks
 # writes while the system is sealed) and done here, at the next start, before the seal (hades_requests): what lowers
@@ -3684,7 +3687,7 @@ hades_seal_prepare() {
     fi
     # the other partitions of this disk, in the entries that show the internal disks (their own rules decide)
     [ "$HADES_ENTRY_HIDES" = no ] && others=allow
-    HADES_SEAL_LINE="flash=/sysroot/flash storage=/sysroot/storage${slot:+ slot=$slot}${list:+ bootnext=$list} others=$others"
+    HADES_SEAL_LINE="flash=/sysroot/flash firmware=/sysroot/usr/lib/kernel-overlays/base/lib/firmware storage=/sysroot/storage${slot:+ slot=$slot}${list:+ bootnext=$list} others=$others"
     HADES_SEAL_LOCK=$lock
   fi
   hades_system_down

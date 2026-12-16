@@ -1,0 +1,521 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 17:22:12 +0000
+Subject: [PATCH] hades-seal: once sealed, no device gets new firmware of its
+ own
+
+Firmware that a device keeps in its flash stays over a restart, and a restart is what takes the seal away; a device
+that reaches the memory of the PC by itself (DMA) could undo the seal with firmware made by root, where no IOMMU
+translates what it reaches. Once sealed (security/hades), these are refused, said in the kernel log and counted
+(gate "device" in /sys/kernel/security/hades/refused):
+  - NVMe, to a controller that holds no sealed disk (the one of the sealed disk has its own list already): of the
+    admin commands only those that neither give it new firmware nor have it use memory of the PC from then on at an
+    address that the command gives, which the kernel did not map for it or takes back when the command ends
+    (hades_seal_nvme_other_ok). So no Firmware Image Download or Firmware Commit, no Create or Delete of I/O queues,
+    no Doorbell Buffer Config, no Set Features of the Host Memory Buffer, no NVMe-MI Send, nothing of its maker's
+    own (admin 0xc0 to 0xff, I/O 0x80 to 0xff, features 0xc0 to 0xff). Format, Sanitize, the namespaces and the
+    security commands of the user's disks go as before;
+  - SCSI, to a device that holds no sealed disk: WRITE BUFFER, and DOWNLOAD MICROCODE in an ATA PASS-THROUGH of 12,
+    16 or 32 bytes (hades_seal_scsi_other_ok);
+  - Thunderbolt and USB4: a new NVM image of a router or of a retimer, and its authentication;
+  - amdgpu: an image of the VBIOS through the PSP (psp_vbflash), and its flash;
+  - Intel MEI: a program that opens the management engine (/dev/mei*, through which its firmware is updated and it
+    is set up); its drivers in the kernel (HDCP, PXP, the proxy of the GSC) go on;
+  - network devices: ETHTOOL_SEEPROM, ETHTOOL_FLASHDEV (also where it goes on to devlink), the flash update of
+    devlink, and the firmware of a transceiver module.
+A start without the seal does them all as before.
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_psp.c |  9 +++
+ drivers/misc/mei/main.c                 |  8 +++
+ drivers/nvme/host/ioctl.c               |  3 +-
+ drivers/thunderbolt/retimer.c           |  9 +++
+ drivers/thunderbolt/switch.c            |  9 +++
+ include/linux/hades_seal.h              | 13 +++-
+ include/linux/hades_seal_rules.h        | 92 +++++++++++++++++++++++++
+ net/devlink/dev.c                       |  5 ++
+ net/ethtool/ioctl.c                     |  9 +++
+ net/ethtool/module.c                    |  5 ++
+ security/hades/Kconfig                  |  5 +-
+ security/hades/seal.c                   | 38 +++++++++-
+ 12 files changed, 196 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_psp.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_psp.c
+index 0ce1ff2..17e4a91 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_psp.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_psp.c
+@@ -47,6 +47,7 @@
+ #include "amdgpu_ras.h"
+ #include "amdgpu_securedisplay.h"
+ #include "amdgpu_atomfirmware.h"
++#include <linux/hades_seal.h>
+ 
+ #define AMD_VBIOS_FILE_MAX_SIZE_B      (1024*1024*16)
+ 
+@@ -5248,6 +5249,10 @@ static ssize_t amdgpu_psp_vbflash_write(struct file *filp, struct kobject *kobj,
+ 	struct drm_device *ddev = dev_get_drvdata(dev);
+ 	struct amdgpu_device *adev = drm_to_adev(ddev);
+ 
++	/* Hades: once sealed, no new VBIOS (security/hades) */
++	if (hades_seal_device_refused("an image of the VBIOS (psp_vbflash)", adev->dev))
++		return -EPERM;
++
+ 	adev->psp.vbflash_done = false;
+ 
+ 	/* Safeguard against memory drain */
+@@ -5291,6 +5296,10 @@ static ssize_t amdgpu_psp_vbflash_read(struct file *filp, struct kobject *kobj,
+ 	void *fw_pri_cpu_addr;
+ 	int ret;
+ 
++	/* Hades: once sealed, no new VBIOS (security/hades) */
++	if (hades_seal_device_refused("the flash of the VBIOS (psp_vbflash)", adev->dev))
++		return -EPERM;
++
+ 	if (adev->psp.vbflash_image_size == 0)
+ 		return -EINVAL;
+ 
+diff --git a/drivers/misc/mei/main.c b/drivers/misc/mei/main.c
+index 4fbf0b3..3325961 100644
+--- a/drivers/misc/mei/main.c
++++ b/drivers/misc/mei/main.c
+@@ -25,6 +25,7 @@
+ #include <linux/interrupt.h>
+ 
+ #include <linux/mei.h>
++#include <linux/hades_seal.h>
+ 
+ #include "mei_dev.h"
+ #include "client.h"
+@@ -56,6 +57,13 @@ static int mei_open(struct inode *inode, struct file *file)
+ 	dev = idr_find(&mei_idr, iminor(inode));
+ 	if (!dev)
+ 		return -ENODEV;
++	/*
++	 * Hades: once sealed, no program reaches the engine of management (its
++	 * firmware updates, its own setup); its drivers in the kernel (HDCP,
++	 * PXP...) go on as before (security/hades)
++	 */
++	if (hades_seal_device_refused("a program to the management engine", &dev->dev))
++		return -EPERM;
+ 	get_device(&dev->dev);
+ 
+ 	mutex_lock(&dev->device_lock);
+diff --git a/drivers/nvme/host/ioctl.c b/drivers/nvme/host/ioctl.c
+index f1f2196..0633b66 100644
+--- a/drivers/nvme/host/ioctl.c
++++ b/drivers/nvme/host/ioctl.c
+@@ -129,7 +129,8 @@ static bool nvme_cmd_allowed(struct nvme_ctrl *ctrl, struct nvme_ns *ns,
+ 	 * what the seal's list has.
+ 	 */
+ 	if (hades_sealed() &&
+-	    hades_seal_nvme_refused(nvme_seal_guarded(ctrl), c->common.opcode, !ns))
++	    hades_seal_nvme_refused(nvme_seal_guarded(ctrl), c->common.opcode, !ns,
++				    le32_to_cpu(c->common.cdw10)))
+ 		return false;
+ 
+ 	/*
+diff --git a/drivers/thunderbolt/retimer.c b/drivers/thunderbolt/retimer.c
+index b1e8d9d..cd24dd1 100644
+--- a/drivers/thunderbolt/retimer.c
++++ b/drivers/thunderbolt/retimer.c
+@@ -10,6 +10,7 @@
+ #include <linux/delay.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/sched/signal.h>
++#include <linux/hades_seal.h>
+ 
+ #include "sb_regs.h"
+ #include "tb.h"
+@@ -66,6 +67,10 @@ static int nvm_write(void *priv, unsigned int offset, void *val, size_t bytes)
+ 	struct tb_retimer *rt = tb_to_retimer(nvm->dev);
+ 	int ret = 0;
+ 
++	/* Hades: once sealed, no new firmware for a retimer (security/hades) */
++	if (hades_seal_device_refused("a new NVM image", &rt->dev))
++		return -EPERM;
++
+ 	if (!mutex_trylock(&rt->tb->lock))
+ 		return restart_syscall();
+ 
+@@ -254,6 +259,10 @@ static ssize_t nvm_authenticate_store(struct device *dev,
+ 	struct tb_retimer *rt = tb_to_retimer(dev);
+ 	int val, ret;
+ 
++	/* Hades: once sealed, no new firmware for a retimer (security/hades) */
++	if (hades_seal_device_refused("the authentication of an NVM image", &rt->dev))
++		return -EPERM;
++
+ 	pm_runtime_get_sync(&rt->dev);
+ 
+ 	if (!mutex_trylock(&rt->tb->lock)) {
+diff --git a/drivers/thunderbolt/switch.c b/drivers/thunderbolt/switch.c
+index d22d8db..38cc63d 100644
+--- a/drivers/thunderbolt/switch.c
++++ b/drivers/thunderbolt/switch.c
+@@ -16,6 +16,7 @@
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/string_helpers.h>
++#include <linux/hades_seal.h>
+ 
+ #include "tb.h"
+ 
+@@ -313,6 +314,10 @@ static int nvm_write(void *priv, unsigned int offset, void *val, size_t bytes)
+ 	struct tb_switch *sw = tb_to_switch(nvm->dev);
+ 	int ret;
+ 
++	/* Hades: once sealed, no new firmware for a router (security/hades) */
++	if (hades_seal_device_refused("a new NVM image", &sw->dev))
++		return -EPERM;
++
+ 	if (!mutex_trylock(&sw->tb->lock))
+ 		return restart_syscall();
+ 
+@@ -2084,6 +2089,10 @@ static ssize_t nvm_authenticate_sysfs(struct device *dev, const char *buf,
+ 	struct tb_switch *sw = tb_to_switch(dev);
+ 	int val, ret;
+ 
++	/* Hades: once sealed, no new firmware for a router (security/hades) */
++	if (hades_seal_device_refused("the authentication of an NVM image", &sw->dev))
++		return -EPERM;
++
+ 	pm_runtime_get_sync(&sw->dev);
+ 
+ 	if (!mutex_trylock(&sw->tb->lock)) {
+diff --git a/include/linux/hades_seal.h b/include/linux/hades_seal.h
+index df5f293..0216491 100644
+--- a/include/linux/hades_seal.h
++++ b/include/linux/hades_seal.h
+@@ -15,7 +15,10 @@
+  *   - the key of the PC (its slot in /storage), when there is one, is not
+  *     opened, changed or read from the disk;
+  *   - a device gets firmware only from the system image (data that the
+- *     kernel reads for itself, as an EDID, from anywhere).
++ *     kernel reads for itself, as an EDID, from anywhere);
++ *   - no device is sent new firmware of its own (its flash, its NVM), and
++ *     an NVMe controller is not told to use memory of the PC that the
++ *     kernel did not give it.
+  * A disk that appears after the seal is treated as the disk of the system
+  * until its partitions have been read; if one of them is /flash or
+  * /storage, it is.
+@@ -58,6 +61,7 @@ enum hades_seal_gate {
+ 	HADES_SEAL_FLASH,	/* a change on /flash */
+ 	HADES_SEAL_SLOT,	/* the slot of the key */
+ 	HADES_SEAL_FIRMWARE,	/* firmware from outside the system image */
++	HADES_SEAL_DEVICE,	/* new firmware for a device, its own access to memory */
+ 	HADES_SEAL_GATES
+ };
+ 
+@@ -77,7 +81,7 @@ int hades_seal_blk_ioctl(struct block_device *bdev, const char *what);
+ bool hades_seal_disk_guarded(struct gendisk *disk);
+ bool hades_seal_scsi_refused(struct scsi_device *sdev, const u8 *cdb,
+ 			     unsigned int len, bool data_out);
+-bool hades_seal_nvme_refused(bool guarded, u8 opcode, bool admin);
++bool hades_seal_nvme_refused(bool guarded, u8 opcode, bool admin, u32 cdw10);
+ bool hades_seal_mmc_refused(struct gendisk *disk, u32 opcode, bool write_flag);
+ efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
+ 					 u32 attr, unsigned long size, void *data,
+@@ -86,6 +90,7 @@ bool hades_seal_efi_capsule_refused(void);
+ void hades_seal_refused(enum hades_seal_gate gate, const char *what);
+ struct file *hades_seal_firmware(struct file *file, const char *name,
+ 				 const char *suffix, bool data);
++bool hades_seal_device_refused(const char *what, struct device *dev);
+ 
+ /* the partitions of a disk were read (again), or a disk was added */
+ void hades_seal_disk_scanned(struct gendisk *disk, int ret);
+@@ -109,7 +114,8 @@ static inline int hades_seal_blk_ioctl(struct block_device *bdev, const char *wh
+ static inline bool hades_seal_disk_guarded(struct gendisk *disk) { return false; }
+ static inline bool hades_seal_scsi_refused(struct scsi_device *sdev, const u8 *cdb,
+ 					   unsigned int len, bool data_out) { return false; }
+-static inline bool hades_seal_nvme_refused(bool guarded, u8 opcode, bool admin) { return false; }
++static inline bool hades_seal_nvme_refused(bool guarded, u8 opcode, bool admin,
++					   u32 cdw10) { return false; }
+ static inline bool hades_seal_mmc_refused(struct gendisk *disk, u32 opcode, bool write_flag) { return false; }
+ static inline efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
+ 						       u32 attr, unsigned long size, void *data,
+@@ -121,6 +127,7 @@ static inline bool hades_seal_usb_guarded(struct usb_device *udev) { return fals
+ static inline void hades_seal_refused(enum hades_seal_gate gate, const char *what) { }
+ static inline struct file *hades_seal_firmware(struct file *file, const char *name,
+ 					       const char *suffix, bool data) { return file; }
++static inline bool hades_seal_device_refused(const char *what, struct device *dev) { return false; }
+ 
+ #endif /* CONFIG_SECURITY_HADES_SEAL */
+ 
+diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
+index 963e720..acb2d19 100644
+--- a/include/linux/hades_seal_rules.h
++++ b/include/linux/hades_seal_rules.h
+@@ -89,6 +89,53 @@ static inline bool hades_seal_scsi_ok(const u8 *cdb, unsigned int len,
+ 	return false; /* seal-check: scsi-default */
+ }
+ 
++/* DOWNLOAD MICROCODE (PIO and DMA): the ATA command that gives a disk new firmware */
++static inline bool hades_seal_ata_microcode(u8 command)
++{
++	return command == 0x92 || command == 0x93;
++}
++
++/*
++ * A SCSI command to a device that holds no sealed disk, once sealed: the
++ * disks are the user's and everything goes, but the commands of the standards
++ * that give a device new firmware, which it would keep over a restart:
++ * WRITE BUFFER (whose modes download microcode), and DOWNLOAD MICROCODE in an
++ * ATA PASS-THROUGH of 12, 16 or 32 bytes (one too short to say its command is
++ * refused). Such a device (SATA, USB) reaches the memory of the PC only
++ * through its controller; the commands of its maker (vendor specific) are not
++ * told apart, and go as before.
++ */
++static inline bool hades_seal_scsi_other_ok(const u8 *cdb, unsigned int len)
++{
++	if (len < 1)
++		return true;
++	switch (cdb[0]) {
++	case 0x3b:	/* WRITE BUFFER */
++		return false; /* seal-check: scsi-write-buffer */
++	case 0xa1:	/* ATA PASS-THROUGH(12) */
++		if (len < 12) /* seal-check: ata12-short */
++			return false;
++		if (hades_seal_ata_microcode(cdb[9])) /* seal-check: ata12-microcode */
++			return false;
++		return true;
++	case 0x85:	/* ATA PASS-THROUGH(16) */
++		if (len < 16) /* seal-check: ata16-short */
++			return false;
++		if (hades_seal_ata_microcode(cdb[14])) /* seal-check: ata16-microcode */
++			return false;
++		return true;
++	case 0x7f:	/* variable length: ATA PASS-THROUGH(32), service action 0x1ff0 */
++		if (len < 10 || cdb[8] != 0x1f || cdb[9] != 0xf0)
++			return true;
++		if (len < 32) /* seal-check: ata32-short */
++			return false;
++		if (hades_seal_ata_microcode(cdb[25])) /* seal-check: ata32-microcode */
++			return false;
++		return true;
++	}
++	return true;
++}
++
+ /* ---------------------------------------------------------------- NVMe */
+ 
+ /*
+@@ -110,6 +157,51 @@ static inline bool hades_seal_nvme_ok(u8 opcode, bool admin)
+ 	return false; /* seal-check: nvme-default */
+ }
+ 
++/*
++ * A command to an NVMe controller that holds no sealed disk, once sealed. The
++ * disks are the user's; but the controller reaches the memory of the PC by
++ * itself (DMA, which an IOMMU translates only in the starts that ask for it),
++ * so of the admin commands only these, which neither give it new firmware nor
++ * have it use memory of the PC from then on at an address of the command
++ * (which the kernel did not give it, or takes back when the command ends:
++ * the queues, the Host Memory Buffer, the doorbell buffer):
++ */
++static inline bool hades_seal_nvme_other_ok(u8 opcode, bool admin, u32 cdw10)
++{
++	if (!admin) {
++		/* I/O: what the command set defines; not its maker's own (0x80 to 0xff) */
++		if (opcode >= 0x80) /* seal-check: nvme-io-vendor */
++			return false;
++		return true;
++	}
++	switch (opcode) {
++	case 0x02:	/* Get Log Page */
++	case 0x06:	/* Identify */
++	case 0x08:	/* Abort */
++	case 0x0a:	/* Get Features */
++	case 0x0d:	/* Namespace Management */
++	case 0x14:	/* Device Self-test */
++	case 0x15:	/* Namespace Attachment */
++	case 0x18:	/* Keep Alive */
++	case 0x19:	/* Directive Send */
++	case 0x1a:	/* Directive Receive */
++	case 0x1e:	/* NVMe-MI Receive */
++	case 0x80:	/* Format NVM */
++	case 0x81:	/* Security Send */
++	case 0x82:	/* Security Receive */
++	case 0x84:	/* Sanitize */
++	case 0x86:	/* Get LBA Status */
++		return true;
++	case 0x09:	/* Set Features: not the Host Memory Buffer, nor its maker's own */
++		if ((cdw10 & 0xff) == 0x0d) /* seal-check: nvme-hmb */
++			return false;
++		if ((cdw10 & 0xff) >= 0xc0) /* seal-check: nvme-feature-vendor */
++			return false;
++		return true;
++	}
++	return false; /* seal-check: nvme-other-default */
++}
++
+ /* ---------------------------------------------------------------- MMC */
+ 
+ /* MMC_IOC_CMD and MMC_IOC_MULTI_CMD to a sealed card: reads of its registers */
+diff --git a/net/devlink/dev.c b/net/devlink/dev.c
+index b7e5aeb..a235738 100644
+--- a/net/devlink/dev.c
++++ b/net/devlink/dev.c
+@@ -7,6 +7,7 @@
+ #include <linux/device.h>
+ #include <net/genetlink.h>
+ #include <net/sock.h>
++#include <linux/hades_seal.h>
+ #include "devl_internal.h"
+ 
+ struct devlink_info_req {
+@@ -1140,6 +1141,10 @@ int devlink_nl_flash_update_doit(struct sk_buff *skb, struct genl_info *info)
+ 	u32 supported_params;
+ 	int ret;
+ 
++	/* Hades: once sealed, no new firmware for a device (security/hades) */
++	if (hades_seal_device_refused("a devlink flash update", devlink->dev))
++		return -EPERM;
++
+ 	if (!devlink->ops->flash_update)
+ 		return -EOPNOTSUPP;
+ 
+diff --git a/net/ethtool/ioctl.c b/net/ethtool/ioctl.c
+index 4839ef1..31148d4 100644
+--- a/net/ethtool/ioctl.c
++++ b/net/ethtool/ioctl.c
+@@ -33,6 +33,7 @@
+ #include <net/flow_offload.h>
+ #include <net/netdev_lock.h>
+ #include <net/netdev_queues.h>
++#include <linux/hades_seal.h>
+ 
+ #include "common.h"
+ #include "../core/dev.h"
+@@ -2056,6 +2057,10 @@ static int ethtool_set_eeprom(struct net_device *dev, void __user *useraddr)
+ 	u8 *data;
+ 	int ret = 0;
+ 
++	/* Hades: once sealed, the EEPROM (or flash) of a network device is not written (security/hades) */
++	if (hades_seal_device_refused("ETHTOOL_SEEPROM", &dev->dev))
++		return -EPERM;
++
+ 	if (!ops->set_eeprom || !ops->get_eeprom_len ||
+ 	    !ops->get_eeprom_len(dev))
+ 		return -EOPNOTSUPP;
+@@ -2747,6 +2752,10 @@ static int ethtool_set_value(struct net_device *dev, char __user *useraddr,
+ static int
+ ethtool_flash_device(struct net_device *dev, struct ethtool_devlink_compat *req)
+ {
++	/* Hades: once sealed, no new firmware for a network device, here or by devlink (security/hades) */
++	if (hades_seal_device_refused("ETHTOOL_FLASHDEV", &dev->dev))
++		return -EPERM;
++
+ 	if (!dev->ethtool_ops->flash_device) {
+ 		req->devlink = netdev_to_devlink_get(dev);
+ 		return 0;
+diff --git a/net/ethtool/module.c b/net/ethtool/module.c
+index 9cf670e..44de2d6 100644
+--- a/net/ethtool/module.c
++++ b/net/ethtool/module.c
+@@ -5,6 +5,7 @@
+ #include <linux/sfp.h>
+ #include <net/devlink.h>
+ #include <net/netdev_lock.h>
++#include <linux/hades_seal.h>
+ 
+ #include "bitset.h"
+ #include "common.h"
+@@ -421,6 +422,10 @@ int ethnl_act_module_fw_flash(struct sk_buff *skb, struct genl_info *info)
+ 	struct net_device *dev;
+ 	int ret;
+ 
++	/* Hades: once sealed, no new firmware for a transceiver module (security/hades) */
++	if (hades_seal_device_refused("a firmware for a transceiver module", NULL))
++		return -EPERM;
++
+ 	ret = ethnl_parse_header_dev_get(&req_info,
+ 					 tb[ETHTOOL_A_MODULE_FW_FLASH_HEADER],
+ 					 genl_info_net(info), info->extack,
+diff --git a/security/hades/Kconfig b/security/hades/Kconfig
+index b37e326..2a04f8a 100644
+--- a/security/hades/Kconfig
++++ b/security/hades/Kconfig
+@@ -11,8 +11,9 @@ config SECURITY_HADES_SEAL
+ 	  slot of the key, sends it a pass-through command that is not on a
+ 	  list of those that only read what the disk says of itself, changes
+ 	  the boot partition but for the diagnostics, or writes an EFI
+-	  variable but BootNext to this entry or to Windows; and a device gets
+-	  firmware only from the system image. A disk that comes
++	  variable but BootNext to this entry or to Windows; a device gets
++	  firmware only from the system image, and none is sent new firmware
++	  of its own. A disk that comes
+ 	  back after the seal is guarded until its partitions say what it is.
+ 	  The kernel must be locked down before it is set.
+ 
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index f7e33e6..6259722 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -81,6 +81,7 @@ static const char * const gate_names[HADES_SEAL_GATES] = {
+ 	[HADES_SEAL_FLASH] = "flash",
+ 	[HADES_SEAL_SLOT] = "slot",
+ 	[HADES_SEAL_FIRMWARE] = "firmware",
++	[HADES_SEAL_DEVICE] = "device",
+ };
+ static atomic_long_t refused_count[HADES_SEAL_GATES];
+ static DEFINE_RATELIMIT_STATE(refused_rs, 5 * HZ, 50);
+@@ -303,8 +304,15 @@ static bool sdev_guarded(struct scsi_device *sdev)
+ bool hades_seal_scsi_refused(struct scsi_device *sdev, const u8 *cdb,
+ 			     unsigned int len, bool data_out)
+ {
+-	if (!hades_sealed() || !sdev_guarded(sdev))
++	if (!hades_sealed())
+ 		return false;
++	if (!sdev_guarded(sdev)) {
++		if (hades_seal_scsi_other_ok(cdb, len))
++			return false;
++		refuse(HADES_SEAL_DEVICE, "SCSI command %*phN to %s: new firmware for it",
++		       (int)min(len, 16U), cdb, dev_name(&sdev->sdev_gendev));
++		return true;
++	}
+ 	if (hades_seal_scsi_ok(cdb, len, data_out))
+ 		return false;
+ 	refuse(HADES_SEAL_SCSI, "SCSI command %*phN%s to %s",
+@@ -314,10 +322,18 @@ bool hades_seal_scsi_refused(struct scsi_device *sdev, const u8 *cdb,
+ }
+ EXPORT_SYMBOL_GPL(hades_seal_scsi_refused);
+ 
+-bool hades_seal_nvme_refused(bool guarded, u8 opcode, bool admin)
++bool hades_seal_nvme_refused(bool guarded, u8 opcode, bool admin, u32 cdw10)
+ {
+-	if (!hades_sealed() || !guarded)
++	if (!hades_sealed())
+ 		return false;
++	if (!guarded) {
++		if (hades_seal_nvme_other_ok(opcode, admin, cdw10))
++			return false;
++		refuse(HADES_SEAL_DEVICE,
++		       "NVMe %s command 0x%02x (cdw10 0x%08x) to a controller with no sealed disk",
++		       admin ? "admin" : "I/O", opcode, cdw10);
++		return true;
++	}
+ 	if (hades_seal_nvme_ok(opcode, admin))
+ 		return false;
+ 	refuse(HADES_SEAL_NVME, "NVMe %s command 0x%02x", admin ? "admin" : "I/O",
+@@ -451,6 +467,22 @@ struct file *hades_seal_firmware(struct file *file, const char *name,
+ }
+ EXPORT_SYMBOL_GPL(hades_seal_firmware);
+ 
++/*
++ * What would write new firmware into a device (its flash, its NVM, an image
++ * that it checks and takes), or reach its engine of management, once sealed:
++ * refused, whatever the device. Its firmware is code that it keeps over a
++ * restart, and a device that reaches the memory of the PC by itself could
++ * undo the seal with it where no IOMMU translates what it reaches.
++ */
++bool hades_seal_device_refused(const char *what, struct device *dev)
++{
++	if (!hades_sealed())
++		return false;
++	refuse(HADES_SEAL_DEVICE, "%s%s%s", what, dev ? " to " : "", dev ? dev_name(dev) : "");
++	return true;
++}
++EXPORT_SYMBOL_GPL(hades_seal_device_refused);
++
+ /* ---------------------------------------------------------------- the LSM: /flash and the slot */
+ 
+ static bool on_sealed_part(const struct super_block *sb, const char *uuid)

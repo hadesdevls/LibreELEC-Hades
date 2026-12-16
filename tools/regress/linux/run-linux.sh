@@ -38,11 +38,12 @@
 #           the tunnel through each input path of amdgpu.dvbridge_dce_input, the way out, the InfoFrames, the read back,
 #           the CRC and the checks of amdgpu_dm. And the other way: each mutation of dce/mutate.py, on a copy of the
 #           source, caught by the ordinary scenarios or by the checks of the tunnel.
-#   sealrules  the seal of the disk of the system (hades_seal_rules.h, made by linux-9820 and read by 9820 to 9823): the
+#   sealrules  the seal of the disk of the system (hades_seal_rules.h, made by linux-9820 and read by 9820 to 9826): the
 #           header, which only the patches make, from every part of them for it in the order of scripts/unpack and with
 #           -F0, built on the host with a test (seal_rules_test.c) of what may still reach a sealed disk (SCSI, ATA, NVMe and MMC
 #           commands, usbfs, control transfers and drivers of its USB device), the EFI variables that may be written,
-#           the changes on the boot partition, the openings and bios of a block device and the partitions of the system;
+#           the changes on the boot partition, the openings and bios of a block device and the partitions of the system,
+#           where firmware may come from, and what would give a device that is not sealed new firmware (NVMe, SCSI, ATA);
 #           what is let through is checked as well as what is kept out. And the other way: one mutant for each check
 #           marked "seal-check:" in the header (seal_rules.py), built in place of it, and the test must fail on every one.
 # usage: run-linux.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
