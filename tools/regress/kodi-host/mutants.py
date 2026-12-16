@@ -430,6 +430,18 @@ MUTANTS = [
       {'vaapireuse': 4}),
     m('vaapi-kind-not-kept-at-open', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp',
       [('  m_streamKind = VAAPI::StreamSurfaceKind(*avctx);\n', '')], {'vaapireuse': 1}),
+    # (2.0) passed-through DTS of encoder version 6 at 0 dB: left as before (16 cores, their second rewrite, the log,
+    # the DTS-HD core, and the Rev2AUX core of VERNUM 6 now told as "no gain"), its VERNUM kept (the frame's own check
+    # gives the bytes back), its gain counted as that of VERNUM 7, and a core of another VERNUM rewritten
+    m('dts-version6-left', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('    else if (core.vernum != 6 && core.vernum != 7)\n', '    else if (core.vernum != 7)\n')], {'dialnorm': 51}),
+    m('dts-version6-kept', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('    DETAIL::WriteBits(data, DETAIL::DTS_VERNUM_BIT, 4, 7);\n', '')], {'dialnorm': 50}),
+    m('dts-version6-gain', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('    result.attenuation = static_cast<int>(core.dialnorm) + (version6 ? 16 : 0);\n',
+        '    result.attenuation = static_cast<int>(core.dialnorm);\n')], {'dialnorm': 19}),
+    m('dts-other-version-rewritten', 'xbmc/cores/AudioEngine/Utils/DialnormOverride.h',
+      [('    else if (core.vernum != 6 && core.vernum != 7)\n', '    else if (false)\n')], {'dialnorm': 4}),
     m('cecline-nack-dead', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  if (status & (TX_OK | TX_NACK))', '  if (status & TX_OK)')], {'cecline': 1}),
     m('cecline-one-is-enough', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  return deadInRow >= DEAD_IN_ROW;', '  return deadInRow >= 1;')], {'cecline': 5}),
     # (Hades 1.2) one poll a look, as before: libCEC was asked to open the line between two polls without a result

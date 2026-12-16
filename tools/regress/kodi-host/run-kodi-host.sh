@@ -60,7 +60,9 @@
 #             the immutable properties of a DRM object, told by their flag (drmimmutable_test.cpp: DRMObject.cpp over
 #             a libdrm made there, and the plane moved under an immutable one only where it went down), the VA-API
 #             decoder kept for a new sequence only where it decodes to the same depth and chroma (vaapireuse_test.cpp:
-#             VAAPIStreamFormat.h with libavutil, and in the source Reuse() and Open()),
+#             VAAPIStreamFormat.h with libavutil, and in the source Reuse() and Open()), the dialogue
+#             normalisation of passed-through DTS at 0 dB, from VERNUM 6 and 7 alike (dialnorm_test.cpp:
+#             DialnormOverride.h on core frames made there, read again by AudioPresentation.h),
 #             and a drain of the video decoder that keeps the picture the renderer had no room for
 #             (decoderdrain_test.cpp: DecoderDrain.h, and in the source that VideoPlayerVideo drains only through it),
 #             and why an HLG video stays HLG where HLG as Dolby Vision cannot take it (hlgreason_test.cpp:
@@ -525,6 +527,7 @@ build() {
                       -isystem $DRM -isystem $DRM/libdrm $K/$GB/drm/DRMObject.cpp $S/fix/drmimmutable_test.cpp -o $D/t ;;
       vaapireuse) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -DKODI_TREE="\"$K\"" -I $X -isystem $FF/include \
                     $S/fix/vaapireuse_test.cpp $FF/lib/libavutil.a -lm -o $D/t ;;
+      dialnorm) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I $X $S/fix/dialnorm_test.cpp -o $D/t ;;
       pieces) $RG_PY $S/fix/pieces_gen.py $K $D/gen && $CXX $SAN -fno-sanitize-recover=all -I $D/gen -I $S/fix/stubs \
                 -I $K/$GB/drm -I $X -isystem $DRM -isystem $DRM/libdrm $K/$GB/drm/DRMConnector.cpp $K/$GB/drm/DRMObject.cpp \
                 $S/fix/pieces_test.cpp -o $D/t ;;
@@ -1271,10 +1274,12 @@ stage_fix() {
   # ("bounded" waits a minute: it runs beside the others)
   check drmconnector-bounded &
   check render_refused drmconnector-connected drmconnector-never drmconnector-kept drmconnector-failed retiredkept \
-    pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse
+    pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
+    dialnorm
   wait
   mutants render_refused drmconnector-never drmconnector-kept drmconnector-failed drmconnector-bounded retiredkept \
-    pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse
+    pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
+    dialnorm
   mutants_clean
 }
 stage_own() {
