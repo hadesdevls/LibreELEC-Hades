@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:33:48 +0000
+Subject: [PATCH] hades-seal: a drive is proven only on the disk it was proven
+ on
+
+The kernel kept a partition that proved the secret of the drive by its
+number of device, and the init kept what the kernel said of it by its
+name, for the whole start. A medium put in the place of the drive during
+the start (a card reader, a stick swapped while the PC waits) can take
+that name and that number: it was then taken for the drive without being
+read, and the seal let it be the storage although a copy carried its
+PARTUUID.
+
+The kernel now keeps, with the partition, the sequence number of its
+disk (diskseq), which it gives each disk anew, and a partition counts as
+proven only on that disk (hades_seal_proven_same). The seal asks it of
+the disk that is mounted as the storage when it seals. A start whose
+drive stays in place is as before.
+---
+ include/linux/hades_seal.h       |  2 +-
+ include/linux/hades_seal_rules.h | 13 +++++++++++++
+ security/hades/drive.c           | 27 +++++++++++++++++----------
+ security/hades/seal.c            | 22 +++++++++++++---------
+ 4 files changed, 44 insertions(+), 20 deletions(-)
+
+diff --git a/include/linux/hades_seal.h b/include/linux/hades_seal.h
+index 44674b8..d293334 100644
+--- a/include/linux/hades_seal.h
++++ b/include/linux/hades_seal.h
+@@ -93,7 +93,7 @@ efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
+ 					 bool nonblocking);
+ bool hades_seal_efi_capsule_refused(void);
+ /* the secret of the drive (security/hades/drive.c) */
+-bool hades_drive_proven(dev_t dev, u64 *start);
++bool hades_drive_proven(dev_t dev, u64 diskseq, u64 *start);
+ int hades_drive_securityfs(struct dentry *dir);
+ /* arch/x86/platform/efi/quirks.c: around its own writes of the variable DUMMY */
+ void hades_seal_efi_dummy(bool on);
+diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
+index 51638fb..775b974 100644
+--- a/include/linux/hades_seal_rules.h
++++ b/include/linux/hades_seal_rules.h
+@@ -825,6 +825,19 @@ static inline bool hades_seal_drives_none(int err)
+ 	return err == -ENODEV; /* seal-check: drives-none */
+ }
+ 
++/*
++ * A partition that this start proved, or gave a secret, on a disk whose
++ * sequence number (diskseq) was then @then, is still that disk (@now): a
++ * medium put in its place may take its name and its number of device, never
++ * its sequence number, which the kernel gives each disk anew. 0 is none.
++ */
++static inline bool hades_seal_proven_same(u64 then, u64 now)
++{
++	if (!then || then != now) /* seal-check: proven-same-disk */
++		return false;
++	return true;
++}
++
+ /*
+  * The sectors of an entry may be read on a partition (@part_sectors long):
+  * only where the entry names the partition's PARTUUID (@same_uuid), so that no
+diff --git a/security/hades/drive.c b/security/hades/drive.c
+index b2fd50a..d3811a9 100644
+--- a/security/hades/drive.c
++++ b/security/hades/drive.c
+@@ -40,10 +40,11 @@
+  *                    the drive's secrets: "usable", or "unusable file" (one
+  *                    that the kernel did not make: of another size, with
+  *                    holes, or in more runs)
+- * A partition proven, or made, is kept for the seal: it may then be the
+- * storage although a copy carries its PARTUUID (hades_seal_unique_ok), and
+- * the sectors where it was proven are kept from reads as the file is (a write
+- * may go over them: hades_seal_slot_kept).
++ * A partition proven, or made, is kept for the seal with the sequence number
++ * of its disk (a medium put in its place is not it: hades_seal_proven_same):
++ * it may then be the storage although a copy carries its PARTUUID
++ * (hades_seal_unique_ok), and the sectors where it was proven are kept from
++ * reads as the file is (a write may go over them: hades_seal_slot_kept).
+  *
+  * Copyright (C) 2026-present Hades
+  */
+@@ -81,17 +82,21 @@ static DEFINE_MUTEX(drive_mutex);
+ static char drive_answer[128];
+ static int nproven;
+ static dev_t proven_dev[PROVEN_MAX];
++static u64 proven_seq[PROVEN_MAX];
+ static u64 proven_start[PROVEN_MAX];
+ 
+-/* the partition @dev was proven (or made) in this start; where its secret is, in @start */
+-bool hades_drive_proven(dev_t dev, u64 *start)
++/*
++ * The partition @dev, of the disk whose sequence number is @diskseq now, was
++ * proven (or made) in this start, on that disk; where its secret is, in @start
++ */
++bool hades_drive_proven(dev_t dev, u64 diskseq, u64 *start)
+ {
+ 	bool found = false;
+ 	int i;
+ 
+ 	mutex_lock(&drive_mutex);
+ 	for (i = 0; i < nproven; i++) {
+-		if (proven_dev[i] == dev) {
++		if (proven_dev[i] == dev && hades_seal_proven_same(proven_seq[i], diskseq)) {
+ 			if (start)
+ 				*start = proven_start[i];
+ 			found = true;
+@@ -102,18 +107,20 @@ bool hades_drive_proven(dev_t dev, u64 *start)
+ 	return found;
+ }
+ 
+-static void keep_proven(dev_t dev, u64 start)
++static void keep_proven(dev_t dev, u64 diskseq, u64 start)
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < nproven; i++) {
+ 		if (proven_dev[i] == dev) {
++			proven_seq[i] = diskseq;
+ 			proven_start[i] = start;
+ 			return;
+ 		}
+ 	}
+ 	if (nproven < PROVEN_MAX) {
+ 		proven_dev[nproven] = dev;
++		proven_seq[nproven] = diskseq;
+ 		proven_start[nproven++] = start;
+ 	}
+ }
+@@ -266,7 +273,7 @@ static void drive_check(dev_t dev)
+ 		drive_hash(page_address(page), hash);
+ 		memzero_explicit(page_address(page), PAGE_SIZE);
+ 		if (!crypto_memneq(hash, e, SHA256_DIGEST_SIZE)) {
+-			keep_proven(dev, start);
++			keep_proven(dev, bdev->bd_disk->diskseq, start);
+ 			answer("proven");
+ 			pr_info("%pg proves the drive (entry %d of %d)\n", bdev, i + 1, n);
+ 			break;
+@@ -492,7 +499,7 @@ static void drive_make(const char *path)
+ 			bdev);
+ 	invalidate_mapping_pages(inode->i_mapping, 0, -1);
+ 	invalidate_bdev(bdev);
+-	keep_proven(bdev->bd_dev, start);
++	keep_proven(bdev->bd_dev, bdev->bd_disk->diskseq, start);
+ 	answer("made %s", uuid);
+ 	pr_info("a new secret in %pg (PARTUUID %s), place %d of its file, entry %d of %d\n",
+ 		bdev, uuid, k + 1, at + 1, n);
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index 8015e41..7e5b80f 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -947,17 +947,18 @@ out:
+ }
+ 
+ /*
+- * Where this start proved the secret of the drive in the storage (@dev), if
+- * not where its file is now (one that something moved before the seal): kept
+- * too, as one more range of the slot of the secret.
++ * Where this start proved the secret of the drive in the storage (@dev, on the
++ * disk of sequence number @diskseq), if not where its file is now (one that
++ * something moved before the seal): kept too, as one more range of the slot
++ * of the secret.
+  */
+-static int note_proven(dev_t dev, sector_t part_start)
++static int note_proven(dev_t dev, u64 diskseq, sector_t part_start)
+ {
+ 	struct seal_slot *s = &seal.slots[1];
+ 	u64 at;
+ 	int r;
+ 
+-	if (!hades_drive_proven(dev, &at))
++	if (!hades_drive_proven(dev, diskseq, &at))
+ 		return 0;
+ 	for (r = 0; r < s->n; r++) {
+ 		if (s->rel[r] <= at && at + HADES_DRIVE_SECTORS <= s->rel[r] + s->len[r])
+@@ -1033,6 +1034,7 @@ static int do_seal(char *line, bool dry)
+ 	char *flash = NULL, *storage = NULL, *slot = NULL, *bootnext = NULL;
+ 	char *writable = NULL, *firmware = NULL, *drive = NULL, *tok, *val;
+ 	dev_t flash_dev = 0, flash_whole = 0, storage_dev = 0, storage_whole = 0;
++	u64 storage_seq = 0;
+ 	struct path storage_path;
+ 	bool have_storage = false, proven = false;
+ 	int err;
+@@ -1089,9 +1091,11 @@ static int do_seal(char *line, bool dry)
+ 	if (storage) {
+ 		err = mounted_part(storage, seal.storage, &storage_path, &storage_dev,
+ 				   &storage_whole);
+-		if (!err)
++		if (!err) {
+ 			have_storage = true;
+-		else if (err != -ENODEV)
++			/* (the disk that is mounted now: the one proven, never a medium in its place) */
++			storage_seq = storage_path.mnt->mnt_sb->s_bdev->bd_disk->diskseq;
++		} else if (err != -ENODEV)
+ 			return err;
+ 		/* (-ENODEV: the storage is not on a partition, as in live mode) */
+ 	}
+@@ -1103,7 +1107,7 @@ static int do_seal(char *line, bool dry)
+ 	 * this start proved by its secret, /flash on its disk (hades_seal_unique_ok).
+ 	 */
+ 	proven = have_storage && storage_whole == flash_whole &&
+-		 hades_drive_proven(storage_dev, NULL);
++		 hades_drive_proven(storage_dev, storage_seq, NULL);
+ 	if (!hades_seal_unique_ok(partitions_with(seal.flash),
+ 				  have_storage ? partitions_with(seal.storage) : 0,
+ 				  have_storage, proven)) {
+@@ -1163,7 +1167,7 @@ static int do_seal(char *line, bool dry)
+ 		}
+ 		err = note_slot(1, drive, &storage_path);
+ 		if (!err)
+-			err = note_proven(storage_dev,
++			err = note_proven(storage_dev, storage_seq,
+ 					  storage_path.mnt->mnt_sb->s_bdev->bd_start_sect);
+ 		if (err) {
+ 			pr_err("not sealed: the sectors of %s cannot be told (%d)\n",

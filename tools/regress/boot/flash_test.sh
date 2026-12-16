@@ -31,14 +31,15 @@
 # host interfaces), at most eight devices (case 16), and the tables of ACPI that did not load, with a word on the BIOS
 # when the DSDT is one of them, or the errors of their code that the kernel went past to load them (case 17).
 #
-# The secret of the drive (linux-9930 and 9931; hades_drive_*, cases 28 to 36): the storage that proves the drive, and
-# the boot partition on its disk, are taken whatever else carries their identifiers and their PARTUUIDs (a copy that
-# root wrote), at once where no other partition of the PC proves a drive; with two that prove it (a copy made with dd) or
+# The secret of the drive (linux-9930 to 9932; hades_drive_*, cases 28 to 37): the storage that proves the drive, and the
+# boot partition on its disk, are taken whatever else carries their identifiers and their PARTUUIDs (a copy that root
+# wrote), at once where no other partition of the PC proves a drive; with two that prove it (a copy made with dd) or
 # none, as before. A drive that proves nothing starts, with Secure Boot and a list with entries (or a list that the kernel
 # cannot read, case 36), only after Enter or the power button at the computer (read from the input devices by dd, tr and
 # awk), and the screen says what it is; a start that cannot be proven (a boot partition over the network, a storage on
-# another disk) is asked every time. The kernel is a stand-in (hades_drive_order: the list, and the devices whose
-# partition proves it), and so are the input devices (files of events as the kernel gives them).
+# another disk) is asked every time, and a medium put in the place of the drive during the start is asked about again
+# (case 37). The kernel is a stand-in (hades_drive_order: the list, and the devices whose partition proves it), and so
+# are the input devices (files of events as the kernel gives them).
 #
 # Once the partition is mounted, a start with DMA translation sets kernel.iommu_group_type_locked (hades_iommu_lock), and
 # says so in the kernel log when the kernel has no such switch; that is done before /flash/post-flash.sh runs (read in the
@@ -130,6 +131,11 @@ partition() {
   echo "$2" > "$R/sys/block/$1/$1$2/partition"
   echo "$2" > "$R/sys/class/block/$1$2/partition"
   printf 'MAJOR=8\nPARTN=%s\nPARTUUID=%s\n' "$2" "$3" > "$R/sys/class/block/$1$2/uevent"
+  # (the sequence number of its disk: a new one for each disk, as the kernel gives them)
+  if [ ! -e "$R/sys/block/$1/diskseq" ]; then
+    n=$(cat "$R/seqn" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$R/seqn"
+    echo "$n" > "$R/sys/block/$1/diskseq"
+  fi
   if [ ! -e "$R/sys/class/block/$1$2/dev" ]; then
     n=$(cat "$R/devn" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$R/devn"
     echo "8:$n" > "$R/sys/class/block/$1$2/dev"
@@ -929,6 +935,28 @@ cases() {
   [ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ] && [ $r5 = 0 ]
   check "36 a list that cannot be read ($r1 $r2 $r3 $r4 $r5)" $?
 
+  echo "37. What the kernel said of a partition is kept for its disk (its sequence number): the stick proves it, then a"
+  echo "    medium is put in its place (same name, a new number) that does not: asked about again, and with Secure Boot"
+  echo "    asked at the computer; the same disk is asked about once; a disk without a number, every time"
+  laptop DMA-FQ; stick; drive 1 sda2; echo now > "$R/when"
+  run "hades_drive_check /dev/sda2; echo \"is1=\$HADES_DRIVE_IS\"; hades_drive_check /dev/sda2; echo 9 > $R/sys/block/sda/diskseq; : > $R/drive-proven; hades_drive_check /dev/sda2; echo \"is2=\$HADES_DRIVE_IS\""
+  has "is1=proven" && has "is2=none" && [ "$(grep -c '^check ' "$R/drive-orders")" = 2 ]
+  r1=$?
+  laptop DMA-FQ; stick; drive 1 sda2; sb; echo now > "$R/when"
+  run "boot=UUID=2611-1611; disk=UUID=x; RUN_FSCK_DISKS=\" \$boot \$disk\"; hades_find_disks && { echo 9 > $R/sys/block/sda/diskseq; : > $R/drive-proven; } && hades_drive_gate && mount_flash"
+  has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (its storage /dev/sda2 does not prove it" &&
+    ! has "returned"
+  r2=$?
+  laptop DMA-FQ; stick; drive 1 sda2; sb; echo now > "$R/when"
+  run "boot=UUID=2611-1611; disk=UUID=x; RUN_FSCK_DISKS=\" \$boot \$disk\"; hades_find_disks && hades_drive_gate && mount_flash"
+  has "returned 0" && has "how=proven"
+  r3=$?
+  laptop DMA-FQ; stick; drive 1 sda2; rm "$R/sys/block/sda/diskseq"; echo now > "$R/when"
+  run "hades_drive_check /dev/sda2; hades_drive_check /dev/sda2; echo \"is=\$HADES_DRIVE_IS\""
+  has "is=proven" && [ "$(grep -c '^check ' "$R/drive-orders")" = 2 ]
+  r4=$?
+  [ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ]
+  check "37 a medium put in the place of the drive ($r1 $r2 $r3 $r4)" $?
 }
 
 echo "init: $INIT"
@@ -1003,6 +1031,7 @@ mutation 52 "no look after the one that finds them all" 's/^  \[ "\$seen" = "\$H
 mutation 53 "a disk without a medium waited for" 's/^      \[ "\$(cat "\$b\/size" 2>\/dev\/null)" = 0 \] || /      [ "$(cat "$b\/size" 2>\/dev\/null)" = none ] || /'
 mutation 54 "a list that cannot be read taken for no list" 's/^    "entries unreadable")$/    "entries never")/'
 mutation 55 "a list that cannot be read not asked for again" 's/^    \[ "\$a" = "entries unreadable" \] \&\& \[ \$try -lt 2 \] || break$/    break/'
+mutation 56 "what the kernel said kept by the name of the partition only" 's/^  \[ -n "\$q" \] \&\& k="\$p@\$q"$/  k=$p/'
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }
 echo "FLASH FAILED: $TREE_FAILS check(s) of the init failed, $MUT_MISSED mutation(s) not caught"
