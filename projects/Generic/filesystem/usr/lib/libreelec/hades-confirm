@@ -22,6 +22,11 @@ down already must be let go and pressed again; a key held down does not repeat.
 The code is written to /dev/console only: never to the standard output or error, which the init keeps in its log, and
 never to a file. The texts are those of the settings add-on in the language of Kodi (--lang), else in English.
 
+The screen is the console of the kernel, whose font below 3840x2160 is VGA8x16 (get_default_font, lib/fonts/fonts.c):
+small on a TV seen from across the room. For the question the font is the kernel's TER16x32, twice as tall and as
+wide, where the font is shorter and the screen holds the question in it; after it, the font of before is put back as
+it was. Where any of that fails, the question is shown in the font that is there.
+
 usage: hades-confirm SECONDS --what WHAT [--detail TEXT] [--lang LANG] [--tries N] [--locked WHY]
   WHAT    what is asked: once, always, menu, any, approved, older
   TEXT    the release that it is about (approved, older)
@@ -34,6 +39,8 @@ Standard output, for the init: "wrong K" (the wrong codes typed), then one line 
 Exit status: 0 allowed; 1 not allowed in time; 2 no device here can answer (said on the standard error).
 """
 
+import array
+import errno
 import fcntl
 import hmac
 import os
@@ -62,6 +69,14 @@ WHAT = {'once': 31661, 'always': 31662, 'menu': 31663, 'any': 31664, 'approved':
 LOCKED = {'start': 31670, 'all': 31671, 'count': 31672}
 LANGUAGES = '/usr/share/kodi/addons/service.libreelec.settings/resources/language'
 WIDTH = 76
+KDFONTOP = 0x4B72  # linux/kd.h
+KD_FONT_OP_SET, KD_FONT_OP_GET, KD_FONT_OP_SET_DEFAULT = 0, 1, 2
+FONT_OP = struct.Struct('IIIIIP')  # struct console_font_op: op, flags, width, height, charcount, address of the data
+FONT_PITCH = 32  # the rows of each glyph in the data of KD_FONT_OP_GET and KD_FONT_OP_SET
+FONT_DATA = 8 * FONT_PITCH * 512  # the most that KD_FONT_OP_GET gives: 64 pixels wide (8 bytes a row), 512 glyphs
+BIG_FONT = b'TER16x32'  # lib/fonts/font_ter16x32.c, in the kernel (CONFIG_FONT_TER16x32)
+TIOCGWINSZ = 0x5413  # asm-generic/ioctls.h: struct winsize, its rows and columns first
+FONT_TRIES, FONT_WAIT = 100, 0.01  # the wait for fbcon to take the screen: one second at most
 
 # the texts of the screen as the settings add-on has them in English (resource.language.en_gb/strings.po, which must say
 # the same): the screen keeps them where the add-on cannot be read
@@ -205,6 +220,15 @@ class Screen:
         return '\n'.join(textwrap.fill(p, WIDTH, initial_indent=indent, subsequent_indent=indent) if p else ''
                          for p in text.split('\n')) + '\n\n'
 
+    def rows(self, seconds):
+        """the rows of the tallest screen of this question (a new code after a wrong one, or the power button only),
+        with the line of what was typed"""
+        t = self.t
+        top = '\n' + self.para(t(31660)) + self.para(self.asked)
+        code = self.para(t(31669, TRIES)) + self.para(t(31667, seconds)) + '\n\n' + self.para(t(31668))
+        locked = self.para(t(LOCKED[self.locked])) + self.para(t(31673, seconds))
+        return top.count('\n') + max(code.count('\n'), locked.count('\n')) + 1
+
     def show(self, q, first, left):
         t = self.t
         out = '\033[H\033[J\n' + self.para(t(31660)) + self.para(self.asked)
@@ -228,6 +252,90 @@ class Screen:
             text = '  %2d s' % left
         self.console.write('\r' + text + '\033[K')
         self.console.flush()
+
+
+class Font:
+    """the font of the console for the question: TER16x32 where the font is shorter and the screen holds the question
+    in it, and the font of before back after it, as KD_FONT_OP_GET gave it (KD_FONT_OP_SET); else, where that cannot
+    be done, the kernel's font for the screen (KD_FONT_OP_SET_DEFAULT without a name). Nothing is changed where the font
+    of now cannot be read"""
+
+    def __init__(self, console, ioctl=fcntl.ioctl, sleep=time.sleep):
+        self.console, self.ioctl, self.sleep, self.saved = console, ioctl, sleep, None
+        try:
+            self.fd = console.fileno()
+        except (OSError, ValueError):
+            self.fd = None  # (not a file of the system: no console of the kernel)
+
+    def op(self, op, width=0, height=0, count=0, data=None):
+        """one KDFONTOP: the width, height and glyphs that the kernel gives back. data is an array of bytes, which
+        stays here while the kernel reads or writes it"""
+        req = bytearray(FONT_OP.pack(op, 0, width, height, count, data.buffer_info()[0] if data is not None else 0))
+        self.ioctl(self.fd, KDFONTOP, req, True)
+        return FONT_OP.unpack(req)[2:5]
+
+    def size(self):
+        """the rows and columns of the console now"""
+        got = bytearray(8)
+        self.ioctl(self.fd, TIOCGWINSZ, got, True)
+        return struct.unpack('HHHH', got)[:2]
+
+    def now(self, data):
+        """the width, height and glyphs of the font of now, in data: the dummy console of the kernel has none (ENOSYS),
+        and fbcon, which takes the screen from it, is waited for up to FONT_TRIES times FONT_WAIT seconds"""
+        for left in reversed(range(FONT_TRIES)):
+            try:
+                return self.op(KD_FONT_OP_GET, 64, FONT_PITCH, 512, data)
+            except OSError as e:
+                if e.errno != errno.ENOSYS or not left:
+                    raise
+            self.sleep(FONT_WAIT)
+
+    def bigger(self, rows, columns):
+        """TER16x32 for the question, where it is bigger than the font of now and the screen holds rows and columns in
+        it: True when it is set"""
+        if self.fd is None:
+            return False
+        # (until its first text that is not blank, the console of the kernel is the dummy one, which has no font: that
+        # text makes fbcon take the screen, a moment later, from a work of the kernel; drivers/video/console/dummycon.c,
+        # fbcon_output_notifier. The text is a dot black on black, cleared in the same write)
+        self.console.write('\033[H\033[J\033[30;40m.\033[m\033[H\033[J')
+        self.console.flush()
+        data = array.array('B', bytes(FONT_DATA))
+        try:
+            width, height, count = self.now(data)
+        except OSError:
+            return False  # (a console that is not the kernel's, or a font that cannot be put back as it is)
+        if height >= 32:
+            return False  # (from 3840x2160 the kernel's font is TER16x32 already)
+        self.saved = (width, height, count, data)
+        try:
+            self.op(KD_FONT_OP_SET_DEFAULT, data=array.array('B', BIG_FONT + b'\0'))
+        except OSError:
+            self.saved = None
+            return False
+        try:
+            got_rows, got_columns = self.size()
+            fits = got_rows >= rows and got_columns >= columns
+        except OSError:
+            fits = False
+        if not fits:
+            self.back()
+        return fits
+
+    def back(self):
+        """the font of before the question, as it was"""
+        if self.saved is None:
+            return
+        width, height, count, data = self.saved
+        self.saved = None
+        try:
+            self.op(KD_FONT_OP_SET, width, height, count, data)
+        except OSError:
+            try:
+                self.op(KD_FONT_OP_SET_DEFAULT)  # (the kernel's font for this screen: the one it started with)
+            except OSError:
+                pass
 
 
 def ioc(direction, nr, size):
@@ -403,11 +511,16 @@ def arguments(argv):
     return got
 
 
-def confirm(args, console, devices, out, clock=time.monotonic, draw=new_code, folder=LANGUAGES):
+def confirm(args, console, devices, out, clock=time.monotonic, draw=new_code, folder=LANGUAGES, font=None):
     """the question that the arguments say, on the console, answered by the devices"""
     q = Question(args['tries'], draw)
     screen = Screen(console, Texts(args['lang'], folder), args['what'], args['detail'], args['locked'])
-    return ask(devices, screen, q, args['seconds'], out, clock)
+    font = font or Font(console)
+    font.bigger(screen.rows(args['seconds']), WIDTH)
+    try:
+        return ask(devices, screen, q, args['seconds'], out, clock)
+    finally:
+        font.back()
 
 
 def main():

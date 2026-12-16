@@ -20,8 +20,19 @@ the clock and the console:
     shown by the console's font (code page 437); the screen takes the language of Kodi, English where the language has
     no text or a text with a wrong %, and never a folder that a crafted language would name;
   - the arguments, and the requests of evdev (EVIOCGID, EVIOCGPHYS, EVIOCGBIT, EVIOCGKEY) as linux/input.h makes them;
-  - the init asks only what the program knows (once, always, menu, any, approved, older), for 60 seconds.
+  - the init asks only what the program knows (once, always, menu, any, approved, older), for 60 seconds;
+  - the font (a stand-in for the kernel's console, KDFONTOP and TIOCGWINSZ as drivers/tty/vt does them, which is the
+    dummy console without a font until a text that is not blank, and fbcon a moment after it): the program writes such a
+    text, black on black and cleared in the same write, and waits for fbcon, a second at most, and not on a console that
+    is not the kernel's; where the font is shorter than 32 rows and the screen holds the tallest screen of the question
+    in TER16x32, the question is shown in TER16x32 and the font of before is back after it, byte for byte, on every way
+    out (allowed, not in time, no device, an error); at 3840x2160 (TER16x32 already), on a screen too small for it, on a
+    console that is not the kernel's, with a font that KD_FONT_OP_GET cannot give, on a kernel without TER16x32, without
+    a framebuffer, nothing is changed; where the font of before cannot be set again, the kernel's font for the screen;
+    the rows that the program counts are those of its tallest screen, in every language.
 Each of the mutations of the program (MUTANTS) must fail a check. The last line: ALL PASSED, or N FAILED."""
+import ctypes
+import errno
 import importlib.util
 import inspect
 import io
@@ -29,6 +40,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.machinery import SourceFileLoader
@@ -122,12 +134,115 @@ class Devices:
         return got
 
 
+# the fonts of the console: width, height, glyphs, and their rows at the pitch of 32 of KDFONTOP
+VGA = (8, 16, 256, bytes(random.randrange(256) for _ in range(1 * 32 * 256)))
+TER = (16, 32, 256, bytes(random.randrange(256) for _ in range(2 * 32 * 256)))
+
+
+def default_font(width, height):
+    """the kernel's font for a screen (get_default_font with VGA8x16 and TER16x32, lib/fonts/fonts.c)"""
+    return TER if (width // 8) * (height // 16) // 1000 > 21 else VGA
+
+
+class VT:
+    """a console of the kernel for the font, as drivers/tty/vt does KDFONTOP and TIOCGWINSZ: a screen of width x height
+    pixels and its font, the requests made of it that reach a font (calls), and those that fail: notvt (a console that
+    is not the kernel's: every KDFONTOP, ENOTTY), get (a font that KD_FONT_OP_GET cannot give at its pitch of 32 rows:
+    ENOSPC), default (no TER16x32 in the kernel: ENOENT), set, size. It starts as the dummy console, which has no font
+    (ENOSYS): a text that is not blank (dummycon_putcs ignores
+    erases) makes fbcon take the screen, not then but from a work of the kernel (fbcon_output_notifier), which runs here
+    while the program sleeps, at the third time (TAKEOVER). Without a framebuffer (framebuffer=False), fbcon never
+    does"""
+    TAKEOVER = 3
+
+    def __init__(self, mod, width, height, fails=(), framebuffer=True):
+        self.mod, self.width, self.height = mod, width, height
+        self.font = default_font(width, height)  # (the font that fbcon takes the screen with)
+        self.fails, self.calls = set(fails), []
+        self.state, self.framebuffer, self.sleeps, self.slept, self.nofont = 'dummy', framebuffer, 0, 0.0, 0
+
+    def text(self, s):
+        """a write to the console: one with a character that is not blank makes fbcon take the screen, later"""
+        if self.state == 'dummy' and self.framebuffer and re.sub(r'\033\[[0-9;?]*[A-Za-z]|\s', '', s):
+            self.state = 'scheduled'
+
+    def shown(self):
+        """the size of the font that the screen shows text in: fbcon's, which draws again, when it takes the screen,
+        what was written before"""
+        return self.font[:2]
+
+    def sleep(self, seconds):
+        self.slept += seconds
+        if self.state == 'scheduled':
+            self.sleeps += 1
+            if self.sleeps >= self.TAKEOVER:
+                self.state = 'fbcon'
+
+    def ioctl(self, fd, req, buf, mutate=True):
+        m = self.mod
+        if req == m.TIOCGWINSZ:
+            if 'size' in self.fails:
+                raise OSError(errno.EIO, 'size')
+            buf[:8] = struct.pack('HHHH', self.height // self.font[1], self.width // self.font[0], self.width,
+                                  self.height)
+            return 0
+        if req != m.KDFONTOP:
+            raise OSError(errno.ENOTTY, 'not a console')
+        op, flags, width, height, count, addr = m.FONT_OP.unpack(buf)
+        name = {m.KD_FONT_OP_GET: 'get', m.KD_FONT_OP_SET: 'set', m.KD_FONT_OP_SET_DEFAULT: 'default'}.get(op, op)
+        if 'notvt' in self.fails:
+            self.calls.append(name)
+            raise OSError(errno.ENOTTY, 'not a console of the kernel')
+        if self.state != 'fbcon':
+            self.nofont += 1
+            raise OSError(errno.ENOSYS, 'the dummy console: no font')
+        self.calls.append(name)
+        if name in self.fails:
+            raise OSError({'get': errno.ENOSPC, 'default': errno.ENOENT}.get(name, errno.EINVAL), name)
+        if name == 'get':
+            w, h, n, data = self.font
+            if w > width or h > height or (addr and n > count):
+                raise OSError(errno.ENOSPC, 'get')
+            ctypes.memmove(addr, data, len(data))
+            buf[:] = m.FONT_OP.pack(op, flags, w, h, n, addr)
+        elif name == 'default':
+            want = ctypes.string_at(addr) if addr else None
+            if want is None:
+                self.font = default_font(self.width, self.height)
+            elif want == b'TER16x32':
+                self.font = TER
+            else:
+                raise OSError(errno.ENOENT, want)
+            buf[:] = m.FONT_OP.pack(op, flags, self.font[0], self.font[1], 0, addr)
+        elif name == 'set':
+            self.font = (width, height, count, ctypes.string_at(addr, (width + 7) // 8 * 32 * count))
+        else:
+            raise OSError(errno.EINVAL, name)
+        return 0
+
+
+class VTConsole(io.StringIO):
+    """the console of a VT: its text, and the size of the font that each write was shown in"""
+
+    def __init__(self, vt):
+        super().__init__()
+        self.vt, self.writes = vt, []
+
+    def fileno(self):
+        return 9
+
+    def write(self, s):
+        self.vt.text(s)
+        self.writes.append((s, self.vt.shown()))
+        return super().write(s)
+
+
 class Run:
     """one question: status, what the console showed, what the init got, what went to stdout and stderr, the codes
     drawn"""
 
     def __init__(self, mod, names, play, tries=3, what='once', detail='', lang='en_gb', locked='start', held=None,
-                 draw=None, folder=LANGUAGES):
+                 draw=None, folder=LANGUAGES, vt=None):
         self.codes = []
         real = draw or mod.new_code
 
@@ -141,9 +256,11 @@ class Run:
         dev.play = play(self.codes)
         args = mod.arguments(['60', '--what', what, '--detail', detail, '--lang', lang, '--tries', str(tries),
                               '--locked', locked])
-        console, out, std = io.StringIO(), io.StringIO(), io.StringIO()
+        console, out, std = (VTConsole(vt) if vt else io.StringIO()), io.StringIO(), io.StringIO()
+        self.console_writes = console.writes if vt else None
+        kw = {'font': mod.Font(console, vt.ioctl, vt.sleep)} if vt else {}
         with redirect_stdout(std), redirect_stderr(std):
-            self.status = mod.confirm(args, console, dev, out, clock, drawing, folder)
+            self.status = mod.confirm(args, console, dev, out, clock, drawing, folder, **kw)
         self.console, self.out, self.std = console.getvalue(), out.getvalue(), std.getvalue()
         self.wrong = re.findall(r'^wrong (\d+)$', self.out, re.M)
         self.last = self.out.splitlines()[-1] if self.out else ''
@@ -194,6 +311,104 @@ C1 = '←↑→↓' * 3
 C2 = '↓→↑←' * 3
 C3 = '↑↑↓↓' * 3
 C4 = '→←→←' * 3
+
+
+def font_checks(mod, say):
+    """the font of the question (2.0), with a stand-in for the kernel's console"""
+    say(mod.KDFONTOP == 0x4B72 and (mod.KD_FONT_OP_SET, mod.KD_FONT_OP_GET, mod.KD_FONT_OP_SET_DEFAULT) == (0, 1, 2)
+        and mod.TIOCGWINSZ == 0x5413 and mod.FONT_OP.size == 32
+        and mod.FONT_OP.pack(1, 2, 3, 4, 5, 6)[24:] == (6).to_bytes(8, sys.byteorder) and mod.FONT_DATA >= 8 * 32 * 512,
+        'the font: KDFONTOP, its operations, struct console_font_op and TIOCGWINSZ as linux/kd.h and asm-generic have '
+        'them, and room for the widest font')
+
+    def shown_in(r):
+        """the sizes of the font that the question was shown in (after the first clearing of the screen)"""
+        return sorted({size for _, size in r.console_writes[1:]})
+
+    allowed = play_of(idle(8), lambda c: typing('keyboard', c[-1]))
+    vt = VT(mod, 1920, 1080)
+    r = Run(mod, ['keyboard', 'button'], allowed, vt=vt)
+    say(r.status == 0 and shown_in(r) == [(16, 32)] and vt.font == VGA and vt.calls == ['get', 'default', 'set'],
+        f'1920x1080: the question in TER16x32, the code allows, then VGA8x16 again, byte for byte: {r.status} '
+        f'{shown_in(r)} {vt.calls} {vt.font[:2]}')
+    say(vt.nofont >= 1 and vt.sleeps == VT.TAKEOVER and 0 < vt.slept <= 1,
+        f'1920x1080, the dummy console of the kernel first: the font asked for again until fbcon has the screen, a '
+        f'second at most: {vt.nofont} times without a font, {vt.sleeps} waits, {vt.slept:.2f} s')
+    first = r.console_writes[0][0] if r.console_writes else ''
+    say(re.fullmatch(r'(\033\[[0-9;]*[HJ])+\033\[30;40m[^\s\033]+\033\[m(\033\[[0-9;]*[HJ])*\033\[H\033\[J', first)
+        is not None, f'the text that makes fbcon take the screen: black on black, and the screen cleared in the same '
+                     f'write: {first!r}')
+    vt = VT(mod, 1920, 1080, framebuffer=False)
+    r = Run(mod, ['keyboard', 'button'], allowed, vt=vt)
+    say(r.status == 0 and vt.calls == [] and vt.slept <= 1,
+        f'no framebuffer (fbcon never takes the screen): the font waited for a second at most, then the question as it '
+        f'is: {r.status} {vt.calls} {vt.slept:.2f} s')
+    for what, names, play, tries, status in (
+            ('the power button', ['keyboard', 'button'], lambda c: iter(idle(8) + press('button', POWER)), 3, 0),
+            ('not in time', ['keyboard', 'button'], lambda c: iter(()), 3, 1),
+            ('no attempt left, the power button', ['keyboard', 'button'],
+             lambda c: iter(idle(8) + press('button', POWER)), 0, 0),
+            ('no device that can answer', [], lambda c: iter(()), 3, 2)):
+        vt = VT(mod, 1920, 1080)
+        r = Run(mod, names, play, tries=tries, vt=vt)
+        say(r.status == status and shown_in(r) == [(16, 32)] and vt.font == VGA,
+            f'1920x1080, {what}: the question in TER16x32, then VGA8x16 again: {r.status} {shown_in(r)} {vt.calls}')
+
+    def broken(codes):
+        yield from idle(4)
+        raise RuntimeError('a device that went wrong')
+
+    vt = VT(mod, 1920, 1080)
+    try:
+        Run(mod, ['keyboard', 'button'], broken, vt=vt)
+        raised = False
+    except RuntimeError:
+        raised = True
+    say(raised and vt.font == VGA and vt.calls == ['get', 'default', 'set'],
+        f'1920x1080, an error during the question: VGA8x16 again: {raised} {vt.calls}')
+    vt = VT(mod, 3840, 2160)
+    r = Run(mod, ['keyboard', 'button'], allowed, vt=vt)
+    say(r.status == 0 and vt.calls == ['get'] and shown_in(r) == [(16, 32)] and vt.font == TER,
+        f'3840x2160, TER16x32 already: nothing changed: {vt.calls}')
+    vt = VT(mod, 1024, 768)
+    r = Run(mod, ['keyboard', 'button'], allowed, vt=vt)
+    say(r.status == 0 and shown_in(r) == [(8, 16)] and vt.font == VGA and vt.calls == ['get', 'default', 'set'],
+        f'1024x768 (64 columns in TER16x32): the question in VGA8x16, as it was: {shown_in(r)} {vt.calls}')
+    for fails, what, calls in (({'notvt'}, 'a console that is not the kernel\'s', ['get']),
+                               ({'get'}, 'a font that KD_FONT_OP_GET cannot give at its pitch of 32 rows', ['get']),
+                               ({'default'}, 'a kernel without TER16x32', ['get', 'default'])):
+        vt = VT(mod, 1920, 1080, fails=fails)
+        r = Run(mod, ['keyboard', 'button'], allowed, vt=vt)
+        say(r.status == 0 and shown_in(r) == [(8, 16)] and vt.font == VGA and vt.calls == calls,
+            f'1920x1080, {what}: the question in VGA8x16, nothing changed: {r.status} {shown_in(r)} {vt.calls}')
+        if 'notvt' in fails:
+            say(vt.slept == 0, f'{what}: no wait for fbcon there: {vt.slept:.2f} s')
+    vt = VT(mod, 1920, 1080, fails={'set'})
+    r = Run(mod, ['keyboard', 'button'], allowed, vt=vt)
+    say(r.status == 0 and vt.font == default_font(1920, 1080) and vt.calls == ['get', 'default', 'set', 'default'],
+        f'1920x1080, the font of before cannot be set again: the kernel\'s font for the screen: {vt.calls} '
+        f'{vt.font[:2]}')
+    f = io.StringIO()
+    font = mod.Font(f)
+    say(font.fd is None and font.bigger(1, 1) is False and f.getvalue() == '',
+        'a console that is a file: no font asked for, nothing written')
+    worst = {}
+    for lang in ('en_gb',) + SPANISH:
+        t = mod.Texts(lang, LANGUAGES)
+        for what in mod.WHAT:
+            for locked in mod.LOCKED:
+                s = mod.Screen(io.StringIO(), t, what, 'LibreELEC-Hades-2.0', locked)
+                tall = 0
+                for tries, first in ((3, False), (0, True)):
+                    s.console = io.StringIO()
+                    s.show(mod.Question(tries), first, 60)
+                    tall = max(tall, s.console.getvalue().count('\n') + 1)
+                worst[(lang, what, locked)] = (s.rows(60), tall)
+    bad = [(k, v) for k, v in worst.items() if v[0] != v[1]]
+    say(not bad, f'the rows of the tallest screen, as the program counts them, in each of {len(worst)} languages, '
+                 f'questions and lockouts: {bad[:3]}')
+    most = max(v[1] for v in worst.values())
+    say(most <= 1080 // 32, f'1920x1080 holds every question in TER16x32: {most} rows of {1080 // 32}')
 
 
 def checks(mod, say):
@@ -356,6 +571,7 @@ def checks(mod, say):
         'the code: 10 drawn, all different, every arrow drawn')
     say('secrets.choice' in inspect.getsource(mod.new_code) and 'random' not in inspect.getsource(mod.new_code),
         'the code: drawn by secrets')
+    font_checks(mod, say)
 
 
 def shown(c):
@@ -442,6 +658,35 @@ MUTANTS = {
     'P17 a random that is not for secrets': ('    return [secrets.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]\n',
                                              '    import random\n'
                                              '    return [random.choice(sorted(ARROWS.values())) for _ in range(CODE_LENGTH)]\n'),
+    'F1 the font not put back': ('        font.back()\n', '        pass\n'),
+    'F2 a font changed where the font of now cannot be read': (
+        "            return False  # (a console that is not the kernel's, or a font that cannot be put back as it is)\n",
+        '            width, height, count = 8, 16, 256\n'),
+    'F3 a font changed where it is TER16x32 already': ('        if height >= 32:\n', '        if False:\n'),
+    'F4 the size of the screen not looked at': ('            fits = got_rows >= rows and got_columns >= columns\n',
+                                                '            fits = True\n'),
+    'F5 the font put back only when the question ends': (
+        "    try:\n        return ask(devices, screen, q, args['seconds'], out, clock)\n    finally:\n        font.back()\n",
+        "    status = ask(devices, screen, q, args['seconds'], out, clock)\n    font.back()\n    return status\n"),
+    'F6 no way back where the font of before cannot be set': (
+        "                self.op(KD_FONT_OP_SET_DEFAULT)  # (the kernel's font for this screen: the one it started with)\n",
+        '                pass\n'),
+    'F7 no text before the font': (
+        "        self.console.write('\\033[H\\033[J\\033[30;40m.\\033[m\\033[H\\033[J')\n        self.console.flush()\n"
+        "        data = ", '        data = '),
+    'F9 only blank text before the font (dummycon ignores it)': (
+        "        self.console.write('\\033[H\\033[J\\033[30;40m.\\033[m\\033[H\\033[J')\n",
+        "        self.console.write('\\033[H\\033[J')\n"),
+    'F10 no wait for fbcon': ('FONT_TRIES, FONT_WAIT = 100, 0.01', 'FONT_TRIES, FONT_WAIT = 1, 0.01'),
+    'F11 a wait for fbcon of ten seconds': ('FONT_TRIES, FONT_WAIT = 100, 0.01', 'FONT_TRIES, FONT_WAIT = 1000, 0.01'),
+    'F12 the dot left on the screen': (
+        "        self.console.write('\\033[H\\033[J\\033[30;40m.\\033[m\\033[H\\033[J')\n",
+        "        self.console.write('\\033[H\\033[J\\033[30;40m.\\033[m')\n"),
+    'F13 a wait for fbcon on any console': ('                if e.errno != errno.ENOSYS or not left:\n',
+                                            '                if not left:\n'),
+    'F8 the rows without the line of what was typed': (
+        "        return top.count('\\n') + max(code.count('\\n'), locked.count('\\n')) + 1\n",
+        "        return top.count('\\n') + max(code.count('\\n'), locked.count('\\n'))\n"),
 }
 
 checks(load(SOURCE, 'hades_confirm'), say)

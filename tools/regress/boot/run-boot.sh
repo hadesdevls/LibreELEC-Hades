@@ -124,9 +124,10 @@
 #                mutations must fail a check
 #   confirm      (2.0) the yes of a person at the computer that the init asks for before the seal: hades-confirm
 #                (projects/Generic/filesystem/usr/lib/libreelec: the power button of the computer, or a code of 12
-#                arrows drawn for each attempt and shown only on the screen, 3 attempts; confirm_test.py, with
-#                stand-ins for the devices, the clock and the console) and its texts in the settings add-on of the
-#                recipe (LibreELEC-settings-9613), each of its 17 mutations must fail a check, and so must the add-on
+#                arrows drawn for each attempt and shown only on the screen, 3 attempts, in the kernel's TER16x32
+#                where the font is smaller, once fbcon has the screen; confirm_test.py, with stand-ins for the
+#                devices, the clock, the console and its font) and its texts in the settings add-on of the recipe
+#                (LibreELEC-settings-9613), each of its 30 mutations must fail a check, and so must the add-on
 #                with 9613 reversed; and what the init counts of the attempts on the boot partition (3 in a start, 10
 #                until a person says yes: confirm_init_test.sh, with the busybox of the initramfs, which runs the init),
 #                each of its 15 mutations must fail a check
@@ -846,7 +847,7 @@ stage_confirm() {
   rg_log "$L" python3 -I "$HERE/confirm_test.py" "$T/$C" $S/src "$T/$I" $S/work
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item confirm "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17; do
+  for m in P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13; do
     if grep -a -q "^ok: mutation $m " "$L"; then rg_item confirm.mut.$m PASSED "$(grep -a -m1 "^ok: mutation $m " "$L" | cut -c5-150)"
     else rg_item confirm.mut.$m FAILED "$(grep -a -m1 "mutation $m " "$L" || echo 'no line of it')"; fi
   done
