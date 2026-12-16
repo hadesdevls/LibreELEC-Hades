@@ -1,0 +1,218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:51:30 +0000
+Subject: [PATCH] drm/amd/display: DCE: the Dolby Vision tunnel takes the
+ prescale at unity, not in bypass
+
+linux-9969 takes the graphics input path of a byte tunnel stream on DCE
+11.2 and 12 with the prescale, the legacy input gamma LUT and the graphics
+input CSC all in bypass. DC never programs the prescale and the legacy LUT
+both in bypass: it has the prescale on with the LUT in bypass
+(dce_ipp_program_prescale(), for every surface format), or, for a legacy
+gamma, the LUT on with the prescale in bypass (dce_ipp_program_input_lut()),
+which is also what amdgpu without DC (dce_v10_0_crtc_load_lut()) and radeon
+(radeon_display.c) always program.
+
+With the tunnel, the CRC of the formatter of a Radeon RX 550 (DCE 11.2)
+measured what each of the 256 levels of a component comes out as (the
+output check of LibreELEC Hades 1.3.2): levels 0x00 to 0x6e came out as
+black and 0xf0 to 0xff all the same, and in between the runs of levels
+that came out the same went from 8 to 4, 2 and 1 levels every 16 levels;
+81 different outputs, the same on red, green and blue, while every stage
+of the pipe read back as in bypass. That is the 8-bit value read as a
+floating point number, its high four bits e as the exponent and its low
+four bits m as the mantissa: 2^(e - 15) * (1 + m / 16) of full scale,
+truncated to 8 bits, gives 81 outputs, those runs and 0xf0 to 0xff at full
+scale (its first level above black is 0x70, one above the measured one).
+It fits a pipe into which neither block brought the fixed point components
+of the memory input. What the hardware does with both in bypass is not
+documented.
+
+The tunnel now has the prescale on at unity, 0x2000 (1.0 in u2.13), the
+value DC programs for a 16-bit surface, with the legacy LUT and the input
+CSC in bypass as before; dce_ipp_program_prescale() writes it in DC's own
+order (bypass, values, then on with the LUT in bypass). Each value v of a
+component is v / 256 after it, which truncation and rounding to 8 bits
+alike give back as v: by arithmetic the bytes are those of the bypass,
+whatever the internal precision. A pipe that leaves the tunnel gets the
+prescale of its surface again, as before. The read back holds the scale
+and bias of the three components now, and amdgpu_dm refuses the tunnel
+when the prescale is in bypass or not at unity, naming which.
+
+Host test (the one of linux-9969, 9970 and 9888: the display core built as
+it is, on a fake register file, for DCE 11.2, 11.22, 12.0 and 12.1):
+without the tunnel, the same 8280 register writes, in the same order and
+from the same functions, before and after; with it, 25506 checks and no
+failure: the prescale on at 0x2000 with bias 0 on the three components,
+the legacy LUT and the input CSC in bypass, the three prescale values
+instead of the prescale control among the registers that differ from the
+same stream without the tunnel, and the prescale of the surface back when
+the tunnel ends, also after a suspend; amdgpu_dm names a prescale in
+bypass, one at 0x2020 and a bias. 78 of 78 mutations make it fail, 9 of
+them new for it, among them the bypass of before.
+
+Not verified: that this is what changed the levels on the RX 550, nor that
+a DCE now sends the bytes unchanged. The output check says it: with the
+bytes unchanged its table of the 256 levels has 256 different outputs.
+Without the tunnel nothing changes.
+---
+ .../display/amdgpu_dm/amdgpu_dm_connector.c   | 13 +++++--
+ .../gpu/drm/amd/display/dc/core/dc_resource.c |  2 +-
+ drivers/gpu/drm/amd/display/dc/dc_hw_types.h  |  2 +
+ drivers/gpu/drm/amd/display/dc/dce/dce_ipp.c  | 39 +++++++++++++++----
+ .../amd/display/dc/hwss/dce110/dce110_hwseq.c |  8 ++--
+ 5 files changed, 48 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index 107a367..3049838 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -2462,8 +2462,14 @@ bool amdgpu_dm_dvbridge_dce_readback_why(const struct dc_byte_tunnel_readback *r
+ 				 "%snot every block answered (input %d, input CSC %d, transform %d, formatter %d)",
+ 				 len ? "; " : "", rb->ipp_read, rb->input_csc_read, rb->xfm_read,
+ 				 rb->opp_read);
+-	if (rb->prescale_bypass != 1)
+-		len += scnprintf(buf + len, size - len, "%sprescale on", len ? "; " : "");
++	if (rb->prescale_bypass)
++		len += scnprintf(buf + len, size - len, "%sprescale in bypass", len ? "; " : "");
++	for (i = 0; i < 3; i++)
++		if (rb->prescale_scale[i] != 0x2000 || rb->prescale_bias[i])
++			len += scnprintf(buf + len, size - len,
++					 "%sprescale of %s scale %#x and bias %#x, not unity",
++					 len ? "; " : "", i ? (i == 1 ? "green" : "blue") : "red",
++					 rb->prescale_scale[i], rb->prescale_bias[i]);
+ 	if (rb->input_gamma_mode != 1)
+ 		len += scnprintf(buf + len, size - len, "%sinput gamma LUT on", len ? "; " : "");
+ 	if (rb->input_csc_mode)
+@@ -2992,7 +2998,8 @@ void amdgpu_dm_dvbridge_log_dcn42(struct drm_crtc *crtc, const struct dc_stream_
+  * - memory input (dce_mem_input.c): XRGB8888 with no crossbar, the 8-bit components zero expanded;
+  * - input pixel processor (dce_ipp.c): prescale, legacy input gamma LUT, graphics input CSC and
+  *   degamma. DC scales an 8-bit surface by 0x2020 in the prescale and never programs the input CSC:
+- *   for a byte tunnel stream it puts the three in bypass (dce_ipp_set_byte_passthrough()); the
++ *   for a byte tunnel stream it puts the prescale at unity and the other two in bypass
++ *   (dce_ipp_set_byte_passthrough(); never the prescale and the LUT both in bypass); the
+  *   degamma is in bypass with the bypass input TF checked in amdgpu_dm_dvbridge_check_scanout();
+  * - DCP (dce_transform.c): gamut remap in bypass without a CTM; regamma in bypass with the bypass
+  *   output TF that amdgpu_dm_atomic_setup_commit() requires; the output CSC, which DC programs
+diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+index 5f0faea..83eccfc 100644
+--- a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+@@ -1669,7 +1669,7 @@ bool resource_build_scaling_params(struct pipe_ctx *pipe_ctx)
+ 		/*
+ 		 * Hades: a byte tunnel (dc_stream_state.byte_tunnel) on DCE: the DCP truncates each
+ 		 * component to its 8 bits and the line buffer keeps them (dce_transform.c: unity
+-		 * denormalisation, the clamp at 8 bits); with the prescale in bypass
++		 * denormalisation, the clamp at 8 bits); with the prescale at unity
+ 		 * (dce_ipp_set_byte_passthrough()) every 8-bit value goes through unchanged.
+ 		 */
+ 		pipe_ctx->plane_res.scl_data.lb_params.depth = LB_PIXEL_DEPTH_24BPP;
+diff --git a/drivers/gpu/drm/amd/display/dc/dc_hw_types.h b/drivers/gpu/drm/amd/display/dc/dc_hw_types.h
+index c0f953a..23d68dd 100644
+--- a/drivers/gpu/drm/amd/display/dc/dc_hw_types.h
++++ b/drivers/gpu/drm/amd/display/dc/dc_hw_types.h
+@@ -1327,6 +1327,8 @@ struct dc_byte_tunnel_readback {
+ 	bool opp_read;
+ 	/* input pixel processor */
+ 	uint32_t prescale_bypass;	/* PRESCALE_GRPH_CONTROL.GRPH_PRESCALE_BYPASS, 1: bypass */
++	uint32_t prescale_scale[3];	/* PRESCALE_VALUES_GRPH_R, _G and _B, 0x2000: unity */
++	uint32_t prescale_bias[3];
+ 	uint32_t input_gamma_mode;	/* INPUT_GAMMA_CONTROL.GRPH_INPUT_GAMMA_MODE, 1: LUT bypass */
+ 	bool input_csc_read;		/* the block has the graphics input CSC */
+ 	uint32_t input_csc_mode;	/* INPUT_CSC_CONTROL.INPUT_CSC_GRPH_MODE, 0: bypass */
+diff --git a/drivers/gpu/drm/amd/display/dc/dce/dce_ipp.c b/drivers/gpu/drm/amd/display/dc/dce/dce_ipp.c
+index fea833a..cd6a0c5 100644
+--- a/drivers/gpu/drm/amd/display/dc/dce/dce_ipp.c
++++ b/drivers/gpu/drm/amd/display/dc/dce/dce_ipp.c
+@@ -231,15 +231,27 @@ static void dce_ipp_set_degamma(
+ }
+ 
+ /*
+- * Hades: the graphics input path of a byte tunnel (dc_stream_state.byte_tunnel): the prescale, the
+- * legacy input gamma LUT and the graphics input CSC in bypass, so that each 8-bit component goes
+- * on as it was scanned out (with the line buffer at 24 bpp and the output CSC in bypass, which
+- * resource_build_scaling_params() and set_default_colors() choose for the tunnel).
++ * Hades: the graphics input path of a byte tunnel (dc_stream_state.byte_tunnel): the prescale at
++ * unity, the legacy input gamma LUT and the graphics input CSC in bypass, so that each 8-bit
++ * component goes on as it was scanned out (with the line buffer at 24 bpp and the output CSC in
++ * bypass, which resource_build_scaling_params() and set_default_colors() choose for the tunnel).
+  *
+  * dce_ipp_program_prescale() scales an 8-bit surface by 0x2020 (1 + 1/256, to bring the zero
+  * expansion of the memory input to full scale): with the line buffer at 30 bpp, or at 24 bpp if it
+- * rounds, some values would not come out as they went in; the prescale in bypass with the line
+- * buffer at 24 bpp does, whatever the internal precision (by arithmetic, not measured on a DCE).
++ * rounds, some values would not come out as they went in. The tunnel scales by 0x2000 (1.0, u2.13),
++ * as DC does for a 16-bit surface: each value v of a component is then v / 256, which truncation
++ * and rounding to 8 bits alike give back as v (by arithmetic, not measured on a DCE).
++ *
++ * The prescale is not put in bypass. DC always has one of two blocks on the input of the pipe:
++ * the prescale with the legacy LUT in bypass (dce_ipp_program_prescale()), or the legacy LUT with
++ * the prescale in bypass (dce_ipp_program_input_lut(), and amdgpu and radeon without DC); never
++ * both in bypass. With both in bypass (LibreELEC Hades 1.0 to 1.3.2), the CRC of the formatter
++ * of a Radeon RX 550 (DCE 11.2) saw each component changed as if the pipe read its 8 bits as a
++ * floating point number, the high four as the exponent and the low four as the mantissa: levels
++ * 0x00 to 0x6e came out as black and 0xf0 to 0xff all the same, and in between the levels that
++ * came out the same went from 8 to 4, 2 and 1 every 16 levels; 81 different outputs of 256, the
++ * same on red, green and blue, with every stage read back as in bypass.
++ *
+  * The input gamma LUT is written from the legacy gamma of the plane, which amdgpu_dm refuses
+  * with the tunnel; it is in bypass here whatever the plane holds. DC never programs the graphics
+  * input CSC: it holds what the VBIOS or a driver before DC left there (amdgpu without DC writes
+@@ -252,6 +264,11 @@ static bool dce_ipp_set_byte_passthrough(
+ 	bool enable)
+ {
+ 	struct dce_ipp *ipp_dce = TO_DCE_IPP(ipp);
++	struct ipp_prescale_params unity = {
++		.mode = IPP_PRESCALE_MODE_FIXED_UNSIGNED,
++		.scale = 0x2000,
++		.bias = 0,
++	};
+ 
+ 	if (!ipp->byte_passthrough_capable)
+ 		return false;
+@@ -269,8 +286,8 @@ static bool dce_ipp_set_byte_passthrough(
+ 		REG_GET(INPUT_CSC_CONTROL, INPUT_CSC_GRPH_MODE, &ipp_dce->input_csc_before);
+ 		ipp_dce->input_csc_held = true;
+ 	}
+-	REG_UPDATE(PRESCALE_GRPH_CONTROL, GRPH_PRESCALE_BYPASS, 1);
+-	REG_UPDATE(INPUT_GAMMA_CONTROL, GRPH_INPUT_GAMMA_MODE, 1);
++	/* the prescale at unity, and with it the legacy input gamma LUT in bypass */
++	dce_ipp_program_prescale(ipp, &unity);
+ 	REG_UPDATE(INPUT_CSC_CONTROL, INPUT_CSC_GRPH_MODE, 0);
+ 	ipp->byte_passthrough = true;
+ 	return true;
+@@ -284,6 +301,12 @@ static void dce_ipp_read_byte_tunnel(
+ 	struct dce_ipp *ipp_dce = TO_DCE_IPP(ipp);
+ 
+ 	REG_GET(PRESCALE_GRPH_CONTROL, GRPH_PRESCALE_BYPASS, &readback->prescale_bypass);
++	REG_GET_2(PRESCALE_VALUES_GRPH_R, GRPH_PRESCALE_SCALE_R, &readback->prescale_scale[0],
++		  GRPH_PRESCALE_BIAS_R, &readback->prescale_bias[0]);
++	REG_GET_2(PRESCALE_VALUES_GRPH_G, GRPH_PRESCALE_SCALE_G, &readback->prescale_scale[1],
++		  GRPH_PRESCALE_BIAS_G, &readback->prescale_bias[1]);
++	REG_GET_2(PRESCALE_VALUES_GRPH_B, GRPH_PRESCALE_SCALE_B, &readback->prescale_scale[2],
++		  GRPH_PRESCALE_BIAS_B, &readback->prescale_bias[2]);
+ 	REG_GET(INPUT_GAMMA_CONTROL, GRPH_INPUT_GAMMA_MODE, &readback->input_gamma_mode);
+ 	REG_GET(DEGAMMA_CONTROL, GRPH_DEGAMMA_MODE, &readback->degamma_mode);
+ 	if (ipp->byte_passthrough_capable) {
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c b/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
+index 1490b5a..dd1ab6d 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
+@@ -298,10 +298,10 @@ dce110_set_input_transfer_func(struct set_input_transfer_func_params *params)
+ 	tf = &plane_state->in_transfer_func;
+ 
+ 	/*
+-	 * Hades: a byte tunnel (dc_stream_state.byte_tunnel) takes the graphics input path in
+-	 * bypass, without prescale or input gamma LUT (dce_ipp.c); a pipe that leaves it gets
+-	 * back what the tunnel kept before its prescale is programmed again. Where the block
+-	 * cannot, the pipe is programmed as any other: amdgpu_dm refuses the tunnel there.
++	 * Hades: a byte tunnel (dc_stream_state.byte_tunnel) takes the graphics input path with the
++	 * prescale at unity, without input gamma LUT or input CSC (dce_ipp.c); a pipe that leaves
++	 * it gets back what the tunnel kept before its prescale is programmed again. Where the
++	 * block cannot, the pipe is programmed as any other: amdgpu_dm refuses the tunnel there.
+ 	 */
+ 	if (!(params->stream && params->stream->byte_tunnel && ipp->funcs->ipp_set_byte_passthrough &&
+ 	      ipp->funcs->ipp_set_byte_passthrough(ipp, true))) {
+-- 
+2.53.0
+
