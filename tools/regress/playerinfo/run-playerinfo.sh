@@ -5,8 +5,8 @@
 # run-playerinfo.sh: the player information of Hades in the Kodi tree of REGRESS_KODI_REF (Estuary's panel, the
 # generated pages for other skins in system/hades) and the language files, without Kodi, each check with its other
 # direction (a broken copy of the files must fail it):
-#   pocheck     settings.xml parses; each strings.po is well formed, without a duplicate id; the ids of Hades in
-#               Estuary's files in order (po_check.py)
+#   pocheck     settings.xml parses; each strings.po is well formed, without a duplicate id, every entry apart from the
+#               next as Kodi reads them; the ids of Hades in Estuary's files in order (po_check.py)
 #   picheck     make-playerinfo.py --check (system/hades is what it makes of Estuary's files); validate_skin.py (the
 #               strings in four languages, $VAR/$MAP/includes, the properties read and published, tabs and pages, and
 #               no text of the pages that says TV-led in native Dolby Vision Low-Latency) with
@@ -78,6 +78,9 @@ stage_pocheck() {
     "an Estuary string of es_ar with another msgid than en_gb"
   po_mutant form addons/resource.language.en_gb/resources/strings.po \
     "i = t.index('\nmsgstr \"', t.index('msgctxt \"#')); t = t[:i] + '\nmsgstr_x \"' + t[i + 9:]" "an entry of the core strings that is not msgctxt/msgid/msgstr"
+  po_mutant joined addons/skin.estuary/language/resource.language.es_mx/strings.po \
+    "j = t.index('msgctxt \"#', t.index('msgctxt \"#') + 1); k = t.rindex('\n\n', 0, j); t = t[:k] + t[k + 1:]" \
+    "two entries of es_mx with no empty line between them (Kodi reads them as one)"
 }
 
 # --------------------------------------------------------------------------------------------------- picheck

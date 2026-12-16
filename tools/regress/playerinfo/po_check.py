@@ -3,7 +3,9 @@
 # Copyright (C) 2026 LibreELEC Hades
 # The settings and the language files of a Kodi tree are well formed: settings.xml parses; each strings.po has no duplicate id and every entry is msgctxt/msgid/
 # msgstr; no entry but the header is without msgctxt (one without it is no string of the skin: a piece of a conflict); the Hades ids of the Estuary files
-# are in order; and in es_es, es_ar and es_mx each msgctxt has the msgid of Estuary's en_gb, none of en_gb missing. Usage: po_check.py <Kodi tree>
+# are in order; in es_es, es_ar and es_mx each msgctxt has the msgid of Estuary's en_gb, none of en_gb missing; and every entry ends at an empty
+# line, as Kodi reads them (CPODocument::GetNextEntry() in xbmc/utils/POUtils.cpp: two entries with none between them are one, the second
+# lost). Usage: po_check.py <Kodi tree>
 import pathlib, re, sys, xml.dom.minidom
 
 root = pathlib.Path(sys.argv[1])
@@ -22,12 +24,16 @@ for rel in ["addons/resource.language.en_gb/resources/strings.po"] + [
     # (an entry without msgctxt: its msgid not the empty one of the header)
     bare = [m.group(1)[:50] for b in re.split(r"\n\s*\n", text) if not re.search(r'^msgctxt ', b, re.M)
             for m in [re.search(r'^msgid "((?:[^"\\]|\\.)*)"$', b, re.M)] if m and m.group(1)]
+    # (entries read as Kodi reads them, each up to an empty line: a piece with two msgctxt loses the second)
+    joined = [" + ".join(re.findall(r'^msgctxt "#(\d+)"$', piece, re.M)) for piece in text.split("\n\n")
+              if len(re.findall(r'^msgctxt ', piece, re.M)) > 1]
     msgids[rel] = dict(re.findall(r'^msgctxt "#(\d+)"\nmsgid "((?:[^"\\]|\\.)*)"$', text, re.M))
-    ok = not dup and len(blocks) == len(ids) and order and "\r" not in text and "<<<<<<<" not in text and not bare
+    ok = not dup and len(blocks) == len(ids) and order and "\r" not in text and "<<<<<<<" not in text and not bare and not joined
     fail += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {rel}: {len(ids)} strings, {len(blocks)} well formed, duplicates {dup}"
           + (f", ids from 51740 in order: {order} ({len(hades)})" if "skin.estuary" in rel else "")
-          + (f", entries without msgctxt: {bare}" if bare else ""))
+          + (f", entries without msgctxt: {bare}" if bare else "")
+          + (f", entries joined (Kodi reads only the first): {joined}" if joined else ""))
 # the Spanish files of Estuary against its en_gb: the same msgctxt with the same msgid
 en = msgids["addons/skin.estuary/language/resource.language.en_gb/strings.po"]
 for l in ("es_es", "es_ar", "es_mx"):
