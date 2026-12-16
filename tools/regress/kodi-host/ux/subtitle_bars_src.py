@@ -135,9 +135,11 @@ for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
     for gone in (54450, 54451, 55830, 55831):
         need('msgctxt "#%d"' % gone not in est, 'Estuary %s: #%d of 1.3.2 gone' % (lang, gone))
 gd = read('xbmc/settings/dialogs/GUIDialogSettingsBase.cpp')
-# (the range of the same numbers in Estuary, whatever else of Hades it holds)
-same = re.search(r'if \(labelId >= (\d+) && labelId <= (\d+)\)\s+return CGUIUtils::GetHadesString\(labelId, labelId\);', gd)
-need(same is not None and int(same.group(1)) <= 64556 and int(same.group(2)) >= 64562 and 'labelId == 62450' not in gd,
+# (a range of the same numbers in Estuary that holds them, whatever else of Hades it holds and whatever other ranges
+# of the same numbers come before it)
+same = [r for r in re.finditer(r'if \(labelId >= (\d+) && labelId <= (\d+)\)\s+return CGUIUtils::GetHadesString\(labelId, labelId\);', gd)
+        if int(r.group(1)) <= 64556 and int(r.group(2)) >= 64562]
+need(len(same) > 0 and 'labelId == 62450' not in gd,
      'the settings dialog takes 64556 to 64562 from Estuary')
 
 print('SUBTITLE-BARS-SRC PASSED' if not fails else 'SUBTITLE-BARS-SRC FAILED (%d)' % len(fails))
