@@ -3012,4 +3012,30 @@ MUTANTS = [
       {'hdr10tunnel': 1}),
     m('tunnel-all-not-reset', 'xbmc/settings/DisplaySettings.cpp',
       [('    "videoscreen.hadeshdr10tunnelall",\n', '')], {'hdr10tunnel': 1}),
+    # ---- (2.0) the HDR metadata of a PQ screenshot in its PNG (capture/pngmeta_test.cpp with FFmpeg's encoder:
+    # guilib/ImageHdrMetadata.h; capture/videoframe_src.py: its callers): HLG and SDR given them too, the primaries in a
+    # coarser unit, the lowest luminance in whole cd/m2, a light level of 0 and 0 written, a mastering display without
+    # its luminance written, values not kept within the chunks, the screenshot without them, the frame without them
+    m('hdrpng-not-pq-only', 'xbmc/guilib/ImageHdrMetadata.h', [('  if (color.transfer != AVCOL_TRC_SMPTE2084)\n    return color;\n', '')],
+      {'pngmeta': 3}),
+    m('hdrpng-primaries-coarse', 'xbmc/guilib/ImageHdrMetadata.h',
+      [('InUnits(color.masteringPrimaries[i][j], 1.0, 50000);', 'InUnits(color.masteringPrimaries[i][j], 1.0, 10000);')],
+      {'pngmeta': 6}),
+    m('hdrpng-min-luminance-whole', 'xbmc/guilib/ImageHdrMetadata.h',
+      [('InUnits(color.masteringMinLuminance, 10000.0, 10000);', 'InUnits(color.masteringMinLuminance, 10000.0, 1);')],
+      {'pngmeta': 1}),
+    m('hdrpng-light-zero-written', 'xbmc/guilib/ImageHdrMetadata.h',
+      [('  if (hasLight && (light.MaxCLL != 0 || light.MaxFALL != 0))\n', '  if (hasLight)\n')], {'pngmeta': 1}),
+    m('hdrpng-luminance-not-asked', 'xbmc/guilib/ImageHdrMetadata.h',
+      [('  if (hasDisplay && display.has_primaries && display.has_luminance)\n',
+        '  if (hasDisplay && display.has_primaries)\n')], {'pngmeta': 1}),
+    m('hdrpng-not-clamped', 'xbmc/guilib/ImageHdrMetadata.h',
+      [('  const double kept = std::clamp(std::isfinite(value) ? value : 0.0, 0.0, high);\n',
+        '  const double kept = (std::isfinite(value) ? value : 0.0) + 0.0 * high;\n')], {'pngmeta': 2}),
+    m('hdrpng-screenshot-without', 'xbmc/utils/Screenshot.cpp',
+      [('                                              format, color))\n',
+        '                                              format, result.color))\n')], {'videoframe_src': 1}),
+    m('hdrpng-frame-without', 'xbmc/guilib/FFmpegImage.cpp',
+      [('    if (!KODI::GUILIB::IMAGE_HDR::AttachHdrSideData(tdm.frame_input, m_color))\n',
+        '    if (false)\n')], {'videoframe_src': 1}),
 ]

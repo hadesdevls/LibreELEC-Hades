@@ -7,8 +7,10 @@
 # its top at the first row, without the display's 3D LUT), where the capture is served (before anything is drawn over
 # the video, the renderer's way never with the picture of native Dolby Vision, the tags of the output), how it is asked
 # for (Shift+Print Screen next to Print Screen, TakeScreenshot(video), JSON-RPC, the button of the video settings,
-# submitted before the folder is looked for) and its strings in English and in the three Spanish. Prints a line per
-# failed check and PASSED or FAILED (n) last.
+# submitted before the folder is looked for) and its strings in English and in the three Spanish; (2.0) the HDR
+# metadata of a PQ capture in its PNG: filled by WriteCapture() for the HDR file and not for its SDR copy, and put on
+# the frame by CreateThumbnailFromSurface() with its colour fields (what they make: pngmeta_test.cpp). Prints a line
+# per failed check and PASSED or FAILED (n) last.
 import os
 import re
 import sys
@@ -106,6 +108,19 @@ expect('ResolveScreenshotDir' not in take and 'IsRenderingVideo()' in take,
 wvf = body(ss, 'void WriteVideoFrame(')
 expect('VIDEOFRAME::FILE_PATTERN' in wvf and 'WriteCapture(result, file)' in wvf,
        'WriteVideoFrame(): videoNNNNN.png, written as a screenshot is (with its SDR copy)')
+# (2.0) the HDR metadata of a PQ capture in its PNG (mDCV, cLLI)
+wc = body(ss, 'bool WriteCapture(')
+expect('KODI::GUILIB::IMAGE_HDR::WithHdrMetadata(\n        result.color, result.hasDisplayMetadata, '
+       'result.displayMetadata, result.hasLightMetadata,\n        result.lightMetadata);' in wc and
+       'format, color))' in wc,
+       'WriteCapture(): the PNG of a PQ capture with its mastering display and content light level')
+sdr = body(ss, 'void WriteSdrCopy(')
+expect('WithHdrMetadata' not in sdr and 'srgb))' in sdr, 'WriteSdrCopy(): the SDR copy tagged sRGB, nothing more')
+fi = read('xbmc/guilib/FFmpegImage.cpp')
+png = fi[fi.find('  if (!jpg_output)\n  {\n    if (m_color.primaries >= 0)'):]
+png = png[:png.find('\n  }\n')]
+expect('KODI::GUILIB::IMAGE_HDR::AttachHdrSideData(tdm.frame_input, m_color)' in png,
+       'CreateThumbnailFromSurface(): the HDR metadata on the frame with its colour fields, for a PNG only')
 bi = read('xbmc/interfaces/builtins/GUIBuiltins.cpp')
 expect(re.search(r'  if \(video\)\n  \{\n    CScreenShot::TakeVideoFrame\(strSaveToPath\);\n    return 0;\n  \}', bi),
        'TakeScreenshot(video): the frame of the video')

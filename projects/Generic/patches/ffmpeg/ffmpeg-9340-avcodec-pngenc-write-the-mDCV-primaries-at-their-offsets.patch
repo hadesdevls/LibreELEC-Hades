@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:57:55 +0000
+Subject: [PATCH] avcodec/pngenc: write the mDCV primaries at their offsets
+
+Each primary of the mDCV chunk takes four bytes, its x and then its y as
+16-bit values: red at 0, green at 4 and blue at 8, then the white point at
+12. The loop wrote them two bytes apart, so the x of green and of blue
+overwrote the y of the primary before them, and bytes 8 to 11 kept what
+the buffer held from an earlier chunk. Written at 4*i and 4*i + 2.
+
+This is the change of FFmpeg commit 7b5591277759 ("avcodec/pngenc: fix
+mDCV primary coordinate offsets"), which came after 9.1. LibreELEC Hades
+writes the mastering display of HDR screenshots into their PNG.
+---
+ libavcodec/pngenc.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/pngenc.c b/libavcodec/pngenc.c
+--- a/libavcodec/pngenc.c
++++ b/libavcodec/pngenc.c
+@@ -466,8 +466,8 @@ static int encode_headers(AVCodecContext *avctx, const AVFrame *pict)
+         AVMasteringDisplayMetadata *mdcv = (AVMasteringDisplayMetadata *) side_data->data;
+         if (mdcv->has_luminance && mdcv->has_primaries) {
+             for (int i = 0; i < 3; i++) {
+-                AV_WB16(s->buf + 2*i, PNG_Q2D(mdcv->display_primaries[i][0], 50000));
+-                AV_WB16(s->buf + 2*i + 2, PNG_Q2D(mdcv->display_primaries[i][1], 50000));
++                AV_WB16(s->buf + 4*i, PNG_Q2D(mdcv->display_primaries[i][0], 50000));
++                AV_WB16(s->buf + 4*i + 2, PNG_Q2D(mdcv->display_primaries[i][1], 50000));
+             }
+             AV_WB16(s->buf + 12, PNG_Q2D(mdcv->white_point[0], 50000));
+             AV_WB16(s->buf + 14, PNG_Q2D(mdcv->white_point[1], 50000));
+-- 
+2.53.0
+

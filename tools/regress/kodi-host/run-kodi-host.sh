@@ -182,6 +182,9 @@
 #             (videoframe_gl_test.cpp: CaptureOwnSize.cpp, CaptureReadback.cpp and CaptureConvert.cpp), and in the
 #             source which picture the renderer gives, where it is served, how it is asked for and its strings
 #             (videoframe_src.py)
+#             (2.0) the PNG of an HDR screenshot: a PQ capture with its mastering display and content light
+#             level (guilib/ImageHdrMetadata.h) through FFmpeg's PNG encoder with the patches of the image,
+#             cICP, mDCV and cLLI byte by byte (pngmeta_test.cpp), and without ffmpeg-9340, which must fail
 #   setup     the display and its connection: whether an EDID comes through a sound bar or AV receiver, and its sound
 #             (edidpath_test.cpp: EdidHdmiPath.h, on an LG C5 read both ways, AV receivers and TVs; edid_path_diag_test.sh:
 #             hades-diag's edid-path.awk with the image's busybox); the defaults of the file cache from the RAM and from
@@ -488,6 +491,12 @@ build() {
                        $X/rendering/capture/CaptureConvert.cpp $FFB/lib/libswscale.a $FFB/lib/libavutil.a \
                        /usr/lib/x86_64-linux-gnu/libEGL.so.1 /usr/lib/x86_64-linux-gnu/libGLESv2.so.2 -lm -o $D/t ;;
       videoframe_src) cp $S/capture/videoframe_src.py $D/t ;;
+      # (2.0) the PNG of an HDR screenshot with FFmpeg's encoder, with every patch and without ffmpeg-9340
+      pngmeta|pngmeta-without-9340)
+        p=$([ $t = pngmeta ] && echo "$FFPNG" || echo "$FFPNG0")
+        $CXX ${WERR:-} $SAN -I $X -isystem $p/include $S/capture/pngmeta_test.cpp \
+          $p/lib/libavcodec.a $p/lib/libavutil.a -L$REGRESS_LE_BUILD/toolchain/lib \
+          -Wl,-rpath,$REGRESS_LE_BUILD/toolchain/lib -lz -lm -pthread -o $D/t ;;
       cec-keys) $CXX $SAN -pthread -I $X -isystem $CEC -I $GT $X/peripherals/test/TestPeripheralCecKeys.cpp \
                   $X/peripherals/test/TestPeripheralCecPicture.cpp $X/peripherals/test/TestPeripheralCecState.cpp \
                   $RG_SHARED/gtest/main.o $RG_SHARED/gtest/gtest-all.o -o $D/t ;;
@@ -908,6 +917,7 @@ pass_re() {
     audio-follow|audio-kept|offsets|capture-convert|cec-keys|cefix-ae|stereo-eye|permemory|video-frame|ae-actor|ae-devchange) echo '^\[  PASSED  \] [0-9]+ tests' ;;
     videoframe_gl) echo '^PASSED$' ;;
     videoframe_src) echo '^VIDEOFRAME-SRC PASSED$' ;;
+    pngmeta*) echo '^PNGMETA-TEST ALL PASSED$' ;;
     stereo-names) echo '^STEREO-NAMES PASSED$' ;;
     font) echo '^FONT-TEST PASSED$' ;;
     cefix-src) echo '^CEFIX-SRC PASSED$' ;;
@@ -1511,12 +1521,26 @@ stage_chroma() {
   mutants_clean
 }
 
+# (2.0) FFmpeg with its PNG encoder only, for pngmeta_test.cpp: with every patch of the image (ff-png), and without
+# ffmpeg-9340 (ff-png-without-9340); zlib of the build folder's toolchain, as for FATE. Echoes its prefix.
+ff_png() {
+  local n=$1 TC=$REGRESS_LE_BUILD/toolchain
+  RG_FF_LEAVE_OUT=$2 rg_locked "$n" rg_ffmpeg "$RG_SHARED/$n" --disable-everything --enable-encoder=png --enable-zlib \
+    --extra-cflags="-I$TC/include" --extra-ldflags="-L$TC/lib -Wl,-rpath,$TC/lib" > "$RG_SHARED/$n.log" 2>&1 \
+    || { cat "$RG_SHARED/$n.log" >&2; return 1; }
+  grep -a -m1 '^FFSRC' "$RG_SHARED/$n.log" >&2
+  echo "$RG_SHARED/$n/prefix"
+}
 stage_capture() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   FFB=$(rg_ff_bridge) || rg_fail "the FFmpeg of the bridge"
   CEC=$(cecinc) || rg_fail "the libcec headers of the build folder"
-  check capture-convert cec-keys video-frame videoframe_gl videoframe_src
-  mutants capture-convert cec-keys video-frame videoframe_gl videoframe_src
+  FFPNG=$(ff_png ff-png -) || rg_fail "FFmpeg with its PNG encoder"
+  FFPNG0=$(ff_png ff-png-without-9340 '^ffmpeg-9340-') || rg_fail "FFmpeg with its PNG encoder, without ffmpeg-9340"
+  check capture-convert cec-keys video-frame videoframe_gl videoframe_src pngmeta
+  # (without ffmpeg-9340 the primaries of mDCV are two bytes apart: red y, green x and y, blue x and y are wrong)
+  must_fail pngmeta-without-9340 5
+  mutants capture-convert cec-keys video-frame videoframe_gl videoframe_src pngmeta
   mutants_clean
 }
 
