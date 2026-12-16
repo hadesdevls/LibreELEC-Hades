@@ -646,8 +646,8 @@ addon_without() {
   done
 }
 
-# Services of the LibreELEC settings add-on (9095, 9096, 9545, 9880): the add-on of the recipe, the same without 9880,
-# without 9545, without 9096 and without 9095, and mutations of the patched add-on
+# Services of the LibreELEC settings add-on (9095, 9096, 9545, 9880, 9882): the add-on of the recipe, the same without
+# 9882, without 9880, without 9545, without 9096 and without 9095, and mutations of the patched add-on
 stage_servicessettings() {
   local S=$RG_W/servicessettings L n v m
   rg_fresh $S/src
@@ -656,7 +656,7 @@ stage_servicessettings() {
   rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/src
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item services-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
-  for n in 9880 9545 9096 9095; do
+  for n in 9882 9880 9545 9096 9095; do
     addon_without $S/src $n $S/without || { rg_item services-settings.without-$n FAILED "it does not reverse"; continue; }
     L=$RG_W/logs/services-settings.without-$n.log
     rg_log "$L" python3 -I "$HERE/services_settings_test.py" $S/without

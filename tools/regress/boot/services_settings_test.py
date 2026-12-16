@@ -7,7 +7,8 @@
 # that As in LibreELEC asks first, the log of Kodi, the page of the wizard), and the control from a phone app
 # (LibreELEC-settings-9017 and 9545: the web server starts only with its authentication and a password, and what a run
 # that does not finish turned on is turned off again; 9880: the text before it says, in every language, that the web
-# server asks for the password and ports 9090 and 9777 for none). modules/services.py and modules/netaccess.py
+# server asks for the password and ports 9090 and 9777 for none; 9882: how to connect names the Samba password
+# setting as its label reads, in every language). modules/services.py and modules/netaccess.py
 # of the add-on are imported with stand-ins for Kodi (xbmc with the JSON-RPC of AirPlay, xbmcgui, oe with the service
 # files of LibreELEC in a folder of the test, log); systemctl and sshd-default-password are stand-ins too.
 # usage: services_settings_test.py <the add-on: its folder with resources/>
@@ -89,6 +90,20 @@ bad = [lang for lang, e in sorted(said.items()) if lang != 'en_gb' and not (
     '9777' in e[0][1] and e[0][1].count('[CR]') == en.count('[CR]'))]
 check(len(said) >= 72 and not bad,
       f'#32990 in {len(said)} languages: the English msgid, one %s, ports 9090 and 9777, the same breaks (not so: {bad[:8]})')
+
+# (2.0) how to connect to the shares without a password (#34128 of 9095 and the languages, 9882): where Windows
+# refuses a share without one, it says to turn on "Use Samba Password Authentication" (#32202) of the same page, named
+# in each language as that label reads there (its msgstr, or the English msgid where it has none)
+named = {}
+for p in sorted(glob.glob(os.path.join(ADDON, 'resources', 'language', 'resource.language.*', 'strings.po'))):
+    entries = po_entries(p)
+    label, text = entries.get(32202), entries.get(34128)
+    if label and text:
+        named[os.path.basename(os.path.dirname(p))[len('resource.language.'):]] = (label[0][1] or label[0][0],
+                                                                                  text[0][1] or text[0][0])
+bad = [lang for lang, (label, text) in sorted(named.items()) if label not in text]
+check(len(named) >= 70 and 'turn Use Samba Password Authentication on' in named.get('en_gb', ('', ''))[1] and not bad,
+      f'#34128 in {len(named)} languages: it names #32202 as its label reads in each (not so: {bad[:8]})')
 
 
 # ---- stand-ins for Kodi
