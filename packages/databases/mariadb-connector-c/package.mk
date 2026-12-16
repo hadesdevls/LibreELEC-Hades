@@ -2,8 +2,8 @@
 # Copyright (C) 2018-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="mariadb-connector-c"
-PKG_VERSION="3.4.11"
-PKG_SHA256="7cdb35c571dd0c187f806f569285829d31b4aba4feb93957a034b0b1e887e276"
+PKG_VERSION="3.4.12"
+PKG_SHA256="afcd5365edf3e50cf008bc83ad75e16f414229636560d963d5bbbe08a6bf5a65"
 PKG_LICENSE="LGPL-2.1-or-later"
 PKG_SITE="https://mariadb.org/"
 PKG_URL="https://github.com/mariadb-corporation/mariadb-connector-c/archive/v${PKG_VERSION}.tar.gz"
