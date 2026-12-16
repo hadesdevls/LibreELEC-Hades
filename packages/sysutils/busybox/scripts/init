@@ -2924,19 +2924,19 @@ do_cleanup() {
   [ -f "$UPDATE_IMG" ] && rm -f "$UPDATE_IMG" &>/dev/null
 
   hades_sb_drop
-  rm -rf $UPDATE_ROOT/.tmp &>/dev/null
-  rm -rf $UPDATE_ROOT/[0-9a-zA-Z]* &>/dev/null
-  rm -f  $UPDATE_ROOT/.nocheck $UPDATE_ROOT/.nocompat &>/dev/null
+  # Hades: what the update left in its folder, and nothing else of it (hades_update_leftovers)
+  hades_update_leftovers
 
   sync
 
   StopProgress "done"
 }
 
-# Hades: the update folder is a folder of its own in the storage. do_cleanup removes every name in it that starts with
-# a letter or a digit: through a link (to another folder of the storage, or to the storage itself) it would remove the
-# files of that folder, music, pictures and all. So where it is a link, nothing in it is installed and nothing is
-# removed, before anything else is done with it; the screen, the kernel log and Kodi say so. 1: so.
+# Hades: the update folder is a folder of its own in the storage. do_cleanup removes the updates in it and what they
+# leave there (hades_update_leftovers): through a link (to another folder of the storage, or to the storage itself) it
+# would remove the files of that folder so named, the copies of the settings (*.tar) among them. So where it is a link,
+# nothing in it is installed and nothing is removed, before anything else is done with it; the screen, the kernel log
+# and Kodi say so. 1: so.
 hades_update_folder() {
   [ -L "$UPDATE_ROOT" ] || return 0
   hades_update_fail other 0 "The update was not installed: the update folder ($UPDATE_ROOT) is a link to another folder, which an update would empty. Nothing in it was touched; make it a folder of its own again."
@@ -2946,11 +2946,60 @@ hades_update_folder() {
 # Hades: KERNEL and SYSTEM, with their .md5 files, taken from the archive that was just unpacked into the update folder,
 # where the next steps read them: the ones there from before are removed first, and a move that fails stops the update,
 # so that only what this archive brought is checked, signed for Secure Boot and written (a file left there before, kept
-# by a move that failed, is not from the archive that was proven or approved). 1: not taken.
+# by a move that failed, is not from the archive that was proven or approved); the names it brings are kept first, for
+# do_cleanup (hades_update_taken). 1: not taken.
 hades_update_take() {
   rm -f "$UPDATE_DIR/$UPDATE_KERNEL" "$UPDATE_DIR/$UPDATE_KERNEL.md5" "$UPDATE_DIR/$UPDATE_SYSTEM" \
     "$UPDATE_DIR/$UPDATE_SYSTEM.md5" >/dev/null 2>&1 &&
+    hades_update_taken &&
     mv $UPDATE_DIR/.tmp/*/target/* $UPDATE_DIR >/dev/null 2>&1
+}
+
+# Hades: the names that the archive brings into the update folder (hades_update_take moves them there from what it
+# unpacked: KERNEL and SYSTEM with their .md5 files, from LibreELEC's scripts/image), kept in .tmp/taken for do_cleanup,
+# which removes those and nothing else of the folder but the updates (hades_update_leftovers). Only the names that are
+# not in the folder yet (one that is there is the folder's), and none with a line break (it would be read as two names).
+# Always 0: a name not kept is left in the folder, and is never taken for an update.
+hades_update_taken() {
+  local f n nl='
+'
+  for f in $UPDATE_DIR/.tmp/*/target/*; do
+    n=${f##*/}
+    case "$n" in
+      *"$nl"*) continue ;;
+    esac
+    { [ -e "$f" ] || [ -L "$f" ]; } && ! [ -e "$UPDATE_DIR/$n" ] && ! [ -L "$UPDATE_DIR/$n" ] && echo "$n"
+  done > "$UPDATE_DIR/.tmp/taken" 2>/dev/null
+  return 0
+}
+
+# Hades: what an update leaves in the update folder, which do_cleanup removes after every attempt, and nothing else of
+# the folder (LibreELEC removed every name in it that starts with a letter or a digit, whatever a person had put there
+# too): every update that check_update takes (*.tar, *.img.gz and *.img: it takes the first of each kind, and one left
+# would be installed at the next start), KERNEL and SYSTEM with their .md5 files and the copies of these that the md5
+# check writes (.check.md5; the kernel of an image is named @KERNEL_NAME@), the names that the archive brought
+# (hades_update_taken), the signed manifest and list of releases that the settings add-on keeps next to an update, with
+# what a write of them cut short left (.part), and, as in LibreELEC, the folder of the update (.tmp), .nocheck and
+# .nocompat.
+hades_update_leftovers() {
+  local n
+  if [ -f "$UPDATE_ROOT/.tmp/taken" ]; then
+    while IFS= read -r n; do
+      case "$n" in
+        "" | . | .. | */*) ;;
+        *) rm -rf "$UPDATE_ROOT/$n" 2>/dev/null ;;
+      esac
+    done < "$UPDATE_ROOT/.tmp/taken"
+  fi
+  rm -f "$UPDATE_ROOT"/*.tar "$UPDATE_ROOT"/*.img.gz "$UPDATE_ROOT"/*.img 2>/dev/null
+  for n in KERNEL SYSTEM "$UPDATE_KERNEL" "$UPDATE_SYSTEM" "@KERNEL_NAME@"; do
+    rm -f "$UPDATE_ROOT/$n" "$UPDATE_ROOT/$n.md5" "$UPDATE_ROOT/$n.check.md5" 2>/dev/null
+  done
+  for n in hades-manifest.json hades-manifest.json.sig hades-releases.json hades-releases.json.sig; do
+    rm -f "$UPDATE_ROOT/$n" "$UPDATE_ROOT/$n.part" 2>/dev/null
+  done
+  rm -rf "$UPDATE_ROOT/.tmp" 2>/dev/null
+  rm -f "$UPDATE_ROOT/.nocheck" "$UPDATE_ROOT/.nocompat" 2>/dev/null
 }
 
 check_update() {
