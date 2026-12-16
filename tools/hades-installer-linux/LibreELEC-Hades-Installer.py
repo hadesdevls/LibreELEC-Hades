@@ -917,6 +917,9 @@ def local_trust(folder, roots=None):
     try:
         pair = _read_pair(folder, POLICY_NAME, POLICY_MAX)
         if pair is None:
+            # (a policy without its signature, or a signature without its policy, is a policy that is not taken: said)
+            if any(os.path.lexists(os.path.join(folder, n)) for n in (POLICY_NAME, POLICY_NAME + '.sig')):
+                raise Untrusted('the policy or its signature is not there, and the other file is')
             return pinned_trust(), None
         t = accept_policy(pair[0], pair[1], roots)
         return t, (f'policy {t.policy} of the root keys (next to it)',
@@ -5248,14 +5251,25 @@ def command_update(args):
 
 def channel_trust(base=BASE_URL, roots=None):
     '''(Trust, policy pair or None, note) of the channel: its policy when one is published and a root key written
-    above signs it, else the keys written above. A policy that is there and is not taken stops everything (Untrusted).'''
+    above signs it, else, when neither the policy nor its signature is published (a channel of before 2.0), the keys
+    written above. A policy that is there and is not taken stops everything (Untrusted), and so does a policy published
+    in part (one of its two files): its floor and what it withdraws are not given up for the keys written above (Stop).'''
     roots = key_map(ROOT_KEYS) if roots is None else roots
-    try:
-        pair = fetch_pair(base, POLICY_NAME, POLICY_MAX)
-    except Missing:
+    pair = []
+    for name, limit in ((POLICY_NAME, POLICY_MAX), (POLICY_NAME + '.sig', SIGNATURE_MAX)):
+        try:
+            pair.append(fetch(urllib.parse.urljoin(base, name), limit))
+        except Missing:
+            pair.append(None)
+    if pair == [None, None]:
         return pinned_trust(), None, T('No policy of the root keys is published yet: the keys written in this program are used.')
+    if None in pair:
+        log(f'download: {POLICY_NAME if pair[0] is None else POLICY_NAME + ".sig"} is not published, and the other file '
+            'of the policy is: nothing is downloaded')
+        raise Stop(T('The policy of the root keys of LibreELEC Hades is published only in part right now (its file or '
+                     'its signature is missing). Nothing was downloaded: try again in a few minutes.'))
     t = accept_policy(pair[0], pair[1], roots)
-    return t, pair, F('Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.',
+    return t, tuple(pair), F('Policy {0} of the root keys: {1} keys, floor {2}, releases withdrawn: {3}.',
                       t.policy, len(t.keys), t.floor, len(t.revoked))
 
 
@@ -6165,6 +6179,44 @@ def selftest_channel(t):
             not redirect_allowed('https://github.com/a', 'https://user@github.com/b') and
             not redirect_allowed('https://github.com/a', 'https://release-assets.githubusercontent.com:8443/x'))
     t.check('the root key written in this program is a key of 32 bytes', all(len(k) == 32 for k in key_map(ROOT_KEYS).values()))
+    # the policy of the channel: published, not yet, in part, or with a signature that is none
+    sig = _policy_sig(p, [ROOT_SEED])
+    got, saved = {}, globals()['fetch']
+    try:
+        for what, files in (('both', {POLICY_NAME: p, POLICY_NAME + '.sig': sig}), ('none', {}),
+                            ('without its signature', {POLICY_NAME: p}), ('a signature alone', {POLICY_NAME + '.sig': sig}),
+                            ('with a signature that is none', {POLICY_NAME: p, POLICY_NAME + '.sig': b'{}'})):
+            def published(url, limit, files=files):
+                name = url.rsplit('/', 1)[1]
+                if name not in files:
+                    raise Missing(url)
+                return files[name]
+            globals()['fetch'] = published
+            try:
+                got[what] = channel_trust(BASE_URL, roots)
+            except (Stop, Untrusted) as e:
+                got[what] = e
+    finally:
+        globals()['fetch'] = saved
+    half = T('The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its '
+             'signature is missing). Nothing was downloaded: try again in a few minutes.')
+    t.check('the policy of the channel: with its signature it is taken; neither published (a channel of before 2.0), the '
+            'keys written in this program; its file or its signature alone stops the download, its floor and what it '
+            'withdraws not given up for those keys; a signature that is none is refused',
+            got['both'][0].floor == 20 and got['both'][1] == (p, sig) and got['none'][0].policy is None and
+            got['none'][1] is None and all(isinstance(got[w], Stop) and str(got[w]) == half
+                                           for w in ('without its signature', 'a signature alone')) and
+            isinstance(got['with a signature that is none'], Untrusted))
+    d = t.fresh('policy-half')
+    halves = []
+    for name, data in ((POLICY_NAME, p), (POLICY_NAME + '.sig', sig)):
+        _write(os.path.join(d, name), data)
+        trust, note = local_trust(d, roots)
+        halves.append(trust.policy is None and note is not None and POLICY_NAME in note[1])
+        os.remove(os.path.join(d, name))
+    t.check('a policy next to a file without its signature, or a signature without it: the keys written in this program, '
+            'and that it is not taken is said; neither of them, nothing said', all(halves) and local_trust(d, roots)[1] is None)
+    shutil.rmtree(d)
 
 
 def selftest_proofs(t):
@@ -8806,6 +8858,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'El PC no se ha reiniciado. No queda nada cambiado: vuelve a ejecutarlo cuando quieras.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'El PC no lo ha aceptado. No se ha cambiado nada, y el PC no se reinicia.',
         'The PC restarts and starts LibreELEC Hades from:': 'El PC se reinicia y arranca LibreELEC Hades desde:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'La política de las claves raíz de LibreELEC Hades está publicada solo en parte ahora mismo (falta su archivo o su firma). No se descargó nada: vuelve a intentarlo dentro de unos minutos.',
         'The signed SHA256SUMS next to this file does not list it.': 'El SHA256SUMS firmado que hay junto a este archivo no lo incluye.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'El SHA256SUMS firmado que hay junto a este archivo le da otra huella: se cambió. Vuelve a descargarlo.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'El almacenamiento de LibreELEC Hades de la unidad tiene {0} libres, y la actualización necesita {1} (el archivo y sitio para que el sistema lo desempaquete). Arranca LibreELEC Hades una vez desde esta unidad si nunca ha arrancado (su primer arranque hace el almacenamiento tan grande como la unidad), o libera espacio en él.',
@@ -9041,6 +9094,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Der PC wurde nicht neu gestartet. Es bleibt nichts eingestellt: Führen Sie es erneut aus, wann immer Sie möchten.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'Der PC hat es nicht übernommen. Es wurde nichts geändert, und der PC wird nicht neu gestartet.',
         'The PC restarts and starts LibreELEC Hades from:': 'Der PC startet neu und startet LibreELEC Hades von:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'Die Richtlinie der Stammschlüssel von LibreELEC Hades ist gerade nur zum Teil veröffentlicht (ihre Datei oder ihre Signatur fehlt). Es wurde nichts heruntergeladen: Versuchen Sie es in ein paar Minuten noch einmal.',
         'The signed SHA256SUMS next to this file does not list it.': 'Die signierte SHA256SUMS neben dieser Datei führt sie nicht auf.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Die signierte SHA256SUMS neben dieser Datei nennt für sie eine andere Prüfsumme: Die Datei wurde verändert. Laden Sie sie erneut herunter.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Der Speicher von LibreELEC Hades auf dem Laufwerk hat {0} frei, und das Update benötigt {1} (die Datei und Platz, damit das System sie entpacken kann). Starten Sie LibreELEC Hades einmal auf diesem Laufwerk, falls es noch nie gestartet wurde (beim ersten Start wird der Speicher so groß wie das Laufwerk), oder geben Sie darin etwas Platz frei.',
@@ -9276,6 +9330,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': "Le PC n'a pas redémarré. Rien n'est resté configuré\xa0: relancez la commande quand vous le voulez.",
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': "Le PC ne l'a pas pris en compte. Rien n'a été modifié, et le PC n'est pas redémarré.",
         'The PC restarts and starts LibreELEC Hades from:': 'Le PC redémarre et lance LibreELEC Hades depuis\xa0:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': "La politique des clés racines de LibreELEC Hades n'est publiée qu'en partie pour le moment (son fichier ou sa signature manque). Rien n'a été téléchargé : réessayez dans quelques minutes.",
         'The signed SHA256SUMS next to this file does not list it.': 'Le SHA256SUMS signé à côté de ce fichier ne le contient pas.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Le SHA256SUMS signé à côté de ce fichier lui donne une autre somme de contrôle\xa0: il a été modifié. Téléchargez-le de nouveau.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': "Le stockage de LibreELEC Hades sur le lecteur a {0} de libre, et la mise à jour en demande {1} (le fichier, et de la place pour que le système le décompresse). Démarrez une fois LibreELEC Hades sur ce lecteur s'il n'a jamais démarré (son premier démarrage agrandit le stockage à la taille du lecteur), ou libérez de l'espace dedans.",
@@ -9511,6 +9566,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Il PC non si è riavviato. Non resta impostato nulla: eseguilo di nuovo quando vuoi.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': "Il PC non l'ha accettato. Non è stato modificato nulla e il PC non viene riavviato.",
         'The PC restarts and starts LibreELEC Hades from:': 'Il PC si riavvia e avvia LibreELEC Hades da:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'La politica delle chiavi radice di LibreELEC Hades al momento è pubblicata solo in parte (manca il suo file o la sua firma). Non è stato scaricato nulla: riprova tra qualche minuto.',
         'The signed SHA256SUMS next to this file does not list it.': 'Il SHA256SUMS firmato accanto a questo file non lo elenca.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Il SHA256SUMS firmato accanto a questo file gli dà un altro checksum: è stato modificato. Scaricalo di nuovo.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': "L'archivio di LibreELEC Hades sull'unità ha {0} liberi e l'aggiornamento ne richiede {1} (il file, e lo spazio perché il sistema lo decomprima). Avvia LibreELEC Hades una volta su questa unità se non è mai partito (il primo avvio rende l'archivio grande quanto l'unità), oppure libera dello spazio al suo interno.",
@@ -9746,6 +9802,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'O PC não reiniciou. Nada ficou configurado: execute de novo quando quiser.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'O PC não aceitou. Nada foi alterado, e o PC não é reiniciado.',
         'The PC restarts and starts LibreELEC Hades from:': 'O PC reinicia e inicia o LibreELEC Hades a partir de:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'A política das chaves raiz do LibreELEC Hades está publicada só em parte no momento (falta o arquivo ou a assinatura dela). Nada foi baixado: tente de novo daqui a alguns minutos.',
         'The signed SHA256SUMS next to this file does not list it.': 'O SHA256SUMS assinado ao lado deste arquivo não o inclui.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'O SHA256SUMS assinado ao lado deste arquivo informa outra soma de verificação para ele: ele foi alterado. Baixe-o de novo.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'O armazenamento do LibreELEC Hades na unidade tem {0} livres, e a atualização precisa de {1} (o arquivo e espaço para o sistema descompactá-lo). Inicie o LibreELEC Hades uma vez nesta unidade se ele nunca iniciou (a primeira inicialização deixa o armazenamento do tamanho da unidade), ou libere espaço nele.',
@@ -9981,6 +10038,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'O PC não reiniciou. Não ficou nada configurado: execute de novo quando quiser.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'O PC não o aceitou. Não foi alterado nada, e o PC não é reiniciado.',
         'The PC restarts and starts LibreELEC Hades from:': 'O PC reinicia e arranca o LibreELEC Hades a partir de:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'A política das chaves de raiz do LibreELEC Hades está, neste momento, publicada só em parte (falta o ficheiro ou a assinatura dela). Não foi transferido nada: tente novamente daqui a alguns minutos.',
         'The signed SHA256SUMS next to this file does not list it.': 'O SHA256SUMS assinado junto deste ficheiro não o inclui.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'O SHA256SUMS assinado junto deste ficheiro dá-lhe outra soma de verificação: foi alterado. Transfira-o de novo.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'O armazenamento do LibreELEC Hades na unidade tem {0} livres, e a atualização precisa de {1} (o ficheiro e espaço para o sistema o descomprimir). Inicie o LibreELEC Hades uma vez nesta unidade, se nunca arrancou (o primeiro arranque dá ao armazenamento o tamanho da unidade), ou liberte espaço nele.',
@@ -10216,6 +10274,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'De pc is niet opnieuw opgestart. Er blijft niets ingesteld: voer dit opnieuw uit wanneer u wilt.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'De pc nam het niet over. Er is niets gewijzigd, en de pc wordt niet opnieuw opgestart.',
         'The PC restarts and starts LibreELEC Hades from:': 'De pc start opnieuw op en start LibreELEC Hades vanaf:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'Het beleid voor de rootsleutels van LibreELEC Hades is op dit moment maar gedeeltelijk gepubliceerd (het bestand of de handtekening ervan ontbreekt). Er is niets gedownload: probeer het over een paar minuten opnieuw.',
         'The signed SHA256SUMS next to this file does not list it.': 'De ondertekende SHA256SUMS naast dit bestand vermeldt het niet.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'De ondertekende SHA256SUMS naast dit bestand geeft het een andere controlesom: het is gewijzigd. Download het opnieuw.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'De opslag van LibreELEC Hades op het station heeft {0} vrij, en de update heeft {1} nodig (het bestand, en ruimte voor het systeem om het uit te pakken). Start LibreELEC Hades één keer op dit station als het nog nooit is gestart (bij de eerste start wordt de opslag zo groot als het station), of maak er wat ruimte in vrij.',
@@ -10451,6 +10510,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Komputer nie uruchomił się ponownie. Nic nie pozostaje ustawione: uruchom to ponownie, kiedy zechcesz.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'Komputer tego nie przyjął. Nic nie zostało zmienione, a komputer nie jest uruchamiany ponownie.',
         'The PC restarts and starts LibreELEC Hades from:': 'Komputer uruchamia się ponownie i startuje LibreELEC Hades z:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'Zasady kluczy głównych LibreELEC Hades są w tej chwili opublikowane tylko częściowo (brakuje ich pliku lub podpisu). Nic nie zostało pobrane: spróbuj ponownie za kilka minut.',
         'The signed SHA256SUMS next to this file does not list it.': 'Podpisany SHA256SUMS obok tego pliku go nie zawiera.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Podpisany SHA256SUMS obok tego pliku podaje dla niego inną sumę kontrolną: został zmieniony. Pobierz go ponownie.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Magazyn LibreELEC Hades na napędzie ma {0} wolnego miejsca, a aktualizacja potrzebuje {1} (plik i miejsce, aby system mógł go rozpakować). Uruchom LibreELEC Hades raz na tym napędzie, jeśli nigdy nie był uruchamiany (jego pierwszy start powiększa magazyn do rozmiaru napędu), albo zwolnij w nim trochę miejsca.',
@@ -10686,6 +10746,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Компьютер не перезагрузился. Ничего не осталось настроенным: запустите это снова, когда захотите.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'Компьютер этого не принял. Ничего не изменено, и компьютер не перезагружается.',
         'The PC restarts and starts LibreELEC Hades from:': 'Компьютер перезагружается и запускает LibreELEC Hades с:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'Политика корневых ключей LibreELEC Hades сейчас опубликована только частично (нет её файла или подписи). Ничего не загружено: попробуйте снова через несколько минут.',
         'The signed SHA256SUMS next to this file does not list it.': 'Подписанный SHA256SUMS рядом с этим файлом не содержит его.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Подписанный SHA256SUMS рядом с этим файлом указывает для него другую контрольную сумму: он изменён. Скачайте его снова.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'В хранилище LibreELEC Hades на накопителе свободно {0}, а обновлению нужно {1} (файл и место, чтобы система могла его распаковать). Запустите LibreELEC Hades на этом накопителе один раз, если он ни разу не запускался (при первом запуске хранилище становится размером с накопитель), или освободите в нём немного места.',
@@ -10921,6 +10982,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'Bilgisayar yeniden başlamadı. Hiçbir şey ayarlı kalmadı: istediğinizde bunu yeniden çalıştırın.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'Bilgisayar bunu kabul etmedi. Hiçbir şey değiştirilmedi ve bilgisayar yeniden başlatılmıyor.',
         'The PC restarts and starts LibreELEC Hades from:': "Bilgisayar yeniden başlar ve LibreELEC Hades'i şuradan başlatır:",
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades kök anahtarlarının ilkesi şu anda yalnızca kısmen yayımlanmış (dosyası ya da imzası eksik). Hiçbir şey indirilmedi: birkaç dakika sonra yeniden deneyin.',
         'The signed SHA256SUMS next to this file does not list it.': 'Bu dosyanın yanındaki imzalı SHA256SUMS onu listelemiyor.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'Bu dosyanın yanındaki imzalı SHA256SUMS onun için başka bir sağlama toplamı veriyor: değiştirilmiş. Yeniden indirin.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'Sürücüdeki LibreELEC Hades deposunda {0} boş yer var ve güncelleme {1} gerektiriyor (dosya ve sistemin açması için yer). LibreELEC Hades hiç başlatılmadıysa bu sürücüde bir kez başlatın (ilk başlatma depoyu sürücü kadar büyük yapar) veya içinde biraz yer açın.',
@@ -11156,6 +11218,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': '电脑没有重启。没有留下任何设置：需要时请再次运行。',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': '电脑没有接受它。未做任何更改，电脑也不会重启。',
         'The PC restarts and starts LibreELEC Hades from:': '电脑将重启，并从以下位置启动 LibreELEC Hades：',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades 根密钥的策略目前只发布了一部分（缺少其文件或签名）。未下载任何内容：请过几分钟再试。',
         'The signed SHA256SUMS next to this file does not list it.': '此文件旁边的已签名 SHA256SUMS 中没有列出它。',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '此文件旁边的已签名 SHA256SUMS 给出的此文件校验和不同：它被更改过。请重新下载。',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '驱动器上 LibreELEC Hades 的存储只有 {0} 可用，而更新需要 {1}（文件本身，以及供系统解压的空间）。如果 LibreELEC Hades 从未在此驱动器上启动过，请先启动一次（首次启动会把存储扩大到驱动器的大小），或者释放其中的一些空间。',
@@ -11391,6 +11454,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': '電腦沒有重新啟動。沒有留下任何設定：需要時請再次執行。',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': '電腦沒有接受它。未做任何變更，電腦也不會重新啟動。',
         'The PC restarts and starts LibreELEC Hades from:': '電腦將重新啟動，並從以下位置啟動 LibreELEC Hades：',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades 根金鑰的原則目前只發布了一部分（缺少其檔案或簽章）。未下載任何內容：請過幾分鐘再試。',
         'The signed SHA256SUMS next to this file does not list it.': '此檔案旁邊的已簽署 SHA256SUMS 中沒有列出它。',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '此檔案旁邊的已簽署 SHA256SUMS 給出的此檔案總和檢查碼不同：它被變更過。請重新下載。',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '磁碟機上 LibreELEC Hades 的儲存空間只剩 {0} 可用，而更新需要 {1}（檔案本身，以及供系統解壓縮的空間）。如果 LibreELEC Hades 從未在此磁碟機上啟動過，請先啟動一次（第一次啟動會把儲存空間擴大到磁碟機的大小），或釋出其中的一些空間。',
@@ -11626,6 +11690,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'PC は再起動しませんでした。設定は何も残っていません。必要なときにもう一度実行してください。',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'PC が受け付けませんでした。何も変更されておらず、PC は再起動されません。',
         'The PC restarts and starts LibreELEC Hades from:': 'PC は再起動して、次から LibreELEC Hades を起動します:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades のルートキーのポリシーは、現在一部しか公開されていません（そのファイルまたは署名がありません）。何もダウンロードされていません。数分後にもう一度お試しください。',
         'The signed SHA256SUMS next to this file does not list it.': 'このファイルの隣にある署名済みの SHA256SUMS に、このファイルが記載されていません。',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': 'このファイルの隣にある署名済みの SHA256SUMS が示すこのファイルのチェックサムが異なります。変更されています。ダウンロードし直してください。',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': 'ドライブ上の LibreELEC Hades のストレージの空きは {0} で、更新には {1} が必要です（ファイルと、システムが展開するための領域）。一度も起動していない場合は、このドライブで LibreELEC Hades を一度起動するか（初回起動でストレージがドライブいっぱいに拡張されます）、ストレージの空きを増やしてください。',
@@ -11861,6 +11926,7 @@ TEXTS = {
         'The PC did not restart. Nothing is left set: run this again when you want.': 'PC가 다시 시작되지 않았습니다. 설정은 아무것도 남아 있지 않습니다. 원할 때 다시 실행하세요.',
         'The PC did not take it. Nothing was changed, and the PC is not restarted.': 'PC가 받아들이지 않았습니다. 아무것도 변경하지 않았고 PC도 다시 시작하지 않습니다.',
         'The PC restarts and starts LibreELEC Hades from:': 'PC를 다시 시작하고 다음에서 LibreELEC Hades를 시작합니다:',
+        'The policy of the root keys of LibreELEC Hades is published only in part right now (its file or its signature is missing). Nothing was downloaded: try again in a few minutes.': 'LibreELEC Hades 루트 키의 정책이 지금은 일부만 게시되어 있습니다(그 파일이나 서명이 없습니다). 아무것도 다운로드하지 않았습니다. 몇 분 뒤에 다시 시도하세요.',
         'The signed SHA256SUMS next to this file does not list it.': '이 파일 옆에 있는 서명된 SHA256SUMS에 이 파일이 없습니다.',
         'The signed SHA256SUMS next to this file gives it another checksum: it was changed. Download it again.': '이 파일 옆에 있는 서명된 SHA256SUMS가 이 파일에 다른 체크섬을 지정합니다. 변경되었습니다. 다시 다운로드하세요.',
         'The storage of LibreELEC Hades on the drive has {0} free, and the update needs {1} (the file, and room for the system to unpack it). Start LibreELEC Hades once on this drive if it has never started (its first start makes the storage as large as the drive), or free some space in it.': '드라이브에 있는 LibreELEC Hades의 저장소에는 {0}이(가) 남아 있고, 업데이트에는 {1}이(가) 필요합니다(파일과 시스템이 압축을 풀 공간). 한 번도 시작한 적이 없다면 이 드라이브에서 LibreELEC Hades를 한 번 시작하거나(처음 시작하면 저장소가 드라이브 크기만큼 커집니다), 저장소의 공간을 확보하세요.',
