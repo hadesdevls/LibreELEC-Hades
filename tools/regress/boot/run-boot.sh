@@ -375,7 +375,7 @@ stage_installer() {
   git -C "$REGRESS_LE_GIT" archive "$old" $I | tar -x -C "$O"
   L=$RG_W/logs/installer-modprobe.log
   rg_log "$L" bash "$HERE/installer_modprobe_test.sh" "$bb" "$T/$I" "$mr" "$kv"
-  v=$(rg_pass "$L" '^passed: [0-9]+, failed: 0, not run: 0$' '^(FAIL |PASSED, BUT)')
+  v=$(rg_pass "$L" '^passed: [1-9][0-9]*, failed: 0, not run: 0$' '^(FAIL |PASSED, BUT)')
   rg_item installer-modprobe "$(rg_say "$v")" "$(rg_rest "$v") (modules of Linux $kv)"
   L=$RG_W/logs/installer-modprobe-old.log
   rg_log "$L" bash "$HERE/installer_modprobe_test.sh" "$bb" "$O/$I" "$mr" "$kv"

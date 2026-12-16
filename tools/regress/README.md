@@ -42,7 +42,9 @@ The runners of `dvbridge`, `playerinfo`, `kodi-host`, `fel`, `ffmpeg`, `boot`, `
 - **Both directions.** Every check has a mutant: a copy of the tree under test (or of libplacebo or FFmpeg) with one exact
   edit that takes out what the check protects, which must make it fail, with the number of failed checks measured when
   the test was written. A mutant whose text is no longer in the tree fails as such, so that it is written again for the
-  new code.
+  new code. A mutant can also be held to its own failure (`rg_fails` with a fourth argument, the checks it takes out):
+  then a failed check that it does not touch, a sanitizer report, or a run that ended on a signal or a time-out is no
+  pass.
 - **Inputs by SHA256, never by a path.** The videos, pictures and logs a group reads are listed in
   `<folder>/inputs-<group>.tsv` (`sha256`, bytes, the name the runner uses); `rg_inputs` finds each one by its SHA256 in
   the folders of `REGRESS_INPUTS` (files named `<sha256>` or `<sha256>.<ext>`), checks its size and SHA256, and stops the

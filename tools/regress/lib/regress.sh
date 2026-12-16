@@ -127,9 +127,10 @@ rg_san() {
   grep -a -c -E 'runtime error:|ERROR: AddressSanitizer|ERROR: LeakSanitizer|WARNING: ThreadSanitizer|SUMMARY: (Address|Undefined|Thread)Sanitizer' "$1" 2> /dev/null
 }
 # rg_none <line>: the line that says a run passed says that nothing was run: googletest's "0 tests", a count of none
-# of what a test runs ("0 checks", "0 cases", "0 passed" and the like) or a total of none ("ALL PASSED: 0 of 0", "of 0")
+# of what a test runs ("0 checks", "0 cases", "0 passed", "passed: 0" and the like) or a total of none ("ALL PASSED: 0
+# of 0", "of 0")
 rg_none() {
-  grep -q -E '(^|[^0-9.,])0 (tests?|checks?|cases?|passed|rules|lines|streams|uses|mutations|transports|patches|lists)([^A-Za-z]|$)|(^|[^0-9.,])[0-9]+ (of|out of) 0([^0-9.,]|$)' <<< "$1"
+  grep -q -E '(^|[^0-9.,])0 (tests?|checks?|cases?|passed|rules|lines|streams|uses|mutations|transports|patches|lists)([^A-Za-z]|$)|(^|[^0-9.,])[0-9]+ (of|out of) 0([^0-9.,]|$)|(^|[^A-Za-z])passed: 0([^0-9.,]|,[^0-9]|$)' <<< "$1"
 }
 # rg_pass <log> <ERE of the line that says it passed> [<ERE of a failed check>]: the verdict of a run (made by rg_log)
 # that must pass: it ended with status 0, no sanitizer report, no failed check, and the line is there and does not say
@@ -146,12 +147,21 @@ rg_pass() {
   elif [ "$e" != 0 ]; then echo "FAILED exit $e; $p"
   else echo "PASSED $p"; fi
 }
-# rg_fails <log> <number of failed checks> [<ERE of a failed check>]: a run on a mutant that must fail, with exactly
-# that many failed checks ("-" for any number above 0)
+# rg_fails <log> <number of failed checks> [<ERE of a failed check>] [<ERE of the mutant's own>]: a run on a mutant that
+# must fail, with exactly that many failed checks ("-" for any number above 0). With the fourth argument the failure must
+# also be the mutant's own: every failed check matches that ERE (a check that the mutant does not touch must not be the
+# one that fails), no sanitizer report, and the run ended by itself with a status from 1 to 123 (not 0, not a time-out,
+# not a signal)
 rg_fails() {
-  local L=$1 want=$2 fre=${3:-'^FAIL'} n e
+  local L=$1 want=$2 fre=${3:-'^FAIL'} own=${4:-} n e o s
   [ -f "$L" ] || { echo "FAILED no log"; return; }
   e=$(rg_exit "$L"); n=$(grep -a -c -E "$fre" "$L")
+  if [ -n "$own" ] && [ -n "$e" ]; then
+    o=$(grep -a -E "$fre" "$L" | grep -a -v -E "$own" | head -n 1 | cut -c1-160); s=$(rg_san "$L")
+    if [ -n "$o" ]; then echo "FAILED a check failed that is not the mutant's own, exit $e: $o"; return
+    elif [ "${s:-0}" -gt 0 ]; then echo "FAILED $s sanitizer report lines, exit $e"; return
+    elif [ "$n" -gt 0 ] && { [ "$e" -lt 1 ] || [ "$e" -gt 123 ]; }; then echo "FAILED $n failed checks, but exit $e"; return; fi
+  fi
   if [ -z "$e" ]; then echo "FAILED it did not end"
   elif [ "$want" = - ] && [ "$n" -gt 0 ]; then echo "PASSED it fails as it must: $n failed checks, exit $e"
   elif [ "$n" = "$want" ] && [ "$n" -gt 0 ]; then echo "PASSED it fails as it must: $n failed checks, exit $e"
