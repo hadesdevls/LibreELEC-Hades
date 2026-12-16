@@ -14,7 +14,9 @@ PKG_DEPENDS_TARGET="toolchain util-linux e2fsprogs syslinux:host"
 PKG_LONGDESC="The SYSLINUX project covers lightweight linux bootloaders."
 
 pre_configure_target() {
-  PKG_MAKE_OPTS_TARGET="CC=${CC} AR=${AR} RANLIB=${RANLIB} installer"
+  # Hades: the flag that binds every symbol at load for the Linux installer alone (syslinux-9002): LDFLAGS would
+  # reach the boot code too
+  PKG_MAKE_OPTS_TARGET="CC=${CC} AR=${AR} RANLIB=${RANLIB} LINUX_INSTALLER_LDFLAGS=${LDFLAGS_OPTIM_BINDNOW} installer"
 
   # Unset all compiler FLAGS
   unset CFLAGS
