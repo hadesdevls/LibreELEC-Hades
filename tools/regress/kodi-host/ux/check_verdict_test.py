@@ -9,9 +9,12 @@ percent after; frames_buffering) are said, never taken for "as intended"; (2.0) 
 Variables.xml has (HadesSumTodoVar) is in the table TODO with the same string, and is said (LibreELEC-settings-9250);
 every sentence of HadesSumSubVar, also those Estuary chooses by the argument of the code (second_view,
 hdr10plus_not_dv), is what Check this setup says for that code and argument, and a code that is not "as intended" is
-never said as "as intended" (LibreELEC-settings-9440).
+never said as "as intended" (LibreELEC-settings-9440); Estuary's sentence of what to do for HDR played as SDR
+(#52597) names Settings > System > HDR, where the setting is, in every language of the skin.
 Prints ok:/FAIL: lines and ALL PASSED last."""
+import glob
 import importlib
+import os
 import re
 import sys
 import types
@@ -116,5 +119,26 @@ check(('e', hc.SUM['ok']) not in s, f'a code no table has: not said as "as inten
 s = [part for line in hc.picture_lines('hlg', {'hades.sum.head': 'hdr_as_sdr'}, 'pale') for part in line]
 check(('f', hc.S['pale_hdr_as_sdr'], [('k', 61110), ('path', (5, 13000, 63702))]) in s,
       f'HDR played as SDR, a pale picture: "Play HDR videos as SDR" in Settings > System > HDR ({s})')
+# (2.0) ... and what Estuary says to do for it (#52597, the code hdrassdr of HadesSumTodoVar), in every language of
+# the skin: Settings > System > HDR as well, never System > Display. The name of that category is Kodi's string 63702,
+# "HDR", which has no translation: the third step of the path is "HDR" in every language
+SEPS = ',\u060c\u3001\uff0c\u1363\u104a '  # the comma of each script after the step (Thai: a space)
+pos = sorted(glob.glob(os.path.join(KODI, 'addons/skin.estuary/language/resource.language.*/strings.po')))
+msgid, said_in, wrong = None, 0, []
+for po in pos:
+    lang = os.path.basename(os.path.dirname(po))[len('resource.language.'):]
+    m = re.search(r'msgctxt "#52597"\nmsgid "(.*)"\nmsgstr "(.*)"\n', open(po, encoding='utf-8').read())
+    if not m:
+        continue
+    if lang == 'en_gb':
+        msgid = m.group(1)
+    text = m.group(2) or m.group(1)
+    said_in += 1
+    step = text[text.rindex(' > ') + 3:] if text.count(' > ') == 2 else ''
+    if not (step.startswith('HDR') and step[3:4] in SEPS):
+        wrong.append(f'{lang}: {step[:20]!r}')
+check(msgid is not None and '(Settings > System > HDR, Advanced level)' in msgid,
+      f'#52597 in English: "Settings > System > HDR, Advanced level" ({msgid})')
+check(said_in >= 60 and not wrong, f'#52597 in {said_in} languages names System > HDR (not so: {wrong[:8]})')
 print('ALL PASSED' if not fails else f'FAILED ({fails})')
 sys.exit(1 if fails else 0)
