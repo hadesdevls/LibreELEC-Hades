@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:43:20 +0000
+Subject: [PATCH] hades-seal: the variable DUMMY only from the kernel's own
+ collection of garbage
+
+The seal let the variable DUMMY of arch/x86/platform/efi/quirks.c through
+whoever wrote it: from efivarfs too, of any size and with any attributes,
+with which root could fill the firmware's store of variables and wear it
+with writes again and again.
+
+The kernel marks its own writes of it (the one that makes the firmware
+collect its garbage, and the one that deletes it again); once sealed, DUMMY
+is written only from there, and with the attributes that the kernel gives
+it. If two tasks are in that path at once, the write of one of them is
+refused, which that path takes as the failure it expects.
+---
+ arch/x86/platform/efi/quirks.c   |  6 ++++++
+ include/linux/hades_seal.h       |  3 +++
+ include/linux/hades_seal_rules.h | 14 +++++++++++---
+ security/hades/seal.c            | 11 ++++++++++-
+ 4 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/arch/x86/platform/efi/quirks.c b/arch/x86/platform/efi/quirks.c
+index d6d34df..dcb212d 100644
+--- a/arch/x86/platform/efi/quirks.c
++++ b/arch/x86/platform/efi/quirks.c
+@@ -7,6 +7,7 @@
+ #include <linux/time.h>
+ #include <linux/types.h>
+ #include <linux/efi.h>
++#include <linux/hades_seal.h>
+ #include <linux/slab.h>
+ #include <linux/memblock.h>
+ #include <linux/acpi.h>
+@@ -107,11 +108,14 @@ early_param("efi_no_storage_paranoia", setup_storage_paranoia);
+ */
+ void efi_delete_dummy_variable(void)
+ {
++	/* Hades: the seal lets DUMMY be written only from here and below */
++	hades_seal_efi_dummy(true);
+ 	efi.set_variable_nonblocking((efi_char16_t *)efi_dummy_name,
+ 				     &EFI_DUMMY_GUID,
+ 				     EFI_VARIABLE_NON_VOLATILE |
+ 				     EFI_VARIABLE_BOOTSERVICE_ACCESS |
+ 				     EFI_VARIABLE_RUNTIME_ACCESS, 0, NULL);
++	hades_seal_efi_dummy(false);
+ }
+ 
+ u64 efivar_reserved_space(void)
+@@ -192,12 +196,14 @@ efi_status_t efi_query_variable_store(u32 attributes, unsigned long size,
+ 		if (!dummy)
+ 			return EFI_OUT_OF_RESOURCES;
+ 
++		hades_seal_efi_dummy(true);
+ 		status = efi.set_variable((efi_char16_t *)efi_dummy_name,
+ 					  &EFI_DUMMY_GUID,
+ 					  EFI_VARIABLE_NON_VOLATILE |
+ 					  EFI_VARIABLE_BOOTSERVICE_ACCESS |
+ 					  EFI_VARIABLE_RUNTIME_ACCESS,
+ 					  dummy_size, dummy);
++		hades_seal_efi_dummy(false);
+ 
+ 		if (status == EFI_SUCCESS) {
+ 			/*
+diff --git a/include/linux/hades_seal.h b/include/linux/hades_seal.h
+index 60d0fc0..5dc08a5 100644
+--- a/include/linux/hades_seal.h
++++ b/include/linux/hades_seal.h
+@@ -92,6 +92,8 @@ efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
+ 					 u32 attr, unsigned long size, void *data,
+ 					 bool nonblocking);
+ bool hades_seal_efi_capsule_refused(void);
++/* arch/x86/platform/efi/quirks.c: around its own writes of the variable DUMMY */
++void hades_seal_efi_dummy(bool on);
+ void hades_seal_refused(enum hades_seal_gate gate, const char *what);
+ struct file *hades_seal_firmware(struct file *file, const char *name,
+ 				 const char *suffix, bool data);
+@@ -128,6 +130,7 @@ static inline efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_g
+ 						       u32 attr, unsigned long size, void *data,
+ 						       bool nonblocking) { return EFI_SUCCESS; }
+ static inline bool hades_seal_efi_capsule_refused(void) { return false; }
++static inline void hades_seal_efi_dummy(bool on) { }
+ static inline void hades_seal_disk_scanned(struct gendisk *disk, int ret) { }
+ static inline void hades_seal_disk_added(struct gendisk *disk) { }
+ static inline bool hades_seal_usb_guarded(struct usb_device *udev) { return false; }
+diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
+index 7aa08f6..cd438e7 100644
+--- a/include/linux/hades_seal_rules.h
++++ b/include/linux/hades_seal_rules.h
+@@ -327,7 +327,9 @@ static inline bool hades_seal_guid_is(const u8 *guid, const u8 *want)
+  *     with one of the entries that the init named when it sealed (this one
+  *     and the one of Windows), or deleted;
+  *   - the variable "DUMMY" with which the kernel makes the firmware collect
+- *     its garbage (arch/x86/platform/efi/quirks.c);
++ *     its garbage (arch/x86/platform/efi/quirks.c), only from there
++ *     (@kernel_dummy) and with the attributes that it gives it: not from
++ *     efivarfs, where it would fill and wear the firmware's store;
+  *   - anything else only if it holds exactly that already (a driver that
+  *     writes back what it read, as iwlwifi does to learn whether the firmware
+  *     refuses it), which the caller checks; never in the nonblocking path.
+@@ -335,7 +337,8 @@ static inline bool hades_seal_guid_is(const u8 *guid, const u8 *want)
+ static inline enum hades_seal_efi_verdict
+ hades_seal_efi_rule(const u16 *name, const u8 *guid, u32 attr,
+ 		    unsigned long size, const void *data,
+-		    const u16 *allowed, int nallowed, bool nonblocking)
++		    const u16 *allowed, int nallowed, bool nonblocking,
++		    bool kernel_dummy)
+ {
+ 	/* EFI_GLOBAL_VARIABLE_GUID, 8be4df61-93ca-11d2-aa0d-00e098032b8c, as it is in memory */
+ 	static const u8 hades_seal_guid_global[16] = {
+@@ -348,8 +351,13 @@ hades_seal_efi_rule(const u16 *name, const u8 *guid, u32 attr,
+ 	int i;
+ 
+ 	if (hades_seal_ucs2_is(name, "DUMMY") &&
+-	    hades_seal_guid_is(guid, hades_seal_guid_dummy))
++	    hades_seal_guid_is(guid, hades_seal_guid_dummy)) {
++		if (!kernel_dummy) /* seal-check: efi-dummy-kernel */
++			return HADES_SEAL_EFI_REFUSE;
++		if (attr != 7) /* seal-check: efi-dummy-attr */
++			return HADES_SEAL_EFI_REFUSE;
+ 		return HADES_SEAL_EFI_ALLOW;
++	}
+ 	if (hades_seal_ucs2_is(name, "BootNext") &&
+ 	    hades_seal_guid_is(guid, hades_seal_guid_global)) {
+ 		if (size == 0)
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index a41589a..c0edd6a 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -441,6 +441,14 @@ static bool efi_same(efi_char16_t *name, efi_guid_t *vendor, u32 attr,
+ 	return same;
+ }
+ 
++/* the task that is in the kernel's own write of the variable DUMMY, if one is */
++static struct task_struct *efi_dummy_task;
++
++void hades_seal_efi_dummy(bool on)
++{
++	WRITE_ONCE(efi_dummy_task, on ? current : NULL);
++}
++
+ /*
+  * Before SetVariable, whatever calls it (efivarfs, a driver, the kernel):
+  * EFI_SUCCESS lets it through. A refusal is EFI_SECURITY_VIOLATION, which
+@@ -457,7 +465,8 @@ efi_status_t hades_seal_efi_set_variable(efi_char16_t *name, efi_guid_t *vendor,
+ 	if (!hades_sealed())
+ 		return EFI_SUCCESS;
+ 	verdict = hades_seal_efi_rule(name, (const u8 *)vendor, attr, size, data,
+-				      seal.bootnext, seal.nbootnext, nonblocking);
++				      seal.bootnext, seal.nbootnext, nonblocking,
++				      READ_ONCE(efi_dummy_task) == current);
+ 	if (verdict == HADES_SEAL_EFI_ALLOW)
+ 		return EFI_SUCCESS;
+ 	if (verdict == HADES_SEAL_EFI_IF_SAME &&

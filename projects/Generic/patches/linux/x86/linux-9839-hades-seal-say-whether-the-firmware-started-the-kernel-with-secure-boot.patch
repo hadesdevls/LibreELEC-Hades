@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 09:04:39 +0000
+Subject: [PATCH] hades-seal: say whether the firmware started the kernel with
+ Secure Boot
+
+The init asks the kernel for the lockdown that the seal needs before it
+seals: integrity, or confidentiality where a key slot is noted or the
+firmware started the kernel with Secure Boot on. Without Secure Boot the
+init reads no firmware variable of its own (its busybox has no efivarfs
+reader), and what it could read would be a variable that the firmware
+setup can change anyway; the kernel knows it from boot_params
+(hades_efi_secure_boot).
+
+The seal file says it in both states: "secureboot=yes" or "secureboot=no"
+after "unsealed", and after "slot=" once sealed. Nothing that reads the
+file takes more than its first line, which stays "sealed" or "unsealed".
+---
+ security/hades/seal.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index a2b79da..c6817a3 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -1142,8 +1142,14 @@ static ssize_t seal_read(struct file *file, char __user *buf, size_t count,
+ 	text = kzalloc(PAGE_SIZE, GFP_KERNEL);
+ 	if (!text)
+ 		return -ENOMEM;
++	/*
++	 * (secureboot=: whether the firmware started this kernel with Secure
++	 * Boot on, which the init reads before the seal to ask for the
++	 * lockdown that it needs, confidentiality)
++	 */
+ 	if (!hades_sealed()) {
+-		len = scnprintf(text, PAGE_SIZE, "unsealed\n");
++		len = scnprintf(text, PAGE_SIZE, "unsealed\nsecureboot=%s\n",
++				hades_efi_secure_boot ? "yes" : "no");
+ 	} else {
+ 		len += scnprintf(text + len, PAGE_SIZE - len,
+ 				 "sealed\nflash=%s\nstorage=%s\nwritable=",
+@@ -1155,8 +1161,10 @@ static ssize_t seal_read(struct file *file, char __user *buf, size_t count,
+ 		for (i = 0; i < seal.nbootnext; i++)
+ 			len += scnprintf(text + len, PAGE_SIZE - len, "%s%04X",
+ 					 i ? "," : "", seal.bootnext[i]);
+-		len += scnprintf(text + len, PAGE_SIZE - len, "\nslot=%s\n",
+-				 seal.slot ? "closed" : "none");
++		len += scnprintf(text + len, PAGE_SIZE - len,
++				 "\nslot=%s\nsecureboot=%s\n",
++				 seal.slot ? "closed" : "none",
++				 hades_efi_secure_boot ? "yes" : "no");
+ 		/* (the path as the reader sees it, made in the second half of the page) */
+ 		p = d_path(&seal.firmware, text + PAGE_SIZE / 2, PAGE_SIZE / 2);
+ 		len += scnprintf(text + len, PAGE_SIZE / 2 - len, "firmware=%s\n",

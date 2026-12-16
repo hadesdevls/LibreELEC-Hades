@@ -4,8 +4,9 @@
 // seal_rules_test.c: the rules of the seal of the disk of the system (hades_seal_rules.h, as the patches of the recipe
 // make it), on the host: the SCSI, ATA, NVMe and MMC commands that may go to a sealed disk, the usbfs ioctls, control
 // transfers and drivers of its USB device, the EFI variables that may be written, the changes on the boot partition,
-// the new openings for writing of a block device, the bios of a sealed disk and the identity of the partitions of the
-// system; and, for every device, where its firmware may come from and the commands that would give an NVMe controller
+// the path of the slot of the key, the lockdown that the seal needs, the disks of the PC, the new openings for writing of
+// a block device, the bios of a sealed disk, the partition that the firmware started from (an EFI load option) and the
+// identity of the partitions of the system; and, for every device, where its firmware may come from and the commands that would give an NVMe controller
 // or a disk that is not sealed new firmware, or have the controller use memory of the PC at an address of its own. Each check that keeps something out has a check here that fails without it (seal_rules.py mutants); the checks
 // that let something through are here as well, so that a rule that keeps out too much is seen too. Built by run-linux.sh
 // against the header (RULES_H) with a shim of linux/types.h; prints one line per failed check and a summary; status 1 if
@@ -117,6 +118,169 @@ static const u8 DUMMY[16] = {0x57, 0xac, 0x24, 0x44, 0x4b, 0xbe, 0xdd, 0x47,
 static const u8 SHIM[16] = {0x23, 0x00, 0x5f, 0x60, 0x3e, 0x61, 0x5b, 0x43,
                             0x8f, 0xd5, 0x8e, 0x62, 0xd7, 0x2f, 0x63, 0x9b};
 
+// an EFI load option (a Boot#### variable) into o: its attributes, the length of its device path, the description in
+// UCS-2 (not ended when desc_end is false), the device path, then extra bytes (its optional data); its size
+static unsigned long load_option(u8 *o, unsigned long fpl, const char *desc, bool desc_end, const u8 *path,
+                                 unsigned long plen, const u8 *extra, unsigned long elen)
+{
+  unsigned long n = 0;
+  o[n++] = 1;
+  o[n++] = 0;
+  o[n++] = 0;
+  o[n++] = 0;
+  o[n++] = (u8)fpl;
+  o[n++] = (u8)(fpl >> 8);
+  for (; *desc; desc++)
+  {
+    o[n++] = (u8)*desc;
+    o[n++] = 0;
+  }
+  if (desc_end)
+  {
+    o[n++] = 0;
+    o[n++] = 0;
+  }
+  memcpy(o + n, path, plen);
+  n += plen;
+  if (extra)
+  {
+    memcpy(o + n, extra, elen);
+    n += elen;
+  }
+  return n;
+}
+
+// device path nodes: a hard drive (number, signature of 16 bytes, its format and kind), PCI, a file, the end
+static unsigned long node_hd(u8 *p, u32 number, const u8 *sig, u8 format, u8 kind, u16 len)
+{
+  memset(p, 0, len);
+  p[0] = 0x04;
+  p[1] = 0x01;
+  p[2] = (u8)len;
+  p[3] = (u8)(len >> 8);
+  p[4] = (u8)number;
+  p[5] = (u8)(number >> 8);
+  p[6] = (u8)(number >> 16);
+  p[7] = (u8)(number >> 24);
+  p[8] = 0x00; // its start: 2048 sectors
+  p[9] = 0x08;
+  memcpy(p + 24, sig, 16);
+  p[40] = format;
+  p[41] = kind;
+  return len;
+}
+
+static unsigned long node_pci(u8 *p)
+{
+  static const u8 n[6] = {0x01, 0x01, 0x06, 0x00, 0x00, 0x1f};
+  memcpy(p, n, 6);
+  return 6;
+}
+
+static unsigned long node_file(u8 *p, const char *name)
+{
+  unsigned long n = 4;
+  p[0] = 0x04;
+  p[1] = 0x04;
+  for (; *name; name++)
+  {
+    p[n++] = (u8)*name;
+    p[n++] = 0;
+  }
+  p[n++] = 0;
+  p[n++] = 0;
+  p[2] = (u8)n;
+  p[3] = (u8)(n >> 8);
+  return n;
+}
+
+static unsigned long node_end(u8 *p)
+{
+  static const u8 n[4] = {0x7f, 0xff, 0x04, 0x00};
+  memcpy(p, n, 4);
+  return 4;
+}
+
+// the GUID 1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d as a GPT keeps it (the first three parts little-endian)
+static const u8 GPT_SIG[16] = {0x4d, 0x3c, 0x2b, 0x1a, 0x6f, 0x5e, 0x1b, 0x4a,
+                               0x8c, 0x2d, 0x3e, 0x4f, 0x5a, 0x6b, 0x7c, 0x8d};
+static const char GPT_UUID[] = "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d";
+// an MBR disk's signature 0x12345678 (little-endian), then zeros
+static const u8 MBR_SIG[16] = {0x78, 0x56, 0x34, 0x12};
+
+static void boot_partition_checks(void)
+{
+  static u8 o[1024], path[512], hd[64];
+  char out[40];
+  unsigned long n, pl;
+
+  // a GPT partition: PCI, the hard drive, the file of the boot loader, the end
+  memset(o, 0, sizeof(o));
+  pl = node_pci(path);
+  pl += node_hd(path + pl, 1, GPT_SIG, 2, 2, 42);
+  pl += node_file(path + pl, "\\EFI\\BOOT\\BOOTX64.EFI");
+  pl += node_end(path + pl);
+  n = load_option(o, pl, "LibreELEC Hades", true, path, pl, (const u8 *)"opt", 3);
+  CHECK(hades_seal_boot_partition(o, n, out) && strcmp(out, GPT_UUID) == 0);
+  // an MBR partition, the 2nd: the disk's signature and its number
+  pl = node_hd(path, 2, MBR_SIG, 1, 1, 42);
+  pl += node_end(path + pl);
+  n = load_option(o, pl, "USB", true, path, pl, NULL, 0);
+  CHECK(hades_seal_boot_partition(o, n, out) && strcmp(out, "12345678-02") == 0);
+  // the firmware's own entry of a removable disk: no hard drive node
+  pl = node_pci(path);
+  pl += node_end(path + pl);
+  n = load_option(o, pl, "UEFI: USB", true, path, pl, NULL, 0);
+  CHECK(!hades_seal_boot_partition(o, n, out) && out[0] == 0);
+  // a hard drive node in the optional data, after the device path: not the device path's
+  node_hd(hd, 1, GPT_SIG, 2, 2, 42);
+  n = load_option(o, pl, "UEFI: USB", true, path, pl, hd, 42);
+  CHECK(!hades_seal_boot_partition(o, n, out));
+  // an MBR partition whose number does not fit the kernel's form, and a signature of no kind
+  pl = node_hd(path, 0x100, MBR_SIG, 1, 1, 42);
+  pl += node_end(path + pl);
+  n = load_option(o, pl, "x", true, path, pl, NULL, 0);
+  CHECK(!hades_seal_boot_partition(o, n, out));
+  pl = node_hd(path, 1, GPT_SIG, 2, 0, 42);
+  pl += node_end(path + pl);
+  n = load_option(o, pl, "x", true, path, pl, NULL, 0);
+  CHECK(!hades_seal_boot_partition(o, n, out));
+  // a hard drive node of another length than its own (44)
+  pl = node_hd(path, 1, GPT_SIG, 2, 2, 44);
+  pl += node_end(path + pl);
+  n = load_option(o, pl, "x", true, path, pl, NULL, 0);
+  CHECK(!hades_seal_boot_partition(o, n, out));
+  // the end of the device path before the hard drive node
+  pl = node_end(path);
+  pl += node_hd(path + pl, 1, GPT_SIG, 2, 2, 42);
+  n = load_option(o, pl, "x", true, path, pl, NULL, 0);
+  CHECK(!hades_seal_boot_partition(o, n, out));
+  // a node longer than the device path that it is in (which says 30 bytes of the hard drive node's 42)
+  pl = node_hd(path, 1, GPT_SIG, 2, 2, 42);
+  n = load_option(o, 30, "x", true, path, pl, NULL, 0);
+  CHECK(!hades_seal_boot_partition(o, n, out));
+  // a device path longer than the option: the option ends inside the hard drive node, the rest of it after its end
+  pl = node_hd(path, 1, GPT_SIG, 2, 2, 42);
+  pl += node_end(path + pl);
+  n = load_option(o, pl, "x", true, path, pl, NULL, 0);
+  CHECK(!hades_seal_boot_partition(o, n - 20, out));
+  // a description that does not end: a device path after the end of the option is not read
+  memset(o, 0, sizeof(o));
+  n = load_option(o, 46, "ab", false, path, 0, NULL, 0);
+  pl = node_hd(o + n + 2, 1, GPT_SIG, 2, 2, 42);
+  node_end(o + n + 2 + pl);
+  CHECK(!hades_seal_boot_partition(o, n, out));
+  // a node too short to go on from, and nothing at all
+  path[0] = 0x01;
+  path[1] = 0x01;
+  path[2] = 0x02;
+  path[3] = 0x00;
+  n = load_option(o, 4, "x", true, path, 4, NULL, 0);
+  CHECK(!hades_seal_boot_partition(o, n, out));
+  CHECK(!hades_seal_boot_partition(NULL, 0, out));
+  CHECK(!hades_seal_boot_partition(o, 5, out));
+}
+
 #define REFUSE HADES_SEAL_EFI_REFUSE
 #define ALLOW HADES_SEAL_EFI_ALLOW
 #define IF_SAME HADES_SEAL_EFI_IF_SAME
@@ -168,6 +332,21 @@ int main(void)
   CHECK(!hades_seal_scsi_ok(ata16(0xb0, 0xd6, 5), 16, false)); // SMART WRITE LOG
   CHECK(!hades_seal_scsi_ok(ata16(0xb0, 0xd8, 3), 16, false)); // SMART ENABLE OPERATIONS
   CHECK(!hades_seal_scsi_ok(ata16(0xec, 0, 4), 12, false));   // a PASS-THROUGH(16) that is too short
+  // ... and its power and its cache, as hdparm sets them (-y, -S, -W, -B, -M); nothing else of SET FEATURES
+  CHECK(hades_seal_scsi_ok(ata16(0xe0, 0, 3), 16, false));    // STANDBY IMMEDIATE
+  CHECK(hades_seal_scsi_ok(ata16(0xe1, 0, 3), 16, false));    // IDLE IMMEDIATE
+  CHECK(hades_seal_scsi_ok(ata16(0xe2, 0, 3), 16, false));    // STANDBY, with its timer
+  CHECK(hades_seal_scsi_ok(ata16(0xe3, 0, 3), 16, false));    // IDLE, with its timer
+  CHECK(hades_seal_ata_ok(0xef, 0x02, 3));                    // SET FEATURES: write cache on
+  CHECK(hades_seal_ata_ok(0xef, 0x82, 3));                    // ... off
+  CHECK(hades_seal_ata_ok(0xef, 0x05, 3));                    // APM on
+  CHECK(hades_seal_ata_ok(0xef, 0x85, 3));                    // ... off
+  CHECK(hades_seal_ata_ok(0xef, 0x42, 3));                    // AAM on
+  CHECK(hades_seal_ata_ok(0xef, 0xc2, 3));                    // ... off
+  CHECK(!hades_seal_ata_ok(0xef, 0x03, 3));                   // SET FEATURES: the transfer mode
+  CHECK(!hades_seal_ata_ok(0xef, 0x10, 3));                   // ... a feature of SATA
+  CHECK(!hades_seal_ata_ok(0xef, 0x02, 4));                   // with data in
+  CHECK(!hades_seal_ata_ok(0xe6, 0, 3));                      // SLEEP: only a reset wakes it
 
   // NVMe: the admin commands that read what the controller says of itself; no I/O command
   CHECK(hades_seal_nvme_ok(0x06, true)); // Identify
@@ -271,24 +450,29 @@ int main(void)
   CHECK(!hades_seal_usb_driver_ok("um"));
 
   // EFI: BootNext to this entry or to Windows, deleted; DUMMY; the rest only as it is already, never nonblocking
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_this, allowed, 2, false) == ALLOW);
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_windows, allowed, 2, false) == ALLOW);
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_this, allowed, 2, true) == ALLOW);
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 0, 0, NULL, allowed, 2, false) == ALLOW); // deleted
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_other, allowed, 2, false) == REFUSE);
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_this, allowed, 0, false) == REFUSE); // no list
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 6, 2, to_this, allowed, 2, false) == REFUSE); // volatile
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 4, four, allowed, 2, false) == REFUSE);    // 4 bytes
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, NULL, allowed, 2, false) == REFUSE);
-  CHECK(hades_seal_efi_rule(ucs2("BootNext"), SHIM, 7, 2, to_other, allowed, 2, false) == IF_SAME); // not the global one
-  CHECK(hades_seal_efi_rule(ucs2("BootNex"), GLOBAL, 7, 2, to_other, allowed, 2, false) == IF_SAME);
-  CHECK(hades_seal_efi_rule(ucs2("BootNextX"), GLOBAL, 7, 2, to_other, allowed, 2, false) == IF_SAME);
-  CHECK(hades_seal_efi_rule(ucs2("DUMMY"), DUMMY, 7, 4, four, allowed, 2, false) == ALLOW);
-  CHECK(hades_seal_efi_rule(ucs2("DUMMY"), GLOBAL, 7, 4, four, allowed, 2, false) == IF_SAME);
-  CHECK(hades_seal_efi_rule(ucs2("BootOrder"), GLOBAL, 7, 6, order, allowed, 2, false) == IF_SAME);
-  CHECK(hades_seal_efi_rule(ucs2("BootOrder"), GLOBAL, 7, 6, order, allowed, 2, true) == REFUSE);
-  CHECK(hades_seal_efi_rule(ucs2("MokNew"), SHIM, 7, 4, four, allowed, 2, false) == IF_SAME);
-  CHECK(hades_seal_efi_rule(ucs2("MokNew"), SHIM, 7, 4, four, allowed, 2, true) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_this, allowed, 2, false, false) == ALLOW);
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_windows, allowed, 2, false, false) == ALLOW);
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_this, allowed, 2, true, false) == ALLOW);
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 0, 0, NULL, allowed, 2, false, false) == ALLOW); // deleted
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_other, allowed, 2, false, false) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, to_this, allowed, 0, false, false) == REFUSE); // no list
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 6, 2, to_this, allowed, 2, false, false) == REFUSE); // volatile
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 4, four, allowed, 2, false, false) == REFUSE);    // 4 bytes
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), GLOBAL, 7, 2, NULL, allowed, 2, false, false) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("BootNext"), SHIM, 7, 2, to_other, allowed, 2, false, false) == IF_SAME); // not the global one
+  CHECK(hades_seal_efi_rule(ucs2("BootNex"), GLOBAL, 7, 2, to_other, allowed, 2, false, false) == IF_SAME);
+  CHECK(hades_seal_efi_rule(ucs2("BootNextX"), GLOBAL, 7, 2, to_other, allowed, 2, false, false) == IF_SAME);
+  // DUMMY: only from the kernel's own collection of garbage (arch/x86/platform/efi/quirks.c), with its attributes
+  CHECK(hades_seal_efi_rule(ucs2("DUMMY"), DUMMY, 7, 4, four, allowed, 2, false, true) == ALLOW);
+  CHECK(hades_seal_efi_rule(ucs2("DUMMY"), DUMMY, 7, 0, NULL, allowed, 2, false, true) == ALLOW); // deleted by it
+  CHECK(hades_seal_efi_rule(ucs2("DUMMY"), DUMMY, 7, 4, four, allowed, 2, false, false) == REFUSE); // efivarfs
+  CHECK(hades_seal_efi_rule(ucs2("DUMMY"), DUMMY, 7, 0, NULL, allowed, 2, false, false) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("DUMMY"), DUMMY, 3, 4, four, allowed, 2, false, true) == REFUSE); // other attributes
+  CHECK(hades_seal_efi_rule(ucs2("DUMMY"), GLOBAL, 7, 4, four, allowed, 2, false, false) == IF_SAME);
+  CHECK(hades_seal_efi_rule(ucs2("BootOrder"), GLOBAL, 7, 6, order, allowed, 2, false, false) == IF_SAME);
+  CHECK(hades_seal_efi_rule(ucs2("BootOrder"), GLOBAL, 7, 6, order, allowed, 2, true, false) == REFUSE);
+  CHECK(hades_seal_efi_rule(ucs2("MokNew"), SHIM, 7, 4, four, allowed, 2, false, false) == IF_SAME);
+  CHECK(hades_seal_efi_rule(ucs2("MokNew"), SHIM, 7, 4, four, allowed, 2, true, false) == REFUSE);
 
   // the boot partition: hades-diag and the switch of the diagnostics, nothing else
   CHECK(hades_seal_flash_change_ok("hades-diag", true));
@@ -314,14 +498,30 @@ int main(void)
   CHECK(!hades_seal_flash_rename_ok("DIAG-OFF.TXT", true, "KERNEL", true));
   CHECK(!hades_seal_flash_rename_ok("KERNEL", true, "DIAG-ON.TXT", true));
 
-  // a new opening for writing of a block device
-  CHECK(hades_seal_open_write_ok(true, false, HADES_SEAL_PART_WHOLE, false)); // a disk that is not the system's
-  CHECK(hades_seal_open_write_ok(true, true, HADES_SEAL_PART_OTHER, true));   // another partition, the entry allows it
-  CHECK(!hades_seal_open_write_ok(false, false, HADES_SEAL_PART_OTHER, true)); // not looked at yet
-  CHECK(!hades_seal_open_write_ok(true, true, HADES_SEAL_PART_OTHER, false));
-  CHECK(!hades_seal_open_write_ok(true, true, HADES_SEAL_PART_WHOLE, true));
-  CHECK(!hades_seal_open_write_ok(true, true, HADES_SEAL_PART_FLASH, true));
-  CHECK(!hades_seal_open_write_ok(true, true, HADES_SEAL_PART_STORAGE, true));
+  // the disks of the PC, as LibreELEC's rule of mounts takes them: NVMe, SCSI or SATA neither on USB nor removable, eMMC
+  CHECK(hades_seal_disk_internal("nvme0n1", false, false, false));
+  CHECK(hades_seal_disk_internal("sda", false, false, false));
+  CHECK(hades_seal_disk_internal("mmcblk0", false, false, true));
+  CHECK(!hades_seal_disk_internal("sdb", false, true, false));      // on USB
+  CHECK(!hades_seal_disk_internal("sdc", true, false, false));      // removable media (a card reader)
+  CHECK(!hades_seal_disk_internal("mmcblk1", false, false, false)); // an SD card
+  CHECK(!hades_seal_disk_internal("loop0", false, false, false));
+  CHECK(!hades_seal_disk_internal("vda", false, false, false));
+  CHECK(!hades_seal_disk_internal(NULL, false, false, false));
+
+  // a new opening for writing of a block device: on the sealed disk and on the disks of the PC, only a partition made
+  // writable; never a whole disk, /flash or /storage
+  CHECK(hades_seal_open_write_ok(true, false, false, HADES_SEAL_PART_WHOLE, false)); // a USB disk that is not the system's
+  CHECK(hades_seal_open_write_ok(true, false, false, HADES_SEAL_PART_OTHER, false)); // a partition of one
+  CHECK(hades_seal_open_write_ok(true, true, false, HADES_SEAL_PART_OTHER, true));   // of the sealed disk, made writable
+  CHECK(hades_seal_open_write_ok(true, false, true, HADES_SEAL_PART_OTHER, true));   // of a disk of the PC, made writable
+  CHECK(!hades_seal_open_write_ok(false, false, false, HADES_SEAL_PART_OTHER, true)); // not looked at yet
+  CHECK(!hades_seal_open_write_ok(true, true, false, HADES_SEAL_PART_OTHER, false));
+  CHECK(!hades_seal_open_write_ok(true, false, true, HADES_SEAL_PART_OTHER, false)); // of a disk of the PC, not made so
+  CHECK(!hades_seal_open_write_ok(true, false, true, HADES_SEAL_PART_WHOLE, true));  // a disk of the PC itself
+  CHECK(!hades_seal_open_write_ok(true, true, false, HADES_SEAL_PART_WHOLE, true));
+  CHECK(!hades_seal_open_write_ok(true, true, false, HADES_SEAL_PART_FLASH, true));
+  CHECK(!hades_seal_open_write_ok(true, true, false, HADES_SEAL_PART_STORAGE, true));
 
   // the bios of a sealed disk: the slot at sectors 1000-1007
   CHECK(hades_seal_bio_ok(true, 2048, 8, true, 1000, 8));   // a write inside a partition
@@ -338,6 +538,36 @@ int main(void)
   CHECK(hades_seal_range_inside(2048, 8, 2048, 100));
   CHECK(!hades_seal_range_inside(2040, 16, 2048, 100));
   CHECK(!hades_seal_range_inside(2140, 16, 2048, 100));
+
+  // the slot of the key, found by its path from the top of the storage: it, and every folder on its path, by whole names
+  CHECK(hades_seal_path_holds("/.hades-secureboot/key", "/.hades-secureboot/key"));
+  CHECK(hades_seal_path_holds("/.hades-secureboot", "/.hades-secureboot/key"));
+  CHECK(hades_seal_path_holds("/a", "/a/b/key"));
+  CHECK(hades_seal_path_holds("/a/b", "/a/b/key"));
+  CHECK(!hades_seal_path_holds("/.hades-secureboox", "/.hades-secureboot/key"));   // another name, as long
+  CHECK(!hades_seal_path_holds("/.hades-secure", "/.hades-secureboot/key"));       // the start of a name
+  CHECK(!hades_seal_path_holds("/.hades-secureboot/other", "/.hades-secureboot/key"));
+  CHECK(!hades_seal_path_holds("/a/b/key/x", "/a/b/key"));                          // below the slot
+  CHECK(!hades_seal_path_holds("", ""));                                             // no path
+  CHECK(!hades_seal_path_holds(".hades-secureboot", "/.hades-secureboot/key"));     // not from the top
+  CHECK(!hades_seal_path_holds(NULL, "/.hades-secureboot/key"));
+  CHECK(!hades_seal_path_holds("/.hades-secureboot", NULL));
+  // a rename or removal: never of the slot or a folder on its path, nor onto one
+  CHECK(hades_seal_slot_move_ok(false, false));
+  CHECK(!hades_seal_slot_move_ok(true, false));
+  CHECK(!hades_seal_slot_move_ok(false, true));
+  CHECK(!hades_seal_slot_move_ok(true, true));
+  // the lockdown of the seal: integrity; confidentiality with a key in the slot or with Secure Boot
+  CHECK(hades_seal_lockdown_ok(true, false, false, false));
+  CHECK(hades_seal_lockdown_ok(true, true, true, false));
+  CHECK(hades_seal_lockdown_ok(true, true, false, true));
+  CHECK(hades_seal_lockdown_ok(true, true, true, true));
+  CHECK(!hades_seal_lockdown_ok(false, false, false, false));
+  CHECK(!hades_seal_lockdown_ok(false, true, false, false));
+  CHECK(!hades_seal_lockdown_ok(true, false, true, false));
+  CHECK(!hades_seal_lockdown_ok(true, false, false, true));
+
+  boot_partition_checks();
 
   // firmware for a device: only the system image's own file of the name asked for; data for the kernel (an EDID)
   // from anywhere

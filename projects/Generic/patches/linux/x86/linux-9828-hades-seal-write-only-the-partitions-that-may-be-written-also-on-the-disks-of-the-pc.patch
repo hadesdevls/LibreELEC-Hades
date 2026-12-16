@@ -1,0 +1,465 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:41:03 +0000
+Subject: [PATCH] hades-seal: write only the partitions that may be written,
+ also on the disks of the PC
+
+With others=deny a partition of the sealed disk that is neither /flash nor
+/storage could not be opened for writing, but one mounted read-only could
+be remounted for writing through its opening for reading, and its writes
+fell inside a partition, which the bio gate let through. Mounting ext4
+read-only writes too, when it replays its journal. And in the entries that
+show the internal disks the seal limited nothing on them: root could open
+the EFI system partition of Windows for writing, or send it pass-through
+commands, though the person had asked only to read them.
+
+others= gives way to writable=: the PARTUUIDs of the partitions that the
+person made writable (the init gives them only in the entries that show the
+internal disks, never an EFI system, recovery or Microsoft reserved
+partition, and only after a yes at the computer). Once sealed:
+
+- on the sealed disk, a write goes only inside /flash, /storage or one of
+  those partitions;
+- a disk of the PC, as the udevil rule of LibreELEC takes it (an NVMe; a
+  SCSI or SATA disk neither on USB nor with removable media; an eMMC, which
+  its driver marks; not an SD card), is written only inside one of those
+  partitions, its partitions opened for writing only if listed, and it
+  gets the strict lists of pass-through and no BLKPG or BLKRRPART, as the
+  sealed disk does;
+- the strict ATA list lets through what sets the power and the cache of a
+  disk (STANDBY, IDLE, SET FEATURES for write cache, APM and AAM), which
+  does not touch its data or its firmware.
+
+Removable disks, USB disks and SD cards are written as before.
+---
+ drivers/mmc/core/block.c         |  3 +
+ drivers/usb/core/hades_seal.c    | 10 ++++
+ include/linux/hades_seal.h       |  6 ++
+ include/linux/hades_seal_rules.h | 72 ++++++++++++++++++------
+ security/hades/seal.c            | 95 ++++++++++++++++++++++++--------
+ 5 files changed, 145 insertions(+), 41 deletions(-)
+
+diff --git a/drivers/mmc/core/block.c b/drivers/mmc/core/block.c
+index 4200e77..f803e2f 100644
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -2575,6 +2575,9 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
+ 	 * should use the block device creation/destruction hotplug
+ 	 * messages to tell when the card is present.
+ 	 */
++	/* Hades: an eMMC is a disk of the PC to the seal; an SD card is not */
++	if (mmc_card_mmc(card))
++		set_bit(GD_HADES_EMMC, &md->disk->state);
+ 
+ 	snprintf(md->disk->disk_name, sizeof(md->disk->disk_name),
+ 		 "mmcblk%u%s", card->host->index, subname ? subname : "");
+diff --git a/drivers/usb/core/hades_seal.c b/drivers/usb/core/hades_seal.c
+index abd74e6..4b821bf 100644
+--- a/drivers/usb/core/hades_seal.c
++++ b/drivers/usb/core/hades_seal.c
+@@ -42,6 +42,16 @@ static bool seal_usb_same(const struct seal_usb_id *id, struct usb_device *udev)
+ 	return udev->serial && !strncmp(id->serial, udev->serial, sizeof(id->serial) - 1);
+ }
+ 
++/* @dev is on a USB device (a disk of a USB stick, card reader or enclosure) */
++bool hades_seal_usb_below(struct device *dev)
++{
++	for (; dev; dev = dev->parent) {
++		if (is_usb_device(dev))
++			return true;
++	}
++	return false;
++}
++
+ /* the disk @disk_dev is sealed: the USB device that it is on, if it is on one, is kept */
+ void hades_seal_usb_note(struct device *disk_dev)
+ {
+diff --git a/include/linux/hades_seal.h b/include/linux/hades_seal.h
+index 8259e13..60d0fc0 100644
+--- a/include/linux/hades_seal.h
++++ b/include/linux/hades_seal.h
+@@ -45,6 +45,10 @@ struct file;
+ #define GD_HADES_CHECKED	9
+ /* gendisk->state: one of them is /flash or /storage */
+ #define GD_HADES_SEALED		10
++/* gendisk->state: not that, but a disk of the PC (hades_seal_disk_internal) */
++#define GD_HADES_INTERNAL	11
++/* gendisk->state: an eMMC, set by its driver (drivers/mmc/core/block.c); a card is not one */
++#define GD_HADES_EMMC		12
+ 
+ /* the kernel started with UEFI Secure Boot (arch/x86/kernel/setup.c) */
+ extern bool hades_efi_secure_boot;
+@@ -101,9 +105,11 @@ void hades_seal_disk_added(struct gendisk *disk);
+ /* drivers/usb/core/hades_seal.c */
+ void hades_seal_usb_note(struct device *disk_dev);
+ bool hades_seal_usb_guarded(struct usb_device *udev);
++bool hades_seal_usb_below(struct device *dev);
+ #else
+ static inline void hades_seal_usb_note(struct device *disk_dev) { }
+ static inline bool hades_seal_usb_guarded(struct usb_device *udev) { return false; }
++static inline bool hades_seal_usb_below(struct device *dev) { return false; }
+ #endif
+ 
+ #else /* !CONFIG_SECURITY_HADES_SEAL */
+diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
+index d854966..fcfbab4 100644
+--- a/include/linux/hades_seal_rules.h
++++ b/include/linux/hades_seal_rules.h
+@@ -18,9 +18,10 @@
+ /* ---------------------------------------------------------------- SCSI and ATA */
+ 
+ /*
+- * An ATA command in an ATA PASS-THROUGH CDB to a sealed disk: what reads what
+- * the disk says of itself (IDENTIFY, the power mode, SMART data and logs),
+- * and nothing that reads or changes the user data.
++ * An ATA command in an ATA PASS-THROUGH CDB to a sealed disk, or to a disk of
++ * the PC: what reads what the disk says of itself (IDENTIFY, the power mode,
++ * SMART data and logs) and what sets its power and its cache (hdparm), and
++ * nothing that reads or changes the user data or its firmware.
+  */
+ static inline bool hades_seal_ata_ok(u8 command, u8 features, u8 protocol)
+ {
+@@ -31,12 +32,20 @@ static inline bool hades_seal_ata_ok(u8 command, u8 features, u8 protocol)
+ 	case 0xec:	/* IDENTIFY DEVICE */
+ 	case 0xa1:	/* IDENTIFY PACKET DEVICE */
+ 	case 0xe5:	/* CHECK POWER MODE */
++	case 0xe0:	/* STANDBY IMMEDIATE */
++	case 0xe1:	/* IDLE IMMEDIATE */
++	case 0xe2:	/* STANDBY (with its timer) */
++	case 0xe3:	/* IDLE (with its timer) */
+ 	case 0x2f:	/* READ LOG EXT */
+ 	case 0x47:	/* READ LOG DMA EXT */
+ 		return true;
+ 	case 0xb0:	/* SMART: READ DATA, READ THRESHOLDS, READ LOG, RETURN STATUS */
+ 		return features == 0xd0 || features == 0xd1 || features == 0xd5 ||
+ 		       features == 0xda;
++	case 0xef:	/* SET FEATURES: write cache, APM, AAM (hdparm -W, -B, -M) */
++		return protocol == 3 &&
++		       (features == 0x02 || features == 0x82 || features == 0x05 ||
++			features == 0x85 || features == 0x42 || features == 0xc2);
+ 	}
+ 	return false; /* seal-check: ata-default */
+ }
+@@ -490,37 +499,64 @@ static inline bool hades_seal_lockdown_ok(bool integrity, bool confidentiality,
+ 
+ /* ---------------------------------------------------------------- the block layer */
+ 
+-/* what the partition of a sealed disk is */
++/*
++ * A disk of the PC, as the rule of LibreELEC that mounts disks takes it
++ * (95-udevil-mount.rules): an NVMe; a SCSI or SATA disk neither on USB nor
++ * with removable media; an eMMC (not an SD card). Their partitions are written
++ * once sealed only if the person made them writable (hades_seal_open_write_ok).
++ */
++static inline bool hades_seal_disk_internal(const char *name, bool removable,
++					    bool usb, bool emmc)
++{
++	if (!name)
++		return false;
++	if (hades_seal_name_starts(name, "nvme")) /* seal-check: internal-nvme */
++		return true;
++	if (hades_seal_name_starts(name, "sd")) /* seal-check: internal-sd */
++		return !removable && !usb;
++	if (hades_seal_name_starts(name, "mmcblk")) /* seal-check: internal-mmc */
++		return emmc;
++	return false;
++}
++
++/* what a partition is to the seal */
+ enum hades_seal_part {
+ 	HADES_SEAL_PART_WHOLE,		/* the disk itself */
+ 	HADES_SEAL_PART_FLASH,		/* the partition of /flash */
+ 	HADES_SEAL_PART_STORAGE,	/* the partition of /storage */
+-	HADES_SEAL_PART_OTHER,		/* another partition of that disk */
++	HADES_SEAL_PART_OTHER,		/* another partition */
+ };
+ 
+ /*
+  * A new opening for writing of a block device after the seal. @checked: the
+  * disk's partitions were looked at since the seal (or at it); @sealed: one of
+- * them is /flash or /storage. @others: the partitions of the sealed disk that
+- * are neither may be written (the entries that show the internal disks).
++ * them is /flash or /storage; @internal: it is a disk of the PC. @listed: the
++ * partition is one that the person made writable (writable= of the seal: the
++ * entries that show the internal disks, and only partitions that are not the
++ * EFI system partition, a recovery or a Microsoft reserved one). The disk
++ * itself, /flash and /storage are never opened for writing once sealed.
+  */
+-static inline bool hades_seal_open_write_ok(bool checked, bool sealed,
+-					    enum hades_seal_part part, bool others)
++static inline bool hades_seal_open_write_ok(bool checked, bool sealed, bool internal,
++					    enum hades_seal_part part, bool listed)
+ {
+ 	if (!checked) /* seal-check: open-unchecked */
+ 		return false;
+-	if (!sealed)
++	if (!sealed && !internal)
+ 		return true;
+-	if (part == HADES_SEAL_PART_OTHER && others)
++	if (part == HADES_SEAL_PART_OTHER && listed) /* seal-check: open-listed */
+ 		return true;
+-	return false; /* seal-check: open-sealed */
++	return false; /* seal-check: open-guarded */
+ }
+ 
+ /*
+- * A bio to a sealed disk, its sectors absolute: @start, @len (512 bytes).
+- * A write goes only inside one of the partitions there are (never the table
+- * of partitions or what is between them); no bio, read or write, touches the
+- * sectors of the slot (@slot_start, @slot_len; none when @slot_len is 0).
++ * A bio to a sealed disk or to a disk of the PC, its sectors absolute:
++ * @start, @len (512 bytes). A write goes only inside a partition that may be
++ * written (@inside_writable: on the sealed disk /flash, /storage and the ones
++ * made writable; on a disk of the PC the ones made writable): never the table
++ * of partitions or what is between them, nor a partition mounted read-only and
++ * then remounted for writing through its opening for reading. No bio, read or
++ * write, touches the sectors of the slot (@slot_start, @slot_len; none when
++ * @slot_len is 0).
+  */
+ static inline bool hades_seal_range_inside(u64 start, u64 len, u64 rstart, u64 rlen)
+ {
+@@ -533,14 +569,14 @@ static inline bool hades_seal_range_overlaps(u64 start, u64 len, u64 rstart, u64
+ }
+ 
+ static inline bool hades_seal_bio_ok(bool write, u64 start, u64 len,
+-				     bool inside_a_partition,
++				     bool inside_writable,
+ 				     u64 slot_start, u64 slot_len)
+ {
+ 	if (!len)
+ 		return true;
+ 	if (hades_seal_range_overlaps(start, len, slot_start, slot_len)) /* seal-check: bio-slot */
+ 		return false;
+-	if (write && !inside_a_partition) /* seal-check: bio-outside */
++	if (write && !inside_writable) /* seal-check: bio-outside */
+ 		return false;
+ 	return true;
+ }
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index 314ee2a..43eefe7 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -6,18 +6,19 @@
+  *
+  * The init seals by writing one line to /sys/kernel/security/hades/seal:
+  *   flash=<path> firmware=<path> [storage=<path>] [slot=<path>]
+- *   [bootnext=<hex>[,<hex>]] [others=allow|deny]
++ *   [bootnext=<hex>[,<hex>]] [writable=<PARTUUID>[,<PARTUUID>...]]
+  * flash and storage are where the boot partition and the storage are
+  * mounted (their partitions are told by their PARTUUID from then on),
+  * firmware the folder of the firmware of the system image (its file system,
+  * which must be read-only, is the only one that firmware is loaded from from
+  * then on, and that folder is where the image's own is looked for), slot
+  * the file of the key of the PC, bootnext the boot entries that BootNext may
+- * name (this one, and the one of Windows), others whether the other
+- * partitions of the sealed disks may still be opened for writing (the
+- * entries that show the internal disks). The kernel must be locked down
+- * (integrity; confidentiality with a slot) first. A second write is refused:
+- * only a restart takes the seal away.
++ * name (this one, and the one of Windows), writable the partitions, other
++ * than those two, that may still be written: the ones that the person made
++ * writable, in the entries that show the internal disks. Nothing else of the
++ * sealed disk, nor of a disk of the PC, is written. The kernel must be locked
++ * down (integrity; confidentiality with a slot or with Secure Boot) first. A
++ * second write is refused: only a restart takes the seal away.
+  *
+  * Copyright (C) 2026-present Hades
+  */
+@@ -50,12 +51,14 @@ EXPORT_SYMBOL_GPL(hades_seal_on);
+ 
+ #define SLOT_RANGES	4
+ #define SLOT_PATH_MAX	192
++#define WRITABLE_MAX	16
+ 
+ /* what the init sealed: written once, before hades_seal_on is turned on, and never again */
+ static struct {
+ 	char flash[PARTITION_META_INFO_UUIDLTH];
+ 	char storage[PARTITION_META_INFO_UUIDLTH];
+-	bool others;
++	int nwritable;
++	char writable[WRITABLE_MAX][PARTITION_META_INFO_UUIDLTH];
+ 	int nbootnext;
+ 	u16 bootnext[2];
+ 	bool slot;
+@@ -119,6 +122,18 @@ static bool part_is(struct block_device *part, const char *uuid)
+ 	return info && hades_seal_uuid_is(info->uuid, uuid);
+ }
+ 
++/* @part is one of the partitions that the person made writable */
++static bool part_listed(struct block_device *part)
++{
++	int i;
++
++	for (i = 0; i < seal.nwritable; i++) {
++		if (part_is(part, seal.writable[i]))
++			return true;
++	}
++	return false;
++}
++
+ /* a partition of @disk is /flash or /storage */
+ static bool disk_holds_hades(struct gendisk *disk)
+ {
+@@ -144,6 +159,13 @@ static void classify(struct gendisk *disk)
+ 			pr_info("%s holds /flash or /storage: sealed\n",
+ 				disk->disk_name);
+ 		hades_seal_usb_note(disk_to_dev(disk));
++	} else if (hades_seal_disk_internal(disk->disk_name,
++					    disk->flags & GENHD_FL_REMOVABLE,
++					    hades_seal_usb_below(disk_to_dev(disk)),
++					    test_bit(GD_HADES_EMMC, &disk->state))) {
++		if (!test_and_set_bit(GD_HADES_INTERNAL, &disk->state))
++			pr_info("%s is a disk of the PC: written only where made writable\n",
++				disk->disk_name);
+ 	}
+ 	set_bit(GD_HADES_CHECKED, &disk->state);
+ }
+@@ -168,10 +190,12 @@ void hades_seal_disk_added(struct gendisk *disk)
+ 		classify(disk);
+ }
+ 
++/* the pass-through and the partition ioctls of @disk get the strict lists */
+ bool hades_seal_disk_guarded(struct gendisk *disk)
+ {
+ 	return hades_sealed() &&
+ 	       (test_bit(GD_HADES_SEALED, &disk->state) ||
++		test_bit(GD_HADES_INTERNAL, &disk->state) ||
+ 		!test_bit(GD_HADES_CHECKED, &disk->state));
+ }
+ EXPORT_SYMBOL_GPL(hades_seal_disk_guarded);
+@@ -194,7 +218,8 @@ int hades_seal_bdev_open(struct block_device *bdev, blk_mode_t mode)
+ 	}
+ 	if (hades_seal_open_write_ok(test_bit(GD_HADES_CHECKED, &disk->state),
+ 				     test_bit(GD_HADES_SEALED, &disk->state),
+-				     part, seal.others))
++				     test_bit(GD_HADES_INTERNAL, &disk->state), part,
++				     part != HADES_SEAL_PART_WHOLE && part_listed(bdev)))
+ 		return 0;
+ 	refuse(HADES_SEAL_OPEN, "%pg opened for writing%s", bdev,
+ 	       test_bit(GD_HADES_CHECKED, &disk->state) ? "" :
+@@ -209,6 +234,7 @@ bool hades_seal_bio_refused(struct bio *bio)
+ 	bool write = op_is_write(bio_op(bio));
+ 	u64 start = bio->bi_iter.bi_sector, len = bio_sectors(bio);
+ 	u64 slot_start[SLOT_RANGES] = { 0 }, slot_len[SLOT_RANGES] = { 0 };
++	bool sealed = test_bit(GD_HADES_SEALED, &disk->state);
+ 	struct block_device *part;
+ 	unsigned long idx;
+ 	bool inside = false;
+@@ -223,16 +249,19 @@ bool hades_seal_bio_refused(struct bio *bio)
+ 		       disk->disk_name);
+ 		return true;
+ 	}
+-	if (!test_bit(GD_HADES_SEALED, &disk->state))
++	if (!sealed && !test_bit(GD_HADES_INTERNAL, &disk->state))
+ 		return false;
+ 
+ 	rcu_read_lock();
+ 	xa_for_each_start(&disk->part_tbl, idx, part, 1) {
+ 		u64 pstart = part->bd_start_sect, plen = bdev_nr_sectors(part);
++		bool writable = part_listed(part) ||
++				(sealed && (part_is(part, seal.flash) ||
++					    part_is(part, seal.storage)));
+ 
+-		if (hades_seal_range_inside(start, len, pstart, plen))
++		if (writable && hades_seal_range_inside(start, len, pstart, plen))
+ 			inside = true;
+-		if (seal.nslot && part_is(part, seal.storage)) {
++		if (seal.nslot && sealed && part_is(part, seal.storage)) {
+ 			for (i = 0; i < seal.nslot; i++) {
+ 				slot_start[i] = pstart + seal.slot_rel[i];
+ 				slot_len[i] = seal.slot_len[i];
+@@ -248,7 +277,7 @@ bool hades_seal_bio_refused(struct bio *bio)
+ 			       write ? "write" : "read", start, len, disk->disk_name,
+ 			       hades_seal_range_overlaps(start, len, slot_start[i],
+ 							 slot_len[i]) ?
+-			       " (the slot)" : " (outside its partitions)");
++			       " (the slot)" : " (not in a partition that may be written)");
+ 			return true;
+ 		}
+ 	}
+@@ -866,7 +895,7 @@ static int classify_dev(struct device *dev, void *data)
+ static int do_seal(char *line)
+ {
+ 	char *flash = NULL, *storage = NULL, *slot = NULL, *bootnext = NULL;
+-	char *others = NULL, *firmware = NULL, *tok, *val;
++	char *writable = NULL, *firmware = NULL, *tok, *val;
+ 	struct path storage_path;
+ 	bool have_storage = false;
+ 	int err;
+@@ -886,8 +915,8 @@ static int do_seal(char *line)
+ 			slot = val;
+ 		else if (!strcmp(tok, "bootnext"))
+ 			bootnext = val;
+-		else if (!strcmp(tok, "others"))
+-			others = val;
++		else if (!strcmp(tok, "writable"))
++			writable = val;
+ 		else if (!strcmp(tok, "firmware"))
+ 			firmware = val;
+ 		else
+@@ -895,8 +924,6 @@ static int do_seal(char *line)
+ 	}
+ 	if (!flash || !firmware)
+ 		return -EINVAL;
+-	if (others && strcmp(others, "allow") && strcmp(others, "deny"))
+-		return -EINVAL;
+ 
+ 	/*
+ 	 * What keeps root from undoing it: no module of its own, no memory of the
+@@ -929,7 +956,26 @@ static int do_seal(char *line)
+ 			return err;
+ 		/* (-ENODEV: the storage is not on a partition, as in live mode) */
+ 	}
+-	seal.others = others && !strcmp(others, "allow");
++	seal.nwritable = 0;
++	while (writable && (tok = strsep(&writable, ",")) != NULL) {
++		int j;
++
++		if (!*tok)
++			continue;
++		if (seal.nwritable == WRITABLE_MAX ||
++		    strlen(tok) >= sizeof(seal.writable[0])) {
++			err = -EINVAL;
++			goto out;
++		}
++		for (j = 0; tok[j]; j++) {
++			if (!isxdigit(tok[j]) && tok[j] != '-') {
++				err = -EINVAL;
++				goto out;
++			}
++			seal.writable[seal.nwritable][j] = tolower(tok[j]);
++		}
++		seal.writable[seal.nwritable++][j] = 0;
++	}
+ 	seal.nbootnext = 0;
+ 	while (bootnext && (tok = strsep(&bootnext, ",")) != NULL) {
+ 		u16 n;
+@@ -965,10 +1011,10 @@ static int do_seal(char *line)
+ 	class_for_each_device(&block_class, NULL, NULL, classify_dev);
+ 	static_branch_enable(&hades_seal_on);
+ 	class_for_each_device(&block_class, NULL, NULL, classify_dev);
+-	pr_info("sealed: /flash %s, /storage %s, BootNext %d entr%s, the other partitions %s, %s, firmware from %s only\n",
++	pr_info("sealed: /flash %s, /storage %s, BootNext %d entr%s, %d other partition%s writable, %s, firmware from %s only\n",
+ 		seal.flash, have_storage ? seal.storage : "(not a partition)",
+ 		seal.nbootnext, seal.nbootnext == 1 ? "y" : "ies",
+-		seal.others ? "writable" : "not writable",
++		seal.nwritable, seal.nwritable == 1 ? "" : "s",
+ 		seal.slot ? "the slot of the key closed" : "no key", firmware);
+ 	err = 0;
+ out:
+@@ -1014,9 +1060,12 @@ static ssize_t seal_read(struct file *file, char __user *buf, size_t count,
+ 		len = scnprintf(text, PAGE_SIZE, "unsealed\n");
+ 	} else {
+ 		len += scnprintf(text + len, PAGE_SIZE - len,
+-				 "sealed\nflash=%s\nstorage=%s\nothers=%s\nbootnext=",
+-				 seal.flash, seal.storage,
+-				 seal.others ? "allow" : "deny");
++				 "sealed\nflash=%s\nstorage=%s\nwritable=",
++				 seal.flash, seal.storage);
++		for (i = 0; i < seal.nwritable; i++)
++			len += scnprintf(text + len, PAGE_SIZE - len, "%s%s",
++					 i ? "," : "", seal.writable[i]);
++		len += scnprintf(text + len, PAGE_SIZE - len, "\nbootnext=");
+ 		for (i = 0; i < seal.nbootnext; i++)
+ 			len += scnprintf(text + len, PAGE_SIZE - len, "%s%04X",
+ 					 i ? "," : "", seal.bootnext[i]);

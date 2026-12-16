@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:43:21 +0000
+Subject: [PATCH] hades-seal: no write to an nvmem device from user space once
+ sealed
+
+The memory of the CMOS of the PC can be written through nvmem
+(RTC_NVMEM, NVMEM_SYSFS), and rtc-cmos does not keep its checksum: on many
+boards a broken checksum makes the firmware go back to its defaults, the
+boot order among them. The seal did not look at it.
+
+Once sealed, a write to an nvmem device through its sysfs file is refused
+(EPERM, counted at the gate "device"). RTC_NVMEM stays: it is read as
+before, and the kernel's own users of nvmem are not touched.
+---
+ drivers/nvmem/core.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/nvmem/core.c b/drivers/nvmem/core.c
+index d976c0d..2cea0b7 100644
+--- a/drivers/nvmem/core.c
++++ b/drivers/nvmem/core.c
+@@ -10,6 +10,7 @@
+ #include <linux/device.h>
+ #include <linux/export.h>
+ #include <linux/fs.h>
++#include <linux/hades_seal.h>
+ #include <linux/idr.h>
+ #include <linux/init.h>
+ #include <linux/kref.h>
+@@ -276,6 +277,14 @@ static ssize_t bin_attr_nvmem_write(struct file *filp, struct kobject *kobj,
+ 		dev = kobj_to_dev(kobj);
+ 	nvmem = to_nvmem_device(dev);
+ 
++	/*
++	 * Hades: once sealed, a device's memory is not written from user space:
++	 * the CMOS of the PC (rtc-cmos) holds the firmware's settings, its boot
++	 * order among them, which a broken checksum puts back to the defaults
++	 */
++	if (hades_seal_device_refused("write to the nvmem of", dev))
++		return -EPERM;
++
+ 	if (!IS_ALIGNED(pos, nvmem->stride))
+ 		return -EINVAL;
+ 

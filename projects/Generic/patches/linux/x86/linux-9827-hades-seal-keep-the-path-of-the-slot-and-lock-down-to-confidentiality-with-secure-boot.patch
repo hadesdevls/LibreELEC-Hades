@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:36:28 +0000
+Subject: [PATCH] hades-seal: keep the path of the slot, and lock down to
+ confidentiality with Secure Boot
+
+The slot of the key was told by its inode: a rename or an exchange of a
+folder above it was seen by no hook, as neither side of it is the slot.
+The init of the next start looks for the slot by its path; finding none,
+it made an empty one and sealed without it, and the key stayed in the
+storage at another path, with nothing that closed it.
+
+Once sealed, a rename (also RENAME_EXCHANGE) or a removal of the slot or of
+a folder on its path, on either side, is refused. The folders are told by
+their path from the top of the file system of /storage, which is what the
+next start uses, and no reference is held that would keep /storage from
+being unmounted at shutdown.
+
+With UEFI Secure Boot the key of the PC is in the storage even in a start
+that finds no slot: the seal needs the kernel locked down to
+confidentiality then too, so that nothing reads the memory of the kernel.
+
+The rules are in hades_seal_rules.h, with their checks marked for the
+test on the build host.
+---
+ include/linux/hades_seal_rules.h | 56 ++++++++++++++++++++++++++++
+ security/hades/seal.c            | 63 +++++++++++++++++++++++++-------
+ 2 files changed, 106 insertions(+), 13 deletions(-)
+
+diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
+index 21fae10..d854966 100644
+--- a/include/linux/hades_seal_rules.h
++++ b/include/linux/hades_seal_rules.h
+@@ -432,6 +432,62 @@ static inline bool hades_seal_flash_rename_ok(const char *old_top, bool old_at_t
+ 	return false; /* seal-check: flash-rename-default */
+ }
+ 
++/* ---------------------------------------------------------------- the slot of the key */
++
++/*
++ * @dpath, the path of a file or folder from the top of the file system of
++ * /storage ("/a/b"), is the slot (@slot, its path from there) or a folder on
++ * its path: the same names, up to a whole name of the slot's path.
++ */
++static inline bool hades_seal_path_holds(const char *dpath, const char *slot)
++{
++	int i;
++
++	if (!dpath || !slot || dpath[0] != '/' || slot[0] != '/') /* seal-check: path-absolute */
++		return false;
++	for (i = 0; dpath[i]; i++) {
++		if (dpath[i] != slot[i]) /* seal-check: path-name */
++			return false;
++	}
++	return slot[i] == 0 || slot[i] == '/'; /* seal-check: path-whole-name */
++}
++
++/*
++ * A rename or a removal of a folder on the file system of /storage after the
++ * seal: refused when what is moved or removed is the slot of the key or a
++ * folder on its path (@holds_old), or so is what a rename replaces or
++ * exchanges places with (@holds_new). The init of the next start finds the
++ * slot by its path: a folder above it put elsewhere would leave the key in
++ * the storage at another path, with nothing that closes it.
++ */
++static inline bool hades_seal_slot_move_ok(bool holds_old, bool holds_new)
++{
++	if (holds_old) /* seal-check: slot-move-old */
++		return false;
++	if (holds_new) /* seal-check: slot-move-new */
++		return false;
++	return true;
++}
++
++/*
++ * The lockdown that the seal needs (@integrity, @confidentiality: the levels
++ * that the kernel is locked down to): integrity always; confidentiality with
++ * a key in the slot (@slot), and with UEFI Secure Boot (@secure_boot), whose
++ * key is in the storage even in a start that does not find the slot: so that
++ * nothing reads the memory of the kernel either.
++ */
++static inline bool hades_seal_lockdown_ok(bool integrity, bool confidentiality,
++					  bool slot, bool secure_boot)
++{
++	if (!integrity) /* seal-check: lockdown-integrity */
++		return false;
++	if (slot && !confidentiality) /* seal-check: lockdown-slot */
++		return false;
++	if (secure_boot && !confidentiality) /* seal-check: lockdown-secure-boot */
++		return false;
++	return true;
++}
++
+ /* ---------------------------------------------------------------- the block layer */
+ 
+ /* what the partition of a sealed disk is */
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index cf69b46..314ee2a 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -49,6 +49,7 @@ DEFINE_STATIC_KEY_FALSE(hades_seal_on);
+ EXPORT_SYMBOL_GPL(hades_seal_on);
+ 
+ #define SLOT_RANGES	4
++#define SLOT_PATH_MAX	192
+ 
+ /* what the init sealed: written once, before hades_seal_on is turned on, and never again */
+ static struct {
+@@ -63,6 +64,8 @@ static struct {
+ 	int nslot;
+ 	/* in sectors, from the start of the partition of /storage */
+ 	u64 slot_rel[SLOT_RANGES], slot_len[SLOT_RANGES];
++	/* its path from the top of the file system of /storage, as the next start looks for it */
++	char slot_rel_path[SLOT_PATH_MAX];
+ 	/* the folder of the firmware of the system image, held from the seal on */
+ 	struct path firmware;
+ } seal;
+@@ -522,6 +525,28 @@ static bool is_slot(const struct inode *inode)
+ 	       on_sealed_part(inode->i_sb, seal.storage);
+ }
+ 
++/*
++ * @dentry is the slot of the key or a folder on its path, on the file system
++ * of /storage: what the init of the next start looks for by that path
++ * (hades_seal_path_holds). Told by the path of @dentry from the top of its file
++ * system, which holds no reference that would keep /storage from being unmounted.
++ */
++static bool holds_slot(struct dentry *dentry)
++{
++	char buf[SLOT_PATH_MAX + 2];
++	char *p;
++
++	if (!hades_sealed() || !seal.slot || !dentry || d_really_is_negative(dentry))
++		return false;
++	if (is_slot(d_backing_inode(dentry)))
++		return true;
++	if (!on_sealed_part(dentry->d_sb, seal.storage))
++		return false;
++	p = dentry_path_raw(dentry, buf, sizeof(buf));
++	/* (too long for the buffer: longer than the slot's path, so not on it) */
++	return !IS_ERR(p) && hades_seal_path_holds(p, seal.slot_rel_path);
++}
++
+ /*
+  * The name of the file or folder at the top of the file system that @dentry
+  * is in, or is (@at_top), into @buf; false for the top itself.
+@@ -627,6 +652,8 @@ static int seal_inode_mkdir(const struct mnt_idmap *idmap, struct inode *dir,
+ 
+ static int seal_inode_rmdir(struct inode *dir, struct dentry *dentry)
+ {
++	if (!hades_seal_slot_move_ok(holds_slot(dentry), false))
++		return slot_refused("removal of a folder that holds");
+ 	return on_flash(dir->i_sb) ? flash_change(dentry, "removal of folder") : 0;
+ }
+ 
+@@ -643,9 +670,9 @@ static int seal_inode_rename(struct inode *old_dir, struct dentry *old_dentry,
+ 	bool old_at_top = false, new_at_top = false;
+ 	bool old_ok, new_ok;
+ 
+-	if (is_slot(d_backing_inode(old_dentry)) ||
+-	    is_slot(d_backing_inode(new_dentry)))
+-		return slot_refused("rename of or over");
++	/* (RENAME_EXCHANGE moves both: the two sides are looked at) */
++	if (!hades_seal_slot_move_ok(holds_slot(old_dentry), holds_slot(new_dentry)))
++		return slot_refused("rename of, or over, a folder that holds, or");
+ 	if (!on_flash(old_dir->i_sb) && !on_flash(new_dir->i_sb))
+ 		return 0;
+ 	old_ok = top_name(old_dentry, old_top, sizeof(old_top), &old_at_top);
+@@ -749,6 +776,7 @@ static int note_slot(const char *path, const struct path *storage)
+ 	struct inode *inode;
+ 	unsigned int spb;
+ 	sector_t blocks, b;
++	char *rel_path;
+ 	struct path p;
+ 	int err = 0;
+ 
+@@ -786,6 +814,13 @@ static int note_slot(const char *path, const struct path *storage)
+ 		seal.slot_rel[seal.nslot] = rel;
+ 		seal.slot_len[seal.nslot++] = spb;
+ 	}
++	rel_path = dentry_path_raw(p.dentry, seal.slot_rel_path, sizeof(seal.slot_rel_path));
++	if (IS_ERR(rel_path) || !hades_seal_path_holds(rel_path, rel_path)) {
++		err = -ENAMETOOLONG;
++		goto out;
++	}
++	/* (dentry_path_raw() writes at the end of the buffer: moved to its start) */
++	memmove(seal.slot_rel_path, rel_path, strlen(rel_path) + 1);
+ 	seal.slot = true;
+ 	seal.slot_ino = inode->i_ino;
+ 	seal.slot_gen = inode->i_generation;
+@@ -863,18 +898,20 @@ static int do_seal(char *line)
+ 	if (others && strcmp(others, "allow") && strcmp(others, "deny"))
+ 		return -EINVAL;
+ 
+-	/* what keeps root from undoing it: no module of its own, no memory of the kernel */
+-	if (!security_locked_down(LOCKDOWN_INTEGRITY_MAX)) {
+-		pr_err("not sealed: the kernel is not locked down\n");
+-		return -EPERM;
+-	}
+ 	/*
+-	 * (a reason of the level of confidentiality: LOCKDOWN_CONFIDENTIALITY_MAX
+-	 * is the end of the list, which lockdown takes as no reason at all: it
+-	 * warns and answers "restricted" whatever the level)
++	 * What keeps root from undoing it: no module of its own, no memory of the
++	 * kernel; nor its memory read, with a key in the slot or with Secure Boot
++	 * (hades_seal_lockdown_ok). (A reason of the level of confidentiality:
++	 * LOCKDOWN_CONFIDENTIALITY_MAX is the end of the list, which lockdown
++	 * takes as no reason at all: it warns and answers "restricted" whatever
++	 * the level.)
+ 	 */
+-	if (slot && !security_locked_down(LOCKDOWN_KCORE)) {
+-		pr_err("not sealed: with a key, the kernel must be locked down to confidentiality\n");
++	if (!hades_seal_lockdown_ok(security_locked_down(LOCKDOWN_INTEGRITY_MAX) != 0,
++				    security_locked_down(LOCKDOWN_KCORE) != 0,
++				    slot, hades_efi_secure_boot)) {
++		pr_err("not sealed: the kernel is not locked down%s\n",
++		       slot || hades_efi_secure_boot ?
++		       " to confidentiality (a key in the slot, or Secure Boot)" : "");
+ 		return -EPERM;
+ 	}
+ 

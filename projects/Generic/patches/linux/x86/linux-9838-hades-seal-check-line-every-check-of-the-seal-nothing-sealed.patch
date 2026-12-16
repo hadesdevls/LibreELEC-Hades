@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:44:10 +0000
+Subject: [PATCH] hades-seal: "check <line>": every check of the seal, nothing
+ sealed
+
+The init writes the seal at the last moment, when the computer can no longer
+be asked anything; if the kernel refused it there, the system started
+without the seal and without asking.
+
+"check " before the line makes the kernel go through every check of the seal
+(the lockdown, the partitions and their PARTUUIDs, the slot and its sectors,
+the firmware's folder) and keep nothing. The init makes it while it can still
+ask at the computer, and does not go on without the seal on a refusal unless
+the person says so there.
+---
+ security/hades/seal.c | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index c0edd6a..a2b79da 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -18,7 +18,8 @@
+  * writable, in the entries that show the internal disks. Nothing else of the
+  * sealed disk, nor of a disk of the PC, is written. The kernel must be locked
+  * down (integrity; confidentiality with a slot or with Secure Boot) first. A
+- * second write is refused: only a restart takes the seal away.
++ * second write is refused: only a restart takes the seal away. "check " before
++ * the line makes every check and seals nothing.
+  *
+  * Copyright (C) 2026-present Hades
+  */
+@@ -948,7 +949,12 @@ static int classify_dev(struct device *dev, void *data)
+ 	return 0;
+ }
+ 
+-static int do_seal(char *line)
++/*
++ * @dry: "check <line>": every check of the seal, and nothing kept, so that the
++ * init learns while it can still ask at the computer whether the seal that it
++ * means to put will be taken.
++ */
++static int do_seal(char *line, bool dry)
+ {
+ 	char *flash = NULL, *storage = NULL, *slot = NULL, *bootnext = NULL;
+ 	char *writable = NULL, *firmware = NULL, *tok, *val;
+@@ -956,6 +962,8 @@ static int do_seal(char *line)
+ 	bool have_storage = false;
+ 	int err;
+ 
++	/* (what an earlier check left: nothing is held from it) */
++	memset(&seal, 0, sizeof(seal));
+ 	while ((tok = strsep(&line, " \t\n")) != NULL) {
+ 		if (!*tok)
+ 			continue;
+@@ -1071,6 +1079,13 @@ static int do_seal(char *line)
+ 	err = note_firmware(firmware);
+ 	if (err)
+ 		goto out;
++	if (dry) {
++		path_put(&seal.firmware);
++		memset(&seal, 0, sizeof(seal));
++		pr_info("the seal would be taken: %s%s%s\n", flash,
++			have_storage ? ", with the storage" : "", slot ? ", with the slot" : "");
++		goto out;
++	}
+ 
+ 	/*
+ 	 * The disks are looked at before the gates open, so that none of those
+@@ -1108,8 +1123,10 @@ static ssize_t seal_write(struct file *file, const char __user *buf, size_t n,
+ 	mutex_lock(&seal_mutex);
+ 	if (hades_sealed())
+ 		err = -EPERM;
++	else if (!strncmp(line, "check ", 6))
++		err = do_seal(line + 6, true);
+ 	else
+-		err = do_seal(line);
++		err = do_seal(line, false);
+ 	mutex_unlock(&seal_mutex);
+ 	kfree(line);
+ 	return err ? err : n;

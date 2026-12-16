@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:42:31 +0000
+Subject: [PATCH] hades-seal: keep the slot's sectors from the start of the
+ disk, and the partitions unique
+
+The sectors of the slot were found through the table of partitions that
+the disk had in memory. A disk that went away and came back (usb-storage
+unbound and bound again, a reset of its controller) could be opened before
+its partitions were read, and its reads went through: those of the slot
+too, read through the whole disk. One whose table could not be read stayed
+so.
+
+At the seal the sectors of the slot are also kept from the start of the
+disk. A disk whose partitions were not read yet, or could not be, reads
+none of them; on the sealed disk they are refused also where the table in
+memory would not put them.
+
+The partitions of /flash and /storage are told by their PARTUUID. If another
+partition carries the same one when the init seals, it could have been taken
+for it: the seal is refused then (ENOTUNIQ). The init stops before; this
+checks that it did.
+
+/sys/kernel/security/hades/bootpart says the PARTUUID of the partition that
+the PC started from, when the firmware's BootCurrent entry names one (a hard
+drive node: the GUID of a GPT partition, or the MBR disk's signature and
+the partition's number), so that the init can tell /flash from another
+partition with the same file system identifier. The parser is a pure rule,
+tested on the build host.
+---
+ include/linux/hades_seal_rules.h |  79 ++++++++++++++++++++++
+ security/hades/seal.c            | 111 +++++++++++++++++++++++++++++++
+ 2 files changed, 190 insertions(+)
+
+diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
+index fcfbab4..7aa08f6 100644
+--- a/include/linux/hades_seal_rules.h
++++ b/include/linux/hades_seal_rules.h
+@@ -608,6 +608,85 @@ static inline bool hades_seal_firmware_ok(bool from_system, bool own, bool data)
+ 	return true;
+ }
+ 
++/* ---------------------------------------------------------------- the partition that the PC started from */
++
++static inline void hades_seal_hex(char *out, const u8 *b, int n, bool reverse)
++{
++	static const char digits[] = "0123456789abcdef";
++	int i;
++
++	for (i = 0; i < n; i++) {
++		u8 v = b[reverse ? n - 1 - i : i];
++
++		out[2 * i] = digits[v >> 4];
++		out[2 * i + 1] = digits[v & 0xf];
++	}
++}
++
++/*
++ * The PARTUUID of the partition that an EFI load option (a Boot#### variable:
++ * its attributes, the length of its device path, its description, its device
++ * path; @opt, @size bytes) starts from: that of its hard drive node, the GPT
++ * partition's GUID or the MBR disk's signature with the partition's number,
++ * as the kernel writes them ("%pUl", "%08x-%02x"), into @out (37 bytes).
++ * False when the device path has no such node (a firmware's own entry for a
++ * removable disk may have none) or is not well formed.
++ */
++static inline bool hades_seal_boot_partition(const u8 *opt, unsigned long size, char *out)
++{
++	unsigned long p, end, fpl, len;
++	const u8 *hd;
++
++	out[0] = 0;
++	if (!opt || size < 6)
++		return false;
++	fpl = opt[4] | opt[5] << 8;
++	for (p = 6; p + 1 < size && (opt[p] || opt[p + 1]); p += 2)
++		;
++	if (p + 1 >= size) /* seal-check: bootpart-description */
++		return false;
++	p += 2;
++	if (fpl > size - p) /* seal-check: bootpart-path-length */
++		return false;
++	for (end = p + fpl; p + 4 <= end; p += len) {
++		len = opt[p + 2] | opt[p + 3] << 8;
++		if (len < 4)
++			return false;
++		if (len > end - p) /* seal-check: bootpart-node-length */
++			return false;
++		if (opt[p] == 0x7f && opt[p + 1] == 0xff) /* seal-check: bootpart-path-end */
++			return false;
++		if (opt[p] != 0x04 || opt[p + 1] != 0x01)
++			continue;
++		/* hard drive: number, start, size, signature (16), MBR or GPT, kind of signature */
++		if (len != 42) /* seal-check: bootpart-hd-length */
++			return false;
++		hd = opt + p;
++		if (hd[41] == 2) {
++			hades_seal_hex(out, hd + 24, 4, true);
++			out[8] = '-';
++			hades_seal_hex(out + 9, hd + 28, 2, true);
++			out[13] = '-';
++			hades_seal_hex(out + 14, hd + 30, 2, true);
++			out[18] = '-';
++			hades_seal_hex(out + 19, hd + 32, 2, false);
++			out[23] = '-';
++			hades_seal_hex(out + 24, hd + 34, 6, false);
++			out[36] = 0;
++			return true;
++		}
++		if (hd[41] == 1 && hd[4] && !hd[5] && !hd[6] && !hd[7]) {
++			hades_seal_hex(out, hd + 24, 4, true);
++			out[8] = '-';
++			hades_seal_hex(out + 9, hd + 4, 1, false);
++			out[11] = 0;
++			return true;
++		}
++		return false; /* seal-check: bootpart-signature */
++	}
++	return false;
++}
++
+ /* the identity of the partitions of Hades: their PARTUUID, any letter case */
+ static inline bool hades_seal_uuid_is(const char *uuid, const char *want)
+ {
+diff --git a/security/hades/seal.c b/security/hades/seal.c
+index 43eefe7..a41589a 100644
+--- a/security/hades/seal.c
++++ b/security/hades/seal.c
+@@ -67,6 +67,8 @@ static struct {
+ 	int nslot;
+ 	/* in sectors, from the start of the partition of /storage */
+ 	u64 slot_rel[SLOT_RANGES], slot_len[SLOT_RANGES];
++	/* the same, from the start of the disk, whatever table of partitions it has in memory */
++	u64 slot_abs[SLOT_RANGES];
+ 	/* its path from the top of the file system of /storage, as the next start looks for it */
+ 	char slot_rel_path[SLOT_PATH_MAX];
+ 	/* the folder of the firmware of the system image, held from the seal on */
+@@ -243,6 +245,19 @@ bool hades_seal_bio_refused(struct bio *bio)
+ 	if (!len)
+ 		return false;
+ 	if (!test_bit(GD_HADES_CHECKED, &disk->state)) {
++		/*
++		 * Not looked at yet, or its table could not be read: no write, and
++		 * no read of the sectors where the slot is on the sealed disk (it
++		 * may be that disk, back again).
++		 */
++		for (i = 0; !write && i < seal.nslot; i++) {
++			if (!hades_seal_bio_ok(false, start, len, false, seal.slot_abs[i],
++					       seal.slot_len[i])) {
++				refuse(HADES_SEAL_BIO, "read of sectors %llu+%llu of %s before its partitions were read (the slot)",
++				       start, len, disk->disk_name);
++				return true;
++			}
++		}
+ 		if (!write)
+ 			return false;
+ 		refuse(HADES_SEAL_BIO, "write to %s before its partitions were read",
+@@ -271,6 +286,13 @@ bool hades_seal_bio_refused(struct bio *bio)
+ 	rcu_read_unlock();
+ 
+ 	for (i = 0; i < SLOT_RANGES; i++) {
++		/* (on the sealed disk the slot is also where it was at the seal) */
++		if (sealed && i < seal.nslot &&
++		    !hades_seal_bio_ok(write, start, len, inside, seal.slot_abs[i],
++				       seal.slot_len[i])) {
++			slot_start[i] = seal.slot_abs[i];
++			slot_len[i] = seal.slot_len[i];
++		}
+ 		if (!hades_seal_bio_ok(write, start, len, inside, slot_start[i],
+ 				       slot_len[i])) {
+ 			refuse(HADES_SEAL_BIO, "%s of sectors %llu+%llu of %s%s",
+@@ -841,6 +863,7 @@ static int note_slot(const char *path, const struct path *storage)
+ 			goto out;
+ 		}
+ 		seal.slot_rel[seal.nslot] = rel;
++		seal.slot_abs[seal.nslot] = inode->i_sb->s_bdev->bd_start_sect + rel;
+ 		seal.slot_len[seal.nslot++] = spb;
+ 	}
+ 	rel_path = dentry_path_raw(p.dentry, seal.slot_rel_path, sizeof(seal.slot_rel_path));
+@@ -885,6 +908,30 @@ static int note_firmware(const char *path)
+ 	return 0;
+ }
+ 
++struct uuid_count {
++	const char *uuid;
++	int n;
++};
++
++static int count_uuid(struct device *dev, void *data)
++{
++	struct uuid_count *c = data;
++	struct block_device *bdev = dev_to_bdev(dev);
++
++	if (bdev_is_partition(bdev) && part_is(bdev, c->uuid))
++		c->n++;
++	return 0;
++}
++
++/* how many partitions there are with the PARTUUID @uuid */
++static int partitions_with(const char *uuid)
++{
++	struct uuid_count c = { .uuid = uuid };
++
++	class_for_each_device(&block_class, NULL, &c, count_uuid);
++	return c.n;
++}
++
+ static int classify_dev(struct device *dev, void *data)
+ {
+ 	if (!bdev_is_partition(dev_to_bdev(dev)))
+@@ -956,6 +1003,19 @@ static int do_seal(char *line)
+ 			return err;
+ 		/* (-ENODEV: the storage is not on a partition, as in live mode) */
+ 	}
++	/*
++	 * The partitions are told by their PARTUUID from now on: another one with
++	 * the same, on a disk that root can write, would be taken for it, and the
++	 * init could have mounted it in its place. The init stops before this, so
++	 * this is a check that it did.
++	 */
++	if (partitions_with(seal.flash) != 1 ||
++	    (have_storage && partitions_with(seal.storage) != 1)) {
++		pr_err("not sealed: the PARTUUID of /flash (%s) or of /storage (%s) is on more than one partition\n",
++		       seal.flash, have_storage ? seal.storage : "-");
++		err = -ENOTUNIQ;
++		goto out;
++	}
+ 	seal.nwritable = 0;
+ 	while (writable && (tok = strsep(&writable, ",")) != NULL) {
+ 		int j;
+@@ -1104,6 +1164,54 @@ static const struct file_operations refused_ops = {
+ 	.llseek = generic_file_llseek,
+ };
+ 
++/*
++ * bootpart: the PARTUUID of the partition that the PC started from, if the
++ * firmware says it (its BootCurrent entry has a hard drive node), else an
++ * empty line. The init takes it to tell /flash from another partition that
++ * carries the same identifier of its file system.
++ */
++static efi_char16_t boot_current[] = L"BootCurrent";
++
++static ssize_t bootpart_read(struct file *file, char __user *buf, size_t count,
++			     loff_t *ppos)
++{
++	efi_guid_t global = EFI_GLOBAL_VARIABLE_GUID;
++	efi_char16_t name[9];
++	char text[40], ascii[9];
++	unsigned long size;
++	efi_status_t status;
++	u16 current_entry;
++	u32 attr;
++	u8 *opt;
++	int i;
++
++	text[0] = 0;
++	if (efi_enabled(EFI_RUNTIME_SERVICES) && efi.get_variable) {
++		size = sizeof(current_entry);
++		status = efi.get_variable(boot_current, &global, &attr, &size,
++					  &current_entry);
++		opt = kmalloc(SZ_4K, GFP_KERNEL);
++		if (status == EFI_SUCCESS && size == sizeof(current_entry) && opt) {
++			snprintf(ascii, sizeof(ascii), "Boot%04X", current_entry);
++			for (i = 0; i < sizeof(name) / sizeof(name[0]); i++)
++				name[i] = ascii[i];
++			size = SZ_4K;
++			status = efi.get_variable(name, &global, &attr, &size, opt);
++			if (status != EFI_SUCCESS ||
++			    !hades_seal_boot_partition(opt, size, text))
++				text[0] = 0;
++		}
++		kfree(opt);
++	}
++	strlcat(text, "\n", sizeof(text));
++	return simple_read_from_buffer(buf, count, ppos, text, strlen(text));
++}
++
++static const struct file_operations bootpart_ops = {
++	.read = bootpart_read,
++	.llseek = generic_file_llseek,
++};
++
+ static int __init seal_securityfs_init(void)
+ {
+ 	struct dentry *dir, *f;
+@@ -1115,6 +1223,9 @@ static int __init seal_securityfs_init(void)
+ 	if (IS_ERR(f))
+ 		return PTR_ERR(f);
+ 	f = securityfs_create_file("refused", 0444, dir, NULL, &refused_ops);
++	if (IS_ERR(f))
++		return PTR_ERR(f);
++	f = securityfs_create_file("bootpart", 0444, dir, NULL, &bootpart_ops);
+ 	return PTR_ERR_OR_ZERO(f);
+ }
+ 
