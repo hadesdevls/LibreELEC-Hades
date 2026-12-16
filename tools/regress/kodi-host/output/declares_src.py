@@ -108,7 +108,11 @@ need(re.search(r'if \(settingId == CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERT
 kept = re.search(r'^constexpr std::string_view HADES_RESET_KEPT\[\] = \{\n(.*?)^\};', ds, re.M | re.S)
 need(kept is not None and '    "videoscreen.hadesdvconvertertest",\n' in kept.group(1),
      'the reset of the settings of Hades accounts for the action, which has no value (HADES_RESET_KEPT)')
-need('CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST});' in read('xbmc/settings/Settings.cpp'),
+# (the list of CDisplaySettings' callbacks, wherever the id is in it: other settings may follow it)
+init = body(read('xbmc/settings/Settings.cpp'), 'void CSettings::InitializeISettingCallbacks()')
+reg = re.search(r'GetSettingsManager\(\)->RegisterCallback\(\s*&CDisplaySettings::GetInstance\(\),\s*\{([^}]*)\}\);',
+                init)
+need(reg is not None and re.search(r'\bCSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST\b', reg.group(1)) is not None,
      'the action is registered with the settings')
 tb = body(ws, 'void CWinSystemGbm::TestDVConverter()')
 q = tb.find('dismissed, CVariant{106}, CVariant{107}, 15000);')

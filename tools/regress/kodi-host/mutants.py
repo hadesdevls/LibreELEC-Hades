@@ -5119,8 +5119,8 @@ MUTANTS = [
     m('declares-src-reset-unaccounted', 'xbmc/settings/DisplaySettings.cpp', [('    "videoscreen.hadesdvconvertertest",\n', '')],
       {'declares_src': 1}),
     m('declares-src-not-registered', 'xbmc/settings/Settings.cpp',
-      [('       CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS,\n       CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST});',
-        '       CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS});')], {'declares_src': 1}),
+      [('       CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS,\n       CSettings::SETTING_VIDEOSCREEN_HADESDVCONVERTERTEST,\n',
+        '       CSettings::SETTING_VIDEOSCREEN_HADESPATTERNS,\n')], {'declares_src': 1}),
     m('declares-src-refusal-skipped', WSG, [('  if (!refused.empty())\n', '  if (false && !refused.empty())\n')],
       {'declares_src': 1}),
     # (the question stays: it is not found, and with it neither the order of the trial and the answer nor the refusal
