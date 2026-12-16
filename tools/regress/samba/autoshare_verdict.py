@@ -2,10 +2,14 @@
 # Copyright (C) 2026 LibreELEC Hades
 """Verdict of autoshare_test.sh: reads what the image's testparm made of each smb.conf.
 
-Usage: autoshare_verdict.py <outputs> <smb.conf template of the image>
+Usage: autoshare_verdict.py <outputs> <smb.conf template of the image> [--ref]
 For the samba-config under test ("test") every check must pass; for the reference ("ref"), when
 there is one, the checks that fail are listed as what the change is for, and the smb.conf written
 for ordinary names must be the same byte for byte.
+Nothing passes by having been left out: the passes of "test" (and of "ref" with --ref) must all be
+there, each with every output, samba-config of "test" must have ended with status 0, and the drive
+folders of each pass must be the ones that it meant to make (<variant>-<pass>.expected), as many as
+the pass has (EXPECTED), not those that happened to be made.
 """
 import pathlib
 import re
@@ -14,6 +18,9 @@ import sys
 OUT = pathlib.Path(sys.argv[1])
 TEMPLATE = pathlib.Path(sys.argv[2])
 SPECIAL = {"global", "globals", "homes", "printers", "ipc$"}
+# the drive folders of each pass of autoshare_test.sh
+EXPECTED = {"plain": 6, "names": 22, "break": 2}
+OUTPUTS = ("conf", "testparm", "testparm-err", "paths", "drives", "expected", "rc", "log")
 ALLOWED_ROOTS = ("/storage/", "/media/", "/run/samba/media/")
 
 
@@ -97,16 +104,39 @@ def check(variant, group):
     return faults
 
 
+def made(variant, group):
+    """What keeps a pass from being judged at all: missing outputs, samba-config that failed, drive folders that are
+    not the ones the pass meant to make. Empty: the pass can be judged."""
+    gaps = [f"no {variant}-{group}.{o}" for o in OUTPUTS if not (OUT / f"{variant}-{group}.{o}").is_file()]
+    if gaps:
+        return gaps
+    rc = (OUT / f"{variant}-{group}.rc").read_text().strip()
+    if variant == "test" and rc != "0":
+        gaps.append(f"samba-config ended with status {rc}")
+    want, got = lines(OUT / f"{variant}-{group}.expected"), lines(OUT / f"{variant}-{group}.drives")
+    if len(want) != EXPECTED[group] or len(set(want)) != len(want):
+        gaps.append(f"the pass meant to make {len(want)} drive folders, not the {EXPECTED[group]} of the test")
+    if sorted(want) != sorted(got):
+        gaps.append(f"drive folders not made: {sorted(set(want) - set(got))}, not meant: {sorted(set(got) - set(want))}")
+    return gaps
+
+
 def main():
-    variants = [v for v in ("test", "ref") if (OUT / f"{v}-plain.conf").exists()]
+    want_ref = "--ref" in sys.argv[3:]
+    variants = ["test", "ref"] if want_ref else ["test"]
     failed = False
+    judged = 0
     for v in variants:
         print(f"== {v}")
         for group in ("plain", "names", "break"):
-            if not (OUT / f"{v}-{group}.testparm-err").exists():
-                print(f"  {group}: MISSING OUTPUT")
-                failed |= v == "test"
+            gaps = made(v, group)
+            if gaps:
+                for g in gaps:
+                    print(f"  FAIL {group}: {g}")
+                # the reference's ordinary pass is needed for the comparison below; its other passes are only listed
+                failed |= v == "test" or group == "plain"
                 continue
+            judged += v == "test"
             faults = check(v, group)
             n = len(lines(OUT / f"{v}-{group}.drives"))
             if faults:
@@ -115,7 +145,10 @@ def main():
                 failed |= v == "test"
             else:
                 print(f"  ok   {group}: {n} drives, each reached through one share; no macro, no injected line")
-    if "ref" in variants:
+    if judged != 3:
+        print(f"== FAIL {judged} of the 3 passes of the samba-config under test were judged")
+        failed = True
+    if want_ref and (OUT / "test-plain.conf").is_file() and (OUT / "ref-plain.conf").is_file():
         a = (OUT / "test-plain.conf").read_bytes()
         b = (OUT / "ref-plain.conf").read_bytes()
         if a == b:
