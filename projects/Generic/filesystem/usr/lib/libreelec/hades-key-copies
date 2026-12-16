@@ -2,32 +2,47 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 LibreELEC Hades
 #
-# hades-key-copies <slot>: the old copies of the key of Secure Boot in the free space of the storage, written over with
-# zeros. Run once by the init, before the seal, where the key slot holds a key (hades_key_copies).
+# hades-key-copies <slot>: the old copies of the key of Secure Boot in the storage, where no file reads them, written over
+# with zeros. Run once by the init, before the seal, where the key slot holds a key (hades_key_copies).
 #
 # fs-resize of 1.2 to 1.3.2 carried the key slot into the file system that the first start makes over the partition of
 # the storage, but left the blocks of the slot of before where the storage of the image was: a file system does not
 # clear the blocks that it does not use, so the key stayed in them, readable from the partition. The installer for
 # Windows writes the key into the slot of the image before that first start, so those blocks hold the same bytes as the
-# slot.
+# slot; where the installer gave a new key later (a slot that fs-resize could not carry), they hold an older key.
 #
 # What is looked at: the first 256 MiB of the partition of the storage (the storage of the image was 32 MiB), in pieces
-# of 1024 bytes (a block of any ext4 starts at such a boundary). A piece is written over with zeros when the file system
-# does not use the block that holds it (its block bitmap) and it starts with the first line of a slot, or it is, byte for
-# byte, a piece of the slot that is not only line ends or zeros. The blocks of the slot itself (FIBMAP) are never
-# touched, and the slot is read back from the partition after. The last line says what was done.
+# of 1024 bytes (a block of any ext4 starts at such a boundary). A piece is written over with zeros where no file reads
+# it: in a block that the file system does not use (its block bitmap), or in one that a file holds without having
+# written it yet (an unwritten extent, made by fallocate: read through the file it is zeros, on the disk it is what was
+# there before; FIEMAP of every regular file of the storage). Such a piece is written over when it may be part of a
+# slot that held a key: the 4096 bytes from the first line of a slot on, whatever key they hold; the first or the last
+# line of a PEM private key; and lines of base64 text, the body of one. The blocks of the slot itself (FIBMAP) are never
+# touched, and the slot is read back from the partition after. Pieces that look like a private key in blocks that files
+# or the file system itself use are not changed, and are counted. The last line says what was done.
 # Exit 0: done (with or without copies); 1: not done (said why); 2: usage.
 import fcntl
 import os
+import stat
 import struct
 import sys
 
 MAGIC = b'hades-secureboot-slot 1\n'
+PEM_LINE = b'PRIVATE KEY-----'
+BASE64 = frozenset(b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\n')
 SLOT_SIZE = 4096
 PIECE = 1024
 LOOK = 256 * 1024 * 1024
 FIBMAP = 1
 FIGETBSZ = 2
+# FIEMAP (linux/fiemap.h, linux/fs.h): struct fiemap, then its struct fiemap_extent
+FS_IOC_FIEMAP = 0xC020660B
+FIEMAP = struct.Struct('=QQIIII')
+EXTENT = struct.Struct('=QQQQQIIII')
+FIEMAP_FLAG_SYNC = 0x1
+FIEMAP_EXTENT_LAST = 0x1
+FIEMAP_EXTENT_UNWRITTEN = 0x800
+EXTENTS = 256
 
 
 def fail(why):
@@ -104,6 +119,100 @@ class Ext4:
         return bool(bm[index // 8] & (1 << (index % 8)))
 
 
+def keyish(piece):
+    '''A piece that may be part of a slot that held a key: the first line of a slot, the first or last line of a PEM
+    private key, or lines of base64 text (the body of one, from any point of a line on) and line ends or zeros after
+    them.'''
+    if piece.startswith(MAGIC) or PEM_LINE in piece:
+        return True
+    body = piece.rstrip(b'\n\0')
+    return len(body) >= 64 and BASE64.issuperset(body)
+
+
+def unwritten_of(fd, end, ioctl=fcntl.ioctl):
+    '''The stretches [start, stop) of the partition below end that the file of fd holds without having written them
+    (FIEMAP_EXTENT_UNWRITTEN), its data synced first so that every extent has its place.'''
+    spans, start = [], 0
+    while True:
+        buf = bytearray(FIEMAP.size + EXTENTS * EXTENT.size)
+        FIEMAP.pack_into(buf, 0, start, (1 << 64) - 1, FIEMAP_FLAG_SYNC, 0, EXTENTS, 0)
+        ioctl(fd, FS_IOC_FIEMAP, buf, True)
+        mapped = FIEMAP.unpack_from(buf, 0)[3]
+        if not mapped:
+            return spans
+        for k in range(mapped):
+            logical, physical, length, _, _, flags, _, _, _ = EXTENT.unpack_from(buf, FIEMAP.size + k * EXTENT.size)
+            if flags & FIEMAP_EXTENT_UNWRITTEN and physical < end:
+                spans.append((physical, physical + length))
+            if flags & FIEMAP_EXTENT_LAST:
+                return spans
+        start = logical + length
+
+
+def unwritten_spans(top, end, ioctl=fcntl.ioctl):
+    '''The unwritten extents below end of every regular file of the file system of the folder top (unwritten_of): the
+    folders of another file system and symbolic links are not followed, and nothing but a regular file is opened.'''
+    dev = os.lstat(top).st_dev
+    spans = []
+    for folder, dirs, files in os.walk(top):
+        dirs[:] = [d for d in dirs if os.lstat(os.path.join(folder, d)).st_dev == dev]
+        for name in files:
+            path = os.path.join(folder, name)
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_dev != dev:
+                    continue
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC |
+                             getattr(os, 'O_NOATIME', 0))
+            except OSError:
+                continue
+            try:
+                again = os.fstat(fd)
+                if (again.st_dev, again.st_ino) == (st.st_dev, st.st_ino) and stat.S_ISREG(again.st_mode):
+                    spans += unwritten_of(fd, end, ioctl)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+    return spans
+
+
+def top_of(path):
+    '''The top folder of the file system that holds path (its mount point).'''
+    path = os.path.dirname(os.path.abspath(path))
+    dev = os.lstat(path).st_dev
+    while path != '/' and os.lstat(os.path.dirname(path)).st_dev == dev:
+        path = os.path.dirname(path)
+    return path
+
+
+def wipe(fd, fs, own, unwritten, end):
+    '''The pieces of the first end bytes of the partition of fd that may be part of an old slot with a key, written over
+    with zeros where no file reads them: (pieces written over, pieces that look like a key in blocks in use)'''
+    found = kept = 0
+    until = 0  # (the end of the 4096 bytes from the first line of a slot)
+    chunk = 1024 * 1024
+    for start in range(0, end, chunk):
+        data = os.pread(fd, min(chunk, end - start), start)
+        for i in range(0, len(data) - PIECE + 1, PIECE):
+            off = start + i
+            p = data[i:i + PIECE]
+            if p.startswith(MAGIC):
+                until = max(until, off + SLOT_SIZE)
+            in_slot = off < until
+            if not (in_slot or keyish(p)) or not p.strip(b'\0'):
+                continue
+            block = off // fs.bsz
+            if block in own:
+                continue
+            if not fs.used(block) or any(a <= off and off + PIECE <= b for a, b in unwritten):
+                os.pwrite(fd, b'\0' * PIECE, off)
+                found += 1
+            elif in_slot or p.startswith(MAGIC) or PEM_LINE in p:
+                kept += 1
+    return found, kept
+
+
 def main(argv):
     if len(argv) != 2:
         print('usage: hades-key-copies <slot>')
@@ -137,24 +246,10 @@ def main(argv):
                 if b <= 0:
                     return fail('where the slot is cannot be read')
                 own.add(b)
-        pieces = {content[i:i + PIECE] for i in range(0, SLOT_SIZE, PIECE)}
-        pieces = {p for p in pieces if p.strip(b'\n\0')}
         size = os.lseek(fd, 0, os.SEEK_END)
         end = min(size, LOOK, fs.blocks * fs.bsz)
-        found = 0
-        chunk = 1024 * 1024
-        for start in range(0, end, chunk):
-            data = os.pread(fd, min(chunk, end - start), start)
-            for i in range(0, len(data) - PIECE + 1, PIECE):
-                p = data[i:i + PIECE]
-                if not (p.startswith(MAGIC) or p in pieces):
-                    continue
-                off = start + i
-                block = off // fs.bsz
-                if block in own or fs.used(block):
-                    continue
-                os.pwrite(fd, b'\0' * PIECE, off)
-                found += 1
+        unwritten = unwritten_spans(top_of(slot), end)
+        found, kept = wipe(fd, fs, own, unwritten, end)
         os.fsync(fd)
         # the slot, as the partition holds it, is still the slot
         with open(slot, 'rb') as f:
@@ -169,8 +264,9 @@ def main(argv):
         return fail(str(e))
     finally:
         os.close(fd)
-    print(f'old copies of the key: {found} piece(s) of 1024 bytes in the free space of the first {end // (1024 * 1024)} '
-          f'MiB of the storage written over with zeros; the slot is as it was')
+    print(f'old copies of the key: {found} piece(s) of 1024 bytes in the first {end // (1024 * 1024)} MiB of the '
+          f'storage, where no file reads them (free blocks, and {len(unwritten)} unwritten extent(s) of files), written '
+          f'over with zeros; {kept} piece(s) that look like a private key left in blocks in use; the slot is as it was')
     return 0
 
 
