@@ -40,7 +40,10 @@ What it checks:
     the system and the installer for Windows have, or with those of the signed policy of the root keys
     (hades-policy.json), when one is there and a root key below signs it. Something that nothing signed vouches for is
     written only after a question that needs a word typed. A release that LibreELEC Hades has withdrawn (its signed
-    list says so) is not written;
+    list says so) is not written. The file is checked, read and written through one descriptor that stays open (its
+    name is not opened again), and every read of it goes through it whole: what is written is, byte for byte, the
+    file that was checked, or nothing (a change before the write stops it before the drive is touched; one during the
+    write stops it before the first MiB);
   - the drive: a USB drive, a memory card, or a disk inside the PC that this system does not use. Never the disk that
     this Linux system runs from (any disk that holds a mounted file system, a swap or a device of the system, other than
     a drive mounted under /media, /run/media, /mnt or /var/media, which is unmounted first), never the disk of the image
@@ -62,7 +65,8 @@ What it checks:
   - an update: the file is copied to the storage of LibreELEC Hades on the drive (.update), where the system
     installs it at its next start, as it does with one put there over the network. The proof that the system needs to
     install it by itself (the signed manifest or list of releases that names the file) is copied next to it; without
-    one, LibreELEC Hades asks on its screen before it installs it (and does not install it with Secure Boot);
+    one, LibreELEC Hades asks on its screen before it installs it (and does not install it with Secure Boot). The file
+    is copied from where it was checked;
   - Secure Boot (--secure-boot), as the installer for Windows does it: write makes a key of this PC (RSA 2048, by
     openssl, to its output: never to a file) and keeps it only in the key slot of the storage of the drive, makes its
     certificate (HADES-SB.CER on the drive), signs GRUB and the kernel with it (Authenticode, the bytes that sbsign
@@ -93,6 +97,7 @@ import fcntl
 import gzip
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
@@ -983,13 +988,30 @@ def sha256_file(path, progress=None):
     return digest.hexdigest(), n
 
 
+def sha256_fd(fd, progress=None):
+    '''(SHA-256, bytes) of the file open at fd, from its first byte to its end (the file that is open, whatever its name
+    points at).'''
+    digest, n = hashlib.sha256(), 0
+    size = os.fstat(fd).st_size
+    while True:
+        piece = os.pread(fd, 4 * 1024 * 1024, n)
+        if not piece:
+            break
+        digest.update(piece)
+        n += len(piece)
+        if progress:
+            progress(n, size)
+    return digest.hexdigest(), n
+
+
 class Vouch:
     '''Everything that was found of a file: sums (Origin), proofs ([(Proof, problem)]), trust note, and the release
-    when something signed names it (entry), withdrawn when the policy withdraws that release.'''
+    when something signed names it (entry), withdrawn when the policy withdraws that release; fd: the file open, when
+    it was checked through a descriptor (what is copied of it is read there too).'''
 
-    def __init__(self, path, file_hash, size, sums, proofs, trust, note):
-        self.path, self.hash, self.size, self.sums, self.proofs, self.trust, self.note = (
-            path, file_hash, size, sums, proofs, trust, note)
+    def __init__(self, path, file_hash, size, sums, proofs, trust, note, fd=None):
+        self.path, self.hash, self.size, self.sums, self.proofs, self.trust, self.note, self.fd = (
+            path, file_hash, size, sums, proofs, trust, note, fd)
         good = [p for p, problem in proofs if problem is None]
         self.entry = good[0].entry if good else None
         self.signed = sums.result == VERIFIED or bool(good)
@@ -1007,13 +1029,14 @@ class Vouch:
         return None
 
 
-def vouch(path, roots=None, progress=None):
-    file_hash, size = sha256_file(path, progress)
+def vouch(path, roots=None, progress=None, fd=None):
+    '''Vouch of the file at path; fd: that file open already (its bytes are those that are checked).'''
+    file_hash, size = sha256_file(path, progress) if fd is None else sha256_fd(fd, progress)
     trust, note = local_trust(os.path.dirname(os.path.abspath(path)), roots)
     keys = list(trust.keys.values())
     sums = check_sums(path, file_hash, keys)
     proofs = file_proofs(path, file_hash, size, trust)
-    return Vouch(path, file_hash, size, sums, proofs, trust, note)
+    return Vouch(path, file_hash, size, sums, proofs, trust, note, fd)
 
 
 def vouch_text(v):
@@ -1696,24 +1719,108 @@ def logical_sector(fd):
         return None
 
 
+class Changed(Exception):
+    '''The file of an image is not, byte for byte, the one that was checked (Image.bind).'''
+
+
+class _FileAt(io.RawIOBase):
+    '''The bytes of a file that is open (fd), read with pread from a place of its own: never what its name comes to
+    point at later. digest: every byte, read in order from the first, goes into it (a SHA-256); a seek then reads what it
+    passes over, and none goes back.'''
+
+    def __init__(self, fd, digest=None):
+        super().__init__()
+        self.fd, self.at, self.digest = fd, 0, digest
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.at
+
+    def readinto(self, buf):
+        data = os.pread(self.fd, len(buf), self.at)
+        buf[:len(data)] = data
+        if self.digest is not None:
+            self.digest.update(data)
+        self.at += len(data)
+        return len(data)
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        to = (offset if whence == os.SEEK_SET else self.at + offset if whence == os.SEEK_CUR else
+              os.fstat(self.fd).st_size + offset)
+        if self.digest is None:
+            self.at = max(0, to)
+        elif to < self.at:
+            raise OSError(errno.ESPIPE, 'a checked read of an image does not go back')
+        else:
+            buf = bytearray(min(CHUNK, to - self.at))
+            while self.at < to and self.readinto(memoryview(buf)[:min(len(buf), to - self.at)]):
+                pass
+        return self.at
+
+
+def _stamp(st):
+    return st.st_size, st.st_mtime_ns
+
+
 class Image:
-    '''An image file (.img.gz or .img): its size once unpacked (from the end of the gzip file: modulo 4 GiB, and the
+    '''An image file (.img.gz or .img), opened once: everything that is read of it, from its check to its write, is read
+    through that descriptor, never through its name again; once it is bound to the SHA-256 that was checked (bind), every
+    read of it goes through the whole file and compares it (_ImageRead), and the write stops before anything is written
+    when its size or time changed (changed). Its size once unpacked (from the end of the gzip file: modulo 4 GiB, and the
     write stops at anything else), its first MiB, unpacked.'''
+
+    fd = None
 
     def __init__(self, path):
         self.path = path
         self.gz = path.lower().endswith('.gz')
-        if self.gz:
-            with open(path, 'rb') as f:
-                f.seek(-4, os.SEEK_END)
-                self.size = struct.unpack('<I', f.read(4))[0]
-        else:
-            self.size = os.path.getsize(path)
-        with self.open() as f:
-            self.head = f.read(HEAD)
+        self.sha256 = None
+        self.fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            st = os.fstat(self.fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, 'not a file')
+            self.stamp = _stamp(st)
+            if self.gz:
+                self.size = struct.unpack('<I', os.pread(self.fd, 4, max(0, st.st_size - 4)))[0]
+            else:
+                self.size = st.st_size
+            with self.open() as f:
+                self.head = f.read(HEAD)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except OSError:
+            pass
 
     def open(self):
-        return gzip.open(self.path, 'rb') if self.gz else open(self.path, 'rb')
+        '''A read of the image, unpacked (with ... as stream).'''
+        return _ImageRead(self)
+
+    def bind(self, sha256):
+        '''From now on, every read of the image must find the file of this SHA-256 (the one that was checked).'''
+        self.sha256 = sha256
+
+    def changed(self):
+        '''Whether the size or the time of the file changed since it was opened (a write into the file itself).'''
+        try:
+            return _stamp(os.fstat(self.fd)) != self.stamp
+        except OSError:
+            return True
 
     def problem(self):
         if self.size < HEAD or self.size % SECTOR or len(self.head) < HEAD:
@@ -1723,6 +1830,34 @@ class Image:
         if read_gpt(lambda o, n: self.head[o:o + n]) is None:
             return T('Its partition table cannot be read.')
         return None
+
+
+class _ImageRead:
+    '''A read of an image (Image.open()), unpacked: with ... as stream. Once the image is bound (Image.bind), its file is
+    read straight through, every byte of it into a SHA-256, and at the end of the with (when nothing went wrong) what is
+    left of it is read too: Changed when the whole is not the file that was checked.'''
+
+    def __init__(self, image):
+        self.image = image
+        self.raw = _FileAt(image.fd, hashlib.sha256() if image.sha256 else None)
+        self.buffered = io.BufferedReader(self.raw, CHUNK)
+        self.stream = gzip.GzipFile(fileobj=self.buffered, mode='rb') if image.gz else self.buffered
+
+    def __enter__(self):
+        return self.stream
+
+    def __exit__(self, kind, value, trace):
+        try:
+            if kind is None and self.raw.digest is not None:
+                buf = bytearray(CHUNK)
+                while self.raw.readinto(buf):
+                    pass
+                if self.raw.digest.hexdigest() != self.image.sha256:
+                    raise Changed()
+        finally:
+            self.stream.close()
+            self.buffered.close()
+        return False
 
 
 # ------------------------------------------------------------- the switch of the diagnostics (write --diagnostics)
@@ -2077,7 +2212,9 @@ def scan_image(image, progress=None, secure=False):
     partition is a FAT with the label of LibreELEC Hades (is_hades_system()): the switch in the root directory, and the
     two words of the kernel line of the diagnostics. The identifiers: the boot sector, where the menus name the boot
     partition and the storage, the superblocks of the storage, the two copies of the GPT; and where the menus hide the
-    disks inside the PC. Raises Stop for an image that is not as long as it says. secure: what Secure Boot needs is collected too (SbCollector: plan.sb).'''
+    disks inside the PC. Raises Stop for an image that is not as long as it says, and Changed for a bound image (Image.bind)
+    whose file is not the one that was checked, in this read or in one that Secure Boot reads again. secure: what Secure
+    Boot needs is collected too (SbCollector: plan.sb).'''
     plan = ImageScan()
     diag, ids = plan.diag, plan.ids
     gpt = read_gpt(lambda o, n: image.head[o:o + n]) or []
@@ -2099,6 +2236,9 @@ def scan_image(image, progress=None, secure=False):
             piece = src.read(CHUNK)
             if not piece:
                 break
+            # (the first MiB that the image was taken by is the one of the file that was checked)
+            if image.sha256 and done < HEAD and piece[:HEAD - done] != image.head[done:HEAD]:
+                raise Changed()
             boot.take(piece, done)
             if root is None and boot.whole() and is_hades_system(boot.data, size):
                 r = fat_root(boot.data, size)
@@ -2268,10 +2408,14 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
     first (no partition table of before is left, also not the copy at its end), then the image from its second MiB on,
     then its first MiB (a write cut short leaves a drive without a partition table, which nothing mounts), each
     written out to the drive; then everything read back and compared. patches: [(offset, bytes)] changed in what is
-    written (write --diagnostics); what is read back is compared with what was written. Returns (SHA-256 written,
-    SHA-256 read back, bytes). Raises OSError, Stop or Cancelled.'''
+    written (write --diagnostics); what is read back is compared with what was written. A bound image (Image.bind) is
+    written only from the file that was checked: nothing is written when the file changed (its size or time), and the
+    write stops before its first MiB when what it read of the file is not that file, byte for byte. Returns (SHA-256
+    written, SHA-256 read back, bytes). Raises OSError, Stop or Cancelled.'''
     if image.size > capacity:
         raise Stop(T('The image does not fit on the drive.'))
+    if image.sha256 and image.changed():
+        raise Stop(T('The image file changed after it was checked. Nothing was written: run this again.'))
     zeros = bytes(HEAD)
     os.pwrite(fd, zeros, 0)
     if capacity >= 2 * HEAD:
@@ -2280,31 +2424,35 @@ def write_image(image, fd, capacity, progress=None, cancelled=None, patches=()):
         os.pwrite(fd, zeros[:capacity - tail], tail)
     os.fsync(fd)
     digest, done, first = hashlib.sha256(), 0, None
-    with image.open() as src:
-        while True:
-            if cancelled and cancelled():
-                raise Cancelled()
-            piece = src.read(CHUNK)
-            if not piece:
-                break
-            if done + len(piece) > capacity or done + len(piece) > image.size:
-                raise Stop(T('The image is larger than it says, or than the drive.'))
-            piece = patched(piece, done, patches)
-            digest.update(piece)
-            at = 0
-            if done < HEAD:
-                keep = min(len(piece), HEAD - done)
-                first = (first or b'') + piece[:keep]
-                at = keep
-            if at < len(piece):
-                view = memoryview(piece)[at:]
-                offset = done + at
-                while view:
-                    n = os.pwrite(fd, view, offset)
-                    view, offset = view[n:], offset + n
-            done += len(piece)
-            if progress:
-                progress(T('Writing: {0}% ({1} / {2})'), done, image.size)
+    try:
+        with image.open() as src:
+            while True:
+                if cancelled and cancelled():
+                    raise Cancelled()
+                piece = src.read(CHUNK)
+                if not piece:
+                    break
+                if done + len(piece) > capacity or done + len(piece) > image.size:
+                    raise Stop(T('The image is larger than it says, or than the drive.'))
+                piece = patched(piece, done, patches)
+                digest.update(piece)
+                at = 0
+                if done < HEAD:
+                    keep = min(len(piece), HEAD - done)
+                    first = (first or b'') + piece[:keep]
+                    at = keep
+                if at < len(piece):
+                    view = memoryview(piece)[at:]
+                    offset = done + at
+                    while view:
+                        n = os.pwrite(fd, view, offset)
+                        view, offset = view[n:], offset + n
+                done += len(piece)
+                if progress:
+                    progress(T('Writing: {0}% ({1} / {2})'), done, image.size)
+    except Changed:
+        raise Stop(T('The image file changed while it was being written. The drive is left without a valid system: '
+                     'write it again.')) from None
     if done != image.size:
         raise Stop(F('The image ended after {0} bytes, not {1}: it is not whole.', done, image.size))
     os.fsync(fd)
@@ -2457,12 +2605,12 @@ def find_file(arg, patterns, missing):
     return path
 
 
-def check_file(path, roots=None):
+def check_file(path, roots=None, fd=None):
     '''Vouch of the image, said; a release that LibreELEC Hades has withdrawn is not written (as the installer for
     Windows, and as the update of the system would not install it), and where nothing signed vouches for it, the person
-    is asked. roots: the root keys (None: those written in this program).'''
+    is asked. roots: the root keys (None: those written in this program); fd: the image open (Image.fd).'''
     say(F('Checking {0}...', os.path.basename(path)))
-    v = vouch(path, roots, progress=None)
+    v = vouch(path, roots, progress=None, fd=fd)
     for line in vouch_text(v):
         say('  ' + line)
     if v.withdrawn:
@@ -2500,10 +2648,16 @@ def command_write(args):
     p = image.problem()
     if p:
         raise Stop(F('{0}: {1}', path, p))
-    v = check_file(path)
-    log(f'write: image {path}, {image.size} bytes unpacked; ' +
+    v = check_file(path, fd=image.fd)
+    # (from here on every read of the image is a read of the file that was checked, whole: the scan, what Secure Boot
+    # reads again, and the write)
+    image.bind(v.hash)
+    log(f'write: image {path}, {image.size} bytes unpacked, SHA-256 {v.hash}; ' +
         ('signed by LibreELEC Hades' if v.signed else 'nothing signed vouches for it (the person went on)'))
-    plan = scan_image(image, Progress(), secure=secure)
+    try:
+        plan = scan_image(image, Progress(), secure=secure)
+    except Changed:
+        raise Stop(T('The image file changed after it was checked. Nothing was written: run this again.')) from None
     try:
         ids = DriveIds(plan.ids)
     except Stop as e:
@@ -4988,12 +5142,14 @@ def room_needed(size, running):
 
 
 def _copy_checked(src, dest, size, sha256):
-    '''src into dest + ".part", written out, read back and checked (size, SHA-256), then renamed to dest.'''
+    '''src (a path, or a file open: its descriptor) into dest + ".part", written out, read back and checked (size,
+    SHA-256), then renamed to dest.'''
     part = dest + '.part'
     if os.path.lexists(part):
         os.remove(part)
     digest = hashlib.sha256()
-    with open(src, 'rb') as f, open(part, 'xb') as out:
+    with (io.BufferedReader(_FileAt(src), CHUNK) if isinstance(src, int) else open(src, 'rb')) as f, \
+            open(part, 'xb') as out:
         for piece in iter(lambda: f.read(CHUNK), b''):
             digest.update(piece)
             out.write(piece)
@@ -5050,7 +5206,7 @@ def place_update(storage, tar, v, remove_others):
                 raise Stop(F('{0} is a folder: remove it by hand.', p))
             os.remove(p)
     dest = os.path.join(folder, name)
-    _copy_checked(tar, dest, v.size, v.hash)
+    _copy_checked(tar if v.fd is None else v.fd, dest, v.size, v.hash)
     kinds = ((MANIFEST_NAME, MANIFEST_NAME + '.sig'), (RELEASES_NAME, RELEASES_NAME + '.sig'))
     for names in kinds:
         if proof is None or names != proof.names:
@@ -5160,7 +5316,13 @@ def command_update(args):
     if not tar.endswith('.tar'):
         raise Stop(T('An update is the .tar file of a release.'))
     say(F('Checking {0}...', os.path.basename(tar)))
-    v = vouch(tar)
+    # (what is checked is what is copied: the file stays open, and it is copied from there)
+    try:
+        tar_fd = os.open(tar, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError as e:
+        raise Stop(F('There is no file {0}.', tar) if e.errno == errno.ENOENT else
+                   F('{0} cannot be read: {1}', tar, e.strerror))
+    v = vouch(tar, fd=tar_fd)
     for line in vouch_text(v):
         say('  ' + line)
     if v.bad and not v.signed:
@@ -6329,6 +6491,20 @@ def selftest_proofs(t):
     t.check('room: the file, as much again or the system that runs and 16 MiB, whichever is more, and 128 MiB',
             room_needed(700 * mib, 650 * mib) == (700 + 700 + 128) * mib and
             room_needed(700 * mib, 690 * mib) == (700 + 706 + 128) * mib)
+    # what is copied is the file that was checked, through its descriptor: not what its name points at later
+    fd = os.open(tar, os.O_RDONLY)
+    try:
+        v = vouch(tar, roots, fd=fd)
+        os.remove(tar)
+        _write(tar, b'other bytes under its name\n')
+        try:
+            dest = place_update(storage, tar, v, lambda names: True)
+        except Stop:
+            dest = None
+        t.check('an update file replaced under its name after it was checked: the one that was checked is copied',
+                v.signed and dest is not None and open(dest, 'rb').read() == tar_bytes)
+    finally:
+        os.close(fd)
     # update --secure-boot without the proof that the system reads
     bare = os.path.join(d, 'bare')
     os.makedirs(bare)
@@ -6504,6 +6680,104 @@ def selftest_write(t):
         t.check(f'an image larger than its gzip file says is stopped ({e})', True)
     finally:
         os.close(fd)
+    shutil.rmtree(d)
+
+
+def selftest_source(t):
+    '''What is written is the image file that was checked, through the descriptor it was checked through, whole; or
+    nothing, or no partition table.'''
+    d = t.fresh('source')
+    mib = 1024 * 1024
+    raw = _fat_image(6 * mib, [], [])[0]
+    other = bytearray(raw)
+    other[3 * mib + 100] ^= 0xFF
+    path, swap, plain = (os.path.join(d, n) for n in ('LibreELEC-Hades-test.img.gz', 'other.img.gz', 'plain.img'))
+    for p, b in ((path, raw), (swap, bytes(other))):
+        with gzip.open(p, 'wb') as f:
+            f.write(b)
+    checked = hashlib.sha256(open(path, 'rb').read()).hexdigest()
+    capacity = 10 * mib
+    target = os.path.join(d, 'drive.bin')
+
+    def write(image):
+        _write(target, b'\xaa' * capacity)
+        fd = os.open(target, os.O_RDWR)
+        try:
+            write_image(image, fd, capacity)
+            return None
+        except Stop as e:
+            return str(e)
+        finally:
+            os.close(fd)
+
+    def scan_changed(image):
+        try:
+            scan_image(image)
+            return False
+        except Changed:
+            return True
+
+    after = T('The image file changed after it was checked. Nothing was written: run this again.')
+    during = T('The image file changed while it was being written. The drive is left without a valid system: write it '
+               'again.')
+    # another image of the same size under its name (a block of its system changed), once the first was checked
+    image = Image(path)
+    v = vouch(path, fd=image.fd)
+    image.bind(v.hash)
+    os.replace(swap, path)
+    said = write(image)
+    t.check('an image replaced under its name after it was checked (another of the same size, a block changed): what is '
+            'checked, scanned and written is the file that was checked, whole',
+            v.hash == checked and vouch(path).hash != checked and not scan_changed(image) and said is None and
+            open(target, 'rb').read()[:len(raw)] == raw)
+    # the bytes of the file are not those that were checked, and its size and time say nothing (bound to another hash)
+    image = Image(path)
+    image.bind(checked)
+    said = write(image)
+    got = open(target, 'rb').read()
+    t.check('an image whose bytes are not those that were checked: the scan says so, and the write stops before its '
+            'first MiB (the drive without a partition table), and says so',
+            scan_changed(image) and said == during and got[:HEAD] == bytes(HEAD))
+    # a change in the file itself, after it was checked: its time says so, and nothing is written
+    _write(plain, raw)
+    os.utime(plain, ns=(10 ** 18, 10 ** 18))
+    image = Image(plain)
+    image.bind(sha256_fd(image.fd)[0])
+    with open(plain, 'r+b') as f:
+        f.seek(3 * mib)
+        f.write(b'x')
+    said = write(image)
+    t.check('an image changed in its own file after it was checked: nothing is written (the drive as it was), and that '
+            'is said', said == after and open(target, 'rb').read() == b'\xaa' * capacity)
+    # its first MiB, read when it was opened, is the one of the file that is checked
+    _write(plain, raw)
+    os.utime(plain, ns=(10 ** 18, 10 ** 18))
+    image = Image(plain)
+    with open(plain, 'r+b') as f:
+        f.seek(600 * 1024)
+        f.write(b'x')
+    os.utime(plain, ns=(10 ** 18, 10 ** 18))
+    image.bind(sha256_fd(image.fd)[0])
+    t.check('an image whose first MiB changed between the moment it was opened and its check: the scan says so',
+            scan_changed(image))
+    # a read of a part of it (as Secure Boot reads parts again) goes through the whole file, and compares it
+    _write(plain, raw)
+    image = Image(plain)
+    image.bind(sha256_fd(image.fd)[0])
+    with image.open() as s:
+        s.seek(3 * mib)
+        whole = s.read(4096) == raw[3 * mib:3 * mib + 4096]
+    with open(plain, 'r+b') as f:
+        f.seek(5 * mib)
+        f.write(b'x')
+    try:
+        with image.open() as s:
+            s.seek(3 * mib)
+            s.read(4096)
+        part = False
+    except Changed:
+        part = True
+    t.check('a read of a part of a checked image reads the rest of its file too, and compares it all', whole and part)
     shutil.rmtree(d)
 
 
@@ -8626,9 +8900,9 @@ def selftest(folder):
     os.makedirs(folder, exist_ok=True)
     t = SelfTest(os.path.abspath(folder))
     for part in (selftest_ed25519, selftest_sums, selftest_channel, selftest_proofs, selftest_drives, selftest_write,
-                 selftest_download, selftest_diag, selftest_ids, selftest_log, selftest_language, selftest_reasons,
-                 selftest_secure_boot, selftest_drive_secret, selftest_sb_write, selftest_inside, selftest_inside_write,
-                 selftest_forget, selftest_boot_next):
+                 selftest_source, selftest_download, selftest_diag, selftest_ids, selftest_log, selftest_language,
+                 selftest_reasons, selftest_secure_boot, selftest_drive_secret, selftest_sb_write, selftest_inside,
+                 selftest_inside_write, selftest_forget, selftest_boot_next):
         try:
             part(t)
         except Exception as e:
@@ -8882,6 +9156,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'La primera vez que arranque Hades sale una pantalla azul. Elige «Enroll MOK», «Continue», «Yes», escribe este código y elige «Reboot». Solo se pide una vez. Guarda el código hasta entonces.',
         'The image does not fit on the drive.': 'La imagen no cabe en la unidad.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'La imagen terminó a los {0} bytes, no a los {1}: no está entera.',
+        'The image file changed after it was checked. Nothing was written: run this again.': 'El archivo de imagen cambió después de comprobarlo. No se escribió nada: vuelve a ejecutar la orden.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'El archivo de imagen cambió mientras se escribía. La unidad se queda sin un sistema válido: vuelve a escribir la imagen.',
         'The image is larger than it says, or than the drive.': 'La imagen es más grande de lo que declara, o que la unidad.',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'El instalador crea una llave que es solo de este PC. Se guarda en el almacenamiento de Hades y en ningún otro sitio.',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'No se pudo crear la clave de Secure Boot ({0}). No se escribió nada.',
@@ -9119,6 +9395,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Beim ersten Start von Hades erscheint ein blauer Bildschirm. Wählen Sie „Enroll MOK“, „Continue“, „Yes“, geben Sie diesen Code ein und wählen Sie „Reboot“. Das wird nur einmal verlangt. Bewahren Sie den Code bis dahin auf.',
         'The image does not fit on the drive.': 'Das Abbild passt nicht auf das Laufwerk.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Das Abbild endete nach {0} Bytes statt {1}: Es ist nicht vollständig.',
+        'The image file changed after it was checked. Nothing was written: run this again.': 'Die Abbilddatei hat sich nach der Prüfung geändert. Es wurde nichts geschrieben: Führen Sie den Befehl erneut aus.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Die Abbilddatei hat sich während des Schreibens geändert. Das Laufwerk bleibt ohne gültiges System: Schreiben Sie das Abbild erneut.',
         'The image is larger than it says, or than the drive.': 'Das Abbild ist größer, als es angibt, oder größer als das Laufwerk.',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'Das Installationsprogramm erstellt einen Schlüssel, der nur zu diesem PC gehört. Er wird im Hades-Speicher aufbewahrt und sonst nirgends.',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Der Schlüssel für Secure Boot konnte nicht erstellt werden ({0}). Es wurde nichts geschrieben.',
@@ -9356,6 +9634,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': "La première fois que Hades démarre, un écran bleu apparaît. Choisissez «\xa0Enroll MOK\xa0», «\xa0Continue\xa0», «\xa0Yes\xa0», saisissez ce code puis choisissez «\xa0Reboot\xa0». Il n'est demandé qu'une seule fois. Conservez le code jusque-là.",
         'The image does not fit on the drive.': "L'image ne tient pas sur le lecteur.",
         'The image ended after {0} bytes, not {1}: it is not whole.': "L'image s'est arrêtée après {0} octets, et non {1}\xa0: elle n'est pas entière.",
+        'The image file changed after it was checked. Nothing was written: run this again.': "Le fichier image a changé après sa vérification. Rien n'a été écrit : relancez la commande.",
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': "Le fichier image a changé pendant son écriture. Le lecteur reste sans système valide : écrivez de nouveau l'image.",
         'The image is larger than it says, or than the drive.': "L'image est plus grande qu'elle ne l'indique, ou que le lecteur.",
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': "Le programme d'installation crée une clé qui n'appartient qu'à ce PC. Elle est conservée dans le stockage Hades et nulle part ailleurs.",
         'The key of Secure Boot could not be made ({0}). Nothing was written.': "La clé de Secure Boot n'a pas pu être créée ({0}). Rien n'a été écrit.",
@@ -9593,6 +9873,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'La prima volta che Hades parte compare una schermata blu. Scegli «Enroll MOK», «Continue», «Yes», digita questo codice e scegli «Reboot». Viene chiesto una volta sola. Conserva il codice fino ad allora.',
         'The image does not fit on the drive.': "L'immagine non entra nell'unità.",
         'The image ended after {0} bytes, not {1}: it is not whole.': "L'immagine è terminata dopo {0} byte, non {1}: non è integra.",
+        'The image file changed after it was checked. Nothing was written: run this again.': 'Il file immagine è cambiato dopo il controllo. Non è stato scritto nulla: ripeti il comando.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': "Il file immagine è cambiato durante la scrittura. L'unità resta senza un sistema valido: scrivi di nuovo l'immagine.",
         'The image is larger than it says, or than the drive.': "L'immagine è più grande di quanto dichiara, o dell'unità.",
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': "Il programma di installazione crea una chiave che appartiene solo a questo PC. Viene conservata nell'archivio Hades e in nessun altro posto.",
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Non è stato possibile creare la chiave di Secure Boot ({0}). Non è stato scritto nulla.',
@@ -9830,6 +10112,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Na primeira vez que o Hades inicia, aparece uma tela azul. Escolha "Enroll MOK", "Continue", "Yes", digite este código e escolha "Reboot". Isso só é pedido uma vez. Guarde o código até lá.',
         'The image does not fit on the drive.': 'A imagem não cabe na unidade.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'A imagem terminou após {0} bytes, não {1}: não está inteira.',
+        'The image file changed after it was checked. Nothing was written: run this again.': 'O arquivo de imagem mudou depois de ser verificado. Nada foi gravado: execute o comando de novo.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'O arquivo de imagem mudou enquanto era gravado. A unidade fica sem um sistema válido: grave a imagem de novo.',
         'The image is larger than it says, or than the drive.': 'A imagem é maior do que diz ser, ou do que a unidade.',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'O instalador cria uma chave que pertence só a este PC. Ela fica no armazenamento do Hades e em mais nenhum lugar.',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Não foi possível criar a chave do Secure Boot ({0}). Nada foi gravado.',
@@ -10067,6 +10351,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Na primeira vez que o Hades arranca, aparece um ecrã azul. Escolha "Enroll MOK", "Continue", "Yes", escreva este código e escolha "Reboot". Só é pedido uma vez. Guarde o código até lá.',
         'The image does not fit on the drive.': 'A imagem não cabe na unidade.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'A imagem terminou após {0} bytes, e não {1}: não está inteira.',
+        'The image file changed after it was checked. Nothing was written: run this again.': 'O ficheiro de imagem mudou depois de ser verificado. Não foi gravado nada: execute o comando de novo.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'O ficheiro de imagem mudou enquanto era gravado. A unidade fica sem um sistema válido: grave a imagem de novo.',
         'The image is larger than it says, or than the drive.': 'A imagem é maior do que diz ser, ou do que a unidade.',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'O instalador cria uma chave que pertence só a este PC. Fica no armazenamento do Hades e em mais lado nenhum.',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Não foi possível criar a chave do Secure Boot ({0}). Não foi gravado nada.',
@@ -10304,6 +10590,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'De eerste keer dat Hades start, verschijnt er een blauw scherm. Kies “Enroll MOK”, “Continue”, “Yes”, typ deze code en kies “Reboot”. Het wordt maar één keer gevraagd. Bewaar de code tot dan.',
         'The image does not fit on the drive.': 'Het image past niet op het station.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Het image eindigde na {0} bytes, niet {1}: het is niet compleet.',
+        'The image file changed after it was checked. Nothing was written: run this again.': 'Het imagebestand is veranderd nadat het werd gecontroleerd. Er is niets geschreven: voer de opdracht opnieuw uit.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Het imagebestand is veranderd terwijl het werd geschreven. Het station blijft zonder geldig systeem: schrijf het image opnieuw.',
         'The image is larger than it says, or than the drive.': 'Het image is groter dan het zegt, of dan het station.',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'Het installatieprogramma maakt een sleutel die alleen bij deze pc hoort. Hij wordt bewaard in de Hades-opslag en nergens anders.',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'De sleutel voor Secure Boot kon niet worden gemaakt ({0}). Er is niets geschreven.',
@@ -10541,6 +10829,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Przy pierwszym uruchomieniu Hades pojawia się niebieski ekran. Wybierz „Enroll MOK”, „Continue”, „Yes”, wpisz ten kod i wybierz „Reboot”. Jest to wymagane tylko raz. Zachowaj kod do tego czasu.',
         'The image does not fit on the drive.': 'Obraz nie mieści się na napędzie.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Obraz skończył się po {0} bajtach, a nie {1}: nie jest kompletny.',
+        'The image file changed after it was checked. Nothing was written: run this again.': 'Plik obrazu zmienił się po sprawdzeniu. Nic nie zostało zapisane: uruchom polecenie ponownie.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Plik obrazu zmienił się podczas zapisywania. Na napędzie nie ma teraz prawidłowego systemu: zapisz obraz ponownie.',
         'The image is larger than it says, or than the drive.': 'Obraz jest większy, niż podaje, albo niż napęd.',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'Instalator tworzy klucz należący wyłącznie do tego komputera. Jest przechowywany w magazynie Hades i nigdzie indziej.',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Nie udało się utworzyć klucza Secure Boot ({0}). Nic nie zostało zapisane.',
@@ -10778,6 +11068,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'При первом запуске Hades появляется синий экран. Выберите «Enroll MOK», «Continue», «Yes», введите этот код и выберите «Reboot». Это спрашивается только один раз. Сохраните код до тех пор.',
         'The image does not fit on the drive.': 'Образ не помещается на накопитель.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Образ закончился после {0} байт, а не {1}: он неполный.',
+        'The image file changed after it was checked. Nothing was written: run this again.': 'Файл образа изменился после проверки. Ничего не записано: запустите команду снова.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Файл образа изменился во время записи. На накопителе не осталось рабочей системы: запишите образ снова.',
         'The image is larger than it says, or than the drive.': 'Образ больше, чем он сообщает, или чем накопитель.',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'Установщик создаёт ключ, принадлежащий только этому компьютеру. Он хранится в хранилище Hades и больше нигде.',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Не удалось создать ключ Secure Boot ({0}). Ничего не записано.',
@@ -11015,6 +11307,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades ilk kez başladığında mavi bir ekran görünür. “Enroll MOK”, “Continue”, “Yes” seçin, bu kodu yazın ve “Reboot” seçin. Yalnızca bir kez sorulur. Kodu o zamana kadar saklayın.',
         'The image does not fit on the drive.': 'Görüntü sürücüye sığmıyor.',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'Görüntü {1} değil, {0} bayttan sonra bitti: tam değil.',
+        'The image file changed after it was checked. Nothing was written: run this again.': 'Görüntü dosyası denetlendikten sonra değişti. Hiçbir şey yazılmadı: komutu yeniden çalıştırın.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': 'Görüntü dosyası yazılırken değişti. Sürücüde geçerli bir sistem kalmadı: görüntüyü yeniden yazın.',
         'The image is larger than it says, or than the drive.': 'Görüntü, bildirdiğinden veya sürücüden büyük.',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'Yükleyici yalnızca bu bilgisayara ait bir anahtar oluşturur. Hades deposunda saklanır, başka hiçbir yerde değil.',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Secure Boot anahtarı oluşturulamadı ({0}). Hiçbir şey yazılmadı.',
@@ -11252,6 +11546,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades 首次启动时会出现一个蓝色屏幕。请选择“Enroll MOK”、“Continue”、“Yes”，输入此代码，然后选择“Reboot”。只会询问一次。在此之前请保管好该代码。',
         'The image does not fit on the drive.': '镜像无法放入该驱动器。',
         'The image ended after {0} bytes, not {1}: it is not whole.': '镜像在 {0} 字节后就结束了，而不是 {1} 字节：它不完整。',
+        'The image file changed after it was checked. Nothing was written: run this again.': '镜像文件在检查后发生了变化。未写入任何内容：请重新运行该命令。',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': '镜像文件在写入过程中发生了变化。驱动器上已没有有效的系统：请重新写入镜像。',
         'The image is larger than it says, or than the drive.': '镜像比它声明的大小或驱动器的容量都大。',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': '安装程序会生成一个只属于这台电脑的密钥。它只保存在 Hades 存储中，别处都没有。',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': '无法生成 Secure Boot 的密钥（{0}）。未写入任何内容。',
@@ -11489,6 +11785,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades 第一次啟動時會出現藍色畫面。請選擇「Enroll MOK」、「Continue」、「Yes」，輸入此代碼，然後選擇「Reboot」。只會詢問一次。在此之前請保管好該代碼。',
         'The image does not fit on the drive.': '映像檔放不進該磁碟機。',
         'The image ended after {0} bytes, not {1}: it is not whole.': '映像檔在 {0} 位元組後就結束了，而不是 {1} 位元組：它不完整。',
+        'The image file changed after it was checked. Nothing was written: run this again.': '映像檔在檢查後發生了變動。未寫入任何內容：請重新執行該命令。',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': '映像檔在寫入過程中發生了變動。磁碟機上已沒有有效的系統：請重新寫入映像檔。',
         'The image is larger than it says, or than the drive.': '映像檔比它宣告的大小或磁碟機的容量都大。',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': '安裝程式會產生一個只屬於這台電腦的金鑰。它只保存在 Hades 儲存空間中，別處都沒有。',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': '無法產生 Secure Boot 的金鑰（{0}）。未寫入任何內容。',
@@ -11726,6 +12024,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades の初回起動時に青い画面が表示されます。「Enroll MOK」、「Continue」、「Yes」を選択し、このコードを入力して、「Reboot」を選択してください。求められるのは 1 回だけです。それまでコードを保管しておいてください。',
         'The image does not fit on the drive.': 'イメージがドライブに収まりません。',
         'The image ended after {0} bytes, not {1}: it is not whole.': 'イメージは {1} バイトではなく {0} バイトで終わっています。完全ではありません。',
+        'The image file changed after it was checked. Nothing was written: run this again.': '確認後にイメージファイルが変更されました。何も書き込まれていません。コマンドをもう一度実行してください。',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': '書き込み中にイメージファイルが変更されました。ドライブには有効なシステムがありません。イメージをもう一度書き込んでください。',
         'The image is larger than it says, or than the drive.': 'イメージが、申告されたサイズまたはドライブより大きくなっています。',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': 'インストーラーは、この PC だけのキーを作成します。キーは Hades のストレージにのみ保存され、他の場所には保存されません。',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Secure Boot のキーを作成できませんでした（{0}）。何も書き込まれていません。',
@@ -11963,6 +12263,8 @@ TEXTS = {
         'The first time Hades starts, a blue screen appears. Choose “Enroll MOK”, “Continue”, “Yes”, type this code and choose “Reboot”. It is asked only once. Keep the code until then.': 'Hades를 처음 시작하면 파란 화면이 나타납니다. “Enroll MOK”, “Continue”, “Yes”를 선택하고, 이 코드를 입력한 다음 “Reboot”를 선택하세요. 한 번만 묻습니다. 그때까지 코드를 보관하세요.',
         'The image does not fit on the drive.': '이미지가 드라이브에 들어가지 않습니다.',
         'The image ended after {0} bytes, not {1}: it is not whole.': '이미지가 {1}바이트가 아니라 {0}바이트 뒤에 끝났습니다. 완전하지 않습니다.',
+        'The image file changed after it was checked. Nothing was written: run this again.': '확인한 뒤에 이미지 파일이 변경되었습니다. 아무것도 쓰지 않았습니다. 명령을 다시 실행하세요.',
+        'The image file changed while it was being written. The drive is left without a valid system: write it again.': '쓰는 동안 이미지 파일이 변경되었습니다. 드라이브에 유효한 시스템이 남아 있지 않습니다. 이미지를 다시 쓰세요.',
         'The image is larger than it says, or than the drive.': '이미지가 선언된 크기나 드라이브보다 큽니다.',
         'The installer makes a key that belongs to this PC alone. It is kept in the Hades storage and nowhere else.': '설치 프로그램은 이 PC에만 속하는 키를 만듭니다. 이 키는 Hades 저장소에만 보관되며 다른 곳에는 없습니다.',
         'The key of Secure Boot could not be made ({0}). Nothing was written.': 'Secure Boot 키를 만들 수 없었습니다({0}). 아무것도 쓰지 않았습니다.',
