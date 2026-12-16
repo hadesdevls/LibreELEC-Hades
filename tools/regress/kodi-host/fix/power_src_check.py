@@ -5,8 +5,9 @@
 # quit, and why it did not: what a Standby of CEC makes it do, with the setting that says so and its value, in every
 # case of that setting (Ignore too), and where a Standby is left alone; every origin of a power action says itself at
 # INFO before it posts the action (the builtins of the power menus and keys, JSON-RPC, the idle timer); the shutdown
-# function says what it is set to; the message handler says the action carried out, and a refusal by PVR. Prints FAIL
-# lines and POWER-SRC PASSED or FAILED (n) last.
+# function says what it is set to; the message handler says the action carried out, and a refusal by PVR; and at a
+# wake, the screen saver and a display that Kodi turned off are taken off, and the timer of the screen saver starts
+# again from zero, before the player state is restored. Prints FAIL lines and POWER-SRC PASSED or FAILED (n) last.
 import os
 import re
 import sys
@@ -98,5 +99,20 @@ need(carried and pre.find('Power: carried out') > pre.find('msg = pMsg->param1')
 want = {'TMSG_POWERDOWN', 'TMSG_SHUTDOWN', 'TMSG_HIBERNATE', 'TMSG_SUSPEND', 'TMSG_RESTART', 'TMSG_RESET', 'TMSG_QUIT',
         'TMSG_RESTARTAPP'}
 need(told >= want, f'the message handler does not say every power action (not said: {sorted(want - told)})')
+
+# ---- a wake (Linux): the screen saver that was on at the sleep (the dimmer, black) and a display that Kodi turned off
+# taken off, as a key would, once the output is back; the timer of the screen saver, stopped at the sleep, started
+# again from zero (with a paused video it comes back after its time, never at once); all before the player state is
+# restored
+wake = body(read('xbmc/powermanagement/PowerManager.cpp'), 'void CPowerManager::OnWake(')
+other = re.search(r'#if defined\(TARGET_DARWIN_OSX\) \|\| defined\(TARGET_WINDOWS\)\n(?:.*\n)*?#else\n((?:.*\n)*?)#endif\n', wake)
+need(other is not None and
+     re.search(r'appPower->WakeUpScreenSaverAndDPMS\(\);\n\s*appPower->ResetScreenSaver\(\);', other.group(1)) is not None and
+     0 <= wake.find('winSystem->OnSystemWake();') < wake.find('appPower->WakeUpScreenSaverAndDPMS();') <
+     wake.find('RestorePlayerState();'),
+     'a wake on Linux does not take the screen saver and a display turned off by Kodi off and start the timer of the '
+     'screen saver again, once the output is back and before the player state is restored')
+need('m_screenSaverTimer.StartZero();' in body(pwr, 'void CApplicationPowerHandling::ResetScreenSaverTimer('),
+     'the timer of the screen saver does not start again from zero')
 print(f'POWER-SRC FAILED ({len(fails)})' if fails else 'POWER-SRC PASSED')
 sys.exit(1 if fails else 0)

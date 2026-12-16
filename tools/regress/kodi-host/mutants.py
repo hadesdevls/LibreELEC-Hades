@@ -399,6 +399,37 @@ MUTANTS = [
         '                         "system on (a recording, or one due soon)");\n', '')], {'power_src': 1}),
     m('power-reset-not-told', 'xbmc/application/ApplicationMessageHandling.cpp',
       [(' || msg == TMSG_RESET || ', ' || ')], {'power_src': 1}),
+    # (2.0) a wake on Linux that leaves the screen saver on (the dimmer stays), or the timer of the screen saver stopped,
+    # or started again where it was
+    m('power-wake-screensaver-left', 'xbmc/powermanagement/PowerManager.cpp',
+      [('  appPower->WakeUpScreenSaverAndDPMS();\n', '')], {'power_src': 1}),
+    m('power-wake-timer-stopped', 'xbmc/powermanagement/PowerManager.cpp',
+      [('  appPower->WakeUpScreenSaverAndDPMS();\n  appPower->ResetScreenSaver();\n#endif\n',
+        '  appPower->WakeUpScreenSaverAndDPMS();\n#endif\n')], {'power_src': 1}),
+    m('power-wake-timer-not-zero', 'xbmc/application/ApplicationPowerHandling.cpp',
+      [('  m_screenSaverTimer.StartZero();\n', '  m_screenSaverTimer.Start();\n')], {'power_src': 1}),
+    # (2.0) an immutable DRM property told by its type (never true), and the plane under an immutable one taken as
+    # moved where it did not go down
+    m('drm-immutable-as-type', 'xbmc/windowing/gbm/drm/DRMObject.cpp',
+      [('  return (property->get()->flags & DRM_MODE_PROP_IMMUTABLE) != 0;\n',
+        '  return static_cast<bool>(drm_property_type_is(property->get(), DRM_MODE_PROP_IMMUTABLE));\n')],
+      {'drmimmutable': 3}),
+    m('drm-move-down-unchecked', 'xbmc/windowing/gbm/drm/DRMPlane.cpp',
+      [('    if (other->SetProperty("zpos", other_zpos_min))\n', '    other->SetProperty("zpos", other_zpos_min);\n    if (true)\n')],
+      {'drmimmutable': 1}),
+    # (2.0) the VA-API decoder kept for a sequence of another depth or chroma: Reuse() without the check, the depth by
+    # the hints, no chroma, the kind not kept at Open()
+    m('vaapi-reuse-any-depth', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp',
+      [('  if (const VAAPI::SurfaceKind kind = VAAPI::StreamSurfaceKind(*avctx); kind != m_streamKind)\n',
+        '  if (const VAAPI::SurfaceKind kind = VAAPI::StreamSurfaceKind(*avctx); false && kind != m_streamKind)\n')],
+      {'vaapireuse': 1}),
+    m('vaapi-kind-by-hints', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPIStreamFormat.h',
+      [('  kind.depth = StreamBitDepth(avctx);\n', '  kind.depth = avctx.bits_per_raw_sample;\n')], {'vaapireuse': 4}),
+    m('vaapi-kind-no-chroma', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPIStreamFormat.h',
+      [('    kind.chromaWidth = stream->log2_chroma_w;\n    kind.chromaHeight = stream->log2_chroma_h;\n', '')],
+      {'vaapireuse': 4}),
+    m('vaapi-kind-not-kept-at-open', 'xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp',
+      [('  m_streamKind = VAAPI::StreamSurfaceKind(*avctx);\n', '')], {'vaapireuse': 1}),
     m('cecline-nack-dead', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  if (status & (TX_OK | TX_NACK))', '  if (status & TX_OK)')], {'cecline': 1}),
     m('cecline-one-is-enough', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  return deadInRow >= DEAD_IN_ROW;', '  return deadInRow >= 1;')], {'cecline': 5}),
     # (Hades 1.2) one poll a look, as before: libCEC was asked to open the line between two polls without a result
