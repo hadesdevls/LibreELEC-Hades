@@ -60,9 +60,12 @@ VP = read('xbmc/cores/VideoPlayer/VideoPlayer.cpp')
 
 # ---- the player: when the film is named, when its records are taken, when they are kept
 prepare = body(VP, r'^void CVideoPlayer::Prepare\(\)')
+# (2.0: the key is named once, and the picture profile chosen by hand for the film is looked for by it too,
+# profiles/chosen_src.py)
 check('named-before-the-dv-memory',
       order(prepare, 'm_film.identity = KODI::FILMMEMORY::IdentityOfItem(m_item, why);',
-            'DVBRIDGE::FileOpened(m_film.identity ? KODI::FILMMEMORY::OutputMemoryKey(*m_film.identity)'),
+            'const std::string keptBy = m_film.identity ? KODI::FILMMEMORY::OutputMemoryKey(*m_film.identity)',
+            'DVBRIDGE::FileOpened(keptBy);'),
       'the output of Dolby Vision chosen for the film is not looked for by its ids (or before they are known)')
 check('path-settings-signalled',
       prepare is not None and re.search(r'cb->RequestVideoSettings\(fileItem\);\s*settingsLoaded->Set\(\);', prepare) is not None,
