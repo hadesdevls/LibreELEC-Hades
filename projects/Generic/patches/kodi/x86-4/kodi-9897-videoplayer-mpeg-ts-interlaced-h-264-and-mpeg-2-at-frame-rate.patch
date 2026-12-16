@@ -1,41 +1,41 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 11:08:27 +0000
-Subject: [PATCH] [Hades][VideoPlayer] Interlaced H.264 and MPEG-2 of a
- transport stream open at their frame rate, not twice it
+Subject: [PATCH] [Hades][VideoPlayer] MPEG-TS: interlaced H.264 and MPEG-2 at
+ frame rate
 
-A file of MPEG-TS played on its own without HD audio is analysed for half
-a second and opened again (CDVDDemuxFFmpeg::Open()). The streams of the
-second opening are built before FFmpeg has read anything of them: FFmpeg's
-own codec context of a stream has no frame rate yet, so
-av_guess_frame_rate() gives r_frame_rate, which for H.264 and MPEG-2 video
-can be the rate of the fields, twice the frame rate. The player took it for
-the frame rate and doubled it for an interlaced stream as it chose the
-display mode, and the renderer keeps a mode at twice the rate it is then
-configured with: an H.264 1080i25 transport stream played at 100 Hz, and
-MPEG-2 480i at 29.97 in a transport stream at 119.88 Hz, for the whole
-file, where the same MPEG-2 video in its program stream or in Matroska
-plays at 59.94 Hz.
+A file of MPEG-TS played on its own without HD audio is analysed for
+half a second and opened again (CDVDDemuxFFmpeg::Open()). The streams of
+the second opening are built before FFmpeg has read anything of them:
+FFmpeg's own codec context of a stream has no frame rate yet, so
+av_guess_frame_rate() gives r_frame_rate, which for H.264 and MPEG-2
+video can be the rate of the fields, twice the frame rate. The player
+took it for the frame rate and doubled it for an interlaced stream as it
+chose the display mode, and the renderer keeps a mode at twice the rate
+it is then configured with: an H.264 1080i25 transport stream played at
+100 Hz, and MPEG-2 480i at 29.97 in a transport stream at 119.88 Hz, for
+the whole file, where the same MPEG-2 video in its program stream or in
+Matroska plays at 59.94 Hz.
 
 Now the second opening puts back the rate that the header of an H.264 or
 MPEG-2 stream declares, as it already did for VC-1, and an interlaced
 H.264 or MPEG-2 stream of a file of MPEG-TS that is not a Blu-ray, whose
 rate from FFmpeg is exactly twice the declared one and whose average is
 either not known or the declared one, takes the declared rate: the one
-FFmpeg gives once it has read the header. The rule is the one VC-1 already
-had (BlurayVc1Rate.h), and VC-1 is looked at as before. A progressive
-stream, a disc, another container and another codec are as before. Said in
-the log when it is taken.
+FFmpeg gives once it has read the header. The rule is the one VC-1
+already had (BlurayVc1Rate.h), and VC-1 is looked at as before. A
+progressive stream, a disc, another container and another codec are as
+before. Said in the log when it is taken.
 
 Checked with Hades' FFmpeg 9.1 built for the host, eleven files read as
 CDVDDemuxFFmpeg reads them and played through the player's choice of the
-mode, with the rule before and with this one: the H.264 1080i25 transport
-stream now asks for 50 Hz and stays there (100 Hz before), the MPEG-2
-480i29.97 transport stream asks for 59.94 Hz (119.88 Hz before); the same
-MPEG-2 stream in its program stream and in Matroska, three more transport
-streams (two of interlaced MPEG-2, one of progressive H.264), two H.264
-elementary streams of the conformance suite, another H.264 elementary
-stream and an MP4 give the same streams and rates as before.
+mode, with the rule before and with this one: the H.264 1080i25
+transport stream now asks for 50 Hz and stays there (100 Hz before), the
+MPEG-2 480i29.97 transport stream asks for 59.94 Hz (119.88 Hz before);
+the same MPEG-2 stream in its program stream and in Matroska, three more
+transport streams (two of interlaced MPEG-2, one of progressive H.264),
+two H.264 elementary streams of the conformance suite, another H.264
+elementary stream and an MP4 give the same streams and rates as before.
 ---
  .../VideoPlayer/DVDDemuxers/BlurayVc1Rate.h   | 46 +++++++++++++-
  .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 60 ++++++++++++++-----
@@ -113,10 +113,10 @@ index 6fd922d92eb0337755432a92f602b30b601aae08..6fef12aa4ff9fa333b26851078c088cc
  {
    // (a rate the header does not declare is the playlist's rate of no stream: SameRate() is false)
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
-index aa011ef7448abd7c4999fe3fafffd3e553abefb5..e65bce19f1ff3dcdb24a855266fa60fd174682f1 100644
+index 2ae41ce438b4d77ce64c23f1c5efc9a59aba6d11..4c4ec67048959fe6edb25d7781d95ca8303a931a 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
-@@ -129,6 +129,22 @@ bool AttachmentIsFont(const AVDictionaryEntry* dict)
+@@ -130,6 +130,22 @@ bool AttachmentIsFont(const AVDictionaryEntry* dict)
    }
    return false;
  }
@@ -139,7 +139,7 @@ index aa011ef7448abd7c4999fe3fafffd3e553abefb5..e65bce19f1ff3dcdb24a855266fa60fd
  } // namespace
  
  std::string CDemuxStreamAudioFFmpeg::GetStreamName()
-@@ -4340,10 +4356,11 @@ void CDVDDemuxFFmpeg::RestoreProbedStreamParameters()
+@@ -4356,10 +4372,11 @@ void CDVDDemuxFFmpeg::RestoreProbedStreamParameters()
          cur->color_space = probed->color_space;
        if (cur->chroma_location == AVCHROMA_LOC_UNSPECIFIED)
          cur->chroma_location = probed->chroma_location;
@@ -155,7 +155,7 @@ index aa011ef7448abd7c4999fe3fafffd3e553abefb5..e65bce19f1ff3dcdb24a855266fa60fd
          cur->framerate = probed->framerate;
  
        if (st->r_frame_rate.num == 0 || st->r_frame_rate.den == 0)
-@@ -4479,27 +4496,38 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+@@ -4495,27 +4512,38 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
          // Hades: a VC-1 stream whose rate FFmpeg gives as its field rate, because its analysis stopped
          // before the third picture or, in a file opened again, its codec context has not read the
          // header yet (BlurayVc1Rate.h): the rate its sequence header declares, where the disc's
@@ -202,7 +202,7 @@ index aa011ef7448abd7c4999fe3fafffd3e553abefb5..e65bce19f1ff3dcdb24a855266fa60fd
            }
            if (by && KODI::BLURAYVC1::IsFieldRate(
                          {frameRate.num, frameRate.den},
-@@ -4508,9 +4536,13 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
+@@ -4524,9 +4552,13 @@ CDemuxStream* CDVDDemuxFFmpeg::AddStream(int streamIdx)
            {
              CLog::Log(
                  LOGINFO,

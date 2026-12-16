@@ -2,49 +2,52 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 09:07:28 +0000
 Subject: [PATCH] [Hades][VideoRenderers] GLES: copy a picture shown again
- instead of scaling it again
 
-With a high quality scaler (Lanczos, Spline36, the cubics: the two passes of
-RQ_MULTIPASS), Kodi's GLES renderer converts a picture to RGB at its own size
-and then scales it into the window with a convolution of up to 6x6 samples for
-each pixel of the window. Where the display's refresh rate is a multiple of the
-video's frame rate, or the video is paused, the same picture is shown again and
-again: 25 fps at 50 Hz shows each picture twice, 24 fps at 60 Hz two and three
-times. Each showing ran both passes again and drew the same pixels.
+With a high quality scaler (Lanczos, Spline36, the cubics: the two
+passes of RQ_MULTIPASS), Kodi's GLES renderer converts a picture to RGB
+at its own size and then scales it into the window with a convolution of
+up to 6x6 samples for each pixel of the window. Where the display's
+refresh rate is a multiple of the video's frame rate, or the video is
+paused, the same picture is shown again and again: 25 fps at 50 Hz shows
+each picture twice, 24 fps at 60 Hz two and three times. Each showing
+ran both passes again and drew the same pixels.
 
-Now what the second pass drew is kept, where the picture is likely to be shown
-again, in a renderbuffer of the window's format, and a showing of the same
-picture with nothing changed puts it back with glBlitFramebuffer() at the same
-place, one pixel to one. The subtitles, the OSD and the GUI are drawn over it
-every frame, as before.
+Now what the second pass drew is kept, where the picture is likely to be
+shown again, in a renderbuffer of the window's format, and a showing of
+the same picture with nothing changed puts it back with
+glBlitFramebuffer() at the same place, one pixel to one. The subtitles,
+the OSD and the GUI are drawn over it every frame, as before.
 
 It is copied only where the copy is the same bytes as drawing it again:
-- the same picture (each one that the renderer is given counts anew), whole
-  (not a field), in 2D, opaque;
+- the same picture (each one that the renderer is given counts anew),
+  whole (not a field), in 2D, opaque;
 - drawn with the same inputs: the part of the picture shown, the colour
-  settings, the shaders and the scaler, the chroma filter, the range, the tone
-  mapping and the 3D LUT of the display;
-- into the window, of 8 or 10 bits a channel and one sample a pixel, at a place
-  whose edges do not pass near the centre of a pixel (Kodi's dither is ordered
-  by the place of the pixel: drawn again there, it gives the same bytes).
-Anything else is drawn as before. A copy that fails (a GL error, its objects
-gone) is not used again until the renderer is set up again, and what was kept
-is forgotten where the buffers, the scaler, the shaders or the renderer are set
-up again. A copy is put back only where the framebuffer of the first pass still
-has that picture, which a capture of the video at its own size reads. The GPU
-time that the step-down of the chroma measures, and the refreshes that it
-counts, are those of the pictures drawn, not of the copies. The first time a
-picture is copied, kodi.log says so.
+  settings, the shaders and the scaler, the chroma filter, the range,
+  the tone mapping and the 3D LUT of the display;
+- into the window, of 8 or 10 bits a channel and one sample a pixel, at
+  a place whose edges do not pass near the centre of a pixel (Kodi's
+  dither is ordered by the place of the pixel: drawn again there, it
+  gives the same bytes).
+Anything else is drawn as before. A copy that fails (a GL error, its
+objects gone) is not used again until the renderer is set up again, and
+what was kept is forgotten where the buffers, the scaler, the shaders or
+the renderer are set up again. A copy is put back only where the
+framebuffer of the first pass still has that picture, which a capture of
+the video at its own size reads. The GPU time that the step-down of the
+chroma measures, and the refreshes that it counts, are those of the
+pictures drawn, not of the copies. The first time a picture is copied,
+kodi.log says so.
 
-Checked on Mesa's software OpenGL ES 3, with the scaler, kernel and dither of
-this tree: each presentation of 25 fps at 50 Hz, 24 fps at 60 Hz, 50 fps at
-50 Hz, a pause and a late picture, after a change of the colour settings, of
-the zoom, of the crop and of the window's format, at a place between pixels and
-in a viewport away from the window's corner, into three framebuffers in turn
-and into the window's own, of 8 and of 10 bits, is byte for byte the same as
-drawing it again. There, 1920x1080 scaled to 3840x2160 with Lanczos3 takes
-about a third less time a presentation at 25 fps and 50 Hz and about two thirds
-less in a pause; 50 fps at 50 Hz copies nothing and takes the same time.
+Checked on Mesa's software OpenGL ES 3, with the scaler, kernel and
+dither of this tree: each presentation of 25 fps at 50 Hz, 24 fps at 60
+Hz, 50 fps at 50 Hz, a pause and a late picture, after a change of the
+colour settings, of the zoom, of the crop and of the window's format, at
+a place between pixels and in a viewport away from the window's corner,
+into three framebuffers in turn and into the window's own, of 8 and of
+10 bits, is byte for byte the same as drawing it again. There, 1920x1080
+scaled to 3840x2160 with Lanczos3 takes about a third less time a
+presentation at 25 fps and 50 Hz and about two thirds less in a pause;
+50 fps at 50 Hz copies nothing and takes the same time.
 
 The case was raised in Kodi pull request #31085 by CroqueMr. This
 implementation is written from Kodi's renderer and the OpenGL ES 3.0
@@ -58,10 +61,10 @@ specification; no code was taken from that pull request.
  create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/RepeatedPictureGLES.h
 
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
-index 98b5eab68194613467cbffc8365d3b4c6359194b..fd6919ac7365c2835f78dbd3f5b2e756f9cbe423 100644
+index 09d795aa553787bddb907d41c8c4d6c9486a1789..831d2aa7c54ad7b54256580d8a97630cc3d0e693 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
-@@ -65,6 +65,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES AND ("android" IN_LIST CORE_PLATFORM_NAME_LC
+@@ -67,6 +67,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES AND ("android" IN_LIST CORE_PLATFORM_NAME_LC
                        SubtitleBarsGLES.cpp)
    list(APPEND HEADERS LinuxRendererGLES.h
                        OverlayRendererGLES.cpp
@@ -70,10 +73,10 @@ index 98b5eab68194613467cbffc8365d3b4c6359194b..fd6919ac7365c2835f78dbd3f5b2e756
  endif()
  
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314068ede12 100644
+index 5075910f163054a5c178154f664fba1e9d3b1c1d..e90df1db94b254eb37f47b562afcaa55f7580df2 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
-@@ -2083,6 +2083,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
+@@ -2122,6 +2122,7 @@ void CLinuxRendererGLES::AddVideoPicture(const VideoPicture &picture, int index)
    buf.videoBuffer = picture.videoBuffer;
    buf.videoBuffer->Acquire();
    buf.loaded = false;
@@ -81,7 +84,7 @@ index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314
    buf.doviMetadata = picture.doviMetadata;
  #ifdef HAVE_DVBRIDGE
    buf.doviEnhancement = picture.doviEnhancement;
-@@ -2315,6 +2316,9 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
+@@ -2354,6 +2355,9 @@ bool CLinuxRendererGLES::Flush(bool saveBuffers)
  
    glFinish();
    m_fbo.fbo.Cleanup();
@@ -91,7 +94,7 @@ index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314
  
    return saveBuffers;
  }
-@@ -2664,6 +2668,8 @@ void CLinuxRendererGLES::UpdateVideoFilter()
+@@ -2705,6 +2709,8 @@ void CLinuxRendererGLES::UpdateVideoFilter()
    }
  
    m_fbo.fbo.Cleanup();
@@ -100,7 +103,7 @@ index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314
  
    VerifyGLState();
  
-@@ -2871,6 +2877,8 @@ void CLinuxRendererGLES::UpdateVideoFilter()
+@@ -2925,6 +2931,8 @@ void CLinuxRendererGLES::UpdateVideoFilter()
  void CLinuxRendererGLES::LoadShaders(int field)
  {
    m_reloadShaders = false;
@@ -109,7 +112,7 @@ index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314
  
    if (!LoadShadersHook())
    {
-@@ -3173,6 +3181,10 @@ void CLinuxRendererGLES::UnInit()
+@@ -3243,6 +3251,10 @@ void CLinuxRendererGLES::UnInit()
  
    // cleanup framebuffer object if it was in use
    m_fbo.fbo.Cleanup();
@@ -120,7 +123,7 @@ index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314
    m_bValidated = false;
    m_bConfigured = false;
  }
-@@ -3411,11 +3423,28 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -3485,11 +3497,28 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
      Lut3dTake();
  #endif
      UpdateVideoFilter();
@@ -152,7 +155,7 @@ index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314
      if (chromaTimed)
        ChromaTimerMark(true);
      switch(m_renderQuality)
-@@ -3429,9 +3458,19 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -3503,9 +3532,19 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
      }
      case RQ_MULTIPASS:
      {
@@ -172,7 +175,7 @@ index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314
        break;
      }
      default:
-@@ -3448,10 +3487,19 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
+@@ -3522,10 +3561,19 @@ bool CLinuxRendererGLES::Render(unsigned int flags, int index)
      }
      if (chromaTimed)
        ChromaTimerMark(false);
@@ -193,7 +196,7 @@ index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314
          m_pYUVProgShader->ChromaFilter() == m_chroma.Current())
        if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(
                CServiceBroker::GetWinSystem()))
-@@ -3582,6 +3630,74 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
+@@ -3651,6 +3699,74 @@ void CLinuxRendererGLES::RenderSinglePass(int index, int field)
    VerifyGLState();
  }
  
@@ -269,7 +272,7 @@ index 7d60185cae580391290951d18f381b03cc69a15d..0ec5d879f67740d6436287c6e74e1314
  {
    CPictureBuffer &buf = m_buffers[index];
 diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
-index b617b21dba14a28ebc5f71d960474d0709741a49..d37cd0a5021e36822957c4935ce49366b9866e3a 100644
+index 990f54824a6c2b827453b8078890cbe79e6ae65a..73efa1f21222161607ef9b2134699b3ed9c9798e 100644
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
 @@ -25,6 +25,7 @@
@@ -280,7 +283,7 @@ index b617b21dba14a28ebc5f71d960474d0709741a49..d37cd0a5021e36822957c4935ce49366
  #include "VideoShaders/Lut3dGLES.h"
  #include "windowing/GraphicContext.h"
  
-@@ -175,6 +176,9 @@ protected:
+@@ -180,6 +181,9 @@ protected:
    // renderers
    void RenderToFBO(int index, int field);
    void RenderFromFBO();
@@ -290,7 +293,7 @@ index b617b21dba14a28ebc5f71d960474d0709741a49..d37cd0a5021e36822957c4935ce49366
    void RenderSinglePass(int index, int field); // single pass glsl renderer
  
    // hooks for HwDec rendering
-@@ -480,6 +484,17 @@ protected:
+@@ -499,6 +503,17 @@ protected:
    //! the last picture was drawn another way, or not drawn (CaptureVideoOwnSize())
    int m_ownDrawn{-1};
    bool m_ownDrawnMultiPass{false};
@@ -308,7 +311,7 @@ index b617b21dba14a28ebc5f71d960474d0709741a49..d37cd0a5021e36822957c4935ce49366
    int m_NumYUVBuffers{0};
  
    bool m_bConfigured{false};
-@@ -528,6 +543,8 @@ protected:
+@@ -547,6 +562,8 @@ protected:
  
      CVideoBuffer *videoBuffer{nullptr};
      bool loaded{false};
