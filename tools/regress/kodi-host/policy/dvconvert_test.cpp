@@ -108,6 +108,23 @@ int main()
           "without its metadata)",
           DVBRIDGE::RpuRepeated(true, false) && !DVBRIDGE::RpuRepeated(true, true) &&
               !DVBRIDGE::RpuRepeated(false, false) && !DVBRIDGE::RpuRepeated(false, true));
+    // (2.0: an RPU of another type than 2, which FFmpeg's parser passes over with success and the metadata of the
+    // RPU it read before, counted as the picture's own: a stream of them kept the metadata of one scene for ever)
+    const uint8_t type2[] = {25, 0x08, 0x09, 0x00};        // prefix 25, rpu_type 2, rpu_format 0x009 (the start of
+                                                           // the RPUs of a real stream)
+    const uint8_t type2High[] = {25, 0x0b, 0xff};          // type 2 with the top bits of rpu_format set
+    const uint8_t type3[] = {25, 0x0c, 0x09, 0x00};        // type 3
+    const uint8_t type0[] = {25, 0x00, 0x09, 0x00};        // type 0
+    const uint8_t type63[] = {25, 0xfc, 0x09, 0x00};       // type 63
+    const uint8_t noPrefix[] = {0x19 + 1, 0x08, 0x09};     // another prefix
+    Check("an RPU as coded that FFmpeg read is of type 2, after the prefix 25 of an RPU in a NAL unit; one of another "
+          "type, or too short to tell, is one it did not read: its picture counts as one without its own RPU",
+          DVBRIDGE::CodedRpuRead(type2, sizeof type2) && DVBRIDGE::CodedRpuRead(type2High, sizeof type2High) &&
+              !DVBRIDGE::CodedRpuRead(type3, sizeof type3) && !DVBRIDGE::CodedRpuRead(type0, sizeof type0) &&
+              !DVBRIDGE::CodedRpuRead(type63, sizeof type63) && !DVBRIDGE::CodedRpuRead(noPrefix, sizeof noPrefix) &&
+              !DVBRIDGE::CodedRpuRead(type2, 1) && !DVBRIDGE::CodedRpuRead(nullptr, 4) &&
+              DVBRIDGE::RpuRepeated(true, DVBRIDGE::CodedRpuRead(type3, sizeof type3)) &&
+              !DVBRIDGE::RpuRepeated(true, DVBRIDGE::CodedRpuRead(type2, sizeof type2)));
   }
 
   // ---- where the picture goes: the rectangles are Kodi's (source part, place in the window; top left origin)
