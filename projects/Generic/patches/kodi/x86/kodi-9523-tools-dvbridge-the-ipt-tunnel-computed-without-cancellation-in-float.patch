@@ -1,28 +1,29 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Tue, 3 Nov 2026 20:40:06 +0000
+Date: Wed, 16 Dec 2026 00:08:30 +0000
 Subject: [PATCH] tools/dvbridge: the IPT tunnel computed without cancellation
  in float
 
-Pass 9 of the packer converts each pixel of the composer's YCbCr picture to
-IPT-PQ-c2 in a shader, in single precision. Written as SMPTE ST 2084
-writes its curves, float lost most of what it computed in two places: the
-EOTF's c2 - c3 N^(1/m2), a difference of numbers close to each other above
-a few cd/m2, and the OETF's (c1 + c2 t) / (1 + c3 t), a number close to 1
-raised to m2 = 78.84, which makes the relative error of its float 79 times
-larger. P and T, sums of L', M' and S' with coefficients up to 4.9 of
-opposite signs, took the most of it. Against the same chain in double
-precision (the oracle of the 1.0 RC5 transport bench), on 14 pictures of a
-profile 7 FEL stream drawn by the bridge on Mesa's software OpenGL ES
-(zink on lavapipe): 0.575 % of the I, 3.618 % of the P and 0.966 % of the
-T were one code off, and up to 6.7 % of the P of a picture at the samples
-where the composer's own chroma is (the co-sited ones).
+Pass 9 of the packer converts each pixel of the composer's YCbCr picture
+to IPT-PQ-c2 in a shader, in single precision. Written as SMPTE ST 2084
+writes its curves, float lost most of what it computed in two places:
+the EOTF's c2 - c3 N^(1/m2), a difference of numbers close to each other
+above a few cd/m2, and the OETF's (c1 + c2 t) / (1 + c3 t), a number
+close to 1 raised to m2 = 78.84, which makes the relative error of its
+float 79 times larger. P and T, sums of L', M' and S' with coefficients
+up to 4.9 of opposite signs, took the most of it. Against the same chain
+in double precision (the oracle of the 1.0 RC5 transport bench), on 14
+pictures of a profile 7 FEL stream drawn by the bridge on Mesa's
+software OpenGL ES (zink on lavapipe): 0.575 % of the I, 3.618 % of the
+P and 0.966 % of the T were one code off, and up to 6.7 % of the P of a
+picture at the samples where the composer's own chroma is (the co-sited
+ones).
 
 Now:
 - the EOTF as libplacebo-9942 writes it, with q = 1 - N^(1/m2) =
   -expm1(ln(N) / m2) by its series;
-- the OETF as exp(m2 log1p(-w)), w = k (1 - t) / (1 + c3 t), t = l^m1 and
-  k = 1 - c1 = c2 - c3;
+- the OETF as exp(m2 log1p(-w)), w = k (1 - t) / (1 + c3 t), t = l^m1
+  and k = 1 - c1 = c2 - c3;
 - P and T from L' - M' and S' - M' (the rows of the inverse of YCCtoRGB
   that give them sum to 0, as its first column is 1), each made with the
   precision of L - M and S - M: through log(L / M), t_L - t_M, w_M - w_L

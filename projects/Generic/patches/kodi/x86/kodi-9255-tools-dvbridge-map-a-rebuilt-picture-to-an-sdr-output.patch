@@ -1,42 +1,46 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Tue, 20 Oct 2026 21:00:42 +0000
+Date: Wed, 16 Dec 2026 00:04:07 +0000
 Subject: [PATCH] tools/dvbridge: map a rebuilt picture to an SDR output
 
 The mapping of a reconstructed Dolby Vision picture to a display (the
-projector mode) wrote it in the PQ signal of HDR10 only. A stream whose base
-layer is no picture by itself (profile 5, in IPTPQc2) has nothing else to show
-on an output that takes no HDR10: there Kodi shows that base layer as a YCbCr
-picture, in green and purple.
+projector mode) wrote it in the PQ signal of HDR10 only. A stream whose
+base layer is no picture by itself (profile 5, in IPTPQc2) has nothing
+else to show on an output that takes no HDR10: there Kodi shows that
+base layer as a YCbCr picture, in green and purple.
 
-struct dvbridge_hdr10_mapping gets a target: HDR10 (0, what every caller that
-does not set it gets) or SDR. dvbridge_sdr_mapping() makes the SDR one: the
-picture goes to what every SDR picture of Kodi's is, BT.709 primaries and the
-BT.1886 EOTF of a reference display (black at zero, so a pure 2.4 power), with
-its white at 203 cd/m2 of the source (the reference white of ITU-R BT.2408,
-libplacebo's PL_COLOR_SDR_WHITE), by the curve and the gamut mapping of the
-mapping to a display: BT.2390, guided by each scene's level 1 metadata, and the
-perceptual gamut mapping into BT.709. Such a mapping is valid in BT.709 only.
-The picture is held within [0, 1]: the peak hook of an HDR10 display does not
-apply, the peak of an SDR signal being 1.0. An SDR output is told no HDR10
-metadata (dvbridge_hdr10_static_mapped() refuses it). The picture is drawn into
-the two textures of the conversion to HDR10, as an HDR10 one is.
+struct dvbridge_hdr10_mapping gets a target: HDR10 (0, what every caller
+that does not set it gets) or SDR. dvbridge_sdr_mapping() makes the SDR
+one: the picture goes to what every SDR picture of Kodi's is, BT.709
+primaries and the BT.1886 EOTF of a reference display (black at zero, so
+a pure 2.4 power), with its white at 203 cd/m2 of the source (the
+reference white of ITU-R BT.2408, libplacebo's PL_COLOR_SDR_WHITE), by
+the curve and the gamut mapping of the mapping to a display: BT.2390,
+guided by each scene's level 1 metadata, and the perceptual gamut
+mapping into BT.709. Such a mapping is valid in BT.709 only. The picture
+is held within [0, 1]: the peak hook of an HDR10 display does not apply,
+the peak of an SDR signal being 1.0. An SDR output is told no HDR10
+metadata (dvbridge_hdr10_static_mapped() refuses it). The picture is
+drawn into the two textures of the conversion to HDR10, as an HDR10 one
+is.
 
-Measured on the software OpenGL ES (zink on lavapipe) with a real profile 5 RPU
-(the test asset source_p5_to_p8_001_end_crc32.bin of dovi_tool, parsed by
-FFmpeg's own RPU parser: eight polynomial luma pieces, linear chroma, the IPT
-matrices of profile 5) and profile 5 base layers made from a test chart (a
-neutral ramp, the ColorChecker at 203 and at 1015 cd/m2, the hues of BT.2020's
-edge up to 1000 cd/m2) and from two pictures of the FEL test stream, against a
-reference in double precision: a reconstruction by the composition of ETSI GS
-CCM 001, then libplacebo's colour mapping written out on the processor pixel by
-pixel with its exact curve and gamut mapping. Delta E ITP (ITU-R BT.2124) on an
-SDR display of 100 cd/m2: median 0.03 to 0.11, 99.9 % 0.41 to 1.27, at most
-2.2, in the most saturated colours at the edge of BT.2020 at hundreds of cd/m2
-(libplacebo's 48x32x256 gamut table, read with linear interpolation: a table of
-96x64x512 brings the most to 1.1). In 8-bit codes, 1.1 % (stream) to 10.7 %
-(chart) of the values one code off the reference. With the mapping off, and
-with an HDR10 mapping, the bridge gives the same bytes as before.
+Measured on the software OpenGL ES (zink on lavapipe) with a real
+profile 5 RPU (the test asset source_p5_to_p8_001_end_crc32.bin of
+dovi_tool, parsed by FFmpeg's own RPU parser: eight polynomial luma
+pieces, linear chroma, the IPT matrices of profile 5) and profile 5 base
+layers made from a test chart (a neutral ramp, the ColorChecker at 203
+and at 1015 cd/m2, the hues of BT.2020's edge up to 1000 cd/m2) and from
+two pictures of the FEL test stream, against a reference in double
+precision: a reconstruction by the composition of ETSI GS CCM 001, then
+libplacebo's colour mapping written out on the processor pixel by pixel
+with its exact curve and gamut mapping. Delta E ITP (ITU-R BT.2124) on
+an SDR display of 100 cd/m2: median 0.03 to 0.11, 99.9 % 0.41 to 1.27,
+at most 2.2, in the most saturated colours at the edge of BT.2020 at
+hundreds of cd/m2 (libplacebo's 48x32x256 gamut table, read with linear
+interpolation: a table of 96x64x512 brings the most to 1.1). In 8-bit
+codes, 1.1 % (stream) to 10.7 % (chart) of the values one code off the
+reference. With the mapping off, and with an HDR10 mapping, the bridge
+gives the same bytes as before.
 ---
  tools/dvbridge/dvbridge_placebo.c | 30 +++++++++++++++++++++++++++++-
  tools/dvbridge/dvbridge_placebo.h | 30 ++++++++++++++++++++++++++----

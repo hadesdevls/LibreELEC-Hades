@@ -1,16 +1,16 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 02:14:54 +0000
+Date: Wed, 16 Dec 2026 00:21:53 +0000
 Subject: [PATCH] [pvr] Settings callbacks are held while they are called
 
 CPVRSettings copied its callbacks and called them without a lock, and
-CPVRChannelGroupSettings kept its channel groups in a set without one: the
-groups that client updates make and drop on the PVR threads changed that
-set while a change of a setting went through it on another thread, and a
-group, the group settings or a CPVRSettings could be destroyed under a
-call. Waiting in the destructors would block: CPVRManager::Clear()
-destroys the groups with its lock held, and a group's callback takes it
-(Persist() asks for the database).
+CPVRChannelGroupSettings kept its channel groups in a set without one:
+the groups that client updates make and drop on the PVR threads changed
+that set while a change of a setting went through it on another thread,
+and a group, the group settings or a CPVRSettings could be destroyed
+under a call. Waiting in the destructors would block:
+CPVRManager::Clear() destroys the groups with its lock held, and a
+group's callback takes it (Persist() asks for the database).
 
 Callbacks are now kept as weak references and held by the call that
 reaches them, so they can go at any time, on any thread, with any lock
@@ -19,9 +19,9 @@ CPVRChannelGroup::Create(), CPVRChannelGroups::Create() and
 CPVRChannelGroupSettings::Create(); every group of the tree is made with
 the first. A CPVRSettings waits, when it is destroyed, for a change that
 another thread is passing on to it; that call holds no callback then and
-takes only its own lock. The count of CPVRSettings instances, which makes
-and removes the settings fillers and conditions of PVR, has a lock, and
-the three values of the group settings are atomic.
+takes only its own lock. The count of CPVRSettings instances, which
+makes and removes the settings fillers and conditions of PVR, has a
+lock, and the three values of the group settings are atomic.
 ---
  xbmc/pvr/channels/PVRChannelGroup.cpp         |  5 +-
  xbmc/pvr/channels/PVRChannelGroup.h           | 18 ++++-

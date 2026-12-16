@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Tue, 20 Oct 2026 15:12:50 +0000
+Date: Wed, 16 Dec 2026 00:03:37 +0000
 Subject: [PATCH] tools/dvbridge: measure what is drawn over the bars block by
  block
 
@@ -22,57 +22,58 @@ pixel of the bars into a 1x1 target, where each pixel that something is
 drawn over landed and was blended by the maximum: for a 2.39:1 film, 2.1
 million points, every one of them under a dimmed background blended into
 the same pixel. A GPU blends the fragments of one pixel one after the
-other, in the order of the points. On that GPU it took about 40 ms of GPU
-time (the frames that measured took 42-50 ms, the same frames a frame
-ahead 3.5-4.5 ms): more than the 41.7 ms of a film refresh. Such frames
-then called for being presented a frame ahead (CDVAhead: half a refresh
-over 24 frames), which skipped the measurement, after which 4.5 ms no
-longer called for it (a third), and the next 24 frames measured again; a
-frame of 42-50 ms presented the way that waits misses its refresh, so 24
-frames went at 12 a second and 24 at 24, about 16 a second in all.
+other, in the order of the points. On that GPU it took about 40 ms of
+GPU time (the frames that measured took 42-50 ms, the same frames a
+frame ahead 3.5-4.5 ms): more than the 41.7 ms of a film refresh. Such
+frames then called for being presented a frame ahead (CDVAhead: half a
+refresh over 24 frames), which skipped the measurement, after which
+4.5 ms no longer called for it (a third), and the next 24 frames
+measured again; a frame of 42-50 ms presented the way that waits misses
+its refresh, so 24 frames went at 12 a second and 24 at 24, about 16 a
+second in all.
 
-Now one fragment for each block of 16 x 16 pixels of the raster reads the
-pixels of the bars in its block and writes the edges that those drawn
-over among them lie beyond; the 240 x 135 texels are read back and put
-together on the CPU. Each pixel of the bars is read once, nothing is
+Now one fragment for each block of 16 x 16 pixels of the raster reads
+the pixels of the bars in its block and writes the edges that those
+drawn over among them lie beyond; the 240 x 135 texels are read back and
+put together on the CPU. Each pixel of the bars is read once, nothing is
 blended, and the blocks are read side by side. The edges are the same:
-the same pixels (those outside the active picture), the same test of each
-(its alpha is not 2), the same edges of each (left where x < x0, right
-where x >= x1, top where y < y0, bottom where y >= y1). Nothing is kept
-from one frame to the next. The state that the read back takes (the row
-length and skips of packing, a pixel pack buffer) is set for it and put
-back.
+the same pixels (those outside the active picture), the same test of
+each (its alpha is not 2), the same edges of each (left where x < x0,
+right where x >= x1, top where y < y0, bottom where y >= y1). Nothing is
+kept from one frame to the next. The state that the read back takes (the
+row length and skips of packing, a pixel pack buffer) is set for it and
+put back.
 
-Measured on Mesa's software OpenGL ES (zink on lavapipe), not on a GPU or
-a display, with a test of its own (cover_test.c):
+Measured on Mesa's software OpenGL ES (zink on lavapipe), not on a GPU
+or a display, with a test of its own (cover_test.c):
 - the edges, against those counted on the CPU from the picture read back
   and against those of the measurement before (copied into the test), in
   268 cases: 9 active areas (a 2.39:1 film, pillarbox, windowbox, odd
   margins, one row of bars, one active column, one active row, margins
-  at the boundaries of the blocks, none) with, for each, 9 drawings (none,
-  a dimmed background, an OSD strip, a strip over the top, text, an
-  opacity of 1/255 over everything, of 2^-20, something inside the active
-  picture only, 300 random pixels) and up to 25 single pixels (each
-  corner, either side of each edge, the boundaries of the blocks, random
-  ones): the same in all of them;
+  at the boundaries of the blocks, none) with, for each, 9 drawings
+  (none, a dimmed background, an OSD strip, a strip over the top, text,
+  an opacity of 1/255 over everything, of 2^-20, something inside the
+  active picture only, 300 random pixels) and up to 25 single pixels
+  (each corner, either side of each edge, the boundaries of the blocks,
+  random ones): the same in all of them;
 - five mutations each make it fail: the last row of each block left out,
   the first column right of the active picture left out, an alpha below
   1.99 taken for drawn over, two edges swapped, half of the texels not
   read;
-- 28 frames of two pictures of a profile 7 FEL stream, in each transport,
-  drawn the composed way with seven drawings over them, packed with what
-  is drawn measured and committed one after the other: the bytes are
-  those of the tree before, to the bit, and so are the level 5 blocks,
-  the metadata ids and the scene refreshes they carry;
+- 28 frames of two pictures of a profile 7 FEL stream, in each
+  transport, drawn the composed way with seven drawings over them,
+  packed with what is drawn measured and committed one after the other:
+  the bytes are those of the tree before, to the bit, and so are the
+  level 5 blocks, the metadata ids and the scene refreshes they carry;
 - the measurement, its read back included, over the bars of the 2.39:1
   picture (medians of 5, in two runs): with nothing drawn 9.3-9.9 ms
-  before and 1.9 ms now, under an OSD strip 49.0-71.0 and 2.1 ms, under a
-  dimmed background 81.6-126.8 and 2.1-2.2 ms; a frame composed with an
-  OSD strip, a progress bar and a label over it (medians of 12), 100-128
-  ms before and 50-51 ms now, and 103-140 and 50-51 ms with a GUI that
-  changes every 6 frames: what the GUI shows does not change the time,
-  and nothing is made again when it changes (the GL objects of the bridge
-  and the GPU programs of libplacebo, counted).
+  before and 1.9 ms now, under an OSD strip 49.0-71.0 and 2.1 ms, under
+  a dimmed background 81.6-126.8 and 2.1-2.2 ms; a frame composed with
+  an OSD strip, a progress bar and a label over it (medians of 12),
+  100-128 ms before and 50-51 ms now, and 103-140 and 50-51 ms with a
+  GUI that changes every 6 frames: what the GUI shows does not change
+  the time, and nothing is made again when it changes (the GL objects of
+  the bridge and the GPU programs of libplacebo, counted).
 
 Not verified: the time on a GPU, and the frames on a display.
 ---

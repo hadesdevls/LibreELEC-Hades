@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:25:40 +0000
+Subject: [PATCH] [Hades][DVBridge] HDR10 scenes: a scene at static peak maps
+ like static
+
+The scene map is meant to map each HDR10 scene as a film whose static
+metadata had the scene's brightest as their peak, and a scene that
+reaches the static peak exactly as the static metadata map it.
+
+At the static peak, the scene was given to libplacebo as CIE Y with the
+peak converted to PQ by the scene map in double precision, while
+libplacebo converts the static peak in single precision. The two differ
+by about 2.3e-6 of PQ, and up to two values in five of a picture were
+drawn unlike the static metadata draw them, by up to 0.03 Delta E ITP.
+The scene map now says when it holds a scene at the static peak
+(dvbridge_scene_map::at_peak, dvbridge_plain::scene.at_peak), and such a
+picture is mapped by the static metadata themselves: byte for byte as
+without the setting.
+
+A scene no brighter than the source's black is not taken either:
+libplacebo would set both values aside and map from the peak of PQ.
+The comment of map_scene() now says why the knee starts from 0: the
+source's black reaches libplacebo as its sentinel of infinite contrast.
+
+Checked with libplacebo's own shaders on a software GPU, on the PQ chart
+and the base layer of a profile 8.1 picture: a scene held at the static
+peak gives the same bytes as the static metadata on SDR displays of 100
+and 203 cd/m2 and an HDR10 display of 150 cd/m2, and a scene of half the
+static peak the same bytes as a film of that peak, with BT.2390 and the
+spline. Mapping such a scene from the peak converted again, or taking
+the spline's knee from the scene's own average, makes those checks fail.
+---
+ tools/dvbridge/dvbridge_render.c              | 33 ++++++++++++-------
+ tools/dvbridge/dvbridge_render.h              |  7 ++--
+ tools/dvbridge/dvbridge_scene_map.c           | 15 +++++----
+ tools/dvbridge/dvbridge_scene_map.h           |  5 ++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  2 ++
+ 5 files changed, 41 insertions(+), 21 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index fa85528780aff54a313e0be244df57d7df47dc00..07332b2b6fa9d79ef5c9159c6c5040bd6ea4d870 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -2902,22 +2902,31 @@ static bool value_within(float v, float lo, float hi)
+  * still bounds the colours). The mapping asks for any metadata (PL_HDR_METADATA_ANY, dvbridge_display_mapping()),
+  * and libplacebo takes the CIE Y pair over the static values wherever both are above 0
+  * (pl_color_space_nominal_luma_ex()). The average of the pair is where libplacebo puts the knee of a source without
+- * one (st2094_pick_knee(): knee_default of the way from its black, 0 in PQ, to its brightest), so that each curve
+- * maps the scene as it maps a film whose peak is the scene's brightest: BT.2390 does not read it, and the spline
+- * keeps the knee it has with the static metadata. Measured against the master over the measurements of two films
+- * on an SDR output, the spline given the scene's average instead (its knee there) moved the middle tones of each
+- * scene further from the master than the static metadata do (by up to a third: 36.1 Delta E ITP against 27.0, on
+- * neutral values) and pumped within shots; given this knee, it is nearer than with them (26.9; 21.0 against 21.9),
+- * as BT.2390 is. A scene that does not hold (outside (0, 1]) is not taken: the picture is mapped by its static
+- * metadata, as before, bit for bit. The tone curve's table is made again only where the brightest changes
+- * (pl_tone_map_params_equal()), at a cut or as a light comes in (dvbridge_scene_map.c); the gamut table does not
+- * depend on it. Without dynamic_target (libplacebo-9943): the curve maps to the display's peak. */
++ * one (st2094_pick_knee(): knee_default of the way from the black it takes for the curve to its brightest; the
++ * source's black is libplacebo's sentinel of infinite contrast, dvbridge_display_mapping(), which the curve takes as
++ * 0), so that each curve maps the scene as it maps a film whose peak is the scene's brightest: BT.2390 does not read
++ * it, and the spline has the knee it has for such a film (but for a scene darker than the display, where libplacebo
++ * first raises such a film's peak to the display's, pl_tone_map_params_infer(), and the curve no longer
++ * compresses). Measured against the master over the measurements of two films on an SDR output, the spline given
++ * the scene's average instead (its knee there) moved the middle tones of each scene further from the master than
++ * the static metadata do (by up to a third: 36.1 Delta E ITP against 27.0, on neutral values) and pumped within
++ * shots; given this knee, it is nearer than with them (26.9; 21.0 against 21.9), as BT.2390 is.
++ * A scene held at the static peak (dvbridge_plain::scene.at_peak) is mapped by the static metadata themselves,
++ * byte for byte as without the setting: given as CIE Y, the peak was the scene map's ST 2084 in double precision
++ * where libplacebo converts the static peak in single (2.3e-6 of PQ apart), and up to two values in five of a
++ * picture differed from those of the static metadata, by up to 0.03 Delta E ITP. A scene that does not hold
++ * (outside (0, 1], or no brighter than the source's black, where libplacebo would set both aside and map from the
++ * peak of PQ) is not taken: the picture is mapped by its static metadata, as before, bit for bit. The tone curve's
++ * table is made again only where the brightest changes (pl_tone_map_params_equal()), at a cut or as a light comes in
++ * (dvbridge_scene_map.c); the gamut table does not depend on it. Without dynamic_target (libplacebo-9943): the
++ * curve maps to the display's peak. */
+ static void map_scene(struct pl_color_space *source, const struct dvbridge_plain *p,
+                       const struct pl_color_map_params *params)
+ {
+     const float knee = params->tone_constants.knee_default;
+-    if (!p->scene.present || !value_within(p->scene.max_pq, 0.0f, 1.0f) || !(p->scene.max_pq > 0.0f) ||
+-        !(knee > 0.0f) || !(knee < 1.0f))
++    if (!p->scene.present || p->scene.at_peak || !value_within(p->scene.max_pq, 0.0f, 1.0f) ||
++        !(p->scene.max_pq > 0.0f) || !(knee > 0.0f) || !(knee < 1.0f) ||
++        !(p->scene.max_pq > pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, source->hdr.min_luma)))
+         return;
+     source->hdr.max_pq_y = p->scene.max_pq;
+     source->hdr.avg_pq_y = knee * p->scene.max_pq;
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 954583ee65aac49caaae324479fd5f5d11fbc677..717d5e4a09873c02d3e81a8a5e9bc7303b5d74ac 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -185,12 +185,15 @@ struct dvbridge_plain {
+      * picture: PL_HDR_METADATA_CIE_Y) instead of the static HDR10 metadata. Only for a PQ picture that is mapped and
+      * has no HDR10+ statistics (the studio's own come first). present false: none, and the picture is mapped as
+      * before, bit for bit. avg_pq: the average of the scene (of maxRGB, PQ in (0, 1)) as its first pictures have
+-     * it, for a mapping that asks for libplacebo's dynamic target (dvbridge_hdr10_mapping::brightness); 0: none. */
+-#define DVBRIDGE_RENDER_PLAIN_SCENE 3
++     * it, for a mapping that asks for libplacebo's dynamic target (dvbridge_hdr10_mapping::brightness); 0: none.
++     * at_peak: the scene is held at the static peak (dvbridge_scene_map::at_peak), and the picture is mapped by its
++     * static metadata themselves, byte for byte as without the setting (avg_pq still serves the dynamic target). */
++#define DVBRIDGE_RENDER_PLAIN_SCENE 4
+     struct {
+         bool present;
+         float max_pq;
+         float avg_pq;
++        bool at_peak;
+     } scene;
+     /* Hades: an SDR picture drawn as it is, for an upscaler (dvbridge_render_set_upscaler()): its matrix
+      * (DVBRIDGE_PLAIN_SDR_*) and its primaries (DVBRIDGE_PLAIN_PRIM_*), the BT.1886 transfer; it goes out in
+diff --git a/tools/dvbridge/dvbridge_scene_map.c b/tools/dvbridge/dvbridge_scene_map.c
+index 7a42efa41cb62d2665819cf73f9b9578a98ad3a7..e4c7520182989cd8ac0d160aeaeb91dd82c33f18 100644
+--- a/tools/dvbridge/dvbridge_scene_map.c
++++ b/tools/dvbridge/dvbridge_scene_map.c
+@@ -32,8 +32,8 @@ static double peak_pq(float nits)
+ unsigned dvbridge_scene_map_peak_code(float nits)
+ {
+     /* rounded down: a code above the peak would map from above it, and compress what the display can show a little
+-     * more than the static metadata do (the white of 1000 cd/m2 is 3078.7 codes); a scene held at it is mapped from
+-     * the peak itself (dvbridge_scene_map_next()) */
++     * more than the static metadata do (the white of 1000 cd/m2 is 3078.7 codes); a scene held at it is mapped by
++     * the static metadata themselves (dvbridge_scene_map::at_peak) */
+     const double c = floor(peak_pq(nits) * 4095);
+     return c < 0 ? 0 : c > 4095 ? 4095 : (unsigned)c;
+ }
+@@ -100,12 +100,15 @@ bool dvbridge_scene_map_next(struct dvbridge_scene_map *s, const struct dvbridge
+             s->max = next;
+         }
+     }
+-    if (!s->present || !s->max)
++    if (!s->present || !s->max) {
++        s->at_peak = false;
+         return false;
++    }
+     if (held_down)
+         s->bounded++;
+-    /* (held at the static peak: mapped from the peak itself, as the static metadata map, not from the code under
+-     * it: a picture at the film's white is mapped as without the setting) */
+-    *max_out = s->max >= bound ? (float)peak_pq(picture->static_peak) : (float)s->max / 4095.0f;
++    /* (held at the static peak: mapped by the static metadata themselves, not from the code under the peak nor from
++     * the peak converted again: a picture at the film's white is mapped as without the setting, byte for byte) */
++    s->at_peak = s->max >= bound;
++    *max_out = s->at_peak ? (float)peak_pq(picture->static_peak) : (float)s->max / 4095.0f;
+     return true;
+ }
+diff --git a/tools/dvbridge/dvbridge_scene_map.h b/tools/dvbridge/dvbridge_scene_map.h
+index d2591113c28344d55c72c254d4eb90d14458c963..407a89dbea7e7b3937b5e471ed51d7b26885bf71 100644
+--- a/tools/dvbridge/dvbridge_scene_map.h
++++ b/tools/dvbridge/dvbridge_scene_map.h
+@@ -67,6 +67,8 @@ struct dvbridge_scene_map_picture {
+ struct dvbridge_scene_map {
+     bool present;      /* a scene is being mapped by */
+     unsigned max;      /* the brightest the mapping was given last (codes) */
++    bool at_peak;      /* ... and it is the static peak: the picture is mapped by the static metadata themselves,
++                        * byte for byte as without the setting (dvbridge_plain::scene) */
+     unsigned avg;      /* the average of the scene as measured on its first picture, held for the scene (codes): for
+                         * a dynamic target (videoscreen.hadeshdr10brightness), which the average moves; that of the
+                         * scene before where this one ends within the pictures measured after its first; always
+@@ -85,7 +87,8 @@ void dvbridge_scene_map_reset(struct dvbridge_scene_map *s);
+ unsigned dvbridge_scene_map_peak_code(float nits);
+ 
+ /* What the picture presented now is mapped by. Out: true and the brightest to map from, PQ in (0, 1]; false: none
+- * (the static metadata). */
++ * (the static metadata). Held at the static peak (s->at_peak), the brightest is the peak itself, and the picture is
++ * mapped by the static metadata. */
+ bool dvbridge_scene_map_next(struct dvbridge_scene_map *s, const struct dvbridge_scene_map_picture *picture,
+                              float *max_out);
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index c279bb74f2d7306b017a35638d2afbfca29abd2e..c514ed3b80b23e795a33117b0068ac19073bc012 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7273,6 +7273,8 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+   plain.scene.max_pq = max;
+   plain.scene.avg_pq =
+       plain.scene.present && m_sceneMap.avg > 0 ? static_cast<float>(m_sceneMap.avg) / 4095.0f : 0.0f;
++  // (held at the static peak: mapped by the static metadata themselves, byte for byte)
++  plain.scene.at_peak = plain.scene.present && m_sceneMap.at_peak;
+   ++m_sceneFrames;
+   m_sceneLate += measured ? 0 : 1;
+   if (plain.scene.present && !m_sceneTold)

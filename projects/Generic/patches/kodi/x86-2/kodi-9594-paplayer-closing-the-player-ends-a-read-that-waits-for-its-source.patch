@@ -1,24 +1,27 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 12:16:36 +0000
+Date: Wed, 16 Dec 2026 00:22:12 +0000
 Subject: [PATCH] [paplayer] Closing the player ends a read that waits for its
  source
 
-A read of PAPlayer's decoder can wait for its source with no way out: the pipe
-that AirTunes writes waits up to 5 minutes for the sender (Pipe::Read()) and
-never looks at the player. PAPlayer::CloseFile() waits for the open still under
-way (QueueNextFileEx(), on a job) and holds the application thread meanwhile: an
-AirTunes session that has sent the format header but no audio yet, stopped by
-Stop, by another file or by logging off, freezes Kodi for minutes. A stream that
-plays and whose sender stops sending holds m_streamsLock in the same read, which
-SoftStop() and CloseAllStreams() take.
+A read of PAPlayer's decoder can wait for its source with no way out:
+the pipe that AirTunes writes waits up to 5 minutes for the sender
+(Pipe::Read()) and never looks at the player. PAPlayer::CloseFile()
+waits for the open still under way (QueueNextFileEx(), on a job) and
+holds the application thread meanwhile: an AirTunes session that has
+sent the format header but no audio yet, stopped by Stop, by another
+file or by logging off, freezes Kodi for minutes. A stream that plays
+and whose sender stops sending holds m_streamsLock in the same read,
+which SoftStop() and CloseAllStreams() take.
 
-PAPlayer now has a flag that CloseFile() sets first and clears once nothing
-reads. It reaches the file of the decoder (ICodec::SetReadAbort(),
-VideoPlayerCodec, CDVDInputStreamFile::SetReadAbort(), IOControl::READ_ABORT):
-the pipe ends such a wait with -1 (CPipeFile, Pipe::Read()), as the file cache
-already does for VideoPlayer. An open or a stream that fails because of it does
-not advance the playlist. A reader that gives no flag reads as before.
+PAPlayer now has a flag that CloseFile() sets first and clears once
+nothing reads. It reaches the file of the decoder
+(ICodec::SetReadAbort(), VideoPlayerCodec,
+CDVDInputStreamFile::SetReadAbort(), IOControl::READ_ABORT): the pipe
+ends such a wait with -1 (CPipeFile, Pipe::Read()), as the file cache
+already does for VideoPlayer. An open or a stream that fails because of
+it does not advance the playlist. A reader that gives no flag reads as
+before.
 ---
  .../DVDInputStreams/DVDInputStreamFile.cpp    |  3 ++
  .../DVDInputStreams/DVDInputStreamFile.h      |  9 +++++

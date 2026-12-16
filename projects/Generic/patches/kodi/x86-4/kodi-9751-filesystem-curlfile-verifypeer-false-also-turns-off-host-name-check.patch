@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:27:43 +0000
+Subject: [PATCH] [filesystem] CurlFile: verifypeer=false also turns off host
+ name check
+
+The protocol option verifypeer=false tells Kodi not to check the
+server's certificate; add-ons and repositories use it for servers with
+a certificate of their own. Kodi then sets CURLOPT_SSL_VERIFYPEER to 0,
+but libcurl still checks that the certificate names the host.
+
+Up to curl 8.23.0 that check took the name from the certificate's
+common name when the certificate had no subjectAltName. curl 8.24.0
+removed that fallback (575afad2976e, "openssl: remove the common name
+fallback"), so a server whose own certificate has its name only in the
+common name no longer connects, even with verifypeer=false.
+
+Without the peer check the chain isn't verified, so the name check
+protects nothing there: anyone can make a certificate with any name.
+Set CURLOPT_SSL_VERIFYHOST to 0 together with CURLOPT_SSL_VERIFYPEER,
+and such a server connects again. A certificate made out to another
+name is now accepted too with verifypeer=false, which adds no exposure
+for the same reason. libcurl keeps connections and TLS sessions made
+without the name check apart from those made with it.
+
+Without verifypeer=false nothing changes: both checks stay on, and a
+certificate without subjectAltName is refused, as curl 8.24.0 intends.
+
+This is not the verifyHost option proposed in xbmc/xbmc#17676: no new
+switch is added. verifypeer=false already means that the certificate
+is not trusted, and now it covers the name as well.
+---
+ xbmc/filesystem/CurlFile.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/xbmc/filesystem/CurlFile.cpp b/xbmc/filesystem/CurlFile.cpp
+index 07ca6bd60600ca6db81ed09c985cd107c0691621..3f20208a39ec48fd7b7cc68a37c237255fca07d1 100644
+--- a/xbmc/filesystem/CurlFile.cpp
++++ b/xbmc/filesystem/CurlFile.cpp
+@@ -656,7 +656,13 @@ void CCurlFile::SetCommonOptions(CReadState* state, bool failOnError /* = true *
+   g_curlInterface.easy_setopt(h, CURLOPT_HTTP200ALIASES, state->m_curlAliasList);
+ 
+   if (!m_verifyPeer)
++  {
++    // Without the peer check the chain isn't verified, so the name check that libcurl would
++    // still do protects nothing (any certificate can carry any name), and since curl 8.24.0 it
++    // refuses a certificate that has its name only in the common name
+     g_curlInterface.easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0);
++    g_curlInterface.easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0);
++  }
+ 
+   g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_URL, m_url.c_str());
+   g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_TRANSFERTEXT, CURL_OFF);

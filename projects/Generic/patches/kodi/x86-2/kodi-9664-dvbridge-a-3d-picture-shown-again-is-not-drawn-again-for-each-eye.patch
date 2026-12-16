@@ -1,30 +1,41 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 10:26:23 +0000
+Date: Wed, 16 Dec 2026 00:23:21 +0000
 Subject: [PATCH] [dvbridge] A 3D picture shown again is not drawn again for
  each eye
 
-A picture of a 3D video is drawn by the bridge a view at a time (RenderStereoParts()): at every refresh each view is
-copied out of the picture and drawn into its eye. PrepareConversion() and PreparePlain() take a picture asked for
-again at the same place from the texture that holds it, but the two eyes alternate and their places differ, so that
-test never found one and every refresh rebuilt both eyes, also where the video has no new picture: 12 of the 60
-refreshes of a second of a 48 fps video in a 60 Hz mode, 36 of 60 at 24 fps, and every refresh of the pause. On a
-Radeon 780M each eye of an MV-HEVC film with 3840x2160 views took 9.3 ms of GPU time into 960x1080 (reported by
-ht2tweak).
+A picture of a 3D video is drawn by the bridge a view at a time
+(RenderStereoParts()): at every refresh each view is copied out of the
+picture and drawn into its eye. PrepareConversion() and PreparePlain()
+take a picture asked for again at the same place from the texture that
+holds it, but the two eyes alternate and their places differ, so that
+test never found one and every refresh rebuilt both eyes, also where the
+video has no new picture: 12 of the 60 refreshes of a second of a 48 fps
+video in a 60 Hz mode, 36 of 60 at 24 fps, and every refresh of the
+pause. On a Radeon 780M each eye of an MV-HEVC film with 3840x2160 views
+took 9.3 ms of GPU time into 960x1080 (reported by ht2tweak).
 
-The renderer keeps two textures of the picture for output, the one shown and the one drawn into, and with the eyes
-alternating each of them holds one eye. A picture is now named by the caller (dvbridge_render_set_picture(): Kodi's
-serial) and kept with everything it was drawn from: the key of a render over the tunnel (the textures of its planes,
-its times, the place, the size of the output, the mapping, the LUT, the step-down level and every setting of the
-renderer that the render reads), the form it is kept in, whether the upscaler failed, and its metadata or colour
-byte for byte. A render of the same picture from the same inputs takes the texture that holds it and draws nothing;
-anything that differs draws it again, and a texture drawn into or made again, an upscaler set (it is named by its
-address) and a new stream forget what was held. The views are copied out once a picture as well
-(dvbridge_gl_part_copy_of()). The same inputs give the same bytes: the bridge keeps nothing of the frames before in
-libplacebo (no peak detection, no frame mixer, no dithering), so the picture taken is the one a render would draw.
+The renderer keeps two textures of the picture for output, the one shown
+and the one drawn into, and with the eyes alternating each of them holds
+one eye. A picture is now named by the caller
+(dvbridge_render_set_picture(): Kodi's serial) and kept with everything
+it was drawn from: the key of a render over the tunnel (the textures of
+its planes, its times, the place, the size of the output, the mapping,
+the LUT, the step-down level and every setting of the renderer that the
+render reads), the form it is kept in, whether the upscaler failed, and
+its metadata or colour byte for byte. A render of the same picture from
+the same inputs takes the texture that holds it and draws nothing;
+anything that differs draws it again, and a texture drawn into or made
+again, an upscaler set (it is named by its address) and a new stream
+forget what was held. The views are copied out once a picture as well
+(dvbridge_gl_part_copy_of()). The same inputs give the same bytes: the
+bridge keeps nothing of the frames before in libplacebo (no peak
+detection, no frame mixer, no dithering), so the picture taken is the
+one a render would draw.
 
-Nothing changes where no picture is named (HDR over the tunnel, native output, the tests of the bridge), nor for a
-2D picture asked for again at the same place, which the bridge takes before the renderer as before.
+Nothing changes where no picture is named (HDR over the tunnel, native
+output, the tests of the bridge), nor for a 2D picture asked for again
+at the same place, which the bridge takes before the renderer as before.
 ---
  tools/dvbridge/dvbridge_gl_part.c             |  28 ++++
  tools/dvbridge/dvbridge_gl_part.h             |  16 +++

@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:26:13 +0000
+Subject: [PATCH] [Hades][DVBridge] Dolby Vision to SDR: curve by display, as
+ measured
+
+Dolby Vision converted to SDR was mapped with BT.2390 and the ITU-R
+report's knee on every display. Measured against the studios' own SDR
+grades seen on each display, BT.2390 with libplacebo's knee comes closer
+on most of them, so the curve is now a setting of its own, automatic by
+default (videoscreen.hadesdvsdrcurve):
+
+- Automatic: libplacebo's knee where it was measured closer, at the
+  white and the gamma of the display ("HDR to SDR: the display it is
+  made for"), the report's knee elsewhere. Reference (203 cd/m2, gamma
+  2.4) and Projector (100, 2.4) take libplacebo's knee; Bright room
+  (300, 2.2) keeps the report's, as before.
+- BT.2390 (the curve of before), BT.2390 with libplacebo's knee,
+  libplacebo's spline and SMPTE ST 2094-10: each the user's choice.
+
+The tone mapping method of a video "BT.2390, libplacebo's knee" still
+decides for that video. HDR10, HDR10+ and HLG mapped to SDR keep their
+curve: they were not measured against a grade.
+
+How it was measured: the Dolby Vision masters of two open test films,
+one picture of every shot (45 and 72), mapped by the bridge's renderer
+to an SDR display of each white and gamma and compared with the
+studios' own SDR grades seen on that display, in Delta E ITP over every
+pixel, on average over the pictures. A curve is taken where it is
+closer on average in each film and no band of brightness of the master
+is further by 1 or more.
+
+- Reference: from 29.59 to 26.12 and from 14.14 to 12.31.
+- Projector: from 26.66 to 19.74 and from 27.18 to 21.50.
+- Bright room: closer in one film (46.70 to 44.68), not in the other
+  (22.537 to 22.545): the report's knee stays.
+- Custom displays, 48 measured (gamma 1.8 to 2.8, whites from 50 to
+  500 cd/m2): libplacebo's knee from gamma 2.2 up to a white that rises
+  with the gamma (225, 350, 400 and 450 cd/m2 at 2.2, 2.4, 2.6 and 2.8),
+  at gamma 2.0 between 150 and 175 cd/m2 only, never at 1.8. Between two
+  whites measured, the knee only where both were closer with it.
+- libplacebo's spline and SMPTE ST 2094-10 came closer on average on a
+  display of 100 cd/m2, but took the shadows (below 1 cd/m2) further
+  from the grade, by 3.56 and 3.33.
+
+How it was checked: tools/regress/dvbridge, stage dvdefaults (the
+default and the options of settings.xml against the bridge's, the
+curve of each display measured, of the named displays and of the
+whites between and beyond those measured, the method of a video first,
+HDR10 and HLG keeping theirs), with mutants that must fail.
+---
+ .../resources/strings.po                      | 16 ++++++-
+ .../resource.language.en_gb/strings.po        | 14 +++++-
+ .../resource.language.es_ar/strings.po        | 14 +++++-
+ .../resource.language.es_es/strings.po        | 14 +++++-
+ .../resource.language.es_mx/strings.po        | 14 +++++-
+ system/settings/settings.xml                  | 24 ++++++++++
+ tools/dvbridge/dvbridge_placebo.h             | 48 +++++++++++++++++++
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/Settings.h                      |  4 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 14 ++++--
+ 10 files changed, 153 insertions(+), 10 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 3690ab64dd67c6ca7f6fc5bb2087c9326458d37e..c787e1ad85467b55575524977c177426968417b6 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -27060,6 +27060,18 @@ msgctxt "#60351"
+ msgid "Some Dolby Vision films carry trims made for exactly your display's peak brightness. Where LibreELEC Hades adjusts Dolby Vision to an HDR display itself (shown as HDR10 adjusted to the display, or in Low-Latency), this decides whether it applies them. On (the default): they are applied to the brightness the way a licensed Dolby Vision player applies them (measured on one), on LibreELEC Hades' own adjustment: compared with a studio's own HDR10 version of a film, they brought the picture closer. Off: the picture is adjusted from each scene's brightness alone. A TV that does Dolby Vision itself (native output) applies the trims on its own and is not affected by this. Nothing changes while \"Dolby Vision: ignore the studio's fine-tuning (trims)\" is on. Applies from the next video."
+ msgstr ""
+ 
++#. Hades (2.0): label of setting "videoscreen.hadesdvsdrcurve" (group "SDR output"); translated in Estuary (#60352)
++#: system/settings/settings.xml
++msgctxt "#60352"
++msgid "HDR to SDR: tone mapping curve of Dolby Vision"
++msgstr ""
++
++#. Hades (2.0): help of setting "videoscreen.hadesdvsdrcurve"; translated in Estuary (#60353)
++#: system/settings/settings.xml
++msgctxt "#60353"
++msgid "How Dolby Vision converted to SDR fits its brightest parts into your display. Automatic (the default): BT.2390 with libplacebo's knee or with the ITU-R report's, by the white and the gamma of the display (\"HDR to SDR: the display it is made for\"), whichever came closer to studios' own SDR versions of their films on such a display: libplacebo's knee for Reference and Projector, the report's for Bright room. BT.2390: the curve of the ITU-R report, as before LibreELEC Hades 2.0: everything up to its knee stays as mastered, and only what is brighter is compressed. BT.2390, libplacebo's knee: the same curve with its knee much lower: the middle tones come out a little darker and the highlights keep more of their detail. Spline and SMPTE ST 2094-10: the curves of Dolby Vision adjusted to an HDR display; in SDR they came out further from the studios' versions. The tone mapping method of a video \"BT.2390, libplacebo's knee\" still decides for that video. HDR10, HDR10+ and HLG are not affected. Applies from the next video."
++msgstr ""
++
+ #. Hades: label of setting "videoscreen.hadesdvnotrims" (group "Dolby Vision")
+ #: system/settings/settings.xml
+ msgctxt "#60920"
+@@ -29475,13 +29487,13 @@ msgctxt "#64100"
+ msgid "How Low-Latency Dolby Vision is fitted to your display's brightness. Spline (the default): libplacebo's own curve, the closest of the three to a studio's own HDR10 version of a film: it darkens the middle tones and the shadows of a shot a little to keep its contrast, more the brighter the shot is than the display. SMPTE ST 2094-10: the curve that the metadata of Dolby Vision is published for: the brightest parts of a scene keep their detail, and the middle tones of a scene much brighter than the display come out a little darker. BT.2390: the curve used before LibreELEC Hades 2.0: everything below a point close to the display's peak stays as mastered, and what is brighter is flattened towards the peak."
+ msgstr ""
+ 
+-#. Hades: value of settings "videoscreen.hadesdvllcurve" and "videoscreen.hadesdvhdr10curve"; translated in Estuary (#64201)
++#. Hades: value of settings "videoscreen.hadesdvllcurve", "videoscreen.hadesdvhdr10curve" and "videoscreen.hadesdvsdrcurve"; translated in Estuary (#64201)
+ #: system/settings/settings.xml
+ msgctxt "#64101"
+ msgid "SMPTE ST 2094-10"
+ msgstr ""
+ 
+-#. Hades: value of setting "videoscreen.hadesdvhdr10curve": the automatic curve, libplacebo's spline for Dolby Vision, BT.2390 for the others; translated in Estuary (#64202)
++#. Hades: value of settings "videoscreen.hadesdvhdr10curve" (libplacebo's spline for Dolby Vision, BT.2390 for the others) and "videoscreen.hadesdvsdrcurve" (by the white and the gamma of the display): the automatic curve; translated in Estuary (#64202)
+ #: system/settings/settings.xml
+ msgctxt "#64102"
+ msgid "Automatic"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 6d84ce9c8259c587e512c477447636424c51a1e8..406068400582c55854a88e325e0fbda7890d8b09 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -4039,6 +4039,18 @@ msgctxt "#60351"
+ msgid "Some Dolby Vision films carry trims made for exactly your display's peak brightness. Where LibreELEC Hades adjusts Dolby Vision to an HDR display itself (shown as HDR10 adjusted to the display, or in Low-Latency), this decides whether it applies them. On (the default): they are applied to the brightness the way a licensed Dolby Vision player applies them (measured on one), on LibreELEC Hades' own adjustment: compared with a studio's own HDR10 version of a film, they brought the picture closer. Off: the picture is adjusted from each scene's brightness alone. A TV that does Dolby Vision itself (native output) applies the trims on its own and is not affected by this. Nothing changes while \"Dolby Vision: ignore the studio's fine-tuning (trims)\" is on. Applies from the next video."
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Setting label: the curve of Dolby Vision mapped to SDR (core #60352)
++msgctxt "#60352"
++msgid "HDR to SDR: tone mapping curve of Dolby Vision"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Setting help: the curve of Dolby Vision mapped to SDR (core #60353)
++msgctxt "#60353"
++msgid "How Dolby Vision converted to SDR fits its brightest parts into your display. Automatic (the default): BT.2390 with libplacebo's knee or with the ITU-R report's, by the white and the gamma of the display (\"HDR to SDR: the display it is made for\"), whichever came closer to studios' own SDR versions of their films on such a display: libplacebo's knee for Reference and Projector, the report's for Bright room. BT.2390: the curve of the ITU-R report, as before LibreELEC Hades 2.0: everything up to its knee stays as mastered, and only what is brighter is compressed. BT.2390, libplacebo's knee: the same curve with its knee much lower: the middle tones come out a little darker and the highlights keep more of their detail. Spline and SMPTE ST 2094-10: the curves of Dolby Vision adjusted to an HDR display; in SDR they came out further from the studios' versions. The tone mapping method of a video \"BT.2390, libplacebo's knee\" still decides for that video. HDR10, HDR10+ and HLG are not affected. Applies from the next video."
++msgstr ""
++
+ #: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+ #. Hades: the button of the upscaler on the Video page of the player information, for a video of 1080p and above (core #62076)
+ msgctxt "#54076"
+@@ -7355,7 +7367,7 @@ msgid "SMPTE ST 2094-10"
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+-#. Value of #51784: the automatic curve, libplacebo's spline for Dolby Vision, BT.2390 for the others (core #64102)
++#. Value of the tone curves of Dolby Vision mapped by the player: the automatic one (core #64102)
+ msgctxt "#64202"
+ msgid "Automatic"
+ msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 54c7839ca71b353f5547c90bd34495762f388c4b..3de9ba691dc27a730b523394e8f274c5e5d6ef35 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3846,6 +3846,18 @@ msgctxt "#60351"
+ msgid "Some Dolby Vision films carry trims made for exactly your display's peak brightness. Where LibreELEC Hades adjusts Dolby Vision to an HDR display itself (shown as HDR10 adjusted to the display, or in Low-Latency), this decides whether it applies them. On (the default): they are applied to the brightness the way a licensed Dolby Vision player applies them (measured on one), on LibreELEC Hades' own adjustment: compared with a studio's own HDR10 version of a film, they brought the picture closer. Off: the picture is adjusted from each scene's brightness alone. A TV that does Dolby Vision itself (native output) applies the trims on its own and is not affected by this. Nothing changes while \"Dolby Vision: ignore the studio's fine-tuning (trims)\" is on. Applies from the next video."
+ msgstr "Algunas películas Dolby Vision traen trims hechos exactamente para el brillo máximo de tu pantalla. Donde LibreELEC Hades adapta él mismo el Dolby Vision a una pantalla HDR (mostrado como HDR10 adaptado a la pantalla o en Low-Latency), esto decide si los aplica. Activado (por defecto): se aplican al brillo como los aplica un reproductor Dolby Vision con licencia (medido en uno), sobre el ajuste propio de LibreELEC Hades: comparado con la versión HDR10 que un estudio hizo de su película, acercaron la imagen. Desactivado: la imagen se ajusta solo con el brillo de cada escena. Una TV que hace el Dolby Vision ella misma (salida nativa) aplica los trims por su cuenta y esto no la afecta. No cambia nada mientras «Dolby Vision: ignorar el ajuste fino del estudio (trims)» está activado. Se aplica desde el siguiente video."
+ 
++#: system/settings/settings.xml
++#. Setting label: the curve of Dolby Vision mapped to SDR (core #60352)
++msgctxt "#60352"
++msgid "HDR to SDR: tone mapping curve of Dolby Vision"
++msgstr "HDR a SDR: curva de mapeo de tonos de Dolby Vision"
++
++#: system/settings/settings.xml
++#. Setting help: the curve of Dolby Vision mapped to SDR (core #60353)
++msgctxt "#60353"
++msgid "How Dolby Vision converted to SDR fits its brightest parts into your display. Automatic (the default): BT.2390 with libplacebo's knee or with the ITU-R report's, by the white and the gamma of the display (\"HDR to SDR: the display it is made for\"), whichever came closer to studios' own SDR versions of their films on such a display: libplacebo's knee for Reference and Projector, the report's for Bright room. BT.2390: the curve of the ITU-R report, as before LibreELEC Hades 2.0: everything up to its knee stays as mastered, and only what is brighter is compressed. BT.2390, libplacebo's knee: the same curve with its knee much lower: the middle tones come out a little darker and the highlights keep more of their detail. Spline and SMPTE ST 2094-10: the curves of Dolby Vision adjusted to an HDR display; in SDR they came out further from the studios' versions. The tone mapping method of a video \"BT.2390, libplacebo's knee\" still decides for that video. HDR10, HDR10+ and HLG are not affected. Applies from the next video."
++msgstr "Cómo encaja Dolby Vision convertido a SDR sus partes más brillantes en tu pantalla. Automática (por defecto): BT.2390 con el codo de libplacebo o con el del informe de la UIT-R, según el blanco y la gamma de la pantalla («HDR a SDR: la pantalla para la que se hace»), la que más se acercó a las versiones SDR que los estudios hicieron de sus películas en una pantalla así: el codo de libplacebo para Referencia y Proyector, el del informe para Sala luminosa. BT.2390: la curva del informe de la UIT-R, como antes de LibreELEC Hades 2.0: todo lo que queda por debajo de su codo se mantiene como se masterizó, y solo se comprime lo más brillante. BT.2390, codo de libplacebo: la misma curva con el codo mucho más abajo: los tonos medios salen un poco más oscuros y las luces altas conservan más detalle. Spline y SMPTE ST 2094-10: las curvas de Dolby Vision adaptado a una pantalla HDR; en SDR quedaron más lejos de las versiones de los estudios. El método de mapeo de tonos de un video «BT.2390, codo de libplacebo» sigue decidiendo en ese video. No afecta a HDR10, HDR10+ ni HLG. Se aplica desde el siguiente video."
++
+ #: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+ #. Hades: the button of the upscaler on the Video page of the player information, for a video of 1080p and above (core #62076)
+ msgctxt "#54076"
+@@ -7160,7 +7172,7 @@ msgid "SMPTE ST 2094-10"
+ msgstr "SMPTE ST 2094-10"
+ 
+ #: system/settings/settings.xml
+-#. Value of #51784: the automatic curve, libplacebo's spline for Dolby Vision, BT.2390 for the others (core #64102)
++#. Value of the tone curves of Dolby Vision mapped by the player: the automatic one (core #64102)
+ msgctxt "#64202"
+ msgid "Automatic"
+ msgstr "Automática"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index e445a0ab4623f84315c16794b20c8795adb00489..ec1359cc3502be3b1576b0459b9fd227f14ffb4b 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3854,6 +3854,18 @@ msgctxt "#60351"
+ msgid "Some Dolby Vision films carry trims made for exactly your display's peak brightness. Where LibreELEC Hades adjusts Dolby Vision to an HDR display itself (shown as HDR10 adjusted to the display, or in Low-Latency), this decides whether it applies them. On (the default): they are applied to the brightness the way a licensed Dolby Vision player applies them (measured on one), on LibreELEC Hades' own adjustment: compared with a studio's own HDR10 version of a film, they brought the picture closer. Off: the picture is adjusted from each scene's brightness alone. A TV that does Dolby Vision itself (native output) applies the trims on its own and is not affected by this. Nothing changes while \"Dolby Vision: ignore the studio's fine-tuning (trims)\" is on. Applies from the next video."
+ msgstr "Algunas películas Dolby Vision traen trims hechos exactamente para el brillo máximo de tu pantalla. Donde LibreELEC Hades adapta él mismo el Dolby Vision a una pantalla HDR (mostrado como HDR10 adaptado a la pantalla o en Low-Latency), esto decide si los aplica. Activado (por defecto): se aplican al brillo como los aplica un reproductor Dolby Vision con licencia (medido en uno), sobre el ajuste propio de LibreELEC Hades: comparado con la versión HDR10 que un estudio hizo de su película, acercaron la imagen. Desactivado: la imagen se ajusta solo con el brillo de cada escena. Una TV que hace el Dolby Vision ella misma (salida nativa) aplica los trims por su cuenta y esto no la afecta. No cambia nada mientras «Dolby Vision: ignorar el ajuste fino del estudio (trims)» está activado. Se aplica desde el siguiente vídeo."
+ 
++#: system/settings/settings.xml
++#. Setting label: the curve of Dolby Vision mapped to SDR (core #60352)
++msgctxt "#60352"
++msgid "HDR to SDR: tone mapping curve of Dolby Vision"
++msgstr "HDR a SDR: curva de mapeo de tonos de Dolby Vision"
++
++#: system/settings/settings.xml
++#. Setting help: the curve of Dolby Vision mapped to SDR (core #60353)
++msgctxt "#60353"
++msgid "How Dolby Vision converted to SDR fits its brightest parts into your display. Automatic (the default): BT.2390 with libplacebo's knee or with the ITU-R report's, by the white and the gamma of the display (\"HDR to SDR: the display it is made for\"), whichever came closer to studios' own SDR versions of their films on such a display: libplacebo's knee for Reference and Projector, the report's for Bright room. BT.2390: the curve of the ITU-R report, as before LibreELEC Hades 2.0: everything up to its knee stays as mastered, and only what is brighter is compressed. BT.2390, libplacebo's knee: the same curve with its knee much lower: the middle tones come out a little darker and the highlights keep more of their detail. Spline and SMPTE ST 2094-10: the curves of Dolby Vision adjusted to an HDR display; in SDR they came out further from the studios' versions. The tone mapping method of a video \"BT.2390, libplacebo's knee\" still decides for that video. HDR10, HDR10+ and HLG are not affected. Applies from the next video."
++msgstr "Cómo encaja Dolby Vision convertido a SDR sus partes más brillantes en tu pantalla. Automática (por defecto): BT.2390 con el codo de libplacebo o con el del informe de la UIT-R, según el blanco y la gamma de la pantalla («HDR a SDR: la pantalla para la que se hace»), la que más se acercó a las versiones SDR que los estudios hicieron de sus películas en una pantalla así: el codo de libplacebo para Referencia y Proyector, el del informe para Sala luminosa. BT.2390: la curva del informe de la UIT-R, como antes de LibreELEC Hades 2.0: todo lo que queda por debajo de su codo se mantiene como se masterizó, y solo se comprime lo más brillante. BT.2390, codo de libplacebo: la misma curva con el codo mucho más abajo: los tonos medios salen un poco más oscuros y las luces altas conservan más detalle. Spline y SMPTE ST 2094-10: las curvas de Dolby Vision adaptado a una pantalla HDR; en SDR quedaron más lejos de las versiones de los estudios. El método de mapeo de tonos de un vídeo «BT.2390, codo de libplacebo» sigue decidiendo en ese vídeo. No afecta a HDR10, HDR10+ ni HLG. Se aplica desde el siguiente vídeo."
++
+ #: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+ #. Hades: the button of the upscaler on the Video page of the player information, for a video of 1080p and above (core #62076)
+ msgctxt "#54076"
+@@ -7168,7 +7180,7 @@ msgid "SMPTE ST 2094-10"
+ msgstr "SMPTE ST 2094-10"
+ 
+ #: system/settings/settings.xml
+-#. Value of #51784: the automatic curve, libplacebo's spline for Dolby Vision, BT.2390 for the others (core #64102)
++#. Value of the tone curves of Dolby Vision mapped by the player: the automatic one (core #64102)
+ msgctxt "#64202"
+ msgid "Automatic"
+ msgstr "Automática"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 1a625cdd6930b615c7cbce1ccc3eaa00767659c3..6985447d41f8e459ba3bbd77b26260513e95849a 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3854,6 +3854,18 @@ msgctxt "#60351"
+ msgid "Some Dolby Vision films carry trims made for exactly your display's peak brightness. Where LibreELEC Hades adjusts Dolby Vision to an HDR display itself (shown as HDR10 adjusted to the display, or in Low-Latency), this decides whether it applies them. On (the default): they are applied to the brightness the way a licensed Dolby Vision player applies them (measured on one), on LibreELEC Hades' own adjustment: compared with a studio's own HDR10 version of a film, they brought the picture closer. Off: the picture is adjusted from each scene's brightness alone. A TV that does Dolby Vision itself (native output) applies the trims on its own and is not affected by this. Nothing changes while \"Dolby Vision: ignore the studio's fine-tuning (trims)\" is on. Applies from the next video."
+ msgstr "Algunas películas Dolby Vision traen trims hechos exactamente para el brillo máximo de tu pantalla. Donde LibreELEC Hades adapta él mismo el Dolby Vision a una pantalla HDR (mostrado como HDR10 adaptado a la pantalla o en Low-Latency), esto decide si los aplica. Activado (por defecto): se aplican al brillo como los aplica un reproductor Dolby Vision con licencia (medido en uno), sobre el ajuste propio de LibreELEC Hades: comparado con la versión HDR10 que un estudio hizo de su película, acercaron la imagen. Desactivado: la imagen se ajusta solo con el brillo de cada escena. Una TV que hace el Dolby Vision ella misma (salida nativa) aplica los trims por su cuenta y esto no la afecta. No cambia nada mientras «Dolby Vision: ignorar el ajuste fino del estudio (trims)» está activado. Se aplica desde el siguiente video."
+ 
++#: system/settings/settings.xml
++#. Setting label: the curve of Dolby Vision mapped to SDR (core #60352)
++msgctxt "#60352"
++msgid "HDR to SDR: tone mapping curve of Dolby Vision"
++msgstr "HDR a SDR: curva de mapeo de tonos de Dolby Vision"
++
++#: system/settings/settings.xml
++#. Setting help: the curve of Dolby Vision mapped to SDR (core #60353)
++msgctxt "#60353"
++msgid "How Dolby Vision converted to SDR fits its brightest parts into your display. Automatic (the default): BT.2390 with libplacebo's knee or with the ITU-R report's, by the white and the gamma of the display (\"HDR to SDR: the display it is made for\"), whichever came closer to studios' own SDR versions of their films on such a display: libplacebo's knee for Reference and Projector, the report's for Bright room. BT.2390: the curve of the ITU-R report, as before LibreELEC Hades 2.0: everything up to its knee stays as mastered, and only what is brighter is compressed. BT.2390, libplacebo's knee: the same curve with its knee much lower: the middle tones come out a little darker and the highlights keep more of their detail. Spline and SMPTE ST 2094-10: the curves of Dolby Vision adjusted to an HDR display; in SDR they came out further from the studios' versions. The tone mapping method of a video \"BT.2390, libplacebo's knee\" still decides for that video. HDR10, HDR10+ and HLG are not affected. Applies from the next video."
++msgstr "Cómo encaja Dolby Vision convertido a SDR sus partes más brillantes en tu pantalla. Automática (por defecto): BT.2390 con el codo de libplacebo o con el del informe de la UIT-R, según el blanco y la gamma de la pantalla («HDR a SDR: la pantalla para la que se hace»), la que más se acercó a las versiones SDR que los estudios hicieron de sus películas en una pantalla así: el codo de libplacebo para Referencia y Proyector, el del informe para Sala luminosa. BT.2390: la curva del informe de la UIT-R, como antes de LibreELEC Hades 2.0: todo lo que queda por debajo de su codo se mantiene como se masterizó, y solo se comprime lo más brillante. BT.2390, codo de libplacebo: la misma curva con el codo mucho más abajo: los tonos medios salen un poco más oscuros y las luces altas conservan más detalle. Spline y SMPTE ST 2094-10: las curvas de Dolby Vision adaptado a una pantalla HDR; en SDR quedaron más lejos de las versiones de los estudios. El método de mapeo de tonos de un video «BT.2390, codo de libplacebo» sigue decidiendo en ese video. No afecta a HDR10, HDR10+ ni HLG. Se aplica desde el siguiente video."
++
+ #: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+ #. Hades: the button of the upscaler on the Video page of the player information, for a video of 1080p and above (core #62076)
+ msgctxt "#54076"
+@@ -7168,7 +7180,7 @@ msgid "SMPTE ST 2094-10"
+ msgstr "SMPTE ST 2094-10"
+ 
+ #: system/settings/settings.xml
+-#. Value of #51784: the automatic curve, libplacebo's spline for Dolby Vision, BT.2390 for the others (core #64102)
++#. Value of the tone curves of Dolby Vision mapped by the player: the automatic one (core #64102)
+ msgctxt "#64202"
+ msgid "Automatic"
+ msgstr "Automática"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index be4aa2383e9d1cdf48792a7b7e26933196de7ee5..1138d315b781d483ad5ea7643045b4674482c051 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -5190,6 +5190,30 @@
+           <format>{:.1f}</format>
+         </control>
+       </setting>
++      <!-- Hades: the curve of Dolby Vision mapped to SDR: automatic by default, BT.2390 with libplacebo's knee or with
++           the report's by the white and the gamma of the display, as measured against studios' own SDR grades
++           (dvbridge_sdr_auto_curve()); each curve the user's choice. The tone mapping method of a video "BT.2390,
++           libplacebo's knee" goes first, as before; HDR10, HDR10+ and HLG mapped to SDR keep their curve -->
++      <setting id="videoscreen.hadesdvsdrcurve" type="integer" parent="videoscreen.hadesdvsdrtarget" label="60352" help="60353">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <level>3</level>
++        <default>3</default> <!-- automatic -->
++        <constraints>
++          <options>
++            <option label="64102">3</option> <!-- automatic -->
++            <option label="59847">1</option> <!-- BT.2390 -->
++            <option label="61460">2</option> <!-- BT.2390 with libplacebo's knee -->
++            <option label="59846">0</option> <!-- spline -->
++            <option label="64101">4</option> <!-- SMPTE ST 2094-10 -->
++          </options>
++        </constraints>
++        <control type="spinner" format="string" />
++      </setting>
+       <!-- Hades: the gamut of the SDR output of HDR mapped to SDR (Dolby Vision rebuilt, HDR10, HDR10+ and HLG, by the
+            bridge or by Kodi's own tone mapping): BT.709 by default, as every SDR picture; BT.2020 or DCI-P3 (D65) for a
+            display that takes SDR in it and says so in its EDID (KODI::UTILS::SDRWIDE) -->
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index 5ea35718a0a265ceb3b39699d3e206c356cb2697..d8fdfea1b5f3842911ef177ec1554b49340255cb 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -331,6 +331,54 @@ struct dvbridge_hdr10_mapping dvbridge_sdr_mapping_for(int sdr_target, const flo
+  * reference's (203, 2.4). The reference's white and gamma give the reference's mapping, bit for bit. */
+ #define DVBRIDGE_SDR_MAPPING_CUSTOM 1
+ struct dvbridge_hdr10_mapping dvbridge_sdr_mapping_custom(float white, float gamma, const float *source_xy);
++/* Hades: the values of videoscreen.hadesdvsdrcurve, the curve of Dolby Vision mapped to SDR: 3 automatic (the
++ * default: dvbridge_sdr_auto_curve()), 1 BT.2390 with the report's knee (every display before LibreELEC Hades
++ * 2.0), 2 BT.2390 with libplacebo's knee, 0 libplacebo's spline, 4 SMPTE ST 2094-10 */
++#define DVBRIDGE_SDR_CURVE_SETTING_AUTO 3
++#define DVBRIDGE_SDR_CURVE_SETTING_ST2094 4
++/* Hades: the automatic curve of Dolby Vision mapped to an SDR display of this white (cd/m2) and gamma (taken at
++ * the nearest step of 0.2, as dvbridge_sdr_mapping_custom() takes it): BT.2390 with libplacebo's knee for the
++ * whites that were measured closer with it at that gamma, BT.2390 with the report's knee, as before, for the others.
++ * Measured against the studios' own SDR grades of two open test films seen on such a display (their Dolby Vision
++ * masters mapped by the bridge's renderer, one picture of every shot, Delta E ITP over every pixel), with the rule
++ * that a curve is taken where it is closer on average in each film and no band of brightness of the master is
++ * further by 1 or more. Measured at 48 displays: gamma 1.8 to 2.8, whites from 50 to 500 cd/m2 (to 300 at gamma
++ * 1.8 and 2.0). Between two whites measured at a gamma, the knee only where both were closer with it; below the
++ * dimmest and above the brightest measured, the curve of that one. libplacebo's spline and SMPTE ST 2094-10, measured
++ * on the three named displays, were further from the grades: on average at 203 and 300 cd/m2, in the shadows at
++ * 100. */
++static inline enum dvbridge_hdr10_curve dvbridge_sdr_auto_curve(float white, float gamma)
++{
++    /* the dimmest and the brightest white of libplacebo's knee (none where the first is above the second), for
++     * gamma 1.8, 2.0, 2.2, 2.4, 2.6 and 2.8 */
++    static const float knee_whites[6][2] = {{0.0f, -1.0f},   {150.0f, 175.0f}, {20.0f, 225.0f},
++                                            {20.0f, 350.0f}, {20.0f, 400.0f},  {20.0f, 450.0f}};
++    const float x = (gamma - DVBRIDGE_SDR_GAMMA_MIN) / 0.2f + 0.5f;
++    const int k = !(x >= 1.0f) ? 0 : x >= 5.0f ? 5 : (int)x;
++    return white >= knee_whites[k][0] && white <= knee_whites[k][1] ? DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO
++                                                                    : DVBRIDGE_HDR10_CURVE_BT2390;
++}
++/* Hades: the curve of a picture mapped to SDR (m: of dvbridge_sdr_mapping_for() or _custom(), with its white and
++ * gamma) where the setting videoscreen.hadesdvsdrcurve has value: BT.2390 with libplacebo's knee where the tone
++ * mapping method of the video is that one (libplacebo_knee), as before; else, for Dolby Vision (dolby_vision),
++ * the curve of the setting (DVBRIDGE_SDR_CURVE_SETTING_AUTO, and a value it does not offer:
++ * dvbridge_sdr_auto_curve()); for HDR10, HDR10+ and HLG, the mapping's own curve, as before (not measured
++ * against a grade). */
++static inline enum dvbridge_hdr10_curve dvbridge_sdr_curve_of_setting(int value,
++                                                                      const struct dvbridge_hdr10_mapping *m,
++                                                                      bool libplacebo_knee, bool dolby_vision)
++{
++    if (libplacebo_knee)
++        return DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO;
++    if (!dolby_vision)
++        return m->curve;
++    return value == 1   ? DVBRIDGE_HDR10_CURVE_BT2390
++           : value == 2 ? DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO
++           : value == 0 ? DVBRIDGE_HDR10_CURVE_SPLINE
++           : value == DVBRIDGE_SDR_CURVE_SETTING_ST2094
++               ? DVBRIDGE_HDR10_CURVE_ST2094_10
++               : dvbridge_sdr_auto_curve(m->peak, m->gamma > 0.0f ? m->gamma : m->gamma22 ? 2.2f : 2.4f);
++}
+ /* Hades: the libplacebo primaries of the signal of an SDR target: those of its gamut, BT.709 (as before), BT.2020 or
+  * DCI-P3 with the white of D65; PL_COLOR_PRIM_UNKNOWN for another gamut, or for a target that is not SDR */
+ enum pl_color_primaries dvbridge_sdr_primaries(const struct dvbridge_hdr10_mapping *m);
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 53fc45fedf55f4339826c0f7f0f60333e37af172..037f11a10c649e7dd34d97d5cfec10b146b864f4 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -406,6 +406,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvsdrtarget",
+     "videoscreen.hadesdvsdrwhite",
+     "videoscreen.hadesdvsdrgamma",
++    "videoscreen.hadesdvsdrcurve",
+     "videoscreen.hadessdrhdrgamut",
+     "videoscreen.hadessdrgamut",
+     "videoscreen.hadessdrbt2020",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index dd6acddf2a6cc399b8515ce20b5f21b61f1ea151..9f1b259980dc0ff378c3663d36ea22fe3cbc5e0a 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -536,6 +536,10 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDRTARGET = "videoscreen.hadesdvsdrtarget";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDRWHITE = "videoscreen.hadesdvsdrwhite";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDRGAMMA = "videoscreen.hadesdvsdrgamma";
++  //! Hades: the curve of Dolby Vision mapped to SDR (dvbridge_sdr_curve_of_setting(): 3 automatic, the
++  //! default, by the display's white and gamma; 1 BT.2390; 2 BT.2390 with libplacebo's knee; 0
++  //! libplacebo's spline; 4 SMPTE ST 2094-10)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVSDRCURVE = "videoscreen.hadesdvsdrcurve";
+   //! Hades: the peak that the content mapping v4.0 is decided against, set by hand (cd/m2)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVCM40MANUAL = "videoscreen.hadesdvcm40manual";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVCM40PEAK = "videoscreen.hadesdvcm40peak";
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index b3f3065fb07cb243161bfa91f80ece38b678030a..844ed50a162322ee70b05f38026a5a2e34fb37ab 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7349,10 +7349,16 @@ dvbridge_hdr10_mapping CWinSystemGbmGLESContext::TakeDVConversionMapping(
+           known ? xy : nullptr);
+     else
+       mapping = dvbridge_sdr_mapping_for(target, known ? xy : nullptr);
+-    // Hades: the BT.2390 curve with libplacebo's knee where the tone mapping method of the video is
+-    // that one (VS_TONEMAPMETHOD_BT2390_LIBPLACEBO)
+-    if (libplaceboKnee)
+-      mapping.curve = DVBRIDGE_HDR10_CURVE_BT2390_LIBPLACEBO;
++    // Hades: the curve: the BT.2390 curve with libplacebo's knee where the tone mapping method of the
++    // video is that one (VS_TONEMAPMETHOD_BT2390_LIBPLACEBO), as before; else, of Dolby Vision, that
++    // of videoscreen.hadesdvsdrcurve (automatic by default: BT.2390 with libplacebo's knee or the
++    // report's by the display's white and gamma, as measured); HDR10, HDR10+ and HLG keep theirs
++    // (dvbridge_sdr_curve_of_setting())
++    mapping.curve = dvbridge_sdr_curve_of_setting(
++        settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRCURVE)
++            ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRCURVE)
++            : DVBRIDGE_SDR_CURVE_SETTING_AUTO,
++        &mapping, libplaceboKnee, !plain);
+     // Hades: in the container of the SDR output where it is wider than BT.709 (videoscreen.hadessdrhdrgamut, where
+     // the display and the driver take it: SdrMappedContainer()): the picture is mapped into it
+     // (DVBRIDGE_SDR_CONTAINERS)

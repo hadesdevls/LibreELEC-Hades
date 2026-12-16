@@ -1,51 +1,68 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Thu, 10 Dec 2026 06:52:54 +0000
+Date: Wed, 16 Dec 2026 00:26:49 +0000
 Subject: [PATCH] [Hades][GBM] A video analyser over the video that plays, for
  experts
 
-A picture setting of Hades (a curve of Dolby Vision as HDR10, the brightness of HDR10 adapted to
-the display, a picture profile) could only be judged by looking at the TV: nothing said how bright a
-scene is, where it clips or which colours it reaches, nor what a setting changed.
+A picture setting of Hades (a curve of Dolby Vision as HDR10, the
+brightness of HDR10 adapted to the display, a picture profile) could
+only be judged by looking at the TV: nothing said how bright a scene is,
+where it clips or which colours it reaches, nor what a setting changed.
 
-The video analyser (Settings > Player > Videos, "Video analyser": the expert level, off by default)
-draws, in a band at the bottom of the screen over the video that plays:
-- a histogram of the luminance in cd/m2 (HDR: PQ, HLG) or IRE (SDR), the output's and, where Hades maps
-  the picture, the input's, with their peak and average and the peak the display declares;
-- the peak and the average of the last 240 passes (a minute at four a second);
+The video analyser (Settings > Player > Videos, "Video analyser": the
+expert level, off by default) draws, in a band at the bottom of the
+screen over the video that plays:
+- a histogram of the luminance in cd/m2 (HDR: PQ, HLG) or IRE (SDR), the
+  output's and, where Hades maps the picture, the input's, with their
+  peak and average and the peak the display declares;
+- the peak and the average of the last 240 passes (a minute at four a
+  second);
 - a waveform: the luminance, RGB overlaid, or the RGB parade;
-- the colours on the CIE 1931 xy chart, with the BT.709, P3-D65 and BT.2020 triangles;
-- where the output is at its limit (red) or at black (blue), marked over the video;
+- the colours on the CIE 1931 xy chart, with the BT.709, P3-D65 and
+  BT.2020 triangles;
+- where the output is at its limit (red) or at black (blue), marked over
+  the video;
 - the picture profile that applies, and how many settings it sets.
-Shift+V on a keyboard, or its button in Estuary's video OSD (PlayerControl(HadesScopes)), opens it
-with the waveform of the luminance, then shows RGB, then the parade, then closes it. It is shown only
-over a video that plays full screen with the setting on, and closes itself when that ends.
+Shift+V on a keyboard, or its button in Estuary's video OSD
+(PlayerControl(HadesScopes)), opens it with the waveform of the
+luminance, then shows RGB, then the parade, then closes it. It is shown
+only over a video that plays full screen with the setting on, and closes
+itself when that ends.
 
-Closed, nothing of it exists: CRenderManager::Render() and the three places of
-CWinSystemGbmGLESContext that map a picture load one atomic (relaxed) and go on. Open, it measures
-the output right after the video is drawn and before anything is drawn over it (where the captures
-of the video are served), and the picture that the bridge maps before its passes: OpenGL ES 3.1
-compute counts histograms, waveform, chart and clip cells into a buffer of 1.2 MB, read back a frame
-or more later with a fence that is only looked at, never waited for. The engine reads the video and
-writes only into its own copy: no draw, no clear, no texture of the video changed, the GL state of
-Kodi put back after each pass. Its time is measured with GL_TIMESTAMP_EXT pairs (libplacebo's
-GL_TIME_ELAPSED queries cannot be nested) and on the render thread; where the GPU lost its time
-(GL_GPU_DISJOINT_EXT, read once a frame by the window system for every reader of GPU times), the
-passes in flight come back untimed.
+Closed, nothing of it exists: CRenderManager::Render() and the three
+places of CWinSystemGbmGLESContext that map a picture load one atomic
+(relaxed) and go on. Open, it measures the output right after the video
+is drawn and before anything is drawn over it (where the captures of the
+video are served), and the picture that the bridge maps before its
+passes: OpenGL ES 3.1 compute counts histograms, waveform, chart and
+clip cells into a buffer of 1.2 MB, read back a frame or more later with
+a fence that is only looked at, never waited for. The engine reads the
+video and writes only into its own copy: no draw, no clear, no texture
+of the video changed, the GL state of Kodi put back after each pass. Its
+time is measured with GL_TIMESTAMP_EXT pairs (libplacebo's
+GL_TIME_ELAPSED queries cannot be nested) and on the render thread;
+where the GPU lost its time (GL_GPU_DISJOINT_EXT, read once a frame by
+the window system for every reader of GPU times), the passes in flight
+come back untimed.
 
-A pass runs at most four times a second (once in pause), on a grid of 256 to 2048 columns of
-samples; after a late frame none for a second, then lighter (fewer columns) or rarer (up to one
-every 2 s), as after a pass that took more than 10 % of a frame; denser again below 3 %. Where late
-frames keep following the lightest, rarest passes it stops and says so. kodi.log has the frames,
-the passes, the skipped ones and the times when it closes.
+A pass runs at most four times a second (once in pause), on a grid of
+256 to 2048 columns of samples; after a late frame none for a second,
+then lighter (fewer columns) or rarer (up to one every 2 s), as after a
+pass that took more than 10 % of a frame; denser again below 3 %. Where
+late frames keep following the lightest, rarest passes it stops and says
+so. kodi.log has the frames, the passes, the skipped ones and the times
+when it closes.
 
-In native Dolby Vision the output measured is the picture before it is packed for the display
-(GetCaptureFramebuffer(), as the captures of the video read it) and the window is drawn as the menus
-are: the Dolby Vision signal is never changed. The input of a Dolby Vision picture that Hades maps
-is not measured (the window says so), nor that of Kodi's own renderer; with 3D, only the left eye.
+In native Dolby Vision the output measured is the picture before it is
+packed for the display (GetCaptureFramebuffer(), as the captures of the
+video read it) and the window is drawn as the menus are: the Dolby
+Vision signal is never changed. The input of a Dolby Vision picture that
+Hades maps is not measured (the window says so), nor that of Kodi's own
+renderer; with 3D, only the left eye.
 
-The window (DialogHadesScopes.xml in system/hades/scopes) is for every skin; the graphs are textures
-drawn into the places of its image controls 10 to 13.
+The window (DialogHadesScopes.xml in system/hades/scopes) is for every
+skin; the graphs are textures drawn into the places of its image
+controls 10 to 13.
 ---
  addons/skin.estuary/xml/Variables.xml         |    2 +
  addons/skin.estuary/xml/VideoOSD.xml          |   10 +

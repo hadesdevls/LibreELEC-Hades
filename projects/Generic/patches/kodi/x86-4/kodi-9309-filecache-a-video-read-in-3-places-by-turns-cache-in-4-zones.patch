@@ -1,0 +1,610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:27:01 +0000
+Subject: [PATCH] [Hades][FileCache] A video read in 3+ places by turns: cache
+ in 4 zones
+
+Kodi's cache of a video (CDoubleCache) keeps two zones of the file: the
+one being read and the one read before it. A file that the player reads
+in three places or more by turns (streams far apart in the file, read
+one after the other) makes it drop, at each jump, the zone that the next
+jump asks for, so every jump goes back to the source for a range it had
+just held. Over a network each of those jumps is a new request, and
+what was on its way is thrown away.
+
+Now, when the file comes back three times in a row for what a zone held
+before it was given to another place, with no zone having the place in
+between, the same memory goes to up to four zones, each with half of
+what it had, and the zone given to a new place is the one used longest
+ago. A file read in one or two places never comes back for what a zone
+dropped (a seek of the user may, once, and a hit resets the count), and
+is cached exactly as before. The memory is not shared where a zone would
+be left with less than two chunks ahead, nor in the cache on disk, and
+closing the file gives the zone in use back its whole memory. The zones
+are kept until Close(), so the reading thread never meets a deleted one.
+CFileCache follows the room ahead of the zone in use after each reset
+for its level and its slow read rule (m_maxForward, now atomic: the
+cache thread writes it, IoControl() reads it from the player's thread).
+
+A host test with Kodi's own caches and a source that is a local file,
+23.4 MiB read: in three places by turns, 1687.5 MiB asked of the source
+before, 32.2 MiB now; in one and two places, the same as before.
+
+Over HTTP with 20 ms before each answer and 100 Mbit/s for everything,
+25 s of a video read in three places by turns: 2028 requests and
+1119 MB sent before, playing 25.6 s took 100.2 s with 6 waits; now 496
+requests and 436 MB, 39.4 s for 25.3 s with 1 wait. Read in one place
+(2 requests, 192 MB) and in two places by turns (25 and 27 requests,
+212 MB), as before. Each turn to another zone still makes the source
+continue that zone from its end with a new request.
+
+LibreELEC Hades issue #51 (a video over SMB whose source gave six times
+what the film asked for) led to it; whether that file is read in three
+places was not verified.
+---
+ xbmc/filesystem/CacheStrategy.cpp | 213 +++++++++++++++++++++++-------
+ xbmc/filesystem/CacheStrategy.h   |  44 +++++-
+ xbmc/filesystem/CircularCache.cpp |  29 +++-
+ xbmc/filesystem/CircularCache.h   |   4 +
+ xbmc/filesystem/FileCache.cpp     |  22 ++-
+ xbmc/filesystem/FileCache.h       |   5 +-
+ 6 files changed, 258 insertions(+), 59 deletions(-)
+
+diff --git a/xbmc/filesystem/CacheStrategy.cpp b/xbmc/filesystem/CacheStrategy.cpp
+index 7aaeec9fde1c9d3c134ea6754b5e568c77616839..a41fa5d95890ebbc374da6bf9006ca8973f43d80 100644
+--- a/xbmc/filesystem/CacheStrategy.cpp
++++ b/xbmc/filesystem/CacheStrategy.cpp
+@@ -289,138 +289,236 @@ CCacheStrategy *CSimpleFileCache::CreateNew()
+ }
+ 
+ 
+-CDoubleCache::CDoubleCache(CCacheStrategy *impl)
++CDoubleCache::CDoubleCache(CCacheStrategy* impl, int64_t minForward)
++  : m_pCache(impl), m_minForward(minForward)
+ {
+   assert(NULL != impl);
+-  m_pCache = impl;
+-  m_pCacheOld = NULL;
++  m_zones[0] = impl;
++  for (size_t i = 0; i < MAX_ZONES; ++i)
++    m_order[i] = i;
+ }
+ 
+ CDoubleCache::~CDoubleCache()
+ {
+-  delete m_pCache;
+-  delete m_pCacheOld;
++  for (auto& zone : m_zones)
++    delete zone.exchange(nullptr);
+ }
+ 
+ int CDoubleCache::Open()
+ {
+-  return m_pCache->Open();
++  return m_pCache.load()->Open();
+ }
+ 
+ void CDoubleCache::Close()
+ {
+-  m_pCache->Close();
+-  if (m_pCacheOld)
++  CCacheStrategy* cache = m_pCache;
++  cache->Close();
++  // (Hades: the zones but the one in use go, and it gets back the memory it was made with)
++  for (auto& zone : m_zones)
+   {
+-    delete m_pCacheOld;
+-    m_pCacheOld = NULL;
++    if (zone.load() != cache)
++      delete zone.exchange(nullptr);
++    else
++      zone = nullptr;
+   }
++  m_zones[0] = cache;
++  for (size_t i = 0; i < MAX_ZONES; ++i)
++    m_order[i] = i;
++  m_count = 1;
++  if (m_shared)
++    cache->ShareMemory(1);
++  m_shared = false;
++  m_maxZones = 2;
++  m_dropped.fill({-1, -1});
++  m_missesInDropped = 0;
+ }
+ 
+ size_t CDoubleCache::GetMaxWriteSize(const size_t& iRequestSize)
+ {
+-  return m_pCache->GetMaxWriteSize(iRequestSize); // NOTE: Check the active cache only
++  return m_pCache.load()->GetMaxWriteSize(iRequestSize); // NOTE: Check the active cache only
+ }
+ 
+ int CDoubleCache::WriteToCache(const char *pBuffer, size_t iSize)
+ {
+-  return m_pCache->WriteToCache(pBuffer, iSize);
++  return m_pCache.load()->WriteToCache(pBuffer, iSize);
+ }
+ 
+ int CDoubleCache::ReadFromCache(char *pBuffer, size_t iMaxSize)
+ {
+-  return m_pCache->ReadFromCache(pBuffer, iMaxSize);
++  return m_pCache.load()->ReadFromCache(pBuffer, iMaxSize);
+ }
+ 
+ int64_t CDoubleCache::WaitForData(uint32_t iMinAvail, std::chrono::milliseconds timeout)
+ {
+-  return m_pCache->WaitForData(iMinAvail, timeout);
++  return m_pCache.load()->WaitForData(iMinAvail, timeout);
+ }
+ 
+ int64_t CDoubleCache::Seek(int64_t iFilePosition)
+ {
+-  /* Check whether position is NOT in our current cache but IS in our old cache.
++  /* Check whether position is NOT in our current cache but IS in another zone.
+    * This is faster/more efficient than having to possibly wait for data in the
+    * Seek() call below
+    */
+-  if (!m_pCache->IsCachedPosition(iFilePosition) &&
+-       m_pCacheOld && m_pCacheOld->IsCachedPosition(iFilePosition))
++  CCacheStrategy* cache = m_pCache;
++  if (!cache->IsCachedPosition(iFilePosition))
+   {
+-    // Return error to trigger a seek event which will swap the caches:
+-    return CACHE_RC_ERROR;
++    for (const auto& slot : m_zones)
++    {
++      CCacheStrategy* zone = slot.load();
++      if (zone && zone != cache && zone->IsCachedPosition(iFilePosition))
++      {
++        // Return error to trigger a seek event which will swap the caches:
++        return CACHE_RC_ERROR;
++      }
++    }
+   }
+ 
+-  return m_pCache->Seek(iFilePosition); // Normal seek
++  return cache->Seek(iFilePosition); // Normal seek
++}
++
++// Hades: the zone at m_order[index] becomes the one in use
++void CDoubleCache::Use(size_t index)
++{
++  const size_t slot = m_order[index];
++  for (size_t i = index; i > 0; --i)
++    m_order[i] = m_order[i - 1];
++  m_order[0] = slot;
++  m_pCache = Zone(slot);
++}
++
++// Hades: the memory goes from two zones to four, each zone with half of what it had (what they held
++// is dropped: the zone in use is moving to another place, and the other is to be dropped at the next
++// jump). Not where the zones are not in memory, nor where a quarter would be less than the room
++// ahead that a zone keeps.
++bool CDoubleCache::ShareAmongMoreZones()
++{
++  if (m_pCache.load()->GetForwardSize() / 2 < std::max<int64_t>(m_minForward, 1))
++    return false;
++  for (size_t i = 0; i < m_count; ++i)
++  {
++    if (!Zone(m_order[i])->ShareMemory(2))
++      return false;
++  }
++  m_shared = true;
++  m_maxZones = MAX_ZONES;
++  CLog::Log(LOGINFO,
++            "CDoubleCache::{} - ({}) the file is read in three places or more by turns: its memory "
++            "goes to {} zones, {} bytes ahead of the reader in each",
++            __FUNCTION__, fmt::ptr(this), MAX_ZONES, m_pCache.load()->GetForwardSize());
++  return true;
+ }
+ 
+ bool CDoubleCache::Reset(int64_t iSourcePosition)
+ {
+-  /* Check if we should (not) swap the caches. Note that when both caches have the
+-   * requested position, we prefer the cache that has the most forward data
++  /* Check if we should (not) swap the caches. Note that when more zones have the
++   * requested position, we prefer the one that has the most forward data, the
++   * zone in use on a tie
+    */
+-  if (m_pCache->IsCachedPosition(iSourcePosition) &&
+-      (!m_pCacheOld || !m_pCacheOld->IsCachedPosition(iSourcePosition) ||
+-       m_pCache->CachedDataEndPos() >= m_pCacheOld->CachedDataEndPos()))
++  size_t found = m_count;
++  for (size_t i = 0; i < m_count; ++i)
+   {
+-    // No swap: Just use current cache
+-    return m_pCache->Reset(iSourcePosition);
++    CCacheStrategy* zone = Zone(m_order[i]);
++    if (zone->IsCachedPosition(iSourcePosition) &&
++        (found == m_count || zone->CachedDataEndPos() > Zone(m_order[found])->CachedDataEndPos()))
++      found = i;
++  }
++  if (found < m_count)
++  {
++    m_missesInDropped = 0; // (Hades: a zone had it)
++    // No swap (found == 0): Just use current cache
++    Use(found);
++    return m_pCache.load()->Reset(iSourcePosition);
+   }
+ 
+-  // Need to swap caches
+-  CCacheStrategy* pCacheTmp;
+-  if (!m_pCacheOld)
++  // Hades: no zone has it. Where the file comes back for what a zone held when it was given to
++  // another place, three misses in a row with no zone having the place in between, it is read in
++  // three places or more by turns: with two zones each jump drops what is asked next (#51), so the
++  // same memory goes to four. A file read in one or two places misses ahead of what its zones hold,
++  // never in what they dropped; a seek of the user may, once for each place, and the next jump
++  // finds its place in a zone.
++  bool inDropped = false;
++  for (const auto& [start, end] : m_dropped)
++    inDropped = inDropped || (start >= 0 && iSourcePosition >= start && iSourcePosition <= end);
++  m_missesInDropped = inDropped ? m_missesInDropped + 1 : 0;
++  if (!m_shared && !m_shareRefused && m_missesInDropped >= 3)
++    m_shareRefused = !ShareAmongMoreZones();
++
++  CCacheStrategy* previous = m_pCache;
++  size_t index = m_count;
++  if (m_count < m_maxZones)
+   {
+-    pCacheTmp = m_pCache->CreateNew();
++    // Need to swap caches
++    CCacheStrategy* pCacheTmp = previous->CreateNew();
++    if (m_shared)
++      pCacheTmp->ShareMemory(2);
+     if (pCacheTmp->Open() != CACHE_RC_OK)
+     {
+       delete pCacheTmp;
+-      return m_pCache->Reset(iSourcePosition);
++      if (m_count == 1)
++        return previous->Reset(iSourcePosition);
++    }
++    else
++    {
++      size_t slot = 0;
++      while (Zone(slot))
++        ++slot;
++      m_zones[slot] = pCacheTmp;
++      m_order[m_count] = slot;
++      index = m_count++;
+     }
+   }
+-  else
++  if (index == m_count)
+   {
+-    pCacheTmp = m_pCacheOld;
++    // the zone used longest ago
++    index = m_count - 1;
++    CCacheStrategy* zone = Zone(m_order[index]);
++    if (zone->CachedDataEndPos() > zone->CachedDataStartPos())
++    {
++      for (size_t i = m_dropped.size() - 1; i > 0; --i)
++        m_dropped[i] = m_dropped[i - 1];
++      m_dropped[0] = {zone->CachedDataStartPos(), zone->CachedDataEndPos()};
++    }
+   }
+ 
+   // Perform actual swap:
+-  m_pCacheOld = m_pCache;
+-  m_pCache = pCacheTmp;
++  Use(index);
++  CCacheStrategy* cache = m_pCache;
+ 
+   // If new active cache still doesn't have this position, log it
+-  if (!m_pCache->IsCachedPosition(iSourcePosition))
++  if (!cache->IsCachedPosition(iSourcePosition))
+   {
+     CLog::Log(LOGDEBUG, "CDoubleCache::{} - ({}) Cache miss for {} with new={}-{} and old={}-{}",
+-              __FUNCTION__, fmt::ptr(this), iSourcePosition, m_pCache->CachedDataStartPos(),
+-              m_pCache->CachedDataEndPos(), m_pCacheOld->CachedDataStartPos(),
+-              m_pCacheOld->CachedDataEndPos());
++              __FUNCTION__, fmt::ptr(this), iSourcePosition, cache->CachedDataStartPos(),
++              cache->CachedDataEndPos(), previous->CachedDataStartPos(),
++              previous->CachedDataEndPos());
+   }
+ 
+-  return m_pCache->Reset(iSourcePosition);
++  return cache->Reset(iSourcePosition);
+ }
+ 
+ void CDoubleCache::EndOfInput()
+ {
+-  m_pCache->EndOfInput();
++  m_pCache.load()->EndOfInput();
+ }
+ 
+ bool CDoubleCache::IsEndOfInput()
+ {
+-  return m_pCache->IsEndOfInput();
++  return m_pCache.load()->IsEndOfInput();
+ }
+ 
+ void CDoubleCache::ClearEndOfInput()
+ {
+-  m_pCache->ClearEndOfInput();
++  m_pCache.load()->ClearEndOfInput();
+ }
+ 
+ int64_t CDoubleCache::CachedDataStartPos()
+ {
+-  return m_pCache->CachedDataStartPos();
++  return m_pCache.load()->CachedDataStartPos();
+ }
+ 
+ int64_t CDoubleCache::CachedDataEndPos()
+ {
+-  return m_pCache->CachedDataEndPos();
++  return m_pCache.load()->CachedDataEndPos();
+ }
+ 
+ int64_t CDoubleCache::CachedDataEndPosIfSeekTo(int64_t iFilePosition)
+@@ -429,19 +527,32 @@ int64_t CDoubleCache::CachedDataEndPosIfSeekTo(int64_t iFilePosition)
+    * Note that we select the cache that has the most forward data already cached
+    * for this position
+    */
+-  int64_t ret = m_pCache->CachedDataEndPosIfSeekTo(iFilePosition);
+-  if (m_pCacheOld)
+-    return std::max(ret, m_pCacheOld->CachedDataEndPosIfSeekTo(iFilePosition));
++  int64_t ret = m_pCache.load()->CachedDataEndPosIfSeekTo(iFilePosition);
++  for (const auto& slot : m_zones)
++  {
++    if (CCacheStrategy* zone = slot.load())
++      ret = std::max(ret, zone->CachedDataEndPosIfSeekTo(iFilePosition));
++  }
+   return ret;
+ }
+ 
+ bool CDoubleCache::IsCachedPosition(int64_t iFilePosition)
+ {
+-  return m_pCache->IsCachedPosition(iFilePosition) || (m_pCacheOld && m_pCacheOld->IsCachedPosition(iFilePosition));
++  for (const auto& slot : m_zones)
++  {
++    CCacheStrategy* zone = slot.load();
++    if (zone && zone->IsCachedPosition(iFilePosition))
++      return true;
++  }
++  return false;
+ }
+ 
+ CCacheStrategy *CDoubleCache::CreateNew()
+ {
+-  return new CDoubleCache(m_pCache->CreateNew());
++  return new CDoubleCache(m_pCache.load()->CreateNew(), m_minForward);
+ }
+ 
++int64_t CDoubleCache::GetForwardSize()
++{
++  return m_pCache.load()->GetForwardSize();
++}
+diff --git a/xbmc/filesystem/CacheStrategy.h b/xbmc/filesystem/CacheStrategy.h
+index 193364f210740e2df71e18ba9cf13c505d5f3361..a625a8e199e274f195eb297680a777c04d85ec0c 100644
+--- a/xbmc/filesystem/CacheStrategy.h
++++ b/xbmc/filesystem/CacheStrategy.h
+@@ -10,9 +10,11 @@
+ 
+ #include "threads/Event.h"
+ 
++#include <array>
+ #include <atomic>
+ #include <stdint.h>
+ #include <string>
++#include <utility>
+ 
+ namespace XFILE {
+ 
+@@ -56,6 +58,17 @@ public:
+ 
+   virtual CCacheStrategy *CreateNew() = 0;
+ 
++  /*!
++   \brief Hades: hold 1/parts of the memory the cache was made with, dropping what it holds. An open
++          cache takes its new memory at once, freeing the old one first. CDoubleCache shares its
++          memory among more zones with it.
++   \return false where the cache is not in memory (it is left as it is)
++   */
++  virtual bool ShareMemory(unsigned int /* parts */) { return false; }
++
++  //! Hades: the room for data ahead of the reader, in bytes; 0 where it has no bound (on disk)
++  virtual int64_t GetForwardSize() { return 0; }
++
+   CEvent m_space;
+ protected:
+   std::atomic<bool> m_bEndOfInput{false}; // set by the cache thread, read by the reader
+@@ -101,7 +114,9 @@ protected:
+ 
+ class CDoubleCache : public CCacheStrategy{
+ public:
+-  explicit CDoubleCache(CCacheStrategy *impl);
++  //! (Hades: minForward, the least room ahead of the reader that a zone keeps when the memory is
++  //! shared among more zones, Reset())
++  explicit CDoubleCache(CCacheStrategy* impl, int64_t minForward = 0);
+   ~CDoubleCache() override;
+ 
+   int Open() override;
+@@ -124,10 +139,33 @@ public:
+   bool IsCachedPosition(int64_t iFilePosition) override;
+ 
+   CCacheStrategy *CreateNew() override;
++  int64_t GetForwardSize() override; // (Hades: of the zone in use)
+ 
+ protected:
+-  CCacheStrategy *m_pCache;
+-  CCacheStrategy *m_pCacheOld;
++  // Hades: the zones of the cache, each a part of the file that the demuxer reads, in a cache of its
++  // own. Two at most, each with half of the memory, as Kodi had it; once the file is read in three
++  // places or more by turns, where two zones drop at each jump what is asked next, four, each with a
++  // quarter of the same memory (Reset()). A zone keeps its slot until Close(): the reader asks the
++  // zones while the cache thread changes the one in use (Seek(), IsCachedPosition()).
++  static constexpr size_t MAX_ZONES = 4;
++  CCacheStrategy* Zone(size_t slot) const { return m_zones[slot].load(); }
++  void Use(size_t index);
++  bool ShareAmongMoreZones();
++
++  std::array<std::atomic<CCacheStrategy*>, MAX_ZONES> m_zones{};
++  std::atomic<CCacheStrategy*> m_pCache; // the zone in use
++  // (the cache thread from here on) the slots by their last use, the zone in use first
++  std::array<size_t, MAX_ZONES> m_order{};
++  size_t m_count = 1;
++  size_t m_maxZones = 2;
++  bool m_shared = false; // the memory is shared among four zones
++  bool m_shareRefused = false; // the zones cannot share it (a cache on disk)
++  int64_t m_minForward = 0;
++  // the part of the file that each of the last zones given to another place held (start, end), the
++  // latest first; and how many misses in a row were in one of them
++  std::array<std::pair<int64_t, int64_t>, 3> m_dropped{
++      {{-1, -1}, {-1, -1}, {-1, -1}}};
++  int m_missesInDropped = 0;
+ };
+ 
+ }
+diff --git a/xbmc/filesystem/CircularCache.cpp b/xbmc/filesystem/CircularCache.cpp
+index 88c0b67bf14cff791907897f38ce24ab7ac74cea..7d3441ed5533d7a7a9c84d3c6ee170c8e5530aa6 100644
+--- a/xbmc/filesystem/CircularCache.cpp
++++ b/xbmc/filesystem/CircularCache.cpp
+@@ -22,7 +22,9 @@ CCircularCache::CCircularCache(size_t front, size_t back)
+   : CCacheStrategy(),
+     m_buf(NULL),
+     m_size(front + back),
+-    m_size_back(back)
++    m_size_back(back),
++    m_sizeMade(front + back),
++    m_backMade(back)
+ #ifdef TARGET_WINDOWS
+     ,
+     m_handle(NULL)
+@@ -274,6 +276,29 @@ bool CCircularCache::IsCachedPosition(int64_t iFilePosition)
+ 
+ CCacheStrategy *CCircularCache::CreateNew()
+ {
+-  return new CCircularCache(m_size - m_size_back, m_size_back);
++  return new CCircularCache(m_sizeMade - m_backMade, m_backMade);
++}
++
++// Hades: what it holds is dropped; the old buffer is freed before the new one is made, so that the
++// memory of the zones of a CDoubleCache never adds up to more than the memory it was given
++bool CCircularCache::ShareMemory(unsigned int parts)
++{
++  if (parts == 0)
++    return false;
++  std::unique_lock lock(m_sync);
++  const bool open = m_buf != NULL;
++  if (open)
++    Close();
++  m_size = m_sizeMade / parts;
++  m_size_back = m_backMade / parts;
++  if (open)
++    return Open() == CACHE_RC_OK;
++  m_beg = m_end = m_cur = 0;
++  return true;
++}
++
++int64_t CCircularCache::GetForwardSize()
++{
++  return static_cast<int64_t>(m_size - m_size_back);
+ }
+ 
+diff --git a/xbmc/filesystem/CircularCache.h b/xbmc/filesystem/CircularCache.h
+index 437e73d0c503527b4d5f41560cd98d4547bc2a4e..2d92079cf5bb0396a63ee34234551f693031fac4 100644
+--- a/xbmc/filesystem/CircularCache.h
++++ b/xbmc/filesystem/CircularCache.h
+@@ -37,6 +37,8 @@ public:
+     bool IsCachedPosition(int64_t iFilePosition) override;
+ 
+     CCacheStrategy *CreateNew() override;
++    bool ShareMemory(unsigned int parts) override; // (Hades)
++    int64_t GetForwardSize() override; // (Hades)
+ protected:
+   int64_t m_beg = 0; /**< index in file (not buffer) of beginning of valid data */
+   int64_t m_end = 0; /**< index in file (not buffer) of end of valid data */
+@@ -44,6 +46,8 @@ protected:
+     uint8_t          *m_buf;       /**< buffer holding data */
+     size_t            m_size;      /**< size of data buffer used (m_buf) */
+     size_t            m_size_back; /**< guaranteed size of back buffer (actual size can be smaller, or larger if front buffer doesn't need it) */
++    const size_t      m_sizeMade; /**< (Hades) m_size and m_size_back as made, ShareMemory() */
++    const size_t      m_backMade;
+     CCriticalSection  m_sync;
+     CEvent            m_written;
+ #ifdef TARGET_WINDOWS
+diff --git a/xbmc/filesystem/FileCache.cpp b/xbmc/filesystem/FileCache.cpp
+index 427a77237d05088aa6ca370f7024996537e5ee22..65ebc082a441eeb91dd523a93f454cd1ec7ddd8c 100644
+--- a/xbmc/filesystem/FileCache.cpp
++++ b/xbmc/filesystem/FileCache.cpp
+@@ -229,7 +229,7 @@ bool CFileCache::Open(const CURL& url)
+       // Use cache on disk
+       m_pCache = std::make_unique<CSimpleFileCache>();
+       m_forwardCacheSize = 0;
+-      m_maxForward = m_fileSize;
++      m_maxForward = m_fileSize.load(); // (Hades: both are atomics)
+     }
+     else
+     {
+@@ -279,7 +279,10 @@ bool CFileCache::Open(const CURL& url)
+     if (m_flags & READ_MULTI_STREAM)
+     {
+       // If READ_MULTI_STREAM flag is set: Double buffering is required
+-      m_pCache = std::make_unique<CDoubleCache>(m_pCache.release());
++      // (Hades: and more zones in the same memory where the file asks for it, each holding at least
++      // two chunks ahead)
++      m_pCache = std::make_unique<CDoubleCache>(m_pCache.release(),
++                                                static_cast<int64_t>(m_chunkSize) * 2);
+     }
+   }
+ 
+@@ -389,6 +392,7 @@ void CFileCache::Process()
+           if (m_pCache->Seek(m_readPos) != m_readPos)
+           {
+             const bool completeReset = m_pCache->Reset(m_readPos);
++            FollowForwardSize(); // (Hades)
+             m_writePos = m_pCache->CachedDataEndPos();
+             average.Reset(m_writePos, completeReset);
+             limiter.Reset(m_writePos);
+@@ -406,6 +410,7 @@ void CFileCache::Process()
+       {
+         m_pCache->ClearEndOfInput();
+         const bool bCompleteReset = m_pCache->Reset(m_seekPos);
++        FollowForwardSize(); // (Hades)
+         m_readPos = m_seekPos;
+         m_writePos = m_pCache->CachedDataEndPos();
+         assert(m_writePos == cacheMaxPos);
+@@ -629,6 +634,19 @@ void CFileCache::Process()
+   }
+ }
+ 
++// Hades: the room ahead of the reader of the cache in use, which a CDoubleCache halves once it shares
++// its memory among more zones: the level of the cache that the player is told (maxforward) and the
++// measure of a slow source follow it. Unchanged for a cache on disk (no bound) and for one or two zones.
++void CFileCache::FollowForwardSize()
++{
++  const int64_t forward = m_pCache->GetForwardSize();
++  if (forward > 0 && m_forwardCacheSize != 0 && forward != m_forwardCacheSize)
++  {
++    m_forwardCacheSize = forward;
++    m_maxForward = forward;
++  }
++}
++
+ void CFileCache::OnExit()
+ {
+   m_bStop = true;
+diff --git a/xbmc/filesystem/FileCache.h b/xbmc/filesystem/FileCache.h
+index 975145b5b7fd3b8b76214bdf7af95ffb189b0134..375606a924755e8c7f38892fad35aa8d241b78a0 100644
+--- a/xbmc/filesystem/FileCache.h
++++ b/xbmc/filesystem/FileCache.h
+@@ -130,6 +130,8 @@ public:
+     //! the cache thread, when the source failed with nothing left in the cache: true when it is
+     //! reopened (after a pause), false when the cache gives up on it (m_sourceFailed, or its end)
+     bool ReopenStalledSource(ssize_t iRead);
++    //! Hades: the room ahead of the reader of the cache in use, after a Reset() of it
++    void FollowForwardSize();
+ 
+     std::unique_ptr<CCacheStrategy> m_pCache;
+     int m_seekPossible = 0;
+@@ -148,7 +150,8 @@ public:
+     uint32_t m_writeRateActual = 0;
+     uint32_t m_writeRateLowSpeed = 0;
+     int64_t m_forwardCacheSize = 0;
+-    int64_t m_maxForward = 0;
++    //! (Hades: atomic: the cache thread follows the room ahead of the zones, IoControl() reads it)
++    std::atomic<int64_t> m_maxForward{0};
+     bool m_bFilling = false;
+     int m_sourceReopens = 0; // consecutive reopens of a source that stopped before the end
+     std::atomic<int64_t> m_fileSize;

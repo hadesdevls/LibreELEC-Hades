@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:25:39 +0000
+Subject: [PATCH] [Hades][DVBridge] HDR10 scenes: a short scene keeps the
+ previous average
+
+What changes: with "HDR10 mapped: brightness" at "Highlights first"
+and "HDR10 mapped scene by scene", the average of a scene, which
+libplacebo's dynamic target turns into an exposure for the whole
+picture, is no longer taken from a scene that is known, on its first
+picture, to end within the pictures measured after it. Such a scene
+keeps the average of the scene before. dvbridge_measured now tells
+whether a cut was found among the pictures measured after the one
+taken (dvbridge_measured_l1::ahead_cut, not in the metadata) and Kodi
+hands it to the scene map with the rest. The brightest of the scene is
+taken as before, so nothing is clipped, and the mapping without
+"Highlights first" is the same, byte for byte.
+
+Why: the cuts that the measurement finds include changes within a
+shot (a flash, an explosion, a flicker, fast motion). The faithful map
+hardly moves at those, since BT.2390 leaves the picture as mastered
+below its knee, but the dynamic target moves the whole picture with
+the average, and a new average at a cut found within a shot changed
+the curve by more than 1 Delta E ITP from one picture to the next. A
+scene that ends within the 2 pictures measured ahead was one of those
+16 times in 25 over the measurements of two films. A real shot that
+short keeps the exposure of the shot before it, which is no change.
+
+How it was checked: over the per-picture measurements of two films
+(17,520 and 2,880 pictures, mastering displays of 4,000 and 1,000 cd/m2,
+the shots as their Dolby Vision RPUs mark them), mapped with BT.2390 and
+the dynamic target to displays of 100, 203 and 600 cd/m2, the changes of
+the curve of more than 1 Delta E ITP within a shot went from 19, 17 and
+14 to 9, 8 and 7 on the one, and from 7, 2 and 4 to 5, 2 and 4 on the
+other; nothing clipped before or after, and every other strategy
+simulated gave the same numbers as before. Measured 4 pictures ahead,
+17, 16 and 14 became 7, 7 and 5. The rest are cuts found within a long
+shot where the picture changes as much as at a cut and stays changed; a
+rule that also held most of those (a new average only where it is more
+than 256 codes from that of the scene before as measured so far) brought
+them to 5, 5 and 5 but took the 4,000 cd/m2 film further from its master
+(11.5 Delta E ITP against 9.2 at 100 cd/m2), and was not taken. The
+scenes test of the bridge checks the average picture by picture and the
+cut told ahead against what the measurement tells of those pictures.
+---
+ tools/dvbridge/dvbridge_measured.c            |  9 +++++++--
+ tools/dvbridge/dvbridge_measured.h            |  4 ++++
+ tools/dvbridge/dvbridge_scene_map.c           | 19 +++++++++++++++++--
+ tools/dvbridge/dvbridge_scene_map.h           | 11 +++++++++--
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  4 +++-
+ 5 files changed, 40 insertions(+), 7 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_measured.c b/tools/dvbridge/dvbridge_measured.c
+index 5cdf8cfd7b6173352fd79359c7f218bcd6d07a65..3c8f08fa61f69a962436952f2dee67e85474ef51 100644
+--- a/tools/dvbridge/dvbridge_measured.c
++++ b/tools/dvbridge/dvbridge_measured.c
+@@ -359,11 +359,14 @@ static bool step(struct dvbridge_measured *m, unsigned i)
+     const float *before = flash ? m->last_grid : p->grid;
+     /* (Hades: and the brightest of the scene up to each of those, nearest first) */
+     m->sent.ahead_n = 0;
++    m->sent.ahead_cut = false;
+     for (unsigned j = i + 1; j < m->count; ++j) {
+         bool other;
+         if (is_cut(m, before, &m->kept[j], j + 1 < m->count ? &m->kept[j + 1] : NULL,
+-                   mad(m->kept[j].grid, before), &other))
++                   mad(m->kept[j].grid, before), &other)) {
++            m->sent.ahead_cut = true;
+             break;
++        }
+         scene_add(&known, &m->kept[j], m->p.avg_window);
+         if (known.n && m->sent.ahead_n < DVBRIDGE_MEASURED_AHEAD_MAX) {
+             unsigned c[3];
+@@ -427,8 +430,10 @@ bool dvbridge_measured_take(struct dvbridge_measured *m, double pts, struct dvbr
+         cut = step(m, 0);
+     *l1 = m->sent;
+     /* (Hades: what is ahead is told of a picture that was measured: else it is of another one) */
+-    if (!found)
++    if (!found) {
+         l1->ahead_n = 0;
++        l1->ahead_cut = false;
++    }
+     l1->refresh = m->sent.measured && (cut || m->late_cut);
+     if (m->sent.measured)
+         m->late_cut = false;
+diff --git a/tools/dvbridge/dvbridge_measured.h b/tools/dvbridge/dvbridge_measured.h
+index eed65ce5c93af2bf2e3523d2931e3d63a27f0bde..e8bc5e082910e90b2fc857f3ff6d5997b3b6b659 100644
+--- a/tools/dvbridge/dvbridge_measured.h
++++ b/tools/dvbridge/dvbridge_measured.h
+@@ -108,6 +108,10 @@ struct dvbridge_measured_l1 {
+      * (dvbridge_scene_map.h). */
+     unsigned ahead_n;
+     unsigned ahead_max_pq[DVBRIDGE_MEASURED_AHEAD_MAX];
++    /* Hades: a cut was found among the pictures measured after it: its scene ends within them (a flash or a flicker
++     * of a few pictures, or a shot as short). Not in the metadata: for a dynamic target that does not take the
++     * average of such a scene (dvbridge_scene_map.h). */
++    bool ahead_cut;
+ };
+ 
+ struct dvbridge_measured;
+diff --git a/tools/dvbridge/dvbridge_scene_map.c b/tools/dvbridge/dvbridge_scene_map.c
+index 2cedc410f96467c41103f9925c70374444cf3129..7a42efa41cb62d2665819cf73f9b9578a98ad3a7 100644
+--- a/tools/dvbridge/dvbridge_scene_map.c
++++ b/tools/dvbridge/dvbridge_scene_map.c
+@@ -56,10 +56,25 @@ bool dvbridge_scene_map_next(struct dvbridge_scene_map *s, const struct dvbridge
+     max_pq = max_pq > bound ? bound : max_pq;
+     shown = shown > bound ? bound : shown;
+     if (picture->measured && (picture->refresh || !s->present)) {
+-        /* a new scene (or the first one measured): taken as it is */
++        /* a new scene (or the first one measured): taken as it is; but its average, which moves the whole picture
++         * under a dynamic target, not where a cut is measured within the pictures after its first one: a scene that
++         * short was more often a flash, an explosion, a flicker or fast motion within one shot than a shot of its
++         * own (16 times in 25 over the measurements of two films, measured 2 pictures ahead), and its average, then
++         * the next scene's, moved the whole picture by more than 1 Delta E ITP from one picture to the next within
++         * the shot. It keeps the average of the scene before: a shot that short keeps the exposure of the one
++         * before it, which is no change at all. (Over those films, mapped with libplacebo's dynamic target to
++         * displays of 100, 203 and 600 cd/m2, the changes of the curve of more than 1 Delta E ITP within a shot
++         * went from 19, 17 and 14 to 9, 8 and 7 on the one, and from 7, 2 and 4 to 5, 2 and 4 on the other; the
++         * brightest is taken as before, and nothing is clipped.) */
++        const bool keep = s->present && picture->ahead_cut;
+         s->present = true;
+         s->max = max_pq;
+-        s->avg = picture->avg_pq < s->max ? picture->avg_pq : s->max ? s->max - 1 : 0;
++        if (keep)
++            s->kept++;
++        else
++            s->avg = picture->avg_pq;
++        if (s->avg >= s->max)
++            s->avg = s->max ? s->max - 1 : 0;
+         s->scenes++;
+     } else if (picture->measured && s->present) {
+         /* within the scene, never down: the brightest up to this picture, where it is above what the mapping has;
+diff --git a/tools/dvbridge/dvbridge_scene_map.h b/tools/dvbridge/dvbridge_scene_map.h
+index 8fda56576e5331f14fc7bcb35404ebd56e971926..d2591113c28344d55c72c254d4eb90d14458c963 100644
+--- a/tools/dvbridge/dvbridge_scene_map.h
++++ b/tools/dvbridge/dvbridge_scene_map.h
+@@ -31,6 +31,9 @@
+  *   as libplacebo takes them: pl_color_space_nominal_luma_ex()): the colourist saw nothing brighter, and a mapping
+  *   from above it would compress what the display can show more than the static metadata do;
+  * - a picture that was not measured in time keeps what the one before it had.
++ * The average of the scene, which only a dynamic target reads (dvbridge_render.c, map_trades()), is taken on the
++ * first picture of a scene and held for it, but not from a scene known on its first picture to end within the
++ * pictures measured after it: that one keeps the average of the scene before (dvbridge_scene_map_next()).
+  * With BT.2390, whose curve leaves the picture as mastered up to a knee that is the higher the dimmer the
+  * brightest it maps from, every picture is then mapped at least as near to the master as by the static metadata,
+  * and the lights up to that peak keep their detail as they do with them.
+@@ -58,17 +61,21 @@ struct dvbridge_scene_map_picture {
+     unsigned ahead_n;
+     unsigned ahead_max_pq[DVBRIDGE_SCENE_MAP_AHEAD_MAX];
+     unsigned avg_pq;       /* the average of its scene as measured (dvbridge_measured_l1::avg_pq, codes) */
++    bool ahead_cut;        /* a cut among the pictures measured after it (dvbridge_measured_l1::ahead_cut) */
+ };
+ 
+ struct dvbridge_scene_map {
+     bool present;      /* a scene is being mapped by */
+     unsigned max;      /* the brightest the mapping was given last (codes) */
+     unsigned avg;      /* the average of the scene as measured on its first picture, held for the scene (codes): for
+-                        * a dynamic target (videoscreen.hadeshdr10brightness), which the average moves */
++                        * a dynamic target (videoscreen.hadeshdr10brightness), which the average moves; that of the
++                        * scene before where this one ends within the pictures measured after its first; always
++                        * below max */
+     unsigned scenes;   /* counts since the last reset, for the log: scenes begun, */
+     unsigned rises;    /* pictures whose brightest rose within a scene with a light on them, */
+     unsigned ramps;    /* pictures whose brightest rose toward a light measured ahead, */
+-    unsigned bounded;  /* and pictures whose measured brightest the static peak held down */
++    unsigned bounded;  /* pictures whose measured brightest the static peak held down, */
++    unsigned kept;     /* and scenes that kept the average of the scene before */
+ };
+ 
+ /* A new video, a seek, or a failure of the measurement: nothing until the next scene is measured */
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 123da9a8e8e10a088e2b6c4935759c330e595792..c279bb74f2d7306b017a35638d2afbfca29abd2e 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7260,11 +7260,13 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+   now.shown_max_pq = l1.shown_max_pq;
+   // (the brightest of the scene up to each picture measured after this one, nearest first, for a
+   // rise that starts on the pictures before a brighter light; and its average, for the dynamic
+-  // target where the user asked for it: SceneTrades())
++  // target where the user asked for it: SceneTrades(), with whether the scene ends among those
++  // pictures, as a flash does: such a scene keeps the average of the one before)
+   now.ahead_n = std::min<unsigned>(l1.ahead_n, DVBRIDGE_SCENE_MAP_AHEAD_MAX);
+   for (unsigned k = 0; k < now.ahead_n; ++k)
+     now.ahead_max_pq[k] = l1.ahead_max_pq[k];
+   now.avg_pq = l1.avg_pq;
++  now.ahead_cut = l1.ahead_cut;
+   now.static_peak = plain.max_luma > 0.0f ? plain.max_luma : plain.max_cll;
+   float max = 0.0f;
+   plain.scene.present = dvbridge_scene_map_next(&m_sceneMap, &now, &max);

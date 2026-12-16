@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:27:32 +0000
+Subject: [PATCH] [VideoPlayer] Keep reading external audio files after a
+ timeless read
+
+CDemuxMultiSource reads a video and the audio files found beside it
+(CUtil::ScanForExternalAudio()) from one priority queue: the demuxer
+furthest behind, by the time of its last packet, is read first. Where a
+read brought no time the queue had no good answer:
+
+- a packet with neither dts nor pts (an empty packet: a read that timed
+  out, a packet of a stream that is not played, a change of the
+  streams; or data without a time) queued its demuxer at
+  DVD_NOPTS_VALUE, about 1.8e19, so that it was not read again until
+  every other demuxer had ended or the user seeked: its streams ran dry
+  meanwhile;
+- a read that gave no packet before the end of its input queued the
+  demuxer at -1, before every other one: while it kept failing no other
+  demuxer was read, and every failed read returned nothing, after which
+  VideoPlayer waited 100 ms (NEXTSTREAM_RETRY) before it read again;
+- a demuxer at its end made the read return nothing too, with the same
+  wait, while the others still had packets.
+
+The order now lives in DemuxReadOrder.h. Times order the demuxers as
+before. A packet with data and no time keeps its demuxer's place: it
+belongs with the packet before it. A read with no data makes the
+demuxer wait one turn, behind the next one. One read tries each demuxer
+at most once until one gives a packet and returns nothing only when
+none had one; a demuxer at its end leaves the order within that read.
+
+Only a video with audio files found beside it, local or on the LAN,
+uses this demuxer: ScanForExternalAudio() skips internet streams.
+
+Checked with a host test that drives the order over demuxers made in
+the test (times interleaved as before, data without a time, an empty
+packet, 40 failed reads, the end of one file, two failures in one read,
+a seek without a start): its 13 checks pass, and Kodi's queue before,
+carried in the test, fails 10 of them. Three mutants of the order fail
+2, 1 and 5 checks, and a source check confirms that CDemuxMultiSource
+reads only through it (all 7 of its checks fail on the code before).
+
+Fixes: bf7958534fe7 ("[videoplayer] Add a demuxer that manages demuxing of multiple streams/files at once.")
+---
+ .../VideoPlayer/DVDDemuxers/CMakeLists.txt    |   1 +
+ .../DVDDemuxers/DemuxMultiSource.cpp          |  63 +++-----
+ .../DVDDemuxers/DemuxMultiSource.h            |  14 +-
+ .../VideoPlayer/DVDDemuxers/DemuxReadOrder.h  | 143 ++++++++++++++++++
+ 4 files changed, 167 insertions(+), 54 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+index f18176ceb6e07a47c8de443a0cd98bb4807d9504..3767b5feb5730d2fb2120e2ddb54691200dc7e40 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+@@ -23,6 +23,7 @@ set(HEADERS BlurayAnalysis.h
+             BlurayOffsetMetadata.h
+             BlurayVc1Rate.h
+             DemuxMultiSource.h
++            DemuxReadOrder.h
+             DemuxReadStall.h
+             DVDDemux.h
+             DVDDemuxBXA.h
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
+index 3ededb108ee435f0a14425ca931d86628f6193ff..a5ae309090d531054d4476a534067d1bc7f86cb4 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.cpp
+@@ -31,10 +31,7 @@ void CDemuxMultiSource::Abort()
+ 
+ void CDemuxMultiSource::Dispose()
+ {
+-  while (!m_demuxerQueue.empty())
+-  {
+-    m_demuxerQueue.pop();
+-  }
++  m_readOrder.Clear();
+ 
+   m_demuxerMap.clear();
+   m_DemuxerToInputStreamMap.clear();
+@@ -143,7 +140,7 @@ bool CDemuxMultiSource::Open(const std::shared_ptr<CDVDInputStream>& pInput)
+ 
+       m_demuxerMap[demuxer->GetDemuxerId()] = demuxer;
+       m_DemuxerToInputStreamMap[demuxer] = *iter;
+-      m_demuxerQueue.emplace(-1.0, demuxer);
++      m_readOrder.Add(demuxer, DVD_NOPTS_VALUE);
+       ++iter;
+     }
+   }
+@@ -163,52 +160,33 @@ bool CDemuxMultiSource::Reset()
+ 
+ DemuxPacket* CDemuxMultiSource::Read()
+ {
+-  if (m_demuxerQueue.empty())
+-    return NULL;
+-
+-  DemuxPtr currentDemuxer = m_demuxerQueue.top().second;
+-  m_demuxerQueue.pop();
+-
+-  if (!currentDemuxer)
+-    return NULL;
+-
+-  DemuxPacket* packet = currentDemuxer->Read();
+-  if (packet)
+-  {
+-    double readTime = 0;
+-    if (packet->dts != DVD_NOPTS_VALUE)
+-      readTime = packet->dts;
+-    else
+-      readTime = packet->pts;
+-    m_demuxerQueue.emplace(readTime, currentDemuxer);
+-  }
+-  else
+-  {
+-    auto input = m_DemuxerToInputStreamMap.find(currentDemuxer);
+-    if (input != m_DemuxerToInputStreamMap.end())
+-    {
+-      if (input->second->IsEOF())
+-      {
+-        CLog::Log(LOGDEBUG, "{} - Demuxer for file {} is at eof, removed it from the queue",
+-                  __FUNCTION__, CURL::GetRedacted(currentDemuxer->GetFileName()));
+-      }
+-      else    //maybe add an error counter?
+-        m_demuxerQueue.emplace(-1.0, currentDemuxer);
+-    }
+-  }
+-
+-  return packet;
++  // Hades: the demuxer furthest behind, and the next one where it has no packet (DemuxReadOrder.h)
++  return m_readOrder.Read([](const DemuxPtr& demuxer) { return demuxer->Read(); },
++                          [this](const DemuxPtr& demuxer)
++                          {
++                            const auto input = m_DemuxerToInputStreamMap.find(demuxer);
++                            // (one without its input is not read again, as before)
++                            if (input == m_DemuxerToInputStreamMap.end())
++                              return true;
++                            if (!input->second->IsEOF())
++                              return false;
++                            CLog::Log(LOGDEBUG,
++                                      "Read - Demuxer for file {} is at eof, removed it from the "
++                                      "queue",
++                                      CURL::GetRedacted(demuxer->GetFileName()));
++                            return true;
++                          });
+ }
+ 
+ bool CDemuxMultiSource::SeekTime(double time, bool backwards, double* startpts)
+ {
+-  DemuxQueue demuxerQueue = DemuxQueue();
++  m_readOrder.Clear();
+   bool ret = false;
+   for (auto& iter : m_demuxerMap)
+   {
+     if (iter.second->SeekTime(time, false, startpts))
+     {
+-      demuxerQueue.emplace(*startpts, iter.second);
++      m_readOrder.Add(iter.second, *startpts);
+       CLog::Log(LOGDEBUG, "{} - starting demuxer from: {:f}", __FUNCTION__, time);
+       ret = true;
+     }
+@@ -217,7 +195,6 @@ bool CDemuxMultiSource::SeekTime(double time, bool backwards, double* startpts)
+       CLog::Log(LOGDEBUG, "{} - failed to start demuxing from: {:f}", __FUNCTION__, time);
+     }
+   }
+-  m_demuxerQueue = demuxerQueue;
+   return ret;
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
+index ebb93eba11ce892ac2f39109c502d7080cfd91f4..b46e46f14cac46c4ae7984601a1de62dd7f1e665 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxMultiSource.h
+@@ -10,24 +10,15 @@
+ 
+ #include "DVDDemux.h"
+ #include "DVDInputStreams/InputStreamMultiSource.h"
++#include "DemuxReadOrder.h"
+ 
+ #include <map>
+-#include <queue>
+ #include <string>
+ #include <utility>
+ #include <vector>
+ 
+ typedef std::shared_ptr<CDVDDemux> DemuxPtr;
+ 
+-struct comparator{
+-  bool operator()(const std::pair<double, DemuxPtr>& x, const std::pair<double, DemuxPtr>& y) const
+-  {
+-    return x.first > y.first;
+-  }
+-};
+-
+-typedef std::priority_queue<std::pair<double, DemuxPtr>, std::vector<std::pair<double, DemuxPtr>>, comparator> DemuxQueue;
+-
+ class CDemuxMultiSource : public CDVDDemux
+ {
+ 
+@@ -59,6 +50,7 @@ private:
+ 
+   std::shared_ptr<InputStreamMultiStreams> m_pInput = NULL;
+   std::map<DemuxPtr, InputStreamPtr> m_DemuxerToInputStreamMap;
+-  DemuxQueue m_demuxerQueue;
++  // Hades: the order in which the demuxers are read (DemuxReadOrder.h)
++  KODI::VIDEOPLAYER::CDemuxReadOrder<DemuxPtr> m_readOrder;
+   std::map<int64_t, DemuxPtr> m_demuxerMap;
+ };
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb730ced19980d98a525f0dae3c85abc694c0d6e
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxReadOrder.h
+@@ -0,0 +1,143 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <utility>
++#include <vector>
++
++namespace KODI::VIDEOPLAYER
++{
++/*!
++ * \brief (Hades) The order in which CDemuxMultiSource reads its demuxers: a video's and those of
++ * the audio files beside it (CUtil::ScanForExternalAudio())
++ *
++ * The demuxer read is the one furthest behind, by the time of the last packet it gave (its dts, or
++ * its pts without one), and of two as far behind, the one that waited longer. That was Kodi's rule;
++ * what changes is what a read that brings no time does:
++ *  - a packet with data and neither time belongs with the packet before it: the demuxer keeps its
++ *    place. Kodi took DVD_NOPTS_VALUE (about 1.8e19) for its time, and that demuxer was read again
++ *    only once every other one had ended, or after a seek: its stream ran dry meanwhile;
++ *  - a read with no data (an empty packet: a read that timed out, a packet of a stream that is not
++ *    played, a change of the streams) or no packet before the end of its input: the demuxer waits
++ *    one turn, behind the demuxer after it. Kodi put a demuxer that gave no packet at -1, before
++ *    every other one, so that no other one was read while it failed; and one that gave an empty
++ *    packet at DVD_NOPTS_VALUE, as above;
++ *  - within one read every demuxer is tried at most once, until one gives a packet, and a demuxer
++ *    at its end leaves the order: the read gives nothing only when none had a packet. Kodi gave
++ *    nothing as soon as one demuxer had nothing, and VideoPlayer waited 100 ms before it read again
++ *    (CInputStreamMultiSource::NextStream(), NEXTSTREAM_RETRY);
++ *  - a demuxer whose time is not known (none read yet, or a seek that gave no start) is read before
++ *    the others, in the order they came.
++ *
++ * \tparam Demuxer what names a demuxer (CDemuxMultiSource: a shared_ptr of it)
++ */
++template<typename Demuxer>
++class CDemuxReadOrder
++{
++public:
++  void Clear() { m_entries.clear(); }
++  bool Empty() const { return m_entries.empty(); }
++  std::size_t Size() const { return m_entries.size(); }
++
++  //! A demuxer to read from a time: DVD_NOPTS_VALUE when it is not known (before any read)
++  void Add(const Demuxer& demuxer, double time)
++  {
++    const double at = time != DVD_NOPTS_VALUE ? time : NOT_KNOWN;
++    m_entries.push_back({demuxer, at, at, ++m_turns, 0});
++  }
++
++  /*!
++   * \brief Read the demuxers in this order until one gives a packet, each at most once
++   * \param read reads a demuxer: its packet (dts, pts and iSize, as DemuxPacket), or nullptr
++   * \param atEnd whether a demuxer that gave no packet is at the end of its input
++   * \return the packet, or nullptr when none gave one
++   */
++  template<typename ReadFn, typename AtEndFn>
++  auto Read(ReadFn&& read, AtEndFn&& atEnd) -> decltype(read(std::declval<const Demuxer&>()))
++  {
++    const uint64_t call = ++m_calls;
++    for (std::size_t i = Front(call, NONE); i != NONE; i = Front(call, NONE))
++    {
++      m_entries[i].call = call;
++      const Demuxer demuxer = m_entries[i].demuxer;
++      auto packet = read(demuxer);
++      if (packet)
++      {
++        if (packet->dts != DVD_NOPTS_VALUE)
++          Place(i, packet->dts);
++        else if (packet->pts != DVD_NOPTS_VALUE)
++          Place(i, packet->pts);
++        else if (packet->iSize > 0)
++          Place(i, m_entries[i].last);
++        else
++          Wait(i);
++        return packet;
++      }
++      if (atEnd(demuxer))
++        m_entries.erase(m_entries.begin() + static_cast<std::ptrdiff_t>(i));
++      else
++        Wait(i);
++    }
++    return {};
++  }
++
++private:
++  static constexpr std::size_t NONE = std::numeric_limits<std::size_t>::max();
++  static constexpr double NOT_KNOWN = std::numeric_limits<double>::lowest();
++
++  struct SEntry
++  {
++    Demuxer demuxer;
++    double time; //!< its place in the order
++    double last; //!< the time of the last packet it gave (NOT_KNOWN: none yet)
++    uint64_t turn; //!< of two at the same time, the lower is read first
++    uint64_t call; //!< the read in which it was tried last
++  };
++
++  //! the first in the order, of those not tried in the read given (0: any) other than the one given
++  std::size_t Front(uint64_t call, std::size_t other) const
++  {
++    std::size_t front = NONE;
++    for (std::size_t i = 0; i < m_entries.size(); ++i)
++    {
++      if (i == other || (call != 0 && m_entries[i].call == call))
++        continue;
++      if (front == NONE || m_entries[i].time < m_entries[front].time ||
++          (m_entries[i].time == m_entries[front].time && m_entries[i].turn < m_entries[front].turn))
++        front = i;
++    }
++    return front;
++  }
++
++  void Place(std::size_t i, double time)
++  {
++    m_entries[i].time = time;
++    m_entries[i].last = time;
++    m_entries[i].turn = ++m_turns;
++  }
++
++  //! behind the demuxer after it in the order: at its time where that is later, and after it
++  void Wait(std::size_t i)
++  {
++    const std::size_t next = Front(0, i);
++    if (next != NONE && m_entries[next].time > m_entries[i].time)
++      m_entries[i].time = m_entries[next].time;
++    m_entries[i].turn = ++m_turns;
++  }
++
++  std::vector<SEntry> m_entries;
++  uint64_t m_turns = 0;
++  uint64_t m_calls = 0;
++};
++} // namespace KODI::VIDEOPLAYER

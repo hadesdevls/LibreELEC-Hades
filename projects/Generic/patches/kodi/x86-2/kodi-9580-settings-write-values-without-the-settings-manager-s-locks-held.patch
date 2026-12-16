@@ -1,28 +1,29 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 04:06:40 +0000
+Date: Wed, 16 Dec 2026 00:21:58 +0000
 Subject: [PATCH] [settings] Write values without the settings manager's locks
  held
 
-A change of a setting holds the setting's writer lock while its callbacks
-run and while it asks for the manager's m_settingsCritical. Unload() and
-Load() held m_settingsCritical exclusively while they reset or read each
-value, which takes that writer lock: a setting changed on another thread
-(JSON-RPC, an add-on) while the profile changes stopped both threads. With
-Kodi's priority-inheriting mutexes the kernel finds the cycle, and glibc
-ends Kodi with "Fatal glibc error: pthread_mutex_lock.c ... EDEADLK".
+A change of a setting holds the setting's writer lock while its
+callbacks run and while it asks for the manager's m_settingsCritical.
+Unload() and Load() held m_settingsCritical exclusively while they reset
+or read each value, which takes that writer lock: a setting changed on
+another thread (JSON-RPC, an add-on) while the profile changes stopped
+both threads. With Kodi's priority-inheriting mutexes the kernel finds
+the cycle, and glibc ends Kodi with "Fatal glibc error:
+pthread_mutex_lock.c ... EDEADLK".
 
 The locks now have one order: the new m_loadCritical, a setting's writer
 lock, m_critical, m_settingsCritical, m_callbackCallsCritical.
 
-- Load(), Unload(), SetDefaults() and Deserialize() list the settings with
-  m_settingsCritical held and write them after releasing it.
-- SetBool() and the other setters, ToggleBool() and SetDefault() no longer
-  hold it around SetValue() or Reset().
+- Load(), Unload(), SetDefaults() and Deserialize() list the settings
+  with m_settingsCritical held and write them after releasing it.
+- SetBool() and the other setters, ToggleBool() and SetDefault() no
+  longer hold it around SetValue() or Reset().
 - Load(), Unload(), Clear(), SetDefaults() and SetLoaded() take
   m_loadCritical, so they still run one at a time.
-- Clear() unloads before it takes m_critical, and empties the settings with
-  m_settingsCritical held, as their readers expect.
+- Clear() unloads before it takes m_critical, and empties the settings
+  with m_settingsCritical held, as their readers expect.
 - m_loaded is atomic: IsLoaded() reads it without a lock.
 ---
  xbmc/settings/lib/SettingsManager.cpp | 94 ++++++++++++++++++---------

@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:27:10 +0000
+Subject: [PATCH] [application] Let other threads in while the main thread
+ waits for one
+
+The main thread holds the frame move guard while it works and lets other
+threads in once a frame (CApplication::FrameMove()), or while a dialog's
+frames run. Two of its waits for another thread kept the guard:
+
+- CPythonInvoker::stop() waits up to 5 s for a script to end. A script
+  that was waiting for the interface when it was told to stop (a control
+  or xbmc.getCondVisibility() through XBMCAddonUtils::GuiLock, or the
+  CFrameMoveGuardLock of an info) could not get in, so it never saw the
+  stop: the main thread waited the whole 5 s, with the interface frozen,
+  and then raised SystemExit in it. CApplication::StopServiceAddons()
+  already lets the guard go for this reason, but only for the services
+  it stops; a script stopped on the main thread otherwise (the
+  StopScript builtin) was not.
+- The wait of the main thread for the writer lock of a setting
+  (CSettingsBase) runs the main thread's messages and lets go of the
+  graphics context, but not of the guard. A change of that setting under
+  way on another thread whose callbacks waited for the guard would have
+  waited for the main thread while the main thread waited for it.
+
+CFrameMoveGuardExit lets the guard and the graphics context go on the
+main thread for as long as it lives, in the order of
+UnlockFrameMoveGuard(), and takes them back in the order of
+LockFrameMoveGuard(); meanwhile it sets m_frameMoveGuardReleased, as
+StopServiceAddons() does, so that nothing lets go of a guard that is not
+held. It is used only around the wait itself (Wait(15ms), the sleep of
+1 ms): the main thread runs its messages with the guard held again, so
+that a thread that holds the guard never sees the main thread change the
+interface. On another thread, or when the main thread holds nothing
+(after Stop() or StopServiceAddons()), it lets go of nothing.
+---
+ xbmc/application/Application.cpp         | 25 +++++++++++++++++++
+ xbmc/application/Application.h           |  1 +
+ xbmc/application/FrameMoveGuardLock.h    | 31 ++++++++++++++++++++++++
+ xbmc/interfaces/python/PythonInvoker.cpp | 12 ++++++++-
+ xbmc/settings/SettingsBase.cpp           | 20 ++++++---------
+ 5 files changed, 76 insertions(+), 13 deletions(-)
+
+diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
+index b77fc6d8a4010eb303284f41368692809f81cd64..692f8c45aa4febda063107b999ab3aa6986e7c88 100644
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -1643,6 +1643,31 @@ void CFrameMoveGuardLock::Unlock()
+   m_languageHook = nullptr;
+ }
+ 
++CFrameMoveGuardExit::CFrameMoveGuardExit()
++{
++  const auto messenger = CServiceBroker::GetAppMessenger();
++  if (!messenger || !messenger->IsProcessThread())
++    return;
++  m_active = true;
++  // as UnlockFrameMoveGuard() lets them go: the graphics context, then the guard
++  if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem(); winSystem)
++    m_gfx = winSystem->GetGfxContext().exit();
++  m_guard = g_application.m_frameMoveGuard.exit();
++  // FrameMove() and Process() let go of the guard only when they hold it
++  m_wasReleased = std::exchange(g_application.m_frameMoveGuardReleased, true);
++}
++
++CFrameMoveGuardExit::~CFrameMoveGuardExit()
++{
++  if (!m_active)
++    return;
++  // as LockFrameMoveGuard() takes them: the guard, then the graphics context
++  g_application.m_frameMoveGuard.restore(m_guard);
++  if (m_gfx)
++    CServiceBroker::GetWinSystem()->GetGfxContext().restore(m_gfx);
++  g_application.m_frameMoveGuardReleased = m_wasReleased;
++}
++
+ void CApplication::FrameMove(bool processEvents, bool processGUI)
+ {
+   const auto appPlayer = GetComponent<CApplicationPlayer>();
+diff --git a/xbmc/application/Application.h b/xbmc/application/Application.h
+index de9f9cbde93deee32494e9163dbb1a9a2b4009a3..aedad86b4e6f685f0c81eec45355b18106b9fffd 100644
+--- a/xbmc/application/Application.h
++++ b/xbmc/application/Application.h
+@@ -316,6 +316,7 @@ private:
+ 
+   mutable CCriticalSection m_critSection; /*!< critical section for all changes to this class, except for changes to triggers */
+ 
++  friend class CFrameMoveGuardExit; //!< Hades: lets the guard go while the main thread waits
+   CCriticalSection m_frameMoveGuard;              /*!< critical section for synchronizing GUI actions from inside and outside (python) */
+   bool m_frameMoveGuardReleased{false}; /*!< StopServiceAddons() has released m_frameMoveGuard */
+   std::atomic_uint m_WaitingExternalCalls;        /*!< counts threads which are waiting to be processed in FrameMove */
+diff --git a/xbmc/application/FrameMoveGuardLock.h b/xbmc/application/FrameMoveGuardLock.h
+index 00a40d16090bf4e266920e7921d0f495304e2596..b1f69b1c8f4dc6e81ed1973254636072e894bf15 100644
+--- a/xbmc/application/FrameMoveGuardLock.h
++++ b/xbmc/application/FrameMoveGuardLock.h
+@@ -71,3 +71,34 @@ private:
+   //! the hook of the Python thread that let go of its interpreter lock, if any
+   XBMCAddon::LanguageHook* m_languageHook{nullptr};
+ };
++
++/*!
++ \brief Hades: on the main thread, the frame move guard and the graphics context let go for as long
++ as the object lives, as CApplication::FrameMove() lets them go once a frame. It is for a wait of
++ the main thread for another thread that may itself be waiting for the guard (CFrameMoveGuardLock,
++ XBMCAddonUtils::GuiLock): a script that is told to stop (CPythonInvoker::stop()), or a change of a
++ setting under way on another thread (the wait of CSettingsBase for a setting's writer). Without it
++ that thread got in only once the wait was over: a script that was waiting for the interface when
++ it was told to stop got in after the 5 s of its stop, which then raised SystemExit in it, and a
++ change of a setting whose callbacks waited for the guard would have waited for the main thread
++ while the main thread waited for it.
++
++ Only around the wait itself: the main thread does not change the interface while the object lives,
++ as other threads may hold the guard then. On another thread it lets go of nothing, and on the main
++ thread only what that thread holds (not the guard after Stop() or StopServiceAddons() let it go).
++ */
++class CFrameMoveGuardExit
++{
++public:
++  CFrameMoveGuardExit();
++  ~CFrameMoveGuardExit();
++
++  CFrameMoveGuardExit(const CFrameMoveGuardExit&) = delete;
++  CFrameMoveGuardExit& operator=(const CFrameMoveGuardExit&) = delete;
++
++private:
++  bool m_active{false}; //!< made on the main thread
++  unsigned int m_gfx{0}; //!< the levels of the graphics context let go
++  unsigned int m_guard{0}; //!< the levels of the guard let go
++  bool m_wasReleased{false}; //!< CApplication::m_frameMoveGuardReleased before
++};
+diff --git a/xbmc/interfaces/python/PythonInvoker.cpp b/xbmc/interfaces/python/PythonInvoker.cpp
+index d86f3dccc753f3547e19fd55cfe4b9a2efd3f11e..c1e31884dfeeb472bc0b64375a348ce23ab7eb7d 100644
+--- a/xbmc/interfaces/python/PythonInvoker.cpp
++++ b/xbmc/interfaces/python/PythonInvoker.cpp
+@@ -18,6 +18,7 @@
+ #include "addons/AddonManager.h"
+ #include "addons/addoninfo/AddonInfo.h"
+ #include "addons/addoninfo/AddonType.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "guilib/GUIComponent.h"
+@@ -502,8 +503,17 @@ bool CPythonInvoker::stop(bool abort)
+       lock.unlock();
+ 
+     XbmcThreads::EndTime<> timeout(PYTHON_SCRIPT_TIMEOUT);
++    // Hades: on the main thread, other threads get into the interface while it waits (only while
++    // it waits: it runs its messages below with the interface held again). A script that is
++    // waiting for the interface (XBMCAddonUtils::GuiLock, CFrameMoveGuardLock) gets in, returns,
++    // and sees the stop, rather than after the 5 s and then with SystemExit raised in it.
++    const auto stopped = [this]
++    {
++      const CFrameMoveGuardExit letOthersIn;
++      return m_stoppedEvent.Wait(15ms);
++    };
+     // no script can stop without the GIL
+-    while (!python.IsGilLost() && !m_stoppedEvent.Wait(15ms))
++    while (!python.IsGilLost() && !stopped())
+     {
+       if (timeout.IsTimePast())
+       {
+diff --git a/xbmc/settings/SettingsBase.cpp b/xbmc/settings/SettingsBase.cpp
+index 9682762f7e3c42600380d34ac4303a75a65542bd..dbd7396d27baffbac3edb971ef428994f44e4ff6 100644
+--- a/xbmc/settings/SettingsBase.cpp
++++ b/xbmc/settings/SettingsBase.cpp
+@@ -9,16 +9,14 @@
+ #include "SettingsBase.h"
+ 
+ #include "ServiceBroker.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "settings/SettingUtils.h"
+ #include "settings/SettingsValueXmlSerializer.h"
+ #include "settings/lib/Setting.h"
+ #include "settings/lib/SettingsManager.h"
+-#include "threads/SingleLock.h"
+ #include "utils/Variant.h"
+ #include "utils/XBMCTinyXML.h"
+-#include "windowing/GraphicContext.h"
+-#include "windowing/WinSystem.h"
+ 
+ #include <chrono>
+ #include <mutex>
+@@ -33,7 +31,9 @@ constexpr const char* SETTINGS_XML_ROOT = "settings";
+ // A change of a setting made on another thread holds the setting's writer lock until its callbacks
+ // have run, and the callbacks of the display wait for the main thread: they send it a message and
+ // wait for it. The main thread, if it writes the same setting meanwhile, runs the messages sent to
+-// it while it waits for the lock, as it does while a dialog is shown; other threads wait plainly.
++// it while it waits for the lock, as it does while a dialog is shown, and between them lets other
++// threads into the interface, as a dialog's frames do (a callback may be waiting for the frame move
++// guard: CFrameMoveGuardExit); other threads wait plainly.
+ void WaitForWriter(const std::function<bool()>& tryLock)
+ {
+   const auto messenger = CServiceBroker::GetAppMessenger();
+@@ -44,14 +44,10 @@ void WaitForWriter(const std::function<bool()>& tryLock)
+   {
+     messenger->ProcessMessages();
+ 
+-    // without the graphics lock, as any other wait for another thread (SendMsg())
+-    if (CWinSystemBase* winSystem = CServiceBroker::GetWinSystem(); winSystem)
+-    {
+-      CSingleExit exit(winSystem->GetGfxContext());
+-      std::this_thread::sleep_for(1ms);
+-    }
+-    else
+-      std::this_thread::sleep_for(1ms);
++    // without the graphics lock, as any other wait for another thread (SendMsg()), and without the
++    // frame move guard
++    const CFrameMoveGuardExit letOthersIn;
++    std::this_thread::sleep_for(1ms);
+   }
+ }
+ } // unnamed namespace

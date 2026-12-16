@@ -1,36 +1,39 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Tue, 27 Oct 2026 20:57:30 +0000
+Date: Wed, 16 Dec 2026 00:05:48 +0000
 Subject: [PATCH] dvbridge: make the two rows of 4:2:2 at a row of 4:2:0 in one
  fragment
 
-Pass 2 of the source transport (dvbridge_source_rows()) made the chroma of
-each row of 4:2:2 from the rows of 4:2:0 in two draws, one for each parity
-of row, into a texture whose first half held the even rows and its second
-half the odd ones. The two rows of a pair read the same rows of 4:2:0 but
-one, and each fetched them on its own: with HEVC's chroma location (left:
-both filters are 12-tap Lanczos, a quarter row apart) 24 fetches of RG32F
-for the two rows; with UHD Blu-ray's (top left: one sample, and 12) 13.
+Pass 2 of the source transport (dvbridge_source_rows()) made the chroma
+of each row of 4:2:2 from the rows of 4:2:0 in two draws, one for each
+parity of row, into a texture whose first half held the even rows and
+its second half the odd ones. The two rows of a pair read the same rows
+of 4:2:0 but one, and each fetched them on its own: with HEVC's chroma
+location (left: both filters are 12-tap Lanczos, a quarter row apart) 24
+fetches of RG32F for the two rows; with UHD Blu-ray's (top left: one
+sample, and 12) 13.
 
-Now one draw makes both: a fragment for each row of 4:2:0 fetches the rows
-that the two filters read once (13 with HEVC's location, 12 with UHD
-Blu-ray's: ROWS_SPAN is 13 at most for every location that
+Now one draw makes both: a fragment for each row of 4:2:0 fetches the
+rows that the two filters read once (13 with HEVC's location, 12 with
+UHD Blu-ray's: ROWS_SPAN is 13 at most for every location that
 dvbridge_source_setup() takes) and writes the two rows into one texel of
-RGBA16UI (the even row in rg, the odd one in ba); the passes that read the
-rows (COMMON's pair_chroma()) take their half of it. The sums are the same
-integer sums, with the same weights, rounding and clamp, so the codes are
-the same by construction; rows_half and the second draw are gone.
+RGBA16UI (the even row in rg, the odd one in ba); the passes that read
+the rows (COMMON's pair_chroma()) take their half of it. The sums are
+the same integer sums, with the same weights, rounding and clamp, so the
+codes are the same by construction; rows_half and the second draw are
+gone.
 
 Proved on a software OpenGL ES (zink on lavapipe):
-- rows_test.c computes the integer filter of dvbridge_source.h on the CPU
-  and compares every code of pass 2 with it, for eight chroma locations,
-  three pictures (the raster, 1920x1080 at 960,540, and 1280x537 at an odd
-  row), three sets of margins, with and without all: 530 657 280 codes, all
-  the same, with the bridge before and with this one;
+- rows_test.c computes the integer filter of dvbridge_source.h on the
+  CPU and compares every code of pass 2 with it, for eight chroma
+  locations, three pictures (the raster, 1920x1080 at 960,540, and
+  1280x537 at an odd row), three sets of margins, with and without all:
+  530 657 280 codes, all the same, with the bridge before and with this
+  one;
 - the packed transport of the FEL test stream through pass 4, in both
-  transports and with seven kinds of things drawn over it (the cover test
-  of 1.0 RC3), and the direct way of the source transport: the bytes of
-  every frame are the same as before (29 frames).
+  transports and with seven kinds of things drawn over it (the cover
+  test of 1.0 RC3), and the direct way of the source transport: the
+  bytes of every frame are the same as before (29 frames).
 Fetches of pass 2 for a pair of rows: 24 -> 13 (left, centre), 13 -> 12
 (top left, top, bottom). How many milliseconds that is on a GPU: not
 measured.

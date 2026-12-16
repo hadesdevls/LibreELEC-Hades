@@ -1,22 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Fri, 11 Dec 2026 05:29:20 +0000
+Date: Wed, 16 Dec 2026 00:27:15 +0000
 Subject: [PATCH] [guilib] Get the skin on any thread while it is replaced
 
-CGUIComponent::m_skinInfo is replaced by the main thread when a skin loads
-(SetSkinInfo()) or unloads (UnloadSkin(), Deinit()), and GetSkinInfo()
-copies it on whichever thread calls it: a script's xbmc.getSkinDir() and
-the other skin functions of the Python API, a Skin.* info asked for on
-another thread (CSkinGUIInfo), the DRM display watcher. A std::shared_ptr
-copied on one thread while another assigns it is a data race on the
-pointer and on its control block: the copy could take a reference to a
-skin that the assignment had just let go of.
+CGUIComponent::m_skinInfo is replaced by the main thread when a skin
+loads (SetSkinInfo()) or unloads (UnloadSkin(), Deinit()), and
+GetSkinInfo() copies it on whichever thread calls it: a script's
+xbmc.getSkinDir() and the other skin functions of the Python API, a
+Skin.* info asked for on another thread (CSkinGUIInfo), the DRM display
+watcher. A std::shared_ptr copied on one thread while another assigns it
+is a data race on the pointer and on its control block: the copy could
+take a reference to a skin that the assignment had just let go of.
 
 It is now a std::atomic<std::shared_ptr>, stored with release and loaded
-with acquire, so that a thread gets the old skin or the new one, whole and
-counted. Each GetSkinInfo() now takes the atomic's lock bit for the copy,
-on the main thread too; it is called as windows, includes, fonts and
-colours load and by a few Skin.* infos, not for each control of a frame.
+with acquire, so that a thread gets the old skin or the new one, whole
+and counted. Each GetSkinInfo() now takes the atomic's lock bit for the
+copy, on the main thread too; it is called as windows, includes, fonts
+and colours load and by a few Skin.* infos, not for each control of a
+frame.
 ---
  xbmc/guilib/GUIComponent.cpp | 8 ++++----
  xbmc/guilib/GUIComponent.h   | 4 +++-

@@ -1,0 +1,2274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:27:37 +0000
+Subject: [PATCH] [Hades][Pictures] Show AVIF and HEIF photos with an ISO
+ 21496-1 gain map
+
+An AVIF or a HEIF photo can carry a gain map of ISO 21496-1: a 'tmap'
+item made of a base picture, a gain map and the parameters that take
+one to the other, so that one file holds an SDR and an HDR rendition
+and everything between them. FFmpeg reads the parameters
+(AV_STREAM_GROUP_PARAMS_GAIN_MAP, AVGainMapParams) but applies
+nothing, so the slideshow showed the base alone: an SDR photo where an
+HDR one was made, or a base of HDR drawn washed out as SDR.
+
+HdrGainMapHeif applies the map, in either direction, for the headroom
+of the display (log2 of its peak over the SDR white of 203 cd/m2): the
+peak set for the mapping of HDR10 to the display where that is on,
+else the one its EDID gives, and the whole map where neither gives
+one. GainMapMath.h holds the arithmetic: the weight, gamma and offsets,
+a map of one or three channels, a map smaller than its base (sampled
+with the edges of both aligned), the primaries the map is applied in
+(the base's, or the alternate's where the 'tmap' says them), the
+base's colour from its 'colr' (nclx, else an ICC profile of BT.709,
+Display P3 or BT.2020 with sRGB, gamma or linear curves), and bases of
+PQ and of HLG (HLG made linear with the OOTF of ITU-R BT.2100 on the
+luminance).
+
+In the slideshow:
+- where HDR10 goes out, such a photo is shown by the video player
+  from a still in PQ, as a JPEG with a gain map is (HdrPicture), its
+  rendition made for the display; a base of HDR that the display takes
+  whole is shown as it is, as before;
+- where HDR10 does not go out, a base of HDR is drawn from its SDR
+  rendition (CFFmpegImage), the picture its author made for SDR, and
+  so are its thumbnails; a base of SDR is drawn as before.
+
+A photo without a gain map is shown as before; only the 'meta' box in
+the first 2 MB of its file, which was already read, is looked at again.
+Gain maps of Apple's own kind (an auxiliary picture with values of its
+maker note, which FFmpeg also groups as a gain map) are left alone:
+their arithmetic is not that of ISO 21496-1.
+
+Checked on the host with the FFmpeg and dav1d of LibreELEC's recipes:
+the formula against libultrahdr's own arithmetic and its decoder at six
+display boosts; libavif's test photos against its renditions of them,
+with the PSNR its own tests require; the primaries the map is applied
+in; HLG; FFmpeg's HEIF sample with an ICC profile and a grid; every
+head of the files and spoilt files under the sanitizers; and mutants of
+the arithmetic and of the integration.
+---
+ xbmc/guilib/FFmpegImage.cpp      |   37 +
+ xbmc/guilib/FFmpegImage.h        |    7 +
+ xbmc/pictures/CMakeLists.txt     |    3 +
+ xbmc/pictures/GainMapMath.h      |  553 ++++++++++++++
+ xbmc/pictures/HdrGainMapHeif.cpp | 1148 ++++++++++++++++++++++++++++++
+ xbmc/pictures/HdrGainMapHeif.h   |  118 +++
+ xbmc/pictures/HdrPicture.cpp     |  132 +++-
+ xbmc/pictures/HdrPicture.h       |   17 +-
+ 8 files changed, 1996 insertions(+), 19 deletions(-)
+ create mode 100644 xbmc/pictures/GainMapMath.h
+ create mode 100644 xbmc/pictures/HdrGainMapHeif.cpp
+ create mode 100644 xbmc/pictures/HdrGainMapHeif.h
+
+diff --git a/xbmc/guilib/FFmpegImage.cpp b/xbmc/guilib/FFmpegImage.cpp
+index a2b91aa2395ce6a29fb8502ffd748f1007273be2..ba3f7bde0dcb516f832ab862c3d6c55c2ae0b2e2 100644
+--- a/xbmc/guilib/FFmpegImage.cpp
++++ b/xbmc/guilib/FFmpegImage.cpp
+@@ -11,6 +11,7 @@
+ #include "cores/FFmpeg.h"
+ #include "guilib/ImageHdrMetadata.h"
+ #include "guilib/Texture.h"
++#include "pictures/HdrGainMapHeif.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -326,9 +327,45 @@ bool CFFmpegImage::LoadImageFromMemory(unsigned char* buffer, unsigned int bufSi
+     m_pFrame = ExtractFrame();
+   }
+ 
++  if (m_pFrame && m_sdrRendition)
++    TakeSdrRendition(buffer, bufSize);
++
+   return !(m_pFrame == nullptr);
+ }
+ 
++// Hades: an AVIF or a HEIF with a gain map of ISO 21496-1 whose base is of HDR: its SDR rendition (the gain map
++// applied towards SDR, as its author made it) in place of its base, which looks washed out drawn as SDR. Looked for
++// only where FFmpeg read a gain map in the file; where the rendition cannot be made, the base stays.
++void CFFmpegImage::TakeSdrRendition(const unsigned char* buffer, size_t bufSize)
++{
++  namespace GAINMAP = KODI::PICTURES::HDRGAINMAPHEIF;
++  if (!m_fctx || !std::any_of(m_fctx->stream_groups, m_fctx->stream_groups + m_fctx->nb_stream_groups,
++                              [](const AVStreamGroup* group)
++                              { return group->type == AV_STREAM_GROUP_PARAMS_GAIN_MAP; }))
++    return;
++  const char* format = m_strMimeType == "image/avif" ? "avif" : "heic";
++  if (!GAINMAP::Inspect(buffer, bufSize, format).BaseHdr())
++    return;
++  std::string why;
++  GAINMAP::Made made;
++  AVFrame* sdr = GAINMAP::Render(buffer, bufSize, format, 0.0, GAINMAP::Target::SRGB, why, &made);
++  if (!sdr)
++  {
++    CLog::LogF(LOGWARNING, "A picture with a gain map and a base of HDR, drawn from its base: {}", why);
++    return;
++  }
++  av_frame_free(&m_pFrame);
++  m_pFrame = sdr;
++  m_width = sdr->width;
++  m_height = sdr->height;
++  m_originalWidth = m_width;
++  m_originalHeight = m_height;
++  m_hasAlpha = false;
++  m_orientation = static_cast<unsigned int>(made.orientation);
++  CLog::LogF(LOGDEBUG, "The SDR rendition of a picture with a gain map: {}x{}, its base {}, weight {:.2f}",
++             m_width, m_height, made.base, made.weight);
++}
++
+ bool CFFmpegImage::Initialize(unsigned char* buffer, size_t bufSize)
+ {
+   int bufferSize = 4096;
+diff --git a/xbmc/guilib/FFmpegImage.h b/xbmc/guilib/FFmpegImage.h
+index e777f2e08ee9a2b914153cbf92e35e61ddf46e6a..9c3661e3044684d18fc861fb6e0b316fbfc1bf0d 100644
+--- a/xbmc/guilib/FFmpegImage.h
++++ b/xbmc/guilib/FFmpegImage.h
+@@ -81,11 +81,17 @@ public:
+   //! and display matrix kept): the stills of HDR photos are made of it (pictures/HdrPicture.cpp)
+   const AVFrame* GetDecodedFrame() const { return m_pFrame; }
+ 
++  //! Hades: an AVIF or a HEIF with a gain map of ISO 21496-1 and a base of HDR is decoded as its SDR rendition (the
++  //! picture its author made for SDR: pictures/HdrGainMapHeif.h), not as its base drawn as SDR; false keeps its base
++  //! (the stills of HDR photos). Set before LoadImageFromMemory().
++  void SetSdrRendition(bool sdrRendition) { m_sdrRendition = sdrRendition; }
++
+ private:
+   static void FreeIOCtx(AVIOContext** ioctx);
+   AVFrame* ExtractFrame();
+   AVFrame* ExtractStreamFrame();
+   AVFrame* ExtractTileGridFrame();
++  void TakeSdrRendition(const unsigned char* buffer, size_t bufSize);
+   bool DecodeFrame(AVFrame* m_pFrame, unsigned int width, unsigned int height, unsigned int pitch, unsigned char * const pixels);
+   static int EncodeFFmpegFrame(AVCodecContext *avctx, AVPacket *pkt, int *got_packet, AVFrame *frame);
+   static int DecodeFFmpegFrame(AVCodecContext *avctx, AVFrame *frame, int *got_frame, AVPacket *pkt);
+@@ -103,6 +109,7 @@ private:
+   AVCodecContext* m_codec_ctx = nullptr;
+   int m_streamIndex = 0;
+   const AVStreamGroup* m_tileGrid = nullptr;
++  bool m_sdrRendition = true;
+ 
+   AVFrame* m_pFrame;
+   uint8_t* m_outputBuffer;
+diff --git a/xbmc/pictures/CMakeLists.txt b/xbmc/pictures/CMakeLists.txt
+index fa2ce8e44a5faeca3dc705905a4425e12e9e62ef..d1739cc6d7ce3a30836e5fe9a0315c305feeba0f 100644
+--- a/xbmc/pictures/CMakeLists.txt
++++ b/xbmc/pictures/CMakeLists.txt
+@@ -3,6 +3,7 @@ set(SOURCES GUIDialogPictureInfo.cpp
+             GUIWindowPictures.cpp
+             GUIWindowSlideShow.cpp
+             HdrGainMap.cpp
++            HdrGainMapHeif.cpp
+             HdrPicture.cpp
+             HdrStill.cpp
+             Picture.cpp
+@@ -19,7 +20,9 @@ set(HEADERS interfaces/ISlideShowDelegate.h
+             GUIViewStatePictures.h
+             GUIWindowPictures.h
+             GUIWindowSlideShow.h
++            GainMapMath.h
+             HdrGainMap.h
++            HdrGainMapHeif.h
+             HdrPicture.h
+             HdrStill.h
+             Picture.h
+diff --git a/xbmc/pictures/GainMapMath.h b/xbmc/pictures/GainMapMath.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c84be01cf3979248b5bac0465e49c64d6929b729
+--- /dev/null
++++ b/xbmc/pictures/GainMapMath.h
+@@ -0,0 +1,553 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: the arithmetic of a gain map of ISO 21496-1 (the HDR or SDR rendition of a photo from its base picture and
++// its gain map), and the colour that goes with it: the transfers to and from linear light, the primaries, Y'CbCr to
++// R'G'B'. Linear light is "extended SDR" throughout, as ISO 21496-1 has it: 1.0 is the SDR white, 203 cd/m2
++// (ITU-R BT.2408), and a PQ or HLG picture goes above it. Nothing but the standard library: the tests of LibreELEC
++// Hades build it on the host (tools/regress/kodi-host/gainmapheif).
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace KODI::PICTURES::GAINMAPMATH
++{
++constexpr double SDR_WHITE_NITS = 203.0;
++constexpr double PQ_MAX_NITS = 10000.0;
++//! the display an HLG picture is made linear for (ITU-R BT.2100, its reference display)
++constexpr double HLG_PEAK_NITS = 1000.0;
++
++// ------------------------------------------------------------------------------------------- the gain map
++//! One channel of a gain map's metadata (ISO 21496-1): its least and largest gain (log2), its gamma, the offsets
++//! added to the base and to the alternate rendition
++struct Channel
++{
++  double min{0.0};
++  double max{0.0};
++  double gamma{1.0};
++  double baseOffset{0.0};
++  double alternateOffset{0.0};
++};
++
++struct Params
++{
++  //! the HDR headroom (log2 of its peak over the SDR white) of the base picture, and of the alternate rendition
++  double baseHeadroom{0.0};
++  double alternateHeadroom{0.0};
++  //! the gain map is applied in the base picture's primaries (else in those of the alternate rendition)
++  bool useBaseColourSpace{true};
++  //! the three channels (a map of one channel has its parameters three times)
++  Channel channel[3];
++};
++
++//! The parameters can be applied: gamma above 0, the least gain not above the largest, finite values, offsets not
++//! below 0 (as FFmpeg, libavif and libultrahdr check them)
++inline bool Valid(const Params& p)
++{
++  if (!std::isfinite(p.baseHeadroom) || !std::isfinite(p.alternateHeadroom) || p.baseHeadroom < 0 ||
++      p.alternateHeadroom < 0)
++    return false;
++  for (const Channel& c : p.channel)
++    if (!std::isfinite(c.min) || !std::isfinite(c.max) || !std::isfinite(c.gamma) ||
++        !std::isfinite(c.baseOffset) || !std::isfinite(c.alternateOffset) || c.gamma <= 0 ||
++        c.min > c.max || c.baseOffset < 0 || c.alternateOffset < 0)
++      return false;
++  return true;
++}
++
++//! The headroom of a display of that peak (cd/m2): log2 of the peak over the SDR white, 0 at most at the white; a peak
++//! not known (0 or less) is no limit (infinite: the whole HDR rendition)
++inline double Headroom(double peakNits)
++{
++  if (!(peakNits > 0.0))
++    return INFINITY;
++  return std::max(0.0, std::log2(peakNits / SDR_WHITE_NITS));
++}
++
++//! The weight of the gain map for a display of that headroom (ISO 21496-1): 0 at the base's headroom and below it
++//! (towards the alternate), 1 at the alternate's and beyond, linear between them; negative where the alternate is
++//! the dimmer rendition (a base of HDR: the map holds the gain from SDR to HDR, taken back); 0 where both headrooms
++//! are the same
++inline double Weight(const Params& p, double headroom)
++{
++  if (p.alternateHeadroom == p.baseHeadroom)
++    return 0.0;
++  const double w = std::isinf(headroom)
++                       ? (p.alternateHeadroom > p.baseHeadroom ? 1.0 : 0.0)
++                       : std::clamp((headroom - p.baseHeadroom) / (p.alternateHeadroom - p.baseHeadroom),
++                                    0.0, 1.0);
++  // (0.0 - w: 0 where w is 0, never -0)
++  return p.alternateHeadroom < p.baseHeadroom ? 0.0 - w : w;
++}
++
++//! A value of the map (its code over its largest, 0 to 1) with its gamma undone: value^(1/gamma)
++inline float Ungamma(const Channel& c, float value)
++{
++  const float v = std::clamp(value, 0.0f, 1.0f);
++  return c.gamma == 1.0 ? v : std::pow(v, static_cast<float>(1.0 / c.gamma));
++}
++
++//! The factor of one channel for a value of the map with its gamma undone (Ungamma()) and that weight:
++//! 2^(lerp(min, max, u) * weight)
++inline float FactorOf(const Channel& c, float u, float weight)
++{
++  const float log2Gain = static_cast<float>(c.min) * (1.0f - u) + static_cast<float>(c.max) * u;
++  return std::exp2(log2Gain * weight);
++}
++
++//! The factor of one channel for a value of the map (0 to 1) and that weight: 2^(lerp(min, max, value^(1/gamma)) *
++//! weight)
++inline float Factor(const Channel& c, float value, float weight)
++{
++  return FactorOf(c, Ungamma(c, value), weight);
++}
++
++//! One channel of the rendition, in linear light, of its factor: (base + its offset) * factor - the alternate's offset
++inline float Applied(const Channel& c, float base, float factor)
++{
++  return (base + static_cast<float>(c.baseOffset)) * factor - static_cast<float>(c.alternateOffset);
++}
++
++//! One channel of the rendition, in linear light, of a value of the map (0 to 1) and that weight
++inline float Apply(const Channel& c, float base, float value, float weight)
++{
++  return Applied(c, base, Factor(c, value, weight));
++}
++
++//! Where a pixel of the base falls on a map of another size, the two pictures' edges (and so their centres) aligned:
++//! (x + 0.5) * mapSize / baseSize - 0.5, in pixels of the map
++inline float MapCoordinate(int x, int baseSize, int mapSize)
++{
++  return (static_cast<float>(x) + 0.5f) * (static_cast<float>(mapSize) / static_cast<float>(baseSize)) - 0.5f;
++}
++
++// ------------------------------------------------------------------------------------------- the transfers
++//! The transfers (ITU-T H.273 TransferCharacteristics) a picture is made linear from
++enum class Transfer
++{
++  BT709, //!< 1, 6, 14, 15 (BT.709, BT.601, BT.2020)
++  SRGB, //!< 13 (IEC 61966-2-1), and 2 (not said: a photo's usual)
++  GAMMA22, //!< 4 (BT.470 M)
++  GAMMA28, //!< 5 (BT.470 B, G)
++  SMPTE240, //!< 7
++  LINEAR, //!< 8
++  PQ, //!< 16 (SMPTE ST 2084)
++  HLG, //!< 18 (ARIB STD-B67)
++};
++
++//! The transfer of an H.273 code; false for one that cannot be made linear here
++inline bool TransferOf(int code, Transfer& t)
++{
++  switch (code)
++  {
++    case 1:
++    case 6:
++    case 14:
++    case 15:
++      t = Transfer::BT709;
++      return true;
++    case 2:
++    case 13:
++      t = Transfer::SRGB;
++      return true;
++    case 4:
++      t = Transfer::GAMMA22;
++      return true;
++    case 5:
++      t = Transfer::GAMMA28;
++      return true;
++    case 7:
++      t = Transfer::SMPTE240;
++      return true;
++    case 8:
++      t = Transfer::LINEAR;
++      return true;
++    case 16:
++      t = Transfer::PQ;
++      return true;
++    case 18:
++      t = Transfer::HLG;
++      return true;
++    default:
++      return false;
++  }
++}
++
++inline bool IsHdr(Transfer t)
++{
++  return t == Transfer::PQ || t == Transfer::HLG;
++}
++
++//! SMPTE ST 2084: the light (0 to 1 of 10000 cd/m2) of a code value, and the code value of a light
++inline double PqEotf(double e)
++{
++  constexpr double m1 = 2610.0 / 16384, m2 = 2523.0 / 4096 * 128, c1 = 3424.0 / 4096,
++                   c2 = 2413.0 / 4096 * 32, c3 = 2392.0 / 4096 * 32;
++  if (!(e > 0.0))
++    return 0.0;
++  const double p = std::pow(std::min(e, 1.0), 1.0 / m2);
++  return std::pow(std::max(p - c1, 0.0) / (c2 - c3 * p), 1.0 / m1);
++}
++inline double PqOetf(double l)
++{
++  constexpr double m1 = 2610.0 / 16384, m2 = 2523.0 / 4096 * 128, c1 = 3424.0 / 4096,
++                   c2 = 2413.0 / 4096 * 32, c3 = 2392.0 / 4096 * 32;
++  const double p = std::pow(std::clamp(l, 0.0, 1.0), m1);
++  return std::pow((c1 + c2 * p) / (1 + c3 * p), m2);
++}
++
++//! One component (0 to 1) made linear, in extended SDR, for every transfer but HLG (HlgToLinear(): its OOTF takes the
++//! three components)
++inline float ToLinear(Transfer t, float e)
++{
++  const double v = std::clamp(static_cast<double>(e), 0.0, 1.0);
++  switch (t)
++  {
++    case Transfer::BT709:
++      return static_cast<float>(v < 4.5 * 0.018053968510807 ? v / 4.5
++                                                            : std::pow((v + 0.09929682680944) / 1.09929682680944,
++                                                                       1.0 / 0.45));
++    case Transfer::SRGB:
++      return static_cast<float>(v < 12.92 * 0.0030412825601275209
++                                    ? v / 12.92
++                                    : std::pow((v + 0.0550107189475866) / 1.0550107189475866, 2.4));
++    case Transfer::GAMMA22:
++      return static_cast<float>(std::pow(v, 2.2));
++    case Transfer::GAMMA28:
++      return static_cast<float>(std::pow(v, 2.8));
++    case Transfer::SMPTE240:
++      return static_cast<float>(v < 4.0 * 0.022821585529445
++                                    ? v / 4.0
++                                    : std::pow((v + 0.111572195921731) / 1.111572195921731, 1.0 / 0.45));
++    case Transfer::LINEAR:
++      return static_cast<float>(v);
++    case Transfer::PQ:
++      return static_cast<float>(PqEotf(v) * PQ_MAX_NITS / SDR_WHITE_NITS);
++    case Transfer::HLG:
++      break;
++  }
++  return 0.0f;
++}
++
++//! HLG made linear for its reference display (ITU-R BT.2100: the inverse OETF and the OOTF of a display of
++//! HLG_PEAK_NITS, gamma 1.2, on the luminance of the three components with the weights given), in extended SDR
++inline void HlgToLinear(const float e[3], const double luma[3], float out[3])
++{
++  constexpr double a = 0.17883277, b = 0.28466892, c = 0.55991073;
++  double s[3];
++  for (int i = 0; i < 3; ++i)
++  {
++    const double v = std::clamp(static_cast<double>(e[i]), 0.0, 1.0);
++    s[i] = v <= 0.5 ? v * v / 3.0 : (std::exp((v - c) / a) + b) / 12.0;
++  }
++  const double ys = luma[0] * s[0] + luma[1] * s[1] + luma[2] * s[2];
++  const double ootf = ys > 0.0 ? std::pow(ys, 1.2 - 1.0) : 0.0;
++  for (int i = 0; i < 3; ++i)
++    out[i] = static_cast<float>(ootf * s[i] * HLG_PEAK_NITS / SDR_WHITE_NITS);
++}
++
++//! sRGB (IEC 61966-2-1) of a linear light of 0 to 1 (the SDR rendition)
++inline double SrgbOetf(double l)
++{
++  const double v = std::clamp(l, 0.0, 1.0);
++  return v < 0.0030412825601275209 ? v * 12.92 : 1.0550107189475866 * std::pow(v, 1.0 / 2.4) - 0.0550107189475866;
++}
++
++// ------------------------------------------------------------------------------------------- the primaries
++using Matrix = std::array<std::array<double, 3>, 3>;
++
++struct Primaries
++{
++  double rx, ry, gx, gy, bx, by, wx, wy;
++};
++constexpr Primaries BT709{0.640, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290};
++constexpr Primaries BT2020{0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290};
++constexpr Primaries DISPLAY_P3{0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.3127, 0.3290};
++
++//! The primaries of an H.273 ColourPrimaries code; false for one not known here. 2 (not said) is BT.709 (sRGB), as a
++//! photo's usually are.
++inline bool PrimariesOf(int code, Primaries& p)
++{
++  switch (code)
++  {
++    case 1:
++    case 2:
++      p = BT709;
++      return true;
++    case 4: // BT.470 M
++      p = {0.67, 0.33, 0.21, 0.71, 0.14, 0.08, 0.310, 0.316};
++      return true;
++    case 5: // BT.470 B, G; BT.601 625
++      p = {0.64, 0.33, 0.29, 0.60, 0.15, 0.06, 0.3127, 0.3290};
++      return true;
++    case 6: // BT.601 525
++    case 7: // SMPTE 240M
++      p = {0.630, 0.340, 0.310, 0.595, 0.155, 0.070, 0.3127, 0.3290};
++      return true;
++    case 8: // generic film (illuminant C)
++      p = {0.681, 0.319, 0.243, 0.692, 0.145, 0.049, 0.310, 0.316};
++      return true;
++    case 9:
++      p = BT2020;
++      return true;
++    case 10: // SMPTE ST 428-1 (CIE 1931 XYZ)
++      p = {1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0};
++      return true;
++    case 11: // SMPTE RP 431-2 (DCI-P3, its own white)
++      p = {0.680, 0.320, 0.265, 0.690, 0.150, 0.060, 0.314, 0.351};
++      return true;
++    case 12: // SMPTE EG 432-1 (Display P3)
++      p = DISPLAY_P3;
++      return true;
++    case 22: // EBU Tech 3213-E
++      p = {0.630, 0.340, 0.295, 0.605, 0.155, 0.077, 0.3127, 0.3290};
++      return true;
++    default:
++      return false;
++  }
++}
++
++inline Matrix Multiply(const Matrix& a, const Matrix& b)
++{
++  Matrix m{};
++  for (int i = 0; i < 3; ++i)
++    for (int j = 0; j < 3; ++j)
++      for (int k = 0; k < 3; ++k)
++        m[i][j] += a[i][k] * b[k][j];
++  return m;
++}
++
++inline Matrix Inverse(const Matrix& m)
++{
++  const double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
++                     m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
++                     m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
++  Matrix r{};
++  for (int i = 0; i < 3; ++i)
++    for (int j = 0; j < 3; ++j)
++    {
++      // the cofactor of m[j][i], over the determinant
++      const int a = (j + 1) % 3, b = (j + 2) % 3, c = (i + 1) % 3, d = (i + 2) % 3;
++      r[i][j] = (m[a][c] * m[b][d] - m[a][d] * m[b][c]) / det;
++    }
++  return r;
++}
++
++inline std::array<double, 3> Xyz(double x, double y)
++{
++  return {x / y, 1.0, (1.0 - x - y) / y};
++}
++
++//! Linear RGB of those primaries to CIE XYZ: the primaries' XYZ scaled so that RGB 1, 1, 1 is their white
++inline Matrix RgbToXyz(const Primaries& p)
++{
++  const auto r = Xyz(p.rx, p.ry), g = Xyz(p.gx, p.gy), b = Xyz(p.bx, p.by), w = Xyz(p.wx, p.wy);
++  const Matrix c{{{r[0], g[0], b[0]}, {r[1], g[1], b[1]}, {r[2], g[2], b[2]}}};
++  const Matrix ci = Inverse(c);
++  std::array<double, 3> s{};
++  for (int i = 0; i < 3; ++i)
++    s[i] = ci[i][0] * w[0] + ci[i][1] * w[1] + ci[i][2] * w[2];
++  Matrix m{};
++  for (int i = 0; i < 3; ++i)
++    for (int j = 0; j < 3; ++j)
++      m[i][j] = c[i][j] * s[j];
++  return m;
++}
++
++//! XYZ of one white to XYZ of another (the Bradford transform)
++inline Matrix Adapt(double fromX, double fromY, double toX, double toY)
++{
++  const Matrix bradford{{{0.8951, 0.2664, -0.1614}, {-0.7502, 1.7135, 0.0367}, {0.0389, -0.0685, 1.0296}}};
++  if (fromX == toX && fromY == toY)
++    return {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
++  const auto from = Xyz(fromX, fromY), to = Xyz(toX, toY);
++  std::array<double, 3> f{}, t{};
++  for (int i = 0; i < 3; ++i)
++  {
++    f[i] = bradford[i][0] * from[0] + bradford[i][1] * from[1] + bradford[i][2] * from[2];
++    t[i] = bradford[i][0] * to[0] + bradford[i][1] * to[1] + bradford[i][2] * to[2];
++  }
++  const Matrix scale{{{t[0] / f[0], 0, 0}, {0, t[1] / f[1], 0}, {0, 0, t[2] / f[2]}}};
++  return Multiply(Inverse(bradford), Multiply(scale, bradford));
++}
++
++//! Linear RGB of one set of primaries to linear RGB of another (the white adapted where they differ)
++inline Matrix Convert(const Primaries& from, const Primaries& to)
++{
++  return Multiply(Inverse(RgbToXyz(to)),
++                  Multiply(Adapt(from.wx, from.wy, to.wx, to.wy), RgbToXyz(from)));
++}
++
++inline bool Same(const Primaries& a, const Primaries& b)
++{
++  return a.rx == b.rx && a.ry == b.ry && a.gx == b.gx && a.gy == b.gy && a.bx == b.bx && a.by == b.by &&
++         a.wx == b.wx && a.wy == b.wy;
++}
++
++//! The luminance weights of linear RGB of those primaries (the Y row of RgbToXyz)
++inline std::array<double, 3> Luma(const Primaries& p)
++{
++  const Matrix m = RgbToXyz(p);
++  return {m[1][0], m[1][1], m[1][2]};
++}
++
++// ------------------------------------------------------------------------------------------- Y'CbCr
++//! How Y'CbCr (or R'G'B') codes are made R'G'B' (0 to 1)
++struct YCbCr
++{
++  enum class Kind
++  {
++    YCBCR, //!< Kr, Kb
++    IDENTITY, //!< the planes are G', B', R' (H.273 MatrixCoefficients 0)
++    YCGCO, //!< H.273 MatrixCoefficients 8
++  } kind{Kind::YCBCR};
++  double kr{0.299}, kb{0.114};
++};
++
++//! The Y'CbCr of an H.273 MatrixCoefficients code (12, chromaticity-derived, from those primaries); false for one not
++//! known here. 2 (not said) is BT.601, as a photo's usually is.
++inline bool YCbCrOf(int code, const Primaries& primaries, YCbCr& m)
++{
++  m = YCbCr{};
++  switch (code)
++  {
++    case 0:
++      m.kind = YCbCr::Kind::IDENTITY;
++      return true;
++    case 1:
++      m.kr = 0.2126, m.kb = 0.0722;
++      return true;
++    case 2:
++    case 5:
++    case 6:
++      m.kr = 0.299, m.kb = 0.114;
++      return true;
++    case 4:
++      m.kr = 0.30, m.kb = 0.11;
++      return true;
++    case 7:
++      m.kr = 0.212, m.kb = 0.087;
++      return true;
++    case 8:
++      m.kind = YCbCr::Kind::YCGCO;
++      return true;
++    case 9:
++      m.kr = 0.2627, m.kb = 0.0593;
++      return true;
++    case 12:
++    {
++      const auto l = Luma(primaries);
++      m.kr = l[0], m.kb = l[2];
++      return true;
++    }
++    default:
++      return false;
++  }
++}
++
++//! R'G'B' (0 to 1) of normalized codes: y in 0 to 1, cb and cr centred on 0 (for IDENTITY: g, b, r in 0 to 1)
++inline void ToRgb(const YCbCr& m, float y, float cb, float cr, float rgb[3])
++{
++  switch (m.kind)
++  {
++    case YCbCr::Kind::IDENTITY:
++      rgb[0] = cr, rgb[1] = y, rgb[2] = cb;
++      break;
++    case YCbCr::Kind::YCGCO:
++    {
++      // Y, Cg (the plane of Cb), Co (that of Cr)
++      const float t = y - cb;
++      rgb[0] = t + cr, rgb[1] = y + cb, rgb[2] = t - cr;
++      break;
++    }
++    case YCbCr::Kind::YCBCR:
++    {
++      const float kr = static_cast<float>(m.kr), kb = static_cast<float>(m.kb), kg = 1.0f - kr - kb;
++      rgb[0] = y + 2.0f * (1.0f - kr) * cr;
++      rgb[2] = y + 2.0f * (1.0f - kb) * cb;
++      rgb[1] = (y - kr * rgb[0] - kb * rgb[2]) / kg;
++      break;
++    }
++  }
++  for (int i = 0; i < 3; ++i)
++    rgb[i] = std::clamp(rgb[i], 0.0f, 1.0f);
++}
++
++// ------------------------------------------------------------------------------------------- tables
++//! A function of 0 to 1 by a table of N + 1 points, linear between them (the tests measure what it costs: see
++//! tools/regress/kodi-host/gainmapheif)
++class CTable
++{
++public:
++  template<typename F>
++  CTable(int n, F f) : m_n(n), m_t(static_cast<size_t>(n) + 2)
++  {
++    for (int i = 0; i <= n; ++i)
++      m_t[i] = static_cast<float>(f(static_cast<double>(i) / n));
++    m_t[n + 1] = m_t[n];
++  }
++  float operator()(float v) const
++  {
++    const float x = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(m_n);
++    const int i = static_cast<int>(x);
++    return m_t[i] + (m_t[i + 1] - m_t[i]) * (x - static_cast<float>(i));
++  }
++
++private:
++  int m_n;
++  std::vector<float> m_t;
++};
++
++//! PQ of a light of 0 to 1 (of 10000 cd/m2) by a table on the bits of the float: its exponent (2^-24 to 2^0) and the
++//! 10 high bits of its mantissa, the 13 low bits linear between them; below 2^-24, linear from PQ(0)
++class CPqTable
++{
++public:
++  CPqTable() : m_table(TABLE_SIZE)
++  {
++    for (uint32_t k = 0; k < TABLE_SIZE; ++k)
++      m_table[k] = static_cast<float>(
++          PqOetf(std::min(std::ldexp(1.0 + (k & 1023) / 1024.0, static_cast<int>(k >> 10) - 24), 1.0)));
++    m_zero = static_cast<float>(PqOetf(0.0));
++  }
++  float operator()(float l) const
++  {
++    if (!(l >= MIN))
++      return m_zero + (m_table[0] - m_zero) * (std::max(l, 0.0f) / MIN);
++    l = std::min(l, 1.0f);
++    uint32_t bits;
++    std::memcpy(&bits, &l, sizeof(bits));
++    const uint32_t k = (bits >> 13) - BASE;
++    const float frac = static_cast<float>(bits & 0x1fff) * (1.0f / 8192);
++    return m_table[k] + (m_table[k + 1] - m_table[k]) * frac;
++  }
++
++private:
++  static constexpr float MIN = 0x1p-24f;
++  static constexpr uint32_t BASE = (127 - 24) << 10;
++  static constexpr uint32_t TABLE_SIZE = (24 << 10) + 2;
++  std::vector<float> m_table;
++  float m_zero;
++};
++
++//! A code of a plane of that depth made 0 to 1 (luma, or R'G'B' of IDENTITY) or centred on 0 (chroma), full range
++//! (H.273: over 2^depth - 1) or limited (16 to 235, 16 to 240, times 2^(depth - 8))
++inline float Normalize(double code, int depth, bool full, bool chroma)
++{
++  const double top = std::ldexp(1.0, depth) - 1.0, step = std::ldexp(1.0, depth - 8);
++  if (full)
++    return static_cast<float>(chroma ? (code - std::ldexp(1.0, depth - 1)) / top : code / top);
++  return static_cast<float>(chroma ? (code - 128.0 * step) / (224.0 * step) : (code - 16.0 * step) / (219.0 * step));
++}
++} // namespace KODI::PICTURES::GAINMAPMATH
+diff --git a/xbmc/pictures/HdrGainMapHeif.cpp b/xbmc/pictures/HdrGainMapHeif.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1596de633e3526d8a8b8fe519958036d9ca7aa3
+--- /dev/null
++++ b/xbmc/pictures/HdrGainMapHeif.cpp
+@@ -0,0 +1,1148 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "HdrGainMapHeif.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <thread>
++#include <utility>
++
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/display.h>
++#include <libavutil/gain_map.h>
++#include <libavutil/mastering_display_metadata.h>
++#include <libavutil/mem.h>
++#include <libavutil/pixdesc.h>
++}
++
++namespace KODI::PICTURES::HDRGAINMAPHEIF
++{
++namespace
++{
++namespace M = GAINMAPMATH;
++
++constexpr uint32_t FourCc(const char (&s)[5])
++{
++  return (static_cast<uint32_t>(static_cast<uint8_t>(s[0])) << 24) |
++         (static_cast<uint32_t>(static_cast<uint8_t>(s[1])) << 16) |
++         (static_cast<uint32_t>(static_cast<uint8_t>(s[2])) << 8) |
++         static_cast<uint32_t>(static_cast<uint8_t>(s[3]));
++}
++
++// ------------------------------------------------------------------------------------------- ISOBMFF
++//! Big-endian reads within [pos, end): a read past the end sets !ok and gives 0
++struct Bytes
++{
++  const uint8_t* p;
++  size_t pos, end;
++  bool ok{true};
++  uint64_t Read(int n)
++  {
++    if (!ok || end - pos < static_cast<size_t>(n) || pos > end)
++    {
++      ok = false;
++      return 0;
++    }
++    uint64_t v = 0;
++    for (int i = 0; i < n; ++i)
++      v = (v << 8) | p[pos++];
++    return v;
++  }
++  void Skip(size_t n)
++  {
++    if (!ok || pos > end || end - pos < n)
++      ok = false;
++    else
++      pos += n;
++  }
++};
++
++struct Box
++{
++  uint32_t type{0};
++  size_t start{0}, end{0}; //!< its payload
++};
++
++//! The box at pos (within [pos, end)), and pos after it; false at the end or where it does not fit
++bool NextBox(const uint8_t* p, size_t& pos, size_t end, Box& box)
++{
++  if (pos >= end || end - pos < 8)
++    return false;
++  Bytes b{p, pos, end};
++  uint64_t size = b.Read(4);
++  box.type = static_cast<uint32_t>(b.Read(4));
++  size_t header = 8;
++  if (size == 1)
++  {
++    size = b.Read(8);
++    header = 16;
++  }
++  else if (size == 0)
++    size = end - pos;
++  if (!b.ok || size < header || size > end - pos)
++    return false;
++  box.start = pos + header;
++  box.end = pos + static_cast<size_t>(size);
++  pos = box.end;
++  return true;
++}
++
++void ReadColr(const uint8_t* p, const Box& box, ItemColour& colour)
++{
++  Bytes b{p, box.start, box.end};
++  const uint32_t kind = static_cast<uint32_t>(b.Read(4));
++  if (!b.ok)
++    return;
++  if (kind == FourCc("nclx"))
++  {
++    const int pri = static_cast<int>(b.Read(2)), trc = static_cast<int>(b.Read(2)),
++              mat = static_cast<int>(b.Read(2));
++    const bool full = (b.Read(1) & 0x80) != 0;
++    if (b.ok && !colour.nclx)
++    {
++      colour.nclx = true;
++      colour.primaries = pri, colour.transfer = trc, colour.matrix = mat, colour.full = full;
++    }
++  }
++  else if ((kind == FourCc("prof") || kind == FourCc("rICC")) && colour.icc.empty())
++    colour.icc.assign(p + b.pos, p + box.end);
++}
++
++// ------------------------------------------------------------------------------------------- ICC
++double S15(const uint8_t* p)
++{
++  const int32_t v = static_cast<int32_t>((static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
++                                         (static_cast<uint32_t>(p[2]) << 8) | p[3]);
++  return v / 65536.0;
++}
++
++// ------------------------------------------------------------------------------------------- FFmpeg
++struct Memory
++{
++  const uint8_t* data;
++  size_t size;
++  size_t pos;
++};
++
++int ReadMemory(void* opaque, uint8_t* buf, int size)
++{
++  auto* m = static_cast<Memory*>(opaque);
++  const size_t n = std::min(static_cast<size_t>(std::max(size, 0)), m->size - m->pos);
++  if (n == 0)
++    return AVERROR_EOF;
++  std::memcpy(buf, m->data + m->pos, n);
++  m->pos += n;
++  return static_cast<int>(n);
++}
++
++int64_t SeekMemory(void* opaque, int64_t offset, int whence)
++{
++  auto* m = static_cast<Memory*>(opaque);
++  if (whence == AVSEEK_SIZE)
++    return static_cast<int64_t>(m->size);
++  int64_t to = offset;
++  if ((whence & ~AVSEEK_FORCE) == SEEK_CUR)
++    to += static_cast<int64_t>(m->pos);
++  else if ((whence & ~AVSEEK_FORCE) == SEEK_END)
++    to += static_cast<int64_t>(m->size);
++  if (to < 0 || to > static_cast<int64_t>(m->size))
++    return -1;
++  m->pos = static_cast<size_t>(to);
++  return to;
++}
++
++//! A file opened by FFmpeg from memory
++class CInput
++{
++public:
++  CInput(const uint8_t* data, size_t size, const char* format) : m_memory{data, size, 0}
++  {
++    constexpr int BUFFER = 64 * 1024;
++    auto* buffer = static_cast<unsigned char*>(av_malloc(BUFFER));
++    m_io = buffer ? avio_alloc_context(buffer, BUFFER, 0, &m_memory, ReadMemory, nullptr, SeekMemory)
++                  : nullptr;
++    if (!m_io)
++    {
++      av_free(buffer);
++      return;
++    }
++    m_fc = avformat_alloc_context();
++    if (!m_fc)
++      return;
++    m_fc->pb = m_io;
++    if (avformat_open_input(&m_fc, nullptr, av_find_input_format(format), nullptr) != 0)
++      m_fc = nullptr; // (freed by avformat_open_input on failure)
++  }
++  ~CInput()
++  {
++    if (m_fc)
++      avformat_close_input(&m_fc);
++    if (m_io)
++    {
++      av_freep(&m_io->buffer);
++      avio_context_free(&m_io);
++    }
++  }
++  CInput(const CInput&) = delete;
++  CInput& operator=(const CInput&) = delete;
++  AVFormatContext* Get() const { return m_fc; }
++
++private:
++  Memory m_memory;
++  AVIOContext* m_io{nullptr};
++  AVFormatContext* m_fc{nullptr};
++};
++
++using FramePtr = std::unique_ptr<AVFrame, void (*)(AVFrame*)>;
++FramePtr NewFrame()
++{
++  return FramePtr(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
++}
++
++//! The item id of an entry of a group (a stream or a group of its own: HEIF gives each its item's id)
++int64_t EntryId(const AVStreamGroupEntry* e)
++{
++  return e->type == AV_STREAM_GROUP_ENTRY_STREAM ? e->stream->id : e->stream_group->id;
++}
++
++const AVPacketSideData* EntrySideData(const AVStreamGroupEntry* e, AVPacketSideDataType type)
++{
++  if (e->type == AV_STREAM_GROUP_ENTRY_STREAM)
++    return av_packet_side_data_get(e->stream->codecpar->coded_side_data,
++                                   e->stream->codecpar->nb_coded_side_data, type);
++  return av_packet_side_data_get(e->stream_group->coded_side_data, e->stream_group->nb_coded_side_data,
++                                 type);
++}
++
++bool EntryIsDefault(const AVStreamGroupEntry* e)
++{
++  return e->type == AV_STREAM_GROUP_ENTRY_STREAM ? (e->stream->disposition & AV_DISPOSITION_DEFAULT) != 0
++                                                 : (e->stream_group->disposition & AV_DISPOSITION_DEFAULT) != 0;
++}
++
++struct Found
++{
++  const AVStreamGroup* group{nullptr};
++  const AVStreamGroupEntry* base{nullptr};
++  const AVStreamGroupEntry* map{nullptr};
++  M::Params params;
++};
++
++double Q(AVRational r)
++{
++  return r.den ? static_cast<double>(r.num) / r.den : 0.0;
++}
++
++//! The gain map of ISO 21496-1 of the file's picture: a group of FFmpeg made of a 'tmap' item (not of Apple's
++//! auxiliary picture: its id is then that of its map), its two entries, the parameters on its map; where the group
++//! or its base is the file's picture
++bool FindGainMap(const AVFormatContext* fc, const std::vector<std::pair<uint32_t, uint32_t>>& types, Found& out)
++{
++  for (unsigned int i = 0; i < fc->nb_stream_groups; ++i)
++  {
++    const AVStreamGroup* g = fc->stream_groups[i];
++    if (g->type != AV_STREAM_GROUP_PARAMS_GAIN_MAP || g->nb_entries != 2 || !g->params.layered_video)
++      continue;
++    const bool tmap = std::any_of(types.begin(), types.end(), [g](const auto& t)
++                                  { return t.first == g->id && t.second == FourCc("tmap"); });
++    const unsigned int el = g->params.layered_video->el_index;
++    if (!tmap || el > 1)
++      continue;
++    const AVStreamGroupEntry* base = g->entries[1 - el];
++    const AVStreamGroupEntry* map = g->entries[el];
++    if (EntryId(base) == g->id || EntryId(map) == g->id)
++      continue;
++    if (!(g->disposition & AV_DISPOSITION_DEFAULT) && !EntryIsDefault(base))
++      continue;
++    const AVPacketSideData* sd = EntrySideData(map, AV_PKT_DATA_GAIN_MAP_PARAMS);
++    if (!sd || sd->size < sizeof(AVGainMapParams))
++      continue;
++    const auto* gp = reinterpret_cast<const AVGainMapParams*>(sd->data);
++    M::Params p;
++    p.baseHeadroom = Q(gp->base_hdr_headroom);
++    p.alternateHeadroom = Q(gp->alternate_hdr_headroom);
++    p.useBaseColourSpace = gp->use_base_color_space != 0;
++    for (int c = 0; c < 3; ++c)
++    {
++      const auto& ch = gp->channels[c < static_cast<int>(gp->nb_channels) ? c : 0];
++      p.channel[c].min = Q(ch.gain_map_min);
++      p.channel[c].max = Q(ch.gain_map_max);
++      p.channel[c].gamma = Q(ch.gamma);
++      p.channel[c].baseOffset = Q(ch.base_offset);
++      p.channel[c].alternateOffset = Q(ch.alternate_offset);
++    }
++    if (!M::Valid(p))
++      continue;
++    out = {g, base, map, p};
++    return true;
++  }
++  return false;
++}
++
++//! EXIF orientation (1 to 8) of a display matrix, 0 where it is none of them
++int Orientation(const AVPacketSideData* sd)
++{
++  if (!sd || sd->size < 9 * sizeof(int32_t))
++    return 0;
++  int32_t m[9];
++  std::memcpy(m, sd->data, sizeof(m));
++  const bool flipped = static_cast<int64_t>(m[0]) * m[4] - static_cast<int64_t>(m[1]) * m[3] < 0;
++  if (flipped)
++    av_display_matrix_flip(m, 1, 0);
++  const double rotation = av_display_rotation_get(m);
++  if (std::isnan(rotation))
++    return 0;
++  constexpr int ORIENTATIONS[2][4] = {{1, 8, 3, 6}, {2, 7, 4, 5}};
++  const int turns = (static_cast<int>(std::lround(rotation / 90.0)) % 4 + 4) % 4;
++  return ORIENTATIONS[flipped ? 1 : 0][turns];
++}
++
++//! Every packet of the file, by stream
++class CPackets
++{
++public:
++  explicit CPackets(AVFormatContext* fc)
++  {
++    AVPacket* pkt = av_packet_alloc();
++    while (pkt && av_read_frame(fc, pkt) >= 0)
++    {
++      if (!m_packets.count(pkt->stream_index))
++        m_packets[pkt->stream_index] = av_packet_clone(pkt);
++      av_packet_unref(pkt);
++    }
++    av_packet_free(&pkt);
++  }
++  ~CPackets()
++  {
++    for (auto& [index, pkt] : m_packets)
++      av_packet_free(&pkt);
++  }
++  CPackets(const CPackets&) = delete;
++  CPackets& operator=(const CPackets&) = delete;
++  const AVPacket* Of(int index) const
++  {
++    const auto it = m_packets.find(index);
++    return it == m_packets.end() ? nullptr : it->second;
++  }
++
++private:
++  std::map<int, AVPacket*> m_packets;
++};
++
++FramePtr DecodeStream(const AVStream* st, const CPackets& packets)
++{
++  FramePtr frame = NewFrame();
++  const AVPacket* pkt = packets.Of(st->index);
++  const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
++  if (!frame || !pkt || !codec)
++    return FramePtr(nullptr, [](AVFrame*) {});
++  AVCodecContext* ctx = avcodec_alloc_context3(codec);
++  const bool decoded = ctx && avcodec_parameters_to_context(ctx, st->codecpar) >= 0 &&
++                       avcodec_open2(ctx, codec, nullptr) >= 0 && avcodec_send_packet(ctx, pkt) >= 0 &&
++                       avcodec_send_packet(ctx, nullptr) >= 0 && avcodec_receive_frame(ctx, frame.get()) >= 0;
++  avcodec_free_context(&ctx);
++  if (!decoded)
++    frame.reset();
++  return frame;
++}
++
++//! The tiles of a grid decoded and placed on a canvas of their format, cropped to the grid's size (as CFFmpegImage
++//! makes it); offsets must fall on the chroma's samples
++FramePtr DecodeGrid(const AVStreamGroup* g, const CPackets& packets, std::string& why)
++{
++  FramePtr none(nullptr, [](AVFrame*) {});
++  const AVStreamGroupTileGrid* grid = g->params.tile_grid;
++  if (!grid || grid->nb_tiles == 0 || grid->coded_width <= 0 || grid->coded_height <= 0 ||
++      grid->horizontal_offset < 0 || grid->vertical_offset < 0 || grid->width <= 0 || grid->height <= 0 ||
++      grid->width > grid->coded_width - grid->horizontal_offset ||
++      grid->height > grid->coded_height - grid->vertical_offset ||
++      static_cast<int64_t>(grid->coded_width) * grid->coded_height > MAX_PIXELS * 2)
++  {
++    why = "a grid of a size it cannot be";
++    return none;
++  }
++  FramePtr canvas = NewFrame();
++  const AVPixFmtDescriptor* desc = nullptr;
++  for (unsigned int i = 0; i < grid->nb_tiles; ++i)
++  {
++    if (grid->offsets[i].idx >= g->nb_entries ||
++        g->entries[grid->offsets[i].idx]->type != AV_STREAM_GROUP_ENTRY_STREAM)
++    {
++      why = "a tile of the grid that is not a stream";
++      return none;
++    }
++    FramePtr tile = DecodeStream(g->entries[grid->offsets[i].idx]->stream, packets);
++    if (!tile)
++    {
++      why = "a tile of the grid could not be decoded";
++      return none;
++    }
++    if (!canvas->data[0])
++    {
++      canvas->format = tile->format;
++      canvas->width = grid->coded_width;
++      canvas->height = grid->coded_height;
++      canvas->color_range = tile->color_range;
++      canvas->color_primaries = tile->color_primaries;
++      canvas->color_trc = tile->color_trc;
++      canvas->colorspace = tile->colorspace;
++      canvas->chroma_location = tile->chroma_location;
++      desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(tile->format));
++      if (!desc || (desc->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM)) ||
++          av_frame_get_buffer(canvas.get(), 0) < 0)
++      {
++        why = "no canvas for the grid";
++        return none;
++      }
++      // black where no tile is (Y' and R'G'B' 0; chroma at its middle)
++      for (int k = 0; k < desc->nb_components && k < 4; ++k)
++      {
++        const int plane = desc->comp[k].plane;
++        const bool chroma = !(desc->flags & AV_PIX_FMT_FLAG_RGB) && (k == 1 || k == 2);
++        const int ph = k == 1 || k == 2 ? AV_CEIL_RSHIFT(canvas->height, desc->log2_chroma_h) : canvas->height;
++        const int pw = k == 1 || k == 2 ? AV_CEIL_RSHIFT(canvas->width, desc->log2_chroma_w) : canvas->width;
++        const int depth = desc->comp[k].depth;
++        const uint32_t v = chroma ? (1u << (depth - 1)) : 0u;
++        for (int y = 0; y < ph; ++y)
++          for (int x = 0; x < pw; ++x)
++          {
++            uint8_t* row = canvas->data[plane] + static_cast<ptrdiff_t>(y) * canvas->linesize[plane];
++            if (desc->comp[k].step == 1)
++              row[x] = static_cast<uint8_t>(v);
++            else
++              reinterpret_cast<uint16_t*>(row)[x] = static_cast<uint16_t>(v);
++          }
++      }
++    }
++    if (tile->format != canvas->format)
++    {
++      why = "tiles of the grid of different formats";
++      return none;
++    }
++    const int ox = grid->offsets[i].horizontal, oy = grid->offsets[i].vertical;
++    if (ox < 0 || oy < 0 || ox >= canvas->width || oy >= canvas->height ||
++        (ox & ((1 << desc->log2_chroma_w) - 1)) || (oy & ((1 << desc->log2_chroma_h) - 1)))
++    {
++      why = "a tile placed where it cannot be";
++      return none;
++    }
++    const int bytes = desc->comp[0].step;
++    for (int k = 0; k < desc->nb_components && k < 4; ++k)
++    {
++      const int plane = desc->comp[k].plane;
++      const bool sub = !(desc->flags & AV_PIX_FMT_FLAG_RGB) && (k == 1 || k == 2);
++      const int sx = sub ? desc->log2_chroma_w : 0, sy = sub ? desc->log2_chroma_h : 0;
++      const int cw = AV_CEIL_RSHIFT(canvas->width, sx), ch = AV_CEIL_RSHIFT(canvas->height, sy);
++      const int tw = AV_CEIL_RSHIFT(tile->width, sx), th = AV_CEIL_RSHIFT(tile->height, sy);
++      const int px = ox >> sx, py = oy >> sy;
++      const int w = std::min(tw, cw - px), h = std::min(th, ch - py);
++      for (int y = 0; y < h; ++y)
++        std::memcpy(canvas->data[plane] + static_cast<ptrdiff_t>(py + y) * canvas->linesize[plane] + px * bytes,
++                    tile->data[plane] + static_cast<ptrdiff_t>(y) * tile->linesize[plane],
++                    static_cast<size_t>(w) * bytes);
++    }
++  }
++  canvas->crop_left = grid->horizontal_offset;
++  canvas->crop_top = grid->vertical_offset;
++  canvas->crop_right = grid->coded_width - grid->width - grid->horizontal_offset;
++  canvas->crop_bottom = grid->coded_height - grid->height - grid->vertical_offset;
++  if (av_frame_apply_cropping(canvas.get(), AV_FRAME_CROP_UNALIGNED) < 0)
++  {
++    why = "the grid could not be cropped";
++    return none;
++  }
++  return canvas;
++}
++
++FramePtr DecodeEntry(const AVStreamGroupEntry* e, const CPackets& packets, std::string& why)
++{
++  if (e->type == AV_STREAM_GROUP_ENTRY_STREAM)
++  {
++    FramePtr f = DecodeStream(e->stream, packets);
++    if (!f)
++      why = "a picture could not be decoded";
++    return f;
++  }
++  if (e->stream_group->type == AV_STREAM_GROUP_PARAMS_TILE_GRID)
++    return DecodeGrid(e->stream_group, packets, why);
++  why = "a picture of a kind it does not read";
++  return FramePtr(nullptr, [](AVFrame*) {});
++}
++
++// ------------------------------------------------------------------------------------------- reading pictures
++//! The planes of a decoded picture read as R'G'B' (0 to 1), its chroma made full size (linear between samples)
++class CPlanes
++{
++public:
++  bool Set(const AVFrame* f, const ItemColour& colour, bool useNclx, std::string& why)
++  {
++    m_f = f;
++    m_desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(f->format));
++    if (!m_desc || (m_desc->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BITSTREAM |
++                                      AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_FLOAT)))
++    {
++      why = std::string("a picture of ") + (m_desc ? m_desc->name : "an unknown format");
++      return false;
++    }
++    m_gray = m_desc->nb_components < 3;
++    m_rgb = (m_desc->flags & AV_PIX_FMT_FLAG_RGB) != 0;
++    if (m_rgb && !(m_desc->flags & AV_PIX_FMT_FLAG_PLANAR))
++    {
++      why = std::string("a picture of packed ") + m_desc->name;
++      return false;
++    }
++    for (int k = 0; k < (m_gray ? 1 : 3); ++k)
++    {
++      if (m_desc->comp[k].shift || m_desc->comp[k].offset || m_desc->comp[k].depth > 16 ||
++          (m_desc->comp[k].step != 1 && m_desc->comp[k].step != 2))
++      {
++        why = std::string("a picture of ") + m_desc->name;
++        return false;
++      }
++    }
++    m_depth = m_desc->comp[0].depth;
++    m_sx = m_gray || m_rgb ? 0 : m_desc->log2_chroma_w;
++    m_sy = m_gray || m_rgb ? 0 : m_desc->log2_chroma_h;
++    const int matrix = useNclx ? colour.matrix : static_cast<int>(f->colorspace);
++    m_full = useNclx ? colour.full : f->color_range == AVCOL_RANGE_JPEG;
++    M::Primaries p = M::BT709;
++    M::PrimariesOf(useNclx ? colour.primaries : static_cast<int>(f->color_primaries), p);
++    if (m_rgb)
++      m_matrix.kind = M::YCbCr::Kind::IDENTITY;
++    else if (!m_gray && !M::YCbCrOf(matrix, p, m_matrix))
++    {
++      why = "a picture of Y'CbCr " + std::to_string(matrix) + ", that it does not read";
++      return false;
++    }
++    if (m_rgb)
++      m_full = useNclx ? colour.full || colour.matrix == 0 : true;
++    // where the chroma samples are, against the luma's (H.273 chroma_sample_loc_type; unsaid: in the middle)
++    const AVChromaLocation loc = f->chroma_location;
++    m_cositedX = loc == AVCHROMA_LOC_LEFT || loc == AVCHROMA_LOC_TOPLEFT || loc == AVCHROMA_LOC_BOTTOMLEFT;
++    m_cositedY = loc == AVCHROMA_LOC_TOPLEFT || loc == AVCHROMA_LOC_TOP;
++    return true;
++  }
++  int Width() const { return m_f->width; }
++  int Height() const { return m_f->height; }
++  std::string Name() const
++  {
++    return std::string(m_desc->name) + (m_full ? " full range" : " limited range");
++  }
++
++  //! R'G'B' (0 to 1) at a position of the picture's luma (a pixel's centre is at x + 0.5)
++  void At(float fx, float fy, float rgb[3]) const
++  {
++    const float y = Sample(0, fx, fy, 0, 0);
++    if (m_gray)
++    {
++      rgb[0] = rgb[1] = rgb[2] = std::clamp(M::Normalize(y, m_depth, m_full, false), 0.0f, 1.0f);
++      return;
++    }
++    float cx = fx, cy = fy;
++    if (m_sx)
++      cx = m_cositedX ? fx / (1 << m_sx) : (fx + 0.5f) / (1 << m_sx) - 0.5f;
++    if (m_sy)
++      cy = m_cositedY ? fy / (1 << m_sy) : (fy + 0.5f) / (1 << m_sy) - 0.5f;
++    const float cb = Sample(1, cx, cy, m_sx, m_sy), cr = Sample(2, cx, cy, m_sx, m_sy);
++    const bool identity = m_matrix.kind == M::YCbCr::Kind::IDENTITY;
++    M::ToRgb(m_matrix, M::Normalize(y, m_depth, m_full, false), M::Normalize(cb, m_depth, m_full, !identity),
++             M::Normalize(cr, m_depth, m_full, !identity), rgb);
++  }
++
++private:
++  float Code(int k, int x, int y) const
++  {
++    const int plane = m_desc->comp[k].plane;
++    const uint8_t* row = m_f->data[plane] + static_cast<ptrdiff_t>(y) * m_f->linesize[plane];
++    return m_desc->comp[k].step == 1 ? static_cast<float>(row[x])
++                                     : static_cast<float>(reinterpret_cast<const uint16_t*>(row)[x]);
++  }
++  // a component at a position of its own plane, linear between its four nearest samples
++  float Sample(int k, float fx, float fy, int sx, int sy) const
++  {
++    const int w = AV_CEIL_RSHIFT(m_f->width, sx), h = AV_CEIL_RSHIFT(m_f->height, sy);
++    const float x = std::clamp(fx, 0.0f, static_cast<float>(w - 1));
++    const float y = std::clamp(fy, 0.0f, static_cast<float>(h - 1));
++    const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
++    const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
++    const float ax = x - static_cast<float>(x0), ay = y - static_cast<float>(y0);
++    if (ax == 0.0f && ay == 0.0f)
++      return Code(k, x0, y0);
++    const float top = Code(k, x0, y0) + (Code(k, x1, y0) - Code(k, x0, y0)) * ax;
++    const float bottom = Code(k, x0, y1) + (Code(k, x1, y1) - Code(k, x0, y1)) * ax;
++    return top + (bottom - top) * ay;
++  }
++
++  const AVFrame* m_f{nullptr};
++  const AVPixFmtDescriptor* m_desc{nullptr};
++  bool m_gray{false}, m_rgb{false}, m_full{false}, m_cositedX{false}, m_cositedY{false};
++  int m_depth{8}, m_sx{0}, m_sy{0};
++  M::YCbCr m_matrix;
++};
++
++const char* TransferName(M::Transfer t)
++{
++  switch (t)
++  {
++    case M::Transfer::BT709:
++      return "BT.709";
++    case M::Transfer::SRGB:
++      return "sRGB";
++    case M::Transfer::GAMMA22:
++      return "gamma 2.2";
++    case M::Transfer::GAMMA28:
++      return "gamma 2.8";
++    case M::Transfer::SMPTE240:
++      return "SMPTE 240M";
++    case M::Transfer::LINEAR:
++      return "linear";
++    case M::Transfer::PQ:
++      return "PQ";
++    case M::Transfer::HLG:
++      return "HLG";
++  }
++  return "?";
++}
++
++std::string PrimariesName(const M::Primaries& p)
++{
++  if (M::Same(p, M::BT709))
++    return "BT.709";
++  if (M::Same(p, M::BT2020))
++    return "BT.2020";
++  if (M::Same(p, M::DISPLAY_P3))
++    return "Display P3";
++  char s[96];
++  std::snprintf(s, sizeof(s), "R %.3f,%.3f G %.3f,%.3f B %.3f,%.3f W %.4f,%.4f", p.rx, p.ry, p.gx, p.gy, p.bx,
++                p.by, p.wx, p.wy);
++  return s;
++}
++} // unnamed namespace
++
++// ------------------------------------------------------------------------------------------- the items
++bool ReadItems(const uint8_t* data,
++               size_t size,
++               uint32_t colourOf,
++               std::vector<std::pair<uint32_t, uint32_t>>& types,
++               ItemColour& colour)
++{
++  types.clear();
++  colour = ItemColour{};
++  if (!data)
++    return false;
++  size_t pos = 0;
++  Box box, meta;
++  bool found = false;
++  while (NextBox(data, pos, size, box))
++    if (box.type == FourCc("meta"))
++    {
++      meta = box;
++      found = true;
++      break;
++    }
++  if (!found || meta.end - meta.start < 4)
++    return false;
++  std::vector<Box> properties;
++  // the associations of the item asked for
++  std::vector<uint32_t> associated;
++  pos = meta.start + 4; // (its version and flags)
++  while (NextBox(data, pos, meta.end, box))
++  {
++    if (box.type == FourCc("iinf"))
++    {
++      Bytes b{data, box.start, box.end};
++      const int version = static_cast<int>(b.Read(1));
++      b.Skip(3);
++      const uint64_t count = b.Read(version == 0 ? 2 : 4);
++      if (!b.ok)
++        return false;
++      size_t at = b.pos;
++      Box infe;
++      for (uint64_t i = 0; i < count && NextBox(data, at, box.end, infe); ++i)
++      {
++        if (infe.type != FourCc("infe"))
++          continue;
++        Bytes e{data, infe.start, infe.end};
++        const int v = static_cast<int>(e.Read(1));
++        e.Skip(3);
++        if (v < 2)
++          continue;
++        const uint32_t id = static_cast<uint32_t>(e.Read(v == 2 ? 2 : 4));
++        e.Skip(2); // item_protection_index
++        const uint32_t type = static_cast<uint32_t>(e.Read(4));
++        if (e.ok)
++          types.emplace_back(id, type);
++      }
++    }
++    else if (box.type == FourCc("iprp"))
++    {
++      size_t at = box.start;
++      Box inner;
++      while (NextBox(data, at, box.end, inner))
++      {
++        if (inner.type == FourCc("ipco"))
++        {
++          size_t p = inner.start;
++          Box property;
++          while (properties.size() < 4096 && NextBox(data, p, inner.end, property))
++            properties.push_back(property);
++        }
++        else if (inner.type == FourCc("ipma"))
++        {
++          Bytes b{data, inner.start, inner.end};
++          const int version = static_cast<int>(b.Read(1));
++          const uint32_t flags = static_cast<uint32_t>(b.Read(3));
++          const uint64_t count = b.Read(4);
++          for (uint64_t i = 0; i < count && b.ok; ++i)
++          {
++            const uint32_t id = static_cast<uint32_t>(b.Read(version < 1 ? 2 : 4));
++            const int n = static_cast<int>(b.Read(1));
++            for (int k = 0; k < n && b.ok; ++k)
++            {
++              const uint32_t v = static_cast<uint32_t>(b.Read((flags & 1) ? 2 : 1));
++              const uint32_t index = v & ((flags & 1) ? 0x7fff : 0x7f);
++              if (b.ok && id == colourOf && index > 0)
++                associated.push_back(index);
++            }
++          }
++        }
++      }
++    }
++  }
++  for (const uint32_t index : associated)
++    if (index <= properties.size() && properties[index - 1].type == FourCc("colr"))
++      ReadColr(data, properties[index - 1], colour);
++  return true;
++}
++
++bool IccColour(const uint8_t* icc, size_t size, M::Primaries& p, M::Transfer& t)
++{
++  if (!icc || size < 132)
++    return false;
++  Bytes h{icc, 0, size};
++  const uint64_t length = h.Read(4);
++  h.Skip(12);
++  const uint32_t space = static_cast<uint32_t>(h.Read(4)), pcs = static_cast<uint32_t>(h.Read(4));
++  if (!h.ok || length > size || space != FourCc("RGB ") || pcs != FourCc("XYZ "))
++    return false;
++  Bytes tags{icc, 128, size};
++  const uint64_t count = tags.Read(4);
++  const uint8_t* xyz[3] = {nullptr, nullptr, nullptr};
++  const uint8_t* trc[3] = {nullptr, nullptr, nullptr};
++  size_t trcSize[3] = {0, 0, 0};
++  for (uint64_t i = 0; i < count && i < 256 && tags.ok; ++i)
++  {
++    const uint32_t sig = static_cast<uint32_t>(tags.Read(4));
++    const uint64_t offset = tags.Read(4), n = tags.Read(4);
++    if (!tags.ok || offset > size || n > size - offset || n < 12)
++      continue;
++    const uint8_t* at = icc + offset;
++    const uint32_t type = (static_cast<uint32_t>(at[0]) << 24) | (static_cast<uint32_t>(at[1]) << 16) |
++                          (static_cast<uint32_t>(at[2]) << 8) | at[3];
++    const uint32_t xyzSig[3] = {FourCc("rXYZ"), FourCc("gXYZ"), FourCc("bXYZ")};
++    const uint32_t trcSig[3] = {FourCc("rTRC"), FourCc("gTRC"), FourCc("bTRC")};
++    for (int c = 0; c < 3; ++c)
++    {
++      if (sig == xyzSig[c] && type == FourCc("XYZ ") && n >= 20)
++        xyz[c] = at + 8;
++      if (sig == trcSig[c])
++        trc[c] = at, trcSize[c] = static_cast<size_t>(n);
++    }
++  }
++  if (!xyz[0] || !xyz[1] || !xyz[2] || !trc[0] || !trc[1] || !trc[2])
++    return false;
++  // the colorants, adapted to D50 (ICC.1): those of each known set, adapted with Bradford, to 0.003
++  const M::Primaries known[] = {M::BT709, M::DISPLAY_P3, M::BT2020};
++  bool matched = false;
++  for (const M::Primaries& k : known)
++  {
++    const M::Matrix m = M::Multiply(M::Adapt(k.wx, k.wy, 0.3457, 0.3585), M::RgbToXyz(k));
++    bool same = true;
++    for (int c = 0; c < 3 && same; ++c)
++      for (int i = 0; i < 3 && same; ++i)
++        same = std::abs(S15(xyz[c] + 4 * i) - m[i][c]) <= 0.003;
++    if (same)
++    {
++      p = k;
++      matched = true;
++      break;
++    }
++  }
++  if (!matched)
++    return false;
++  // the three curves alike, and one of sRGB (parametric, type 3), a gamma or linear
++  for (int c = 1; c < 3; ++c)
++    if (trcSize[c] != trcSize[0] || std::memcmp(trc[c], trc[0], trcSize[0]) != 0)
++      return false;
++  Bytes b{trc[0], 0, trcSize[0]};
++  const uint32_t type = static_cast<uint32_t>(b.Read(4));
++  b.Skip(4);
++  if (type == FourCc("curv"))
++  {
++    const uint64_t n = b.Read(4);
++    if (!b.ok)
++      return false;
++    if (n == 0)
++    {
++      t = M::Transfer::LINEAR;
++      return true;
++    }
++    if (n == 1)
++    {
++      const double gamma = b.Read(2) / 256.0;
++      if (!b.ok)
++        return false;
++      if (std::abs(gamma - 1.0) < 0.01)
++        t = M::Transfer::LINEAR;
++      else if (std::abs(gamma - 2.2) < 0.01)
++        t = M::Transfer::GAMMA22;
++      else
++        return false;
++      return true;
++    }
++    return false;
++  }
++  if (type == FourCc("para"))
++  {
++    const int function = static_cast<int>(b.Read(2));
++    b.Skip(2);
++    double v[7] = {};
++    const int counts[5] = {1, 3, 4, 5, 7};
++    if (!b.ok || function < 0 || function > 4)
++      return false;
++    for (int i = 0; i < counts[function]; ++i)
++    {
++      const uint64_t raw = b.Read(4);
++      v[i] = static_cast<int32_t>(static_cast<uint32_t>(raw)) / 65536.0;
++    }
++    if (!b.ok)
++      return false;
++    // sRGB: Y = (aX + b)^g where X >= d, else cX; g 2.4, a 1/1.055, b 0.055/1.055, c 1/12.92, d 0.04045
++    if (function == 3 && std::abs(v[0] - 2.4) < 0.002 && std::abs(v[1] - 1 / 1.055) < 0.002 &&
++        std::abs(v[2] - 0.055 / 1.055) < 0.002 && std::abs(v[3] - 1 / 12.92) < 0.002 &&
++        std::abs(v[4] - 0.04045) < 0.002)
++    {
++      t = M::Transfer::SRGB;
++      return true;
++    }
++    if (function == 0 && std::abs(v[0] - 2.2) < 0.01)
++    {
++      t = M::Transfer::GAMMA22;
++      return true;
++    }
++    if (function == 0 && std::abs(v[0] - 1.0) < 0.01)
++    {
++      t = M::Transfer::LINEAR;
++      return true;
++    }
++  }
++  return false;
++}
++
++// ------------------------------------------------------------------------------------------- what a file says
++Facts Inspect(const uint8_t* data, size_t size, const char* format)
++{
++  Facts facts;
++  std::vector<std::pair<uint32_t, uint32_t>> types;
++  ItemColour unused;
++  ReadItems(data, size, 0, types, unused);
++  facts.tmapItem = std::any_of(types.begin(), types.end(),
++                               [](const auto& t) { return t.second == FourCc("tmap"); });
++  if (!facts.tmapItem)
++    return facts;
++  CInput input(data, size, format);
++  Found found;
++  if (input.Get() && FindGainMap(input.Get(), types, found))
++  {
++    facts.gainMap = true;
++    facts.params = found.params;
++  }
++  return facts;
++}
++
++HDRSTILL::Signal SignalFor(const Facts& facts, bool hdr10Out, HDRSTILL::Signal baseSignal)
++{
++  if (facts.gainMap && hdr10Out)
++    return HDRSTILL::Signal::PQ;
++  if (facts.BaseHdr())
++    return HDRSTILL::Signal::NONE;
++  return baseSignal;
++}
++
++// ------------------------------------------------------------------------------------------- the rendition
++AVFrame* Render(const uint8_t* data,
++                size_t size,
++                const char* format,
++                double headroom,
++                Target target,
++                std::string& why,
++                Made* made)
++{
++  std::vector<std::pair<uint32_t, uint32_t>> types;
++  ItemColour unused;
++  if (!data || !ReadItems(data, size, 0, types, unused))
++  {
++    why = "no items in the file";
++    return nullptr;
++  }
++  CInput input(data, size, format);
++  Found found;
++  if (!input.Get() || !FindGainMap(input.Get(), types, found))
++  {
++    why = "no gain map of ISO 21496-1 that FFmpeg reads";
++    return nullptr;
++  }
++  // the colour of the base and of the map as their items say, and of the 'tmap' (its alternate's primaries)
++  ItemColour baseColour, mapColour, tmapColour;
++  ReadItems(data, size, static_cast<uint32_t>(EntryId(found.base)), types, baseColour);
++  ReadItems(data, size, static_cast<uint32_t>(EntryId(found.map)), types, mapColour);
++  ReadItems(data, size, static_cast<uint32_t>(found.group->id), types, tmapColour);
++
++  CPackets packets(input.Get());
++  FramePtr base = DecodeEntry(found.base, packets, why);
++  if (!base)
++    return nullptr;
++  FramePtr map = DecodeEntry(found.map, packets, why);
++  if (!map)
++    return nullptr;
++  const int width = base->width, height = base->height;
++  if (width < 2 || height < 2 || static_cast<int64_t>(width) * height > MAX_PIXELS || map->width < 1 ||
++      map->height < 1)
++  {
++    why = "a picture of " + std::to_string(width) + "x" + std::to_string(height) + " (made up to " +
++          std::to_string(MAX_PIXELS) + " pixels)";
++    return nullptr;
++  }
++
++  // the base's colour: its nclx, else its ICC profile (where it is one of a known set), else what its coding says
++  M::Primaries basePrimaries = M::BT709;
++  M::Transfer baseTransfer = M::Transfer::SRGB;
++  if (baseColour.nclx)
++  {
++    if (!M::PrimariesOf(baseColour.primaries, basePrimaries) ||
++        !M::TransferOf(baseColour.transfer, baseTransfer))
++    {
++      why = "a base of primaries " + std::to_string(baseColour.primaries) + " and transfer " +
++            std::to_string(baseColour.transfer) + ", that it does not read";
++      return nullptr;
++    }
++  }
++  else if (!baseColour.icc.empty())
++  {
++    if (!IccColour(baseColour.icc.data(), baseColour.icc.size(), basePrimaries, baseTransfer))
++    {
++      why = "a base of an ICC profile that is none of BT.709, Display P3 and BT.2020 of sRGB, a gamma or linear";
++      return nullptr;
++    }
++  }
++  else if (!M::PrimariesOf(base->color_primaries, basePrimaries) || !M::TransferOf(base->color_trc, baseTransfer))
++  {
++    why = "a base of primaries " + std::to_string(base->color_primaries) + " and transfer " +
++          std::to_string(base->color_trc) + ", that it does not read";
++    return nullptr;
++  }
++  CPlanes basePlanes, mapPlanes;
++  if (!basePlanes.Set(base.get(), baseColour, baseColour.nclx, why) ||
++      !mapPlanes.Set(map.get(), mapColour, mapColour.nclx, why))
++    return nullptr;
++
++  // the primaries the gain map is applied in: the base's, or the alternate's where it says them
++  M::Primaries math = basePrimaries;
++  if (!found.params.useBaseColourSpace && tmapColour.nclx && tmapColour.primaries != 2 &&
++      !M::PrimariesOf(tmapColour.primaries, math))
++  {
++    why = "an alternate of primaries " + std::to_string(tmapColour.primaries) + ", that it does not read";
++    return nullptr;
++  }
++  const float weight = static_cast<float>(M::Weight(found.params, headroom));
++
++  FramePtr out = NewFrame();
++  if (!out)
++  {
++    why = "no memory for the picture";
++    return nullptr;
++  }
++  out->width = width;
++  out->height = height;
++  if (target == Target::PQ)
++  {
++    out->format = AV_PIX_FMT_YUV444P16;
++    out->color_range = AVCOL_RANGE_MPEG;
++    out->color_primaries = AVCOL_PRI_BT2020;
++    out->color_trc = AVCOL_TRC_SMPTE2084;
++    out->colorspace = AVCOL_SPC_BT2020_NCL;
++  }
++  else
++  {
++    out->format = AV_PIX_FMT_RGB24;
++    out->color_range = AVCOL_RANGE_JPEG;
++    out->color_primaries = AVCOL_PRI_BT709;
++    out->color_trc = AVCOL_TRC_IEC61966_2_1;
++    out->colorspace = AVCOL_SPC_RGB;
++  }
++  if (av_frame_get_buffer(out.get(), 0) < 0)
++  {
++    why = "no memory for the picture";
++    return nullptr;
++  }
++
++  // the tables: the base made linear, the factor of each channel for this weight (of the map's value with its gamma
++  // undone, smooth where a gamma above 1 is not); the conversions of the primaries
++  const M::CTable linear(16384,
++                         [baseTransfer](double v)
++                         {
++                           return baseTransfer == M::Transfer::HLG
++                                      ? 0.0
++                                      : static_cast<double>(M::ToLinear(baseTransfer, static_cast<float>(v)));
++                         });
++  const auto baseLuma = M::Luma(basePrimaries);
++  std::vector<M::CTable> factor;
++  for (int c = 0; c < 3; ++c)
++    factor.emplace_back(8192, [&found, c, weight](double u)
++                        { return M::FactorOf(found.params.channel[c], static_cast<float>(u), weight); });
++  const bool toMath = !M::Same(basePrimaries, math);
++  const M::Matrix in = M::Convert(basePrimaries, math);
++  const M::Primaries& outPrimaries = target == Target::PQ ? M::BT2020 : M::BT709;
++  const M::Matrix outM = M::Convert(math, outPrimaries);
++  float inF[3][3], outF[3][3];
++  const double scale = target == Target::PQ ? M::SDR_WHITE_NITS / M::PQ_MAX_NITS : 1.0;
++  for (int i = 0; i < 3; ++i)
++    for (int j = 0; j < 3; ++j)
++    {
++      inF[i][j] = static_cast<float>(in[i][j]);
++      outF[i][j] = static_cast<float>(outM[i][j] * scale);
++    }
++  static const M::CPqTable pq;
++  const bool sameSize = map->width == width && map->height == height;
++
++  // rows in parallel: each part its own largest and sum of max(R, G, B)
++  const int parts = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 8);
++  std::vector<float> partMax(parts, 0.0f);
++  std::vector<double> partSum(parts, 0.0);
++  const auto work = [&](int part)
++  {
++    const int y0 = static_cast<int>(static_cast<int64_t>(height) * part / parts);
++    const int y1 = static_cast<int>(static_cast<int64_t>(height) * (part + 1) / parts);
++    float rowMax = 0;
++    double sum = 0;
++    constexpr float KR = 0.2627f, KB = 0.0593f, KG = 1.0f - KR - KB;
++    constexpr float CB = 1.0f / (2.0f * (1.0f - KB)), CR = 1.0f / (2.0f * (1.0f - KR));
++    const auto code16 = [](float v) -> uint16_t
++    { return static_cast<uint16_t>(std::clamp(std::lround(v), 0L, 65535L)); };
++    for (int y = y0; y < y1; ++y)
++    {
++      double rowSum = 0;
++      for (int x = 0; x < width; ++x)
++      {
++        float e[3], l[3], g[3];
++        basePlanes.At(static_cast<float>(x), static_cast<float>(y), e);
++        if (baseTransfer == M::Transfer::HLG)
++          M::HlgToLinear(e, baseLuma.data(), l);
++        else
++          for (int c = 0; c < 3; ++c)
++            l[c] = linear(e[c]);
++        if (toMath)
++        {
++          const float r = l[0], gg = l[1], b = l[2];
++          for (int c = 0; c < 3; ++c)
++            l[c] = inF[c][0] * r + inF[c][1] * gg + inF[c][2] * b;
++        }
++        if (sameSize)
++          mapPlanes.At(static_cast<float>(x), static_cast<float>(y), g);
++        else
++          mapPlanes.At(M::MapCoordinate(x, width, map->width), M::MapCoordinate(y, height, map->height), g);
++        float o[3];
++        for (int c = 0; c < 3; ++c)
++        {
++          const M::Channel& ch = found.params.channel[c];
++          o[c] = M::Applied(ch, l[c], factor[c](M::Ungamma(ch, g[c])));
++        }
++        float v[3];
++        for (int c = 0; c < 3; ++c)
++          v[c] = std::max(outF[c][0] * o[0] + outF[c][1] * o[1] + outF[c][2] * o[2], 0.0f);
++        if (target == Target::PQ)
++        {
++          for (int c = 0; c < 3; ++c)
++            v[c] = std::min(v[c], 1.0f);
++          const float brightest = std::max({v[0], v[1], v[2]});
++          rowMax = std::max(rowMax, brightest);
++          rowSum += static_cast<double>(brightest);
++          const float rp = pq(v[0]), gp = pq(v[1]), bp = pq(v[2]);
++          const float yp = KR * rp + KG * gp + KB * bp;
++          reinterpret_cast<uint16_t*>(out->data[0] + static_cast<ptrdiff_t>(y) * out->linesize[0])[x] =
++              code16(4096.0f + 56064.0f * yp);
++          reinterpret_cast<uint16_t*>(out->data[1] + static_cast<ptrdiff_t>(y) * out->linesize[1])[x] =
++              code16(32768.0f + 57344.0f * (bp - yp) * CB);
++          reinterpret_cast<uint16_t*>(out->data[2] + static_cast<ptrdiff_t>(y) * out->linesize[2])[x] =
++              code16(32768.0f + 57344.0f * (rp - yp) * CR);
++        }
++        else
++        {
++          uint8_t* px = out->data[0] + static_cast<ptrdiff_t>(y) * out->linesize[0] + 3 * x;
++          for (int c = 0; c < 3; ++c)
++            px[c] = static_cast<uint8_t>(std::lround(M::SrgbOetf(std::min(v[c], 1.0f)) * 255.0));
++        }
++      }
++      sum += rowSum;
++    }
++    partMax[part] = rowMax;
++    partSum[part] = sum;
++  };
++  std::vector<std::thread> threads;
++  for (int part = 1; part < parts; ++part)
++    threads.emplace_back(work, part);
++  work(0);
++  for (std::thread& t : threads)
++    t.join();
++
++  if (target == Target::PQ)
++  {
++    float maxLight = 0;
++    double sumLight = 0;
++    for (int part = 0; part < parts; ++part)
++    {
++      maxLight = std::max(maxLight, partMax[part]);
++      sumLight += partSum[part];
++    }
++    AVContentLightMetadata* cll = av_content_light_metadata_create_side_data(out.get());
++    if (!cll)
++    {
++      why = "no memory for the light levels";
++      return nullptr;
++    }
++    cll->MaxCLL = static_cast<unsigned>(std::lround(static_cast<double>(maxLight) * M::PQ_MAX_NITS));
++    cll->MaxFALL = static_cast<unsigned>(
++        std::lround(sumLight / (static_cast<double>(width) * height) * M::PQ_MAX_NITS));
++  }
++  if (made)
++  {
++    made->weight = weight;
++    made->width = width;
++    made->height = height;
++    made->mapWidth = map->width;
++    made->mapHeight = map->height;
++    int orientation = Orientation(av_packet_side_data_get(found.group->coded_side_data,
++                                                          found.group->nb_coded_side_data,
++                                                          AV_PKT_DATA_DISPLAYMATRIX));
++    if (orientation == 0)
++      orientation = Orientation(EntrySideData(found.base, AV_PKT_DATA_DISPLAYMATRIX));
++    made->orientation = orientation >= 1 && orientation <= 8 ? orientation : 1;
++    made->base = std::string(TransferName(baseTransfer)) + ", " + PrimariesName(basePrimaries) + ", " +
++                 basePlanes.Name() + (baseColour.nclx ? " (nclx)" : !baseColour.icc.empty() ? " (ICC)" : "");
++    made->primaries = PrimariesName(math);
++  }
++  return out.release();
++}
++} // namespace KODI::PICTURES::HDRGAINMAPHEIF
+diff --git a/xbmc/pictures/HdrGainMapHeif.h b/xbmc/pictures/HdrGainMapHeif.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b984f290fa522b5ba71cfe6ab810892512df9a4c
+--- /dev/null
++++ b/xbmc/pictures/HdrGainMapHeif.h
+@@ -0,0 +1,118 @@
++/*
++ *  Copyright (C) 2026 LibreELEC Hades
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Hades: an AVIF or a HEIF photo with a gain map of ISO 21496-1 (a 'tmap' item: a base picture, a gain map and the
++// parameters that take one to the other) shown as it is made for the display: FFmpeg reads the file and its
++// parameters (AV_STREAM_GROUP_PARAMS_GAIN_MAP, AVGainMapParams), decodes the base and the map, and Hades applies the
++// gain map (GainMapMath.h) for the headroom of the display, in either direction (a base of SDR towards HDR, a base of
++// HDR towards SDR), and makes the result a picture for HDRSTILL::Make() (HDR, in PQ) or for the slideshow's textures
++// (SDR). Nothing of Kodi in here but FFmpeg's types: the tests of LibreELEC Hades build it on the host
++// (tools/regress/kodi-host/gainmapheif). The gain map of Apple's own kind (an auxiliary picture and values of its
++// EXIF maker note, which FFmpeg also reads as a gain map) is not taken: its arithmetic is not that of ISO 21496-1.
++
++#include "pictures/GainMapMath.h"
++#include "pictures/HdrStill.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++extern "C"
++{
++#include <libavutil/frame.h>
++}
++
++namespace KODI::PICTURES::HDRGAINMAPHEIF
++{
++//! What a file says of its gain map
++struct Facts
++{
++  //! its picture (its primary item, or a 'tmap' that is) has a gain map of ISO 21496-1 that FFmpeg reads
++  bool gainMap{false};
++  //! the file names a 'tmap' item (whether or not FFmpeg could read it from these bytes: a head of the file may end
++  //! before the item's parameters)
++  bool tmapItem{false};
++  //! the parameters, where gainMap
++  GAINMAPMATH::Params params;
++  //! the base picture is of HDR (its headroom above the alternate's: the map leads to SDR)
++  bool BaseHdr() const { return gainMap && params.baseHeadroom > params.alternateHeadroom; }
++};
++
++//! What a file of that format ("avif" or "heic") says of its gain map, from its bytes (all of it, or its head)
++Facts Inspect(const uint8_t* data, size_t size, const char* format);
++
++//! How the slideshow shows a photo: one with a gain map in HDR (PQ) wherever HDR10 goes out, whatever its base (its
++//! rendition for the display's headroom); one with a gain map and a base of HDR elsewhere drawn by the slideshow from
++//! its SDR rendition (NONE: CFFmpegImage makes it); every other photo as its base says (baseSignal: its PQ or HLG,
++//! NONE for SDR), as before
++HDRSTILL::Signal SignalFor(const Facts& facts, bool hdr10Out, HDRSTILL::Signal baseSignal);
++
++//! What the rendition is made as
++enum class Target
++{
++  //! HDR: BT.2020, PQ (the SDR white at 203 cd/m2), Y'CbCr 4:4:4 at 16 bits (yuv444p16), limited range, with its
++  //! MaxCLL and MaxFALL, for HDRSTILL::Make()
++  PQ,
++  //! SDR: BT.709, sRGB, R'G'B' at 8 bits (rgb24), for a texture
++  SRGB,
++};
++
++//! What was made, for the log and the tests
++struct Made
++{
++  double weight{0.0}; //!< the weight the gain map was applied with
++  int width{0}, height{0}; //!< of the picture
++  int mapWidth{0}, mapHeight{0}; //!< of the gain map
++  int orientation{1}; //!< EXIF orientation, 1 to 8: that of the 'tmap' item (its display matrix), else the base's
++  std::string base; //!< how the base was read (its transfer, primaries, Y'CbCr), in words
++  std::string primaries; //!< those the gain map was applied in, in words
++};
++
++//! The largest picture made, in pixels (as HDRGAINMAP::MAX_PIXELS)
++constexpr int64_t MAX_PIXELS = 52000000;
++
++/*!
++ * \brief The rendition of a photo with a gain map for a display of that headroom (log2 of its peak over 203 cd/m2;
++ * INFINITY where the peak is not known: the whole of the brighter rendition), made as target says.
++ * \param data, size the whole file
++ * \param format "avif" or "heic"
++ * \return the picture (av_frame_free() frees it), or nullptr with the reason in why
++ */
++AVFrame* Render(const uint8_t* data,
++                size_t size,
++                const char* format,
++                double headroom,
++                Target target,
++                std::string& why,
++                Made* made = nullptr);
++
++// ------------------------------------------------------------------------------------------- for the tests
++//! The colour of an item as its 'colr' properties say: nclx (H.273 codes, range) and an ICC profile
++struct ItemColour
++{
++  bool nclx{false};
++  int primaries{2}, transfer{2}, matrix{2};
++  bool full{false};
++  std::vector<uint8_t> icc;
++};
++
++//! The items of a HEIF file's 'meta' box: their types, and the colour of the item asked for (false: no 'meta' box,
++//! or one that cannot be read; every length is checked against size)
++bool ReadItems(const uint8_t* data,
++               size_t size,
++               uint32_t colourOf,
++               std::vector<std::pair<uint32_t, uint32_t>>& types,
++               ItemColour& colour);
++
++//! The primaries and transfer an ICC profile of RGB says, where they are those of a known set (BT.709, Display P3,
++//! BT.2020; colorants adapted to D50 as ICC.1 has them, to 0.003) and its tone curves are sRGB's, a gamma or linear
++bool IccColour(const uint8_t* icc, size_t size, GAINMAPMATH::Primaries& p, GAINMAPMATH::Transfer& t);
++} // namespace KODI::PICTURES::HDRGAINMAPHEIF
+diff --git a/xbmc/pictures/HdrPicture.cpp b/xbmc/pictures/HdrPicture.cpp
+index 2fb617cc01a4ea616a3dd373e8f92f2daa9753b7..74bdb67960558e8ee19d2c6a0c7907c50691f294 100644
+--- a/xbmc/pictures/HdrPicture.cpp
++++ b/xbmc/pictures/HdrPicture.cpp
+@@ -12,13 +12,20 @@
+ #include "filesystem/File.h"
+ #include "guilib/FFmpegImage.h"
+ #include "pictures/HdrGainMap.h"
++#include "pictures/HdrGainMapHeif.h"
+ #include "settings/DisplaySettings.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/Resolution.h"
+ #include "windowing/WinSystem.h"
++#ifdef HAVE_DVBRIDGE
++#include "utils/DisplayInfo.h"
++#include "windowing/gbm/WinSystemGbm.h"
++#endif
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -50,12 +57,25 @@ constexpr size_t JPEG_PROBE_BYTES = 512 * 1024;
+ constexpr size_t SEEN_LIMIT = 4096;
+ 
+ std::mutex g_lock;
+-// what the file itself says (for a JPEG: whether it has a gain map, whatever the display)
+-std::map<std::string, HDRSTILL::Signal> g_seen;
++// what the file itself says
++struct Seen
++{
++  // a JPEG's answer (whether it has a gain map, whatever the display); an AVIF's or a HEIF's base's
++  HDRSTILL::Signal signal{HDRSTILL::Signal::NONE};
++  // an AVIF's or a HEIF's gain map of ISO 21496-1
++  HDRGAINMAPHEIF::Facts gainMap;
++};
++std::map<std::string, Seen> g_seen;
+ int g_next = 0;
+ 
+ constexpr const char* MIME_JPEG = "image/jpeg";
+ 
++// what FFmpeg is told the file is (it finds the format of both itself)
++const char* FormatOf(const std::string& mime)
++{
++  return mime == "image/avif" ? "avif" : "heic";
++}
++
+ std::string MimeOf(const std::string& path)
+ {
+   const std::string ext = StringUtils::ToLower(URIUtils::GetExtension(path));
+@@ -77,6 +97,36 @@ bool GainMapShown()
+          winSystem->GetDisplayHDRCapabilities().SupportsHDR10();
+ }
+ 
++// HDR10 goes out: the display takes it and HDR is on in the settings (an AVIF or a HEIF with a gain map is then shown
++// in HDR, its rendition made by Hades)
++bool Hdr10Out()
++{
++  CWinSystemBase* winSystem = CServiceBroker::GetWinSystem();
++  return winSystem && winSystem->IsHDRDisplaySettingEnabled() &&
++         winSystem->GetDisplayHDRCapabilities().SupportsHDR10();
++}
++
++// the headroom of the display for a gain map (log2 of its peak over the SDR white of 203 cd/m2): of the peak set for
++// the mapping of HDR10 to the display where that is on, else of the one its EDID gives; INFINITY where none is known
++// (a base of SDR then takes the whole of its map, as a JPEG does; a base of HDR is shown as it is)
++double DisplayHeadroom()
++{
++  double peak = 0.0;
++#ifdef HAVE_DVBRIDGE
++  const auto component = CServiceBroker::GetSettingsComponent();
++  const auto settings = component ? component->GetSettings() : nullptr;
++  if (settings && settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) &&
++      settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10MAP) != 0 &&
++      settings->GetSetting(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10PEAK))
++    peak = settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVHDR10PEAK);
++  else if (const auto* gbm =
++               dynamic_cast<const KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
++    if (const auto info = gbm->DeclaredDisplay())
++      peak = static_cast<double>(info->DesiredContentMaxLuminance());
++#endif
++  return GAINMAPMATH::Headroom(peak);
++}
++
+ // the segments of a JPEG's head, read in steps until they are all read (or JPEG_PROBE_BYTES)
+ HDRGAINMAP::JpegFacts ReadJpegFacts(XFILE::CFile& file)
+ {
+@@ -218,12 +268,16 @@ HDRSTILL::Signal SignalOfFile(const std::string& path)
+   const bool jpeg = mime == MIME_JPEG;
+   if (jpeg && !GainMapShown())
+     return HDRSTILL::Signal::NONE;
++  // (an AVIF or a HEIF with a gain map: shown as HDR10 goes out now, whatever it did when the file was read)
++  const bool hdr10 = !jpeg && Hdr10Out();
+   {
+     std::unique_lock lock(g_lock);
+     if (const auto it = g_seen.find(path); it != g_seen.end())
+-      return it->second;
++      return jpeg ? it->second.signal
++                  : HDRGAINMAPHEIF::SignalFor(it->second.gainMap, hdr10, it->second.signal);
+   }
+   HDRSTILL::Signal signal = HDRSTILL::Signal::NONE;
++  HDRGAINMAPHEIF::Facts gainMap;
+   XFILE::CFile file;
+   if (jpeg)
+   {
+@@ -252,22 +306,40 @@ HDRSTILL::Signal SignalOfFile(const std::string& path)
+     }
+     head.resize(std::max<ssize_t>(got, 0));
+     signal = head.empty() ? HDRSTILL::Signal::NONE : Probe(head, mime);
++    // its gain map, as its head says it; where the head names a 'tmap' item but does not hold its parameters (they
++    // come later in a file larger than the head), as the whole file says it
++    gainMap = HDRGAINMAPHEIF::Inspect(head.data(), head.size(), FormatOf(mime));
++    if (gainMap.tmapItem && !gainMap.gainMap && head.size() == PROBE_BYTES)
++    {
++      std::vector<uint8_t> whole;
++      if (file.LoadFile(path, whole) > 0)
++        gainMap = HDRGAINMAPHEIF::Inspect(whole.data(), whole.size(), FormatOf(mime));
++    }
+   }
+-  if (signal != HDRSTILL::Signal::NONE)
++  const HDRSTILL::Signal shown = jpeg ? signal : HDRGAINMAPHEIF::SignalFor(gainMap, hdr10, signal);
++  if (shown != HDRSTILL::Signal::NONE)
+     CLog::Log(LOGINFO, "HDR picture: {} is a picture of {}{}: shown by the video player",
+-              CURL::GetRedacted(path), jpeg ? "SDR with a gain map, in " : "",
+-              HDRSTILL::SignalName(signal));
++              CURL::GetRedacted(path),
++              !jpeg && !gainMap.gainMap ? ""
++              : gainMap.BaseHdr()       ? "HDR with a gain map, in "
++                                        : "SDR with a gain map, in ",
++              HDRSTILL::SignalName(shown));
++  else if (gainMap.BaseHdr())
++    CLog::Log(LOGINFO,
++              "HDR picture: {} is a picture of HDR with a gain map: drawn by the slideshow from its SDR "
++              "rendition (HDR10 does not go out)",
++              CURL::GetRedacted(path));
+   std::unique_lock lock(g_lock);
+   if (g_seen.size() >= SEEN_LIMIT)
+     g_seen.clear();
+-  g_seen[path] = signal;
+-  return signal;
++  g_seen[path] = Seen{signal, gainMap};
++  return shown;
+ }
+ 
+ void MarkFailed(const std::string& path)
+ {
+   std::unique_lock lock(g_lock);
+-  g_seen[path] = HDRSTILL::Signal::NONE;
++  g_seen[path] = Seen{};
+ }
+ 
+ bool IsStill(const std::string& path)
+@@ -287,12 +359,44 @@ std::string MakeStillFile(const std::string& path, int64_t holdMs)
+   }
+   const std::string mime = MimeOf(path);
+   const bool jpeg = mime == MIME_JPEG;
+-  // a JPEG with a gain map: its HDR rendition (HdrGainMap.h); an AVIF or a HEIF: decoded as the slideshow does
++  // a JPEG with a gain map: its HDR rendition (HdrGainMap.h); an AVIF or a HEIF with a gain map of ISO 21496-1: its
++  // rendition for the display's headroom (HdrGainMapHeif.h); any other AVIF or HEIF, and one of a base of HDR that
++  // the display takes as it is: decoded as the slideshow does
+   std::unique_ptr<AVFrame, void (*)(AVFrame*)> rendition(nullptr,
+                                                          [](AVFrame* f) { av_frame_free(&f); });
+   std::optional<CFFmpegImage> image;
+   int orientation = 1;
+   const AVFrame* frame = nullptr;
++  std::string what;
++  if (!jpeg)
++  {
++    const HDRGAINMAPHEIF::Facts gainMap = HDRGAINMAPHEIF::Inspect(data.data(), data.size(), FormatOf(mime));
++    const double headroom = DisplayHeadroom();
++    const double weight = gainMap.gainMap ? GAINMAPMATH::Weight(gainMap.params, headroom) : 0.0;
++    if (gainMap.gainMap && !(gainMap.BaseHdr() && weight == 0.0))
++    {
++      std::string why;
++      HDRGAINMAPHEIF::Made made;
++      rendition.reset(HDRGAINMAPHEIF::Render(data.data(), data.size(), FormatOf(mime), headroom,
++                                             HDRGAINMAPHEIF::Target::PQ, why, &made));
++      if (rendition)
++      {
++        frame = rendition.get();
++        orientation = made.orientation;
++        what = StringUtils::Format("the gain map's rendition (weight {:.3f}, for a headroom of {:.2f}; its base {}, "
++                                   "applied in {}) in ",
++                                   made.weight, headroom, made.base, made.primaries);
++      }
++      else if (!gainMap.BaseHdr())
++      {
++        CLog::Log(LOGERROR, "HDR picture: {}: no HDR from its gain map: {}", CURL::GetRedacted(path), why);
++        return "";
++      }
++      else
++        CLog::Log(LOGWARNING, "HDR picture: {}: its base of HDR shown, not its gain map's rendition: {}",
++                  CURL::GetRedacted(path), why);
++    }
++  }
+   if (jpeg)
+   {
+     std::string why;
+@@ -305,10 +409,13 @@ std::string MakeStillFile(const std::string& path, int64_t holdMs)
+     }
+     frame = rendition.get();
+     orientation = HDRGAINMAP::ScanJpeg(data.data(), data.size()).orientation;
++    what = "the gain map's rendition in ";
+   }
+-  else
++  else if (!frame)
+   {
+     image.emplace(mime);
++    // (its base as it is: of HDR here)
++    image->SetSdrRendition(false);
+     if (!image->LoadImageFromMemory(data.data(), static_cast<unsigned int>(data.size()), 0, 0) ||
+         !image->GetDecodedFrame())
+     {
+@@ -359,8 +466,7 @@ std::string MakeStillFile(const std::string& path, int64_t holdMs)
+   CLog::Log(LOGINFO,
+             "HDR picture: {}: {}{} {}x{} (orientation {}) made {}x{} at {}/{} frames a second, "
+             "shown {} ms, in {} ms",
+-            CURL::GetRedacted(path), jpeg ? "the gain map's rendition in " : "",
+-            HDRSTILL::SignalName(HDRSTILL::SignalOf(frame)), frame->width, frame->height,
++            CURL::GetRedacted(path), what, HDRSTILL::SignalName(HDRSTILL::SignalOf(frame)), frame->width, frame->height,
+             options.orientation, width, height, options.fpsNum, options.fpsDen, holdMs,
+             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                   start)
+diff --git a/xbmc/pictures/HdrPicture.h b/xbmc/pictures/HdrPicture.h
+index 1bdee9a78afb1065abb6e6e9ca23ccc029ae9004..a998d9e18e25f478eb69a7ae29311cc4acdb96af 100644
+--- a/xbmc/pictures/HdrPicture.h
++++ b/xbmc/pictures/HdrPicture.h
+@@ -11,7 +11,9 @@
+ // Hades: the photos of HDR in the slideshow (GUIWindowSlideShow): an AVIF or a HEIF whose picture is PQ or HLG is
+ // shown by the video player, through the output of the videos (HDR10, HLG, or mapped to SDR where the display has no
+ // HDR), from a still made of it (HdrStill.h); so is a JPEG with a gain map where HDR10 goes out, from its HDR
+-// rendition (HdrGainMap.h); every other picture is drawn by the slideshow as before.
++// rendition (HdrGainMap.h), and an AVIF or a HEIF with a gain map of ISO 21496-1 where HDR10 goes out, from its
++// rendition for the display's headroom (HdrGainMapHeif.h); one of those with a base of HDR is drawn by the slideshow
++// from its SDR rendition where HDR10 does not go out; every other picture is drawn by the slideshow as before.
+ 
+ #include "pictures/HdrStill.h"
+ 
+@@ -21,14 +23,17 @@
+ namespace KODI::PICTURES::HDRPICTURE
+ {
+ //! The HDR signal of a picture file, as its header says (a look at its first 2 MB, kept for the path; a grid's first
+-//! tile decoded): an AVIF or a HEIF of PQ or HLG; PQ for a JPEG whose segments before its first scan (up to 512 KB)
+-//! say it has a gain map, where HDR10 goes out (the display takes it, HDR is on in the settings) and this Kodi has
+-//! libultrahdr (elsewhere NONE, its file not read); NONE for every other file, and for one whose still could not be
+-//! made (MarkFailed())
++//! tile decoded): an AVIF or a HEIF of PQ or HLG; PQ for one with a gain map of ISO 21496-1 where HDR10 goes out (the
++//! display takes it, HDR is on in the settings), and NONE for one with a gain map and a base of HDR where it does not
++//! (the whole file read where its head names the gain map but does not hold it); PQ for a JPEG whose segments before
++//! its first scan (up to 512 KB) say it has a gain map, where HDR10 goes out and this Kodi has libultrahdr (elsewhere
++//! NONE, its file not read); NONE for every other file, and for one whose still could not be made (MarkFailed())
+ HDRSTILL::Signal SignalOfFile(const std::string& path);
+ 
+ //! The still of a picture of HDR for the video player (special://temp/hades-hdr-picture-0.mkv or -1.mkv, in turn):
+-//! decoded as the slideshow decodes it (CFFmpegImage: grids, rotation), at most the size of the display, the
++//! decoded as the slideshow decodes it (CFFmpegImage: grids, rotation), or the rendition of its gain map (for an AVIF
++//! or a HEIF, for the headroom of the display: of the peak set for the mapping of HDR10 to it where that is on, else
++//! of its EDID's; its base where that is of HDR and needs nothing of the map), at most the size of the display, the
+ //! display's frame rate, shown for holdMs. Empty when it cannot be made (the reason in kodi.log).
+ std::string MakeStillFile(const std::string& path, int64_t holdMs);
+ 

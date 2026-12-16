@@ -1,34 +1,41 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Tue, 27 Oct 2026 20:22:39 +0000
+Date: Wed, 16 Dec 2026 00:05:36 +0000
 Subject: [PATCH] [DVBridge] Commit the frames of native output without a test
  first
 
-Every atomic commit was tested first (DRM_MODE_ATOMIC_TEST_ONLY) and then made. A commit of the
-ordinary output needs that: when its test is refused, the request before it goes out instead with
-the new framebuffer. A commit of native Dolby Vision ("strict") never falls back: a refused test
-and a refused commit are both a frame that is not shown (reject(), KeepDVRefused(), the same error
-in LogDVFailure()); an atomic commit that fails changes nothing; and the kernel backends write
-DVBRIDGE_REFUSED from their atomic check "for a TEST_ONLY request as well"
-(include/drm/drm_dvbridge_refused.h), so the reasons of a refused commit are those of a refused
-test. For a frame that changes nothing but the picture, the test was a second check of every frame
-by the driver (in nvidia-drm a validation by NVKMS) for the same result. The fork tests them too.
+Every atomic commit was tested first (DRM_MODE_ATOMIC_TEST_ONLY) and
+then made. A commit of the ordinary output needs that: when its test is
+refused, the request before it goes out instead with the new
+framebuffer. A commit of native Dolby Vision ("strict") never falls
+back: a refused test and a refused commit are both a frame that is not
+shown (reject(), KeepDVRefused(), the same error in LogDVFailure()); an
+atomic commit that fails changes nothing; and the kernel backends write
+DVBRIDGE_REFUSED from their atomic check "for a TEST_ONLY request as
+well" (include/drm/drm_dvbridge_refused.h), so the reasons of a refused
+commit are those of a refused test. For a frame that changes nothing but
+the picture, the test was a second check of every frame by the driver
+(in nvidia-drm a validation by NVKMS) for the same result. The fork
+tests them too.
 
-CDVFrameTest decides: a commit of native output without a modeset (a frame of the transport, a
-picture kept by a commit) is committed without its test, but for the first 240 after each modeset
-of native output (its first frame, a change of mode). Those are still tested, and their tests are
-timed, so that what the frames after them no longer spend is measured in the same video, on the
-GPU that plays it. Modesets and the ordinary output are tested as before. The line of every 10 s
-says it:
+CDVFrameTest decides: a commit of native output without a modeset (a
+frame of the transport, a picture kept by a commit) is committed without
+its test, but for the first 240 after each modeset of native output (its
+first frame, a change of mode). Those are still tested, and their tests
+are timed, so that what the frames after them no longer spend is
+measured in the same video, on the GPU that plays it. Modesets and the
+ordinary output are tested as before. The line of every 10 s says it:
 
   ...; commits of frames: N tested first (the test x ms on average, the longest y ms), M without a
   test, K that did not wait for their flip (z ms on average, the longest w ms)
 
-A refused frame commit is logged as "atomic-commit" (or "atomic-commit-not-waiting") instead of
-"atomic-test"; nothing else of its handling changes.
+A refused frame commit is logged as "atomic-commit" (or
+"atomic-commit-not-waiting") instead of "atomic-test"; nothing else of
+its handling changes.
 
-Host test: dvframetest_test, 8 checks; against the rule before (every commit tested), 3 fail. The
-cost of the test on each driver can only be read in a log of real hardware.
+Host test: dvframetest_test, 8 checks; against the rule before (every
+commit tested), 3 fail. The cost of the test on each driver can only be
+read in a log of real hardware.
 ---
  .../windowing/gbm/WinSystemGbmGLESContext.cpp | 22 ++++++-
  xbmc/windowing/gbm/drm/DRMAtomic.cpp          | 37 ++++++++++-

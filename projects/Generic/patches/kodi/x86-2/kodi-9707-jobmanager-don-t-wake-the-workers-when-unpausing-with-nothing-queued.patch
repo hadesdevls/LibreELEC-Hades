@@ -1,18 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Wed, 2 Dec 2026 12:25:53 +0000
+Date: Wed, 16 Dec 2026 00:24:04 +0000
 Subject: [PATCH] [JobManager] Don't wake the workers when unpausing with
  nothing queued
 
 CApplication::ProcessSlow() calls UnPauseJobs() every 500 ms while no
-video plays, and since 733bcb3 ("Make a worker for each job queued, not
-just the first") UnPauseJobs() calls StartWorkers(). With an empty queue
-that only sets m_jobEvent, whose pthread_cond_broadcast wakes every idle
-worker: they take the manager's lock one after the other, find nothing
-and wait again. Each of those wakeups also counts as "a job came" in
-GetNextJob(), so no worker ever reaches the 30 s without a job that ends
-it: the workers of a burst of jobs at the start stayed for good, woken
-twice a second each.
+video plays, and since 733bcb3 ("[JobManager] Make a worker for each job
+queued, not just the first.") UnPauseJobs() calls StartWorkers(). With
+an empty queue that only sets m_jobEvent, whose pthread_cond_broadcast
+wakes every idle worker: they take the manager's lock one after the
+other, find nothing and wait again. Each of those wakeups also counts as
+"a job came" in GetNextJob(), so no worker ever reaches the 30 s without
+a job that ends it: the workers of a burst of jobs at the start stayed
+for good, woken twice a second each.
 
 Found with perf in QEMU (image 5350270, idle in the menus): the wakeups
 of the job workers come from CEvent::Set() < StartWorkers() <
@@ -20,8 +20,8 @@ UnPauseJobs() < CApplication::ProcessSlow(). Kodi's master has the same
 code.
 
 UnPauseJobs() now leaves StartWorkers() out where nothing is queued
-(CountQueuedJobs(), under the same lock). With jobs queued it does what it
-did; a job added later is started by its own AddJob().
+(CountQueuedJobs(), under the same lock). With jobs queued it does what
+it did; a job added later is started by its own AddJob().
 
 Measured in QEMU, idle in the menus (30 s, three times each): the job
 workers went from 4-6 threads and 23-41 wakeups a second to none (they

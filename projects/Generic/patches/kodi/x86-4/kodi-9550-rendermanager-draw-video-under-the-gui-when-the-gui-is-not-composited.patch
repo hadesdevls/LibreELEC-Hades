@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:27:33 +0000
+Subject: [PATCH] [rendermanager] Draw video under the GUI when the GUI is not
+ composited
+
+Where the GUI is composited over the video (HDR passed through, SDR in a
+wide container), the renderer is no GUI layer: it draws the video after
+the GUI pass, in RenderEx(), and the GUI goes over it from its FBO. In a
+frame where BeginGuiComposite() fails (no memory for the FBO, or the
+composite off: its shader could not be made again after a change of
+range, or the composite ended before the renderer is configured again),
+the GUI was drawn straight into the window's buffer and the video drawn
+after it covered it: the OSD and the menus over the picture were gone,
+in every frame for as long as that lasted, and the black bars showed
+what the buffer held before.
+
+Such a frame now draws the video in the GUI pass, under the GUI and with
+its black bars, as Kodi drew a video before the GUI was composited: the
+GUI stays on top, in colours that are not converted for the output,
+until the composite works again. The window system says whether the GUI
+pass of the frame runs uncomposited (GuiPassUncomposited(), set by
+BeginGuiComposite() on GBM), the renderer whether its video is under the
+composite (UnderGuiComposite(): CLinuxRendererGLES, not for native Dolby
+Vision or HDR over the tunnel, whose picture goes into a frame of its
+own; CRendererDRMPRIMEGLES), and VideoInGuiPass() decides. HDR subtitles
+are drawn right after the video wherever it was drawn, and the change
+into and out of this is logged once each way. Frames whose composite
+works draw the same bytes as before.
+
+Checked on Mesa's software OpenGL ES with a model of the frame and the
+bridge's own copy of the picture: 1920x1200 and 1920x1080, SDR, SDR in
+a wide container, HDR mapped to SDR, HDR passed through and upscaled,
+with the composite failing in every frame, after a frame, and back
+again, every pixel of the last frame. With the rule before, the video
+covers every pixel of the OSD over the picture.
+
+What changes for users: where the composite of the GUI fails, the OSD
+and the menus stay over the video, in colours not converted for the
+output, instead of disappearing behind it.
+---
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h |  5 +++
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |  1 +
+ .../HwDecRender/RendererDRMPRIMEGLES.h        |  2 ++
+ .../VideoRenderers/LinuxRendererGLES.cpp      | 11 ++++++
+ .../VideoRenderers/LinuxRendererGLES.h        |  1 +
+ .../VideoRenderers/RenderManager.cpp          | 28 ++++++++++++---
+ .../VideoRenderers/RenderManager.h            |  3 ++
+ .../VideoRenderers/VideoInGuiPass.h           | 35 +++++++++++++++++++
+ xbmc/windowing/WinSystem.h                    |  6 ++++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 13 +++++++
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |  4 +++
+ 11 files changed, 105 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/VideoInGuiPass.h
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+index b64c85662e08a1e48568dca025ed517ed01b2b4d..1e17922477fff55da8005469f05aff44f9962574 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -78,6 +78,11 @@ public:
+   virtual void MeasureAhead(int idx) {}
+ #endif
+   virtual bool IsGuiLayer() { return true; }
++  //! Hades: the video is drawn after the GUI pass because the window system composites the GUI
++  //! over it in the window's buffer (HDR passed through, SDR in a wide container), not because it
++  //! goes to a plane or an output of its own. A frame whose GUI is not composited draws it in the
++  //! GUI pass instead (KODI::RENDERING::VideoInGuiPass())
++  virtual bool UnderGuiComposite() { return false; }
+   //! True when video never reaches the framebuffer: a DRM plane, an Android
+   //! SurfaceView, the Amlogic video layer. Such a renderer must produce its
+   //! own capture frame; every other renderer is served by reading the framebuffer.
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index 98b5eab68194613467cbffc8365d3b4c6359194b..1ef4f623130a722f4b69230c9dbbbbb3a7c10ca3 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -27,6 +27,7 @@ set(HEADERS ActiveAreaZoom.h
+             SceneAhead.h
+             StartSkips.h
+             SubtitleBars.h
++            VideoInGuiPass.h
+             VsyncPhase.h
+             RenderInfo.h
+             RenderManager.h
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+index 78ad147c581f5f7ab1476fcc8005ef45ef2b644c..6e34a9f2a4448e539a5d4cb3249b0181e1834b3a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIMEGLES.h
+@@ -55,6 +55,8 @@ public:
+   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
+   bool IsConfigured() override { return m_configured; }
+   bool IsGuiLayer() override;
++  //! (Hades: drawn into the window's buffer under the composited GUI, as CLinuxRendererGLES)
++  bool UnderGuiComposite() override { return m_hdrFboActive; }
+   bool VideoBypassesFramebuffer() override { return false; }
+   void AddVideoPicture(const VideoPicture& picture, int index) override;
+   void UnInit() override;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 27895daeab358105e72d696bb6a320b7d8638432..c0afaab17a60a779e8e1664e4b0edf030e59d82f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -4522,6 +4522,17 @@ bool CLinuxRendererGLES::IsGuiLayer()
+   return !m_hdrFboActive && !m_sdrWide;
+ }
+ 
++bool CLinuxRendererGLES::UnderGuiComposite()
++{
++#ifdef HAVE_DVBRIDGE
++  // Hades: not native output (Dolby Vision, HDR over the tunnel), which draws the picture into a
++  // frame of its own: m_hdrFboActive is the bridge's then
++  if (m_dvRequested)
++    return false;
++#endif
++  return !IsGuiLayer();
++}
++
+ void CLinuxRendererGLES::CheckVideoParameters(int index)
+ {
+   const CPictureBuffer& buf = m_buffers[index];
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index b617b21dba14a28ebc5f71d960474d0709741a49..3b6be19f8eaa82c027588591b19432ab0ff48c7b 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -93,6 +93,7 @@ public:
+   bool Flush(bool saveBuffers) override;
+   void SetBufferSize(int numBuffers) override { m_NumYUVBuffers = numBuffers; }
+   bool IsGuiLayer() override;
++  bool UnderGuiComposite() override;
+   bool VideoBypassesFramebuffer() override { return false; }
+   void ReleaseBuffer(int idx) override;
+   void RenderUpdate(int index, int index2, bool clear, unsigned int flags, unsigned int alpha) override;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 601712afb652aa6bed9a41b3d9add61fd352115c..0935aff48b9ca40964185662fb5aac14dc070504 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -16,6 +16,7 @@
+ #include "RenderQueueOrder.h"
+ #include "SceneAhead.h"
+ #include "ServiceBroker.h"
++#include "VideoInGuiPass.h"
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+@@ -1050,11 +1051,28 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+     }
+   }
+ 
+-  if (!gui && m_pRenderer->IsGuiLayer())
++  // Hades: the video is drawn in the GUI pass, under the GUI, also where the GUI of this frame is
++  // not composited over it (KODI::RENDERING::VideoInGuiPass())
++  const bool guiLayer = m_pRenderer->IsGuiLayer();
++  const bool inGuiPass = KODI::RENDERING::VideoInGuiPass(
++      guiLayer, m_pRenderer->UnderGuiComposite(),
++      CServiceBroker::GetWinSystem()->GuiPassUncomposited());
++  if (gui && (inGuiPass && !guiLayer) != m_guiPassFallback)
++  {
++    m_guiPassFallback = inGuiPass && !guiLayer;
++    if (m_guiPassFallback)
++      CLog::Log(LOGWARNING,
++                "CRenderManager: the GUI is not composited over the video in this frame: the video "
++                "is drawn under the GUI, whose colours are not converted for the output, until the "
++                "GUI is composited again");
++    else
++      CLog::Log(LOGINFO, "CRenderManager: the GUI is composited over the video again");
++  }
++  if (!gui && inGuiPass)
+     return;
+ 
+   bool presented = false;
+-  if (!gui || m_pRenderer->IsGuiLayer())
++  if (!gui || inGuiPass)
+   {
+ #ifdef HAVE_DVBRIDGE
+     if (auto* window = dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbmGLESContext*>(CServiceBroker::GetWinSystem()))
+@@ -1159,7 +1177,9 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+                              m_Queue[m_presentsource].pts);
+   }
+ 
+-  if (presented && !gui)
++  // (Hades: right after the video, wherever it was drawn: in the GUI pass where its GUI is not
++  // composited, VideoInGuiPass())
++  if (presented && !guiLayer)
+   {
+     CRect src, dst, view;
+     m_pRenderer->GetVideoRect(src, dst, view);
+@@ -1215,7 +1235,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+ 
+   if (gui)
+   {
+-    if (!m_pRenderer->IsGuiLayer())
++    if (!inGuiPass)
+       m_pRenderer->Update();
+ 
+     CRect src, dst, view;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index fcae53363f518450e4ac5b0568b5388f84d80d37..bf111d686ab8565083e65161c81fb41e35869e8e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -301,6 +301,9 @@ protected:
+   bool UpdateWholeMultipleVideo(const VideoPicture& picture);
+   bool m_bRenderGUI = true;
+   bool m_renderedDebugOverlay = false;
++  //! Hades: the video of the last GUI pass was drawn in it because its GUI was not composited
++  //! (KODI::RENDERING::VideoInGuiPass()): what the log said last
++  bool m_guiPassFallback = false;
+   bool m_renderDebug = false;
+   bool m_renderDebugVideo = false;
+   XbmcThreads::EndTime<> m_debugTimer;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/VideoInGuiPass.h b/xbmc/cores/VideoPlayer/VideoRenderers/VideoInGuiPass.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf44337358d677e41cc925ccea41242bfe7becb0
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/VideoInGuiPass.h
+@@ -0,0 +1,35 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++namespace KODI::RENDERING
++{
++/*!
++ * \brief Hades: whether the video of a frame is drawn in the GUI pass, under the GUI.
++ *
++ * A renderer whose video the window system puts under a composited GUI (HDR passed through, SDR in
++ * a wide container) is no GUI layer: it draws the video after the GUI pass, in RenderEx(), onto the
++ * window's buffer, and the GUI goes over it from its FBO (CApplication::Render()). In a frame whose
++ * GUI pass runs and is not composited (CWinSystemBase::GuiPassUncomposited(): BeginGuiComposite()
++ * failed, or the composite was turned off before the renderer was configured again), the GUI is
++ * drawn into the window's buffer itself, and a video drawn after it covers it: the OSD and the
++ * menus over the picture are gone for as long as that lasts. Such a frame draws the video in the
++ * GUI pass instead, under the GUI, as Kodi drew a video before the GUI was composited: the GUI is
++ * seen, in colours that are not converted for the output.
++ *
++ * \param guiLayer the renderer draws its video in the GUI pass (CBaseRenderer::IsGuiLayer())
++ * \param underComposite its video is drawn after the pass because the GUI is composited over it
++ *        (CBaseRenderer::UnderGuiComposite()): not a plane or an output of its own
++ * \param passUncomposited the GUI pass of this frame runs and is not composited
++ */
++constexpr bool VideoInGuiPass(bool guiLayer, bool underComposite, bool passUncomposited)
++{
++  return guiLayer || (underComposite && passUncomposited);
++}
++} // namespace KODI::RENDERING
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index d3c494f5a74aff33fad9fba3ff70bd3f0a4d9458..8365039d401a78b34d9b728513f0b3a7e5faeed2 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -555,6 +555,12 @@ public:
+   virtual bool BeginGuiComposite(bool guiWillRender) { return false; }
+   virtual void EndGuiComposite() {}
+   virtual void CompositeGui() {}
++  // Hades: the GUI pass of this frame runs and is not composited over the video:
++  // BeginGuiComposite() returned false although the pass runs (the FBO of the GUI could not be
++  // made or bound, the composite was turned off or could not be set up again), and the window's
++  // buffer is what goes to the screen. A video that is drawn under the composited GUI is drawn in
++  // the pass then, under the GUI (KODI::RENDERING::VideoInGuiPass()): after it, it would cover it.
++  virtual bool GuiPassUncomposited() const { return false; }
+   // Hades: the video that RenderEx() draws under the composited GUI goes into this window's
+   // buffer, and so into each eye of a 3D output, as the GUI pass is drawn (CApplication::Render());
+   // not where it goes into an output of its own (native Dolby Vision draws it into its frame once
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index eb1e9d941a5bb8bb71c7291f0be8bad88b95e128..7efa47c7d6b1fcdc39dffa820c0e85ffec953e44 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -3150,6 +3150,8 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+   // (Hades: the pass 7 mask of this frame is asked for by its picture, DVTilesUpdate(): what a
+   // frame before asked says nothing of this one, of HDR over the tunnel or of another video)
+   m_packerTried = false;
++  // Hades: until the composite of this frame's GUI pass is set up, below (GuiPassUncomposited())
++  m_guiPassUncomposited = guiWillRender;
+   if (!m_guiCompositing)
+     return false;
+ 
+@@ -3326,9 +3328,20 @@ bool CWinSystemGbmGLESContext::BeginGuiComposite(bool guiWillRender)
+   // Hades: (the GUI of this frame goes into the FBO, from which a frame of the menus is made)
+   m_dvMenusTarget = m_dvMenus;
+ #endif
++  m_guiPassUncomposited = false;
+   return true;
+ }
+ 
++bool CWinSystemGbmGLESContext::GuiPassUncomposited() const
++{
++#ifdef HAVE_DVBRIDGE
++  // (Hades: native output draws the picture into a frame of its own, not into the window's buffer)
++  if (m_outputHandover.HoldsOutput())
++    return false;
++#endif
++  return m_guiPassUncomposited;
++}
++
+ void CWinSystemGbmGLESContext::CaptureStateBlock()
+ {
+   CRenderSystemGLES::CaptureStateBlock();
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index ef0dfd9b41aa274cc80b5c6712b904ebc9db81c3..1e4b4086a1c1d8ae8cc8ee035d7f0a9ddeb1c28d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -139,6 +139,7 @@ public:
+   bool BeginGuiComposite(bool guiWillRender) override;
+   void EndGuiComposite() override;
+   void CompositeGui() override;
++  bool GuiPassUncomposited() const override;
+ #ifdef HAVE_DVBRIDGE
+   // (Hades: not while native Dolby Vision has the output)
+   bool VideoLayerInEachEye() const override { return !m_outputHandover.HoldsOutput(); }
+@@ -861,6 +862,9 @@ private:
+   unsigned int m_guiPassElements{0};
+   // Whether the GUI render pass will run this frame; set by BeginGuiComposite.
+   bool m_guiWillRender{true};
++  //! Hades: the GUI pass of this frame runs, and BeginGuiComposite() did not set it up to be
++  //! composited over the video (GuiPassUncomposited())
++  bool m_guiPassUncomposited{false};
+   //! Hades: the GUI pass of this frame is left out and its GUI is the FBO of the frame before
+   //! (CDVGuiReuse; the content of m_guiFboClean is that of the last frame drawn)
+   bool m_guiReusing{false};

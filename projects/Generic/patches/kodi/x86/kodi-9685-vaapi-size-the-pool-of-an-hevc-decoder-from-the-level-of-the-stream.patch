@@ -1,29 +1,31 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Wed, 11 Nov 2026 03:24:51 +0000
+Date: Wed, 16 Dec 2026 00:11:12 +0000
 Subject: [PATCH] VAAPI: size the pool of an HEVC decoder from the level of the
  stream
 
-The decoder was given 16 references for HEVC whatever the stream (22 surfaces, 28
-for a dual-layer Dolby Vision one). A 3840x2160 picture at level 5.0 to 5.2 has a
-DPB of at most 6 (ITU-T H.265 A.4.2, equation A-2 with maxDpbPicBuf 6): the rest
-is memory that nothing uses, about 24 MiB for each surface with
-nvidia-vaapi-driver, which gives each surface that is decoded into an image of
-its own and NVDEC a decode surface for each one it is given (ulNumDecodeSurfaces
-is the number of render targets, vabackend.c nvCreateContext()). A 2 GB card has
-no room for them beside the rest of a profile 7 film.
+The decoder was given 16 references for HEVC whatever the stream (22
+surfaces, 28 for a dual-layer Dolby Vision one). A 3840x2160 picture at
+level 5.0 to 5.2 has a DPB of at most 6 (ITU-T H.265 A.4.2, equation A-2
+with maxDpbPicBuf 6): the rest is memory that nothing uses, about 24 MiB
+for each surface with nvidia-vaapi-driver, which gives each surface that
+is decoded into an image of its own and NVDEC a decode surface for each
+one it is given (ulNumDecodeSurfaces is the number of render targets,
+vabackend.c nvCreateContext()). A 2 GB card has no room for them beside
+the rest of a profile 7 film.
 
-CHevcDpb takes the DPB from general_level_idc, the size of the pictures and the
-profile (Main and Main 10 only), and the references become that DPB and two
-spare, never more than the 16 it was; Kodi's own 6 and the 6 of the enhancement
-layer come on top as before. Anything that does not add up (an unknown level,
-another profile, a picture larger than the level allows) keeps the 16. The count
-and the reason are logged at the opening of the decoder. If a stream runs out of
-surfaces for 600 frames in a row with a pool sized so, the decoders that follow in
-the session have the 16 again, and the log says so.
+CHevcDpb takes the DPB from general_level_idc, the size of the pictures
+and the profile (Main and Main 10 only), and the references become that
+DPB and two spare, never more than the 16 it was; Kodi's own 6 and the 6
+of the enhancement layer come on top as before. Anything that does not
+add up (an unknown level, another profile, a picture larger than the
+level allows) keeps the 16. The count and the reason are logged at the
+opening of the decoder. If a stream runs out of surfaces for 600 frames
+in a row with a pool sized so, the decoders that follow in the session
+have the 16 again, and the log says so.
 
-Host test (outside the tree): hevcdpb_test, the levels and sizes by hand, the
-refusals, and a sweep.
+Host test (outside the tree): hevcdpb_test, the levels and sizes by
+hand, the refusals, and a sweep.
 ---
  .../VideoPlayer/DVDCodecs/Video/HevcDpb.h     | 103 ++++++++++++++++++
  .../VideoPlayer/DVDCodecs/Video/VAAPI.cpp     |  62 +++++++++++

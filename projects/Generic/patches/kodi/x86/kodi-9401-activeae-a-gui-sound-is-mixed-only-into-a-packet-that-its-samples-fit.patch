@@ -1,50 +1,63 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Wed, 28 Oct 2026 00:32:32 +0000
+Date: Wed, 16 Dec 2026 00:06:31 +0000
 Subject: [PATCH] ActiveAE: a GUI sound is mixed only into a packet that its
  samples fit
 
-Issue #4 (wright96d, 1.0 RC3 f605197, HP ZBook 17 G6 with a Quadro RTX 4000): Kodi ended on a
-SIGSEGV in CAEUtil::SSEMulAddArray(), called from CActiveAE::MixSounds() in the engine's thread
-(RunStages()), at 05:05:05, idle: no thread of the player was left, and the sink thread was writing
-to ALSA. The tail of kodi.log in the crash log says what came before: a native Dolby Vision video
-with TrueHD stopped at 05:04:22; the output was turned off and on again to leave native output;
-during that reset of the display the player's free of its audio stream timed out ("CActiveAE::
-FreeStream - failed", 05:04:26.589: data messages are deferred while the engine is suspended for
-the display); after the display came back the outputs were listed again twice and the engine was
-configured each time to encode to Dolby Digital and pass it through ("CAEEncoderFFmpeg::Initialize
-- AC3 encoder ready", "ALSA is open for passthrough: STREAM_TYPE_AC3", 05:04:27.117 and 27.625),
-which it does only with a stream there; and nothing more was logged in the 38 s before the crash
-(kodi.log flushes every line). The display takes PCM in 2 channels and Dolby Digital in 6, so the
-encoding is that of "surround as Dolby for a display that takes only stereo PCM". The log of that
-session was not kept (the start folder was reused after an update) and the core was not
-sent: what put a sound and a packet of different formats together is not known.
+Issue #4 (wright96d, 1.0 RC3 f605197, HP ZBook 17 G6 with a Quadro RTX
+4000): Kodi ended on a SIGSEGV in CAEUtil::SSEMulAddArray(), called from
+CActiveAE::MixSounds() in the engine's thread (RunStages()), at
+05:05:05, idle: no thread of the player was left, and the sink thread
+was writing to ALSA. The tail of kodi.log in the crash log says what
+came before: a native Dolby Vision video with TrueHD stopped at
+05:04:22; the output was turned off and on again to leave native output;
+during that reset of the display the player's free of its audio stream
+timed out ("CActiveAE:: FreeStream - failed", 05:04:26.589: data
+messages are deferred while the engine is suspended for the display);
+after the display came back the outputs were listed again twice and the
+engine was configured each time to encode to Dolby Digital and pass it
+through ("CAEEncoderFFmpeg::Initialize
+- AC3 encoder ready", "ALSA is open for passthrough: STREAM_TYPE_AC3",
+  05:04:27.117 and 27.625),
+which it does only with a stream there; and nothing more was logged in
+the 38 s before the crash (kodi.log flushes every line). The display
+takes PCM in 2 channels and Dolby Digital in 6, so the encoding is that
+of "surround as Dolby for a display that takes only stereo PCM". The log
+of that session was not kept (the start folder was reused after an
+update) and the core was not sent: what put a sound and a packet of
+different formats together is not known.
 
-What the crash says is what MixSounds() does with such a pair: it takes as many planes as the packet
-has from the sound's array of plane pointers (CActiveAE::AllocSoundSample() makes it with as many
-entries as the sound has planes) and reads from each as many values a frame as the packet has. A
-sound converted for an interleaved format (one plane) mixed into a packet of the planar float that
-the engine uses when it encodes (six planes) reads five pointers past that array, and dereferences
-them in SSEMulAddArray(). The sounds are converted for the engine's format (ResampleSound()) and
-marked again only when Configure() sees that format change and the GUI sound mode lets sounds play
-at that moment.
+What the crash says is what MixSounds() does with such a pair: it takes
+as many planes as the packet has from the sound's array of plane
+pointers (CActiveAE::AllocSoundSample() makes it with as many entries as
+the sound has planes) and reads from each as many values a frame as the
+packet has. A sound converted for an interleaved format (one plane)
+mixed into a packet of the planar float that the engine uses when it
+encodes (six planes) reads five pointers past that array, and
+dereferences them in SSEMulAddArray(). The sounds are converted for the
+engine's format (ResampleSound()) and marked again only when Configure()
+sees that format change and the GUI sound mode lets sounds play at that
+moment.
 
-Now a sound whose samples are not those of the packet (sample format, channels, planes:
-SoundFitsPacket()) is converted again for the engine's format before it is mixed; one that would
-still be read past its samples (SoundSafeInPacket()) is left out, and one that would not is mixed
-as before. kodi.log says it once, without debugging, with both formats, the mode, the streams and
-the engine's format:
+Now a sound whose samples are not those of the packet (sample format,
+channels, planes: SoundFitsPacket()) is converted again for the engine's
+format before it is mixed; one that would still be read past its samples
+(SoundSafeInPacket()) is left out, and one that would not is mixed as
+before. kodi.log says it once, without debugging, with both formats, the
+mode, the streams and the engine's format:
 
   ActiveAE - a GUI sound converted for 2 channels in 1 planes, flt, 48000 Hz was to be mixed into a
   packet of 6 channels in 6 planes, fltp, 48000 Hz (mode 1, 1 streams, the engine's format 6
   channels, AE_FMT_FLOATP): converted again for it
 
-(figures made up; the mode is the engine's: 0 raw, 1 transcoding, 2 PCM). Where a sound and its
-packet agree, which is how it goes but for this, nothing changes but one comparison.
+(figures made up; the mode is the engine's: 0 raw, 1 transcoding, 2
+PCM). Where a sound and its packet agree, which is how it goes but for
+this, nothing changes but one comparison.
 
-Not run: the engine is not built on the host, and the crash is not reproduced. Compiled with the
-compile commands of the build folder. If it happens again, that line says which formats met, and
-the crash, if it was this, does not.
+Not run: the engine is not built on the host, and the crash is not
+reproduced. Compiled with the compile commands of the build folder. If
+it happens again, that line says which formats met, and the crash, if it
+was this, does not.
 ---
  .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 60 +++++++++++++++++++
  .../AudioEngine/Engines/ActiveAE/ActiveAE.h   |  4 ++

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:26:25 +0000
+Subject: [PATCH] [Hades][VideoPlayer] GLES: a scaled picture's 2nd pass draws
+ where asked
+
+A picture scaled in two passes (RenderToFBO()) is drawn first into the
+renderer's own framebuffer, and CFrameBufferObject::EndRender() then
+binds the framebuffer that stands for the window (OutputFramebuffer())
+for the second pass. A picture asked to be drawn into another
+framebuffer had its second pass drawn into the window's instead.
+
+The framebuffer bound when the first pass starts is bound again after
+EndRender() where it is not the window's. Where it is, which is every
+case so far, nothing changes: the same calls, the same frames.
+
+What changes for users: nothing by itself; it lets a picture be drawn in
+two passes into a framebuffer of its own.
+
+How it was checked: the renderer and every unit that includes its header
+compile with the flags of the build (-fsyntax-only, no warning in the
+changed code).
+---
+ xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index c4ff766628af8d15a58aea9b4ad558c77a31914a..2dfa8ecb7c2f5fb0529c3c786a33663c223b22b6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -3587,6 +3587,10 @@ void CLinuxRendererGLES::RenderToFBO(int index, int field)
+     return;
+   }
+ 
++  // Hades: the framebuffer that this pass draws into, bound again for the second pass where it is not that of
++  // the window, which EndRender() binds (KODI::RENDERING::OutputFramebuffer())
++  GLint drawTarget = 0;
++  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &drawTarget);
+   m_fbo.fbo.BeginRender();
+   VerifyGLState();
+ 
+@@ -3700,6 +3704,8 @@ void CLinuxRendererGLES::RenderToFBO(int index, int field)
+   m_renderSystem->SetViewPort(viewport);
+ 
+   m_fbo.fbo.EndRender();
++  if (static_cast<GLuint>(drawTarget) != KODI::RENDERING::OutputFramebuffer())
++    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(drawTarget));
+ 
+   VerifyGLState();
+ }

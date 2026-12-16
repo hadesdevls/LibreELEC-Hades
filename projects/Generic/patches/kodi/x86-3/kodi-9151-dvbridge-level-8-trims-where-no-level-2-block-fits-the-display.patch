@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:25:20 +0000
+Subject: [PATCH] [Hades][DVBridge] Level 8 trims where no level 2 block fits
+ the display
+
+The trim pass of Dolby Vision mapped to the display (an expert setting,
+off by default) took only level 2 blocks. The metadata of content
+mapping v4.0 can carry the trims for a display in level 8 alone.
+
+Where no level 2 block is for the display's peak, a level 8 block for it
+is now taken: its target is that of the level 10 block of its index, or
+else one of the predefined targets published with their peak (100, 600,
+1000 and 2000 cd/m2); a block of any other index is left out. Its five
+trims are read as those of level 2. No public document defines level 8,
+so the log says so when one is used, and its other values (mid contrast,
+clip trim, the saturation and hue vectors) are not applied. A level 2
+block for the display still goes first.
+
+Checked: the changed files compile; on the host, a test of which block
+is taken (level 2 first, level 8 by level 10 or by a preset, an unknown
+target, two blocks for one target, another display's blocks) passes, and
+three mutants of the choice fail it.
+---
+ tools/dvbridge/dvbridge_placebo.c             | 66 +++++++++++++++++--
+ tools/dvbridge/dvbridge_placebo.h             |  8 ++-
+ tools/dvbridge/dvbridge_trims.h               | 34 +++++++++-
+ .../VideoRenderers/DVBridgeGLES.cpp           | 30 +++++----
+ 4 files changed, 114 insertions(+), 24 deletions(-)
+
+diff --git a/tools/dvbridge/dvbridge_placebo.c b/tools/dvbridge/dvbridge_placebo.c
+index b59825c8f8b590995c908af411e2f9c179163dc8..4c23a8d8403ae2682e08d47bec2fde2ecba3bb1b 100644
+--- a/tools/dvbridge/dvbridge_placebo.c
++++ b/tools/dvbridge/dvbridge_placebo.c
+@@ -634,14 +634,66 @@ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct
+             tie = true; /* two blocks of one target, or of the codes either side of it: no pass */
+         }
+     }
+-    if (best < 0 || tie)
+-        return true;
+-    const AVDOVIDmData *e = av_dovi_get_ext(m, best);
+-    const unsigned code[5] = {e->l2.trim_slope, e->l2.trim_offset, e->l2.trim_power,
+-                              e->l2.trim_chroma_weight, e->l2.trim_saturation_gain};
++    /* Hades: where no level 2 block is for the display, a level 8 one (content mapping v4.0), its target from the
++     * level 10 block of its index or from the predefined targets that are published (dvbridge_trims.h); the same
++     * rule of one code and of a tie. A level 2 block for the display goes first. */
++    int best8 = -1;
++    unsigned best8_target = 0;
++    bool tie8 = false;
++    best_distance = 2;
++    for (int i = 0; i < m->num_ext_blocks; ++i) {
++        const AVDOVIDmData *e = av_dovi_get_ext(m, i);
++        if (e->level != 8)
++            continue;
++        unsigned target = 0;
++        for (int j = 0; j < m->num_ext_blocks && !target; ++j) {
++            const AVDOVIDmData *t = av_dovi_get_ext(m, j);
++            if (t->level == 10 && t->l10.target_display_index == e->l8.target_display_index &&
++                t->l10.target_max_pq > t->l10.target_min_pq && t->l10.target_max_pq <= 4095)
++                target = t->l10.target_max_pq;
++        }
++        const double preset = dvbridge_trim_l8_preset_nits(e->l8.target_display_index);
++        if (!target && preset > 0.0)
++            target = dvbridge_trim_pq12(preset);
++        if (!target)
++            continue; /* a target that neither the metadata nor a published preset gives */
++        if (out->blocks < 8)
++            out->targets[out->blocks] = target;
++        ++out->blocks;
++        if (best >= 0 && !tie)
++            continue; /* listed only: a level 2 block is for the display */
++        const unsigned distance = target > want ? target - want : want - target;
++        if (distance > 1)
++            continue;
++        if (best8 < 0 || distance < best_distance) {
++            best8 = i;
++            best8_target = target;
++            best_distance = distance;
++            tie8 = false;
++        } else if (distance == best_distance) {
++            tie8 = true;
++        }
++    }
+     const struct dvbridge_trim listed = *out;
+-    if (!dvbridge_trim_decode(out, e->l2.target_max_pq, code))
+-        *out = (struct dvbridge_trim){0};
++    if (best >= 0 && !tie) {
++        const AVDOVIDmData *e = av_dovi_get_ext(m, best);
++        const unsigned code[5] = {e->l2.trim_slope, e->l2.trim_offset, e->l2.trim_power,
++                                  e->l2.trim_chroma_weight, e->l2.trim_saturation_gain};
++        if (dvbridge_trim_decode(out, e->l2.target_max_pq, code))
++            out->level = 2;
++        else
++            *out = (struct dvbridge_trim){0};
++    } else if (best8 >= 0 && !tie8) {
++        const AVDOVIDmData *e = av_dovi_get_ext(m, best8);
++        const unsigned code[5] = {e->l8.trim_slope, e->l8.trim_offset, e->l8.trim_power,
++                                  e->l8.trim_chroma_weight, e->l8.trim_saturation_gain};
++        if (dvbridge_trim_decode(out, best8_target, code))
++            out->level = 8;
++        else
++            *out = (struct dvbridge_trim){0};
++    } else {
++        return true;
++    }
+     out->blocks = listed.blocks;
+     for (int i = 0; i < 8; ++i)
+         out->targets[i] = listed.targets[i];
+diff --git a/tools/dvbridge/dvbridge_placebo.h b/tools/dvbridge/dvbridge_placebo.h
+index 98519fe138086ce979321c7e8f2c97d21ace8c4f..75a376795122be017d28bd245bd6771ca3a21f50 100644
+--- a/tools/dvbridge/dvbridge_placebo.h
++++ b/tools/dvbridge/dvbridge_placebo.h
+@@ -49,8 +49,9 @@ bool dvbridge_hdr10_static(struct dvbridge_hdr10_static *out, const void *metada
+  * whole shot whose brightest is above the peak (a virtual target between the two) is not asked for
+  * (pl_color_map_params::dynamic_target, libplacebo-9943). The creative trims of the metadata:
+  * level 2 is applied as SMPTE ST 2094-10 and ETSI TS 103 572 publish it, for a display of the
+- * target that a level 2 block is for (dvbridge_hdr10_mapping::trims, dvbridge_trims.h); level 8
+- * is not: no public document defines what it does. */
++ * target that a level 2 block is for (dvbridge_hdr10_mapping::trims, dvbridge_trims.h); Hades: where no
++ * level 2 block is for the display, the five trims of a level 8 block for it, read as those of level 2 (no
++ * public document defines level 8: dvbridge_trims.h says what is and is not applied). */
+ enum dvbridge_hdr10_gamut {
+     DVBRIDGE_HDR10_GAMUT_BT2020 = 0,
+     DVBRIDGE_HDR10_GAMUT_P3_D65 = 1,
+@@ -337,7 +338,8 @@ bool dvbridge_level1_effective(const void *metadata, size_t bytes, struct dvbrid
+ /* Hades: the trim pass of the metadata of a picture for a display whose peak is `peak` cd/m2
+  * (dvbridge_trims.h says which block and why). false: the metadata do not read. true: out->found
+  * says
+- * whether a block of that target was found (out->blocks: how many level 2 blocks there are),
++ * whether a block of that target was found (out->blocks: how many level 2 blocks there are, Hades: and level 8
++ * ones whose target is known; out->level: the level of the block found),
+  * out->active
+  * whether it changes the picture (a block of all codes 2048 does not). */
+ bool dvbridge_trim_select(const void *metadata, size_t bytes, float peak, struct dvbridge_trim *out);
+diff --git a/tools/dvbridge/dvbridge_trims.h b/tools/dvbridge/dvbridge_trims.h
+index 6c7c835049d8dc2ba4d51bf592d7b64277db400c..95415462d484f79bb8319a45e380cd37d77f4b10 100644
+--- a/tools/dvbridge/dvbridge_trims.h
++++ b/tools/dvbridge/dvbridge_trims.h
+@@ -52,6 +52,20 @@
+  * ms_weight is reserved in TS 103 572 (a decoder ignores it; the streams at hand carry 2048 there,
+  * not the -1 that its text says).
+  *
++ * Hades: level 8 (content mapping v4.0). Where no level 2 block is for the display's peak, a level 8 block
++ * for it gives the pass instead: its target is the target display that its target_display_index names, from
++ * the level 10 block of that index in the same metadata (target_max_PQ, as a level 2 block has it), or else
++ * from the target displays that Dolby predefines, of which only those published with their peak are used
++ * (dvbridge_trim_l8_preset_nits(): the target displays listed in the Dolby Vision metadata of an open test
++ * film under CC BY 4.0, the one measured below: 1, 100 cd/m2; 27, 600; 37 and 38, 2000; 48 and 49, 1000); a block of another
++ * index is left out. Its trim_slope, trim_offset, trim_power, trim_chroma_weight and trim_saturation_gain are
++ * read as those of level 2 (12-bit codes, 2048 the trim of no change, as FFmpeg and dovi_tool carry them) and
++ * drawn by the same equations. No public document defines level 8: that its five trims mean what those of
++ * level 2 mean is not verified. Its other values (ms_weight, target_mid_contrast, clip_trim and the six
++ * saturation and six hue vectors) have no public definition at all and are not applied. A level 2 block for
++ * the display goes first: level 2 is what the tools of content mapping v4.0 write for a display management
++ * of ST 2094-10's kind (FFmpeg: "usually derived from level 8"), the kind this pass is.
++ *
+  * Off by default (dvbridge_hdr10_mapping_set_trims(): drawn only where the user asks for it,
+  * videoscreen.hadesdvtrimpass). The normative text does not say on what signal the trim acts:
+  * ST 2094-10 6.2.1 gives equation (1), y = (min(max(0, (x * S) + O), 1))^P, with x "input value",
+@@ -91,8 +105,11 @@
+ struct dvbridge_trim {
+     bool active;          /* a pass to draw (a block was found, and it is not the identity) */
+     bool found;           /* a block of this display's target was found */
+-    unsigned blocks;      /* the level 2 blocks of the metadata */
++    unsigned blocks;      /* the level 2 blocks of the metadata (Hades: and the level 8 ones whose target is known) */
+     unsigned targets[8];  /* ... the target_max_PQ of the first eight of them, for the log */
++    /* Hades: the level of the block found: 2, or 8 (content mapping v4.0) where no level 2 block is for the
++     * display (dvbridge_trim_select() says why); 0 where none was found */
++    unsigned level;
+     unsigned target_pq;   /* 12-bit PQ code of the block's target_max_PQ */
+     unsigned code[5];     /* slope, offset, power, chroma weight, saturation gain: as in the block */
+     float target_nits;    /* y3: the block's target_max_PQ as luminance */
+@@ -121,6 +138,21 @@ static inline unsigned dvbridge_trim_pq12(double nits)
+     return (unsigned)floor(dvbridge_trim_nits_to_pq(nits) * 4095.0 + 0.5);
+ }
+ 
++/* Hades: the peak of a target display that Dolby predefines, by its index (target_display_index of a level 8
++ * block), as the Dolby Vision metadata of an open test film (CC BY 4.0) list them; 0: not one of those */
++static inline double dvbridge_trim_l8_preset_nits(unsigned index)
++{
++    switch (index) {
++    case 1: return 100.0;   /* 100-nit, Rec. 709, BT.1886 */
++    case 27: return 600.0;  /* 600-nit, P3/D65, ST.2084 */
++    case 37: return 2000.0; /* 2000-nit, P3/D65, ST.2084 */
++    case 38: return 2000.0; /* 2000-nit, Rec. 2020, ST.2084 */
++    case 48: return 1000.0; /* 1000-nit, P3/D65, ST.2084 */
++    case 49: return 1000.0; /* 1000-nit, Rec. 2020, ST.2084 */
++    default: return 0.0;
++    }
++}
++
+ /* The meaning of the codes of one block (TS 103 572 (4) to (8) turned round). false: a code over 12
+    bits. */
+ static inline bool dvbridge_trim_decode(struct dvbridge_trim *t, unsigned target_pq,
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index defbb0d168b6a3ebb5984dbb82f42c8cb95a8ce5..aa4edd889f3c38e8cf0fd72fa095396249d16276 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -1356,7 +1356,8 @@ void CDVBridgeGLES::LogNotes()
+               "level 1 alone (the first picture that has them)",
+               l.l1[0], l.l1[1], l.l1[2], l.offset[0], l.offset[1], l.offset[2]);
+   }
+-  // Hades: the trim pass (level 2) of the metadata in the mapping to the display (dvbridge_trims.h)
++  // Hades: the trim pass (level 2, or level 8 where no level 2 block is for the display) of the metadata in the
++  // mapping to the display (dvbridge_trims.h)
+   if (notes.trim_used || notes.trim_identity || notes.trim_none || notes.trim_off)
+   {
+     const dvbridge_trim& t = notes.trim;
+@@ -1366,39 +1367,42 @@ void CDVBridgeGLES::LogNotes()
+                                      dvbridge_trim_pq_to_nits(t.targets[i] / 4095.0));
+     if (notes.trim_used)
+       CLog::Log(LOGINFO,
+-                "DVBridge: the trim pass (level 2) of the block for {:.0f} cd/m2 (target_max_PQ "
++                "DVBridge: the trim pass (level {}) of the block for {:.0f} cd/m2 (target_max_PQ "
+                 "{}) is applied to this stream's pictures mapped to the display (its peak {:.0f} "
+                 "cd/m2): slope {:.4f}, offset {:+.4f}, power {:.4f}, chroma weight {:+.4f}, "
+                 "saturation gain {:+.4f} (codes {} {} {} {} {}; ETSI TS 103 572 4.3, SMPTE ST "
+-                "2094-10 Annex B.3); the blocks of the stream are for {} cd/m2 (the first picture "
++                "2094-10 Annex B.3{}); the blocks of the stream are for {} cd/m2 (the first picture "
+                 "that has them)",
+-                static_cast<double>(t.target_nits), t.target_pq,
++                t.level, static_cast<double>(t.target_nits), t.target_pq,
+                 static_cast<double>(notes.trim_peak), static_cast<double>(t.gain),
+                 static_cast<double>(t.offset), static_cast<double>(t.power),
+                 static_cast<double>(t.chroma), static_cast<double>(t.saturation), t.code[0],
+-                t.code[1], t.code[2], t.code[3], t.code[4], targets);
++                t.code[1], t.code[2], t.code[3], t.code[4],
++                t.level == 8 ? "; read as those of level 2, which no public text says they are" : "",
++                targets);
+     if (notes.trim_identity)
+       CLog::Log(LOGINFO,
+-                "DVBridge: the block of level 2 for the display's peak ({:.0f} cd/m2, "
++                "DVBridge: the block of level {} for the display's peak ({:.0f} cd/m2, "
+                 "target_max_PQ {}) has every code at 2048, the trim of no change: nothing to apply "
+                 "to this stream's pictures mapped to the display (its blocks are for {} cd/m2; the "
+                 "first picture that has them)",
+-                static_cast<double>(notes.trim_peak), t.target_pq, targets);
++                t.level, static_cast<double>(notes.trim_peak), t.target_pq, targets);
+     if (notes.trim_none)
+       CLog::Log(LOGINFO,
+-                "DVBridge: the metadata of this stream have level 2 blocks for {} cd/m2 and none "
+-                "for the display's peak ({:.0f} cd/m2): its pictures mapped to the display go out "
+-                "without trims (SMPTE ST 2094-10 and ETSI TS 103 572 define no way to take a trim "
+-                "pass to another display's peak; the first picture that has them)",
++                "DVBridge: the metadata of this stream have trim blocks (level 2 or 8) for {} cd/m2 "
++                "and none for the display's peak ({:.0f} cd/m2): its pictures mapped to the display "
++                "go out without trims (SMPTE ST 2094-10 and ETSI TS 103 572 define no way to take a "
++                "trim pass to another display's peak; the first picture that has them)",
+                 targets, static_cast<double>(notes.trim_peak));
+     if (notes.trim_off)
+       CLog::Log(LOGINFO,
+-                "DVBridge: the metadata of this stream have a level 2 block for the display's peak "
++                "DVBridge: the metadata of this stream have a level {} block for the display's peak "
+                 "({:.0f} cd/m2, target_max_PQ {}: slope {:.4f}, offset {:+.4f}, power {:.4f}, "
+                 "chroma weight {:+.4f}, saturation gain {:+.4f}) that is not applied to its "
+                 "pictures mapped to the display: {} (its blocks are for {} cd/m2; the first "
+                 "picture that has it)",
+-                static_cast<double>(notes.trim_peak), t.target_pq, static_cast<double>(t.gain),
++                t.level, static_cast<double>(notes.trim_peak), t.target_pq,
++                static_cast<double>(t.gain),
+                 static_cast<double>(t.offset), static_cast<double>(t.power),
+                 static_cast<double>(t.chroma), static_cast<double>(t.saturation),
+                 notes.trim_off_why == DVBRIDGE_TRIMS_OFF_LEFT_OUT

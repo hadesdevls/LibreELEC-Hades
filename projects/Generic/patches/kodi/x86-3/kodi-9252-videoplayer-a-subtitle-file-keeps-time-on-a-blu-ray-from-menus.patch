@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:25:25 +0000
+Subject: [PATCH] [Hades][VideoPlayer] A subtitle file keeps time on a Blu-ray
+ from menus
+
+A subtitle file (SRT, ASS) added to a Blu-ray played from the disc's
+menus (Blu-ray playback mode "Show Blu-ray menu") ran early, by the IN
+time of the film's first play item on the clock of its clip, which is
+different on every disc: on the test disc below, ten minutes early.
+From the menus the player keeps the clock of the clips, to which the
+disc's own graphics and subtitles are timed, while a subtitle file is
+timed to the title, which starts at 0, and libass drew its lines at
+the player's time. Played as the main title, the packets already go
+on the title's timeline and the file was right.
+
+Each packet of a Blu-ray now carries its time on the title's timeline
+less the time it was given (DemuxPacket::titleShift), from the play item
+its bytes were read in (its IN time and where it starts in the title, as
+libbluray gives them). The player keeps that difference, with the
+offset it took off the packet, for each stretch of its own time, from
+the video packets it reads (a picture before the IN time, which is not
+shown, tells nothing), and libass draws the file's lines at the time of
+the picture shown plus the difference; the speech sync of subtitles
+hears the audio on the same timeline. A jump the player corrects leaves
+the difference as it was, a change read ahead takes effect when its
+pictures are shown, a seek reads it again and a new file starts without
+one. Played as the main title the difference is 0, and other files carry
+none: nothing changes there. kodi.log tells the difference where it
+changes by 40 ms or more.
+
+Checked in QEMU with a Blu-ray made for it (one play item whose IN time
+is 601.4 s on the clock of its clip, the title's second drawn in the
+picture) and an SRT with one line per second of the title: from the
+disc's menus, at second 26 of the title the line shown was the one for
+second 628 before the change, and is the one for second 14 at second 14
+after it; played as the main title, the right line before and after.
+And on the host, with the timeline parts of the tree and a model of the
+player around them (from the menus: one play item, three whose clocks
+jump back and forward, joins with a step under a second, seeks back and
+forward, a clock that wraps at 2^33; played directly; a file that is not
+a Blu-ray after one), every picture with the line of its time in the
+title; the same test fails without the change. Not tried with a
+pressed disc.
+---
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            | 41 +++++++++++++++
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |  5 ++
+ .../DVDInputStreams/BlurayTitleTime.h         | 18 +++++++
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  | 27 ++++++++++
+ .../DVDInputStreams/DVDInputStreamBluray.h    | 12 ++++-
+ .../DVDSubtitles/DVDSubtitlesLibass.cpp       |  3 +-
+ .../DVDSubtitles/DVDSubtitlesLibass.h         |  9 ++++
+ .../cores/VideoPlayer/Interface/DemuxPacket.h |  6 +++
+ xbmc/cores/VideoPlayer/PtsOffsetHistory.h     | 52 +++++++++++++++++++
+ .../SubtitleSpeech/SubtitleSpeechSync.cpp     |  4 +-
+ .../SubtitleSpeech/SubtitleSpeechSync.h       |  5 +-
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp        | 28 +++++++++-
+ xbmc/cores/VideoPlayer/VideoPlayer.h          | 10 ++++
+ .../cores/VideoPlayer/VideoPlayerSubtitle.cpp |  7 ++-
+ xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h  |  6 ++-
+ 15 files changed, 224 insertions(+), 9 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 0aa507f7d0265a844b8456386000d743b1e25305..aa2f79c8a11b9c4626e7a9ffdee3d6f6e991871f 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -501,9 +501,16 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool
+     m_blurayNavigation = false;
+     m_blurayPrerollInput = nullptr;
+     m_blurayPrerolled = 0;
++    m_blurayItemInput = nullptr;
+     if (m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY))
+     {
+       const auto bluray = std::dynamic_pointer_cast<CDVDInputStreamBluray>(m_pInput);
++      // Hades: the time of each packet on the title's timeline, in both modes (SetBlurayTitleShift())
++      if (bluray)
++      {
++        m_blurayItemInput = bluray.get();
++        m_blurayReadBase = bluray->GetReadPos();
++      }
+       // (with the disc's menus, the input keeps a seamless join only where this demuxer puts
+       // the packets on the timeline: BlurayJoin.h)
+       if (bluray)
+@@ -2830,6 +2837,38 @@ void CDVDDemuxFFmpeg::ConvertBlurayTimestamps(DemuxPacket* packet, const AVStrea
+   packet->dts = toTitle(m_pkt.pkt.dts);
+ }
+ 
++void CDVDDemuxFFmpeg::SetBlurayTitleShift(DemuxPacket* packet, const AVStream* stream)
++{
++  // of the time that names the packet: its presentation time, else its decoding time
++  const bool hasPts = m_pkt.pkt.pts != AV_NOPTS_VALUE;
++  const int64_t timestamp = hasPts ? m_pkt.pkt.pts : m_pkt.pkt.dts;
++  const double given = hasPts ? packet->pts : packet->dts;
++  if (timestamp == AV_NOPTS_VALUE || given == DVD_NOPTS_VALUE)
++    return;
++
++  // a packet without a position is of the play item of its stream's last packet
++  const auto readPos =
++      m_blurayReadPos.try_emplace(m_pkt.pkt.stream_index, m_blurayItemInput->GetReadPos()).first;
++  if (m_pkt.pkt.pos >= 0)
++    readPos->second = m_blurayReadBase + static_cast<uint64_t>(m_pkt.pkt.pos);
++
++  const auto item = m_blurayItemInput->GetPlayItemTime(readPos->second);
++  if (!item)
++    return;
++
++  // its distance from the IN time of its play item, on the clock of its clip, plus where the play
++  // item starts in the title (BlurayTitleTime.h), against the time the packet was given: with the
++  // disc's menus the clock of its clip (ConvertTimestamp()), else the title's (ConvertBlurayTimestamps())
++  constexpr AVRational CLIP_TIME_BASE = {1, 90000};
++  const int64_t inTime =
++      av_rescale_q(static_cast<int64_t>(item->inTime), CLIP_TIME_BASE, stream->time_base);
++  const int64_t startTime =
++      av_rescale_q(static_cast<int64_t>(item->startTime), CLIP_TIME_BASE, stream->time_base);
++  packet->titleShift = KODI::BLURAYTIMELINE::TitleShift(
++      timestamp, given, inTime, startTime, stream->time_base.num, stream->time_base.den,
++      stream->pts_wrap_bits, DVD_TIME_BASE);
++}
++
+ void CDVDDemuxFFmpeg::MarkBlurayPreroll(DemuxPacket* packet, const AVStream* stream)
+ {
+   // the primary video (PIDs 0x1011 to 0x101f, the streams libbluray gives from before IN), with
+@@ -3016,6 +3055,8 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+             ConvertBlurayTimestamps(pPacket, stream);
+           if (m_blurayPrerollInput)
+             MarkBlurayPreroll(pPacket, stream);
++          if (m_blurayItemInput)
++            SetBlurayTitleShift(pPacket, stream);
+ #endif
+           pPacket->duration = DVD_SEC_TO_TIME((double)m_pkt.pkt.duration * stream->time_base.num /
+                                               stream->time_base.den);
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 680927ee01bb66b14846e18072a609b073e13556..409fd9fea2715fc98bdf407b926b88f3d9e59c12 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -278,6 +278,9 @@ protected:
+   //! Hades: a packet of the primary video presented before the IN time of its play item, which
+   //! libbluray gave for the pictures after it, is decoded and not presented (BlurayPreroll.h)
+   void MarkBlurayPreroll(DemuxPacket* packet, const AVStream* stream);
++  //! Hades: the time of a packet of a Blu-ray on the title's timeline, from the play item it was
++  //! read in, whatever timeline the packet is on (DemuxPacket::titleShift)
++  void SetBlurayTitleShift(DemuxPacket* packet, const AVStream* stream);
+ #endif
+   bool IsProgramChange();
+   unsigned int HLSSelectProgram();
+@@ -526,6 +529,8 @@ protected:
+   //! Hades: m_pInput, when libbluray gives the video of a play item from before its IN time
+   //! (MarkBlurayPreroll()); with m_blurayReadBase and m_blurayReadPos
+   CDVDInputStreamBluray* m_blurayPrerollInput{nullptr};
++  //! Hades: m_pInput, a Blu-ray (SetBlurayTitleShift()); with m_blurayReadBase and m_blurayReadPos
++  CDVDInputStreamBluray* m_blurayItemInput{nullptr};
+   uint64_t m_blurayPrerolled{0}; //!< packets marked to be decoded and not presented
+ #endif
+   std::vector<ChapterFFmpeg> m_chapters;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayTitleTime.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayTitleTime.h
+index a5ad4f11d4fbcba7062ce784aa9713e4674cc116..6950a091c713209d4b361ccbbf71737596ecfd7d 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayTitleTime.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayTitleTime.h
+@@ -108,4 +108,22 @@ inline int64_t TitleTimestamp(int64_t timestamp, int64_t inTime, int64_t startTi
+   return clipTime + startTime;
+ }
+ 
++//! Hades: the time of a packet on the title's timeline less the time it was given (`given`, in the
++//! player's time base, DVD_TIME_BASE units a second): its timestamp put on the timeline from its
++//! play item (IN time and start in the title in the stream's time base, num/den), whatever clock
++//! the packet was given on (DemuxPacket::titleShift)
++inline double TitleShift(int64_t timestamp,
++                         double given,
++                         int64_t inTime,
++                         int64_t startTime,
++                         int num,
++                         int den,
++                         int wrapBits,
++                         double timeBase)
++{
++  return static_cast<double>(TitleTimestamp(timestamp, inTime, startTime, wrapBits)) * num / den *
++             timeBase -
++         given;
++}
++
+ } // namespace KODI::BLURAYTIMELINE
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index e2cfdf88ce1d9f33117a5848f0be341b528aedd5..7624eb7e925905132717402f3c528d47e401bd9b 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -342,6 +342,10 @@ bool CDVDInputStreamBluray::Open()
+   bd_get_event(m_bd, nullptr);
+   m_readPos = 0;
+   m_clipSpans.Clear();
++  {
++    std::unique_lock lock(m_navTimelineLock);
++    m_playItemTimes.Clear();
++  }
+   m_navAnchor.reset();
+   m_navKept.reset();
+   m_connections.clear();
+@@ -569,6 +573,7 @@ void CDVDInputStreamBluray::Close()
+   {
+     std::unique_lock lock(m_navTimelineLock);
+     m_clipSpans.Clear();
++    m_playItemTimes.Clear();
+     m_navAnchor.reset();
+     m_navKept.reset();
+     m_connections.clear();
+@@ -942,6 +947,7 @@ void CDVDInputStreamBluray::ProcessEvent() {
+       m_clipSpans.Begin(m_readPos, std::nullopt);
+       std::unique_lock lock(m_navTimelineLock);
+       m_presentationStarts.Begin(m_readPos, std::nullopt);
++      m_playItemTimes.Begin(m_readPos, std::nullopt);
+     }
+     // Hades: in navigation mode, on the timeline where a seamless join kept the streams, or on
+     // the clock of its clip (KeepStreamsAtJoin())
+@@ -1248,9 +1254,15 @@ void CDVDInputStreamBluray::BeginClipSpan(bool restart)
+     m_clipSpans.Begin(m_readPos, time);
+   std::unique_lock lock(m_navTimelineLock);
+   if (restart)
++  {
+     m_presentationStarts.Restart(m_readPos, inTime);
++    m_playItemTimes.Restart(m_readPos, time);
++  }
+   else
++  {
+     m_presentationStarts.Begin(m_readPos, inTime);
++    m_playItemTimes.Begin(m_readPos, time);
++  }
+ }
+ 
+ std::optional<KODI::BLURAYTIMELINE::ClipTime> CDVDInputStreamBluray::GetClipTime(
+@@ -1270,6 +1282,13 @@ std::optional<uint64_t> CDVDInputStreamBluray::GetPresentationStart(uint64_t rea
+   return m_presentationStarts.At(readPos);
+ }
+ 
++std::optional<KODI::BLURAYTIMELINE::ClipTime> CDVDInputStreamBluray::GetPlayItemTime(
++    uint64_t readPos) const
++{
++  std::unique_lock lock(m_navTimelineLock);
++  return m_playItemTimes.At(readPos);
++}
++
+ bool CDVDInputStreamBluray::KeepStreamsAtJoin(int readBytes, bool fromRead)
+ {
+   namespace JOIN = KODI::BLURAYJOIN;
+@@ -1374,6 +1393,12 @@ void CDVDInputStreamBluray::NavPlayItem(uint32_t item)
+                              m_titleInfo && item < m_titleInfo->clip_count
+                                  ? std::optional<uint64_t>(m_titleInfo->clips[item].in_time)
+                                  : std::nullopt);
++  m_playItemTimes.Begin(m_readPos, m_titleInfo && item < m_titleInfo->clip_count
++                                       ? std::optional<KODI::BLURAYTIMELINE::ClipTime>(
++                                             KODI::BLURAYTIMELINE::ClipTime{
++                                                 m_titleInfo->clips[item].in_time,
++                                                 m_titleInfo->clips[item].start_time})
++                                       : std::nullopt);
+   if (m_navKept)
+   {
+     // the bytes of this read are the first of the play item kept (counted after the event)
+@@ -1403,11 +1428,13 @@ void CDVDInputStreamBluray::NavRestart()
+     m_navAnchor = KODI::BLURAYTIMELINE::ClipTime{m_titleInfo->clips[item].in_time,
+                                                  m_titleInfo->clips[item].start_time};
+     m_presentationStarts.Restart(m_readPos, m_titleInfo->clips[item].in_time);
++    m_playItemTimes.Restart(m_readPos, m_navAnchor);
+   }
+   else
+   {
+     m_navAnchor.reset();
+     m_presentationStarts.Restart(m_readPos, std::nullopt);
++    m_playItemTimes.Restart(m_readPos, std::nullopt);
+   }
+ }
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 86fe272043af689280fd489748a0ab89e5a8359c..f993bc601739f6b5ce9d05546b82d0b722417c12 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -227,6 +227,14 @@ public:
+    */
+   std::optional<uint64_t> GetPresentationStart(uint64_t readPos) const;
+ 
++  /*!
++   * \brief Hades: the play item that a byte returned by Read() was read for, in both modes and
++   *        whatever timeline its packets go on: its IN time and where it starts in the title
++   *        (90 kHz), for the time of its packets on the title's timeline
++   *        (DemuxPacket::titleShift); nothing when not known.
++   */
++  std::optional<KODI::BLURAYTIMELINE::ClipTime> GetPlayItemTime(uint64_t readPos) const;
++
+   /*!
+    * \brief Whether the playing title carries a stereoscopic (MVC) sub-path.
+    *
+@@ -654,6 +662,8 @@ protected:
+     std::optional<KODI::BLURAYTIMELINE::ClipTime> m_navKept;
+     //! Hades: the IN time of the play item of each byte that Read() returned (GetPresentationStart())
+     KODI::BLURAYPREROLL::CPresentationStarts m_presentationStarts;
++    //! Hades: the times of the play item of each byte that Read() returned (GetPlayItemTime())
++    KODI::BLURAYTIMELINE::CClipSpans m_playItemTimes;
+     //! Hades: libbluray took BLURAY_PLAYER_SETTING_VIDEO_PREROLL (BlurayPreroll.h)
+     bool m_videoPreroll{false};
+     //! Hades: a playlist played directly, a play item that does not join the one before seamlessly:
+@@ -664,7 +674,7 @@ protected:
+     std::vector<uint8_t> m_heldBytes;
+     //! Hades: navigation mode, guards m_clipSpans, m_navAnchor, m_navKept, m_connections and
+     //! m_connectionsPlaylist: the events of the disc are also processed by the thread of the
+-    //! application (UserInput()). Also m_presentationStarts, in both modes.
++    //! application (UserInput()). Also m_presentationStarts and m_playItemTimes, in both modes.
+     mutable CCriticalSection m_navTimelineLock;
+     //! Hades: whether the demuxer reading puts its packets on the timeline (SetTimelineReader())
+     std::atomic<bool> m_timelineReader{false};
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp
+index 8ff0be1cf8df73873a6d70ab8ecfe278d316d646..6d862c440aaae08c4564924ce0b70e4e793701b4 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.cpp
+@@ -403,7 +403,8 @@ ASS_Image* CDVDSubtitlesLibass::RenderImage(double pts,
+   // if the playback occurs in sequence (without seeks) the overlapped subtitles lines will be rendered in right order
+   // if you seek forward/backward the video, the overlapped subtitles lines could be rendered in the wrong order
+   // this is a known side effect from libass devs and not a bug from our part
+-  return ass_render_frame(m_renderer, m_track, DVD_TIME_TO_MSEC(pts), changes);
++  // (Hades: on the timeline its lines are timed to, SetTimeShift())
++  return ass_render_frame(m_renderer, m_track, DVD_TIME_TO_MSEC(pts + m_timeShift.load()), changes);
+ }
+ 
+ void CDVDSubtitlesLibass::ApplyStyle(const std::shared_ptr<struct style>& subStyle,
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h
+index 6058df058196b04d8cbc5ba8eb0f45e2a115d6be..9dfcd82e7fe2e028acd6b9936bf8c9015f0c4b47 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/DVDSubtitlesLibass.h
+@@ -12,6 +12,7 @@
+ #include "threads/CriticalSection.h"
+ #include "utils/ColorUtils.h"
+ 
++#include <atomic>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -52,6 +53,13 @@ public:
+                          const std::shared_ptr<struct KODI::SUBTITLES::STYLE::style>& subStyle,
+                          int* changes = NULL);
+ 
++  /*!
++   * \brief Hades: what RenderImage() adds to the time it is asked for (DVD time base): the lines
++   *        of a subtitle file are timed to the title, and the player's clock is not on the
++   *        title's timeline everywhere (a Blu-ray played from its menus: DemuxPacket::titleShift)
++   */
++  void SetTimeShift(double shift) { m_timeShift = shift; }
++
+   ASS_Event* GetEvents();
+ 
+   /*!
+@@ -173,6 +181,7 @@ private:
+ 
+   ASS_Library* m_library = nullptr;
+   ASS_Track* m_track = nullptr;
++  std::atomic<double> m_timeShift{0.0}; //!< Hades: SetTimeShift()
+   ASS_Renderer* m_renderer = nullptr;
+   mutable CCriticalSection m_section;
+   ASSSubType m_subtitleType{NATIVE};
+diff --git a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+index 439eb56fb80bf125ae039534e9f0e08ad1ae80fd..1ec0e931d042c324f7d67eaa2838dcaca233142f 100644
+--- a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
++++ b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+@@ -58,6 +58,12 @@ extern "C"
+ 
+     //! @brief Empty packet replacing input the demuxer read and dropped.
+     bool m_inputDropped{false};
++
++    //! @brief Hades: the time of this packet on the timeline of its title (a Blu-ray playlist as a
++    //! reference player shows it: the time a subtitle file made for the film is timed to), less
++    //! its time as the demuxer gives it (pts, else dts); DVD_NOPTS_VALUE where the input does not
++    //! know it. With the disc's menus the packets keep the clock of their clip, and the two differ.
++    double titleShift{DVD_NOPTS_VALUE};
+   };
+ 
+ #ifdef __cplusplus
+diff --git a/xbmc/cores/VideoPlayer/PtsOffsetHistory.h b/xbmc/cores/VideoPlayer/PtsOffsetHistory.h
+index 72b9ef80039f7d412dee7800483986af729d55bc..05f1305cf85d0279e608b87dbd4f19f6d39e766a 100644
+--- a/xbmc/cores/VideoPlayer/PtsOffsetHistory.h
++++ b/xbmc/cores/VideoPlayer/PtsOffsetHistory.h
+@@ -80,4 +80,56 @@ private:
+   std::deque<Change> m_changes{{-std::numeric_limits<double>::infinity(), 0.0}};
+ };
+ 
++/*!
++ * \brief Hades: the time of the title less the player's time, of the pictures from each time of the
++ *        player on (DemuxPacket::titleShift of the video packets, with the offset the player took
++ *        off them): the lines of a subtitle file are timed to the title
++ *
++ * A Blu-ray played from its menus keeps the clock of its clips (the disc's graphics are timed to
++ * it), and the player's clock runs ahead of the title by the IN time of the play item it opened
++ * with: a subtitle file asked for with the player's time showed its lines that much early. The
++ * shift is the same through a playlist (the player keeps its time going across a join, as the title
++ * does), and changes where the reading begins again: what is read first after that is of every
++ * picture shown from then on.
++ */
++class CTitleShift
++{
++public:
++  //! The reading begins anew (a seek, a flush): nothing read before is shown
++  void Anew() { m_known = false; }
++
++  //! A new file: no shift until its packets tell one (a file that is not a Blu-ray tells none)
++  void Forget()
++  {
++    m_history.Reset(0.0);
++    m_known = false;
++  }
++
++  //! A video packet of the player's time `dts`, whose title is `shift` later; under a
++  //! millisecond is the rounding of the times
++  void Note(double dts, double shift, double millisecond)
++  {
++    if (!m_known)
++    {
++      m_history.Reset(shift);
++      m_known = true;
++      m_last = shift;
++      return;
++    }
++    if (shift - m_last < millisecond && m_last - shift < millisecond)
++      return;
++    m_history.Changed(dts, shift);
++    m_last = shift;
++  }
++
++  //! The shift of a picture of this time, in the player's time: 0 where none was ever told (no
++  //! input that knows its title's time)
++  double At(double pts) const { return m_history.At(pts); }
++
++private:
++  CHistory m_history;
++  bool m_known{false};
++  double m_last{0.0};
++};
++
+ } // namespace KODI::VIDEOPLAYER::PTS_OFFSET
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+index 3e2744a3f1415571cbcc6d9b8f4a40a95be2d9df..9742dc71b425fac615a9ab7f05960b16799984b6 100644
+--- a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.cpp
+@@ -186,11 +186,13 @@ void CSubtitleSpeechSync::SetAudio(const CDVDStreamInfo& hints)
+   m_wake.Set();
+ }
+ 
+-void CSubtitleSpeechSync::AddAudio(const DemuxPacket& packet)
++void CSubtitleSpeechSync::AddAudio(const DemuxPacket& packet, double titleShift)
+ {
+   if (!m_listening || !packet.pData || packet.iSize <= 0)
+     return;
+   double pts = packet.pts != DVD_NOPTS_VALUE ? packet.pts : packet.dts;
++  if (pts != DVD_NOPTS_VALUE)
++    pts += titleShift;
+   std::unique_lock lock(m_lock);
+   if (m_queueBytes + static_cast<size_t>(packet.iSize) > MAX_QUEUE_BYTES)
+   {
+diff --git a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h
+index 1f8ef0a95aa2a7662c671b6dd7fe4795c4bfe73c..8da58a61277c9bc391332255b9dd2a9280ded23d 100644
+--- a/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h
++++ b/xbmc/cores/VideoPlayer/SubtitleSpeech/SubtitleSpeechSync.h
+@@ -61,8 +61,9 @@ public:
+ 
+   //! the audio stream that plays now (from the player's thread); a codec of none: no audio
+   void SetAudio(const CDVDStreamInfo& hints);
+-  //! a packet of that stream as demuxed, on the player's time; copied, never waits
+-  void AddAudio(const DemuxPacket& packet);
++  //! a packet of that stream as demuxed, on the player's time; copied, never waits. `titleShift`
++  //! the title's time less the player's (DemuxPacket::titleShift): the lines are timed to the title
++  void AddAudio(const DemuxPacket& packet, double titleShift = 0.0);
+   //! the player seeks: the sound starts again elsewhere
+   void Flush();
+   //! the subtitles shown: of a text file (its libass track), or none/not from a file (nullptr)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index e579dbbd662fd01c1b8a15b5695bbdb10ca18359..0410cf20e160012ec80683d8b1d2ed4ba5a7f1c2 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -2053,6 +2053,8 @@ void CVideoPlayer::Prepare()
+   m_timelineSeeded = false; // (Hades)
+   m_timelineFoundApart = true; // (Hades)
+   OffsetReadAnew(); // (Hades)
++  m_titleShift.Forget(); // (Hades)
++  m_titleShiftTold = 0.0; // (Hades)
+   m_CurrentAudio.lastdts = DVD_NOPTS_VALUE;
+   m_CurrentVideo.lastdts = DVD_NOPTS_VALUE;
+ 
+@@ -2441,7 +2443,8 @@ void CVideoPlayer::PlayLoop()
+     UpdatePlayState(200);
+ 
+     // make sure we run subtitle process here
+-    m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset);
++    m_VideoPlayerSubtitle->Process(m_clock.GetClock() + m_State.time_offset - m_VideoPlayerVideo->GetSubtitleDelay(), m_State.time_offset,
++                                   m_titleShift.At(m_clock.GetClock())); // (Hades)
+     // Hades: the lines a search after the latest seek found
+     DeliverFoundSubtitles();
+ 
+@@ -2956,7 +2959,7 @@ void CVideoPlayer::ProcessAudioData(CDemuxStream* pStream, DemuxPacket* pPacket)
+ 
+   // Hades: the speech sync of subtitles hears the same packets (a copy, while it listens)
+   if (!drop)
+-    m_speechSync->AddAudio(*pPacket);
++    m_speechSync->AddAudio(*pPacket, TitleShiftOf(*pPacket));
+ 
+   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
+ 
+@@ -2977,6 +2980,25 @@ void CVideoPlayer::ProcessVideoData(CDemuxStream* pStream, DemuxPacket* pPacket)
+   if (checkcont && (m_CurrentVideo.avsync == CCurrentStream::AV_SYNC_CHECK))
+     m_CurrentVideo.avsync = CCurrentStream::AV_SYNC_NONE;
+ 
++  // Hades: on the title's timeline (a Blu-ray), for the lines of a subtitle file; told where it
++  // differs by a frame or more from what was told (from the disc's menus, the clock of the clip).
++  // A picture before the IN time of its play item is not presented (put at the start when played
++  // directly): it tells nothing.
++  if (pPacket->titleShift != DVD_NOPTS_VALUE && pPacket->dts != DVD_NOPTS_VALUE &&
++      !pPacket->decodeOnly)
++  {
++    const double shift = TitleShiftOf(*pPacket);
++    m_titleShift.Note(pPacket->dts, shift, DVD_MSEC_TO_TIME(1));
++    if (std::abs(shift - m_titleShiftTold) >= DVD_MSEC_TO_TIME(40))
++    {
++      m_titleShiftTold = shift;
++      CLog::Log(LOGINFO,
++                "CVideoPlayer - the title's time is {:+.3f} s from the player's clock: the lines of "
++                "a subtitle file are drawn at the title's time",
++                shift / DVD_TIME_BASE);
++    }
++  }
++
+   bool drop = false;
+   if (CheckPlayerInit(m_CurrentVideo))
+     drop = true;
+@@ -7054,6 +7076,8 @@ void CVideoPlayer::OffsetReadAnew()
+ {
+   std::unique_lock lock(m_offsetMetadataSection);
+   m_offsetRead.Reset(m_offset_pts);
++  // (Hades: and the title's time of what is read from now on is told again)
++  m_titleShift.Anew();
+ }
+ 
+ bool CVideoPlayer::SubtitleDepthFromDisc()
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index 38c8cfc6e99a0580b2767733e44602da0a13530e..7bfa040d776b4ccef738c12b2061fd423200d68e 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -1023,4 +1023,14 @@ protected:
+   KODI::VIDEOPLAYER::PTS_OFFSET::CHistory m_offsetRead;
+   //! Hades: m_offset_pts set anew: every picture from now on is read with it
+   void OffsetReadAnew();
++  //! Hades: the time of the title less the player's, of the pictures from each time of the player
++  //! on (DemuxPacket::titleShift, of the video packets): the lines of a subtitle file are timed to
++  //! the title. On the player's thread.
++  KODI::VIDEOPLAYER::PTS_OFFSET::CTitleShift m_titleShift;
++  double m_titleShiftTold{0.0}; //!< Hades: the shift the log last told, for this file
++  //! Hades: of a packet, the time of its title less the player's; 0 where not known
++  static double TitleShiftOf(const DemuxPacket& packet)
++  {
++    return packet.titleShift != DVD_NOPTS_VALUE ? packet.titleShift + packet.m_ptsOffset : 0.0;
++  }
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+index db829e0e58912aca28279ed8b420e2aadbf51b75..eabefa3f756236d2be5c1802f2666d3010fea78b 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.cpp
+@@ -264,10 +264,15 @@ void CVideoPlayerSubtitle::CloseStream(bool bWaitForBuffers)
+     m_pOverlayContainer->ClearSubtitles();
+ }
+ 
+-void CVideoPlayerSubtitle::Process(double pts, double offset)
++void CVideoPlayerSubtitle::Process(double pts, double offset, double titleShift)
+ {
+   std::unique_lock lock(m_section);
+ 
++  // Hades: the lines of the file are timed to the title, and libass is asked with the player's time
++  // of each picture (CRenderer::Render())
++  if (m_fileLibass)
++    m_fileLibass->SetTimeShift(titleShift);
++
+   if (m_pSubtitleFileParser)
+   {
+     if(pts == DVD_NOPTS_VALUE)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+index ccb36e566e26592d3fd1b7145c61a69016b11cc8..ff4f1c8ef09fe41197f567192a51c72ca7cefe80 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerSubtitle.h
+@@ -29,7 +29,11 @@ public:
+   CVideoPlayerSubtitle(CDVDOverlayContainer* pOverlayContainer, CProcessInfo &processInfo);
+   ~CVideoPlayerSubtitle() override;
+ 
+-  void Process(double pts, double offset);
++  /*!
++   * \param titleShift Hades: the time of the title less the player's, of the picture shown now
++   *        (DemuxPacket::titleShift): the lines of a subtitle file are drawn on the title's time
++   */
++  void Process(double pts, double offset, double titleShift = 0.0);
+   void Flush();
+   void FindSubtitles(const char* strFilename);
+   int GetSubtitleCount();

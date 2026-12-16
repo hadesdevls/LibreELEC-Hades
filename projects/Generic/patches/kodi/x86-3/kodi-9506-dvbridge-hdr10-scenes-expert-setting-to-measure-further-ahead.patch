@@ -1,0 +1,644 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:25:41 +0000
+Subject: [PATCH] [Hades][DVBridge] HDR10 scenes: expert setting to measure
+ further ahead
+
+HDR10 mapped by its own scene is measured on the pictures that the
+render manager has queued after the one it presents, and the mapping
+rises toward a light measured there before its picture is shown. With
+VA-API the queue is the 4 pictures that the decoder allows the renderer
+to keep: 2 of them are queued after the one presented.
+
+The new expert setting videoscreen.hadeshdr10lookahead ("HDR10 scenes:
+look further ahead", off by default) makes it 4. The VA-API decoder of a
+PQ stream keeps 2 more surfaces and render pictures, and the render
+manager queues 2 more pictures where the renderer maps the video by its
+scene (CRenderInfo::scene_mapped). A light is then measured 4 pictures
+before it is shown, and the rise toward it is shared over up to 5
+pictures instead of 3. Over the measurements of two films mapped to
+100 cd/m2, the changes of the curve of more than 1 Delta E ITP within a
+shot went from 5 to 1 on one of them, and from 9 to 7 on the other with
+libplacebo's dynamic target.
+
+Why 2 more and not 6 (8 ahead): the queue is at most NUM_BUFFERS (6)
+pictures, the buffers that every renderer has and that software
+decoding already fills; and a VA-API decoder makes at most 32 surfaces,
+as nvidia-vaapi-driver gives a decoder context: AV1 keeps 21 references
+and 6 for the player, 29 with 2 more, 33 with 6. HEVC and H.264 take at
+most 24. Dual-layer Dolby Vision, which takes 6 more of its own and is
+not mapped by scene, gets none. Each surface of 2160p in P010 is about
+24 MB of video memory.
+
+Off, for a stream that is not PQ, or where the renderer does not map the
+video by its scene: the queue and the surfaces are those of Kodi, as
+before. SceneAhead.h holds the rule; a host test checks it against
+NUM_BUFFERS, the allowance of VA-API and its 32 surfaces.
+---
+ .../resources/strings.po                      | 12 +++
+ .../resource.language.en_gb/strings.po        | 12 +++
+ .../resource.language.es_ar/strings.po        | 12 +++
+ .../resource.language.es_es/strings.po        | 12 +++
+ .../resource.language.es_mx/strings.po        | 12 +++
+ system/settings/settings.xml                  | 17 ++++
+ .../DVDCodecs/Video/DVDVideoCodec.h           |  9 +++
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp   |  5 ++
+ .../DVDCodecs/Video/DVDVideoCodecFFmpeg.h     |  1 +
+ .../VideoPlayer/DVDCodecs/Video/VAAPI.cpp     | 44 ++++++++--
+ .../cores/VideoPlayer/DVDCodecs/Video/VAAPI.h |  4 +
+ xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp   | 16 ++--
+ .../VideoPlayer/VideoRenderers/CMakeLists.txt |  1 +
+ .../VideoRenderers/LinuxRendererGLES.cpp      |  8 ++
+ .../VideoRenderers/LinuxRendererGLES.h        |  1 +
+ .../VideoPlayer/VideoRenderers/RenderInfo.h   |  4 +
+ .../VideoRenderers/RenderManager.cpp          | 20 +++--
+ .../VideoRenderers/RenderManager.h            |  6 +-
+ .../VideoPlayer/VideoRenderers/SceneAhead.h   | 81 +++++++++++++++++++
+ xbmc/settings/DisplaySettings.cpp             |  1 +
+ xbmc/settings/Settings.h                      |  2 +
+ 21 files changed, 259 insertions(+), 21 deletions(-)
+ create mode 100644 xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 209078fa5852b070931a7eb20cefb9967e873c8d..29cbe5617b961fd4960136454bc9007428149347 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -29642,3 +29642,15 @@ msgstr ""
+ msgctxt "#64864"
+ msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
+ msgstr ""
++
++#. Hades: label of setting "videoscreen.hadeshdr10lookahead"; translated in Estuary (#56865)
++#: system/settings/settings.xml
++msgctxt "#64865"
++msgid "HDR10 scenes: look further ahead"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadeshdr10lookahead"; translated in Estuary (#56866)
++#: system/settings/settings.xml
++msgctxt "#64866"
++msgid "For experts, with \"HDR10 mapped scene by scene\" and hardware decoding (VA-API). A light that comes into a scene is measured 2 pictures before it is shown, and the mapping rises toward it over those pictures. On: it is measured 4 pictures before, so the mapping changes more gently and less often within a shot. Most useful on projectors and dim displays, where the mapping changes the most. Costs 2 more decoded pictures in video memory (about 50 MB for 4K). Off by default. Applies from the next video."
++msgstr ""
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 2465a3370f2e61fc97fc2e6a72ab801a675208c4..990e5be8dc0516adbd27db58fe042c305cb26dbf 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -7529,6 +7529,18 @@ msgctxt "#56864"
+ msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10lookahead" (core #64865)
++msgctxt "#56865"
++msgid "HDR10 scenes: look further ahead"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10lookahead" (core #64866)
++msgctxt "#56866"
++msgid "For experts, with \"HDR10 mapped scene by scene\" and hardware decoding (VA-API). A light that comes into a scene is measured 2 pictures before it is shown, and the mapping rises toward it over those pictures. On: it is measured 4 pictures before, so the mapping changes more gently and less often within a shot. Most useful on projectors and dim displays, where the mapping changes the most. Costs 2 more decoded pictures in video memory (about 50 MB for 4K). Off by default. Applies from the next video."
++msgstr ""
++
+ #: xbmc/settings/PictureDefaults.h
+ #. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10brightness set to anything but as mastered
+ msgctxt "#56880"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index ce04d4c543086415a9352d5a127cf5ea06b64bcc..39bd293f676673a1bccde35b1bcb1eda9cba99ae 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -7333,6 +7333,18 @@ msgctxt "#56864"
+ msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
+ msgstr "Para expertos, con \"HDR10 adaptado escena a escena\". La luz más brillante de una escena se mide en toda la imagen, así que un solo punto brillante diminuto (una estrella, un reflejo) decide cómo se adapta toda la escena. Activado: los pocos puntos más brillantes de cada imagen quedan fuera de la medida, así que el resto de la escena se comprime menos; esos puntos se recortan entonces en el pico de la pantalla. No es lo más fiel. Desactivado por defecto. Se aplica desde el siguiente video."
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10lookahead" (core #64865)
++msgctxt "#56865"
++msgid "HDR10 scenes: look further ahead"
++msgstr "Escenas HDR10: mirar más lejos"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10lookahead" (core #64866)
++msgctxt "#56866"
++msgid "For experts, with \"HDR10 mapped scene by scene\" and hardware decoding (VA-API). A light that comes into a scene is measured 2 pictures before it is shown, and the mapping rises toward it over those pictures. On: it is measured 4 pictures before, so the mapping changes more gently and less often within a shot. Most useful on projectors and dim displays, where the mapping changes the most. Costs 2 more decoded pictures in video memory (about 50 MB for 4K). Off by default. Applies from the next video."
++msgstr "Para expertos, con \"HDR10 adaptado escena a escena\" y la decodificación por hardware (VA-API). Una luz que entra en una escena se mide 2 imágenes antes de mostrarse, y la adaptación sube hacia ella en esas imágenes. Activado: se mide 4 imágenes antes, así que la adaptación cambia de forma más suave y menos veces dentro de un plano. Lo más útil en proyectores y pantallas poco luminosas, donde la adaptación cambia más. Cuesta 2 imágenes decodificadas más en la memoria de video (unos 50 MB en 4K). Desactivado por defecto. Se aplica desde el siguiente video."
++
+ #: xbmc/settings/PictureDefaults.h
+ #. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10brightness set to anything but as mastered
+ msgctxt "#56880"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 72c8134eb12c947580c4f94a043590fd58950dd6..605cc6ec2a56adf8630cb3796efb549acc37e3a7 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -7341,6 +7341,18 @@ msgctxt "#56864"
+ msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
+ msgstr "Para expertos, con \"HDR10 adaptado escena a escena\". La luz más brillante de una escena se mide en toda la imagen, así que un solo punto brillante diminuto (una estrella, un reflejo) decide cómo se adapta toda la escena. Activado: los pocos puntos más brillantes de cada imagen quedan fuera de la medida, así que el resto de la escena se comprime menos; esos puntos se recortan entonces en el pico de la pantalla. No es lo más fiel. Desactivado por defecto. Se aplica desde el siguiente vídeo."
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10lookahead" (core #64865)
++msgctxt "#56865"
++msgid "HDR10 scenes: look further ahead"
++msgstr "Escenas HDR10: mirar más lejos"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10lookahead" (core #64866)
++msgctxt "#56866"
++msgid "For experts, with \"HDR10 mapped scene by scene\" and hardware decoding (VA-API). A light that comes into a scene is measured 2 pictures before it is shown, and the mapping rises toward it over those pictures. On: it is measured 4 pictures before, so the mapping changes more gently and less often within a shot. Most useful on projectors and dim displays, where the mapping changes the most. Costs 2 more decoded pictures in video memory (about 50 MB for 4K). Off by default. Applies from the next video."
++msgstr "Para expertos, con \"HDR10 adaptado escena a escena\" y la decodificación por hardware (VA-API). Una luz que entra en una escena se mide 2 imágenes antes de mostrarse, y la adaptación sube hacia ella en esas imágenes. Activado: se mide 4 imágenes antes, así que la adaptación cambia de forma más suave y menos veces dentro de un plano. Lo más útil en proyectores y pantallas poco luminosas, donde la adaptación cambia más. Cuesta 2 imágenes decodificadas más en la memoria de vídeo (unos 50 MB en 4K). Desactivado por defecto. Se aplica desde el siguiente vídeo."
++
+ #: xbmc/settings/PictureDefaults.h
+ #. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10brightness set to anything but as mastered
+ msgctxt "#56880"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index fe113aaad4116477fa504938fe20cb975c60628f..80af9e946b5ea01bac963b5b38449d21546d8bc0 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -7341,6 +7341,18 @@ msgctxt "#56864"
+ msgid "For experts, with \"HDR10 mapped scene by scene\". The brightest light of a scene is measured over the whole picture, so a single tiny bright speck (a star, a reflection) decides how the whole scene is mapped. On: the few brightest specks of each picture are left out of the measurement, so the rest of the scene is squeezed less; those specks are then clipped at the display's peak. Not the most faithful. Off by default. Applies from the next video."
+ msgstr "Para expertos, con \"HDR10 adaptado escena a escena\". La luz más brillante de una escena se mide en toda la imagen, así que un solo punto brillante diminuto (una estrella, un reflejo) decide cómo se adapta toda la escena. Activado: los pocos puntos más brillantes de cada imagen quedan fuera de la medida, así que el resto de la escena se comprime menos; esos puntos se recortan entonces en el pico de la pantalla. No es lo más fiel. Desactivado por defecto. Se aplica desde el siguiente video."
+ 
++#: system/settings/settings.xml
++#. Hades: label of setting "videoscreen.hadeshdr10lookahead" (core #64865)
++msgctxt "#56865"
++msgid "HDR10 scenes: look further ahead"
++msgstr "Escenas HDR10: mirar más lejos"
++
++#: system/settings/settings.xml
++#. Hades: help of setting "videoscreen.hadeshdr10lookahead" (core #64866)
++msgctxt "#56866"
++msgid "For experts, with \"HDR10 mapped scene by scene\" and hardware decoding (VA-API). A light that comes into a scene is measured 2 pictures before it is shown, and the mapping rises toward it over those pictures. On: it is measured 4 pictures before, so the mapping changes more gently and less often within a shot. Most useful on projectors and dim displays, where the mapping changes the most. Costs 2 more decoded pictures in video memory (about 50 MB for 4K). Off by default. Applies from the next video."
++msgstr "Para expertos, con \"HDR10 adaptado escena a escena\" y la decodificación por hardware (VA-API). Una luz que entra en una escena se mide 2 imágenes antes de mostrarse, y la adaptación sube hacia ella en esas imágenes. Activado: se mide 4 imágenes antes, así que la adaptación cambia de forma más suave y menos veces dentro de un plano. Lo más útil en proyectores y pantallas poco luminosas, donde la adaptación cambia más. Cuesta 2 imágenes decodificadas más en la memoria de video (unos 50 MB en 4K). Desactivado por defecto. Se aplica desde el siguiente video."
++
+ #: xbmc/settings/PictureDefaults.h
+ #. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadeshdr10brightness set to anything but as mastered
+ msgctxt "#56880"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 86fbde8ce33db1d4e93ea6cd19cc692fc91490d0..f4e50c6c6bbf916c197067c857e275698862a223 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4984,6 +4984,23 @@
+         <default>false</default>
+         <control type="toggle" />
+       </setting>
++      <!-- Hades: HDR10 mapped by its own scene, measured further ahead with VA-API (SceneAhead.h): 4 pictures ahead of
++           the one shown instead of 2, 2 more surfaces of the decoder; off by default (the queue and the surfaces of
++           Kodi, as before) -->
++      <setting id="videoscreen.hadeshdr10lookahead" type="boolean" label="64865" help="64866">
++        <requirement>
++          <and>
++            <condition>HAVE_GBM</condition>
++            <condition>HAS_GLES</condition>
++          </and>
++        </requirement>
++        <dependencies>
++          <dependency type="enable" setting="videoscreen.hadeshdr10scenes">true</dependency>
++        </dependencies>
++        <level>3</level>
++        <default>false</default>
++        <control type="toggle" />
++      </setting>
+       <!-- Hades: the luminance that the HDR10 InfoFrame tells the display, limited (a projector that maps less
+            with smaller values): off by default; the picture is not changed -->
+       <setting id="videoscreen.hadeshdr10limiton" type="boolean" label="60974" help="60975">
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index f73d44a88afe9939550e15277c30c0f7afc4d4ba..cff9f105a24e800087848b34fa5f91c44b9252ed 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -315,6 +315,13 @@ public:
+    */
+   virtual unsigned GetAllowedReferences() { return 0; }
+ 
++  /**
++   * Hades: the pictures that the renderer may queue beyond GetAllowedReferences() where it maps HDR10
++   * by its scene, measured on the queued pictures (videoscreen.hadeshdr10lookahead,
++   * VideoRenderers/SceneAhead.h): the decoder keeps that many more for them. 0: none.
++   */
++  virtual unsigned GetLookAheadReferences() { return 0; }
++
+   /**
+    * Hades: the frame rate that the bitstream declares (the timing of an H.264 or HEVC VUI, an
+    * MPEG-2 sequence header), 0 when the decoder knows none. A declaration, not a measurement:
+@@ -389,6 +396,8 @@ public:
+   virtual CDVDVideoCodec::VCReturn Check(AVCodecContext* avctx) = 0;
+   virtual void Reset() {}
+   virtual unsigned GetAllowedReferences() { return 0; }
++  //! Hades: CDVDVideoCodec::GetLookAheadReferences()
++  virtual unsigned GetLookAheadReferences() { return 0; }
+   virtual bool CanSkipDeint() {return false; }
+   virtual const std::string Name() = 0;
+   virtual void SetCodecControl(int flags) {}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index 6a06390fab549e747114fefef610a139faebedbe..b1bcc59ffba5af6255d148e292e848fcf09e8ad6 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -3630,6 +3630,11 @@ unsigned CDVDVideoCodecFFmpeg::GetAllowedReferences()
+     return 0;
+ }
+ 
++unsigned CDVDVideoCodecFFmpeg::GetLookAheadReferences()
++{
++  return m_pHardware ? m_pHardware->GetLookAheadReferences() : 0;
++}
++
+ bool CDVDVideoCodecFFmpeg::GetCodecStats(double &pts, int &droppedFrames, int &skippedPics)
+ {
+   if (m_decoderPts != DVD_NOPTS_VALUE)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+index 9eb3ec9b580f4bf68f94183de0fc5dc1344aff59..7203f4023fbd8e1f4998d5868a60ec8234b3f778 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.h
+@@ -56,6 +56,7 @@ public:
+   const char* GetName() override { return m_name.c_str(); }; // m_name is never changed after open
+   unsigned GetConvergeCount() override;
+   unsigned GetAllowedReferences() override;
++  unsigned GetLookAheadReferences() override;
+   double GetDeclaredFrameRate() override;
+   bool GetCodecStats(double &pts, int &droppedFrames, int &skippedPics) override;
+   void SetCodecControl(int flags) override;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+index 9c9403f0d526f299dc02dfa89c4e145dc58ddd84..3eacdc47de5aad7f0b568369c7f03e3685cfc9f3 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.cpp
+@@ -15,6 +15,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/DVDFactoryCodec.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/Process/ProcessInfo.h"
++#include "cores/VideoPlayer/VideoRenderers/SceneAhead.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "settings/lib/Setting.h"
+@@ -814,21 +815,50 @@ bool CDecoder::Open(AVCodecContext* avctx, AVCodecContext* mainctx, const enum A
+     m_vaapiConfig.maxReferences += 6;
+     m_vaapiOutput.ReserveRenderPictures(NUM_RENDER_PICS + 6);
+   }
++  // Hades: HDR10 mapped by its own scene, measured further ahead (videoscreen.hadeshdr10lookahead):
++  // 2 more surfaces and render pictures, for the 2 more pictures that the renderer's queue then holds
++  // where the video is mapped by its scene (SceneAhead.h); none where the setting is off, the stream
++  // is not PQ or is dual-layer Dolby Vision, or the surfaces would go above the 32 made at a time
++  {
++    const auto settingsComponent = CServiceBroker::GetSettingsComponent();
++    const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
++    const auto boolOf = [&settings](const char* id)
++    { return settings && settings->GetSetting(id) && settings->GetBool(id); };
++    const auto* owner =
++        dynamic_cast<CDVDVideoCodecFFmpeg*>(static_cast<ICallbackHWAccel*>(avctx->opaque));
++    m_sceneAheadMore = KODI::RENDERQUEUE::SCENEAHEAD::DecoderMore(
++        boolOf(CSettings::SETTING_VIDEOSCREEN_HADESHDR10SCENES) &&
++            boolOf(CSettings::SETTING_VIDEOSCREEN_HADESHDR10LOOKAHEAD),
++        avctx->color_trc == AVCOL_TRC_SMPTE2084, owner && owner->NeedsDVEnhancement(),
++        m_vaapiConfig.maxReferences);
++    if (m_sceneAheadMore > 0)
++    {
++      m_vaapiConfig.maxReferences += m_sceneAheadMore;
++      m_vaapiOutput.ReserveRenderPictures(NUM_RENDER_PICS + m_sceneAheadMore);
++      CLog::Log(LOGINFO,
++                "VAAPI: HDR10 mapped by its scene, measured further ahead "
++                "(videoscreen.hadeshdr10lookahead): {} more surfaces and render pictures, {} "
++                "surfaces",
++                m_sceneAheadMore, m_vaapiConfig.maxReferences);
++    }
++  }
+   if (avctx->codec_id == AV_CODEC_ID_HEVC)
+   {
+     const auto* dvOwner =
+         dynamic_cast<CDVDVideoCodecFFmpeg*>(static_cast<ICallbackHWAccel*>(avctx->opaque));
+     const bool dvEnhancement = dvOwner && dvOwner->NeedsDVEnhancement();
+     const int surfaces = static_cast<int>(m_vaapiConfig.maxReferences);
+-    const int before = 16 + 6 + (dvEnhancement ? 6 : 0);
++    const int before = 16 + 6 + (dvEnhancement ? 6 : 0) + static_cast<int>(m_sceneAheadMore);
+     std::string why;
+     if (m_hevcReduced)
+-      why = StringUtils::Format("a DPB of at most {} pictures at that level, {} spare, 6 for the "
+-                                "player{}; {} before, about {} MiB less of video memory with "
+-                                "nvidia-vaapi-driver",
+-                                m_hevcDpb, CHevcDpb::SPARE,
+-                                dvEnhancement ? ", 6 for the enhancement layer" : "", before,
+-                                (before - surfaces) * 24);
++      why =
++          StringUtils::Format("a DPB of at most {} pictures at that level, {} spare, 6 for the "
++                              "player{}; {} before, about {} MiB less of video memory with "
++                              "nvidia-vaapi-driver",
++                              m_hevcDpb, CHevcDpb::SPARE,
++                              std::string(dvEnhancement ? ", 6 for the enhancement layer" : "") +
++                                  (m_sceneAheadMore ? ", 2 for HDR10 measured further ahead" : ""),
++                              before, (before - surfaces) * 24);
+     else if (g_hevcFullPool.load(std::memory_order_relaxed))
+       why = "the surfaces of an earlier stream of this session ran out with fewer: the 16 "
+             "references it always had";
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+index 5addb1046a8bfa3e3160cb3f866ff68340b6c4db..1943dffd7d81cdda5e43cb54540dfc5eb0e30492 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/VAAPI.h
+@@ -563,6 +563,7 @@ public:
+   long Release() override;
+   bool CanSkipDeint() override;
+   unsigned GetAllowedReferences() override { return 4; }
++  unsigned GetLookAheadReferences() override { return m_sceneAheadMore; }
+ 
+   CDVDVideoCodec::VCReturn Check(AVCodecContext* avctx) override;
+   const std::string Name() override { return "vaapi"; }
+@@ -610,6 +611,9 @@ protected:
+   int m_hevcDpb = 0;
+   //! Hades: ... and the references that it was given (Reuse())
+   int m_hevcReferences = 0;
++  //! Hades: the surfaces and render pictures kept for HDR10 measured further ahead (SceneAhead.h;
++  //! GetLookAheadReferences())
++  unsigned m_sceneAheadMore = 0;
+   //! Hades: ... the surfaces handed out so, and those whose sync waited (Close())
+   unsigned int m_reuseHanded = 0;
+   unsigned int m_reuseWaited = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index e872f1ca0e72897fae63fc7622704484109bc1cc..50116829cdb2176ea9aa363f11b6bbcc16901b37 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -1171,14 +1171,14 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
+ 
+   // A picture marked as interlaced, by any decoder, makes the stream not progressive: the render
+   // manager keeps that for the rest of the file (Hades: but for a film put back together from its
+-  // fields, which its stream says is progressive for the whole of it, FieldCadence.h)
+-  if (!m_renderManager.Configure(*pPicture,
+-                                static_cast<float>(config_framerate),
+-                                orientation,
+-                                m_pVideoCodec->GetAllowedReferences(),
+-                                m_hints.progressive &&
+-                                    (m_filmCadence || (!m_processInfo.GetVideoInterlaced() &&
+-                                                       !(pPicture->iFlags & DVP_FLAG_INTERLACED)))))
++  // fields, which its stream says is progressive for the whole of it, FieldCadence.h). Hades: with
++  // the pictures the decoder keeps for HDR10 measured further ahead (SceneAhead.h)
++  if (!m_renderManager.Configure(*pPicture, static_cast<float>(config_framerate), orientation,
++                                 m_pVideoCodec->GetAllowedReferences(),
++                                 m_hints.progressive &&
++                                     (m_filmCadence || (!m_processInfo.GetVideoInterlaced() &&
++                                                        !(pPicture->iFlags & DVP_FLAG_INTERLACED))),
++                                 m_pVideoCodec->GetLookAheadReferences()))
+   {
+     CLog::Log(LOGERROR, "{} - failed to configure renderer", __FUNCTION__);
+     return OUTPUT_ABORT;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index e39def186643003d9eab79064ee5f77afd70e6a5..d64680eef4b5098117658626436e37a3d8192f2a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -24,6 +24,7 @@ set(HEADERS ActiveAreaZoom.h
+             RenderFactory.h
+             RenderFlags.h
+             RenderQueueOrder.h
++            SceneAhead.h
+             StartSkips.h
+             SubtitleBars.h
+             VsyncPhase.h
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+index 26278e30c8a95855123193d6ff7e2ca2f792aea6..683af21e0680888cf236c313a9043808fb1720e0 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.cpp
+@@ -606,6 +606,11 @@ bool CLinuxRendererGLES::Configure(const VideoPicture &picture, float fps, unsig
+     dvWindow->NoteSourceColour(&picture);
+   m_plainMap = plain;
+   m_plainAdapt = plain && adapt;
++  // Hades: ... and mapped by its own scene, measured on the pictures queued for the display, as
++  // AddVideoPicture() measures them (GetRenderInfo(): the render manager queues more of them where
++  // the decoder keeps them, SceneAhead.h)
++  m_sceneMapped = plain && dvWindow->SceneMappingWanted() &&
++                  picture.color_transfer == AVCOL_TRC_SMPTE2084 && !picture.hdr10PlusDynamic;
+   m_plainFailures = 0;
+   m_plainFailedSerial = 0;
+   // Hades: drawn as it is with the upscaler: an SDR picture, or an HDR one whose HDR goes out as HDR
+@@ -4305,6 +4310,9 @@ CRenderInfo CLinuxRendererGLES::GetRenderInfo()
+ {
+   CRenderInfo info;
+   info.max_buffer_size = NUM_BUFFERS;
++#ifdef HAVE_DVBRIDGE
++  info.scene_mapped = m_sceneMapped;
++#endif
+ 
+   return info;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+index a62ccf63e66f4981843d38f3064c8bab8935a32b..9b90112eeffdba659a5817f5a984739e3fcbfdff 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h
+@@ -286,6 +286,7 @@ protected:
+   //! (DVBRIDGE::WantsHdr10Adapt()), drawn the same way to an HDR10 output, and this renderer can
+   bool WantsHdr10Adapt(const VideoPicture& picture) const;
+   bool m_plainAdapt = false; //!< m_plainMap is that
++  bool m_sceneMapped = false; //!< ... mapped by its own scene (GetRenderInfo())
+   //! Hades: the HDR10+ metadata of a picture (CPictureBuffer::hdr10PlusDynamic, of a picture of that
+   //! transfer function) as the bridge maps it (dvbridge_hdr10plus_plain()): into plain.hdr10plus,
+   //! nothing where it has none or is not PQ; and why its tone curve is not taken (curveWhy, may be
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderInfo.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderInfo.h
+index 303d6f8bab9ebb05f3010f720d702f579c45a462..6715bddd288506c43f4997d41dde31eab21e192f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderInfo.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderInfo.h
+@@ -27,6 +27,7 @@ struct CRenderInfo
+   {
+     max_buffer_size = 0;
+     opaque_pointer = nullptr;
++    scene_mapped = false;
+     m_deintMethods.clear();
+     formats.clear();
+   }
+@@ -36,4 +37,7 @@ struct CRenderInfo
+   std::vector<EINTERLACEMETHOD> m_deintMethods;
+   // Can be used for initialising video codec with information from renderer (e.g. a shared image pool)
+   void *opaque_pointer;
++  // Hades: the renderer maps the video by its scene, measured on the pictures queued for the display
++  // (SceneAhead.h)
++  bool scene_mapped;
+ };
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 3f43e4fe0664e33d059ef91caf73466617dfb6d4..3a3f40ad9ad0376fe7ff44f49410b785414ea7a2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -14,6 +14,7 @@
+ #include "RenderFactory.h"
+ #include "RenderFlags.h"
+ #include "RenderQueueOrder.h"
++#include "SceneAhead.h"
+ #include "ServiceBroker.h"
+ #include "application/Application.h"
+ #include "application/ApplicationComponents.h"
+@@ -137,7 +138,8 @@ bool CRenderManager::Configure(const VideoPicture& picture,
+                                float fps,
+                                unsigned int orientation,
+                                int buffers,
+-                               bool progressive)
++                               bool progressive,
++                               int lookAhead)
+ {
+ 
+   // check if something has changed
+@@ -148,7 +150,8 @@ bool CRenderManager::Configure(const VideoPicture& picture,
+       return true;
+ 
+     if (m_pRenderer != nullptr && m_picture.IsSameParams(picture) && m_orientation == orientation &&
+-        m_NumberBuffers == buffers && !m_pRenderer->ConfigChanged(picture))
++        m_NumberBuffers == buffers && m_lookAhead == lookAhead &&
++        !m_pRenderer->ConfigChanged(picture))
+     {
+       const bool fpsChanged = m_fps != fps;
+       if (fpsChanged)
+@@ -221,6 +224,7 @@ bool CRenderManager::Configure(const VideoPicture& picture,
+     UpdateWholeMultipleVideo(picture);
+     m_orientation = orientation;
+     m_NumberBuffers  = buffers;
++    m_lookAhead = lookAhead;
+     m_renderState = STATE_CONFIGURING;
+     m_stateEvent.Reset();
+     m_clockSync.Reset();
+@@ -280,9 +284,15 @@ bool CRenderManager::Configure()
+   {
+     CRenderInfo info = m_pRenderer->GetRenderInfo();
+     int renderbuffers = info.max_buffer_size;
+-    m_QueueSize = renderbuffers;
+-    if (m_NumberBuffers > 0)
+-      m_QueueSize = std::min(m_NumberBuffers, renderbuffers);
++    // (Hades: with the pictures that the decoder keeps for HDR10 measured further ahead, where the
++    // video is mapped by its scene; as Kodi sizes it otherwise, SceneAhead.h)
++    m_QueueSize = KODI::RENDERQUEUE::SCENEAHEAD::Queue(m_NumberBuffers, renderbuffers, m_lookAhead,
++                                                       info.scene_mapped);
++    if (m_NumberBuffers > 0 && m_QueueSize > std::min(m_NumberBuffers, renderbuffers))
++      CLog::Log(LOGINFO,
++                "CRenderManager::Configure - HDR10 mapped by its scene, measured further ahead: a "
++                "queue of {} pictures ({} for the decoder, {} more that it keeps for them)",
++                m_QueueSize, m_NumberBuffers, m_QueueSize - m_NumberBuffers);
+ 
+     if(m_QueueSize < 2)
+     {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index b30950da2e707717fe96c6efdc0e5d1add133b9a..fcae53363f518450e4ac5b0568b5388f84d80d37 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -162,11 +162,14 @@ public:
+ 
+   //! progressive: the stream is progressive (CDVDStreamInfo::progressive) and no picture of it
+   //! was marked as interlaced; a change re-chooses the display mode, as a change of fps does
++  //! lookAhead (Hades): the pictures more that the decoder keeps for HDR10 measured further ahead,
++  //! queued where the renderer maps the video by its scene (SceneAhead.h)
+   bool Configure(const VideoPicture& picture,
+                  float fps,
+                  unsigned int orientation,
+                  int buffers = 0,
+-                 bool progressive = false);
++                 bool progressive = false,
++                 int lookAhead = 0);
+   bool AddVideoPicture(const VideoPicture& picture, volatile std::atomic_bool& bStop, EINTERLACEMETHOD deintMethod, bool wait);
+   void AddOverlay(std::shared_ptr<CDVDOverlay> o, double pts);
+   /*!
+@@ -395,6 +398,7 @@ protected:
+   std::atomic<float> m_fps{0.0f};
+   unsigned int m_orientation = 0;
+   int m_NumberBuffers = 0;
++  int m_lookAhead = 0; //!< Hades: Configure()
+   int m_lateframes = -1;
+   double m_presentpts = 0.0;
+   EPRESENTSTEP m_presentstep = PRESENT_IDLE;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h b/xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd81d24b349687c5941b8d7b1138e12d6959ca3a
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/SceneAhead.h
+@@ -0,0 +1,81 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <algorithm>
++
++/*!
++ * \file
++ * \brief Hades: HDR10 mapped by its own scene, measured further ahead (videoscreen.hadeshdr10lookahead, an expert
++ *        setting, off by default)
++ *
++ * The scene of an HDR10 picture is measured on the pictures that the render manager has queued after the one it
++ * presents (CRenderManager::Render(), CRendererVAAPIGLES::MeasureAhead(), dvbridge_measured.h), and the mapping rises
++ * toward a light measured on them before its picture is shown (dvbridge_scene_map.c). With VA-API the queue is the 4
++ * pictures that the decoder allows the renderer to keep (CDecoder::GetAllowedReferences()): 2 of them are queued
++ * after the one presented. With the setting, the decoder keeps 2 more surfaces and render pictures (VAAPI.cpp,
++ * Open()), and the queue is 6 pictures, 4 after the one presented, where the video is mapped by its scene
++ * (CRenderInfo::scene_mapped). A light is then measured 4 pictures before it is shown, and the rise toward it is
++ * shared over up to 5 pictures instead of 3: over the measurements of two films mapped to 100 cd/m2, the changes of
++ * the curve of more than 1 Delta E ITP within a shot went from 5 to 1 on one of them, with or without libplacebo's
++ * dynamic target, and from 9 to 7 on the other with it (none without it). Off, or where the video is not so mapped:
++ * the queue and the surfaces are those of Kodi, as before.
++ *
++ * Why 2 and not more:
++ * - the queue is at most NUM_BUFFERS (6) pictures (BaseRenderer.h), the buffers that every renderer has and that
++ *   software decoding already fills; 8 pictures ahead would take a queue of 10;
++ * - the surfaces of a VA-API decoder are made at most 32 at a time (CDecoder::ConfigVAAPI()), and
++ *   nvidia-vaapi-driver gives a decoder context 32: AV1 keeps 21 references and 6 for the player, 29 with 2 more,
++ *   where 6 more would ask for 33. HEVC and H.264 take at most 24 with them. Dual-layer Dolby Vision takes 6 more
++ *   surfaces of its own and is not mapped by scene: it gets none.
++ * Each surface of 2160p in P010 is about 24 MB of video memory (with nvidia-vaapi-driver, as it is decoded into).
++ *
++ * Pure: a host test runs it (scene_ahead_test.cpp).
++ */
++
++namespace KODI::RENDERQUEUE::SCENEAHEAD
++{
++//! the pictures more that the queue holds, and the surfaces and render pictures more that the decoder keeps
++constexpr unsigned MORE = 2;
++//! the most surfaces that a VA-API decoder makes (CDecoder::ConfigVAAPI())
++constexpr unsigned SURFACES_MAX = 32;
++
++/*!
++ * \brief The surfaces (and render pictures) that a VA-API decoder adds for the look-ahead
++ * \param wanted HDR10 is mapped by scene (videoscreen.hadeshdr10scenes) and the setting is on
++ * \param pq the stream is PQ (SMPTE ST 2084)
++ * \param dualLayer the stream is dual-layer Dolby Vision (CDVDVideoCodecFFmpeg::NeedsDVEnhancement())
++ * \param surfaces the surfaces the decoder has without them
++ * \return MORE, or 0 (as before) where any of these is not so or the surfaces would go above SURFACES_MAX
++ */
++inline unsigned DecoderMore(bool wanted, bool pq, bool dualLayer, unsigned surfaces)
++{
++  if (!wanted || !pq || dualLayer || surfaces > SURFACES_MAX - MORE)
++    return 0;
++  return MORE;
++}
++
++/*!
++ * \brief The render queue of a video
++ * \param allowed the pictures the decoder allows the renderer to keep (0: any)
++ * \param renderBuffers the renderer's buffers (CRenderInfo::max_buffer_size)
++ * \param lookAhead the pictures more that the decoder keeps for the look-ahead (DecoderMore())
++ * \param sceneMapped the renderer maps the video by its scene (CRenderInfo::scene_mapped)
++ * \return as Kodi sizes it, the allowed pictures within the renderer's buffers (all of them where the decoder
++ *         allows any), with the decoder's look-ahead where the video is mapped by its scene; never above the
++ *         renderer's buffers. The caller raises a queue under 2 to 2, as before.
++ */
++inline int Queue(int allowed, int renderBuffers, int lookAhead, bool sceneMapped)
++{
++  if (allowed <= 0)
++    return renderBuffers;
++  const int more = sceneMapped && lookAhead > 0 ? lookAhead : 0;
++  return std::min(allowed + more, renderBuffers);
++}
++} // namespace KODI::RENDERQUEUE::SCENEAHEAD
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index a4ac31f7df6e9e496f2119f5e23f1911f3d7e8c0..7309aba2496b67c03ada324ddd17524afbf6a646 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -379,6 +379,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadeshdr10brightness",
+     "videoscreen.hadeshdr10highlights",
+     "videoscreen.hadeshdr10specks",
++    "videoscreen.hadeshdr10lookahead",
+     "videoscreen.hadeshdr10limiton",
+     "videoscreen.hadeshdr10limit",
+     "videoscreen.hadesdvpathmode",
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index d4ce299a6920af4668dab7948aadba35f27f92c0..15a266096c881c1add7ec64239d34f0c7f819a77 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -467,6 +467,8 @@ public:
+   static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10HIGHLIGHTS = "videoscreen.hadeshdr10highlights";
+   //! Hades: ... and the brightest specks of each picture left out of the measurement of its scene
+   static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10SPECKS = "videoscreen.hadeshdr10specks";
++  //! Hades: ... and measured further ahead, with VA-API (cores/VideoPlayer/VideoRenderers/SceneAhead.h)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESHDR10LOOKAHEAD = "videoscreen.hadeshdr10lookahead";
+   //! Hades: SDR video of BT.2020 primaries sent in BT.2020 as it is (KODI::UTILS::SDRWIDE)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESSDRBT2020 = "videoscreen.hadessdrbt2020";
+   //! Hades: the container of the SDR output of HDR mapped to SDR: 0 BT.709 (the default, as Kodi), 1 BT.2020,

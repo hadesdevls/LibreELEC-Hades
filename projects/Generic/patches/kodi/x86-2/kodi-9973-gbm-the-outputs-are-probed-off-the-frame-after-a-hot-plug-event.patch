@@ -1,36 +1,43 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Thu, 3 Dec 2026 02:01:36 +0000
+Date: Wed, 16 Dec 2026 00:24:26 +0000
 Subject: [PATCH] [Hades][GBM] The outputs are probed off the frame after a
  hot-plug event
 
-After a hot-plug event of an nvidia-drm device, the look at the display in use (LookForRelink()) probed
-every connector of the device with drmModeGetConnector() on the thread that draws, before the commit
-of the frame. nvidia-drm answers a probe by asking each display for its state and EDID again. A TV
-sends such an event about 2 s after each change of mode, so on an RTX 4080 SUPER with three displays
-connected every start of Dolby Vision had a gap of about 250 ms there, and a picture skipped as late
-in the same millisecond as the hot-plug line of kodi.log.
+After a hot-plug event of an nvidia-drm device, the look at the display
+in use (LookForRelink()) probed every connector of the device with
+drmModeGetConnector() on the thread that draws, before the commit of the
+frame. nvidia-drm answers a probe by asking each display for its state
+and EDID again. A TV sends such an event about 2 s after each change of
+mode, so on an RTX 4080 SUPER with three displays connected every start
+of Dolby Vision had a gap of about 250 ms there, and a picture skipped
+as late in the same millisecond as the hot-plug line of kodi.log.
 
-The probe now runs as the read of the display's SCDC already did: on a thread of its own
-(HOTPLUG_RELINK::OffFrame), through a descriptor of its own for the device (the same open file, so it
-probes as the DRM master, and it stays valid if Kodi closes its own meanwhile), and a later frame takes
-its answer once it is there; no frame waits for it. The decision is made from that answer with the
-facts of the event, as before (RelinkWithOutputs()), so its verdicts and their log lines are the same;
-how long the probe took is logged (INFO when about a frame or more and longer than before, DEBUG
-otherwise). The checks of the HDR and deep-colour lock, which wait while a read of the display's SCDC
-is in flight, also wait while the probe is, as they did when the probe ran on this thread. Where no
-descriptor or thread can be had, the probe is made on the thread that draws, as before, and kodi.log
-says so.
+The probe now runs as the read of the display's SCDC already did: on a
+thread of its own (HOTPLUG_RELINK::OffFrame), through a descriptor of
+its own for the device (the same open file, so it probes as the DRM
+master, and it stays valid if Kodi closes its own meanwhile), and a
+later frame takes its answer once it is there; no frame waits for it.
+The decision is made from that answer with the facts of the event, as
+before (RelinkWithOutputs()), so its verdicts and their log lines are
+the same; how long the probe took is logged (INFO when about a frame or
+more and longer than before, DEBUG otherwise). The checks of the HDR and
+deep-colour lock, which wait while a read of the display's SCDC is in
+flight, also wait while the probe is, as they did when the probe ran on
+this thread. Where no descriptor or thread can be had, the probe is made
+on the thread that draws, as before, and kodi.log says so.
 
-No other probe of a connector runs on the thread that draws while a video plays: the look of a video
-that starts (CheckDisplayChange()) runs on the player's thread, the look of the menus in Dolby Vision
-only while nothing plays, and the modes are read again on the application thread, never while playing
-(ModesInTheWay()).
+No other probe of a connector runs on the thread that draws while a
+video plays: the look of a video that starts (CheckDisplayChange()) runs
+on the player's thread, the look of the menus in Dolby Vision only while
+nothing plays, and the modes are read again on the application thread,
+never while playing (ModesInTheWay()).
 
-NVKMS takes one lock for a probe of a display and for a commit, display by display, so a commit made
-while the probe reads an EDID can still wait for that one display; it no longer waits for all of them.
+NVKMS takes one lock for a probe of a display and for a commit, display
+by display, so a commit made while the probe reads an EDID can still
+wait for that one display; it no longer waits for all of them.
 
-Fixes: e14d581 ("windowing/gbm: a display that is back on a scrambled HDMI link of nvidia-drm has the output set up again")
+Fixes: 19e313b ("windowing/gbm: set up output again for display back on a scrambled link")
 ---
  xbmc/windowing/gbm/HotplugRelink.h            | 45 ++++++++++
  .../windowing/gbm/WinSystemGbmGLESContext.cpp | 82 ++++++++++++++++++-

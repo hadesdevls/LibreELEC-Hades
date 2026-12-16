@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:25:17 +0000
+Subject: [PATCH] [interfaces] Give back the interpreter kept for a skipped
+ plugin call
+
+GetReusablePluginHandle() keeps the interpreter that waits for a
+plugin's script for the ExecuteAsync() that follows with the same
+handle. When that call did not run the script, because its path was
+empty or its file was gone (an add-on removed between two calls), it
+returned before it looked at what was kept: the interpreter stayed kept
+until Kodi stopped and counted as a running script, and the next call of
+the plugin, which then gets a new handle, started another one.
+
+It is now given back on those returns, as the ExecuteAsync() that takes
+an invoker already does when it does not run one, so the next call
+reuses it. The new test KeptInvokerIsGivenBackWhenTheScriptIsGone fails
+without this change (the script counts as running, and the handle is
+not offered again) and passes with it.
+
+Fixes: 7b970b197868 ("[interfaces] Reuse of a language invoker: taken and given in one step")
+---
+ .../generic/ScriptInvocationManager.cpp       | 19 +++++++++++++
+ .../generic/ScriptInvocationManager.h         |  4 +++
+ .../test/TestScriptInvocationManager.cpp      | 28 +++++++++++++++++++
+ 3 files changed, 51 insertions(+)
+
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.cpp b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+index 8e354ae2dabcbb02faab4f65ca3b02dea2b60c1f..8e2c547b0aae7259970d7bd8edc9dfd3acbb7faa 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.cpp
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.cpp
+@@ -269,11 +269,15 @@ int CScriptInvocationManager::ExecuteAsync(
+     int pluginHandle /* = -1 */)
+ {
+   if (script.empty())
++  {
++    UnreserveHandle(pluginHandle);
+     return -1;
++  }
+ 
+   if (!CFileUtils::Exists(script, false))
+   {
+     CLog::Log(LOGERROR, "{} - Not executing non-existing script {}", __FUNCTION__, script);
++    UnreserveHandle(pluginHandle);
+     return -1;
+   }
+ 
+@@ -325,6 +329,21 @@ void CScriptInvocationManager::Unreserve(const std::shared_ptr<ILanguageInvoker>
+     SetLastInvokerThread(reserved.thread, reserved.pluginHandle);
+ }
+ 
++void CScriptInvocationManager::UnreserveHandle(int pluginHandle)
++{
++  if (pluginHandle < 0)
++    return;
++
++  std::unique_lock lock(m_critSection);
++  const auto it = std::ranges::find_if(m_reserved, [pluginHandle](const ReservedInvoker& r)
++                                       { return r.pluginHandle == pluginHandle; });
++  if (it == m_reserved.end())
++    return;
++
++  const auto invoker{it->thread->GetInvoker()};
++  Unreserve(invoker);
++}
++
+ int CScriptInvocationManager::ExecuteAsync(
+     const std::string& script,
+     const std::shared_ptr<ILanguageInvoker>& languageInvoker,
+diff --git a/xbmc/interfaces/generic/ScriptInvocationManager.h b/xbmc/interfaces/generic/ScriptInvocationManager.h
+index 5fce09164268ffcde3b573f645e144e62dbb491f..b79724cd7836ee408e358fb7a199a1ad089ca238 100644
+--- a/xbmc/interfaces/generic/ScriptInvocationManager.h
++++ b/xbmc/interfaces/generic/ScriptInvocationManager.h
+@@ -177,6 +177,10 @@ private:
+   //! Give back a reused invoker that wasn't run
+   void Unreserve(const std::shared_ptr<ILanguageInvoker>& languageInvoker);
+ 
++  //! Give back the invoker that GetReusablePluginHandle() kept for a plugin handle, when the
++  //! script of the call isn't run
++  void UnreserveHandle(int pluginHandle);
++
+   //! A reused invoker between GetLanguageInvoker() and ExecuteAsync()
+   struct ReservedInvoker
+   {
+diff --git a/xbmc/interfaces/test/TestScriptInvocationManager.cpp b/xbmc/interfaces/test/TestScriptInvocationManager.cpp
+index c8c5d21cbcac6745aebfb4c92af2d3aa7de4919c..f93514a47a365a272c1adcdf7bf41d7f5ecaf540 100644
+--- a/xbmc/interfaces/test/TestScriptInvocationManager.cpp
++++ b/xbmc/interfaces/test/TestScriptInvocationManager.cpp
+@@ -406,3 +406,31 @@ TEST_F(TestScriptInvocationManager, SameScriptNonReusableInvocationDoesNotClobbe
+   ASSERT_TRUE(invokerA->m_executeFinished.Wait(TIMEOUT));
+   EXPECT_EQ(invokerA->m_executeCount.load(), 2);
+ }
++
++TEST_F(TestScriptInvocationManager, KeptInvokerIsGivenBackWhenTheScriptIsGone)
++{
++  auto& manager = CScriptInvocationManager::GetInstance();
++
++  int idA = manager.ExecuteAsync(m_scriptA, nullptr, {}, true /* reusable */, 42);
++  ASSERT_GT(idA, -1);
++  ASSERT_EQ(m_handler.m_invokers.size(), 1);
++  auto invokerA = m_handler.m_invokers[0];
++
++  ASSERT_TRUE(invokerA->m_executeFinished.Wait(TIMEOUT));
++  ASSERT_TRUE(invokerA->m_reusableCommitted.Wait(TIMEOUT));
++  EXPECT_EQ(invokerA->GetState(), InvokerStateScriptDone);
++
++  // The invoker is kept for the next call of the plugin, whose script is gone when it comes
++  EXPECT_EQ(manager.GetReusablePluginHandle(m_scriptA), 42);
++  ASSERT_TRUE(std::filesystem::remove(m_scriptA));
++  EXPECT_EQ(manager.ExecuteAsync(m_scriptA, nullptr, {}, true /* reusable */, 42), -1);
++  EXPECT_FALSE(manager.IsRunning(idA));
++
++  // It was given back: the next call reuses it
++  std::ofstream(m_scriptA).close();
++  EXPECT_EQ(manager.GetReusablePluginHandle(m_scriptA), 42);
++  EXPECT_EQ(manager.ExecuteAsync(m_scriptA, nullptr, {}, true /* reusable */, 42), idA);
++  EXPECT_EQ(m_handler.m_invokers.size(), 1);
++  ASSERT_TRUE(invokerA->m_executeFinished.Wait(TIMEOUT));
++  EXPECT_EQ(invokerA->m_executeCount.load(), 2);
++}

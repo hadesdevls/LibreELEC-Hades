@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:17:10 +0000
+Subject: [PATCH] VideoPlayer: native Dolby Vision size change does not wait
+ past a stop
+
+With "Adjust display refresh rate" off, Hades has OpenVideoStream() ask
+for a second change of mode from the VideoPlayer thread: the 3840x2160
+mode at the same refresh rate for native Dolby Vision where the mode of
+the menus cannot carry it, and back for a stream without it. It is sent
+with the same blocking TMSG_SETVIDEORESOLUTION as the refresh rate
+switch, so it can deadlock in the same way when a stop is handled first
+(Piers bca5a93): CloseFile() waits in StopThread() for this thread,
+which waits for the app thread.
+
+It now goes with the thread's stop event as well, and OpenVideoStream()
+returns early once the player is stopping. A switch that is dropped for
+a stop is said once in kodi.log by
+CGraphicContext::SetVideoResolution(), for either of the two.
+---
+ xbmc/cores/VideoPlayer/VideoPlayer.cpp | 5 ++++-
+ xbmc/windowing/GraphicContext.cpp      | 9 +++++++--
+ 2 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 8d9b8e5378a8a454d492e14555e1aa4faf23c332..530715c79b272a1984c35cd84412022288c476ff 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -6041,8 +6041,11 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
+       if (res != gfx.GetVideoResolution())
+       {
+         const KODI::WINDOWING::CVideoModeChange::CScope playerSetsMode; // (Hades: as above)
+-        gfx.SetVideoResolution(res, false);
++        // (Hades: and, as above, not waited for once CloseFile() waits for this thread)
++        gfx.SetVideoResolution(res, false, &GetStopEvent());
+       }
++      if (m_bStop)
++        return false;
+     }
+ #endif
+   }
+diff --git a/xbmc/windowing/GraphicContext.cpp b/xbmc/windowing/GraphicContext.cpp
+index c187d0a4ffa2cdfc286981ba8dd5722d009ec1b1..8c6e12d6fd3daf9a226e48a8db8a02dcb6dee391 100644
+--- a/xbmc/windowing/GraphicContext.cpp
++++ b/xbmc/windowing/GraphicContext.cpp
+@@ -409,8 +409,13 @@ void CGraphicContext::SetVideoResolution(RESOLUTION res, bool forceUpdate, CEven
+   }
+   else if (abortEvent)
+   {
+-    CServiceBroker::GetAppMessenger()->SendMsgAbortable(TMSG_SETVIDEORESOLUTION, res,
+-                                                        forceUpdate ? 1 : 0, nullptr, *abortEvent);
++    // (Hades: said, for the logs of a test: a stop that came before the switch was made)
++    if (!CServiceBroker::GetAppMessenger()->SendMsgAbortable(
++            TMSG_SETVIDEORESOLUTION, res, forceUpdate ? 1 : 0, nullptr, *abortEvent))
++      CLog::Log(LOGINFO,
++                "CGraphicContext::SetVideoResolution: the change to resolution {} was not made: "
++                "the thread that asked for it is stopping",
++                static_cast<int>(res));
+   }
+   else
+   {

@@ -1,53 +1,55 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Hades <15710513+hadesdevls@users.noreply.github.com>
-Date: Fri, 11 Dec 2026 05:29:20 +0000
+Date: Wed, 16 Dec 2026 00:27:13 +0000
 Subject: [PATCH] [guiinfo] Let the info providers be registered and walked on
  any thread
 
 CGUIInfoProviders keeps the list of the info providers that GetLabel(),
-GetInt(), GetBool(), InitCurrentItem() and UpdateAVInfo() walk. Values are
-asked for on other threads too (an add-on's xbmc.getInfoLabel(), JSON-RPC's
-XBMC.GetInfoLabels and GetInfoBooleans, the condition of an add-on setting
-or of a library node in a job), and the list changes while Kodi runs:
-CPVRGUIInfo registers itself when its thread starts and unregisters itself
-when the thread ends, as the PVR manager starts and stops and as the system
-sleeps and wakes. Its thread changed the std::vector while other threads
-walked it, and the graphics context that RegisterInfoProvider() held kept
-none of them out, as the main thread and the other threads walk the list
-without it. A walk could also call the PVR provider after it had been
-unregistered and destroyed (CPVRManager::ResetProperties() makes a new one).
+GetInt(), GetBool(), InitCurrentItem() and UpdateAVInfo() walk. Values
+are asked for on other threads too (an add-on's xbmc.getInfoLabel(),
+JSON-RPC's XBMC.GetInfoLabels and GetInfoBooleans, the condition of an
+add-on setting or of a library node in a job), and the list changes
+while Kodi runs: CPVRGUIInfo registers itself when its thread starts and
+unregisters itself when the thread ends, as the PVR manager starts and
+stops and as the system sleeps and wakes. Its thread changed the
+std::vector while other threads walked it, and the graphics context that
+RegisterInfoProvider() held kept none of them out, as the main thread
+and the other threads walk the list without it. A walk could also call
+the PVR provider after it had been unregistered and destroyed
+(CPVRManager::ResetProperties() makes a new one).
 
 A list is now never changed once published: a change copies the list,
 changes the copy and publishes it, one change at a time under a mutex of
-its own. A thread other than the main one (CGUIInfoThread) holds a counted
-reference to the published list for its walk (an atomic std::shared_ptr).
-The main thread, which walks the list many times a frame, keeps its own
-reference and takes the new list when the count of published lists has
-changed, and only between walks: a provider may ask for another value while
-the list is walked, and so walk it again inside the outer walk, which goes
-on with its own list. A provider registered as a std::shared_ptr (the
-overload for providers that are unregistered while Kodi runs) is owned by
-the lists that hold it, so that it lives until no walk can call it any more.
-CPVRManager now holds its CPVRGUIInfo in a std::shared_ptr, as it holds its
-other parts, and the provider registers shared_from_this(). The providers
-that CGUIInfoProviders holds as members are registered as before.
+its own. A thread other than the main one (CGUIInfoThread) holds a
+counted reference to the published list for its walk (an atomic
+std::shared_ptr). The main thread, which walks the list many times a
+frame, keeps its own reference and takes the new list when the count of
+published lists has changed, and only between walks: a provider may ask
+for another value while the list is walked, and so walk it again inside
+the outer walk, which goes on with its own list. A provider registered
+as a std::shared_ptr (the overload for providers that are unregistered
+while Kodi runs) is owned by the lists that hold it, so that it lives
+until no walk can call it any more. CPVRManager now holds its
+CPVRGUIInfo in a std::shared_ptr, as it holds its other parts, and the
+provider registers shared_from_this(). The providers that
+CGUIInfoProviders holds as members are registered as before.
 
-Registering and unregistering wait for nothing. The main thread waits for
-the PVR info thread to end while it holds the frame move guard (the PVR
-manager's OnSleep() from CPowerManager::OnSleep(), its Stop() from
-CProfileManager), and a provider walked on another thread may wait for the
-guard (CGUIInfoWindowsLock): a change that took the guard, or that waited
-for the walks under way to end, could wait for the main thread while the
-main thread waited for it. RegisterInfoProvider() and
-UnregisterInfoProvider() no longer hold the graphics context, and no longer
-depend on the window system: an unregister after it was gone did nothing,
-and left the provider in the list.
+Registering and unregistering wait for nothing. The main thread waits
+for the PVR info thread to end while it holds the frame move guard (the
+PVR manager's OnSleep() from CPowerManager::OnSleep(), its Stop() from
+CProfileManager), and a provider walked on another thread may wait for
+the guard (CGUIInfoWindowsLock): a change that took the guard, or that
+waited for the walks under way to end, could wait for the main thread
+while the main thread waited for it. RegisterInfoProvider() and
+UnregisterInfoProvider() no longer hold the graphics context, and no
+longer depend on the window system: an unregister after it was gone did
+nothing, and left the provider in the list.
 
-For each walk the main thread pays a test of the thread, a counter and the
-load of the count; another thread, the atomic load of a std::shared_ptr and
-its reference count. An unregistered provider is destroyed on the thread
-that lets go of the last list that holds it, which may be the main thread
-at its next walk.
+For each walk the main thread pays a test of the thread, a counter and
+the load of the count; another thread, the atomic load of a
+std::shared_ptr and its reference count. An unregistered provider is
+destroyed on the thread that lets go of the last list that holds it,
+which may be the main thread at its next walk.
 ---
  xbmc/GUIInfoManager.cpp                  |  16 +--
  xbmc/GUIInfoManager.h                    |  11 +-

@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:27:24 +0000
+Subject: [PATCH] [Hades][Skin] Skin timers and includes read on other threads,
+ UI held
+
+The skin object is shared with other threads through an atomic pointer,
+but two of its parts change after it is set, and other threads read them
+without the interface's lock:
+
+- Its timers. The application's thread starts, stops and resets them
+  each frame (CSkinInfo::ProcessTimers()) and through the builtins
+  Skin.TimerStart() and Skin.TimerStop(); a skin loaded is set before
+  its timers are loaded (LoadTimers(), which until then leaves it with
+  none: a null manager), and the skin let go clears its own (Unload()).
+  An add-on's xbmc.getInfoLabel("Skin.TimerElapsedSecs(...)") or
+  Skin.TimerIsRunning() read the timer while it changed, or the skin
+  just set, with no timers yet.
+- Its includes. A skin loaded is set before its includes are loaded
+  (LoadIncludes(): cleared, then read again). A script's control without
+  its textures (xbmcgui.ControlButton() and the like) resolves the
+  skin's includes for its default image (getDefaultImage()) on the
+  script's thread, and could read them while they were cleared and read.
+
+The application's thread does all of that with the frame move guard
+held, so the infos of the timers take it on another thread
+(CGUIInfoWindowsLock, as the infos of the windows do), and
+getDefaultImage() takes it around the includes (CFrameMoveGuardLock,
+which lets go of the script's interpreter lock while it waits). The
+image getDefaultImage() returns, in a static buffer that every script's
+thread wrote, is now one buffer for each thread.
+
+The skin's settings (Skin.String(), Skin.HasSetting()) need nothing:
+CSkinInfo reads and writes them under its own lock. Its resolutions and
+aspect are set by Start(), before the skin is set, and its ID never
+changes.
+
+Checked with the race bench of the host tests (guiinfo.sh shared, a
+kodi.bin built with ThreadSanitizer): a thread reads the timer as an
+add-on's info and another resolves a control's default image while the
+application's thread starts, stops and processes the timer and replaces
+the skin as a skin loaded again does: no report, and every image is the
+skin's; without the guard of the timers or of the includes,
+ThreadSanitizer reports the race.
+---
+ xbmc/guilib/guiinfo/SkinGUIInfo.cpp   | 18 ++++++++++++++++++
+ xbmc/interfaces/legacy/AddonUtils.cpp | 17 +++++++++++++----
+ 2 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/xbmc/guilib/guiinfo/SkinGUIInfo.cpp b/xbmc/guilib/guiinfo/SkinGUIInfo.cpp
+index e15a68c4fc62c8b81b3b2f991ac22cb04b3b87ca..ffbe147c4033aa5d926ba0af11e376fe706779ef 100644
+--- a/xbmc/guilib/guiinfo/SkinGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/SkinGUIInfo.cpp
+@@ -13,6 +13,7 @@
+ #include "guilib/GUIComponent.h"
+ #include "guilib/guiinfo/GUIInfo.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/guiinfo/GUIInfoWindowsLock.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/Settings.h"
+@@ -23,6 +24,20 @@
+ 
+ using namespace KODI::GUILIB::GUIINFO;
+ 
++namespace
++{
++/*!
++ * Hades: what an info of the skin's timers holds while it reads them: on a thread other than the
++ * application's, the frame move guard (CGUIInfoWindowsLock). The application's thread starts, stops
++ * and resets the timers each frame (CSkinInfo::ProcessTimers()), and builtins start and stop them,
++ * with the guard held; a skin loaded is set before its timers are loaded (LoadTimers(), with the
++ * guard held all along), and the skin let go clears its own (Unload()). Without it, an add-on's
++ * xbmc.getInfoLabel() read a timer while the application's thread changed it, or a skin that had no
++ * timers yet.
++ */
++using CSkinTimersLock = CGUIInfoWindowsLock;
++} // namespace
++
+ bool CSkinGUIInfo::InitCurrentItem(CFileItem* item)
+ {
+   return false;
+@@ -84,6 +99,7 @@ bool CSkinGUIInfo::GetLabel(std::string& value,
+     }
+     case SKIN_TIMER_ELAPSEDSECS:
+     {
++      const CSkinTimersLock timersLock;
+       auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+       value = std::to_string(skin ? skin->GetTimerElapsedSeconds(info.GetData3()) : 0.0f);
+       return true;
+@@ -109,6 +125,7 @@ bool CSkinGUIInfo::GetInt(int& value,
+     }
+     case SKIN_TIMER_ELAPSEDSECS:
+     {
++      const CSkinTimersLock timersLock;
+       auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+       value = skin ? skin->GetTimerElapsedSeconds(info.GetData3()) : 0;
+       return true;
+@@ -155,6 +172,7 @@ bool CSkinGUIInfo::GetBool(bool& value,
+     }
+     case SKIN_TIMER_IS_RUNNING:
+     {
++      const CSkinTimersLock timersLock;
+       auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+       value = skin ? skin->TimerIsRunning(info.GetData3()) : false;
+       return true;
+diff --git a/xbmc/interfaces/legacy/AddonUtils.cpp b/xbmc/interfaces/legacy/AddonUtils.cpp
+index e59dfde5fc845399d9b4736e69f538e88e72d8b3..b9cd8a8b33d6cc259833cf10017a17781cc3167b 100644
+--- a/xbmc/interfaces/legacy/AddonUtils.cpp
++++ b/xbmc/interfaces/legacy/AddonUtils.cpp
+@@ -12,6 +12,7 @@
+ #include "ServiceBroker.h"
+ #include "addons/Skin.h"
+ #include "application/Application.h"
++#include "application/FrameMoveGuardLock.h"
+ #include "guilib/GUIComponent.h"
+ #include "utils/XBMCTinyXML.h"
+ #ifdef ENABLE_XBMC_TRACE_API
+@@ -41,7 +42,9 @@ namespace XBMCAddonUtils
+       m_languageHook->DelayedCallClose();
+   }
+ 
+-  static char defaultImage[1024];
++  // (Hades: one for each thread: a script's thread copies the image it is given while another
++  // script's thread asks for another)
++  static thread_local char defaultImage[1024];
+ 
+   const char *getDefaultImage(const char* cControlType, const char* cTextureType)
+   {
+@@ -53,9 +56,15 @@ namespace XBMCAddonUtils
+     control.SetAttribute("type", cControlType);
+     TiXmlElement filler("description");
+     control.InsertEndChild(filler);
+-    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+-    if (skin)
+-      skin->ResolveIncludes(&control);
++    {
++      // Hades: the skin's includes with the frame move guard held, on a script's thread: the
++      // application's thread loads them again for a skin it loads, after it set the skin
++      // (CApplicationSkinHandling::LoadSkin(), CSkinInfo::LoadIncludes()), with the guard held
++      const CFrameMoveGuardLock guard;
++      auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
++      if (skin)
++        skin->ResolveIncludes(&control);
++    }
+ 
+     // ok, now check for our texture type
+     TiXmlElement *pTexture = control.FirstChildElement(cTextureType);

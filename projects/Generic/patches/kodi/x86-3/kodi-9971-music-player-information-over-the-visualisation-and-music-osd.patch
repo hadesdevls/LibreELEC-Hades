@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:26:03 +0000
+Subject: [PATCH] [Hades][Music] Player information over the visualisation and
+ music OSD
+
+The player information (key O, PlayerProcessInfo) opens over a video in
+full screen and over its OSD, where the video player answers the action.
+With music nothing opened: the visualisation and the music OSD did not
+take the action, and the application hands actions to the player only in
+the video's windows (and in the visualisation for a radio channel). Both
+now open it, as the windows of a video do.
+
+Its audio rows with music were partly those of the video played before.
+PAPlayer set none of the player's audio information (Player.Process),
+and nothing but a new format of the audio output clears it, so the
+decoder, the layout, the sample format, the bit rate and the Dolby
+objects of that video stayed: a FLAC in 5.1 at 24 bits showed as
+"ff-pcm_bluray", "FL, FR" and 16 bits after a Blu-ray. PAPlayer now sets
+them for the stream it plays: its codec, its layout, its sample rate and
+bits, and the file's average bit rate (the one it knows, as
+MusicPlayer.BitRate); no queue of packets, no objects and no dialogue
+normalisation.
+---
+ xbmc/cores/paplayer/PAPlayer.cpp              | 16 ++++++++++++++++
+ xbmc/music/dialogs/GUIDialogMusicOSD.cpp      |  5 +++++
+ xbmc/music/windows/GUIWindowVisualisation.cpp |  6 ++++++
+ 3 files changed, 27 insertions(+)
+
+diff --git a/xbmc/cores/paplayer/PAPlayer.cpp b/xbmc/cores/paplayer/PAPlayer.cpp
+index 18dcfaadffde9e8fcddb3a1b16c5b08eb805ee80..7ecdefaf0318fb3cef0d9f411a82f4449b961c59 100644
+--- a/xbmc/cores/paplayer/PAPlayer.cpp
++++ b/xbmc/cores/paplayer/PAPlayer.cpp
+@@ -1253,6 +1253,22 @@ void PAPlayer::UpdateGUIData(StreamInfo *si)
+   total -= m_currentStream->m_startOffset;
+   m_playerGUIData.m_totalTime = total;
+ 
++  // Hades: the player information of the audio (Player.Process) is of what this player plays. It
++  // set none of it, and nothing but a new format of the audio output clears it, so with music it
++  // showed the video played before: its decoder, layout, sample format, bit rate and Dolby
++  // objects. Of the bit rate, this player knows the file's average (MusicPlayer.BitRate); it has
++  // no queue of packets to fill.
++  CDataCacheCore& dataCache = CServiceBroker::GetDataCacheCore();
++  dataCache.SetAudioDecoderName(codec ? codec->m_CodecName : std::string());
++  dataCache.SetAudioChannels(si->m_audioFormat.m_channelLayout);
++  dataCache.SetAudioSampleRate(si->m_audioFormat.m_sampleRate);
++  dataCache.SetAudioBitsPerSample(m_playerGUIData.m_bitsPerSample);
++  dataCache.SetAudioLiveBitRate(codec ? codec->m_bitRate : 0);
++  dataCache.SetAudioQueueLevel(0);
++  dataCache.SetAudioQueueDataLevel(0);
++  dataCache.SetAudioPresentation({});
++  dataCache.SetAudioDialnormSent(std::nullopt);
++
+   CServiceBroker::GetDataCacheCore().SignalAudioInfoChange();
+ }
+ 
+diff --git a/xbmc/music/dialogs/GUIDialogMusicOSD.cpp b/xbmc/music/dialogs/GUIDialogMusicOSD.cpp
+index d7eea342cb69de39991eba267c799cbb46042200..4e92295e7dcc2e2089eb9f0f46b1ba7c6c298083 100644
+--- a/xbmc/music/dialogs/GUIDialogMusicOSD.cpp
++++ b/xbmc/music/dialogs/GUIDialogMusicOSD.cpp
+@@ -69,6 +69,11 @@ bool CGUIDialogMusicOSD::OnAction(const CAction &action)
+     case ACTION_SHOW_OSD:
+       Close();
+       return true;
++    case ACTION_PLAYER_PROCESS_INFO:
++      // Hades: the player information of the music playing, over this menu (as in the visualisation)
++      CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(
++          WINDOW_DIALOG_PLAYER_PROCESS_INFO);
++      return true;
+     default:
+       break;
+   }
+diff --git a/xbmc/music/windows/GUIWindowVisualisation.cpp b/xbmc/music/windows/GUIWindowVisualisation.cpp
+index fa17c60d623159bbbcf41c55c5a8befc57dbbef8..a23f6e5532a6742ba82c0ca8fd7decfa6a86e5c8 100644
+--- a/xbmc/music/windows/GUIWindowVisualisation.cpp
++++ b/xbmc/music/windows/GUIWindowVisualisation.cpp
+@@ -63,6 +63,12 @@ bool CGUIWindowVisualisation::OnAction(const CAction &action)
+     CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_DIALOG_MUSIC_OSD);
+     return true;
+ 
++  case ACTION_PLAYER_PROCESS_INFO:
++    // Hades: the player information of the music playing, as of a video (key O): the music player
++    // does not take the key, which a video's player answers (a radio channel's comes to it first)
++    CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
++    return true;
++
+   case ACTION_SHOW_GUI:
+     // save the settings
+     CServiceBroker::GetSettingsComponent()->GetSettings()->Save();

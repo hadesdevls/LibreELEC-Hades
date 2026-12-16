@@ -1,0 +1,689 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:27:11 +0000
+Subject: [PATCH] [guiinfo] Read windows, controls and display for threads with
+ the guard
+
+Infos are read on other threads too: an add-on's xbmc.getInfoLabel(),
+JSON-RPC (XBMC.GetInfoLabels, GetInfoBooleans), the condition of an
+add-on setting or of a library node in a job. Many of them read the
+interface, which only the main thread changes, with nothing held:
+
+- every info of CGUIControlsGUIInfo (Container.*, Control.*, Window.*,
+  Window(id).Property(), System.CurrentWindow,
+  System.CurrentControl...): the window manager's history and dialogs, a
+  window that the main thread may delete (a script's window that closes,
+  a skin loaded again), the state of its controls;
+- the focused item of a container, for an info of a list item that is
+  not given its item (ListItem.*, Container(id).ListItem*):
+  GetCurrentListItem() finds it with the graphics context held, but the
+  item is then read without it, while the main thread may change it;
+- Player.Seeking's seek bar, the Visualisation.* messages to the
+  windows, the slide show's window (Slideshow.IsActive, IsPaused...),
+  the display (System.ScreenMode, ScreenWidth, ScreenResolution,
+  SupportedHDRTypes...), the active window of System.LoggedOn,
+  VideoPlayer.IsFullscreen and of a PVR timer's comment, the media
+  window of System.Setting(hidewatched), and the Home window properties
+  that Hades publishes the player's state in.
+
+CGUIInfoWindowsLock holds the frame move guard for them on a thread
+other than the main one (CGUIInfoThread), with a Python thread's
+interpreter lock let go meanwhile (CFrameMoveGuardLock). The main thread
+holds the guard while it changes the interface, so the read is never at
+the same time as a change. It is the lock that xbmc.getCondVisibility()
+and the controls of the Python API have always taken, and it costs the
+same: the thread waits for the next frame's opening
+(CApplication::FrameMove()), and the calls made in a row then get in
+together. On the main thread it takes nothing and costs a test of the
+thread.
+
+CGUIControlsGUIInfo takes it once at the start of GetLabel(), GetInt()
+and GetBool(); on another thread an info that is none of its own
+(IsWindowsInfo(), which lists every case of the three) is passed on at
+once, as before, without waiting. The other providers take it in the
+case that reads the interface, and CGUIInfoManager where it finds the
+focused item, until the item has been read; an info of a list item that
+is given its item takes nothing.
+
+It must not be taken by a thread that holds the graphics context alone,
+or another lock that the main thread may wait for with the guard held.
+No path that reads an info does: the Python API takes the graphics
+context alone for window properties, ids, sizes and focus, and to add
+controls, none of which reads these infos; and the main thread lets the
+guard go while it waits for another thread (CFrameMoveGuardExit).
+---
+ xbmc/GUIInfoManager.cpp                      |  21 ++++
+ xbmc/guilib/guiinfo/CMakeLists.txt           |   1 +
+ xbmc/guilib/guiinfo/GUIControlsGUIInfo.cpp   | 112 +++++++++++++++++++
+ xbmc/guilib/guiinfo/GUIInfoWindowsLock.h     |  50 +++++++++
+ xbmc/guilib/guiinfo/PicturesGUIInfo.cpp      |  11 ++
+ xbmc/guilib/guiinfo/PlayerGUIInfo.cpp        |  11 ++
+ xbmc/guilib/guiinfo/SystemGUIInfo.cpp        |  31 +++++
+ xbmc/guilib/guiinfo/VideoGUIInfo.cpp         |   5 +
+ xbmc/guilib/guiinfo/VisualisationGUIInfo.cpp |   7 ++
+ xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp       |   5 +
+ 10 files changed, 254 insertions(+)
+ create mode 100644 xbmc/guilib/guiinfo/GUIInfoWindowsLock.h
+
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index 36304598701620b84313127816f1acc26b86b5aa..3aaad16333efca6abdce012b5394865e4208b91e 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -21,6 +21,7 @@
+ #include "guilib/guiinfo/GUIInfo.h"
+ #include "guilib/guiinfo/GUIInfoHelper.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/guiinfo/GUIInfoWindowsLock.h"
+ #include "input/WindowTranslator.h"
+ #include "interfaces/AnnouncementManager.h"
+ #include "interfaces/info/InfoExpression.h"
+@@ -12317,6 +12318,8 @@ std::string CGUIInfoManager::GetLabel(int info, int contextWindow, std::string*
+   }
+   else if (info >= LISTITEM_START && info <= LISTITEM_END)
+   {
++    // Hades: on another thread, the windows are held while the focused item is found and read
++    const GUIINFO::CGUIInfoWindowsLock windowsLock;
+     const std::shared_ptr<CGUIListItem> item = GUIINFO::GetCurrentListItem(contextWindow);
+     if (item && item->IsFileItem())
+       return GetItemLabel(static_cast<CFileItem*>(item.get()), contextWindow, info, fallback);
+@@ -12342,6 +12345,8 @@ bool CGUIInfoManager::GetInt(int& value,
+   }
+   else if (info >= LISTITEM_START && info <= LISTITEM_END)
+   {
++    // Hades: on another thread, the windows are held while the focused item is found and read
++    const GUIINFO::CGUIInfoWindowsLock windowsLock(item == nullptr);
+     std::shared_ptr<CGUIListItem> itemPtr;
+     if (!item)
+     {
+@@ -12402,6 +12407,8 @@ bool CGUIInfoManager::GetBool(int condition1, int contextWindow, const CGUIListI
+ 
+   if (condition >= LISTITEM_START && condition < LISTITEM_END)
+   {
++    // Hades: on another thread, the windows are held while the focused item is found and read
++    const GUIINFO::CGUIInfoWindowsLock windowsLock(item == nullptr);
+     std::shared_ptr<CGUIListItem> itemPtr;
+     if (!item)
+     {
+@@ -12438,6 +12445,8 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
+ 
+   if (condition >= LISTITEM_START && condition <= LISTITEM_END)
+   {
++    // Hades: on another thread, the windows are held while the focused item is found and read
++    const GUIINFO::CGUIInfoWindowsLock windowsLock(item == nullptr);
+     std::shared_ptr<CGUIListItem> itemPtr;
+     if (!item)
+     {
+@@ -12482,6 +12491,9 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
+         if (info.GetData2() < 0) // info labels are stored with negative numbers
+         {
+           int info2 = -info.GetData2();
++          // Hades: on another thread, the windows are held while the focused item of a container is
++          // found and read
++          std::optional<GUIINFO::CGUIInfoWindowsLock> windowsLock;
+           std::shared_ptr<CGUIListItem> item2;
+ 
+           if (IsListItemInfo(info2))
+@@ -12491,8 +12503,11 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
+             {
+               const GUIINFO::CGUIInfo resolvedInfo2 = GetMultiInfo(iResolvedInfo2);
+               if (resolvedInfo2.GetInfoFlag() & INFOFLAG_LISTITEM_CONTAINER)
++              {
++                windowsLock.emplace();
+                 item2 = GUIINFO::GetCurrentListItem(
+                     contextWindow, resolvedInfo2.GetData1()); // data1 contains the container id
++              }
+             }
+           }
+ 
+@@ -12594,6 +12609,8 @@ bool CGUIInfoManager::GetMultiInfoInt(int& value,
+   }
+   else if (info.GetInfo() >= LISTITEM_START && info.GetInfo() <= LISTITEM_END)
+   {
++    // Hades: on another thread, the windows are held while the focused item is found and read
++    const GUIINFO::CGUIInfoWindowsLock windowsLock(item == nullptr);
+     std::shared_ptr<CGUIListItem> itemPtr;
+     if (!item)
+     {
+@@ -12634,6 +12651,8 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& constinfo,
+ 
+   if (info.GetInfo() >= LISTITEM_START && info.GetInfo() <= LISTITEM_END)
+   {
++    // Hades: on another thread, the windows are held while the focused item is found and read
++    const GUIINFO::CGUIInfoWindowsLock windowsLock;
+     const std::shared_ptr<CGUIListItem> item = GUIINFO::GetCurrentListItem(
+         contextWindow, info.GetData1(), info.GetData2(), info.GetInfoFlag());
+     if (item)
+@@ -12679,6 +12698,8 @@ std::string CGUIInfoManager::GetImage(int info, int contextWindow, std::string*
+   else if (info == LISTITEM_THUMB || info == LISTITEM_ICON || info == LISTITEM_ACTUAL_ICON ||
+            info == LISTITEM_OVERLAY || info == LISTITEM_ART)
+   {
++    // Hades: on another thread, the windows are held while the focused item is found and read
++    const GUIINFO::CGUIInfoWindowsLock windowsLock;
+     const std::shared_ptr<CGUIListItem> item = GUIINFO::GetCurrentListItem(contextWindow);
+     if (item && item->IsFileItem())
+       return GetItemImage(item.get(), contextWindow, info, fallback);
+diff --git a/xbmc/guilib/guiinfo/CMakeLists.txt b/xbmc/guilib/guiinfo/CMakeLists.txt
+index b80467dccdc2cadc56f596a42d41b01e85645a72..fa60c62cf4e6ddbcf10a7272e90ae7ca46f8de31 100644
+--- a/xbmc/guilib/guiinfo/CMakeLists.txt
++++ b/xbmc/guilib/guiinfo/CMakeLists.txt
+@@ -29,6 +29,7 @@ set(HEADERS CoreELECLabels.h
+             GUIInfoColor.h
+             GUIInfoUtils.h
+             GUIInfoValue.h
++            GUIInfoWindowsLock.h
+             IGUIInfoProvider.h
+             AddonsGUIInfo.h
+             GamesGUIInfo.h
+diff --git a/xbmc/guilib/guiinfo/GUIControlsGUIInfo.cpp b/xbmc/guilib/guiinfo/GUIControlsGUIInfo.cpp
+index add89f84333de170aa655ddfe542054ad8c13cfb..5d70093405e59b818b29d60fc0273c2c8487595a 100644
+--- a/xbmc/guilib/guiinfo/GUIControlsGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/GUIControlsGUIInfo.cpp
+@@ -22,6 +22,7 @@
+ #include "guilib/guiinfo/GUIInfo.h"
+ #include "guilib/guiinfo/GUIInfoHelper.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/guiinfo/GUIInfoWindowsLock.h"
+ #include "music/dialogs/GUIDialogMusicInfo.h"
+ #include "music/dialogs/GUIDialogSongInfo.h"
+ #include "music/tags/MusicInfoTag.h"
+@@ -39,6 +40,96 @@
+ using namespace KODI::GUILIB;
+ using namespace KODI::GUILIB::GUIINFO;
+ 
++namespace
++{
++/*!
++ * \brief Hades: whether an info is one that this provider gives (GetLabel(), GetInt(), GetBool()).
++ * Each of them reads the windows, the dialogs or the controls of the interface (and one,
++ * System.StartupWindow, a setting: one rule for all of them). Every case of those functions is
++ * here, which tools/regress/kodi-host checks: another thread reads none that is missing from here,
++ * rather than read it without the windows held.
++ */
++bool IsWindowsInfo(int info)
++{
++  switch (info)
++  {
++    case CONTAINER_FOLDERPATH:
++    case CONTAINER_FOLDERNAME:
++    case CONTAINER_PLUGINNAME:
++    case CONTAINER_VIEWCOUNT:
++    case CONTAINER_VIEWMODE:
++    case CONTAINER_SORT_METHOD:
++    case CONTAINER_SORT_ORDER:
++    case CONTAINER_PROPERTY:
++    case CONTAINER_ART:
++    case CONTAINER_CONTENT:
++    case CONTAINER_SHOWPLOT:
++    case CONTAINER_SHOWTITLE:
++    case CONTAINER_PLUGINCATEGORY:
++    case CONTAINER_TOTALTIME:
++    case CONTAINER_TOTALWATCHED:
++    case CONTAINER_TOTALUNWATCHED:
++    case CONTAINER_NUM_PAGES:
++    case CONTAINER_CURRENT_PAGE:
++    case CONTAINER_NUM_ITEMS:
++    case CONTAINER_POSITION:
++    case CONTAINER_ROW:
++    case CONTAINER_COLUMN:
++    case CONTAINER_CURRENT_ITEM:
++    case CONTAINER_NUM_ALL_ITEMS:
++    case CONTAINER_NUM_NONFOLDER_ITEMS:
++    case CONTAINER_HASFILES:
++    case CONTAINER_HASFOLDERS:
++    case CONTAINER_STACKED:
++    case CONTAINER_HAS_THUMB:
++    case CONTAINER_CAN_FILTER:
++    case CONTAINER_CAN_FILTERADVANCED:
++    case CONTAINER_FILTERED:
++    case CONTAINER_SORT_DIRECTION:
++    case CONTAINER_HAS_NEXT:
++    case CONTAINER_HAS_PREVIOUS:
++    case CONTAINER_SCROLLING:
++    case CONTAINER_SUBITEM:
++    case CONTAINER_ISUPDATING:
++    case CONTAINER_HAS_PARENT_ITEM:
++    case CONTAINER_HAS_FOCUS:
++    case CONTAINER_SCROLL_PREVIOUS:
++    case CONTAINER_MOVE_PREVIOUS:
++    case CONTAINER_MOVE_NEXT:
++    case CONTAINER_SCROLL_NEXT:
++    case CONTROL_GET_LABEL:
++    case CONTROL_IS_VISIBLE:
++    case CONTROL_IS_ENABLED:
++    case CONTROL_HAS_FOCUS:
++    case CONTROL_GROUP_HAS_FOCUS:
++    case WINDOW_PROPERTY:
++    case WINDOW_IS_MEDIA:
++    case WINDOW_IS:
++    case WINDOW_IS_VISIBLE:
++    case WINDOW_IS_ACTIVE:
++    case WINDOW_IS_DIALOG_TOPMOST:
++    case WINDOW_IS_MODAL_DIALOG_TOPMOST:
++    case WINDOW_NEXT:
++    case WINDOW_PREVIOUS:
++    case SYSTEM_CURRENT_WINDOW:
++    case SYSTEM_STARTUP_WINDOW:
++    case SYSTEM_CURRENT_CONTROL:
++    case SYSTEM_CURRENT_CONTROL_ID:
++    case SYSTEM_PROGRESS_BAR:
++    case SYSTEM_HAS_ACTIVE_MODAL_DIALOG:
++    case SYSTEM_HAS_VISIBLE_MODAL_DIALOG:
++    case SYSTEM_HAS_INPUT_HIDDEN:
++    case FANART_COLOR1:
++    case FANART_COLOR2:
++    case FANART_COLOR3:
++    case FANART_IMAGE:
++      return true;
++    default:
++      return false;
++  }
++}
++} // unnamed namespace
++
+ void CGUIControlsGUIInfo::SetContainerMoving(int id, bool next, bool scrolling)
+ {
+   // magnitude 2 indicates a scroll, sign indicates direction
+@@ -61,6 +152,13 @@ bool CGUIControlsGUIInfo::GetLabel(std::string& value,
+                                    const CGUIInfo& info,
+                                    std::string* fallback) const
+ {
++  // Hades: another thread reads only the infos of this provider, with the windows held
++  // (CGUIInfoWindowsLock); any other it passes on at once, as the switch below does
++  const bool otherThread = CGUIInfoWindowsLock::Needed();
++  if (otherThread && !IsWindowsInfo(info.GetInfo()))
++    return false;
++  const CGUIInfoWindowsLock windowsLock(otherThread);
++
+   switch (info.GetInfo())
+   {
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+@@ -414,6 +512,13 @@ bool CGUIControlsGUIInfo::GetInt(int& value,
+                                  int contextWindow,
+                                  const CGUIInfo& info) const
+ {
++  // Hades: another thread reads only the infos of this provider, with the windows held
++  // (CGUIInfoWindowsLock); any other it passes on at once, as the switch below does
++  const bool otherThread = CGUIInfoWindowsLock::Needed();
++  if (otherThread && !IsWindowsInfo(info.GetInfo()))
++    return false;
++  const CGUIInfoWindowsLock windowsLock(otherThread);
++
+   switch (info.GetInfo())
+   {
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+@@ -440,6 +545,13 @@ bool CGUIControlsGUIInfo::GetBool(bool& value,
+                                   int contextWindow,
+                                   const CGUIInfo& info) const
+ {
++  // Hades: another thread reads only the infos of this provider, with the windows held
++  // (CGUIInfoWindowsLock); any other it passes on at once, as the switch below does
++  const bool otherThread = CGUIInfoWindowsLock::Needed();
++  if (otherThread && !IsWindowsInfo(info.GetInfo()))
++    return false;
++  const CGUIInfoWindowsLock windowsLock(otherThread);
++
+   switch (info.GetInfo())
+   {
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/xbmc/guilib/guiinfo/GUIInfoWindowsLock.h b/xbmc/guilib/guiinfo/GUIInfoWindowsLock.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae1f4fee3b424cd68ad66cc83e0d70e96bf7b824
+--- /dev/null
++++ b/xbmc/guilib/guiinfo/GUIInfoWindowsLock.h
+@@ -0,0 +1,50 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "application/FrameMoveGuardLock.h"
++#include "guilib/guiinfo/GUIInfoValue.h"
++
++namespace KODI::GUILIB::GUIINFO
++{
++/*!
++ * \brief What an info holds while it reads the windows, the dialogs and the controls of the
++ * interface (also the focused item of a container, for an info of a list item that is not given its
++ * item), or the display (the graphics context, the window system): on a thread other than the
++ * application's (CGUIInfoThread), the application's frame move guard (CFrameMoveGuardLock), which
++ * the application's thread holds while it changes them, with the interpreter lock of a Python
++ * thread let go meanwhile. On the application's thread it takes nothing and costs a test of the
++ * thread.
++ *
++ * Without it, another thread (an add-on's xbmc.getInfoLabel(), JSON-RPC, the condition of a setting
++ * or of a library node) read them while the application's thread changed them: the lists of a
++ * window manager, a control's state, and a window that the application deletes (a skin loaded
++ * again). It waits up to a frame for the guard (CApplication::FrameMove() lets other threads in once
++ * a frame), as xbmc.getCondVisibility() always has, and it is never taken by a thread that holds the
++ * graphics context or anything else the application's thread waits for with the guard held.
++ */
++class CGUIInfoWindowsLock
++{
++public:
++  //! Whether the calling thread takes the guard: one other than the application's, once marked
++  static bool Needed() { return !CGUIInfoThread::MayChange(); }
++
++  CGUIInfoWindowsLock() : m_guard(Needed()) {}
++
++  //! Holds the guard only if \p windows: whether the info reads the windows this time (an info of a
++  //! list item reads them to find the focused item when it is not given one)
++  explicit CGUIInfoWindowsLock(bool windows) : m_guard(windows && Needed()) {}
++
++  CGUIInfoWindowsLock(const CGUIInfoWindowsLock&) = delete;
++  CGUIInfoWindowsLock& operator=(const CGUIInfoWindowsLock&) = delete;
++
++private:
++  const CFrameMoveGuardLock m_guard;
++};
++} // namespace KODI::GUILIB::GUIINFO
+diff --git a/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp b/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp
+index f87961472783b2757e3c1dc94dbb042c8d4f594f..89bc64b36c085a6c8adf1ebd7cc0c86836667f8b 100644
+--- a/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PicturesGUIInfo.cpp
+@@ -15,6 +15,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/guiinfo/GUIInfo.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/guiinfo/GUIInfoWindowsLock.h"
+ #include "pictures/PictureInfoTag.h"
+ #include "pictures/SlideShowDelegator.h"
+ #include "utils/Map.h"
+@@ -197,6 +198,8 @@ bool CPicturesGUIInfo::GetLabel(std::string& value,
+             }
+             case SLIDESHOW_INDEX:
+             {
++              // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++              const CGUIInfoWindowsLock windowsLock;
+               const CSlideShowDelegator& slideshow{CServiceBroker::GetSlideShowDelegator()};
+               if (slideshow.NumSlides() > 0)
+               {
+@@ -264,24 +267,32 @@ bool CPicturesGUIInfo::GetBool(bool& value,
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+     case SLIDESHOW_ISPAUSED:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       const CSlideShowDelegator& slideShow{CServiceBroker::GetSlideShowDelegator()};
+       value = slideShow.IsPaused();
+       return true;
+     }
+     case SLIDESHOW_ISRANDOM:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       const CSlideShowDelegator& slideShow{CServiceBroker::GetSlideShowDelegator()};
+       value = slideShow.IsShuffled();
+       return true;
+     }
+     case SLIDESHOW_ISACTIVE:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       const CSlideShowDelegator& slideShow{CServiceBroker::GetSlideShowDelegator()};
+       value = slideShow.InSlideShow();
+       return true;
+     }
+     case SLIDESHOW_ISVIDEO:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       CSlideShowDelegator& slideShow{CServiceBroker::GetSlideShowDelegator()};
+       value = slideShow.GetCurrentSlide() && VIDEO::IsVideo(*slideShow.GetCurrentSlide());
+       return true;
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index e424712e5b517ed2909ee5bb2296842709234da5..e88214c1b59cb40e8754dbc26bd9207b7e94abb8 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -30,6 +30,7 @@
+ #include "guilib/guiinfo/GUIInfo.h"
+ #include "guilib/guiinfo/GUIInfoHelper.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/guiinfo/GUIInfoWindowsLock.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "utils/SideData.h"
+@@ -63,6 +64,8 @@ bool PlayingVideo()
+ // Hades: a property of the Home window, where the window system publishes the player information
+ std::string HadesProperty(const char* key)
+ {
++  // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++  const CGUIInfoWindowsLock windowsLock;
+   auto* gui = CServiceBroker::GetGUI();
+   CGUIWindow* home = gui ? gui->GetWindowManager().GetWindow(WINDOW_HOME) : nullptr;
+   return home ? home->GetProperty(key).asString() : std::string();
+@@ -82,6 +85,8 @@ std::string CoreELECLabel(uint32_t info)
+ {
+   if (!PlayingVideo())
+     return {};
++  // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++  const CGUIInfoWindowsLock windowsLock;
+   auto* gui = CServiceBroker::GetGUI();
+   CGUIWindow* home = gui ? gui->GetWindowManager().GetWindow(WINDOW_HOME) : nullptr;
+   if (!home)
+@@ -733,6 +738,8 @@ bool CPlayerGUIInfo::GetBool(bool& value,
+       return true;
+     case PLAYER_SEEKBAR:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       const CGUIDialog* seekBar{
+           CServiceBroker::GetGUI()->GetWindowManager().GetDialog(WINDOW_DIALOG_SEEK_BAR)};
+       value = seekBar ? seekBar->IsDialogRunning() : false;
+@@ -770,9 +777,13 @@ bool CPlayerGUIInfo::GetBool(bool& value,
+       value = (m_appPlayer->GetProgramsCount() > 1) ? true : false;
+       return true;
+     case PLAYER_HAS_RESOLUTIONS:
++    {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       value = CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenRoot() &&
+               CResolutionUtils::HasWhitelist();
+       return true;
++    }
+     case PLAYER_HASDURATION:
+       value = g_application.GetTotalTime() > 0;
+       return true;
+diff --git a/xbmc/guilib/guiinfo/SystemGUIInfo.cpp b/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
+index 074aab132e02ba198ae1cdcea3ef9b9d8b25b70f..440685305a9c38216297544bf298a398063bdba0 100644
+--- a/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
+@@ -23,6 +23,7 @@
+ #include "guilib/guiinfo/GUIInfo.h"
+ #include "guilib/guiinfo/GUIInfoHelper.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/guiinfo/GUIInfoWindowsLock.h"
+ #include "jobs/JobManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "powermanagement/PowerManager.h"
+@@ -236,6 +237,8 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
+       return true;
+     case SYSTEM_SCREEN_RESOLUTION:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       const auto winSystem = CServiceBroker::GetWinSystem();
+       if (winSystem)
+       {
+@@ -299,16 +302,28 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
+       return true;
+     }
+     case SYSTEM_SCREEN_MODE:
++    {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       value = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo().strMode;
+       return true;
++    }
+     case SYSTEM_SCREEN_WIDTH:
++    {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       value = StringUtils::Format(
+           "{}", CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo().iScreenWidth);
+       return true;
++    }
+     case SYSTEM_SCREEN_HEIGHT:
++    {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       value = StringUtils::Format(
+           "{}", CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo().iScreenHeight);
+       return true;
++    }
+     case SYSTEM_FPS:
+       value = StringUtils::Format("{:02.2f}", m_fps);
+       return true;
+@@ -398,12 +413,18 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
+       return true;
+ #if defined(TARGET_LINUX)
+     case SYSTEM_PLATFORM_WINDOWING:
++    {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       value = CServiceBroker::GetWinSystem()->GetName();
+       StringUtils::ToCapitalize(value);
+       return true;
++    }
+ #endif
+     case SYSTEM_SUPPORTED_HDR_TYPES:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       if (CServiceBroker::GetWinSystem()->IsHDRDisplay())
+       {
+         // Assumes HDR10 minimum requirement for HDR
+@@ -681,8 +702,12 @@ bool CSystemGUIInfo::GetBool(bool& value,
+               g_passwordManager.bMasterUser;
+       return true;
+     case SYSTEM_ISFULLSCREEN:
++    {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       value = CServiceBroker::GetWinSystem()->IsFullScreen();
+       return true;
++    }
+     case SYSTEM_ISSTANDALONE:
+       value = CServiceBroker::GetAppParams()->IsStandAlone();
+       return true;
+@@ -691,9 +716,13 @@ bool CSystemGUIInfo::GetBool(bool& value,
+                    CSettings::SETTING_POWERMANAGEMENT_SHUTDOWNTIME) > 0);
+       return true;
+     case SYSTEM_LOGGEDON:
++    {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       value =
+           !(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_LOGIN_SCREEN);
+       return true;
++    }
+     case SYSTEM_SHOW_EXIT_BUTTON:
+       value = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_showExitButton;
+       return true;
+@@ -759,6 +788,8 @@ bool CSystemGUIInfo::GetBool(bool& value,
+     {
+       if (StringUtils::EqualsNoCase(info.GetData3(), "hidewatched"))
+       {
++        // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++        const CGUIInfoWindowsLock windowsLock;
+         const CGUIMediaWindow* window{GUIINFO::GetMediaWindow(contextWindow)};
+         if (window)
+         {
+diff --git a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+index fe12db06152e3aaeabfd26f4ba37a0b3eeb47910..32da4bd046e1b300f922676aa1cc1cedb1104e63 100644
+--- a/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VideoGUIInfo.cpp
+@@ -30,6 +30,7 @@
+ #include "guilib/guiinfo/GUIInfoHelper.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
+ #include "guilib/guiinfo/GUIInfoUtils.h"
++#include "guilib/guiinfo/GUIInfoWindowsLock.h"
+ #include "network/NetworkFileItemClassify.h"
+ #include "playlists/PlayList.h"
+ #include "resources/LocalizeStrings.h"
+@@ -1018,11 +1019,15 @@ bool CVideoGUIInfo::GetBool(bool& value,
+                    CSettings::SETTING_VIDEOPLAYER_RENDERMETHOD) == RENDER_OVERLAYS);
+       return true;
+     case VIDEOPLAYER_ISFULLSCREEN:
++    {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       value =
+           CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() ==
+               WINDOW_FULLSCREEN_VIDEO ||
+           CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_GAME;
+       return true;
++    }
+     case VIDEOPLAYER_HASMENU:
+       value = m_appPlayer->GetSupportedMenuType() != MenuType::NONE;
+       return true;
+diff --git a/xbmc/guilib/guiinfo/VisualisationGUIInfo.cpp b/xbmc/guilib/guiinfo/VisualisationGUIInfo.cpp
+index 020714a37602fe7d2079526a8f72d15124da39a2..644f8972a57cffa7998add4e65e99c868bb8d24c 100644
+--- a/xbmc/guilib/guiinfo/VisualisationGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/VisualisationGUIInfo.cpp
+@@ -17,6 +17,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/guiinfo/GUIInfo.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/guiinfo/GUIInfoWindowsLock.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/URIUtils.h"
+@@ -41,6 +42,8 @@ bool CVisualisationGUIInfo::GetLabel(std::string& value,
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+     case VISUALISATION_PRESET:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       CGUIMessage msg(GUI_MSG_GET_VISUALISATION, 0, 0);
+       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
+       if (msg.GetPointer())
+@@ -92,6 +95,8 @@ bool CVisualisationGUIInfo::GetBool(bool& value,
+     ///////////////////////////////////////////////////////////////////////////////////////////////
+     case VISUALISATION_LOCKED:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       CGUIMessage msg(GUI_MSG_GET_VISUALISATION, 0, 0);
+       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
+       if (msg.GetPointer())
+@@ -112,6 +117,8 @@ bool CVisualisationGUIInfo::GetBool(bool& value,
+     }
+     case VISUALISATION_HAS_PRESETS:
+     {
++      // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++      const CGUIInfoWindowsLock windowsLock;
+       CGUIMessage msg(GUI_MSG_GET_VISUALISATION, 0, 0);
+       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
+       if (msg.GetPointer())
+diff --git a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+index 2faa09a9be5461bf030e8c7e4581e26e5b8eef01..9ae8a78fb93fa1c5175660542b775a0a93fc3a0c 100644
+--- a/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
++++ b/xbmc/pvr/guilib/guiinfo/PVRGUIInfo.cpp
+@@ -18,6 +18,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/guiinfo/GUIInfo.h"
+ #include "guilib/guiinfo/GUIInfoLabels.h"
++#include "guilib/guiinfo/GUIInfoWindowsLock.h"
+ #include "pvr/PVRItem.h"
+ #include "pvr/PVRManager.h"
+ #include "pvr/PVRPlaybackState.h"
+@@ -471,10 +472,14 @@ bool CPVRGUIInfo::GetListItemAndPlayerLabel(const CFileItem* item,
+         strValue = timer->Title();
+         return true;
+       case LISTITEM_COMMENT:
++      {
++        // Hades: on another thread, with the interface held (CGUIInfoWindowsLock)
++        const CGUIInfoWindowsLock windowsLock;
+         strValue =
+             timer->GetStatus(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() ==
+                              WINDOW_RADIO_TIMER_RULES);
+         return true;
++      }
+       case LISTITEM_TIMERTYPE:
+         strValue = timer->GetTypeAsString();
+         return true;

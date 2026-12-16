@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:25:37 +0000
+Subject: [PATCH] [Hades][DVBridge] HDR10 by scene: a rise toward a light
+ measured ahead
+
+What changes: where Hades maps an HDR10 video itself scene by scene (to
+SDR, or adapted to the display), a brighter light that is measured ahead
+in Kodi's queue of pictures no longer moves the curve in one step on its
+own picture: the rise starts on the pictures before it, in equal steps,
+and the light's own picture still has all of it, so nothing is clipped.
+A scene whose brightest reaches the film's peak is mapped from that peak
+itself, exactly as without the setting, not from the 12-bit code just
+under it. The help of the setting says so (en_gb, and es_es, es_ar and
+es_mx in Estuary).
+
+Why: on a dim display the single step of a rise could be seen. Over the
+picture-by-picture measurements of a test film (17,520 pictures) mapped
+with BT.2390 to 100 cd/m2, 17 curve changes within a shot moved the
+picture by more than 1 Delta E ITP (ITU-R BT.2124) and 44 by more than
+0.5; with each rise spread over the two pictures that the queue measures
+ahead, 5 and 23. At 203 cd/m2 the 3 changes above 0.5 became none. The
+distance to the master stays where it was (4.597 against 4.593 at 100
+cd/m2, 1.557 against 1.556 at 203) and no picture is clipped. At the
+peak, the code under it left the brightest pixels of a second test film
+(mastered at 1000 cd/m2) one code above the curve in 2047 of its 2880
+pictures; now in none, and no picture of either film is further from the
+master than with the setting off.
+
+How it was checked: the scene map and the measurement of this branch,
+built into a simulator that maps every measured picture with
+libplacebo's own curve (pl_tone_map_sample()) and compares it with the
+static mapping and the master at 100, 203 and 600 cd/m2. With nothing
+measured ahead, the new code gives exactly the results of the previous
+one. The changed sources compile with the flags of the build (syntax
+check).
+---
+ .../resources/strings.po                      |  2 +-
+ .../resource.language.en_gb/strings.po        |  2 +-
+ .../resource.language.es_ar/strings.po        |  4 +-
+ .../resource.language.es_es/strings.po        |  4 +-
+ .../resource.language.es_mx/strings.po        |  4 +-
+ tools/dvbridge/dvbridge_measured.c            | 10 ++++
+ tools/dvbridge/dvbridge_measured.h            |  9 ++++
+ tools/dvbridge/dvbridge_scene_map.c           | 50 +++++++++++++++----
+ tools/dvbridge/dvbridge_scene_map.h           | 16 +++++-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 24 ++++++---
+ 10 files changed, 96 insertions(+), 29 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index cf5c49a2ae97093dab39f900639b969d6c61f975..f89c2c9e139e833780cf249aba5fdc59d19a835b 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -27910,7 +27910,7 @@ msgstr ""
+ #. Hades: help of setting "videoscreen.hadeshdr10scenes"; translated in Estuary (#54075)
+ #: system/settings/settings.xml
+ msgctxt "#62075"
+-msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping changes only on the picture where a brighter light comes in, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
++msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping never goes down; where a brighter light is coming it starts rising a few pictures before it, in small steps, and the light's own picture always has all of it, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
+ msgstr ""
+ 
+ #. Hades: value of the upscaler settings: AiUpscale Fast 2x Photo; translated in Estuary (#54082)
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index a2a06643f8bbe7418b2cf2d38949a8083e84e0fd..0ba70789dd1247043c2ff021ff300620794b8a6b 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -3966,7 +3966,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadeshdr10scenes" (core #62075)
+ msgctxt "#54075"
+-msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping changes only on the picture where a brighter light comes in, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
++msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping never goes down; where a brighter light is coming it starts rising a few pictures before it, in small steps, and the light's own picture always has all of it, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
+ msgstr ""
+ 
+ #: system/settings/settings.xml
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 2ab8cd305296cd2c680df2b573e98a19a194af9b..f755e33990d0510c8afbaeb4799827babe265e99 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -3773,8 +3773,8 @@ msgstr "HDR10 adaptado escena a escena (medido)"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadeshdr10scenes" (core #62075)
+ msgctxt "#54075"
+-msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping changes only on the picture where a brighter light comes in, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
+-msgstr "Para expertos, para proyectores y pantallas sin HDR. Donde Hades adapta él mismo un video HDR10 (a SDR, o con \"HDR10 y HDR10+ adaptados a la pantalla\"), mide cada escena mientras se reproduce y la adapta con la luz más brillante de esa escena, nunca por encima de la de la película: una escena oscura no se comprime tanto como la más brillante de la película, así que más de ella queda como se masterizó. Dentro de una escena la adaptación solo cambia en la imagen en la que entra una luz más brillante, para que ninguna luz pierda su detalle. Desactivado: cada escena se adapta con el brillo de la película entera, que el estudio escribió una sola vez. Los videos HDR10+ conservan sus propios datos de escena. Activado por defecto. Se aplica desde el siguiente video."
++msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping never goes down; where a brighter light is coming it starts rising a few pictures before it, in small steps, and the light's own picture always has all of it, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
++msgstr "Para expertos, para proyectores y pantallas sin HDR. Donde Hades adapta él mismo un video HDR10 (a SDR, o con \"HDR10 y HDR10+ adaptados a la pantalla\"), mide cada escena mientras se reproduce y la adapta con la luz más brillante de esa escena, nunca por encima de la de la película: una escena oscura no se comprime tanto como la más brillante de la película, así que más de ella queda como se masterizó. Dentro de una escena la adaptación nunca baja; cuando viene una luz más brillante empieza a subir unas imágenes antes, en pasos pequeños, y la imagen de esa luz siempre la tiene entera, para que ninguna luz pierda su detalle. Desactivado: cada escena se adapta con el brillo de la película entera, que el estudio escribió una sola vez. Los videos HDR10+ conservan sus propios datos de escena. Activado por defecto. Se aplica desde el siguiente video."
+ 
+ #: system/settings/settings.xml
+ #. Hades: value of the upscaler settings: AiUpscale Fast 2x Photo (core #62082)
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index ac3c6463404bd7a13930aae0bd5ddebbfc22fe92..8e142f85158e100bdeccd8a57dca2b70a829df6d 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -3781,8 +3781,8 @@ msgstr "HDR10 adaptado escena a escena (medido)"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadeshdr10scenes" (core #62075)
+ msgctxt "#54075"
+-msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping changes only on the picture where a brighter light comes in, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
+-msgstr "Para expertos, para proyectores y pantallas sin HDR. Donde Hades adapta él mismo un vídeo HDR10 (a SDR, o con \"HDR10 y HDR10+ adaptados a la pantalla\"), mide cada escena mientras se reproduce y la adapta con la luz más brillante de esa escena, nunca por encima de la de la película: una escena oscura no se comprime tanto como la más brillante de la película, así que más de ella queda como se masterizó. Dentro de una escena la adaptación solo cambia en la imagen en la que entra una luz más brillante, para que ninguna luz pierda su detalle. Desactivado: cada escena se adapta con el brillo de la película entera, que el estudio escribió una sola vez. Los vídeos HDR10+ conservan sus propios datos de escena. Activado por defecto. Se aplica desde el siguiente vídeo."
++msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping never goes down; where a brighter light is coming it starts rising a few pictures before it, in small steps, and the light's own picture always has all of it, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
++msgstr "Para expertos, para proyectores y pantallas sin HDR. Donde Hades adapta él mismo un vídeo HDR10 (a SDR, o con \"HDR10 y HDR10+ adaptados a la pantalla\"), mide cada escena mientras se reproduce y la adapta con la luz más brillante de esa escena, nunca por encima de la de la película: una escena oscura no se comprime tanto como la más brillante de la película, así que más de ella queda como se masterizó. Dentro de una escena la adaptación nunca baja; cuando viene una luz más brillante empieza a subir unas imágenes antes, en pasos pequeños, y la imagen de esa luz siempre la tiene entera, para que ninguna luz pierda su detalle. Desactivado: cada escena se adapta con el brillo de la película entera, que el estudio escribió una sola vez. Los vídeos HDR10+ conservan sus propios datos de escena. Activado por defecto. Se aplica desde el siguiente vídeo."
+ 
+ #: system/settings/settings.xml
+ #. Hades: value of the upscaler settings: AiUpscale Fast 2x Photo (core #62082)
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 73f4e6c1c7ff00f879c63de7de5cdaa8a3ff089e..d72e2c87a390283daac763b19e1d864a28a16d7c 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -3781,8 +3781,8 @@ msgstr "HDR10 adaptado escena a escena (medido)"
+ #: system/settings/settings.xml
+ #. Hades: help of setting "videoscreen.hadeshdr10scenes" (core #62075)
+ msgctxt "#54075"
+-msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping changes only on the picture where a brighter light comes in, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
+-msgstr "Para expertos, para proyectores y pantallas sin HDR. Donde Hades adapta él mismo un video HDR10 (a SDR, o con \"HDR10 y HDR10+ adaptados a la pantalla\"), mide cada escena mientras se reproduce y la adapta con la luz más brillante de esa escena, nunca por encima de la de la película: una escena oscura no se comprime tanto como la más brillante de la película, así que más de ella queda como se masterizó. Dentro de una escena la adaptación solo cambia en la imagen en la que entra una luz más brillante, para que ninguna luz pierda su detalle. Desactivado: cada escena se adapta con el brillo de la película entera, que el estudio escribió una sola vez. Los videos HDR10+ conservan sus propios datos de escena. Activado por defecto. Se aplica desde el siguiente video."
++msgid "For experts, for projectors and displays without HDR. Where Hades maps an HDR10 video itself (to SDR, or with \"HDR10 and HDR10+ adapted to the display\"), it measures each scene as it plays and maps it by the brightest light of that scene, never above the film's: a dark scene is not squeezed as much as the brightest one of the film, so more of it stays as it was mastered. Within a scene the mapping never goes down; where a brighter light is coming it starts rising a few pictures before it, in small steps, and the light's own picture always has all of it, so no light loses its detail. Off: every scene is mapped by the brightness of the whole film, which the studio wrote once. HDR10+ videos keep their own scene data. On by default. Applies from the next video."
++msgstr "Para expertos, para proyectores y pantallas sin HDR. Donde Hades adapta él mismo un video HDR10 (a SDR, o con \"HDR10 y HDR10+ adaptados a la pantalla\"), mide cada escena mientras se reproduce y la adapta con la luz más brillante de esa escena, nunca por encima de la de la película: una escena oscura no se comprime tanto como la más brillante de la película, así que más de ella queda como se masterizó. Dentro de una escena la adaptación nunca baja; cuando viene una luz más brillante empieza a subir unas imágenes antes, en pasos pequeños, y la imagen de esa luz siempre la tiene entera, para que ninguna luz pierda su detalle. Desactivado: cada escena se adapta con el brillo de la película entera, que el estudio escribió una sola vez. Los videos HDR10+ conservan sus propios datos de escena. Activado por defecto. Se aplica desde el siguiente video."
+ 
+ #: system/settings/settings.xml
+ #. Hades: value of the upscaler settings: AiUpscale Fast 2x Photo (core #62082)
+diff --git a/tools/dvbridge/dvbridge_measured.c b/tools/dvbridge/dvbridge_measured.c
+index 996fa914585be3b7f3cae7f84051e541369f952e..f0ef7a3eb48e4730d753fdb54ecd749385d92295 100644
+--- a/tools/dvbridge/dvbridge_measured.c
++++ b/tools/dvbridge/dvbridge_measured.c
+@@ -328,12 +328,19 @@ static bool step(struct dvbridge_measured *m, unsigned i)
+     /* what the scene is known to be: so far, and the pictures measured after this one that are of it */
+     struct scene known = m->scene;
+     const float *before = flash ? m->last_grid : p->grid;
++    /* (Hades: and the brightest of the scene up to each of those, nearest first) */
++    m->sent.ahead_n = 0;
+     for (unsigned j = i + 1; j < m->count; ++j) {
+         bool other;
+         if (is_cut(m, before, &m->kept[j], j + 1 < m->count ? &m->kept[j + 1] : NULL,
+                    mad(m->kept[j].grid, before), &other))
+             break;
+         scene_add(&known, &m->kept[j], m->p.avg_window);
++        if (known.n && m->sent.ahead_n < DVBRIDGE_MEASURED_AHEAD_MAX) {
++            unsigned c[3];
++            codes(&known, m->p.avg_floor, c);
++            m->sent.ahead_max_pq[m->sent.ahead_n++] = c[1];
++        }
+         if (!other)
+             before = m->kept[j].grid;
+     }
+@@ -390,6 +397,9 @@ bool dvbridge_measured_take(struct dvbridge_measured *m, double pts, struct dvbr
+     if (found)
+         cut = step(m, 0);
+     *l1 = m->sent;
++    /* (Hades: what is ahead is told of a picture that was measured: else it is of another one) */
++    if (!found)
++        l1->ahead_n = 0;
+     l1->refresh = m->sent.measured && (cut || m->late_cut);
+     if (m->sent.measured)
+         m->late_cut = false;
+diff --git a/tools/dvbridge/dvbridge_measured.h b/tools/dvbridge/dvbridge_measured.h
+index c1e458c8ac0d594ec434bae969bb4f73b7b631ec..578f5b31c47becd4a0c40150acb3fc1d49daa561 100644
+--- a/tools/dvbridge/dvbridge_measured.h
++++ b/tools/dvbridge/dvbridge_measured.h
+@@ -32,6 +32,9 @@ extern "C" {
+ #define DVBRIDGE_MEASURED_GRID (DVBRIDGE_MEASURED_BANDS * DVBRIDGE_MEASURED_ROW_GROUPS)
+ /* a block whose maxRGB (PQ) is above it is picture; the bars are what is never above it */
+ #define DVBRIDGE_MEASURED_BLACK 0.02f
++/* Hades: the pictures measured after the one taken whose brightest of the scene is told (dvbridge_measured_l1), at
++ * most */
++#define DVBRIDGE_MEASURED_AHEAD_MAX 8
+ 
+ /* What the measurement of one picture gives (dvbridge_measure.c), on the reduced pixel set of blocks_w x blocks_h */
+ struct dvbridge_measured_raw {
+@@ -89,6 +92,12 @@ struct dvbridge_measured_l1 {
+      * holds those too), clamped as max_pq; 0: none yet. Not in the metadata: for a mapping that follows a light on
+      * the picture that brings it (dvbridge_scene_map.h). */
+     unsigned shown_max_pq;
++    /* Hades: the pictures measured after it that are of its scene (none where it was not measured in time), nearest
++     * first, and the brightest of the scene up to each of them, clamped as max_pq (the last one is max_pq). Not in
++     * the metadata: for a mapping that rises over the pictures before a light it knows is coming
++     * (dvbridge_scene_map.h). */
++    unsigned ahead_n;
++    unsigned ahead_max_pq[DVBRIDGE_MEASURED_AHEAD_MAX];
+ };
+ 
+ struct dvbridge_measured;
+diff --git a/tools/dvbridge/dvbridge_scene_map.c b/tools/dvbridge/dvbridge_scene_map.c
+index e684ed50d58a4ba817814a9b5674da02a476ab16..6899bf66e007184d9fddd0d6fb2b194a32301138 100644
+--- a/tools/dvbridge/dvbridge_scene_map.c
++++ b/tools/dvbridge/dvbridge_scene_map.c
+@@ -17,18 +17,24 @@ void dvbridge_scene_map_reset(struct dvbridge_scene_map *s)
+         *s = (struct dvbridge_scene_map){0};
+ }
+ 
+-unsigned dvbridge_scene_map_peak_code(float nits)
++/* SMPTE ST 2084, the inverse of its EOTF: nits (0, 10000) to PQ; 1 for anything else */
++static double peak_pq(float nits)
+ {
+     if (!(nits > 0.0f) || !(nits < 10000.0f))
+-        return 4095;
+-    /* SMPTE ST 2084, the inverse of its EOTF */
++        return 1.0;
+     const double m1 = 2610.0 / 16384, m2 = 2523.0 / 4096 * 128;
+     const double c1 = 3424.0 / 4096, c2 = 2413.0 / 4096 * 32, c3 = 2392.0 / 4096 * 32;
+     const double y = pow((double)nits / 10000.0, m1);
+     const double n = pow((c1 + c2 * y) / (1 + c3 * y), m2);
++    return n < 0 ? 0 : n > 1 ? 1 : n;
++}
++
++unsigned dvbridge_scene_map_peak_code(float nits)
++{
+     /* rounded down: a code above the peak would map from above it, and compress what the display can show a little
+-     * more than the static metadata do (the white of 1000 cd/m2 is 3078.7 codes) */
+-    const double c = floor(n * 4095);
++     * more than the static metadata do (the white of 1000 cd/m2 is 3078.7 codes); a scene held at it is mapped from
++     * the peak itself (dvbridge_scene_map_next()) */
++    const double c = floor(peak_pq(nits) * 4095);
+     return c < 0 ? 0 : c > 4095 ? 4095 : (unsigned)c;
+ }
+ 
+@@ -36,7 +42,8 @@ unsigned dvbridge_scene_map_peak_code(float nits)
+  * 32 codes, as earlier builds did, a light that came in stayed above what the mapping took, brought to the
+  * display's peak with its detail lost, for as long as it caught up: over the measurements of a test film, 8 % of
+  * its pictures, by 232 codes on average and up to 890. Followed at once, the curve changes on the picture whose
+- * content changes, and with BT.2390 only above its knee. */
++ * content changes, and with BT.2390 only above its knee. Where the light is measured ahead, the rise starts on the
++ * picture that knows of it, an equal part a picture: the light still has the whole of it on its own picture. */
+ bool dvbridge_scene_map_next(struct dvbridge_scene_map *s, const struct dvbridge_scene_map_picture *picture,
+                              float *max_out)
+ {
+@@ -53,15 +60,36 @@ bool dvbridge_scene_map_next(struct dvbridge_scene_map *s, const struct dvbridge
+         s->present = true;
+         s->max = max_pq;
+         s->scenes++;
+-    } else if (picture->measured && s->present && shown > s->max) {
+-        /* within the scene: the brightest up to this picture, where it is above what the mapping has (never down) */
+-        s->max = shown;
+-        s->rises++;
++    } else if (picture->measured && s->present) {
++        /* within the scene, never down: the brightest up to this picture, where it is above what the mapping has;
++         * and toward each brighter light measured ahead, k pictures after the next one, 1 / (k + 2) of the way there
++         * (rounded up): this picture, the k between and the light's own picture take equal parts, the last one on
++         * the light's picture */
++        unsigned next = shown > s->max ? shown : s->max;
++        const unsigned n = picture->ahead_n < DVBRIDGE_SCENE_MAP_AHEAD_MAX ? picture->ahead_n
++                                                                           : DVBRIDGE_SCENE_MAP_AHEAD_MAX;
++        for (unsigned k = 0; k < n; ++k) {
++            unsigned a = picture->ahead_max_pq[k] > 4095 ? 4095 : picture->ahead_max_pq[k];
++            a = a > bound ? bound : a;
++            if (a > s->max) {
++                const unsigned share = s->max + (a - s->max + k + 1) / (k + 2);
++                next = share > next ? share : next;
++            }
++        }
++        if (next > s->max) {
++            if (shown > s->max)
++                s->rises++;
++            else
++                s->ramps++;
++            s->max = next;
++        }
+     }
+     if (!s->present || !s->max)
+         return false;
+     if (held_down)
+         s->bounded++;
+-    *max_out = (float)s->max / 4095.0f;
++    /* (held at the static peak: mapped from the peak itself, as the static metadata map, not from the code under
++     * it: a picture at the film's white is mapped as without the setting) */
++    *max_out = s->max >= bound ? (float)peak_pq(picture->static_peak) : (float)s->max / 4095.0f;
+     return true;
+ }
+diff --git a/tools/dvbridge/dvbridge_scene_map.h b/tools/dvbridge/dvbridge_scene_map.h
+index db1077b57976707e1ddb8e17ece81565be350ba7..4f440aa536f8e438bd4eb6ff997bd67510618e7a 100644
+--- a/tools/dvbridge/dvbridge_scene_map.h
++++ b/tools/dvbridge/dvbridge_scene_map.h
+@@ -21,7 +21,12 @@
+  *   measured, with the pictures of it already measured ahead;
+  * - within a scene it never falls, and it rises on the picture that brings a brighter light, at once: to the
+  *   brightest of the scene up to that picture, so that the light is not brought to the display's peak while the
+- *   mapping catches up (its detail lost), nor the picture changed before the light is there;
++ *   mapping catches up (its detail lost);
++ * - where that light is measured ahead (the pictures queued for presentation, dvbridge_measured_l1::ahead_max_pq),
++ *   the rise is shared out over the pictures up to it, an equal part on each, and the light's own picture takes the
++ *   last part: no step as large as the whole rise, which at a dim display moved the curve by more than 1 Delta E
++ *   ITP from one picture to the next (the pictures before the light are mapped a little more compressed than they
++ *   need, never more than the light needs);
+  * - it is never above what the static metadata map from (the peak of the mastering display, or MaxCLL without it,
+  *   as libplacebo takes them: pl_color_space_nominal_luma_ex()): the colourist saw nothing brighter, and a mapping
+  *   from above it would compress what the display can show more than the static metadata do;
+@@ -36,6 +41,8 @@
+ extern "C" {
+ #endif
+ 
++#define DVBRIDGE_SCENE_MAP_AHEAD_MAX 8
++
+ /* What is known of the picture presented now */
+ struct dvbridge_scene_map_picture {
+     bool measured;         /* a level 1 of measurements is held (dvbridge_measured_l1::measured): its own, or where
+@@ -46,13 +53,18 @@ struct dvbridge_scene_map_picture {
+     unsigned shown_max_pq; /* ... up to it, without those (dvbridge_measured_l1::shown_max_pq; 0: none) */
+     float static_peak;     /* what its static metadata map from, cd/m2: the white of the mastering display, or MaxCLL
+                             * without it (0: neither, no bound) */
++    /* the pictures of its scene measured after it, nearest first, and the brightest of the scene up to each
++     * (dvbridge_measured_l1::ahead_n, ahead_max_pq); 0: none (no rise is shared out) */
++    unsigned ahead_n;
++    unsigned ahead_max_pq[DVBRIDGE_SCENE_MAP_AHEAD_MAX];
+ };
+ 
+ struct dvbridge_scene_map {
+     bool present;      /* a scene is being mapped by */
+     unsigned max;      /* the brightest the mapping was given last (codes) */
+     unsigned scenes;   /* counts since the last reset, for the log: scenes begun, */
+-    unsigned rises;    /* pictures whose brightest rose within a scene, */
++    unsigned rises;    /* pictures whose brightest rose within a scene with a light on them, */
++    unsigned ramps;    /* pictures whose brightest rose toward a light measured ahead, */
+     unsigned bounded;  /* and pictures whose measured brightest the static peak held down */
+ };
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 3ec7f5522f4a618a6779045162f9a41f3bede7eb..194fbfb0223319243d2dac0b5ca01214dfc575ce 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -7112,9 +7112,9 @@ bool CWinSystemGbmGLESContext::SceneMeasureReady()
+       CLog::Log(
+           LOGINFO,
+           "DVBridge: HDR10 mapped by its own scene, as the video ended: {} scenes, {} pictures "
+-          "whose brightest rose within a scene, {} pictures measured above the peak of the "
+-          "static metadata",
+-          m_sceneMap.scenes, m_sceneMap.rises, m_sceneMap.bounded);
++          "whose brightest rose within a scene, {} more a step toward a light measured ahead, {} "
++          "pictures measured above the peak of the static metadata",
++          m_sceneMap.scenes, m_sceneMap.rises, m_sceneMap.ramps, m_sceneMap.bounded);
+     ++m_sceneEpoch;
+     m_sceneSubmitted.clear();
+     m_scenePts = DVD_NOPTS_VALUE;
+@@ -7207,6 +7207,11 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+   now.refresh = l1.refresh;
+   now.max_pq = l1.max_pq;
+   now.shown_max_pq = l1.shown_max_pq;
++  // (the brightest of the scene up to each picture measured after this one, nearest first, for a
++  // rise that starts on the pictures before a brighter light)
++  now.ahead_n = std::min<unsigned>(l1.ahead_n, DVBRIDGE_SCENE_MAP_AHEAD_MAX);
++  for (unsigned k = 0; k < now.ahead_n; ++k)
++    now.ahead_max_pq[k] = l1.ahead_max_pq[k];
+   now.static_peak = plain.max_luma > 0.0f ? plain.max_luma : plain.max_cll;
+   float max = 0.0f;
+   plain.scene.present = dvbridge_scene_map_next(&m_sceneMap, &now, &max);
+@@ -7221,8 +7226,9 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+         "DVBridge: HDR10 mapped by its own scene (videoscreen.hadeshdr10scenes): each scene is "
+         "measured on the GPU as it plays, and the mapping takes its brightest (level 1 of ST "
+         "2094-10, over the area of the picture) instead of the peak of the static metadata of "
+-        "the video, never above that ({:.0f} cd/m2); within a scene it never falls and rises on "
+-        "the picture that brings a brighter light. First scene: brightest {:.0f} cd/m2",
++        "the video, never above that ({:.0f} cd/m2); within a scene it never falls, and rises "
++        "toward a brighter light from the pictures measured before it, whole on the light's own "
++        "picture. First scene: brightest {:.0f} cd/m2",
+         now.static_peak > 0.0f ? now.static_peak : 10000.0f, PqToNits(max));
+   }
+   if (m_sceneFrames % 240 == 0)
+@@ -7230,9 +7236,11 @@ void CWinSystemGbmGLESContext::SceneOf(const CDVBridgeGLES::Layer& layer, dvbrid
+     CLog::Log(
+         LOGINFO,
+         "DVBridge: HDR10 mapped by its own scene: {} of the last 240 pictures not measured in "
+-        "time, {} scenes so far, {} pictures whose brightest rose within a scene, {} pictures "
+-        "measured above the peak of the static metadata; mapped now from {:.0f} cd/m2{}",
+-        m_sceneLate, m_sceneMap.scenes, m_sceneMap.rises, m_sceneMap.bounded, PqToNits(max),
++        "time, {} scenes so far, {} pictures whose brightest rose within a scene, {} more a step "
++        "toward a light measured ahead, {} pictures measured above the peak of the static "
++        "metadata; mapped now from {:.0f} cd/m2{}",
++        m_sceneLate, m_sceneMap.scenes, m_sceneMap.rises, m_sceneMap.ramps, m_sceneMap.bounded,
++        PqToNits(max),
+         plain.scene.present ? "" : " (nothing measured yet: the static metadata)");
+     m_sceneLate = 0;
+   }

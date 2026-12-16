@@ -1,0 +1,462 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:26:32 +0000
+Subject: [PATCH] [Hades][GBM] Dolby Vision menus in Low-Latency and HDMI 1.4b
+ signalling
+
+Dolby Vision for the menus (videoscreen.hadesdvmenus) kept the TV in its
+Dolby Vision mode between videos only where the display is sent the
+Standard signal. A display that takes only Low-Latency, such as a TV
+input in its game mode, or one sent Low-Latency or the older HDMI 1.4b
+signalling by the settings, switched its picture mode at the start and
+at the end of every video, and the setting was not offered for it.
+
+Now the menus go out in the signal that a video would go out in now
+(NativeDVSignal()):
+- Standard and the HDMI 1.4b signalling (the same tunnel, which the TV
+  maps): as before, with the metadata of the GUI;
+- Low-Latency, which the display shows as it is sent: without metadata,
+  the GUI as it is drawn, its white within the peak of the display's
+  Low-Latency target (the one that its Dolby Vision block gives, or the
+  one set by hand), the target that a video in Low-Latency is mapped to.
+  Where that target cannot be used, the menus stay in SDR and kodi.log
+  says why.
+
+An SDR video that goes out with the menus (SDR videos in Dolby Vision
+too) and its expansion to HDR (SDR videos expanded to HDR) work in each
+of these signals; in Low-Latency the expansion goes up to the same peak,
+with no metadata. A video takes the output from the menus, and they take
+it back after it, only in the signal that they hold it in: a video whose
+settings (read again as it starts) choose another signal ends them, goes
+out in its own, and the menus come back in that signal after it. After a
+video in Low-Latency the menus take their own mapping again, as the
+settings say then, not the video's. HDR over the tunnel never carries
+them.
+
+The setting is now offered for any display that takes Dolby Vision, with
+the menus at 3840x2160. The help of "SDR videos expanded to HDR" says
+how it works in Low-Latency.
+
+What changes for users: with the setting on and a display sent
+Low-Latency or the HDMI 1.4b signalling, the TV stays in its Dolby
+Vision mode in the menus and between videos, as it does with Standard.
+The setting is off by default; with it off nothing changes.
+
+How it was checked: tools/regress/dvbridge, stage menus
+(dvmenus_test.cpp: the reasons and the hand-overs in each signal, and a
+model of the output through the menus, videos and changes of signal;
+dvmenus_render_test.c: the GUI alone in Low-Latency, byte for byte, with
+mutants that must fail); tools/regress/kodi-host (dv_move_test.cpp: no
+hand-over into another signal); every changed unit and every unit that
+includes a changed header compiles with the flags of the build.
+---
+ .../resources/strings.po                      |   2 +-
+ .../resource.language.en_gb/strings.po        |   2 +-
+ .../resource.language.es_ar/strings.po        |   4 +-
+ .../resource.language.es_es/strings.po        |   4 +-
+ .../resource.language.es_mx/strings.po        |   4 +-
+ xbmc/windowing/gbm/DVMenus.h                  |  33 ++++--
+ xbmc/windowing/gbm/WinSystemGbm.cpp           |   4 +-
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp | 109 ++++++++++++++----
+ xbmc/windowing/gbm/WinSystemGbmGLESContext.h  |   6 +
+ 9 files changed, 127 insertions(+), 41 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index f87c21505ba3aee209024d6f2afe480a6a85d333..165e6f3ff8dcf49b5c0d8e170fa8af5275321bf6 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -27303,7 +27303,7 @@ msgstr ""
+ #. Hades: help of setting "videoscreen.hadesdvsdrexpand"; the same number in Estuary
+ #: system/settings/settings.xml
+ msgctxt "#60438"
+-msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered', and the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
++msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent; in Dolby Vision Low-Latency, which your TV shows as it is sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: peak and colours set here'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
+ msgstr ""
+ 
+ #. Hades: text of the question that follows turning on "videoscreen.hadesdvmenus"; translated in Estuary (#52196). {0}: seconds
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index 6ffe0f15442a811e2a8c16140539c873d9dca96c..e750bfb31f9853623516525b1e10369a3b1ed978 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -2868,7 +2868,7 @@ msgstr ""
+ #: system/settings/settings.xml
+ #. Setting help of #60437 (core #60438)
+ msgctxt "#60438"
+-msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered', and the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
++msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent; in Dolby Vision Low-Latency, which your TV shows as it is sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: peak and colours set here'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
+ msgstr ""
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index ce52924a0a3988c9e3a1fca31814533360ba305d..269ab6ae6e383b35a386fcb5037ddea394d2e9b6 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -2675,8 +2675,8 @@ msgstr "Videos SDR ampliados a HDR (no es lo más fiel)"
+ #: system/settings/settings.xml
+ #. Setting help of #60437 (core #60438)
+ msgctxt "#60438"
+-msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered', and the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
+-msgstr "Para expertos, y no es lo más fiel: cambia la imagen. Con 'Videos SDR también en Dolby Vision' activado, un video SDR que se reproduce en Dolby Vision con los menús se amplía hacia HDR: sus tonos más claros se suben hacia el pico de tu tele, con la misma curva que 'Más brillante que el máster', y los metadatos le dicen a tu tele el nuevo nivel más brillante del video, para que lo muestre tal como se envía. El blanco del video es el de 'Brillo de la interfaz y los subtítulos en HDR': con 100 cd/m2 o menos no se sube nada, y desde 400 cd/m2 el blanco llega hasta el pico. Altas luces: solo los tonos más brillantes. Altas luces y tonos medios: todos los tonos desde 10 cd/m2, lo que hace más brillante todo el video. Los menús, los controles del reproductor y los subtítulos que se dibujan sobre el video no se suben. Necesita el pico de tu tele: el que declara su bloque Dolby Vision, o el que pongás a mano para el mapeo de contenido v4.0. Desactivado, el valor por defecto: el video en SDR, con el blanco de los menús. Se aplica a partir del siguiente video."
++msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent; in Dolby Vision Low-Latency, which your TV shows as it is sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: peak and colours set here'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
++msgstr "Para expertos, y no es lo más fiel: cambia la imagen. Con 'Videos SDR también en Dolby Vision' activado, un video SDR que se reproduce en Dolby Vision con los menús se amplía hacia HDR: sus tonos más claros se suben hacia el pico de tu tele, con la misma curva que 'Más brillante que el máster'. En Dolby Vision estándar, los metadatos le dicen a tu tele el nuevo nivel más brillante del video, para que lo muestre tal como se envía; en Dolby Vision Low-Latency, que tu tele muestra tal como se envía, el video no pasa del pico que da para Low-Latency. El blanco del video es el de 'Brillo de la interfaz y los subtítulos en HDR': con 100 cd/m2 o menos no se sube nada, y desde 400 cd/m2 el blanco llega hasta el pico. Altas luces: solo los tonos más brillantes. Altas luces y tonos medios: todos los tonos desde 10 cd/m2, lo que hace más brillante todo el video. Los menús, los controles del reproductor y los subtítulos que se dibujan sobre el video no se suben. Necesita el pico de tu tele: en Dolby Vision estándar, el que declara su bloque Dolby Vision, o el que pongás a mano para el mapeo de contenido v4.0; en Low-Latency, el que da para Low-Latency, o el de 'Low-Latency: pico y colores fijados aquí'. Desactivado, el valor por defecto: el video en SDR, con el blanco de los menús. Se aplica a partir del siguiente video."
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Value of the row of Dolby Vision for the menus: an SDR video that goes out in Dolby Vision with them, expanded to HDR (SDR videos expanded to HDR)
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 7445d6fc0db44ce63d1fb505abe36544f3004606..ac56d6e6625d202775a45d704528d1afcf608058 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -2683,8 +2683,8 @@ msgstr "Vídeos SDR ampliados a HDR (no es lo más fiel)"
+ #: system/settings/settings.xml
+ #. Setting help of #60437 (core #60438)
+ msgctxt "#60438"
+-msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered', and the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
+-msgstr "Para expertos, y no es lo más fiel: cambia la imagen. Con 'Vídeos SDR también en Dolby Vision' activado, un vídeo SDR que se reproduce en Dolby Vision con los menús se amplía hacia HDR: sus tonos más claros se suben hacia el pico de tu tele, con la misma curva que 'Más brillante que el máster', y los metadatos le dicen a tu tele el nuevo nivel más brillante del vídeo, para que lo muestre tal como se envía. El blanco del vídeo es el de 'Brillo de la interfaz y los subtítulos en HDR': con 100 cd/m2 o menos no se sube nada, y desde 400 cd/m2 el blanco llega hasta el pico. Altas luces: solo los tonos más brillantes. Altas luces y tonos medios: todos los tonos desde 10 cd/m2, lo que hace más brillante todo el vídeo. Los menús, los controles del reproductor y los subtítulos que se dibujan sobre el vídeo no se suben. Necesita el pico de tu tele: el que declara su bloque Dolby Vision, o el que pongas a mano para el mapeo de contenido v4.0. Desactivado, el valor por defecto: el vídeo en SDR, con el blanco de los menús. Se aplica a partir del siguiente vídeo."
++msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent; in Dolby Vision Low-Latency, which your TV shows as it is sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: peak and colours set here'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
++msgstr "Para expertos, y no es lo más fiel: cambia la imagen. Con 'Vídeos SDR también en Dolby Vision' activado, un vídeo SDR que se reproduce en Dolby Vision con los menús se amplía hacia HDR: sus tonos más claros se suben hacia el pico de tu tele, con la misma curva que 'Más brillante que el máster'. En Dolby Vision estándar, los metadatos le dicen a tu tele el nuevo nivel más brillante del vídeo, para que lo muestre tal como se envía; en Dolby Vision Low-Latency, que tu tele muestra tal como se envía, el vídeo no pasa del pico que da para Low-Latency. El blanco del vídeo es el de 'Brillo de la interfaz y los subtítulos en HDR': con 100 cd/m2 o menos no se sube nada, y desde 400 cd/m2 el blanco llega hasta el pico. Altas luces: solo los tonos más brillantes. Altas luces y tonos medios: todos los tonos desde 10 cd/m2, lo que hace más brillante todo el vídeo. Los menús, los controles del reproductor y los subtítulos que se dibujan sobre el vídeo no se suben. Necesita el pico de tu tele: en Dolby Vision estándar, el que declara su bloque Dolby Vision, o el que pongas a mano para el mapeo de contenido v4.0; en Low-Latency, el que da para Low-Latency, o el de 'Low-Latency: pico y colores fijados aquí'. Desactivado, el valor por defecto: el vídeo en SDR, con el blanco de los menús. Se aplica a partir del siguiente vídeo."
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Value of the row of Dolby Vision for the menus: an SDR video that goes out in Dolby Vision with them, expanded to HDR (SDR videos expanded to HDR)
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index 31f29eb9f339c988c5485199d19ab5e87c22e6b5..ce34e21a2a8ac2cb4f7a3bca55c5d4733d683b43 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -2683,8 +2683,8 @@ msgstr "Videos SDR ampliados a HDR (no es lo más fiel)"
+ #: system/settings/settings.xml
+ #. Setting help of #60437 (core #60438)
+ msgctxt "#60438"
+-msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered', and the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
+-msgstr "Para expertos, y no es lo más fiel: cambia la imagen. Con 'Videos SDR también en Dolby Vision' activado, un video SDR que se reproduce en Dolby Vision con los menús se amplía hacia HDR: sus tonos más claros se suben hacia el pico de tu tele, con la misma curva que 'Más brillante que el máster', y los metadatos le dicen a tu tele el nuevo nivel más brillante del video, para que lo muestre tal como se envía. El blanco del video es el de 'Brillo de la interfaz y los subtítulos en HDR': con 100 cd/m2 o menos no se sube nada, y desde 400 cd/m2 el blanco llega hasta el pico. Altas luces: solo los tonos más brillantes. Altas luces y tonos medios: todos los tonos desde 10 cd/m2, lo que hace más brillante todo el video. Los menús, los controles del reproductor y los subtítulos que se dibujan sobre el video no se suben. Necesita el pico de tu tele: el que declara su bloque Dolby Vision, o el que pongas a mano para el mapeo de contenido v4.0. Desactivado, el valor por defecto: el video en SDR, con el blanco de los menús. Se aplica a partir del siguiente video."
++msgid "For experts, and not the most faithful: it changes the picture. With 'SDR videos in Dolby Vision too' on, an SDR video that plays in Dolby Vision with the menus is expanded towards HDR: its brighter tones are taken up towards your TV's peak, on the same curve as 'Brighter than mastered'. In standard Dolby Vision, the metadata tell your TV the video's new brightest level, so that it shows the video as it is sent; in Dolby Vision Low-Latency, which your TV shows as it is sent, the video goes no higher than the peak it gives for Low-Latency. The video's white is the white of 'GUI and subtitle brightness in HDR': at 100 cd/m2 or below nothing is taken up, and from 400 cd/m2 the white goes all the way to the peak. Highlights: only the brightest tones. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole video brighter. The menus, the player's controls and the subtitles drawn over the video are not taken up. It needs your TV's peak: in standard Dolby Vision, the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0; in Low-Latency, the one it gives for Low-Latency, or the one in 'Low-Latency: peak and colours set here'. Off, the default: the video as SDR, at the white of the menus. Takes effect from the next video."
++msgstr "Para expertos, y no es lo más fiel: cambia la imagen. Con 'Videos SDR también en Dolby Vision' activado, un video SDR que se reproduce en Dolby Vision con los menús se amplía hacia HDR: sus tonos más claros se suben hacia el pico de tu tele, con la misma curva que 'Más brillante que el máster'. En Dolby Vision estándar, los metadatos le dicen a tu tele el nuevo nivel más brillante del video, para que lo muestre tal como se envía; en Dolby Vision Low-Latency, que tu tele muestra tal como se envía, el video no pasa del pico que da para Low-Latency. El blanco del video es el de 'Brillo de la interfaz y los subtítulos en HDR': con 100 cd/m2 o menos no se sube nada, y desde 400 cd/m2 el blanco llega hasta el pico. Altas luces: solo los tonos más brillantes. Altas luces y tonos medios: todos los tonos desde 10 cd/m2, lo que hace más brillante todo el video. Los menús, los controles del reproductor y los subtítulos que se dibujan sobre el video no se suben. Necesita el pico de tu tele: en Dolby Vision estándar, el que declara su bloque Dolby Vision, o el que pongas a mano para el mapeo de contenido v4.0; en Low-Latency, el que da para Low-Latency, o el de 'Low-Latency: pico y colores fijados aquí'. Desactivado, el valor por defecto: el video en SDR, con el blanco de los menús. Se aplica a partir del siguiente video."
+ 
+ #: /xml/DialogPlayerProcessInfo.xml
+ #. Value of the row of Dolby Vision for the menus: an SDR video that goes out in Dolby Vision with them, expanded to HDR (SDR videos expanded to HDR)
+diff --git a/xbmc/windowing/gbm/DVMenus.h b/xbmc/windowing/gbm/DVMenus.h
+index aca4ee59708dbe9c7a19b3833f50828b62a2e63b..6f6bf09e24c23446e2f07b24be3d457cac46fab3 100644
+--- a/xbmc/windowing/gbm/DVMenus.h
++++ b/xbmc/windowing/gbm/DVMenus.h
+@@ -32,6 +32,13 @@ namespace GBM
+  * before its picture, and the menus go out in Dolby Vision again once nothing is left of it. That is two
+  * changes of the TV's picture mode more for each such video: why it is a setting.
+  *
++ * Hades: they go out in the Dolby Vision signal that a video would go out in now (NativeDVSignal()):
++ * Standard, and the HDMI 1.4b signalling (the same tunnel, which the TV maps), with the metadata above;
++ * Low-Latency, which the display shows as it is sent, with none: the GUI as it is drawn, its white within
++ * the peak of the display's Low-Latency target (LowLatencyWhite()). A video, or an SDR video that they
++ * carry, takes the output from them only in the signal that they hold it in; one in another signal (its
++ * settings are read again as it starts) ends them, and they come back in its signal after it.
++ *
+  * An SDR video (no HDR, not 3D, not of BT.2020 primaries) may go out with them as well
+  * (videoscreen.hadesdvsdrvideo, Expert, off by default; CarriesSdr()): Kodi's GLES renderer draws its pictures
+  * under their GUI, into a framebuffer of 10 bits a component, and each frame of the menus converts that as it
+@@ -55,7 +62,7 @@ public:
+     SETTING, //!< the setting is off
+     NATIVE_OFF, //!< native Dolby Vision output is turned off (videoscreen.hadesdvnative)
+     DISABLED, //!< native output is disabled after a failure of a video, until a later video
+-    SIGNAL, //!< the display is sent Low-Latency or the HDMI 1.4b signalling, not the Standard mode
++    SIGNAL, //!< the display is sent Low-Latency, and its Low-Latency target cannot be used for them
+     WINDOW, //!< the menus are not 3840x2160 in an 8-bit surface with OpenGL ES 3
+     DISPLAY, //!< native output is not possible here now (display, output, mode, rate, range)
+     VIDEO, //!< a video or a game plays, or one opens
+@@ -73,7 +80,9 @@ public:
+     bool setting = false;
+     bool nativeOff = false;
+     bool disabled = false;
+-    bool standard = false; //!< the display is sent the Standard mode (not Low-Latency, not HDMI 1.4b)
++    //! the signal that a video would go out in now carries them: Standard, the HDMI 1.4b signalling, or
++    //! Low-Latency with a target that can be used
++    bool signal = false;
+     bool window = false; //!< 3840x2160, an 8-bit surface, OpenGL ES 3
+     bool possible = false; //!< native output is possible in the mode on the output now
+     bool video = false;
+@@ -110,7 +119,7 @@ public:
+       return Why::STEREO;
+     if (!s.window)
+       return Why::WINDOW;
+-    if (!s.standard)
++    if (!s.signal)
+       return Why::SIGNAL;
+     if (!s.possible)
+       return Why::DISPLAY;
+@@ -151,7 +160,9 @@ public:
+   {
+     bool setting = false;
+     bool nativeOff = false;
+-    bool standard = false; //!< the video's output was the Standard mode
++    //! the video's output was in the signal that they go out in now (Low-Latency: with a target that can be
++    //! used for them), not HDR over the tunnel
++    bool signal = false;
+     bool live = false; //!< its transport is on the output
+     bool window = false; //!< 3840x2160 in an 8-bit surface: the video's, which the menus keep
+     //! the mode that Kodi goes back to after the video (or the mode on the output, where none is set)
+@@ -165,7 +176,7 @@ public:
+   //! Whether a native video that ends hands the output back to the menus, instead of restoring it
+   static bool AfterVideo(const After& a, bool waiting)
+   {
+-    return a.setting && !a.nativeOff && a.standard && a.live && a.window && a.modeAfter && !a.asleep &&
++    return a.setting && !a.nativeOff && a.signal && a.live && a.window && a.modeAfter && !a.asleep &&
+            !a.regions && !a.hotplug && !waiting;
+   }
+ 
+@@ -174,9 +185,9 @@ public:
+   struct Sdr
+   {
+     bool open = false; //!< they go out, and videoscreen.hadesdvsdrvideo is on
+-    //! the display is sent the Standard mode for this video, as the settings read when it started say: not
+-    //! Low-Latency nor the HDMI 1.4b signalling, in which the menus never go out (Start())
+-    bool standard = false;
++    //! the video goes out in the signal that they hold the output in, as the settings read when it started say
++    //! (another one ends them: the video goes out on its own)
++    bool signal = false;
+     //! the picture is SDR: no HDR type, neither PQ nor HLG, and it does not ask for Dolby Vision
+     bool sdr = false;
+     //! ... of primaries that Kodi's shaders draw in BT.709 as they are (not BT.2020: such a video goes out as
+@@ -203,7 +214,7 @@ public:
+     return std::max(25, std::min(white, most));
+   }
+   //! Whether a picture may go out with them, as its renderer asks before its output is set up
+-  static bool SdrPicture(const Sdr& v) { return v.open && v.sdr && v.primaries && v.mono && v.standard; }
++  static bool SdrPicture(const Sdr& v) { return v.open && v.sdr && v.primaries && v.mono && v.signal; }
+ 
+   //! Whether they carry an SDR video whose output is set up now (SetVideoOutput()): else they end, as for any
+   //! other video
+@@ -255,8 +266,8 @@ public:
+       case Why::DISABLED:
+         return "native Dolby Vision output is disabled after a failure of a video";
+       case Why::SIGNAL:
+-        return "the display is sent Dolby Vision Low-Latency or the HDMI 1.4b signalling, for which the "
+-               "player maps the picture: only the Standard mode carries the menus";
++        return "the display is sent Dolby Vision Low-Latency, and the peak and primaries of its Low-Latency "
++               "target (the display's, or those set by hand) cannot be used";
+       case Why::WINDOW:
+         return "the menus are not at 3840x2160 (System > Display > Resolution), in an 8-bit window with "
+                "OpenGL ES 3";
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 6ef1f13fb432716698e8b8428fd516293717484b..3c081c815f168b8acab0b1422963205b71b16192 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -8260,7 +8260,9 @@ bool CWinSystemGbm::SupportsDVMenusChoice() const
+ #ifdef HAVE_DVBRIDGE
+   const auto info = DVDisplayInfo();
+   const RESOLUTION_INFO& gui = CDisplaySettings::GetInstance().GetCurrentResolutionInfo();
+-  return info && info->SupportsStandardDolbyVision() && gui.iScreenWidth == 3840 &&
++  // (Hades: any display that takes Dolby Vision: the menus go out in the signal that a video would,
++  // Standard, Low-Latency or the HDMI 1.4b signalling)
++  return info && info->SupportsDolbyVision() && gui.iScreenWidth == 3840 &&
+          gui.iScreenHeight == 2160;
+ #else
+   return false;
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index f7b5da7585ceae06f57df887940fc4852df54a59..79c0008b4f56fe7bec550efcda7e32aca594389f 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -8601,11 +8601,9 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+   // (PresentRender()); a video that begins takes that back
+   m_dvConvertRelease = !picture;
+   // Hades: the menus in Dolby Vision (CDVMenus): a video whose renderer draws natively, in the surface of the
+-  // menus, in the Standard mode that they go out in, takes the output over from them: nothing is restored, and
+-  // the TV keeps its picture mode
+-  if (picture && m_dvMenus && !m_outputHandover.HeldLowLatency() &&
+-      !m_outputHandover.HeldHdmi14b() && !m_outputHandover.HeldHdr10Tunnel() &&
+-      !NativeDVLowLatency() && !NativeDVHdmi14b() &&
++  // menus, in the signal that they go out in (Standard, Low-Latency, the HDMI 1.4b signalling), takes the output
++  // over from them: nothing is restored, and the TV keeps its picture mode
++  if (picture && m_dvMenus && !m_outputHandover.HeldHdr10Tunnel() &&
+       CDVModeMove::HandsOver(m_outputHandover.HoldsOutput(), true, m_dvRendererNative,
+                              VideoOutputKeepsSurface(picture), true, !HeldSignalIsNow()))
+   {
+@@ -8619,7 +8617,7 @@ bool CWinSystemGbmGLESContext::SetVideoOutput(const VideoPicture* picture)
+   {
+     CDVMenus::Sdr v;
+     v.open = SdrInDVMenus(*picture);
+-    v.standard = v.sdr = v.primaries = v.mono = true; // (SdrInDVMenus() asked them)
++    v.signal = v.sdr = v.primaries = v.mono = true; // (SdrInDVMenus() asked them)
+     v.drawn = !m_dvRendererNative;
+     v.surface = v.open && VideoOutputKeepsSurface(picture);
+     if (CDVMenus::CarriesSdr(v))
+@@ -10058,13 +10056,12 @@ bool CWinSystemGbmGLESContext::DVModeMoves(const RESOLUTION_INFO& res)
+   // Hades: the menus in Dolby Vision (CDVMenus), and whether a video opens with this change
+   state.menus = m_dvMenus;
+   state.videoOpens = OutputToldFor(res) != 0;
+-  // Hades: ... and whether that video is SDR, which they carry with the setting for it in the Standard signal
+-  // (CDVMenus::CarriesSdr(); its renderer may still not take it: then their transport ends after the move, in the
+-  // new mode)
++  // Hades: ... and whether that video is SDR, which they carry with the setting for it in the signal that they go
++  // out in (CDVMenus::CarriesSdr(); its renderer may still not take it: then their transport ends after the move,
++  // in the new mode)
+   state.sdrOpens = m_dvMenus &&
+                    OutputToldFor(res) == static_cast<int>(DVBRIDGE::OpenedOutput::ORDINARY) &&
+-                   g_dvStreamSdr && DVMenusSdrSetting() &&
+-                   NativeDVSignal() == DV_DISPLAY::Signal::STANDARD;
++                   g_dvStreamSdr && DVMenusSdrSetting() && HeldSignalIsNow();
+   if (!CDVModeMove::Moves(state))
+     return false;
+   // As HoldModeChange() chooses a mode: selected, and the next commit carries it (a modeset
+@@ -10480,7 +10477,9 @@ CDVMenus::State CWinSystemGbmGLESContext::DVMenusState(bool forStart)
+   s.looked = DVMenusDisplayLooked();
+   s.window = m_nWidth == DVBRIDGE::TRANSPORT_WIDTH && m_nHeight == DVBRIDGE::TRANSPORT_HEIGHT &&
+              GetOutputBitDepth() == 8 && m_renderableType == EGL_OPENGL_ES3_BIT;
+-  s.standard = NativeDVSignal() == DV_DISPLAY::Signal::STANDARD;
++  // Hades: in the signal that a video would go out in now: Standard and the HDMI 1.4b signalling with metadata,
++  // Low-Latency without, where its target can be used for them
++  s.signal = NativeDVSignal() != DV_DISPLAY::Signal::LOW_LATENCY || DVMenusLowLatencyMapping(nullptr);
+   // (asked last, by DVMenusUpdate(): SupportsNativeDVOutput() logs what changes in it)
+   s.possible = true;
+   return s;
+@@ -10733,8 +10732,42 @@ void CWinSystemGbmGLESContext::DVMenusAskKeep()
+         what);
+ }
+ 
++bool CWinSystemGbmGLESContext::DVMenusLowLatencyMapping(dvbridge_hdr10_mapping* mapping,
++                                                        bool* manual) const
++{
++  bool byHand = false;
++  const dvbridge_hdr10_mapping target = DVLowLatencyTarget(DVDolbyVideoBlock(), byHand);
++  const bool usable = target.enabled && dvbridge_hdr10_mapping_valid(&target);
++  if (mapping)
++    *mapping = usable ? target : dvbridge_hdr10_mapping{};
++  if (manual)
++    *manual = usable && byHand;
++  return usable;
++}
++
++bool CWinSystemGbmGLESContext::DVMenusTakeLowLatencyMapping()
++{
++  dvbridge_hdr10_mapping mapping{};
++  bool manual = false;
++  if (!DVMenusLowLatencyMapping(&mapping, &manual))
++    return false;
++  m_dvLowLatencyMapping = mapping;
++  m_dvLowLatencyMappingSet = true;
++  m_dvLowLatencyManual = manual;
++  return !m_outputHandover.HeldLowLatency() || !m_dvBridge ||
++         m_dvBridge->LowLatencyMappingIs(m_dvLowLatencyMapping) ||
++         m_dvBridge->SetLowLatency(&m_dvLowLatencyMapping);
++}
++
+ bool CWinSystemGbmGLESContext::DVMenusBegin()
+ {
++  // Hades: in Low-Latency, the mapping of the menus, which native output starts with (BeginDVBridge()): the
++  // white of their GUI within the display's peak (GuiWhiteForOutput()), and the peak that an SDR video under
++  // them is expanded to (CDVBridgeGLES::PrepareGraphics()); a video that takes the output from them brings its
++  // own (TakeDVLowLatencyMapping())
++  const DV_DISPLAY::Signal signal = NativeDVSignal();
++  if (signal == DV_DISPLAY::Signal::LOW_LATENCY && !DVMenusTakeLowLatencyMapping())
++    return false;
+   if (!BeginDVBridge())
+   {
+     // (a capture made before what failed after it is given back)
+@@ -10754,8 +10787,19 @@ bool CWinSystemGbmGLESContext::DVMenusBegin()
+   // a frame now, which starts the transport
+   if (auto* gui = CServiceBroker::GetGUI())
+     gui->GetWindowManager().MarkDirty();
+-  CLog::Log(LOGINFO, "DVBridge: the menus go out in Dolby Vision from the next frame (Dolby Vision for the "
+-                     "menus is on)");
++  CLog::Log(LOGINFO,
++            "DVBridge: the menus go out in Dolby Vision from the next frame (Dolby Vision for the menus is "
++            "on){}",
++            signal == DV_DISPLAY::Signal::LOW_LATENCY
++                ? StringUtils::Format(", in Low-Latency: without metadata, the GUI as the display shows it, "
++                                      "within the peak of its Low-Latency target ({:.0f} cd/m2{})",
++                                      m_dvLowLatencyMapping.peak,
++                                      m_dvLowLatencyManual ? ", set by hand" : "")
++            : signal == DV_DISPLAY::Signal::HDMI14B ? ", with the HDMI 1.4b signalling"
++                                                    : "");
++  // (Hades: where Low-Latency is sent because the display offers no other form, the user is told once)
++  if (signal == DV_DISPLAY::Signal::LOW_LATENCY)
++    DVLowLatencyOnlyUsed();
+   return true;
+ }
+ 
+@@ -10815,7 +10859,15 @@ bool CWinSystemGbmGLESContext::DVMenusPrepare()
+   const dvbridge_graphics_range& range = m_dvBridge->GraphicsRangeInUse();
+   if (newScene)
+   {
+-    if (range.white)
++    // Hades: (Low-Latency: no metadata; the display shows the GUI as it is sent)
++    if (range.white && m_dvBridge->LowLatency())
++      CLog::Log(LOGINFO,
++                "DVBridge: the menus go out in Dolby Vision Low-Latency with the GUI's white at {:.1f} "
++                "cd/m2 ({} % of 203) and the tone curve {}; no metadata: the display shows them as they "
++                "are sent, within the peak of its Low-Latency target ({:.0f} cd/m2)",
++                2.03 * white, white, CGuiCompositeShaderGLES::CurveName(m_compositeShader->GetGamma()),
++                m_dvBridge->LowLatencyPeak());
++    else if (range.white)
+       CLog::Log(LOGINFO,
+                 "DVBridge: the menus go out in Dolby Vision with the GUI's white at {:.1f} cd/m2 "
+                 "({} % of 203) and the tone curve {}; metadata: the source display {} to {} and "
+@@ -10829,10 +10881,14 @@ bool CWinSystemGbmGLESContext::DVMenusPrepare()
+                 "DVBridge: the SDR video under the menus is expanded to HDR (SDR videos expanded to HDR, "
+                 "{}, not the most faithful): its white, {:.1f} cd/m2, goes to {:.1f} cd/m2 and its luma "
+                 "above {:.1f} cd/m2 goes up on the curve of brighter than mastered (12-bit PQ codes {}, {}, "
+-                "{}); the GUI over it is not; the metadata above describe that picture",
++                "{}); the GUI over it is not; {}",
+                 expand == DVBRIDGE_BRIGHTER_MIDTONES ? "highlights and mid-tones" : "highlights",
+                 UTILS::PqLevelToNits(range.white), UTILS::PqLevelToNits(range.top),
+-                UTILS::PqLevelToNits(range.knee), range.knee, range.white, range.top);
++                UTILS::PqLevelToNits(range.knee), range.knee, range.white, range.top,
++                m_dvBridge->LowLatency()
++                    ? "in Low-Latency, its top within the peak of the display's Low-Latency target, "
++                      "which shows it as it is sent"
++                    : "the metadata above describe that picture");
+     else if (expand)
+       CLog::Log(LOGINFO,
+                 "DVBridge: the SDR video under the menus is not expanded to HDR (SDR videos expanded to "
+@@ -10937,8 +10993,10 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+   a.nativeOff = s.nativeOff;
+   a.asleep = s.asleep;
+   a.regions = s.regions;
+-  a.standard = !m_outputHandover.HeldLowLatency() && !m_outputHandover.HeldHdmi14b() &&
+-               !m_outputHandover.HeldHdr10Tunnel();
++  // Hades: in the signal of the video, where it is the one that the menus go out in now (Low-Latency: with a
++  // target that can be used for them)
++  a.signal = !m_outputHandover.HeldHdr10Tunnel() && HeldSignalIsNow() &&
++             (!m_outputHandover.HeldLowLatency() || DVMenusLowLatencyMapping(nullptr));
+   a.live = m_outputHandover.TransportOn() && m_dvSignalling;
+   a.window = m_nWidth == DVBRIDGE::TRANSPORT_WIDTH && m_nHeight == DVBRIDGE::TRANSPORT_HEIGHT &&
+              m_renderableType == EGL_OPENGL_ES3_BIT && !s.stereo;
+@@ -10954,6 +11012,14 @@ bool CWinSystemGbmGLESContext::DVMenusAfterVideo()
+                          .count();
+   if (!CDVMenus::AfterVideo(a, m_dvMenusPolicy.Waiting(nowMs)))
+     return false;
++  // Hades: in Low-Latency, their own mapping again, as DVMenusBegin() takes it, not the video's: the peak that
++  // their GUI's white and an SDR video under them go up to, as the settings say now
++  if (m_outputHandover.HeldLowLatency() && !DVMenusTakeLowLatencyMapping())
++  {
++    CLog::Log(LOGWARNING, "DVBridge: the video ended; the menus do not go on in Dolby Vision Low-Latency: "
++                          "the bridge did not take their Low-Latency mapping");
++    return false;
++  }
+   // What ends with the video's native output, as EndDVBridge() ends it; the transport stays for the menus
+   m_dvEndDeferred = false;
+   m_dvHandOver = false;
+@@ -11021,8 +11087,9 @@ bool CWinSystemGbmGLESContext::SdrInDVMenus(const VideoPicture& picture) const
+   CDVMenus::Sdr v;
+   v.open = m_dvMenusSdrOpen;
+   // (the signal for this video: the settings of Low-Latency and of the HDMI 1.4b signalling are read again when a
+-  // video starts, DVNewVideo(); where they choose one of them, the video ends the menus and goes out in SDR)
+-  v.standard = NativeDVSignal() == DV_DISPLAY::Signal::STANDARD;
++  // video starts, DVNewVideo(); where they choose another one than the menus hold the output in, the video ends
++  // the menus and goes out in SDR)
++  v.signal = HeldSignalIsNow();
+   v.sdr = picture.hdrType == StreamHdrType::HDR_TYPE_NONE &&
+           picture.color_transfer != AVCOL_TRC_SMPTE2084 &&
+           picture.color_transfer != AVCOL_TRC_ARIB_STD_B67 && !DVBridgeRequested(&picture);
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+index 070daa663305462a5103c116a4e57aa328aae291..b6398afd42f74e594ab170a834760f8c495604ff 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.h
+@@ -1517,6 +1517,12 @@ private:
+   void DVMenusAskKeep();
+   void DVMenusUpdate();
+   CDVMenus::State DVMenusState(bool forStart);
++  //! Hades: the mapping of Low-Latency for the menus: the display's target (DVLowLatencyTarget()), with the
++  //! source of the signal (BT.2020, which the GUI's BT.709 is within); false where it cannot be used
++  bool DVMenusLowLatencyMapping(dvbridge_hdr10_mapping* mapping, bool* manual = nullptr) const;
++  //! Hades: ... taken for them (DVMenusBegin(), DVMenusAfterVideo()), and given to the bridge where native output
++  //! holds the output in Low-Latency with another one (that of the video before them); false where it cannot be
++  bool DVMenusTakeLowLatencyMapping();
+   bool DVMenusBegin();
+   void DVMenusEnd(const char* why, bool failed);
+   void DVMenusStop(const char* why) override;

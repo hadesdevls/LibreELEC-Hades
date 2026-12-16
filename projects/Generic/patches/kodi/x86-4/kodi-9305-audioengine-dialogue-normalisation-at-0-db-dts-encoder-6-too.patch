@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:26:57 +0000
+Subject: [PATCH] [Hades][AudioEngine] Dialogue normalisation at 0 dB: DTS
+ encoder 6 too
+
+With the setting on, a passed-through DTS core of VERNUM 6 was left as
+it came: its DIALNORM gives -(16 + DIALNORM) dB, and no value of that
+field says 0 dB. In ETSI TS 102 114 V1.6.1 the gain is carried by VERNUM
+and DIALNORM together (5.4.2, table 5-20), VERNUM 0 to 6 are revisions
+compatible with the document and 7 the current one (table 5-16), and the
+document reads VERNUM for nothing but this gain. A core of VERNUM 6 now
+goes out as VERNUM 7 with DIALNORM 0, a gain of 0 dB, which decodes as
+before but for the gain; no CRC covers either field (HCRC "shall not be
+applied"), and a core with a header CRC or with the dialogue
+normalisation in its Rev2 auxiliary data chunk is still left as it came.
+The log says the version that was sent. pannal's Kodi for CoreELEC does
+the same (7381e9b50e83).
+
+A core of another VERNUM has a gain of 0 dB by the document; the log now
+says that.
+---
+ .../AudioEngine/Utils/DialnormOverride.h      | 50 +++++++++++--------
+ 1 file changed, 29 insertions(+), 21 deletions(-)
+
+diff --git a/xbmc/cores/AudioEngine/Utils/DialnormOverride.h b/xbmc/cores/AudioEngine/Utils/DialnormOverride.h
+index 0a56f5ef3a4e4244e2814685ec87fc48cdc3a2a5..b4b005afaf3e5da3271bd5dbef93aa800d5f517c 100644
+--- a/xbmc/cores/AudioEngine/Utils/DialnormOverride.h
++++ b/xbmc/cores/AudioEngine/Utils/DialnormOverride.h
+@@ -28,14 +28,18 @@
+ //   ac3_parser.c), or that carries object audio metadata (OAMD, AudioPresentation.h): its objects
+ //   come with metadata that changing the frame could break. The player also tells it when its
+ //   demuxer says the profile is Atmos (CDialnormOverride::SetAtmos()).
+-// - DTS core (16-bit big-endian words, sync 0x7FFE8001): DIALNORM to 0 when VERNUM is 7, which is
+-//   a dialogue normalisation gain of 0 dB (ETSI TS 102 114 V1.6.1, 5.4.2, table 5-20). No CRC
+-//   protects it: the header CRC (HCRC) "shall not be applied" (5.4.2), and a frame that has one
+-//   (CPF = 1) is still left as it came. Not rewritten: VERNUM 6 (its DIALNORM says -16 dB at
+-//   least: 0 dB would need another version number), other VERNUM (the field means nothing there),
+-//   and a frame whose Rev2 auxiliary data chunk carries the dialogue normalisation (5.8.3: it takes
+-//   priority, and it has its own CRC). Nothing of DTS-HD's extension substream is touched: its
+-//   headers, CRCs and lossless data stay byte for byte as they came.
++// - DTS core (16-bit big-endian words, sync 0x7FFE8001): the dialogue normalisation gain is
++//   carried by VERNUM and DIALNORM together (ETSI TS 102 114 V1.6.1, 5.4.2, table 5-20): with
++//   VERNUM 7, -DIALNORM dB; with VERNUM 6, -(16 + DIALNORM) dB. Both are written as VERNUM 7 and
++//   DIALNORM 0, a gain of 0 dB. VERNUM says nothing else to a decoder: 0 to 6 are revisions
++//   compatible with the document and 7 the current one (table 5-16), and the document reads it
++//   nowhere but for this gain, so a frame of VERNUM 6 decodes as before but for the gain (as
++//   pannal's Kodi for CoreELEC does it). No CRC protects them: the header CRC (HCRC) "shall not be
++//   applied" (5.4.2), and a frame that has one (CPF = 1) is still left as it came. Not rewritten:
++//   other VERNUM (their gain is 0 dB: the field is not specified there), and a frame whose Rev2
++//   auxiliary data chunk carries the dialogue normalisation (5.8.3: it takes priority, and it has
++//   its own CRC). Nothing of DTS-HD's extension substream is touched: its headers, CRCs and
++//   lossless data stay byte for byte as they came.
+ // - TrueHD: nothing. Its dialogue norm (16ch_dialogue_norm) has no public description.
+ //
+ // Every frame that is rewritten is checked again afterwards (its CRCs, read the way a decoder
+@@ -72,8 +76,7 @@ enum class Skip
+   DTS_FORM, //!< DTS that is not a core frame of 16-bit big-endian words (14-bit, little-endian,
+   //!< or DTS-HD without a core)
+   DTS_HEADER_CRC, //!< DTS core with a header CRC (CPF = 1)
+-  DTS_VERSION_6, //!< DTS core with VERNUM 6: its field cannot say 0 dB
+-  DTS_NO_DIALNORM, //!< DTS core with a VERNUM other than 6 and 7: the field says nothing
++  DTS_NO_DIALNORM, //!< DTS core with a VERNUM other than 6 and 7: no gain (0 dB) to rewrite
+   DTS_REV2AUX, //!< DTS core whose dialogue normalisation is in its Rev2 auxiliary data chunk
+   CHECK_FAILED, //!< the rewritten frame did not check: its original bytes are back
+ };
+@@ -89,6 +92,7 @@ struct SResult
+   bool reservedCode = false; //!< AC-3/E-AC-3 dialnorm code 0
+   int dialogueLevel = 0; //!< AC-3/E-AC-3: the dialogue level the stream gave, in dB (-1 to -31)
+   int syncframes = 0; //!< syncframes rewritten
++  bool dtsVersion6 = false; //!< DTS: a core of VERNUM 6, written as VERNUM 7 with DIALNORM 0
+ };
+ 
+ namespace DETAIL
+@@ -554,29 +558,33 @@ private:
+     }
+     if (core.headerCrc)
+       result.skip = Skip::DTS_HEADER_CRC;
+-    else if (core.vernum == 6)
+-      result.skip = Skip::DTS_VERSION_6;
+-    else if (core.vernum != 7)
++    else if (core.vernum != 6 && core.vernum != 7)
+       result.skip = Skip::DTS_NO_DIALNORM;
+     else if (core.rev2auxDialnorm)
+       result.skip = Skip::DTS_REV2AUX;
+     if (result.skip != Skip::NONE)
+       return result;
+-    result.attenuation = static_cast<int>(core.dialnorm);
+-    if (core.dialnorm == 0)
++    // the gain of table 5-20: -DIALNORM dB with VERNUM 7, -(16 + DIALNORM) dB with VERNUM 6
++    const bool version6 = core.vernum == 6;
++    result.attenuation = static_cast<int>(core.dialnorm) + (version6 ? 16 : 0);
++    if (result.attenuation == 0)
+       return result; // already 0 dB
+-    const uint8_t before = data[DETAIL::DTS_DIALNORM_BIT / 8];
++    const uint8_t vernumBefore = data[DETAIL::DTS_VERNUM_BIT / 8];
++    const uint8_t dialnormBefore = data[DETAIL::DTS_DIALNORM_BIT / 8];
++    DETAIL::WriteBits(data, DETAIL::DTS_VERNUM_BIT, 4, 7);
+     DETAIL::WriteBits(data, DETAIL::DTS_DIALNORM_BIT, 4, 0);
+     const DETAIL::SDTSCore again = DETAIL::ReadDTSCore(data, size);
+     if (again.bytes != core.bytes || again.vernum != 7 || again.dialnorm != 0 || again.headerCrc ||
+         again.rev2auxDialnorm)
+     {
+-      data[DETAIL::DTS_DIALNORM_BIT / 8] = before;
++      data[DETAIL::DTS_VERNUM_BIT / 8] = vernumBefore;
++      data[DETAIL::DTS_DIALNORM_BIT / 8] = dialnormBefore;
+       result.skip = Skip::CHECK_FAILED;
+       return result;
+     }
+     result.changed = true;
+     result.syncframes = 1;
++    result.dtsVersion6 = version6;
+     return result;
+   }
+ 
+@@ -620,10 +628,8 @@ inline std::string SkipReason(Skip skip)
+       return "it is DTS in 14-bit or little-endian words, or DTS-HD without a core";
+     case Skip::DTS_HEADER_CRC:
+       return "its core frames have a header CRC";
+-    case Skip::DTS_VERSION_6:
+-      return "its encoder version (VERNUM 6) cannot say 0 dB in that field (-16 dB at least)";
+     case Skip::DTS_NO_DIALNORM:
+-      return "its encoder version gives the field no meaning";
++      return "its encoder version (VERNUM) carries no dialogue normalisation: a gain of 0 dB";
+     case Skip::DTS_REV2AUX:
+       return "it carries its dialogue normalisation in a Rev2 auxiliary data chunk, which has its "
+              "own CRC";
+@@ -709,7 +715,9 @@ public:
+     // AC-3 and E-AC-3 below full scale in dBFS (as the player information says them)
+     if (r.codec == Codec::DTS)
+       return std::string(CodecName(r.codec)) + " passed through: dialogue normalisation gain -" +
+-             std::to_string(r.attenuation) + " dB, sent as 0 dB";
++             std::to_string(r.attenuation) + " dB, sent as 0 dB" +
++             (r.dtsVersion6 ? " (its encoder version 6, whose gain is -16 dB at least, sent as 7)"
++                            : "");
+     const std::string level = r.reservedCode
+                                   ? std::string("in the reserved code 0 (reproduced as -31 dBFS)")
+                                   : std::to_string(r.dialogueLevel) +

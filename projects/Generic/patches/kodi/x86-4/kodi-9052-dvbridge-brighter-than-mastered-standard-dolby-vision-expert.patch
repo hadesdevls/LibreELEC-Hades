@@ -1,0 +1,1654 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:26:27 +0000
+Subject: [PATCH] [Hades][DVBridge] Brighter than mastered, standard Dolby
+ Vision (Expert)
+
+In standard (TV-led) Dolby Vision the TV maps every scene with the
+metadata of the video: a scene mastered below the TV's peak is shown as
+it was mastered, as dim on a bright TV as on the mastering display.
+"Brighter than mastered" exists for the outputs that Kodi maps itself;
+standard output had nothing like it.
+
+A new Expert setting, "Brighter than mastered, standard Dolby Vision
+(not the most faithful)" (videoscreen.hadesdvbrighter, off by default;
+Highlights, or Highlights and mid-tones), takes such a scene up on the
+curve of "Brighter than mastered", and tells the TV so:
+
+- The pixels: the 12-bit luma code of every pixel of the video, before
+  the black is lifted and before the metadata bit, in the three
+  transports (the source's representation, the converted one and the
+  direct way), on the curve of its scene. Up to a knee (halfway between
+  the scene's average and its brightest, or 10 cd/m2 with the mid-tones)
+  nothing moves; from the knee on, the codes rise on a parabola that
+  takes the scene's brightest S to T = S + s (P - S) cd/m2, P the
+  display's peak (its Dolby Vision block, or the peak set by hand) and s
+  the smoothstep of S from 100 to 400 cd/m2. The chroma codes stay.
+- The metadata, coherent with those pixels: the level 1 block sent is
+  the scene's (its level 3 offsets folded in, SMPTE ST 2094-10:2021
+  6.1.9) on the same curve, with T as its maximum; level 3 goes with no
+  offsets; the trims of the video (levels 2, 8 and 10), made for the
+  scene as mastered, are left out. The black step still sends its own
+  level 2 block.
+- Only a scene above 100 cd/m2 and below the display's peak, whose curve
+  moves its codes by 2 or more: a night or a dark room stays as it is.
+  T is never above the maximum of the display the video was mastered on
+  (source_max_PQ, as the header sends it): the TV is never told of a
+  scene brighter than its master. The knee and T are computed by one
+  function (dvbridge_brighter_curve_of()), for every transport.
+  Never the menus' Dolby Vision, nor a display whose peak is not known,
+  nor Low-Latency, whose picture is mapped to the display already: there
+  neither the pixels nor the metadata that the serializer makes change,
+  and nothing says that a scene was taken up.
+- kodi.log says, with the metadata blocks of the first frame of each
+  video, from what to what its scene was taken up and the blocks of
+  trims left out for it, or why it was not. The player information has a
+  row "Brighter (scene / sent)" with S and T in cd/m2 for the scene
+  shown, in place of its row of the trims (its row of the blocks not
+  sent names them).
+
+What changes for users: nothing while the setting is off, its default.
+With it on, in standard Dolby Vision, a bright scene of a video mastered
+below the TV's peak is shown brighter, up to that peak. It is not the
+most faithful picture: the scene is no longer as mastered, the trims of
+the colourist are not used, and the GUI drawn over the video rises with
+it. The setting is reset with the other Hades settings.
+
+How it was checked: tools/regress/dvbridge, stage serializer (the level
+1 block sent against the curve written again from its definition, the
+trims left out, level 3, the cap at the source display, the cases left
+as they are and why, every code of the curve of the pixels), stage
+brighter (the pixels of every transport read back from the frame and
+checked against the curve of its own metadata, both ways; in
+Low-Latency, set before and after it, the bytes of the setting off and
+no scene said to be taken up), stage blacklift, with mutants that must
+fail; tools/regress/playerinfo; every changed unit and every unit that
+includes a changed header compiles with the flags of the build.
+---
+ .../resources/strings.po                      |  12 ++
+ .../resource.language.en_gb/strings.po        |  24 +++
+ .../resource.language.es_ar/strings.po        |  24 +++
+ .../resource.language.es_es/strings.po        |  24 +++
+ .../resource.language.es_mx/strings.po        |  24 +++
+ .../xml/DialogPlayerProcessInfo.xml           |  14 +-
+ system/hades/DialogHadesPlayerInfo.xml        |  45 +++++-
+ system/settings/settings.xml                  |  23 +++
+ tools/dvbridge/dvbridge_core.c                |  28 ++++
+ tools/dvbridge/dvbridge_core.h                |  20 +++
+ tools/dvbridge/dvbridge_gl_pack.c             |  33 ++--
+ tools/dvbridge/dvbridge_gl_pack.h             | 102 +++++++++++++
+ tools/dvbridge/dvbridge_metadata.h            | 142 +++++++++++++++++-
+ tools/dvbridge/dvbridge_render.c              | 113 +++++++++++++-
+ tools/dvbridge/dvbridge_render.h              |  10 ++
+ tools/dvbridge/dvbridge_source.c              |  49 ++++--
+ tools/dvbridge/dvbridge_source.h              |   7 +
+ tools/dvbridge/pack_gles300.frag              |  19 +++
+ .../VideoRenderers/DVBridgeGLES.cpp           |  32 ++++
+ .../VideoPlayer/VideoRenderers/DVBridgeGLES.h |   8 +
+ xbmc/settings/DisplaySettings.cpp             |   1 +
+ xbmc/settings/PictureDefaults.h               |   1 +
+ xbmc/settings/Settings.h                      |   2 +
+ .../dialogs/GUIDialogSettingsBase.cpp         |   5 +-
+ xbmc/windowing/gbm/DVEngineSettings.h         |   9 ++
+ .../windowing/gbm/WinSystemGbmGLESContext.cpp |  15 +-
+ 26 files changed, 747 insertions(+), 39 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 3168f1bb3cb7b35e1a61abd05adc9aeff2774e0d..cf84ae9da72ea976dd5d78436d871d21fa38dc6e 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -27282,6 +27282,18 @@ msgctxt "#60431"
+ msgid "With 'Dolby Vision for the menus' on, an SDR video (not 3D, not in BT.2020 colours) plays in Dolby Vision as well, as the menus do: the TV does not switch its picture mode when the video starts or ends, and the brightness does not change when you open the menus over it. The video is converted as the menus are, its white at the white of 'GUI and subtitle brightness in HDR', so it looks as bright as the menus; the TV shows it in its Dolby Vision picture mode, which may look different from its SDR one. The upscalers of Player > Videos and the 3D LUT of the display are not used for such a video, and the change of refresh rate that Kodi makes for it stays as it is. Where the mode that Kodi chooses for the video cannot carry Dolby Vision, the video plays in SDR, as before. Off: an SDR video plays in SDR, as before. Expert setting, off by default."
+ msgstr ""
+ 
++#. Hades: label of setting "videoscreen.hadesdvbrighter"; the same number in Estuary
++#: system/settings/settings.xml
++msgctxt "#60433"
++msgid "Brighter than mastered, standard Dolby Vision (not the most faithful)"
++msgstr ""
++
++#. Hades: help of setting "videoscreen.hadesdvbrighter"; the same number in Estuary
++#: system/settings/settings.xml
++msgctxt "#60434"
++msgid "For experts, and not the most faithful: it changes the picture. With Dolby Vision that your TV maps itself (standard, not Low-Latency): a scene whose brightest part is below your TV's peak is taken up towards that peak in the picture that is sent, and the metadata tell your TV the scene's new brightest part, so that it shows the scene as it is sent. The same curve as 'Brighter than mastered': a scene whose brightest part is under 100 cd/m2, such as a night or a dark room, is left as it is; brighter scenes are taken up more and more, and from 400 cd/m2 all the way to the peak. Highlights: only the tones from halfway between the scene's average and its brightest part. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole scene brighter. While a scene is taken up, the trims that the colourist made for other displays are not sent, as they were made for the scene as mastered (the player information says so). It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. A scene is never taken above the peak of the display it was mastered on. Black, the darkest tones and scenes brighter than your TV are sent as without it; what is drawn over a video, such as the player's controls, is taken up with it. For Low-Latency, use 'Brighter than mastered'. Off, the default: as mastered. Takes effect from the next video."
++msgstr ""
++
+ #. Hades: text of the question that follows turning on "videoscreen.hadesdvmenus"; translated in Estuary (#52196). {0}: seconds
+ #: xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+ msgctxt "#60992"
+diff --git a/addons/skin.estuary/language/resource.language.en_gb/strings.po b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+index b38f65891f706cb85a7039936aff3ab004051ad3..643aeebe795f893a93828300cc53e8ad1ecfa41e 100644
+--- a/addons/skin.estuary/language/resource.language.en_gb/strings.po
++++ b/addons/skin.estuary/language/resource.language.en_gb/strings.po
+@@ -2835,6 +2835,30 @@ msgctxt "#60432"
+ msgid "Yes: SDR video in Dolby Vision too"
+ msgstr ""
+ 
++#: system/settings/settings.xml
++#. Setting label (core #60433)
++msgctxt "#60433"
++msgid "Brighter than mastered, standard Dolby Vision (not the most faithful)"
++msgstr ""
++
++#: system/settings/settings.xml
++#. Setting help of #60433 (core #60434)
++msgctxt "#60434"
++msgid "For experts, and not the most faithful: it changes the picture. With Dolby Vision that your TV maps itself (standard, not Low-Latency): a scene whose brightest part is below your TV's peak is taken up towards that peak in the picture that is sent, and the metadata tell your TV the scene's new brightest part, so that it shows the scene as it is sent. The same curve as 'Brighter than mastered': a scene whose brightest part is under 100 cd/m2, such as a night or a dark room, is left as it is; brighter scenes are taken up more and more, and from 400 cd/m2 all the way to the peak. Highlights: only the tones from halfway between the scene's average and its brightest part. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole scene brighter. While a scene is taken up, the trims that the colourist made for other displays are not sent, as they were made for the scene as mastered (the player information says so). It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. A scene is never taken above the peak of the display it was mastered on. Black, the darkest tones and scenes brighter than your TV are sent as without it; what is drawn over a video, such as the player's controls, is taken up with it. For Low-Latency, use 'Brighter than mastered'. Off, the default: as mastered. Takes effect from the next video."
++msgstr ""
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvbrighter away from Off
++msgctxt "#60435"
++msgid "brighter in standard Dolby Vision"
++msgstr ""
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Hades, row on the Dolby Vision page of the player information: the scene taken up by the setting #60433, its brightest as mastered and the level 1 maximum sent in its place, in cd/m2
++msgctxt "#60436"
++msgid "Brighter (scene / sent)"
++msgstr ""
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/language/resource.language.es_ar/strings.po b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+index 334273e54759f031cc8b529e40457d61b61d056b..51ef95290010ddd070dde4149f80f264ae9fb675 100644
+--- a/addons/skin.estuary/language/resource.language.es_ar/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_ar/strings.po
+@@ -2642,6 +2642,30 @@ msgctxt "#60432"
+ msgid "Yes: SDR video in Dolby Vision too"
+ msgstr "Sí: video SDR también en Dolby Vision"
+ 
++#: system/settings/settings.xml
++#. Setting label (core #60433)
++msgctxt "#60433"
++msgid "Brighter than mastered, standard Dolby Vision (not the most faithful)"
++msgstr "Más brillante que el máster, Dolby Vision estándar (no es lo más fiel)"
++
++#: system/settings/settings.xml
++#. Setting help of #60433 (core #60434)
++msgctxt "#60434"
++msgid "For experts, and not the most faithful: it changes the picture. With Dolby Vision that your TV maps itself (standard, not Low-Latency): a scene whose brightest part is below your TV's peak is taken up towards that peak in the picture that is sent, and the metadata tell your TV the scene's new brightest part, so that it shows the scene as it is sent. The same curve as 'Brighter than mastered': a scene whose brightest part is under 100 cd/m2, such as a night or a dark room, is left as it is; brighter scenes are taken up more and more, and from 400 cd/m2 all the way to the peak. Highlights: only the tones from halfway between the scene's average and its brightest part. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole scene brighter. While a scene is taken up, the trims that the colourist made for other displays are not sent, as they were made for the scene as mastered (the player information says so). It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. A scene is never taken above the peak of the display it was mastered on. Black, the darkest tones and scenes brighter than your TV are sent as without it; what is drawn over a video, such as the player's controls, is taken up with it. For Low-Latency, use 'Brighter than mastered'. Off, the default: as mastered. Takes effect from the next video."
++msgstr "Para expertos, y no es lo más fiel: cambia la imagen. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): una escena cuya parte más brillante queda por debajo del pico de tu tele se sube hacia ese pico en la imagen que se envía, y los metadatos le dicen a tu tele la nueva parte más brillante de la escena, para que la muestre tal como se envía. La misma curva que 'Más brillante que el máster': una escena cuya parte más brillante no llega a 100 cd/m2, como una noche o un cuarto oscuro, queda como está; las más brillantes se suben cada vez más, y desde 400 cd/m2 hasta el pico. Altas luces: solo los tonos desde la mitad entre la media de la escena y su parte más brillante. Altas luces y tonos medios: todos los tonos desde 10 cd/m2, lo que aclara toda la escena. Mientras una escena se sube, no se envían los trims que el colorista hizo para otras pantallas, porque se hicieron para la escena como se masterizó (lo dice la información del reproductor). Necesita el pico de tu tele: el que declara su bloque Dolby Vision, o el que pongás a mano para el mapeo de contenido v4.0. Una escena nunca se sube por encima del pico de la pantalla en la que se masterizó. El negro, los tonos más oscuros y las escenas más brillantes que tu tele se envían como sin esta opción; lo que se dibuja sobre un video, como los controles del reproductor, se sube con él. Para Low-Latency, usá 'Más brillante que el máster'. Apagado, lo predeterminado: como se masterizó. Se aplica desde el siguiente video."
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvbrighter away from Off
++msgctxt "#60435"
++msgid "brighter in standard Dolby Vision"
++msgstr "más brillante en Dolby Vision estándar"
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Hades, row on the Dolby Vision page of the player information: the scene taken up by the setting #60433, its brightest as mastered and the level 1 maximum sent in its place, in cd/m2
++msgctxt "#60436"
++msgid "Brighter (scene / sent)"
++msgstr "Más brillo (escena / envío)"
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/language/resource.language.es_es/strings.po b/addons/skin.estuary/language/resource.language.es_es/strings.po
+index 16c8e467327b452994426c2ee531cbca44821184..7597b4f293ac7faf661c1bbc1a5085da79a43cd2 100644
+--- a/addons/skin.estuary/language/resource.language.es_es/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_es/strings.po
+@@ -2650,6 +2650,30 @@ msgctxt "#60432"
+ msgid "Yes: SDR video in Dolby Vision too"
+ msgstr "Sí: vídeo SDR también en Dolby Vision"
+ 
++#: system/settings/settings.xml
++#. Setting label (core #60433)
++msgctxt "#60433"
++msgid "Brighter than mastered, standard Dolby Vision (not the most faithful)"
++msgstr "Más brillante que el máster, Dolby Vision estándar (no es lo más fiel)"
++
++#: system/settings/settings.xml
++#. Setting help of #60433 (core #60434)
++msgctxt "#60434"
++msgid "For experts, and not the most faithful: it changes the picture. With Dolby Vision that your TV maps itself (standard, not Low-Latency): a scene whose brightest part is below your TV's peak is taken up towards that peak in the picture that is sent, and the metadata tell your TV the scene's new brightest part, so that it shows the scene as it is sent. The same curve as 'Brighter than mastered': a scene whose brightest part is under 100 cd/m2, such as a night or a dark room, is left as it is; brighter scenes are taken up more and more, and from 400 cd/m2 all the way to the peak. Highlights: only the tones from halfway between the scene's average and its brightest part. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole scene brighter. While a scene is taken up, the trims that the colourist made for other displays are not sent, as they were made for the scene as mastered (the player information says so). It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. A scene is never taken above the peak of the display it was mastered on. Black, the darkest tones and scenes brighter than your TV are sent as without it; what is drawn over a video, such as the player's controls, is taken up with it. For Low-Latency, use 'Brighter than mastered'. Off, the default: as mastered. Takes effect from the next video."
++msgstr "Para expertos, y no es lo más fiel: cambia la imagen. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): una escena cuya parte más brillante queda por debajo del pico de tu tele se sube hacia ese pico en la imagen que se envía, y los metadatos le dicen a tu tele la nueva parte más brillante de la escena, para que la muestre tal como se envía. La misma curva que 'Más brillante que el máster': una escena cuya parte más brillante no llega a 100 cd/m2, como una noche o un cuarto oscuro, queda como está; las más brillantes se suben cada vez más, y desde 400 cd/m2 hasta el pico. Altas luces: solo los tonos desde la mitad entre la media de la escena y su parte más brillante. Altas luces y tonos medios: todos los tonos desde 10 cd/m2, lo que aclara toda la escena. Mientras una escena se sube, no se envían los trims que el colorista hizo para otras pantallas, porque se hicieron para la escena como se masterizó (lo dice la información del reproductor). Necesita el pico de tu tele: el que declara su bloque Dolby Vision, o el que pongas a mano para el mapeo de contenido v4.0. Una escena nunca se sube por encima del pico de la pantalla en la que se masterizó. El negro, los tonos más oscuros y las escenas más brillantes que tu tele se envían como sin esta opción; lo que se dibuja sobre un vídeo, como los controles del reproductor, se sube con él. Para Low-Latency, usa 'Más brillante que el máster'. Apagado, lo predeterminado: como se masterizó. Se aplica desde el siguiente vídeo."
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvbrighter away from Off
++msgctxt "#60435"
++msgid "brighter in standard Dolby Vision"
++msgstr "más brillante en Dolby Vision estándar"
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Hades, row on the Dolby Vision page of the player information: the scene taken up by the setting #60433, its brightest as mastered and the level 1 maximum sent in its place, in cd/m2
++msgctxt "#60436"
++msgid "Brighter (scene / sent)"
++msgstr "Más brillo (escena / envío)"
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/language/resource.language.es_mx/strings.po b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+index b0b8f9e5551689870882f2c925aaf1a9f61a4049..13b456bd7a7dbbe81b8a63e67dad43a7f8a34cd9 100644
+--- a/addons/skin.estuary/language/resource.language.es_mx/strings.po
++++ b/addons/skin.estuary/language/resource.language.es_mx/strings.po
+@@ -2650,6 +2650,30 @@ msgctxt "#60432"
+ msgid "Yes: SDR video in Dolby Vision too"
+ msgstr "Sí: video SDR también en Dolby Vision"
+ 
++#: system/settings/settings.xml
++#. Setting label (core #60433)
++msgctxt "#60433"
++msgid "Brighter than mastered, standard Dolby Vision (not the most faithful)"
++msgstr "Más brillante que el máster, Dolby Vision estándar (no es lo más fiel)"
++
++#: system/settings/settings.xml
++#. Setting help of #60433 (core #60434)
++msgctxt "#60434"
++msgid "For experts, and not the most faithful: it changes the picture. With Dolby Vision that your TV maps itself (standard, not Low-Latency): a scene whose brightest part is below your TV's peak is taken up towards that peak in the picture that is sent, and the metadata tell your TV the scene's new brightest part, so that it shows the scene as it is sent. The same curve as 'Brighter than mastered': a scene whose brightest part is under 100 cd/m2, such as a night or a dark room, is left as it is; brighter scenes are taken up more and more, and from 400 cd/m2 all the way to the peak. Highlights: only the tones from halfway between the scene's average and its brightest part. Highlights and mid-tones: every tone from 10 cd/m2, which makes the whole scene brighter. While a scene is taken up, the trims that the colourist made for other displays are not sent, as they were made for the scene as mastered (the player information says so). It needs your TV's peak: the one that its Dolby Vision block declares, or the one you set by hand for the content mapping v4.0. A scene is never taken above the peak of the display it was mastered on. Black, the darkest tones and scenes brighter than your TV are sent as without it; what is drawn over a video, such as the player's controls, is taken up with it. For Low-Latency, use 'Brighter than mastered'. Off, the default: as mastered. Takes effect from the next video."
++msgstr "Para expertos, y no es lo más fiel: cambia la imagen. Con Dolby Vision que la tele mapea por su cuenta (estándar, no Low-Latency): una escena cuya parte más brillante queda por debajo del pico de tu tele se sube hacia ese pico en la imagen que se envía, y los metadatos le dicen a tu tele la nueva parte más brillante de la escena, para que la muestre tal como se envía. La misma curva que 'Más brillante que el máster': una escena cuya parte más brillante no llega a 100 cd/m2, como una noche o un cuarto oscuro, queda como está; las más brillantes se suben cada vez más, y desde 400 cd/m2 hasta el pico. Altas luces: solo los tonos desde la mitad entre la media de la escena y su parte más brillante. Altas luces y tonos medios: todos los tonos desde 10 cd/m2, lo que aclara toda la escena. Mientras una escena se sube, no se envían los trims que el colorista hizo para otras pantallas, porque se hicieron para la escena como se masterizó (lo dice la información del reproductor). Necesita el pico de tu tele: el que declara su bloque Dolby Vision, o el que pongas a mano para el mapeo de contenido v4.0. Una escena nunca se sube por encima del pico de la pantalla en la que se masterizó. El negro, los tonos más oscuros y las escenas más brillantes que tu tele se envían como sin esta opción; lo que se dibuja sobre un video, como los controles del reproductor, se sube con él. Para Low-Latency, usa 'Más brillante que el máster'. Apagado, lo predeterminado: como se masterizó. Se aplica desde el siguiente video."
++
++#: xbmc/settings/PictureDefaults.h
++#. Hades, overview page of the player information, the line of the settings that change the picture from the film: the words of videoscreen.hadesdvbrighter away from Off
++msgctxt "#60435"
++msgid "brighter in standard Dolby Vision"
++msgstr "más brillante en Dolby Vision estándar"
++
++#: /xml/DialogPlayerProcessInfo.xml
++#. Hades, row on the Dolby Vision page of the player information: the scene taken up by the setting #60433, its brightest as mastered and the level 1 maximum sent in its place, in cd/m2
++msgctxt "#60436"
++msgid "Brighter (scene / sent)"
++msgstr "Más brillo (escena / envío)"
++
+ #: system/settings/settings.xml
+ #. Hades: Title of the setting "subtitles.bitmapzoom" (core #59220)
+ msgctxt "#52290"
+diff --git a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+index ac91a750e87780304a30d261085b7684b0d8b5e9..e51a50b1372336c368503e1da09657366d458fc5 100644
+--- a/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
++++ b/addons/skin.estuary/xml/DialogPlayerProcessInfo.xml
+@@ -2410,13 +2410,25 @@
+ 					<include content="HadesPanelRow">
+ 						<param name="name" value="$ADDON[skin.estuary 52090]"/>
+ 						<param name="value" value="$ADDON[skin.estuary 52091]"/>
+-						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.trims),out)"/>
++						<param name="visible" value="String.IsEqual(Window(Home).Property(hades.dv.trims),out) + String.IsEmpty(Window(Home).Property(hades.dv.brighter))"/>
+ 						<param name="font" value="font10"/>
+ 						<param name="namewidth" value="150"/>
+ 						<param name="valuewidth" value="380"/>
+ 						<param name="height" value="30"/>
+ 						<param name="width" value="530"/>
+ 					</include>
++					<!-- Hades: brighter than mastered took the scene up (videoscreen.hadesdvbrighter): its row in place of the one
++					     of the trims, which it leaves out (the row of what is not sent names them) -->
++					<include content="HadesPanelRow">
++						<param name="name" value="$ADDON[skin.estuary 60436]"/>
++						<param name="value" value="$INFO[Window(Home).Property(hades.dv.brighter),, nits]"/>
++						<param name="visible" value="!String.IsEmpty(Window(Home).Property(hades.dv.brighter))"/>
++						<param name="font" value="font10"/>
++						<param name="namewidth" value="300"/>
++						<param name="valuewidth" value="230"/>
++						<param name="height" value="30"/>
++						<param name="width" value="530"/>
++					</include>
+ 					<include content="HadesPanelRow">
+ 						<param name="name" value="RPU"/>
+ 						<param name="value" value="$ADDON[skin.estuary 52092]"/>
+diff --git a/system/hades/DialogHadesPlayerInfo.xml b/system/hades/DialogHadesPlayerInfo.xml
+index e705cb4ab8a11033abe099d909672bfa70ae07e2..2b7db00b8841a2cc7d61ea0d03f0fff6d7656f19 100644
+--- a/system/hades/DialogHadesPlayerInfo.xml
++++ b/system/hades/DialogHadesPlayerInfo.xml
+@@ -8172,7 +8172,7 @@
+ 					<control type="group">
+ 						<width>530</width>
+ 						<height>30</height>
+-						<visible>String.IsEqual(Window(Home).Property(hades.dv.trims),out)</visible>
++						<visible>String.IsEqual(Window(Home).Property(hades.dv.trims),out) + String.IsEmpty(Window(Home).Property(hades.dv.brighter))</visible>
+ 						<control type="label">
+ 							<left>0</left>
+ 							<top>0</top>
+@@ -8212,6 +8212,49 @@
+ 							<aspectratio>stretch</aspectratio>
+ 						</control>
+ 					</control>
++					<control type="group">
++						<width>530</width>
++						<height>30</height>
++						<visible>!String.IsEmpty(Window(Home).Property(hades.dv.brighter))</visible>
++						<control type="label">
++							<left>0</left>
++							<top>0</top>
++							<width>300</width>
++							<height>30</height>
++							<aligny>center</aligny>
++							<font>font10</font>
++							<textcolor>FF8C93A1</textcolor>
++							<label>$ADDON[skin.estuary 60436]</label>
++							<align>left</align>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scroll estuary="false">true</scroll>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="label">
++							<left>300</left>
++							<top>0</top>
++							<width>230</width>
++							<height>30</height>
++							<align>right</align>
++							<aligny>center</aligny>
++							<font>font10</font>
++							<textcolor>FFEEF1F6</textcolor>
++							<label>$INFO[Window(Home).Property(hades.dv.brighter),, nits]</label>
++							<scroll estuary="false">true</scroll>
++							<disabledcolor>40FFFFFF</disabledcolor>
++							<selectedcolor>FFFFB70F</selectedcolor>
++							<scrollspeed>40</scrollspeed>
++						</control>
++						<control type="image">
++							<left>0</left>
++							<bottom>0</bottom>
++							<width>530</width>
++							<height>1</height>
++							<texture colordiffuse="FF1E2128">special://xbmc/system/hades/colors-white.png</texture>
++							<aspectratio>stretch</aspectratio>
++						</control>
++					</control>
+ 					<control type="group">
+ 						<width>530</width>
+ 						<height>30</height>
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 96afc8d7954a13a10938f2de49f3d17dda708b1e..3e3a00f3da8c846cd445d031cb7bb531e28fde6c 100644
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4899,6 +4899,29 @@
+           </constraints>
+           <control type="spinner" format="integer" />
+         </setting>
++        <!-- Hades: brighter than mastered in standard (TV-led) output, a choice that is not the most faithful: a scene
++             whose brightest is below the display's peak is taken up towards it in the pixels of every transport and in
++             the level 1 block sent, on the curve of videoscreen.hadesdvexpand, and the trims of the video are left out
++             while it is (tools/dvbridge/dvbridge_metadata.h, brighter; dvbridge_gl_pack.h, dvbridge_brighter_code());
++             never in Low-Latency; off by default, as mastered -->
++        <setting id="videoscreen.hadesdvbrighter" type="integer" label="60433" help="60434">
++          <requirement>
++            <and>
++              <condition>HAVE_GBM</condition>
++              <condition>HAS_GLES</condition>
++            </and>
++          </requirement>
++          <level>3</level>
++          <default>0</default>
++          <constraints>
++            <options>
++              <option label="351">0</option> <!-- DVBRIDGE_BRIGHTER_OFF -->
++              <option label="64109">1</option> <!-- DVBRIDGE_BRIGHTER_HIGHLIGHTS -->
++              <option label="64110">2</option> <!-- DVBRIDGE_BRIGHTER_MIDTONES -->
++            </options>
++          </constraints>
++          <control type="spinner" format="string" />
++        </setting>
+         <!-- BT.2020 in the AVI InfoFrame of the Standard tunnel, as licensed players -->
+         <setting id="videoscreen.hadesdvavibt2020" type="boolean" label="62361" help="62362">
+           <requirement>
+diff --git a/tools/dvbridge/dvbridge_core.c b/tools/dvbridge/dvbridge_core.c
+index 814ca3f08526c25fb983de38a117a694dc3db1a0..13305945a9ee9b44136b3c6b55631f8e552bc448 100644
+--- a/tools/dvbridge/dvbridge_core.c
++++ b/tools/dvbridge/dvbridge_core.c
+@@ -103,6 +103,10 @@ void dvbridge_set_cm40(struct dvbridge_context *context, int mode, unsigned disp
+ }
+ 
+ /* (Hades: the values of dvbridge_core.h are those of dvbridge_metadata.h) */
++_Static_assert(DVBRIDGE_BRIGHTER_OFF == DVBRIDGE_DV_BRIGHTER_OFF &&
++                   DVBRIDGE_BRIGHTER_HIGHLIGHTS == DVBRIDGE_DV_BRIGHTER_HIGHLIGHTS &&
++                   DVBRIDGE_BRIGHTER_MIDTONES == DVBRIDGE_DV_BRIGHTER_MIDTONES,
++               "the modes of more brightness");
+ _Static_assert(DVBRIDGE_L5_PLACED == DVBRIDGE_DV_L5_PLACED && DVBRIDGE_L5_AS_GIVEN == DVBRIDGE_DV_L5_AS_GIVEN &&
+                    DVBRIDGE_L5_NONE == DVBRIDGE_DV_L5_NONE && DVBRIDGE_L5_UNMADE == DVBRIDGE_DV_L5_UNMADE,
+                "the forms of the level 5 block");
+@@ -125,6 +129,25 @@ void dvbridge_set_black_step(struct dvbridge_context *context, int step)
+         context->state.black_step = step < -2048 ? -2048 : step > 2047 ? 2047 : step;
+ }
+ 
++void dvbridge_set_brighter(struct dvbridge_context *context, int mode)
++{
++    if (context)
++        context->state.brighter = mode == DVBRIDGE_BRIGHTER_HIGHLIGHTS || mode == DVBRIDGE_BRIGHTER_MIDTONES
++                                      ? (unsigned)mode
++                                      : DVBRIDGE_DV_BRIGHTER_OFF;
++}
++
++bool dvbridge_brighter_curve(const struct dvbridge_candidate *candidate, unsigned curve[3])
++{
++    if (!curve)
++        return false;
++    curve[0] = curve[1] = curve[2] = 0u;
++    if (!candidate || candidate->state.bright[2] <= candidate->state.bright[1])
++        return false;
++    memcpy(curve, candidate->state.bright, 3 * sizeof(unsigned));
++    return true;
++}
++
+ void dvbridge_set_cm40_video(struct dvbridge_context *context, unsigned video, bool menus,
+                              const struct dvbridge_cm40_decision *known)
+ {
+@@ -371,6 +394,11 @@ bool dvbridge_candidate_reading(const struct dvbridge_candidate *candidate,
+     reading->black_clamped = r->black_clamped;
+     reading->black_l2_added = r->black_l2_added;
+     reading->black_l2_none = r->black_l2_none;
++    reading->brighter = (int)candidate->state.brighter;
++    memcpy(reading->bright, candidate->state.bright, sizeof(reading->bright));
++    reading->bright_left_out = r->bright_left_out;
++    reading->bright_l3 = r->bright_l3;
++    reading->bright_none = r->bright_none;
+     reading->cm40_auto = candidate->state.cm40_auto && candidate->state.cm40_auto_on;
+     reading->cm40_auto_source = candidate->state.cm40_auto_source;
+     reading->cm40_auto_revoked = candidate->state.cm40_auto_revoked;
+diff --git a/tools/dvbridge/dvbridge_core.h b/tools/dvbridge/dvbridge_core.h
+index d9a6a7ceb51f6bd6e84cb633db2957ea32d30a89..63953400660ce30669e25270e7e7c9c03835fc02 100644
+--- a/tools/dvbridge/dvbridge_core.h
++++ b/tools/dvbridge/dvbridge_core.h
+@@ -171,6 +171,18 @@ void dvbridge_set_form(struct dvbridge_context *context, int l5, unsigned form);
+  * default: the metadata as before. Taken within -2048..2047. */
+ #define DVBRIDGE_BLACK_STEP 1
+ void dvbridge_set_black_step(struct dvbridge_context *context, int step);
++/* Hades: more brightness in standard (TV-led) output (videoscreen.hadesdvbrighter), a choice that is not the most
++ * faithful: brighter in dvbridge_metadata.h, the level 1 block of a scene that it takes up and the trims left out.
++ * DVBRIDGE_BRIGHTER_OFF, the default: the metadata as before, byte for byte. */
++#define DVBRIDGE_BRIGHTER 1
++#define DVBRIDGE_BRIGHTER_OFF 0
++#define DVBRIDGE_BRIGHTER_HIGHLIGHTS 1 /* from halfway between the scene's average and its brightest, in PQ */
++#define DVBRIDGE_BRIGHTER_MIDTONES 2   /* from 10 cd/m2: the mid-tones too */
++void dvbridge_set_brighter(struct dvbridge_context *context, int mode);
++/* Hades: the curve that more brightness takes the scene of a prepared frame up by, as 12-bit PQ codes: the knee, the
++ * scene's brightest and the level 1 maximum sent in its place (dvbridge_brighter_code() of dvbridge_gl_pack.h takes
++ * the pixels by it); false, and 0 0 0, where the frame is not taken up */
++bool dvbridge_brighter_curve(const struct dvbridge_candidate *candidate, unsigned curve[3]);
+ 
+ /* No state advances until presentation succeeds and commit is called. */
+ struct dvbridge_candidate *dvbridge_prepare(
+@@ -313,6 +325,14 @@ struct dvbridge_reading {
+     bool black_l2_added;
+     /* Hades: where it moved none and added none, why none was added (a fixed text; NULL otherwise) */
+     const char *black_l2_none;
++    /* Hades: more brightness (dvbridge_set_brighter()): the mode (DVBRIDGE_BRIGHTER_*); the curve that took this
++     * frame's scene up (12-bit PQ: the knee, the scene's brightest, the level 1 maximum sent; 0 0 0: not taken up);
++     * the blocks of trims of the video left out for it (levels 2, 8 and 10); whether its level 3 block went with no
++     * offsets, folded into level 1; and why the scene was not taken up (a fixed text; NULL where it was, or off) */
++    int brighter;
++    unsigned bright[3], bright_left_out;
++    bool bright_l3;
++    const char *bright_none;
+     unsigned packets;     /* transport packets of the payload */
+     bool scene_refresh;   /* the frame refreshes the scene */
+     unsigned metadata_id;
+diff --git a/tools/dvbridge/dvbridge_gl_pack.c b/tools/dvbridge/dvbridge_gl_pack.c
+index 90a7211cd7b66fc6bc56b2e74716457145179e8d..c6a454d73129831ad090e0c917f4d9c33b062f7d 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.c
++++ b/tools/dvbridge/dvbridge_gl_pack.c
+@@ -23,10 +23,10 @@ void dvbridge_gl_drain_errors(void)
+ }
+ 
+ /* Hades: a program of the packer and the locations of its uniforms (gui, gui_peak, gui_gamma: the
+- * program with Kodi's GUI composited, DVBRIDGE_PACK_GUI; -1 in the other one; Hades: black_lift) */
++ * program with Kodi's GUI composited, DVBRIDGE_PACK_GUI; -1 in the other one; Hades: black_lift, brighter) */
+ struct pack_program {
+     GLuint program;
+-    GLint input, words, count, flip, gui, peak, gamma, lift;
++    GLint input, words, count, flip, gui, peak, gamma, lift, bright;
+ };
+ 
+ struct dvbridge_gl_packer {
+@@ -40,6 +40,8 @@ struct dvbridge_gl_packer {
+     bool gui_failed;
+     /* Hades: the black lifted by dvbridge_gl_pack() (dvbridge_gl_packer_black_lift()) */
+     unsigned lift;
++    /* Hades: the curve of more brightness of dvbridge_gl_pack() (dvbridge_gl_packer_brighter()) */
++    unsigned bright[3];
+ };
+ 
+ /* first: lines in place of the first line of the source, its #version. quiet: a shader that does
+@@ -159,7 +161,8 @@ static bool build_program(struct pack_program *p, const char *vertex, const char
+     p->peak = gui ? glGetUniformLocation(p->program, "gui_peak") : -1;
+     p->gamma = gui ? glGetUniformLocation(p->program, "gui_gamma") : -1;
+     p->lift = glGetUniformLocation(p->program, "black_lift");
+-    if (!linked || p->input < 0 || p->words < 0 || p->count < 0 || p->flip < 0 || p->lift < 0 ||
++    p->bright = glGetUniformLocation(p->program, "brighter");
++    if (!linked || p->input < 0 || p->words < 0 || p->count < 0 || p->flip < 0 || p->lift < 0 || p->bright < 0 ||
+         (gui && (p->gui < 0 || p->peak < 0 || p->gamma < 0))) {
+         glDeleteProgram(p->program);
+         p->program = 0;
+@@ -668,7 +671,7 @@ restore:
+ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned framebuffer, int width,
+                  int height, const uint32_t packets[512], unsigned count, bool flip,
+                  const struct pack_program *program, unsigned gui, float peak, float gamma,
+-                 unsigned lift);
++                 unsigned lift, const unsigned *bright);
+ 
+ bool dvbridge_gl_pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned framebuffer,
+                      int width, int height, const uint32_t packets[512], unsigned count, bool flip)
+@@ -677,7 +680,7 @@ bool dvbridge_gl_pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned f
+     if (!p || !texture || !packets || !count || count > 16 || width != 3840 || height != 2160)
+         return false;
+     return pack(p, texture, framebuffer, width, height, packets, count, flip, &p->main, 0, 0.0f,
+-                0.0f, p->lift);
++                0.0f, p->lift, p->bright);
+ }
+ 
+ void dvbridge_gl_packer_black_lift(struct dvbridge_gl_packer *p, unsigned lift)
+@@ -686,13 +689,21 @@ void dvbridge_gl_packer_black_lift(struct dvbridge_gl_packer *p, unsigned lift)
+         p->lift = lift < DVBRIDGE_BLACK_LIFT_MAX ? lift : DVBRIDGE_BLACK_LIFT_MAX;
+ }
+ 
++void dvbridge_gl_packer_brighter(struct dvbridge_gl_packer *p, const unsigned codes[3])
++{
++    if (!p)
++        return;
++    for (int i = 0; i < 3; ++i)
++        p->bright[i] = codes && codes[2] > codes[1] ? codes[i] : 0u;
++}
++
+ bool dvbridge_gl_pack_no_metadata(struct dvbridge_gl_packer *p, unsigned texture,
+                                   unsigned framebuffer, int width, int height, bool flip)
+ {
+     static const uint32_t none[512];
+     if (!p || !texture || width != 3840 || height != 2160)
+         return false;
+-    return pack(p, texture, framebuffer, width, height, none, 0, flip, &p->main, 0, 0.0f, 0.0f, 0u);
++    return pack(p, texture, framebuffer, width, height, none, 0, flip, &p->main, 0, 0.0f, 0.0f, 0u, NULL);
+ }
+ 
+ bool dvbridge_gl_pack_gui_curve(float peak, float gamma)
+@@ -712,7 +723,7 @@ bool dvbridge_gl_pack_no_metadata_gui(struct dvbridge_gl_packer *p, unsigned tex
+         !dvbridge_gl_pack_gui_curve(peak, gamma))
+         return false;
+     const bool ok = pack(p, texture, framebuffer, width, height, none, 0, flip, &p->gui, gui, peak,
+-                         gamma, 0u);
++                         gamma, 0u, NULL);
+     /* (a GPU that cannot draw it once is not asked again: the GUI is composited over the picture
+      * first, as before, from the next frame on) */
+     if (!ok) {
+@@ -725,11 +736,12 @@ bool dvbridge_gl_pack_no_metadata_gui(struct dvbridge_gl_packer *p, unsigned tex
+ 
+ /* Hades: program: the main one, or the one that composites Kodi's GUI from its texture gui (unit
+  * 1, with the texture's own filter, as Kodi's composite samples it: no sampler object), its white
+- * peak and its tone curve gamma; lift: the black lifted (dvbridge_gl_packer_black_lift(), 0: not) */
++ * peak and its tone curve gamma; lift: the black lifted (dvbridge_gl_packer_black_lift(), 0: not); bright: the
++ * curve of more brightness (dvbridge_gl_packer_brighter(), NULL: none) */
+ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned framebuffer, int width,
+                  int height, const uint32_t packets[512], unsigned count, bool flip,
+                  const struct pack_program *program, unsigned gui, float peak, float gamma,
+-                 unsigned lift)
++                 unsigned lift, const unsigned *bright)
+ {
+     /* Errors left by earlier, unrelated GL work are not ours: clear them (bounded), so that the
+      * checks below see only what the pack raised. */
+@@ -770,6 +782,7 @@ static bool pack(struct dvbridge_gl_packer *p, unsigned texture, unsigned frameb
+     glUniform1ui(program->count, count);
+     glUniform1ui(program->flip, flip);
+     glUniform1ui(program->lift, lift);
++    glUniform3ui(program->bright, bright ? bright[0] : 0u, bright ? bright[1] : 0u, bright ? bright[2] : 0u);
+     if (program->gui >= 0) {
+         glActiveTexture(GL_TEXTURE1);
+         glBindTexture(GL_TEXTURE_2D, gui);
+@@ -794,7 +807,7 @@ static const char EOS_FRAGMENT[] =
+     /* (ETSI GS CCM 001 V1.1.1, clause 6.4), sent as 12-bit YCbCr 4:2:2 through an */
+     /* RGB888 framebuffer. The functions and the end of main() are the same text as */
+     /* CCM_HELPERS and CCM_END of dvbridge_source.c (Hades: but for the black lifted, */
+-    /* ccm_lift(): the black of the end of a video is black). */
++    /* ccm_lift(), and more brightness, ccm_bright(): the black of the end of a video is black). */
+     "precision highp float;\n"
+     "precision highp int;\n"
+     "uniform uvec4 metadata_words[128];\n" /* packet P is words P*32 .. P*32+31; word w is metadata_words[w / 4][w % 4] */
+diff --git a/tools/dvbridge/dvbridge_gl_pack.h b/tools/dvbridge/dvbridge_gl_pack.h
+index 80ac992b7c02dbe992ca3059e9a607424075fc90..67a93932db1e85b30852b09a8a92fcc62b2be49e 100644
+--- a/tools/dvbridge/dvbridge_gl_pack.h
++++ b/tools/dvbridge/dvbridge_gl_pack.h
+@@ -10,7 +10,9 @@
+  */
+ #ifndef DVBRIDGE_GL_PACK_H
+ #define DVBRIDGE_GL_PACK_H
++#include <math.h>
+ #include <stdbool.h>
++#include <stddef.h>
+ #include <stdint.h>
+ struct dvbridge_gl_packer;
+ struct dvbridge_gl_packer *dvbridge_gl_packer_create(const char *vertex, const char *fragment);
+@@ -60,6 +62,106 @@ static inline unsigned dvbridge_black_lift_code(unsigned y, unsigned black, unsi
+  * picture's codes); never that of the packings without metadata (Low-Latency) */
+ #define DVBRIDGE_GL_PACKER_BLACK_LIFT 1
+ void dvbridge_gl_packer_black_lift(struct dvbridge_gl_packer *packer, unsigned lift);
++/* Hades: more brightness in the pixels of standard (TV-led) output, a choice that is not the most faithful
++ * (videoscreen.hadesdvbrighter): the curve of "Brighter than mastered" (expand_inverse() of dvbridge_placebo.c) on the
++ * luma code y of every pixel of a scene that it takes up, before the black is lifted and before the metadata bit is
++ * put into its chroma (whose scrambling takes this luma, ETSI GS CCM 001 V1.1.1 clause 6.4.2). knee, s and t are the
++ * scene's knee K, its brightest S and the code T that S goes to, the level 1 maximum that the display is sent with it
++ * (dvbridge_brighter_curve() of dvbridge_core.h), as luma codes of the transport (dvbridge_brighter_code_of()). Up to
++ * K, y as it is; from K to S, y + (T - S) ((y - K) / (S - K))^2, which joins y at K with its slope and reaches T at
++ * S; from S on, T, or y itself where y is above T. Integers, so every packer on every GPU makes the same codes: this
++ * function, the shaders of the source transport (dvbridge_source.c, CCM_HELPERS), of pack_gles300.frag and of the
++ * direct way (pack_active_area() of dvbridge_render.c). Never lower (y' >= y), never decreasing, never above the
++ * greater of y and T. t <= s or s <= knee: y. */
++#define DVBRIDGE_BRIGHTER_CODE 1
++static inline unsigned dvbridge_brighter_code(unsigned y, unsigned knee, unsigned s, unsigned t)
++{
++    if (t <= s || s <= knee || y <= knee)
++        return y;
++    if (y >= s)
++        return y > t ? y : t;
++    /* (u (T - S) / d with 4 bits below the code, then times u / d, rounded: within 0.57 code of the curve. Every
++     * product stays below 2^28 for codes of 12 bits.) */
++    const unsigned d = s - knee, u = y - knee, q = 16u * u * (t - s) / d;
++    return y + (q * u + 8u * d) / (16u * d);
++}
++/* Hades: a 12-bit PQ code c (0 to 4095, as level 1 has it) as a luma code of a transport whose code of black is black
++ * and that has scale luma codes from black to PQ 1: black + Round(scale c / 4095). The converted transport and the
++ * direct way: 256 and 3504 (ITU-R BT.2100 narrow range at 12 bits); the source transport: the code of black of the
++ * picture's representation and 4096 over its YCCtoRGB coefficient of luma (T' = YCCtoRGB (YCC - offset), YCC in
++ * units of 2^12) */
++static inline unsigned dvbridge_brighter_code_of(unsigned c, unsigned black, double scale)
++{
++    return black + (unsigned)(scale * c / 4095.0 + 0.5);
++}
++/* Hades: SMPTE ST 2084 (PQ): a level in [0, 1] as cd/m2, and cd/m2 as the nearest 12-bit code (more brightness) */
++static inline double dvbridge_dv_pq_nits(double v)
++{
++    const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0, c1 = 3424.0 / 4096.0,
++                 c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
++    const double p = pow(v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v, 1.0 / m2), n = p - c1 > 0.0 ? p - c1 : 0.0;
++    return 10000.0 * pow(n / (c2 - c3 * p), 1.0 / m1);
++}
++static inline unsigned dvbridge_dv_nits_code(double nits)
++{
++    const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0, c1 = 3424.0 / 4096.0,
++                 c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
++    const double y = pow(nits < 0.0 ? 0.0 : nits > 10000.0 ? 1.0 : nits / 10000.0, m1);
++    return (unsigned)(4095.0 * pow((c1 + c2 * y) / (1.0 + c3 * y), m2) + 0.5);
++}
++/* Hades: the curve of more brightness of a scene, that of "Brighter than mastered" (expand_inverse() of
++ * dvbridge_placebo.c): one definition for a video in standard output (dvbridge_dv_brighter() of dvbridge_metadata.h)
++ * and for an SDR video expanded to HDR under the menus (dvbridge_graphics_range_expanded() of dvbridge_graphics.h).
++ * For a scene whose brightest is S and whose average is A (12-bit PQ codes) on a display whose peak is P (12-bit PQ):
++ *  - T = S + s (P - S) in cd/m2, s the smoothstep of S from 100 to 400 cd/m2: a scene whose brightest is at most
++ *    100 cd/m2, a night or a dark room, is left as it is, and one from 400 cd/m2 on goes to the peak; T at most P
++ *    and at most limit, the maximum of the display the scene was mastered on (what is above it is outside what the
++ *    metadata of the scene describe; 4095: none);
++ *  - K halfway between A (10 cd/m2 at least, S at most) and S in codes, or 10 cd/m2 with midtones (the mid-tones
++ *    taken up too).
++ * NULL where the scene is taken up, its curve in *knee and *top (the codes of its pixels: dvbridge_brighter_code(y,
++ * K, S, T)); where it is not, why: the peak not known (0), S at the peak or above it, S at most 100 cd/m2, S at
++ * limit or above it (or less than 2 codes below it), or a curve that would move its codes by less than 2 (T less
++ * than 2 codes above S or S less than 2 above K; from 2, the codes of every transport move:
++ * dvbridge_brighter_code_of()). */
++static inline const char *dvbridge_brighter_curve_of(bool midtones, unsigned s, unsigned a, unsigned peak,
++                                                     unsigned limit, unsigned *knee, unsigned *top)
++{
++    if (!peak)
++        return "the display's peak is not known";
++    const double s_nits = dvbridge_dv_pq_nits(s / 4095.0), p_nits = dvbridge_dv_pq_nits(peak / 4095.0);
++    if (s_nits >= p_nits - 0.01)
++        return "the scene's brightest is at the display's peak or above it";
++    if (s_nits <= 100.0)
++        return "the scene's brightest is at most 100 cd/m2 (a night or a dark room is left as it is)";
++    double f = (s_nits - 100.0) / 300.0;
++    f = f > 1.0 ? 1.0 : f;
++    f = f * f * (3.0 - 2.0 * f);
++    unsigned t = dvbridge_dv_nits_code(s_nits + f * (p_nits - s_nits));
++    if (t > peak)
++        t = peak;
++    if (t > limit) {
++        t = limit;
++        if (t < s + 2u)
++            return "the scene's brightest is at the maximum of the display it was mastered on (or less than 2 codes "
++                   "below it) or above it";
++    }
++    const unsigned floor10 = dvbridge_dv_nits_code(10.0);
++    unsigned m = a > floor10 ? a : floor10;
++    if (m > s)
++        m = s;
++    const unsigned k = midtones ? floor10 : m + (s - m) / 2u;
++    if (t < s + 2u || s < k + 2u)
++        return "the curve of the scene would move its codes by less than 2";
++    *knee = k;
++    *top = t;
++    return NULL;
++}
++/* Hades: the curve of more brightness of dvbridge_gl_pack() from now on: knee, s, t as luma codes
++ * (dvbridge_brighter_code(); NULL or t <= s: none, the default); never that of the packings without metadata
++ * (Low-Latency) */
++#define DVBRIDGE_GL_PACKER_BRIGHTER 1
++void dvbridge_gl_packer_brighter(struct dvbridge_gl_packer *packer, const unsigned codes[3]);
+ /* Hades: Dolby Vision Low-Latency: the same packing, with no metadata in the chroma LSBs (no packet:
+  * the picture's own bits), for a picture that is already mapped to the display */
+ #define DVBRIDGE_GL_PACK_NO_METADATA 1
+diff --git a/tools/dvbridge/dvbridge_metadata.h b/tools/dvbridge/dvbridge_metadata.h
+index b97e31410cb238f69627b2d122974c14a580a403..1cad1173b1ea72d75642ef028193f19981921937 100644
+--- a/tools/dvbridge/dvbridge_metadata.h
++++ b/tools/dvbridge/dvbridge_metadata.h
+@@ -12,6 +12,7 @@
+ #define MPV_DVBRIDGE_DV_H
+ #include "dvbridge_ipt.h"
+ #include "dvbridge_limits.h"
++#include "dvbridge_gl_pack.h" /* (Hades: dvbridge_brighter_code(); no GL in it) */
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include <string.h>
+@@ -75,6 +76,13 @@ struct dvbridge_dv_reading {
+     unsigned black_l2, black_l8, black_clamped;
+     bool black_l2_added;
+     const char *black_l2_none;
++    /* Hades: more brightness (dvbridge_dv::brighter): the blocks of trims of the video left out because the scene is
++     * taken up (levels 2, 8 and 10; none counted where the trims are left out anyway), whether its level 3 block was
++     * sent with no offsets (folded into the level 1 sent), and why the scene was not taken up (a fixed text; NULL
++     * where it was, or where the setting is off or the frame is of the menus) */
++    unsigned bright_left_out;
++    bool bright_l3;
++    const char *bright_none;
+ };
+ 
+ /* The state of the serializer of one output: the payload of 6.2 and the packets of 6.3 made from it. */
+@@ -282,7 +290,23 @@ struct dvbridge_dv {
+      * The pixels are not changed. 0: the metadata as before, byte for byte. Kept through dvbridge_dv_restart(): the
+      * user's. */
+     int black_step;
++    /* Hades: brighter, more brightness in standard (TV-led) output (dvbridge_set_brighter(), the setting
++     * videoscreen.hadesdvbrighter), a choice that is not the most faithful, DVBRIDGE_DV_BRIGHTER_*: a scene of a video
++     * whose brightest is below the display's peak is taken up towards it, its pixels on the curve of "Brighter than
++     * mastered" (dvbridge_brighter_code() of dvbridge_gl_pack.h, in every transport) and the level 1 block sent the
++     * same values on the same curve (dvbridge_dv_brighter()), so that the display is told the brightest of the picture
++     * it is sent. While a scene is taken up the trims of the video (levels 2, 8 and 10) are left out, as no_trims leaves
++     * them out: they were made for the scene as mastered; and its level 3 block, whose offsets are folded into the
++     * level 1 sent, goes with no offsets. Not in the frames of the menus (cm40_menus). Kept through
++     * dvbridge_dv_restart(): the user's. bright: the curve of the frame made last (12-bit PQ: the knee, the scene's
++     * brightest, the level 1 maximum sent in its place; 0 0 0 where it was not taken up). DVBRIDGE_DV_BRIGHTER_OFF: the
++     * metadata as before, byte for byte. */
++    unsigned brighter;
++    unsigned bright[3];
+ };
++#define DVBRIDGE_DV_BRIGHTER_OFF 0
++#define DVBRIDGE_DV_BRIGHTER_HIGHLIGHTS 1
++#define DVBRIDGE_DV_BRIGHTER_MIDTONES 2
+ #define DVBRIDGE_DV_L5_PLACED 0
+ #define DVBRIDGE_DV_L5_AS_GIVEN 1
+ #define DVBRIDGE_DV_L5_NONE 2
+@@ -670,7 +694,9 @@ static inline void dvbridge_dv_restart(struct dvbridge_dv *d)
+     const unsigned l5_form = d->l5_form;
+     const bool level_order = d->level_order, l254_zero = d->l254_zero, l3_neutral = d->l3_neutral;
+     const int black_step = d->black_step;
++    const unsigned brighter = d->brighter;
+     memset(d, 0, sizeof(*d));
++    d->brighter = brighter;
+     d->l5_form = l5_form;
+     d->level_order = level_order;
+     d->l254_zero = l254_zero;
+@@ -933,6 +959,87 @@ static inline void dvbridge_dv_subtitles_let_go(struct dvbridge_dv *d, const cha
+     d->sub_held = 0;
+ }
+ 
++/* Hades: more brightness (dvbridge_dv::brighter): whether the scene of this frame is taken up; where it is, its curve
++ * in d->bright (12-bit PQ: the knee K, the scene's brightest S and T, the level 1 maximum sent in place of S) and the
++ * level 1 block sent in place of the video's in l1 (min, max, avg: each value of the scene's level 1, its level 3
++ * folded in, as dvbridge_brighter_code(value, K, S, T) of dvbridge_gl_pack.h, the curve of its pixels). The curve of
++ * "Brighter than mastered" (expand_inverse() of dvbridge_placebo.c), with the display's peak P (cm40_auto_peak_pq):
++ *  - the scene's level 1 as the serializer sends it (Hades' own metadata at most the source display, the average
++ *    within the minimum and the maximum), with the offsets of its level 3 block added as SMPTE ST 2094-10:2021 6.1.6
++ *    to 6.1.9 define them (as dvbridge_level1_effective() reads them), or alone where the sums do not keep
++ *    0 <= min < avg < max <= 1;
++ *  - T and K as dvbridge_brighter_curve_of() of dvbridge_gl_pack.h has them (the same definition as an SDR video
++ *    expanded to HDR under the menus), the mid-tones taken up too with DVBRIDGE_DV_BRIGHTER_MIDTONES, and T at most
++ *    the maximum of the source display as the header sends it (source_max_PQ): the display is never told of a scene
++ *    brighter than the display it was mastered on.
++ * Only a frame of a video (not the menus, cm40_menus) with a level 1 block, with the display's peak known and the
++ * scene above 100 cd/m2 and below that peak and that maximum, and only where T is 2 codes or more above S and S 2 or
++ * more above K, so that the codes of every transport move (dvbridge_brighter_code_of() takes 2 codes of 12-bit PQ to
++ * at least one of any transport); d->reading.bright_none says why not. */
++static inline bool dvbridge_dv_brighter(struct dvbridge_dv *d, const AVDOVIMetadata *m, const AVDOVIColorMetadata *c,
++                                        unsigned l1[3])
++{
++    d->bright[0] = d->bright[1] = d->bright[2] = 0u;
++    if (d->brighter == DVBRIDGE_DV_BRIGHTER_OFF || d->cm40_menus)
++        return false;
++    const AVDOVIDmData *b1 = NULL, *b3 = NULL;
++    for (int i = 0; i < m->num_ext_blocks; i++) {
++        const AVDOVIDmData *e = av_dovi_get_ext(m, i);
++        if (e->level == 1 && !b1)
++            b1 = e;
++        if (e->level == 3 && !b3)
++            b3 = e;
++    }
++    if (!d->cm40_auto_peak_pq) {
++        d->reading.bright_none = "the display's peak is not known";
++        return false;
++    }
++    if (!b1) {
++        d->reading.bright_none = "the frame has no level 1 block";
++        return false;
++    }
++    unsigned mn = b1->l1.min_pq, mx = b1->l1.max_pq, av = b1->l1.avg_pq;
++    if (mn > 4095u || mx > 4095u || av > 4095u || mn > mx)
++        return false; /* (refused by the serializer) */
++    /* (as the level 1 block is sent: Hades' own metadata at most the source display) */
++    if (d->own_metadata) {
++        const unsigned top = c->source_max_pq < 2081 ? 2081 : c->source_max_pq;
++        if (mx > top && mn <= top) {
++            mx = top;
++            if (av > top - 1)
++                av = top - 1;
++        }
++    }
++    if (b3) {
++        const double fmn = mn / 4095.0 + ((int)b3->l3.min_pq_offset - 2048) / 2048.0,
++                     fmx = mx / 4095.0 + ((int)b3->l3.max_pq_offset - 2048) / 2048.0,
++                     fav = av / 4095.0 + ((int)b3->l3.avg_pq_offset - 2048) / 2048.0;
++        if (0.0 <= fmn && fmn < fav && fav < fmx && fmx <= 1.0) {
++            mn = (unsigned)(4095.0 * fmn + 0.5);
++            mx = (unsigned)(4095.0 * fmx + 0.5);
++            av = (unsigned)(4095.0 * fav + 0.5);
++        }
++    }
++    if (av < mn)
++        av = mn;
++    if (av > mx)
++        av = mx;
++    unsigned knee = 0, top = 0;
++    const char *why = dvbridge_brighter_curve_of(d->brighter == DVBRIDGE_DV_BRIGHTER_MIDTONES, mx, av,
++                                                 d->cm40_auto_peak_pq, c->source_max_pq, &knee, &top);
++    if (why) {
++        d->reading.bright_none = why;
++        return false;
++    }
++    d->bright[0] = knee;
++    d->bright[1] = mx;
++    d->bright[2] = top;
++    l1[0] = dvbridge_brighter_code(mn, knee, mx, top);
++    l1[1] = top;
++    l1[2] = dvbridge_brighter_code(av, knee, mx, top);
++    return true;
++}
++
+ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetadata *m, double pts,
+                                         int source, unsigned cover)
+ {
+@@ -1044,6 +1151,9 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     d->reading.black_l2 = d->reading.black_l8 = d->reading.black_clamped = 0;
+     d->reading.black_l2_added = false;
+     d->reading.black_l2_none = NULL;
++    d->reading.bright_left_out = 0;
++    d->reading.bright_l3 = false;
++    d->reading.bright_none = NULL;
+     /* 6.2.1 table 3: dm_metadata() */
+     d->size = 0;
+     d->payload[d->size++] = 0; /* reserved_0x00_8bits */
+@@ -1145,8 +1255,13 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+     }
+     /* Hades: the black step (black_step) on a frame that sends no trims: a level 2 block of its own, after the
+      * level 1 block and before every block of a higher level (the level 5 block among them, 6.2.2) */
+-    const bool l8_sent = rpu_l8 && !d->cm29_only && !d->no_trims && !d->cm40_dropped;
+-    bool black_l2 = d->black_step && (!rpu_l2 || d->no_trims) && !l8_sent && d->cm40_auto_peak_pq;
++    /* Hades: more brightness (brighter): whether the scene of this frame is taken up, its curve and the level 1 block
++     * sent in place of the video's; while it is, the trims of the video are left out, as no_trims leaves them out */
++    unsigned bright_l1[3] = {0u, 0u, 0u};
++    const bool raised = dvbridge_dv_brighter(d, m, c, bright_l1);
++    const bool trims_out = d->no_trims || raised;
++    const bool l8_sent = rpu_l8 && !d->cm29_only && !trims_out && !d->cm40_dropped;
++    bool black_l2 = d->black_step && (!rpu_l2 || trims_out) && !l8_sent && d->cm40_auto_peak_pq;
+     for (int i = 0; i < m->num_ext_blocks; i++) {
+         const AVDOVIDmData *e = ordered[i];
+         unsigned v[7] = {0}, n = 0; /* the values of a block of level 1, 2 or 5, and how many */
+@@ -1168,8 +1283,12 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+                 d->reading.skipped_level = e->level;
+             continue;
+         }
+-        if (d->no_trims && (e->level == 2 || e->level == 8 || e->level == 10))
++        if (trims_out && (e->level == 2 || e->level == 8 || e->level == 10)) {
++            /* Hades: (and none while more brightness takes the scene up: they were made for it as mastered) */
++            if (!d->no_trims && (e->level == 2 || (!d->cm29_only && !d->cm40_dropped)))
++                d->reading.bright_left_out++;
+             continue; /* Hades: the display is sent no trims */
++        }
+         switch (e->level) {
+         case 1: /* 6.2.1 table 5: content range */
+             DV_REFUSE(!area, "a level 1 block after the level 5 one"); l1++; l12++; n = 3;
+@@ -1190,6 +1309,9 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+              * instead of refusing every frame of the shot. */
+             if (v[2] < v[0]) v[2] = v[0];
+             if (v[2] > v[1]) v[2] = v[1];
++            /* Hades: more brightness (brighter): the scene's level 1 as its pixels are sent, its level 3 folded in */
++            if (raised)
++                memcpy(v, bright_l1, sizeof(bright_l1));
+             break;
+         case 2: /* trim pass */
+             DV_REFUSE(!area, "a level 2 block after the level 5 one"); l12++; n = 7;
+@@ -1268,9 +1390,15 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+                 v40_count = d->payload[count_pos];
+             }
+             uint8_t wire[32]; /* the payload of the block as it goes to the display */
+-            const bool kept = e->dvbridge_raw_magic == 0x41424456;
+-            const int size = kept ? dvbridge_cm4_wire(e->level, e->dvbridge_original_bytes,
+-                                                      e->dvbridge_original_length, wire) : -1;
++            /* Hades: more brightness (brighter): the level 3 block of a scene taken up, whose offsets are folded
++             * into the level 1 sent, goes with none (2048, 2048, 2048, as cm40_default's) */
++            static const uint8_t l3_none[5] = {0x80, 0x08, 0x00, 0x80, 0x00};
++            const bool l3_folded = raised && e->level == 3;
++            const bool kept = l3_folded || e->dvbridge_raw_magic == 0x41424456;
++            const int size = l3_folded ? dvbridge_cm4_wire(3, l3_none, 5, wire)
++                             : kept    ? dvbridge_cm4_wire(e->level, e->dvbridge_original_bytes,
++                                                           e->dvbridge_original_length, wire)
++                                       : -1;
+             /* (the level 5 block made for the raster, where the metadata have none, comes after
+              * level 4: its room is kept. Before the v4.0 part it is made already.) */
+             const unsigned room = DVBRIDGE_DV_MAX_PAYLOAD - (area ? 0 : 13);
+@@ -1317,6 +1445,8 @@ static inline bool dvbridge_dv_metadata(struct dvbridge_dv *d, const AVDOVIMetad
+             d->payload[count_pos]++;
+             if (v40)
+                 v40_written++;
++            if (l3_folded)
++                d->reading.bright_l3 = true;
+             continue;
+         }
+         case 6: continue; /* level 6 is the static HDR10 metadata: not sent in the tunnel */
+diff --git a/tools/dvbridge/dvbridge_render.c b/tools/dvbridge/dvbridge_render.c
+index 2283e462e3e4bf5c93ec7d9036fa7a90a335c0cc..8c3c510cfbe8b30606979c3a2ecc6be1bcf5c3dc 100644
+--- a/tools/dvbridge/dvbridge_render.c
++++ b/tools/dvbridge/dvbridge_render.c
+@@ -126,6 +126,9 @@ struct reuse_key {
+     uintptr_t upscaler;
+     /* Hades: the black lifted (dvbridge_render_set_black_lift()) */
+     unsigned black_lift;
++    /* Hades: more brightness and the display's peak that its curve is made with (dvbridge_render_set_brighter()) */
++    int brighter;
++    unsigned display_peak;
+ };
+ 
+ /* Hades: what a picture of dvbridge_render_hdr10() or dvbridge_render_plain() was drawn from, as a texture of hdr10
+@@ -196,6 +199,10 @@ struct dvbridge_renderer {
+     bool tunnel, tunnel_frame;
+     /* Hades: the black lifted in the pixels of standard output (dvbridge_render_set_black_lift()) */
+     unsigned black_lift;
++    /* Hades: more brightness (dvbridge_render_set_brighter()) and the display's peak (dvbridge_render_set_cm40()), the
++     * serializer's, kept here for the reuse key */
++    int brighter;
++    unsigned display_peak;
+     struct dvbridge_context *context;
+     struct dvbridge_candidate *pending;
+     /* Hades: why the metadata of the last render could not be mapped or sent (dvbridge_render_refused()) */
+@@ -404,8 +411,10 @@ struct active_mask {
+     bool called, failed;
+     const uint32_t *packets;
+     uint32_t count, flip;
+-    /* Hades: packed: the black lifted (dvbridge_render_set_black_lift(); 0: not) */
++    /* Hades: packed: the black lifted (dvbridge_render_set_black_lift(); 0: not), and the curve of more brightness
++     * as luma codes (brighter_codes(); 0 0 0: none) */
+     uint32_t lift;
++    unsigned bright[3];
+     bool early_mask, early_called;
+     /* Hades: Low-Latency (mask_low_latency()): the display's peak in PQ, and the test pattern; and the display's
+      * black as a share of that peak in PQ (0: none, the black of the source kept) */
+@@ -446,7 +455,7 @@ static struct pl_hook_res skip_inactive_area(struct active_mask *mask, const str
+     mask->early_called = true;
+ 
+     /* The shader's variables, in this order; only the first when not packed. */
+-    const struct pl_shader_var vars[5] = {
++    const struct pl_shader_var vars[6] = {
+         /* The active picture on the raster: x0, y0, x1, y1. */
+         { .var = pl_var_vec4("early_area"), .data = mask->rect, .dynamic = true },
+         /* The 512 packet words (16 packets of 32), as uvec4 dv_words[128]. */
+@@ -467,6 +476,12 @@ static struct pl_hook_res skip_inactive_area(struct active_mask *mask, const str
+         { .var = pl_var_uint("dv_flip"), .data = &mask->flip, .dynamic = true },
+         /* Hades: the black lifted, in luma codes (0: not). */
+         { .var = pl_var_uint("dv_lift"), .data = &mask->lift, .dynamic = true },
++        /* Hades: more brightness, its curve in luma codes (0 0 0: none); the bars are black, which it leaves. */
++        {
++            .var = {.name = "dv_bright", .type = PL_VAR_UINT, .dim_v = 3, .dim_m = 1, .dim_a = 1},
++            .data = mask->bright,
++            .dynamic = true,
++        },
+     };
+ 
+     static const char body_packed[] =
+@@ -537,7 +552,7 @@ static struct pl_hook_res skip_inactive_area(struct active_mask *mask, const str
+         .input = PL_SHADER_SIG_COLOR,
+         .output = PL_SHADER_SIG_COLOR,
+         .variables = vars,
+-        .num_variables = packed ? 5 : 1,
++        .num_variables = packed ? 6 : 1,
+     };
+ 
+     mask->failed = pl_shader_is_compute(p->sh) || !pl_shader_custom(p->sh, &shader);
+@@ -581,7 +596,7 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+      * bars (bars_written_in_this_shader() makes sure of that), not uploaded a
+      * second time: then only the active area is declared.
+      */
+-    const struct pl_shader_var vars[5] = {
++    const struct pl_shader_var vars[6] = {
+         /* The active picture on the raster: x0, y0, x1, y1. */
+         { .var = pl_var_vec4("active_area"), .data = mask->rect, .dynamic = true },
+         /* The 512 packet words (16 packets of 32), as uvec4 dv_words[128]. */
+@@ -602,6 +617,12 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         { .var = pl_var_uint("dv_flip"), .data = &mask->flip, .dynamic = true },
+         /* Hades: the black lifted, in luma codes (0: not). */
+         { .var = pl_var_uint("dv_lift"), .data = &mask->lift, .dynamic = true },
++        /* Hades: more brightness, its curve in luma codes (0 0 0: none). */
++        {
++            .var = {.name = "dv_bright", .type = PL_VAR_UINT, .dim_v = 3, .dim_m = 1, .dim_a = 1},
++            .data = mask->bright,
++            .dynamic = true,
++        },
+     };
+ 
+     static const char body[] =
+@@ -630,6 +651,22 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         "    float pk_y = dot(pk_rgb, vec3(.2627, .6780, .0593));\n"
+         /* Step 3: the luma code, BT.2100 narrow range at 12 bits: Round(3504 Y + 256). */
+         "    uint pk_luma = uint(floor(256.0 + 3504.0 * pk_y + .5));\n"
++        /*
++         * Hades: before step 3a, more brightness (dv_bright, none by default),
++         * before the black is lifted and before the metadata bit: the codes of
++         * dvbridge_brighter_code() (dvbridge_gl_pack.h), as pack_gles300.frag
++         * makes them.
++         */
++        "    if (dv_bright.z > dv_bright.y && dv_bright.y > dv_bright.x && pk_luma > dv_bright.x) {\n"
++        "        if (pk_luma >= dv_bright.y) {\n"
++        "            pk_luma = max(pk_luma, dv_bright.z);\n"
++        "        } else {\n"
++        "            uint pk_d = dv_bright.y - dv_bright.x;\n"
++        "            uint pk_u = pk_luma - dv_bright.x;\n"
++        "            uint pk_q = 16u * pk_u * (dv_bright.z - dv_bright.y) / pk_d;\n"
++        "            pk_luma += (pk_q * pk_u + 8u * pk_d) / (16u * pk_d);\n"
++        "        }\n"
++        "    }\n"
+         /*
+          * Hades: step 3a, the black lifted (dv_lift, 0 by default), before the
+          * metadata bit: the codes of dvbridge_black_lift_code() (dvbridge_gl_pack.h)
+@@ -705,7 +742,7 @@ static struct pl_hook_res pack_active_area(void *priv, const struct pl_hook_para
+         .input = PL_SHADER_SIG_COLOR,
+         .output = PL_SHADER_SIG_COLOR,
+         .variables = vars,
+-        .num_variables = mask->early_mask ? 1 : 5,
++        .num_variables = mask->early_mask ? 1 : 6,
+     };
+ 
+     mask->failed = mask->failed ||
+@@ -1550,6 +1587,20 @@ static const struct dvbridge_source_params *transport_params(const struct dvbrid
+ }
+ 
+ /* Hades: the transport of the composed planes (and of the picture drawn over, layer) into a framebuffer */
++/* Hades: more brightness (dvbridge_render_set_brighter()): the curve of the frame prepared (dvbridge_brighter_curve(),
++ * 12-bit PQ) as luma codes of a transport whose code of black is black and that has scale codes from black to PQ 1
++ * (dvbridge_brighter_code_of()); 0 0 0, none, where the frame is not taken up, and in Low-Latency, whose picture is
++ * mapped to the display */
++static void brighter_codes(const struct dvbridge_renderer *r, unsigned black, double scale, unsigned codes[3])
++{
++    unsigned pq[3];
++    codes[0] = codes[1] = codes[2] = 0u;
++    if (r->low_latency || !dvbridge_brighter_curve(r->pending, pq))
++        return;
++    for (int i = 0; i < 3; ++i)
++        codes[i] = dvbridge_brighter_code_of(pq[i], black, scale);
++}
++
+ static bool source_pack(struct dvbridge_renderer *r, unsigned layer, unsigned framebuffer, bool flip)
+ {
+     unsigned count = 0, margins[4];
+@@ -1562,6 +1613,16 @@ static bool source_pack(struct dvbridge_renderer *r, unsigned layer, unsigned fr
+         timer_begin(r, TIMER_PACK_SOURCE);
+     /* Hades: the black lifted (dvbridge_render_set_black_lift()), in standard output only */
+     dvbridge_source_black_lift(r->source_packer, r->low_latency ? 0u : r->black_lift);
++    /* Hades: more brightness (dvbridge_render_set_brighter()), as codes of the representation it is packed in */
++    {
++        const struct dvbridge_source_params *tp = transport_params(r);
++        unsigned bright[3] = {0u, 0u, 0u};
++        if (tp && tp->ycc_forward[0] > 0.0f) {
++            const unsigned black = tp->black[0] > 0 ? (unsigned)tp->black[0] : 0u;
++            brighter_codes(r, black, 4096.0 / (double)tp->ycc_forward[0], bright);
++        }
++        dvbridge_source_brighter(r->source_packer, bright);
++    }
+     const bool packed = luma && dvbridge_source_pack(r->source_packer, transport_params(r), luma,
+                                                      r->pack_w, r->pack_h, r->geometry.x,
+                                                      r->geometry.y, layer, margins, framebuffer,
+@@ -1673,6 +1734,8 @@ static bool reuse_key_of(const struct dvbridge_renderer *r, const struct pl_fram
+     k->early = early;
+     k->step = r->step;
+     k->black_lift = r->black_lift;
++    k->brighter = r->brighter;
++    k->display_peak = r->display_peak;
+     k->base_transfer = r->base_transfer;
+     k->gui_level = r->gui_level;
+     k->gamut_asked = r->gamut_asked;
+@@ -2277,6 +2340,10 @@ static bool render(struct dvbridge_renderer *r, const struct pl_frame *source,
+     mask.packets = dvbridge_packets(r->pending, &mask.count);
+     /* Hades: the black lifted, in the transport of standard output only */
+     mask.lift = packed && !r->low_latency ? r->black_lift : 0u;
++    /* Hades: more brightness, in the transport of standard output only (ITU-R BT.2100 narrow range: black 256, 3504
++     * codes to PQ 1) */
++    if (packed)
++        brighter_codes(r, 256u, 3504.0, mask.bright);
+     /* Hades: Low-Latency: mapped to the display (as dvbridge_render_hdr10() maps a picture with the
+      * same mapping) and within its peak; the test pattern covers the raster, bars too */
+     struct pl_color_map_params ll_color;
+@@ -4476,6 +4543,9 @@ bool dvbridge_render_reference(struct dvbridge_renderer *ref, const struct dvbri
+         dvbridge_render_set_upscaler(ref, main->upscaler);
+     ref->upscale_failed = main->upscale_failed;
+     ref->upscale_uncomposed = main->upscale_uncomposed;
++    /* (Hades: and more brightness, whose curve comes with main's metadata, for the reuse key) */
++    ref->brighter = main->brighter;
++    ref->display_peak = main->display_peak;
+     dvbridge_gl_drain_errors();
+     struct dvbridge_gl_state state;
+     save_gl_state(&state);
+@@ -4821,6 +4891,23 @@ void dvbridge_render_set_black_lift(struct dvbridge_renderer *r, int lift)
+         r->black_lift = lift < 0 ? 0u : lift > DVBRIDGE_BLACK_LIFT_MAX ? DVBRIDGE_BLACK_LIFT_MAX : (unsigned)lift;
+ }
+ 
++/* Hades: more brightness as the serializer is told it: in standard output only. A picture of Low-Latency is mapped
++ * to the display and sends no metadata: nothing of it is taken up (brighter_codes()), and so neither its level 1
++ * block nor its trims are made otherwise, nor is a scene said to be taken up (dvbridge_candidate_reading()). */
++static void brighter_to_serializer(struct dvbridge_renderer *r)
++{
++    dvbridge_set_brighter(r->context, r->low_latency ? DVBRIDGE_BRIGHTER_OFF : r->brighter);
++}
++
++void dvbridge_render_set_brighter(struct dvbridge_renderer *r, int mode)
++{
++    if (!r)
++        return;
++    r->brighter = mode == DVBRIDGE_BRIGHTER_HIGHLIGHTS || mode == DVBRIDGE_BRIGHTER_MIDTONES ? mode
++                                                                                         : DVBRIDGE_BRIGHTER_OFF;
++    brighter_to_serializer(r);
++}
++
+ void dvbridge_render_set_form(struct dvbridge_renderer *r, int l5, unsigned form)
+ {
+     if (r)
+@@ -4841,8 +4928,11 @@ void dvbridge_render_refresh_all(struct dvbridge_renderer *r, bool all)
+ 
+ void dvbridge_render_set_cm40(struct dvbridge_renderer *r, int mode, unsigned display_peak_pq)
+ {
+-    if (r)
+-        dvbridge_set_cm40(r->context, mode, display_peak_pq);
++    if (!r)
++        return;
++    dvbridge_set_cm40(r->context, mode, display_peak_pq);
++    /* (Hades: the peak that the curve of more brightness is made with, for the reuse key) */
++    r->display_peak = display_peak_pq;
+ }
+ 
+ void dvbridge_render_ignore_l5(struct dvbridge_renderer *r, unsigned video, const unsigned offsets[4],
+@@ -5167,6 +5257,13 @@ bool dvbridge_render_pack(struct dvbridge_renderer *r, struct dvbridge_gl_packer
+         timer_begin(r, TIMER_PACK_CONVERTED);
+         /* Hades: the black lifted (dvbridge_render_set_black_lift()), in standard output only */
+         dvbridge_gl_packer_black_lift(packer, r->low_latency ? 0u : r->black_lift);
++        /* Hades: more brightness (dvbridge_render_set_brighter()): the converted transport is in ITU-R BT.2100 narrow
++         * range */
++        {
++            unsigned bright[3];
++            brighter_codes(r, 256u, 3504.0, bright);
++            dvbridge_gl_packer_brighter(packer, bright);
++        }
+         const bool packed = dvbridge_gl_pack(packer, rgb, framebuffer, width, height, packets, count, flip);
+         timer_end(r, TIMER_PACK_CONVERTED);
+         /* Hades: a frame sent converted at level 1 of the conversion under the GUI */
+@@ -5230,6 +5327,8 @@ bool dvbridge_render_set_low_latency(struct dvbridge_renderer *r,
+                                     dvbridge_hdr10_mapping_valid(mapping));
+     r->low_latency = mapping && valid;
+     r->ll_mapping = r->low_latency ? *mapping : (struct dvbridge_hdr10_mapping){0};
++    /* Hades: more brightness, in standard output only */
++    brighter_to_serializer(r);
+     /* Hades: its gamut mapping table, made ahead while nothing waits for it */
+     if (r->low_latency)
+         gamut_ahead_start(r, &r->ll_mapping);
+diff --git a/tools/dvbridge/dvbridge_render.h b/tools/dvbridge/dvbridge_render.h
+index 9592cb91dcf898124d2dc6b1a8f31a31fad31f62..bae17f3ac4c6ad1c924e761f48a959e8bf209e6d 100644
+--- a/tools/dvbridge/dvbridge_render.h
++++ b/tools/dvbridge/dvbridge_render.h
+@@ -765,6 +765,16 @@ void dvbridge_render_set_black_step(struct dvbridge_renderer *renderer, int step
+  * From the next frame packed; 0, the default: the picture's codes, the same bytes as without it. */
+ #define DVBRIDGE_RENDER_BLACK_LIFT 1
+ void dvbridge_render_set_black_lift(struct dvbridge_renderer *renderer, int lift);
++/* Hades: more brightness in standard (TV-led) output, a choice that is not the most faithful
++ * (videoscreen.hadesdvbrighter, DVBRIDGE_BRIGHTER_* of dvbridge_core.h): a scene of a video whose brightest is below
++ * the display's peak (the one given to dvbridge_render_set_cm40()) and above 100 cd/m2 is taken up towards that peak,
++ * in its pixels in every transport of a frame with metadata (dvbridge_brighter_code() of dvbridge_gl_pack.h: the
++ * source transport, the converted one and the direct way) and in the level 1 block that the display is sent, the
++ * trims of the video left out while it is (dvbridge_set_brighter()); never in Low-Latency, whose picture is mapped to
++ * the display ("Brighter than mastered", dvbridge_hdr10_mapping::expand, takes that one up), nor in the frames of the
++ * menus. From the next frame prepared; DVBRIDGE_BRIGHTER_OFF, the default: the same bytes as without it. */
++#define DVBRIDGE_RENDER_BRIGHTER 1
++void dvbridge_render_set_brighter(struct dvbridge_renderer *renderer, int mode);
+ /* Hades: whether a frame whose RPU has no content mapping v4.0 part is sent with dovi_tool's default one
+  * (dvbridge_set_cm40_default()); false by default */
+ void dvbridge_render_add_cm40_default(struct dvbridge_renderer *renderer, bool add);
+diff --git a/tools/dvbridge/dvbridge_source.c b/tools/dvbridge/dvbridge_source.c
+index c7a4670bc6f8a4c3ce7bd5249d0241a28c6aad68..aeed850a2f94cbfa9f5f79d3c893ac75ad92685f 100644
+--- a/tools/dvbridge/dvbridge_source.c
++++ b/tools/dvbridge/dvbridge_source.c
+@@ -836,8 +836,8 @@ static const char PICTURE[] =
+     /* bits of the 12-bit chroma samples (ETSI GS CCM 001 V1.1.1, clause 6.4), and */ \
+     /* the bytes of a 12-bit YCbCr 4:2:2 pixel sent through an RGB888 framebuffer. */ \
+     /* They read only the uniforms metadata_words[128] and packet_count, which the */ \
+-    /* including shader declares (as highp) before this text (Hades: and black_lift, */ \
+-    /* declared here, with COMMON's black). */ \
++    /* including shader declares (as highp) before this text (Hades: and black_lift and */ \
++    /* brighter, declared here, with COMMON's black). */ \
+     /* All integer work is highp: a pixel index reaches 3840 * 2160 and a metadata */ \
+     /* word has 32 bits, more than mediump guarantees. */ \
+     /* Parity of v: 1 when an odd number of its bits are set (the XOR of all bits). */ \
+@@ -915,12 +915,28 @@ static const char PICTURE[] =
+     "    highp uint span = 4u * black_lift;\n" \
+     "    highp uint r = span - min(y - b, span);\n" \
+     "    return y + (r * r + 8u * black_lift) / (16u * black_lift);\n" \
++    "}\n" \
++    /* Hades: more brightness (dvbridge_source_brighter(), 0 0 0: none), a choice that is not the */ \
++    /* most faithful: the luma code y of a scene that it takes up, on its curve (its knee, the */ \
++    /* scene's brightest and the code that goes to). Integers: the codes of */ \
++    /* dvbridge_brighter_code() (dvbridge_gl_pack.h). */ \
++    "uniform highp uvec3 brighter;\n" \
++    "highp uint ccm_bright(highp uint y)\n" \
++    "{\n" \
++    "    if (brighter.z <= brighter.y || brighter.y <= brighter.x || y <= brighter.x)\n" \
++    "        return y;\n" \
++    "    if (y >= brighter.y)\n" \
++    "        return max(y, brighter.z);\n" \
++    "    highp uint d = brighter.y - brighter.x;\n" \
++    "    highp uint u = y - brighter.x;\n" \
++    "    highp uint q = 16u * u * (brighter.z - brighter.y) / d;\n" \
++    "    return y + (q * u + 8u * d) / (16u * d);\n" \
+     "}\n"
+ /* and the end of main(): p, y and c in scope (the raster position, the luma and chroma codes).
+- * Hades: y with the black lifted first (ccm_lift(): y itself where it is not), so that the scrambling
+- * of the metadata bit takes the luma that is sent. */
++ * Hades: y taken up by more brightness (ccm_bright()) and with the black lifted (ccm_lift()) first, y
++ * itself where neither is asked, so that the scrambling of the metadata bit takes the luma that is sent. */
+ #define CCM_END \
+-    "    y = ccm_lift(y);\n" \
++    "    y = ccm_lift(ccm_bright(y));\n" \
+     /* Clause 6.4.1: raster-order index of the pixel, i = W*row + column with */ \
+     /* W = 3840 (row 0 at the top). Only a pixel inside the picture's columns */ \
+     /* and rows is indexed; every pixel of a 3840x2160 target is. */ \
+@@ -1746,6 +1762,8 @@ struct cache_key {
+     uint64_t composite;
+     /* Hades: the black lifted (dvbridge_source_black_lift()) */
+     unsigned lift;
++    /* Hades: and the curve of more brightness (dvbridge_source_brighter()) */
++    unsigned bright[3];
+ };
+ 
+ struct texture {
+@@ -2008,7 +2026,7 @@ static const char *const COMMON_NAMES[] = {"luma_plane", "chroma_rows", "picture
+ 
+ /* the uniforms of pass 4 besides COMMON's (Hades: in either of its forms) */
+ struct pack_uniforms {
+-    GLint drawn, has_layer, code_max, ycc_inverse, lms_inverse, words, count, flip, lift;
++    GLint drawn, has_layer, code_max, ycc_inverse, lms_inverse, words, count, flip, lift, bright;
+ };
+ 
+ struct dvbridge_source_packer {
+@@ -2048,13 +2066,15 @@ struct dvbridge_source_packer {
+     bool quad_gui;
+     struct {
+         GLint has_layer, code_max, ycc_inverse, lms_inverse, words, count, flip, gui, peak, gamma,
+-            tiles, mode, tflip, lift;
++            tiles, mode, tflip, lift, bright;
+     } g;
+     /* Hades: (and the GUI's tone curve, asked with its white) */
+     float inplace_asked, inplace_peak, inplace_gamma_asked, inplace_gamma;
+     bool inplace, inplace_failed;
+     /* Hades: the black lifted in pass 4 (dvbridge_source_black_lift()) */
+     unsigned lift;
++    /* Hades: the curve of more brightness in pass 4 (dvbridge_source_brighter()) */
++    unsigned bright[3];
+     unsigned inplace_gui;
+     /* Hades: pass 8, its uniforms, the codes that it writes, and the form of pass 4 that takes them
+      * (pack_pairs: its uniforms w, wc and those of w_more). Both programs or neither: where one of
+@@ -2355,7 +2375,7 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     GLint previous = 0;
+     glGetIntegerv(GL_CURRENT_PROGRAM, &previous);
+     static const char *const pack[] = {"drawn", "has_layer", "code_max", "ycc_inverse",
+-        "lms_inverse", "metadata_words", "packet_count", "flip_y", "black_lift"};
++        "lms_inverse", "metadata_words", "packet_count", "flip_y", "black_lift", "brighter"};
+     static const char *const pairs[] = {"drawn", "code_max", "ycc_inverse", "lms_inverse",
+         "drawn_tiles", "tiles_mode", "tiles_flip", "apart"};
+     static const char *const pairs_corr[] = {"drawn", "code_max", "ycc_inverse", "lms_inverse",
+@@ -2569,7 +2589,7 @@ static struct dvbridge_source_packer *create_packer(bool allow_quad)
+     {
+         static const char *const pack_gui[] = {"has_layer", "code_max", "ycc_inverse",
+             "lms_inverse", "metadata_words", "packet_count", "flip_y", "gui", "gui_peak", "gui_gamma",
+-            "drawn_tiles", "tiles_mode", "tiles_flip", "black_lift"};
++            "drawn_tiles", "tiles_mode", "tiles_flip", "black_lift", "brighter"};
+         _Static_assert(sizeof(p->g) == COUNT(pack_gui) * sizeof(GLint), "pack_gui uniforms");
+         /* (Hades: with quad operations where they are made, else as it is written: PAIR_CODES) */
+         for (int form = quad_ops ? 0 : 1; form < 2 && !p->pack_gui; ++form) {
+@@ -3584,6 +3604,14 @@ void dvbridge_source_black_lift(struct dvbridge_source_packer *p, unsigned lift)
+         p->lift = lift < DVBRIDGE_BLACK_LIFT_MAX ? lift : DVBRIDGE_BLACK_LIFT_MAX;
+ }
+ 
++void dvbridge_source_brighter(struct dvbridge_source_packer *p, const unsigned codes[3])
++{
++    if (!p)
++        return;
++    for (int i = 0; i < 3; ++i)
++        p->bright[i] = codes && codes[2] > codes[1] ? codes[i] : 0u;
++}
++
+ void dvbridge_source_gui_cache(struct dvbridge_source_packer *p, bool use)
+ {
+     if (!p)
+@@ -3651,6 +3679,7 @@ static bool make_cached_tiles(struct dvbridge_source_packer *p,
+     key.gui_h = p->gui_h;
+     key.composite = p->drawn_key;
+     key.lift = p->lift;
++    memcpy(key.bright, p->bright, sizeof(key.bright));
+     /* the copy of the GUI texture that its texels are compared with, of its size (made: every texel
+      * transparent, which no opaque texel is) */
+     const bool fresh = !p->gui_prev.texture || p->gui_prev.w != p->gui_w || p->gui_prev.h != p->gui_h;
+@@ -4119,6 +4148,7 @@ bool dvbridge_source_pack(struct dvbridge_source_packer *p,
+         glUniform1ui(p->g.count, count);
+         glUniform1ui(p->g.flip, flip_y);
+         glUniform1ui(p->g.lift, p->lift);
++        glUniform3ui(p->g.bright, p->bright[0], p->bright[1], p->bright[2]);
+         glDrawArrays(GL_TRIANGLES, 0, tiled_vertices(how));
+         const bool ok = glGetError() == GL_NO_ERROR;
+         if (!ok) {
+@@ -4156,6 +4186,7 @@ bool dvbridge_source_pack(struct dvbridge_source_packer *p,
+     glUniform1ui(u->count, count);
+     glUniform1ui(u->flip, flip_y);
+     glUniform1ui(u->lift, p->lift);
++    glUniform3ui(u->bright, p->bright[0], p->bright[1], p->bright[2]);
+     glDrawArrays(GL_TRIANGLES, 0, tiled_vertices(how));
+     if (!cached)
+         return end(&state, true);
+diff --git a/tools/dvbridge/dvbridge_source.h b/tools/dvbridge/dvbridge_source.h
+index cb70bfe1e411cca4c6410ed57669c1383f4aa15c..317d13148678f093adb5cc0af2a22488c531bec4 100644
+--- a/tools/dvbridge/dvbridge_source.h
++++ b/tools/dvbridge/dvbridge_source.h
+@@ -296,6 +296,13 @@ bool dvbridge_source_pack(struct dvbridge_source_packer *packer,
+  * (videoscreen.hadesdvblacklift, issue #37). What the GUI cache keeps is kept for one lift. */
+ #define DVBRIDGE_SOURCE_BLACK_LIFT 1
+ void dvbridge_source_black_lift(struct dvbridge_source_packer *packer, unsigned lift);
++/* Hades: more brightness in the pixels of dvbridge_source_pack() from the next call on (videoscreen.hadesdvbrighter,
++ * a choice that is not the most faithful): codes, the curve of the scene as luma codes of the picture's representation
++ * (dvbridge_brighter_code() of dvbridge_gl_pack.h: the knee, the scene's brightest and the code it goes to), on the
++ * luma of every pixel before the black is lifted and the metadata bit is put into its chroma; NULL or t <= s, the
++ * default: none. What the GUI cache keeps is kept for one curve. */
++#define DVBRIDGE_SOURCE_BRIGHTER 1
++void dvbridge_source_brighter(struct dvbridge_source_packer *packer, const unsigned codes[3]);
+ /* Hades: the last dvbridge_source_pack() was of a picture whose decoding is not affine, with
+  * something drawn over it, and its pixels drawn over were not converted by the pass of their own
+  * (it could not be made on this GPU, or not drawn): the transport converted them as before. */
+diff --git a/tools/dvbridge/pack_gles300.frag b/tools/dvbridge/pack_gles300.frag
+index c1c21474a13a54ba68b2331dfc0e18f39dfa2271..c6480018b08f58b9538120abc7846d412c101290 100644
+--- a/tools/dvbridge/pack_gles300.frag
++++ b/tools/dvbridge/pack_gles300.frag
+@@ -44,6 +44,11 @@ uniform uint flip_y;
+ // A choice that is not the most faithful (dvbridge_gl_packer_black_lift()).
+ uniform uint black_lift;
+ 
++// Hades: more brightness, the curve of a scene that it takes up as luma codes: its knee,
++// the scene's brightest and the code that goes to (0 0 0: none; Low-Latency: none). A
++// choice that is not the most faithful (dvbridge_gl_packer_brighter()).
++uniform uvec3 brighter;
++
+ out vec4 color;
+ 
+ // ITU-R BT.2020, non-constant luminance: Y = Kr R + Kg G + Kb B with
+@@ -253,6 +258,20 @@ void main()
+     // D = Round((219 Y + 16) * 2^(n - 8)) = Round(3504 Y + 256).
+     uint luma = uint(floor(256.0 + 3504.0 * y + .5));
+ 
++    // Hades: before step 3a, more brightness (brighter, none by default), before
++    // the black is lifted and before the metadata bit: the codes of
++    // dvbridge_brighter_code() (dvbridge_gl_pack.h), the curve of the scene.
++    if (brighter.z > brighter.y && brighter.y > brighter.x && luma > brighter.x) {
++        if (luma >= brighter.y) {
++            luma = max(luma, brighter.z);
++        } else {
++            uint d = brighter.y - brighter.x;
++            uint u = luma - brighter.x;
++            uint q = 16u * u * (brighter.z - brighter.y) / d;
++            luma += (q * u + 8u * d) / (16u * d);
++        }
++    }
++
+     // Hades: Step 3a: the black lifted (black_lift, 0 by default), before the
+     // metadata bit, whose scrambling takes this luma: raised by black_lift at
+     // black (256) and below it, less and less above it, and not at all from
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+index 6b0b6950567109fe58ff18a8f250d6bf64607bb1..d03a2c45f4508f443825b7ab5d0bed3e4826e80a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.cpp
+@@ -699,6 +699,8 @@ bool CDVBridgeGLES::Initialize(bool allowSoftware)
+   dvbridge_render_set_black_step(m_renderer, m_blackStep);
+   // ... and the black lifted in the pixels (SetBlackLift())
+   dvbridge_render_set_black_lift(m_renderer, m_blackLift);
++  // ... and brighter than mastered in standard output (SetBrighter())
++  dvbridge_render_set_brighter(m_renderer, m_brighter);
+   pl_opengl_wrap_params output{};
+   output.width = 3840;
+   output.height = 2160;
+@@ -1001,6 +1003,12 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+       }
+       // ... and where the v4.0 part cannot be carried in this stream
+       m_pendingDetail.cm40Dropped = reading.cm40_dropped != 0;
++      // Hades: the scene taken up by brighter than mastered in standard output (SetBrighter())
++      if (reading.bright[2] > reading.bright[1])
++      {
++        m_pendingDetail.brighter[0] = static_cast<int>(reading.bright[1]);
++        m_pendingDetail.brighter[1] = static_cast<int>(reading.bright[2]);
++      }
+       // Hades: the default v4.0 part added (videoscreen.hadesdvcm40), and whether automatically
+       m_pendingDetail.cm40Added = reading.cm40_added != 0;
+       m_pendingDetail.cm40Auto = reading.cm40_auto;
+@@ -1117,6 +1125,24 @@ bool CDVBridgeGLES::Prepare(const Layer& base, const Layer* enhancement,
+               reading.black_clamped ? StringUtils::Format(" ({} offsets held at the end of their range)",
+                                                           reading.black_clamped)
+                                     : std::string());
++        // Hades: brighter than mastered in standard output (videoscreen.hadesdvbrighter), once a video: the scene of
++        // this frame taken up, or why not
++        if (reading.brighter)
++          form += reading.bright[2] > reading.bright[1]
++                      ? StringUtils::Format(
++                            "; brighter than mastered (the setting, {}, not the most faithful): this scene's "
++                            "brightest, {:.0f} cd/m2, sent at {:.0f} cd/m2 in the pixels and in the level 1 block, "
++                            "from {:.0f} cd/m2 on; {} blocks of trims of the video left out while a scene is taken "
++                            "up{}",
++                            reading.brighter == DVBRIDGE_BRIGHTER_MIDTONES ? "highlights and mid-tones"
++                                                                           : "highlights",
++                            dvbridge_trim_pq_to_nits(reading.bright[1] / 4095.0),
++                            dvbridge_trim_pq_to_nits(reading.bright[2] / 4095.0),
++                            dvbridge_trim_pq_to_nits(reading.bright[0] / 4095.0), reading.bright_left_out,
++                            reading.bright_l3 ? ", and its level 3 block sent with no offsets (folded into level 1)"
++                                              : "")
++                      : StringUtils::Format("; brighter than mastered (the setting): this scene is not taken up, {}",
++                                            reading.bright_none ? reading.bright_none : "nothing to take up");
+         CLog::Log(LOGINFO, "DVBridge: the display is sent the metadata blocks of levels {}{}",
+                   levels.empty() ? std::string("(none)") : levels, form);
+         // Hades: the black adjustment on, where it most likely cannot act on this video: why, once a
+@@ -2240,6 +2266,12 @@ void CDVBridgeGLES::SetBlackLift(int codes)
+   dvbridge_render_set_black_lift(m_renderer, codes);
+ }
+ 
++void CDVBridgeGLES::SetBrighter(int mode)
++{
++  m_brighter = mode;
++  dvbridge_render_set_brighter(m_renderer, mode);
++}
++
+ unsigned int CDVBridgeGLES::TakeL1Changes()
+ {
+   const unsigned int changes = m_l1Changes;
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+index 3ec3a1fead5b25f8edbd60901fe50aceeaeaf033..22b251ab6c85b260a902f17ee9d15b33b3eac360 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/DVBridgeGLES.h
+@@ -314,6 +314,9 @@ public:
+     //! Hades: ... a curve that mapped nothing: the display holds the scene, whose brightness goes out as mastered
+     //! (dvbridge_render_hdr10plus_fits())
+     bool hdr10PlusFits = false;
++    //! Hades: brighter than mastered took this frame's scene up (SetBrighter()): its brightest
++    //! and the level 1 maximum sent in its place, as 12-bit PQ codes; -1 -1 where it did not
++    int brighter[2] = {-1, -1};
+     LevelDetail levelDetail; //!< Hades: what all its extension blocks say
+   };
+   const PresentedDetail& GetPresentedDetail() const { return m_presentedDetail; }
+@@ -481,6 +484,10 @@ public:
+   //! black, a choice that is not the most faithful (videoscreen.hadesdvblacklift,
+   //! dvbridge_render_set_black_lift()); 0 by default, the picture's codes
+   void SetBlackLift(int codes);
++  //! Hades: brighter than mastered in standard (TV-led) output, in the pixels and the level 1 block
++  //! sent, a choice that is not the most faithful (videoscreen.hadesdvbrighter,
++  //! dvbridge_render_set_brighter(): DVBRIDGE_BRIGHTER_*); off by default
++  void SetBrighter(int mode);
+   //! The prepared frame goes out in the source transport
+   bool SourceTransport() const { return m_prepared && m_pendingDetail.transport == 0; }
+ 
+@@ -830,6 +837,7 @@ private:
+   bool m_trimsWanted = true; //!< Hades: see SendTrims()
+   int m_blackStep = 0; //!< Hades: see SetBlackStep()
+   int m_blackLift = 0; //!< Hades: see SetBlackLift()
++  int m_brighter = 0; //!< Hades: see SetBrighter()
+   int m_l5Form = 0; //!< Hades: see SetMetadataForm()
+   unsigned int m_formWanted = 0;
+   const char* m_sourceWhyLogged = nullptr; //!< why a frame went out converted, last logged
+diff --git a/xbmc/settings/DisplaySettings.cpp b/xbmc/settings/DisplaySettings.cpp
+index 915133aaaac03b8715bdb4c2a59c9834aa5a0cb3..21323a40b36689991db3da15a9a8c8c48bb2bbcd 100644
+--- a/xbmc/settings/DisplaySettings.cpp
++++ b/xbmc/settings/DisplaySettings.cpp
+@@ -398,6 +398,7 @@ constexpr std::string_view HADES_RESET[] = {
+     "videoscreen.hadesdvl3neutral",
+     "videoscreen.hadesdvblackstep",
+     "videoscreen.hadesdvblacklift",
++    "videoscreen.hadesdvbrighter",
+     "videoscreen.hadesdvavibt2020",
+     "videoscreen.hadesdvkeeprepeats",
+     "videoscreen.hadesdvgamutfine",
+diff --git a/xbmc/settings/PictureDefaults.h b/xbmc/settings/PictureDefaults.h
+index 3dd5f3a800209f740747b5d6688cd3967b318af6..de36771c8b1d4de59027b7fabbea3b567604d087 100644
+--- a/xbmc/settings/PictureDefaults.h
++++ b/xbmc/settings/PictureDefaults.h
+@@ -94,6 +94,7 @@ inline const std::vector<Entry>& Entries()
+       {"videoscreen.hadesdvl3neutral", DV_NATIVE, 1, 54427, "level 3 added"},
+       {"videoscreen.hadesdvblackstep", DV_NATIVE, ANY_VALUE, 55834, "black adjusted"},
+       {"videoscreen.hadesdvblacklift", DV_NATIVE, ANY_VALUE, 64206, "black lifted"},
++      {"videoscreen.hadesdvbrighter", DV_NATIVE, ANY_VALUE, 60435, "brighter in standard Dolby Vision"},
+       // how it is sent
+       {"videoscreen.hadesdvtransport", DV_NATIVE, 0, 54428, "sent in IPT"},
+       {"videoscreen.hadesdvtransport", DV_NATIVE, 1, 54429, "converted to BT.2020"},
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 2c5194b7cc074e7b50689f56ad4ef74a83bd29c7..79e71100b9a38debd3e7a3a2a976fe849ec93228 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -640,6 +640,8 @@ public:
+   //! Hades: the black adjustment of standard (TV-led) Dolby Vision output (dvbridge_metadata.h, black_step)
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBLACKSTEP = "videoscreen.hadesdvblackstep";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVBLACKLIFT = "videoscreen.hadesdvblacklift";
++  //! Hades: brighter than mastered in standard (TV-led) Dolby Vision output (dvbridge_metadata.h, brighter)
++  static constexpr auto SETTING_VIDEOSCREEN_HADESDVBRIGHTER = "videoscreen.hadesdvbrighter";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVAVIBT2020 = "videoscreen.hadesdvavibt2020";
+   static constexpr auto SETTING_VIDEOSCREEN_HADESDVGAMUTFINE = "videoscreen.hadesdvgamutfine";
+   //! ... and whether a picture on the screen is kept there instead of being drawn again
+diff --git a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+index 015516a25d8676b1608f5640b8d9ebd8da9d1754..a9a1dda9cce5524890b6642d99be286e697fdc96 100644
+--- a/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
++++ b/xbmc/settings/dialogs/GUIDialogSettingsBase.cpp
+@@ -934,8 +934,9 @@ std::string CGUIDialogSettingsBase::GetLocalizedString(uint32_t labelId) const
+   // Hades: Dolby Vision for the menus: label, help
+   if (labelId == 60990 || labelId == 60991)
+     return CGUIUtils::GetHadesString(labelId, 52190 + (labelId - 60990));
+-  // Hades: SDR videos in Dolby Vision with the menus (Expert): label, help (the same numbers in Estuary)
+-  if (labelId == 60430 || labelId == 60431)
++  // Hades: SDR videos in Dolby Vision with the menus (Expert), and brighter than mastered in standard Dolby Vision
++  // (Expert): label, help (the same numbers in Estuary)
++  if (labelId == 60430 || labelId == 60431 || labelId == 60433 || labelId == 60434)
+     return CGUIUtils::GetHadesString(labelId, labelId);
+   // Hades: with Dolby Vision and HDR10+ in one video: label, help, values
+   if (labelId >= 60994 && labelId <= 60997)
+diff --git a/xbmc/windowing/gbm/DVEngineSettings.h b/xbmc/windowing/gbm/DVEngineSettings.h
+index 0b5f3708ed1522dff2f40dea67b38d367e69988f..d898cafe3a6a088ece596b3c498477ea0996f82b 100644
+--- a/xbmc/windowing/gbm/DVEngineSettings.h
++++ b/xbmc/windowing/gbm/DVEngineSettings.h
+@@ -123,6 +123,8 @@ struct CDVEngineSettings
+     int blackStep = 0;
+     //! videoscreen.hadesdvblacklift
+     int blackLift = 0;
++    //! videoscreen.hadesdvbrighter
++    int brighter = 0;
+   };
+   //! What advancedsettings.xml says (its defaults: nothing)
+   struct Advanced
+@@ -165,6 +167,9 @@ struct CDVEngineSettings
+   //! the black lifted in the pixels of standard output, in luma codes at black, not the most faithful
+   //! (CDVBridgeGLES::SetBlackLift())
+   int blackLift = 0;
++  //! brighter than mastered in standard output, in the pixels and the level 1 metadata, not the most faithful
++  //! (CDVBridgeGLES::SetBrighter(): DVBRIDGE_BRIGHTER_*)
++  int brighter = 0;
+   // what advancedsettings.xml decided, for the log
+   bool aheadByAdvanced = false;
+   bool stepByAdvanced = false;
+@@ -213,6 +218,7 @@ struct CDVEngineSettings
+     s.l3Neutral = read.l3Neutral;
+     s.blackStep = read.blackStep < -256 ? -256 : read.blackStep > 256 ? 256 : read.blackStep;
+     s.blackLift = read.blackLift < 0 ? 0 : read.blackLift > 256 ? 256 : read.blackLift;
++    s.brighter = read.brighter == 1 || read.brighter == 2 ? read.brighter : 0;
+     s.aviBt2020 = read.aviBt2020;
+     return s;
+   }
+@@ -284,6 +290,9 @@ struct CDVEngineSettings
+     if (blackLift)
+       text += ", the black lifted in the pixels by " + std::to_string(blackLift) +
+               " codes (not the most faithful)";
++    if (brighter)
++      text += std::string(", brighter than mastered in the pixels and the level 1 metadata, ") +
++              (brighter == 2 ? "highlights and mid-tones" : "highlights") + " (not the most faithful)";
+     if (aviBt2020)
+       text += "; the AVI InfoFrame of the tunnel says BT.2020";
+     if (!PathKept() || !StepKept())
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index 50993ecd456b16eb41afcf164a0d271217414603..4a3e44be7e0469e502d3e94ba01f8c587e9a772a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -8473,6 +8473,7 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+   read.l3Neutral = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVL3NEUTRAL, false);
+   read.blackStep = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKSTEP);
+   read.blackLift = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVBLACKLIFT);
++  read.brighter = integer(CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTER);
+   read.aviBt2020 = BoolSetting(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVAVIBT2020, false);
+   CDVEngineSettings::Advanced fromFile;
+   if (advanced)
+@@ -8503,6 +8504,7 @@ void CWinSystemGbmGLESContext::DVEngineRead()
+                                 m_dvEngine.l254Zero, m_dvEngine.l3Neutral);
+     m_dvBridge->SetBlackStep(m_dvEngine.blackStep);
+     m_dvBridge->SetBlackLift(m_dvEngine.blackLift);
++    m_dvBridge->SetBrighter(m_dvEngine.brighter);
+   }
+   // in the log the first time, and when they change
+   if (!m_dvEngineTold || !(m_dvEngine == m_dvEngineLogged))
+@@ -11532,7 +11534,8 @@ bool InfoFlashKey(const std::string& key)
+       "hades.dv.l",      "hades.dv.source", "hades.dv.blocks", "hades.dv.sent",
+       "hades.dv.notsent", "hades.dv.cm",     "hades.dv.layers", "hades.dv.state",
+       "hades.dv.reason", "hades.dv.transport", "hades.dv.signal", "hades.dv.display",
+-      "hades.out.",      "hades.audio.",    "hades.video.",    "hades.src."};
++      "hades.out.",      "hades.audio.",    "hades.video.",    "hades.src.",
++      "hades.dv.brighter"};
+   if (key == "hades.dv.l1changes" || key == "hades.audio.bitrate" || key == "hades.video.bitrate" ||
+       key == "hades.video.avgbitrate" || key == "hades.audio.srcrate" ||
+       key == "hades.audio.srcbits")
+@@ -11693,6 +11696,7 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+       {"hades.dv.composeout", ""},
+       {"hades.dv.composemaps", ""},
+       {"hades.dv.trims", ""},
++      {"hades.dv.brighter", ""},
+       {"hades.dv.origin", ""},
+       {"hades.dv.hdr10plus", ""},
+       // Hades: the video stream, for the labels named as in the CoreELEC builds
+@@ -11819,9 +11823,14 @@ void CWinSystemGbmGLESContext::PublishDVInfo(bool force)
+     const auto rpu = CountLevels(d.levels, d.levelCount);
+     info["hades.dv.blocks"] = DescribeLevels(rpu);
+     // Hades: the RPU has trims that the display is not sent, as the settings say
+-    // (videoscreen.hadesdvnotrims)
+-    if (!m_dvEngine.trims && (rpu.count(2) || rpu.count(8)))
++    // (videoscreen.hadesdvnotrims; or brighter than mastered took the scene up, videoscreen.hadesdvbrighter)
++    if ((!m_dvEngine.trims || d.brighter[0] >= 0) && (rpu.count(2) || rpu.count(8)))
+       info["hades.dv.trims"] = "out";
++    // Hades: brighter than mastered took the scene up (videoscreen.hadesdvbrighter): its brightest as mastered and
++    // the level 1 maximum sent in its place
++    if (d.brighter[0] >= 0)
++      info["hades.dv.brighter"] =
++          StringUtils::Format("{:.0f} / {:.0f}", PQToNits(d.brighter[0]), PQToNits(d.brighter[1]));
+     if (d.sentCount >= 0)
+     {
+       const auto sent = CountLevels(d.sent, static_cast<unsigned int>(d.sentCount));

@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:27:42 +0000
+Subject: [PATCH] [VideoPlayer] On x86, the DRM PRIME settings can be turned on
+ again
+
+Since 214b6bd, x86 shows "Allow using DRM PRIME decoder", "Allow
+hardware acceleration with DRM PRIME" and "PRIME Render Method" only
+if the decoder is on at start, so that they can be turned off but not
+on: no decoder of FFmpeg decodes to DRM PRIME in hardware on x86, and
+with the setting on, video that VAAPI could decode is decoded on the
+processor.
+
+Once off, though, the decoder could only be turned on again by editing
+guisettings.xml, where before it could be turned on and off from the
+settings. Here it can also be turned off by an answer: when a 3D LUT
+for SDR is chosen and a video of the DRM PRIME decoder plays, Kodi
+asks whether to turn the decoder off so that the LUT applies
+(CWinSystemGbmGLESContext::LutAskPrime()). After a yes, the setting
+was gone from the interface for good.
+
+On x86 the three settings now stay in the settings. While the decoder
+is off at start, they are shown at the expert level only, so they are
+not offered next to the everyday settings, and whoever wants the
+decoder back finds it there. With the decoder on, they keep their own
+levels. Nothing changes elsewhere.
+---
+ .../DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp     | 15 ++++++++++-----
+ .../HwDecRender/RendererDRMPRIME.cpp              |  9 ++++++---
+ 2 files changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+index adbd54ed5fec79cb3d5d1c324b95d4cc79ae22d3..197ea90d33bb4418106a71ac7231b573ebbc9363 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -139,10 +139,13 @@ void CDVDVideoCodecDRMPRIME::Register()
+     return;
+   }
+ 
+-  // DRM PRIME isn't supported on x86, so it's only offered there to turn it off
+-  const bool visible = CSysInfo::GetBuildTargetCpuFamily() != "x86" ||
+-                       settings->GetBool(CSettings::SETTING_VIDEOPLAYER_USEPRIMEDECODER);
+-  setting->SetVisible(visible);
++  // DRM PRIME isn't supported on x86, so while it is off there it is only offered at the expert
++  // level, where it can still be turned on again
++  const bool expertOnly = CSysInfo::GetBuildTargetCpuFamily() == "x86" &&
++                          !settings->GetBool(CSettings::SETTING_VIDEOPLAYER_USEPRIMEDECODER);
++  setting->SetVisible(true);
++  if (expertOnly)
++    setting->SetLevel(SettingLevel::Expert);
+ 
+   setting = settings->GetSetting(SETTING_VIDEOPLAYER_USEPRIMEDECODERFORHW);
+   if (!setting)
+@@ -151,7 +154,9 @@ void CDVDVideoCodecDRMPRIME::Register()
+     return;
+   }
+ 
+-  setting->SetVisible(visible);
++  setting->SetVisible(true);
++  if (expertOnly)
++    setting->SetLevel(SettingLevel::Expert);
+ 
+   CDVDFactoryCodec::RegisterHWVideoCodec("drm_prime", CDVDVideoCodecDRMPRIME::Create);
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+index 0dc9360ade9b064090fc542929848c5f5c484d7d..e9a42d61cfa271cf081a952e807cd8b796682e5d 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -100,9 +100,12 @@ void CRendererDRMPRIME::Register()
+   if (winSystem && std::dynamic_pointer_cast<CDRMAtomic>(winSystem->GetDrm()))
+   {
+     const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+-    const bool visible = CSysInfo::GetBuildTargetCpuFamily() != "x86" ||
+-                         settings->GetBool(CSettings::SETTING_VIDEOPLAYER_USEPRIMEDECODER);
+-    settings->GetSetting(CSettings::SETTING_VIDEOPLAYER_USEPRIMERENDERER)->SetVisible(visible);
++    // as the decoder's own settings: on x86, only at the expert level while the decoder is off
++    const auto setting = settings->GetSetting(CSettings::SETTING_VIDEOPLAYER_USEPRIMERENDERER);
++    setting->SetVisible(true);
++    if (CSysInfo::GetBuildTargetCpuFamily() == "x86" &&
++        !settings->GetBool(CSettings::SETTING_VIDEOPLAYER_USEPRIMEDECODER))
++      setting->SetLevel(SettingLevel::Expert);
+     VIDEOPLAYER::CRendererFactory::RegisterRenderer("drm_prime", CRendererDRMPRIME::Create);
+     return;
+   }
