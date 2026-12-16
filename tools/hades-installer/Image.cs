@@ -323,8 +323,15 @@ namespace Hades.Installer
 
         public static string FileHash(string path, Progress progress, Func<bool> cancelled)
         {
-            using (var sha = SHA256.Create())
             using (FileStream f = ImageFile.Open(path, 1 << 20))
+                return FileHash(f, progress, cancelled);
+        }
+
+        // The same, of a file that is open, from its first byte
+        public static string FileHash(FileStream f, Progress progress, Func<bool> cancelled)
+        {
+            f.Seek(0, SeekOrigin.Begin);
+            using (var sha = SHA256.Create())
             {
                 var buffer = new byte[Chunk];
                 long done = 0;

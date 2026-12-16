@@ -710,7 +710,9 @@ namespace Hades.Installer
             a.Mark = StorageMark(chosen.Hades.Disk, chosen.Hades.StorageOffset) ?? "";
             try
             {
-                File.WriteAllText(path, AttemptText(a), new UTF8Encoding(false));
+                // (next to the log, in a folder that the person can write: never through a link of its name, OwnFolder)
+                using (var own = new OwnFolder(Path.GetDirectoryName(path)))
+                    own.WriteWhole(AttemptName, new UTF8Encoding(false).GetBytes(AttemptText(a)));
                 Log.Line("restart into Hades: noted in " + path + (a.Mark.Length == 0 ? " (the storage of the drive was not read: " +
                          "whether Hades starts will not be told)" : ""));
             }
@@ -719,7 +721,11 @@ namespace Hades.Installer
 
         static void ForgetAttempt(string path)
         {
-            try { File.Delete(path); }
+            try
+            {
+                using (var own = new OwnFolder(Path.GetDirectoryName(path)))
+                    own.RemoveFile(Path.GetFileName(path));
+            }
             catch (Exception e) { Log.Line("restart into Hades: note not removed: " + e.Message); }
         }
 

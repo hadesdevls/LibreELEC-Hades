@@ -923,75 +923,107 @@ namespace Hades.Installer
         // and only then renamed to dest. A connection that is lost is tried again from where it stopped, up to tries requests;
         // a file made of pieces that does not match is downloaded once more from its first byte. progress(stage, done, total):
         // Engine.Checking while it is read back. Throws NetFailure, Untrusted, OperationCanceledException (the part is left:
-        // the caller removes it) or an error of the file.
+        // the caller removes it) or an error of the file. The part is only ever a plain file with one name in the folder of
+        // dest, which stays open meanwhile (OwnFolder): a part of that name that is a link, a junction or a second name of
+        // another file is neither written nor removed (NotPlainFile), and the part is written, renamed and removed through its
+        // own handle, never by its name again: this program runs as administrator, in a folder that the person can write.
         public static void DownloadFile(Opener open, ReleaseFile f, string dest, Engine.Progress progress, Func<bool> cancelled,
                                         int tries = 5, Action<int, Func<bool>> wait = null)
         {
-            string part = dest + ".part";
+            string name = Path.GetFileName(dest), part = name + ".part";
             bool wholeAgain = false;
             if (wait == null) wait = Pause;
             var buffer = new byte[1 << 20];
-            for (int attempt = 0; attempt < tries; ++attempt)
+            using (var folder = new OwnFolder(Path.GetDirectoryName(Path.GetFullPath(dest))))
             {
-                long have = File.Exists(part) ? new FileInfo(part).Length : 0;
-                if (have > f.Size || wholeAgain)
+                for (int attempt = 0; attempt < tries; ++attempt)
                 {
-                    File.Delete(part);
-                    have = 0;
-                    wholeAgain = false;
-                }
-                if (have < f.Size)
-                {
+                    FileStream file = folder.Existing(part, true);
                     try
                     {
-                        using (Answer a = open(f.Url, have))
+                        if (file != null && (file.Length > f.Size || wholeAgain))
                         {
-                            if (!a.Ranged) have = 0;
-                            using (var file = new FileStream(part, have > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
+                            OwnFolder.Remove(file);
+                            file.Dispose();
+                            file = null;
+                        }
+                        wholeAgain = false;
+                        long have = file != null ? file.Length : 0;
+                        if (have < f.Size)
+                        {
+                            try
                             {
-                                while (have < f.Size)
+                                using (Answer a = open(f.Url, have))
                                 {
-                                    if (cancelled != null && cancelled()) throw new OperationCanceledException();
-                                    int n = Receive(a, f.Url, buffer, (int)Math.Min(buffer.Length, f.Size - have));
-                                    if (n <= 0) break;
-                                    file.Write(buffer, 0, n);
-                                    have += n;
-                                    if (progress != null) progress(Downloading, have, f.Size);
-                                }
-                                file.Flush(true);
-                                if (have == f.Size && Receive(a, f.Url, buffer, 1) > 0)
-                                {
-                                    file.Close();
-                                    File.Delete(part);
-                                    throw new Untrusted(Shown(f.Url) + ": more than the " + f.Size + " bytes of the list");
+                                    if (!a.Ranged) have = 0;
+                                    if (file == null) file = folder.Make(part);
+                                    file.SetLength(have);
+                                    file.Seek(have, SeekOrigin.Begin);
+                                    while (have < f.Size)
+                                    {
+                                        if (cancelled != null && cancelled()) throw new OperationCanceledException();
+                                        int n = Receive(a, f.Url, buffer, (int)Math.Min(buffer.Length, f.Size - have));
+                                        if (n <= 0) break;
+                                        file.Write(buffer, 0, n);
+                                        have += n;
+                                        if (progress != null) progress(Downloading, have, f.Size);
+                                    }
+                                    file.Flush(true);
+                                    if (have == f.Size && Receive(a, f.Url, buffer, 1) > 0)
+                                    {
+                                        OwnFolder.Remove(file);
+                                        throw new Untrusted(Shown(f.Url) + ": more than the " + f.Size + " bytes of the list");
+                                    }
                                 }
                             }
+                            catch (NetFailure e)
+                            {
+                                // (a connection that is lost, or a server that does not answer: again, a little later. An error of
+                                // the file on the drive is no NetFailure, and is not tried again.)
+                                if (e.Missing || attempt + 1 >= tries) throw;
+                                wait(Math.Min(30, 1 << attempt), cancelled);
+                                continue;
+                            }
+                            if (have < f.Size)
+                            {
+                                if (attempt + 1 < tries) continue;
+                                throw new NetFailure(Shown(f.Url) + ": the connection ended " + (f.Size - have) + " bytes before the end");
+                            }
                         }
+                        // (what is checked is the file that was written: the one open)
+                        if (file == null) break;
+                        string got = Engine.FileHash(file, progress, cancelled);
+                        if (file.Length == f.Size && got == f.Sha256)
+                        {
+                            folder.Rename(file, name, false);
+                            return;
+                        }
+                        wholeAgain = true;
                     }
-                    catch (NetFailure e)
+                    finally
                     {
-                        // (a connection that is lost, or a server that does not answer: again, a little later. An error of the
-                        // file on the drive is no NetFailure, and is not tried again.)
-                        if (e.Missing || attempt + 1 >= tries) throw;
-                        wait(Math.Min(30, 1 << attempt), cancelled);
-                        continue;
-                    }
-                    if (have < f.Size)
-                    {
-                        if (attempt + 1 < tries) continue;
-                        throw new NetFailure(Shown(f.Url) + ": the connection ended " + (f.Size - have) + " bytes before the end");
+                        if (file != null) file.Dispose();
                     }
                 }
-                string got = Engine.FileHash(part, progress, cancelled);
-                if (new FileInfo(part).Length == f.Size && got == f.Sha256)
-                {
-                    File.Move(part, dest);
-                    return;
-                }
-                wholeAgain = true;
+                folder.RemoveFile(part);
             }
-            if (File.Exists(part)) File.Delete(part);
             throw new Untrusted(Shown(f.Url) + ": what came is not the file of the signed list (its SHA-256 differs)");
+        }
+
+        // The files that vouch for a download (Offer.Keep), next to it in folder: each written whole and renamed over what has its
+        // name, never through a link of that name (OwnFolder.WriteWhole)
+        public static void KeepNextTo(string folder, List<KeyValuePair<string, byte[]>> keep)
+        {
+            using (var own = new OwnFolder(folder))
+                foreach (var k in keep) own.WriteWhole(k.Key, k.Value);
+        }
+
+        // The part of a download that a window leaves (path): it goes where it is a plain file of its folder; NotPlainFile
+        // where it is not (and it is left as it is)
+        public static void RemovePart(string path)
+        {
+            using (var own = new OwnFolder(Path.GetDirectoryName(Path.GetFullPath(path))))
+                own.RemoveFile(Path.GetFileName(path));
         }
 
         public const string Downloading = "downloading"; // the stage of DownloadFile's progress while it receives (Engine.Checking after)
@@ -1343,7 +1375,7 @@ namespace Hades.Installer
                 }
                 else
                     Channel.DownloadFile(tracked, f, dest, report, delegate { return stop; });
-                foreach (var keep in from.Keep) File.WriteAllBytes(Path.Combine(Path.GetDirectoryName(dest), keep.Key), keep.Value);
+                Channel.KeepNextTo(Path.GetDirectoryName(dest), from.Keep);
             };
             work.ProgressChanged += delegate(object s, ProgressChangedEventArgs e)
             {
@@ -1370,8 +1402,9 @@ namespace Hades.Installer
                 {
                     Log.Line("download: failed: " + e.Error.Message);
                     status.ForeColor = Ui.Danger;
-                    status.Text = e.Error is ThereAlready
-                        ? L.F("There is a file named {0} in that folder already, and it is not that release. Move it away, or choose another folder.", f.Name)
+                    status.Text = e.Error is ThereAlready || e.Error is NotPlainFile
+                        ? L.F("There is a file named {0} in that folder already, and it is not that release. Move it away, or choose another folder.",
+                              e.Error is NotPlainFile ? ((NotPlainFile)e.Error).Name : f.Name)
                         : e.Error is Untrusted
                         ? L.F("What came is NOT the image of the signed list, and it was not kept: {0}", e.Error.Message)
                         : e.Error is NetFailure
@@ -1422,7 +1455,8 @@ namespace Hades.Installer
         {
             try
             {
-                if (part != null && File.Exists(part)) File.Delete(part);
+                // (through its own handle, where it is a plain file of its folder: never what a link of its name leads to)
+                if (part != null) Channel.RemovePart(part);
             }
             catch (Exception e)
             {

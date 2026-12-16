@@ -4,9 +4,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Hades.Installer
 {
@@ -174,21 +177,41 @@ namespace Hades.Installer
         }
     }
 
+    // The log of this program: LibreELEC-Hades-Installer.log in the folder that Open is given, else in the folder of temporary
+    // files. This program runs as administrator, and those folders are ones that the person, and any program of theirs, can
+    // write: the log is opened once (OwnFolder: a name there that is a link, or a second name of another file, is not written,
+    // and the next folder is tried) and stays open, and each line is added to the end of that file, never by its name again.
     static class Log
     {
+        public const string Name = "LibreELEC-Hades-Installer.log";
         static string path;
+        static FileStream file;
         static readonly object gate = new object();
 
         public static void Open(string directory)
         {
-            try
+            lock (gate)
             {
-                path = Path.Combine(directory, "LibreELEC-Hades-Installer.log");
-                File.AppendAllText(path, "");
-            }
-            catch (Exception)
-            {
-                path = Path.Combine(Path.GetTempPath(), "LibreELEC-Hades-Installer.log");
+                if (file != null) file.Dispose();
+                file = null;
+                path = null;
+                foreach (string folder in new[] { directory, Path.GetTempPath() })
+                {
+                    try
+                    {
+                        using (var own = new OwnFolder(folder))
+                        {
+                            // (shared for writing too: another copy of this program running at the same time adds its lines)
+                            FileStream f = own.Existing(Name, true, FileShare.ReadWrite | FileShare.Delete) ??
+                                           own.Make(Name, FileShare.ReadWrite | FileShare.Delete);
+                            f.Seek(0, SeekOrigin.End);
+                            file = f;
+                            path = Path.Combine(own.Where, Name);
+                            return;
+                        }
+                    }
+                    catch (Exception) { }
+                }
             }
         }
 
@@ -200,12 +223,246 @@ namespace Hades.Installer
 
         public static void Line(string text)
         {
-            if (path == null) return;
             lock (gate)
             {
-                try { File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + text + "\r\n"); }
+                if (file == null) return;
+                try
+                {
+                    byte[] line = Encoding.UTF8.GetBytes(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + text + "\r\n");
+                    file.Seek(0, SeekOrigin.End);
+                    file.Write(line, 0, line.Length);
+                    file.Flush();
+                }
                 catch (Exception) { }
             }
         }
+    }
+
+    // A file in a folder that is not a plain file with one name in that folder (a link, a junction, a second name of another
+    // file, or a name that leads out of the folder): this program, which runs as administrator, neither writes it nor removes
+    // it. Name: its name, for the window.
+    sealed class NotPlainFile : IOException
+    {
+        public readonly string Name;
+
+        public NotPlainFile(string path, string why) : base(path + " is not a plain file of its folder: " + why)
+        {
+            Name = Path.GetFileName(path);
+        }
+    }
+
+    // A folder in which this program makes, writes, renames and removes files of its own (a download and the files kept next to
+    // it, its log, the note of a restart). It runs as administrator, and the folder is one that the person, and any program of
+    // theirs, can write. So the folder is opened once and stays open while it is used, without letting it be renamed or removed
+    // (nothing, a junction or a link, is put in its place meanwhile); a file of it is opened by its name without following a
+    // link at that name (FILE_FLAG_OPEN_REPARSE_POINT), and taken only when it is a plain file with one name whose final path,
+    // as Windows tells it of the handle, is in this folder; and it is then written, renamed (in its folder: to a name, never to a
+    // path) and removed through that handle, never by its name again.
+    sealed class OwnFolder : IDisposable
+    {
+        readonly SafeFileHandle dir;
+        readonly string final;
+        public readonly string Where;
+
+        public OwnFolder(string path)
+        {
+            Where = Path.GetFullPath(path);
+            // (shared for reading and writing, not for deleting: it cannot be renamed or removed while it is open)
+            dir = CreateFile(Where, ListDirectory | ReadAttributes | Synchronize, ShareRead | ShareWrite, IntPtr.Zero, OpenExisting,
+                             BackupSemantics, IntPtr.Zero);
+            if (dir.IsInvalid)
+            {
+                int e = Marshal.GetLastWin32Error();
+                dir.Dispose();
+                throw new IOException(Where + ": " + new Win32Exception(e).Message);
+            }
+            var info = new byte[52];
+            final = GetFileInformationByHandle(dir, info) && (BitConverter.ToUInt32(info, 0) & AttributeDirectory) != 0
+                ? FinalPath(dir) : null;
+            if (final == null)
+            {
+                dir.Dispose();
+                throw new IOException(Where + " is not a folder that can be used");
+            }
+        }
+
+        public void Dispose()
+        {
+            dir.Dispose();
+        }
+
+        // A new file of that name, for reading and writing; IOException where there is one of that name already
+        public FileStream Make(string name, FileShare share = FileShare.Read)
+        {
+            return Take(name, CreateNew, true, share);
+        }
+
+        // The file of that name that is there: null where there is none of that name; NotPlainFile where it is not a plain file
+        // with one name in this folder (and nothing of it is touched)
+        public FileStream Existing(string name, bool write, FileShare share = FileShare.Read)
+        {
+            return Take(name, OpenExisting, write, share);
+        }
+
+        FileStream Take(string name, uint how, bool write, FileShare share)
+        {
+            if (name.Length == 0 || name == "." || name == ".." || name.IndexOfAny(new[] { '\\', '/', ':' }) >= 0)
+                throw new ArgumentException("not a name of a file: " + name);
+            string path = Path.Combine(Where, name);
+            SafeFileHandle h = CreateFile(path, GenericRead | (write ? GenericWrite : 0) | DeleteAccess | Synchronize, (uint)share,
+                                          IntPtr.Zero, how, AttributeNormal | OpenReparsePoint, IntPtr.Zero);
+            if (h.IsInvalid)
+            {
+                int e = Marshal.GetLastWin32Error();
+                h.Dispose();
+                if (how == OpenExisting && e == FileNotFound) return null;
+                throw new IOException(path + ": " + new Win32Exception(e).Message);
+            }
+            string why = null;
+            var info = new byte[52];
+            if (!GetFileInformationByHandle(h, info)) why = "it cannot be looked at";
+            else if ((BitConverter.ToUInt32(info, 0) & (AttributeReparsePoint | AttributeDirectory)) != 0)
+                why = "it is a link, a junction or a folder";
+            else if (BitConverter.ToUInt32(info, 40) != 1) why = "it has " + BitConverter.ToUInt32(info, 40) + " names: it is also another file";
+            else
+            {
+                string at = FinalPath(h);
+                if (at == null || !string.Equals(at, final.TrimEnd('\\') + "\\" + name, StringComparison.OrdinalIgnoreCase))
+                    why = "its name leads to " + (at ?? "a place that cannot be told") + ", not into " + Where;
+            }
+            if (why != null)
+            {
+                // (a file that this program has just made, where it was not meant to be: it goes again, through its handle)
+                if (how == CreateNew) MarkGone(h);
+                h.Dispose();
+                throw new NotPlainFile(path, why);
+            }
+            return new FileStream(h, write ? FileAccess.ReadWrite : FileAccess.Read, 1 << 16, false);
+        }
+
+        // The file open as f goes (once it is closed), through its handle: never another that has its name by then
+        public static void Remove(FileStream f)
+        {
+            f.Flush();
+            if (!MarkGone(f.SafeFileHandle))
+                throw new IOException("the file could not be removed: " + new Win32Exception(Marshal.GetLastWin32Error()).Message);
+        }
+
+        static bool MarkGone(SafeFileHandle h)
+        {
+            // FILE_DISPOSITION_INFO: DeleteFile
+            return SetFileInformationByHandle(h, FileDispositionInfo, new byte[] { 1 }, 1);
+        }
+
+        // The file open as f (a file of this folder), renamed to name through its handle, in this folder: the name is taken in the
+        // folder that is open (its handle), never against a path; replace: a file of that name that is there is replaced (that
+        // name: a link there is replaced, not what it leads to). (NtSetInformationFile, not SetFileInformationByHandle: that one
+        // makes a name of a file into a path from the current folder of the program first.)
+        public void Rename(FileStream f, string name, bool replace)
+        {
+            if (name.Length == 0 || name == "." || name == ".." || name.IndexOfAny(new[] { '\\', '/', ':' }) >= 0)
+                throw new ArgumentException("not a name of a file: " + name);
+            f.Flush();
+            // FILE_RENAME_INFORMATION: ReplaceIfExists (a BOOLEAN, padded to a handle), RootDirectory (this folder),
+            // FileNameLength in bytes, FileName
+            byte[] chars = Encoding.Unicode.GetBytes(name);
+            int at = 2 * IntPtr.Size;
+            var b = new byte[at + 4 + chars.Length + 2 + IntPtr.Size];
+            b[0] = (byte)(replace ? 1 : 0);
+            Buffer.BlockCopy(BitConverter.GetBytes(chars.Length), 0, b, at, 4);
+            Buffer.BlockCopy(chars, 0, b, at + 4, chars.Length);
+            int status;
+            bool held = false;
+            try
+            {
+                dir.DangerousAddRef(ref held);
+                IntPtr root = dir.DangerousGetHandle();
+                byte[] r = IntPtr.Size == 8 ? BitConverter.GetBytes(root.ToInt64()) : BitConverter.GetBytes(root.ToInt32());
+                Buffer.BlockCopy(r, 0, b, IntPtr.Size, IntPtr.Size);
+                status = NtSetInformationFile(f.SafeFileHandle, new byte[2 * IntPtr.Size], b, (uint)b.Length, FileRenameInformation);
+            }
+            finally
+            {
+                if (held) dir.DangerousRelease();
+            }
+            if (status < 0)
+                throw new IOException("the file could not be renamed " + name + ": " + new Win32Exception(RtlNtStatusToDosError(status)).Message);
+        }
+
+        // A file of this folder, made with data: written whole under name + ".part" (one of before removed first) and then renamed
+        // to name, over what has that name
+        public void WriteWhole(string name, byte[] data)
+        {
+            string part = name + ".part";
+            FileStream old = Existing(part, false);
+            if (old != null) using (old) Remove(old);
+            using (FileStream f = Make(part))
+            {
+                try
+                {
+                    f.Write(data, 0, data.Length);
+                    f.Flush(true);
+                    Rename(f, name, true);
+                }
+                catch (Exception)
+                {
+                    try { Remove(f); }
+                    catch (IOException) { }
+                    throw;
+                }
+            }
+        }
+
+        // The file of that name goes, where it is a plain file of this folder (else NotPlainFile, and nothing of it is
+        // touched); false where there is none
+        public bool RemoveFile(string name)
+        {
+            FileStream f = Existing(name, false);
+            if (f == null) return false;
+            using (f) Remove(f);
+            return true;
+        }
+
+        // The path of what a handle is, as Windows tells it ("\\?\C:\..."); null where it does not
+        static string FinalPath(SafeFileHandle h)
+        {
+            var sb = new StringBuilder(1024);
+            uint n = GetFinalPathNameByHandle(h, sb, (uint)sb.Capacity, 0);
+            if (n >= sb.Capacity)
+            {
+                sb = new StringBuilder((int)n + 1);
+                n = GetFinalPathNameByHandle(h, sb, (uint)sb.Capacity, 0);
+                if (n >= sb.Capacity) return null;
+            }
+            return n == 0 ? null : sb.ToString();
+        }
+
+        const uint GenericRead = 0x80000000, GenericWrite = 0x40000000, DeleteAccess = 0x00010000, Synchronize = 0x00100000;
+        const uint ListDirectory = 0x0001, ReadAttributes = 0x0080, ShareRead = 1, ShareWrite = 2;
+        const uint CreateNew = 1, OpenExisting = 3;
+        const uint AttributeNormal = 0x80, BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
+        const uint AttributeDirectory = 0x10, AttributeReparsePoint = 0x400;
+        const int FileNotFound = 2, FileDispositionInfo = 4, FileRenameInformation = 10;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags,
+                                                IntPtr template);
+
+        // BY_HANDLE_FILE_INFORMATION (52 bytes): the attributes at 0, the number of names (links) at 40
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(SafeFileHandle file, byte[] info);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, uint size, uint flags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, byte[] info, uint size);
+
+        // (status: an IO_STATUS_BLOCK, two pointers)
+        [DllImport("ntdll.dll")]
+        static extern int NtSetInformationFile(SafeFileHandle file, byte[] status, byte[] info, uint size, int kind);
+
+        [DllImport("ntdll.dll")]
+        static extern int RtlNtStatusToDosError(int status);
     }
 }

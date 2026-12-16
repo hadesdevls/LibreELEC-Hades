@@ -26,6 +26,14 @@ namespace Hades.Installer
         static string Id(byte[] seed) { return Release.KeyId(Ed25519.PublicKey(seed)); }
         static byte[] Utf8(string s) { return new UTF8Encoding(false).GetBytes(s); }
 
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern bool CreateHardLink(string name, string existing, IntPtr security);
+
+        // (flags 2: without the privilege, where Windows allows it: Developer Mode)
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.I1)]
+        static extern bool CreateSymbolicLink(string name, string target, int flags);
+
         static string Keys(params byte[][] seeds)
         {
             var parts = new List<string>();
@@ -475,6 +483,47 @@ namespace Hades.Installer
                     bool stopped = Throws(delegate { Channel.DownloadFile(s.Open, r.Image, dest, null, delegate { return true; }, 5, noWait); });
                     Check("... and a download that is stopped stops", stopped && !File.Exists(dest));
                     if (File.Exists(dest + ".part")) File.Delete(dest + ".part");
+                    // a part of that name that is a second name of another file, or a link to one (where this account may make
+                    // links): this program runs as administrator, and the download stops; that file is neither written nor
+                    // removed, nor the name taken away (DownloadFile, the window's RemovePart)
+                    string witness = Path.Combine(dir, "witness.txt"), part = dest + ".part";
+                    File.WriteAllBytes(witness, Utf8("twenty bytes kept ok"));
+                    var badParts = new List<string>();
+                    string links = "";
+                    foreach (bool hard in new[] { true, false })
+                    {
+                        string how = hard ? "a second name" : "a link";
+                        bool made = hard ? CreateHardLink(part, witness, IntPtr.Zero) : CreateSymbolicLink(part, witness, 2);
+                        if (!made)
+                        {
+                            if (hard) badParts.Add(how + " could not be made");
+                            else links = " (a link: not tried, this account may not make links)";
+                            continue;
+                        }
+                        bool refused = false, left = false;
+                        try { Channel.DownloadFile(s.Open, r.Image, dest, null, null, 3, noWait); }
+                        catch (NotPlainFile) { refused = true; }
+                        catch (Exception) { }
+                        try { Channel.RemovePart(part); }
+                        catch (NotPlainFile) { left = true; }
+                        if (!(refused && left && File.ReadAllText(witness) == "twenty bytes kept ok" && File.Exists(part) && !File.Exists(dest)))
+                            badParts.Add(how);
+                        File.Delete(part);
+                    }
+                    // the files that vouch for it, kept next to it: written whole and renamed over what has their name, never
+                    // through it
+                    string list = Path.Combine(dir, "hades-releases.json");
+                    if (File.Exists(list)) File.Delete(list);
+                    bool second = CreateHardLink(list, witness, IntPtr.Zero);
+                    Channel.KeepNextTo(dir, new List<KeyValuePair<string, byte[]>> { new KeyValuePair<string, byte[]>("hades-releases.json", Utf8("{}")) });
+                    if (!(second && File.ReadAllText(witness) == "twenty bytes kept ok" && File.ReadAllText(list) == "{}" &&
+                          !File.Exists(list + ".part")))
+                        badParts.Add("a file kept next to it");
+                    Check("download: a part that is a second name of another file or a link to one is neither written nor removed, and a " +
+                          "file kept next to it replaces what has its name, not what that leads to" + links +
+                          (badParts.Count > 0 ? " (wrong: " + string.Join(", ", badParts.ToArray()) + ")" : ""), badParts.Count == 0);
+                    File.Delete(list);
+                    File.Delete(witness);
                 }
 
                 // ---- what the signed list next to an image says of it
