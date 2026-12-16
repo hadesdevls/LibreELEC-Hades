@@ -81,7 +81,10 @@ run-regress.sh kodi-host fel   # some groups
 
 Each group runs in a memory scope of its own (`systemd-run --user --scope`, `MemoryMax=$REGRESS_MEM`, no swap) at the
 lowest priority. `$REGRESS_WORK/summary.txt` has one line per group (its verdict, items, seconds and the peak memory of its
-scope) and `REGRESS-ALL PASSED|FAILED`.
+scope) and `REGRESS-ALL PASSED|FAILED`: PASSED only when every group of the run wrote a verdict PASSED in that run and its
+runner ended with status 0 (what an earlier run left of a group's result is taken away before the run starts). A list of
+groups that is empty or names one twice is refused, and `run-regress.sh summary` exits 0 only when the summary says
+PASSED.
 
 What one run of every group cost on the build host (32 threads shared with other work, load 5 to 30; `REGRESS_JOBS=8`,
 three lanes of 6G, the tree of 1.2.3): 71 minutes in all, bounded by `dvbridge-render`; one after the other they take
