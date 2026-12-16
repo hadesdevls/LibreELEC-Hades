@@ -4,7 +4,7 @@
 // seal_rules_test.c: the rules of the seal of the disk of the system (hades_seal_rules.h, as the patches of the recipe
 // make it), on the host: the SCSI, ATA, NVMe and MMC commands that may go to a sealed disk, the usbfs ioctls, control
 // transfers and drivers of its USB device, the EFI variables that may be written, the changes on the boot partition,
-// the path of the slot of the key, the lockdown that the seal needs, the list of the drives, the secret of a drive and the map of its places, the disks of the PC, the new openings for writing of
+// the path of the slot of the key, the lockdown that the seal needs, the list of the drives (and a list that cannot be read), the secret of a drive and the map of its places, the disks of the PC, the new openings for writing of
 // a block device, the bios of a sealed disk, the partition that the firmware started from (an EFI load option) and the
 // identity of the partitions of the system; and, for every device, where its firmware may come from and the commands that would give an NVMe controller
 // or a disk that is not sealed new firmware, or have the controller use memory of the PC at an address of its own. Each check that keeps something out has a check here that fails without it (seal_rules.py mutants); the checks
@@ -378,6 +378,14 @@ static void drive_checks(void)
   CHECK(hades_seal_drives_index(list, 16, uuids[16]) == 1);          // full: the lowest number, 4
   CHECK(hades_seal_drives_index(list, 16, uuids[12]) == 12);
   (void)size;
+
+  // a list that could not be read: only a kernel without EFI variables is a start without a list; any other error is
+  // a list that the PC may have (the init asks at the computer)
+  CHECK(hades_seal_drives_none(-ENODEV));
+  CHECK(!hades_seal_drives_none(-EINVAL));                            // a variable that is not a list
+  CHECK(!hades_seal_drives_none(-ENOMEM));
+  CHECK(!hades_seal_drives_none(-EINTR));
+  CHECK(!hades_seal_drives_none(-EIO));
 }
 
 // a map of the places of the drive's secrets: its head, then the numbers given (one for each place)

@@ -1577,8 +1577,9 @@ hades_storage_on_flash_disk() {
 #     Without Secure Boot, or with a list without entries, it is taken as before, and gets a secret before the seal
 #     (hades_drive_keep; in its first start, from fs-resize in the storage that it makes: hades_drive_first), as does
 #     one allowed at the computer.
-# A start without a list that the kernel can read (no EFI variables, a BIOS start, a kernel without the file) is as
-# before.
+# A start without a list (no EFI variables, a BIOS start, a kernel without the file) is as before. A list that the kernel
+# has and cannot read (a variable that is not a list, an error of the firmware) is not taken for none: with Secure Boot
+# the start is asked at the computer (hades_drive_gate).
 HADES_DRIVE_ON=""
 HADES_DRIVE_N=""
 HADES_DRIVE_SB=""
@@ -1600,16 +1601,27 @@ hades_drive_order() {
 }
 
 # Once a start: whether the firmware started the kernel with Secure Boot (the file of the seal says it), and the number
-# of entries of the list (HADES_DRIVE_N; nothing where the kernel has no list to read)
+# of entries of the list (HADES_DRIVE_N; nothing where the kernel has no list: no EFI variables, "entries no-efi", or a
+# kernel without the file). A list that the kernel cannot read ("entries unreadable", linux-9931) is asked for twice
+# more, half a second apart, and then HADES_DRIVE_N=unreadable.
 hades_drive_setup() {
-  local s=$HADES_BOOT_SYS/kernel/security a
+  local s=$HADES_BOOT_SYS/kernel/security a try=0
   [ -n "$HADES_DRIVE_ON" ] && return 0
   HADES_DRIVE_ON=yes
   [ -e "$s/hades" ] || mount -t securityfs -o nosuid,nodev,noexec securityfs "$s" 2>/dev/null
   [ "$(sed -n 's/^secureboot=//p' "$s/hades/seal" 2>/dev/null)" = yes ] && HADES_DRIVE_SB=yes
-  a=$(hades_drive_order entries)
+  while :; do
+    a=$(hades_drive_order entries)
+    [ "$a" = "entries unreadable" ] && [ $try -lt 2 ] || break
+    try=$((try + 1))
+    usleep 500000
+  done
   case "$a" in
     "entries "[0-9]*) HADES_DRIVE_N=${a#entries } ;;
+    "entries unreadable")
+      HADES_DRIVE_N=unreadable
+      hades_seal_say "the list of the drives that this computer starts (its EFI variable HadesDrives) cannot be read, three times"
+      ;;
   esac
   return 0
 }
@@ -1766,6 +1778,10 @@ hades_drive_gate() {
   local f="" s="" fd p why how
   hades_drive_setup
   [ -n "$HADES_DRIVE_N" ] || return 0
+  if [ "$HADES_DRIVE_N" = unreadable ] && [ "$HADES_DRIVE_SB" != yes ]; then
+    hades_seal_say "the list of the drives that this computer starts cannot be read: without Secure Boot, the drive is taken as before"
+    return 0
+  fi
   case "$boot" in
     /dev/*) f=$boot ;;
   esac
@@ -1786,6 +1802,8 @@ hades_drive_gate() {
     hades_drive_check "$s"
     if [ "$HADES_DRIVE_IS" != proven ]; then
       why="its storage $s does not prove it (this computer has not started it before, its storage was made again, or it is a copy of a drive)"
+      [ "$HADES_DRIVE_N" = unreadable ] &&
+        why="the list of the drives that this computer starts (its EFI variable HadesDrives) cannot be read"
       how=confirmed
     elif [ "$(hades_disk_of_part "$f")" != "$(hades_disk_of_part "$s")" ]; then
       why="its boot partition $f is not on the disk of its storage $s: a start from there cannot be proven, and is asked for every time"
@@ -1820,7 +1838,7 @@ hades_find_disks() {
   # (the secret of the drive: the storage that proves it, by the identifier of disk=)
   hades_drive_setup
   case "$disk" in
-    UUID=* | LABEL=*) [ "${HADES_DRIVE_N:-0}" -gt 0 ] && dsid=${disk//@UID@/$MACHINE_UID} ;;
+    UUID=* | LABEL=*) case "$HADES_DRIVE_N" in [1-9]*) dsid=${disk//@UID@/$MACHINE_UID} ;; esac ;;
   esac
   progress "find the boot partition $id ..."
   t0=$(hades_boot_now)

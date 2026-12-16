@@ -31,14 +31,14 @@
 # host interfaces), at most eight devices (case 16), and the tables of ACPI that did not load, with a word on the BIOS
 # when the DSDT is one of them, or the errors of their code that the kernel went past to load them (case 17).
 #
-# The secret of the drive (linux-9930; hades_drive_*, cases 28 to 35): the storage that proves the drive, and the boot
-# partition on its disk, are taken whatever else carries their identifiers and their PARTUUIDs (a copy that root wrote),
-# at once where no other partition of the PC proves a drive; with two that prove it (a copy made with dd) or none, as
-# before. A drive that proves nothing starts, with Secure Boot and a list with entries, only after Enter or the power
-# button at the computer (read from the input devices by dd, tr and awk), and the screen says what it is; a start that
-# cannot be proven (a boot partition over the network, a storage on another disk) is asked every time. The kernel is
-# a stand-in (hades_drive_order: the list, and the devices whose partition proves it), and so are the input devices
-# (files of events as the kernel gives them).
+# The secret of the drive (linux-9930 and 9931; hades_drive_*, cases 28 to 36): the storage that proves the drive, and
+# the boot partition on its disk, are taken whatever else carries their identifiers and their PARTUUIDs (a copy that
+# root wrote), at once where no other partition of the PC proves a drive; with two that prove it (a copy made with dd) or
+# none, as before. A drive that proves nothing starts, with Secure Boot and a list with entries (or a list that the kernel
+# cannot read, case 36), only after Enter or the power button at the computer (read from the input devices by dd, tr and
+# awk), and the screen says what it is; a start that cannot be proven (a boot partition over the network, a storage on
+# another disk) is asked every time. The kernel is a stand-in (hades_drive_order: the list, and the devices whose
+# partition proves it), and so are the input devices (files of events as the kernel gives them).
 #
 # Once the partition is mounted, a start with DMA translation sets kernel.iommu_group_type_locked (hades_iommu_lock), and
 # says so in the kernel log when the kernel has no such switch; that is done before /flash/post-flash.sh runs (read in the
@@ -293,8 +293,17 @@ HADES_KEYS_DIR=$R/keys
 hades_drive_order() {
   echo "\$1" >> "$R/drive-orders"
   case "\$1" in
-    entries) [ -f "$R/drive-entries" ] || return 1; echo "entries \$(cat "$R/drive-entries")" ;;
-    "check "*) if grep -q -x -F -- "\${1#check }" "$R/drive-proven" 2>/dev/null; then echo proven; else echo none; fi ;;
+    entries)
+      [ -f "$R/drive-entries" ] || return 1
+      # (a list that cannot be read the first n times it is asked for, then the one of drive-entries)
+      if [ -s "$R/drive-unreadable" ] && [ "\$(cat "$R/drive-unreadable")" -gt 0 ]; then
+        echo \$((\$(cat "$R/drive-unreadable") - 1)) > "$R/drive-unreadable"; echo "entries unreadable"
+      else
+        echo "entries \$(cat "$R/drive-entries")"
+      fi ;;
+    "check "*)
+      if [ "\$(cat "$R/drive-entries")" = unreadable ]; then echo "unusable list"
+      elif grep -q -x -F -- "\${1#check }" "$R/drive-proven" 2>/dev/null; then echo proven; else echo none; fi ;;
     *) echo "unusable order" ;;
   esac
 }
@@ -888,6 +897,38 @@ cases() {
   w=$(for p in "$R"/sys/class/block/*; do [ -e "$p/partition" ] && cat "$p/dev"; done | sort | tr '\n' ' ')
   has "returned 0" && [ -n "$q" ] && [ "$q" = "$w" ] && [ "$(sed -n 's/^check //p' "$R/drive-orders" | sort | uniq -d)" = "" ]
   check "35 partitions only, once each ($q)" $?
+
+  echo "36. A list that the kernel has and cannot read (linux-9931: entries unreadable), asked for three times: with"
+  echo "    Secure Boot, asked at the computer, and it says why; without it, as before; read at the second time, as a"
+  echo "    list that reads; no EFI variables (entries no-efi): as before, nothing asked of the kernel but the list"
+  laptop DMA-FQ; stick; drive unreadable sda2; sb; key event0 28 1; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=confirmed" &&
+    has "LibreELEC Hades cannot tell that this drive is the one this computer started before: the list of the drives that this computer starts (its EFI variable HadesDrives) cannot be read." &&
+    [ "$(grep -c -x entries "$R/drive-orders")" = 3 ] &&
+    grep -q -F "cannot be read, three times" "$R/said"
+  r1=$?
+  laptop DMA-FQ; stick; drive unreadable sda2; sb; echo now > "$R/when"
+  run "$G"
+  has "stopped: nobody allowed at the computer the start of a drive that this computer cannot tell is its own (the list of the drives that this computer starts" &&
+    ! has "returned" && ! grep -q /flash "$R/calls"
+  r2=$?
+  laptop DMA-FQ; stick; drive unreadable sda2; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=" && ! has "how=c" && ! has "press Enter" && ! grep -q '^check ' "$R/drive-orders" &&
+    grep -q -F "cannot be read: without Secure Boot, the drive is taken as before" "$R/said"
+  r3=$?
+  laptop DMA-FQ; stick; drive 1 sda2; echo 1 > "$R/drive-unreadable"; sb; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=proven" && ! has "press Enter" && [ "$(grep -c -x entries "$R/drive-orders")" = 2 ]
+  r4=$?
+  laptop DMA-FQ; stick; drive no-efi; sb; echo now > "$R/when"
+  run "$G"
+  has "returned 0" && has "how=" && ! has "how=c" && ! has "press Enter" && [ "$(grep -c . "$R/drive-orders")" = 1 ]
+  r5=$?
+  [ $r1 = 0 ] && [ $r2 = 0 ] && [ $r3 = 0 ] && [ $r4 = 0 ] && [ $r5 = 0 ]
+  check "36 a list that cannot be read ($r1 $r2 $r3 $r4 $r5)" $?
+
 }
 
 echo "init: $INIT"
@@ -960,6 +1001,8 @@ mutation 50 "the kernel asked about whole disks too" 's/^    \[ -e "\$d\/partiti
 mutation 51 "a USB disk taken for there before the kernel has read its partitions" 's/^      \[ "\$(cat "\$b\/size" 2>\/dev\/null)" = 0 \] || (: <"\$HADES_BOOT_DEV\/\${b##\*\/}") 2>\/dev\/null || rc=1$/      :/'
 mutation 52 "no look after the one that finds them all" 's/^  \[ "\$seen" = "\$HADES_USB_SEEN" \] || rc=1$/  :/'
 mutation 53 "a disk without a medium waited for" 's/^      \[ "\$(cat "\$b\/size" 2>\/dev\/null)" = 0 \] || /      [ "$(cat "$b\/size" 2>\/dev\/null)" = none ] || /'
+mutation 54 "a list that cannot be read taken for no list" 's/^    "entries unreadable")$/    "entries never")/'
+mutation 55 "a list that cannot be read not asked for again" 's/^    \[ "\$a" = "entries unreadable" \] \&\& \[ \$try -lt 2 \] || break$/    break/'
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && [ $NOTRUN = 0 ] && { echo "FLASH PASSED"; exit 0; }
 [ $TREE_FAILS = 0 ] && [ $MUT_MISSED = 0 ] && { echo "FLASH PASSED, BUT $NOTRUN CHECK(S) NOT RUN"; exit 1; }
 echo "FLASH FAILED: $TREE_FAILS check(s) of the init failed, $MUT_MISSED mutation(s) not caught"

@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:33:48 +0000
+Subject: [PATCH] hades-seal: a list of drives that cannot be read is not no
+ EFI
+
+The order "entries" of /sys/kernel/security/hades/drive answered "entries
+unreadable" for every error of reading the list: no EFI variables at all
+(a start by BIOS), and also a variable that is not a list, the firmware
+failing to read it, or no memory. The init takes a start without a list
+as before, so a PC with Secure Boot and a list of drives that it could
+not read, once, started a drive that proves nothing without asking.
+
+The kernel now answers "entries no-efi" where it has no EFI variables
+(-ENODEV, hades_seal_drives_none), and "entries unreadable" for any
+other error: the init asks the person at the computer then. A list that
+reads is answered as before.
+---
+ include/linux/hades_seal_rules.h | 19 +++++++++++++++++++
+ security/hades/drive.c           | 13 +++++++++----
+ 2 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/include/linux/hades_seal_rules.h b/include/linux/hades_seal_rules.h
+index 290e722..51638fb 100644
+--- a/include/linux/hades_seal_rules.h
++++ b/include/linux/hades_seal_rules.h
+@@ -15,6 +15,12 @@
+ #ifndef _LINUX_HADES_SEAL_RULES_H
+ #define _LINUX_HADES_SEAL_RULES_H
+ 
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#else
++#include <errno.h>
++#endif
++
+ /* ---------------------------------------------------------------- SCSI and ATA */
+ 
+ /*
+@@ -806,6 +812,19 @@ static inline int hades_seal_drives_count(const u8 *data, unsigned long size)
+ 	return n;
+ }
+ 
++/*
++ * A list that could not be read (@err, the error of reading it): only where
++ * the kernel has no EFI variables to read (-ENODEV: a start by BIOS, a
++ * firmware without them at run time) is a start as before, without a list.
++ * Any other error (a variable that is not a list, the firmware failing to
++ * read it, no memory) is a list that this PC may well have: the init then
++ * asks the person at the computer, as for a drive that proves nothing.
++ */
++static inline bool hades_seal_drives_none(int err)
++{
++	return err == -ENODEV; /* seal-check: drives-none */
++}
++
+ /*
+  * The sectors of an entry may be read on a partition (@part_sectors long):
+  * only where the entry names the partition's PARTUUID (@same_uuid), so that no
+diff --git a/security/hades/drive.c b/security/hades/drive.c
+index cdee9ab..b2fd50a 100644
+--- a/security/hades/drive.c
++++ b/security/hades/drive.c
+@@ -20,8 +20,11 @@
+  * /sys/kernel/security/hades/drive, root only, before the seal only (EPERM
+  * after: nothing can use it then to try out sectors), one order per write,
+  * its answer read back from the file:
+- *   entries          "entries <n>", or "entries unreadable" (no EFI
+- *                    variables, or a variable that is not a list)
++ *   entries          "entries <n>"; "entries no-efi" where the kernel has
++ *                    no EFI variables; "entries unreadable" where it has them
++ *                    and the list cannot be read (a variable that is not a
++ *                    list, an error of the firmware, no memory:
++ *                    hades_seal_drives_none)
+  *   check <maj:min>  the partition <maj:min>: "proven", "none", or "unusable
+  *                    <why>"; only a partition with the PARTUUID of an entry is
+  *                    read at all, and only the 8 sectors of that entry
+@@ -225,7 +228,7 @@ static void drive_check(dev_t dev)
+ 	}
+ 	n = drives_read(list, &size);
+ 	if (n < 0) {
+-		answer("unusable %s", n == -ENODEV ? "no-efi" : "list");
++		answer("unusable %s", hades_seal_drives_none(n) ? "no-efi" : "list");
+ 		goto out;
+ 	}
+ 	f = bdev_file_open_by_dev(dev, BLK_OPEN_READ, NULL, NULL);
+@@ -393,7 +396,7 @@ static void drive_make(const char *path)
+ 		n = 0;
+ 	}
+ 	if (n < 0) {
+-		answer("unusable %s", n == -ENODEV ? "no-efi" : "list");
++		answer("unusable %s", hades_seal_drives_none(n) ? "no-efi" : "list");
+ 		goto out;
+ 	}
+ 	if (!efivar_supports_writes()) {
+@@ -527,6 +530,8 @@ static ssize_t drive_write(struct file *file, const char __user *buf, size_t n,
+ 
+ 		if (k >= 0)
+ 			answer("entries %d", k);
++		else if (hades_seal_drives_none(k))
++			answer("entries no-efi");
+ 		else
+ 			answer("entries unreadable");
+ 		kfree(list);

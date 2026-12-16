@@ -737,8 +737,8 @@ stage_wakesettings() {
 # the boot partition in the init (flash_test.sh, with the busybox of the initramfs): the wait, the USB controllers taken
 # out of DMA translation when it is not there (after a shorter wait on a fault of the IOMMU), what the screen says when it
 # is not found (with the tables of ACPI that did not load), which partitions are /flash and /storage and when the USB
-# disks are waited for, and the switch of the IOMMU before /flash/post-flash.sh; each of its 53 mutations must fail a
-# check
+# disks are waited for, the drive that proves its secret (a list that cannot be read), and the switch of the IOMMU before
+# /flash/post-flash.sh; each of its 55 mutations must fail a check
 stage_flash() {
   local bb L v m T=$RG_W/le-flash I=packages/sysutils/busybox/scripts/init
   bb=${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}/initramfs/usr/bin/busybox
@@ -750,7 +750,7 @@ stage_flash() {
   rg_log "$L" bash "$HERE/flash_test.sh" "$bb" "$T/$I"
   v=$(rg_pass "$L" '^FLASH PASSED$' '^  FAIL ')
   rg_item flash "$(rg_say "$v")" "$(rg_rest "$v")"
-  for m in $(seq 1 53); do
+  for m in $(seq 1 55); do
     m=M$m
     if grep -a -q "^mutation $m (.*) caught" "$L"; then rg_item flash.mut.$m PASSED "$(grep -a -m1 "^mutation $m " "$L" | cut -c1-150)"
     else rg_item flash.mut.$m FAILED "$(grep -a -m1 "^mutation $m " "$L" || echo 'no line of it')"; fi
