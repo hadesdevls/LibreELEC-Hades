@@ -1089,7 +1089,7 @@ stage_hostpol() {
 # passes (9a and 9b) the same bytes, each saying which made the pictures; the GUI over it; a profile 5 picture taken
 # from the matrices of its RPU to those of the tunnel (a licensed core's), the direct and the composed way the same
 # bytes, and decoded as the picture as composed is; every picture of these byte for byte as ref/render/ipt-bytes.sha256
-# (ipt-bytes: the bytes of the tunnel, which a change that makes its passes lighter keeps); seven mutants that these
+# (ipt-bytes: the bytes of the tunnel, which a change that makes its passes lighter keeps); nine mutants that these
 # must see
 # (PQ from the tables of pass 9, 2026-11; with PQ computed in the shader, "I 0.043% off max 1 | P 0.029% max 1 | T
 # 0.036% max 1", and with the matrices of the RPUs of profile 5 in the tunnel before that, "I 0.036% off max 1 | P
@@ -1223,13 +1223,15 @@ PY
   # (oracle), the EOTF table read one cell off (oracle), the OETF table without the low part of its values (oracle:
   # every code within one, the shares of codes off grown), the compute pass rounding the chroma of the odd pixels down
   # (forms), the compute pass never used (forms), the I of a pixel rounded up from 0.49999 of a code in place of 0.5
-  # (bytes: a few codes of each picture; on pictures 51 and 960 the shares of the oracle move too)
+  # (bytes: a few codes of each picture; on pictures 51 and 960 the shares of the oracle move too), the cell of the
+  # OETF table for 0 and below and the cell of the EOTF table below 2^-22 with a quadratic that is not 0 (bytes: the
+  # lookups take t from the bits of any value, and count on those cells to make it count for nothing)
   v=""; n=0
   f64() { grep -a -E "^p(51|960) " "$1" | sed 's/.*| vs float64 oracle: \([^|]*\) | vs ideal.*/\1/'; }
   local m t w caught
   for m in matrix:dvbridge_ipt.h:oracle swap:dvbridge_source.c:oracle eotfcell:dvbridge_source.c:oracle \
            oetflo:dvbridge_source.c:oracle computeodd:dvbridge_source.c:forms nocompute:dvbridge_source.c:forms \
-           round:dvbridge_source.c:bytes; do
+           round:dvbridge_source.c:bytes oetfzero:dvbridge_source.c:bytes eotfzero:dvbridge_source.c:bytes; do
     t=${m%%:*}; w=${m##*:}; m=${m#*:}; m=${m%%:*}
     if mutant "ipt-$t" "$TS/mut-ipt-$t.py" "$m" && rg_bridge "$RG_W/mut/ipt-$t" "$L" "$F" "$O/fidbench-ipt.c" "$O/fb-$t" "$SRC"; then
       ipt_run "mut-$t" "$O/fb-$t" "51 960" FB_SOURCE=1 FB_IPT=1 FB_COMPUTE=1
@@ -1251,7 +1253,7 @@ PY
     else v="$v $t: THE MUTANT NO LONGER APPLIES OR DOES NOT BUILD;"; fi
     rg_rm "$O/mut-$t" "$O/mutf-$t" "$O/fb-$t" "$RG_W/mut/ipt-$t"
   done
-  [ "$n" = 7 ] && rg_item ipt-mutants PASSED "7 of 7 caught by the check each is written for:$v" || rg_item ipt-mutants FAILED "$n of 7 caught by their check:$v"
+  [ "$n" = 9 ] && rg_item ipt-mutants PASSED "9 of 9 caught by the check each is written for:$v" || rg_item ipt-mutants FAILED "$n of 9 caught by their check:$v"
   rg_rm "$O/fb"
 }
 
