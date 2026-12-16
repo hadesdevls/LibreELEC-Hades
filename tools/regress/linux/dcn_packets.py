@@ -25,11 +25,21 @@ DIRS = ('packages/linux/patches', 'packages/linux/patches/x86', 'packages/linux/
 def recipe(path):
     text = open(path, encoding='utf-8').read()
     branch = re.search(r'^  \*\)\n(.*?)^    ;;', text, re.M | re.S)
-    ver = re.search(r'^\s*PKG_VERSION="([0-9a-f]{40})"', branch.group(1), re.M) if branch else None
+    # a commit (an archive of a commit) or a release, a stable update or a release candidate (7.4, 7.4.1, 7.4-rc6)
+    ver = re.search(r'^\s*PKG_VERSION="([0-9a-f]{40}|[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-rc[0-9]+)?)"', branch.group(1),
+                    re.M) if branch else None
     sha = re.search(r'^\s*PKG_SHA256="([0-9a-f]{64})"', branch.group(1), re.M) if branch else None
     if not (ver and sha):
         sys.exit('no kernel of Generic in ' + path)
-    print(ver.group(1), sha.group(1))
+    # the archive's name as scripts/get saves it (the rule of kfiles() in run-dvbridge-meta.sh): PKG_SOURCE_NAME where
+    # the recipe sets one, else the file name of PKG_URL, else linux-<version>.tar.xz
+    name = re.search(r'^\s*PKG_SOURCE_NAME="([^"]+)"', branch.group(1), re.M)
+    url = re.search(r'^\s*PKG_URL="([^"]+)"', branch.group(1), re.M)
+    name = name.group(1) if name else url.group(1).rsplit('/', 1)[-1] if url else 'linux-${PKG_VERSION}.tar.xz'
+    name = name.replace('${LINUX}', 'default').replace('${PKG_VERSION}', ver.group(1))
+    if '$' in name or '/' in name or not name:
+        sys.exit('a kernel archive name that is not understood: ' + name)
+    print(ver.group(1), sha.group(1), name)
 
 
 def patch(src, without):

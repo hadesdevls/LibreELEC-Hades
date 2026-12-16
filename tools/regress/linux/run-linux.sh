@@ -34,14 +34,14 @@ packets() {
 }
 
 stage_dcnhdr10plus() {
-  local T=$RG_W/le S=$RG_W/src M=$RG_W/mutant ver sha tb L n
+  local T=$RG_W/le S=$RG_W/src M=$RG_W/mutant ver sha name tb L n
   rg_le_tree "$T" packages/linux projects/Generic/patches/linux || { rg_item dcnhdr10plus FAILED "no recipe at $REGRESS_LE_REF"; return 1; }
-  read -r ver sha < <($RG_PY "$HERE/dcn_packets.py" recipe "$T/packages/linux/package.mk")
-  [ -n "$ver" ] && [ ${#sha} = 64 ] || { rg_item dcnhdr10plus FAILED "no version or hash of linux at $REGRESS_LE_REF"; return 1; }
-  tb=$(rg_source linux "linux-default-$ver.tar.gz") || { rg_item dcnhdr10plus FAILED "no linux-default-$ver.tar.gz in REGRESS_SOURCES"; return 1; }
+  read -r ver sha name < <($RG_PY "$HERE/dcn_packets.py" recipe "$T/packages/linux/package.mk")
+  [ -n "$ver" ] && [ ${#sha} = 64 ] && [ -n "$name" ] || { rg_item dcnhdr10plus FAILED "no version or hash of linux at $REGRESS_LE_REF"; return 1; }
+  tb=$(rg_source linux "$name") || { rg_item dcnhdr10plus FAILED "no $name in REGRESS_SOURCES"; return 1; }
   [ "$(sha256sum < "$tb" | cut -c1-64)" = "$sha" ] || { rg_item dcnhdr10plus FAILED "sha256 of $tb is not PKG_SHA256 $sha"; return 1; }
   rg_fresh "$S" "$M"
-  tar -xzf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/amd/display/dc/dio/*' \
+  tar -xf "$tb" --strip-components=1 -C "$S" --wildcards '*/drivers/gpu/drm/amd/display/dc/dio/*' \
     '*/drivers/gpu/drm/amd/display/dc/hpo/*' || { rg_item dcnhdr10plus FAILED "unpack $tb"; return 1; }
   cp -a "$S/." "$M"
   L=$RG_W/logs/dcnhdr10plus.log
