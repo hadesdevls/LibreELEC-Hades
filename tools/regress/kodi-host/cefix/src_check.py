@@ -102,9 +102,13 @@ b = body(vp, r'^bool CVideoPlayer::CloseStream\(')
 check('subtitle-file-dropped-when-closed', b is not None and re.search(
     r'if \(STREAM_SOURCE_MASK\(current\.source\) == STREAM_SOURCE_DEMUX_SUB\)\s+m_pSubtitleDemuxer\.reset\(\);', b)
       is not None, 'a closed stream of a subtitle file leaves its demuxer read')
+# (2.0: the whole block of the next stream, its braces matched, not the 800 characters after its if: the Blu-ray
+# subtitle file kept for the next stream (kodi-9972) sits before the clear; the demuxer must still be dropped after
+# the subtitle stream is cleared, in that block)
 nxt = vp.find('if(next == CDVDInputStream::NEXTSTREAM_OPEN)')
-seg = vp[nxt:nxt + 800] if nxt >= 0 else ''
-check('subtitle-file-dropped-next-stream', 'm_CurrentSubtitle.Clear();' in seg and 'm_pSubtitleDemuxer.reset();' in seg,
+seg = body(vp[nxt:], r'NEXTSTREAM_OPEN\)') if nxt >= 0 else None
+cleared = seg.find('m_CurrentSubtitle.Clear();') if seg else -1
+check('subtitle-file-dropped-next-stream', cleared >= 0 and seg.find('m_pSubtitleDemuxer.reset();', cleared) > cleared,
       'the next stream of an input keeps the old subtitle file read')
 # (1.3: the loop that plays a file is PlayLoop(), which Process() runs for each file asked for)
 b = body(vp, r'^void CVideoPlayer::PlayLoop\(\)')
