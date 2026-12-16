@@ -3,8 +3,8 @@
 # Copyright (C) 2019-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="flex"
-PKG_VERSION="2.7.14"
-PKG_SHA256="54dac3d7ae3852a0eb863e28beb14d7e9125b53c830dd4d60b1e5b42c62d9acc"
+PKG_VERSION="2.7.17"
+PKG_SHA256="5b3d69694b28bbbe74563a3075fadfceae0c9f8ac2a092b1aaee5a70e067cdcd"
 PKG_LICENSE="BSD-3-Clause-flex"
 PKG_SITE="https://github.com/westes/flex"
 PKG_URL="https://github.com/westes/flex/releases/download/v${PKG_VERSION}/${PKG_NAME}-${PKG_VERSION}.tar.gz"
