@@ -2514,7 +2514,13 @@ MUTANTS = [
     # right (the sound starts behind the picture), the sink waiting for room in the write of the device (up to a
     # period plays with the picture stopped))
     m('audio-pcm-pause-flushes-before', AAE,
-      [('    if (!HoldRawStream(stream) && !HoldPcmStream(stream))', '    if (!HoldRawStream(stream))')],
+      [('    if (!HoldRawStream(stream) && !HoldPcmStream(stream) && !PlaysOutPcmStream(stream))',
+        '    if (!HoldRawStream(stream) && !PlaysOutPcmStream(stream))')],
+      {'audio-pause_pcm': '-'}),
+    # (the music player's pause, PcmPause.h PlaysOutAtPause(): put back, Kodi's flush at the pause throws away the
+    # fade-out and what was mixed after what was heard)
+    m('audio-music-pause-flushes-before', AAE,
+      [(' && !HoldPcmStream(stream) && !PlaysOutPcmStream(stream))', ' && !HoldPcmStream(stream))')],
       {'audio-pause_pcm': '-'}),
     m('audio-pcm-device-not-taken-back', AAS,
       [('    held.tookBack = wanted > 0 ? m_sink->TakeBack(wanted) : 0;', '    held.tookBack = 0;')],

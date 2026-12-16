@@ -723,3 +723,191 @@ TEST_F(PausePcm, StopWhilePaused)
   EXPECT_LE(heard, HEARD_MAX_MS);
   EXPECT_EQ(Logged("kept at its pause are let go: the stream was closed"), 1u);
 }
+
+namespace
+{
+// The music player (PAPlayer): its stream has no clock. Its thread feeds it 10 ms at a time while
+// it plays, not while paused (PAPlayer::ProcessStream()); it starts it fed, resumed and faded in; a
+// pause fades it out, waits for the fade and pauses it (SetSpeed(0), SoftStop(true, false)); a
+// resume resumes it and fades it in (SetSpeed(1), SoftStart()). Every frame carries its number as
+// the video player's do, so that it says it at any volume: left / right = 2 (n + 1) / SCALE.
+constexpr unsigned int MUSIC_FADE_MS = 80; // PAPlayer's FAST_XFADE_TIME
+
+class MusicPlayer
+{
+public:
+  explicit MusicPlayer(IAEStream* s) : m_s(s) { m_thread = std::thread([this] { Loop(); }); }
+  ~MusicPlayer()
+  {
+    m_stop = true;
+    m_thread.join();
+  }
+  bool Start()
+  {
+    const double end = NowMs() + 3000;
+    while (NowMs() < end)
+    {
+      if (m_s->GetCacheTime() >= 0.75 * m_s->GetCacheTotal())
+      {
+        m_s->Resume();
+        m_s->FadeVolume(0.0f, 1.0f, MUSIC_FADE_MS);
+        return true;
+      }
+      std::this_thread::sleep_for(1ms);
+    }
+    return false;
+  }
+  // when the pause was asked for
+  double Pause()
+  {
+    const double t = NowMs();
+    m_feed = false;
+    m_s->FadeVolume(1.0f, 0.0f, MUSIC_FADE_MS);
+    std::this_thread::sleep_for(std::chrono::milliseconds(MUSIC_FADE_MS));
+    const double end = NowMs() + 1000; // (PAPlayer's fail-safe)
+    while (m_s->IsFading() && NowMs() < end)
+      std::this_thread::sleep_for(1ms);
+    m_s->Pause();
+    return t;
+  }
+  double Resume()
+  {
+    const double t = NowMs();
+    m_feed = true;
+    m_s->Resume();
+    m_s->FadeVolume(0.0f, 1.0f, MUSIC_FADE_MS);
+    return t;
+  }
+
+private:
+  void Loop()
+  {
+    std::vector<float> pcm(m_chunk * 2);
+    while (!m_stop)
+    {
+      if (m_feed)
+        Feed(pcm);
+      std::this_thread::sleep_for(1ms);
+    }
+  }
+  void Feed(std::vector<float>& pcm)
+  {
+    if (m_done == 0)
+    {
+      if (m_s->GetSpace() < m_chunk * 8)
+        return;
+      for (unsigned int i = 0; i < m_chunk; ++i)
+      {
+        pcm[2 * i] = static_cast<float>((m_next + i + 1) / SCALE);
+        pcm[2 * i + 1] = 0.5f;
+      }
+    }
+    const uint8_t* planes[1] = {reinterpret_cast<uint8_t*>(pcm.data())};
+    const unsigned int n = m_s->AddData(planes, m_done, m_chunk - m_done, nullptr);
+    m_done += n;
+    if (m_done >= m_chunk)
+    {
+      m_done = 0;
+      m_next += m_chunk;
+    }
+  }
+
+  IAEStream* m_s;
+  const unsigned int m_chunk = 480;
+  long m_next = 0;
+  unsigned int m_done = 0;
+  std::atomic<bool> m_feed{true};
+  std::atomic<bool> m_stop{false};
+  std::thread m_thread;
+};
+
+// a frame of the stream that the device played at any volume over 1/5000: when, which, how loud
+struct MusicFrame
+{
+  double at;
+  double n;
+  double volume;
+};
+std::vector<MusicFrame> MusicPlayed(std::vector<Piece> pieces, unsigned int& outRate)
+{
+  std::sort(pieces.begin(), pieces.end(),
+            [](const Piece& a, const Piece& b) { return a.playsAt < b.playsAt; });
+  std::vector<MusicFrame> h;
+  for (const Piece& p : pieces)
+  {
+    if (p.raw || p.frameSize < 8)
+      continue;
+    outRate = p.rate;
+    const size_t frames = p.data.size() / p.frameSize;
+    for (size_t j = 0; j < frames; ++j)
+    {
+      float l, r;
+      memcpy(&l, &p.data[j * p.frameSize], 4);
+      memcpy(&r, &p.data[j * p.frameSize + 4], 4);
+      if (r > 0.0001f)
+        h.push_back({p.playsAt + j * 1000.0 / p.rate, l / r * SCALE / 2 - 1, r / 0.5});
+    }
+  }
+  return h;
+}
+} // namespace
+
+struct PauseMusic : PausePcm
+{
+};
+
+// The pause of the music player: what the engine mixed of its stream, the fade-out, plays out, and
+// the resume goes on from what the stream has. Kodi flushed the engine at the pause: the fade-out
+// never reached the device, the sound stopped at once, and the resume went on past all that had
+// been mixed and not heard. What may be lost is what the engine mixed at no volume after the
+// fade: less than a period of the output (50 ms here).
+TEST_F(PauseMusic, ItsFadeOutPlaysAndNothingIsLost)
+{
+  Fresh({"music player", 48000, 1});
+  AEAudioFormat f;
+  f.m_dataFormat = AE_FMT_FLOAT;
+  f.m_sampleRate = 48000;
+  f.m_channelLayout = CAEChannelInfo(AE_CH_LAYOUT_2_0);
+  m_stream = m_ae->MakeStream(f, AESTREAM_PAUSED, nullptr);
+  ASSERT_TRUE(m_stream);
+  double tPause, tResume;
+  {
+    MusicPlayer player(m_stream.get());
+    ASSERT_TRUE(player.Start());
+    std::this_thread::sleep_for(1500ms);
+    tPause = player.Pause();
+    std::this_thread::sleep_for(1000ms);
+    tResume = player.Resume();
+    std::this_thread::sleep_for(1000ms);
+  }
+  unsigned int outRate = 48000;
+  const auto h = MusicPlayed(Device::Get().Pieces(), outRate);
+  const MusicFrame* last = nullptr;
+  const MusicFrame* first = nullptr;
+  double fadeMs = 0;
+  long twice = 0;
+  double highest = -1;
+  for (const MusicFrame& x : h)
+  {
+    if (x.n < highest - 0.5)
+      ++twice;
+    highest = std::max(highest, x.n);
+    if (x.at < tResume)
+    {
+      last = &x;
+      if (x.at >= tPause && x.volume > 0.05 && x.volume < 0.95)
+        fadeMs += 1000.0 / outRate;
+    }
+    else if (!first)
+      first = &x;
+  }
+  ASSERT_TRUE(last && first) << "no sound before or after the pause";
+  const double lostMs = (first->n - last->n - 1) * 1000.0 / outRate;
+  printf("PCMPAUSE music player: the fade-out heard %.2f ms, the last frame before the resume %.2f "
+         "ms after the pause; lost at the resume %.2f ms; played twice %ld; device flushes %d\n",
+         fadeMs, last->at - tPause, lostMs, twice, Device::Get().flushes);
+  EXPECT_GE(fadeMs, 0.75 * MUSIC_FADE_MS);
+  EXPECT_LE(lostMs, Device::Get().periodMs + 5.0);
+  EXPECT_EQ(twice, 0);
+  EXPECT_EQ(Logged("faded itself out before its pause"), 1u);
+}
