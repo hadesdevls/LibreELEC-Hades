@@ -1157,60 +1157,115 @@ def http_range(url, start):
     return response, True
 
 
+def _write_all(fd, data):
+    '''Every byte of data written to fd (a write that writes nothing is an error, never a loop without end).'''
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError(errno.EIO, 'a write that wrote nothing')
+        view = view[n:]
+
+
+def _part_at(dir_fd, name):
+    '''The stat of name in the folder open at dir_fd, the name itself and not what a link leads to; None where there is
+    no such name.'''
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
 def download_file(url, size, sha256, dest, opener=http_range, progress=None, tries=5):
     '''The file at url into dest, only when it has size bytes and that SHA-256: it comes into dest + ".part" (a part
     left by an earlier run, no larger than size, is continued with a Range), is written to the drive, read back and
     checked, and only then renamed to dest. A connection that is lost is tried again from where it stopped, up to tries
-    requests; a file made of pieces that does not match is downloaded once more from its first byte. Raises NetError,
-    Missing or Untrusted.'''
-    part = dest + '.part'
-    whole_again = False
-    for attempt in range(tries):
-        have = os.path.getsize(part) if os.path.isfile(part) else 0
-        if have > size or whole_again:
-            os.remove(part)
-            have, whole_again = 0, False
-        if have < size:
+    requests; a file made of pieces that does not match is downloaded once more from its first byte. The part is only
+    ever a plain file with one name in the folder of dest, the folder that was opened first whatever its name leads to
+    later: a part that is made is made new there (never a name that is there already), and a part that is there is
+    continued only when it is a plain file with one name, opened without following a link (a link, a device or a file
+    with other names is never written, nor truncated: Stop, and nothing of it is touched). Raises NetError, Missing,
+    Untrusted or Stop.'''
+    folder, name = os.path.split(os.path.abspath(dest))
+    part = name + '.part'
+    refused = F('{0} is there already and is not that file: move it away first.', os.path.join(folder, part))
+    dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        whole_again = False
+        for attempt in range(tries):
+            st = _part_at(dfd, part)
+            if st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+                raise Stop(refused)
+            if st is not None and (st.st_size > size or whole_again):
+                os.remove(part, dir_fd=dfd)
+                st = None
+            whole_again = False
+            have = st.st_size if st is not None else 0
+            fd = None
             try:
-                response, ranged = opener(url, have)
-                with response:
-                    mode = 'ab' if ranged and have else 'wb'
-                    if not ranged:
-                        have = 0
-                    with open(part, mode) as f:
-                        while have < size:
-                            piece = response.read(min(1024 * 1024, size - have))
-                            if not piece:
-                                break
-                            f.write(piece)
-                            have += len(piece)
-                            if progress:
-                                progress(have, size)
-                        f.flush()
-                        os.fsync(f.fileno())
-                        if have == size and response.read(1):
-                            f.close()
-                            os.remove(part)
-                            raise Untrusted(f'{shown(url)}: more than the {size} bytes of the list')
-            except (NetError, OSError, http.client.HTTPException) as e:
-                if isinstance(e, NetError) and attempt + 1 < tries:
-                    time.sleep(min(30, 2 ** attempt))
-                    continue
-                if isinstance(e, NetError):
-                    raise
-                raise NetError(f'{shown(url)}: {e}') from None
-            if have < size:
-                if attempt + 1 < tries:
-                    continue
-                raise NetError(f'{shown(url)}: the connection ended {size - have} bytes before the end')
-        got, n = sha256_file(part)
-        if n == size and got == sha256:
-            os.replace(part, dest)
-            return dest
-        whole_again = True
-    if os.path.exists(part):
-        os.remove(part)
-    raise Untrusted(f'{shown(url)}: what came is not the file of the signed list (its SHA-256 differs)')
+                if have < size:
+                    try:
+                        response, ranged = opener(url, have)
+                        with response:
+                            if st is not None and not (ranged and have):
+                                # (a server that does not continue it: the part is made new)
+                                os.remove(part, dir_fd=dfd)
+                                st, have = None, 0
+                            if st is None:
+                                fd = os.open(part, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                             0o644, dir_fd=dfd)
+                            else:
+                                fd = os.open(part, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK |
+                                             os.O_CLOEXEC, dir_fd=dfd)
+                            now = os.fstat(fd)
+                            if (not stat.S_ISREG(now.st_mode) or now.st_nlink != 1 or now.st_size != have or
+                                    (st is not None and (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino))):
+                                raise Stop(refused)
+                            while have < size:
+                                piece = response.read(min(1024 * 1024, size - have))
+                                if not piece:
+                                    break
+                                _write_all(fd, piece)
+                                have += len(piece)
+                                if progress:
+                                    progress(have, size)
+                            os.fsync(fd)
+                            if have == size and response.read(1):
+                                os.remove(part, dir_fd=dfd)
+                                raise Untrusted(f'{shown(url)}: more than the {size} bytes of the list')
+                    except (NetError, OSError, http.client.HTTPException) as e:
+                        if isinstance(e, NetError) and attempt + 1 < tries:
+                            time.sleep(min(30, 2 ** attempt))
+                            continue
+                        if isinstance(e, NetError):
+                            raise
+                        raise NetError(f'{shown(url)}: {e}') from None
+                    if have < size:
+                        if attempt + 1 < tries:
+                            continue
+                        raise NetError(f'{shown(url)}: the connection ended {size - have} bytes before the end')
+                else:
+                    fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+                    now = os.fstat(fd)
+                    if (not stat.S_ISREG(now.st_mode) or now.st_nlink != 1 or
+                            (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino)):
+                        raise Stop(refused)
+                # (what is checked is the file that was written: the one open, read back from the drive)
+                _uncached(fd)
+                got, n = sha256_fd(fd)
+                if n == size and got == sha256:
+                    os.replace(part, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    return dest
+                whole_again = True
+            finally:
+                if fd is not None:
+                    os.close(fd)
+        st = _part_at(dfd, part)
+        if st is not None and stat.S_ISREG(st.st_mode):
+            os.remove(part, dir_fd=dfd)
+        raise Untrusted(f'{shown(url)}: what came is not the file of the signed list (its SHA-256 differs)')
+    finally:
+        os.close(dfd)
 
 
 # ------------------------------------------------------------------------------------------------------- drives
@@ -6961,6 +7016,34 @@ def selftest_download(t):
         t.check('a download longer than the list says is not kept', False)
     except Untrusted:
         t.check('a download longer than the list says is not kept', not os.path.exists(dest))
+    # a part that is a link (also one that leads nowhere) or a file with another name is never written, nor truncated:
+    # root would write where it leads
+    witness, nowhere = os.path.join(d, 'witness'), os.path.join(d, 'nowhere')
+    _write(witness, b'twenty bytes kept ok')
+    wrong = []
+    for how in ('a link', 'a link that leads nowhere', 'a file with another name'):
+        p = dest + '.part'
+        if how == 'a link':
+            os.symlink(witness, p)
+        elif how == 'a link that leads nowhere':
+            os.symlink(nowhere, p)
+        else:
+            os.link(witness, p)
+        try:
+            download_file('https://github.com/x/f.tar', len(content), sha, dest, opener(), tries=2)
+            ok = False
+        except Stop:
+            ok = True
+        except (NetError, Untrusted, OSError):
+            ok = False
+        if not (ok and open(witness, 'rb').read() == b'twenty bytes kept ok' and not os.path.lexists(nowhere) and
+                not os.path.lexists(dest) and os.path.lexists(p)):
+            wrong.append(how)
+        for x in (p, dest, nowhere):
+            if os.path.lexists(x):
+                os.remove(x)
+    t.check('a part of a download that is a link, or a file with another name, is not written nor removed: the download '
+            'stops and says so' + (f' (wrong: {", ".join(wrong)})' if wrong else ''), not wrong)
     shutil.rmtree(d)
 
 
