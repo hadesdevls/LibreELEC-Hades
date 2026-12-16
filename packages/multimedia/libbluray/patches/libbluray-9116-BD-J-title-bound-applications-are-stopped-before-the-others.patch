@@ -1,0 +1,52 @@
+From 08f2f76b918c08f472abb6da43d15ae332b32f8d Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 18:47:14 +0000
+Subject: [PATCH] BD-J: title-bound applications are stopped before the others
+
+When the Java of a disc is unloaded (the disc stops, or a title starts that
+is not BD-J), the applications of the disc were stopped one after the other
+in the order of the applications database, those bound to the title and
+those bound to the disc alike. A title-bound application that hands its work
+over IXC to a disc-bound one while it is destroyed (a resume point to keep,
+for example) could find that application already destroyed and its remote
+object unbound (NotBoundException), and the work was lost.
+
+The title-bound applications are now stopped first, one at a time, each
+with the time a stop gives it (5 s), while the others are still there; then
+the others, as before.
+
+This is matthane's change for CoreELEC (CoreELEC commit a008edfd176e,
+libbluray-11-bdj-stop-title-bound-xlets-before-the-disc-bound-ones.patch),
+with a longer comment.
+---
+ src/libbluray/bdj/java/org/videolan/BDJLoader.java | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/libbluray/bdj/java/org/videolan/BDJLoader.java b/src/libbluray/bdj/java/org/videolan/BDJLoader.java
+index 9e8315b..213ba43 100644
+--- a/src/libbluray/bdj/java/org/videolan/BDJLoader.java
++++ b/src/libbluray/bdj/java/org/videolan/BDJLoader.java
+@@ -358,6 +358,20 @@ public class BDJLoader {
+ 
+             AppsDatabase db = AppsDatabase.getAppsDatabase();
+ 
++            /* title-bound xlets first, one at a time, each given the time a release gives it
++             * (5 s): one may hand its work to a disc-bound xlet over IXC while it is destroyed
++             * (a resume point to keep, for example), and that one must still be there. Stopped
++             * all at once, the disc-bound xlet was being destroyed too and the work was lost. */
++            Enumeration titleIds = db.getAppIDs(new CurrentServiceFilter());
++            while (titleIds.hasMoreElements()) {
++                AppID id = (AppID)titleIds.nextElement();
++                BDJAppProxy proxy = (BDJAppProxy)db.getAppProxy(id);
++                AppEntry entry = (AppEntry)db.getAppAttributes(id);
++                if (proxy != null && entry != null && entry.getIsServiceBound()) {
++                    proxy.stop(true, 5000);
++                }
++            }
++
+             /* stop xlets first */
+             Enumeration ids = db.getAppIDs(new CurrentServiceFilter());
+             while (ids.hasMoreElements()) {
+-- 
+2.53.0
+
