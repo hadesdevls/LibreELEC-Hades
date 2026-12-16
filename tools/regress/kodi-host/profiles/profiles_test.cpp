@@ -45,15 +45,18 @@ static std::map<std::string, int> g_now{
     {"videoscreen.hadesdvexpand", 0},        {"videoscreen.hadesdvllcurve", 3},
     {"videoscreen.hadesdvhdr10curve", 3},    {"videoscreen.hadeshdr10brightness", 0},
     {"videoscreen.hadeshdr10highlights", 0},
+    // (2.0)
+    {"videoscreen.hadesdvtrimpasshdr", 1},   {"videoscreen.hadesdvbrighter", 0},
+    {"videoscreen.hadesdvsdrcurve", 3},
 };
 static bool Valid(const std::string& id, int value)
 {
   if (id == "videoscreen.hadesdvnotrims" || id == "videoscreen.hadesdvtrimpass" ||
-      id == "videoscreen.hadeshdr10specks")
+      id == "videoscreen.hadeshdr10specks" || id == "videoscreen.hadesdvtrimpasshdr")
     return value == 0 || value == 1;
   if (id == "videoscreen.hadesdvcm40")
     return value >= 0 && value <= 4;
-  if (id == "videoscreen.hadesdvexpand")
+  if (id == "videoscreen.hadesdvexpand" || id == "videoscreen.hadesdvbrighter")
     return value >= 0 && value <= 2;
   if (id == "videoscreen.hadesdvblacklift")
     return value >= 0 && value <= 256;
@@ -128,6 +131,19 @@ int main()
   Need(!Reads("v1;A,dv,*,1E6D:C0A1,videoscreen.hadesdvcm40=1"), "a display without its name part is refused");
   Need(Reads("v1;A,dv,*,1E6D:C0A1:,videoscreen.hadesdvcm40=1"), "... with an empty name it is read");
   Need(!Reads("v1;A,dv,*,*,videoscreen.hadesdvnative=0"), "a setting that a profile cannot set is refused");
+  // (2.0) the settings of 2.0 that change how a video looks are of a profile, one by one; those that carry the
+  // picture, or that only SDR videos take, are not
+  Need(Reads("v1;A,dv,*,*,videoscreen.hadesdvtrimpasshdr=0"),
+       "the trim pass where Hades maps Dolby Vision to an HDR display is of a profile");
+  Need(Reads("v1;A,dv,*,*,videoscreen.hadesdvbrighter=1"),
+       "brighter than mastered in standard Dolby Vision is of a profile");
+  Need(Reads("v1;A,dv,*,*,videoscreen.hadesdvsdrcurve=2"), "the curve of Dolby Vision as SDR is of a profile");
+  Need(!Reads("v1;A,any,*,*,videoscreen.hadeshdr10tunnelall=1") && !Reads("v1;A,any,*,*,videoscreen.hadeshdrrgb12=1") &&
+           !Reads("v1;A,any,*,*,videoscreen.hadesdvsdrvideo=1") &&
+           !Reads("v1;A,any,*,*,videoscreen.hadesdvsdrexpand=1") &&
+           !Reads("v1;A,any,*,*,videoscreen.hadesdvmenuskept=1"),
+       "what carries HDR (the tunnel in every mode, RGB at 12 bits), the menus and SDR videos in Dolby Vision, and "
+       "SDR videos expanded to HDR are not of a profile");
   Need(!Reads("v1;A,dv,*,*,videoscreen.hadesdvcm40=1+videoscreen.hadesdvcm40=2"),
        "a setting twice in a profile is refused");
   Need(!Reads("v1;A,dv,*,*,"), "a profile that sets nothing is refused");
@@ -140,10 +156,12 @@ int main()
       sixteen += ";P" + std::to_string(i) + ",dv,*,*,videoscreen.hadesdvcm40=1";
     seventeen = sixteen + ";P16,dv,*,*,videoscreen.hadesdvcm40=1";
     Need(Reads(sixteen) && !Reads(seventeen), "16 profiles are read, 17 refused");
-    std::string ten = "v1;A,dv,*,*,", eleven;
+    std::string all = "v1;A,dv,*,*,";
     for (size_t i = 0; i < P::Settings().size(); ++i)
-      ten += (i ? "+" : "") + P::Settings()[i] + "=1";
-    Need(Reads(ten), "a profile of the ten settings is read");
+      all += (i ? "+" : "") + P::Settings()[i] + "=1";
+    Need(Reads(all), "a profile of every setting that a profile sets is read");
+    Need(P::Settings().size() == P::MAX_SETTINGS && P::Settings().size() == 13,
+         "a profile sets each of the 13 settings at most once (MAX_SETTINGS)");
     Need(!Reads(std::string(P::MAX_TEXT + 1, 'v')), "a text longer than the limit is refused");
   }
 

@@ -47,9 +47,9 @@ static bool Valid(const std::string& id, int value)
   if (!P::IsProfileSetting(id))
     return false;
   if (id == "videoscreen.hadesdvnotrims" || id == "videoscreen.hadesdvtrimpass" ||
-      id == "videoscreen.hadeshdr10specks")
+      id == "videoscreen.hadesdvtrimpasshdr" || id == "videoscreen.hadeshdr10specks")
     return value == 0 || value == 1;
-  if (id == "videoscreen.hadesdvexpand")
+  if (id == "videoscreen.hadesdvexpand" || id == "videoscreen.hadesdvbrighter")
     return value >= 0 && value <= 2;
   if (id == "videoscreen.hadesdvblacklift")
     return value >= 0 && value <= 256;
@@ -231,6 +231,13 @@ static void ReadRules()
   Put(In("none.txt"), "v1\n");
   Need(F::ReadLocal(In("none.txt")).refusal == F::Refusal::EMPTY, "v1 alone: no profiles to import");
   Need(F::ReadLocal(In("none.txt"), true).refusal == F::Refusal::NONE, "v1 alone: read as a copy of none");
+  // the settings that a profile sets since 2.0: the trims where Dolby Vision is mapped to an HDR display, the
+  // curve of Dolby Vision as SDR and brighter than mastered
+  Put(In("v20.txt"), "v1;Grade,dv,*,*,videoscreen.hadesdvtrimpasshdr=0+videoscreen.hadesdvbrighter=1+"
+                     "videoscreen.hadesdvsdrcurve=2\n");
+  const F::Read v20 = F::ReadLocal(In("v20.txt"));
+  Need(v20.refusal == F::Refusal::NONE && v20.profiles.size() == 1 && v20.profiles[0].sets.size() == 3,
+       "a file with the trims for an HDR display, brighter and the curve as SDR: read");
 
   // the size: the file is looked at before it is read, and never more than MAX_TEXT bytes and a newline held
   Put(In("large.txt"), std::string(P::MAX_TEXT + 3, 'x'));
@@ -267,7 +274,7 @@ static void ReadRules()
     Need(F::ReadLocal(In("bare.txt")).refusal == F::Refusal::UNREADABLE, "a file that cannot be read: refused");
 
   for (const char* name : {"lf.txt", "crlf.txt", "bare.txt", "two.txt", "bad.txt", "v2.txt", "binary.txt",
-                           "empty.txt", "none.txt", "large.txt", "huge.txt", "link.txt", "fifo.txt"})
+                           "empty.txt", "none.txt", "v20.txt", "large.txt", "huge.txt", "link.txt", "fifo.txt"})
     unlink(In(name).c_str());
   rmdir(In("folder.txt").c_str());
 }

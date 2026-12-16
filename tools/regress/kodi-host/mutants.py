@@ -3685,6 +3685,41 @@ MUTANTS = [
     m('chosen-string-untranslated', 'addons/skin.estuary/language/resource.language.es_mx/strings.po',
       [('msgctxt "#60802"\nmsgid "None (each setting as it is)"\nmsgstr "Ninguno (cada ajuste como está)"\n',
         'msgctxt "#60802"\nmsgid "None (each setting as it is)"\nmsgstr ""\n')], {'chosen_src': 1}),
+    # ---- (2.0) the settings of 2.0 that a picture profile sets (profiles/profiles_test.cpp, scopes/profilesio_test.cpp,
+    # profiles/profiles_src.py, profiles/chosen_src.py): the trims for an HDR display, brighter than mastered or the curve
+    # of Dolby Vision as SDR left out of a profile; each read as saved; brighter than mastered not read again when a
+    # profile is chosen by hand; kodi.log silent on what follows a profile chosen by hand from the next video
+    m('profiles-no-trimpasshdr', HPR,
+      [('      "videoscreen.hadesdvtrimpass",       "videoscreen.hadesdvtrimpasshdr",\n',
+        '      "videoscreen.hadesdvtrimpass",\n')], {'profiles': 2, 'profilesio': 1}),
+    m('profiles-no-brighter', HPR,
+      [('      "videoscreen.hadesdvblacklift",      "videoscreen.hadesdvbrighter",\n',
+        '      "videoscreen.hadesdvblacklift",\n')], {'profiles': 2, 'profilesio': 1}),
+    m('profiles-no-sdrcurve', HPR,
+      [('      "videoscreen.hadesdvhdr10curve",     "videoscreen.hadesdvsdrcurve",\n',
+        '      "videoscreen.hadesdvhdr10curve",\n')], {'profiles': 2, 'profilesio': 1}),
+    m('profiles-trimpasshdr-as-saved', EGLES,
+      [('        ProfileBool(now, CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASSHDR, video,\n'
+        '                    DVBRIDGE_TRIM_PASS_HDR_DEFAULT),\n',
+        '        now->GetBool(CSettings::SETTING_VIDEOSCREEN_HADESDVTRIMPASSHDR),\n')], {'profiles_src': 1}),
+    m('profiles-brighter-as-saved', EGLES,
+      [('  read.brighter = ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTER, video, 0);\n',
+        '  read.brighter = settings ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVBRIGHTER) : 0;\n')],
+      {'profiles_src': 1}),
+    m('profiles-sdrcurve-as-saved', EGLES,
+      [('        ProfileInt(settings, CSettings::SETTING_VIDEOSCREEN_HADESDVSDRCURVE, ProfileVideoOf(picture),\n'
+        '                   DVBRIDGE_SDR_CURVE_SETTING_AUTO),\n',
+        '        settings ? settings->GetInt(CSettings::SETTING_VIDEOSCREEN_HADESDVSDRCURVE)\n'
+        '                 : DVBRIDGE_SDR_CURVE_SETTING_AUTO,\n')], {'profiles_src': 1}),
+    m('chosen-brighter-not-reread', EGLES,
+      [('    m_dvBridge->SetBlackLift(m_dvEngine.blackLift);\n    m_dvBridge->SetBrighter(m_dvEngine.brighter);\n',
+        '    m_dvBridge->SetBlackLift(m_dvEngine.blackLift);\n')], {'chosen_src': 1}),
+    m('chosen-next-video-silent', 'xbmc/settings/HadesProfilesKodi.cpp',
+      [('"from the next one, and native Dolby Vision output reads again what it read when it started; a "\n',
+        '"from the next one, and native Dolby Vision output reads again what it read when it started",\n'),
+       ('            "mapping that Hades set up with the video (Dolby Vision as HDR10 or SDR, Low-Latency, HDR10 "\n'
+        '            "adapted to the display: its curve, trim pass and brighter than mastered) takes it from the "\n'
+        '            "next video",\n', '')], {'chosen_src': 1}),
     # ---- (2.0) the playback summary for skins (utils/PlaybackSummary.h and its place in the window system)
     m('summary-at-once', SUMH,
       [('    if (m_state != State::READY && (static_cast<uint32_t>(nowMs - m_since) >= SETTLE_MS ||\n',

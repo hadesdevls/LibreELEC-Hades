@@ -5,7 +5,7 @@
 # profiles_src.py <Kodi tree>: the picture profiles (xbmc/settings/HadesProfiles.h) in the source, what
 # profiles_test.cpp cannot run: their settings (the last group of Dolby Vision, at the expert level, off by default,
 # the text out of sight), the decision of each video in the video thread before its renderer is set up, every reader
-# of the ten settings that a profile sets going through the profile of its video, the player information (the line
+# of the thirteen settings that a profile sets going through the profile of its video, the player information (the line
 # with the values of the profile, the profile named, the button that puts back only what is saved) and kodi.log, the
 # text refused where it is not read whole, the reset of Hades (the switch reset, the profiles kept), the question of
 # the button, the overview page, and the strings of the editor in English and Spanish.
@@ -80,12 +80,14 @@ need('f.peak = P::PeakOfPq(pq);' in facts and 'av_dovi_get_color(metadata)->sour
      'the peak of Dolby Vision is its source display, read within its metadata; else the mastering display; '
      'the display is the one driven')
 
-# ---- every reader of the ten settings goes through the profile of its video
+# ---- every reader of the thirteen settings goes through the profile of its video
 ws = read('xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp')
 READS = {
     'HADESDVCM40': ('ProfileInt', 1), 'HADESDVNOTRIMS': ('ProfileBool', 3), 'HADESDVTRIMPASS': ('ProfileBool', 2),
     'HADESDVBLACKLIFT': ('ProfileInt', 1), 'HADESDVEXPAND': ('ProfileInt', 2), 'HADESDVLLCURVE': ('ProfileInt', 1),
     'HADESDVHDR10CURVE': ('ProfileInt', 2),
+    # (2.0)
+    'HADESDVTRIMPASSHDR': ('ProfileBool', 2), 'HADESDVBRIGHTER': ('ProfileInt', 1), 'HADESDVSDRCURVE': ('ProfileInt', 1),
 }
 for name, (how, n) in READS.items():
     const = 'CSettings::SETTING_VIDEOSCREEN_' + name
@@ -117,7 +119,8 @@ for top, _, files in os.walk(os.path.join(K, 'xbmc')):
             t = open(os.path.join(top, f), encoding='utf-8', errors='replace').read()
             if re.search(r'(?:GetInt|GetBool)\(CSettings::SETTING_VIDEOSCREEN_(?:HADESDVCM40|HADESDVNOTRIMS|HADESDVTRIMPASS|'
                          r'HADESDVBLACKLIFT|HADESDVEXPAND|HADESDVLLCURVE|HADESDVHDR10CURVE|HADESHDR10BRIGHTNESS|'
-                         r'HADESHDR10HIGHLIGHTS|HADESHDR10SPECKS)\)', t):
+                         r'HADESHDR10HIGHLIGHTS|HADESHDR10SPECKS|HADESDVTRIMPASSHDR|HADESDVBRIGHTER|'
+                         r'HADESDVSDRCURVE)\)', t):
                 others.append(f)
 need(not others, f'no other source reads them as saved{": " + ", ".join(others) if others else ""}')
 

@@ -113,10 +113,21 @@ reread = body(ws, 'void CWinSystemGbmGLESContext::DVProfileReread(')
 need('DVProfileEngineRead(SettingsNow(), read);' in reread and
      'CDVEngineSettings::Resolve(read, CDVEngineSettings::Advanced{})' in reread and
      'm_dvBridge->SendTrims(m_dvEngine.trims);' in reread and 'm_dvBridge->SetBlackLift(m_dvEngine.blackLift);' in reread and
+     'm_dvEngine.brighter = resolved.brighter;' in reread and 'm_dvBridge->SetBrighter(m_dvEngine.brighter);' in reread and
      'DVContentMappingRead();' in reread and
      'DVProfileEngineRead(settings, read);' in body(ws, 'void CWinSystemGbmGLESContext::DVEngineRead(') and
      'DVContentMappingRead();' in body(ws, 'void CWinSystemGbmGLESContext::DVNativeOutputBegins('),
-     'it reads the trims, the black lifted and the content mapping v4.0 by the readers of its start, resolved alike')
+     'it reads the trims, the black lifted, brighter than mastered (2.0) and the content mapping v4.0 by the readers '
+     'of its start, resolved alike')
+# (2.0) what is set up with the video and not read again (the mappings that Hades makes: their curves, trim pass and
+# brighter than mastered) is said to follow the profile from the next video
+choose = body(read('xbmc/settings/HadesProfilesKodi.cpp'), 'void ChooseForFile(')
+need('"Picture profiles: the user chose for this file: {}; what is read for each picture takes it "' in choose and
+     re.search(r'"mapping that Hades set up with the video \(Dolby Vision as HDR10 or SDR, Low-Latency, HDR10 "\s*'
+               r'"adapted to the display: its curve, trim pass and brighter than mastered\) takes it from the "\s*'
+               r'"next video"', choose) is not None and
+     '"; the mapping of Low-Latency (its curve, trim pass and brighter than mastered) "' in reread,
+     'kodi.log says that a mapping set up with the video follows a profile chosen by hand from the next video')
 need(body(ws, 'void CWinSystemGbmGLESContext::DVProfileChanged(').split('{', 1)[-1].strip() == 'm_dvProfileChanged = true;' and
      'window->DVProfileChanged();' in body(ws, 'void DVBRIDGE::PictureProfileChanged('),
      'the GUI only tells it (no work of the render thread in another thread)')
