@@ -12,12 +12,16 @@
 #           needs for one only is stale for the other. And every one of the initramfs of REGRESS_LE_BUILD (its init
 #           runs as root before the seal), with no exception.
 #   loader  every dynamic ELF of the tree through the image's own loader, in the tree as its root (a user and mount
-#           namespace, no privilege, the tree read only): binding data only (ldd -d) and everything (ldd -r). No
+#           namespace, no privilege, the tree read only): binding data only (ldd -d) and everything (ldd -r), keeping
+#           every line the loader writes and its exit status. Every file is traced once each way, and the loader ends
+#           well and says nothing but what it loads, what it leaves unresolved and what it does not find. No
 #           executable may leave a symbol unresolved or a library unfound bound at load, and a module only symbols that
 #           some ELF of the tree defines (the program that loads it). And the other way: a program built here with the
 #           toolchain of the build folder whose library calls a function that nothing defines, which binding lazily
-#           never notices, must be found; and so must a library built here bound at load by its own flag (-z now)
-#           that calls one, which the loader leaves unresolved binding data only too.
+#           never notices, must be found, and so must a copy of it in a path with spaces; so must a library built here
+#           bound at load by its own flag (-z now) that calls one, which the loader leaves unresolved binding data only
+#           too; a program that needs a version that its library does not have; and one whose library is cut short,
+#           on which the loader dies. And a trace that lost one file must fail.
 # The images before 2.0 are not PIE: elf fails on them, as it must.
 # usage: run-harden.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
 # Writes only under $REGRESS_WORK/harden.
@@ -154,16 +158,43 @@ stage_loader() {
   CCACHE_DISABLE=1 "$TB" -O2 -fPIC -shared -Wl,-z,now -o "$W/mut/libhmutnow.so" "$W/mut/libhmutnow.c" \
     >> "$RG_W/logs/loader-mutant-build.log" 2>&1 ||
     { rg_item loader FAILED "the mutant bound at load does not build: $(tail -n 1 "$RG_W/logs/loader-mutant-build.log" | cut -c1-160)"; return 1; }
-  rm -f "$W/mut/"*.c
-  { $RG_PY "$HERE/harden_check.py" census "$SYS" | awk -F'\t' '$2 != "error" {print "/" $1}'; echo /storage/mut/hmut
-    echo /storage/mut/libhmutnow.so; } > "$W/list.txt"
+  # the third, the same program in a path with spaces; the fourth, a program that needs a version of its library
+  # (HMUT_2) that the library in the tree does not have (HMUT_1 only); the fifth, a program whose library is cut short
+  cp "$W/mut/hmut" "$W/mut/h mut"
+  mkdir -p "$W/mut/v2" "$W/mut/cut"
+  printf 'HMUT_1 { global: hmutv_one; local: *; };\n' > "$W/mut/v1.map"
+  printf 'HMUT_1 { global: hmutv_one; local: *; };\nHMUT_2 { global: hmutv_two; } HMUT_1;\n' > "$W/mut/v2.map"
+  printf 'void hmutv_one(void) {}\n' > "$W/mut/libhmutv1.c"
+  printf 'void hmutv_one(void) {}\nvoid hmutv_two(void) {}\n' > "$W/mut/libhmutv2.c"
+  printf 'void hmutv_two(void);\nint main(int argc, char **argv) { (void)argv; if (argc > 5) hmutv_two(); return 0; }\n' \
+    > "$W/mut/hmutv.c"
+  { CCACHE_DISABLE=1 "$TB" -O2 -fPIC -shared -Wl,--version-script="$W/mut/v2.map" -Wl,-soname,libhmutv.so \
+      -o "$W/mut/v2/libhmutv.so" "$W/mut/libhmutv2.c" &&
+    CCACHE_DISABLE=1 "$TB" -O2 -fPIC -shared -Wl,--version-script="$W/mut/v1.map" -Wl,-soname,libhmutv.so \
+      -o "$W/mut/libhmutv.so" "$W/mut/libhmutv1.c" &&
+    CCACHE_DISABLE=1 "$TB" -O2 -o "$W/mut/hmutver" "$W/mut/hmutv.c" -L"$W/mut/v2" -lhmutv -Wl,-rpath,/storage/mut &&
+    CCACHE_DISABLE=1 "$TB" -O2 -fPIC -shared -Wl,--version-script="$W/mut/v2.map" -Wl,-soname,libhmutcut.so \
+      -o "$W/mut/v2/libhmutcut.so" "$W/mut/libhmutv2.c" &&
+    CCACHE_DISABLE=1 "$TB" -O2 -o "$W/mut/hmutcut" "$W/mut/hmutv.c" -L"$W/mut/v2" -lhmutcut -Wl,-rpath,/storage/mut/cut &&
+    head -c 2000 "$W/mut/v2/libhmutcut.so" > "$W/mut/cut/libhmutcut.so"; } >> "$RG_W/logs/loader-mutant-build.log" 2>&1 ||
+    { rg_item loader FAILED "the mutants of a version and of a library cut short do not build: $(tail -n 1 "$RG_W/logs/loader-mutant-build.log" | cut -c1-160)"; return 1; }
+  rm -rf "$W/mut/v2"
+  rm -f "$W/mut/"*.c "$W/mut/"*.map
+  $RG_PY "$HERE/harden_check.py" census "$SYS" > "$W/census.txt"
+  { awk -F'\t' '$2 != "error" {print "/" $1}' "$W/census.txt"
+    printf '%s\n' /storage/mut/hmut /storage/mut/libhmutnow.so '/storage/mut/h mut' /storage/mut/hmutver /storage/mut/hmutcut
+  } > "$W/list.txt"
+  # every line the loader writes, after the path and a tab, and its exit status ("@exit N"), each way
   cat > "$W/run.sh" << 'EOF'
 LD=/usr/lib/ld-linux-x86-64.so.2
 : > /storage/res-d.txt; : > /storage/res-r.txt
 while IFS= read -r f; do
-  LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes $LD "$f" 2>&1 | grep -E 'undefined symbol:|=> not found' | sed "s|^|$f\t|" >> /storage/res-d.txt
-  LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes $LD "$f" 2>&1 | grep -E 'undefined symbol:|=> not found' | sed "s|^|$f\t|" >> /storage/res-r.txt
+  LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes $LD "$f" > /storage/one.txt 2>&1; rc=$?
+  F=$f awk -v rc=$rc '{ print ENVIRON["F"] "\t" $0 } END { print ENVIRON["F"] "\t@exit " rc }' /storage/one.txt >> /storage/res-d.txt
+  LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes $LD "$f" > /storage/one.txt 2>&1; rc=$?
+  F=$f awk -v rc=$rc '{ print ENVIRON["F"] "\t" $0 } END { print ENVIRON["F"] "\t@exit " rc }' /storage/one.txt >> /storage/res-r.txt
 done < /storage/list.txt
+rm -f /storage/one.txt
 echo "traced $(wc -l < /storage/list.txt)"
 EOF
   ROOT=$(mktemp -d "$RG_W/tmp/root.XXXXXX")
@@ -181,23 +212,52 @@ EOF
   rmdir "$ROOT" 2> /dev/null
   [ "$rc" = 0 ] || { rg_item loader FAILED "the trace in the tree did not end well: $(rg_last "$L")"; return 1; }
   L=$RG_W/logs/loader.log
-  rg_log "$L" $RG_PY "$HERE/harden_check.py" loader "$SYS" "$W/res-d.txt" "$W/res-r.txt" "$HERE/exceptions.tsv" \
-    "/storage/mut/hmut=$W/mut/hmut" "/storage/mut/libhmutnow.so=$W/mut/libhmutnow.so"
+  set -- "/storage/mut/hmut=$W/mut/hmut" "/storage/mut/libhmutnow.so=$W/mut/libhmutnow.so" "/storage/mut/h mut=$W/mut/h mut" \
+    "/storage/mut/hmutver=$W/mut/hmutver" "/storage/mut/hmutcut=$W/mut/hmutcut"
+  rg_log "$L" $RG_PY "$HERE/harden_check.py" loader "$SYS" "$W/res-d.txt" "$W/res-r.txt" "$HERE/exceptions.tsv" "$@"
   if [ "$(rg_exit "$L")" = 0 ]; then
     rg_item loader PASSED "$(grep -a -m1 '^executables' "$L")"
   else
     rg_item loader FAILED "$(grep -a -m1 '^FAIL' "$L" | cut -c1-200)"
   fi
-  if grep -a -q -F '/storage/mut/hmut	' "$W/res-r.txt" && ! grep -a -q -F '/storage/mut/hmut	' "$W/res-d.txt"; then
+  local T=$'\t' u
+  u="/storage/mut/hmut${T}undefined symbol: "
+  if grep -a -q -F "$u" "$W/res-r.txt" && ! grep -a -q -F "$u" "$W/res-d.txt"; then
     rg_item loader.mutant PASSED "a program whose library calls a function defined nowhere: unnoticed binding lazily, found binding at load"
   else
-    rg_item loader.mutant FAILED "the mutant: $(grep -a -c -F '/storage/mut/hmut' "$W/res-d.txt") lines binding data only, $(grep -a -c -F '/storage/mut/hmut' "$W/res-r.txt") binding at load"
+    rg_item loader.mutant FAILED "the mutant: $(grep -a -c -F "$u" "$W/res-d.txt") lines binding data only, $(grep -a -c -F "$u" "$W/res-r.txt") binding at load"
   fi
-  if grep -a -q -F '/storage/mut/libhmutnow.so	' "$W/res-d.txt" && grep -a -q -F '/storage/mut/libhmutnow.so	' "$W/res-r.txt" &&
+  u="/storage/mut/libhmutnow.so${T}undefined symbol: "
+  if grep -a -q -F "$u" "$W/res-d.txt" && grep -a -q -F "$u" "$W/res-r.txt" &&
     grep -a -q -F 'mutant /storage/mut/libhmutnow.so: found (library, bound at load by its own flag:' "$L"; then
     rg_item loader.mutant.now PASSED "a library bound at load by its own flag that calls a function defined nowhere: unresolved in both traces, found"
   else
-    rg_item loader.mutant.now FAILED "the mutant bound at load: $(grep -a -c -F '/storage/mut/libhmutnow.so' "$W/res-d.txt") lines binding data only, $(grep -a -c -F '/storage/mut/libhmutnow.so' "$W/res-r.txt") binding at load, $(grep -a -c -F 'mutant /storage/mut/libhmutnow.so: found' "$L") found"
+    rg_item loader.mutant.now FAILED "the mutant bound at load: $(grep -a -c -F "$u" "$W/res-d.txt") lines binding data only, $(grep -a -c -F "$u" "$W/res-r.txt") binding at load, $(grep -a -c -F 'mutant /storage/mut/libhmutnow.so: found' "$L") found"
+  fi
+  if grep -a -q -F 'mutant /storage/mut/h mut: found (executable, bound at load: 1 undefined)' "$L"; then
+    rg_item loader.mutant.spaces PASSED "the same program in a path with spaces is found"
+  else
+    rg_item loader.mutant.spaces FAILED "the same program in a path with spaces: $(grep -a -c -F '/storage/mut/h mut' "$L") lines"
+  fi
+  if grep -a -q -E '^mutant /storage/mut/hmutver: found \(the loader said, binding data only, .*version .HMUT_2. not found' "$L"; then
+    rg_item loader.mutant.version PASSED "a program that needs a version its library does not have is found binding data only too"
+  else
+    rg_item loader.mutant.version FAILED "a program that needs a version its library does not have: $(grep -a -m1 -F '/storage/mut/hmutver' "$L" | cut -c1-160)"
+  fi
+  if grep -a -q -E '^mutant /storage/mut/hmutcut: found \(the loader ended with [1-9][0-9]* binding data only;.* the loader ended with [1-9][0-9]* binding at load' "$L"; then
+    rg_item loader.mutant.cut PASSED "a program whose library is cut short, on which the loader dies, is found both ways"
+  else
+    rg_item loader.mutant.cut FAILED "a program whose library is cut short: $(grep -a -m1 -F '/storage/mut/hmutcut' "$L" | cut -c1-160)"
+  fi
+  # a trace that lost one file of the tree (its lines and its end, binding data only)
+  u=$(awk -F'\t' '$2 == "executable" {print "/" $1; exit}' "$W/census.txt")
+  F=$u awk -F'\t' '$1 != ENVIRON["F"]' "$W/res-d.txt" > "$W/res-d-lost.txt"
+  L=$RG_W/logs/loader-lost.log
+  rg_log "$L" $RG_PY "$HERE/harden_check.py" loader "$SYS" "$W/res-d-lost.txt" "$W/res-r.txt" "$HERE/exceptions.tsv" "$@"
+  if [ "$(rg_exit "$L")" = 1 ] && [ "$(grep -a -c '^FAIL' "$L")" = 1 ] && grep -a -q -x -F "FAIL $u: traced 0 times binding data only" "$L"; then
+    rg_item loader.lost PASSED "a trace that lost $u fails, for that alone"
+  else
+    rg_item loader.lost FAILED "a trace that lost $u: $(grep -a -m1 '^FAIL' "$L" | cut -c1-160)"
   fi
   rg_rm "$W"
 }

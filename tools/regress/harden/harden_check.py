@@ -10,12 +10,14 @@
 #       DF_BIND_NOW or DF_1_NOW, and a PT_GNU_RELRO whose pages, as the loader makes them read-only, hold the dynamic
 #       section and the GOT whole)
 #   harden_check.py loader <system tree> <res-d> <res-r> <exceptions.tsv> [<traced path>=<ELF file>...]
-#       what the image's loader said of each file (run-harden.sh: "undefined symbol" lines binding data only, as ldd -d,
-#       and binding everything at load, as ldd -r): no executable leaves a symbol unresolved or a library unfound when
-#       everything is bound at load; a module may leave symbols to the program that loads it only where some ELF of the
-#       tree defines them: those it leaves only when everything is bound, or, for one bound at load by its own flag
-#       (which the loader binds at load in both traces), every one it leaves. The mutants (not in the tree, each read
-#       from its own file for what it is) must be found doing so.
+#       what the image's loader said of each file (run-harden.sh: every line it wrote, and its exit status, binding data
+#       only, as ldd -d, and binding everything at load, as ldd -r, each line after the traced path and a tab): every
+#       file of the tree is traced once each way, and the loader ends well and says nothing but the libraries it loads,
+#       the symbols it leaves unresolved and the libraries it does not find; no executable leaves a symbol unresolved
+#       or a library unfound when everything is bound at load; a module may leave symbols to the program that loads it
+#       only where some ELF of the tree defines them: those it leaves only when everything is bound, or, for one bound
+#       at load by its own flag (which the loader binds at load in both traces), every one it leaves. The mutants (not
+#       in the tree, each read from its own file for what it is) must be found doing so.
 #   harden_check.py census <system tree>
 #       what each dynamic ELF is: path, kind, pie, now, relro (or path, "error", why it cannot be read)
 #
@@ -225,21 +227,38 @@ def cmd_elf(root, exc_file):
     return 1 if fails else 0
 
 
-UND = re.compile(r'^(\S+)\tundefined symbol: ([^\s,]+)')
-NF = re.compile(r'^(\S+)\t\s*(\S+) => not found')
+# what the loader says of a file it loads well (each line after the traced path and a tab), and the end of each trace
+FOUND = re.compile(r'\t\S+ => \S.* \(0x[0-9a-f]+\)|\t\S+ \(0x[0-9a-f]+\)|\tstatically linked')
+UND = re.compile(r'undefined symbol: ([^\s,]+)(?:, version \S+)?\t\(.+\)')
+NF = re.compile(r'\t(\S+) => not found')
+END = re.compile(r'@exit ([0-9]+)')
 
 
 def read_res(path):
-    und, nf = {}, {}
+    """per traced path: the symbols left unresolved, the libraries not found, the exit statuses of its traces and the
+    other lines of the loader; and the lines that name no traced path"""
+    und, nf, ends, other, stray = {}, {}, {}, {}, []
     for line in open(path, errors='replace'):
-        m = UND.match(line)
-        if m:
-            und.setdefault(m.group(1), set()).add(m.group(2))
+        line = line.rstrip('\n')
+        f, tab, rest = line.partition('\t')
+        if not tab or not f.startswith('/'):
+            stray.append(line)
             continue
-        m = NF.match(line)
+        m = END.fullmatch(rest)
         if m:
-            nf.setdefault(m.group(1), set()).add(m.group(2))
-    return und, nf
+            ends.setdefault(f, []).append(int(m.group(1)))
+            continue
+        m = UND.fullmatch(rest)
+        if m:
+            und.setdefault(f, set()).add(m.group(1))
+            continue
+        m = NF.fullmatch(rest)
+        if m:
+            nf.setdefault(f, set()).add(m.group(1))
+            continue
+        if not FOUND.fullmatch(rest):
+            other.setdefault(f, []).append(rest)
+    return und, nf, ends, other, stray
 
 
 def cmd_loader(root, res_d, res_r, exc_file, mutants):
@@ -265,9 +284,37 @@ def cmd_loader(root, res_d, res_r, exc_file, mutants):
         if not e:
             raise SystemExit('FAIL mutant %s: not <traced path>=<ELF file>' % m)
         kinds[path], nows[path], found[path] = e['kind'], e['now'], False
-    und_d, _ = read_res(res_d)
-    und_r, nf_r = read_res(res_r)
+    res_d, res_r = read_res(res_d), read_res(res_r)
+    und_d = res_d[0]
+    und_r, nf_r = res_r[0], res_r[1]
     hosted = ex = 0
+    for line in res_d[4] + res_r[4]:
+        fails += 1
+        print('FAIL a line of the traces that names no traced path: %s' % line[:160])
+    # every file of the tree and every mutant traced once each way, the loader ending well and saying nothing else
+    problems = {}
+    for how, (und, nf, ends, other, _) in (('binding data only', res_d), ('binding at load', res_r)):
+        for path in sorted((set(und) | set(nf) | set(ends) | set(other)) - set(kinds)):
+            fails += 1
+            print('FAIL %s: traced %s, but no ELF of the tree nor a mutant' % (path, how))
+        for path in kinds:
+            e = ends.get(path, [])
+            if len(e) != 1:
+                problems.setdefault(path, []).append('traced %d times %s' % (len(e), how))
+            elif e[0]:
+                problems.setdefault(path, []).append('the loader ended with %d %s' % (e[0], how))
+            if other.get(path):
+                problems.setdefault(path, []).append('the loader said, %s, %d lines like: %s'
+                                                     % (how, len(other[path]), other[path][0][:160]))
+    for path in sorted(problems):
+        if path in found:
+            found[path] = True
+            print('mutant %s: found (%s)' % (path, '; '.join(problems[path])))
+        elif exempt(exc, path.lstrip('/'), 'loader'):
+            ex += 1
+        else:
+            fails += 1
+            print('FAIL %s: %s' % (path, '; '.join(problems[path])))
     for path in sorted(set(und_r) | set(nf_r)):
         kind = kinds.get(path)
         if kind == 'executable':
@@ -310,11 +357,11 @@ def cmd_loader(root, res_d, res_r, exc_file, mutants):
     for m, f in found.items():
         if not f:
             fails += 1
-            print('FAIL mutant %s: its symbol left unresolved when bound at load is not found' % m)
+            print('FAIL mutant %s: what it was made for is not found' % m)
     fails += stale(exc, ('loader',))
-    print('executables %d: none leaves a symbol unresolved bound at load unless failed here; modules that take symbols '
-          'from the program that loads them: %d; exempt %d; mutants found %d of %d; %d failed'
-          % (n_exe, hosted, ex, sum(found.values()), len(found), fails))
+    print('executables %d: none leaves a symbol unresolved bound at load unless failed here; files traced each way %d; '
+          'modules that take symbols from the program that loads them: %d; exempt %d; mutants found %d of %d; %d failed'
+          % (n_exe, len(kinds), hosted, ex, sum(found.values()), len(found), fails))
     return 1 if fails else 0
 
 
