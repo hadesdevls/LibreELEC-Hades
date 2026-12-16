@@ -11,7 +11,8 @@
 # bridge, and in the video shaders of Kodi's own renderer: stage lutsdr), a 3D picture drawn a view at a time (stage
 # stereo3d) and the refreshes that show it again, which draw each view once a picture (stage stereo3drepeat), an
 # 8-bit HLG picture sent as Dolby Vision the same bytes as the same picture in 10 bits (stage hlg8), a picture drawn
-# again with the GUI over it, which takes what its frame before made of it (stage reuse).
+# again with the GUI over it, which takes what its frame before made of it (stage reuse), the trim block taken for a
+# display (stage trims).
 # Host test only.
 #
 # usage: run-dvbridge-render.sh all | verdict [<log>] | <stage>...
@@ -33,7 +34,7 @@ DATA=$RG_W/data
 export LP_NUM_THREADS=${LP_NUM_THREADS:-4}
 # the pictures of the stream that the fidelity bench draws
 PICS="3 27 51 240 480 720 960 1200 1440 1680 1920 2160 2400 2640"
-STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits p5cover"
+STAGES="build data fid measured rt r56 rscale gamut sdrgamut convstep gui geom r8 p82 fidx mmr hdr10area startsignal padding wextra p84 hostpol ipt p5gui p84gpu lut3d lutsdr stereo3d stereo3drepeat hlg8 reuse llnits trims p5cover"
 
 # --------------------------------------------------------------------------------------------------- helpers
 lp() { rg_lp_shared; }
@@ -1532,6 +1533,34 @@ stage_llnits() {
   rg_rm "$O/t"
   v=$(rg_pass "$O/llnits.log" '^PASSED: 0 failed$')
   rg_item llnits "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/llnits.log") checks; $(grep -a -m1 '^summary ll2485-levi' "$O/llnits.log" | cut -c9-170)"
+}
+
+# Which trim block of the Dolby Vision metadata the trim pass takes for a display (trims_test.c, issue #54): a level 2
+# block for the display's peak first; else a level 8 block (content mapping v4.0) for it, its target from the level 10
+# block of its index or from the published predefined targets; a target known neither way, two blocks for one target
+# and another display's block taken by none. Three mutants of dvbridge_trim_select() (level 8 never taken, level 8
+# before level 2, level 10 not read) must each fail some check.
+stage_trims() {
+  local K L F O v m n
+  K=$(rg_kodi) || rg_fail "Kodi tree"; L=$(lp) || rg_fail "libplacebo"; F=$(ff) || rg_fail "FFmpeg"
+  O=$RG_W/trims; rg_fresh "$O"
+  rg_bridge "$K" "$L" "$F" "$TS/trims_test.c" "$O/t" ||
+    { rg_item trims FAILED "not built: $(tail -n 3 "$O/t.build.log" | tr '\n' ' ' | cut -c1-200)"; return 1; }
+  rg_log "$O/trims.log" nice -n 19 timeout 600 "$O/t"
+  rg_rm "$O/t"
+  v=$(rg_pass "$O/trims.log" '^PASSED: 0 failed$')
+  rg_item trims "$(rg_say "$v")" "$(rg_rest "$v"): $(grep -a -c '^ok:' "$O/trims.log") checks"
+  for m in no-l8 l8-first no-l10; do
+    if mutant "trims-$m" "$TS/mut-trims-$m.py" dvbridge_placebo.c &&
+      rg_bridge "$RG_W/mut/trims-$m" "$L" "$F" "$TS/trims_test.c" "$O/m-$m"; then
+      rg_log "$O/m-$m.log" nice -n 19 timeout 600 "$O/m-$m"
+      n=$(grep -a -c '^FAIL:' "$O/m-$m.log")
+      if [ "$n" -gt 0 ]; then
+        rg_item "trims-mutant-$m" PASSED "caught: $n checks fail ($(grep -a '^FAIL:' "$O/m-$m.log" | sed 's/^FAIL: //; s/:.*//' | tr '\n' ' ' | sed 's/ $//'))"
+      else rg_item "trims-mutant-$m" FAILED "NOT CAUGHT"; fi
+    else rg_item "trims-mutant-$m" FAILED "the mutant no longer applies or does not build"; fi
+    rg_rm "$RG_W/mut/trims-$m" "$O/m-$m"
+  done
 }
 
 # What is drawn over the picture of a frame presented a frame ahead (1.3, point 31, issue #40): a GUI composited as Kodi
