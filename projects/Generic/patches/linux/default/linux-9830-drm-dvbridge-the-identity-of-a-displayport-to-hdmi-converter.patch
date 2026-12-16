@@ -1,0 +1,461 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 06:57:35 +0000
+Subject: [PATCH 1/4] drm/dvbridge: the identity of a DisplayPort to HDMI
+ converter
+
+Dolby Vision Standard through a DisplayPort to HDMI converter was i915's
+alone (intel_dv_pcon_policy.h). amdgpu takes it too in the next patch,
+and both need the same words for the same things, so they go to a
+header of their own, drm_dvbridge_pcon.h:
+
+- where the converter is (a branch device, a port that declares none but
+  has an HDMI sink that takes Dolby Vision Standard, the LSPCON of a
+  board), and the route the tunnel can take (an HDMI sink, no FRL, no
+  128b/132b link);
+- the verdict that DVBRIDGE_DV_CONVERTER gives ("none", "unlisted",
+  "listed", "forced") from the driver's parameter, as i915 gives it;
+- the list of converters that someone has seen carry the tunnel (empty:
+  nobody has reported one by its DPCD yet), matched by the identity
+  that its branch device gives;
+- why a request through a converter is refused;
+- an HDMI InfoFrame as the DisplayPort 1.4 InfoFrame SDP that both
+  drivers send their HDR metadata in, refused when its payload does not
+  fit (the bytes past the room must be zero).
+
+And DVBRIDGE_DV_CONVERTER_ID, read only, beside DVBRIDGE_DV_CONVERTER: a
+16-byte blob with the identity of the converter behind the port (format,
+where it is, the port's DPCD revision, the OUI, device id, hardware and
+firmware revisions that the DPCD gives, and whether the VBT says that the
+port is an HDMI one), or no blob where the verdict is "none". User space
+keeps by it what its user found of a converter (a guided test, in Kodi),
+says it in its log, and tells two converters with the same verdict
+apart. A detect that finds the same converter keeps the same blob.
+
+i915 gives it here from what its detect already reads (intel_dp->desc,
+the DPCD, the VBT); its policy stays in intel_dv_pcon_policy.h, whose
+tests did not change.
+
+Not tried on hardware.
+---
+ .../drm/i915/display/intel_display_types.h    |   6 +
+ drivers/gpu/drm/i915/display/intel_dp.c       |  72 +++++
+ include/drm/drm_dvbridge_pcon.h               | 288 ++++++++++++++++++
+ 3 files changed, 366 insertions(+)
+ create mode 100644 include/drm/drm_dvbridge_pcon.h
+
+diff --git a/drivers/gpu/drm/i915/display/intel_display_types.h b/drivers/gpu/drm/i915/display/intel_display_types.h
+index 3bdc884..b6ebb4c 100644
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -555,6 +555,12 @@ struct intel_connector {
+ 	u8 dv_converter, dv_converter_told;
+ 	/* Hades: what the branch device said of itself when the kernel log last told the verdict */
+ 	struct drm_dp_dpcd_ident dv_converter_told_ident;
++	/*
++	 * Hades: DVBRIDGE_DV_CONVERTER_ID beside it, the identity of that converter as every driver
++	 * gives it (drm_dvbridge_pcon.h; read only, no blob where the verdict is none), and its blob
++	 */
++	struct drm_property *dv_converter_id_property;
++	struct drm_property_blob *dv_converter_id_blob;
+ 	/* Hades: what i915.pcon_hd_audio last did here, as the kernel log told it (intel_dp.c) */
+ 	u8 pcon_audio_told;
+ 	/*
+diff --git a/drivers/gpu/drm/i915/display/intel_dp.c b/drivers/gpu/drm/i915/display/intel_dp.c
+index 0b0289f..1271bdd 100644
+--- a/drivers/gpu/drm/i915/display/intel_dp.c
++++ b/drivers/gpu/drm/i915/display/intel_dp.c
+@@ -90,6 +90,7 @@
+ #include "intel_hotplug_irq.h"
+ #include "intel_dv_lab_policy.h"
+ #include "intel_dv_pcon_policy.h"
++#include <drm/drm_dvbridge_pcon.h>
+ #include "intel_pcon_audio.h"
+ #include "intel_lspcon.h"
+ #include "intel_lvds.h"
+@@ -3758,6 +3759,67 @@ static enum intel_dv_pcon_verdict intel_dp_pcon_dv_verdict(struct intel_dp *inte
+ 							  !!intel_dp_pcon_dv_converter(intel_dp)));
+ }
+ 
++/*
++ * Hades: DVBRIDGE_DV_CONVERTER_ID, the identity of the converter behind the port as every driver
++ * gives it (drm_dvbridge_pcon.h): where it is, the port's DPCD revision, and what the device that
++ * the DPCD names says of itself (the branch device; the sink, for a converter that does not declare
++ * itself). User space keeps by it what its user found of a converter, and says it in its log; no
++ * blob where the verdict is none.
++ */
++static void intel_dp_pcon_dv_update_id(struct intel_dp *intel_dp,
++				       enum intel_dv_pcon_verdict verdict)
++{
++	struct intel_display *display = to_intel_display(intel_dp);
++	struct intel_connector *connector = intel_dp->attached_connector;
++	const struct drm_dp_dpcd_ident *ident = &intel_dp->desc.ident;
++	struct drm_dvbridge_pcon_id id = {};
++	u8 bytes[DRM_DVBRIDGE_PCON_ID_SIZE];
++
++	if (!connector->dv_converter_id_property)
++		return;
++	if (verdict != INTEL_DV_PCON_NONE) {
++		switch (intel_dp_pcon_dv_route(intel_dp)) {
++		case INTEL_DV_PCON_ROUTE_BRANCH:
++			id.where = DRM_DVBRIDGE_PCON_WHERE_BRANCH;
++			break;
++		case INTEL_DV_PCON_ROUTE_HIDDEN:
++			id.where = DRM_DVBRIDGE_PCON_WHERE_HIDDEN;
++			break;
++		case INTEL_DV_PCON_ROUTE_LSPCON:
++			id.where = DRM_DVBRIDGE_PCON_WHERE_LSPCON;
++			break;
++		default:
++			verdict = INTEL_DV_PCON_NONE;
++			break;
++		}
++	}
++	if (verdict == INTEL_DV_PCON_NONE) {
++		if (connector->dv_converter_id_blob)
++			drm_property_replace_global_blob(display->drm,
++							 &connector->dv_converter_id_blob, 0, NULL,
++							 &connector->base.base,
++							 connector->dv_converter_id_property);
++		return;
++	}
++	id.dpcd_rev = intel_dp->dpcd[DP_DPCD_REV];
++	memcpy(id.oui, ident->oui, sizeof(id.oui));
++	memcpy(id.device_id, ident->device_id, sizeof(id.device_id));
++	id.hw_rev = ident->hw_rev;
++	id.sw_major_rev = ident->sw_major_rev;
++	id.sw_minor_rev = ident->sw_minor_rev;
++	if (intel_dp_pcon_dv_on_board(intel_dp))
++		id.flags |= DRM_DVBRIDGE_PCON_ID_ON_BOARD;
++	drm_dvbridge_pcon_id_pack(&id, bytes);
++	/* the same converter keeps its blob: a detect does not give user space a new one for nothing */
++	if (connector->dv_converter_id_blob &&
++	    connector->dv_converter_id_blob->length == sizeof(bytes) &&
++	    !memcmp(connector->dv_converter_id_blob->data, bytes, sizeof(bytes)))
++		return;
++	drm_property_replace_global_blob(display->drm, &connector->dv_converter_id_blob,
++					 sizeof(bytes), bytes, &connector->base.base,
++					 connector->dv_converter_id_property);
++}
++
+ /*
+  * DVBRIDGE_DV_CONVERTER, what the detect that just ran found; the kernel log says it when a
+  * converter is found, and again only when it is another verdict or another converter. (Hades: with
+@@ -3783,6 +3845,8 @@ static void intel_dp_pcon_dv_update(struct intel_dp *intel_dp, bool connected)
+ 					      connector->dv_converter_property, verdict);
+ 		connector->dv_converter = verdict;
+ 	}
++	/* Hades: and who the converter is (a detect can find another one with the same verdict) */
++	intel_dp_pcon_dv_update_id(intel_dp, verdict);
+ 	if (verdict == INTEL_DV_PCON_NONE ||
+ 	    (verdict == connector->dv_converter_told &&
+ 	     !memcmp(&connector->dv_converter_told_ident, id, sizeof(*id))))
+@@ -3837,6 +3901,14 @@ static void intel_dp_pcon_dv_add_properties(struct intel_dp *intel_dp,
+ 		drm_object_attach_property(&_connector->base, connector->dv_converter_property,
+ 					   INTEL_DV_PCON_NONE);
+ 
++	/* Hades: and the identity of the converter (drm_dvbridge_pcon.h) */
++	connector->dv_converter_id_property =
++		drm_property_create(display->drm, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
++				    "DVBRIDGE_DV_CONVERTER_ID", 0);
++	if (connector->dv_converter_id_property)
++		drm_object_attach_property(&_connector->base, connector->dv_converter_id_property,
++					   0);
++
+ 	connector->dv_refused_property = drm_dvbridge_refused_property_create(display->drm);
+ 	if (connector->dv_refused_property) {
+ 		drm_dvbridge_refused_log_init(&connector->dv_refused_log);
+diff --git a/include/drm/drm_dvbridge_pcon.h b/include/drm/drm_dvbridge_pcon.h
+new file mode 100644
+index 0000000..919892e
+--- /dev/null
++++ b/include/drm/drm_dvbridge_pcon.h
+@@ -0,0 +1,288 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Hades: Standard Dolby Vision through a DisplayPort to HDMI converter, what every driver says of it
++ * in the same way: the converter behind a DisplayPort port (DVBRIDGE_DV_CONVERTER, the verdict, and
++ * DVBRIDGE_DV_CONVERTER_ID, its identity), the way to the HDMI sink that the port's DPCD shows, the
++ * links that the tunnel is not taken over, and the InfoFrame SDP that carries an HDMI InfoFrame to
++ * the converter. i915 has had the policy of its own since the tunnel through a converter came
++ * (intel_dv_pcon_policy.h: the LSPCON and the boards of the VBT are its own); it takes the identity
++ * from here, and amdgpu all of it. Nothing in this header touches hardware or the kernel: the host
++ * test runs it as it is.
++ *
++ * What a converter does with the bytes is not in the standard: it turns DisplayPort InfoFrame SDPs
++ * into HDMI InfoFrames in its own way, and one that does not carry the Dolby vendor InfoFrame leaves
++ * the display without Dolby Vision, or without a picture. So the tunnel goes through one only where
++ * somebody has seen it work with that converter (the list below), or where the user asks for it:
++ * the module parameter, or user space that reads DVBRIDGE_DV_CONVERTER and asks only where its user
++ * did (Kodi: "Dolby Vision through a display converter", and its test of a converter, which it
++ * keeps by DVBRIDGE_DV_CONVERTER_ID and the display's EDID).
++ */
++#ifndef __DRM_DVBRIDGE_PCON_H__
++#define __DRM_DVBRIDGE_PCON_H__
++
++#include <linux/types.h>
++#include <linux/string.h>
++
++/* DVBRIDGE_DV_CONVERTER: the values of the enum property, the same in every driver */
++enum drm_dvbridge_pcon_verdict {
++	/* no converter that the tunnel takes is behind the port, or the parameter is 0 */
++	DRM_DVBRIDGE_PCON_NONE = 0,
++	/* a converter that nobody has seen carry the Dolby vendor InfoFrame: offered to user space
++	 * that asks for it (its user takes the risk) */
++	DRM_DVBRIDGE_PCON_UNLISTED = 1,
++	/* on the list below: seen carrying it */
++	DRM_DVBRIDGE_PCON_LISTED = 2,
++	/* the parameter is 1: the user took every converter as verified */
++	DRM_DVBRIDGE_PCON_FORCED = 3,
++	DRM_DVBRIDGE_PCON_COUNT
++};
++
++static inline const char *drm_dvbridge_pcon_verdict_name(enum drm_dvbridge_pcon_verdict v)
++{
++	switch (v) {
++	case DRM_DVBRIDGE_PCON_NONE:
++		return "none";
++	case DRM_DVBRIDGE_PCON_UNLISTED:
++		return "unlisted";
++	case DRM_DVBRIDGE_PCON_LISTED:
++		return "listed";
++	case DRM_DVBRIDGE_PCON_FORCED:
++		return "forced";
++	default:
++		return "unknown";
++	}
++}
++
++/*
++ * Where the converter is, as the port's DPCD shows it (the "where" byte of the identity). BRANCH: a
++ * branch device of the HDMI type, which names itself in its DPCD (an adapter, the HDMI socket of a
++ * hub or a dock, the converter of a board). HIDDEN: no branch device, an HDMI sink that takes
++ * Dolby Vision Standard: a converter that answers as the display itself (a USB-C to HDMI cable),
++ * whose DPCD names the sink, so its identity is the sink's. LSPCON: the LSPCON of a board (i915).
++ */
++enum drm_dvbridge_pcon_where {
++	DRM_DVBRIDGE_PCON_WHERE_NONE = 0,
++	DRM_DVBRIDGE_PCON_WHERE_BRANCH = 1,
++	DRM_DVBRIDGE_PCON_WHERE_HIDDEN = 2,
++	DRM_DVBRIDGE_PCON_WHERE_LSPCON = 3,
++};
++
++static inline const char *drm_dvbridge_pcon_where_name(enum drm_dvbridge_pcon_where where)
++{
++	switch (where) {
++	case DRM_DVBRIDGE_PCON_WHERE_BRANCH:
++		return "a branch device of the HDMI type";
++	case DRM_DVBRIDGE_PCON_WHERE_HIDDEN:
++		return "not declared by the port (its DPCD names the display)";
++	case DRM_DVBRIDGE_PCON_WHERE_LSPCON:
++		return "the LSPCON of the board";
++	default:
++		return "none";
++	}
++}
++
++/*
++ * DVBRIDGE_DV_CONVERTER_ID, a blob of DRM_DVBRIDGE_PCON_ID_SIZE bytes, read only, set by the detect
++ * that found the converter (no blob where the verdict is none):
++ *
++ *   0      the format of these bytes, DRM_DVBRIDGE_PCON_ID_FORMAT
++ *   1      where the converter is (enum drm_dvbridge_pcon_where)
++ *   2      the DPCD revision of the port (DPCD 0x000)
++ *   3-5    the IEEE OUI of the device that the DPCD names (0x500-0x502 of a branch device,
++ *          0x400-0x402 of a sink), as the DPCD has it
++ *   6-11   its device identification string (0x503-0x508 or 0x403-0x408), as the DPCD has it
++ *   12     its hardware revision (0x509 or 0x409)
++ *   13-14  its firmware revision, major and minor (0x50A-0x50B or 0x40A-0x40B)
++ *   15     flags: bit 0, the converter is on the board (the firmware's tables say that the port
++ *          is an HDMI one); the other bits are zero
++ *
++ * The same converter gives the same bytes in every driver. User space keeps what its user found of
++ * a converter by them (with the display's EDID), and says them in its log: a new firmware is
++ * another converter, since what a converter does with the InfoFrames is its firmware's.
++ */
++#define DRM_DVBRIDGE_PCON_ID_SIZE 16
++#define DRM_DVBRIDGE_PCON_ID_FORMAT 1
++#define DRM_DVBRIDGE_PCON_ID_ON_BOARD 0x01
++
++struct drm_dvbridge_pcon_id {
++	u8 where;
++	u8 dpcd_rev;
++	u8 oui[3];
++	u8 device_id[6];
++	u8 hw_rev;
++	u8 sw_major_rev;
++	u8 sw_minor_rev;
++	u8 flags;
++};
++
++static inline void drm_dvbridge_pcon_id_pack(const struct drm_dvbridge_pcon_id *id,
++					     u8 out[DRM_DVBRIDGE_PCON_ID_SIZE])
++{
++	out[0] = DRM_DVBRIDGE_PCON_ID_FORMAT;
++	out[1] = id->where;
++	out[2] = id->dpcd_rev;
++	memcpy(&out[3], id->oui, 3);
++	memcpy(&out[6], id->device_id, 6);
++	out[12] = id->hw_rev;
++	out[13] = id->sw_major_rev;
++	out[14] = id->sw_minor_rev;
++	out[15] = id->flags & DRM_DVBRIDGE_PCON_ID_ON_BOARD;
++}
++
++/*
++ * The way to the HDMI sink behind a port, from its DPCD and the sink's EDID:
++ * - branch: the DPCD declares a branch device (drm_dp_is_branch());
++ * - ds_hdmi: its first downstream port is of the HDMI type (DP_DS_PORT_TYPE_HDMI);
++ * - sink_hdmi: the EDID is an HDMI sink's (display_info.is_hdmi);
++ * - frl: the driver trains the HDMI link of the converter to FRL (i915 where the converter takes
++ *   its link from the source and the sink is an HDMI 2.1 one; amdgpu never): what the tunnel was
++ *   seen through is TMDS. A converter that can go to FRL and is not trained by the driver stays in
++ *   its autonomous mode and chooses its link by itself: it is taken as any other converter;
++ * - uhbr: the port can run 128b/132b (drm_dp_128b132b_supported()): the tunnel was never seen over
++ *   a UHBR link, whose stream encoder carries the InfoFrame SDPs in other packets;
++ * - dv_standard: the EDID takes Dolby Vision Standard (drm_dvbridge_sink_takes(sink, false)).
++ *
++ * A sink that is no branch device and has the EDID of an HDMI sink is a converter only where that
++ * EDID takes Dolby Vision Standard: many DisplayPort monitors give all their inputs one EDID, the
++ * HDMI one, and such a monitor is no converter.
++ */
++static inline enum drm_dvbridge_pcon_where drm_dvbridge_pcon_route(bool branch, bool ds_hdmi,
++								   bool sink_hdmi, bool frl,
++								   bool uhbr, bool dv_standard)
++{
++	if (!sink_hdmi || uhbr)
++		return DRM_DVBRIDGE_PCON_WHERE_NONE;
++	if (branch)
++		return ds_hdmi && !frl ? DRM_DVBRIDGE_PCON_WHERE_BRANCH :
++					 DRM_DVBRIDGE_PCON_WHERE_NONE;
++	return dv_standard ? DRM_DVBRIDGE_PCON_WHERE_HIDDEN : DRM_DVBRIDGE_PCON_WHERE_NONE;
++}
++
++/*
++ * The converters seen carrying the tunnel, by what their DPCD says of them; every field must be
++ * the same, the firmware too. To add one: a line here with where it was seen (the converter, the
++ * display, the modes), from the kernel log line of the detect, and the same in the Hades documents.
++ * None yet. A device that gives no maker (an OUI of zero, which many do not fill in) is on no list.
++ */
++struct drm_dvbridge_pcon_converter {
++	u8 oui[3];
++	u8 device_id[6];
++	u8 hw_rev, sw_major_rev, sw_minor_rev;
++	const char *seen;
++};
++
++static inline const struct drm_dvbridge_pcon_converter *
++drm_dvbridge_pcon_converter_in(const struct drm_dvbridge_pcon_converter *list,
++			       const struct drm_dvbridge_pcon_id *id)
++{
++	if (!id || id->where != DRM_DVBRIDGE_PCON_WHERE_BRANCH ||
++	    !(id->oui[0] | id->oui[1] | id->oui[2]))
++		return NULL;
++	for (; list->seen; list++)
++		if (!memcmp(list->oui, id->oui, sizeof(list->oui)) &&
++		    !memcmp(list->device_id, id->device_id, sizeof(list->device_id)) &&
++		    list->hw_rev == id->hw_rev && list->sw_major_rev == id->sw_major_rev &&
++		    list->sw_minor_rev == id->sw_minor_rev)
++			return list;
++	return NULL;
++}
++
++static inline const struct drm_dvbridge_pcon_converter *
++drm_dvbridge_pcon_converter_listed(const struct drm_dvbridge_pcon_id *id)
++{
++	/* (inside the function: a file that includes this header for the identity alone has no
++	 * unused list) */
++	static const struct drm_dvbridge_pcon_converter list[] = {
++		{ .seen = NULL },
++	};
++
++	return drm_dvbridge_pcon_converter_in(list, id);
++}
++
++/*
++ * The verdict of a converter. param is the driver's parameter: -1 the list decides, and others are
++ * offered to user space that asks for them; 0 off; 1 every converter is taken as verified.
++ */
++static inline enum drm_dvbridge_pcon_verdict
++drm_dvbridge_pcon_verdict(int param, enum drm_dvbridge_pcon_where where, bool listed)
++{
++	if (where == DRM_DVBRIDGE_PCON_WHERE_NONE || param == 0)
++		return DRM_DVBRIDGE_PCON_NONE;
++	if (listed)
++		return DRM_DVBRIDGE_PCON_LISTED;
++	return param > 0 ? DRM_DVBRIDGE_PCON_FORCED : DRM_DVBRIDGE_PCON_UNLISTED;
++}
++
++/*
++ * What the tunnel needs of a request through a converter, beyond what it needs anywhere (RGB at 8
++ * bits, full range, a mode of its list, a sink that takes it): NULL where it passes, the reason
++ * where it does not.
++ * - converts: the converter's protocol converter control registers (DPCD 0x3050-0x3052) say that it
++ *   converts the picture (to YCbCr 4:2:0 or 4:2:2, from RGB to YCbCr) or compresses it (its DSC
++ *   encoder): the bytes would not reach the display as sent. The driver does not write them; a
++ *   program before it (another system, the firmware) may have left them so.
++ * - mst, dsc: the stream goes through an MST hub, or compressed;
++ * - signalling: Low-Latency, the HDMI 1.4b signal, HDR over the tunnel or HDR10+ with it, none of
++ *   which was seen through a converter;
++ * - no_packets: the stream encoder of the link has no packet for the two InfoFrame SDPs.
++ */
++struct drm_dvbridge_pcon_request {
++	bool converts;
++	bool mst;
++	bool dsc;
++	bool low_latency;
++	bool hdmi14b;
++	bool hdr10t;
++	bool hdr10plus;
++	bool no_packets;
++};
++
++static inline const char *drm_dvbridge_pcon_refused_why(const struct drm_dvbridge_pcon_request *r)
++{
++	if (r->mst)
++		return "the stream goes through an MST hub";
++	if (r->no_packets)
++		return "the stream encoder of this display core has no packet for the InfoFrame SDPs of the tunnel";
++	if (r->converts)
++		return "the converter is set to convert or compress the picture (its protocol converter control registers)";
++	if (r->dsc)
++		return "the stream is compressed (DSC)";
++	if (r->low_latency || r->hdmi14b)
++		return "Low-Latency and the HDMI 1.4b signal were not seen through a converter";
++	if (r->hdr10t || r->hdr10plus)
++		return "HDR over the tunnel and HDR10+ were not seen through a converter";
++	return NULL;
++}
++
++/*
++ * An HDMI InfoFrame (type, version, length, checksum, payload) as the DisplayPort 1.4 InfoFrame SDP
++ * of i915's and amdgpu's HDR metadata (header HB0-HB3, then data DB0-): HB0 0, HB1 the InfoFrame
++ * type, HB2 0x1d, HB3 the version 1.3 shifted by 2, DB0 the version, DB1 the length, then the
++ * payload without the checksum. data_size is the room for the data bytes (28 in both drivers: 26
++ * payload bytes): payload bytes past it are not carried, and must be zero (the Dolby vendor
++ * InfoFrame has 27; its last one is reserved and zero). Returns the number of data bytes written,
++ * or 0 for an InfoFrame that is too short or does not fit.
++ */
++static inline size_t drm_dvbridge_pcon_sdp(const u8 *hdmi, size_t len, u8 header[4], u8 *data,
++					   size_t data_size)
++{
++	size_t n, i;
++
++	if (len < 4 || data_size < 2 || len - 4 < hdmi[2])
++		return 0;
++	for (i = data_size - 2; i < hdmi[2]; i++)
++		if (hdmi[4 + i])
++			return 0;
++	header[0] = 0;
++	header[1] = hdmi[0];
++	header[2] = 0x1d;
++	header[3] = 0x13 << 2;
++	memset(data, 0, data_size);
++	data[0] = hdmi[1];
++	data[1] = hdmi[2];
++	n = hdmi[2] < data_size - 2 ? hdmi[2] : data_size - 2;
++	memcpy(&data[2], &hdmi[4], n);
++	return n + 2;
++}
++
++#endif

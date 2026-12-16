@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 07:12:27 +0000
+Subject: [PATCH 4/4] drm/i915/hdmi: the "color format" connector property
+
+An HDMI connector of i915 went out in RGB, or in YCbCr 4:2:0 where the
+mode or the link asked for it, and nothing let user space choose YCbCr
+4:4:4 for a display that shows it better, as amdgpu lets it with the
+"color format" property of Linux 7.3.
+
+i915 attaches that property to its HDMI connectors: AUTO, RGB, YCbCr
+4:4:4 where the pipe converts to YCbCr (not on GMCH platforms, whose
+pipe has no CSC for it) and YCbCr 4:2:0 where the output sends it. AUTO
+is what i915 did before. Another value asks for that format alone: no
+other format is tried, the switch to 4:2:0 for HDR (drm_dvbridge_hdr.h)
+is not made, and the configuration is refused where the format does
+not go, as the property's documentation says (RGB and 4:4:4 in a mode
+that the sink takes in 4:2:0 only, 4:4:4 to a sink whose EDID does not
+take it, a link that does not carry it). YCbCr 4:4:4 takes the deep
+colour modes that the EDID gives for it; its AVI InfoFrame and its pipe
+CSC are upstream's (output format YCbCr 4:4:4), and the state readout
+already gives it back.
+
+The Dolby Vision tunnel is RGB: with the property at AUTO or RGB, as on
+amdgpu; another value refuses it, and DVBRIDGE_REFUSED says why.
+
+Not tried on hardware.
+---
+ drivers/gpu/drm/i915/display/intel_hdmi.c | 68 +++++++++++++++++++++++
+ 1 file changed, 68 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/display/intel_hdmi.c b/drivers/gpu/drm/i915/display/intel_hdmi.c
+index 14cd5c8..a7abc31 100644
+--- a/drivers/gpu/drm/i915/display/intel_hdmi.c
++++ b/drivers/gpu/drm/i915/display/intel_hdmi.c
+@@ -2627,6 +2627,9 @@ static bool intel_hdmi_sink_bpc_possible(struct drm_connector *_connector,
+ 
+ 		if (sink_format == INTEL_OUTPUT_FORMAT_YCBCR420)
+ 			return hdmi->y420_dc_modes & DRM_EDID_YCBCR420_DC_36;
++		/* Hades: (the "color format" property) */
++		else if (sink_format == INTEL_OUTPUT_FORMAT_YCBCR444)
++			return info->edid_hdmi_ycbcr444_dc_modes & DRM_EDID_HDMI_DC_36;
+ 		else
+ 			return info->edid_hdmi_rgb444_dc_modes & DRM_EDID_HDMI_DC_36;
+ 	case 10:
+@@ -2635,6 +2638,9 @@ static bool intel_hdmi_sink_bpc_possible(struct drm_connector *_connector,
+ 
+ 		if (sink_format == INTEL_OUTPUT_FORMAT_YCBCR420)
+ 			return hdmi->y420_dc_modes & DRM_EDID_YCBCR420_DC_30;
++		/* Hades: (the "color format" property) */
++		else if (sink_format == INTEL_OUTPUT_FORMAT_YCBCR444)
++			return info->edid_hdmi_ycbcr444_dc_modes & DRM_EDID_HDMI_DC_30;
+ 		else
+ 			return info->edid_hdmi_rgb444_dc_modes & DRM_EDID_HDMI_DC_30;
+ 	case 8:
+@@ -2699,6 +2705,15 @@ intel_hdmi_sink_format_valid(struct intel_connector *connector,
+ 
+ 		return MODE_OK;
+ 	case INTEL_OUTPUT_FORMAT_RGB:
++		return MODE_OK;
++	/*
++	 * Hades: YCbCr 4:4:4, asked for with the "color format" property (intel_hdmi_compute_formats()),
++	 * to an HDMI sink whose EDID takes it
++	 */
++	case INTEL_OUTPUT_FORMAT_YCBCR444:
++		if (!has_hdmi_sink || !(info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444)))
++			return MODE_BAD;
++
+ 		return MODE_OK;
+ 	default:
+ 		MISSING_CASE(sink_format);
+@@ -3074,6 +3089,35 @@ static int intel_hdmi_compute_formats(struct intel_encoder *encoder,
+ 	int requested_bpp = crtc_state->pipe_bpp;
+ 	int ret;
+ 
++	/*
++	 * Hades: the "color format" property of Linux 7.3 (intel_hdmi_add_properties()), as amdgpu
++	 * has it: AUTO is what follows, as before; another value asks for that format, and the
++	 * configuration is refused where the format does not go (the property's rule: a combination
++	 * that is not supported is rejected), with no other format tried and no switch to 4:2:0 for
++	 * HDR (drm_dvbridge_hdr.h). RGB and YCbCr 4:4:4 are refused in a mode that the sink takes in
++	 * YCbCr 4:2:0 only.
++	 */
++	switch (conn_state->color_format) {
++	case DRM_CONNECTOR_COLOR_FORMAT_AUTO:
++		break;
++	case DRM_CONNECTOR_COLOR_FORMAT_RGB444:
++	case DRM_CONNECTOR_COLOR_FORMAT_YCBCR444:
++		if (drm_mode_is_420_only(info, adjusted_mode))
++			return -EINVAL;
++		return intel_hdmi_compute_output_format(encoder, crtc_state, connector,
++							respect_downstream_limits,
++							conn_state->color_format ==
++							DRM_CONNECTOR_COLOR_FORMAT_RGB444 ?
++							INTEL_OUTPUT_FORMAT_RGB :
++							INTEL_OUTPUT_FORMAT_YCBCR444);
++	case DRM_CONNECTOR_COLOR_FORMAT_YCBCR420:
++		return intel_hdmi_compute_output_format(encoder, crtc_state, connector,
++							respect_downstream_limits,
++							INTEL_OUTPUT_FORMAT_YCBCR420);
++	default:
++		return -EINVAL;
++	}
++
+ 	if (drm_mode_is_420_only(info, adjusted_mode)) {
+ 		ret = intel_hdmi_compute_output_format(encoder, crtc_state, connector,
+ 						       respect_downstream_limits,
+@@ -3317,6 +3361,17 @@ int intel_hdmi_compute_config(struct intel_encoder *encoder,
+ 	pipe_config->output_format = INTEL_OUTPUT_FORMAT_RGB;
+ 	pipe_config->dv_lab_hdr10t = hdr10t;
+ 
++	/*
++	 * Hades: the tunnel is RGB, with the "color format" property at AUTO or RGB, as on amdgpu
++	 * (intel_hdmi_compute_formats()); another value is refused here, for what it is
++	 */
++	if (dv_requested && conn_state->color_format != DRM_CONNECTOR_COLOR_FORMAT_AUTO &&
++	    conn_state->color_format != DRM_CONNECTOR_COLOR_FORMAT_RGB444) {
++		intel_hdmi_dvbridge_refused(connector, BIT_ULL(DRM_DVBRIDGE_REFUSED_FORMAT),
++					    "the \"color format\" property asks for YCbCr (the tunnel is RGB: \"AUTO\" or \"RGB\")");
++		return -EINVAL;
++	}
++
+ 	/*
+ 	 * Hades: above 340 MHz HDMI, also where the sink's EDID does not say it (none, or an AV
+ 	 * receiver's while its TV is off): there is no DVI link of that rate (#28)
+@@ -4175,6 +4230,19 @@ intel_hdmi_add_properties(struct intel_hdmi *intel_hdmi, struct drm_connector *_
+ 	if (!HAS_GMCH(display))
+ 		drm_connector_attach_max_bpc_property(&connector->base, 8, 12);
+ 
++	/*
++	 * Hades: the "color format" property of Linux 7.3, as amdgpu has it (intel_hdmi_compute_formats()):
++	 * AUTO, RGB, YCbCr 4:4:4 where the pipe converts to YCbCr (its CSC: not on GMCH platforms), and
++	 * YCbCr 4:2:0 where the output sends it. Whether the sink takes the one asked for is checked
++	 * on each configuration.
++	 */
++	drm_connector_attach_color_format_property(&connector->base,
++						   BIT(DRM_OUTPUT_COLOR_FORMAT_RGB444) |
++						   (HAS_GMCH(display) ? 0 :
++						    BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444)) |
++						   (_connector->ycbcr_420_allowed ?
++						    BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR420) : 0));
++
+ 	/* Hades: why a request of the tunnel or of the guard was refused (read only) */
+ 	if (connector->dv_lab_property || connector->dv_hdr10_property) {
+ 		connector->dv_refused_property = drm_dvbridge_refused_property_create(display->drm);
