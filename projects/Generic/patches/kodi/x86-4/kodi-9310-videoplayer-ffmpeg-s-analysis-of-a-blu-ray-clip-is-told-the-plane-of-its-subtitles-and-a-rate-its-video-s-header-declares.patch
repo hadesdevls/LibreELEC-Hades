@@ -1,0 +1,518 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 18:42:55 +0000
+Subject: [PATCH] [Hades][VideoPlayer] FFmpeg's analysis of a Blu-ray clip is
+ told the plane of its subtitles and a rate its video's header declares
+
+Opening a Blu-ray clip, avformat_find_stream_info() reads until every
+stream is analysed. A PG (subtitle) stream counts as analysed only once
+FFmpeg knows its width, which its decoder sets from its first display
+set: where the subtitles start later in the film, the analysis reads up
+to Kodi's probesize of 10 MB. And a video stream is analysed in 20
+pictures unless its rate is known.
+
+Before the analysis, CDVDDemuxFFmpeg now tells FFmpeg:
+- the size of the plane of each PG stream that has none: that of the
+  clip's main video, by the rule of the discs (1920x1080 for 2160p,
+  whose graphics planes are HD). The decoder still sets the size of
+  each display set as it decodes it;
+- the rate of an H.264 or HEVC stream, only where the playlist and the
+  stream's own header declare the same rate, the video is progressive
+  and its first picture is a frame shown for one frame period. The
+  header is read from the first 96 KiB of the clip by libavcodec's
+  parser, as the analysis reads it. A picture shown for three fields,
+  doubled or tripled, or a field, is where the rate FFmpeg measures and
+  the declared one part: there nothing is given and the analysis
+  measures as before. A rate given is the rate FFmpeg keeps, so it is
+  never one FFmpeg would not find itself: r_frame_rate, avg_frame_rate
+  and av_guess_frame_rate() are those of the analysis without it, and
+  the refresh rate Kodi chooses does not change.
+
+Measured on synthetic clips (H.264 at 23.976, 24, 25, 50 and 59.94 Hz;
+HEVC at 23.976 and 50 Hz) with LibreELEC's FFmpeg, the analysis read
+10.9 to 11.8 MB without them and 3.75 MB (1080p) or 1.79 MB (720p) with
+them, with the same rates. Over a network share, that is 7 to 10 MB
+less to read before the first picture.
+
+CDVDInputStreamBluray gains GetVideoStreamFormat() and ReadClipStart():
+the clip of the play item is taken under m_eventLock, and the disc is
+read through libbluray (bd_open_file_dec()) without it.
+---
+ .../VideoPlayer/DVDDemuxers/BlurayAnalysis.h  | 224 ++++++++++++++++++
+ .../VideoPlayer/DVDDemuxers/CMakeLists.txt    |   3 +-
+ .../DVDDemuxers/DVDDemuxFFmpeg.cpp            |  76 ++++++
+ .../VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h  |   3 +
+ .../DVDInputStreams/DVDInputStreamBluray.cpp  |  63 +++++
+ .../DVDInputStreams/DVDInputStreamBluray.h    |  18 ++
+ 6 files changed, 386 insertions(+), 1 deletion(-)
+ create mode 100644 xbmc/cores/VideoPlayer/DVDDemuxers/BlurayAnalysis.h
+
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/BlurayAnalysis.h b/xbmc/cores/VideoPlayer/DVDDemuxers/BlurayAnalysis.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e4764a597547737d0414525f0d002a83e74b0a6
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/BlurayAnalysis.h
+@@ -0,0 +1,224 @@
++/*
++ *  Copyright (C) 2026 Hades
++ *  This file is part of LibreELEC Hades. It is not in Kodi as Team Kodi publishes it.
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++/*!
++ * \file BlurayAnalysis.h
++ * \brief Hades: what CDVDDemuxFFmpeg tells FFmpeg of the streams of a Blu-ray clip before
++ *        avformat_find_stream_info(), so that its analysis reads less of the disc: the size of the
++ *        plane of the PG streams, and the frame rate of an H.264 or HEVC video stream whose own header
++ *        declares the rate that the playlist declares.
++ *
++ * FFmpeg takes a PG stream (hdmv_pgs_subtitle) as analysed only once it knows its width
++ * (has_codec_parameters()), which its decoder sets from the first display set: where the subtitles
++ * begin later in the film, the analysis reads up to its limit (probesize, 10 MB for a disc). And it
++ * counts 20 pictures of a video stream to measure its rate, unless the stream's r_frame_rate and
++ * avg_frame_rate are known. Measured with Hades' FFmpeg on a clip of 60.8 Mbit/s: 11.4 MB read with a
++ * PG whose first display set is at 20 s, 7.5 MB with the size of its plane given, 3.8 MB with the
++ * rate given too.
++ *
++ * The plane is that of the clip's main video, by the rule of the discs: 720x480, 720x576, 1280x720 or
++ * 1920x1080 as the video, and 1920x1080 for 2160p, whose graphics planes are HD. FFmpeg's decoder
++ * sets the size of each display set as it decodes it, and Kodi takes that.
++ *
++ * A rate given before the analysis is the rate FFmpeg keeps, so a wrong one would change the cadence
++ * (given 24 for a stream whose header declares 24000/1001, av_guess_frame_rate() gives 24). It is
++ * given only where the stream's header declares the playlist's rate, read by Kodi from the start of
++ * the clip before the analysis: the first access unit of the stream through libavcodec's parser,
++ * which reads its SPS (and VPS) as FFmpeg's analysis does. FFmpeg's analysis then gives the same
++ * r_frame_rate, avg_frame_rate and av_guess_frame_rate() as without it. Only for progressive video
++ * whose first picture is a frame shown for one frame period: a picture shown for three fields, or
++ * doubled or tripled (film carried at a higher rate), or a field, is where the rate FFmpeg measures
++ * and the rate the header declares part, and there nothing is given. With no rate in the header,
++ * another one, or a start of the clip that cannot be read, nothing is given either: FFmpeg's analysis
++ * is as it was. H.264 and HEVC only: the rates FFmpeg gives for codecs that code fields are another
++ * matter (BlurayVc1Rate.h).
++ */
++
++extern "C"
++{
++#include <libavcodec/avcodec.h>
++}
++
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace KODI::BLURAYANALYSIS
++{
++struct Size
++{
++  int width{0};
++  int height{0};
++};
++
++/*!
++ * \brief The graphics plane of a clip whose main video has this format
++ * \param videoFormat libbluray's BLURAY_STREAM_INFO::format of the video (bd_video_format_e: 1 480i,
++ *        2 576i, 3 480p, 4 1080i, 5 720p, 6 1080p, 7 576p, 8 2160p)
++ * \return Its size; none for a format it does not know
++ */
++inline Size PgPlane(int videoFormat)
++{
++  switch (videoFormat)
++  {
++    case 1: // 480i
++    case 3: // 480p
++      return {720, 480};
++    case 2: // 576i
++    case 7: // 576p
++      return {720, 576};
++    case 5: // 720p
++      return {1280, 720};
++    case 4: // 1080i
++    case 6: // 1080p
++    case 8: // 2160p: the graphics planes of an Ultra HD Blu-ray are HD
++      return {1920, 1080};
++    default:
++      return {};
++  }
++}
++
++//! The bytes of a clip read for StartOfStream(): its first 512 packets
++constexpr size_t CLIP_START_BYTES = 512 * 192;
++//! At most this much of the stream for ReadHeader(): its header and its first slice are at the start
++constexpr size_t STREAM_START_BYTES = 64 * 1024;
++
++/*!
++ * \brief The first bytes of a stream at the start of a clip
++ * \param data The start of the clip: a BDAV MPEG-2 transport stream, packets of 192 bytes (a header of
++ *        4 bytes before each transport packet of 188)
++ * \param pid The packet identifier of the stream
++ * \param want At most this many bytes
++ * \return The payload of its PES packets without their headers, from the first packet that starts
++ *         one; nothing where the data is not such a stream
++ */
++inline std::vector<uint8_t> StartOfStream(const uint8_t* data, size_t size, int pid, size_t want)
++{
++  std::vector<uint8_t> out;
++  bool started = false;
++  for (size_t at = 0; at + 192 <= size && out.size() < want; at += 192)
++  {
++    const uint8_t* packet = data + at + 4;
++    if (packet[0] != 0x47)
++      return {};
++    if ((((packet[1] & 0x1F) << 8) | packet[2]) != pid)
++      continue;
++    const int adaptation = (packet[3] >> 4) & 3;
++    size_t offset = 4;
++    if (adaptation & 2)
++      offset += 1 + packet[4];
++    if (!(adaptation & 1) || offset >= 188)
++      continue;
++    if (packet[1] & 0x40)
++    {
++      const uint8_t* pes = packet + offset;
++      const size_t left = 188 - offset;
++      if (left < 9 || pes[0] != 0 || pes[1] != 0 || pes[2] != 1 || 9u + pes[8] > left)
++        continue;
++      offset += 9u + pes[8];
++      started = true;
++    }
++    if (started)
++      out.insert(out.end(), packet + offset, packet + 188);
++  }
++  if (out.size() > want)
++    out.resize(want);
++  return out;
++}
++
++struct Rate
++{
++  int num{0};
++  int den{0};
++  bool Known() const { return num > 0 && den > 0; }
++};
++
++inline bool SameRate(Rate a, Rate b)
++{
++  return a.Known() && b.Known() &&
++         static_cast<int64_t>(a.num) * b.den == static_cast<int64_t>(b.num) * a.den;
++}
++
++//! libbluray's formats of progressive video (bd_video_format_e)
++inline bool Progressive(int videoFormat)
++{
++  return videoFormat == 3 || videoFormat == 5 || videoFormat == 6 || videoFormat == 7 ||
++         videoFormat == 8;
++}
++
++struct Header
++{
++  Rate rate; //!< the frame rate it declares (AVCodecContext::framerate)
++  bool plainFrame{false}; //!< its first picture is a progressive frame shown for one frame period
++};
++
++/*!
++ * \brief What the header of an H.264 or HEVC stream declares, as FFmpeg's analysis reads it:
++ *        libavcodec's parser of the codec over the first bytes of the stream, taken as one access
++ *        unit (the access unit, its parameter sets and the header of its first slice)
++ * \param codec The codec of the stream
++ * \param start The first bytes of the stream (StartOfStream())
++ * \return Its rate, none for another codec or where the header declares none; and whether its first
++ *         picture is a plain frame. For H.264 a progressive frame shown for two fields' time: the
++ *         parser's repeat_pict 1 (a field is 0, three fields 2, doubled 3, tripled 5) and
++ *         AV_FIELD_PROGRESSIVE (not a frame shown top field first or bottom field first, nor a pair of
++ *         fields). For HEVC, a picture whose picture timing, if it has one, is a frame: the parser gives
++ *         the picture structure of a field, of a doubled or of a tripled picture, and none for a frame
++ *         (hevc/sei.c)
++ */
++inline Header ReadHeader(AVCodecID codec, const std::vector<uint8_t>& start)
++{
++  if ((codec != AV_CODEC_ID_H264 && codec != AV_CODEC_ID_HEVC) || start.empty())
++    return {};
++  Header header;
++  AVCodecParserContext* parser = av_parser_init(codec);
++  AVCodecContext* context = avcodec_alloc_context3(nullptr);
++  if (parser && context)
++  {
++    context->codec_type = AVMEDIA_TYPE_VIDEO;
++    context->codec_id = codec;
++    parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
++    uint8_t* unit = nullptr;
++    int unitSize = 0;
++    av_parser_parse2(parser, context, &unit, &unitSize, start.data(), static_cast<int>(start.size()),
++                     AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
++    header.rate = {context->framerate.num, context->framerate.den};
++    if (codec == AV_CODEC_ID_H264)
++      header.plainFrame = parser->repeat_pict == 1 && parser->field_order == AV_FIELD_PROGRESSIVE;
++    else
++    {
++      // (HEVC's parser keeps there the structure of the picture timing, which may be a number that is
++      // no AVPictureStructure, 7 for a doubled picture: it is read as the number it is)
++      int structure = 0;
++      static_assert(sizeof(structure) == sizeof(parser->picture_structure));
++      std::memcpy(&structure, &parser->picture_structure, sizeof(structure));
++      header.plainFrame = structure == AV_PICTURE_STRUCTURE_UNKNOWN;
++    }
++  }
++  if (parser)
++    av_parser_close(parser);
++  avcodec_free_context(&context);
++  if (!header.rate.Known())
++    return {};
++  return header;
++}
++
++/*!
++ * \brief Whether FFmpeg is given the playlist's rate of a video stream before its analysis
++ * \param videoFormat Its format, as the play item's stream number table declares it
++ * \param playlist Its rate, as the play item's stream number table declares it
++ * \param header What its header declares (ReadHeader())
++ */
++inline bool GiveRate(int videoFormat, Rate playlist, const Header& header)
++{
++  return Progressive(videoFormat) && header.plainFrame && SameRate(playlist, header.rate);
++}
++} // namespace KODI::BLURAYANALYSIS
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+index f58cbaf93248634181f3feb6785a1ff548a7851f..f18176ceb6e07a47c8de443a0cd98bb4807d9504 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+@@ -19,7 +19,8 @@ if(TARGET ${APP_NAME_LC}::Bluray)
+   list(APPEND SOURCES DVDDemuxBluray3D.cpp)
+ endif()
+ 
+-set(HEADERS BlurayOffsetMetadata.h
++set(HEADERS BlurayAnalysis.h
++            BlurayOffsetMetadata.h
+             BlurayVc1Rate.h
+             DemuxMultiSource.h
+             DemuxReadStall.h
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 3c88b84669946cd86ab59a178a7920cfdef65566..aa011ef7448abd7c4999fe3fafffd3e553abefb5 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "DVDDemuxFFmpeg.h"
+ 
++#include "BlurayAnalysis.h"
+ #include "BlurayVc1Rate.h"
+ #include "DVDDemuxUtils.h"
+ #include "DVDInputStreams/DVDInputStream.h"
+@@ -777,6 +778,12 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool
+     if (m_pInput->IsStreamType(DVDSTREAM_TYPE_DVD))
+       av_opt_set_int(m_pFormatContext, "analyzeduration", 500000, 0);
+ 
++#ifdef HAVE_LIBBLURAY
++    // Hades: the size of the PG streams' plane and the rate of the video, from the disc
++    if (isBluray)
++      TellBlurayStreams();
++#endif
++
+     CLog::Log(LOGDEBUG, "{} - avformat_find_stream_info starting", __FUNCTION__);
+     int iErr = avformat_find_stream_info(m_pFormatContext, NULL);
+     if (iErr < 0)
+@@ -2837,6 +2844,75 @@ void CDVDDemuxFFmpeg::ConvertBlurayTimestamps(DemuxPacket* packet, const AVStrea
+   packet->dts = toTitle(m_pkt.pkt.dts);
+ }
+ 
++void CDVDDemuxFFmpeg::TellBlurayStreams()
++{
++  using namespace KODI::BLURAYANALYSIS;
++
++  const auto bluray = std::static_pointer_cast<CDVDInputStreamBluray>(m_pInput);
++  const Size plane = PgPlane(bluray->GetVideoStreamFormat(-1));
++  std::vector<uint8_t> clip;
++  bool clipRead = false;
++
++  for (unsigned int i = 0; i < m_pFormatContext->nb_streams; ++i)
++  {
++    AVStream* stream = m_pFormatContext->streams[i];
++    AVCodecParameters* parameters = stream->codecpar;
++
++    // a PG stream is analysed once FFmpeg knows its width, which its first display set gives
++    if (parameters->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE && parameters->width == 0 &&
++        plane.width > 0)
++    {
++      parameters->width = plane.width;
++      parameters->height = plane.height;
++      CLog::Log(LOGDEBUG, "CDVDDemuxFFmpeg::TellBlurayStreams - stream {} (PG): plane of {}x{}", i,
++                plane.width, plane.height);
++      continue;
++    }
++
++    // a video stream is analysed in 20 pictures, or at once where its rate is known
++    if ((parameters->codec_id != AV_CODEC_ID_H264 && parameters->codec_id != AV_CODEC_ID_HEVC) ||
++        stream->r_frame_rate.num > 0 || stream->avg_frame_rate.num > 0)
++      continue;
++    Rate playlist;
++    if (!bluray->GetVideoStreamRate(stream->id, playlist.num, playlist.den))
++      continue;
++    if (!clipRead)
++    {
++      clip = bluray->ReadClipStart(CLIP_START_BYTES);
++      clipRead = true;
++    }
++    const int format = bluray->GetVideoStreamFormat(stream->id);
++    const Header header = ReadHeader(
++        parameters->codec_id, StartOfStream(clip.data(), clip.size(), stream->id, STREAM_START_BYTES));
++    if (GiveRate(format, playlist, header))
++    {
++      stream->r_frame_rate = stream->avg_frame_rate = AVRational{playlist.num, playlist.den};
++      CLog::Log(LOGINFO,
++                "CDVDDemuxFFmpeg::TellBlurayStreams - stream {}: {}/{}, as the playlist and the "
++                "stream's header declare, given to FFmpeg before its analysis",
++                i, playlist.num, playlist.den);
++    }
++    else
++    {
++      std::string why;
++      if (clip.empty())
++        why = "the start of the clip was not read";
++      else if (!header.rate.Known())
++        why = "no rate read in the stream's header";
++      else if (!SameRate(playlist, header.rate))
++        why = StringUtils::Format("its header declares {}/{}", header.rate.num, header.rate.den);
++      else if (!Progressive(format))
++        why = "interlaced video";
++      else
++        why = "its first picture is not a plain frame";
++      CLog::Log(LOGINFO,
++                "CDVDDemuxFFmpeg::TellBlurayStreams - stream {}: the playlist's {}/{} not given to "
++                "FFmpeg ({}): its analysis measures the rate",
++                i, playlist.num, playlist.den, why);
++    }
++  }
++}
++
+ void CDVDDemuxFFmpeg::SetBlurayTitleShift(DemuxPacket* packet, const AVStream* stream)
+ {
+   // of the time that names the packet: its presentation time, else its decoding time
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index 409fd9fea2715fc98bdf407b926b88f3d9e59c12..847e961eb39c7fd0014cdd68d7ff34516dcd08b1 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -281,6 +281,9 @@ protected:
+   //! Hades: the time of a packet of a Blu-ray on the title's timeline, from the play item it was
+   //! read in, whatever timeline the packet is on (DemuxPacket::titleShift)
+   void SetBlurayTitleShift(DemuxPacket* packet, const AVStream* stream);
++  //! Hades: what FFmpeg is told of the streams of a Blu-ray before avformat_find_stream_info(), so
++  //! that its analysis reads less of the disc (BlurayAnalysis.h)
++  void TellBlurayStreams();
+ #endif
+   bool IsProgramChange();
+   unsigned int HLSSelectProgram();
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 7624eb7e925905132717402f3c528d47e401bd9b..1e831de27b99e6dae4749be698edd839dd827686 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -51,6 +51,7 @@
+ #include <libbluray/bluray-version.h>
+ #include <libbluray/bluray.h>
+ #include <libbluray/clpi_data.h>
++#include <libbluray/filesystem.h>
+ #include <libbluray/log_control.h>
+ 
+ #define LIBBLURAY_BYTESEEK 0
+@@ -2426,6 +2427,68 @@ int CDVDInputStreamBluray::GetSubtitleOffsetSequence(unsigned int pid, const cha
+   return -1;
+ }
+ 
++// Hades: the formats of video that BlurayAnalysis.h reads as numbers
++static_assert(BLURAY_VIDEO_FORMAT_480I == 1 && BLURAY_VIDEO_FORMAT_576I == 2 &&
++                  BLURAY_VIDEO_FORMAT_480P == 3 && BLURAY_VIDEO_FORMAT_1080I == 4 &&
++                  BLURAY_VIDEO_FORMAT_720P == 5 && BLURAY_VIDEO_FORMAT_1080P == 6 &&
++                  BLURAY_VIDEO_FORMAT_576P == 7 && BLURAY_VIDEO_FORMAT_2160P == 8,
++              "libbluray's video formats are those of KODI::BLURAYANALYSIS::PgPlane()");
++
++int CDVDInputStreamBluray::GetVideoStreamFormat(int pid) const
++{
++  // Hades: (m_clip is what ProcessEvent() changes)
++  std::unique_lock lock(m_eventLock);
++  if (!m_titleInfo || !m_clip)
++    return 0;
++
++  for (int i = 0; i < m_clip->video_stream_count; ++i)
++  {
++    const BLURAY_STREAM_INFO& stream{m_clip->video_streams[i]};
++    if (pid < 0 || stream.pid == static_cast<uint16_t>(pid))
++      return stream.format;
++  }
++  return 0;
++}
++
++std::vector<uint8_t> CDVDInputStreamBluray::ReadClipStart(size_t size)
++{
++  std::string clip;
++  {
++    // Hades: the clip of the play item is taken under the lock, and the disc is read without it
++    std::unique_lock lock(m_eventLock);
++    if (!m_bd || !m_clip)
++      return {};
++    clip = m_clip->clip_id;
++  }
++
++  // (the separator libbluray builds its own stream paths with, as OpenClipStream())
++#ifdef TARGET_WINDOWS
++  const std::string path{"BDMV\\STREAM\\" + clip + ".m2ts"};
++#else
++  const std::string path{"BDMV/STREAM/" + clip + ".m2ts"};
++#endif
++
++  BD_FILE_H* file{bd_open_file_dec(m_bd, path.c_str())};
++  if (!file)
++  {
++    CLog::Log(LOGDEBUG, "CDVDInputStreamBluray - the start of clip {} cannot be opened", path);
++    return {};
++  }
++
++  std::vector<uint8_t> data(size);
++  size_t got = 0;
++  while (got < size)
++  {
++    const int64_t read{file->read(file, data.data() + got, static_cast<int64_t>(size - got))};
++    if (read <= 0)
++      break;
++    got += static_cast<size_t>(read);
++  }
++  file->close(file);
++  data.resize(got);
++  return data;
++}
++
+ std::shared_ptr<CDVDInputStreamBlurayFile> CDVDInputStreamBluray::OpenClipStream(
+     unsigned int clip, const std::string& codec)
+ {
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index f993bc601739f6b5ce9d05546b82d0b722417c12..9cb6fe15bbc1a7c1f3a9e1cc7553523942764769 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -191,6 +191,24 @@ public:
+    */
+   bool GetVideoStreamRate(int pid, int& num, int& den) const;
+ 
++  /*!
++   * \brief Hades: the format that the stream number table of the play item being played declares
++   *        for a video stream (BlurayAnalysis.h)
++   * \param pid The packet identifier of the stream; -1 for its main video
++   * \return libbluray's format (bd_video_format_e); 0 where the play item is not known or does not
++   *         list the stream
++   */
++  int GetVideoStreamFormat(int pid) const;
++
++  /*!
++   * \brief Hades: the first bytes of the clip of the play item being played, read apart from Read()
++   *        (bd_open_file_dec(), as OpenClipStream()), for what CDVDDemuxFFmpeg tells FFmpeg before
++   *        its analysis (BlurayAnalysis.h)
++   * \param size At most this many bytes
++   * \return Them; nothing where the play item is not known or its clip cannot be read
++   */
++  std::vector<uint8_t> ReadClipStart(size_t size);
++
+   /*!
+    * \brief Hades: how many bytes Read() has returned since the disc was opened.
+    */
