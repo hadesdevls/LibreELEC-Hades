@@ -290,6 +290,12 @@
 #             is looked at (twice a second at most, from memory) and how it is published (the values before their
 #             state, the keys kept when the page closes, the source said only while a video plays)
 #             (summary/summary_src.py), with their mutants
+#   converter (2.0) Dolby Vision through a DisplayPort to HDMI converter or a passive dual-mode adaptor (issue #57):
+#             what Automatic, On and Off offer for each verdict of the kernel and each result of the user's test, what
+#             the log and the skins are told, who the converter is (DVBRIDGE_DV_CONVERTER_ID of linux-9830), the tests
+#             that are kept and their file, when the test starts and what counts as a Yes (DVConverter.h), and a
+#             DisplayPort connector of amdgpu offered through either way in, or told why not (DVDualMode.h):
+#             output/dvconverter_test.cpp, with its mutants
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
 # Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
 # REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec, libultrahdr) and REGRESS_INPUTS (inputs-kodi-host.tsv).
@@ -435,6 +441,7 @@ build() {
                   $SAN -DKODI_TREE="\"$K\"" -I $X $S/modes/resinplace_test.cpp -o $D/t ;;
       dvahead|dvrepeatkeep|presentlag) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB $S/output/${t}_test.cpp -o $D/t ;;
       dualmode|dualmode-table) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB -I $K/$GB/drm $S/output/dualmode_test.cpp -o $D/t ;;
+      dvconverter) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/dvconverter_test.cpp -o $D/t ;;
       dvframetest|drmwake) $CXX ${WERR:-} -Wshadow $SAN -I $K/$GB/drm $S/output/${t}_test.cpp -o $D/t ;;
       dvframetest-old-rule|presentlag-old-rule) $CXX $SAN -DOLD_RULE $S/output/${t%-old-rule}_test.cpp -o $D/t ;;
       # (Hades: a 3D video and the bridge, Stereo3DVideo.h; -DOLD_RULE the rules before, which must fail)
@@ -1932,5 +1939,14 @@ stage_summary() {
   mutants_clean
 }
 STAGES="$STAGES summary"
+
+# (2.0) Dolby Vision through a DisplayPort to HDMI converter or a passive dual-mode adaptor (issue #57):
+# DVConverter.h and DVDualMode.h (output/dvconverter_test.cpp), and their mutants
+stage_converter() {
+  check dvconverter
+  mutants dvconverter
+  mutants_clean
+}
+STAGES="$STAGES converter"
 
 rg_main "$STAGES" "$@"
