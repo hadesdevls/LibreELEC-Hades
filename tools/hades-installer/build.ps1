@@ -30,6 +30,15 @@ $tests = 'TestVectors.cs', 'SecureBootTests.cs', 'SecureBootCapture.cs', 'Secure
 $catalogs = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'texts') -File | Where-Object { $_.Extension -eq '.po' } |
               Sort-Object Name | ForEach-Object { "/resource:$($_.FullName),Hades.Installer.texts.$($_.Name)" })
 if ($catalogs.Count -ne 14) { throw "texts has $($catalogs.Count) catalogs, not the 14 of the languages of the installer other than English" }
+# The version of the program is said twice: in the assembly (AssemblyInfo.cs, what Explorer shows) and in the identity that
+# the manifest gives Windows (app.manifest). They are one number: a release raises both.
+$assemblyVersion = [regex]::Match([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AssemblyInfo.cs')),
+                                  'AssemblyVersion\("([0-9.]+)"\)').Groups[1].Value
+$manifestVersion = ([xml][System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'app.manifest'))).assembly.assemblyIdentity.version
+if (-not $assemblyVersion -or $assemblyVersion -ne $manifestVersion)
+{
+  throw "app.manifest says $manifestVersion and AssemblyInfo.cs $assemblyVersion`: a release raises both"
+}
 function Build-Installer([string]$name, [string[]]$files, [string[]]$extra)
 {
   $exe = Join-Path $Out $name
