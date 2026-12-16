@@ -224,8 +224,27 @@ stub() {
   chmod 0755 "$E/stub/$1"
 }
 stub dd ''
-stub parted 'case "$*" in *mkpart*) case " $STUBFAIL " in *" nonode "*) ;; *) n=$(ls "$DEV"? 2>/dev/null | wc -l); : > "$DEV$((n + 1))" ;; esac ;; esac'
-stub partprobe 'case " $STUBFAIL " in *" killed "*) kill -9 $PPID ;; esac'
+# parted keeps the partitions that it makes in $E/table (number, first and last sector; a disk of 2400000 sectors of
+# 512 bytes), and prints them in bytes; the kernel's view of them is $E/sys/class/block/devN (start and size in units
+# of 512 bytes), which partprobe gives it (kernel-table) unless the kernel cannot take the table (stale: it keeps those
+# of an old one), or takes it late (late: at the first wait)
+stub parted 'case "$*" in
+  *mkpart*)
+    for a; do s=$e; e=$a; done
+    [ "$e" -lt 0 ] && e=$((2400000 + e))
+    n=1; [ -f "$E/table" ] && n=$(($(wc -l < "$E/table") + 1))
+    echo "$n $s $e" >> "$E/table"
+    case " $STUBFAIL " in *" nonode "*) ;; *) : > "$DEV$n" ;; esac ;;
+  *print*)
+    echo "BYT;"; echo "$DEV:1228800000B:scsi:512:512:gpt:Stub disk:;"
+    [ -f "$E/table" ] && while read -r n s e; do echo "$n:$((s * 512))B:$((e * 512 + 511))B:$(((e - s + 1) * 512))B:fat16:x:;"; done < "$E/table" ;;
+esac'
+stub partprobe 'case " $STUBFAIL " in *" killed "*) kill -9 $PPID ;; esac
+case " $STUBFAIL " in *" stale "* | *" late "*) ;; *) "$E/kernel-table" ;; esac
+case " $STUBFAIL " in *" swaplate "*) echo 9 > "$E/sys/block/dev/diskseq" ;; esac'
+printf '#!%s sh\n[ -f "$E/table" ] || exit 0\nwhile read -r n s e; do mkdir -p "$E/sys/class/block/dev$n"; echo $s > "$E/sys/class/block/dev$n/start"; echo $((e - s + 1)) > "$E/sys/class/block/dev$n/size"; done < "$E/table"\n' \
+  "$BB" > "$E/kernel-table"
+chmod 0755 "$E/kernel-table"
 stub mkfs.vfat ''
 stub dosfslabel ''
 stub mke2fs ''
@@ -233,7 +252,7 @@ stub tune2fs ''
 stub blkid 'case "$*" in *"$DEV"1*) echo ID_FS_UUID=1A2B-3C4D ;; *) echo ID_FS_UUID=11111111-2222-3333-4444-555555555555 ;; esac'
 stub syslinux ''
 stub sync ''
-stub sleep ''
+stub sleep 'case " $STUBFAIL " in *" late "*) "$E/kernel-table" ;; esac'
 stub tar ''
 stub unzip ''
 # mount marks the folder as mounted (unless the mount "happens" without mounting: silentmount)
@@ -253,7 +272,8 @@ INST=${INST:-$T/installer}
 mkinst() {
   {
     sed -n -e '/^dbglg() {/,/^}/p' -e '/^msg_progress_install() {/,/^}/p' -e '/^hades_fail() {/,/^}/p' \
-      -e '/^hades_wait_block() {/,/^}/p' -e '/^hades_disk_chosen() {/,/^}/p' \
+      -e '/^hades_wait_block() {/,/^}/p' -e '/^hades_disk_chosen() {/,/^}/p' -e '/^hades_same_disk() {/,/^}/p' \
+      -e '/^hades_table_seen() {/,/^}/p' \
       -e '/^hades_prepare_boot() {/,/^}/p' -e '/^hades_install_boot() {/,/^}/p' "$1"
     echo 'run_steps() {'
     sed -n -e '/^  # start the progress bar/,/^}/p' "$1"
@@ -265,6 +285,8 @@ INSTALL_DEVICE=\$DEV; PART1=1; PART2=2; BACKTITLE=t; PRODUCT_NAME="LibreELEC Had
 PARTSIZE_SYSTEM=1024; PARTSIZE_SYSTEM_OFFSET=8192; DISKLABEL_SYSTEM=System; DISKLABEL_STORAGE=Storage
 . $E/steps.sh
 hades_disk_chosen || exit 8
+# (swapped: another disk in the place of the one chosen, while the questions are asked)
+case " \$STUBFAIL " in *" swapped "*) echo 8 > $E/sys/block/dev/diskseq ;; esac
 hades_prepare_boot || exit 9
 rm -f "\$TMPDIR/install_failed" "\$TMPDIR/install_done" "\$TMPDIR/install_notes"
 run_steps
@@ -272,9 +294,13 @@ EOT
 }
 steps() {
   # $1: name, $2: what fails, $3: GPT, $4: UEFI, $5: backup (run by the busybox of the image)
-  rm -rf "$E/disk" "$E/calls" "$E/boxes" "$F/tmp" "$E/sys"
-  mkdir -p "$E/disk" "$F/tmp" "$E/sys/block/dev/queue"
+  rm -rf "$E/disk" "$E/calls" "$E/boxes" "$F/tmp" "$E/sys" "$E/table"
+  mkdir -p "$E/disk" "$F/tmp" "$E/sys/block/dev/queue" "$E/sys/class/block/dev1" "$E/sys/class/block/dev2"
   : > "$E/disk/dev"
+  echo 7 > "$E/sys/block/dev/diskseq"
+  # (what the kernel has of the table of before: other partitions)
+  echo 2048 > "$E/sys/class/block/dev1/start"; echo 1048576 > "$E/sys/class/block/dev1/size"
+  echo 1050624 > "$E/sys/class/block/dev2/start"; echo 1000000 > "$E/sys/class/block/dev2/size"
   echo "${SECTOR:-512}" > "$E/sys/block/dev/queue/logical_block_size"
   echo "${PHYSICAL:-512}" > "$E/sys/block/dev/queue/physical_block_size"
   PATH="$E/stub:$R/bin" STUBFAIL="$2" DEV="$E/disk/dev" E="$E" GPT="$3" UEFI="$4" BACKUP_UNPACK="$5" \
@@ -325,6 +351,18 @@ section8() {
     ! called dd && ! called parted; } && ok "8 a 4Kn disk: refused, nothing written" || bad "8 4Kn: $BOX"
   PHYSICAL=4096; steps 512e "" 1 1 0; PHYSICAL=
   complete && ok "8 a 512e disk: Install Complete, as 512" || bad "8 512e: $BOX"
+  # (the table that the kernel has: the new one, or nothing is formatted; the disk the one chosen)
+  steps stale stale 1 1 0
+  { failed "new partition table of the disk chosen" && ! called mkfs.vfat && ! called mke2fs; } &&
+    ok "8 the kernel keeps the table of before: nothing formatted" || bad "8 stale table: $BOX"
+  steps late late 1 1 0
+  { complete && called sleep; } && ok "8 the kernel takes the new table a moment later: Install Complete" || bad "8 late table: $BOX"
+  steps swapped swapped 1 1 0
+  { failed "no longer the one that was chosen" && ! called dd && ! grep -q mklabel "$E/calls"; } &&
+    ok "8 another disk in the place of the one chosen: nothing written" || bad "8 swapped: $BOX"
+  steps swaplate swaplate 1 1 0
+  { failed "new partition table of the disk chosen" && ! called mkfs.vfat; } &&
+    ok "8 another disk once the table is written: nothing formatted" || bad "8 swapped late: $BOX"
   awk '/^do_install_quick\(\) \{$/ {on = 1} on && /^  hades_disk_chosen \|\| return$/ {d = NR}
        on && /^  prompt_gpt$/ {g = NR} on && /^}$/ {exit} END {exit !(d && g && d < g)}' "$INST" &&
     ok "8 the disk checked once chosen, before any question" || bad "8 the disk not checked before the questions"
@@ -349,6 +387,10 @@ mut8 "system copy unchecked" '/cp "\/flash\/\$IMAGE_SYSTEM" \$TMPDIR\/part1\/SYS
 mut8 "hades_fail does not unmount" 's/umount \$m >> \$LOGFILE 2>&1 || echo/true || echo/'
 mut8 "any logical sector size taken" 's/^  \[ "\$b" = 512 \] \&\& return 0$/  return 0/'
 mut8 "the disk not checked once chosen" '/^  hades_disk_chosen || return$/d'
+mut8 "the table of the kernel not checked" 's/^    hades_table_seen ||$/    true ||/'
+mut8 "the disk not checked before it is wiped" 's/^    hades_same_disk ||$/    true ||/'
+mut8 "the table checked on any disk" 's/ \&\& \[ "\$got" = "\$want" \] \&\& hades_same_disk; then$/ \&\& [ "$got" = "$want" ]; then/'
+mut8 "no disk sequence number kept" 's/^  HADES_DISKSEQ=\$(cat .*$/  HADES_DISKSEQ=/'
 echo "--- installed grub.cfg"; cat "$F/part1/EFI/BOOT/grub.cfg"
 echo "--- installed syslinux.cfg (entries)"; grep -E '^(DEFAULT|LABEL|  APPEND)' "$F/part1/syslinux.cfg"
 echo "RESULT pass=$PASS fail=$FAIL"

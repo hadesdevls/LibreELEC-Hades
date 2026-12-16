@@ -199,6 +199,9 @@ do_install_quick() {
     get_partition $INSTALL_DEVICE 2>>$LOGFILE
 
     msg_progress_install "5" "Wiping disk $INSTALL_DEVICE"
+    # (Hades: still the disk chosen, not another one put in its place while the questions were asked)
+    hades_same_disk ||
+      { hades_fail "The disk is no longer the one that was chosen (it was taken out, or another one is in its place). Nothing was written."; exit 1; }
     dd if=/dev/zero of=$INSTALL_DEVICE bs=4096 count=1024 2>>$LOGFILE ||
       { hades_fail "The disk could not be written."; exit 1; }
 
@@ -249,6 +252,9 @@ do_install_quick() {
     # (the device nodes of the new partitions come from udev, a moment later)
     hades_wait_block ${INSTALL_DEVICE}${PART1} && hades_wait_block ${INSTALL_DEVICE}${PART2} ||
       { hades_fail "The new partitions did not appear."; exit 1; }
+    # (Hades: and they are those of the new table: the nodes of an old one are not formatted)
+    hades_table_seen ||
+      { hades_fail "The system does not have the new partition table of the disk chosen (a partition of the disk may be in use, or the disk was changed): nothing was formatted. Restart the computer and install again."; exit 1; }
 
     # create filesystem
     msg_progress_install "23" "Creating filesystem on ${INSTALL_DEVICE}1"
@@ -418,17 +424,52 @@ hades_wait_block() {
 # Hades: the disk chosen ($INSTALL_DEVICE) is one that this installer can install on: logical sectors of 512 bytes
 # (disks of 512 and 512e). The sizes of the partitions and the boot loaders are for those; a disk of 4096-byte logical
 # sectors (4Kn) would be wiped and given a table that does not fit it. 1, said in a message box, before anything is
-# asked or written.
+# asked or written. Its disk sequence number is kept (HADES_DISKSEQ, for hades_same_disk).
 hades_disk_chosen() {
   local b
 
   b=$(cat /sys/block/${INSTALL_DEVICE##*/}/queue/logical_block_size 2>/dev/null)
-  echo "logical sectors of $INSTALL_DEVICE: ${b:-not read}" >> $LOGFILE
+  HADES_DISKSEQ=$(cat /sys/block/${INSTALL_DEVICE##*/}/diskseq 2>/dev/null)
+  echo "logical sectors of $INSTALL_DEVICE: ${b:-not read}; disk sequence number: ${HADES_DISKSEQ:-none}" >> $LOGFILE
   [ "$b" = 512 ] && return 0
   MSG_TITLE="Cannot install"
   MSG_DETAIL="\nThe logical sectors of this disk are ${b:-of a size that could not be read}${b:+ bytes}. This installer installs only on disks with logical sectors of 512 bytes (512 and 512e disks), as nearly all disks are.\n\nNothing was written.\n"
   whiptail --backtitle "$BACKTITLE" --title "$MSG_TITLE" --msgbox "$MSG_DETAIL" 12 73
   return 1
+}
+
+# Hades: $INSTALL_DEVICE is still the disk chosen: the same disk sequence number. The kernel gives a new one to a disk
+# that takes the place of another, and to new media in a reader; a new partition table does not change it. A kernel
+# without them gives nothing to compare.
+hades_same_disk() {
+  [ -z "$HADES_DISKSEQ" ] || [ "$(cat /sys/block/${INSTALL_DEVICE##*/}/diskseq 2>/dev/null)" = "$HADES_DISKSEQ" ]
+}
+
+# Hades: the kernel took the new partition table of $INSTALL_DEVICE: its partitions 1 and 2 have the start and the
+# size that parted wrote (where the kernel could not read the new table, as with a partition of the disk in use, it
+# keeps those of the old one, device nodes and all), on the disk chosen. Within 5 s, as udev may be at it still; no
+# wait where they agree. 1 when not: nothing is formatted.
+hades_table_seen() {
+  local d=${INSTALL_DEVICE##*/} want got n p i=0
+
+  # (parted in bytes, the kernel in units of 512 bytes whatever the sectors of the disk)
+  want=$(parted -s -m $INSTALL_DEVICE unit B print 2>>$LOGFILE |
+    awk -F: '$1 == "1" || $1 == "2" { sub(/B$/, "", $2); sub(/B$/, "", $4); printf "%s %.0f %.0f\n", $1, $2 / 512, $4 / 512 }')
+  while :; do
+    got=$(for n in 1 2; do
+      if [ $n = 1 ]; then p=$d$PART1; else p=$d$PART2; fi
+      echo "$n $(cat /sys/class/block/$p/start 2>/dev/null) $(cat /sys/class/block/$p/size 2>/dev/null)"
+    done)
+    if [ -n "$want" ] && [ "$got" = "$want" ] && hades_same_disk; then
+      return 0
+    fi
+    if [ $i -ge 10 ]; then
+      echo "the kernel does not have the new partition table of $INSTALL_DEVICE: it has [$got], the table is [$want]" >> $LOGFILE
+      return 1
+    fi
+    sleep .5
+    i=$((i + 1))
+  done
 }
 
 # Hades: the boot menus of the installed system, from the menus of the medium (installer-bootmenus,
