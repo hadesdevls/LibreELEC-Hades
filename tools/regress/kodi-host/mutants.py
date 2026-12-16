@@ -61,6 +61,7 @@ ST3 = 'xbmc/utils/Stereo3DVideo.h'
 AD = 'xbmc/windowing/gbm/AddonDraw.h'
 CSTRAT = 'xbmc/filesystem/CacheStrategy.cpp'
 FCACHE = 'xbmc/filesystem/FileCache.cpp'
+CCIRC = 'xbmc/filesystem/CircularCache.cpp'
 BDA = 'xbmc/cores/VideoPlayer/DVDDemuxers/BlurayAnalysis.h'
 BDI = 'xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp'
 AP = 'xbmc/utils/ActorProtocol.cpp'
@@ -480,6 +481,84 @@ MUTANTS = [
         '                                                static_cast<int64_t>(m_chunkSize) * 2);\n',
         '      m_pCache = std::make_unique<CDoubleCache>(m_pCache.release());\n')], {'filecache_src': 1}),
     m('filecache-level-not-followed', FCACHE, [('    m_maxForward = forward;\n', '')], {'filecache_src': 1}),
+    # (2.0, #51) a video read in several places by turns: its zones filled by turns, one at a time in long runs, while
+    # the reader goes from zone to zone by itself. The turns never (as before), at the third quick return, at returns
+    # that land anywhere; the choice of the zone to fill without each of its rules (a short zone taken once the zone
+    # filled is safe and not before, at once where the reader waits in the zone written just before, no zone while all
+    # hold enough, the reader's zone on a tie, the zone the reader waits in as empty, never the zone at the end of the
+    # file); the rates of the places not measured; the turns that never end; a miss that takes the zone written
+    # longest ago; a zone that holds nothing given a place; the reader that never goes on into the zone ahead, nor
+    # waits just past the data of its zone; a run behind not kept by the zone it runs into; no hold, a hold let go
+    # where it is less than safe, a hold from the cursor (not 1 MiB before it); CCircularCache's hold not kept, or kept
+    # after a Reset(); CFileCache not waiting at a seek just past the data of a zone, nor following the turns
+    m('cache-turns-before', CSTRAT,
+      [('  return !m_turns && m_turnsAllowed && m_quickReturns >= QUICK_RETURNS &&\n',
+        '  return false && m_turnsAllowed && m_quickReturns >= QUICK_RETURNS &&\n')], {'cacheturns': 34, 'netcache': '-'}),
+    m('cache-turns-at-the-third-return', CSTRAT,
+      [('constexpr int QUICK_RETURNS = 6;\n',
+        'constexpr int QUICK_RETURNS = 3;\n')], {'cacheturns': 4}),
+    m('cache-turns-returns-anywhere', CSTRAT,
+      [('      begin = CountReturn(readBefore, iSourcePosition >= cursor - RETURN_BEHIND &&\n',
+        '      begin = CountReturn(readBefore, true ||\n')], {'cacheturns': 3}),
+    m('cache-turns-short-not-taken', CSTRAT,
+      [('      plan.fill = other >= 0 && time[other] < TURN_SHORT && time[writing] >= TURN_SAFE ? other : writing;\n',
+        '      plan.fill = writing;\n')], {'cacheturns': 4}),
+    m('cache-turns-short-taken-unsafe', CSTRAT,
+      [('      plan.fill = other >= 0 && time[other] < TURN_SHORT && time[writing] >= TURN_SAFE ? other : writing;\n',
+        '      plan.fill = other >= 0 && time[other] < TURN_SHORT ? other : writing;\n')], {'cacheturns': 3}),
+    m('cache-turns-back-not-first', CSTRAT,
+      [('    if (other >= 0 && zones[other].waiting && zones[other].back)\n',
+        '    if (other >= 0 && zones[other].waiting && false)\n')], {'cacheturns': 2}),
+    m('cache-turns-never-waits', CSTRAT,
+      [('                         { return zones[i].ahead < target[i] / 2 || time[i] < TURN_SHORT; });\n',
+        '                         { return zones[i].ahead >= 0; });\n')], {'cacheturns': 2}),
+    m('cache-turns-tie-not-the-reader', CSTRAT,
+      [('      if (best < 0 || time[i] < time[best] ||\n          (time[i] == time[best] && zones[i].reading && !zones[best].reading))\n',
+        '      if (best < 0 || time[i] < time[best])\n')], {'cacheturns': 2}),
+    m('cache-turns-waiting-not-empty', CSTRAT,
+      [('    const double ahead = zone.waiting ? 0.0 : static_cast<double>(zone.ahead);\n',
+        '    const double ahead = static_cast<double>(zone.ahead);\n')], {'cacheturns': 2}),
+    m('cache-turns-fills-the-end', CSTRAT,
+      [('    fillable[i] = !zone.complete && zone.capacity - zone.ahead >= chunk;\n',
+        '    fillable[i] = zone.capacity - zone.ahead >= chunk;\n')], {'cacheturns': 2}),
+    m('cache-turns-rates-not-measured', CSTRAT,
+      [('      place.rate += (measured - place.rate) * step / (step + RATE_SECONDS);\n',
+        '      place.rate += (measured - measured) * step;\n')], {'cacheturns': 2}),
+    m('cache-turns-never-end', CSTRAT, [('  if (places < 2)\n', '  if (places < 1)\n')], {'cacheturns': 2}),
+    m('cache-turns-victim-written-longest-ago', CSTRAT,
+      [('    index = m_count - 1;\n    if (m_turns)\n',
+        '    index = m_count - 1;\n    if (m_turns && false)\n')], {'cacheturns': 3}),
+    m('cache-turns-empty-zone-placed', CSTRAT,
+      [('        (m_slotLeft[slot] == NEVER || zone->CachedDataEndPos() <= zone->CachedDataStartPos()))\n',
+        '        (m_slotLeft[slot] == NEVER))\n')], {'cacheturns': 2}),
+    m('cache-turns-reader-never-goes-on', CSTRAT,
+      [('        zone->CachedDataEndPos() > cursor && zone->Seek(cursor) == cursor)\n',
+        '        false)\n')], {'cacheturns': 2}),
+    m('cache-turns-no-wait-past-its-zone', CSTRAT,
+      [('          wait = true;\n',
+        '          wait = false;\n')], {'cacheturns': 3}),
+    m('cache-turns-run-behind-not-kept', CSTRAT,
+      [('    if (!fits(w, first[a], TURN_SAFE))\n      continue;\n',
+        '    if (true)\n      continue;\n')], {'cacheturns': 2}),
+    m('cache-turns-no-hold', CSTRAT, [('    zone->SetHold(hold);\n', '    zone->SetHold(-1);\n')], {'cacheturns': 6}),
+    m('cache-turns-hold-only-when-safe', CSTRAT,
+      [('      if (keep[i] >= 0 && fits(i, first[i], TURN_SHORT))\n',
+        '      if (keep[i] >= 0 && fits(i, first[i], TURN_SAFE))\n')], {'cacheturns': 2}),
+    m('cache-turns-hold-at-the-cursor', CSTRAT,
+      [('  return cursor >= zone.beg ? std::max(cursor - RETURN_BEHIND, zone.beg) : cursor;\n',
+        '  return cursor >= zone.beg ? cursor : cursor;\n')], {'cacheturns': 2}),
+    m('cache-hold-not-kept', CCIRC,
+      [('  if (m_hold >= m_beg && m_hold < m_cur - static_cast<int64_t>(kept))\n',
+        '  if (false)\n')], {'cacheturns': 11}),
+    m('cache-hold-kept-after-a-reset', CCIRC,
+      [('  m_beg = pos;\n  m_cur = pos;\n  m_hold = -1; // (Hades)\n',
+        '  m_beg = pos;\n  m_cur = pos;\n')], {'cacheturns': 2}),
+    m('filecache-seek-wait-not-followed', FCACHE,
+      [('  if (m_nSeekResult == CACHE_RC_WOULD_BLOCK && !sourcePositionInvalid)\n',
+        '  if (false)\n')], {'filecache_src': 1}),
+    m('filecache-turns-not-followed', FCACHE,
+      [('      byTurns = m_zones->InTurns();\n',
+        '      byTurns = false;\n')], {'netcache': '-'}),
     m('bdanalysis-pg-plane-of-uhd-as-video', BDA,
       [('    case 6: // 1080p\n    case 8: // 2160p: the graphics planes of an Ultra HD Blu-ray are HD\n      return {1920, 1080};\n',
         '    case 6: // 1080p\n      return {1920, 1080};\n    case 8:\n      return {3840, 2160};\n')],

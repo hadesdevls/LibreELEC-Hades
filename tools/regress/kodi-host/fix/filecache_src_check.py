@@ -5,7 +5,9 @@
 # the cache of a video is made with a least room ahead of two chunks for each zone, and after every Reset() of it the
 # cache thread takes the room ahead of the zone in use as the bound of what it writes ahead (m_forwardCacheSize) and
 # as the level it tells the player (m_maxForward), which IoControl() reads on another thread (an atomic); a cache on
-# disk (no bound) is left as it is. Prints FAIL lines and FILECACHE-SRC PASSED or FAILED (n) last.
+# disk (no bound) is left as it is. A place of a video read by turns that goes on a little past the data of its zone
+# (CDoubleCache::Seek(): CACHE_RC_WOULD_BLOCK) is waited for there, as at a read: up to 5 s, in slices of 100 ms
+# that the reader can abort, seeking again after each. Prints FAIL lines and FILECACHE-SRC PASSED or FAILED (n) last.
 import os
 import re
 import sys
@@ -63,6 +65,16 @@ need(re.search(r'if \(forward > 0 && m_forwardCacheSize != 0', follow),
      'FollowForwardSize() changes a cache with no bound (on disk)')
 need(re.search(r'm_forwardCacheSize = forward;', follow), 'FollowForwardSize() leaves the bound of the writes')
 need(re.search(r'm_maxForward = forward;', follow), 'FollowForwardSize() leaves the level told to the player')
+seek = body(cpp, 'int64_t CFileCache::Seek(')
+need(re.search(r'm_nSeekResult = m_pCache->Seek\(iTarget\);\s*(//[^\n]*\n\s*)*'
+               r'if \(m_nSeekResult == CACHE_RC_WOULD_BLOCK && !sourcePositionInvalid\)\s*\{\s*'
+               r'XbmcThreads::EndTime<> deadline\{5s\};\s*'
+               r'while \(m_nSeekResult == CACHE_RC_WOULD_BLOCK && !deadline\.IsTimePast\(\)\)\s*\{\s*'
+               r'bool aborted = false;\s*WaitForCacheData\(1, 100ms, aborted\);\s*'
+               r'if \(aborted\)\s*\{.*?return -1;\s*\}\s*'
+               r'm_nSeekResult = m_pCache->Seek\(iTarget\);\s*\}\s*\}', seek, re.S),
+     'Seek() does not wait just past the data of the zone of a place read by turns (CACHE_RC_WOULD_BLOCK), up to 5 s '
+     'in slices the reader can abort, seeking again after each')
 need(re.search(r'std::atomic<int64_t> m_maxForward\{0\};', h),
      'm_maxForward, written by the cache thread and read by IoControl(), is no atomic')
 

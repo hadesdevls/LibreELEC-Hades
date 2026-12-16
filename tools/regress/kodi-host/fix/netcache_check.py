@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# netcache_check.py <t> [--old <t of the code before>] [--only a,b] [--jobs n] [--out dir]: runs the scenarios of
+# netcache_test.cpp (Kodi's file cache read over a network with latency, in real time; issue #51), a few at a time,
+# and judges them.
+# - Every scenario: every byte read is the file's, nothing failed, it ended in time, the source was read where it
+#   was left (no gap).
+# - One reader (one-*): the turns never begin, the cache settled before each seek of the user, and the seeks and reads
+#   of the source are those of Kodi's double cache (GOLDEN: one place, the user's seeks, the probes of a demuxer; the
+#   cache read as before is the reference). The quick ones (one-*-quick: the next seek at once, wherever the cache
+#   thread is) depend on its timing: their numbers of LIMITS are those of the cache as before.
+# - Several places (many-*): the numbers of LIMITS (the time to play 25 s, the waits, the requests or reads of the
+#   source and what it sent), each at most what the cache as before gave, and where it did worse by far, well under it.
+# With --old, the same scenarios against the code before, at the same time, side by side: the seeks and reads of the
+# source of each scenario of one reader must be the same (of a quick one: the same seeks and requests, each where it
+# was before and as much read, up to two chunks either way), and the numbers are printed for both.
+# Prints FAIL lines and "NETCACHE PASSED: n of n" last.
+import os
+import subprocess
+import sys
+import threading
+
+# The seeks and reads of the source with one reader: (where it was asked from, a new HTTP request, reads, bytes) for
+# each seek of the source. Kodi's double cache as it was (the code before the turns) gives these; also with two
+# places read together in one zone (many-http-inter-256: the turns never begin).
+GOLDEN = {
+    'one-http-linear': [(0, 1, 749, 98127443)],
+    'one-smb-linear': [(0, 1, 749, 98127443)],
+    'one-http-plain': [(0, 1, 749, 98127443)],
+    'one-http-seeks-64': [
+        (0, 1, 1, 131072), (195843217, 1, 2, 204800), (131072, 0, 493, 64618496), (97922643, 1, 470, 61603840),
+        (64749568, 0, 270, 35389440), (159526483, 0, 279, 36521534), (101185476, 1, 470, 61603840),
+        (16320874, 1, 470, 61603840),
+    ],
+    'one-smb-seeks-64': [
+        (0, 1, 1, 131072), (195843217, 0, 2, 204800), (131072, 0, 493, 64618496), (97922643, 0, 470, 61603840),
+        (64749568, 0, 270, 35389440), (159526483, 0, 279, 36521534), (101185476, 0, 470, 61603840),
+        (16320874, 0, 470, 61603840),
+    ],
+    'one-http-seeks-256': [
+        (0, 1, 1, 131072), (195843217, 1, 2, 204800), (131072, 0, 1495, 195916945), (39167964, 1, 1197, 156880053),
+        (16320874, 1, 1046, 137101312),
+    ],
+    'one-http-pingpong': [
+        (0, 1, 496, 65011712), (130766605, 1, 256, 33554432), (9996435, 1, 256, 33554432), (164321037, 0, 0, 0),
+        (43550867, 0, 0, 0), (164321037, 0, 0, 0), (43550867, 0, 0, 0), (164321037, 0, 0, 0),
+        (43550867, 0, 214, 28049408),
+    ],
+    'one-http-mkvopen': [
+        (0, 1, 3, 393216), (192902289, 1, 24, 3145728), (393216, 0, 253, 33161216), (33554432, 0, 0, 0),
+        (33554432, 0, 290, 38010880),
+    ],
+    'one-http-tsseek': [
+        (0, 1, 546, 71565312), (187659409, 1, 64, 8388608), (71565312, 0, 0, 0), (71565312, 0, 0, 0),
+        (71565312, 0, 0, 0), (71565312, 0, 0, 0), (98127443, 1, 494, 64749568),
+    ],
+    'many-http-inter-256': [(0, 1, 1479, 193855488)],
+}
+
+# The most each may take (wall: seconds to play 25 s from the opening; start: seconds before playback; stalls;
+# requests: HTTP requests or SMB reads; link: bytes the source sent; thrown: bytes it sent that were never read, on a
+# request left; seeks: seeks of the source). The cache as before gave (wall, start, stalls, requests, link, thrown):
+# inter-256 25.86, 0.839, 0, 1, 194.8 MB, 0.9 MB; lag5-256 26.89, 1.872, 0, 15, 240.7 MB, 1.0 MB; lag5-64 26.89,
+# 1.872, 0, 17, 248.5 MB, 2.1 MB; 3reg-256 39.49, 8.205, 1, 524, 455.1 MB, 170.0 MB; smb-3reg-256 45.90, 7.301, 3,
+# 1492, 195.4 MB; 3reg-64 33.26, 8.236, 0, 560, 415.5 MB, 181.7 MB; 3reg-2048 41.23, 8.226, 1, 668, 515.2 MB,
+# 216.4 MB; regions-256 29.23, 4.211, 0, 88, 238.1 MB, 29.2 MB; smb-regions-256 39.86, 5.910, 2, 1294, 169.4 MB.
+# one-http-pingpong-quick: 3 requests, and a fourth where a chunk of the source crosses the wrap of the ring of its
+# zone at 128 MiB just as the reader seeks: CFileCache::Process() writes the part before the wrap, takes the seek and
+# drops the rest, and the source goes back for it later (Kodi's own write loop, the same before and now).
+MB = 1e6
+LIMITS = {
+    'one-http-pingpong-quick': {'requests': 4, 'seeks': 8, 'link': 133.3 * MB + 2 * 131072},
+    'one-http-mkvopen-quick': {'requests': 4, 'seeks': 6, 'link': 73.8 * MB + 2 * 131072},
+    'one-http-tsseek-quick': {'requests': 3, 'seeks': 6, 'link': 146.6 * MB + 2 * 131072},
+    'many-http-inter-256': {'wall': 26.0, 'start': 0.9, 'stalls': 0, 'requests': 1, 'link': 194.8 * MB},
+    'many-http-lag5-256': {'wall': 26.95, 'start': 1.9, 'stalls': 0, 'requests': 5, 'link': 215 * MB,
+                           'thrown': 1.1 * MB},
+    'many-http-lag5-64': {'wall': 26.95, 'start': 1.9, 'stalls': 0, 'requests': 6, 'link': 200 * MB,
+                          'thrown': 2.1 * MB},
+    'many-http-3reg-256': {'wall': 31, 'start': 5, 'stalls': 0, 'requests': 40, 'link': 230 * MB, 'thrown': 25 * MB},
+    'many-smb-3reg-256': {'wall': 35, 'start': 7.4, 'stalls': 0, 'requests': 1150, 'link': 150 * MB},
+    'many-http-3reg-64': {'wall': 30, 'start': 5, 'stalls': 0, 'requests': 100, 'link': 380 * MB, 'thrown': 80 * MB},
+    'many-http-3reg-2048': {'wall': 31, 'start': 5, 'stalls': 0, 'requests': 40, 'link': 250 * MB, 'thrown': 25 * MB},
+    'many-http-regions-256': {'wall': 28, 'start': 3, 'stalls': 0, 'requests': 40, 'link': 215 * MB,
+                              'thrown': 18 * MB},
+    'many-smb-regions-256': {'wall': 31, 'start': 4.5, 'stalls': 0, 'requests': 1050, 'link': 140 * MB},
+}
+
+
+def parse(text):
+    r = {'segments': [], 'log': [], 'data': None, 'gaps': 0, 'error': ''}
+    for line in text.splitlines():
+        if line.startswith('RESULT '):
+            for kv in line[7:].split():
+                k, v = kv.split('=', 1)
+                r[k] = float(v)
+        elif line.startswith('SEGMENT '):
+            seg = dict(kv.split('=', 1) for kv in line[8:].split())
+            r['segments'].append((int(seg['from']), int(seg['request']), int(seg['reads']), int(seg['bytes'])))
+        elif line.startswith('LOG '):
+            r['log'].append(line[4:].split(' ', 1)[1] if ' ' in line[4:] else '')
+        elif line.startswith('DATA '):
+            r['data'] = line[5:].strip()
+        elif line.startswith('GAP '):
+            r['gaps'] += 1
+        elif line.startswith('ERROR '):
+            r['error'] = line[6:]
+    return r
+
+
+def run(binary, name, out, label):
+    env = dict(os.environ)
+    env.setdefault('ASAN_OPTIONS', 'detect_leaks=0:quarantine_size_mb=16')
+    env.setdefault('UBSAN_OPTIONS', 'print_stacktrace=1')
+    try:
+        p = subprocess.run([binary, name], capture_output=True, text=True, timeout=400, env=env)
+        text, code = p.stdout + p.stderr, p.returncode
+    except subprocess.TimeoutExpired as e:
+        text, code = (e.stdout or b'').decode(errors='replace') if isinstance(e.stdout, bytes) else (e.stdout or ''), -9
+    if out:
+        with open(os.path.join(out, '%s.%s.out' % (name, label)), 'w') as f:
+            f.write(text)
+    r = parse(text)
+    r['exit'] = code
+    return r
+
+
+def main():
+    args = sys.argv[1:]
+    new = args.pop(0)
+    old = only = out = None
+    jobs = 6
+    while args:
+        a = args.pop(0)
+        if a == '--old':
+            old = args.pop(0)
+        elif a == '--only':
+            only = args.pop(0).split(',')
+        elif a == '--jobs':
+            jobs = int(args.pop(0))
+        elif a == '--out':
+            out = args.pop(0)
+            os.makedirs(out, exist_ok=True)
+    names = subprocess.run([new, 'list'], capture_output=True, text=True).stdout.split()
+    if only:
+        names = [n for n in names if n in only]
+    results = {}
+    lock = threading.Semaphore(jobs)
+
+    def one(name):
+        with lock:
+            got = {}
+            ts = [threading.Thread(target=lambda b, k: got.__setitem__(k, run(b, name, out, k)), args=(b, k))
+                  for b, k in ((new, 'new'), (old, 'old')) if b]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            results[name] = got
+
+    threads = [threading.Thread(target=one, args=(n,)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    checks = fails = 0
+
+    def need(ok, what):
+        nonlocal checks, fails
+        checks += 1
+        if not ok:
+            fails += 1
+            print('FAIL: ' + what)
+
+    for name in names:
+        r = results[name]['new']
+        o = results[name].get('old')
+        need(r['data'] == 'ok' and r['exit'] == 0 and r.get('timeout', 1) == 0 and r['gaps'] == 0,
+             '%s: read whole and right, in time (data %s, exit %s, timeout %s, gaps %d%s)' %
+             (name, r['data'], r['exit'], r.get('timeout'), r['gaps'], ', ' + r['error'] if r['error'] else ''))
+        turns = [l for l in r['log'] if 'filled by turns' in l]
+        if name.startswith('one-'):
+            need(not turns, '%s: one reader, the turns never begin (%s)' % (name, turns[:1]))
+            need(r.get('settled') == 1, '%s: the cache settled before each seek of the user' % name)
+        if name in GOLDEN:
+            need(r['segments'] == GOLDEN[name], '%s: the seeks and reads of the source are those of Kodi\'s '
+                 'double cache (%d segments, %d expected)' % (name, len(r['segments']), len(GOLDEN[name])))
+        for key, most in LIMITS.get(name, {}).items():
+            need(r.get(key, 1e18) <= most, '%s: %s %.3f, at most %s' % (name, key, r.get(key, -1), most))
+        if o is not None:
+            if name.endswith('-quick'):
+                near = len(r['segments']) == len(o['segments']) and all(
+                    a[1] == b[1] and abs(a[0] - b[0]) <= 2 * 131072 and abs(a[3] - b[3]) <= 2 * 131072
+                    for a, b in zip(o['segments'], r['segments']))
+                need(near, '%s: the seeks and requests of the source, the same as before, each where it was and as '
+                     'much read up to two chunks (%d and %d segments)' % (name, len(r['segments']),
+                                                                          len(o['segments'])))
+                if r['segments'] != o['segments']:
+                    print('  %s: before %s' % (name, o['segments']))
+                    print('  %s: now    %s' % (name, r['segments']))
+            elif name.startswith('one-'):
+                need(r['segments'] == o['segments'], '%s: the seeks and reads of the source, the same as before '
+                     '(%d and %d segments)' % (name, len(r['segments']), len(o['segments'])))
+                if r['segments'] != o['segments']:
+                    for i, (a, b) in enumerate(zip(o['segments'], r['segments'])):
+                        if a != b:
+                            print('  first difference at segment %d: before %s, now %s' % (i, a, b))
+                            break
+            keys = ('wall', 'start', 'played', 'stalls', 'stalled', 'seekwait', 'requests', 'link', 'thrown', 'bytes',
+                    'seeks')
+            print('COMPARE %s before: %s' % (name, ' '.join('%s=%g' % (k, o.get(k, -1)) for k in keys)))
+            print('COMPARE %s now:    %s' % (name, ' '.join('%s=%g' % (k, r.get(k, -1)) for k in keys)))
+            print('COMPARE %s turns: %s' % (name, len(turns)))
+        print('RESULT %s %s' % (name, ' '.join('%s=%g' % (k, r.get(k, -1)) for k in
+                                               ('wall', 'start', 'played', 'stalls', 'stalled', 'seekwait',
+                                                'requests', 'link', 'thrown', 'bytes', 'seeks'))))
+    if fails:
+        print('NETCACHE FAILED: %d of %d' % (fails, checks))
+        return 1
+    print('NETCACHE PASSED: %d of %d' % (checks, checks))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

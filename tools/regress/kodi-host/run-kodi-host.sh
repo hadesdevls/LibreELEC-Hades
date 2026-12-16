@@ -63,10 +63,6 @@
 #             VAAPIStreamFormat.h with libavutil, and in the source Reuse() and Open()), the dialogue
 #             normalisation of passed-through DTS at 0 dB, from VERNUM 6 and 7 alike (dialnorm_test.cpp:
 #             DialnormOverride.h on core frames made there, read again by AudioPresentation.h),
-#             the cache of a video read over the network in three places or more by turns, its memory shared among
-#             four zones where two drop at each jump what is asked next (filecache_test.cpp: CacheStrategy.cpp and
-#             CircularCache.cpp driven as CFileCache drives them, issue #51; filecache_src_check.py: CFileCache
-#             following the room ahead of the zone in use),
 #             what Kodi tells FFmpeg of the streams of a Blu-ray clip before its analysis, the plane of the PG streams
 #             and a video rate its header declares too (bluray_analysis_test.cpp: BlurayAnalysis.h over clips of
 #             bluray_analysis_gen.py, with an FFmpeg of the LibreELEC tree; bluray_analysis_src_check.py: where Kodi
@@ -315,6 +311,18 @@
 #             strings); the picture profiles in a file (scopes/profilesio_test.cpp: HadesProfilesFile.h: export,
 #             import with its question and its copy, undo, and the files refused), with their mutants
 #   summary   (2.0) the playback summary for skins: when it is published and emptied, and its keys
+#   cache     (2.0) the cache of a video read over the network in several places (issue #51): in three places or
+#             more, its memory shared among four zones where two drop at each jump what is asked next
+#             (filecache_test.cpp: CacheStrategy.cpp and CircularCache.cpp driven as CFileCache drives them;
+#             filecache_src_check.py: CFileCache following the room ahead of the zone in use, and waiting just past
+#             the data of a zone for a place read by turns); the zones filled by turns, one at a time in long runs,
+#             while the reader goes from zone to zone by itself (cacheturns_test.cpp: the choice of the zone to fill,
+#             CDoubleCache::PlanTurns(), the hold of CCircularCache, and CDoubleCache driven as CFileCache drives it:
+#             when the turns begin and end, where the reader goes, the runs of zones and what each keeps, what is
+#             measured); and the whole of it in real time (netcache_test.cpp: FileCache.cpp, CacheStrategy.cpp and
+#             CircularCache.cpp with their threads, a source with the latency of HTTP or SMB, a player that reads as
+#             FFmpeg's MP4 demuxer does; one reader reads and seeks the source as Kodi's double cache did, several
+#             places read by turns play in time; netcache_check.py runs and judges the scenarios, alone: it is timed)
 #             (summary/summary_test.cpp: PlaybackSummary.h, with what one look costs), and in the source where it
 #             is looked at (twice a second at most, from memory) and how it is published (the values before their
 #             state, the keys kept when the page closes, the source said only while a video plays)
@@ -552,6 +560,16 @@ build() {
                    $X/filesystem/IFile.cpp $X/threads/Event.cpp $X/platform/posix/threads/RecursiveMutex.cpp \
                    $S/fix/filecache_test.cpp -pthread -o $D/t ;;
       filecache_src) cp $S/fix/filecache_src_check.py $D/t ;;
+      cacheturns) $CXX $SAN -fno-sanitize-recover=all -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/cachestubs -I $X \
+                    -I $X/platform/posix $X/filesystem/CacheStrategy.cpp $X/filesystem/CircularCache.cpp \
+                    $X/filesystem/IFile.cpp $X/threads/Event.cpp $X/platform/posix/threads/RecursiveMutex.cpp \
+                    $S/fix/cacheturns_test.cpp -pthread -o $D/t ;;
+      # (the real FileCache.cpp with its thread: CThread, the settings and the log of fix/netstubs)
+      netcache) $CXX $SAN -fno-sanitize-recover=all -DTARGET_POSIX -DTARGET_LINUX -I $S/fix/netstubs \
+                  -I $S/fix/cachestubs -I $X -I $X/platform/posix $X/filesystem/FileCache.cpp \
+                  $X/filesystem/CacheStrategy.cpp $X/filesystem/CircularCache.cpp $X/filesystem/IFile.cpp \
+                  $X/threads/Event.cpp $X/platform/posix/threads/RecursiveMutex.cpp $S/fix/netcache_test.cpp \
+                  -pthread -o $D/t && cp $S/fix/netcache_check.py $D/check.py ;;
       bluray_analysis) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I $X -isystem $FFB/include \
                          $S/fix/bluray_analysis_test.cpp $FFB/lib/libavformat.a $FFB/lib/libavcodec.a \
                          $FFB/lib/libavutil.a -lm -pthread -o $D/t ;;
@@ -997,6 +1015,9 @@ run() {
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src) $RG_PY $D/t $K ;;
     bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
     guiinfo_src) $RG_PY $D/t $K ;;
+    # (in real time, six scenarios at a time: a few minutes)
+    netcache) ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=16 timeout 1500 \
+                $RG_PY $D/check.py $D/t --jobs 6 --out $D/out ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     scopes_gl) timeout 900 $D/t ;;
@@ -1104,7 +1125,8 @@ pass_re() {
     filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
     bluray_analysis_src) echo '^BLURAY-ANALYSIS-SRC PASSED$' ;;
     bluray_analysis) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
-    filecache) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    filecache|cacheturns) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
+    netcache) echo '^NETCACHE PASSED: [0-9]+ of [0-9]+$' ;;
     picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
     vrr_pacer) echo '^interval against the one asked for: ' ;;
@@ -1154,7 +1176,7 @@ fail_re() {
   esac
 }
 # the tests that run with the GPU or a minute's wait, one at a time
-heavy() { case $1 in eos|render_refused|scopes_gl|chroma_shader|drmconnector-bounded|pieces|aesink-race|reslist-*) return 0 ;; *) return 1 ;; esac; }
+heavy() { case $1 in eos|render_refused|scopes_gl|chroma_shader|drmconnector-bounded|pieces|aesink-race|reslist-*|netcache) return 0 ;; *) return 1 ;; esac; }
 
 # check <test>...: each test against the tree as it is: built (WERR=-Werror where its flags take it), run, judged
 check() {
@@ -1328,11 +1350,11 @@ stage_fix() {
   check drmconnector-bounded &
   check render_refused drmconnector-connected drmconnector-never drmconnector-kept drmconnector-failed retiredkept \
     pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
-    dialnorm filecache filecache_src bluray_analysis bluray_analysis_src
+    dialnorm bluray_analysis bluray_analysis_src
   wait
   mutants render_refused drmconnector-never drmconnector-kept drmconnector-failed drmconnector-bounded retiredkept \
     pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
-    dialnorm filecache filecache_src bluray_analysis bluray_analysis_src
+    dialnorm bluray_analysis bluray_analysis_src
   mutants_clean
 }
 stage_own() {
@@ -2068,5 +2090,16 @@ stage_guiinfo() {
   mutants_clean
 }
 STAGES="$STAGES guiinfo"
+
+# (2.0) the cache of a video read over the network in several places (issue #51): its memory shared among four zones
+# (filecache, filecache_src), its zones filled by turns (cacheturns), and the whole of it in real time against a
+# source with latency (netcache, alone: it is timed), with their mutants
+stage_cache() {
+  check filecache filecache_src cacheturns
+  check netcache
+  mutants filecache filecache_src cacheturns netcache
+  mutants_clean
+}
+STAGES="$STAGES cache"
 
 rg_main "$STAGES" "$@"

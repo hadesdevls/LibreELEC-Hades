@@ -1,0 +1,1127 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later
+ * Copyright (C) 2026 LibreELEC Hades
+ *
+ * netcache_test.cpp: Kodi's file cache of a video read over the network, in real time (issue #51). The CFileCache,
+ * CDoubleCache and CCircularCache of the tree, with their threads (FileCache.cpp, CacheStrategy.cpp,
+ * CircularCache.cpp), read a file from a source with the latency of a network, for a player that reads it as
+ * FFmpeg's MP4 demuxer does, against the clock of playback. One scenario a run: the name is the first argument
+ * (`list` lists them).
+ * - The source: HTTP as CCurlFile reads it (a request answers 20 ms later; two connections, the one not read keeps
+ *   receiving up to 1 MiB that it throws away when it is asked elsewhere; a skip of up to 32 KiB forward reads through)
+ *   or SMB as libsmbclient reads it (each read a round trip of 20 ms; a seek is free), with 12.5 MB/s (100 Mbit/s)
+ *   for all it sends. A read gives what it was asked (up to the end of the file), so that the reads and seeks of the
+ *   source do not depend on the moment.
+ * - The file: an MP4 of samples of several tracks, each placed at its time plus a lag of its track (mp4re.py of the
+ *   tests of play: a lag of 0 for all is a file interleaved as usual; lags of a few seconds put the places that the
+ *   demuxer reads by turns that far apart; lags of the whole length put each track in a region of its own). Each
+ *   byte is a function of its position, and the player checks each byte it reads.
+ * - The player: the next sample is the one of lowest position among those within 1 s of the lowest time, else that
+ *   of the lowest time (mov_find_next_sample()); its reads go through a buffer of 64 KiB, which reads through a gap of
+ *   up to 32 KiB and seeks the cache otherwise (avio). It reads up to 8 s ahead of the clock of playback, starts and
+ *   goes on after a stall once every track is 3 s ahead, and gives the cache the rate of the file plus 10 %
+ *   (CACHE_SETRATE), its abort flag (READ_ABORT) and its wait (READ_WAIT), and asks it for its status every 100 ms.
+ * - The scenarios of one reader (one place, the user's seeks, the probes of a demuxer) end with the cache settled
+ *   (the player paused and the source silent for 300 ms) before each seek of the user and at the end: their reads
+ *   and seeks of the source are then the same from run to run.
+ * Prints the scenario's numbers, the seeks of the source with the reads after each and when (SEGMENT), the lines of the log of
+ * LOGINFO and above, and DATA ok or bad. netcache_check.py runs them and judges them.
+ */
+#include "filesystem/File.h"
+#include "filesystem/FileCache.h"
+#include "filesystem/SpecialProtocol.h"
+#include "platform/posix/ConvUtils.h"
+#include "settings/Settings.h"
+#include "utils/log.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+// --------------------------------------------------------------------------------------- what the tree's code names
+std::string CSpecialProtocol::TranslatePath(const std::string& path)
+{
+  return path;
+}
+
+namespace
+{
+thread_local DWORD t_lastError = 0;
+}
+DWORD GetLastError()
+{
+  return t_lastError;
+}
+void SetLastError(DWORD error)
+{
+  t_lastError = error;
+}
+
+class BitstreamStats
+{
+};
+
+namespace XFILE
+{
+// CFile is named by FileCache.cpp for its own source (not used here: the test gives CFileCache its source)
+CFile::CFile() = default;
+CFile::~CFile() = default;
+bool CFile::Open(const std::string&, const unsigned int)
+{
+  return false;
+}
+void CFile::Close()
+{
+}
+ssize_t CFile::Read(void*, size_t)
+{
+  return -1;
+}
+int64_t CFile::Seek(int64_t, int)
+{
+  return -1;
+}
+int64_t CFile::GetLength()
+{
+  return 0;
+}
+int CFile::GetChunkSize()
+{
+  return 0;
+}
+int CFile::IoControl(IOControl, void*)
+{
+  return -1;
+}
+bool CFile::Exists(const std::string&, bool)
+{
+  return false;
+}
+int CFile::Stat(const std::string&, struct __stat64*)
+{
+  return -1;
+}
+// (as File.cpp has it)
+int CFile::DetermineChunkSize(const int srcChunkSize, const int reqChunkSize)
+{
+  return (srcChunkSize > 1 ? srcChunkSize : reqChunkSize);
+}
+// (CFile holds one; its type is named where the sanitizer checks the deletion)
+CFileStreamBuffer::~CFileStreamBuffer() = default;
+std::streambuf::int_type CFileStreamBuffer::underflow()
+{
+  return traits_type::eof();
+}
+std::streamsize CFileStreamBuffer::showmanyc()
+{
+  return 0;
+}
+std::streambuf::pos_type CFileStreamBuffer::seekoff(off_type, std::ios_base::seekdir, std::ios_base::openmode)
+{
+  return pos_type(off_type(-1));
+}
+std::streambuf::pos_type CFileStreamBuffer::seekpos(pos_type, std::ios_base::openmode)
+{
+  return pos_type(off_type(-1));
+}
+} // namespace XFILE
+
+namespace
+{
+using namespace XFILE;
+using Clock = std::chrono::steady_clock;
+
+const Clock::time_point g_start = Clock::now();
+double Now()
+{
+  return std::chrono::duration<double>(Clock::now() - g_start).count();
+}
+
+constexpr double MB = 1e6;
+constexpr int64_t KIB = 1024;
+constexpr int64_t MIB = 1024 * 1024;
+
+// the network
+constexpr double LINK_RATE = 12.5e6; // bytes a second, all that the source sends
+constexpr double DELAY = 0.020; // an HTTP answer, an SMB round trip
+constexpr int64_t HTTP_WINDOW = 1 * MIB; // what a connection receives ahead of its reader
+constexpr int64_t HTTP_BLOCK = 64 * KIB; // what the server sends at a time
+constexpr int64_t HTTP_SKIP = 32 * KIB; // CCurlFile's buffer: a skip forward within it reads through
+
+// the player
+constexpr double QUEUE_AHEAD = 8.0; // seconds demuxed ahead of the clock at most
+constexpr double START_AHEAD = 3.0; // seconds ahead of every track to start, and to go on after a stall
+constexpr int64_t AVIO_BUFFER = 64 * KIB;
+constexpr int64_t AVIO_SHORT_SEEK = 32 * KIB;
+
+uint8_t ByteAt(int64_t pos)
+{
+  const uint64_t x = static_cast<uint64_t>(pos) * 0x9E3779B97F4A7C15ull;
+  return static_cast<uint8_t>((x >> 56) ^ (x >> 29));
+}
+
+// ------------------------------------------------------------------------------------------------------- the source
+struct Op
+{
+  double t;
+  char kind; // 'S' seek, 'R' read
+  int64_t pos;
+  int64_t size;
+  bool request; // HTTP: a new request (a connection opened at pos)
+};
+
+class NetSource : public IFileCacheSource
+{
+public:
+  NetSource(bool http, int64_t size) : m_http(http), m_size(size) {}
+
+  bool Open(const CURL&, unsigned int) override
+  {
+    std::unique_lock lock(m_lock);
+    const double now = Now();
+    m_requests = 1;
+    if (m_http)
+    {
+      m_conn[0] = {true, 0, 0, now + DELAY};
+      m_active = 0;
+      m_linkT = now;
+    }
+    m_pos = 0;
+    lock.unlock();
+    SleepUntil(now + DELAY);
+    return true;
+  }
+  void Close() override
+  {
+    std::unique_lock lock(m_lock);
+    for (auto& c : m_conn)
+    {
+      if (c.open)
+        m_thrown += c.sent - c.pos;
+      c.open = false;
+    }
+  }
+  ssize_t Read(void* buffer, size_t size) override
+  {
+    std::unique_lock lock(m_lock);
+    const double now = Now();
+    double until = now;
+    int64_t pos = 0;
+    int64_t n = 0;
+    if (m_http)
+    {
+      Advance(now);
+      Conn& c = m_conn[m_active];
+      if (!c.open)
+        return -1;
+      pos = c.pos;
+      n = std::min<int64_t>(static_cast<int64_t>(size), m_size - pos);
+      if (n > 0)
+        until = Arrival(c, pos + n, now);
+      c.pos = pos + n;
+    }
+    else
+    {
+      pos = m_pos;
+      n = std::max<int64_t>(0, std::min<int64_t>(static_cast<int64_t>(size), m_size - pos));
+      until = now + DELAY + static_cast<double>(n) / LINK_RATE;
+      m_requests++;
+      m_link += n;
+      m_pos = pos + n;
+    }
+    m_ops.push_back({now, 'R', pos, n, false});
+    m_bytes += n;
+    m_lastOp = until;
+    lock.unlock();
+    if (!SleepUntil(until))
+      return -1;
+    auto* out = static_cast<uint8_t*>(buffer);
+    for (int64_t i = 0; i < n; ++i)
+      out[i] = ByteAt(pos + i);
+    return static_cast<ssize_t>(n);
+  }
+  int64_t Seek(int64_t position, int whence) override
+  {
+    if (whence != SEEK_SET || position < 0 || position > m_size)
+      return -1;
+    std::unique_lock lock(m_lock);
+    const double now = Now();
+    double until = now;
+    bool request = false;
+    if (m_http)
+    {
+      Advance(now);
+      const auto within = [position](const Conn& c)
+      { return c.open && position >= c.pos && position - c.pos <= HTTP_SKIP; };
+      if (within(m_conn[m_active]))
+      {
+        until = Arrival(m_conn[m_active], position, now);
+        m_conn[m_active].pos = position;
+      }
+      else
+      {
+        // CCurlFile::Seek(): the other connection, where it is; else it is closed and asked again there
+        m_active = 1 - m_active;
+        Conn& c = m_conn[m_active];
+        if (within(c))
+        {
+          until = Arrival(c, position, now);
+          c.pos = position;
+        }
+        else
+        {
+          if (c.open)
+            m_thrown += c.sent - c.pos;
+          c = {true, position, position, now + DELAY};
+          m_requests++;
+          request = true;
+          until = now + DELAY;
+        }
+      }
+    }
+    else
+      m_pos = position;
+    m_ops.push_back({now, 'S', position, 0, request});
+    m_seeks++;
+    m_lastOp = until;
+    lock.unlock();
+    if (!SleepUntil(until))
+      return -1;
+    return position;
+  }
+  int64_t GetLength() override { return m_size; }
+  int GetChunkSize() override { return 0; }
+  int IoControl(IOControl request, void* param) override
+  {
+    if (request == IOControl::SEEK_POSSIBLE)
+      return 1;
+    if (request == IOControl::READ_ABORT)
+    {
+      m_abort = static_cast<const std::atomic<bool>*>(param);
+      return 0;
+    }
+    if (request == IOControl::SET_CACHE || request == IOControl::SET_RETRY)
+      return 0;
+    return -1;
+  }
+  IFile* GetImplementation() override { return nullptr; }
+
+  // the numbers, once the cache is closed
+  struct Numbers
+  {
+    int64_t requests, link, thrown, bytes, seeks;
+    double lastOp;
+  };
+  Numbers Count()
+  {
+    std::unique_lock lock(m_lock);
+    return {m_requests, m_link, m_thrown, m_bytes, m_seeks, m_lastOp};
+  }
+  std::vector<Op> Ops()
+  {
+    std::unique_lock lock(m_lock);
+    return m_ops;
+  }
+  double LastOp()
+  {
+    std::unique_lock lock(m_lock);
+    return m_lastOp;
+  }
+  size_t OpCount()
+  {
+    std::unique_lock lock(m_lock);
+    return m_ops.size();
+  }
+
+private:
+  struct Conn
+  {
+    bool open = false;
+    int64_t pos = 0; // the next byte its reader takes
+    int64_t sent = 0; // what the server sent up to
+    double start = 0; // when the answer begins
+  };
+
+  // the link, up to time t: it sends a block at a time to a connection that has room (its window), in turns
+  bool SendOne(double limit)
+  {
+    for (;;)
+    {
+      int pick = -1;
+      double next = std::numeric_limits<double>::infinity();
+      for (int k = 0; k < 2; ++k)
+      {
+        const int i = (m_lastSent + 1 + k) % 2;
+        Conn& c = m_conn[i];
+        if (!c.open || c.sent >= std::min(m_size, c.pos + HTTP_WINDOW))
+          continue;
+        if (c.start <= m_linkT)
+        {
+          pick = i;
+          break;
+        }
+        next = std::min(next, c.start);
+      }
+      if (pick >= 0)
+      {
+        Conn& c = m_conn[pick];
+        const int64_t b = std::min({HTTP_BLOCK, std::min(m_size, c.pos + HTTP_WINDOW) - c.sent});
+        m_linkT += static_cast<double>(b) / LINK_RATE;
+        c.sent += b;
+        m_link += b;
+        m_lastSent = pick;
+        return true;
+      }
+      if (next >= limit)
+        return false;
+      m_linkT = next;
+    }
+  }
+  void Advance(double t)
+  {
+    while (m_linkT < t && SendOne(t))
+    {
+    }
+    if (m_linkT < t)
+      m_linkT = t;
+  }
+  // when the byte before target has arrived on c
+  double Arrival(Conn& c, int64_t target, double now)
+  {
+    if (c.sent >= target)
+      return std::max(now, c.start);
+    while (c.sent < target)
+    {
+      if (!SendOne(std::numeric_limits<double>::infinity()))
+        break;
+    }
+    return std::max({now, c.start, m_linkT});
+  }
+  bool SleepUntil(double t)
+  {
+    for (;;)
+    {
+      if (m_abort && *m_abort)
+        return false;
+      const double left = t - Now();
+      if (left <= 0)
+        return true;
+      std::this_thread::sleep_for(std::chrono::duration<double>(std::min(left, 0.005)));
+    }
+  }
+
+  const bool m_http;
+  const int64_t m_size;
+  std::mutex m_lock;
+  Conn m_conn[2];
+  int m_active = 0;
+  int m_lastSent = 1;
+  double m_linkT = 0;
+  int64_t m_pos = 0; // SMB
+  int64_t m_requests = 0, m_link = 0, m_thrown = 0, m_bytes = 0, m_seeks = 0;
+  double m_lastOp = 0;
+  std::vector<Op> m_ops;
+  const std::atomic<bool>* m_abort = nullptr;
+};
+
+class TestCache : public CFileCache
+{
+public:
+  TestCache(unsigned int flags, std::unique_ptr<IFileCacheSource> source)
+    : CFileCache(flags, std::move(source))
+  {
+  }
+};
+
+// --------------------------------------------------------------------------------------------------------- the file
+struct Sample
+{
+  int64_t pos;
+  int64_t size;
+  double dts;
+  double dur;
+};
+struct TrackSpec
+{
+  double rate; // bytes a second
+  double frame; // seconds a sample
+  double lag; // seconds: where its samples lie in the file, against their time
+  bool video; // a key frame of four times the others every 24 samples; audio is steady
+};
+struct Layout
+{
+  int64_t size = 0;
+  int64_t header = 0; // where the demuxer reads its header (ftyp, moov)
+  int64_t headerSize = 0;
+  int64_t first = 0; // the first sample
+  double duration = 0;
+  double rate = 0; // bytes a second of the file
+  std::vector<std::vector<Sample>> tracks;
+};
+
+Layout MakeLayout(const std::vector<TrackSpec>& specs, double duration, bool moovAtEnd)
+{
+  Layout l;
+  l.duration = duration;
+  struct Placed
+  {
+    double at;
+    size_t track;
+    size_t index;
+  };
+  std::vector<Placed> placed;
+  l.tracks.resize(specs.size());
+  for (size_t k = 0; k < specs.size(); ++k)
+  {
+    const TrackSpec& s = specs[k];
+    const size_t count = static_cast<size_t>(std::llround(duration / s.frame));
+    for (size_t i = 0; i < count; ++i)
+    {
+      const bool video = s.video;
+      const double unit = video ? s.rate * s.frame * 24.0 / 27.0 : s.rate * s.frame;
+      const double scale = video && i % 24 == 0 ? 4.0 : 1.0;
+      const int64_t size = std::max<int64_t>(64, static_cast<int64_t>(unit * scale) + static_cast<int64_t>(i % 7) * 97);
+      const double dts = static_cast<double>(i) * s.frame;
+      l.tracks[k].push_back({0, size, dts, s.frame});
+      placed.push_back({dts + s.lag, k, i});
+    }
+  }
+  std::stable_sort(placed.begin(), placed.end(), [](const Placed& a, const Placed& b)
+                   { return a.at < b.at || (a.at == b.at && a.track < b.track); });
+  l.headerSize = 200 * KIB;
+  const int64_t ftyp = 32, mdatHeader = 16;
+  int64_t pos = moovAtEnd ? ftyp + mdatHeader : ftyp + l.headerSize + mdatHeader;
+  l.first = pos;
+  for (const Placed& p : placed)
+  {
+    Sample& s = l.tracks[p.track][p.index];
+    s.pos = pos;
+    pos += s.size;
+  }
+  l.header = moovAtEnd ? pos : 0;
+  l.size = moovAtEnd ? pos + l.headerSize : pos;
+  if (!moovAtEnd)
+    l.headerSize += ftyp;
+  l.rate = static_cast<double>(l.size) / duration;
+  return l;
+}
+
+// ------------------------------------------------------------------------------------------------------- the player
+struct Step
+{
+  enum Kind
+  {
+    PLAY, // the clock goes on for `value` seconds
+    SETTLE, // the player pauses; the cache settles (the source silent for 300 ms)
+    SEEK, // a seek of the user to `value` seconds
+    PROBE, // the demuxer reads `size` bytes at `pos` (bytes; negative: from the end)
+    MARK, // where the player read up to is marked
+    PROBE_MARK, // ... at `pos` bytes from the mark
+    HOME, // the demuxer goes back to its first sample (after its header)
+    READAHEAD, // the demuxer reads `value` seconds ahead, the clock stopped
+    QUIET, // nothing until the source is silent for 300 ms (the cache filled what it would)
+  } kind;
+  double value = 0;
+  int64_t pos = 0;
+  int64_t size = 0;
+};
+
+class Player
+{
+public:
+  Player(CFileCache& file, NetSource& source, const Layout& layout, double deadline)
+    : m_file(file), m_source(source), m_l(layout), m_deadline(deadline)
+  {
+    m_next.assign(m_l.tracks.size(), 0);
+    m_demuxed.assign(m_l.tracks.size(), 0.0);
+  }
+
+  bool ok = true; // every byte the file's, no read failed
+  std::string error;
+  double opened = 0, startWait = -1, playedAt = -1;
+  int stalls = 0;
+  double stalled = 0;
+  std::vector<double> seekWaits;
+  int64_t cacheSeeks = 0, cacheReads = 0;
+  bool settledAll = true;
+
+  void Open()
+  {
+    m_aborted = false;
+    m_wait = [](std::chrono::milliseconds) {};
+    m_file.IoControl(IOControl::READ_ABORT, &m_aborted);
+    opened = Now();
+    m_waitFrom = opened;
+    // the header: at the start; or at the end, after the first block (an MP4 whose moov follows its samples)
+    if (m_l.header == 0)
+      ReadAt(0, m_l.headerSize);
+    else
+    {
+      ReadAt(0, 64);
+      ReadAt(m_l.header, m_l.headerSize);
+    }
+    uint32_t rate = static_cast<uint32_t>(m_l.rate * 1.1);
+    m_file.IoControl(IOControl::CACHE_SETRATE, &rate);
+  }
+
+  void Run(const Step& s)
+  {
+    switch (s.kind)
+    {
+      case Step::PLAY:
+        Play(s.value);
+        break;
+      case Step::SETTLE:
+        Settle();
+        break;
+      case Step::SEEK:
+        SeekTo(s.value);
+        break;
+      case Step::PROBE:
+        ReadAt(s.pos >= 0 ? s.pos : m_l.size + s.pos, s.size);
+        break;
+      case Step::MARK:
+        m_mark = m_filePos;
+        break;
+      case Step::PROBE_MARK:
+        ReadAt(m_mark + s.pos, s.size);
+        break;
+      case Step::HOME:
+        ReadAt(m_l.first, 32 * KIB);
+        break;
+      case Step::READAHEAD:
+        ReadAhead(s.value);
+        break;
+      case Step::QUIET:
+        Quiet();
+        break;
+    }
+  }
+
+  double Clock(double now) const { return m_playing ? m_clockAt + (now - m_playSince) : m_clockAt; }
+
+private:
+  double MinDemuxed() const
+  {
+    double low = std::numeric_limits<double>::infinity();
+    for (size_t k = 0; k < m_l.tracks.size(); ++k)
+      low = std::min(low, m_next[k] < m_l.tracks[k].size() ? m_demuxed[k] : std::numeric_limits<double>::infinity());
+    return low;
+  }
+  // the clock against what is demuxed: a stall where it caught up, playback again 3 s ahead
+  void Update(double now)
+  {
+    const double low = std::min(MinDemuxed(), m_l.duration);
+    if (m_playing && Clock(now) >= low && low < m_l.duration)
+    {
+      const double at = m_playSince + (low - m_clockAt);
+      m_clockAt = low;
+      m_playing = false;
+      m_waitFrom = at;
+      ++stalls;
+      m_inStall = true;
+    }
+    if (!m_playing && !m_paused && low - m_clockAt >= std::min(START_AHEAD, m_l.duration - m_clockAt))
+    {
+      m_playing = true;
+      m_playSince = now;
+      if (startWait < 0)
+      {
+        startWait = now - opened;
+        if (CLogStub::Debug())
+          std::printf("PLAYER start %.4f\n", now - opened);
+      }
+      else if (m_inStall)
+        stalled += now - m_waitFrom;
+      else if (m_afterSeek)
+        seekWaits.push_back(now - m_waitFrom);
+      m_inStall = false;
+      m_afterSeek = false;
+    }
+  }
+  void Status(double now)
+  {
+    if (now - m_lastStatus < 0.1)
+      return;
+    m_lastStatus = now;
+    SCacheStatus status;
+    m_file.IoControl(IOControl::CACHE_STATUS, &status);
+  }
+  // the next sample (mov_find_next_sample()): of the lowest position within 1 s of the lowest time, else the lowest
+  // time
+  int Pick() const
+  {
+    int best = -1;
+    for (size_t k = 0; k < m_l.tracks.size(); ++k)
+    {
+      if (m_next[k] >= m_l.tracks[k].size())
+        continue;
+      const Sample& s = m_l.tracks[k][m_next[k]];
+      if (best < 0)
+      {
+        best = static_cast<int>(k);
+        continue;
+      }
+      const Sample& b = m_l.tracks[best][m_next[best]];
+      if ((std::abs(b.dts - s.dts) <= 1.0 && s.pos < b.pos) || (std::abs(b.dts - s.dts) > 1.0 && s.dts < b.dts))
+        best = static_cast<int>(k);
+    }
+    return best;
+  }
+  bool DemuxOne()
+  {
+    const int k = Pick();
+    if (k < 0)
+      return false;
+    const Sample& s = m_l.tracks[k][m_next[k]];
+    if (!ReadAt(s.pos, s.size))
+      return false;
+    if (CLogStub::Debug() && std::floor(s.dts + s.dur) > std::floor(m_demuxed[k]))
+      std::printf("PLAYER demuxed %.4f track %d to %.0f s at %lld\n", Now() - opened, k, std::floor(s.dts + s.dur),
+                  static_cast<long long>(s.pos));
+    m_demuxed[k] = s.dts + s.dur;
+    ++m_next[k];
+    return true;
+  }
+  void Play(double seconds)
+  {
+    m_paused = false;
+    const double target = std::min(m_clockAt + seconds, m_l.duration);
+    for (;;)
+    {
+      const double now = Now();
+      Update(now);
+      Status(now);
+      if (Clock(now) >= target && m_playing)
+      {
+        playedAt = now;
+        break;
+      }
+      if (now > m_deadline || !ok)
+        break;
+      if (MinDemuxed() - Clock(now) < QUEUE_AHEAD && Pick() >= 0)
+      {
+        if (!DemuxOne())
+          break;
+      }
+      else
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    // the clock stops where the play ends (a pause)
+    const double now = Now();
+    m_clockAt = std::min(Clock(now), target);
+    m_playing = false;
+    m_paused = true;
+  }
+  void ReadAhead(double seconds)
+  {
+    const double target = m_clockAt + seconds;
+    while (ok && Now() < m_deadline && MinDemuxed() < target && Pick() >= 0)
+    {
+      if (!DemuxOne())
+        break;
+    }
+  }
+  void Settle()
+  {
+    m_paused = true;
+    m_playing = false;
+    ReadAhead(QUEUE_AHEAD);
+    Quiet();
+  }
+  void Quiet()
+  {
+    const double limit = Now() + 60.0;
+    size_t ops = m_source.OpCount();
+    double since = Now();
+    for (;;)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const double now = Now();
+      Status(now);
+      const size_t count = m_source.OpCount();
+      if (count != ops)
+      {
+        ops = count;
+        since = now;
+      }
+      if (now - since >= 0.3 && now - m_source.LastOp() >= 0.3)
+        break;
+      if (now > limit)
+      {
+        settledAll = false;
+        break;
+      }
+    }
+  }
+  void SeekTo(double t)
+  {
+    for (size_t k = 0; k < m_l.tracks.size(); ++k)
+    {
+      const auto& v = m_l.tracks[k];
+      size_t i = 0;
+      while (i < v.size() && v[i].dts < t)
+        ++i;
+      m_next[k] = i;
+      m_demuxed[k] = t;
+    }
+    m_clockAt = t;
+    m_playing = false;
+    m_paused = false;
+    m_inStall = false;
+    m_afterSeek = true;
+    m_waitFrom = Now();
+  }
+
+  // avio: [m_bufStart, m_bufEnd) is in its buffer; a gap of up to 32 KiB after it is read through, anything else seeks
+  bool ReadAt(int64_t pos, int64_t n)
+  {
+    while (n > 0)
+    {
+      if (pos >= m_bufStart && pos < m_bufEnd)
+      {
+        const int64_t take = std::min(n, m_bufEnd - pos);
+        pos += take;
+        n -= take;
+        continue;
+      }
+      if (!(pos >= m_bufEnd && pos <= m_bufEnd + AVIO_SHORT_SEEK && m_bufEnd == m_filePos))
+      {
+        ++cacheSeeks;
+        const double seekFrom = Now();
+        const int64_t sought = m_file.Seek(pos, SEEK_SET);
+        if (CLogStub::Debug() && Now() - seekFrom > 0.02)
+          std::printf("PLAYER seekwait %.4f %.4f %lld\n", seekFrom - opened, Now() - seekFrom,
+                      static_cast<long long>(pos));
+        if (sought != pos)
+        {
+          Fail("the cache did not seek to " + std::to_string(pos));
+          return false;
+        }
+        m_filePos = pos;
+        m_bufStart = m_bufEnd = pos;
+      }
+      if (!Fill())
+        return false;
+    }
+    return true;
+  }
+  // a block of the buffer, read whole (up to the end of the file)
+  bool Fill()
+  {
+    const int64_t from = m_filePos;
+    const int64_t want = std::min(AVIO_BUFFER, m_l.size - from);
+    if (want <= 0)
+    {
+      Fail("a read past the end of the file");
+      return false;
+    }
+    int64_t got = 0;
+    m_file.IoControl(IOControl::READ_WAIT, &m_wait);
+    while (got < want)
+    {
+      ++cacheReads;
+      const double readFrom = Now();
+      const ssize_t r = m_file.Read(m_buffer + got, static_cast<size_t>(want - got));
+      if (CLogStub::Debug() && Now() - readFrom > 0.02)
+        std::printf("PLAYER readwait %.4f %.4f %lld\n", readFrom - opened, Now() - readFrom,
+                    static_cast<long long>(from + got));
+      if (r <= 0)
+      {
+        m_file.IoControl(IOControl::READ_WAIT, nullptr);
+        Fail("the cache read " + std::to_string(r) + " at " + std::to_string(from + got));
+        return false;
+      }
+      for (ssize_t i = 0; i < r; ++i)
+      {
+        if (static_cast<uint8_t>(m_buffer[got + i]) != ByteAt(from + got + i))
+        {
+          m_file.IoControl(IOControl::READ_WAIT, nullptr);
+          Fail("a byte read at " + std::to_string(from + got + i) + " is not the file's");
+          return false;
+        }
+      }
+      got += r;
+    }
+    m_file.IoControl(IOControl::READ_WAIT, nullptr);
+    m_bufStart = from;
+    m_bufEnd = from + got;
+    m_filePos = m_bufEnd;
+    return true;
+  }
+  void Fail(const std::string& what)
+  {
+    if (ok)
+      error = what;
+    ok = false;
+  }
+
+  CFileCache& m_file;
+  NetSource& m_source;
+  const Layout& m_l;
+  const double m_deadline;
+  std::vector<size_t> m_next;
+  std::vector<double> m_demuxed;
+  std::atomic<bool> m_aborted{false};
+  std::function<void(std::chrono::milliseconds)> m_wait;
+  bool m_playing = false, m_paused = false, m_inStall = false;
+  double m_clockAt = 0, m_playSince = 0, m_waitFrom = 0, m_lastStatus = 0;
+  int64_t m_bufStart = 0, m_bufEnd = 0, m_filePos = 0, m_mark = 0;
+  bool m_afterSeek = false;
+  char m_buffer[AVIO_BUFFER];
+};
+
+// ---------------------------------------------------------------------------------------------------- the scenarios
+struct Scenario
+{
+  std::string name;
+  bool http;
+  int memory; // MB
+  bool multiStream;
+  std::vector<TrackSpec> tracks;
+  double duration;
+  bool moovAtEnd;
+  std::vector<Step> steps;
+  double limit; // seconds of the run at most
+};
+
+// the tracks of play's MP4 (mp4re.py): video, and audio; m-3reg has the video twice (half the rate each)
+std::vector<TrackSpec> Tracks(const std::vector<double>& lags, bool twoVideo)
+{
+  const double audio = 48000;
+  if (twoVideo)
+    return {{1.6e6, 1.0 / 24, lags.at(0), true},
+            {1.6e6, 1.0 / 24, lags.at(1), true},
+            {audio, 0.032, lags.at(2), false}};
+  return {{3.2e6, 1.0 / 24, lags.at(0), true}, {audio, 0.032, lags.at(1), false}};
+}
+
+std::vector<Scenario> Scenarios()
+{
+  using K = Step::Kind;
+  const auto play = [](double s) { return Step{K::PLAY, s}; };
+  const auto settle = Step{K::SETTLE};
+  const auto seek = [](double t) { return Step{K::SEEK, t}; };
+  const auto probe = [](int64_t pos, int64_t n) { return Step{K::PROBE, 0, pos, n}; };
+  const auto probeMark = [](int64_t pos, int64_t n) { return Step{K::PROBE_MARK, 0, pos, n}; };
+  const auto home = Step{K::HOME};
+  const auto ahead = [](double s) { return Step{K::READAHEAD, s}; };
+
+  // the user's seeks: forward, back into the first place, further on, back near the second, near the start
+  const std::vector<Step> seeks = {play(4), settle, seek(30), play(3), settle, seek(12), play(3), settle,
+                                   seek(45), play(3), settle, seek(31), play(3), settle, seek(5), play(3), settle};
+  const auto quiet = Step{K::QUIET};
+  // a user who goes back and forth between two times, half a second of reading at each; quick: the next at once,
+  // where the cache thread is (its timing: compared by its numbers); else once the cache filled (its seeks and reads
+  // the same each time)
+  const auto pingpong = [&](bool quick)
+  {
+    std::vector<Step> v = {play(4), settle};
+    for (int i = 0; i < 4; ++i)
+    {
+      for (double t : {40.0, 3.0})
+      {
+        v.push_back(seek(t));
+        v.push_back(ahead(0.5));
+        if (!quick)
+          v.push_back(quiet);
+      }
+    }
+    v.push_back(play(3));
+    v.push_back(settle);
+    return v;
+  };
+  // a Matroska opened: three elements at the end read by turns with the header (FFmpeg's seekhead entries)
+  const auto mkvopen = [&](bool quick)
+  {
+    std::vector<Step> v;
+    for (int64_t at : {-3 * MIB, -2 * MIB, -MIB})
+    {
+      v.push_back(probe(at, 32 * KIB));
+      if (!quick)
+        v.push_back(quiet);
+      v.push_back(home);
+      if (!quick)
+        v.push_back(quiet);
+    }
+    v.push_back(play(6));
+    v.push_back(settle);
+    return v;
+  };
+  // the probes of a binary search (a TS): in the zone of the place played and in one at the end, away from where
+  // the reader left each
+  const auto tsseek = [&](bool quick)
+  {
+    std::vector<Step> v = {play(6), settle, Step{K::MARK}, probe(-8 * MIB, 64 * KIB), settle};
+    for (int i = 0; i < 4; ++i)
+    {
+      v.push_back(probeMark(i % 2 ? -3 * MIB : -6 * MIB, 64 * KIB));
+      if (!quick)
+        v.push_back(quiet);
+      v.push_back(probe(i % 2 ? -2 * MIB : -5 * MIB, 64 * KIB));
+      if (!quick)
+        v.push_back(quiet);
+    }
+    v.push_back(seek(30));
+    v.push_back(play(4));
+    v.push_back(settle);
+    return v;
+  };
+
+  const std::vector<Step> play25 = {play(25)};
+  const std::vector<double> inter = {0, 0}, lag5 = {0, 5}, reg3lags = {0, 4, 11}, regions = {0, 60, 120};
+  std::vector<Scenario> s;
+  // one reader
+  s.push_back({"one-http-linear", true, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});
+  s.push_back({"one-smb-linear", false, 64, true, Tracks(inter, false), 30, false, {play(30), settle}, 120});
+  s.push_back({"one-http-plain", true, 64, false, Tracks(inter, false), 30, false, {play(30), settle}, 120});
+  s.push_back({"one-http-seeks-64", true, 64, true, Tracks(inter, false), 60, true, seeks, 240});
+  s.push_back({"one-smb-seeks-64", false, 64, true, Tracks(inter, false), 60, true, seeks, 240});
+  s.push_back({"one-http-seeks-256", true, 256, true, Tracks(inter, false), 60, true, seeks, 240});
+  s.push_back({"one-http-pingpong", true, 64, true, Tracks(inter, false), 60, false, pingpong(false), 240});
+  s.push_back({"one-http-mkvopen", true, 64, true, Tracks(inter, false), 60, false, mkvopen(false), 240});
+  s.push_back({"one-http-tsseek", true, 64, true, Tracks(inter, false), 60, false, tsseek(false), 240});
+  s.push_back({"one-http-pingpong-quick", true, 64, true, Tracks(inter, false), 60, false, pingpong(true), 240});
+  s.push_back({"one-http-mkvopen-quick", true, 64, true, Tracks(inter, false), 60, false, mkvopen(true), 240});
+  s.push_back({"one-http-tsseek-quick", true, 64, true, Tracks(inter, false), 60, false, tsseek(true), 240});
+  // several places read by turns
+  s.push_back({"many-http-inter-256", true, 256, true, Tracks(inter, false), 60, false, play25, 150});
+  s.push_back({"many-http-lag5-256", true, 256, true, Tracks(lag5, false), 60, false, play25, 150});
+  s.push_back({"many-http-lag5-64", true, 64, true, Tracks(lag5, false), 60, false, play25, 150});
+  s.push_back({"many-http-3reg-256", true, 256, true, Tracks(reg3lags, true), 60, false, play25, 150});
+  s.push_back({"many-smb-3reg-256", false, 256, true, Tracks(reg3lags, true), 60, false, play25, 150});
+  s.push_back({"many-http-3reg-64", true, 64, true, Tracks(reg3lags, true), 60, false, play25, 150});
+  s.push_back({"many-http-3reg-2048", true, 2048, true, Tracks(reg3lags, true), 60, false, play25, 150});
+  s.push_back({"many-http-regions-256", true, 256, true, Tracks(regions, true), 60, false, play25, 150});
+  s.push_back({"many-smb-regions-256", false, 256, true, Tracks(regions, true), 60, false, play25, 150});
+  return s;
+}
+
+int RunScenario(const Scenario& sc)
+{
+  const Layout layout = MakeLayout(sc.tracks, sc.duration, sc.moovAtEnd);
+  CSettings::MemorySize() = sc.memory;
+  CSettings::ReadFactor() = 0;
+  CSettings::ChunkSize() = 128 * 1024;
+  auto owned = std::make_unique<NetSource>(sc.http, layout.size);
+  NetSource& source = *owned;
+  const unsigned int flags = READ_TRUNCATED | READ_CACHED | (sc.multiStream ? READ_AUDIO_VIDEO | READ_MULTI_STREAM : 0);
+  auto cache = std::make_unique<TestCache>(flags, std::move(owned));
+  std::printf("SCENARIO %s\n", sc.name.c_str());
+  std::printf("FILE size=%lld rate=%.0f tracks=%zu\n", static_cast<long long>(layout.size), layout.rate,
+              layout.tracks.size());
+  const double begin = Now();
+  if (!cache->Open(CURL("http://host/" + sc.name + ".mp4")))
+  {
+    std::printf("DATA bad\nERROR the cache did not open\n");
+    return 1;
+  }
+  Player player(*cache, source, layout, begin + sc.limit);
+  player.Open();
+  for (const Step& step : sc.steps)
+  {
+    if (!player.ok || Now() > begin + sc.limit)
+      break;
+    player.Run(step);
+  }
+  const double end = Now();
+  SCacheStatus status;
+  cache->IoControl(IOControl::CACHE_STATUS, &status);
+  cache->Close();
+  const NetSource::Numbers n = source.Count();
+  std::printf("RESULT wall=%.3f start=%.3f played=%.3f stalls=%d stalled=%.3f seekwaits=%zu seekwait=%.3f "
+              "requests=%lld link=%lld thrown=%lld bytes=%lld seeks=%lld cachereads=%lld cacheseeks=%lld "
+              "settled=%d sourceseeks=%u timeout=%d\n",
+              end - begin, player.startWait, player.playedAt > 0 ? player.playedAt - begin : -1.0, player.stalls,
+              player.stalled, player.seekWaits.size(),
+              [&player]
+              {
+                double t = 0;
+                for (double w : player.seekWaits)
+                  t += w;
+                return t;
+              }(),
+              static_cast<long long>(n.requests), static_cast<long long>(n.link), static_cast<long long>(n.thrown),
+              static_cast<long long>(n.bytes), static_cast<long long>(n.seeks),
+              static_cast<long long>(player.cacheReads), static_cast<long long>(player.cacheSeeks),
+              player.settledAll ? 1 : 0, status.sourceSeeks, end > begin + sc.limit ? 1 : 0);
+  // the seeks of the source, each with the reads after it, joined where they follow one another
+  const std::vector<Op> ops = source.Ops();
+  int64_t at = -1, reads = 0, bytes = 0, next = 0;
+  bool request = true;
+  double when = begin;
+  const auto flush = [&]
+  {
+    std::printf("SEGMENT from=%lld request=%d reads=%lld bytes=%lld t=%.3f\n", static_cast<long long>(at),
+                request ? 1 : 0, static_cast<long long>(reads), static_cast<long long>(bytes), when - begin);
+  };
+  at = 0;
+  for (const Op& op : ops)
+  {
+    if (op.kind == 'S')
+    {
+      flush();
+      at = op.pos;
+      request = op.request;
+      when = op.t;
+      reads = bytes = 0;
+      next = op.pos;
+    }
+    else
+    {
+      if (op.pos != next)
+        std::printf("GAP read at %lld after %lld\n", static_cast<long long>(op.pos), static_cast<long long>(next));
+      ++reads;
+      bytes += op.size;
+      next = op.pos + op.size;
+    }
+  }
+  flush();
+  if (CLogStub::Debug())
+  {
+    for (const Op& op : ops)
+      std::printf("OP %.4f %c %lld %lld\n", op.t - begin, op.kind, static_cast<long long>(op.pos),
+                  static_cast<long long>(op.size));
+  }
+  {
+    std::unique_lock lock(CLogStub::Lock());
+    for (const auto& line : CLogStub::Lines())
+      std::printf("LOG %.3f %s\n", line.ms / 1000.0 - begin, line.text.c_str());
+  }
+  std::printf("DATA %s\n", player.ok ? "ok" : "bad");
+  if (!player.ok)
+    std::printf("ERROR %s\n", player.error.c_str());
+  return player.ok ? 0 : 1;
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+  CLogStub::Start(); // (the clock of the log: the lines say when, from the start of the scenario)
+  const std::vector<Scenario> all = Scenarios();
+  if (argc < 2 || std::string(argv[1]) == "list")
+  {
+    for (const Scenario& s : all)
+      std::printf("%s\n", s.name.c_str());
+    return 0;
+  }
+  CLogStub::Debug() = argc > 2 && std::string(argv[2]) == "debug";
+  for (const Scenario& s : all)
+  {
+    if (s.name == argv[1])
+      return RunScenario(s);
+  }
+  std::printf("no scenario %s\n", argv[1]);
+  return 2;
+}
