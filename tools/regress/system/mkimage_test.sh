@@ -32,7 +32,8 @@ PASS=0 FAILS=0
 check() { if [ "$2" = 0 ]; then echo "  ok   $1"; PASS=$((PASS + 1)); else echo "  FAIL $1"; FAILS=$((FAILS + 1)); fi; }
 
 NAME=LibreELEC-Generic.x86_64-test
-UUID_SYS=1234-5678
+# (a serial number with letters, as scripts/image makes them: mformat takes it in hex, and blkid prints it in capitals)
+UUID_SYS=AB12-CD34
 UUID_STO=0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e
 # the stand-ins: a kernel and a system of random bytes, as the release folder of scripts/image has them
 R=$W/release
@@ -75,8 +76,9 @@ o=$((8192 * 512))
 PATH=$TPATH mtype -i "$W/img@@$o" ::/KERNEL 2> /dev/null | cmp -s - "$R/target/KERNEL" &&
   PATH=$TPATH mtype -i "$W/img@@$o" ::/SYSTEM 2> /dev/null | cmp -s - "$R/target/SYSTEM" &&
   PATH=$TPATH mtype -i "$W/img@@$o" ::/syslinux.cfg 2> /dev/null | grep -q "boot=UUID=$UUID_SYS disk=UUID=$UUID_STO" &&
-  PATH=$TPATH mtype -i "$W/img@@$o" ::/EFI/BOOT/grub.cfg 2> /dev/null | grep -q "search --no-floppy --fs-uuid --set=root --hint=\"\${root}\" $UUID_SYS"
-check "1e its boot partition: the kernel, the system and both menus" $?
+  PATH=$TPATH mtype -i "$W/img@@$o" ::/EFI/BOOT/grub.cfg 2> /dev/null | grep -q "search --no-floppy --fs-uuid --set=root --hint=\"\${root}\" $UUID_SYS" &&
+  PATH=$TPATH minfo -i "$W/img@@$o" :: 2> /dev/null | grep -q "serial number: ${UUID_SYS/-/}$"
+check "1e its boot partition: the kernel, the system, both menus, and the serial number that they name" $?
 dd if="$W/img" of="$W/part2" bs=512 skip=139264 count=65536 status=none 2> /dev/null
 PATH=$TPATH debugfs -R 'ls -l /' "$W/part2" 2> /dev/null | grep -q '\.please_resize_me' &&
   [ "$(PATH=$TPATH debugfs -R 'cat /.hades-secureboot/key' "$W/part2" 2> /dev/null | wc -c)" = 4096 ]

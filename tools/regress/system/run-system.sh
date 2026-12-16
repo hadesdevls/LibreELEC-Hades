@@ -9,6 +9,9 @@
 #   mkimage    scripts/mkimage (mkimage_test.sh): an image made from stand-ins with the tools of REGRESS_LE_BUILD is whole
 #              and what it says, and a run where a step fails ends with an error and leaves nothing made under the
 #              image's name; the mkimage of REGRESS_SYSTEM_BEFORE must fail exactly the 8 checks of a step that fails
+#   serial     the serial number of the boot partition that scripts/image makes (serial_test.sh): new for every image,
+#              also for two of a day at the same minute and second of two hours, and as blkid prints it; the
+#              scripts/image of REGRESS_SYSTEM_BEFORE must fail exactly those 2 checks
 #   firewall   the firewall of the image (firewall_test.sh): iptables_helper inside the system tree, each mode, a family
 #              whose rules are missing or refused, nothing that loads, and iptables.service before connman.service; the
 #              helper and the unit of REGRESS_SYSTEM_BEFORE must fail exactly those 6 checks
@@ -81,6 +84,21 @@ stage_mkimage() {
   rg_rm "$RG_W/mkimage"
 }
 
+stage_serial() {
+  local T=$RG_W/serial/tree P=$RG_W/serial/before L v
+  rg_le_tree "$T" scripts/image
+  L=$RG_W/logs/serial.log
+  rg_log "$L" bash "$HERE/serial_test.sh" "$T/scripts/image"
+  v=$(rg_pass "$L" '^SERIAL: [0-9]+ checks passed, 0 failed$' '^  FAIL ')
+  rg_item serial "$(rg_say "$v")" "$(rg_rest "$v")"
+  before "$P" scripts/image || { rg_item serial.before FAILED "no scripts/image at $BEFORE"; return 1; }
+  L=$RG_W/logs/serial.before.log
+  rg_log "$L" bash "$HERE/serial_test.sh" "$P/scripts/image"
+  v=$(rg_fails "$L" 2 '^  FAIL ' '^  FAIL [12] ')
+  rg_item serial.before "$(rg_say "$v")" "$(rg_rest "$v") (the scripts/image of $BEFORE)"
+  rg_rm "$RG_W/serial"
+}
+
 stage_firewall() {
   local T=$RG_W/firewall/tree P=$RG_W/firewall/before L v I=packages/network/iptables
   [ -x "$SYS/usr/sbin/xtables-nft-multi" ] || { rg_item firewall FAILED "no iptables in the system tree $SYS"; return 1; }
@@ -142,4 +160,4 @@ stage_diagfilter() {
   rg_rm "$RG_W/diagfilter"
 }
 
-rg_main "harness mkimage firewall autoshare diagfilter" "$@"
+rg_main "harness mkimage serial firewall autoshare diagfilter" "$@"
