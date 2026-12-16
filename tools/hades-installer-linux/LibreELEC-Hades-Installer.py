@@ -1797,8 +1797,26 @@ def device_seq(fd):
 
 def same_device(fd, d):
     '''Whether what is open at fd is the disk d as it was listed (or a partition of it): its sequence number, where the
-    kernel gave one when it was listed (Disk.seq; without it, list_disks and same_disk are all that tell it apart).'''
+    kernel gave one when it was listed (Disk.seq; without it, list_disks and same_disk are all that tell it apart, and
+    opened_is once it is open).'''
     return not d.seq or device_seq(fd) == int(d.seq)
+
+
+def opened_is(fd, d, keep, lister=None, fstat=os.fstat):
+    '''Whether the disk open at fd is the disk d that the person confirmed, looked at once it is open: what is open has
+    the device number of d, and d listed once more (lister(keep), else list_disks) is the same disk under its name
+    (same_disk: its size, model, serial number, partition table and PARTUUIDs, and its sequence number where the kernel
+    gives one) with that device number. A disk that stays open keeps its name and its device number (the kernel gives
+    them to no other disk while it is open), so a disk put in the place of d between the last look and the open is
+    seen here, also by a kernel without sequence numbers. fstat: os.fstat, or the tests' own.'''
+    try:
+        st = fstat(fd)
+    except OSError:
+        return False
+    if not stat.S_ISBLK(st.st_mode) or _devnum(st.st_rdev) != d.dev:
+        return False
+    again = [x for x in (lister or list_disks)(keep) if x.name == d.name]
+    return bool(again) and same_disk(again[0], d)
 
 
 class Changed(Exception):
@@ -2804,6 +2822,10 @@ def command_write(args):
     fd = open_alone(d.path)
     try:
         if not same_device(fd, d):
+            raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
+        # (and what is open is that drive, looked at once more now that it is open: without sequence numbers, a drive
+        # put in its place between the look above and the open has the same name, and nothing else tells it apart)
+        if not opened_is(fd, d, (path, os.path.abspath(__file__))):
             raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
         sector = logical_sector(fd)
         if sector not in (None, SECTOR):
@@ -5170,11 +5192,12 @@ def sb_check_update(disk_read, system, storage, store_path):
     return key, cert
 
 
-def sb_update_drive(d, storage, store_part, efi, partuuid):
+def sb_update_drive(d, storage, store_part, efi, partuuid, still=None):
     '''update --secure-boot, once the person said yes: the secret of this PC in the storage of the drive d (store_part,
     opened for this program alone; storage: (first byte, size, number) on d; partuuid: its PARTUUID, as it was read
     before the question), and its entry in HadesDrives. Raises Stop, and writes nothing, when what is open is not a
-    partition of d (update_drive_check); what else does not happen is said, and the update goes on.'''
+    partition of d (update_drive_check; still(fd): what is open looked at once more, once it is open, raises Stop where
+    it is not that partition of d); what else does not happen is said, and the update goes on.'''
     why = None
     if efi is None:
         why = 'no EFI variables'
@@ -5187,6 +5210,8 @@ def sb_update_drive(d, storage, store_part, efi, partuuid):
             try:
                 if not same_device(fd, d):
                     raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
+                if still:
+                    still(fd)
                 if not partuuid:
                     raise DriveProblem('the storage has no PARTUUID')
                 k, entry, n, start, warning = drive_secret(fd, 0, storage[1], partuuid, efi)
@@ -5458,6 +5483,22 @@ def update_drive_check(d, found, partuuids, keep, lister=None):
         raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
 
 
+def storage_still(d, part, found, partuuids, tar, lister=None, fstat=os.fstat):
+    '''still of sb_update_drive: raises Stop unless what is open at fd is the partition part (its device number), and the
+    drive, looked at once it is open, is still d with LibreELEC Hades at found (update_drive_check). The partition stays
+    open: its device number goes to no other while it is, so a drive put in the place of d before it was opened is seen
+    here, also by a kernel without sequence numbers.'''
+    def still(fd):
+        try:
+            st = fstat(fd)
+        except OSError:
+            st = None
+        if st is None or not stat.S_ISBLK(st.st_mode) or _devnum(st.st_rdev) != part.dev:
+            raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
+        update_drive_check(d, found, partuuids, (tar, os.path.abspath(__file__)), lister)
+    return still
+
+
 def part_is(part, d):
     '''Whether the node of the partition part is, now, that partition of the disk d: its device number, and the sequence
     number of its disk.'''
@@ -5586,7 +5627,8 @@ def command_update(args):
     # for this program alone, or mounted, is checked against it too)
     update_drive_check(d, (system, storage), partuuids, (tar, os.path.abspath(__file__)))
     if sb_key:
-        sb_update_drive(d, storage, store_part, efi_of_this_pc(), partuuids[1])
+        sb_update_drive(d, storage, store_part, efi_of_this_pc(), partuuids[1],
+                        still=storage_still(d, store_part, (system, storage), partuuids, tar))
     with Mounted(store_part.path, store_part.dev, 'ext4', False, check=storage_check(d, store_part)) as store:
         st = os.statvfs(store.point)
         free = st.f_bavail * st.f_frsize
@@ -8435,6 +8477,17 @@ def selftest_sb_write(t):
         globals()['device_seq'] = saved
     t.check('update --secure-boot: when what is opened is not a partition of the drive that was confirmed, nothing is '
             'written, neither in its storage nor in the variables of the PC', other)
+
+    def moved(fd):
+        raise Stop(T('The drive changed while it was being prepared. Nothing was written: start again.'))
+
+    try:
+        sb_update_drive(_Dev(target), storage, _Dev(store), efi, partuuid, still=moved)
+        other = False
+    except Stop:
+        other = open(store, 'rb').read() == st and _folder_bytes(efi.root) == variables
+    t.check('update --secure-boot: when what is open, looked at once more once it is open, is not that partition of the '
+            'drive (storage_still), nothing is written either', other)
     sb_update_drive(_Dev(target), storage, _Dev(store), efi, partuuid)
     again = open(store, 'rb').read()
     listed = efi.get(DRIVES_NAME, HADES_GUID)[1]
@@ -8864,6 +8917,34 @@ def selftest_same_drive(t):
         t.check('what is open is the disk that was listed: its sequence number, where the kernel gave one when it was '
                 'listed; a file has none', opened and plain is None)
 
+        # what is open, looked at once it is open (opened_is): without sequence numbers, a drive put in the place of the
+        # one confirmed between the last look and the open has its name and the same size, and maybe no serial number
+        class _Open:
+            def __init__(self, rdev, mode=stat.S_IFBLK | 0o660):
+                self.st_mode, self.st_rdev = mode, rdev
+
+        sdz = os.makedev(8, 208)
+        other = disk(uuids=('c', 'd'))
+        other.model = 'Another stick'
+        looks = [('the same drive', opened_is(0, disk(uuids=('a', 'b')), (), lambda keep: [disk(uuids=('a', 'b'))],
+                                              lambda fd: _Open(sdz))),
+                 ('another drive under its name, of the same size', not opened_is(0, disk(uuids=('a', 'b')), (),
+                                                                                  lambda keep: [other],
+                                                                                  lambda fd: _Open(sdz))),
+                 ('another device number', not opened_is(0, disk(uuids=('a', 'b')), (),
+                                                         lambda keep: [disk(uuids=('a', 'b'))],
+                                                         lambda fd: _Open(os.makedev(8, 224)))),
+                 ('no drive by that name', not opened_is(0, disk(), (), lambda keep: [], lambda fd: _Open(sdz))),
+                 ('a file', not opened_is(0, disk(), (), lambda keep: [disk()], lambda fd: _Open(sdz, stat.S_IFREG)))]
+        wrong = [what for what, ok in looks if not ok]
+        t.check('write, once the drive is open: only the drive that was confirmed, looked at once more (its device '
+                'number, and the drive under its name the same disk); another put in its place, also of the same size and '
+                'without a sequence number, is not' + (f' (wrong: {", ".join(wrong)})' if wrong else ''), not wrong)
+        with open(os.path.abspath(__file__), encoding='utf-8') as f:
+            body = f.read().split('\ndef command_write(', 1)[1].split('\ndef ', 1)[0]
+        t.check('write looks at what it opened before it writes anything to it',
+                0 <= body.find('        if not opened_is(fd, d,') < body.find('write_image('))
+
         def stopped(confirmed, now, at_fd=41, other=False):
             seq[0] = at_fd
             if other:
@@ -8886,6 +8967,36 @@ def selftest_same_drive(t):
         t.check('update, once the person said yes: the same drive goes on; another in its place, what is open another, '
                 'none, one that cannot be updated now, or one whose GPT has other PARTUUIDs (a copy of it) stop it, and '
                 'that is said' + (f' (wrong: {", ".join(wrong)})' if wrong else ''), not wrong)
+        # update --secure-boot, once the storage is open for this program alone (storage_still): that partition of the
+        # drive that was confirmed, looked at once more
+        fd, read = disk_reader(path)
+        try:
+            found, ids = find_hades(read), hades_partuuids(read, find_hades(read))
+        finally:
+            os.close(fd)
+
+        def still_stops(rdev, now, mode=stat.S_IFBLK | 0o660):
+            seq[0] = 41
+            try:
+                storage_still(disk('41'), Part('sdz2', 2, 1032 * mib, 32 * mib, '8:210'), found, ids, '',
+                              lambda keep: now, lambda fd: _Open(rdev, mode))(0)
+                return False
+            except Stop:
+                return True
+
+        sdz2 = os.makedev(8, 210)
+        cases = [('the storage of the same drive', not still_stops(sdz2, [disk('41')])),
+                 ('another partition', still_stops(os.makedev(8, 209), [disk('41')])),
+                 ('a file', still_stops(sdz2, [disk('41')], stat.S_IFREG)),
+                 ('another drive in its place', still_stops(sdz2, [disk('42')])),
+                 ('no drive by that name', still_stops(sdz2, []))]
+        wrong = [what for what, ok in cases if not ok]
+        t.check('update --secure-boot, once the storage is open: only that partition of the drive that was confirmed, '
+                'looked at once more' + (f' (wrong: {", ".join(wrong)})' if wrong else ''), not wrong)
+        with open(os.path.abspath(__file__), encoding='utf-8') as f:
+            body = f.read().split('\ndef command_update(', 1)[1].split('\ndef ', 1)[0]
+        t.check('update --secure-boot looks at the storage it opened (storage_still) before it writes the secret',
+                'still=storage_still(d, store_part,' in body)
         # the storage that is mounted for an update
         info = os.path.join(d, 'mountinfo')
         _write(info, '30 1 8:210 /sub /media/me/bound rw - ext4 /dev/sdz2 rw\n'
