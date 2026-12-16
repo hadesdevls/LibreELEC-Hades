@@ -20,6 +20,7 @@ trees it tests (by `git archive`) and never writes into them, into a build folde
 | `nvkms/` | `run-nvkms.sh` | Hades' patches to NVIDIA's open modules on the source of the recipe: what NVKMS tells RM of a head that can extend its vblank (`vrr_rm_test.c`), and that it does not build without the patch that adds it; the CTA VIC in the AVI InfoFrame next to a client's half 3D layout at 2160p 24-30 Hz (`stereo_cta_vic_test.c`, with real EDIDs of `inputs-nvkms.tsv` and mutants of each rule, on the open modules and on `nvidia-legacy-open`) |
 | `linux/` | `run-linux.sh` | Hades' patches to Linux, on the source of the recipe with no kernel built: every function of a generation of AMD's DCN that sends the packets of a stream, or stops them, deals with the one of HDR10+ (stage `dcnhdr10plus`, `linux-9953`), and those of DCN 6.0 are found when the patch does not cover them |
 | `patches/` | `run-patches.sh` | what the patches of the tree say of themselves: every patch of Hades (in `packages/` and `projects/`) is signed by Hades' own identity, and a copy of one signed by a misspelt account is found (`identity_check.py`) |
+| `update/` | `run-update.sh` | the update channel of 2.0 (decision 0037): its client (`hades_update.py`: the policy of the root keys kept off line, the releases withdrawn, the signed list of releases, going back and the hold of automatic updates after it, the system of an update checked before it is written, the copy of the settings before an update) and Settings > LibreELEC > Updates, inside the system tree of the build folder, each also without LibreELEC-settings-9200 and 9201, which must fail; what the init of the initramfs adds to an update, with its busybox, and the mutations of each rule; the root keys in the image (`hades-update-channel`: `check-roots.sh` and the build without a root key); and the clients of the published releases 1.2 to 1.3.2, rebuilt from their commits, on a manifest as 2.0 publishes it |
 | `oracle/` | `run-oracle.sh` | an independent oracle of the composer of ETSI GS CCM 001 against the bridge (its own README) |
 | `mvc/` | `run-mvc.sh` | the separate MVC decoder of FFmpeg (its own README) |
 | `mvhevc/` | `run-mvhevc.sh` | MV-HEVC 3D: FFmpeg's HEVC decoder on the ITU-T MV-HEVC conformance streams, what Kodi decides of a track of two views (also NVDEC and the sets of the second view in a Matroska track's packets), and its picture of the two (also from NVDEC's formats, and with a disparity adjustment), and a Dolby Vision profile 20 3D file made from a conformance stream (stage `p20`), and the frame threading of two layers (stage `threads`: every picture with 1 to 16 threads against FFmpeg without `ffmpeg-9974` with one, on conformance, x265, damaged and single-layer streams, and its mutants), and the base layer by a separate decoder (stage `base`, `ffmpeg-9976`: a software one standing in for a graphics card's, every picture against FFmpeg without it with one thread, 1 to 16 threads, faults injected in it, and the mutants of its checks) (the header of the runner); `mvhevc_speed.c` measures the decoding speed (by hand: see `docs/how-it-works.md`) |
@@ -27,7 +28,7 @@ trees it tests (by `git archive`) and never writes into them, into a build folde
 
 ## How a runner works
 
-The runners of `dvbridge`, `playerinfo`, `kodi-host`, `fel`, `ffmpeg`, `boot`, `nvkms`, `bdj`, `linux` and `patches` source `lib/regress.sh`:
+The runners of `dvbridge`, `playerinfo`, `kodi-host`, `fel`, `ffmpeg`, `boot`, `nvkms`, `bdj`, `linux`, `patches` and `update` source `lib/regress.sh`:
 
 - `run-<group>.sh all` runs every stage in order into `$REGRESS_WORK/<group>/logs/run.log`; each check prints one line
   `REGRESS-ITEM <group>/<name>: PASSED|FAILED|NOT-RUN | <detail>`, and `lib/regress_verdict.py` counts them line by line
@@ -56,6 +57,8 @@ The runners of `dvbridge`, `playerinfo`, `kodi-host`, `fel`, `ffmpeg`, `boot`, `
 | `REGRESS_LE_BUILD` | a LibreELEC build folder of that tree, read only: headers, the toolchain's glad, googletest, swig, busybox |
 | `REGRESS_SOURCES` | folders that may hold `<package>/<archive>` of the recipes |
 | `REGRESS_LE_OLD` | for `boot`: the ref of the version updated from (default `v1.0`): its theme of the boot menu and its `update.sh` |
+| `REGRESS_UPDATE_BEFORE` | for `update`: the ref before the update channel of 2.0 (default `a38852a`): its init and its `hades-update-channel` must fail the tests |
+| `REGRESS_UPDATE_PUBLISHED` | for `update`: the published releases whose clients are rebuilt, as `<commit>=<version>` (default: 1.2 to 1.3.2) |
 | `REGRESS_INPUTS` | folders of the inputs, named by their SHA256 (required by the groups that have inputs; a folder of hard links, one per input, named by SHA256 and extension, is enough) |
 | `REGRESS_JOBS` | compile jobs (default 8) |
 | `REGRESS_LANES`, `REGRESS_MEM` | for `run-regress.sh`: groups at once (default 3) and the memory scope of each (default 5G) |

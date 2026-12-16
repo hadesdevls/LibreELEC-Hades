@@ -1,0 +1,181 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 LibreELEC Hades
+#
+# run-update.sh: the update channel of 2.0 on the tree at REGRESS_LE_REF: the policy of the root keys kept off line (the
+# release keys, the lowest release that may be installed, the releases revoked), the signed list of releases, going
+# back, and the copy of the settings before an update.
+#   client   the client (resources/lib/hades_update.py of LibreELEC-settings: the archive of the recipe with the tree's
+#            patches at --fuzz=0) with client_test.py, inside the system tree of the build folder (its Python and its
+#            pycryptodome); and the other way: without LibreELEC-settings-9200 and 9201 it must fail
+#   ui       Settings > LibreELEC > Updates (modules/updates.py) with ui_test.py, the same way; without 9200 and 9201 it
+#            must fail
+#   init     what the init of the initramfs adds to an update (init_test.sh, with the busybox of the initramfs of the
+#            build folder): every check, and each of its mutations caught; the init of REGRESS_UPDATE_BEFORE must fail
+#   channel  the root keys in the image (channel_test.sh on packages/sysutils/hades-update-channel); the package at
+#            REGRESS_UPDATE_BEFORE must fail
+#   compat   the clients of the published releases 1.2 to 1.3.2 (REGRESS_UPDATE_PUBLISHED: each rebuilt from the commit
+#            of its release, the archive of the recipe and that commit's patches) and the client of the tree, on a
+#            manifest as 2.0 publishes it and on the manifest of 1.3.2 as it was published (compat_test.py, ref/1.3.2),
+#            inside the system tree; a manifest with a field more must be refused by each of them
+# usage: run-update.sh all | verdict [<log>] | <stage>...       (settings: lib/regress.sh)
+# Settings: REGRESS_LE_BUILD (its image/system, with python3 and pycryptodome, and its initramfs/usr/bin/busybox),
+# REGRESS_SOURCES (LibreELEC-settings-<version>.tar.gz of the recipe, checked against its PKG_SHA256),
+# REGRESS_UPDATE_BEFORE (default a38852a: the tree before the update channel of 2.0), REGRESS_UPDATE_PUBLISHED (default:
+# the commits of the releases 1.2 to 1.3.2, as <commit>=<version>).
+# Writes only under $REGRESS_WORK/update.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/../lib/regress.sh"
+rg_init update
+BEFORE=${REGRESS_UPDATE_BEFORE:-a38852a}
+PUBLISHED=${REGRESS_UPDATE_PUBLISHED:-"f420c86=1.2 ffa3983=1.2.1 c81bbae=1.2.2 66d63c2=1.2.3 27cd21a=1.3 69118f4=1.3.1 7ec96f1=1.3.2"}
+SP=packages/mediacenter/LibreELEC-settings
+CH=packages/sysutils/hades-update-channel
+
+# the system tree of the build folder, with its Python and pycryptodome: echoes it
+system_tree() {
+  : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"
+  local s=$REGRESS_LE_BUILD/image/system
+  [ -x "$s/usr/bin/python3" ] && [ -x "$s/usr/bin/busybox" ] && ls -d "$s"/usr/lib/python3.*/site-packages/Crypto > /dev/null 2>&1 ||
+    { echo "no system tree with python3 and pycryptodome in $REGRESS_LE_BUILD/image/system" >&2; return 1; }
+  for d in dev proc storage; do [ -d "$s/$d" ] || { echo "the system tree has no /$d" >&2; return 1; }; done
+  echo "$s"
+}
+# in_image <folder with run.sh>: run.sh by the shell of the image, inside its system tree (a user and mount namespace of
+# its own, no privilege; the tree read only, the folder at /storage)
+in_image() {
+  local s r rc
+  s=$(system_tree) || return 2
+  r=$(mktemp -d)
+  unshare --user --map-root-user --mount bash -c '
+    set -e
+    mount --rbind "$1" "$3"
+    mount --rbind /dev "$3/dev"
+    mount --rbind /proc "$3/proc"
+    mount --bind "$2" "$3/storage"
+    mount -o remount,bind,ro "$3"
+    exec chroot "$3" /bin/sh /storage/run.sh
+  ' bash "$s" "$1" "$r"
+  rc=$?
+  rmdir "$r" 2> /dev/null
+  return $rc
+}
+# settings_tree <dest> <commit> [<number of a patch left out>...]: LibreELEC-settings of the recipe at <commit> (its
+# archive from REGRESS_SOURCES, checked against its PKG_SHA256) with that commit's patches at --fuzz=0
+settings_tree() {
+  local dest=$1 c=$2 mk ver sha tb p n skip
+  shift 2
+  mk=$(git -C "$REGRESS_LE_GIT" show "$c:$SP/package.mk") || { echo "no $SP at $c"; return 1; }
+  ver=$(echo "$mk" | sed -n 's/^PKG_VERSION="\(.*\)"$/\1/p' | head -n 1)
+  sha=$(echo "$mk" | sed -n 's/^PKG_SHA256="\(.*\)"$/\1/p' | head -n 1)
+  tb=$(rg_source LibreELEC-settings "LibreELEC-settings-$ver.tar.gz") ||
+    { echo "no LibreELEC-settings-$ver.tar.gz in REGRESS_SOURCES"; return 1; }
+  [ -n "$sha" ] && [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$sha" ] ||
+    { echo "$tb is not the archive of the recipe at $c (its SHA256)"; return 1; }
+  mkdir -p "$dest" "$dest.p"
+  tar -xzf "$tb" -C "$dest" --strip-components=1
+  git -C "$REGRESS_LE_GIT" archive "$c" "$SP/patches" | tar -x -C "$dest.p"
+  for p in $(ls "$dest.p/$SP/patches/"*.patch | sort); do
+    skip=0
+    for n in "$@"; do case $(basename "$p") in LibreELEC-settings-$n-*) skip=1 ;; esac; done
+    [ $skip = 1 ] && continue
+    patch -d "$dest" -p1 --fuzz=0 -s --no-backup-if-mismatch < "$p" ||
+      { echo "$(basename "$p") does not apply at --fuzz=0 at $c"; return 1; }
+  done
+  rg_rm "$dest.p"
+}
+# a run inside the image (made by rg_log) that must fail: it ended, not with status 0, and did not pass
+must_fail() {
+  local e
+  e=$(rg_exit "$1")
+  if [ -z "$e" ]; then echo "FAILED it did not end"
+  elif [ "$e" != 0 ] && ! grep -a -q '^ALL PASSED$' "$1"; then echo "PASSED it fails as it must: exit $e; $(rg_last "$1")"
+  else echo "FAILED it does not fail: exit $e; $(rg_last "$1")"; fi
+}
+
+# the add-on of the tree, with and without 9200 and 9201, and <test> inside the system tree on each
+addon_stage() {
+  local name=$1 test=$2 T=$RG_W/$1 kind L v why
+  rg_fresh "$T"
+  for kind in with without; do
+    mkdir -p "$T/$kind"
+    if [ $kind = with ]; then why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF")
+    else why=$(settings_tree "$T/$kind/addon" "$REGRESS_LE_REF" 9200 9201); fi ||
+      { rg_item "$name" FAILED "$why"; rg_rm "$T"; return 1; }
+    cp "$HERE/$test" "$T/$kind/"
+    mkdir -p "$T/$kind/ref" && cp "$HERE/ref/1.3.2/"* "$T/$kind/ref/"
+    echo "cd /storage && TMPDIR=/storage/tmp && mkdir -p \$TMPDIR && export TMPDIR && /usr/bin/python3 -I -B /storage/$test /storage/addon /storage/ref" > "$T/$kind/run.sh"
+    rg_log "$RG_W/logs/$name-$kind.log" in_image "$T/$kind"
+  done
+  v=$(rg_pass "$RG_W/logs/$name-with.log" '^ALL PASSED$')
+  rg_item "$name" "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$RG_W/logs/$name-with.log") checks"
+  v=$(must_fail "$RG_W/logs/$name-without.log")
+  rg_item "$name.without" "$(rg_say "$v")" "without LibreELEC-settings-9200 and 9201: $(rg_rest "$v")"
+  rg_rm "$T"
+}
+stage_client() { addon_stage client client_test.py; }
+stage_ui() { addon_stage ui ui_test.py; }
+
+stage_init() {
+  local T=$RG_W/init bb L v
+  : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"
+  bb=$REGRESS_LE_BUILD/initramfs/usr/bin/busybox
+  [ -x "$bb" ] || { rg_item init FAILED "no busybox of the initramfs ($bb)"; return 1; }
+  rg_le_tree "$T" packages/sysutils/busybox/scripts/init
+  git -C "$REGRESS_LE_GIT" show "$BEFORE:packages/sysutils/busybox/scripts/init" > "$T/init.before" ||
+    { rg_item init FAILED "no init at $BEFORE"; return 1; }
+  L=$RG_W/logs/init.log
+  rg_log "$L" bash "$HERE/init_test.sh" "$bb" "$T/packages/sysutils/busybox/scripts/init"
+  v=$(rg_pass "$L" '^[0-9]+ of [0-9]+ mutations caught$' '^  FAIL|NOT caught|^INIT FAILED')
+  rg_item init "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^  ok ' "$L") checks"
+  L=$RG_W/logs/init-before.log
+  rg_log "$L" bash "$HERE/init_test.sh" "$bb" "$T/init.before"
+  v=$(rg_fails "$L" - '^  FAIL')
+  rg_item init.before "$(rg_say "$v")" "the init of $BEFORE: $(rg_rest "$v")"
+  rg_rm "$T"
+}
+
+stage_channel() {
+  local T=$RG_W/channel L v
+  rg_le_tree "$T/now" "$CH"
+  rg_fresh "$T/before"
+  git -C "$REGRESS_LE_GIT" archive "$BEFORE" "$CH" | tar -x -C "$T/before" ||
+    { rg_item channel FAILED "no $CH at $BEFORE"; return 1; }
+  L=$RG_W/logs/channel.log
+  rg_log "$L" bash "$HERE/channel_test.sh" "$T/now/$CH"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item channel "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$L") checks"
+  L=$RG_W/logs/channel-before.log
+  rg_log "$L" bash "$HERE/channel_test.sh" "$T/before/$CH"
+  v=$(rg_fails "$L" -)
+  rg_item channel.before "$(rg_say "$v")" "the package of $BEFORE: $(rg_rest "$v")"
+  rg_rm "$T"
+}
+
+stage_compat() {
+  local T=$RG_W/compat cv c v why L r
+  rg_rm "$T"
+  mkdir -p "$T/run/old" "$T/run/keys" "$T/run/ref"
+  why=$(settings_tree "$T/run/addon" "$REGRESS_LE_REF") || { rg_item compat FAILED "$why"; rg_rm "$T"; return 1; }
+  for cv in $PUBLISHED; do
+    c=${cv%%=*}; v=${cv#*=}
+    why=$(settings_tree "$T/src-$v" "$c") || { rg_item compat FAILED "$v ($c): $why"; rg_rm "$T"; return 1; }
+    mkdir -p "$T/run/old/$v"
+    cp "$T/src-$v/resources/lib/hades_update.py" "$T/run/old/$v/"
+    rg_rm "$T/src-$v"
+  done
+  for r in hades-1.pub hades-2.pub; do
+    git -C "$REGRESS_LE_GIT" show "$REGRESS_LE_REF:$CH/keys/$r" > "$T/run/keys/$r" || { rg_item compat FAILED "no $CH/keys/$r"; return 1; }
+  done
+  cp "$HERE/ref/1.3.2/"* "$T/run/ref/"
+  cp "$HERE/compat_test.py" "$T/run/"
+  echo 'cd /storage && TMPDIR=/storage/tmp && mkdir -p $TMPDIR && export TMPDIR && /usr/bin/python3 -I -B /storage/compat_test.py /storage/addon /storage/old /storage/ref /storage/keys' > "$T/run/run.sh"
+  L=$RG_W/logs/compat.log
+  rg_log "$L" in_image "$T/run"
+  v=$(rg_pass "$L" '^ALL PASSED$')
+  rg_item compat "$(rg_say "$v")" "$(rg_rest "$v"); $(grep -a -c '^ok: ' "$L") checks on $(echo $PUBLISHED | wc -w) published clients"
+  rg_rm "$T"
+}
+
+rg_main "client ui init channel compat" "$@"
