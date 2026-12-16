@@ -17,11 +17,16 @@
 # SHA256 against BASE in the tree's repository, if the tree is a git worktree). The result: <work dir>/kodi.bin
 # (and its SHA256 in <work dir>/kodi.bin.sha256).
 #
-# REGRESS_LE_BUILD: the build folder (required). TSAN_JOBS: compile jobs (default 4). Cost: README.md.
+# REGRESS_LE_BUILD: the build folder (required). TSAN_JOBS: compile jobs (default 4). TSAN_KODI_PLAIN=1: the same
+# build without ThreadSanitizer, with the build folder's optimisation (-O3, only LTO left out), to measure how long a
+# call takes (guiinfo.sh measure); <work dir>/mode says which ("thread" or "plain"), and a work dir keeps its mode.
+# Cost: README.md.
 set -euo pipefail
 trap 'echo "STOPPED at line $LINENO"' ERR
 TREE=${1:?kodi tree} LIST=${2:?list of files} W=${3:?work dir} MODE=${4:-incr}
 JOBS=${TSAN_JOBS:-4}
+KIND=thread
+[ "${TSAN_KODI_PLAIN:-0}" = 1 ] && KIND=plain
 BF=${REGRESS_LE_BUILD:?REGRESS_LE_BUILD: the build folder}
 SRC0=$(ls -d "$BF"/build/kodi-[0-9a-f]* | grep -v -- '-theme' | head -1)
 BLD0=$SRC0/.x86_64-libreelec-linux-gnu
@@ -33,7 +38,11 @@ export LC_ALL=C PATH=$BF/toolchain/bin:$PATH
 case "$W" in /?*/?*) ;; *) echo "refuse work dir $W (an absolute path below a folder)"; exit 1 ;; esac
 [ -d "$TREE" ] && [ -f "$LIST" ] || { echo "no tree or list"; exit 1; }
 mkdir -p "$W"
-echo "== $MODE $(date -u +%T) tree=$TREE"
+echo "== $MODE $KIND $(date -u +%T) tree=$TREE"
+if [ "$MODE" != full ]; then
+  [ "$(cat "$W/mode" 2> /dev/null || echo thread)" = "$KIND" ] ||
+    { echo "$W is a $(cat "$W/mode" 2> /dev/null || echo thread) build: run with full, or with its mode"; exit 1; }
+fi
 
 if [ "$MODE" = full ]; then
   case "$SRC" in "$W"/src) rm -rf -- "$SRC" ;; *) exit 1 ;; esac
@@ -41,6 +50,7 @@ if [ "$MODE" = full ]; then
   # the commands of the copy: kodi.bin and everything it needs
   "$NINJA" -C "$BLD0" -t commands kodi.bin > "$W/commands0.txt"
   : > "$W/state-files.txt"
+  echo "$KIND" > "$W/mode"
 fi
 [ -d "$BLD" ] || { echo "no copy: run with full first"; exit 1; }
 # the build folder's version of each listed file is the one of BASE (BASE_REPO: a repository that has it)
@@ -78,9 +88,9 @@ PY
 
 echo "== objects $(date -u +%T)"
 "$NINJA" -C "$BLD0" -t deps > "$W/deps0.txt"
-python3 -I - "$W" "$SRC0" "$SRC" "$MODE" << 'PY'
+python3 -I - "$W" "$SRC0" "$SRC" "$MODE" "$KIND" << 'PY'
 import os, shlex, sys
-w, src0, src, mode = sys.argv[1:5]
+w, src0, src, mode, kind = sys.argv[1:6]
 bld0 = src0 + '/.x86_64-libreelec-linux-gnu'
 lines = open(os.path.join(w, 'commands0.txt')).read().splitlines()
 comp, arch, link = {}, [], None
@@ -116,13 +126,26 @@ else:
     if cur and hit:
         todo.add(cur)
     todo &= set(comp)
-    # a changed source that is not in the dependencies of the build folder (a new file) has no object here
-drop = {'-flto=16', '-flto', '-fno-fat-lto-objects', '-s', '-fomit-frame-pointer', '-O3', '-O2', '-Os'}
+    # a changed source that is not in the dependencies of the build folder (a new file) has no object here, and
+    # the objects that read a new header are only those that read a changed file of the build folder
+    known = set()
+    for line in open(os.path.join(w, 'deps0.txt')):
+        if line.startswith(' ') and line.strip():
+            p = line.strip()
+            known.add(p if os.path.isabs(p) else os.path.normpath(os.path.join(bld0, p)))
+    for f in sorted(changed - known):
+        if f.endswith(('.h', '.hpp')):
+            print('NEW HEADER (its readers are compiled only through a changed file they read too):',
+                  os.path.relpath(f, src0))
+drop = {'-flto=16', '-flto', '-fno-fat-lto-objects', '-s'}
+if kind == 'thread':
+    drop |= {'-fomit-frame-pointer', '-O3', '-O2', '-Os'}
 out = []
 for o in sorted(todo):
     d, cmd = comp[o].split(' && ', 1)
     a = [t for t in shlex.split(cmd) if t not in drop]
-    a[1:1] = ['-O1', '-g1', '-fno-omit-frame-pointer', '-fsanitize=thread']
+    if kind == 'thread':
+        a[1:1] = ['-O1', '-g1', '-fno-omit-frame-pointer', '-fsanitize=thread']
     line = d + ' && ' + ' '.join(shlex.quote(t) for t in a)
     out.append(line.replace(src0, src))
 open(os.path.join(w, 'compile.sh'), 'w').write('\n'.join(out) + '\n')
@@ -136,7 +159,8 @@ if cmd.endswith(' && :'):
     cmd, tail = cmd[:-len(' && :')], ' && :'
 a = [t for t in shlex.split(cmd) if t != '-s']
 i = a.index('-o')
-a[i:i] = ['-fsanitize=thread', '-g1', '-Wl,-rpath,/storage/tsan', os.path.join(w, 'tsan_options.o')]
+if kind == 'thread':
+    a[i:i] = ['-fsanitize=thread', '-g1', '-Wl,-rpath,/storage/tsan', os.path.join(w, 'tsan_options.o')]
 open(os.path.join(w, 'link.sh'), 'w').write(
     (d + ' && ' + ' '.join(shlex.quote(t) for t in a) + tail).replace(src0, src) + '\n')
 print('objects to compile', len(out), 'of', len(comp), 'archives', len(arch_out))

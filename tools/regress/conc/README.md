@@ -72,7 +72,104 @@ it. The counts are reports of ThreadSanitizer.
 The reports of no check here are Kodi's own, before and after: none names the changed code, and no lock-order
 inversion has the frame move guard in it. Among them, before, an add-on's `xbmc.getInfoLabel()` of any label read
 the item that plays (`CGUIInfoManager`'s other providers) while the main thread replaced it; none came after, but
-only because the add-on made fewer rounds (it waits for the guard): that read is Kodi's model, not changed here.
+only because the add-on made fewer rounds (it waits for the guard). That read is changed by `x86-4/kodi-9350` to
+`9353`, and checked on the build host (below).
+
+## The playing item on the build host (`guiinfo.sh`)
+
+`CGUIInfoManager`'s playing item, and what its info providers keep of it, changed and read by several threads at
+once, without QEMU: `guiinfo_bench.cpp` is compiled with the command of Kodi's `main.cpp` and linked with the objects
+of the `kodi.bin` that `tsan-kodi.sh` built, in place of Kodi's `main()`. It starts Kodi's services as Kodi's unit
+tests do (`InitForTesting()`), marks its main thread as the application's and makes a `CGUIInfoManager`. The main
+thread changes the item as Kodi does (playback starts and stops, its information changes, the streams change, a slide
+show moves on) and processes the application's messages; another thread changes the item 100 times a second as the
+threads of ID3 tags, RDS, PVR's timers and AirTunes do; others read, as a Python add-on (`xbmc.getInfoLabel()`,
+`xbmc.getInfoImage()`, 13 labels), JSON-RPC (a copy of the item's tags) and a job (`ListItem.IsPlaying`) do.
+
+| Check (`REGRESS-ITEM conc/guiinfo-…`) | The race, or what is checked |
+| --- | --- |
+| `labels` | an add-on's labels of the playing item while it changes |
+| `tags` | a copy of the item's tags (`GetCurrentMovieTag()`, `GetCurrentSongTag()`) while it changes |
+| `isplaying` | `ListItem.IsPlaying` on a job's thread: the player provider's copy of the item |
+| `writers` | the item changed by another thread while the main thread reads or changes it |
+| `streams` | the labels of the playing streams (`VideoPlayer.VideoCodec`…) while they change |
+| `slide` | the labels of the slide shown (`Slideshow.*`) while it changes |
+| `other` | any report with none of the bench's functions in its stacks |
+| `values` | every title the add-on read is one of those set (a torn read gives another) |
+| `applied` | a change asked for on another thread is made when the main thread processes its messages |
+| `order` | a change asked for on another thread before a change of the main thread comes before it |
+| `lives` | the bench ended by itself |
+
+```
+export REGRESS_LE_BUILD=<build folder>
+tsan-kodi.sh <kodi tree> list.txt <work>/kt [full]       # as above
+guiinfo.sh build <work>/kt                               # the bench: <work>/kt/guiinfo_bench
+guiinfo.sh race <work>/kt <new run dir> [ms]              # 3000 ms; the verdicts, and <run dir>/sort.txt
+TSAN_KODI_PLAIN=1 tsan-kodi.sh <kodi tree> list.txt <work>/kp full   # the same build without the sanitizer, at -O3
+guiinfo.sh build <work>/kp
+guiinfo.sh measure <work>/kp <new run dir> [calls]        # the time of the reads, held to one processor
+```
+
+The bench runs with the build folder's loader and the libraries of its image's system tree, never the host's
+(checked before each run), in a 6 GB scope. `guiinfo-sort.py` gives each report its check from the bench's
+functions in its stacks. `GUIINFO_BENCH` runs a copy of the bench kept before `<work>/kt` was built again from
+another tree (to measure two trees in turns). A header new in the tree has no line in the build folder's
+dependencies: the objects that read it are compiled again only through a changed header of the build folder that
+includes it (`tsan-kodi.sh` says so: `NEW HEADER`).
+
+Results of 2.0 (the Kodi of int3, then with the four changes of `x86-4/kodi-9350` to `9353`; ThreadSanitizer's
+reports, 3000 ms):
+
+| Check | Before | After |
+| --- | --- | --- |
+| `labels` | FAILED, 106 | PASSED, 0 (17635 rounds of the add-on, 869 of the main thread) |
+| `tags` | FAILED, 546 | PASSED, 0 (2279776 copies) |
+| `isplaying` | FAILED, 1 | PASSED, 0 (544054 rounds of the job) |
+| `writers` | FAILED, 446 | PASSED, 0 (296 changes of the other thread) |
+| `streams` | FAILED, 8 | PASSED, 0 |
+| `slide` | FAILED, 8 | PASSED, 0 |
+| `other` | FAILED, 11: mutexes of items destroyed while locked, and the item's path, with Kodi's own threads on the other side | PASSED, 0 |
+| `values`, `applied`, `order` | FAILED: no line, the bench died first | PASSED: 6086 titles read, every one of them set |
+| `lives` | FAILED: a SEGV on the other thread, in `SetCurrentItem()` → `CGamesGUIInfo::InitCurrentItem()` → `CFileItem::IsGame()`: the main thread had reset the item meanwhile (no video tag any more), so `IsGame()` went on to the add-on cache, which the bench does not start | PASSED |
+
+In a first run, with the other thread changing the item every 200 µs instead of 10 ms, the bench without the change
+ended (110, 663, 1, 623, 9, 9 and 21 reports; `values`, `applied` and `order` PASSED, since Kodi without the change
+makes each change on the thread that asks for it). With the change, at that pace the queue grew faster than the main
+thread applied it (5.4 GB in 3 s): the main thread now takes the whole queue at once, so a fast thread cannot hold it,
+and the bench asks 100 times a second, still more often than any thread of Kodi (those of ID3, RDS and PVR change the
+item when a song, a radio text or a programme changes).
+
+Both directions of each part of the change, built from the tree with the change and one mutant:
+
+- **Mutant A**: every thread reads the main thread's own reference (`Read()` and `Get()` take the main thread's way
+  on every thread), and the main thread's changes do not apply the queue first. All 11 FAILED: `labels` (225 reports),
+  `tags` (952), `isplaying` (2), `streams` (13) and `other` (15) with races, and the bench hung after 1207 reports
+  (`lives`: exit 124, the run's time limit), so `values`, `applied` and `order` have no line and `writers` and `slide`
+  (0 reports) fail only because it did not end. The queue part (`order`) was shown by the same mutant of a first
+  version, whose queue was the one of the final version: `order` FAILED, the other thread's change came after the main
+  thread's reset.
+- **Mutant B**: no wake message. `applied` FAILED (the change waits for the next change of the main thread); the rest
+  PASSED.
+
+Cost: the same bench, `measure`, built with `TSAN_KODI_PLAIN=1` (-O3 without LTO), held to one processor; the least
+time per call of 6 runs of 7 x 2,000,000 calls each, the Kodi of int3 and the four changes taken in turns:
+
+| Call | Main thread, before | after | Another thread, before | after |
+| --- | ---: | ---: | ---: | ---: |
+| `VideoPlayer.Title` | 17.3 ns | 17.4 ns | 17.4 ns | 20.4 ns |
+| `Player.Filename` | 51.0 | 50.4 | 51.1 | 53.8 |
+| `MusicPlayer.Artist` | 22.4 | 22.8 | 22.6 | 26.0 |
+| `VideoPlayer.VideoCodec` | 17.5 | 18.0 | 17.7 | 23.8 |
+| `Slideshow.Filename` | 38.5 | 38.9 | 38.6 | 46.1 |
+| `Player.Art(thumb)` | 55.7 | 53.5 | 56.0 | 57.2 |
+| `ListItem.IsPlaying` | 57.0 | 58.8 | 57.4 | 61.7 |
+| `GetCurrentMovieTag()` | 2.3 | 2.4 | 2.4 | 9.5 |
+| `xbmc.getInfoLabel(VideoPlayer.Title)` | 203.8 | 194.8 | 203.1 | 198.7 |
+| control: `TranslateString(VideoPlayer.Title)` | 177.4 | 171.0 | 177.3 | 168.7 |
+
+On the main thread a read is the test of a `thread_local` flag and what it read before; `ListItem.IsPlaying` is 1.8 ns
+slower there (the test, and the function that reads the copy set up before it). On another thread a read takes a
+counted reference: a few ns more.
 
 ## Cost (2.0, build host of 32 threads shared with other work)
 
@@ -81,3 +178,6 @@ only because the add-on made fewer rounds (it waits for the guard): that read is
   the copy of the build with its objects (`<work>/kt`) 1.6 GB.
 - `cq.sh`, every scenario: 9 min (preparation, the virtual machine and the reading of the reports); `mitem` and `stop`
   alone: 6 min; `videoplaylist` alone: 2 min 30 s. The virtual machine runs in its own 6 GB scope and needs 8 GB available.
+- `guiinfo.sh` (only the 81 objects that read the changed files, 5 jobs): with the sanitizer, 1 min 12 s; without
+  it (`TSAN_KODI_PLAIN=1`), 1 min 27 s; `race`, 3000 ms of bench and the sorting of its reports, 11 s; `measure`,
+  11 s a run.
