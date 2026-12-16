@@ -550,6 +550,33 @@ void TestInTheWay()
   Check(MODELIST::InTheWay(glassesPlaying) != nullptr, "AR glasses in 3D, something plays: in the way");
 }
 
+// (issue #61) the output of a display that went, on a port that its driver holds while the output is on
+void TestGone()
+{
+  Check(MODELIST::HoldsGonePort("i915", true) && MODELIST::HoldsGonePort("xe", true),
+        "gone: i915 and xe hold the port of a DisplayPort connector");
+  Check(!MODELIST::HoldsGonePort("i915", false) && !MODELIST::HoldsGonePort("xe", false),
+        "gone: not another connector of i915 or xe (HDMI, the panel)");
+  Check(!MODELIST::HoldsGonePort("amdgpu", true) && !MODELIST::HoldsGonePort("nvidia-drm", true) &&
+            !MODELIST::HoldsGonePort("virtio_gpu", true),
+        "gone: no other driver: the output stays on as before");
+  Check(MODELIST::LookAgainMs(0) == 500 && MODELIST::LookAgainMs(1) == 1000 && MODELIST::LookAgainMs(2) == 2000,
+        "gone: looked at again after 0.5 s, 1 s, then every 2 s");
+  int64_t total = 0;
+  unsigned int n = 0;
+  for (; n < 1000 && MODELIST::LookAgainMs(n) >= 0; ++n)
+    total += MODELIST::LookAgainMs(n);
+  Check(n == 32 && total == 61500, "gone: about a minute of looks, then only after hot-plug events");
+  using MODELIST::Found;
+  Check(MODELIST::TakesBack(true, Found::SAME_EDID) && MODELIST::TakesBack(true, Found::SAME_MODES) &&
+            MODELIST::TakesBack(true, Found::OTHER_MODES),
+        "gone: the display back with an EDID, the output on again");
+  Check(!MODELIST::TakesBack(true, Found::NOT_CONNECTED) && !MODELIST::TakesBack(true, Found::NO_EDID),
+        "gone: not back, or no EDID read yet: the output stays off");
+  Check(!MODELIST::TakesBack(false, Found::OTHER_MODES),
+        "gone: an output that was not turned off for this is not turned on by it");
+}
+
 void TestOf()
 {
   using MODELIST::Found;
@@ -891,6 +918,7 @@ int main(int argc, char** argv)
   TestLinkAssessedAgain();
   TestParts();
   TestStartMode();
+  TestGone();
 
   const auto count = [](Policy policy, const char* label)
   {

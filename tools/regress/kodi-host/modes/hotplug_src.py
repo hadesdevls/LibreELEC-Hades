@@ -14,7 +14,10 @@
 - (issue #61) CDRMUtils::FindCrtc() takes the mode that the console left only where the display lists it
   (MODELIST::StartsInConsoleMode(), with the comparison of MakeResolutions(), MODELIST::SameResolution());
 - (issue #61) the side by side drawn for a display that shows two pictures by itself does not hold the look at the
-  modes back (CWinSystemGbm::ModesInTheWay()).
+  modes back (CWinSystemGbm::ModesInTheWay());
+- (issue #61) on a DisplayPort output of i915 or xe, the look turns the output of a display that went off
+  (ReleaseGoneOutput()), looks again on its own, and turns it on again once the display is back, after its new modes
+  are taken (TakeOutputBack()).
 Prints HOTPLUG-SRC PASSED, or a line FAIL: for each thing that is not so.
 """
 import os
@@ -98,6 +101,31 @@ need('MODELIST::SameResolution(current, res)' in mres,
 way = body(wsg, 'const char* CWinSystemGbm::ModesInTheWay()')
 need('busy.twoPictures = ShowsTwoPictures();' in way,
      'ModesInTheWay() does not say when the display shows two pictures by itself')
+
+# (issue #61) the output of a display that went, on a port that i915 or xe holds
+look = body(wsg, 'void CWinSystemGbm::LookAtModes()')
+need(re.search(r'if \(hotplugs == m_modesHotplugs && !GoneLookDue\(\)\)\s*return;', look),
+     'LookAtModes() does not look again at a display that went')
+need(re.search(r'if \(\(hotplugs == m_modesHotplugs && !GoneLookDue\(\)\) \|\| ModesInTheWay\(\)\)\s*return;', refresh),
+     'RefreshModes() does not look again at a display that went')
+need('MODELIST::LookAgainMs(++m_goneLooks)' in refresh, 'RefreshModes() does not count the looks at a display that went')
+nc = refresh.find('case MODELIST::Found::NOT_CONNECTED:')
+nd = refresh.find('case MODELIST::Found::NO_EDID:')
+gone = refresh[nc:nd] if 0 <= nc < nd else ''
+need(re.search(r'if \(MODELIST::HoldsGonePort\(drm->DriverName\(\),\s*connector->GetType\(\) == "DP"\) &&\s*'
+               r'drm->IsActive\(\)\)\s*\{\s*ReleaseGoneOutput\(output\);', gone),
+     'RefreshModes() does not turn off the output of a display that went on a port that its driver holds')
+need('back{this, output, MODELIST::TakesBack(m_goneReleased, found)};' in refresh,
+     'RefreshModes() does not turn the output on again once the display is back')
+need(re.search(r'GetGfxContext\(\)\.SetVideoResolution\(current, true\);\s*// [^\n]*\n\s*back\.Now\(\);\s*'
+               r'if \(drm->LastCommitRefused\(\)\)', refresh),
+     'RefreshModes() does not turn the output on in the new resolution before it reads whether the driver took it')
+rel = body(wsg, 'void CWinSystemGbm::ReleaseGoneOutput(')
+need('Hide();' in rel and 'm_goneReleased = true;' in rel and 'MODELIST::LookAgainMs(0)' in rel,
+     'ReleaseGoneOutput() does not turn the output off and plan the next look')
+tob = body(wsg, 'void CWinSystemGbm::TakeOutputBack(')
+need(re.search(r'if \(!drm \|\| drm->IsActive\(\)\)\s*return;', tob) and 'Show(true);' in tob and
+     'm_goneReleased = false;' in tob, 'TakeOutputBack() does not turn the output on again (once, where it is off)')
 
 for f in fails:
     print('FAIL: ' + f)
