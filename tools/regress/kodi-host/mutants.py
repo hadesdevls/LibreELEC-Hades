@@ -2687,4 +2687,13 @@ MUTANTS = [
       [('  return handled && !(before == after);', '  return handled;')], {'held_sound': 4}),
     m('held-sound-list-not-read', 'xbmc/input/InputManager.cpp',
       [('    state.item = list->GetSelectedItem();', '    state.item = -1;')], {'held_sound_src': 1}),
+    # ---- (2.0, issue #55) a connector without HDR property: "not known" again (the rule before), what to do never
+    # the Intel setting, the option not read for the sentence
+    m('signal-noprop-not-known', G + 'WinSystemGbmGLESContext.cpp',
+      [('      else if (!native)\n        info["hades.out.signal"] = "sdr";\n', '')], {'signal_src': 1}),
+    m('verdict-hdrgmp-never', PI,
+      [('in.hdrNotSent == "noprop" && in.hdrGmpOffered ? "hdrgmp" : "hdr"', '"hdr"')], {'verdict': 1}),
+    m('signal-hdrgmp-not-read', G + 'WinSystemGbmGLESContext.cpp',
+      [('    input.hdrGmpOffered = OffersBootOption(CSettings::SETTING_VIDEOSCREEN_HADESHDRGMP);\n', '')],
+      {'signal_src': 1}),
 ]

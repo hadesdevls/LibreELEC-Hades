@@ -86,7 +86,9 @@
 #             kodi.log when the black adjustment of Dolby Vision most likely cannot act on a video, the help of the
 #             setting and its test patterns (dv_black_hold_test.cpp: DVBlackStep.h, and in the source), and (2.0, issue
 #             #49) a repeat of a held key that clicks only when it changed what one sees (held_sound_test.cpp:
-#             HeldActionSound.h; held_sound_src.py: where CInputManager takes it)
+#             HeldActionSound.h; held_sound_src.py: where CInputManager takes it); (2.0, #55) a connector without
+#             HDR property tells the display SDR, and what to do names the Intel setting that gives it one
+#             (verdict_test.cpp; signal_src.py: where the player information says it)
 #   overlay   the GL matrix stacks: no function of Kodi pops a level that it did not push (overlay/matrix_balance.py)
 #   chroma    the chroma of the 4:2:0 pictures that Kodi's GLES renderer draws itself: the siting and the
 #             step-down of its filter (chroma_step_test.cpp: ChromaStepDown.h), and Kodi's YUV shaders of the tree
@@ -640,6 +642,7 @@ stereolabel-old-rule|fpprobe|fpprobe-old-rule)
       # and in the source, where CInputManager takes it)
       held_sound) $CXX ${WERR:-} -Wshadow $SAN -I $X $S/ux/held_sound_test.cpp -o $D/t ;;
       held_sound_src) cp $S/ux/held_sound_src.py $D/t ;;
+      signal_src) cp $S/ux/signal_src.py $D/t ;;
       # (Hades 1.2.3: where a correction of the sync of a passthrough stream lands, ActiveAESyncLanding.h)
       sync_landing) $CXX ${WERR:-} -Wshadow $SAN -DKODI_TREE="\"$K\"" -I $X $S/ux/sync_landing_test.cpp -o $D/t ;;
       # (Hades 1.2.3, av3: the display latency measured elsewhere, taken until a mode is measured, and taken at a seek,
@@ -802,7 +805,7 @@ run() {
     settle_src) $RG_PY $D/t $K ;;
     projector_link) timeout 600 $RG_PY $D/t $D/cli ;;
     projector_src) $RG_PY $D/t $K ;;
-    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src) $RG_PY $D/t $K ;;
+    lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
     chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src) $RG_PY $D/t $K ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
@@ -897,6 +900,7 @@ pass_re() {
     sdrwide_src) echo '^SDRWIDE-SRC PASSED$' ;;
     dvpage_src) echo '^DVPAGE-SRC PASSED$' ;;
     held_sound_src) echo '^HELD-SOUND-SRC PASSED$' ;;
+    signal_src) echo '^SIGNAL-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
     picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
@@ -1121,9 +1125,9 @@ stage_ux() {
   GT=$(gtest) || rg_fail "googletest of the build folder"
   GLINC=$(rg_glinc) || rg_fail "no GLES headers in the build folder"
   check fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src
+    verdict lost_frames_src sdrwide_src dvpage_src dv_black_hold held_sound held_sound_src signal_src
   mutants fadelabel audio-follow audio-kept picture_defaults start_skips sync_landing measured_latency subtitle_bars subtitle_bars_gl info_refresh info_refresh_src keymap_check \
-    verdict lost_frames_src dv_black_hold held_sound held_sound_src
+    verdict lost_frames_src dv_black_hold held_sound held_sound_src signal_src
   mutants_clean
   # the Bluetooth logic of the LibreELEC settings add-on: bluetooth.py of its recipe (archive checked against
   # PKG_SHA256, every patch with -F0), and the same with the part of LibreELEC-settings-9019 that changes it reversed
@@ -1294,6 +1298,19 @@ PY
       rg_item check-verdict.without-9087 FAILED "it passes without 9087"
   else rg_item check-verdict.without-9087 FAILED "9087 does not reverse"; fi
   rg_rm $S/without-9087
+  # (2.0) ... and with 9250 reversed, which must fail: what to do of the player information that its table of what to
+  # do did not have (dvthisvideo, hdrgmp)
+  rg_fresh $S/without-9250 && cp -a $S/src/. $S/without-9250/
+  L=$RG_W/logs/check-verdict.without-9250.log
+  for later in $(settings_after 9250); do
+    patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9250 < "$later" || rg_item check-verdict.without-9250 FAILED "$(basename $later) does not reverse"
+  done
+  if patch -R -p1 -F0 -s --no-backup-if-mismatch -d $S/without-9250 < "$(ls $S/le/$P/patches/LibreELEC-settings-9250-*.patch)"; then
+    rg_log "$L" $RG_PY $H/ux/check_verdict_test.py $S/without-9250/resources/lib "$K"
+    [ "$(rg_exit $L)" != 0 ] && rg_item check-verdict.without-9250 PASSED "it fails without 9250: exit $(rg_exit $L); $(rg_last $L | cut -c1-120)" ||
+      rg_item check-verdict.without-9250 FAILED "it passes without 9250"
+  else rg_item check-verdict.without-9250 FAILED "9250 does not reverse"; fi
+  rg_rm $S/without-9250
 }
 # the GL matrix stacks (CMatrixGLStack): every C++ source of the tree, no function pops a level that it did not push
 # (a Pop() on a level pushed by a caller restores the caller's matrix in the middle of its drawing); and a copy of the

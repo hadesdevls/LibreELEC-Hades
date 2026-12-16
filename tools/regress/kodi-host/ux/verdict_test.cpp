@@ -280,6 +280,42 @@ int main()
     a.source = "hdr10";
     expect(Notes(a).empty(), "an HDR10 video: nothing said of HDR10+");
   }
+  {
+    // (2.0, issue #55) an HDR video on the HDMI port of an HD 630 with "HDR over HDMI on this Intel graphics" off:
+    // its connector has no HDR property, and the player information said "not known" of what the TV is told. The
+    // TV is told SDR (hades.out.signal sdr), the heading says the video is not sent as HDR, and what to do names
+    // that setting where the connector names its kernel option; any other case keeps the HDR settings as before
+    SummaryInput h;
+    h.video = true;
+    h.source = "hdr10";
+    h.signal = "sdr";
+    h.rateFit = "exact";
+    h.hdrNotSent = "noprop";
+    h.hdrGmpOffered = true;
+    Summary s = Decide(h);
+    expect(s.state == Severity::WARN && s.code == "hdr_not_sent" && s.arg == "noprop" && s.todo == "hdrgmp",
+           "no HDR property, the Intel option offered: turning it on is what to do (" + s.code + " " + s.todo + ")");
+    expect(HeadCode(h) == "hdr_lost", "... and the heading says the TV is not told it is HDR (" + HeadCode(h) + ")");
+    h.hdrGmpOffered = false;
+    s = Decide(h);
+    expect(s.code == "hdr_not_sent" && s.todo == "hdr",
+           "no HDR property and no such option: the HDR settings, as before (" + s.todo + ")");
+    h.hdrGmpOffered = true;
+    h.hdrNotSent = "nostatic";
+    s = Decide(h);
+    expect(s.code == "hdr_not_sent" && s.todo == "hdr",
+           "another reason with the option offered: the HDR settings, as before (" + s.todo + ")");
+    // an SDR video there: SDR, nothing to do; and no note that the output is not known
+    SummaryInput p;
+    p.video = true;
+    p.source = "sdr";
+    p.signal = "sdr";
+    p.rateFit = "exact";
+    p.hdrGmpOffered = true;
+    s = Decide(p);
+    expect(HeadCode(p) == "sdr" && s.state == Severity::OK && Notes(p).empty(),
+           "an SDR video on that port: SDR, with nothing to say (" + HeadCode(p) + ")");
+  }
   expect(CLostFrames::MIN_LOST == 6 && CLostFrames::WINDOW_S == 30.0 && CLostFrames::PART_S == 10.0 &&
              CLostFrames::SETTLE_S == 5.0 && LOST_GPU_BUSY == 90,
          "the thresholds: 6 frames over 30 s in two parts of 10 s, 5 s left out after a change, the graphics busy from 90 %");

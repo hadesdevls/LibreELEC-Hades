@@ -5,7 +5,9 @@
 information as Check this setup says it (hades_check.picture_lines(), with stand-ins for Kodi): every code of the
 sentence that Estuary's Variables.xml has is in the table SUM of hades_check.py with the same string of Estuary, and
 the frames that Kodi lost in steady playback (frames_dropped, frames_skipped: their number first; frames_gpu: the
-percent after; frames_buffering) are said, never taken for "as intended". Prints ok:/FAIL: lines and ALL PASSED last."""
+percent after; frames_buffering) are said, never taken for "as intended"; (2.0) every code of what to do that
+Variables.xml has (HadesSumTodoVar) is in the table TODO with the same string, and is said (LibreELEC-settings-9250).
+Prints ok:/FAIL: lines and ALL PASSED last."""
 import importlib
 import re
 import sys
@@ -52,6 +54,10 @@ pairs = re.findall(r'Property\(hades\.sum\.code\),(\w+)\)">[^<]*?\$ADDON\[skin\.
 check(len(pairs) >= 10, f'the codes of the sentence in Variables.xml ({len(pairs)})')
 for code, sid in pairs:
     check(hc.SUM.get(code) == int(sid), f'{code}: SUM has string {hc.SUM.get(code)}, Variables.xml {sid}')
+todos = re.findall(r'Property\(hades\.sum\.todo\),(\w+)\)">\$ADDON\[skin\.estuary (\d+)\]', variables)
+check(len(todos) >= 10, f'the codes of what to do in Variables.xml ({len(todos)})')
+for code, sid in todos:
+    check(hc.TODO.get(code) == int(sid), f'what to do, {code}: TODO has string {hc.TODO.get(code)}, Variables.xml {sid}')
 
 
 def said(code, arg):
@@ -71,5 +77,10 @@ s = said('frames_buffering', '')
 check(('e', hc.SUM.get('frames_buffering', -1)) in s and ('e', hc.SUM['ok']) not in s, f'frames_buffering: its sentence ({s})')
 s = said('', '')
 check(('e', hc.SUM['ok']) in s, 'nothing to say: "as intended", as before')
+info = {'hades.sum.head': 'hdr_lost', 'hades.sum.code': 'hdr_not_sent', 'hades.sum.arg': 'noprop',
+        'hades.sum.todo': 'hdrgmp'}
+s = [part for line in hc.picture_lines('hdr10', info, None) for part in line]
+check(('e', hc.SUM['hdr_not_sent']) in s and ('e', 64550) in s,
+      f'an HDR video on a connector without HDR property, the Intel setting offered: it is what to do ({s})')
 print('ALL PASSED' if not fails else f'FAILED ({fails})')
 sys.exit(1 if fails else 0)
