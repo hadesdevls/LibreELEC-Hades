@@ -59,6 +59,8 @@ ST3 = 'xbmc/utils/Stereo3DVideo.h'
 AD = 'xbmc/windowing/gbm/AddonDraw.h'
 CSTRAT = 'xbmc/filesystem/CacheStrategy.cpp'
 FCACHE = 'xbmc/filesystem/FileCache.cpp'
+BDA = 'xbmc/cores/VideoPlayer/DVDDemuxers/BlurayAnalysis.h'
+BDI = 'xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp'
 AP = 'xbmc/utils/ActorProtocol.cpp'
 AE = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp'
 DC = 'xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEDeviceChange.h'
@@ -470,6 +472,59 @@ MUTANTS = [
         '                                                static_cast<int64_t>(m_chunkSize) * 2);\n',
         '      m_pCache = std::make_unique<CDoubleCache>(m_pCache.release());\n')], {'filecache_src': 1}),
     m('filecache-level-not-followed', FCACHE, [('    m_maxForward = forward;\n', '')], {'filecache_src': 1}),
+    m('bdanalysis-pg-plane-of-uhd-as-video', BDA,
+      [('    case 6: // 1080p\n    case 8: // 2160p: the graphics planes of an Ultra HD Blu-ray are HD\n      return {1920, 1080};\n',
+        '    case 6: // 1080p\n      return {1920, 1080};\n    case 8:\n      return {3840, 2160};\n')],
+      {'bluray_analysis': 2}),
+    m('bdanalysis-rate-given-without-header', BDA,
+      [('  return Progressive(videoFormat) && header.plainFrame && SameRate(playlist, header.rate);',
+        '  return Progressive(videoFormat) && header.plainFrame && playlist.Known();')], {'bluray_analysis': 2}),
+    m('bdanalysis-rate-for-interlaced', BDA,
+      [('  return Progressive(videoFormat) && header.plainFrame && SameRate(playlist, header.rate);',
+        '  return header.plainFrame && SameRate(playlist, header.rate);')], {'bluray_analysis': 6}),
+    m('bdanalysis-h264-repeat-dropped', BDA,
+      [('      header.plainFrame = parser->repeat_pict == 1 && parser->field_order == AV_FIELD_PROGRESSIVE;',
+        '      header.plainFrame = parser->field_order == AV_FIELD_PROGRESSIVE;')], {'bluray_analysis': 3}),
+    m('bdanalysis-h264-field-order-dropped', BDA,
+      [('      header.plainFrame = parser->repeat_pict == 1 && parser->field_order == AV_FIELD_PROGRESSIVE;',
+        '      header.plainFrame = parser->repeat_pict == 1;')], {'bluray_analysis': 4}),
+    m('bdanalysis-hevc-structure-ignored', BDA,
+      [('      header.plainFrame = structure == AV_PICTURE_STRUCTURE_UNKNOWN;',
+        '      header.plainFrame = structure >= 0;')], {'bluray_analysis': 5}),
+    m('bdanalysis-stream-start-keeps-pes-header', BDA, [('      offset += 9u + pes[8];\n', '')],
+      {'bluray_analysis': 8}),
+    m('bdanalysis-stream-start-at-any-packet', BDA, [('  bool started = false;\n', '  bool started = true;\n')],
+      {'bluray_analysis': 3}),
+    m('bdanalysis-after-the-analysis', DMX,
+      [('#ifdef HAVE_LIBBLURAY\n    // Hades: the size of the PG streams\' plane and the rate of the video, from the disc\n'
+        '    if (isBluray)\n      TellBlurayStreams();\n#endif\n\n'
+        '    CLog::Log(LOGDEBUG, "{} - avformat_find_stream_info starting", __FUNCTION__);\n'
+        '    int iErr = avformat_find_stream_info(m_pFormatContext, NULL);\n',
+        '    CLog::Log(LOGDEBUG, "{} - avformat_find_stream_info starting", __FUNCTION__);\n'
+        '    int iErr = avformat_find_stream_info(m_pFormatContext, NULL);\n'
+        '#ifdef HAVE_LIBBLURAY\n    if (isBluray)\n      TellBlurayStreams();\n#endif\n')],
+      {'bluray_analysis_src': 1}),
+    m('bdanalysis-pg-width-guard-dropped', DMX,
+      [('AV_CODEC_ID_HDMV_PGS_SUBTITLE && parameters->width == 0 &&\n', 'AV_CODEC_ID_HDMV_PGS_SUBTITLE &&\n')],
+      {'bluray_analysis_src': 1}),
+    m('bdanalysis-known-rate-taken-over', DMX,
+      [(' ||\n        stream->r_frame_rate.num > 0 || stream->avg_frame_rate.num > 0)\n      continue;', ')\n      continue;')],
+      {'bluray_analysis_src': 1}),
+    m('bdanalysis-main-video-format', DMX,
+      [('    const int format = bluray->GetVideoStreamFormat(stream->id);', '    const int format = bluray->GetVideoStreamFormat(-1);')],
+      {'bluray_analysis_src': 1}),
+    m('bdanalysis-rate-always-given', DMX,
+      [('    if (GiveRate(format, playlist, header))\n', '    if (header.rate.Known())\n')], {'bluray_analysis_src': 1}),
+    m('bdanalysis-clip-read-under-lock', BDI,
+      [('  std::string clip;\n  {\n    // Hades: the clip of the play item is taken under the lock, and the disc is read without it\n'
+        '    std::unique_lock lock(m_eventLock);\n    if (!m_bd || !m_clip)\n      return {};\n    clip = m_clip->clip_id;\n  }\n',
+        '  std::string clip;\n  std::unique_lock lock(m_eventLock);\n  if (!m_bd || !m_clip)\n    return {};\n'
+        '  clip = m_clip->clip_id;\n')], {'bluray_analysis_src': 1}),
+    m('bdanalysis-clip-left-open', BDI, [('  file->close(file);\n  data.resize(got);\n', '  data.resize(got);\n')],
+      {'bluray_analysis_src': 1}),
+    m('bdanalysis-format-read-unlocked', BDI,
+      [('  // Hades: (m_clip is what ProcessEvent() changes)\n  std::unique_lock lock(m_eventLock);\n', '')],
+      {'bluray_analysis_src': 1}),
     m('cecline-nack-dead', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  if (status & (TX_OK | TX_NACK))', '  if (status & TX_OK)')], {'cecline': 1}),
     m('cecline-one-is-enough', 'xbmc/peripherals/devices/PeripheralCecLine.h', [('  return deadInRow >= DEAD_IN_ROW;', '  return deadInRow >= 1;')], {'cecline': 5}),
     # (Hades 1.2) one poll a look, as before: libCEC was asked to open the line between two polls without a result

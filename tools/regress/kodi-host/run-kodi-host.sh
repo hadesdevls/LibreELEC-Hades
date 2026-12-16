@@ -67,6 +67,10 @@
 #             four zones where two drop at each jump what is asked next (filecache_test.cpp: CacheStrategy.cpp and
 #             CircularCache.cpp driven as CFileCache drives them, issue #51; filecache_src_check.py: CFileCache
 #             following the room ahead of the zone in use),
+#             what Kodi tells FFmpeg of the streams of a Blu-ray clip before its analysis, the plane of the PG streams
+#             and a video rate its header declares too (bluray_analysis_test.cpp: BlurayAnalysis.h over clips of
+#             bluray_analysis_gen.py, with an FFmpeg of the LibreELEC tree; bluray_analysis_src_check.py: where Kodi
+#             calls it, and the reads of the disc),
 #             and a drain of the video decoder that keeps the picture the renderer had no room for
 #             (decoderdrain_test.cpp: DecoderDrain.h, and in the source that VideoPlayerVideo drains only through it),
 #             and why an HLG video stays HLG where HLG as Dolby Vision cannot take it (hlgreason_test.cpp:
@@ -539,6 +543,10 @@ build() {
                    $X/filesystem/IFile.cpp $X/threads/Event.cpp $X/platform/posix/threads/RecursiveMutex.cpp \
                    $S/fix/filecache_test.cpp -pthread -o $D/t ;;
       filecache_src) cp $S/fix/filecache_src_check.py $D/t ;;
+      bluray_analysis) $CXX ${WERR:-} -Wshadow $SAN -fno-sanitize-recover=all -I $X -isystem $FFB/include \
+                         $S/fix/bluray_analysis_test.cpp $FFB/lib/libavformat.a $FFB/lib/libavcodec.a \
+                         $FFB/lib/libavutil.a -lm -pthread -o $D/t ;;
+      bluray_analysis_src) cp $S/fix/bluray_analysis_src_check.py $D/t ;;
       pieces) $RG_PY $S/fix/pieces_gen.py $K $D/gen && $CXX $SAN -fno-sanitize-recover=all -I $D/gen -I $S/fix/stubs \
                 -I $K/$GB/drm -I $X -isystem $DRM -isystem $DRM/libdrm $K/$GB/drm/DRMConnector.cpp $K/$GB/drm/DRMObject.cpp \
                 $S/fix/pieces_test.cpp -o $D/t ;;
@@ -972,7 +980,8 @@ run() {
     projector_src) $RG_PY $D/t $K ;;
     lut_src|info_refresh_src|keymap_check|lost_frames_src|videoframe_src|hdr10plus_src|sdrwide_src|dvpage_src|gap_src|held_sound_src|signal_src|sdr_gamut_src|subtitle_bars_src|settings_default_src) $RG_PY $D/t $K ;;
     display_lut_loader-tsan) TSAN_OPTIONS=halt_on_error=1 timeout 120 $D/t ;;
-    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src) $RG_PY $D/t $K ;;
+    chroma_src|disjoint_src|precision_src|power_src|fpown_src|linkbad_src|hotplug_src|artcnn_src|upscaler_src|upscaledv_src|gainmap_src|profiles_src|summary_src|declares_src|scopes_src|chosen_src|filecache_src|bluray_analysis_src) $RG_PY $D/t $K ;;
+    bluray_analysis) timeout 300 $D/t $RG_W/bdclips ;;
     font) $D/t $K/addons/skin.estuary/fonts/NotoSans-Regular.ttf $K/addons/skin.estuary/fonts/NotoMono-Regular.ttf ;;
     libasspar) bash $D/run-libass.sh $K $D/out ;;
     scopes_gl) timeout 900 $D/t ;;
@@ -1077,6 +1086,8 @@ pass_re() {
     settings_default_src) echo '^SETTINGS-DEFAULT-SRC PASSED$' ;;
     power_src) echo '^POWER-SRC PASSED$' ;;
     filecache_src) echo '^FILECACHE-SRC PASSED$' ;;
+    bluray_analysis_src) echo '^BLURAY-ANALYSIS-SRC PASSED$' ;;
+    bluray_analysis) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     filecache) echo '^ALL PASSED: [0-9]+ of [0-9]+$' ;;
     picture_defaults|subtitle_bars|subtitle_bars_gl|info_refresh|verdict|start_skips|sync_landing|measured_latency|dv_black_hold|held_sound|sdr_gamut|subtitle_bars_mode|scene_ahead) echo '^PASSED$' ;;
     delay_accounting) echo '^DELAY-ACCOUNTING PASSED$' ;;
@@ -1280,19 +1291,31 @@ stage_linkdepth() {
   mutants linkdepth src_check
   mutants_clean
 }
+# the FFmpeg of bluray_analysis_test.cpp: the MPEG-TS demuxer and the decoders and parsers of the streams of its clips
+RG_FF_BLURAY="--disable-everything --enable-decoder=h264,hevc,pgssub,pcm_bluray --enable-parser=h264,hevc
+  --enable-demuxer=mpegts --enable-protocol=file"
+ff_bluray() { # echoes the prefix
+  # shellcheck disable=SC2086
+  rg_locked ff-bluray rg_ffmpeg "$RG_SHARED/ff-bluray" $RG_FF_BLURAY > "$RG_SHARED/ff-bluray.log" 2>&1 \
+    || { cat "$RG_SHARED/ff-bluray.log" >&2; return 1; }
+  echo "$RG_SHARED/ff-bluray/prefix"
+}
 stage_fix() {
   inputs || rg_fail "an input of inputs-kodi-host.tsv is missing"
   LP=$(rg_lp_shared) && FF=$(rg_ff_bridge) || rg_fail "libplacebo or FFmpeg not built"
+  FFB=$(ff_bluray) || rg_fail "the FFmpeg of bluray_analysis not built"
   DRM=$(drminc) || rg_fail "no libdrm headers"
+  rg_fresh $RG_W/bdclips
+  $RG_PY $H/fix/bluray_analysis_gen.py $RG_W/bdclips > $RG_W/logs/bdclips.log 2>&1 || rg_fail "the clips of bluray_analysis"
   # ("bounded" waits a minute: it runs beside the others)
   check drmconnector-bounded &
   check render_refused drmconnector-connected drmconnector-never drmconnector-kept drmconnector-failed retiredkept \
     pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
-    dialnorm filecache filecache_src
+    dialnorm filecache filecache_src bluray_analysis bluray_analysis_src
   wait
   mutants render_refused drmconnector-never drmconnector-kept drmconnector-failed drmconnector-bounded retiredkept \
     pieces aesink-same aesink-race eofpresentation decoderdrain hlgreason cecline power_src drmimmutable vaapireuse \
-    dialnorm filecache filecache_src
+    dialnorm filecache filecache_src bluray_analysis bluray_analysis_src
   mutants_clean
 }
 stage_own() {
