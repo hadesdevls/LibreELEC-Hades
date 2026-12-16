@@ -1,0 +1,1189 @@
+From e12f1fb132cb70c902e4f53d0fa8fcf5f2e681e0 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 05:07:28 +0000
+Subject: [PATCH] updates: offline root keys, withdrawn releases, a list of
+ releases and a copy of the settings in the client
+
+The client of the update channel (hades_update.py) trusted the keys that
+the image carries, and nothing else, for as long as the image ran. A
+leaked publication key stayed trusted until every system had installed an
+image without it, a release found to be unsafe could not be withdrawn,
+and a release could not be chosen but the newest one.
+
+An image may now carry root keys of the channel (usr/share/hades/update/
+roots), kept off line, that sign only a policy published next to the
+manifest (hades-policy.json and its signatures): the release keys that
+sign what each release publishes, a floor (the lowest release that may be
+installed) and the releases revoked. A policy is taken when a root key
+that the system trusts signs it, and one of its own root keys too (a new
+root key is taken only from a policy that an old one signs), when it is
+newer than the one taken, and when it neither lowers the floor nor takes
+a revocation back. It has no expiry. What is taken is kept in
+/storage/.hades-update, which no share of the network serves, no backup
+of LibreELEC holds and no restore removes; the highest manifest serial is
+kept there too, so restoring an old backup no longer lowers it. An image
+without root keys works as before.
+
+A release below the floor, or revoked, is not offered, and the init does
+not install it from the channel. A signed list of the releases of the
+channel (hades-releases.json) gives what can be chosen in Available
+Versions; an older release is installed only from that list and only
+with the consent of the person at the screen, kept for that file and
+used once; then automatic updates do not install the release that was
+left again by themselves (a hold), a newer one they do. The init can now
+check that the system of an update keeps the update channel (its
+channel, the release serial that was signed, its client and the root
+keys trusted: check-incoming), and keep a copy of the settings before it
+writes an update, as LibreELEC's backup makes it, without the thumbnails
+(backup).
+
+The manifest is unchanged: published systems of before read it as they
+did.
+
+Tested with the Python of the image: 105 checks of the policy (taken,
+rotated, never lowered, damaged), the keys that it puts in place of the
+image's, the list, the proofs kept, going back and its hold, the
+incoming system and
+the copy of the settings (restored as LibreELEC's restore does), and the
+manifest of 1.3.2 as it was published, signed by key 1, through a policy.
+---
+ resources/lib/hades_update.py | 983 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 929 insertions(+), 54 deletions(-)
+
+diff --git a/resources/lib/hades_update.py b/resources/lib/hades_update.py
+index 316a6c1..7dd4b0a 100644
+--- a/resources/lib/hades_update.py
++++ b/resources/lib/hades_update.py
+@@ -70,6 +70,36 @@ A signature file:
+ An approval (STATE_DIR/APPROVAL_NAME):
+   {"format": "hades-update-approval-1", "files": [{"name": "<name>", "size": <bytes>, "sha256": "<hex>"}, ...]}
+   (the files that the init installs at the next start, in its order: placed())
++
++The trust of the channel (from 2.0). An image may carry, in CHANNEL_DIR/roots, the public root keys of the channel: keys
++kept off line, which sign only a policy, published next to the manifest (POLICY_NAME, its signatures in
++POLICY_NAME.sig, over POLICY_PREFIX and its bytes):
++  {"format": "hades-update-policy-1", "serial": <whole number>, "issued": "<UTC>",
++   "root_keys": ["<32 bytes, base64>", ...], "release_keys": ["<base64>", ...],
++   "floor": <the lowest release serial that may be installed>, "revoked": [<release serial>, ...]}
++  {"format": "hades-update-policy-signature-1", "signatures": [{"key": "<key_id()>", "signature": "<base64>"}, ...]}
++A policy is taken (accept_policy) when a root key that this system trusts signs it (those of the newest policy taken,
++or, before any, the image's) and so does one of its own root keys (a change of the root keys is signed by the old and
++the new), when it is newer than the one taken (its serial), and when it lowers neither the floor nor takes back a
++revocation. Then its release_keys are the keys that may sign what each release publishes (the manifest, the list of
++releases, SHA256SUMS) in place of the image's, and a release below its floor or revoked is not offered, not
++downloaded and not installed (trust(), withdrawn()). The policy has no expiry; it is kept, with the highest manifest
++serial and the highest serial of the list of releases taken, in TRUST_DIR, which no share of the network serves, no
++backup of LibreELEC holds and no restore removes. An image without root keys (a build for tests) takes no policy.
++The list of releases (RELEASES_NAME, its signature in RELEASES_NAME.sig, by a release key over RELEASES_PREFIX) is what
++can be chosen besides the newest version, in Available Versions, and what the installer for Windows offers:
++  {"format": "hades-update-releases-1", "channel": "stable", "serial": <whole number>, "issued": "<UTC>",
++   "releases": [{"version", "serial", "min_serial", "arch", "notes" (may be left out),
++                 "file": {"name": "<name>.tar", "url", "size", "sha256"},
++                 "image": {"name": "<name>.img.gz", "url", "size", "sha256"}}, ...]}
++  {"format": "hades-update-releases-signature-1", "key": "<key_id()>", "signature": "<base64>"}
++A release older than the one that runs (going back) is installed only from the list, kept next to its .tar
++(keep_releases_proof), and only once the person at the screen said yes to it: the consent (TRUST_DIR/ROLLBACK_NAME,
++{"format": "hades-update-rollback-1", "serial", "name", "sha256"}), which the init uses once. Going back also keeps a
++hold (TRUST_DIR/HOLD_NAME, {"format": "hades-update-hold-1", "serial": <the release left>}): automatic updates do not
++install that release, nor an older one, again by themselves (held()); a newer one, or one chosen on the screen, they do.
++Before an update is written, the init checks that the system of the update keeps the channel (check_incoming()), and
++keeps a copy of the settings (backup(): LibreELEC's backup, which Restore puts back, in BACKUP_FOLDER).
+ '''
+ 
+ import base64
+@@ -90,7 +120,9 @@ import urllib.error
+ import urllib.parse
+ import urllib.request
+ 
+-CHANNEL_DIR = '/usr/share/hades/update'
++# (where the system of an image has its channel: CHANNEL_PATH under its root)
++CHANNEL_PATH = 'usr/share/hades/update'
++CHANNEL_DIR = '/' + CHANNEL_PATH
+ MANIFEST_FORMAT = 'hades-update-manifest-1'
+ SIGNATURE_FORMAT = 'hades-update-signature-1'
+ # (what is signed is this and the manifest: a signature made for something else does not fit)
+@@ -169,6 +201,80 @@ RESULT_MAX = 4096
+ SIGNED, APPROVED = 'signed', 'approved'
+ # (what tells that the boot partition starts with Secure Boot: the init's hades_sb_installed)
+ SECURE_BOOT_FILES = ('HADES-SB.CER', 'EFI/BOOT/mmx64.efi', 'EFI/BOOT/grubx64.efi')
++# (the trust of the channel: the policy of the root keys and the list of releases, published next to the manifest, and
++# what this system has taken of them, kept in TRUST_DIR: outside /storage/.cache, which LibreELEC's backups hold and its
++# restore removes, so that putting a backup back never takes the trust of the channel back to what it was)
++TRUST_DIR = '/storage/.hades-update'
++ROOTS_FOLDER = 'roots'
++POLICY_NAME = 'hades-policy.json'
++POLICY_FORMAT = 'hades-update-policy-1'
++POLICY_SIGNATURE_FORMAT = 'hades-update-policy-signature-1'
++POLICY_PREFIX = b'hades-update-policy-1\n'
++POLICY_MAX = 64 * 1024
++POLICY_FIELDS = frozenset(('format', 'serial', 'issued', 'root_keys', 'release_keys', 'floor', 'revoked'))
++POLICY_SIGNATURE_FIELDS = frozenset(('format', 'signatures'))
++SIGNATURE_ENTRY_FIELDS = frozenset(('key', 'signature'))
++RELEASES_NAME = 'hades-releases.json'
++RELEASES_FORMAT = 'hades-update-releases-1'
++RELEASES_SIGNATURE_FORMAT = 'hades-update-releases-signature-1'
++RELEASES_PREFIX = b'hades-update-releases-1\n'
++RELEASES_MAX = 256 * 1024
++RELEASES_COUNT = 200
++RELEASES_FIELDS = frozenset(('format', 'channel', 'serial', 'issued', 'releases'))
++ENTRY_FIELDS = frozenset(('version', 'serial', 'min_serial', 'arch', 'notes', 'file', 'image'))
++ENTRY_OPTIONAL = frozenset(('notes',))
++IMAGE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,199}\.img\.gz')
++IMAGE_MAX = 4 * 1024 ** 3
++REVOKED_MAX = 1000
++# (what TRUST_DIR keeps: the policy taken, its bytes and its signature file in one file, so that a cut never leaves one
++# without the other; the highest manifest serial taken (STATE_DIR's state.json, which LibreELEC's backups hold, is still
++# written, for a system that goes back to a release of before 2.0); the highest serial of the list of releases taken)
++KEPT_FORMAT = 'hades-update-kept-1'
++KEPT_FIELDS = frozenset(('format', 'data', 'signature'))
++KEPT_POLICY_NAME = 'policy.json'
++KEPT_MANIFEST_NAME = 'manifest-serial.json'
++KEPT_RELEASES_NAME = 'releases-serial.json'
++# (the signed list of releases and its signature, kept next to a file of a release chosen from it: keep_releases_proof)
++RELEASES_PROOF_NAMES = ('hades-releases.json', 'hades-releases.json.sig')
++# (what proves a file of a release: the manifest kept next to it, or the list of releases kept next to it)
++MANIFEST, RELEASES = 'manifest', 'releases'
++# (a release that the policy has withdrawn: revoked, or below its floor; a release older than this system)
++WITHDRAWN, OLDER = 'withdrawn', 'older'
++# (going back to an older release: what the person at the screen said yes to, used once by the init; in TRUST_DIR, so
++# that no backup brings one back)
++ROLLBACK_NAME = 'rollback.json'
++ROLLBACK_FORMAT = 'hades-update-rollback-1'
++ROLLBACK_FIELDS = frozenset(('format', 'serial', 'name', 'sha256'))
++# (the release that a system went back from: automatic updates do not install it, or an older one, by themselves; read
++# from 2.0, whose serials start at HOLD_SINCE: a release before it installs the newest one again if its automatic
++# updates are on)
++HOLD_NAME = 'hold.json'
++HOLD_FORMAT = 'hades-update-hold-1'
++HOLD_SINCE = 2000000
++# (the client of a system, where the init of a system before it looks for it: check_incoming)
++CLIENT_FILES = ('usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_update.pyc',
++                'usr/share/kodi/addons/service.libreelec.settings/resources/lib/hades_update.py')
++# (the copy of the settings that the init keeps before it writes an update: LibreELEC's backup (defaults.py,
++# BACKUP_DIRS and BACKUP_FILTER, which System > Backup > Restore puts back), without the thumbnails, which Kodi makes
++# again (the folder and the database that lists them, together), and without the state of the updates. It holds what
++# LibreELEC's backup holds (the passwords of the Wi-Fi networks, the keys of SSH, what the add-ons keep): it is kept in
++# TRUST_DIR, which no share of the network serves (/storage/backup is the share "Backup", which anyone on the network may
++# write to when Samba is on), and the settings add-on offers it from there)
++BACKUP_DIRS = ('/storage/.kodi', '/storage/.config', '/storage/.cache', '/storage/.ssh')
++BACKUP_SKIP = frozenset(('/storage/.kodi/addons/packages', '/storage/.kodi/addons/temp', '/storage/.kodi/temp',
++                         '/storage/.kodi/userdata/Thumbnails', STATE_DIR))
++BACKUP_SKIP_FILE = re.compile(r'/storage/\.kodi/userdata/Database/Textures[0-9]*\.db(-journal|-wal|-shm)?')
++BACKUP_FOLDER = TRUST_DIR + '/backups'
++BACKUP_NAME = re.compile(r'LibreELEC-Hades-([A-Za-z0-9._-]{1,64})-([0-9]{8}T[0-9]{6}Z)-before-update\.tar\.zst')
++BACKUP_KEEP = 2
++# (each entry of a tar takes a header of 512 bytes, and each file is padded to 512 bytes; some more for the end)
++BACKUP_MARGIN = 1024 ** 2
++# (the choice of the settings: "no" when no copy is wanted (a small storage); the init reads it)
++BACKUP_CHOICE_NAME = 'backup-before-update'
++# (what the last copy came to, for the settings add-on to say once: "hades-backup-1 <made|skipped|failed> <detail>")
++BACKUP_NOTE_NAME = 'last-backup'
++BACKUP_NOTE_FORMAT = 'hades-backup-1'
++MADE, SKIPPED, FAILED = 'made', 'skipped', 'failed'
+ 
+ 
+ class ChannelError(Exception):
+@@ -234,11 +340,13 @@ _downloading = threading.Lock()
+ 
+ 
+ class Channel:
+-    def __init__(self, url, name, keys, release_serial):
++    def __init__(self, url, name, keys, release_serial, roots=None):
+         self.url = url
+         self.name = name
+         self.keys = keys
+         self.release_serial = release_serial
++        # (the root keys of the image, which may sign a policy: none in an image of before 2.0)
++        self.roots = roots or {}
+ 
+ 
+ def https_url(url):
+@@ -329,7 +437,9 @@ def read_channel(folder=CHANNEL_DIR):
+     keys = read_keys(os.path.join(folder, 'keys'))
+     if not keys:
+         return None
+-    return Channel(url, name, keys, int(serial_text))
++    # (a root key that is a release key too is no root key: a policy could not tell the two apart)
++    roots = {k: v for k, v in read_keys(os.path.join(folder, ROOTS_FOLDER)).items() if k not in keys}
++    return Channel(url, name, keys, int(serial_text), roots)
+ 
+ 
+ def _object(pairs):
+@@ -368,13 +478,26 @@ def fields(obj, names, optional=frozenset(), what='the manifest'):
+         raise ValueError(f'{what} lacks {sorted(missing)}')
+ 
+ 
+-def verify(manifest, signature, keys):
+-    '''Raises ChannelError unless signature is a signature of manifest by one of keys.'''
+-    if len(manifest) > MANIFEST_MAX or len(signature) > SIGNATURE_MAX:
+-        raise Untrusted('a manifest or a signature larger than any that the channel sends')
++def _ed25519(raw, message, value):
++    '''Whether value is an Ed25519 signature (RFC 8032) of message by the public key raw.'''
++    # (pycryptodome, which the image carries; imported here, so that an image without a channel never
++    # needs it)
++    from Crypto.Signature import eddsa
++    try:
++        eddsa.new(eddsa.import_public_key(raw), 'rfc8032').verify(message, value)
++    except ValueError:
++        return False
++    return True
++
++
++def _verify_one(data, signature, keys, prefix, signature_format, limit, what):
++    '''Raises Untrusted unless signature, a signature file of signature_format, is a signature of prefix + data by one of
++    keys (what: what data is, for the log).'''
++    if len(data) > limit or len(signature) > SIGNATURE_MAX:
++        raise Untrusted(f'a {what} or a signature larger than any that the channel sends')
+     try:
+         sig = strict_json(signature)
+-        if not isinstance(sig, dict) or sig.get('format') != SIGNATURE_FORMAT:
++        if not isinstance(sig, dict) or sig.get('format') != signature_format:
+             raise ValueError('format')
+         fields(sig, SIGNATURE_FIELDS, what='the signature file')
+         name, value = sig['key'], base64.b64decode(sig['signature'], validate=True)
+@@ -385,13 +508,13 @@ def verify(manifest, signature, keys):
+     raw = keys.get(name)
+     if raw is None:
+         raise Untrusted(f'signed by key {name!r}, which this image does not trust')
+-    # (pycryptodome, which the image carries; imported here, so that an image without a channel never
+-    # needs it)
+-    from Crypto.Signature import eddsa
+-    try:
+-        eddsa.new(eddsa.import_public_key(raw), 'rfc8032').verify(SIGNED_PREFIX + manifest, value)
+-    except ValueError:
+-        raise Untrusted('the signature does not match the manifest') from None
++    if not _ed25519(raw, prefix + data, value):
++        raise Untrusted(f'the signature does not match the {what}')
++
++
++def verify(manifest, signature, keys):
++    '''Raises ChannelError unless signature is a signature of manifest by one of keys.'''
++    _verify_one(manifest, signature, keys, SIGNED_PREFIX, SIGNATURE_FORMAT, MANIFEST_MAX, 'manifest')
+ 
+ 
+ def parse_time(text):
+@@ -447,13 +570,14 @@ def parse(manifest, channel, arch):
+     return m
+ 
+ 
+-def decide(manifest, signature, channel, arch, now, clock_set, stored_serial):
+-    '''What a signed manifest gives: (manifest, OFFER, CURRENT or REINSTALL). OFFER: its release is newer
++def decide(manifest, signature, channel, arch, now, clock_set, stored_serial, trust=None):
++    '''What a signed manifest gives: (manifest, OFFER, CURRENT, REINSTALL or WITHDRAWN). OFFER: its release is newer
+     than this image and can be installed over it; CURRENT: nothing newer (never an older release, nor this
+     one again); REINSTALL: newer, but this image is older than the oldest release that it can be installed
+-    over. The signature is checked first, and the manifest only read when it holds. Raises ChannelError
++    over; WITHDRAWN: newer, but the policy of trust has withdrawn it (withdrawn()). The signature is checked first, by
++    the keys of trust (Trust; None: those of the image), and the manifest only read when it holds. Raises ChannelError
+     (NotYet without a clock set over the network).'''
+-    verify(manifest, signature, channel.keys)
++    verify(manifest, signature, channel.keys if trust is None else trust.keys)
+     m = parse(manifest, channel.name, arch)
+     if m['serial'] < stored_serial:
+         raise Untrusted(f'manifest {m["serial"]} is older than manifest {stored_serial}, taken before')
+@@ -465,6 +589,8 @@ def decide(manifest, signature, channel, arch, now, clock_set, stored_serial):
+     r = m['release']
+     if r['serial'] <= channel.release_serial:
+         return m, CURRENT
++    if trust is not None and withdrawn(trust, r['serial']):
++        return m, WITHDRAWN
+     if channel.release_serial < r['min_serial']:
+         return m, REINSTALL
+     return m, OFFER
+@@ -501,6 +627,423 @@ def remember(path, channel_name, serial):
+     os.replace(part, path)
+ 
+ 
++def _trust_dir(trust_dir=None):
++    '''TRUST_DIR (or trust_dir), made when it is not there, for its owner only.'''
++    folder = trust_dir or TRUST_DIR
++    os.makedirs(folder, mode=0o700, exist_ok=True)
++    os.chmod(folder, 0o700)
++    return folder
++
++
++def taken_serial(path, channel_name, trust_dir=None):
++    '''The highest manifest serial taken from the channel: the higher of path (STATE_DIR's state.json) and TRUST_DIR's,
++    which no restore of a backup takes back. 0 when there is none.'''
++    return max(stored_serial(path, channel_name),
++               stored_serial(os.path.join(trust_dir or TRUST_DIR, KEPT_MANIFEST_NAME), channel_name))
++
++
++def keep_serial(path, channel_name, serial, trust_dir=None):
++    '''Keeps serial as the highest manifest serial taken, in path and in TRUST_DIR (never lowers either).'''
++    remember(os.path.join(_trust_dir(trust_dir), KEPT_MANIFEST_NAME), channel_name, serial)
++    remember(path, channel_name, serial)
++
++
++def _read_small(path, limit):
++    '''The bytes of the regular file path, of at most limit. A link, or anything but a regular file, is not read.
++    Raises OSError (FileNotFoundError: there is none) or ValueError.'''
++    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++    with os.fdopen(fd, 'rb') as f:
++        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
++            raise ValueError(f'{path} is not a regular file')
++        data = f.read(limit + 1)
++    if len(data) > limit:
++        raise ValueError(f'{path} is larger than it may be')
++    return data
++
++
++class Policy:
++    '''A policy of the root keys (parse_policy): its serial, its root keys and its release keys ({key_id(): raw}), its
++    floor, the release serials that it revokes, and its bytes and its signature file, as they were checked.'''
++
++    def __init__(self, serial, roots, keys, floor, revoked, data, signature):
++        self.serial, self.roots, self.keys = serial, roots, keys
++        self.floor, self.revoked = floor, revoked
++        self.data, self.signature = data, signature
++
++
++def _key_list(value, low, high, what):
++    '''{key_id(): raw} of a list of low to high Ed25519 keys in base64, none of them twice. Raises ValueError.'''
++    if not isinstance(value, list) or not low <= len(value) <= high:
++        raise ValueError(f'{what}: from {low} to {high} keys')
++    keys = {}
++    for text in value:
++        if not isinstance(text, str) or len(text) != 44:
++            raise ValueError(f'{what}: not an Ed25519 key')
++        raw = base64.b64decode(text, validate=True)
++        if len(raw) != 32:
++            raise ValueError(f'{what}: not an Ed25519 key')
++        if key_id(raw) in keys:
++            raise ValueError(f'{what}: a key twice')
++        keys[key_id(raw)] = raw
++    return keys
++
++
++def parse_policy(data, signature=b''):
++    '''The Policy of data: exactly the fields of its format, 1 to 4 root keys and 1 to 8 release keys, none of them twice
++    nor in both lists, a floor and the revoked release serials, none twice. Its signatures are not looked at here
++    (accept_policy). Raises Untrusted.'''
++    if len(data) > POLICY_MAX:
++        raise Untrusted('a policy larger than any that the channel sends')
++    try:
++        p = strict_json(data)
++        if not isinstance(p, dict) or p.get('format') != POLICY_FORMAT:
++            raise ValueError('not a policy of this format')
++        fields(p, POLICY_FIELDS, what='the policy')
++        if not whole(p['serial'], 1, 2 ** 53):
++            raise ValueError('serial')
++        parse_time(p['issued'])
++        roots = _key_list(p['root_keys'], 1, 4, 'root_keys')
++        keys = _key_list(p['release_keys'], 1, 8, 'release_keys')
++        if set(roots) & set(keys):
++            raise ValueError('a key that is a root key and a release key')
++        if not whole(p['floor'], 0, 2 ** 53):
++            raise ValueError('floor')
++        revoked = p['revoked']
++        if (not isinstance(revoked, list) or len(revoked) > REVOKED_MAX
++                or not all(whole(s, 1, 2 ** 53) for s in revoked) or len(set(revoked)) != len(revoked)):
++            raise ValueError('revoked')
++    except (ValueError, UnicodeDecodeError, OverflowError) as e:
++        raise Untrusted(f'the policy is not a valid one: {e}') from None
++    return Policy(p['serial'], roots, keys, p['floor'], frozenset(revoked), data, signature)
++
++
++def policy_signers(data, signature, keys):
++    '''The key_id()s of those of keys that sign data in the signature file signature (a list of signatures, one per
++    key, over POLICY_PREFIX and data); a signature by a key that keys does not hold is not looked at. Raises Untrusted
++    when the signature file is not one.'''
++    if len(data) > POLICY_MAX or len(signature) > SIGNATURE_MAX:
++        raise Untrusted('a policy or a signature file larger than any that the channel sends')
++    try:
++        s = strict_json(signature)
++        if not isinstance(s, dict) or s.get('format') != POLICY_SIGNATURE_FORMAT:
++            raise ValueError('format')
++        fields(s, POLICY_SIGNATURE_FIELDS, what='the signature file')
++        listed = s['signatures']
++        if not isinstance(listed, list) or not 1 <= len(listed) <= 8:
++            raise ValueError('from 1 to 8 signatures')
++        pairs = {}
++        for e in listed:
++            fields(e, SIGNATURE_ENTRY_FIELDS, what='a signature')
++            value = base64.b64decode(e['signature'], validate=True)
++            if not isinstance(e['key'], str) or len(value) != 64 or e['key'] in pairs:
++                raise ValueError('a signature')
++            pairs[e['key']] = value
++    except (ValueError, TypeError, UnicodeDecodeError) as e:
++        raise Untrusted(f'the signature file of the policy is not one: {e}') from None
++    return {k for k, v in pairs.items() if k in keys and _ed25519(keys[k], POLICY_PREFIX + data, v)}
++
++
++def accept_policy(data, signature, channel, stored=None):
++    '''The Policy of data, when this system takes it: signed by a root key that this system trusts (those of stored, the
++    policy taken before, or without one, those of the image), and then by one of its own root keys (a new root key is
++    taken only from a policy that an old one signs); with a serial higher than stored's (or the same, and the same
++    bytes: then stored itself is returned); and with neither a lower floor nor a revocation taken back. Raises
++    Untrusted.'''
++    trusted = stored.roots if stored is not None else channel.roots
++    if not trusted:
++        raise Untrusted('this system trusts no root key: no policy can be taken')
++    # (the signature first: the policy is read only once a key that this system trusts signs it)
++    if not policy_signers(data, signature, trusted):
++        raise Untrusted('the policy is not signed by a root key that this system trusts')
++    p = parse_policy(data, signature)
++    if not policy_signers(data, signature, p.roots):
++        raise Untrusted('the policy is not signed by one of its own root keys')
++    if stored is not None:
++        if p.serial < stored.serial:
++            raise Untrusted(f'policy {p.serial} is older than policy {stored.serial}, taken before')
++        if p.serial == stored.serial:
++            if data != stored.data:
++                raise Untrusted(f'another policy with the serial {p.serial} of the policy taken before')
++            return stored
++        if p.floor < stored.floor:
++            raise Untrusted(f'the policy lowers the floor ({stored.floor} to {p.floor})')
++        if not stored.revoked <= p.revoked:
++            raise Untrusted(f'the policy takes back revoked releases {sorted(stored.revoked - p.revoked)}')
++    return p
++
++
++def stored_policy(trust_dir=None):
++    '''The policy taken before (keep_policy), checked again: of its format, and signed by one of its own root keys. None
++    when there is none. Raises ChannelError when there is one that is not that (damaged).'''
++    path = os.path.join(trust_dir or TRUST_DIR, KEPT_POLICY_NAME)
++    try:
++        kept = strict_json(_read_small(path, 2 * (POLICY_MAX + SIGNATURE_MAX)))
++        fields(kept, KEPT_FIELDS, what='the policy kept')
++        if kept['format'] != KEPT_FORMAT or not isinstance(kept['data'], str) or not isinstance(kept['signature'], str):
++            raise ValueError('not a policy kept by this client')
++        data = base64.b64decode(kept['data'], validate=True)
++        signature = base64.b64decode(kept['signature'], validate=True)
++    except FileNotFoundError:
++        return None
++    except (OSError, ValueError, UnicodeDecodeError) as e:
++        raise ChannelError(f'the policy kept in {path} cannot be read: {e}') from None
++    try:
++        p = parse_policy(data, signature)
++        if not policy_signers(data, signature, p.roots):
++            raise Untrusted('it is not signed by one of its own root keys')
++    except Untrusted as e:
++        raise ChannelError(f'the policy kept in {path} is not one: {e}') from None
++    return p
++
++
++def keep_policy(policy, trust_dir=None):
++    '''Keeps policy (its bytes and its signature file, as they were checked) as the policy taken, in TRUST_DIR.'''
++    path = os.path.join(_trust_dir(trust_dir), KEPT_POLICY_NAME)
++    _write(path, json.dumps({'format': KEPT_FORMAT, 'data': base64.b64encode(policy.data).decode(),
++                             'signature': base64.b64encode(policy.signature).decode()}).encode())
++
++
++class Trust:
++    '''What this system trusts of the channel: the keys that may sign what a release publishes, the floor and the revoked
++    release serials, and the Policy that says so (None: the keys of the image, no floor). note: why a policy kept was
++    not taken (the log says it), or None.'''
++
++    def __init__(self, keys, floor=0, revoked=frozenset(), policy=None, note=None):
++        self.keys, self.floor, self.revoked, self.policy, self.note = keys, floor, revoked, policy, note
++
++    def roots(self, channel):
++        '''The root keys that this system trusts: the policy's, or the image's.'''
++        return self.policy.roots if self.policy is not None else channel.roots
++
++
++def trust(channel, trust_dir=None):
++    '''The Trust of this system in channel: that of the policy taken (stored_policy) when the image has root keys, else
++    the keys of the image. A policy kept that is damaged is not taken (the image's root keys are trusted again until a
++    policy is taken), and note says why.'''
++    if not channel.roots:
++        return Trust(channel.keys)
++    try:
++        p = stored_policy(trust_dir)
++    except ChannelError as e:
++        return Trust(channel.keys, note=str(e))
++    if p is None:
++        return Trust(channel.keys)
++    return Trust(p.keys, p.floor, p.revoked, p)
++
++
++def withdrawn(trust, serial):
++    '''Whether the release of serial has been withdrawn by the policy of trust: below its floor, or revoked.'''
++    return serial < trust.floor or serial in trust.revoked
++
++
++def update_policy(channel, trust_dir=None, timeout=30, context=None):
++    '''Looks for a newer policy next to the manifest of the channel (POLICY_NAME and its signatures), and keeps it when
++    this system takes it (accept_policy). Returns (the Trust of this system, what happened, for the log, or None when
++    nothing changed). Never raises ChannelError: a policy that cannot be had or taken leaves the trust as it was (and
++    whatever stopped it, stops the manifest too).'''
++    t = trust(channel, trust_dir)
++    if not channel.roots:
++        return t, None
++    url = urllib.parse.urljoin(channel.url, POLICY_NAME)
++    try:
++        data = fetch(url, POLICY_MAX, timeout, context)
++        signature = fetch(url + '.sig', SIGNATURE_MAX, timeout, context)
++        p = accept_policy(data, signature, channel, t.policy)
++    except Missing:
++        return t, 'the channel has no policy of the root keys (none published)'
++    except ChannelError as e:
++        return t, f'the policy of the root keys was not taken: {e}'
++    if p is t.policy:
++        return t, None
++    try:
++        keep_policy(p, trust_dir)
++    except OSError as e:
++        return t, f'policy {p.serial} of the root keys cannot be kept: {e}'
++    new = trust(channel, trust_dir)
++    return new, (f'policy {p.serial} of the root keys taken: {len(p.keys)} release keys, floor {p.floor}, '
++                 f'{len(p.revoked)} releases revoked')
++
++
++def _check_file(f, name, limit, what):
++    '''Raises ValueError unless f is the file of a release: a name that name matches, an https address, a size of 1 to
++    limit bytes and a SHA-256.'''
++    fields(f, FILE_FIELDS, what=what)
++    if not isinstance(f.get('name'), str) or not name.fullmatch(f['name']):
++        raise ValueError(f'{what}: name')
++    if not https_url(f.get('url')):
++        raise ValueError(f'{what}: address')
++    if not whole(f.get('size'), 1, limit):
++        raise ValueError(f'{what}: size')
++    if not isinstance(f.get('sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', f['sha256']):
++        raise ValueError(f'{what}: SHA-256')
++
++
++def parse_releases(data, channel_name):
++    '''The list of releases of data, whose signature has been checked: exactly the fields of its format, of channel_name,
++    1 to RELEASES_COUNT releases, none twice (its serial and architecture, or the name of its file). Raises Untrusted.'''
++    if len(data) > RELEASES_MAX:
++        raise Untrusted('a list of releases larger than any that the channel sends')
++    try:
++        c = strict_json(data)
++        if not isinstance(c, dict) or c.get('format') != RELEASES_FORMAT:
++            raise ValueError('not a list of releases of this format')
++        fields(c, RELEASES_FIELDS, what='the list of releases')
++        if c['channel'] != channel_name:
++            raise ValueError(f'for channel {c["channel"]!r}, not {channel_name!r}')
++        if not whole(c['serial'], 1, 2 ** 53):
++            raise ValueError('serial')
++        parse_time(c['issued'])
++        listed = c['releases']
++        if not isinstance(listed, list) or not 1 <= len(listed) <= RELEASES_COUNT:
++            raise ValueError(f'from 1 to {RELEASES_COUNT} releases')
++        seen, names = set(), set()
++        for r in listed:
++            fields(r, ENTRY_FIELDS, ENTRY_OPTIONAL, 'a release of the list')
++            version, arch = r['version'], r['arch']
++            if not isinstance(version, str) or not 0 < len(version) <= 64 or not version.isprintable():
++                raise ValueError('version')
++            if not isinstance(arch, str) or not 0 < len(arch) <= 64 or not arch.isprintable():
++                raise ValueError(f'arch of {version}')
++            if not whole(r['serial'], 1, 2 ** 53):
++                raise ValueError(f'serial of {version}')
++            if not whole(r['min_serial'], 1, r['serial']):
++                raise ValueError(f'min_serial of {version} (a whole number, at most the serial of the release)')
++            if 'notes' in r and not https_url(r['notes']):
++                raise ValueError(f'notes of {version}')
++            _check_file(r['file'], FILE_NAME, FILE_MAX, f'the file of {version}')
++            _check_file(r['image'], IMAGE_NAME, IMAGE_MAX, f'the image of {version}')
++            if (r['serial'], arch) in seen or r['file']['name'] in names or r['image']['name'] in names:
++                raise ValueError(f'release {version} twice')
++            seen.add((r['serial'], arch))
++            names.update((r['file']['name'], r['image']['name']))
++    except (ValueError, UnicodeDecodeError, OverflowError) as e:
++        raise Untrusted(f'the list of releases is not a valid one: {e}') from None
++    return c
++
++
++def verify_releases(data, signature, keys):
++    '''Raises ChannelError unless signature is a signature of the list of releases data by one of keys.'''
++    _verify_one(data, signature, keys, RELEASES_PREFIX, RELEASES_SIGNATURE_FORMAT, RELEASES_MAX, 'list of releases')
++
++
++def fetch_releases(channel, trust, trust_dir=None, timeout=30, context=None):
++    '''The list of releases of the channel, next to its manifest (RELEASES_NAME and its signature): signed by a key of
++    trust, of the channel, and not older than the newest taken before (its serial, kept in TRUST_DIR). Returns (the list,
++    its bytes, its signature file). Raises ChannelError (Missing: none published).'''
++    url = urllib.parse.urljoin(channel.url, RELEASES_NAME)
++    data = fetch(url, RELEASES_MAX, timeout, context)
++    signature = fetch(url + '.sig', SIGNATURE_MAX, timeout, context)
++    verify_releases(data, signature, trust.keys)
++    c = parse_releases(data, channel.name)
++    path = os.path.join(trust_dir or TRUST_DIR, KEPT_RELEASES_NAME)
++    taken = stored_serial(path, channel.name)
++    if c['serial'] < taken:
++        raise Untrusted(f'list of releases {c["serial"]} is older than list {taken}, taken before')
++    try:
++        remember(os.path.join(_trust_dir(trust_dir), KEPT_RELEASES_NAME), channel.name, c['serial'])
++    except OSError:
++        pass
++    return c, data, signature
++
++
++def choices(catalog, channel, arch, trust):
++    '''The releases of catalog that this system may be given, newest first: of its architecture and not withdrawn, each
++    with what it is to this system: OFFER (newer, and it can be installed over it), REINSTALL (newer, and it cannot),
++    CURRENT (the one that runs) or OLDER (going back).'''
++    out = []
++    for r in catalog['releases']:
++        if r['arch'] != arch or withdrawn(trust, r['serial']):
++            continue
++        if r['serial'] == channel.release_serial:
++            kind = CURRENT
++        elif r['serial'] < channel.release_serial:
++            kind = OLDER
++        elif channel.release_serial < r['min_serial']:
++            kind = REINSTALL
++        else:
++            kind = OFFER
++        out.append((r, kind))
++    return sorted(out, key=lambda pair: -pair[0]['serial'])
++
++
++def consent_rollback(entry, trust_dir=None):
++    '''Keeps the yes of the person at the screen to going back to the release entry (of the list of releases): the init
++    installs that file, those bytes, once (check_kept).'''
++    f = entry['file']
++    _write(os.path.join(_trust_dir(trust_dir), ROLLBACK_NAME),
++           (json.dumps({'format': ROLLBACK_FORMAT, 'serial': entry['serial'], 'name': f['name'],
++                        'sha256': f['sha256']}) + '\n').encode())
++
++
++def read_rollback(path):
++    '''The consent in path (consent_rollback). Raises OSError (none) or ValueError (not one).'''
++    c = strict_json(_read_small(path, APPROVAL_MAX))
++    fields(c, ROLLBACK_FIELDS, what='the consent')
++    if (c['format'] != ROLLBACK_FORMAT or not whole(c['serial'], 1, 2 ** 53) or not isinstance(c['name'], str)
++            or not FILE_NAME.fullmatch(c['name']) or not isinstance(c['sha256'], str)
++            or not re.fullmatch(r'[0-9a-f]{64}', c['sha256'])):
++        raise ValueError('not a consent of this format')
++    return c
++
++
++def forget_rollback(trust_dir=None, unless=None):
++    '''Removes the consent to going back, unless it is for the file named unless (a link is removed, never what it points
++    to).'''
++    path = os.path.join(trust_dir or TRUST_DIR, ROLLBACK_NAME)
++    if unless is not None:
++        try:
++            if read_rollback(path)['name'] == unless:
++                return
++        except (OSError, ValueError, UnicodeDecodeError):
++            pass
++    try:
++        os.remove(path)
++    except OSError:
++        pass
++
++
++def _held(trust_dir=None):
++    '''The release serial of the hold (hold()), or 0.'''
++    try:
++        h = strict_json(_read_small(os.path.join(trust_dir or TRUST_DIR, HOLD_NAME), APPROVAL_MAX))
++        fields(h, frozenset(('format', 'serial')), what='the hold')
++        if h['format'] != HOLD_FORMAT or not whole(h['serial'], 1, 2 ** 53):
++            raise ValueError('not a hold of this format')
++    except (OSError, ValueError, UnicodeDecodeError):
++        return 0
++    return h['serial']
++
++
++def hold(serial, trust_dir=None):
++    '''Keeps that this system went back from release serial: automatic updates leave it, and older ones, alone (held()).
++    A hold of a newer release, kept before, stays.'''
++    _write(os.path.join(_trust_dir(trust_dir), HOLD_NAME),
++           (json.dumps({'format': HOLD_FORMAT, 'serial': max(serial, _held(trust_dir))}) + '\n').encode())
++
++
++def held(serial, trust_dir=None):
++    '''Whether automatic updates leave release serial alone: this system went back from it, or from a newer one.'''
++    return serial <= _held(trust_dir)
++
++
++def forget_hold(trust_dir=None):
++    '''Removes the hold (a release chosen on the screen: automatic updates are as before).'''
++    try:
++        os.remove(os.path.join(trust_dir or TRUST_DIR, HOLD_NAME))
++    except OSError:
++        pass
++
++
++def _consented(path, entry):
++    '''Whether the consent in path is for entry: its serial, and the name and SHA-256 of its file.'''
++    try:
++        c = read_rollback(path)
++    except (OSError, ValueError, UnicodeDecodeError):
++        return False
++    f = entry['file']
++    return (c['serial'], c['name'], c['sha256']) == (entry['serial'], f['name'], f['sha256'])
++
++
+ class _Redirects(urllib.request.HTTPRedirectHandler):
+     '''Follows a redirect only as redirect_allowed() says, and at most MAX_REDIRECTS times in a row.'''
+     max_redirections = MAX_REDIRECTS
+@@ -679,9 +1222,24 @@ def keep_proof(final_folder, manifest, signature):
+     '''Writes the signed manifest and its signature (the bytes that were checked) next to the file of its release in
+     final_folder, as PROOF_NAMES: the init of a system that starts with Secure Boot installs an update, and signs it
+     with the key of the computer, only when they prove it (check_kept). Each is written next to its place and
+-    renamed into it.'''
++    renamed into it. A list of releases kept there before (keep_releases_proof) is removed: one proof, of one file.'''
++    _keep_pair(final_folder, PROOF_NAMES, (manifest, signature), RELEASES_PROOF_NAMES)
++
++
++def keep_releases_proof(final_folder, data, signature):
++    '''Writes the signed list of releases and its signature (the bytes that were checked) next to the file of a release
++    chosen from it, in final_folder, as RELEASES_PROOF_NAMES (check_kept), and removes a manifest kept there before.'''
++    _keep_pair(final_folder, RELEASES_PROOF_NAMES, (data, signature), PROOF_NAMES)
++
++
++def _keep_pair(final_folder, names, pair, others):
+     os.makedirs(final_folder, exist_ok=True)
+-    for name, data in zip(PROOF_NAMES, (manifest, signature)):
++    for name in others:
++        try:
++            os.remove(os.path.join(final_folder, name))
++        except FileNotFoundError:
++            pass
++    for name, data in zip(names, pair):
+         path = os.path.join(final_folder, name)
+         part = f'{path}.part'
+         try:
+@@ -708,15 +1266,56 @@ def distro_arch(os_release='/etc/os-release'):
+     return None
+ 
+ 
+-def check_kept(folder, tar, channel_dir=None, os_release='/etc/os-release', same=False):
++def proven(folder, name, channel, arch, trust):
++    '''The release whose file is name, as a signed proof kept in folder says, by a key of trust (Trust), of the channel
++    and of arch: the manifest (keep_proof), or the list of releases (keep_releases_proof). Returns (the release, MANIFEST
++    or RELEASES). Raises ChannelError when neither proves it.'''
++    why, found = [], 0
++    for names, limit, how in ((PROOF_NAMES, MANIFEST_MAX, MANIFEST), (RELEASES_PROOF_NAMES, RELEASES_MAX, RELEASES)):
++        try:
++            data = _read_small(os.path.join(folder, names[0]), limit)
++            signature = _read_small(os.path.join(folder, names[1]), SIGNATURE_MAX)
++        except FileNotFoundError as e:
++            if os.path.lexists(os.path.join(folder, names[0])):
++                found += 1
++                why.append(f'{names[1]}: {e.strerror}')
++            continue
++        except (OSError, ValueError) as e:
++            found += 1
++            why.append(f'{names[0]}: {e}')
++            continue
++        found += 1
++        try:
++            if how == MANIFEST:
++                verify(data, signature, trust.keys)
++                r = parse(data, channel.name, arch)['release']
++                if r['file']['name'] == name:
++                    return r, how
++                why.append(f'the update is {name}, the signed manifest is for {r["file"]["name"]}')
++                continue
++            verify_releases(data, signature, trust.keys)
++            for r in parse_releases(data, channel.name)['releases']:
++                if r['arch'] == arch and r['file']['name'] == name:
++                    return r, how
++            why.append(f'the signed list of releases has no {name} for {arch}')
++        except ChannelError as e:
++            why.append(str(e))
++    if not found:
++        raise ChannelError(f'no signed manifest next to the update ({PROOF_NAMES[0]}: No such file or directory): an '
++                           'update made by hand, or one of before 1.2')
++    raise ChannelError('; '.join(why))
++
++
++def check_kept(folder, tar, channel_dir=None, os_release='/etc/os-release', same=False, trust_dir=None):
+     '''For the init of a system that starts with Secure Boot, before anything of an update is read or run and before
+     it is signed with the key of the computer: returns the version of the release when tar is the file of a release
+-    that the update channel of THIS system offers to it, as the signed manifest kept next to it in folder says
+-    (keep_proof): the signature by a key of this system, its channel and architecture, a release newer than this one
+-    that can be installed over it, and the name, size and SHA-256 of tar. Raises ChannelError otherwise. The expiry
+-    and the newest manifest taken are not looked at: the init has no clock set over the network, and the client
+-    looked at both when it downloaded the file. same: the release that runs is taken too (check_update), never an
+-    older one.'''
++    that the update channel of THIS system offers to it, as the signed proof kept next to it in folder says (proven():
++    the manifest, or the list of releases): the signature by a key that this system trusts (trust()), its channel and
++    architecture, a release that has not been withdrawn (withdrawn()), newer than this one and that can be installed over
++    it, and the name, size and SHA-256 of tar. An older release only from the list of releases, and only with the
++    consent of the person at the screen (TRUST_DIR/ROLLBACK_NAME, for that file). Raises ChannelError otherwise. The
++    expiry and the newest manifest taken are not looked at: the init has no clock set over the network, and the client
++    looked at both when it downloaded the file. same: the release that runs is taken too (check_update).'''
+     channel_dir = channel_dir or CHANNEL_DIR
+     channel = read_channel(channel_dir)
+     if channel is None:
+@@ -724,37 +1323,274 @@ def check_kept(folder, tar, channel_dir=None, os_release='/etc/os-release', same
+     arch = distro_arch(os_release)
+     if not arch:
+         raise ChannelError(f'no DISTRO_ARCH in {os_release}')
+-    data = []
+-    for name, limit in zip(PROOF_NAMES, (MANIFEST_MAX, SIGNATURE_MAX)):
+-        try:
+-            with open(os.path.join(folder, name), 'rb') as f:
+-                data.append(f.read(limit + 1))
+-        except OSError as e:
+-            raise ChannelError(f'no signed manifest next to the update ({name}: {e.strerror}): an update made by hand, '
+-                               'or one of before 1.2') from None
+-    manifest, signature = data
+-    verify(manifest, signature, channel.keys)
+-    m = parse(manifest, channel.name, arch)
+-    r, f = m['release'], m['release']['file']
+-    if r['serial'] < channel.release_serial or (r['serial'] == channel.release_serial and not same):
+-        raise ChannelError(f'release {r["version"]} ({r["serial"]}) is not newer than this system ({channel.release_serial})')
+-    if channel.release_serial < r['min_serial']:
++    t = trust(channel, trust_dir)
++    r, how = proven(folder, os.path.basename(tar), channel, arch, t)
++    f, serial, running = r['file'], r['serial'], channel.release_serial
++    if withdrawn(t, serial):
++        raise ChannelError(f'release {r["version"]} ({serial}) has been withdrawn by the update channel (its floor is '
++                           f'{t.floor}, or it is revoked)')
++    if serial < running and how == RELEASES:
++        if not _consented(os.path.join(trust_dir or TRUST_DIR, ROLLBACK_NAME), r):
++            raise ChannelError(f'release {r["version"]} ({serial}) is older than this system ({running}): going back '
++                               'needs the yes of the person at the screen, which was not given for this file')
++    elif serial < running or (serial == running and not same):
++        raise ChannelError(f'release {r["version"]} ({serial}) is not newer than this system ({running})')
++    elif serial > running and running < r['min_serial']:
+         raise ChannelError(f'release {r["version"]} cannot be installed over this system (it needs {r["min_serial"]} '
+-                           f'or newer; this is {channel.release_serial})')
+-    if os.path.basename(tar) != f['name']:
+-        raise ChannelError(f'the update is {os.path.basename(tar)}, the signed manifest is for {f["name"]}')
++                           f'or newer; this is {running})')
+     try:
+         if os.path.islink(tar):
+             raise ChannelError(f'{tar} is a link')
+-        with open(tar, 'rb') as t:
+-            whole = _whole(t, f['size'], f['sha256'])
++        with open(tar, 'rb') as fh:
++            same_bytes = _whole(fh, f['size'], f['sha256'])
+     except OSError as e:
+         raise ChannelError(f'{tar}: {e.strerror}') from None
+-    if not whole:
+-        raise ChannelError(f'{f["name"]} is not the file of the signed manifest: its size or its SHA-256 differs')
++    if not same_bytes:
++        raise ChannelError(f'{f["name"]} is not the file of the signed '
++                           f'{"manifest" if how == MANIFEST else "list of releases"}: its size or its SHA-256 differs')
+     return r['version']
+ 
+ 
++def check_incoming(new_root, folder, name, channel_dir=None, trust_dir=None, os_release='/etc/os-release'):
++    '''For the init, once the system of an update is unpacked and before anything of it is run (new_root: its channel
++    folder and its client, or what the init copied of them): (refuse, signed, problems). signed: name is a release that a
++    signed proof in folder names (proven()); problems: what keeps the new system out of the update channel of this one -
++    no channel, a release serial other than the one signed, no client, not the root keys that this system trusts (not
++    asked of a release older than this one: going back) - or a release that the channel has withdrawn. refuse: a
++    withdrawn release, or a signed update with any problem (a publication gone wrong); an update not signed by the
++    channel (approved on this system) with other problems is installed, and the init says them.'''
++    channel = read_channel(channel_dir or CHANNEL_DIR)
++    if channel is None:
++        return False, False, []
++    t = trust(channel, trust_dir)
++    arch = distro_arch(os_release)
++    r = None
++    if arch:
++        try:
++            r, _ = proven(folder, name, channel, arch, t)
++        except ChannelError:
++            r = None
++    problems, refuse = [], False
++    new = read_channel(os.path.join(new_root, CHANNEL_PATH))
++    if new is None:
++        problems.append('the system of the update has no update channel: it would not be offered updates')
++    else:
++        if r is not None and new.release_serial != r['serial']:
++            problems.append(f'the system of the update is release {new.release_serial}, and its signed proof says '
++                            f'{r["serial"]}')
++        if withdrawn(t, new.release_serial):
++            refuse = True
++            problems.append(f'release {new.release_serial} has been withdrawn by the update channel (its floor is '
++                            f'{t.floor}, or it is revoked)')
++        if new.release_serial >= channel.release_serial:
++            missing = sorted(set(t.roots(channel)) - set(new.roots))
++            if missing:
++                problems.append(f'the system of the update does not carry the root key {", ".join(missing)} of the '
++                                'update channel, which this system trusts')
++    if not any(os.path.isfile(os.path.join(new_root, c)) for c in CLIENT_FILES):
++        problems.append('the system of the update has no client of the update channel')
++    return refuse or (r is not None and bool(problems)), r is not None, problems
++
++
++def _name_version(version):
++    '''A version as a name of a file holds it.'''
++    return re.sub(r'[^A-Za-z0-9._-]+', '-', version).strip('-')[:64] or 'unknown'
++
++
++def builder_version(os_release='/etc/os-release'):
++    '''BUILDER_VERSION of os_release (the version of LibreELEC Hades, as the manifest names it), or None.'''
++    try:
++        with open(os_release, encoding='utf-8') as f:
++            for line in f.read(16384).splitlines():
++                k, _, v = line.partition('=')
++                if k.strip() == 'BUILDER_VERSION':
++                    return v.strip().strip('"') or None
++    except (OSError, UnicodeDecodeError):
++        pass
++    return None
++
++
++def _backup_entries(dirs, skip=BACKUP_SKIP, skip_file=BACKUP_SKIP_FILE):
++    '''What LibreELEC's backup (system.py, tar_add_folder) adds of dirs, in its order: each link (not what it points to),
++    mount point (alone), empty folder and file, but not BACKUP_SKIP nor the files that BACKUP_SKIP_FILE matches.
++    Returns (paths, the bytes that the tar of them takes, at most).'''
++    paths, size = [], 0
++
++    def add(folder):
++        nonlocal size
++        try:
++            items = sorted(os.listdir(folder))
++        except OSError:
++            return
++        for item in items:
++            path = os.path.join(folder, item)
++            if path in skip:
++                continue
++            try:
++                st = os.lstat(path)
++            except OSError:
++                continue
++            if stat.S_ISLNK(st.st_mode) or os.path.ismount(path):
++                paths.append(path)
++                size += 512
++            elif stat.S_ISDIR(st.st_mode):
++                try:
++                    empty = not os.listdir(path)
++                except OSError:
++                    continue
++                if empty:
++                    paths.append(path)
++                    size += 512
++                else:
++                    add(path)
++            elif not skip_file.fullmatch(path):
++                paths.append(path)
++                size += 512 + (st.st_size + 511) // 512 * 512
++
++    for d in dirs:
++        if os.path.isdir(d) and not os.path.islink(d):
++            add(d)
++    return paths, size + BACKUP_MARGIN
++
++
++def _backup_note(state_dir, what, detail):
++    try:
++        _write(os.path.join(state_dir, BACKUP_NOTE_NAME), f'{BACKUP_NOTE_FORMAT} {what} {detail}\n'.encode())
++    except OSError:
++        pass
++
++
++def backup(reserve=0, folder=None, version=None, dirs=BACKUP_DIRS, state_dir=STATE_DIR, now=None,
++           os_release='/etc/os-release'):
++    '''For the init, with Kodi stopped, just before it writes an update: a copy of the settings, as LibreELEC's backup
++    makes it (System > Backup, which System > Backup > Restore puts back: the same folders, a tar.zst of level 3, GNU
++    format, the paths without their first /), without the thumbnails nor the state of the updates (_backup_entries), in
++    folder (BACKUP_FOLDER, which no share of the network serves), named after the version that runs and the time
++    (BACKUP_NAME). Made only when the storage keeps reserve bytes free besides it (what the init needs next to write the
++    update); then the copies of this kind beyond the BACKUP_KEEP newest are removed (no other file). Returns (MADE, its
++    path), (SKIPPED, the MB missing) or (FAILED, why); what it came to is kept for the settings add-on (BACKUP_NOTE_NAME).'''
++    folder = folder or BACKUP_FOLDER
++    version = _name_version(version or builder_version(os_release) or 'unknown')
++    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(time.time() if now is None else now))
++    name = f'LibreELEC-Hades-{version}-{stamp}-before-update.tar.zst'
++    path, part = os.path.join(folder, name), os.path.join(folder, f'.{name}.part')
++    try:
++        os.makedirs(folder, mode=0o700, exist_ok=True)
++        os.chmod(folder, 0o700)
++        paths, size = _backup_entries(dirs)
++        st = os.statvfs(folder)
++        free = st.f_bavail * st.f_frsize
++        if free < size + reserve:
++            missing = mb(size + reserve - free)
++            _backup_note(state_dir, SKIPPED, missing)
++            return SKIPPED, missing
++        import tarfile
++        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
++        with os.fdopen(fd, 'wb') as out:
++            with tarfile.open(fileobj=out, mode='w:zst', level=3, format=tarfile.GNU_FORMAT) as tar:
++                for p in paths:
++                    try:
++                        tar.add(p, recursive=False)
++                    except FileNotFoundError:
++                        continue
++            out.flush()
++            os.fsync(out.fileno())
++        os.replace(part, path)
++        dfd = os.open(folder, os.O_RDONLY)
++        try:
++            os.fsync(dfd)
++        finally:
++            os.close(dfd)
++    except (OSError, ValueError, ImportError) as e:
++        try:
++            os.remove(part)
++        except OSError:
++            pass
++        _backup_note(state_dir, FAILED, str(e).replace('\n', ' ')[:200])
++        return FAILED, str(e)
++    _prune_backups(folder, name)
++    _backup_note(state_dir, MADE, name)
++    return MADE, path
++
++
++def _prune_backups(folder, newest):
++    '''Removes the copies of this kind in folder (BACKUP_NAME, regular files) beyond newest and the BACKUP_KEEP - 1 newest
++    others (by the time in their names), and what a cut copy left (.<name>.part). Nothing else.'''
++    try:
++        names = os.listdir(folder)
++    except OSError:
++        return
++    others = []
++    for n in names:
++        p = os.path.join(folder, n)
++        if n.startswith('.') and n.endswith('.part') and BACKUP_NAME.fullmatch(n[1:-5]) and n[1:-5] != newest:
++            try:
++                os.remove(p)
++            except OSError:
++                pass
++            continue
++        m = BACKUP_NAME.fullmatch(n)
++        if m and n != newest:
++            try:
++                if stat.S_ISREG(os.lstat(p).st_mode):
++                    others.append((m[2], n))
++            except OSError:
++                pass
++    for _, n in sorted(others, reverse=True)[BACKUP_KEEP - 1:]:
++        try:
++            os.remove(os.path.join(folder, n))
++        except OSError:
++            pass
++
++
++def backups(folder=None):
++    '''The copies kept before updates (backup()), newest first: (path, version in the name, time of the name).'''
++    folder = folder or BACKUP_FOLDER
++    out = []
++    try:
++        names = os.listdir(folder)
++    except OSError:
++        return out
++    for n in names:
++        m = BACKUP_NAME.fullmatch(n)
++        p = os.path.join(folder, n)
++        try:
++            if m and stat.S_ISREG(os.lstat(p).st_mode):
++                out.append((m[2], p, m[1]))
++        except OSError:
++            continue
++    return [(p, v, s) for s, p, v in sorted(out, reverse=True)]
++
++
++def backup_for(version, folder=None):
++    '''The newest copy kept when this system left version (its name names it), or None.'''
++    want = _name_version(version)
++    for path, v, _ in backups(folder):
++        if v == want:
++            return path
++    return None
++
++
++def last_backup(path):
++    '''What the last copy of the settings before an update came to (BACKUP_NOTE_NAME), as (MADE, SKIPPED or FAILED,
++    detail): taken once, as path is removed. None when there is none, or it is not one.'''
++    try:
++        data = _read_small(path, 1024)
++    except (OSError, ValueError):
++        data = None
++    try:
++        os.remove(path)
++    except OSError:
++        pass
++    if data is None:
++        return None
++    try:
++        m = re.fullmatch(BACKUP_NOTE_FORMAT + r' (made|skipped|failed) ([ -~]{1,256})\n?', data.decode('ascii'))
++    except UnicodeDecodeError:
++        return None
++    return (m[1], m[2]) if m else None
++
++
+ def _whole(f, size, sha256):
+     '''Whether what f reads from its start, to its end, is size bytes with that SHA-256.'''
+     digest, n = hashlib.sha256(), 0
+@@ -860,6 +1696,21 @@ def set_manual_choice(path, any_update):
+     _write(path, f'{MANUAL_ANY if any_update else "ask"}\n'.encode())
+ 
+ 
++def backup_choice(path):
++    '''False when the choice in path (BACKUP_CHOICE_NAME) is "no": no copy of the settings before an update; True
++    otherwise (also when there is no choice, or it cannot be read).'''
++    try:
++        with open(path, encoding='ascii') as f:
++            return f.read(64).strip() != 'no'
++    except (OSError, UnicodeDecodeError):
++        return True
++
++
++def set_backup_choice(path, on):
++    '''Keeps the choice in path, where the init reads it: "yes" or "no".'''
++    _write(path, f'{"yes" if on else "no"}\n'.encode())
++
++
+ def last_result(path):
+     '''What the last update that the init tried came to, when it was not installed (RESULT_NAME, written by the init's
+     hades_update_result), as (reason, MB, the line that the init said): taken once, as path is removed. None when there
+@@ -900,7 +1751,7 @@ def secure_boot(flash='/flash'):
+     return all(os.path.isfile(os.path.join(flash, f)) for f in SECURE_BOOT_FILES)
+ 
+ 
+-def check_update(folder, paths, approval, channel_dir=None, os_release='/etc/os-release'):
++def check_update(folder, paths, approval, channel_dir=None, os_release='/etc/os-release', trust_dir=None):
+     '''For the init of a system without Secure Boot, before anything of an update is read or run: (SIGNED, its version)
+     when paths is the .tar of a release that the update channel of this system offers to it, with its signed manifest
+     next to it (check_kept), or of the release that runs (the same signed bytes put back to repair it are no step back:
+@@ -911,7 +1762,7 @@ def check_update(folder, paths, approval, channel_dir=None, os_release='/etc/os-
+         raise ChannelError('no update')
+     if len(paths) == 1 and paths[0].endswith('.tar'):
+         try:
+-            return SIGNED, check_kept(folder, paths[0], channel_dir, os_release, same=True)
++            return SIGNED, check_kept(folder, paths[0], channel_dir, os_release, same=True, trust_dir=trust_dir)
+         except ChannelError as e:
+             why = str(e)
+     else:
+@@ -1212,7 +2063,30 @@ def _download(release_file, folder, final_folder, progress, cancelled, timeout,
+ def main(argv):
+     '''For the init (exit 0 only when it holds, and the last line says why):
+       hades_update.py check-kept <update folder> <.tar>: check_kept (a system with Secure Boot);
+-      hades_update.py check-update <update folder> <approval> <file>...: check_update (a system without it).'''
++      hades_update.py check-update <update folder> <approval> <file>...: check_update (a system without it);
++      hades_update.py check-incoming <new root> <update folder> <name>: check_incoming (exit 1: refused; each problem
++        of an update that is installed anyway is a line "hades_update: warning: ...");
++      hades_update.py backup <reserve bytes>: backup() (exit 0: made, 2: skipped, no room; 1: failed).'''
++    if len(argv) == 5 and argv[1] == 'check-incoming':
++        refuse, signed, problems = check_incoming(argv[2], argv[3], argv[4])
++        for p in problems:
++            print(f'hades_update: {"problem" if refuse else "warning"}: {p}')
++        if refuse:
++            print(f'hades_update: not installed: {problems[-1] if len(problems) == 1 else "; ".join(problems)}')
++            return 1
++        print('hades_update: the system of the update keeps the update channel' if not problems else
++              'hades_update: installed anyway: it was approved on this system, not signed by its update channel')
++        return 0
++    if len(argv) == 3 and argv[1] == 'backup' and argv[2].isdigit():
++        what, detail = backup(int(argv[2]))
++        if what == MADE:
++            print(f'hades_update: a copy of the settings is kept in {detail}')
++            return 0
++        if what == SKIPPED:
++            print(f'hades_update: no copy of the settings: the storage needs {detail} MB more free space for it')
++            return 2
++        print(f'hades_update: no copy of the settings: {detail}')
++        return 1
+     if len(argv) >= 5 and argv[1] == 'check-update':
+         try:
+             how, version = check_update(argv[2], argv[4:], argv[3])
+@@ -1228,7 +2102,8 @@ def main(argv):
+         return 0
+     if len(argv) != 4 or argv[1] != 'check-kept':
+         print('usage: hades_update.py check-kept <update folder> <.tar> | '
+-              'check-update <update folder> <approval> <file>...')
++              'check-update <update folder> <approval> <file>... | '
++              'check-incoming <new root> <update folder> <name> | backup <reserve bytes>')
+         return 2
+     try:
+         version = check_kept(argv[2], argv[3])
+-- 
+2.53.0
+
