@@ -241,9 +241,17 @@
 #             the recipe built for the host with each), the player's side (AudioSinkAE.cpp, DVDClock.cpp), and the
 #             mutants of the engine's fixes (mutants.py), each caught by its file of tests; and in the source, the
 #             audio thread of the video player while its stream is paused for the speed (audio/vpaudio_src_check.py)
+#   libcec    the logical address of libCEC on a kernel CEC adapter (issue #24): libCEC of the recipe (its archive
+#             and its patches, with --fuzz=0) built for the host with the toolchain's CMake, with every patch and
+#             again without libcec-9017, and a client set up as Kodi's (libcec/libcec_claim_test.cpp) on a simulated
+#             kernel adapter (libcec/fakecec.c, LD_PRELOAD: the claims, refusals and state changes of Linux 7.4) in
+#             four buses (libcec/libcec_claim_check.py): nothing else on it, address 1 held by another device, the
+#             polls of address 1 timing out, and a hot plug after which another device holds it. With every patch
+#             each one must end with libCEC on the kernel's address, every key of the TV given to the client and no
+#             message refused; without libcec-9017 the last two must fail and the first two pass
 # usage: run-kodi-host.sh all | verdict [<log>] | <stage>...      (settings: lib/regress.sh)
-# Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox), REGRESS_SOURCES
-# (libplacebo, FFmpeg, LibreELEC-settings) and REGRESS_INPUTS (inputs-kodi-host.tsv).
+# Needs REGRESS_KODI_GIT, REGRESS_LE_BUILD (googletest, swig, libdrm and GLES headers, busybox, CMake and Ninja),
+# REGRESS_SOURCES (libplacebo, FFmpeg, LibreELEC-settings, libcec) and REGRESS_INPUTS (inputs-kodi-host.tsv).
 # The windows of output/dvahead_test.cpp: one row per "last 10 s" line of DVBridge in a kodi.log: the set of logs,
 # the log, GL_RENDERER, the native output it is in, the time, "last", frames shown, kept, not shown, with GUI
 # elements, prepare avg/max, present avg/max, the longest gap, presentations over 1.5 refresh periods, frames ahead,
@@ -1674,5 +1682,74 @@ stage_devchange() {
   mutants ae-actor ae-devchange devchange-src
   mutants_clean
 }
+
+# libcec <name> <folder of the recipe's tree> <patch left out, or none>: libCEC of the recipe built for the host into
+# $RG_W/libcec/<name>/inst, and the client of the test against it
+libcec_build() {
+  local n=$1 le=$2 out=$3 d=$RG_W/libcec/$1 tc=$REGRESS_LE_BUILD/toolchain/bin p v sha arch
+  v=$(rg_pkgvar packages/devel/libcec PKG_VERSION)
+  sha=$(rg_pkgvar packages/devel/libcec PKG_SHA256)
+  arch=$(rg_source libcec "libcec-$v.tar.gz") || { echo "no libcec-$v.tar.gz in REGRESS_SOURCES"; return 1; }
+  [ "$(sha256sum < "$arch" | cut -d' ' -f1)" = "$sha" ] || { echo "$arch: not the PKG_SHA256 of the recipe"; return 1; }
+  rg_fresh "$d/src" "$d/build" "$d/inst"
+  tar -xzf "$arch" -C "$d/src" --strip-components=1 || return 1
+  for p in "$le"/packages/devel/libcec/patches/libcec-*.patch; do
+    case $(basename "$p") in "$out"-*) echo "left out: $(basename "$p")"; continue ;; esac
+    patch -d "$d/src" -p1 --fuzz=0 --no-backup-if-mismatch -s < "$p" || { echo "$(basename "$p") does not apply"; return 1; }
+  done
+  rg_log "$d/cmake.log" "$tc/cmake" -S "$d/src" -B "$d/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$tc/ninja" \
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=1 -DSKIP_PYTHON_WRAPPER=1 -DHAVE_LINUX_API=1 -DHAVE_IMX_API=0 \
+    -DHAVE_AOCEC_API=0 -DHAVE_RPI_LIB=0 -DGIT_BIN=0 -DDISABLE_CLIENT=1 -DDISABLE_BUILDINFO=1 -DDISABLE_STATIC=1 \
+    -DCMAKE_INSTALL_PREFIX="$d/inst" -DCMAKE_INSTALL_LIBDIR=lib || { rg_last "$d/cmake.log"; return 1; }
+  rg_log "$d/build.log" "$tc/ninja" -C "$d/build" -j"$RG_JOBS" install || { grep -m5 'error' "$d/build.log"; return 1; }
+  $CXX -I"$d/inst/include" "$le/tools/regress/kodi-host/libcec/libcec_claim_test.cpp" -L"$d/inst/lib" -lcec \
+    -Wl,-rpath,"$d/inst/lib" -o "$d/claim_test"
+}
+
+# libcec_run <name>: the four buses on the client of <name>, then their verdicts (libcec_claim_check.py)
+libcec_run() {
+  local n=$1 d=$RG_W/libcec s
+  for s in clean taken unclear reclaim; do
+    rm -f "$d/$n-$s".*
+    case $s in
+      clean) set -- FAKECEC_KEYS_AT=2500,4000 ;;
+      taken) set -- FAKECEC_TAKEN=1 FAKECEC_KEYS_AT=2500,4000 ;;
+      unclear) set -- FAKECEC_UNCLEAR=1 FAKECEC_KEYS_AT=2500,4000 ;;
+      reclaim) set -- FAKECEC_HPD_AT=1500 FAKECEC_HPD_TAKEN=1 FAKECEC_KEYS_AT=3000,4500 ;;
+    esac
+    env "$@" FAKECEC_LOG="$d/$n-$s.fake" LD_PRELOAD="$d/fakecec.so" timeout 60 "$d/$n/claim_test" "$d/$n-$s.cec" 6 \
+      > "$d/$n-$s.out" 2>&1 < /dev/null
+  done
+  $RG_PY "$RG_TREE_LE/tools/regress/kodi-host/libcec/libcec_claim_check.py" "$d" "$n"
+}
+
+stage_libcec() {
+  : "${REGRESS_LE_BUILD:?set REGRESS_LE_BUILD to a LibreELEC build folder}"
+  local d=$RG_W/libcec line name v rest without=0
+  RG_TREE_LE=$d/le
+  rg_le_tree "$RG_TREE_LE" packages/devel/libcec tools/regress/kodi-host/libcec || rg_fail "the libcec recipe at $REGRESS_LE_REF"
+  gcc -O1 -Wall -Wextra -shared -fPIC -o "$d/fakecec.so" "$RG_TREE_LE/tools/regress/kodi-host/libcec/fakecec.c" -ldl \
+    -lpthread || rg_fail "fakecec.c"
+  if libcec_build with "$RG_TREE_LE" none > "$d/with.txt" 2>&1; then
+    rg_item libcec.build PASSED "libCEC $(rg_pkgvar packages/devel/libcec PKG_VERSION) with $(ls "$RG_TREE_LE"/packages/devel/libcec/patches/libcec-*.patch | wc -l) patches, --fuzz=0"
+    while read -r name v rest; do
+      rg_item "libcec.claim.$name" "$v" "$rest"
+    done < <(libcec_run with)
+  else
+    rg_item libcec.build FAILED "$(tail -n 3 "$d/with.txt" | tr '\n' ' ')"
+  fi
+  if libcec_build without-9017 "$RG_TREE_LE" libcec-9017 > "$d/without.txt" 2>&1; then
+    # the rule before: the two buses that need libcec-9017 fail, the other two pass
+    line=$(libcec_run without-9017 | tr '\n' ';')
+    case "$line" in
+      "clean PASSED"*";taken PASSED"*";unclear FAILED"*";reclaim FAILED"*) v=PASSED ;;
+      *) v=FAILED ;;
+    esac
+    rg_item libcec.claim.without-9017 "$v" "$line"
+  else
+    rg_item libcec.claim.without-9017 FAILED "$(tail -n 3 "$d/without.txt" | tr '\n' ' ')"
+  fi
+}
+STAGES="$STAGES libcec"
 
 rg_main "$STAGES" "$@"

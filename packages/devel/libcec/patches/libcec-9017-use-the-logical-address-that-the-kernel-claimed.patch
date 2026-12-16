@@ -1,0 +1,360 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hades <15710513+hadesdevls@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:15:57 +0000
+Subject: [PATCH] linux: use the logical address that the kernel claimed
+
+The Linux CEC framework claims logical addresses itself:
+CEC_ADAP_S_LOG_ADDRS ignores the log_addr[] it is given
+(__cec_s_log_addrs() sets it to CEC_LOG_ADDR_INVALID) and claims the
+first free address of the type (cec_config_thread_func()). libCEC
+chooses its address before that, with polls of its own
+(CCECBusDevice::TryLogicalAddress()), and never checked which address
+the kernel took. The two can differ:
+- the kernel takes an address whose poll is neither acknowledged nor
+  refused three times as taken (cec_config_log_addr()), while libCEC
+  took such a poll as a free address. On a line where polls time out,
+  libCEC used recording device 1 and the kernel claimed recording
+  device 2;
+- the kernel claims again, from the address it held, each time the
+  physical address comes back (a hot plug). When another device took
+  that address meanwhile, the kernel takes the next one, and libCEC's
+  receive thread left that case as a TODO.
+Then every message libCEC sends from its address is refused with
+EINVAL ("initiator has unknown logical address"), and the keys of the
+TV's remote, sent to the address the kernel holds, are refused as not
+for libCEC (HandleUserControlPressed()).
+
+Seen with libCEC's own code on a simulated kernel adapter that follows
+those rules: with the polls of recording device 1 timing out, libCEC
+used address 1 while the kernel held 2, 24 messages were refused in six
+seconds (<Image View On> and <Active Source>, each sent twice, every
+second), and neither of the two keys the TV sent reached the client.
+After a hot plug in which another device took address 1, the kernel
+held 2, libCEC stayed on 1, and no key reached the client.
+
+So:
+- a poll from an address to itself, which is libCEC asking whether the
+  address is free, is judged as the kernel judges its own: up to three
+  attempts, and an address that is neither acknowledged nor refused is
+  taken;
+- after a claim, and at each state change of the adapter, the receive
+  thread compares the address the kernel holds with the one libCEC
+  uses (CheckClaim()). When they differ, libCEC moves to the kernel's
+  address (HandleLogicalAddressMoved()): the client, its configuration
+  and the state of its device go to the address the adapter holds,
+  with no poll or claim, and an activation that had failed is made
+  again from there. It is logged as a warning.
+
+The other adapters are unchanged: HandleLogicalAddressMoved() defaults
+to HandleLogicalAddressLost(), and only the Linux adapter calls it.
+Upstream has an open pull request for the same mismatch
+(Pulse-Eight/libcec#771), which claims again until the kernel lands on
+libCEC's address; here libCEC follows the kernel, which is right
+whichever of the two polls was wrong.
+---
+ src/libcec/CECProcessor.cpp                   | 63 +++++++++++++
+ src/libcec/CECProcessor.h                     |  1 +
+ src/libcec/adapter/AdapterCommunication.h     | 13 +++
+ .../Linux/LinuxCECAdapterCommunication.cpp    | 92 ++++++++++++++++++-
+ .../Linux/LinuxCECAdapterCommunication.h      | 14 +++
+ 5 files changed, 178 insertions(+), 5 deletions(-)
+
+diff --git a/src/libcec/CECProcessor.cpp b/src/libcec/CECProcessor.cpp
+index 927a689..8f88770 100644
+--- a/src/libcec/CECProcessor.cpp
++++ b/src/libcec/CECProcessor.cpp
+@@ -1150,6 +1150,69 @@ void CCECProcessor::HandleLogicalAddressLost(cec_logical_address oldAddress)
+   }
+ }
+ 
++void CCECProcessor::HandleLogicalAddressMoved(cec_logical_address oldAddress, cec_logical_address newAddress)
++{
++  if (oldAddress >= CECDEVICE_BROADCAST || newAddress >= CECDEVICE_BROADCAST || oldAddress == newAddress)
++    return;
++
++  CECClientPtr client = GetClient(oldAddress);
++  if (!client || GetClient(newAddress))
++  {
++    m_libcec->AddLog(CEC_LOG_WARNING, "the CEC adapter holds logical address %X, not %X, and no client can move to it", newAddress, oldAddress);
++    return;
++  }
++
++  // (a warning, so that it is in a log that leaves out libCEC's notices, as Kodi's does)
++  m_libcec->AddLog(CEC_LOG_WARNING, "the CEC adapter holds logical address %X, not %X: libCEC uses %X from now on", newAddress, oldAddress, newAddress);
++
++  // the address is already held by the adapter, so nothing is polled or claimed: the client, its configuration
++  // and the state of its device move to it. Outgoing messages wait until they would leave from the new address
++  m_bStallCommunication = true;
++
++  CCECBusDevice *from = m_busDevices->At(oldAddress);
++  CCECBusDevice *to   = m_busDevices->At(newAddress);
++  libcec_configuration &configuration = *client->GetConfiguration();
++
++  // an activation that failed from the old address is made again from the new one; a source that is already
++  // active stays so without telling the bus again
++  const bool bActiveSource(from->IsActiveSource());
++  bool bActivationPending(false);
++  {
++    CCECCommandHandler *handler = from->GetHandler();
++    bActivationPending = handler && handler->ActiveSourcePending();
++    from->MarkHandlerReady();
++  }
++
++  {
++    CLockObject lock(m_mutex);
++    m_clients.erase(oldAddress);
++    const bool bPrimary(configuration.logicalAddresses.primary == oldAddress);
++    configuration.logicalAddresses.Unset(oldAddress);
++    configuration.logicalAddresses.Set(newAddress);
++    if (bPrimary)
++      configuration.logicalAddresses.primary = newAddress;
++    m_clients.insert(make_pair(newAddress, client));
++  }
++
++  from->SetDeviceStatus(CEC_DEVICE_STATUS_UNKNOWN);
++  to->SetDeviceStatus(CEC_DEVICE_STATUS_HANDLED_BY_LIBCEC, configuration.cecVersion);
++  if (CLibCEC::IsValidPhysicalAddress(configuration.iPhysicalAddress))
++    to->SetPhysicalAddress(configuration.iPhysicalAddress);
++  if (configuration.logicalAddresses.primary == newAddress)
++    to->SetOSDName(configuration.strDeviceName);
++  to->SetMenuLanguage(std::string(configuration.strDeviceLanguage, 3));
++
++  m_bStallCommunication = false;
++
++  if (bActiveSource)
++  {
++    if (bActivationPending)
++      to->ActivateSource(CEC_ACTIVE_SOURCE_SWITCH_RETRY_TIME_MS);
++    else
++      to->MarkAsActiveSource();
++  }
++}
++
+ void CCECProcessor::HandlePhysicalAddressChanged(uint16_t iNewAddress)
+ {
+   if (!m_bStallCommunication) {
+diff --git a/src/libcec/CECProcessor.h b/src/libcec/CECProcessor.h
+index 8c1aa83..166c091 100644
+--- a/src/libcec/CECProcessor.h
++++ b/src/libcec/CECProcessor.h
+@@ -97,6 +97,7 @@ namespace CEC
+ 
+       bool                  OnCommandReceived(const cec_command &command);
+       void                  HandleLogicalAddressLost(cec_logical_address oldAddress);
++      void                  HandleLogicalAddressMoved(cec_logical_address oldAddress, cec_logical_address newAddress);
+       void                  HandlePhysicalAddressChanged(uint16_t iNewAddress);
+ 
+       CCECBusDevice *       GetDevice(cec_logical_address address) const;
+diff --git a/src/libcec/adapter/AdapterCommunication.h b/src/libcec/adapter/AdapterCommunication.h
+index 4aedf38..53ed543 100644
+--- a/src/libcec/adapter/AdapterCommunication.h
++++ b/src/libcec/adapter/AdapterCommunication.h
+@@ -83,6 +83,19 @@ namespace CEC
+      */
+     virtual void HandleLogicalAddressLost(cec_logical_address oldAddress) = 0;
+ 
++    /*!
++     * @brief Callback method for IAdapterCommunication, called when the adapter holds another logical address than
++     *        the one libCEC uses, which no other device took: an adapter that claims its addresses itself (the Linux
++     *        CEC framework) took another one of the same type. libCEC moves to the address of the adapter.
++     * @param oldAddress The logical address that libCEC used.
++     * @param newAddress The logical address that the adapter holds.
++     */
++    virtual void HandleLogicalAddressMoved(cec_logical_address oldAddress, cec_logical_address newAddress)
++    {
++      (void)newAddress;
++      HandleLogicalAddressLost(oldAddress);
++    }
++
+     /*!
+      * @brief Callback method for IAdapterCommunication, called when the physical address changed.
+      * @param iNewAddress The new physical address.
+diff --git a/src/libcec/adapter/Linux/LinuxCECAdapterCommunication.cpp b/src/libcec/adapter/Linux/LinuxCECAdapterCommunication.cpp
+index f7eca06..2d7e8f2 100644
+--- a/src/libcec/adapter/Linux/LinuxCECAdapterCommunication.cpp
++++ b/src/libcec/adapter/Linux/LinuxCECAdapterCommunication.cpp
+@@ -74,7 +74,9 @@ static uint32_t GetConfiguredVendorId(IAdapterCommunicationCallback *callback)
+ CLinuxCECAdapterCommunication::CLinuxCECAdapterCommunication(IAdapterCommunicationCallback *callback, const std::string &strPath /* = "" */)
+   : IAdapterCommunication(callback),
+     m_path(strPath),
+-    m_bLogAddrsSet(false)
++    m_bLogAddrsSet(false),
++    m_claimed(CECDEVICE_UNKNOWN),
++    m_bCheckClaim(false)
+ {
+   m_fd = INVALID_SOCKET_VALUE;
+ }
+@@ -229,10 +231,51 @@ bool CLinuxCECAdapterCommunication::Open(uint32_t iTimeoutMs, bool UNUSED(bSkipC
+   return false;
+ }
+ 
++void CLinuxCECAdapterCommunication::CheckClaim(void)
++{
++  cec_logical_address oldAddress(CECDEVICE_UNKNOWN);
++  cec_logical_address newAddress(CECDEVICE_UNKNOWN);
++  {
++    CLockObject claimLock(m_claimMutex);
++    if (!m_bCheckClaim)
++      return;
++    m_bCheckClaim = false;
++    if (m_claimed >= CECDEVICE_BROADCAST || !IsOpen())
++      return;
++
++    struct cec_log_addrs log_addrs = {};
++    if (ioctl(m_fd, CEC_ADAP_G_LOG_ADDRS, &log_addrs))
++    {
++      LIB_CEC->AddLog(CEC_LOG_ERROR, "CLinuxCECAdapterCommunication::CheckClaim - ioctl CEC_ADAP_G_LOG_ADDRS failed - errno=%d", errno);
++      return;
++    }
++
++    // still claiming, unconfigured or the claim failed (the next state change says the result), or the kernel
++    // holds the address libCEC uses: nothing to do
++    if (!log_addrs.log_addr_mask || (log_addrs.log_addr_mask & (1 << m_claimed)))
++      return;
++    if (log_addrs.num_log_addrs != 1 || log_addrs.log_addr[0] >= CECDEVICE_BROADCAST)
++      return;
++
++    oldAddress = m_claimed;
++    newAddress = (cec_logical_address)log_addrs.log_addr[0];
++    m_claimed = newAddress;
++  }
++
++  LIB_CEC->AddLog(CEC_LOG_NOTICE, "CLinuxCECAdapterCommunication::CheckClaim - the kernel holds logical address %X, not %X that libCEC used", newAddress, oldAddress);
++  m_callback->HandleLogicalAddressMoved(oldAddress, newAddress);
++}
++
+ void CLinuxCECAdapterCommunication::Close(void)
+ {
+   StopThread(0);
+ 
++  {
++    CLockObject claimLock(m_claimMutex);
++    m_claimed = CECDEVICE_UNKNOWN;
++    m_bCheckClaim = false;
++  }
++
+   LIB_CEC->AddLog(CEC_LOG_DEBUG, "CLinuxCECAdapterCommunication::Close - m_fd=%d", m_fd);
+ 
+   // The CEC framework keeps the logical addresses of an adapter when the file is closed: it goes
+@@ -278,10 +321,21 @@ cec_adapter_message_state CLinuxCECAdapterCommunication::Write(const cec_command
+     }
+     msg.len = len;
+ 
+-    if (ioctl(m_fd, CEC_TRANSMIT, &msg))
++    // A poll from an address to itself is libCEC asking whether that address is free
++    // (CCECBusDevice::TryLogicalAddress()). It is judged as the kernel judges its own when it claims an address
++    // (cec_config_log_addr()): up to three attempts, and an address whose poll is neither acknowledged nor refused
++    // is taken. libCEC took such an address as free, the kernel then claimed another one of the type, and every
++    // message libCEC sent from its own was refused (EINVAL, "initiator has unknown logical address").
++    const bool bClaimPoll(len == 1 && data.initiator == data.destination);
++    for (int iAttempt = 1; ; iAttempt++)
+     {
+-      LIB_CEC->AddLog(CEC_LOG_ERROR, "CLinuxCECAdapterCommunication::Write - ioctl CEC_TRANSMIT failed - tx_status=%02x errno=%d", msg.tx_status, errno);
+-      return ADAPTER_MESSAGE_STATE_ERROR;
++      if (ioctl(m_fd, CEC_TRANSMIT, &msg))
++      {
++        LIB_CEC->AddLog(CEC_LOG_ERROR, "CLinuxCECAdapterCommunication::Write - ioctl CEC_TRANSMIT failed - tx_status=%02x errno=%d", msg.tx_status, errno);
++        return ADAPTER_MESSAGE_STATE_ERROR;
++      }
++      if (!bClaimPoll || (msg.tx_status & (CEC_TX_STATUS_OK | CEC_TX_STATUS_NACK)) || iAttempt == 3)
++        break;
+     }
+ 
+     LIB_CEC->AddLog(CEC_LOG_DEBUG, "CLinuxCECAdapterCommunication::Write - ioctl CEC_TRANSMIT - tx_status=%02x len=%d addr=%02x opcode=%02x", msg.tx_status, msg.len, msg.msg[0], cec_msg_opcode(&msg));
+@@ -295,6 +349,12 @@ cec_adapter_message_state CLinuxCECAdapterCommunication::Write(const cec_command
+     if (msg.tx_status & CEC_TX_STATUS_NACK)
+       return ADAPTER_MESSAGE_STATE_SENT_NOT_ACKED;
+ 
++    if (bClaimPoll)
++    {
++      LIB_CEC->AddLog(CEC_LOG_DEBUG, "CLinuxCECAdapterCommunication::Write - logical address %X: three polls neither acknowledged nor refused (tx_status=%02x), so it is taken, as the kernel takes it", data.destination, msg.tx_status);
++      return ADAPTER_MESSAGE_STATE_SENT_ACKED;
++    }
++
+     return ADAPTER_MESSAGE_STATE_ERROR;
+   }
+ 
+@@ -303,6 +363,10 @@ cec_adapter_message_state CLinuxCECAdapterCommunication::Write(const cec_command
+ 
+ bool CLinuxCECAdapterCommunication::SetLogicalAddresses(const cec_logical_addresses &addresses)
+ {
++  CLockObject claimLock(m_claimMutex);
++  m_claimed = CECDEVICE_UNKNOWN;
++  m_bCheckClaim = false;
++
+   if (IsOpen())
+   {
+     struct cec_log_addrs log_addrs = {};
+@@ -391,6 +455,16 @@ bool CLinuxCECAdapterCommunication::SetLogicalAddresses(const cec_logical_addres
+     LIB_CEC->AddLog(CEC_LOG_DEBUG, "CLinuxCECAdapterCommunication::SetLogicalAddresses - ioctl CEC_ADAP_S_LOG_ADDRS - log_addr_mask=%04x num_log_addrs=%u", log_addrs.log_addr_mask, log_addrs.num_log_addrs);
+     m_bLogAddrsSet = log_addrs.num_log_addrs > 0;
+ 
++    // the kernel ignores log_addr[0] and claims the first free address of the type: the receive thread checks
++    // which one it holds (CheckClaim()), now and each time the kernel claims again (after a hot plug)
++    if (log_addrs.num_log_addrs && addresses.primary < CECDEVICE_BROADCAST)
++    {
++      m_claimed = addresses.primary;
++      m_bCheckClaim = true;
++      if (log_addrs.log_addr_mask && !(log_addrs.log_addr_mask & (1 << addresses.primary)))
++        LIB_CEC->AddLog(CEC_LOG_NOTICE, "CLinuxCECAdapterCommunication::SetLogicalAddresses - the kernel claimed log_addr_mask=%04x, not logical address %X", log_addrs.log_addr_mask, addresses.primary);
++    }
++
+     if (log_addrs.num_log_addrs && !log_addrs.log_addr_mask)
+         return false;
+ 
+@@ -513,7 +587,12 @@ void *CLinuxCECAdapterCommunication::Process(void)
+       {
+         LIB_CEC->AddLog(CEC_LOG_DEBUG, "CLinuxCECAdapterCommunication::Process - CEC_DQEVENT - CEC_EVENT_STATE_CHANGE - log_addr_mask=%04x phys_addr=%04x", ev.state_change.log_addr_mask, ev.state_change.phys_addr);
+ 
+-        // TODO: handle ev.state_change.log_addr_mask change
++        // a change of the addresses is checked below, before the physical address (CheckClaim())
++        if (ev.state_change.log_addr_mask)
++        {
++          CLockObject claimLock(m_claimMutex);
++          m_bCheckClaim = true;
++        }
+ 
+         phys_addr = ev.state_change.phys_addr;
+         phys_addr_changed = true;
+@@ -532,6 +611,9 @@ void *CLinuxCECAdapterCommunication::Process(void)
+       }
+     }
+ 
++    if (!IsStopped())
++      CheckClaim();
++
+     if (phys_addr_changed && !phys_addr_timeout.TimeLeft() && !IsStopped())
+     {
+       phys_addr_changed = false;
+diff --git a/src/libcec/adapter/Linux/LinuxCECAdapterCommunication.h b/src/libcec/adapter/Linux/LinuxCECAdapterCommunication.h
+index 97ff760..80d33d3 100644
+--- a/src/libcec/adapter/Linux/LinuxCECAdapterCommunication.h
++++ b/src/libcec/adapter/Linux/LinuxCECAdapterCommunication.h
+@@ -125,6 +125,13 @@ namespace CEC
+      */
+     bool DeviceGone(int err);
+ 
++    /*!
++     * @brief When the kernel was asked to claim an address, or changed the addresses it holds, check that it holds
++     *        the one libCEC uses. The kernel claims the first free address of the type itself, so it can end up on
++     *        another one; libCEC then moves to it (IAdapterCommunicationCallback::HandleLogicalAddressMoved()).
++     */
++    void CheckClaim(void);
++
+     int         m_fd;
+     std::string m_path;
+     /*!
+@@ -132,6 +139,13 @@ namespace CEC
+      *        which Close() clears.
+      */
+     bool        m_bLogAddrsSet;
++    /*!
++     * @brief The logical address libCEC asked the kernel for, or later moved to (CECDEVICE_UNKNOWN when none), and
++     *        whether the kernel's addresses are to be checked against it (CheckClaim()).
++     */
++    CMutex              m_claimMutex;
++    cec_logical_address m_claimed;
++    bool                m_bCheckClaim;
+   };
+ };
+ 
