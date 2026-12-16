@@ -1,0 +1,47 @@
+From 5ebca47cf6e9c4394f5bfe3ec27ad2ba3b82c112 Mon Sep 17 00:00:00 2001
+From: thalha-a9 <sheikthalah035@gmail.com>
+Date: Mon, 7 Dec 2026 22:33:32 +0530
+Subject: [PATCH] xmlparse: add missing poolDiscard calls to
+ setElementTypePrefix
+
+The error paths in setElementTypePrefix return 0 without discarding
+the in-progress pool string. This leaks pool memory on every OOM
+failure during prefix construction, and the stale poolStart pointer
+remains valid, which can confuse later pool operations.
+
+Add poolDiscard(&dtd->pool) before each early return.
+
+(cherry picked from commit 5ebca47cf6e9c4394f5bfe3ec27ad2ba3b82c112)
+---
+ lib/xmlparse.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/lib/xmlparse.c b/lib/xmlparse.c
+index 675c792..62a43ec 100644
+--- a/lib/xmlparse.c
++++ b/lib/xmlparse.c
+@@ -8349,15 +8349,21 @@ setElementTypePrefix(XML_Parser parser, ELEMENT_TYPE *elementType) {
+       PREFIX *prefix;
+       const XML_Char *s;
+       for (s = elementType->name; s != name; s++) {
+-        if (! poolAppendChar(&dtd->pool, *s))
++        if (! poolAppendChar(&dtd->pool, *s)) {
++          poolDiscard(&dtd->pool);
+           return 0;
++        }
+       }
+-      if (! poolAppendChar(&dtd->pool, XML_T('\0')))
++      if (! poolAppendChar(&dtd->pool, XML_T('\0'))) {
++        poolDiscard(&dtd->pool);
+         return 0;
++      }
+       prefix = (PREFIX *)lookup(parser, &dtd->prefixes, poolStart(&dtd->pool),
+                                 sizeof(PREFIX));
+-      if (! prefix)
++      if (! prefix) {
++        poolDiscard(&dtd->pool);
+         return 0;
++      }
+       if (prefix->name == poolStart(&dtd->pool))
+         poolFinish(&dtd->pool);
+       else

@@ -1,0 +1,49 @@
+From a49fdca3c1bc634a1c1911f72517ffffab70e260 Mon Sep 17 00:00:00 2001
+From: thalha-a9 <sheikthalah035@gmail.com>
+Date: Mon, 7 Dec 2026 22:33:21 +0530
+Subject: [PATCH] xmlparse: remove dead hashTableInit guard in storeAtts
+
+In storeAtts, we only reach the allocation block after lookup with
+size 0 returned NULL, meaning the element is not yet in the table.
+The subsequent lookup with sizeof(ELEMENT_TYPE) always creates a
+fresh zero-initialized entry, so defaultAttForName.parser is always
+NULL and the guard is always true. Remove the dead guard.
+
+In getElementType, the guard is NOT dead because lookup with
+sizeof(ELEMENT_TYPE) can return an existing entry. Move the
+hashTableInit call into the new-element branch instead, where it
+belongs.
+
+(cherry picked from commit a49fdca3c1bc634a1c1911f72517ffffab70e260)
+---
+ lib/xmlparse.c | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/lib/xmlparse.c b/lib/xmlparse.c
+index c9615e7..675c792 100644
+--- a/lib/xmlparse.c
++++ b/lib/xmlparse.c
+@@ -4395,8 +4395,7 @@ storeAtts(XML_Parser parser, const ENCODING *enc, const char *attStr,
+                                          sizeof(ELEMENT_TYPE));
+     if (! elementType)
+       return XML_ERROR_NO_MEMORY;
+-    if (! elementType->defaultAttForName.parser)
+-      hashTableInit(&(elementType->defaultAttForName), parser);
++    hashTableInit(&(elementType->defaultAttForName), parser);
+     if (parser->m_ns && ! setElementTypePrefix(parser, elementType))
+       return XML_ERROR_NO_MEMORY;
+   }
+@@ -9670,12 +9669,11 @@ getElementType(XML_Parser parser, const ENCODING *enc, const char *ptr,
+                                sizeof(ELEMENT_TYPE));
+   if (! ret)
+     return NULL;
+-  if (! ret->defaultAttForName.parser)
+-    hashTableInit(&(ret->defaultAttForName), getRootParserOf(parser, NULL));
+   if (ret->name != name)
+     poolDiscard(&dtd->pool);
+   else {
+     poolFinish(&dtd->pool);
++    hashTableInit(&(ret->defaultAttForName), getRootParserOf(parser, NULL));
+     if (! setElementTypePrefix(parser, ret))
+       return NULL;
+   }

@@ -1,0 +1,101 @@
+From cf702bd1f0bf283f5cda7d20dce9fb9fd76c9a39 Mon Sep 17 00:00:00 2001
+From: thalha-a9 <sheikthalah035@gmail.com>
+Date: Mon, 7 Dec 2026 22:34:13 +0530
+Subject: [PATCH] lib: stop leaving half-done element type entries behind on
+ OOM
+
+When setElementTypePrefix fails due to OOM, both storeAtts and
+getElementType leave a partially initialized ELEMENT_TYPE entry in
+the hash table: the name and defaultAttForName are set but the
+prefix is not. Subsequent lookups find this half-done entry and use
+it as if it were complete, which can lead to NULL prefix
+dereferences.
+
+Build the new ELEMENT_TYPE in a stack-local temporary and only copy
+it into the hash table after setElementTypePrefix succeeds. This
+way, an OOM in prefix construction never corrupts the table.
+
+In getElementType, also split the lookup into a 0-size probe
+(returns existing entries without allocating) followed by a
+sizeof-size insert (only for genuinely new elements), so that
+re-declarations of an existing element skip the prefix work
+entirely.
+
+(cherry picked from commit cf702bd1f0bf283f5cda7d20dce9fb9fd76c9a39)
+---
+ lib/xmlparse.c | 47 ++++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 36 insertions(+), 11 deletions(-)
+
+diff --git a/lib/xmlparse.c b/lib/xmlparse.c
+index 62a43ec..ab07559 100644
+--- a/lib/xmlparse.c
++++ b/lib/xmlparse.c
+@@ -4391,13 +4391,24 @@ storeAtts(XML_Parser parser, const ENCODING *enc, const char *attStr,
+     const XML_Char *name = poolCopyString(&dtd->pool, tagNamePtr->str);
+     if (! name)
+       return XML_ERROR_NO_MEMORY;
++
++    /* Work on a temporary instance so that we do not leave a half-done
++       entry in the table on out-of-memory in setElementTypePrefix. */
++    ELEMENT_TYPE tempElem;
++    memset(&tempElem, 0, sizeof(ELEMENT_TYPE));
++    tempElem.name = name;
++    hashTableInit(&(tempElem.defaultAttForName), parser);
++
++    if (parser->m_ns && ! setElementTypePrefix(parser, &tempElem))
++      return XML_ERROR_NO_MEMORY;
++
+     elementType = (ELEMENT_TYPE *)lookup(parser, &dtd->elementTypes, name,
+                                          sizeof(ELEMENT_TYPE));
+     if (! elementType)
+       return XML_ERROR_NO_MEMORY;
+-    hashTableInit(&(elementType->defaultAttForName), parser);
+-    if (parser->m_ns && ! setElementTypePrefix(parser, elementType))
+-      return XML_ERROR_NO_MEMORY;
++
++    assert(elementType->name == name); /* i.e. a new element */
++    memcpy(elementType, &tempElem, sizeof(ELEMENT_TYPE));
+   }
+   const size_t nDefaultAtts = elementType->nDefaultAtts;
+ 
+@@ -9671,18 +9682,32 @@ getElementType(XML_Parser parser, const ENCODING *enc, const char *ptr,
+ 
+   if (! name)
+     return NULL;
++
++  /* Does an entry already exist? */
++  ret = (ELEMENT_TYPE *)lookup(parser, &dtd->elementTypes, name, 0);
++  if (ret != NULL) {
++    poolDiscard(&dtd->pool);
++    return ret;
++  }
++  poolFinish(&dtd->pool);
++
++  /* Work on a temporary instance so that we do not leave a half-done
++     entry in the table on out-of-memory in setElementTypePrefix. */
++  ELEMENT_TYPE tempElem;
++  memset(&tempElem, 0, sizeof(ELEMENT_TYPE));
++  tempElem.name = name;
++  hashTableInit(&(tempElem.defaultAttForName), getRootParserOf(parser, NULL));
++
++  if (! setElementTypePrefix(parser, &tempElem))
++    return NULL;
++
+   ret = (ELEMENT_TYPE *)lookup(parser, &dtd->elementTypes, name,
+                                sizeof(ELEMENT_TYPE));
+   if (! ret)
+     return NULL;
+-  if (ret->name != name)
+-    poolDiscard(&dtd->pool);
+-  else {
+-    poolFinish(&dtd->pool);
+-    hashTableInit(&(ret->defaultAttForName), getRootParserOf(parser, NULL));
+-    if (! setElementTypePrefix(parser, ret))
+-      return NULL;
+-  }
++
++  assert(ret->name == name); /* i.e. a new entry */
++  memcpy(ret, &tempElem, sizeof(ELEMENT_TYPE));
+   return ret;
+ }
+ 
