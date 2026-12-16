@@ -19,6 +19,12 @@
 #              samba-config of REGRESS_SYSTEM_BEFORE as the reference (the smb.conf of ordinary names the same byte for
 #              byte); and two mutants of the tree's samba-config that must not pass: one that writes nothing, and one
 #              that ends with an error
+#   sambaguest what samba-config opens to a guest (../samba/guest_test.sh), as testparm reads it and as the image's smbd
+#              lets clients in: with a password, off, and every share without a password as the samba-config of
+#              REGRESS_SYSTEM_BEFORE; without a password, the media shares only, also after an update (with a login
+#              made) and with a configuration of the user's own; As in LibreELEC kept over an update; no share open
+#              where testparm cannot read the file. The samba-config of REGRESS_SYSTEM_BEFORE must fail exactly the 8
+#              checks of what is new, and each mutant of the tree's exactly its own
 #   diagfilter the filter of the diagnostics and pastekodi (diag_filter_test.sh): a password on the kernel's command
 #              line in the files that are not logs, the shares of drives that Samba renamed, a DisplayID block cut
 #              short or longer than its section, and what pastekodi uploads; those of REGRESS_SYSTEM_BEFORE must fail
@@ -149,6 +155,63 @@ stage_autoshare() {
   rg_rm "$D"
 }
 
+stage_sambaguest() {
+  local D=$RG_W/sambaguest T=$RG_W/sambaguest/tree P=$RG_W/sambaguest/before L v m ids old new S=packages/network/samba/scripts/samba-config
+  local GT=$HERE/../samba/guest_test.sh
+  [ -x "$SYS/usr/sbin/smbd" ] && [ -x "$SYS/usr/bin/smbclient" ] ||
+    { rg_item sambaguest FAILED "no smbd or smbclient in the system tree $SYS"; return 1; }
+  rg_le_tree "$T" $S
+  before "$P" $S || { rg_item sambaguest FAILED "no samba-config at $BEFORE"; return 1; }
+  L=$RG_W/logs/sambaguest.log
+  rg_log "$L" env WORK="$D/w" bash "$GT" "$SYS" "$T/$S" "$P/$S"
+  v=$(rg_pass "$L" '^GUEST: 16 checks passed, 0 failed$' '^  FAIL ')
+  rg_item sambaguest "$(rg_say "$v")" "$(rg_rest "$v"), the reference the samba-config of $BEFORE"
+  # the samba-config of BEFORE: every share open without a password, no login made, no SAMBA_GUEST_ALL
+  L=$RG_W/logs/sambaguest.before.log
+  rg_log "$L" env WORK="$D/w" bash "$GT" "$SYS" "$P/$S" "$P/$S"
+  v=$(rg_fails "$L" 8 '^  FAIL ' '^  FAIL (4b|5|7|8b|9|10|11|12) ')
+  rg_item sambaguest.before "$(rg_say "$v")" "$(rg_rest "$v") (the samba-config of $BEFORE)"
+  # the mutants of the tree's samba-config, three lines each: <name> <the checks that must fail, and they only>, a line
+  # of samba-config, and the line in its place. "where" judges a path by its name, not by where it leads: the drive,
+  # whose share is a link under /media, is no longer of media (5, 6, 9), and a link out of the media is (10, 11)
+  while read -r m ids && IFS= read -r old && IFS= read -r new; do
+    if ! O="$old" N="$new" awk '$0 == ENVIRON["O"] { print ENVIRON["N"]; n++; next } { print } END { exit n != 1 }' \
+         "$T/$S" > "$D/mut-$m"; then
+      rg_item sambaguest.mut.$m FAILED "samba-config has no line '$old' to change"; continue
+    fi
+    L=$RG_W/logs/sambaguest.mut.$m.log
+    rg_log "$L" env WORK="$D/w" bash "$GT" "$SYS" "$D/mut-$m" "$P/$S"
+    v=$(rg_fails "$L" "$(printf '%s\n' "$ids" | tr '|' '\n' | wc -l)" '^  FAIL ' "^  FAIL ($ids) ")
+    rg_item sambaguest.mut.$m "$(rg_say "$v")" "$(rg_rest "$v")"
+  done <<'MUT'
+secure 1|12|13
+    if [ "${SAMBA_SECURE}" = "true" ] ; then
+    if false ; then
+off 2
+if [ -f ${SMB_SERVICECONF} -a ! -f /storage/.cache/services/samba.disabled ]; then
+if true; then
+all 3|4a|14
+  if [ "${SAMBA_SECURE}" = "false" -a "${SAMBA_GUEST_ALL}" = "true" ] ; then
+  if false ; then
+where 5|6|9|10|11
+  p=$(readlink -f -- "$1" 2>/dev/null) || return 1
+  p=$1
+inherit 10|11
+      name = substr($0, 2, length($0) - 2); gok = g_ok; gonly = g_only; path = g_path
+      name = substr($0, 2, length($0) - 2); gok = "No"; gonly = "No"; path = g_path
+guestonly 10|11
+    printf '[%s]\n  guest ok = no\n  guest only = no\n\n' "${name}" >> "$1"
+    printf '[%s]\n  guest ok = no\n\n' "${name}" >> "$1"
+migrate 4a|4b
+      [ "${profile}" = libreelec ] && SAMBA_GUEST_ALL=true
+      :
+failclosed 12
+        SAMBA_SECURE=true
+        :
+MUT
+  rg_rm "$D"
+}
+
 stage_diagfilter() {
   local T=$RG_W/diagfilter/tree P=$RG_W/diagfilter/before L v SD=packages/sysutils/hades-diag/scripts PK=packages/mediacenter/kodi/scripts/pastekodi
   [ -x "$SYS/usr/bin/busybox" ] || { rg_item diagfilter FAILED "no busybox in the system tree $SYS"; return 1; }
@@ -194,4 +257,4 @@ MUT
   rg_rm "$RG_W/savedstarts"
 }
 
-rg_main "harness mkimage serial firewall autoshare diagfilter savedstarts" "$@"
+rg_main "harness mkimage serial firewall autoshare sambaguest diagfilter savedstarts" "$@"
