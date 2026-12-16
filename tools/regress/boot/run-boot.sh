@@ -114,7 +114,9 @@
 #                the recipe, and the same with 9540 reversed, which must fail
 #   sealsettings (2.0) the seal in the LibreELEC settings add-on (LibreELEC-settings-9611, with stand-ins for Kodi:
 #                seal_settings_test.py, which also reads the names and words of the requests and results in the init
-#                of the tree) on the add-on of the recipe, and the same with 9611 reversed, which must fail
+#                of the tree) on the add-on of the recipe, and the same with 9611 reversed, which must fail; the
+#                firmware that the seal refused, told at the start of Kodi (9740, the words of the kernel log read in
+#                linux-9820 and linux-9825 of the tree), and the same with 9740 reversed, where only those checks fail
 #   menulabel    (2.0, D5) what the entry of the boot menus that shows the internal disks says of itself, read-only or
 #                that the partitions chosen in the settings are writable: internal-disks label on the menus of today
 #                (stage menus), of 1.0 RC6 to RC8 and of 1.0 RC4, with the busybox of the image and stand-ins for mount
@@ -777,23 +779,34 @@ stage_internalwrite() {
   rg_rm $S/without
 }
 
-# (2.0) the seal in the settings add-on (seal_settings_test.py, with stand-ins for Kodi, and the init of the tree for the
-# requests it takes and the results it leaves), and the same without 9611
+# (2.0) the seal in the settings add-on (seal_settings_test.py, with stand-ins for Kodi, the init of the tree for the
+# requests it takes and the results it leaves, and its patches of Linux for the words of a refused firmware), the same
+# without 9740 (only the checks of the firmware fail), and without 9611
 stage_sealsettings() {
-  local L v T=$RG_W/le-sealsettings S=$RG_W/sealsettings I=packages/sysutils/busybox/scripts/init
-  rg_le_tree "$T" $I
+  local L v n f T=$RG_W/le-sealsettings S=$RG_W/sealsettings I=packages/sysutils/busybox/scripts/init
+  local K=projects/Generic/patches/linux/x86
+  rg_le_tree "$T" $I $K
   rg_fresh $S/src
-  if [ ! -f "$T/$I" ]; then
-    rg_item seal-settings FAILED "no init at $REGRESS_LE_REF"; return 1
+  if [ ! -f "$T/$I" ] || [ ! -d "$T/$K" ]; then
+    rg_item seal-settings FAILED "no init or no patches of Linux at $REGRESS_LE_REF"; return 1
   fi
   addon_of_recipe $S/src seal-settings || return 1
   L=$RG_W/logs/seal-settings.log
-  rg_log "$L" python3 -I "$HERE/seal_settings_test.py" $S/src "$T/$I"
+  rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/src "$T/$I" "$T/$K"
   v=$(rg_pass "$L" '^ALL PASSED$')
   rg_item seal-settings "$(rg_say "$v")" "$(rg_rest "$v") ($(grep -c '^ok:' $L) ok)"
+  if addon_without $S/src 9740 $S/without; then
+    L=$RG_W/logs/seal-settings.without-9740.log
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
+    n=$(grep -c '^FAIL: ' $L); f=$(grep -c '^FAIL: firmware: ' $L)
+    [ "$(rg_exit $L)" != 0 ] && [ "$n" -gt 0 ] && [ "$f" = "$n" ] &&
+      rg_item seal-settings.without-9740 PASSED "it fails without 9740, in the checks of the firmware only: $n" ||
+      rg_item seal-settings.without-9740 FAILED "exit $(rg_exit $L), $n failed checks, $f of them of the firmware"
+  else rg_item seal-settings.without-9740 FAILED "it does not reverse"; fi
+  rg_rm $S/without
   if addon_without $S/src 9611 $S/without; then
     L=$RG_W/logs/seal-settings.without-9611.log
-    rg_log "$L" python3 -I "$HERE/seal_settings_test.py" $S/without "$T/$I"
+    rg_log "$L" python3 -I -B "$HERE/seal_settings_test.py" $S/without "$T/$I" "$T/$K"
     [ "$(rg_exit $L)" != 0 ] && rg_item seal-settings.without-9611 PASSED "it fails without 9611: $(rg_last $L | cut -c1-120)" ||
       rg_item seal-settings.without-9611 FAILED "it passes without 9611"
   else rg_item seal-settings.without-9611 FAILED "it does not reverse"; fi

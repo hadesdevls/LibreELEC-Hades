@@ -7,9 +7,16 @@
 # answer of a question that something else closes; what the init made of them, told once at the start of Kodi; and a
 # change of the boot menus that is asked for while the system is sealed ("requested", internal-disks). Also the contract
 # with the init: the names and the words of the requests that hades_requests takes, and the lines of its results.
+# Firmware that the seal refused in a start (LibreELEC-settings-9740): told once at the start of Kodi for the same files,
+# with their names from the kernel log and the setting that loads them, and nothing where none was refused; the contract
+# with the kernel (linux-9820 and linux-9825 of the tree): the count in /sys/kernel/security/hades/refused and the words
+# of the line of the log, from which the log that the test reads is made. Every check of that part starts "firmware:".
 # modules/system.py of the add-on is imported with stand-ins for Kodi (xbmc, xbmcgui, oe, log, hostname, timezone,
 # os_tools).
 # usage: seal_settings_test.py <the add-on: its folder with resources/> <the init of the tree>
+#                              <the folder of the patches of Linux of the tree (projects/Generic/patches/linux/x86)>
+import glob
+import inspect
 import os
 import re
 import shutil
@@ -18,7 +25,7 @@ import sys
 import tempfile
 import types
 
-ADDON, INIT = sys.argv[1], sys.argv[2]
+ADDON, INIT, LINUX = sys.argv[1], sys.argv[2], sys.argv[3]
 LIB = os.path.join(ADDON, 'resources', 'lib')
 fails = 0
 
@@ -269,6 +276,87 @@ try:
     Dialog.calls.clear()
     s.set_boot_menu_wait(Item('3'))
     check(Dialog.calls == [('ok', text(31632))], 'the wait of the boot menu, sealed: asked for')
+
+    # ---- firmware that the seal refused in this start (9740)
+    FW_IDS = (31780, 31781)
+    for lang in ('en_gb', 'es_es', 'es_ar', 'es_mx'):
+        p = os.path.join(ADDON, 'resources', 'language', f'resource.language.{lang}', 'strings.po')
+        e = po_entries(p)
+        ok = all(len(e.get(n, [])) == 1 for n in FW_IDS)
+        if ok and lang == 'en_gb':
+            english.update({n: unescape(e[n][0][0]) for n in FW_IDS})
+            ok = all(e[n][0][1] == '' for n in FW_IDS)
+        elif ok:
+            ok = all(unescape(e[n][0][0]) == english.get(n) and e[n][0][1] and
+                     sorted(re.findall(r'%[sd]', unescape(e[n][0][1]))) == sorted(re.findall(r'%[sd]', english[n]))
+                     for n in FW_IDS)
+        check(ok, f'firmware: {lang}: its strings (31780, 31781), once each, translated with the same %s and %d')
+    # the kernel's side: what /sys/kernel/security/hades/refused says, and the line of the log of each refusal
+    k20 = glob.glob(os.path.join(LINUX, 'linux-9820-*.patch'))
+    k25 = glob.glob(os.path.join(LINUX, 'linux-9825-*.patch'))
+    k20 = open(k20[0], encoding='utf-8').read() if len(k20) == 1 else ''
+    k25 = open(k25[0], encoding='utf-8').read() if len(k25) == 1 else ''
+    words = (': another file of the system image under that name', ' from outside the system image',
+             'the image has none of that name', "the image's own is used")
+    kernel = ('#define pr_fmt(fmt) "hades-seal: " fmt' in k20 and 'pr_notice("refused (%s): %s (%s[%d])\\n"' in k20 and
+              '"%s %ld\\n"' in k20 and '[HADES_SEAL_FIRMWARE] = "firmware",' in k25 and
+              'refuse(HADES_SEAL_FIRMWARE, "firmware %s%s: %s", rel,' in k25 and all(f'"{w}"' in k25 for w in words))
+    check(kernel, 'firmware: the kernel counts it as gate "firmware" and says it in its log in the words read here')
+
+    def kernel_line(seq, rel, system, own):
+        '''a record of the kernel log as /dev/kmsg gives it, in the words of linux-9820 and linux-9825'''
+        what = 'firmware %s%s: %s' % (rel, words[0] if system else words[1], words[3] if own else words[2])
+        return '5,%d,%d,-;hades-seal: ' % (seq, seq * 1000) + 'refused (%s): %s (%s[%d])' % (
+            'firmware', what, 'kworker/u64:3', 187) + '\n'
+
+    has = hasattr(S, 'tell_seal_firmware')
+    check(has and 'self.tell_seal_firmware()' in inspect.getsource(S.start_service),
+          'firmware: the service tells it when Kodi starts')
+    check(d.get('SEAL_REFUSED') == '/sys/kernel/security/hades/refused' and d.get('KERNEL_LOG') == '/dev/kmsg',
+          'firmware: defaults: the count of the seal and the kernel log')
+    if has:
+        SETTINGS = {}
+        oe.read_setting = lambda module, name, default=None: SETTINGS.get((module, name), default)
+        oe.write_setting = lambda module, name, value: SETTINGS.__setitem__((module, name), value)
+        # (the dialog in a thread of its own: here at once)
+        system.threading = types.SimpleNamespace(Thread=lambda target, args, daemon=False: types.SimpleNamespace(
+            start=lambda: target(*args)))
+        s.SEAL_REFUSED = os.path.join(work, 'refused')
+        s.KERNEL_LOG = os.path.join(work, 'kmsg')
+        refused = 'device 0\nflash 0\nslot 0\nfirmware %d\n'
+
+        def told():
+            Dialog.calls.clear()
+            NOTIFY.clear()
+            s.tell_seal_firmware()
+            return [c for c in Dialog.calls] + [('notify', n) for n in NOTIFY]
+
+        check(told() == [] and not SETTINGS, 'firmware: a kernel without the seal: nothing said')
+        put(s.SEAL_REFUSED, refused % 0)
+        put(s.KERNEL_LOG, kernel_line(1, 'iwlwifi-so-a0-gf-a0-89.ucode', False, True))
+        check(told() == [] and not SETTINGS, 'firmware: none refused (count 0): nothing said, whatever the log says')
+        put(s.SEAL_REFUSED, refused % 3)
+        put(s.KERNEL_LOG, '6,1,1000,-;hades-seal: sealed: /flash ok\n' +
+            kernel_line(2, 'iwlwifi-so-a0-gf-a0-89.ucode', False, True) + ' SUBSYSTEM=pci\n DEVICE=+pci:0000:04:00.0\n' +
+            '4,3,3000,-;iwlwifi 0000:04:00.0: Direct firmware load for iwlwifi-so-a0-gf-a0-89.ucode failed\n' +
+            kernel_line(4, 'rtl_bt/rtl8852bu_fw.bin', True, False) +
+            kernel_line(5, 'iwlwifi-so-a0-gf-a0-89.ucode', False, True) +
+            '5,6,6000,-;hades-seal: refused (efi): variable Boot0001 (efibootmgr[400])\n')
+        said = told()
+        want = english.get(31780, '') % ('iwlwifi-so-a0-gf-a0-89.ucode, rtl_bt/rtl8852bu_fw.bin', text(31605),
+                                         f'{text(32002)} > {text(31600)}')
+        check(said == [('ok', want)], 'firmware: refused: one dialog, with each file of the log once, the setting that '
+              f'loads them and where it is ({said})')
+        check(told() == [], 'firmware: the same files at the next start: not said again')
+        put(s.KERNEL_LOG, kernel_line(7, 'amdgpu/psp_14_0_0_toc.bin', False, False))
+        said = told()
+        check(len(said) == 1 and said[0][0] == 'ok' and 'amdgpu/psp_14_0_0_toc.bin' in said[0][1] and
+              'iwlwifi' not in said[0][1], 'firmware: other files refused: said, with those')
+        put(s.SEAL_REFUSED, refused % 2)
+        s.KERNEL_LOG = os.path.join(work, 'no-kmsg')
+        said = told()
+        check(said == [('ok', english.get(31781, '') % (2, text(31605), f'{text(32002)} > {text(31600)}'))],
+              f'firmware: a log that cannot be read: said with the count ({said})')
 finally:
     shutil.rmtree(work, ignore_errors=True)
 finish()
