@@ -4385,6 +4385,29 @@ def sb_disk_cert(read, size):
         return None
 
 
+def sb_starts(read, size):
+    '''Whether a system partition of LibreELEC Hades (read(offset, length) of the partition, size bytes) starts with
+    Secure Boot as its init sees it (hades_sb_installed): HADES-SB.CER in its root, and mmx64.efi and grubx64.efi in
+    /EFI/BOOT, files all three. None where its file system cannot be read.'''
+    try:
+        f = Fat16(read, size)
+
+        def inside(entries, name):
+            e = dir_find(entries, name)
+            chain = f.chain(e.first, 64) if e is not None and e.folder else None
+            return dir_list(b''.join(f.cluster(c) for c in chain)) if chain else []
+
+        def is_file(entries, name):
+            e = dir_find(entries, name)
+            return e is not None and not e.folder
+
+        root = dir_list(f.root)
+        boot = inside(inside(root, 'EFI'), 'BOOT')
+        return is_file(root, SB_CERT_NAME) and is_file(boot, 'mmx64.efi') and is_file(boot, 'grubx64.efi')
+    except (ValueError, struct.error, IndexError):
+        return None
+
+
 # ------------------------------------------------------------------------------------------------- Secure Boot: the key slot
 # The slot for the private key of Secure Boot, in the storage: /.hades-secureboot/key, 4096 bytes (SbSlot). Its first
 # line is "hades-secureboot-slot 1"; empty, the rest is LF; with a key, the key as PKCS#8 PEM and LF to fill it up.
@@ -5723,6 +5746,20 @@ def command_update(args):
     if new and serial is not None and serial < new['min_serial']:
         raise Stop(F('{0} cannot be installed over the LibreELEC Hades on the drive (it is too old for it): '
                      'write its image instead ("write": it erases the drive).', new["version"]))
+    if new and serial is not None and new['serial'] == serial:
+        # (the system takes its own release back, to repair it, only without Secure Boot: with it, the init proves an
+        # update by hand as a newer release, and refuses this one at every start)
+        fd, read = disk_reader(d.path)
+        try:
+            sb = sb_starts(lambda o, n: read(system[0] + o, n), system[1])
+        finally:
+            os.close(fd)
+        log(f'update: {new["version"]} is the release on the drive; its system partition starts with Secure Boot: '
+            + {True: 'yes', False: 'no', None: 'cannot be read'}[sb])
+        if sb is not False:
+            # Translators: {0} is a version (2.0)
+            raise Stop(F('{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a '
+                         'file placed by hand only a newer release. Nothing was copied.', new["version"]))
     if proof:
         say(F('It installs {0} at its next start, by itself: the signed {1} is copied next '
               'to the update file, and the system checks it.', new["version"], proof.names[0]))
@@ -8639,6 +8676,17 @@ def selftest_sb_write(t):
     found = sb_check_update(lambda o, n: made[o:o + n], system, storage, store)
     t.check('update --secure-boot: the key in the slot of the drive is the one of its certificate',
             found[0].pem() == key.pem() and found[1] == cert)
+    t.check('a system partition written with Secure Boot starts with it as its init sees it (HADES-SB.CER, mmx64.efi and '
+            'grubx64.efi); the image as it was does not',
+            sb_starts(lambda o, n: made[system[0] + o:system[0] + o + n], system[1]) is True and
+            sb_starts(lambda o, n: raw[system[0] + o:system[0] + o + n], system[1]) is False)
+    with open(os.path.abspath(__file__), encoding='utf-8') as f:
+        body = f.read().split('\ndef command_update(', 1)[1].split('\ndef ', 1)[0]
+    t.check('update: the release that is on a drive that starts with Secure Boot (or where that cannot be read) is '
+            'refused, before anything is asked or copied',
+            0 <= body.find("new['serial'] == serial") < body.find('sb_starts(') < body.find('        if sb is not False:\n'
+                                                                                          '            # Translators') <
+            body.find('ask_word('))
     refused = []
     for what, disk, part in (('a drive that does not start with Secure Boot', raw, st),
                              ('a storage whose slot is empty', made, was),
@@ -9910,6 +9958,7 @@ TEXTS = {
         '{0} is not one of the releases offered.': '{0} no es una de las versiones que se ofrecen.',
         '{0} is not the newest release. Going back to it is not verified to keep everything that a newer release saved: settings that only a newer release knows may be lost or ignored.': '{0} no es la versión más nueva. No está verificado que volver a ella conserve todo lo que guardó una más nueva: los ajustes que solo conoce una versión más nueva pueden perderse o no tenerse en cuenta.',
         '{0} is older than the LibreELEC Hades on the drive: an older release is not installed from a file placed by hand. To go back, use Settings > LibreELEC > Updates > Available Versions in LibreELEC Hades, or write the image of that release ("write": it erases the drive).': '{0} es más antigua que el LibreELEC Hades de la unidad: una versión anterior no se instala desde un archivo puesto a mano. Para volver atrás, usa Ajustes > LibreELEC > Actualizaciones > Versiones disponibles en LibreELEC Hades, o escribe la imagen de esa versión ("write": borra la unidad).',
+        '{0} is the release that is on the drive already: LibreELEC Hades with Secure Boot installs from a file placed by hand only a newer release. Nothing was copied.': '{0} es la versión que ya está en la unidad: LibreELEC Hades con Secure Boot solo instala desde un archivo puesto a mano una versión más nueva. No se copió nada.',
         '{0} is there already and is not that file: move it away first.': '{0} ya existe y no es ese archivo: muévelo antes.',
         '{0} is there already, whole.': '{0} ya está, entero.',
         '{0} MB': '{0} MB',
